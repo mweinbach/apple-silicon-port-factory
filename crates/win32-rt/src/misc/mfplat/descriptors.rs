@@ -17,7 +17,8 @@ use super::attributes::{fill_attr_slots, qi_attr_common, AttrHeader, AttrStore};
 use super::{
     IID_IMFMediaTypeHandler, IID_IMFPresentationDescriptor, IID_IMFStreamDescriptor,
     MF_E_INVALIDMEDIATYPE, MF_E_NOT_INITIALIZED, MF_E_NO_MORE_TYPES,
-    MF_MEDIATYPE_EQUAL_FORMAT_TYPES, MF_MEDIATYPE_EQUAL_MAJOR_TYPES,
+    MF_MEDIATYPE_EQUAL_FORMAT_DATA, MF_MEDIATYPE_EQUAL_FORMAT_TYPES,
+    MF_MEDIATYPE_EQUAL_MAJOR_TYPES,
 };
 
 // ============================================================================
@@ -127,8 +128,13 @@ unsafe extern "win64" fn mth_is_media_type_supported(
         }
         st.media_types.clone()
     };
+    const REQUIRED_EQUAL: u32 = MF_MEDIATYPE_EQUAL_MAJOR_TYPES
+        | MF_MEDIATYPE_EQUAL_FORMAT_TYPES
+        | MF_MEDIATYPE_EQUAL_FORMAT_DATA;
+    const SUBTYPE_EQUAL: u32 = MF_MEDIATYPE_EQUAL_MAJOR_TYPES | MF_MEDIATYPE_EQUAL_FORMAT_TYPES;
     let mut supported = false;
     let mut closest: usize = 0;
+    let mut closest_rank: u8 = 0;
     for &mt in &snapshot {
         let mut flags = 0u32;
         // IMFMediaType::IsEqual is vtable slot 35.
@@ -139,15 +145,20 @@ unsafe extern "win64" fn mth_is_media_type_supported(
             (&mut flags as *mut u32) as u64,
             0,
         );
-        if hr == S_OK
-            || (flags & (MF_MEDIATYPE_EQUAL_MAJOR_TYPES | MF_MEDIATYPE_EQUAL_FORMAT_TYPES))
-                == (MF_MEDIATYPE_EQUAL_MAJOR_TYPES | MF_MEDIATYPE_EQUAL_FORMAT_TYPES)
-        {
+        if hr == S_OK || (flags & REQUIRED_EQUAL) == REQUIRED_EQUAL {
             supported = true;
             break;
         }
-        if closest == 0 && (flags & MF_MEDIATYPE_EQUAL_MAJOR_TYPES) != 0 {
+        let rank = if (flags & SUBTYPE_EQUAL) == SUBTYPE_EQUAL {
+            2
+        } else if (flags & MF_MEDIATYPE_EQUAL_MAJOR_TYPES) != 0 {
+            1
+        } else {
+            0
+        };
+        if rank > closest_rank {
             closest = mt;
+            closest_rank = rank;
         }
     }
     if !supported && closest != 0 && !pp_media_type.is_null() {

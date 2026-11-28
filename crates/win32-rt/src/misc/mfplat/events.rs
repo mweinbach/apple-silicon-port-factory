@@ -463,10 +463,30 @@ unsafe extern "win64" fn queue_queue_event(this: usize, p_event: *mut c_void) ->
 
     if let Some(sub) = pending_ar {
         let _ = async_result_set_object(sub.async_res as *mut c_void, p_event);
-        com_call_release(p_event);
         let hr = put_work_item_ex(sub.queue_id, sub.async_res as *mut c_void);
+        if hr < 0 {
+            // Dispatch failed: detach the event and restore the pending subscriber so a
+            // caller retry or subsequent Shutdown can still complete BeginGetEvent.
+            let sub_ar = sub.async_res;
+            let _ = async_result_set_object(sub_ar as *mut c_void, std::ptr::null_mut());
+            let mut drop_sub = false;
+            {
+                let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.shutdown || st.pending_async.is_some() {
+                    drop_sub = true;
+                } else {
+                    st.pending_async = Some(sub);
+                }
+            }
+            if drop_sub {
+                com_call_release(sub_ar as *mut c_void);
+            }
+            com_call_release(p_event);
+            return hr;
+        }
+        com_call_release(p_event);
         com_call_release(sub.async_res as *mut c_void);
-        return hr;
+        return S_OK;
     }
     S_OK
 }
@@ -539,7 +559,12 @@ unsafe extern "win64" fn queue_shutdown(this: usize) -> HRESULT {
             0,
             0,
         );
-        let _ = put_work_item_ex(sub.queue_id, sub.async_res as *mut c_void);
+        if put_work_item_ex(sub.queue_id, sub.async_res as *mut c_void) < 0 {
+            let _ = put_work_item_ex(
+                super::MFASYNC_CALLBACK_QUEUE_STANDARD,
+                sub.async_res as *mut c_void,
+            );
+        }
         com_call_release(sub.async_res as *mut c_void);
     }
     S_OK

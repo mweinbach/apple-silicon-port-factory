@@ -951,6 +951,30 @@ fn media_event_and_event_queue_sync_async_and_shutdown() {
         com_call_release(state_obj);
         com_call_release(cb);
         com_call_release(q);
+
+        // 6. When work-queue dispatch fails during QueueEvent for a pending BeginGetEvent
+        //    subscriber, the pending request is restored rather than dropped.
+        let mut q2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateEventQueue(&mut q2), S_OK);
+        let begin_ev2: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT = vslot(q2, 4);
+        let queue_var2: unsafe extern "win64" fn(*mut c_void, u32, *const Guid, HRESULT, *const u8) -> HRESULT = vslot(q2, 7);
+        let shutdown2: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(q2, 9);
+
+        let mut tmp_wq = 0u32;
+        assert_eq!(MFAllocateWorkQueue(&mut tmp_wq), S_OK);
+        let (cb_fail, _) = make_test_callback(tmp_wq);
+        assert_eq!(begin_ev2(q2, cb_fail, std::ptr::null_mut()), S_OK);
+        // Close the callback's custom work queue so dispatch fails with MF_E_INVALID_WORKQUEUE.
+        assert_eq!(MFUnlockWorkQueue(tmp_wq), S_OK);
+        assert_eq!(
+            queue_var2(q2, 404, &ext, S_OK, std::ptr::null()),
+            MF_E_INVALID_WORKQUEUE
+        );
+        // Original pending subscriber must still be preserved (second BeginGetEvent -> MF_E_MULTIPLE_SUBSCRIBERS).
+        assert_eq!(begin_ev2(q2, cb_fail, std::ptr::null_mut()), MF_E_MULTIPLE_SUBSCRIBERS);
+        assert_eq!(shutdown2(q2), S_OK);
+        com_call_release(cb_fail);
+        com_call_release(q2);
     }
 }
 
@@ -1335,10 +1359,16 @@ fn stream_and_presentation_descriptors_media_type_handler_and_clone() {
 
         let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
             vslot(mt0, 24);
+        let set_u64: unsafe extern "win64" fn(*mut c_void, *const Guid, u64) -> HRESULT =
+            vslot(mt0, 22);
+        let mf_mt_frame_size = guid("1652c33d-d6b2-4012-b834-72030849a37d");
+        let size_1080p = (1920u64 << 32) | 1080u64;
         assert_eq!(set_guid(mt0, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
         assert_eq!(set_guid(mt0, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12), S_OK);
+        assert_eq!(set_u64(mt0, &mf_mt_frame_size, size_1080p), S_OK);
         assert_eq!(set_guid(mt1, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
         assert_eq!(set_guid(mt1, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12), S_OK);
+        assert_eq!(set_u64(mt1, &mf_mt_frame_size, size_1080p), S_OK);
 
         let types = [mt0];
         let mut sd: *mut c_void = std::ptr::null_mut();
@@ -1383,6 +1413,20 @@ fn stream_and_presentation_descriptors_media_type_handler_and_clone() {
         assert_eq!(cur, mt1, "failed SetCurrentMediaType must preserve previous current type");
         com_call_release(cur);
         com_call_release(mt_audio);
+
+        // Same major+subtype (video NV12) but mismatched format data (640x480 vs advertised 1920x1080)
+        // must also be rejected and return the closest matching advertised type via ppMediaType.
+        let mut mt_480p: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt_480p), S_OK);
+        assert_eq!(set_guid(mt_480p, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+        assert_eq!(set_guid(mt_480p, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12), S_OK);
+        assert_eq!(set_u64(mt_480p, &mf_mt_frame_size, (640u64 << 32) | 480u64), S_OK);
+        let mut closest: *mut c_void = std::ptr::null_mut();
+        assert_eq!(is_sup(mth, mt_480p, &mut closest), MF_E_INVALIDMEDIATYPE);
+        assert_eq!(closest, mt0, "IsMediaTypeSupported must report closest advertised NV12 format");
+        com_call_release(closest);
+        assert_eq!(set_cur(mth, mt_480p), MF_E_INVALIDMEDIATYPE);
+        com_call_release(mt_480p);
         let mut maj = Guid::default();
         assert_eq!(get_maj(mth, &mut maj), S_OK);
         assert_eq!(maj, video_major);
