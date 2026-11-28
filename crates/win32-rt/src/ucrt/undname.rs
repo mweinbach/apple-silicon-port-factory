@@ -784,11 +784,11 @@ impl<'a> Parser<'a> {
         // Data members / globals (`0`..`3`) and special tables (`6`, `7`)
         match sc {
             b'0' | b'1' | b'2' | b'3' => {
-                let access = match sc {
-                    b'0' => "private: static ",
-                    b'1' => "protected: static ",
-                    b'2' => "public: static ",
-                    _ => "",
+                let (access, is_static) = match sc {
+                    b'0' => ("private: ", true),
+                    b'1' => ("protected: ", true),
+                    b'2' => ("public: ", true),
+                    _ => ("", false),
                 };
                 let ty = self.parse_type_with_cv(false, 0)?;
                 // Skip optional x64/MS extended storage qualifiers (`E` __ptr64, `F` __unaligned, `I` __restrict)
@@ -805,14 +805,18 @@ impl<'a> Parser<'a> {
                 self.charge(
                     access
                         .len()
+                        .checked_add(if is_static { 7 } else { 0 })?
                         .checked_add(ty.byte_len())?
                         .checked_add(cv.len())?
                         .checked_add(qname.len())?
                         .checked_add(2)?,
                 )?;
                 let mut out = String::new();
-                if (self.flags & UNDNAME_NO_ACCESS_SPECIFIERS) == 0 {
+                if (self.flags & UNDNAME_NO_ACCESS_SPECIFIERS) == 0 && !access.is_empty() {
                     out.push_str(access);
+                }
+                if (self.flags & UNDNAME_NO_MEMBER_TYPE) == 0 && is_static {
+                    out.push_str("static ");
                 }
                 out.push_str(&ty.prefix);
                 if !cv.is_empty() {
@@ -1085,7 +1089,21 @@ mod tests {
             "public: virtual __cdecl ui::Widget::~Widget(void)"
         );
 
-        // Decorated data symbols preserve trailing const/volatile storage qualifiers.
+        // Decorated data symbols preserve trailing const/volatile storage qualifiers
+        // and apply UNDNAME_NO_ACCESS_SPECIFIERS / UNDNAME_NO_MEMBER_TYPE independently.
+        assert_eq!(demangle_msvc("?x@C@@2HA", 0), "public: static int C::x");
+        assert_eq!(
+            demangle_msvc("?x@C@@2HA", UNDNAME_NO_ACCESS_SPECIFIERS),
+            "static int C::x"
+        );
+        assert_eq!(
+            demangle_msvc("?x@C@@2HA", UNDNAME_NO_MEMBER_TYPE),
+            "public: int C::x"
+        );
+        assert_eq!(
+            demangle_msvc("?x@C@@2HA", UNDNAME_NO_ACCESS_SPECIFIERS | UNDNAME_NO_MEMBER_TYPE),
+            "int C::x"
+        );
         assert_eq!(demangle_msvc("?k@A@@2HB", 0), "public: static int const A::k");
         assert_eq!(demangle_msvc("?v@A@@2HC", 0), "public: static int volatile A::v");
         assert_eq!(
