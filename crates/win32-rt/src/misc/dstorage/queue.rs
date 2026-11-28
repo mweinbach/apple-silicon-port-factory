@@ -339,6 +339,7 @@ struct CopySlot {
     cursor: usize,
     pending_v: u64,
     overflow: Vec<Arc<MtlResource>>,
+    overflow_bytes: usize,
 }
 
 struct CopyUploader {
@@ -346,6 +347,7 @@ struct CopyUploader {
     staging_ring: Arc<MtlResource>,
     ring_cpu: *mut u8,
     seg_cap: usize,
+    overflow_budget: usize,
     slots: [CopySlot; RING_SLOTS],
     cur_slot: usize,
     last_submitted_v: u64,
@@ -362,6 +364,7 @@ impl CopyUploader {
         let ring_bytes = requested.clamp(MIN_RING_BYTES, MAX_RING_BYTES);
         let seg_cap = ((ring_bytes as usize) / RING_SLOTS).next_multiple_of(4096);
         let total_ring_bytes = (seg_cap * RING_SLOTS) as u64;
+        let overflow_budget = (requested as usize).max(total_ring_bytes as usize);
         let staging_ring = Self::alloc_upload_buffer(total_ring_bytes, "dstorage staging ring")?;
         let ring_cpu = staging_ring.cpu_ptr().ok_or(E_FAIL)?;
 
@@ -378,6 +381,7 @@ impl CopyUploader {
                 cursor: 0,
                 pending_v: 0,
                 overflow: Vec::new(),
+                overflow_bytes: 0,
             });
         }
         let slots: [CopySlot; RING_SLOTS] = slots_vec
@@ -389,6 +393,7 @@ impl CopyUploader {
             staging_ring,
             ring_cpu,
             seg_cap,
+            overflow_budget,
             slots,
             cur_slot: 0,
             last_submitted_v: 0,
@@ -404,7 +409,24 @@ impl CopyUploader {
             self.slots[idx].pending_v = 0;
             self.slots[idx].cursor = 0;
             self.slots[idx].overflow.clear();
+            self.slots[idx].overflow_bytes = 0;
         }
+    }
+
+    fn reclaim_completed_slots(&mut self) {
+        let done = self.queue.timeline.completed();
+        for slot in &mut self.slots {
+            if !slot.open && slot.pending_v != 0 && slot.pending_v <= done {
+                slot.pending_v = 0;
+                slot.cursor = 0;
+                slot.overflow.clear();
+                slot.overflow_bytes = 0;
+            }
+        }
+    }
+
+    fn live_overflow_bytes(&self) -> usize {
+        self.slots.iter().map(|s| s.overflow_bytes).sum()
     }
 
     fn ensure_cur_open(&mut self) -> Result<(), i32> {
@@ -432,12 +454,16 @@ impl CopyUploader {
         if close_res.is_err() {
             self.slots[idx].cursor = 0;
             self.slots[idx].overflow.clear();
+            self.slots[idx].overflow_bytes = 0;
             return Err(E_FAIL);
         }
         let v = self.queue.submit(&[&self.slots[idx].cl.cb]);
         self.slots[idx].pending_v = v;
         self.last_submitted_v = v;
         self.cur_slot = (idx + 1) % RING_SLOTS;
+        if self.live_overflow_bytes() > 0 {
+            self.reclaim_completed_slots();
+        }
         Ok(())
     }
 
@@ -455,21 +481,14 @@ impl CopyUploader {
         if self.last_submitted_v != 0 && self.queue.timeline.completed() < self.last_submitted_v {
             self.queue.timeline.wait_cpu(self.last_submitted_v, u64::MAX);
         }
-        let done = self.queue.timeline.completed();
-        for slot in &mut self.slots {
-            if !slot.open && slot.pending_v != 0 && slot.pending_v <= done {
-                slot.pending_v = 0;
-                slot.cursor = 0;
-                slot.overflow.clear();
-            }
-        }
+        self.reclaim_completed_slots();
         Ok(())
     }
 
     /// Sub-allocate a 512-byte-aligned slice inside the persistent staging ring
     /// (zero Metal buffer allocations and zero residency-set commits on steady-state
-    /// uploads), falling back to a one-off overflow upload buffer only if a single
-    /// upload exceeds one ring segment.
+    /// uploads), falling back to a bounded, incrementally submitted overflow upload
+    /// buffer only when a single upload exceeds one ring segment.
     fn alloc_staging(
         &mut self,
         bytes: usize,
@@ -478,7 +497,8 @@ impl CopyUploader {
         let aligned = bytes.max(16).next_multiple_of(STAGING_ALIGN);
         if aligned <= self.seg_cap {
             if self.slots[self.cur_slot].open
-                && self.slots[self.cur_slot].cursor + aligned > self.slots[self.cur_slot].seg_cap
+                && (self.slots[self.cur_slot].cursor + aligned > self.slots[self.cur_slot].seg_cap
+                    || self.slots[self.cur_slot].overflow_bytes > 0)
             {
                 self.submit_current_async()?;
             }
@@ -489,12 +509,37 @@ impl CopyUploader {
             let cpu = unsafe { self.ring_cpu.add(off) };
             Ok((Arc::clone(&self.staging_ring), off, cpu))
         } else {
-            // Single upload larger than one ring segment: allocate a dedicated buffer
-            // attached to the current slot so it is reclaimed once its GPU copy completes.
+            // Single upload larger than one ring segment: submit any open slot first so
+            // previous copies and overflow buffers start executing on GPU immediately,
+            // then reclaim completed/oldest overflow slots until within `overflow_budget`.
+            if self.slots[self.cur_slot].open
+                && (self.slots[self.cur_slot].cursor > 0
+                    || self.slots[self.cur_slot].overflow_bytes > 0)
+            {
+                self.submit_current_async()?;
+            }
+            self.reclaim_completed_slots();
+            while self.live_overflow_bytes() > 0
+                && self.live_overflow_bytes().saturating_add(bytes) > self.overflow_budget
+            {
+                let oldest = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.open && s.pending_v != 0 && s.overflow_bytes > 0)
+                    .min_by_key(|(_, s)| s.pending_v)
+                    .map(|(i, _)| i);
+                let Some(idx) = oldest else {
+                    break;
+                };
+                self.reclaim_slot(idx);
+            }
             self.ensure_cur_open()?;
             let up = Self::alloc_upload_buffer(bytes as u64, label)?;
             let cpu = up.cpu_ptr().ok_or(E_FAIL)?;
-            self.slots[self.cur_slot].overflow.push(Arc::clone(&up));
+            let slot = &mut self.slots[self.cur_slot];
+            slot.overflow.push(Arc::clone(&up));
+            slot.overflow_bytes = slot.overflow_bytes.saturating_add(bytes);
             Ok((up, 0, cpu))
         }
     }
@@ -1006,6 +1051,7 @@ impl Drop for CopyUploader {
         self.queue.wait_idle();
         for slot in &mut self.slots {
             slot.overflow.clear();
+            slot.overflow_bytes = 0;
             slot.pending_v = 0;
             slot.cursor = 0;
         }

@@ -2245,9 +2245,12 @@ fn dstorage_staging_ring_wraparound_and_overflow_gpu_readback() {
             Type: heap_type::DEFAULT,
             ..Default::default()
         };
-        // 8 MiB destination GPU buffer: 6 x 512 KiB ring uploads (3 MiB) + 1 x 2 MiB overflow
-        // upload + 5 x 512 KiB ring uploads (2.5 MiB) = 7.5 MiB total across wraparound.
-        let total_size = 8 * 1024 * 1024u64;
+        // 16 MiB destination GPU buffer:
+        //   - 4 x 512 KiB ring uploads (2 MiB)
+        //   - 5 consecutive 2 MiB overflow uploads (10 MiB total > 4 MiB staging budget,
+        //     forcing incremental submit + overflow slot reclamation)
+        //   - 4 x 512 KiB ring uploads (2 MiB) across wraparound.
+        let total_size = 16 * 1024 * 1024u64;
         let buf_desc = ResourceDesc {
             Dimension: dim::BUFFER,
             Width: total_size,
@@ -2279,8 +2282,12 @@ fn dstorage_staging_ring_wraparound_and_overflow_gpu_readback() {
 
         let mut chunks: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
         let mut offset = 0u64;
-        for i in 0..12usize {
-            let sz = if i == 6 { 2 * 1024 * 1024 } else { 512 * 1024 };
+        for i in 0..13usize {
+            let sz = if (4..9).contains(&i) {
+                2 * 1024 * 1024
+            } else {
+                512 * 1024
+            };
             let mut plain = make_mixed_test_data(sz);
             plain[0] = i as u8;
             plain[sz - 1] = (i as u8).wrapping_mul(17);
