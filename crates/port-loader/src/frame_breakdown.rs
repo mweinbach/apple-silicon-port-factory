@@ -379,6 +379,8 @@ pub fn configure(
     }
     x86_runtime::emu::enable_translated_accounting();
     x86_runtime::emu::enable_bridge_counters();
+    win32_rt::thread::enable_retired_thread_samples();
+    let _ = win32_rt::thread::take_retired_thread_samples();
     win32_rt::present::register_present_hook(on_present_hook);
     win32_rt::process::register_exit_hook(write_on_exit);
     log::info!(
@@ -406,15 +408,64 @@ pub fn update_target(exe: String, game_dir: String, manifest: Option<String>) {
     }
 }
 
+fn merge_thread_samples(
+    live: Vec<(u32, String, usize, bool, ThreadCpuSample)>,
+    retired: Vec<win32_rt::thread::RetiredThreadCpuSample>,
+) -> (
+    HashMap<u32, ThreadCpuSample>,
+    Vec<(u32, String, usize, bool, ThreadCpuSample)>,
+) {
+    let mut map = HashMap::with_capacity(live.len());
+    let mut meta = Vec::with_capacity(live.len() + retired.len());
+    let mut live_idx: HashMap<u32, usize> = HashMap::with_capacity(live.len());
+    for entry in live {
+        let (tid, _, _, _, sample) = entry;
+        live_idx.insert(tid, meta.len());
+        map.insert(tid, sample);
+        meta.push(entry);
+    }
+    for r in retired {
+        if r.tid == 0 {
+            continue;
+        }
+        let sample = ThreadCpuSample {
+            kernel_100ns: r.kernel_100ns,
+            user_100ns: r.user_100ns,
+        };
+        if let Some(&idx) = live_idx.get(&r.tid) {
+            // Thread was still in `all_threads()` while exiting: keep the monotonic max
+            // in BOTH `meta` and `map` so if it is still briefly visible on the next frame,
+            // its delta is 0 rather than double-counting its whole lifetime.
+            let entry = &mut meta[idx];
+            if entry.1.is_empty() && !r.name.is_empty() {
+                entry.1 = r.name;
+            }
+            if entry.2 == 0 && r.start_address != 0 {
+                entry.2 = r.start_address;
+            }
+            entry.4.kernel_100ns = entry.4.kernel_100ns.max(sample.kernel_100ns);
+            entry.4.user_100ns = entry.4.user_100ns.max(sample.user_100ns);
+            map.insert(r.tid, entry.4);
+        } else {
+            // Thread already left `THREADS`: include its terminal sample in `meta` for this
+            // frame's delta (subtracting any previous snapshot) and omit it from `map`.
+            meta.push((r.tid, r.name, r.start_address, false, sample));
+        }
+    }
+    (map, meta)
+}
+
 fn capture_thread_snapshot(
     cs_mach_port: u32,
 ) -> (
     HashMap<u32, ThreadCpuSample>,
     Vec<(u32, String, usize, bool, ThreadCpuSample)>,
 ) {
+    // Enumerate live threads BEFORE draining retired samples (paired with
+    // `finish_current_thread` pushing retired samples BEFORE removing from `THREADS`)
+    // so an exiting thread can never slip between snapshots.
     let live = win32_rt::thread::all_threads();
-    let mut map = HashMap::with_capacity(live.len() + 1);
-    let mut meta = Vec::with_capacity(live.len() + 1);
+    let mut live_meta = Vec::with_capacity(live.len() + 1);
     for t in live {
         let tid = t.tid.load(std::sync::atomic::Ordering::Relaxed) as u32;
         if tid == 0 {
@@ -424,14 +475,12 @@ fn capture_thread_snapshot(
         let name = t.name.lock().map(|g| g.clone()).unwrap_or_default();
         let start_addr = t.start_address.load(std::sync::atomic::Ordering::Relaxed);
         let sample = ThreadCpuSample { kernel_100ns: k, user_100ns: u };
-        map.insert(tid, sample);
-        meta.push((tid, name, start_addr, false, sample));
+        live_meta.push((tid, name, start_addr, false, sample));
     }
     if cs_mach_port != 0 {
         if let Some((k, u)) = win32_rt::thread::mach_thread_cpu_100ns(cs_mach_port) {
             let sample = ThreadCpuSample { kernel_100ns: k, user_100ns: u };
-            map.insert(HOST_CS_TID, sample);
-            meta.push((
+            live_meta.push((
                 HOST_CS_TID,
                 "d3d12-metal-cs".to_string(),
                 0,
@@ -440,7 +489,8 @@ fn capture_thread_snapshot(
             ));
         }
     }
-    (map, meta)
+    let retired = win32_rt::thread::take_retired_thread_samples();
+    merge_thread_samples(live_meta, retired)
 }
 
 fn take_baseline(now_ns: u64) -> (PrevSnapshot, Vec<(u32, String, usize, bool, ThreadCpuSample)>, u32) {
@@ -678,8 +728,17 @@ fn spawn_finalizer(end_exclusive: u64) {
     }
 }
 
-/// Process exit hook: join any in-flight finalizer, await in-window GPU pass logs, and flush.
+/// Process exit hook: distinguishes provisional crash-report flushes (where an
+/// unhandled-exception filter may still resume execution) from terminal exits.
 pub fn write_on_exit() {
+    write_on_exit_inner(win32_rt::process::is_terminal_exit());
+}
+
+fn write_on_exit_inner(terminal: bool) {
+    if !terminal {
+        write_provisional_snapshot();
+        return;
+    }
     if let Some(handle) = FINALIZER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = handle.join();
     }
@@ -706,6 +765,48 @@ pub fn write_on_exit() {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let _ = close_end;
     write_report_now(false);
+}
+
+/// Write a best-effort breakdown snapshot on a provisional `crash::report()` hook
+/// without marking the capture finalized or closing the GPU pass-timing window, so
+/// resumed execution after a handled exception keeps recording the full window.
+fn write_provisional_snapshot() {
+    let Some(_write_guard) = try_lock_bounded(&WRITE_LOCK, std::time::Duration::from_millis(50))
+    else {
+        return;
+    };
+    let Some(guard) = try_lock_bounded(&STATE, std::time::Duration::from_millis(50)) else {
+        return;
+    };
+    let Some(st) = guard.as_ref() else { return };
+    if st.written {
+        return;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let gpu_override = if st.gpu_passes.is_none() && !st.frames.is_empty() {
+        let n = st.frames.len().max(1) as u64;
+        d3d12_metal::metal::passtiming::try_peek_window_snapshot(n)
+    } else {
+        None
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let gpu_override: Option<()> = None;
+
+    let mut report = build_report(st);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(gp) = gpu_override {
+        report.gpu_passes = Some(gp);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = gpu_override;
+
+    let json = render_json(&report);
+    let summary = render_summary(&report);
+    let path = st.path.clone();
+    drop(guard);
+
+    write_report_files(&path, &json, &summary);
 }
 
 /// Watchdog-safe flush invoked right before `libc::_exit` on timeout.
@@ -790,10 +891,14 @@ fn write_report_now(watchdog: bool) {
     let path = st.path.clone();
     drop(guard);
 
+    write_report_files(&path, &json, &summary);
+}
+
+fn write_report_files(path: &Path, json: &str, summary: &str) {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let _ = std::fs::create_dir_all(parent);
     }
-    match std::fs::write(&path, &json) {
+    match std::fs::write(path, json) {
         Ok(()) => log::info!(target: "perf", "frame_breakdown: wrote {}", path.display()),
         Err(e) => log::warn!(
             target: "perf",
@@ -802,8 +907,8 @@ fn write_report_now(watchdog: bool) {
         ),
     }
 
-    let summary_path = summary_path_for(&path);
-    if let Err(e) = std::fs::write(&summary_path, &summary) {
+    let summary_path = summary_path_for(path);
+    if let Err(e) = std::fs::write(&summary_path, summary) {
         log::warn!(
             target: "perf",
             "frame_breakdown: failed to write {}: {e}",
@@ -1926,5 +2031,136 @@ mod tests {
             *g = None;
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provisional_crash_hook_does_not_truncate_capture_window() {
+        let dir = std::env::temp_dir().join(format!("port_fb_provisional_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_json = dir.join("breakdown.json");
+
+        let make_frame = |frame: u32| FrameRecord {
+            frame,
+            elapsed_ms: frame as f64 * 16.0,
+            dt_ms: 16.0,
+            present_ms: 1.0,
+            cpu_non_present_ms: 15.0,
+            sync: 0,
+            gpu_busy_ms: 3.0,
+            ..Default::default()
+        };
+
+        {
+            let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(BreakdownState {
+                path: out_json.clone(),
+                range: FrameRange::default(),
+                exe: "ProvisionalTest.exe".to_string(),
+                game_dir: "/tmp/game".to_string(),
+                manifest: String::new(),
+                first_ts_ns: Some(0),
+                prev: None,
+                window_started: true,
+                finalizing: false,
+                written: false,
+                present_tid: 0,
+                submit_tid: 0,
+                frames: vec![make_frame(2)],
+                thread_accums: HashMap::new(),
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                gpu_passes: None,
+            });
+        }
+
+        // Provisional crash-report flush writes current data without setting `written`/`finalizing`.
+        write_on_exit_inner(false);
+        let prov_json = std::fs::read_to_string(&out_json).expect("provisional json written");
+        assert!(prov_json.contains("\"frame_count\": 1"));
+
+        // Guest resumes after exception filter and records another frame.
+        {
+            let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let st = g.as_mut().unwrap();
+            assert!(!st.written, "provisional hook must not mark breakdown written");
+            assert!(!st.finalizing, "provisional hook must not mark breakdown finalizing");
+            st.frames.push(make_frame(3));
+        }
+
+        // Real terminal exit finalizes and overwrites with all captured frames.
+        write_on_exit_inner(true);
+        let final_json = std::fs::read_to_string(&out_json).expect("final json written");
+        assert!(final_json.contains("\"frame_count\": 2"));
+        {
+            let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(g.as_ref().unwrap().written);
+            *g = None;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_thread_samples_preserves_exiting_and_short_lived_workers_without_double_counting() {
+        use win32_rt::thread::RetiredThreadCpuSample;
+
+        // Previous snapshot saw thread 0x200 at (k=10, u=20) and thread 0x300 at (k=5, u=10).
+        let prev = HashMap::from([
+            (0x200u32, ThreadCpuSample { kernel_100ns: 10, user_100ns: 20 }),
+            (0x300u32, ThreadCpuSample { kernel_100ns: 5, user_100ns: 10 }),
+        ]);
+
+        // Between Presents:
+        // - 0x200 ran to (k=15, u=50) and exited (no longer in live list).
+        // - 0x300 is mid-exit (still in live at (k=8, u=30), also in retired at (k=9, u=35)).
+        // - 0x400 was created AND exited between Presents at (k=4, u=40).
+        let live = vec![(
+            0x300u32,
+            "RenderWorker".to_string(),
+            0x1400_1000,
+            false,
+            ThreadCpuSample { kernel_100ns: 8, user_100ns: 30 },
+        )];
+        let retired = vec![
+            RetiredThreadCpuSample {
+                tid: 0x200,
+                name: "JobWorker0".to_string(),
+                start_address: 0x1400_2000,
+                kernel_100ns: 15,
+                user_100ns: 50,
+            },
+            RetiredThreadCpuSample {
+                tid: 0x300,
+                name: "RenderWorker".to_string(),
+                start_address: 0x1400_1000,
+                kernel_100ns: 9,
+                user_100ns: 35,
+            },
+            RetiredThreadCpuSample {
+                tid: 0x400,
+                name: "ShortIoLoader".to_string(),
+                start_address: 0x1400_3000,
+                kernel_100ns: 4,
+                user_100ns: 40,
+            },
+        ];
+
+        let (cur_map, meta) = merge_thread_samples(live, retired);
+        assert_eq!(meta.len(), 3);
+        // 0x200 and 0x400 already left `THREADS`, so `cur_map` omits them; 0x300 is still in
+        // `live`, so `cur_map` retains its merged terminal sample (9, 35) to prevent double count.
+        assert!(!cur_map.contains_key(&0x200));
+        assert!(!cur_map.contains_key(&0x400));
+        assert_eq!(cur_map.get(&0x300).map(|s| (s.kernel_100ns, s.user_100ns)), Some((9, 35)));
+
+        let delta_of = |tid: u32| -> (u64, u64) {
+            let sample = meta.iter().find(|e| e.0 == tid).unwrap().4;
+            let p = prev.get(&tid).copied().unwrap_or_default();
+            (
+                sample.kernel_100ns.saturating_sub(p.kernel_100ns),
+                sample.user_100ns.saturating_sub(p.user_100ns),
+            )
+        };
+        assert_eq!(delta_of(0x200), (5, 30), "exited observed thread must keep terminal delta");
+        assert_eq!(delta_of(0x300), (4, 25), "live+retired overlap must merge monotonically once");
+        assert_eq!(delta_of(0x400), (4, 40), "short-lived thread must contribute full lifetime");
     }
 }

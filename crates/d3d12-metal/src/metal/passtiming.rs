@@ -743,6 +743,17 @@ pub fn try_take_window_snapshot(frames: u64) -> Option<PassTimingSnapshot> {
     take_window_snapshot_locked(&mut wg, frames)
 }
 
+/// Non-destructive, non-blocking snapshot of the active capture window for provisional
+/// crash-report flushes that must not close or consume the window if execution resumes.
+pub fn try_peek_window_snapshot(frames: u64) -> Option<PassTimingSnapshot> {
+    let wg = WINDOW.try_lock().ok()?;
+    let w = wg.as_ref()?;
+    if w.state.agg.lists == 0 {
+        return None;
+    }
+    Some(build_snapshot(&w.state.agg, frames, w.no_slice, 40))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_slice_into(
     st: &mut State,
@@ -1828,6 +1839,10 @@ mod tests {
             "wait_window_resolved must wake once all in-window submissions finish"
         );
         resolver.join().unwrap();
+
+        // Provisional peek must observe the accumulated GPU passes without closing or consuming them.
+        let peeked = try_peek_window_snapshot(2).expect("peek window snapshot");
+        assert!((peeked.busy_ms - 3.0).abs() < 1e-6);
 
         let snap = take_window_snapshot(2).expect("window snapshot");
         assert_eq!(snap.frames, 2);
