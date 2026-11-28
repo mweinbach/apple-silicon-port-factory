@@ -422,6 +422,12 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
         .and_then(|m| m.id.clone())
         .filter(|s| !s.trim().is_empty());
 
+    let translator_root = effective_knob_path(
+        "TRANSLATOR_HOME",
+        "AW2_DRIVE_C",
+        parsed_manifest.as_ref(),
+    )
+    .unwrap_or_else(WinFs::default_translator_root);
     let shader_cache_root = opts
         .shader_cache_dir
         .clone()
@@ -432,7 +438,7 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
                 parsed_manifest.as_ref(),
             )
         })
-        .unwrap_or_else(|| WinFs::default_translator_root().join("ShaderCache"));
+        .unwrap_or_else(|| translator_root.join("ShaderCache"));
     let pso_cache_root = opts
         .pso_cache_dir
         .clone()
@@ -1673,5 +1679,76 @@ mod tests {
         rep.runner.as_mut().unwrap().verify_passed = false;
         let (code, _) = rep.exit_status(false);
         assert_eq!(code, exit_codes::VERIFICATION_FAILED);
+    }
+
+    #[test]
+    fn manifest_translator_home_knob_resolves_default_cache_and_manifests() {
+        let tmp = TempDirGuard::create_unique("pso_manifest_translator_home").unwrap();
+
+        for (knob_key, subdir) in [("TRANSLATOR_HOME", "t_home"), ("AW2_DRIVE_C", "drive_c")] {
+            let root = tmp.path().join(subdir);
+            let sc = root.join("ShaderCache");
+            let pso = sc.join("pso");
+            let per_game_pso = per_game_manifest_dir(&pso, "trans-game");
+            write_sample_manifest(&per_game_pso);
+            let per_game_shader = per_game_shader_manifest_dir(&sc, "trans-game");
+            fs::create_dir_all(&per_game_shader).unwrap();
+            fs::write(per_game_shader.join("records.aw2m"), b"").unwrap();
+
+            let manifest_toml = tmp.path().join(format!("{subdir}_game.toml"));
+            fs::write(
+                &manifest_toml,
+                format!(
+                    "[app]\nid = \"trans-game\"\nname = \"Trans\"\nexe = \"Trans.exe\"\n\n\
+                     [knobs]\n{knob_key} = \"{}\"\n",
+                    root.display()
+                ),
+            )
+            .unwrap();
+
+            let _env = EnvGuard::set(&[
+                ("TRANSLATOR_HOME", None),
+                ("AW2_DRIVE_C", None),
+                ("PORT_SHADER_CACHE", None),
+                ("AW2_SHADER_CACHE", None),
+                ("PORT_PSO_CACHE", None),
+                ("AW2_PSO_CACHE", None),
+                ("PORT_PSO_MANIFEST", None),
+                ("AW2_PSO_MANIFEST", None),
+                ("PORT_SHADER_MANIFEST", None),
+                ("AW2_SHADER_MANIFEST", None),
+            ]);
+
+            let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+            opts.manifest_path = Some(manifest_toml.clone());
+            let resolved = resolve_manifest_inputs(&opts).unwrap();
+            assert_eq!(resolved.shader_cache_root, sc, "knob={knob_key}");
+            assert_eq!(resolved.pso_cache_root, pso, "knob={knob_key}");
+            assert_eq!(resolved.pso_dirs, vec![per_game_pso], "knob={knob_key}");
+            assert_eq!(
+                resolved.shader_manifest_dir,
+                Some(per_game_shader),
+                "knob={knob_key}"
+            );
+
+            // Process env TRANSLATOR_HOME still overrides game.toml [knobs].
+            let env_root = tmp.path().join(format!("{subdir}_env_override"));
+            let _env2 = EnvGuard::set(&[("TRANSLATOR_HOME", Some(&env_root))]);
+            let resolved_env = resolve_manifest_inputs(&opts).unwrap();
+            assert_eq!(
+                resolved_env.shader_cache_root,
+                env_root.join("ShaderCache"),
+                "env must override {knob_key}"
+            );
+            assert_eq!(
+                resolved_env.pso_cache_root,
+                env_root.join("ShaderCache/pso"),
+                "env must override {knob_key}"
+            );
+            assert!(
+                resolved_env.pso_dirs.is_empty(),
+                "unpopulated env override root must not leak manifest root"
+            );
+        }
     }
 }
