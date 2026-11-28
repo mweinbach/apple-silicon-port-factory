@@ -32,6 +32,7 @@ pub mod faultrep;
 pub mod fmod;
 pub mod gameinput;
 pub mod gdi32;
+pub mod gdiplus;
 pub mod hid;
 pub mod hostfxr;
 pub mod imagehlp;

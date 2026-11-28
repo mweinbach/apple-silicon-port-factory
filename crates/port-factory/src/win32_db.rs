@@ -60,7 +60,7 @@ impl Win32Category {
             | "mscoree.dll"
             | "hostfxr.dll"
             | "coreclr.dll" => Self::CrtStl,
-            "user32.dll" | "gdi32.dll" | "msimg32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll"
+            "user32.dll" | "gdi32.dll" | "gdiplus.dll" | "msimg32.dll" | "shell32.dll" | "ole32.dll" | "oleaut32.dll"
             | "dwmapi.dll" | "hid.dll" | "setupapi.dll" | "xinput1_4.dll" | "dinput8.dll"
             | "comdlg32.dll" | "uxtheme.dll" | "imm32.dll" => Self::WindowInputCom,
             "ws2_32.dll" | "winhttp.dll" | "wldap32.dll" | "iphlpapi.dll" | "rpcrt4.dll"
