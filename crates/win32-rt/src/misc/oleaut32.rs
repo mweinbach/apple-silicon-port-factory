@@ -87,8 +87,33 @@ pub unsafe extern "win64" fn SysStringByteLen(b: *const u16) -> u32 {
     }
 }
 
+struct ThreadErrorInfo(std::cell::Cell<*mut c_void>);
+
+impl Drop for ThreadErrorInfo {
+    fn drop(&mut self) {
+        let p = self.0.replace(std::ptr::null_mut());
+        if !p.is_null() {
+            unsafe {
+                crate::com::com_call_release(p);
+            }
+        }
+    }
+}
+
 thread_local! {
-    static THREAD_ERROR_INFO: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+    static THREAD_ERROR_INFO: ThreadErrorInfo = const { ThreadErrorInfo(std::cell::Cell::new(std::ptr::null_mut())) };
+}
+
+/// Clear and release any `IErrorInfo` stored on the current thread (used by `CoUninitialize`).
+pub(crate) fn clear_thread_error_info() {
+    let old = THREAD_ERROR_INFO
+        .try_with(|slot| slot.0.replace(std::ptr::null_mut()))
+        .unwrap_or(std::ptr::null_mut());
+    if !old.is_null() {
+        unsafe {
+            crate::com::com_call_release(old);
+        }
+    }
 }
 
 /// `HRESULT SetErrorInfo(ULONG dwReserved, IErrorInfo *perrinfo)` (oleaut32 ordinal #201).
@@ -96,10 +121,14 @@ pub unsafe extern "win64" fn SetErrorInfo(dw_reserved: u32, perrinfo: *mut c_voi
     if dw_reserved != 0 {
         return crate::types::E_INVALIDARG;
     }
-    if !perrinfo.is_null() {
-        crate::com::com_call_add_ref(perrinfo);
-    }
-    let old = THREAD_ERROR_INFO.with(|slot| slot.replace(perrinfo));
+    let Ok(old) = THREAD_ERROR_INFO.try_with(|slot| {
+        if !perrinfo.is_null() {
+            crate::com::com_call_add_ref(perrinfo);
+        }
+        slot.0.replace(perrinfo)
+    }) else {
+        return crate::types::S_OK;
+    };
     if !old.is_null() {
         crate::com::com_call_release(old);
     }
@@ -113,7 +142,9 @@ pub unsafe extern "win64" fn GetErrorInfo(dw_reserved: u32, pperrinfo: *mut *mut
     if dw_reserved != 0 || pperrinfo.is_null() {
         return crate::types::E_INVALIDARG;
     }
-    let cur = THREAD_ERROR_INFO.with(|slot| slot.replace(std::ptr::null_mut()));
+    let cur = THREAD_ERROR_INFO
+        .try_with(|slot| slot.0.replace(std::ptr::null_mut()))
+        .unwrap_or(std::ptr::null_mut());
     std::ptr::write_unaligned(pperrinfo, cur);
     if cur.is_null() {
         crate::types::S_FALSE
@@ -1752,6 +1783,23 @@ mod tests {
             assert!(std::ptr::read_unaligned(odd_out).is_null());
             crate::com::com_call_release(p2);
             assert_eq!(obj2.refs.load(Ordering::Acquire), 1);
+
+            // Worker thread exiting with an unretrieved IErrorInfo automatically releases it on teardown.
+            let p1_addr = p1 as usize;
+            std::thread::spawn(move || {
+                assert_eq!(SetErrorInfo(0, p1_addr as *mut c_void), crate::types::S_OK);
+            })
+            .join()
+            .unwrap();
+            assert_eq!(obj1.refs.load(Ordering::Acquire), 1);
+
+            // CoUninitialize reaching zero clears and releases the thread's IErrorInfo.
+            assert_eq!(crate::misc::ole32::CoInitializeEx(std::ptr::null_mut(), 0), crate::types::S_OK);
+            assert_eq!(SetErrorInfo(0, p1), crate::types::S_OK);
+            assert_eq!(obj1.refs.load(Ordering::Acquire), 2);
+            crate::misc::ole32::CoUninitialize();
+            assert_eq!(obj1.refs.load(Ordering::Acquire), 1);
+            assert_eq!(GetErrorInfo(0, odd_out), crate::types::S_FALSE);
         }
     }
 }

@@ -194,7 +194,19 @@ fn com_init() -> HRESULT {
 }
 
 fn com_uninit() {
-    COM_INIT.with(|c| c.set(c.get().saturating_sub(1)));
+    let reached_zero = COM_INIT.with(|c| {
+        let cur = c.get();
+        if cur == 0 {
+            false
+        } else {
+            let next = cur - 1;
+            c.set(next);
+            next == 0
+        }
+    });
+    if reached_zero {
+        crate::misc::oleaut32::clear_thread_error_info();
+    }
 }
 
 pub unsafe extern "win64" fn CoInitialize(_r: *mut c_void) -> HRESULT {
