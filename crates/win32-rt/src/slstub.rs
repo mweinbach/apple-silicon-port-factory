@@ -621,11 +621,15 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
         if p.base.struct_type == PREFERENCES_TYPE {
             render_api = p.render_api;
             if !p.features_to_load.is_null() && p.num_features_to_load > 0 {
-                let feats = std::slice::from_raw_parts(
-                    p.features_to_load,
-                    (p.num_features_to_load as usize).min(64),
-                );
-                dlss_loaded = dlss_supported_for_api(render_api) && feats.contains(&K_FEATURE_DLSS);
+                let count = (p.num_features_to_load as usize).min(64);
+                let mut has_dlss = false;
+                for i in 0..count {
+                    if std::ptr::read_unaligned(p.features_to_load.add(i)) == K_FEATURE_DLSS {
+                        has_dlss = true;
+                        break;
+                    }
+                }
+                dlss_loaded = dlss_supported_for_api(render_api) && has_dlss;
             } else {
                 dlss_loaded = dlss_supported_for_api(render_api);
             }
@@ -1111,12 +1115,24 @@ pub unsafe extern "win64" fn slUpgradeInterface(base: *mut *mut c_void) -> i32 {
     OK
 }
 
+/// Register dynamically returned Streamline feature functions with `VA_DISPATCH`
+/// so translated guest code on ARM64 can invoke pointers obtained via `slGetFeatureFunction`.
+pub(crate) fn register_host_thunks() {
+    for addr in [
+        sl_dlss_get_optimal_settings as *const () as usize,
+        sl_dlss_set_options as *const () as usize,
+        sl_dlss_get_state as *const () as usize,
+    ] {
+        crate::register_native_va(addr as u64, addr);
+    }
+}
+
 pub unsafe extern "win64" fn slGetNativeInterface(proxy: *mut c_void, base: *mut *mut c_void) -> i32 {
     if base.is_null() || proxy.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
     crate::d3d12::com::com_add_ref(proxy);
-    *base = proxy;
+    std::ptr::write_unaligned(base, proxy);
     OK
 }
 
@@ -1143,6 +1159,9 @@ pub unsafe extern "win64" fn slGetFeatureFunction(
             _ => None,
         };
         if let Some(p) = ptr {
+            let addr = p as usize;
+            crate::register_native_va(addr as u64, addr);
+            crate::debug_assert_guest_callable(addr, "slGetFeatureFunction");
             std::ptr::write_unaligned(out, p);
             return OK;
         }
@@ -1463,5 +1482,47 @@ mod tests {
         assert!(!is_valid_sl_float(f32::MAX));
         assert!(!is_valid_sl_float(-f32::MAX));
         assert!(is_valid_sl_float(-0.5));
+    }
+
+    #[test]
+    fn sl_init_reads_unaligned_guest_feature_array() {
+        unsafe {
+            // Place `[3u32, K_FEATURE_DLSS, 1000u32]` at byte offset +1 so the pointer is
+            // deliberately misaligned for `u32` (align 4).
+            let mut raw = [0u8; 16];
+            raw[1..5].copy_from_slice(&3u32.to_le_bytes());
+            raw[5..9].copy_from_slice(&K_FEATURE_DLSS.to_le_bytes());
+            raw[9..13].copy_from_slice(&1000u32.to_le_bytes());
+            let unaligned_ptr = raw.as_ptr().add(1) as *const u32;
+            assert_ne!((unaligned_ptr as usize) % std::mem::align_of::<u32>(), 0);
+
+            let pref = SlPreferencesPrefix {
+                base: mk_base(PREFERENCES_TYPE, 1),
+                show_console: 0,
+                _pad0: [0; 3],
+                log_level: 1,
+                paths_to_plugins: std::ptr::null(),
+                num_paths_to_plugins: 0,
+                _pad1: 0,
+                path_to_logs_and_data: std::ptr::null(),
+                allocate_callback: std::ptr::null(),
+                release_callback: std::ptr::null(),
+                log_message_callback: std::ptr::null(),
+                flags: 0,
+                features_to_load: unaligned_ptr,
+                num_features_to_load: 3,
+                application_id: 0,
+                engine: 0,
+                _pad2: 0,
+                engine_version: std::ptr::null(),
+                project_id: std::ptr::null(),
+                render_api: RENDER_API_D3D12,
+            };
+            assert_eq!(slInit(&pref as *const _ as *const c_void, 0), OK);
+            let mut loaded = false;
+            assert_eq!(slIsFeatureLoaded(K_FEATURE_DLSS, &mut loaded), OK);
+            assert!(loaded, "DLSS must be detected from an unaligned feature array");
+            assert_eq!(slShutdown(), OK);
+        }
     }
 }
