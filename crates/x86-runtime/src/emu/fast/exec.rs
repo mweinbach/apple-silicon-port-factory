@@ -1254,7 +1254,7 @@ pub(in crate::emu) unsafe fn exec_ext(cpu: &mut Cpu, op: &FastOp) -> bool {
             let sh = lane * ebits;
             cpu.xmm[d] = (cpu.xmm[s1] & !(mask << sh)) | (((src as u128) & mask) << sh);
             if op.w & 3 == VM_V128 {
-                cpu.ymm_hi[d] = 0;
+                cpu.clear_ymm_hi_reg(d);
             }
         }
         K_PEXTR => {
@@ -1304,5 +1304,6 @@ pub(in crate::emu) fn verifiable(kind: u8) -> bool {
             | K_VCVT_PH..=K_PCMPSTR
             | K_MASKMOV_B..=K_MMX_MISC
             | K_X87
+            | K_AVX512
     )
 }

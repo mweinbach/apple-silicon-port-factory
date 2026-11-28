@@ -16,6 +16,7 @@ use port_factory::{bench, bundle, db, diag, scan, steam, usage, usage_err, Usage
 fn canonical_command_name(cmd: &str) -> &str {
     match cmd {
         "aot-prewarm" | "prewarm-aot" => "aot-prewarm",
+        "pso-prewarm" | "prewarm-pso" | "prewarm-shaders" => "pso-prewarm",
         "aot-static-obj" | "static-aot-obj" => "aot-static-obj",
         "ios-bundle" | "ios-package" | "ios-ipa" => "ios-bundle",
         "optimize-assets" | "storage-opt" | "opt-assets" => "optimize-assets",
@@ -72,6 +73,7 @@ fn main() {
         "aot" => scan::cmd_aot(rest),
         "aot-crate" => scan::cmd_aot_crate(rest),
         "aot-prewarm" | "prewarm-aot" => bundle::cmd_aot_prewarm(rest),
+        "pso-prewarm" | "prewarm-pso" | "prewarm-shaders" => bundle::cmd_pso_prewarm(rest),
         "aot-static-obj" | "static-aot-obj" => bundle::cmd_aot_static_obj(rest),
         "ios-bundle" | "ios-package" | "ios-ipa" => bundle::cmd_ios_bundle(rest),
         "ios-verify" => bundle::cmd_ios_verify(rest),

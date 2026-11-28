@@ -135,6 +135,21 @@ fn emit_timestamp_stubs(a: &mut Asm) -> (usize, usize) {
     (unordered, ordered)
 }
 
+/// Sync `XBUD[1:0]` from packed 32-bit `(Cpu::jx.zmm_hi_dirty << 16) | Cpu::jx.ymm_dirty`:
+/// - bit 0 = `(ymm_dirty | zmm_hi_dirty) != 0` (any upper vector half >= 128b dirty)
+/// - bit 1 = `zmm_hi_dirty != 0` (ZMM `[511:256]` dirty)
+/// Clobbers only `XA` (`x16`), `XS` (`x17`), and `NZCV`.
+pub(super) fn emit_sync_xbud_dirty(a: &mut Asm) {
+    a.ldr(32, XS, XCPU, OFF_YMM_DIRTY);
+    a.addsub_ri(false, true, true, ZR, XS, 0, false); // cmp w17, #0
+    a.cset(XA, NE);
+    a.lsr_i(false, XS, XS, 16);
+    a.addsub_ri(false, true, true, ZR, XS, 0, false); // cmp w17, #0
+    a.cset(XS, NE);
+    a.logic_rr(true, 1, XA, XA, XS, 0, 1); // x16 = bit0 | (bit1 << 1)
+    a.bfxil0(XBUD, XA, 2);
+}
+
 /// Shared stubs (never overwritten by translation-cache flushes). `ras`: emit the shadow
 /// return-address stack push in `lookup_call` and the `ras_miss` stub.
 pub(super) fn emit_stubs(a: &mut Asm, ras: bool) -> Stubs {
@@ -171,15 +186,13 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     if ras {
         a.ldr(64, XRAS, XCPU, OFF_RAS);
     }
-    // Pack `XBUD = (budget << 1) | (ymm_dirty != 0)` so VEX-128 / `vzeroupper` / `spill_xmm` /
-    // `reload_xmm` checks are a single register-only `tbz`/`tbnz x8, #0` while `sub x8, #(2*n)`
-    // and `tbnz x8, #63` keep exact budget semantics without touching bit 0.
+    // Pack `XBUD = (budget << 2) | ((zmm_hi_dirty != 0) << 1) | ((ymm_dirty | zmm_hi_dirty) != 0)`
+    // so VEX-128 / `vzeroupper` / `vzeroall` test `tbnz x8, #0`, pure VEX-256 tests `tbnz x8, #1`
+    // (never taken in AVX2 hot loops when `zmm_hi_dirty == 0`), `spill_xmm`/`reload_xmm` test bit 0,
+    // and `sub x8, #(4*n)` / `tbnz x8, #63` keep exact budget semantics without touching bits 1:0.
     a.ldr(64, XBUD, XCPU, OFF_BUDGET);
-    a.lsl_i(true, XBUD, XBUD, 1);
-    a.ldr(16, XS, XCPU, OFF_YMM_DIRTY);
-    a.addsub_ri(false, true, true, ZR, XS, 0, false); // cmp w17, #0
-    a.cset(XS, NE);
-    a.logic_rr(true, 1, XBUD, XBUD, XS, 0, 0); // orr x8, x8, x17
+    a.lsl_i(true, XBUD, XBUD, 2);
+    emit_sync_xbud_dirty(a);
     let enter_reload = xpin.then(|| a.bl());
     a.br(1);
 
@@ -192,7 +205,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     if ras {
         a.str(64, XRAS, XCPU, OFF_RAS);
     }
-    a.asr_i(true, XA, XBUD, 1);
+    a.asr_i(true, XA, XBUD, 2);
     a.str(64, XA, XCPU, OFF_BUDGET);
     // exit_ns: same, with the GPRs, pinned vectors, and budget already stored by the caller.
     let exit_ns = a.pos;
@@ -256,20 +269,53 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         (None, None, None)
     };
 
-    // Shared VEX-128 / `vzeroupper` lazy `Cpu::ymm_hi` zeroing stub: clears `ymm_hi[r]`
-    // (register `v(8+r)` for `r < 8` when `xpin`, else `Cpu::ymm_hi[r]` in memory) for every
-    // bit `r` set in BOTH `w16` (mask) and `Cpu::jx.ymm_dirty`, updates `Cpu::jx.ymm_dirty`,
-    // and clears bit 0 of `XBUD` once `ymm_dirty` reaches 0.
-    // Clobbers only x16, x17 (and bit 0 of x8); preserves all other GPRs and NZCV.
+    // Shared VEX-128 / VEX-256 / `vzeroupper` / `vzeroall` lazy upper-vector zeroing stub.
+    // Input `w16` (`XA`) = `(zmm_mask << 16) | ymm_mask`:
+    // - Clears `Avx512State::zmm_hi[r]` for every bit `r` in `zmm_mask & zmm_hi_dirty`.
+    // - Clears `ymm_hi[r]` (`v(8+r)` for `r < 8` when `xpin`, else `Cpu::ymm_hi[r]`) for every
+    //   bit `r` in `ymm_mask & ymm_dirty`.
+    // - Updates packed `(zmm_hi_dirty << 16) | ymm_dirty` in one 32-bit store and keeps
+    //   `XBUD[1:0]` synchronized without touching NZCV.
+    // Clobbers only x16, x17 (and bits 1:0 of x8); preserves all other GPRs, v0..v7, and NZCV.
     let clear_ymm_hi = a.pos;
-    a.ldr(16, XS, XCPU, OFF_YMM_DIRTY);
-    a.logic_rr(false, 0, XA, XA, XS, 0, 0); // and w16, w16, w17 (preserves NZCV)
+    let clr_both = enc_logic_imm(!3u64, true).unwrap();
+    let clr_zmm = enc_logic_imm(!2u64, true).unwrap();
+    a.ldr(32, XS, XCPU, OFF_YMM_DIRTY);
+    a.logic_rr(false, 0, XA, XA, XS, 0, 0); // w16 = (zmm_todo << 16) | ymm_todo (preserves NZCV)
+    a.bic_rr(false, XS, XS, XA); // w17 = remaining (zmm_rem << 16) | ymm_rem
+    let ym_skip_str = a.cbz(false, XA);
+    a.str(32, XS, XCPU, OFF_YMM_DIRTY);
+    a.bind(ym_skip_str);
+    // Sync XBUD[1:0] from remaining `w17` without touching NZCV.
+    let ym_not_both_zero = a.cbnz(false, XS);
+    a.logic_ri(true, 0, XBUD, XBUD, clr_both);
+    a.bind(ym_not_both_zero);
+    a.lsr_i(false, XS, XS, 16);
+    let ym_keep_zmm_bit = a.cbnz(false, XS);
+    a.logic_ri(true, 0, XBUD, XBUD, clr_zmm);
+    a.bind(ym_keep_zmm_bit);
     let ym_done = a.cbz(false, XA);
-    a.bic_rr(false, XS, XS, XA);
-    a.str(16, XS, XCPU, OFF_YMM_DIRTY);
-    let ym_keep_bit = a.cbnz(false, XS);
-    a.logic_ri(true, 0, XBUD, XBUD, enc_logic_imm(!1u64, true).unwrap());
-    a.bind(ym_keep_bit);
+    // Clear `Avx512State::zmm_hi[r]` for any set bits in `w16[31:16]`.
+    a.lsr_i(false, XS, XA, 16);
+    let ym_skip_zmm = a.cbz(false, XS);
+    a.addsub_ri(true, true, false, 31, 31, 16, false);
+    a.stp_x(0, XA, 31, 0);
+    a.ldr(64, 0, XCPU, OFF_AVX512_STATE);
+    let zmm_loop = a.pos;
+    a.rbit(false, XA, XS);
+    a.clz(false, XA, XA);
+    a.addsub_rr(true, false, false, XA, 0, XA, 5); // x16 = avx512_state + r*32 (OFF_AVX512_ZMM_HI == 0)
+    a.stp_x(ZR, ZR, XA, 0);
+    a.stp_x(ZR, ZR, XA, 16);
+    a.addsub_ri(false, true, false, XA, XS, 1, false);
+    a.logic_rr(false, 0, XS, XS, XA, 0, 0);
+    let zmm_back = a.cbnz(false, XS);
+    a.patch(zmm_back, zmm_loop);
+    a.ldp_x(0, XA, 31, 0);
+    a.addsub_ri(true, false, false, 31, 31, 16, false);
+    a.ubfm(false, XA, XA, 0, 15);
+    let zmm_only_done = a.cbz(false, XA);
+    a.bind(ym_skip_zmm);
     let ym_hi_done = if xpin {
         for r in 0..8u32 {
             let skip = a.tbz(XA, r);
@@ -293,11 +339,8 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     if let Some(done) = ym_hi_done {
         a.bind(done);
     }
-    a.ret();
+    a.bind(zmm_only_done);
     a.bind(ym_done);
-    let ym_ret = a.cbnz(false, XS);
-    a.logic_ri(true, 0, XBUD, XBUD, enc_logic_imm(!1u64, true).unwrap());
-    a.bind(ym_ret);
     a.ret();
 
     let (rdtsc_slow, rdtscp_slow) = emit_timestamp_stubs(a);
@@ -431,7 +474,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     let hit = a.pos;
     emit_ic_populate(a, true);
     if bud_light {
-        a.addsub_ri(true, true, false, XBUD, XBUD, 2, false);
+        a.addsub_ri(true, true, false, XBUD, XBUD, 4, false);
     }
     let bud_rip = bud.then(|| a.tbnz(XBUD, 63));
     a.br(1);
@@ -461,7 +504,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     emit_ic_populate(a, true);
     if bud {
         if bud_light {
-            a.addsub_ri(true, true, false, XBUD, XBUD, 2, false);
+            a.addsub_ri(true, true, false, XBUD, XBUD, 4, false);
         }
         let f = a.tbnz(XBUD, 63);
         a.patch(f, rip_out);
@@ -519,7 +562,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     }
     if bud {
         if bud_light {
-            a.addsub_ri(true, true, false, XBUD, XBUD, 2, false);
+            a.addsub_ri(true, true, false, XBUD, XBUD, 4, false);
         }
         // The call itself is done (return address pushed): continue at the callee.
         let f = a.tbnz(XBUD, 63);
@@ -1112,7 +1155,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         if ras {
             a.str(64, XRAS, XCPU, OFF_RAS);
         }
-        a.asr_i(true, XA, XBUD, 1);
+        a.asr_i(true, XA, XBUD, 2);
         a.str(64, XA, XCPU, OFF_BUDGET);
         a.mov_rr(true, 19, XCPU);
         a.mov_rr(true, 1, 0);
@@ -1135,11 +1178,8 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
             a.ldr(64, XRAS, XCPU, OFF_RAS);
         }
         a.ldr(64, XBUD, XCPU, OFF_BUDGET);
-        a.lsl_i(true, XBUD, XBUD, 1);
-        a.ldr(16, XS, XCPU, OFF_YMM_DIRTY);
-        a.addsub_ri(false, true, true, ZR, XS, 0, false);
-        a.cset(XS, NE);
-        a.logic_rr(true, 1, XBUD, XBUD, XS, 0, 0);
+        a.lsl_i(true, XBUD, XBUD, 2);
+        emit_sync_xbud_dirty(a);
         if let Some(rl_pos) = reload_xmm {
             let rl_addr = a.addr_of(rl_pos);
             a.bl_to(rl_addr);
@@ -1206,7 +1246,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         a.bind(ic_hit0);
         a.bind(ic_hit1);
         if bud_light {
-            a.addsub_ri(true, true, false, XBUD, XBUD, 2, false);
+            a.addsub_ri(true, true, false, XBUD, XBUD, 4, false);
         }
         if bud {
             let f = a.tbnz(XBUD, 63);

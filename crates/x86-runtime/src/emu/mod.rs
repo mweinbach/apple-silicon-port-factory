@@ -21,6 +21,7 @@
 
 mod block_cache;
 mod aot_strict;
+mod avx512;
 mod cpu;
 mod denorm;
 mod dispatch;

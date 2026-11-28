@@ -11,6 +11,9 @@ use port_factory::ios_bundle::{
 use port_factory::json_output::{
     bundle_verify_data_json, bundles_list_data_json, exit_codes, ios_verify_data_json, JsonEnvelope,
 };
+use port_factory::pso_prewarm::{
+    format_pso_prewarm_report, run_pso_prewarm, PsoPrewarmOptions,
+};
 use port_factory::steam_library::{
     export_app_bundle, format_bundle_verify_report, list_external_volumes, list_packaged_bundles,
     verify_app_bundle_with_options, VerifyBundleOptions,
@@ -28,6 +31,13 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
     let mut game_dir: Option<PathBuf> = None;
     let mut aot_dir: Option<PathBuf> = None;
     let mut max_funcs: Option<usize> = None;
+    let mut with_pso_prewarm = false;
+    let mut pso_manifest_dirs: Vec<PathBuf> = Vec::new();
+    let mut shader_manifest_dir: Option<PathBuf> = None;
+    let mut shader_cache_dir: Option<PathBuf> = None;
+    let mut pso_cache_dir: Option<PathBuf> = None;
+    let mut verify_pso = false;
+    let mut jobs: Option<usize> = None;
     let mut json = false;
 
     let mut cur = ArgCursor::new(args);
@@ -43,6 +53,37 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
                         .map_err(|_| usage_err(format!("invalid --max-funcs {raw:?}")))?,
                 );
             }
+            "--with-pso-prewarm" | "--prewarm-shaders" | "--pso-prewarm" => {
+                with_pso_prewarm = true;
+            }
+            "--pso-manifest" => {
+                with_pso_prewarm = true;
+                pso_manifest_dirs.push(cur.next_path_or_err("--pso-manifest requires DIR")?);
+            }
+            "--shader-manifest" => {
+                with_pso_prewarm = true;
+                shader_manifest_dir = Some(cur.next_path_or_err("--shader-manifest requires DIR")?);
+            }
+            "--shader-cache" => {
+                shader_cache_dir = Some(cur.next_path_or_err("--shader-cache requires DIR")?);
+            }
+            "--pso-cache" => {
+                pso_cache_dir = Some(cur.next_path_or_err("--pso-cache requires DIR")?);
+            }
+            "--verify" => {
+                with_pso_prewarm = true;
+                verify_pso = true;
+            }
+            "--jobs" | "-j" => {
+                let raw = cur.next_or_err("--jobs requires N")?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| usage_err(format!("invalid --jobs {raw:?}")))?;
+                if n == 0 {
+                    return Err(usage_err("--jobs must be >= 1"));
+                }
+                jobs = Some(n);
+            }
             "--json" => json = true,
             s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
             p if pe_path.is_none() => pe_path = Some(PathBuf::from(p)),
@@ -51,7 +92,7 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
     }
     if pe_path.is_none() && manifest_path.is_none() {
         return Err(usage_err(
-            "usage: port-factory aot-prewarm [PE_FILE] [--manifest FILE] [--game-dir DIR] [--aot-dir DIR] [--max-funcs N] [--json]",
+            "usage: port-factory aot-prewarm [PE_FILE] [--manifest FILE] [--game-dir DIR] [--aot-dir DIR] [--max-funcs N] [--with-pso-prewarm [--pso-manifest DIR] [--verify]] [--json]",
         ));
     }
     if let Some(ref pe) = pe_path.clone() {
@@ -91,7 +132,8 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
         }
     }
 
-    let runner = find_or_build_host_port_runner(&workspace_root())?;
+    let ws = workspace_root();
+    let runner = find_or_build_host_port_runner(&ws)?;
     let mut cmd = std::process::Command::new(&runner);
     if let Some(ref mp) = manifest_path {
         cmd.arg("--manifest").arg(mp);
@@ -103,7 +145,7 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
         cmd.arg("--pe").arg(pe);
     }
     cmd.arg("--prewarm-aot");
-    if json {
+    if json && !with_pso_prewarm {
         cmd.arg("--json");
     }
     if let Some(ref dir) = aot_dir {
@@ -115,7 +157,7 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
     let out = cmd
         .output()
         .with_context(|| format!("invoking {} --prewarm-aot", runner.display()))?;
-    if !out.stdout.is_empty() {
+    if !out.stdout.is_empty() && !(json && with_pso_prewarm) {
         print!("{}", String::from_utf8_lossy(&out.stdout));
     }
     if !out.status.success() {
@@ -124,7 +166,128 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
         }
         return Ok(out.status.code().unwrap_or(exit_codes::RUNTIME_ERROR));
     }
+
+    if with_pso_prewarm {
+        let mut pso_opts = PsoPrewarmOptions::new(ws);
+        pso_opts.manifest_path = manifest_path;
+        pso_opts.game_dir = game_dir;
+        pso_opts.pso_manifest_dirs = pso_manifest_dirs;
+        pso_opts.shader_manifest_dir = shader_manifest_dir;
+        pso_opts.shader_cache_dir = shader_cache_dir;
+        pso_opts.pso_cache_dir = pso_cache_dir;
+        pso_opts.jobs = jobs;
+        pso_opts.verify = verify_pso;
+        pso_opts.runner_override = Some(runner);
+        let rep = run_pso_prewarm(&pso_opts)?;
+        let (code, err_msg) = rep.exit_status(false);
+        if json {
+            return Ok(emit_json(&JsonEnvelope::with_status(
+                "aot-prewarm",
+                code,
+                rep.to_json_data(),
+                err_msg,
+            )));
+        }
+        print!("{}", format_pso_prewarm_report(&rep));
+        if let Some(ref msg) = err_msg {
+            eprintln!("Error: {msg}");
+        }
+        return Ok(code);
+    }
     Ok(exit_codes::OK)
+}
+
+pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
+    let mut opts = PsoPrewarmOptions::new(workspace_root());
+    let mut json = false;
+
+    let mut cur = ArgCursor::new(args);
+    while let Some(a) = cur.next() {
+        match a {
+            "--manifest" | "-m" => {
+                opts.manifest_path = Some(cur.next_path_or_err("--manifest requires FILE")?);
+            }
+            "--game-dir" => {
+                opts.game_dir = Some(cur.next_path_or_err("--game-dir requires DIR_OR_APP")?);
+            }
+            "--pso-manifest" => {
+                opts.pso_manifest_dirs
+                    .push(cur.next_path_or_err("--pso-manifest requires DIR")?);
+            }
+            "--shader-manifest" => {
+                opts.shader_manifest_dir =
+                    Some(cur.next_path_or_err("--shader-manifest requires DIR")?);
+            }
+            "--shader-cache" => {
+                opts.shader_cache_dir = Some(cur.next_path_or_err("--shader-cache requires DIR")?);
+            }
+            "--pso-cache" => {
+                opts.pso_cache_dir = Some(cur.next_path_or_err("--pso-cache requires DIR")?);
+            }
+            "--jobs" | "-j" => {
+                let raw = cur.next_or_err("--jobs requires N")?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| usage_err(format!("invalid --jobs {raw:?}")))?;
+                if n == 0 {
+                    return Err(usage_err("--jobs must be >= 1"));
+                }
+                opts.jobs = Some(n);
+            }
+            "--verify" => opts.verify = true,
+            "--verify-only" => {
+                opts.verify = true;
+                opts.verify_only = true;
+            }
+            "--inspect" => opts.inspect_only = true,
+            "--verify-blobs" => opts.verify_blob_hashes = true,
+            "--export-bundle" | "--export" => {
+                opts.export_bundle_dir =
+                    Some(cur.next_path_or_err("--export-bundle requires DIR_OR_APP")?);
+            }
+            "--json" => json = true,
+            s if s.starts_with('-') => {
+                return Err(usage_err(format!("unknown pso-prewarm flag {s:?}")))
+            }
+            p if opts.game_dir.is_none() => {
+                let pb = PathBuf::from(p);
+                if pb.is_file()
+                    && pb
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("toml"))
+                {
+                    opts.manifest_path = Some(pb);
+                } else {
+                    opts.game_dir = Some(pb);
+                }
+            }
+            other => return Err(usage_err(format!("unexpected argument {other:?}"))),
+        }
+    }
+
+    if let Some(ref mp) = opts.manifest_path {
+        if !mp.is_file() {
+            return Err(usage_err(format!("manifest file not found: {}", mp.display())));
+        }
+    }
+
+    let rep = run_pso_prewarm(&opts)?;
+    let (code, err_msg) = rep.exit_status(opts.verify_blob_hashes);
+
+    if json {
+        return Ok(emit_json(&JsonEnvelope::with_status(
+            "pso-prewarm",
+            code,
+            rep.to_json_data(),
+            err_msg,
+        )));
+    }
+    print!("{}", format_pso_prewarm_report(&rep));
+    if let Some(ref msg) = err_msg {
+        eprintln!("Error: {msg}");
+    }
+    Ok(code)
 }
 
 pub fn cmd_aot_static_obj(args: &[String]) -> Result<i32> {

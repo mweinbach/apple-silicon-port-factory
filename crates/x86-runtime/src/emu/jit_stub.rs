@@ -25,13 +25,17 @@ pub(super) struct JitScratch {
     pub _pad_xmm: u8,
     /// Maintain `Cpu::last_bits` in `fast::Cpu::rset` (mirrors `PORT_JIT_LAST_BITS`).
     pub lb_on: u8,
-    pub ymm_dirty: u16,
+    pub _pad_dirty: u16,
     pub mxcsr: u32,
     /// Embedding thread FPCR for native calls made directly by generated code.
     pub host_fpcr: u64,
     pub x87_state: usize,
     pub x87_helpers: usize,
+    pub avx512_state: usize,
+    pub avx512_helper: usize,
     pub switch_yield_ctr: u32,
+    pub ymm_dirty: u16,
+    pub zmm_hi_dirty: u16,
 }
 
 impl Default for JitScratch {
@@ -44,6 +48,8 @@ impl Default for JitScratch {
             codegen: 0,
             x87_state: 0,
             x87_helpers: 0,
+            avx512_state: 0,
+            avx512_helper: 0,
             teb: 0,
             ctx_sp: 0,
             ctx_blocks: 0,
@@ -54,9 +60,11 @@ impl Default for JitScratch {
             ctx_ras_cell: 0,
             aot_dir: 0,
             aot_probe_hits: 0,
+            ymm_dirty: 0,
+            zmm_hi_dirty: super::avx512::current_zmm_hi_dirty_mask(),
             _pad_xmm: 0,
             lb_on: 1,
-            ymm_dirty: 0,
+            _pad_dirty: 0,
             mxcsr: 0x1F80,
             host_fpcr: 0,
             switch_yield_ctr: 0,

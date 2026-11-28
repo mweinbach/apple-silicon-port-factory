@@ -187,6 +187,16 @@ fn fast_gpr_writes(op: &FastOp, ins: &iced_x86::Instruction) -> Option<u16> {
                 0
             }
         }
+        K_AVX512 => {
+            if matches!(
+                op.x & 0x3F,
+                crate::emu::avx512::AVX512_KMOVW_RK | crate::emu::avx512::AVX512_VMOVQ_GX
+            ) {
+                r0
+            } else {
+                0
+            }
+        }
         _ => return None,
     })
 }
@@ -1416,6 +1426,8 @@ impl JitCache {
         cpu.jx.atomic_locks = crate::emu::cpu::atomic_locks_ptr();
         cpu.jx.x87_state = crate::emu::x87::x87_state_ptr();
         cpu.jx.x87_helpers = crate::emu::x87::x87_helpers_ptr();
+        cpu.jx.avx512_state = crate::emu::avx512::avx512_state_ptr();
+        cpu.jx.avx512_helper = crate::emu::avx512::avx512_helper_ptr();
         cpu.jx.sys_helpers = crate::emu::cpu::sys_helpers_ptr();
         cpu.jx.x87_cw = crate::emu::regfile_ext::x87_cw_ptr();
         if cpu.jx.teb == 0 {
@@ -1425,13 +1437,25 @@ impl JitCache {
         // `cpu.jx.ymm_dirty` is maintained incrementally across interpreter and translated writes;
         // skip the 256-byte `cpu.ymm_hi` scan on every `JitCache::run()`.
         #[cfg(debug_assertions)]
-        for i in 0..16 {
-            debug_assert!(
-                cpu.ymm_hi[i] == 0 || (cpu.jx.ymm_dirty & (1u16 << i)) != 0,
-                "ymm_dirty stale at reg {i} on JitCache::run(): ymm_hi={:#x}, ymm_dirty={:#x}",
-                cpu.ymm_hi[i],
-                cpu.jx.ymm_dirty
-            );
+        {
+            for i in 0..16 {
+                debug_assert!(
+                    cpu.ymm_hi[i] == 0 || (cpu.jx.ymm_dirty & (1u16 << i)) != 0,
+                    "ymm_dirty stale at reg {i} on JitCache::run(): ymm_hi={:#x}, ymm_dirty={:#x}",
+                    cpu.ymm_hi[i],
+                    cpu.jx.ymm_dirty
+                );
+            }
+            let st = crate::emu::avx512::avx512_snapshot();
+            for i in 0..16 {
+                debug_assert!(
+                    (st.zmm_hi[i][0] == 0 && st.zmm_hi[i][1] == 0)
+                        || (cpu.jx.zmm_hi_dirty & (1u16 << i)) != 0,
+                    "zmm_hi_dirty stale at reg {i} on JitCache::run(): zmm_hi={:032x?}, zmm_hi_dirty={:#x}",
+                    st.zmm_hi[i],
+                    cpu.jx.zmm_hi_dirty
+                );
+            }
         }
         if !self.ras_ring.is_null() {
             cpu.jx.ras = self.ras_top;
@@ -1527,6 +1551,8 @@ impl JitCache {
         cpu.jx.atomic_locks = crate::emu::cpu::atomic_locks_ptr();
         cpu.jx.x87_state = crate::emu::x87::x87_state_ptr();
         cpu.jx.x87_helpers = crate::emu::x87::x87_helpers_ptr();
+        cpu.jx.avx512_state = crate::emu::avx512::avx512_state_ptr();
+        cpu.jx.avx512_helper = crate::emu::avx512::avx512_helper_ptr();
         cpu.jx.sys_helpers = crate::emu::cpu::sys_helpers_ptr();
         cpu.jx.x87_cw = crate::emu::regfile_ext::x87_cw_ptr();
         if cpu.jx.teb == 0 {
@@ -1534,7 +1560,8 @@ impl JitCache {
         }
         cpu.jx.tsc_mode = self.live_tsc_mode.for_run();
         cpu.jx.aot_dir = 0;
-        // Verifier trials (`verify.rs::seed_trial`) seed `cpu.ymm_hi` directly; compute `ymm_dirty` here.
+        // Verifier trials (`verify.rs::seed_trial`) seed `cpu.ymm_hi` and `Avx512State::zmm_hi`
+        // directly; compute both dirty masks here.
         let mut yd = 0u16;
         for i in 0..16 {
             if cpu.ymm_hi[i] != 0 {
@@ -1542,6 +1569,7 @@ impl JitCache {
             }
         }
         cpu.jx.ymm_dirty = yd;
+        cpu.jx.zmm_hi_dirty = crate::emu::avx512::current_zmm_hi_dirty_mask();
         if !self.ras_ring.is_null() {
             cpu.jx.ras = self.ras_top;
             cpu.jx.ctx_ras_cell = &mut self.ras_top as *mut u64 as usize;
@@ -2232,7 +2260,7 @@ pub(in crate::emu) struct TrScratch {
     pub(super) links: Vec<(usize, u64)>,
     pub(super) cond_links: Vec<(usize, u64)>,
     pub(super) link_conds: Vec<(usize, usize)>,
-    pub(super) ymm_colds: Vec<(usize, usize, u16)>,
+    pub(super) ymm_colds: Vec<(usize, usize, u32)>,
     pub(super) tsc_colds: Vec<(usize, usize, bool)>,
     pub(super) sys_colds: Vec<SysCold>,
     pub(super) atomic_colds: Vec<AtomicCold>,
@@ -2240,6 +2268,7 @@ pub(in crate::emu) struct TrScratch {
     pub(super) cold: Vec<ColdNan>,
     pub(super) x87_colds: Vec<X87Cold>,
     pub(super) x87_tramp_calls: Vec<usize>,
+    pub(super) avx512_tramp_calls: Vec<usize>,
     pub(super) lits: Vec<(usize, u64)>,
     pub(super) lits128: Vec<(usize, u64, u64)>,
     pub(super) pool: Vec<(u64, usize)>,
@@ -2266,6 +2295,7 @@ impl TrScratch {
             cold: Vec::new(),
             x87_colds: Vec::new(),
             x87_tramp_calls: Vec::new(),
+            avx512_tramp_calls: Vec::new(),
             lits: Vec::new(),
             lits128: Vec::new(),
             pool: Vec::new(),
@@ -2301,6 +2331,7 @@ pub(super) fn new_tr<'a>(
     let mut cold = core::mem::take(&mut sc.cold);
     let mut x87_colds = core::mem::take(&mut sc.x87_colds);
     let mut x87_tramp_calls = core::mem::take(&mut sc.x87_tramp_calls);
+    let mut avx512_tramp_calls = core::mem::take(&mut sc.avx512_tramp_calls);
     let mut lits = core::mem::take(&mut sc.lits);
     let mut lits128 = core::mem::take(&mut sc.lits128);
     let mut pool = core::mem::take(&mut sc.pool);
@@ -2319,6 +2350,7 @@ pub(super) fn new_tr<'a>(
     cold.clear();
     x87_colds.clear();
     x87_tramp_calls.clear();
+    avx512_tramp_calls.clear();
     lits.clear();
     lits128.clear();
     pool.clear();
@@ -2379,6 +2411,7 @@ pub(super) fn new_tr<'a>(
         xon: xmmreg_enabled(),
         xpin: xmm_pin_enabled(),
         ymm_clean: 0,
+        zmm_clean: 0,
         ymm_dirty_pending: 0,
         ymm_colds,
         tsc_colds,
@@ -2406,6 +2439,7 @@ pub(super) fn new_tr<'a>(
         x87_sw_top_dirty: false,
         x87_colds,
         x87_tramp_calls,
+        avx512_tramp_calls,
         retlit: retlit_enabled(),
         lits,
         lits128,

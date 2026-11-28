@@ -243,9 +243,13 @@ impl WinFs {
         fs
     }
 
-    /// Default AOT & runtime Metal shader cache directory (`~/Translator/ShaderCache`).
+    /// Default AOT & runtime Metal shader cache directory (`PORT_SHADER_CACHE` /
+    /// `AW2_SHADER_CACHE` / `~/Translator/ShaderCache`), matching `dxil_metal::CacheConfig::from_env()`.
     pub fn default_shader_cache_dir() -> PathBuf {
-        if let Some(p) = std::env::var_os("AW2_SHADER_CACHE").filter(|v| !v.is_empty() && v != "0" && v != "off") {
+        if let Some(p) = std::env::var_os("PORT_SHADER_CACHE")
+            .or_else(|| std::env::var_os("AW2_SHADER_CACHE"))
+            .filter(|v| !v.is_empty() && v != "0" && v != "off")
+        {
             return PathBuf::from(p);
         }
         Self::default_translator_root().join("ShaderCache")

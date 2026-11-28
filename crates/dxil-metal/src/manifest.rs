@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use crate::compiler::{CompileOptions, CompileRequest};
 use crate::hash::{hash128, xxh64};
@@ -123,12 +123,25 @@ fn parse_records(b: &[u8]) -> (Vec<ManifestEntry>, bool) {
 pub struct ManifestWriter {
     dir: PathBuf,
     file: Mutex<File>,
-    seen: Mutex<HashSet<u128>>,
+    seen: RwLock<HashSet<u128>>,
+    stored_dxil: Mutex<HashSet<u128>>,
+    stored_rs: Mutex<HashSet<u128>>,
 }
 
 impl ManifestWriter {
     /// Opens (creating if needed) the manifest at `dir`.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, Error> {
+        Self::open_with_fallbacks(dir, Vec::new())
+    }
+
+    /// Opens the writable manifest at `dir`, pre-seeding its deduplication set (`seen`) with
+    /// request keys already present in read-only `fallback_dirs` (e.g. a bundled `.app` shader
+    /// manifest). Avoids rewriting already-bundled DXIL/RTS0 blobs on warm launches while keeping
+    /// `dir` self-contained for any newly encountered shaders.
+    pub fn open_with_fallbacks(
+        dir: impl Into<PathBuf>,
+        fallback_dirs: Vec<PathBuf>,
+    ) -> Result<Self, Error> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
         let path = dir.join(RECORDS);
@@ -142,7 +155,37 @@ impl ManifestWriter {
             log::warn!(target: "shaders", "{}: ignoring torn/corrupt tail after {} records", path.display(), entries.len());
         }
         let file = OpenOptions::new().create(true).append(true).open(&path).map_err(|e| io(&path, e))?;
-        Ok(Self { dir, file: Mutex::new(file), seen: Mutex::new(entries.iter().map(|e| e.key).collect()) })
+        let mut seen = HashSet::with_capacity(entries.len());
+        let mut stored_dxil = HashSet::new();
+        let mut stored_rs = HashSet::new();
+        for e in &entries {
+            seen.insert(e.key);
+            stored_dxil.insert(e.dxil_hash);
+            if let Some(h) = e.root_signature {
+                stored_rs.insert(h);
+            }
+            if let Some(h) = e.local_root_signature {
+                stored_rs.insert(h);
+            }
+        }
+        for fb in fallback_dirs {
+            if fb == dir {
+                continue;
+            }
+            if let Ok(m) = Manifest::load(&fb) {
+                seen.reserve(m.entries.len());
+                for e in &m.entries {
+                    seen.insert(e.key);
+                }
+            }
+        }
+        Ok(Self {
+            dir,
+            file: Mutex::new(file),
+            seen: RwLock::new(seen),
+            stored_dxil: Mutex::new(stored_dxil),
+            stored_rs: Mutex::new(stored_rs),
+        })
     }
 
     /// `PORT_SHADER_MANIFEST` / `AW2_SHADER_MANIFEST` = directory, or `off`/`0`/empty to disable.
@@ -156,7 +199,7 @@ impl ManifestWriter {
             Some(v) => PathBuf::from(v),
             None => crate::CacheConfig::from_env().disk_dir?.join("manifest"),
         };
-        match Self::open(&dir) {
+        match Self::open_with_fallbacks(&dir, Manifest::discover_fallback_dirs()) {
             Ok(m) => Some(m),
             Err(e) => {
                 log::warn!(target: "shaders", "shader manifest disabled: {e}");
@@ -171,7 +214,7 @@ impl ManifestWriter {
 
     /// Number of distinct requests recorded (including earlier runs).
     pub fn len(&self) -> usize {
-        self.seen.lock().unwrap().len()
+        self.seen.read().unwrap().len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -179,16 +222,35 @@ impl ManifestWriter {
 
     /// Records `req`. Returns `Ok(true)` if it was new.
     pub fn record(&self, req: &CompileRequest) -> Result<bool, Error> {
-        let key = req.cache_key("");
-        if self.seen.lock().unwrap().contains(&key) {
+        let dxil_hash = hash128(req.dxil);
+        let fp64_lower = crate::bitcode::needs_fp64_lowering_for_hash(dxil_hash, req.dxil);
+        self.record_with_dxil_hash(req, dxil_hash, fp64_lower)
+    }
+
+    /// Like [`Self::record`], reusing a precomputed `dxil_hash` and `fp64_lower` flag to avoid
+    /// hashing DXIL or walking LLVM bitcode twice on the hot compile path.
+    pub fn record_with_dxil_hash(
+        &self,
+        req: &CompileRequest,
+        dxil_hash: u128,
+        fp64_lower: bool,
+    ) -> Result<bool, Error> {
+        let key = req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, "");
+        if self.seen.read().unwrap().contains(&key) {
             return Ok(false);
         }
-        let dxil_hash = hash128(req.dxil);
-        write_once(&dxil_path(&self.dir, dxil_hash), req.dxil)?;
+        if !self.stored_dxil.lock().unwrap().contains(&dxil_hash) {
+            write_once(&dxil_path(&self.dir, dxil_hash), req.dxil)?;
+            self.stored_dxil.lock().unwrap().insert(dxil_hash);
+        }
         let store_rs = |rs: Option<&RootSignature>| -> Result<Option<u128>, Error> {
             let Some(rs) = rs else { return Ok(None) };
-            write_once(&rs_path(&self.dir, rs.hash()), &rs.desc().to_rts0())?;
-            Ok(Some(rs.hash()))
+            let h = rs.hash();
+            if !self.stored_rs.lock().unwrap().contains(&h) {
+                write_once(&rs_path(&self.dir, h), &rs.desc().to_rts0())?;
+                self.stored_rs.lock().unwrap().insert(h);
+            }
+            Ok(Some(h))
         };
         let entry = ManifestEntry {
             key,
@@ -204,7 +266,7 @@ impl ManifestWriter {
         rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         rec.extend_from_slice(&payload);
         rec.extend_from_slice(&xxh64(&payload, 0).to_le_bytes());
-        let mut seen = self.seen.lock().unwrap();
+        let mut seen = self.seen.write().unwrap();
         if !seen.insert(key) {
             return Ok(false);
         }
@@ -221,31 +283,27 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Discovers existing manifest directories in priority order: writable user manifest
-    /// (`PORT_SHADER_MANIFEST` / `AW2_SHADER_MANIFEST` / `<shader cache>/manifest`) plus any
-    /// read-only bundled fallback (`PORT_SHADER_MANIFEST_FALLBACK` / `Contents/Resources/ShaderCache/manifest`).
-    pub fn discover_dirs() -> Vec<PathBuf> {
+    /// Discovers read-only bundled/fallback Tier-1 shader manifest directories
+    /// (`PORT_SHADER_MANIFEST_FALLBACK`, `<PORT_SHADER_CACHE_FALLBACK>/manifest`, and app-bundle
+    /// `Resources/ShaderCache/manifest`).
+    pub fn discover_fallback_dirs() -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut push_if_valid = |d: PathBuf| {
             if d.join(RECORDS).is_file() && !out.contains(&d) {
                 out.push(d);
             }
         };
-        match std::env::var_os("PORT_SHADER_MANIFEST")
-            .or_else(|| std::env::var_os("AW2_SHADER_MANIFEST"))
-        {
-            Some(v) if v.is_empty() || v == "0" || v == "off" => {}
-            Some(v) => push_if_valid(PathBuf::from(v)),
-            None => {
-                if let Some(d) = crate::CacheConfig::from_env().disk_dir {
-                    push_if_valid(d.join("manifest"));
-                }
-            }
-        }
         if let Some(v) = std::env::var_os("PORT_SHADER_MANIFEST_FALLBACK").filter(|v| !v.is_empty()) {
             push_if_valid(PathBuf::from(v));
         }
         if let Some(v) = std::env::var_os("PORT_SHADER_CACHE_FALLBACK").filter(|v| !v.is_empty()) {
+            let disabled = v.to_str().is_some_and(|s| {
+                let t = s.trim();
+                t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none")
+            });
+            if disabled {
+                return out;
+            }
             push_if_valid(PathBuf::from(v).join("manifest"));
         }
         if let Ok(exe) = std::env::current_exe() {
@@ -257,10 +315,170 @@ impl Manifest {
         out
     }
 
+    /// Discovers existing manifest directories in priority order: writable user manifest
+    /// (`PORT_SHADER_MANIFEST` / `AW2_SHADER_MANIFEST` / `<shader cache>/manifest` +
+    /// per-game `<shader cache>/manifests/<id>`) plus any read-only bundled fallback
+    /// (`PORT_SHADER_MANIFEST_FALLBACK` / `Contents/Resources/ShaderCache/manifest`).
+    pub fn discover_dirs() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut push_if_valid = |d: PathBuf| {
+            if d.join(RECORDS).is_file() && !out.contains(&d) {
+                out.push(d);
+            }
+        };
+        match std::env::var_os("PORT_SHADER_MANIFEST")
+            .or_else(|| std::env::var_os("AW2_SHADER_MANIFEST"))
+        {
+            Some(v) if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") => {
+                return out;
+            }
+            Some(v) => push_if_valid(PathBuf::from(v)),
+            None => {
+                if let Some(d) = crate::CacheConfig::from_env().disk_dir {
+                    push_if_valid(d.join("manifest"));
+                    if let Ok(rd) = std::fs::read_dir(d.join("manifests")) {
+                        let mut subs: Vec<PathBuf> = rd
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.is_dir())
+                            .collect();
+                        subs.sort();
+                        for sub in subs {
+                            push_if_valid(sub);
+                        }
+                    }
+                }
+            }
+        }
+        for fb in Self::discover_fallback_dirs() {
+            push_if_valid(fb);
+        }
+        out
+    }
+
+    /// Merges and deduplicates one or more Tier-1 shader manifest directories into `dst_dir`,
+    /// copying only referenced valid DXIL and RTS0 blobs and writing `records.aw2m` atomically.
+    /// Resolves missing or corrupt blobs across all input manifests and returns an error if any
+    /// entry's required DXIL or root-signature blob cannot be resolved (never silently dropping
+    /// Tier-1 entries from an exported bundle).
+    /// Returns `(entries_written, blobs_copied)`.
+    pub fn export_portable(src_dirs: &[PathBuf], dst_dir: &Path) -> Result<(usize, usize), Error> {
+        let mut manifests = Vec::with_capacity(src_dirs.len());
+        for dir in src_dirs {
+            manifests.push(Self::load(dir)?);
+        }
+        std::fs::create_dir_all(dst_dir).map_err(|e| io(dst_dir, e))?;
+        let mut seen_keys = HashSet::new();
+        let mut copied_dxil = HashSet::new();
+        let mut copied_rs = HashSet::new();
+        let mut records_buf = Vec::new();
+        let mut entries_written = 0usize;
+        let mut blobs_copied = 0usize;
+
+        for m in &manifests {
+            for e in &m.entries {
+                if seen_keys.contains(&e.key) {
+                    continue;
+                }
+                let dxil_bytes = if copied_dxil.contains(&e.dxil_hash) {
+                    None
+                } else {
+                    let resolved = m.dxil(e).ok().or_else(|| {
+                        manifests.iter().find_map(|other| {
+                            (!std::ptr::eq(other, m))
+                                .then(|| other.dxil(e).ok())
+                                .flatten()
+                        })
+                    });
+                    let Some(bytes) = resolved else {
+                        return Err(Error::Io(format!(
+                            "{}: Tier-1 shader entry {:032x} references missing or corrupt DXIL blob {:032x}",
+                            m.dir.display(),
+                            e.key,
+                            e.dxil_hash
+                        )));
+                    };
+                    Some(bytes)
+                };
+                let resolve_rs = |h: u128| -> Result<Vec<u8>, Error> {
+                    m.root_signature_blob(h)
+                        .ok()
+                        .or_else(|| {
+                            manifests.iter().find_map(|other| {
+                                (!std::ptr::eq(other, m))
+                                    .then(|| other.root_signature_blob(h).ok())
+                                    .flatten()
+                            })
+                        })
+                        .ok_or_else(|| {
+                            Error::Io(format!(
+                                "{}: Tier-1 shader entry {:032x} references missing root signature blob {:032x}",
+                                m.dir.display(),
+                                e.key,
+                                h
+                            ))
+                        })
+                };
+                let rs_bytes = match e.root_signature {
+                    Some(h) if !copied_rs.contains(&h) => Some((h, resolve_rs(h)?)),
+                    _ => None,
+                };
+                let lrs_bytes = match e.local_root_signature {
+                    Some(h)
+                        if !copied_rs.contains(&h)
+                            && rs_bytes.as_ref().is_none_or(|(rh, _)| *rh != h) =>
+                    {
+                        Some((h, resolve_rs(h)?))
+                    }
+                    _ => None,
+                };
+                if let Some(dxil_bytes) = dxil_bytes {
+                    let dst_p = dxil_path(dst_dir, e.dxil_hash);
+                    let valid_existing = std::fs::read(&dst_p)
+                        .ok()
+                        .is_some_and(|b| hash128(&b) == e.dxil_hash);
+                    if !valid_existing {
+                        crate::cache::write_atomic(&dst_p, &dxil_bytes)
+                            .map_err(|err| io(&dst_p, err))?;
+                    }
+                    copied_dxil.insert(e.dxil_hash);
+                    blobs_copied += 1;
+                }
+                if let Some((h, b)) = rs_bytes {
+                    let dst_p = rs_path(dst_dir, h);
+                    if std::fs::read(&dst_p).ok().as_deref() != Some(b.as_slice()) {
+                        crate::cache::write_atomic(&dst_p, &b).map_err(|err| io(&dst_p, err))?;
+                    }
+                    copied_rs.insert(h);
+                    blobs_copied += 1;
+                }
+                if let Some((h, b)) = lrs_bytes {
+                    let dst_p = rs_path(dst_dir, h);
+                    if std::fs::read(&dst_p).ok().as_deref() != Some(b.as_slice()) {
+                        crate::cache::write_atomic(&dst_p, &b).map_err(|err| io(&dst_p, err))?;
+                    }
+                    copied_rs.insert(h);
+                    blobs_copied += 1;
+                }
+                let payload = encode_entry(e);
+                records_buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                records_buf.extend_from_slice(&payload);
+                records_buf.extend_from_slice(&xxh64(&payload, 0).to_le_bytes());
+                seen_keys.insert(e.key);
+                entries_written += 1;
+            }
+        }
+
+        let dst_records = dst_dir.join(RECORDS);
+        crate::cache::write_atomic(&dst_records, &records_buf).map_err(|e| io(&dst_records, e))?;
+        Ok((entries_written, blobs_copied))
+    }
+
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self, Error> {
         let dir = dir.into();
         let path = dir.join(RECORDS);
-        let b = std::fs::read(&path).map_err(|e| io(&path, e))?;
+        let b = crate::pso_manifest::read_regular_file_nofollow(&dir, Path::new(RECORDS))
+            .map_err(|e| io(&path, e))?;
         let (entries, clean) = parse_records(&b);
         if !clean {
             log::warn!(target: "shaders", "{}: ignoring torn/corrupt tail after {} records", path.display(), entries.len());
@@ -272,20 +490,238 @@ impl Manifest {
         &self.dir
     }
 
-    /// The DXIL container of `e` (verified against its hash).
+    /// The DXIL container of `e` (refusing symlinks/non-regular files and verified against its hash).
     pub fn dxil(&self, e: &ManifestEntry) -> Result<Vec<u8>, Error> {
-        let p = dxil_path(&self.dir, e.dxil_hash);
-        let b = std::fs::read(&p).map_err(|err| io(&p, err))?;
+        let hex = format!("{:032x}", e.dxil_hash);
+        let rel = PathBuf::from("dxil").join(&hex[..2]).join(format!("{hex}.dxil"));
+        let p = self.dir.join(&rel);
+        let b = crate::pso_manifest::read_regular_file_nofollow(&self.dir, &rel)
+            .map_err(|err| io(&p, err))?;
         if hash128(&b) != e.dxil_hash {
             return Err(Error::Io(format!("{}: content hash mismatch", p.display())));
         }
         Ok(b)
     }
 
-    /// RTS0 bytes of a recorded root signature (feed to
-    /// [`ShaderPipeline::root_signature`](crate::ShaderPipeline::root_signature)).
+    /// Canonical RTS0 bytes of a recorded root signature (refusing symlinks/non-regular files and
+    /// verifying that the decoded RTS0 canonical hash matches `hash`).
     pub fn root_signature_blob(&self, hash: u128) -> Result<Vec<u8>, Error> {
-        let p = rs_path(&self.dir, hash);
-        std::fs::read(&p).map_err(|err| io(&p, err))
+        let rel = PathBuf::from("rs").join(format!("{hash:032x}.rts0"));
+        let p = self.dir.join(&rel);
+        let b = crate::pso_manifest::read_regular_file_nofollow(&self.dir, &rel)
+            .map_err(|err| io(&p, err))?;
+        let desc = crate::root_signature::RootSignatureDesc::from_blob(&b)
+            .map_err(|err| Error::Io(format!("{}: invalid RTS0 blob: {err}", p.display())))?;
+        if desc.canonical_hash() != hash {
+            return Err(Error::Io(format!(
+                "{}: root signature canonical hash mismatch",
+                p.display()
+            )));
+        }
+        Ok(desc.to_rts0())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::{CompileOptions, CompileRequest};
+    use crate::root_signature::{RootSignatureDesc, RootSignatureVersion};
+
+    #[test]
+    fn fallback_manifest_dedupes_writes_while_new_entries_stay_self_contained() {
+        let root = std::env::temp_dir().join(format!(
+            "dxil_manifest_fallback_dedupe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fallback_dir = root.join("fallback");
+        let writable_dir = root.join("writable");
+
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![],
+            static_samplers: vec![],
+            flags: 0,
+        });
+        let bundled_dxil = b"DXBC-bundled-shader";
+        let new_dxil = b"DXBC-new-shader";
+
+        let opts = CompileOptions::default();
+        {
+            let fb = ManifestWriter::open(&fallback_dir).unwrap();
+            let req = CompileRequest::new(bundled_dxil, Some(&rs), &opts);
+            assert!(fb.record(&req).unwrap());
+        }
+
+        {
+            let w = ManifestWriter::open_with_fallbacks(&writable_dir, vec![fallback_dir.clone()])
+                .unwrap();
+            let req_bundled = CompileRequest::new(bundled_dxil, Some(&rs), &opts);
+            assert!(
+                !w.record(&req_bundled).unwrap(),
+                "already-bundled shader must dedupe without disk writes"
+            );
+            assert!(
+                !writable_dir.join("dxil").exists(),
+                "warm bundled hit must not write duplicate dxil blobs"
+            );
+
+            let req_new = CompileRequest::new(new_dxil, Some(&rs), &opts);
+            assert!(w.record(&req_new).unwrap(), "new shader must be recorded");
+        }
+
+        let loaded = Manifest::load(&writable_dir).unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.dxil(&loaded.entries[0]).unwrap(), new_dxil);
+        let rs_h = loaded.entries[0].root_signature.unwrap();
+        assert!(!loaded.root_signature_blob(rs_h).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_portable_recovers_cross_manifest_and_errors_on_missing_or_corrupt_blobs() {
+        let root = std::env::temp_dir().join(format!(
+            "dxil_manifest_export_strict_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src1 = root.join("src1");
+        let src2 = root.join("src2");
+        let dst = root.join("dst");
+
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![],
+            static_samplers: vec![],
+            flags: 0,
+        });
+        let dxil_bytes = b"DXBC-rt-visible-fn";
+        let dxil_h = hash128(dxil_bytes);
+        let rs_h = rs.hash();
+        let opts = CompileOptions::default();
+
+        {
+            let w1 = ManifestWriter::open(&src1).unwrap();
+            let req = CompileRequest::new(dxil_bytes, Some(&rs), &opts);
+            assert!(w1.record(&req).unwrap());
+        }
+        {
+            let w2 = ManifestWriter::open(&src2).unwrap();
+            let req = CompileRequest::new(dxil_bytes, Some(&rs), &opts);
+            assert!(w2.record(&req).unwrap());
+        }
+
+        // 1. Corrupt DXIL in src1 alone must fail export instead of silently dropping the entry.
+        std::fs::write(dxil_path(&src1, dxil_h), b"CORRUPT").unwrap();
+        let err = Manifest::export_portable(std::slice::from_ref(&src1), &dst)
+            .expect_err("corrupt DXIL must fail Tier-1 export");
+        assert!(format!("{err}").contains("missing or corrupt DXIL"));
+        assert!(!dst.join(RECORDS).exists());
+
+        // 2. Missing RS blob in src2 alone must also fail export.
+        let src_missing_rs = root.join("src_missing_rs");
+        {
+            let w = ManifestWriter::open(&src_missing_rs).unwrap();
+            let req = CompileRequest::new(dxil_bytes, Some(&rs), &opts);
+            assert!(w.record(&req).unwrap());
+        }
+        std::fs::remove_file(rs_path(&src_missing_rs, rs_h)).unwrap();
+        let err = Manifest::export_portable(std::slice::from_ref(&src_missing_rs), &dst)
+            .expect_err("missing RS blob must fail Tier-1 export");
+        assert!(format!("{err}").contains("missing root signature"));
+
+        // 3. Merging [src1 (corrupt DXIL), src2 (valid DXIL)] recovers cross-manifest and replaces
+        //    any corrupt blob already sitting in dst.
+        let dst_dxil = dxil_path(&dst, dxil_h);
+        std::fs::create_dir_all(dst_dxil.parent().unwrap()).unwrap();
+        std::fs::write(&dst_dxil, b"CORRUPT_DST").unwrap();
+
+        let (entries, blobs) = Manifest::export_portable(&[src1, src2], &dst).unwrap();
+        assert_eq!(entries, 1);
+        assert_eq!(blobs, 2);
+        let exported = Manifest::load(&dst).unwrap();
+        assert_eq!(exported.entries.len(), 1);
+        assert_eq!(exported.dxil(&exported.entries[0]).unwrap(), dxil_bytes);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_portable_rejects_symlinked_and_forged_root_signature_blobs() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "dxil_manifest_security_symlink_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let outside = root.join("outside_secret.txt");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&outside, b"SENSITIVE_HOST_FILE_CONTENTS").unwrap();
+
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![],
+            static_samplers: vec![],
+            flags: 0,
+        });
+        let other_rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![],
+            static_samplers: vec![],
+            flags: crate::root_signature::flags::ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        });
+        let dxil_bytes = b"DXBC-sec-test-shader";
+        let dxil_h = hash128(dxil_bytes);
+        let rs_h = rs.hash();
+        let opts = CompileOptions::default();
+
+        {
+            let w = ManifestWriter::open(&src).unwrap();
+            let req = CompileRequest::new(dxil_bytes, Some(&rs), &opts);
+            assert!(w.record(&req).unwrap());
+        }
+        let rs_file = rs_path(&src, rs_h);
+        let valid_rs_bytes = std::fs::read(&rs_file).unwrap();
+
+        // 1. Symlinked leaf rs/<hash>.rts0 pointing outside the manifest must be rejected.
+        std::fs::remove_file(&rs_file).unwrap();
+        symlink(&outside, &rs_file).unwrap();
+        assert!(Manifest::load(&src).unwrap().root_signature_blob(rs_h).is_err());
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
+        assert!(!rs_path(&dst, rs_h).exists());
+
+        // 2. Non-RTS0 regular file or valid RTS0 with mismatched hash must be rejected.
+        std::fs::remove_file(&rs_file).unwrap();
+        std::fs::write(&rs_file, b"NOT_AN_RTS0_BLOB").unwrap();
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
+        std::fs::write(&rs_file, other_rs.desc().to_rts0()).unwrap();
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
+
+        // 3. Symlinked intermediate `rs/` directory must be rejected even if target bytes are valid.
+        let ext_rs_dir = root.join("ext_rs_dir");
+        std::fs::create_dir_all(&ext_rs_dir).unwrap();
+        std::fs::write(ext_rs_dir.join(format!("{rs_h:032x}.rts0")), &valid_rs_bytes).unwrap();
+        std::fs::remove_dir_all(src.join("rs")).unwrap();
+        symlink(&ext_rs_dir, src.join("rs")).unwrap();
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
+
+        // 4. Restore valid `rs/`, then symlink `dxil/<xx>/<hash>.dxil` -> must be rejected too.
+        std::fs::remove_file(src.join("rs")).unwrap();
+        std::fs::create_dir_all(src.join("rs")).unwrap();
+        std::fs::write(&rs_file, &valid_rs_bytes).unwrap();
+        let ext_dxil = root.join("ext_valid.dxil");
+        std::fs::write(&ext_dxil, dxil_bytes).unwrap();
+        let dxil_file = dxil_path(&src, dxil_h);
+        std::fs::remove_file(&dxil_file).unwrap();
+        symlink(&ext_dxil, &dxil_file).unwrap();
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

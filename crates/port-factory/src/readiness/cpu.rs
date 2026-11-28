@@ -98,6 +98,7 @@ impl CpuScan {
             self.decoded += 1;
             let mn = ins.mnemonic();
             let finding = match instruction_lowering(&ins) {
+                InstructionLowering::Arm64 => continue,
                 InstructionLowering::MmxDispatch if !has_mmx_handler(&ins) => {
                     Finding::Unimplemented
                 }
@@ -111,7 +112,6 @@ impl CpuScan {
                 _ if matches!(ins.encoding(), EncodingKind::EVEX | EncodingKind::MVEX) => {
                     Finding::UnverifiedForm
                 }
-                InstructionLowering::Arm64 => continue,
                 _ if matches!(
                     mn,
                     Mnemonic::Int3

@@ -675,9 +675,7 @@ impl Tr<'_> {
         }
         self.xdef(d);
         if yh_dst.is_some() {
-            let bit = 1u16 << d;
-            self.ymm_clean &= !bit;
-            self.ymm_dirty_pending |= bit;
+            self.mark_ymm_hi_written(d);
         } else {
             self.write_ymm_hi(d, vd_hi);
         }
@@ -821,9 +819,7 @@ impl Tr<'_> {
         if let Some(vy) = self.yh_reg(d) {
             self.vec256_mem_op(k, op, true, vd, vy);
             self.xdef(d);
-            let bit = 1u16 << d;
-            self.ymm_clean &= !bit;
-            self.ymm_dirty_pending |= bit;
+            self.mark_ymm_hi_written(d);
         } else {
             self.vec256_mem_op(k, op, true, vd, 0);
             self.xdef(d);
@@ -853,9 +849,7 @@ impl Tr<'_> {
         }
         self.xdef(d);
         if yh_dst.is_some() {
-            let bit = 1u16 << d;
-            self.ymm_clean &= !bit;
-            self.ymm_dirty_pending |= bit;
+            self.mark_ymm_hi_written(d);
         } else {
             self.write_ymm_hi(d, vd_hi);
         }
@@ -882,13 +876,14 @@ impl Tr<'_> {
                 self.xdef(d);
                 if let Some(vy) = yh_dst {
                     self.ysrc(vy, s2);
-                    let bit = 1u16 << d;
-                    self.ymm_clean &= !bit;
-                    self.ymm_dirty_pending |= bit;
+                    self.mark_ymm_hi_written(d);
                 } else {
                     self.ysrc(0, s2);
                     self.write_ymm_hi(d, 0);
                 }
+            } else {
+                // Self-move `vmovdqa ymm, ymm` is still a VEX-256 write that zeros ZMM[511:256].
+                self.clear_zmm_hi(d);
             }
             return;
         }
@@ -907,9 +902,7 @@ impl Tr<'_> {
         }
         self.xdef(d);
         if yh_dst.is_some() {
-            let bit = 1u16 << d;
-            self.ymm_clean &= !bit;
-            self.ymm_dirty_pending |= bit;
+            self.mark_ymm_hi_written(d);
         } else {
             self.write_ymm_hi(d, vd_hi);
         }

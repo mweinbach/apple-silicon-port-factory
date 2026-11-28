@@ -125,9 +125,10 @@ impl Cpu {
         self.jx.mxcsr
     }
 
-    /// Write `self.ymm_hi[d] = v` and maintain the `self.jx.ymm_dirty` bitmask incrementally.
+    /// Write `self.ymm_hi[d] = v` and maintain `self.jx.ymm_dirty` without clearing
+    /// `Avx512State::zmm_hi[d]` (used by `avx512::write_zmm_vl` and `xrstor` of YMM only).
     #[inline(always)]
-    pub(super) fn set_ymm_hi(&mut self, d: usize, v: u128) {
+    pub(super) fn set_ymm_hi_only(&mut self, d: usize, v: u128) {
         self.ymm_hi[d] = v;
         if v != 0 {
             self.jx.ymm_dirty |= 1u16 << d;
@@ -136,18 +137,43 @@ impl Cpu {
         }
     }
 
-    /// Zero `self.ymm_hi[d]` and clear bit `d` in `self.jx.ymm_dirty`.
+    /// Zero `self.ymm_hi[d]` and clear bit `d` in `self.jx.ymm_dirty` without touching
+    /// `Avx512State::zmm_hi[d]` (used by `avx512::write_zmm_vl`).
     #[inline(always)]
-    pub(super) fn clear_ymm_hi_reg(&mut self, d: usize) {
+    pub(super) fn clear_ymm_hi_reg_only(&mut self, d: usize) {
         self.ymm_hi[d] = 0;
         self.jx.ymm_dirty &= !(1u16 << d);
     }
 
-    /// Zero all 16 `self.ymm_hi` upper halves (`vzeroupper`/`vzeroall`) and clear `self.jx.ymm_dirty`.
+    /// Write `self.ymm_hi[d] = v` for a VEX-256 instruction: maintains `self.jx.ymm_dirty`
+    /// incrementally and zeroes architectural `ZMM[d][511:256]` (`Avx512State::zmm_hi[d]`).
+    #[inline(always)]
+    pub(super) fn set_ymm_hi(&mut self, d: usize, v: u128) {
+        self.set_ymm_hi_only(d, v);
+        if (self.jx.zmm_hi_dirty & (1u16 << d)) != 0 {
+            super::avx512::clear_zmm_hi_reg(self, d);
+        }
+    }
+
+    /// Zero `self.ymm_hi[d]` for a VEX-128 instruction: clears bit `d` in `self.jx.ymm_dirty`
+    /// and zeroes architectural `ZMM[d][511:256]` (`Avx512State::zmm_hi[d]`).
+    #[inline(always)]
+    pub(super) fn clear_ymm_hi_reg(&mut self, d: usize) {
+        self.clear_ymm_hi_reg_only(d);
+        if (self.jx.zmm_hi_dirty & (1u16 << d)) != 0 {
+            super::avx512::clear_zmm_hi_reg(self, d);
+        }
+    }
+
+    /// Zero all 16 `self.ymm_hi` and `Avx512State::zmm_hi` upper halves (`vzeroupper`/`vzeroall`)
+    /// and clear `self.jx.ymm_dirty` / `self.jx.zmm_hi_dirty`.
     #[inline(always)]
     pub(super) fn clear_all_ymm_hi(&mut self) {
         self.ymm_hi = [0; 16];
         self.jx.ymm_dirty = 0;
+        if self.jx.zmm_hi_dirty != 0 {
+            super::avx512::clear_all_zmm_hi(self);
+        }
     }
 
     pub fn new_zeroed() -> Self {

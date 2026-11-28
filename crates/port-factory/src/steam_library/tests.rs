@@ -1427,6 +1427,8 @@ fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
             shader_limit: None,
             max_aot_functions: 0,
             bundle_shader_cache_from: None,
+            pso_manifest_from: None,
+            prewarm_host_pso_cache: false,
         },
     )
     .unwrap();
@@ -1568,6 +1570,8 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
             shader_limit: None,
             max_aot_functions: 0,
             bundle_shader_cache_from: None,
+            pso_manifest_from: None,
+            prewarm_host_pso_cache: false,
         },
     )
     .unwrap();
@@ -1799,4 +1803,59 @@ fn rejects_unsafe_acquire_manifest_ids_and_escapes_all_launcher_template_fields(
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains(payload), "expected literal payload printed: {stdout}");
     assert!(stdout.contains("Steam AppID            : \n"), "{stdout}");
+}
+
+#[test]
+fn bundle_verify_checks_bundled_pso_manifest_integrity() {
+    use dxil_metal::hash::hash128;
+    use dxil_metal::pso_manifest::{
+        blob_path, encode_framed_payload, encode_recipe, write_atomic_once, PsoRecipe, RECORDS_FILE,
+    };
+
+    let tmp = make_temp_dir("verify_pso_manifest");
+    let app = tmp.path().join("PsoTest.app");
+    let res = app.join("Contents/Resources");
+    let macos = app.join("Contents/MacOS");
+    let pso_dir = res.join("ShaderCache/pso/pso_manifest");
+    fs::create_dir_all(&macos).unwrap();
+    fs::create_dir_all(&pso_dir).unwrap();
+    fs::write(
+        app.join("Contents/Info.plist"),
+        generate_info_plist("PsoTest", "PsoTest", "1"),
+    )
+    .unwrap();
+
+    let rs = b"RTS0_BUNDLE_TEST";
+    let cs = b"DXBC_BUNDLE_TEST";
+    let rs_h = hash128(rs);
+    let cs_h = hash128(cs);
+    write_atomic_once(&blob_path(&pso_dir, rs_h), rs).unwrap();
+    write_atomic_once(&blob_path(&pso_dir, cs_h), cs).unwrap();
+    let rec = encode_framed_payload(&encode_recipe(&PsoRecipe::Compute {
+        rs_hash: rs_h,
+        cs_hash: cs_h,
+        pin_tg: true,
+        immut_opt: true,
+    }));
+    fs::write(pso_dir.join(RECORDS_FILE), &rec).unwrap();
+
+    let ok_rep = verify_app_bundle(&app).unwrap();
+    let pso_check = ok_rep
+        .checks
+        .iter()
+        .find(|c| c.name == "pso_manifest")
+        .expect("pso_manifest check must be present");
+    assert_eq!(pso_check.status, BundleCheckStatus::Pass, "{pso_check:?}");
+    assert!(pso_check.detail.contains("1 portable PSO recipe"), "{pso_check:?}");
+
+    // Delete one referenced blob and verify `bundle-verify` catches the broken manifest.
+    fs::remove_file(blob_path(&pso_dir, cs_h)).unwrap();
+    let bad_rep = verify_app_bundle(&app).unwrap();
+    let bad_check = bad_rep
+        .checks
+        .iter()
+        .find(|c| c.name == "pso_manifest")
+        .expect("pso_manifest check must be present");
+    assert_eq!(bad_check.status, BundleCheckStatus::Fail, "{bad_check:?}");
+    assert!(bad_check.detail.contains("1 missing"), "{bad_check:?}");
 }
