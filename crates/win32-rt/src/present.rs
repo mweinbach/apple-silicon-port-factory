@@ -110,6 +110,7 @@ pub fn on_present_with_sync(api: PresentApi, hwnd: usize, present_ns: u64, sync_
     }
 
     crate::hitch::on_present(frame, present_ns);
+    crate::slstub::on_present();
 
     if let Some(script) = std::env::var_os("PORT_INPUT_SCRIPT")
         .or_else(|| std::env::var_os("AW2_AUTO_PLAY_SCRIPT"))

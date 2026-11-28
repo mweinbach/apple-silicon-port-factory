@@ -302,6 +302,7 @@ struct TaggedBuf {
     res_size: [u32; 2],
     extent: SlExtent,
     lifecycle: u32,
+    present_epoch: u32,
 }
 
 /// Owned D3D12 snapshot texture allocated by `slSetTag` for `eOnlyValidNow` volatile inputs.
@@ -402,9 +403,39 @@ impl Default for SlState {
     }
 }
 
+/// Namespace tag separating Streamline viewport temporal-scaler histories from
+/// other upscaler bridges (`0` = shared default context).
+const STREAMLINE_CONTEXT_TAG: u64 = 0x534C_0000_0000_0000;
+
+#[inline]
+fn streamline_context_id(vp_id: u32) -> u64 {
+    STREAMLINE_CONTEXT_TAG | (vp_id as u64)
+}
+
+static STATE: OnceLock<Mutex<SlState>> = OnceLock::new();
+
 fn state() -> &'static Mutex<SlState> {
-    static S: OnceLock<Mutex<SlState>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(SlState::default()))
+    STATE.get_or_init(|| Mutex::new(SlState::default()))
+}
+
+/// Expire frame/present-scoped Streamline global resource tags when a swapchain
+/// frame finishes presenting (`crate::present::on_present_with_sync`).
+///
+/// Snapshot backing rings (`volatile_snapshots`) stay pooled for reuse across
+/// frames until `slFreeResources` / `slShutdown` or an explicit null untag.
+pub(crate) fn on_present() {
+    let Some(m) = STATE.get() else {
+        return;
+    };
+    let mut st = m.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in st.viewports.values_mut() {
+        entry.tags.retain(|_, b| {
+            !matches!(
+                b.lifecycle,
+                LIFECYCLE_ONLY_VALID_NOW | LIFECYCLE_VALID_UNTIL_PRESENT
+            )
+        });
+    }
 }
 
 #[inline]
@@ -540,6 +571,7 @@ unsafe fn read_resource_tag(tag_ptr: *const SlResourceTag) -> (u32, u32, Option<
             res_size: [res.width, res.height],
             extent: tag.extent,
             lifecycle: tag.lifecycle,
+            present_epoch: crate::present::present_count(),
         }),
     )
 }
@@ -695,6 +727,9 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
         st.dlss_loaded = dlss_loaded;
         std::mem::take(&mut st.viewports)
     };
+    for &vp_id in dropped_viewports.keys() {
+        crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
+    }
     drop(dropped_viewports);
     log::info!(
         "sl.interposer (builtin): slInit(sdk={sdk_version:#x}, render_api={render_api}) -> eOk (kFeatureDLSS MetalFX bridge loaded={dlss_loaded})"
@@ -708,6 +743,9 @@ pub unsafe extern "win64" fn slShutdown() -> i32 {
         st.dlss_loaded = false;
         std::mem::take(&mut st.viewports)
     };
+    for &vp_id in dropped_viewports.keys() {
+        crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
+    }
     drop(dropped_viewports);
     OK
 }
@@ -783,6 +821,7 @@ pub unsafe extern "win64" fn slAllocateResources(
 pub unsafe extern "win64" fn slFreeResources(feature: u32, vp: *const u32) -> i32 {
     let dropped = if feature == K_FEATURE_DLSS {
         let vp_id = read_viewport_id(vp as *const c_void);
+        crate::d3d12::cmdlist::evict_temporal_scaler_context(streamline_context_id(vp_id));
         let mut st = state().lock().unwrap();
         st.viewports.remove(&vp_id)
     } else {
@@ -1045,12 +1084,15 @@ pub unsafe extern "win64" fn slEvaluateFeature(
     }
 
     let frame_idx = read_frame_index(frame);
+    let cur_epoch = crate::present::present_count();
     let (opts, consts, mut tags, first_eval, should_log) = {
         let mut st = state().lock().unwrap();
         let entry = st.viewports.entry(vp_id).or_insert_with(|| ViewportState {
             first_eval: true,
             ..Default::default()
         });
+        // Defense-in-depth expiration: discard any global tag tagged in a previous Present epoch.
+        entry.tags.retain(|_, b| b.present_epoch == cur_epoch);
         let opts = local_opts.unwrap_or(entry.opts);
         let consts = local_consts
             .or_else(|| entry.consts_by_frame.get(&frame_idx).copied())
@@ -1108,6 +1150,7 @@ pub unsafe extern "win64" fn slEvaluateFeature(
     }
 
     let desc = build_dlss_temporal_desc(
+        vp_id,
         color_in,
         color_out,
         depth,
@@ -1180,6 +1223,7 @@ pub unsafe extern "win64" fn slEvaluateFeature(
 
 #[allow(clippy::too_many_arguments)]
 fn build_dlss_temporal_desc<F>(
+    vp_id: u32,
     color_in: TaggedBuf,
     color_out: TaggedBuf,
     depth: Option<TaggedBuf>,
@@ -1261,6 +1305,7 @@ where
         && render_size != color_tex_dims;
 
     crate::d3d12::cmdlist::TemporalUpscaleDesc {
+        context_id: streamline_context_id(vp_id),
         output: color_out.native as *mut c_void,
         color: color_in.native as *mut c_void,
         depth: depth.map_or(std::ptr::null_mut(), |b| b.native as *mut c_void),
@@ -1601,24 +1646,28 @@ mod tests {
             res_size: [1920, 1080],
             extent: SlExtent { top: 4, left: 8, width: 1280, height: 720 },
             lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+            present_epoch: 0,
         };
         let color_out = TaggedBuf {
             native: 0x2000,
             res_size: [1920, 1080],
             extent: SlExtent { top: 0, left: 0, width: 1920, height: 1080 },
             lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+            present_epoch: 0,
         };
         let depth = TaggedBuf {
             native: 0x3000,
             res_size: [1920, 1080],
             extent: SlExtent { top: 4, left: 8, width: 1280, height: 720 },
             lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+            present_epoch: 0,
         };
         let mvec = TaggedBuf {
             native: 0x4000,
             res_size: [1920, 1080],
             extent: SlExtent { top: 0, left: 0, width: 1920, height: 1080 },
             lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+            present_epoch: 0,
         };
         let opts = DlssOpts {
             mode: 3,
@@ -1638,6 +1687,7 @@ mod tests {
             motion_vectors_jittered: true,
         };
         let desc = build_dlss_temporal_desc(
+            1,
             color_in,
             color_out,
             Some(depth),
@@ -1649,6 +1699,23 @@ mod tests {
             true,
             |_| None,
         );
+        let desc_vp2 = build_dlss_temporal_desc(
+            2,
+            color_in,
+            color_out,
+            Some(depth),
+            Some(mvec),
+            None,
+            None,
+            opts,
+            consts,
+            true,
+            |_| None,
+        );
+        assert_eq!(desc.context_id, streamline_context_id(1));
+        assert_eq!(desc_vp2.context_id, streamline_context_id(2));
+        assert_ne!(desc.context_id, desc_vp2.context_id);
+        assert_ne!(desc.context_id, 0);
         assert_eq!(desc.render_size, [1280, 720]);
         assert_eq!(desc.upscale_size, [1920, 1080]);
         assert_eq!(desc.color_origin, [8, 4]); // [left, top]
@@ -2060,6 +2127,86 @@ mod tests {
             cs::flush();
             Obj::get(q_obj).q.wait_idle();
             com_release(q_ptr);
+        }
+    }
+
+    #[test]
+    fn sl_present_expires_present_scoped_tags() {
+        unsafe {
+            assert_eq!(slInit(std::ptr::null(), 0), OK);
+            let vp = SlViewportHandle { base: mk_base(VIEWPORT_HANDLE_TYPE, 1), value: 11 };
+            let mk_res = |ptr: usize| SlResource {
+                base: mk_base(guid("3a9d70cf-2418-4b72-8391-13f8721c7261"), 1),
+                res_type: 0,
+                _pad0: [0; 7],
+                native: ptr as *mut c_void,
+                memory: std::ptr::null_mut(),
+                view: std::ptr::null_mut(),
+                state: 0,
+                width: 1280,
+                height: 720,
+                native_format: 0,
+            };
+            let r_in = mk_res(0x1000);
+            let r_out = mk_res(0x2000);
+            let r_exp = mk_res(0x5000);
+            let tags = [
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_in,
+                    buf_type: K_BUFFER_TYPE_SCALING_INPUT_COLOR,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+                    extent: SlExtent { top: 0, left: 0, width: 1280, height: 720 },
+                },
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_out,
+                    buf_type: K_BUFFER_TYPE_SCALING_OUTPUT_COLOR,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+                    extent: SlExtent { top: 0, left: 0, width: 1920, height: 1080 },
+                },
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_exp,
+                    buf_type: K_BUFFER_TYPE_EXPOSURE,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+                    extent: SlExtent { top: 0, left: 0, width: 1, height: 1 },
+                },
+            ];
+            assert_eq!(
+                slSetTag(&vp as *const _ as *const u32, tags.as_ptr() as *const c_void, tags.len() as u32, std::ptr::null_mut()),
+                OK
+            );
+            {
+                let st = state().lock().unwrap();
+                let entry = st.viewports.get(&11).unwrap();
+                assert_eq!(entry.tags.len(), 3);
+            }
+
+            // Presenting advances the frame boundary and expires all `eValidUntilPresent` tags.
+            crate::present::on_present(crate::present::PresentApi::D3d12, 0, 0);
+            {
+                let st = state().lock().unwrap();
+                let entry = st.viewports.get(&11).unwrap();
+                assert!(
+                    entry.tags.is_empty(),
+                    "eValidUntilPresent tags must be cleared on Present so stale pointers cannot carry into the next frame"
+                );
+            }
+
+            // Re-tagging only color/output on the next frame must not resurrect the old exposure tag.
+            assert_eq!(
+                slSetTag(&vp as *const _ as *const u32, tags.as_ptr() as *const c_void, 2, std::ptr::null_mut()),
+                OK
+            );
+            {
+                let st = state().lock().unwrap();
+                let entry = st.viewports.get(&11).unwrap();
+                assert!(entry.tags.contains_key(&K_BUFFER_TYPE_SCALING_INPUT_COLOR));
+                assert!(entry.tags.contains_key(&K_BUFFER_TYPE_SCALING_OUTPUT_COLOR));
+                assert!(!entry.tags.contains_key(&K_BUFFER_TYPE_EXPOSURE));
+            }
+            assert_eq!(slShutdown(), OK);
         }
     }
 }

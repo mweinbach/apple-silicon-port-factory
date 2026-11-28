@@ -398,6 +398,7 @@ fn build_temporal_desc(
     let reactive_ptr = p.pResponsivePixelMaskTexture as *mut c_void;
 
     crate::d3d12::cmdlist::TemporalUpscaleDesc {
+        context_id: 0,
         output: p.pOutputTexture as *mut c_void,
         color: p.pColorTexture as *mut c_void,
         depth: p.pDepthTexture as *mut c_void,

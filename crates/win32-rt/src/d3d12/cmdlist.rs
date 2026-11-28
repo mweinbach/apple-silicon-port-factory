@@ -905,7 +905,13 @@ pub fn temporal_upscale_enabled() -> bool {
     d3d12_metal::metal::metalfx::is_temporal_enabled()
 }
 
+/// Evict all cached `MTL4FXTemporalScaler` history entries associated with `context_id`.
+pub fn evict_temporal_scaler_context(context_id: u64) {
+    d3d12_metal::metal::metalfx::evict_temporal_scaler_context(context_id);
+}
+
 pub struct TemporalUpscaleDesc {
+    pub context_id: u64,
     pub output: *mut c_void,
     pub color: *mut c_void,
     pub depth: *mut c_void,
@@ -957,6 +963,7 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
     };
     let exposure = if desc.exposure.is_null() { None } else { res_arc(desc.exposure) };
     let reactive = if desc.reactive_mask.is_null() { None } else { res_arc(desc.reactive_mask) };
+    let context_id = desc.context_id;
     let render_size = desc.render_size;
     let upscale_size = desc.upscale_size;
     let jitter_offset = desc.jitter_offset;
@@ -982,6 +989,7 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
             render_size,
             upscale_size,
         );
+        params.context_id = context_id;
         params.exposure = exposure.as_deref();
         params.reactive_mask = reactive.as_deref();
         params.jitter_offset = jitter_offset;
