@@ -1192,6 +1192,10 @@ fn build_child_runner_command(
     command.env("PORT_CHILD_CMDLINE", effective_cmdline);
     command.env("PORT_CHILD_CWD", child_cwd_win);
     command.env("PORT_CHILD_ENV", pr::encode_env_list(child_env_vars));
+    let protected_native = crate::path::encode_protected_native();
+    if !protected_native.is_empty() {
+        command.env("PORT_CHILD_PROTECTED_NATIVE", protected_native);
+    }
     command.env("PORT_NO_BASE_RETRY", "1");
     if headless {
         command.env("PORT_HEADLESS", "1");
@@ -4594,6 +4598,60 @@ pub(crate) mod tests {
         )
         .expect("decode PORT_CHILD_ENV");
         assert_eq!(decoded, guest_vars);
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[test]
+    fn child_runner_command_propagates_protected_native_files_and_subtrees() {
+        let _prot_guard = crate::path::tests::snapshot_protected_native_for_test();
+        let tmp = std::env::temp_dir().join(format!(
+            "port-child-protected-native-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let game_dir = tmp.join("Game");
+        let subtree_dir = tmp.join("HostSubtree");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::create_dir_all(&subtree_dir).unwrap();
+        let manifest_file = tmp.join("explicit_game.toml");
+        let native_dylib = game_dir.join("libcustom_mod.dylib");
+        std::fs::write(&manifest_file, "[app]\nid = \"t\"\n").unwrap();
+        std::fs::write(&native_dylib, b"stub").unwrap();
+
+        crate::path::protect_native_file(&manifest_file);
+        crate::path::protect_native_file(&native_dylib);
+        crate::path::protect_native_subtree(&subtree_dir);
+
+        let cmd = build_child_runner_command(
+            std::path::Path::new("/usr/bin/true"),
+            std::path::Path::new("/tmp/guest.exe"),
+            "C:\\guest.exe",
+            "\"C:\\guest.exe\"",
+            "C:\\",
+            &[],
+            true,
+        );
+        let encoded = cmd
+            .get_envs()
+            .find(|(k, _)| k.to_string_lossy() == "PORT_CHILD_PROTECTED_NATIVE")
+            .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+            .expect("build_child_runner_command must propagate PORT_CHILD_PROTECTED_NATIVE");
+
+        // Drop parent protection set (simulating a fresh child process) and restore from env.
+        drop(_prot_guard);
+        let _child_guard = crate::path::tests::snapshot_protected_native_for_test();
+        assert!(!crate::path::is_protected_host_write(&manifest_file));
+        assert!(!crate::path::is_protected_host_write(&native_dylib));
+
+        let restored = crate::path::apply_encoded_protected_native(&encoded);
+        assert!(restored >= 3);
+        assert!(crate::path::is_protected_host_write(&manifest_file));
+        assert!(crate::path::is_protected_host_write(&native_dylib));
+        assert!(crate::path::is_protected_host_remove_or_rename(&native_dylib));
+        assert!(crate::path::is_protected_host_write(&subtree_dir.join("any.bin")));
+        assert!(!crate::path::is_protected_host_write(&game_dir.join("save.dat")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(not(target_os = "ios"))]

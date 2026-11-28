@@ -1398,10 +1398,25 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         }
     }
     let child_process_mode = std::env::var_os("PORT_CHILD_PROCESS").is_some_and(|v| v == "1");
-    let (manifest, manifest_dir) = match target::discover_with_path(args.manifest_path.as_deref()) {
-        Some((m, path)) => (Some(m), path.parent().map(|d| d.to_path_buf())),
-        None => (None, None),
-    };
+    if let Ok(encoded_protected) = std::env::var("PORT_CHILD_PROTECTED_NATIVE") {
+        std::env::remove_var("PORT_CHILD_PROTECTED_NATIVE");
+        let n = w::path::apply_encoded_protected_native(&encoded_protected);
+        if n > 0 {
+            log::info!(
+                "port-runner: inherited {n} protected native path(s) from parent process"
+            );
+        }
+    }
+    let (manifest, manifest_dir, manifest_path) =
+        match target::discover_with_path(args.manifest_path.as_deref()) {
+            Some((m, path)) => (Some(m), path.parent().map(|d| d.to_path_buf()), Some(path)),
+            None => (None, None, None),
+        };
+    if let Some(ref mp) = manifest_path {
+        // Protect explicit `--manifest` / `PORT_MANIFEST` files before guest execution so
+        // neither the parent guest nor any guest-spawned child can tamper with them.
+        w::path::protect_native_file(mp);
+    }
     let temp_static_aot_stage = apply_startup_manifest_knobs(
         &mut args,
         manifest.as_ref(),

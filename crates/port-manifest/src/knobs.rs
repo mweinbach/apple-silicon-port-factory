@@ -1403,6 +1403,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["port-loader", "win32-rt", "x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_CHILD_PROTECTED_NATIVE",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "",
+        description: "Internal encoded list of parent-protected native files and subtrees inherited by guest-spawned child processes.",
+        affects_aot_key: false,
+        crates: &["port-loader", "win32-rt"],
+    },
+    KnobSpec {
         name: "PORT_CHILD_STDIO",
         aliases: &[],
         kind: KnobType::Bool,

@@ -768,6 +768,49 @@ pub fn protect_native_file(file_path: &Path) {
     }
 }
 
+/// Serialize all currently protected native files and subtrees for propagation across
+/// `CreateProcessW` -> child `port-runner` (so guest-spawned children cannot mutate
+/// explicit `--manifest` files, configured `[native_modules]` dylibs, or their
+/// transitive dependencies even when the child does not rediscover the parent manifest).
+pub fn encode_protected_native() -> String {
+    let set = protected_native().read().unwrap_or_else(|e| e.into_inner());
+    let mut pairs: Vec<(String, String)> =
+        Vec::with_capacity(set.files.len() + set.subtrees.len());
+    for f in &set.files {
+        pairs.push(("F".to_string(), f.to_string_lossy().into_owned()));
+    }
+    for d in &set.subtrees {
+        pairs.push(("D".to_string(), d.to_string_lossy().into_owned()));
+    }
+    crate::process::encode_env_list(&pairs)
+}
+
+/// Apply a serialized protected-native list produced by [`encode_protected_native`] into
+/// this process's `ProtectedNativeSet`, returning the number of entries registered.
+pub fn apply_encoded_protected_native(raw: &str) -> usize {
+    let Some(pairs) = crate::process::decode_env_list(raw) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for (kind, path_str) in pairs {
+        if path_str.is_empty() {
+            continue;
+        }
+        match kind.as_str() {
+            "F" => {
+                protect_native_file(Path::new(&path_str));
+                count += 1;
+            }
+            "D" => {
+                protect_native_subtree(Path::new(&path_str));
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
 /// True if `host` (following symlinks or via its canonical parent or inode) targets a
 /// protected native runner file or protected bundle subtree that guest VFS operations must
 /// not create, write, truncate, modify attributes on, or overwrite.
