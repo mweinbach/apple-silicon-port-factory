@@ -26,6 +26,7 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 // ============================================================================
 
 pub const MF_E_UNSUPPORTED_TIME_FORMAT: HRESULT = 0xC00D_36F6u32 as HRESULT;
+pub const MF_E_END_OF_STREAM: HRESULT = 0xC00D_3E84u32 as HRESULT;
 pub const MF_E_TOPO_UNSUPPORTED: HRESULT = 0xC00D_5214u32 as HRESULT;
 pub const MF_E_CLOCK_NO_TIME_SOURCE: HRESULT = 0xC00D_9C41u32 as HRESULT;
 pub const MF_E_CLOCK_NOT_SIMPLE: HRESULT = 0xC00D_9C43u32 as HRESULT;
@@ -71,6 +72,7 @@ pub const ME_MEDIA_SAMPLE: u32 = 213;
 pub const ME_STREAM_SINK_STARTED: u32 = 301;
 pub const ME_STREAM_SINK_STOPPED: u32 = 302;
 pub const ME_STREAM_SINK_PAUSED: u32 = 303;
+pub const ME_STREAM_SINK_REQUEST_SAMPLE: u32 = 305;
 pub const ME_STREAM_SINK_MARKER: u32 = 306;
 
 // MF_TOPOSTATUS values (mfapi.h)
@@ -84,6 +86,9 @@ pub const MF_TOPONODE_SOURCE: Guid = guid("835c58ec-e075-4bc7-bcba-4de000df9ae6"
 pub const MF_TOPONODE_PRESENTATION_DESCRIPTOR: Guid = guid("835c58ed-e075-4bc7-bcba-4de000df9ae6");
 pub const MF_TOPONODE_STREAM_DESCRIPTOR: Guid = guid("835c58ee-e075-4bc7-bcba-4de000df9ae6");
 pub const MF_TOPONODE_STREAMID: Guid = guid("14932f9b-9087-4bb4-8412-5167145cbe04");
+pub const MF_SAMPLEGRABBERSINK_IGNORE_CLOCK: Guid = guid("0efda2c0-2b69-4e2e-ab8d-46dcbff7d25d");
+pub const MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET: Guid =
+    guid("62e3d776-8100-4e03-a6e8-bd3857ac9c47");
 
 // Interface IDs (verified against mfidl.h)
 pub const IID_IMFTopologyNode: Guid = guid("83cf873a-f6da-4bc8-823f-bacfd55dc430");

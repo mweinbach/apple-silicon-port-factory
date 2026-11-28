@@ -26,15 +26,17 @@ use super::{
     IID_IMFMediaSource, IID_IMFMediaStream, IID_IMFPresentationClock,
     IID_IMFPresentationTimeSource, IID_IMFStreamSink, IID_IMFTopology, MFSESSIONCAP_PAUSE,
     MFSESSIONCAP_START, MFSESSION_GETFULLTOPOLOGY_CURRENT, MFSESSION_SETTOPOLOGY_IMMEDIATE,
-    MF_E_CLOCK_NOT_SIMPLE, MF_E_CLOCK_NO_TIME_SOURCE, MF_E_TOPO_UNSUPPORTED,
-    MF_E_UNSUPPORTED_TIME_FORMAT, MF_EVENT_TOPOLOGY_STATUS, MF_TOPOLOGY_OUTPUT_NODE, MF_TOPOLOGY_SOURCESTREAM_NODE,
-    MF_TOPOLOGY_TEE_NODE, MF_TOPOLOGY_TRANSFORM_NODE, MF_TOPONODE_PRESENTATION_DESCRIPTOR,
-    MF_TOPONODE_SOURCE, MF_TOPONODE_STREAMID, MF_TOPONODE_STREAM_DESCRIPTOR, MF_TOPOSTATUS_ENDED,
-    MF_TOPOSTATUS_READY, MF_TOPOSTATUS_STARTED_SOURCE, ME_END_OF_PRESENTATION, ME_END_OF_STREAM,
-    ME_ERROR, ME_MEDIA_SAMPLE, ME_NEW_STREAM, ME_SESSION_CLOSED, ME_SESSION_ENDED,
-    ME_SESSION_PAUSED, ME_SESSION_STARTED, ME_SESSION_STOPPED, ME_SESSION_TOPOLOGIES_CLEARED,
+    MF_E_CLOCK_NOT_SIMPLE, MF_E_CLOCK_NO_TIME_SOURCE, MF_E_END_OF_STREAM, MF_E_TOPO_UNSUPPORTED,
+    MF_E_UNSUPPORTED_TIME_FORMAT, MF_EVENT_TOPOLOGY_STATUS, MF_TOPOLOGY_OUTPUT_NODE,
+    MF_TOPOLOGY_SOURCESTREAM_NODE, MF_TOPOLOGY_TEE_NODE, MF_TOPOLOGY_TRANSFORM_NODE,
+    MF_TOPONODE_PRESENTATION_DESCRIPTOR, MF_TOPONODE_SOURCE, MF_TOPONODE_STREAMID,
+    MF_TOPONODE_STREAM_DESCRIPTOR, MF_TOPOSTATUS_ENDED, MF_TOPOSTATUS_READY,
+    MF_TOPOSTATUS_STARTED_SOURCE, ME_END_OF_PRESENTATION, ME_END_OF_STREAM, ME_ERROR,
+    ME_MEDIA_SAMPLE, ME_NEW_STREAM, ME_SESSION_CLOSED, ME_SESSION_ENDED, ME_SESSION_PAUSED,
+    ME_SESSION_STARTED, ME_SESSION_STOPPED, ME_SESSION_TOPOLOGIES_CLEARED,
     ME_SESSION_TOPOLOGY_SET, ME_SESSION_TOPOLOGY_STATUS, ME_SOURCE_PAUSED, ME_SOURCE_STOPPED,
-    ME_STREAM_PAUSED, ME_STREAM_STOPPED, ME_UPDATED_STREAM, PRESENTATION_CURRENT_POSITION,
+    ME_STREAM_PAUSED, ME_STREAM_SINK_PAUSED, ME_STREAM_SINK_REQUEST_SAMPLE,
+    ME_STREAM_SINK_STOPPED, ME_STREAM_STOPPED, ME_UPDATED_STREAM, PRESENTATION_CURRENT_POSITION,
 };
 
 const VT_EMPTY: u16 = 0;
@@ -1128,12 +1130,32 @@ unsafe fn spawn_pipeline_pump(
     let ctrl_c = Arc::clone(&ctrl);
     let done_c = Arc::clone(&done);
 
-    struct ActiveStream {
+    struct RoutePumpState {
         source_key: usize,
         stream_id: u32,
-        media_stream: usize, // AddRef'd IMFMediaStream*
-        stream_sink: usize,  // Non-owning pointer kept alive by `res.routes`
+        stream_sink: usize, // Non-owning pointer kept alive by `res.routes`
+        media_stream: usize, // AddRef'd IMFMediaStream* (0 until MENewStream/MEUpdatedStream)
+        sink_demand: u32, // Outstanding MEStreamSinkRequestSample count from `stream_sink`
+        pending_requests: u32, // In-flight IMFMediaStream::RequestSample calls
+        buffered_samples: VecDeque<usize>, // AddRef'd IMFSample* waiting for `sink_demand > 0`
+        source_eos: bool, // Stream emitted MEEndOfStream or returned MF_E_END_OF_STREAM
         ended: bool,
+    }
+
+    impl Drop for RoutePumpState {
+        fn drop(&mut self) {
+            unsafe {
+                for sample in self.buffered_samples.drain(..) {
+                    if sample != 0 {
+                        com_call_release(sample as *mut c_void);
+                    }
+                }
+                if self.media_stream != 0 {
+                    let p = std::mem::replace(&mut self.media_stream, 0);
+                    com_call_release(p as *mut c_void);
+                }
+            }
+        }
     }
 
     let body: Box<dyn FnOnce() -> u32 + Send> = Box::new(move || {
@@ -1164,14 +1186,99 @@ unsafe fn spawn_pipeline_pump(
                 break;
             };
             let mut source_ended = vec![false; res.sources.len()];
-            let mut active_streams: Vec<ActiveStream> = Vec::new();
+            let mut route_states: Vec<RoutePumpState> = res
+                .routes
+                .iter()
+                .map(|&(source_key, stream_id, stream_sink)| RoutePumpState {
+                    source_key,
+                    stream_id,
+                    stream_sink,
+                    media_stream: 0,
+                    sink_demand: 0,
+                    pending_requests: 0,
+                    buffered_samples: VecDeque::new(),
+                    source_eos: false,
+                    ended: false,
+                })
+                .collect();
             let mut had_error = false;
             let mut natural_end = false;
 
             while !pump_is_stopped(&ctrl_c) {
                 let mut progressed = false;
 
-                // 1. Poll each IMFMediaSource for MENewStream / MEUpdatedStream / MEEndOfPresentation.
+                // 1. Drain pending IMFStreamSink events for each route so we track exact
+                //    MEStreamSinkRequestSample demand and never overrun limited-buffer sinks.
+                for route in &mut route_states {
+                    if route.ended || pump_is_stopped(&ctrl_c) {
+                        continue;
+                    }
+                    for _ in 0..64 {
+                        if route.ended || pump_is_stopped(&ctrl_c) {
+                            break;
+                        }
+                        let mut ev: *mut c_void = std::ptr::null_mut();
+                        let hr = com_call_slot(
+                            route.stream_sink as *mut c_void,
+                            3, // IMFMediaEventGenerator::GetEvent
+                            MF_EVENT_FLAG_NO_WAIT as u64,
+                            (&mut ev as *mut *mut c_void) as u64,
+                            0,
+                        );
+                        if hr == MF_E_NO_EVENTS_AVAILABLE {
+                            break;
+                        }
+                        if hr < 0 || ev.is_null() {
+                            if hr < 0 && hr != MF_E_SHUTDOWN {
+                                emit_session_event(
+                                    res.eq_addr as *mut c_void,
+                                    ME_ERROR,
+                                    hr,
+                                    std::ptr::null_mut(),
+                                    None,
+                                );
+                                had_error = true;
+                            }
+                            route.ended = true;
+                            break;
+                        }
+                        progressed = true;
+                        let mut met = 0u32;
+                        let mut ev_hr: HRESULT = S_OK;
+                        let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
+                        let _ = com_call_slot(ev, 35, (&mut ev_hr as *mut HRESULT) as u64, 0, 0);
+                        com_call_release(ev);
+                        if met == ME_ERROR || ev_hr < 0 {
+                            let err_hr = if ev_hr < 0 { ev_hr } else { E_FAIL };
+                            emit_session_event(
+                                res.eq_addr as *mut c_void,
+                                ME_ERROR,
+                                err_hr,
+                                std::ptr::null_mut(),
+                                None,
+                            );
+                            had_error = true;
+                            route.ended = true;
+                            break;
+                        }
+                        match met {
+                            ME_STREAM_SINK_REQUEST_SAMPLE => {
+                                route.sink_demand = route.sink_demand.saturating_add(1);
+                            }
+                            ME_STREAM_SINK_STOPPED | ME_STREAM_SINK_PAUSED => {
+                                // Clear any stale pre-stop/pre-pause demand before subsequent
+                                // fresh MEStreamSinkRequestSample events in the queue.
+                                route.sink_demand = 0;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if pump_is_stopped(&ctrl_c) {
+                    break;
+                }
+
+                // 2. Poll each IMFMediaSource for MENewStream / MEUpdatedStream / MEEndOfPresentation.
                 for (idx, &src) in res.sources.iter().enumerate() {
                     if source_ended[idx] || pump_is_stopped(&ctrl_c) {
                         continue;
@@ -1241,42 +1348,17 @@ unsafe fn spawn_pipeline_pump(
                                         com_call_slot(sd, 33, (&mut sid as *mut u32) as u64, 0, 0);
                                     com_call_release(sd);
                                 }
-                                if let Some(&(_, _, ssink)) = res
-                                    .routes
-                                    .iter()
-                                    .find(|&&(skey, id, _)| skey == src && id == sid)
+                                if let Some(route) = route_states
+                                    .iter_mut()
+                                    .find(|r| r.source_key == src && r.stream_id == sid)
                                 {
-                                    let ended_now = if let Some(existing) = active_streams
-                                        .iter_mut()
-                                        .find(|a| a.source_key == src && a.stream_id == sid)
-                                    {
-                                        com_call_release(existing.media_stream as *mut c_void);
-                                        existing.media_stream = mstream as usize;
-                                        existing.ended = false;
-                                        &mut existing.ended
-                                    } else {
-                                        active_streams.push(ActiveStream {
-                                            source_key: src,
-                                            stream_id: sid,
-                                            media_stream: mstream as usize,
-                                            stream_sink: ssink,
-                                            ended: false,
-                                        });
-                                        &mut active_streams.last_mut().unwrap().ended
-                                    };
-                                    // IMFMediaStream::RequestSample(NULL) is slot 9.
-                                    let rhr = com_call_slot(mstream, 9, 0, 0, 0);
-                                    if rhr < 0 {
-                                        emit_session_event(
-                                            res.eq_addr as *mut c_void,
-                                            ME_ERROR,
-                                            rhr,
-                                            std::ptr::null_mut(),
-                                            None,
-                                        );
-                                        had_error = true;
-                                        *ended_now = true;
+                                    if route.media_stream != 0 {
+                                        com_call_release(route.media_stream as *mut c_void);
                                     }
+                                    route.media_stream = mstream as usize;
+                                    route.pending_requests = 0;
+                                    route.source_eos = false;
+                                    route.ended = false;
                                 } else {
                                     com_call_release(mstream);
                                 }
@@ -1297,15 +1379,14 @@ unsafe fn spawn_pipeline_pump(
                     break;
                 }
 
-                // 2. Poll each active IMFMediaStream for MEMediaSample / MEEndOfStream and
-                //    forward real samples to IMFStreamSink::ProcessSample.
-                for stream in &mut active_streams {
-                    if stream.ended || pump_is_stopped(&ctrl_c) {
+                // 3. Poll each bound IMFMediaStream for MEMediaSample / MEEndOfStream.
+                for route in &mut route_states {
+                    if route.media_stream == 0 || route.ended || pump_is_stopped(&ctrl_c) {
                         continue;
                     }
                     let mut ev: *mut c_void = std::ptr::null_mut();
                     let hr = com_call_slot(
-                        stream.media_stream as *mut c_void,
+                        route.media_stream as *mut c_void,
                         3,
                         MF_EVENT_FLAG_NO_WAIT as u64,
                         (&mut ev as *mut *mut c_void) as u64,
@@ -1325,7 +1406,7 @@ unsafe fn spawn_pipeline_pump(
                             );
                             had_error = true;
                         }
-                        stream.ended = true;
+                        route.ended = true;
                         continue;
                     }
                     progressed = true;
@@ -1343,56 +1424,21 @@ unsafe fn spawn_pipeline_pump(
                             None,
                         );
                         had_error = true;
-                        stream.ended = true;
+                        route.ended = true;
                         com_call_release(ev);
                         continue;
                     }
                     match met {
                         ME_MEDIA_SAMPLE => {
+                            route.pending_requests = route.pending_requests.saturating_sub(1);
                             let sample = extract_event_unknown(ev, &IID_IMFSample);
-                            let mut sample_ok = true;
                             if !sample.is_null() {
-                                // IMFStreamSink::ProcessSample is slot 10.
-                                let phr = com_call_slot(
-                                    stream.stream_sink as *mut c_void,
-                                    10,
-                                    sample as u64,
-                                    0,
-                                    0,
-                                );
-                                com_call_release(sample);
-                                if phr < 0 {
-                                    emit_session_event(
-                                        res.eq_addr as *mut c_void,
-                                        ME_ERROR,
-                                        phr,
-                                        std::ptr::null_mut(),
-                                        None,
-                                    );
-                                    had_error = true;
-                                    stream.ended = true;
-                                    sample_ok = false;
-                                }
-                            }
-                            if sample_ok && !pump_is_stopped(&ctrl_c) {
-                                // Request next sample.
-                                let rhr =
-                                    com_call_slot(stream.media_stream as *mut c_void, 9, 0, 0, 0);
-                                if rhr < 0 {
-                                    emit_session_event(
-                                        res.eq_addr as *mut c_void,
-                                        ME_ERROR,
-                                        rhr,
-                                        std::ptr::null_mut(),
-                                        None,
-                                    );
-                                    had_error = true;
-                                    stream.ended = true;
-                                }
+                                route.buffered_samples.push_back(sample as usize);
                             }
                         }
                         ME_END_OF_STREAM => {
-                            stream.ended = true;
+                            route.pending_requests = 0;
+                            route.source_eos = true;
                         }
                         ME_STREAM_STOPPED | ME_STREAM_PAUSED => {}
                         _ => {}
@@ -1403,13 +1449,96 @@ unsafe fn spawn_pipeline_pump(
                     break;
                 }
 
-                // 3. Check for natural end of the current topology once every routed stream
+                // 4. Honor per-sink demand: deliver buffered samples only when `sink_demand > 0`
+                //    and issue upstream `RequestSample` calls only up to remaining sink demand.
+                for route in &mut route_states {
+                    if route.ended || pump_is_stopped(&ctrl_c) {
+                        continue;
+                    }
+                    while route.sink_demand > 0 && !route.buffered_samples.is_empty() {
+                        if pump_is_stopped(&ctrl_c) {
+                            break;
+                        }
+                        let sample = route.buffered_samples.pop_front().unwrap();
+                        route.sink_demand -= 1;
+                        progressed = true;
+                        // IMFStreamSink::ProcessSample is slot 10.
+                        let phr = com_call_slot(
+                            route.stream_sink as *mut c_void,
+                            10,
+                            sample as u64,
+                            0,
+                            0,
+                        );
+                        com_call_release(sample as *mut c_void);
+                        if phr < 0 {
+                            emit_session_event(
+                                res.eq_addr as *mut c_void,
+                                ME_ERROR,
+                                phr,
+                                std::ptr::null_mut(),
+                                None,
+                            );
+                            had_error = true;
+                            route.ended = true;
+                            break;
+                        }
+                    }
+                    if route.ended || pump_is_stopped(&ctrl_c) {
+                        continue;
+                    }
+                    while route.media_stream != 0
+                        && !route.source_eos
+                        && !route.ended
+                        && !pump_is_stopped(&ctrl_c)
+                        && (route.buffered_samples.len() as u32)
+                            .saturating_add(route.pending_requests)
+                            < route.sink_demand
+                    {
+                        progressed = true;
+                        // IMFMediaStream::RequestSample(NULL) is slot 9.
+                        let rhr =
+                            com_call_slot(route.media_stream as *mut c_void, 9, 0, 0, 0);
+                        if rhr == MF_E_END_OF_STREAM {
+                            // Documented normal end-of-stream return from RequestSample.
+                            route.source_eos = true;
+                            break;
+                        } else if rhr < 0 {
+                            emit_session_event(
+                                res.eq_addr as *mut c_void,
+                                ME_ERROR,
+                                rhr,
+                                std::ptr::null_mut(),
+                                None,
+                            );
+                            had_error = true;
+                            route.ended = true;
+                            break;
+                        } else {
+                            route.pending_requests = route.pending_requests.saturating_add(1);
+                        }
+                    }
+                    if !route.ended
+                        && route.source_eos
+                        && route.buffered_samples.is_empty()
+                        && route.pending_requests == 0
+                    {
+                        route.ended = true;
+                        progressed = true;
+                    }
+                }
+                if pump_is_stopped(&ctrl_c) {
+                    break;
+                }
+
+                // 5. Check for natural end of the current topology once every routed stream
                 //    (or every source) has drained cleanly.
-                let all_routed_streams_done = !res.routes.is_empty()
-                    && active_streams.len() == res.routes.len()
-                    && active_streams.iter().all(|s| s.ended);
-                let all_sources_done =
-                    source_ended.iter().all(|&e| e) && active_streams.iter().all(|s| s.ended);
+                let all_routed_streams_done =
+                    !route_states.is_empty() && route_states.iter().all(|r| r.ended);
+                let all_sources_done = source_ended.iter().all(|&e| e)
+                    && route_states
+                        .iter()
+                        .all(|r| r.media_stream == 0 || r.ended);
                 if (all_routed_streams_done || all_sources_done) && !pump_is_stopped(&ctrl_c) {
                     natural_end = true;
                     break;
@@ -1423,10 +1552,8 @@ unsafe fn spawn_pipeline_pump(
                 }
             }
 
-            // Release all active stream references from this presentation before transitioning.
-            for s in active_streams {
-                com_call_release(s.media_stream as *mut c_void);
-            }
+            // Release all route stream/sample references from this presentation before transitioning.
+            drop(route_states);
 
             if !natural_end || pump_is_stopped(&ctrl_c) {
                 break 'topology;
@@ -2549,6 +2676,17 @@ unsafe fn start_current_topology_sync(
 
     for p in old_pumps {
         p.stop_and_wait();
+    }
+
+    // On an explicit seek restart (VT_I8 after initial start), flush sinks so stale queued
+    // pre-seek samples are discarded before new samples arrive.
+    if !first_start && start_offset != PRESENTATION_CURRENT_POSITION {
+        for &(_, _, ssink) in &routes {
+            if ssink != 0 {
+                // IMFStreamSink::Flush is slot 12.
+                let _ = com_call_slot(ssink as *mut c_void, 12, 0, 0, 0);
+            }
+        }
     }
 
     // Actually start every IMFMediaSource in the topology before reporting success.
