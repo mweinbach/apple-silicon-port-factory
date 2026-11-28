@@ -415,8 +415,11 @@ unsafe extern "win64" fn queue_end_get_event(
     if p_result.is_null() {
         return E_POINTER;
     }
-    if queue_ref(this).is_none() {
+    let Some(q) = queue_ref(this) else {
         return E_INVALIDARG;
+    };
+    if q.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown {
+        return MF_E_SHUTDOWN;
     }
     // IMFAsyncResult::GetStatus (slot 4)
     let status_hr = com_call_slot(p_result, 4, 0, 0, 0);

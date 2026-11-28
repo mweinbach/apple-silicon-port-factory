@@ -210,6 +210,10 @@ unsafe extern "win64" fn mth_set_current_media_type(
     let Some(h) = mth_ref(this) else {
         return E_INVALIDARG;
     };
+    let check_hr = mth_is_media_type_supported(this, p_media_type, std::ptr::null_mut());
+    if check_hr < 0 {
+        return check_hr;
+    }
     com_call_add_ref(p_media_type);
     let old = {
         let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());

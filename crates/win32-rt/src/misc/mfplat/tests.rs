@@ -902,10 +902,33 @@ fn media_event_and_event_queue_sync_async_and_shutdown() {
         com_call_release(async_ev);
         com_call_release(ar_ptr as *mut c_void);
 
-        // 4. Pending BeginGetEvent during Shutdown wakes subscriber with MF_E_SHUTDOWN.
+        // 4. Delayed EndGetEvent after Shutdown must fail with MF_E_SHUTDOWN even when the
+        //    event had already been dispatched to a work queue before Shutdown ran.
+        assert_eq!(queue_var(q, 250, &ext, S_OK, std::ptr::null()), S_OK);
+        assert_eq!(begin_ev(q, cb, std::ptr::null_mut()), S_OK);
+        let (pre_sd_ar, _) = {
+            let (m, cv) = &*calls;
+            let mut g = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.is_empty() {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for pre-shutdown dispatched event");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            g.remove(0)
+        };
+
+        // 5. Pending BeginGetEvent during Shutdown wakes subscriber with MF_E_SHUTDOWN,
+        //    and completing the earlier already-dispatched result now also returns MF_E_SHUTDOWN.
         assert_eq!(begin_ev(q, cb, std::ptr::null_mut()), S_OK);
         assert_eq!(shutdown(q), S_OK);
         assert_eq!(queue_var(q, 303, &ext, S_OK, std::ptr::null()), MF_E_SHUTDOWN);
+
+        let mut delayed_ev: *mut c_void = std::ptr::null_mut();
+        assert_eq!(end_ev(q, pre_sd_ar as *mut c_void, &mut delayed_ev), MF_E_SHUTDOWN);
+        assert!(delayed_ev.is_null());
+        com_call_release(pre_sd_ar as *mut c_void);
 
         let (sd_ar, _) = {
             let (m, cv) = &*calls;
@@ -1346,6 +1369,20 @@ fn stream_and_presentation_descriptors_media_type_handler_and_clone() {
         assert_eq!(get_cur(mth, &mut cur), S_OK);
         assert_eq!(cur, mt1);
         com_call_release(cur);
+
+        // Unsupported media type (audio on a video stream) must be rejected by SetCurrentMediaType
+        // without clobbering the previously active current media type.
+        let audio_major = guid("73647561-0000-0010-8000-00aa00389b71"); // MFMediaType_Audio
+        let pcm_sub = guid("00000001-0000-0010-8000-00aa00389b71"); // MFAudioFormat_PCM
+        let mut mt_audio: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt_audio), S_OK);
+        assert_eq!(set_guid(mt_audio, &MF_MT_MAJOR_TYPE, &audio_major), S_OK);
+        assert_eq!(set_guid(mt_audio, &MF_MT_SUBTYPE, &pcm_sub), S_OK);
+        assert_eq!(set_cur(mth, mt_audio), MF_E_INVALIDMEDIATYPE);
+        assert_eq!(get_cur(mth, &mut cur), S_OK);
+        assert_eq!(cur, mt1, "failed SetCurrentMediaType must preserve previous current type");
+        com_call_release(cur);
+        com_call_release(mt_audio);
         let mut maj = Guid::default();
         assert_eq!(get_maj(mth, &mut maj), S_OK);
         assert_eq!(maj, video_major);
