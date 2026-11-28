@@ -164,11 +164,19 @@ struct PendingSubscriber {
     queue_id: u32,
 }
 
+enum AsyncSubscription {
+    /// Waiting for an event (or `Shutdown`) to be dispatched; owns an AddRef on `async_res`.
+    Waiting(PendingSubscriber),
+    /// Event has been dispatched on a work queue; subscription stays active until `EndGetEvent`
+    /// completes with this `IMFAsyncResult*` (non-owning identity).
+    Dispatched(usize),
+}
+
 #[derive(Default)]
 struct EventQueueState {
     shutdown: bool,
-    events: VecDeque<usize>,                 // AddRef'd IMFMediaEvent*
-    pending_async: Option<PendingSubscriber>,
+    events: VecDeque<usize>, // AddRef'd IMFMediaEvent*
+    async_sub: Option<AsyncSubscription>,
     sync_waiters: usize,
 }
 
@@ -188,7 +196,7 @@ impl Drop for EventQueueObj {
                 unsafe { com_call_release(ev as *mut c_void) };
             }
         }
-        if let Some(sub) = st.pending_async.take() {
+        if let Some(AsyncSubscription::Waiting(sub)) = st.async_sub.take() {
             if sub.async_res != 0 {
                 unsafe { com_call_release(sub.async_res as *mut c_void) };
             }
@@ -266,7 +274,7 @@ unsafe extern "win64" fn queue_get_event(
     if st.shutdown {
         return MF_E_SHUTDOWN;
     }
-    if st.pending_async.is_some() {
+    if st.async_sub.is_some() || st.sync_waiters > 0 {
         return MF_E_MULTIPLE_SUBSCRIBERS;
     }
     if let Some(ev) = st.events.pop_front() {
@@ -310,35 +318,57 @@ unsafe extern "win64" fn queue_begin_get_event(
 
     let queue_id = callback_preferred_queue(p_callback);
 
-    // Fast-check under lock before allocating the async result.
-    let immediate_ev: Option<usize> = {
-        let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+    // Fast-reject before allocating an IMFAsyncResult if already shutdown or subscribed.
+    {
+        let st = q.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_SHUTDOWN;
         }
-        if st.pending_async.is_some() || st.sync_waiters > 0 {
+        if st.async_sub.is_some() || st.sync_waiters > 0 {
             return MF_E_MULTIPLE_SUBSCRIBERS;
         }
-        st.events.pop_front()
+    }
+
+    let mut async_res: *mut c_void = std::ptr::null_mut();
+    let hr = create_async_result(std::ptr::null_mut(), p_callback, punk_state, &mut async_res);
+    if hr < 0 {
+        return hr;
+    }
+
+    let immediate_ev: Option<usize> = {
+        let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            drop(st);
+            com_call_release(async_res);
+            return MF_E_SHUTDOWN;
+        }
+        if st.async_sub.is_some() || st.sync_waiters > 0 {
+            drop(st);
+            com_call_release(async_res);
+            return MF_E_MULTIPLE_SUBSCRIBERS;
+        }
+        if let Some(ev) = st.events.pop_front() {
+            // Keep the subscription active until EndGetEvent completes this result.
+            st.async_sub = Some(AsyncSubscription::Dispatched(async_res as usize));
+            Some(ev)
+        } else {
+            st.async_sub = Some(AsyncSubscription::Waiting(PendingSubscriber {
+                async_res: async_res as usize,
+                queue_id,
+            }));
+            None
+        }
     };
 
     if let Some(ev) = immediate_ev {
-        let mut async_res: *mut c_void = std::ptr::null_mut();
-        let hr = create_async_result(ev as *mut c_void, p_callback, punk_state, &mut async_res);
-        if hr < 0 {
-            let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.shutdown {
-                st.events.push_front(ev);
-            } else {
-                drop(st);
-                com_call_release(ev as *mut c_void);
-            }
-            return hr;
-        }
+        let _ = async_result_set_object(async_res, ev as *mut c_void);
         let dispatch_hr = put_work_item_ex(queue_id, async_res);
         if dispatch_hr < 0 {
-            // Preserve the popped event at the front of the queue on dispatch failure.
+            // Preserve the popped event and clear the active subscription on dispatch failure.
             let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(st.async_sub, Some(AsyncSubscription::Dispatched(ar)) if ar == async_res as usize) {
+                st.async_sub = None;
+            }
             if !st.shutdown {
                 st.events.push_front(ev);
             } else {
@@ -349,54 +379,6 @@ unsafe extern "win64" fn queue_begin_get_event(
             return dispatch_hr;
         }
         // `async_res` holds its own AddRef on `ev`; release the queue's ownership ref.
-        com_call_release(ev as *mut c_void);
-        com_call_release(async_res);
-        return S_OK;
-    }
-
-    let mut async_res: *mut c_void = std::ptr::null_mut();
-    let hr = create_async_result(std::ptr::null_mut(), p_callback, punk_state, &mut async_res);
-    if hr < 0 {
-        return hr;
-    }
-
-    let raced_ev: Option<usize> = {
-        let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.shutdown {
-            drop(st);
-            com_call_release(async_res);
-            return MF_E_SHUTDOWN;
-        }
-        if st.pending_async.is_some() || st.sync_waiters > 0 {
-            drop(st);
-            com_call_release(async_res);
-            return MF_E_MULTIPLE_SUBSCRIBERS;
-        }
-        if let Some(ev) = st.events.pop_front() {
-            Some(ev)
-        } else {
-            st.pending_async = Some(PendingSubscriber {
-                async_res: async_res as usize,
-                queue_id,
-            });
-            None
-        }
-    };
-
-    if let Some(ev) = raced_ev {
-        let _ = async_result_set_object(async_res, ev as *mut c_void);
-        let dispatch_hr = put_work_item_ex(queue_id, async_res);
-        if dispatch_hr < 0 {
-            let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.shutdown {
-                st.events.push_front(ev);
-            } else {
-                drop(st);
-                com_call_release(ev as *mut c_void);
-            }
-            com_call_release(async_res);
-            return dispatch_hr;
-        }
         com_call_release(ev as *mut c_void);
         com_call_release(async_res);
     }
@@ -418,8 +400,18 @@ unsafe extern "win64" fn queue_end_get_event(
     let Some(q) = queue_ref(this) else {
         return E_INVALIDARG;
     };
-    if q.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown {
-        return MF_E_SHUTDOWN;
+    {
+        let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(st.async_sub, Some(AsyncSubscription::Dispatched(ar)) if ar == p_result as usize) {
+            st.async_sub = None;
+            if st.shutdown {
+                return MF_E_SHUTDOWN;
+            }
+        } else if st.shutdown {
+            return MF_E_SHUTDOWN;
+        } else {
+            return E_INVALIDARG;
+        }
     }
     // IMFAsyncResult::GetStatus (slot 4)
     let status_hr = com_call_slot(p_result, 4, 0, 0, 0);
@@ -452,8 +444,14 @@ unsafe extern "win64" fn queue_queue_event(this: usize, p_event: *mut c_void) ->
             com_call_release(p_event);
             return MF_E_SHUTDOWN;
         }
-        if let Some(ar) = st.pending_async.take() {
-            Some(ar)
+        if matches!(st.async_sub, Some(AsyncSubscription::Waiting(_))) {
+            let Some(AsyncSubscription::Waiting(sub)) = st.async_sub.take() else {
+                unreachable!();
+            };
+            // Transition subscription to Dispatched so concurrent GetEvent/BeginGetEvent
+            // continue to see MF_E_MULTIPLE_SUBSCRIBERS until EndGetEvent runs.
+            st.async_sub = Some(AsyncSubscription::Dispatched(sub.async_res));
+            Some(sub)
         } else {
             st.events.push_back(p_event as usize);
             q.cv.notify_one();
@@ -462,30 +460,49 @@ unsafe extern "win64" fn queue_queue_event(this: usize, p_event: *mut c_void) ->
     };
 
     if let Some(sub) = pending_ar {
-        let _ = async_result_set_object(sub.async_res as *mut c_void, p_event);
-        let hr = put_work_item_ex(sub.queue_id, sub.async_res as *mut c_void);
+        let sub_ar = sub.async_res;
+        let _ = async_result_set_object(sub_ar as *mut c_void, p_event);
+        let hr = put_work_item_ex(sub.queue_id, sub_ar as *mut c_void);
         if hr < 0 {
-            // Dispatch failed: detach the event and restore the pending subscriber so a
+            // Dispatch failed: detach the event and restore the waiting subscriber so a
             // caller retry or subsequent Shutdown can still complete BeginGetEvent.
-            let sub_ar = sub.async_res;
             let _ = async_result_set_object(sub_ar as *mut c_void, std::ptr::null_mut());
+            let mut notify_shutdown = false;
             let mut drop_sub = false;
             {
                 let mut st = q.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.shutdown || st.pending_async.is_some() {
-                    drop_sub = true;
+                if matches!(st.async_sub, Some(AsyncSubscription::Dispatched(ar)) if ar == sub_ar) {
+                    if st.shutdown {
+                        st.async_sub = None;
+                        notify_shutdown = true;
+                    } else {
+                        st.async_sub = Some(AsyncSubscription::Waiting(sub));
+                    }
                 } else {
-                    st.pending_async = Some(sub);
+                    drop_sub = true;
                 }
             }
-            if drop_sub {
+            if notify_shutdown {
+                let _ = com_call_slot(
+                    sub_ar as *mut c_void,
+                    5,
+                    MF_E_SHUTDOWN as u32 as u64,
+                    0,
+                    0,
+                );
+                let _ = put_work_item_ex(
+                    super::MFASYNC_CALLBACK_QUEUE_STANDARD,
+                    sub_ar as *mut c_void,
+                );
+                com_call_release(sub_ar as *mut c_void);
+            } else if drop_sub {
                 com_call_release(sub_ar as *mut c_void);
             }
             com_call_release(p_event);
             return hr;
         }
         com_call_release(p_event);
-        com_call_release(sub.async_res as *mut c_void);
+        com_call_release(sub_ar as *mut c_void);
         return S_OK;
     }
     S_OK
@@ -541,7 +558,14 @@ unsafe extern "win64" fn queue_shutdown(this: usize) -> HRESULT {
         }
         st.shutdown = true;
         let drained: Vec<usize> = st.events.drain(..).collect();
-        let pending = st.pending_async.take();
+        let pending = if matches!(st.async_sub, Some(AsyncSubscription::Waiting(_))) {
+            match st.async_sub.take() {
+                Some(AsyncSubscription::Waiting(sub)) => Some(sub),
+                _ => None,
+            }
+        } else {
+            None
+        };
         q.cv.notify_all();
         (drained, pending)
     };

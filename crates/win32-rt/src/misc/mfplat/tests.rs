@@ -886,6 +886,19 @@ fn media_event_and_event_queue_sync_async_and_shutdown() {
         };
         assert_eq!(got_state, state_obj as usize);
 
+        // Subscription must remain active AFTER callback dispatch until EndGetEvent runs:
+        // both GetEvent and another BeginGetEvent must return MF_E_MULTIPLE_SUBSCRIBERS.
+        assert_eq!(queue_var(q, 203, &ext, S_OK, std::ptr::null()), S_OK);
+        let mut competing: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            get_ev(q, MF_EVENT_FLAG_NO_WAIT, &mut competing),
+            MF_E_MULTIPLE_SUBSCRIBERS
+        );
+        assert_eq!(
+            begin_ev(q, cb, std::ptr::null_mut()),
+            MF_E_MULTIPLE_SUBSCRIBERS
+        );
+
         let mut async_ev: *mut c_void = std::ptr::null_mut();
         assert_eq!(end_ev(q, ar_ptr as *mut c_void, &mut async_ev), S_OK);
         assert!(!async_ev.is_null());
@@ -902,10 +915,46 @@ fn media_event_and_event_queue_sync_async_and_shutdown() {
         com_call_release(async_ev);
         com_call_release(ar_ptr as *mut c_void);
 
+        // Once EndGetEvent completes, the next queued event (203) can be fetched normally,
+        // and the immediate-event BeginGetEvent path also keeps the subscription active
+        // until its own EndGetEvent runs.
+        assert_eq!(begin_ev(q, cb, std::ptr::null_mut()), S_OK);
+        let (imm_ar, _) = {
+            let (m, cv) = &*calls;
+            let mut g = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.is_empty() {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for immediate-event callback");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            g.remove(0)
+        };
+        assert_eq!(
+            get_ev(q, MF_EVENT_FLAG_NO_WAIT, &mut competing),
+            MF_E_MULTIPLE_SUBSCRIBERS
+        );
+        assert_eq!(
+            begin_ev(q, cb, std::ptr::null_mut()),
+            MF_E_MULTIPLE_SUBSCRIBERS
+        );
+        let mut imm_ev: *mut c_void = std::ptr::null_mut();
+        assert_eq!(end_ev(q, imm_ar as *mut c_void, &mut imm_ev), S_OK);
+        assert!(!imm_ev.is_null());
+        com_call_release(imm_ev);
+        com_call_release(imm_ar as *mut c_void);
+
         // 4. Delayed EndGetEvent after Shutdown must fail with MF_E_SHUTDOWN even when the
         //    event had already been dispatched to a work queue before Shutdown ran.
-        assert_eq!(queue_var(q, 250, &ext, S_OK, std::ptr::null()), S_OK);
-        assert_eq!(begin_ev(q, cb, std::ptr::null_mut()), S_OK);
+        let mut q_delayed: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateEventQueue(&mut q_delayed), S_OK);
+        let begin_d: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT = vslot(q_delayed, 4);
+        let end_d: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT = vslot(q_delayed, 5);
+        let qvar_d: unsafe extern "win64" fn(*mut c_void, u32, *const Guid, HRESULT, *const u8) -> HRESULT = vslot(q_delayed, 7);
+        let sd_d: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(q_delayed, 9);
+        assert_eq!(qvar_d(q_delayed, 250, &ext, S_OK, std::ptr::null()), S_OK);
+        assert_eq!(begin_d(q_delayed, cb, std::ptr::null_mut()), S_OK);
         let (pre_sd_ar, _) = {
             let (m, cv) = &*calls;
             let mut g = m.lock().unwrap();
@@ -918,17 +967,17 @@ fn media_event_and_event_queue_sync_async_and_shutdown() {
             }
             g.remove(0)
         };
+        assert_eq!(sd_d(q_delayed), S_OK);
+        let mut delayed_ev: *mut c_void = std::ptr::null_mut();
+        assert_eq!(end_d(q_delayed, pre_sd_ar as *mut c_void, &mut delayed_ev), MF_E_SHUTDOWN);
+        assert!(delayed_ev.is_null());
+        com_call_release(pre_sd_ar as *mut c_void);
+        com_call_release(q_delayed);
 
-        // 5. Pending BeginGetEvent during Shutdown wakes subscriber with MF_E_SHUTDOWN,
-        //    and completing the earlier already-dispatched result now also returns MF_E_SHUTDOWN.
+        // 5. Pending BeginGetEvent during Shutdown wakes subscriber with MF_E_SHUTDOWN.
         assert_eq!(begin_ev(q, cb, std::ptr::null_mut()), S_OK);
         assert_eq!(shutdown(q), S_OK);
         assert_eq!(queue_var(q, 303, &ext, S_OK, std::ptr::null()), MF_E_SHUTDOWN);
-
-        let mut delayed_ev: *mut c_void = std::ptr::null_mut();
-        assert_eq!(end_ev(q, pre_sd_ar as *mut c_void, &mut delayed_ev), MF_E_SHUTDOWN);
-        assert!(delayed_ev.is_null());
-        com_call_release(pre_sd_ar as *mut c_void);
 
         let (sd_ar, _) = {
             let (m, cv) = &*calls;
@@ -1342,6 +1391,45 @@ fn work_queue_put_work_item_and_custom_queue() {
         assert_eq!(MFUnlockWorkQueue(custom_q), S_OK);
         com_call_release(custom_ar);
         com_call_release(la_cb);
+
+        // Concurrent initial-worker spawn failure must never accept a second item with zero
+        // live workers: t2 waits for t1's spawn result, then either creates a worker and
+        // delivers cb2 (t2_succeeds=true) or fails honestly leaving 0 items stranded.
+        let (cb_fail1, calls_fail1) = make_test_callback(0);
+        let (cb_ok2, calls_ok2) = make_test_callback(0);
+        let (hr1, hr2, _) = async_work::test_concurrent_initial_spawn_failure(
+            cb_fail1 as usize,
+            cb_ok2 as usize,
+            true,
+        );
+        assert_eq!(hr1, crate::types::E_FAIL);
+        assert_eq!(hr2, S_OK);
+        {
+            let (m, cv) = &*calls_ok2;
+            let mut g = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.is_empty() {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "t2 callback never executed after t1 initial spawn failed");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            let (ar, _) = g.remove(0);
+            com_call_release(ar as *mut c_void);
+        }
+        assert!(calls_fail1.0.lock().unwrap().is_empty());
+
+        let (hr1_both, hr2_both, stranded) = async_work::test_concurrent_initial_spawn_failure(
+            cb_fail1 as usize,
+            cb_ok2 as usize,
+            false,
+        );
+        assert_eq!(hr1_both, crate::types::E_FAIL);
+        assert_eq!(hr2_both, crate::types::E_FAIL);
+        assert_eq!(stranded, 0, "failed initial spawns must leave zero stranded items");
+
+        com_call_release(cb_fail1);
+        com_call_release(cb_ok2);
     }
 }
 

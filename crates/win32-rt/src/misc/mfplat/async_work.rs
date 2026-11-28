@@ -378,10 +378,17 @@ pub(super) unsafe fn invoke_callback(p_async_result: *mut c_void) -> HRESULT {
 
 const MULTITHREADED_MAX_WORKERS: usize = 8;
 
+fn spawn_mf_worker(body: Box<dyn FnOnce() -> u32 + Send>) -> bool {
+    crate::thread::spawn(body, 256 * 1024, false, false).is_ok()
+}
+
 struct WorkQueueInner {
     items: VecDeque<usize>, // AddRef'd IMFAsyncResult*
     closed: bool,
-    active_workers: usize,
+    /// Workers whose OS thread creation succeeded and have not yet exited.
+    live_workers: usize,
+    /// Workers whose OS thread creation is currently in flight.
+    spawning_workers: usize,
     idle_workers: usize,
     max_workers: usize,
 }
@@ -389,6 +396,8 @@ struct WorkQueueInner {
 struct WorkQueue {
     inner: Mutex<WorkQueueInner>,
     cv: Condvar,
+    /// Signaled whenever an in-flight initial worker creation completes or the queue closes.
+    spawn_cv: Condvar,
 }
 
 impl WorkQueue {
@@ -397,78 +406,138 @@ impl WorkQueue {
             inner: Mutex::new(WorkQueueInner {
                 items: VecDeque::new(),
                 closed: false,
-                active_workers: 0,
+                live_workers: 0,
+                spawning_workers: 0,
                 idle_workers: 0,
                 max_workers: max_workers.max(1),
             }),
             cv: Condvar::new(),
+            spawn_cv: Condvar::new(),
+        })
+    }
+
+    fn make_worker_body(self: &Arc<Self>) -> Box<dyn FnOnce() -> u32 + Send> {
+        let q = Arc::clone(self);
+        Box::new(move || {
+            loop {
+                let next = {
+                    let mut st = q.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(item) = st.items.pop_front() {
+                            break Some(item);
+                        }
+                        if st.closed && st.spawning_workers == 0 {
+                            st.live_workers = st.live_workers.saturating_sub(1);
+                            break None;
+                        }
+                        st.idle_workers += 1;
+                        st = q.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        st.idle_workers = st.idle_workers.saturating_sub(1);
+                    }
+                };
+                let Some(item) = next else {
+                    break;
+                };
+                unsafe {
+                    let _ = invoke_callback_direct(item as *mut c_void);
+                    com_call_release(item as *mut c_void);
+                }
+            }
+            0
         })
     }
 
     fn enqueue(self: &Arc<Self>, async_res: usize) -> HRESULT {
-        let need_spawn = {
+        self.enqueue_with(async_res, spawn_mf_worker)
+    }
+
+    fn enqueue_with<F>(self: &Arc<Self>, async_res: usize, spawner: F) -> HRESULT
+    where
+        F: FnOnce(Box<dyn FnOnce() -> u32 + Send>) -> bool,
+    {
+        enum Action {
+            SpawnInitial,
+            Accepted { spawn_extra: bool },
+        }
+
+        let action = {
             let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if st.closed {
-                return MF_E_INVALID_WORKQUEUE;
+            loop {
+                if st.closed {
+                    return MF_E_INVALID_WORKQUEUE;
+                }
+                if st.live_workers == 0 {
+                    if st.spawning_workers > 0 {
+                        // Never accept work on the assumption that an in-flight initial worker
+                        // spawn will succeed; wait until it either comes online, fails, or closes.
+                        st = self.spawn_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    st.spawning_workers += 1;
+                    break Action::SpawnInitial;
+                }
+                // At least one confirmed live worker exists to drain `st.items`.
+                st.items.push_back(async_res);
+                let total_workers = st.live_workers + st.spawning_workers;
+                let spawn_extra =
+                    st.items.len() > st.idle_workers && total_workers < st.max_workers;
+                if spawn_extra {
+                    st.spawning_workers += 1;
+                }
+                self.cv.notify_one();
+                break Action::Accepted { spawn_extra };
             }
-            st.items.push_back(async_res);
-            let spawn = st.items.len() > st.idle_workers && st.active_workers < st.max_workers;
-            if spawn {
-                st.active_workers += 1;
-            }
-            self.cv.notify_one();
-            spawn
         };
 
-        if need_spawn {
-            let q = Arc::clone(self);
-            let body: Box<dyn FnOnce() -> u32 + Send> = Box::new(move || {
-                loop {
-                    let next = {
-                        let mut st = q.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if let Some(item) = st.items.pop_front() {
-                                break Some(item);
-                            }
-                            if st.closed {
-                                st.active_workers = st.active_workers.saturating_sub(1);
-                                break None;
-                            }
-                            st.idle_workers += 1;
-                            st = q.cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                            st.idle_workers = st.idle_workers.saturating_sub(1);
-                        }
-                    };
-                    let Some(item) = next else {
-                        break;
-                    };
-                    unsafe {
-                        let _ = invoke_callback_direct(item as *mut c_void);
-                        com_call_release(item as *mut c_void);
-                    }
-                }
-                0
-            });
-            if crate::thread::spawn(body, 256 * 1024, false, false).is_err() {
-                // Roll back the queued item only when zero workers remain to service it.
-                // Caller retains ownership of `async_res` and releases it on error.
+        match action {
+            Action::SpawnInitial => {
+                let ok = spawner(self.make_worker_body());
                 let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                st.active_workers = st.active_workers.saturating_sub(1);
-                if st.active_workers == 0 {
-                    if let Some(pos) = st.items.iter().rposition(|&x| x == async_res) {
-                        st.items.remove(pos);
+                st.spawning_workers = st.spawning_workers.saturating_sub(1);
+                if !ok {
+                    if st.closed && st.spawning_workers == 0 {
+                        self.cv.notify_all();
                     }
+                    self.spawn_cv.notify_all();
                     return E_FAIL;
                 }
+                st.live_workers += 1;
+                self.spawn_cv.notify_all();
+                if st.closed {
+                    if st.spawning_workers == 0 {
+                        self.cv.notify_all();
+                    }
+                    return MF_E_INVALID_WORKQUEUE;
+                }
+                st.items.push_back(async_res);
+                self.cv.notify_one();
+                S_OK
+            }
+            Action::Accepted { spawn_extra } => {
+                if spawn_extra {
+                    let ok = spawner(self.make_worker_body());
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    st.spawning_workers = st.spawning_workers.saturating_sub(1);
+                    if ok {
+                        st.live_workers += 1;
+                        if !st.items.is_empty() {
+                            self.cv.notify_one();
+                        }
+                    }
+                    if st.closed && st.spawning_workers == 0 {
+                        self.cv.notify_all();
+                    }
+                }
+                S_OK
             }
         }
-        S_OK
     }
 
     fn close(&self) {
         let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         st.closed = true;
         self.cv.notify_all();
+        self.spawn_cv.notify_all();
     }
 }
 
@@ -626,4 +695,103 @@ pub(super) unsafe fn put_work_item(
     let hr = put_work_item_ex(dw_queue, async_res);
     com_call_release(async_res);
     hr
+}
+
+#[cfg(test)]
+pub(super) fn test_concurrent_initial_spawn_failure(
+    cb1: usize,
+    cb2: usize,
+    t2_succeeds: bool,
+) -> (HRESULT, HRESULT, usize) {
+    let q = WorkQueue::new(1);
+    let q1 = Arc::clone(&q);
+    let q2 = Arc::clone(&q);
+    let entered_spawn = Arc::new((Mutex::new(false), Condvar::new()));
+    let release_spawn = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered1 = Arc::clone(&entered_spawn);
+    let release1 = Arc::clone(&release_spawn);
+
+    let t1 = std::thread::spawn(move || {
+        let mut ar: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                create_async_result(
+                    std::ptr::null_mut(),
+                    cb1 as *mut c_void,
+                    std::ptr::null_mut(),
+                    &mut ar,
+                ),
+                S_OK
+            );
+        }
+        let hr = q1.enqueue_with(ar as usize, |_body| {
+            {
+                let (m, cv) = &*entered1;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (m, cv) = &*release1;
+                let mut g = m.lock().unwrap();
+                while !*g {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+            false
+        });
+        if hr < 0 {
+            unsafe { com_call_release(ar) };
+        }
+        hr
+    });
+
+    // Wait until t1 is inside its initial worker spawn attempt.
+    {
+        let (m, cv) = &*entered_spawn;
+        let mut g = m.lock().unwrap();
+        while !*g {
+            g = cv.wait(g).unwrap();
+        }
+    }
+
+    // Start t2 concurrently while t1's initial spawn is still in flight.
+    let t2 = std::thread::spawn(move || {
+        let mut ar: *mut c_void = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                create_async_result(
+                    std::ptr::null_mut(),
+                    cb2 as *mut c_void,
+                    std::ptr::null_mut(),
+                    &mut ar,
+                ),
+                S_OK
+            );
+        }
+        let hr = q2.enqueue_with(ar as usize, move |body| {
+            if t2_succeeds {
+                spawn_mf_worker(body)
+            } else {
+                false
+            }
+        });
+        if hr < 0 {
+            unsafe { com_call_release(ar) };
+        }
+        hr
+    });
+
+    // Give t2 time to enter `enqueue_with` and block on `spawn_cv` before failing t1's spawn.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    {
+        let (m, cv) = &*release_spawn;
+        *m.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    let hr1 = t1.join().unwrap();
+    let hr2 = t2.join().unwrap();
+    let queued_after = q.inner.lock().unwrap().items.len();
+    q.close();
+    (hr1, hr2, queued_after)
 }
