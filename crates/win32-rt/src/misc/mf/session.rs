@@ -449,15 +449,18 @@ unsafe extern "win64" fn clock_start(this: usize, start_offset: i64) -> HRESULT 
         return E_INVALIDARG;
     };
     let sys_t = system_time_100ns();
-    let (ts_sink, sinks, was_paused_resume, eff_offset) = {
+    let (ts, ts_sink, sinks, was_paused_resume, mut eff_offset) = {
         let st = c.state.lock().unwrap_or_else(|e| e.into_inner());
         let resume =
             st.state == MFCLOCK_STATE_PAUSED && start_offset == PRESENTATION_CURRENT_POSITION;
         let offset = if start_offset == PRESENTATION_CURRENT_POSITION {
-            st.base_offset_100ns
+            st.current_time_100ns()
         } else {
             start_offset
         };
+        if st.time_source != 0 {
+            com_call_add_ref(st.time_source as *mut c_void);
+        }
         if st.time_source_sink != 0 {
             com_call_add_ref(st.time_source_sink as *mut c_void);
         }
@@ -469,8 +472,28 @@ unsafe extern "win64" fn clock_start(this: usize, start_offset: i64) -> HRESULT 
                 com_call_add_ref(p as *mut c_void);
             })
             .collect();
-        (st.time_source_sink, snap, resume, offset)
+        (st.time_source, st.time_source_sink, snap, resume, offset)
     };
+    // When an external time source is installed and Start(PRESENTATION_CURRENT_POSITION) is
+    // called while already running, snapshot its live correlated time so OnClockStart preserves
+    // the current position rather than rewinding to the previous base offset.
+    if ts != 0 {
+        if start_offset == PRESENTATION_CURRENT_POSITION && !was_paused_resume {
+            let mut ts_time = 0i64;
+            let mut ts_sys = 0i64;
+            if com_call_slot(
+                ts as *mut c_void,
+                4,
+                0,
+                (&mut ts_time as *mut i64) as u64,
+                (&mut ts_sys as *mut i64) as u64,
+            ) >= 0
+            {
+                eff_offset = ts_time;
+            }
+        }
+        com_call_release(ts as *mut c_void);
+    }
     // Notify the installed presentation time source first; propagate failure without mutating
     // clock state or notifying downstream sinks.
     if ts_sink != 0 {
@@ -489,7 +512,14 @@ unsafe extern "win64" fn clock_start(this: usize, start_offset: i64) -> HRESULT 
     }
     {
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.base_offset_100ns = eff_offset;
+        if start_offset == PRESENTATION_CURRENT_POSITION
+            && st.state == MFCLOCK_STATE_RUNNING
+            && ts == 0
+        {
+            st.base_offset_100ns = st.current_time_100ns();
+        } else {
+            st.base_offset_100ns = eff_offset;
+        }
         st.start_instant = Some(Instant::now());
         st.state = MFCLOCK_STATE_RUNNING;
     }

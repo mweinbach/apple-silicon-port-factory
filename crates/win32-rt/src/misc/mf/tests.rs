@@ -2445,6 +2445,11 @@ fn presentation_clock_honors_installed_time_source_and_validates_contract() {
         assert_eq!(com_call_slot(clk, 6, 0, (&mut cstate as *mut u32) as u64, 0), S_OK);
         assert_eq!(cstate, 1);
 
+        // Start(PRESENTATION_CURRENT_POSITION) while already running preserves live time source
+        // position instead of rewinding to the initial Start offset.
+        assert_eq!(start_clk(clk, PRESENTATION_CURRENT_POSITION), S_OK);
+        assert_eq!((*good_ts).st.lock().unwrap().starts, vec![123_000, 9_876_543]);
+
         // Pause -> Resume (OnClockRestart) -> Stop notify the time source's IMFClockStateSink.
         assert_eq!(pause_clk(clk), S_OK);
         assert_eq!((*good_ts).st.lock().unwrap().pauses, 1);
@@ -2459,9 +2464,23 @@ fn presentation_clock_honors_installed_time_source_and_validates_contract() {
         assert_eq!(start_clk(clk, 500), E_FAIL);
         assert_eq!(log.0.lock().unwrap().started, prev_started);
 
-        // Detach time source via SetTimeSource(NULL) cleanly.
+        // Detach time source via SetTimeSource(NULL) cleanly and verify internal clock also
+        // preserves elapsed time on Start(PRESENTATION_CURRENT_POSITION) while running.
         assert_eq!(set_ts(clk, std::ptr::null_mut()), S_OK);
         assert_eq!(get_ts(clk, &mut got_ts), MF_E_CLOCK_NO_TIME_SOURCE);
+        assert_eq!(start_clk(clk, 0), S_OK);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut before_restart = 0i64;
+        assert_eq!(get_time(clk, &mut before_restart), S_OK);
+        assert!(before_restart >= 150_000, "expected >=15ms elapsed, got {before_restart}");
+        assert_eq!(start_clk(clk, PRESENTATION_CURRENT_POSITION), S_OK);
+        let mut after_restart = 0i64;
+        assert_eq!(get_time(clk, &mut after_restart), S_OK);
+        assert!(
+            after_restart >= before_restart,
+            "Start(PRESENTATION_CURRENT_POSITION) while running must not rewind clock: before={before_restart}, after={after_restart}"
+        );
+        assert_eq!(stop_clk(clk), S_OK);
 
         com_call_release(good_ts as *mut c_void);
         com_call_release(cb);
