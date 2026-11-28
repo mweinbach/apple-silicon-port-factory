@@ -174,8 +174,10 @@ pub(crate) fn hold_va_gen() -> VaGenHold {
 
 /// Record the preferred image base and image size of the primary PE module.
 pub fn set_preferred_base(preferred_base: u64, image_size: u64) {
+    let clamped = image_size.max(0x1000);
     PREFERRED_BASE_DYN.store(preferred_base, Ordering::Relaxed);
-    IMAGE_SIZE_DYN.store(image_size.max(0x1000), Ordering::Relaxed);
+    IMAGE_SIZE_DYN.store(clamped, Ordering::Relaxed);
+    refresh_delay_import_iat_ranges(BASE.load(Ordering::Relaxed), clamped as usize);
     bump_va_gen_structural();
 }
 
@@ -187,6 +189,208 @@ pub fn preferred_base() -> u64 {
 #[inline(always)]
 pub fn image_size() -> u64 {
     IMAGE_SIZE_DYN.load(Ordering::Relaxed)
+}
+
+/// Primary-EXE Delay Import IAT (`DataDirectory[13]`) byte spans `[lo, hi)` in mapped memory.
+/// Delay-load IAT slots start bound to lazy guest resolver stubs (`__delayLoadHelper2`) and
+/// mutate at runtime to host builtins; `routes::resolve_host_callable` skips dereferencing
+/// `FF 25` thunks pointing into these ranges so callers never bake volatile `assume(thunk, false)`
+/// assumptions that get killed by `revalidate_dir` when a delay-loaded DLL binds.
+static DELAY_IAT_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
+static DELAY_IAT_HI: AtomicUsize = AtomicUsize::new(0);
+static DELAY_IAT_RANGES: std::sync::RwLock<Vec<(usize, usize)>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Verify that every byte in `[addr, addr + len)` is mapped and readable in the host VM
+/// (prevents faults when `set_base`/`set_preferred_base` is called with an unmapped default or
+/// synthetic VA in tests).
+#[cfg(target_vendor = "apple")]
+fn vm_range_readable(addr: usize, len: usize) -> bool {
+    const VM_REGION_BASIC_INFO_64: i32 = 9;
+    const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
+    const VM_PROT_READ: i32 = 1;
+    extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_region(
+            target_task: u32,
+            address: *mut u64,
+            size: *mut u64,
+            flavor: i32,
+            info: *mut i32,
+            info_cnt: *mut u32,
+            object_name: *mut u32,
+        ) -> i32;
+    }
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cur = addr as u64;
+    let end64 = end as u64;
+    while cur < end64 {
+        let mut qaddr = cur;
+        let mut qsize: u64 = 0;
+        let mut info = [0i32; 9];
+        let mut cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        let mut obj: u32 = 0;
+        let kr = unsafe {
+            mach_vm_region(
+                mach_task_self_,
+                &mut qaddr,
+                &mut qsize,
+                VM_REGION_BASIC_INFO_64,
+                info.as_mut_ptr(),
+                &mut cnt,
+                &mut obj,
+            )
+        };
+        if kr != 0 || qaddr > cur || qsize == 0 || (info[0] & VM_PROT_READ) == 0 {
+            return false;
+        }
+        let next = qaddr.saturating_add(qsize);
+        if next <= cur {
+            return false;
+        }
+        cur = next.min(end64);
+    }
+    true
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn vm_range_readable(addr: usize, len: usize) -> bool {
+    addr != 0
+        && addr.checked_add(len).is_some()
+        && win32_rt::kernel32::memory::is_speculative_read_safe(addr, len)
+}
+
+/// Parse PE32+ `DataDirectory[13]` (Delay Import Descriptor Table) of the primary image at
+/// `[base, base + size)` and cache its Delay Import IAT `[lo, hi)` slot ranges.
+pub(crate) fn refresh_delay_import_iat_ranges(base: usize, size: usize) {
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    if base != 0
+        && size >= 0x400
+        && base.checked_add(size).is_some()
+        && vm_range_readable(base, 0x400)
+        && win32_rt::kernel32::memory::is_speculative_read_safe(base, 0x400)
+    {
+        unsafe {
+            let rd16 = |off: usize| core::ptr::read_unaligned((base + off) as *const u16);
+            let rd32 = |off: usize| core::ptr::read_unaligned((base + off) as *const u32);
+            let rd64 = |off: usize| core::ptr::read_unaligned((base + off) as *const u64);
+            if rd16(0) == 0x5A4D {
+                let nt = rd32(0x3C) as usize;
+                if let Some(opt) = nt.checked_add(24) {
+                    if opt.checked_add(112 + 16 * 8).is_some_and(|e| e <= size)
+                        && vm_range_readable(base + nt, 24 + 112 + 16 * 8)
+                        && win32_rt::kernel32::memory::is_speculative_read_safe(
+                            base + nt,
+                            24 + 112 + 16 * 8,
+                        )
+                        && rd32(nt) == 0x0000_4550
+                        && rd16(nt + 4) == 0x8664
+                        && rd16(opt) == 0x20B
+                        && rd32(opt + 108) > 13
+                    {
+                        let opt_img_base = rd64(opt + 24);
+                        let dir_rva = rd32(opt + 112 + 13 * 8) as usize;
+                        let dir_len = rd32(opt + 112 + 13 * 8 + 4) as usize;
+                        if dir_rva != 0
+                            && dir_len >= 32
+                            && dir_rva.checked_add(dir_len).is_some_and(|e| e <= size)
+                            && vm_range_readable(base + dir_rva, dir_len)
+                            && win32_rt::kernel32::memory::is_speculative_read_safe(
+                                base + dir_rva,
+                                dir_len,
+                            )
+                        {
+                            let max_desc = (dir_len / 32).min(1024);
+                            for i in 0..max_desc {
+                                let off = dir_rva + i * 32;
+                                let gr_attrs = rd32(off);
+                                let name_f = rd32(off + 4);
+                                let iat_f = rd32(off + 12);
+                                if name_f == 0 && iat_f == 0 {
+                                    break;
+                                }
+                                if iat_f == 0 {
+                                    continue;
+                                }
+                                let iat_rva = if (gr_attrs & 1) != 0 {
+                                    iat_f as usize
+                                } else {
+                                    let Some(r) = (iat_f as u64).checked_sub(opt_img_base) else {
+                                        continue;
+                                    };
+                                    r as usize
+                                };
+                                if iat_rva >= size {
+                                    continue;
+                                }
+                                let mut n_slots = 0usize;
+                                let max_slots = ((size - iat_rva) / 8).min(65_536);
+                                while n_slots < max_slots {
+                                    let slot_addr = base + iat_rva + n_slots * 8;
+                                    if !vm_range_readable(slot_addr, 8)
+                                        || !win32_rt::kernel32::memory::is_speculative_read_safe(
+                                            slot_addr, 8,
+                                        )
+                                    {
+                                        break;
+                                    }
+                                    if core::ptr::read_unaligned(slot_addr as *const u64) == 0 {
+                                        break;
+                                    }
+                                    n_slots += 1;
+                                }
+                                if n_slots > 0 {
+                                    let lo = base + iat_rva;
+                                    let hi = lo + n_slots * 8;
+                                    ranges.push((lo, hi));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (lo, hi) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    let (bound_lo, bound_hi) = match (merged.first(), merged.last()) {
+        (Some(&(lo, _)), Some(&(_, hi))) => (lo, hi),
+        _ => (usize::MAX, 0),
+    };
+    if let Ok(mut g) = DELAY_IAT_RANGES.write() {
+        *g = merged;
+    }
+    DELAY_IAT_LO.store(bound_lo, Ordering::Release);
+    DELAY_IAT_HI.store(bound_hi, Ordering::Release);
+}
+
+/// True if mapped address `slot` lies inside the primary executable's Delay Import IAT
+/// (`DataDirectory[13]`). Fast-path is two relaxed/acquire atomic bounds loads.
+#[inline(always)]
+pub(crate) fn is_delay_import_iat_slot(slot: usize) -> bool {
+    let lo = DELAY_IAT_LO.load(Ordering::Acquire);
+    let hi = DELAY_IAT_HI.load(Ordering::Acquire);
+    if slot < lo || slot >= hi {
+        return false;
+    }
+    DELAY_IAT_RANGES
+        .read()
+        .map(|ranges| ranges.iter().any(|&(s, e)| slot >= s && slot < e))
+        .unwrap_or(false)
 }
 
 /// Set once the `AlanWake2.exe` replacement registry has been applied to the main exe.
@@ -210,6 +414,7 @@ pub fn aw2_registry_active() -> bool {
 /// Record where the loader mapped the exe.
 pub fn set_base(base: usize) {
     BASE.store(base, Ordering::Relaxed);
+    refresh_delay_import_iat_ranges(base, IMAGE_SIZE_DYN.load(Ordering::Relaxed) as usize);
     bump_va_gen_structural();
     crate::eh_rt::chain::ensure_hooks();
 }
