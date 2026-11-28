@@ -1397,7 +1397,7 @@ impl Tr<'_> {
         // Fast path: 32/64-bit variable shift with all flags dead. ARM64 `lslv`/`lsrv`/`asrv`
         // natively mask the shift count mod 32/64, leave 64-bit untouched on count 0, and
         // zero-extend 32-bit destinations even on count 0 — matching x86-64 hardware exactly.
-        if la == 0 && (w == 64 || w == 32) && (!self.lb_on || w == 32) {
+        if la == 0 && (w == 64 || w == 32) && (!self.lb_on || w == 32 || !tracked(op.r0)) {
             let d = g(op.r0);
             let op2 = match sub {
                 fast::SHIFT_SHL => 8,

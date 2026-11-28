@@ -11140,3 +11140,482 @@ fn bridge_call_counters_include_cached_plain_host_stubs() {
         .join()
         .unwrap();
 }
+
+/// Verify hot-block codegen optimizations end-to-end against the interpreter oracle AND inspect
+/// emitted ARM64 words:
+/// 1. 1-instruction `shift_cl` (`shr/shl/sar r64/r32, cl` with dead flags, including `cl = 0, 32, 64`),
+/// 2. 8/16-bit unsigned `cmp` via `uxtb`/`uxth` + `subs wzr, ..., uxtb/uxth` or `#imm`,
+/// 3. `shl/shr/sar; or/xor/and` shifted-operand fusion & `mov; shl/shr/sar` fusion,
+/// 4. trailing `test r, r; je/jne` & `cmp r, 0; je/jne` -> `cbz`/`cbnz`,
+/// 5. intra-block `rsp` frame-pointer alias (`mov rax, rsp; mov [rax-off], ...; movaps [rax-off], xmm`),
+/// 6. out-of-line `lock cmpxchg` split-lock slow path (aligned + 16B-crossing misaligned).
+#[test]
+fn hot_codegen_shift_cl_cmp16_peepholes_cbz_rsp_alias_and_cmpxchg_cold() {
+    use iced_x86::code_asm::*;
+
+    // 1. Execution parity across shift_cl, 8/16-bit unsigned cmp, shifted-logic/mov-shift peepholes,
+    //    test/cmp-zero cbz/cbnz, rsp-alias frame spills, and aligned + 16B-crossing lock cmpxchg.
+    let c = arena_alloc(8192, 64);
+    let d = arena_alloc(4096, 64);
+    let base = c as u64;
+    let code = (|| -> Result<Vec<u8>, IcedError> {
+        let mut a = CodeAssembler::new(64)?;
+        let mut l_skip_z64 = a.create_label();
+        let mut l_skip_nz32 = a.create_label();
+        let mut l_skip_cmp0 = a.create_label();
+        let mut l_u16_lt = a.create_label();
+        let mut l_u16_end = a.create_label();
+        let mut l_u8_ge = a.create_label();
+        let mut l_u8_end = a.create_label();
+        let mut l_shift_lp = a.create_label();
+
+        // MSVC-style frame-pointer prologue (`mov rax, rsp; sub rsp, 0x60; spills off rax & rbp`).
+        a.mov(rax, rsp)?;
+        a.sub(rsp, 0x60)?;
+        a.mov(qword_ptr(rax - 0x08), rbx)?;
+        a.mov(qword_ptr(rax - 0x10), rsi)?;
+        a.mov(qword_ptr(rax - 0x18), rdi)?;
+        a.mov(qword_ptr(rax - 0x20), rbp)?;
+        a.movups(xmmword_ptr(rax - 0x30), xmm6)?;
+        a.lea(rbp, ptr(rsp + 0x10))?;
+        a.movups(xmmword_ptr(rbp), xmm7)?;
+
+        a.mov(rbx, rcx)?; // rbx = data buffer
+        a.xor(rsi, rsi)?; // rsi = accumulator
+
+        // Loop over shift counts cl in {0, 1, 7, 31, 32, 63, 64, 65} from [rbx + 0..8].
+        a.xor(rdi, rdi)?;
+        a.set_label(&mut l_shift_lp)?;
+        a.movzx(ecx, byte_ptr(rbx + rdi))?;
+        // 64-bit dead-flags shr/shl/sar r, cl
+        a.mov(rdx, 0xF123_4567_89AB_CDEFu64)?;
+        a.shr(rdx, cl)?;
+        a.xor(rsi, rdx)?;
+        a.mov(rdx, 0xF123_4567_89AB_CDEFu64)?;
+        a.sar(rdx, cl)?;
+        a.add(rsi, rdx)?;
+        a.mov(rdx, 0x0123_4567_89AB_CDEFu64)?;
+        a.shl(rdx, cl)?;
+        a.xor(rsi, rdx)?;
+        // 32-bit dead-flags shr/shl/sar r32, cl with dirty upper 32 bits (must zero-extend even at cl=0, 32, 64!)
+        a.mov(rdx, 0xDEAD_BEEF_8000_1234u64)?;
+        a.shr(edx, cl)?;
+        a.add(rsi, rdx)?;
+        a.mov(rdx, 0xDEAD_BEEF_8000_1234u64)?;
+        a.sar(edx, cl)?;
+        a.xor(rsi, rdx)?;
+        a.mov(rdx, 0xDEAD_BEEF_8000_1234u64)?;
+        a.shl(edx, cl)?;
+        a.add(rsi, rdx)?;
+        // Live-CF shift_cl (`shr rdx, cl; adc rsi, 0`) to exercise general path CF-only gating.
+        a.mov(rdx, 0xF123_4567_89AB_CDEFu64)?;
+        a.clc()?;
+        a.shr(rdx, cl)?;
+        a.adc(rsi, 0)?;
+        a.inc(rdi)?;
+        a.cmp(rdi, 8)?;
+        a.jb(l_shift_lp)?;
+
+        // Peepholes: `shl r10d, 16; or r10d, eax` (×3), `mov r12d, r9d; shr r12d, 4`,
+        // `shr r10, 5; xor r10, rcx`, `sar r10d, 3; and r10d, r8d`, and self-alias non-fusion `shl eax, 4; or eax, eax`.
+        a.mov(r9, 0x1234_5678_9ABC_DEF0u64)?;
+        a.mov(r10d, 0x0000_5A5Au32)?;
+        a.mov(eax, 0x0000_1234u32)?;
+        a.shl(r10d, 16)?;
+        a.or(r10d, eax)?;
+        a.mov(r11d, r9d)?;
+        a.shr(r11d, 4)?;
+        a.add(rsi, r10)?;
+        a.add(rsi, r11)?;
+        a.mov(r8d, 0x0F0F_F0F0u32)?;
+        a.sar(r10d, 3)?;
+        a.and(r10d, r8d)?;
+        a.xor(rsi, r10)?;
+        a.mov(eax, 0x0012_3456u32)?;
+        a.shl(eax, 4)?;
+        a.or(eax, eax)?;
+        a.add(rsi, rax)?;
+
+        // Trailing `test r, r; je/jne` & `cmp r, 0; je/jne` -> `cbz`/`cbnz`, including dirty upper 32 bits!
+        a.mov(r8, 0xFFFF_FFFF_0000_0000u64)?;
+        a.test(r8d, r8d)?;
+        a.jne(l_skip_nz32)?;
+        a.add(rsi, 0x1111)?;
+        a.set_label(&mut l_skip_nz32)?;
+
+        a.test(r8, r8)?;
+        a.je(l_skip_z64)?;
+        a.add(rsi, 0x2222)?;
+        a.set_label(&mut l_skip_z64)?;
+
+        a.xor(r9d, r9d)?;
+        a.cmp(r9, 0)?;
+        a.je(l_skip_cmp0)?;
+        a.add(rsi, 0x9999)?;
+        a.set_label(&mut l_skip_cmp0)?;
+
+        // 8/16-bit unsigned cmp with dirty upper bits (`uxth` / `uxtb` + `subs wzr`).
+        a.mov(r10, 0xDEAD_BEEF_0000_7FFFu64)?;
+        a.mov(r11, 0x1111_2222_0000_8000u64)?;
+        a.cmp(r10w, r11w)?;
+        a.jb(l_u16_lt)?;
+        a.add(rsi, 0xAAAA)?;
+        a.jmp(l_u16_end)?;
+        a.set_label(&mut l_u16_lt)?;
+        a.add(rsi, 0x3333)?;
+        a.set_label(&mut l_u16_end)?;
+
+        a.mov(r10, 0xDEAD_BEEF_0000_00FFu64)?;
+        a.cmp(r10b, 0x80)?;
+        a.jae(l_u8_ge)?;
+        a.add(rsi, 0xBBBB)?;
+        a.jmp(l_u8_end)?;
+        a.set_label(&mut l_u8_ge)?;
+        a.add(rsi, 0x4444)?;
+        a.set_label(&mut l_u8_end)?;
+
+        // `lock cmpxchg` aligned (offset 0x40) AND 16-byte-crossing misaligned (offset 0x4E = +14, crosses 0x50!).
+        // Test both matching (writes new val) and mismatching (loads old into eax/rax).
+        a.mov(eax, 0x1122_3344u32)?;
+        a.mov(r8d, 0x5566_7788u32)?;
+        a.lock().cmpxchg(dword_ptr(rbx + 0x40), r8d)?;
+        a.add(rsi, rax)?;
+        a.mov(eax, 0x0000_0001u32)?; // mismatch!
+        a.lock().cmpxchg(dword_ptr(rbx + 0x40), r8d)?;
+        a.add(rsi, rax)?;
+        // 16B-crossing misaligned 32-bit lock cmpxchg at [rbx + 0x4E] (bytes 0x4E..0x52):
+        a.mov(eax, 0xAABB_CCDDu32)?;
+        a.mov(r8d, 0x1357_2468u32)?;
+        a.lock().cmpxchg(dword_ptr(rbx + 0x4E), r8d)?;
+        a.add(rsi, rax)?;
+        a.mov(eax, 0x0000_0002u32)?; // mismatch on crossing slot -> must load 0x1357_2468 into eax!
+        a.lock().cmpxchg(dword_ptr(rbx + 0x4E), r8d)?;
+        a.add(rsi, rax)?;
+
+        a.mov(rax, rsi)?;
+        a.movups(xmm7, xmmword_ptr(rbp))?;
+        a.lea(rcx, ptr(rsp + 0x60))?;
+        a.movups(xmm6, xmmword_ptr(rcx - 0x30))?;
+        a.mov(rbp, qword_ptr(rcx - 0x20))?;
+        a.mov(rdi, qword_ptr(rcx - 0x18))?;
+        a.mov(rsi, qword_ptr(rcx - 0x10))?;
+        a.mov(rbx, qword_ptr(rcx - 0x08))?;
+        a.add(rsp, 0x60)?;
+        a.ret()?;
+        a.assemble(base)
+    })()
+    .expect("assemble");
+
+    let mut init = vec![0u8; 4096];
+    init[0..8].copy_from_slice(&[0, 1, 7, 31, 32, 63, 64, 65]);
+    init[0x40..0x44].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    init[0x4E..0x52].copy_from_slice(&0xAABB_CCDDu32.to_le_bytes());
+
+    unsafe {
+        core::ptr::copy_nonoverlapping(code.as_ptr(), c, code.len());
+        let interp = run_mode(c, d, &init, 2);
+        jit::TEST_STACK_TSO.with(|s| s.set(Some(false)));
+        let jit_notso = run_mode(c, d, &init, 1);
+        jit::TEST_STACK_TSO.with(|s| s.set(Some(true)));
+        let jit_tso = run_mode(c, d, &init, 1);
+        jit::TEST_STACK_TSO.with(|s| s.set(None));
+        assert_eq!(jit_notso, interp, "hot codegen JIT (stack_tso=0) != interpreter");
+        assert_eq!(jit_tso, interp, "hot codegen JIT (stack_tso=1) != interpreter");
+        assert_eq!(u32::from_le_bytes(jit_notso.1[0x40..0x44].try_into().unwrap()), 0x5566_7788);
+        assert_eq!(u32::from_le_bytes(jit_notso.1[0x4E..0x52].try_into().unwrap()), 0x1357_2468);
+    }
+
+    // 2. Codegen inspection: verify `shr rdx, cl; and edx, 3`, `cmp r11w, bp; jb`, `shl r10d, 16; or r10d, eax`,
+    //    `test rbx, rbx; je`, and `mov rax, rsp; movaps [rax-0x18], xmm6` emit the compact ARM64 forms.
+    let inspect = |build: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>| -> Vec<u32> {
+        let buf = arena_alloc(4096, 16);
+        let mut a = CodeAssembler::new(64).unwrap();
+        build(&mut a).unwrap();
+        let bytes = a.assemble(buf as u64).unwrap();
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+            let mut bc = Box::new(BlockCache::new());
+            jit::test_translate_live_words(buf as u64, &mut *bc).expect("translate")
+        }
+    };
+
+    // 1-instruction `lsrv x21, x21, x20` for `shr rdx, cl; and edx, 3` (no `cbz`) in production (`last_bits=false`).
+    jit::test_set_knobs(jit::TestKnobs { last_bits: Some(false), ..jit::TestKnobs::NONE });
+    let w_shift = inspect(&|a| {
+        a.shr(rdx, cl)?;
+        a.and(edx, 3)?;
+        a.ret()
+    });
+    jit::test_set_knobs(jit::TestKnobs::NONE);
+    assert!(
+        w_shift.iter().any(|&w| (w & 0xFFE0_FC00) == 0x9AC0_2400),
+        "expected 64-bit lsrv for dead-flags `shr rdx, cl`, got {w_shift:#x?}"
+    );
+    assert!(
+        !w_shift.iter().any(|&w| (w & 0x7F00_0000) == 0x3400_0000),
+        "dead-flags `shr rdx, cl` should not emit count==0 cbz branch: {w_shift:#x?}"
+    );
+
+    // 1-instruction `cbz x22` (`rbx` = HG[3] = x22) for trailing `test rbx, rbx; je` (no `tst`).
+    let w_cbz = inspect(&|a| {
+        let mut tgt = a.create_label();
+        a.test(rbx, rbx)?;
+        a.je(tgt)?;
+        a.xor(eax, eax)?;
+        a.ret()?;
+        a.set_label(&mut tgt)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(
+        w_cbz.iter().any(|&w| (w & 0xFF00_001F) == (0xB400_0000 | 22)),
+        "expected 64-bit `cbz x22` for `test rbx, rbx; je`, got {w_cbz:#x?}"
+    );
+    assert!(
+        !w_cbz.iter().any(|&w| (w & 0x7FE0_001F) == 0x6A00_001F),
+        "trailing `test rbx, rbx; je` should elide `tst`: {w_cbz:#x?}"
+    );
+
+    // 2-instruction `uxth` + `cmp w3, w24, uxth` for `cmp r11w, bp; jb` (only CF live).
+    let w_cmp16 = inspect(&|a| {
+        let mut tgt = a.create_label();
+        a.cmp(r11w, bp)?;
+        a.jb(tgt)?;
+        a.xor(eax, eax)?;
+        a.set_label(&mut tgt)?;
+        a.xor(eax, eax)?;
+        a.ret()
+    });
+    assert!(
+        w_cmp16.iter().any(|&w| (w & 0xFFE0_FC1F) == 0x6B20_201F),
+        "expected `cmp wN, wM, uxth` (`SUBS WZR, ..., UXTH`) for unsigned 16-bit cmp, got {w_cmp16:#x?}"
+    );
+
+    // MSVC `mov rax, rsp; movaps [rax-0x18], xmm6` emits zero `dmb ishst` when `stack_tso=false`.
+    jit::TEST_STACK_TSO.with(|s| s.set(Some(false)));
+    let w_rsp_alias = inspect(&|a| {
+        a.mov(rax, rsp)?;
+        a.movaps(xmmword_ptr(rax - 0x18), xmm6)?;
+        a.ret()
+    });
+    jit::TEST_STACK_TSO.with(|s| s.set(None));
+    assert!(
+        !w_rsp_alias.contains(&0xD503_3ABF),
+        "mov rax, rsp; movaps [rax-0x18], xmm6 with stack_tso=0 should omit dmb ishst: {w_rsp_alias:#x?}"
+    );
+}
+
+/// Verify per-site 2-way inline caching of indirect `DF_PLAIN` (pure-int + float-ABI `DF_PLAIN_XMM`)
+/// and `FAST_KIND_*` calls/tail-jumps, `xmm0..15` preservation on warm IC hits, `va_gen` IC
+/// invalidation, `ret` IC-slot aliasing rejection, and `IcSet::EMPTY` sentinel safety (`u64::MAX`).
+#[test]
+fn indirect_plain_ic_caches_call_jmp_xmm_fast_and_sentinel_safety() {
+    if !jit::plaincall_enabled() {
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            use iced_x86::code_asm::*;
+
+            unsafe extern "win64" fn int_leaf(a: u64, b: u64) -> u64 {
+                a.wrapping_mul(3).wrapping_add(b)
+            }
+            unsafe extern "win64" fn xmm_leaf(a: f64, b: f64) -> f64 {
+                a * 2.5 + b
+            }
+
+            let va_int: u64 = 0x7000_0930_0000;
+            let va_xmm: u64 = 0x7000_0930_1000;
+            let va_tid: u64 = 0x7000_0930_2000;
+            let int_ptr = int_leaf as *const () as usize;
+            let xmm_ptr = xmm_leaf as *const () as usize;
+            let tid_ptr = win32_rt::kernel32::threads::GetCurrentThreadId as *const () as usize;
+
+            crate::exe::register_native_va(va_int, int_ptr);
+            crate::exe::register_native_va(va_xmm, xmm_ptr);
+            crate::exe::register_native_va(va_tid, tid_ptr);
+            crate::emu::routes::test_set_extra_plain_flags(int_ptr, crate::emu::DF_PLAIN);
+            crate::emu::routes::test_set_extra_plain_flags(
+                xmm_ptr,
+                crate::emu::DF_PLAIN | crate::emu::DF_PLAIN_XMM,
+            );
+
+            // Program layout:
+            // - `entry(rcx = target, rdx = mode, r8 = a, r9 = b)`:
+            //   mode 0: indirect `call rax` (checks xmm0..xmm5 preserved for int_leaf)
+            //   mode 1: calls tail-jump trampoline `jmp rax`
+            //   mode 2: indirect `call rax` float ABI (`xmm0=a_f64, xmm1=b_f64`, returns bits in rax)
+            //   mode 3: tail `jmp rax` float ABI
+            let c = arena_alloc(8192, 64);
+            let base = c as u64;
+            let mut a = CodeAssembler::new(64).unwrap();
+            let mut l_entry = a.create_label();
+            let mut l_tail_tramp = a.create_label();
+            let mut l_m1 = a.create_label();
+            let mut l_m2 = a.create_label();
+            let mut l_m3 = a.create_label();
+            let mut l_guest_leaf = a.create_label();
+
+            a.set_label(&mut l_entry).unwrap();
+            a.push(rbx).unwrap();
+            a.sub(rsp, 0x20).unwrap();
+            a.mov(rbx, rcx).unwrap(); // target
+            a.cmp(rdx, 1).unwrap();
+            a.je(l_m1).unwrap();
+            a.cmp(rdx, 2).unwrap();
+            a.je(l_m2).unwrap();
+            a.cmp(rdx, 3).unwrap();
+            a.je(l_m3).unwrap();
+
+            // mode 0: indirect `call rax` with sentinel pattern in xmm0 (must survive pure-int DF_PLAIN).
+            a.mov(rax, 0xCAFE_BABE_1234_5678u64).unwrap();
+            a.movq(xmm0, rax).unwrap();
+            a.mov(rcx, r8).unwrap();
+            a.mov(rdx, r9).unwrap();
+            a.mov(rax, rbx).unwrap();
+            a.call(rax).unwrap();
+            a.movq(rcx, xmm0).unwrap();
+            a.xor(rax, rcx).unwrap(); // verifies xmm0 survived bit-for-bit!
+            a.add(rsp, 0x20).unwrap();
+            a.pop(rbx).unwrap();
+            a.ret().unwrap();
+
+            // mode 1: tail `jmp rax` via trampoline (also verifies xmm0 preservation).
+            a.set_label(&mut l_m1).unwrap();
+            a.mov(rax, 0xFEED_FACE_8765_4321u64).unwrap();
+            a.movq(xmm0, rax).unwrap();
+            a.mov(rcx, r8).unwrap();
+            a.mov(rdx, r9).unwrap();
+            a.mov(rax, rbx).unwrap();
+            a.call(l_tail_tramp).unwrap();
+            a.movq(rcx, xmm0).unwrap();
+            a.xor(rax, rcx).unwrap();
+            a.add(rsp, 0x20).unwrap();
+            a.pop(rbx).unwrap();
+            a.ret().unwrap();
+
+            // mode 2: indirect `call rax` float ABI (`DF_PLAIN_XMM`).
+            a.set_label(&mut l_m2).unwrap();
+            a.movq(xmm0, r8).unwrap();
+            a.movq(xmm1, r9).unwrap();
+            a.mov(rax, rbx).unwrap();
+            a.call(rax).unwrap();
+            a.movq(rax, xmm0).unwrap();
+            a.add(rsp, 0x20).unwrap();
+            a.pop(rbx).unwrap();
+            a.ret().unwrap();
+
+            // mode 3: tail `jmp rax` float ABI (`DF_PLAIN_XMM`).
+            a.set_label(&mut l_m3).unwrap();
+            a.movq(xmm0, r8).unwrap();
+            a.movq(xmm1, r9).unwrap();
+            a.mov(rax, rbx).unwrap();
+            a.call(l_tail_tramp).unwrap();
+            a.movq(rax, xmm0).unwrap();
+            a.add(rsp, 0x20).unwrap();
+            a.pop(rbx).unwrap();
+            a.ret().unwrap();
+
+            a.set_label(&mut l_tail_tramp).unwrap();
+            a.jmp(rax).unwrap();
+
+            // Guest leaf with identical signature to `int_leaf`, used to test 2-way polymorphic
+            // mixing of a guest block + a `DF_PLAIN` target in the SAME IC slot!
+            a.set_label(&mut l_guest_leaf).unwrap();
+            a.lea(rax, ptr(rcx + rdx + 9)).unwrap();
+            a.ret().unwrap();
+
+            let enc = a
+                .assemble_options(base, iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+                .unwrap();
+            let bytes = &enc.inner.code_buffer;
+            let entry_ip = enc.label_ip(&l_entry).unwrap();
+            let tail_jmp_ip = enc.label_ip(&l_tail_tramp).unwrap();
+            let guest_leaf_ip = enc.label_ip(&l_guest_leaf).unwrap();
+
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), c, bytes.len());
+                let want_int_call = (10u64 * 3 + 7) ^ 0xCAFE_BABE_1234_5678u64;
+                let want_int_jmp = (10u64 * 3 + 7) ^ 0xFEED_FACE_8765_4321u64;
+                let want_guest_jmp = (10u64 + 7 + 9) ^ 0xFEED_FACE_8765_4321u64;
+                let f_a = 3.25f64.to_bits();
+                let f_b = 1.5f64.to_bits();
+                let want_xmm = (3.25f64 * 2.5 + 1.5f64).to_bits();
+
+                for ras_on in [true, false] {
+                    jit::test_set_knobs(jit::TestKnobs { ras: Some(ras_on), ic: Some(true), ..jit::TestKnobs::NONE });
+                    jit::force(1);
+
+                    // Warm + verify call & tail-jmp for int DF_PLAIN, float DF_PLAIN_XMM, FAST_KIND_THREAD_ID,
+                    // and 2-way polymorphic guest + DF_PLAIN sharing `tail_jmp_ip`'s IC slot.
+                    for _ in 0..4 {
+                        let r0 = emu_run_full(entry_ip, [va_int, 0, 10, 7, 0, 0, 0, 0], [0; 4], [0; 8]).0;
+                        assert_eq!(r0, want_int_call, "call int DF_PLAIN mismatch (ras={ras_on})");
+                        let r1 = emu_run_full(entry_ip, [va_int, 1, 10, 7, 0, 0, 0, 0], [0; 4], [0; 8]).0;
+                        assert_eq!(r1, want_int_jmp, "jmp int DF_PLAIN mismatch (ras={ras_on})");
+                        let rg = emu_run_full(entry_ip, [guest_leaf_ip, 1, 10, 7, 0, 0, 0, 0], [0; 4], [0; 8]).0;
+                        assert_eq!(rg, want_guest_jmp, "polymorphic guest jmp mismatch (ras={ras_on})");
+                        let rx0 = emu_run_full(entry_ip, [va_xmm, 2, f_a, f_b, 0, 0, 0, 0], [0; 4], [0; 8]).0;
+                        assert_eq!(rx0, want_xmm, "call DF_PLAIN_XMM mismatch (ras={ras_on})");
+                        let rx1 = emu_run_full(entry_ip, [va_xmm, 3, f_a, f_b, 0, 0, 0, 0], [0; 4], [0; 8]).0;
+                        assert_eq!(rx1, want_xmm, "jmp DF_PLAIN_XMM mismatch (ras={ras_on})");
+                        let rt0 = emu_run_full(entry_ip, [va_tid, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]).0;
+                        let rt1 = emu_run_full(entry_ip, [va_tid, 1, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]).0;
+                        assert_eq!(
+                            rt0 ^ 0xCAFE_BABE_1234_5678u64,
+                            rt1 ^ 0xFEED_FACE_8765_4321u64,
+                            "FAST_KIND_THREAD_ID call vs jmp mismatch (ras={ras_on})"
+                        );
+                    }
+
+                    // Verify `tail_jmp_ip`'s IC slot actually holds a tagged DF_PLAIN/fast entry (bit 0 == 1)!
+                    let ic = TLS_EMU.with(|cell| {
+                        (*cell.get()).as_ref().and_then(|st| st.jit.test_ic_set(tail_jmp_ip))
+                    });
+                    let (ip0, c0, ip1, c1) = ic.expect("ic_table populated");
+                    assert!(
+                        (ip0 == va_tid && (c0 & 1) == 1) || (ip1 == va_tid && (c1 & 1) == 1),
+                        "expected tagged va_tid in tail_jmp_ip IC slot, got ({ip0:#x}, {c0:#x}, {ip1:#x}, {c1:#x})"
+                    );
+                }
+
+                // Adversarial empty-sentinel safety: jumping to `u64::MAX` (`IcSet::EMPTY.ip0`)
+                // must NOT branch to address 0; `cbz XA` guard must route cleanly to `jmp_slow`!
+                jit::test_set_knobs(jit::TestKnobs { ras: Some(true), ic: Some(true), ..jit::TestKnobs::NONE });
+                let mut jc = jit::JitCache::new();
+                jc.test_set_hot(1);
+                jc.warm();
+                let mut bc = Box::new(BlockCache::new());
+                let jmp_code = jc.lookup(tail_jmp_ip, &mut *bc).expect("compile tail_jmp");
+                assert_eq!(jc.test_ic_set(tail_jmp_ip), Some((u64::MAX, 1, u64::MAX, 1)));
+                let mut cpu = Cpu::new_zeroed();
+                cpu.jx.ctx_blocks = &mut *bc as *mut BlockCache as usize;
+                let mut stk = [0u64; 32];
+                stk[24] = RET_SENTINEL;
+                cpu.gpr[4] = &stk[24] as *const u64 as u64;
+                cpu.gpr[0] = u64::MAX; // matches IcSet::EMPTY.ip0!
+                cpu.rip = tail_jmp_ip;
+                let (rc, _) = jc.run(&mut cpu, jmp_code, 64);
+                assert!(
+                    (rc == jit::EXIT_JMP && cpu.jx.target == u64::MAX)
+                        || (rc == jit::EXIT_RIP && cpu.rip == u64::MAX),
+                    "IcSet::EMPTY sentinel must exit cleanly via jmp_slow (got rc={rc}, rip={:#x}, target={:#x})",
+                    cpu.rip,
+                    cpu.jx.target,
+                );
+
+                jit::force(0);
+                jit::test_set_knobs(jit::TestKnobs::NONE);
+            }
+
+            crate::emu::routes::test_set_extra_plain_flags(int_ptr, 0);
+            crate::emu::routes::test_set_extra_plain_flags(xmm_ptr, 0);
+            crate::exe::unregister_native_va(va_int);
+            crate::exe::unregister_native_va(va_xmm);
+            crate::exe::unregister_native_va(va_tid);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

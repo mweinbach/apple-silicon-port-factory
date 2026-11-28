@@ -180,33 +180,12 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         }
     }
     a.mov_rr(true, XCPU, 0);
-    for i in 0..8 {
-        a.ldp_x(HG[2 * i], HG[2 * i + 1], XCPU, (OFF_GPR + 16 * i as u32) as i32);
-    }
-    if ras {
-        a.ldr(64, XRAS, XCPU, OFF_RAS);
-    }
-    // Pack `XBUD = (budget << 2) | ((zmm_hi_dirty != 0) << 1) | ((ymm_dirty | zmm_hi_dirty) != 0)`
-    // so VEX-128 / `vzeroupper` / `vzeroall` test `tbnz x8, #0`, pure VEX-256 tests `tbnz x8, #1`
-    // (never taken in AVX2 hot loops when `zmm_hi_dirty == 0`), `spill_xmm`/`reload_xmm` test bit 0,
-    // and `sub x8, #(4*n)` / `tbnz x8, #63` keep exact budget semantics without touching bits 1:0.
-    a.ldr(64, XBUD, XCPU, OFF_BUDGET);
-    a.lsl_i(true, XBUD, XBUD, 2);
-    emit_sync_xbud_dirty(a);
-    let enter_reload = xpin.then(|| a.bl());
+    let enter_load = a.bl();
     a.br(1);
 
     // exit (w0 = exit code; rip / target already stored)
     let exit = a.pos;
-    for i in 0..8 {
-        a.stp_x(HG[2 * i], HG[2 * i + 1], XCPU, (OFF_GPR + 16 * i as u32) as i32);
-    }
-    let exit_spill = xpin.then(|| a.bl());
-    if ras {
-        a.str(64, XRAS, XCPU, OFF_RAS);
-    }
-    a.asr_i(true, XA, XBUD, 2);
-    a.str(64, XA, XCPU, OFF_BUDGET);
+    let exit_save = a.bl();
     // exit_ns: same, with the GPRs, pinned vectors, and budget already stored by the caller.
     let exit_ns = a.pos;
     if xpin {
@@ -224,25 +203,29 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
 
     // Shared XMM + pinned YMM_HI[0..7] spill/reload helpers (preserves all GPRs, q0..q7, and NZCV).
     // `spill_xmm` skips the 4 `stp q` of `v8..v15` when `XBUD` bit 0 == 0 (no dirty upper YMM lanes);
-    // `spill_xmm_full` (`exit` / `host_xfer`) always stores `v8..v15` so `Cpu::ymm_hi[0..7]` stays
+    // `spill_xmm_full` (`save_guest_state`) always stores `v8..v15` so `Cpu::ymm_hi[0..7]` stays
     // exact in memory after `clear_ymm_hi`.
     // `reload_xmm` skips the 4 `ldp q` of `v8..v15` when `XBUD` bit 0 == 0 and instead re-zeros
     // `v8..v15` via zero-cycle `movi #0` (AAPCS64 callees may clobber upper 64 bits of `q8..q15`).
-    let (spill_xmm, spill_xmm_full, reload_xmm) = if xpin {
+    let (spill_xmm, spill_xmm_full, spill_ymm_only, reload_xmm, reload_ymm_only) = if xpin {
         let sp_pos = a.pos;
-        let sp_dirty = a.tbnz(XBUD, 0);
-        let sp_xmm_only = a.pos;
         for i in 0..8u32 {
             a.stp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
         }
+        let sp_dirty = a.tbnz(XBUD, 0);
         a.ret();
-        let sp_full_pos = a.pos;
+        let sp_ymm_pos = a.pos;
         a.bind(sp_dirty);
         for i in 0..4u32 {
             a.stp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
         }
-        let b_xmm = a.b();
-        a.patch(b_xmm, sp_xmm_only);
+        a.ret();
+        let sp_full_pos = a.pos;
+        for i in 0..8u32 {
+            a.stp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
+        }
+        let b_ymm = a.b();
+        a.patch(b_ymm, sp_ymm_pos);
 
         let rl_pos = a.pos;
         for i in 0..8u32 {
@@ -253,20 +236,15 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
             a.v_zero(8 + r);
         }
         a.ret();
+        let rl_ymm_pos = a.pos;
         a.bind(rl_load_ymm);
         for i in 0..4u32 {
             a.ldp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
         }
         a.ret();
-        if let Some(f) = enter_reload {
-            a.patch(f, rl_pos);
-        }
-        if let Some(f) = exit_spill {
-            a.patch(f, sp_full_pos);
-        }
-        (Some(sp_pos), Some(sp_full_pos), Some(rl_pos))
+        (Some(sp_pos), Some(sp_full_pos), Some(sp_ymm_pos), Some(rl_pos), Some(rl_ymm_pos))
     } else {
-        (None, None, None)
+        (None, None, None, None, None)
     };
 
     // Shared VEX-128 / VEX-256 / `vzeroupper` / `vzeroall` lazy upper-vector zeroing stub.
@@ -718,20 +696,19 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         None
     };
 
-    // Cold dirty-YMM helpers for `plain_int_shared` (only taken when `XBUD` bit 0 == 1).
-    if let Some(f) = plain_spill_ymm {
+    // Cold dirty-YMM helpers for `plain_int_shared` (only taken when `XBUD` bit 0 == 1;
+    // `x30` is already saved at `[sp, #64]` so sharing `spill_ymm_only` / `reload_ymm_only` is exact).
+    if let (Some(f), Some(sp_ymm)) = (plain_spill_ymm, spill_ymm_only) {
         a.bind(f);
-        for i in 0..4u32 {
-            a.stp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
-        }
+        let addr = a.addr_of(sp_ymm);
+        a.bl_to(addr);
         let b_res = a.b();
         a.patch(b_res, plain_spill_resume);
     }
-    if let Some(f) = plain_reload_ymm {
+    if let (Some(f), Some(rl_ymm)) = (plain_reload_ymm, reload_ymm_only) {
         a.bind(f);
-        for i in 0..4u32 {
-            a.ldp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
-        }
+        let addr = a.addr_of(rl_ymm);
+        a.bl_to(addr);
         let b_res = a.b();
         a.patch(b_res, plain_reload_resume);
     }
@@ -1139,24 +1116,55 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     let bail_to_call = a.b();
     a.patch(bail_to_call, call_slow);
 
+    // Shared cold guest-state load/save helpers used by `enter`, `exit`, and `host_xfer`:
+    // - `load_guest_state`: loads GPRs, `XRAS`, packed `XBUD`, and tail-calls `reload_xmm`.
+    //   Preserves `x0`, `x1`, `XCPU`.
+    // - `save_guest_state`: stores GPRs, `XRAS`, unpacked `budget`, and tail-calls `spill_xmm_full`.
+    //   Preserves `x0`, `x2`, `XCPU`.
+    let load_guest_state = a.pos;
+    a.patch(enter_load, load_guest_state);
+    for i in 0..8 {
+        a.ldp_x(HG[2 * i], HG[2 * i + 1], XCPU, (OFF_GPR + 16 * i as u32) as i32);
+    }
+    if ras {
+        a.ldr(64, XRAS, XCPU, OFF_RAS);
+    }
+    // Pack `XBUD = (budget << 2) | ((zmm_hi_dirty != 0) << 1) | ((ymm_dirty | zmm_hi_dirty) != 0)`.
+    a.ldr(64, XBUD, XCPU, OFF_BUDGET);
+    a.lsl_i(true, XBUD, XBUD, 2);
+    emit_sync_xbud_dirty(a);
+    if let Some(rl_pos) = reload_xmm {
+        let rl_addr = a.addr_of(rl_pos);
+        a.b_to(rl_addr);
+    } else {
+        a.ret();
+    }
+
+    let save_guest_state = a.pos;
+    a.patch(exit_save, save_guest_state);
+    for i in 0..8 {
+        a.stp_x(HG[2 * i], HG[2 * i + 1], XCPU, (OFF_GPR + 16 * i as u32) as i32);
+    }
+    if ras {
+        a.str(64, XRAS, XCPU, OFF_RAS);
+    }
+    a.asr_i(true, XA, XBUD, 2);
+    a.str(64, XA, XCPU, OFF_BUDGET);
+    if let Some(sp_pos) = spill_xmm_full {
+        let sp_addr = a.addr_of(sp_pos);
+        a.b_to(sp_addr);
+    } else {
+        a.ret();
+    }
+
     // host_xfer(x0 = target, x2 = kind: bit 0 = jmp (else call), bit 1 = dynamic target from
     // `lookup_call`/`lookup_jmp` (else a static target from `xfer_to`); cpu.rip = return
     // address for calls).
     let mut host_xfer_bl: Option<usize> = None;
     let host_xfer = if hx {
         let p = a.pos;
-        for i in 0..8 {
-            a.stp_x(HG[2 * i], HG[2 * i + 1], XCPU, (OFF_GPR + 16 * i as u32) as i32);
-        }
-        if let Some(sp_pos) = spill_xmm_full {
-            let sp_addr = a.addr_of(sp_pos);
-            a.bl_to(sp_addr);
-        }
-        if ras {
-            a.str(64, XRAS, XCPU, OFF_RAS);
-        }
-        a.asr_i(true, XA, XBUD, 2);
-        a.str(64, XA, XCPU, OFF_BUDGET);
+        let save_addr = a.addr_of(save_guest_state);
+        a.bl_to(save_addr);
         a.mov_rr(true, 19, XCPU);
         a.mov_rr(true, 1, 0);
         a.mov_rr(true, 0, XCPU);
@@ -1171,19 +1179,8 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         }
         a.mov_rr(true, XCPU, 19);
         let out = a.cbnz(true, 0);
-        for i in 0..8 {
-            a.ldp_x(HG[2 * i], HG[2 * i + 1], XCPU, (OFF_GPR + 16 * i as u32) as i32);
-        }
-        if ras {
-            a.ldr(64, XRAS, XCPU, OFF_RAS);
-        }
-        a.ldr(64, XBUD, XCPU, OFF_BUDGET);
-        a.lsl_i(true, XBUD, XBUD, 2);
-        emit_sync_xbud_dirty(a);
-        if let Some(rl_pos) = reload_xmm {
-            let rl_addr = a.addr_of(rl_pos);
-            a.bl_to(rl_addr);
-        }
+        let load_addr = a.addr_of(load_guest_state);
+        a.bl_to(load_addr);
         a.ldr(64, 0, XCPU, OFF_RIP);
         let lr = a.addr_of(lookup_rip);
         a.b_to(lr);
