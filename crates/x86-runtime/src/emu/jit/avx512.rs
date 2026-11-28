@@ -157,14 +157,14 @@ impl Tr<'_> {
         }
         self.a.call_with_host_fpcr(88);
         // Reload `XCPU` and `XBUD`, sync `XBUD[1:0]` from packed `(zmm_hi_dirty << 16) | ymm_dirty`,
-        // write `XBUD` back to the stack slot, and reload pinned vectors when `xpin` is enabled.
+        // reload pinned vectors (clearing `XBUD` bit 2), and write `XBUD` back to the stack slot.
         self.a.ldr(64, XCPU, 31, 64);
         self.a.ldr(64, XBUD, 31, 8);
         super::stubs::emit_sync_xbud_dirty(&mut self.a);
-        self.a.str(64, XBUD, 31, 8);
         if self.xpin {
             self.a.bl_to(self.reload_xmm);
         }
+        self.a.str(64, XBUD, 31, 8);
         self.a.ldr(64, XS, 31, 80);
         self.a.msr_nzcv(XS);
         self.a.ldp_x(7, 8, 31, 0);

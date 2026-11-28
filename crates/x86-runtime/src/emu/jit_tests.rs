@@ -11751,3 +11751,423 @@ fn lock_bt_reg_rip_relative_retains_cross16_check_when_unaligned() {
         }
     }
 }
+
+/// Comprehensive regression test for Lazy XMM Spill/Reload (`XBUD` bit 2 = `xmm_spilled`) and
+/// hot way-0 IC dispatch for `DF_PLAIN` / `DF_PLAIN_XMM` host calls:
+/// 1. Encoding: pure-integer blocks emit zero `tbnz x8, #2` checks; XMM and pure `vzeroupper`
+///    (`K_VZU`) blocks emit a single `tbnz x8, #2` entry reload check.
+/// 2. Back-to-back integer `DF_PLAIN` calls (indirect IC `call` + tail-`jmp`) whose callee
+///    adversarially clobbers `v16..v31`, upper 64 bits of `v8..v15`, and caller-saved GPRs
+///    `x8..x15` (`XBUD`, `XCPU`), separated by pure-integer blocks with live flags, followed by
+///    an XMM/YMM consumer block -> bit-exact parity with interpreter (GPRs, flags, xmm0..15, ymm0..7).
+/// 3. Integer `DF_PLAIN` call (`bit 2 == 1`) directly into `DF_PLAIN_XMM` float call (both
+///    indirect IC `plain_xmm_shared` and static `[rip+slot]` `plain_call(..., needs_xmm=true)`)
+///    with NO XMM block in between, where the float callee clobbers `x15` (`XCPU`) and `v16..v31`.
+/// 4. Direct JIT exit (`spill_xmm_full`) while `XBUD` bit 2 == 1 with BOTH `bit 0 == 0`
+///    (must zero stale pre-`vzeroupper` `Cpu::ymm_hi[0..7]` in memory!) and `bit 0 == 1`
+///    (must preserve dirty `Cpu::ymm_hi[0..7]` and `Cpu::xmm[0..15]`), plus pure `K_VZU` reload.
+#[test]
+fn lazy_xmm_spill_reload_across_plain_calls_clobbering_vectors_and_exits() {
+    use iced_x86::code_asm::*;
+
+    // Adversarial DF_PLAIN integer leaf: clobbers v16..v31, upper 64b of v8..v15, and x8..x15
+    // (including XBUD=x8 and XCPU=x15!) per AAPCS64 caller-saved rules.
+    unsafe extern "win64" fn clobber_int_host(a: u64, b: u64, c: u64, d: u64) -> u64 {
+        core::arch::asm!(
+            "mov x8, #0xdead",
+            "mov x9, #0xbeef",
+            "mov x10, #0x1111",
+            "mov x11, #0x2222",
+            "mov x12, #0x3333",
+            "mov x13, #0x4444",
+            "mov x14, #0x5555",
+            "mov x15, #0x6666",
+            "movi v0.16b, #0xa5",
+            "ins v8.d[1], v0.d[0]",
+            "ins v9.d[1], v0.d[0]",
+            "ins v10.d[1], v0.d[0]",
+            "ins v11.d[1], v0.d[0]",
+            "ins v12.d[1], v0.d[0]",
+            "ins v13.d[1], v0.d[0]",
+            "ins v14.d[1], v0.d[0]",
+            "ins v15.d[1], v0.d[0]",
+            "movi v16.16b, #0x11",
+            "movi v17.16b, #0x22",
+            "movi v18.16b, #0x33",
+            "movi v19.16b, #0x44",
+            "movi v20.16b, #0x55",
+            "movi v24.16b, #0x66",
+            "movi v31.16b, #0x77",
+            out("x8") _, out("x9") _, out("x10") _, out("x11") _,
+            out("x12") _, out("x13") _, out("x14") _, out("x15") _,
+            out("v0") _, out("v16") _, out("v17") _, out("v18") _,
+            out("v19") _, out("v20") _, out("v24") _, out("v31") _,
+            options(nomem, nostack),
+        );
+        a.wrapping_add(b).wrapping_add(c).wrapping_add(d).wrapping_add(7)
+    }
+
+    // Adversarial DF_PLAIN_XMM float leaf: reads xmm0..xmm3 (d0..d3), clobbers x8..x15 (incl. XCPU!)
+    // and v16..v31 + upper 64b of v8..v15, returns a + 2*b + 3*c + 4*d in xmm0 (d0).
+    unsafe extern "win64" fn clobber_xmm_host(a: f64, b: f64, c: f64, d: f64) -> f64 {
+        let out = a + b * 2.0 + c * 3.0 + d * 4.0;
+        core::arch::asm!(
+            "mov x8, #0xbad1",
+            "mov x15, #0xbad2",
+            "movi v4.16b, #0x5a",
+            "ins v8.d[1], v4.d[0]",
+            "ins v9.d[1], v4.d[0]",
+            "ins v15.d[1], v4.d[0]",
+            "movi v16.16b, #0x88",
+            "movi v17.16b, #0x99",
+            "movi v21.16b, #0xaa",
+            "movi v31.16b, #0xbb",
+            out("x8") _, out("x15") _,
+            out("v4") _, out("v16") _, out("v17") _, out("v21") _, out("v31") _,
+            options(nomem, nostack),
+        );
+        out
+    }
+
+    std::thread::Builder::new()
+        .name("lazy-xmm-spill-test".into())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            const VA_INT: u64 = 0x7FFF_E771_0000;
+            const VA_XMM: u64 = 0x7FFF_E771_0100;
+            let int_ptr = clobber_int_host as *const () as usize;
+            let xmm_ptr = clobber_xmm_host as *const () as usize;
+            crate::emu::routes::test_set_extra_plain_flags(int_ptr, crate::emu::DF_PLAIN);
+            crate::emu::routes::test_set_extra_plain_flags(
+                xmm_ptr,
+                crate::emu::DF_PLAIN | crate::emu::DF_PLAIN_XMM,
+            );
+            crate::exe::register_native_va(VA_INT, int_ptr);
+            crate::exe::register_native_va(VA_XMM, xmm_ptr);
+
+            // 1. Encoding check: `tbnz x8, #2, #off` has mask 0xFFF8_001F == 0x3710_0008.
+            let is_tbnz_x8_bit2 = |w: u32| (w & 0xFFF8_001F) == 0x3710_0008;
+            let compile_words = |build: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>| -> Vec<u32> {
+                let p = arena_alloc(256, 16);
+                let mut a = CodeAssembler::new(64).unwrap();
+                build(&mut a).unwrap();
+                let bytes = a.assemble(p as u64).unwrap();
+                unsafe {
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                    let mut bc = Box::new(BlockCache::new());
+                    jit::test_translate_live_words(p as u64, &mut *bc).expect("translate")
+                }
+            };
+            let w_int = compile_words(&|a| {
+                a.add(rax, rcx)?;
+                a.xor(rdx, r8)?;
+                a.ret()
+            });
+            assert_eq!(
+                w_int.iter().filter(|&&w| is_tbnz_x8_bit2(w)).count(),
+                0,
+                "pure-integer block must emit zero lazy XMM reload checks, got {w_int:#x?}"
+            );
+            let w_xmm = compile_words(&|a| {
+                a.vaddpd(xmm0, xmm0, xmm1)?;
+                a.ret()
+            });
+            assert_eq!(
+                w_xmm.iter().filter(|&&w| is_tbnz_x8_bit2(w)).count(),
+                1,
+                "XMM block must emit one lazy XMM reload check at entry, got {w_xmm:#x?}"
+            );
+            let w_vzu = compile_words(&|a| {
+                a.vzeroupper()?;
+                a.ret()
+            });
+            assert_eq!(
+                w_vzu.iter().filter(|&&w| is_tbnz_x8_bit2(w)).count(),
+                1,
+                "pure vzeroupper block (K_VZU) must emit one lazy XMM reload check at entry, got {w_vzu:#x?}"
+            );
+
+            // 2. End-to-end parity (Cases A & B): back-to-back integer DF_PLAIN calls (IC call +
+            //    tail-jmp), pure-integer block with live flags into XMM/YMM reload block, and
+            //    integer DF_PLAIN (`bit 2 = 1`) straight into DF_PLAIN_XMM (`plain_xmm_shared`
+            //    AND static `call [rip+slot]`) with no XMM block in between.
+            let code_p = arena_alloc(4096, 64);
+            let data_p = arena_alloc(4096, 64);
+            unsafe {
+                // Input patterns: [0x00..0x100] = ymm0..ymm7, [0x100..0x180] = xmm8..xmm15,
+                // [0x180..0x1A0] = four f64 args (1.5, 2.5, 3.5, 4.5).
+                for i in 0..0x180usize {
+                    *data_p.add(i) = ((i * 37 + 13) & 0xFF) as u8;
+                }
+                for (j, &val) in [1.5f64, 2.5, 3.5, 4.5].iter().enumerate() {
+                    core::ptr::write_unaligned(data_p.add(0x180 + j * 8) as *mut f64, val);
+                }
+
+                let mut a = CodeAssembler::new(64).unwrap();
+                let mut lbl_tail_helper = a.create_label();
+                let mut lbl_int_mid = a.create_label();
+                let mut lbl_xmm_after_flags = a.create_label();
+                let mut lbl_to_xmm_plain = a.create_label();
+                let mut lbl_to_static_xmm = a.create_label();
+                let mut lbl_slot = a.create_label();
+                let mut lbl_done = a.create_label();
+
+                // Entry: rcx = data_p
+                a.push(rbx).unwrap();
+                a.push(r12).unwrap();
+                a.sub(rsp, 0x28).unwrap();
+                a.mov(rbx, rcx).unwrap();
+                // Load ymm0..ymm3 (dirty pinned ymm_hi) and xmm8, xmm15.
+                a.vmovdqu(ymm0, ymmword_ptr(rbx + 0x00)).unwrap();
+                a.vmovdqu(ymm1, ymmword_ptr(rbx + 0x20)).unwrap();
+                a.vmovdqu(ymm2, ymmword_ptr(rbx + 0x40)).unwrap();
+                a.vmovdqu(ymm3, ymmword_ptr(rbx + 0x60)).unwrap();
+                a.vmovdqu(xmm8, xmmword_ptr(rbx + 0x100)).unwrap();
+                a.vmovdqu(xmm15, xmmword_ptr(rbx + 0x170)).unwrap();
+
+                // First integer DF_PLAIN call via IC `call r10` (spills XMM + dirty YMM, sets bit 2 = 1).
+                a.mov(rcx, 10u64).unwrap();
+                a.mov(rdx, 20u64).unwrap();
+                a.mov(r8, 30u64).unwrap();
+                a.mov(r9, 40u64).unwrap();
+                a.mov(r10, VA_INT).unwrap();
+                a.call(r10).unwrap();
+                a.mov(r12, rax).unwrap();
+
+                // Second integer DF_PLAIN call via tail-jump helper (`bit 2` is ALREADY 1 -> 0 spills!).
+                a.mov(rcx, 1u64).unwrap();
+                a.mov(rdx, 2u64).unwrap();
+                a.mov(r8, 3u64).unwrap();
+                a.mov(r9, 4u64).unwrap();
+                a.mov(r10, VA_INT).unwrap();
+                a.call(lbl_tail_helper).unwrap();
+                a.add(r12, rax).unwrap();
+                a.jmp(lbl_int_mid).unwrap();
+
+                // Pure-integer block setting flags (cmp r12, 124 -> ZF=1) and jumping into XMM block!
+                a.set_label(&mut lbl_int_mid).unwrap();
+                a.cmp(r12, 124).unwrap(); // 107 + 17 = 124 => ZF = 1, CF = 0
+                a.jmp(lbl_xmm_after_flags).unwrap();
+
+                // XMM consumer block entered with bit 2 == 1 AND live-in flags (ZF=1)!
+                // Lazy `reload_xmm` MUST preserve NZCV/flags AND restore ymm0..ymm3 + xmm8/xmm15.
+                a.set_label(&mut lbl_xmm_after_flags).unwrap();
+                a.sete(al).unwrap();
+                a.movzx(eax, al).unwrap();
+                a.add(r12, rax).unwrap(); // r12 = 125 if ZF survived reload_xmm!
+                a.vmovdqu(ymmword_ptr(rbx + 0x200), ymm0).unwrap();
+                a.vmovdqu(ymmword_ptr(rbx + 0x220), ymm1).unwrap();
+                a.vmovdqu(ymmword_ptr(rbx + 0x240), ymm2).unwrap();
+                a.vmovdqu(ymmword_ptr(rbx + 0x260), ymm3).unwrap();
+                a.vmovdqu(xmmword_ptr(rbx + 0x280), xmm8).unwrap();
+                a.vmovdqu(xmmword_ptr(rbx + 0x290), xmm15).unwrap();
+
+                // Case B: Load float args xmm0..xmm3, call integer DF_PLAIN (`bit 2 = 1`, clobbers
+                // v16..v31 + x15), then jump straight to pure-integer block -> DF_PLAIN_XMM call
+                // (NO XMM instructions between the integer call and the float call!).
+                a.vmovsd(xmm0, qword_ptr(rbx + 0x180)).unwrap();
+                a.vmovsd(xmm1, qword_ptr(rbx + 0x188)).unwrap();
+                a.vmovsd(xmm2, qword_ptr(rbx + 0x190)).unwrap();
+                a.vmovsd(xmm3, qword_ptr(rbx + 0x198)).unwrap();
+                a.mov(rcx, 5u64).unwrap();
+                a.mov(rdx, 6u64).unwrap();
+                a.mov(r8, 7u64).unwrap();
+                a.mov(r9, 8u64).unwrap();
+                a.mov(r10, VA_INT).unwrap();
+                a.call(r10).unwrap();
+                a.add(r12, rax).unwrap(); // +33 -> 158
+                a.jmp(lbl_to_xmm_plain).unwrap();
+
+                // Pure-integer block calling DF_PLAIN_XMM via indirect IC (`plain_xmm_shared`).
+                a.set_label(&mut lbl_to_xmm_plain).unwrap();
+                a.mov(r10, VA_XMM).unwrap();
+                a.call(r10).unwrap();
+                a.vmovsd(qword_ptr(rbx + 0x2A0), xmm0).unwrap();
+                a.vmovdqu(ymmword_ptr(rbx + 0x2C0), ymm1).unwrap();
+
+                // Now test integer DF_PLAIN -> static `call [rip+lbl_slot]` (`plain_call`, needs_xmm=true)
+                // with no XMM block in between.
+                a.vmovsd(xmm0, qword_ptr(rbx + 0x180)).unwrap();
+                a.vmovsd(xmm1, qword_ptr(rbx + 0x188)).unwrap();
+                a.vmovsd(xmm2, qword_ptr(rbx + 0x190)).unwrap();
+                a.vmovsd(xmm3, qword_ptr(rbx + 0x198)).unwrap();
+                a.mov(r10, VA_INT).unwrap();
+                a.call(r10).unwrap();
+                a.jmp(lbl_to_static_xmm).unwrap();
+
+                a.set_label(&mut lbl_to_static_xmm).unwrap();
+                a.call(qword_ptr(lbl_slot)).unwrap();
+                a.vmovsd(qword_ptr(rbx + 0x2A8), xmm0).unwrap();
+                a.vmovdqu(xmmword_ptr(rbx + 0x2E0), xmm15).unwrap();
+                a.vzeroupper().unwrap();
+                a.jmp(lbl_done).unwrap();
+
+                a.set_label(&mut lbl_tail_helper).unwrap();
+                a.jmp(r10).unwrap();
+
+                a.set_label(&mut lbl_done).unwrap();
+                a.mov(rax, r12).unwrap();
+                a.add(rsp, 0x28).unwrap();
+                a.pop(r12).unwrap();
+                a.pop(rbx).unwrap();
+                a.ret().unwrap();
+
+                a.set_label(&mut lbl_slot).unwrap();
+                a.dq(&[VA_XMM]).unwrap();
+
+                let bytes = a.assemble(code_p as u64).unwrap();
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), code_p, bytes.len());
+
+                // Interpreter reference
+                core::ptr::write_bytes(data_p.add(0x200), 0xCC, 0x100);
+                jit::force(0);
+                let (r_interp, _) = emu_run_full(code_p as u64, [data_p as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]);
+                let out_interp = core::slice::from_raw_parts(data_p.add(0x200), 0x100).to_vec();
+
+                // Run JIT 3 times so iter 0 warms IC/table and iters 1..2 hit hot way-0 IC + plain_int_shared + plain_xmm_shared!
+                for iter in 0..3 {
+                    core::ptr::write_bytes(data_p.add(0x200), 0xCC, 0x100);
+                    jit::force(1);
+                    let (r_jit, _) = emu_run_full(code_p as u64, [data_p as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]);
+                    jit::force(0);
+                    assert_eq!(r_jit, r_interp, "iter {iter}: rax mismatch (lazy XMM + live flags)");
+                    let out_jit = core::slice::from_raw_parts(data_p.add(0x200), 0x100);
+                    assert_eq!(out_jit, &out_interp[..], "iter {iter}: vector/float outputs diverged from interpreter");
+                    let f_ic = core::ptr::read_unaligned(data_p.add(0x2A0) as *const f64);
+                    let f_static = core::ptr::read_unaligned(data_p.add(0x2A8) as *const f64);
+                    assert_eq!(f_ic, 35.0, "iter {iter}: plain_xmm_shared float return wrong");
+                    assert_eq!(f_static, 35.0, "iter {iter}: static plain_call(needs_xmm) float return wrong");
+                }
+
+                // 3. Direct `JitCache::run` exit checks (Cases C, D, E): inspect `cpu.xmm` and
+                //    `cpu.ymm_hi` immediately after exiting JIT while `XBUD` bit 2 == 1!
+                let run_direct_case = |build: &dyn Fn(&mut CodeAssembler) -> Result<(), IcedError>| -> Cpu {
+                    let p = arena_alloc(512, 16);
+                    let mut asm = CodeAssembler::new(64).unwrap();
+                    build(&mut asm).unwrap();
+                    let bytes = asm.assemble(p as u64).unwrap();
+                    core::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+
+                    jit::test_set_knobs(jit::TestKnobs { ras: Some(true), ic: Some(true), ..jit::TestKnobs::NONE });
+                    jit::force(1);
+                    let mut jc = jit::JitCache::new();
+                    jc.test_set_hot(1);
+                    jc.warm();
+                    let mut bc = Box::new(BlockCache::new());
+                    let _ = jc.lookup(p as u64, &mut *bc).expect("compile direct case");
+
+                    // Run twice so call #2 executes cached `plain_int_shared` (not `host_xfer`!).
+                    let mut last_cpu = Cpu::new_zeroed();
+                    for iter in 0..2 {
+                        let s0 = jit::test_stub_plain_hits();
+                        let mut cpu = Cpu::new_zeroed();
+                        cpu.jx.ctx_blocks = &mut *bc as *mut BlockCache as usize;
+                        // Pre-seed non-zero bytes in Cpu::ymm_hi[0..8] (with matching ymm_dirty
+                        // bitmask) so Case C proves `spill_xmm_full(bit2=1, bit0=0)` zeroes stale
+                        // pre-`vzeroupper` memory across all 8 pinned slots!
+                        for r in 0..8 {
+                            cpu.ymm_hi[r] = u128::from_le_bytes([0xDDu8; 16]);
+                        }
+                        cpu.jx.ymm_dirty = 0x00FF;
+                        let mut stk = [0u64; 64];
+                        stk[48] = RET_SENTINEL;
+                        cpu.gpr[4] = &stk[48] as *const u64 as u64;
+                        cpu.gpr[1] = data_p as u64; // rcx = data_p
+                        cpu.rip = p as u64;
+                        for _ in 0..16 {
+                            let Some(code) = jc.lookup(cpu.rip, &mut *bc) else { break };
+                            let (rc, _) = jc.run(&mut cpu, code, 256);
+                            if rc == jit::EXIT_RIP && cpu.rip == RET_SENTINEL {
+                                break;
+                            }
+                            if rc == jit::EXIT_CALL || rc == jit::EXIT_JMP {
+                                break;
+                            }
+                        }
+                        if iter == 1 {
+                            assert!(
+                                jit::test_stub_plain_hits() - s0 > 0,
+                                "iter 1 must execute cached plain_int_shared (stub_plain_hits == 0)"
+                            );
+                        }
+                        last_cpu = cpu;
+                    }
+                    jit::force(0);
+                    jit::test_set_knobs(jit::TestKnobs::NONE);
+                    last_cpu
+                };
+                let rd128 = |off: usize| core::ptr::read_unaligned(data_p.add(off) as *const u128);
+
+                // Case C: dirty ymm -> plain_int (spills non-zero ymm_hi to Cpu::ymm_hi) -> vzeroupper
+                //         (clears bit 0, leaving stale Cpu::ymm_hi in memory!) -> plain_int (`bit 2 = 1,
+                //         bit 0 = 0`) -> immediate `ret` exit (`spill_xmm_full` MUST zero Cpu::ymm_hi[0..7]!).
+                let cpu_c = run_direct_case(&|a| {
+                    a.sub(rsp, 0x28)?;
+                    a.vmovdqu(ymm0, ymmword_ptr(rcx + 0x00))?;
+                    a.vmovdqu(ymm1, ymmword_ptr(rcx + 0x20))?;
+                    a.vmovdqu(xmm15, xmmword_ptr(rcx + 0x170))?;
+                    a.mov(r10, VA_INT)?;
+                    a.call(r10)?; // spills dirty ymm0/ymm1 into Cpu::ymm_hi
+                    a.vzeroupper()?; // reloads bit 2, clears v8..v15 + XBUD bit 0 = 0
+                    a.mov(r10, VA_INT)?;
+                    a.call(r10)?; // sets bit 2 = 1 with bit 0 = 0 and clobbers v8..v31
+                    a.add(rsp, 0x28)?;
+                    a.ret() // exits JIT via spill_xmm_full(bit 2 = 1, bit 0 = 0)!
+                });
+                assert_eq!(cpu_c.rip, RET_SENTINEL, "Case C must return cleanly");
+                assert_eq!(cpu_c.xmm[0], rd128(0x00), "Case C: xmm0");
+                assert_eq!(cpu_c.xmm[1], rd128(0x20), "Case C: xmm1");
+                assert_eq!(cpu_c.xmm[15], rd128(0x170), "Case C: xmm15");
+                for r in 0..8 {
+                    assert_eq!(
+                        cpu_c.ymm_hi[r], 0,
+                        "Case C: spill_xmm_full(bit2=1, bit0=0) leaked stale ymm_hi[{r}]"
+                    );
+                }
+
+                // Case D: dirty ymm -> plain_int (`bit 2 = 1, bit 0 = 1`) -> immediate `ret` exit
+                //         (`spill_xmm_full` MUST preserve dirty Cpu::ymm_hi[0..7] and Cpu::xmm[0..15]!).
+                let cpu_d = run_direct_case(&|a| {
+                    a.sub(rsp, 0x28)?;
+                    a.vmovdqu(ymm0, ymmword_ptr(rcx + 0x00))?;
+                    a.vmovdqu(ymm2, ymmword_ptr(rcx + 0x40))?;
+                    a.vmovdqu(xmm15, xmmword_ptr(rcx + 0x170))?;
+                    a.mov(r10, VA_INT)?;
+                    a.call(r10)?; // sets bit 2 = 1, bit 0 = 1 and clobbers v8..v31
+                    a.add(rsp, 0x28)?;
+                    a.ret() // exits JIT via spill_xmm_full(bit 2 = 1, bit 0 = 1)!
+                });
+                assert_eq!(cpu_d.rip, RET_SENTINEL, "Case D must return cleanly");
+                assert_eq!(cpu_d.xmm[0], rd128(0x00), "Case D: xmm0");
+                assert_eq!(cpu_d.ymm_hi[0], rd128(0x10), "Case D: ymm0_hi");
+                assert_eq!(cpu_d.xmm[2], rd128(0x40), "Case D: xmm2");
+                assert_eq!(cpu_d.ymm_hi[2], rd128(0x50), "Case D: ymm2_hi");
+                assert_eq!(cpu_d.xmm[15], rd128(0x170), "Case D: xmm15");
+
+                // Case E: dirty ymm -> plain_int (`bit 2 = 1`) -> pure `vzeroupper` (`K_VZU`) block -> `ret`
+                let cpu_e = run_direct_case(&|a| {
+                    let mut lbl_vzu = a.create_label();
+                    a.sub(rsp, 0x28)?;
+                    a.vmovdqu(ymm0, ymmword_ptr(rcx + 0x00))?;
+                    a.mov(r10, VA_INT)?;
+                    a.call(r10)?;
+                    a.jmp(lbl_vzu)?;
+                    a.set_label(&mut lbl_vzu)?;
+                    a.vzeroupper()?;
+                    a.add(rsp, 0x28)?;
+                    a.ret()
+                });
+                assert_eq!(cpu_e.rip, RET_SENTINEL, "Case E must return cleanly");
+                assert_eq!(cpu_e.xmm[0], rd128(0x00), "Case E: xmm0");
+                assert_eq!(cpu_e.ymm_hi[0], 0, "Case E: pure K_VZU block must clear ymm0_hi");
+            }
+
+            crate::emu::routes::test_set_extra_plain_flags(int_ptr, 0);
+            crate::emu::routes::test_set_extra_plain_flags(xmm_ptr, 0);
+            crate::exe::unregister_native_va(VA_INT);
+            crate::exe::unregister_native_va(VA_XMM);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
