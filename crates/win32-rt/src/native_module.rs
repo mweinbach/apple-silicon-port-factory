@@ -732,8 +732,10 @@ unsafe fn dispatch_thunk_slot(
         }
         ThunkSlot::Revoked { err } => {
             report_failure("native_module::thunk_call", &err);
-            // Return non-zero E_NOTIMPL (0x80004001) — never 0 (`S_OK` / `EOS_Success`).
-            crate::types::E_NOTIMPL as u32 as u64
+            // Trap rather than fabricating a universal return value: `0` looks like
+            // `S_OK`/`EOS_Success`, while `E_NOTIMPL` looks like `TRUE` or a non-null
+            // pointer to `BOOL`- or pointer-returning callers.
+            panic!("native_module: invoked revoked forwarding thunk slot {slot_idx}: {err}");
         }
         ThunkSlot::Free => {
             let e = NativeModuleError::SymbolMissing {
@@ -742,7 +744,7 @@ unsafe fn dispatch_thunk_slot(
                 detail: "forwarding thunk slot is not bound".to_string(),
             };
             report_failure("native_module::thunk_call", &e);
-            crate::types::E_NOTIMPL as u32 as u64
+            panic!("native_module: invoked unbound forwarding thunk slot {slot_idx}: {e}");
         }
     }
 }
@@ -1522,13 +1524,20 @@ int64_t fixture_other(int64_t a, int64_t b) { return a * b; }
                 std::mem::transmute(add_ptr);
             assert_eq!(add_fn(100, 23, 0, 0, 0, 0, 0, 0) as i64, 1123);
 
-            // Stale pointer to removed `sum8_ptr` fails with non-zero E_NOTIMPL (never 0 / S_OK).
+            // Stale pointer to removed `sum8_ptr` must trap rather than fabricate any
+            // universal return value (`0` / `S_OK` or `E_NOTIMPL` / non-null pointer).
             crate::teb::set_last_error(0);
-            let stale_sum8: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
-                std::mem::transmute(sum8_ptr);
-            let stale_ret = stale_sum8(1, 2, 3, 4, 5, 6, 7, 8);
-            assert_ne!(stale_ret, 0, "revoked slot must never return 0 / S_OK");
-            assert_eq!(stale_ret, crate::types::E_NOTIMPL as u32 as u64);
+            let sum8_slot_idx = THUNK_FNS
+                .iter()
+                .position(|&p| p == sum8_ptr)
+                .expect("sum8_ptr must be in THUNK_FNS");
+            let trapped = std::panic::catch_unwind(|| {
+                dispatch_thunk_slot(sum8_slot_idx, 1, 2, 3, 4, 5, 6, 7, 8)
+            });
+            assert!(
+                trapped.is_err(),
+                "invoking a revoked thunk slot must trap instead of returning a fabricated value"
+            );
             assert_eq!(crate::teb::last_error(), err::ERROR_PROC_NOT_FOUND);
 
             let mul_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
