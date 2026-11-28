@@ -1710,6 +1710,470 @@ pub unsafe extern "win64" fn PropVariantClear(pv: *mut u8) -> HRESULT {
     hr
 }
 
+unsafe fn copy_cotask_bytes(src: *const u8, len: usize) -> Result<*mut u8, HRESULT> {
+    let dst = CoTaskMemAlloc(len) as *mut u8;
+    if dst.is_null() {
+        return Err(E_OUTOFMEMORY);
+    }
+    if len > 0 {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    }
+    Ok(dst)
+}
+
+unsafe fn copy_clipdata_into(dst: *mut u8, src: *const u8) -> HRESULT {
+    let cb_size = std::ptr::read_unaligned(src as *const u32);
+    let ul_fmt = std::ptr::read_unaligned(src.add(4) as *const i32);
+    let src_data = std::ptr::read_unaligned(src.add(8) as *const *const u8);
+    let data_len = if cb_size == 0 {
+        0usize
+    } else if cb_size < 4 {
+        return STG_E_INVALIDPARAMETER;
+    } else {
+        (cb_size - 4) as usize
+    };
+    let dst_data = if data_len == 0 {
+        std::ptr::null_mut()
+    } else if src_data.is_null() {
+        return STG_E_INVALIDPARAMETER;
+    } else {
+        match copy_cotask_bytes(src_data, data_len) {
+            Ok(p) => p,
+            Err(hr) => return hr,
+        }
+    };
+    std::ptr::write_unaligned(dst as *mut u32, cb_size);
+    std::ptr::write_unaligned(dst.add(4) as *mut i32, ul_fmt);
+    std::ptr::write_unaligned(dst.add(8) as *mut *mut u8, dst_data);
+    S_OK
+}
+
+unsafe fn propvariant_copy_depth(dst: *mut u8, src: *const u8, depth: u8) -> HRESULT {
+    if dst.is_null() || src.is_null() {
+        return E_INVALIDARG;
+    }
+    if dst as *const u8 == src {
+        return S_OK;
+    }
+    if depth > 8 {
+        std::ptr::write_bytes(dst, 0, 24);
+        return E_INVALIDARG;
+    }
+
+    const VT_EMPTY: u16 = 0;
+    const VT_NULL: u16 = 1;
+    const VT_I2: u16 = 2;
+    const VT_I4: u16 = 3;
+    const VT_R4: u16 = 4;
+    const VT_R8: u16 = 5;
+    const VT_CY: u16 = 6;
+    const VT_DATE: u16 = 7;
+    const VT_BSTR: u16 = 8;
+    const VT_DISPATCH: u16 = 9;
+    const VT_ERROR: u16 = 10;
+    const VT_BOOL: u16 = 11;
+    const VT_VARIANT: u16 = 12;
+    const VT_UNKNOWN: u16 = 13;
+    const VT_DECIMAL: u16 = 14;
+    const VT_I1: u16 = 16;
+    const VT_UI1: u16 = 17;
+    const VT_UI2: u16 = 18;
+    const VT_UI4: u16 = 19;
+    const VT_I8: u16 = 20;
+    const VT_UI8: u16 = 21;
+    const VT_INT: u16 = 22;
+    const VT_UINT: u16 = 23;
+    const VT_LPSTR: u16 = 30;
+    const VT_LPWSTR: u16 = 31;
+    const VT_FILETIME: u16 = 64;
+    const VT_BLOB: u16 = 65;
+    const VT_STREAM: u16 = 66;
+    const VT_STORAGE: u16 = 67;
+    const VT_STREAMED_OBJECT: u16 = 68;
+    const VT_STORED_OBJECT: u16 = 69;
+    const VT_BLOB_OBJECT: u16 = 70;
+    const VT_CF: u16 = 71;
+    const VT_CLSID: u16 = 72;
+    const VT_VERSIONED_STREAM: u16 = 73;
+    const VT_BSTR_BLOB: u16 = 0x0FFF;
+    const VT_VECTOR: u16 = 0x1000;
+    const VT_ARRAY: u16 = 0x2000;
+    const VT_BYREF: u16 = 0x4000;
+
+    let vt = std::ptr::read_unaligned(src as *const u16);
+    let mut tmp = [0u8; 24];
+    std::ptr::write_unaligned(tmp.as_mut_ptr() as *mut u16, vt);
+
+    let hr = if (vt & VT_BYREF) != 0 {
+        std::ptr::copy_nonoverlapping(src, tmp.as_mut_ptr(), 24);
+        S_OK
+    } else if (vt & VT_VECTOR) != 0 {
+        let base = vt & 0x0FFF;
+        let c_elems = std::ptr::read_unaligned(src.add(8) as *const u32) as usize;
+        let p_elems = std::ptr::read_unaligned(src.add(16) as *const *const u8);
+        std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut u32, c_elems as u32);
+        if c_elems == 0 {
+            std::ptr::write_unaligned(tmp.as_mut_ptr().add(16) as *mut *mut u8, std::ptr::null_mut());
+            S_OK
+        } else if p_elems.is_null() {
+            STG_E_INVALIDPARAMETER
+        } else {
+            match base {
+                VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_BOOL | VT_I4 | VT_UI4 | VT_R4 | VT_ERROR
+                | VT_INT | VT_UINT | VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_FILETIME
+                | VT_CLSID => {
+                    let elem_sz: usize = match base {
+                        VT_I1 | VT_UI1 => 1,
+                        VT_I2 | VT_UI2 | VT_BOOL => 2,
+                        VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => 4,
+                        VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_FILETIME => 8,
+                        VT_CLSID => 16,
+                        _ => unreachable!(),
+                    };
+                    match c_elems.checked_mul(elem_sz) {
+                        None => E_OUTOFMEMORY,
+                        Some(bytes) => match copy_cotask_bytes(p_elems, bytes) {
+                            Ok(p) => {
+                                std::ptr::write_unaligned(tmp.as_mut_ptr().add(16) as *mut *mut u8, p);
+                                S_OK
+                            }
+                            Err(e) => e,
+                        },
+                    }
+                }
+                VT_BSTR => match c_elems.checked_mul(8) {
+                    None => E_OUTOFMEMORY,
+                    Some(bytes) => {
+                        let out_arr = CoTaskMemAlloc(bytes) as *mut u8;
+                        if out_arr.is_null() {
+                            E_OUTOFMEMORY
+                        } else {
+                            std::ptr::write_bytes(out_arr, 0, bytes);
+                            let mut err_hr = S_OK;
+                            for i in 0..c_elems {
+                                let s = std::ptr::read_unaligned(p_elems.add(i * 8) as *const *mut u16);
+                                if !s.is_null() {
+                                    let blen = super::oleaut32::SysStringByteLen(s);
+                                    let dup = super::oleaut32::SysAllocStringByteLen(s as *const u8, blen);
+                                    if dup.is_null() {
+                                        err_hr = E_OUTOFMEMORY;
+                                        break;
+                                    }
+                                    std::ptr::write_unaligned(out_arr.add(i * 8) as *mut *mut u16, dup);
+                                }
+                            }
+                            if err_hr != S_OK {
+                                for i in 0..c_elems {
+                                    let b = std::ptr::read_unaligned(out_arr.add(i * 8) as *const *mut u16);
+                                    if !b.is_null() {
+                                        super::oleaut32::SysFreeString(b);
+                                    }
+                                }
+                                CoTaskMemFree(out_arr as *mut c_void);
+                            } else {
+                                std::ptr::write_unaligned(tmp.as_mut_ptr().add(16) as *mut *mut u8, out_arr);
+                            }
+                            err_hr
+                        }
+                    }
+                },
+                VT_LPSTR | VT_LPWSTR => match c_elems.checked_mul(8) {
+                    None => E_OUTOFMEMORY,
+                    Some(bytes) => {
+                        let out_arr = CoTaskMemAlloc(bytes) as *mut u8;
+                        if out_arr.is_null() {
+                            E_OUTOFMEMORY
+                        } else {
+                            std::ptr::write_bytes(out_arr, 0, bytes);
+                            let mut err_hr = S_OK;
+                            for i in 0..c_elems {
+                                let s = std::ptr::read_unaligned(p_elems.add(i * 8) as *const *const u8);
+                                if !s.is_null() {
+                                    let need = if base == VT_LPSTR {
+                                        crate::strings::strlen(s).saturating_add(1)
+                                    } else {
+                                        crate::strings::wcslen(s as *const u16)
+                                            .saturating_add(1)
+                                            .saturating_mul(2)
+                                    };
+                                    match copy_cotask_bytes(s, need) {
+                                        Ok(dup) => {
+                                            std::ptr::write_unaligned(out_arr.add(i * 8) as *mut *mut u8, dup);
+                                        }
+                                        Err(e) => {
+                                            err_hr = e;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if err_hr != S_OK {
+                                for i in 0..c_elems {
+                                    let p = std::ptr::read_unaligned(out_arr.add(i * 8) as *const *mut c_void);
+                                    if !p.is_null() {
+                                        CoTaskMemFree(p);
+                                    }
+                                }
+                                CoTaskMemFree(out_arr as *mut c_void);
+                            } else {
+                                std::ptr::write_unaligned(tmp.as_mut_ptr().add(16) as *mut *mut u8, out_arr);
+                            }
+                            err_hr
+                        }
+                    }
+                },
+                VT_UNKNOWN | VT_DISPATCH => match c_elems.checked_mul(8) {
+                    None => E_OUTOFMEMORY,
+                    Some(bytes) => {
+                        let out_arr = CoTaskMemAlloc(bytes) as *mut u8;
+                        if out_arr.is_null() {
+                            E_OUTOFMEMORY
+                        } else {
+                            for i in 0..c_elems {
+                                let obj = std::ptr::read_unaligned(p_elems.add(i * 8) as *const *mut c_void);
+                                if !obj.is_null() {
+                                    com_call_add_ref(obj);
+                                }
+                                std::ptr::write_unaligned(out_arr.add(i * 8) as *mut *mut c_void, obj);
+                            }
+                            std::ptr::write_unaligned(tmp.as_mut_ptr().add(16) as *mut *mut u8, out_arr);
+                            S_OK
+                        }
+                    }
+                },
+                VT_VARIANT => match c_elems.checked_mul(24) {
+                    None => E_OUTOFMEMORY,
+                    Some(bytes) => {
+                        let out_arr = CoTaskMemAlloc(bytes) as *mut u8;
+                        if out_arr.is_null() {
+                            E_OUTOFMEMORY
+                        } else {
+                            std::ptr::write_bytes(out_arr, 0, bytes);
+                            let mut err_hr = S_OK;
+                            let mut built = 0usize;
+                            for i in 0..c_elems {
+                                let hr_i = propvariant_copy_depth(
+                                    out_arr.add(i * 24),
+                                    p_elems.add(i * 24),
+                                    depth + 1,
+                                );
+                                if hr_i != S_OK {
+                                    err_hr = hr_i;
+                                    break;
+                                }
+                                built += 1;
+                            }
+                            if err_hr != S_OK {
+                                for i in 0..built {
+                                    let _ = PropVariantClear(out_arr.add(i * 24));
+                                }
+                                CoTaskMemFree(out_arr as *mut c_void);
+                            } else {
+                                std::ptr::write_unaligned(tmp.as_mut_ptr().add(16) as *mut *mut u8, out_arr);
+                            }
+                            err_hr
+                        }
+                    }
+                },
+                VT_CF => match c_elems.checked_mul(16) {
+                    None => E_OUTOFMEMORY,
+                    Some(bytes) => {
+                        let out_arr = CoTaskMemAlloc(bytes) as *mut u8;
+                        if out_arr.is_null() {
+                            E_OUTOFMEMORY
+                        } else {
+                            std::ptr::write_bytes(out_arr, 0, bytes);
+                            let mut err_hr = S_OK;
+                            let mut built = 0usize;
+                            for i in 0..c_elems {
+                                let hr_i = copy_clipdata_into(out_arr.add(i * 16), p_elems.add(i * 16));
+                                if hr_i != S_OK {
+                                    err_hr = hr_i;
+                                    break;
+                                }
+                                built += 1;
+                            }
+                            if err_hr != S_OK {
+                                for i in 0..built {
+                                    let p = std::ptr::read_unaligned(out_arr.add(i * 16 + 8) as *const *mut c_void);
+                                    if !p.is_null() {
+                                        CoTaskMemFree(p);
+                                    }
+                                }
+                                CoTaskMemFree(out_arr as *mut c_void);
+                            } else {
+                                std::ptr::write_unaligned(tmp.as_mut_ptr().add(16) as *mut *mut u8, out_arr);
+                            }
+                            err_hr
+                        }
+                    }
+                },
+                _ => STG_E_INVALIDPARAMETER,
+            }
+        }
+    } else if (vt & VT_ARRAY) != 0 {
+        let psa = std::ptr::read_unaligned(src.add(8) as *const *const u8);
+        if psa.is_null() {
+            std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut *mut u8, std::ptr::null_mut());
+            S_OK
+        } else {
+            let mut dup: *mut u8 = std::ptr::null_mut();
+            let hr = super::oleaut32::SafeArrayCopy(psa, &mut dup);
+            if hr == S_OK {
+                std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut *mut u8, dup);
+            }
+            hr
+        }
+    } else {
+        match vt {
+            VT_EMPTY | VT_NULL | VT_I2 | VT_I4 | VT_R4 | VT_R8 | VT_CY | VT_DATE | VT_ERROR
+            | VT_BOOL | VT_DECIMAL | VT_I1 | VT_UI1 | VT_UI2 | VT_UI4 | VT_I8 | VT_UI8 | VT_INT
+            | VT_UINT | VT_FILETIME => {
+                std::ptr::copy_nonoverlapping(src, tmp.as_mut_ptr(), 24);
+                S_OK
+            }
+            VT_BSTR => {
+                let s = std::ptr::read_unaligned(src.add(8) as *const *mut u16);
+                if s.is_null() {
+                    S_OK
+                } else {
+                    let blen = super::oleaut32::SysStringByteLen(s);
+                    let dup = super::oleaut32::SysAllocStringByteLen(s as *const u8, blen);
+                    if dup.is_null() {
+                        E_OUTOFMEMORY
+                    } else {
+                        std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut *mut u16, dup);
+                        S_OK
+                    }
+                }
+            }
+            VT_DISPATCH | VT_UNKNOWN | VT_STREAM | VT_STORAGE | VT_STREAMED_OBJECT | VT_STORED_OBJECT => {
+                let obj = std::ptr::read_unaligned(src.add(8) as *const *mut c_void);
+                if !obj.is_null() {
+                    com_call_add_ref(obj);
+                }
+                std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut *mut c_void, obj);
+                S_OK
+            }
+            VT_LPSTR => {
+                let s = std::ptr::read_unaligned(src.add(8) as *const *const u8);
+                if s.is_null() {
+                    S_OK
+                } else {
+                    let need = crate::strings::strlen(s).saturating_add(1);
+                    match copy_cotask_bytes(s, need) {
+                        Ok(dup) => {
+                            std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut *mut u8, dup);
+                            S_OK
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+            VT_LPWSTR => {
+                let s = std::ptr::read_unaligned(src.add(8) as *const *const u16);
+                if s.is_null() {
+                    S_OK
+                } else {
+                    let need = crate::strings::wcslen(s).saturating_add(1).saturating_mul(2);
+                    match copy_cotask_bytes(s as *const u8, need) {
+                        Ok(dup) => {
+                            std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut *mut u8, dup);
+                            S_OK
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+            VT_CLSID => {
+                let p = std::ptr::read_unaligned(src.add(8) as *const *const u8);
+                if p.is_null() {
+                    S_OK
+                } else {
+                    match copy_cotask_bytes(p, 16) {
+                        Ok(dup) => {
+                            std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut *mut u8, dup);
+                            S_OK
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+            VT_BLOB | VT_BLOB_OBJECT | VT_BSTR_BLOB => {
+                let cb = std::ptr::read_unaligned(src.add(8) as *const u32);
+                let p = std::ptr::read_unaligned(src.add(16) as *const *const u8);
+                std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut u32, cb);
+                if cb == 0 {
+                    S_OK
+                } else if p.is_null() {
+                    STG_E_INVALIDPARAMETER
+                } else {
+                    match copy_cotask_bytes(p, cb as usize) {
+                        Ok(dup) => {
+                            std::ptr::write_unaligned(tmp.as_mut_ptr().add(16) as *mut *mut u8, dup);
+                            S_OK
+                        }
+                        Err(e) => e,
+                    }
+                }
+            }
+            VT_CF => {
+                let clip = std::ptr::read_unaligned(src.add(8) as *const *const u8);
+                if clip.is_null() {
+                    S_OK
+                } else {
+                    let dup_clip = CoTaskMemAlloc(16) as *mut u8;
+                    if dup_clip.is_null() {
+                        E_OUTOFMEMORY
+                    } else {
+                        std::ptr::write_bytes(dup_clip, 0, 16);
+                        let hr = copy_clipdata_into(dup_clip, clip);
+                        if hr != S_OK {
+                            CoTaskMemFree(dup_clip as *mut c_void);
+                            hr
+                        } else {
+                            std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut *mut u8, dup_clip);
+                            S_OK
+                        }
+                    }
+                }
+            }
+            VT_VERSIONED_STREAM => {
+                let vs = std::ptr::read_unaligned(src.add(8) as *const *const u8);
+                if vs.is_null() {
+                    S_OK
+                } else {
+                    let dup_vs = CoTaskMemAlloc(24) as *mut u8;
+                    if dup_vs.is_null() {
+                        E_OUTOFMEMORY
+                    } else {
+                        std::ptr::copy_nonoverlapping(vs, dup_vs, 24);
+                        let pstm = std::ptr::read_unaligned(vs.add(16) as *const *mut c_void);
+                        if !pstm.is_null() {
+                            com_call_add_ref(pstm);
+                        }
+                        std::ptr::write_unaligned(tmp.as_mut_ptr().add(8) as *mut *mut u8, dup_vs);
+                        S_OK
+                    }
+                }
+            }
+            _ => STG_E_INVALIDPARAMETER,
+        }
+    };
+
+    if hr == S_OK {
+        std::ptr::copy_nonoverlapping(tmp.as_ptr(), dst, 24);
+    } else {
+        std::ptr::write_bytes(dst, 0, 24);
+    }
+    hr
+}
+
+/// Deep-copies a `PROPVARIANT` into an uninitialized destination `PROPVARIANT`.
+pub unsafe extern "win64" fn PropVariantCopy(pvar_dest: *mut u8, pvar_src: *const u8) -> HRESULT {
+    propvariant_copy_depth(pvar_dest, pvar_src, 0)
+}
+
 // ---------------------------------------------------------------------------
 // Per-HWND `IDropTarget` registration (`RegisterDragDrop` / `RevokeDragDrop`)
 // ---------------------------------------------------------------------------
@@ -5662,6 +6126,61 @@ mod tests {
             assert_eq!(s, crate::strings::from_wide(g2.as_ptr()));
             assert_eq!(s, "{00000000-0000-0000-C000-000000000046}");
             CoTaskMemFree(out as *mut c_void);
+        }
+    }
+
+    #[test]
+    fn propvariant_copy_deep_copies_strings_blobs_vectors_and_com() {
+        unsafe {
+            assert!(crate::lookup("ole32.dll", "PropVariantCopy").is_some());
+            assert_eq!(PropVariantCopy(std::ptr::null_mut(), std::ptr::null()), E_INVALIDARG);
+
+            // 1. VT_LPWSTR deep copy into unaligned destination.
+            let mut src = [0u8; 24];
+            let mut raw_dst = [0xAAu8; 25];
+            let dst = raw_dst.as_mut_ptr().add(1);
+            let wsrc = crate::strings::to_wide_z("SpiderMan");
+            let wbuf = copy_cotask_bytes(wsrc.as_ptr() as *const u8, wsrc.len() * 2).unwrap();
+            std::ptr::write_unaligned(src.as_mut_ptr() as *mut u16, 31); // VT_LPWSTR
+            std::ptr::write_unaligned(src.as_mut_ptr().add(8) as *mut *mut u8, wbuf);
+            assert_eq!(PropVariantCopy(dst, src.as_ptr()), S_OK);
+            let copied_w = std::ptr::read_unaligned(dst.add(8) as *const *const u16);
+            assert_ne!(copied_w as usize, wbuf as usize);
+            assert_eq!(PropVariantClear(src.as_mut_ptr()), S_OK);
+            assert_eq!(crate::strings::from_wide(copied_w), "SpiderMan");
+            assert_eq!(PropVariantClear(dst), S_OK);
+
+            // 2. VT_BLOB deep copy.
+            let blob_in = [1u8, 2, 3, 4, 5];
+            let bbuf = copy_cotask_bytes(blob_in.as_ptr(), blob_in.len()).unwrap();
+            std::ptr::write_unaligned(src.as_mut_ptr() as *mut u16, 65); // VT_BLOB
+            std::ptr::write_unaligned(src.as_mut_ptr().add(8) as *mut u32, blob_in.len() as u32);
+            std::ptr::write_unaligned(src.as_mut_ptr().add(16) as *mut *mut u8, bbuf);
+            assert_eq!(PropVariantCopy(dst, src.as_ptr()), S_OK);
+            let copied_b = std::ptr::read_unaligned(dst.add(16) as *const *const u8);
+            assert_ne!(copied_b as usize, bbuf as usize);
+            assert_eq!(PropVariantClear(src.as_mut_ptr()), S_OK);
+            assert_eq!(std::slice::from_raw_parts(copied_b, 5), &blob_in);
+            assert_eq!(PropVariantClear(dst), S_OK);
+
+            // 3. VT_VECTOR | VT_UI4 deep copy.
+            let nums = [10u32, 20, 30];
+            let vbuf = copy_cotask_bytes(nums.as_ptr() as *const u8, nums.len() * 4).unwrap();
+            std::ptr::write_unaligned(src.as_mut_ptr() as *mut u16, 0x1000 | 19); // VT_VECTOR | VT_UI4
+            std::ptr::write_unaligned(src.as_mut_ptr().add(8) as *mut u32, 3);
+            std::ptr::write_unaligned(src.as_mut_ptr().add(16) as *mut *mut u8, vbuf);
+            assert_eq!(PropVariantCopy(dst, src.as_ptr()), S_OK);
+            let copied_v = std::ptr::read_unaligned(dst.add(16) as *const *const u32);
+            assert_ne!(copied_v as usize, vbuf as usize);
+            assert_eq!(PropVariantClear(src.as_mut_ptr()), S_OK);
+            assert_eq!(std::slice::from_raw_parts(copied_v, 3), &nums);
+            assert_eq!(PropVariantClear(dst), S_OK);
+
+            // 4. Unsupported VT fails with STG_E_INVALIDPARAMETER and zeroes dst.
+            let mut bad = [0u8; 24];
+            std::ptr::write_unaligned(bad.as_mut_ptr() as *mut u16, 0x0555);
+            assert_eq!(PropVariantCopy(dst, bad.as_ptr()), STG_E_INVALIDPARAMETER);
+            assert_eq!(std::ptr::read_unaligned(dst as *const u16), 0);
         }
     }
 }

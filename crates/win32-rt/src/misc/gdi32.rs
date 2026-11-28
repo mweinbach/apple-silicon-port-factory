@@ -38,8 +38,19 @@ const DEFAULT_STOCK_BITMAP: u32 = 20;
 // Brush / Pen styles
 const BS_SOLID: u32 = 0;
 const BS_NULL: u32 = 1;
+const BS_HATCHED: u32 = 2;
 const PS_SOLID: u32 = 0;
 const PS_NULL: u32 = 5;
+
+const HS_HORIZONTAL: usize = 0;
+const HS_VERTICAL: usize = 1;
+const HS_FDIAGONAL: usize = 2;
+const HS_BDIAGONAL: usize = 3;
+const HS_CROSS: usize = 4;
+const HS_DIAGCROSS: usize = 5;
+
+const AC_SRC_OVER: u8 = 0x00;
+const AC_SRC_ALPHA: u8 = 0x01;
 
 // GDI raster operations (ROPs)
 const BLACKNESS: u32 = 0x0000_0042;
@@ -672,6 +683,22 @@ pub unsafe extern "win64" fn CreateSolidBrush(color: u32) -> usize {
     h
 }
 
+pub unsafe extern "win64" fn CreateHatchBrush(i_hatch: i32, color: u32) -> usize {
+    if !(0..=5).contains(&i_hatch) {
+        return 0;
+    }
+    let h = NEXT.fetch_add(4, Ordering::Relaxed);
+    objs().lock().unwrap().insert(
+        h,
+        Obj::Brush(BrushData {
+            style: BS_HATCHED,
+            color,
+            hatch: i_hatch as usize,
+        }),
+    );
+    h
+}
+
 pub unsafe extern "win64" fn CreatePen(style: i32, width: i32, color: u32) -> usize {
     let h = NEXT.fetch_add(4, Ordering::Relaxed);
     objs()
@@ -1016,7 +1043,7 @@ pub unsafe extern "win64" fn GetDeviceCaps(hdc: usize, index: i32) -> i32 {
         117 => mon.height(),                                         // DESKTOPVERTRES
         118 => mon.width(),                                          // DESKTOPHORZRES
         119 => 0,                                                    // BLTALIGNMENT
-        120 => 0,                                                    // SHADEBLENDCAPS (SB_NONE: AlphaBlend/GradientFill unimplemented)
+        120 => 0x0001 | 0x0002,                                      // SHADEBLENDCAPS (SB_CONST_ALPHA | SB_PIXEL_ALPHA)
         121 => 0,                                                    // COLORMGMTCAPS (CM_NONE)
         _ => 0,                                                      // Windows returns 0 for unknown indices
     }
@@ -1887,6 +1914,20 @@ fn is_pattern_only_rop(rop: u32) -> bool {
     matches!(rop, BLACKNESS | WHITENESS | PATCOPY | PATINVERT | DSTINVERT)
 }
 
+fn hatch_pixel_on(hatch: usize, x: i32, y: i32) -> bool {
+    let hx = x.rem_euclid(8);
+    let hy = y.rem_euclid(8);
+    match hatch {
+        HS_HORIZONTAL => hy == 4,
+        HS_VERTICAL => hx == 4,
+        HS_FDIAGONAL => hx == hy,
+        HS_BDIAGONAL => hx + hy == 7,
+        HS_CROSS => hx == 4 || hy == 4,
+        HS_DIAGCROSS => hx == hy || hx + hy == 7,
+        _ => true,
+    }
+}
+
 unsafe fn apply_pat_rop(bm: &BitmapData, brush: &BrushData, x: i32, y: i32, w: i32, h: i32, rop: u32) {
     if w == 0 || h == 0 {
         return;
@@ -1903,6 +1944,7 @@ unsafe fn apply_pat_rop(bm: &BitmapData, brush: &BrushData, x: i32, y: i32, w: i
     let pat = colorref_to_rgba(brush.color);
     for py in cy0..cy1 {
         for px in cx0..cx1 {
+            let pat_hit = brush.style != BS_HATCHED || hatch_pixel_on(brush.hatch, px, py);
             match rop {
                 BLACKNESS => {
                     bm.set_rgba(px, py, [0, 0, 0, 0xFF]);
@@ -1911,12 +1953,12 @@ unsafe fn apply_pat_rop(bm: &BitmapData, brush: &BrushData, x: i32, y: i32, w: i
                     bm.set_rgba(px, py, [0xFF, 0xFF, 0xFF, 0xFF]);
                 }
                 PATCOPY => {
-                    if brush.style != BS_NULL {
+                    if brush.style != BS_NULL && pat_hit {
                         bm.set_rgba(px, py, pat);
                     }
                 }
                 PATINVERT => {
-                    if brush.style != BS_NULL {
+                    if brush.style != BS_NULL && pat_hit {
                         if let Some(d) = bm.get_rgba(px, py) {
                             bm.set_rgba(px, py, [d[0] ^ pat[0], d[1] ^ pat[1], d[2] ^ pat[2], d[3]]);
                         }
@@ -2256,6 +2298,153 @@ pub unsafe extern "win64" fn StretchBlt(
     TRUE
 }
 
+/// `BOOL GdiAlphaBlend(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION)`.
+/// Implements Porter-Duff `AC_SRC_OVER` with `SourceConstantAlpha` and optional premultiplied
+/// per-pixel `AC_SRC_ALPHA`, plus scaling across mismatched source/destination dimensions.
+pub unsafe extern "win64" fn GdiAlphaBlend(
+    hdc_dest: usize,
+    x_dest: i32,
+    y_dest: i32,
+    w_dest: i32,
+    h_dest: i32,
+    hdc_src: usize,
+    x_src: i32,
+    y_src: i32,
+    w_src: i32,
+    h_src: i32,
+    ftn: u32,
+) -> BOOL {
+    let blend_op = (ftn & 0xFF) as u8;
+    let blend_flags = ((ftn >> 8) & 0xFF) as u8;
+    let sca = ((ftn >> 16) & 0xFF) as u32;
+    let alpha_fmt = ((ftn >> 24) & 0xFF) as u8;
+
+    if blend_op != AC_SRC_OVER
+        || blend_flags != 0
+        || (alpha_fmt != 0 && alpha_fmt != AC_SRC_ALPHA)
+        || w_dest < 0
+        || h_dest < 0
+        || w_src < 0
+        || h_src < 0
+    {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dst_dc)) = m.get(&hdc_dest) else {
+        return FALSE;
+    };
+    let Some(Obj::Dc(src_dc)) = m.get(&hdc_src) else {
+        return FALSE;
+    };
+    if w_dest == 0 || h_dest == 0 || w_src == 0 || h_src == 0 {
+        return TRUE;
+    }
+    let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
+        return TRUE;
+    };
+    let Some(Obj::Bitmap(src_bm)) = m.get(&src_dc.bitmap) else {
+        return TRUE;
+    };
+
+    if x_src < 0
+        || y_src < 0
+        || (x_src as i64).saturating_add(w_src as i64) > src_bm.width as i64
+        || (y_src as i64).saturating_add(h_src as i64) > src_bm.height as i64
+    {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if alpha_fmt == AC_SRC_ALPHA && src_bm.bpp != 32 {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    let dst_w = w_dest as i64;
+    let dst_h = h_dest as i64;
+    let src_w = w_src as i64;
+    let src_h = h_src as i64;
+    let stretch_mode = dst_dc.stretch_blt_mode;
+
+    // Clip to destination bounds before allocating the snapshot buffer so out-of-bounds
+    // destination rects cannot cause unbounded allocations.
+    let col_lo = (-x_dest as i64).max(0).min(dst_w);
+    let col_hi = ((dst_bm.width as i64) - (x_dest as i64)).max(0).min(dst_w);
+    let row_lo = (-y_dest as i64).max(0).min(dst_h);
+    let row_hi = ((dst_bm.height as i64) - (y_dest as i64)).max(0).min(dst_h);
+    if col_lo >= col_hi || row_lo >= row_hi {
+        return TRUE;
+    }
+
+    let tw = (col_hi - col_lo) as usize;
+    let th = (row_hi - row_lo) as usize;
+    let Some(total) = tw.checked_mul(th) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    let mut tmp = vec![None; total];
+    for r in 0..th {
+        let sample_y = row_lo + r as i64;
+        for c in 0..tw {
+            let sample_x = col_lo + c as i64;
+            tmp[r * tw + c] = sample_stretch_pixel(
+                src_bm,
+                x_src,
+                y_src,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                sample_x,
+                sample_y,
+                stretch_mode,
+            );
+        }
+    }
+
+    let per_pixel = alpha_fmt == AC_SRC_ALPHA;
+    for r in 0..th {
+        let dy = x_add(y_dest, row_lo + r as i64);
+        for c in 0..tw {
+            let dx = x_add(x_dest, col_lo + c as i64);
+            let Some(sp) = tmp[r * tw + c] else {
+                continue;
+            };
+            let dp = dst_bm.get_rgba(dx, dy).unwrap_or([0, 0, 0, 0xFF]);
+            let blended = if per_pixel {
+                // Source RGB is premultiplied by source alpha; scale all 4 channels by SCA.
+                let sr = (sp[0] as u32 * sca + 127) / 255;
+                let sg = (sp[1] as u32 * sca + 127) / 255;
+                let sb = (sp[2] as u32 * sca + 127) / 255;
+                let sa = (sp[3] as u32 * sca + 127) / 255;
+                let inv = 255 - sa;
+                [
+                    (sr + (dp[0] as u32 * inv + 127) / 255).min(255) as u8,
+                    (sg + (dp[1] as u32 * inv + 127) / 255).min(255) as u8,
+                    (sb + (dp[2] as u32 * inv + 127) / 255).min(255) as u8,
+                    (sa + (dp[3] as u32 * inv + 127) / 255).min(255) as u8,
+                ]
+            } else {
+                let inv = 255 - sca;
+                [
+                    ((sp[0] as u32 * sca + dp[0] as u32 * inv + 127) / 255) as u8,
+                    ((sp[1] as u32 * sca + dp[1] as u32 * inv + 127) / 255) as u8,
+                    ((sp[2] as u32 * sca + dp[2] as u32 * inv + 127) / 255) as u8,
+                    ((255 * sca + dp[3] as u32 * inv + 127) / 255) as u8,
+                ]
+            };
+            dst_bm.set_rgba(dx, dy, blended);
+        }
+    }
+    TRUE
+}
+
+#[inline]
+fn x_add(base: i32, delta: i64) -> i32 {
+    (base as i64).saturating_add(delta) as i32
+}
+
 pub unsafe extern "win64" fn PatBlt(hdc: usize, x: i32, y: i32, w: i32, h: i32, rop: u32) -> BOOL {
     let m = objs().lock().unwrap();
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
@@ -2519,6 +2708,50 @@ pub unsafe extern "win64" fn SetDIBits(
         }
     }
     count as i32
+}
+
+/// `LONG SetBitmapBits(HBITMAP hbm, DWORD cb, const VOID *pvBits)`:
+/// Copies top-down WORD-aligned (2-byte padded) raw bitmap rows into `hbm`, returning
+/// the number of bytes copied (0 on invalid handle, null pointer, or zero count).
+pub unsafe extern "win64" fn SetBitmapBits(hbm: usize, cb: u32, pv_bits: *const u8) -> i32 {
+    if pv_bits.is_null() || cb == 0 {
+        return 0;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Bitmap(bm)) = m.get(&hbm) else {
+        return 0;
+    };
+    let base = bm.bits_ptr() as *mut u8;
+    if base.is_null() || bm.width == 0 || bm.height == 0 || bm.bpp == 0 {
+        return 0;
+    }
+    // Windows SetBitmapBits expects WORD-aligned (2-byte) top-down scanlines.
+    let Some(row_bits) = bm.width.checked_mul(bm.bpp as usize) else {
+        return 0;
+    };
+    let src_stride = row_bits.div_ceil(16) * 2;
+    if src_stride == 0 {
+        return 0;
+    }
+    let mut copied = 0usize;
+    let total_in = cb as usize;
+    for y in 0..bm.height {
+        if copied >= total_in {
+            break;
+        }
+        let Some(dst_off) = bm.row_offset(y) else {
+            break;
+        };
+        let avail_in = total_in - copied;
+        let row_in = src_stride.min(avail_in);
+        let dst_cap = bm.stride.min(bm.byte_len.saturating_sub(dst_off));
+        let copy_n = row_in.min(dst_cap);
+        if copy_n > 0 {
+            std::ptr::copy_nonoverlapping(pv_bits.add(copied), base.add(dst_off), copy_n);
+        }
+        copied += row_in;
+    }
+    copied.min(i32::MAX as usize) as i32
 }
 
 fn serialize_bitmap(bm: &BitmapData, want_dibsection: bool) -> Vec<u8> {
@@ -2957,7 +3190,7 @@ mod tests {
             assert!(GetDeviceCaps(0, 88) >= 96); // LOGPIXELSX
             assert_eq!(GetDeviceCaps(0, 108), 24); // COLORRES
             assert!(GetDeviceCaps(0, 116) >= 30); // VREFRESH
-            assert_eq!(GetDeviceCaps(0, 120), 0); // SHADEBLENDCAPS == SB_NONE
+            assert_eq!(GetDeviceCaps(0, 120), 0x0001 | 0x0002); // SHADEBLENDCAPS == SB_CONST_ALPHA | SB_PIXEL_ALPHA
             assert_eq!(GetDeviceCaps(0, 9999), 0); // unknown index -> 0
 
             // Selecting a 64x32 24bpp DIB into a compatible memory DC must NOT override the
@@ -3153,6 +3386,65 @@ mod tests {
             DeleteObject(color_dst);
             DeleteDC(src_dc);
             DeleteDC(dst_dc);
+        }
+    }
+
+    #[test]
+    fn create_hatch_brush_and_set_bitmap_bits() {
+        unsafe {
+            assert!(crate::lookup("gdi32.dll", "CreateHatchBrush").is_some());
+            assert!(crate::lookup("gdi32.dll", "SetBitmapBits").is_some());
+
+            // Invalid hatch style returns NULL.
+            assert_eq!(CreateHatchBrush(-1, 0x00FF_0000), 0);
+            assert_eq!(CreateHatchBrush(6, 0x00FF_0000), 0);
+
+            // Valid hatch brush reports LOGBRUSH { BS_HATCHED, color, hatch } via GetObjectW
+            // and renders its hatch lines in PatBlt.
+            let blue = 0x00FF_0000;
+            let hb = CreateHatchBrush(HS_HORIZONTAL as i32, blue);
+            assert_ne!(hb, 0);
+            let mut lb = [0u8; 16];
+            assert_eq!(GetObjectW(hb, 16, lb.as_mut_ptr()), 16);
+            assert_eq!(u32::from_le_bytes(lb[0..4].try_into().unwrap()), BS_HATCHED);
+            assert_eq!(u32::from_le_bytes(lb[4..8].try_into().unwrap()), blue);
+            assert_eq!(usize::from_le_bytes(lb[8..16].try_into().unwrap()), HS_HORIZONTAL);
+
+            let dc = CreateCompatibleDC(0);
+            let bmi = make_bmi_header(8, 8, 32); // bottom-up 8x8 32bpp DIB
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbm = CreateDIBSection(dc, bmi.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            let old_bm = SelectObject(dc, hbm);
+            let old_br = SelectObject(dc, hb);
+            assert_eq!(PatBlt(dc, 0, 0, 8, 8, BLACKNESS), TRUE);
+            assert_eq!(PatBlt(dc, 0, 0, 8, 8, PATCOPY), TRUE);
+            assert_eq!(GetPixel(dc, 0, 4), blue, "HS_HORIZONTAL line at y=4 must be painted");
+            assert_eq!(GetPixel(dc, 0, 0), 0x0000_0000, "non-hatch row stays background");
+
+            // SetBitmapBits writes top-down rows into bottom-up DIB cleanly.
+            let mut raw_rows = vec![0u8; 8 * 8 * 4];
+            // Top row (y=0), x=0 -> pure red (BGRA = [0, 0, 255, 255]).
+            raw_rows[0] = 0;
+            raw_rows[1] = 0;
+            raw_rows[2] = 0xFF;
+            raw_rows[3] = 0xFF;
+            // Bottom row (y=7), x=1 -> pure green (BGRA = [0, 255, 0, 255]).
+            let idx = (7 * 8 + 1) * 4;
+            raw_rows[idx] = 0;
+            raw_rows[idx + 1] = 0xFF;
+            raw_rows[idx + 2] = 0;
+            raw_rows[idx + 3] = 0xFF;
+            assert_eq!(SetBitmapBits(hbm, raw_rows.len() as u32, raw_rows.as_ptr()), raw_rows.len() as i32);
+            assert_eq!(GetPixel(dc, 0, 0), 0x0000_00FF);
+            assert_eq!(GetPixel(dc, 1, 7), 0x0000_FF00);
+            assert_eq!(SetBitmapBits(0, 16, raw_rows.as_ptr()), 0);
+            assert_eq!(SetBitmapBits(hbm, 16, std::ptr::null()), 0);
+
+            SelectObject(dc, old_br);
+            SelectObject(dc, old_bm);
+            DeleteObject(hb);
+            DeleteObject(hbm);
+            DeleteDC(dc);
         }
     }
 }

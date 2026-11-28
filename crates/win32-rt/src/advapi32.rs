@@ -1948,11 +1948,34 @@ pub unsafe extern "win64" fn DuplicateTokenEx(
     TRUE
 }
 
+thread_local! {
+    static THREAD_IMPERSONATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub unsafe extern "win64" fn ImpersonateLoggedOnUser(_token: HANDLE) -> BOOL {
+    THREAD_IMPERSONATING.with(|f| f.set(true));
+    TRUE
+}
+
+pub unsafe extern "win64" fn ImpersonateNamedPipeClient(h_named_pipe: HANDLE) -> BOOL {
+    const ERROR_INVALID_FUNCTION: u32 = 1;
+    const ERROR_CANNOT_IMPERSONATE: u32 = 1368;
+
+    let Some(file_obj) = crate::kernel32::file::get_file(h_named_pipe) else {
+        return err(ERROR_INVALID_HANDLE, FALSE);
+    };
+    if file_obj.kind != crate::kernel32::file::FileKind::Pipe {
+        return err(ERROR_INVALID_FUNCTION, FALSE);
+    }
+    if file_obj.fd() < 0 {
+        return err(ERROR_CANNOT_IMPERSONATE, FALSE);
+    }
+    THREAD_IMPERSONATING.with(|f| f.set(true));
     TRUE
 }
 
 pub unsafe extern "win64" fn RevertToSelf() -> BOOL {
+    THREAD_IMPERSONATING.with(|f| f.set(false));
     TRUE
 }
 
@@ -9202,6 +9225,40 @@ mod tests {
                 ERROR_INVALID_PARAMETER
             );
             assert_eq!(EventUnregister(reg), ERROR_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn impersonate_named_pipe_client_validates_pipe_state() {
+        unsafe {
+            assert!(crate::lookup("advapi32.dll", "ImpersonateNamedPipeClient").is_some());
+            assert_eq!(ImpersonateNamedPipeClient(std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+
+            // Real anonymous pipe pair succeeds and RevertToSelf clears impersonation state.
+            let mut r: HANDLE = std::ptr::null_mut();
+            let mut w: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                crate::kernel32::file::CreatePipe(&mut r, &mut w, std::ptr::null_mut(), 0),
+                TRUE
+            );
+            assert_eq!(ImpersonateNamedPipeClient(r), TRUE);
+            assert!(THREAD_IMPERSONATING.with(|f| f.get()));
+            assert_eq!(RevertToSelf(), TRUE);
+            assert!(!THREAD_IMPERSONATING.with(|f| f.get()));
+            assert_eq!(crate::kernel32::threads::CloseHandle(r), TRUE);
+            assert_eq!(crate::kernel32::threads::CloseHandle(w), TRUE);
+
+            // Non-pipe kernel handle (Event) fails honestly with ERROR_INVALID_HANDLE.
+            let ev = crate::kernel32::threads::CreateEventW(
+                std::ptr::null_mut(),
+                TRUE,
+                FALSE,
+                std::ptr::null(),
+            );
+            assert_eq!(ImpersonateNamedPipeClient(ev), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+            assert_eq!(crate::kernel32::threads::CloseHandle(ev), TRUE);
         }
     }
 }
