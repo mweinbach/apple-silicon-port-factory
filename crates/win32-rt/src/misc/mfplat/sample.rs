@@ -18,9 +18,29 @@ use super::{
 };
 
 #[repr(C)]
-struct SampleObj {
-    hdr: AttrHeader,
+pub(crate) struct SampleObj {
+    pub(crate) hdr: AttrHeader,
     sample: Mutex<SampleState>,
+}
+
+impl SampleObj {
+    pub(crate) fn new_with_vtable(vtbl: *const usize) -> Self {
+        Self {
+            hdr: AttrHeader {
+                vtbl,
+                refs: AtomicU32::new(1),
+                attrs: AttrStore::new(8),
+            },
+            sample: Mutex::new(SampleState::default()),
+        }
+    }
+
+    pub(crate) fn clear_metadata(&self) {
+        let mut st = self.sample.lock().unwrap_or_else(|e| e.into_inner());
+        st.flags = 0;
+        st.sample_time = None;
+        st.sample_duration = None;
+    }
 }
 
 #[derive(Default)]
@@ -389,28 +409,33 @@ unsafe extern "win64" fn sample_copy_to_buffer(this: usize, dest: *mut c_void) -
     hr
 }
 
+pub(crate) fn fill_sample_slots<T>(qi: usize, release_override: Option<usize>) -> [usize; 47] {
+    let base = fill_attr_slots::<T>(qi);
+    let mut full = [0usize; 47];
+    full[..33].copy_from_slice(&base);
+    if let Some(rel) = release_override {
+        full[2] = rel;
+    }
+    full[33] = sample_get_flags as *const () as usize;
+    full[34] = sample_set_flags as *const () as usize;
+    full[35] = sample_get_time as *const () as usize;
+    full[36] = sample_set_time as *const () as usize;
+    full[37] = sample_get_duration as *const () as usize;
+    full[38] = sample_set_duration as *const () as usize;
+    full[39] = sample_get_buffer_count as *const () as usize;
+    full[40] = sample_get_buffer_by_index as *const () as usize;
+    full[41] = sample_convert_to_contiguous_buffer as *const () as usize;
+    full[42] = sample_add_buffer as *const () as usize;
+    full[43] = sample_remove_buffer_by_index as *const () as usize;
+    full[44] = sample_remove_all_buffers as *const () as usize;
+    full[45] = sample_get_total_length as *const () as usize;
+    full[46] = sample_copy_to_buffer as *const () as usize;
+    full
+}
+
 pub(super) fn sample_vtable() -> &'static [usize; 47] {
     static VTBL: OnceLock<[usize; 47]> = OnceLock::new();
-    VTBL.get_or_init(|| {
-        let base = fill_attr_slots::<SampleObj>(sample_qi as *const () as usize);
-        let mut full = [0usize; 47];
-        full[..33].copy_from_slice(&base);
-        full[33] = sample_get_flags as *const () as usize;
-        full[34] = sample_set_flags as *const () as usize;
-        full[35] = sample_get_time as *const () as usize;
-        full[36] = sample_set_time as *const () as usize;
-        full[37] = sample_get_duration as *const () as usize;
-        full[38] = sample_set_duration as *const () as usize;
-        full[39] = sample_get_buffer_count as *const () as usize;
-        full[40] = sample_get_buffer_by_index as *const () as usize;
-        full[41] = sample_convert_to_contiguous_buffer as *const () as usize;
-        full[42] = sample_add_buffer as *const () as usize;
-        full[43] = sample_remove_buffer_by_index as *const () as usize;
-        full[44] = sample_remove_all_buffers as *const () as usize;
-        full[45] = sample_get_total_length as *const () as usize;
-        full[46] = sample_copy_to_buffer as *const () as usize;
-        register_vtable(full)
-    })
+    VTBL.get_or_init(|| register_vtable(fill_sample_slots::<SampleObj>(sample_qi as *const () as usize, None)))
 }
 
 pub(super) unsafe fn create_sample(pp_imf_sample: *mut *mut c_void) -> HRESULT {

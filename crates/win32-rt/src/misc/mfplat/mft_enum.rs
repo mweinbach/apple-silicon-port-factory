@@ -243,6 +243,21 @@ pub(super) fn activate_vtable() -> &'static [usize; 36] {
     })
 }
 
+pub(crate) unsafe fn create_activate_with_factory(factory: ActivateFactory) -> *mut c_void {
+    let obj = Box::new(ActivateObj {
+        hdr: AttrHeader {
+            vtbl: activate_vtable().as_ptr(),
+            refs: AtomicU32::new(1),
+            attrs: AttrStore::new(8),
+        },
+        state: Mutex::new(ActivateState {
+            factory: Some(factory),
+            instance: 0,
+        }),
+    });
+    Box::into_raw(obj) as *mut c_void
+}
+
 unsafe fn create_mft_activate(entry: &RegisteredMft) -> *mut c_void {
     let obj = Box::new(ActivateObj {
         hdr: AttrHeader {

@@ -14,8 +14,8 @@ use crate::types::{BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, FALSE, 
 
 use super::buffer::copy_image_rows;
 use super::{
-    IID_IMF2DBuffer, IID_IMF2DBuffer2, IID_IMFDXGIBuffer, IID_IMFMediaBuffer, MF_E_INVALIDREQUEST,
-    MF_E_NOT_FOUND,
+    IID_IMF2DBuffer, IID_IMF2DBuffer2, IID_IMFDXGIBuffer, IID_IMFGetService, IID_IMFMediaBuffer,
+    MF_E_INVALIDREQUEST, MF_E_NOT_FOUND, MF_E_UNSUPPORTED_SERVICE, MR_BUFFER_SERVICE,
 };
 
 struct DxgiSurfBufState {
@@ -60,15 +60,17 @@ impl Drop for DxgiSurfBufState {
 
 #[repr(C)]
 struct DxgiSurfBufObj {
-    vtbl_media: *const usize, // offset 0: IMFMediaBuffer (canonical IUnknown)
-    vtbl_2d: *const usize,    // offset 8: IMF2DBuffer2
-    vtbl_dxgi: *const usize,  // offset 16: IMFDXGIBuffer
+    vtbl_media: *const usize,   // offset 0: IMFMediaBuffer (canonical IUnknown)
+    vtbl_2d: *const usize,      // offset 8: IMF2DBuffer2
+    vtbl_dxgi: *const usize,    // offset 16: IMFDXGIBuffer
+    vtbl_service: *const usize, // offset 24: IMFGetService (MR_BUFFER_SERVICE)
     refs: AtomicU32,
     state: Mutex<DxgiSurfBufState>,
 }
 
 const DXGI_SURF_2D_OFFSET: usize = std::mem::offset_of!(DxgiSurfBufObj, vtbl_2d);
 const DXGI_SURF_DXGI_OFFSET: usize = std::mem::offset_of!(DxgiSurfBufObj, vtbl_dxgi);
+const DXGI_SURF_SERVICE_OFFSET: usize = std::mem::offset_of!(DxgiSurfBufObj, vtbl_service);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -152,6 +154,10 @@ unsafe fn dxgibuf_qi_inner(
     } else if iid == IID_IMFDXGIBuffer {
         obj.refs.fetch_add(1, Ordering::AcqRel);
         std::ptr::write_unaligned(ppv, (base + DXGI_SURF_DXGI_OFFSET) as *mut c_void);
+        S_OK
+    } else if iid == IID_IMFGetService {
+        obj.refs.fetch_add(1, Ordering::AcqRel);
+        std::ptr::write_unaligned(ppv, (base + DXGI_SURF_SERVICE_OFFSET) as *mut c_void);
         S_OK
     } else {
         E_NOINTERFACE
@@ -768,6 +774,78 @@ fn dxgisurf_dxgi_vtable() -> &'static [usize; 7] {
     })
 }
 
+// Secondary IMFGetService slots (0..4) answering MR_BUFFER_SERVICE -> QI underlying surface.
+unsafe extern "win64" fn dxgisurf_service_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = dxgibuf_from_offset(this, DXGI_SURF_SERVICE_OFFSET) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    dxgibuf_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn dxgisurf_service_add_ref(this: usize) -> u32 {
+    let Some(obj) = dxgibuf_from_offset(this, DXGI_SURF_SERVICE_OFFSET) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn dxgisurf_service_release(this: usize) -> u32 {
+    if this < DXGI_SURF_SERVICE_OFFSET {
+        return 0;
+    }
+    dxgibuf_release_inner((this - DXGI_SURF_SERVICE_OFFSET) as *mut DxgiSurfBufObj)
+}
+
+unsafe extern "win64" fn dxgisurf_get_service(
+    this: usize,
+    guid_service: *const Guid,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let (Some(obj), Some(svc), Some(iid)) = (
+        dxgibuf_from_offset(this, DXGI_SURF_SERVICE_OFFSET),
+        read_guid(guid_service),
+        read_guid(riid),
+    ) else {
+        return E_INVALIDARG;
+    };
+    if svc != MR_BUFFER_SERVICE {
+        return MF_E_UNSUPPORTED_SERVICE;
+    }
+    let res = {
+        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.resource == 0 {
+            return E_FAIL;
+        }
+        com_call_add_ref(st.resource as *mut c_void);
+        st.resource as *mut c_void
+    };
+    let hr = com_call_qi(res, &iid, ppv);
+    com_call_release(res);
+    hr
+}
+
+fn dxgisurf_service_vtable() -> &'static [usize; 4] {
+    static VTBL: OnceLock<[usize; 4]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            dxgisurf_service_qi as *const () as usize,
+            dxgisurf_service_add_ref as *const () as usize,
+            dxgisurf_service_release as *const () as usize,
+            dxgisurf_get_service as *const () as usize,
+        ])
+    })
+}
+
 pub(super) unsafe fn create_dxgi_surface_buffer(
     riid: *const Guid,
     punk_surface: *mut c_void,
@@ -819,6 +897,7 @@ pub(super) unsafe fn create_dxgi_surface_buffer(
         vtbl_media: dxgisurf_media_vtable().as_ptr(),
         vtbl_2d: dxgisurf_2d_vtable().as_ptr(),
         vtbl_dxgi: dxgisurf_dxgi_vtable().as_ptr(),
+        vtbl_service: dxgisurf_service_vtable().as_ptr(),
         refs: AtomicU32::new(1),
         state: Mutex::new(DxgiSurfBufState {
             resource: queried as usize,
