@@ -14,10 +14,10 @@ use d3d12_metal::metal::descriptor::{
 };
 use d3d12_metal::types::DescriptorHeapDesc;
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub struct DescriptorHeap {
-    pub h: MtlHeap,
+    pub h: Arc<MtlHeap>,
     pub desc: DescriptorHeapDesc,
 }
 
@@ -38,6 +38,10 @@ impl ComClass for DescriptorHeap {
             ),
             iids: &[IID_ID3D12Object, IID_ID3D12DeviceChild, IID_ID3D12Pageable, IID_ID3D12DescriptorHeap],
         })
+    }
+
+    fn final_release(&self) {
+        super::cs::defer_gpu_drop(self.h.clone());
     }
 }
 
@@ -65,7 +69,7 @@ pub unsafe fn create(desc: *const DescriptorHeapDesc, riid: *const Guid, out: *m
         Err(e) => return failed!(E_INVALIDARG, "CreateDescriptorHeap({d:?}): {e}"),
     };
     log::debug!(target: "d3d", "CreateDescriptorHeap({d:?}) cpu {:#x} gpu {:#x}", h.cpu_base, h.gpu_base);
-    let o = Obj::new(DescriptorHeap { h, desc: d });
+    let o = Obj::new(DescriptorHeap { h: Arc::new(h), desc: d });
     let hr = query_out(o as *mut c_void, riid, out);
     Obj::release(o);
     hr

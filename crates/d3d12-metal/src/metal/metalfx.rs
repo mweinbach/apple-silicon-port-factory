@@ -1042,8 +1042,15 @@ pub fn scratch_texture_slot(
     if cache.len() >= MAX_SCRATCH_CACHE {
         if let Some(evict_key) = cache.keys().next().copied() {
             if let Some(old) = cache.remove(&evict_key) {
-                d.remove_resident(ProtocolObject::from_ref(&*old.0));
-                super::queue::defer_release_all(old);
+                struct DeferredScratchTex(SendTex);
+                impl Drop for DeferredScratchTex {
+                    fn drop(&mut self) {
+                        if let Some(d) = super::device() {
+                            d.remove_resident(ProtocolObject::from_ref(&*self.0.0));
+                        }
+                    }
+                }
+                super::queue::defer_release_all(DeferredScratchTex(old));
             }
         }
     }

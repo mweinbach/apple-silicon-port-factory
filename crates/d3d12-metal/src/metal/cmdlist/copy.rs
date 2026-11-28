@@ -8,6 +8,7 @@ use crate::metal::encstats as stats;
 use crate::metal::passtiming as pt;
 use crate::metal::resource::{MtlBuffer, MtlTexture, Resource};
 use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
 use objc2::Message;
 use objc2_metal::*;
 
@@ -45,39 +46,236 @@ fn plane_option(tex: &MtlTexture, plane: u32) -> MTLBlitOption {
     }
 }
 
-/// Return `(src_tex, dst_tex)` with matching `MTLPixelFormat`, creating a view
-/// on whichever side supports the other's format when they differ (e.g. typeless
-/// or sRGB/linear casts).
-fn matching_copy_textures(
+/// True when Metal allows creating a `newTextureViewWithPixelFormat(dst)` from a
+/// texture with pixel format `src` (assuming `MTLTextureUsage::PixelFormatView` is set).
+///
+/// Metal forbids views between compressed and uncompressed formats (e.g.
+/// `BC6H_RGBUfloat` <-> `RGBA32Uint`), between depth/stencil and color formats,
+/// and between distinct compressed families. Those copies are routed through a
+/// staging-buffer blit instead so D3D12 block-compatible copies work faithfully
+/// without triggering Metal texture-view assertions.
+fn metal_pixel_format_view_compatible(a: MTLPixelFormat, b: MTLPixelFormat) -> bool {
+    if a == b {
+        return true;
+    }
+    let srgb_pair = matches!(
+        (a, b),
+        (MTLPixelFormat::RGBA8Unorm, MTLPixelFormat::RGBA8Unorm_sRGB)
+            | (MTLPixelFormat::RGBA8Unorm_sRGB, MTLPixelFormat::RGBA8Unorm)
+            | (MTLPixelFormat::BGRA8Unorm, MTLPixelFormat::BGRA8Unorm_sRGB)
+            | (MTLPixelFormat::BGRA8Unorm_sRGB, MTLPixelFormat::BGRA8Unorm)
+            | (MTLPixelFormat::BC1_RGBA, MTLPixelFormat::BC1_RGBA_sRGB)
+            | (MTLPixelFormat::BC1_RGBA_sRGB, MTLPixelFormat::BC1_RGBA)
+            | (MTLPixelFormat::BC2_RGBA, MTLPixelFormat::BC2_RGBA_sRGB)
+            | (MTLPixelFormat::BC2_RGBA_sRGB, MTLPixelFormat::BC2_RGBA)
+            | (MTLPixelFormat::BC3_RGBA, MTLPixelFormat::BC3_RGBA_sRGB)
+            | (MTLPixelFormat::BC3_RGBA_sRGB, MTLPixelFormat::BC3_RGBA)
+            | (MTLPixelFormat::BC7_RGBAUnorm, MTLPixelFormat::BC7_RGBAUnorm_sRGB)
+            | (MTLPixelFormat::BC7_RGBAUnorm_sRGB, MTLPixelFormat::BC7_RGBAUnorm)
+    );
+    if srgb_pair {
+        return true;
+    }
+    fn uncompressed_color_bytes(pf: MTLPixelFormat) -> Option<u32> {
+        use MTLPixelFormat as P;
+        Some(match pf {
+            P::A8Unorm | P::R8Unorm | P::R8Snorm | P::R8Uint | P::R8Sint => 1,
+            P::R16Unorm
+            | P::R16Snorm
+            | P::R16Uint
+            | P::R16Sint
+            | P::R16Float
+            | P::RG8Unorm
+            | P::RG8Snorm
+            | P::RG8Uint
+            | P::RG8Sint
+            | P::B5G6R5Unorm
+            | P::BGR5A1Unorm => 2,
+            P::R32Uint
+            | P::R32Sint
+            | P::R32Float
+            | P::RG16Unorm
+            | P::RG16Snorm
+            | P::RG16Uint
+            | P::RG16Sint
+            | P::RG16Float
+            | P::RGBA8Unorm
+            | P::RGBA8Unorm_sRGB
+            | P::RGBA8Snorm
+            | P::RGBA8Uint
+            | P::RGBA8Sint
+            | P::BGRA8Unorm
+            | P::BGRA8Unorm_sRGB
+            | P::RGB10A2Unorm
+            | P::RGB10A2Uint
+            | P::RG11B10Float
+            | P::RGB9E5Float => 4,
+            P::RG32Uint
+            | P::RG32Sint
+            | P::RG32Float
+            | P::RGBA16Unorm
+            | P::RGBA16Snorm
+            | P::RGBA16Uint
+            | P::RGBA16Sint
+            | P::RGBA16Float => 8,
+            P::RGBA32Uint | P::RGBA32Sint | P::RGBA32Float => 16,
+            _ => return None,
+        })
+    }
+    match (uncompressed_color_bytes(a), uncompressed_color_bytes(b)) {
+        (Some(ba), Some(bb)) => ba == bb,
+        _ => false,
+    }
+}
+
+/// Return `(src_tex, dst_tex)` with matching `MTLPixelFormat` when a direct
+/// Metal texture-to-texture copy is valid (identical formats, or a safe
+/// `PixelFormatView` cast supported by Metal without validation errors).
+/// Returns `Ok(None)` when the copy must be routed through a staging buffer
+/// (e.g. BC <-> uncompressed block copies, depth <-> color, or textures lacking
+/// `MTLTextureUsage::PixelFormatView`).
+fn try_matching_copy_textures(
     sr: &Resource,
     dr: &Resource,
-) -> Result<(Retained<MtlTexture>, Retained<MtlTexture>), String> {
+) -> Result<Option<(Retained<MtlTexture>, Retained<MtlTexture>)>, String> {
     let st = sr.texture().ok_or("copy source is not a texture")?;
     let dt = dr.texture().ok_or("copy destination is not a texture")?;
-    if st.pixelFormat() == dt.pixelFormat() {
-        return Ok((st.retain(), dt.retain()));
+    let sf = st.pixelFormat();
+    let df = dt.pixelFormat();
+    if sf == df {
+        return Ok(Some((st.retain(), dt.retain())));
     }
-    if let Some(dv) = dr.texture_view(
-        st.pixelFormat(),
-        dt.textureType(),
-        (0, dt.mipmapLevelCount() as u32),
-        (0, dr.desc.array_size()),
-    ) {
-        return Ok((st.retain(), dv));
+    if !metal_pixel_format_view_compatible(sf, df) {
+        return Ok(None);
     }
-    if let Some(sv) = sr.texture_view(
-        dt.pixelFormat(),
-        st.textureType(),
-        (0, st.mipmapLevelCount() as u32),
-        (0, sr.desc.array_size()),
-    ) {
-        return Ok((sv, dt.retain()));
+    if dt.usage().contains(MTLTextureUsage::PixelFormatView) {
+        if let Some(dv) = dr.texture_view(
+            sf,
+            dt.textureType(),
+            (0, dt.mipmapLevelCount() as u32),
+            (0, dr.desc.array_size()),
+        ) {
+            return Ok(Some((st.retain(), dv)));
+        }
     }
-    Err(format!(
-        "incompatible texture formats {:?} -> {:?}",
-        st.pixelFormat(),
-        dt.pixelFormat()
-    ))
+    if st.usage().contains(MTLTextureUsage::PixelFormatView) {
+        if let Some(sv) = sr.texture_view(
+            df,
+            st.textureType(),
+            (0, st.mipmapLevelCount() as u32),
+            (0, sr.desc.array_size()),
+        ) {
+            return Ok(Some((sv, dt.retain())));
+        }
+    }
+    Ok(None)
+}
+
+/// Element/block layout `(block_w, block_h, bytes_per_block)` of a single texture plane.
+fn copy_plane_layout(r: &Resource, tex: &MtlTexture, plane: u32) -> (u32, u32, usize) {
+    if tex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
+        return (1, 1, if plane == 0 { 4 } else { 1 });
+    }
+    let fi = crate::format::info(crate::layout::plane_format(r.desc.Format, plane));
+    (fi.block_w.max(1), fi.block_h.max(1), fi.bytes.max(1) as usize)
+}
+
+/// Compute Metal-valid staging-buffer copy geometry for a texture-to-texture copy
+/// between possibly distinct block sizes (e.g. `BC6H_UF16` 4x4 16B blocks <->
+/// `R32G32B32A32_UINT` 1x1 16B texels).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StagedCopyPlan {
+    src_size: [u32; 3],
+    dst_size: [u32; 3],
+    row_pitch: usize,
+    img_pitch: usize,
+    total_bytes: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_staged_texture_copy(
+    src_mip_dims: [u32; 3],
+    src_block: (u32, u32, usize),
+    src_origin: [u32; 3],
+    src_box_end: [u32; 3],
+    dst_mip_dims: [u32; 3],
+    dst_block: (u32, u32, usize),
+    dst_origin: [u32; 3],
+) -> Result<Option<StagedCopyPlan>, String> {
+    let (sbw, sbh, sbpe) = src_block;
+    let (dbw, dbh, dbpe) = dst_block;
+    if sbpe != dbpe {
+        return Err(format!(
+            "incompatible texture copy block byte sizes ({sbpe}B vs {dbpe}B)"
+        ));
+    }
+    if src_origin[0] % sbw != 0 || src_origin[1] % sbh != 0 {
+        return Err(format!(
+            "misaligned copy source origin ({}, {}) for block {}x{}",
+            src_origin[0], src_origin[1], sbw, sbh
+        ));
+    }
+    if dst_origin[0] % dbw != 0 || dst_origin[1] % dbh != 0 {
+        return Err(format!(
+            "misaligned copy destination origin ({}, {}) for block {}x{}",
+            dst_origin[0], dst_origin[1], dbw, dbh
+        ));
+    }
+    if src_box_end[0] <= src_origin[0]
+        || src_box_end[1] <= src_origin[1]
+        || src_box_end[2] <= src_origin[2]
+        || src_origin[0] >= src_mip_dims[0]
+        || src_origin[1] >= src_mip_dims[1]
+        || src_origin[2] >= src_mip_dims[2]
+        || dst_origin[0] >= dst_mip_dims[0]
+        || dst_origin[1] >= dst_mip_dims[1]
+        || dst_origin[2] >= dst_mip_dims[2]
+    {
+        return Ok(None);
+    }
+    // For BC sub-4x4 mips (e.g. 2x2 or 1x1), D3D12 allows srcBox.right/bottom to
+    // round up to the block multiple (4), so clamp against the block-padded mip size.
+    let src_max_w = src_mip_dims[0].next_multiple_of(sbw);
+    let src_max_h = src_mip_dims[1].next_multiple_of(sbh);
+    let src_req_w = src_box_end[0].min(src_max_w).saturating_sub(src_origin[0]);
+    let src_req_h = src_box_end[1].min(src_max_h).saturating_sub(src_origin[1]);
+    let src_blocks_w = src_req_w.div_ceil(sbw);
+    let src_blocks_h = src_req_h.div_ceil(sbh);
+    let dst_avail_blocks_w = dst_mip_dims[0].saturating_sub(dst_origin[0]).div_ceil(dbw);
+    let dst_avail_blocks_h = dst_mip_dims[1].saturating_sub(dst_origin[1]).div_ceil(dbh);
+    let blocks_w = src_blocks_w.min(dst_avail_blocks_w);
+    let blocks_h = src_blocks_h.min(dst_avail_blocks_h);
+    let depth = src_box_end[2]
+        .min(src_mip_dims[2])
+        .saturating_sub(src_origin[2])
+        .min(dst_mip_dims[2].saturating_sub(dst_origin[2]));
+    if blocks_w == 0 || blocks_h == 0 || depth == 0 {
+        return Ok(None);
+    }
+    // Metal requires compressed copy sizes to be block-aligned UNLESS reaching the
+    // right/bottom edge of the mip level, in which case the exact remaining mip
+    // dimension (e.g. 2x2 or 1x1) must be used.
+    let src_w = blocks_w.saturating_mul(sbw).min(src_mip_dims[0] - src_origin[0]);
+    let src_h = blocks_h.saturating_mul(sbh).min(src_mip_dims[1] - src_origin[1]);
+    let dst_w = blocks_w.saturating_mul(dbw).min(dst_mip_dims[0] - dst_origin[0]);
+    let dst_h = blocks_h.saturating_mul(dbh).min(dst_mip_dims[1] - dst_origin[1]);
+    let row_pitch = (blocks_w as usize)
+        .checked_mul(sbpe)
+        .and_then(|n| n.checked_next_multiple_of(256))
+        .ok_or("copy staging row pitch overflow")?;
+    let img_pitch = row_pitch
+        .checked_mul(blocks_h as usize)
+        .ok_or("copy staging image pitch overflow")?;
+    let total_bytes = img_pitch
+        .checked_mul(depth as usize)
+        .ok_or("copy staging buffer size overflow")?;
+    Ok(Some(StagedCopyPlan {
+        src_size: [src_w, src_h, depth],
+        dst_size: [dst_w, dst_h, depth],
+        row_pitch,
+        img_pitch,
+        total_bytes,
+    }))
 }
 
 impl CommandList {
@@ -336,92 +534,64 @@ impl CommandList {
                 if b0.right <= b0.left || b0.bottom <= b0.top || b0.back <= b0.front {
                     return Ok(());
                 }
-                let w = b0
-                    .right
-                    .min(mw)
-                    .saturating_sub(b0.left)
-                    .min(dmw.saturating_sub(dst_xyz[0]));
-                let h = b0
-                    .bottom
-                    .min(mh)
-                    .saturating_sub(b0.top)
-                    .min(dmh.saturating_sub(dst_xyz[1]));
-                let d = b0
-                    .back
-                    .min(md)
-                    .saturating_sub(b0.front)
-                    .min(dmd.saturating_sub(dst_xyz[2]));
-                if w == 0 || h == 0 || d == 0 {
-                    return Ok(());
-                }
-                if stex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
-                    || dtex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
-                {
-                    let bpe = if stex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8 {
-                        if splane == 0 { 4usize } else { 1usize }
-                    } else {
-                        crate::format::info(crate::layout::plane_format(st.desc.Format, splane))
-                            .bytes
-                            .max(1) as usize
-                    };
-                    let row_pitch = (w as usize * bpe).next_multiple_of(256);
-                    let img_pitch = row_pitch * h as usize;
-                    let ring = self.ring.clone().ok_or("command list is not open")?;
-                    let (tmp_buf, tmp_off) =
-                        ring.lock().unwrap().alloc_buffer(img_pitch * d as usize, 256)?;
+                let force_staged = stex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8
+                    || dtex.pixelFormat() == MTLPixelFormat::Depth32Float_Stencil8;
+                let direct = if force_staged {
+                    None
+                } else {
+                    try_matching_copy_textures(st, dt)?
+                };
+                if let Some((sv, dv)) = direct {
+                    let s_block = copy_plane_layout(st, stex, splane);
+                    let src_max_w = mw.next_multiple_of(s_block.0);
+                    let src_max_h = mh.next_multiple_of(s_block.1);
+                    let req_w = b0.right.min(src_max_w).saturating_sub(b0.left);
+                    let req_h = b0.bottom.min(src_max_h).saturating_sub(b0.top);
+                    let w = req_w
+                        .min(mw.saturating_sub(b0.left))
+                        .min(dmw.saturating_sub(dst_xyz[0]));
+                    let h = req_h
+                        .min(mh.saturating_sub(b0.top))
+                        .min(dmh.saturating_sub(dst_xyz[1]));
+                    let d = b0
+                        .back
+                        .min(md)
+                        .saturating_sub(b0.front)
+                        .min(dmd.saturating_sub(dst_xyz[2]));
+                    if w == 0 || h == 0 || d == 0 {
+                        return Ok(());
+                    }
                     unsafe {
-                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
-                            stex,
+                        e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                            &sv,
                             sslice as usize,
                             smip as usize,
                             o(b0.left, b0.top, b0.front),
                             MTLSize { width: w as usize, height: h as usize, depth: d as usize },
-                            &tmp_buf,
-                            tmp_off,
-                            row_pitch,
-                            img_pitch,
-                            plane_option(stex, splane),
-                        );
-                        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-                            MTLStages::Blit,
-                            MTLStages::Blit,
-                            MTL4VisibilityOptions::Device,
-                        );
-                        e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                            &tmp_buf,
-                            tmp_off,
-                            row_pitch,
-                            img_pitch,
-                            MTLSize { width: w as usize, height: h as usize, depth: d as usize },
-                            dtex,
+                            &dv,
                             dslice as usize,
                             dmip as usize,
                             o(dst_xyz[0], dst_xyz[1], dst_xyz[2]),
-                            plane_option(dtex, dplane),
-                        );
-                    }
-                    self.note_stage_ran(MTLStages::Blit);
-                    if need_produced {
-                        self.produced(MTLStages::Blit, MTLStages::All);
-                    } else if touch[0] != 0 && !self.ib.ib_blit_dst.contains(&touch[0]) {
-                        self.ib.ib_blit_dst.push(touch[0]);
-                    }
-                    return Ok(());
+                        )
+                    };
+                } else {
+                    self.encode_staged_subresource_copy(
+                        &e,
+                        st,
+                        stex,
+                        smip,
+                        sslice,
+                        splane,
+                        [b0.left, b0.top, b0.front],
+                        [b0.right, b0.bottom, b0.back],
+                        dt,
+                        dtex,
+                        dmip,
+                        dslice,
+                        dplane,
+                        dst_xyz,
+                    )?;
                 }
-                let (sv, dv) = matching_copy_textures(st, dt)?;
-                unsafe {
-                    e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                        &sv,
-                        sslice as usize,
-                        smip as usize,
-                        o(b0.left, b0.top, b0.front),
-                        MTLSize { width: w as usize, height: h as usize, depth: d as usize },
-                        &dv,
-                        dslice as usize,
-                        dmip as usize,
-                        o(dst_xyz[0], dst_xyz[1], dst_xyz[2]),
-                    )
-                };
             }
             (CopyLoc::Footprint(..), CopyLoc::Footprint(..)) => {
                 return Err("footprint to footprint copy".into());
@@ -432,6 +602,115 @@ impl CommandList {
             self.produced(MTLStages::Blit, MTLStages::All);
         } else if touch[0] != 0 && !self.ib.ib_blit_dst.contains(&touch[0]) {
             self.ib.ib_blit_dst.push(touch[0]);
+        }
+        Ok(())
+    }
+
+    /// Encode a staging-buffer texture-to-texture copy for subresource copies
+    /// that Metal cannot execute directly via `copyFromTexture:toTexture:`
+    /// (e.g. BC compressed <-> uncompressed block-compatible copies, depth/stencil
+    /// single-plane copies, or textures lacking `MTLTextureUsage::PixelFormatView`).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_staged_subresource_copy(
+        &mut self,
+        e: &ProtocolObject<dyn MTL4ComputeCommandEncoder>,
+        st: &Resource,
+        stex: &MtlTexture,
+        smip: u32,
+        sslice: u32,
+        splane: u32,
+        src_origin: [u32; 3],
+        src_box_end: [u32; 3],
+        dt: &Resource,
+        dtex: &MtlTexture,
+        dmip: u32,
+        dslice: u32,
+        dplane: u32,
+        dst_origin: [u32; 3],
+    ) -> Result<(), String> {
+        if stex.sampleCount() > 1 || dtex.sampleCount() > 1 {
+            return Err(format!(
+                "staged texture copy unsupported for multisampled textures ({:?} -> {:?})",
+                stex.pixelFormat(),
+                dtex.pixelFormat()
+            ));
+        }
+        let src_mip_dims = [
+            (stex.width() >> smip).max(1) as u32,
+            (stex.height() >> smip).max(1) as u32,
+            if stex.textureType() == MTLTextureType::Type3D {
+                (stex.depth() >> smip).max(1) as u32
+            } else {
+                1
+            },
+        ];
+        let dst_mip_dims = [
+            (dtex.width() >> dmip).max(1) as u32,
+            (dtex.height() >> dmip).max(1) as u32,
+            if dtex.textureType() == MTLTextureType::Type3D {
+                (dtex.depth() >> dmip).max(1) as u32
+            } else {
+                1
+            },
+        ];
+        let src_block = copy_plane_layout(st, stex, splane);
+        let dst_block = copy_plane_layout(dt, dtex, dplane);
+        let Some(plan) = plan_staged_texture_copy(
+            src_mip_dims,
+            src_block,
+            src_origin,
+            src_box_end,
+            dst_mip_dims,
+            dst_block,
+            dst_origin,
+        )? else {
+            return Ok(());
+        };
+        let ring = self.ring.clone().ok_or("command list is not open")?;
+        let (tmp_buf, tmp_off) = ring.lock().unwrap().alloc_buffer(plan.total_bytes, 256)?;
+        let src_1d = matches!(stex.textureType(), MTLTextureType::Type1D | MTLTextureType::Type1DArray);
+        let dst_1d = matches!(dtex.textureType(), MTLTextureType::Type1D | MTLTextureType::Type1DArray);
+        let (src_bpr, src_bpi) = if src_1d { (0, 0) } else { (plan.row_pitch, plan.img_pitch) };
+        let (dst_bpr, dst_bpi) = if dst_1d { (0, 0) } else { (plan.row_pitch, plan.img_pitch) };
+        let o = |p: [u32; 3]| MTLOrigin { x: p[0] as usize, y: p[1] as usize, z: p[2] as usize };
+        unsafe {
+            e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                stex,
+                sslice as usize,
+                smip as usize,
+                o(src_origin),
+                MTLSize {
+                    width: plan.src_size[0] as usize,
+                    height: plan.src_size[1] as usize,
+                    depth: plan.src_size[2] as usize,
+                },
+                &tmp_buf,
+                tmp_off,
+                src_bpr,
+                src_bpi,
+                plane_option(stex, splane),
+            );
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                MTLStages::Blit,
+                MTLStages::Blit,
+                MTL4VisibilityOptions::Device,
+            );
+            e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                &tmp_buf,
+                tmp_off,
+                dst_bpr,
+                dst_bpi,
+                MTLSize {
+                    width: plan.dst_size[0] as usize,
+                    height: plan.dst_size[1] as usize,
+                    depth: plan.dst_size[2] as usize,
+                },
+                dtex,
+                dslice as usize,
+                dmip as usize,
+                o(dst_origin),
+                plane_option(dtex, dplane),
+            );
         }
         Ok(())
     }
@@ -465,13 +744,55 @@ impl CommandList {
             }
             return Ok(());
         }
-        if dst.texture().is_none() || src.texture().is_none() {
+        let (Some(stex), Some(dtex)) = (src.texture(), dst.texture()) else {
             return Err("CopyResource between a buffer and a texture".into());
-        }
-        let (sv, dv) = matching_copy_textures(src, dst)?;
+        };
         let e = self.compute_blit_touch(&touch).ok_or("compute encoder")?;
         self.pt_note_util(pt::synth::COPY_BLIT, 0);
-        unsafe { e.copyFromTexture_toTexture(&sv, &dv) };
+        if let Some((sv, dv)) = try_matching_copy_textures(src, dst)? {
+            unsafe { e.copyFromTexture_toTexture(&sv, &dv) };
+        } else {
+            let mips = src.desc.mip_levels().min(dst.desc.mip_levels());
+            let slices = src.desc.array_size().min(dst.desc.array_size());
+            let s_planes = crate::format::info(src.desc.Format).planes.max(1);
+            let d_planes = crate::format::info(dst.desc.Format).planes.max(1);
+            if s_planes != d_planes {
+                return Err(format!(
+                    "CopyResource: incompatible plane counts ({s_planes} vs {d_planes}) for {:?} -> {:?}",
+                    stex.pixelFormat(),
+                    dtex.pixelFormat()
+                ));
+            }
+            for plane in 0..s_planes {
+                for slice in 0..slices {
+                    for mip in 0..mips {
+                        let mw = (stex.width() >> mip).max(1) as u32;
+                        let mh = (stex.height() >> mip).max(1) as u32;
+                        let md = if stex.textureType() == MTLTextureType::Type3D {
+                            (stex.depth() >> mip).max(1) as u32
+                        } else {
+                            1
+                        };
+                        self.encode_staged_subresource_copy(
+                            &e,
+                            src,
+                            stex,
+                            mip,
+                            slice,
+                            plane,
+                            [0, 0, 0],
+                            [mw, mh, md],
+                            dst,
+                            dtex,
+                            mip,
+                            slice,
+                            plane,
+                            [0, 0, 0],
+                        )?;
+                    }
+                }
+            }
+        }
         self.note_stage_ran(MTLStages::Blit);
         if need_produced {
             self.produced(MTLStages::Blit, MTLStages::All);
@@ -1102,5 +1423,298 @@ impl CommandList {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_staged_texture_copy_handles_bc_sub_mips_and_rejects_invalid() {
+        assert!(!metal_pixel_format_view_compatible(
+            MTLPixelFormat::BC6H_RGBUfloat,
+            MTLPixelFormat::RGBA32Uint
+        ));
+        assert!(!metal_pixel_format_view_compatible(
+            MTLPixelFormat::Depth32Float,
+            MTLPixelFormat::R32Float
+        ));
+        assert!(metal_pixel_format_view_compatible(
+            MTLPixelFormat::RGBA8Unorm,
+            MTLPixelFormat::RGBA8Unorm_sRGB
+        ));
+
+        // RGBA32Uint (64x64, 1x1x16B) -> BC6H_UF16 (256x256, 4x4x16B)
+        let p = plan_staged_texture_copy(
+            [64, 64, 1],
+            (1, 1, 16),
+            [0, 0, 0],
+            [64, 64, 1],
+            [256, 256, 1],
+            (4, 4, 16),
+            [0, 0, 0],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p.src_size, [64, 64, 1]);
+        assert_eq!(p.dst_size, [256, 256, 1]);
+        assert_eq!(p.row_pitch, 1024);
+        assert_eq!(p.img_pitch, 65536);
+
+        // BC6H_UF16 (256x256) -> RGBA32Uint (64x64)
+        let p_rev = plan_staged_texture_copy(
+            [256, 256, 1],
+            (4, 4, 16),
+            [16, 8, 0],
+            [48, 40, 1],
+            [64, 64, 1],
+            (1, 1, 16),
+            [4, 2, 0],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p_rev.src_size, [32, 32, 1]);
+        assert_eq!(p_rev.dst_size, [8, 8, 1]);
+
+        // Sub-4x4 BC mip (2x2) <-> 1x1 RGBA32Uint (both directions, including D3D12 block-rounded srcBox=4)
+        let p_sub = plan_staged_texture_copy(
+            [1, 1, 1],
+            (1, 1, 16),
+            [0, 0, 0],
+            [1, 1, 1],
+            [2, 2, 1],
+            (4, 4, 16),
+            [0, 0, 0],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p_sub.src_size, [1, 1, 1]);
+        assert_eq!(p_sub.dst_size, [2, 2, 1]);
+
+        let p_sub_rev = plan_staged_texture_copy(
+            [2, 2, 1],
+            (4, 4, 16),
+            [0, 0, 0],
+            [4, 4, 1],
+            [1, 1, 1],
+            (1, 1, 16),
+            [0, 0, 0],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(p_sub_rev.src_size, [2, 2, 1]);
+        assert_eq!(p_sub_rev.dst_size, [1, 1, 1]);
+
+        // Misaligned BC origin and mismatched block byte sizes must error cleanly.
+        assert!(plan_staged_texture_copy(
+            [64, 64, 1],
+            (4, 4, 16),
+            [2, 0, 0],
+            [16, 16, 1],
+            [16, 16, 1],
+            (1, 1, 16),
+            [0, 0, 0],
+        )
+        .is_err());
+        assert!(plan_staged_texture_copy(
+            [16, 16, 1],
+            (1, 1, 16),
+            [0, 0, 0],
+            [16, 16, 1],
+            [64, 64, 1],
+            (4, 4, 8),
+            [0, 0, 0],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn copy_texture_region_bc_uncompressed_and_non_view_roundtrip_on_gpu() {
+        use crate::layout::PlacedFootprint;
+        use crate::metal::cmdlist::CommandAllocator;
+        use crate::metal::queue::{ListType, Queue};
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let q = Queue::new(ListType::Direct, "copy bc roundtrip test").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+
+        let mk_tex = |w: u64, h: u32, mips: u16, fmt: u32| {
+            Resource::new_committed_default(
+                &ResourceDesc {
+                    Dimension: dim::TEXTURE2D,
+                    Width: w,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: mips,
+                    Format: fmt,
+                    SampleCount: 1,
+                    ..Default::default()
+                },
+                &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+                "bc-copy-tex",
+            )
+            .unwrap()
+        };
+        let mk_buf = |ty: u32, bytes: u64| {
+            Resource::new_committed_default(
+                &ResourceDesc {
+                    Dimension: dim::BUFFER,
+                    Width: bytes,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleCount: 1,
+                    Layout: 1,
+                    ..Default::default()
+                },
+                &HeapProperties { Type: ty, ..Default::default() },
+                "bc-copy-buf",
+            )
+            .unwrap()
+        };
+
+        // 1) 128-bit blocks: R32G32B32A32_UINT (4x4 mip0, 1x1 mip2) <-> BC6H_UF16 (16x16 mip0, 2x2 mip3)
+        // Neither texture has MTLTextureUsage::PixelFormatView.
+        let src_u32x4 = mk_tex(4, 4, 3, 3); // DXGI_FORMAT_R32G32B32A32_UINT
+        let bc6h = mk_tex(16, 16, 4, 95); // DXGI_FORMAT_BC6H_UF16 (mip3 = 2x2 sub-block!)
+        let dst_u32x4 = mk_tex(4, 4, 3, 3);
+
+        let up_bc6 = mk_buf(heap_type::UPLOAD, 4096);
+        let rb_bc6 = mk_buf(heap_type::READBACK, 4096);
+        // Fill 4x4 texels (row_pitch=256) at offset 0 and 1x1 texel at offset 2048.
+        let mut expected_mip0 = [[0u32; 4]; 16];
+        unsafe {
+            let base = up_bc6.cpu_ptr().unwrap() as *mut u8;
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let v = [
+                        0x1000_0000u32 | ((y as u32) << 8) | x as u32,
+                        0x2000_0000u32 | ((x as u32) << 8) | y as u32,
+                        0x3000_0000u32 ^ ((y * 4 + x) as u32),
+                        0x4000_0000u32 + (y * 4 + x) as u32,
+                    ];
+                    expected_mip0[y * 4 + x] = v;
+                    std::ptr::copy_nonoverlapping(
+                        v.as_ptr() as *const u8,
+                        base.add(y * 256 + x * 16),
+                        16,
+                    );
+                }
+            }
+            let sub_val = [0xDEAD_BEEFu32, 0xCAFE_BABE, 0x1234_5678, 0x9ABC_DEF0];
+            std::ptr::copy_nonoverlapping(sub_val.as_ptr() as *const u8, base.add(2048), 16);
+        }
+
+        // 2) 64-bit blocks: R32G32_UINT (4x4) <-> BC1_UNORM (16x16)
+        let src_u32x2 = mk_tex(4, 4, 1, 17); // DXGI_FORMAT_R32G32_UINT
+        let bc1 = mk_tex(16, 16, 1, 71); // DXGI_FORMAT_BC1_UNORM
+        let dst_u32x2 = mk_tex(4, 4, 1, 17);
+        let up_bc1 = mk_buf(heap_type::UPLOAD, 2048);
+        let rb_bc1 = mk_buf(heap_type::READBACK, 2048);
+        unsafe {
+            let base = up_bc1.cpu_ptr().unwrap() as *mut u8;
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let v = [0x5500_0000u32 + (y * 4 + x) as u32, 0xAA00_0000u32 ^ (y * 4 + x) as u32];
+                    std::ptr::copy_nonoverlapping(v.as_ptr() as *const u8, base.add(y * 256 + x * 8), 8);
+                }
+            }
+        }
+
+        // 3) Cross-format uncompressed CopyResource without PixelFormatView: RGBA8_UNORM -> RGBA8_UINT
+        let rgba_unorm = mk_tex(8, 8, 1, 28); // DXGI_FORMAT_R8G8B8A8_UNORM
+        let rgba_uint = mk_tex(8, 8, 1, 30); // DXGI_FORMAT_R8G8B8A8_UINT
+        let up_rgba = mk_buf(heap_type::UPLOAD, 4096);
+        let rb_rgba = mk_buf(heap_type::READBACK, 4096);
+        unsafe {
+            let base = up_rgba.cpu_ptr().unwrap() as *mut u8;
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    let px = [x as u8 * 17, y as u8 * 29, (x ^ y) as u8 * 13, 0xA5];
+                    std::ptr::copy_nonoverlapping(px.as_ptr(), base.add(y * 256 + x * 4), 4);
+                }
+            }
+        }
+
+        let fp4x4_16 = PlacedFootprint { offset: 0, format: 3, width: 4, height: 4, depth: 1, row_pitch: 256, _pad: 0 };
+        let fp1x1_16 = PlacedFootprint { offset: 2048, format: 3, width: 1, height: 1, depth: 1, row_pitch: 256, _pad: 0 };
+        let fp4x4_8 = PlacedFootprint { offset: 0, format: 17, width: 4, height: 4, depth: 1, row_pitch: 256, _pad: 0 };
+        let fp8x8_4 = PlacedFootprint { offset: 0, format: 28, width: 8, height: 8, depth: 1, row_pitch: 256, _pad: 0 };
+
+        list.begin(&alloc).unwrap();
+        // Upload -> src_u32x4 (mip0 4x4, mip2 1x1)
+        list.copy_texture_region(CopyLoc::Subresource(&src_u32x4, 0), [0, 0, 0], CopyLoc::Footprint(&up_bc6, fp4x4_16), None).unwrap();
+        list.copy_texture_region(CopyLoc::Subresource(&src_u32x4, 2), [0, 0, 0], CopyLoc::Footprint(&up_bc6, fp1x1_16), None).unwrap();
+        // Copy src_u32x4 -> BC6H_UF16 (mip0 full + sub-mip3 2x2!)
+        list.copy_texture_region(CopyLoc::Subresource(&bc6h, 0), [0, 0, 0], CopyLoc::Subresource(&src_u32x4, 0), None).unwrap();
+        list.copy_texture_region(CopyLoc::Subresource(&bc6h, 3), [0, 0, 0], CopyLoc::Subresource(&src_u32x4, 2), None).unwrap();
+        // Copy BC6H_UF16 -> dst_u32x4 (mip0 full + sub-mip3 2x2 -> mip2 1x1!)
+        list.copy_texture_region(CopyLoc::Subresource(&dst_u32x4, 0), [0, 0, 0], CopyLoc::Subresource(&bc6h, 0), None).unwrap();
+        list.copy_texture_region(
+            CopyLoc::Subresource(&dst_u32x4, 2),
+            [0, 0, 0],
+            CopyLoc::Subresource(&bc6h, 3),
+            Some(CopyBox { left: 0, top: 0, front: 0, right: 4, bottom: 4, back: 1 }),
+        )
+        .unwrap();
+        // Read back dst_u32x4 -> rb_bc6
+        list.copy_texture_region(CopyLoc::Footprint(&rb_bc6, fp4x4_16), [0, 0, 0], CopyLoc::Subresource(&dst_u32x4, 0), None).unwrap();
+        list.copy_texture_region(CopyLoc::Footprint(&rb_bc6, fp1x1_16), [0, 0, 0], CopyLoc::Subresource(&dst_u32x4, 2), None).unwrap();
+
+        // BC1 64-bit round-trip
+        list.copy_texture_region(CopyLoc::Subresource(&src_u32x2, 0), [0, 0, 0], CopyLoc::Footprint(&up_bc1, fp4x4_8), None).unwrap();
+        list.copy_texture_region(CopyLoc::Subresource(&bc1, 0), [0, 0, 0], CopyLoc::Subresource(&src_u32x2, 0), None).unwrap();
+        list.copy_texture_region(CopyLoc::Subresource(&dst_u32x2, 0), [0, 0, 0], CopyLoc::Subresource(&bc1, 0), None).unwrap();
+        list.copy_texture_region(CopyLoc::Footprint(&rb_bc1, fp4x4_8), [0, 0, 0], CopyLoc::Subresource(&dst_u32x2, 0), None).unwrap();
+
+        // Cross-format RGBA8_UNORM -> RGBA8_UINT CopyResource without PixelFormatView
+        list.copy_texture_region(CopyLoc::Subresource(&rgba_unorm, 0), [0, 0, 0], CopyLoc::Footprint(&up_rgba, fp8x8_4), None).unwrap();
+        list.copy_resource(&rgba_uint, &rgba_unorm).unwrap();
+        list.copy_texture_region(CopyLoc::Footprint(&rb_rgba, PlacedFootprint { format: 30, ..fp8x8_4 }), [0, 0, 0], CopyLoc::Subresource(&rgba_uint, 0), None).unwrap();
+
+        list.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut list]);
+        q.wait_idle();
+
+        unsafe {
+            let base = rb_bc6.cpu_ptr().unwrap() as *const u8;
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let mut got = [0u32; 4];
+                    std::ptr::copy_nonoverlapping(base.add(y * 256 + x * 16), got.as_mut_ptr() as *mut u8, 16);
+                    assert_eq!(got, expected_mip0[y * 4 + x], "BC6H mip0 block ({x},{y}) mismatch");
+                }
+            }
+            let mut got_sub = [0u32; 4];
+            std::ptr::copy_nonoverlapping(base.add(2048), got_sub.as_mut_ptr() as *mut u8, 16);
+            assert_eq!(got_sub, [0xDEAD_BEEF, 0xCAFE_BABE, 0x1234_5678, 0x9ABC_DEF0], "BC6H 2x2 sub-block mip mismatch");
+
+            let base1 = rb_bc1.cpu_ptr().unwrap() as *const u8;
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let mut got = [0u32; 2];
+                    std::ptr::copy_nonoverlapping(base1.add(y * 256 + x * 8), got.as_mut_ptr() as *mut u8, 8);
+                    assert_eq!(
+                        got,
+                        [0x5500_0000u32 + (y * 4 + x) as u32, 0xAA00_0000u32 ^ (y * 4 + x) as u32],
+                        "BC1 block ({x},{y}) mismatch"
+                    );
+                }
+            }
+
+            let base_r = rb_rgba.cpu_ptr().unwrap() as *const u8;
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    let mut px = [0u8; 4];
+                    std::ptr::copy_nonoverlapping(base_r.add(y * 256 + x * 4), px.as_mut_ptr(), 4);
+                    assert_eq!(px, [x as u8 * 17, y as u8 * 29, (x ^ y) as u8 * 13, 0xA5], "RGBA8 CopyResource ({x},{y}) mismatch");
+                }
+            }
+        }
     }
 }

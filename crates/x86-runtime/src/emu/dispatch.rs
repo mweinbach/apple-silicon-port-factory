@@ -133,9 +133,71 @@ pub(crate) unsafe fn call_lean_in(
     (r_gpr, r_xmm)
 }
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static UNREGISTERED_HOST_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static BRIDGE_COUNTERS_ENABLED: AtomicBool = AtomicBool::new(false);
+static BRIDGE_HOST_XFER_TOTAL: AtomicU64 = AtomicU64::new(0);
+static BRIDGE_PLAIN_XFER_TOTAL: AtomicU64 = AtomicU64::new(0);
+static BRIDGE_STUB_PLAIN_TOTAL: AtomicU64 = AtomicU64::new(0);
+static BRIDGE_HOST_TO_GUEST_TOTAL: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic guest↔host bridge transfer counts captured when frame breakdown diagnostics are on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BridgeCallCounters {
+    /// Total guest→host transitions from translated code (slow bridge + `xfer_plain` + cached fast stubs).
+    pub host_xfer_total: u64,
+    /// Transitions served on the plain leaf fast path (`xfer_plain` + cached ARM64 `stubs.rs` fast path).
+    pub plain_xfer_total: u64,
+    /// Full slow Win64 bridge calls (`jit_host_xfer` entries not handled by `xfer_plain`).
+    pub slow_xfer_total: u64,
+    /// Host-to-guest `call_va8` entries.
+    pub host_to_guest_total: u64,
+}
+
+/// Enable lightweight atomic bridge call counting for per-frame breakdown diagnostics.
+pub fn enable_bridge_counters() {
+    BRIDGE_COUNTERS_ENABLED.store(true, Ordering::Release);
+}
+
+/// Record cached plain-host / inline fast-thunk calls drained from `Cpu::jx.plain_call_hits`.
+#[inline]
+pub(super) fn record_stub_plain_hits(n: u64) {
+    if n != 0 && BRIDGE_COUNTERS_ENABLED.load(Ordering::Relaxed) {
+        BRIDGE_STUB_PLAIN_TOTAL.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// Drain per-CPU cached plain-host / inline fast-thunk stub hits into the process-wide bridge
+/// counter (and, under `#[cfg(test)]`, the thread-local test counters).
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[inline]
+fn drain_stub_plain_hits(cpu: &mut Cpu) {
+    let pl = core::mem::take(&mut cpu.jx.plain_call_hits);
+    if pl != 0 {
+        record_stub_plain_hits(pl);
+        #[cfg(test)]
+        {
+            jit::note_test_stub_plain_hits(pl);
+            TEST_XFER_PLAIN.with(|c| c.set(c.get() + pl));
+        }
+    }
+}
+
+/// Snapshot monotonic guest↔host bridge call counters.
+pub fn bridge_call_counters() -> BridgeCallCounters {
+    let xfer_entries = BRIDGE_HOST_XFER_TOTAL.load(Ordering::Relaxed);
+    let xfer_plain = BRIDGE_PLAIN_XFER_TOTAL.load(Ordering::Relaxed);
+    let stub_plain = BRIDGE_STUB_PLAIN_TOTAL.load(Ordering::Relaxed);
+    let slow_xfer_total = xfer_entries.saturating_sub(xfer_plain);
+    let plain_xfer_total = xfer_plain.saturating_add(stub_plain);
+    BridgeCallCounters {
+        host_xfer_total: slow_xfer_total.saturating_add(plain_xfer_total),
+        plain_xfer_total,
+        slow_xfer_total,
+        host_to_guest_total: BRIDGE_HOST_TO_GUEST_TOTAL.load(Ordering::Relaxed),
+    }
+}
 
 std::thread_local! {
     static STRICT_HOST_THUNK_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
@@ -250,6 +312,9 @@ pub unsafe fn call_va8(
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
+        if BRIDGE_COUNTERS_ENABLED.load(Ordering::Relaxed) {
+            BRIDGE_HOST_TO_GUEST_TOTAL.fetch_add(1, Ordering::Relaxed);
+        }
         // One per-thread context lookup for the whole call (each `ctx()` is a TSD
         // load + null checks that LLVM cannot merge across the stores in between).
         let c = crate::callctx::ctx();
@@ -1551,6 +1616,10 @@ pub unsafe extern "C" fn port_static_aot_host_xfer(cpu: *mut Cpu, target: u64, k
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 pub(super) unsafe extern "C" fn jit_host_xfer(cpu: *mut Cpu, target: u64, kind: u64) -> u64 {
     let cpu = &mut *cpu;
+    drain_stub_plain_hits(cpu);
+    if BRIDGE_COUNTERS_ENABLED.load(Ordering::Relaxed) {
+        BRIDGE_HOST_XFER_TOTAL.fetch_add(1, Ordering::Relaxed);
+    }
     let dynamic = kind & 2 != 0;
     let is_tail = (kind & 1) != 0;
     let blocks = cpu.jx.ctx_blocks as *mut BlockCache;
@@ -1842,6 +1911,9 @@ unsafe fn xfer_plain(
         } else {
             jit::JitCache::cache_plain_host(cpu.jx.table, target, spec.host_fn, spec.needs_xmm);
         }
+    }
+    if BRIDGE_COUNTERS_ENABLED.load(Ordering::Relaxed) {
+        BRIDGE_PLAIN_XFER_TOTAL.fetch_add(1, Ordering::Relaxed);
     }
     if jit_stats::enabled() {
         jit_stats::xfer_plain();

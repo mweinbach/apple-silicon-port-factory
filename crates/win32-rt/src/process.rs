@@ -724,6 +724,13 @@ pub fn call_exit_hooks() {
     }
 }
 
+/// Returns `true` once a terminal process-exit path (`run_exit_hooks()`, `exit_process()`,
+/// or `record_exit_code()`) is underway, and `false` during provisional `crash::report()`
+/// hook flushes where an unhandled-exception filter may still resume guest execution.
+pub fn is_terminal_exit() -> bool {
+    EXIT_HOOKS_RAN.load(std::sync::atomic::Ordering::Acquire) || exit_code().is_some()
+}
+
 pub fn config() -> &'static ProcessConfig {
     CONFIG.get().expect("process config not initialized")
 }
@@ -1206,7 +1213,16 @@ mod tests {
     fn exit_hooks_run_once() {
         register_exit_hook(hook);
         register_exit_hook(hook); // deduplicated
+        // Provisional `call_exit_hooks` does not mark a terminal exit.
+        let was_terminal = is_terminal_exit();
+        if !was_terminal {
+            call_exit_hooks();
+            assert!(!is_terminal_exit());
+            assert_eq!(HOOK_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+            HOOK_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
         run_exit_hooks();
+        assert!(is_terminal_exit());
         run_exit_hooks();
         assert_eq!(HOOK_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
     }

@@ -389,8 +389,16 @@ unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
             if n == 120 || n % 600 == 0 {
                 d3d12_metal::metal::pipeline::flush_pso_cache();
             }
+            if d3d12_metal::metal::passtiming::enabled() {
+                d3d12_metal::metal::passtiming::frame_mark();
+            }
             drop(st);
-            crate::present::on_present(crate::present::PresentApi::D3d11, s.hwnd, present_ns);
+            crate::present::on_present_with_sync(
+                crate::present::PresentApi::D3d11,
+                s.hwnd,
+                present_ns,
+                sync,
+            );
             S_OK
         }
         Err(e) => {

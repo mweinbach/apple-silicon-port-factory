@@ -413,6 +413,26 @@ thread_local! {
 }
 
 static THREADS: Mutex<Vec<Arc<ThreadObj>>> = Mutex::new(Vec::new());
+static INITIAL_TID: AtomicU32 = AtomicU32::new(0);
+
+/// Windows TID of the process's initial guest thread (`0` if not yet spawned).
+pub fn initial_tid() -> u32 {
+    INITIAL_TID.load(Ordering::Acquire)
+}
+
+/// Query Mach `THREAD_BASIC_INFO` CPU time `(kernel_100ns, user_100ns)` for an arbitrary live
+/// Darwin Mach thread port (e.g. host runtime threads like `d3d12-metal-cs`).
+pub fn mach_thread_cpu_100ns(port: u32) -> Option<(u64, u64)> {
+    #[cfg(target_vendor = "apple")]
+    {
+        sched::thread_cpu_times_100ns(port)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = port;
+        None
+    }
+}
 
 /// Take the current thread's `ThreadObj` context (for cooperative fiber handoff).
 pub(crate) fn take_current_thread_context() -> Option<Arc<ThreadObj>> {
@@ -658,6 +678,9 @@ pub fn terminate_thread(obj: &Arc<ThreadObj>, code: u32) -> bool {
         }
         handles::notify_object_key(&**obj as *const ThreadObj as usize, usize::MAX);
         obj.teb.store(0, Ordering::Relaxed);
+        // Push retired CPU sample BEFORE removing `obj` from `THREADS` so a concurrent
+        // `all_threads()` followed by `take_retired_thread_samples()` can never miss the thread.
+        record_retired_thread_sample(obj, true);
         defer_lock(&THREADS).retain(|o| !Arc::ptr_eq(o, obj));
         CURRENT.with(|c| *c.borrow_mut() = None);
         unsafe {
@@ -776,6 +799,7 @@ pub fn terminate_thread(obj: &Arc<ThreadObj>, code: u32) -> bool {
         }
     }
     handles::notify_object_key(&**obj as *const ThreadObj as usize, usize::MAX);
+    record_retired_thread_sample(obj, false);
     defer_lock(&THREADS).retain(|o| !Arc::ptr_eq(o, obj));
     if !was_starting && obj.terminate_state.load(Ordering::Acquire) == TERM_ACKED {
         let p = obj.pthread.swap(0, Ordering::AcqRel);
@@ -860,6 +884,65 @@ pub fn all_threads() -> Vec<Arc<ThreadObj>> {
     defer_lock(&THREADS).clone()
 }
 
+/// Terminal CPU sample recorded for a Windows thread right before it leaves `THREADS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetiredThreadCpuSample {
+    pub tid: u32,
+    pub name: String,
+    pub start_address: usize,
+    pub kernel_100ns: u64,
+    pub user_100ns: u64,
+}
+
+static RETIRED_SAMPLES_ENABLED: AtomicBool = AtomicBool::new(false);
+static RETIRED_SAMPLES: Mutex<Vec<RetiredThreadCpuSample>> = Mutex::new(Vec::new());
+
+/// Opt in to preserving terminal CPU samples for exiting Windows threads (used by
+/// per-frame profilers so threads that exit between Presents are not dropped).
+pub fn enable_retired_thread_samples() {
+    RETIRED_SAMPLES_ENABLED.store(true, Ordering::Release);
+}
+
+/// Drain terminal CPU samples for Windows threads that exited since the last call.
+pub fn take_retired_thread_samples() -> Vec<RetiredThreadCpuSample> {
+    if !RETIRED_SAMPLES_ENABLED.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    std::mem::take(&mut *defer_lock(&RETIRED_SAMPLES))
+}
+
+fn record_retired_thread_sample(obj: &ThreadObj, is_current: bool) {
+    if !RETIRED_SAMPLES_ENABLED.load(Ordering::Acquire) {
+        return;
+    }
+    let tid = obj.tid.load(Ordering::Relaxed) as u32;
+    if tid == 0 {
+        return;
+    }
+    let (_, _, mut k, mut u) = obj.times_100ns();
+    #[cfg(target_vendor = "apple")]
+    if is_current {
+        if let Some((ck, cu)) = sched::thread_cpu_times_100ns(sched::current_port()) {
+            k = k.max(ck);
+            u = u.max(cu);
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = is_current;
+    let name = obj.name.lock().map(|g| g.clone()).unwrap_or_default();
+    let start_address = obj.start_address.load(Ordering::Relaxed);
+    let mut retired = defer_lock(&RETIRED_SAMPLES);
+    if retired.len() < 16_384 {
+        retired.push(RetiredThreadCpuSample {
+            tid,
+            name,
+            start_address,
+            kernel_100ns: k,
+            user_100ns: u,
+        });
+    }
+}
+
 /// All live TEBs (the loader extends static TLS of every thread when a DLL
 /// with a TLS directory is loaded at runtime).
 pub fn all_tebs() -> Vec<*mut u8> {
@@ -933,7 +1016,11 @@ pub fn spawn_with_start_address(
         let lo = mem as usize + guard;
         let hi = lo + size;
         let obj = ThreadObj::new(suspended);
-        obj.tid.store(teb::alloc_tid() as usize, Ordering::Relaxed);
+        let tid = teb::alloc_tid();
+        obj.tid.store(tid as usize, Ordering::Relaxed);
+        if is_initial {
+            INITIAL_TID.store(tid, Ordering::Release);
+        }
         obj.start_address.store(start_address, Ordering::Release);
         *defer_lock(&obj.stack_alloc) = Some((mem as usize, total));
         defer_lock(&THREADS).push(obj.clone());
@@ -1060,6 +1147,9 @@ pub fn finish_current_thread(code: u32) {
         }
         handles::notify_object_key(&**obj as *const ThreadObj as usize, usize::MAX);
         obj.teb.store(0, Ordering::Relaxed);
+        // Push retired CPU sample BEFORE removing `obj` from `THREADS` so a concurrent
+        // `all_threads()` followed by `take_retired_thread_samples()` can never miss the thread.
+        record_retired_thread_sample(obj, true);
         defer_lock(&THREADS).retain(|o| !Arc::ptr_eq(o, obj));
     }
     CURRENT.with(|c| *c.borrow_mut() = None);
@@ -1989,6 +2079,60 @@ pub mod sched {
                 assert_eq!(sobj.qos_override.load(Ordering::Acquire), 0);
                 assert_eq!(CloseHandle(sh), TRUE);
             }
+        }
+
+        #[test]
+        fn retired_thread_samples_capture_exiting_worker_cpu() {
+            use crate::kernel32::threads::{CloseHandle, WaitForSingleObject};
+            use crate::types::{TRUE, WAIT_OBJECT_0};
+
+            super::super::enable_retired_thread_samples();
+            let _ = super::super::take_retired_thread_samples();
+
+            let obj = super::super::spawn(
+                Box::new(|| {
+                    let mut acc = 0u64;
+                    for i in 0..200_000u64 {
+                        acc = acc.wrapping_add(std::hint::black_box(i));
+                    }
+                    std::hint::black_box(acc);
+                    0
+                }),
+                64 * 1024,
+                false,
+                false,
+            )
+            .expect("spawn short-lived worker");
+            *obj.name.lock().unwrap() = "ShortLivedWorker".to_string();
+            obj.start_address.store(0x1400_9999, Ordering::Relaxed);
+            let h = crate::handles::insert(obj.clone());
+            assert_eq!(unsafe { WaitForSingleObject(h, 5_000) }, WAIT_OBJECT_0);
+            let tid = obj.tid.load(Ordering::Acquire) as u32;
+            assert_ne!(tid, 0);
+            assert_eq!(unsafe { CloseHandle(h) }, TRUE);
+
+            // Thread may still be finishing `THREADS.retain` right after signaling its handle;
+            // spin briefly until its retired sample arrives.
+            let mut found = None;
+            for _ in 0..100 {
+                for s in super::super::take_retired_thread_samples() {
+                    if s.tid == tid {
+                        found = Some(s);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let sample = found.expect("exiting thread must emit a retired CPU sample");
+            assert_eq!(sample.name, "ShortLivedWorker");
+            assert_eq!(sample.start_address, 0x1400_9999);
+            assert!(
+                sample.user_100ns + sample.kernel_100ns > 0,
+                "expected non-zero terminal CPU sample, got {sample:?}"
+            );
         }
     }
 }

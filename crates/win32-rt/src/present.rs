@@ -6,7 +6,7 @@
 //! `live-probe`, scripted input (`PORT_INPUT_SCRIPT`), and registered
 //! [`PresentHook`] callbacks work identically across graphics APIs.
 
-use std::sync::atomic::{AtomicU32, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::RwLock;
 
 /// Graphics API that performed a swapchain presentation.
@@ -46,6 +46,21 @@ static PRESENT_HOOKS: RwLock<Vec<PresentHook>> = RwLock::new(Vec::new());
 static PRESENT_COUNT: AtomicU32 = AtomicU32::new(0);
 static LAST_PRESENT_API: AtomicU8 = AtomicU8::new(0);
 static LAST_PRESENT_HWND: AtomicUsize = AtomicUsize::new(0);
+static LAST_PRESENT_TS_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENT_DUR_NS: AtomicU64 = AtomicU64::new(0);
+static LAST_PRESENT_SYNC: AtomicU32 = AtomicU32::new(0);
+static LAST_PRESENT_TID: AtomicU32 = AtomicU32::new(0);
+
+/// Timing and thread metadata captured on the most recent `Present`:
+/// `(timestamp_ns, present_duration_ns, sync_interval, caller_tid)`.
+pub fn last_present_meta() -> (u64, u64, u32, u32) {
+    (
+        LAST_PRESENT_TS_NS.load(Ordering::Acquire),
+        LAST_PRESENT_DUR_NS.load(Ordering::Acquire),
+        LAST_PRESENT_SYNC.load(Ordering::Acquire),
+        LAST_PRESENT_TID.load(Ordering::Acquire),
+    )
+}
 
 /// Register a per-Present hook (e.g. `live_ctl`, automated test drivers, or telemetry).
 pub fn register_present_hook(hook: PresentHook) {
@@ -75,6 +90,17 @@ pub fn last_present_hwnd() -> usize {
 ///
 /// Returns the 1-based process-wide frame number assigned to this present.
 pub fn on_present(api: PresentApi, hwnd: usize, present_ns: u64) -> u32 {
+    on_present_with_sync(api, hwnd, present_ns, 0)
+}
+
+/// Like [`on_present`], also recording the swapchain `sync_interval` and caller TID for
+/// per-frame pacing/breakdown diagnostics.
+pub fn on_present_with_sync(api: PresentApi, hwnd: usize, present_ns: u64, sync_interval: u32) -> u32 {
+    let now_ns = crate::hitch::now_ns();
+    LAST_PRESENT_TS_NS.store(now_ns, Ordering::Release);
+    LAST_PRESENT_DUR_NS.store(present_ns, Ordering::Release);
+    LAST_PRESENT_SYNC.store(sync_interval, Ordering::Release);
+    LAST_PRESENT_TID.store(crate::teb::current_tid() as u32, Ordering::Release);
     let frame = PRESENT_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
     LAST_PRESENT_API.store(api as u8, Ordering::Release);
     LAST_PRESENT_HWND.store(hwnd, Ordering::Release);
@@ -304,6 +330,31 @@ mod tests {
         assert!(entries.contains(&(0x1111, f1)));
         assert!(entries.contains(&(0x2222, f2)));
         assert!(entries.contains(&(0x3333, f3)));
+    }
+
+    #[test]
+    fn on_present_with_sync_records_d3d11_sync_interval_and_duration() {
+        let base = present_count();
+        let f1 = on_present_with_sync(PresentApi::D3d11, 0x4444, 16_500_000, 1);
+        assert_eq!(f1, base + 1);
+        assert_eq!(last_present_api(), PresentApi::D3d11);
+        assert_eq!(last_present_hwnd(), 0x4444);
+        let (ts1, dur1, sync1, _tid1) = last_present_meta();
+        assert!(ts1 > 0);
+        assert_eq!(dur1, 16_500_000);
+        assert_eq!(sync1, 1);
+
+        let f2 = on_present_with_sync(PresentApi::D3d11, 0x4444, 250_000, 0);
+        assert_eq!(f2, base + 2);
+        let (_ts2, dur2, sync2, _tid2) = last_present_meta();
+        assert_eq!(dur2, 250_000);
+        assert_eq!(sync2, 0);
+
+        let f3 = on_present_with_sync(PresentApi::D3d11, 0x4444, 33_000_000, 2);
+        assert_eq!(f3, base + 3);
+        let (_ts3, dur3, sync3, _tid3) = last_present_meta();
+        assert_eq!(dur3, 33_000_000);
+        assert_eq!(sync3, 2);
     }
 
     #[test]

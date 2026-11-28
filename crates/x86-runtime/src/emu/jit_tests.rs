@@ -10891,3 +10891,97 @@ fn tail_plain_ras_single_insn_rot_not_ldst_reg_and_vec_xa_cache() {
     assert_eq!(jit_notso, interp, "Live JIT (non-TSO) != interpreter");
     assert_eq!(aot_notso, interp, "AOT (non-TSO) != interpreter");
 }
+
+#[test]
+fn bridge_call_counters_include_cached_plain_host_stubs() {
+    if !jit::plaincall_enabled() {
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(|| {
+            use iced_x86::code_asm::*;
+
+            unsafe extern "win64" fn add_leaf(a: u64, b: u64) -> u64 {
+                a.wrapping_add(b)
+            }
+
+            let target_va: u64 = 0x7000_0920_0000;
+            let add_ptr = add_leaf as *const () as usize;
+            crate::exe::register_native_va(target_va, add_ptr);
+            crate::emu::routes::test_set_extra_plain_flags(add_ptr, crate::emu::DF_PLAIN);
+            super::enable_bridge_counters();
+
+            // Indirect `call rax` in a loop of 6 iterations so iteration 1 misses the table,
+            // runs `xfer_plain` -> `cache_plain_host`, and iterations 2..6 (and all 6
+            // iterations of run 2) execute purely on the ARM64 tagged fast stub in `stubs.rs`
+            // without entering `jit_host_xfer`.
+            let c = arena_alloc(4096, 64);
+            let code = (|| -> Result<Vec<u8>, IcedError> {
+                let mut a = CodeAssembler::new(64)?;
+                let mut lp = a.create_label();
+                a.push(rbx)?;
+                a.push(r12)?;
+                a.sub(rsp, 0x28)?;
+                a.mov(rbx, 0u64)?;
+                a.mov(r12, 6u64)?;
+                a.set_label(&mut lp)?;
+                a.mov(rcx, rbx)?;
+                a.mov(rdx, 7u64)?;
+                a.mov(rax, target_va)?;
+                a.call(rax)?;
+                a.mov(rbx, rax)?;
+                a.sub(r12, 1)?;
+                a.jne(lp)?;
+                a.mov(rax, rbx)?;
+                a.add(rsp, 0x28)?;
+                a.pop(r12)?;
+                a.pop(rbx)?;
+                a.ret()?;
+                a.assemble(c as u64)
+            })()
+            .expect("assemble");
+
+            let d = arena_alloc(4096, 64);
+            let init = vec![0u8; 4096];
+            unsafe {
+                core::ptr::copy_nonoverlapping(code.as_ptr(), c, code.len());
+
+                // Run 1: primes `cache_plain_host` on iteration 1, stub-hits iterations 2..6.
+                let b1_0 = super::bridge_call_counters();
+                let s1_0 = jit::test_stub_plain_hits();
+                let (r1, _) = run_mode(c, d, &init, 1);
+                let b1_1 = super::bridge_call_counters();
+                let s1 = jit::test_stub_plain_hits() - s1_0;
+                assert_eq!(r1, 42);
+                assert_eq!(s1, 5, "run 1 iterations 2..6 must hit ARM64 lookup_call plain stub");
+                assert!(
+                    b1_1.plain_xfer_total - b1_0.plain_xfer_total >= 6,
+                    "run 1 bridge_call_counters must include 1 xfer_plain + 5 cached stub hits"
+                );
+
+                // Run 2: all 6 calls bypass `jit_host_xfer` via `stubs.rs` cached plain path.
+                let b2_0 = super::bridge_call_counters();
+                let s2_0 = jit::test_stub_plain_hits();
+                let (r2, _) = run_mode(c, d, &init, 1);
+                let b2_1 = super::bridge_call_counters();
+                let s2 = jit::test_stub_plain_hits() - s2_0;
+                assert_eq!(r2, 42);
+                assert_eq!(s2, 6, "all 6 run 2 calls must execute on cached plain stub");
+                assert!(
+                    b2_1.plain_xfer_total - b2_0.plain_xfer_total >= 6,
+                    "cached plain-host stub calls must be counted in bridge_call_counters().plain_xfer_total (delta={})",
+                    b2_1.plain_xfer_total - b2_0.plain_xfer_total,
+                );
+                assert_eq!(
+                    b2_1.slow_xfer_total.saturating_add(b2_1.plain_xfer_total),
+                    b2_1.host_xfer_total,
+                );
+            }
+            crate::emu::routes::test_set_extra_plain_flags(add_ptr, 0);
+            crate::exe::unregister_native_va(target_va);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

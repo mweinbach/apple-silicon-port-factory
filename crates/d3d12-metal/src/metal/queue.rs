@@ -130,6 +130,10 @@ pub struct Queue {
     /// batch when ordering, fence, and signal semantics allow.
     has_pending_cbs: AtomicBool,
     pending_cbs: Mutex<Vec<(Retained<MtlCommandBuffer>, usize)>>,
+    /// True while a thread holding `self.submit` is transferring buffered CBs into a
+    /// synchronous `MTL4CommandQueue::commit:count:` call (closes the race window between
+    /// draining `pending_cbs` and `commit:count:` returning).
+    sync_committing: AtomicBool,
     /// Optional dedicated in-order commit worker for non-swapchain Direct queues so
     /// slow MetalFX `preCommit` calls never stall `d3d12-metal-cs`.
     commit_worker: Option<Arc<CommitWorker>>,
@@ -336,11 +340,11 @@ impl CommitWorker {
         }
         self.ensure_started();
         let n = cbs.len();
-        self.in_flight_ops.fetch_add(1, Ordering::AcqRel);
-        self.in_flight_cbs.fetch_add(n, Ordering::AcqRel);
-        GLOBAL_INFLIGHT_COMMIT_CBS.fetch_add(n, Ordering::AcqRel);
         let mut g = self.inner.lock().unwrap();
         g.queue.push_back(CommitOp::Commit(cbs));
+        self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
+        self.in_flight_cbs.fetch_add(n, Ordering::SeqCst);
+        GLOBAL_INFLIGHT_COMMIT_CBS.fetch_add(n, Ordering::SeqCst);
         self.work_cv.notify_one();
     }
 
@@ -363,29 +367,29 @@ impl CommitWorker {
         }
         self.ensure_started();
         let n = cbs.len();
-        self.in_flight_ops.fetch_add(1, Ordering::AcqRel);
-        if n > 0 {
-            self.in_flight_cbs.fetch_add(n, Ordering::AcqRel);
-            GLOBAL_INFLIGHT_COMMIT_CBS.fetch_add(n, Ordering::AcqRel);
-        }
         let mut g = self.inner.lock().unwrap();
         g.queue.push_back(CommitOp::CommitAndSignals { cbs, signals });
+        self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
+        if n > 0 {
+            self.in_flight_cbs.fetch_add(n, Ordering::SeqCst);
+            GLOBAL_INFLIGHT_COMMIT_CBS.fetch_add(n, Ordering::SeqCst);
+        }
         self.work_cv.notify_one();
     }
 
     fn enqueue_signal(self: &Arc<Self>, ev: Retained<MtlEvent>, val: u64) {
         self.ensure_started();
-        self.in_flight_ops.fetch_add(1, Ordering::AcqRel);
         let mut g = self.inner.lock().unwrap();
         g.queue.push_back(CommitOp::Signal(ev, val));
+        self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
         self.work_cv.notify_one();
     }
 
     fn enqueue_wait(self: &Arc<Self>, ev: Retained<MtlEvent>, val: u64) {
         self.ensure_started();
-        self.in_flight_ops.fetch_add(1, Ordering::AcqRel);
         let mut g = self.inner.lock().unwrap();
         g.queue.push_back(CommitOp::Wait(ev, val));
+        self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
         self.work_cv.notify_one();
     }
 
@@ -559,22 +563,28 @@ unsafe impl<T: Send> Sync for DropOnly<T> {}
 
 /// Park `obj` until all currently live queues have finished work submitted so far.
 pub fn defer_release_all<T: Send + 'static>(obj: T) {
-    let qs = active_queues().lock().unwrap().clone();
-    if qs.is_empty() {
+    let aq = active_queues().lock().unwrap();
+    if aq.is_empty() {
+        drop(aq);
+        drop(obj);
         return;
     }
-    if qs.len() == 1 {
-        // SAFETY: `qs[0]` was in `active_queues` and caller keeps live queues valid across deferral.
-        let q = unsafe { &*(qs[0] as *const Queue) };
-        q.defer_release(Box::new(obj));
+    if aq.len() == 1 {
+        // SAFETY: holding `active_queues` prevents any listed `Queue` from completing `Drop`.
+        let q = unsafe { &*(aq[0] as *const Queue) };
+        let immediate = q.defer_release_or_return(Box::new(obj));
+        drop(aq);
+        drop(immediate);
         return;
     }
     let arc = std::sync::Arc::new(DropOnly(obj));
-    for p in qs {
-        // SAFETY: `p` is in `active_queues` until `Queue::drop`.
+    for &p in aq.iter() {
+        // SAFETY: holding `active_queues` prevents any listed `Queue` from completing `Drop`.
         let q = unsafe { &*(p as *const Queue) };
-        q.defer_release(Box::new(arc.clone()));
+        let _ = q.defer_release_or_return(Box::new(arc.clone()));
     }
+    drop(aq);
+    drop(arc);
 }
 
 /// Reap completed deferred releases across every live queue (including idle Copy/Compute
@@ -741,31 +751,38 @@ fn should_install_feedback(hook: usize, is_swapchain_internal: bool) -> bool {
 
 #[inline]
 fn commit_cbs(q: &MtlQueue, cbs: &[&MtlCommandBuffer], kind: ListType, is_swapchain_internal: bool) {
-    const STACK_CAP: usize = 32;
-    let hook = FEEDBACK_HOOK.load(Ordering::Relaxed);
-    let attach_fb = should_install_feedback(hook, is_swapchain_internal);
-    if cbs.len() <= STACK_CAP {
-        let mut stack: [std::mem::MaybeUninit<NonNull<MtlCommandBuffer>>; STACK_CAP] =
-            [const { std::mem::MaybeUninit::uninit() }; STACK_CAP];
-        for (dst, &cb) in stack.iter_mut().zip(cbs.iter()) {
-            dst.write(NonNull::from(cb));
-        }
-        // SAFETY: the first `cbs.len()` slots were just initialized above.
-        let slice = unsafe {
-            std::slice::from_raw_parts_mut(stack.as_mut_ptr() as *mut NonNull<MtlCommandBuffer>, cbs.len())
-        };
-        if attach_fb {
-            commit_with_feedback(q, slice, kind, hook);
+    let run = || {
+        const STACK_CAP: usize = 32;
+        let hook = FEEDBACK_HOOK.load(Ordering::Relaxed);
+        let attach_fb = should_install_feedback(hook, is_swapchain_internal);
+        if cbs.len() <= STACK_CAP {
+            let mut stack: [std::mem::MaybeUninit<NonNull<MtlCommandBuffer>>; STACK_CAP] =
+                [const { std::mem::MaybeUninit::uninit() }; STACK_CAP];
+            for (dst, &cb) in stack.iter_mut().zip(cbs.iter()) {
+                dst.write(NonNull::from(cb));
+            }
+            // SAFETY: the first `cbs.len()` slots were just initialized above.
+            let slice = unsafe {
+                std::slice::from_raw_parts_mut(stack.as_mut_ptr() as *mut NonNull<MtlCommandBuffer>, cbs.len())
+            };
+            if attach_fb {
+                commit_with_feedback(q, slice, kind, hook);
+            } else {
+                unsafe { q.commit_count(NonNull::new(slice.as_mut_ptr()).unwrap(), slice.len()) };
+            }
         } else {
-            unsafe { q.commit_count(NonNull::new(slice.as_mut_ptr()).unwrap(), slice.len()) };
+            let mut ptrs: Vec<NonNull<MtlCommandBuffer>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
+            if attach_fb {
+                commit_with_feedback(q, &mut ptrs, kind, hook);
+            } else {
+                unsafe { q.commit_count(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len()) };
+            }
         }
+    };
+    if let Some(d) = super::device() {
+        d.with_committed_residency(run);
     } else {
-        let mut ptrs: Vec<NonNull<MtlCommandBuffer>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
-        if attach_fb {
-            commit_with_feedback(q, &mut ptrs, kind, hook);
-        } else {
-            unsafe { q.commit_count(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len()) };
-        }
+        run();
     }
 }
 
@@ -778,9 +795,6 @@ fn commit_retained_cbs(
 ) {
     if cbs.is_empty() {
         return;
-    }
-    if let Some(d) = super::device() {
-        d.commit_residency();
     }
     const STACK_CAP: usize = 32;
     let n = cbs.len();
@@ -799,6 +813,80 @@ fn commit_retained_cbs(
     } else {
         let refs: Vec<&MtlCommandBuffer> = cbs.iter().map(|(cb, _)| &**cb).collect();
         commit_cbs(q, &refs, kind, is_swapchain_internal);
+    }
+}
+
+/// RAII guard keeping `GLOBAL_INFLIGHT_COMMIT_CBS` and `q.sync_committing` non-zero
+/// across a synchronous `MTL4CommandQueue::commit:count:` call so concurrent
+/// `CommandList::begin` / `CommandAllocator::reset` calls on other threads observe
+/// the in-flight commit and serialize on `q.submit`.
+struct SyncCommitGuard<'a> {
+    q: &'a Queue,
+    n: usize,
+}
+
+impl<'a> SyncCommitGuard<'a> {
+    /// Caller must hold `q.submit`.
+    #[inline]
+    fn enter(q: &'a Queue, n: usize) -> Self {
+        debug_assert!(n > 0);
+        GLOBAL_INFLIGHT_COMMIT_CBS.fetch_add(n, Ordering::SeqCst);
+        q.sync_committing.store(true, Ordering::SeqCst);
+        Self { q, n }
+    }
+}
+
+impl Drop for SyncCommitGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.q.sync_committing.store(false, Ordering::Release);
+        GLOBAL_INFLIGHT_COMMIT_CBS.fetch_sub(self.n, Ordering::AcqRel);
+    }
+}
+
+/// Buffered command buffers drained from `Queue::pending_cbs` whose
+/// `GLOBAL_PENDING_CBS` / `q.has_pending_cbs` accounting is held open until
+/// either [`SyncCommitGuard`] or [`CommitWorker`] takes over in-flight tracking,
+/// preventing any zero-window race with concurrent `CommandList::begin` or
+/// `CommandAllocator::reset`.
+struct TakenPendingCbs<'a> {
+    q: &'a Queue,
+    cbs: Vec<(Retained<MtlCommandBuffer>, usize)>,
+    pending_count: usize,
+}
+
+impl<'a> TakenPendingCbs<'a> {
+    #[inline]
+    fn empty(q: &'a Queue) -> Self {
+        Self { q, cbs: Vec::new(), pending_count: 0 }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.cbs.is_empty()
+    }
+
+    #[inline]
+    fn release_pending_accounting(&mut self) {
+        if self.pending_count > 0 {
+            let n = self.pending_count;
+            self.pending_count = 0;
+            self.q.has_pending_cbs.store(false, Ordering::Release);
+            GLOBAL_PENDING_CBS.fetch_sub(n, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn into_vec(mut self) -> Vec<(Retained<MtlCommandBuffer>, usize)> {
+        self.release_pending_accounting();
+        std::mem::take(&mut self.cbs)
+    }
+}
+
+impl Drop for TakenPendingCbs<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.release_pending_accounting();
     }
 }
 
@@ -832,7 +920,7 @@ impl Queue {
         let desc = MTL4CommandQueueDescriptor::new();
         desc.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
         let q = d.dev.newMTL4CommandQueueWithDescriptor_error(&desc).ok()?;
-        q.addResidencySet(&d.residency);
+        d.attach_residency(&q);
         let lower = label.to_ascii_lowercase();
         let is_swapchain_internal = lower.contains("swapchain") || lower.contains("present");
         let allow_direct_coalesce = kind == ListType::Direct && !is_swapchain_internal;
@@ -861,6 +949,7 @@ impl Queue {
             deferred_signals: Mutex::new(Vec::new()),
             has_pending_cbs: AtomicBool::new(false),
             pending_cbs: Mutex::new(Vec::new()),
+            sync_committing: AtomicBool::new(false),
             commit_worker,
         })
     }
@@ -916,14 +1005,19 @@ impl Queue {
     }
 
     #[inline]
-    fn dispatch_commit_locked(&self, cbs: Vec<(Retained<MtlCommandBuffer>, usize)>) {
-        if cbs.is_empty() {
+    fn dispatch_commit_locked(&self, mut taken: TakenPendingCbs<'_>) {
+        if taken.is_empty() {
             return;
         }
-        record_test_commit(cbs.len());
+        let n = taken.cbs.len();
+        record_test_commit(n);
         if let Some(cw) = &self.commit_worker {
+            let cbs = std::mem::take(&mut taken.cbs);
             cw.enqueue_commit(cbs);
+            taken.release_pending_accounting();
         } else {
+            let _sync_guard = SyncCommitGuard::enter(self, n);
+            let cbs = taken.into_vec();
             commit_retained_cbs(&self.q, &cbs, self.kind, self.is_swapchain_internal);
         }
     }
@@ -934,16 +1028,21 @@ impl Queue {
     #[inline]
     fn dispatch_commit_and_signals_locked(
         &self,
-        cbs: Vec<(Retained<MtlCommandBuffer>, usize)>,
+        mut taken: TakenPendingCbs<'_>,
         signals: Vec<(Retained<MtlEvent>, u64)>,
     ) {
-        if !cbs.is_empty() {
-            record_test_commit(cbs.len());
+        let n = taken.cbs.len();
+        if n > 0 {
+            record_test_commit(n);
         }
         if let Some(cw) = &self.commit_worker {
+            let cbs = std::mem::take(&mut taken.cbs);
             cw.enqueue_commit_and_signals(cbs, signals);
+            taken.release_pending_accounting();
         } else {
-            if !cbs.is_empty() {
+            if n > 0 {
+                let _sync_guard = SyncCommitGuard::enter(self, n);
+                let cbs = taken.into_vec();
                 commit_retained_cbs(&self.q, &cbs, self.kind, self.is_swapchain_internal);
             }
             for (ev, val) in signals {
@@ -962,35 +1061,38 @@ impl Queue {
     }
 
     /// Take any buffered uncommitted command buffers without dispatching them yet.
-    /// Caller must hold `self.submit`.
+    /// `GLOBAL_PENDING_CBS` and `self.has_pending_cbs` remain armed until the
+    /// returned [`TakenPendingCbs`] hands ownership to [`SyncCommitGuard`] or
+    /// [`CommitWorker`] (or drops). Caller must hold `self.submit`.
     #[inline]
-    fn take_pending_cbs_locked(&self) -> Vec<(Retained<MtlCommandBuffer>, usize)> {
+    fn take_pending_cbs_locked(&self) -> TakenPendingCbs<'_> {
         if !self.has_pending_cbs.load(Ordering::Acquire) {
-            return Vec::new();
+            return TakenPendingCbs::empty(self);
         }
         let cbs = {
             let mut pc = self.pending_cbs.lock().unwrap();
-            self.has_pending_cbs.store(false, Ordering::Release);
             std::mem::take(&mut *pc)
         };
-        if !cbs.is_empty() {
-            GLOBAL_PENDING_CBS.fetch_sub(cbs.len(), Ordering::AcqRel);
+        let pending_count = cbs.len();
+        if pending_count == 0 {
+            self.has_pending_cbs.store(false, Ordering::Release);
         }
-        cbs
+        TakenPendingCbs { q: self, cbs, pending_count }
     }
 
     /// Flush any buffered uncommitted command buffers on `self.q` in a single
     /// `MTL4CommandQueue::commit:count:` call. Caller must hold `self.submit`.
     fn flush_pending_cbs_locked(&self) {
-        let cbs = self.take_pending_cbs_locked();
-        if !cbs.is_empty() {
-            self.dispatch_commit_locked(cbs);
+        let taken = self.take_pending_cbs_locked();
+        if !taken.is_empty() {
+            self.dispatch_commit_locked(taken);
         }
     }
 
     /// Ensure `cb` is no longer buffered in `pending_cbs`, neither `cb` nor `alloc_key`
-    /// is still in flight on an async [`CommitWorker`], and any prior recording-level
-    /// mesh ICB ownership for `cb` is released before `CommandList::begin(&alloc)`.
+    /// is still in flight on a synchronous `commit:count:` or an async [`CommitWorker`],
+    /// and any prior recording-level mesh ICB ownership for `cb` is released before
+    /// `CommandList::begin(&alloc)`.
     pub(crate) fn flush_if_cb_or_alloc_in_flight(cb: &MtlCommandBuffer, alloc_key: usize) {
         if !has_uncommitted_cbs() {
             return;
@@ -1008,11 +1110,16 @@ impl Queue {
                 for &p in aq.iter() {
                     // SAFETY: `active_queues` lock prevents any listed `Queue` from completing `Drop`.
                     let q = unsafe { &*(p as *const Queue) };
-                    if q.has_pending_cbs.load(Ordering::Acquire) {
+                    if q.has_pending_cbs.load(Ordering::Acquire)
+                        || q.sync_committing.load(Ordering::Acquire)
+                    {
                         let _g = q.submit.lock().unwrap();
                         let found = {
                             let pc = q.pending_cbs.lock().unwrap();
-                            pc.iter().any(|(c, _)| Retained::as_ptr(c) as usize == target)
+                            pc.iter().any(|(c, ak)| {
+                                Retained::as_ptr(c) as usize == target
+                                    || (alloc_key != 0 && (*ak == 0 || *ak == alloc_key))
+                            })
                         };
                         if found {
                             q.flush_pending_cbs_locked();
@@ -1045,9 +1152,10 @@ impl Queue {
     }
 
     /// Flush buffered command buffers on whichever live queue holds a CB recorded
-    /// with `alloc_key` (or an unknown `0` alloc_key), wait for any matching async
-    /// [`CommitWorker`] batch to return from `commit:count:`, and release recording-level
-    /// mesh ICB ownership for `alloc_key` before `CommandAllocator::reset()` or `Drop`.
+    /// with `alloc_key` (or an unknown `0` alloc_key), wait for any matching
+    /// synchronous commit or async [`CommitWorker`] batch to return from
+    /// `commit:count:`, and release recording-level mesh ICB ownership for
+    /// `alloc_key` before `CommandAllocator::reset()` or `Drop`.
     pub(crate) fn flush_if_alloc_pending(alloc_key: usize) {
         if !has_uncommitted_cbs() {
             return;
@@ -1064,7 +1172,9 @@ impl Queue {
                 for &p in aq.iter() {
                     // SAFETY: `active_queues` lock prevents any listed `Queue` from completing `Drop`.
                     let q = unsafe { &*(p as *const Queue) };
-                    if q.has_pending_cbs.load(Ordering::Acquire) {
+                    if q.has_pending_cbs.load(Ordering::Acquire)
+                        || q.sync_committing.load(Ordering::Acquire)
+                    {
                         let _g = q.submit.lock().unwrap();
                         let found = {
                             let pc = q.pending_cbs.lock().unwrap();
@@ -1346,39 +1456,38 @@ impl Queue {
                     logs = std::mem::take(&mut *pl);
                 }
             }
-            let pending = self.take_pending_cbs_locked();
+            let mut pending = self.take_pending_cbs_locked();
             let mut sigs = self.take_deferred_fence_signals_locked();
             let (v, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
             if self.commit_worker.is_some() {
-                let mut combined = pending;
                 if !cbs.is_empty() {
-                    combined.reserve(cbs.len());
+                    pending.cbs.reserve(cbs.len());
                     for &cb in cbs {
-                        combined.push((cb.retain(), 0));
+                        pending.cbs.push((cb.retain(), 0));
                     }
                     self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                     SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                 }
                 sigs.push((self.timeline.ev.clone(), v));
-                self.dispatch_commit_and_signals_locked(combined, sigs);
+                self.dispatch_commit_and_signals_locked(pending, sigs);
             } else {
                 if !pending.is_empty() || !cbs.is_empty() {
-                    if let Some(d) = super::device() {
-                        d.commit_residency();
-                    }
-                    if pending.is_empty() {
+                    let total = pending.cbs.len() + cbs.len();
+                    let _sync_guard = SyncCommitGuard::enter(self, total);
+                    let pending_vec = pending.into_vec();
+                    if pending_vec.is_empty() {
                         record_test_commit(cbs.len());
                         commit_cbs(&self.q, cbs, self.kind, self.is_swapchain_internal);
                         self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     } else if cbs.is_empty() {
-                        let refs: Vec<&MtlCommandBuffer> = pending.iter().map(|(c, _)| &**c).collect();
+                        let refs: Vec<&MtlCommandBuffer> = pending_vec.iter().map(|(c, _)| &**c).collect();
                         record_test_commit(refs.len());
                         commit_cbs(&self.q, &refs, self.kind, self.is_swapchain_internal);
                     } else {
                         let mut combined: Vec<&MtlCommandBuffer> =
-                            Vec::with_capacity(pending.len() + cbs.len());
-                        combined.extend(pending.iter().map(|(c, _)| &**c));
+                            Vec::with_capacity(pending_vec.len() + cbs.len());
+                        combined.extend(pending_vec.iter().map(|(c, _)| &**c));
                         combined.extend_from_slice(cbs);
                         record_test_commit(combined.len());
                         commit_cbs(&self.q, &combined, self.kind, self.is_swapchain_internal);
@@ -1877,16 +1986,23 @@ impl Queue {
         self.dispatch_wait_locked(&f.ev, v);
     }
 
-    /// Keep `obj` alive until all work submitted so far has completed.
-    pub fn defer_release(&self, obj: Deferred) {
+    /// Park `obj` until all work submitted so far has completed, or return `Some(obj)`
+    /// if the queue has already reached `last_submitted()` so callers holding outer
+    /// locks (like `active_queues`) can drop `obj` outside those locks.
+    fn defer_release_or_return(&self, obj: Deferred) -> Option<Deferred> {
         let v = self.last_submitted();
-        if self.timeline.completed() >= v {
-            drop(obj);
-            return;
+        if self.timeline.completed_raw() >= v {
+            return Some(obj);
         }
         let mut d = self.deferred.lock().unwrap();
         d.push((v, obj));
         self.has_deferred.store(true, Ordering::Release);
+        None
+    }
+
+    /// Keep `obj` alive until all work submitted so far has completed.
+    pub fn defer_release(&self, obj: Deferred) {
+        drop(self.defer_release_or_return(obj));
     }
 
     /// Move deferred objects whose submissions have completed into `out` (dropping outside locks).
@@ -1894,7 +2010,7 @@ impl Queue {
         if !self.has_deferred.load(Ordering::Acquire) {
             return;
         }
-        let done = self.timeline.completed();
+        let done = self.timeline.completed_raw();
         let mut d = self.deferred.lock().unwrap();
         if d.is_empty() {
             self.has_deferred.store(false, Ordering::Release);
@@ -3007,6 +3123,118 @@ mod tests {
         );
         assert!(!should_install_feedback(0, false));
         assert!(!should_install_feedback(0, true));
+    }
+
+    #[test]
+    fn concurrent_sync_commit_and_list_or_allocator_reuse_is_race_free_on_gpu() {
+        use super::super::cmdlist::{CommandAllocator, CommandList};
+        use super::super::resource::Resource;
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let Some(dev) = super::super::device() else {
+            return;
+        };
+        let q = Arc::new(
+            Queue::new_with_async_commit(ListType::Direct, "sync commit race test", false)
+                .unwrap(),
+        );
+        q.set_submit_coalesce(true);
+        q.set_fence_signal_coalesce(true);
+
+        let make_buf = |ty: u32, fill: u32| {
+            let d = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let r = Resource::new_committed_default(
+                &d,
+                &HeapProperties { Type: ty, ..Default::default() },
+                "sync-race-buf",
+            )
+            .unwrap();
+            if let Some(p) = r.cpu_ptr() {
+                unsafe { std::ptr::write_unaligned(p as *mut u32, fill) };
+            }
+            r
+        };
+
+        let up_a = make_buf(heap_type::UPLOAD, 0xA1A2_A3A4);
+        let up_b = make_buf(heap_type::UPLOAD, 0xB1B2_B3B4);
+        let rb = make_buf(heap_type::READBACK, 0);
+        let a1 = CommandAllocator::new(ListType::Direct).unwrap();
+        let a2 = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        let fence = Arc::new(Fence::new(0).unwrap());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_f = stop.clone();
+        let fence_t = fence.clone();
+        let q_t = q.clone();
+        // Background thread hammers synchronous commit via Fence::completed() and
+        // Queue::flush_fence_signals_by_addr / flush_timeline while the main thread
+        // immediately re-begins the command list on the alternate allocator.
+        let flusher = std::thread::spawn(move || {
+            let q_addr = &*q_t as *const Queue as usize;
+            let mut i = 0u64;
+            while !stop_f.load(Ordering::Relaxed) {
+                let _ = fence_t.completed();
+                if (i & 3) == 0 {
+                    Queue::flush_fence_signals_by_addr(q_addr);
+                } else if (i & 7) == 5 {
+                    let _ = q_t.flush_timeline();
+                }
+                i = i.wrapping_add(1);
+                std::thread::yield_now();
+            }
+        });
+
+        let stop_r = stop.clone();
+        // Concurrent residency-set mutator racing against MTL4CommandQueue::commit:count:.
+        let res_mutator = std::thread::spawn(move || {
+            while !stop_r.load(Ordering::Relaxed) {
+                if let Some(b) = dev
+                    .dev
+                    .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+                {
+                    let alloc = ProtocolObject::from_ref(&*b);
+                    dev.add_resident(alloc);
+                    dev.commit_residency();
+                    dev.remove_resident(alloc);
+                }
+            }
+        });
+
+        for step in 1u64..=48 {
+            let (alloc, src) = if (step & 1) == 1 {
+                (&a1, &up_a)
+            } else {
+                (&a2, &up_b)
+            };
+            if step > 2 {
+                fence.wait_cpu(step - 2, u64::MAX);
+                alloc.reset();
+            }
+            list.begin(alloc).unwrap();
+            list.copy_buffer(&rb, 0, src, 0, 16).unwrap();
+            list.close().unwrap();
+            let _ = q.execute_command_lists(&mut [&mut list]);
+            q.signal(&fence, step);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        flusher.join().unwrap();
+        res_mutator.join().unwrap();
+        q.wait_idle();
+        fence.wait_cpu(48, u64::MAX);
+        assert_eq!(unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) }, 0xB1B2_B3B4);
     }
 }
 

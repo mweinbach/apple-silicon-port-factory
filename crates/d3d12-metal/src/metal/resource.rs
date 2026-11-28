@@ -1225,6 +1225,13 @@ impl Resource {
             placed_in: Some(heap.clone()),
         };
         r.set_label(label);
+        // Explicitly register placed textures in the device residency set as well as
+        // their parent `MTLHeap`: Metal 4's attachment residency validation can reject
+        // placed attachment textures when only the heap is registered, while Metal
+        // deduplicates the underlying heap memory (`allocatedSize` does not double-count).
+        if matches!(r.backing, Backing::Texture(_)) {
+            d.add_resident(r.allocation());
+        }
         Ok(r)
     }
 
@@ -1835,6 +1842,11 @@ impl Drop for Resource {
                 }
                 if tr.retired.len() > 256 {
                     tr.retired.retain(|&(_, _, ep)| ep.saturating_add(4) >= cur_epoch);
+                }
+            }
+            if matches!(self.backing, Backing::Texture(_)) {
+                if let Some(d) = super::device() {
+                    d.remove_resident(self.allocation());
                 }
             }
             return;

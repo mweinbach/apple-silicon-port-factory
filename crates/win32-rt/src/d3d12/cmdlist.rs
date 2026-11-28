@@ -20,7 +20,6 @@ use d3d12_metal::metal::cmdlist::CommandList as MtlList;
 use d3d12_metal::metal::queue::ListType;
 use d3d12_metal::types::{Rect, ResourceBarrier};
 use std::ffi::c_void;
-use d3d12_metal::metal::cmdlist::CommandAllocator as MtlAllocator;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use d3d12_metal::types::Viewport;
@@ -153,7 +152,7 @@ unsafe fn new_list(ty: u32, alloc: Option<*mut c_void>, pso: *mut c_void, riid: 
     let Some(l) = MtlList::new(kind) else { return failed!(E_OUTOFMEMORY, "CreateCommandList({kind:?}): newCommandBuffer failed") };
     let alloc = match alloc {
         Some(a) => match queue::allocator_from_ptr(a) {
-            Some(a) => Some(cs::SendPtr(&a.a as *const MtlAllocator)),
+            Some(a) => Some(cs::SendPtr(Arc::as_ptr(&a.a))),
             None => return failed!(E_INVALIDARG, "CreateCommandList: foreign allocator {a:?}"),
         },
         None => None,
@@ -297,7 +296,7 @@ unsafe extern "win64" fn close(this: PL) -> HRESULT {
 unsafe extern "win64" fn reset(this: PL, alloc: *mut c_void, pso: *mut c_void) -> HRESULT {
     tr!(Call::Reset { list: this as u64, allocator: alloc as u64, pso: pso as u64 });
     let Some(a) = queue::allocator_from_ptr(alloc) else { return failed!(E_INVALIDARG, "ID3D12GraphicsCommandList::Reset: foreign allocator {alloc:?}") };
-    let a = cs::SendPtr(&a.a as *const MtlAllocator);
+    let a = cs::SendPtr(Arc::as_ptr(&a.a));
     let p = pso_cmd(pso);
     rec(this, move |s| {
         s.gfx.heaps.clear();
@@ -1100,7 +1099,7 @@ unsafe extern "win64" fn begin_query(this: PL, heap: *mut c_void, ty: u32, index
     if !matches!(ty, query_type::OCCLUSION | query_type::BINARY_OCCLUSION) {
         trap(format!("ID3D12GraphicsCommandList::BeginQuery(heap type {}, query type {ty}, index {index})", h.desc.ty));
     }
-    let q = cs::SendPtr(&h.q as *const _);
+    let q = cs::SendPtr(Arc::as_ptr(&h.q));
     rec(this, move |s| {
         if let Err(e) = s.l.begin_occlusion(&*q.0, index, ty == query_type::BINARY_OCCLUSION) {
             log::warn!(target: "d3d", "BeginQuery({ty}, {index}): {e}");
@@ -1117,7 +1116,7 @@ unsafe extern "win64" fn end_query(this: PL, heap: *mut c_void, ty: u32, index: 
     if !matches!(ty, query_type::TIMESTAMP | query_type::OCCLUSION | query_type::BINARY_OCCLUSION) {
         trap(format!("ID3D12GraphicsCommandList::EndQuery(query type {ty})"));
     }
-    let q = cs::SendPtr(&h.q as *const _);
+    let q = cs::SendPtr(Arc::as_ptr(&h.q));
     rec(this, move |s| {
         let r = match ty {
             query_type::TIMESTAMP => s.l.write_timestamp(&*q.0, index),
@@ -1138,7 +1137,7 @@ unsafe extern "win64" fn resolve_query_data(this: PL, heap: *mut c_void, ty: u32
     if !matches!(ty, query_type::TIMESTAMP | query_type::OCCLUSION | query_type::BINARY_OCCLUSION) {
         trap(format!("ID3D12GraphicsCommandList::ResolveQueryData(query type {ty})"));
     }
-    let q = cs::SendPtr(&h.q as *const _);
+    let q = cs::SendPtr(Arc::as_ptr(&h.q));
     rec(this, move |s| {
         let r = match ty {
             query_type::TIMESTAMP => s.l.resolve_timestamps(&*q.0, start, n, &*d.0, offset),

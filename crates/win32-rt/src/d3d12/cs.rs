@@ -138,12 +138,27 @@ struct State {
 
 static CS_ENCODE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CS_FLUSH_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CS_ENCODE_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CS_FLUSH_WAIT_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CS_JOBS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CS_MACH_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Return and reset `(cs_encode_ns, cs_flush_wait_ns)` accumulated since the previous call.
 pub fn take_perf_stats() -> (u64, u64) {
     (
         CS_ENCODE_NS.swap(0, std::sync::atomic::Ordering::Relaxed),
         CS_FLUSH_WAIT_NS.swap(0, std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// Non-destructive monotonic CS thread counters:
+/// `(encode_total_ns, flush_wait_total_ns, jobs_total, mach_thread_port)`.
+pub fn cumulative_stats() -> (u64, u64, u64, u32) {
+    (
+        CS_ENCODE_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed),
+        CS_FLUSH_WAIT_TOTAL_NS.load(std::sync::atomic::Ordering::Relaxed),
+        CS_JOBS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+        CS_MACH_PORT.load(std::sync::atomic::Ordering::Acquire),
     )
 }
 
@@ -164,6 +179,8 @@ fn cs() -> &'static Cs {
 
 fn run_thread() {
     ON_CS.with(|c| c.set(true));
+    #[cfg(target_vendor = "apple")]
+    CS_MACH_PORT.store(crate::thread::sched::current_port(), std::sync::atomic::Ordering::Release);
     unsafe {
         // Encoding is latency-critical: same QoS as the game's render thread.
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
@@ -194,7 +211,10 @@ fn run_thread() {
         };
         let t0 = crate::hitch::now_ns();
         objc2::rc::autoreleasepool(|_| job());
-        CS_ENCODE_NS.fetch_add(crate::hitch::now_ns().saturating_sub(t0), std::sync::atomic::Ordering::Relaxed);
+        let dt = crate::hitch::now_ns().saturating_sub(t0);
+        CS_ENCODE_NS.fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
+        CS_ENCODE_TOTAL_NS.fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
+        CS_JOBS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut st = cs.q.lock().unwrap();
         st.done += 1;
         if st.waiters > 0 {
@@ -210,6 +230,17 @@ pub fn submit(job: impl FnOnce() + Send + 'static) {
     st.jobs.push_back(Box::new(job));
     st.pushed += 1;
     cs.work.notify_one();
+}
+
+/// Defer dropping a GPU-backed object until every command previously queued on
+/// the CS thread has been encoded and every live GPU queue has completed all
+/// work submitted so far.
+pub fn defer_gpu_drop<T: Send + 'static>(obj: T) {
+    if enabled() && !ON_CS.with(|c| c.get()) {
+        submit(move || d3d12_metal::metal::queue::defer_release_all(obj));
+    } else {
+        d3d12_metal::metal::queue::defer_release_all(obj);
+    }
 }
 
 /// Block until every job submitted so far has run (no-op on the CS thread
@@ -234,7 +265,9 @@ pub fn flush() {
             st = cs.idle.wait(st).unwrap();
         }
         st.waiters -= 1;
-        CS_FLUSH_WAIT_NS.fetch_add(crate::hitch::now_ns().saturating_sub(t0), std::sync::atomic::Ordering::Relaxed);
+        let dt = crate::hitch::now_ns().saturating_sub(t0);
+        CS_FLUSH_WAIT_NS.fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
+        CS_FLUSH_WAIT_TOTAL_NS.fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
     }
     drop(st);
     if d3d12_metal::metal::queue::has_pending_cbs() {

@@ -179,9 +179,8 @@ pub(super) struct JitScratch {
     /// Per-thread spin-yield counter for inline `SwitchToThread` / `_Thrd_yield` fast thunks
     /// (every 64th call yields to the OS scheduler via `sched_yield`).
     pub switch_yield_ctr: u32,
-    /// Test-only: dynamic `DF_PLAIN` / pure-float-math / inline-fast-thunk calls served directly in
-    /// `lookup_call` / `lookup_jmp` from `table`.
-    #[cfg(test)]
+    /// Dynamic `DF_PLAIN` / pure-float-math / inline-fast-thunk calls served directly in
+    /// `lookup_call` / `lookup_jmp` from `table` without entering `jit_host_xfer`.
     pub plain_call_hits: u64,
 }
 
@@ -216,7 +215,6 @@ impl Default for JitScratch {
             x87_cw: super::regfile_ext::x87_cw_ptr(),
             ic_table: 0,
             switch_yield_ctr: 0,
-            #[cfg(test)]
             plain_call_hits: 0,
         }
     }
@@ -259,6 +257,11 @@ std::thread_local! {
 #[cfg(test)]
 pub(super) fn test_ras_moves() -> u64 {
     TEST_RAS_MOVES.with(|c| c.get())
+}
+
+#[cfg(test)]
+pub(super) fn note_test_stub_plain_hits(n: u64) {
+    TEST_STUB_PLAIN_HITS.with(|c| c.set(c.get() + n));
 }
 
 /// Dynamic plain / float-math / QPC host transfers served directly in `lookup_call`/`lookup_jmp`
@@ -887,7 +890,6 @@ const OFF_SWITCH_YIELD: u32 = OFF_JX + offset_of!(JitScratch, switch_yield_ctr) 
 const SYS_CPUID_OFF: u32 = offset_of!(super::cpu::SysHelpers, cpuid) as u32;
 const SYS_XSTATE_OFF: u32 = offset_of!(super::cpu::SysHelpers, xstate) as u32;
 const SYS_FAULT_GP_OFF: u32 = offset_of!(super::cpu::SysHelpers, fault_gp) as u32;
-#[cfg(test)]
 const OFF_PLAINHITS: u32 = OFF_JX + offset_of!(JitScratch, plain_call_hits) as u32;
 const _: () = assert!(
     OFF_ATOMIC_LOCKS % 8 == 0

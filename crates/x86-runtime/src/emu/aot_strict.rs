@@ -177,11 +177,43 @@ pub fn translated_accounting_enabled() -> bool {
 static AOT_INSNS: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_JIT_INSNS: AtomicU64 = AtomicU64::new(0);
 static RUNTIME_JIT_COMPILES: AtomicU64 = AtomicU64::new(0);
+static AOT_MISS_COMPILES: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_JIT_COMPILE_NS: AtomicU64 = AtomicU64::new(0);
+static RUNTIME_JIT_COMPILE_MAX_NS: AtomicU64 = AtomicU64::new(0);
 static INTERP_FAST_STEPS: AtomicU64 = AtomicU64::new(0);
 static INTERP_GENERIC_STEPS: AtomicU64 = AtomicU64::new(0);
 static INTERP_MMX_STEPS: AtomicU64 = AtomicU64::new(0);
 static INTERP_TRAP_STEPS: AtomicU64 = AtomicU64::new(0);
 static SOFT_FP_STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// Lightweight monotonic JIT/AOT fallback & compile-stall snapshot for per-frame breakdowns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameJitSnapshot {
+    pub aot_insns: u64,
+    pub runtime_jit_insns: u64,
+    pub runtime_jit_compiles: u64,
+    pub aot_misses: u64,
+    pub jit_compile_ns: u64,
+    pub jit_compile_max_ns: u64,
+    pub interp_fast_steps: u64,
+    pub interp_generic_steps: u64,
+    pub soft_fp_steps: u64,
+}
+
+/// Lock-free snapshot of monotonic JIT/AOT counters for per-frame delta accounting.
+pub fn frame_jit_snapshot() -> FrameJitSnapshot {
+    FrameJitSnapshot {
+        aot_insns: AOT_INSNS.load(Ordering::Relaxed),
+        runtime_jit_insns: RUNTIME_JIT_INSNS.load(Ordering::Relaxed),
+        runtime_jit_compiles: RUNTIME_JIT_COMPILES.load(Ordering::Relaxed),
+        aot_misses: AOT_MISS_COMPILES.load(Ordering::Relaxed),
+        jit_compile_ns: RUNTIME_JIT_COMPILE_NS.load(Ordering::Relaxed),
+        jit_compile_max_ns: RUNTIME_JIT_COMPILE_MAX_NS.load(Ordering::Relaxed),
+        interp_fast_steps: INTERP_FAST_STEPS.load(Ordering::Relaxed),
+        interp_generic_steps: INTERP_GENERIC_STEPS.load(Ordering::Relaxed),
+        soft_fp_steps: SOFT_FP_STEPS.load(Ordering::Relaxed),
+    }
+}
 
 #[derive(Default)]
 struct FallbackDetails {
@@ -202,6 +234,9 @@ pub fn reset_aot_fallback_counters() {
     AOT_INSNS.store(0, Ordering::Relaxed);
     RUNTIME_JIT_INSNS.store(0, Ordering::Relaxed);
     RUNTIME_JIT_COMPILES.store(0, Ordering::Relaxed);
+    AOT_MISS_COMPILES.store(0, Ordering::Relaxed);
+    RUNTIME_JIT_COMPILE_NS.store(0, Ordering::Relaxed);
+    RUNTIME_JIT_COMPILE_MAX_NS.store(0, Ordering::Relaxed);
     INTERP_FAST_STEPS.store(0, Ordering::Relaxed);
     INTERP_GENERIC_STEPS.store(0, Ordering::Relaxed);
     INTERP_MMX_STEPS.store(0, Ordering::Relaxed);
@@ -329,8 +364,23 @@ fn handle_strict_event(
 /// Record a runtime JIT block compilation (when AOT could not supply the block).
 #[cold]
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn record_jit_compile(ip: u64, reason: &'static str) {
+    record_jit_compile_timed(ip, reason, 0);
+}
+
+/// Record a timed runtime JIT block compilation (in nanoseconds) for per-frame stall attribution.
+#[cold]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub(super) fn record_jit_compile_timed(ip: u64, reason: &'static str, compile_ns: u64) {
     RUNTIME_JIT_COMPILES.fetch_add(1, Ordering::Relaxed);
+    if reason == "aot_miss" {
+        AOT_MISS_COMPILES.fetch_add(1, Ordering::Relaxed);
+    }
+    if compile_ns > 0 {
+        RUNTIME_JIT_COMPILE_NS.fetch_add(compile_ns, Ordering::Relaxed);
+        RUNTIME_JIT_COMPILE_MAX_NS.fetch_max(compile_ns, Ordering::Relaxed);
+    }
     handle_strict_event(ip, FallbackKind::RuntimeJit, u16::MAX, reason, 1, true);
 }
 

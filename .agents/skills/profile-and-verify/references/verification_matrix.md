@@ -32,6 +32,11 @@ cargo opsdb -- doctor
 
 ## 2. Profiling Environment Variable Quick Card
 
+- **Unified per-frame breakdown (`port-loader/src/frame_breakdown.rs`):**
+  `PORT_FRAME_BREAKDOWN=<out.json>` (`--frame-breakdown <path>`), optional
+  `PORT_FRAME_BREAKDOWN_RANGE=start..end` (`--frame-breakdown-range`). Emits JSON +
+  `.summary.txt` covering per-thread CPU (main/render/submit/jobs), JIT/AOT stalls, bridge calls,
+  GPU pass timing, Present pacing, and primary limiter diagnosis.
 - **Always-on hitch/stall detector (`win32-rt/src/hitch.rs`):** `AW2_HITCH_OP_MS=20`, `AW2_HITCH_MS=50`,
   `AW2_STALL_MS=250`, `AW2_HITCH_LOG=<file>` (`AW2_HITCH_MS=0` disables).
 - **Zero-perturbation ARM64 AOT + host PC sampler (`x86-runtime/src/pc_sample.rs`):**
