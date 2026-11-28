@@ -477,7 +477,8 @@ impl Manifest {
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self, Error> {
         let dir = dir.into();
         let path = dir.join(RECORDS);
-        let b = std::fs::read(&path).map_err(|e| io(&path, e))?;
+        let b = crate::pso_manifest::read_regular_file_nofollow(&dir, Path::new(RECORDS))
+            .map_err(|e| io(&path, e))?;
         let (entries, clean) = parse_records(&b);
         if !clean {
             log::warn!(target: "shaders", "{}: ignoring torn/corrupt tail after {} records", path.display(), entries.len());
@@ -489,21 +490,35 @@ impl Manifest {
         &self.dir
     }
 
-    /// The DXIL container of `e` (verified against its hash).
+    /// The DXIL container of `e` (refusing symlinks/non-regular files and verified against its hash).
     pub fn dxil(&self, e: &ManifestEntry) -> Result<Vec<u8>, Error> {
-        let p = dxil_path(&self.dir, e.dxil_hash);
-        let b = std::fs::read(&p).map_err(|err| io(&p, err))?;
+        let hex = format!("{:032x}", e.dxil_hash);
+        let rel = PathBuf::from("dxil").join(&hex[..2]).join(format!("{hex}.dxil"));
+        let p = self.dir.join(&rel);
+        let b = crate::pso_manifest::read_regular_file_nofollow(&self.dir, &rel)
+            .map_err(|err| io(&p, err))?;
         if hash128(&b) != e.dxil_hash {
             return Err(Error::Io(format!("{}: content hash mismatch", p.display())));
         }
         Ok(b)
     }
 
-    /// RTS0 bytes of a recorded root signature (feed to
-    /// [`ShaderPipeline::root_signature`](crate::ShaderPipeline::root_signature)).
+    /// Canonical RTS0 bytes of a recorded root signature (refusing symlinks/non-regular files and
+    /// verifying that the decoded RTS0 canonical hash matches `hash`).
     pub fn root_signature_blob(&self, hash: u128) -> Result<Vec<u8>, Error> {
-        let p = rs_path(&self.dir, hash);
-        std::fs::read(&p).map_err(|err| io(&p, err))
+        let rel = PathBuf::from("rs").join(format!("{hash:032x}.rts0"));
+        let p = self.dir.join(&rel);
+        let b = crate::pso_manifest::read_regular_file_nofollow(&self.dir, &rel)
+            .map_err(|err| io(&p, err))?;
+        let desc = crate::root_signature::RootSignatureDesc::from_blob(&b)
+            .map_err(|err| Error::Io(format!("{}: invalid RTS0 blob: {err}", p.display())))?;
+        if desc.canonical_hash() != hash {
+            return Err(Error::Io(format!(
+                "{}: root signature canonical hash mismatch",
+                p.display()
+            )));
+        }
+        Ok(desc.to_rts0())
     }
 }
 
@@ -629,6 +644,83 @@ mod tests {
         let exported = Manifest::load(&dst).unwrap();
         assert_eq!(exported.entries.len(), 1);
         assert_eq!(exported.dxil(&exported.entries[0]).unwrap(), dxil_bytes);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_portable_rejects_symlinked_and_forged_root_signature_blobs() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "dxil_manifest_security_symlink_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        let outside = root.join("outside_secret.txt");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&outside, b"SENSITIVE_HOST_FILE_CONTENTS").unwrap();
+
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![],
+            static_samplers: vec![],
+            flags: 0,
+        });
+        let other_rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![],
+            static_samplers: vec![],
+            flags: crate::root_signature::flags::ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
+        });
+        let dxil_bytes = b"DXBC-sec-test-shader";
+        let dxil_h = hash128(dxil_bytes);
+        let rs_h = rs.hash();
+        let opts = CompileOptions::default();
+
+        {
+            let w = ManifestWriter::open(&src).unwrap();
+            let req = CompileRequest::new(dxil_bytes, Some(&rs), &opts);
+            assert!(w.record(&req).unwrap());
+        }
+        let rs_file = rs_path(&src, rs_h);
+        let valid_rs_bytes = std::fs::read(&rs_file).unwrap();
+
+        // 1. Symlinked leaf rs/<hash>.rts0 pointing outside the manifest must be rejected.
+        std::fs::remove_file(&rs_file).unwrap();
+        symlink(&outside, &rs_file).unwrap();
+        assert!(Manifest::load(&src).unwrap().root_signature_blob(rs_h).is_err());
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
+        assert!(!rs_path(&dst, rs_h).exists());
+
+        // 2. Non-RTS0 regular file or valid RTS0 with mismatched hash must be rejected.
+        std::fs::remove_file(&rs_file).unwrap();
+        std::fs::write(&rs_file, b"NOT_AN_RTS0_BLOB").unwrap();
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
+        std::fs::write(&rs_file, other_rs.desc().to_rts0()).unwrap();
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
+
+        // 3. Symlinked intermediate `rs/` directory must be rejected even if target bytes are valid.
+        let ext_rs_dir = root.join("ext_rs_dir");
+        std::fs::create_dir_all(&ext_rs_dir).unwrap();
+        std::fs::write(ext_rs_dir.join(format!("{rs_h:032x}.rts0")), &valid_rs_bytes).unwrap();
+        std::fs::remove_dir_all(src.join("rs")).unwrap();
+        symlink(&ext_rs_dir, src.join("rs")).unwrap();
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
+
+        // 4. Restore valid `rs/`, then symlink `dxil/<xx>/<hash>.dxil` -> must be rejected too.
+        std::fs::remove_file(src.join("rs")).unwrap();
+        std::fs::create_dir_all(src.join("rs")).unwrap();
+        std::fs::write(&rs_file, &valid_rs_bytes).unwrap();
+        let ext_dxil = root.join("ext_valid.dxil");
+        std::fs::write(&ext_dxil, dxil_bytes).unwrap();
+        let dxil_file = dxil_path(&src, dxil_h);
+        std::fs::remove_file(&dxil_file).unwrap();
+        symlink(&ext_dxil, &dxil_file).unwrap();
+        assert!(Manifest::export_portable(std::slice::from_ref(&src), &dst).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

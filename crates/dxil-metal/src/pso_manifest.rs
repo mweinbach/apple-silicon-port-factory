@@ -686,6 +686,56 @@ pub fn blob_path(dir: &Path, hash: u128) -> PathBuf {
     dir.join("blobs").join(&hex[..2]).join(format!("{hex}.bin"))
 }
 
+/// Reads a regular file located at `base_dir.join(rel)` without following symlinks in either
+/// intermediate relative subdirectories under `base_dir` or the leaf file itself.
+pub(crate) fn read_regular_file_nofollow(base_dir: &Path, rel: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+
+    let mut cur = base_dir.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    if comps.is_empty() {
+        return Err(Error::new(ErrorKind::InvalidInput, "empty relative path"));
+    }
+    for comp in &comps[..comps.len() - 1] {
+        cur.push(comp);
+        let meta = std::fs::symlink_metadata(&cur)?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!("refusing to follow symlink or non-directory at {}", cur.display()),
+            ));
+        }
+    }
+    cur.push(comps[comps.len() - 1]);
+    let leaf_meta = std::fs::symlink_metadata(&cur)?;
+    if leaf_meta.file_type().is_symlink() || !leaf_meta.file_type().is_file() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing to read symlink or non-regular file {}", cur.display()),
+        ));
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Darwin `<sys/fcntl.h>` `O_NOFOLLOW`: kernel-enforced refusal on leaf symlink race.
+        const DARWIN_O_NOFOLLOW: i32 = 0x0100;
+        opts.custom_flags(DARWIN_O_NOFOLLOW);
+    }
+    let mut file = opts.open(&cur)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("refusing to read non-regular file {}", cur.display()),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// Atomically writes `bytes` to `path` if it does not already exist.
 pub fn write_atomic_once(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if path.exists() {
@@ -806,7 +856,8 @@ impl PortablePsoManifest {
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self, String> {
         let dir = dir.into();
         let path = dir.join(RECORDS_FILE);
-        let b = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let b = read_regular_file_nofollow(&dir, Path::new(RECORDS_FILE))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
         let records_file_bytes = b.len() as u64;
         let (entries, clean_tail) = parse_records(&b);
         Ok(Self { dir, entries, clean_tail, records_file_bytes })
@@ -816,10 +867,14 @@ impl PortablePsoManifest {
         &self.dir
     }
 
-    /// Reads and hash-verifies one content-addressed blob referenced by a recipe.
+    /// Reads and hash-verifies one content-addressed blob referenced by a recipe, refusing
+    /// symlinked directories or non-regular files.
     pub fn read_blob(&self, hash: u128) -> Result<Vec<u8>, String> {
-        let p = blob_path(&self.dir, hash);
-        let b = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let hex = format!("{hash:032x}");
+        let rel = PathBuf::from("blobs").join(&hex[..2]).join(format!("{hex}.bin"));
+        let p = self.dir.join(&rel);
+        let b = read_regular_file_nofollow(&self.dir, &rel)
+            .map_err(|e| format!("{}: {e}", p.display()))?;
         if hash128(&b) != hash {
             return Err(format!("{}: blob hash mismatch", p.display()));
         }
@@ -863,9 +918,11 @@ impl PortablePsoManifest {
         }
         s.unique_blobs = unique_blobs.len();
         for h in unique_blobs {
-            let p = blob_path(&self.dir, h);
+            let hex = format!("{h:032x}");
+            let rel = PathBuf::from("blobs").join(&hex[..2]).join(format!("{hex}.bin"));
+            let p = self.dir.join(&rel);
             if verify_blob_hashes {
-                match std::fs::read(&p) {
+                match read_regular_file_nofollow(&self.dir, &rel) {
                     Ok(bytes) => {
                         if hash128(&bytes) == h {
                             s.present_blobs += 1;
@@ -874,15 +931,17 @@ impl PortablePsoManifest {
                             s.corrupt_blobs += 1;
                         }
                     }
-                    Err(_) => s.missing_blobs += 1,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => s.missing_blobs += 1,
+                    Err(_) => s.corrupt_blobs += 1,
                 }
             } else {
-                match std::fs::metadata(&p) {
-                    Ok(m) if m.is_file() => {
+                match std::fs::symlink_metadata(&p) {
+                    Ok(m) if m.file_type().is_file() => {
                         s.present_blobs += 1;
                         s.total_blob_bytes += m.len();
                     }
-                    _ => s.missing_blobs += 1,
+                    Ok(_) => s.corrupt_blobs += 1,
+                    Err(_) => s.missing_blobs += 1,
                 }
             }
         }
