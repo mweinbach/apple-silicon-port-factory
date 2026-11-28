@@ -690,10 +690,45 @@ struct ResolvedSource {
     pd: usize,     // AddRef'd IMFPresentationDescriptor*
 }
 
+#[derive(Default)]
+struct RouteResumeState {
+    media_stream: usize,               // AddRef'd IMFMediaStream*
+    buffered_samples: VecDeque<usize>, // AddRef'd IMFSample*
+    source_eos: bool,
+    eos_marker_cookie: Option<i64>,
+    sink_drained: bool,
+    ended: bool,
+}
+
+impl RouteResumeState {
+    fn clear(&mut self) {
+        if self.media_stream != 0 {
+            let ms = std::mem::replace(&mut self.media_stream, 0);
+            unsafe { com_call_release(ms as *mut c_void) };
+        }
+        for sample in self.buffered_samples.drain(..) {
+            if sample != 0 {
+                unsafe { com_call_release(sample as *mut c_void) };
+            }
+        }
+        self.source_eos = false;
+        self.eos_marker_cookie = None;
+        self.sink_drained = false;
+        self.ended = false;
+    }
+}
+
+impl Drop for RouteResumeState {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 struct StreamRoute {
     source: usize,      // Non-owning key matching `ResolvedSource::source`
     stream_id: u32,
     stream_sink: usize, // AddRef'd IMFStreamSink*
+    resume_state: RouteResumeState,
 }
 
 struct LoadedTopology {
@@ -714,6 +749,13 @@ impl LoadedTopology {
                 com_call_add_ref(rs.pd as *mut c_void);
                 (rs.source, rs.pd)
             })
+            .collect()
+    }
+
+    fn take_resume_states(&mut self) -> Vec<RouteResumeState> {
+        self.routes
+            .iter_mut()
+            .map(|r| std::mem::take(&mut r.resume_state))
             .collect()
     }
 
@@ -959,6 +1001,7 @@ struct PumpResources {
     topo_addr: usize,
     sources: Vec<usize>,
     routes: Vec<(usize, u32, usize)>,
+    initial_resume: Vec<RouteResumeState>,
 }
 
 impl Drop for PumpResources {
@@ -1186,6 +1229,7 @@ unsafe fn spawn_pipeline_pump(
     topology: *mut c_void,
     sources: Vec<usize>,              // AddRef'd IMFMediaSource*
     routes: Vec<(usize, u32, usize)>, // (source_key, stream_id, AddRef'd IMFStreamSink*)
+    initial_resume: Vec<RouteResumeState>,
 ) -> Result<PumpHandle, HRESULT> {
     com_call_add_ref(eq);
     com_call_add_ref(topology);
@@ -1194,6 +1238,7 @@ unsafe fn spawn_pipeline_pump(
         topo_addr: topology as usize,
         sources,
         routes,
+        initial_resume,
     };
 
     let ctrl = Arc::new((
@@ -1264,27 +1309,33 @@ unsafe fn spawn_pipeline_pump(
         let mut cur_res: Option<PumpResources> = Some(initial_res);
 
         'topology: while !pump_is_stopped(&ctrl_c) {
-            let Some(res) = cur_res.as_ref() else {
+            let Some(res) = cur_res.as_mut() else {
                 break;
             };
             let mut source_ended = vec![false; res.sources.len()];
+            let mut saved_states: VecDeque<RouteResumeState> =
+                res.initial_resume.drain(..).collect();
             let mut route_states: Vec<RoutePumpState> = res
                 .routes
                 .iter()
-                .map(|&(source_key, stream_id, stream_sink)| RoutePumpState {
-                    source_key,
-                    stream_id,
-                    stream_sink,
-                    media_stream: 0,
-                    sink_demand: 0,
-                    pending_requests: 0,
-                    buffered_samples: VecDeque::new(),
-                    source_eos: false,
-                    eos_marker_cookie: None,
-                    sink_drained: false,
-                    ended: false,
+                .map(|&(source_key, stream_id, stream_sink)| {
+                    let mut rs = saved_states.pop_front().unwrap_or_default();
+                    RoutePumpState {
+                        source_key,
+                        stream_id,
+                        stream_sink,
+                        media_stream: std::mem::replace(&mut rs.media_stream, 0),
+                        sink_demand: 0,
+                        pending_requests: 0,
+                        buffered_samples: std::mem::take(&mut rs.buffered_samples),
+                        source_eos: rs.source_eos,
+                        eos_marker_cookie: rs.eos_marker_cookie,
+                        sink_drained: rs.sink_drained,
+                        ended: rs.ended,
+                    }
                 })
                 .collect();
+            drop(saved_states);
             let mut had_error = false;
             let mut natural_end = false;
 
@@ -1480,10 +1531,14 @@ unsafe fn spawn_pipeline_pump(
                                     }
                                     route.media_stream = mstream as usize;
                                     route.pending_requests = 0;
-                                    route.source_eos = false;
-                                    route.eos_marker_cookie = None;
-                                    route.sink_drained = false;
-                                    route.ended = false;
+                                    // Preserve restored EOS / pending marker drain state across
+                                    // pause->resume MEUpdatedStream notifications.
+                                    if met == ME_NEW_STREAM || !route.source_eos {
+                                        route.source_eos = false;
+                                        route.eos_marker_cookie = None;
+                                        route.sink_drained = false;
+                                        route.ended = false;
+                                    }
                                 } else {
                                     com_call_release(mstream);
                                 }
@@ -1699,9 +1754,13 @@ unsafe fn spawn_pipeline_pump(
                 let all_routed_streams_done =
                     !route_states.is_empty() && route_states.iter().all(|r| r.ended);
                 let all_sources_done = source_ended.iter().all(|&e| e)
-                    && route_states
-                        .iter()
-                        .all(|r| r.media_stream == 0 || r.ended);
+                    && route_states.iter().all(|r| {
+                        r.ended
+                            || (r.media_stream == 0
+                                && r.buffered_samples.is_empty()
+                                && !r.source_eos
+                                && r.eos_marker_cookie.is_none())
+                    });
                 if (all_routed_streams_done || all_sources_done) && !pump_is_stopped(&ctrl_c) {
                     natural_end = true;
                     break;
@@ -1713,6 +1772,37 @@ unsafe fn spawn_pipeline_pump(
                         let _ = ctrl_c.1.wait_timeout(c, Duration::from_millis(1));
                     }
                 }
+            }
+
+            // If the pump was stopped due to Pause() (not natural completion or error), preserve
+            // each route's pending EOS / marker / buffered-sample drain state on the current
+            // topology so a subsequent Start(VT_EMPTY) resume finishes draining seamlessly.
+            if !natural_end && !had_error {
+                let mut discarded_resume: Vec<RouteResumeState> = Vec::new();
+                {
+                    let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.shutdown && st.run_state == SessionRunState::Paused {
+                        if let Some(cur) = st.current_topology.as_mut() {
+                            if cur.topology == res.topo_addr {
+                                for (dst, src) in
+                                    cur.routes.iter_mut().zip(route_states.iter_mut())
+                                {
+                                    let saved = RouteResumeState {
+                                        media_stream: std::mem::replace(&mut src.media_stream, 0),
+                                        buffered_samples: std::mem::take(&mut src.buffered_samples),
+                                        source_eos: src.source_eos,
+                                        eos_marker_cookie: src.eos_marker_cookie,
+                                        sink_drained: src.sink_drained,
+                                        ended: src.ended,
+                                    };
+                                    discarded_resume
+                                        .push(std::mem::replace(&mut dst.resume_state, saved));
+                                }
+                            }
+                        }
+                    }
+                }
+                drop(discarded_resume);
             }
 
             // Release all route stream/sample references from this presentation before transitioning.
@@ -2026,6 +2116,7 @@ unsafe fn spawn_pipeline_pump(
                         topo_addr: next_topo_ptr,
                         sources: next_pump_sources,
                         routes,
+                        initial_resume: Vec::new(),
                     });
                 }
             }
@@ -2320,6 +2411,7 @@ unsafe fn resolve_topology_pipeline(p_topology: *mut c_void) -> Result<LoadedTop
                 .unwrap_or(src as usize),
             stream_id,
             stream_sink: stream_sink as usize,
+            resume_state: RouteResumeState::default(),
         });
     }
 
@@ -2974,6 +3066,27 @@ unsafe fn start_current_topology_sync(
         p.stop_and_wait();
     }
 
+    // Discard saved pause/resume state on Stop -> Start or explicit VT_I8 seeks (outside the lock
+    // so COM releases never happen while holding `state`). For Paused -> Start(VT_EMPTY), keep the
+    // saved state intact until `IMFMediaSource::Start` succeeds so a failed resume doesn't drop it.
+    let is_paused_resume =
+        prev_run_state == SessionRunState::Paused && start_offset == PRESENTATION_CURRENT_POSITION;
+    if !is_paused_resume {
+        let discarded_resume = {
+            let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cur) = st.current_topology.as_mut() {
+                if cur.topology == topo_ptr {
+                    cur.take_resume_states()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        drop(discarded_resume);
+    }
+
     // On an explicit seek restart (VT_I8 after initial start), flush sinks so stale queued
     // pre-seek samples are discarded before new samples arrive.
     if !first_start && start_offset != PRESENTATION_CURRENT_POSITION {
@@ -3026,12 +3139,28 @@ unsafe fn start_current_topology_sync(
         pump_sources.push(s);
     }
 
+    let initial_resume = if is_paused_resume {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cur) = st.current_topology.as_mut() {
+            if cur.topology == topo_ptr {
+                cur.take_resume_states()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let pump = match spawn_pipeline_pump(
         Arc::clone(state),
         eq,
         topo_ptr as *mut c_void,
         pump_sources,
         routes,
+        initial_resume,
     ) {
         Ok(p) => p,
         Err(hr) => {
@@ -3355,7 +3484,7 @@ unsafe extern "win64" fn session_stop(this: usize) -> HRESULT {
     };
     let state_ptr = Arc::as_ptr(&obj.state) as usize;
     let on_pump = current_pump_ctrl_for(state_ptr);
-    let (pumps, eq, clk, sources) = {
+    let (pumps, eq, clk, sources, discarded_resume) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_SHUTDOWN;
@@ -3365,6 +3494,11 @@ unsafe extern "win64" fn session_stop(this: usize) -> HRESULT {
         }
         st.run_state = SessionRunState::Stopped;
         st.op_gen = st.op_gen.wrapping_add(1);
+        let discarded_resume = st
+            .current_topology
+            .as_mut()
+            .map(|cur| cur.take_resume_states())
+            .unwrap_or_default();
         com_call_add_ref(st.event_queue as *mut c_void);
         com_call_add_ref(st.clock as *mut c_void);
         let eq = st.event_queue as *mut c_void;
@@ -3385,6 +3519,7 @@ unsafe extern "win64" fn session_stop(this: usize) -> HRESULT {
         if let Some(ctrl) = on_pump {
             retire_active_pump(&mut st);
             drop(st);
+            drop(discarded_resume);
             enqueue_deferred_action(
                 &ctrl,
                 DeferredPumpAction::Stop {
@@ -3399,8 +3534,9 @@ unsafe extern "win64" fn session_stop(this: usize) -> HRESULT {
             return S_OK;
         }
         let pumps = take_all_pumps(&mut st);
-        (pumps, eq, clk, srcs)
+        (pumps, eq, clk, srcs, discarded_resume)
     };
+    drop(discarded_resume);
     for p in pumps {
         p.stop_and_wait();
     }
