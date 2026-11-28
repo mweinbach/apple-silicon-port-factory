@@ -11,7 +11,16 @@
 //!   out-of-bounds zero reads / dropped writes, and `get_width()`.
 #![cfg(all(target_os = "macos", feature = "metal"))]
 
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_path(prefix: &str, suffix: &str) -> PathBuf {
+    let seq = NEXT_TMP_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("{prefix}-{}-{seq}{suffix}", std::process::id()))
+}
 
 use dxil_metal::air_tbuf::rewrite_metallib_typed_buffers;
 use dxil_metal::runtime::{
@@ -76,8 +85,15 @@ kernel void test_tbuf_all(constant Args& a [[buffer(0)]], uint gid [[thread_posi
 "#;
 
 fn compile_msl_to_metallib(src: &str) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("dxil-air-tbuf-test-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = unique_temp_path("dxil-air-tbuf-test", "");
+    std::fs::create_dir_all(&dir).ok()?;
+    let _guard = DirGuard(dir.clone());
     let mf = dir.join("t.metal");
     let air = dir.join("t.air");
     let lib = dir.join("t.metallib");
@@ -106,9 +122,7 @@ fn compile_msl_to_metallib(src: &str) -> Option<Vec<u8>> {
     if !out2.status.success() {
         panic!("xcrun metallib failed:\n{}", String::from_utf8_lossy(&out2.stderr));
     }
-    let bytes = std::fs::read(&lib).ok()?;
-    let _ = std::fs::remove_dir_all(&dir);
-    Some(bytes)
+    std::fs::read(&lib).ok()
 }
 
 #[test]
@@ -126,7 +140,7 @@ fn air_tbuf_rewriter_native_and_software_formats_execute_on_metal_gpu() {
         .expect("rewrite_metallib_typed_buffers must rewrite typed-buffer metallib");
 
     // Load rewritten metallib on Metal and compile compute PSO.
-    let tmp = std::env::temp_dir().join(format!("dxil-air-tbuf-rw-{}.metallib", std::process::id()));
+    let tmp = unique_temp_path("dxil-air-tbuf-rw", ".metallib");
     std::fs::write(&tmp, &rewritten).expect("write rewritten metallib");
     let url = NSURL::fileURLWithPath(&NSString::from_str(tmp.to_str().unwrap()));
     let lib = device
@@ -571,7 +585,7 @@ fn air_tbuf_rewriter_atomics_execute_on_metal_gpu() {
     };
     let rewritten = rewrite_metallib_typed_buffers(&orig_metallib)
         .expect("rewrite_metallib_typed_buffers must rewrite atomic typed-buffer metallib");
-    let tmp = std::env::temp_dir().join(format!("dxil-air-tbuf-atom-{}.metallib", std::process::id()));
+    let tmp = unique_temp_path("dxil-air-tbuf-atom", ".metallib");
     std::fs::write(&tmp, &rewritten).expect("write rewritten metallib");
     let url = NSURL::fileURLWithPath(&NSString::from_str(tmp.to_str().unwrap()));
     let lib = device.newLibraryWithURL_error(&url).expect("Metal library");
@@ -675,7 +689,7 @@ fn air_tbuf_rewriter_d3d_conversion_rules_saturation_rtz_and_srgb_on_metal_gpu()
     };
     let rewritten = rewrite_metallib_typed_buffers(&orig_metallib)
         .expect("rewrite_metallib_typed_buffers must rewrite typed-buffer metallib");
-    let tmp = std::env::temp_dir().join(format!("dxil-air-tbuf-d3d-{}.metallib", std::process::id()));
+    let tmp = unique_temp_path("dxil-air-tbuf-d3d", ".metallib");
     std::fs::write(&tmp, &rewritten).expect("write rewritten metallib");
     let url = NSURL::fileURLWithPath(&NSString::from_str(tmp.to_str().unwrap()));
     let lib = device.newLibraryWithURL_error(&url).expect("Metal library");
