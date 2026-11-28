@@ -118,6 +118,18 @@ mod tests {
             assert_eq!(AlphaBlend(dst_dc, 2, 3, 1, 1, dst_dc, 0, 3, 1, 1, ftn_opaque), TRUE);
             assert_eq!(GetPixel(dst_dc, 2, 3), 0x0000_00FF, "disjoint same-bitmap AlphaBlend must succeed");
 
+            // Window DCs and memory DCs without bitmap backing must fail honestly with
+            // ERROR_NOT_SUPPORTED instead of silently reporting success.
+            let win_dc = crate::misc::gdi32::window_dc(0x12340);
+            assert_eq!(AlphaBlend(win_dc, 0, 0, 1, 1, src_dc, 0, 0, 1, 1, ftn_const_half), FALSE);
+            assert_eq!(crate::teb::last_error(), crate::types::err::ERROR_NOT_SUPPORTED);
+            assert_eq!(AlphaBlend(dst_dc, 0, 0, 1, 1, win_dc, 0, 0, 1, 1, ftn_const_half), FALSE);
+            assert_eq!(crate::teb::last_error(), crate::types::err::ERROR_NOT_SUPPORTED);
+            let empty_dc = CreateCompatibleDC(0);
+            assert_eq!(AlphaBlend(empty_dc, 0, 0, 1, 1, src_dc, 0, 0, 1, 1, ftn_const_half), FALSE);
+            assert_eq!(crate::teb::last_error(), crate::types::err::ERROR_NOT_SUPPORTED);
+            DeleteDC(empty_dc);
+
             // Invalid BlendOp, BlendFlags, negative size, or out-of-bounds src rect must fail cleanly.
             assert_eq!(AlphaBlend(dst_dc, 0, 0, 1, 1, src_dc, 0, 0, 1, 1, 1), FALSE);
             assert_eq!(AlphaBlend(dst_dc, 0, 0, -1, 1, src_dc, 0, 0, 1, 1, ftn_const_half), FALSE);

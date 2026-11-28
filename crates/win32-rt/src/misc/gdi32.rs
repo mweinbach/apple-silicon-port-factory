@@ -992,7 +992,6 @@ pub unsafe extern "win64" fn GetTextExtentPoint32A(hdc: usize, s: LPCSTR, n: i32
 }
 
 pub unsafe extern "win64" fn GetDeviceCaps(hdc: usize, index: i32) -> i32 {
-    let _ = hdc;
     let displays = crate::macos::display::get();
     let primary = &displays.monitors[0];
     let mon = primary.rect;
@@ -1043,7 +1042,18 @@ pub unsafe extern "win64" fn GetDeviceCaps(hdc: usize, index: i32) -> i32 {
         117 => mon.height(),                                         // DESKTOPVERTRES
         118 => mon.width(),                                          // DESKTOPHORZRES
         119 => 0,                                                    // BLTALIGNMENT
-        120 => 0x0001 | 0x0002,                                      // SHADEBLENDCAPS (SB_CONST_ALPHA | SB_PIXEL_ALPHA)
+        120 => {
+            // SHADEBLENDCAPS: only advertise SB_CONST_ALPHA | SB_PIXEL_ALPHA when this DC
+            // has real bitmap pixel backing supported by GdiAlphaBlend; window/display DCs
+            // without a pixel surface report SB_NONE (0) honestly.
+            let m = objs().lock().unwrap();
+            match m.get(&hdc) {
+                Some(Obj::Dc(dc)) if matches!(m.get(&dc.bitmap), Some(Obj::Bitmap(_))) => {
+                    0x0001 | 0x0002
+                }
+                _ => 0,
+            }
+        }
         121 => 0,                                                    // COLORMGMTCAPS (CM_NONE)
         _ => 0,                                                      // Windows returns 0 for unknown indices
     }
@@ -2359,20 +2369,32 @@ pub unsafe extern "win64" fn GdiAlphaBlend(
 
     let m = objs().lock().unwrap();
     let Some(Obj::Dc(dst_dc)) = m.get(&hdc_dest) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
     let Some(Obj::Dc(src_dc)) = m.get(&hdc_src) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
+        log::warn!(
+            "GdiAlphaBlend: destination DC {hdc_dest:#x} lacks bitmap backing (window={:#x}); failing with ERROR_NOT_SUPPORTED",
+            dst_dc.window
+        );
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+        return FALSE;
+    };
+    let Some(Obj::Bitmap(src_bm)) = m.get(&src_dc.bitmap) else {
+        log::warn!(
+            "GdiAlphaBlend: source DC {hdc_src:#x} lacks bitmap backing (window={:#x}); failing with ERROR_NOT_SUPPORTED",
+            src_dc.window
+        );
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
         return FALSE;
     };
     if w_dest == 0 || h_dest == 0 || w_src == 0 || h_src == 0 {
         return TRUE;
     }
-    let Some(Obj::Bitmap(dst_bm)) = m.get(&dst_dc.bitmap) else {
-        return TRUE;
-    };
-    let Some(Obj::Bitmap(src_bm)) = m.get(&src_dc.bitmap) else {
-        return TRUE;
-    };
 
     if x_src < 0
         || y_src < 0
@@ -3233,21 +3255,25 @@ mod tests {
             assert!(GetDeviceCaps(0, 88) >= 96); // LOGPIXELSX
             assert_eq!(GetDeviceCaps(0, 108), 24); // COLORRES
             assert!(GetDeviceCaps(0, 116) >= 30); // VREFRESH
-            assert_eq!(GetDeviceCaps(0, 120), 0x0001 | 0x0002); // SHADEBLENDCAPS == SB_CONST_ALPHA | SB_PIXEL_ALPHA
+            assert_eq!(GetDeviceCaps(0, 120), 0); // SHADEBLENDCAPS == SB_NONE on display/unbacked DC
+            let win_dc = window_dc(0x43210);
+            assert_eq!(GetDeviceCaps(win_dc, 120), 0); // SHADEBLENDCAPS == SB_NONE on window DC without bitmap backing
             assert_eq!(GetDeviceCaps(0, 9999), 0); // unknown index -> 0
 
             // Selecting a 64x32 24bpp DIB into a compatible memory DC must NOT override the
             // display device capabilities reported by GetDeviceCaps (bitmap dimensions come
-            // from GetObject instead).
+            // from GetObject instead), while enabling bitmap-backed SHADEBLENDCAPS.
             let screen_w = GetDeviceCaps(0, 8);
             let screen_h = GetDeviceCaps(0, 10);
             let screen_mm_w = GetDeviceCaps(0, 4);
             let screen_mm_h = GetDeviceCaps(0, 6);
             let dc = CreateCompatibleDC(0);
+            assert_eq!(GetDeviceCaps(dc, 120), 0); // unbacked memory DC reports SB_NONE
             let bmi = make_bmi_header(64, -32, 24);
             let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
             let hbm = CreateDIBSection(dc, bmi.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
             let old = SelectObject(dc, hbm);
+            assert_eq!(GetDeviceCaps(dc, 120), 0x0001 | 0x0002); // SB_CONST_ALPHA | SB_PIXEL_ALPHA once bitmap-backed
             assert_eq!(GetDeviceCaps(dc, 8), screen_w);
             assert_eq!(GetDeviceCaps(dc, 10), screen_h);
             assert_eq!(GetDeviceCaps(dc, 4), screen_mm_w);
