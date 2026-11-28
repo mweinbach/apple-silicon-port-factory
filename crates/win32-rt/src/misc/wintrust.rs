@@ -493,6 +493,8 @@ struct VerifiedAuthenticode {
     certs: Vec<VerifiedCert>,
     all_certs_der: Vec<Vec<u8>>,
     signer: VerifiedSigner,
+    /// Object digest algorithm OID from `SpcIndirectData.messageDigest` (e.g. PE Authenticode hash).
+    object_digest_alg_oid: Option<String>,
     timestamp: Option<VerifiedTimestamp>,
 }
 
@@ -1062,6 +1064,7 @@ fn verify_pe_pkcs7(
         certs: chain,
         all_certs_der,
         signer,
+        object_digest_alg_oid: Some(decode_oid_str(spc_alg_oid)),
         timestamp,
     })
 }
@@ -2151,6 +2154,7 @@ fn verify_standalone_pkcs7_inner(
             certs: chain_certs,
             all_certs_der: all_certs_der.clone(),
             signer,
+            object_digest_alg_oid: None,
             timestamp,
         },
         encap_content_type_oid,
@@ -2282,6 +2286,13 @@ unsafe fn verify_tsa_timestamp_chain(
     rc == ERROR_SUCCESS
 }
 
+fn is_strong_digest_oid(oid: &str) -> bool {
+    matches!(
+        oid,
+        "2.16.840.1.101.3.4.2.1" | "2.16.840.1.101.3.4.2.2" | "2.16.840.1.101.3.4.2.3"
+    )
+}
+
 unsafe fn verify_pkcs7_signer_chain_with_crypto_policy(
     verified: &VerifiedAuthenticode,
     all_certs_der: &[Vec<u8>],
@@ -2292,17 +2303,22 @@ unsafe fn verify_pkcs7_signer_chain_with_crypto_policy(
     generic_chain: Option<GenericChainPolicy>,
     p_crypto_policy: *const c_void,
 ) -> i32 {
-    if !p_crypto_policy.is_null()
-        && !matches!(
-            verified.signer.hash_alg_oid_str.as_str(),
-            "2.16.840.1.101.3.4.2.1" | "2.16.840.1.101.3.4.2.2" | "2.16.840.1.101.3.4.2.3"
-        )
-    {
-        log::warn!(
-            "WinVerifyTrust: rejected weak PKCS#7 SignerInfo digest {} under strong-sign pCryptoPolicy",
-            verified.signer.hash_alg_oid_str
-        );
-        return TRUST_E_BAD_DIGEST;
+    if !p_crypto_policy.is_null() {
+        if !is_strong_digest_oid(&verified.signer.hash_alg_oid_str) {
+            log::warn!(
+                "WinVerifyTrust: rejected weak PKCS#7 SignerInfo digest {} under strong-sign pCryptoPolicy",
+                verified.signer.hash_alg_oid_str
+            );
+            return TRUST_E_BAD_DIGEST;
+        }
+        if let Some(ref obj_oid) = verified.object_digest_alg_oid {
+            if !is_strong_digest_oid(obj_oid) {
+                log::warn!(
+                    "WinVerifyTrust: rejected weak SpcIndirectData PE digest {obj_oid} under strong-sign pCryptoPolicy"
+                );
+                return TRUST_E_BAD_DIGEST;
+            }
+        }
     }
     let Some(leaf) = verified.certs.first() else {
         return TRUST_E_NOSIGNATURE;
@@ -2556,12 +2572,14 @@ fn verify_ctl_membership(
     member_tag: Option<&str>,
     calculated_hash: Option<&[u8]>,
     member_bytes: Option<&[u8]>,
+    require_strong_digest: bool,
 ) -> Result<(), i32> {
     if calculated_hash.is_none() && member_bytes.is_none() {
         return Err(TRUST_E_NOSIGNATURE);
     }
     let entries = parse_ctl_entries(ctl_der).ok_or(TRUST_E_SUBJECT_FORM_UNKNOWN)?;
     let mut matched_tag = false;
+    let mut matched_weak_only = false;
     for entry in &entries {
         if let Some(tag) = member_tag {
             if !ctl_subject_id_matches_tag(entry.subject_id, &entry.digests, tag) {
@@ -2571,19 +2589,29 @@ fn verify_ctl_membership(
         }
         // Check SPC_INDIRECT_DATA DigestInfo entries first.
         for &(alg, expected_digest) in &entry.digests {
+            let strong = matches!(alg, Digest::Sha256 | Digest::Sha384 | Digest::Sha512);
             if let Some(calc) = calculated_hash {
                 if calc == expected_digest {
-                    return Ok(());
+                    if !require_strong_digest || strong {
+                        return Ok(());
+                    }
+                    matched_weak_only = true;
                 }
             }
             if let Some(bytes) = member_bytes {
                 if let Some(pe_hash) = compute_pe_authenticode_digest(bytes, alg) {
                     if pe_hash.as_slice() == expected_digest {
-                        return Ok(());
+                        if !require_strong_digest || strong {
+                            return Ok(());
+                        }
+                        matched_weak_only = true;
                     }
                 }
                 if alg.hash(bytes).as_slice() == expected_digest {
-                    return Ok(());
+                    if !require_strong_digest || strong {
+                        return Ok(());
+                    }
+                    matched_weak_only = true;
                 }
             }
         }
@@ -2591,12 +2619,15 @@ fn verify_ctl_membership(
         if entry.digests.is_empty() {
             if let Some(calc) = calculated_hash {
                 if calc == entry.subject_id {
-                    return Ok(());
+                    if !require_strong_digest || calc.len() >= 32 {
+                        return Ok(());
+                    }
+                    matched_weak_only = true;
                 }
             }
         }
     }
-    if matched_tag {
+    if matched_tag || matched_weak_only {
         Err(TRUST_E_BAD_DIGEST)
     } else {
         Err(TRUST_E_NOSIGNATURE)
@@ -3308,6 +3339,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 member_tag.as_deref(),
                 calc_hash,
                 member_bytes.as_deref(),
+                !p_crypto_policy.is_null(),
             ) {
                 return code;
             }
@@ -6616,6 +6648,97 @@ mod tests {
                 ),
                 ERROR_SUCCESS
             );
+
+            // 3f. Weak SpcIndirectData PE digest (SHA-1) wrapped inside a strong SHA-256 SignerInfo
+            //     with a 2048-bit RSA key must PASS without pCryptoPolicy and FAIL with
+            //     TRUST_E_BAD_DIGEST when pCryptoPolicy is set.
+            let pe_hash_sha1 = Digest::Sha1.hash_slices(&[
+                &base_pe[..0xD8],
+                &base_pe[0xDC..0x128],
+                &base_pe[0x130..0x200],
+            ]);
+            let sha1_alg = der_tlv(0x30, &[der_tlv(0x06, OID_SHA1), der_tlv(0x05, &[])].concat());
+            let spc_sha1_inner = [
+                der_tlv(0x30, &[der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x0F])].concat()),
+                der_tlv(0x30, &[sha1_alg, der_tlv(0x04, &pe_hash_sha1)].concat()),
+            ]
+            .concat();
+            let spc_sha1_seq = der_tlv(0x30, &spc_sha1_inner);
+            let spc_sha1_md = Digest::Sha256.hash(&spc_sha1_inner);
+            let aa_sha1_inner = [
+                der_tlv(0x30, &[der_tlv(0x06, OID_CONTENT_TYPE), der_tlv(0x31, &der_tlv(0x06, OID_SPC_INDIRECT_DATA))].concat()),
+                der_tlv(0x30, &[der_tlv(0x06, OID_MESSAGE_DIGEST), der_tlv(0x31, &der_tlv(0x04, &spc_sha1_md))].concat()),
+            ]
+            .concat();
+            let aa_sha1_hash = Digest::Sha256.hash(&der_tlv(0x31, &aa_sha1_inner));
+            let sig_sha1_obj = secondary_key.sign_pkcs1(Some(Digest::Sha256), &aa_sha1_hash).unwrap();
+            let si_sha1_obj = der_tlv(
+                0x30,
+                &[
+                    der_tlv(0x02, &[1]),
+                    der_tlv(0x30, &[mk_dn("NestedRootCA"), der_tlv(0x02, &[3])].concat()),
+                    sha256_alg.clone(),
+                    der_tlv(0xA0, &aa_sha1_inner),
+                    rsa_alg.clone(),
+                    der_tlv(0x04, &sig_sha1_obj),
+                ]
+                .concat(),
+            );
+            let nested_sha1_obj_p7 = der_tlv(
+                0x30,
+                &[
+                    der_tlv(0x06, OID_SIGNED_DATA),
+                    der_tlv(
+                        0xA0,
+                        &der_tlv(
+                            0x30,
+                            &[
+                                der_tlv(0x02, &[1]),
+                                der_tlv(0x31, &sha256_alg),
+                                der_tlv(0x30, &[der_tlv(0x06, OID_SPC_INDIRECT_DATA), der_tlv(0xA0, &spc_sha1_seq)].concat()),
+                                der_tlv(0xA0, &secondary_cert),
+                                der_tlv(0x31, &si_sha1_obj),
+                            ]
+                            .concat(),
+                        ),
+                    ),
+                ]
+                .concat(),
+            );
+            let sha1_obj_unauth = der_tlv(
+                0xA1,
+                &der_tlv(
+                    0x30,
+                    &[der_tlv(0x06, OID_NESTED_SIGNATURE), der_tlv(0x31, &nested_sha1_obj_p7)].concat(),
+                ),
+            );
+            let weak_obj_pe = embed_p7(&build_p7(2, &primary_cert, &primary_key, Some(&sha1_obj_unauth)));
+            let weak_obj_host = temp_dir.join("weak_spc_sha1.dll");
+            std::fs::write(&weak_obj_host, &weak_obj_pe).expect("write weak SpcIndirectData PE");
+            let weak_obj_w = crate::strings::to_wide_z(r"W:\weak_spc_sha1.dll");
+            std::ptr::write_unaligned(file_info.as_mut_ptr().add(0x08) as *mut *const u16, weak_obj_w.as_ptr());
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x04) as *mut u32, 1u32);
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x18) as *mut *const u8, std::ptr::null());
+            assert_eq!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                ERROR_SUCCESS,
+                "SHA-1 PE digest with SHA-256 SignerInfo should pass when pCryptoPolicy is NULL"
+            );
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x18) as *mut *const u8, strong_para.as_ptr());
+            assert_eq!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                TRUST_E_BAD_DIGEST,
+                "SHA-1 SpcIndirectData PE digest must be rejected under strong-sign pCryptoPolicy even when SignerInfo uses SHA-256"
+            );
+            std::ptr::write_unaligned(file_info.as_mut_ptr().add(0x08) as *mut *const u16, win_path_w.as_ptr());
             std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x18) as *mut *const u8, strong_para.as_ptr());
 
             // 4. Streamline `isSignedByNVIDIA` CryptoAPI pipeline:
