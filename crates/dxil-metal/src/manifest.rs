@@ -356,8 +356,15 @@ impl Manifest {
 
     /// Merges and deduplicates one or more Tier-1 shader manifest directories into `dst_dir`,
     /// copying only referenced valid DXIL and RTS0 blobs and writing `records.aw2m` atomically.
+    /// Resolves missing or corrupt blobs across all input manifests and returns an error if any
+    /// entry's required DXIL or root-signature blob cannot be resolved (never silently dropping
+    /// Tier-1 entries from an exported bundle).
     /// Returns `(entries_written, blobs_copied)`.
     pub fn export_portable(src_dirs: &[PathBuf], dst_dir: &Path) -> Result<(usize, usize), Error> {
+        let mut manifests = Vec::with_capacity(src_dirs.len());
+        for dir in src_dirs {
+            manifests.push(Self::load(dir)?);
+        }
         std::fs::create_dir_all(dst_dir).map_err(|e| io(dst_dir, e))?;
         let mut seen_keys = HashSet::new();
         let mut copied_dxil = HashSet::new();
@@ -366,32 +373,64 @@ impl Manifest {
         let mut entries_written = 0usize;
         let mut blobs_copied = 0usize;
 
-        for dir in src_dirs {
-            let m = Self::load(dir)?;
+        for m in &manifests {
             for e in &m.entries {
                 if seen_keys.contains(&e.key) {
                     continue;
                 }
-                let Ok(dxil_bytes) = m.dxil(e) else {
-                    continue;
+                let dxil_bytes = if copied_dxil.contains(&e.dxil_hash) {
+                    None
+                } else {
+                    let resolved = m.dxil(e).ok().or_else(|| {
+                        manifests.iter().find_map(|other| {
+                            (!std::ptr::eq(other, m))
+                                .then(|| other.dxil(e).ok())
+                                .flatten()
+                        })
+                    });
+                    let Some(bytes) = resolved else {
+                        return Err(Error::Io(format!(
+                            "{}: Tier-1 shader entry {:032x} references missing or corrupt DXIL blob {:032x}",
+                            m.dir.display(),
+                            e.key,
+                            e.dxil_hash
+                        )));
+                    };
+                    Some(bytes)
+                };
+                let resolve_rs = |h: u128| -> Result<Vec<u8>, Error> {
+                    m.root_signature_blob(h)
+                        .ok()
+                        .or_else(|| {
+                            manifests.iter().find_map(|other| {
+                                (!std::ptr::eq(other, m))
+                                    .then(|| other.root_signature_blob(h).ok())
+                                    .flatten()
+                            })
+                        })
+                        .ok_or_else(|| {
+                            Error::Io(format!(
+                                "{}: Tier-1 shader entry {:032x} references missing root signature blob {:032x}",
+                                m.dir.display(),
+                                e.key,
+                                h
+                            ))
+                        })
                 };
                 let rs_bytes = match e.root_signature {
-                    Some(h) if !copied_rs.contains(&h) => match m.root_signature_blob(h) {
-                        Ok(b) => Some((h, b)),
-                        Err(_) => continue,
-                    },
+                    Some(h) if !copied_rs.contains(&h) => Some((h, resolve_rs(h)?)),
                     _ => None,
                 };
                 let lrs_bytes = match e.local_root_signature {
-                    Some(h) if !copied_rs.contains(&h) && rs_bytes.as_ref().is_none_or(|(rh, _)| *rh != h) => {
-                        match m.root_signature_blob(h) {
-                            Ok(b) => Some((h, b)),
-                            Err(_) => continue,
-                        }
+                    Some(h)
+                        if !copied_rs.contains(&h)
+                            && rs_bytes.as_ref().is_none_or(|(rh, _)| *rh != h) =>
+                    {
+                        Some((h, resolve_rs(h)?))
                     }
                     _ => None,
                 };
-                if copied_dxil.insert(e.dxil_hash) {
+                if let Some(dxil_bytes) = dxil_bytes {
                     let dst_p = dxil_path(dst_dir, e.dxil_hash);
                     let valid_existing = std::fs::read(&dst_p)
                         .ok()
@@ -400,6 +439,7 @@ impl Manifest {
                         crate::cache::write_atomic(&dst_p, &dxil_bytes)
                             .map_err(|err| io(&dst_p, err))?;
                     }
+                    copied_dxil.insert(e.dxil_hash);
                     blobs_copied += 1;
                 }
                 if let Some((h, b)) = rs_bytes {
@@ -519,6 +559,74 @@ mod tests {
         assert_eq!(loaded.dxil(&loaded.entries[0]).unwrap(), new_dxil);
         let rs_h = loaded.entries[0].root_signature.unwrap();
         assert!(!loaded.root_signature_blob(rs_h).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_portable_recovers_cross_manifest_and_errors_on_missing_or_corrupt_blobs() {
+        let root = std::env::temp_dir().join(format!(
+            "dxil_manifest_export_strict_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src1 = root.join("src1");
+        let src2 = root.join("src2");
+        let dst = root.join("dst");
+
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![],
+            static_samplers: vec![],
+            flags: 0,
+        });
+        let dxil_bytes = b"DXBC-rt-visible-fn";
+        let dxil_h = hash128(dxil_bytes);
+        let rs_h = rs.hash();
+        let opts = CompileOptions::default();
+
+        {
+            let w1 = ManifestWriter::open(&src1).unwrap();
+            let req = CompileRequest::new(dxil_bytes, Some(&rs), &opts);
+            assert!(w1.record(&req).unwrap());
+        }
+        {
+            let w2 = ManifestWriter::open(&src2).unwrap();
+            let req = CompileRequest::new(dxil_bytes, Some(&rs), &opts);
+            assert!(w2.record(&req).unwrap());
+        }
+
+        // 1. Corrupt DXIL in src1 alone must fail export instead of silently dropping the entry.
+        std::fs::write(dxil_path(&src1, dxil_h), b"CORRUPT").unwrap();
+        let err = Manifest::export_portable(std::slice::from_ref(&src1), &dst)
+            .expect_err("corrupt DXIL must fail Tier-1 export");
+        assert!(format!("{err}").contains("missing or corrupt DXIL"));
+        assert!(!dst.join(RECORDS).exists());
+
+        // 2. Missing RS blob in src2 alone must also fail export.
+        let src_missing_rs = root.join("src_missing_rs");
+        {
+            let w = ManifestWriter::open(&src_missing_rs).unwrap();
+            let req = CompileRequest::new(dxil_bytes, Some(&rs), &opts);
+            assert!(w.record(&req).unwrap());
+        }
+        std::fs::remove_file(rs_path(&src_missing_rs, rs_h)).unwrap();
+        let err = Manifest::export_portable(std::slice::from_ref(&src_missing_rs), &dst)
+            .expect_err("missing RS blob must fail Tier-1 export");
+        assert!(format!("{err}").contains("missing root signature"));
+
+        // 3. Merging [src1 (corrupt DXIL), src2 (valid DXIL)] recovers cross-manifest and replaces
+        //    any corrupt blob already sitting in dst.
+        let dst_dxil = dxil_path(&dst, dxil_h);
+        std::fs::create_dir_all(dst_dxil.parent().unwrap()).unwrap();
+        std::fs::write(&dst_dxil, b"CORRUPT_DST").unwrap();
+
+        let (entries, blobs) = Manifest::export_portable(&[src1, src2], &dst).unwrap();
+        assert_eq!(entries, 1);
+        assert_eq!(blobs, 2);
+        let exported = Manifest::load(&dst).unwrap();
+        assert_eq!(exported.entries.len(), 1);
+        assert_eq!(exported.dxil(&exported.entries[0]).unwrap(), dxil_bytes);
 
         let _ = std::fs::remove_dir_all(&root);
     }

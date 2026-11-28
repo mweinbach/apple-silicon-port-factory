@@ -1775,13 +1775,39 @@ mod tests {
         );
 
         let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
-        opts.pso_manifest_dirs.push(src_pso);
+        opts.pso_manifest_dirs.push(src_pso.clone());
         opts.shader_manifest_dir = Some(src_sm);
         opts.export_bundle_dir = Some(dst);
         opts.inspect_only = true;
         assert!(
             run_pso_prewarm(&opts).is_err(),
             "run_pso_prewarm must fail when Tier-1 manifest export fails"
+        );
+
+        // Also verify a Tier-1 manifest referencing a missing DXIL blob fails bundle export
+        // instead of silently dropping Tier-1 entries.
+        let src_sm_missing = tmp.path().join("src_sm_missing");
+        let w = dxil_metal::manifest::ManifestWriter::open(&src_sm_missing).unwrap();
+        let req_dxil = b"DXBC_MISSING_T1_BLOB";
+        let compile_opts = dxil_metal::compiler::CompileOptions::default();
+        let req = dxil_metal::compiler::CompileRequest::new(req_dxil, None, &compile_opts);
+        assert!(w.record(&req).unwrap());
+        drop(w);
+        let dxil_hex = format!("{:032x}", hash128(req_dxil));
+        fs::remove_file(
+            src_sm_missing
+                .join("dxil")
+                .join(&dxil_hex[..2])
+                .join(format!("{dxil_hex}.dxil")),
+        )
+        .unwrap();
+
+        let dst_ok = tmp.path().join("dst_export_clean");
+        let err = export_portable_pso_bundle(&[src_pso], Some(&src_sm_missing), &dst_ok)
+            .expect_err("missing Tier-1 DXIL blob must fail bundle export");
+        assert!(
+            format!("{err:#}").contains("missing or corrupt DXIL"),
+            "unexpected error: {err:#}"
         );
     }
 
