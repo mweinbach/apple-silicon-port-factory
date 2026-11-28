@@ -81,6 +81,8 @@ pub fn usage() -> ! {
                                                 Generate a standalone, zero-dependency embeddable Rust crate\n\
            aot-prewarm [PE_FILE] [--manifest FILE] [--game-dir DIR] [--aot-dir DIR] [--max-funcs N] [--with-pso-prewarm [--pso-manifest DIR] [--verify]]\n\
                                                 Offline-precompile relocatable ARM64 .aot block caches (and optional Metal 4 PSOs) via port-runner\n\
+           aot-coverage [PE_OR_GAME_DIR...] [--report-json FILE] [--frame-breakdown FILE] [--aot-dir DIR] [--only SUBSTR] [--max-residuals N] [--strict] [--strict-arm64] [--json]\n\
+                                                Report per-module static AOT-mapped % + grouped residuals and runtime AOT-hit % + fallback/JIT residuals\n\
            pso-prewarm [GAME_DIR_OR_APP] [--manifest FILE] [--pso-manifest DIR] [--shader-manifest DIR] [--shader-cache DIR] [--pso-cache DIR] [--jobs N] [--verify | --verify-only] [--inspect [--verify-blobs]] [--export-bundle DIR_OR_APP] [--json]\n\
                                                 Inspect, export, offline-prewarm portable PsoManifest recipes into MTL4Archive, and verify 100% archive hits\n\
            aot-static-obj [PE_OR_AOT] --out <DIR_OR_O> [--platform ios|ios-sim|macos] [--manifest FILE] [--game-dir DIR] [--max-funcs N]\n\
