@@ -107,6 +107,17 @@ mod tests {
             assert_eq!(AlphaBlend(dst_dc, 0, 2, 1, 1, src_dc, 0, 2, 2, 1, ftn_opaque), TRUE);
             assert_eq!(GetPixel(dst_dc, 0, 2), 0x00FF_FFFF, "HALFTONE DC must still sample COLORONCOLOR");
 
+            // Same-bitmap overlapping rectangles must fail with ERROR_INVALID_PARAMETER
+            // without modifying destination pixels, while disjoint rectangles succeed.
+            SetPixel(dst_dc, 0, 3, 0x0000_00FF); // red
+            SetPixel(dst_dc, 1, 3, 0x00FF_0000); // blue
+            assert_eq!(AlphaBlend(dst_dc, 1, 3, 2, 1, dst_dc, 0, 3, 2, 1, ftn_const_half), FALSE);
+            assert_eq!(crate::teb::last_error(), crate::types::err::ERROR_INVALID_PARAMETER);
+            assert_eq!(GetPixel(dst_dc, 1, 3), 0x00FF_0000, "failed overlapping AlphaBlend must leave bitmap unchanged");
+            SetPixel(dst_dc, 2, 3, 0x0000_FF00); // green
+            assert_eq!(AlphaBlend(dst_dc, 2, 3, 1, 1, dst_dc, 0, 3, 1, 1, ftn_opaque), TRUE);
+            assert_eq!(GetPixel(dst_dc, 2, 3), 0x0000_00FF, "disjoint same-bitmap AlphaBlend must succeed");
+
             // Invalid BlendOp, BlendFlags, negative size, or out-of-bounds src rect must fail cleanly.
             assert_eq!(AlphaBlend(dst_dc, 0, 0, 1, 1, src_dc, 0, 0, 1, 1, 1), FALSE);
             assert_eq!(AlphaBlend(dst_dc, 0, 0, -1, 1, src_dc, 0, 0, 1, 1, ftn_const_half), FALSE);

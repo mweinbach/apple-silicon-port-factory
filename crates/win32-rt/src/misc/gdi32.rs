@@ -2392,6 +2392,23 @@ pub unsafe extern "win64" fn GdiAlphaBlend(
     let src_w = w_src as i64;
     let src_h = h_src as i64;
 
+    // Per Windows AlphaBlend contract, overlapping source and destination rectangles
+    // on the same bitmap must fail without modifying the bitmap.
+    if dst_dc.bitmap == src_dc.bitmap {
+        let dx0 = x_dest as i64;
+        let dx1 = dx0 + dst_w;
+        let dy0 = y_dest as i64;
+        let dy1 = dy0 + dst_h;
+        let sx0 = x_src as i64;
+        let sx1 = sx0 + src_w;
+        let sy0 = y_src as i64;
+        let sy1 = sy0 + src_h;
+        if dx0 < sx1 && sx0 < dx1 && dy0 < sy1 && sy0 < dy1 {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+
     // Clip to destination bounds before allocating the snapshot buffer so out-of-bounds
     // destination rects cannot cause unbounded allocations.
     let col_lo = (-x_dest as i64).max(0).min(dst_w);
