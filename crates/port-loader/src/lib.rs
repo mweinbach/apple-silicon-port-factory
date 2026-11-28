@@ -198,6 +198,9 @@ struct Args {
     call_export: Option<String>,
     prewarm_aot: bool,
     prewarm_shaders: bool,
+    pso_manifest_dirs: Vec<std::path::PathBuf>,
+    verify_pso_cache: bool,
+    prewarm_jobs: Option<usize>,
     emit_static_o: Option<std::path::PathBuf>,
     aot_to_o: Option<std::path::PathBuf>,
     out_path: Option<std::path::PathBuf>,
@@ -229,6 +232,9 @@ fn usage() -> ! {
            --knobs                 list all registered runtime knobs with effective values and provenance, then exit\n\
            --prewarm-aot           offline-precompile relocatable ARM64 .aot block caches for all mapped PEs and exit\n\
            --prewarm-shaders       precompile recorded Tier-1 shaders & Metal 4 PSOs for this GPU/OS build and exit\n\
+           --pso-manifest DIR      explicit portable PSO manifest directory (records.p2m + blobs/) for prewarm/verify\n\
+           --verify-pso-cache      validate 100% archive-only cache hits on a fresh PipelineCache (exit 4 on miss)\n\
+           --prewarm-jobs N        worker thread count for --prewarm-shaders / --verify-pso-cache\n\
            --emit-static-o DIR     offline-compile all mapped PEs into signed-ready ARM64 Mach-O .aot.o objects in DIR and exit\n\
            --aot-to-o FILE.aot     convert an existing v5 .aot cache file into an ARM64 Mach-O .o (use with --out FILE.o)\n\
            --out PATH              output path for --aot-to-o\n\
@@ -316,6 +322,9 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         call_export: None,
         prewarm_aot: false,
         prewarm_shaders: false,
+        pso_manifest_dirs: Vec::new(),
+        verify_pso_cache: false,
+        prewarm_jobs: None,
         emit_static_o: None,
         aot_to_o: None,
         out_path: None,
@@ -380,6 +389,21 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             }
             "--prewarm-aot" => a.prewarm_aot = true,
             "--prewarm-shaders" => a.prewarm_shaders = true,
+            "--pso-manifest" => {
+                a.pso_manifest_dirs
+                    .push(std::path::PathBuf::from(next_val(&mut it, "--pso-manifest")?));
+            }
+            "--verify-pso-cache" => a.verify_pso_cache = true,
+            "--prewarm-jobs" | "--jobs" => {
+                let raw = next_val(&mut it, "--prewarm-jobs")?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| usage_err(format!("invalid --prewarm-jobs value {raw:?}")))?;
+                if n == 0 {
+                    return Err(usage_err("--prewarm-jobs must be >= 1"));
+                }
+                a.prewarm_jobs = Some(n);
+            }
             "--emit-static-o" => {
                 a.emit_static_o = Some(std::path::PathBuf::from(next_val(&mut it, "--emit-static-o")?));
             }
@@ -1239,7 +1263,7 @@ fn apply_startup_manifest_knobs(
             }
         }
     }
-    if args.prewarm_aot || args.prewarm_shaders || args.emit_static_o.is_some() {
+    if args.prewarm_aot || args.prewarm_shaders || args.verify_pso_cache || args.emit_static_o.is_some() {
         std::env::set_var("PORT_HEADLESS", "1");
         std::env::set_var("AW2_HEADLESS", "1");
     } else if args.list_exports || args.call_export.is_some() || args.no_run {
@@ -1247,12 +1271,27 @@ fn apply_startup_manifest_knobs(
             std::env::set_var("PORT_HEADLESS", "1");
         }
     }
+    if let Some(first_pso_m) = args.pso_manifest_dirs.first() {
+        std::env::set_var("PORT_PSO_MANIFEST", first_pso_m);
+        std::env::set_var("AW2_PSO_MANIFEST", first_pso_m);
+    }
     if let Some(ref drive_c) = args.drive_c_dir {
         std::env::set_var("TRANSLATOR_HOME", drive_c);
         std::env::set_var("AW2_DRIVE_C", drive_c);
     }
     port_manifest::knobs::apply_manifest_and_aliases(manifest)
         .map_err(anyhow::Error::msg)?;
+
+    // Scope default writable shader & PSO manifests per game (`game.toml` `[app] id`) when the
+    // user did not override `PORT_PSO_MANIFEST` / `PORT_SHADER_MANIFEST`, preventing cross-game
+    // manifest pollution while keeping legacy shared defaults when no `game.toml` is active.
+    if let Some(app_id) = manifest
+        .and_then(|m| m.id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        d3d12_metal::metal::pso_manifest::scope_default_manifests_for_app_id(app_id);
+    }
 
     // Re-enforce mandatory process invariants so neither inherited env vars nor
     // `game.toml [knobs]` can disable child-process AOT isolation or static-PIC codegen.
@@ -1328,41 +1367,152 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     );
     x86_runtime::emu::set_fail_on_unimpl_op(fail_on_unimpl);
 
-    if args.prewarm_shaders {
-        let rep = d3d12_metal::metal::pso_manifest::prewarm_for_current_device(None, false)
+    if args.prewarm_shaders || args.verify_pso_cache {
+        let explicit_dirs = (!args.pso_manifest_dirs.is_empty())
+            .then_some(args.pso_manifest_dirs.as_slice());
+        let mut rep = if args.prewarm_shaders {
+            d3d12_metal::metal::pso_manifest::prewarm_for_current_device_dirs(
+                explicit_dirs,
+                args.prewarm_jobs,
+                false,
+            )
+            .map_err(anyhow::Error::msg)?
+        } else {
+            d3d12_metal::metal::pso_manifest::PrewarmReport::default()
+        };
+        if args.verify_pso_cache {
+            let ver = d3d12_metal::metal::pso_manifest::verify_cache_hits_for_current_device(
+                explicit_dirs,
+                args.prewarm_jobs,
+            )
             .map_err(anyhow::Error::msg)?;
+            if rep.device_identity.is_empty() {
+                rep.device_identity = ver.device_identity.clone();
+            }
+            rep.verified = Some(ver);
+        }
+        let prewarm_failed = args.prewarm_shaders && (rep.tier1_failed > 0 || rep.pso_failed > 0);
+        let verify_ok = rep.verified.as_ref().is_none_or(|v| v.passed());
+        let exit_code = if !verify_ok {
+            run_limits::exit_codes::VERIFICATION_FAILED
+        } else if prewarm_failed {
+            run_limits::exit_codes::RUNTIME_ERROR
+        } else {
+            run_limits::exit_codes::OK
+        };
         if args.json {
             #[cfg(feature = "cli")]
             {
                 use port_factory::json_output::{JsonEnvelope, JsonObj};
-                let data = JsonObj::new()
+                let mut obj = JsonObj::new()
                     .str("device_identity", rep.device_identity.clone())
                     .bool("was_cold_device", rep.was_cold_device)
+                    .usize("manifests_processed", rep.manifests_processed)
                     .usize("tier1_compiled", rep.tier1_compiled)
                     .usize("tier1_total", rep.tier1_total)
                     .usize("tier1_failed", rep.tier1_failed)
+                    .usize("tier1_cache_hits", rep.tier1_cache_hits)
+                    .usize("tier1_new_compiles", rep.tier1_new_compiles)
                     .usize("pso_compiled", rep.pso_compiled)
                     .usize("pso_total", rep.pso_total)
                     .usize("pso_failed", rep.pso_failed)
+                    .usize("pso_archive_hits", rep.pso_archive_hits)
+                    .usize("pso_memory_hits", rep.pso_memory_hits)
+                    .usize("pso_new_compiles", rep.pso_new_compiles)
                     .opt_str(
                         "archive_written",
                         rep.archive_written.as_ref().map(|p| p.display().to_string()),
                     )
-                    .u64("elapsed_ms", rep.elapsed_ms)
-                    .build();
-                run_limits::write_json_stdout(&JsonEnvelope::ok("port-runner", data).to_json_pretty());
+                    .u64("elapsed_ms", rep.elapsed_ms);
+                if let Some(ref v) = rep.verified {
+                    obj = obj.val(
+                        "verify",
+                        JsonObj::new()
+                            .bool("passed", v.passed())
+                            .usize("archives_loaded", v.archives_loaded)
+                            .usize("indexed_keys", v.indexed_keys)
+                            .usize("pso_total", v.pso_total)
+                            .usize("pso_hits", v.pso_hits)
+                            .usize("pso_misses", v.pso_misses)
+                            .u64("archive_hits", v.archive_hits)
+                            .u64("memory_hits", v.memory_hits)
+                            .u64("compiles", v.compiles)
+                            .usize("tier1_total", v.tier1_total)
+                            .usize("tier1_hits", v.tier1_hits)
+                            .usize("tier1_misses", v.tier1_misses)
+                            .u64("tier1_compiles", v.tier1_compiles)
+                            .u64("elapsed_ms", v.elapsed_ms)
+                            .build(),
+                    );
+                }
+                let err_msg = if !verify_ok {
+                    Some("PSO archive cache verification reported misses or compiles".to_string())
+                } else if prewarm_failed {
+                    Some(format!(
+                        "shader/PSO prewarm reported {} Tier-1 and {} PSO failure(s)",
+                        rep.tier1_failed, rep.pso_failed
+                    ))
+                } else {
+                    None
+                };
+                run_limits::write_json_stdout(
+                    &JsonEnvelope::with_status("port-runner", exit_code, obj.build(), err_msg)
+                        .to_json_pretty(),
+                );
+            }
+            if exit_code != run_limits::exit_codes::OK {
+                std::process::exit(exit_code);
             }
             return Ok(());
         }
         println!("=== Metal 4 Shader & PSO Prewarm Summary ===");
         println!("  Device / OS      : {}", if rep.device_identity.is_empty() { "(no manifests found)" } else { &rep.device_identity });
-        println!("  Cold Device      : {}", rep.was_cold_device);
-        println!("  Tier-1 Shaders   : {}/{} ready ({} failed)", rep.tier1_compiled, rep.tier1_total, rep.tier1_failed);
-        println!("  Metal 4 PSOs     : {}/{} compiled ({} failed)", rep.pso_compiled, rep.pso_total, rep.pso_failed);
-        if let Some(p) = &rep.archive_written {
-            println!("  Archive Written  : {}", p.display());
+        if args.prewarm_shaders {
+            println!("  Cold Device      : {}", rep.was_cold_device);
+            println!(
+                "  Tier-1 Shaders   : {}/{} ready (cache_hits={}, new_compiles={}, failed={})",
+                rep.tier1_compiled,
+                rep.tier1_total,
+                rep.tier1_cache_hits,
+                rep.tier1_new_compiles,
+                rep.tier1_failed
+            );
+            println!(
+                "  Metal 4 PSOs     : {}/{} ready (archive_hits={}, memory_hits={}, new_compiles={}, failed={})",
+                rep.pso_compiled,
+                rep.pso_total,
+                rep.pso_archive_hits,
+                rep.pso_memory_hits,
+                rep.pso_new_compiles,
+                rep.pso_failed
+            );
+            if let Some(p) = &rep.archive_written {
+                println!("  Archive Written  : {}", p.display());
+            }
+            println!("  Elapsed          : {} ms", rep.elapsed_ms);
         }
-        println!("  Elapsed          : {} ms", rep.elapsed_ms);
+        if let Some(ref v) = rep.verified {
+            println!(
+                "  Archive Verify   : {} (pso {}/{} hit, {} miss; tier1 {}/{} hit, {} miss; archives={}, indexed_keys={}, archive_hits={}, memory_hits={}, compiles={}, tier1_compiles={}, {} ms)",
+                if v.passed() { "PASS" } else { "FAIL" },
+                v.pso_hits,
+                v.pso_total,
+                v.pso_misses,
+                v.tier1_hits,
+                v.tier1_total,
+                v.tier1_misses,
+                v.archives_loaded,
+                v.indexed_keys,
+                v.archive_hits,
+                v.memory_hits,
+                v.compiles,
+                v.tier1_compiles,
+                v.elapsed_ms
+            );
+        }
+        if exit_code != run_limits::exit_codes::OK {
+            std::process::exit(exit_code);
+        }
         return Ok(());
     }
 
@@ -2155,8 +2305,25 @@ mod tests {
 
     #[test]
     fn parse_prewarm_shaders_flag() {
-        let a = parse_args_from(["--prewarm-shaders"].into_iter().map(String::from));
+        let a = parse_args_from(
+            [
+                "--prewarm-shaders",
+                "--pso-manifest",
+                "/tmp/pso_manifest",
+                "--verify-pso-cache",
+                "--prewarm-jobs",
+                "6",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
         assert!(a.prewarm_shaders);
+        assert!(a.verify_pso_cache);
+        assert_eq!(
+            a.pso_manifest_dirs,
+            vec![std::path::PathBuf::from("/tmp/pso_manifest")]
+        );
+        assert_eq!(a.prewarm_jobs, Some(6));
         assert!(!a.prewarm_aot);
     }
 
