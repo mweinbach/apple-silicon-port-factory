@@ -282,10 +282,35 @@ fn is_app_bundle_dir(p: &Path) -> bool {
         && p.join("Contents").is_dir()
 }
 
-fn load_app_id_from_manifest(path: &Path) -> Option<String> {
+fn load_game_manifest(path: &Path) -> Option<GameManifest> {
     let text = fs::read_to_string(path).ok()?;
-    let m = GameManifest::parse(&text);
-    m.id.filter(|s| !s.trim().is_empty())
+    Some(GameManifest::parse(&text))
+}
+
+fn non_disabled_path(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("off") {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+/// Resolves a path knob using runtime precedence (`env > game.toml [knobs]`).
+/// Explicit env disable (`0` / `off` / empty) overrides `game.toml` and returns `None`.
+fn effective_knob_path(
+    primary_env: &str,
+    legacy_env: &str,
+    manifest: Option<&GameManifest>,
+) -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os(primary_env).or_else(|| std::env::var_os(legacy_env)) {
+        return non_disabled_path(&v.to_string_lossy());
+    }
+    let knobs = &manifest?.knobs;
+    knobs
+        .get(primary_env)
+        .or_else(|| knobs.get(legacy_env))
+        .and_then(|s| non_disabled_path(s))
 }
 
 fn push_unique_manifest_dir(pso_dirs: &mut Vec<PathBuf>, d: PathBuf) {
@@ -294,18 +319,22 @@ fn push_unique_manifest_dir(pso_dirs: &mut Vec<PathBuf>, d: PathBuf) {
     }
 }
 
-/// Resolved target identity, manifest paths, and optional input `.app` shader cache root.
+/// Resolved target identity, manifest paths, effective cache roots, and optional input `.app`
+/// shader cache root.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedManifestInputs {
     pub app_id: Option<String>,
     pub manifest_toml: Option<PathBuf>,
     pub app_bundle_shader_cache: Option<PathBuf>,
+    pub shader_cache_root: PathBuf,
+    pub pso_cache_root: PathBuf,
     pub pso_dirs: Vec<PathBuf>,
     pub shader_manifest_dir: Option<PathBuf>,
 }
 
-/// Resolves target `app_id`, PSO manifest director(ies), optional input `.app` shader cache root,
-/// and optional Tier-1 shader manifest dir.
+/// Resolves target `app_id`, effective cache roots (honoring `CLI > env > game.toml [knobs] >
+/// default`), PSO manifest director(ies), optional input `.app` shader cache root, and optional
+/// Tier-1 shader manifest dir.
 pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManifestInputs> {
     let mut resolved_manifest_toml = opts.manifest_path.clone();
     let mut app_bundle_shader_cache: Option<PathBuf> = None;
@@ -325,18 +354,32 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
         }
     }
 
-    let app_id = resolved_manifest_toml
+    let parsed_manifest = resolved_manifest_toml
         .as_deref()
-        .and_then(load_app_id_from_manifest);
+        .and_then(load_game_manifest);
+    let app_id = parsed_manifest
+        .as_ref()
+        .and_then(|m| m.id.clone())
+        .filter(|s| !s.trim().is_empty());
 
     let shader_cache_root = opts
         .shader_cache_dir
         .clone()
-        .unwrap_or_else(WinFs::default_shader_cache_dir);
+        .or_else(|| {
+            effective_knob_path(
+                "PORT_SHADER_CACHE",
+                "AW2_SHADER_CACHE",
+                parsed_manifest.as_ref(),
+            )
+        })
+        .unwrap_or_else(|| WinFs::default_translator_root().join("ShaderCache"));
     let pso_cache_root = opts
         .pso_cache_dir
         .clone()
-        .unwrap_or_else(|| default_pso_cache_root(opts.shader_cache_dir.as_deref()));
+        .or_else(|| {
+            effective_knob_path("PORT_PSO_CACHE", "AW2_PSO_CACHE", parsed_manifest.as_ref())
+        })
+        .unwrap_or_else(|| shader_cache_root.join("pso"));
 
     let mut pso_dirs: Vec<PathBuf> = Vec::new();
 
@@ -360,11 +403,12 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
             }
         }
         if pso_dirs.is_empty() {
-            if let Some(v) = std::env::var_os("PORT_PSO_MANIFEST")
-                .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
-                .filter(|v| !v.is_empty() && v != "0" && v != "off")
-            {
-                push_unique_manifest_dir(&mut pso_dirs, PathBuf::from(v));
+            if let Some(p) = effective_knob_path(
+                "PORT_PSO_MANIFEST",
+                "AW2_PSO_MANIFEST",
+                parsed_manifest.as_ref(),
+            ) {
+                push_unique_manifest_dir(&mut pso_dirs, p);
             }
         }
         if pso_dirs.is_empty() {
@@ -388,6 +432,14 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
     } else if let Some(ref sc) = app_bundle_shader_cache {
         let cand = sc.join("manifest");
         cand.join("records.aw2m").is_file().then_some(cand)
+    } else if let Some(p) = effective_knob_path(
+        "PORT_SHADER_MANIFEST",
+        "AW2_SHADER_MANIFEST",
+        parsed_manifest.as_ref(),
+    )
+    .filter(|p| p.join("records.aw2m").is_file())
+    {
+        Some(p)
     } else if let Some(ref id) = app_id {
         discover_per_game_shader_manifest(&shader_cache_root, id)
     } else {
@@ -399,6 +451,8 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
         app_id,
         manifest_toml: resolved_manifest_toml,
         app_bundle_shader_cache,
+        shader_cache_root,
+        pso_cache_root,
         pso_dirs,
         shader_manifest_dir,
     })
@@ -593,6 +647,8 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
         app_id,
         manifest_toml: resolved_manifest_toml,
         app_bundle_shader_cache,
+        shader_cache_root: host_shader_cache,
+        pso_cache_root: host_pso_cache,
         pso_dirs,
         shader_manifest_dir,
     } = resolve_manifest_inputs(opts)?;
@@ -681,15 +737,6 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
         cmd.arg("--prewarm-jobs").arg(n.to_string());
     }
     cmd.arg("--json");
-
-    let host_shader_cache = opts
-        .shader_cache_dir
-        .clone()
-        .unwrap_or_else(WinFs::default_shader_cache_dir);
-    let host_pso_cache = opts
-        .pso_cache_dir
-        .clone()
-        .unwrap_or_else(|| default_pso_cache_root(opts.shader_cache_dir.as_deref()));
 
     if let Some(ref exported_sc) = report.exported_to {
         // Route portable Tier-1 `.aw2s` shader cache entries directly into the exported bundle
@@ -1234,5 +1281,84 @@ mod tests {
                 host_sc.display()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_knobs_resolve_cache_roots_and_export_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::create_unique("pso_manifest_knobs").unwrap();
+        let knob_sc = tmp.path().join("knob_sc");
+        let knob_pso = tmp.path().join("knob_pso");
+        let per_game_pso = per_game_manifest_dir(&knob_pso, "knob-game");
+        write_sample_manifest(&per_game_pso);
+        let per_game_shader = per_game_shader_manifest_dir(&knob_sc, "knob-game");
+        fs::create_dir_all(&per_game_shader).unwrap();
+        fs::write(per_game_shader.join("records.aw2m"), b"").unwrap();
+
+        let manifest_toml = tmp.path().join("game.toml");
+        fs::write(
+            &manifest_toml,
+            format!(
+                "[app]\nid = \"knob-game\"\nname = \"Knob\"\nexe = \"Knob.exe\"\n\n\
+                 [knobs]\nPORT_SHADER_CACHE = \"{}\"\nPORT_PSO_CACHE = \"{}\"\n",
+                knob_sc.display(),
+                knob_pso.display()
+            ),
+        )
+        .unwrap();
+
+        let _env = EnvGuard::set(&[
+            ("PORT_SHADER_CACHE", None),
+            ("AW2_SHADER_CACHE", None),
+            ("PORT_PSO_CACHE", None),
+            ("AW2_PSO_CACHE", None),
+            ("PORT_PSO_MANIFEST", None),
+            ("AW2_PSO_MANIFEST", None),
+            ("PORT_SHADER_MANIFEST", None),
+            ("AW2_SHADER_MANIFEST", None),
+        ]);
+
+        let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        opts.manifest_path = Some(manifest_toml.clone());
+        let resolved = resolve_manifest_inputs(&opts).unwrap();
+        assert_eq!(resolved.shader_cache_root, knob_sc);
+        assert_eq!(resolved.pso_cache_root, knob_pso);
+        assert_eq!(resolved.pso_dirs, vec![per_game_pso]);
+        assert_eq!(resolved.shader_manifest_dir, Some(per_game_shader));
+
+        // `--export-bundle` must use the manifest's effective cache roots as host fallback / PSO root.
+        let out_app = tmp.path().join("KnobOut.app");
+        fs::create_dir_all(out_app.join("Contents/Resources")).unwrap();
+        let env_dump = tmp.path().join("knob_env.txt");
+        let fake_runner = tmp.path().join("fake-knob-runner.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'SC=%s\\nFB=%s\\nPSO=%s\\n' \"$PORT_SHADER_CACHE\" \"$PORT_SHADER_CACHE_FALLBACK\" \"$PORT_PSO_CACHE\" > \"{}\"\n\
+             printf '{{\"schema_version\":1,\"command\":\"port-runner\",\"status\":\"ok\",\"exit_code\":0,\"data\":{{\"device_identity\":\"TestGPU\",\"was_cold_device\":false,\"manifests_processed\":1,\"tier1_compiled\":0,\"tier1_total\":0,\"tier1_failed\":0,\"tier1_cache_hits\":1,\"tier1_new_compiles\":0,\"pso_compiled\":1,\"pso_total\":1,\"pso_failed\":0,\"pso_archive_hits\":1,\"pso_memory_hits\":0,\"pso_new_compiles\":0,\"archive_written\":null,\"elapsed_ms\":1}}}}'\n",
+            env_dump.display()
+        );
+        fs::write(&fake_runner, script).unwrap();
+        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_runner, perms).unwrap();
+
+        opts.export_bundle_dir = Some(out_app);
+        opts.runner_override = Some(fake_runner);
+        let rep = run_pso_prewarm(&opts).unwrap();
+        assert_eq!(rep.runner_exit_code, 0);
+        let dumped = fs::read_to_string(&env_dump).unwrap();
+        assert!(dumped.contains(&format!("FB={}", knob_sc.display())), "{dumped}");
+        assert!(dumped.contains(&format!("PSO={}", knob_pso.display())), "{dumped}");
+
+        // Explicit CLI override takes precedence over `game.toml [knobs]`.
+        let cli_sc = tmp.path().join("cli_sc");
+        let mut cli_opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        cli_opts.manifest_path = Some(manifest_toml);
+        cli_opts.shader_cache_dir = Some(cli_sc.clone());
+        let cli_resolved = resolve_manifest_inputs(&cli_opts).unwrap();
+        assert_eq!(cli_resolved.shader_cache_root, cli_sc);
+        assert_eq!(cli_resolved.pso_cache_root, knob_pso);
     }
 }
