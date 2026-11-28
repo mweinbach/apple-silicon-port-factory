@@ -340,37 +340,6 @@ impl ShaderCache {
         self.fallback_entry_path(fallback_key).is_some_and(|p| p.exists())
     }
 
-    /// Copies the cached `.aw2s` entry for `key` (from primary disk cache, memory, or fallback
-    /// cache) into `dst_cache_root/<namespace>/<xx>/<hex>.aw2s`. Returns `Ok(Some(bytes_written))`
-    /// if the entry was found and copied, or `Ok(None)` if not cached.
-    pub fn copy_entry_to(&self, key: u128, dst_cache_root: &Path) -> Result<Option<u64>, Error> {
-        let hex = format!("{key:032x}");
-        let dst = dst_cache_root
-            .join(&self.namespace)
-            .join(&hex[..2])
-            .join(format!("{hex}.aw2s"));
-        if dst.is_file() {
-            let len = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
-            return Ok(Some(len));
-        }
-        if let Some(src) = self.entry_path(key).filter(|p| p.is_file()) {
-            let raw = std::fs::read(&src).map_err(|e| Error::Io(format!("{}: {e}", src.display())))?;
-            write_atomic(&dst, &raw).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
-            return Ok(Some(raw.len() as u64));
-        }
-        if let Some(s) = self.memory.read().unwrap().get(&key).cloned() {
-            let raw = encode_entry(&s);
-            write_atomic(&dst, &raw).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
-            return Ok(Some(raw.len() as u64));
-        }
-        if let Some(fb) = self.fallback_entry_path(key).filter(|p| p.is_file()) {
-            let raw = std::fs::read(&fb).map_err(|e| Error::Io(format!("{}: {e}", fb.display())))?;
-            write_atomic(&dst, &raw).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
-            return Ok(Some(raw.len() as u64));
-        }
-        Ok(None)
-    }
-
     pub fn stats(&self) -> CacheStats {
         let c = &self.counters;
         CacheStats {

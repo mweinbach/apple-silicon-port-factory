@@ -662,11 +662,36 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
     }
     cmd.arg("--json");
 
-    if let Some(ref sc) = opts.shader_cache_dir {
-        cmd.env("PORT_SHADER_CACHE", sc);
-    }
-    if let Some(ref pc) = opts.pso_cache_dir {
-        cmd.env("PORT_PSO_CACHE", pc);
+    let host_shader_cache = opts
+        .shader_cache_dir
+        .clone()
+        .unwrap_or_else(WinFs::default_shader_cache_dir);
+    let host_pso_cache = opts
+        .pso_cache_dir
+        .clone()
+        .unwrap_or_else(|| default_pso_cache_root(opts.shader_cache_dir.as_deref()));
+
+    if let Some(ref exported_sc) = report.exported_to {
+        // Route portable Tier-1 `.aw2s` shader cache entries directly into the exported bundle
+        // while keeping device-specific `MTL4Archive` PSOs strictly outside it on the host.
+        cmd.env("PORT_SHADER_CACHE", exported_sc);
+        cmd.env("PORT_PSO_CACHE", &host_pso_cache);
+        if opts.verify_only {
+            // Verify the exported bundle's own Tier-1 `.aw2s` entries rather than masking misses
+            // behind the host's cache.
+            cmd.env_remove("PORT_SHADER_CACHE_FALLBACK");
+        } else if host_shader_cache != *exported_sc {
+            // Seed from existing host `.aw2s` entries (which `ShaderCache` copies/re-keys into
+            // `PORT_SHADER_CACHE`) so already-converted shaders do not recompile.
+            cmd.env("PORT_SHADER_CACHE_FALLBACK", &host_shader_cache);
+        }
+    } else {
+        if let Some(ref sc) = opts.shader_cache_dir {
+            cmd.env("PORT_SHADER_CACHE", sc);
+        }
+        if let Some(ref pc) = opts.pso_cache_dir {
+            cmd.env("PORT_PSO_CACHE", pc);
+        }
     }
     if let Some(ref sm) = shader_manifest_dir {
         cmd.env("PORT_SHADER_MANIFEST", sm);
@@ -694,6 +719,19 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
     report.runner_exit_code = out.status.code().unwrap_or(1);
     report.runner = parse_runner_prewarm_json(&stdout);
 
+    if let Some(ref exported_sc) = report.exported_to {
+        ensure_zero_mtl4a_in_dir(exported_sc);
+        // When the caller explicitly passed a separate `--shader-cache`, mirror any newly
+        // compiled `.aw2s` entries back so both the bundle and explicit cache dir stay warm.
+        if !opts.verify_only {
+            if let Some(ref explicit_sc) = opts.shader_cache_dir {
+                if explicit_sc != exported_sc {
+                    let _ = mirror_aw2s_entries(exported_sc, explicit_sc);
+                }
+            }
+        }
+    }
+
     if report.runner.is_none() && !out.status.success() {
         bail!(
             "port-runner pso-prewarm failed (exit {}): {}",
@@ -702,6 +740,55 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
         );
     }
     Ok(report)
+}
+
+/// Copies any missing portable `.aw2s` Tier-1 shader cache entries from `src_root` into
+/// `dst_root`, preserving `<converter_namespace>/<xx>/<hash>.aw2s` layout while ignoring `pso/`.
+fn mirror_aw2s_entries(src_root: &Path, dst_root: &Path) -> Result<usize> {
+    let mut copied = 0usize;
+    let Ok(rd) = fs::read_dir(src_root) else {
+        return Ok(0);
+    };
+    for entry in rd.flatten() {
+        let ns_dir = entry.path();
+        if !ns_dir.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(ns_name) = name.to_str() else {
+            continue;
+        };
+        if !ns_name.starts_with("ir") {
+            continue;
+        }
+        let Ok(buckets) = fs::read_dir(&ns_dir) else {
+            continue;
+        };
+        for bucket in buckets.flatten() {
+            let b_path = bucket.path();
+            if !b_path.is_dir() {
+                continue;
+            }
+            let dst_bucket = dst_root.join(ns_name).join(bucket.file_name());
+            let Ok(files) = fs::read_dir(&b_path) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let f_path = file.path();
+                if f_path.extension().and_then(|e| e.to_str()) != Some("aw2s") {
+                    continue;
+                }
+                let dst_file = dst_bucket.join(file.file_name());
+                if dst_file.is_file() {
+                    continue;
+                }
+                fs::create_dir_all(&dst_bucket)?;
+                fs::copy(&f_path, &dst_file)?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
 }
 
 /// Formats a human-readable summary of [`PsoPrewarmReport`].
@@ -904,5 +991,61 @@ mod tests {
         let found = discover_per_game_pso_manifest(&pso_root, "Spider-Man 2").unwrap();
         assert_eq!(found, dir);
         assert!(discover_per_game_pso_manifest(&pso_root, "other-game").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_bundle_routes_tier1_aw2s_into_bundle_and_keeps_mtl4a_outside() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::create_unique("pso_export_env").unwrap();
+        let src_manifest = tmp.path().join("recorded");
+        write_sample_manifest(&src_manifest);
+
+        let fake_app = tmp.path().join("Sample.app");
+        fs::create_dir_all(fake_app.join("Contents/Resources")).unwrap();
+        let host_sc = tmp.path().join("host_sc");
+        let host_pso = tmp.path().join("host_pso");
+        fs::create_dir_all(&host_sc).unwrap();
+        fs::create_dir_all(&host_pso).unwrap();
+
+        let env_dump = tmp.path().join("runner_env.txt");
+        let fake_runner = tmp.path().join("fake-port-runner.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'SC=%s\\nFB=%s\\nPSO=%s\\n' \"$PORT_SHADER_CACHE\" \"$PORT_SHADER_CACHE_FALLBACK\" \"$PORT_PSO_CACHE\" > \"{}\"\n\
+             mkdir -p \"$PORT_SHADER_CACHE/ir4.0.1-uuid-test/ab\"\n\
+             printf 'AW2S' > \"$PORT_SHADER_CACHE/ir4.0.1-uuid-test/ab/abcdef.aw2s\"\n\
+             mkdir -p \"$PORT_PSO_CACHE/dev\"\n\
+             printf 'MTL4' > \"$PORT_PSO_CACHE/dev/test.mtl4a\"\n\
+             printf '{{\"schema_version\":1,\"command\":\"port-runner\",\"status\":\"ok\",\"exit_code\":0,\"data\":{{\"device_identity\":\"TestGPU\",\"was_cold_device\":true,\"manifests_processed\":1,\"tier1_compiled\":1,\"tier1_total\":1,\"tier1_failed\":0,\"tier1_cache_hits\":0,\"tier1_new_compiles\":1,\"pso_compiled\":1,\"pso_total\":1,\"pso_failed\":0,\"pso_archive_hits\":0,\"pso_memory_hits\":0,\"pso_new_compiles\":1,\"archive_written\":null,\"elapsed_ms\":5}}}}'\n",
+            env_dump.display()
+        );
+        fs::write(&fake_runner, script).unwrap();
+        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_runner, perms).unwrap();
+
+        let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        opts.pso_manifest_dirs.push(src_manifest);
+        opts.shader_cache_dir = Some(host_sc.clone());
+        opts.pso_cache_dir = Some(host_pso.clone());
+        opts.export_bundle_dir = Some(fake_app.clone());
+        opts.runner_override = Some(fake_runner);
+
+        let rep = run_pso_prewarm(&opts).unwrap();
+        assert_eq!(rep.runner_exit_code, 0);
+        let bundle_sc = fake_app.join("Contents/Resources/ShaderCache");
+        let dumped = fs::read_to_string(&env_dump).unwrap();
+        assert!(dumped.contains(&format!("SC={}", bundle_sc.display())), "{dumped}");
+        assert!(dumped.contains(&format!("FB={}", host_sc.display())), "{dumped}");
+        assert!(dumped.contains(&format!("PSO={}", host_pso.display())), "{dumped}");
+
+        // Portable `.aw2s` landed inside the bundle AND mirrored to explicit host `--shader-cache`.
+        assert!(bundle_sc.join("ir4.0.1-uuid-test/ab/abcdef.aw2s").is_file());
+        assert!(host_sc.join("ir4.0.1-uuid-test/ab/abcdef.aw2s").is_file());
+        // Host `.mtl4a` stayed strictly outside `.app`.
+        assert!(host_pso.join("dev/test.mtl4a").is_file());
+        assert!(!bundle_sc.join("pso/dev/test.mtl4a").exists());
     }
 }

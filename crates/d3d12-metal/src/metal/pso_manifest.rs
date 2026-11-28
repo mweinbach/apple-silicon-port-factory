@@ -1111,6 +1111,27 @@ fn load_and_dedup_manifests(
             Err(e) => log::warn!(target: "d3d", "pso manifest: skip {}: {e}", dir.display()),
         }
     }
+    dedup_loaded_manifests(manifests)
+}
+
+fn load_and_dedup_manifests_strict(
+    manifest_dirs: &[PathBuf],
+) -> Result<(Vec<PsoManifest>, Vec<(usize, PsoManifestEntry)>), String> {
+    if manifest_dirs.is_empty() {
+        return Err("pso verify: no PSO manifest directories found to verify".to_string());
+    }
+    let mut manifests = Vec::with_capacity(manifest_dirs.len());
+    for dir in manifest_dirs {
+        let m = PsoManifest::load(dir)
+            .map_err(|e| format!("pso verify: failed to load manifest {}: {e}", dir.display()))?;
+        manifests.push(m);
+    }
+    Ok(dedup_loaded_manifests(manifests))
+}
+
+fn dedup_loaded_manifests(
+    manifests: Vec<PsoManifest>,
+) -> (Vec<PsoManifest>, Vec<(usize, PsoManifestEntry)>) {
     let mut seen = HashSet::new();
     let mut items: Vec<(usize, PsoManifestEntry)> = Vec::new();
     for (m_idx, m) in manifests.iter().enumerate() {
@@ -1292,11 +1313,10 @@ pub fn verify_cache_hits_in_dir(
         ..Default::default()
     };
 
-    let (manifests, items) = load_and_dedup_manifests(manifest_dirs);
+    let (manifests, items) = load_and_dedup_manifests_strict(manifest_dirs)?;
     report.pso_total = items.len();
     if items.is_empty() {
-        report.elapsed_ms = t0.elapsed().as_millis() as u64;
-        return Ok(report);
+        return Err("pso verify: loaded PSO manifest(s) contain 0 recipes to verify".to_string());
     }
 
     let shader_pipe = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
@@ -2100,6 +2120,50 @@ mod tests {
             !cache.is_manifest_prewarmed(broken_digest),
             "manifest with failed recipe must NOT be marked prewarmed"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strict_verify_fails_on_missing_or_unreadable_manifest() {
+        let Some(_dev) = crate::metal::device() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "d3d12_pso_verify_missing_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let pso_dir = root.join("pso_cache");
+        let missing_dir = root.join("does_not_exist");
+        let empty_dir = root.join("empty_manifest");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(empty_dir.join(RECORDS_FILE), b"").unwrap();
+
+        // Missing manifest directory must return Err (never vacuous PASS).
+        let err_missing = verify_cache_hits_in_dir(&pso_dir, std::slice::from_ref(&missing_dir), 1)
+            .expect_err("missing manifest must fail strict verification");
+        assert!(err_missing.contains("failed to load manifest"), "{err_missing}");
+
+        // Empty manifest list must return Err.
+        let err_none = verify_cache_hits_in_dir(&pso_dir, &[], 1)
+            .expect_err("empty manifest list must fail strict verification");
+        assert!(err_none.contains("no PSO manifest"), "{err_none}");
+
+        // Manifest with 0 recipes must return Err.
+        let err_empty = verify_cache_hits_in_dir(&pso_dir, std::slice::from_ref(&empty_dir), 1)
+            .expect_err("zero-recipe manifest must fail strict verification");
+        assert!(err_empty.contains("0 recipes"), "{err_empty}");
+
+        // Mix of valid + missing manifest must also fail rather than silently skipping.
+        let valid_dir = root.join("valid_manifest");
+        let rs = cs_root_signature();
+        let w = PsoManifestWriter::open(&valid_dir).unwrap();
+        assert!(w.record_compute(&rs, b"DXBC-fake", true, true).unwrap());
+        drop(w);
+        let err_mixed = verify_cache_hits_in_dir(&pso_dir, &[valid_dir, missing_dir], 1)
+            .expect_err("missing sibling manifest must fail strict verification");
+        assert!(err_mixed.contains("failed to load manifest"), "{err_mixed}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
