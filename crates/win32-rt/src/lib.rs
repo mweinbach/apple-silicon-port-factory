@@ -164,6 +164,7 @@ pub fn has_native_va_registrar() -> bool {
 /// (`_beginthread`'s trampoline) are never refused as unregistered host `__TEXT`.
 pub fn register_internal_host_thunks() {
     ucrt::runtime::register_host_thunks();
+    slstub::register_host_thunks();
     misc::msvcp140::register_static_vtables();
     misc::mfc140u::register_static_vtables();
     misc::mediadecoders_windowsdesktop::register_static_vtables();
@@ -1391,6 +1392,31 @@ mod tests {
         let nvapi_unload = misc::nvapi64::nvapi_QueryInterface(misc::nvapi64::ID_NVAPI_UNLOAD);
         assert_ne!(nvapi_unload, 0);
         assert!(audit_guest_callable(nvapi_unload, "nvapi_QueryInterface").is_ok());
+
+        // Streamline DLSS feature functions returned by slGetFeatureFunction are registered
+        // both on startup and lazily when queried, so ARM64 guests can call them directly.
+        unsafe {
+            assert_eq!(slstub::slInit(std::ptr::null(), 0), slstub::result::OK);
+            // Clear the test registry to verify slGetFeatureFunction itself registers on demand.
+            REG.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(HashSet::clear);
+            for name in [
+                c"slDLSSGetOptimalSettings",
+                c"slDLSSSetOptions",
+                c"slDLSSGetState",
+            ] {
+                let mut fn_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+                assert_eq!(
+                    slstub::slGetFeatureFunction(slstub::K_FEATURE_DLSS, name.as_ptr(), &mut fn_ptr),
+                    slstub::result::OK
+                );
+                assert!(!fn_ptr.is_null());
+                assert!(
+                    audit_guest_callable(fn_ptr as usize, "slGetFeatureFunction").is_ok(),
+                    "slGetFeatureFunction({name:?}) must register its returned host pointer"
+                );
+            }
+            assert_eq!(slstub::slShutdown(), slstub::result::OK);
+        }
 
         // Restore previous globals so other serial tests stay isolated.
         UNREGISTERED_HOST_TEXT_CHECKER.store(prev_chk, Ordering::Release);

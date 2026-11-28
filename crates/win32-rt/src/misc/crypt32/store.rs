@@ -9,7 +9,7 @@ use super::chain::{
 };
 use crate::handles::HandleTable;
 use crate::misc::wintrust::{
-    self, CertContext, CertInfo, CertPublicKeyInfo, CmsgSignerInfo, CryptAlgId, CryptDataBlob,
+    self, CertContext, CertInfo, CertPublicKeyInfo, CryptDataBlob,
     OwnedCertContext, ParsedPkcs7Info,
 };
 use crate::types::*;
@@ -53,6 +53,7 @@ pub(super) const CERT_FIND_ISSUER_OF: u32 = 0x000C_0000;
 pub(super) const CERT_FIND_EXISTING: u32 = 0x000D_0000;
 
 pub(super) const CERT_STORE_PROV_MEMORY: usize = 2;
+pub(super) const CERT_STORE_PROV_PKCS7: usize = 5;
 pub(super) const CERT_STORE_PROV_SYSTEM_A: usize = 9;
 pub(super) const CERT_STORE_PROV_SYSTEM_W: usize = 10;
 pub(super) const CERT_STORE_PROV_COLLECTION: usize = 11;
@@ -861,6 +862,40 @@ pub(super) unsafe fn cert_open_store_with_flags_impl(
             },
         );
         return id as *mut c_void;
+    }
+
+    let is_pkcs7 = prov == CERT_STORE_PROV_PKCS7
+        || prov_str
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("PKCS7"));
+    if is_pkcs7 {
+        const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310B;
+        if pv_para.is_null() {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
+        let blob = std::ptr::read_unaligned(pv_para as *const CryptDataBlob);
+        if blob.pb_data.is_null() || blob.cb_data == 0 {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
+        let bytes = std::slice::from_raw_parts(blob.pb_data, blob.cb_data as usize);
+        let Some(parsed) = wintrust::parse_standalone_pkcs7_info(bytes) else {
+            crate::teb::set_last_error(CRYPT_E_ASN1_BADTAG);
+            return std::ptr::null_mut();
+        };
+        let store = cert_open_store_with_flags_impl(
+            CERT_STORE_PROV_MEMORY as *const u8,
+            dw_flags,
+            std::ptr::null(),
+        );
+        if store.is_null() {
+            return std::ptr::null_mut();
+        }
+        for der in &parsed.certs_der {
+            let _ = add_der_to_store(store, der, CERT_STORE_ADD_ALWAYS, std::ptr::null_mut());
+        }
+        return store;
     }
 
     let is_system_a = prov == CERT_STORE_PROV_SYSTEM_A
@@ -1996,106 +2031,20 @@ pub(super) unsafe fn crypt_msg_get_param_impl(
                 crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
                 return FALSE;
             };
-            let mut serial_le = signer.serial_be.clone();
-            serial_le.reverse();
-            let hash_oid = signer.hash_alg_oid_str.as_bytes();
-            let enc_oid = signer.enc_alg_oid_str.as_bytes();
-            let hdr_sz = std::mem::size_of::<CmsgSignerInfo>();
-            let total = hdr_sz
-                + signer.issuer_raw.len()
-                + serial_le.len()
-                + hash_oid.len()
-                + 1
-                + enc_oid.len()
-                + 1
-                + signer.encrypted_hash.len();
-            let need = total as u32;
-            if pv_data.is_null() {
-                unsafe { std::ptr::write_unaligned(pcb_data, need) };
-                return TRUE;
-            }
-            let cap = unsafe { std::ptr::read_unaligned(pcb_data) };
-            if cap < need {
-                unsafe { std::ptr::write_unaligned(pcb_data, need) };
-                crate::teb::set_last_error(err::ERROR_MORE_DATA);
-                return FALSE;
-            }
+            // Decode the full SignerInfo DER (including AuthAttrs and UnauthAttrs such as
+            // OID_NESTED_SIGNATURE 1.3.6.1.4.1.311.2.4.1) via PKCS7_SIGNER_INFO, matching pkcs.rs.
             unsafe {
-                let base = pv_data as *mut u8;
-                let mut off = hdr_sz;
-
-                let issuer_ptr = base.add(off);
-                std::ptr::copy_nonoverlapping(
-                    signer.issuer_raw.as_ptr(),
-                    issuer_ptr,
-                    signer.issuer_raw.len(),
-                );
-                off += signer.issuer_raw.len();
-
-                let serial_ptr = base.add(off);
-                std::ptr::copy_nonoverlapping(serial_le.as_ptr(), serial_ptr, serial_le.len());
-                off += serial_le.len();
-
-                let hash_oid_ptr = base.add(off);
-                std::ptr::copy_nonoverlapping(hash_oid.as_ptr(), hash_oid_ptr, hash_oid.len());
-                std::ptr::write_unaligned(hash_oid_ptr.add(hash_oid.len()), 0);
-                off += hash_oid.len() + 1;
-
-                let enc_oid_ptr = base.add(off);
-                std::ptr::copy_nonoverlapping(enc_oid.as_ptr(), enc_oid_ptr, enc_oid.len());
-                std::ptr::write_unaligned(enc_oid_ptr.add(enc_oid.len()), 0);
-                off += enc_oid.len() + 1;
-
-                let enc_hash_ptr = base.add(off);
-                if !signer.encrypted_hash.is_empty() {
-                    std::ptr::copy_nonoverlapping(
-                        signer.encrypted_hash.as_ptr(),
-                        enc_hash_ptr,
-                        signer.encrypted_hash.len(),
-                    );
-                }
-
-                let info = CmsgSignerInfo {
-                    dw_version: signer.version,
-                    issuer: CryptDataBlob {
-                        cb_data: signer.issuer_raw.len() as u32,
-                        pb_data: issuer_ptr,
-                    },
-                    serial_number: CryptDataBlob {
-                        cb_data: serial_le.len() as u32,
-                        pb_data: serial_ptr,
-                    },
-                    hash_algorithm: CryptAlgId {
-                        psz_obj_id: hash_oid_ptr,
-                        parameters: CryptDataBlob {
-                            cb_data: 0,
-                            pb_data: std::ptr::null(),
-                        },
-                    },
-                    hash_encryption_algorithm: CryptAlgId {
-                        psz_obj_id: enc_oid_ptr,
-                        parameters: CryptDataBlob {
-                            cb_data: 0,
-                            pb_data: std::ptr::null(),
-                        },
-                    },
-                    encrypted_hash: CryptDataBlob {
-                        cb_data: signer.encrypted_hash.len() as u32,
-                        pb_data: if signer.encrypted_hash.is_empty() {
-                            std::ptr::null()
-                        } else {
-                            enc_hash_ptr
-                        },
-                    },
-                    auth_attrs_count: 0,
-                    auth_attrs_ptr: std::ptr::null_mut(),
-                    unauth_attrs_count: 0,
-                    unauth_attrs_ptr: std::ptr::null_mut(),
-                };
-                std::ptr::write_unaligned(pv_data as *mut CmsgSignerInfo, info);
-                std::ptr::write_unaligned(pcb_data, need);
+                super::decode::crypt_decode_object_ex_impl(
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                    super::decode::PKCS7_SIGNER_INFO as *const u8,
+                    signer.signer_info_raw.as_ptr(),
+                    signer.signer_info_raw.len() as u32,
+                    0,
+                    std::ptr::null(),
+                    pv_data,
+                    pcb_data,
+                )
             }
-            TRUE
         }
         _ => {
             stub!("CryptMsgGetParam(param={dw_param_type}, idx={dw_index}) -> FALSE");

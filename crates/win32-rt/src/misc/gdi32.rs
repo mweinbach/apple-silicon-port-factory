@@ -516,6 +516,36 @@ pub fn window_dc(hwnd: usize) -> usize {
     h
 }
 
+/// Snapshot a GDI `HBITMAP` into a top-down 32bpp opaque BGRA pixel buffer
+/// (`(width, height, source_bpp, bgra_bytes)`) for `gdiplus::GdipCreateBitmapFromHBITMAP`.
+pub(crate) fn copy_bitmap_bgra_opaque(hbm: usize) -> Option<(u32, u32, u16, Vec<u8>)> {
+    let m = objs().lock().unwrap();
+    let Obj::Bitmap(bm) = m.get(&hbm)? else {
+        return None;
+    };
+    if bm.width == 0 || bm.height == 0 || bm.width > 32_768 || bm.height > 32_768 || bm.bits_ptr() == 0 {
+        return None;
+    }
+    let w = u32::try_from(bm.width).ok()?;
+    let h = u32::try_from(bm.height).ok()?;
+    let total = bm.width.checked_mul(bm.height)?.checked_mul(4)?;
+    if total > 256 * 1024 * 1024 {
+        return None;
+    }
+    let mut out = vec![0u8; total];
+    for y in 0..bm.height {
+        for x in 0..bm.width {
+            let rgba = unsafe { bm.get_rgba(x as i32, y as i32) }.unwrap_or([0, 0, 0, 0xFF]);
+            let off = (y * bm.width + x) * 4;
+            out[off] = rgba[2]; // B
+            out[off + 1] = rgba[1]; // G
+            out[off + 2] = rgba[0]; // R
+            out[off + 3] = 0xFF; // HBITMAP alpha channel is ignored by GDI+
+        }
+    }
+    Some((w, h, bm.bpp, out))
+}
+
 pub unsafe extern "win64" fn GetStockObject(i: i32) -> usize {
     // WHITE_BRUSH..DC_PEN (0..=19), 9 is unused.
     if !(0..=19).contains(&i) || i == 9 {

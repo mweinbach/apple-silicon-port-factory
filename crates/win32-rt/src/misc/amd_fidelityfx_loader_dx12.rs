@@ -523,6 +523,7 @@ pub unsafe extern "win64" fn ffxDispatch(context: *mut usize, header: *const Ffx
                     crate::d3d12::cmdlist::upscale_temporal(
                         cmd_list,
                         crate::d3d12::cmdlist::TemporalUpscaleDesc {
+                            context_id: 0,
                             output: color_out,
                             color: color_in,
                             depth: depth_in,
