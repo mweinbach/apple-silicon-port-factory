@@ -1496,6 +1496,8 @@ fn ib_exact_obl_skips_false_uav_and_vb_barriers_for_bindless_srv_while_ordering_
 
     let _stats_guard = gpu_stats_lock();
     l.opts.opt_ib_substage_narrow = false;
+    l.opts.opt_cs_intra_barrier_v2 = false;
+    l.opts.opt_sm66_handle_kind_v2 = false;
     l.begin(&alloc).unwrap();
     l.set_descriptor_heaps(heap.gpu_base, 0);
 

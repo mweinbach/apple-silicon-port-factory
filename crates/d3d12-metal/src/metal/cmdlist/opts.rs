@@ -210,12 +210,20 @@ opt_dual_default_on!(
 opt_default_off!(pub(crate) opt_ps_to_cs_overlap_env, "AW2_PS_TO_CS_OVERLAP");
 opt_default_off!(pub(crate) opt_gfx_to_ps_overlap_v2_env, "AW2_GFX_TO_PS_OVERLAP_V2");
 opt_default_off!(pub(crate) opt_clear_zero_qb_coalesce_env, "AW2_CLEAR_ZERO_QB_COALESCE");
-opt_default_off!(pub(crate) opt_cs_intra_barrier_v2_env, "AW2_CS_INTRA_BARRIER_V2");
+opt_dual_default_on!(
+    pub(crate) opt_cs_intra_barrier_v2_env,
+    "PORT_CS_INTRA_BARRIER_V2",
+    "AW2_CS_INTRA_BARRIER_V2"
+);
 opt_default_off!(pub(crate) opt_sm66_handle_kind_exact_env, "AW2_SM66_HANDLE_KIND_EXACT");
 opt_default_off!(pub(crate) opt_ps_to_cs_overlap_v2_env, "AW2_PS_TO_CS_OVERLAP_V2");
 opt_default_off!(pub(crate) opt_gfx_overlap_capped_env, "AW2_GFX_OVERLAP_CAPPED");
 opt_default_off!(pub(crate) opt_cs_fast_bind_exact_env, "AW2_CS_FAST_BIND_EXACT");
-opt_default_off!(pub(crate) opt_sm66_handle_kind_v2_env, "AW2_SM66_HANDLE_KIND_V2");
+opt_dual_default_on!(
+    pub(crate) opt_sm66_handle_kind_v2_env,
+    "PORT_SM66_HANDLE_KIND_V2",
+    "AW2_SM66_HANDLE_KIND_V2"
+);
 opt_default_off!(pub(crate) opt_ps_to_cs_hk_overlap_env, "AW2_PS_TO_CS_HK_OVERLAP");
 opt_default_off!(pub(crate) opt_gfx_overlap_frag_cap_env, "AW2_GFX_OVERLAP_FRAG_CAP");
 opt_dual_default_on!(pub(crate) opt_cs_bind_cache_env, "PORT_CS_BIND_CACHE", "AW2_CS_BIND_CACHE");

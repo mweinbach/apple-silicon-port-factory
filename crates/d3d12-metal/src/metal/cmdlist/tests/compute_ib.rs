@@ -1987,6 +1987,8 @@ fn g42_cs_mid_qb_exact_v2_preserves_uav0_clear_overlap_and_defers_inline_constan
     l.opts.opt_uav0_clear_overlap = true;
     l.opts.opt_clear_keep_smart = true;
     l.opts.opt_clear_keep_dsv = false;
+    l.opts.opt_cs_intra_barrier_v2 = false;
+    l.opts.opt_sm66_handle_kind_v2 = false;
 
     let _stats_guard = gpu_stats_lock();
     l.begin(&alloc).unwrap();
@@ -2462,6 +2464,8 @@ fn g43_stage_a_sm66_cs_stage_exact_narrows_dead_ro_classes_without_cs_end_after_
     let run_case = |sm66_cs_on: bool| -> (u64, u64, MTLStages, Vec<u32>) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_sm66_cs_stage_exact = sm66_cs_on;
+        l.opts.opt_cs_intra_barrier_v2 = false;
+        l.opts.opt_sm66_handle_kind_v2 = false;
         let eb0 = stats::c::enc_barrier.load(Relaxed);
         let st0 = stats::c::sm66_cs_exact.load(Relaxed);
 
@@ -3452,6 +3456,8 @@ fn g44_stage_a_ib_uav0_unbounded_exact_expands_past_32_uavs_and_splits_as_on_gpu
     let run_case = |unbounded_on: bool| -> (u64, u64, u64, Vec<f32>, Vec<f32>) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_ib_uav0_unbounded_exact = unbounded_on;
+        l.opts.opt_cs_intra_barrier_v2 = false;
+        l.opts.opt_sm66_handle_kind_v2 = false;
         let eb0 = stats::c::enc_barrier.load(Relaxed);
         let ex0 = stats::c::ib_uav0_exact.load(Relaxed);
 

@@ -45,8 +45,12 @@ const SYMTAB_BLOCK: u64 = 25;
 
 const PARAMATTR_CODE_ENTRY: u64 = 2;
 const PARAMATTR_GRP_CODE_ENTRY: u64 = 3;
+const ATTR_ALWAYSINLINE: u64 = 2;
 const ATTR_NOINLINE: u64 = 14;
 const ATTR_NOUNWIND: u64 = 18;
+const ATTR_READONLY: u64 = 21;
+const ATTR_COLD: u64 = 36;
+const ATTR_WILLRETURN: u64 = 61;
 
 const BLOCKINFO_CODE_SETBID: u64 = 1;
 
@@ -605,6 +609,10 @@ impl AirTbufOp {
             Self::WriteS32 => Some("__port_tbuf_write_s32_slow"),
             _ => None,
         }
+    }
+
+    fn is_readonly(self) -> bool {
+        matches!(self, Self::ReadF32 | Self::ReadU32 | Self::ReadS32 | Self::GetWidth)
     }
 }
 
@@ -3249,20 +3257,51 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
     let mut tt = TypeTable::from_records(type_records?);
     let type_block_idx = type_block_idx?;
 
-    // Append one `noinline nounwind` attribute group & parameter-attribute list entry for slow helpers.
-    let max_grp_id = pa_grp_records
+    // Append function attribute groups & parameter-attribute list entries:
+    // - slow read helpers:  `cold noinline nounwind readonly willreturn`
+    // - slow write helpers: `cold noinline nounwind willreturn`
+    // - read/width wrappers: `alwaysinline nounwind readonly willreturn`
+    // - write/fence/atomic wrappers: `alwaysinline nounwind willreturn`
+    //
+    // Keeping slow decoders `cold noinline` prevents code-size blowup in shaders with
+    // 100+ typed-buffer ops while biasing AGX register allocation toward the fast path.
+    // Marking read helpers and read/width wrappers `readonly willreturn` lifts LLVM's
+    // alias-analysis clobber barrier across repeated typed-buffer reads so descriptor
+    // metadata loads can be hoisted/CSE'd without altering software fallback semantics.
+    let mut next_grp_id = pa_grp_records
         .iter()
         .filter(|(c, _)| *c == PARAMATTR_GRP_CODE_ENTRY)
         .filter_map(|(_, o)| o.first().copied())
         .max()
-        .unwrap_or(0);
-    let noinline_grp_id = max_grp_id + 1;
-    pa_grp_records.push((
-        PARAMATTR_GRP_CODE_ENTRY,
-        vec![noinline_grp_id, 0xffff_ffff, 0, ATTR_NOINLINE, 0, ATTR_NOUNWIND],
-    ));
-    pa_records.push((PARAMATTR_CODE_ENTRY, vec![noinline_grp_id]));
-    let noinline_paramattr_idx = pa_records.len() as u64;
+        .unwrap_or(0)
+        + 1;
+    let mut push_fn_attr_group = |attrs: &[u64]| -> u64 {
+        let grp_id = next_grp_id;
+        next_grp_id += 1;
+        let mut rec = Vec::with_capacity(2 + attrs.len() * 2);
+        rec.push(grp_id);
+        rec.push(0xffff_ffff);
+        for &a in attrs {
+            rec.push(0);
+            rec.push(a);
+        }
+        pa_grp_records.push((PARAMATTR_GRP_CODE_ENTRY, rec));
+        pa_records.push((PARAMATTR_CODE_ENTRY, vec![grp_id]));
+        pa_records.len() as u64
+    };
+    let slow_read_paramattr_idx = push_fn_attr_group(&[
+        ATTR_NOINLINE,
+        ATTR_NOUNWIND,
+        ATTR_READONLY,
+        ATTR_COLD,
+        ATTR_WILLRETURN,
+    ]);
+    let slow_write_paramattr_idx =
+        push_fn_attr_group(&[ATTR_NOINLINE, ATTR_NOUNWIND, ATTR_COLD, ATTR_WILLRETURN]);
+    let wrap_read_paramattr_idx =
+        push_fn_attr_group(&[ATTR_ALWAYSINLINE, ATTR_NOUNWIND, ATTR_READONLY, ATTR_WILLRETURN]);
+    let wrap_mut_paramattr_idx =
+        push_fn_attr_group(&[ATTR_ALWAYSINLINE, ATTR_NOUNWIND, ATTR_WILLRETURN]);
 
     // 4. Build module ValueList, find declared `@air.*texture_buffer_1d*` intrinsics and existing
     //    `@air.atomic.global.*` declarations, and locate defined function parameters.
@@ -3686,12 +3725,21 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                     let (fnty, isproto, linkage, paramattr) = match nf {
                         NewModFn::DeclAtomicGlobal { fnty, .. } => (*fnty, 1u64, 0u64, 0u64),
                         NewModFn::SlowReadInt { fnty, .. }
-                        | NewModFn::SlowReadF32 { fnty, .. }
-                        | NewModFn::SlowWriteInt { fnty, .. }
-                        | NewModFn::SlowWriteF32 { fnty, .. } => {
-                            (*fnty, 0u64, 3u64, noinline_paramattr_idx)
+                        | NewModFn::SlowReadF32 { fnty, .. } => {
+                            (*fnty, 0u64, 3u64, slow_read_paramattr_idx)
                         }
-                        NewModFn::Wrapper { fnty, .. } => (*fnty, 0u64, 3u64, 0u64),
+                        NewModFn::SlowWriteInt { fnty, .. }
+                        | NewModFn::SlowWriteF32 { fnty, .. } => {
+                            (*fnty, 0u64, 3u64, slow_write_paramattr_idx)
+                        }
+                        NewModFn::Wrapper { fnty, op, .. } => {
+                            let pa = if op.is_readonly() {
+                                wrap_read_paramattr_idx
+                            } else {
+                                wrap_mut_paramattr_idx
+                            };
+                            (*fnty, 0u64, 3u64, pa)
+                        }
                     };
                     // Version 2 MODULE_CODE_FUNCTION:
                     // [strtab_off, strtab_sz, fnty, cc, isproto, linkage, paramattr, align, section, visibility, gc, unnamed_addr]

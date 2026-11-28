@@ -13,7 +13,10 @@ fn g49_env_defaults_are_off_and_exe_zero_winners_stay_on() {
     assert!(!l.opts.opt_ps_to_cs_overlap, "AW2_PS_TO_CS_OVERLAP must default OFF");
     assert!(!l.opts.opt_gfx_to_ps_overlap_v2, "AW2_GFX_TO_PS_OVERLAP_V2 must default OFF");
     assert!(!l.opts.opt_clear_zero_qb_coalesce, "AW2_CLEAR_ZERO_QB_COALESCE must default OFF");
-    assert!(!l.opts.opt_cs_intra_barrier_v2, "AW2_CS_INTRA_BARRIER_V2 must default OFF");
+    assert!(
+        l.opts.opt_cs_intra_barrier_v2,
+        "PORT_CS_INTRA_BARRIER_V2 promoted to Default-ON"
+    );
 }
 
 #[test]
@@ -711,6 +714,7 @@ fn g49_d_cs_intra_barrier_v2_class_touch_and_pure_war_uav_write_only() {
     let run_case = |enable_d: bool| -> (u64, u64, u64, u64, [f32; 4], [f32; 4], [f32; 4]) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_cs_intra_barrier_v2 = enable_d;
+        l.opts.opt_sm66_handle_kind_v2 = false;
         let d0 = stats::c::cs_intra_barrier_v2.load(Relaxed);
 
         l.begin(&alloc).unwrap();
@@ -1274,6 +1278,8 @@ fn g50_a_sm66_handle_kind_flt_vs_int_and_tex2d_vs_3d_gpu_readback() {
     let run_case = |enable_a: bool| -> (u64, u64, [f32; 4], [f32; 4]) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_sm66_handle_kind_exact = enable_a;
+        l.opts.opt_cs_intra_barrier_v2 = false;
+        l.opts.opt_sm66_handle_kind_v2 = false;
         let a0 = stats::c::sm66_handle_kind_exact.load(Relaxed);
 
         l.begin(&alloc).unwrap();
@@ -2104,6 +2110,8 @@ fn g50_abcd_combined_gpu_readback_and_bad_zero() {
     let run_combo = |on: bool| -> ([f32; 4], u32, [u64; 4]) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_sm66_handle_kind_exact = on;
+        l.opts.opt_cs_intra_barrier_v2 = false;
+        l.opts.opt_sm66_handle_kind_v2 = false;
         l.opts.opt_ps_to_cs_overlap_v2 = on;
         l.opts.opt_gfx_overlap_capped = on;
         l.opts.opt_cs_fast_bind_exact = on;
@@ -2207,8 +2215,13 @@ fn g50_abcd_combined_gpu_readback_and_bad_zero() {
 
 #[test]
 fn g51_default_knobs_off_and_baseline_unchanged() {
-    if std::env::var_os("AW2_SM66_HANDLE_KIND_V2").is_none() {
-        assert!(!opt_sm66_handle_kind_v2_env());
+    if std::env::var_os("PORT_SM66_HANDLE_KIND_V2").is_none()
+        && std::env::var_os("AW2_SM66_HANDLE_KIND_V2").is_none()
+    {
+        assert!(
+            opt_sm66_handle_kind_v2_env(),
+            "PORT_SM66_HANDLE_KIND_V2 promoted to Default-ON"
+        );
     }
     if std::env::var_os("AW2_PS_TO_CS_HK_OVERLAP").is_none() {
         assert!(!opt_ps_to_cs_hk_overlap_env());
@@ -2223,8 +2236,10 @@ fn g51_default_knobs_off_and_baseline_unchanged() {
         assert!(!opt_cs_bind_intra_safe_env());
     }
     if let Some(l) = CommandList::new(ListType::Direct) {
-        if std::env::var_os("AW2_SM66_HANDLE_KIND_V2").is_none() {
-            assert!(!l.opts.opt_sm66_handle_kind_v2);
+        if std::env::var_os("PORT_SM66_HANDLE_KIND_V2").is_none()
+            && std::env::var_os("AW2_SM66_HANDLE_KIND_V2").is_none()
+        {
+            assert!(l.opts.opt_sm66_handle_kind_v2);
         }
         if std::env::var_os("AW2_PS_TO_CS_HK_OVERLAP").is_none() {
             assert!(!l.opts.opt_ps_to_cs_hk_overlap);
@@ -2714,6 +2729,7 @@ fn g51_b_ps_to_cs_hk_overlap_defers_tex2d_rt_for_buf_or_tex3d_cs() {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_ps_to_cs_overlap_v2 = !enable_b;
         l.opts.opt_ps_to_cs_hk_overlap = enable_b;
+        l.opts.opt_sm66_handle_kind_v2 = false;
         let b0 = stats::c::ps_to_cs_hk_overlap.load(Relaxed);
 
         l.begin(&alloc).unwrap();

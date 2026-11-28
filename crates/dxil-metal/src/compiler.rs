@@ -257,7 +257,7 @@ impl<'a> CompileRequest<'a> {
         if fp64_lower {
             k.bytes(b"fp64-lower/v1");
         }
-        k.bytes(b"air-tbuf/v2");
+        k.bytes(b"air-tbuf/v3");
         k.finish()
     }
 }
