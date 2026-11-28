@@ -16,7 +16,7 @@ use crate::misc::mfplat::{
     MF_E_INVALIDINDEX, MF_E_INVALIDSTREAMNUMBER, MF_E_NO_CLOCK, MF_E_SHUTDOWN,
     MF_E_STREAMSINKS_FIXED,
 };
-use crate::types::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, S_OK};
+use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, S_OK};
 
 use super::{
     IID_IMFClockStateSink, IID_IMFMediaSink, IID_IMFSampleGrabberSinkCallback2, IID_IMFStreamSink,
@@ -371,24 +371,41 @@ unsafe extern "win64" fn stream_process_sample(this: usize, p_sample: *mut c_voi
     let _ = com_call_slot(p_sample, 37, (&mut sample_dur as *mut i64) as u64, 0, 0);
 
     // Flatten sample buffers via ConvertToContiguousBuffer (slot 41) and lock (slot 3).
+    // Propagate failures honestly without invoking the application callback on missing/unreadable data.
     let mut buf: *mut c_void = std::ptr::null_mut();
-    let mut locked = false;
-    let mut data_ptr: *mut u8 = std::ptr::null_mut();
-    let mut cur_len = 0u32;
-    if com_call_slot(p_sample, 41, (&mut buf as *mut *mut c_void) as u64, 0, 0) >= 0
-        && !buf.is_null()
-    {
-        let mut max_len = 0u32;
-        if com_call_slot(
-            buf,
-            3,
-            (&mut data_ptr as *mut *mut u8) as u64,
-            (&mut max_len as *mut u32) as u64,
-            (&mut cur_len as *mut u32) as u64,
-        ) >= 0
-        {
-            locked = true;
+    let buf_hr = com_call_slot(p_sample, 41, (&mut buf as *mut *mut c_void) as u64, 0, 0);
+    if buf_hr < 0 || buf.is_null() {
+        if !buf.is_null() {
+            com_call_release(buf);
         }
+        if cb2 != 0 {
+            com_call_release(cb2 as *mut c_void);
+        }
+        if cb != 0 {
+            com_call_release(cb as *mut c_void);
+        }
+        return if buf_hr < 0 { buf_hr } else { E_FAIL };
+    }
+
+    let mut data_ptr: *mut u8 = std::ptr::null_mut();
+    let mut max_len = 0u32;
+    let mut cur_len = 0u32;
+    let lock_hr = com_call_slot(
+        buf,
+        3,
+        (&mut data_ptr as *mut *mut u8) as u64,
+        (&mut max_len as *mut u32) as u64,
+        (&mut cur_len as *mut u32) as u64,
+    );
+    if lock_hr < 0 {
+        com_call_release(buf);
+        if cb2 != 0 {
+            com_call_release(cb2 as *mut c_void);
+        }
+        if cb != 0 {
+            com_call_release(cb as *mut c_void);
+        }
+        return lock_hr;
     }
 
     let hr = if cb2 != 0 {
@@ -407,7 +424,7 @@ unsafe extern "win64" fn stream_process_sample(this: usize, p_sample: *mut c_voi
             ],
         )
         .map(|r| r as HRESULT)
-        .unwrap_or(S_OK)
+        .unwrap_or(E_FAIL)
     } else if cb != 0 {
         // IMFSampleGrabberSinkCallback::OnProcessSample (slot 9)
         com_call_slot_raw(
@@ -423,17 +440,13 @@ unsafe extern "win64" fn stream_process_sample(this: usize, p_sample: *mut c_voi
             ],
         )
         .map(|r| r as HRESULT)
-        .unwrap_or(S_OK)
+        .unwrap_or(E_FAIL)
     } else {
         S_OK
     };
 
-    if locked {
-        let _ = com_call_slot(buf, 4, 0, 0, 0);
-    }
-    if !buf.is_null() {
-        com_call_release(buf);
-    }
+    let _ = com_call_slot(buf, 4, 0, 0, 0);
+    com_call_release(buf);
     if cb2 != 0 {
         com_call_release(cb2 as *mut c_void);
     }
