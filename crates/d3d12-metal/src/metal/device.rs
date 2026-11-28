@@ -4,7 +4,7 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 static LIVE_HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_COMMITTED_BUF_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -90,7 +90,10 @@ pub struct Device {
     /// descriptor heaps or GPU VAs lives here (Metal 4 has no implicit
     /// residency). Commit is batched: see [`Device::commit_residency`].
     pub residency: Retained<ProtocolObject<dyn MTLResidencySet>>,
-    residency_dirty: Mutex<bool>,
+    /// Synchronizes all `MTLResidencySet` mutations (`addAllocation`, `removeAllocation`,
+    /// `commit`) against concurrent reads (`addResidencySet`, `MTL4CommandQueue::commit:count:`).
+    /// Metal residency sets are not thread-safe for concurrent mutation vs commit/validation.
+    residency_dirty: RwLock<bool>,
     residency_dirty_fast: AtomicBool,
 }
 unsafe impl Send for Device {}
@@ -136,7 +139,7 @@ pub fn device() -> Option<&'static Device> {
                 apple10,
                 float32_blend,
                 residency,
-                residency_dirty: Mutex::new(false),
+                residency_dirty: RwLock::new(false),
                 residency_dirty_fast: AtomicBool::new(false),
                 dev,
             };
@@ -234,7 +237,7 @@ impl Device {
     }
 
     pub fn add_resident(&self, a: &ProtocolObject<dyn MTLAllocation>) {
-        let mut d = self.residency_dirty.lock().unwrap();
+        let mut d = self.residency_dirty.write().unwrap();
         self.residency.addAllocation(a);
         super::encstats::inc(&super::encstats::c::res_add);
         *d = true;
@@ -242,11 +245,18 @@ impl Device {
     }
 
     pub fn remove_resident(&self, a: &ProtocolObject<dyn MTLAllocation>) {
-        let mut d = self.residency_dirty.lock().unwrap();
+        let mut d = self.residency_dirty.write().unwrap();
         self.residency.removeAllocation(a);
         super::encstats::inc(&super::encstats::c::res_remove);
         *d = true;
         self.residency_dirty_fast.store(true, Ordering::Release);
+    }
+
+    /// Attach the device-wide residency set to `q` without racing concurrent
+    /// `addAllocation` / `removeAllocation` / `commit` mutations.
+    pub fn attach_residency(&self, q: &ProtocolObject<dyn MTL4CommandQueue>) {
+        let _r = self.residency_dirty.read().unwrap();
+        q.addResidencySet(&self.residency);
     }
 
     /// Commit pending residency changes (called before each queue submit).
@@ -255,12 +265,31 @@ impl Device {
         if !self.residency_dirty_fast.load(Ordering::Acquire) {
             return;
         }
-        let mut d = self.residency_dirty.lock().unwrap();
+        let mut d = self.residency_dirty.write().unwrap();
         if *d {
             self.residency.commit();
             super::encstats::inc(&super::encstats::c::res_commit);
             *d = false;
             self.residency_dirty_fast.store(false, Ordering::Release);
+        }
+    }
+
+    /// Ensure all pending residency updates are committed, then execute `f`
+    /// while holding a shared read lock on the device residency set so no
+    /// concurrent `addAllocation` / `removeAllocation` / `commit` can mutate
+    /// `self.residency` while Metal's `MTL4CommandQueue::commit:count:` reads it.
+    #[inline]
+    pub fn with_committed_residency<R>(&self, f: impl FnOnce() -> R) -> R {
+        loop {
+            if self.residency_dirty_fast.load(Ordering::Acquire) {
+                self.commit_residency();
+            }
+            let r = self.residency_dirty.read().unwrap();
+            if !*r {
+                return f();
+            }
+            drop(r);
+            self.commit_residency();
         }
     }
 }

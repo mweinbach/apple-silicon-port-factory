@@ -29,6 +29,10 @@ impl ComClass for Heap {
             iids: &[IID_ID3D12Object, IID_ID3D12DeviceChild, IID_ID3D12Pageable, IID_ID3D12Heap, IID_ID3D12Heap1],
         })
     }
+
+    fn final_release(&self) {
+        super::cs::defer_gpu_drop(self.h.clone());
+    }
 }
 
 type PH = *mut Obj<Heap>;
@@ -122,7 +126,7 @@ pub struct QueryHeapDesc {
 /// the game.
 pub struct QueryHeap {
     pub desc: QueryHeapDesc,
-    pub q: d3d12_metal::metal::query::QueryHeap,
+    pub q: Arc<d3d12_metal::metal::query::QueryHeap>,
 }
 
 static QH_CLASS: OnceLock<Class> = OnceLock::new();
@@ -134,6 +138,10 @@ impl ComClass for QueryHeap {
             vtbl: build_named::<QueryHeap>("ID3D12QueryHeap", ID3D12QueryHeap, &[]),
             iids: &[IID_ID3D12Object, IID_ID3D12DeviceChild, IID_ID3D12Pageable, IID_ID3D12QueryHeap],
         })
+    }
+
+    fn final_release(&self) {
+        super::cs::defer_gpu_drop(self.q.clone());
     }
 }
 
@@ -166,7 +174,7 @@ pub unsafe fn create_query_heap(desc: *const QueryHeapDesc, riid: *const Guid, o
         }
     };
     log::debug!(target: "d3d", "CreateQueryHeap({d:?})");
-    let o = Obj::new(QueryHeap { desc: d, q });
+    let o = Obj::new(QueryHeap { desc: d, q: Arc::new(q) });
     let hr = query_out(o as *mut c_void, riid, out);
     Obj::release(o);
     hr

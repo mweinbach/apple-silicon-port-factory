@@ -212,6 +212,17 @@ pub fn submit(job: impl FnOnce() + Send + 'static) {
     cs.work.notify_one();
 }
 
+/// Defer dropping a GPU-backed object until every command previously queued on
+/// the CS thread has been encoded and every live GPU queue has completed all
+/// work submitted so far.
+pub fn defer_gpu_drop<T: Send + 'static>(obj: T) {
+    if enabled() && !ON_CS.with(|c| c.get()) {
+        submit(move || d3d12_metal::metal::queue::defer_release_all(obj));
+    } else {
+        d3d12_metal::metal::queue::defer_release_all(obj);
+    }
+}
+
 /// Block until every job submitted so far has run (no-op on the CS thread
 /// itself; when the CS thread is disabled, still flushes any buffered GPU work).
 pub fn flush() {
