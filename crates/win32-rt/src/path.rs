@@ -744,13 +744,27 @@ pub fn protect_native_subtree(dir: &Path) {
     let canon = resolve_canonical_host(dir);
     let mut set = protected_native().write().unwrap_or_else(|e| e.into_inner());
     push_unique_path(&mut set.subtrees, canon.clone());
+    push_missing_ancestors(&mut set, &canon);
     record_dir_file_inodes(&mut set, &canon, 0);
+}
+
+fn push_missing_ancestors(set: &mut ProtectedNativeSet, target: &Path) {
+    let mut cur = target.parent();
+    while let Some(anc) = cur {
+        if anc.as_os_str().is_empty() || std::fs::symlink_metadata(anc).is_ok() {
+            break;
+        }
+        push_unique_path(&mut set.files, anc.to_path_buf());
+        cur = anc.parent();
+    }
 }
 
 /// Register an individual host native file (such as a configured `[native_modules]` `.dylib`,
 /// even if placed inside an otherwise guest-writable game directory or not yet present on disk)
 /// as protected against guest VFS writes, truncation, renames, replacement, removal, and link
-/// aliases. Sibling files in the same directory remain writable.
+/// aliases. Missing intermediate ancestor directories are also protected so guests cannot
+/// create symlinks or directories hijacking an uncreated path, while existing sibling files
+/// remain writable.
 pub fn protect_native_file(file_path: &Path) {
     if file_path.as_os_str().is_empty() {
         return;
@@ -759,7 +773,9 @@ pub fn protect_native_file(file_path: &Path) {
     let parent_canon = resolve_parent_canonical_host(file_path);
     let mut set = protected_native().write().unwrap_or_else(|e| e.into_inner());
     push_unique_path(&mut set.files, canon.clone());
-    push_unique_path(&mut set.files, parent_canon);
+    push_unique_path(&mut set.files, parent_canon.clone());
+    push_missing_ancestors(&mut set, &canon);
+    push_missing_ancestors(&mut set, &parent_canon);
     if let Some(di) = file_dev_ino(file_path, true) {
         push_unique_inode(&mut set.inodes, di);
     }

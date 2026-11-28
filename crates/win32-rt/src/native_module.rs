@@ -2036,14 +2036,47 @@ int64_t fixture_other(int64_t a, int64_t b) { return a * b; }
             "ordinary sibling guest files in Resources/Game must remain writable"
         );
 
-        // Even a configured path that does not exist yet on disk must be protected so a guest
-        // cannot drop a rogue dylib at that path later.
-        let future_dylib = game_dir.join("not_yet_present.dylib");
+        // Even a configured path that does not exist yet on disk — including nonexistent
+        // intermediate directories — must be protected so a guest cannot create a symlink
+        // (`Native -> Uploads`) or drop a rogue dylib at that path later.
+        let future_dir = game_dir.join("Native");
+        let future_sub = future_dir.join("Sub");
+        let future_dylib = future_sub.join("not_yet_present.dylib");
+        let uploads_dir = game_dir.join("Uploads");
+        std::fs::create_dir_all(&uploads_dir).expect("create Uploads dir");
         let b_missing =
             register_native_module("test_sec_future.dll", future_dylib.clone(), &exps);
         assert!(b_missing.load_error().is_some());
         assert!(crate::path::is_protected_host_write(&future_dylib));
+        assert!(crate::path::is_protected_host_write(&future_sub));
+        assert!(crate::path::is_protected_host_write(&future_dir));
         assert!(crate::path::is_protected_host_remove_or_rename(&future_dylib));
+        assert!(!crate::path::is_protected_host_write(&game_dir.join("other_save.bin")));
+        // Attempting to symlink the nonexistent ancestor via Win32 CreateSymbolicLinkW is denied.
+        {
+            let _mount_guard = crate::path::tests::protect_native_runner_scoped_for_test(
+                "Q:\\",
+                &game_dir,
+                &dylib_in_game,
+            );
+            crate::path::protect_native_file(&future_dylib);
+            let link_w = crate::strings::to_wide_z("Q:\\Native");
+            let target_w = crate::strings::to_wide_z("Q:\\Uploads");
+            crate::teb::set_last_error(0);
+            let ok = unsafe {
+                crate::kernel32::file::CreateSymbolicLinkW(
+                    link_w.as_ptr(),
+                    target_w.as_ptr(),
+                    1,
+                )
+            };
+            assert_eq!(ok, 0, "CreateSymbolicLinkW on missing protected ancestor must fail");
+            assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert!(
+                std::fs::symlink_metadata(&future_dir).is_err(),
+                "symlink must not have been created at missing protected ancestor"
+            );
+        }
         unregister_for_test("test_sec_mod.dll");
         unregister_for_test("test_sec_future.dll");
 
