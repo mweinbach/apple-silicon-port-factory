@@ -367,6 +367,15 @@ impl CommandList {
                 Retained::as_ptr(&alloc.a) as usize,
             );
         }
+        if self.alloc_key != 0 && super::device::shader_validation_enabled() {
+            // Work around an Apple MetalTools bug under `MTL_SHADER_VALIDATION=1`:
+            // `MTL4GPUDebugCommandBuffer` caches non-retaining `MTLGPUDebugHeap` pointers in
+            // its internal `HeapUsageTable` across `beginCommandBufferWithAllocator:` reuse,
+            // crashing in `preCommit:` if any previously-resident heap has since been freed.
+            if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                self.cb = fresh;
+            }
+        }
         self.cb.beginCommandBufferWithAllocator(&alloc.a);
         if !self.label.is_empty() {
             self.cb.setLabel(Some(&objc2_foundation::NSString::from_str(&self.label)));

@@ -413,6 +413,11 @@ pub fn execute_gemm_force(
     r.ring.reset();
     let params_va = r.ring.upload(bytes, 256)?;
     r.alloc.reset();
+    if super::device::shader_validation_enabled() {
+        if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+            r.cb = fresh;
+        }
+    }
     r.cb.beginCommandBufferWithAllocator(&r.alloc);
     let enc = r
         .cb

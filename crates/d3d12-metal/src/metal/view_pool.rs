@@ -634,9 +634,10 @@ mod tests {
 
         q.wait(&gate, 1);
         alloc.reset();
-        cb.beginCommandBufferWithAllocator(&alloc);
-        cb.endCommandBuffer();
-        q.submit(&[&*cb]);
+        let cb2 = dev.dev.newCommandBuffer().unwrap();
+        cb2.beginCommandBufferWithAllocator(&alloc);
+        cb2.endCommandBuffer();
+        q.submit(&[&*cb2]);
 
         drop(gated_tex);
         queue::collect_all();
