@@ -807,7 +807,8 @@ fn sample_grabber_sink_activate_and_media_session_end_to_end_pipeline() {
         let clk_get_corr: unsafe extern "win64" fn(*mut c_void, u32, *mut i64, *mut i64) -> HRESULT = vslot(clk, 4);
         let mut clk_chars = 0u32;
         assert_eq!(clk_get_chars(clk, &mut clk_chars), S_OK);
-        assert_ne!(clk_chars, 0);
+        // Verify literal Windows mfidl.h MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ (0x2).
+        assert_eq!(clk_chars, 0x0000_0002);
         let (mut ct, mut st_t) = (-1i64, -1i64);
         assert_eq!(clk_get_corr(clk, 0, &mut ct, &mut st_t), S_OK);
         assert_eq!(ct, 0);
@@ -2401,19 +2402,19 @@ fn presentation_clock_honors_installed_time_source_and_validates_contract() {
         let stop_clk: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(clk, 14);
         let pause_clk: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(clk, 15);
 
-        // 1. Reject time sources missing IMFClockStateSink (E_NOINTERFACE) or non-10MHz
-        //    (MF_E_CLOCK_NOT_SIMPLE).
-        let no_sink_ts = make_ts(0x1, false);
+        // 1. Reject time sources missing IMFClockStateSink (E_NOINTERFACE) or missing the
+        //    documented 10 MHz bit (MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ = 0x2).
+        let no_sink_ts = make_ts(0x2, false);
         assert_eq!(set_ts(clk, no_sink_ts as *mut c_void), E_NOINTERFACE);
         com_call_release(no_sink_ts as *mut c_void);
 
-        let non_simple_ts = make_ts(0x0, true);
+        let non_simple_ts = make_ts(0x1, true);
         assert_eq!(set_ts(clk, non_simple_ts as *mut c_void), MF_E_CLOCK_NOT_SIMPLE);
         com_call_release(non_simple_ts as *mut c_void);
 
         // 2. Install a compliant multi-interface time source and verify clock queries & transitions
         //    are driven by the time source rather than local Instant.
-        let good_ts = make_ts(0x1, true);
+        let good_ts = make_ts(0x2, true);
         assert_eq!(set_ts(clk, good_ts as *mut c_void), S_OK);
         let mut got_ts: *mut c_void = std::ptr::null_mut();
         assert_eq!(get_ts(clk, &mut got_ts), S_OK);
@@ -2844,7 +2845,7 @@ fn sample_grabber_schedules_callbacks_against_presentation_clock_and_honors_igno
             mts_rel_inner(this as *mut ManualTimeSource)
         }
         unsafe extern "win64" fn mts_get_chars(_this: usize, out: *mut u32) -> HRESULT {
-            std::ptr::write_unaligned(out, 0x1); // MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ
+            std::ptr::write_unaligned(out, 0x2); // MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ
             S_OK
         }
         unsafe extern "win64" fn mts_get_corr(this: usize, _r: u32, pt: *mut i64, ps: *mut i64) -> HRESULT {
@@ -3791,7 +3792,7 @@ fn media_session_waits_for_sink_eos_marker_before_promoting_queued_topology() {
             cts_rel_inner(this as *mut ControlledTimeSource)
         }
         unsafe extern "win64" fn cts_get_chars(_this: usize, out: *mut u32) -> HRESULT {
-            std::ptr::write_unaligned(out, 0x1);
+            std::ptr::write_unaligned(out, 0x2);
             S_OK
         }
         unsafe extern "win64" fn cts_get_corr(this: usize, _r: u32, pt: *mut i64, ps: *mut i64) -> HRESULT {
@@ -4034,7 +4035,7 @@ fn media_session_propagates_presentation_clock_start_failure_on_start_and_promot
             fct_rel_inner(this as *mut FailingClockTs)
         }
         unsafe extern "win64" fn fct_get_chars(_this: usize, out: *mut u32) -> HRESULT {
-            std::ptr::write_unaligned(out, 0x1);
+            std::ptr::write_unaligned(out, 0x2);
             S_OK
         }
         unsafe extern "win64" fn fct_get_corr(_this: usize, _r: u32, pt: *mut i64, ps: *mut i64) -> HRESULT {
@@ -4403,7 +4404,7 @@ fn media_session_propagates_presentation_clock_pause_failure_off_pump_and_reentr
             pft_rel_inner(this as *mut PauseFailTs)
         }
         unsafe extern "win64" fn pft_get_chars(_this: usize, out: *mut u32) -> HRESULT {
-            std::ptr::write_unaligned(out, 0x1);
+            std::ptr::write_unaligned(out, 0x2);
             S_OK
         }
         unsafe extern "win64" fn pft_get_corr(this: usize, _r: u32, pt: *mut i64, ps: *mut i64) -> HRESULT {
