@@ -25,7 +25,8 @@ use super::{
     IID_IMFClock, IID_IMFClockStateSink, IID_IMFMediaSession, IID_IMFMediaSink,
     IID_IMFMediaSource, IID_IMFMediaStream, IID_IMFPresentationClock,
     IID_IMFPresentationTimeSource, IID_IMFStreamSink, IID_IMFTopology, MFSESSIONCAP_PAUSE,
-    MFSESSIONCAP_START, MFSESSION_GETFULLTOPOLOGY_CURRENT, MFSESSION_SETTOPOLOGY_IMMEDIATE,
+    MFSESSIONCAP_START, MFSESSION_GETFULLTOPOLOGY_CURRENT, MFSESSION_SETTOPOLOGY_CLEAR_CURRENT,
+    MFSESSION_SETTOPOLOGY_IMMEDIATE, MFSESSION_SETTOPOLOGY_NORESOLUTION,
     MF_E_CLOCK_NOT_SIMPLE, MF_E_CLOCK_NO_TIME_SOURCE, MF_E_END_OF_STREAM, MF_E_TOPO_UNSUPPORTED,
     MF_E_UNSUPPORTED_TIME_FORMAT, MF_EVENT_TOPOLOGY_STATUS, MF_TOPOLOGY_OUTPUT_NODE,
     MF_TOPOLOGY_SOURCESTREAM_NODE, MF_TOPOLOGY_TEE_NODE, MF_TOPOLOGY_TRANSFORM_NODE,
@@ -887,7 +888,9 @@ enum DeferredPumpAction {
         apply_gen: u64,
         eq: ComRef,
         clk: ComRef,
-        topo_qi: ComRef,
+        topo_qi: Option<ComRef>,
+        ended_prev_topo: Option<ComRef>,
+        stop_clock: bool,
         attach_sinks: Vec<ComRef>,
         dropped: Vec<LoadedTopology>,
         keep_sinks: Vec<usize>,
@@ -1114,14 +1117,39 @@ unsafe fn execute_deferred_action(
             eq,
             clk,
             topo_qi,
+            ended_prev_topo,
+            stop_clock,
             attach_sinks,
             dropped,
             keep_sinks,
             restart_gen,
         } => {
+            if stop_clock {
+                // IMFPresentationClock::Stop is slot 14.
+                let _ = com_call_slot(clk.as_ptr(), 14, 0, 0, 0);
+            }
             for t in dropped {
                 stop_and_shutdown_topology_except(t, &keep_sinks);
             }
+            if let Some(prev_topo) = ended_prev_topo {
+                emit_session_event(
+                    eq.as_ptr(),
+                    ME_SESSION_TOPOLOGY_STATUS,
+                    S_OK,
+                    prev_topo.as_ptr(),
+                    Some(MF_TOPOSTATUS_ENDED),
+                );
+            }
+            let Some(topo_qi) = topo_qi else {
+                emit_session_event(
+                    eq.as_ptr(),
+                    ME_SESSION_TOPOLOGY_SET,
+                    S_OK,
+                    std::ptr::null_mut(),
+                    None,
+                );
+                return;
+            };
             let attach_hr = if !attach_sinks.is_empty() {
                 let raw: Vec<usize> = attach_sinks.iter().map(|c| c.0).collect();
                 attach_clock_to_sinks(&raw, clk.as_ptr())
@@ -2800,17 +2828,302 @@ unsafe extern "win64" fn session_queue_event(
     hr
 }
 
+unsafe fn session_clear_current_topology(
+    obj: &MediaSessionObj,
+    also_clear_queued: bool,
+    p_topology: *mut c_void,
+) -> HRESULT {
+    let mut match_topo_qi: *mut c_void = std::ptr::null_mut();
+    if !p_topology.is_null() {
+        let qhr = com_call_qi(p_topology, &IID_IMFTopology, &mut match_topo_qi);
+        if qhr < 0 || match_topo_qi.is_null() {
+            return if qhr < 0 { qhr } else { E_NOINTERFACE };
+        }
+    }
+
+    let state_ptr = Arc::as_ptr(&obj.state) as usize;
+    let on_pump = current_pump_ctrl_for(state_ptr);
+    let mut attach_sinks: Vec<usize> = Vec::new();
+    let (
+        matched,
+        deferred_enqueued,
+        apply_gen,
+        restart_gen,
+        stop_clock,
+        eq,
+        clk,
+        ended_prev_topo,
+        next_topo_qi,
+        old_pumps,
+        dropped,
+        keep_sinks,
+    ) = {
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            drop(st);
+            if !match_topo_qi.is_null() {
+                com_call_release(match_topo_qi);
+            }
+            return MF_E_SHUTDOWN;
+        }
+        com_call_add_ref(st.event_queue as *mut c_void);
+        com_call_add_ref(st.clock as *mut c_void);
+        let eq = st.event_queue as *mut c_void;
+        let clk = st.clock as *mut c_void;
+
+        let matches_current = st
+            .current_topology
+            .as_ref()
+            .is_some_and(|cur| match_topo_qi.is_null() || cur.topology == match_topo_qi as usize);
+        if !matches_current {
+            (
+                false,
+                false,
+                0,
+                None,
+                false,
+                eq,
+                clk,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            st.op_gen = st.op_gen.wrapping_add(1);
+            let apply_gen = st.op_gen;
+            let prev = st.current_topology.take().unwrap();
+            let prev_was_ended = prev.ended;
+            let ended_prev_topo = if prev.started && !prev.ended {
+                com_call_add_ref(prev.topology as *mut c_void);
+                prev.topology as *mut c_void
+            } else {
+                std::ptr::null_mut()
+            };
+            let mut old = vec![prev];
+            let next = if also_clear_queued {
+                old.extend(st.queued_topologies.drain(..));
+                None
+            } else {
+                st.queued_topologies.pop_front()
+            };
+
+            let (next_topo_qi, restart_gen, stop_clock) = if let Some(next_topo) = next {
+                let next_ptr = next_topo.topology as *mut c_void;
+                com_call_add_ref(next_ptr);
+                for &s in &next_topo.sinks {
+                    com_call_add_ref(s as *mut c_void);
+                    attach_sinks.push(s);
+                }
+                let should_restart =
+                    st.run_state == SessionRunState::Started && !prev_was_ended;
+                let stop_clock = !should_restart
+                    && (st.run_state == SessionRunState::Started
+                        || st.run_state == SessionRunState::Paused);
+                if stop_clock {
+                    st.run_state = SessionRunState::Stopped;
+                }
+                st.current_topology = Some(next_topo);
+                (next_ptr, should_restart.then_some(apply_gen), stop_clock)
+            } else {
+                let stop_clock = st.run_state == SessionRunState::Started
+                    || st.run_state == SessionRunState::Paused;
+                if stop_clock {
+                    st.run_state = SessionRunState::Stopped;
+                }
+                (std::ptr::null_mut(), None, stop_clock)
+            };
+
+            let keep_sinks = collect_live_sinks(&st);
+            if let Some(ctrl) = on_pump {
+                retire_active_pump(&mut st);
+                let attach_refs = attach_sinks
+                    .drain(..)
+                    .map(|s| ComRef::new(s as *mut c_void))
+                    .collect();
+                drop(st);
+                enqueue_deferred_action(
+                    &ctrl,
+                    DeferredPumpAction::ApplyTopology {
+                        apply_gen,
+                        eq: ComRef::new(eq),
+                        clk: ComRef::new(clk),
+                        topo_qi: (!next_topo_qi.is_null()).then(|| ComRef::new(next_topo_qi)),
+                        ended_prev_topo: (!ended_prev_topo.is_null())
+                            .then(|| ComRef::new(ended_prev_topo)),
+                        stop_clock,
+                        attach_sinks: attach_refs,
+                        dropped: old,
+                        keep_sinks,
+                        restart_gen,
+                    },
+                );
+                (
+                    true,
+                    true,
+                    apply_gen,
+                    None,
+                    false,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                )
+            } else {
+                let prev_pumps = take_all_pumps(&mut st);
+                (
+                    true,
+                    false,
+                    apply_gen,
+                    restart_gen,
+                    stop_clock,
+                    eq,
+                    clk,
+                    ended_prev_topo,
+                    next_topo_qi,
+                    prev_pumps,
+                    old,
+                    keep_sinks,
+                )
+            }
+        }
+    };
+
+    if !match_topo_qi.is_null() {
+        com_call_release(match_topo_qi);
+    }
+    if deferred_enqueued {
+        return S_OK;
+    }
+    if !matched {
+        com_call_release(clk);
+        emit_session_event(eq, ME_SESSION_TOPOLOGY_SET, S_OK, std::ptr::null_mut(), None);
+        com_call_release(eq);
+        return S_OK;
+    }
+
+    for p in old_pumps {
+        p.stop_and_wait();
+    }
+    if stop_clock {
+        // IMFPresentationClock::Stop is slot 14.
+        let _ = com_call_slot(clk, 14, 0, 0, 0);
+    }
+    for t in dropped {
+        stop_and_shutdown_topology_except(t, &keep_sinks);
+    }
+    if !ended_prev_topo.is_null() {
+        emit_session_event(
+            eq,
+            ME_SESSION_TOPOLOGY_STATUS,
+            S_OK,
+            ended_prev_topo,
+            Some(MF_TOPOSTATUS_ENDED),
+        );
+        com_call_release(ended_prev_topo);
+    }
+
+    if next_topo_qi.is_null() {
+        com_call_release(clk);
+        emit_session_event(eq, ME_SESSION_TOPOLOGY_SET, S_OK, std::ptr::null_mut(), None);
+        com_call_release(eq);
+        return S_OK;
+    }
+
+    let attach_hr = if !attach_sinks.is_empty() {
+        let hr = attach_clock_to_sinks(&attach_sinks, clk);
+        for s in attach_sinks {
+            com_call_release(s as *mut c_void);
+        }
+        hr
+    } else {
+        S_OK
+    };
+    if attach_hr < 0 {
+        let (was_started, failed) = {
+            let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.shutdown && st.op_gen == apply_gen {
+                let was_started = st.run_state == SessionRunState::Started;
+                if was_started {
+                    st.run_state = SessionRunState::Stopped;
+                }
+                (was_started, st.current_topology.take())
+            } else {
+                (false, None)
+            }
+        };
+        drop(failed);
+        if was_started {
+            let _ = com_call_slot(clk, 14, 0, 0, 0);
+        }
+        com_call_release(clk);
+        emit_session_event(eq, ME_SESSION_TOPOLOGY_SET, attach_hr, next_topo_qi, None);
+        com_call_release(next_topo_qi);
+        com_call_release(eq);
+        return attach_hr;
+    }
+    com_call_release(clk);
+
+    emit_session_event(eq, ME_SESSION_TOPOLOGY_SET, S_OK, next_topo_qi, None);
+    emit_session_event(
+        eq,
+        ME_SESSION_TOPOLOGY_STATUS,
+        S_OK,
+        next_topo_qi,
+        Some(MF_TOPOSTATUS_READY),
+    );
+    com_call_release(next_topo_qi);
+
+    let mut final_hr = S_OK;
+    if let Some(expected_gen) = restart_gen {
+        let pv_empty = [0u8; 24];
+        let shr = start_current_topology_sync(
+            &obj.state,
+            &Guid::ZERO,
+            pv_empty.as_ptr(),
+            0,
+            Some(expected_gen),
+        );
+        if shr < 0 {
+            {
+                let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.shutdown && st.op_gen == expected_gen {
+                    st.run_state = SessionRunState::Stopped;
+                }
+            }
+            emit_session_event(eq, ME_ERROR, shr, std::ptr::null_mut(), None);
+            final_hr = shr;
+        }
+    }
+    com_call_release(eq);
+    final_hr
+}
+
 unsafe extern "win64" fn session_set_topology(
     this: usize,
     dw_flags: u32,
     p_topology: *mut c_void,
 ) -> HRESULT {
-    if p_topology.is_null() {
-        return E_POINTER;
-    }
     let Some(obj) = session_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
+    const MFSESSION_SETTOPOLOGY_VALID_MASK: u32 = MFSESSION_SETTOPOLOGY_IMMEDIATE
+        | MFSESSION_SETTOPOLOGY_NORESOLUTION
+        | MFSESSION_SETTOPOLOGY_CLEAR_CURRENT;
+    if (dw_flags & !MFSESSION_SETTOPOLOGY_VALID_MASK) != 0 {
+        return E_INVALIDARG;
+    }
+    if (dw_flags & MFSESSION_SETTOPOLOGY_CLEAR_CURRENT) != 0 {
+        let also_clear_queued = (dw_flags & MFSESSION_SETTOPOLOGY_IMMEDIATE) != 0;
+        return session_clear_current_topology(obj, also_clear_queued, p_topology);
+    }
+    if p_topology.is_null() {
+        return E_POINTER;
+    }
     let mut topo_qi: *mut c_void = std::ptr::null_mut();
     let qhr = com_call_qi(p_topology, &IID_IMFTopology, &mut topo_qi);
     if qhr < 0 || topo_qi.is_null() {
@@ -2890,7 +3203,9 @@ unsafe extern "win64" fn session_set_topology(
                             apply_gen,
                             eq: ComRef::new(eq),
                             clk: ComRef::new(clk),
-                            topo_qi: ComRef::new(topo_qi),
+                            topo_qi: Some(ComRef::new(topo_qi)),
+                            ended_prev_topo: None,
+                            stop_clock: false,
                             attach_sinks: attach_refs,
                             dropped: old,
                             keep_sinks,
@@ -2927,26 +3242,31 @@ unsafe extern "win64" fn session_set_topology(
     } else {
         S_OK
     };
-    com_call_release(clk);
 
     if attach_hr < 0 {
-        let failed = {
+        let (was_started, failed) = {
             let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.shutdown && st.op_gen == apply_gen {
-                if st.run_state == SessionRunState::Started {
+                let was_started = st.run_state == SessionRunState::Started;
+                if was_started {
                     st.run_state = SessionRunState::Stopped;
                 }
-                st.current_topology.take()
+                (was_started, st.current_topology.take())
             } else {
-                None
+                (false, None)
             }
         };
         drop(failed);
+        if was_started {
+            let _ = com_call_slot(clk, 14, 0, 0, 0);
+        }
+        com_call_release(clk);
         emit_session_event(eq, ME_SESSION_TOPOLOGY_SET, attach_hr, topo_qi, None);
         com_call_release(topo_qi);
         com_call_release(eq);
         return attach_hr;
     }
+    com_call_release(clk);
 
     // Emit MESessionTopologySet upon completing SetTopology (both active and queued).
     emit_session_event(eq, ME_SESSION_TOPOLOGY_SET, S_OK, topo_qi, None);

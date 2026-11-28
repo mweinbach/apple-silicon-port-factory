@@ -6142,3 +6142,140 @@ fn media_session_stops_sources_and_clock_when_seek_restart_is_rejected() {
         }
     }
 }
+
+#[test]
+fn media_session_clear_current_flag_handles_matching_mismatching_null_and_pending_queue() {
+    unsafe {
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+        let pv_empty = [0u8; 24];
+
+        // 1. Matching CLEAR_CURRENT(topo1) clears topo1, preserves pending [topo2, topo3],
+        //    promotes and starts topo2 immediately, and plays through topo3 to MESessionEnded.
+        //    Mismatching CLEAR_CURRENT(topo3) while topo1 is current is a no-op (does not queue topo3).
+        {
+            let (cb1, log1) = make_grabber_callback();
+            let (cb2, log2) = make_grabber_callback();
+            let (cb3, log3) = make_grabber_callback();
+            let (topo1, src1, pd1, sd1, act1) = build_single_stream_topology(mt, cb1, vec![]);
+            let (topo2, src2, pd2, sd2, act2) = build_single_stream_topology(
+                mt,
+                cb2,
+                vec![make_sample_with_bytes(&[0xB2], 0, 0, 100_000)],
+            );
+            let (topo3, src3, pd3, sd3, act3) = build_single_stream_topology(
+                mt,
+                cb3,
+                vec![make_sample_with_bytes(&[0xB3], 0, 0, 100_000)],
+            );
+            let stream1 = (*(src1 as *const TestMediaSource)).stream as *const TestMediaStream;
+            (*stream1).hold_requests.store(true, Ordering::Release);
+
+            let mut sess: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+            let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+                vslot(sess, 7);
+            let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+                vslot(sess, 9);
+            let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+            // Unknown flag bits must be rejected with E_INVALIDARG.
+            assert_eq!(s_set_topo(sess, 0x8, topo1), E_INVALIDARG);
+
+            // Queue topo1 (current), topo2, and topo3; start playing topo1.
+            assert_eq!(s_set_topo(sess, MFSESSION_SETTOPOLOGY_NORESOLUTION, topo1), S_OK);
+            assert_eq!(s_set_topo(sess, 0, topo2), S_OK);
+            assert_eq!(s_set_topo(sess, 0, topo3), S_OK);
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+            wait_for_session_event(sess, ME_SESSION_STARTED);
+
+            // Mismatching CLEAR_CURRENT(topo2) must NOT clear topo1 and must NOT re-queue topo2.
+            assert_eq!(s_set_topo(sess, MFSESSION_SETTOPOLOGY_CLEAR_CURRENT, topo2), S_OK);
+            assert_eq!((*(src1 as *const TestMediaSource)).stops.load(Ordering::Acquire), 0);
+            assert_eq!((*(src2 as *const TestMediaSource)).starts.load(Ordering::Acquire), 0);
+
+            // Matching CLEAR_CURRENT(topo1) must clear topo1, NOT re-queue topo1, promote & start
+            // topo2 immediately, and continue seamlessly to topo3 -> MESessionEnded.
+            assert_eq!(s_set_topo(sess, MFSESSION_SETTOPOLOGY_CLEAR_CURRENT, topo1), S_OK);
+            wait_for_session_event(sess, ME_SESSION_ENDED);
+
+            assert_eq!((*(src1 as *const TestMediaSource)).starts.load(Ordering::Acquire), 1);
+            assert_eq!((*(src1 as *const TestMediaSource)).stops.load(Ordering::Acquire), 1);
+            assert_eq!(log1.0.lock().unwrap().samples.len(), 0);
+            assert_eq!(log2.0.lock().unwrap().samples.len(), 1);
+            assert_eq!(log2.0.lock().unwrap().samples[0].4, vec![0xB2]);
+            assert_eq!(log3.0.lock().unwrap().samples.len(), 1);
+            assert_eq!(log3.0.lock().unwrap().samples[0].4, vec![0xB3]);
+            // Verify topo2 ran exactly once (not duplicated by the earlier mismatching CLEAR_CURRENT).
+            assert_eq!((*(src2 as *const TestMediaSource)).starts.load(Ordering::Acquire), 1);
+
+            assert_eq!(s_shutdown(sess), S_OK);
+            com_call_release(sess);
+            for p in [
+                topo1, src1, pd1, sd1, act1, cb1,
+                topo2, src2, pd2, sd2, act2, cb2,
+                topo3, src3, pd3, sd3, act3, cb3,
+            ] {
+                com_call_release(p);
+            }
+        }
+
+        // 2. Unconditional CLEAR_CURRENT(NULL) clears the active topology when no pending
+        //    topologies exist, stops playback and presentation clock, and leaves no current topology.
+        {
+            let (cb1, _log1) = make_grabber_callback();
+            let (topo1, src1, pd1, sd1, act1) = build_single_stream_topology(mt, cb1, vec![]);
+            let stream1 = (*(src1 as *const TestMediaSource)).stream as *const TestMediaStream;
+            (*stream1).hold_requests.store(true, Ordering::Release);
+
+            let mut sess: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+            let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+                vslot(sess, 7);
+            let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+                vslot(sess, 9);
+            let s_get_full: unsafe extern "win64" fn(*mut c_void, u32, u64, *mut *mut c_void) -> HRESULT =
+                vslot(sess, 16);
+            let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+            assert_eq!(s_set_topo(sess, 0, topo1), S_OK);
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+            wait_for_session_event(sess, ME_SESSION_STARTED);
+
+            assert_eq!(
+                s_set_topo(sess, MFSESSION_SETTOPOLOGY_CLEAR_CURRENT, std::ptr::null_mut()),
+                S_OK
+            );
+            assert_eq!((*(src1 as *const TestMediaSource)).stops.load(Ordering::Acquire), 1);
+
+            let mut clk: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+            let mut clk_state = 0u32;
+            assert_eq!(com_call_slot(clk, 6, 0, (&mut clk_state as *mut u32) as u64, 0), S_OK);
+            assert_eq!(clk_state, 2, "clock must be STOPPED after clearing the only topology");
+            com_call_release(clk);
+
+            let mut cur_topo: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                s_get_full(sess, MFSESSION_GETFULLTOPOLOGY_CURRENT, 0, &mut cur_topo),
+                MF_E_INVALIDREQUEST
+            );
+            assert_eq!(
+                s_start(sess, std::ptr::null(), pv_empty.as_ptr()),
+                MF_E_INVALIDREQUEST
+            );
+
+            assert_eq!(s_shutdown(sess), S_OK);
+            com_call_release(sess);
+            for p in [topo1, src1, pd1, sd1, act1, cb1] {
+                com_call_release(p);
+            }
+        }
+
+        com_call_release(mt);
+    }
+}
