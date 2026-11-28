@@ -224,11 +224,15 @@ fn classify_intptr_param(tok: &str) -> Option<NativeIntNorm> {
         "i8" | "int8_t" | "signed char" | "schar" => Some(NativeIntNorm::SignExt8),
         "u8" | "uint8_t" | "unsigned char" | "byte" | "uchar" => Some(NativeIntNorm::ZeroExt8),
         "i16" | "int16_t" | "short" | "signed short" => Some(NativeIntNorm::SignExt16),
-        "u16" | "uint16_t" | "unsigned short" | "word" | "wchar" | "ushort" => {
+        "u16" | "uint16_t" | "unsigned short" | "word" | "ushort" => {
             Some(NativeIntNorm::ZeroExt16)
         }
-        "i32" | "u32" | "i64" | "u64" | "isize" | "usize" | "int" | "uint" | "long" | "ulong"
-        | "size_t" | "ssize_t" | "int32_t" | "uint32_t" | "int64_t" | "uint64_t" | "intptr_t"
+        // Only accept fixed-width types (or types guaranteed to have the same width on
+        // Windows x64 LLP64 and macOS ARM64 LP64). Platform-dependent types like `long`,
+        // `ulong`, `wchar`/`wchar_t`, and plain `char` are intentionally rejected so callers
+        // must specify exact fixed-width signatures or use a typed Rust wrapper.
+        "i32" | "u32" | "i64" | "u64" | "isize" | "usize" | "int" | "uint" | "size_t"
+        | "ssize_t" | "int32_t" | "uint32_t" | "int64_t" | "uint64_t" | "intptr_t"
         | "uintptr_t" | "ptr" | "handle" | "hresult" | "dword" | "qword" => {
             Some(NativeIntNorm::Wide)
         }
@@ -1417,6 +1421,29 @@ keep_dlls = [
         // Native modules default to Builtin routing unless overridden by [dlls].
         let routing = reparsed.routing_table(&[], None);
         assert!(routing.is_builtin_override("example_host.dll"));
+
+        // Platform-dependent C types (`long`, `ulong`, `wchar`, `wchar_t`, plain `char`)
+        // differ between Windows x64 (LLP64) and macOS ARM64 (LP64) and must be rejected
+        // as Unsupported rather than forwarded verbatim.
+        for sig in [
+            "check(long) -> int",
+            "check(ulong) -> int",
+            "check(int) -> long",
+            "check(wchar) -> u16",
+            "check(wchar_t) -> u16",
+            "check(char) -> int",
+        ] {
+            let parsed = NativeExportSpec::parse_target(sig).expect("parse target");
+            assert!(
+                matches!(parsed.abi, NativeExportAbi::Unsupported(_)),
+                "platform-dependent signature {sig:?} must be Unsupported, got {:?}",
+                parsed.abi
+            );
+        }
+        // Pointers to platform-dependent types remain 64-bit pointers on both ABIs.
+        let ptr_spec = NativeExportSpec::parse_target("check(const wchar_t *, long *) -> i32")
+            .expect("parse pointer target");
+        assert!(matches!(ptr_spec.abi, NativeExportAbi::IntPtr8 { .. }));
     }
 
     #[test]
