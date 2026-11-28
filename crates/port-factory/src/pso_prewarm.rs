@@ -294,10 +294,19 @@ fn push_unique_manifest_dir(pso_dirs: &mut Vec<PathBuf>, d: PathBuf) {
     }
 }
 
-/// Resolves target `app_id`, PSO manifest director(ies), and optional Tier-1 shader manifest dir.
-pub fn resolve_manifest_inputs(
-    opts: &PsoPrewarmOptions,
-) -> Result<(Option<String>, Option<PathBuf>, Vec<PathBuf>, Option<PathBuf>)> {
+/// Resolved target identity, manifest paths, and optional input `.app` shader cache root.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedManifestInputs {
+    pub app_id: Option<String>,
+    pub manifest_toml: Option<PathBuf>,
+    pub app_bundle_shader_cache: Option<PathBuf>,
+    pub pso_dirs: Vec<PathBuf>,
+    pub shader_manifest_dir: Option<PathBuf>,
+}
+
+/// Resolves target `app_id`, PSO manifest director(ies), optional input `.app` shader cache root,
+/// and optional Tier-1 shader manifest dir.
+pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManifestInputs> {
     let mut resolved_manifest_toml = opts.manifest_path.clone();
     let mut app_bundle_shader_cache: Option<PathBuf> = None;
 
@@ -386,7 +395,13 @@ pub fn resolve_manifest_inputs(
         def.join("records.aw2m").is_file().then_some(def)
     };
 
-    Ok((app_id, resolved_manifest_toml, pso_dirs, shader_manifest_dir))
+    Ok(ResolvedManifestInputs {
+        app_id,
+        manifest_toml: resolved_manifest_toml,
+        app_bundle_shader_cache,
+        pso_dirs,
+        shader_manifest_dir,
+    })
 }
 
 /// Exports portable PSO recipes (deduplicated `records.p2m` + only referenced blobs) and optional
@@ -574,8 +589,13 @@ pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
 /// Runs the generic offline PSO manifest inspection, export, `MTL4Archive` prewarming, and
 /// optional strict archive-only cache-hit verification workflow.
 pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
-    let (app_id, resolved_manifest_toml, pso_dirs, shader_manifest_dir) =
-        resolve_manifest_inputs(opts)?;
+    let ResolvedManifestInputs {
+        app_id,
+        manifest_toml: resolved_manifest_toml,
+        app_bundle_shader_cache,
+        pso_dirs,
+        shader_manifest_dir,
+    } = resolve_manifest_inputs(opts)?;
 
     let mut manifest_summaries = Vec::with_capacity(pso_dirs.len());
     for dir in &pso_dirs {
@@ -691,6 +711,14 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
         }
         if let Some(ref pc) = opts.pso_cache_dir {
             cmd.env("PORT_PSO_CACHE", pc);
+        }
+        // When inspecting, prewarming, or verifying an input `.app` bundle, pass its bundled
+        // `Contents/Resources/ShaderCache` as `PORT_SHADER_CACHE_FALLBACK` because the child is
+        // the workspace host `port-runner` (not the bundled executable).
+        if let Some(ref app_sc) = app_bundle_shader_cache {
+            if host_shader_cache != *app_sc {
+                cmd.env("PORT_SHADER_CACHE_FALLBACK", app_sc);
+            }
         }
     }
     if let Some(ref sm) = shader_manifest_dir {
@@ -1047,5 +1075,164 @@ mod tests {
         // Host `.mtl4a` stayed strictly outside `.app`.
         assert!(host_pso.join("dev/test.mtl4a").is_file());
         assert!(!bundle_sc.join("pso/dev/test.mtl4a").exists());
+    }
+
+    struct EnvGuard {
+        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl EnvGuard {
+        fn set(vars: &[(&'static str, Option<&Path>)]) -> Self {
+            let mut saved = Vec::with_capacity(vars.len());
+            for &(k, v) in vars {
+                saved.push((k, std::env::var_os(k)));
+                match v {
+                    Some(p) => std::env::set_var(k, p),
+                    None => std::env::remove_var(k),
+                }
+            }
+            Self { saved }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, v) in self.saved.drain(..) {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn port_shader_cache_env_resolves_manifests_and_export_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::create_unique("pso_port_shader_cache_env").unwrap();
+        let custom_sc = tmp.path().join("custom_cache");
+        let custom_pso = custom_sc.join("pso");
+        let per_game_pso = per_game_manifest_dir(&custom_pso, "demo-game");
+        write_sample_manifest(&per_game_pso);
+        let per_game_shader = per_game_shader_manifest_dir(&custom_sc, "demo-game");
+        fs::create_dir_all(&per_game_shader).unwrap();
+        fs::write(per_game_shader.join("records.aw2m"), b"").unwrap();
+
+        let manifest_toml = tmp.path().join("game.toml");
+        fs::write(&manifest_toml, "[app]\nid = \"demo-game\"\nname = \"Demo\"\nexe = \"Demo.exe\"\n")
+            .unwrap();
+
+        let _env = EnvGuard::set(&[
+            ("PORT_SHADER_CACHE", Some(&custom_sc)),
+            ("AW2_SHADER_CACHE", None),
+            ("PORT_PSO_CACHE", None),
+            ("AW2_PSO_CACHE", None),
+            ("PORT_PSO_MANIFEST", None),
+            ("AW2_PSO_MANIFEST", None),
+        ]);
+
+        assert_eq!(WinFs::default_shader_cache_dir(), custom_sc);
+        assert_eq!(default_pso_cache_root(None), custom_pso);
+
+        let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        opts.manifest_path = Some(manifest_toml.clone());
+        let resolved = resolve_manifest_inputs(&opts).unwrap();
+        assert_eq!(resolved.app_id.as_deref(), Some("demo-game"));
+        assert_eq!(resolved.pso_dirs, vec![per_game_pso]);
+        assert_eq!(resolved.shader_manifest_dir, Some(per_game_shader));
+
+        // Verify `--export-bundle` also uses PORT_SHADER_CACHE as host fallback and default PSO root.
+        let out_app = tmp.path().join("Out.app");
+        fs::create_dir_all(out_app.join("Contents/Resources")).unwrap();
+        let env_dump = tmp.path().join("env_dump.txt");
+        let fake_runner = tmp.path().join("fake-runner.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'SC=%s\\nFB=%s\\nPSO=%s\\n' \"$PORT_SHADER_CACHE\" \"$PORT_SHADER_CACHE_FALLBACK\" \"$PORT_PSO_CACHE\" > \"{}\"\n\
+             printf '{{\"schema_version\":1,\"command\":\"port-runner\",\"status\":\"ok\",\"exit_code\":0,\"data\":{{\"device_identity\":\"TestGPU\",\"was_cold_device\":false,\"manifests_processed\":1,\"tier1_compiled\":0,\"tier1_total\":0,\"tier1_failed\":0,\"tier1_cache_hits\":1,\"tier1_new_compiles\":0,\"pso_compiled\":1,\"pso_total\":1,\"pso_failed\":0,\"pso_archive_hits\":1,\"pso_memory_hits\":0,\"pso_new_compiles\":0,\"archive_written\":null,\"elapsed_ms\":1}}}}'\n",
+            env_dump.display()
+        );
+        fs::write(&fake_runner, script).unwrap();
+        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_runner, perms).unwrap();
+
+        opts.export_bundle_dir = Some(out_app.clone());
+        opts.runner_override = Some(fake_runner);
+        let rep = run_pso_prewarm(&opts).unwrap();
+        assert_eq!(rep.runner_exit_code, 0);
+        let dumped = fs::read_to_string(&env_dump).unwrap();
+        assert!(
+            dumped.contains(&format!("FB={}", custom_sc.display())),
+            "expected PORT_SHADER_CACHE_FALLBACK={}: {dumped}",
+            custom_sc.display()
+        );
+        assert!(
+            dumped.contains(&format!("PSO={}", custom_pso.display())),
+            "expected PORT_PSO_CACHE={}: {dumped}",
+            custom_pso.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn app_bundle_input_passes_bundled_shader_cache_as_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::create_unique("pso_app_bundle_fallback").unwrap();
+        let input_app = tmp.path().join("Input.app");
+        let bundle_res = input_app.join("Contents/Resources");
+        let bundle_sc = bundle_res.join("ShaderCache");
+        let bundle_pso_manifest = bundle_sc.join("pso/pso_manifest");
+        fs::create_dir_all(&bundle_res).unwrap();
+        fs::write(
+            bundle_res.join("game.toml"),
+            "[app]\nid = \"bundled-game\"\nname = \"Bundled\"\nexe = \"Bundled.exe\"\n",
+        )
+        .unwrap();
+        write_sample_manifest(&bundle_pso_manifest);
+
+        let host_sc = tmp.path().join("host_sc");
+        let host_pso = tmp.path().join("host_pso");
+        fs::create_dir_all(&host_sc).unwrap();
+        fs::create_dir_all(&host_pso).unwrap();
+
+        let env_dump = tmp.path().join("verify_env.txt");
+        let fake_runner = tmp.path().join("fake-verify-runner.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'SC=%s\\nFB=%s\\nPSO=%s\\nARGS=%s\\n' \"$PORT_SHADER_CACHE\" \"$PORT_SHADER_CACHE_FALLBACK\" \"$PORT_PSO_CACHE\" \"$*\" > \"{}\"\n\
+             printf '{{\"schema_version\":1,\"command\":\"port-runner\",\"status\":\"ok\",\"exit_code\":0,\"data\":{{\"device_identity\":\"TestGPU\",\"was_cold_device\":false,\"manifests_processed\":1,\"tier1_compiled\":0,\"tier1_total\":0,\"tier1_failed\":0,\"tier1_cache_hits\":0,\"tier1_new_compiles\":0,\"pso_compiled\":0,\"pso_total\":0,\"pso_failed\":0,\"pso_archive_hits\":0,\"pso_memory_hits\":0,\"pso_new_compiles\":0,\"archive_written\":null,\"elapsed_ms\":1,\"verify\":{{\"passed\":true,\"archives_loaded\":1,\"indexed_keys\":1,\"pso_total\":1,\"pso_hits\":1,\"pso_misses\":0,\"archive_hits\":1,\"memory_hits\":0,\"compiles\":0,\"elapsed_ms\":1}}}}}}'\n",
+            env_dump.display()
+        );
+        fs::write(&fake_runner, script).unwrap();
+        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_runner, perms).unwrap();
+
+        for verify_only in [true, false] {
+            let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+            opts.game_dir = Some(input_app.clone());
+            opts.shader_cache_dir = Some(host_sc.clone());
+            opts.pso_cache_dir = Some(host_pso.clone());
+            opts.verify_only = verify_only;
+            opts.runner_override = Some(fake_runner.clone());
+
+            let rep = run_pso_prewarm(&opts).unwrap();
+            assert_eq!(rep.runner_exit_code, 0);
+            let dumped = fs::read_to_string(&env_dump).unwrap();
+            assert!(
+                dumped.contains(&format!("FB={}", bundle_sc.display())),
+                "verify_only={verify_only}: expected PORT_SHADER_CACHE_FALLBACK={}: {dumped}",
+                bundle_sc.display()
+            );
+            assert!(
+                dumped.contains(&format!("SC={}", host_sc.display())),
+                "verify_only={verify_only}: expected PORT_SHADER_CACHE={}: {dumped}",
+                host_sc.display()
+            );
+        }
     }
 }
