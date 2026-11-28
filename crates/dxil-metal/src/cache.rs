@@ -405,6 +405,18 @@ impl ShaderCache {
         self.get_or_compile_with_fallback_key(key, None, compile)
     }
 
+    fn insert_memory(&self, key: u128, s: &Arc<CompiledShader>) {
+        let sz = s.metallib.len() as u64;
+        let mut mem = self.memory.write().unwrap();
+        if mem.contains_key(&key) {
+            return;
+        }
+        if self.memory_bytes.load(Relaxed) + sz <= self.config.memory_limit_bytes {
+            self.memory_bytes.fetch_add(sz, Relaxed);
+            mem.insert(key, s.clone());
+        }
+    }
+
     /// Like [`Self::get_or_compile`], additionally probing [`Self::fallback_dir`] under
     /// `fallback_key` when the bundled fallback cache uses a sibling converter namespace (e.g.
     /// `ir4.0.1-uuid-*` seeding `ir4.0.1-<size>-<mtime>`).
@@ -414,16 +426,26 @@ impl ShaderCache {
         fallback_key: Option<u128>,
         compile: impl FnOnce() -> Result<CompiledShader, Error>,
     ) -> Result<Arc<CompiledShader>, Error> {
-        let cache_only = is_cache_only_mode();
         if let Some(hit) = self.memory.read().unwrap().get(&key) {
             self.counters.memory_hits.fetch_add(1, Relaxed);
             return Ok(hit.clone());
         }
-        if !cache_only {
-            if let Some(e) = self.failed.lock().unwrap().get(&key) {
-                self.counters.negative_hits.fetch_add(1, Relaxed);
-                return Err(e.clone());
+        // Cache-only callers (background warm hydration / strict archive verification) never share
+        // `self.inflight` with normal callers, so a cache-only miss on a missing or corrupt disk
+        // entry can never leak into a concurrent normal pipeline compile.
+        if is_cache_only_mode() {
+            if let Some(s) = self.try_load_from_disk(key, fallback_key) {
+                self.insert_memory(key, &s);
+                return Ok(s);
             }
+            return Err(Error::Load(format!(
+                "shader cache-only miss for key {key:032x} (namespace={})",
+                self.namespace
+            )));
+        }
+        if let Some(e) = self.failed.lock().unwrap().get(&key) {
+            self.counters.negative_hits.fetch_add(1, Relaxed);
+            return Err(e.clone());
         }
         let cell = {
             let mut inflight = self.inflight.lock().unwrap();
@@ -439,20 +461,15 @@ impl ShaderCache {
         let result = cell
             .get_or_init(|| {
                 ran = true;
-                self.load_or_compile(key, fallback_key, cache_only, compile)
+                self.load_or_compile(key, fallback_key, compile)
             })
             .clone();
         if ran {
             match &result {
                 Ok(s) => {
                     self.transient.lock().unwrap().remove(&key);
-                    let sz = s.metallib.len() as u64;
-                    if self.memory_bytes.load(Relaxed) + sz <= self.config.memory_limit_bytes {
-                        self.memory_bytes.fetch_add(sz, Relaxed);
-                        self.memory.write().unwrap().insert(key, s.clone());
-                    }
+                    self.insert_memory(key, s);
                 }
-                Err(_) if cache_only => {}
                 Err(e) if is_deterministic(e) => {
                     self.failed.lock().unwrap().insert(key, e.clone());
                 }
@@ -513,19 +530,12 @@ impl ShaderCache {
         }
     }
 
-    fn load_or_compile(
-        &self,
-        key: u128,
-        fallback_key: Option<u128>,
-        cache_only: bool,
-        compile: impl FnOnce() -> Result<CompiledShader, Error>,
-    ) -> Result<Arc<CompiledShader>, Error> {
+    fn try_load_from_disk(&self, key: u128, fallback_key: Option<u128>) -> Option<Arc<CompiledShader>> {
         let path = self.entry_path(key);
-        let failure_path = path.as_ref().map(|p| p.with_extension("aw2e"));
         if let Some(path) = &path {
             if let Some(s) = self.read_disk(path, |b| decode_entry(b, key)) {
                 self.counters.disk_hits.fetch_add(1, Relaxed);
-                return Ok(Arc::new(s));
+                return Some(Arc::new(s));
             }
         }
         let fb_key = fallback_key.unwrap_or(key);
@@ -544,21 +554,30 @@ impl ShaderCache {
                         }
                     }
                 }
-                return Ok(Arc::new(s));
-            }
-            if !cache_only {
-                let fb_fail = fb_path.with_extension("aw2e");
-                if let Some(e) = self.read_disk(&fb_fail, |b| decode_failure(b, fb_key)) {
-                    self.counters.negative_hits.fetch_add(1, Relaxed);
-                    return Err(e);
-                }
+                return Some(Arc::new(s));
             }
         }
-        if cache_only {
-            return Err(Error::Load(format!(
-                "shader cache-only miss for key {key:032x} (namespace={})",
-                self.namespace
-            )));
+        None
+    }
+
+    fn load_or_compile(
+        &self,
+        key: u128,
+        fallback_key: Option<u128>,
+        compile: impl FnOnce() -> Result<CompiledShader, Error>,
+    ) -> Result<Arc<CompiledShader>, Error> {
+        let path = self.entry_path(key);
+        let failure_path = path.as_ref().map(|p| p.with_extension("aw2e"));
+        if let Some(s) = self.try_load_from_disk(key, fallback_key) {
+            return Ok(s);
+        }
+        let fb_key = fallback_key.unwrap_or(key);
+        if let Some(fb_path) = self.fallback_entry_path(fb_key) {
+            let fb_fail = fb_path.with_extension("aw2e");
+            if let Some(e) = self.read_disk(&fb_fail, |b| decode_failure(b, fb_key)) {
+                self.counters.negative_hits.fetch_add(1, Relaxed);
+                return Err(e);
+            }
         }
         if let Some(fp) = &failure_path {
             if let Some(e) = self.read_disk(fp, |b| decode_failure(b, key)) {
@@ -1098,6 +1117,53 @@ mod cache_only_tests {
         let err = run_cache_only(|| pipe.compile(&miss_req)).expect_err("cache-only miss");
         assert!(matches!(err, Error::Load(_)));
         assert_eq!(pipe.stats().compiles, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cache_only_miss_never_poisons_concurrent_normal_compile() {
+        let root = std::env::temp_dir().join(format!("dxil_cache_only_iso_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache = Arc::new(ShaderCache::new(
+            CacheConfig { disk_dir: Some(root.clone()), memory_limit_bytes: 16 << 20 },
+            "ir4.0.1-uuid-iso",
+        ));
+
+        // Plant a corrupt disk entry for `key` to simulate warm launch with a corrupt Tier-1 file.
+        let key: u128 = 0xfeed_face_cafe_babe_0123_4567_89ab_cdef;
+        let corrupt_path = cache.entry_path(key).unwrap();
+        write_atomic(&corrupt_path, b"CORRUPT").unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let c1 = cache.clone();
+        let b1 = barrier.clone();
+        let h_hydrate = std::thread::spawn(move || {
+            b1.wait();
+            run_cache_only(|| {
+                c1.get_or_compile(key, || panic!("cache-only must never run compile closure"))
+            })
+        });
+        let c2 = cache.clone();
+        let b2 = barrier.clone();
+        let h_normal = std::thread::spawn(move || {
+            b2.wait();
+            c2.get_or_compile(key, || Ok(dummy_compiled(key, ShaderStage::Compute, b"MTLB_OK")))
+        });
+
+        let hydrate_res = h_hydrate.join().unwrap();
+        let normal_res = h_normal.join().unwrap();
+        assert!(
+            normal_res.is_ok(),
+            "normal compile must succeed even when racing with cache-only miss: {normal_res:?}"
+        );
+        assert_eq!(normal_res.unwrap().metallib, b"MTLB_OK");
+        // Hydration either hit after normal compiled or missed cleanly without poisoning normal.
+        if let Ok(s) = hydrate_res {
+            assert_eq!(s.metallib, b"MTLB_OK");
+        }
+        assert!(cache.inflight.lock().unwrap().is_empty());
+        assert!(cache.failed.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

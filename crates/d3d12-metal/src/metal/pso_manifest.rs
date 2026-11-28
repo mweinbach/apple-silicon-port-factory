@@ -1159,6 +1159,7 @@ pub fn prewarm_into_cache_with_progress(
     let pso_before = cache.stats();
 
     let rs_cache: Mutex<HashMap<u128, Arc<RootSignature>>> = Mutex::new(HashMap::new());
+    let failed_keys: Mutex<HashSet<u128>> = Mutex::new(HashSet::new());
     let next_idx = AtomicUsize::new(0);
     let ok_count = AtomicUsize::new(0);
     let fail_count = AtomicUsize::new(0);
@@ -1201,6 +1202,7 @@ pub fn prewarm_into_cache_with_progress(
                         }
                         Err(e) => {
                             fail_count.fetch_add(1, Ordering::Relaxed);
+                            failed_keys.lock().unwrap().insert(entry.key);
                             log::warn!(
                                 target: "d3d",
                                 "pso prewarm: recipe {:032x} failed: {e}",
@@ -1242,13 +1244,24 @@ pub fn prewarm_into_cache_with_progress(
             }
         }
     }
-    if flush_ok && (report.pso_compiled > 0 || report.pso_total == 0) {
+    if flush_ok {
+        let failed = failed_keys.lock().unwrap();
         for m in &manifests {
             let digest = m.content_digest();
-            if digest != 0 {
+            if digest == 0 {
+                continue;
+            }
+            let manifest_failures = m.entries.iter().filter(|e| failed.contains(&e.key)).count();
+            if manifest_failures == 0 {
                 if let Err(e) = cache.mark_manifest_prewarmed(digest) {
                     log::warn!(target: "d3d", "pso prewarm: mark ledger failed: {e}");
                 }
+            } else {
+                log::warn!(
+                    target: "d3d",
+                    "pso prewarm: skipping prewarmed ledger for {} ({manifest_failures} failed recipe(s)); will retry on next launch",
+                    m.dir().display()
+                );
             }
         }
     }
@@ -2026,6 +2039,67 @@ mod tests {
             }
             other => panic!("unexpected recipe: {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn partial_failure_does_not_mark_manifest_prewarmed_while_clean_sibling_is_marked() {
+        let Some(dev) = crate::metal::device() else {
+            return;
+        };
+        if !dxil_metal::converter_available() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "d3d12_pso_manifest_partial_fail_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let clean_dir = root.join("clean_manifest");
+        let broken_dir = root.join("broken_manifest");
+        let pso_dir = root.join("pso_cache");
+
+        let rs = cs_root_signature();
+        let dxil = fixed_cs_dxil();
+
+        // Clean manifest: 1 valid compute recipe.
+        {
+            let w = PsoManifestWriter::open(&clean_dir).unwrap();
+            assert!(w.record_compute(&rs, &dxil, true, true).unwrap());
+        }
+        // Broken manifest: 1 valid compute recipe + 1 recipe whose DXIL blob is deleted.
+        let bad_dxil = b"DXBC-intentionally-missing-blob";
+        {
+            let w = PsoManifestWriter::open(&broken_dir).unwrap();
+            assert!(w.record_compute(&rs, &dxil, true, true).unwrap());
+            assert!(w.record_compute(&rs, bad_dxil, true, true).unwrap());
+        }
+        let _ = std::fs::remove_file(blob_path(&broken_dir, hash128(bad_dxil)));
+
+        let clean_digest = manifest_dir_digest(&clean_dir).unwrap();
+        let broken_digest = manifest_dir_digest(&broken_dir).unwrap();
+        assert_ne!(clean_digest, 0);
+        assert_ne!(broken_digest, 0);
+        assert_ne!(clean_digest, broken_digest);
+
+        let cfg = PipelineCacheConfig {
+            dir: Some(pso_dir.clone()),
+            max_archives: 16,
+            flush_on_drop: false,
+        };
+        let cache = PipelineCache::open(&dev.dev, &cfg).unwrap();
+        let rep = prewarm_into_cache(&cache, &[clean_dir.clone(), broken_dir.clone()], 2).unwrap();
+        assert_eq!(rep.pso_compiled, 1);
+        assert_eq!(rep.pso_failed, 1);
+        assert!(
+            cache.is_manifest_prewarmed(clean_digest),
+            "manifest with 0 failures must be marked prewarmed"
+        );
+        assert!(
+            !cache.is_manifest_prewarmed(broken_digest),
+            "manifest with failed recipe must NOT be marked prewarmed"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
