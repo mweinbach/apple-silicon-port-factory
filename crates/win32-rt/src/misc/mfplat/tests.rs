@@ -1024,6 +1024,50 @@ fn media_event_and_event_queue_sync_async_and_shutdown() {
         assert_eq!(shutdown2(q2), S_OK);
         com_call_release(cb_fail);
         com_call_release(q2);
+
+        // 7. Concurrent QueueEvent while a first producer's dispatch fails must wait for
+        //    the rollback and deliver its event to the restored subscriber rather than stranding it.
+        let mut q3: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateEventQueue(&mut q3), S_OK);
+        let begin_ev3: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT = vslot(q3, 4);
+        let end_ev3: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT = vslot(q3, 5);
+        let (cb3, calls3) = make_test_callback(0);
+        assert_eq!(begin_ev3(q3, cb3, std::ptr::null_mut()), S_OK);
+
+        let mut ev_fail: *mut c_void = std::ptr::null_mut();
+        let mut ev_ok: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaEvent(554, &ext, S_OK, std::ptr::null(), &mut ev_fail), S_OK);
+        assert_eq!(MFCreateMediaEvent(555, &ext, S_OK, std::ptr::null(), &mut ev_ok), S_OK);
+
+        let (hr_p1, hr_p2) = events::test_concurrent_queue_event_during_failed_dispatch(
+            q3 as usize,
+            ev_fail as usize,
+            ev_ok as usize,
+        );
+        assert_eq!(hr_p1, crate::types::E_FAIL);
+        assert_eq!(hr_p2, S_OK);
+
+        let (ar3, _) = {
+            let (m, cv) = &*calls3;
+            let mut g = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.is_empty() {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for concurrent producer event after failed dispatch");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            g.remove(0)
+        };
+        let mut delivered_ev: *mut c_void = std::ptr::null_mut();
+        assert_eq!(end_ev3(q3, ar3 as *mut c_void, &mut delivered_ev), S_OK);
+        assert_eq!(delivered_ev, ev_ok, "subscriber must receive the concurrent producer's event");
+        com_call_release(delivered_ev);
+        com_call_release(ar3 as *mut c_void);
+        com_call_release(ev_fail);
+        com_call_release(ev_ok);
+        com_call_release(cb3);
+        com_call_release(q3);
     }
 }
 
