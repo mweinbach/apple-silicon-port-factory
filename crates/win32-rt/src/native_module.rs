@@ -924,6 +924,10 @@ pub fn register_native_module(
     exports: &BTreeMap<String, port_manifest::NativeExportSpec>,
 ) -> Arc<NativeModuleBinding> {
     let norm_dll = pe_image::normalize_dll_name(guest_dll);
+    // Protect/pin the configured native-module path and inode against guest VFS mutation
+    // before `dlopen` and before guest code executes (even if placed inside a guest-writable
+    // directory or not yet present on disk).
+    crate::path::protect_native_file(&resolved_path);
     let open_res = NativeModule::open(&resolved_path).map(Arc::new);
 
     let mut statuses = Vec::with_capacity(exports.len());
@@ -1070,6 +1074,58 @@ pub fn configure_from_manifest(
     for (dll, spec) in &manifest.native_modules {
         let resolved = resolve_module_path(&spec.path, base_dir);
         let binding = register_native_module(dll, resolved, &spec.exports);
+        out.push(binding);
+    }
+    out
+}
+
+/// Fail-closed handler for `[native_modules."<dll>"]` in `PORT_CHILD_PROCESS=1` mode:
+/// never calls `dlopen`, protects every configured path against guest VFS writes/renames,
+/// marks each declared guest DLL authoritative (preventing fallback to compiled-in offline
+/// builtins), clears any stale overrides/slots, and records an honest load error.
+pub fn disable_for_child_process(
+    manifest: &port_manifest::GameManifest,
+    base_dir: &Path,
+) -> Vec<Arc<NativeModuleBinding>> {
+    let mut out = Vec::with_capacity(manifest.native_modules.len());
+    let empty_kept = std::collections::BTreeSet::new();
+    for (dll, spec) in &manifest.native_modules {
+        let norm_dll = pe_image::normalize_dll_name(dll);
+        let resolved = resolve_module_path(&spec.path, base_dir);
+        crate::path::protect_native_file(&resolved);
+        crate::mark_native_authoritative_dll(&norm_dll, true);
+        crate::clear_export_overrides_for_dll(&norm_dll);
+        crate::replace_extra_builtin_dll(&norm_dll, None);
+
+        let err_val = NativeModuleError::LoadFailed {
+            path: resolved.clone(),
+            detail: "disk-sourced native modules are disabled in PORT_CHILD_PROCESS=1 child mode"
+                .to_string(),
+        };
+        report_failure("native_module::child_process_disabled", &err_val);
+        revoke_removed_slots(&norm_dll, &empty_kept, &err_val);
+
+        let statuses = spec
+            .exports
+            .iter()
+            .map(|(guest_name, exp_spec)| ExportBindingStatus {
+                guest_export: guest_name.clone(),
+                host_symbol: exp_spec.symbol.clone(),
+                thunk_ptr: None,
+                error: Some(err_val.clone()),
+            })
+            .collect();
+
+        let binding = Arc::new(NativeModuleBinding {
+            guest_dll: norm_dll.clone(),
+            resolved_path: resolved,
+            module: Err(err_val),
+            exports: statuses,
+        });
+        bindings_table()
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(norm_dll, Arc::clone(&binding));
         out.push(binding);
     }
     out
@@ -1242,6 +1298,7 @@ int32_t fixture_narrow_args(signed char x, unsigned short y, _Bool flag) {
 
     #[test]
     fn dlopen_call_forwarding_unaligned_struct_marshaling_and_win64_bridge() {
+        let _prot_guard = crate::path::tests::snapshot_protected_native_for_test();
         let tmp = TempDir::new("ok");
         let dylib_path = compile_fixture_dylib(&tmp.0, "fixture_ok", None);
 
@@ -1485,6 +1542,7 @@ int64_t fixture_other(int64_t a, int64_t b) { return a * b; }
 
     #[test]
     fn missing_module_foreign_arch_and_missing_symbol_fail_honestly() {
+        let _prot_guard = crate::path::tests::snapshot_protected_native_for_test();
         let tmp = TempDir::new("errs");
 
         // 1. Missing module path -> MissingModule + ERROR_MOD_NOT_FOUND
@@ -1634,5 +1692,111 @@ int64_t fixture_other(int64_t a, int64_t b) { return a * b; }
         unregister_for_test("eossdk-win64-shipping.dll");
         assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_some());
         assert!(crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Initialize").is_some());
+    }
+
+    #[test]
+    fn native_module_paths_are_protected_and_child_process_mode_disables_dlopen() {
+        let _prot_guard = crate::path::tests::snapshot_protected_native_for_test();
+        let tmp = TempDir::new("sec");
+        let game_dir = tmp.0.join("Resources").join("Game");
+        std::fs::create_dir_all(&game_dir).expect("create Resources/Game");
+
+        // 1. Registering a native module placed inside a guest-writable directory protects
+        // both the dylib file and its inode (and ancestor directory rename) while leaving
+        // sibling guest files writable.
+        let dylib_in_game = compile_fixture_dylib(&game_dir, "fixture_sec", None);
+        let mut exps = BTreeMap::new();
+        exps.insert(
+            "FixtureAdd".to_string(),
+            port_manifest::NativeExportSpec::intptr8("fixture_add"),
+        );
+        let b = register_native_module("test_sec_mod.dll", dylib_in_game.clone(), &exps);
+        assert!(b.loaded_module().is_some());
+        assert!(crate::path::is_protected_host_write(&dylib_in_game));
+        assert!(crate::path::is_protected_host_remove_or_rename(&dylib_in_game));
+        assert!(crate::path::is_protected_host_alias_target(&dylib_in_game));
+        assert!(
+            crate::path::is_protected_host_remove_or_rename(&game_dir),
+            "renaming/replacing parent dir of a configured native module must be blocked"
+        );
+        assert!(
+            !crate::path::is_protected_host_write(&game_dir.join("player_save.bin")),
+            "ordinary sibling guest files in Resources/Game must remain writable"
+        );
+
+        // Even a configured path that does not exist yet on disk must be protected so a guest
+        // cannot drop a rogue dylib at that path later.
+        let future_dylib = game_dir.join("not_yet_present.dylib");
+        let b_missing =
+            register_native_module("test_sec_future.dll", future_dylib.clone(), &exps);
+        assert!(b_missing.load_error().is_some());
+        assert!(crate::path::is_protected_host_write(&future_dylib));
+        assert!(crate::path::is_protected_host_remove_or_rename(&future_dylib));
+        unregister_for_test("test_sec_mod.dll");
+        unregister_for_test("test_sec_future.dll");
+
+        // 2. Child-process mode (PORT_CHILD_PROCESS=1) disables dlopen completely (no dylib
+        // constructor execution), protects the path, and fails closed even over a compiled-in
+        // builtin DLL like eossdk-win64-shipping.dll.
+        let marker = tmp.0.join("child_ctor_should_not_exist.txt");
+        let ctor_c = tmp.0.join("ctor_guard.c");
+        let ctor_dylib = game_dir.join("libctor_guard.dylib");
+        let ctor_src = format!(
+            r#"
+#include <stdio.h>
+#include <stdint.h>
+__attribute__((constructor)) static void on_load(void) {{
+    FILE *f = fopen({:?}, "w");
+    if (f) {{ fputs("loaded", f); fclose(f); }}
+}}
+int64_t fixture_add(int64_t a, int64_t b) {{ return a + b; }}
+"#,
+            marker.to_string_lossy()
+        );
+        std::fs::write(&ctor_c, ctor_src).unwrap();
+        let st = Command::new("cc")
+            .args(["-dynamiclib", "-O2"])
+            .arg(&ctor_c)
+            .arg("-o")
+            .arg(&ctor_dylib)
+            .status()
+            .unwrap();
+        assert!(st.success(), "cc failed compiling ctor_guard");
+
+        let manifest_src = r#"
+[app]
+id = "sec-child-test"
+
+[native_modules."eossdk-win64-shipping.dll"]
+path = "Resources/Game/libctor_guard.dylib"
+exports = ["EOS_Initialize -> fixture_add"]
+"#;
+        let manifest = port_manifest::GameManifest::parse(manifest_src);
+        crate::teb::set_last_error(0);
+        let disabled =
+            crate::DllRegistry::disable_native_modules_for_child_process(&manifest, &tmp.0);
+        assert_eq!(disabled.len(), 1);
+        assert!(disabled[0].loaded_module().is_none());
+        assert!(matches!(
+            disabled[0].load_error(),
+            Some(NativeModuleError::LoadFailed { .. })
+        ));
+        assert_eq!(crate::teb::last_error(), err::ERROR_MOD_NOT_FOUND);
+        assert!(
+            !marker.exists(),
+            "child-process mode must never dlopen or run dylib constructors"
+        );
+        assert!(crate::path::is_protected_host_write(&ctor_dylib));
+        assert!(
+            crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_none(),
+            "child-process disabled native binding must fail closed (no builtin fallback)"
+        );
+        assert!(
+            crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Initialize").is_none(),
+            "child-process disabled native export must fail closed (no offline EOS fallback)"
+        );
+
+        unregister_for_test("eossdk-win64-shipping.dll");
+        assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_some());
     }
 }

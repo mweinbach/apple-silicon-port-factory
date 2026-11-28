@@ -747,6 +747,27 @@ pub fn protect_native_subtree(dir: &Path) {
     record_dir_file_inodes(&mut set, &canon, 0);
 }
 
+/// Register an individual host native file (such as a configured `[native_modules]` `.dylib`,
+/// even if placed inside an otherwise guest-writable game directory or not yet present on disk)
+/// as protected against guest VFS writes, truncation, renames, replacement, removal, and link
+/// aliases. Sibling files in the same directory remain writable.
+pub fn protect_native_file(file_path: &Path) {
+    if file_path.as_os_str().is_empty() {
+        return;
+    }
+    let canon = resolve_canonical_host(file_path);
+    let parent_canon = resolve_parent_canonical_host(file_path);
+    let mut set = protected_native().write().unwrap_or_else(|e| e.into_inner());
+    push_unique_path(&mut set.files, canon.clone());
+    push_unique_path(&mut set.files, parent_canon);
+    if let Some(di) = file_dev_ino(file_path, true) {
+        push_unique_inode(&mut set.inodes, di);
+    }
+    if let Some(di) = file_dev_ino(file_path, false) {
+        push_unique_inode(&mut set.inodes, di);
+    }
+}
+
 /// True if `host` (following symlinks or via its canonical parent or inode) targets a
 /// protected native runner file or protected bundle subtree that guest VFS operations must
 /// not create, write, truncate, modify attributes on, or overwrite.
@@ -874,6 +895,14 @@ pub(crate) mod tests {
                 drop(m);
                 path_cache().write().unwrap().clear();
             }
+        }
+    }
+
+    pub(crate) fn snapshot_protected_native_for_test() -> ProtectedNativeTestGuard {
+        let prev = protected_native().read().unwrap_or_else(|e| e.into_inner()).clone();
+        ProtectedNativeTestGuard {
+            prev,
+            mount_key: None,
         }
     }
 

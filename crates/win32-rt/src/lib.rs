@@ -147,6 +147,15 @@ impl DllRegistry {
         native_module::configure_from_manifest(manifest, base_dir)
     }
 
+    /// Disable all `[native_modules."<dll>"]` declarations in `PORT_CHILD_PROCESS=1` mode
+    /// without calling `dlopen`, while protecting their paths and failing closed (no builtin fallback).
+    pub fn disable_native_modules_for_child_process(
+        manifest: &port_manifest::GameManifest,
+        base_dir: &std::path::Path,
+    ) -> Vec<std::sync::Arc<native_module::NativeModuleBinding>> {
+        native_module::disable_for_child_process(manifest, base_dir)
+    }
+
     /// Look up a registered native module binding by guest DLL name.
     pub fn native_module(guest_dll: &str) -> Option<std::sync::Arc<native_module::NativeModuleBinding>> {
         native_module::get_binding(guest_dll)

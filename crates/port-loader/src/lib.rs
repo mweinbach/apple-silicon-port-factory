@@ -1275,6 +1275,24 @@ fn apply_startup_manifest_knobs(
     Ok(temp_static_aot_stage)
 }
 
+fn configure_manifest_native_modules(
+    manifest: &port_manifest::GameManifest,
+    base_dir: &std::path::Path,
+    child_process_mode: bool,
+) -> Vec<std::sync::Arc<win32_rt::native_module::NativeModuleBinding>> {
+    if child_process_mode {
+        if !manifest.native_modules.is_empty() {
+            log::warn!(
+                "port-runner: child-process mode — disabling {} manifest native module(s) (fail-closed)",
+                manifest.native_modules.len()
+            );
+        }
+        win32_rt::DllRegistry::disable_native_modules_for_child_process(manifest, base_dir)
+    } else {
+        win32_rt::DllRegistry::register_native_modules_from_manifest(manifest, base_dir)
+    }
+}
+
 fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     use anyhow::{bail, Context};
     use win32_rt as w;
@@ -1587,7 +1605,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     if let Some(m) = &manifest {
         w::middleware::configure_from_manifest(m);
         let base_dir = manifest_dir.as_deref().unwrap_or(&game_dir);
-        w::DllRegistry::register_native_modules_from_manifest(m, base_dir);
+        configure_manifest_native_modules(m, base_dir, child_process_mode);
     }
     let env_override: Option<String> = if args.no_builtin_overrides {
         Some("0".to_string())
@@ -2594,4 +2612,74 @@ exports = ["PairMix -> pair_mix"]
 
     #[cfg(target_arch = "aarch64")]
     win32_rt::win64_bridge!(fn native_mod_scale_wrapper(u32, f32, f64) -> f64);
+
+    #[test]
+    fn target_manifest_native_module_disabled_in_child_process_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "port-loader-native-mod-child-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game_sub = dir.join("Game");
+        std::fs::create_dir_all(&game_sub).expect("create temp game subdir");
+
+        let marker_path = dir.join("ctor_ran.marker");
+        let c_src = format!(
+            r#"
+#include <stdio.h>
+#include <stdint.h>
+__attribute__((constructor)) static void bad_init(void) {{
+    FILE *f = fopen({:?}, "w");
+    if (f) {{ fputs("ran", f); fclose(f); }}
+}}
+uint64_t child_noop(void) {{ return 1; }}
+"#,
+            marker_path.to_string_lossy()
+        );
+        let src_path = dir.join("child_ctor.c");
+        let dylib_path = game_sub.join("libchild_ctor.dylib");
+        std::fs::write(&src_path, c_src).expect("write fixture C source");
+        let status = std::process::Command::new("cc")
+            .args(["-dynamiclib", "-O2"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&dylib_path)
+            .status()
+            .expect("invoke cc");
+        assert!(status.success(), "cc failed compiling child_ctor fixture");
+
+        let toml = r#"
+[app]
+id = "loader-native-mod-child-test"
+
+[native_modules."child_disabled_fixture.dll"]
+path = "Game/libchild_ctor.dylib"
+exports = ["ChildNoop -> child_noop"]
+"#;
+        let manifest = target::TargetManifest::parse(toml);
+        let bindings = configure_manifest_native_modules(&manifest, &dir, true);
+        assert_eq!(bindings.len(), 1);
+        assert!(
+            bindings[0].loaded_module().is_none(),
+            "child-process mode must never dlopen disk-sourced native modules"
+        );
+        assert!(
+            !marker_path.exists(),
+            "dylib constructor must never execute in child-process mode"
+        );
+        assert!(win32_rt::DllRegistry::find_builtin("child_disabled_fixture.dll").is_none());
+        assert!(win32_rt::DllRegistry::lookup("child_disabled_fixture.dll", "ChildNoop").is_none());
+        assert!(
+            win32_rt::path::is_protected_host_write(&dylib_path),
+            "configured native module path must be protected against guest writes"
+        );
+        assert!(
+            win32_rt::path::is_protected_host_remove_or_rename(&dylib_path),
+            "configured native module path must be protected against guest renames/removal"
+        );
+        // Sibling guest files inside Game/ remain writable.
+        assert!(!win32_rt::path::is_protected_host_write(&game_sub.join("save.dat")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
