@@ -1944,3 +1944,172 @@ fn avx512_masked_perm_and_broadcast_architectural_faults_all_4_tiers() {
         win32_rt::unwind::RemoveVectoredExceptionHandler(handler);
     }
 }
+
+#[test]
+fn vex_zmm_hi_preserved_on_earlier_side_exit_across_jit_and_aot() {
+    // Regression test: with `PORT_JIT_HW_RANGE=0` (default in unit tests), block-entry ZMM
+    // clearing must NEVER be hoisted across an earlier potentially faulting / side-exiting op
+    // (memory load, faulting VEX memory operand, or `#DE` `idiv`). If the earlier op takes
+    // `EXIT_SIDE`, `Avx512State::zmm_hi[0]` and `Cpu::jx.zmm_hi_dirty` must remain untouched;
+    // when the operand is valid, all 4 tiers complete and clear `zmm_hi[0]`.
+    fn asm_case(f: impl FnOnce(&mut CodeAssembler)) -> Vec<u8> {
+        let mut a = CodeAssembler::new(64).unwrap();
+        f(&mut a);
+        a.ret().unwrap();
+        a.assemble(0x1_4000_A000).unwrap()
+    }
+
+    let cases: [(&str, Vec<u8>, u64, u64); 5] = [
+        (
+            "mov rax,[rdx]; vpaddq ymm0,ymm0,ymm1",
+            asm_case(|a| {
+                a.mov(rax, qword_ptr(rdx)).unwrap();
+                a.vpaddq(ymm0, ymm0, ymm1).unwrap();
+            }),
+            0x1000, // bad rdx
+            1,      // valid rcx
+        ),
+        (
+            "mov rax,[rdx]; vpxor xmm0,xmm0,xmm0",
+            asm_case(|a| {
+                a.mov(rax, qword_ptr(rdx)).unwrap();
+                a.vpxor(xmm0, xmm0, xmm0).unwrap();
+            }),
+            0x1000,
+            1,
+        ),
+        (
+            "vpxor ymm0,ymm0,[rdx]",
+            asm_case(|a| {
+                a.vpxor(ymm0, ymm0, ymmword_ptr(rdx)).unwrap();
+            }),
+            0x1000,
+            1,
+        ),
+        (
+            "vmovdqu xmm0,[rdx]",
+            asm_case(|a| {
+                a.vmovdqu(xmm0, xmmword_ptr(rdx)).unwrap();
+            }),
+            0x1000,
+            1,
+        ),
+        (
+            "mov [rdx],rax; vpaddq ymm0,ymm0,ymm1",
+            asm_case(|a| {
+                a.mov(qword_ptr(rdx), rax).unwrap();
+                a.vpaddq(ymm0, ymm0, ymm1).unwrap();
+            }),
+            0x1000, // bad rdx (faulting store)
+            1,
+        ),
+    ];
+
+    let sentinel_zmm0_hi: [u128; 2] = [
+        0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF01,
+        0xCAFE_BABE_DEAD_BEEF_0123_4567_89AB_CDEF,
+    ];
+    let valid_mem = jit_tests::arena_alloc(64, 32);
+    unsafe {
+        std::ptr::write_bytes(valid_mem, 0x33, 64);
+    }
+    let stack = jit_tests::arena_alloc(4096, 16);
+    let guest_sp = stack as u64 + 4088;
+    let mut jc = Box::new(jit::JitCache::new());
+    let mut bc = Box::new(block_cache::BlockCache::new());
+
+    // Encoding check: in `mov rax, [rdx]; vpaddq ymm0, ymm0, ymm1`, `tbnz x8, #1` must appear
+    // AFTER the `cbnz` range-check branch (not hoisted before the memory access at block entry).
+    {
+        let bytes = &cases[0].1;
+        let code_ptr = jit_tests::arena_alloc(bytes.len() + 16, 16);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), code_ptr, bytes.len());
+            std::ptr::write_bytes(code_ptr.add(bytes.len()), 0xcc, 16);
+        }
+        let words = unsafe { jit::test_translate_live_words(code_ptr as u64, &mut *bc) }
+            .expect("translate mov+vpaddq");
+        let is_tbnz_xbud_1 = |w: u32| (w & 0xFFF8_001F) == (0x3700_0008 | (1 << 19));
+        let is_cbnz_xs = |w: u32| (w & 0xFF00_001F) == 0xB500_0011; // cbnz x17, #side_exit
+        let first_range_chk = words
+            .iter()
+            .position(|&w| is_cbnz_xs(w))
+            .expect("expected software range-check cbnz x17 under PORT_JIT_HW_RANGE=0");
+        let first_zmm_chk = words
+            .iter()
+            .position(|&w| is_tbnz_xbud_1(w))
+            .expect("expected per-instruction tbnz x8, #1 for vpaddq ymm0");
+        assert!(
+            first_zmm_chk > first_range_chk,
+            "ZMM clear check (word {first_zmm_chk}) must not be hoisted ahead of faulting range check (word {first_range_chk})"
+        );
+    }
+
+    for (label, bytes, bad_rdx, bad_rcx) in &cases {
+        let code_ptr = jit_tests::arena_alloc(bytes.len() + 16, 16);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), code_ptr, bytes.len());
+            std::ptr::write_bytes(code_ptr.add(bytes.len()), 0xcc, 16);
+        }
+        let ip = code_ptr as u64;
+        let jit_code = unsafe { jc.compile_single_for_verify(ip, &mut *bc) }
+            .unwrap_or_else(|| panic!("{label}: JIT compile failed"));
+        let aot_batch = unsafe { aot::VerifyAotBatch::build(&[ip], 1) }
+            .unwrap_or_else(|| panic!("{label}: AOT compile failed"));
+        let (aot_enter, aot_entry) = aot_batch.block_entry(ip).expect("AOT block entry");
+
+        // 1. Faulting path: Live JIT and Disk AOT must EXIT_SIDE at `ip` with `zmm_hi[0]` intact!
+        for (tier, enter_opt, entry) in [("JIT", None, jit_code), ("disk AOT", Some(aot_enter), aot_entry)] {
+            let mut cpu = Cpu::new_zeroed();
+            unsafe { (guest_sp as *mut u64).write(RET_SENTINEL) };
+            cpu.gpr[4] = guest_sp;
+            cpu.gpr[0] = 42; // rax (dividend lo)
+            cpu.gpr[2] = *bad_rdx; // rdx (bad ptr or dividend hi=0)
+            cpu.gpr[1] = *bad_rcx; // rcx (divisor)
+            cpu.rip = ip;
+            let mut st = avx512::Avx512State::default();
+            st.zmm_hi[0] = sentinel_zmm0_hi;
+            avx512::avx512_restore(st);
+            let (ex, _) = unsafe { jc.run_code_for_verify(&mut cpu, &mut *bc, enter_opt, entry, 64) };
+            assert_eq!(ex, jit::EXIT_SIDE, "{label} ({tier}): must side-exit on faulting first op");
+            assert_eq!(cpu.rip, ip, "{label} ({tier}): side-exit RIP must stay at faulting op");
+            let after = avx512::avx512_snapshot();
+            assert_eq!(
+                after.zmm_hi[0], sentinel_zmm0_hi,
+                "{label} ({tier}): zmm_hi[0] must remain untouched after earlier side-exit"
+            );
+            assert_ne!(
+                cpu.jx.zmm_hi_dirty & 1,
+                0,
+                "{label} ({tier}): zmm_hi_dirty bit 0 must remain set after earlier side-exit"
+            );
+        }
+
+        // 2. Non-faulting path: with valid operands, Live JIT & Disk AOT complete and clear `zmm_hi[0]`.
+        for (tier, enter_opt, entry) in [("JIT", None, jit_code), ("disk AOT", Some(aot_enter), aot_entry)] {
+            let mut cpu = Cpu::new_zeroed();
+            unsafe { (guest_sp as *mut u64).write(RET_SENTINEL) };
+            cpu.gpr[4] = guest_sp;
+            cpu.gpr[0] = 42;
+            cpu.gpr[2] = if *bad_rcx == 0 { 0 } else { valid_mem as u64 };
+            cpu.gpr[1] = 3; // valid non-zero divisor
+            cpu.rip = ip;
+            let mut st = avx512::Avx512State::default();
+            st.zmm_hi[0] = sentinel_zmm0_hi;
+            avx512::avx512_restore(st);
+            let (ex, _) = unsafe { jc.run_code_for_verify(&mut cpu, &mut *bc, enter_opt, entry, 64) };
+            assert_ne!(ex, jit::EXIT_SIDE, "{label} ({tier}): valid path must not side-exit");
+            assert_eq!(cpu.rip, RET_SENTINEL, "{label} ({tier}): valid path must return cleanly");
+            let after = avx512::avx512_snapshot();
+            assert_eq!(
+                after.zmm_hi[0], [0, 0],
+                "{label} ({tier}): valid path must zero zmm_hi[0]"
+            );
+            assert_eq!(
+                cpu.jx.zmm_hi_dirty & 1,
+                0,
+                "{label} ({tier}): valid path must clear zmm_hi_dirty bit 0"
+            );
+        }
+    }
+}

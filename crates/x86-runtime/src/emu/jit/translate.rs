@@ -587,10 +587,9 @@ impl Tr<'_> {
         let v128_mask = self.block_v128_mask(body);
         let vex_zmm_mask = self.block_vex_zmm_mask(body);
         if v128_mask != 0 {
-            let zmask = v128_mask | vex_zmm_mask;
-            self.emit_ymm_zmm_clear_check(v128_mask, zmask);
+            self.emit_ymm_zmm_clear_check(v128_mask, vex_zmm_mask);
             self.ymm_clean = v128_mask;
-            self.zmm_clean = zmask;
+            self.zmm_clean = vex_zmm_mask;
         } else if vex_zmm_mask != 0 {
             self.emit_ymm_zmm_clear_check(0, vex_zmm_mask);
             self.zmm_clean = vex_zmm_mask;
@@ -1340,43 +1339,56 @@ impl Tr<'_> {
         }
     }
 
+    /// True iff `op` is a pure register/immediate op that cannot read `Avx512State::zmm_hi`,
+    /// access guest memory, raise an architectural fault (`#DE`/`#GP`/`#UD`), or take `EXIT_SIDE`.
+    fn is_non_faulting_zmm_prefix_op(op: &fast::FastOp) -> bool {
+        use fast::*;
+        match op.kind {
+            K_NOP | K_MOV_RR | K_MOV_RI | K_MOVZX_RR | K_MOVSX_RR | K_LEA | K_ALU_RR | K_ALU_RI
+            | K_INC_R | K_DEC_R | K_SHIFT_RI | K_SHIFT_RCL | K_CMOV_RR | K_SETCC_R | K_CMPJ_RR
+            | K_CMPJ_RI | K_VSHUF_RR | K_VINT_RR | K_VFP_RR | K_MOVD_XG | K_MOVD_GX | K_CVTSI_R
+            | K_COMI_RR | K_CVTF2I_R | K_IMUL_RR | K_IMUL_RRI | K_NEG_R | K_NOT_R | K_CX | K_VZU
+            | K_BSF_RR | K_BT_RR | K_BT_RI | K_ROT_RI | K_XCHG_RR | K_BSWAP_R | K_BSR_RR
+            | K_TZCNT_RR | K_LZCNT_RR | K_POPCNT_RR | K_BIT_RR | K_BIT_RI | K_SHD_RI | K_SHD_RCL
+            | K_ROT_RCL | K_XADD_RR | K_CMPXCHG_RR | K_FLAG_OP | K_MOVMSK | K_BMI_RR
+            | K_VTEST_RR | K_VBLENDV_RR | K_VFMA_RR | K_VEXT_RR | K_VAES_RR | K_VSHA_RR
+            | K_VGFNI_RR | K_VVNNI_RR => true,
+            K_MUL1_R => (op.x & 0x3F) < 2, // mul / imul only (div/idiv can #DE side-exit)
+            K_PINSR | K_PEXTR | K_VBROADCAST | K_PMOVX | K_VCVT_PD | K_VCVT_PH => {
+                (op.x & 0x20) == 0
+            }
+            K_YMM_LANE => (op.x & 0x1F) == 5 || (op.x & 0x20) == 0,
+            _ => false,
+        }
+    }
+
     /// Bitmask of guest ZMM0..15 registers whose upper 256-bit half (`[511:256]`) is cleared by
-    /// VEX-128 / VEX-256 / `vzeroupper` / `vzeroall` ops in `ops[..body]`, or `0` if any op in
-    /// the block can read `Avx512State::zmm_hi` or raise an early fault before the VEX op.
+    /// non-faulting prefix VEX-128 / VEX-256 / `vzeroupper` / `vzeroall` ops in `ops[..body]`,
+    /// stopping before the first op that can read `zmm_hi`, touch memory, fault, or side-exit.
+    /// Any VEX ops after that barrier emit per-instruction `clear_zmm_hi` after faulting checks
+    /// succeed so an earlier `EXIT_SIDE` or fault never exposes prematurely cleared `zmm_hi`.
     pub(super) fn block_vex_zmm_mask(&self, body: usize) -> u16 {
         use fast::*;
         let mut mask = 0u16;
         for op in &self.ops[..body] {
-            if matches!(op.kind, K_AVX512 | K_INSN | K_VGATHER)
-                || (op.kind == K_SYS_MISC && matches!(op.x & 0x3F, 4 | 5 | 7 | 14 | 15 | 16))
-            {
-                return 0;
+            if !Self::is_non_faulting_zmm_prefix_op(op) {
+                break;
             }
             let mode = op.w & 3;
             match op.kind {
                 K_VZU => mask = 0xFFFF,
-                K_YMM_LANE => match op.x & 0x3F {
-                    0..=3 => mask |= 1u16 << (op.r0 & 15),
-                    4 if op.w == 0 => mask |= 1u16 << (op.r0 & 15),
-                    5 => mask = 0xFFFF,
-                    _ => {}
+                K_YMM_LANE => match op.x & 0x1F {
+                    0..=4 => mask |= 1u16 << (op.r0 & 15),
+                    _ => mask = 0xFFFF, // vzeroall
                 },
-                K_VSHUF_RR | K_VSHUF_RM | K_VINT_RR | K_VINT_RM | K_VFP_RR | K_VFP_RM
-                | K_VEXT_RR | K_VEXT_RM | K_MOVD_XG | K_CVTSI_R | K_CVTSI_M | K_PINSR
-                | K_VBROADCAST | K_PMOVX | K_VCVT_PD | K_VFMA_RR | K_VFMA_RM
-                | K_VBLENDV_RR | K_VBLENDV_RM | K_VAES_RR | K_VAES_RM | K_VGFNI_RR
-                | K_VGFNI_RM | K_VVNNI_RR | K_VVNNI_RM
+                K_VSHUF_RR | K_VINT_RR | K_VFP_RR | K_VEXT_RR | K_MOVD_XG | K_CVTSI_R | K_PINSR
+                | K_VBROADCAST | K_PMOVX | K_VCVT_PD | K_VFMA_RR | K_VBLENDV_RR | K_VAES_RR
+                | K_VGFNI_RR | K_VVNNI_RR
                     if mode != VM_LEG =>
                 {
                     mask |= 1u16 << (op.r0 & 15);
                 }
                 K_VCVT_PH => {
-                    let sub = op.x & 0x1F;
-                    if sub == 0 || (op.x & 0x20) == 0 {
-                        mask |= 1u16 << (op.r0 & 15);
-                    }
-                }
-                K_VMASKMOV if (op.x & 0x20) == 0 => {
                     mask |= 1u16 << (op.r0 & 15);
                 }
                 _ => {}
