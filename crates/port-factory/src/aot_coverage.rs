@@ -229,12 +229,21 @@ impl RuntimeReportSummary {
         self.aot_insns.saturating_add(self.non_aot_insns())
     }
 
+    pub fn has_executed_instructions(&self) -> bool {
+        self.total_executed_insns() > 0
+    }
+
     pub fn runtime_aot_hit_pct(&self) -> f64 {
-        pct(self.aot_insns, self.total_executed_insns())
+        if !self.has_executed_instructions() {
+            0.0
+        } else {
+            pct(self.aot_insns, self.total_executed_insns())
+        }
     }
 
     pub fn has_gaps(&self) -> bool {
-        self.non_aot_insns() > 0
+        !self.has_executed_instructions()
+            || self.non_aot_insns() > 0
             || self.runtime_jit_compiles > 0
             || self.total_fallbacks > 0
             || self.aot_kills > 0
@@ -262,8 +271,20 @@ pub struct FrameBreakdownAotSummary {
 }
 
 impl FrameBreakdownAotSummary {
+    pub fn total_executed_insns(&self) -> u64 {
+        self.aot_insns
+            .saturating_add(self.runtime_jit_insns)
+            .saturating_add(self.interp_fast_steps)
+            .saturating_add(self.interp_generic_steps)
+    }
+
+    pub fn has_executed_instructions(&self) -> bool {
+        self.frame_count > 0 && self.total_executed_insns() > 0
+    }
+
     pub fn has_gaps(&self) -> bool {
-        self.runtime_jit_insns > 0
+        !self.has_executed_instructions()
+            || self.runtime_jit_insns > 0
             || self.aot_misses > 0
             || self.jit_compiles > 0
             || self.aot_kills > 0
@@ -320,6 +341,16 @@ impl AotCoverageReport {
 
     pub fn has_lowering_gaps(&self) -> bool {
         self.static_cov.as_ref().is_some_and(|s| s.has_lowering_gaps())
+    }
+
+    pub fn has_unexecuted_runtime(&self) -> bool {
+        self.runtime_report
+            .as_ref()
+            .is_some_and(|r| !r.has_executed_instructions())
+            || self
+                .frame_breakdown
+                .as_ref()
+                .is_some_and(|f| !f.has_executed_instructions())
     }
 
     pub fn has_runtime_gaps(&self) -> bool {
@@ -965,24 +996,24 @@ pub fn parse_frame_breakdown_str(path_label: &str, raw: &str) -> Result<FrameBre
     let runtime_jit_insns = get_u64(Some(ja), "runtime_jit_insns");
     let interp_fast_steps = get_u64(Some(ja), "interp_fast_steps");
     let interp_generic_steps = get_u64(Some(ja), "interp_generic_steps");
-    let aot_hit_pct = ja
-        .get("aot_hit_pct")
-        .and_then(JsonValue::as_f64)
-        .unwrap_or_else(|| {
-            pct(
-                aot_insns,
-                aot_insns
-                    .saturating_add(runtime_jit_insns)
-                    .saturating_add(interp_fast_steps)
-                    .saturating_add(interp_generic_steps),
-            )
-        });
+    let frame_count = get_u64(win, "frame_count");
+    let total_insns = aot_insns
+        .saturating_add(runtime_jit_insns)
+        .saturating_add(interp_fast_steps)
+        .saturating_add(interp_generic_steps);
+    let aot_hit_pct = if frame_count == 0 || total_insns == 0 {
+        0.0
+    } else {
+        ja.get("aot_hit_pct")
+            .and_then(JsonValue::as_f64)
+            .unwrap_or_else(|| pct(aot_insns, total_insns))
+    };
 
     Ok(FrameBreakdownAotSummary {
         path: path_label.to_string(),
         first_frame: get_u64(win, "first_frame"),
         last_frame: get_u64(win, "last_frame"),
-        frame_count: get_u64(win, "frame_count"),
+        frame_count,
         fps: get_f64(win, "fps"),
         aot_insns,
         runtime_jit_insns,
@@ -1247,14 +1278,21 @@ pub fn format_aot_coverage_report(rep: &AotCoverageReport) -> String {
             "  Exit         : {} (code={}, frames={}, elapsed_ms={}, mode={}, aot_active={})",
             rt.exit_kind, rt.exit_code, rt.frames_presented, rt.elapsed_ms, rt.exec_mode, rt.aot_active
         );
-        let _ = writeln!(
-            out,
-            "  AOT Hit Rate : {:.4}% (aot_insns={}, non_aot_insns={}, total={})",
-            rt.runtime_aot_hit_pct(),
-            rt.aot_insns,
-            rt.non_aot_insns(),
-            rt.total_executed_insns()
-        );
+        if rt.has_executed_instructions() {
+            let _ = writeln!(
+                out,
+                "  AOT Hit Rate : {:.4}% (aot_insns={}, non_aot_insns={}, total={})",
+                rt.runtime_aot_hit_pct(),
+                rt.aot_insns,
+                rt.non_aot_insns(),
+                rt.total_executed_insns()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  AOT Hit Rate : N/A (0 guest instructions executed; no-run or early startup failure)"
+            );
+        }
         let _ = writeln!(
             out,
             "  Fallbacks    : total={}, runtime_jit_compiles={}, runtime_jit_insns={}, aot_kills={}, aot_revived={}",
@@ -1352,7 +1390,12 @@ pub fn format_aot_coverage_report(rep: &AotCoverageReport) -> String {
                 );
             }
         }
-        if !rt.has_gaps() {
+        if !rt.has_executed_instructions() {
+            let _ = writeln!(
+                out,
+                "  Runtime Status: INCOMPLETE (no guest instructions executed)"
+            );
+        } else if !rt.has_gaps() {
             let _ = writeln!(out, "  Runtime Residuals: 0 (100% runtime AOT hit)");
         }
         let _ = writeln!(out);
@@ -1364,11 +1407,18 @@ pub fn format_aot_coverage_report(rep: &AotCoverageReport) -> String {
             "=== Frame-Window AOT Coverage (frames {}..={}, {} frames, {:.2} FPS) ===",
             fb.first_frame, fb.last_frame, fb.frame_count, fb.fps
         );
-        let _ = writeln!(
-            out,
-            "  Window AOT Hit : {:.4}% (aot_insns={}, runtime_jit_insns={}, interp_fast={}, interp_generic={})",
-            fb.aot_hit_pct, fb.aot_insns, fb.runtime_jit_insns, fb.interp_fast_steps, fb.interp_generic_steps
-        );
+        if fb.has_executed_instructions() {
+            let _ = writeln!(
+                out,
+                "  Window AOT Hit : {:.4}% (aot_insns={}, runtime_jit_insns={}, interp_fast={}, interp_generic={})",
+                fb.aot_hit_pct, fb.aot_insns, fb.runtime_jit_insns, fb.interp_fast_steps, fb.interp_generic_steps
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  Window AOT Hit : N/A (0 frames or 0 guest instructions executed)"
+            );
+        }
         let _ = writeln!(
             out,
             "  Window Stalls  : aot_misses={}, jit_compiles={}, jit_compile_ms={:.3} (max_frame={:.3} ms), aot_kills={}",
@@ -1589,6 +1639,7 @@ pub fn aot_coverage_data_json(rep: &AotCoverageReport) -> JsonValue {
                 .u64("runtime_jit_insns", rt.runtime_jit_insns)
                 .u64("non_aot_insns", rt.non_aot_insns())
                 .u64("total_executed_insns", rt.total_executed_insns())
+                .bool("has_executed_instructions", rt.has_executed_instructions())
                 .f64("runtime_aot_hit_pct", rt.runtime_aot_hit_pct())
                 .u64("runtime_jit_compiles", rt.runtime_jit_compiles)
                 .u64("interp_fast_steps", rt.interp_fast_steps)
@@ -1619,6 +1670,7 @@ pub fn aot_coverage_data_json(rep: &AotCoverageReport) -> JsonValue {
             .f64("fps", fb.fps)
             .u64("aot_insns", fb.aot_insns)
             .u64("runtime_jit_insns", fb.runtime_jit_insns)
+            .bool("has_executed_instructions", fb.has_executed_instructions())
             .f64("aot_hit_pct", fb.aot_hit_pct)
             .u64("aot_misses", fb.aot_misses)
             .u64("jit_compiles", fb.jit_compiles)
@@ -1956,6 +2008,47 @@ mod tests {
                 .and_then(JsonValue::as_bool),
             Some(true)
         );
+
+        // Zero executed guest instructions (--no-run or early startup failure) must NOT
+        // claim 100% runtime AOT hit or pass strict verification.
+        let norun_json = r#"{
+          "schema_version": 1,
+          "target": {"exe": "game.exe", "manifest": ""},
+          "exit": {"kind": "no_run", "code": 0, "frames_presented": 0, "elapsed_ms": 12},
+          "tiers": {"exec_mode": "auto", "aot_active": false, "aot_kills": 0, "aot_revived": 0, "decoded_interp_blocks": 0, "jit_blocks_compiled": 0},
+          "aot_fallbacks": {
+            "strict_mode": "report",
+            "aot_insns": 0,
+            "runtime_jit_insns": 0,
+            "runtime_jit_compiles": 0,
+            "interp_fast_steps": 0,
+            "interp_generic_steps": 0,
+            "interp_mmx_steps": 0,
+            "interp_trap_steps": 0,
+            "soft_fp_steps": 0,
+            "total_fallbacks": 0,
+            "runtime_jit_reasons": [],
+            "top_mnemonics": [],
+            "top_sites": [],
+            "top_jit_compiles": []
+          }
+        }"#;
+        let norun = parse_runtime_report_str("norun.json", norun_json).unwrap();
+        assert!(!norun.has_executed_instructions());
+        assert!(norun.has_gaps());
+        assert!((norun.runtime_aot_hit_pct() - 0.0).abs() < 1e-9);
+        let norun_rep = AotCoverageReport {
+            static_cov: None,
+            runtime_report: Some(norun),
+            frame_breakdown: None,
+            aot_cache: None,
+            max_residuals: 16,
+        };
+        assert!(norun_rep.has_unexecuted_runtime());
+        assert!(norun_rep.has_gaps());
+        let norun_txt = format_aot_coverage_report(&norun_rep);
+        assert!(norun_txt.contains("INCOMPLETE"), "expected INCOMPLETE in:\n{norun_txt}");
+        assert!(!norun_txt.contains("100% runtime AOT hit"));
     }
 
     #[test]
@@ -1999,5 +2092,27 @@ mod tests {
         assert!(text.contains("100.0000%"));
         let jv = aot_coverage_data_json(&rep);
         assert_eq!(jv.get("has_gaps").and_then(JsonValue::as_bool), Some(false));
+
+        // Zero-frame / zero-instruction frame breakdown must fail strict verification.
+        let empty_fb_json = r#"{
+          "schema_version": 1,
+          "window": {"first_frame": 0, "last_frame": 0, "frame_count": 0, "fps": 0.0},
+          "jit_aot": {
+            "aot_insns": 0,
+            "runtime_jit_insns": 0,
+            "aot_hit_pct": 100.0,
+            "aot_misses": 0,
+            "jit_compiles": 0,
+            "jit_compile_ms_total": 0.0,
+            "jit_compile_max_frame_ms": 0.0,
+            "aot_kills": 0,
+            "interp_fast_steps": 0,
+            "interp_generic_steps": 0
+          }
+        }"#;
+        let empty_fb = parse_frame_breakdown_str("empty_fb.json", empty_fb_json).unwrap();
+        assert!(!empty_fb.has_executed_instructions());
+        assert!(empty_fb.has_gaps());
+        assert!((empty_fb.aot_hit_pct - 0.0).abs() < 1e-9);
     }
 }
