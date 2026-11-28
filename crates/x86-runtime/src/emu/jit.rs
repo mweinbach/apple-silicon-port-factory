@@ -158,9 +158,7 @@ pub(super) struct JitScratch {
     pub(super) tsc_mode: TscMode,
     /// Non-zero when `fast::Cpu::rset` should maintain `Cpu::last_bits` (mirrors `PORT_JIT_LAST_BITS` / verify).
     pub lb_on: u8,
-    /// Bitmask of `Cpu::ymm_hi[0..16]` registers that may be non-zero (0 = all upper halves
-    /// zero, allowing VEX-128 ops to skip per-op `Cpu::ymm_hi` zeroing stores).
-    pub ymm_dirty: u16,
+    pub _pad_dirty: u16,
     /// Guest x86 `MXCSR` state (`0x1F80` default; bit 15 = FTZ, bit 6 = DAZ, bits 14:13 = RC).
     pub mxcsr: u32,
     /// Embedding thread FPCR for native calls made directly by generated code.
@@ -189,6 +187,15 @@ pub(super) struct JitScratch {
     /// Dynamic `DF_PLAIN` / pure-float-math / inline-fast-thunk calls served directly in
     /// `lookup_call` / `lookup_jmp` from `table` without entering `jit_host_xfer`.
     pub plain_call_hits: u64,
+    /// Bitmask of `Cpu::ymm_hi[0..16]` registers that may be non-zero (0 = all upper halves
+    /// zero, allowing VEX-128 ops to skip per-op `Cpu::ymm_hi` zeroing stores).
+    /// Paired adjacent to `zmm_hi_dirty` at a 4-byte-aligned offset so ARM64 stubs load and
+    /// update both 16-bit masks in a single 32-bit `ldr`/`str`.
+    pub ymm_dirty: u16,
+    /// Bitmask of `Avx512State::zmm_hi[0..16]` upper 256-bit halves (`[511:256]`) that may be
+    /// non-zero (0 = all zero, allowing VEX-128/VEX-256/`vzeroupper`/`vzeroall` to skip
+    /// `Avx512State::zmm_hi` clearing with zero overhead on non-AVX-512 code).
+    pub zmm_hi_dirty: u16,
 }
 
 impl Default for JitScratch {
@@ -214,9 +221,11 @@ impl Default for JitScratch {
             ctx_ras_cell: 0,
             aot_dir: 0,
             aot_probe_hits: 0,
+            ymm_dirty: 0,
+            zmm_hi_dirty: 0,
             tsc_mode: TscMode::Native,
             lb_on: 1,
-            ymm_dirty: 0,
+            _pad_dirty: 0,
             mxcsr: 0x1F80,
             host_fpcr: 0,
             entropy_fn: super::cpu::guest_entropy_raw as *const () as usize,
@@ -892,6 +901,7 @@ const OFF_AOTDIR: u32 = OFF_JX + offset_of!(JitScratch, aot_dir) as u32;
 const OFF_PROBEHITS: u32 = OFF_JX + offset_of!(JitScratch, aot_probe_hits) as u32;
 const OFF_TSC_MODE: u32 = OFF_JX + offset_of!(JitScratch, tsc_mode) as u32;
 const OFF_YMM_DIRTY: u32 = OFF_JX + offset_of!(JitScratch, ymm_dirty) as u32;
+const OFF_ZMM_HI_DIRTY: u32 = OFF_JX + offset_of!(JitScratch, zmm_hi_dirty) as u32;
 const OFF_HOST_FPCR: u32 = OFF_JX + offset_of!(JitScratch, host_fpcr) as u32;
 const OFF_ENTROPY_FN: u32 = OFF_JX + offset_of!(JitScratch, entropy_fn) as u32;
 const OFF_MXCSR: u32 = OFF_JX + offset_of!(JitScratch, mxcsr) as u32;
@@ -923,7 +933,8 @@ const _: () = assert!(
         && OFF_PROBEHITS % 8 == 0
         && OFF_PROBEHITS < 8 * 4096
         && OFF_TSC_MODE < 4096
-        && OFF_YMM_DIRTY % 2 == 0
+        && OFF_YMM_DIRTY % 4 == 0
+        && OFF_YMM_DIRTY + 2 == OFF_ZMM_HI_DIRTY
         && OFF_YMM_DIRTY < 2 * 4096
         && OFF_MXCSR % 4 == 0
         && OFF_MXCSR < 4 * 4096

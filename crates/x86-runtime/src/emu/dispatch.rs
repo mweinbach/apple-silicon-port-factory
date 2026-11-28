@@ -1931,13 +1931,28 @@ unsafe fn xfer_plain(
 #[inline]
 fn jit_xfer_done(cpu: &mut Cpu) -> u64 {
     #[cfg(debug_assertions)]
-    for i in 0..16 {
-        debug_assert!(
-            cpu.ymm_hi[i] == 0 || (cpu.jx.ymm_dirty & (1u16 << i)) != 0,
-            "ymm_dirty stale at reg {i} after jit_host_xfer: ymm_hi={:#x}, ymm_dirty={:#x}",
-            cpu.ymm_hi[i],
-            cpu.jx.ymm_dirty
-        );
+    {
+        for i in 0..16 {
+            debug_assert!(
+                cpu.ymm_hi[i] == 0 || (cpu.jx.ymm_dirty & (1u16 << i)) != 0,
+                "ymm_dirty stale at reg {i} after jit_host_xfer: ymm_hi={:#x}, ymm_dirty={:#x}",
+                cpu.ymm_hi[i],
+                cpu.jx.ymm_dirty
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let st = super::avx512::avx512_snapshot();
+            for i in 0..16 {
+                debug_assert!(
+                    (st.zmm_hi[i][0] == 0 && st.zmm_hi[i][1] == 0)
+                        || (cpu.jx.zmm_hi_dirty & (1u16 << i)) != 0,
+                    "zmm_hi_dirty stale at reg {i} after jit_host_xfer: zmm_hi={:032x?}, zmm_hi_dirty={:#x}",
+                    st.zmm_hi[i],
+                    cpu.jx.zmm_hi_dirty
+                );
+            }
+        }
     }
     if crate::exe::va_gen() as u64 != cpu.jx.ctx_vagen {
         jit::EXIT_RIP

@@ -11,13 +11,12 @@
 //!   and clean side-exit on out-of-range active memory lanes (compatible with shifted-base `.aot`
 //!   and signed static Mach-O `.aot.o` on macOS & iOS).
 
-use super::emit::enc_logic_imm;
 use super::translate::{Chk, Tr};
 use super::*;
 use crate::emu::avx512::{
     meta_gpr_src, meta_has_mem, meta_imm8, AVX512_KMOVW_KK, AVX512_KMOVW_KM, AVX512_KMOVW_KR,
     AVX512_KMOVW_MK, AVX512_KMOVW_RK, AVX512_VMOVQ_GX, AVX512_XOP_VPROTD_IMM,
-    AVX512_XOP_VPROTQ_IMM, OFF_AVX512_K, OFF_AVX512_ZMM_EXT, OFF_AVX512_ZMM_HI,
+    AVX512_XOP_VPROTQ_IMM, OFF_AVX512_K, OFF_AVX512_ZMM_EXT,
 };
 use crate::emu::fast::FastOp;
 
@@ -86,10 +85,6 @@ impl Tr<'_> {
                 }
                 self.xwrite(d, 0);
                 self.clear_ymm_hi(d);
-                let zoff = OFF_AVX512_ZMM_HI + (d as u32) * 32;
-                self.a.ldr(64, XA, XCPU, OFF_AVX512_STATE);
-                self.a.stp_x(ZR, ZR, XA, zoff as i32);
-                self.a.stp_x(ZR, ZR, XA, (zoff + 16) as i32);
             }
             _ => {
                 // Flush pending coalesced YMM dirty bits so the Rust helper sees exact
@@ -111,8 +106,9 @@ impl Tr<'_> {
                 self.a.mov_imm(true, T2, op.imm);
                 self.a.ldr(64, XA, XCPU, OFF_AVX512_HELPER);
                 self.avx512_tramp_calls.push(self.a.bl());
-                // Helper may have modified any `ymm_hi[0..16]` and `xmm[0..16]`.
+                // Helper may have modified any `ymm_hi[0..16]`, `zmm_hi[0..16]`, and `xmm[0..16]`.
                 self.ymm_clean = 0;
+                self.zmm_clean = 0;
                 self.xmm_hi32_zero = 0;
                 self.xmm_hi64_zero = 0;
                 if has_mem {
@@ -160,15 +156,11 @@ impl Tr<'_> {
             self.a.bl_to(self.spill_xmm);
         }
         self.a.call_with_host_fpcr(88);
-        // Reload `XCPU` and `XBUD`, sync `XBUD` bit 0 from `Cpu::jx.ymm_dirty`, write `XBUD`
-        // back to the stack slot, and reload pinned vectors when `xpin` is enabled.
+        // Reload `XCPU` and `XBUD`, sync `XBUD[1:0]` from packed `(zmm_hi_dirty << 16) | ymm_dirty`,
+        // write `XBUD` back to the stack slot, and reload pinned vectors when `xpin` is enabled.
         self.a.ldr(64, XCPU, 31, 64);
         self.a.ldr(64, XBUD, 31, 8);
-        self.a.ldr(16, XS, XCPU, OFF_YMM_DIRTY);
-        self.a.logic_ri(true, 0, XBUD, XBUD, enc_logic_imm(!1u64, true).unwrap());
-        self.a.addsub_ri(false, true, true, ZR, XS, 0, false);
-        self.a.cset(XS, NE);
-        self.a.logic_rr(true, 1, XBUD, XBUD, XS, 0, 0);
+        super::stubs::emit_sync_xbud_dirty(&mut self.a);
         self.a.str(64, XBUD, 31, 8);
         if self.xpin {
             self.a.bl_to(self.reload_xmm);

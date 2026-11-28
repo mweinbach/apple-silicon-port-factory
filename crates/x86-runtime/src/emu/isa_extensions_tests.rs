@@ -1331,3 +1331,616 @@ fn avx512_ifma52_vpxorq_vpminsq_vshufi64x2_4tier_difftest() {
         assert_eq!(rd64(out, 0x0D8), b_vals[7], "{tier}: vshufi64x2 q7");
     });
 }
+
+#[test]
+fn vex_clears_zmm_hi_across_all_4_tiers_and_encoding() {
+    // 1. JIT/AOT encoding verification:
+    //    - Pure VEX-128 block checks `XBUD` bit 0 (`(ymm_dirty | zmm_hi_dirty) != 0`), NOT bit 1.
+    //    - Pure VEX-256 block checks `XBUD` bit 1 (`zmm_hi_dirty != 0`), NOT bit 0 (zero cold
+    //      branch taken in AVX2 hot loops where `ymm_dirty != 0 && zmm_hi_dirty == 0`).
+    //    - Legacy SSE block emits neither `tbnz x8, #0` nor `tbnz x8, #1`.
+    let is_tbnz_xbud = |w: u32, bit: u32| -> bool {
+        (w & 0xFFF8_001F) == (0x3700_0008 | ((bit & 31) << 19))
+    };
+    let check_encoding = |label: &str, bytes: &[u8], want_bit0: bool, want_bit1: bool| {
+        let code_ptr = jit_tests::arena_alloc(bytes.len() + 16, 16);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), code_ptr, bytes.len());
+            std::ptr::write_bytes(code_ptr.add(bytes.len()), 0xcc, 16);
+        }
+        let mut bc = Box::new(block_cache::BlockCache::new());
+        let words = unsafe { jit::test_translate_live_words(code_ptr as u64, &mut *bc) }
+            .unwrap_or_else(|| panic!("{label}: failed to translate"));
+        let has_bit0 = words.iter().any(|&w| is_tbnz_xbud(w, 0));
+        let has_bit1 = words.iter().any(|&w| is_tbnz_xbud(w, 1));
+        assert_eq!(has_bit0, want_bit0, "{label}: tbnz x8, #0 expectation mismatch");
+        assert_eq!(has_bit1, want_bit1, "{label}: tbnz x8, #1 expectation mismatch");
+    };
+    {
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.vpxor(xmm0, xmm0, xmm0).unwrap();
+        a.ret().unwrap();
+        check_encoding("pure VEX-128", &a.assemble(0x1000).unwrap(), true, false);
+
+        let mut b = CodeAssembler::new(64).unwrap();
+        b.vpxor(ymm0, ymm0, ymm1).unwrap();
+        b.ret().unwrap();
+        check_encoding("pure VEX-256", &b.assemble(0x2000).unwrap(), false, true);
+
+        let mut c = CodeAssembler::new(64).unwrap();
+        c.pxor(xmm0, xmm0).unwrap();
+        c.ret().unwrap();
+        check_encoding("legacy SSE", &c.assemble(0x3000).unwrap(), false, false);
+    }
+
+    // 2. End-to-end 4-tier behavioral verification (Generic == FastOp == Live JIT == Disk AOT):
+    //    Buffer layout (1024 bytes):
+    //      0x000..0x040: pat_full (all 64B non-zero)
+    //      0x040..0x080: pat_ymm0_zmmnz ([0..16] non-zero, [16..32] == 0, [32..64] non-zero!)
+    //      0x080..0x0A0: pat_v256 (32B non-zero pattern for VEX-256 writes)
+    //      0x100..0x140: out0 = same-block `vmovdqu64 zmm0; vpxor xmm0,xmm0,xmm0; vmovdqu64 [dst],zmm0`
+    //      0x140..0x180: out1 = cross-block `vmovdqu64 zmm1; jmp; vpxor xmm1,xmm1,xmm1; jmp; vmovdqu64`
+    //      0x180..0x1C0: out2 = cross-block `ymm_hi == 0 && zmm_hi != 0` cleared by `vpxor xmm2`
+    //      0x1C0..0x200: out3 = cross-block VEX-256 `vmovdqu ymm3, [pat_v256]` (pinned r < 8)
+    //      0x200..0x240: out4 = cross-block VEX-256 `vpaddd ymm9, ymm3, ymm3` (unpinned r >= 8)
+    //      0x240..0x280: out5 = cross-block legacy SSE `pxor xmm4, xmm4` (MUST preserve ymm_hi & zmm_hi!)
+    //      0x280..0x2C0: out6 = XOP-128 `vprotd xmm5, xmm5, 3` (MUST zero ymm_hi & zmm_hi!)
+    //      0x2C0..0x300: out7 = `zmm6` after cross-block `vzeroupper` (xmm6 kept, [16..64] zero)
+    //      0x300..0x340: out8 = `zmm10` after cross-block `vzeroupper` (unpinned: xmm10 kept, [16..64] zero)
+    //      0x340..0x380: out9 = `zmm16` after cross-block `vzeroupper` (MUST be 100% preserved!)
+    //      0x380..0x3C0: out10 = `zmm7` after cross-block `vzeroall` (all 64B zero)
+    //      0x3C0..0x400: out11 = `zmm17` after cross-block `vzeroall` (MUST be 100% preserved!)
+    //      0x0A0..0x0B0: flags before/after `vzeroupper`
+    let mut init = vec![0u8; 1024];
+    for i in 0..64 {
+        init[i] = (i as u8).wrapping_mul(3).wrapping_add(1);
+    }
+    for i in 0..16 {
+        init[0x040 + i] = 0xA0 | (i as u8);
+        // [0x050..0x060] intentionally stays 0 -> ymm_hi == 0!
+    }
+    for i in 0..32 {
+        init[0x060 + i] = 0xC0 | (i as u8); // zmm_hi != 0!
+        init[0x080 + i] = 0x50u8.wrapping_add(i as u8);
+    }
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    // Same-block Codex repro: vmovdqu64 zmm0,[src]; vpxor xmm0,xmm0,xmm0; vmovdqu64 [dst],zmm0
+    a.vmovdqu64(zmm0, zmmword_ptr(rcx + 0x000)).unwrap();
+    a.vpxor(xmm0, xmm0, xmm0).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x100), zmm0).unwrap();
+
+    // Load registers before jumping across block boundaries to exercise block-entry XBUD checks.
+    a.vmovdqu64(zmm1, zmmword_ptr(rcx + 0x000)).unwrap();
+    a.vmovdqu64(zmm2, zmmword_ptr(rcx + 0x040)).unwrap(); // ymm_hi[2]==0, zmm_hi[2]!=0!
+    a.vmovdqu64(zmm3, zmmword_ptr(rcx + 0x000)).unwrap();
+    a.vmovdqu64(zmm9, zmmword_ptr(rcx + 0x000)).unwrap();
+    a.vmovdqu64(zmm4, zmmword_ptr(rcx + 0x000)).unwrap();
+    a.vmovdqu64(zmm5, zmmword_ptr(rcx + 0x000)).unwrap();
+
+    // Clear zmm1 (both ymm_hi & zmm_hi dirty) in its own VEX-128 block.
+    let mut b_v128_1 = a.create_label();
+    a.jmp(b_v128_1).unwrap();
+    a.set_label(&mut b_v128_1).unwrap();
+    a.vpxor(xmm1, xmm1, xmm1).unwrap();
+
+    // Clear zmm2 (ONLY zmm_hi[2] dirty, ymm_hi[2] == 0!) in a separate block after zeroing
+    // all other ymm_hi dirty bits via vmovdqu64 -> specifically test ymm_dirty == 0, zmm_hi_dirty != 0!
+    let mut b_v128_2 = a.create_label();
+    a.jmp(b_v128_2).unwrap();
+    a.set_label(&mut b_v128_2).unwrap();
+    a.vpxor(xmm2, xmm2, xmm2).unwrap();
+
+    // VEX-256 writes in a pure VEX-256 block (exercises `tbnz XBUD, #1`).
+    let mut b_v256 = a.create_label();
+    a.jmp(b_v256).unwrap();
+    a.set_label(&mut b_v256).unwrap();
+    a.vmovdqu(ymm3, ymmword_ptr(rcx + 0x080)).unwrap();
+    a.vpaddd(ymm9, ymm3, ymm3).unwrap();
+
+    // Legacy SSE block (must preserve BOTH ymm_hi[4] and zmm_hi[4]).
+    let mut b_sse = a.create_label();
+    a.jmp(b_sse).unwrap();
+    a.set_label(&mut b_sse).unwrap();
+    a.pxor(xmm4, xmm4).unwrap();
+
+    // XOP-128 block (must zero BOTH ymm_hi[5] and zmm_hi[5]).
+    let mut b_xop = a.create_label();
+    a.jmp(b_xop).unwrap();
+    a.set_label(&mut b_xop).unwrap();
+    a.vprotd(xmm5, xmm5, 3).unwrap();
+
+    // Store results of blocks 1..5.
+    let mut b_store1 = a.create_label();
+    a.jmp(b_store1).unwrap();
+    a.set_label(&mut b_store1).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x140), zmm1).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x180), zmm2).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x1C0), zmm3).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x200), zmm9).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x240), zmm4).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x280), zmm5).unwrap();
+
+    // Prepare zmm6 (pinned), zmm10 (unpinned), zmm16 (extended) for cross-block `vzeroupper`.
+    a.vmovdqu64(zmm6, zmmword_ptr(rcx + 0x000)).unwrap();
+    a.vmovdqu64(zmm10, zmmword_ptr(rcx + 0x040)).unwrap();
+    a.vmovdqu64(zmm16, zmmword_ptr(rcx + 0x000)).unwrap();
+    let mut b_vzu = a.create_label();
+    a.jmp(b_vzu).unwrap();
+    a.set_label(&mut b_vzu).unwrap();
+    a.mov(eax, 1).unwrap();
+    a.sub(eax, 2).unwrap(); // CF=1, SF=1, ZF=0, OF=0
+    a.pushfq().unwrap();
+    a.pop(qword_ptr(rcx + 0x0A0)).unwrap();
+    a.vzeroupper().unwrap();
+    a.pushfq().unwrap();
+    a.pop(qword_ptr(rcx + 0x0A8)).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x2C0), zmm6).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x300), zmm10).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x340), zmm16).unwrap();
+
+    // Prepare zmm7 and zmm17 for cross-block `vzeroall`.
+    a.vmovdqu64(zmm7, zmmword_ptr(rcx + 0x040)).unwrap();
+    a.vmovdqu64(zmm17, zmmword_ptr(rcx + 0x000)).unwrap();
+    let mut b_vza = a.create_label();
+    a.jmp(b_vza).unwrap();
+    a.set_label(&mut b_vza).unwrap();
+    a.vzeroall().unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x380), zmm7).unwrap();
+    a.vmovdqu64(zmmword_ptr(rcx + 0x3C0), zmm17).unwrap();
+    a.ret().unwrap();
+    let code = a.assemble(0x1_4000_7000).unwrap();
+
+    let rd64 = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+    run_all_tiers_equal(&code, &init, |tier, out| {
+        assert_eq!(&out[0x100..0x140], &[0u8; 64], "{tier}: same-block vpxor xmm0 must zero full zmm0");
+        assert_eq!(&out[0x140..0x180], &[0u8; 64], "{tier}: cross-block vpxor xmm1 must zero full zmm1");
+        assert_eq!(
+            &out[0x180..0x1C0],
+            &[0u8; 64],
+            "{tier}: vpxor xmm2 with ymm_hi==0 && zmm_hi!=0 must zero zmm_hi[2]"
+        );
+        // VEX-256 pinned & unpinned: lower 32B written, upper 32B zeroed.
+        assert_eq!(&out[0x1C0..0x1E0], &init[0x080..0x0A0], "{tier}: vmovdqu ymm3 lo 32B");
+        assert_eq!(&out[0x1E0..0x200], &[0u8; 32], "{tier}: vmovdqu ymm3 must zero zmm_hi[3]");
+        for i in 0..8 {
+            let v = u32::from_le_bytes(init[0x080 + i * 4..0x084 + i * 4].try_into().unwrap());
+            let got = u32::from_le_bytes(out[0x200 + i * 4..0x204 + i * 4].try_into().unwrap());
+            assert_eq!(got, v.wrapping_add(v), "{tier}: vpaddd ymm9 lane {i}");
+        }
+        assert_eq!(&out[0x220..0x240], &[0u8; 32], "{tier}: vpaddd ymm9 must zero zmm_hi[9]");
+        // Legacy SSE pxor xmm4: [0..16] zeroed, [16..64] (ymm_hi + zmm_hi) preserved!
+        assert_eq!(&out[0x240..0x250], &[0u8; 16], "{tier}: legacy SSE pxor xmm4 lo 16B");
+        assert_eq!(&out[0x250..0x280], &init[0x010..0x040], "{tier}: legacy SSE must preserve ymm_hi + zmm_hi");
+        // XOP-128 vprotd xmm5: [16..64] zeroed.
+        assert_eq!(&out[0x290..0x2C0], &[0u8; 48], "{tier}: XOP vprotd must zero ymm_hi + zmm_hi");
+        // vzeroupper: xmm6 & xmm10 kept, [16..64] zeroed, zmm16 intact, RFLAGS intact.
+        assert_eq!(&out[0x2C0..0x2D0], &init[0x000..0x010], "{tier}: vzeroupper preserves xmm6");
+        assert_eq!(&out[0x2D0..0x300], &[0u8; 48], "{tier}: vzeroupper zeros ymm_hi[6] + zmm_hi[6]");
+        assert_eq!(&out[0x300..0x310], &init[0x040..0x050], "{tier}: vzeroupper preserves xmm10");
+        assert_eq!(&out[0x310..0x340], &[0u8; 48], "{tier}: vzeroupper zeros ymm_hi[10] + zmm_hi[10]");
+        assert_eq!(&out[0x340..0x380], &init[0x000..0x040], "{tier}: vzeroupper must preserve zmm16");
+        assert_eq!(
+            rd64(out, 0x0A0) & 0x8D5,
+            rd64(out, 0x0A8) & 0x8D5,
+            "{tier}: vzeroupper must preserve RFLAGS"
+        );
+        // vzeroall: zmm7 all zero, zmm17 intact.
+        assert_eq!(&out[0x380..0x3C0], &[0u8; 64], "{tier}: vzeroall zeros full zmm7");
+        assert_eq!(&out[0x3C0..0x400], &init[0x000..0x040], "{tier}: vzeroall must preserve zmm17");
+    });
+
+    // Also verify a standalone `ymm_dirty == 0 && zmm_hi_dirty != 0` program where NO register
+    // ever has a non-zero `ymm_hi` before a cross-block VEX-128 `vpxor`, PLUS a same-block
+    // mixed AVX-512 + pinned VEX-256 sequence (`x_load_256`, `x_logic_rm_256`, `x_move_256`
+    // including self-move `vmovdqa ymm, ymm`, `x_fp_packed_256`, and 256-bit `vfmadd213ps`).
+    let mut only_zmm = CodeAssembler::new(64).unwrap();
+    only_zmm.vmovdqu64(zmm0, zmmword_ptr(rcx + 0x040)).unwrap(); // ymm_hi[0]==0, zmm_hi[0]!=0
+    let mut b_clr = only_zmm.create_label();
+    only_zmm.jmp(b_clr).unwrap();
+    only_zmm.set_label(&mut b_clr).unwrap();
+    only_zmm.vpxor(xmm0, xmm0, xmm0).unwrap();
+    only_zmm.vmovdqu64(zmmword_ptr(rcx + 0x100), zmm0).unwrap();
+
+    // Same-block mixed AVX-512 + pinned VEX-256 fast paths (d < 8):
+    only_zmm.vmovdqu64(zmm0, zmmword_ptr(rcx + 0x000)).unwrap();
+    only_zmm.vmovdqu64(zmm1, zmmword_ptr(rcx + 0x000)).unwrap();
+    only_zmm.vmovdqu64(zmm2, zmmword_ptr(rcx + 0x000)).unwrap();
+    only_zmm.vmovdqu64(zmm3, zmmword_ptr(rcx + 0x000)).unwrap();
+    only_zmm.vmovdqu64(zmm4, zmmword_ptr(rcx + 0x000)).unwrap();
+    only_zmm.vmovdqu64(zmm5, zmmword_ptr(rcx + 0x000)).unwrap();
+    only_zmm.vmovdqu(ymm0, ymmword_ptr(rcx + 0x080)).unwrap(); // x_load_256
+    only_zmm.vpxor(ymm1, ymm1, ymmword_ptr(rcx + 0x080)).unwrap(); // x_logic_rm_256
+    only_zmm.vmovdqa(ymm2, ymm0).unwrap(); // x_move_256 (d != s2)
+    only_zmm.vmovdqa(ymm3, ymm3).unwrap(); // x_move_256 (d == s2 self-move!)
+    only_zmm.vaddps(ymm4, ymm0, ymm2).unwrap(); // x_fp_packed_256
+    only_zmm.vfmadd213ps(ymm5, ymm0, ymm2).unwrap(); // emit_vfma_op 256-bit
+    only_zmm.vmovdqu64(zmmword_ptr(rcx + 0x140), zmm0).unwrap();
+    only_zmm.vmovdqu64(zmmword_ptr(rcx + 0x180), zmm1).unwrap();
+    only_zmm.vmovdqu64(zmmword_ptr(rcx + 0x1C0), zmm2).unwrap();
+    only_zmm.vmovdqu64(zmmword_ptr(rcx + 0x200), zmm3).unwrap();
+    only_zmm.vmovdqu64(zmmword_ptr(rcx + 0x240), zmm4).unwrap();
+    only_zmm.vmovdqu64(zmmword_ptr(rcx + 0x280), zmm5).unwrap();
+    only_zmm.ret().unwrap();
+    let only_zmm_code = only_zmm.assemble(0x1_4000_7800).unwrap();
+    run_all_tiers_equal(&only_zmm_code, &init, |tier, out| {
+        assert_eq!(
+            &out[0x100..0x140],
+            &[0u8; 64],
+            "{tier}: standalone ymm_dirty==0 && zmm_hi_dirty!=0 must still clear zmm_hi[0]"
+        );
+        for (label, off) in [
+            ("x_load_256 ymm0", 0x140usize),
+            ("x_logic_rm_256 ymm1", 0x180),
+            ("x_move_256 ymm2", 0x1C0),
+            ("x_move_256 self ymm3", 0x200),
+            ("x_fp_packed_256 ymm4", 0x240),
+            ("vfma_256 ymm5", 0x280),
+        ] {
+            assert_eq!(
+                &out[off + 32..off + 64],
+                &[0u8; 32],
+                "{tier}: same-block {label} must zero zmm_hi"
+            );
+        }
+    });
+}
+
+#[test]
+fn avx512_masked_perm_and_broadcast_architectural_faults_all_4_tiers() {
+    use std::ffi::c_void;
+    use win32_rt::unwind::{Context, ExceptionRecord, STATUS_ACCESS_VIOLATION};
+
+    const PROT_NONE: i32 = 0;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 0x0002;
+    const MAP_ANON: i32 = 0x1000;
+    const SC_PAGESIZE: i32 = 29;
+    extern "C" {
+        fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8;
+        fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+        fn munmap(addr: *mut u8, len: usize) -> i32;
+        fn sysconf(name: i32) -> isize;
+    }
+
+    struct GuardedPages {
+        base: *mut u8,
+        page_size: usize,
+    }
+    impl GuardedPages {
+        fn new() -> Self {
+            let ps = unsafe { sysconf(SC_PAGESIZE) };
+            let page_size = if ps > 0 { ps as usize } else { 16384 };
+            let base = unsafe {
+                mmap(
+                    core::ptr::null_mut(),
+                    page_size * 2,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            assert!(!base.is_null() && base as isize != -1, "mmap 2 pages failed");
+            let rc = unsafe { mprotect(base.add(page_size), page_size, PROT_NONE) };
+            assert_eq!(rc, 0, "mprotect guard page PROT_NONE failed");
+            Self { base, page_size }
+        }
+        fn guard_addr(&self) -> u64 {
+            unsafe { self.base.add(self.page_size) as u64 }
+        }
+    }
+    impl Drop for GuardedPages {
+        fn drop(&mut self) {
+            unsafe {
+                munmap(self.base, self.page_size * 2);
+            }
+        }
+    }
+
+    // 1. Direct `validate_active_mem` boundary checks at `(1<<47) - 4` / `(1<<47) - 8` / `0x1000`.
+    let decode_meta = |bytes: &[u8]| -> u64 {
+        let ins = Decoder::with_ip(64, bytes, 0x1000, DecoderOptions::NONE).decode();
+        avx512::decode_avx512_or_xop(&ins).expect("must decode as AVX-512").meta
+    };
+    let mut st_k1 = avx512::Avx512State::default();
+    st_k1.k[1] = 0x1; // only lane 0 active
+    let st_k0 = avx512::Avx512State::default(); // k1 = 0 (no active lanes)
+    let hi_tail4 = (1u64 << 47) - 4;
+    let hi_tail8 = (1u64 << 47) - 8;
+    let hi_tail16 = (1u64 << 47) - 16;
+
+    fn asm_one(f: impl FnOnce(&mut CodeAssembler)) -> Vec<u8> {
+        let mut a = CodeAssembler::new(64).unwrap();
+        f(&mut a);
+        a.ret().unwrap();
+        a.assemble(0x1_4000_8000).unwrap()
+    }
+
+    let code_vpermd = asm_one(|a| a.vpermd(zmm0.k1(), zmm1, zmmword_ptr(rcx)).unwrap());
+    let code_vpermd_bcst = asm_one(|a| a.vpermd(zmm0.k1().z(), zmm1, dword_bcst(rcx)).unwrap());
+    let code_vpshufd = asm_one(|a| a.vpshufd(zmm0.k1(), zmmword_ptr(rcx), 0x00).unwrap());
+    let code_vpshufd_bcst = asm_one(|a| a.vpshufd(zmm0.k1().z(), dword_bcst(rcx), 0x00).unwrap());
+    let code_vpermq = asm_one(|a| a.vpermq(zmm0.k1(), zmmword_ptr(rcx), 0x00).unwrap());
+    let code_vshufi32x4 = asm_one(|a| a.vshufi32x4(zmm0.k1(), zmm1, zmmword_ptr(rcx), 0x00).unwrap());
+    let code_vshufi64x2 = asm_one(|a| a.vshufi64x2(zmm0.k1(), zmm1, zmmword_ptr(rcx), 0x00).unwrap());
+    let code_vpunpckldq = asm_one(|a| a.vpunpckldq(zmm0.k1(), zmm1, zmmword_ptr(rcx)).unwrap());
+    let code_vpunpcklqdq = asm_one(|a| a.vpunpcklqdq(zmm0.k1(), zmm1, zmmword_ptr(rcx)).unwrap());
+    let code_vbcast32x4 = asm_one(|a| a.vbroadcasti32x4(zmm0.k1().z(), xmmword_ptr(rcx)).unwrap());
+    let code_vmovdqu32 = asm_one(|a| a.vmovdqu32(zmm0.k1().z(), zmmword_ptr(rcx)).unwrap());
+    let code_vpaddd = asm_one(|a| a.vpaddd(zmm0.k1().z(), zmm1, zmmword_ptr(rcx)).unwrap());
+
+    // Type E4NF: NO fault suppression even with k1=1 (lane 0 only) or k1=0!
+    for (name, bytes, tail) in [
+        ("vpermd", &code_vpermd, hi_tail4),
+        ("vpshufd", &code_vpshufd, hi_tail4),
+        ("vpermq", &code_vpermq, hi_tail8),
+        ("vshufi32x4", &code_vshufi32x4, hi_tail4),
+        ("vshufi64x2", &code_vshufi64x2, hi_tail8),
+        ("vpunpckldq", &code_vpunpckldq, hi_tail4),
+        ("vpunpcklqdq", &code_vpunpcklqdq, hi_tail8),
+    ] {
+        let meta = decode_meta(bytes);
+        assert!(!avx512::validate_active_mem(&st_k1, meta, tail), "{name} (k1=1) must reject straddling 2^47");
+        assert!(!avx512::validate_active_mem(&st_k0, meta, tail), "{name} (k1=0) must reject straddling 2^47");
+        assert!(!avx512::validate_active_mem(&st_k0, meta, 0x1000), "{name} (k1=0) must reject NULL page");
+    }
+    // Type E4NF broadcast `{1to16}` reads 4 bytes unconditionally (fits at hi_tail4, rejects 0x1000 even with k1=0).
+    for (name, bytes) in [("vpermd bcst", &code_vpermd_bcst), ("vpshufd bcst", &code_vpshufd_bcst)] {
+        let meta = decode_meta(bytes);
+        assert!(avx512::validate_active_mem(&st_k1, meta, hi_tail4), "{name} fits 4B at hi_tail4");
+        assert!(!avx512::validate_active_mem(&st_k0, meta, 0x1000), "{name} (k1=0) still rejects 0x1000");
+    }
+    // Type E6 (`vbroadcasti32x4`): full 16B when active != 0, suppressed when active == 0.
+    let meta_bcast = decode_meta(&code_vbcast32x4);
+    assert!(!avx512::validate_active_mem(&st_k1, meta_bcast, hi_tail4), "vbroadcasti32x4 (k1=1) needs 16B");
+    assert!(avx512::validate_active_mem(&st_k1, meta_bcast, hi_tail16), "vbroadcasti32x4 (k1=1) fits 16B");
+    assert!(avx512::validate_active_mem(&st_k0, meta_bcast, hi_tail4), "vbroadcasti32x4 (k1=0) suppresses fault");
+    assert!(avx512::validate_active_mem(&st_k0, meta_bcast, 0x1000), "vbroadcasti32x4 (k1=0) suppresses NULL");
+    // Type E4 element-wise (`vmovdqu32`, `vpaddd`): per-element fault suppression.
+    for (name, bytes) in [("vmovdqu32", &code_vmovdqu32), ("vpaddd", &code_vpaddd)] {
+        let meta = decode_meta(bytes);
+        assert!(avx512::validate_active_mem(&st_k1, meta, hi_tail4), "{name} (k1=1) accesses only lane 0");
+        let mut st_k2 = avx512::Avx512State::default();
+        st_k2.k[1] = 0x2; // lane 1 sits at 2^47 (out-of-range)
+        assert!(!avx512::validate_active_mem(&st_k2, meta, hi_tail4), "{name} (k1=2) must reject lane 1");
+    }
+
+    // 2. Real OS guard-page (`[RW page | PROT_NONE guard page]`) fault behavior across all 4 tiers
+    //    (Generic, FastOp, Live JIT, Disk AOT).
+    let gp = GuardedPages::new();
+    let guard = gp.guard_addr();
+    let tail4 = guard - 4;
+    let tail8 = guard - 8;
+    let tail16 = guard - 16;
+    unsafe {
+        core::ptr::write_unaligned(tail16 as *mut u32, 0x1111_1111);
+        core::ptr::write_unaligned((tail16 + 4) as *mut u32, 0x2222_2222);
+        core::ptr::write_unaligned((tail16 + 8) as *mut u32, 0x3333_3333);
+        core::ptr::write_unaligned((tail16 + 12) as *mut u32, 0xCAFE_BABE);
+    }
+
+    let mut jc = Box::new(jit::JitCache::new());
+    let mut bc = Box::new(block_cache::BlockCache::new());
+    let mut run_guard_case = |label: &str, bytes: &[u8], mem_addr: u64, k1_val: u64, expect_fault: bool| {
+        let code_ptr = jit_tests::arena_alloc(bytes.len() + 16, 16);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), code_ptr, bytes.len());
+            std::ptr::write_bytes(code_ptr.add(bytes.len()), 0xcc, 16);
+        }
+        let ip = code_ptr as u64;
+        let ins = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode();
+        let fop = fast::lower(&ins);
+        assert_eq!(fop.kind, fast::K_AVX512, "{label}: must lower to K_AVX512");
+        let jit_code = unsafe { jc.compile_single_for_verify(ip, &mut *bc) }
+            .unwrap_or_else(|| panic!("{label}: failed to JIT compile"));
+        let aot_batch = unsafe { aot::VerifyAotBatch::build(&[ip], 1) }
+            .unwrap_or_else(|| panic!("{label}: failed to AOT compile"));
+        let (aot_enter, aot_entry) = aot_batch.block_entry(ip).expect("AOT block entry");
+
+        let stack = jit_tests::arena_alloc(4096, 16);
+        let guest_sp = stack as u64 + 4088;
+        let mut baseline_zmm0: Option<[u128; 4]> = None;
+
+        for tier in ["generic", "FastOp", "JIT", "disk AOT"] {
+            let mut cpu = Cpu::new_zeroed();
+            unsafe { (guest_sp as *mut u64).write(RET_SENTINEL) };
+            cpu.gpr[4] = guest_sp;
+            cpu.gpr[1] = mem_addr; // rcx = memory operand address
+            cpu.rip = ip;
+            // zmm1 = 0 (so vpermd selects index 0 for every lane; vpaddd adds 0)
+            // zmm0 = non-zero merge sentinel
+            cpu.xmm[0] = 0x5555_5555_5555_5555_5555_5555_5555_5555u128;
+            let mut init_st = avx512::Avx512State::default();
+            init_st.k[1] = k1_val;
+            avx512::avx512_restore(init_st);
+
+            let res = unsafe {
+                verify::run_guarded(|| match tier {
+                    "generic" => {
+                        assert!(avx512::exec_avx512_or_xop_generic(&mut cpu, &ins));
+                    }
+                    "FastOp" => {
+                        fast::exec(&mut cpu, &fop);
+                    }
+                    "JIT" => {
+                        let (ex, _) = jc.run_code_for_verify(&mut cpu, &mut *bc, None, jit_code, 64);
+                        assert_ne!(ex, jit::EXIT_SIDE, "{label} ({tier}): valid in-range addr must not side-exit");
+                    }
+                    "disk AOT" => {
+                        let (ex, _) = jc.run_code_for_verify(&mut cpu, &mut *bc, Some(aot_enter), aot_entry, 64);
+                        assert_ne!(ex, jit::EXIT_SIDE, "{label} ({tier}): valid in-range addr must not side-exit");
+                    }
+                    _ => unreachable!(),
+                })
+            };
+
+            if expect_fault {
+                let err = res.expect_err(&format!("{label} ({tier}): expected architectural guard-page fault"));
+                assert!(
+                    err.0 == 10 || err.0 == 11,
+                    "{label} ({tier}): expected SIGBUS(10)/SIGSEGV(11), got sig={}",
+                    err.0
+                );
+                assert_eq!(
+                    err.1 as u64, guard,
+                    "{label} ({tier}): fault must hit guard page {guard:#x}, got {:#x}",
+                    err.1
+                );
+            } else {
+                res.unwrap_or_else(|(sig, addr)| {
+                    panic!("{label} ({tier}): unexpected fault sig={sig} addr={addr:#x}")
+                });
+                let st = avx512::avx512_snapshot();
+                let z0 = [cpu.xmm[0], cpu.ymm_hi[0], st.zmm_hi[0][0], st.zmm_hi[0][1]];
+                if let Some(base) = baseline_zmm0 {
+                    assert_eq!(z0, base, "{label} ({tier}): diverged from generic");
+                } else {
+                    baseline_zmm0 = Some(z0);
+                }
+            }
+        }
+    };
+
+    // Exact Codex repros + every Type E4NF masked perm/shuffle/unpack & Type E6 broadcast:
+    run_guard_case("vpermd k1=1 idx=0 @ tail4", &code_vpermd, tail4, 0x1, true);
+    run_guard_case("vpermd k1=0 idx=0 @ tail4", &code_vpermd, tail4, 0x0, true);
+    run_guard_case("vpshufd k1=1 @ tail4", &code_vpshufd, tail4, 0x1, true);
+    run_guard_case("vpermq k1=1 @ tail8", &code_vpermq, tail8, 0x1, true);
+    run_guard_case("vshufi32x4 k1=1 @ tail4", &code_vshufi32x4, tail4, 0x1, true);
+    run_guard_case("vshufi64x2 k1=1 @ tail8", &code_vshufi64x2, tail8, 0x1, true);
+    run_guard_case("vpunpckldq k1=1 @ tail4", &code_vpunpckldq, tail4, 0x1, true);
+    run_guard_case("vpunpcklqdq k1=1 @ tail8", &code_vpunpcklqdq, tail8, 0x1, true);
+    run_guard_case("vbroadcasti32x4 k1=1 @ tail4", &code_vbcast32x4, tail4, 0x1, true);
+
+    // Fault-suppressed / scalar-broadcast cases that MUST NOT fault at the guard boundary:
+    run_guard_case("vmovdqu32 k1=1 @ tail4", &code_vmovdqu32, tail4, 0x1, false);
+    run_guard_case("vpaddd k1=1 @ tail4", &code_vpaddd, tail4, 0x1, false);
+    run_guard_case("vpermd bcst k1=1 @ tail4", &code_vpermd_bcst, tail4, 0x1, false);
+    run_guard_case("vpshufd bcst k1=1 @ tail4", &code_vpshufd_bcst, tail4, 0x1, false);
+    run_guard_case("vbroadcasti32x4 k1=0 @ tail4", &code_vbcast32x4, tail4, 0x0, false);
+    run_guard_case("vbroadcasti32x4 k1=1 @ tail16", &code_vbcast32x4, tail16, 0x1, false);
+
+    // 3. Invalid-range (`0x1000`) fault behavior with `k1 = 0` across all 4 tiers:
+    //    - Generic & FastOp (precise faults): `vpermd` and `vpshufd` (`Type E4NF`) MUST deliver
+    //      `STATUS_ACCESS_VIOLATION` (`addr = 0x1000`) to Guest VEH even with `k1 = 0`;
+    //      `vbroadcasti32x4` (`Type E6`) and `vmovdqu32` (`Type E4`) MUST suppress the fault.
+    //    - Live JIT & Disk AOT: `vpermd` and `vpshufd` (`k1 = 0`, `addr = 0x1000`) MUST return
+    //      `EXIT_SIDE` at the exact faulting instruction IP (so the interpreter delivers
+    //      `FAULT_PENDING == Some((0x1000, false))`); `vbroadcasti32x4` and `vmovdqu32` MUST
+    //      complete cleanly (`ex != EXIT_SIDE`, `cpu.rip == RET_SENTINEL`) without faulting.
+    const TAG: u64 = 0xA512_F407;
+    unsafe extern "win64" fn veh_catch_e4nf(p: *mut [*mut c_void; 2]) -> i32 {
+        let rec = &*((*p)[0] as *const ExceptionRecord);
+        let ctx = &mut *((*p)[1] as *mut Context);
+        if rec.code != STATUS_ACCESS_VIOLATION || ctx.gpr[14] != TAG {
+            return 0;
+        }
+        ctx.gpr[13] = rec.information[1]; // record faulting address in r13 (non-volatile)
+        ctx.rip = ctx.gpr[15]; // resume at epilogue in r15 (non-volatile)
+        -1
+    }
+    let handler = unsafe { win32_rt::unwind::AddVectoredExceptionHandler(1, veh_catch_e4nf) };
+    set_precise_faults_local(true);
+    let init = vec![0u8; 64];
+    for (case_idx, expect_addr) in [(0usize, 0x1000u64), (1, 0x1000), (2, 0), (3, 0)] {
+        let mut a = CodeAssembler::new(64).unwrap();
+        let mut epilogue = a.create_label();
+        a.push(r12).unwrap();
+        a.push(r13).unwrap();
+        a.push(r14).unwrap();
+        a.push(r15).unwrap();
+        a.mov(r12, rcx).unwrap();
+        a.xor(r13d, r13d).unwrap();
+        a.mov(r14, TAG as i64).unwrap();
+        a.lea(r15, ptr(epilogue)).unwrap();
+        a.xor(eax, eax).unwrap();
+        a.kmovw(k1, eax).unwrap(); // k1 = 0
+        a.mov(rax, 0x1000u64).unwrap();
+        match case_idx {
+            0 => a.vpermd(zmm0.k1(), zmm1, zmmword_ptr(rax)).unwrap(),
+            1 => a.vpshufd(zmm0.k1(), zmmword_ptr(rax), 0).unwrap(),
+            2 => a.vbroadcasti32x4(zmm0.k1().z(), xmmword_ptr(rax)).unwrap(),
+            _ => a.vmovdqu32(zmm0.k1().z(), zmmword_ptr(rax)).unwrap(),
+        }
+        a.set_label(&mut epilogue).unwrap();
+        a.mov(qword_ptr(r12), r13).unwrap();
+        a.vzeroupper().unwrap();
+        a.pop(r15).unwrap();
+        a.pop(r14).unwrap();
+        a.pop(r13).unwrap();
+        a.pop(r12).unwrap();
+        a.ret().unwrap();
+        let code = a.assemble(0x1_4000_9000).unwrap();
+        for (tier, fast) in [("generic", false), ("FastOp", true)] {
+            let code_ptr = jit_tests::arena_alloc(code.len() + 16, 16);
+            let data = jit_tests::arena_alloc(init.len(), 64);
+            unsafe {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), code_ptr, code.len());
+                std::ptr::write_bytes(code_ptr.add(code.len()), 0xcc, 16);
+                std::ptr::copy_nonoverlapping(init.as_ptr(), data, init.len());
+            }
+            let fast_off = TEST_FAST_OFF.with(|s| s.replace(!fast));
+            jit::force(2);
+            avx512::avx512_reset();
+            unsafe {
+                emu_run_full(code_ptr as u64, [data as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]);
+            }
+            jit::force(0);
+            TEST_FAST_OFF.with(|s| s.set(fast_off));
+            let out = unsafe { std::slice::from_raw_parts(data, init.len()) };
+            let got = u64::from_le_bytes(out[0..8].try_into().unwrap());
+            assert_eq!(got, expect_addr, "VEH case {case_idx} ({tier}): expected fault addr {expect_addr:#x}");
+        }
+    }
+    // Live JIT & Disk AOT side-exit verification at `addr = 0x1000` with `k1 = 0`:
+    for (name, bytes, expect_side_exit) in [
+        ("vpermd k1=0 @ 0x1000", &code_vpermd, true),
+        ("vpshufd k1=0 @ 0x1000", &code_vpshufd, true),
+        ("vbroadcasti32x4 k1=0 @ 0x1000", &code_vbcast32x4, false),
+        ("vmovdqu32 k1=0 @ 0x1000", &code_vmovdqu32, false),
+    ] {
+        let code_ptr = jit_tests::arena_alloc(bytes.len() + 16, 16);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), code_ptr, bytes.len());
+            std::ptr::write_bytes(code_ptr.add(bytes.len()), 0xcc, 16);
+        }
+        let ip = code_ptr as u64;
+        let ins = Decoder::with_ip(64, bytes, ip, DecoderOptions::NONE).decode();
+        let fop = fast::lower(&ins);
+        let jit_code = unsafe { jc.compile_single_for_verify(ip, &mut *bc) }.expect("JIT compile");
+        let aot_batch = unsafe { aot::VerifyAotBatch::build(&[ip], 1) }.expect("AOT compile");
+        let (aot_enter, aot_entry) = aot_batch.block_entry(ip).expect("AOT block entry");
+        let stack = jit_tests::arena_alloc(4096, 16);
+        let guest_sp = stack as u64 + 4088;
+
+        for (tier, enter_opt, entry) in [("JIT", None, jit_code), ("disk AOT", Some(aot_enter), aot_entry)] {
+            let mut cpu = Cpu::new_zeroed();
+            unsafe { (guest_sp as *mut u64).write(RET_SENTINEL) };
+            cpu.gpr[4] = guest_sp;
+            cpu.gpr[1] = 0x1000;
+            cpu.rip = ip;
+            avx512::avx512_reset(); // k1 = 0
+            FAULT_PENDING.with(|p| p.set(None));
+            let (ex, _) = unsafe { jc.run_code_for_verify(&mut cpu, &mut *bc, enter_opt, entry, 64) };
+            if expect_side_exit {
+                assert_eq!(ex, jit::EXIT_SIDE, "{name} ({tier}): E4NF invalid addr must side-exit");
+                assert_eq!(cpu.rip, ip, "{name} ({tier}): side-exit RIP must point at faulting op");
+                unsafe { fast::exec(&mut cpu, &fop) };
+                assert_eq!(
+                    FAULT_PENDING.with(|p| p.take()),
+                    Some((0x1000, false)),
+                    "{name} ({tier}): side-exited op must report FAULT_PENDING at 0x1000"
+                );
+            } else {
+                assert_ne!(ex, jit::EXIT_SIDE, "{name} ({tier}): fault-suppressed k1=0 must not side-exit");
+                assert_eq!(cpu.rip, RET_SENTINEL, "{name} ({tier}): must complete and return cleanly");
+            }
+        }
+    }
+    set_precise_faults_local(false);
+    unsafe {
+        win32_rt::unwind::RemoveVectoredExceptionHandler(handler);
+    }
+}

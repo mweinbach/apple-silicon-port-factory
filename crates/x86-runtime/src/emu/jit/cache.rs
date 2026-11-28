@@ -1413,13 +1413,25 @@ impl JitCache {
         // `cpu.jx.ymm_dirty` is maintained incrementally across interpreter and translated writes;
         // skip the 256-byte `cpu.ymm_hi` scan on every `JitCache::run()`.
         #[cfg(debug_assertions)]
-        for i in 0..16 {
-            debug_assert!(
-                cpu.ymm_hi[i] == 0 || (cpu.jx.ymm_dirty & (1u16 << i)) != 0,
-                "ymm_dirty stale at reg {i} on JitCache::run(): ymm_hi={:#x}, ymm_dirty={:#x}",
-                cpu.ymm_hi[i],
-                cpu.jx.ymm_dirty
-            );
+        {
+            for i in 0..16 {
+                debug_assert!(
+                    cpu.ymm_hi[i] == 0 || (cpu.jx.ymm_dirty & (1u16 << i)) != 0,
+                    "ymm_dirty stale at reg {i} on JitCache::run(): ymm_hi={:#x}, ymm_dirty={:#x}",
+                    cpu.ymm_hi[i],
+                    cpu.jx.ymm_dirty
+                );
+            }
+            let st = crate::emu::avx512::avx512_snapshot();
+            for i in 0..16 {
+                debug_assert!(
+                    (st.zmm_hi[i][0] == 0 && st.zmm_hi[i][1] == 0)
+                        || (cpu.jx.zmm_hi_dirty & (1u16 << i)) != 0,
+                    "zmm_hi_dirty stale at reg {i} on JitCache::run(): zmm_hi={:032x?}, zmm_hi_dirty={:#x}",
+                    st.zmm_hi[i],
+                    cpu.jx.zmm_hi_dirty
+                );
+            }
         }
         if !self.ras_ring.is_null() {
             cpu.jx.ras = self.ras_top;
@@ -1524,7 +1536,8 @@ impl JitCache {
         }
         cpu.jx.tsc_mode = self.live_tsc_mode.for_run();
         cpu.jx.aot_dir = 0;
-        // Verifier trials (`verify.rs::seed_trial`) seed `cpu.ymm_hi` directly; compute `ymm_dirty` here.
+        // Verifier trials (`verify.rs::seed_trial`) seed `cpu.ymm_hi` and `Avx512State::zmm_hi`
+        // directly; compute both dirty masks here.
         let mut yd = 0u16;
         for i in 0..16 {
             if cpu.ymm_hi[i] != 0 {
@@ -1532,6 +1545,7 @@ impl JitCache {
             }
         }
         cpu.jx.ymm_dirty = yd;
+        cpu.jx.zmm_hi_dirty = crate::emu::avx512::zmm_hi_dirty_mask(&crate::emu::avx512::avx512_snapshot());
         if !self.ras_ring.is_null() {
             cpu.jx.ras = self.ras_top;
             cpu.jx.ctx_ras_cell = &mut self.ras_top as *mut u64 as usize;
@@ -2210,7 +2224,7 @@ pub(in crate::emu) struct TrScratch {
     pub(super) links: Vec<(usize, u64)>,
     pub(super) cond_links: Vec<(usize, u64)>,
     pub(super) link_conds: Vec<(usize, usize)>,
-    pub(super) ymm_colds: Vec<(usize, usize, u16)>,
+    pub(super) ymm_colds: Vec<(usize, usize, u32)>,
     pub(super) tsc_colds: Vec<(usize, usize, bool)>,
     pub(super) sys_colds: Vec<SysCold>,
     pub(super) atomic_colds: Vec<AtomicCold>,
@@ -2357,6 +2371,7 @@ pub(super) fn new_tr<'a>(
         xon: xmmreg_enabled(),
         xpin: xmm_pin_enabled(),
         ymm_clean: 0,
+        zmm_clean: 0,
         ymm_dirty_pending: 0,
         ymm_colds,
         tsc_colds,

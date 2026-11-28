@@ -97,7 +97,7 @@ unsafe extern "C" fn verify_fault_handler(sig: i32, info: *const SigInfo, _ctx: 
 }
 
 /// Run `f` under a per-thread `SIGSEGV`/`SIGBUS` guard; returns `Err((sig, fault_addr))` if it faults.
-unsafe fn run_guarded<T>(f: impl FnOnce() -> T) -> Result<T, (i32, usize)> {
+pub(super) unsafe fn run_guarded<T>(f: impl FnOnce() -> T) -> Result<T, (i32, usize)> {
     static INSTALLED: std::sync::Once = std::sync::Once::new();
     INSTALLED.call_once(|| {
         let act = SigAction {
@@ -929,6 +929,8 @@ fn clone_cpu(src: &Cpu) -> Cpu {
     c.df = src.df;
     c.last_bits = src.last_bits;
     c.jx.mxcsr = src.jx.mxcsr;
+    c.jx.ymm_dirty = src.jx.ymm_dirty;
+    c.jx.zmm_hi_dirty = src.jx.zmm_hi_dirty;
     c
 }
 
@@ -1585,8 +1587,10 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
 
             let mut block_ran_any = false;
             for trial in 0..cfg.trials.max(1) {
-                let init_cpu = seed_trial(&mut sb, ip, trial);
+                let mut init_cpu = seed_trial(&mut sb, ip, trial);
                 let init_avx512 = seed_avx512(ip, trial);
+                init_cpu.jx.ymm_dirty = (0..16).fold(0u16, |m, i| m | if init_cpu.ymm_hi[i] != 0 { 1 << i } else { 0 });
+                init_cpu.jx.zmm_hi_dirty = super::avx512::zmm_hi_dirty_mask(&init_avx512);
 
                 // 1) Generic iced-x86 interpreter reference run (also validates every memory access!)
                 super::apply_guest_mxcsr_hw(init_cpu.jx.mxcsr);
@@ -1844,8 +1848,10 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                         continue;
                     };
                     let rva = start_ip.wrapping_sub(pe.base as u64) as u32;
-                    let init_cpu = seed_trial(&mut sb, start_ip, 1);
+                    let mut init_cpu = seed_trial(&mut sb, start_ip, 1);
                     let init_avx512 = seed_avx512(start_ip, 1);
+                    init_cpu.jx.ymm_dirty = (0..16).fold(0u16, |m, i| m | if init_cpu.ymm_hi[i] != 0 { 1 << i } else { 0 });
+                    init_cpu.jx.zmm_hi_dirty = super::avx512::zmm_hi_dirty_mask(&init_avx512);
 
                     // Walk up to 6 linked blocks in Generic Interpreter FIRST to ensure the entire
                     // linked CFG trace exits the batch cleanly with zero unsafe memory accesses or loops.

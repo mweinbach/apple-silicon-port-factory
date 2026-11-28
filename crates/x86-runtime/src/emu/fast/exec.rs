@@ -1254,7 +1254,7 @@ pub(in crate::emu) unsafe fn exec_ext(cpu: &mut Cpu, op: &FastOp) -> bool {
             let sh = lane * ebits;
             cpu.xmm[d] = (cpu.xmm[s1] & !(mask << sh)) | (((src as u128) & mask) << sh);
             if op.w & 3 == VM_V128 {
-                cpu.ymm_hi[d] = 0;
+                cpu.clear_ymm_hi_reg(d);
             }
         }
         K_PEXTR => {

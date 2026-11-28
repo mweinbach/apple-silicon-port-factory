@@ -350,11 +350,9 @@ impl Tr<'_> {
             self.a.ldr(64, XRAS, XCPU, OFF_RAS);
         }
         if op.w & crate::emu::xstate::XS_FLAG_RESTORE != 0 {
-            self.a.ldr(16, XS, XCPU, OFF_YMM_DIRTY);
-            self.a.addsub_ri(false, true, true, ZR, XS, 0, false);
-            self.a.cset(XS, NE);
-            self.a.bfxil0(XBUD, XS, 1);
+            super::stubs::emit_sync_xbud_dirty(&mut self.a);
             self.ymm_clean = 0;
+            self.zmm_clean = 0;
             self.x87_top_known = None;
             self.x87_top_dirty = false;
             self.x87_sw_top_dirty = false;
@@ -393,7 +391,7 @@ impl Tr<'_> {
                         self.a.str(64, XRAS, XCPU, OFF_RAS);
                     }
                     if self.bud_dec {
-                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (2 * (n - c.k)) as u32, false);
+                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * (n - c.k)) as u32, false);
                     }
                     self.a.addsub_ri(true, true, false, 31, 31, 16, false);
                     self.a.stp_x(XBUD, XCPU, 31, 0);
@@ -411,10 +409,7 @@ impl Tr<'_> {
                         self.a.ldp_x(HG[2 * i], HG[2 * i + 1], XCPU, (OFF_GPR + 16 * i as u32) as i32);
                     }
                     if self.xpin {
-                        self.a.ldr(16, XS, XCPU, OFF_YMM_DIRTY);
-                        self.a.addsub_ri(false, true, true, ZR, XS, 0, false);
-                        self.a.cset(XS, NE);
-                        self.a.bfxil0(XBUD, XS, 1);
+                        super::stubs::emit_sync_xbud_dirty(&mut self.a);
                         self.a.bl_to(self.reload_xmm);
                     }
                     if self.ras_miss != 0 {
@@ -434,7 +429,7 @@ impl Tr<'_> {
                     self.xstore(c.xd);
                     self.flush_ymm_dirty_mask(c.ymm_dirty_pending);
                     if self.bud_dec && n > c.k + 1 {
-                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (2 * (n - (c.k + 1))) as u32, false);
+                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * (n - (c.k + 1))) as u32, false);
                     }
                     let next_ip = self.ops[c.k].ip.wrapping_add(self.ops[c.k].len as u64);
                     self.a.mov_imm(true, T0, next_ip);
@@ -449,22 +444,19 @@ impl Tr<'_> {
                     self.a.mov_imm(true, T1, next_ip);
                     self.a.str(64, T1, XCPU, OFF_RIP);
                     if self.bud_dec && n > c.k + 1 {
-                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (2 * (n - (c.k + 1))) as u32, false);
+                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * (n - (c.k + 1))) as u32, false);
                     }
                     let done = self.a.b();
                     self.a.bind(is_fault);
                     if self.bud_dec {
-                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (2 * (n - c.k)) as u32, false);
+                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * (n - c.k)) as u32, false);
                     }
                     self.a.bind(done);
                     for i in 0..8 {
                         self.a.ldp_x(HG[2 * i], HG[2 * i + 1], XCPU, (OFF_GPR + 16 * i as u32) as i32);
                     }
                     if self.xpin {
-                        self.a.ldr(16, XS, XCPU, OFF_YMM_DIRTY);
-                        self.a.addsub_ri(false, true, true, ZR, XS, 0, false);
-                        self.a.cset(XS, NE);
-                        self.a.bfxil0(XBUD, XS, 1);
+                        super::stubs::emit_sync_xbud_dirty(&mut self.a);
                         self.a.bl_to(self.reload_xmm);
                     }
                     if self.ras_miss != 0 {

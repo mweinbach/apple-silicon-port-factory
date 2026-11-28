@@ -873,10 +873,10 @@ unsafe fn emu_run_region(
                 let mut budget = if prof.is_some() {
                     g.sample_left as i64 - 1
                 } else {
-                    // Without profiling, give translated code a 62-bit budget (safe for
-                    // `budget << 1` in `XBUD` and bounded by `MAX_STEPS`) so tight spin
+                    // Without profiling, give translated code a 61-bit budget (safe for
+                    // `budget << 2` in `XBUD` and bounded by `MAX_STEPS`) so tight spin
                     // loops don't trip `u32::MAX` budget `EXIT_SIDE` fallbacks after ~16s.
-                    (MAX_STEPS.saturating_sub(g.steps)).min((i64::MAX >> 2) as usize) as i64
+                    (MAX_STEPS.saturating_sub(g.steps)).min((i64::MAX >> 3) as usize) as i64
                 };
                 if nan_inst {
                     budget = budget.min(4096);

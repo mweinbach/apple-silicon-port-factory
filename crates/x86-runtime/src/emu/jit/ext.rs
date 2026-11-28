@@ -265,9 +265,7 @@ impl Tr<'_> {
             let vd_hi = yh_dst.unwrap_or(6);
             self.emit_vfma_packed_lane(is_pd, fop, vd_hi, vm1_hi, vm2_hi, vacc_hi, vacc_hi < 8);
             if yh_dst.is_some() {
-                let bit = 1u16 << d;
-                self.ymm_clean &= !bit;
-                self.ymm_dirty_pending |= bit;
+                self.mark_ymm_hi_written(d);
             } else {
                 self.write_ymm_hi(d, vd_hi);
             }
@@ -975,8 +973,9 @@ impl Tr<'_> {
                                 self.a.zero128(XCPU, OFF_XMM + (i as u32) * 16);
                             }
                         }
-                        self.emit_ymm_clear_check(0xFFFF);
+                        self.emit_ymm_zmm_clear_check(0xFFFF, 0xFFFF);
                         self.ymm_clean = 0xFFFF;
+                        self.zmm_clean = 0xFFFF;
                     }
                 }
             }

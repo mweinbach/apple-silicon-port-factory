@@ -96,6 +96,37 @@ pub fn avx512_restore(st: Avx512State) {
     with_avx512_mut(|cur| *cur = st);
 }
 
+/// Compute the 16-bit dirty mask of `zmm0..15` upper halves (`[511:256]`) in `st`.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn zmm_hi_dirty_mask(st: &Avx512State) -> u16 {
+    let mut mask = 0u16;
+    for i in 0..16 {
+        if st.zmm_hi[i][0] != 0 || st.zmm_hi[i][1] != 0 {
+            mask |= 1u16 << i;
+        }
+    }
+    mask
+}
+
+/// Zero `Avx512State::zmm_hi[d]` (`ZMM[d][511:256]`) and clear bit `d` in `cpu.jx.zmm_hi_dirty`
+/// when a VEX-128 or VEX-256 instruction writes `XMM[d]`/`YMM[d]`.
+#[cold]
+#[inline(never)]
+pub(super) fn clear_zmm_hi_reg(cpu: &mut Cpu, d: usize) {
+    let r = d & 15;
+    with_avx512_mut(|st| st.zmm_hi[r] = [0, 0]);
+    cpu.jx.zmm_hi_dirty &= !(1u16 << r);
+}
+
+/// Zero all 16 `Avx512State::zmm_hi[0..16]` upper halves (`vzeroupper`/`vzeroall`) and clear
+/// `cpu.jx.zmm_hi_dirty` (`ZMM16..31` are architecturally untouched by VEX `vzeroupper`/`vzeroall`).
+#[cold]
+#[inline(never)]
+pub(super) fn clear_all_zmm_hi(cpu: &mut Cpu) {
+    with_avx512_mut(|st| st.zmm_hi = [[0; 2]; 16]);
+    cpu.jx.zmm_hi_dirty = 0;
+}
+
 // =================================================================================================
 // Sub-op codes (`FastOp::x & 0x3F` and `meta[5:0]`; fits in 6 bits: 0..=42)
 // =================================================================================================
@@ -983,11 +1014,16 @@ fn write_zmm_vl(cpu: &mut Cpu, st: &mut Avx512State, reg: u8, vl: u8, v: [u128; 
     if r < 16 {
         cpu.xmm[r] = out[0];
         if out[1] == 0 {
-            cpu.clear_ymm_hi_reg(r);
+            cpu.clear_ymm_hi_reg_only(r);
         } else {
-            cpu.set_ymm_hi(r, out[1]);
+            cpu.set_ymm_hi_only(r, out[1]);
         }
         st.zmm_hi[r] = [out[2], out[3]];
+        if out[2] != 0 || out[3] != 0 {
+            cpu.jx.zmm_hi_dirty |= 1u16 << r;
+        } else {
+            cpu.jx.zmm_hi_dirty &= !(1u16 << r);
+        }
     } else {
         st.zmm_ext[r - 16] = out;
     }
@@ -1100,20 +1136,83 @@ fn fault_pending() -> bool {
     super::precise_faults() && super::FAULT_PENDING.with(|p| p.get().is_some())
 }
 
-/// Phase-1 address validation for JIT/AOT execution (`direct = true`): verifies every active
-/// memory lane lies in `[0x1_0000, 2^47)` with strict AVX-512 fault suppression (inactive lanes
-/// with `k[i] == 0` are never validated or accessed). Returns `false` if any active lane is out
-/// of range, leaving registers and memory untouched so the JIT side-exits cleanly.
-fn validate_active_mem(cpu: &Cpu, st: &Avx512State, meta: u64, addr: u64) -> bool {
+/// Load a full non-fault-suppressing (`Type E4NF` / `Type E6`) 32-bit vector or broadcast
+/// memory operand (`n` dwords, or 1 broadcast dword replicated across `0..n`).
+/// Returns `None` if an interpreter memory load raised a pending fault.
+#[inline(always)]
+unsafe fn load_full_u32_src(
+    cpu: &mut Cpu,
+    addr: u64,
+    n: usize,
+    bcast: bool,
+    direct: bool,
+) -> Option<[u32; 16]> {
+    let mut out = [0u32; 16];
+    if bcast {
+        let v = load_u32(cpu, addr, direct);
+        if !direct && fault_pending() {
+            return None;
+        }
+        out[..n].fill(v);
+    } else {
+        for (i, slot) in out[..n].iter_mut().enumerate() {
+            *slot = load_u32(cpu, addr.wrapping_add((i * 4) as u64), direct);
+            if !direct && fault_pending() {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Load a full non-fault-suppressing (`Type E4NF`) 64-bit vector or broadcast memory operand
+/// (`n` qwords, or 1 broadcast qword replicated across `0..n`).
+/// Returns `None` if an interpreter memory load raised a pending fault.
+#[inline(always)]
+unsafe fn load_full_u64_src(
+    cpu: &mut Cpu,
+    addr: u64,
+    n: usize,
+    bcast: bool,
+    direct: bool,
+) -> Option<[u64; 8]> {
+    let mut out = [0u64; 8];
+    if bcast {
+        let v = load_u64(cpu, addr, direct);
+        if !direct && fault_pending() {
+            return None;
+        }
+        out[..n].fill(v);
+    } else {
+        for (i, slot) in out[..n].iter_mut().enumerate() {
+            *slot = load_u64(cpu, addr.wrapping_add((i * 8) as u64), direct);
+            if !direct && fault_pending() {
+                return None;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Phase-1 address validation for JIT/AOT execution (`direct = true`): verifies every
+/// architecturally accessed memory range lies in `[0x1_0000, 2^47)` following Intel SDM Vol. 2A
+/// exception classes:
+/// - `Type E1/E4` (element-wise ALU/shift/rotate/move): per-element fault suppression.
+/// - `Type E6` (`vpbroadcastd/q`, `vbroadcasti32x4`): full broadcast tuple when `active != 0`,
+///   fault-suppressed when `active == 0`.
+/// - `Type E4NF` (`vpermd`, `vpermq`, `vpshufd`, `vshufi32x4`, `vshufi64x2`, `vpunpck*`,
+///   `vpsrldq`): NO memory fault suppression — full `16 << vl` bytes (or scalar broadcast size)
+///   are always validated regardless of opmask or permutation indices.
+/// Returns `false` if any accessed range is out of bounds, leaving registers and memory
+/// untouched so the JIT side-exits cleanly.
+pub(super) fn validate_active_mem(st: &Avx512State, meta: u64, addr: u64) -> bool {
     if !meta_has_mem(meta) {
         return true;
     }
     let sub = meta_sub(meta);
     let vl = meta_vl(meta);
-    let src1 = meta_src1(meta);
     let kreg = meta_kreg(meta);
     let bcast = meta_broadcast(meta);
-    let imm8 = meta_imm8(meta);
     let k = if kreg == 0 { u64::MAX } else { st.k[kreg as usize] };
 
     match sub {
@@ -1123,6 +1222,29 @@ fn validate_active_mem(cpu: &Cpu, st: &Avx512State, meta: u64, addr: u64) -> boo
             is_valid_guest_range(addr, 16)
         }
         AVX512_VPSRLDQ_I => is_valid_guest_range(addr, 16usize << vl),
+        // Type E4NF (no memory fault suppression): full source operand or broadcast scalar.
+        AVX512_VPSHUFD
+        | AVX512_VPERMD
+        | AVX512_VPUNPCKLDQ
+        | AVX512_VPUNPCKHDQ
+        | AVX512_VSHUFI32X4 => {
+            if bcast {
+                is_valid_guest_range(addr, 4)
+            } else {
+                is_valid_guest_range(addr, 16usize << vl)
+            }
+        }
+        AVX512_VPERMQ_I
+        | AVX512_VPUNPCKLQDQ
+        | AVX512_VPUNPCKHQDQ
+        | AVX512_VSHUFI64X2 => {
+            if bcast {
+                is_valid_guest_range(addr, 8)
+            } else {
+                is_valid_guest_range(addr, 16usize << vl)
+            }
+        }
+        // Type E1/E4 element-wise 64-bit ops: per-element fault suppression.
         AVX512_VPMULLQ
         | AVX512_VPXORQ
         | AVX512_VPANDQ
@@ -1153,6 +1275,7 @@ fn validate_active_mem(cpu: &Cpu, st: &Avx512State, meta: u64, addr: u64) -> boo
             }
             true
         }
+        // Type E1/E4 element-wise 32-bit ops: per-element fault suppression.
         AVX512_VPROLD
         | AVX512_VPXORD
         | AVX512_VPADDD
@@ -1175,118 +1298,8 @@ fn validate_active_mem(cpu: &Cpu, st: &Avx512State, meta: u64, addr: u64) -> boo
             }
             true
         }
-        AVX512_VPSHUFD => {
-            let n = 4usize << vl;
-            let active = k & ((1u64 << n) - 1);
-            if active == 0 {
-                return true;
-            }
-            if bcast {
-                return is_valid_guest_range(addr, 4);
-            }
-            let chunks = 1usize << vl;
-            for c in 0..chunks {
-                for j in 0..4 {
-                    let i = 4 * c + j;
-                    if (active & (1u64 << i)) != 0 {
-                        let s = 4 * c + (((imm8 >> (2 * j)) & 3) as usize);
-                        if !is_valid_guest_range(addr.wrapping_add((s * 4) as u64), 4) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        }
-        AVX512_VPERMQ_I => {
-            let n = 2usize << vl;
-            let active = k & ((1u64 << n) - 1);
-            if active == 0 {
-                return true;
-            }
-            if bcast {
-                return is_valid_guest_range(addr, 8);
-            }
-            let blocks256 = n / 4;
-            for c in 0..blocks256 {
-                for j in 0..4 {
-                    let i = 4 * c + j;
-                    if (active & (1u64 << i)) != 0 {
-                        let s = 4 * c + (((imm8 >> (2 * j)) & 3) as usize);
-                        if !is_valid_guest_range(addr.wrapping_add((s * 8) as u64), 8) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            true
-        }
-        AVX512_VPERMD => {
-            let n = 4usize << vl;
-            let active = k & ((1u64 << n) - 1);
-            if active == 0 {
-                return true;
-            }
-            if bcast {
-                return is_valid_guest_range(addr, 4);
-            }
-            let idx = zmm_to_u32(read_zmm(cpu, st, src1));
-            let mask_idx = n - 1;
-            for i in 0..n {
-                if (active & (1u64 << i)) != 0 {
-                    let sel = (idx[i] as usize) & mask_idx;
-                    if !is_valid_guest_range(addr.wrapping_add((sel * 4) as u64), 4) {
-                        return false;
-                    }
-                }
-            }
-            true
-        }
-        AVX512_VPUNPCKLQDQ | AVX512_VPUNPCKHQDQ => {
-            let n = 2usize << vl;
-            let active = k & ((1u64 << n) - 1);
-            let chunks = 1usize << vl;
-            let hi = usize::from(sub == AVX512_VPUNPCKHQDQ);
-            let mut any_b = false;
-            for c in 0..chunks {
-                if (active & (1u64 << (2 * c + 1))) != 0 {
-                    any_b = true;
-                    if !bcast && !is_valid_guest_range(addr.wrapping_add(((2 * c + hi) * 8) as u64), 8) {
-                        return false;
-                    }
-                }
-            }
-            if any_b && bcast {
-                return is_valid_guest_range(addr, 8);
-            }
-            true
-        }
-        AVX512_VPUNPCKLDQ | AVX512_VPUNPCKHDQ => {
-            let n = 4usize << vl;
-            let active = k & ((1u64 << n) - 1);
-            let chunks = 1usize << vl;
-            let off = if sub == AVX512_VPUNPCKHDQ { 2usize } else { 0usize };
-            let mut any_b = false;
-            for c in 0..chunks {
-                let base = 4 * c;
-                if (active & (1u64 << (base + 1))) != 0 {
-                    any_b = true;
-                    if !bcast && !is_valid_guest_range(addr.wrapping_add(((base + off) * 4) as u64), 4) {
-                        return false;
-                    }
-                }
-                if (active & (1u64 << (base + 3))) != 0 {
-                    any_b = true;
-                    if !bcast && !is_valid_guest_range(addr.wrapping_add(((base + off + 1) * 4) as u64), 4) {
-                        return false;
-                    }
-                }
-            }
-            if any_b && bcast {
-                return is_valid_guest_range(addr, 4);
-            }
-            true
-        }
+        // Type E6 broadcast loads: suppressed iff all destination mask bits are 0;
+        // otherwise access the full broadcast tuple (4B / 8B / 16B).
         AVX512_VPBROADCASTQ => {
             let n = 2usize << vl;
             let active = k & ((1u64 << n) - 1);
@@ -1297,93 +1310,10 @@ fn validate_active_mem(cpu: &Cpu, st: &Avx512State, meta: u64, addr: u64) -> boo
             let active = k & ((1u64 << n) - 1);
             active == 0 || is_valid_guest_range(addr, 4)
         }
-        AVX512_VSHUFI64X2 => {
-            if vl == 1 {
-                let active_hi = (k >> 2) & 0x3;
-                if active_hi == 0 {
-                    return true;
-                }
-                if bcast {
-                    return is_valid_guest_range(addr, 8);
-                }
-                let chunk = ((imm8 >> 1) & 1) as u64 * 16;
-                for j in 0..2u64 {
-                    if (active_hi & (1u64 << j)) != 0
-                        && !is_valid_guest_range(addr.wrapping_add(chunk + j * 8), 8)
-                    {
-                        return false;
-                    }
-                }
-                true
-            } else {
-                let active_c2 = (k >> 4) & 0x3;
-                let active_c3 = (k >> 6) & 0x3;
-                if (active_c2 | active_c3) == 0 {
-                    return true;
-                }
-                if bcast {
-                    return is_valid_guest_range(addr, 8);
-                }
-                let off2 = ((imm8 >> 4) & 3) as u64 * 16;
-                let off3 = ((imm8 >> 6) & 3) as u64 * 16;
-                for j in 0..2u64 {
-                    if (active_c2 & (1u64 << j)) != 0
-                        && !is_valid_guest_range(addr.wrapping_add(off2 + j * 8), 8)
-                    {
-                        return false;
-                    }
-                    if (active_c3 & (1u64 << j)) != 0
-                        && !is_valid_guest_range(addr.wrapping_add(off3 + j * 8), 8)
-                    {
-                        return false;
-                    }
-                }
-                true
-            }
-        }
-        AVX512_VSHUFI32X4 => {
-            if vl == 1 {
-                let active_hi = (k >> 4) & 0xF;
-                if active_hi == 0 {
-                    return true;
-                }
-                if bcast {
-                    return is_valid_guest_range(addr, 4);
-                }
-                let chunk = ((imm8 >> 1) & 1) as u64 * 16;
-                for j in 0..4u64 {
-                    if (active_hi & (1u64 << j)) != 0
-                        && !is_valid_guest_range(addr.wrapping_add(chunk + j * 4), 4)
-                    {
-                        return false;
-                    }
-                }
-                true
-            } else {
-                let active_c2 = (k >> 8) & 0xF;
-                let active_c3 = (k >> 12) & 0xF;
-                if (active_c2 | active_c3) == 0 {
-                    return true;
-                }
-                if bcast {
-                    return is_valid_guest_range(addr, 4);
-                }
-                let off2 = ((imm8 >> 4) & 3) as u64 * 16;
-                let off3 = ((imm8 >> 6) & 3) as u64 * 16;
-                for j in 0..4u64 {
-                    if (active_c2 & (1u64 << j)) != 0
-                        && !is_valid_guest_range(addr.wrapping_add(off2 + j * 4), 4)
-                    {
-                        return false;
-                    }
-                    if (active_c3 & (1u64 << j)) != 0
-                        && !is_valid_guest_range(addr.wrapping_add(off3 + j * 4), 4)
-                    {
-                        return false;
-                    }
-                }
-                true
-            }
+        AVX512_VBROADCASTI32X4 => {
+            let n = 4usize << vl;
+            let active = k & ((1u64 << n) - 1);
+            active == 0 || is_valid_guest_range(addr, 16)
         }
         AVX512_VEXTRACTI32X4 => {
             let active = k & 0xF;
@@ -1403,19 +1333,6 @@ fn validate_active_mem(cpu: &Cpu, st: &Avx512State, meta: u64, addr: u64) -> boo
             }
             true
         }
-        AVX512_VBROADCASTI32X4 => {
-            let chunks = 1usize << vl;
-            let mut needed = 0u8;
-            for c in 0..chunks {
-                needed |= ((k >> (4 * c)) & 0xF) as u8;
-            }
-            for j in 0..4u64 {
-                if (needed & (1u8 << j)) != 0 && !is_valid_guest_range(addr.wrapping_add(j * 4), 4) {
-                    return false;
-                }
-            }
-            true
-        }
         _ => true,
     }
 }
@@ -1426,8 +1343,8 @@ fn validate_active_mem(cpu: &Cpu, st: &Avx512State, meta: u64, addr: u64) -> boo
 /// guest GPR value when `meta_gpr_src(meta)` is true (because in JIT/AOT code live GPRs stay in
 /// pinned ARM64 registers rather than `Cpu::gpr`).
 ///
-/// When `direct == true` (JIT/AOT trampoline), validates every active memory lane upfront and
-/// returns `false` without mutating any state if any active lane is out of `[0x1_0000, 2^47)`.
+/// When `direct == true` (JIT/AOT trampoline), validates every accessed memory range upfront and
+/// returns `false` without mutating any state if any range is out of `[0x1_0000, 2^47)`.
 pub(super) unsafe fn exec_avx512_op(
     cpu: &mut Cpu,
     st: &mut Avx512State,
@@ -1435,7 +1352,7 @@ pub(super) unsafe fn exec_avx512_op(
     addr_or_gpr: u64,
     direct: bool,
 ) -> bool {
-    if direct && !validate_active_mem(cpu, st, meta, addr_or_gpr) {
+    if direct && !validate_active_mem(st, meta, addr_or_gpr) {
         return false;
     }
 
@@ -1794,34 +1711,22 @@ pub(super) unsafe fn exec_avx512_op(
             let n = 4usize << vl;
             let chunks = 1usize << vl;
             let old = zmm_to_u32(read_zmm(cpu, st, dst));
-            let s_reg = if !has_mem { zmm_to_u32(read_zmm(cpu, st, src1)) } else { [0u32; 16] };
-            let active = k & ((1u64 << n) - 1);
-            let bcast_val = if has_mem && bcast && active != 0 {
-                let v = load_u32(cpu, addr, direct);
-                if !direct && fault_pending() {
+            let src = if has_mem {
+                let Some(s) = load_full_u32_src(cpu, addr, n, bcast, direct) else {
                     return true;
-                }
-                v
+                };
+                s
             } else {
-                0
+                zmm_to_u32(read_zmm(cpu, st, src1))
             };
+            let active = k & ((1u64 << n) - 1);
             let mut out = [0u32; 16];
             for c in 0..chunks {
                 for j in 0..4 {
                     let i = 4 * c + j;
                     if (active & (1u64 << i)) != 0 {
                         let s = 4 * c + (((imm8 >> (2 * j)) & 3) as usize);
-                        out[i] = if !has_mem {
-                            s_reg[s]
-                        } else if bcast {
-                            bcast_val
-                        } else {
-                            let m = load_u32(cpu, addr.wrapping_add((s * 4) as u64), direct);
-                            if !direct && fault_pending() {
-                                return true;
-                            }
-                            m
-                        };
+                        out[i] = src[s];
                     } else if !zeroing {
                         out[i] = old[i];
                     }
@@ -1833,34 +1738,22 @@ pub(super) unsafe fn exec_avx512_op(
             let n = 2usize << vl;
             let blocks256 = n / 4;
             let old = zmm_to_u64(read_zmm(cpu, st, dst));
-            let s_reg = if !has_mem { zmm_to_u64(read_zmm(cpu, st, src1)) } else { [0u64; 8] };
-            let active = k & ((1u64 << n) - 1);
-            let bcast_val = if has_mem && bcast && active != 0 {
-                let v = load_u64(cpu, addr, direct);
-                if !direct && fault_pending() {
+            let src = if has_mem {
+                let Some(s) = load_full_u64_src(cpu, addr, n, bcast, direct) else {
                     return true;
-                }
-                v
+                };
+                s
             } else {
-                0
+                zmm_to_u64(read_zmm(cpu, st, src1))
             };
+            let active = k & ((1u64 << n) - 1);
             let mut out = [0u64; 8];
             for c in 0..blocks256 {
                 for j in 0..4 {
                     let i = 4 * c + j;
                     if (active & (1u64 << i)) != 0 {
                         let s = 4 * c + (((imm8 >> (2 * j)) & 3) as usize);
-                        out[i] = if !has_mem {
-                            s_reg[s]
-                        } else if bcast {
-                            bcast_val
-                        } else {
-                            let m = load_u64(cpu, addr.wrapping_add((s * 8) as u64), direct);
-                            if !direct && fault_pending() {
-                                return true;
-                            }
-                            m
-                        };
+                        out[i] = src[s];
                     } else if !zeroing {
                         out[i] = old[i];
                     }
@@ -1873,32 +1766,20 @@ pub(super) unsafe fn exec_avx512_op(
             let mask_idx = n - 1;
             let idx = zmm_to_u32(read_zmm(cpu, st, src1));
             let old = zmm_to_u32(read_zmm(cpu, st, dst));
-            let tbl = if !has_mem { zmm_to_u32(read_zmm(cpu, st, src2)) } else { [0u32; 16] };
-            let active = k & ((1u64 << n) - 1);
-            let bcast_val = if has_mem && bcast && active != 0 {
-                let v = load_u32(cpu, addr, direct);
-                if !direct && fault_pending() {
+            let tbl = if has_mem {
+                let Some(s) = load_full_u32_src(cpu, addr, n, bcast, direct) else {
                     return true;
-                }
-                v
+                };
+                s
             } else {
-                0
+                zmm_to_u32(read_zmm(cpu, st, src2))
             };
+            let active = k & ((1u64 << n) - 1);
             let mut out = [0u32; 16];
             for i in 0..n {
                 if (active & (1u64 << i)) != 0 {
                     let sel = (idx[i] as usize) & mask_idx;
-                    out[i] = if !has_mem {
-                        tbl[sel]
-                    } else if bcast {
-                        bcast_val
-                    } else {
-                        let m = load_u32(cpu, addr.wrapping_add((sel * 4) as u64), direct);
-                        if !direct && fault_pending() {
-                            return true;
-                        }
-                        m
-                    };
+                    out[i] = tbl[sel];
                 } else if !zeroing {
                     out[i] = old[i];
                 }
@@ -1911,23 +1792,15 @@ pub(super) unsafe fn exec_avx512_op(
             let hi = usize::from(sub == AVX512_VPUNPCKHQDQ);
             let a = zmm_to_u64(read_zmm(cpu, st, src1));
             let old = zmm_to_u64(read_zmm(cpu, st, dst));
-            let b_reg = if !has_mem { zmm_to_u64(read_zmm(cpu, st, src2)) } else { [0u64; 8] };
-            let active = k & ((1u64 << n) - 1);
-            let mut any_b = false;
-            for c in 0..chunks {
-                if (active & (1u64 << (2 * c + 1))) != 0 {
-                    any_b = true;
-                }
-            }
-            let bcast_val = if has_mem && bcast && any_b {
-                let v = load_u64(cpu, addr, direct);
-                if !direct && fault_pending() {
+            let b_src = if has_mem {
+                let Some(s) = load_full_u64_src(cpu, addr, n, bcast, direct) else {
                     return true;
-                }
-                v
+                };
+                s
             } else {
-                0
+                zmm_to_u64(read_zmm(cpu, st, src2))
             };
+            let active = k & ((1u64 << n) - 1);
             let mut out = [0u64; 8];
             for c in 0..chunks {
                 let i0 = 2 * c;
@@ -1938,17 +1811,7 @@ pub(super) unsafe fn exec_avx512_op(
                     out[i0] = old[i0];
                 }
                 if (active & (1u64 << i1)) != 0 {
-                    out[i1] = if !has_mem {
-                        b_reg[2 * c + hi]
-                    } else if bcast {
-                        bcast_val
-                    } else {
-                        let m = load_u64(cpu, addr.wrapping_add(((2 * c + hi) * 8) as u64), direct);
-                        if !direct && fault_pending() {
-                            return true;
-                        }
-                        m
-                    };
+                    out[i1] = b_src[2 * c + hi];
                 } else if !zeroing {
                     out[i1] = old[i1];
                 }
@@ -1961,24 +1824,15 @@ pub(super) unsafe fn exec_avx512_op(
             let off = if sub == AVX512_VPUNPCKHDQ { 2usize } else { 0usize };
             let a = zmm_to_u32(read_zmm(cpu, st, src1));
             let old = zmm_to_u32(read_zmm(cpu, st, dst));
-            let b_reg = if !has_mem { zmm_to_u32(read_zmm(cpu, st, src2)) } else { [0u32; 16] };
-            let active = k & ((1u64 << n) - 1);
-            let mut any_b = false;
-            for c in 0..chunks {
-                let base = 4 * c;
-                if (active & ((1u64 << (base + 1)) | (1u64 << (base + 3)))) != 0 {
-                    any_b = true;
-                }
-            }
-            let bcast_val = if has_mem && bcast && any_b {
-                let v = load_u32(cpu, addr, direct);
-                if !direct && fault_pending() {
+            let b_src = if has_mem {
+                let Some(s) = load_full_u32_src(cpu, addr, n, bcast, direct) else {
                     return true;
-                }
-                v
+                };
+                s
             } else {
-                0
+                zmm_to_u32(read_zmm(cpu, st, src2))
             };
+            let active = k & ((1u64 << n) - 1);
             let mut out = [0u32; 16];
             for c in 0..chunks {
                 let base = 4 * c;
@@ -1992,17 +1846,7 @@ pub(super) unsafe fn exec_avx512_op(
                         out[ia] = old[ia];
                     }
                     if (active & (1u64 << ib)) != 0 {
-                        out[ib] = if !has_mem {
-                            b_reg[src_idx]
-                        } else if bcast {
-                            bcast_val
-                        } else {
-                            let m = load_u32(cpu, addr.wrapping_add((src_idx * 4) as u64), direct);
-                            if !direct && fault_pending() {
-                                return true;
-                            }
-                            m
-                        };
+                        out[ib] = b_src[src_idx];
                     } else if !zeroing {
                         out[ib] = old[ib];
                     }
@@ -2158,23 +2002,22 @@ pub(super) unsafe fn exec_avx512_op(
             }
         }
         AVX512_VSHUFI64X2 => {
+            let n = 2usize << vl;
             let a = zmm_to_u64(read_zmm(cpu, st, src1));
             let old = zmm_to_u64(read_zmm(cpu, st, dst));
-            let b_reg = if !has_mem { zmm_to_u64(read_zmm(cpu, st, src2)) } else { [0u64; 8] };
+            let b_src = if has_mem {
+                let Some(s) = load_full_u64_src(cpu, addr, n, bcast, direct) else {
+                    return true;
+                };
+                s
+            } else {
+                zmm_to_u64(read_zmm(cpu, st, src2))
+            };
             let mut out = [0u64; 8];
             if vl == 1 {
                 let active = k & 0xF;
                 let c0 = (imm8 & 1) as usize * 2;
                 let c1 = ((imm8 >> 1) & 1) as usize * 2;
-                let bcast_val = if has_mem && bcast && ((active >> 2) & 0x3) != 0 {
-                    let v = load_u64(cpu, addr, direct);
-                    if !direct && fault_pending() {
-                        return true;
-                    }
-                    v
-                } else {
-                    0
-                };
                 for j in 0..2 {
                     if (active & (1u64 << j)) != 0 {
                         out[j] = a[c0 + j];
@@ -2185,17 +2028,7 @@ pub(super) unsafe fn exec_avx512_op(
                 for j in 0..2 {
                     let i = 2 + j;
                     if (active & (1u64 << i)) != 0 {
-                        out[i] = if !has_mem {
-                            b_reg[c1 + j]
-                        } else if bcast {
-                            bcast_val
-                        } else {
-                            let m = load_u64(cpu, addr.wrapping_add(((c1 + j) * 8) as u64), direct);
-                            if !direct && fault_pending() {
-                                return true;
-                            }
-                            m
-                        };
+                        out[i] = b_src[c1 + j];
                     } else if !zeroing {
                         out[i] = old[i];
                     }
@@ -2206,15 +2039,6 @@ pub(super) unsafe fn exec_avx512_op(
                 let c1 = ((imm8 >> 2) & 3) as usize * 2;
                 let c2 = ((imm8 >> 4) & 3) as usize * 2;
                 let c3 = ((imm8 >> 6) & 3) as usize * 2;
-                let bcast_val = if has_mem && bcast && ((active >> 4) & 0xF) != 0 {
-                    let v = load_u64(cpu, addr, direct);
-                    if !direct && fault_pending() {
-                        return true;
-                    }
-                    v
-                } else {
-                    0
-                };
                 for j in 0..2 {
                     if (active & (1u64 << j)) != 0 {
                         out[j] = a[c0 + j];
@@ -2227,39 +2051,15 @@ pub(super) unsafe fn exec_avx512_op(
                     } else if !zeroing {
                         out[i1] = old[i1];
                     }
-                }
-                for j in 0..2 {
                     let i2 = 4 + j;
                     if (active & (1u64 << i2)) != 0 {
-                        out[i2] = if !has_mem {
-                            b_reg[c2 + j]
-                        } else if bcast {
-                            bcast_val
-                        } else {
-                            let m = load_u64(cpu, addr.wrapping_add(((c2 + j) * 8) as u64), direct);
-                            if !direct && fault_pending() {
-                                return true;
-                            }
-                            m
-                        };
+                        out[i2] = b_src[c2 + j];
                     } else if !zeroing {
                         out[i2] = old[i2];
                     }
-                }
-                for j in 0..2 {
                     let i3 = 6 + j;
                     if (active & (1u64 << i3)) != 0 {
-                        out[i3] = if !has_mem {
-                            b_reg[c3 + j]
-                        } else if bcast {
-                            bcast_val
-                        } else {
-                            let m = load_u64(cpu, addr.wrapping_add(((c3 + j) * 8) as u64), direct);
-                            if !direct && fault_pending() {
-                                return true;
-                            }
-                            m
-                        };
+                        out[i3] = b_src[c3 + j];
                     } else if !zeroing {
                         out[i3] = old[i3];
                     }
@@ -2268,23 +2068,22 @@ pub(super) unsafe fn exec_avx512_op(
             write_zmm_vl(cpu, st, dst, vl, u64_to_zmm(out));
         }
         AVX512_VSHUFI32X4 => {
+            let n = 4usize << vl;
             let a = zmm_to_u32(read_zmm(cpu, st, src1));
             let old = zmm_to_u32(read_zmm(cpu, st, dst));
-            let b_reg = if !has_mem { zmm_to_u32(read_zmm(cpu, st, src2)) } else { [0u32; 16] };
+            let b_src = if has_mem {
+                let Some(s) = load_full_u32_src(cpu, addr, n, bcast, direct) else {
+                    return true;
+                };
+                s
+            } else {
+                zmm_to_u32(read_zmm(cpu, st, src2))
+            };
             let mut out = [0u32; 16];
             if vl == 1 {
                 let active = k & 0xFF;
                 let c0 = (imm8 & 1) as usize * 4;
                 let c1 = ((imm8 >> 1) & 1) as usize * 4;
-                let bcast_val = if has_mem && bcast && ((active >> 4) & 0xF) != 0 {
-                    let v = load_u32(cpu, addr, direct);
-                    if !direct && fault_pending() {
-                        return true;
-                    }
-                    v
-                } else {
-                    0
-                };
                 for j in 0..4 {
                     if (active & (1u64 << j)) != 0 {
                         out[j] = a[c0 + j];
@@ -2295,17 +2094,7 @@ pub(super) unsafe fn exec_avx512_op(
                 for j in 0..4 {
                     let i = 4 + j;
                     if (active & (1u64 << i)) != 0 {
-                        out[i] = if !has_mem {
-                            b_reg[c1 + j]
-                        } else if bcast {
-                            bcast_val
-                        } else {
-                            let m = load_u32(cpu, addr.wrapping_add(((c1 + j) * 4) as u64), direct);
-                            if !direct && fault_pending() {
-                                return true;
-                            }
-                            m
-                        };
+                        out[i] = b_src[c1 + j];
                     } else if !zeroing {
                         out[i] = old[i];
                     }
@@ -2316,15 +2105,6 @@ pub(super) unsafe fn exec_avx512_op(
                 let c1 = ((imm8 >> 2) & 3) as usize * 4;
                 let c2 = ((imm8 >> 4) & 3) as usize * 4;
                 let c3 = ((imm8 >> 6) & 3) as usize * 4;
-                let bcast_val = if has_mem && bcast && ((active >> 8) & 0xFF) != 0 {
-                    let v = load_u32(cpu, addr, direct);
-                    if !direct && fault_pending() {
-                        return true;
-                    }
-                    v
-                } else {
-                    0
-                };
                 for j in 0..4 {
                     if (active & (1u64 << j)) != 0 {
                         out[j] = a[c0 + j];
@@ -2337,39 +2117,15 @@ pub(super) unsafe fn exec_avx512_op(
                     } else if !zeroing {
                         out[i1] = old[i1];
                     }
-                }
-                for j in 0..4 {
                     let i2 = 8 + j;
                     if (active & (1u64 << i2)) != 0 {
-                        out[i2] = if !has_mem {
-                            b_reg[c2 + j]
-                        } else if bcast {
-                            bcast_val
-                        } else {
-                            let m = load_u32(cpu, addr.wrapping_add(((c2 + j) * 4) as u64), direct);
-                            if !direct && fault_pending() {
-                                return true;
-                            }
-                            m
-                        };
+                        out[i2] = b_src[c2 + j];
                     } else if !zeroing {
                         out[i2] = old[i2];
                     }
-                }
-                for j in 0..4 {
                     let i3 = 12 + j;
                     if (active & (1u64 << i3)) != 0 {
-                        out[i3] = if !has_mem {
-                            b_reg[c3 + j]
-                        } else if bcast {
-                            bcast_val
-                        } else {
-                            let m = load_u32(cpu, addr.wrapping_add(((c3 + j) * 4) as u64), direct);
-                            if !direct && fault_pending() {
-                                return true;
-                            }
-                            m
-                        };
+                        out[i3] = b_src[c3 + j];
                     } else if !zeroing {
                         out[i3] = old[i3];
                     }
@@ -2428,14 +2184,12 @@ pub(super) unsafe fn exec_avx512_op(
             let chunks = 1usize << vl;
             let n = chunks * 4;
             let active = k & ((1u64 << n) - 1);
-            let mut needed = 0u8;
-            for c in 0..chunks {
-                needed |= ((active >> (4 * c)) & 0xF) as u8;
-            }
             let mut src4 = [0u32; 4];
-            for j in 0..4 {
-                if (needed & (1u8 << j)) != 0 {
-                    src4[j] = load_u32(cpu, addr.wrapping_add((j * 4) as u64), direct);
+            if active != 0 {
+                // Type E6 Tuple4 broadcast: fault-suppressed iff active == 0; otherwise loads
+                // the full 128-bit broadcast block.
+                for (j, slot) in src4.iter_mut().enumerate() {
+                    *slot = load_u32(cpu, addr.wrapping_add((j * 4) as u64), direct);
                     if !direct && fault_pending() {
                         return true;
                     }

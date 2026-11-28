@@ -318,8 +318,9 @@ impl Tr<'_> {
                 }
             }
             K_VZU => {
-                self.emit_ymm_clear_check(0xFFFF);
+                self.emit_ymm_zmm_clear_check(0xFFFF, 0xFFFF);
                 self.ymm_clean = 0xFFFF;
+                self.zmm_clean = 0xFFFF;
             }
             K_VST => {
                 let a = self.addr_into(&op, XA);
