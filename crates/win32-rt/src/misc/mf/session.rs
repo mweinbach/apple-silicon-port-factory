@@ -35,13 +35,16 @@ use super::{
     ME_MEDIA_SAMPLE, ME_NEW_STREAM, ME_SESSION_CLOSED, ME_SESSION_ENDED, ME_SESSION_PAUSED,
     ME_SESSION_STARTED, ME_SESSION_STOPPED, ME_SESSION_TOPOLOGIES_CLEARED,
     ME_SESSION_TOPOLOGY_SET, ME_SESSION_TOPOLOGY_STATUS, ME_SOURCE_PAUSED, ME_SOURCE_STOPPED,
-    ME_STREAM_PAUSED, ME_STREAM_SINK_PAUSED, ME_STREAM_SINK_REQUEST_SAMPLE,
+    ME_STREAM_PAUSED, ME_STREAM_SINK_MARKER, ME_STREAM_SINK_PAUSED, ME_STREAM_SINK_REQUEST_SAMPLE,
     ME_STREAM_SINK_STOPPED, ME_STREAM_STOPPED, ME_UPDATED_STREAM, PRESENTATION_CURRENT_POSITION,
 };
 
 const VT_EMPTY: u16 = 0;
 const VT_UNKNOWN: u16 = 13;
 const VT_I8: u16 = 20;
+
+const MFSTREAMSINK_MARKER_ENDOFSEGMENT: u32 = 1;
+const E_NOTIMPL: HRESULT = 0x8000_4001u32 as HRESULT;
 
 const MFCLOCK_STATE_RUNNING: u32 = 1;
 const MFCLOCK_STATE_STOPPED: u32 = 2;
@@ -1139,6 +1142,8 @@ unsafe fn spawn_pipeline_pump(
         pending_requests: u32, // In-flight IMFMediaStream::RequestSample calls
         buffered_samples: VecDeque<usize>, // AddRef'd IMFSample* waiting for `sink_demand > 0`
         source_eos: bool, // Stream emitted MEEndOfStream or returned MF_E_END_OF_STREAM
+        eos_marker_cookie: Option<i64>, // End-of-segment marker placed on `stream_sink`
+        sink_drained: bool, // True once `eos_marker_cookie` completes (or markers unsupported)
         ended: bool,
     }
 
@@ -1180,6 +1185,7 @@ unsafe fn spawn_pipeline_pump(
         }
 
         let mut cur_res: Option<PumpResources> = Some(initial_res);
+        let mut next_marker_cookie: i64 = 1;
 
         'topology: while !pump_is_stopped(&ctrl_c) {
             let Some(res) = cur_res.as_ref() else {
@@ -1198,6 +1204,8 @@ unsafe fn spawn_pipeline_pump(
                     pending_requests: 0,
                     buffered_samples: VecDeque::new(),
                     source_eos: false,
+                    eos_marker_cookie: None,
+                    sink_drained: false,
                     ended: false,
                 })
                 .collect();
@@ -1247,8 +1255,8 @@ unsafe fn spawn_pipeline_pump(
                         let mut ev_hr: HRESULT = S_OK;
                         let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
                         let _ = com_call_slot(ev, 35, (&mut ev_hr as *mut HRESULT) as u64, 0, 0);
-                        com_call_release(ev);
                         if met == ME_ERROR || ev_hr < 0 {
+                            com_call_release(ev);
                             let err_hr = if ev_hr < 0 { ev_hr } else { E_FAIL };
                             emit_session_event(
                                 res.eq_addr as *mut c_void,
@@ -1265,6 +1273,22 @@ unsafe fn spawn_pipeline_pump(
                             ME_STREAM_SINK_REQUEST_SAMPLE => {
                                 route.sink_demand = route.sink_demand.saturating_add(1);
                             }
+                            ME_STREAM_SINK_MARKER => {
+                                if let Some(expected_cookie) = route.eos_marker_cookie {
+                                    let mut pv = [0u8; 24];
+                                    if com_call_slot(ev, 36, pv.as_mut_ptr() as u64, 0, 0) >= 0 {
+                                        let vt = std::ptr::read_unaligned(pv.as_ptr() as *const u16);
+                                        let val = std::ptr::read_unaligned(
+                                            pv.as_ptr().add(8) as *const i64,
+                                        );
+                                        let _ = PropVariantClear(pv.as_mut_ptr());
+                                        if vt == VT_I8 && val == expected_cookie {
+                                            route.sink_drained = true;
+                                            route.ended = true;
+                                        }
+                                    }
+                                }
+                            }
                             ME_STREAM_SINK_STOPPED | ME_STREAM_SINK_PAUSED => {
                                 // Clear any stale pre-stop/pre-pause demand before subsequent
                                 // fresh MEStreamSinkRequestSample events in the queue.
@@ -1272,6 +1296,7 @@ unsafe fn spawn_pipeline_pump(
                             }
                             _ => {}
                         }
+                        com_call_release(ev);
                     }
                 }
                 if pump_is_stopped(&ctrl_c) {
@@ -1358,6 +1383,8 @@ unsafe fn spawn_pipeline_pump(
                                     route.media_stream = mstream as usize;
                                     route.pending_requests = 0;
                                     route.source_eos = false;
+                                    route.eos_marker_cookie = None;
+                                    route.sink_drained = false;
                                     route.ended = false;
                                 } else {
                                     com_call_release(mstream);
@@ -1523,8 +1550,47 @@ unsafe fn spawn_pipeline_pump(
                         && route.buffered_samples.is_empty()
                         && route.pending_requests == 0
                     {
-                        route.ended = true;
-                        progressed = true;
+                        if route.sink_drained {
+                            route.ended = true;
+                            progressed = true;
+                        } else if route.eos_marker_cookie.is_none() {
+                            // Place an end-of-segment marker on the stream sink and wait for
+                            // MEStreamSinkMarker so async/clock-scheduled sinks finish delivering
+                            // their final buffered sample before the presentation is retired.
+                            let cookie = next_marker_cookie;
+                            next_marker_cookie = next_marker_cookie.wrapping_add(1).max(1);
+                            let mut pv_ctx = [0u8; 24];
+                            std::ptr::write_unaligned(pv_ctx.as_mut_ptr() as *mut u16, VT_I8);
+                            std::ptr::write_unaligned(
+                                pv_ctx.as_mut_ptr().add(8) as *mut i64,
+                                cookie,
+                            );
+                            // IMFStreamSink::PlaceMarker is slot 11.
+                            let mhr = com_call_slot(
+                                route.stream_sink as *mut c_void,
+                                11,
+                                MFSTREAMSINK_MARKER_ENDOFSEGMENT as u64,
+                                0,
+                                pv_ctx.as_ptr() as u64,
+                            );
+                            progressed = true;
+                            if mhr >= 0 {
+                                route.eos_marker_cookie = Some(cookie);
+                            } else if mhr == E_NOTIMPL || mhr == MF_E_SHUTDOWN {
+                                route.sink_drained = true;
+                                route.ended = true;
+                            } else {
+                                emit_session_event(
+                                    res.eq_addr as *mut c_void,
+                                    ME_ERROR,
+                                    mhr,
+                                    std::ptr::null_mut(),
+                                    None,
+                                );
+                                had_error = true;
+                                route.ended = true;
+                            }
+                        }
                     }
                 }
                 if pump_is_stopped(&ctrl_c) {
@@ -1743,9 +1809,14 @@ unsafe fn spawn_pipeline_pump(
                         }
                         {
                             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(cur) = st.current_topology.as_mut() {
-                                if cur.topology == next_topo_ptr {
-                                    cur.ended = true;
+                            if !st.shutdown {
+                                if st.run_state == SessionRunState::Started {
+                                    st.run_state = SessionRunState::Stopped;
+                                }
+                                if let Some(cur) = st.current_topology.as_mut() {
+                                    if cur.topology == next_topo_ptr {
+                                        cur.ended = true;
+                                    }
                                 }
                             }
                         }
@@ -1762,7 +1833,41 @@ unsafe fn spawn_pipeline_pump(
 
                     if !pump_is_stopped(&ctrl_c) {
                         // Reset presentation clock to 0 and notify newly attached sinks via OnClockStart.
-                        let _ = com_call_slot(clk.as_ptr(), 13, 0, 0, 0);
+                        // Propagate clock startup failures honestly instead of stalling on a stopped clock.
+                        let clk_hr = com_call_slot(clk.as_ptr(), 13, 0, 0, 0);
+                        if clk_hr < 0 {
+                            for s in next_pump_sources {
+                                let _ = com_call_slot(s as *mut c_void, 10, 0, 0, 0);
+                                com_call_release(s as *mut c_void);
+                            }
+                            for (_, _, ssink) in routes {
+                                com_call_release(ssink as *mut c_void);
+                            }
+                            {
+                                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                                if !st.shutdown {
+                                    if st.run_state == SessionRunState::Started {
+                                        st.run_state = SessionRunState::Stopped;
+                                    }
+                                    if let Some(cur) = st.current_topology.as_mut() {
+                                        if cur.topology == next_topo_ptr {
+                                            cur.ended = true;
+                                        }
+                                    }
+                                }
+                            }
+                            emit_session_event(
+                                eq.as_ptr(),
+                                ME_ERROR,
+                                clk_hr,
+                                std::ptr::null_mut(),
+                                None,
+                            );
+                            com_call_release(next_topo_ptr as *mut c_void);
+                            drop(eq);
+                            drop(clk);
+                            break 'topology;
+                        }
                         emit_session_event(
                             eq.as_ptr(),
                             ME_SESSION_TOPOLOGY_STATUS,
@@ -2632,7 +2737,19 @@ unsafe fn start_current_topology_sync(
     start_offset: i64,
     expected_gen: Option<u64>,
 ) -> HRESULT {
-    let (start_gen, old_pumps, eq, clk, topo_ptr, first_start, sources_pd, routes) = {
+    let (
+        start_gen,
+        prev_run_state,
+        prev_cur_started,
+        prev_cur_ended,
+        old_pumps,
+        eq,
+        clk,
+        topo_ptr,
+        first_start,
+        sources_pd,
+        routes,
+    ) = {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_SHUTDOWN;
@@ -2645,12 +2762,15 @@ unsafe fn start_current_topology_sync(
             st.op_gen = st.op_gen.wrapping_add(1);
         }
         let start_gen = st.op_gen;
+        let prev_run_state = st.run_state;
         let Some(cur) = st.current_topology.as_mut() else {
             return MF_E_INVALIDREQUEST;
         };
         if cur.sources.is_empty() || cur.routes.is_empty() {
             return MF_E_TOPO_UNSUPPORTED;
         }
+        let prev_cur_started = cur.started;
+        let prev_cur_ended = cur.ended;
         let first_start = !cur.started;
         cur.ended = false;
         let topo_ptr = cur.topology;
@@ -2664,6 +2784,9 @@ unsafe fn start_current_topology_sync(
         let old_pumps = take_all_pumps(&mut st);
         (
             start_gen,
+            prev_run_state,
+            prev_cur_started,
+            prev_cur_ended,
             old_pumps,
             eq,
             clk,
@@ -2776,12 +2899,7 @@ unsafe fn start_current_topology_sync(
     };
 
     let (pump_gate, replaced_pump) = match commit_res {
-        Ok(ok) => {
-            for started in started_sources {
-                com_call_release(started as *mut c_void);
-            }
-            ok
-        }
+        Ok(ok) => ok,
         Err((err_hr, aborted_pump)) => {
             aborted_pump.stop_and_wait();
             for started in started_sources {
@@ -2801,27 +2919,79 @@ unsafe fn start_current_topology_sync(
 
     // Start the presentation clock and emit STARTED_SOURCE + MESessionStarted BEFORE opening the
     // pump gate so OnClockStart and MESessionStarted strictly precede ProcessSample and
-    // MESessionEnded. Skip if a concurrent Stop/Pause/Close/Shutdown already cancelled this run.
+    // MESessionEnded. If IMFPresentationClock::Start fails (e.g., installed time source rejects
+    // OnClockStart), roll back sources, pump, and session state and propagate the error honestly.
+    let mut final_hr = S_OK;
     if !pump_is_stopped(&pump_gate) {
         // IMFPresentationClock::Start is slot 13.
-        let _ = com_call_slot(clk, 13, start_offset as u64, 0, 0);
-        if first_start {
-            emit_session_event(
-                eq,
-                ME_SESSION_TOPOLOGY_STATUS,
-                S_OK,
-                topo_ptr as *mut c_void,
-                Some(MF_TOPOSTATUS_STARTED_SOURCE),
-            );
+        let clk_hr = com_call_slot(clk, 13, start_offset as u64, 0, 0);
+        if clk_hr < 0 {
+            let aborted_pump = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                let taken = if st
+                    .pump
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(&p.ctrl, &pump_gate))
+                {
+                    st.pump.take()
+                } else {
+                    None
+                };
+                if !st.shutdown && st.op_gen == start_gen {
+                    st.run_state = if prev_run_state == SessionRunState::Closed {
+                        SessionRunState::Closed
+                    } else {
+                        SessionRunState::Stopped
+                    };
+                    if let Some(cur) = st.current_topology.as_mut() {
+                        if cur.topology == topo_ptr {
+                            cur.started = prev_cur_started;
+                            cur.ended = prev_cur_ended;
+                        }
+                    }
+                }
+                taken
+            };
+            if let Some(p) = aborted_pump {
+                p.stop_and_wait();
+            } else {
+                let mut c = pump_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+                c.stop = true;
+                pump_gate.1.notify_all();
+            }
+            for started in started_sources {
+                let _ = com_call_slot(started as *mut c_void, 10, 0, 0, 0);
+                com_call_release(started as *mut c_void);
+            }
+            final_hr = clk_hr;
+        } else {
+            for started in started_sources {
+                com_call_release(started as *mut c_void);
+            }
+            if first_start {
+                emit_session_event(
+                    eq,
+                    ME_SESSION_TOPOLOGY_STATUS,
+                    S_OK,
+                    topo_ptr as *mut c_void,
+                    Some(MF_TOPOSTATUS_STARTED_SOURCE),
+                );
+            }
+            emit_session_event(eq, ME_SESSION_STARTED, S_OK, std::ptr::null_mut(), None);
         }
-        emit_session_event(eq, ME_SESSION_STARTED, S_OK, std::ptr::null_mut(), None);
+    } else {
+        for started in started_sources {
+            com_call_release(started as *mut c_void);
+        }
     }
     com_call_release(clk);
     com_call_release(topo_ptr as *mut c_void);
     com_call_release(eq);
 
-    pump_release_gate(&pump_gate);
-    S_OK
+    if final_hr >= 0 {
+        pump_release_gate(&pump_gate);
+    }
+    final_hr
 }
 
 unsafe extern "win64" fn session_start(

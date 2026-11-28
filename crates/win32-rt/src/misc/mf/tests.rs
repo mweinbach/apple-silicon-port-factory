@@ -3241,8 +3241,24 @@ fn media_session_honors_stream_sink_demand_and_backpressure() {
             // backpressure by granting the next credit asynchronously!
             S_OK
         }
-        unsafe extern "win64" fn lss_marker(_this: usize, _t: u32, _m: *const u8, _c: *const u8) -> HRESULT {
-            S_OK
+        unsafe extern "win64" fn lss_marker(
+            this: usize,
+            _t: u32,
+            _m: *const u8,
+            pv_ctx: *const u8,
+        ) -> HRESULT {
+            let eq = (&*(this as *const LimitedStreamSink)).shared.0.lock().unwrap().eq;
+            com_call_slot_raw(
+                eq as *mut c_void,
+                7,
+                &[
+                    ME_STREAM_SINK_MARKER as u64,
+                    (&Guid::ZERO as *const Guid) as u64,
+                    S_OK as u32 as u64,
+                    pv_ctx as u64,
+                ],
+            )
+            .unwrap() as HRESULT
         }
         unsafe extern "win64" fn lss_flush(_this: usize) -> HRESULT {
             S_OK
@@ -3572,5 +3588,749 @@ fn media_session_honors_stream_sink_demand_and_backpressure() {
         for p in [topo, src, pd, sd, sink as *mut c_void, mt] {
             com_call_release(p);
         }
+    }
+}
+
+#[test]
+fn media_session_waits_for_sink_eos_marker_before_promoting_queued_topology() {
+    unsafe {
+        // Custom stream that queues its final MEMediaSample AND immediately queues MEEndOfStream
+        // in the same RequestSample call, simulating a source that signals EOS right after its
+        // last sample while the sample grabber still has that sample scheduled against the clock.
+        #[repr(C)]
+        struct ImmediateEosStream {
+            vtbl: *const usize,
+            refs: AtomicU32,
+            eq: usize,
+            sd: usize,
+            samples: Mutex<VecDeque<usize>>,
+        }
+        impl Drop for ImmediateEosStream {
+            fn drop(&mut self) {
+                for s in self.samples.get_mut().unwrap().drain(..) {
+                    unsafe { com_call_release(s as *mut c_void) };
+                }
+                unsafe {
+                    if self.sd != 0 {
+                        com_call_release(self.sd as *mut c_void);
+                    }
+                    if self.eq != 0 {
+                        com_call_release(self.eq as *mut c_void);
+                    }
+                }
+            }
+        }
+        unsafe extern "win64" fn ies_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            write_null_out(ppv);
+            let g = read_guid(riid).unwrap();
+            if g == IID_IUnknown || g == IID_IMFMediaEventGenerator || g == IID_IMFMediaStream {
+                (&*(this as *const ImmediateEosStream)).refs.fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, this as *mut c_void);
+                return S_OK;
+            }
+            E_NOINTERFACE
+        }
+        unsafe extern "win64" fn ies_add_ref(this: usize) -> u32 {
+            (&*(this as *const ImmediateEosStream)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn ies_release(this: usize) -> u32 {
+            let s = &*(this as *const ImmediateEosStream);
+            let prev = s.refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(this as *mut ImmediateEosStream));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn ies_get_ev(this: usize, f: u32, out: *mut *mut c_void) -> HRESULT {
+            com_call_slot((&*(this as *const ImmediateEosStream)).eq as *mut c_void, 3, f as u64, out as u64, 0)
+        }
+        unsafe extern "win64" fn ies_begin_ev(this: usize, cb: *mut c_void, st: *mut c_void) -> HRESULT {
+            com_call_slot((&*(this as *const ImmediateEosStream)).eq as *mut c_void, 4, cb as u64, st as u64, 0)
+        }
+        unsafe extern "win64" fn ies_end_ev(this: usize, ar: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+            com_call_slot((&*(this as *const ImmediateEosStream)).eq as *mut c_void, 5, ar as u64, out as u64, 0)
+        }
+        unsafe extern "win64" fn ies_queue_ev(
+            this: usize,
+            met: u32,
+            ext: *const Guid,
+            hr: HRESULT,
+            pv: *const u8,
+        ) -> HRESULT {
+            com_call_slot_raw(
+                (&*(this as *const ImmediateEosStream)).eq as *mut c_void,
+                7,
+                &[met as u64, ext as u64, hr as u32 as u64, pv as u64],
+            )
+            .unwrap() as HRESULT
+        }
+        unsafe extern "win64" fn ies_get_sd(this: usize, out: *mut *mut c_void) -> HRESULT {
+            let sd = (&*(this as *const ImmediateEosStream)).sd as *mut c_void;
+            com_call_add_ref(sd);
+            std::ptr::write_unaligned(out, sd);
+            S_OK
+        }
+        unsafe extern "win64" fn ies_request_sample(this: usize, _token: *mut c_void) -> HRESULT {
+            let s = &*(this as *const ImmediateEosStream);
+            let mut q = s.samples.lock().unwrap();
+            let next = q.pop_front();
+            let empty_after = q.is_empty();
+            drop(q);
+            if let Some(sample) = next {
+                let hr = com_call_slot_raw(
+                    s.eq as *mut c_void,
+                    8,
+                    &[
+                        ME_MEDIA_SAMPLE as u64,
+                        (&Guid::ZERO as *const Guid) as u64,
+                        S_OK as u32 as u64,
+                        sample as u64,
+                    ],
+                )
+                .unwrap() as HRESULT;
+                com_call_release(sample as *mut c_void);
+                if hr < 0 {
+                    return hr;
+                }
+                if empty_after {
+                    let _ = com_call_slot_raw(
+                        s.eq as *mut c_void,
+                        7,
+                        &[
+                            ME_END_OF_STREAM as u64,
+                            (&Guid::ZERO as *const Guid) as u64,
+                            S_OK as u32 as u64,
+                            0,
+                        ],
+                    );
+                }
+                S_OK
+            } else {
+                MF_E_END_OF_STREAM
+            }
+        }
+        static IES_VTBL: OnceLock<[usize; 10]> = OnceLock::new();
+        let ies_vtbl = IES_VTBL.get_or_init(|| {
+            register_vtable([
+                ies_qi as *const () as usize,
+                ies_add_ref as *const () as usize,
+                ies_release as *const () as usize,
+                ies_get_ev as *const () as usize,
+                ies_begin_ev as *const () as usize,
+                ies_end_ev as *const () as usize,
+                ies_queue_ev as *const () as usize,
+                tms_get_source as *const () as usize,
+                ies_get_sd as *const () as usize,
+                ies_request_sample as *const () as usize,
+            ])
+        });
+
+        #[repr(C)]
+        struct ControlledTimeSource {
+            vtbl_ts: *const usize,
+            vtbl_sink: *const usize,
+            refs: AtomicU32,
+            state: Mutex<(u32, i64, HRESULT)>, // (clock_state, time_100ns, start_hr)
+        }
+        const CTS_SINK_OFF: usize = std::mem::offset_of!(ControlledTimeSource, vtbl_sink);
+        unsafe fn cts_qi_inner(obj: &ControlledTimeSource, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            write_null_out(ppv);
+            let g = read_guid(riid).unwrap();
+            let base = obj as *const ControlledTimeSource as usize;
+            if g == IID_IUnknown || g == IID_IMFClock || g == IID_IMFPresentationTimeSource {
+                obj.refs.fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, base as *mut c_void);
+                return S_OK;
+            }
+            if g == IID_IMFClockStateSink {
+                obj.refs.fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, (base + CTS_SINK_OFF) as *mut c_void);
+                return S_OK;
+            }
+            E_NOINTERFACE
+        }
+        unsafe fn cts_rel_inner(base: *mut ControlledTimeSource) -> u32 {
+            let prev = (*base).refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(base));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn cts_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            cts_qi_inner(&*(this as *const ControlledTimeSource), riid, ppv)
+        }
+        unsafe extern "win64" fn cts_add_ref(this: usize) -> u32 {
+            (&*(this as *const ControlledTimeSource)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn cts_release(this: usize) -> u32 {
+            cts_rel_inner(this as *mut ControlledTimeSource)
+        }
+        unsafe extern "win64" fn cts_get_chars(_this: usize, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(out, 0x1);
+            S_OK
+        }
+        unsafe extern "win64" fn cts_get_corr(this: usize, _r: u32, pt: *mut i64, ps: *mut i64) -> HRESULT {
+            let g = (&*(this as *const ControlledTimeSource)).state.lock().unwrap();
+            std::ptr::write_unaligned(pt, g.1);
+            std::ptr::write_unaligned(ps, g.1);
+            S_OK
+        }
+        unsafe extern "win64" fn cts_get_cont(_this: usize, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(out, 0);
+            S_OK
+        }
+        unsafe extern "win64" fn cts_get_state(this: usize, _r: u32, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(out, (&*(this as *const ControlledTimeSource)).state.lock().unwrap().0);
+            S_OK
+        }
+        unsafe extern "win64" fn cts_get_props(_this: usize, out: *mut u8) -> HRESULT {
+            std::ptr::write_bytes(out, 0, 48);
+            std::ptr::write_unaligned(out.add(32) as *mut u64, 10_000_000);
+            S_OK
+        }
+        unsafe extern "win64" fn cts_get_under(_this: usize, out: *mut *mut c_void) -> HRESULT {
+            write_null_out(out);
+            MF_E_NO_CLOCK
+        }
+        unsafe extern "win64" fn ctss_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            cts_qi_inner(&*((this - CTS_SINK_OFF) as *const ControlledTimeSource), riid, ppv)
+        }
+        unsafe extern "win64" fn ctss_add_ref(this: usize) -> u32 {
+            (&*((this - CTS_SINK_OFF) as *const ControlledTimeSource)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn ctss_release(this: usize) -> u32 {
+            cts_rel_inner((this - CTS_SINK_OFF) as *mut ControlledTimeSource)
+        }
+        unsafe extern "win64" fn ctss_on_start(this: usize, _sys: i64, off: i64) -> HRESULT {
+            let mut g = (&*((this - CTS_SINK_OFF) as *const ControlledTimeSource)).state.lock().unwrap();
+            if g.2 < 0 {
+                return g.2;
+            }
+            g.0 = 1;
+            g.1 = off;
+            S_OK
+        }
+        unsafe extern "win64" fn ctss_on_stop(this: usize, _sys: i64) -> HRESULT {
+            let mut g = (&*((this - CTS_SINK_OFF) as *const ControlledTimeSource)).state.lock().unwrap();
+            g.0 = 2;
+            g.1 = 0;
+            S_OK
+        }
+        unsafe extern "win64" fn ctss_on_pause(this: usize, _sys: i64) -> HRESULT {
+            (&*((this - CTS_SINK_OFF) as *const ControlledTimeSource)).state.lock().unwrap().0 = 3;
+            S_OK
+        }
+        unsafe extern "win64" fn ctss_on_restart(this: usize, _sys: i64) -> HRESULT {
+            let mut g = (&*((this - CTS_SINK_OFF) as *const ControlledTimeSource)).state.lock().unwrap();
+            if g.2 < 0 {
+                return g.2;
+            }
+            g.0 = 1;
+            S_OK
+        }
+        unsafe extern "win64" fn ctss_on_rate(_this: usize, _sys: i64, _rate: f32) -> HRESULT {
+            S_OK
+        }
+        static CTS_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+        static CTSS_VTBL: OnceLock<[usize; 8]> = OnceLock::new();
+        let vtbl_ts = CTS_VTBL.get_or_init(|| {
+            register_vtable([
+                cts_qi as *const () as usize,
+                cts_add_ref as *const () as usize,
+                cts_release as *const () as usize,
+                cts_get_chars as *const () as usize,
+                cts_get_corr as *const () as usize,
+                cts_get_cont as *const () as usize,
+                cts_get_state as *const () as usize,
+                cts_get_props as *const () as usize,
+                cts_get_under as *const () as usize,
+            ])
+        });
+        let vtbl_sink = CTSS_VTBL.get_or_init(|| {
+            register_vtable([
+                ctss_qi as *const () as usize,
+                ctss_add_ref as *const () as usize,
+                ctss_release as *const () as usize,
+                ctss_on_start as *const () as usize,
+                ctss_on_stop as *const () as usize,
+                ctss_on_pause as *const () as usize,
+                ctss_on_restart as *const () as usize,
+                ctss_on_rate as *const () as usize,
+            ])
+        });
+
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+
+        let (cb1, log1) = make_grabber_callback();
+        let (cb2, log2) = make_grabber_callback();
+
+        // Build topo1 with ImmediateEosStream delivering a future-scheduled sample (t = 500_000)
+        // followed immediately by MEEndOfStream.
+        let (topo1, src1, pd1, sd1, act1) = build_single_stream_topology(mt, cb1, Vec::new());
+        let mut s1_eq: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateEventQueue(&mut s1_eq), S_OK);
+        com_call_add_ref(sd1);
+        let ies = Box::into_raw(Box::new(ImmediateEosStream {
+            vtbl: ies_vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
+            eq: s1_eq as usize,
+            sd: sd1 as usize,
+            samples: Mutex::new(VecDeque::from([make_sample_with_bytes(&[0x51], 0, 500_000, 100_000) as usize])),
+        })) as *mut c_void;
+        let old_s = std::mem::replace(&mut (*(src1 as *mut TestMediaSource)).stream, ies as usize);
+        com_call_release(old_s as *mut c_void);
+
+        // Queue topo2 with an immediate sample (t = 0).
+        let (topo2, src2, pd2, sd2, act2) = build_single_stream_topology(
+            mt,
+            cb2,
+            vec![make_sample_with_bytes(&[0x52], 0, 0, 100_000)],
+        );
+
+        let mut sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+        let mut clk: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+        let cts = Box::into_raw(Box::new(ControlledTimeSource {
+            vtbl_ts: vtbl_ts.as_ptr(),
+            vtbl_sink: vtbl_sink.as_ptr(),
+            refs: AtomicU32::new(1),
+            state: Mutex::new((2, 0, S_OK)),
+        }));
+        assert_eq!(com_call_slot(clk, 8, cts as u64, 0, 0), S_OK);
+
+        let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT = vslot(sess, 7);
+        let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT = vslot(sess, 9);
+        let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+        let s_get_full: unsafe extern "win64" fn(*mut c_void, u32, u64, *mut *mut c_void) -> HRESULT =
+            vslot(sess, 16);
+
+        assert_eq!(s_set_topo(sess, 0, topo1), S_OK);
+        assert_eq!(s_set_topo(sess, 0, topo2), S_OK);
+        let pv_empty = [0u8; 24];
+        assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+
+        // With clock frozen at 0, topo1's source already emitted MEEndOfStream, yet topo1's sink
+        // still holds its scheduled sample (t = 500_000): session MUST wait for MEStreamSinkMarker
+        // and MUST NOT shut down topo1's sink or promote topo2 early!
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        {
+            let g1 = log1.0.lock().unwrap();
+            assert_eq!(g1.samples.len(), 0, "topo1 sample must wait for clock");
+            assert_eq!(g1.shutdown, 0, "topo1 sink must NOT be shut down before pending sample fires");
+        }
+        assert_eq!(log2.0.lock().unwrap().started, 0, "topo2 must NOT start before topo1 drains");
+        let mut cur_t: *mut c_void = std::ptr::null_mut();
+        assert_eq!(s_get_full(sess, MFSESSION_GETFULLTOPOLOGY_CURRENT, 0, &mut cur_t), S_OK);
+        assert_eq!(cur_t, topo1);
+        com_call_release(cur_t);
+
+        // Advance clock to 500_000: topo1 delivers [0x51], completes its EOS marker, shuts down
+        // topo1's sink, promotes topo2 (which resets clock to 0), delivers [0x52], and ends!
+        (*cts).state.lock().unwrap().1 = 500_000;
+        wait_for_session_event(sess, ME_SESSION_ENDED);
+
+        {
+            let g1 = log1.0.lock().unwrap();
+            assert_eq!(g1.samples.len(), 1);
+            assert_eq!(g1.samples[0].4, vec![0x51]);
+            assert_eq!(g1.shutdown, 1);
+        }
+        {
+            let g2 = log2.0.lock().unwrap();
+            assert_eq!(g2.samples.len(), 1);
+            assert_eq!(g2.samples[0].4, vec![0x52]);
+        }
+
+        assert_eq!(s_shutdown(sess), S_OK);
+        com_call_release(clk);
+        com_call_release(cts as *mut c_void);
+        com_call_release(sess);
+        for p in [
+            topo1, src1, pd1, sd1, act1, cb1,
+            topo2, src2, pd2, sd2, act2, cb2,
+            mt,
+        ] {
+            com_call_release(p);
+        }
+    }
+}
+
+#[test]
+fn media_session_propagates_presentation_clock_start_failure_on_start_and_promote() {
+    unsafe {
+        #[repr(C)]
+        struct FailingClockTs {
+            vtbl_ts: *const usize,
+            vtbl_sink: *const usize,
+            refs: AtomicU32,
+            start_hr: AtomicU32,
+            clock_state: AtomicU32,
+        }
+        const FCT_SINK_OFF: usize = std::mem::offset_of!(FailingClockTs, vtbl_sink);
+        unsafe fn fct_qi_inner(obj: &FailingClockTs, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            write_null_out(ppv);
+            let g = read_guid(riid).unwrap();
+            let base = obj as *const FailingClockTs as usize;
+            if g == IID_IUnknown || g == IID_IMFClock || g == IID_IMFPresentationTimeSource {
+                obj.refs.fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, base as *mut c_void);
+                return S_OK;
+            }
+            if g == IID_IMFClockStateSink {
+                obj.refs.fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, (base + FCT_SINK_OFF) as *mut c_void);
+                return S_OK;
+            }
+            E_NOINTERFACE
+        }
+        unsafe fn fct_rel_inner(base: *mut FailingClockTs) -> u32 {
+            let prev = (*base).refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(base));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn fct_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            fct_qi_inner(&*(this as *const FailingClockTs), riid, ppv)
+        }
+        unsafe extern "win64" fn fct_add_ref(this: usize) -> u32 {
+            (&*(this as *const FailingClockTs)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn fct_release(this: usize) -> u32 {
+            fct_rel_inner(this as *mut FailingClockTs)
+        }
+        unsafe extern "win64" fn fct_get_chars(_this: usize, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(out, 0x1);
+            S_OK
+        }
+        unsafe extern "win64" fn fct_get_corr(_this: usize, _r: u32, pt: *mut i64, ps: *mut i64) -> HRESULT {
+            std::ptr::write_unaligned(pt, 0);
+            std::ptr::write_unaligned(ps, 0);
+            S_OK
+        }
+        unsafe extern "win64" fn fct_get_cont(_this: usize, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(out, 0);
+            S_OK
+        }
+        unsafe extern "win64" fn fct_get_state(this: usize, _r: u32, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(
+                out,
+                (&*(this as *const FailingClockTs)).clock_state.load(Ordering::Acquire),
+            );
+            S_OK
+        }
+        unsafe extern "win64" fn fct_get_props(_this: usize, out: *mut u8) -> HRESULT {
+            std::ptr::write_bytes(out, 0, 48);
+            std::ptr::write_unaligned(out.add(32) as *mut u64, 10_000_000);
+            S_OK
+        }
+        unsafe extern "win64" fn fct_get_under(_this: usize, out: *mut *mut c_void) -> HRESULT {
+            write_null_out(out);
+            MF_E_NO_CLOCK
+        }
+        unsafe extern "win64" fn fcts_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            fct_qi_inner(&*((this - FCT_SINK_OFF) as *const FailingClockTs), riid, ppv)
+        }
+        unsafe extern "win64" fn fcts_add_ref(this: usize) -> u32 {
+            (&*((this - FCT_SINK_OFF) as *const FailingClockTs)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn fcts_release(this: usize) -> u32 {
+            fct_rel_inner((this - FCT_SINK_OFF) as *mut FailingClockTs)
+        }
+        unsafe extern "win64" fn fcts_on_start(this: usize, _sys: i64, _off: i64) -> HRESULT {
+            let ts = &*((this - FCT_SINK_OFF) as *const FailingClockTs);
+            let hr = ts.start_hr.load(Ordering::Acquire) as HRESULT;
+            if hr < 0 {
+                return hr;
+            }
+            ts.clock_state.store(1, Ordering::Release);
+            S_OK
+        }
+        unsafe extern "win64" fn fcts_on_stop(this: usize, _sys: i64) -> HRESULT {
+            (&*((this - FCT_SINK_OFF) as *const FailingClockTs))
+                .clock_state
+                .store(2, Ordering::Release);
+            S_OK
+        }
+        unsafe extern "win64" fn fcts_on_pause(this: usize, _sys: i64) -> HRESULT {
+            (&*((this - FCT_SINK_OFF) as *const FailingClockTs))
+                .clock_state
+                .store(3, Ordering::Release);
+            S_OK
+        }
+        unsafe extern "win64" fn fcts_on_restart(this: usize, _sys: i64) -> HRESULT {
+            fcts_on_start(this, _sys, 0)
+        }
+        unsafe extern "win64" fn fcts_on_rate(_this: usize, _sys: i64, _r: f32) -> HRESULT {
+            S_OK
+        }
+        static FCT_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+        static FCTS_VTBL: OnceLock<[usize; 8]> = OnceLock::new();
+        let vtbl_ts = FCT_VTBL.get_or_init(|| {
+            register_vtable([
+                fct_qi as *const () as usize,
+                fct_add_ref as *const () as usize,
+                fct_release as *const () as usize,
+                fct_get_chars as *const () as usize,
+                fct_get_corr as *const () as usize,
+                fct_get_cont as *const () as usize,
+                fct_get_state as *const () as usize,
+                fct_get_props as *const () as usize,
+                fct_get_under as *const () as usize,
+            ])
+        });
+        let vtbl_sink = FCTS_VTBL.get_or_init(|| {
+            register_vtable([
+                fcts_qi as *const () as usize,
+                fcts_add_ref as *const () as usize,
+                fcts_release as *const () as usize,
+                fcts_on_start as *const () as usize,
+                fcts_on_stop as *const () as usize,
+                fcts_on_pause as *const () as usize,
+                fcts_on_restart as *const () as usize,
+                fcts_on_rate as *const () as usize,
+            ])
+        });
+
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+        let pv_empty = [0u8; 24];
+
+        // 1. Direct Start() when installed time source rejects OnClockStart:
+        //    returns the failing HRESULT, stops newly started sources, restores Stopped state,
+        //    and does NOT emit MESessionStarted.
+        {
+            let (cb, _log) = make_grabber_callback();
+            let (topo, src, pd, sd, act) = build_single_stream_topology(
+                mt,
+                cb,
+                vec![make_sample_with_bytes(&[0x77], 0, 0, 10)],
+            );
+
+            let mut sess: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+            let mut clk: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+            let ts = Box::into_raw(Box::new(FailingClockTs {
+                vtbl_ts: vtbl_ts.as_ptr(),
+                vtbl_sink: vtbl_sink.as_ptr(),
+                refs: AtomicU32::new(1),
+                start_hr: AtomicU32::new(E_FAIL as u32),
+                clock_state: AtomicU32::new(2),
+            }));
+            assert_eq!(com_call_slot(clk, 8, ts as u64, 0, 0), S_OK);
+
+            let s_get_ev: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT = vslot(sess, 3);
+            let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT = vslot(sess, 7);
+            let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT = vslot(sess, 9);
+            let s_pause: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 10);
+            let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+            assert_eq!(s_set_topo(sess, 0, topo), S_OK);
+            // Drain MESessionTopologySet + READY.
+            for _ in 0..2 {
+                let mut ev: *mut c_void = std::ptr::null_mut();
+                assert_eq!(s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev), S_OK);
+                com_call_release(ev);
+            }
+
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), E_FAIL);
+            assert_eq!((*(src as *const TestMediaSource)).starts.load(Ordering::Acquire), 1);
+            assert_eq!(
+                (*(src as *const TestMediaSource)).stops.load(Ordering::Acquire),
+                1,
+                "newly started source must be rolled back on clock Start failure"
+            );
+            assert_eq!(
+                s_pause(sess),
+                MF_E_INVALID_STATE_TRANSITION,
+                "session state must not remain Started after clock Start failure"
+            );
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev),
+                crate::misc::mfplat::MF_E_NO_EVENTS_AVAILABLE,
+                "must not emit MESessionStarted on clock Start failure"
+            );
+
+            assert_eq!(s_shutdown(sess), S_OK);
+            com_call_release(clk);
+            com_call_release(ts as *mut c_void);
+            com_call_release(sess);
+            for p in [topo, src, pd, sd, act, cb] {
+                com_call_release(p);
+            }
+        }
+
+        // 2. Queued topology promotion when clock Start fails for topo2:
+        //    stops topo2's source, transitions session out of Started, and emits MEError(E_FAIL)
+        //    instead of stalling or emitting MESessionEnded.
+        {
+            #[repr(C)]
+            struct ArmFailOnSampleCb {
+                vtbl: *const usize,
+                refs: AtomicU32,
+                ts_ptr: usize,
+            }
+            unsafe extern "win64" fn af_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+                write_null_out(ppv);
+                let g = read_guid(riid).unwrap();
+                if g == IID_IUnknown || g == IID_IMFClockStateSink || g == IID_IMFSampleGrabberSinkCallback {
+                    (&*(this as *const ArmFailOnSampleCb)).refs.fetch_add(1, Ordering::AcqRel);
+                    std::ptr::write_unaligned(ppv, this as *mut c_void);
+                    return S_OK;
+                }
+                E_NOINTERFACE
+            }
+            unsafe extern "win64" fn af_add_ref(this: usize) -> u32 {
+                (&*(this as *const ArmFailOnSampleCb)).refs.fetch_add(1, Ordering::AcqRel) + 1
+            }
+            unsafe extern "win64" fn af_release(this: usize) -> u32 {
+                let c = &*(this as *const ArmFailOnSampleCb);
+                let prev = c.refs.fetch_sub(1, Ordering::Release);
+                if prev == 1 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    drop(Box::from_raw(this as *mut ArmFailOnSampleCb));
+                    0
+                } else {
+                    prev.saturating_sub(1)
+                }
+            }
+            unsafe extern "win64" fn af_on_process(
+                this: usize,
+                _m: *const Guid,
+                _f: u32,
+                _t: i64,
+                _d: i64,
+                _b: *const u8,
+                _l: u32,
+            ) -> HRESULT {
+                let c = &*(this as *const ArmFailOnSampleCb);
+                (*(c.ts_ptr as *const FailingClockTs))
+                    .start_hr
+                    .store(E_FAIL as u32, Ordering::Release);
+                S_OK
+            }
+            unsafe extern "win64" fn af_on_shutdown(_this: usize) -> HRESULT {
+                S_OK
+            }
+            static AF_VTBL: OnceLock<[usize; 11]> = OnceLock::new();
+            let af_v = AF_VTBL.get_or_init(|| {
+                register_vtable([
+                    af_qi as *const () as usize,
+                    af_add_ref as *const () as usize,
+                    af_release as *const () as usize,
+                    rgcb_noop2 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop_rate as *const () as usize,
+                    rgcb_noop_clk as *const () as usize,
+                    af_on_process as *const () as usize,
+                    af_on_shutdown as *const () as usize,
+                ])
+            });
+
+            let ts = Box::into_raw(Box::new(FailingClockTs {
+                vtbl_ts: vtbl_ts.as_ptr(),
+                vtbl_sink: vtbl_sink.as_ptr(),
+                refs: AtomicU32::new(1),
+                start_hr: AtomicU32::new(S_OK as u32),
+                clock_state: AtomicU32::new(2),
+            }));
+            let cb1 = Box::into_raw(Box::new(ArmFailOnSampleCb {
+                vtbl: af_v.as_ptr(),
+                refs: AtomicU32::new(1),
+                ts_ptr: ts as usize,
+            })) as *mut c_void;
+            let (cb2, _log2) = make_grabber_callback();
+
+            let (topo1, src1, pd1, sd1, act1) = build_single_stream_topology(
+                mt,
+                cb1,
+                vec![make_sample_with_bytes(&[0x11], 0, 0, 10)],
+            );
+            let (topo2, src2, pd2, sd2, act2) = build_single_stream_topology(
+                mt,
+                cb2,
+                vec![make_sample_with_bytes(&[0x22], 0, 0, 10)],
+            );
+
+            let mut sess: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+            let mut clk: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(clk, 8, ts as u64, 0, 0), S_OK);
+
+            let s_get_ev: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT = vslot(sess, 3);
+            let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT = vslot(sess, 7);
+            let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT = vslot(sess, 9);
+            let s_pause: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 10);
+            let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+            assert_eq!(s_set_topo(sess, 0, topo1), S_OK);
+            assert_eq!(s_set_topo(sess, 0, topo2), S_OK);
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+
+            // Wait for MEError with E_FAIL when topo2 promotion hits clock Start failure.
+            let mut saw_err_hr: Option<HRESULT> = None;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while saw_err_hr.is_none() && std::time::Instant::now() < deadline {
+                let mut ev: *mut c_void = std::ptr::null_mut();
+                if s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev) == S_OK && !ev.is_null() {
+                    let mut met = 0u32;
+                    let mut ev_hr: HRESULT = S_OK;
+                    let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
+                    let _ = com_call_slot(ev, 35, (&mut ev_hr as *mut HRESULT) as u64, 0, 0);
+                    com_call_release(ev);
+                    assert_ne!(met, ME_SESSION_ENDED, "failed promote clock Start must not emit MESessionEnded");
+                    if met == ME_ERROR {
+                        saw_err_hr = Some(ev_hr);
+                    }
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
+            assert_eq!(saw_err_hr, Some(E_FAIL));
+            assert_eq!((*(src2 as *const TestMediaSource)).starts.load(Ordering::Acquire), 1);
+            assert_eq!(
+                (*(src2 as *const TestMediaSource)).stops.load(Ordering::Acquire),
+                1,
+                "promoted source must be stopped on clock Start failure"
+            );
+            assert_eq!(s_pause(sess), MF_E_INVALID_STATE_TRANSITION);
+
+            assert_eq!(s_shutdown(sess), S_OK);
+            com_call_release(clk);
+            com_call_release(ts as *mut c_void);
+            com_call_release(sess);
+            for p in [
+                topo1, src1, pd1, sd1, act1, cb1,
+                topo2, src2, pd2, sd2, act2, cb2,
+            ] {
+                com_call_release(p);
+            }
+        }
+
+        com_call_release(mt);
     }
 }

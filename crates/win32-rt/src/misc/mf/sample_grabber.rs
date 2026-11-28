@@ -130,6 +130,8 @@ struct GrabberState {
     event_queue: usize,
     /// FIFO queue of future/paused samples and serialized markers awaiting scheduled delivery.
     pending: VecDeque<ScheduledItem>,
+    /// True while the scheduler thread has popped a sample and is still delivering its callback.
+    delivering_scheduled: bool,
     /// Whether the background clock-scheduler thread is currently alive.
     scheduler_running: bool,
     /// `ThreadId` of the active scheduler thread (to avoid self-deadlock on re-entrant shutdown).
@@ -338,6 +340,16 @@ unsafe fn deliver_scheduled_sample(
     cb2: usize,
     eq: usize,
 ) {
+    struct DeliveringGuard<'a>(&'a GrabberShared);
+    impl Drop for DeliveringGuard<'_> {
+        fn drop(&mut self) {
+            let mut st = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.delivering_scheduled = false;
+            self.0.cv.notify_all();
+        }
+    }
+    let delivering_guard = DeliveringGuard(shared);
+
     let ScheduledItem::Sample {
         sample,
         major,
@@ -347,6 +359,7 @@ unsafe fn deliver_scheduled_sample(
         ..
     } = &item
     else {
+        drop(delivering_guard);
         if cb2 != 0 {
             com_call_release(cb2 as *mut c_void);
         }
@@ -407,6 +420,7 @@ unsafe fn deliver_scheduled_sample(
         com_call_release(cb as *mut c_void);
     }
     drop(item);
+    drop(delivering_guard);
 
     if hr < 0 {
         if eq != 0 {
@@ -485,6 +499,7 @@ fn ensure_scheduler_started(
                             let clock = st.clock;
                             if st.ignore_clock || clock == 0 {
                                 let item = st.pending.pop_front().unwrap();
+                                st.delivering_scheduled = true;
                                 let (cb, cb2, eq) = retain_delivery_ptrs(&st);
                                 PeekAction::DeliverSample { item, cb, cb2, eq }
                             } else {
@@ -568,6 +583,7 @@ fn ensure_scheduler_started(
                                         st.clock_state = MFCLOCK_STATE_RUNNING;
                                     }
                                     let item = st.pending.pop_front().unwrap();
+                                    st.delivering_scheduled = true;
                                     let (cb, cb2, eq) = retain_delivery_ptrs(&st);
                                     Some((item, cb, cb2, eq))
                                 } else {
@@ -983,7 +999,7 @@ unsafe extern "win64" fn stream_process_sample(this: usize, p_sample: *mut c_voi
             release_locals(cb, cb2, clock);
             return MF_E_SHUTDOWN;
         }
-        if !st.pending.is_empty() {
+        if !st.pending.is_empty() || st.delivering_scheduled {
             deliver_now = false;
         }
     }
@@ -1071,7 +1087,7 @@ unsafe extern "win64" fn stream_place_marker(
             }
             return MF_E_SHUTDOWN;
         }
-        if st.pending.is_empty() {
+        if st.pending.is_empty() && !st.delivering_scheduled {
             com_call_add_ref(st.event_queue as *mut c_void);
             Some(st.event_queue)
         } else {
@@ -1079,6 +1095,12 @@ unsafe extern "win64" fn stream_place_marker(
                 pv_context: copied_pv,
                 has_context,
             });
+            if let Err(err) = ensure_scheduler_started(&s.shared, &mut st) {
+                let popped = st.pending.pop_back();
+                drop(st);
+                drop(popped);
+                return err;
+            }
             s.shared.cv.notify_all();
             None
         }
@@ -1885,6 +1907,7 @@ unsafe fn create_sample_grabber_sink(
             handler: handler as usize,
             event_queue: eq as usize,
             pending: VecDeque::new(),
+            delivering_scheduled: false,
             scheduler_running: false,
             scheduler_tid: None,
             deferred_shutdown_cb: 0,
