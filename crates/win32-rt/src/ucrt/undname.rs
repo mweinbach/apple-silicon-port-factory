@@ -39,6 +39,45 @@ enum SpecialKind {
     Conversion,
 }
 
+#[derive(Clone)]
+struct TypeRepr {
+    prefix: String,
+    suffix: String,
+    cv: u8,
+}
+
+impl TypeRepr {
+    fn plain(prefix: String, cv: u8) -> Self {
+        Self {
+            prefix,
+            suffix: String::new(),
+            cv,
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        self.prefix.len().saturating_add(self.suffix.len())
+    }
+
+    fn into_string(mut self) -> String {
+        if !self.suffix.is_empty() {
+            self.prefix.push_str(&self.suffix);
+        }
+        self.prefix
+    }
+
+    fn render(&self) -> String {
+        if self.suffix.is_empty() {
+            self.prefix.clone()
+        } else {
+            let mut s = String::with_capacity(self.byte_len());
+            s.push_str(&self.prefix);
+            s.push_str(&self.suffix);
+            s
+        }
+    }
+}
+
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
@@ -46,7 +85,7 @@ struct Parser<'a> {
     depth: usize,
     budget: usize,
     names: Vec<String>,
-    types: Vec<(String, u8)>,
+    types: Vec<TypeRepr>,
 }
 
 impl<'a> Parser<'a> {
@@ -113,10 +152,10 @@ impl<'a> Parser<'a> {
         Some(())
     }
 
-    fn push_type_ref(&mut self, ty: &str, cv: u8) -> Option<()> {
+    fn push_type_ref(&mut self, ty: &TypeRepr) -> Option<()> {
         if self.types.len() < 10 {
-            self.charge(ty.len())?;
-            self.types.push((ty.to_string(), cv));
+            self.charge(ty.byte_len())?;
+            self.types.push(ty.clone());
         }
         Some(())
     }
@@ -156,29 +195,34 @@ impl<'a> Parser<'a> {
         Some(s)
     }
 
-    fn parse_signed_number(&mut self) -> Option<i64> {
+    fn parse_signed_number(&mut self) -> Option<(bool, u64)> {
         let neg = self.eat(b'?');
         let b = self.bump()?;
-        let mag = if b.is_ascii_digit() {
-            ((b - b'0') as i64) + 1
+        let mag: u64 = if b.is_ascii_digit() {
+            ((b - b'0') as u64) + 1
         } else if b == b'@' {
             0
         } else if (b'A'..=b'P').contains(&b) {
-            let mut v: i64 = (b - b'A') as i64;
+            let mut v: u64 = (b - b'A') as u64;
+            let mut terminated = false;
             while let Some(c) = self.bump() {
                 if c == b'@' {
+                    terminated = true;
                     break;
                 }
                 if !(b'A'..=b'P').contains(&c) {
                     return None;
                 }
-                v = v.checked_shl(4)?.checked_add((c - b'A') as i64)?;
+                v = v.checked_mul(16)?.checked_add((c - b'A') as u64)?;
+            }
+            if !terminated {
+                return None;
             }
             v
         } else {
             return None;
         };
-        Some(if neg { -mag } else { mag })
+        Some((neg, mag))
     }
 
     fn parse_template_name(&mut self) -> Option<String> {
@@ -189,17 +233,23 @@ impl<'a> Parser<'a> {
         let res = (|| {
             let base = self.parse_simple_ident()?;
             let mut args = Vec::new();
+            let mut closed = false;
             while let Some(b) = self.peek() {
                 if b == b'@' {
                     self.pos += 1;
+                    closed = true;
                     break;
                 }
                 if b == b'$' {
                     self.pos += 1;
                     match self.bump()? {
                         b'0' => {
-                            let n = self.parse_signed_number()?;
-                            let s = n.to_string();
+                            let (neg, mag) = self.parse_signed_number()?;
+                            let s = if neg && mag != 0 {
+                                format!("-{mag}")
+                            } else {
+                                mag.to_string()
+                            };
                             self.charge(s.len())?;
                             args.push(s);
                         }
@@ -217,6 +267,9 @@ impl<'a> Parser<'a> {
                 if args.len() > 64 {
                     return None;
                 }
+            }
+            if !closed {
+                return None;
             }
             let mut total = base.len().checked_add(3)?;
             for a in &args {
@@ -350,13 +403,14 @@ impl<'a> Parser<'a> {
                 scopes.push(self.parse_template_name()?);
             } else if b == b'?' && self.peek_at(1) == Some(b'A') {
                 // Anonymous namespace: `?A0x...@`
-                let start = self.pos;
+                let mut closed = false;
                 while let Some(c) = self.bump() {
                     if c == b'@' {
+                        closed = true;
                         break;
                     }
                 }
-                if self.pos == start {
+                if !closed {
                     return None;
                 }
                 self.charge(21)?;
@@ -380,8 +434,8 @@ impl<'a> Parser<'a> {
         let mut scopes = self.parse_scope_chain()?;
         scopes.reverse();
         let leaf = if kind == SpecialKind::CtorOrDtor {
-            let class_name = scopes.last().cloned().unwrap_or_default();
-            let base = class_name.split('<').next().unwrap_or(&class_name);
+            let class_name = scopes.last()?.as_str();
+            let base = class_name.split('<').next().unwrap_or(class_name);
             if unqual == "{ctor}" {
                 base.to_string()
             } else {
@@ -430,36 +484,38 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self, record_backref: bool) -> Option<String> {
-        self.parse_type_with_cv(record_backref, 0).map(|(s, _)| s)
+        self.parse_type_with_cv(record_backref, 0)
+            .map(TypeRepr::into_string)
     }
 
-    fn parse_type_with_cv(&mut self, record_backref: bool, outer_cv: u8) -> Option<(String, u8)> {
+    fn parse_type_with_cv(&mut self, record_backref: bool, outer_cv: u8) -> Option<TypeRepr> {
         self.enter()?;
         let res = self.parse_type_inner(record_backref, outer_cv);
         self.leave();
         res
     }
 
-    fn parse_type_inner(&mut self, record_backref: bool, outer_cv: u8) -> Option<(String, u8)> {
+    fn parse_type_inner(&mut self, record_backref: bool, outer_cv: u8) -> Option<TypeRepr> {
         if let Some(b @ b'0'..=b'9') = self.peek() {
             self.pos += 1;
             let idx = (b - b'0') as usize;
             let (base_len, base_cv) = {
-                let (s, cv) = self.types.get(idx)?;
-                (s.len(), *cv)
+                let r = self.types.get(idx)?;
+                (r.byte_len(), r.cv)
             };
             let extra = format_cv(outer_cv & !base_cv);
             self.charge(base_len.checked_add(extra.len())?.checked_add(1)?)?;
-            let mut s = self.types.get(idx)?.0.clone();
+            let mut r = self.types.get(idx)?.clone();
             if !extra.is_empty() {
-                s.push(' ');
-                s.push_str(extra);
+                r.prefix.push(' ');
+                r.prefix.push_str(extra);
             }
-            return Some((s, base_cv | outer_cv));
+            r.cv = base_cv | outer_cv;
+            return Some(r);
         }
         let start_pos = self.pos;
         let b = self.bump()?;
-        let (ty, top_cv) = match b {
+        let ty = match b {
             b'C' | b'D' | b'E' | b'F' | b'G' | b'H' | b'I' | b'J' | b'K' | b'M' | b'N' | b'O'
             | b'X' => {
                 let base = match b {
@@ -480,13 +536,13 @@ impl<'a> Parser<'a> {
                 };
                 let cv = format_cv(outer_cv);
                 if cv.is_empty() {
-                    (base.to_string(), 0)
+                    TypeRepr::plain(base.to_string(), 0)
                 } else {
                     self.charge(base.len().checked_add(cv.len())?.checked_add(1)?)?;
-                    (format!("{base} {cv}"), outer_cv)
+                    TypeRepr::plain(format!("{base} {cv}"), outer_cv)
                 }
             }
-            b'Z' => ("...".to_string(), 0),
+            b'Z' => TypeRepr::plain("...".to_string(), 0),
             b'_' => {
                 let base = match self.bump()? {
                     b'D' => "__int8",
@@ -505,10 +561,10 @@ impl<'a> Parser<'a> {
                 };
                 let cv = format_cv(outer_cv);
                 if cv.is_empty() {
-                    (base.to_string(), 0)
+                    TypeRepr::plain(base.to_string(), 0)
                 } else {
                     self.charge(base.len().checked_add(cv.len())?.checked_add(1)?)?;
-                    (format!("{base} {cv}"), outer_cv)
+                    TypeRepr::plain(format!("{base} {cv}"), outer_cv)
                 }
             }
             b'V' | b'U' | b'T' | b'W' => {
@@ -531,10 +587,10 @@ impl<'a> Parser<'a> {
                 };
                 let cv = format_cv(outer_cv);
                 if cv.is_empty() {
-                    (base, 0)
+                    TypeRepr::plain(base, 0)
                 } else {
                     self.charge(base.len().checked_add(cv.len())?.checked_add(1)?)?;
-                    (format!("{base} {cv}"), outer_cv)
+                    TypeRepr::plain(format!("{base} {cv}"), outer_cv)
                 }
             }
             b'P' | b'Q' | b'R' | b'S' | b'A' | b'B' => {
@@ -560,7 +616,7 @@ impl<'a> Parser<'a> {
                 if !is_ref && self.peek() == Some(b'6') {
                     self.pos += 1;
                     let cc = self.parse_calling_conv()?;
-                    let ret = self.parse_type(false)?;
+                    let ret = self.parse_type_with_cv(false, 0)?;
                     let params = self.parse_param_list()?;
                     let cc_str = if (self.flags & UNDNAME_NO_ALLOCATION_LANGUAGE) != 0 {
                         String::new()
@@ -569,45 +625,67 @@ impl<'a> Parser<'a> {
                         if k.is_empty() { String::new() } else { format!("{k} ") }
                     };
                     self.charge(
-                        ret.len()
+                        ret.byte_len()
                             .checked_add(cc_str.len())?
                             .checked_add(params.len())?
                             .checked_add(ptr_cv.len())?
-                            .checked_add(10)?,
+                            .checked_add(12)?,
                     )?;
-                    let formatted = if ptr_cv.is_empty() {
-                        format!("{ret} ({cc_str}*)({params})")
+                    let mut prefix = ret.prefix;
+                    if ret.suffix.is_empty() {
+                        prefix.push(' ');
+                    }
+                    prefix.push('(');
+                    prefix.push_str(&cc_str);
+                    prefix.push('*');
+                    if !ptr_cv.is_empty() {
+                        prefix.push(' ');
+                        prefix.push_str(ptr_cv);
+                    }
+                    let suffix = if ret.suffix.is_empty() {
+                        format!(")({params})")
                     } else {
-                        format!("{ret} ({cc_str}* {ptr_cv})({params})")
+                        format!(")({params}){}", ret.suffix)
                     };
-                    (formatted, combined_cv)
+                    TypeRepr {
+                        prefix,
+                        suffix,
+                        cv: combined_cv,
+                    }
                 } else {
                     let pointee_cv = self.parse_cv_bits()?;
-                    let (mut s, _) = self.parse_type_with_cv(false, pointee_cv)?;
-                    self.charge(s.len().checked_add(32)?)?;
-                    s.push_str(if is_ref { " &" } else { " *" });
+                    let mut target = self.parse_type_with_cv(false, pointee_cv)?;
+                    self.charge(target.byte_len().checked_add(32)?)?;
+                    if is_ref {
+                        target.prefix.push_str(" &");
+                    } else if !target.suffix.is_empty() && target.prefix.ends_with('*') {
+                        target.prefix.push('*');
+                    } else {
+                        target.prefix.push_str(" *");
+                    }
                     if ptr64 {
                         let k = self.kw("__ptr64");
                         if !k.is_empty() {
-                            s.push(' ');
-                            s.push_str(&k);
+                            target.prefix.push(' ');
+                            target.prefix.push_str(&k);
                         }
                     }
                     if !ptr_cv.is_empty() {
-                        s.push(' ');
-                        s.push_str(ptr_cv);
+                        target.prefix.push(' ');
+                        target.prefix.push_str(ptr_cv);
                     }
-                    (s, combined_cv)
+                    target.cv = combined_cv;
+                    target
                 }
             }
             b'?' => {
                 // Qualified primitive or template parameter (`?A...`, `?B...`, `$$...`)
                 let cv = self.parse_cv_bits()?;
-                let (inner, inner_cv) = self.parse_type_with_cv(false, cv | outer_cv)?;
-                if record_backref && !inner.is_empty() && (self.pos - start_pos) > 1 {
-                    self.push_type_ref(&inner, inner_cv)?;
+                let inner = self.parse_type_with_cv(false, cv | outer_cv)?;
+                if record_backref && inner.byte_len() > 0 && (self.pos - start_pos) > 1 {
+                    self.push_type_ref(&inner)?;
                 }
-                return Some((inner, inner_cv));
+                return Some(inner);
             }
             b'$' => {
                 if self.eat(b'$') {
@@ -618,20 +696,22 @@ impl<'a> Parser<'a> {
                                 self.pos += 1;
                             }
                             let cv = self.parse_cv_bits()?;
-                            let (inner, _) = self.parse_type_with_cv(false, cv)?;
-                            self.charge(inner.len().checked_add(4)?)?;
-                            (format!("{inner} &&"), 0)
+                            let mut inner = self.parse_type_with_cv(false, cv)?;
+                            self.charge(inner.byte_len().checked_add(4)?)?;
+                            inner.prefix.push_str(" &&");
+                            inner.cv = 0;
+                            inner
                         }
                         b'T' => {
                             let cv = format_cv(outer_cv);
                             if cv.is_empty() {
-                                ("std::nullptr_t".to_string(), 0)
+                                TypeRepr::plain("std::nullptr_t".to_string(), 0)
                             } else {
                                 self.charge(15usize.checked_add(cv.len())?)?;
-                                (format!("std::nullptr_t {cv}"), outer_cv)
+                                TypeRepr::plain(format!("std::nullptr_t {cv}"), outer_cv)
                             }
                         }
-                        b'V' => (String::new(), 0),
+                        b'V' => TypeRepr::plain(String::new(), 0),
                         _ => return None,
                     }
                 } else {
@@ -642,10 +722,10 @@ impl<'a> Parser<'a> {
         };
         // MSVC records every non-empty parameter type whose mangled encoding is > 1 byte
         // (including 2-byte extended primitives such as `_J`, `_N`, `_W` and `$$T`).
-        if record_backref && !ty.is_empty() && (self.pos - start_pos) > 1 {
-            self.push_type_ref(&ty, top_cv)?;
+        if record_backref && ty.byte_len() > 0 && (self.pos - start_pos) > 1 {
+            self.push_type_ref(&ty)?;
         }
-        Some((ty, top_cv))
+        Some(ty)
     }
 
     fn parse_param_list(&mut self) -> Option<String> {
@@ -655,22 +735,28 @@ impl<'a> Parser<'a> {
             return Some("void".to_string());
         }
         let mut params = Vec::new();
+        let mut closed = false;
         while let Some(b) = self.peek() {
             if b == b'@' {
                 self.pos += 1;
                 let _ = self.eat(b'Z');
+                closed = true;
                 break;
             }
             if b == b'Z' {
                 self.pos += 1;
                 params.push("...".to_string());
                 let _ = self.eat(b'Z');
+                closed = true;
                 break;
             }
             params.push(self.parse_type(true)?);
             if params.len() > 64 {
                 return None;
             }
+        }
+        if !closed {
+            return None;
         }
         if params.is_empty() {
             Some("void".to_string())
@@ -704,7 +790,7 @@ impl<'a> Parser<'a> {
                     b'2' => "public: static ",
                     _ => "",
                 };
-                let (ty, ty_cv) = self.parse_type_with_cv(false, 0)?;
+                let ty = self.parse_type_with_cv(false, 0)?;
                 // Skip optional x64/MS extended storage qualifiers (`E` __ptr64, `F` __unaligned, `I` __restrict)
                 // before the trailing storage CV qualifier (`A`/`B`/`C`/`D`).
                 while matches!(self.peek(), Some(b'E' | b'F' | b'I')) {
@@ -715,11 +801,11 @@ impl<'a> Parser<'a> {
                 } else {
                     0
                 };
-                let cv = format_cv(storage_cv & !ty_cv);
+                let cv = format_cv(storage_cv & !ty.cv);
                 self.charge(
                     access
                         .len()
-                        .checked_add(ty.len())?
+                        .checked_add(ty.byte_len())?
                         .checked_add(cv.len())?
                         .checked_add(qname.len())?
                         .checked_add(2)?,
@@ -728,13 +814,14 @@ impl<'a> Parser<'a> {
                 if (self.flags & UNDNAME_NO_ACCESS_SPECIFIERS) == 0 {
                     out.push_str(access);
                 }
-                out.push_str(&ty);
+                out.push_str(&ty.prefix);
                 if !cv.is_empty() {
                     out.push(' ');
                     out.push_str(cv);
                 }
                 out.push(' ');
                 out.push_str(&qname);
+                out.push_str(&ty.suffix);
                 return Some(out);
             }
             b'6' | b'7' => {
@@ -742,6 +829,7 @@ impl<'a> Parser<'a> {
                 if cv.is_empty() {
                     return Some(qname);
                 }
+                self.charge(cv.len().checked_add(qname.len())?.checked_add(1)?)?;
                 return Some(format!("{cv} {qname}"));
             }
             _ => {}
@@ -772,12 +860,12 @@ impl<'a> Parser<'a> {
             let _ = self.eat(b'@');
             None
         } else {
-            Some(self.parse_type(false)?)
+            Some(self.parse_type_with_cv(false, 0)?)
         };
         if kind == SpecialKind::Conversion {
-            let target = ret.as_deref()?;
+            let target = ret.as_ref()?.render();
             self.charge(qname.len().checked_add(target.len())?)?;
-            qname = qname.replace("{conv}", target);
+            qname = qname.replace("{conv}", &target);
             if (self.flags & UNDNAME_NAME_ONLY) != 0 {
                 return Some(qname);
             }
@@ -788,7 +876,7 @@ impl<'a> Parser<'a> {
             qname
                 .len()
                 .checked_add(params.len())?
-                .checked_add(ret.as_ref().map_or(0, String::len))?
+                .checked_add(ret.as_ref().map_or(0, TypeRepr::byte_len))?
                 .checked_add(64)?,
         )?;
         let mut out = String::new();
@@ -803,12 +891,17 @@ impl<'a> Parser<'a> {
                 out.push_str("virtual ");
             }
         }
-        if (self.flags & UNDNAME_NO_FUNCTION_RETURNS) == 0 {
+        let ret_suffix = if (self.flags & UNDNAME_NO_FUNCTION_RETURNS) == 0 {
             if let Some(r) = ret {
-                out.push_str(&r);
+                out.push_str(&r.prefix);
                 out.push(' ');
+                r.suffix
+            } else {
+                String::new()
             }
-        }
+        } else {
+            String::new()
+        };
         if (self.flags & UNDNAME_NO_ALLOCATION_LANGUAGE) == 0 {
             let k = self.kw(cc);
             if !k.is_empty() {
@@ -824,6 +917,7 @@ impl<'a> Parser<'a> {
             out.push(' ');
             out.push_str(this_cv);
         }
+        out.push_str(&ret_suffix);
         Some(out)
     }
 }
@@ -1052,6 +1146,62 @@ mod tests {
         assert_eq!(
             demangle_msvc(".?BQEAH", UNDNAME_NO_MS_KEYWORDS),
             "int * const"
+        );
+
+        // Signed/unsigned extreme template non-type integer arguments (`i64::MIN`, >64-bit reject).
+        assert_eq!(
+            demangle_msvc("?n@@YAXU?$T@$0?IAAAAAAAAAAAAAAA@@@@Z", 0),
+            "void __cdecl n(struct T<-9223372036854775808>)"
+        );
+        assert_eq!(
+            demangle_msvc("?n@@YAXU?$T@$0?0@@@Z", 0),
+            "void __cdecl n(struct T<-1>)"
+        );
+        assert_eq!(
+            demangle_msvc("?n@@YAXU?$T@$0?IAAAAAAAAAAAAAAAA@@@@Z", 0),
+            "?n@@YAXU?$T@$0?IAAAAAAAAAAAAAAAA@@@@Z"
+        );
+
+        // Nested function-pointer declarators keep enclosing `*`/`&`/`&&` inside parentheses.
+        assert_eq!(
+            demangle_msvc("?q1@@YAXPEAP6AHH@Z@Z", UNDNAME_NO_MS_KEYWORDS),
+            "void q1(int (**)(int))"
+        );
+        assert_eq!(
+            demangle_msvc("?q1@@YAXPEAP6AHH@Z@Z", 0),
+            "void __cdecl q1(int (__cdecl ** __ptr64)(int))"
+        );
+        assert_eq!(
+            demangle_msvc("?q2@@YAXPEBQ6AHH@Z@Z", UNDNAME_NO_MS_KEYWORDS),
+            "void q2(int (* const *)(int))"
+        );
+        assert_eq!(
+            demangle_msvc("?q3@@YAXAEAP6AHH@Z@Z", UNDNAME_NO_MS_KEYWORDS),
+            "void q3(int (* &)(int))"
+        );
+        assert_eq!(
+            demangle_msvc("?q4@@YAXAEBQ6AHH@Z@Z", UNDNAME_NO_MS_KEYWORDS),
+            "void q4(int (* const &)(int))"
+        );
+        assert_eq!(
+            demangle_msvc("?q5@@YAX$$QEAP6AHH@Z@Z", UNDNAME_NO_MS_KEYWORDS),
+            "void q5(int (* &&)(int))"
+        );
+        assert_eq!(
+            demangle_msvc("?q6@@YAXPEAPEAP6AHH@Z@Z", UNDNAME_NO_MS_KEYWORDS),
+            "void q6(int (***)(int))"
+        );
+        assert_eq!(
+            demangle_msvc("?q7@@YAXP6AP6AHH@ZN@Z@Z", UNDNAME_NO_MS_KEYWORDS),
+            "void q7(int (*(*)(double))(int))"
+        );
+        assert_eq!(
+            demangle_msvc("?fp@A@@2Q6AHH@ZEA", UNDNAME_NO_MS_KEYWORDS),
+            "public: static int (* const A::fp)(int)"
+        );
+        assert_eq!(
+            demangle_msvc("?make_fn@@YAP6AHH@ZN@Z", UNDNAME_NO_MS_KEYWORDS),
+            "int (* make_fn(double))(int)"
         );
 
         // Multi-byte extended primitives (`_J`, `_N`, `$$T`) participate in parameter type back-references.
