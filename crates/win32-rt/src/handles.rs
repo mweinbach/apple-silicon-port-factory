@@ -1494,13 +1494,14 @@ fn try_claim_spinner(spinners: &AtomicU32) -> bool {
 }
 
 /// Stack-allocated doubly-linked intrusive node for a single-object direct wait.
-/// All fields except `waiter` are strictly owned by the enclosing `LocalWaitQueue`'s
-/// `WordLock` while `in_queue == true` (and until the waiter observes `in_queue == false`
-/// under that lock).
+/// All non-atomic fields except `waiter` are strictly owned by the enclosing
+/// `LocalWaitQueue`'s `WordLock` while `in_queue == true`. Wakers update `sleepers`,
+/// `in_flight`, `popped_by_wake`/`pulsed`, clone `Arc<Waiter>`, and release ownership
+/// with `in_queue.store(false, Release)`, allowing lock-free wakeup returns.
 struct LocalNode {
     prev: *mut LocalNode,
     next: *mut LocalNode,
-    in_queue: bool,
+    in_queue: AtomicBool,
     popped_by_wake: bool,
     pulsed: bool,
     waiter: *const Waiter,
@@ -1512,7 +1513,7 @@ impl LocalNode {
         LocalNode {
             prev: std::ptr::null_mut(),
             next: std::ptr::null_mut(),
-            in_queue: false,
+            in_queue: AtomicBool::new(false),
             popped_by_wake: false,
             pulsed: false,
             waiter,
@@ -1547,9 +1548,9 @@ impl LocalWaitQueue {
         let tail = &mut *self.tail.get();
         (*node).prev = *tail;
         (*node).next = std::ptr::null_mut();
-        (*node).in_queue = true;
         (*node).popped_by_wake = false;
         (*node).pulsed = false;
+        (*node).in_queue.store(true, Ordering::Relaxed);
         if !(*tail).is_null() {
             (**tail).next = node;
         } else {
@@ -1559,7 +1560,7 @@ impl LocalWaitQueue {
     }
 
     #[inline]
-    unsafe fn unlink_locked(&self, node: *mut LocalNode) {
+    unsafe fn unlink_links_locked(&self, node: *mut LocalNode) {
         let head = &mut *self.head.get();
         let tail = &mut *self.tail.get();
         let prev = (*node).prev;
@@ -1576,46 +1577,73 @@ impl LocalWaitQueue {
         }
         (*node).prev = std::ptr::null_mut();
         (*node).next = std::ptr::null_mut();
-        (*node).in_queue = false;
     }
 
-    /// Pop the most recently queued waiter (LIFO for warm caches) and clone its
-    /// `Arc<Waiter>` while still holding `self.lock` so `unpark()` can run safely
-    /// outside the lock.
     #[inline]
-    unsafe fn pop_tail_locked(&self, mark_pulsed: bool) -> Option<Arc<Waiter>> {
+    unsafe fn unlink_self_locked(&self, node: *mut LocalNode) {
+        self.unlink_links_locked(node);
+        (*node).in_queue.store(false, Ordering::Relaxed);
+    }
+
+    /// Pop the most recently queued waiter (LIFO for warm caches), update `sleepers`
+    /// and optional `in_flight` strictly BEFORE publishing `in_queue = false (Release)`,
+    /// and return its cloned `Arc<Waiter>` for unparking outside `self.lock`.
+    #[inline]
+    unsafe fn pop_tail_locked(
+        &self,
+        mark_pulsed: bool,
+        sleepers: &AtomicU32,
+        in_flight: Option<&AtomicU32>,
+    ) -> Option<Arc<Waiter>> {
         let tail = *self.tail.get();
         if tail.is_null() {
             return None;
         }
-        self.unlink_locked(tail);
+        self.unlink_links_locked(tail);
+        sleepers.fetch_sub(1, Ordering::Relaxed);
+        if let Some(if_cnt) = in_flight {
+            if_cnt.fetch_add(1, Ordering::AcqRel);
+        }
         if mark_pulsed {
             (*tail).pulsed = true;
         } else {
             (*tail).popped_by_wake = true;
         }
         Arc::increment_strong_count((*tail).waiter);
-        Some(Arc::from_raw((*tail).waiter))
+        let waiter = Arc::from_raw((*tail).waiter);
+        (*tail).in_queue.store(false, Ordering::Release);
+        Some(waiter)
     }
 
-    /// Drain every queued waiter LIFO into `batch`, returning how many were drained.
+    /// Drain every queued waiter LIFO into `batch`, decrementing `sleepers` strictly
+    /// BEFORE releasing `in_queue` ownership on any waiter.
     #[inline]
-    unsafe fn drain_all_locked(&self, mark_pulsed: bool, batch: &mut WakeBatch) -> u32 {
+    unsafe fn drain_all_locked(&self, mark_pulsed: bool, sleepers: &AtomicU32, batch: &mut WakeBatch) -> u32 {
         let mut cur = *self.tail.get();
+        if cur.is_null() {
+            return 0;
+        }
         *self.head.get() = std::ptr::null_mut();
         *self.tail.get() = std::ptr::null_mut();
+        // First pass: count nodes while `in_queue` stays `true` so `sleepers` is
+        // updated before any waiter can observe `in_queue == false`.
         let mut count = 0u32;
+        let mut scan = cur;
+        while !scan.is_null() {
+            count += 1;
+            scan = (*scan).prev;
+        }
+        sleepers.fetch_sub(count, Ordering::Relaxed);
         while !cur.is_null() {
             let prev = (*cur).prev;
             (*cur).prev = std::ptr::null_mut();
             (*cur).next = std::ptr::null_mut();
-            (*cur).in_queue = false;
             if mark_pulsed {
                 (*cur).pulsed = true;
             }
             Arc::increment_strong_count((*cur).waiter);
             batch.push(Arc::from_raw((*cur).waiter));
-            count += 1;
+            (*cur).in_queue.store(false, Ordering::Release);
             cur = prev;
         }
         count
@@ -1702,15 +1730,13 @@ impl Event {
 
     #[inline]
     fn wake_one_auto_if_idle(&self) {
-        if self.sleepers.load(Ordering::Acquire) == 0 || self.in_flight.load(Ordering::Acquire) > 0 {
+        if self.sleepers.load(Ordering::SeqCst) == 0 || self.in_flight.load(Ordering::Acquire) > 0 {
             return;
         }
+        let _term_defer = crate::thread::TerminateDeferGuard::enter();
         self.queue.lock.lock();
         let w = if self.in_flight.load(Ordering::Acquire) == 0 {
-            unsafe { self.queue.pop_tail_locked(false) }.inspect(|_| {
-                self.sleepers.fetch_sub(1, Ordering::Relaxed);
-                self.in_flight.fetch_add(1, Ordering::AcqRel);
-            })
+            unsafe { self.queue.pop_tail_locked(false, &self.sleepers, Some(&self.in_flight)) }
         } else {
             None
         };
@@ -1732,13 +1758,28 @@ impl Event {
         let deadline = park::deadline_from_duration(timeout);
 
         // Capped adaptive bounded spin (at most `MAX_CONCURRENT_SPINNERS` per event).
-        if park::spin_enabled() && try_claim_spinner(&self.spinners) {
-            let hit = park::spin_until_ticks(deadline, u64::MAX, || {
-                self.try_take() || self.try_claim_pulse(my_gen)
-            });
-            self.spinners.fetch_sub(1, Ordering::Release);
-            if hit {
-                return WaitResult::Object(0);
+        if park::spin_enabled() {
+            let _spin_defer = crate::thread::TerminateDeferGuard::enter();
+            if try_claim_spinner(&self.spinners) {
+                let mut terminated = false;
+                let hit = park::spin_until_ticks(deadline, u64::MAX, || {
+                    if self.try_take() || self.try_claim_pulse(my_gen) {
+                        return true;
+                    }
+                    if crate::thread::is_current_terminate_requested() {
+                        terminated = true;
+                        return true;
+                    }
+                    false
+                });
+                self.spinners.fetch_sub(1, Ordering::Release);
+                drop(_spin_defer);
+                if terminated {
+                    return WaitResult::Timeout;
+                }
+                if hit {
+                    return WaitResult::Object(0);
+                }
             }
         }
 
@@ -1785,24 +1826,48 @@ impl Event {
 
             waiter.park.arm();
             self.queue.lock.lock();
+            let dropped_in_flight = holds_in_flight;
             if holds_in_flight {
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
                 holds_in_flight = false;
             }
-            unsafe { self.queue.push_tail_locked(node_ptr) };
+            // Publish sleeper presence with StoreLoad barrier BEFORE checking
+            // signaled/pulse state inside `queue.lock`, avoiding push+relock+unlink.
             self.sleepers.fetch_add(1, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let got_pulse = self.try_claim_pulse(my_gen);
+            if got_pulse || self.signaled.load(Ordering::SeqCst) {
+                self.sleepers.fetch_sub(1, Ordering::Relaxed);
+                self.queue.lock.unlock();
+                if got_pulse {
+                    if dropped_in_flight && self.signaled.load(Ordering::Acquire) {
+                        self.wake_one_auto_if_idle();
+                    }
+                    return WaitResult::Object(0);
+                }
+                continue;
+            }
+            unsafe { self.queue.push_tail_locked(node_ptr) };
             self.queue.lock.unlock();
 
-            // StoreLoad barrier pairing with `set_returning_prev()` and `pulse()`.
-            std::sync::atomic::fence(Ordering::SeqCst);
+            let interrupted = waiter.park.park_sleep_only_ticks(deadline);
 
-            let got_pulse = self.try_claim_pulse(my_gen);
-            if got_pulse || self.signaled.load(Ordering::Acquire) {
-                let mut node_pulsed = false;
+            let mut node_pulsed = false;
+            // Fast path: waker already unlinked `node` and released ownership ->
+            // zero `queue.lock` acquisition on normal wakeup.
+            if !unsafe { (*node_ptr).in_queue.load(Ordering::Acquire) } {
+                unsafe {
+                    if (*node_ptr).pulsed {
+                        node_pulsed = true;
+                    } else if (*node_ptr).popped_by_wake {
+                        holds_in_flight = true;
+                    }
+                }
+            } else {
                 self.queue.lock.lock();
                 unsafe {
-                    if (*node_ptr).in_queue {
-                        self.queue.unlink_locked(node_ptr);
+                    if (*node_ptr).in_queue.load(Ordering::Acquire) {
+                        self.queue.unlink_self_locked(node_ptr);
                         self.sleepers.fetch_sub(1, Ordering::Relaxed);
                     } else if (*node_ptr).pulsed {
                         node_pulsed = true;
@@ -1811,34 +1876,7 @@ impl Event {
                     }
                 }
                 self.queue.lock.unlock();
-                if got_pulse || node_pulsed {
-                    if holds_in_flight {
-                        self.in_flight.fetch_sub(1, Ordering::AcqRel);
-                        std::sync::atomic::fence(Ordering::SeqCst);
-                        if self.signaled.load(Ordering::Acquire) {
-                            self.wake_one_auto_if_idle();
-                        }
-                    }
-                    return WaitResult::Object(0);
-                }
-                continue;
             }
-
-            let interrupted = waiter.park.park_sleep_only_ticks(deadline);
-
-            let mut node_pulsed = false;
-            self.queue.lock.lock();
-            unsafe {
-                if (*node_ptr).in_queue {
-                    self.queue.unlink_locked(node_ptr);
-                    self.sleepers.fetch_sub(1, Ordering::Relaxed);
-                } else if (*node_ptr).pulsed {
-                    node_pulsed = true;
-                } else if (*node_ptr).popped_by_wake {
-                    holds_in_flight = true;
-                }
-            }
-            self.queue.lock.unlock();
             if node_pulsed {
                 return WaitResult::Object(0);
             }
@@ -1875,14 +1913,12 @@ impl Event {
             return true;
         }
         std::sync::atomic::fence(Ordering::SeqCst);
-        if self.sleepers.load(Ordering::Acquire) > 0 {
+        if self.sleepers.load(Ordering::SeqCst) > 0 {
             if self.manual_reset {
+                let _term_defer = crate::thread::TerminateDeferGuard::enter();
                 let mut batch = WakeBatch::new();
                 self.queue.lock.lock();
-                let drained = unsafe { self.queue.drain_all_locked(false, &mut batch) };
-                if drained > 0 {
-                    self.sleepers.fetch_sub(drained, Ordering::Relaxed);
-                }
+                unsafe { self.queue.drain_all_locked(false, &self.sleepers, &mut batch) };
                 self.queue.lock.unlock();
                 batch.unpark_all();
             } else if self.in_flight.load(Ordering::Acquire) > 0 {
@@ -1939,13 +1975,11 @@ impl Event {
         if self.manual_reset {
             self.bump_pulse_word();
             std::sync::atomic::fence(Ordering::SeqCst);
-            if self.sleepers.load(Ordering::Acquire) > 0 {
+            if self.sleepers.load(Ordering::SeqCst) > 0 {
+                let _term_defer = crate::thread::TerminateDeferGuard::enter();
                 let mut batch = WakeBatch::new();
                 self.queue.lock.lock();
-                let drained = unsafe { self.queue.drain_all_locked(true, &mut batch) };
-                if drained > 0 {
-                    self.sleepers.fetch_sub(drained, Ordering::Relaxed);
-                }
+                unsafe { self.queue.drain_all_locked(true, &self.sleepers, &mut batch) };
                 self.queue.lock.unlock();
                 batch.unpark_all();
             }
@@ -1961,11 +1995,10 @@ impl Event {
         }
 
         // Auto-reset PulseEvent: release AT MOST ONE currently waiting thread.
-        if self.sleepers.load(Ordering::Acquire) > 0 {
+        if self.sleepers.load(Ordering::SeqCst) > 0 {
+            let _term_defer = crate::thread::TerminateDeferGuard::enter();
             self.queue.lock.lock();
-            let w = unsafe { self.queue.pop_tail_locked(true) }.inspect(|_| {
-                self.sleepers.fetch_sub(1, Ordering::Relaxed);
-            });
+            let w = unsafe { self.queue.pop_tail_locked(true, &self.sleepers, None) };
             self.queue.lock.unlock();
             if let Some(w) = w {
                 w.park.unpark();
@@ -2248,18 +2281,16 @@ impl Semaphore {
 
     #[inline]
     fn wake_one_local(&self, respect_in_flight: bool) {
-        if self.sleepers.load(Ordering::Acquire) == 0 {
+        if self.sleepers.load(Ordering::SeqCst) == 0 {
             return;
         }
         if respect_in_flight && self.in_flight.load(Ordering::Acquire) > 0 {
             return;
         }
+        let _term_defer = crate::thread::TerminateDeferGuard::enter();
         self.queue.lock.lock();
         let w = if !respect_in_flight || self.in_flight.load(Ordering::Acquire) == 0 {
-            unsafe { self.queue.pop_tail_locked(false) }.inspect(|_| {
-                self.sleepers.fetch_sub(1, Ordering::Relaxed);
-                self.in_flight.fetch_add(1, Ordering::AcqRel);
-            })
+            unsafe { self.queue.pop_tail_locked(false, &self.sleepers, Some(&self.in_flight)) }
         } else {
             None
         };
@@ -2287,7 +2318,7 @@ impl Semaphore {
     fn notify_after_release(&self, n: i32) {
         std::sync::atomic::fence(Ordering::SeqCst);
         let cascade = sem_cascade();
-        if self.sleepers.load(Ordering::Acquire) > 0 {
+        if self.sleepers.load(Ordering::SeqCst) > 0 {
             if cascade {
                 if self.in_flight.load(Ordering::Acquire) > 0 {
                     park::record_coalesced_wake_stat();
@@ -2295,20 +2326,17 @@ impl Semaphore {
                     self.wake_one_local(true);
                 }
             } else {
+                let _term_defer = crate::thread::TerminateDeferGuard::enter();
                 let mut batch = WakeBatch::new();
-                let mut popped = 0u32;
                 self.queue.lock.lock();
                 for _ in 0..(n as usize) {
-                    if let Some(w) = unsafe { self.queue.pop_tail_locked(false) } {
+                    if let Some(w) = unsafe {
+                        self.queue.pop_tail_locked(false, &self.sleepers, Some(&self.in_flight))
+                    } {
                         batch.push(w);
-                        popped += 1;
                     } else {
                         break;
                     }
-                }
-                if popped > 0 {
-                    self.sleepers.fetch_sub(popped, Ordering::Relaxed);
-                    self.in_flight.fetch_add(popped, Ordering::AcqRel);
                 }
                 self.queue.lock.unlock();
                 batch.unpark_all();
@@ -2336,13 +2364,28 @@ impl Semaphore {
         let deadline = park::deadline_from_duration(timeout);
 
         // Capped adaptive bounded spin (at most `MAX_CONCURRENT_SPINNERS` per semaphore).
-        if park::spin_enabled() && try_claim_spinner(&self.spinners) {
-            let hit = park::spin_until_ticks(deadline, u64::MAX, || {
-                self.available_count(Ordering::Relaxed) > 0 && self.try_take()
-            });
-            self.spinners.fetch_sub(1, Ordering::Release);
-            if hit {
-                return WaitResult::Object(0);
+        if park::spin_enabled() {
+            let _spin_defer = crate::thread::TerminateDeferGuard::enter();
+            if try_claim_spinner(&self.spinners) {
+                let mut terminated = false;
+                let hit = park::spin_until_ticks(deadline, u64::MAX, || {
+                    if self.available_count(Ordering::Relaxed) > 0 && self.try_take() {
+                        return true;
+                    }
+                    if crate::thread::is_current_terminate_requested() {
+                        terminated = true;
+                        return true;
+                    }
+                    false
+                });
+                self.spinners.fetch_sub(1, Ordering::Release);
+                drop(_spin_defer);
+                if terminated {
+                    return WaitResult::Timeout;
+                }
+                if hit {
+                    return WaitResult::Object(0);
+                }
             }
         }
 
@@ -2383,39 +2426,38 @@ impl Semaphore {
                 self.in_flight.fetch_sub(1, Ordering::AcqRel);
                 holds_in_flight = false;
             }
-            unsafe { self.queue.push_tail_locked(node_ptr) };
+            // Publish sleeper presence with StoreLoad barrier BEFORE checking
+            // available units inside `queue.lock`, avoiding push+relock+unlink.
             self.sleepers.fetch_add(1, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.available_count(Ordering::SeqCst) > 0 {
+                self.sleepers.fetch_sub(1, Ordering::Relaxed);
+                self.queue.lock.unlock();
+                continue;
+            }
+            unsafe { self.queue.push_tail_locked(node_ptr) };
             self.queue.lock.unlock();
 
-            // StoreLoad barrier pairing with `release()`'s `state` CAS + `fence(SeqCst)`.
-            std::sync::atomic::fence(Ordering::SeqCst);
+            let interrupted = waiter.park.park_sleep_only_ticks(deadline);
 
-            if self.available_count(Ordering::Acquire) > 0 {
+            // Fast path: waker already unlinked `node` and released ownership ->
+            // zero `queue.lock` acquisition on normal wakeup.
+            if !unsafe { (*node_ptr).in_queue.load(Ordering::Acquire) } {
+                if unsafe { (*node_ptr).popped_by_wake } {
+                    holds_in_flight = true;
+                }
+            } else {
                 self.queue.lock.lock();
                 unsafe {
-                    if (*node_ptr).in_queue {
-                        self.queue.unlink_locked(node_ptr);
+                    if (*node_ptr).in_queue.load(Ordering::Acquire) {
+                        self.queue.unlink_self_locked(node_ptr);
                         self.sleepers.fetch_sub(1, Ordering::Relaxed);
                     } else if (*node_ptr).popped_by_wake {
                         holds_in_flight = true;
                     }
                 }
                 self.queue.lock.unlock();
-                continue;
             }
-
-            let interrupted = waiter.park.park_sleep_only_ticks(deadline);
-
-            self.queue.lock.lock();
-            unsafe {
-                if (*node_ptr).in_queue {
-                    self.queue.unlink_locked(node_ptr);
-                    self.sleepers.fetch_sub(1, Ordering::Relaxed);
-                } else if (*node_ptr).popped_by_wake {
-                    holds_in_flight = true;
-                }
-            }
-            self.queue.lock.unlock();
             if interrupted {
                 if holds_in_flight {
                     self.in_flight.fetch_sub(1, Ordering::AcqRel);

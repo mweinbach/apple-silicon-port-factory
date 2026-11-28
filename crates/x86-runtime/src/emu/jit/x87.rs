@@ -1926,6 +1926,7 @@ impl Tr<'_> {
                 self.a.ldr(64, XCPU, 31, 64);
                 self.a.ldr(64, XBUD, 31, 8);
                 self.a.bl_to(self.reload_xmm);
+                self.a.str(64, XBUD, 31, 8);
             }
             self.a.ldr(64, XS, 31, 80);
             self.a.msr_nzcv(XS);

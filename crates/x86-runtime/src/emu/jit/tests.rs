@@ -459,8 +459,8 @@ fn indirect_branch_ic_emitter_encodes_zero_relocs_and_uses_ic_table() {
 
     let want_ldr_ic_xa = 0xF940_0000 | ((OFF_IC_TABLE / 8) << 10) | (XCPU << 5) | XA;
     let want_ldr_ic_t4 = 0xF940_0000 | ((OFF_IC_TABLE / 8) << 10) | (XCPU << 5) | T4;
-    let want_blr_x2 = 0xD63F_0000 | (T2 << 5);
-    let want_br_x2 = 0xD61F_0000 | (T2 << 5);
+    let want_blr_x1 = 0xD63F_0000 | (T1 << 5);
+    let want_br_x1 = 0xD61F_0000 | (T1 << 5);
 
     for (ic_on, ras_on) in [(true, true), (true, false), (false, true), (false, false)] {
         test_set_knobs(TestKnobs { ic: Some(ic_on), ras: Some(ras_on), ..TestKnobs::NONE });
@@ -504,16 +504,36 @@ fn indirect_branch_ic_emitter_encodes_zero_relocs_and_uses_ic_table() {
             let hot = &buf[..main];
             let cold = &buf[main..tr.cold_code_end];
             if ic_on {
+                // Helper: whether `slice` starting at `base_addr` contains a direct `b`/`bl` to `target`.
+                let has_branch_to = |slice: &[u32], base_addr: usize, is_bl: bool, target: usize| -> bool {
+                    let op_top = if is_bl { 0x9400_0000u32 } else { 0x1400_0000u32 };
+                    slice.iter().enumerate().any(|(i, &w)| {
+                        if (w & 0xFC00_0000) != op_top {
+                            return false;
+                        }
+                        let imm26 = ((w & 0x03FF_FFFF) as i32) << 6 >> 6;
+                        let pc = (base_addr + i * 4) as isize;
+                        (pc + (imm26 as isize) * 4) as usize == target
+                    })
+                };
                 match term {
                     Term::CallR | Term::CallM => {
                         assert!(hot.contains(&want_ldr_ic_xa), "{ins}: hot path must load OFF_IC_TABLE");
-                        let want_br = if ras_on { want_blr_x2 } else { want_br_x2 };
-                        assert!(hot.contains(&want_br), "{ins}: hot path must emit per-site blr/br x2");
+                        let want_br = if ras_on { want_blr_x1 } else { want_br_x1 };
+                        assert!(hot.contains(&want_br), "{ins}: hot path must emit per-site blr/br x1");
+                        assert!(
+                            has_branch_to(hot, 0x2000, ras_on, stubs.plain_call_ic),
+                            "{ins}: way-0 plain_call_ic dispatch must stay in hot path"
+                        );
                         assert!(!cold.is_empty(), "{ins}: IC way-1/miss tail must live in cold section");
                     }
                     Term::JmpR | Term::JmpM => {
                         assert!(hot.contains(&want_ldr_ic_xa), "{ins}: hot path must load OFF_IC_TABLE");
-                        assert!(hot.contains(&want_br_x2), "{ins}: hot path must emit per-site br x2");
+                        assert!(hot.contains(&want_br_x1), "{ins}: hot path must emit per-site br x1");
+                        assert!(
+                            has_branch_to(hot, 0x2000, false, stubs.plain_jmp_ic),
+                            "{ins}: way-0 plain_jmp_ic dispatch must stay in hot path"
+                        );
                         assert!(!cold.is_empty(), "{ins}: IC way-1/miss tail must live in cold section");
                     }
                     Term::Ret if ras_on => {
@@ -522,7 +542,7 @@ fn indirect_branch_ic_emitter_encodes_zero_relocs_and_uses_ic_table() {
                     }
                     Term::Ret => {
                         assert!(hot.contains(&want_ldr_ic_xa), "non-RAS ret hot path must load OFF_IC_TABLE");
-                        assert!(hot.contains(&want_br_x2), "non-RAS ret hot path must emit per-site br x2");
+                        assert!(hot.contains(&want_br_x1), "non-RAS ret hot path must emit per-site br x1");
                     }
                     _ => unreachable!(),
                 }
