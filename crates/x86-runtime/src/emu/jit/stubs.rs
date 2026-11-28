@@ -33,7 +33,6 @@ pub(super) struct StubCfg {
     pub(super) stack_tso_active: bool,
     pub(super) hx: bool,
     pub(super) count_probe_hits: bool,
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) count_plain_hits: bool,
     /// When true, emit a relocatable `bl 0` (`ARM64_RELOC_BRANCH26 -> _port_static_aot_host_xfer`)
     /// instead of a baked 64-bit host pointer, and pad before `ras_miss` to match `target_ras_miss`.
@@ -54,7 +53,7 @@ impl StubCfg {
             stack_tso_active: mem::tso() && stack_tso(),
             hx: hostcall_enabled(),
             count_probe_hits: cfg!(test) || crate::emu::jit_stats::enabled(),
-            count_plain_hits: cfg!(test),
+            count_plain_hits: true,
             static_pic: false,
             target_ras_miss: None,
         }
@@ -611,7 +610,6 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     if lb_on {
         a.str(8, ZR, XCPU, OFF_LB);
     }
-    #[cfg(test)]
     if cfg.count_plain_hits {
         a.ldr(64, 2, XCPU, OFF_PLAINHITS);
         a.addsub_ri(true, false, false, 2, 2, 1, false);
@@ -947,7 +945,6 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     if lb_on {
         a.str(8, ZR, XCPU, OFF_LB);
     }
-    #[cfg(test)]
     if cfg.count_plain_hits {
         a.ldr(64, 2, XCPU, OFF_PLAINHITS);
         a.addsub_ri(true, false, false, 2, 2, 1, false);

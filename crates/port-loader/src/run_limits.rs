@@ -254,6 +254,7 @@ pub fn start_timeout_watchdog() {
                             )),
                             Some(exit_codes::TIMEOUT as u32),
                         );
+                        crate::frame_breakdown::flush_for_watchdog();
                         // Terminate immediately via `_exit` so a deadlocked guest mutex
                         // cannot block the timeout watchdog.
                         unsafe { libc::_exit(exit_codes::TIMEOUT) }

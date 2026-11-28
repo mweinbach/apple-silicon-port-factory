@@ -16,8 +16,10 @@ use super::query::MtlCounterHeap;
 use objc2::rc::Retained;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Heap entries per list recording (two per encoder; split mode needs one
 /// encoder per dispatch/draw).
@@ -253,11 +255,20 @@ pub struct PassLog {
     queue: u8,
     /// `Queue::pending_wait` consumed by this submission.
     wait: u8,
+    /// 1-based submission frame stamped in [`Self::submitted`] (`0` if never submitted).
+    frame: u64,
+    /// Capture-window generation stamped in [`Self::submitted`] (`0` if outside window).
+    window_gen: u64,
+    /// True while this `PassLog` is tracked in `WINDOW.pending_by_frame`.
+    window_tracked: bool,
 }
 
-static LIST_ORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static NO_SLICE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static FORCE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LIST_ORD: AtomicU32 = AtomicU32::new(0);
+static SUBMIT_FRAME: AtomicU64 = AtomicU64::new(1);
+static NO_SLICE: AtomicU64 = AtomicU64::new(0);
+static FORCE_ENABLED: AtomicBool = AtomicBool::new(false);
+static WINDOW_ACTIVE: AtomicBool = AtomicBool::new(false);
+static WINDOW_GEN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
@@ -272,7 +283,13 @@ pub fn mach_now() -> u64 {
 
 /// A frame was presented (submissions before it have been made).
 pub fn frame_mark() {
-    LIST_ORD.store(0, std::sync::atomic::Ordering::Relaxed);
+    LIST_ORD.store(0, Ordering::Relaxed);
+    SUBMIT_FRAME.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Current 1-based GPU submission frame counter (advanced on each `Present`).
+pub fn current_submit_frame() -> u64 {
+    SUBMIT_FRAME.load(Ordering::Acquire)
 }
 
 fn enabled_from_env() -> bool {
@@ -318,7 +335,17 @@ impl PassLog {
     pub fn acquire() -> Option<PassLog> {
         let s = shared()?;
         let Some(slice) = s.pool.lock().unwrap().acquire_slice() else {
-            NO_SLICE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            NO_SLICE.fetch_add(1, Ordering::Relaxed);
+            if WINDOW_ACTIVE.load(Ordering::Acquire) {
+                let frame = SUBMIT_FRAME.load(Ordering::Acquire);
+                if let Ok(mut wg) = WINDOW.lock() {
+                    if let Some(w) = wg.as_mut() {
+                        if !w.closed && w.accepts_frame(frame) {
+                            w.no_slice += 1;
+                        }
+                    }
+                }
+            }
             return None;
         };
         Some(PassLog {
@@ -337,6 +364,9 @@ impl PassLog {
             t_commit: 0,
             queue: 0,
             wait: 0,
+            frame: 0,
+            window_gen: 0,
+            window_tracked: false,
         })
     }
 
@@ -353,11 +383,23 @@ impl PassLog {
     /// `t_ecl`: [`mach_now`] when the app called ExecuteCommandLists; the
     /// commit time is taken now.
     pub fn submitted(&mut self, t_ecl: u64, queue: u8, wait: u8) {
-        self.ord = LIST_ORD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.ord = LIST_ORD.fetch_add(1, Ordering::Relaxed);
         self.t_ecl = t_ecl;
         self.t_commit = mach_now();
         self.queue = queue;
         self.wait = wait;
+        let frame = SUBMIT_FRAME.load(Ordering::Acquire);
+        self.frame = frame;
+        if !self.window_tracked && WINDOW_ACTIVE.load(Ordering::Acquire) {
+            if let Ok(mut wg) = WINDOW.lock() {
+                if let Some(w) = wg.as_mut() {
+                    if let Some(gen) = w.register_submission(frame) {
+                        self.window_gen = gen;
+                        self.window_tracked = true;
+                    }
+                }
+            }
+        }
     }
 
     /// An encoder opened: heap index for its start timestamp (None when the
@@ -457,6 +499,17 @@ impl PassLog {
 
 impl Drop for PassLog {
     fn drop(&mut self) {
+        if self.window_tracked {
+            self.window_tracked = false;
+            let notify = {
+                let mut wg = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+                wg.as_mut()
+                    .is_some_and(|w| w.finish_submission(self.window_gen, self.frame))
+            };
+            if notify {
+                WINDOW_CV.notify_all();
+            }
+        }
         if let Some(s) = shared() {
             let used = self.next_slot.min(SLICE);
             let mut pool = s.pool.lock().unwrap();
@@ -532,6 +585,163 @@ struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+/// Isolated frame-scoped GPU pass-timing capture used by `--frame-breakdown`.
+///
+/// Associates each submitted [`PassLog`] with its 1-based submission frame so:
+/// 1. Pre-window GPU submissions that complete after the window opens never leak in.
+/// 2. Trailing GPU submissions belonging to the window are awaited before the report
+///    is finalized, instead of being dropped when the CPU finishes its last `Present`.
+struct WindowState {
+    gen: u64,
+    start_frame: u64,
+    end_exclusive: Option<u64>,
+    closed: bool,
+    pending_by_frame: BTreeMap<u64, u64>,
+    no_slice: u64,
+    state: State,
+}
+
+impl WindowState {
+    fn new(gen: u64, start_frame: u64, end_exclusive: Option<u64>) -> Self {
+        Self {
+            gen,
+            start_frame,
+            end_exclusive,
+            closed: false,
+            pending_by_frame: BTreeMap::new(),
+            no_slice: 0,
+            state: State { agg: Agg::default(), last_end: 0, last_end_by_q: [0; 4] },
+        }
+    }
+
+    #[inline]
+    fn accepts_frame(&self, frame: u64) -> bool {
+        frame >= self.start_frame && self.end_exclusive.is_none_or(|e| frame < e)
+    }
+
+    fn in_window_pending(&self) -> u64 {
+        self.pending_by_frame
+            .iter()
+            .filter(|(&f, _)| self.accepts_frame(f))
+            .map(|(_, &c)| c)
+            .sum()
+    }
+
+    fn register_submission(&mut self, frame: u64) -> Option<u64> {
+        if self.closed || !self.accepts_frame(frame) {
+            return None;
+        }
+        *self.pending_by_frame.entry(frame).or_insert(0) += 1;
+        Some(self.gen)
+    }
+
+    fn finish_submission(&mut self, window_gen: u64, frame: u64) -> bool {
+        if window_gen != self.gen {
+            return false;
+        }
+        if let Some(c) = self.pending_by_frame.get_mut(&frame) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                self.pending_by_frame.remove(&frame);
+            }
+        }
+        self.in_window_pending() == 0
+    }
+
+    fn close(&mut self, end_exclusive: u64) {
+        self.closed = true;
+        self.end_exclusive = Some(match self.end_exclusive {
+            Some(cur) => cur.min(end_exclusive),
+            None => end_exclusive,
+        });
+    }
+}
+
+static WINDOW: Mutex<Option<WindowState>> = Mutex::new(None);
+static WINDOW_CV: Condvar = Condvar::new();
+
+/// Configure an isolated frame-scoped GPU pass-timing capture window `[start_frame, end_exclusive)`.
+pub fn configure_window(start_frame: u64, end_exclusive: Option<u64>) {
+    let gen = WINDOW_GEN_SEQ.fetch_add(1, Ordering::AcqRel).wrapping_add(1).max(1);
+    let mut wg = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    *wg = Some(WindowState::new(gen, start_frame, end_exclusive));
+    WINDOW_ACTIVE.store(true, Ordering::Release);
+    WINDOW_CV.notify_all();
+}
+
+/// Seal the active capture window at `end_exclusive` so no submissions from `frame >= end_exclusive`
+/// enter the window or block [`wait_window_resolved`].
+pub fn close_window(end_exclusive: u64) {
+    let mut wg = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(w) = wg.as_mut() {
+        w.close(end_exclusive);
+    }
+    drop(wg);
+    WINDOW_CV.notify_all();
+}
+
+/// Non-blocking [`close_window`] variant safe for watchdog termination paths.
+pub fn try_close_window(end_exclusive: u64) {
+    if let Ok(mut wg) = WINDOW.try_lock() {
+        if let Some(w) = wg.as_mut() {
+            w.close(end_exclusive);
+        }
+        drop(wg);
+        WINDOW_CV.notify_all();
+    }
+}
+
+/// Wait up to `timeout` for all GPU `PassLog`s submitted inside the active capture window to
+/// resolve (or drop). Returns `true` if all in-window submissions have completed.
+pub fn wait_window_resolved(timeout: Duration) -> bool {
+    if !WINDOW_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut wg = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let pending = wg.as_ref().map_or(0, WindowState::in_window_pending);
+        if pending == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let (next, res) = WINDOW_CV
+            .wait_timeout(wg, deadline.saturating_duration_since(now))
+            .unwrap_or_else(|e| e.into_inner());
+        wg = next;
+        if res.timed_out() {
+            return wg.as_ref().map_or(0, WindowState::in_window_pending) == 0;
+        }
+    }
+}
+
+fn take_window_snapshot_locked(wg: &mut Option<WindowState>, frames: u64) -> Option<PassTimingSnapshot> {
+    let w = wg.as_mut()?;
+    w.closed = true;
+    WINDOW_ACTIVE.store(false, Ordering::Release);
+    if w.state.agg.lists == 0 {
+        return None;
+    }
+    let a = std::mem::take(&mut w.state.agg);
+    let no_slice = std::mem::take(&mut w.no_slice);
+    Some(build_snapshot(&a, frames, no_slice, 40))
+}
+
+/// Consume the isolated capture window's resolved GPU pass timings averaged over `frames` frames.
+pub fn take_window_snapshot(frames: u64) -> Option<PassTimingSnapshot> {
+    let mut wg = WINDOW.lock().ok()?;
+    take_window_snapshot_locked(&mut wg, frames)
+}
+
+/// Non-blocking [`take_window_snapshot`] variant safe for watchdog termination paths.
+pub fn try_take_window_snapshot(frames: u64) -> Option<PassTimingSnapshot> {
+    let mut wg = WINDOW.try_lock().ok()?;
+    take_window_snapshot_locked(&mut wg, frames)
+}
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_slice_into(
@@ -678,6 +888,7 @@ fn pack_pass_timestamps(slots: &[u16], raw_ts: &[u64]) -> Vec<u64> {
     ts
 }
 
+#[cfg(test)]
 fn resolve_into(st: &mut State, logs: &[PassLog], copy_light: bool) {
     let freq = super::query::timestamp_frequency().max(1) as u128;
     for log in logs {
@@ -697,15 +908,92 @@ fn resolve_into(st: &mut State, logs: &[PassLog], copy_light: bool) {
 
 /// Resolve the logs of a completed submission (in submission order); the
 /// slices return to the pool when the logs drop.
-pub fn resolve(logs: Vec<PassLog>) {
+pub fn resolve(mut logs: Vec<PassLog>) {
     if shared().is_none() {
         return;
     }
+    let freq = super::query::timestamp_frequency().max(1) as u128;
     let copy_light = super::cmdlist::copy_queue_light();
-    let mut g = STATE.lock().unwrap();
-    let st = g.get_or_insert_with(|| State { agg: Agg::default(), last_end: 0, last_end_by_q: [0; 4] });
-    resolve_into(st, &logs, copy_light);
-    drop(g);
+    let resolved_ts: Vec<Option<Vec<u64>>> = logs
+        .iter()
+        .map(|log| {
+            let n = log.metas.len();
+            let n_slots = log.next_slot.min(SLICE);
+            if n == 0 || n_slots == 0 {
+                return None;
+            }
+            let data = unsafe { log.heap().resolveCounterRange(NSRange::new(log.base(), n_slots)) }?;
+            let bytes = data.to_vec();
+            let raw_ts: Vec<u64> = bytes
+                .chunks_exact(8)
+                .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            Some(pack_pass_timestamps(&log.slots, &raw_ts))
+        })
+        .collect();
+
+    {
+        let mut g = STATE.lock().unwrap();
+        let st = g.get_or_insert_with(|| State { agg: Agg::default(), last_end: 0, last_end_by_q: [0; 4] });
+        for (log, ts_opt) in logs.iter().zip(resolved_ts.iter()) {
+            st.agg.overflow += log.overflow as u64;
+            if let Some(ts) = ts_opt {
+                resolve_slice_into(
+                    st,
+                    log.ord,
+                    log.queue,
+                    log.wait,
+                    log.t_ecl,
+                    log.t_commit,
+                    &log.metas,
+                    ts,
+                    copy_light,
+                    freq,
+                );
+            }
+        }
+    }
+
+    if logs.iter().any(|l| l.window_tracked) {
+        let mut notify = false;
+        {
+            let mut wg = WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+            for (log, ts_opt) in logs.iter_mut().zip(resolved_ts.iter()) {
+                if !log.window_tracked {
+                    continue;
+                }
+                log.window_tracked = false;
+                if let Some(w) = wg.as_mut() {
+                    if log.window_gen == w.gen {
+                        if w.accepts_frame(log.frame) {
+                            w.state.agg.overflow += log.overflow as u64;
+                            if let Some(ts) = ts_opt {
+                                resolve_slice_into(
+                                    &mut w.state,
+                                    log.ord,
+                                    log.queue,
+                                    log.wait,
+                                    log.t_ecl,
+                                    log.t_commit,
+                                    &log.metas,
+                                    ts,
+                                    copy_light,
+                                    freq,
+                                );
+                            }
+                        }
+                        if w.finish_submission(log.window_gen, log.frame) {
+                            notify = true;
+                        }
+                    }
+                }
+            }
+        }
+        if notify {
+            WINDOW_CV.notify_all();
+        }
+    }
+
     drop(logs);
 }
 
@@ -1475,5 +1763,106 @@ mod tests {
         assert_eq!(snap.top_shaders[1].tag, Some("port:metalfx_temporal"));
         assert_eq!(snap.submits.len(), 1);
         assert!((snap.submits[0].ecl_to_commit_us - 100.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn window_capture_filters_out_of_window_frames_and_waits_for_deferred_resolution() {
+        let freq = 1_000_000_000_u128; // 1 tick = 1 ns
+        let pass_pre = [PassMeta { kind: kind::DRAW, sync: 1, draws: 1, w: 640, h: 360, shader: 0xAAAA, ..Default::default() }];
+        let pass_in = [PassMeta { kind: kind::COMPUTE, sync: 1, dispatches: 2, w: 1920, h: 1080, shader: 0xBBBB, ..Default::default() }];
+        let pass_post = [PassMeta { kind: kind::DRAW, sync: 1, draws: 3, w: 1920, h: 1080, shader: 0xCCCC, ..Default::default() }];
+
+        // Window covers strictly GPU submission frames [10, 12) => frames 10 and 11.
+        configure_window(10, Some(12));
+
+        // Pre-window frame 9 submission is rejected even if it resolves while the window is open.
+        let (gen_pre, gen_f10, gen_f11, gen_post) = {
+            let mut wg = WINDOW.lock().unwrap();
+            let w = wg.as_mut().unwrap();
+            let g9 = w.register_submission(9);
+            let g10 = w.register_submission(10);
+            let g11 = w.register_submission(11);
+            let g12 = w.register_submission(12);
+            assert_eq!(w.in_window_pending(), 2);
+            (g9, g10, g11, g12)
+        };
+        assert_eq!(gen_pre, None);
+        assert!(gen_f10.is_some());
+        assert_eq!(gen_f10, gen_f11);
+        assert_eq!(gen_post, None);
+
+        // Seal window while frames 10 & 11 are still in-flight on the GPU.
+        close_window(12);
+        assert!(!wait_window_resolved(Duration::from_millis(5)));
+
+        // Resolve frame 9 (pre-window), frame 10, frame 11 (deferred on another thread),
+        // and frame 12 (post-window) out-of-band.
+        let g10 = gen_f10.unwrap();
+        let g11 = gen_f11.unwrap();
+        let resolver = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            let notify = {
+                let mut wg = WINDOW.lock().unwrap();
+                let w = wg.as_mut().unwrap();
+                // Pre-window frame 9 and post-window frame 12 must not be accepted.
+                assert!(!w.accepts_frame(9));
+                assert!(!w.accepts_frame(12));
+                let _ = &pass_pre;
+                let _ = &pass_post;
+
+                // Resolve frame 10 (2 ms busy) and frame 11 (4 ms busy).
+                assert!(w.accepts_frame(10));
+                resolve_slice_into(&mut w.state, 0, 0, 0, 900_000, 950_000, &pass_in, &[1_000_000, 3_000_000], false, freq);
+                assert!(!w.finish_submission(g10, 10));
+
+                assert!(w.accepts_frame(11));
+                resolve_slice_into(&mut w.state, 0, 0, 0, 4_900_000, 4_950_000, &pass_in, &[5_000_000, 9_000_000], false, freq);
+                w.finish_submission(g11, 11)
+            };
+            assert!(notify);
+            WINDOW_CV.notify_all();
+        });
+
+        assert!(
+            wait_window_resolved(Duration::from_secs(1)),
+            "wait_window_resolved must wake once all in-window submissions finish"
+        );
+        resolver.join().unwrap();
+
+        let snap = take_window_snapshot(2).expect("window snapshot");
+        assert_eq!(snap.frames, 2);
+        assert!((snap.busy_ms - 3.0).abs() < 1e-6, "expected (2ms + 4ms)/2 = 3.0ms, got {}", snap.busy_ms);
+        assert_eq!(snap.top_shaders.len(), 1);
+        assert_eq!(snap.top_shaders[0].shader_key, 0xBBBB);
+
+        // Open-ended window tightened by close_window(22): an uncommitted frame 22 submission
+        // must not stall wait_window_resolved, and dropping an unresolved PassLog decrements pending.
+        configure_window(20, None);
+        let (g20, g22) = {
+            let mut wg = WINDOW.lock().unwrap();
+            let w = wg.as_mut().unwrap();
+            (w.register_submission(20).unwrap(), w.register_submission(22).unwrap())
+        };
+        // Seal window at [20, 22): frame 22 is excluded immediately, leaving only frame 20 pending.
+        close_window(22);
+        {
+            let wg = WINDOW.lock().unwrap();
+            assert_eq!(wg.as_ref().unwrap().in_window_pending(), 1);
+            assert!(!wg.as_ref().unwrap().accepts_frame(22));
+        }
+        // Dropping frame 20 without resolving brings in-window pending to 0 (no deadlock).
+        let notify = {
+            let mut wg = WINDOW.lock().unwrap();
+            wg.as_mut().unwrap().finish_submission(g20, 20)
+        };
+        assert!(notify);
+        WINDOW_CV.notify_all();
+        assert!(wait_window_resolved(Duration::from_millis(50)));
+        // Clean up frame 22 bookkeeping and deactivate window.
+        {
+            let mut wg = WINDOW.lock().unwrap();
+            let _ = wg.as_mut().unwrap().finish_submission(g22, 22);
+        }
+        assert!(take_window_snapshot(2).is_none());
     }
 }

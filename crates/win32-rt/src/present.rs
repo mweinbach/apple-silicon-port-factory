@@ -333,6 +333,31 @@ mod tests {
     }
 
     #[test]
+    fn on_present_with_sync_records_d3d11_sync_interval_and_duration() {
+        let base = present_count();
+        let f1 = on_present_with_sync(PresentApi::D3d11, 0x4444, 16_500_000, 1);
+        assert_eq!(f1, base + 1);
+        assert_eq!(last_present_api(), PresentApi::D3d11);
+        assert_eq!(last_present_hwnd(), 0x4444);
+        let (ts1, dur1, sync1, _tid1) = last_present_meta();
+        assert!(ts1 > 0);
+        assert_eq!(dur1, 16_500_000);
+        assert_eq!(sync1, 1);
+
+        let f2 = on_present_with_sync(PresentApi::D3d11, 0x4444, 250_000, 0);
+        assert_eq!(f2, base + 2);
+        let (_ts2, dur2, sync2, _tid2) = last_present_meta();
+        assert_eq!(dur2, 250_000);
+        assert_eq!(sync2, 0);
+
+        let f3 = on_present_with_sync(PresentApi::D3d11, 0x4444, 33_000_000, 2);
+        assert_eq!(f3, base + 3);
+        let (_ts3, dur3, sync3, _tid3) = last_present_meta();
+        assert_eq!(dur3, 33_000_000);
+        assert_eq!(sync3, 2);
+    }
+
+    #[test]
     fn input_script_parses_default_and_custom_hold_and_combines_overlapping_gamepad_state() {
         use crate::misc::xinput1_4::btn;
 

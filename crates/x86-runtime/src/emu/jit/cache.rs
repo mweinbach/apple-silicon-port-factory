@@ -1433,10 +1433,11 @@ impl JitCache {
         if ph != 0 {
             note_probe_hits(ph);
         }
-        #[cfg(test)]
-        {
-            let pl = core::mem::take(&mut cpu.jx.plain_call_hits);
-            if pl != 0 {
+        let pl = core::mem::take(&mut cpu.jx.plain_call_hits);
+        if pl != 0 {
+            crate::emu::dispatch::record_stub_plain_hits(pl);
+            #[cfg(test)]
+            {
                 TEST_STUB_PLAIN_HITS.with(|c| c.set(c.get() + pl));
                 crate::emu::note_test_xfer_plain(pl);
             }

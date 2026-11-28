@@ -299,6 +299,7 @@ struct BreakdownState {
     first_ts_ns: Option<u64>,
     prev: Option<PrevSnapshot>,
     window_started: bool,
+    finalizing: bool,
     written: bool,
     present_tid: u32,
     submit_tid: u32,
@@ -309,6 +310,29 @@ struct BreakdownState {
 }
 
 static STATE: Mutex<Option<BreakdownState>> = Mutex::new(None);
+/// Serializes disk writes so watchdog termination never truncates an in-flight finalizer write.
+/// Always acquired BEFORE `STATE`.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+static FINALIZER: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+fn try_lock_bounded<T>(
+    m: &Mutex<T>,
+    timeout: std::time::Duration,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match m.try_lock() {
+            Ok(g) => return Some(g),
+            Err(std::sync::TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+}
 
 /// Configure the unified per-frame breakdown profiler and install its Present & exit hooks.
 pub fn configure(
@@ -318,6 +342,9 @@ pub fn configure(
     game_dir: String,
     manifest: Option<String>,
 ) {
+    if let Some(handle) = FINALIZER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = handle.join();
+    }
     {
         let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(BreakdownState {
@@ -329,6 +356,7 @@ pub fn configure(
             first_ts_ns: None,
             prev: None,
             window_started: false,
+            finalizing: false,
             written: false,
             present_tid: 0,
             submit_tid: 0,
@@ -342,6 +370,12 @@ pub fn configure(
     {
         d3d12_metal::metal::queue::enable_perf_meter();
         d3d12_metal::metal::passtiming::enable_programmatic();
+        // Frame 1 establishes the initial `prev` baseline when `range.start == 1`, so the
+        // first recorded `FrameRecord` is `range.start.max(2)`.
+        d3d12_metal::metal::passtiming::configure_window(
+            range.start.max(2) as u64,
+            range.end_exclusive.map(|e| e as u64),
+        );
     }
     x86_runtime::emu::enable_translated_accounting();
     x86_runtime::emu::enable_bridge_counters();
@@ -444,11 +478,11 @@ fn take_baseline(now_ns: u64) -> (PrevSnapshot, Vec<(u32, String, usize, bool, T
 
 fn on_present_hook(_hwnd: usize, frame: u32) {
     let (now_ns, present_ns, sync, present_tid) = win32_rt::present::last_present_meta();
-    let mut should_emit = false;
+    let mut finalize_end: Option<u64> = None;
     {
         let Ok(mut guard) = STATE.lock() else { return };
         let Some(st) = guard.as_mut() else { return };
-        if st.written {
+        if st.written || st.finalizing {
             return;
         }
         if st.first_ts_ns.is_none() {
@@ -466,8 +500,6 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
                     st.submit_tid = submit_tid;
                 }
                 st.prev = Some(snap);
-                #[cfg(any(target_os = "macos", target_os = "ios"))]
-                d3d12_metal::metal::passtiming::reset();
                 st.window_started = true;
             }
             return;
@@ -478,8 +510,6 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
         }
 
         if !st.window_started {
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            d3d12_metal::metal::passtiming::reset();
             st.window_started = true;
         }
 
@@ -602,37 +632,156 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
         st.prev = Some(cur);
 
         if st.range.is_last_frame(frame) {
+            st.finalizing = true;
+            let end_excl = (frame as u64).saturating_add(1);
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            {
-                let n = st.frames.len().max(1) as u64;
-                st.gpu_passes = d3d12_metal::metal::passtiming::snapshot(n, true);
-            }
-            should_emit = true;
+            d3d12_metal::metal::passtiming::close_window(end_excl);
+            finalize_end = Some(end_excl);
         }
     }
 
-    if should_emit {
-        write_report_now();
+    if let Some(end_excl) = finalize_end {
+        spawn_finalizer(end_excl);
     }
 }
 
-/// Process exit hook: flush any unemitted frame breakdown window to disk and log summary.
-pub fn write_on_exit() {
-    write_report_now();
+fn spawn_finalizer(end_exclusive: u64) {
+    let mut fin = FINALIZER.lock().unwrap_or_else(|e| e.into_inner());
+    if fin.is_some() {
+        return;
+    }
+    let builder = std::thread::Builder::new().name("frame-breakdown-finalize".into());
+    match builder.spawn(move || {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            d3d12_metal::metal::passtiming::close_window(end_exclusive);
+            let _ = d3d12_metal::metal::passtiming::wait_window_resolved(
+                std::time::Duration::from_secs(2),
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let _ = end_exclusive;
+        write_report_now(false);
+    }) {
+        Ok(h) => *fin = Some(h),
+        Err(_) => {
+            drop(fin);
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                d3d12_metal::metal::passtiming::close_window(end_exclusive);
+                let _ = d3d12_metal::metal::passtiming::wait_window_resolved(
+                    std::time::Duration::from_secs(2),
+                );
+            }
+            write_report_now(false);
+        }
+    }
 }
 
-fn write_report_now() {
-    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+/// Process exit hook: join any in-flight finalizer, await in-window GPU pass logs, and flush.
+pub fn write_on_exit() {
+    if let Some(handle) = FINALIZER.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = handle.join();
+    }
+    let close_end = {
+        let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        match g.as_ref() {
+            Some(st) if !st.written => Some(
+                st.frames
+                    .last()
+                    .map_or(0, |f| (f.frame as u64).saturating_add(1)),
+            ),
+            _ => None,
+        }
+    };
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(end_excl) = close_end {
+        d3d12_metal::metal::passtiming::close_window(end_excl);
+        if end_excl > 0 {
+            let _ = d3d12_metal::metal::passtiming::wait_window_resolved(
+                std::time::Duration::from_secs(2),
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = close_end;
+    write_report_now(false);
+}
+
+/// Watchdog-safe flush invoked right before `libc::_exit` on timeout.
+///
+/// Uses bounded locks and a short GPU-drain timeout so `--frame-breakdown` with
+/// `--timeout-secs` (including the default open-ended window) emits its JSON and
+/// `.summary.txt` files before exit without risking a watchdog hang.
+pub fn flush_for_watchdog() {
+    let close_end = {
+        let Some(g) = try_lock_bounded(&STATE, std::time::Duration::from_millis(50)) else {
+            return;
+        };
+        match g.as_ref() {
+            None => return,
+            Some(st) if st.written => {
+                drop(g);
+                // If the background finalizer already marked `written` and is still writing
+                // files to disk under `WRITE_LOCK`, wait briefly so `_exit` does not truncate.
+                let _ = try_lock_bounded(&WRITE_LOCK, std::time::Duration::from_millis(200));
+                return;
+            }
+            Some(st) => st
+                .frames
+                .last()
+                .map_or(0, |f| (f.frame as u64).saturating_add(1)),
+        }
+    };
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        d3d12_metal::metal::passtiming::try_close_window(close_end);
+        if close_end > 0 {
+            let _ = d3d12_metal::metal::passtiming::wait_window_resolved(
+                std::time::Duration::from_millis(200),
+            );
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = close_end;
+
+    write_report_now(true);
+}
+
+fn write_report_now(watchdog: bool) {
+    let _write_guard = if watchdog {
+        match try_lock_bounded(&WRITE_LOCK, std::time::Duration::from_millis(200)) {
+            Some(g) => g,
+            None => return,
+        }
+    } else {
+        WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    };
+
+    let mut guard = if watchdog {
+        match try_lock_bounded(&STATE, std::time::Duration::from_millis(50)) {
+            Some(g) => g,
+            None => return,
+        }
+    } else {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    };
     let Some(st) = guard.as_mut() else { return };
     if st.written {
         return;
     }
     st.written = true;
+    st.finalizing = true;
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     if st.gpu_passes.is_none() && !st.frames.is_empty() {
         let n = st.frames.len().max(1) as u64;
-        st.gpu_passes = d3d12_metal::metal::passtiming::snapshot(n, false);
+        st.gpu_passes = if watchdog {
+            d3d12_metal::metal::passtiming::try_take_window_snapshot(n)
+        } else {
+            d3d12_metal::metal::passtiming::take_window_snapshot(n)
+        };
     }
 
     let report = build_report(st);
@@ -898,7 +1047,7 @@ fn build_report(st: &BreakdownState) -> BreakdownReport {
     let cs_encs: Vec<f64> = st.frames.iter().map(|f| f.cs_encode_ms).collect();
     let cs_flushes: Vec<f64> = st.frames.iter().map(|f| f.cs_flush_wait_ms).collect();
 
-    let wall_ms_total: f64 = dts.iter().sum();
+    let wall_ms_total: f64 = norm_zero(dts.iter().fold(0.0f64, |acc, &x| acc + x));
     let dt_ms = compute_dist(&dts);
     let present_ms = compute_dist(&press);
     let cpu_non_present_ms = compute_dist(&cpus);
@@ -970,7 +1119,11 @@ fn build_report(st: &BreakdownState) -> BreakdownReport {
 
     let aot_misses_total: u64 = st.frames.iter().map(|f| f.aot_misses).sum();
     let jit_compiles_total: u64 = st.frames.iter().map(|f| f.jit_compiles).sum();
-    let jit_compile_ms_total: f64 = st.frames.iter().map(|f| f.jit_compile_ms).sum();
+    let jit_compile_ms_total: f64 = norm_zero(
+        st.frames
+            .iter()
+            .fold(0.0f64, |acc, f| acc + f.jit_compile_ms),
+    );
     let jit_compile_max_frame_ms = st
         .frames
         .iter()
@@ -1209,12 +1362,17 @@ fn render_summary(r: &BreakdownReport) -> String {
     s
 }
 
-fn fmt_f(v: f64) -> String {
-    if v.is_finite() {
-        format!("{v:.4}")
+#[inline]
+fn norm_zero(v: f64) -> f64 {
+    if !v.is_finite() || v == 0.0 {
+        0.0
     } else {
-        "0.0".to_string()
+        v
     }
+}
+
+fn fmt_f(v: f64) -> String {
+    format!("{:.4}", norm_zero(v))
 }
 
 fn write_dist_json(out: &mut String, d: &DistStats) {
@@ -1618,6 +1776,7 @@ mod tests {
             first_ts_ns: Some(0),
             prev: None,
             window_started: true,
+            finalizing: false,
             written: false,
             present_tid: 0x1c8,
             submit_tid: 0x1fc,
@@ -1714,5 +1873,58 @@ mod tests {
         st.frames[1].gpu_busy_ms = 16.2;
         let rep_gpu = build_report(&st);
         assert_eq!(rep_gpu.limiter.primary, "gpu_bound");
+    }
+
+    #[test]
+    fn empty_window_formats_positive_zero_and_watchdog_flushes_open_ended_report() {
+        let dir = std::env::temp_dir().join(format!("port_fb_watchdog_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_json = dir.join("breakdown.json");
+        let out_summary = summary_path_for(&out_json);
+
+        // Install an open-ended capture state with zero captured frames to exercise both
+        // `-0.0` normalization and watchdog flushing before `libc::_exit`.
+        {
+            let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *g = Some(BreakdownState {
+                path: out_json.clone(),
+                range: FrameRange::default(),
+                exe: "WatchdogTest.exe".to_string(),
+                game_dir: "/tmp/game".to_string(),
+                manifest: String::new(),
+                first_ts_ns: None,
+                prev: None,
+                window_started: false,
+                finalizing: false,
+                written: false,
+                present_tid: 0,
+                submit_tid: 0,
+                frames: Vec::new(),
+                thread_accums: HashMap::new(),
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                gpu_passes: None,
+            });
+        }
+
+        flush_for_watchdog();
+
+        let json = std::fs::read_to_string(&out_json).expect("watchdog must flush breakdown json");
+        let summary =
+            std::fs::read_to_string(&out_summary).expect("watchdog must flush breakdown summary");
+        assert!(json.contains("\"frame_count\": 0"));
+        assert!(json.contains("\"wall_ms_total\": 0.0000"));
+        assert!(json.contains("\"jit_compile_ms_total\": 0.0000"));
+        assert!(!json.contains("-0.0"), "JSON must never emit -0.0: {json}");
+        assert!(!summary.contains("-0.0"), "summary must never emit -0.0: {summary}");
+        assert!(summary.contains("Primary Limiter: [insufficient_frames]"));
+
+        // Second watchdog call is a no-op once written.
+        flush_for_watchdog();
+
+        {
+            let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *g = None;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
