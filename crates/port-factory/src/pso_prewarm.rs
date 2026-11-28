@@ -397,18 +397,20 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
         if let Some(ref sc) = app_bundle_shader_cache {
             push_unique_manifest_dir(&mut pso_dirs, sc.join("pso/pso_manifest"));
         }
-        if let Some(ref id) = app_id {
-            if let Some(per_game) = discover_per_game_pso_manifest(&pso_cache_root, id) {
-                push_unique_manifest_dir(&mut pso_dirs, per_game);
-            }
+        // Honor explicit `PORT_PSO_MANIFEST` / `AW2_PSO_MANIFEST` (env > `game.toml [knobs]`)
+        // before falling back to default per-game discovery, matching runtime discovery order.
+        if let Some(p) = effective_knob_path(
+            "PORT_PSO_MANIFEST",
+            "AW2_PSO_MANIFEST",
+            parsed_manifest.as_ref(),
+        ) {
+            push_unique_manifest_dir(&mut pso_dirs, p);
         }
         if pso_dirs.is_empty() {
-            if let Some(p) = effective_knob_path(
-                "PORT_PSO_MANIFEST",
-                "AW2_PSO_MANIFEST",
-                parsed_manifest.as_ref(),
-            ) {
-                push_unique_manifest_dir(&mut pso_dirs, p);
+            if let Some(ref id) = app_id {
+                if let Some(per_game) = discover_per_game_pso_manifest(&pso_cache_root, id) {
+                    push_unique_manifest_dir(&mut pso_dirs, per_game);
+                }
             }
         }
         if pso_dirs.is_empty() {
@@ -1360,5 +1362,57 @@ mod tests {
         let cli_resolved = resolve_manifest_inputs(&cli_opts).unwrap();
         assert_eq!(cli_resolved.shader_cache_root, cli_sc);
         assert_eq!(cli_resolved.pso_cache_root, knob_pso);
+    }
+
+    #[test]
+    fn explicit_pso_manifest_knob_takes_precedence_over_per_game_default() {
+        let tmp = TempDirGuard::create_unique("pso_manifest_knob_prec").unwrap();
+        let pso_root = tmp.path().join("pso_root");
+        let per_game_dir = per_game_manifest_dir(&pso_root, "override-game");
+        let knob_manifest_dir = tmp.path().join("knob_override_manifest");
+        let env_manifest_dir = tmp.path().join("env_override_manifest");
+        write_sample_manifest(&per_game_dir);
+        write_sample_manifest(&knob_manifest_dir);
+        write_sample_manifest(&env_manifest_dir);
+
+        let manifest_toml = tmp.path().join("game.toml");
+        fs::write(
+            &manifest_toml,
+            format!(
+                "[app]\nid = \"override-game\"\nname = \"Override\"\nexe = \"Override.exe\"\n\n\
+                 [knobs]\nPORT_PSO_CACHE = \"{}\"\nPORT_PSO_MANIFEST = \"{}\"\n",
+                pso_root.display(),
+                knob_manifest_dir.display()
+            ),
+        )
+        .unwrap();
+
+        // 1. `game.toml [knobs].PORT_PSO_MANIFEST` must win over existing default per-game manifest.
+        {
+            let _env = EnvGuard::set(&[
+                ("PORT_PSO_MANIFEST", None),
+                ("AW2_PSO_MANIFEST", None),
+                ("PORT_PSO_CACHE", None),
+                ("AW2_PSO_CACHE", None),
+            ]);
+            let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+            opts.manifest_path = Some(manifest_toml.clone());
+            let resolved = resolve_manifest_inputs(&opts).unwrap();
+            assert_eq!(resolved.pso_dirs, vec![knob_manifest_dir.clone()]);
+        }
+
+        // 2. Shell env `PORT_PSO_MANIFEST` must win over both `game.toml [knobs]` and default per-game.
+        {
+            let _env = EnvGuard::set(&[
+                ("PORT_PSO_MANIFEST", Some(&env_manifest_dir)),
+                ("AW2_PSO_MANIFEST", None),
+                ("PORT_PSO_CACHE", None),
+                ("AW2_PSO_CACHE", None),
+            ]);
+            let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+            opts.manifest_path = Some(manifest_toml);
+            let resolved = resolve_manifest_inputs(&opts).unwrap();
+            assert_eq!(resolved.pso_dirs, vec![env_manifest_dir]);
+        }
     }
 }

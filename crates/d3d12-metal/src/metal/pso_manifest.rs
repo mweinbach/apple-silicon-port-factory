@@ -1613,6 +1613,14 @@ fn pso_hydrate_enabled() -> bool {
     }
 }
 
+/// Returns `true` when `cache` is safe and useful to warm via background archive-only hydration.
+/// Skips cold/empty caches and compacting sessions (`> max_archives`), where pipelines must flow
+/// through `MTL4Compiler` + `setLookupArchives` so the compacting serializer captures them before
+/// old archives are removed on final flush.
+fn should_hydrate_cache(cache: &PipelineCache) -> bool {
+    !cache.is_cold_device() && cache.loaded_archive_count() > 0 && !cache.is_compacting()
+}
+
 /// Spawns a non-blocking background archive-only hydration pass on warm launches
 /// (`PORT_PSO_HYDRATE`, default enabled on macOS, disabled on iOS).
 ///
@@ -1630,7 +1638,7 @@ pub fn hydrate_warm_cache_background() {
     let Ok(cache) = crate::metal::pipeline::pso_cache() else {
         return;
     };
-    if cache.is_cold_device() || cache.loaded_archive_count() == 0 {
+    if !should_hydrate_cache(cache) {
         return;
     }
     let pso_dirs = PsoManifest::discover_dirs();
@@ -2164,6 +2172,67 @@ mod tests {
         let err_mixed = verify_cache_hits_in_dir(&pso_dir, &[valid_dir, missing_dir], 1)
             .expect_err("missing sibling manifest must fail strict verification");
         assert!(err_mixed.contains("failed to load manifest"), "{err_mixed}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hydrate_skips_cold_and_compacting_caches_but_allows_warm_cache() {
+        let Some(dev) = crate::metal::device() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "d3d12_pso_hydrate_compacting_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Cold cache: 0 archives -> must skip hydration.
+        let cfg_warm = PipelineCacheConfig {
+            dir: Some(root.clone()),
+            max_archives: 16,
+            flush_on_drop: false,
+        };
+        let cold = PipelineCache::open(&dev.dev, &cfg_warm).unwrap();
+        assert!(!should_hydrate_cache(&cold));
+
+        // Produce 2 distinct `.mtl4a` archives so `max_archives: 1` triggers compaction.
+        let lib1 = cold
+            .library_from_source(
+                "hyd1",
+                "kernel void k_hyd1(device uint *out [[buffer(0)]]) { out[0] = 1; }",
+            )
+            .unwrap();
+        let _p1 = cold.compute_pipeline_from_function(Some(0xa1), &lib1, "k_hyd1").unwrap();
+        assert!(cold.flush_incremental().unwrap().is_some());
+        let lib2 = cold
+            .library_from_source(
+                "hyd2",
+                "kernel void k_hyd2(device uint *out [[buffer(0)]]) { out[0] = 2; }",
+            )
+            .unwrap();
+        let _p2 = cold.compute_pipeline_from_function(Some(0xa2), &lib2, "k_hyd2").unwrap();
+        assert!(cold.flush_incremental().unwrap().is_some());
+        drop(cold);
+
+        // Warm non-compacting cache (2 archives <= 16) -> hydration enabled.
+        let warm = PipelineCache::open(&dev.dev, &cfg_warm).unwrap();
+        assert_eq!(warm.loaded_archive_count(), 2);
+        assert!(!warm.is_compacting());
+        assert!(should_hydrate_cache(&warm));
+        drop(warm);
+
+        // Compacting cache (2 archives > 1) -> hydration MUST be skipped so pipelines flow
+        // through the compacting serializer before original archives are deleted.
+        let cfg_compact = PipelineCacheConfig {
+            dir: Some(root.clone()),
+            max_archives: 1,
+            flush_on_drop: false,
+        };
+        let compacting = PipelineCache::open(&dev.dev, &cfg_compact).unwrap();
+        assert!(compacting.is_compacting());
+        assert!(!should_hydrate_cache(&compacting));
+        drop(compacting);
 
         let _ = std::fs::remove_dir_all(&root);
     }
