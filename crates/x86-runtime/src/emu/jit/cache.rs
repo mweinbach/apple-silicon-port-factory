@@ -187,6 +187,16 @@ fn fast_gpr_writes(op: &FastOp, ins: &iced_x86::Instruction) -> Option<u16> {
                 0
             }
         }
+        K_AVX512 => {
+            if matches!(
+                op.x & 0x3F,
+                crate::emu::avx512::AVX512_KMOVW_RK | crate::emu::avx512::AVX512_VMOVQ_GX
+            ) {
+                r0
+            } else {
+                0
+            }
+        }
         _ => return None,
     })
 }
@@ -1392,6 +1402,8 @@ impl JitCache {
         cpu.jx.atomic_locks = crate::emu::cpu::atomic_locks_ptr();
         cpu.jx.x87_state = crate::emu::x87::x87_state_ptr();
         cpu.jx.x87_helpers = crate::emu::x87::x87_helpers_ptr();
+        cpu.jx.avx512_state = crate::emu::avx512::avx512_state_ptr();
+        cpu.jx.avx512_helper = crate::emu::avx512::avx512_helper_ptr();
         cpu.jx.sys_helpers = crate::emu::cpu::sys_helpers_ptr();
         cpu.jx.x87_cw = crate::emu::regfile_ext::x87_cw_ptr();
         if cpu.jx.teb == 0 {
@@ -1503,6 +1515,8 @@ impl JitCache {
         cpu.jx.atomic_locks = crate::emu::cpu::atomic_locks_ptr();
         cpu.jx.x87_state = crate::emu::x87::x87_state_ptr();
         cpu.jx.x87_helpers = crate::emu::x87::x87_helpers_ptr();
+        cpu.jx.avx512_state = crate::emu::avx512::avx512_state_ptr();
+        cpu.jx.avx512_helper = crate::emu::avx512::avx512_helper_ptr();
         cpu.jx.sys_helpers = crate::emu::cpu::sys_helpers_ptr();
         cpu.jx.x87_cw = crate::emu::regfile_ext::x87_cw_ptr();
         if cpu.jx.teb == 0 {
@@ -2204,6 +2218,7 @@ pub(in crate::emu) struct TrScratch {
     pub(super) cold: Vec<ColdNan>,
     pub(super) x87_colds: Vec<X87Cold>,
     pub(super) x87_tramp_calls: Vec<usize>,
+    pub(super) avx512_tramp_calls: Vec<usize>,
     pub(super) lits: Vec<(usize, u64)>,
     pub(super) lits128: Vec<(usize, u64, u64)>,
     pub(super) pool: Vec<(u64, usize)>,
@@ -2230,6 +2245,7 @@ impl TrScratch {
             cold: Vec::new(),
             x87_colds: Vec::new(),
             x87_tramp_calls: Vec::new(),
+            avx512_tramp_calls: Vec::new(),
             lits: Vec::new(),
             lits128: Vec::new(),
             pool: Vec::new(),
@@ -2265,6 +2281,7 @@ pub(super) fn new_tr<'a>(
     let mut cold = core::mem::take(&mut sc.cold);
     let mut x87_colds = core::mem::take(&mut sc.x87_colds);
     let mut x87_tramp_calls = core::mem::take(&mut sc.x87_tramp_calls);
+    let mut avx512_tramp_calls = core::mem::take(&mut sc.avx512_tramp_calls);
     let mut lits = core::mem::take(&mut sc.lits);
     let mut lits128 = core::mem::take(&mut sc.lits128);
     let mut pool = core::mem::take(&mut sc.pool);
@@ -2283,6 +2300,7 @@ pub(super) fn new_tr<'a>(
     cold.clear();
     x87_colds.clear();
     x87_tramp_calls.clear();
+    avx512_tramp_calls.clear();
     lits.clear();
     lits128.clear();
     pool.clear();
@@ -2364,6 +2382,7 @@ pub(super) fn new_tr<'a>(
         x87_sw_top_dirty: false,
         x87_colds,
         x87_tramp_calls,
+        avx512_tramp_calls,
         retlit: retlit_enabled(),
         lits,
         lits128,

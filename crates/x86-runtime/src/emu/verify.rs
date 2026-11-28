@@ -1271,6 +1271,59 @@ fn compare_x87_states(got: &super::x87::X87State, want: &super::x87::X87State) -
     DiffResult::Match
 }
 
+fn seed_avx512(ip: u64, trial: usize) -> super::avx512::Avx512State {
+    let mut rng = XorRng(ip ^ ((trial as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ 0xA512_512A_F00D_1234);
+    let mut st = super::avx512::Avx512State::default();
+    for i in 0..16 {
+        st.zmm_hi[i][0] = (rng.next() as u128) | ((rng.next() as u128) << 64);
+        st.zmm_hi[i][1] = (rng.next() as u128) | ((rng.next() as u128) << 64);
+        for c in 0..4 {
+            st.zmm_ext[i][c] = (rng.next() as u128) | ((rng.next() as u128) << 64);
+        }
+    }
+    // Seed non-trivial opmasks across k0..k7 (including partial masks, all-ones, and zero).
+    st.k[0] = 0xFFFF;
+    st.k[1] = 0x5555;
+    st.k[2] = 0x00FF;
+    st.k[3] = 0xAAAA;
+    st.k[4] = 0x000F;
+    st.k[5] = 0x0000;
+    st.k[6] = rng.next() & 0xFFFF;
+    st.k[7] = rng.next() & 0xFFFF;
+    st
+}
+
+fn compare_avx512_states(got: &super::avx512::Avx512State, want: &super::avx512::Avx512State) -> DiffResult {
+    for i in 0..8 {
+        if got.k[i] != want.k[i] {
+            return DiffResult::Critical(
+                "avx512_k",
+                format!("k{i} got={:#018x} want={:#018x}", got.k[i], want.k[i]),
+            );
+        }
+    }
+    for i in 0..16 {
+        if got.zmm_hi[i] != want.zmm_hi[i] {
+            return DiffResult::Critical(
+                "avx512_zmm_hi",
+                format!("zmm{i}_hi got={:032x?} want={:032x?}", got.zmm_hi[i], want.zmm_hi[i]),
+            );
+        }
+        if got.zmm_ext[i] != want.zmm_ext[i] {
+            return DiffResult::Critical(
+                "avx512_zmm_ext",
+                format!(
+                    "zmm{} got={:032x?} want={:032x?}",
+                    i + 16,
+                    got.zmm_ext[i],
+                    want.zmm_ext[i]
+                ),
+            );
+        }
+    }
+    DiffResult::Match
+}
+
 fn merge_diff(a: DiffResult, b: DiffResult) -> DiffResult {
     match (a, b) {
         (c @ DiffResult::Critical(..), _) | (_, c @ DiffResult::Critical(..)) => c,
@@ -1323,6 +1376,13 @@ fn export_oracle_ins(
     post: &Cpu,
 ) -> bool {
     // Only export register-only FP/SIMD instructions directly supported by `x86_oracle.py`
+    // (Rosetta 2 does not support EVEX AVX-512 or AMD XOP encodings).
+    if matches!(
+        ins.encoding(),
+        iced_x86::EncodingKind::EVEX | iced_x86::EncodingKind::XOP
+    ) {
+        return false;
+    }
     if (0..ins.op_count()).any(|i| ins.op_kind(i) == OpKind::Memory) {
         return false;
     }
@@ -1448,6 +1508,13 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
         }
     }
     let _x87_restore = VerifyX87Restore(super::x87::x87_snapshot());
+    struct VerifyAvx512Restore(super::avx512::Avx512State);
+    impl Drop for VerifyAvx512Restore {
+        fn drop(&mut self) {
+            super::avx512::avx512_restore(self.0);
+        }
+    }
+    let _avx512_restore = VerifyAvx512Restore(super::avx512::avx512_snapshot());
 
     let mut sb = Sandbox::new()?;
     let mut bc = Box::new(BlockCache::new());
@@ -1519,10 +1586,12 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
             let mut block_ran_any = false;
             for trial in 0..cfg.trials.max(1) {
                 let init_cpu = seed_trial(&mut sb, ip, trial);
+                let init_avx512 = seed_avx512(ip, trial);
 
                 // 1) Generic iced-x86 interpreter reference run (also validates every memory access!)
                 super::apply_guest_mxcsr_hw(init_cpu.jx.mxcsr);
                 super::x87::x87_reset();
+                super::avx512::avx512_restore(init_avx512);
                 unsafe { sb.load_snapshot() };
                 let mut gen_cpu = clone_cpu(&init_cpu);
                 let mut ok = true;
@@ -1580,6 +1649,7 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                 }
                 let gen_mem = unsafe { sb.capture() };
                 let gen_x87 = super::x87::x87_snapshot();
+                let gen_avx512 = super::avx512::avx512_snapshot();
                 block_ran_any = true;
                 rep.trials_executed += 1;
 
@@ -1633,22 +1703,27 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                 if cfg.check_fast {
                     super::apply_guest_mxcsr_hw(init_cpu.jx.mxcsr);
                     super::x87::x87_reset();
+                    super::avx512::avx512_restore(init_avx512);
                     unsafe { sb.load_snapshot() };
                     let mut fast_cpu = clone_cpu(&init_cpu);
                     unsafe { run_fast_ops(&mut fast_cpu, ops, jcc_pair_extra.as_ref().map(|x| x.0)) };
                     let fast_mem = unsafe { sb.capture() };
                     let fast_x87 = super::x87::x87_snapshot();
+                    let fast_avx512 = super::avx512::avx512_snapshot();
                     let d = merge_diff(
-                        compare_states(
-                            &fast_cpu,
-                            &gen_cpu,
-                            &fast_mem,
-                            &gen_mem,
-                            FALL,
-                            has_approx,
-                            cfg.strict_nan_payload,
+                        merge_diff(
+                            compare_states(
+                                &fast_cpu,
+                                &gen_cpu,
+                                &fast_mem,
+                                &gen_mem,
+                                FALL,
+                                has_approx,
+                                cfg.strict_nan_payload,
+                            ),
+                            compare_x87_states(&fast_x87, &gen_x87),
                         ),
-                        compare_x87_states(&fast_x87, &gen_x87),
+                        compare_avx512_states(&fast_avx512, &gen_avx512),
                     );
                     let mut c = 0;
                     record_diff("fast", d, &mut c);
@@ -1668,6 +1743,7 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                     if !null_indirect_call && !taken_self_loop {
                         super::apply_guest_mxcsr_hw(init_cpu.jx.mxcsr);
                         super::x87::x87_reset();
+                        super::avx512::avx512_restore(init_avx512);
                         unsafe { sb.load_snapshot() };
                         let mut jcpu = clone_cpu(&init_cpu);
                         let run_res = unsafe { run_guarded(|| jit_cache.run_code_for_verify(&mut jcpu, bcp, None, code, 256)) };
@@ -1681,17 +1757,21 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                                 if unsafe { normalize_jit_exit(&mut jcpu, ex, &sb) } {
                                     let jmem = unsafe { sb.capture() };
                                     let jx87 = super::x87::x87_snapshot();
+                                    let javx512 = super::avx512::avx512_snapshot();
                                     let d = merge_diff(
-                                        compare_states(
-                                            &jcpu,
-                                            &gen_cpu,
-                                            &jmem,
-                                            &gen_mem,
-                                            jit_flag_mask,
-                                            has_approx,
-                                            cfg.strict_nan_payload,
+                                        merge_diff(
+                                            compare_states(
+                                                &jcpu,
+                                                &gen_cpu,
+                                                &jmem,
+                                                &gen_mem,
+                                                jit_flag_mask,
+                                                has_approx,
+                                                cfg.strict_nan_payload,
+                                            ),
+                                            compare_x87_states(&jx87, &gen_x87),
                                         ),
-                                        compare_x87_states(&jx87, &gen_x87),
+                                        compare_avx512_states(&javx512, &gen_avx512),
                                     );
                                     let mut c = 0;
                                     record_diff("jit", d, &mut c);
@@ -1707,6 +1787,7 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                     if !null_indirect_call {
                         super::apply_guest_mxcsr_hw(init_cpu.jx.mxcsr);
                         super::x87::x87_reset();
+                        super::avx512::avx512_restore(init_avx512);
                         unsafe { sb.load_snapshot() };
                         let mut acpu = clone_cpu(&init_cpu);
                         let run_res = unsafe { run_guarded(|| jit_cache.run_code_for_verify(&mut acpu, bcp, Some(enter), code, 256)) };
@@ -1720,17 +1801,21 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                                 if unsafe { normalize_jit_exit(&mut acpu, ex, &sb) } {
                                     let amem = unsafe { sb.capture() };
                                     let ax87 = super::x87::x87_snapshot();
+                                    let aavx512 = super::avx512::avx512_snapshot();
                                     let d = merge_diff(
-                                        compare_states(
-                                            &acpu,
-                                            &gen_cpu,
-                                            &amem,
-                                            &gen_mem,
-                                            jit_flag_mask,
-                                            has_approx,
-                                            cfg.strict_nan_payload,
+                                        merge_diff(
+                                            compare_states(
+                                                &acpu,
+                                                &gen_cpu,
+                                                &amem,
+                                                &gen_mem,
+                                                jit_flag_mask,
+                                                has_approx,
+                                                cfg.strict_nan_payload,
+                                            ),
+                                            compare_x87_states(&ax87, &gen_x87),
                                         ),
-                                        compare_x87_states(&ax87, &gen_x87),
+                                        compare_avx512_states(&aavx512, &gen_avx512),
                                     );
                                     let mut c = 0;
                                     record_diff("aot", d, &mut c);
@@ -1760,11 +1845,13 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                     };
                     let rva = start_ip.wrapping_sub(pe.base as u64) as u32;
                     let init_cpu = seed_trial(&mut sb, start_ip, 1);
+                    let init_avx512 = seed_avx512(start_ip, 1);
 
                     // Walk up to 6 linked blocks in Generic Interpreter FIRST to ensure the entire
                     // linked CFG trace exits the batch cleanly with zero unsafe memory accesses or loops.
                     super::apply_guest_mxcsr_hw(init_cpu.jx.mxcsr);
                     super::x87::x87_reset();
+                    super::avx512::avx512_restore(init_avx512);
                     unsafe { sb.load_snapshot() };
                     let mut gen_cpu = clone_cpu(&init_cpu);
                     let mut cur_ip = start_ip;
@@ -1860,8 +1947,10 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                     }
                     let gen_mem = unsafe { sb.capture() };
                     let gen_x87 = super::x87::x87_snapshot();
+                    let gen_avx512 = super::avx512::avx512_snapshot();
                     super::apply_guest_mxcsr_hw(init_cpu.jx.mxcsr);
                     super::x87::x87_reset();
+                    super::avx512::avx512_restore(init_avx512);
                     unsafe { sb.load_snapshot() };
                     let mut acpu = clone_cpu(&init_cpu);
                     let run_res = unsafe { run_guarded(|| jit_cache.run_code_for_verify(&mut acpu, bcp, Some(enter), code, 1024)) };
@@ -1890,18 +1979,22 @@ fn verify_with_frozen_clock(pe: &MappedPe, cfg: &VerifyConfig) -> Result<BinaryV
                     }
                     let amem = unsafe { sb.capture() };
                     let ax87 = super::x87::x87_snapshot();
+                    let aavx512 = super::avx512::avx512_snapshot();
                     rep.linked_traces_tested += 1;
                     match merge_diff(
-                        compare_states(
-                            &acpu,
-                            &gen_cpu,
-                            &amem,
-                            &gen_mem,
-                            last_flag_mask,
-                            trace_approx,
-                            cfg.strict_nan_payload,
+                        merge_diff(
+                            compare_states(
+                                &acpu,
+                                &gen_cpu,
+                                &amem,
+                                &gen_mem,
+                                last_flag_mask,
+                                trace_approx,
+                                cfg.strict_nan_payload,
+                            ),
+                            compare_x87_states(&ax87, &gen_x87),
                         ),
-                        compare_x87_states(&ax87, &gen_x87),
+                        compare_avx512_states(&aavx512, &gen_avx512),
                     ) {
                         DiffResult::Match => {}
                         DiffResult::NanPayloadOnly => {

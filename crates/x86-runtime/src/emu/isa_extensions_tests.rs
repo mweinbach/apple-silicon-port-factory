@@ -39,6 +39,7 @@ fn run_all_tiers_equal(code: &[u8], init: &[u8], mut check: impl FnMut(&str, &[u
         }
         let saved_mxcsr = win32_rt::ucrt::runtime::guest_mxcsr();
         win32_rt::ucrt::runtime::set_guest_mxcsr(0x1f80);
+        avx512::avx512_reset();
         unsafe {
             emu_run_full(code_ptr as u64, [data as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]);
         }
@@ -752,4 +753,581 @@ fn slice5_ops_aot_and_static_macho_inclusion() {
         assert!(!obj.is_empty());
     }
     drop(code_buf);
+}
+
+#[test]
+fn xop_vprotd_vprotq_known_answers_and_4tier_difftest() {
+    // Buffer layout (256 bytes):
+    //   0x00..0x10: dwords = [0x0123_4567, 0x89AB_CDEF, 0xF00D_CAFE, 0x8000_0001]
+    //   0x10..0x20: dwords variable counts = [7, -1 (0xFF), -32 (0xE0), -128 (0x80)]
+    //   0x20..0x30: qwords = [0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210]
+    //   0x30..0x40: qwords variable counts = [13, -5 (0xFB)]
+    //   0x40..0x60: sentinel YMM (non-zero upper 128b)
+    //   0x60..0x80: out0 = vprotd imm8=7 RR (full YMM stored -> upper 128b MUST be 0)
+    //   0x80..0x90: out1 = vprotd imm8=0 RM
+    //   0x90..0xA0: out2 = vprotq imm8=19 RR
+    //   0xA0..0xB0: out3 = vprotq imm8=63 RM
+    //   0xB0..0xC0: out4 = vprotd var RR
+    //   0xC0..0xD0: out5 = vprotd var RM (mem op1)
+    //   0xD0..0xE0: out6 = vprotq var RM (mem op2)
+    //   0xE0..0xE8: flags_before, 0xE8..0xF0: flags_after
+    let mut init = vec![0u8; 256];
+    let d0: [u32; 4] = [0x0123_4567, 0x89AB_CDEF, 0xF00D_CAFE, 0x8000_0001];
+    let dc: [u32; 4] = [7, 0x0000_00FF, 0x1234_56E0, 0xFFFF_FF80];
+    let q0: [u64; 2] = [0x0123_4567_89AB_CDEF, 0xFEDC_BA98_7654_3210];
+    let qc: [u64; 2] = [13, 0xDEAD_BEEF_CAFE_00FB];
+    for i in 0..4 {
+        init[i * 4..i * 4 + 4].copy_from_slice(&d0[i].to_le_bytes());
+        init[0x10 + i * 4..0x10 + i * 4 + 4].copy_from_slice(&dc[i].to_le_bytes());
+    }
+    for i in 0..2 {
+        init[0x20 + i * 8..0x20 + i * 8 + 8].copy_from_slice(&q0[i].to_le_bytes());
+        init[0x30 + i * 8..0x30 + i * 8 + 8].copy_from_slice(&qc[i].to_le_bytes());
+    }
+    init[0x40..0x60].fill(0xAA);
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.vmovdqu(ymm0, ptr(rcx + 0x40)).unwrap(); // dirty ymm0 upper half
+    a.vmovdqu(xmm1, ptr(rcx + 0x00)).unwrap();
+    a.vmovdqu(xmm2, ptr(rcx + 0x10)).unwrap();
+    a.vmovdqu(xmm3, ptr(rcx + 0x20)).unwrap();
+    a.vmovdqu(xmm4, ptr(rcx + 0x30)).unwrap();
+    // Set distinctive RFLAGS (CF=1, SF=0, ZF=0, OF=0) and snapshot before XOP ops.
+    a.mov(eax, 1).unwrap();
+    a.sub(eax, 2).unwrap();
+    a.pushfq().unwrap();
+    a.pop(rdx).unwrap();
+    a.mov(qword_ptr(rcx + 0xE0), rdx).unwrap();
+    // XOP ops
+    a.vprotd(xmm0, xmm1, 7).unwrap();
+    a.vmovdqu(ptr(rcx + 0x60), ymm0).unwrap();
+    a.vprotd(xmm5, xmmword_ptr(rcx + 0x00), 0).unwrap();
+    a.vmovdqu(ptr(rcx + 0x80), xmm5).unwrap();
+    a.vprotq(xmm6, xmm3, 19).unwrap();
+    a.vmovdqu(ptr(rcx + 0x90), xmm6).unwrap();
+    a.vprotq(xmm7, xmmword_ptr(rcx + 0x20), 63).unwrap();
+    a.vmovdqu(ptr(rcx + 0xA0), xmm7).unwrap();
+    a.vprotd(xmm8, xmm1, xmm2).unwrap();
+    a.vmovdqu(ptr(rcx + 0xB0), xmm8).unwrap();
+    a.vprotd(xmm9, xmmword_ptr(rcx + 0x00), xmm2).unwrap();
+    a.vmovdqu(ptr(rcx + 0xC0), xmm9).unwrap();
+    a.vprotq(xmm10, xmm3, xmmword_ptr(rcx + 0x30)).unwrap();
+    a.vmovdqu(ptr(rcx + 0xD0), xmm10).unwrap();
+    a.pushfq().unwrap();
+    a.pop(rdx).unwrap();
+    a.mov(qword_ptr(rcx + 0xE8), rdx).unwrap();
+    a.vzeroupper().unwrap();
+    a.ret().unwrap();
+    let code = a.assemble(0x1_4000_2000).unwrap();
+
+    let rd32 = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+    let rd64 = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+
+    run_all_tiers_equal(&code, &init, |tier, out| {
+        for i in 0..4 {
+            assert_eq!(rd32(out, 0x60 + i * 4), d0[i].rotate_left(7), "{tier}: vprotd imm8=7 lane {i}");
+            assert_eq!(rd32(out, 0x80 + i * 4), d0[i], "{tier}: vprotd imm8=0 lane {i}");
+        }
+        assert_eq!(&out[0x70..0x80], &[0u8; 16], "{tier}: XOP vprotd must zero ymm_hi");
+        assert_eq!(rd64(out, 0x90), q0[0].rotate_left(19), "{tier}: vprotq imm8=19 lane 0");
+        assert_eq!(rd64(out, 0x98), q0[1].rotate_left(19), "{tier}: vprotq imm8=19 lane 1");
+        assert_eq!(rd64(out, 0xA0), q0[0].rotate_left(63), "{tier}: vprotq imm8=63 lane 0");
+        assert_eq!(rd64(out, 0xA8), q0[1].rotate_left(63), "{tier}: vprotq imm8=63 lane 1");
+        let exp_dvar = [
+            d0[0].rotate_left(7),
+            d0[1].rotate_right(1),
+            d0[2], // -32 mod 32 = 0
+            d0[3], // -128 mod 32 = 0
+        ];
+        for i in 0..4 {
+            assert_eq!(rd32(out, 0xB0 + i * 4), exp_dvar[i], "{tier}: vprotd var RR lane {i}");
+            assert_eq!(rd32(out, 0xC0 + i * 4), exp_dvar[i], "{tier}: vprotd var RM lane {i}");
+        }
+        assert_eq!(rd64(out, 0xD0), q0[0].rotate_left(13), "{tier}: vprotq var RM lane 0");
+        assert_eq!(rd64(out, 0xD8), q0[1].rotate_right(5), "{tier}: vprotq var RM lane 1");
+        assert_eq!(rd64(out, 0xE0) & 0x8D5, rd64(out, 0xE8) & 0x8D5, "{tier}: XOP must preserve RFLAGS");
+    });
+}
+
+#[test]
+fn avx512_kmovw_and_vpmullq_known_answers_and_4tier_difftest() {
+    // Buffer layout (512 bytes):
+    //   0x00..0x40: A (8 × u64)
+    //   0x40..0x80: B (8 × u64)
+    //   0x80..0x88: bcast64 = 0x1000_0000_0000_0003
+    //   0x88..0x8A: mask_mem16 = 0x005A (bits 1,3,4,6 set)
+    //   0x90..0xD0: merge sentinel (8 × 0xDEAD_BEEF_CAFE_0000 + lane)
+    //   0x100..0x108: kmovw r32, k result (64b store to check upper 32b zeroed)
+    //   0x108..0x10A: kmovw m16, k result
+    //   0x110..0x130: vpmullq xmm (128b) + verify ymm_hi zeroed (32B store)
+    //   0x130..0x150: vpmullq ymm (256b) unmasked RM
+    //   0x150..0x190: vpmullq zmm (512b) {k2} merge-masked + {1to8} broadcast on zmm17
+    //   0x190..0x1D0: vpmullq zmm (512b) {k3}{z} zero-masked RR on zmm20
+    let mut init = vec![0u8; 512];
+    let va: [u64; 8] = [
+        3,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0x1234_5678_9ABC_DEF0,
+        0x8000_0000_0000_0001,
+        7,
+        42,
+        0x0000_0001_0000_0001,
+        0xFEED_FACE_DEAD_BEEF,
+    ];
+    let vb: [u64; 8] = [
+        5,
+        2,
+        0x0FED_CBA9_8765_4321,
+        3,
+        11,
+        0xFFFF_FFFF_FFFF_FFFF,
+        0x0000_0001_0000_0002,
+        13,
+    ];
+    let bcast64: u64 = 0x1000_0000_0000_0003;
+    let mask_m16: u16 = 0x005A; // binary 0101_1010 -> lanes 1, 3, 4, 6
+    let sent: [u64; 8] = core::array::from_fn(|i| 0xDEAD_BEEF_CAFE_0000 | (i as u64));
+    for i in 0..8 {
+        init[i * 8..i * 8 + 8].copy_from_slice(&va[i].to_le_bytes());
+        init[0x40 + i * 8..0x40 + i * 8 + 8].copy_from_slice(&vb[i].to_le_bytes());
+        init[0x90 + i * 8..0x90 + i * 8 + 8].copy_from_slice(&sent[i].to_le_bytes());
+    }
+    init[0x80..0x88].copy_from_slice(&bcast64.to_le_bytes());
+    init[0x88..0x8A].copy_from_slice(&mask_m16.to_le_bytes());
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    // Exercise all 5 kmovw forms (including k0 as general opmask register and r32 zero-ext)
+    a.mov(rax, 0xFFFF_FFFF_1234_A5C3u64).unwrap();
+    a.kmovw(k0, eax).unwrap();
+    a.kmovw(k3, k0).unwrap();
+    a.mov(rax, 0xFFFF_FFFF_FFFF_FFFFu64).unwrap();
+    a.kmovw(eax, k3).unwrap();
+    a.mov(qword_ptr(rcx + 0x100), rax).unwrap();
+    a.kmovw(k2, word_ptr(rcx + 0x88)).unwrap();
+    a.kmovw(word_ptr(rcx + 0x108), k2).unwrap();
+    // 128-bit vpmullq (dirty ymm0 first, verify EVEX.128 zeroes ymm_hi[0])
+    a.vmovdqu64(ymm0, ptr(rcx + 0x90)).unwrap();
+    a.vmovdqu64(xmm1, ptr(rcx + 0x00)).unwrap();
+    a.vpmullq(xmm0, xmm1, xmmword_ptr(rcx + 0x40)).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x110), ymm0).unwrap();
+    // 256-bit vpmullq
+    a.vmovdqu64(ymm2, ptr(rcx + 0x00)).unwrap();
+    a.vpmullq(ymm3, ymm2, ymmword_ptr(rcx + 0x40)).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x130), ymm3).unwrap();
+    // 512-bit vpmullq on zmm17..19 with {k2} merge-masking and {1to8} broadcast
+    a.vmovdqu64(zmm17, ptr(rcx + 0x90)).unwrap();
+    a.vmovdqu64(zmm18, ptr(rcx + 0x00)).unwrap();
+    a.vpmullq(zmm17.k2(), zmm18, qword_bcst(rcx + 0x80)).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x150), zmm17).unwrap();
+    // 512-bit vpmullq on zmm20 with {k3}{z} zero-masking RR
+    a.vmovdqu64(zmm20, ptr(rcx + 0x90)).unwrap();
+    a.vmovdqu64(zmm19, ptr(rcx + 0x40)).unwrap();
+    a.vpmullq(zmm20.k3().z(), zmm18, zmm19).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x190), zmm20).unwrap();
+    a.vzeroupper().unwrap();
+    a.ret().unwrap();
+    let code = a.assemble(0x1_4000_3000).unwrap();
+
+    let rd16 = |b: &[u8], off: usize| u16::from_le_bytes(b[off..off + 2].try_into().unwrap());
+    let rd64 = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+
+    run_all_tiers_equal(&code, &init, |tier, out| {
+        assert_eq!(rd64(out, 0x100), 0xA5C3, "{tier}: kmovw r32, k zero-extends to 64b");
+        assert_eq!(rd16(out, 0x108), mask_m16, "{tier}: kmovw m16, k");
+        assert_eq!(rd64(out, 0x110), va[0].wrapping_mul(vb[0]), "{tier}: vpmullq xmm lane 0");
+        assert_eq!(rd64(out, 0x118), va[1].wrapping_mul(vb[1]), "{tier}: vpmullq xmm lane 1");
+        assert_eq!(rd64(out, 0x120), 0, "{tier}: vpmullq xmm zeroes ymm_hi[0] lo");
+        assert_eq!(rd64(out, 0x128), 0, "{tier}: vpmullq xmm zeroes ymm_hi[0] hi");
+        for i in 0..4 {
+            assert_eq!(rd64(out, 0x130 + i * 8), va[i].wrapping_mul(vb[i]), "{tier}: vpmullq ymm lane {i}");
+        }
+        for i in 0..8 {
+            let exp_merge = if (mask_m16 & (1 << i)) != 0 { va[i].wrapping_mul(bcast64) } else { sent[i] };
+            assert_eq!(rd64(out, 0x150 + i * 8), exp_merge, "{tier}: vpmullq zmm merge+bcst lane {i}");
+            let exp_zero = if (0xA5C3u16 & (1 << i)) != 0 { va[i].wrapping_mul(vb[i]) } else { 0 };
+            assert_eq!(rd64(out, 0x190 + i * 8), exp_zero, "{tier}: vpmullq zmm zero-mask lane {i}");
+        }
+    });
+}
+
+#[test]
+fn avx512_int_lane_ops_and_fault_suppression_4tier_difftest() {
+    // Buffer layout (768 bytes):
+    //   0x00..0x40: D0 (16 × u32)
+    //   0x40..0x80: D1 (16 × u32)
+    //   0x80..0x90: B128 (4 × u32 for vbroadcasti32x4)
+    //   0x90..0x94: bcast32 = 0xA5A5_5A5A
+    //   0x100..0x140: out_vprold (512b)
+    //   0x140..0x180: out_vpxord (512b, bcast32)
+    //   0x180..0x1C0: out_vpandq (512b)
+    //   0x1C0..0x200: out_vporq (512b)
+    //   0x200..0x220: out_vshufi32x4_256 (imm8 = 0b11 -> lane0=src1[1], lane1=src2[1])
+    //   0x220..0x260: out_vshufi32x4_512 (imm8 = 0b11_01_10_00 -> src1[0], src1[2], src2[1], src2[3])
+    //   0x260..0x270: out_vextracti32x4 (lane 2 of zmm, masked store k1=0b0101)
+    //   0x270..0x290: out_vextracti64x4 (half 1 of zmm)
+    //   0x290..0x2D0: out_vbroadcasti32x4 (512b)
+    //   0x2D0..0x2F0: out_masked_store64 (pre-filled with 0xCC, masked store k2=0b1010 -> only qwords 1,3 change!)
+    //   0x2F0..0x300: out_fault_suppressed_zmm0_lo (zero-masked load from NULL with k5=0 -> must be 0, no fault!)
+    let mut init = vec![0u8; 768];
+    let d0: [u32; 16] = core::array::from_fn(|i| 0x1000_0001u32.wrapping_mul((i + 1) as u32));
+    let d1: [u32; 16] = core::array::from_fn(|i| 0x0101_0101u32.wrapping_mul((i + 17) as u32));
+    let b128: [u32; 4] = [0x1122_3344, 0x5566_7788, 0x99AA_BBCC, 0xDDEE_FF00];
+    let bcast32: u32 = 0xA5A5_5A5A;
+    for i in 0..16 {
+        init[i * 4..i * 4 + 4].copy_from_slice(&d0[i].to_le_bytes());
+        init[0x40 + i * 4..0x40 + i * 4 + 4].copy_from_slice(&d1[i].to_le_bytes());
+    }
+    for i in 0..4 {
+        init[0x80 + i * 4..0x80 + i * 4 + 4].copy_from_slice(&b128[i].to_le_bytes());
+    }
+    init[0x90..0x94].copy_from_slice(&bcast32.to_le_bytes());
+    init[0x260..0x270].fill(0xEE);
+    init[0x2D0..0x2F0].fill(0xCC);
+    init[0x2F0..0x300].fill(0x77);
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.vmovdqa32(zmm0, ptr(rcx + 0x00)).unwrap();
+    a.vmovdqa64(zmm1, ptr(rcx + 0x40)).unwrap();
+    // vprold 512b
+    a.vprold(zmm2, zmm0, 11).unwrap();
+    a.vmovdqu32(ptr(rcx + 0x100), zmm2).unwrap();
+    // vpxord 512b with {1to16} broadcast
+    a.vpxord(zmm3, zmm0, dword_bcst(rcx + 0x90)).unwrap();
+    a.vmovdqu32(ptr(rcx + 0x140), zmm3).unwrap();
+    // vpandq / vporq 512b
+    a.vpandq(zmm4, zmm0, zmm1).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x180), zmm4).unwrap();
+    a.vporq(zmm5, zmm0, zmm1).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x1C0), zmm5).unwrap();
+    // vshufi32x4 256b (imm8 = 0b11 -> lane0=src1[1], lane1=src2[1]) and 512b
+    a.vshufi32x4(ymm6, ymm0, ymm1, 0b11).unwrap();
+    a.vmovdqu32(ptr(rcx + 0x200), ymm6).unwrap();
+    a.vshufi32x4(zmm7, zmm0, zmm1, 0b11_01_10_00).unwrap();
+    a.vmovdqu32(ptr(rcx + 0x220), zmm7).unwrap();
+    // vextracti32x4 masked store {k1} (k1 = 0b0101)
+    a.mov(eax, 0b0101).unwrap();
+    a.kmovw(k1, eax).unwrap();
+    a.vextracti32x4(xmmword_ptr(rcx + 0x260).k1(), zmm0, 2).unwrap();
+    // vextracti64x4 half 1
+    a.vextracti64x4(ymmword_ptr(rcx + 0x270), zmm0, 1).unwrap();
+    // vbroadcasti32x4 512b
+    a.vbroadcasti32x4(zmm16, xmmword_ptr(rcx + 0x80)).unwrap();
+    a.vmovdqa32(ptr(rcx + 0x290), zmm16).unwrap();
+    // vmovdqu64 masked store {k2} (k2 = 0b1010 -> qwords 1 and 3 only)
+    a.mov(eax, 0b1010).unwrap();
+    a.kmovw(k2, eax).unwrap();
+    a.vmovdqu64(ymmword_ptr(rcx + 0x2D0).k2(), ymm0).unwrap();
+    // Fault suppression: k5 = 0 -> load & store at NULL (rax = 0) must NOT fault!
+    a.xor(eax, eax).unwrap();
+    a.kmovw(k5, eax).unwrap();
+    a.vmovdqu32(zmm22.k5().z(), zmmword_ptr(rax)).unwrap();
+    a.vmovdqu64(zmmword_ptr(rax).k5(), zmm0).unwrap();
+    a.vextracti32x4(xmmword_ptr(rcx + 0x2F0), zmm22, 0).unwrap();
+    a.vzeroupper().unwrap();
+    a.ret().unwrap();
+    let code = a.assemble(0x1_4000_4000).unwrap();
+
+    let rd32 = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+    let rd64 = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+
+    run_all_tiers_equal(&code, &init, |tier, out| {
+        for i in 0..16 {
+            assert_eq!(rd32(out, 0x100 + i * 4), d0[i].rotate_left(11), "{tier}: vprold lane {i}");
+            assert_eq!(rd32(out, 0x140 + i * 4), d0[i] ^ bcast32, "{tier}: vpxord bcst lane {i}");
+            assert_eq!(rd32(out, 0x180 + i * 4), d0[i] & d1[i], "{tier}: vpandq dword {i}");
+            assert_eq!(rd32(out, 0x1C0 + i * 4), d0[i] | d1[i], "{tier}: vporq dword {i}");
+            assert_eq!(rd32(out, 0x290 + i * 4), b128[i & 3], "{tier}: vbroadcasti32x4 lane {i}");
+        }
+        // vshufi32x4 256b: [d0[4..8], d1[4..8]]
+        for j in 0..4 {
+            assert_eq!(rd32(out, 0x200 + j * 4), d0[4 + j], "{tier}: vshufi32x4 256 lo {j}");
+            assert_eq!(rd32(out, 0x210 + j * 4), d1[4 + j], "{tier}: vshufi32x4 256 hi {j}");
+        }
+        // vshufi32x4 512b: [d0[0..4], d0[8..12], d1[4..8], d1[12..16]]
+        for j in 0..4 {
+            assert_eq!(rd32(out, 0x220 + j * 4), d0[j], "{tier}: vshufi32x4 512 c0 {j}");
+            assert_eq!(rd32(out, 0x230 + j * 4), d0[8 + j], "{tier}: vshufi32x4 512 c1 {j}");
+            assert_eq!(rd32(out, 0x240 + j * 4), d1[4 + j], "{tier}: vshufi32x4 512 c2 {j}");
+            assert_eq!(rd32(out, 0x250 + j * 4), d1[12 + j], "{tier}: vshufi32x4 512 c3 {j}");
+        }
+        // vextracti32x4 lane 2 with k1=0b0101 (dwords 0 and 2 written, 1 and 3 keep 0xEEEEEEEE)
+        assert_eq!(rd32(out, 0x260), d0[8], "{tier}: vextracti32x4 masked lane 0");
+        assert_eq!(rd32(out, 0x264), 0xEEEE_EEEE, "{tier}: vextracti32x4 masked lane 1 preserved");
+        assert_eq!(rd32(out, 0x268), d0[10], "{tier}: vextracti32x4 masked lane 2");
+        assert_eq!(rd32(out, 0x26C), 0xEEEE_EEEE, "{tier}: vextracti32x4 masked lane 3 preserved");
+        // vextracti64x4 half 1 = d0[8..16]
+        for j in 0..8 {
+            assert_eq!(rd32(out, 0x270 + j * 4), d0[8 + j], "{tier}: vextracti64x4 dword {j}");
+        }
+        // vmovdqu64 masked store k2=0b1010
+        assert_eq!(rd64(out, 0x2D0), 0xCCCC_CCCC_CCCC_CCCC, "{tier}: masked store q0 untouched");
+        assert_eq!(rd64(out, 0x2D8), (d0[2] as u64) | ((d0[3] as u64) << 32), "{tier}: masked store q1 written");
+        assert_eq!(rd64(out, 0x2E0), 0xCCCC_CCCC_CCCC_CCCC, "{tier}: masked store q2 untouched");
+        assert_eq!(rd64(out, 0x2E8), (d0[6] as u64) | ((d0[7] as u64) << 32), "{tier}: masked store q3 written");
+        // Fault-suppressed zero-masked load from NULL
+        assert_eq!(&out[0x2F0..0x300], &[0u8; 16], "{tier}: zero-masked NULL load zeroes dst without fault");
+    });
+}
+
+#[test]
+fn xop_avx512_aot_and_static_macho_inclusion() {
+    let mut code_buf = vec![0x90u8; 4096].into_boxed_slice();
+    let base = code_buf.as_ptr() as u64;
+    let entry_ip = base + 0x100;
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.kmovw(k1, eax).unwrap();
+    a.kmovw(k2, k1).unwrap();
+    a.kmovw(edx, k2).unwrap();
+    a.vprotd(xmm0, xmm1, 5).unwrap();
+    a.vprotq(xmm2, xmm3, 13).unwrap();
+    a.vprotd(xmm4, xmm5, xmm6).unwrap();
+    a.vprotq(xmm7, xmm8, xmm9).unwrap();
+    a.vpmullq(ymm0, ymm1, ymm2).unwrap();
+    a.vpmullq(zmm16.k1().z(), zmm17, zmm18).unwrap();
+    a.vprold(zmm0, zmm1, 7).unwrap();
+    a.vpxord(zmm2, zmm0, zmm1).unwrap();
+    a.vpandq(zmm3, zmm0, zmm1).unwrap();
+    a.vporq(zmm4, zmm0, zmm1).unwrap();
+    a.vmovdqa32(zmm5, zmm0).unwrap();
+    a.vmovdqu32(zmm6, zmm1).unwrap();
+    a.vmovdqa64(zmm7, zmm2).unwrap();
+    a.vmovdqu64(zmm8.k2(), zmm3).unwrap();
+    a.vshufi32x4(zmm9, zmm0, zmm1, 0xE4).unwrap();
+    a.vextracti32x4(xmm10, zmm9, 2).unwrap();
+    a.vextracti64x4(ymm11, zmm9, 1).unwrap();
+    a.vbroadcasti32x4(zmm12, xmmword_ptr(rcx)).unwrap();
+    a.vpaddq(zmm16, zmm17, zmm18).unwrap();
+    a.vpaddd(zmm16, zmm17, zmm18).unwrap();
+    a.vpmuludq(zmm16, zmm17, zmm18).unwrap();
+    a.vpsrlq(zmm16, zmm17, 5).unwrap();
+    a.vpsllq(zmm16, zmm17, 3).unwrap();
+    a.vpslld(zmm16, zmm17, 7).unwrap();
+    a.vpsrld(zmm16, zmm17, 7).unwrap();
+    a.vpsrlvq(zmm16, zmm17, zmm18).unwrap();
+    a.vpsllvq(zmm16, zmm17, zmm18).unwrap();
+    a.vpsrldq(zmm16, zmm17, 4).unwrap();
+    a.vpshufd(zmm16, zmm17, 0xB1).unwrap();
+    a.vpermq(zmm16, zmm17, 0x4E).unwrap();
+    a.vpermd(zmm16, zmm17, zmm18).unwrap();
+    a.vpunpcklqdq(zmm16, zmm17, zmm18).unwrap();
+    a.vpunpckhqdq(zmm16, zmm17, zmm18).unwrap();
+    a.vpunpckldq(zmm16, zmm17, zmm18).unwrap();
+    a.vpunpckhdq(zmm16, zmm17, zmm18).unwrap();
+    a.vpbroadcastq(zmm16, rax).unwrap();
+    a.vpbroadcastd(zmm17, eax).unwrap();
+    a.evex().vmovq(xmm18, rax).unwrap();
+    a.evex().vmovq(rdx, xmm18).unwrap();
+    a.vpxorq(zmm16, zmm17, zmm18).unwrap();
+    a.vpminsq(zmm16, zmm17, zmm18).unwrap();
+    a.vpmadd52luq(zmm16, zmm17, zmm18).unwrap();
+    a.vpmadd52huq(zmm16, zmm17, zmm18).unwrap();
+    a.vshufi64x2(zmm16, zmm17, zmm18, 0xE4).unwrap();
+    a.vzeroupper().unwrap();
+    a.ret().unwrap();
+    let bytes = a.assemble(entry_ip).unwrap();
+    code_buf[0x100..0x100 + bytes.len()].copy_from_slice(&bytes);
+
+    let mut dec = Decoder::with_ip(64, &bytes, entry_ip, DecoderOptions::NONE);
+    while dec.can_decode() {
+        let ins = dec.decode();
+        assert_eq!(
+            instruction_lowering(&ins),
+            InstructionLowering::Arm64,
+            "XOP/AVX-512 op `{ins}` must lower to Arm64"
+        );
+    }
+
+    let mut bc = Box::new(block_cache::BlockCache::new());
+    let img = unsafe { aot::build_image_for_test(&mut *bc, &[entry_ip]) }
+        .expect("build AOT image for XOP/AVX-512 ops");
+    assert_eq!(img.blocks.len(), 1, "entire XOP/AVX-512 sequence must compile as 1 native AOT block");
+    let key = aot::AotKey {
+        image_hash: [0xA512_512A_1111_2222, 0x3333_4444_5555_6666],
+        image_base: base,
+        image_size: code_buf.len() as u64,
+        codegen_hash: aot::codegen_hash(),
+        knobs: jit::aot_knob_bits(),
+    };
+    let aot_bytes = aot::encode_for_test("xop_avx512.dll", &key, &img);
+    for plat in [MachoPlatform::MacOs, MachoPlatform::Ios] {
+        let (obj, rep) = emit_macho_object_from_aot_bytes(&aot_bytes, plat)
+            .unwrap_or_else(|e| panic!("emit_macho_object_from_aot_bytes({plat}) failed: {e}"));
+        assert_eq!(rep.emitted_blocks, 1);
+        assert_eq!(rep.skipped_reloc_blocks, 0, "{plat}: XOP/AVX-512 ops must emit zero skipped reloc blocks");
+        assert!(!obj.is_empty());
+    }
+    drop(code_buf);
+}
+
+#[test]
+fn avx512_shared_evex_integer_ops_4tier_difftest() {
+    // Verify EVEX encodings of integer SIMD ops shared with VEX/SSE (vpaddq/d, vpmuludq,
+    // vpsrlq/vpsllq/vpslld/vpsrldq imm8, vpsrlvq/vpsllvq, vpshufd, vpermq, vpermd,
+    // vpunpck{l,h}{qdq,dq}, vpbroadcastq/d from GPR/XMM/mem, and EVEX vmovq GPR<->XMM16+).
+    let mut init = vec![0u8; 1024];
+    let q0: [u64; 8] = core::array::from_fn(|i| 0x0001_0002_0003_0004u64.wrapping_mul((i + 1) as u64));
+    let q1: [u64; 8] = [1, 2, 3, 64, 5, 63, 7, 100];
+    let perm_idx: [u32; 16] = core::array::from_fn(|i| (15 - i) as u32);
+    for i in 0..8 {
+        init[i * 8..i * 8 + 8].copy_from_slice(&q0[i].to_le_bytes());
+        init[0x40 + i * 8..0x40 + i * 8 + 8].copy_from_slice(&q1[i].to_le_bytes());
+    }
+    for i in 0..16 {
+        init[0x80 + i * 4..0x80 + i * 4 + 4].copy_from_slice(&perm_idx[i].to_le_bytes());
+    }
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.vmovdqu64(zmm16, ptr(rcx + 0x00)).unwrap();
+    a.vmovdqu64(zmm17, ptr(rcx + 0x40)).unwrap();
+    a.vmovdqu32(zmm18, ptr(rcx + 0x80)).unwrap();
+    // 0x100: vpaddq
+    a.vpaddq(zmm19, zmm16, zmm17).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x100), zmm19).unwrap();
+    // 0x140: vpmuludq
+    a.vpmuludq(zmm20, zmm16, zmm17).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x140), zmm20).unwrap();
+    // 0x180: vpsrlvq (tests >= 64 -> 0 too!)
+    a.vpsrlvq(zmm21, zmm16, zmm17).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x180), zmm21).unwrap();
+    // 0x1C0: vpermd (reverse all 16 dwords of zmm16)
+    a.vpermd(zmm22, zmm18, zmm16).unwrap();
+    a.vmovdqu32(ptr(rcx + 0x1C0), zmm22).unwrap();
+    // 0x200: vpermq imm8=0x1B (reverse 4 qwords inside each 256b half)
+    a.vpermq(zmm23, zmm16, 0x1B).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x200), zmm23).unwrap();
+    // 0x240: vpsrldq imm8=4
+    a.vpsrldq(zmm24, zmm16, 4).unwrap();
+    a.vmovdqu32(ptr(rcx + 0x240), zmm24).unwrap();
+    // 0x280: vpunpcklqdq + vpunpckhqdq
+    a.vpunpcklqdq(zmm25, zmm16, zmm17).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x280), zmm25).unwrap();
+    // 0x2C0: vpbroadcastq from live GPR rax (mutated inside same block!) + EVEX vmovq xmm27, rax -> vmovq rdx, xmm27
+    a.mov(rax, 0xCAFE_BABE_1234_5678u64).unwrap();
+    a.vpbroadcastq(zmm26, rax).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x2C0), zmm26).unwrap();
+    a.mov(eax, 0x89AB_CDEFu32).unwrap();
+    a.vpbroadcastd(zmm28, eax).unwrap();
+    a.vmovdqu32(ptr(rcx + 0x300), zmm28).unwrap();
+    a.mov(rax, 0x0123_4567_89AB_CDEFu64).unwrap();
+    a.evex().vmovq(xmm27, rax).unwrap();
+    a.evex().vmovq(rdx, xmm27).unwrap();
+    a.mov(qword_ptr(rcx + 0x340), rdx).unwrap();
+    // 0x360: vpshufd imm8=0x1B + vpaddd
+    a.vpshufd(zmm29, zmm16, 0x1B).unwrap();
+    a.vpaddd(zmm29, zmm29, zmm17).unwrap();
+    a.vmovdqu32(ptr(rcx + 0x360), zmm29).unwrap();
+    a.vzeroupper().unwrap();
+    a.ret().unwrap();
+    let code = a.assemble(0x1_4000_5000).unwrap();
+
+    let rd32 = |b: &[u8], off: usize| u32::from_le_bytes(b[off..off + 4].try_into().unwrap());
+    let rd64 = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+
+    run_all_tiers_equal(&code, &init, |tier, out| {
+        for i in 0..8 {
+            assert_eq!(rd64(out, 0x100 + i * 8), q0[i].wrapping_add(q1[i]), "{tier}: vpaddq[{i}]");
+            assert_eq!(
+                rd64(out, 0x140 + i * 8),
+                (q0[i] & 0xFFFF_FFFF).wrapping_mul(q1[i] & 0xFFFF_FFFF),
+                "{tier}: vpmuludq[{i}]"
+            );
+            let exp_srl = if q1[i] >= 64 { 0 } else { q0[i] >> q1[i] };
+            assert_eq!(rd64(out, 0x180 + i * 8), exp_srl, "{tier}: vpsrlvq[{i}]");
+            assert_eq!(rd64(out, 0x2C0 + i * 8), 0xCAFE_BABE_1234_5678, "{tier}: vpbroadcastq r64[{i}]");
+        }
+        // vpermd reversed all 16 dwords of q0
+        for i in 0..16 {
+            let src_i = 15 - i;
+            let exp = (q0[src_i / 2] >> ((src_i & 1) * 32)) as u32;
+            assert_eq!(rd32(out, 0x1C0 + i * 4), exp, "{tier}: vpermd[{i}]");
+            assert_eq!(rd32(out, 0x300 + i * 4), 0x89AB_CDEF, "{tier}: vpbroadcastd r32[{i}]");
+        }
+        // vpermq imm8=0x1B reverses each 256-bit half
+        for c in 0..2 {
+            for j in 0..4 {
+                assert_eq!(rd64(out, 0x200 + (4 * c + j) * 8), q0[4 * c + (3 - j)], "{tier}: vpermq[{c},{j}]");
+            }
+        }
+        // vpunpcklqdq
+        for c in 0..4 {
+            assert_eq!(rd64(out, 0x280 + (2 * c) * 8), q0[2 * c], "{tier}: vpunpcklqdq lo {c}");
+            assert_eq!(rd64(out, 0x280 + (2 * c + 1) * 8), q1[2 * c], "{tier}: vpunpcklqdq hi {c}");
+        }
+        assert_eq!(rd64(out, 0x340), 0x0123_4567_89AB_CDEF, "{tier}: EVEX vmovq xmm27<->r64");
+    });
+}
+
+#[test]
+fn avx512_ifma52_vpxorq_vpminsq_vshufi64x2_4tier_difftest() {
+    const MASK52: u64 = (1u64 << 52) - 1;
+    let mut init = vec![0u8; 512];
+    let acc: [u64; 8] = core::array::from_fn(|i| 0x1000_0000_0000_0000u64.wrapping_add(i as u64 * 7));
+    let a_vals: [u64; 8] = [
+        0xFFFF_FFFF_FFFF_FFFF, // upper 12 bits ignored by IFMA52, negative as i64 for vpminsq
+        0x000F_FFFF_FFFF_FFFF,
+        0x0008_0000_0000_0001,
+        123456789,
+        0x8000_0000_0000_0000,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0x0001_0000_0000_0001,
+        42,
+    ];
+    let b_vals: [u64; 8] = [
+        0x000F_FFFF_FFFF_FFFF,
+        0x000F_FFFF_FFFF_FFFF,
+        0x0000_0000_0000_0002,
+        987654321,
+        0x7FFF_FFFF_FFFF_FFFF,
+        0x8000_0000_0000_0000,
+        0x0001_0000_0000_0003,
+        100,
+    ];
+    for i in 0..8 {
+        init[i * 8..i * 8 + 8].copy_from_slice(&acc[i].to_le_bytes());
+        init[0x40 + i * 8..0x40 + i * 8 + 8].copy_from_slice(&a_vals[i].to_le_bytes());
+        init[0x80 + i * 8..0x80 + i * 8 + 8].copy_from_slice(&b_vals[i].to_le_bytes());
+    }
+
+    let mut a = CodeAssembler::new(64).unwrap();
+    a.vmovdqu64(zmm16, ptr(rcx + 0x00)).unwrap();
+    a.vmovdqu64(zmm17, ptr(rcx + 0x40)).unwrap();
+    a.vmovdqu64(zmm18, ptr(rcx + 0x80)).unwrap();
+    // 0x100: vpmadd52luq
+    a.vmovdqa64(zmm19, zmm16).unwrap();
+    a.vpmadd52luq(zmm19, zmm17, zmm18).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x100), zmm19).unwrap();
+    // 0x140: vpmadd52huq
+    a.vmovdqa64(zmm20, zmm16).unwrap();
+    a.vpmadd52huq(zmm20, zmm17, zmm18).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x140), zmm20).unwrap();
+    // 0x180: vpxorq + vpminsq + vshufi64x2
+    a.vpxorq(zmm21, zmm17, zmm18).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x180), zmm21).unwrap();
+    a.vpminsq(zmm22, zmm17, zmm18).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x1C0), zmm22).unwrap();
+    a.vshufi64x2(zmm23, zmm17, zmm18, 0b11_01_10_00).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x1C0), zmm22).unwrap();
+    a.vextracti64x4(ymm24, zmm23, 1).unwrap();
+    a.vmovdqu64(ptr(rcx + 0x0C0), ymm24).unwrap();
+    a.vzeroupper().unwrap();
+    a.ret().unwrap();
+    let code = a.assemble(0x1_4000_6000).unwrap();
+
+    let rd64 = |b: &[u8], off: usize| u64::from_le_bytes(b[off..off + 8].try_into().unwrap());
+    run_all_tiers_equal(&code, &init, |tier, out| {
+        for i in 0..8 {
+            let p = u128::from(a_vals[i] & MASK52) * u128::from(b_vals[i] & MASK52);
+            assert_eq!(rd64(out, 0x100 + i * 8), acc[i].wrapping_add((p as u64) & MASK52), "{tier}: vpmadd52luq[{i}]");
+            assert_eq!(rd64(out, 0x140 + i * 8), acc[i].wrapping_add(((p >> 52) as u64) & MASK52), "{tier}: vpmadd52huq[{i}]");
+            assert_eq!(rd64(out, 0x180 + i * 8), a_vals[i] ^ b_vals[i], "{tier}: vpxorq[{i}]");
+            let exp_min = (a_vals[i] as i64).min(b_vals[i] as i64) as u64;
+            assert_eq!(rd64(out, 0x1C0 + i * 8), exp_min, "{tier}: vpminsq[{i}]");
+        }
+        // Upper 256b half of vshufi64x2(zmm17, zmm18, 0b11_01_10_00) = [b_vals[2], b_vals[3], b_vals[6], b_vals[7]]
+        assert_eq!(rd64(out, 0x0C0), b_vals[2], "{tier}: vshufi64x2 q4");
+        assert_eq!(rd64(out, 0x0C8), b_vals[3], "{tier}: vshufi64x2 q5");
+        assert_eq!(rd64(out, 0x0D0), b_vals[6], "{tier}: vshufi64x2 q6");
+        assert_eq!(rd64(out, 0x0D8), b_vals[7], "{tier}: vshufi64x2 q7");
+    });
 }

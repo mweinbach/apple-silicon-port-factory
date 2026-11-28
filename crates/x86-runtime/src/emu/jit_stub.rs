@@ -31,6 +31,8 @@ pub(super) struct JitScratch {
     pub host_fpcr: u64,
     pub x87_state: usize,
     pub x87_helpers: usize,
+    pub avx512_state: usize,
+    pub avx512_helper: usize,
     pub switch_yield_ctr: u32,
 }
 
@@ -44,6 +46,8 @@ impl Default for JitScratch {
             codegen: 0,
             x87_state: 0,
             x87_helpers: 0,
+            avx512_state: 0,
+            avx512_helper: 0,
             teb: 0,
             ctx_sp: 0,
             ctx_blocks: 0,

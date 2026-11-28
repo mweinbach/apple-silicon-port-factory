@@ -62,6 +62,7 @@ pub(in crate::emu) fn supported(op: &FastOp) -> bool {
             | K_CMPJ_RM
             | K_VSHUF_RR..=K_MMX_MISC
             | K_X87
+            | K_AVX512
     )
 }
 
@@ -384,6 +385,8 @@ pub(super) struct Tr<'a> {
     pub(super) x87_colds: Vec<X87Cold>,
     /// Sites of `bl x87_trampoline` to be patched once the block-local trampoline is emitted.
     pub(super) x87_tramp_calls: Vec<usize>,
+    /// Sites of `bl avx512_trampoline` to be patched once the block-local trampoline is emitted.
+    pub(super) avx512_tramp_calls: Vec<usize>,
     /// `AW2_JIT_RETLIT`.
     pub(super) retlit: bool,
     /// `ldr` literal sites and their values (pool emitted after the out-of-line code).
@@ -545,6 +548,7 @@ pub(super) fn op_flags(op: &FastOp) -> (u8, u8) {
             X87_FCMOV => (cc_reads(FCMOV_CC[op.w as usize & 7]), 0),
             _ => (0, 0),
         },
+        K_AVX512 => (0, 0),
         _ => (0, 0),
     }
 }
@@ -666,6 +670,7 @@ impl Tr<'_> {
         self.emit_timestamp_fallbacks();
         self.emit_cold_nan();
         self.emit_x87_colds();
+        self.emit_avx512_trampoline();
         self.emit_sys_colds();
         self.emit_atomic_colds();
         self.emit_ic_colds();
@@ -729,6 +734,7 @@ impl Tr<'_> {
         self.cold.clear();
         self.x87_colds.clear();
         self.x87_tramp_calls.clear();
+        self.avx512_tramp_calls.clear();
         self.lits.clear();
         self.lits128.clear();
         self.pool.clear();
@@ -748,6 +754,7 @@ impl Tr<'_> {
         sc.cold = self.cold;
         sc.x87_colds = self.x87_colds;
         sc.x87_tramp_calls = self.x87_tramp_calls;
+        sc.avx512_tramp_calls = self.avx512_tramp_calls;
         sc.lits = self.lits;
         sc.lits128 = self.lits128;
         sc.pool = self.pool;
@@ -1056,7 +1063,7 @@ impl Tr<'_> {
         for op in &self.ops[..body] {
             let mode = op.w & 3;
             let reads_ymm = match op.kind {
-                K_YMM_LANE | K_INSN | K_VMASKMOV | K_VGATHER => true,
+                K_YMM_LANE | K_INSN | K_VMASKMOV | K_VGATHER | K_AVX512 => true,
                 K_SYS_MISC if matches!(op.x & 0x3F, 4 | 5 | 7 | 14 | 15 | 16) => true,
                 K_VST => (op.w >> 4) >= 5,
                 K_MOVMSK => (op.x & 1) != 0,
