@@ -322,6 +322,14 @@ impl DllRoutingTable {
             }
         }
 
+        // Layer 3.5: [native_modules."<dll>"] defaults to Builtin routing (overridable by [dlls] / env)
+        for dll in manifest.native_modules.keys() {
+            table.routes.insert(
+                pe_image::normalize_dll_name(dll),
+                DllRoute::Builtin { provider: None },
+            );
+        }
+
         // Layer 4: explicit per-DLL [dlls] overrides
         for (dll, route) in &manifest.dlls {
             table
