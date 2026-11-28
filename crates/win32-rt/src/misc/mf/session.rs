@@ -3,27 +3,35 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::com::{
     com_call_add_ref, com_call_qi, com_call_release, com_call_slot, com_call_slot_raw, read_guid,
     register_vtable, warn_qi_failed_once, write_null_out, Guid, IID_IUnknown,
 };
 use crate::misc::mfplat::{
-    IID_IMFActivate, IID_IMFGetService, IID_IMFMediaEventGenerator, IID_IMFShutdown,
-    MFCreateEventQueue, MFCreateMediaEvent, MF_E_INVALIDREQUEST, MF_E_INVALID_STATE_TRANSITION,
-    MF_E_NOT_FOUND, MF_E_SHUTDOWN, MF_E_UNSUPPORTED_SERVICE,
+    IID_IMFActivate, IID_IMFGetService, IID_IMFMediaEventGenerator, IID_IMFPresentationDescriptor,
+    IID_IMFSample, IID_IMFShutdown, IID_IMFStreamDescriptor, MFCreateEventQueue,
+    MFCreateMediaEvent, MF_EVENT_FLAG_NO_WAIT, MF_E_INVALIDREQUEST, MF_E_INVALID_STATE_TRANSITION,
+    MF_E_NOT_FOUND, MF_E_NO_EVENTS_AVAILABLE, MF_E_SHUTDOWN, MF_E_UNSUPPORTED_SERVICE,
 };
-use crate::types::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, S_OK};
+use crate::misc::ole32::PropVariantClear;
+use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, S_OK};
 
 use super::{
-    IID_IMFClock, IID_IMFMediaSession, IID_IMFMediaSink, IID_IMFPresentationClock, IID_IMFTopology,
-    MFSESSIONCAP_PAUSE, MFSESSIONCAP_START, MFSESSION_GETFULLTOPOLOGY_CURRENT,
-    MFSESSION_SETTOPOLOGY_IMMEDIATE, MF_E_CLOCK_NO_TIME_SOURCE, MF_E_UNSUPPORTED_TIME_FORMAT,
-    MF_EVENT_TOPOLOGY_STATUS, MF_TOPOSTATUS_READY, MF_TOPOSTATUS_STARTED_SOURCE, ME_SESSION_CLOSED,
+    IID_IMFClock, IID_IMFMediaSession, IID_IMFMediaSink, IID_IMFMediaSource, IID_IMFMediaStream,
+    IID_IMFPresentationClock, IID_IMFStreamSink, IID_IMFTopology, MFSESSIONCAP_PAUSE,
+    MFSESSIONCAP_START, MFSESSION_GETFULLTOPOLOGY_CURRENT, MFSESSION_SETTOPOLOGY_IMMEDIATE,
+    MF_E_CLOCK_NO_TIME_SOURCE, MF_E_TOPO_UNSUPPORTED, MF_E_UNSUPPORTED_TIME_FORMAT,
+    MF_EVENT_TOPOLOGY_STATUS, MF_TOPOLOGY_OUTPUT_NODE, MF_TOPOLOGY_SOURCESTREAM_NODE,
+    MF_TOPOLOGY_TEE_NODE, MF_TOPOLOGY_TRANSFORM_NODE, MF_TOPONODE_PRESENTATION_DESCRIPTOR,
+    MF_TOPONODE_SOURCE, MF_TOPONODE_STREAMID, MF_TOPONODE_STREAM_DESCRIPTOR, MF_TOPOSTATUS_ENDED,
+    MF_TOPOSTATUS_READY, MF_TOPOSTATUS_STARTED_SOURCE, ME_END_OF_PRESENTATION, ME_END_OF_STREAM,
+    ME_ERROR, ME_MEDIA_SAMPLE, ME_NEW_STREAM, ME_SESSION_CLOSED, ME_SESSION_ENDED,
     ME_SESSION_PAUSED, ME_SESSION_STARTED, ME_SESSION_STOPPED, ME_SESSION_TOPOLOGIES_CLEARED,
-    ME_SESSION_TOPOLOGY_STATUS, PRESENTATION_CURRENT_POSITION,
+    ME_SESSION_TOPOLOGY_STATUS, ME_SOURCE_PAUSED, ME_SOURCE_STOPPED, ME_STREAM_PAUSED,
+    ME_STREAM_STOPPED, ME_UPDATED_STREAM, PRESENTATION_CURRENT_POSITION,
 };
 
 const VT_EMPTY: u16 = 0;
@@ -154,7 +162,18 @@ unsafe extern "win64" fn clock_release(this: usize) -> u32 {
     }
 }
 
-// IMFClock (slots 3..8)
+// IMFClock (slots 3..8, exact mfidl.h order: GetClockCharacteristics=3, GetCorrelatedTime=4)
+unsafe extern "win64" fn clock_get_characteristics(this: usize, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if clock_ref(this).is_none() {
+        return E_INVALIDARG;
+    }
+    std::ptr::write_unaligned(out, MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ);
+    S_OK
+}
+
 unsafe extern "win64" fn clock_get_correlated_time(
     this: usize,
     _reserved: u32,
@@ -167,20 +186,13 @@ unsafe extern "win64" fn clock_get_correlated_time(
     let Some(c) = clock_ref(this) else {
         return E_INVALIDARG;
     };
-    let t = c.state.lock().unwrap_or_else(|e| e.into_inner()).current_time_100ns();
+    let t = c
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current_time_100ns();
     std::ptr::write_unaligned(pll_clock_time, t);
     std::ptr::write_unaligned(phns_sys_time, system_time_100ns());
-    S_OK
-}
-
-unsafe extern "win64" fn clock_get_characteristics(this: usize, out: *mut u32) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
-    }
-    if clock_ref(this).is_none() {
-        return E_INVALIDARG;
-    }
-    std::ptr::write_unaligned(out, MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ);
     S_OK
 }
 
@@ -276,7 +288,11 @@ unsafe extern "win64" fn clock_get_time(this: usize, out: *mut i64) -> HRESULT {
     let Some(c) = clock_ref(this) else {
         return E_INVALIDARG;
     };
-    let t = c.state.lock().unwrap_or_else(|e| e.into_inner()).current_time_100ns();
+    let t = c
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current_time_100ns();
     std::ptr::write_unaligned(out, t);
     S_OK
 }
@@ -416,8 +432,8 @@ fn presentation_clock_vtable() -> &'static [usize; 16] {
             clock_qi as *const () as usize,
             clock_add_ref as *const () as usize,
             clock_release as *const () as usize,
-            clock_get_correlated_time as *const () as usize,
             clock_get_characteristics as *const () as usize,
+            clock_get_correlated_time as *const () as usize,
             clock_get_continuity_key as *const () as usize,
             clock_get_state as *const () as usize,
             clock_get_properties as *const () as usize,
@@ -449,6 +465,830 @@ unsafe fn create_presentation_clock() -> *mut c_void {
 }
 
 // ============================================================================
+// Resolved Topology Pipeline & Real Source->Sink Sample Pump
+// ============================================================================
+
+struct ResolvedSource {
+    source: usize, // AddRef'd IMFMediaSource*
+    pd: usize,     // AddRef'd IMFPresentationDescriptor*
+}
+
+struct StreamRoute {
+    source: usize,      // Non-owning key matching `ResolvedSource::source`
+    stream_id: u32,
+    stream_sink: usize, // AddRef'd IMFStreamSink*
+}
+
+struct LoadedTopology {
+    topology: usize, // AddRef'd IMFTopology*
+    sources: Vec<ResolvedSource>,
+    routes: Vec<StreamRoute>,
+    sinks: Vec<usize>, // Deduplicated AddRef'd IMFMediaSink*
+    started: bool,
+}
+
+impl LoadedTopology {
+    unsafe fn retain_sources(&self) -> Vec<(usize, usize)> {
+        self.sources
+            .iter()
+            .map(|rs| {
+                com_call_add_ref(rs.source as *mut c_void);
+                com_call_add_ref(rs.pd as *mut c_void);
+                (rs.source, rs.pd)
+            })
+            .collect()
+    }
+
+    unsafe fn retain_routes(&self) -> Vec<(usize, u32, usize)> {
+        self.routes
+            .iter()
+            .map(|r| {
+                com_call_add_ref(r.stream_sink as *mut c_void);
+                (r.source, r.stream_id, r.stream_sink)
+            })
+            .collect()
+    }
+
+    unsafe fn shutdown_and_release(mut self) {
+        for r in self.routes.drain(..) {
+            if r.stream_sink != 0 {
+                com_call_release(r.stream_sink as *mut c_void);
+            }
+        }
+        shutdown_and_release_sinks(std::mem::take(&mut self.sinks));
+        for rs in self.sources.drain(..) {
+            if rs.pd != 0 {
+                com_call_release(rs.pd as *mut c_void);
+            }
+            if rs.source != 0 {
+                com_call_release(rs.source as *mut c_void);
+            }
+        }
+        if self.topology != 0 {
+            let p = std::mem::replace(&mut self.topology, 0);
+            com_call_release(p as *mut c_void);
+        }
+    }
+}
+
+impl Drop for LoadedTopology {
+    fn drop(&mut self) {
+        unsafe {
+            for r in self.routes.drain(..) {
+                if r.stream_sink != 0 {
+                    com_call_release(r.stream_sink as *mut c_void);
+                }
+            }
+            shutdown_and_release_sinks(std::mem::take(&mut self.sinks));
+            for rs in self.sources.drain(..) {
+                if rs.pd != 0 {
+                    com_call_release(rs.pd as *mut c_void);
+                }
+                if rs.source != 0 {
+                    com_call_release(rs.source as *mut c_void);
+                }
+            }
+            if self.topology != 0 {
+                let p = std::mem::replace(&mut self.topology, 0);
+                com_call_release(p as *mut c_void);
+            }
+        }
+    }
+}
+
+struct PumpControl {
+    started: bool,
+    stop: bool,
+}
+
+struct PumpHandle {
+    ctrl: Arc<(Mutex<PumpControl>, Condvar)>,
+    done: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl PumpHandle {
+    fn stop_and_wait(&self) {
+        {
+            let mut c = self.ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
+            c.stop = true;
+            self.ctrl.1.notify_all();
+        }
+        let (m, cv) = &*self.done;
+        let mut finished = m.lock().unwrap_or_else(|e| e.into_inner());
+        while !*finished {
+            finished = cv.wait(finished).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+fn pump_is_stopped(ctrl: &(Mutex<PumpControl>, Condvar)) -> bool {
+    ctrl.0.lock().unwrap_or_else(|e| e.into_inner()).stop
+}
+
+fn pump_release_gate(ctrl: &(Mutex<PumpControl>, Condvar)) {
+    let mut c = ctrl.0.lock().unwrap_or_else(|e| e.into_inner());
+    c.started = true;
+    ctrl.1.notify_all();
+}
+
+/// RAII owner of COM pointers captured by the pipeline pump thread so both normal exit and
+/// `thread::spawn` failure release every reference cleanly.
+struct PumpResources {
+    eq_addr: usize,
+    topo_addr: usize,
+    sources: Vec<usize>,
+    routes: Vec<(usize, u32, usize)>,
+}
+
+impl Drop for PumpResources {
+    fn drop(&mut self) {
+        unsafe {
+            for (_, _, ssink) in self.routes.drain(..) {
+                if ssink != 0 {
+                    com_call_release(ssink as *mut c_void);
+                }
+            }
+            for src in self.sources.drain(..) {
+                if src != 0 {
+                    com_call_release(src as *mut c_void);
+                }
+            }
+            if self.topo_addr != 0 {
+                let p = std::mem::replace(&mut self.topo_addr, 0);
+                com_call_release(p as *mut c_void);
+            }
+            if self.eq_addr != 0 {
+                let p = std::mem::replace(&mut self.eq_addr, 0);
+                com_call_release(p as *mut c_void);
+            }
+        }
+    }
+}
+
+unsafe fn extract_event_unknown(ev: *mut c_void, riid: &Guid) -> *mut c_void {
+    let mut pv = [0u8; 24];
+    // IMFMediaEvent::GetValue is slot 36.
+    if com_call_slot(ev, 36, pv.as_mut_ptr() as u64, 0, 0) < 0 {
+        return std::ptr::null_mut();
+    }
+    let vt = std::ptr::read_unaligned(pv.as_ptr() as *const u16);
+    let mut out: *mut c_void = std::ptr::null_mut();
+    if vt == VT_UNKNOWN {
+        let unk = std::ptr::read_unaligned(pv.as_ptr().add(8) as *const *mut c_void);
+        if !unk.is_null() {
+            let _ = com_call_qi(unk, riid, &mut out);
+        }
+    }
+    let _ = PropVariantClear(pv.as_mut_ptr());
+    out
+}
+
+/// Spawn a real Win32 worker thread driving `IMFMediaSource` -> `IMFMediaStream::RequestSample`
+/// -> `IMFStreamSink::ProcessSample` until all streams finish or the session stops/pauses/closes.
+///
+/// The worker waits on `PumpHandle::ctrl` until `pump_release_gate` is called so clock start and
+/// `MESessionStarted` strictly precede `ProcessSample` and `MESessionEnded`.
+unsafe fn spawn_pipeline_pump(
+    eq: *mut c_void,
+    topology: *mut c_void,
+    sources: Vec<usize>,              // AddRef'd IMFMediaSource*
+    routes: Vec<(usize, u32, usize)>, // (source_key, stream_id, AddRef'd IMFStreamSink*)
+) -> Result<PumpHandle, HRESULT> {
+    com_call_add_ref(eq);
+    com_call_add_ref(topology);
+    let res = PumpResources {
+        eq_addr: eq as usize,
+        topo_addr: topology as usize,
+        sources,
+        routes,
+    };
+
+    let ctrl = Arc::new((
+        Mutex::new(PumpControl {
+            started: false,
+            stop: false,
+        }),
+        Condvar::new(),
+    ));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
+
+    let ctrl_c = Arc::clone(&ctrl);
+    let done_c = Arc::clone(&done);
+
+    struct ActiveStream {
+        source_key: usize,
+        stream_id: u32,
+        media_stream: usize, // AddRef'd IMFMediaStream*
+        stream_sink: usize,  // Non-owning pointer kept alive by `res.routes`
+        ended: bool,
+    }
+
+    let body: Box<dyn FnOnce() -> u32 + Send> = Box::new(move || {
+        // Wait for session_start to finish clock->Start + MESessionStarted, or exit if stopped.
+        {
+            let mut c = ctrl_c.0.lock().unwrap_or_else(|e| e.into_inner());
+            while !c.started && !c.stop {
+                c = ctrl_c.1.wait(c).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+
+        let mut source_ended = vec![false; res.sources.len()];
+        let mut active_streams: Vec<ActiveStream> = Vec::new();
+        let mut had_error = false;
+
+        while !pump_is_stopped(&ctrl_c) {
+            let mut progressed = false;
+
+            // 1. Poll each IMFMediaSource for MENewStream / MEUpdatedStream / MEEndOfPresentation.
+            for (idx, &src) in res.sources.iter().enumerate() {
+                if source_ended[idx] || pump_is_stopped(&ctrl_c) {
+                    continue;
+                }
+                let mut ev: *mut c_void = std::ptr::null_mut();
+                let hr = com_call_slot(
+                    src as *mut c_void,
+                    3, // IMFMediaEventGenerator::GetEvent
+                    MF_EVENT_FLAG_NO_WAIT as u64,
+                    (&mut ev as *mut *mut c_void) as u64,
+                    0,
+                );
+                if hr == MF_E_NO_EVENTS_AVAILABLE {
+                    continue;
+                }
+                if hr < 0 || ev.is_null() {
+                    if hr < 0 && hr != MF_E_SHUTDOWN {
+                        emit_session_event(
+                            res.eq_addr as *mut c_void,
+                            ME_ERROR,
+                            hr,
+                            std::ptr::null_mut(),
+                            None,
+                        );
+                        had_error = true;
+                    }
+                    source_ended[idx] = true;
+                    continue;
+                }
+                progressed = true;
+                let mut met = 0u32;
+                let mut ev_hr: HRESULT = S_OK;
+                let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
+                let _ = com_call_slot(ev, 35, (&mut ev_hr as *mut HRESULT) as u64, 0, 0);
+                if met == ME_ERROR || ev_hr < 0 {
+                    let err_hr = if ev_hr < 0 { ev_hr } else { E_FAIL };
+                    emit_session_event(
+                        res.eq_addr as *mut c_void,
+                        ME_ERROR,
+                        err_hr,
+                        std::ptr::null_mut(),
+                        None,
+                    );
+                    had_error = true;
+                    source_ended[idx] = true;
+                    com_call_release(ev);
+                    continue;
+                }
+                match met {
+                    ME_NEW_STREAM | ME_UPDATED_STREAM => {
+                        let mstream = extract_event_unknown(ev, &IID_IMFMediaStream);
+                        if !mstream.is_null() {
+                            // IMFMediaStream::GetStreamDescriptor is slot 8.
+                            let mut sd: *mut c_void = std::ptr::null_mut();
+                            let mut sid = 0u32;
+                            if com_call_slot(mstream, 8, (&mut sd as *mut *mut c_void) as u64, 0, 0)
+                                >= 0
+                                && !sd.is_null()
+                            {
+                                // IMFStreamDescriptor::GetStreamIdentifier is slot 33.
+                                let _ = com_call_slot(sd, 33, (&mut sid as *mut u32) as u64, 0, 0);
+                                com_call_release(sd);
+                            }
+                            if let Some(&(_, _, ssink)) = res
+                                .routes
+                                .iter()
+                                .find(|&&(skey, id, _)| skey == src && id == sid)
+                            {
+                                let ended_now = if let Some(existing) = active_streams
+                                    .iter_mut()
+                                    .find(|a| a.source_key == src && a.stream_id == sid)
+                                {
+                                    com_call_release(existing.media_stream as *mut c_void);
+                                    existing.media_stream = mstream as usize;
+                                    existing.ended = false;
+                                    &mut existing.ended
+                                } else {
+                                    active_streams.push(ActiveStream {
+                                        source_key: src,
+                                        stream_id: sid,
+                                        media_stream: mstream as usize,
+                                        stream_sink: ssink,
+                                        ended: false,
+                                    });
+                                    &mut active_streams.last_mut().unwrap().ended
+                                };
+                                // IMFMediaStream::RequestSample(NULL) is slot 9.
+                                let rhr = com_call_slot(mstream, 9, 0, 0, 0);
+                                if rhr < 0 {
+                                    emit_session_event(
+                                        res.eq_addr as *mut c_void,
+                                        ME_ERROR,
+                                        rhr,
+                                        std::ptr::null_mut(),
+                                        None,
+                                    );
+                                    had_error = true;
+                                    *ended_now = true;
+                                }
+                            } else {
+                                com_call_release(mstream);
+                            }
+                        }
+                    }
+                    ME_END_OF_PRESENTATION => {
+                        source_ended[idx] = true;
+                    }
+                    ME_SOURCE_STOPPED | ME_SOURCE_PAUSED => {
+                        // Consume stale stop/pause notifications from prior transitions without
+                        // aborting an active Start() run; explicit Pause/Stop/Close cancels this
+                        // pump deterministically via `ctrl_c`.
+                    }
+                    _ => {}
+                }
+                com_call_release(ev);
+            }
+            if pump_is_stopped(&ctrl_c) {
+                break;
+            }
+
+            // 2. Poll each active IMFMediaStream for MEMediaSample / MEEndOfStream and forward
+            //    real samples to IMFStreamSink::ProcessSample.
+            for stream in &mut active_streams {
+                if stream.ended || pump_is_stopped(&ctrl_c) {
+                    continue;
+                }
+                let mut ev: *mut c_void = std::ptr::null_mut();
+                let hr = com_call_slot(
+                    stream.media_stream as *mut c_void,
+                    3,
+                    MF_EVENT_FLAG_NO_WAIT as u64,
+                    (&mut ev as *mut *mut c_void) as u64,
+                    0,
+                );
+                if hr == MF_E_NO_EVENTS_AVAILABLE {
+                    continue;
+                }
+                if hr < 0 || ev.is_null() {
+                    if hr < 0 && hr != MF_E_SHUTDOWN {
+                        emit_session_event(
+                            res.eq_addr as *mut c_void,
+                            ME_ERROR,
+                            hr,
+                            std::ptr::null_mut(),
+                            None,
+                        );
+                        had_error = true;
+                    }
+                    stream.ended = true;
+                    continue;
+                }
+                progressed = true;
+                let mut met = 0u32;
+                let mut ev_hr: HRESULT = S_OK;
+                let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
+                let _ = com_call_slot(ev, 35, (&mut ev_hr as *mut HRESULT) as u64, 0, 0);
+                if met == ME_ERROR || ev_hr < 0 {
+                    let err_hr = if ev_hr < 0 { ev_hr } else { E_FAIL };
+                    emit_session_event(
+                        res.eq_addr as *mut c_void,
+                        ME_ERROR,
+                        err_hr,
+                        std::ptr::null_mut(),
+                        None,
+                    );
+                    had_error = true;
+                    stream.ended = true;
+                    com_call_release(ev);
+                    continue;
+                }
+                match met {
+                    ME_MEDIA_SAMPLE => {
+                        let sample = extract_event_unknown(ev, &IID_IMFSample);
+                        let mut sample_ok = true;
+                        if !sample.is_null() {
+                            // IMFStreamSink::ProcessSample is slot 10.
+                            let phr = com_call_slot(
+                                stream.stream_sink as *mut c_void,
+                                10,
+                                sample as u64,
+                                0,
+                                0,
+                            );
+                            com_call_release(sample);
+                            if phr < 0 {
+                                emit_session_event(
+                                    res.eq_addr as *mut c_void,
+                                    ME_ERROR,
+                                    phr,
+                                    std::ptr::null_mut(),
+                                    None,
+                                );
+                                had_error = true;
+                                stream.ended = true;
+                                sample_ok = false;
+                            }
+                        }
+                        if sample_ok && !pump_is_stopped(&ctrl_c) {
+                            // Request next sample.
+                            let rhr = com_call_slot(stream.media_stream as *mut c_void, 9, 0, 0, 0);
+                            if rhr < 0 {
+                                emit_session_event(
+                                    res.eq_addr as *mut c_void,
+                                    ME_ERROR,
+                                    rhr,
+                                    std::ptr::null_mut(),
+                                    None,
+                                );
+                                had_error = true;
+                                stream.ended = true;
+                            }
+                        }
+                    }
+                    ME_END_OF_STREAM => {
+                        stream.ended = true;
+                    }
+                    ME_STREAM_STOPPED | ME_STREAM_PAUSED => {}
+                    _ => {}
+                }
+                com_call_release(ev);
+            }
+            if pump_is_stopped(&ctrl_c) {
+                break;
+            }
+
+            // 3. Check for natural end of presentation once every routed stream (or every source)
+            //    has drained cleanly.
+            let all_routed_streams_done = !res.routes.is_empty()
+                && active_streams.len() == res.routes.len()
+                && active_streams.iter().all(|s| s.ended);
+            let all_sources_done =
+                source_ended.iter().all(|&e| e) && active_streams.iter().all(|s| s.ended);
+            if (all_routed_streams_done || all_sources_done) && !pump_is_stopped(&ctrl_c) {
+                if !had_error {
+                    emit_session_event(
+                        res.eq_addr as *mut c_void,
+                        ME_SESSION_TOPOLOGY_STATUS,
+                        S_OK,
+                        res.topo_addr as *mut c_void,
+                        Some(MF_TOPOSTATUS_ENDED),
+                    );
+                    emit_session_event(
+                        res.eq_addr as *mut c_void,
+                        ME_SESSION_ENDED,
+                        S_OK,
+                        std::ptr::null_mut(),
+                        None,
+                    );
+                }
+                break;
+            }
+
+            if !progressed {
+                let c = ctrl_c.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !c.stop {
+                    let _ = ctrl_c.1.wait_timeout(c, Duration::from_millis(1));
+                }
+            }
+        }
+
+        // Release all stream & COM refs BEFORE signaling `done` so callers returning from
+        // `stop_and_wait()` observe zero dangling references held by the pump thread.
+        for s in active_streams {
+            com_call_release(s.media_stream as *mut c_void);
+        }
+        drop(res);
+
+        {
+            let (m, cv) = &*done_c;
+            *m.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        0
+    });
+
+    match crate::thread::spawn(body, 256 * 1024, false, false) {
+        Ok(_thread) => {
+            // Lifetime is synchronized via `done`.
+            Ok(PumpHandle { ctrl, done })
+        }
+        Err(_) => {
+            // `body` (and its captured `PumpResources`) dropped automatically, releasing all refs.
+            Err(E_FAIL)
+        }
+    }
+}
+
+/// Validate and resolve a direct source→sink topology into a runnable [`LoadedTopology`].
+/// Rejects unsupported topologies (transforms, tees, zero source nodes, missing source/descriptor
+/// attributes, disconnected outputs, or unresolvable sinks) honestly with `MF_E_TOPO_UNSUPPORTED`.
+unsafe fn resolve_topology_pipeline(p_topology: *mut c_void) -> Result<LoadedTopology, HRESULT> {
+    let mut node_count = 0u16;
+    // IMFTopology::GetNodeCount is slot 36.
+    let hr = com_call_slot(p_topology, 36, (&mut node_count as *mut u16) as u64, 0, 0);
+    if hr < 0 {
+        return Err(hr);
+    }
+
+    let mut source_nodes: Vec<*mut c_void> = Vec::new();
+    for i in 0..node_count {
+        let mut node: *mut c_void = std::ptr::null_mut();
+        // IMFTopology::GetNode is slot 37.
+        if com_call_slot(
+            p_topology,
+            37,
+            i as u64,
+            (&mut node as *mut *mut c_void) as u64,
+            0,
+        ) < 0
+            || node.is_null()
+        {
+            continue;
+        }
+        let mut ntype = u32::MAX;
+        // IMFTopologyNode::GetNodeType is slot 35.
+        let _ = com_call_slot(node, 35, (&mut ntype as *mut u32) as u64, 0, 0);
+        match ntype {
+            MF_TOPOLOGY_SOURCESTREAM_NODE => source_nodes.push(node),
+            MF_TOPOLOGY_OUTPUT_NODE => {
+                com_call_release(node);
+            }
+            MF_TOPOLOGY_TRANSFORM_NODE | MF_TOPOLOGY_TEE_NODE | _ => {
+                com_call_release(node);
+                for sn in source_nodes {
+                    com_call_release(sn);
+                }
+                return Err(MF_E_TOPO_UNSUPPORTED);
+            }
+        }
+    }
+
+    if source_nodes.is_empty() {
+        return Err(MF_E_TOPO_UNSUPPORTED);
+    }
+
+    com_call_add_ref(p_topology);
+    let mut loaded = LoadedTopology {
+        topology: p_topology as usize,
+        sources: Vec::new(),
+        routes: Vec::new(),
+        sinks: Vec::new(),
+        started: false,
+    };
+
+    let mut result = Ok(());
+    for &snode in &source_nodes {
+        // Read mandatory attributes: MF_TOPONODE_SOURCE, MF_TOPONODE_PRESENTATION_DESCRIPTOR,
+        // MF_TOPONODE_STREAM_DESCRIPTOR via IMFAttributes::GetUnknown (slot 17).
+        let mut src: *mut c_void = std::ptr::null_mut();
+        let mut pd: *mut c_void = std::ptr::null_mut();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if com_call_slot(
+            snode,
+            17,
+            (&MF_TOPONODE_SOURCE as *const Guid) as u64,
+            (&IID_IMFMediaSource as *const Guid) as u64,
+            (&mut src as *mut *mut c_void) as u64,
+        ) < 0
+            || src.is_null()
+            || com_call_slot(
+                snode,
+                17,
+                (&MF_TOPONODE_PRESENTATION_DESCRIPTOR as *const Guid) as u64,
+                (&IID_IMFPresentationDescriptor as *const Guid) as u64,
+                (&mut pd as *mut *mut c_void) as u64,
+            ) < 0
+            || pd.is_null()
+            || com_call_slot(
+                snode,
+                17,
+                (&MF_TOPONODE_STREAM_DESCRIPTOR as *const Guid) as u64,
+                (&IID_IMFStreamDescriptor as *const Guid) as u64,
+                (&mut sd as *mut *mut c_void) as u64,
+            ) < 0
+            || sd.is_null()
+        {
+            if !src.is_null() {
+                com_call_release(src);
+            }
+            if !pd.is_null() {
+                com_call_release(pd);
+            }
+            if !sd.is_null() {
+                com_call_release(sd);
+            }
+            result = Err(MF_E_TOPO_UNSUPPORTED);
+            break;
+        }
+
+        let mut stream_id = 0u32;
+        let _ = com_call_slot(sd, 33, (&mut stream_id as *mut u32) as u64, 0, 0);
+        com_call_release(sd);
+
+        // Source node must have exactly one direct output connected to an MF_TOPOLOGY_OUTPUT_NODE.
+        let mut out_count = 0u32;
+        let mut out_node: *mut c_void = std::ptr::null_mut();
+        let mut in_idx = 0u32;
+        if com_call_slot(snode, 39, (&mut out_count as *mut u32) as u64, 0, 0) < 0
+            || out_count != 1
+            || com_call_slot(
+                snode,
+                43, // IMFTopologyNode::GetOutput
+                0,
+                (&mut out_node as *mut *mut c_void) as u64,
+                (&mut in_idx as *mut u32) as u64,
+            ) < 0
+            || out_node.is_null()
+        {
+            com_call_release(src);
+            com_call_release(pd);
+            result = Err(MF_E_TOPO_UNSUPPORTED);
+            break;
+        }
+        let mut out_type = u32::MAX;
+        let _ = com_call_slot(out_node, 35, (&mut out_type as *mut u32) as u64, 0, 0);
+        if out_type != MF_TOPOLOGY_OUTPUT_NODE {
+            com_call_release(out_node);
+            com_call_release(src);
+            com_call_release(pd);
+            result = Err(MF_E_TOPO_UNSUPPORTED);
+            break;
+        }
+
+        // Resolve output node's object to `(Option<IMFMediaSink*>, IMFStreamSink*)`.
+        let mut obj: *mut c_void = std::ptr::null_mut();
+        if com_call_slot(out_node, 34, (&mut obj as *mut *mut c_void) as u64, 0, 0) < 0
+            || obj.is_null()
+        {
+            com_call_release(out_node);
+            com_call_release(src);
+            com_call_release(pd);
+            result = Err(MF_E_TOPO_UNSUPPORTED);
+            break;
+        }
+
+        let mut media_sink: *mut c_void = std::ptr::null_mut();
+        let mut stream_sink: *mut c_void = std::ptr::null_mut();
+        if com_call_qi(obj, &IID_IMFStreamSink, &mut stream_sink) == S_OK && !stream_sink.is_null()
+        {
+            // IMFStreamSink::GetMediaSink is slot 7.
+            let _ = com_call_slot(
+                stream_sink,
+                7,
+                (&mut media_sink as *mut *mut c_void) as u64,
+                0,
+                0,
+            );
+        } else {
+            if com_call_qi(obj, &IID_IMFMediaSink, &mut media_sink) != S_OK
+                || media_sink.is_null()
+            {
+                let mut act: *mut c_void = std::ptr::null_mut();
+                if com_call_qi(obj, &IID_IMFActivate, &mut act) == S_OK && !act.is_null() {
+                    // IMFActivate::ActivateObject is slot 33.
+                    let _ = com_call_slot(
+                        act,
+                        33,
+                        (&IID_IMFMediaSink as *const Guid) as u64,
+                        (&mut media_sink as *mut *mut c_void) as u64,
+                        0,
+                    );
+                    com_call_release(act);
+                }
+            }
+            if !media_sink.is_null() {
+                let mut sink_stream_id = 0u32;
+                let has_explicit_id = com_call_slot(
+                    out_node,
+                    7, // IMFAttributes::GetUINT32
+                    (&MF_TOPONODE_STREAMID as *const Guid) as u64,
+                    (&mut sink_stream_id as *mut u32) as u64,
+                    0,
+                ) >= 0;
+                // IMFMediaSink::GetStreamSinkById is slot 8; GetStreamSinkByIndex is slot 7.
+                let shr = com_call_slot(
+                    media_sink,
+                    8,
+                    sink_stream_id as u64,
+                    (&mut stream_sink as *mut *mut c_void) as u64,
+                    0,
+                );
+                if (shr < 0 || stream_sink.is_null()) && !has_explicit_id {
+                    let _ = com_call_slot(
+                        media_sink,
+                        7,
+                        0,
+                        (&mut stream_sink as *mut *mut c_void) as u64,
+                        0,
+                    );
+                }
+            }
+        }
+        com_call_release(obj);
+        com_call_release(out_node);
+
+        if stream_sink.is_null() {
+            if !media_sink.is_null() {
+                com_call_release(media_sink);
+            }
+            com_call_release(src);
+            com_call_release(pd);
+            result = Err(MF_E_TOPO_UNSUPPORTED);
+            break;
+        }
+
+        // Reject duplicate (source, stream_id) fan-out routes (requires a tee node).
+        if loaded
+            .routes
+            .iter()
+            .any(|r| r.source == src as usize && r.stream_id == stream_id)
+        {
+            com_call_release(stream_sink);
+            if !media_sink.is_null() {
+                com_call_release(media_sink);
+            }
+            com_call_release(src);
+            com_call_release(pd);
+            result = Err(MF_E_TOPO_UNSUPPORTED);
+            break;
+        }
+
+        // Deduplicate (source, pd) pairs and media sinks.
+        if !loaded.sources.iter().any(|rs| rs.source == src as usize) {
+            loaded.sources.push(ResolvedSource {
+                source: src as usize,
+                pd: pd as usize,
+            });
+        } else {
+            com_call_release(src);
+            com_call_release(pd);
+        }
+        if !media_sink.is_null() {
+            if !loaded.sinks.contains(&(media_sink as usize)) {
+                loaded.sinks.push(media_sink as usize);
+            } else {
+                com_call_release(media_sink);
+            }
+        }
+        loaded.routes.push(StreamRoute {
+            source: loaded
+                .sources
+                .iter()
+                .find(|rs| rs.source == src as usize)
+                .map(|rs| rs.source)
+                .unwrap_or(src as usize),
+            stream_id,
+            stream_sink: stream_sink as usize,
+        });
+    }
+
+    for sn in source_nodes {
+        com_call_release(sn);
+    }
+
+    match result {
+        Ok(()) => Ok(loaded),
+        Err(e) => {
+            // `loaded` drops automatically, releasing all partial refs cleanly.
+            Err(e)
+        }
+    }
+}
+
+unsafe fn attach_clock_to_sinks(sinks: &[usize], clock: *mut c_void) {
+    for &s in sinks {
+        if s != 0 {
+            // IMFMediaSink::SetPresentationClock is vtable slot 9 (mfidl.h).
+            let _ = com_call_slot(s as *mut c_void, 9, clock as u64, 0, 0);
+        }
+    }
+}
+
+unsafe fn shutdown_and_release_sinks(sinks: Vec<usize>) {
+    for s in sinks {
+        if s == 0 {
+            continue;
+        }
+        // IMFMediaSink::Shutdown is slot 11.
+        let _ = com_call_slot(s as *mut c_void, 11, 0, 0, 0);
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        if com_call_qi(s as *mut c_void, &IID_IMFShutdown, &mut sd) == S_OK && !sd.is_null() {
+            let _ = com_call_slot(sd, 3, 0, 0, 0);
+            com_call_release(sd);
+        }
+        com_call_release(s as *mut c_void);
+    }
+}
+
+// ============================================================================
 // IMFMediaSession (inherits IMFMediaEventGenerator, slots 0..17) + IMFGetService
 // ============================================================================
 
@@ -460,21 +1300,6 @@ enum SessionRunState {
     Closed,
 }
 
-struct LoadedTopology {
-    topology: usize,   // AddRef'd IMFTopology*
-    sinks: Vec<usize>, // AddRef'd IMFMediaSink* activated for this topology
-    started: bool,
-}
-
-impl LoadedTopology {
-    unsafe fn shutdown_and_release(self) {
-        shutdown_and_release_sinks(self.sinks);
-        if self.topology != 0 {
-            com_call_release(self.topology as *mut c_void);
-        }
-    }
-}
-
 struct MediaSessionState {
     shutdown: bool,
     run_state: SessionRunState,
@@ -482,10 +1307,14 @@ struct MediaSessionState {
     clock: usize,       // AddRef'd IMFPresentationClock*
     current_topology: Option<LoadedTopology>,
     queued_topologies: VecDeque<LoadedTopology>,
+    pump: Option<PumpHandle>,
 }
 
 impl Drop for MediaSessionState {
     fn drop(&mut self) {
+        if let Some(p) = self.pump.take() {
+            p.stop_and_wait();
+        }
         if let Some(cur) = self.current_topology.take() {
             unsafe { cur.shutdown_and_release() };
         }
@@ -590,7 +1419,6 @@ unsafe fn emit_session_event(
     let mut ev: *mut c_void = std::ptr::null_mut();
     if MFCreateMediaEvent(met, &Guid::ZERO, hr_status, pv_ptr, &mut ev) >= 0 && !ev.is_null() {
         if let Some(status) = topo_status {
-            // IMFAttributes::SetUINT32 is slot 21.
             let _ = com_call_slot(
                 ev,
                 21,
@@ -599,82 +1427,8 @@ unsafe fn emit_session_event(
                 0,
             );
         }
-        // IMFMediaEventQueue::QueueEvent is slot 6.
         let _ = com_call_slot(eq, 6, ev as u64, 0, 0);
         com_call_release(ev);
-    }
-}
-
-/// Resolve any `IMFActivate` output nodes on `p_topology` into `IMFMediaSink`s and attach
-/// the session's presentation clock to them.
-unsafe fn activate_topology_sinks(p_topology: *mut c_void, clock: *mut c_void) -> Vec<usize> {
-    let mut sinks = Vec::new();
-    let mut coll: *mut c_void = std::ptr::null_mut();
-    // IMFTopology::GetOutputNodeCollection is slot 42.
-    if com_call_slot(p_topology, 42, (&mut coll as *mut *mut c_void) as u64, 0, 0) < 0
-        || coll.is_null()
-    {
-        return sinks;
-    }
-    let mut count = 0u32;
-    if com_call_slot(coll, 3, (&mut count as *mut u32) as u64, 0, 0) >= 0 {
-        for i in 0..count {
-            let mut node: *mut c_void = std::ptr::null_mut();
-            if com_call_slot(coll, 4, i as u64, (&mut node as *mut *mut c_void) as u64, 0) < 0
-                || node.is_null()
-            {
-                continue;
-            }
-            let mut obj: *mut c_void = std::ptr::null_mut();
-            // IMFTopologyNode::GetObject is slot 34.
-            if com_call_slot(node, 34, (&mut obj as *mut *mut c_void) as u64, 0, 0) >= 0
-                && !obj.is_null()
-            {
-                let mut sink: *mut c_void = std::ptr::null_mut();
-                if com_call_qi(obj, &IID_IMFMediaSink, &mut sink) == S_OK && !sink.is_null() {
-                    // Already an IMFMediaSink.
-                } else {
-                    let mut act: *mut c_void = std::ptr::null_mut();
-                    if com_call_qi(obj, &IID_IMFActivate, &mut act) == S_OK && !act.is_null() {
-                        // IMFActivate::ActivateObject is slot 33.
-                        let _ = com_call_slot(
-                            act,
-                            33,
-                            (&IID_IMFMediaSink as *const Guid) as u64,
-                            (&mut sink as *mut *mut c_void) as u64,
-                            0,
-                        );
-                        com_call_release(act);
-                    }
-                }
-                if !sink.is_null() {
-                    // IMFMediaSink::SetPresentationClock is slot 10.
-                    let _ = com_call_slot(sink, 10, clock as u64, 0, 0);
-                    sinks.push(sink as usize);
-                }
-                com_call_release(obj);
-            }
-            com_call_release(node);
-        }
-    }
-    com_call_release(coll);
-    sinks
-}
-
-unsafe fn shutdown_and_release_sinks(sinks: Vec<usize>) {
-    for s in sinks {
-        if s == 0 {
-            continue;
-        }
-        // IMFMediaSink::Shutdown is slot 11.
-        let _ = com_call_slot(s as *mut c_void, 11, 0, 0, 0);
-        // Also invoke IMFShutdown if implemented separately.
-        let mut sd: *mut c_void = std::ptr::null_mut();
-        if com_call_qi(s as *mut c_void, &IID_IMFShutdown, &mut sd) == S_OK && !sd.is_null() {
-            let _ = com_call_slot(sd, 3, 0, 0, 0);
-            com_call_release(sd);
-        }
-        com_call_release(s as *mut c_void);
     }
 }
 
@@ -802,7 +1556,6 @@ unsafe extern "win64" fn session_set_topology(
     let Some(obj) = session_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    // Verify caller passed a valid IMFTopology.
     let mut topo_qi: *mut c_void = std::ptr::null_mut();
     let qhr = com_call_qi(p_topology, &IID_IMFTopology, &mut topo_qi);
     if qhr < 0 || topo_qi.is_null() {
@@ -821,50 +1574,72 @@ unsafe extern "win64" fn session_set_topology(
         (st.event_queue as *mut c_void, st.clock as *mut c_void)
     };
 
-    let new_sinks = activate_topology_sinks(topo_qi, clk);
-    com_call_release(clk);
+    let resolved = match resolve_topology_pipeline(topo_qi) {
+        Ok(l) => l,
+        Err(hr) => {
+            com_call_release(topo_qi);
+            com_call_release(clk);
+            com_call_release(eq);
+            return hr;
+        }
+    };
 
-    let dropped: Vec<LoadedTopology> = {
+    let immediate = (dw_flags & MFSESSION_SETTOPOLOGY_IMMEDIATE) != 0;
+    let mut attach_sinks: Vec<usize> = Vec::new();
+    let (became_current, old_pump, dropped) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             drop(st);
-            shutdown_and_release_sinks(new_sinks);
+            resolved.shutdown_and_release();
             com_call_release(topo_qi);
+            com_call_release(clk);
             com_call_release(eq);
             return MF_E_SHUTDOWN;
         }
-        let loaded = LoadedTopology {
-            topology: topo_qi as usize,
-            sinks: new_sinks,
-            started: false,
-        };
-        let immediate = (dw_flags & MFSESSION_SETTOPOLOGY_IMMEDIATE) != 0;
         if immediate || st.current_topology.is_none() {
+            for &s in &resolved.sinks {
+                com_call_add_ref(s as *mut c_void);
+                attach_sinks.push(s);
+            }
+            let prev_pump = st.pump.take();
             let mut old = Vec::new();
-            if let Some(prev) = st.current_topology.replace(loaded) {
+            if let Some(prev) = st.current_topology.replace(resolved) {
                 old.push(prev);
             }
             if immediate {
                 old.extend(st.queued_topologies.drain(..));
             }
-            old
+            (true, prev_pump, old)
         } else {
-            st.queued_topologies.push_back(loaded);
-            Vec::new()
+            st.queued_topologies.push_back(resolved);
+            (false, None, Vec::new())
         }
     };
 
+    if let Some(p) = old_pump {
+        p.stop_and_wait();
+    }
     for t in dropped {
         t.shutdown_and_release();
     }
+    if !attach_sinks.is_empty() {
+        attach_clock_to_sinks(&attach_sinks, clk);
+        for s in attach_sinks {
+            com_call_release(s as *mut c_void);
+        }
+    }
+    com_call_release(clk);
 
-    emit_session_event(
-        eq,
-        ME_SESSION_TOPOLOGY_STATUS,
-        S_OK,
-        p_topology,
-        Some(MF_TOPOSTATUS_READY),
-    );
+    if became_current {
+        emit_session_event(
+            eq,
+            ME_SESSION_TOPOLOGY_STATUS,
+            S_OK,
+            topo_qi,
+            Some(MF_TOPOSTATUS_READY),
+        );
+    }
+    com_call_release(topo_qi);
     com_call_release(eq);
     S_OK
 }
@@ -885,7 +1660,13 @@ unsafe extern "win64" fn session_clear_topologies(this: usize) -> HRESULT {
     for t in dropped {
         t.shutdown_and_release();
     }
-    emit_session_event(eq, ME_SESSION_TOPOLOGIES_CLEARED, S_OK, std::ptr::null_mut(), None);
+    emit_session_event(
+        eq,
+        ME_SESSION_TOPOLOGIES_CLEARED,
+        S_OK,
+        std::ptr::null_mut(),
+        None,
+    );
     com_call_release(eq);
     S_OK
 }
@@ -913,48 +1694,160 @@ unsafe extern "win64" fn session_start(
         _ => return E_INVALIDARG,
     };
 
-    let (eq, clk, started_topo) = {
+    let (old_pump, eq, clk, topo_ptr, first_start, sources_pd, routes) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_SHUTDOWN;
         }
-        st.run_state = SessionRunState::Started;
-        com_call_add_ref(st.event_queue as *mut c_void);
-        com_call_add_ref(st.clock as *mut c_void);
-        let notify_topo = if let Some(cur) = st.current_topology.as_mut() {
-            if !cur.started && cur.topology != 0 {
-                cur.started = true;
-                com_call_add_ref(cur.topology as *mut c_void);
-                cur.topology
-            } else {
-                0
-            }
-        } else {
-            0
+        let Some(cur) = st.current_topology.as_mut() else {
+            return MF_E_INVALIDREQUEST;
         };
-        (
-            st.event_queue as *mut c_void,
-            st.clock as *mut c_void,
-            notify_topo,
-        )
+        if cur.sources.is_empty() || cur.routes.is_empty() {
+            return MF_E_TOPO_UNSUPPORTED;
+        }
+        let first_start = !cur.started;
+        let topo_ptr = cur.topology;
+        com_call_add_ref(topo_ptr as *mut c_void);
+        let sources_pd = cur.retain_sources();
+        let routes = cur.retain_routes();
+        let eq = st.event_queue as *mut c_void;
+        let clk = st.clock as *mut c_void;
+        com_call_add_ref(eq);
+        com_call_add_ref(clk);
+        let old_pump = st.pump.take();
+        (old_pump, eq, clk, topo_ptr, first_start, sources_pd, routes)
     };
 
-    // IMFPresentationClock::Start is slot 13.
-    let _ = com_call_slot(clk, 13, start_offset as u64, 0, 0);
-    com_call_release(clk);
-
-    if started_topo != 0 {
-        emit_session_event(
-            eq,
-            ME_SESSION_TOPOLOGY_STATUS,
-            S_OK,
-            started_topo as *mut c_void,
-            Some(MF_TOPOSTATUS_STARTED_SOURCE),
-        );
-        com_call_release(started_topo as *mut c_void);
+    if let Some(p) = old_pump {
+        p.stop_and_wait();
     }
-    emit_session_event(eq, ME_SESSION_STARTED, S_OK, std::ptr::null_mut(), None);
+
+    // Actually start every IMFMediaSource in the topology before reporting success.
+    // Keep separate AddRef'd rollback references so any error or concurrent shutdown can cleanly
+    // stop every started source even after `pump_sources` moves into `spawn_pipeline_pump`.
+    let tf_ptr = if pguid_time_format.is_null() {
+        &Guid::ZERO as *const Guid
+    } else {
+        pguid_time_format
+    };
+    let mut started_sources: Vec<usize> = Vec::with_capacity(sources_pd.len());
+    for &(src, pd) in &sources_pd {
+        // IMFMediaSource::Start(pPresentationDescriptor, pguidTimeFormat, pvarStartPosition) is slot 9.
+        let shr = com_call_slot(
+            src as *mut c_void,
+            9,
+            pd as u64,
+            tf_ptr as u64,
+            pvar_start_position as u64,
+        );
+        if shr < 0 {
+            for started in started_sources {
+                let _ = com_call_slot(started as *mut c_void, 10, 0, 0, 0);
+                com_call_release(started as *mut c_void);
+            }
+            for (s, p) in sources_pd {
+                com_call_release(p as *mut c_void);
+                com_call_release(s as *mut c_void);
+            }
+            for (_, _, ssink) in routes {
+                com_call_release(ssink as *mut c_void);
+            }
+            com_call_release(topo_ptr as *mut c_void);
+            com_call_release(clk);
+            com_call_release(eq);
+            return shr;
+        }
+        com_call_add_ref(src as *mut c_void);
+        started_sources.push(src);
+    }
+
+    // Transfer `sources` refs to the pump thread and release `pd` refs (no longer needed).
+    let mut pump_sources: Vec<usize> = Vec::with_capacity(sources_pd.len());
+    for (s, p) in sources_pd {
+        com_call_release(p as *mut c_void);
+        pump_sources.push(s);
+    }
+
+    let pump = match spawn_pipeline_pump(eq, topo_ptr as *mut c_void, pump_sources, routes) {
+        Ok(p) => p,
+        Err(hr) => {
+            for started in started_sources {
+                let _ = com_call_slot(started as *mut c_void, 10, 0, 0, 0);
+                com_call_release(started as *mut c_void);
+            }
+            com_call_release(topo_ptr as *mut c_void);
+            com_call_release(clk);
+            com_call_release(eq);
+            return hr;
+        }
+    };
+
+    // Commit running state + pump handle unless Shutdown / Close / SetTopology raced concurrently.
+    let commit_res: Result<(Arc<(Mutex<PumpControl>, Condvar)>, Option<PumpHandle>), (HRESULT, PumpHandle)> = {
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            Err((MF_E_SHUTDOWN, pump))
+        } else if st.run_state == SessionRunState::Closed
+            || st.current_topology.as_ref().map(|c| c.topology) != Some(topo_ptr)
+        {
+            Err((MF_E_INVALID_STATE_TRANSITION, pump))
+        } else {
+            st.run_state = SessionRunState::Started;
+            if let Some(cur) = st.current_topology.as_mut() {
+                cur.started = true;
+            }
+            let gate = Arc::clone(&pump.ctrl);
+            let prev = st.pump.replace(pump);
+            Ok((gate, prev))
+        }
+    };
+
+    let (pump_gate, replaced_pump) = match commit_res {
+        Ok(ok) => {
+            for started in started_sources {
+                com_call_release(started as *mut c_void);
+            }
+            ok
+        }
+        Err((err_hr, aborted_pump)) => {
+            aborted_pump.stop_and_wait();
+            for started in started_sources {
+                let _ = com_call_slot(started as *mut c_void, 10, 0, 0, 0);
+                com_call_release(started as *mut c_void);
+            }
+            com_call_release(topo_ptr as *mut c_void);
+            com_call_release(clk);
+            com_call_release(eq);
+            return err_hr;
+        }
+    };
+
+    if let Some(p) = replaced_pump {
+        p.stop_and_wait();
+    }
+
+    // Start the presentation clock and emit STARTED_SOURCE + MESessionStarted BEFORE opening the
+    // pump gate so OnClockStart and MESessionStarted strictly precede ProcessSample and
+    // MESessionEnded. Skip if a concurrent Stop/Pause/Close/Shutdown already cancelled this run.
+    if !pump_is_stopped(&pump_gate) {
+        // IMFPresentationClock::Start is slot 13.
+        let _ = com_call_slot(clk, 13, start_offset as u64, 0, 0);
+        if first_start {
+            emit_session_event(
+                eq,
+                ME_SESSION_TOPOLOGY_STATUS,
+                S_OK,
+                topo_ptr as *mut c_void,
+                Some(MF_TOPOSTATUS_STARTED_SOURCE),
+            );
+        }
+        emit_session_event(eq, ME_SESSION_STARTED, S_OK, std::ptr::null_mut(), None);
+    }
+    com_call_release(clk);
+    com_call_release(topo_ptr as *mut c_void);
     com_call_release(eq);
+
+    pump_release_gate(&pump_gate);
     S_OK
 }
 
@@ -962,7 +1855,7 @@ unsafe extern "win64" fn session_pause(this: usize) -> HRESULT {
     let Some(obj) = session_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let (eq, clk) = {
+    let (pump, eq, clk, sources) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_SHUTDOWN;
@@ -971,10 +1864,32 @@ unsafe extern "win64" fn session_pause(this: usize) -> HRESULT {
             return MF_E_INVALID_STATE_TRANSITION;
         }
         st.run_state = SessionRunState::Paused;
+        let pump = st.pump.take();
         com_call_add_ref(st.event_queue as *mut c_void);
         com_call_add_ref(st.clock as *mut c_void);
-        (st.event_queue as *mut c_void, st.clock as *mut c_void)
+        let srcs: Vec<usize> = st
+            .current_topology
+            .as_ref()
+            .map(|c| {
+                c.sources
+                    .iter()
+                    .map(|rs| {
+                        com_call_add_ref(rs.source as *mut c_void);
+                        rs.source
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (pump, st.event_queue as *mut c_void, st.clock as *mut c_void, srcs)
     };
+    if let Some(p) = pump {
+        p.stop_and_wait();
+    }
+    for s in sources {
+        // IMFMediaSource::Pause is slot 11.
+        let _ = com_call_slot(s as *mut c_void, 11, 0, 0, 0);
+        com_call_release(s as *mut c_void);
+    }
     // IMFPresentationClock::Pause is slot 15.
     let _ = com_call_slot(clk, 15, 0, 0, 0);
     com_call_release(clk);
@@ -987,16 +1902,41 @@ unsafe extern "win64" fn session_stop(this: usize) -> HRESULT {
     let Some(obj) = session_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let (eq, clk) = {
+    let (pump, eq, clk, sources) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_SHUTDOWN;
         }
+        if st.run_state == SessionRunState::Closed {
+            return MF_E_INVALID_STATE_TRANSITION;
+        }
         st.run_state = SessionRunState::Stopped;
+        let pump = st.pump.take();
         com_call_add_ref(st.event_queue as *mut c_void);
         com_call_add_ref(st.clock as *mut c_void);
-        (st.event_queue as *mut c_void, st.clock as *mut c_void)
+        let srcs: Vec<usize> = st
+            .current_topology
+            .as_ref()
+            .map(|c| {
+                c.sources
+                    .iter()
+                    .map(|rs| {
+                        com_call_add_ref(rs.source as *mut c_void);
+                        rs.source
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (pump, st.event_queue as *mut c_void, st.clock as *mut c_void, srcs)
     };
+    if let Some(p) = pump {
+        p.stop_and_wait();
+    }
+    for s in sources {
+        // IMFMediaSource::Stop is slot 10.
+        let _ = com_call_slot(s as *mut c_void, 10, 0, 0, 0);
+        com_call_release(s as *mut c_void);
+    }
     // IMFPresentationClock::Stop is slot 14.
     let _ = com_call_slot(clk, 14, 0, 0, 0);
     com_call_release(clk);
@@ -1009,12 +1949,13 @@ unsafe extern "win64" fn session_close(this: usize) -> HRESULT {
     let Some(obj) = session_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let (eq, clk, topos) = {
+    let (pump, eq, clk, topos) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_SHUTDOWN;
         }
         st.run_state = SessionRunState::Closed;
+        let pump = st.pump.take();
         com_call_add_ref(st.event_queue as *mut c_void);
         com_call_add_ref(st.clock as *mut c_void);
         let mut topos = Vec::new();
@@ -1022,11 +1963,17 @@ unsafe extern "win64" fn session_close(this: usize) -> HRESULT {
             topos.push(cur);
         }
         topos.extend(st.queued_topologies.drain(..));
-        (st.event_queue as *mut c_void, st.clock as *mut c_void, topos)
+        (pump, st.event_queue as *mut c_void, st.clock as *mut c_void, topos)
     };
+    if let Some(p) = pump {
+        p.stop_and_wait();
+    }
     let _ = com_call_slot(clk, 14, 0, 0, 0);
     com_call_release(clk);
     for t in topos {
+        for rs in &t.sources {
+            let _ = com_call_slot(rs.source as *mut c_void, 10, 0, 0, 0);
+        }
         t.shutdown_and_release();
     }
     emit_session_event(eq, ME_SESSION_CLOSED, S_OK, std::ptr::null_mut(), None);
@@ -1038,13 +1985,14 @@ unsafe extern "win64" fn session_shutdown(this: usize) -> HRESULT {
     let Some(obj) = session_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let (eq, clk, topos) = {
+    let (pump, eq, clk, topos) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return S_OK;
         }
         st.shutdown = true;
         st.run_state = SessionRunState::Closed;
+        let pump = st.pump.take();
         let eq = st.event_queue;
         if eq != 0 {
             com_call_add_ref(eq as *mut c_void);
@@ -1058,13 +2006,19 @@ unsafe extern "win64" fn session_shutdown(this: usize) -> HRESULT {
             topos.push(cur);
         }
         topos.extend(st.queued_topologies.drain(..));
-        (eq, clk, topos)
+        (pump, eq, clk, topos)
     };
+    if let Some(p) = pump {
+        p.stop_and_wait();
+    }
     if clk != 0 {
         let _ = com_call_slot(clk as *mut c_void, 14, 0, 0, 0);
         com_call_release(clk as *mut c_void);
     }
     for t in topos {
+        for rs in &t.sources {
+            let _ = com_call_slot(rs.source as *mut c_void, 10, 0, 0, 0);
+        }
         t.shutdown_and_release();
     }
     if eq != 0 {
@@ -1169,7 +2123,6 @@ unsafe extern "win64" fn session_get_full_topology(
     for t in snapshot {
         if found.is_null() {
             let mut id = 0u64;
-            // IMFTopology::GetTopologyID is slot 33.
             if com_call_slot(t as *mut c_void, 33, (&mut id as *mut u64) as u64, 0, 0) >= 0
                 && id == topo_id
             {
@@ -1301,6 +2254,7 @@ pub(super) unsafe fn create_media_session(
             clock: clock as usize,
             current_topology: None,
             queued_topologies: VecDeque::new(),
+            pump: None,
         }),
     });
     std::ptr::write_unaligned(pp_media_session, Box::into_raw(obj) as *mut c_void);

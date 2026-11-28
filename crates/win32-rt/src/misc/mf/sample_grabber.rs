@@ -1001,8 +1001,8 @@ fn sink_vtable() -> &'static [usize; 12] {
             sink_get_stream_sink_count as *const () as usize,
             sink_get_stream_by_index as *const () as usize,
             sink_get_stream_by_id as *const () as usize,
-            sink_get_presentation_clock as *const () as usize,
             sink_set_presentation_clock as *const () as usize,
+            sink_get_presentation_clock as *const () as usize,
             sink_shutdown as *const () as usize,
         ])
     })
