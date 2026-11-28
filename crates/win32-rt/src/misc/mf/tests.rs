@@ -207,6 +207,28 @@ fn topology_nodes_connections_cycle_rejection_collections_and_clone() {
         assert_eq!(w_cnt, 2);
         assert_eq!(get_out(src_node, 0, &mut down, &mut down_in), MF_E_NOT_FOUND);
 
+        let mut direct_clone: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &mut direct_clone),
+            S_OK
+        );
+        let node_clone: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT =
+            vslot(direct_clone, 48);
+        assert_eq!(node_clone(direct_clone, xform_node), MF_E_INVALIDTYPE);
+        assert_eq!(node_clone(direct_clone, src_node), S_OK);
+        let mut direct_clone_id = 0u64;
+        assert_eq!(get_id(direct_clone, &mut direct_clone_id), S_OK);
+        assert_eq!(direct_clone_id, id1, "IMFTopologyNode::CloneFrom must preserve source TOPOID");
+        let mut direct_clone_obj: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_obj(direct_clone, &mut direct_clone_obj), S_OK);
+        assert_eq!(direct_clone_obj, marker_obj);
+        com_call_release(direct_clone_obj);
+        let mut direct_clone_mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_out_mt(direct_clone, 0, &mut direct_clone_mt), S_OK);
+        assert_eq!(direct_clone_mt, mt);
+        com_call_release(direct_clone_mt);
+        assert_eq!(com_call_release(direct_clone), 0);
+
         com_call_release(topo2);
         com_call_release(topo);
         com_call_release(out_node);

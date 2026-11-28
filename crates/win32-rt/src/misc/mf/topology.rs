@@ -877,11 +877,20 @@ unsafe extern "win64" fn node_clone_from(this: usize, p_node: *mut c_void) -> HR
         return MF_E_INVALIDTYPE;
     }
 
+    // Copy TOPOID (GetTopoNodeID is slot 36).
+    let mut src_id = 0u64;
+    let id_hr = com_call_slot(p_node, 36, (&mut src_id as *mut u64) as u64, 0, 0);
+    if id_hr < 0 {
+        return id_hr;
+    }
+
     // Copy IMFAttributes (CopyAllItems is slot 32).
     let chr = com_call_slot(p_node, 32, this as u64, 0, 0);
     if chr < 0 {
         return chr;
     }
+
+    let _ = node_set_topo_id(this, src_id);
 
     // Copy underlying object if set.
     let mut src_obj: *mut c_void = std::ptr::null_mut();
@@ -1216,10 +1225,7 @@ unsafe extern "win64" fn topo_clone_from(this: usize, p_topology: *mut c_void) -
             continue;
         }
         let mut ntype = 0u32;
-        let mut nid = 0u64;
-        if com_call_slot(snode, 35, (&mut ntype as *mut u32) as u64, 0, 0) < 0
-            || com_call_slot(snode, 36, (&mut nid as *mut u64) as u64, 0, 0) < 0
-        {
+        if com_call_slot(snode, 35, (&mut ntype as *mut u32) as u64, 0, 0) < 0 {
             com_call_release(snode);
             continue;
         }
@@ -1228,9 +1234,8 @@ unsafe extern "win64" fn topo_clone_from(this: usize, p_topology: *mut c_void) -
             com_call_release(snode);
             continue;
         }
-        // CloneFrom (slot 48) + SetTopoNodeID (slot 37) to preserve original TOPOID.
+        // CloneFrom (slot 48) copies attributes, TOPOID, object, and preferred media types.
         let _ = com_call_slot(cloned, 48, snode as u64, 0, 0);
-        let _ = com_call_slot(cloned, 37, nid, 0, 0);
         if topo_add_node(this, cloned) >= 0 {
             ptr_map.insert(snode as usize, cloned);
             src_nodes.push(snode);
