@@ -221,6 +221,7 @@ pub fn is_valid_macos_appledouble_header(bytes: &[u8], file_size: u64) -> bool {
     const ATTR_HDR_SIZE: u64 = 36;
     const ATTR_ENTRY_HDR_SIZE: u64 = 11; // offset(4) + length(4) + flags(2) + namelen(1)
     const ATTR_MAX_HDR_SIZE: u64 = 65_536; // XNU `ATTR_MAX_HDR_SIZE`
+    const ATTR_MAX_NUM_ATTRS: u16 = 256; // XNU `check_and_swap_attrhdr` limit
     const XATTR_MAX_NAME_WITH_NUL: usize = 128; // XNU `XATTR_MAXNAMELEN` (127) + NUL
 
     if bytes.len() < ADH_HEADER_SIZE as usize || file_size < ADH_HEADER_SIZE {
@@ -246,47 +247,36 @@ pub fn is_valid_macos_appledouble_header(bytes: &[u8], file_size: u64) -> bool {
         Some(u32::from_be_bytes(slice))
     };
 
-    let mut finder: Option<(u64, u64)> = None;
-    let mut rsrc: Option<(u64, u64)> = None;
-    for idx in 0..2 {
-        let base = 26 + idx * 12;
-        let (Some(id), Some(off), Some(len)) = (
-            read_be_u32(base),
-            read_be_u32(base + 4),
-            read_be_u32(base + 8),
-        ) else {
-            return false;
-        };
-        let off = off as u64;
-        let len = len as u64;
-        if off < ADH_HEADER_SIZE {
-            return false;
-        }
-        match id {
-            AD_FINDERINFO if finder.is_none() => finder = Some((off, len)),
-            AD_RESOURCE if rsrc.is_none() => rsrc = Some((off, len)),
-            _ => return false,
-        }
-    }
-
-    let (Some((finder_off, finder_len)), Some((rsrc_off, rsrc_len))) = (finder, rsrc) else {
+    // XNU `get_xattrinfo` requires `entries[0]` to be `AD_FINDERINFO` starting immediately at
+    // `offsetof(apple_double_header_t, finfo)` (50) and `entries[1]` to be `AD_RESOURCE`
+    // contiguous through the exact end of file (no gaps or trailing payload smuggling).
+    let (Some(e0_id), Some(e0_off), Some(e0_len), Some(e1_id), Some(e1_off), Some(e1_len)) = (
+        read_be_u32(26),
+        read_be_u32(30),
+        read_be_u32(34),
+        read_be_u32(38),
+        read_be_u32(42),
+        read_be_u32(46),
+    ) else {
         return false;
     };
+    if e0_id != AD_FINDERINFO || e1_id != AD_RESOURCE {
+        return false;
+    }
+    let finder_off = e0_off as u64;
+    let finder_len = e0_len as u64;
+    let rsrc_off = e1_off as u64;
+    let rsrc_len = e1_len as u64;
+    if finder_off != ADH_HEADER_SIZE || finder_len <= 32 {
+        return false;
+    }
     let (Some(finder_end), Some(rsrc_end)) = (
         finder_off.checked_add(finder_len),
         rsrc_off.checked_add(rsrc_len),
     ) else {
         return false;
     };
-
-    // Entries must not overlap and must cover the exact file length (reject trailing payload smuggling).
-    if !(finder_end <= rsrc_off || rsrc_end <= finder_off) {
-        return false;
-    }
-    if finder_end.max(rsrc_end) != file_size {
-        return false;
-    }
-    if finder_len <= 32 {
+    if rsrc_off != finder_end || rsrc_end != file_size {
         return false;
     }
 
@@ -328,7 +318,7 @@ pub fn is_valid_macos_appledouble_header(bytes: &[u8], file_size: u64) -> bool {
     let Some(attr_data_end) = attr_data_start.checked_add(attr_data_len) else {
         return false;
     };
-    if attr_data_end > attr_total_size {
+    if attr_data_end > attr_total_size || num_attrs > ATTR_MAX_NUM_ATTRS {
         return false;
     }
     if num_attrs == 0 {
@@ -337,6 +327,7 @@ pub fn is_valid_macos_appledouble_header(bytes: &[u8], file_size: u64) -> bool {
 
     // Validate every `attr_entry_t` in `attr_hdr_end..attr_data_start` per XNU `vfs_xattr.c`.
     let mut pos = attr_hdr_end;
+    let mut total_attr_data_len: u64 = 0;
     let mut seen_names: HashSet<&[u8]> = HashSet::with_capacity(num_attrs as usize);
     let mut data_ranges: Vec<(u64, u64)> = Vec::with_capacity(num_attrs as usize);
 
@@ -385,6 +376,10 @@ pub fn is_valid_macos_appledouble_header(bytes: &[u8], file_size: u64) -> bool {
         if a_off < attr_data_start || a_end > attr_data_end {
             return false;
         }
+        let Some(next_total_data) = total_attr_data_len.checked_add(a_len) else {
+            return false;
+        };
+        total_attr_data_len = next_total_data;
         if a_len > 0 {
             data_ranges.push((a_off, a_end));
         }
@@ -400,7 +395,12 @@ pub fn is_valid_macos_appledouble_header(bytes: &[u8], file_size: u64) -> bool {
         pos = next_pos;
     }
 
-    // Non-empty attribute payloads must not overlap.
+    // XNU requires attribute entries to cover the exact declared `data_length` (no uncovered
+    // slack bytes inside `[attr_data_start, attr_data_end)`), and non-empty payloads must not
+    // overlap.
+    if total_attr_data_len != attr_data_len {
+        return false;
+    }
     data_ranges.sort_unstable_by_key(|&(start, _)| start);
     for pair in data_ranges.windows(2) {
         if pair[0].1 > pair[1].0 {
@@ -1732,6 +1732,40 @@ pub(crate) mod tests {
         dup_name[162] = name1.len() as u8;
         dup_name[163..163 + name1.len()].copy_from_slice(name1);
         assert!(!is_valid_macos_appledouble_header(&dup_name, dup_name.len() as u64));
+
+        // Reject declared `data_length` exceeding the sum of attribute entry lengths (Codex
+        // security review: prevents unattributed bytes inside `[data_start, data_start+data_length)`).
+        let mut uncovered_tail = valid.clone();
+        uncovered_tail[100..104].copy_from_slice(&12u32.to_be_bytes()); // 12 != 11
+        assert!(!is_valid_macos_appledouble_header(
+            &uncovered_tail,
+            uncovered_tail.len() as u64
+        ));
+
+        let mut gapped_attrs = two_attrs.clone();
+        gapped_attrs[100..104].copy_from_slice(&16u32.to_be_bytes()); // 1-byte gap at 191
+        gapped_attrs[152..156].copy_from_slice(&192u32.to_be_bytes()); // 192..196
+        assert!(!is_valid_macos_appledouble_header(
+            &gapped_attrs,
+            gapped_attrs.len() as u64
+        ));
+
+        // Reject >256 attribute entries (XNU `check_and_swap_attrhdr` limit).
+        let mut too_many_attrs = valid.clone();
+        too_many_attrs[118..120].copy_from_slice(&257u16.to_be_bytes());
+        assert!(!is_valid_macos_appledouble_header(
+            &too_many_attrs,
+            too_many_attrs.len() as u64
+        ));
+
+        // Reject an unreferenced gap between AD_FINDERINFO and AD_RESOURCE or shifted finder_off.
+        let mut inter_entry_gap = valid.clone();
+        inter_entry_gap[34..38].copy_from_slice(&3000u32.to_be_bytes()); // finder_end=3050 < rsrc_off=3810
+        inter_entry_gap[92..96].copy_from_slice(&3050u32.to_be_bytes());
+        assert!(!is_valid_macos_appledouble_header(
+            &inter_entry_gap,
+            inter_entry_gap.len() as u64
+        ));
 
         // Reject FinderInfo-only header lacking XNU ATTR section.
         let mut no_attr = vec![0u8; 82];
