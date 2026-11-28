@@ -160,6 +160,13 @@ Related docs: [What's Next](WHATS_NEXT.md) · [What's Needed](WHATS_NEEDED.md) �
 
 ## Win32, Input & Audio (`crates/win32-rt`, `crates/wwise-audio`)
 
+- [x] **Generic native-module host primitive & honest platform guardrails (`crates/port-manifest`, `crates/win32-rt/src/native_module.rs`, `crates/port-loader`, `docs/ANTICHEAT.md`):**
+      Documented local EOS/EAC inventory and external blockers in [ANTICHEAT.md](ANTICHEAT.md);
+      added declarative `[native_modules."<guest.dll>"]` manifest routing, RAII `dlopen`/`dlsym`
+      loader with Mach-O arch validation and honest Win32/stub error reporting, truthful
+      `HostIdentity` (real macOS/aarch64/translator=true), W^X-safe static-slot Win64 ↔ AAPCS64
+      forwarding thunks, unaligned-safe guest struct marshaling, `DllRegistry` integration, and
+      a regression test asserting `ntdll.dll`/`kernel32.dll` export zero Wine markers.
 - [x] **DirectInput gamepads (`crates/win32-rt/src/misc/dinput8.rs`):** Exposed `GameController`
       pads through `IDirectInput8W`/`A::EnumDevices` & `CreateDevice` with full 32-slot
       `IDirectInputDevice8W`/`A` (`DIJOYSTATE`/`DIJOYSTATE2`/custom formats, `DIPROP_*`, 8-way POV,

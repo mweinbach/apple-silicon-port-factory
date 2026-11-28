@@ -60,6 +60,20 @@ pub struct StorageManifestConfig {
     pub archive_dir: Option<String>,
 }
 
+/// Declarative host-side native dynamic library binding for a guest DLL
+/// (`[native_modules."<guest.dll>"]` in `game.toml`).
+///
+/// Lets a builtin guest DLL forward explicitly declared exports to a user-supplied
+/// native host `.dylib` without hardcoding paths or game names in universal crates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeModuleSpec {
+    /// Host path to the user-supplied native dynamic library (`.dylib`).
+    /// Relative paths resolve against the manifest directory (or game directory).
+    pub path: String,
+    /// Explicit mapping of `guest_export_name -> host_c_symbol_name`.
+    pub exports: BTreeMap<String, String>,
+}
+
 /// Declarative per-game manifest loaded from `games/<id>/game.toml` or an `.app` bundle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameManifest {
@@ -90,6 +104,10 @@ pub struct GameManifest {
 
     // [dlls]
     pub dlls: BTreeMap<String, DllRoute>,
+
+    // [native_modules."<guest.dll>"]
+    /// User-supplied host native dynamic libraries bound to guest DLL names.
+    pub native_modules: BTreeMap<String, NativeModuleSpec>,
 
     // [middleware] & [middleware.<family>]
     pub middleware: BTreeMap<String, MiddlewareSelection>,
@@ -308,6 +326,44 @@ impl GameManifest {
             return;
         }
 
+        if let Some(raw_dll) = section.strip_prefix("native_modules.") {
+            let dll_trimmed = raw_dll.trim();
+            if dll_trimmed.is_empty() {
+                return;
+            }
+            let dll = pe_image::normalize_dll_name(dll_trimmed);
+            let entry = self.native_modules.entry(dll).or_default();
+            let key_trimmed = raw_key.trim();
+            if key_trimmed.eq_ignore_ascii_case("path") {
+                entry.path = unquote(raw_val);
+            } else if key_trimmed.eq_ignore_ascii_case("exports") {
+                for item in parse_string_list_value(raw_val) {
+                    if let Some((guest, host)) = item.split_once("->") {
+                        let g = guest.trim();
+                        let h = host.trim();
+                        if !g.is_empty() && !h.is_empty() {
+                            entry.exports.insert(g.to_string(), h.to_string());
+                        }
+                    } else {
+                        let sym = item.trim();
+                        if !sym.is_empty() {
+                            entry.exports.insert(sym.to_string(), sym.to_string());
+                        }
+                    }
+                }
+            } else if let Some(guest_sym) = key_trimmed
+                .strip_prefix("export.")
+                .or_else(|| key_trimmed.strip_prefix("EXPORT."))
+            {
+                let g = unquote(guest_sym.trim());
+                let h = unquote(raw_val);
+                if !g.is_empty() && !h.is_empty() {
+                    entry.exports.insert(g, h);
+                }
+            }
+            return;
+        }
+
         if let Some(family) = section.strip_prefix("middleware.") {
             let fam_key = family.trim().to_ascii_lowercase();
             if fam_key.is_empty() {
@@ -513,6 +569,31 @@ impl GameManifest {
             }
         }
 
+        for (dll, spec) in &self.native_modules {
+            if spec.path.is_empty() && spec.exports.is_empty() {
+                continue;
+            }
+            let header = format!("native_modules.\"{}\"", escape_toml_str(dll));
+            start_section(&mut out, &header);
+            if !spec.path.is_empty() {
+                push_opt_str(&mut out, "path", Some(&spec.path));
+            }
+            if !spec.exports.is_empty() {
+                let items: Vec<String> = spec
+                    .exports
+                    .iter()
+                    .map(|(guest, host)| {
+                        if guest == host {
+                            guest.clone()
+                        } else {
+                            format!("{guest} -> {host}")
+                        }
+                    })
+                    .collect();
+                push_string_array(&mut out, "exports", &items);
+            }
+        }
+
         if self.cpu.mode.is_some() || self.cpu.max_cores.is_some() {
             start_section(&mut out, "cpu");
             if let Some(mode) = self.cpu.mode {
@@ -600,10 +681,31 @@ fn apply_compact_middleware_value(entry: &mut MiddlewareSelection, val: &str) {
 }
 
 fn normalize_section(sec: &str) -> String {
-    sec.split('.')
-        .map(|part| unquote(part.trim()).to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(".")
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (i, ch) in sec.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '.' && !in_double && !in_single {
+            parts.push(unquote(sec[start..i].trim()).to_ascii_lowercase());
+            start = i + 1;
+        }
+    }
+    parts.push(unquote(sec[start..].trim()).to_ascii_lowercase());
+    parts.join(".")
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -986,6 +1088,7 @@ keep_dlls = [
             ],
             plugin_dirs: vec!["plugins".into(), "controls".into()],
             dlls: BTreeMap::new(),
+            native_modules: BTreeMap::new(),
             middleware: BTreeMap::new(),
             cpu: CpuManifestConfig {
                 mode: Some(CpuMode::Cap),
@@ -1036,11 +1139,25 @@ keep_dlls = [
                 mode: Some(DllRoute::Guest),
             },
         );
+        let mut nm_exports = BTreeMap::new();
+        nm_exports.insert("ExampleAdd".into(), "ExampleAdd".into());
+        nm_exports.insert("ExampleFill".into(), "c_example_fill".into());
+        original.native_modules.insert(
+            "example_host.dll".into(),
+            NativeModuleSpec {
+                path: "native/libexample_host.dylib".into(),
+                exports: nm_exports,
+            },
+        );
 
         let serialized = original.to_toml();
         let reparsed = GameManifest::parse(&serialized);
         assert_eq!(reparsed, original);
         assert_eq!(reparsed.split_args(), vec!["-lang", "en US", "-flag=1"]);
+
+        // Native modules default to Builtin routing unless overridden by [dlls].
+        let routing = reparsed.routing_table(&[], None);
+        assert!(routing.is_builtin_override("example_host.dll"));
     }
 
     #[test]

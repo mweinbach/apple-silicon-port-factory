@@ -18,7 +18,7 @@ pub use knobs::{
     lookup as lookup_knob, resolve_all as resolve_all_knobs, validate_manifest_knobs, KnobSource,
     KnobSpec, KnobType, ResolvedKnob, KNOBS,
 };
-pub use manifest::{GameManifest, MiddlewareSelection, StorageManifestConfig};
+pub use manifest::{GameManifest, MiddlewareSelection, NativeModuleSpec, StorageManifestConfig};
 pub use middleware::{
     detect_middleware_from_dlls, family_all_dlls, find_by_dll, find_family, find_version,
     suggest_game_toml_middleware, DefaultDllMode, DetectedMiddleware, MiddlewareFamily,

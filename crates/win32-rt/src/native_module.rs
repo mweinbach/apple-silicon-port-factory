@@ -1,0 +1,1287 @@
+//! Generic host-side native module loader and Win64 <-> AAPCS64 forwarding facility.
+//!
+//! Lets a builtin guest DLL forward explicitly declared exports from a `game.toml`
+//! manifest (`[native_modules."<guest.dll>"]`) to a user-supplied native macOS `.dylib`
+//! without hardcoding game names, virtual addresses, or proprietary protocols in `crates/`.
+//!
+//! # Honest platform & error guarantees
+//! * [`HostIdentity`] always reports the real host OS, CPU architecture, runtime version,
+//!   and `translator = true`. It never spoofs Wine, Linux, or native Windows.
+//! * Missing files, wrong-architecture binaries (e.g., `x86_64`-only Mach-O on `aarch64`,
+//!   or Windows PE files), `dlopen` failures, and missing symbols return structured
+//!   [`NativeModuleError`] values, set the documented Win32 last-error code, and log
+//!   through the stub/failing telemetry pipeline.
+//! * All forwarding thunk slots live in immutable compiled code (zero RWX/SMC writes)
+//!   and read their dispatch targets from separate RW heap/data storage.
+//! * Guest pointers and structs cross the Win64 <-> host boundary through unaligned-safe
+//!   accessors ([`guest_rd`], [`guest_wr`], [`with_guest_in`], [`with_guest_out`],
+//!   [`with_guest_inout`]) so misaligned x86-64 guest addresses never fault or trigger UB
+//!   inside aligned native C libraries.
+
+use crate::types::err;
+use std::collections::BTreeMap;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock, RwLock};
+
+// ---------------------------------------------------------------------------
+// Truthful host identity
+// ---------------------------------------------------------------------------
+
+/// Truthful description of the host platform running the translator.
+///
+/// Never reports Wine, Linux, or native Windows; callers and user-supplied
+/// native host modules always observe the real host OS and CPU architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostIdentity {
+    /// Real host operating system (from `std::env::consts::OS`, e.g. `"macos"` or `"ios"`).
+    pub os: &'static str,
+    /// Real host CPU architecture (from `std::env::consts::ARCH`, e.g. `"aarch64"`).
+    pub arch: &'static str,
+    /// Apple Silicon Port Factory runtime package version.
+    pub runtime_version: &'static str,
+    /// Always `true`: guest Windows x86-64 code is executing under a translator host.
+    pub translator: bool,
+}
+
+/// C-ABI representation of [`HostIdentity`] for native host `.dylib` callers.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct HostIdentityC {
+    pub struct_size: u32,
+    pub translator: u8,
+    pub _reserved: [u8; 3],
+    pub os: *const c_char,
+    pub arch: *const c_char,
+    pub runtime_version: *const c_char,
+}
+
+const HOST_OS_CSTR: &CStr = {
+    #[cfg(target_os = "macos")]
+    {
+        c"macos"
+    }
+    #[cfg(target_os = "ios")]
+    {
+        c"ios"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        c"unknown"
+    }
+};
+
+const HOST_ARCH_CSTR: &CStr = {
+    #[cfg(target_arch = "aarch64")]
+    {
+        c"aarch64"
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        c"x86_64"
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        c"unknown"
+    }
+};
+
+const RUNTIME_VERSION_CSTR: &CStr = {
+    // Concatenate Cargo package version with trailing NUL at compile time.
+    const VER_BYTES: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
+    match CStr::from_bytes_with_nul(VER_BYTES) {
+        Ok(s) => s,
+        Err(_) => c"0.0.0",
+    }
+};
+
+impl HostIdentity {
+    /// Return the truthful identity of the current host process.
+    pub const fn current() -> Self {
+        Self {
+            os: std::env::consts::OS,
+            arch: std::env::consts::ARCH,
+            runtime_version: env!("CARGO_PKG_VERSION"),
+            translator: true,
+        }
+    }
+
+    /// Return a C-ABI view with static NUL-terminated ASCII strings.
+    pub const fn as_c(&self) -> HostIdentityC {
+        HostIdentityC {
+            struct_size: std::mem::size_of::<HostIdentityC>() as u32,
+            translator: if self.translator { 1 } else { 0 },
+            _reserved: [0; 3],
+            os: HOST_OS_CSTR.as_ptr(),
+            arch: HOST_ARCH_CSTR.as_ptr(),
+            runtime_version: RUNTIME_VERSION_CSTR.as_ptr(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Honest errors + stub/failing telemetry reporting
+// ---------------------------------------------------------------------------
+
+/// Structured errors returned by [`NativeModule`] loading and symbol resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeModuleError {
+    /// Empty path or interior NUL byte.
+    InvalidPath { path: String, detail: String },
+    /// Configured host `.dylib` does not exist on disk.
+    MissingModule { path: PathBuf, detail: String },
+    /// File exists on disk but does not contain a Mach-O slice matching the host CPU.
+    WrongArchitecture {
+        path: PathBuf,
+        expected_arch: &'static str,
+        found_arches: Vec<String>,
+        detail: String,
+    },
+    /// `dlopen` failed for another reason (corrupt image, missing dependency, codesign error).
+    LoadFailed { path: PathBuf, detail: String },
+    /// `dlsym` could not find the requested C symbol in the loaded module.
+    SymbolMissing {
+        module: String,
+        symbol: String,
+        detail: String,
+    },
+    /// The static W^X-safe forwarding thunk pool is full.
+    ThunkPoolExhausted { module: String, symbol: String },
+}
+
+impl NativeModuleError {
+    /// Documented Win32 error code (`SetLastError`) corresponding to this failure.
+    pub const fn win32_error(&self) -> u32 {
+        match self {
+            Self::InvalidPath { .. } => err::ERROR_INVALID_PARAMETER,
+            Self::MissingModule { .. } => err::ERROR_MOD_NOT_FOUND,
+            Self::WrongArchitecture { .. } => err::ERROR_BAD_EXE_FORMAT,
+            Self::LoadFailed { .. } => err::ERROR_MOD_NOT_FOUND,
+            Self::SymbolMissing { .. } => err::ERROR_PROC_NOT_FOUND,
+            Self::ThunkPoolExhausted { .. } => err::ERROR_NOT_ENOUGH_MEMORY,
+        }
+    }
+}
+
+impl fmt::Display for NativeModuleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidPath { path, detail } => {
+                write!(f, "invalid native module path {path:?}: {detail}")
+            }
+            Self::MissingModule { path, detail } => {
+                write!(f, "native module missing at {}: {detail}", path.display())
+            }
+            Self::WrongArchitecture {
+                path,
+                expected_arch,
+                found_arches,
+                detail,
+            } => write!(
+                f,
+                "native module {} has wrong architecture (expected {expected_arch}, found {:?}): {detail}",
+                path.display(),
+                found_arches
+            ),
+            Self::LoadFailed { path, detail } => {
+                write!(f, "dlopen({}) failed: {detail}", path.display())
+            }
+            Self::SymbolMissing {
+                module,
+                symbol,
+                detail,
+            } => write!(f, "dlsym({module}!{symbol}) failed: {detail}"),
+            Self::ThunkPoolExhausted { module, symbol } => {
+                write!(f, "native-module thunk pool exhausted binding {module}!{symbol}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NativeModuleError {}
+
+/// Record an honest native-module failure through `win32-rt`'s failing-stub telemetry
+/// pipeline and set the calling thread's documented Win32 last-error code.
+fn report_failure(api: &'static str, err_val: &NativeModuleError) {
+    let win32_code = err_val.win32_error();
+    crate::teb::set_last_error(win32_code);
+    crate::__record_stub!(
+        crate::stub_registry::StubKind::Failing,
+        api,
+        "{err_val} (last error {win32_code})"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Mach-O architecture pre-check (deterministic WrongArchitecture diagnosis)
+// ---------------------------------------------------------------------------
+
+const MH_MAGIC: u32 = 0xFEED_FACE;
+const MH_MAGIC_64: u32 = 0xFEED_FACF;
+const FAT_MAGIC: u32 = 0xCAFE_BABE;
+const FAT_MAGIC_64: u32 = 0xCAFE_BABF;
+
+const CPU_TYPE_X86: u32 = 7;
+const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+const CPU_TYPE_ARM: u32 = 12;
+const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+
+fn cpu_type_name(cputype: u32) -> String {
+    match cputype {
+        CPU_TYPE_ARM64 => "aarch64".to_string(),
+        CPU_TYPE_X86_64 => "x86_64".to_string(),
+        CPU_TYPE_X86 => "x86".to_string(),
+        CPU_TYPE_ARM => "arm".to_string(),
+        other => format!("cputype(0x{other:x})"),
+    }
+}
+
+fn expected_macho_cputype() -> Option<u32> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Some(CPU_TYPE_ARM64)
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        Some(CPU_TYPE_X86_64)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        None
+    }
+}
+
+/// Inspect the leading bytes of `path` for Mach-O / Fat Mach-O / PE headers so
+/// foreign-architecture binaries are classified deterministically before `dlopen`.
+fn precheck_macho_arch(path: &Path) -> Result<(), NativeModuleError> {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(NativeModuleError::MissingModule {
+                path: path.to_path_buf(),
+                detail: e.to_string(),
+            });
+        }
+        Err(e) => {
+            return Err(NativeModuleError::LoadFailed {
+                path: path.to_path_buf(),
+                detail: e.to_string(),
+            });
+        }
+    };
+    let mut hdr = [0u8; 4096];
+    let n = f.read(&mut hdr).unwrap_or(0);
+    if n < 8 {
+        return Ok(());
+    }
+    let Some(expected_cpu) = expected_macho_cputype() else {
+        return Ok(());
+    };
+    let expected_arch = std::env::consts::ARCH;
+
+    // Catch Windows PE images accidentally configured as a native host `.dylib`.
+    if hdr[0] == b'M' && hdr[1] == b'Z' {
+        return Err(NativeModuleError::WrongArchitecture {
+            path: path.to_path_buf(),
+            expected_arch,
+            found_arches: vec!["windows-pe".to_string()],
+            detail: "file is a Windows PE binary, not a native host Mach-O dylib".to_string(),
+        });
+    }
+
+    let magic_le = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let magic_be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+
+    if magic_le == MH_MAGIC_64 || magic_le == MH_MAGIC {
+        let cputype = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if cputype != expected_cpu {
+            return Err(NativeModuleError::WrongArchitecture {
+                path: path.to_path_buf(),
+                expected_arch,
+                found_arches: vec![cpu_type_name(cputype)],
+                detail: format!(
+                    "thin Mach-O slice is {}, host requires {expected_arch}",
+                    cpu_type_name(cputype)
+                ),
+            });
+        }
+        return Ok(());
+    }
+
+    if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
+        let entry_size = if magic_be == FAT_MAGIC { 20usize } else { 32usize };
+        let nfat = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        // Guard against Java class files (also 0xCAFEBABE, where version > 64).
+        if nfat > 0 && nfat <= 64 && 8 + nfat * entry_size <= n {
+            let mut found = Vec::with_capacity(nfat);
+            let mut has_expected = false;
+            for i in 0..nfat {
+                let off = 8 + i * entry_size;
+                let cputype = u32::from_be_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]]);
+                if cputype == expected_cpu {
+                    has_expected = true;
+                }
+                found.push(cpu_type_name(cputype));
+            }
+            if !has_expected {
+                return Err(NativeModuleError::WrongArchitecture {
+                    path: path.to_path_buf(),
+                    expected_arch,
+                    found_arches: found,
+                    detail: format!(
+                        "universal Mach-O contains no {expected_arch} slice"
+                    ),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+unsafe fn take_dlerror() -> String {
+    let p = libc::dlerror();
+    if p.is_null() {
+        "unknown dynamic loader error".to_string()
+    } else {
+        CStr::from_ptr(p).to_string_lossy().into_owned()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RAII dlopen / dlsym wrapper
+// ---------------------------------------------------------------------------
+
+/// RAII handle to a user-supplied native macOS/iOS dynamic library loaded via `dlopen`.
+pub struct NativeModule {
+    path: PathBuf,
+    display_name: String,
+    handle: *mut c_void,
+}
+
+// SAFETY: Apple's dyld `dlopen` handles are process-global opaque pointers safe to
+// query with `dlsym` across threads and close once on final `Drop`.
+unsafe impl Send for NativeModule {}
+unsafe impl Sync for NativeModule {}
+
+impl fmt::Debug for NativeModule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeModule")
+            .field("path", &self.path)
+            .field("display_name", &self.display_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for NativeModule {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                libc::dlclose(self.handle);
+            }
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+impl NativeModule {
+    /// Open a user-supplied native dynamic library at `path` using `RTLD_NOW | RTLD_LOCAL`.
+    ///
+    /// Fails honestly on missing files, wrong-architecture binaries, or dyld load errors,
+    /// recording the failure and setting the documented Win32 last-error code.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, NativeModuleError> {
+        let path = path.as_ref();
+        let path_str = path.to_string_lossy();
+        if path_str.trim().is_empty() {
+            let e = NativeModuleError::InvalidPath {
+                path: path_str.into_owned(),
+                detail: "path is empty".to_string(),
+            };
+            report_failure("native_module::open", &e);
+            return Err(e);
+        }
+
+        let cpath = match CString::new(path_str.as_bytes()) {
+            Ok(s) => s,
+            Err(err_nul) => {
+                let e = NativeModuleError::InvalidPath {
+                    path: path_str.into_owned(),
+                    detail: format!("path contains interior NUL byte: {err_nul}"),
+                };
+                report_failure("native_module::open", &e);
+                return Err(e);
+            }
+        };
+
+        if let Err(e) = precheck_macho_arch(path) {
+            report_failure("native_module::open", &e);
+            return Err(e);
+        }
+
+        // Clear any stale dlerror before dlopen.
+        unsafe {
+            let _ = libc::dlerror();
+        }
+        let handle = unsafe { libc::dlopen(cpath.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if handle.is_null() {
+            let detail = unsafe { take_dlerror() };
+            let lower = detail.to_ascii_lowercase();
+            let e = if lower.contains("incompatible architecture")
+                || lower.contains("wrong architecture")
+                || lower.contains("no matching architecture")
+            {
+                NativeModuleError::WrongArchitecture {
+                    path: path.to_path_buf(),
+                    expected_arch: std::env::consts::ARCH,
+                    found_arches: Vec::new(),
+                    detail,
+                }
+            } else if !path.exists() {
+                NativeModuleError::MissingModule {
+                    path: path.to_path_buf(),
+                    detail,
+                }
+            } else {
+                NativeModuleError::LoadFailed {
+                    path: path.to_path_buf(),
+                    detail,
+                }
+            };
+            report_failure("native_module::open", &e);
+            return Err(e);
+        }
+
+        let display_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("native.dylib")
+            .to_string();
+
+        log::info!(
+            "native_module: loaded {} (host={} {})",
+            path.display(),
+            HostIdentity::current().os,
+            HostIdentity::current().arch
+        );
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            display_name,
+            handle,
+        })
+    }
+
+    /// Filesystem path from which this module was loaded.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Basename of the loaded library.
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    /// Look up a raw exported C symbol pointer via `dlsym`.
+    pub fn symbol_raw(&self, symbol: &str) -> Result<*const c_void, NativeModuleError> {
+        let cname = match CString::new(symbol) {
+            Ok(s) => s,
+            Err(err_nul) => {
+                let e = NativeModuleError::SymbolMissing {
+                    module: self.display_name.clone(),
+                    symbol: symbol.to_string(),
+                    detail: format!("symbol contains interior NUL byte: {err_nul}"),
+                };
+                report_failure("native_module::dlsym", &e);
+                return Err(e);
+            }
+        };
+
+        unsafe {
+            let _ = libc::dlerror();
+        }
+        let ptr = unsafe { libc::dlsym(self.handle, cname.as_ptr()) };
+        if ptr.is_null() {
+            let detail = unsafe { take_dlerror() };
+            let e = NativeModuleError::SymbolMissing {
+                module: self.display_name.clone(),
+                symbol: symbol.to_string(),
+                detail,
+            };
+            report_failure("native_module::dlsym", &e);
+            return Err(e);
+        }
+        Ok(ptr as *const c_void)
+    }
+
+    /// Look up a typed C function pointer (`extern "C" fn(...) -> ...`).
+    ///
+    /// # Safety
+    /// Caller must ensure `F` matches the exact C ABI signature of `symbol` in the `.dylib`
+    /// and must not invoke the returned function pointer after `self` is dropped.
+    pub unsafe fn symbol<F: Copy>(&self, symbol: &str) -> Result<F, NativeModuleError> {
+        assert_eq!(
+            std::mem::size_of::<F>(),
+            std::mem::size_of::<*const c_void>(),
+            "NativeModule::symbol type parameter must be pointer-sized"
+        );
+        let raw = self.symbol_raw(symbol)?;
+        Ok(std::mem::transmute_copy::<*const c_void, F>(&raw))
+    }
+
+    /// Invoke an exported C function taking up to 8 integer/pointer arguments and returning `u64`.
+    ///
+    /// # Safety
+    /// Caller must ensure `symbol` has a compatible C ABI (up to 8 integer/pointer args).
+    pub unsafe fn call_c8(&self, symbol: &str, args: [u64; 8]) -> Result<u64, NativeModuleError> {
+        let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+            self.symbol(symbol)?;
+        Ok(f(
+            args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unaligned-safe guest memory marshaling helpers
+// ---------------------------------------------------------------------------
+
+/// Read a `T` from an arbitrary (possibly misaligned) guest address.
+///
+/// Mirrors `x86_runtime::exe::rd` using unaligned memory reads so x86-64 guest
+/// pointers at odd or 4-byte offsets never fault or trigger UB on ARM64.
+///
+/// # Safety
+/// `addr` must point to at least `size_of::<T>()` readable bytes.
+#[inline]
+pub unsafe fn guest_rd<T: Copy>(addr: usize) -> T {
+    crate::strings::rd(addr as *const T)
+}
+
+/// Write a `T` to an arbitrary (possibly misaligned) guest address.
+///
+/// Mirrors `x86_runtime::exe::wr` using unaligned memory writes.
+///
+/// # Safety
+/// `addr` must point to at least `size_of::<T>()` writable bytes.
+#[inline]
+pub unsafe fn guest_wr<T: Copy>(addr: usize, val: T) {
+    crate::strings::wr(addr as *mut T, val);
+}
+
+/// Copy an input struct from a possibly misaligned guest pointer into an aligned host
+/// stack temporary and pass `&T` to `f` (e.g., a native `.dylib` C call).
+///
+/// Returns `None` if `guest_ptr` is null.
+///
+/// # Safety
+/// When non-null, `guest_ptr` must point to `size_of::<T>()` readable guest bytes.
+#[inline]
+pub unsafe fn with_guest_in<T: Copy, R>(
+    guest_ptr: *const T,
+    f: impl FnOnce(&T) -> R,
+) -> Option<R> {
+    if guest_ptr.is_null() {
+        return None;
+    }
+    let aligned = guest_rd::<T>(guest_ptr as usize);
+    Some(f(&aligned))
+}
+
+/// Provide a zeroed/default aligned host stack temporary `&mut T` to `f` and write the
+/// result back to a possibly misaligned guest output pointer.
+///
+/// Returns `None` if `guest_ptr` is null.
+///
+/// # Safety
+/// When non-null, `guest_ptr` must point to `size_of::<T>()` writable guest bytes.
+#[inline]
+pub unsafe fn with_guest_out<T: Copy + Default, R>(
+    guest_ptr: *mut T,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    if guest_ptr.is_null() {
+        return None;
+    }
+    let mut aligned = T::default();
+    let res = f(&mut aligned);
+    guest_wr(guest_ptr as usize, aligned);
+    Some(res)
+}
+
+/// Read an input/output struct from a possibly misaligned guest pointer into an aligned
+/// host temporary, pass `&mut T` to `f`, and write the modified struct back unaligned.
+///
+/// Returns `None` if `guest_ptr` is null.
+///
+/// # Safety
+/// When non-null, `guest_ptr` must point to `size_of::<T>()` readable and writable bytes.
+#[inline]
+pub unsafe fn with_guest_inout<T: Copy, R>(
+    guest_ptr: *mut T,
+    f: impl FnOnce(&mut T) -> R,
+) -> Option<R> {
+    if guest_ptr.is_null() {
+        return None;
+    }
+    let mut aligned = guest_rd::<T>(guest_ptr as usize);
+    let res = f(&mut aligned);
+    guest_wr(guest_ptr as usize, aligned);
+    Some(res)
+}
+
+// ---------------------------------------------------------------------------
+// W^X-safe Win64 <-> AAPCS64 forwarding thunk pool
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum ThunkSlot {
+    Free,
+    Bound {
+        /// Keeps the owning `NativeModule` alive while the export is registered.
+        _module: Arc<NativeModule>,
+        target: usize,
+    },
+    Failed {
+        err: NativeModuleError,
+    },
+}
+
+const THUNK_POOL_SIZE: usize = 64;
+
+fn thunk_slots() -> &'static RwLock<Vec<ThunkSlot>> {
+    static SLOTS: OnceLock<RwLock<Vec<ThunkSlot>>> = OnceLock::new();
+    SLOTS.get_or_init(|| RwLock::new(vec![ThunkSlot::Free; THUNK_POOL_SIZE]))
+}
+
+#[inline]
+unsafe fn dispatch_thunk_slot(
+    slot_idx: usize,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) -> u64 {
+    let slot = {
+        let g = thunk_slots().read().unwrap_or_else(|e| e.into_inner());
+        g.get(slot_idx).cloned().unwrap_or(ThunkSlot::Free)
+    };
+    match slot {
+        ThunkSlot::Bound { target, .. } => {
+            let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(target);
+            f(a0, a1, a2, a3, a4, a5, a6, a7)
+        }
+        ThunkSlot::Failed { err } => {
+            report_failure("native_module::thunk_call", &err);
+            0
+        }
+        ThunkSlot::Free => {
+            let e = NativeModuleError::SymbolMissing {
+                module: "<unbound>".to_string(),
+                symbol: format!("slot_{slot_idx}"),
+                detail: "forwarding thunk slot is not bound".to_string(),
+            };
+            report_failure("native_module::thunk_call", &e);
+            0
+        }
+    }
+}
+
+macro_rules! define_thunk_pool {
+    ($($idx:literal => $fn_name:ident),* $(,)?) => {
+        $(
+            pub unsafe extern "win64" fn $fn_name(
+                a0: u64,
+                a1: u64,
+                a2: u64,
+                a3: u64,
+                a4: u64,
+                a5: u64,
+                a6: u64,
+                a7: u64,
+            ) -> u64 {
+                dispatch_thunk_slot($idx, a0, a1, a2, a3, a4, a5, a6, a7)
+            }
+        )*
+
+        const THUNK_FNS: [*const (); THUNK_POOL_SIZE] = [
+            $($fn_name as *const (),)*
+        ];
+    };
+}
+
+define_thunk_pool!(
+    0 => native_thunk_00,   1 => native_thunk_01,   2 => native_thunk_02,   3 => native_thunk_03,
+    4 => native_thunk_04,   5 => native_thunk_05,   6 => native_thunk_06,   7 => native_thunk_07,
+    8 => native_thunk_08,   9 => native_thunk_09,  10 => native_thunk_10,  11 => native_thunk_11,
+   12 => native_thunk_12,  13 => native_thunk_13,  14 => native_thunk_14,  15 => native_thunk_15,
+   16 => native_thunk_16,  17 => native_thunk_17,  18 => native_thunk_18,  19 => native_thunk_19,
+   20 => native_thunk_20,  21 => native_thunk_21,  22 => native_thunk_22,  23 => native_thunk_23,
+   24 => native_thunk_24,  25 => native_thunk_25,  26 => native_thunk_26,  27 => native_thunk_27,
+   28 => native_thunk_28,  29 => native_thunk_29,  30 => native_thunk_30,  31 => native_thunk_31,
+   32 => native_thunk_32,  33 => native_thunk_33,  34 => native_thunk_34,  35 => native_thunk_35,
+   36 => native_thunk_36,  37 => native_thunk_37,  38 => native_thunk_38,  39 => native_thunk_39,
+   40 => native_thunk_40,  41 => native_thunk_41,  42 => native_thunk_42,  43 => native_thunk_43,
+   44 => native_thunk_44,  45 => native_thunk_45,  46 => native_thunk_46,  47 => native_thunk_47,
+   48 => native_thunk_48,  49 => native_thunk_49,  50 => native_thunk_50,  51 => native_thunk_51,
+   52 => native_thunk_52,  53 => native_thunk_53,  54 => native_thunk_54,  55 => native_thunk_55,
+   56 => native_thunk_56,  57 => native_thunk_57,  58 => native_thunk_58,  59 => native_thunk_59,
+   60 => native_thunk_60,  61 => native_thunk_61,  62 => native_thunk_62,  63 => native_thunk_63,
+);
+
+fn alloc_thunk_slot(
+    module_name: &str,
+    symbol: &str,
+    state: ThunkSlot,
+) -> Result<(usize, *const ()), NativeModuleError> {
+    let mut slots = thunk_slots().write().unwrap_or_else(|e| e.into_inner());
+    let Some(idx) = slots.iter().position(|s| matches!(s, ThunkSlot::Free)) else {
+        let e = NativeModuleError::ThunkPoolExhausted {
+            module: module_name.to_string(),
+            symbol: symbol.to_string(),
+        };
+        report_failure("native_module::alloc_thunk_slot", &e);
+        return Err(e);
+    };
+    slots[idx] = state;
+    let ptr = THUNK_FNS[idx];
+    crate::register_native_va(ptr as usize as u64, ptr as usize);
+    Ok((idx, ptr))
+}
+
+fn free_thunk_slots(indices: &[usize]) {
+    let mut slots = thunk_slots().write().unwrap_or_else(|e| e.into_inner());
+    for &idx in indices {
+        if let Some(slot) = slots.get_mut(idx) {
+            *slot = ThunkSlot::Free;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Manifest-driven binding & DllRegistry integration
+// ---------------------------------------------------------------------------
+
+/// Status of one guest export bound to a native host `.dylib`.
+#[derive(Debug, Clone)]
+pub struct ExportBindingStatus {
+    pub guest_export: String,
+    pub host_symbol: String,
+    pub thunk_ptr: Option<*const ()>,
+    pub error: Option<NativeModuleError>,
+}
+
+// SAFETY: `thunk_ptr` points to immutable compiled code in `THUNK_FNS`.
+unsafe impl Send for ExportBindingStatus {}
+unsafe impl Sync for ExportBindingStatus {}
+
+/// Runtime record for a guest DLL bound to a user-supplied native host `.dylib`.
+#[derive(Debug)]
+pub struct NativeModuleBinding {
+    pub guest_dll: String,
+    pub resolved_path: PathBuf,
+    pub module: Result<Arc<NativeModule>, NativeModuleError>,
+    pub exports: Vec<ExportBindingStatus>,
+    slot_indices: Vec<usize>,
+}
+
+impl NativeModuleBinding {
+    /// Returns the loaded [`NativeModule`] handle when `dlopen` succeeded.
+    pub fn loaded_module(&self) -> Option<&Arc<NativeModule>> {
+        self.module.as_ref().ok()
+    }
+
+    /// Returns the load error if `dlopen` failed.
+    pub fn load_error(&self) -> Option<&NativeModuleError> {
+        self.module.as_ref().err()
+    }
+}
+
+static REGISTERED_BINDINGS: OnceLock<RwLock<BTreeMap<String, Arc<NativeModuleBinding>>>> =
+    OnceLock::new();
+
+fn bindings_table() -> &'static RwLock<BTreeMap<String, Arc<NativeModuleBinding>>> {
+    REGISTERED_BINDINGS.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+/// Resolve a configured native-module path (relative paths resolve against `base_dir`).
+pub fn resolve_module_path(raw_path: &str, base_dir: &Path) -> PathBuf {
+    let trimmed = raw_path.trim();
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        base_dir.join(p)
+    }
+}
+
+/// Bind one guest DLL to a user-supplied native `.dylib`, allocate Win64 <-> AAPCS64
+/// forwarding thunks for each declared export, and register them in [`crate::DllRegistry`].
+///
+/// Missing modules, wrong-architecture binaries, and missing symbols never fabricate
+/// success: every declared export receives an honest failing thunk that logs the real
+/// [`NativeModuleError`] and sets the documented Win32 last-error code when invoked.
+pub fn register_native_module(
+    guest_dll: &str,
+    resolved_path: PathBuf,
+    exports: &BTreeMap<String, String>,
+) -> Arc<NativeModuleBinding> {
+    let norm_dll = pe_image::normalize_dll_name(guest_dll);
+    let open_res = NativeModule::open(&resolved_path).map(Arc::new);
+
+    let mut statuses = Vec::with_capacity(exports.len());
+    let mut builtin_exports: Vec<crate::Export> = Vec::with_capacity(exports.len());
+    let mut slot_indices = Vec::with_capacity(exports.len());
+
+    for (guest_name, host_sym) in exports {
+        let (slot_state, sym_err) = match &open_res {
+            Ok(m) => match m.symbol_raw(host_sym) {
+                Ok(ptr) => (
+                    ThunkSlot::Bound {
+                        _module: Arc::clone(m),
+                        target: ptr as usize,
+                    },
+                    None,
+                ),
+                Err(e) => (ThunkSlot::Failed { err: e.clone() }, Some(e)),
+            },
+            Err(load_err) => (
+                ThunkSlot::Failed {
+                    err: load_err.clone(),
+                },
+                Some(load_err.clone()),
+            ),
+        };
+
+        match alloc_thunk_slot(&norm_dll, host_sym, slot_state) {
+            Ok((idx, thunk_ptr)) => {
+                slot_indices.push(idx);
+                let leaked_export_name: &'static str =
+                    Box::leak(guest_name.clone().into_boxed_str());
+                builtin_exports.push(crate::Export {
+                    name: leaked_export_name,
+                    ptr: crate::Ptr(thunk_ptr),
+                });
+                crate::DllRegistry::register_export_override(&norm_dll, guest_name.clone(), thunk_ptr);
+                statuses.push(ExportBindingStatus {
+                    guest_export: guest_name.clone(),
+                    host_symbol: host_sym.clone(),
+                    thunk_ptr: Some(thunk_ptr),
+                    error: sym_err,
+                });
+            }
+            Err(pool_err) => {
+                statuses.push(ExportBindingStatus {
+                    guest_export: guest_name.clone(),
+                    host_symbol: host_sym.clone(),
+                    thunk_ptr: None,
+                    error: Some(pool_err),
+                });
+            }
+        }
+    }
+
+    // Register the guest DLL itself in DllRegistry so `find_builtin` and PE loader
+    // synthesis recognize it even if it is not one of the compiled-in Win32 DLLs.
+    let leaked_dll_name: &'static str = Box::leak(norm_dll.clone().into_boxed_str());
+    let leaked_exports: &'static [crate::Export] = Box::leak(builtin_exports.into_boxed_slice());
+    crate::DllRegistry::register_builtin(crate::BuiltinDll {
+        name: leaked_dll_name,
+        exports: leaked_exports,
+        ordinals: &[],
+    });
+
+    let binding = Arc::new(NativeModuleBinding {
+        guest_dll: norm_dll.clone(),
+        resolved_path,
+        module: open_res,
+        exports: statuses,
+        slot_indices,
+    });
+
+    let prev = bindings_table()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(norm_dll, Arc::clone(&binding));
+    if let Some(old) = prev {
+        free_thunk_slots(&old.slot_indices);
+    }
+
+    binding
+}
+
+/// Configure and register all `[native_modules."<dll>"]` entries from a `GameManifest`.
+pub fn configure_from_manifest(
+    manifest: &port_manifest::GameManifest,
+    base_dir: &Path,
+) -> Vec<Arc<NativeModuleBinding>> {
+    let mut out = Vec::with_capacity(manifest.native_modules.len());
+    for (dll, spec) in &manifest.native_modules {
+        let resolved = resolve_module_path(&spec.path, base_dir);
+        let binding = register_native_module(dll, resolved, &spec.exports);
+        out.push(binding);
+    }
+    out
+}
+
+/// Query a previously registered native module binding by guest DLL name.
+pub fn get_binding(guest_dll: &str) -> Option<Arc<NativeModuleBinding>> {
+    let norm = pe_image::normalize_dll_name(guest_dll);
+    bindings_table()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&norm)
+        .cloned()
+}
+
+/// Unregister a native module binding and release its forwarding thunk slots (for tests).
+#[cfg(test)]
+pub(crate) fn unregister_for_test(guest_dll: &str) {
+    let norm = pe_image::normalize_dll_name(guest_dll);
+    let removed = bindings_table()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&norm);
+    if let Some(b) = removed {
+        free_thunk_slots(&b.slot_indices);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let n = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "port-factory-native-mod-{prefix}-{}-{n}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Plain C test-double fixture for verifying dlopen/dlsym, Win64<->AAPCS64 forwarding,
+    /// pointer/struct marshaling, and error paths. Never presented as anti-cheat.
+    const FIXTURE_C_SRC: &str = r#"
+#include <stdint.h>
+#include <stddef.h>
+
+typedef struct {
+    uint32_t tag;
+    uint64_t payload;
+    int32_t  delta;
+    uint8_t  flags;
+    uint8_t  _pad[3];
+} FixtureRecord;
+
+int64_t fixture_add(int64_t a, int64_t b) {
+    return a + b;
+}
+
+uint64_t fixture_sum8(
+    uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3,
+    uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7
+) {
+    return a0 * 1 + a1 * 2 + a2 * 3 + a3 * 4 + a4 * 5 + a5 * 6 + a6 * 7 + a7 * 8;
+}
+
+int32_t fixture_transform_record(const FixtureRecord *in_rec, FixtureRecord *out_rec) {
+    if (!in_rec || !out_rec) {
+        return -1;
+    }
+    out_rec->tag = in_rec->tag ^ 0xA5A50001u;
+    out_rec->payload = in_rec->payload + (uint64_t)(int64_t)in_rec->delta;
+    out_rec->delta = in_rec->delta * 2;
+    out_rec->flags = (uint8_t)(in_rec->flags | 0x80u);
+    out_rec->_pad[0] = 0;
+    out_rec->_pad[1] = 0;
+    out_rec->_pad[2] = 0;
+    return 0;
+}
+
+double fixture_scale_f32(uint32_t id, float factor, double bias) {
+    return ((double)id) * ((double)factor) + bias;
+}
+"#;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+    struct FixtureRecord {
+        tag: u32,
+        payload: u64,
+        delta: i32,
+        flags: u8,
+        _pad: [u8; 3],
+    }
+
+    fn compile_fixture_dylib(dir: &Path, name: &str, arch_flag: Option<&str>) -> PathBuf {
+        let src = dir.join(format!("{name}.c"));
+        let out = dir.join(format!("lib{name}.dylib"));
+        std::fs::write(&src, FIXTURE_C_SRC).expect("write fixture C source");
+
+        let mut cmd = Command::new("cc");
+        cmd.arg("-dynamiclib").arg("-O2");
+        if let Some(arch) = arch_flag {
+            cmd.arg("-arch").arg(arch);
+        }
+        cmd.arg(&src).arg("-o").arg(&out);
+        let output = cmd.output().expect("invoke cc to build fixture dylib");
+        assert!(
+            output.status.success(),
+            "cc failed building fixture dylib ({arch_flag:?}): {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        out
+    }
+
+    #[test]
+    fn host_identity_reports_real_host_never_wine_or_linux() {
+        let id = HostIdentity::current();
+        assert!(id.translator, "translator must be true");
+        assert!(!id.runtime_version.is_empty());
+        #[cfg(target_os = "macos")]
+        assert_eq!(id.os, "macos");
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(id.arch, "aarch64");
+
+        let os_lower = id.os.to_ascii_lowercase();
+        assert_ne!(os_lower, "linux");
+        assert_ne!(os_lower, "windows");
+        assert!(!os_lower.contains("wine"));
+
+        let c_id = id.as_c();
+        assert_eq!(c_id.struct_size as usize, std::mem::size_of::<HostIdentityC>());
+        assert_eq!(c_id.translator, 1);
+        unsafe {
+            assert_eq!(CStr::from_ptr(c_id.os).to_str().unwrap(), id.os);
+            assert_eq!(CStr::from_ptr(c_id.arch).to_str().unwrap(), id.arch);
+            assert_eq!(
+                CStr::from_ptr(c_id.runtime_version).to_str().unwrap(),
+                id.runtime_version
+            );
+        }
+    }
+
+    #[test]
+    fn dlopen_call_forwarding_unaligned_struct_marshaling_and_win64_bridge() {
+        let tmp = TempDir::new("ok");
+        let dylib_path = compile_fixture_dylib(&tmp.0, "fixture_ok", None);
+
+        // 1. Direct NativeModule::open + call_c8
+        let module = NativeModule::open(&dylib_path).expect("open host fixture dylib");
+        unsafe {
+            let sum = module
+                .call_c8("fixture_add", [40, 2, 0, 0, 0, 0, 0, 0])
+                .expect("call fixture_add");
+            assert_eq!(sum as i64, 42);
+
+            let weighted = module
+                .call_c8("fixture_sum8", [1, 2, 3, 4, 5, 6, 7, 8])
+                .expect("call fixture_sum8");
+            // 1*1 + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 + 7*7 + 8*8 = 204
+            assert_eq!(weighted, 204);
+        }
+
+        // 2. Unaligned guest pointer & struct marshaling through with_guest_in / with_guest_out
+        type TransformFn =
+            unsafe extern "C" fn(*const FixtureRecord, *mut FixtureRecord) -> i32;
+        let transform: TransformFn =
+            unsafe { module.symbol("fixture_transform_record").expect("resolve transform") };
+
+        // Deliberately place both input and output structs at odd, misaligned offsets (+1 and +3).
+        let mut raw_in = [0u8; std::mem::size_of::<FixtureRecord>() + 8];
+        let mut raw_out = [0xCCu8; std::mem::size_of::<FixtureRecord>() + 8];
+        let unaligned_in = unsafe { raw_in.as_mut_ptr().add(1) as *mut FixtureRecord };
+        let unaligned_out = unsafe { raw_out.as_mut_ptr().add(3) as *mut FixtureRecord };
+        assert_ne!((unaligned_in as usize) % std::mem::align_of::<FixtureRecord>(), 0);
+        assert_ne!((unaligned_out as usize) % std::mem::align_of::<FixtureRecord>(), 0);
+
+        let input = FixtureRecord {
+            tag: 0x1234_5678,
+            payload: 1000,
+            delta: -25,
+            flags: 0x05,
+            _pad: [0; 3],
+        };
+        unsafe {
+            guest_wr(unaligned_in as usize, input);
+            let rc = with_guest_in(unaligned_in, |in_aligned| {
+                with_guest_out(unaligned_out, |out_aligned| {
+                    transform(in_aligned as *const _, out_aligned as *mut _)
+                })
+                .unwrap()
+            })
+            .unwrap();
+            assert_eq!(rc, 0);
+            let got: FixtureRecord = guest_rd(unaligned_out as usize);
+            assert_eq!(got.tag, 0x1234_5678 ^ 0xA5A5_0001);
+            assert_eq!(got.payload, 975);
+            assert_eq!(got.delta, -50);
+            assert_eq!(got.flags, 0x85);
+            // Null pointer check returns None cleanly.
+            assert!(with_guest_in::<FixtureRecord, i32>(std::ptr::null(), |_| 1).is_none());
+            assert!(with_guest_out::<FixtureRecord, i32>(std::ptr::null_mut(), |_| 1).is_none());
+        }
+
+        // 3. Mixed int + float Win64 <-> AAPCS64 bridge via Slots
+        type ScaleFn = unsafe extern "C" fn(u32, f32, f64) -> f64;
+        let scale: ScaleFn =
+            unsafe { module.symbol("fixture_scale_f32").expect("resolve scale_f32") };
+        let mut int_slots = [0u64; 16];
+        int_slots[0] = 10; // slot 1: id = 10
+        let xmm_slots = [0u64, 2.5f32.to_bits() as u64, 1.25f64.to_bits(), 0];
+        let mut s = crate::bridge::Slots::new(int_slots, xmm_slots);
+        let scaled = unsafe { scale(s.next::<u32>(), s.next::<f32>(), s.next::<f64>()) };
+        assert!((scaled - 26.25).abs() < 1e-9, "expected 26.25, got {scaled}");
+
+        // 4. Manifest -> DllRegistry -> Win64 forwarding thunk call
+        let manifest_src = format!(
+            r#"
+[app]
+id = "fixture-test"
+
+[native_modules."test_fixture_mod.dll"]
+path = "{}"
+exports = [
+    "FixtureAdd -> fixture_add",
+    "FixtureSum8 -> fixture_sum8",
+    "MissingExport -> does_not_exist_sym",
+]
+"#,
+            dylib_path.file_name().unwrap().to_string_lossy()
+        );
+        let manifest = port_manifest::GameManifest::parse(&manifest_src);
+        let bindings = crate::DllRegistry::register_native_modules_from_manifest(&manifest, &tmp.0);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].loaded_module().is_some());
+        assert!(crate::DllRegistry::find_builtin("test_fixture_mod.dll").is_some());
+
+        let add_ptr = crate::DllRegistry::lookup("test_fixture_mod.dll", "FixtureAdd")
+            .expect("FixtureAdd registered in DllRegistry");
+        let sum8_ptr = crate::DllRegistry::lookup("test_fixture_mod.dll", "FixtureSum8")
+            .expect("FixtureSum8 registered in DllRegistry");
+        let missing_ptr = crate::DllRegistry::lookup("test_fixture_mod.dll", "MissingExport")
+            .expect("MissingExport registered as honest failing thunk");
+
+        unsafe {
+            let add_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(add_ptr);
+            assert_eq!(add_fn(100, 23, 0, 0, 0, 0, 0, 0) as i64, 123);
+
+            let sum8_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(sum8_ptr);
+            assert_eq!(sum8_fn(10, 20, 30, 40, 50, 60, 70, 80), 2040);
+
+            // Missing symbol thunk fails honestly: returns 0 and sets ERROR_PROC_NOT_FOUND.
+            crate::teb::set_last_error(0);
+            let missing_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(missing_ptr);
+            assert_eq!(missing_fn(1, 2, 3, 4, 5, 6, 7, 8), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_PROC_NOT_FOUND);
+        }
+
+        unregister_for_test("test_fixture_mod.dll");
+    }
+
+    #[test]
+    fn missing_module_foreign_arch_and_missing_symbol_fail_honestly() {
+        let tmp = TempDir::new("errs");
+
+        // 1. Missing module path -> MissingModule + ERROR_MOD_NOT_FOUND
+        crate::teb::set_last_error(0);
+        let missing_path = tmp.0.join("does_not_exist.dylib");
+        let err_missing = NativeModule::open(&missing_path).unwrap_err();
+        assert!(
+            matches!(err_missing, NativeModuleError::MissingModule { .. }),
+            "expected MissingModule, got {err_missing:?}"
+        );
+        assert_eq!(err_missing.win32_error(), err::ERROR_MOD_NOT_FOUND);
+        assert_eq!(crate::teb::last_error(), err::ERROR_MOD_NOT_FOUND);
+
+        // 2. Foreign-architecture Mach-O dylib -> WrongArchitecture + ERROR_BAD_EXE_FORMAT
+        #[cfg(target_os = "macos")]
+        {
+            let foreign_arch = if cfg!(target_arch = "aarch64") {
+                "x86_64"
+            } else {
+                "arm64"
+            };
+            let foreign_dylib = compile_fixture_dylib(&tmp.0, "fixture_foreign", Some(foreign_arch));
+            crate::teb::set_last_error(0);
+            let err_arch = NativeModule::open(&foreign_dylib).unwrap_err();
+            assert!(
+                matches!(err_arch, NativeModuleError::WrongArchitecture { .. }),
+                "expected WrongArchitecture for {foreign_arch} dylib, got {err_arch:?}"
+            );
+            assert_eq!(err_arch.win32_error(), err::ERROR_BAD_EXE_FORMAT);
+            assert_eq!(crate::teb::last_error(), err::ERROR_BAD_EXE_FORMAT);
+
+            // Wiring a foreign-arch module via manifest/DllRegistry keeps honest failure.
+            let mut exps = BTreeMap::new();
+            exps.insert("ForeignCall".to_string(), "fixture_add".to_string());
+            let binding = register_native_module("test_foreign_mod.dll", foreign_dylib, &exps);
+            assert!(matches!(
+                binding.load_error(),
+                Some(NativeModuleError::WrongArchitecture { .. })
+            ));
+            let ptr = crate::DllRegistry::lookup("test_foreign_mod.dll", "ForeignCall")
+                .expect("honest failing thunk must be registered");
+            unsafe {
+                crate::teb::set_last_error(0);
+                let f: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                    std::mem::transmute(ptr);
+                assert_eq!(f(1, 2, 0, 0, 0, 0, 0, 0), 0);
+                assert_eq!(crate::teb::last_error(), err::ERROR_BAD_EXE_FORMAT);
+            }
+            unregister_for_test("test_foreign_mod.dll");
+        }
+
+        // 3. Windows PE file pointed to as a native host dylib -> WrongArchitecture
+        let fake_pe = tmp.0.join("fake_win.dll");
+        std::fs::write(&fake_pe, b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00").unwrap();
+        let err_pe = NativeModule::open(&fake_pe).unwrap_err();
+        assert!(
+            matches!(err_pe, NativeModuleError::WrongArchitecture { .. }),
+            "expected WrongArchitecture for PE file, got {err_pe:?}"
+        );
+        assert_eq!(err_pe.win32_error(), err::ERROR_BAD_EXE_FORMAT);
+
+        // 4. Empty path -> InvalidPath + ERROR_INVALID_PARAMETER
+        let err_empty = NativeModule::open("").unwrap_err();
+        assert!(matches!(err_empty, NativeModuleError::InvalidPath { .. }));
+        assert_eq!(err_empty.win32_error(), err::ERROR_INVALID_PARAMETER);
+
+        // 5. Missing symbol in valid native dylib -> SymbolMissing + ERROR_PROC_NOT_FOUND
+        let valid_dylib = compile_fixture_dylib(&tmp.0, "fixture_sym_err", None);
+        let loaded = NativeModule::open(&valid_dylib).expect("open valid fixture");
+        crate::teb::set_last_error(0);
+        let err_sym = loaded.symbol_raw("definitely_missing_symbol_xyz").unwrap_err();
+        assert!(
+            matches!(err_sym, NativeModuleError::SymbolMissing { .. }),
+            "expected SymbolMissing, got {err_sym:?}"
+        );
+        assert_eq!(err_sym.win32_error(), err::ERROR_PROC_NOT_FOUND);
+        assert_eq!(crate::teb::last_error(), err::ERROR_PROC_NOT_FOUND);
+    }
+}

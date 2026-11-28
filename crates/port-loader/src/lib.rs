@@ -1586,6 +1586,8 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     });
     if let Some(m) = &manifest {
         w::middleware::configure_from_manifest(m);
+        let base_dir = manifest_dir.as_deref().unwrap_or(&game_dir);
+        w::DllRegistry::register_native_modules_from_manifest(m, base_dir);
     }
     let env_override: Option<String> = if args.no_builtin_overrides {
         Some("0".to_string())
@@ -2450,5 +2452,101 @@ mod tests {
         assert_eq!(std::env::var("AW2_HEADLESS").as_deref(), Ok("1"));
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn target_manifest_native_module_forwards_with_exe_rd_wr_unaligned_struct() {
+        let dir = std::env::temp_dir().join(format!(
+            "port-loader-native-mod-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let c_src = r#"
+#include <stdint.h>
+typedef struct {
+    uint32_t a;
+    uint64_t b;
+} Pair;
+uint64_t pair_mix(const Pair *in_p, Pair *out_p) {
+    if (!in_p || !out_p) return 0;
+    out_p->a = in_p->a + 7;
+    out_p->b = in_p->b * 3;
+    return (uint64_t)out_p->a + out_p->b;
+}
+"#;
+        let src_path = dir.join("pair_mix.c");
+        let dylib_path = dir.join("libpair_mix.dylib");
+        std::fs::write(&src_path, c_src).expect("write fixture C source");
+        let status = std::process::Command::new("cc")
+            .args(["-dynamiclib", "-O2"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&dylib_path)
+            .status()
+            .expect("invoke cc");
+        assert!(status.success(), "cc failed compiling pair_mix fixture");
+
+        let toml = r#"
+[app]
+id = "loader-native-mod-test"
+
+[native_modules."loader_pair_fixture.dll"]
+path = "libpair_mix.dylib"
+exports = ["PairMix -> pair_mix"]
+"#;
+        let manifest = target::TargetManifest::parse(toml);
+        let routing = manifest.routing_table(&[], None);
+        assert!(routing.is_builtin_override("loader_pair_fixture.dll"));
+
+        let bindings = win32_rt::DllRegistry::register_native_modules_from_manifest(&manifest, &dir);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].loaded_module().is_some());
+
+        let ptr = win32_rt::DllRegistry::lookup("loader_pair_fixture.dll", "PairMix")
+            .expect("PairMix exported via DllRegistry");
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Pair {
+            a: u32,
+            b: u64,
+        }
+
+        // Write input and read output at deliberately misaligned guest offsets via x86_runtime::exe::{rd, wr}.
+        let mut raw_in = [0u8; std::mem::size_of::<Pair>() + 8];
+        let mut raw_out = [0u8; std::mem::size_of::<Pair>() + 8];
+        let guest_in_addr = raw_in.as_mut_ptr() as usize + 1;
+        let guest_out_addr = raw_out.as_mut_ptr() as usize + 3;
+
+        unsafe {
+            x86_runtime::exe::wr(guest_in_addr, Pair { a: 5, b: 100 });
+            let in_aligned: Pair = x86_runtime::exe::rd(guest_in_addr);
+            let mut out_aligned = Pair::default();
+            #[cfg(target_arch = "x86_64")]
+            let f: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(ptr);
+            #[cfg(not(target_arch = "x86_64"))]
+            let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(ptr);
+            let ret = f(
+                &in_aligned as *const Pair as u64,
+                &mut out_aligned as *mut Pair as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            x86_runtime::exe::wr(guest_out_addr, out_aligned);
+            let final_out: Pair = x86_runtime::exe::rd(guest_out_addr);
+            assert_eq!(final_out.a, 12);
+            assert_eq!(final_out.b, 300);
+            assert_eq!(ret, 312);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
