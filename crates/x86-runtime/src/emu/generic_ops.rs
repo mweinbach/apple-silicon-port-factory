@@ -21,6 +21,12 @@ impl Cpu {
         let mn = ins.mnemonic();
         let cpu = self;
         if super::mmx::uses_mmx(&ins) { return super::mmx::execute(cpu, &ins); }
+        if (matches!(ins.encoding(), iced_x86::EncodingKind::EVEX | iced_x86::EncodingKind::XOP)
+            || mn == Mnemonic::Kmovw)
+            && super::avx512::exec_avx512_or_xop_generic(cpu, &ins)
+        {
+            return true;
+        }
         match mn {
             Mnemonic::Mfence | Mnemonic::Sfence | Mnemonic::Lfence => {
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);

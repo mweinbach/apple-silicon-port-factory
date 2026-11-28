@@ -64,7 +64,7 @@ legacy_remedy_migration = false
 | `--exe NAME` | Executable or DLL filename inside `--game-dir`. |
 | `--pe PATH` | Direct path to any Windows x86-64 `.exe` or `.dll` (implies its parent as game dir). |
 | `--prewarm-aot` | Headless offline `.aot` precompilation: maps the PE + non-builtin imports, translates `.pdata` + export + entry + static CFG closure to ARM64 blocks, writes `.aot` files, prints a summary, and exits `0` without running `DllMain` or `WinMain`. |
-| `--prewarm-shaders` | Precompiles recorded Tier-1 shaders (`.metallib`) and Tier-2 Metal 4 PSOs (`MTL4Archive`) in parallel for the current GPU + macOS build and exits `0`. |
+| `--prewarm-shaders` | Precompiles recorded Tier-1 shaders (`.metallib`) and Tier-2 Metal 4 PSOs (`MTL4Archive`) in parallel for the current GPU + macOS build and exits `0` on success (`1` on shader/PSO failures). |
 | `--aot-max-funcs N` | Optional per-module root cap for `--prewarm-aot` (`0` = all roots). |
 | `--aot-dir DIR` | Override `.aot` cache directory (default `PORT_AOT_DIR` or `~/Library/Caches/port-factory/aot`). |
 | `--drive-c DIR` | Override the virtual Windows `C:\` root (default `$TRANSLATOR_HOME` or `~/Translator`). |

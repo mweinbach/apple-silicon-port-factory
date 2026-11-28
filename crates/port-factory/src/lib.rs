@@ -24,6 +24,7 @@
 
 pub mod anticheat;
 pub mod aot;
+pub mod aot_coverage;
 pub mod audit_game;
 pub mod bench;
 pub mod boot_triage;
@@ -40,6 +41,7 @@ pub mod isa_coverage;
 pub mod json_output;
 pub mod launcher;
 pub mod ops_db;
+pub mod pso_prewarm;
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 pub mod readiness;
 pub mod report_diff;

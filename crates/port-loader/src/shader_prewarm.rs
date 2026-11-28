@@ -10,10 +10,12 @@ pub(crate) fn run_cold_device_prewarm() {
     let mode = std::env::var("PORT_PREWARM_SHADERS").unwrap_or_default();
     let lower = mode.trim().to_ascii_lowercase();
     if lower == "0" || lower == "off" {
+        d3d12_metal::metal::pso_manifest::hydrate_warm_cache_background();
         return;
     }
     let only_if_cold = !(lower == "1" || lower == "force");
     let Some(device_id) = d3d12_metal::metal::pso_manifest::prewarm_needed(only_if_cold) else {
+        d3d12_metal::metal::pso_manifest::hydrate_warm_cache_background();
         return;
     };
     w::hitch::heartbeat_stage(w::hitch::HeartbeatKind::LoaderMap, "shader_prewarm");

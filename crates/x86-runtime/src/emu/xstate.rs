@@ -273,7 +273,7 @@ impl Cpu {
         }
         if mask & YMM != 0 {
             for (i, v) in ymm.into_iter().enumerate() {
-                self.set_ymm_hi(i, v);
+                self.set_ymm_hi_only(i, v);
             }
         }
         if let Some(value) = mxcsr {

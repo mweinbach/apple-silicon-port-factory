@@ -198,6 +198,9 @@ struct Args {
     call_export: Option<String>,
     prewarm_aot: bool,
     prewarm_shaders: bool,
+    pso_manifest_dirs: Vec<std::path::PathBuf>,
+    verify_pso_cache: bool,
+    prewarm_jobs: Option<usize>,
     emit_static_o: Option<std::path::PathBuf>,
     aot_to_o: Option<std::path::PathBuf>,
     out_path: Option<std::path::PathBuf>,
@@ -229,6 +232,9 @@ fn usage() -> ! {
            --knobs                 list all registered runtime knobs with effective values and provenance, then exit\n\
            --prewarm-aot           offline-precompile relocatable ARM64 .aot block caches for all mapped PEs and exit\n\
            --prewarm-shaders       precompile recorded Tier-1 shaders & Metal 4 PSOs for this GPU/OS build and exit\n\
+           --pso-manifest DIR      explicit portable PSO manifest directory (records.p2m + blobs/) for prewarm/verify\n\
+           --verify-pso-cache      validate 100% archive-only cache hits on a fresh PipelineCache (exit 4 on miss)\n\
+           --prewarm-jobs N        worker thread count for --prewarm-shaders / --verify-pso-cache\n\
            --emit-static-o DIR     offline-compile all mapped PEs into signed-ready ARM64 Mach-O .aot.o objects in DIR and exit\n\
            --aot-to-o FILE.aot     convert an existing v5 .aot cache file into an ARM64 Mach-O .o (use with --out FILE.o)\n\
            --out PATH              output path for --aot-to-o\n\
@@ -316,6 +322,9 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         call_export: None,
         prewarm_aot: false,
         prewarm_shaders: false,
+        pso_manifest_dirs: Vec::new(),
+        verify_pso_cache: false,
+        prewarm_jobs: None,
         emit_static_o: None,
         aot_to_o: None,
         out_path: None,
@@ -380,6 +389,21 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             }
             "--prewarm-aot" => a.prewarm_aot = true,
             "--prewarm-shaders" => a.prewarm_shaders = true,
+            "--pso-manifest" => {
+                a.pso_manifest_dirs
+                    .push(std::path::PathBuf::from(next_val(&mut it, "--pso-manifest")?));
+            }
+            "--verify-pso-cache" => a.verify_pso_cache = true,
+            "--prewarm-jobs" | "--jobs" => {
+                let raw = next_val(&mut it, "--prewarm-jobs")?;
+                let n: usize = raw
+                    .parse()
+                    .map_err(|_| usage_err(format!("invalid --prewarm-jobs value {raw:?}")))?;
+                if n == 0 {
+                    return Err(usage_err("--prewarm-jobs must be >= 1"));
+                }
+                a.prewarm_jobs = Some(n);
+            }
             "--emit-static-o" => {
                 a.emit_static_o = Some(std::path::PathBuf::from(next_val(&mut it, "--emit-static-o")?));
             }
@@ -1239,7 +1263,7 @@ fn apply_startup_manifest_knobs(
             }
         }
     }
-    if args.prewarm_aot || args.prewarm_shaders || args.emit_static_o.is_some() {
+    if args.prewarm_aot || args.prewarm_shaders || args.verify_pso_cache || args.emit_static_o.is_some() {
         std::env::set_var("PORT_HEADLESS", "1");
         std::env::set_var("AW2_HEADLESS", "1");
     } else if args.list_exports || args.call_export.is_some() || args.no_run {
@@ -1247,12 +1271,27 @@ fn apply_startup_manifest_knobs(
             std::env::set_var("PORT_HEADLESS", "1");
         }
     }
+    if let Some(first_pso_m) = args.pso_manifest_dirs.first() {
+        std::env::set_var("PORT_PSO_MANIFEST", first_pso_m);
+        std::env::set_var("AW2_PSO_MANIFEST", first_pso_m);
+    }
     if let Some(ref drive_c) = args.drive_c_dir {
         std::env::set_var("TRANSLATOR_HOME", drive_c);
         std::env::set_var("AW2_DRIVE_C", drive_c);
     }
     port_manifest::knobs::apply_manifest_and_aliases(manifest)
         .map_err(anyhow::Error::msg)?;
+
+    // Scope default writable shader & PSO manifests per game (`game.toml` `[app] id`) when the
+    // user did not override `PORT_PSO_MANIFEST` / `PORT_SHADER_MANIFEST`, preventing cross-game
+    // manifest pollution while keeping legacy shared defaults when no `game.toml` is active.
+    if let Some(app_id) = manifest
+        .and_then(|m| m.id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        d3d12_metal::metal::pso_manifest::scope_default_manifests_for_app_id(app_id);
+    }
 
     // Re-enforce mandatory process invariants so neither inherited env vars nor
     // `game.toml [knobs]` can disable child-process AOT isolation or static-PIC codegen.
@@ -1273,6 +1312,94 @@ fn apply_startup_manifest_knobs(
     }
 
     Ok(temp_static_aot_stage)
+}
+
+fn route_authorizes_native_module(
+    routing: &port_manifest::DllRoutingTable,
+    guest_dll: &str,
+) -> bool {
+    let norm = pe_image::normalize_dll_name(guest_dll);
+    let canon = win32_rt::canonical_dll(guest_dll);
+    let self_ok = match routing.route(&norm) {
+        port_manifest::DllRoute::Builtin { provider: None } => true,
+        port_manifest::DllRoute::Builtin { provider: Some(p) } => {
+            win32_rt::canonical_dll(&p) == canon
+        }
+        _ => false,
+    };
+    if !self_ok {
+        return false;
+    }
+    if canon != norm {
+        if let Some(canon_route) = routing.routes().get(&canon) {
+            match canon_route {
+                port_manifest::DllRoute::Builtin { provider: None } => {}
+                port_manifest::DllRoute::Builtin { provider: Some(p) }
+                    if win32_rt::canonical_dll(p) == canon => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+fn is_live_run(args: &Args) -> bool {
+    !args.no_run
+        && !args.prewarm_aot
+        && !args.prewarm_shaders
+        && args.emit_static_o.is_none()
+        && !args.list_exports
+        && !args.diff_test
+        && !args.audio_harness
+}
+
+fn configure_manifest_native_modules(
+    manifest: &port_manifest::GameManifest,
+    base_dir: &std::path::Path,
+    routing: &port_manifest::DllRoutingTable,
+    child_process_mode: bool,
+    live_run: bool,
+) -> Vec<std::sync::Arc<win32_rt::native_module::NativeModuleBinding>> {
+    if !live_run {
+        if !manifest.native_modules.is_empty() {
+            log::info!(
+                "port-runner: offline/non-live mode — skipping {} manifest native module(s) without calling dlopen",
+                manifest.native_modules.len()
+            );
+        }
+        return Vec::new();
+    }
+    if child_process_mode {
+        if !manifest.native_modules.is_empty() {
+            log::warn!(
+                "port-runner: child-process mode — disabling {} manifest native module(s) (fail-closed)",
+                manifest.native_modules.len()
+            );
+        }
+        return win32_rt::DllRegistry::disable_native_modules_for_child_process(manifest, base_dir);
+    }
+
+    let mut out = Vec::new();
+    for (dll, spec) in &manifest.native_modules {
+        let resolved = win32_rt::native_module::resolve_module_path(&spec.path, base_dir);
+        // Protect every declared path and its transitive Mach-O dependencies before guest
+        // execution even when skipped by routing.
+        let _ = win32_rt::native_module::protect_native_module_tree(&resolved);
+        if !route_authorizes_native_module(routing, dll) {
+            log::info!(
+                "port-runner: skipping native module {} (effective route {:?} does not authorize native builtin)",
+                dll,
+                routing.route(dll)
+            );
+            continue;
+        }
+        out.push(win32_rt::DllRegistry::register_native_module(
+            dll,
+            resolved,
+            &spec.exports,
+        ));
+    }
+    out
 }
 
 fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
@@ -1310,10 +1437,25 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         }
     }
     let child_process_mode = std::env::var_os("PORT_CHILD_PROCESS").is_some_and(|v| v == "1");
-    let (manifest, manifest_dir) = match target::discover_with_path(args.manifest_path.as_deref()) {
-        Some((m, path)) => (Some(m), path.parent().map(|d| d.to_path_buf())),
-        None => (None, None),
-    };
+    if let Ok(encoded_protected) = std::env::var("PORT_CHILD_PROTECTED_NATIVE") {
+        std::env::remove_var("PORT_CHILD_PROTECTED_NATIVE");
+        let n = w::path::apply_encoded_protected_native(&encoded_protected);
+        if n > 0 {
+            log::info!(
+                "port-runner: inherited {n} protected native path(s) from parent process"
+            );
+        }
+    }
+    let (manifest, manifest_dir, manifest_path) =
+        match target::discover_with_path(args.manifest_path.as_deref()) {
+            Some((m, path)) => (Some(m), path.parent().map(|d| d.to_path_buf()), Some(path)),
+            None => (None, None, None),
+        };
+    if let Some(ref mp) = manifest_path {
+        // Protect explicit `--manifest` / `PORT_MANIFEST` files before guest execution so
+        // neither the parent guest nor any guest-spawned child can tamper with them.
+        w::path::protect_native_file(mp);
+    }
     let temp_static_aot_stage = apply_startup_manifest_knobs(
         &mut args,
         manifest.as_ref(),
@@ -1328,41 +1470,152 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
     );
     x86_runtime::emu::set_fail_on_unimpl_op(fail_on_unimpl);
 
-    if args.prewarm_shaders {
-        let rep = d3d12_metal::metal::pso_manifest::prewarm_for_current_device(None, false)
+    if args.prewarm_shaders || args.verify_pso_cache {
+        let explicit_dirs = (!args.pso_manifest_dirs.is_empty())
+            .then_some(args.pso_manifest_dirs.as_slice());
+        let mut rep = if args.prewarm_shaders {
+            d3d12_metal::metal::pso_manifest::prewarm_for_current_device_dirs(
+                explicit_dirs,
+                args.prewarm_jobs,
+                false,
+            )
+            .map_err(anyhow::Error::msg)?
+        } else {
+            d3d12_metal::metal::pso_manifest::PrewarmReport::default()
+        };
+        if args.verify_pso_cache {
+            let ver = d3d12_metal::metal::pso_manifest::verify_cache_hits_for_current_device(
+                explicit_dirs,
+                args.prewarm_jobs,
+            )
             .map_err(anyhow::Error::msg)?;
+            if rep.device_identity.is_empty() {
+                rep.device_identity = ver.device_identity.clone();
+            }
+            rep.verified = Some(ver);
+        }
+        let prewarm_failed = args.prewarm_shaders && (rep.tier1_failed > 0 || rep.pso_failed > 0);
+        let verify_ok = rep.verified.as_ref().is_none_or(|v| v.passed());
+        let exit_code = if !verify_ok {
+            run_limits::exit_codes::VERIFICATION_FAILED
+        } else if prewarm_failed {
+            run_limits::exit_codes::RUNTIME_ERROR
+        } else {
+            run_limits::exit_codes::OK
+        };
         if args.json {
             #[cfg(feature = "cli")]
             {
                 use port_factory::json_output::{JsonEnvelope, JsonObj};
-                let data = JsonObj::new()
+                let mut obj = JsonObj::new()
                     .str("device_identity", rep.device_identity.clone())
                     .bool("was_cold_device", rep.was_cold_device)
+                    .usize("manifests_processed", rep.manifests_processed)
                     .usize("tier1_compiled", rep.tier1_compiled)
                     .usize("tier1_total", rep.tier1_total)
                     .usize("tier1_failed", rep.tier1_failed)
+                    .usize("tier1_cache_hits", rep.tier1_cache_hits)
+                    .usize("tier1_new_compiles", rep.tier1_new_compiles)
                     .usize("pso_compiled", rep.pso_compiled)
                     .usize("pso_total", rep.pso_total)
                     .usize("pso_failed", rep.pso_failed)
+                    .usize("pso_archive_hits", rep.pso_archive_hits)
+                    .usize("pso_memory_hits", rep.pso_memory_hits)
+                    .usize("pso_new_compiles", rep.pso_new_compiles)
                     .opt_str(
                         "archive_written",
                         rep.archive_written.as_ref().map(|p| p.display().to_string()),
                     )
-                    .u64("elapsed_ms", rep.elapsed_ms)
-                    .build();
-                run_limits::write_json_stdout(&JsonEnvelope::ok("port-runner", data).to_json_pretty());
+                    .u64("elapsed_ms", rep.elapsed_ms);
+                if let Some(ref v) = rep.verified {
+                    obj = obj.val(
+                        "verify",
+                        JsonObj::new()
+                            .bool("passed", v.passed())
+                            .usize("archives_loaded", v.archives_loaded)
+                            .usize("indexed_keys", v.indexed_keys)
+                            .usize("pso_total", v.pso_total)
+                            .usize("pso_hits", v.pso_hits)
+                            .usize("pso_misses", v.pso_misses)
+                            .u64("archive_hits", v.archive_hits)
+                            .u64("memory_hits", v.memory_hits)
+                            .u64("compiles", v.compiles)
+                            .usize("tier1_total", v.tier1_total)
+                            .usize("tier1_hits", v.tier1_hits)
+                            .usize("tier1_misses", v.tier1_misses)
+                            .u64("tier1_compiles", v.tier1_compiles)
+                            .u64("elapsed_ms", v.elapsed_ms)
+                            .build(),
+                    );
+                }
+                let err_msg = if !verify_ok {
+                    Some("PSO archive cache verification reported misses or compiles".to_string())
+                } else if prewarm_failed {
+                    Some(format!(
+                        "shader/PSO prewarm reported {} Tier-1 and {} PSO failure(s)",
+                        rep.tier1_failed, rep.pso_failed
+                    ))
+                } else {
+                    None
+                };
+                run_limits::write_json_stdout(
+                    &JsonEnvelope::with_status("port-runner", exit_code, obj.build(), err_msg)
+                        .to_json_pretty(),
+                );
+            }
+            if exit_code != run_limits::exit_codes::OK {
+                std::process::exit(exit_code);
             }
             return Ok(());
         }
         println!("=== Metal 4 Shader & PSO Prewarm Summary ===");
         println!("  Device / OS      : {}", if rep.device_identity.is_empty() { "(no manifests found)" } else { &rep.device_identity });
-        println!("  Cold Device      : {}", rep.was_cold_device);
-        println!("  Tier-1 Shaders   : {}/{} ready ({} failed)", rep.tier1_compiled, rep.tier1_total, rep.tier1_failed);
-        println!("  Metal 4 PSOs     : {}/{} compiled ({} failed)", rep.pso_compiled, rep.pso_total, rep.pso_failed);
-        if let Some(p) = &rep.archive_written {
-            println!("  Archive Written  : {}", p.display());
+        if args.prewarm_shaders {
+            println!("  Cold Device      : {}", rep.was_cold_device);
+            println!(
+                "  Tier-1 Shaders   : {}/{} ready (cache_hits={}, new_compiles={}, failed={})",
+                rep.tier1_compiled,
+                rep.tier1_total,
+                rep.tier1_cache_hits,
+                rep.tier1_new_compiles,
+                rep.tier1_failed
+            );
+            println!(
+                "  Metal 4 PSOs     : {}/{} ready (archive_hits={}, memory_hits={}, new_compiles={}, failed={})",
+                rep.pso_compiled,
+                rep.pso_total,
+                rep.pso_archive_hits,
+                rep.pso_memory_hits,
+                rep.pso_new_compiles,
+                rep.pso_failed
+            );
+            if let Some(p) = &rep.archive_written {
+                println!("  Archive Written  : {}", p.display());
+            }
+            println!("  Elapsed          : {} ms", rep.elapsed_ms);
         }
-        println!("  Elapsed          : {} ms", rep.elapsed_ms);
+        if let Some(ref v) = rep.verified {
+            println!(
+                "  Archive Verify   : {} (pso {}/{} hit, {} miss; tier1 {}/{} hit, {} miss; archives={}, indexed_keys={}, archive_hits={}, memory_hits={}, compiles={}, tier1_compiles={}, {} ms)",
+                if v.passed() { "PASS" } else { "FAIL" },
+                v.pso_hits,
+                v.pso_total,
+                v.pso_misses,
+                v.tier1_hits,
+                v.tier1_total,
+                v.tier1_misses,
+                v.archives_loaded,
+                v.indexed_keys,
+                v.archive_hits,
+                v.memory_hits,
+                v.compiles,
+                v.tier1_compiles,
+                v.elapsed_ms
+            );
+        }
+        if exit_code != run_limits::exit_codes::OK {
+            std::process::exit(exit_code);
+        }
         return Ok(());
     }
 
@@ -1584,9 +1837,6 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         log_dir_name,
         legacy_remedy_migration,
     });
-    if let Some(m) = &manifest {
-        w::middleware::configure_from_manifest(m);
-    }
     let env_override: Option<String> = if args.no_builtin_overrides {
         Some("0".to_string())
     } else {
@@ -1601,6 +1851,12 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         None => port_manifest::GameManifest::default()
             .routing_table(plugin_dll_routes, env_override.as_deref()),
     };
+    let live_run = is_live_run(&args);
+    if let Some(m) = &manifest {
+        w::middleware::configure_from_manifest(m);
+        let base_dir = manifest_dir.as_deref().unwrap_or(&game_dir);
+        configure_manifest_native_modules(m, base_dir, &routing, child_process_mode, live_run);
+    }
     if let Some(p) = plugin {
         p.on_pre_load();
     }
@@ -1655,11 +1911,6 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         v8_jitless,
     );
     signals::install_handlers();
-    let live_run = !args.no_run
-        && !args.prewarm_aot
-        && args.emit_static_o.is_none()
-        && !args.list_exports
-        && !args.diff_test;
     if live_run {
         w::hitch::start_watchdog();
     }
@@ -2155,8 +2406,25 @@ mod tests {
 
     #[test]
     fn parse_prewarm_shaders_flag() {
-        let a = parse_args_from(["--prewarm-shaders"].into_iter().map(String::from));
+        let a = parse_args_from(
+            [
+                "--prewarm-shaders",
+                "--pso-manifest",
+                "/tmp/pso_manifest",
+                "--verify-pso-cache",
+                "--prewarm-jobs",
+                "6",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
         assert!(a.prewarm_shaders);
+        assert!(a.verify_pso_cache);
+        assert_eq!(
+            a.pso_manifest_dirs,
+            vec![std::path::PathBuf::from("/tmp/pso_manifest")]
+        );
+        assert_eq!(a.prewarm_jobs, Some(6));
         assert!(!a.prewarm_aot);
     }
 
@@ -2450,5 +2718,302 @@ mod tests {
         assert_eq!(std::env::var("AW2_HEADLESS").as_deref(), Ok("1"));
 
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn target_manifest_native_module_forwards_with_exe_rd_wr_unaligned_struct() {
+        let dir = std::env::temp_dir().join(format!(
+            "port-loader-native-mod-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let c_src = r#"
+#include <stdint.h>
+typedef struct {
+    uint32_t a;
+    uint64_t b;
+} Pair;
+uint64_t pair_mix(const Pair *in_p, Pair *out_p) {
+    if (!in_p || !out_p) return 0;
+    out_p->a = in_p->a + 7;
+    out_p->b = in_p->b * 3;
+    return (uint64_t)out_p->a + out_p->b;
+}
+double scale_f32(uint32_t id, float factor, double bias) {
+    return ((double)id) * ((double)factor) + bias;
+}
+"#;
+        let src_path = dir.join("pair_mix.c");
+        let dylib_path = dir.join("libpair_mix.dylib");
+        std::fs::write(&src_path, c_src).expect("write fixture C source");
+        let status = std::process::Command::new("cc")
+            .args(["-dynamiclib", "-O2"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&dylib_path)
+            .status()
+            .expect("invoke cc");
+        assert!(status.success(), "cc failed compiling pair_mix fixture");
+
+        let toml = r#"
+[app]
+id = "loader-native-mod-test"
+
+[native_modules."loader_pair_fixture.dll"]
+path = "libpair_mix.dylib"
+exports = ["PairMix -> pair_mix"]
+"#;
+        let manifest = target::TargetManifest::parse(toml);
+        let routing = manifest.routing_table(&[], None);
+        assert!(routing.is_builtin_override("loader_pair_fixture.dll"));
+
+        let bindings = win32_rt::DllRegistry::register_native_modules_from_manifest(&manifest, &dir);
+        assert_eq!(bindings.len(), 1);
+        assert!(bindings[0].loaded_module().is_some());
+
+        let ptr = win32_rt::DllRegistry::lookup("loader_pair_fixture.dll", "PairMix")
+            .expect("PairMix exported via DllRegistry");
+
+        #[repr(C)]
+        #[derive(Clone, Copy, Default)]
+        struct Pair {
+            a: u32,
+            b: u64,
+        }
+
+        // Write input and read output at deliberately misaligned guest offsets via x86_runtime::exe::{rd, wr}.
+        let mut raw_in = [0u8; std::mem::size_of::<Pair>() + 8];
+        let mut raw_out = [0u8; std::mem::size_of::<Pair>() + 8];
+        let guest_in_addr = raw_in.as_mut_ptr() as usize + 1;
+        let guest_out_addr = raw_out.as_mut_ptr() as usize + 3;
+
+        unsafe {
+            x86_runtime::exe::wr(guest_in_addr, Pair { a: 5, b: 100 });
+            let in_aligned: Pair = x86_runtime::exe::rd(guest_in_addr);
+            let mut out_aligned = Pair::default();
+            #[cfg(target_arch = "x86_64")]
+            let f: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(ptr);
+            #[cfg(not(target_arch = "x86_64"))]
+            let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(ptr);
+            let ret = f(
+                &in_aligned as *const Pair as u64,
+                &mut out_aligned as *mut Pair as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            );
+            x86_runtime::exe::wr(guest_out_addr, out_aligned);
+            let final_out: Pair = x86_runtime::exe::rd(guest_out_addr);
+            assert_eq!(final_out.a, 12);
+            assert_eq!(final_out.b, 300);
+            assert_eq!(ret, 312);
+        }
+
+        // End-to-end mixed int+float Win64 <-> AAPCS64 call through win64_bridge! +
+        // x86_runtime::emu::call_host_with_xmm (real guest-to-host XMM register path).
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::sync::atomic::Ordering;
+            let sym_ptr = bindings[0]
+                .loaded_module()
+                .unwrap()
+                .symbol_raw("scale_f32")
+                .expect("resolve scale_f32");
+            NATIVE_MOD_SCALE_PTR.store(sym_ptr as usize, Ordering::Release);
+
+            let entry = win32_rt::bridge_entry!(native_mod_scale_wrapper) as usize;
+            let mut gpr = [0u64; 8];
+            gpr[0] = 10; // slot 1 (RCX): id = 10
+            let xmm_in: [u128; 4] = [
+                0,
+                (2.5f32.to_bits() as u64) as u128, // slot 2 (XMM1): factor = 2.5f32
+                1.25f64.to_bits() as u128,         // slot 3 (XMM2): bias = 1.25f64
+                0,
+            ];
+            let (_x0, d0) = unsafe {
+                x86_runtime::emu::call_host_with_xmm(entry, gpr, xmm_in, [0; 8])
+            };
+            let got = f64::from_bits(d0 as u64);
+            assert!((got - 26.25).abs() < 1e-9, "expected 26.25, got {got}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    static NATIVE_MOD_SCALE_PTR: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe extern "C" fn native_mod_scale_wrapper(id: u32, factor: f32, bias: f64) -> f64 {
+        let f: unsafe extern "C" fn(u32, f32, f64) -> f64 =
+            std::mem::transmute(NATIVE_MOD_SCALE_PTR.load(std::sync::atomic::Ordering::Acquire));
+        f(id, factor, bias)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    win32_rt::win64_bridge!(fn native_mod_scale_wrapper(u32, f32, f64) -> f64);
+
+    #[test]
+    fn target_manifest_native_module_disabled_in_child_process_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "port-loader-native-mod-child-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let game_sub = dir.join("Game");
+        std::fs::create_dir_all(&game_sub).expect("create temp game subdir");
+
+        let marker_path = dir.join("ctor_ran.marker");
+        let c_src = format!(
+            r#"
+#include <stdio.h>
+#include <stdint.h>
+__attribute__((constructor)) static void bad_init(void) {{
+    FILE *f = fopen({:?}, "w");
+    if (f) {{ fputs("ran", f); fclose(f); }}
+}}
+uint64_t child_noop(void) {{ return 1; }}
+"#,
+            marker_path.to_string_lossy()
+        );
+        let src_path = dir.join("child_ctor.c");
+        let dylib_path = game_sub.join("libchild_ctor.dylib");
+        std::fs::write(&src_path, c_src).expect("write fixture C source");
+        let status = std::process::Command::new("cc")
+            .args(["-dynamiclib", "-O2"])
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&dylib_path)
+            .status()
+            .expect("invoke cc");
+        assert!(status.success(), "cc failed compiling child_ctor fixture");
+
+        let toml = r#"
+[app]
+id = "loader-native-mod-child-test"
+
+[native_modules."child_disabled_fixture.dll"]
+path = "Game/libchild_ctor.dylib"
+exports = ["ChildNoop -> child_noop"]
+"#;
+        let manifest = target::TargetManifest::parse(toml);
+        let routing = manifest.routing_table(&[], None);
+        // Offline / map-only modes must never dlopen native modules even when routing authorizes them.
+        for offline_args in [
+            vec!["--no-run"],
+            vec!["--prewarm-aot"],
+            vec!["--prewarm-shaders"],
+            vec!["--emit-static-o", "/tmp/out"],
+            vec!["--list-exports"],
+            vec!["--diff-test"],
+            vec!["--audio-harness"],
+        ] {
+            let parsed = parse_args_from(offline_args.into_iter().map(String::from));
+            assert!(!is_live_run(&parsed));
+        }
+        assert!(is_live_run(&parse_args_from(std::iter::empty::<String>())));
+        let b_offline = configure_manifest_native_modules(&manifest, &dir, &routing, false, false);
+        assert!(b_offline.is_empty(), "offline mode must skip native module dlopen");
+        assert!(
+            !marker_path.exists(),
+            "dylib constructor must never execute in offline/non-live mode"
+        );
+
+        let bindings = configure_manifest_native_modules(&manifest, &dir, &routing, true, true);
+        assert_eq!(bindings.len(), 1);
+        assert!(
+            bindings[0].loaded_module().is_none(),
+            "child-process mode must never dlopen disk-sourced native modules"
+        );
+        assert!(
+            !marker_path.exists(),
+            "dylib constructor must never execute in child-process mode"
+        );
+        assert!(win32_rt::DllRegistry::find_builtin("child_disabled_fixture.dll").is_none());
+        assert!(win32_rt::DllRegistry::lookup("child_disabled_fixture.dll", "ChildNoop").is_none());
+        assert!(
+            win32_rt::path::is_protected_host_write(&dylib_path),
+            "configured native module path must be protected against guest writes"
+        );
+        assert!(
+            win32_rt::path::is_protected_host_remove_or_rename(&dylib_path),
+            "configured native module path must be protected against guest renames/removal"
+        );
+        // Sibling guest files inside Game/ remain writable.
+        assert!(!win32_rt::path::is_protected_host_write(&game_sub.join("save.dat")));
+
+        // Also verify parent-process launch honors disabled / guest-only / --no-builtin-overrides
+        // routes BEFORE calling dlopen (constructor must never run).
+        let toml_routes = r#"
+[app]
+id = "loader-native-mod-route-test"
+
+[dlls]
+"route_disabled_fixture.dll" = "disabled"
+"route_guest_only_fixture.dll" = "guest-only"
+
+[native_modules."route_disabled_fixture.dll"]
+path = "Game/libchild_ctor.dylib"
+exports = ["ChildNoop -> child_noop"]
+
+[native_modules."route_guest_only_fixture.dll"]
+path = "Game/libchild_ctor.dylib"
+exports = ["ChildNoop -> child_noop"]
+
+[native_modules."route_env_blocked_fixture.dll"]
+path = "Game/libchild_ctor.dylib"
+exports = ["ChildNoop -> child_noop"]
+"#;
+        let m_routes = target::TargetManifest::parse(toml_routes);
+        // With --no-builtin-overrides (env_override = Some("0")), ALL three are blocked before dlopen.
+        let r_no_overrides = m_routes.routing_table(&[], Some("0"));
+        let b_none =
+            configure_manifest_native_modules(&m_routes, &dir, &r_no_overrides, false, true);
+        assert!(b_none.is_empty(), "--no-builtin-overrides must skip all native modules");
+        assert!(
+            !marker_path.exists(),
+            "dylib constructor must not run when --no-builtin-overrides is active"
+        );
+        assert!(win32_rt::DllRegistry::find_builtin("route_disabled_fixture.dll").is_none());
+        assert!(win32_rt::DllRegistry::find_builtin("route_guest_only_fixture.dll").is_none());
+        assert!(win32_rt::DllRegistry::find_builtin("route_env_blocked_fixture.dll").is_none());
+
+        // Without env override, disabled & guest-only stay blocked before dlopen while an
+        // authorized route is permitted.
+        let r_default = m_routes.routing_table(&[], None);
+        assert!(!route_authorizes_native_module(&r_default, "route_disabled_fixture.dll"));
+        assert!(!route_authorizes_native_module(&r_default, "route_guest_only_fixture.dll"));
+        assert!(route_authorizes_native_module(&r_default, "route_env_blocked_fixture.dll"));
+
+        let mut m_only_blocked = m_routes.clone();
+        m_only_blocked
+            .native_modules
+            .remove("route_env_blocked_fixture.dll");
+        let r_only_blocked = m_only_blocked.routing_table(&[], None);
+        let b_blocked = configure_manifest_native_modules(
+            &m_only_blocked,
+            &dir,
+            &r_only_blocked,
+            false,
+            true,
+        );
+        assert!(
+            b_blocked.is_empty(),
+            "disabled and guest-only native modules must not be loaded"
+        );
+        assert!(
+            !marker_path.exists(),
+            "dylib constructor must not run for disabled or guest-only routes"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

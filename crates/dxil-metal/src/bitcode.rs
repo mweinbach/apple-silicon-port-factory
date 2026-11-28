@@ -2202,10 +2202,28 @@ pub fn lower_fp64_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
     Some(w.out)
 }
 
+/// Cached variant of [`needs_fp64_lowering`] keyed by `dxil_hash = hash128(dxil_container)`.
+/// Avoids re-parsing DXBC + LLVM bitcode on every repeated cache lookup or manifest write.
+pub fn needs_fp64_lowering_for_hash(dxil_hash: u128, dxil_container: &[u8]) -> bool {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<HashMap<u128, bool>>> =
+        std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()));
+    if let Some(&cached) = map.read().unwrap().get(&dxil_hash) {
+        return cached;
+    }
+    let val = compute_needs_fp64_lowering(dxil_container);
+    map.write().unwrap().insert(dxil_hash, val);
+    val
+}
+
 /// Returns `true` when `dxil_container` is eligible for FP64-to-FP32 bitcode lowering (used to
 /// salt the Tier-1 shader cache key only for shaders affected by FP64 lowering, avoiding any
 /// cache invalidation for existing non-FP64 shaders).
 pub fn needs_fp64_lowering(dxil_container: &[u8]) -> bool {
+    needs_fp64_lowering_for_hash(crate::hash::hash128(dxil_container), dxil_container)
+}
+
+fn compute_needs_fp64_lowering(dxil_container: &[u8]) -> bool {
     let Ok(container) = crate::dxbc::Container::parse(dxil_container) else {
         return false;
     };

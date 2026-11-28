@@ -60,6 +60,254 @@ pub struct StorageManifestConfig {
     pub archive_dir: Option<String>,
 }
 
+/// Per-parameter normalization required when forwarding a Win64 integer/pointer
+/// register slot to the host Apple ARM64 / System V C ABI.
+///
+/// Windows x64 callers may leave upper register bits unspecified for narrow integer
+/// parameters (`i8`/`u8`/`i16`/`u16`/`bool`), whereas Apple's ARM64 C ABI requires
+/// the caller to extend narrow parameters to 32 bits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NativeIntNorm {
+    /// 32-bit/64-bit integer or pointer — forwarded verbatim.
+    #[default]
+    Wide,
+    /// `u8` / `uint8_t` — zero-extended from low 8 bits.
+    ZeroExt8,
+    /// `i8` / `int8_t` — sign-extended from low 8 bits.
+    SignExt8,
+    /// `u16` / `uint16_t` — zero-extended from low 16 bits.
+    ZeroExt16,
+    /// `i16` / `int16_t` — sign-extended from low 16 bits.
+    SignExt16,
+    /// C `bool` / `_Bool` — low byte normalized to `0` or `1`.
+    Bool,
+}
+
+impl NativeIntNorm {
+    /// Normalize a raw 64-bit Win64 argument slot before invoking the native C callee.
+    #[inline]
+    pub const fn normalize(self, raw: u64) -> u64 {
+        match self {
+            Self::Wide => raw,
+            Self::ZeroExt8 => (raw as u8) as u64,
+            Self::SignExt8 => (raw as i8) as i64 as u64,
+            Self::ZeroExt16 => (raw as u16) as u64,
+            Self::SignExt16 => (raw as i16) as i64 as u64,
+            Self::Bool => ((raw as u8) != 0) as u64,
+        }
+    }
+
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            Self::Wide => "u64",
+            Self::ZeroExt8 => "u8",
+            Self::SignExt8 => "i8",
+            Self::ZeroExt16 => "u16",
+            Self::SignExt16 => "i16",
+            Self::Bool => "bool",
+        }
+    }
+}
+
+/// Calling-convention contract for a manifest-forwarded native host `.dylib` export.
+///
+/// Manifest auto-forwarding explicitly validates the ABI so exports with floating-point
+/// or aggregate by-value parameters never silently drop XMM registers on ARM64, and
+/// preserves narrow integer parameter width/signedness for Apple ARM64 caller-extension.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeExportAbi {
+    /// Up to 8 integer/pointer arguments with per-slot normalization, integer/pointer
+    /// or void return (`rax`/`x0`). Bare declarations default to `[Wide; 8]` (32/64-bit
+    /// integer/pointer args); narrow integer parameters must be declared in the signature
+    /// so caller extension is preserved.
+    IntPtr8 {
+        param_norms: [NativeIntNorm; 8],
+        /// Original explicit C signature when narrow params were declared (for TOML round-trip).
+        signature: Option<String>,
+    },
+    /// Explicitly declared signature or ABI not supported by generic manifest auto-forwarding
+    /// (e.g. floating-point by-value parameters/returns, which require a typed `win64_bridge!`
+    /// wrapper). Rejected honestly at bind time.
+    Unsupported(String),
+}
+
+impl Default for NativeExportAbi {
+    fn default() -> Self {
+        Self::wide_intptr8()
+    }
+}
+
+impl NativeExportAbi {
+    pub const fn wide_intptr8() -> Self {
+        Self::IntPtr8 {
+            param_norms: [NativeIntNorm::Wide; 8],
+            signature: None,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("intptr8")
+            || trimmed.eq_ignore_ascii_case("intptr")
+            || trimmed.eq_ignore_ascii_case("int8")
+            || trimmed.eq_ignore_ascii_case("int")
+        {
+            Self::wide_intptr8()
+        } else {
+            Self::Unsupported(trimmed.to_string())
+        }
+    }
+}
+
+/// One exported symbol binding inside `[native_modules."<guest.dll>"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeExportSpec {
+    /// Host C symbol name to resolve via `dlsym`.
+    pub symbol: String,
+    /// Declared calling-convention contract for automatic forwarding.
+    pub abi: NativeExportAbi,
+}
+
+impl NativeExportSpec {
+    pub fn intptr8(symbol: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            abi: NativeExportAbi::wide_intptr8(),
+        }
+    }
+
+    pub fn parse_target(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Detect explicit C-style signature like `fixture_scale_f32(u32, f32, f64) -> f64`
+        // or `c_narrow(i8, u16, bool) -> i32`.
+        if let Some(lparen) = trimmed.find('(') {
+            let sym = trimmed[..lparen].trim();
+            if sym.is_empty() {
+                return None;
+            }
+            let sig = trimmed[lparen..].trim();
+            let abi = classify_c_signature(sig);
+            return Some(Self {
+                symbol: sym.to_string(),
+                abi,
+            });
+        }
+        // Optional explicit `: <abi>` suffix, e.g. `c_add : intptr8` or `c_scale : float`.
+        if let Some((sym_part, abi_part)) = trimmed.split_once(':') {
+            let sym = sym_part.trim();
+            if sym.is_empty() {
+                return None;
+            }
+            return Some(Self {
+                symbol: sym.to_string(),
+                abi: NativeExportAbi::parse(abi_part),
+            });
+        }
+        Some(Self::intptr8(trimmed))
+    }
+}
+
+fn classify_intptr_param(tok: &str) -> Option<NativeIntNorm> {
+    let t = tok.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if t.contains('*') {
+        return Some(NativeIntNorm::Wide);
+    }
+    // Distinguish Win32 `BOOL` (32-bit `i32`), Win32 `BOOLEAN` (8-bit `u8`), and C99/C++
+    // `bool`/`_Bool` (1-byte boolean) BEFORE case folding so `BOOL` is never truncated to 1 byte.
+    match t {
+        "BOOL" => return Some(NativeIntNorm::Wide),
+        "bool" | "_Bool" => return Some(NativeIntNorm::Bool),
+        "BOOLEAN" => return Some(NativeIntNorm::ZeroExt8),
+        _ => {}
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "i8" | "int8_t" | "signed char" | "schar" => Some(NativeIntNorm::SignExt8),
+        "u8" | "uint8_t" | "unsigned char" | "byte" | "uchar" => Some(NativeIntNorm::ZeroExt8),
+        "i16" | "int16_t" | "short" | "signed short" => Some(NativeIntNorm::SignExt16),
+        "u16" | "uint16_t" | "unsigned short" | "word" | "ushort" => {
+            Some(NativeIntNorm::ZeroExt16)
+        }
+        // Only accept fixed-width types (or types guaranteed to have the same width on
+        // Windows x64 LLP64 and macOS ARM64 LP64). Platform-dependent types like `long`,
+        // `ulong`, `wchar`/`wchar_t`, and plain `char` are intentionally rejected so callers
+        // must specify exact fixed-width signatures or use a typed Rust wrapper.
+        "i32" | "u32" | "i64" | "u64" | "isize" | "usize" | "int" | "uint" | "size_t"
+        | "ssize_t" | "int32_t" | "uint32_t" | "int64_t" | "uint64_t" | "intptr_t"
+        | "uintptr_t" | "ptr" | "handle" | "hresult" | "dword" | "qword" => {
+            Some(NativeIntNorm::Wide)
+        }
+        _ => None,
+    }
+}
+
+fn is_intptr_ret_token(tok: &str) -> bool {
+    let t = tok.trim();
+    t.eq_ignore_ascii_case("void") || classify_intptr_param(t).is_some()
+}
+
+fn classify_c_signature(sig: &str) -> NativeExportAbi {
+    let Some(inner_and_ret) = sig.strip_prefix('(') else {
+        return NativeExportAbi::Unsupported(sig.to_string());
+    };
+    let Some((params_raw, ret_raw)) = inner_and_ret.split_once(')') else {
+        return NativeExportAbi::Unsupported(sig.to_string());
+    };
+    let params_trimmed = params_raw.trim();
+    let params: Vec<&str> = if params_trimmed.is_empty() || params_trimmed.eq_ignore_ascii_case("void") {
+        Vec::new()
+    } else {
+        params_trimmed.split(',').map(str::trim).collect()
+    };
+    if params.len() > 8 {
+        return NativeExportAbi::Unsupported(sig.to_string());
+    }
+    let mut param_norms = [NativeIntNorm::Wide; 8];
+    let mut has_narrow = false;
+    for (idx, p) in params.iter().enumerate() {
+        let Some(norm) = classify_intptr_param(p) else {
+            return NativeExportAbi::Unsupported(sig.to_string());
+        };
+        if norm != NativeIntNorm::Wide {
+            has_narrow = true;
+        }
+        param_norms[idx] = norm;
+    }
+    let ret_trimmed = ret_raw.trim();
+    if !ret_trimmed.is_empty() {
+        let Some(ret_ty) = ret_trimmed.strip_prefix("->").map(str::trim) else {
+            return NativeExportAbi::Unsupported(sig.to_string());
+        };
+        if !is_intptr_ret_token(ret_ty) {
+            return NativeExportAbi::Unsupported(sig.to_string());
+        }
+    }
+    NativeExportAbi::IntPtr8 {
+        param_norms,
+        signature: has_narrow.then(|| sig.to_string()),
+    }
+}
+
+/// Declarative host-side native dynamic library binding for a guest DLL
+/// (`[native_modules."<guest.dll>"]` in `game.toml`).
+///
+/// Lets a builtin guest DLL forward explicitly declared exports to a user-supplied
+/// native host `.dylib` without hardcoding paths or game names in universal crates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeModuleSpec {
+    /// Host path to the user-supplied native dynamic library (`.dylib`).
+    /// Relative paths resolve against the manifest directory (or game directory).
+    pub path: String,
+    /// Explicit mapping of `guest_export_name -> NativeExportSpec`.
+    pub exports: BTreeMap<String, NativeExportSpec>,
+}
+
 /// Declarative per-game manifest loaded from `games/<id>/game.toml` or an `.app` bundle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GameManifest {
@@ -90,6 +338,10 @@ pub struct GameManifest {
 
     // [dlls]
     pub dlls: BTreeMap<String, DllRoute>,
+
+    // [native_modules."<guest.dll>"]
+    /// User-supplied host native dynamic libraries bound to guest DLL names.
+    pub native_modules: BTreeMap<String, NativeModuleSpec>,
 
     // [middleware] & [middleware.<family>]
     pub middleware: BTreeMap<String, MiddlewareSelection>,
@@ -308,6 +560,54 @@ impl GameManifest {
             return;
         }
 
+        if let Some(raw_dll) = section.strip_prefix("native_modules.") {
+            let dll_trimmed = raw_dll.trim();
+            if dll_trimmed.is_empty() {
+                return;
+            }
+            let dll = pe_image::normalize_dll_name(dll_trimmed);
+            let entry = self.native_modules.entry(dll).or_default();
+            let key_trimmed = raw_key.trim();
+            if key_trimmed.eq_ignore_ascii_case("path") {
+                entry.path = unquote(raw_val);
+            } else if key_trimmed.eq_ignore_ascii_case("exports") {
+                for item in parse_string_list_value(raw_val) {
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let (guest_name, target_raw) = match trimmed.split_once("->") {
+                        Some((lhs, rhs)) if !lhs.contains('(') => (lhs.trim(), rhs.trim()),
+                        _ => {
+                            let guest = trimmed
+                                .split(['(', ':'])
+                                .next()
+                                .unwrap_or(trimmed)
+                                .trim();
+                            (guest, trimmed)
+                        }
+                    };
+                    if !guest_name.is_empty() {
+                        if let Some(spec) = NativeExportSpec::parse_target(target_raw) {
+                            entry.exports.insert(guest_name.to_string(), spec);
+                        }
+                    }
+                }
+            } else if let Some(guest_sym) = key_trimmed
+                .strip_prefix("export.")
+                .or_else(|| key_trimmed.strip_prefix("EXPORT."))
+            {
+                let g = unquote(guest_sym.trim());
+                let h = unquote(raw_val);
+                if !g.is_empty() {
+                    if let Some(spec) = NativeExportSpec::parse_target(&h) {
+                        entry.exports.insert(g, spec);
+                    }
+                }
+            }
+            return;
+        }
+
         if let Some(family) = section.strip_prefix("middleware.") {
             let fam_key = family.trim().to_ascii_lowercase();
             if fam_key.is_empty() {
@@ -513,6 +813,46 @@ impl GameManifest {
             }
         }
 
+        for (dll, spec) in &self.native_modules {
+            if spec.path.is_empty() && spec.exports.is_empty() {
+                continue;
+            }
+            let header = format!("native_modules.\"{}\"", escape_toml_str(dll));
+            start_section(&mut out, &header);
+            if !spec.path.is_empty() {
+                push_opt_str(&mut out, "path", Some(&spec.path));
+            }
+            if !spec.exports.is_empty() {
+                let items: Vec<String> = spec
+                    .exports
+                    .iter()
+                    .map(|(guest, exp)| match &exp.abi {
+                        NativeExportAbi::IntPtr8 {
+                            signature: Some(sig),
+                            ..
+                        } => format!("{guest} -> {}{sig}", exp.symbol),
+                        NativeExportAbi::IntPtr8 {
+                            signature: None, ..
+                        } => {
+                            if guest == &exp.symbol {
+                                guest.clone()
+                            } else {
+                                format!("{guest} -> {}", exp.symbol)
+                            }
+                        }
+                        NativeExportAbi::Unsupported(sig) => {
+                            if sig.starts_with('(') {
+                                format!("{guest} -> {}{sig}", exp.symbol)
+                            } else {
+                                format!("{guest} -> {} : {sig}", exp.symbol)
+                            }
+                        }
+                    })
+                    .collect();
+                push_string_array(&mut out, "exports", &items);
+            }
+        }
+
         if self.cpu.mode.is_some() || self.cpu.max_cores.is_some() {
             start_section(&mut out, "cpu");
             if let Some(mode) = self.cpu.mode {
@@ -600,10 +940,31 @@ fn apply_compact_middleware_value(entry: &mut MiddlewareSelection, val: &str) {
 }
 
 fn normalize_section(sec: &str) -> String {
-    sec.split('.')
-        .map(|part| unquote(part.trim()).to_ascii_lowercase())
-        .collect::<Vec<_>>()
-        .join(".")
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (i, ch) in sec.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && in_double {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '.' && !in_double && !in_single {
+            parts.push(unquote(sec[start..i].trim()).to_ascii_lowercase());
+            start = i + 1;
+        }
+    }
+    parts.push(unquote(sec[start..].trim()).to_ascii_lowercase());
+    parts.join(".")
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -986,6 +1347,7 @@ keep_dlls = [
             ],
             plugin_dirs: vec!["plugins".into(), "controls".into()],
             dlls: BTreeMap::new(),
+            native_modules: BTreeMap::new(),
             middleware: BTreeMap::new(),
             cpu: CpuManifestConfig {
                 mode: Some(CpuMode::Cap),
@@ -1036,11 +1398,75 @@ keep_dlls = [
                 mode: Some(DllRoute::Guest),
             },
         );
+        let mut nm_exports = BTreeMap::new();
+        nm_exports.insert("ExampleAdd".into(), NativeExportSpec::intptr8("ExampleAdd"));
+        nm_exports.insert("ExampleFill".into(), NativeExportSpec::intptr8("c_example_fill"));
+        nm_exports.insert(
+            "ExampleNarrow".into(),
+            NativeExportSpec::parse_target("c_narrow(i8, u16, bool) -> i32").unwrap(),
+        );
+        nm_exports.insert(
+            "ExampleFloat".into(),
+            NativeExportSpec {
+                symbol: "c_scale".into(),
+                abi: NativeExportAbi::Unsupported("(u32, f32, f64) -> f64".into()),
+            },
+        );
+        original.native_modules.insert(
+            "example_host.dll".into(),
+            NativeModuleSpec {
+                path: "native/libexample_host.dylib".into(),
+                exports: nm_exports,
+            },
+        );
 
         let serialized = original.to_toml();
         let reparsed = GameManifest::parse(&serialized);
         assert_eq!(reparsed, original);
         assert_eq!(reparsed.split_args(), vec!["-lang", "en US", "-flag=1"]);
+
+        // Native modules default to Builtin routing unless overridden by [dlls].
+        let routing = reparsed.routing_table(&[], None);
+        assert!(routing.is_builtin_override("example_host.dll"));
+
+        // Platform-dependent C types (`long`, `ulong`, `wchar`, `wchar_t`, plain `char`)
+        // differ between Windows x64 (LLP64) and macOS ARM64 (LP64) and must be rejected
+        // as Unsupported rather than forwarded verbatim.
+        for sig in [
+            "check(long) -> int",
+            "check(ulong) -> int",
+            "check(int) -> long",
+            "check(wchar) -> u16",
+            "check(wchar_t) -> u16",
+            "check(char) -> int",
+            "check(Bool) -> int",
+        ] {
+            let parsed = NativeExportSpec::parse_target(sig).expect("parse target");
+            assert!(
+                matches!(parsed.abi, NativeExportAbi::Unsupported(_)),
+                "platform-dependent signature {sig:?} must be Unsupported, got {:?}",
+                parsed.abi
+            );
+        }
+        // Win32 `BOOL` is 32-bit `i32` (must NOT truncate `0x100` to `0`), Win32 `BOOLEAN`
+        // is 8-bit `u8`, and C `bool`/`_Bool` is 1-byte boolean.
+        let win_bool = NativeExportSpec::parse_target("check(BOOL, bool, _Bool, BOOLEAN) -> i32")
+            .expect("parse bool variants");
+        match win_bool.abi {
+            NativeExportAbi::IntPtr8 { param_norms, .. } => {
+                assert_eq!(param_norms[0], NativeIntNorm::Wide);
+                assert_eq!(param_norms[0].normalize(0x100), 0x100);
+                assert_eq!(param_norms[1], NativeIntNorm::Bool);
+                assert_eq!(param_norms[2], NativeIntNorm::Bool);
+                assert_eq!(param_norms[3], NativeIntNorm::ZeroExt8);
+                assert_eq!(param_norms[3].normalize(0xDEAD_0002), 2);
+            }
+            other => panic!("expected IntPtr8, got {other:?}"),
+        }
+        // Pointers to platform-dependent types remain 64-bit pointers on both ABIs.
+        let ptr_spec = NativeExportSpec::parse_target("check(const wchar_t *, long *) -> i32")
+            .expect("parse pointer target");
+        assert!(matches!(ptr_spec.abi, NativeExportAbi::IntPtr8 { .. }));
     }
 
     #[test]

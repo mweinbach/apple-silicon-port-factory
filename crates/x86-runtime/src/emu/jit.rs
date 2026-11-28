@@ -32,6 +32,7 @@
 #![allow(clippy::too_many_arguments)]
 
 mod aot;
+mod avx512;
 mod cache;
 pub(super) use cache::total_jit_blocks_compiled;
 mod emit;
@@ -157,9 +158,7 @@ pub(super) struct JitScratch {
     pub(super) tsc_mode: TscMode,
     /// Non-zero when `fast::Cpu::rset` should maintain `Cpu::last_bits` (mirrors `PORT_JIT_LAST_BITS` / verify).
     pub lb_on: u8,
-    /// Bitmask of `Cpu::ymm_hi[0..16]` registers that may be non-zero (0 = all upper halves
-    /// zero, allowing VEX-128 ops to skip per-op `Cpu::ymm_hi` zeroing stores).
-    pub ymm_dirty: u16,
+    pub _pad_dirty: u16,
     /// Guest x86 `MXCSR` state (`0x1F80` default; bit 15 = FTZ, bit 6 = DAZ, bits 14:13 = RC).
     pub mxcsr: u32,
     /// Embedding thread FPCR for native calls made directly by generated code.
@@ -168,6 +167,12 @@ pub(super) struct JitScratch {
     /// allowing AOT & signed static Mach-O blocks to call soft-float80 / transcendental helpers
     /// with zero runtime relocations.
     pub x87_helpers: usize,
+    /// Address of this thread's architectural [`crate::emu::avx512::Avx512State`] (`TLS_AVX512`)
+    /// for `k0..k7`, `zmm0..15` upper halves, and `zmm16..31` with zero relocations.
+    pub avx512_state: usize,
+    /// Native Rust AVX-512 / XOP helper (`super::avx512::avx512_helper_ptr`) invoked via a
+    /// block-local trampoline with zero runtime relocations.
+    pub avx512_helper: usize,
     /// Native OS entropy helper (`super::cpu::guest_entropy_raw`) for `RDRAND`/`RDSEED`.
     pub entropy_fn: usize,
     /// Pointer to static [`crate::emu::cpu::SysHelpers`] table (CPUID, XSTATE, `#GP` dispatch).
@@ -182,6 +187,15 @@ pub(super) struct JitScratch {
     /// Dynamic `DF_PLAIN` / pure-float-math / inline-fast-thunk calls served directly in
     /// `lookup_call` / `lookup_jmp` from `table` without entering `jit_host_xfer`.
     pub plain_call_hits: u64,
+    /// Bitmask of `Cpu::ymm_hi[0..16]` registers that may be non-zero (0 = all upper halves
+    /// zero, allowing VEX-128 ops to skip per-op `Cpu::ymm_hi` zeroing stores).
+    /// Paired adjacent to `zmm_hi_dirty` at a 4-byte-aligned offset so ARM64 stubs load and
+    /// update both 16-bit masks in a single 32-bit `ldr`/`str`.
+    pub ymm_dirty: u16,
+    /// Bitmask of `Avx512State::zmm_hi[0..16]` upper 256-bit halves (`[511:256]`) that may be
+    /// non-zero (0 = all zero, allowing VEX-128/VEX-256/`vzeroupper`/`vzeroall` to skip
+    /// `Avx512State::zmm_hi` clearing with zero overhead on non-AVX-512 code).
+    pub zmm_hi_dirty: u16,
 }
 
 impl Default for JitScratch {
@@ -195,6 +209,8 @@ impl Default for JitScratch {
             atomic_locks: super::cpu::atomic_locks_ptr(),
             x87_state: super::x87::x87_state_ptr(),
             x87_helpers: super::x87::x87_helpers_ptr(),
+            avx512_state: super::avx512::avx512_state_ptr(),
+            avx512_helper: super::avx512::avx512_helper_ptr(),
             teb: 0,
             ctx_sp: 0,
             ctx_blocks: 0,
@@ -205,9 +221,11 @@ impl Default for JitScratch {
             ctx_ras_cell: 0,
             aot_dir: 0,
             aot_probe_hits: 0,
+            ymm_dirty: 0,
+            zmm_hi_dirty: super::avx512::current_zmm_hi_dirty_mask(),
             tsc_mode: TscMode::Native,
             lb_on: 1,
-            ymm_dirty: 0,
+            _pad_dirty: 0,
             mxcsr: 0x1F80,
             host_fpcr: 0,
             entropy_fn: super::cpu::guest_entropy_raw as *const () as usize,
@@ -872,6 +890,8 @@ const OFF_CODEGEN: u32 = OFF_JX + offset_of!(JitScratch, codegen) as u32;
 const OFF_ATOMIC_LOCKS: u32 = OFF_JX + offset_of!(JitScratch, atomic_locks) as u32;
 const OFF_X87_STATE: u32 = OFF_JX + offset_of!(JitScratch, x87_state) as u32;
 const OFF_X87_HELPERS: u32 = OFF_JX + offset_of!(JitScratch, x87_helpers) as u32;
+const OFF_AVX512_STATE: u32 = OFF_JX + offset_of!(JitScratch, avx512_state) as u32;
+const OFF_AVX512_HELPER: u32 = OFF_JX + offset_of!(JitScratch, avx512_helper) as u32;
 const X87_OFF_REGS: i32 = offset_of!(super::regfile_ext::X87State, regs) as i32;
 const X87_OFF_TOP: u32 = offset_of!(super::regfile_ext::X87State, top) as u32;
 const X87_OFF_VALID_MASK: u32 = offset_of!(super::regfile_ext::X87State, valid_mask) as u32;
@@ -881,6 +901,7 @@ const OFF_AOTDIR: u32 = OFF_JX + offset_of!(JitScratch, aot_dir) as u32;
 const OFF_PROBEHITS: u32 = OFF_JX + offset_of!(JitScratch, aot_probe_hits) as u32;
 const OFF_TSC_MODE: u32 = OFF_JX + offset_of!(JitScratch, tsc_mode) as u32;
 const OFF_YMM_DIRTY: u32 = OFF_JX + offset_of!(JitScratch, ymm_dirty) as u32;
+const OFF_ZMM_HI_DIRTY: u32 = OFF_JX + offset_of!(JitScratch, zmm_hi_dirty) as u32;
 const OFF_HOST_FPCR: u32 = OFF_JX + offset_of!(JitScratch, host_fpcr) as u32;
 const OFF_ENTROPY_FN: u32 = OFF_JX + offset_of!(JitScratch, entropy_fn) as u32;
 const OFF_MXCSR: u32 = OFF_JX + offset_of!(JitScratch, mxcsr) as u32;
@@ -898,6 +919,10 @@ const _: () = assert!(
         && OFF_X87_STATE < 8 * 4096
         && OFF_X87_HELPERS % 8 == 0
         && OFF_X87_HELPERS < 8 * 4096
+        && OFF_AVX512_STATE % 8 == 0
+        && OFF_AVX512_STATE < 8 * 4096
+        && OFF_AVX512_HELPER % 8 == 0
+        && OFF_AVX512_HELPER < 8 * 4096
         && X87_OFF_REGS >= 0
         && X87_OFF_REGS + 128 <= 255
         && X87_OFF_TOP < 4096
@@ -908,7 +933,8 @@ const _: () = assert!(
         && OFF_PROBEHITS % 8 == 0
         && OFF_PROBEHITS < 8 * 4096
         && OFF_TSC_MODE < 4096
-        && OFF_YMM_DIRTY % 2 == 0
+        && OFF_YMM_DIRTY % 4 == 0
+        && OFF_YMM_DIRTY + 2 == OFF_ZMM_HI_DIRTY
         && OFF_YMM_DIRTY < 2 * 4096
         && OFF_MXCSR % 4 == 0
         && OFF_MXCSR < 4 * 4096

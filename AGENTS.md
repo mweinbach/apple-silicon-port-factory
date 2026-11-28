@@ -288,6 +288,7 @@ next task, and update `docs/TODOS.md` / `docs/STATUS.md` when you finish a track
 | `docs/AUDIO.md` | WASAPI→CoreAudio shim, device hotplug, RT scheduling, `wwise-audio`, AW2 native Wwise |
 | `docs/OPS_DB.md` | `port-factory` CLI: Ops DB, Win32 DB, PE scanner, `.aot` prewarm, Steam packager, `~/Translator` VFS |
 | `docs/DIAGNOSTICS.md` | Port Factory Diagnostic & Verification Toolkit: `runtime-audit`, `verify-x86`, `oracle`, `bisect-runtime`, `live-probe`, `nan-trace` |
+| `docs/ANTICHEAT.md` | Anti-cheat guardrails, local EOS/EAC inventory, external blockers, and generic native-module host primitive |
 | `docs/THIRD_PARTY.md` | External tools, optional `third_party/` references (`./scripts/third_party.sh`), and proprietary middleware status |
 | `crates/port-loader/README.md` | `port-runner` vs `aw2-loader`, `game.toml`, CLI flags |
 | `tools/README.md` | Factory scripts, profiling, LLDB attach workflow, and AW2 `fndb`/Ghidra tools |

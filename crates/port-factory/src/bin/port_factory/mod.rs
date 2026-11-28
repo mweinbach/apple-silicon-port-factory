@@ -79,8 +79,12 @@ pub fn usage() -> ! {
                                                 Statically AOT-compile an x86-64 .exe/.dll to native Rust\n\
            aot-crate <PE_FILE> --out <DIR> [--name CRATE]\n\
                                                 Generate a standalone, zero-dependency embeddable Rust crate\n\
-           aot-prewarm [PE_FILE] [--manifest FILE] [--game-dir DIR] [--aot-dir DIR] [--max-funcs N]\n\
-                                                Offline-precompile relocatable ARM64 .aot block caches via port-runner\n\
+           aot-prewarm [PE_FILE] [--manifest FILE] [--game-dir DIR] [--aot-dir DIR] [--max-funcs N] [--with-pso-prewarm [--pso-manifest DIR] [--verify]]\n\
+                                                Offline-precompile relocatable ARM64 .aot block caches (and optional Metal 4 PSOs) via port-runner\n\
+           aot-coverage [PE_OR_GAME_DIR...] [--report-json FILE] [--frame-breakdown FILE] [--aot-dir DIR] [--only SUBSTR] [--max-residuals N] [--strict] [--strict-arm64] [--json]\n\
+                                                Report per-module static AOT-mapped % + grouped residuals and runtime AOT-hit % + fallback/JIT residuals\n\
+           pso-prewarm [GAME_DIR_OR_APP] [--manifest FILE] [--pso-manifest DIR] [--shader-manifest DIR] [--shader-cache DIR] [--pso-cache DIR] [--jobs N] [--verify | --verify-only] [--inspect [--verify-blobs]] [--export-bundle DIR_OR_APP] [--json]\n\
+                                                Inspect, export, offline-prewarm portable PsoManifest recipes into MTL4Archive, and verify 100% archive hits\n\
            aot-static-obj [PE_OR_AOT] --out <DIR_OR_O> [--platform ios|ios-sim|macos] [--manifest FILE] [--game-dir DIR] [--max-funcs N]\n\
                                                 Compile PE or v5 .aot into Apple-signed ARM64 Mach-O .aot.o object(s) (zero MAP_JIT)\n\
            ios-bundle <PE_OR_DIR_OR_TOML> --out <PATH.app|PATH.ipa> [--target device|sim] [--title NAME] [--bundle-id ID] [--exe NAME] [--manifest FILE] [--release] [--deployment-target 17.0] [--no-static-aot] [--aot-max-funcs N] [--extra-aot-obj FILE.o] [--no-precompile-shaders] [--bundle-shader-cache [DIR]] [--optimize-storage none|lossless|high|compact] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--opt-jobs N] [--opt-dry-run] [--sign ID] [--provisioning-profile FILE] [--xcode-project]\n\
@@ -101,7 +105,7 @@ pub fn usage() -> ! {
                                                 Download or repair a Windows x64 Steam depot & run post-install setup\n\
            steam-postinstall <GAME_DIR> [--appid ID] [--out DIR]\n\
                                                 Extract installscript.vdf registry & satisfy _CommonRedist\n\
-           steam-convert <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--out PATH] [--max-fns N] [--shader-limit N] [--no-shaders] [--bundle-shader-cache [DIR]]\n\
+           steam-convert <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--out PATH] [--max-fns N] [--shader-limit N] [--no-shaders] [--pso-manifest DIR] [--no-host-pso-prewarm] [--bundle-shader-cache [DIR]]\n\
                                                 One-click convert a Steam/Epic/store game or directory to macOS .app / AOT\n\
            steam-port <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--shader-limit N] [--no-shaders] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]\n\
                                                 Full end-to-end pipeline: Steam download -> .app bundle -> verify -> optional SSD copy\n\

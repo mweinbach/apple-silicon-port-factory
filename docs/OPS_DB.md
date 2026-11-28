@@ -18,7 +18,7 @@ the marked block in STATUS. Correct broken source references in the generator.
 | **A64 encoding forms and JIT emitter matches** | [A64 catalog](../db/a64_encodings.tsv), [emitter matches](../db/a64_emitter_matches.tsv) | Look up an Arm operation's encodings, operand fields and feature requirements, or find the form used by a JIT test word. [Verification and regeneration](DIAGNOSTICS.md#check-the-a64-words-emitted-by-the-jit) |
 | **Win32 API DB** | `crates/port-factory/src/win32_db.rs`, `db/win32_apis.tsv` | Indexes exports by DLL, symbol, ordinal and implementation kind. Supports `api-ms-win-*` normalization and `kernel32 ↔ ntdll` forwarding. |
 | **PE Coverage Scanner** | `crates/port-factory/src/scanner.rs`, `db/ops_profiles.tsv` | Disassembles any Windows x86-64 `.exe`/`.dll` and measures ARM64 JIT coverage, instruction mix, and Win32 import readiness. |
-| **Offline `.aot` Prewarmer** | `crates/x86-runtime/src/emu/aot.rs`, `port-factory aot-prewarm` | Drives `port-runner --prewarm-aot` to compile PE `.pdata` + exports + entry + static CFG closures into relocatable ARM64 `.aot` block caches ahead of launch. |
+| **Offline `.aot` & PSO Prewarmers** | `crates/x86-runtime/src/emu/aot.rs`, `crates/port-factory/src/pso_prewarm.rs`, `port-factory {aot-prewarm,pso-prewarm}` | Drives `port-runner --prewarm-aot` to compile PE `.pdata` + exports + entry + static CFG closures into relocatable ARM64 `.aot` block caches ahead of launch, and drives portable `PsoManifest` inspection, `.app` bundle export (zero `*.mtl4a`), offline `MTL4Archive` prewarming, and strict archive-only cache-hit verification (`--verify`). |
 | **Auditors** | `anticheat.rs`, `dotnet.rs`, `gpu_shaders.rs`, `game_profiles.rs` | Audits anti-cheat / direct syscalls / VEH traps, .NET CLR / ReadyToRun / Unity Mono / IL2CPP, desktop/GPU capabilities, embedded shaders, and known engine profiles (`db/game_profiles.tsv`, `db/shader_formats.tsv`). |
 | **Steam Scanner & `.app` Bundler** | `crates/port-factory/src/steam_library.rs` | Scans macOS/CrossOver/Heroic Steam libraries, runs `installscript.vdf` post-install, and packages self-contained macOS `.app` bundles containing `port-runner`, `dxil-metald`, `game.toml`, and prewarmed `AotCache`. |
 | **iOS Bundler & Storage Optimizer** | `crates/port-factory/src/{ios_bundle,storage_opt}.rs`, `crates/bink2-codec/` | Packages any Windows game into a signed ARM64 iOS `.app`/`.ipa` with static `.aot.o` code, trimmed runtime-only `ShaderCache/`, and opt-in storage optimization (`optimize-assets` / `ios-bundle --optimize-storage`: unused PC DLL stripping, Bink 2 → `KB2v` hardware `VideoToolbox` HEVC, lossless DDS mipmap capping, plus declarative `[storage].archive_repacker` delegation). |
@@ -47,12 +47,24 @@ cargo opsdb -- game-profiles /path/to/Game/Game.exe
 
 ### Offline `.aot` block-cache precompilation
 ```sh
-# Prewarm ARM64 block caches for a PE and its non-builtin DLLs
+# Prewarm ARM64 block caches (optionally chaining Metal 4 PSO prewarm + archive verification)
 cargo opsdb -- aot-prewarm /path/to/Game/Game.exe
 cargo opsdb -- aot-prewarm /path/to/Game/Game.exe --aot-dir /custom/cache --max-funcs 500
+cargo opsdb -- aot-prewarm --manifest games/<id>/game.toml --game-dir /path/to/Game --with-pso-prewarm --verify
+
+# Offline Metal 4 PSO manifest inspect, prewarm into MTL4Archive, portable bundle export, and verify
+cargo opsdb -- pso-prewarm --manifest games/<id>/game.toml --verify
+cargo opsdb -- pso-prewarm --pso-manifest /path/to/pso_manifest --inspect --verify-blobs
+cargo opsdb -- pso-prewarm --pso-manifest /path/to/pso_manifest --export-bundle out/apps/Game.app --verify
 
 # Equivalent direct port-runner invocation
 cargo runner -- --pe /path/to/Game/Game.exe --prewarm-aot
+cargo runner -- --prewarm-shaders --pso-manifest /path/to/pso_manifest --verify-pso-cache --json
+
+# Measure combined static per-module AOT mapping + runtime AOT hit rate and residuals
+cargo opsdb -- aot-coverage /path/to/Game/ --report-json report.json --frame-breakdown breakdown.json --aot-dir /custom/cache
+cargo opsdb -- aot-coverage /path/to/Game/ --report-json report.json --strict --json
+# Add --strict-arm64 to also fail on linear-.pdata non-Arm64 lowering residuals
 ```
 Default cache directory: `~/Library/Caches/port-factory/aot` (override with `PORT_AOT_DIR`; reads
 legacy `~/Library/Caches/aw2-port/aot` as a fallback when no env override is set).
