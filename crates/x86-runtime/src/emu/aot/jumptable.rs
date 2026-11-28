@@ -816,16 +816,21 @@ pub(super) enum EdgeKind {
 }
 
 /// Emit [`EdgeKind::LeaLeaf`] edges for `LEA reg, [rip + disp32]` instructions targeting
-/// `.pdata`-less clean leaf function entries inside `text`.
+/// `.pdata`-less clean leaf function entries inside `text`, and [`EdgeKind::Intra`] edges
+/// for RIP-relative `LEA`s targeting clean continuation entries inside the same `.pdata`
+/// function (e.g. `lea rax, [rip+disp]; push ...; ret` landing pads).
 #[inline]
 unsafe fn push_lea_leaf_edges(
     insns: &[iced_x86::Instruction],
+    cur_ip: u64,
+    cur_func: Option<u32>,
     img_base: u64,
     img_size: u64,
     text: &[(usize, usize)],
     fmap: &FuncMap,
     edges: &mut Vec<(u64, EdgeKind, Option<Box<JtRegs>>)>,
 ) {
+    let block_end = insns.last().map_or(cur_ip, |i| i.next_ip());
     for ins in insns {
         if ins.mnemonic() == iced_x86::Mnemonic::Lea && ins.is_ip_rel_memory_operand() {
             let ea = ins.ip_rel_memory_address();
@@ -833,11 +838,18 @@ unsafe fn push_lea_leaf_edges(
                 continue;
             }
             let rva = ea.wrapping_sub(img_base);
-            if rva < img_size
-                && (fmap.is_empty() || fmap.root_of(rva as u32).is_none())
+            if rva >= img_size {
+                continue;
+            }
+            let target_func = if fmap.is_empty() { None } else { fmap.root_of(rva as u32) };
+            if (fmap.is_empty() || target_func.is_none()) && is_clean_code_entry(ea, text) {
+                edges.push((ea, EdgeKind::LeaLeaf, None));
+            } else if cur_func.is_some()
+                && target_func == cur_func
+                && (ea < cur_ip || ea >= block_end)
                 && is_clean_code_entry(ea, text)
             {
-                edges.push((ea, EdgeKind::LeaLeaf, None));
+                edges.push((ea, EdgeKind::Intra, None));
             }
         }
     }
@@ -882,6 +894,13 @@ pub(super) unsafe fn analyze_block(
     let img_base = base as u64;
     let img_size = size as u64;
 
+    let cur_func = if fmap.is_empty() {
+        None
+    } else {
+        let rva = ip.wrapping_sub(img_base);
+        (rva < img_size).then(|| fmap.root_of(rva as u32)).flatten()
+    };
+
     if !jt_on {
         let mut step = BlockStep::default();
         // Whenever an instruction before the block's branch terminator is not supported by the
@@ -910,7 +929,7 @@ pub(super) unsafe fn analyze_block(
             }
             _ => {}
         }
-        push_lea_leaf_edges(insns, img_base, img_size, text, fmap, &mut step.edges);
+        push_lea_leaf_edges(insns, ip, cur_func, img_base, img_size, text, fmap, &mut step.edges);
         return step;
     }
 
@@ -1611,6 +1630,7 @@ pub(super) unsafe fn analyze_block(
         }
         F::IndirectBranch if last.mnemonic() == M::Jmp => {
             step.ends_indirect_jmp = true;
+            let is_reg = last.op_kind(0) == K::Register;
             let jt_kind = match last.op_kind(0) {
                 K::Register => {
                     gpr_idx(last.op0_register()).map(|r| regs[r]).unwrap_or(JtVal::Unknown)
@@ -1622,16 +1642,39 @@ pub(super) unsafe fn analyze_block(
                 jt_kind,
                 JtVal::Target16 { .. } | JtVal::Target32 { .. } | JtVal::Target64 { .. }
             ) {
-                let cur_func = fmap.root_of(ip.wrapping_sub(img_base) as u32);
                 let targets = resolve_jt_targets(jt_kind, base, size, text, fmap, cur_func);
                 step.jt_targets = targets.len();
                 for t in targets {
                     step.edges.push((t, EdgeKind::JumpTable, None));
                 }
+            } else if is_reg {
+                if let JtVal::Const(target) = jt_kind {
+                    // Constant register-indirect jump (e.g. split-constant `lea r, [rip+A];
+                    // lea r, [r+B]; jmp r`): follow as a tail branch when it targets valid code.
+                    if valid_code_target(target, text) {
+                        step.edges.push((target, EdgeKind::TailBranch, pack_hint(&regs)));
+                    }
+                } else if n == 1 && !fmap.is_empty() {
+                    // Standalone 1-instruction `jmp reg` inside a `.pdata` range (e.g.
+                    // `call helper; jmp rax` where the helper returns the continuation PC in
+                    // `rax`): if the immediately following byte stays inside the same `.pdata`
+                    // range and begins plausible code, follow it as an intra-function edge.
+                    let cur_rva = ip.wrapping_sub(img_base);
+                    let next_rva = next.wrapping_sub(img_base);
+                    if cur_rva < img_size && next_rva < img_size {
+                        if let (Some((cb, ce, _)), Some((nb, ne, _))) =
+                            (fmap.range_of(cur_rva as u32), fmap.range_of(next_rva as u32))
+                        {
+                            if cb == nb && ce == ne && is_plausible_code_entry(next, text) {
+                                step.edges.push((next, EdgeKind::Intra, None));
+                            }
+                        }
+                    }
+                }
             }
         }
         _ => {}
     }
-    push_lea_leaf_edges(insns, img_base, img_size, text, fmap, &mut step.edges);
+    push_lea_leaf_edges(insns, ip, cur_func, img_base, img_size, text, fmap, &mut step.edges);
     step
 }
