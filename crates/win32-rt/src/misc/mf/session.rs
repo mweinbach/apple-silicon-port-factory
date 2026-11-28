@@ -32,8 +32,8 @@ use super::{
     MF_TOPOSTATUS_READY, MF_TOPOSTATUS_STARTED_SOURCE, ME_END_OF_PRESENTATION, ME_END_OF_STREAM,
     ME_ERROR, ME_MEDIA_SAMPLE, ME_NEW_STREAM, ME_SESSION_CLOSED, ME_SESSION_ENDED,
     ME_SESSION_PAUSED, ME_SESSION_STARTED, ME_SESSION_STOPPED, ME_SESSION_TOPOLOGIES_CLEARED,
-    ME_SESSION_TOPOLOGY_STATUS, ME_SOURCE_PAUSED, ME_SOURCE_STOPPED, ME_STREAM_PAUSED,
-    ME_STREAM_STOPPED, ME_UPDATED_STREAM, PRESENTATION_CURRENT_POSITION,
+    ME_SESSION_TOPOLOGY_SET, ME_SESSION_TOPOLOGY_STATUS, ME_SOURCE_PAUSED, ME_SOURCE_STOPPED,
+    ME_STREAM_PAUSED, ME_STREAM_STOPPED, ME_UPDATED_STREAM, PRESENTATION_CURRENT_POSITION,
 };
 
 const VT_EMPTY: u16 = 0;
@@ -634,6 +634,7 @@ enum DeferredPumpAction {
         attach_sinks: Vec<ComRef>,
         dropped: Vec<LoadedTopology>,
         keep_sinks: Vec<usize>,
+        restart_gen: Option<u64>,
     },
     Start {
         expected_gen: u64,
@@ -847,6 +848,7 @@ unsafe fn execute_deferred_action(
             attach_sinks,
             dropped,
             keep_sinks,
+            restart_gen,
         } => {
             for t in dropped {
                 stop_and_shutdown_topology_except(t, &keep_sinks);
@@ -857,11 +859,37 @@ unsafe fn execute_deferred_action(
             }
             emit_session_event(
                 eq.as_ptr(),
+                ME_SESSION_TOPOLOGY_SET,
+                S_OK,
+                topo_qi.as_ptr(),
+                None,
+            );
+            emit_session_event(
+                eq.as_ptr(),
                 ME_SESSION_TOPOLOGY_STATUS,
                 S_OK,
                 topo_qi.as_ptr(),
                 Some(MF_TOPOSTATUS_READY),
             );
+            if let Some(expected_gen) = restart_gen {
+                let pv_empty = [0u8; 24];
+                let hr = start_current_topology_sync(
+                    state,
+                    &Guid::ZERO,
+                    pv_empty.as_ptr(),
+                    0,
+                    Some(expected_gen),
+                );
+                if hr < 0 {
+                    {
+                        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.shutdown && st.op_gen == expected_gen {
+                            st.run_state = SessionRunState::Stopped;
+                        }
+                    }
+                    emit_session_event(eq.as_ptr(), ME_ERROR, hr, std::ptr::null_mut(), None);
+                }
+            }
         }
         DeferredPumpAction::Start {
             expected_gen,
@@ -2151,7 +2179,7 @@ unsafe extern "win64" fn session_set_topology(
     let state_ptr = Arc::as_ptr(&obj.state) as usize;
     let on_pump = current_pump_ctrl_for(state_ptr);
     let mut attach_sinks: Vec<usize> = Vec::new();
-    let (became_current, deferred_enqueued, old_pumps, dropped, keep_sinks) = {
+    let (became_current, deferred_enqueued, restart_gen, old_pumps, dropped, keep_sinks) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             drop(st);
@@ -2161,11 +2189,17 @@ unsafe extern "win64" fn session_set_topology(
             com_call_release(eq);
             return MF_E_SHUTDOWN;
         }
-        let promote_now = immediate
-            || st.current_topology.is_none()
-            || st.current_topology.as_ref().is_some_and(|c| c.ended);
+        let prev_was_ended = st.current_topology.as_ref().is_some_and(|c| c.ended);
+        let promote_now = immediate || st.current_topology.is_none() || prev_was_ended;
         if promote_now {
             st.op_gen = st.op_gen.wrapping_add(1);
+            let apply_gen = st.op_gen;
+            let should_restart =
+                immediate && st.run_state == SessionRunState::Started && !prev_was_ended;
+            if prev_was_ended && !should_restart && st.run_state == SessionRunState::Started {
+                st.run_state = SessionRunState::Stopped;
+            }
+            let restart_gen = should_restart.then_some(apply_gen);
             for &s in &resolved.sinks {
                 com_call_add_ref(s as *mut c_void);
                 attach_sinks.push(s);
@@ -2194,16 +2228,17 @@ unsafe extern "win64" fn session_set_topology(
                         attach_sinks: attach_refs,
                         dropped: old,
                         keep_sinks,
+                        restart_gen,
                     },
                 );
-                (true, true, Vec::new(), Vec::new(), Vec::new())
+                (true, true, None, Vec::new(), Vec::new(), Vec::new())
             } else {
                 let prev_pumps = take_all_pumps(&mut st);
-                (true, false, prev_pumps, old, keep_sinks)
+                (true, false, restart_gen, prev_pumps, old, keep_sinks)
             }
         } else {
             st.queued_topologies.push_back(resolved);
-            (false, false, Vec::new(), Vec::new(), Vec::new())
+            (false, false, None, Vec::new(), Vec::new(), Vec::new())
         }
     };
 
@@ -2225,6 +2260,9 @@ unsafe extern "win64" fn session_set_topology(
     }
     com_call_release(clk);
 
+    // Emit MESessionTopologySet upon completing SetTopology (both active and queued).
+    emit_session_event(eq, ME_SESSION_TOPOLOGY_SET, S_OK, topo_qi, None);
+
     if became_current {
         emit_session_event(
             eq,
@@ -2235,8 +2273,32 @@ unsafe extern "win64" fn session_set_topology(
         );
     }
     com_call_release(topo_qi);
+
+    // Per IMFMediaSession::SetTopology, MFSESSION_SETTOPOLOGY_IMMEDIATE on a running session
+    // starts the replacement presentation immediately.
+    let mut final_hr = S_OK;
+    if let Some(expected_gen) = restart_gen {
+        let pv_empty = [0u8; 24];
+        let shr = start_current_topology_sync(
+            &obj.state,
+            &Guid::ZERO,
+            pv_empty.as_ptr(),
+            0,
+            Some(expected_gen),
+        );
+        if shr < 0 {
+            {
+                let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.shutdown && st.op_gen == expected_gen {
+                    st.run_state = SessionRunState::Stopped;
+                }
+            }
+            emit_session_event(eq, ME_ERROR, shr, std::ptr::null_mut(), None);
+            final_hr = shr;
+        }
+    }
     com_call_release(eq);
-    S_OK
+    final_hr
 }
 
 unsafe extern "win64" fn session_clear_topologies(this: usize) -> HRESULT {

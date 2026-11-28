@@ -902,6 +902,17 @@ fn sample_grabber_sink_activate_and_media_session_end_to_end_pipeline() {
         com_call_release(full_t);
 
         let mut ev: *mut c_void = std::ptr::null_mut();
+        // SetTopology emits MESessionTopologySet (101) with the topology value, then READY.
+        assert_eq!(s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev), S_OK);
+        assert_eq!(com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0), S_OK);
+        assert_eq!(met, ME_SESSION_TOPOLOGY_SET);
+        let mut pv_val = [0u8; 24];
+        assert_eq!(com_call_slot(ev, 36, pv_val.as_mut_ptr() as u64, 0, 0), S_OK);
+        assert_eq!(std::ptr::read_unaligned(pv_val.as_ptr() as *const u16), 13u16); // VT_UNKNOWN
+        assert_eq!(std::ptr::read_unaligned(pv_val.as_ptr().add(8) as *const *mut c_void), topo);
+        let _ = crate::misc::ole32::PropVariantClear(pv_val.as_mut_ptr());
+        com_call_release(ev);
+
         assert_eq!(s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev), S_OK);
         assert_eq!(com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0), S_OK);
         assert_eq!(met, ME_SESSION_TOPOLOGY_STATUS);
@@ -1234,13 +1245,20 @@ fn media_session_advances_queued_topologies_seamlessly() {
         assert_eq!(cur_t, topo1);
         com_call_release(cur_t);
 
-        // Drain initial MF_TOPOSTATUS_READY for topo1; topo2 must NOT have emitted READY yet.
+        // Drain MESessionTopologySet(topo1), MF_TOPOSTATUS_READY(topo1), and
+        // MESessionTopologySet(topo2); topo2 must NOT have emitted MF_TOPOSTATUS_READY yet.
         let mut ev: *mut c_void = std::ptr::null_mut();
-        assert_eq!(s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev), S_OK);
         let mut met = 0u32;
-        assert_eq!(com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0), S_OK);
-        assert_eq!(met, ME_SESSION_TOPOLOGY_STATUS);
-        com_call_release(ev);
+        for expected_met in [
+            ME_SESSION_TOPOLOGY_SET,
+            ME_SESSION_TOPOLOGY_STATUS,
+            ME_SESSION_TOPOLOGY_SET,
+        ] {
+            assert_eq!(s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev), S_OK);
+            assert_eq!(com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0), S_OK);
+            assert_eq!(met, expected_met);
+            com_call_release(ev);
+        }
         assert_eq!(s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev), crate::misc::mfplat::MF_E_NO_EVENTS_AVAILABLE);
 
         // Start playback: topo1 runs to completion, seamlessly promotes topo2, runs topo2,
@@ -1831,6 +1849,333 @@ fn media_session_propagates_source_pause_failure_without_faking_paused_state() {
             assert_eq!(s_shutdown(sess), S_OK);
             com_call_release(sess);
             for p in [topo, src, pd, sd, act, cb] {
+                com_call_release(p);
+            }
+        }
+
+        com_call_release(mt);
+    }
+}
+
+#[test]
+fn media_session_immediate_topology_replacement_restarts_playback() {
+    unsafe {
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+        let pv_empty = [0u8; 24];
+
+        // 1. Off-pump SetTopology(MFSESSION_SETTOPOLOGY_IMMEDIATE, topo2) while topo1 is actively
+        //    playing: stops topo1, emits MESessionTopologySet + READY for topo2, and immediately
+        //    starts topo2 without requiring another Start() call.
+        {
+            #[repr(C)]
+            struct GateCb {
+                vtbl: *const usize,
+                refs: AtomicU32,
+                gate: Arc<(Mutex<(bool, bool)>, Condvar)>, // (saw_first, proceed)
+                samples_seen: AtomicU32,
+            }
+            unsafe extern "win64" fn g_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+                write_null_out(ppv);
+                let g = read_guid(riid).unwrap();
+                if g == IID_IUnknown || g == IID_IMFClockStateSink || g == IID_IMFSampleGrabberSinkCallback {
+                    (&*(this as *const GateCb)).refs.fetch_add(1, Ordering::AcqRel);
+                    std::ptr::write_unaligned(ppv, this as *mut c_void);
+                    return S_OK;
+                }
+                E_NOINTERFACE
+            }
+            unsafe extern "win64" fn g_add_ref(this: usize) -> u32 {
+                (&*(this as *const GateCb)).refs.fetch_add(1, Ordering::AcqRel) + 1
+            }
+            unsafe extern "win64" fn g_release(this: usize) -> u32 {
+                let c = &*(this as *const GateCb);
+                let prev = c.refs.fetch_sub(1, Ordering::Release);
+                if prev == 1 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    drop(Box::from_raw(this as *mut GateCb));
+                    0
+                } else {
+                    prev.saturating_sub(1)
+                }
+            }
+            unsafe extern "win64" fn g_on_process(
+                this: usize,
+                _m: *const Guid,
+                _f: u32,
+                _t: i64,
+                _d: i64,
+                _b: *const u8,
+                _l: u32,
+            ) -> HRESULT {
+                let c = &*(this as *const GateCb);
+                let n = c.samples_seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let (m, cv) = &*c.gate;
+                    let mut st = m.lock().unwrap();
+                    st.0 = true;
+                    cv.notify_all();
+                    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !st.1 {
+                        let rem = dl.saturating_duration_since(std::time::Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (ns, _) = cv.wait_timeout(st, rem).unwrap();
+                        st = ns;
+                    }
+                }
+                S_OK
+            }
+            unsafe extern "win64" fn g_on_shutdown(_this: usize) -> HRESULT {
+                S_OK
+            }
+            static G_VTBL: OnceLock<[usize; 11]> = OnceLock::new();
+            let vtbl = G_VTBL.get_or_init(|| {
+                register_vtable([
+                    g_qi as *const () as usize,
+                    g_add_ref as *const () as usize,
+                    g_release as *const () as usize,
+                    rgcb_noop2 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop_rate as *const () as usize,
+                    rgcb_noop_clk as *const () as usize,
+                    g_on_process as *const () as usize,
+                    g_on_shutdown as *const () as usize,
+                ])
+            });
+            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            let cb1_raw = Box::into_raw(Box::new(GateCb {
+                vtbl: vtbl.as_ptr(),
+                refs: AtomicU32::new(1),
+                gate: Arc::clone(&gate),
+                samples_seen: AtomicU32::new(0),
+            }));
+            let cb1 = cb1_raw as *mut c_void;
+            let (cb2, log2) = make_grabber_callback();
+
+            let (topo1, src1, pd1, sd1, act1) = build_single_stream_topology(
+                mt,
+                cb1,
+                vec![
+                    make_sample_with_bytes(&[0xA1], 0, 10, 10),
+                    make_sample_with_bytes(&[0xA2], 0, 20, 10),
+                ],
+            );
+            let (topo2, src2, pd2, sd2, act2) = build_single_stream_topology(
+                mt,
+                cb2,
+                vec![
+                    make_sample_with_bytes(&[0xB1], 0, 30, 10),
+                    make_sample_with_bytes(&[0xB2], 0, 40, 10),
+                ],
+            );
+
+            let mut sess: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+            let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+                vslot(sess, 7);
+            let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+                vslot(sess, 9);
+            let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+            assert_eq!(s_set_topo(sess, 0, topo1), S_OK);
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+
+            // Wait until topo1 is parked mid-playback inside OnProcessSample(sample 1), then
+            // unblock the gate asynchronously after 15ms so SetTopology(IMMEDIATE, topo2) is
+            // guaranteed to run while topo1 is still actively playing!
+            {
+                let (m, cv) = &*gate;
+                let mut st = m.lock().unwrap();
+                let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !st.0 {
+                    let rem = dl.saturating_duration_since(std::time::Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for topo1 sample 1");
+                    let (ns, _) = cv.wait_timeout(st, rem).unwrap();
+                    st = ns;
+                }
+            }
+            let gate_unblock = Arc::clone(&gate);
+            let unblocker = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                let (m, cv) = &*gate_unblock;
+                m.lock().unwrap().1 = true;
+                cv.notify_all();
+            });
+
+            assert_eq!(s_set_topo(sess, MFSESSION_SETTOPOLOGY_IMMEDIATE, topo2), S_OK);
+            unblocker.join().unwrap();
+            // Do NOT call s_start again — topo2 must run automatically to MESessionEnded!
+            wait_for_session_event(sess, ME_SESSION_ENDED);
+            assert_eq!(
+                (*cb1_raw).samples_seen.load(Ordering::SeqCst),
+                1,
+                "topo1 should have been interrupted after sample 1"
+            );
+
+            {
+                let g2 = log2.0.lock().unwrap();
+                let payloads: Vec<Vec<u8>> = g2.samples.iter().map(|s| s.4.clone()).collect();
+                assert_eq!(payloads, vec![vec![0xB1], vec![0xB2]]);
+                assert_eq!(g2.started, 1);
+            }
+
+            assert_eq!(s_shutdown(sess), S_OK);
+            com_call_release(sess);
+            for p in [
+                topo1, src1, pd1, sd1, act1, cb1,
+                topo2, src2, pd2, sd2, act2, cb2,
+            ] {
+                com_call_release(p);
+            }
+        }
+
+        // 2. Re-entrant SetTopology(MFSESSION_SETTOPOLOGY_IMMEDIATE, topo2) from INSIDE topo1's
+        //    OnProcessSample callback: defers cleanly without deadlock and restarts topo2!
+        {
+            #[repr(C)]
+            struct SwapCb {
+                vtbl: *const usize,
+                refs: AtomicU32,
+                session: Mutex<usize>,
+                next_topo: Mutex<usize>,
+                fired: AtomicU32,
+                samples_seen: AtomicU32,
+            }
+            unsafe extern "win64" fn sw_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+                write_null_out(ppv);
+                let g = read_guid(riid).unwrap();
+                if g == IID_IUnknown || g == IID_IMFClockStateSink || g == IID_IMFSampleGrabberSinkCallback {
+                    (&*(this as *const SwapCb)).refs.fetch_add(1, Ordering::AcqRel);
+                    std::ptr::write_unaligned(ppv, this as *mut c_void);
+                    return S_OK;
+                }
+                E_NOINTERFACE
+            }
+            unsafe extern "win64" fn sw_add_ref(this: usize) -> u32 {
+                (&*(this as *const SwapCb)).refs.fetch_add(1, Ordering::AcqRel) + 1
+            }
+            unsafe extern "win64" fn sw_release(this: usize) -> u32 {
+                let c = &*(this as *const SwapCb);
+                let prev = c.refs.fetch_sub(1, Ordering::Release);
+                if prev == 1 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    drop(Box::from_raw(this as *mut SwapCb));
+                    0
+                } else {
+                    prev.saturating_sub(1)
+                }
+            }
+            unsafe extern "win64" fn sw_on_process(
+                this: usize,
+                _m: *const Guid,
+                _f: u32,
+                _t: i64,
+                _d: i64,
+                _b: *const u8,
+                _l: u32,
+            ) -> HRESULT {
+                let c = &*(this as *const SwapCb);
+                c.samples_seen.fetch_add(1, Ordering::SeqCst);
+                if c.fired.swap(1, Ordering::SeqCst) == 0 {
+                    let sess = *c.session.lock().unwrap();
+                    let next = *c.next_topo.lock().unwrap();
+                    let hr = com_call_slot(
+                        sess as *mut c_void,
+                        7, // SetTopology
+                        MFSESSION_SETTOPOLOGY_IMMEDIATE as u64,
+                        next as u64,
+                        0,
+                    );
+                    assert_eq!(hr, S_OK);
+                }
+                S_OK
+            }
+            unsafe extern "win64" fn sw_on_shutdown(_this: usize) -> HRESULT {
+                S_OK
+            }
+            static SW_VTBL: OnceLock<[usize; 11]> = OnceLock::new();
+            let vtbl = SW_VTBL.get_or_init(|| {
+                register_vtable([
+                    sw_qi as *const () as usize,
+                    sw_add_ref as *const () as usize,
+                    sw_release as *const () as usize,
+                    rgcb_noop2 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop_rate as *const () as usize,
+                    rgcb_noop_clk as *const () as usize,
+                    sw_on_process as *const () as usize,
+                    sw_on_shutdown as *const () as usize,
+                ])
+            });
+            let cb1_raw = Box::into_raw(Box::new(SwapCb {
+                vtbl: vtbl.as_ptr(),
+                refs: AtomicU32::new(1),
+                session: Mutex::new(0),
+                next_topo: Mutex::new(0),
+                fired: AtomicU32::new(0),
+                samples_seen: AtomicU32::new(0),
+            }));
+            let cb1 = cb1_raw as *mut c_void;
+            let (cb2, log2) = make_grabber_callback();
+
+            let (topo1, src1, pd1, sd1, act1) = build_single_stream_topology(
+                mt,
+                cb1,
+                vec![
+                    make_sample_with_bytes(&[0xC1], 0, 10, 10),
+                    make_sample_with_bytes(&[0xC2], 0, 20, 10),
+                    make_sample_with_bytes(&[0xC3], 0, 30, 10),
+                ],
+            );
+            let (topo2, src2, pd2, sd2, act2) = build_single_stream_topology(
+                mt,
+                cb2,
+                vec![
+                    make_sample_with_bytes(&[0xD1], 0, 40, 10),
+                    make_sample_with_bytes(&[0xD2], 0, 50, 10),
+                ],
+            );
+
+            let mut sess: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+            *(*cb1_raw).session.lock().unwrap() = sess as usize;
+            *(*cb1_raw).next_topo.lock().unwrap() = topo2 as usize;
+
+            let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+                vslot(sess, 7);
+            let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+                vslot(sess, 9);
+            let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+            assert_eq!(s_set_topo(sess, 0, topo1), S_OK);
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+
+            // topo1 swaps to topo2 inside sample 1; topo2 runs automatically to MESessionEnded!
+            wait_for_session_event(sess, ME_SESSION_ENDED);
+            assert_eq!((*cb1_raw).samples_seen.load(Ordering::SeqCst), 1);
+            {
+                let g2 = log2.0.lock().unwrap();
+                let payloads: Vec<Vec<u8>> = g2.samples.iter().map(|s| s.4.clone()).collect();
+                assert_eq!(payloads, vec![vec![0xD1], vec![0xD2]]);
+                assert_eq!(g2.started, 1);
+            }
+
+            assert_eq!(s_shutdown(sess), S_OK);
+            com_call_release(sess);
+            for p in [
+                topo1, src1, pd1, sd1, act1, cb1,
+                topo2, src2, pd2, sd2, act2, cb2,
+            ] {
                 com_call_release(p);
             }
         }

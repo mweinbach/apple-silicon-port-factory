@@ -48,6 +48,7 @@ pub const PRESENTATION_CURRENT_POSITION: i64 = i64::MAX;
 
 // Media Session & Stream Sink MediaEventType values (mfobjects.h)
 pub const ME_ERROR: u32 = 1;
+pub const ME_SESSION_TOPOLOGY_SET: u32 = 101;
 pub const ME_SESSION_TOPOLOGIES_CLEARED: u32 = 102;
 pub const ME_SESSION_STARTED: u32 = 103;
 pub const ME_SESSION_PAUSED: u32 = 104;
