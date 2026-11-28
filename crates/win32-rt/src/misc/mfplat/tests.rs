@@ -1069,6 +1069,232 @@ fn work_queue_put_work_item_and_custom_queue() {
             }
         }
         com_call_release(bcb);
+
+        // MFInvokeCallback must dispatch asynchronously on the callback's requested work queue
+        // rather than reentering synchronously on the caller's thread, and must also accept
+        // custom guest MFASYNCRESULT implementations (64-byte public layout).
+        let producer_lock = std::sync::Arc::new(std::sync::Mutex::new(false));
+        let invoke_done = std::sync::Arc::new((
+            std::sync::Mutex::new(Option::<std::thread::ThreadId>::None),
+            std::sync::Condvar::new(),
+        ));
+
+        #[repr(C)]
+        struct LockAwareCallback {
+            vtbl: *const usize,
+            refs: std::sync::atomic::AtomicU32,
+            queue: u32,
+            producer_lock: std::sync::Arc<std::sync::Mutex<bool>>,
+            invoke_done: std::sync::Arc<(
+                std::sync::Mutex<Option<std::thread::ThreadId>>,
+                std::sync::Condvar,
+            )>,
+        }
+        unsafe extern "win64" fn la_qi(
+            this: usize,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if ppv.is_null() {
+                return crate::types::E_POINTER;
+            }
+            std::ptr::write_unaligned(ppv, std::ptr::null_mut());
+            let g = crate::com::read_guid(riid).unwrap();
+            if g == IID_IUnknown || g == IID_IMFAsyncCallback {
+                let cb = &*(this as *const LockAwareCallback);
+                cb.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::ptr::write_unaligned(ppv, this as *mut c_void);
+                return S_OK;
+            }
+            crate::types::E_NOINTERFACE
+        }
+        unsafe extern "win64" fn la_add_ref(this: usize) -> u32 {
+            let cb = &*(this as *const LockAwareCallback);
+            cb.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        }
+        unsafe extern "win64" fn la_release(this: usize) -> u32 {
+            let cb = &*(this as *const LockAwareCallback);
+            let prev = cb.refs.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                drop(Box::from_raw(this as *mut LockAwareCallback));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn la_get_params(
+            this: usize,
+            pflags: *mut u32,
+            pqueue: *mut u32,
+        ) -> HRESULT {
+            let cb = &*(this as *const LockAwareCallback);
+            if !pflags.is_null() {
+                std::ptr::write_unaligned(pflags, 0);
+            }
+            if !pqueue.is_null() {
+                std::ptr::write_unaligned(pqueue, cb.queue);
+            }
+            S_OK
+        }
+        unsafe extern "win64" fn la_invoke(this: usize, _ar: *mut c_void) -> HRESULT {
+            let cb = &*(this as *const LockAwareCallback);
+            // Acquiring producer_lock would deadlock if MFInvokeCallback ran synchronously
+            // while the producer still holds it!
+            let mut flag = cb.producer_lock.lock().unwrap();
+            *flag = true;
+            drop(flag);
+            let (m, cv) = &*cb.invoke_done;
+            *m.lock().unwrap() = Some(std::thread::current().id());
+            cv.notify_all();
+            S_OK
+        }
+        static LA_VTBL: std::sync::OnceLock<[usize; 5]> = std::sync::OnceLock::new();
+        let la_vtbl = LA_VTBL.get_or_init(|| {
+            crate::com::register_vtable([
+                la_qi as *const () as usize,
+                la_add_ref as *const () as usize,
+                la_release as *const () as usize,
+                la_get_params as *const () as usize,
+                la_invoke as *const () as usize,
+            ])
+        });
+
+        let mut custom_q = 0u32;
+        assert_eq!(MFAllocateWorkQueue(&mut custom_q), S_OK);
+        let la_cb = Box::into_raw(Box::new(LockAwareCallback {
+            vtbl: la_vtbl.as_ptr(),
+            refs: std::sync::atomic::AtomicU32::new(1),
+            queue: custom_q,
+            producer_lock: std::sync::Arc::clone(&producer_lock),
+            invoke_done: std::sync::Arc::clone(&invoke_done),
+        })) as *mut c_void;
+
+        // Custom foreign MFASYNCRESULT (not allocated by MFCreateAsyncResult) using the
+        // documented 64-byte public layout + custom vtable + completion hEvent.
+        #[repr(C)]
+        struct CustomGuestAsyncResult {
+            vtbl: *const usize,
+            overlapped: [u8; 32],
+            p_callback: usize,
+            hr_status_result: HRESULT,
+            dw_bytes_transferred: u32,
+            h_event: usize,
+            refs: std::sync::atomic::AtomicU32,
+        }
+        unsafe extern "win64" fn custom_ar_qi(
+            this: usize,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if ppv.is_null() {
+                return crate::types::E_POINTER;
+            }
+            std::ptr::write_unaligned(ppv, std::ptr::null_mut());
+            let g = crate::com::read_guid(riid).unwrap();
+            if g == IID_IUnknown || g == IID_IMFAsyncResult {
+                let ar = &*(this as *const CustomGuestAsyncResult);
+                ar.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::ptr::write_unaligned(ppv, this as *mut c_void);
+                return S_OK;
+            }
+            crate::types::E_NOINTERFACE
+        }
+        unsafe extern "win64" fn custom_ar_add_ref(this: usize) -> u32 {
+            let ar = &*(this as *const CustomGuestAsyncResult);
+            ar.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        }
+        unsafe extern "win64" fn custom_ar_release(this: usize) -> u32 {
+            let ar = &*(this as *const CustomGuestAsyncResult);
+            let prev = ar.refs.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                drop(Box::from_raw(this as *mut CustomGuestAsyncResult));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn custom_ar_get_state(_this: usize, out: *mut *mut c_void) -> HRESULT {
+            if !out.is_null() {
+                std::ptr::write_unaligned(out, std::ptr::null_mut());
+            }
+            crate::types::E_POINTER
+        }
+        unsafe extern "win64" fn custom_ar_get_status(this: usize) -> HRESULT {
+            (&*(this as *const CustomGuestAsyncResult)).hr_status_result
+        }
+        unsafe extern "win64" fn custom_ar_set_status(this: usize, hr: HRESULT) -> HRESULT {
+            (*(this as *mut CustomGuestAsyncResult)).hr_status_result = hr;
+            S_OK
+        }
+        unsafe extern "win64" fn custom_ar_get_obj(_this: usize, out: *mut *mut c_void) -> HRESULT {
+            if !out.is_null() {
+                std::ptr::write_unaligned(out, std::ptr::null_mut());
+            }
+            crate::types::E_POINTER
+        }
+        unsafe extern "win64" fn custom_ar_get_state_no_ref(_this: usize) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        static CUSTOM_AR_VTBL: std::sync::OnceLock<[usize; 8]> = std::sync::OnceLock::new();
+        let car_vtbl = CUSTOM_AR_VTBL.get_or_init(|| {
+            crate::com::register_vtable([
+                custom_ar_qi as *const () as usize,
+                custom_ar_add_ref as *const () as usize,
+                custom_ar_release as *const () as usize,
+                custom_ar_get_state as *const () as usize,
+                custom_ar_get_status as *const () as usize,
+                custom_ar_set_status as *const () as usize,
+                custom_ar_get_obj as *const () as usize,
+                custom_ar_get_state_no_ref as *const () as usize,
+            ])
+        });
+
+        let ev_handle = crate::kernel32::threads::CreateEventW(
+            std::ptr::null_mut(),
+            TRUE,
+            FALSE,
+            std::ptr::null(),
+        );
+        assert!(!ev_handle.is_null());
+        let custom_ar = Box::into_raw(Box::new(CustomGuestAsyncResult {
+            vtbl: car_vtbl.as_ptr(),
+            overlapped: [0u8; 32],
+            p_callback: la_cb as usize,
+            hr_status_result: S_OK,
+            dw_bytes_transferred: 0,
+            h_event: ev_handle as usize,
+            refs: std::sync::atomic::AtomicU32::new(1),
+        })) as *mut c_void;
+
+        // Hold producer_lock across MFInvokeCallback: succeeds only because dispatch is async.
+        {
+            let _guard = producer_lock.lock().unwrap();
+            assert_eq!(MFInvokeCallback(custom_ar), S_OK);
+        }
+        let caller_tid = std::thread::current().id();
+        let worker_tid = {
+            let (m, cv) = &*invoke_done;
+            let mut g = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.is_none() {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for MFInvokeCallback on custom MFASYNCRESULT");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            g.take().unwrap()
+        };
+        assert_ne!(worker_tid, caller_tid, "MFInvokeCallback must run on a work-queue thread");
+        assert_eq!(*producer_lock.lock().unwrap(), true);
+        // Completion hEvent on custom MFASYNCRESULT must also be signaled.
+        assert_eq!(crate::kernel32::threads::WaitForSingleObject(ev_handle, 5000), 0);
+
+        assert_eq!(crate::kernel32::threads::CloseHandle(ev_handle), TRUE);
+        assert_eq!(MFUnlockWorkQueue(custom_q), S_OK);
+        com_call_release(custom_ar);
+        com_call_release(la_cb);
     }
 }
 

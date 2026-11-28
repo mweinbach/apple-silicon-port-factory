@@ -3,14 +3,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::com::{
     com_call_add_ref, com_call_release, com_call_slot, read_guid, register_vtable,
     warn_qi_failed_once, write_null_out, Guid, IID_IUnknown,
 };
-use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, S_OK};
+use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HANDLE, HRESULT, S_OK};
 
 use super::{
     IID_IMFAsyncResult, MFASYNC_CALLBACK_QUEUE_IO, MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION,
@@ -19,8 +19,23 @@ use super::{
 };
 
 // ============================================================================
-// IMFAsyncResult (slots 0..8)
+// IMFAsyncResult / MFASYNCRESULT (slots 0..8)
 // ============================================================================
+
+/// Public Win64 `MFASYNCRESULT` layout (mfapi.h, 64 bytes):
+/// `+0x00` vtbl, `+0x08` OVERLAPPED (32B), `+0x28` pCallback, `+0x30` hrStatusResult,
+/// `+0x34` dwBytesTransferred, `+0x38` hEvent.
+#[repr(C)]
+struct MfAsyncResultHeader {
+    vtbl: *const usize,
+    overlapped: [u8; 32],
+    p_callback: usize,
+    hr_status_result: AtomicI32,
+    dw_bytes_transferred: u32,
+    h_event: AtomicUsize,
+}
+
+const _: () = assert!(std::mem::size_of::<MfAsyncResultHeader>() == 64);
 
 struct AsyncResultInner {
     status: HRESULT,
@@ -31,7 +46,9 @@ struct AsyncResultInner {
 
 #[repr(C)]
 struct AsyncResultObj {
-    vtbl: *const usize,
+    /// Exact public `MFASYNCRESULT` prefix so callers casting `IMFAsyncResult*` to
+    /// `MFASYNCRESULT*` observe the documented Windows offsets.
+    pub_hdr: MfAsyncResultHeader,
     refs: AtomicU32,
     inner: Mutex<AsyncResultInner>,
 }
@@ -143,7 +160,9 @@ unsafe extern "win64" fn async_res_set_status(this: usize, hr: HRESULT) -> HRESU
     let Some(r) = async_res_ref(this) else {
         return E_INVALIDARG;
     };
-    r.inner.lock().unwrap_or_else(|e| e.into_inner()).status = hr;
+    let mut inner = r.inner.lock().unwrap_or_else(|e| e.into_inner());
+    inner.status = hr;
+    r.pub_hdr.hr_status_result.store(hr, Ordering::Release);
     S_OK
 }
 
@@ -214,23 +233,60 @@ pub(super) unsafe fn async_result_set_object(async_res: *mut c_void, obj: *mut c
     true
 }
 
-/// Internal helper: extract an AddRef'd `IMFAsyncCallback*` from one of our `AsyncResultObj`s.
-unsafe fn async_result_get_callback(async_res: *mut c_void) -> Option<usize> {
+/// Extracted completion target for any `IMFAsyncResult*` (both our `AsyncResultObj`
+/// and foreign guest `MFASYNCRESULT` implementations).
+struct AsyncTarget {
+    /// AddRef'd `IMFAsyncCallback*` (0 if none).
+    callback: usize,
+    /// Optional Win32 event handle from `MFASYNCRESULT::hEvent` (0 if none).
+    h_event: usize,
+}
+
+/// Read `(pCallback [AddRef'd], hEvent)` from either our `AsyncResultObj` or a custom
+/// guest `MFASYNCRESULT` struct using fault-safe reads.
+unsafe fn extract_async_target(async_res: *mut c_void) -> Option<AsyncTarget> {
     if async_res.is_null() {
         return None;
     }
-    let vt = std::ptr::read_unaligned(async_res as *const *const usize);
-    if vt != async_result_vtable().as_ptr() {
+    let mut vt_bytes = [0u8; 8];
+    if !crate::crash::safe_read(async_res as usize as u64, &mut vt_bytes) {
         return None;
     }
-    let r = &*(async_res as *const AsyncResultObj);
-    let inner = r.inner.lock().unwrap_or_else(|e| e.into_inner());
-    if inner.callback != 0 {
-        com_call_add_ref(inner.callback as *mut c_void);
-        Some(inner.callback)
-    } else {
-        None
+    let vt = usize::from_ne_bytes(vt_bytes) as *const usize;
+    if vt == async_result_vtable().as_ptr() {
+        let r = &*(async_res as *const AsyncResultObj);
+        let inner = r.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cb = inner.callback;
+        if cb != 0 {
+            com_call_add_ref(cb as *mut c_void);
+        }
+        let h_event = r.pub_hdr.h_event.load(Ordering::Acquire);
+        if cb == 0 && h_event == 0 {
+            return None;
+        }
+        return Some(AsyncTarget {
+            callback: cb,
+            h_event,
+        });
     }
+
+    // Foreign guest MFASYNCRESULT layout: pCallback at +0x28, hEvent at +0x38.
+    let mut hdr_bytes = [0u8; 64];
+    if !crate::crash::safe_read(async_res as usize as u64, &mut hdr_bytes) {
+        return None;
+    }
+    let cb = usize::from_le_bytes(hdr_bytes[0x28..0x30].try_into().ok()?);
+    let h_event = usize::from_le_bytes(hdr_bytes[0x38..0x40].try_into().ok()?);
+    if cb == 0 && h_event == 0 {
+        return None;
+    }
+    if cb != 0 {
+        com_call_add_ref(cb as *mut c_void);
+    }
+    Some(AsyncTarget {
+        callback: cb,
+        h_event,
+    })
 }
 
 pub(super) unsafe fn create_async_result(
@@ -253,7 +309,14 @@ pub(super) unsafe fn create_async_result(
         com_call_add_ref(punk_state);
     }
     let obj = Box::new(AsyncResultObj {
-        vtbl: async_result_vtable().as_ptr(),
+        pub_hdr: MfAsyncResultHeader {
+            vtbl: async_result_vtable().as_ptr(),
+            overlapped: [0u8; 32],
+            p_callback: p_callback as usize,
+            hr_status_result: AtomicI32::new(S_OK),
+            dw_bytes_transferred: 0,
+            h_event: AtomicUsize::new(0),
+        },
         refs: AtomicU32::new(1),
         inner: Mutex::new(AsyncResultInner {
             status: S_OK,
@@ -266,17 +329,47 @@ pub(super) unsafe fn create_async_result(
     S_OK
 }
 
+/// Direct callback/event execution performed on the work-queue worker thread.
+unsafe fn invoke_callback_direct(p_async_result: *mut c_void) -> HRESULT {
+    if p_async_result.is_null() {
+        return E_POINTER;
+    }
+    let Some(target) = extract_async_target(p_async_result) else {
+        return E_INVALIDARG;
+    };
+    let mut hr = S_OK;
+    if target.callback != 0 {
+        // IMFAsyncCallback::Invoke is vtable slot 4.
+        hr = com_call_slot(target.callback as *mut c_void, 4, p_async_result as u64, 0, 0);
+        com_call_release(target.callback as *mut c_void);
+    }
+    if target.h_event != 0 {
+        let _ = crate::kernel32::threads::SetEvent(target.h_event as HANDLE);
+    }
+    hr
+}
+
+/// Exported `MFInvokeCallback(IMFAsyncResult *pAsyncResult)`:
+/// Per Microsoft Learn, dispatches the callback asynchronously on the work queue requested
+/// by `IMFAsyncCallback::GetParameters` (defaulting to `MFASYNC_CALLBACK_QUEUE_STANDARD`),
+/// or signals `MFASYNCRESULT::hEvent` when no callback is present.
 pub(super) unsafe fn invoke_callback(p_async_result: *mut c_void) -> HRESULT {
     if p_async_result.is_null() {
         return E_POINTER;
     }
-    let Some(cb) = async_result_get_callback(p_async_result) else {
+    let Some(target) = extract_async_target(p_async_result) else {
         return E_INVALIDARG;
     };
-    // IMFAsyncCallback::Invoke is vtable slot 4.
-    let hr = com_call_slot(cb as *mut c_void, 4, p_async_result as u64, 0, 0);
-    com_call_release(cb as *mut c_void);
-    hr
+    if target.callback != 0 {
+        let queue_id = callback_preferred_queue(target.callback as *mut c_void);
+        com_call_release(target.callback as *mut c_void);
+        put_work_item_ex(queue_id, p_async_result)
+    } else if target.h_event != 0 {
+        let _ = crate::kernel32::threads::SetEvent(target.h_event as HANDLE);
+        S_OK
+    } else {
+        E_INVALIDARG
+    }
 }
 
 // ============================================================================
@@ -350,7 +443,7 @@ impl WorkQueue {
                         break;
                     };
                     unsafe {
-                        let _ = invoke_callback(item as *mut c_void);
+                        let _ = invoke_callback_direct(item as *mut c_void);
                         com_call_release(item as *mut c_void);
                     }
                 }
@@ -498,11 +591,13 @@ pub(super) unsafe fn put_work_item_ex(dw_queue: u32, p_result: *mut c_void) -> H
     let Some(q) = lookup_queue(dw_queue) else {
         return MF_E_INVALID_WORKQUEUE;
     };
-    // Ensure the async result carries a callback before scheduling it.
-    let Some(cb) = async_result_get_callback(p_result) else {
+    // Ensure the async result carries a callback or completion event before scheduling it.
+    let Some(target) = extract_async_target(p_result) else {
         return E_INVALIDARG;
     };
-    com_call_release(cb as *mut c_void);
+    if target.callback != 0 {
+        com_call_release(target.callback as *mut c_void);
+    }
 
     com_call_add_ref(p_result);
     let hr = q.enqueue(p_result as usize);
