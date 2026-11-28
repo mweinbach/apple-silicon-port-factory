@@ -1109,7 +1109,12 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             .or_else(|| entry.consts_by_frame.get(&frame_idx).copied())
             .or(entry.latest_consts)
             .unwrap_or_default();
-        (opts, consts, entry.tags.clone(), entry.first_eval, !entry.logged_first_eval)
+        // Consume `eValidUntilEvaluate` tags atomically on entry so every return path
+        // (including `DLSSMode::eOff`, validation errors, and unsupported options) expires them
+        // before returning to the caller.
+        let snapshot = entry.tags.clone();
+        entry.tags.retain(|_, b| b.lifecycle != LIFECYCLE_VALID_UNTIL_EVALUATE);
+        (opts, consts, snapshot, entry.first_eval, !entry.logged_first_eval)
     };
 
     if opts.mode == 0 {
@@ -1227,17 +1232,13 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         )
     };
 
-    // Mark first evaluation complete (only when encoding succeeded) and evict
-    // `eValidUntilEvaluate` global tags so caller-destroyed resources cannot be
-    // dereferenced on a later frame.
-    {
+    // Mark first evaluation complete once encoding succeeded (`eValidUntilEvaluate` tags were
+    // already consumed on entry so every return path expires them).
+    if encoded {
         let mut st = state().lock().unwrap();
         if let Some(entry) = st.viewports.get_mut(&vp_id) {
-            if encoded {
-                entry.first_eval = false;
-                entry.logged_first_eval = true;
-            }
-            entry.tags.retain(|_, b| b.lifecycle != LIFECYCLE_VALID_UNTIL_EVALUATE);
+            entry.first_eval = false;
+            entry.logged_first_eval = true;
         }
     }
 
@@ -2264,14 +2265,14 @@ mod tests {
                     "eValidUntilEvaluate tags must survive unrelated swapchain Presents"
                 );
             }
-            // Even when `slEvaluateFeature` runs in a later Present epoch, viewport B's
-            // `eValidUntilEvaluate` color/output tags must still be retained (reaching the
-            // exposureScale / cmd check rather than being evicted by the epoch filter).
+            // When DLSS is Off (`mode = 0`), `slEvaluateFeature` succeeds as a no-op AND must
+            // still consume viewport B's `eValidUntilEvaluate` tags so caller-freed resources
+            // cannot dangle into a subsequent evaluation.
             let mut token_b: *const c_void = std::ptr::null();
             assert_eq!(slGetNewFrameToken(&mut token_b, &5), OK);
-            let mut opts_off = SlDlssOptionsV1 {
+            let mut opts_b = SlDlssOptionsV1 {
                 base: mk_base(DLSS_OPTIONS_TYPE, 1),
-                mode: 3,
+                mode: 0, // DLSSMode::eOff
                 output_width: 1920,
                 output_height: 1080,
                 sharpness: 0.0,
@@ -2288,31 +2289,32 @@ mod tests {
                 ultra_performance_preset: 0,
                 ultra_quality_preset: 0,
             };
-            // Passing null cmd after Present: if tags were preserved, we fail on null cmd
-            // while tags still exist in `entry_b` (not prematurely wiped before evaluation).
             let vp_b_ptr: *const SlBaseStructure = &vp_b as *const _ as *const SlBaseStructure;
             assert_eq!(
-                sl_dlss_set_options(&vp_b as *const _ as *const c_void, &opts_off as *const _ as *const c_void),
+                sl_dlss_set_options(&vp_b as *const _ as *const c_void, &opts_b as *const _ as *const c_void),
                 OK
             );
             assert_eq!(
                 slEvaluateFeature(K_FEATURE_DLSS, token_b, &vp_b_ptr as *const _ as *const c_void, 1, std::ptr::null_mut()),
-                ERROR_INVALID_PARAMETER
+                OK
             );
             {
                 let st = state().lock().unwrap();
                 let entry_b = st.viewports.get(&12).unwrap();
-                assert_eq!(
-                    entry_b.tags.len(),
-                    2,
-                    "epoch filter in slEvaluateFeature must not strip eValidUntilEvaluate tags"
+                assert!(
+                    entry_b.tags.is_empty(),
+                    "eValidUntilEvaluate tags must be consumed even on DLSSMode::eOff early return"
                 );
             }
-            // Non-unit DLSSOptions::exposureScale must be preserved and honestly rejected
-            // during temporal evaluation instead of silently ignored.
+
+            // Re-tag all four temporal inputs with `eValidUntilEvaluate`, advance Present on
+            // an unrelated swapchain, and confirm they survive Present and reach the
+            // non-unit `exposureScale` rejection (which must ALSO consume them before returning).
             let r_depth = mk_res(0x3000);
             let r_mv = mk_res(0x4000);
             let temporal_tags = [
+                eval_tags[0],
+                eval_tags[1],
                 SlResourceTag {
                     base: mk_base(RESOURCE_TAG_TYPE, 1),
                     resource: &r_depth,
@@ -2332,10 +2334,12 @@ mod tests {
                 slSetTag(&vp_b as *const _ as *const u32, temporal_tags.as_ptr() as *const c_void, temporal_tags.len() as u32, std::ptr::null_mut()),
                 OK
             );
-            opts_off.exposure_scale = 2.5;
-            assert!((read_dlss_options(&opts_off as *const _ as *const c_void).exposure_scale - 2.5).abs() < 1e-6);
+            crate::present::on_present(crate::present::PresentApi::D3d12, 0, 0);
+            opts_b.mode = 3; // eMaxQuality
+            opts_b.exposure_scale = 2.5;
+            assert!((read_dlss_options(&opts_b as *const _ as *const c_void).exposure_scale - 2.5).abs() < 1e-6);
             assert_eq!(
-                sl_dlss_set_options(&vp_b as *const _ as *const c_void, &opts_off as *const _ as *const c_void),
+                sl_dlss_set_options(&vp_b as *const _ as *const c_void, &opts_b as *const _ as *const c_void),
                 OK
             );
             let rc_exp = slEvaluateFeature(K_FEATURE_DLSS, token_b, &vp_b_ptr as *const _ as *const c_void, 1, std::ptr::null_mut());
@@ -2343,6 +2347,14 @@ mod tests {
                 assert_eq!(
                     rc_exp, ERROR_FEATURE_NOT_SUPPORTED,
                     "non-unit DLSSOptions::exposureScale must be rejected honestly rather than ignored"
+                );
+            }
+            {
+                let st = state().lock().unwrap();
+                let entry_b = st.viewports.get(&12).unwrap();
+                assert!(
+                    entry_b.tags.is_empty(),
+                    "eValidUntilEvaluate tags must also be consumed on error return paths"
                 );
             }
             assert_eq!(slShutdown(), OK);
