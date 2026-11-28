@@ -1928,7 +1928,19 @@ fn hatch_pixel_on(hatch: usize, x: i32, y: i32) -> bool {
     }
 }
 
-unsafe fn apply_pat_rop(bm: &BitmapData, brush: &BrushData, x: i32, y: i32, w: i32, h: i32, rop: u32) {
+#[allow(clippy::too_many_arguments)]
+unsafe fn apply_pat_rop(
+    bm: &BitmapData,
+    brush: &BrushData,
+    bk_mode: i32,
+    bk_color: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    rop: u32,
+) {
+    const TRANSPARENT: i32 = 1;
     if w == 0 || h == 0 {
         return;
     }
@@ -1942,9 +1954,23 @@ unsafe fn apply_pat_rop(bm: &BitmapData, brush: &BrushData, x: i32, y: i32, w: i
         return;
     }
     let pat = colorref_to_rgba(brush.color);
+    let bk_rgba = colorref_to_rgba(bk_color);
+    let opaque_bg = bk_mode != TRANSPARENT;
     for py in cy0..cy1 {
         for px in cx0..cx1 {
-            let pat_hit = brush.style != BS_HATCHED || hatch_pixel_on(brush.hatch, px, py);
+            let pat_rgba = if brush.style == BS_HATCHED {
+                if hatch_pixel_on(brush.hatch, px, py) {
+                    Some(pat)
+                } else if opaque_bg {
+                    Some(bk_rgba)
+                } else {
+                    None
+                }
+            } else if brush.style != BS_NULL {
+                Some(pat)
+            } else {
+                None
+            };
             match rop {
                 BLACKNESS => {
                     bm.set_rgba(px, py, [0, 0, 0, 0xFF]);
@@ -1953,14 +1979,14 @@ unsafe fn apply_pat_rop(bm: &BitmapData, brush: &BrushData, x: i32, y: i32, w: i
                     bm.set_rgba(px, py, [0xFF, 0xFF, 0xFF, 0xFF]);
                 }
                 PATCOPY => {
-                    if brush.style != BS_NULL && pat_hit {
-                        bm.set_rgba(px, py, pat);
+                    if let Some(c) = pat_rgba {
+                        bm.set_rgba(px, py, c);
                     }
                 }
                 PATINVERT => {
-                    if brush.style != BS_NULL && pat_hit {
+                    if let Some(c) = pat_rgba {
                         if let Some(d) = bm.get_rgba(px, py) {
-                            bm.set_rgba(px, py, [d[0] ^ pat[0], d[1] ^ pat[1], d[2] ^ pat[2], d[3]]);
+                            bm.set_rgba(px, py, [d[0] ^ c[0], d[1] ^ c[1], d[2] ^ c[2], d[3]]);
                         }
                     }
                 }
@@ -2006,7 +2032,7 @@ pub unsafe extern "win64" fn BitBlt(
     };
     if is_pattern_only_rop(rop) {
         let brush = resolve_brush(&m, dst_dc.brush);
-        apply_pat_rop(dst_bm, &brush, x, y, cx, cy, rop);
+        apply_pat_rop(dst_bm, &brush, dst_dc.bk_mode, dst_dc.bk_color, x, y, cx, cy, rop);
         return TRUE;
     }
     if cx <= 0 || cy <= 0 {
@@ -2228,7 +2254,7 @@ pub unsafe extern "win64" fn StretchBlt(
     };
     if is_pattern_only_rop(rop) {
         let brush = resolve_brush(&m, dst_dc.brush);
-        apply_pat_rop(dst_bm, &brush, x, y, cx, cy, rop);
+        apply_pat_rop(dst_bm, &brush, dst_dc.bk_mode, dst_dc.bk_color, x, y, cx, cy, rop);
         return TRUE;
     }
     if cx == 0 || cy == 0 || w1 == 0 || h1 == 0 {
@@ -2365,7 +2391,6 @@ pub unsafe extern "win64" fn GdiAlphaBlend(
     let dst_h = h_dest as i64;
     let src_w = w_src as i64;
     let src_h = h_src as i64;
-    let stretch_mode = dst_dc.stretch_blt_mode;
 
     // Clip to destination bounds before allocating the snapshot buffer so out-of-bounds
     // destination rects cannot cause unbounded allocations.
@@ -2388,6 +2413,7 @@ pub unsafe extern "win64" fn GdiAlphaBlend(
         let sample_y = row_lo + r as i64;
         for c in 0..tw {
             let sample_x = col_lo + c as i64;
+            // Per Windows AlphaBlend contract, all stretch modes are converted to COLORONCOLOR.
             tmp[r * tw + c] = sample_stretch_pixel(
                 src_bm,
                 x_src,
@@ -2398,7 +2424,7 @@ pub unsafe extern "win64" fn GdiAlphaBlend(
                 dst_h,
                 sample_x,
                 sample_y,
-                stretch_mode,
+                COLORONCOLOR,
             );
         }
     }
@@ -2454,7 +2480,7 @@ pub unsafe extern "win64" fn PatBlt(hdc: usize, x: i32, y: i32, w: i32, h: i32, 
         return TRUE;
     };
     let brush = resolve_brush(&m, dc.brush);
-    apply_pat_rop(bm, &brush, x, y, w, h, rop);
+    apply_pat_rop(bm, &brush, dc.bk_mode, dc.bk_color, x, y, w, h, rop);
     TRUE
 }
 
@@ -2479,7 +2505,7 @@ pub unsafe extern "win64" fn Rectangle(hdc: usize, l: i32, t: i32, r: i32, b: i3
 
     // Fill interior with selected brush (if not BS_NULL).
     if brush.style != BS_NULL {
-        apply_pat_rop(bm, &brush, x0, y0, x1 - x0, y1 - y0, PATCOPY);
+        apply_pat_rop(bm, &brush, dc.bk_mode, dc.bk_color, x0, y0, x1 - x0, y1 - y0, PATCOPY);
     }
 
     // Stroke border with selected pen (if not PS_NULL).
@@ -3416,10 +3442,21 @@ mod tests {
             let hbm = CreateDIBSection(dc, bmi.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
             let old_bm = SelectObject(dc, hbm);
             let old_br = SelectObject(dc, hb);
+            // Default OPAQUE mode paints non-hatch pixels with DC bk_color (SetBkColor).
+            let bg_red = 0x0000_00FF;
+            SetBkColor(dc, bg_red);
             assert_eq!(PatBlt(dc, 0, 0, 8, 8, BLACKNESS), TRUE);
             assert_eq!(PatBlt(dc, 0, 0, 8, 8, PATCOPY), TRUE);
             assert_eq!(GetPixel(dc, 0, 4), blue, "HS_HORIZONTAL line at y=4 must be painted");
-            assert_eq!(GetPixel(dc, 0, 0), 0x0000_0000, "non-hatch row stays background");
+            assert_eq!(GetPixel(dc, 0, 0), bg_red, "OPAQUE mode must paint hatch background with bk_color");
+
+            // TRANSPARENT mode preserves existing destination pixels between hatch lines.
+            let prev_mode = SetBkMode(dc, 1 /* TRANSPARENT */);
+            assert_eq!(prev_mode, 2 /* OPAQUE */);
+            assert_eq!(PatBlt(dc, 0, 0, 8, 8, BLACKNESS), TRUE);
+            assert_eq!(PatBlt(dc, 0, 0, 8, 8, PATCOPY), TRUE);
+            assert_eq!(GetPixel(dc, 0, 4), blue, "HS_HORIZONTAL line at y=4 must be painted");
+            assert_eq!(GetPixel(dc, 0, 0), 0x0000_0000, "TRANSPARENT mode preserves destination pixels");
 
             // SetBitmapBits writes top-down rows into bottom-up DIB cleanly.
             let mut raw_rows = vec![0u8; 8 * 8 * 4];

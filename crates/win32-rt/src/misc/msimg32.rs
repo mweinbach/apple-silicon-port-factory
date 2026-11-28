@@ -93,6 +93,20 @@ mod tests {
             assert!((199..=201).contains(&g2), "expected G~200, got {g2}");
             assert!((99..=101).contains(&b2), "expected B~100, got {b2}");
 
+            // Shrinking always uses COLORONCOLOR regardless of destination DC's stretch mode
+            // (default BLACKONWHITE would otherwise bitwise-AND white+black to black; HALFTONE
+            // would otherwise average to mid-gray).
+            SetPixel(src_dc, 0, 2, 0x00FF_FFFF); // white
+            SetPixel(src_dc, 1, 2, 0x0000_0000); // black
+            SetPixel(dst_dc, 0, 2, 0x0000_0000);
+            let ftn_opaque = 255u32 << 16; // SCA=255, format=0
+            assert_eq!(AlphaBlend(dst_dc, 0, 2, 1, 1, src_dc, 0, 2, 2, 1, ftn_opaque), TRUE);
+            assert_eq!(GetPixel(dst_dc, 0, 2), 0x00FF_FFFF, "default BLACKONWHITE DC must still sample COLORONCOLOR");
+            crate::misc::gdi32::SetStretchBltMode(dst_dc, 4 /* HALFTONE */);
+            SetPixel(dst_dc, 0, 2, 0x0000_0000);
+            assert_eq!(AlphaBlend(dst_dc, 0, 2, 1, 1, src_dc, 0, 2, 2, 1, ftn_opaque), TRUE);
+            assert_eq!(GetPixel(dst_dc, 0, 2), 0x00FF_FFFF, "HALFTONE DC must still sample COLORONCOLOR");
+
             // Invalid BlendOp, BlendFlags, negative size, or out-of-bounds src rect must fail cleanly.
             assert_eq!(AlphaBlend(dst_dc, 0, 0, 1, 1, src_dc, 0, 0, 1, 1, 1), FALSE);
             assert_eq!(AlphaBlend(dst_dc, 0, 0, -1, 1, src_dc, 0, 0, 1, 1, ftn_const_half), FALSE);
