@@ -223,6 +223,7 @@ struct GrabberLog {
     stopped: usize,
     restarted: usize,
     shutdown: usize,
+    rates: Vec<(i64, f32)>,
     samples: Vec<(Guid, u32, i64, i64, Vec<u8>)>,
 }
 
@@ -289,7 +290,10 @@ unsafe extern "win64" fn gcb_on_restart(this: usize, _sys: i64) -> HRESULT {
     cb.log.1.notify_all();
     S_OK
 }
-unsafe extern "win64" fn gcb_on_rate(_this: usize, _sys: i64, _rate: f32) -> HRESULT {
+unsafe extern "win64" fn gcb_on_rate(this: usize, sys: i64, rate: f32) -> HRESULT {
+    let cb = &*(this as *const TestGrabberCallback);
+    cb.log.0.lock().unwrap().rates.push((sys, rate));
+    cb.log.1.notify_all();
     S_OK
 }
 unsafe extern "win64" fn gcb_on_set_clock(this: usize, _clk: *mut c_void) -> HRESULT {
@@ -2463,5 +2467,93 @@ fn presentation_clock_honors_installed_time_source_and_validates_contract() {
         com_call_release(clk);
         assert_eq!(com_call_slot(sess, 13, 0, 0, 0), S_OK);
         com_call_release(sess);
+    }
+}
+
+#[test]
+fn sample_grabber_on_clock_set_rate_bridges_f32_both_directions() {
+    use super::sample_grabber::cs_on_clock_set_rate;
+
+    unsafe {
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+
+        let (cb, log) = make_grabber_callback();
+        let mut act: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateSampleGrabberSinkActivate(mt, cb, &mut act), S_OK);
+        let activate_obj: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+            vslot(act, 33);
+        let mut sink: *mut c_void = std::ptr::null_mut();
+        assert_eq!(activate_obj(act, &IID_IMFMediaSink, &mut sink), S_OK);
+
+        let mut clock_sink: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_qi(sink, &IID_IMFClockStateSink, &mut clock_sink), S_OK);
+
+        // 1. Verify slot 7 is registered via `bridge_entry!(cs_on_clock_set_rate)` so Win64
+        //    `xmm2` is decoded properly on Apple Silicon.
+        let vt = std::ptr::read_unaligned(clock_sink as *const *const usize);
+        let slot7 = std::ptr::read_unaligned(vt.add(7));
+        assert_eq!(slot7, crate::bridge_entry!(cs_on_clock_set_rate) as usize);
+
+        // 2. Incoming direction: invoke slot 7 via `call_guest8_xmm` (putting `1.75f32` ONLY in
+        //    `xmm[2]`, with `r8 = 0` to prove `xmm2` is read rather than integer slot 3) and
+        //    verify `TestGrabberCallback::gcb_on_rate` receives `(999_000, 1.75f32)`.
+        let (hr1, _) = crate::call_guest8_xmm(
+            slot7,
+            clock_sink as u64,
+            999_000u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            [0, 0, (1.75f32).to_bits() as u128, 0],
+        );
+        assert_eq!(hr1 as HRESULT, S_OK);
+        assert_eq!(log.0.lock().unwrap().rates, vec![(999_000, 1.75f32)]);
+
+        // 3. Outgoing direction: install a scoped XMM guest dispatcher and verify forwarding to a
+        //    guest `IMFSampleGrabberSinkCallback::OnClockSetRate` delivers `-0.5f32` in `xmm[2]`
+        //    and preserves the callback's HRESULT.
+        static CAPTURED: Mutex<Option<(u64, u64, u64, [u128; 4])>> = Mutex::new(None);
+        unsafe fn fake_xmm_dispatch(
+            addr: u64,
+            rcx: u64,
+            rdx: u64,
+            _r8: u64,
+            _r9: u64,
+            _a5: u64,
+            _a6: u64,
+            _a7: u64,
+            _a8: u64,
+            xmm: [u128; 4],
+        ) -> (u64, u128) {
+            *CAPTURED.lock().unwrap() = Some((addr, rcx, rdx, xmm));
+            (E_FAIL as u32 as u64, 0)
+        }
+        let cb_vtbl = std::ptr::read_unaligned(cb as *const *const usize);
+        let expected_cb_slot7 = std::ptr::read_unaligned(cb_vtbl.add(7)) as u64;
+        {
+            let _guard = crate::tests::install_test_guest_xmm_dispatcher(Some(fake_xmm_dispatch));
+            let hr2 = cs_on_clock_set_rate(clock_sink as usize, 123_456, -0.5f32);
+            assert_eq!(hr2, E_FAIL);
+        }
+        let (got_addr, got_rcx, got_rdx, got_xmm) = CAPTURED.lock().unwrap().take().unwrap();
+        assert_eq!(got_addr, expected_cb_slot7);
+        assert_eq!(got_rcx, cb as u64);
+        assert_eq!(got_rdx, 123_456u64);
+        assert_eq!(got_xmm[2], (-0.5f32).to_bits() as u128);
+
+        assert_eq!(com_call_slot(sink, 11, 0, 0, 0), S_OK);
+        com_call_release(clock_sink);
+        com_call_release(sink);
+        com_call_release(act);
+        com_call_release(cb);
+        com_call_release(mt);
     }
 }

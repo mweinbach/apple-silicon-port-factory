@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
-    com_call_add_ref, com_call_qi, com_call_release, com_call_slot, com_call_slot_raw, read_guid,
-    register_vtable, warn_qi_failed_once, write_null_out, Guid, IID_IUnknown,
+    com_call_add_ref, com_call_qi, com_call_release, com_call_slot, com_call_slot_i64_f32,
+    com_call_slot_raw, read_guid, register_vtable, warn_qi_failed_once, write_null_out, Guid,
+    IID_IUnknown,
 };
 use crate::misc::mfplat::descriptors::create_media_type_handler_with_current;
 use crate::misc::mfplat::mft_enum::create_activate_with_factory;
@@ -951,9 +952,36 @@ unsafe extern "win64" fn cs_on_clock_restart(this: usize, sys_time: i64) -> HRES
     forward_clock_event(this, 6, sys_time as u64, 0, Some(ME_STREAM_SINK_STARTED))
 }
 
-unsafe extern "win64" fn cs_on_clock_set_rate(this: usize, sys_time: i64, rate: f32) -> HRESULT {
-    forward_clock_event(this, 7, sys_time as u64, rate.to_bits() as u64, None)
+pub(super) unsafe extern "win64" fn cs_on_clock_set_rate(
+    this: usize,
+    sys_time: i64,
+    rate: f32,
+) -> HRESULT {
+    let Some(obj) = sink_from_offset(this, OFFSET_CLOCK_SINK) else {
+        return E_INVALIDARG;
+    };
+    let cb = {
+        let st = obj.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            return MF_E_SHUTDOWN;
+        }
+        if st.callback != 0 {
+            com_call_add_ref(st.callback as *mut c_void);
+        }
+        st.callback
+    };
+    if cb != 0 {
+        // IMFSampleGrabberSinkCallback::OnClockSetRate is slot 7 (takes `f32` in Win64 `xmm2`).
+        let hr = com_call_slot_i64_f32(cb as *mut c_void, 7, sys_time, rate);
+        com_call_release(cb as *mut c_void);
+        hr
+    } else {
+        S_OK
+    }
 }
+
+// Slot 7 takes `f32` in Win64 slot 3 (`xmm2`) after two integer/pointer slots.
+crate::win64_bridge!(fn cs_on_clock_set_rate(usize, i64, f32) -> HRESULT);
 
 // Secondary IMFShutdown (slots 0..5)
 unsafe extern "win64" fn sd_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -1032,7 +1060,7 @@ fn clock_sink_vtable() -> &'static [usize; 8] {
             cs_on_clock_stop as *const () as usize,
             cs_on_clock_pause as *const () as usize,
             cs_on_clock_restart as *const () as usize,
-            cs_on_clock_set_rate as *const () as usize,
+            crate::bridge_entry!(cs_on_clock_set_rate) as usize,
         ])
     })
 }
