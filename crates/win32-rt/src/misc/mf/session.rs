@@ -998,6 +998,14 @@ unsafe fn stop_and_shutdown_topology_except(topo: LoadedTopology, keep_sinks: &[
         // IMFMediaSource::Stop is slot 10.
         let _ = com_call_slot(rs.source as *mut c_void, 10, 0, 0, 0);
     }
+    // Flush every retired stream sink before releasing/preserving shared sinks so stale
+    // scheduled samples from the replaced presentation never leak into a reused sink.
+    for r in &topo.routes {
+        if r.stream_sink != 0 {
+            // IMFStreamSink::Flush is slot 12.
+            let _ = com_call_slot(r.stream_sink as *mut c_void, 12, 0, 0, 0);
+        }
+    }
     topo.shutdown_and_release_except(keep_sinks);
 }
 

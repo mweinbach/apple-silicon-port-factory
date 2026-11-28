@@ -5089,3 +5089,219 @@ fn media_session_propagates_sink_set_presentation_clock_failure_on_set_and_promo
         com_call_release(mt);
     }
 }
+
+#[test]
+fn media_session_immediate_replacement_flushes_reused_stream_sink() {
+    unsafe {
+        #[repr(C)]
+        struct FlushTestTs {
+            vtbl_ts: *const usize,
+            vtbl_sink: *const usize,
+            refs: AtomicU32,
+            state: Mutex<(u32, i64)>,
+        }
+        const FTT_SINK_OFF: usize = std::mem::offset_of!(FlushTestTs, vtbl_sink);
+        unsafe fn ftt_qi_inner(obj: &FlushTestTs, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            write_null_out(ppv);
+            let g = read_guid(riid).unwrap();
+            let base = obj as *const FlushTestTs as usize;
+            if g == IID_IUnknown || g == IID_IMFClock || g == IID_IMFPresentationTimeSource {
+                obj.refs.fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, base as *mut c_void);
+                return S_OK;
+            }
+            if g == IID_IMFClockStateSink {
+                obj.refs.fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, (base + FTT_SINK_OFF) as *mut c_void);
+                return S_OK;
+            }
+            E_NOINTERFACE
+        }
+        unsafe fn ftt_rel_inner(base: *mut FlushTestTs) -> u32 {
+            let prev = (*base).refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(base));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn ftt_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            ftt_qi_inner(&*(this as *const FlushTestTs), riid, ppv)
+        }
+        unsafe extern "win64" fn ftt_add_ref(this: usize) -> u32 {
+            (&*(this as *const FlushTestTs)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn ftt_release(this: usize) -> u32 {
+            ftt_rel_inner(this as *mut FlushTestTs)
+        }
+        unsafe extern "win64" fn ftt_get_chars(_this: usize, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(out, 0x2); // MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ
+            S_OK
+        }
+        unsafe extern "win64" fn ftt_get_corr(this: usize, _r: u32, pt: *mut i64, ps: *mut i64) -> HRESULT {
+            let g = (&*(this as *const FlushTestTs)).state.lock().unwrap();
+            std::ptr::write_unaligned(pt, g.1);
+            std::ptr::write_unaligned(ps, g.1);
+            S_OK
+        }
+        unsafe extern "win64" fn ftt_get_cont(_this: usize, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(out, 0);
+            S_OK
+        }
+        unsafe extern "win64" fn ftt_get_state(this: usize, _r: u32, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(out, (&*(this as *const FlushTestTs)).state.lock().unwrap().0);
+            S_OK
+        }
+        unsafe extern "win64" fn ftt_get_props(_this: usize, out: *mut u8) -> HRESULT {
+            std::ptr::write_bytes(out, 0, 48);
+            std::ptr::write_unaligned(out.add(32) as *mut u64, 10_000_000);
+            S_OK
+        }
+        unsafe extern "win64" fn ftt_get_under(_this: usize, out: *mut *mut c_void) -> HRESULT {
+            write_null_out(out);
+            MF_E_NO_CLOCK
+        }
+        unsafe extern "win64" fn ftts_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            ftt_qi_inner(&*((this - FTT_SINK_OFF) as *const FlushTestTs), riid, ppv)
+        }
+        unsafe extern "win64" fn ftts_add_ref(this: usize) -> u32 {
+            (&*((this - FTT_SINK_OFF) as *const FlushTestTs)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn ftts_release(this: usize) -> u32 {
+            ftt_rel_inner((this - FTT_SINK_OFF) as *mut FlushTestTs)
+        }
+        unsafe extern "win64" fn ftts_on_start(this: usize, _sys: i64, off: i64) -> HRESULT {
+            let mut g = (&*((this - FTT_SINK_OFF) as *const FlushTestTs)).state.lock().unwrap();
+            g.0 = 1;
+            g.1 = off;
+            S_OK
+        }
+        unsafe extern "win64" fn ftts_on_stop(this: usize, _sys: i64) -> HRESULT {
+            let mut g = (&*((this - FTT_SINK_OFF) as *const FlushTestTs)).state.lock().unwrap();
+            g.0 = 2;
+            g.1 = 0;
+            S_OK
+        }
+        unsafe extern "win64" fn ftts_on_pause(this: usize, _sys: i64) -> HRESULT {
+            (&*((this - FTT_SINK_OFF) as *const FlushTestTs)).state.lock().unwrap().0 = 3;
+            S_OK
+        }
+        unsafe extern "win64" fn ftts_on_restart(this: usize, _sys: i64) -> HRESULT {
+            (&*((this - FTT_SINK_OFF) as *const FlushTestTs)).state.lock().unwrap().0 = 1;
+            S_OK
+        }
+        unsafe extern "win64" fn ftts_on_rate(_this: usize, _sys: i64, _r: f32) -> HRESULT {
+            S_OK
+        }
+        static FTT_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+        static FTTS_VTBL: OnceLock<[usize; 8]> = OnceLock::new();
+        let vtbl_ts = FTT_VTBL.get_or_init(|| {
+            register_vtable([
+                ftt_qi as *const () as usize,
+                ftt_add_ref as *const () as usize,
+                ftt_release as *const () as usize,
+                ftt_get_chars as *const () as usize,
+                ftt_get_corr as *const () as usize,
+                ftt_get_cont as *const () as usize,
+                ftt_get_state as *const () as usize,
+                ftt_get_props as *const () as usize,
+                ftt_get_under as *const () as usize,
+            ])
+        });
+        let vtbl_sink = FTTS_VTBL.get_or_init(|| {
+            register_vtable([
+                ftts_qi as *const () as usize,
+                ftts_add_ref as *const () as usize,
+                ftts_release as *const () as usize,
+                ftts_on_start as *const () as usize,
+                ftts_on_stop as *const () as usize,
+                ftts_on_pause as *const () as usize,
+                ftts_on_restart as *const () as usize,
+                ftts_on_rate as *const () as usize,
+            ])
+        });
+
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+
+        // One shared SampleGrabberSinkActivate reused across topo1 and immediate replacement topo2.
+        let (cb, log) = make_grabber_callback();
+        let mut shared_act: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateSampleGrabberSinkActivate(mt, cb, &mut shared_act), S_OK);
+
+        // topo1 has a far-future sample (t = 50_000_000 = 5s) that queues in the clock scheduler;
+        // topo2 has an immediate sample (t = 0) that must play right away once topo1 is replaced!
+        let (topo1, src1, pd1, sd1) = build_topology_with_existing_activate(
+            mt,
+            shared_act,
+            vec![make_sample_with_bytes(&[0xA1], 0, 50_000_000, 100_000)],
+        );
+        let (topo2, src2, pd2, sd2) = build_topology_with_existing_activate(
+            mt,
+            shared_act,
+            vec![make_sample_with_bytes(&[0xB2], 0, 0, 100_000)],
+        );
+
+        let mut sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+        let mut clk: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+        let ts = Box::into_raw(Box::new(FlushTestTs {
+            vtbl_ts: vtbl_ts.as_ptr(),
+            vtbl_sink: vtbl_sink.as_ptr(),
+            refs: AtomicU32::new(1),
+            state: Mutex::new((2, 0)),
+        }));
+        assert_eq!(com_call_slot(clk, 8, ts as u64, 0, 0), S_OK);
+
+        let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT = vslot(sess, 7);
+        let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT = vslot(sess, 9);
+        let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+        let pv_empty = [0u8; 24];
+        assert_eq!(s_set_topo(sess, 0, topo1), S_OK);
+        assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+
+        // Give topo1's pump time to pull [0xA1] from src1 and enqueue it into the shared sink's
+        // clock scheduler (clock is frozen at 0, so [0xA1] stays queued).
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        assert_eq!(log.0.lock().unwrap().samples.len(), 0);
+
+        // Immediately replace topo1 with topo2 sharing the exact same sink: must flush [0xA1]
+        // without shutting down the shared sink, then immediately deliver [0xB2] at t = 0!
+        assert_eq!(s_set_topo(sess, MFSESSION_SETTOPOLOGY_IMMEDIATE, topo2), S_OK);
+        wait_for_session_event(sess, ME_SESSION_ENDED);
+
+        // Even after advancing clock past 50_000_000, flushed sample [0xA1] must NEVER fire!
+        (*ts).state.lock().unwrap().1 = 60_000_000;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        {
+            let g = log.0.lock().unwrap();
+            assert_eq!(g.shutdown, 0, "reused sink must stay alive after immediate replacement");
+            let payloads: Vec<Vec<u8>> = g.samples.iter().map(|s| s.4.clone()).collect();
+            assert_eq!(
+                payloads,
+                vec![vec![0xB2]],
+                "stale future sample [0xA1] must be flushed on immediate topology replacement"
+            );
+        }
+
+        assert_eq!(s_shutdown(sess), S_OK);
+        com_call_release(clk);
+        com_call_release(ts as *mut c_void);
+        com_call_release(sess);
+        for p in [
+            topo1, src1, pd1, sd1,
+            topo2, src2, pd2, sd2,
+            shared_act, cb, mt,
+        ] {
+            com_call_release(p);
+        }
+    }
+}
