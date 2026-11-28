@@ -793,6 +793,12 @@ fn resolve_game_dir_and_exe_with_access(
         args.game_dir.clone()
     };
 
+    let finalize_paths = |dir: std::path::PathBuf, exe: std::path::PathBuf| {
+        let canon_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let canon_exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        (canon_dir, canon_exe)
+    };
+
     // Fast path: target game root and PE live inside the enclosing `.app` bundle.
     let initial_inside_bundle = cur_exe.as_deref().is_some_and(|ce| {
         win32_rt::macos::bookmarks::is_path_inside_enclosing_app_bundle(ce, &initial_dir)
@@ -800,7 +806,8 @@ fn resolve_game_dir_and_exe_with_access(
     });
     let bundled_exe_present = initial_inside_bundle && initial_exe.is_file();
     if bundled_exe_present {
-        return Ok((initial_dir, initial_exe, None));
+        let (dir, exe) = finalize_paths(initial_dir, initial_exe);
+        return Ok((dir, exe, None));
     }
 
     let translator_root = args
@@ -876,7 +883,8 @@ fn resolve_game_dir_and_exe_with_access(
                     );
                 }
             }
-            Ok((resolved_dir, resolved_exe, active_access))
+            let (dir, exe) = finalize_paths(resolved_dir, resolved_exe);
+            Ok((dir, exe, active_access))
         }
         Err(err) => {
             let needs_user_folder = matches!(
@@ -934,14 +942,16 @@ fn resolve_game_dir_and_exe_with_access(
                             None
                         }
                     };
-                    return Ok((chosen, chosen_exe, guard));
+                    let (dir, exe) = finalize_paths(chosen, chosen_exe);
+                    return Ok((dir, exe, guard));
                 }
                 anyhow::bail!(
                     "game folder selection cancelled (missing or inaccessible {})",
                     resolved_exe.display()
                 );
             }
-            Ok((resolved_dir, resolved_exe, active_access))
+            let (dir, exe) = finalize_paths(resolved_dir, resolved_exe);
+            Ok((dir, exe, active_access))
         }
     }
 }
@@ -3290,8 +3300,8 @@ exports = ["ChildNoop -> child_noop"]
             false,
         )
         .expect("resolve explicit other dir");
-        assert_eq!(res_other_dir, other_dir);
-        assert_eq!(res_other_exe, other_exe);
+        assert_eq!(res_other_dir, std::fs::canonicalize(&other_dir).unwrap());
+        assert_eq!(res_other_exe, std::fs::canonicalize(&other_exe).unwrap());
         assert!(other_access.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -3311,9 +3321,12 @@ exports = ["ChildNoop -> child_noop"]
         std::fs::create_dir_all(&nested_bin_dir).unwrap();
         let nested_exe = nested_bin_dir.join("NestedGame.exe");
         std::fs::write(&nested_exe, b"MZ").unwrap();
+        let canon_game_root = std::fs::canonicalize(&game_root).unwrap();
+        let canon_nested_bin = std::fs::canonicalize(&nested_bin_dir).unwrap();
+        let canon_nested_exe = std::fs::canonicalize(&nested_exe).unwrap();
 
         // 1. Both --game-dir and --pe supplied (--game-dir before --pe, matching bundle launcher):
-        //    explicit game root must be preserved rather than replaced with Binaries/Win64.
+        //    explicit game root must be preserved (and canonicalized) rather than replaced with Binaries/Win64.
         let both_args = parse_args_from(
             [
                 "--game-dir",
@@ -3333,8 +3346,8 @@ exports = ["ChildNoop -> child_noop"]
             false,
         )
         .expect("resolve with both --game-dir and --pe");
-        assert_eq!(dir_both, game_root);
-        assert_eq!(exe_both, nested_exe);
+        assert_eq!(dir_both, canon_game_root);
+        assert_eq!(exe_both, canon_nested_exe);
 
         // 2. Both --pe and --game-dir supplied in reverse order: explicit game root still preserved.
         let rev_args = parse_args_from(
@@ -3356,8 +3369,8 @@ exports = ["ChildNoop -> child_noop"]
             false,
         )
         .expect("resolve with --pe before --game-dir");
-        assert_eq!(dir_rev, game_root);
-        assert_eq!(exe_rev, nested_exe);
+        assert_eq!(dir_rev, canon_game_root);
+        assert_eq!(exe_rev, canon_nested_exe);
 
         // 3. Only --pe supplied (no explicit --game-dir): game root is derived from PE's parent.
         let pe_only_args = parse_args_from(
@@ -3377,11 +3390,42 @@ exports = ["ChildNoop -> child_noop"]
             false,
         )
         .expect("resolve with --pe only");
-        assert_eq!(dir_pe_only, nested_bin_dir);
-        assert_eq!(exe_pe_only, nested_exe);
+        assert_eq!(dir_pe_only, canon_nested_bin);
+        assert_eq!(exe_pe_only, canon_nested_exe);
 
-        // 4. On macOS, a persisted security-scoped bookmark covering the explicit game root
-        //    still preserves the explicit root and nested PE path.
+        // 4. Symlinked / non-canonical --game-dir and --pe must be canonicalized so plugin
+        //    discovery and Win32 mount prefix stripping match canonical host paths.
+        #[cfg(unix)]
+        {
+            let game_link = dir.join("GameLink");
+            std::os::unix::fs::symlink(&game_root, &game_link).unwrap();
+            let dotted_game_dir = game_link.join("Binaries").join("..");
+            let link_pe = game_link.join("Binaries").join("Win64").join("NestedGame.exe");
+            let sym_args = parse_args_from(
+                [
+                    "--game-dir",
+                    dotted_game_dir.to_str().unwrap(),
+                    "--pe",
+                    link_pe.to_str().unwrap(),
+                    "--drive-c",
+                    translator.to_str().unwrap(),
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+            let (dir_sym, exe_sym, _) = resolve_game_dir_and_exe_with_access(
+                &sym_args,
+                "nested-pe-test",
+                "Nested Game",
+                false,
+            )
+            .expect("resolve symlinked/dotted --game-dir and --pe");
+            assert_eq!(dir_sym, canon_game_root);
+            assert_eq!(exe_sym, canon_nested_exe);
+        }
+
+        // 5. On macOS, a persisted security-scoped bookmark covering the explicit game root
+        //    still preserves and canonicalizes the explicit root and nested PE path.
         #[cfg(target_os = "macos")]
         {
             win32_rt::macos::bookmarks::save_persisted_bookmark(
@@ -3398,8 +3442,8 @@ exports = ["ChildNoop -> child_noop"]
                 false,
             )
             .expect("resolve with persisted root bookmark");
-            assert_eq!(dir_bm, game_root);
-            assert_eq!(exe_bm, nested_exe);
+            assert_eq!(dir_bm, canon_game_root);
+            assert_eq!(exe_bm, canon_nested_exe);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
