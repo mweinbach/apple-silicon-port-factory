@@ -688,6 +688,11 @@ impl Swapchain {
         };
         ring_q.timeline.wait_cpu(st.ring_values[i], u64::MAX);
         st.allocs[i].reset();
+        if super::device::shader_validation_enabled() {
+            if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                st.cbs[i] = fresh;
+            }
+        }
         let cb = st.cbs[i].clone();
         cb.beginCommandBufferWithAllocator(&st.allocs[i].a);
         let e = cb.computeCommandEncoder().ok_or("compute encoder")?;
@@ -791,6 +796,11 @@ impl Swapchain {
             super::encstats::add(&super::encstats::c::present_acq_us, t.elapsed().as_micros() as u64);
         }
         st.ring = (i + 1) % RING;
+        if super::device::shader_validation_enabled() {
+            if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                st.cbs[i] = fresh;
+            }
+        }
         let cb = st.cbs[i].clone();
         cb.beginCommandBufferWithAllocator(&st.allocs[i].a);
         let use_pq = drawable.is_some() && pq.is_some();
