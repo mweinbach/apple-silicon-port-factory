@@ -918,16 +918,24 @@ unsafe extern "win64" fn stream_process_sample(this: usize, p_sample: *mut c_voi
     }
 
     // Extract sample metadata: GetSampleFlags (33), GetSampleTime (35), GetSampleDuration (37).
+    // Per IMFSampleGrabberSinkCallback::OnProcessSample, absent sample time or duration must be
+    // passed as `_I64_MAX` (`i64::MAX`), distinct from an explicit 0 timestamp/duration.
     let mut flags = 0u32;
     let mut sample_time = i64::MAX;
-    let mut sample_dur = 0i64;
-    let _ = com_call_slot(p_sample, 33, (&mut flags as *mut u32) as u64, 0, 0);
+    let mut sample_dur = i64::MAX;
+    if com_call_slot(p_sample, 33, (&mut flags as *mut u32) as u64, 0, 0) < 0 {
+        flags = 0;
+    }
     let has_time =
         com_call_slot(p_sample, 35, (&mut sample_time as *mut i64) as u64, 0, 0) >= 0;
     if !has_time {
         sample_time = i64::MAX;
     }
-    let _ = com_call_slot(p_sample, 37, (&mut sample_dur as *mut i64) as u64, 0, 0);
+    let has_dur =
+        com_call_slot(p_sample, 37, (&mut sample_dur as *mut i64) as u64, 0, 0) >= 0;
+    if !has_dur {
+        sample_dur = i64::MAX;
+    }
 
     // Flatten sample buffers via ConvertToContiguousBuffer (slot 41) and lock (slot 3).
     // Propagate failures honestly without invoking the application callback on missing/unreadable data.

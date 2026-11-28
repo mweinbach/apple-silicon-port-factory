@@ -5600,3 +5600,129 @@ fn media_session_preserves_pending_eos_marker_across_pause_and_resume() {
         }
     }
 }
+
+#[test]
+fn sample_grabber_preserves_i64_max_sentinel_for_missing_time_and_duration() {
+    unsafe {
+        let make_optional_timing_sample =
+            |bytes: &[u8], time: Option<i64>, dur: Option<i64>| -> *mut c_void {
+                let mut sample: *mut c_void = std::ptr::null_mut();
+                let mut buf: *mut c_void = std::ptr::null_mut();
+                assert_eq!(MFCreateSample(&mut sample), S_OK);
+                assert_eq!(MFCreateMemoryBuffer(bytes.len().max(1) as u32, &mut buf), S_OK);
+                let mut raw_ptr: *mut u8 = std::ptr::null_mut();
+                assert_eq!(
+                    com_call_slot(buf, 3, (&mut raw_ptr as *mut *mut u8) as u64, 0, 0),
+                    S_OK
+                );
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw_ptr, bytes.len());
+                assert_eq!(com_call_slot(buf, 4, 0, 0, 0), S_OK);
+                assert_eq!(com_call_slot(buf, 6, bytes.len() as u64, 0, 0), S_OK);
+                if let Some(t) = time {
+                    assert_eq!(com_call_slot(sample, 36, t as u64, 0, 0), S_OK);
+                }
+                if let Some(d) = dur {
+                    assert_eq!(com_call_slot(sample, 38, d as u64, 0, 0), S_OK);
+                }
+                assert_eq!(com_call_slot(sample, 42, buf as u64, 0, 0), S_OK);
+                com_call_release(buf);
+                sample
+            };
+
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+
+        let (cb, log) = make_grabber_callback();
+        let mut act: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateSampleGrabberSinkActivate(mt, cb, &mut act), S_OK);
+
+        let mut sink: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            com_call_slot(
+                act,
+                33,
+                (&IID_IMFMediaSink as *const Guid) as u64,
+                (&mut sink as *mut *mut c_void) as u64,
+                0,
+            ),
+            S_OK
+        );
+        let mut ssink: *mut c_void = std::ptr::null_mut();
+        // IMFMediaSink::GetStreamSinkByIndex is slot 7.
+        assert_eq!(
+            com_call_slot(sink, 7, 0, (&mut ssink as *mut *mut c_void) as u64, 0),
+            S_OK
+        );
+
+        // Attach a real presentation clock so we cover both immediate and scheduled paths.
+        let mut sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+        let mut clk_base: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            com_call_slot(sess, 14, (&mut clk_base as *mut *mut c_void) as u64, 0, 0),
+            S_OK
+        );
+        let mut clk: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_qi(clk_base, &IID_IMFPresentationClock, &mut clk), S_OK);
+        com_call_release(clk_base);
+        // IMFMediaSink::SetPresentationClock is slot 9.
+        assert_eq!(com_call_slot(sink, 9, clk as u64, 0, 0), S_OK);
+        // IMFPresentationClock::Start is slot 13.
+        assert_eq!(com_call_slot(clk, 13, 0, 0, 0), S_OK);
+
+        // 1. Immediate delivery with absent timestamp & absent duration -> both i64::MAX.
+        let s1 = make_optional_timing_sample(&[0xA1], None, None);
+        assert_eq!(com_call_slot(ssink, 10, s1 as u64, 0, 0), S_OK);
+        com_call_release(s1);
+
+        // 2. Immediate delivery with explicit 0 timestamp & explicit 0 duration -> both 0.
+        let s2 = make_optional_timing_sample(&[0xA2], Some(0), Some(0));
+        assert_eq!(com_call_slot(ssink, 10, s2 as u64, 0, 0), S_OK);
+        com_call_release(s2);
+
+        // 3. Scheduled (clock-delayed) delivery with future timestamp & absent duration ->
+        //    preserves i64::MAX duration across the background scheduler queue.
+        let future_ts = 250_000i64; // 25ms
+        let s3 = make_optional_timing_sample(&[0xA3], Some(future_ts), None);
+        assert_eq!(com_call_slot(ssink, 10, s3 as u64, 0, 0), S_OK);
+        com_call_release(s3);
+
+        {
+            let (m, cv) = &*log;
+            let mut g = m.lock().unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.samples.len() < 3 {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for scheduled sample 3");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            assert_eq!(g.samples[0].2, i64::MAX, "missing time must be _I64_MAX");
+            assert_eq!(g.samples[0].3, i64::MAX, "missing duration must be _I64_MAX");
+            assert_eq!(g.samples[0].4, vec![0xA1]);
+
+            assert_eq!(g.samples[1].2, 0, "explicit 0 time must remain 0");
+            assert_eq!(g.samples[1].3, 0, "explicit 0 duration must remain 0");
+            assert_eq!(g.samples[1].4, vec![0xA2]);
+
+            assert_eq!(g.samples[2].2, future_ts);
+            assert_eq!(
+                g.samples[2].3,
+                i64::MAX,
+                "scheduled sample with missing duration must preserve _I64_MAX"
+            );
+            assert_eq!(g.samples[2].4, vec![0xA3]);
+        }
+
+        // IMFMediaSink::Shutdown is slot 11; IMFMediaSession::Shutdown is slot 13.
+        assert_eq!(com_call_slot(sink, 11, 0, 0, 0), S_OK);
+        assert_eq!(com_call_slot(sess, 13, 0, 0, 0), S_OK);
+        for p in [ssink, sink, clk, sess, act, cb, mt] {
+            com_call_release(p);
+        }
+    }
+}
