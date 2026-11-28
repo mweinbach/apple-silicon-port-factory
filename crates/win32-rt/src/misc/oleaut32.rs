@@ -34,6 +34,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (150, "SysAllocStringByteLen"),
     (184, "SystemTimeToVariantTime"),
     (185, "VariantTimeToSystemTime"),
+    (200, "GetErrorInfo"),
+    (201, "SetErrorInfo"),
     (411, "SafeArrayCreateVector"),
 ];
 
@@ -82,6 +84,41 @@ pub unsafe extern "win64" fn SysStringByteLen(b: *const u16) -> u32 {
         0
     } else {
         *((b as *const u8).sub(4) as *const u32)
+    }
+}
+
+thread_local! {
+    static THREAD_ERROR_INFO: std::cell::Cell<*mut c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
+}
+
+/// `HRESULT SetErrorInfo(ULONG dwReserved, IErrorInfo *perrinfo)` (oleaut32 ordinal #201).
+pub unsafe extern "win64" fn SetErrorInfo(dw_reserved: u32, perrinfo: *mut c_void) -> i32 {
+    if dw_reserved != 0 {
+        return crate::types::E_INVALIDARG;
+    }
+    if !perrinfo.is_null() {
+        crate::com::com_call_add_ref(perrinfo);
+    }
+    let old = THREAD_ERROR_INFO.with(|slot| slot.replace(perrinfo));
+    if !old.is_null() {
+        crate::com::com_call_release(old);
+    }
+    crate::types::S_OK
+}
+
+/// `HRESULT GetErrorInfo(ULONG dwReserved, IErrorInfo **pperrinfo)` (oleaut32 ordinal #200).
+/// Transfers ownership of the thread's current `IErrorInfo` pointer to the caller and clears
+/// the thread slot, returning `S_OK` when present or `S_FALSE` when none is set.
+pub unsafe extern "win64" fn GetErrorInfo(dw_reserved: u32, pperrinfo: *mut *mut c_void) -> i32 {
+    if dw_reserved != 0 || pperrinfo.is_null() {
+        return crate::types::E_INVALIDARG;
+    }
+    let cur = THREAD_ERROR_INFO.with(|slot| slot.replace(std::ptr::null_mut()));
+    std::ptr::write_unaligned(pperrinfo, cur);
+    if cur.is_null() {
+        crate::types::S_FALSE
+    } else {
+        crate::types::S_OK
     }
 }
 const DISP_E_TYPEMISMATCH: i32 = 0x8002_0005u32 as i32;
@@ -1629,6 +1666,92 @@ mod tests {
                 assert_eq!(SafeArrayUnlock(locked_sa), crate::types::S_OK);
                 assert_eq!(VariantClear(locked_dst.as_mut_ptr()), crate::types::S_OK);
             }
+        }
+    }
+
+    #[test]
+    fn error_info_thread_local_refcount_and_ordinals() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        #[repr(C)]
+        struct MockErrInfo {
+            vtbl: *const usize,
+            refs: AtomicU32,
+        }
+        unsafe extern "win64" fn mock_qi(_this: *mut MockErrInfo, _iid: *const u8, _out: *mut *mut c_void) -> i32 {
+            crate::types::E_NOINTERFACE
+        }
+        unsafe extern "win64" fn mock_addref(this: *mut MockErrInfo) -> u32 {
+            (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn mock_release(this: *mut MockErrInfo) -> u32 {
+            (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1
+        }
+
+        let vtbl = [
+            mock_qi as *const () as usize,
+            mock_addref as *const () as usize,
+            mock_release as *const () as usize,
+        ];
+
+        unsafe {
+            // Ordinal #200 and #201 resolve to GetErrorInfo / SetErrorInfo.
+            assert_eq!(
+                crate::lookup_ordinal("oleaut32.dll", 200),
+                crate::lookup("oleaut32.dll", "GetErrorInfo")
+            );
+            assert_eq!(
+                crate::lookup_ordinal("oleaut32.dll", 201),
+                crate::lookup("oleaut32.dll", "SetErrorInfo")
+            );
+            assert!(crate::lookup_ordinal("oleaut32.dll", 200).is_some());
+            assert!(crate::lookup_ordinal("oleaut32.dll", 201).is_some());
+
+            // Clear any prior state, verify empty -> S_FALSE + NULL (including unaligned output).
+            assert_eq!(SetErrorInfo(0, std::ptr::null_mut()), crate::types::S_OK);
+            let mut raw_out = [0xFFu8; std::mem::size_of::<*mut c_void>() + 1];
+            let odd_out = raw_out.as_mut_ptr().add(1) as *mut *mut c_void;
+            assert_eq!(GetErrorInfo(0, odd_out), crate::types::S_FALSE);
+            assert!(std::ptr::read_unaligned(odd_out).is_null());
+
+            // Invalid reserved arg or null out-pointer fails with E_INVALIDARG.
+            assert_eq!(SetErrorInfo(1, std::ptr::null_mut()), crate::types::E_INVALIDARG);
+            assert_eq!(GetErrorInfo(1, odd_out), crate::types::E_INVALIDARG);
+            assert_eq!(GetErrorInfo(0, std::ptr::null_mut()), crate::types::E_INVALIDARG);
+
+            // SetErrorInfo AddRefs; self-assignment preserves refcount; GetErrorInfo transfers ownership and clears slot.
+            let mut obj1 = MockErrInfo { vtbl: vtbl.as_ptr(), refs: AtomicU32::new(1) };
+            let mut obj2 = MockErrInfo { vtbl: vtbl.as_ptr(), refs: AtomicU32::new(1) };
+            let p1 = &mut obj1 as *mut MockErrInfo as *mut c_void;
+            let p2 = &mut obj2 as *mut MockErrInfo as *mut c_void;
+
+            assert_eq!(SetErrorInfo(0, p1), crate::types::S_OK);
+            assert_eq!(obj1.refs.load(Ordering::Acquire), 2);
+            assert_eq!(SetErrorInfo(0, p1), crate::types::S_OK);
+            assert_eq!(obj1.refs.load(Ordering::Acquire), 2);
+            // Replacing with obj2 AddRefs obj2 and Releases obj1.
+            assert_eq!(SetErrorInfo(0, p2), crate::types::S_OK);
+            assert_eq!(obj1.refs.load(Ordering::Acquire), 1);
+            assert_eq!(obj2.refs.load(Ordering::Acquire), 2);
+
+            // Another thread sees an empty slot (thread-local isolation).
+            let other_res = std::thread::spawn(|| {
+                let mut out: *mut c_void = 0x1234usize as *mut c_void;
+                let hr = GetErrorInfo(0, &mut out);
+                (hr, out as usize)
+            })
+            .join()
+            .unwrap();
+            assert_eq!(other_res, (crate::types::S_FALSE, 0));
+
+            // Original thread retrieves obj2 with ownership transferred (no extra AddRef), leaving slot empty.
+            assert_eq!(GetErrorInfo(0, odd_out), crate::types::S_OK);
+            assert_eq!(std::ptr::read_unaligned(odd_out), p2);
+            assert_eq!(obj2.refs.load(Ordering::Acquire), 2);
+            assert_eq!(GetErrorInfo(0, odd_out), crate::types::S_FALSE);
+            assert!(std::ptr::read_unaligned(odd_out).is_null());
+            crate::com::com_call_release(p2);
+            assert_eq!(obj2.refs.load(Ordering::Acquire), 1);
         }
     }
 }

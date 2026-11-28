@@ -74,6 +74,35 @@ pub unsafe extern "win64" fn EventWriteTransfer(_h: u64, _desc: *const c_void, _
     ERROR_SUCCESS
 }
 
+/// No ETW trace sessions are enabled on Apple platforms, so every event is disabled.
+pub unsafe extern "win64" fn EventEnabled(_reg_handle: u64, _event_descriptor: *const c_void) -> u8 {
+    0
+}
+
+/// Extended ETW write: validates handle/descriptor arguments and drops the event
+/// with `ERROR_SUCCESS` because no ETW trace session is enabled.
+pub unsafe extern "win64" fn EventWriteEx(
+    reg_handle: u64,
+    event_descriptor: *const c_void,
+    _filter: u64,
+    _flags: u32,
+    _activity_id: *const u8,
+    _related_activity_id: *const u8,
+    user_data_count: u32,
+    user_data: *const c_void,
+) -> u32 {
+    if reg_handle == 0 {
+        return ERROR_INVALID_HANDLE;
+    }
+    if event_descriptor.is_null()
+        || user_data_count > 128
+        || (user_data_count > 0 && user_data.is_null())
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    ERROR_SUCCESS
+}
+
 // ------------------------------------------------------------- event log
 
 pub unsafe extern "win64" fn RegisterEventSourceW(_server: LPCWSTR, source: LPCWSTR) -> HANDLE {
@@ -9141,6 +9170,38 @@ mod tests {
             assert!(crate::kernel32::memory::LocalFree(sd_ptr).is_null());
             assert!(crate::kernel32::memory::LocalFree(merged_ptr).is_null());
             assert!(crate::kernel32::memory::LocalFree(empty_ptr).is_null());
+        }
+    }
+
+    #[test]
+    fn etw_event_enabled_and_write_ex() {
+        unsafe {
+            assert!(crate::lookup("api-ms-win-eventing-provider-l1-1-0.dll", "EventEnabled").is_some());
+            assert!(crate::lookup("api-ms-win-eventing-provider-l1-1-0.dll", "EventWriteEx").is_some());
+            let mut reg: u64 = 0;
+            let guid = [0u8; 16];
+            assert_eq!(EventRegister(guid.as_ptr(), std::ptr::null(), std::ptr::null_mut(), &mut reg), ERROR_SUCCESS);
+            assert_ne!(reg, 0);
+            let desc = [0u8; 16];
+            assert_eq!(EventEnabled(reg, desc.as_ptr() as *const c_void), 0);
+            assert_eq!(EventEnabled(0, std::ptr::null()), 0);
+            assert_eq!(
+                EventWriteEx(reg, desc.as_ptr() as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null()),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                EventWriteEx(0, desc.as_ptr() as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null()),
+                ERROR_INVALID_HANDLE
+            );
+            assert_eq!(
+                EventWriteEx(reg, std::ptr::null(), 0, 0, std::ptr::null(), std::ptr::null(), 0, std::ptr::null()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                EventWriteEx(reg, desc.as_ptr() as *const c_void, 0, 0, std::ptr::null(), std::ptr::null(), 1, std::ptr::null()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(EventUnregister(reg), ERROR_SUCCESS);
         }
     }
 }
