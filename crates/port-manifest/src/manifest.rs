@@ -219,8 +219,15 @@ fn classify_intptr_param(tok: &str) -> Option<NativeIntNorm> {
     if t.contains('*') {
         return Some(NativeIntNorm::Wide);
     }
+    // Distinguish Win32 `BOOL` (32-bit `i32`), Win32 `BOOLEAN` (8-bit `u8`), and C99/C++
+    // `bool`/`_Bool` (1-byte boolean) BEFORE case folding so `BOOL` is never truncated to 1 byte.
+    match t {
+        "BOOL" => return Some(NativeIntNorm::Wide),
+        "bool" | "_Bool" => return Some(NativeIntNorm::Bool),
+        "BOOLEAN" => return Some(NativeIntNorm::ZeroExt8),
+        _ => {}
+    }
     match t.to_ascii_lowercase().as_str() {
-        "bool" | "_bool" | "boolean" => Some(NativeIntNorm::Bool),
         "i8" | "int8_t" | "signed char" | "schar" => Some(NativeIntNorm::SignExt8),
         "u8" | "uint8_t" | "unsigned char" | "byte" | "uchar" => Some(NativeIntNorm::ZeroExt8),
         "i16" | "int16_t" | "short" | "signed short" => Some(NativeIntNorm::SignExt16),
@@ -1432,6 +1439,7 @@ keep_dlls = [
             "check(wchar) -> u16",
             "check(wchar_t) -> u16",
             "check(char) -> int",
+            "check(Bool) -> int",
         ] {
             let parsed = NativeExportSpec::parse_target(sig).expect("parse target");
             assert!(
@@ -1439,6 +1447,21 @@ keep_dlls = [
                 "platform-dependent signature {sig:?} must be Unsupported, got {:?}",
                 parsed.abi
             );
+        }
+        // Win32 `BOOL` is 32-bit `i32` (must NOT truncate `0x100` to `0`), Win32 `BOOLEAN`
+        // is 8-bit `u8`, and C `bool`/`_Bool` is 1-byte boolean.
+        let win_bool = NativeExportSpec::parse_target("check(BOOL, bool, _Bool, BOOLEAN) -> i32")
+            .expect("parse bool variants");
+        match win_bool.abi {
+            NativeExportAbi::IntPtr8 { param_norms, .. } => {
+                assert_eq!(param_norms[0], NativeIntNorm::Wide);
+                assert_eq!(param_norms[0].normalize(0x100), 0x100);
+                assert_eq!(param_norms[1], NativeIntNorm::Bool);
+                assert_eq!(param_norms[2], NativeIntNorm::Bool);
+                assert_eq!(param_norms[3], NativeIntNorm::ZeroExt8);
+                assert_eq!(param_norms[3].normalize(0xDEAD_0002), 2);
+            }
+            other => panic!("expected IntPtr8, got {other:?}"),
         }
         // Pointers to platform-dependent types remain 64-bit pointers on both ABIs.
         let ptr_spec = NativeExportSpec::parse_target("check(const wchar_t *, long *) -> i32")
