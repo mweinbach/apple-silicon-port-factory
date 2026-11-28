@@ -397,12 +397,12 @@ pub(super) const JSET_BITS: u32 = JBITS - 1;
 const JLEN: usize = 1 << JBITS;
 pub(in crate::emu) const JMUL: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Per-thread 2-way polymorphic indirect-branch inline cache dimensions (2048 sets × 32B = 64 KiB).
-pub(super) const IC_BITS: u32 = 11;
+/// Per-thread 2-way polymorphic indirect-branch inline cache dimensions (4096 sets × 32B = 128 KiB).
+pub(super) const IC_BITS: u32 = 12;
 pub(super) const IC_SETS: usize = 1 << IC_BITS;
 
 /// One 2-way inline-cache set (32 bytes, layout read directly by translated ARM64 code).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub(super) struct IcSet {
     pub(super) ip0: u64,
@@ -412,12 +412,30 @@ pub(super) struct IcSet {
 }
 const _: () = assert!(core::mem::size_of::<IcSet>() == 32);
 
-/// Byte offset (`0..65536`, fits in ARM64 `movz imm16`) into `IcSet[IC_SETS]` for an indirect
-/// branch at guest instruction `ip`. Pure integer immediate: zero baked host addresses and
-/// invariant under shifted-base AOT / static Mach-O reload.
+impl IcSet {
+    /// Empty IC sentinel: `ip = u64::MAX` never matches a valid canonical guest VA, and
+    /// `code = 1` (bit 0 set, pointer bits 0) fails both `tbz code, #0` (guest-block check)
+    /// and `cbz (code & ptr_mask)` (plain/fast check) if an adversarial guest ever branches to `u64::MAX`.
+    pub(super) const EMPTY: Self = Self { ip0: u64::MAX, code0: 1, ip1: u64::MAX, code1: 1 };
+}
+
+impl Default for IcSet {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+#[inline]
+fn alloc_ic_table() -> Box<[IcSet]> {
+    vec![IcSet::EMPTY; IC_SETS].into_boxed_slice()
+}
+
+/// Slot index (`0..IC_SETS`, fits in ARM64 `movz imm16`) into `IcSet[IC_SETS]` for an indirect
+/// branch at guest instruction `ip`. Translated code addresses `&ic_table[idx]` via
+/// `movz x17, #idx; add reg, reg, x17, lsl #5` (zero baked host addresses, shifted-base AOT safe).
 #[inline(always)]
-pub(super) fn ic_slot_byte_off(ip: u64) -> u32 {
-    ((ip.wrapping_mul(JMUL) >> (64 - IC_BITS)) as u32) * 32
+pub(super) fn ic_slot_idx(ip: u64) -> u32 {
+    (ip.wrapping_mul(JMUL) >> (64 - IC_BITS)) as u32
 }
 
 /// One direct-link site in `JitCache` (either pending target compilation or already patched).
@@ -549,6 +567,8 @@ pub(in crate::emu) struct JitCache {
     lookup_rip_ic: usize,
     lookup_jmp_ic: usize,
     lookup_call_ic: usize,
+    plain_call_ic: usize,
+    plain_jmp_ic: usize,
     /// Host call/jmp stub ([`crate::emu::jit_host_xfer`]); 0 when `AW2_JIT_HOSTCALL=0`.
     host_xfer: usize,
     /// Shared XMM spill/reload stubs (0 when `PORT_JIT_XMM_PIN=0`) and `clear_ymm_hi` stub.
@@ -669,6 +689,8 @@ impl JitCache {
             lookup_rip_ic: 0,
             lookup_jmp_ic: 0,
             lookup_call_ic: 0,
+            plain_call_ic: 0,
+            plain_jmp_ic: 0,
             host_xfer: 0,
             spill_xmm: 0,
             reload_xmm: 0,
@@ -809,9 +831,9 @@ impl JitCache {
                 self.index.fill(JEnt::default());
             }
             if self.ic_table.is_empty() {
-                self.ic_table = unsafe { crate::emu::zeroed_slice::<IcSet>(IC_SETS) };
+                self.ic_table = alloc_ic_table();
             } else {
-                self.ic_table.fill(IcSet::default());
+                self.ic_table.fill(IcSet::EMPTY);
             }
             self.jit_regions_gen = mem::jit_regions_gen();
             // Read generation BEFORE reading static stubs so concurrent binds cannot be missed.
@@ -859,9 +881,9 @@ impl JitCache {
             self.index.fill(JEnt::default());
         }
         if self.ic_table.is_empty() {
-            self.ic_table = crate::emu::zeroed_slice::<IcSet>(IC_SETS);
+            self.ic_table = alloc_ic_table();
         } else {
-            self.ic_table.fill(IcSet::default());
+            self.ic_table.fill(IcSet::EMPTY);
         }
         // Static AOT blocks live in immutable signed `__TEXT` (`gen == 0`) and never need
         // dynamic-code revalidation metadata; skip allocating the 4 MiB `self.meta` slab.
@@ -909,9 +931,9 @@ impl JitCache {
                 self.index.fill(JEnt::default());
             }
             if self.ic_table.is_empty() {
-                self.ic_table = crate::emu::zeroed_slice::<IcSet>(IC_SETS);
+                self.ic_table = alloc_ic_table();
             } else {
-                self.ic_table.fill(IcSet::default());
+                self.ic_table.fill(IcSet::EMPTY);
             }
             self.va_gen = crate::exe::va_gen();
             self.aot_epoch = crate::emu::aot::epoch();
@@ -975,7 +997,7 @@ impl JitCache {
         self.mem = p;
         self.index = crate::emu::zeroed_slice::<JEnt>(JLEN);
         self.meta = crate::emu::zeroed_slice::<JMeta>(JLEN);
-        self.ic_table = crate::emu::zeroed_slice::<IcSet>(IC_SETS);
+        self.ic_table = alloc_ic_table();
         self.va_gen = crate::exe::va_gen();
         self.aot_epoch = crate::emu::aot::epoch();
         self.jit_regions_gen = mem::jit_regions_gen();
@@ -1003,6 +1025,8 @@ impl JitCache {
         self.lookup_rip_ic = b + st.lookup_rip_ic * 4;
         self.lookup_jmp_ic = b + st.lookup_jmp_ic * 4;
         self.lookup_call_ic = b + st.lookup_call_ic * 4;
+        self.plain_call_ic = b + st.plain_call_ic * 4;
+        self.plain_jmp_ic = b + st.plain_jmp_ic * 4;
         self.host_xfer = st.host_xfer.map_or(0, |p| b + p * 4);
         self.spill_xmm = st.spill_xmm.map_or(0, |p| b + p * 4);
         self.reload_xmm = st.reload_xmm.map_or(0, |p| b + p * 4);
@@ -1356,7 +1380,7 @@ impl JitCache {
                     }
                 }
                 if self.aot_ic.is_empty() {
-                    self.aot_ic = crate::emu::zeroed_slice::<IcSet>(IC_SETS);
+                    self.aot_ic = alloc_ic_table();
                 }
                 cpu.jx.table = self.aot_table.as_ptr() as usize;
                 cpu.jx.ic_table = self.aot_ic.as_ptr() as usize;
@@ -1373,7 +1397,7 @@ impl JitCache {
                     }
                 }
                 if self.jit_ic.is_empty() {
-                    self.jit_ic = crate::emu::zeroed_slice::<IcSet>(IC_SETS);
+                    self.jit_ic = alloc_ic_table();
                 }
                 cpu.jx.table = self.jit_table.as_ptr() as usize;
                 cpu.jx.ic_table = self.jit_ic.as_ptr() as usize;
@@ -1648,9 +1672,14 @@ impl JitCache {
         if self.ic_table.is_empty() {
             return None;
         }
-        let idx = (ic_slot_byte_off(site_ip) / 32) as usize;
+        let idx = ic_slot_idx(site_ip) as usize;
         let s = self.ic_table[idx];
         Some((s.ip0, s.code0, s.ip1, s.code1))
+    }
+
+    #[cfg(test)]
+    pub(in crate::emu) fn test_clear_ic_tables(&mut self) {
+        self.clear_ic_tables();
     }
 
     #[cfg(test)]
@@ -1757,6 +1786,8 @@ impl JitCache {
             lookup_rip_ic: self.lookup_rip_ic,
             lookup_jmp_ic: self.lookup_jmp_ic,
             lookup_call_ic: self.lookup_call_ic,
+            plain_call_ic: self.plain_call_ic,
+            plain_jmp_ic: self.plain_jmp_ic,
             host_xfer: self.host_xfer,
             ras_miss: self.ras_miss,
             ras_miss_ic: self.ras_miss_ic,
@@ -2009,6 +2040,8 @@ pub(super) struct StubAddrs {
     pub(super) lookup_rip_ic: usize,
     pub(super) lookup_jmp_ic: usize,
     pub(super) lookup_call_ic: usize,
+    pub(super) plain_call_ic: usize,
+    pub(super) plain_jmp_ic: usize,
     pub(super) host_xfer: usize,
     pub(super) ras_miss: usize,
     pub(super) ras_miss_ic: usize,
@@ -2028,6 +2061,7 @@ pub(in crate::emu) struct Prep {
     /// The block's own IP is host-callable (`JEnt::fast` = 0).
     pub(in crate::emu) host: bool,
     pub(super) wr: [u16; BLK_MAX_INSNS],
+    pub(super) has_wr: bool,
     pub(in crate::emu) term: Term,
     /// See [`Tr::target_host`].
     pub(super) target_host: bool,
@@ -2070,9 +2104,11 @@ pub(super) unsafe fn prep_block_with(
     let host = resolved_host(bc, ip);
     // GPR write sets, read before `succ_need` may decode further blocks into the arena
     // (`arena[off + i]` is the decoded instruction of `ops[i]`). Needed by `plan_groups` /
-    // `track_rsp` (`memchk_mask & 12`) and `Tr::xa_key` invalidation (`hw_range_enabled`).
+    // `track_rsp` (`memchk_mask & 12`, `rsp_alias` when `!stack_tso()`) and `Tr::xa_key`
+    // invalidation (`hw_range_enabled`).
     let mut wr = [0u16; BLK_MAX_INSNS];
-    if memchk_mask() & 12 != 0 || hw_range_enabled() {
+    let has_wr = memchk_mask() & 12 != 0 || hw_range_enabled() || !super::translate::stack_tso();
+    if has_wr {
         for (i, w) in wr.iter_mut().enumerate().take(k) {
             let ins = &(&(*bc).arena)[off + i];
             let mask = fast_gpr_writes(&ops[i], ins).unwrap_or_else(|| gpr_writes(ins, f));
@@ -2183,7 +2219,7 @@ pub(super) unsafe fn prep_block_with(
     if !matches!(term, Term::Jcc { .. }) {
         edge.live = [live_out; 2];
     }
-    Some(Prep { ops, k, host, wr, term, target_host: resolved[0], lazy, edge, live_out })
+    Some(Prep { ops, k, host, wr, has_wr, term, target_host: resolved[0], lazy, edge, live_out })
 }
 
 /// Reusable per-thread / per-worker scratch vectors + `InstructionInfoFactory` for block
@@ -2308,6 +2344,8 @@ pub(super) fn new_tr<'a>(
         lookup_rip_ic: st.lookup_rip_ic,
         lookup_jmp_ic: st.lookup_jmp_ic,
         lookup_call_ic: st.lookup_call_ic,
+        plain_call_ic: st.plain_call_ic,
+        plain_jmp_ic: st.plain_jmp_ic,
         ras_miss_ic: st.ras_miss_ic,
         host_xfer: st.host_xfer,
         spill_xmm: st.spill_xmm,
@@ -2330,6 +2368,8 @@ pub(super) fn new_tr<'a>(
         },
         ras_miss: st.ras_miss,
         wr: p.wr,
+        has_wr: p.has_wr,
+        rsp_alias: 1u16 << 4,
         grp: [Grp::None; BLK_MAX_INSNS],
         grp_ok: 0,
         grp_k: usize::MAX,
@@ -2352,6 +2392,8 @@ pub(super) fn new_tr<'a>(
         xa_key: None,
         ret_preloaded: false,
         term_is_plain_ret: false,
+        term_zero_jcc: false,
+        zero_branch: None,
         term_live_out: 0,
         bud_dec: true,
         fast_nan: fast_nan_enabled(),
@@ -2392,6 +2434,8 @@ pub(in crate::emu) unsafe fn test_translate_live_words(
         lookup_rip_ic: 0x1104,
         lookup_jmp_ic: 0x1204,
         lookup_call_ic: 0x1304,
+        plain_call_ic: 0x1340,
+        plain_jmp_ic: 0x1240,
         host_xfer: 0x1400,
         ras_miss: 0x1500,
         ras_miss_ic: 0x1504,

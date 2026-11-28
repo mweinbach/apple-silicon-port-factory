@@ -32,6 +32,8 @@ fn register_translated_instructions(cases: &mut Cases) {
         lookup_rip_ic: 0,
         lookup_jmp_ic: 0,
         lookup_call_ic: 0,
+        plain_call_ic: 0,
+        plain_jmp_ic: 0,
         ras_miss_ic: 0,
     };
     let mut prep = Prep {
@@ -39,6 +41,7 @@ fn register_translated_instructions(cases: &mut Cases) {
         k: 1,
         host: false,
         wr: [0; BLK_MAX_INSNS],
+        has_wr: false,
         term: Term::Fall(0),
         target_host: false,
         lazy: false,

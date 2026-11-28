@@ -6452,6 +6452,11 @@ fn lookup_call_and_jmp_qpc_zero_spill_fast_path_and_fallback() {
                     offset: AtomicU64::new(0x0123_4567_89AB_CDEF),
                 };
                 jit::JitCache::cache_qpc_host(table, t_qpc, &local_fast as *const QpcFastState as usize);
+                TLS_EMU.with(|cell| {
+                    if let Some(st) = (*cell.get()).as_mut() {
+                        st.jit.test_clear_ic_tables();
+                    }
+                });
                 let s_fast0 = jit::test_stub_plain_hits();
                 let rm_fast0 = jit::test_ras_moves();
                 let (rf_call, tf_call) = run_qpc(t_qpc, 0);
@@ -6471,6 +6476,11 @@ fn lookup_call_and_jmp_qpc_zero_spill_fast_path_and_fallback() {
                 };
                 for is_tail in [0u64, 1u64] {
                     jit::JitCache::cache_qpc_host(table, t_qpc, &local_slow as *const QpcFastState as usize);
+                    TLS_EMU.with(|cell| {
+                        if let Some(st) = (*cell.get()).as_mut() {
+                            st.jit.test_clear_ic_tables();
+                        }
+                    });
                     let s_slow0 = jit::test_stub_plain_hits();
                     let x_slow0 = super::test_xfer_plain();
                     let (rs, ts) = run_qpc(t_qpc, is_tail);
@@ -8271,6 +8281,11 @@ fn lookup_call_and_jmp_fast_thunks_semantics_and_fallback() {
                         true,
                         &local_wrap as *const QpcFastState as usize,
                     );
+                    TLS_EMU.with(|cell| {
+                        if let Some(st) = (*cell.get()).as_mut() {
+                            st.jit.test_clear_ic_tables();
+                        }
+                    });
                     assert_eq!(invoke(t_tgt, 0, 0, 0), 123, "timeGetTime must wrap mod 2^32 ms");
                     assert_eq!(invoke(t_tgt, 0, 0, 1), 123, "timeGetTime tail must wrap mod 2^32 ms");
                     assert_eq!(
@@ -8291,6 +8306,11 @@ fn lookup_call_and_jmp_fast_thunks_semantics_and_fallback() {
                         false,
                         &local_slow as *const QpcFastState as usize,
                     );
+                    TLS_EMU.with(|cell| {
+                        if let Some(st) = (*cell.get()).as_mut() {
+                            st.jit.test_clear_ic_tables();
+                        }
+                    });
                     let x0 = super::test_xfer_plain();
                     let s_slow = jit::test_stub_plain_hits();
                     let real_ms = invoke(t_tgt, 0, 0, 0);
@@ -9200,7 +9220,7 @@ fn direct_linked_jcc_host_and_guest_unlinking() {
                 assert_ne!(dest, target_code, "b.cond still pointed at invalidated target_code after unlink_target!");
             }
         }
-        assert_eq!(jc.test_ic_set(g_entry), Some((0, 0, 0, 0)));
+        assert_eq!(jc.test_ic_set(g_entry), Some((u64::MAX, 1, u64::MAX, 1)));
     }
 }
 
@@ -10366,7 +10386,7 @@ fn inline_exact_tso_for_compile_time_misaligned_abs_accesses() {
     let data_va = base_va + DATA_OFF as u64;
     assert_eq!(data_va & 15, 0);
 
-    let stubs: jit::AotStubOffs = [0; 16];
+    let stubs: jit::AotStubOffs = [0; 18];
     let translate_hot_cold = |code_bytes: &[u8], lse2_trap: bool| -> (Vec<u32>, Vec<u32>) {
         let code_ptr = base_ptr;
         unsafe {
@@ -10549,7 +10569,7 @@ fn xa_window_512b_caching_and_24bit_add_imm() {
 
     let code_ptr = arena_alloc(0x1000, 64);
     let code_va = code_ptr as u64;
-    let stubs: jit::AotStubOffs = [0; 16];
+    let stubs: jit::AotStubOffs = [0; 18];
 
     let translate_hot = |code_bytes: &[u8], memchk: u8| -> Vec<u32> {
         unsafe {

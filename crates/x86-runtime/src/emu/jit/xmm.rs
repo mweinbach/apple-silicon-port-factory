@@ -690,7 +690,7 @@ impl Tr<'_> {
         if ld {
             debug_assert_ne!(v_lo, v_hi, "ldp q requires distinct destination registers");
         }
-        let mut chk = Self::chk_of(op);
+        let mut chk = self.chk_of_op(op);
         if ld && chk == Chk::Ro && op.base == RNONE && op.index == RNONE {
             self.xa_key = None;
             self.mov_lit(XA, op.disp as u64);
@@ -922,7 +922,7 @@ impl Tr<'_> {
         if op.base >= RNONE || op.index != RNONE || (bits != 32 && bits != 64) {
             return false;
         }
-        let mut chk = Self::chk_of(op);
+        let mut chk = self.chk_of_op(op);
         let tso = self.scalar_tso(k, chk, ld);
         if tso {
             return false;
@@ -983,7 +983,7 @@ impl Tr<'_> {
     /// into/from vector register `v`, participating in `plan_groups` and using direct
     /// `[base, #disp]` (`ldr q`/`str q`/`ldur q`/`stur q`) when possible.
     pub(super) fn vec128_mem_op(&mut self, k: usize, op: &FastOp, ld: bool, v: u32) {
-        let mut chk = Self::chk_of(op);
+        let mut chk = self.chk_of_op(op);
         if ld && chk == Chk::Ro && op.base == RNONE && op.index == RNONE {
             self.xa_key = None;
             self.mov_lit(XA, op.disp as u64);

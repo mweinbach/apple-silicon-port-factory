@@ -217,29 +217,32 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     // `v8..v15` via zero-cycle `movi #0` (AAPCS64 callees may clobber upper 64 bits of `q8..q15`).
     let (spill_xmm, spill_xmm_full, reload_xmm) = if xpin {
         let sp_pos = a.pos;
-        let sp_skip_ymm = a.tbz(XBUD, 0);
-        let sp_full_pos = a.pos;
-        for i in 0..4u32 {
-            a.stp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
-        }
-        a.bind(sp_skip_ymm);
+        let sp_dirty = a.tbnz(XBUD, 0);
+        let sp_xmm_only = a.pos;
         for i in 0..8u32 {
             a.stp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
         }
         a.ret();
+        let sp_full_pos = a.pos;
+        a.bind(sp_dirty);
+        for i in 0..4u32 {
+            a.stp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
+        }
+        let b_xmm = a.b();
+        a.patch(b_xmm, sp_xmm_only);
 
         let rl_pos = a.pos;
         for i in 0..8u32 {
             a.ldp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
         }
-        let rl_zero_ymm = a.tbz(XBUD, 0);
-        for i in 0..4u32 {
-            a.ldp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
-        }
-        a.ret();
-        a.bind(rl_zero_ymm);
+        let rl_load_ymm = a.tbnz(XBUD, 0);
         for r in 0..8u32 {
             a.v_zero(8 + r);
+        }
+        a.ret();
+        a.bind(rl_load_ymm);
+        for i in 0..4u32 {
+            a.ldp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
         }
         a.ret();
         if let Some(f) = enter_reload {
@@ -327,29 +330,28 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         [m1, m2, m3]
     };
 
-    // Populate the per-site 2-way IC at `[T4]` (x4) on a static/AOT (`w17 == 0`) guest block
-    // hit (`x0` = target guest IP, `x1` = host code addr). FIFO-rotates way 0 -> way 1 so
+    // Populate the per-site 2-way IC at `[T4]` (x4) on a static/AOT (`w17 == 0`) hit (`x0` = target
+    // guest IP, `x1` = host code addr or tagged plain/fast entry). FIFO-rotates way 0 -> way 1 so
     // 2-target polymorphic sites stay read-only in steady state.
-    let emit_ic_populate = |a: &mut Asm| {
+    let emit_ic_populate = |a: &mut Asm, check_smc: bool| {
         let skip_null = a.cbz(true, T4);
-        let skip_smc = a.cbnz(false, XS);
+        let skip_smc = check_smc.then(|| a.cbnz(false, XS));
         a.ldp_x(2, XS, T4, 0);
         a.stp_x(2, XS, T4, 16);
         a.stp_x(0, 1, T4, 0);
         a.bind(skip_null);
-        a.bind(skip_smc);
+        if let Some(f) = skip_smc {
+            a.bind(f);
+        }
     };
 
-    // Shared AOT probe table (`aot_probe_enabled`; layout: `aot::probe_table`) search of x0
-    // after a `probe` miss: on a live entry branches to `hit` (word position of the stub's
-    // hit path, x1 = code, w17 = 0); otherwise falls through (and returns the branches to bind
-    // there). Same clobbers as `probe`. Emits nothing when the knob is off.
+    // Shared cold AOT probe-table search subroutine (`aot_probe_enabled`; layout: `aot::probe_table`).
+    // Called via `bl` only after a `table` miss (0.0001% cold path). Returns `x1 = fast` (`w17 = 0`,
+    // `table` populated) on hit, or `x1 = 0` on miss. Preserves `x0`, `T3`, `T4`, and all guest GPRs.
     let aot_on = cfg.aot_on;
     let count_probe_hits = cfg.count_probe_hits;
-    let aot_probe = |a: &mut Asm, hit: usize| -> Vec<usize> {
-        if !aot_on {
-            return Vec::new();
-        }
+    let aot_probe_sub = if aot_on {
+        let p = a.pos;
         a.ldr(64, XA, XCPU, OFF_AOTDIR);
         let m0 = a.cbz(true, XA);
         a.ldr(64, XS, XCPU, OFF_TABLE + 8);
@@ -388,9 +390,30 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
             a.addsub_ri(true, false, false, 2, 2, 1, false);
             a.str(64, 2, XCPU, OFF_PROBEHITS);
         }
-        let h = a.b();
-        a.patch(h, hit);
-        vec![m0, m1, m2]
+        a.ret();
+        a.bind(m0);
+        a.bind(m1);
+        a.bind(m2);
+        a.movz(true, 1, 0, 0);
+        a.ret();
+        Some(p)
+    } else {
+        None
+    };
+
+    let call_aot_probe = |a: &mut Asm, hit: usize, save_lr: bool| {
+        if let Some(sub) = aot_probe_sub {
+            if save_lr {
+                a.str_pre(30, 31, -16);
+            }
+            let addr = a.addr_of(sub);
+            a.bl_to(addr);
+            if save_lr {
+                a.ldr_post(30, 31, 16);
+            }
+            let h = a.cbnz(true, 1);
+            a.patch(h, hit);
+        }
     };
 
     // With AW2_JIT_BUDGET_BACKEDGE, blocks only test the budget before backward/RAS
@@ -406,7 +429,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     let miss = probe(a);
     let m_plain_rip = a.tbnz(1, 0);
     let hit = a.pos;
-    emit_ic_populate(a);
+    emit_ic_populate(a, true);
     if bud_light {
         a.addsub_ri(true, true, false, XBUD, XBUD, 2, false);
     }
@@ -416,9 +439,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         a.bind(m);
     }
     a.bind(m_plain_rip);
-    for m in aot_probe(a, hit) {
-        a.bind(m);
-    }
+    call_aot_probe(a, hit, false);
     if let Some(f) = bud_rip {
         a.bind(f);
     }
@@ -437,7 +458,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     let miss = probe(a);
     let is_plain_jmp = a.tbnz(1, 0);
     let hit = a.pos;
-    emit_ic_populate(a);
+    emit_ic_populate(a, true);
     if bud {
         if bud_light {
             a.addsub_ri(true, true, false, XBUD, XBUD, 2, false);
@@ -449,9 +470,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     for m in miss {
         a.bind(m);
     }
-    for m in aot_probe(a, hit) {
-        a.bind(m);
-    }
+    call_aot_probe(a, hit, false);
     let hx = cfg.hx;
     let mut to_xfer: Vec<usize> = Vec::new();
     let jmp_slow = a.pos;
@@ -478,7 +497,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     let miss = probe(a);
     let is_plain = a.tbnz(1, 0);
     let hit = a.pos;
-    emit_ic_populate(a);
+    emit_ic_populate(a, true);
     let unal = if cfg.pushpop {
         // Plain pre-indexed push (see `pushpop_enabled`): no alignment check.
         a.str_pre(T3, HG[4], -8);
@@ -510,9 +529,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     for m in miss {
         a.bind(m);
     }
-    for m in aot_probe(a, hit) {
-        a.bind(m);
-    }
+    call_aot_probe(a, hit, ras);
     let call_slow = a.pos;
     if hx {
         // Host call (or EXIT_CALL from the helper for guest targets); nothing pushed yet.
@@ -529,43 +546,52 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     a.movz(false, 0, EXIT_CALL as u32, 0);
     a.b_to(e);
 
-    // Fast path (`lookup_call` + `lookup_jmp`) for tagged `DF_PLAIN` (bit 0), pure-float-math
-    // (bits 0..1), and zero-spill inline fast thunks (bit 63 | kind<<59 | bit 0) cached in `table`.
-    // Bit 58 of `x1` is set transiently by `lookup_jmp` to distinguish tail jumps from calls.
+    // Fast path (`lookup_call[_ic]` + `lookup_jmp[_ic]` + direct IC hits via `plain_call_ic` /
+    // `plain_jmp_ic`) for tagged `DF_PLAIN` (bit 0), pure-float-math (bits 0..1), and zero-spill
+    // inline fast thunks (bit 63 | kind<<59 | bit 0).
+    // Bit 58 is NEVER stored in `table` or `ic_table`; it is set transiently on `is_inline_jmp`
+    // for the shared zero-spill inline fast-thunk dispatcher.
     let mut to_ras_miss: Vec<usize> = Vec::new();
     let ptr_mask = enc_logic_imm(0x0000_FFFF_FFFF_FFFC, true).unwrap();
     let align7 = enc_logic_imm(7, true).unwrap();
     let jmp_bit58 = enc_logic_imm(1u64 << 58, true).unwrap();
 
-    a.bind(is_plain);
-    let is_inline_call = a.tbnz(1, 63);
-    let plain_shared = a.pos;
-    a.logic_ri(true, 0, XA, 1, ptr_mask); // strip bits 63..48 (incl. bit 58) and bits 1..0
-    a.addsub_ri(true, true, false, 31, 31, 96, false); // sub sp, sp, #96
+    // `lookup_jmp[_ic]` hit a tagged entry (`x1` bit 0 == 1, `gen == 0`): populate `[T4]` with raw
+    // `x1` and fall straight into `plain_jmp_ic`.
+    a.bind(is_plain_jmp);
+    emit_ic_populate(a, false);
+
+    // Direct IC entry for indirect `jmp` to a tagged plain/fast entry (`x0` = target VA, `x1` = raw tag).
+    // Falls straight through into `plain_int_shared` and `plain_jmp_epilogue` with zero taken
+    // branches for the dominant pure-integer `DF_PLAIN` COM vtable tail-jump path.
+    let plain_jmp_ic = a.pos;
+    let is_inline_jmp = a.tbnz(1, 63);
+    a.logic_ri(true, 0, XA, 1, ptr_mask);
+    let jmp_sentinel = a.cbz(true, XA);
+    a.patch(jmp_sentinel, jmp_slow);
+    a.ldr_post(T3, g(4), 8); // pop guest return address; g(4) now points to Win64 shadow space
+    a.movz(true, 30, 0, 0); // x30 == 0 selects tail-jump epilogue
+    let plain_xmm_jmp = a.tbnz(1, 1);
+
+    // Streamlined pure-integer `DF_PLAIN` body (`needs_xmm == 0`): no `[sp, #88]` spill/reload,
+    // no `needs_xmm` branches, inline `v16..v31` spill/reload with straight-line `ymm_dirty == 0`.
+    let plain_int_shared = a.pos;
+    a.addsub_ri(true, true, false, 31, 31, 80, false); // sub sp, sp, #80
     a.stp_x(8, 9, 31, 0);
     a.stp_x(10, 11, 31, 16);
     a.stp_x(12, 13, 31, 32);
     a.stp_x(14, 15, 31, 48);
     a.stp_x(30, T3, 31, 64);
-    a.str(64, 1, 31, 88); // preserve tagged host pointer (bit 1 = needs_xmm, bit 58 = is_jmp)
-    let no_xmm_in = a.tbz(1, 1);
-    if xpin {
-        a.v_mov(0, 16);
-        a.v_mov(1, 17);
-        a.v_mov(2, 18);
-        a.v_mov(3, 19);
+    let (plain_spill_ymm, plain_spill_resume) = if xpin {
+        let f = a.tbnz(XBUD, 0);
+        let res = a.pos;
+        for i in 0..8u32 {
+            a.stp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
+        }
+        (Some(f), res)
     } else {
-        a.ldp_q(0, 1, XCPU, OFF_XMM as i32);
-        a.ldp_q(2, 3, XCPU, (OFF_XMM + 32) as i32);
-    }
-    a.bind(no_xmm_in);
-    // AAPCS64 designates `v16..v31` as caller-saved; even integer-only `DF_PLAIN` builtins
-    // (e.g. `memcpy`/`memset` via NEON or LLVM auto-vectorized Rust) can clobber `v16..v31`,
-    // so pinned XMM registers must always be spilled before `blr` and reloaded afterward.
-    if let Some(sp_pos) = spill_xmm {
-        let sp_addr = a.addr_of(sp_pos);
-        a.bl_to(sp_addr);
-    }
+        (None, 0)
+    };
     if ras {
         a.str(64, XRAS, XCPU, OFF_RAS);
     }
@@ -574,38 +600,31 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     }
     a.ldp_x(4, 5, g(4), 0x20);
     a.ldp_x(6, 7, g(4), 0x30);
-    // Pure-integer `DF_PLAIN` callees (`needs_xmm == 0`, bit 1 == 0) skip `mrs fpcr` /
-    // `msr fpcr` completely; float-ABI & stdio callees (bit 1 == 1) use `call_with_host_fpcr`.
-    a.ldr(64, 9, 31, 88);
-    let fpcr_call = a.tbnz(9, 1);
     a.blr(XA);
-    let plain_call_done = a.b();
-    a.bind(fpcr_call);
-    a.call_with_host_fpcr(80);
-    a.bind(plain_call_done);
     a.ldp_x(8, 9, 31, 0);
     a.ldp_x(10, 11, 31, 16);
     a.ldp_x(12, 13, 31, 32);
     a.ldp_x(14, 15, 31, 48);
-    if let Some(rl_pos) = reload_xmm {
-        let rl_addr = a.addr_of(rl_pos);
-        a.bl_to(rl_addr);
-    }
-    // Only write `q0` back to guest `xmm0` for float-ABI (`needs_xmm`, bit 1 == 1) callees;
-    // integer-only `DF_PLAIN` builtins preserve guest `xmm0` rather than overwriting it with leftover `q0`.
-    a.ldr(64, XS, 31, 88);
-    let no_xmm_out = a.tbz(XS, 1);
-    if xpin {
-        a.v_mov(16, 0);
+    let (plain_reload_ymm, plain_reload_resume) = if xpin {
+        for i in 0..8u32 {
+            a.ldp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
+        }
+        let f = a.tbnz(XBUD, 0);
+        for r in 0..8u32 {
+            a.v_zero(8 + r);
+        }
+        (Some(f), a.pos)
     } else {
-        a.str(128, 0, XCPU, OFF_XMM);
-    }
-    a.bind(no_xmm_out);
+        (None, 0)
+    };
     if ras {
         a.ldr(64, XRAS, XCPU, OFF_RAS);
     }
     a.ldp_x(30, T3, 31, 64);
-    a.addsub_ri(true, false, false, 31, 31, 96, false); // add sp, sp, #96
+    a.addsub_ri(true, false, false, 31, 31, 80, false); // add sp, sp, #80
+
+    // Shared return epilogue for both `plain_int_shared` and `plain_xmm_shared`.
+    let plain_epilogue = a.pos;
     a.mov_rr(true, g(0), 0);
     if lb_on {
         a.str(8, ZR, XCPU, OFF_LB);
@@ -615,7 +634,27 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         a.addsub_ri(true, false, false, 2, 2, 1, false);
         a.str(64, 2, XCPU, OFF_PLAINHITS);
     }
-    let plain_ret_jmp = a.tbnz(XS, 58);
+    let plain_ret_call = a.cbnz(true, 30);
+    // Tail-jump epilogue (straight-line fallthrough when x30 == 0).
+    a.mov_rr(true, 0, T3);
+    if bud {
+        let f = a.tbnz(XBUD, 63);
+        a.patch(f, rip_out);
+    }
+    if ras {
+        a.ldp_x(1, 2, XRAS, 0);
+        a.addsub_ri(true, true, false, XA, XRAS, 16, false);
+        a.logic_rr(true, 2, 1, 1, 0, 0, 0); // eor x1, x1, x0
+        to_ras_miss.push(a.cbnz(true, 1));
+        a.bfxil0(XRAS, XA, 16);
+        a.ret_r(2);
+    } else {
+        let lr = a.addr_of(lookup_rip);
+        a.b_to(lr);
+    }
+
+    // Call epilogue (x30 != 0): return to caller's landing pad via `ret` (RSB-matched) when `ras`.
+    a.bind(plain_ret_call);
     let call_bud_out = if ras {
         let bud_plain = bud.then(|| a.tbnz(XBUD, 63));
         a.ret();
@@ -635,38 +674,105 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         a.b_to(lr);
         None
     };
-    a.bind(plain_ret_jmp);
-    a.mov_rr(true, 0, T3);
-    if bud {
-        let f = a.tbnz(XBUD, 63);
-        a.patch(f, rip_out);
+
+    // Cold dirty-YMM helpers for `plain_int_shared` (only taken when `XBUD` bit 0 == 1).
+    if let Some(f) = plain_spill_ymm {
+        a.bind(f);
+        for i in 0..4u32 {
+            a.stp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
+        }
+        let b_res = a.b();
+        a.patch(b_res, plain_spill_resume);
+    }
+    if let Some(f) = plain_reload_ymm {
+        a.bind(f);
+        for i in 0..4u32 {
+            a.ldp_q(8 + 2 * i, 9 + 2 * i, XCPU, (OFF_YMM_HI + 32 * i) as i32);
+        }
+        let b_res = a.b();
+        a.patch(b_res, plain_reload_resume);
+    }
+
+    // `lookup_call[_ic]` hit a tagged entry (`x1` bit 0 == 1, `gen == 0`): populate `[T4]` and
+    // fall straight into `plain_call_ic`.
+    a.bind(is_plain);
+    emit_ic_populate(a, false);
+
+    // Direct IC entry for indirect `call` to a tagged plain/fast entry (`x0` = target VA,
+    // `x1` = raw tag, `T3` = return VA, `x30` = landing pad if `ras`).
+    let plain_call_ic = a.pos;
+    let is_inline_call = a.tbnz(1, 63);
+    a.logic_ri(true, 0, XA, 1, ptr_mask);
+    let call_sentinel = a.cbz(true, XA);
+    a.patch(call_sentinel, call_slow);
+    if !ras {
+        a.movz(true, 30, 1, 0);
+    }
+    let plain_xmm_call = a.tbnz(1, 1);
+    let to_plain_int = a.b();
+    a.patch(to_plain_int, plain_int_shared);
+
+    // Cold float-ABI `DF_PLAIN_XMM` path (`needs_xmm == 1`, bit 1 == 1): `XA`, `T3`, and `x30`
+    // are already prepared by `plain_jmp_ic` / `plain_call_ic`. Loads `q0..q3`, calls with host
+    // FPCR saved/restored, and writes `q0` back to guest `xmm0`.
+    a.bind(plain_xmm_jmp);
+    a.bind(plain_xmm_call);
+    a.addsub_ri(true, true, false, 31, 31, 96, false); // sub sp, sp, #96
+    a.stp_x(8, 9, 31, 0);
+    a.stp_x(10, 11, 31, 16);
+    a.stp_x(12, 13, 31, 32);
+    a.stp_x(14, 15, 31, 48);
+    a.stp_x(30, T3, 31, 64);
+    if xpin {
+        a.v_mov(0, 16);
+        a.v_mov(1, 17);
+        a.v_mov(2, 18);
+        a.v_mov(3, 19);
+    } else {
+        a.ldp_q(0, 1, XCPU, OFF_XMM as i32);
+        a.ldp_q(2, 3, XCPU, (OFF_XMM + 32) as i32);
+    }
+    if let Some(sp_pos) = spill_xmm {
+        let sp_addr = a.addr_of(sp_pos);
+        a.bl_to(sp_addr);
     }
     if ras {
-        a.ldp_x(1, 2, XRAS, 0);
-        a.addsub_ri(true, true, false, XA, XRAS, 16, false);
-        a.logic_rr(true, 2, 1, 1, 0, 0, 0); // eor x1, x1, x0
-        to_ras_miss.push(a.cbnz(true, 1));
-        a.bfxil0(XRAS, XA, 16);
-        a.ret_r(2);
-    } else {
-        let lr = a.addr_of(lookup_rip);
-        a.b_to(lr);
+        a.str(64, XRAS, XCPU, OFF_RAS);
     }
+    for (j, gi) in [1u8, 2, 8, 9].into_iter().enumerate() {
+        a.mov_rr(true, j as u32, g(gi));
+    }
+    a.ldp_x(4, 5, g(4), 0x20);
+    a.ldp_x(6, 7, g(4), 0x30);
+    a.call_with_host_fpcr(80);
+    a.ldp_x(8, 9, 31, 0);
+    a.ldp_x(10, 11, 31, 16);
+    a.ldp_x(12, 13, 31, 32);
+    a.ldp_x(14, 15, 31, 48);
+    if let Some(rl_pos) = reload_xmm {
+        let rl_addr = a.addr_of(rl_pos);
+        a.bl_to(rl_addr);
+    }
+    if xpin {
+        a.v_mov(16, 0);
+    } else {
+        a.str(128, 0, XCPU, OFF_XMM);
+    }
+    if ras {
+        a.ldr(64, XRAS, XCPU, OFF_RAS);
+    }
+    a.ldp_x(30, T3, 31, 64);
+    a.addsub_ri(true, false, false, 31, 31, 96, false); // add sp, sp, #96
+    let to_epi = a.b();
+    a.patch(to_epi, plain_epilogue);
 
-    // Fast path (`lookup_jmp`) entry: tag bit 58 and share `is_inline_*` / `plain_shared`.
-    a.bind(is_plain_jmp);
-    a.logic_ri(true, 1, 1, 1, jmp_bit58); // bit 58 = lookup_jmp
-    let is_inline_jmp = a.tbnz(1, 63);
-    a.ldr_post(T3, g(4), 8); // pop guest return address; g(4) now points to Win64 shadow space
-    let to_plain = a.b();
-    a.patch(to_plain, plain_shared);
-
-    // Shared zero-spill inline fast-thunk dispatcher for both `lookup_call` (bit 58 == 0)
-    // and `lookup_jmp` (bit 58 == 1). Preserves `x0` (target VA), `x1` (tag + bit 58),
-    // `T3` (return address for call), `x30` (landing pad for call), `g(1..15)`, and all XMMs.
-    // Free scratch: `x2`, `XA`, `XS` (and `g(0)` as volatile Win64 return register).
-    a.bind(is_inline_call);
+    // Shared zero-spill inline fast-thunk dispatcher for both `lookup_call`/`plain_call_ic`
+    // (bit 58 == 0) and `lookup_jmp`/`plain_jmp_ic` (bit 58 == 1). Preserves `x0` (target VA),
+    // `x1` (tag + bit 58), `T3` (return address for call), `x30` (landing pad for call),
+    // `g(1..15)`, and all XMMs. Free scratch: `x2`, `XA`, `XS` (and `g(0)`).
     a.bind(is_inline_jmp);
+    a.logic_ri(true, 1, 1, 1, jmp_bit58); // bit 58 = tail jump
+    a.bind(is_inline_call);
     let mut to_inline_done: Vec<usize> = Vec::new();
     let mut to_inline_bail: Vec<usize> = Vec::new();
     a.ubfx(2, 1, 59, 4); // x2 = FAST_KIND_* (0..=10)
@@ -1082,16 +1188,17 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
             found.push(a.cbz(true, 2));
         }
         // Depth 1..3 missed: probe the per-site 2-way IC at `[T4]` before `lookup_rip_ic`.
+        // Reject any entry with bit 0 set (`IcSet::EMPTY` sentinel or aliased `DF_PLAIN`/fast tag).
         let no_ic = a.cbz(true, T4);
         a.ldp_x(1, 2, T4, 0);
         a.addsub_rr(true, true, true, ZR, 1, 0, 0);
         let try_w1 = a.bcond(NE);
-        let ic_hit0 = a.cbnz(true, 2);
+        let ic_hit0 = a.tbz(2, 0);
         a.bind(try_w1);
         a.ldp_x(1, 2, T4, 16);
         a.addsub_rr(true, true, true, ZR, 1, 0, 0);
         let miss_w1 = a.bcond(NE);
-        let ic_hit1 = a.cbnz(true, 2);
+        let ic_hit1 = a.tbz(2, 0);
         a.bind(no_ic);
         a.bind(miss_w1);
         let lr_ic = a.addr_of(lookup_rip_ic);
@@ -1138,6 +1245,8 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
             lookup_jmp_ic,
             lookup_call_ic,
             ras_miss_ic,
+            plain_call_ic,
+            plain_jmp_ic,
         },
         host_xfer_bl,
     )
@@ -1169,6 +1278,8 @@ pub(super) struct Stubs {
     pub(super) lookup_jmp_ic: usize,
     pub(super) lookup_call_ic: usize,
     pub(super) ras_miss_ic: Option<usize>,
+    pub(super) plain_call_ic: usize,
+    pub(super) plain_jmp_ic: usize,
 }
 
 impl Stubs {
@@ -1191,6 +1302,8 @@ impl Stubs {
             word(self.lookup_jmp_ic),
             word(self.lookup_call_ic),
             self.ras_miss_ic.map_or(u32::MAX, word),
+            word(self.plain_call_ic),
+            word(self.plain_jmp_ic),
         ]
     }
 }

@@ -19,9 +19,12 @@ pub(super) const FORMAT_VERSION_V6: u32 = 6;
 /// Includes both shared timestamp entry points in each bank's stub table.
 pub(super) const FORMAT_VERSION_V7: u32 = 7;
 /// Includes per-site IC lookup/RAS-miss stub entries (`[u32; 16]`) and 2-way table/IC codegen.
-pub(super) const FORMAT_VERSION: u32 = 8;
+pub(super) const FORMAT_VERSION_V8: u32 = 8;
+/// Adds `plain_call_ic`/`plain_jmp_ic` (`[u32; 18]`) for per-site IC caching of `DF_PLAIN`/fast targets.
+pub(super) const FORMAT_VERSION: u32 = 9;
 const LEGACY_STUB_COUNT_V6: usize = 10;
 const LEGACY_STUB_COUNT_V7: usize = 12;
+const LEGACY_STUB_COUNT_V8: usize = 16;
 /// Bump on any codegen-relevant change the source hash can't see.
 const AOT_CODEGEN_VERSION: u64 = 6;
 
@@ -795,6 +798,8 @@ pub(super) fn encode_with_version(
         LEGACY_STUB_COUNT_V6
     } else if version == FORMAT_VERSION_V7 {
         LEGACY_STUB_COUNT_V7
+    } else if version == FORMAT_VERSION_V8 {
+        LEGACY_STUB_COUNT_V8
     } else {
         img.stubs.len()
     };
@@ -1135,6 +1140,8 @@ fn decode_impl(
         LEGACY_STUB_COUNT_V6
     } else if version == FORMAT_VERSION_V7 {
         LEGACY_STUB_COUNT_V7
+    } else if version == FORMAT_VERSION_V8 {
+        LEGACY_STUB_COUNT_V8
     } else {
         img.stubs.len()
     };
