@@ -11619,3 +11619,135 @@ fn indirect_plain_ic_caches_call_jmp_xmm_fast_and_sentinel_safety() {
         .join()
         .unwrap();
 }
+
+/// Regression test for register-indexed `lock bts/btr/btc [rip+disp], reg` whose constant base
+/// address passes `align16 + 8 <= 16` (e.g. `align16 == 7`), but whose dynamic signed bit index
+/// (e.g. `+64` or `-64`) shifts the effective qword access to `align16 == 15`, crossing a 16-byte
+/// granule boundary. Must retain the runtime crossing check and match the interpreter without
+/// faulting on LSE2 hosts.
+#[test]
+fn lock_bt_reg_rip_relative_retains_cross16_check_when_unaligned() {
+    use iced_x86::code_asm::*;
+
+    // Helper: assemble a snippet with a 16B-aligned data section inside the same 64B-aligned
+    // buffer containing `lbl_unaligned` (`align16 == 7`, passes naive `7 + 8 <= 16` but NOT
+    // 8B-aligned) and `lbl_aligned` (`align16 == 8`, naturally 8B-aligned).
+    let assemble_with_data = |cbase: u64,
+                              build: &dyn Fn(&mut CodeAssembler, CodeLabel, CodeLabel) -> Result<(), IcedError>|
+     -> (Vec<u8>, u64) {
+        let mut pad = 0usize;
+        for _ in 0..2 {
+            let mut asm = CodeAssembler::new(64).unwrap();
+            let mut lbl_data = asm.create_label();
+            let mut lbl_unaligned = asm.create_label();
+            let mut lbl_aligned = asm.create_label();
+            build(&mut asm, lbl_unaligned, lbl_aligned).unwrap();
+            if pad != 0 {
+                asm.db(&vec![0x90u8; pad]).unwrap();
+            }
+            asm.set_label(&mut lbl_data).unwrap();
+            asm.db(&[0u8; 16 + 7]).unwrap();
+            asm.set_label(&mut lbl_unaligned).unwrap();
+            asm.db(&[0u8; 1]).unwrap();
+            asm.set_label(&mut lbl_aligned).unwrap();
+            asm.db(&[0u8; 48]).unwrap();
+            let enc = asm
+                .assemble_options(cbase, iced_x86::BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)
+                .unwrap();
+            let data_ip = enc.label_ip(&lbl_data).unwrap();
+            if (data_ip & 15) == 0 {
+                assert_eq!(enc.label_ip(&lbl_unaligned).unwrap() & 15, 7);
+                assert_eq!(enc.label_ip(&lbl_aligned).unwrap() & 15, 8);
+                return (enc.inner.code_buffer, data_ip);
+            }
+            pad = (16 - (data_ip & 15) as usize) & 15;
+        }
+        unreachable!("16-byte alignment must converge in 2 passes");
+    };
+
+    let dump_words = |build: &dyn Fn(&mut CodeAssembler, CodeLabel, CodeLabel) -> Result<(), IcedError>| -> Vec<u32> {
+        let code_p = arena_alloc(4096, 64);
+        let cbase = code_p as u64;
+        let (bytes, _) = assemble_with_data(cbase, build);
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), code_p, bytes.len());
+            let mut bc = Box::new(BlockCache::new());
+            jit::test_translate_live_words(cbase, &mut *bc).expect("translate")
+        }
+    };
+
+    // 1. Encoding check: verify runtime crossing check is retained for unaligned register-indexed
+    //    `lock bts [rip+disp], rcx` at align16 == 7, elided for naturally aligned align16 == 8,
+    //    and elided for immediate-indexed `lock bts [rip+disp], 3` at align16 == 7 on LSE2 hosts.
+    let has_lse2 = crate::emu::features::host().has(crate::emu::features::HostFeatures::LSE2);
+    // `and w17, w16, #0xf` (LSE2) = 0x1200_0E11; `and w17, w16, #0x7` (!LSE2) = 0x1200_0A11.
+    let cross_and_word = if has_lse2 { 0x1200_0E11u32 } else { 0x1200_0A11u32 };
+    let w_unaligned_reg = dump_words(&|asm, u_lbl, _| {
+        asm.lock().bts(qword_ptr(u_lbl), rcx)?;
+        asm.ret()
+    });
+    assert!(
+        w_unaligned_reg.contains(&cross_and_word),
+        "register-indexed lock bts at align16==7 must retain runtime crossing check ({cross_and_word:#010x}), got {w_unaligned_reg:#x?}"
+    );
+    let w_aligned_reg = dump_words(&|asm, _, a_lbl| {
+        asm.lock().bts(qword_ptr(a_lbl), rcx)?;
+        asm.ret()
+    });
+    assert!(
+        !w_aligned_reg.contains(&cross_and_word),
+        "register-indexed lock bts at naturally-aligned align16==8 should elide crossing check, got {w_aligned_reg:#x?}"
+    );
+    if has_lse2 {
+        let w_unaligned_imm = dump_words(&|asm, u_lbl, _| {
+            asm.lock().bts(qword_ptr(u_lbl), 3)?;
+            asm.ret()
+        });
+        assert!(
+            !w_unaligned_imm.contains(&cross_and_word),
+            "immediate-indexed lock bts at align16==7 on LSE2 should still elide crossing check, got {w_unaligned_imm:#x?}"
+        );
+    }
+
+    // 2. Runtime behavior check: fn(rcx = bit_idx) -> rax = (cf_bts << 0) | (cf_btc << 1) | (cf_btr << 2)
+    //    `u_lbl` is at `data_base + 16 + 7` (`align16 == 7`), so `bit_idx = +64` shifts
+    //    `XA` to `offset 15` (`15 + 8 > 16`, crossing the 16B granule) and `bit_idx = -64` shifts
+    //    `XA` to `data_base + 15` (also crossing the 16B granule).
+    let buf = arena_alloc(4096, 64);
+    let base = buf as u64;
+    let (code, data_base) = assemble_with_data(base, &|a, u_lbl, _| {
+        a.xor(eax, eax)?;
+        a.lock().bts(qword_ptr(u_lbl), rcx)?;
+        a.adc(rax, 0)?;
+        a.lock().btc(qword_ptr(u_lbl), rcx)?;
+        a.setc(dl)?;
+        a.movzx(edx, dl)?;
+        a.shl(rdx, 1)?;
+        a.or(rax, rdx)?;
+        a.lock().btr(qword_ptr(u_lbl), rcx)?;
+        a.setc(dl)?;
+        a.movzx(edx, dl)?;
+        a.shl(rdx, 2)?;
+        a.or(rax, rdx)?;
+        a.ret()
+    });
+    unsafe {
+        core::ptr::copy_nonoverlapping(code.as_ptr(), buf, code.len());
+        let mem = core::slice::from_raw_parts_mut(data_base as *mut u8, 64);
+        for &bit_idx in &[0i64, 64, 65, -64, -63, 127, -1] {
+            // Interpreter reference
+            mem.fill(0x55);
+            jit::force(0);
+            let r_interp = emu_run_full(base, [bit_idx as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]).0;
+            let mem_interp = mem.to_vec();
+
+            // JIT execution (must take the split-lock slow path cleanly on granule-crossing shifts!)
+            mem.fill(0x55);
+            jit::force(1);
+            let r_jit = emu_run_full(base, [bit_idx as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]).0;
+            jit::force(0);
+            assert_eq!(r_jit, r_interp, "bit_idx={bit_idx}: return mismatch");
+            assert_eq!(mem, &mem_interp[..], "bit_idx={bit_idx}: memory mismatch");
+        }
+    }
+}
