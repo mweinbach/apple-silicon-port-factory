@@ -716,6 +716,10 @@ fn resolve_dispatch_slow(va: u64) -> (usize, u32) {
             f |= DF_PLAIN;
         } else if is_plain_xmm_builtin(h) {
             f |= DF_PLAIN | DF_PLAIN_XMM;
+        } else if is_plain_stack_builtin(h) {
+            f |= DF_PLAIN | DF_PLAIN_STACK;
+        } else if is_plain_xmm_stack_builtin(h) {
+            f |= DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK;
         }
         #[cfg(test)]
         {
@@ -1072,6 +1076,41 @@ fn is_plain_xmm_builtin(h: usize) -> bool {
                 }
             }
         }
+        v.retain(|&p| p != 0);
+        v.sort_unstable();
+        v.dedup();
+        v.into_boxed_slice()
+    });
+    table.binary_search(&h).is_ok()
+}
+
+/// Pure-integer leaf builtins taking 9..16 args (`DF_PLAIN | DF_PLAIN_STACK`): every
+/// stack arg 9..N is 8-byte sized/aligned, zero XMM args, never calls guest code or
+/// raises SEH.
+fn is_plain_stack_builtin(h: usize) -> bool {
+    if h == 0 {
+        return false;
+    }
+    static SORTED: std::sync::OnceLock<Box<[usize]>> = std::sync::OnceLock::new();
+    let table = SORTED.get_or_init(|| {
+        let mut v = win32_rt::plain_stack_builtin_fns().to_vec();
+        v.retain(|&p| p != 0);
+        v.sort_unstable();
+        v.dedup();
+        v.into_boxed_slice()
+    });
+    table.binary_search(&h).is_ok()
+}
+
+/// Pure-host leaf builtins using `win64_bridge!` (16 raw `u64` slots + 4 `f64` XMM
+/// slots on aarch64, never calls guest code or raises SEH): `DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK`.
+fn is_plain_xmm_stack_builtin(h: usize) -> bool {
+    if h == 0 {
+        return false;
+    }
+    static SORTED: std::sync::OnceLock<Box<[usize]>> = std::sync::OnceLock::new();
+    let table = SORTED.get_or_init(|| {
+        let mut v = win32_rt::plain_xmm_stack_builtin_fns().to_vec();
         v.retain(|&p| p != 0);
         v.sort_unstable();
         v.dedup();

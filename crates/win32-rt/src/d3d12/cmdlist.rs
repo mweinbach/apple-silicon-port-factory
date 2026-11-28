@@ -145,7 +145,7 @@ unsafe fn new_list(ty: u32, alloc: Option<*mut c_void>, pso: *mut c_void, riid: 
     if out.is_null() {
         return S_FALSE;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     if kind == ListType::Bundle {
         return failed!(E_NOTIMPL, "CreateCommandList: bundles are not implemented");
     }
@@ -169,7 +169,7 @@ unsafe fn new_list(ty: u32, alloc: Option<*mut c_void>, pso: *mut c_void, riid: 
             apply_pso(s, p);
         });
     }
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
 }
@@ -1755,6 +1755,20 @@ pub(crate) fn plain_fns() -> &'static [usize] {
             copy_raytracing_acceleration_structure as *const () as usize,
             set_pipeline_state1 as *const () as usize,
             dispatch_rays as *const () as usize,
+        ]
+        .into_boxed_slice()
+    })
+}
+
+/// Pure-host leaf `ID3D12GraphicsCommandList` COM methods using `win64_bridge!`
+/// (16 raw `u64` slots + 4 `f64` XMM slots on aarch64, never re-enter guest code)
+/// eligible for `DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK`.
+pub(crate) fn plain_xmm_stack_fns() -> &'static [usize] {
+    static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        vec![
+            crate::bridge_entry!(clear_depth_stencil_view) as usize,
+            crate::bridge_entry!(om_set_depth_bounds) as usize,
         ]
         .into_boxed_slice()
     })

@@ -1972,10 +1972,22 @@ fn promoted_ucrt_convert_stdio_and_win32_io_leaves_df_plain() {
         crate::exe::unregister_native_va(va);
     }
 
-    // APC-capable and >8-arg exports must stay off DF_PLAIN.
+    // APC-capable exports must stay off DF_PLAIN.
     for &(dll, name) in &[
         ("kernel32.dll", "ReadFileEx"),
         ("kernel32.dll", "WriteFileEx"),
+    ] {
+        let p = exp(dll, name);
+        let va = alloc_va();
+        crate::exe::register_native_va(va, p);
+        let (_, fl) = resolve_dispatch(va);
+        assert_eq!(fl & DF_PLAIN, 0, "{dll}!{name}: must NOT have DF_PLAIN");
+        crate::exe::unregister_native_va(va);
+    }
+
+    // 9-arg pure-integer leaves with an 8-byte 9th stack arg use DF_PLAIN | DF_PLAIN_STACK
+    // (never bare 8-arg DF_PLAIN).
+    for &(dll, name) in &[
         ("advapi32.dll", "RegCreateKeyExA"),
         ("advapi32.dll", "RegCreateKeyExW"),
     ] {
@@ -1983,7 +1995,11 @@ fn promoted_ucrt_convert_stdio_and_win32_io_leaves_df_plain() {
         let va = alloc_va();
         crate::exe::register_native_va(va, p);
         let (_, fl) = resolve_dispatch(va);
-        assert_eq!(fl & DF_PLAIN, 0, "{dll}!{name}: must NOT have DF_PLAIN");
+        assert_eq!(
+            fl & (DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK),
+            DF_PLAIN | DF_PLAIN_STACK,
+            "{dll}!{name}: expected DF_PLAIN | DF_PLAIN_STACK, got flags={fl:#x}"
+        );
         crate::exe::unregister_native_va(va);
     }
 
@@ -9415,6 +9431,66 @@ fn xfer_plain_widened_abi_shapes_int_xmm_stack_and_bail() {
         assert_eq!(fl & (DF_PLAIN | DF_PLAIN_XMM), DF_PLAIN | DF_PLAIN_XMM, "sinf must have DF_PLAIN | DF_PLAIN_XMM");
         crate::exe::unregister_native_va(va_sf);
     }
+    if let Some(mb) = win32_rt::lookup("ucrtbase.dll", "mbstowcs_s") {
+        let va_mb = arena_alloc(32, 16) as u64;
+        crate::exe::register_native_va(va_mb, mb as usize);
+        let (_, fl) = resolve_dispatch(va_mb);
+        assert_eq!(fl & (DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK), DF_PLAIN, "mbstowcs_s must have DF_PLAIN");
+        crate::exe::unregister_native_va(va_mb);
+    }
+    if let Some(rk) = win32_rt::lookup("advapi32.dll", "RegCreateKeyExW") {
+        let va_rk = arena_alloc(32, 16) as u64;
+        crate::exe::register_native_va(va_rk, rk as usize);
+        let (_, fl) = resolve_dispatch(va_rk);
+        assert_eq!(
+            fl & (DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK),
+            DF_PLAIN | DF_PLAIN_STACK,
+            "RegCreateKeyExW must have DF_PLAIN | DF_PLAIN_STACK"
+        );
+        crate::exe::unregister_native_va(va_rk);
+    }
+    {
+        use win32_rt::d3d12::com::ComClass as _;
+        let dev_vtbl = win32_rt::d3d12::device::Device::class().vtbl;
+        let slot_idx = |names: &[&str], name: &str| names.iter().position(|&m| m == name).unwrap();
+        let rem_idx = slot_idx(win32_rt::d3d12::vtables::ID3D12Device14, "GetDeviceRemovedReason");
+        let fp_idx = slot_idx(win32_rt::d3d12::vtables::ID3D12Device14, "GetCopyableFootprints");
+        let rem_fn = unsafe { *dev_vtbl.add(rem_idx) };
+        let fp_fn = unsafe { *dev_vtbl.add(fp_idx) };
+        let cl_vtbl = win32_rt::d3d12::cmdlist::CommandList::class().vtbl;
+        let cdsv_idx = slot_idx(win32_rt::d3d12::vtables::ID3D12GraphicsCommandList10, "ClearDepthStencilView");
+        let cdsv_fn = unsafe { *cl_vtbl.add(cdsv_idx) };
+
+        let va_rem = arena_alloc(32, 16) as u64;
+        let va_fp = arena_alloc(32, 16) as u64;
+        let va_cdsv = arena_alloc(32, 16) as u64;
+        crate::exe::register_native_va(va_rem, rem_fn);
+        crate::exe::register_native_va(va_fp, fp_fn);
+        crate::exe::register_native_va(va_cdsv, cdsv_fn);
+
+        let (_, fl_rem) = resolve_dispatch(va_rem);
+        assert_eq!(
+            fl_rem & (DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK),
+            DF_PLAIN,
+            "ID3D12Device::GetDeviceRemovedReason must have DF_PLAIN"
+        );
+        let (_, fl_fp) = resolve_dispatch(va_fp);
+        assert_eq!(
+            fl_fp & (DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK),
+            DF_PLAIN | DF_PLAIN_STACK,
+            "ID3D12Device::GetCopyableFootprints must have DF_PLAIN | DF_PLAIN_STACK"
+        );
+        let (_, fl_cdsv) = resolve_dispatch(va_cdsv);
+        assert_eq!(
+            fl_cdsv & (DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK),
+            DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK,
+            "ID3D12GraphicsCommandList::ClearDepthStencilView must have DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK"
+        );
+
+        crate::exe::unregister_native_va(va_rem);
+        crate::exe::unregister_native_va(va_fp);
+        crate::exe::unregister_native_va(va_cdsv);
+    }
 
     // Build two tiny guest wrappers that invoke `[r11]` (passed in `rax` -> `call rax` and `jmp rax`)
     // preserving all 16 Win64 args (`rcx, rdx, r8, r9`, `[rsp+0x20..0x80]`) and `xmm0..3`.
@@ -9501,6 +9577,65 @@ fn xfer_plain_widened_abi_shapes_int_xmm_stack_and_bail() {
                 );
             }
         }
+
+        // End-to-end 9-arg real COM method (`ID3D12Device14::GetCopyableFootprints`)
+        // dispatched via `DF_PLAIN | DF_PLAIN_STACK`: verifies stack arg 9 (`pTotalBytes`)
+        // is delivered identically under interpreter and JIT for both `call rax` and `jmp rax`.
+        use win32_rt::d3d12::com::ComClass as _;
+        let dev_vtbl = win32_rt::d3d12::device::Device::class().vtbl;
+        let fp_idx = win32_rt::d3d12::vtables::ID3D12Device14
+            .iter()
+            .position(|&m| m == "GetCopyableFootprints")
+            .unwrap();
+        let fp_fn = unsafe { *dev_vtbl.add(fp_idx) };
+        let va_fp_live = arena_alloc(32, 16) as u64;
+        crate::exe::register_native_va(va_fp_live, fp_fn);
+
+        // D3D12_RESOURCE_DESC (56 bytes): BUFFER, Width=256, Height=1, Depth=1, Mips=1, SampleCount=1, Layout=ROW_MAJOR.
+        let mut desc = [0u8; 56];
+        desc[0..4].copy_from_slice(&1u32.to_le_bytes()); // Dimension = BUFFER
+        desc[16..24].copy_from_slice(&256u64.to_le_bytes()); // Width = 256
+        desc[24..28].copy_from_slice(&1u32.to_le_bytes()); // Height = 1
+        desc[28..30].copy_from_slice(&1u16.to_le_bytes()); // DepthOrArraySize = 1
+        desc[30..32].copy_from_slice(&1u16.to_le_bytes()); // MipLevels = 1
+        desc[36..40].copy_from_slice(&1u32.to_le_bytes()); // SampleCount = 1
+        desc[44..48].copy_from_slice(&1u32.to_le_bytes()); // Layout = ROW_MAJOR
+        let mut rows = 0u32;
+        let mut row_size = 0u64;
+        let mut total = 0u64;
+        let fp_gpr = [
+            0u64, // this (unused by GetCopyableFootprints)
+            desc.as_ptr() as u64,
+            0, // FirstSubresource
+            1, // NumSubresources
+            64, // BaseOffset
+            0, // pLayouts = NULL
+            &mut rows as *mut u32 as u64,
+            &mut row_size as *mut u64 as u64,
+        ];
+        let fp_stk = [&mut total as *mut u64 as u64, 0, 0, 0, 0, 0, 0, 0];
+        unsafe { *(slot_addr as *mut u64) = va_fp_live };
+        for (wrap, wname) in [(call_wrap, "call rax"), (tail_wrap, "jmp rax")] {
+            rows = 0;
+            row_size = 0;
+            total = 0;
+            jit::force(2);
+            unsafe { emu_run_full(wrap, fp_gpr, xmm, fp_stk) };
+            let want = (rows, row_size, total);
+            assert_eq!(want, (1, 256, 256), "interp {wname} GetCopyableFootprints");
+
+            rows = 0;
+            row_size = 0;
+            total = 0;
+            jit::force(1);
+            let xp0 = test_xfer_plain();
+            unsafe { emu_run_full(wrap, fp_gpr, xmm, fp_stk) };
+            let xp1 = test_xfer_plain();
+            jit::force(0);
+            assert_eq!((rows, row_size, total), want, "jit {wname} GetCopyableFootprints");
+            assert!(xp1 >= xp0 + 1, "{wname} GetCopyableFootprints must hit xfer_plain");
+        }
+        crate::exe::unregister_native_va(va_fp_live);
     });
     h.join().unwrap();
 
