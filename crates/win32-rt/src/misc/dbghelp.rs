@@ -80,8 +80,9 @@ pub unsafe extern "win64" fn SymFunctionTableAccess64(_process: HANDLE, addr: u6
 }
 
 /// `PIMAGE_NT_HEADERS IMAGEAPI ImageNtHeader(PVOID Base)`:
-/// Validates the DOS (`MZ`) and PE (`PE\0\0`) signatures at `Base` and returns a pointer
-/// to `IMAGE_NT_HEADERS`, or `NULL` with `ERROR_BAD_EXE_FORMAT` on invalid input.
+/// Validates the DOS (`MZ`) and PE (`PE\0\0`) signatures at `Base` through the fault-safe
+/// reader and returns a pointer to `IMAGE_NT_HEADERS`, or `NULL` with `ERROR_BAD_EXE_FORMAT`
+/// on invalid or unreadable input.
 pub unsafe extern "win64" fn ImageNtHeader(base: *mut c_void) -> *mut c_void {
     const ERROR_BAD_EXE_FORMAT: u32 = 193;
     const IMAGE_DOS_SIGNATURE: u16 = 0x5A4D; // "MZ"
@@ -92,24 +93,37 @@ pub unsafe extern "win64" fn ImageNtHeader(base: *mut c_void) -> *mut c_void {
         crate::teb::set_last_error(ERROR_BAD_EXE_FORMAT);
         return std::ptr::null_mut();
     }
-    let bytes = base as *const u8;
-    let magic = (bytes as *const u16).read_unaligned();
+    let base_addr = base as usize as u64;
+    let mut dos = [0u8; 0x40];
+    if !crate::crash::safe_read(base_addr, &mut dos) {
+        crate::teb::set_last_error(ERROR_BAD_EXE_FORMAT);
+        return std::ptr::null_mut();
+    }
+    let magic = u16::from_le_bytes([dos[0], dos[1]]);
     if magic != IMAGE_DOS_SIGNATURE {
         crate::teb::set_last_error(ERROR_BAD_EXE_FORMAT);
         return std::ptr::null_mut();
     }
-    let e_lfanew = (bytes.add(0x3C) as *const i32).read_unaligned();
+    let e_lfanew = i32::from_le_bytes([dos[0x3C], dos[0x3D], dos[0x3E], dos[0x3F]]);
     if e_lfanew <= 0 || (e_lfanew as usize) > MAX_LFANEW {
         crate::teb::set_last_error(ERROR_BAD_EXE_FORMAT);
         return std::ptr::null_mut();
     }
-    let nt = bytes.add(e_lfanew as usize);
-    let sig = (nt as *const u32).read_unaligned();
+    let Some(nt_addr) = base_addr.checked_add(e_lfanew as u64) else {
+        crate::teb::set_last_error(ERROR_BAD_EXE_FORMAT);
+        return std::ptr::null_mut();
+    };
+    let mut nt_hdr = [0u8; 24]; // Signature (4) + IMAGE_FILE_HEADER (20)
+    if !crate::crash::safe_read(nt_addr, &mut nt_hdr) {
+        crate::teb::set_last_error(ERROR_BAD_EXE_FORMAT);
+        return std::ptr::null_mut();
+    }
+    let sig = u32::from_le_bytes([nt_hdr[0], nt_hdr[1], nt_hdr[2], nt_hdr[3]]);
     if sig != IMAGE_NT_SIGNATURE {
         crate::teb::set_last_error(ERROR_BAD_EXE_FORMAT);
         return std::ptr::null_mut();
     }
-    nt as *mut c_void
+    nt_addr as usize as *mut c_void
 }
 
 pub unsafe extern "win64" fn SymGetModuleBase64(process: HANDLE, addr: u64) -> u64 {
@@ -3822,6 +3836,32 @@ mod tests {
             (base.add(0x3C) as *mut i32).write_unaligned(-16);
             assert!(ImageNtHeader(base as *mut c_void).is_null());
             assert_eq!(crate::teb::last_error(), 193);
+
+            // Unreadable base and e_lfanew pointing into an unmapped/guard page fail
+            // cleanly via safe_read without faulting.
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let map = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(map, libc::MAP_FAILED);
+            let guard = (map as *mut u8).add(page);
+            assert_eq!(libc::mprotect(guard as *mut c_void, page, libc::PROT_NONE), 0);
+
+            assert!(ImageNtHeader(guard as *mut c_void).is_null());
+            assert_eq!(crate::teb::last_error(), 193);
+
+            let p = map as *mut u8;
+            (p as *mut u16).write_unaligned(0x5A4D); // MZ
+            (p.add(0x3C) as *mut i32).write_unaligned(page as i32); // points at PROT_NONE guard page
+            assert!(ImageNtHeader(map).is_null());
+            assert_eq!(crate::teb::last_error(), 193);
+
+            assert_eq!(libc::munmap(map, page * 2), 0);
         }
     }
 }
