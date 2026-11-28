@@ -17,10 +17,14 @@
 //! - `MFCreateDXGISurfaceBuffer` (`IMFMediaBuffer` + `IMF2DBuffer2` + `IMFDXGIBuffer`,
 //!   wrapping real `IDXGISurface` / D3D11 textures or D3D12 buffers).
 
+mod async_work;
 mod attributes;
 mod buffer;
+mod descriptors;
 mod dxgi_buffer;
 mod dxgi_manager;
+mod events;
+mod mft_enum;
 mod sample;
 
 use std::ffi::c_void;
@@ -42,14 +46,29 @@ pub const STRSAFE_E_INSUFFICIENT_BUFFER: HRESULT = 0x8007_007Au32 as HRESULT;
 
 pub const MF_E_BUFFERTOOSMALL: HRESULT = 0xC00D_36B1u32 as HRESULT;
 pub const MF_E_INVALIDREQUEST: HRESULT = 0xC00D_36B2u32 as HRESULT;
+pub const MF_E_INVALIDMEDIATYPE: HRESULT = 0xC00D_36B4u32 as HRESULT;
 pub const MF_E_NOT_INITIALIZED: HRESULT = 0xC00D_36B6u32 as HRESULT;
+pub const MF_E_NO_MORE_TYPES: HRESULT = 0xC00D_36B9u32 as HRESULT;
 pub const MF_E_INVALIDTYPE: HRESULT = 0xC00D_36BDu32 as HRESULT;
 pub const MF_E_INVALIDINDEX: HRESULT = 0xC00D_36BFu32 as HRESULT;
 pub const MF_E_NO_SAMPLE_TIMESTAMP: HRESULT = 0xC00D_36C8u32 as HRESULT;
 pub const MF_E_NO_SAMPLE_DURATION: HRESULT = 0xC00D_36C9u32 as HRESULT;
+pub const MF_E_NOT_FOUND: HRESULT = 0xC00D_36D5u32 as HRESULT;
+pub const MF_E_MULTIPLE_SUBSCRIBERS: HRESULT = 0xC00D_36DAu32 as HRESULT;
 pub const MF_E_BAD_STARTUP_VERSION: HRESULT = 0xC00D_36E3u32 as HRESULT;
 pub const MF_E_ATTRIBUTENOTFOUND: HRESULT = 0xC00D_36E6u32 as HRESULT;
-pub const MF_E_NOT_FOUND: HRESULT = 0xC00D_36D5u32 as HRESULT;
+pub const MF_E_INVALID_WORKQUEUE: HRESULT = 0xC00D_36FFu32 as HRESULT;
+pub const MF_E_NO_EVENTS_AVAILABLE: HRESULT = 0xC00D_3E80u32 as HRESULT;
+pub const MF_E_SHUTDOWN: HRESULT = 0xC00D_3E85u32 as HRESULT;
+
+// Event queue & work queue flags/IDs (mfapi.h / mfobjects.h)
+pub const MF_EVENT_FLAG_NO_WAIT: u32 = 0x0000_0001;
+pub const MFASYNC_CALLBACK_QUEUE_STANDARD: u32 = 0x0000_0001;
+pub const MFASYNC_CALLBACK_QUEUE_RT: u32 = 0x0000_0002;
+pub const MFASYNC_CALLBACK_QUEUE_IO: u32 = 0x0000_0003;
+pub const MFASYNC_CALLBACK_QUEUE_TIMER: u32 = 0x0000_0004;
+pub const MFASYNC_CALLBACK_QUEUE_MULTITHREADED: u32 = 0x0000_0005;
+pub const MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION: u32 = 0x0000_0007;
 
 pub const MF_E_DXGI_DEVICE_NOT_INITIALIZED: HRESULT = 0x8004_1000u32 as HRESULT;
 pub const MF_E_DXGI_NEW_VIDEO_DEVICE: HRESULT = 0x8004_1001u32 as HRESULT;
@@ -100,6 +119,15 @@ pub const IID_IMF2DBuffer2: Guid = guid("33ae5ea6-4316-436f-8ddd-d73d22f829ec");
 pub const IID_IMFSample: Guid = guid("c40a00f2-b93a-4d80-ae8c-5a1c634f58e4");
 pub const IID_IMFDXGIDeviceManager: Guid = guid("eb533d5d-2db6-40f8-97a9-494692014f07");
 pub const IID_IMFDXGIBuffer: Guid = guid("e7174cfa-1c9e-48b1-8866-626226bfc258");
+pub const IID_IMFAsyncResult: Guid = guid("ac6b7889-0740-4d51-8619-905994a55cc6");
+pub const IID_IMFAsyncCallback: Guid = guid("a27003cf-2354-4f2a-8d6a-ab7cff15437e");
+pub const IID_IMFMediaEvent: Guid = guid("df598932-f10c-4e39-bba2-c308f101daa3");
+pub const IID_IMFMediaEventGenerator: Guid = guid("2cd0bd52-bcd5-4b89-b62c-eadc0c031e7d");
+pub const IID_IMFMediaEventQueue: Guid = guid("36f846fc-2256-48b6-b58e-e2b638316581");
+pub const IID_IMFMediaTypeHandler: Guid = guid("e93dcf6c-4b07-4e1e-8123-aa16ed6eadf5");
+pub const IID_IMFStreamDescriptor: Guid = guid("56c03d9c-9dbb-45f5-ab4b-d80f47c05938");
+pub const IID_IMFPresentationDescriptor: Guid = guid("03cb2711-24d7-4db6-a17f-f3a7a479a536");
+pub const IID_IMFActivate: Guid = guid("7fee9e9a-4a89-47a6-899c-b6a53a70fb67");
 
 // ============================================================================
 // Platform Lifecycle & Win64 Export Facade
@@ -203,6 +231,106 @@ pub unsafe extern "win64" fn MFCreateDXGISurfaceBuffer(
         u_subresource_index,
         f_bottom_up_when_linear,
         pp_buffer,
+    )
+}
+
+pub unsafe extern "win64" fn MFCreateAsyncResult(
+    punk_object: *mut c_void,
+    p_callback: *mut c_void,
+    punk_state: *mut c_void,
+    pp_async_result: *mut *mut c_void,
+) -> HRESULT {
+    async_work::create_async_result(punk_object, p_callback, punk_state, pp_async_result)
+}
+
+pub unsafe extern "win64" fn MFInvokeCallback(p_async_result: *mut c_void) -> HRESULT {
+    async_work::invoke_callback(p_async_result)
+}
+
+pub unsafe extern "win64" fn MFAllocateWorkQueue(pdw_work_queue: *mut u32) -> HRESULT {
+    async_work::allocate_work_queue(pdw_work_queue)
+}
+
+pub unsafe extern "win64" fn MFUnlockWorkQueue(dw_work_queue: u32) -> HRESULT {
+    async_work::unlock_work_queue(dw_work_queue)
+}
+
+pub unsafe extern "win64" fn MFPutWorkItem(
+    dw_queue: u32,
+    p_callback: *mut c_void,
+    p_state: *mut c_void,
+) -> HRESULT {
+    async_work::put_work_item(dw_queue, p_callback, p_state)
+}
+
+pub unsafe extern "win64" fn MFPutWorkItemEx(
+    dw_queue: u32,
+    p_result: *mut c_void,
+) -> HRESULT {
+    async_work::put_work_item_ex(dw_queue, p_result)
+}
+
+pub unsafe extern "win64" fn MFCreateMediaEvent(
+    met: u32,
+    guid_extended_type: *const Guid,
+    hr_status: HRESULT,
+    pv_value: *const u8,
+    pp_event: *mut *mut c_void,
+) -> HRESULT {
+    events::create_media_event(met, guid_extended_type, hr_status, pv_value, pp_event)
+}
+
+pub unsafe extern "win64" fn MFCreateEventQueue(
+    pp_media_event_queue: *mut *mut c_void,
+) -> HRESULT {
+    events::create_event_queue(pp_media_event_queue)
+}
+
+pub unsafe extern "win64" fn MFCreateStreamDescriptor(
+    dw_stream_identifier: u32,
+    c_media_types: u32,
+    ap_media_types: *const *mut c_void,
+    pp_descriptor: *mut *mut c_void,
+) -> HRESULT {
+    descriptors::create_stream_descriptor(
+        dw_stream_identifier,
+        c_media_types,
+        ap_media_types,
+        pp_descriptor,
+    )
+}
+
+pub unsafe extern "win64" fn MFCreatePresentationDescriptor(
+    c_stream_descriptors: u32,
+    ap_stream_descriptors: *const *mut c_void,
+    pp_presentation_descriptor: *mut *mut c_void,
+) -> HRESULT {
+    descriptors::create_presentation_descriptor(
+        c_stream_descriptors,
+        ap_stream_descriptors,
+        pp_presentation_descriptor,
+    )
+}
+
+/// `HRESULT MFTEnumEx(GUID guidCategory, UINT32 Flags, const MFT_REGISTER_TYPE_INFO *pInputType, const MFT_REGISTER_TYPE_INFO *pOutputType, IMFActivate ***pppMFTActivate, UINT32 *pnumMFTActivate)`.
+///
+/// Win64 passes the 16-byte `GUID guidCategory` by hidden pointer in `RCX`; typing the first
+/// parameter as `*const Guid` keeps `RCX -> x0` aligned 1:1 on AAPCS64 without splitting across `x0..x1`.
+pub unsafe extern "win64" fn MFTEnumEx(
+    guid_category: *const Guid,
+    flags: u32,
+    p_input_type: *const mft_enum::MftRegisterTypeInfo,
+    p_output_type: *const mft_enum::MftRegisterTypeInfo,
+    ppp_mft_activate: *mut *mut *mut c_void,
+    pnum_mft_activate: *mut u32,
+) -> HRESULT {
+    mft_enum::mft_enum_ex(
+        guid_category,
+        flags,
+        p_input_type,
+        p_output_type,
+        ppp_mft_activate,
+        pnum_mft_activate,
     )
 }
 
