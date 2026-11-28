@@ -31,6 +31,9 @@ const ULF_NO_ERRNO: u32 = 0x0100_0000;
 
 /// Default maximum adaptive spin budget (µs) before parking in `__ulock_wait`.
 pub(crate) const DEFAULT_WAIT_SPIN_US: u64 = 12;
+/// Default maximum adaptive spin budget (µs) for short-lived lock waits
+/// (`SRWLOCK`, `CRITICAL_SECTION`), tracked independently of CV/Event sleeps.
+pub(crate) const DEFAULT_LOCK_SPIN_US: u64 = 2;
 /// Hard upper bound on spin loop iterations regardless of clock speed.
 const MAX_SPIN_ITERS: u32 = 512;
 /// Sleep duration (µs) above which a wait is considered an idle/long sleep for
@@ -39,6 +42,9 @@ const LONG_SLEEP_US: u64 = 150;
 /// Number of long sleeps between brief 2 µs probes once an idle thread has
 /// decayed to 0 spin budget.
 const IDLE_PROBE_INTERVAL: u16 = 32;
+/// Shorter probe interval for lock waits so locks transitioning from long to
+/// short critical sections recover quickly.
+const LOCK_IDLE_PROBE_INTERVAL: u16 = 16;
 
 const IDLE: u32 = 0;
 const NOTIFIED: u32 = 1;
@@ -52,6 +58,7 @@ pub struct Parker {
 
 struct Config {
     spin_max_us: u64,
+    lock_spin_max_us: u64,
     stats: bool,
 }
 
@@ -73,9 +80,15 @@ fn env_flag_pair(primary: &str, alias: &str) -> bool {
 #[inline(always)]
 fn config() -> &'static Config {
     static C: OnceLock<Config> = OnceLock::new();
-    C.get_or_init(|| Config {
-        spin_max_us: env_u64_pair("PORT_WAIT_SPIN_US", "AW2_WAIT_SPIN_US", DEFAULT_WAIT_SPIN_US),
-        stats: env_flag_pair("PORT_WAKE_STATS", "AW2_WAKE_STATS"),
+    C.get_or_init(|| {
+        let spin_max_us = env_u64_pair("PORT_WAIT_SPIN_US", "AW2_WAIT_SPIN_US", DEFAULT_WAIT_SPIN_US);
+        let default_lock = if spin_max_us == 0 { 0 } else { DEFAULT_LOCK_SPIN_US };
+        let lock_spin_max_us = env_u64_pair("PORT_LOCK_SPIN_US", "AW2_LOCK_SPIN_US", default_lock);
+        Config {
+            spin_max_us,
+            lock_spin_max_us,
+            stats: env_flag_pair("PORT_WAKE_STATS", "AW2_WAKE_STATS"),
+        }
     })
 }
 
@@ -236,6 +249,18 @@ pub(crate) fn deadline_from_duration(timeout: Option<Duration>) -> Option<u64> {
     timeout.map(|d| ticks_now().saturating_add(duration_to_ticks(d)))
 }
 
+/// Convert a Win32 millisecond timeout (`INFINITE` = `None`) into a zero-syscall tick deadline.
+#[inline(always)]
+pub(crate) fn deadline_from_ms(ms: u32) -> Option<u64> {
+    if ms == crate::types::INFINITE {
+        None
+    } else if ms == 0 {
+        Some(ticks_now())
+    } else {
+        Some(ticks_now().saturating_add(us_to_ticks((ms as u64).saturating_mul(1_000))))
+    }
+}
+
 /// True if an optional absolute tick deadline has already elapsed.
 #[inline(always)]
 pub(crate) fn deadline_expired(deadline_ticks: Option<u64>) -> bool {
@@ -243,7 +268,7 @@ pub(crate) fn deadline_expired(deadline_ticks: Option<u64>) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Per-thread adaptive bounded spin controller
+// Per-thread adaptive bounded spin controllers (wait waits vs short lock waits)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -258,15 +283,19 @@ struct ThreadSpinState {
 
 impl ThreadSpinState {
     const fn new() -> Self {
+        Self::with_initial(2)
+    }
+
+    const fn with_initial(initial_us: u32) -> Self {
         Self {
-            budget_us: 2,
+            budget_us: initial_us,
             miss_streak: 0,
             probe_countdown: 0,
         }
     }
 
     #[inline]
-    fn next_budget_us(&mut self, cap_us: u64) -> u64 {
+    fn next_budget_us(&mut self, cap_us: u64, probe_interval: u16) -> u64 {
         if cap_us == 0 {
             return 0;
         }
@@ -275,7 +304,7 @@ impl ThreadSpinState {
             return self.budget_us.min(cap32) as u64;
         }
         if self.probe_countdown == 0 {
-            self.probe_countdown = IDLE_PROBE_INTERVAL;
+            self.probe_countdown = probe_interval;
             return 2u64.min(cap_us);
         }
         self.probe_countdown -= 1;
@@ -294,7 +323,7 @@ impl ThreadSpinState {
     }
 
     #[inline]
-    fn on_sleep_done(&mut self, sleep_us: u64, timed_out: bool, cap_us: u64) {
+    fn on_sleep_done(&mut self, sleep_us: u64, timed_out: bool, cap_us: u64, probe_interval: u16) {
         if cap_us == 0 {
             return;
         }
@@ -303,7 +332,7 @@ impl ThreadSpinState {
             self.miss_streak = self.miss_streak.saturating_add(1);
             if self.miss_streak >= 2 {
                 self.budget_us = 0;
-                self.probe_countdown = IDLE_PROBE_INTERVAL;
+                self.probe_countdown = probe_interval;
             } else {
                 self.budget_us /= 2;
             }
@@ -319,7 +348,11 @@ impl ThreadSpinState {
 }
 
 thread_local! {
+    /// Adaptive spin budget for wait primitives (`Event`, `Semaphore`, `CONDITION_VARIABLE`, `WaitOnAddress`).
     static SPIN_STATE: Cell<ThreadSpinState> = const { Cell::new(ThreadSpinState::new()) };
+    /// Separate adaptive spin budget for short-lived lock primitives (`SRWLOCK`, `CRITICAL_SECTION`)
+    /// so long CV/Event sleeps between frames do not zero out lock spin budgets.
+    static LOCK_SPIN_STATE: Cell<ThreadSpinState> = const { Cell::new(ThreadSpinState::new()) };
 }
 
 #[inline(always)]
@@ -336,7 +369,23 @@ fn next_thread_spin_budget_us(cap_us: u64) -> u64 {
     SPIN_STATE
         .try_with(|c| {
             let mut st = c.get();
-            let b = st.next_budget_us(eff_cap);
+            let b = st.next_budget_us(eff_cap, IDLE_PROBE_INTERVAL);
+            c.set(st);
+            b
+        })
+        .unwrap_or(0)
+}
+
+#[inline]
+fn next_lock_spin_budget_us(cap_us: u64) -> u64 {
+    let eff_cap = config().lock_spin_max_us.min(cap_us);
+    if eff_cap == 0 {
+        return 0;
+    }
+    LOCK_SPIN_STATE
+        .try_with(|c| {
+            let mut st = c.get();
+            let b = st.next_budget_us(eff_cap, LOCK_IDLE_PROBE_INTERVAL);
             c.set(st);
             b
         })
@@ -399,7 +448,28 @@ pub(crate) fn record_sleep_outcome(sleep_us: u64, timed_out: bool) {
     let cap = config().spin_max_us;
     let _ = SPIN_STATE.try_with(|c| {
         let mut st = c.get();
-        st.on_sleep_done(sleep_us, timed_out, cap);
+        st.on_sleep_done(sleep_us, timed_out, cap, IDLE_PROBE_INTERVAL);
+        c.set(st);
+    });
+}
+
+#[inline]
+pub(crate) fn record_lock_spin_hit() {
+    let cap = config().lock_spin_max_us;
+    let _ = LOCK_SPIN_STATE.try_with(|c| {
+        let mut st = c.get();
+        st.on_spin_hit(cap);
+        c.set(st);
+    });
+    record_spin_hit_stat();
+}
+
+#[inline]
+pub(crate) fn record_lock_sleep_outcome(sleep_us: u64) {
+    let cap = config().lock_spin_max_us;
+    let _ = LOCK_SPIN_STATE.try_with(|c| {
+        let mut st = c.get();
+        st.on_sleep_done(sleep_us, false, cap, LOCK_IDLE_PROBE_INTERVAL);
         c.set(st);
     });
 }
@@ -417,6 +487,36 @@ fn run_bounded_spin_ticks(max_ticks: u64, mut check: impl FnMut() -> bool) -> bo
         }
         std::hint::spin_loop();
         if (i & 7) == 7 && ticks_now().wrapping_sub(start) >= max_ticks {
+            return false;
+        }
+    }
+    false
+}
+
+/// Bounded adaptive spin for short-lived lock primitives (`SRWLOCK`, `CRITICAL_SECTION`)
+/// using exponential backoff and the dedicated per-thread `LOCK_SPIN_STATE`.
+#[inline]
+pub(crate) fn spin_lock_until(cap_us: u64, mut check: impl FnMut() -> bool) -> bool {
+    let budget_us = next_lock_spin_budget_us(cap_us);
+    if budget_us == 0 {
+        return false;
+    }
+    let max_ticks = us_to_ticks(budget_us);
+    let start = ticks_now();
+    let mut backoff = 1u32;
+    let mut total = 0u32;
+    while total < MAX_SPIN_ITERS {
+        if check() {
+            record_lock_spin_hit();
+            return true;
+        }
+        let n = backoff.min(8);
+        for _ in 0..n {
+            std::hint::spin_loop();
+        }
+        total += n;
+        backoff = (backoff << 1).min(8);
+        if ticks_now().wrapping_sub(start) >= max_ticks {
             return false;
         }
     }
@@ -537,8 +637,20 @@ impl Parker {
             })
     }
 
+    /// Block directly in `__ulock_wait` without an additional spin phase,
+    /// recording the sleep outcome in the lock spin controller rather than the
+    /// general wait spin controller (used by `SRWLOCK` and `CRITICAL_SECTION`).
+    pub(crate) fn park_lock_sleep_only_ticks(&self, deadline_ticks: Option<u64>) -> bool {
+        self.park_sleep_loop_ex(|| deadline_ticks_timeout_us(deadline_ticks), true)
+    }
+
     #[inline]
-    fn park_sleep_loop(&self, mut next_timeout_us: impl FnMut() -> Option<u32>) -> bool {
+    fn park_sleep_loop(&self, next_timeout_us: impl FnMut() -> Option<u32>) -> bool {
+        self.park_sleep_loop_ex(next_timeout_us, false)
+    }
+
+    #[inline]
+    fn park_sleep_loop_ex(&self, mut next_timeout_us: impl FnMut() -> Option<u32>, is_lock: bool) -> bool {
         if self.word.load(Ordering::Acquire) == NOTIFIED {
             return false;
         }
@@ -554,6 +666,10 @@ impl Parker {
         let mut timed_out = false;
         let mut interrupted = false;
         loop {
+            if crate::thread::is_current_terminate_requested() {
+                interrupted = true;
+                break;
+            }
             let Some(timeout_us) = next_timeout_us() else {
                 timed_out = true;
                 break;
@@ -571,7 +687,11 @@ impl Parker {
             };
             if self.word.load(Ordering::Acquire) != SLEEPING {
                 let sleep_us = ticks_to_us(ticks_now().wrapping_sub(sleep_start));
-                record_sleep_outcome(sleep_us, false);
+                if is_lock {
+                    record_lock_sleep_outcome(sleep_us);
+                } else {
+                    record_sleep_outcome(sleep_us, false);
+                }
                 return false;
             }
             if rc == -libc::EINTR && crate::thread::is_current_terminate_requested() {
@@ -584,7 +704,11 @@ impl Parker {
             .word
             .compare_exchange(SLEEPING, IDLE, Ordering::AcqRel, Ordering::Acquire);
         let sleep_us = ticks_to_us(ticks_now().wrapping_sub(sleep_start));
-        record_sleep_outcome(sleep_us, timed_out);
+        if is_lock {
+            record_lock_sleep_outcome(sleep_us);
+        } else {
+            record_sleep_outcome(sleep_us, timed_out);
+        }
         interrupted
     }
 
@@ -658,6 +782,21 @@ impl WordLock {
             .is_err()
         {
             self.lock_slow();
+        }
+    }
+
+    #[inline]
+    pub fn try_lock(&self) -> bool {
+        crate::thread::defer_terminate_enter();
+        if self
+            .word
+            .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            true
+        } else {
+            crate::thread::defer_terminate_leave();
+            false
         }
     }
 
@@ -753,24 +892,24 @@ mod tests {
     #[test]
     fn adaptive_spin_decays_to_zero_on_long_sleeps_and_ramps_on_hits() {
         let mut st = ThreadSpinState::new();
-        assert_eq!(st.next_budget_us(12), 2);
+        assert_eq!(st.next_budget_us(12, IDLE_PROBE_INTERVAL), 2);
         // Two long sleeps must decay budget to 0.
-        st.on_sleep_done(500, false, 12);
+        st.on_sleep_done(500, false, 12, IDLE_PROBE_INTERVAL);
         assert_eq!(st.budget_us, 1);
-        st.on_sleep_done(500, false, 12);
+        st.on_sleep_done(500, false, 12, IDLE_PROBE_INTERVAL);
         assert_eq!(st.budget_us, 0);
         // Next IDLE_PROBE_INTERVAL calls return 0 (no spinning while idle), then one 2 us probe.
         for _ in 0..IDLE_PROBE_INTERVAL {
-            assert_eq!(st.next_budget_us(12), 0);
+            assert_eq!(st.next_budget_us(12, IDLE_PROBE_INTERVAL), 0);
         }
-        assert_eq!(st.next_budget_us(12), 2);
+        assert_eq!(st.next_budget_us(12, IDLE_PROBE_INTERVAL), 2);
         // Spin hits ramp linearly (+2 us) up to cap.
         for _ in 0..6 {
             st.on_spin_hit(12);
         }
         assert_eq!(st.budget_us, 12);
         // Medium sleep above cap decays budget rather than expanding it.
-        st.on_sleep_done(40, false, 12);
+        st.on_sleep_done(40, false, 12, IDLE_PROBE_INTERVAL);
         assert_eq!(st.budget_us, 6);
     }
 
@@ -783,5 +922,18 @@ mod tests {
         p.park_sleep_only_ticks(dl);
         assert!(t.elapsed() >= Duration::from_millis(14));
         assert!(deadline_expired(dl));
+    }
+
+    #[test]
+    fn lock_spin_budget_is_independent_of_wait_sleep_decay() {
+        // Long sleeps on wait primitives (CV/Event/Semaphore) decay SPIN_STATE to 0,
+        // but LOCK_SPIN_STATE must retain its budget for short SRW/CS acquisitions.
+        record_sleep_outcome(500, false);
+        record_sleep_outcome(500, false);
+        assert_eq!(next_thread_spin_budget_us(12), 0);
+        assert!(
+            next_lock_spin_budget_us(16) > 0,
+            "long wait sleeps must not zero out SRW/CS lock spin budget"
+        );
     }
 }

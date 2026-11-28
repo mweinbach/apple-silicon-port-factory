@@ -346,15 +346,20 @@ fn dead_return_bits_are_ret_dead_not_equal() {
 }
 
 #[test]
-fn parking_lot_bucket_table_is_found() {
-    let k = leak_buf(8);
-    // WakeByAddressSingle unparks through parking_lot_core (creates the table;
-    // WakeConditionVariable now fast-paths zero waiters without touching parking_lot_core).
-    unsafe { win32_rt::sync::WakeByAddressSingle(k as *mut core::ffi::c_void) };
-    memmap::parking_lot_sym();
-    let r = unsafe { memmap::parking_lot_buckets() };
-    let (lo, hi) = r.expect("parking_lot_core HASHTABLE symbol / table");
-    assert!(hi > lo && (hi - lo) % 64 == 0 && lo % 64 == 0, "{lo:#x}..{hi:#x}");
+fn uncontended_sync_wakes_are_shadow_clean() {
+    let k = leak_buf(16);
+    // Uncontended WakeByAddress* and Wake*ConditionVariable must fast-path with zero
+    // host-table writes (no timestamped bucket dirtiness under shadow probes).
+    let w = move || unsafe {
+        let p = k as *mut core::ffi::c_void;
+        win32_rt::sync::WakeByAddressSingle(p);
+        win32_rt::sync::WakeByAddressAll(p);
+        win32_rt::sync::WakeConditionVariable(p);
+        win32_rt::sync::WakeAllConditionVariable(p);
+        (0u64, 0u128)
+    };
+    let r = probe("sync_wake_clean", false, &w, &w);
+    assert_eq!(r.outcome(), Outcome::Equal, "{r:?} diag={:?}", diag());
 }
 
 #[test]
