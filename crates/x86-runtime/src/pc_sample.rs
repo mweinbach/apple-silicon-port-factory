@@ -40,13 +40,30 @@ use std::time::{Duration, Instant};
 /// Resolver for host PCs inside live AOT code: `(module, image base, guest block ip)`
 /// (`ip` 0 = shared stubs / padding).
 pub type Resolver = fn(usize) -> Option<(String, usize, u64)>;
+/// Detailed resolver returning `(module, image base, guest block ip, sub_off)`:
+/// - `ip == 0`: `sub_off < 0x1000` is byte offset in bank stubs, `0x4000_0000 | off` is far slab,
+///   `0x2000_0000 | off` is LSE2/padding.
+/// - `ip != 0`: `sub_off & 0x8000_0000 == 0` is hot byte offset, else cold byte offset.
+pub(crate) type DetailResolver = fn(usize) -> Option<(String, usize, u64, u32)>;
 /// Resolver for addresses inside mapped guest PE images: `(module, image base)`. Must not
 /// block.
 pub type ImageResolver = fn(usize) -> Option<(String, usize)>;
 
 static RESOLVER: OnceLock<Resolver> = OnceLock::new();
+static DETAIL_RESOLVER: OnceLock<DetailResolver> = OnceLock::new();
 static IMAGE_RESOLVER: OnceLock<ImageResolver> = OnceLock::new();
 static STARTED: OnceLock<()> = OnceLock::new();
+
+pub(crate) fn set_detail_resolver(resolver: DetailResolver) {
+    let _ = DETAIL_RESOLVER.set(resolver);
+}
+
+fn detail_enabled() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("PORT_PC_SAMPLE_DETAIL").is_ok_and(|v| v.trim() != "0" && !v.trim().is_empty())
+    })
+}
 
 fn rate_hz() -> u64 {
     if let Some(v) = std::env::var("PORT_PC_SAMPLE")
@@ -161,6 +178,8 @@ struct Stats {
     by_module: HashMap<String, u64>,
     /// (module, rva) -> samples
     by_block: HashMap<(String, u64), u64>,
+    /// (module, rva, sub_off) -> samples (populated only when `PORT_PC_SAMPLE_DETAIL=1`)
+    by_detail: HashMap<(String, u64, u32), u64>,
     /// host symbol start -> samples
     by_host: HashMap<usize, u64>,
     /// host image base (no symbol for the PC; 0 = dyld shared cache, image unknown) -> samples
@@ -261,10 +280,19 @@ unsafe fn run(hz: u64, report: u64) {
         vm_deallocate(task, list as usize, n as usize * core::mem::size_of::<Port>());
         st.sweeps += 1;
         let resolve = RESOLVER.get().copied();
+        let detail = if detail_enabled() { DETAIL_RESOLVER.get().copied() } else { None };
         for &(pc, lr) in &pcs {
             let pc = pc & ((1usize << 48) - 1);
             st.samples += 1;
-            if let Some((m, base, ip)) = resolve.and_then(|r| r(pc)) {
+            if let Some(dres) = detail {
+                if let Some((m, base, ip, sub_off)) = dres(pc) {
+                    let rva = if ip == 0 { u64::MAX } else { ip.wrapping_sub(base as u64) };
+                    *st.by_block.entry((m.clone(), rva)).or_insert(0) += 1;
+                    *st.by_detail.entry((m.clone(), rva, sub_off)).or_insert(0) += 1;
+                    *st.by_module.entry(m).or_insert(0) += 1;
+                    continue;
+                }
+            } else if let Some((m, base, ip)) = resolve.and_then(|r| r(pc)) {
                 let rva = if ip == 0 { u64::MAX } else { ip.wrapping_sub(base as u64) };
                 *st.by_block.entry((m.clone(), rva)).or_insert(0) += 1;
                 *st.by_module.entry(m).or_insert(0) += 1;
@@ -454,6 +482,30 @@ fn write_report(st: &Stats, secs: f64, hz: u64) {
             let _ = writeln!(o, "mod\t{m}\tstubs\t{c}");
         } else {
             let _ = writeln!(o, "mod\t{m}\t0x{rva:x}\t{c}");
+        }
+    }
+    if !st.by_detail.is_empty() {
+        let mut stubs: Vec<_> = st.by_detail.iter().filter(|((_, rva, _), _)| *rva == u64::MAX).collect();
+        stubs.sort_by(|a, b| b.1.cmp(a.1).then(a.0.2.cmp(&b.0.2)));
+        for ((m, _, sub_off), c) in stubs.into_iter().take(120) {
+            let tag = if *sub_off < 0x1000 {
+                format!("stub+0x{sub_off:03x}")
+            } else if (*sub_off & 0x4000_0000) != 0 {
+                format!("far_slab+0x{:x}", sub_off & 0x3FFF_FFFF)
+            } else {
+                format!("lse2_or_pad+0x{:x}", sub_off & 0x1FFF_FFFF)
+            };
+            let _ = writeln!(o, "stub_detail\t{m}\t{tag}\t{c}");
+        }
+        let mut bdet: Vec<_> = st.by_detail.iter().filter(|((_, rva, _), _)| *rva != u64::MAX).collect();
+        bdet.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for ((m, rva, sub_off), c) in bdet.into_iter().take(160) {
+            let tag = if (*sub_off & 0x8000_0000) != 0 {
+                format!("cold+0x{:x}", sub_off & 0x7FFF_FFFF)
+            } else {
+                format!("hot+0x{sub_off:x}")
+            };
+            let _ = writeln!(o, "block_detail\t{m}\t0x{rva:x}\t{tag}\t{c}");
         }
     }
     let mut hosts: Vec<_> = st.by_host.iter().collect();

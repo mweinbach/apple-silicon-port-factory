@@ -81,6 +81,21 @@ impl Asm {
     pub(super) fn addsub_rr(&mut self, x: bool, sub: bool, s: bool, d: u32, n: u32, m: u32, lsl: u32) {
         self.emit(0x0B00_0000 | sf(x) | (sub as u32) << 30 | (s as u32) << 29 | m << 16 | lsl << 10 | n << 5 | d);
     }
+    /// `add{s}/sub{s}` (extended register): `option` = 0 uxtb, 1 uxth, 2 uxtw, 3 uxtx, 4 sxtb, 5 sxth, 6 sxtw, 7 sxtx.
+    pub(super) fn addsub_rx(&mut self, x: bool, sub: bool, s: bool, d: u32, n: u32, m: u32, option: u32, shift: u32) {
+        debug_assert!(option < 8 && shift <= 4);
+        self.emit(
+            0x0B20_0000
+                | sf(x)
+                | (sub as u32) << 30
+                | (s as u32) << 29
+                | m << 16
+                | option << 13
+                | shift << 10
+                | n << 5
+                | d,
+        );
+    }
     pub(super) fn addsub_ri(&mut self, x: bool, sub: bool, s: bool, d: u32, n: u32, imm12: u32, sh12: bool) {
         self.emit(0x1100_0000 | sf(x) | (sub as u32) << 30 | (s as u32) << 29 | (sh12 as u32) << 22 | (imm12 & 0xFFF) << 10 | n << 5 | d);
     }

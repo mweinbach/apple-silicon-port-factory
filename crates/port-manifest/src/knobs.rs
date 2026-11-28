@@ -3464,6 +3464,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_PC_SAMPLE_DETAIL",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Emit per-stub-offset and per-block-instruction detail rows in PC-sample reports.",
+        affects_aot_key: false,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_PC_SAMPLE_REPORT_S",
         aliases: &["AW2_PC_SAMPLE_REPORT_S"],
         kind: KnobType::U64,

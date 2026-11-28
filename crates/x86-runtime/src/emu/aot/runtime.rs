@@ -2898,6 +2898,7 @@ pub fn module_mapped(name: &str, base: usize, size: usize) {
 /// missing / outgrown caches are rebuilt in the background) for every image mapped since
 /// the last call.
 pub fn activate() {
+    crate::pc_sample::set_detail_resolver(resolve_host_pc_detail);
     crate::pc_sample::start(resolve_host_pc, resolve_guest_va);
     crate::diag::install_boundary_hook();
     let pending: Vec<(String, usize, usize)> = match MAPPED.lock() {
@@ -3072,6 +3073,11 @@ pub(crate) fn resolve_guest_va(va: usize) -> Option<(String, usize)> {
 /// AOT translation contains host address `pc` (`ip` 0: the region's shared stubs or padding).
 /// Never blocks (sampled PCs may belong to a thread that holds [`DIR`]).
 fn resolve_host_pc(pc: usize) -> Option<(String, usize, u64)> {
+    resolve_host_pc_detail(pc).map(|(m, b, ip, _)| (m, b, ip))
+}
+
+/// Detailed host-PC resolver for `PORT_PC_SAMPLE_DETAIL=1`: returns `(module, base, ip, sub_off)`.
+fn resolve_host_pc_detail(pc: usize) -> Option<(String, usize, u64, u32)> {
     let g = DIR.try_read().ok()?;
     let d = g.as_ref()?;
     for m in &d.modules {
@@ -3079,23 +3085,38 @@ fn resolve_host_pc(pc: usize) -> Option<(String, usize, u64)> {
             continue;
         }
         let Some(off) = m.img_off_of_pc(pc) else {
-            return Some((m.name.clone(), m.base, 0));
-        };
-        let bs = &m.img.blocks;
-        let i = bs.partition_point(|b| b.code_off as u64 <= off);
-        let mut ip = match i.checked_sub(1).map(|j| &bs[j]) {
-            Some(b) if off < b.code_off as u64 + b.main as u64 * 4 => b.ip,
-            _ => 0,
-        };
-        if ip == 0 {
-            let ci = bs.partition_point(|b| b.cold_off as u64 <= off);
-            if let Some(b) = ci.checked_sub(1).map(|j| &bs[j]) {
-                if b.words > b.main && off < b.cold_off as u64 + (b.words - b.main) as u64 * 4 {
-                    ip = b.ip;
+            for slab in &m.far_slabs {
+                if pc >= slab.lo && pc < slab.lo + slab.len {
+                    return Some((m.name.clone(), m.base, 0, 0x4000_0000 | (pc - slab.lo) as u32));
                 }
             }
+            return Some((m.name.clone(), m.base, 0, 0x2000_0000 | ((pc - m.region) & 0x1FFF_FFFF) as u32));
+        };
+        for &bo in m.img.stub_banks() {
+            let bo64 = bo as u64;
+            if off >= bo64 && off < bo64 + AOT_STUBS_BYTES as u64 {
+                return Some((m.name.clone(), m.base, 0, (off - bo64) as u32));
+            }
         }
-        return Some((m.name.clone(), m.base, ip));
+        let bs = &m.img.blocks;
+        let i = bs.partition_point(|b| b.code_off as u64 <= off);
+        if let Some(b) = i.checked_sub(1).map(|j| &bs[j]) {
+            if off < b.code_off as u64 + b.main as u64 * 4 {
+                return Some((m.name.clone(), m.base, b.ip, (off - b.code_off as u64) as u32));
+            }
+        }
+        let ci = bs.partition_point(|b| b.cold_off as u64 <= off);
+        if let Some(b) = ci.checked_sub(1).map(|j| &bs[j]) {
+            if b.words > b.main && off < b.cold_off as u64 + (b.words - b.main) as u64 * 4 {
+                return Some((
+                    m.name.clone(),
+                    m.base,
+                    b.ip,
+                    0x8000_0000 | (off - b.cold_off as u64) as u32,
+                ));
+            }
+        }
+        return Some((m.name.clone(), m.base, 0, 0x2000_0000 | (off as u32 & 0x1FFF_FFFF)));
     }
     None
 }

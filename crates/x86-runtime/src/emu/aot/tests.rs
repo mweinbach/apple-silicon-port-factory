@@ -11,7 +11,8 @@ use super::cfg_discover::{discover, discover_pe_roots, discover_with_threads, Fu
 use super::format::{
     codegen_hash, decode, encode, encode_with_version, module_key, read_cache_file,
     read_cache_file_in, read_cached_preferred_base_in, set_flags, AotKey, Image, BUILD_VBASE,
-    FLAG_VERIFY_PENDING, FORMAT_VERSION_V5, FORMAT_VERSION_V6, FORMAT_VERSION_V7, MAX_CODE,
+    FLAG_VERIFY_PENDING, FORMAT_VERSION_V5, FORMAT_VERSION_V6, FORMAT_VERSION_V7,
+    FORMAT_VERSION_V8, MAX_CODE,
 };
 use super::runtime::{
     install_image, load_module, load_verify, Verify, DIR, FIRST_LOAD_FULL_MAX,
@@ -2030,13 +2031,19 @@ fn aot_multibank_chunk_assembler_roundtrip_determinism_and_exec() {
             let (_, _, v6_img, _) = decode(&v6_bytes).expect("decode legacy multi-bank header");
             assert_eq!(v6_img.stub_banks, img_1.stub_banks);
             assert_eq!(&v6_img.stubs[..10], &img_1.stubs[..10]);
-            assert_eq!(&v6_img.stubs[10..], &[u32::MAX; 6]);
+            assert_eq!(&v6_img.stubs[10..], &[u32::MAX; 8]);
 
             let v7_bytes = encode_with_version("legacy_v7.dll", &key, &img_1, 0, FORMAT_VERSION_V7);
             let (_, _, v7_img, _) = decode(&v7_bytes).expect("decode legacy v7 header");
             assert_eq!(v7_img.stub_banks, img_1.stub_banks);
             assert_eq!(&v7_img.stubs[..12], &img_1.stubs[..12]);
-            assert_eq!(&v7_img.stubs[12..], &[u32::MAX; 4]);
+            assert_eq!(&v7_img.stubs[12..], &[u32::MAX; 6]);
+
+            let v8_bytes = encode_with_version("legacy_v8.dll", &key, &img_1, 0, FORMAT_VERSION_V8);
+            let (_, _, v8_img, _) = decode(&v8_bytes).expect("decode legacy v8 header");
+            assert_eq!(v8_img.stub_banks, img_1.stub_banks);
+            assert_eq!(&v8_img.stubs[..16], &img_1.stubs[..16]);
+            assert_eq!(&v8_img.stubs[16..], &[u32::MAX; 2]);
 
             let single_img = unsafe { build_image(pool1.get_one(), &ips[..4], BUILD_VBASE) }.expect("single-bank");
             let v5_bytes = encode_with_version("legacy_v5.dll", &key, &single_img, FLAG_VERIFY_PENDING, FORMAT_VERSION_V5);
@@ -4533,7 +4540,7 @@ fn aot_checksum64_matches_h128_and_parallel_decode_mmap_roundtrip() {
     //    the zero-copy `AotBytes::Mmap` path, and exercise both serial and parallel decode modes
     //    (with `copy_code = true` and `copy_code = false`) plus corruption rejection.
     let mut img = Image::default();
-    img.stubs = [0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240];
+    img.stubs = [0, 16, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 272];
     img.stub_banks = vec![0];
     let n_blocks = 128usize;
     let words_per_block = 256u32; // 128 * 256 * 4 = 128 KiB code (> 64 KiB mmap threshold)

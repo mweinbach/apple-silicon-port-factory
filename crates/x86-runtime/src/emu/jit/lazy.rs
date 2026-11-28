@@ -233,6 +233,35 @@ impl Tr<'_> {
                     && TRACKED
                         .iter()
                         .any(|&i| self.lb[i as usize] != LB_NONE && (self.edge.kill[0] & (1 << i)) == 0)));
+        if let Some((reg, x64)) = self.zero_branch.take() {
+            let taken_host = near && self.target_host;
+            let f = if cc == 5 { self.a.cbz(x64, reg) } else { self.a.cbnz(x64, reg) };
+            if !taken_host && !taken_needs_flush {
+                self.cond_links.push((f, target));
+                if split {
+                    self.flush_edge(1);
+                }
+                self.exit_to(fall);
+                return;
+            }
+            let snap = (self.fs, self.lb, self.pf);
+            if split {
+                self.flush_edge(1);
+            }
+            self.exit_to(fall);
+            self.a.bind(f);
+            (self.fs, self.lb, self.pf) = snap;
+            let lbk = self.abi_lb();
+            if split {
+                self.flush_edge(0);
+            }
+            if taken_host {
+                self.emit_tail_target(target, fall, lbk, EXIT_JCC);
+            } else {
+                self.exit_to(target);
+            }
+            return;
+        }
         let c = self.cond(cc);
         let taken_host = near && self.target_host;
         // Fast 2-word main-path Jcc (`b.cond/cbz/cbnz #cold_link; [fall flush]; b #fall`) when

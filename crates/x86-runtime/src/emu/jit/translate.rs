@@ -247,30 +247,33 @@ pub(super) struct SlowMem {
     pub(super) lo: i32,
 }
 
-/// Out-of-line 2-way inline-cache miss / budget / RAS-miss tails for indirect branches.
+/// Out-of-line 2-way inline-cache miss / plain-dispatch / budget / RAS-miss tails for indirect branches.
 #[derive(Clone, Copy)]
 pub(super) enum IcCold {
-    /// Indirect `jmp` or non-RAS `ret`: probes way 1 at `[XA, #16]`, else populates via `lookup_stub`.
+    /// Indirect `jmp` or non-RAS `ret`: probes way 1 at `[XA, #16]`, dispatches cached `DF_PLAIN`/fast
+    /// entries via `plain_stub` (`Some(plain_jmp_ic)` for `jmp`, `None` for `ret`), else populates via `lookup_stub`.
     Branch {
         miss_ne: usize,
-        miss_zero: usize,
+        miss_tag: usize,
         hot_hit: usize,
         bud_fix: Option<usize>,
         lookup_stub: usize,
+        plain_stub: Option<usize>,
     },
-    /// Indirect `call`: probes way 1 at `[XA, #16]`, else calls/branches `lookup_call_ic`.
+    /// Indirect `call`: probes way 1 at `[XA, #16]`, dispatches cached `DF_PLAIN`/fast entries via
+    /// `plain_call_ic`, else calls/branches `lookup_call_ic`.
     Call {
         miss_ne: usize,
-        miss_zero: usize,
+        miss_tag: usize,
         hot_hit: usize,
         bud_fix: Option<usize>,
         unal_fix: Option<usize>,
         hot_landing: Option<usize>,
     },
-    /// RAS-enabled `ret` miss: loads `&ic_table[slot]` into `T4` and branches to `ras_miss_ic`.
+    /// RAS-enabled `ret` miss: loads `&ic_table[slot_idx]` into `T4` and branches to `ras_miss_ic`.
     RetRasMiss {
         miss_fix: usize,
-        slot_byte_off: u32,
+        slot_idx: u32,
     },
 }
 
@@ -297,6 +300,8 @@ pub(super) struct Tr<'a> {
     pub(super) lookup_rip_ic: usize,
     pub(super) lookup_jmp_ic: usize,
     pub(super) lookup_call_ic: usize,
+    pub(super) plain_call_ic: usize,
+    pub(super) plain_jmp_ic: usize,
     pub(super) ras_miss_ic: usize,
     /// See `JitCache::host_xfer`.
     pub(super) host_xfer: usize,
@@ -314,9 +319,13 @@ pub(super) struct Tr<'a> {
     pub(super) vol_meta: Option<std::sync::Arc<crate::emu::aot::ModuleVolatileMeta>>,
     /// `JitCache::ras_miss`: non-zero = shadow return-address stack on (`AW2_JIT_RAS`).
     pub(super) ras_miss: usize,
-    /// Guest GPRs each op may write (`gpr_writes`; all zero unless `AW2_JIT_MEMCHK` bit 2
-    /// or 3 needs them).
+    /// Guest GPRs each op may write (`gpr_writes`; all zero unless `has_wr` is set).
     pub(super) wr: [u16; BLK_MAX_INSNS],
+    /// True when `wr` was populated by `prep_block_with` (false in synthetic unit-test `Prep`s).
+    pub(super) has_wr: bool,
+    /// Bitmask of guest GPRs currently known to point within the current thread's stack frame
+    /// (always includes bit 4 = `rsp`; tracks MSVC frame-pointer aliases like `mov rax, rsp`).
+    pub(super) rsp_alias: u16,
     /// Base-register check groups (`AW2_JIT_MEMCHK` bit 2), see [`Tr::plan_groups`].
     pub(super) grp: [Grp; BLK_MAX_INSNS],
     /// Groups whose lead range check has been emitted (bit = group id).
@@ -363,6 +372,11 @@ pub(super) struct Tr<'a> {
     pub(super) ret_preloaded: bool,
     /// True when the block ends in `Term::Ret` with `imm == 0`.
     pub(super) term_is_plain_ret: bool,
+    /// True when the terminator is `Term::Jcc { cc: 5 | 6, .. }` with `live_out == 0` and no
+    /// pre-terminator budget side-exit, allowing trailing `test r, r` / `cmp r, 0` -> `cbz`/`cbnz`.
+    pub(super) term_zero_jcc: bool,
+    /// Fused zero-branch operand `(host_reg, is_64bit)` set by trailing `test r, r` / `cmp r, 0`.
+    pub(super) zero_branch: Option<(u32, bool)>,
     /// Live-out flags for the block's terminator.
     pub(super) term_live_out: u8,
     /// Whether this block decremented `XBUD` at entry (`PORT_JIT_BUDGET_LIGHT`).
@@ -574,6 +588,10 @@ impl Tr<'_> {
         let bud_be = budget_backedge_enabled();
         let bud_dec = !bud_be || !budget_light_enabled() || self.term_tests_budget(&term);
         self.bud_dec = bud_dec;
+        self.term_zero_jcc = matches!(term, Term::Jcc { cc: 5 | 6, .. })
+            && live_out == 0
+            && !(bud_be && self.term_tests_budget(&term));
+        self.zero_branch = None;
         if bud_dec {
             self.a.addsub_ri(true, true, false, XBUD, XBUD, (4 * n) as u32, false);
         }
@@ -810,21 +828,22 @@ impl Tr<'_> {
     /// Way 0 is checked inline in the hot path with a dedicated `blr x2`/`br x2` BTB entry;
     /// way 1 and miss populate live out-of-line in [`Self::emit_ic_colds`].
     pub(super) fn call_ic_or_lookup(&mut self, op_ip: u64, fall: u64) {
-        if !ic_enabled() || self.lookup_call_ic == 0 {
+        if !ic_enabled() || self.lookup_call_ic == 0 || self.plain_call_ic == 0 {
             self.call_lookup(fall);
             return;
         }
         self.mov_lit(T3, fall);
-        let off = super::cache::ic_slot_byte_off(op_ip);
+        let idx = super::cache::ic_slot_idx(op_ip);
         self.a.ldr(64, XA, XCPU, OFF_IC_TABLE);
-        if off != 0 {
-            self.a.movz(true, XS, off, 0);
-            self.a.addsub_rr(true, false, false, XA, XA, XS, 0);
+        if idx != 0 {
+            self.a.movz(true, XS, idx, 0);
+            self.a.addsub_rr(true, false, false, XA, XA, XS, 5);
         }
         self.a.ldp_x(T1, T2, XA, 0);
         self.a.addsub_rr(true, true, true, ZR, T1, T0, 0); // cmp x1, x0
         let miss_ne = self.a.bcond(NE);
-        let miss_zero = self.a.cbz(true, T2);
+        // Bit 0 == 1 catches both cached `DF_PLAIN`/fast entries and `IcSet::EMPTY` (`code == 1`).
+        let miss_tag = self.a.tbnz(T2, 0);
         let hot_hit = self.a.pos;
         let unal_fix = if pushpop_enabled() {
             self.a.str_pre(T3, g(4), -8);
@@ -868,7 +887,7 @@ impl Tr<'_> {
         };
         self.ic_colds.push(IcCold::Call {
             miss_ne,
-            miss_zero,
+            miss_tag,
             hot_hit,
             bud_fix,
             unal_fix,
@@ -878,11 +897,11 @@ impl Tr<'_> {
 
     /// Indirect guest jump (`T0` = dynamic target) with a per-site 2-way polymorphic IC.
     pub(super) fn jmp_ic_or_lookup(&mut self, op_ip: u64) {
-        if !ic_enabled() || self.lookup_jmp_ic == 0 {
+        if !ic_enabled() || self.lookup_jmp_ic == 0 || self.plain_jmp_ic == 0 {
             self.a.b_to(self.lookup_jmp);
             return;
         }
-        self.emit_branch_ic(op_ip, self.lookup_jmp_ic, false);
+        self.emit_branch_ic(op_ip, self.lookup_jmp_ic, Some(self.plain_jmp_ic), false);
     }
 
     /// Non-RAS `ret` (`T0` = return target) with a per-site 2-way polymorphic IC.
@@ -891,20 +910,26 @@ impl Tr<'_> {
             self.a.b_to(self.lookup_rip);
             return;
         }
-        self.emit_branch_ic(op_ip, self.lookup_rip_ic, true);
+        self.emit_branch_ic(op_ip, self.lookup_rip_ic, None, true);
     }
 
-    fn emit_branch_ic(&mut self, op_ip: u64, lookup_stub: usize, rip_bud_light: bool) {
-        let off = super::cache::ic_slot_byte_off(op_ip);
+    fn emit_branch_ic(
+        &mut self,
+        op_ip: u64,
+        lookup_stub: usize,
+        plain_stub: Option<usize>,
+        rip_bud_light: bool,
+    ) {
+        let idx = super::cache::ic_slot_idx(op_ip);
         self.a.ldr(64, XA, XCPU, OFF_IC_TABLE);
-        if off != 0 {
-            self.a.movz(true, XS, off, 0);
-            self.a.addsub_rr(true, false, false, XA, XA, XS, 0);
+        if idx != 0 {
+            self.a.movz(true, XS, idx, 0);
+            self.a.addsub_rr(true, false, false, XA, XA, XS, 5);
         }
         self.a.ldp_x(T1, T2, XA, 0);
         self.a.addsub_rr(true, true, true, ZR, T1, T0, 0); // cmp x1, x0
         let miss_ne = self.a.bcond(NE);
-        let miss_zero = self.a.cbz(true, T2);
+        let miss_tag = self.a.tbnz(T2, 0);
         let hot_hit = self.a.pos;
         let bud = budget_backedge_enabled();
         let bud_light = budget_light_enabled();
@@ -915,27 +940,36 @@ impl Tr<'_> {
         self.a.br(T2);
         self.ic_colds.push(IcCold::Branch {
             miss_ne,
-            miss_zero,
+            miss_tag,
             hot_hit,
             bud_fix,
             lookup_stub,
+            plain_stub,
         });
     }
 
-    /// Emit out-of-line 2-way IC way-1 probes, miss stub calls, and budget exits.
+    /// Emit out-of-line 2-way IC way-1 probes, cached plain/fast dispatches, miss stub calls,
+    /// and budget exits.
     pub(super) fn emit_ic_colds(&mut self) {
         let mut ic_colds = core::mem::take(&mut self.ic_colds);
         for &ic in &ic_colds {
             match ic {
-                IcCold::Branch { miss_ne, miss_zero, hot_hit, bud_fix, lookup_stub } => {
+                IcCold::Branch { miss_ne, miss_tag, hot_hit, bud_fix, lookup_stub, plain_stub } => {
                     self.a.bind(miss_ne);
-                    self.a.bind(miss_zero);
                     self.a.ldp_x(T1, T2, XA, 16);
                     self.a.addsub_rr(true, true, true, ZR, T1, T0, 0); // cmp x1, x0
                     let miss_w1 = self.a.bcond(NE);
-                    let hit_w1 = self.a.cbnz(true, T2);
+                    let hit_w1 = self.a.tbz(T2, 0);
                     self.a.patch(hit_w1, hot_hit);
-                    self.a.bind(miss_w1);
+                    if let Some(pstub) = plain_stub {
+                        self.a.bind(miss_tag);
+                        self.a.mov_rr(true, T1, T2);
+                        self.a.b_to(pstub);
+                        self.a.bind(miss_w1);
+                    } else {
+                        self.a.bind(miss_tag);
+                        self.a.bind(miss_w1);
+                    }
                     self.a.mov_rr(true, T4, XA);
                     self.a.b_to(lookup_stub);
                     if let Some(bf) = bud_fix {
@@ -945,14 +979,22 @@ impl Tr<'_> {
                         self.a.b_to(self.exit);
                     }
                 }
-                IcCold::Call { miss_ne, miss_zero, hot_hit, bud_fix, unal_fix, hot_landing } => {
+                IcCold::Call { miss_ne, miss_tag, hot_hit, bud_fix, unal_fix, hot_landing } => {
                     self.a.bind(miss_ne);
-                    self.a.bind(miss_zero);
                     self.a.ldp_x(T1, T2, XA, 16);
                     self.a.addsub_rr(true, true, true, ZR, T1, T0, 0); // cmp x1, x0
                     let miss_w1 = self.a.bcond(NE);
-                    let hit_w1 = self.a.cbnz(true, T2);
+                    let hit_w1 = self.a.tbz(T2, 0);
                     self.a.patch(hit_w1, hot_hit);
+                    self.a.bind(miss_tag);
+                    self.a.mov_rr(true, T1, T2);
+                    if let Some(land) = hot_landing {
+                        self.a.bl_to(self.plain_call_ic);
+                        let b_land = self.a.b();
+                        self.a.patch(b_land, land);
+                    } else {
+                        self.a.b_to(self.plain_call_ic);
+                    }
                     self.a.bind(miss_w1);
                     self.a.mov_rr(true, T4, XA);
                     if let Some(land) = hot_landing {
@@ -979,12 +1021,12 @@ impl Tr<'_> {
                         self.a.b_to(self.exit);
                     }
                 }
-                IcCold::RetRasMiss { miss_fix, slot_byte_off } => {
+                IcCold::RetRasMiss { miss_fix, slot_idx } => {
                     self.a.bind(miss_fix);
                     self.a.ldr(64, T4, XCPU, OFF_IC_TABLE);
-                    if slot_byte_off != 0 {
-                        self.a.movz(true, XS, slot_byte_off, 0);
-                        self.a.addsub_rr(true, false, false, T4, T4, XS, 0);
+                    if slot_idx != 0 {
+                        self.a.movz(true, XS, slot_idx, 0);
+                        self.a.addsub_rr(true, false, false, T4, T4, XS, 5);
                     }
                     self.a.b_to(self.ras_miss_ic);
                 }
@@ -2268,13 +2310,42 @@ impl Tr<'_> {
     }
 
     /// After op `k`: drop the "rsp 8-aligned" fact unless rsp was left alone or moved by a
-    /// multiple of 8 (`and rsp, -8k` establishes it).
+    /// multiple of 8 (`and rsp, -8k` establishes it), and maintain intra-block `rsp_alias`
+    /// tracking (`mov rax, rsp` / `lea rbp, [rsp + disp]` MSVC frame-pointer prologues).
     pub(super) fn track_rsp(&mut self, k: usize) {
         use fast::*;
-        if self.wr[k] & (1 << 4) == 0 {
+        let w = self.wr[k];
+        let op = self.ops[k];
+        if self.has_wr && w != 0 {
+            let keep_alias = match op.kind {
+                K_MOV_RR if op.w == 64 && (self.rsp_alias & (1u16 << (op.r1 & 15))) != 0 => Some(op.r0 & 15),
+                K_LEA
+                    if op.w == 64
+                        && op.base < RNONE
+                        && op.index == RNONE
+                        && (self.rsp_alias & (1u16 << op.base)) != 0
+                        && (-0x10_0000..=0x10_0000).contains(&op.disp) =>
+                {
+                    Some(op.r0 & 15)
+                }
+                K_ALU_RI if op.w == 64 && (self.rsp_alias & (1u16 << (op.r0 & 15))) != 0 => {
+                    match op.x & 0x3F {
+                        A_ADD | A_SUB if op.imm.min(op.imm.wrapping_neg()) <= 0x10_0000 => Some(op.r0 & 15),
+                        A_AND if (op.imm as i64) < 0 && (op.imm as i64) >= -4096 => Some(op.r0 & 15),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            self.rsp_alias &= !w;
+            if let Some(r) = keep_alias {
+                self.rsp_alias |= 1u16 << r;
+            }
+            self.rsp_alias |= 1u16 << 4;
+        }
+        if w & (1 << 4) == 0 {
             return;
         }
-        let op = self.ops[k];
         let keep = match op.kind {
             K_PUSH_R | K_POP_R => op.r0 != 4,
             K_PUSH_I | K_PUSH_M | K_POP_M => true,
@@ -2495,6 +2566,21 @@ impl Tr<'_> {
         }
     }
 
+    /// Context-aware [`Self::chk_of`] that also classifies accesses off intra-block `rsp`
+    /// frame-pointer aliases (`mov rax, rsp; movaps [rax - 0x18], xmm6`) as [`Chk::Stack`].
+    pub(super) fn chk_of_op(&self, op: &FastOp) -> Chk {
+        if op.base < RNONE
+            && op.index == RNONE
+            && (op.base == 4
+                || ((self.rsp_alias & (1u16 << op.base)) != 0
+                    && (-0x10_0000..=0x10_0000).contains(&op.disp)))
+        {
+            Chk::Stack
+        } else {
+            Self::chk_of(op)
+        }
+    }
+
     /// Guest load of `bits` at host register `a` into `dst` (zero-extended).
     pub(super) fn load(&mut self, k: usize, dst: u32, a: u32, bits: u32, chk: Chk) {
         self.mem_access(k, true, dst, a, bits, chk);
@@ -2553,7 +2639,7 @@ impl Tr<'_> {
         if op.base < RNONE && op.index == RNONE && bits <= 64 {
             let b = g(op.base);
             let d = op.disp;
-            let mut chk = Self::chk_of(op);
+            let mut chk = self.chk_of_op(op);
             let tso = self.scalar_tso(k, chk, ld);
             let lse2 = lse2_trap_enabled();
             let bytes = (bits / 8) as u64;
@@ -2700,7 +2786,7 @@ impl Tr<'_> {
             }
         }
         let a = self.addr_into(op, XA);
-        self.mem_access(k, ld, reg, a, bits, Self::chk_of(op));
+        self.mem_access(k, ld, reg, a, bits, self.chk_of_op(op));
     }
 
     pub(super) fn mem_access(&mut self, k: usize, ld: bool, reg: u32, a: u32, bits: u32, chk: Chk) {
@@ -2846,7 +2932,7 @@ impl Tr<'_> {
     /// Store to op `k`'s already range-checked memory operand, preserving static alignment
     /// (`Chk::Abs`) and stack TSO classification (`Chk::Stack`) while omitting any range check.
     pub(super) fn store_checked_addr(&mut self, k: usize, src: u32, a: u32, bits: u32) {
-        let chk = match Self::chk_of(&self.ops[k]) {
+        let chk = match self.chk_of_op(&self.ops[k]) {
             Chk::Full => Chk::Align,
             c => c,
         };
