@@ -3560,7 +3560,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-2 MTL4Archive PSO cache directory (0/off disables).",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_PSO_HYDRATE",
