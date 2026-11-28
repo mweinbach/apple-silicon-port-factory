@@ -1,7 +1,8 @@
 //! The Metal device behind the single DXGI adapter / D3D12 device.
 
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
+use objc2::Message;
 use objc2_metal::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -71,6 +72,23 @@ pub const MIN_REPORTED_VRAM: u64 = 0x1_5800_0000;
 /// GiB of working set, which overflows/oversizes the game's pool math.
 pub const MAX_REPORTED_VRAM: u64 = 48 << 30;
 
+/// Maximum allocations or bytes buffered in `pending_removals` before
+/// `remove_resident` eagerly commits `Device::residency` so bulk drops and
+/// memory-pressure evictions release GPU memory promptly without waiting for a submit.
+const PENDING_REMOVAL_MAX_COUNT: usize = 64;
+const PENDING_REMOVAL_MAX_BYTES: usize = 32 << 20;
+
+#[derive(Default)]
+struct ResidencyState {
+    dirty: bool,
+    /// Allocations removed via `removeAllocation:` whose removal has not yet been
+    /// committed. Kept retained until after `MTLResidencySet::commit()` completes so
+    /// no allocation can deallocate while still referenced by the previously-committed
+    /// residency set snapshot.
+    pending_removals: Vec<Retained<ProtocolObject<dyn MTLAllocation>>>,
+    pending_removal_bytes: usize,
+}
+
 /// Thread-safe wrapper (MTLDevice is documented as thread-safe).
 pub struct Device {
     pub dev: Retained<MtlDevice>,
@@ -86,6 +104,9 @@ pub struct Device {
     /// attachments (`R32Float`, `RG32Float`, `RGBA32Float`), i.e. macOS Apple Silicon
     /// (`MTLGPUFamily::Mac2`); false on iOS Apple7-9 devices.
     pub float32_blend: bool,
+    /// True when Apple Metal GPU Shader Validation (`MTL_SHADER_VALIDATION` /
+    /// `MTLGPUDebugDevice`) is active for this process.
+    pub shader_validation: bool,
     /// Device-wide residency set: everything the GPU may touch through
     /// descriptor heaps or GPU VAs lives here (Metal 4 has no implicit
     /// residency). Commit is batched: see [`Device::commit_residency`].
@@ -93,16 +114,51 @@ pub struct Device {
     /// Synchronizes all `MTLResidencySet` mutations (`addAllocation`, `removeAllocation`,
     /// `commit`) against concurrent reads (`addResidencySet`, `MTL4CommandQueue::commit:count:`).
     /// Metal residency sets are not thread-safe for concurrent mutation vs commit/validation.
-    residency_dirty: RwLock<bool>,
+    residency_state: RwLock<ResidencyState>,
     residency_dirty_fast: AtomicBool,
 }
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
 
+/// True when Apple Metal Shader Validation (`MTL_SHADER_VALIDATION` or an active
+/// `MTLGPUDebug*` device wrapper) is enabled. Cached once on first query (zero overhead
+/// when shader validation is off).
+#[inline]
+pub fn shader_validation_enabled() -> bool {
+    device().is_some_and(|d| d.shader_validation)
+}
+
 #[link(name = "Metal", kind = "framework")]
 extern "C" {}
 #[link(name = "QuartzCore", kind = "framework")]
 extern "C" {}
+
+/// Walk Apple `MTLToolsObject.baseObject` wrappers (e.g. `MTLDebugDevice` ->
+/// `MTLGPUDebugDevice` -> `AGXDevice`) to detect active Metal GPU Shader Validation
+/// even when layered underneath API validation or GPU capture wrappers.
+fn has_gpu_debug_wrapper(obj: &AnyObject) -> bool {
+    let mut cur: *const AnyObject = obj as *const _;
+    for _ in 0..8 {
+        if cur.is_null() {
+            break;
+        }
+        let cls: &AnyClass = unsafe { objc2::msg_send![cur, class] };
+        if cls.name().to_str().is_ok_and(|s| s.contains("GPUDebug")) {
+            return true;
+        }
+        let has_base: bool =
+            unsafe { objc2::msg_send![cur, respondsToSelector: objc2::sel!(baseObject)] };
+        if !has_base {
+            break;
+        }
+        let next: *const AnyObject = unsafe { objc2::msg_send![cur, baseObject] };
+        if next.is_null() || next == cur {
+            break;
+        }
+        cur = next;
+    }
+    false
+}
 
 /// The system default Metal device, or `None` (no GPU / no Metal 4).
 pub fn device() -> Option<&'static Device> {
@@ -128,6 +184,14 @@ pub fn device() -> Option<&'static Device> {
                     return None;
                 }
             };
+            let dev_obj: &AnyObject =
+                unsafe { &*(Retained::as_ptr(&dev) as *const AnyObject) };
+            let shader_validation = has_gpu_debug_wrapper(dev_obj)
+                || dev.newCommandBuffer().is_some_and(|cb| {
+                    let cb_obj: &AnyObject =
+                        unsafe { &*(Retained::as_ptr(&cb) as *const AnyObject) };
+                    has_gpu_debug_wrapper(cb_obj)
+                });
             let dev_name = dev.name().to_string();
             super::gpunan::probe_f16_overflow_for_device(&dev, &dev_name);
             let m = Device {
@@ -138,8 +202,9 @@ pub fn device() -> Option<&'static Device> {
                 metal4,
                 apple10,
                 float32_blend,
+                shader_validation,
                 residency,
-                residency_dirty: RwLock::new(false),
+                residency_state: RwLock::new(ResidencyState::default()),
                 residency_dirty_fast: AtomicBool::new(false),
                 dev,
             };
@@ -237,25 +302,42 @@ impl Device {
     }
 
     pub fn add_resident(&self, a: &ProtocolObject<dyn MTLAllocation>) {
-        let mut d = self.residency_dirty.write().unwrap();
+        let mut st = self.residency_state.write().unwrap();
         self.residency.addAllocation(a);
         super::encstats::inc(&super::encstats::c::res_add);
-        *d = true;
+        st.dirty = true;
         self.residency_dirty_fast.store(true, Ordering::Release);
     }
 
     pub fn remove_resident(&self, a: &ProtocolObject<dyn MTLAllocation>) {
-        let mut d = self.residency_dirty.write().unwrap();
-        self.residency.removeAllocation(a);
-        super::encstats::inc(&super::encstats::c::res_remove);
-        *d = true;
-        self.residency_dirty_fast.store(true, Ordering::Release);
+        let mut drained = Vec::new();
+        {
+            let mut st = self.residency_state.write().unwrap();
+            self.residency.removeAllocation(a);
+            super::encstats::inc(&super::encstats::c::res_remove);
+            st.dirty = true;
+            st.pending_removals.push(a.retain());
+            st.pending_removal_bytes = st.pending_removal_bytes.saturating_add(a.allocatedSize());
+            if st.pending_removals.len() >= PENDING_REMOVAL_MAX_COUNT
+                || st.pending_removal_bytes >= PENDING_REMOVAL_MAX_BYTES
+            {
+                self.residency.commit();
+                super::encstats::inc(&super::encstats::c::res_commit);
+                st.dirty = false;
+                st.pending_removal_bytes = 0;
+                drained = std::mem::take(&mut st.pending_removals);
+                self.residency_dirty_fast.store(false, Ordering::Release);
+            } else {
+                self.residency_dirty_fast.store(true, Ordering::Release);
+            }
+        }
+        drop(drained);
     }
 
     /// Attach the device-wide residency set to `q` without racing concurrent
     /// `addAllocation` / `removeAllocation` / `commit` mutations.
     pub fn attach_residency(&self, q: &ProtocolObject<dyn MTL4CommandQueue>) {
-        let _r = self.residency_dirty.read().unwrap();
+        let _r = self.residency_state.read().unwrap();
         q.addResidencySet(&self.residency);
     }
 
@@ -265,13 +347,20 @@ impl Device {
         if !self.residency_dirty_fast.load(Ordering::Acquire) {
             return;
         }
-        let mut d = self.residency_dirty.write().unwrap();
-        if *d {
-            self.residency.commit();
-            super::encstats::inc(&super::encstats::c::res_commit);
-            *d = false;
-            self.residency_dirty_fast.store(false, Ordering::Release);
-        }
+        let drained = {
+            let mut st = self.residency_state.write().unwrap();
+            if st.dirty {
+                self.residency.commit();
+                super::encstats::inc(&super::encstats::c::res_commit);
+                st.dirty = false;
+                st.pending_removal_bytes = 0;
+                self.residency_dirty_fast.store(false, Ordering::Release);
+                std::mem::take(&mut st.pending_removals)
+            } else {
+                Vec::new()
+            }
+        };
+        drop(drained);
     }
 
     /// Ensure all pending residency updates are committed, then execute `f`
@@ -284,8 +373,8 @@ impl Device {
             if self.residency_dirty_fast.load(Ordering::Acquire) {
                 self.commit_residency();
             }
-            let r = self.residency_dirty.read().unwrap();
-            if !*r {
+            let r = self.residency_state.read().unwrap();
+            if !r.dirty {
                 return f();
             }
             drop(r);
@@ -539,5 +628,55 @@ mod tests {
     fn thermal_state_in_valid_range() {
         let st = thermal_state();
         assert!((0..=3).contains(&st), "expected NSProcessInfoThermalState in 0..=3, got {st}");
+    }
+
+    #[test]
+    fn residency_pending_removals_stay_retained_until_commit_and_flush_at_cap() {
+        let Some(dev) = device() else {
+            return;
+        };
+        dev.commit_residency();
+
+        // Removing an allocation buffers a retain until commit_residency() runs.
+        let b = dev
+            .dev
+            .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let alloc = ProtocolObject::from_ref(&*b);
+        dev.add_resident(alloc);
+        dev.commit_residency();
+        dev.remove_resident(alloc);
+        drop(b);
+        {
+            let st = dev.residency_state.read().unwrap();
+            assert!(st.dirty);
+            assert_eq!(st.pending_removals.len(), 1);
+            assert!(st.pending_removal_bytes >= 4096);
+        }
+        dev.commit_residency();
+        {
+            let st = dev.residency_state.read().unwrap();
+            assert!(!st.dirty);
+            assert!(st.pending_removals.is_empty());
+            assert_eq!(st.pending_removal_bytes, 0);
+        }
+
+        // Removing PENDING_REMOVAL_MAX_COUNT allocations eagerly commits and drains so
+        // bulk drops cannot pin GPU memory indefinitely without a queue submit.
+        for _ in 0..PENDING_REMOVAL_MAX_COUNT {
+            let tmp = dev
+                .dev
+                .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+            let a = ProtocolObject::from_ref(&*tmp);
+            dev.add_resident(a);
+            dev.remove_resident(a);
+        }
+        {
+            let st = dev.residency_state.read().unwrap();
+            assert!(!st.dirty);
+            assert!(st.pending_removals.is_empty());
+            assert_eq!(st.pending_removal_bytes, 0);
+        }
     }
 }
