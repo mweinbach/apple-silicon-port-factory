@@ -138,6 +138,17 @@ unsafe fn status_get_hresult(sa: usize, index: u32) -> i32 {
     f(sa, index)
 }
 
+unsafe fn wait_status_complete(sa: usize, index: u32, timeout_ms: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    while !status_is_complete(sa, index) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for DirectStorage status[{index}] to complete"
+        );
+        std::thread::sleep(std::time::Duration::from_micros(200));
+    }
+}
+
 unsafe fn queue_enqueue_request(q: usize, req: &DSTORAGE_REQUEST) {
     let f: unsafe extern "win64" fn(usize, usize) = std::mem::transmute(vtbl_entry(q, 3));
     f(q, req as *const DSTORAGE_REQUEST as usize);
@@ -652,8 +663,9 @@ fn queue_memory_file_sync_cancel_and_error_records() {
             DSTORAGE_MIN_QUEUE_CAPACITY - 4
         );
 
-        // Submit and verify execution + sync.
+        // Submit and wait on async completion event.
         queue_submit(mem_q);
+        assert_eq!(crate::kernel32::threads::WaitForSingleObject(ev, 5000), WAIT_OBJECT_0);
 
         let info_after_submit = queue_query(mem_q);
         assert_eq!(info_after_submit.empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
@@ -665,7 +677,6 @@ fn queue_memory_file_sync_cancel_and_error_records() {
         );
         assert!(status_is_complete(status, 0));
         assert_eq!(status_get_hresult(status, 0), S_OK);
-        assert_eq!(crate::kernel32::threads::WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
         let clean_err = queue_retrieve_error_record(mem_q);
         assert_eq!(clean_err.failure_count, 0);
         assert_eq!(clean_err.first_failure.command_type, DSTORAGE_COMMAND_TYPE_NONE);
@@ -740,6 +751,7 @@ fn queue_memory_file_sync_cancel_and_error_records() {
         queue_enqueue_request(file_q, &freq2);
         queue_enqueue_status(file_q, status, 1);
         queue_submit(file_q);
+        wait_status_complete(status, 1, 5000);
 
         assert!(status_is_complete(status, 1));
         assert_eq!(status_get_hresult(status, 1), S_OK);
@@ -798,6 +810,7 @@ fn queue_memory_file_sync_cancel_and_error_records() {
         queue_enqueue_request(mem_q, &req_unknown_fmt);
         queue_enqueue_status(mem_q, status, 3);
         queue_submit(mem_q);
+        wait_status_complete(status, 3, 5000);
 
         // Corrupt GDeflate must not overwrite dst.
         assert!(corrupt_dst.iter().all(|&b| b == 0x77));
@@ -1031,6 +1044,7 @@ fn dstorage_gpu_buffer_texture_and_fence_upload() {
         assert_eq!(Obj::get(fence_obj).f.completed(), 0);
 
         queue_submit(q);
+        Obj::get(fence_obj).f.wait_cpu(42, u64::MAX);
 
         assert_eq!(Obj::get(fence_obj).f.completed(), 42);
         let err_rec = queue_retrieve_error_record(q);
@@ -1317,6 +1331,7 @@ fn dstorage_tiles_gpu_upload_and_readback() {
         queue_enqueue_request(q, &req_edge);
         queue_enqueue_status(q, status, 0);
         queue_submit(q);
+        wait_status_complete(status, 0, 5000);
 
         assert!(status_is_complete(status, 0));
         assert_eq!(status_get_hresult(status, 0), S_OK);
@@ -1360,6 +1375,7 @@ fn dstorage_tiles_gpu_upload_and_readback() {
         queue_enqueue_request(q, &req_oob);
         queue_enqueue_status(q, status, 1);
         queue_submit(q);
+        wait_status_complete(status, 1, 5000);
         assert!(status_is_complete(status, 1));
         assert_eq!(status_get_hresult(status, 1), E_INVALIDARG);
         let oob_rec = queue_retrieve_error_record(q);
@@ -1551,9 +1567,9 @@ fn dstorage_custom_decompression_queue_async_roundtrip() {
         let info_pending = queue_query(q);
         assert!(info_pending.empty_slot_count < DSTORAGE_MIN_QUEUE_CAPACITY);
 
-        // Custom decompression event MUST now be signaled.
+        // Custom decompression event MUST become signaled by the async queue worker.
         assert_eq!(
-            crate::kernel32::threads::WaitForSingleObject(custom_ev, 0),
+            crate::kernel32::threads::WaitForSingleObject(custom_ev, 5000),
             WAIT_OBJECT_0
         );
 
@@ -1706,7 +1722,7 @@ fn dstorage_custom_decompression_queue_async_roundtrip() {
         queue_submit(q);
 
         assert_eq!(
-            crate::kernel32::threads::WaitForSingleObject(custom_ev, 0),
+            crate::kernel32::threads::WaitForSingleObject(custom_ev, 5000),
             WAIT_OBJECT_0
         );
         let mut rf: DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST = std::mem::zeroed();
@@ -1741,13 +1757,13 @@ fn dstorage_custom_decompression_queue_async_roundtrip() {
             S_OK
         );
 
+        assert_eq!(
+            crate::kernel32::threads::WaitForSingleObject(fail_ev, 5000),
+            WAIT_OBJECT_0
+        );
         assert!(fail_dst.iter().all(|&b| b == 0x99), "failed custom decomp must not write dst");
         assert!(status_is_complete(status, 1));
         assert_eq!(status_get_hresult(status, 1), E_DSTORAGE_DECOMPRESSION_ERROR);
-        assert_eq!(
-            crate::kernel32::threads::WaitForSingleObject(fail_ev, 0),
-            WAIT_OBJECT_0
-        );
         if has_metal {
             assert_eq!(Obj::get(fence_obj).f.completed(), 200);
         }
@@ -2026,4 +2042,434 @@ fn gdeflate_v1_reference_vectors_and_edge_cases() {
     let comp_rand = compress_gdeflate(&rand_64k, DSTORAGE_COMPRESSION_FASTEST).unwrap();
     assert!(comp_rand.len() <= compress_gdeflate_bound(rand_64k.len()));
     assert_eq!(decompress_gdeflate_to_vec(&comp_rand).unwrap(), rand_64k);
+}
+
+#[test]
+fn gdeflate_parallel_multi_tile_roundtrip_and_corrupt_tile_atomicity() {
+    // 17 tiles = 16 full 64 KiB tiles + 13,579-byte partial tail (>= 4 tiles triggers
+    // parallel multi-tile decode on the shared DirectStorage worker pool).
+    let plain = make_mixed_test_data(16 * GDEFLATE_TILE_SIZE + 13_579);
+    let comp = compress_gdeflate(&plain, DSTORAGE_COMPRESSION_DEFAULT).unwrap();
+
+    // Parallel decompress_gdeflate_to_vec matches bit-for-bit.
+    let decoded_vec = decompress_gdeflate_to_vec(&comp).unwrap();
+    assert_eq!(decoded_vec, plain);
+
+    // Parallel decompress_gdeflate into caller buffer matches bit-for-bit.
+    let mut dst = vec![0x5Au8; plain.len()];
+    assert_eq!(decompress_gdeflate(&comp, &mut dst).unwrap(), plain.len());
+    assert_eq!(dst, plain);
+
+    // Corrupt a single tile in the middle (tile 9) and verify honest atomic failure:
+    // decompress_gdeflate returns E_DSTORAGE_DECOMPRESSION_ERROR and leaves dst untouched.
+    let mut corrupt = comp.clone();
+    let num_tiles = u16::from_le_bytes([corrupt[2], corrupt[3]]) as usize;
+    assert_eq!(num_tiles, 17);
+    let data_start = GDEFLATE_HEADER_SIZE + num_tiles * 4;
+    let tile9_rel = u32::from_le_bytes(
+        corrupt[GDEFLATE_HEADER_SIZE + 9 * 4..GDEFLATE_HEADER_SIZE + 10 * 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let tile10_rel = u32::from_le_bytes(
+        corrupt[GDEFLATE_HEADER_SIZE + 10 * 4..GDEFLATE_HEADER_SIZE + 11 * 4]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    for b in &mut corrupt[data_start + tile9_rel..data_start + tile10_rel] {
+        *b = 0xFF;
+    }
+    let mut intact = vec![0xA5u8; plain.len()];
+    assert_eq!(
+        decompress_gdeflate(&corrupt, &mut intact),
+        Err(E_DSTORAGE_DECOMPRESSION_ERROR)
+    );
+    assert!(
+        intact.iter().all(|&b| b == 0xA5),
+        "failed multi-tile GDeflate must leave caller destination buffer untouched"
+    );
+}
+
+#[test]
+fn dstorage_parallel_batch_preserves_fifo_error_order_and_concurrent_file_reads() {
+    unsafe {
+        let mut factory = 0usize;
+        assert_eq!(DStorageGetFactory(0, &mut factory), S_OK);
+        let file_desc = DSTORAGE_QUEUE_DESC {
+            source_type: DSTORAGE_REQUEST_SOURCE_FILE as u64,
+            capacity: DSTORAGE_MIN_QUEUE_CAPACITY,
+            priority: 0,
+            _pad0: [0; 5],
+            name: b"parallel-fifo-q\0".as_ptr(),
+            device: 0,
+        };
+        let mut q = 0usize;
+        let mut status = 0usize;
+        assert_eq!(factory_create_queue(factory, &file_desc, 0, &mut q), S_OK);
+        assert_eq!(factory_create_status_array(factory, 4, 0, &mut status), S_OK);
+
+        // Build one archive file containing 10 distinct multi-tile GDeflate entries
+        // plus 2 corrupt entries at indices 3 and 7.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dstorage_parallel_fifo_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut blob = Vec::new();
+        let mut slices: Vec<(u64, u32, Vec<u8>, bool)> = Vec::new();
+        for i in 0..12usize {
+            let mut plain = make_mixed_test_data(90_000 + i * 7_111);
+            for b in &mut plain {
+                *b = b.wrapping_add(i as u8);
+            }
+            let is_corrupt = i == 3 || i == 7;
+            let comp = if is_corrupt {
+                vec![0xDEu8; 256]
+            } else {
+                compress_gdeflate(&plain, DSTORAGE_COMPRESSION_FASTEST).unwrap()
+            };
+            let off = blob.len() as u64;
+            blob.extend_from_slice(&comp);
+            slices.push((off, comp.len() as u32, plain, is_corrupt));
+        }
+        std::fs::write(&tmp_path, &blob).unwrap();
+
+        let mut ds_file = 0usize;
+        let tmp_str = tmp_path.to_string_lossy().into_owned();
+        assert_eq!(factory_open_file(factory, &tmp_str, 0, &mut ds_file), S_OK);
+
+        let mut dsts: Vec<Vec<u8>> = slices
+            .iter()
+            .map(|(_, _, p, _)| vec![0x33u8; p.len()])
+            .collect();
+
+        // Batch 0 (items 0..=2): all valid -> S_OK.
+        for i in 0..3 {
+            let (off, sz, ref plain, _) = slices[i];
+            let req = make_file_to_mem_request(
+                DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
+                ds_file,
+                off,
+                sz,
+                &mut dsts[i],
+                plain.len() as u32,
+                i as u64,
+            );
+            queue_enqueue_request(q, &req);
+        }
+        queue_enqueue_status(q, status, 0);
+
+        // Batch 1 (items 3..=11): item 3 is corrupt GDeflate, item 7 is corrupt GDeflate;
+        // parallel preparation must still report item 3 as first_failure and deliver all
+        // valid items bit-identically.
+        for i in 3..12 {
+            let (off, sz, ref plain, _) = slices[i];
+            let mut req = make_file_to_mem_request(
+                DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
+                ds_file,
+                off,
+                sz,
+                &mut dsts[i],
+                plain.len() as u32,
+                i as u64,
+            );
+            if i == 3 {
+                req.name = b"first_bad_req\0".as_ptr();
+            } else if i == 7 {
+                req.name = b"second_bad_req\0".as_ptr();
+            }
+            queue_enqueue_request(q, &req);
+        }
+        queue_enqueue_status(q, status, 1);
+
+        queue_submit(q);
+        wait_status_complete(status, 1, 10_000);
+
+        assert!(status_is_complete(status, 0));
+        assert_eq!(status_get_hresult(status, 0), S_OK);
+        assert!(status_is_complete(status, 1));
+        assert_eq!(status_get_hresult(status, 1), E_DSTORAGE_DECOMPRESSION_ERROR);
+
+        for i in 0..12 {
+            let (_, _, ref plain, is_corrupt) = slices[i];
+            if is_corrupt {
+                assert!(dsts[i].iter().all(|&b| b == 0x33));
+            } else {
+                assert_eq!(dsts[i], *plain, "parallel file request {i} data mismatch");
+            }
+        }
+
+        let err_rec = queue_retrieve_error_record(q);
+        assert_eq!(err_rec.failure_count, 2);
+        assert_eq!(err_rec.first_failure.hresult, E_DSTORAGE_DECOMPRESSION_ERROR);
+        assert!(err_rec.first_failure.params.request.request_name.starts_with(b"first_bad_req\0"));
+        assert_eq!(queue_query(q).empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
+
+        com_release(ds_file);
+        com_release(status);
+        com_release(q);
+        com_release(factory);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
+
+#[test]
+fn dstorage_staging_ring_wraparound_and_overflow_gpu_readback() {
+    if d3d12_metal::metal::device().is_none() {
+        return;
+    }
+    unsafe {
+        let mut factory = 0usize;
+        assert_eq!(DStorageGetFactory(0, &mut factory), S_OK);
+        // Set a small 4 MiB staging ring (4 x 1 MiB segments) so we exercise both
+        // multi-slot wraparound (> 4 MiB total) and > 1 MiB single-upload overflow.
+        let set_staging: unsafe extern "win64" fn(usize, u32) -> i32 =
+            std::mem::transmute(vtbl_entry(factory, 7));
+        assert_eq!(set_staging(factory, 4 * 1024 * 1024), S_OK);
+
+        let desc = DSTORAGE_QUEUE_DESC {
+            source_type: DSTORAGE_REQUEST_SOURCE_MEMORY as u64,
+            capacity: DSTORAGE_MIN_QUEUE_CAPACITY,
+            priority: 0,
+            _pad0: [0; 5],
+            name: b"ring-wrap-q\0".as_ptr(),
+            device: 0,
+        };
+        let mut q = 0usize;
+        assert_eq!(factory_create_queue(factory, &desc, 0, &mut q), S_OK);
+
+        let hp = HeapProperties {
+            Type: heap_type::DEFAULT,
+            ..Default::default()
+        };
+        // 8 MiB destination GPU buffer: 6 x 512 KiB ring uploads (3 MiB) + 1 x 2 MiB overflow
+        // upload + 5 x 512 KiB ring uploads (2.5 MiB) = 7.5 MiB total across wraparound.
+        let total_size = 8 * 1024 * 1024u64;
+        let buf_desc = ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: total_size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            ..Default::default()
+        };
+        let mut gpu_buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            crate::d3d12::resource::create_committed(
+                &hp,
+                0,
+                &buf_desc,
+                0,
+                std::ptr::null(),
+                &crate::d3d12::vtables::IID_ID3D12Resource,
+                &mut gpu_buf,
+            ),
+            S_OK
+        );
+        let mtl_fence = d3d12_metal::metal::fence::Fence::new(0).unwrap();
+        let fence_obj = Obj::new(crate::d3d12::fence::Fence {
+            f: mtl_fence,
+            flags: 0,
+        });
+
+        let mut chunks: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();
+        let mut offset = 0u64;
+        for i in 0..12usize {
+            let sz = if i == 6 { 2 * 1024 * 1024 } else { 512 * 1024 };
+            let mut plain = make_mixed_test_data(sz);
+            plain[0] = i as u8;
+            plain[sz - 1] = (i as u8).wrapping_mul(17);
+            let comp = compress_gdeflate(&plain, DSTORAGE_COMPRESSION_FASTEST).unwrap();
+            chunks.push((offset, plain, comp));
+            offset += sz as u64;
+        }
+
+        for (i, &(off, ref plain, ref comp)) in chunks.iter().enumerate() {
+            let mut req = DSTORAGE_REQUEST {
+                options: DSTORAGE_REQUEST_OPTIONS::new(
+                    DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
+                    DSTORAGE_REQUEST_SOURCE_MEMORY,
+                    DSTORAGE_REQUEST_DESTINATION_BUFFER,
+                ),
+                source: [0u8; 24],
+                destination: [0u8; 40],
+                uncompressed_size: plain.len() as u32,
+                _pad0: 0,
+                cancellation_tag: i as u64,
+                name: std::ptr::null(),
+            };
+            req.source[0..8].copy_from_slice(&(comp.as_ptr() as u64).to_le_bytes());
+            req.source[8..12].copy_from_slice(&(comp.len() as u32).to_le_bytes());
+            req.destination[0..8].copy_from_slice(&(gpu_buf as u64).to_le_bytes());
+            req.destination[8..16].copy_from_slice(&off.to_le_bytes());
+            req.destination[16..20].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+            queue_enqueue_request(q, &req);
+            // Interleave GPU-side fence signals to test non-blocking CopyUploader::signal_fence_gpu.
+            if i == 5 {
+                queue_enqueue_signal(q, fence_obj as usize, 1);
+            }
+        }
+        queue_enqueue_signal(q, fence_obj as usize, 2);
+
+        queue_submit(q);
+        Obj::get(fence_obj).f.wait_cpu(2, u64::MAX);
+        assert_eq!(Obj::get(fence_obj).f.completed(), 2);
+        assert_eq!(queue_retrieve_error_record(q).failure_count, 0);
+
+        let res_ref = crate::d3d12::resource::from_ptr(gpu_buf).unwrap();
+        for (i, &(off, ref plain, _)) in chunks.iter().enumerate() {
+            let landed = res_ref.r.cpu_bytes(off, plain.len()).unwrap();
+            assert_eq!(landed, *plain, "ring/overflow GPU chunk {i} mismatch");
+        }
+
+        // Restore default 32 MiB staging buffer size.
+        assert_eq!(set_staging(factory, 32 * 1024 * 1024), S_OK);
+        Obj::release(fence_obj);
+        crate::d3d12::com::com_release(gpu_buf);
+        com_release(q);
+        com_release(factory);
+    }
+}
+
+#[test]
+fn dstorage_concurrent_set_request_results_and_close_mid_flight() {
+    unsafe {
+        let mut factory = 0usize;
+        assert_eq!(DStorageGetFactory(0, &mut factory), S_OK);
+        let mut custom_q = 0usize;
+        assert_eq!(
+            com_qi(factory, &IID_IDSTORAGE_CUSTOM_DECOMPRESSION_QUEUE1, &mut custom_q),
+            S_OK
+        );
+        let custom_ev = custom_decomp_get_event(custom_q);
+
+        let qdesc = DSTORAGE_QUEUE_DESC {
+            source_type: DSTORAGE_REQUEST_SOURCE_MEMORY as u64,
+            capacity: DSTORAGE_MIN_QUEUE_CAPACITY,
+            priority: 0,
+            _pad0: [0; 5],
+            name: b"concurrent-custom-q\0".as_ptr(),
+            device: 0,
+        };
+        let mut q = 0usize;
+        let mut status = 0usize;
+        assert_eq!(factory_create_queue(factory, &qdesc, 0, &mut q), S_OK);
+        assert_eq!(factory_create_status_array(factory, 2, 0, &mut status), S_OK);
+
+        const N: usize = 16;
+        let plains: Vec<Vec<u8>> = (0..N)
+            .map(|i| {
+                let mut v = make_mixed_test_data(4096);
+                v[0] = i as u8;
+                v
+            })
+            .collect();
+        let encodeds: Vec<Vec<u8>> = plains
+            .iter()
+            .map(|p| p.iter().map(|&b| b ^ 0x3C).collect())
+            .collect();
+        let mut dsts: Vec<Vec<u8>> = (0..N).map(|_| vec![0u8; 4096]).collect();
+
+        for i in 0..N {
+            let req = make_mem_to_mem_request(
+                DSTORAGE_CUSTOM_COMPRESSION_0,
+                &encodeds[i],
+                &mut dsts[i],
+                4096,
+                i as u64,
+                None,
+            );
+            queue_enqueue_request(q, &req);
+        }
+        queue_enqueue_status(q, status, 0);
+        queue_submit(q);
+
+        // Drain all N custom requests as they arrive and complete them concurrently
+        // from 4 threads calling SetRequestResults in parallel.
+        let mut pulled: Vec<DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST> = Vec::with_capacity(N);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while pulled.len() < N {
+            assert!(std::time::Instant::now() < deadline, "timed out pulling custom requests");
+            let _ = crate::kernel32::threads::WaitForSingleObject(custom_ev, 50);
+            let mut batch: [DSTORAGE_CUSTOM_DECOMPRESSION_REQUEST; N] = std::mem::zeroed();
+            let mut got = 0u32;
+            assert_eq!(
+                custom_decomp_get_requests(custom_q, N as u32, batch.as_mut_ptr(), &mut got),
+                S_OK
+            );
+            pulled.extend_from_slice(&batch[..got as usize]);
+        }
+
+        let mut handles = Vec::new();
+        for chunk in pulled.chunks(4) {
+            let items: Vec<(u64, usize, usize, usize, usize)> = chunk
+                .iter()
+                .map(|r| {
+                    (
+                        r.id,
+                        r.src_buffer as usize,
+                        r.src_size as usize,
+                        r.dst_buffer as usize,
+                        r.dst_size as usize,
+                    )
+                })
+                .collect();
+            let cq = custom_q;
+            handles.push(std::thread::spawn(move || {
+                for (id, sp, ssz, dp, dsz) in items {
+                    let src = std::slice::from_raw_parts(sp as *const u8, ssz);
+                    let dst = std::slice::from_raw_parts_mut(dp as *mut u8, dsz);
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d = s ^ 0x3C;
+                    }
+                    assert_eq!(
+                        custom_decomp_set_results(
+                            cq,
+                            &[DSTORAGE_CUSTOM_DECOMPRESSION_RESULT {
+                                id,
+                                result: S_OK,
+                                _pad0: 0,
+                            }]
+                        ),
+                        S_OK
+                    );
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        wait_status_complete(status, 0, 5000);
+        assert_eq!(status_get_hresult(status, 0), S_OK);
+        for i in 0..N {
+            assert_eq!(dsts[i], plains[i], "concurrent custom decomp item {i} mismatch");
+        }
+        assert_eq!(queue_query(q).empty_slot_count, DSTORAGE_MIN_QUEUE_CAPACITY);
+
+        // Enqueue a custom request, submit, and Close() while in flight -> must not hang.
+        let mut ignored_dst = vec![0x77u8; 4096];
+        let req_close = make_mem_to_mem_request(
+            DSTORAGE_CUSTOM_COMPRESSION_0,
+            &encodeds[0],
+            &mut ignored_dst,
+            4096,
+            999,
+            None,
+        );
+        queue_enqueue_request(q, &req_close);
+        queue_submit(q);
+        queue_close(q);
+
+        crate::kernel32::threads::CloseHandle(custom_ev);
+        com_release(status);
+        com_release(q);
+        com_release(custom_q);
+        com_release(factory);
+    }
 }

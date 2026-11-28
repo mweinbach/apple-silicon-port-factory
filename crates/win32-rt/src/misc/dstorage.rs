@@ -27,6 +27,7 @@
 mod abi;
 mod factory;
 mod gdeflate;
+mod pool;
 mod queue;
 
 pub use abi::*;

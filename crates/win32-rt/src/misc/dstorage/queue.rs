@@ -7,7 +7,8 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::thread::JoinHandle;
 
 use d3d12_metal::layout::{copyable_footprints, plane_format, PlacedFootprint};
 use d3d12_metal::metal::cmdlist::{
@@ -20,7 +21,8 @@ use d3d12_metal::types::{dim, heap_type, HeapProperties, ResourceDesc};
 
 use super::abi::*;
 use super::factory::{factory_singleton, DEBUG_FLAGS, STAGING_BUFFER_SIZE};
-use super::gdeflate::decompress_gdeflate_to_vec;
+use super::gdeflate::decompress_gdeflate_to_pooled;
+use super::pool::{dstorage_pool, set_worker_qos, PooledBuf};
 use crate::com::{
     com_add_ref, com_call_slot, com_from_iface, com_release, qi_helper, read_guid,
     register_vtable_once, write_null_out, ComObj, Guid, IID_IUnknown,
@@ -36,7 +38,8 @@ use crate::types::{unix_to_filetime, FALSE};
 
 pub(super) struct DStorageFileState {
     pub(super) guest_path: String,
-    pub(super) file: Mutex<Option<File>>,
+    pub(super) file: RwLock<Option<File>>,
+    cached_len: AtomicU64,
 }
 
 struct FileObj {
@@ -44,27 +47,31 @@ struct FileObj {
 }
 
 impl DStorageFileState {
-    fn read_exact_at(&self, offset: u64, len: usize) -> Result<Vec<u8>, i32> {
-        let guard = self.file.lock().unwrap();
+    fn read_exact_at_pooled(&self, offset: u64, len: usize) -> Result<PooledBuf, i32> {
+        let guard = self.file.read().unwrap();
         let Some(ref f) = *guard else {
             return Err(E_HANDLE);
         };
         if len == 0 {
-            return Ok(Vec::new());
+            return Ok(PooledBuf::acquire(0));
         }
         let end = offset.checked_add(len as u64).ok_or(E_DSTORAGE_END_OF_FILE)?;
-        let file_len = f.metadata().map_err(|e| io_error_to_hresult(&e))?.len();
-        if end > file_len {
-            return Err(E_DSTORAGE_END_OF_FILE);
+        let cached = self.cached_len.load(Ordering::Relaxed);
+        if end > cached {
+            let file_len = f.metadata().map_err(|e| io_error_to_hresult(&e))?.len();
+            self.cached_len.store(file_len, Ordering::Relaxed);
+            if end > file_len {
+                return Err(E_DSTORAGE_END_OF_FILE);
+            }
         }
-        let mut buf = vec![0u8; len];
+        let mut buf = PooledBuf::acquire(len);
         f.read_exact_at(&mut buf, offset)
             .map_err(|e| io_error_to_hresult(&e))?;
         Ok(buf)
     }
 
     fn close(&self) {
-        *self.file.lock().unwrap() = None;
+        *self.file.write().unwrap() = None;
     }
 }
 
@@ -89,7 +96,7 @@ unsafe extern "win64" fn ds_file_get_info(this: *mut c_void, info_out: *mut u8) 
     let Some(obj) = com_from_iface::<FileObj>(this, file_vtable()) else {
         return E_INVALIDARG;
     };
-    let guard = obj.inner.state.file.lock().unwrap();
+    let guard = obj.inner.state.file.read().unwrap();
     let Some(ref f) = *guard else {
         return E_HANDLE;
     };
@@ -98,6 +105,7 @@ unsafe extern "win64" fn ds_file_get_info(this: *mut c_void, info_out: *mut u8) 
         Err(e) => return io_error_to_hresult(&e),
     };
     let size = meta.len();
+    obj.inner.state.cached_len.store(size, Ordering::Relaxed);
     let ft_create = unix_to_filetime(meta.ctime(), meta.ctime_nsec());
     let ft_access = unix_to_filetime(meta.atime(), meta.atime_nsec());
     let ft_write = unix_to_filetime(meta.mtime(), meta.mtime_nsec());
@@ -134,9 +142,11 @@ fn file_vtable() -> *const usize {
 }
 
 pub(super) fn new_file_obj(guest_path: String, file: File) -> usize {
+    let initial_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let state = Arc::new(DStorageFileState {
         guest_path,
-        file: Mutex::new(Some(file)),
+        file: RwLock::new(Some(file)),
+        cached_len: AtomicU64::new(initial_len),
     });
     ComObj::new(file_vtable(), FileObj { state }) as usize
 }
@@ -145,14 +155,20 @@ pub(super) fn new_file_obj(guest_path: String, file: File) -> usize {
 // IDStorageStatusArray (IUnknown + IsComplete + GetHResult)
 // ============================================================================
 
-#[derive(Clone, Copy)]
-struct StatusEntry {
-    complete: bool,
-    hresult: i32,
+const STATUS_COMPLETE_BIT: u64 = 1u64 << 32;
+
+#[inline]
+fn pack_status(complete: bool, hresult: i32) -> u64 {
+    let lo = (hresult as u32) as u64;
+    if complete {
+        STATUS_COMPLETE_BIT | lo
+    } else {
+        lo
+    }
 }
 
 pub(super) struct StatusArrayState {
-    entries: Mutex<Vec<StatusEntry>>,
+    entries: Box<[AtomicU64]>,
 }
 
 struct StatusArrayObj {
@@ -161,49 +177,46 @@ struct StatusArrayObj {
 
 impl StatusArrayState {
     fn new(capacity: usize) -> Self {
-        Self {
-            entries: Mutex::new(vec![
-                StatusEntry {
-                    complete: true,
-                    hresult: S_OK,
-                };
-                capacity
-            ]),
-        }
+        let init = pack_status(true, S_OK);
+        let entries = (0..capacity)
+            .map(|_| AtomicU64::new(init))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { entries }
     }
 
     fn mark_pending(&self, index: u32) -> bool {
-        let mut entries = self.entries.lock().unwrap();
-        let Some(entry) = entries.get_mut(index as usize) else {
+        let Some(slot) = self.entries.get(index as usize) else {
             return false;
         };
-        entry.complete = false;
-        entry.hresult = E_PENDING;
+        slot.store(pack_status(false, E_PENDING), Ordering::Release);
         true
     }
 
     fn complete(&self, index: u32, hresult: i32) -> bool {
-        let mut entries = self.entries.lock().unwrap();
-        let Some(entry) = entries.get_mut(index as usize) else {
+        let Some(slot) = self.entries.get(index as usize) else {
             return false;
         };
-        entry.hresult = hresult;
-        entry.complete = true;
+        slot.store(pack_status(true, hresult), Ordering::Release);
         true
     }
 
     fn is_complete(&self, index: u32) -> bool {
         self.entries
-            .lock()
-            .unwrap()
             .get(index as usize)
-            .is_some_and(|e| e.complete)
+            .is_some_and(|slot| (slot.load(Ordering::Acquire) & STATUS_COMPLETE_BIT) != 0)
     }
 
     fn get_hresult(&self, index: u32) -> i32 {
-        match self.entries.lock().unwrap().get(index as usize) {
-            Some(e) if e.complete => e.hresult,
-            Some(_) => E_PENDING,
+        match self.entries.get(index as usize) {
+            Some(slot) => {
+                let raw = slot.load(Ordering::Acquire);
+                if (raw & STATUS_COMPLETE_BIT) != 0 {
+                    (raw as u32) as i32
+                } else {
+                    E_PENDING
+                }
+            }
             None => E_INVALIDARG,
         }
     }
@@ -253,7 +266,10 @@ pub(super) fn new_status_array_obj(capacity: usize) -> usize {
 // GPU Copy Uploader (via d3d12_metal safe Rust APIs — zero objc2-metal)
 // ============================================================================
 
-const MAX_STAGED_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+const RING_SLOTS: usize = 4;
+const MIN_RING_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_RING_BYTES: u64 = 32 * 1024 * 1024;
+const STAGING_ALIGN: usize = 512;
 
 /// Standard D3D12 64 KiB tile dimensions in texels `(tile_w, tile_h, tile_d)`.
 /// Returns `None` for formats without a standard 64 KiB tile shape.
@@ -314,55 +330,173 @@ pub(super) fn standard_tile_shape(desc: &ResourceDesc, plane: u32) -> Option<(u3
     Some((tw, th, td))
 }
 
-struct CopyUploader {
-    queue: MtlQueue,
+struct CopySlot {
     alloc: MtlCommandAllocator,
     cl: MtlCommandList,
     open: bool,
-    staging: Vec<Arc<MtlResource>>,
-    staged_bytes: u64,
+    seg_base: usize,
+    seg_cap: usize,
+    cursor: usize,
+    pending_v: u64,
+    overflow: Vec<Arc<MtlResource>>,
 }
+
+struct CopyUploader {
+    queue: MtlQueue,
+    staging_ring: Arc<MtlResource>,
+    ring_cpu: *mut u8,
+    seg_cap: usize,
+    slots: [CopySlot; RING_SLOTS],
+    cur_slot: usize,
+    last_submitted_v: u64,
+}
+
+// SAFETY: `ring_cpu` is a persistent unified-memory CPU mapping owned by `staging_ring`
+// for the entire lifetime of `CopyUploader`, which is always accessed under a `Mutex`.
+unsafe impl Send for CopyUploader {}
 
 impl CopyUploader {
     fn new() -> Result<Self, i32> {
         let queue = MtlQueue::new(ListType::Copy, "DirectStorage copy").ok_or(E_FAIL)?;
-        let alloc = MtlCommandAllocator::new(ListType::Copy).ok_or(E_OUTOFMEMORY)?;
-        let cl = MtlCommandList::new(ListType::Copy).ok_or(E_OUTOFMEMORY)?;
+        let requested = STAGING_BUFFER_SIZE.load(Ordering::Relaxed) as u64;
+        let ring_bytes = requested.clamp(MIN_RING_BYTES, MAX_RING_BYTES);
+        let seg_cap = ((ring_bytes as usize) / RING_SLOTS).next_multiple_of(4096);
+        let total_ring_bytes = (seg_cap * RING_SLOTS) as u64;
+        let staging_ring = Self::alloc_upload_buffer(total_ring_bytes, "dstorage staging ring")?;
+        let ring_cpu = staging_ring.cpu_ptr().ok_or(E_FAIL)?;
+
+        let mut slots_vec = Vec::with_capacity(RING_SLOTS);
+        for i in 0..RING_SLOTS {
+            let alloc = MtlCommandAllocator::new(ListType::Copy).ok_or(E_OUTOFMEMORY)?;
+            let cl = MtlCommandList::new(ListType::Copy).ok_or(E_OUTOFMEMORY)?;
+            slots_vec.push(CopySlot {
+                alloc,
+                cl,
+                open: false,
+                seg_base: i * seg_cap,
+                seg_cap,
+                cursor: 0,
+                pending_v: 0,
+                overflow: Vec::new(),
+            });
+        }
+        let slots: [CopySlot; RING_SLOTS] = slots_vec
+            .try_into()
+            .ok()
+            .ok_or(E_FAIL)?;
         Ok(Self {
             queue,
-            alloc,
-            cl,
-            open: false,
-            staging: Vec::new(),
-            staged_bytes: 0,
+            staging_ring,
+            ring_cpu,
+            seg_cap,
+            slots,
+            cur_slot: 0,
+            last_submitted_v: 0,
         })
     }
 
-    fn ensure_open(&mut self) -> Result<(), i32> {
-        if !self.open {
-            self.alloc.reset();
-            self.cl.begin(&self.alloc).map_err(|_| E_FAIL)?;
-            self.open = true;
+    fn reclaim_slot(&mut self, idx: usize) {
+        let pending_v = self.slots[idx].pending_v;
+        if pending_v != 0 {
+            if self.queue.timeline.completed() < pending_v {
+                self.queue.timeline.wait_cpu(pending_v, u64::MAX);
+            }
+            self.slots[idx].pending_v = 0;
+            self.slots[idx].cursor = 0;
+            self.slots[idx].overflow.clear();
+        }
+    }
+
+    fn ensure_cur_open(&mut self) -> Result<(), i32> {
+        let idx = self.cur_slot;
+        if !self.slots[idx].open {
+            self.reclaim_slot(idx);
+            self.slots[idx].alloc.reset();
+            self.slots[idx]
+                .cl
+                .begin(&self.slots[idx].alloc)
+                .map_err(|_| E_FAIL)?;
+            self.slots[idx].open = true;
         }
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), i32> {
-        if !self.open {
+    /// Close and submit the active copy command buffer without blocking the CPU.
+    fn submit_current_async(&mut self) -> Result<(), i32> {
+        let idx = self.cur_slot;
+        if !self.slots[idx].open {
             return Ok(());
         }
-        let close_res = self.cl.close();
-        self.open = false;
+        let close_res = self.slots[idx].cl.close();
+        self.slots[idx].open = false;
         if close_res.is_err() {
-            self.staging.clear();
-            self.staged_bytes = 0;
+            self.slots[idx].cursor = 0;
+            self.slots[idx].overflow.clear();
             return Err(E_FAIL);
         }
-        let v = self.queue.submit(&[&self.cl.cb]);
-        self.queue.timeline.wait_cpu(v, u64::MAX);
-        self.staging.clear();
-        self.staged_bytes = 0;
+        let v = self.queue.submit(&[&self.slots[idx].cl.cb]);
+        self.slots[idx].pending_v = v;
+        self.last_submitted_v = v;
+        self.cur_slot = (idx + 1) % RING_SLOTS;
         Ok(())
+    }
+
+    /// True if any copy commands are open or still executing on the Metal copy queue.
+    fn has_unwaited_gpu_work(&self) -> bool {
+        self.slots[self.cur_slot].open
+            || (self.last_submitted_v != 0
+                && self.queue.timeline.completed() < self.last_submitted_v)
+    }
+
+    /// Close/submit any open GPU copies and wait until all submitted copies finish
+    /// (required before CPU-visible completions such as `Status`, `Event`, or CPU-mapped writes).
+    fn flush(&mut self) -> Result<(), i32> {
+        self.submit_current_async()?;
+        if self.last_submitted_v != 0 && self.queue.timeline.completed() < self.last_submitted_v {
+            self.queue.timeline.wait_cpu(self.last_submitted_v, u64::MAX);
+        }
+        let done = self.queue.timeline.completed();
+        for slot in &mut self.slots {
+            if !slot.open && slot.pending_v != 0 && slot.pending_v <= done {
+                slot.pending_v = 0;
+                slot.cursor = 0;
+                slot.overflow.clear();
+            }
+        }
+        Ok(())
+    }
+
+    /// Sub-allocate a 512-byte-aligned slice inside the persistent staging ring
+    /// (zero Metal buffer allocations and zero residency-set commits on steady-state
+    /// uploads), falling back to a one-off overflow upload buffer only if a single
+    /// upload exceeds one ring segment.
+    fn alloc_staging(
+        &mut self,
+        bytes: usize,
+        label: &str,
+    ) -> Result<(Arc<MtlResource>, usize, *mut u8), i32> {
+        let aligned = bytes.max(16).next_multiple_of(STAGING_ALIGN);
+        if aligned <= self.seg_cap {
+            if self.slots[self.cur_slot].open
+                && self.slots[self.cur_slot].cursor + aligned > self.slots[self.cur_slot].seg_cap
+            {
+                self.submit_current_async()?;
+            }
+            self.ensure_cur_open()?;
+            let slot = &mut self.slots[self.cur_slot];
+            let off = slot.seg_base + slot.cursor;
+            slot.cursor += aligned;
+            let cpu = unsafe { self.ring_cpu.add(off) };
+            Ok((Arc::clone(&self.staging_ring), off, cpu))
+        } else {
+            // Single upload larger than one ring segment: allocate a dedicated buffer
+            // attached to the current slot so it is reclaimed once its GPU copy completes.
+            self.ensure_cur_open()?;
+            let up = Self::alloc_upload_buffer(bytes as u64, label)?;
+            let cpu = up.cpu_ptr().ok_or(E_FAIL)?;
+            self.slots[self.cur_slot].overflow.push(Arc::clone(&up));
+            Ok((up, 0, cpu))
+        }
     }
 
     fn alloc_upload_buffer(size: u64, label: &str) -> Result<Arc<MtlResource>, i32> {
@@ -389,15 +523,6 @@ impl CopyUploader {
         Ok(arc)
     }
 
-    fn maybe_flush_staging(&mut self) -> Result<(), i32> {
-        let limit = (STAGING_BUFFER_SIZE.load(Ordering::Relaxed) as u64)
-            .clamp(1024 * 1024, MAX_STAGED_UPLOAD_BYTES);
-        if self.staged_bytes >= limit {
-            self.flush()?;
-        }
-        Ok(())
-    }
-
     fn upload_buffer(&mut self, dst: &Arc<MtlResource>, offset: u64, data: &[u8]) -> Result<(), i32> {
         if data.is_empty() {
             return Ok(());
@@ -413,20 +538,16 @@ impl CopyUploader {
             }
             return Ok(());
         }
-        let up = Self::alloc_upload_buffer(data.len() as u64, "dstorage buf upload")?;
-        let cpu = up.cpu_ptr().ok_or(E_FAIL)?;
+        let (up, stage_off, cpu) = self.alloc_staging(data.len(), "dstorage buf upload")?;
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), cpu, data.len());
         }
-        self.ensure_open()?;
-        self.cl.barrier();
-        self.cl
-            .copy_buffer(dst, offset, &up, 0, data.len() as u64)
+        let cl = &mut self.slots[self.cur_slot].cl;
+        cl.barrier();
+        cl.copy_buffer(dst, offset, &up, stage_off as u64, data.len() as u64)
             .map_err(|_| E_FAIL)?;
-        self.cl.barrier();
-        self.staged_bytes = self.staged_bytes.saturating_add(up.desc.Width);
-        self.staging.push(up);
-        self.maybe_flush_staging()
+        cl.barrier();
+        Ok(())
     }
 
     fn upload_texture_region(
@@ -491,8 +612,7 @@ impl CopyUploader {
         let total = dst_slice_pitch
             .checked_mul(d as usize)
             .ok_or(E_OUTOFMEMORY)?;
-        let up = Self::alloc_upload_buffer(total as u64, "dstorage tex region upload")?;
-        let cpu = up.cpu_ptr().ok_or(E_FAIL)?;
+        let (up, stage_off, cpu) = self.alloc_staging(total, "dstorage tex region upload")?;
         for z in 0..d as usize {
             for y in 0..num_rows {
                 let soff = z * slice_bytes + y * row_bytes;
@@ -503,7 +623,7 @@ impl CopyUploader {
             }
         }
         let fp = PlacedFootprint {
-            offset: 0,
+            offset: stage_off as u64,
             format: plane_format(dst.desc.Format, plane),
             width: w.next_multiple_of(bw),
             height: h.next_multiple_of(bh),
@@ -511,20 +631,17 @@ impl CopyUploader {
             row_pitch: dst_row_pitch as u32,
             _pad: 0,
         };
-        self.ensure_open()?;
-        self.cl.barrier();
-        self.cl
-            .copy_texture_region(
-                CopyLoc::Subresource(dst, subresource),
-                [region.left, region.top, region.front],
-                CopyLoc::Footprint(&up, fp),
-                None,
-            )
-            .map_err(|_| E_FAIL)?;
-        self.cl.barrier();
-        self.staged_bytes = self.staged_bytes.saturating_add(up.desc.Width);
-        self.staging.push(up);
-        self.maybe_flush_staging()
+        let cl = &mut self.slots[self.cur_slot].cl;
+        cl.barrier();
+        cl.copy_texture_region(
+            CopyLoc::Subresource(dst, subresource),
+            [region.left, region.top, region.front],
+            CopyLoc::Footprint(&up, fp),
+            None,
+        )
+        .map_err(|_| E_FAIL)?;
+        cl.barrier();
+        Ok(())
     }
 
     fn upload_multiple_subresources(
@@ -570,8 +687,8 @@ impl CopyUploader {
             .unwrap_or(total_aligned)
             .max(total_aligned);
 
-        let up = Self::alloc_upload_buffer(padded_end, "dstorage multi-subresource upload")?;
-        let cpu = up.cpu_ptr().ok_or(E_FAIL)?;
+        let (up, stage_off, cpu) =
+            self.alloc_staging(padded_end as usize, "dstorage multi-subresource upload")?;
 
         let mut src_cursor = 0usize;
         for lay in &layouts {
@@ -596,23 +713,22 @@ impl CopyUploader {
             }
         }
 
-        self.ensure_open()?;
-        self.cl.barrier();
+        let cl = &mut self.slots[self.cur_slot].cl;
+        cl.barrier();
         for (i, lay) in layouts.iter().enumerate() {
             let sub = first + i as u32;
-            self.cl
-                .copy_texture_region(
-                    CopyLoc::Subresource(dst, sub),
-                    [0, 0, 0],
-                    CopyLoc::Footprint(&up, lay.footprint),
-                    None,
-                )
-                .map_err(|_| E_FAIL)?;
+            let mut fp = lay.footprint;
+            fp.offset = fp.offset.saturating_add(stage_off as u64);
+            cl.copy_texture_region(
+                CopyLoc::Subresource(dst, sub),
+                [0, 0, 0],
+                CopyLoc::Footprint(&up, fp),
+                None,
+            )
+            .map_err(|_| E_FAIL)?;
         }
-        self.cl.barrier();
-        self.staged_bytes = self.staged_bytes.saturating_add(up.desc.Width);
-        self.staging.push(up);
-        self.maybe_flush_staging()
+        cl.barrier();
+        Ok(())
     }
 
     fn upload_tiles(
@@ -806,7 +922,7 @@ impl CopyUploader {
                     .ok_or(E_OUTOFMEMORY)?;
                 let stage_off = stage_total.next_multiple_of(512);
                 let next_total = stage_off.checked_add(tile_staged).ok_or(E_OUTOFMEMORY)?;
-                if !plans.is_empty() && next_total as u64 > MAX_STAGED_UPLOAD_BYTES {
+                if !plans.is_empty() && next_total > self.seg_cap {
                     break;
                 }
                 plans.push(TileCopyPlan {
@@ -829,8 +945,8 @@ impl CopyUploader {
                 cursor += 1;
             }
 
-            let up = Self::alloc_upload_buffer(stage_total as u64, "dstorage tiles upload")?;
-            let cpu = up.cpu_ptr().ok_or(E_FAIL)?;
+            let (up, base_stage_off, cpu) =
+                self.alloc_staging(stage_total, "dstorage tiles upload")?;
 
             for plan in &plans {
                 let tile_src = &data[plan.tile_idx * D3D12_TILE_SIZE_BYTES
@@ -851,12 +967,12 @@ impl CopyUploader {
                 }
             }
 
-            self.ensure_open()?;
-            self.cl.barrier();
+            let cl = &mut self.slots[self.cur_slot].cl;
+            cl.barrier();
             for plan in &plans {
                 let b = plan.dst_box;
                 let fp = PlacedFootprint {
-                    offset: plan.stage_off as u64,
+                    offset: (base_stage_off + plan.stage_off) as u64,
                     format: copy_fmt,
                     width: b.right - b.left,
                     height: b.bottom - b.top,
@@ -864,19 +980,15 @@ impl CopyUploader {
                     row_pitch: plan.dst_row_pitch as u32,
                     _pad: 0,
                 };
-                self.cl
-                    .copy_texture_region(
-                        CopyLoc::Subresource(dst, coord.subresource),
-                        [b.left, b.top, b.front],
-                        CopyLoc::Footprint(&up, fp),
-                        None,
-                    )
-                    .map_err(|_| E_FAIL)?;
+                cl.copy_texture_region(
+                    CopyLoc::Subresource(dst, coord.subresource),
+                    [b.left, b.top, b.front],
+                    CopyLoc::Footprint(&up, fp),
+                    None,
+                )
+                .map_err(|_| E_FAIL)?;
             }
-            self.cl.barrier();
-            self.staged_bytes = self.staged_bytes.saturating_add(up.desc.Width);
-            self.staging.push(up);
-            self.maybe_flush_staging()?;
+            cl.barrier();
         }
 
         Ok(())
@@ -885,13 +997,18 @@ impl CopyUploader {
 
 impl Drop for CopyUploader {
     fn drop(&mut self) {
-        if self.open {
-            let _ = self.cl.close();
-            self.open = false;
+        for slot in &mut self.slots {
+            if slot.open {
+                let _ = slot.cl.close();
+                slot.open = false;
+            }
         }
         self.queue.wait_idle();
-        self.staging.clear();
-        self.staged_bytes = 0;
+        for slot in &mut self.slots {
+            slot.overflow.clear();
+            slot.pending_v = 0;
+            slot.cursor = 0;
+        }
     }
 }
 
@@ -956,26 +1073,45 @@ struct QueuedRequest {
 }
 
 impl QueuedRequest {
-    fn read_source_bytes(&self) -> Result<Vec<u8>, i32> {
+    fn read_source_bytes_pooled(&self) -> Result<PooledBuf, i32> {
         match &self.source {
             QueuedSource::Memory { ptr, size } => {
                 let sz = *size as usize;
                 if sz == 0 {
-                    Ok(Vec::new())
+                    Ok(PooledBuf::acquire(0))
                 } else if *ptr == 0 {
                     Err(E_INVALIDARG)
                 } else {
+                    let mut out = PooledBuf::acquire(sz);
                     let slice = unsafe { std::slice::from_raw_parts(*ptr as *const u8, sz) };
-                    Ok(slice.to_vec())
+                    out.copy_from_slice(slice);
+                    Ok(out)
                 }
             }
             QueuedSource::File { file, offset, size } => {
                 let Some(ref f) = file else {
                     return Err(E_INVALIDARG);
                 };
-                f.read_exact_at(*offset, *size as usize)
+                f.read_exact_at_pooled(*offset, *size as usize)
             }
             QueuedSource::Invalid => Err(E_INVALIDARG),
+        }
+    }
+
+    fn prepare_non_custom(&self) -> Result<PooledBuf, i32> {
+        let raw_bytes = self.read_source_bytes_pooled()?;
+        match self.compression_format {
+            DSTORAGE_COMPRESSION_FORMAT_NONE => Ok(raw_bytes),
+            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE => {
+                let decompressed = decompress_gdeflate_to_pooled(&raw_bytes)?;
+                if self.uncompressed_size > 0
+                    && decompressed.len() != self.uncompressed_size as usize
+                {
+                    return Err(E_DSTORAGE_DECOMPRESSION_ERROR);
+                }
+                Ok(decompressed)
+            }
+            _ => Err(E_INVALIDARG),
         }
     }
 
@@ -1045,7 +1181,7 @@ enum CustomDecompCompletion {
     Pending,
     Done {
         hresult: i32,
-        decompressed: Vec<u8>,
+        decompressed: PooledBuf,
     },
 }
 
@@ -1061,9 +1197,12 @@ enum SubmittedEntry {
 }
 
 enum FrontAction {
-    Item(QueueItem),
-    CustomDone(QueuedRequest, i32, Vec<u8>),
+    RequestBatch(Vec<QueuedRequest>),
+    BarrierItem(QueueItem),
+    CustomDone(QueuedRequest, i32, PooledBuf),
 }
+
+const PARALLEL_REQ_BATCH: usize = 16;
 
 enum FirstFailureDetail {
     Request {
@@ -1095,6 +1234,8 @@ struct QueueInner {
     submitted: VecDeque<SubmittedEntry>,
     in_flight: usize,
     closed: bool,
+    worker_started: bool,
+    custom_ready_gen: u64,
     failure_count: u32,
     first_failure: Option<FirstFailureRecord>,
     batch_first_error: Option<i32>,
@@ -1109,12 +1250,19 @@ struct QueueState {
     device: usize,
     error_event: Arc<Event>,
     inner: Mutex<QueueInner>,
-    exec_lock: Mutex<()>,
+    wake: Condvar,
+    worker: Mutex<Option<JoinHandle<()>>>,
     uploader: Mutex<Option<CopyUploader>>,
 }
 
 struct QueueObj {
     state: Arc<QueueState>,
+}
+
+impl Drop for QueueObj {
+    fn drop(&mut self) {
+        self.state.shutdown();
+    }
 }
 
 impl QueueState {
@@ -1130,6 +1278,10 @@ impl QueueState {
                 .map_or(std::ptr::null(), |b| b.as_ptr()),
             device: self.device,
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.inner.lock().unwrap().closed
     }
 
     fn record_error(&self, hresult: i32, command_type: i32, detail: FirstFailureDetail) {
@@ -1159,6 +1311,14 @@ impl QueueState {
         let mut up_guard = self.uploader.lock().unwrap();
         if let Some(ref mut uploader) = *up_guard {
             uploader.flush()?;
+        }
+        Ok(())
+    }
+
+    fn submit_gpu_uploads_async(&self) -> Result<(), i32> {
+        let mut up_guard = self.uploader.lock().unwrap();
+        if let Some(ref mut uploader) = *up_guard {
+            uploader.submit_current_async()?;
         }
         Ok(())
     }
@@ -1291,33 +1451,16 @@ impl QueueState {
         }
     }
 
-    fn execute_non_custom_request(&self, req: &QueuedRequest) -> Result<(), i32> {
-        // 1. Read source bytes
-        let raw_bytes = req.read_source_bytes()?;
-
-        // 2. Decompress payload (never silently memcpy on decompression failure!)
-        let payload: Vec<u8> = match req.compression_format {
-            DSTORAGE_COMPRESSION_FORMAT_NONE => raw_bytes,
-            DSTORAGE_COMPRESSION_FORMAT_GDEFLATE => {
-                let decompressed = decompress_gdeflate_to_vec(&raw_bytes)?;
-                if req.uncompressed_size > 0
-                    && decompressed.len() != req.uncompressed_size as usize
-                {
-                    return Err(E_DSTORAGE_DECOMPRESSION_ERROR);
-                }
-                decompressed
-            }
-            _ => return Err(E_INVALIDARG),
-        };
-
-        // 3. Deliver payload to destination
-        self.deliver_payload(req, &payload)
-    }
-
-    fn execute_item(&self, item: QueueItem) {
-        match &item {
-            QueueItem::Request(req) => {
-                if let Err(hr) = self.execute_non_custom_request(req) {
+    fn execute_request_batch(&self, reqs: Vec<QueuedRequest>) {
+        let count = reqs.len();
+        if count == 0 {
+            return;
+        }
+        if count == 1 {
+            let req = &reqs[0];
+            match req.prepare_non_custom().and_then(|payload| self.deliver_payload(req, &payload)) {
+                Ok(()) => {}
+                Err(hr) => {
                     self.record_error(
                         hr,
                         DSTORAGE_COMMAND_TYPE_REQUEST,
@@ -1329,6 +1472,47 @@ impl QueueState {
                     );
                 }
             }
+            let mut st = self.inner.lock().unwrap();
+            st.in_flight = st.in_flight.saturating_sub(1);
+            return;
+        }
+
+        // Parallel I/O + GDeflate decompression across the shared worker pool,
+        // followed by strict FIFO destination delivery and error recording.
+        let results: Vec<Mutex<Option<Result<PooledBuf, i32>>>> =
+            (0..count).map(|_| Mutex::new(None)).collect();
+        let reqs_ref = &reqs;
+        let results_ref = &results;
+        dstorage_pool().run_scoped(count, &move |i| {
+            let res = reqs_ref[i].prepare_non_custom();
+            *results_ref[i].lock().unwrap() = Some(res);
+        });
+
+        for (i, req) in reqs.iter().enumerate() {
+            if self.is_closed() {
+                return;
+            }
+            let prep = results[i].lock().unwrap().take().unwrap();
+            let outcome = prep.and_then(|payload| self.deliver_payload(req, &payload));
+            if let Err(hr) = outcome {
+                self.record_error(
+                    hr,
+                    DSTORAGE_COMMAND_TYPE_REQUEST,
+                    FirstFailureDetail::Request {
+                        filename: req.filename.clone(),
+                        request_name: req.request_name.clone(),
+                        raw_request: req.raw_request,
+                    },
+                );
+            }
+        }
+
+        let mut st = self.inner.lock().unwrap();
+        st.in_flight = st.in_flight.saturating_sub(count);
+    }
+
+    fn execute_barrier_item(&self, item: QueueItem) {
+        match &item {
             QueueItem::Status {
                 array_ptr,
                 array,
@@ -1339,11 +1523,6 @@ impl QueueState {
                 let index = *index;
                 let valid_slot = *valid_slot;
                 let flush_err = self.flush_gpu_uploads().err();
-                let batch_hr = {
-                    let mut st = self.inner.lock().unwrap();
-                    let prev = st.batch_first_error.take();
-                    prev.or(flush_err).unwrap_or(S_OK)
-                };
                 if let Some(err_hr) = flush_err {
                     self.record_error(
                         err_hr,
@@ -1354,6 +1533,12 @@ impl QueueState {
                         },
                     );
                 }
+                let batch_hr = {
+                    let mut st = self.inner.lock().unwrap();
+                    st.in_flight = st.in_flight.saturating_sub(1);
+                    let prev = st.batch_first_error.take();
+                    prev.or(flush_err).unwrap_or(S_OK)
+                };
                 if valid_slot {
                     if let Some(sa) = array {
                         if !sa.complete(index, batch_hr) {
@@ -1381,26 +1566,65 @@ impl QueueState {
             QueueItem::Signal { fence, value } => {
                 let fence_ptr = fence.ptr;
                 let value = *value;
-                if let Err(hr) = self.flush_gpu_uploads() {
-                    self.record_error(
-                        hr,
-                        DSTORAGE_COMMAND_TYPE_SIGNAL,
-                        FirstFailureDetail::Signal {
-                            fence: fence_ptr,
-                            value,
-                        },
-                    );
+                // Prefer GPU-side Metal copy-queue fence signaling when GPU uploads are
+                // open or in flight: preserves strict post-copy ordering with zero CPU wait.
+                let native_fence = if fence_ptr != 0 {
+                    unsafe { crate::d3d12::fence::from_ptr(fence_ptr as *mut c_void) }
+                } else {
+                    None
+                };
+                let mut signaled_gpu = false;
+                if let Some(nf) = native_fence {
+                    let mut up_guard = self.uploader.lock().unwrap();
+                    if let Some(ref mut up) = *up_guard {
+                        if up.has_unwaited_gpu_work() {
+                            if let Err(hr) = up.submit_current_async() {
+                                drop(up_guard);
+                                self.record_error(
+                                    hr,
+                                    DSTORAGE_COMMAND_TYPE_SIGNAL,
+                                    FirstFailureDetail::Signal {
+                                        fence: fence_ptr,
+                                        value,
+                                    },
+                                );
+                            } else {
+                                {
+                                    let mut st = self.inner.lock().unwrap();
+                                    st.in_flight = st.in_flight.saturating_sub(1);
+                                }
+                                up.queue.signal(&nf.f, value);
+                                signaled_gpu = true;
+                            }
+                        }
+                    }
                 }
-                let sig_hr = unsafe { signal_d3d12_fence(fence_ptr, value) };
-                if sig_hr != S_OK {
-                    self.record_error(
-                        sig_hr,
-                        DSTORAGE_COMMAND_TYPE_SIGNAL,
-                        FirstFailureDetail::Signal {
-                            fence: fence_ptr,
-                            value,
-                        },
-                    );
+                if !signaled_gpu {
+                    if let Err(hr) = self.flush_gpu_uploads() {
+                        self.record_error(
+                            hr,
+                            DSTORAGE_COMMAND_TYPE_SIGNAL,
+                            FirstFailureDetail::Signal {
+                                fence: fence_ptr,
+                                value,
+                            },
+                        );
+                    }
+                    {
+                        let mut st = self.inner.lock().unwrap();
+                        st.in_flight = st.in_flight.saturating_sub(1);
+                    }
+                    let sig_hr = unsafe { signal_d3d12_fence(fence_ptr, value) };
+                    if sig_hr != S_OK {
+                        self.record_error(
+                            sig_hr,
+                            DSTORAGE_COMMAND_TYPE_SIGNAL,
+                            FirstFailureDetail::Signal {
+                                fence: fence_ptr,
+                                value,
+                            },
+                        );
+                    }
                 }
             }
             QueueItem::Event { handle } => {
@@ -1411,6 +1635,10 @@ impl QueueState {
                         DSTORAGE_COMMAND_TYPE_EVENT,
                         FirstFailureDetail::Event { handle },
                     );
+                }
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    st.in_flight = st.in_flight.saturating_sub(1);
                 }
                 if handle == 0 {
                     self.record_error(
@@ -1429,92 +1657,160 @@ impl QueueState {
                     }
                 }
             }
+            QueueItem::Request(_) => unreachable!(),
         }
     }
 
-    fn drain_submitted(self: &Arc<Self>) {
-        let _exec = self.exec_lock.lock().unwrap();
+    fn has_ready_work(st: &QueueInner) -> bool {
+        if st.closed {
+            return true;
+        }
+        // Check if any leading contiguous custom request still needs dispatching.
+        for entry in &st.submitted {
+            match entry {
+                SubmittedEntry::InFlightCustom(_) => continue,
+                SubmittedEntry::Item(QueueItem::Request(req))
+                    if req.compression_format >= DSTORAGE_CUSTOM_COMPRESSION_0 =>
+                {
+                    return true;
+                }
+                _ => break,
+            }
+        }
+        // Check if the front entry itself is ready to execute.
+        match st.submitted.front() {
+            None => false,
+            Some(SubmittedEntry::Item(_)) => true,
+            Some(SubmittedEntry::InFlightCustom(pending)) => {
+                let guard = pending.completion.lock().unwrap();
+                !matches!(*guard, CustomDecompCompletion::Pending)
+            }
+            Some(SubmittedEntry::Dispatching) => false,
+        }
+    }
+
+    fn worker_loop(self: Arc<Self>) {
+        set_worker_qos();
+        loop {
+            {
+                let mut st = self.inner.lock().unwrap();
+                while !Self::has_ready_work(&st) {
+                    st = self.wake.wait(st).unwrap();
+                }
+                if st.closed {
+                    return;
+                }
+            }
+            self.drain_submitted_on_worker();
+        }
+    }
+
+    fn drain_submitted_on_worker(self: &Arc<Self>) {
         let mut did_work = false;
 
         loop {
-            // Phase 1: dispatch any contiguous leading custom-decompression requests
-            // so caller worker threads can pull an entire batch via GetRequests/GetRequests1.
-            loop {
-                let next_custom = {
-                    let mut st = self.inner.lock().unwrap();
-                    if st.closed {
-                        return;
-                    }
-                    let mut idx = 0usize;
-                    while idx < st.submitted.len() {
-                        match &st.submitted[idx] {
-                            SubmittedEntry::InFlightCustom(_) => idx += 1,
-                            SubmittedEntry::Item(QueueItem::Request(req))
-                                if req.compression_format >= DSTORAGE_CUSTOM_COMPRESSION_0 =>
-                            {
-                                break;
-                            }
-                            _ => {
-                                idx = usize::MAX;
-                                break;
-                            }
-                        }
-                    }
-                    if idx < st.submitted.len() {
-                        let slot = std::mem::replace(
-                            &mut st.submitted[idx],
-                            SubmittedEntry::Dispatching,
-                        );
-                        match slot {
-                            SubmittedEntry::Item(QueueItem::Request(req)) => Some((idx, req)),
-                            _ => unreachable!(),
-                        }
-                    } else {
-                        None
-                    }
-                };
-                let Some((idx, req)) = next_custom else {
-                    break;
-                };
-
-                let prep = req.read_source_bytes().and_then(|raw| {
-                    let dst_size = req.expected_uncompressed_size()?;
-                    Ok((raw, dst_size))
-                });
-
+            // Phase 1: collect and dispatch all contiguous leading custom-decompression
+            // requests in parallel so caller worker threads can pull an entire batch via
+            // GetRequests/GetRequests1.
+            let custom_batch: Vec<(usize, QueuedRequest)> = {
                 let mut st = self.inner.lock().unwrap();
                 if st.closed {
                     return;
                 }
-                match prep {
-                    Ok((raw_bytes, dst_size)) => {
-                        let completion = Arc::new(Mutex::new(CustomDecompCompletion::Pending));
-                        custom_decomp_state().enqueue(
-                            req.compression_format,
-                            raw_bytes,
-                            dst_size,
-                            Arc::clone(self),
-                            Arc::clone(&completion),
-                        );
-                        st.submitted[idx] = SubmittedEntry::InFlightCustom(PendingCustomRequest {
-                            req,
-                            completion,
-                        });
+                let mut batch = Vec::new();
+                let mut idx = 0usize;
+                while idx < st.submitted.len() {
+                    match &st.submitted[idx] {
+                        SubmittedEntry::InFlightCustom(_) => idx += 1,
+                        SubmittedEntry::Item(QueueItem::Request(req))
+                            if req.compression_format >= DSTORAGE_CUSTOM_COMPRESSION_0 =>
+                        {
+                            let slot = std::mem::replace(
+                                &mut st.submitted[idx],
+                                SubmittedEntry::Dispatching,
+                            );
+                            match slot {
+                                SubmittedEntry::Item(QueueItem::Request(req)) => {
+                                    batch.push((idx, req));
+                                }
+                                _ => unreachable!(),
+                            }
+                            idx += 1;
+                        }
+                        _ => break,
                     }
-                    Err(err_hr) => {
-                        let completion = Arc::new(Mutex::new(CustomDecompCompletion::Done {
-                            hresult: err_hr,
-                            decompressed: Vec::new(),
-                        }));
-                        st.submitted[idx] = SubmittedEntry::InFlightCustom(PendingCustomRequest {
-                            req,
-                            completion,
+                }
+                batch
+            };
+
+            if !custom_batch.is_empty() {
+                let n = custom_batch.len();
+                let preps: Vec<Mutex<Option<Result<(PooledBuf, usize), i32>>>> =
+                    (0..n).map(|_| Mutex::new(None)).collect();
+                if n == 1 {
+                    let prep = custom_batch[0].1.read_source_bytes_pooled().and_then(|raw| {
+                        let dst_size = custom_batch[0].1.expected_uncompressed_size()?;
+                        Ok((raw, dst_size))
+                    });
+                    *preps[0].lock().unwrap() = Some(prep);
+                } else {
+                    let cb_ref = &custom_batch;
+                    let preps_ref = &preps;
+                    dstorage_pool().run_scoped(n, &move |i| {
+                        let prep = cb_ref[i].1.read_source_bytes_pooled().and_then(|raw| {
+                            let dst_size = cb_ref[i].1.expected_uncompressed_size()?;
+                            Ok((raw, dst_size))
                         });
+                        *preps_ref[i].lock().unwrap() = Some(prep);
+                    });
+                }
+
+                let mut to_enqueue: Vec<(u8, PooledBuf, usize, Arc<Mutex<CustomDecompCompletion>>)> =
+                    Vec::new();
+                {
+                    let mut st = self.inner.lock().unwrap();
+                    if st.closed {
+                        return;
                     }
+                    for (i, (idx, req)) in custom_batch.into_iter().enumerate() {
+                        let prep = preps[i].lock().unwrap().take().unwrap();
+                        match prep {
+                            Ok((raw_bytes, dst_size)) => {
+                                let completion =
+                                    Arc::new(Mutex::new(CustomDecompCompletion::Pending));
+                                to_enqueue.push((
+                                    req.compression_format,
+                                    raw_bytes,
+                                    dst_size,
+                                    Arc::clone(&completion),
+                                ));
+                                st.submitted[idx] =
+                                    SubmittedEntry::InFlightCustom(PendingCustomRequest {
+                                        req,
+                                        completion,
+                                    });
+                            }
+                            Err(err_hr) => {
+                                let completion =
+                                    Arc::new(Mutex::new(CustomDecompCompletion::Done {
+                                        hresult: err_hr,
+                                        decompressed: PooledBuf::acquire(0),
+                                    }));
+                                st.submitted[idx] =
+                                    SubmittedEntry::InFlightCustom(PendingCustomRequest {
+                                        req,
+                                        completion,
+                                    });
+                            }
+                        }
+                    }
+                }
+                if !to_enqueue.is_empty() {
+                    custom_decomp_state().enqueue_batch(self, to_enqueue);
                 }
             }
 
-            // Phase 2: pop and execute the front entry if ready (FIFO order).
+            // Phase 2: pop and execute the next ready front action (FIFO order).
             let front_action = {
                 let mut st = self.inner.lock().unwrap();
                 if st.closed {
@@ -1541,11 +1837,41 @@ impl QueueState {
                             CustomDecompCompletion::Pending => unreachable!(),
                         }
                     }
+                    Some(SubmittedEntry::Item(QueueItem::Request(req)))
+                        if req.compression_format < DSTORAGE_CUSTOM_COMPRESSION_0 =>
+                    {
+                        let mut batch = Vec::with_capacity(PARALLEL_REQ_BATCH);
+                        let mut saw_mem_dest = false;
+                        while batch.len() < PARALLEL_REQ_BATCH {
+                            let can_take = match st.submitted.front() {
+                                Some(SubmittedEntry::Item(QueueItem::Request(r)))
+                                    if r.compression_format < DSTORAGE_CUSTOM_COMPRESSION_0 =>
+                                {
+                                    !(saw_mem_dest
+                                        && matches!(r.source, QueuedSource::Memory { .. }))
+                                }
+                                _ => false,
+                            };
+                            if !can_take {
+                                break;
+                            }
+                            let Some(SubmittedEntry::Item(QueueItem::Request(r))) =
+                                st.submitted.pop_front()
+                            else {
+                                unreachable!();
+                            };
+                            if matches!(r.dest, QueuedDest::Memory { .. }) {
+                                saw_mem_dest = true;
+                            }
+                            batch.push(r);
+                        }
+                        FrontAction::RequestBatch(batch)
+                    }
                     Some(SubmittedEntry::Item(_)) => {
                         let Some(SubmittedEntry::Item(item)) = st.submitted.pop_front() else {
                             unreachable!();
                         };
-                        FrontAction::Item(item)
+                        FrontAction::BarrierItem(item)
                     }
                     Some(SubmittedEntry::Dispatching) => unreachable!(),
                 }
@@ -1553,6 +1879,9 @@ impl QueueState {
 
             did_work = true;
             match front_action {
+                FrontAction::RequestBatch(reqs) => {
+                    self.execute_request_batch(reqs);
+                }
                 FrontAction::CustomDone(req, hr, decompressed) => {
                     if hr < 0 {
                         self.record_error(
@@ -1575,29 +1904,82 @@ impl QueueState {
                             },
                         );
                     }
+                    let mut st = self.inner.lock().unwrap();
+                    st.in_flight = st.in_flight.saturating_sub(1);
                 }
-                FrontAction::Item(item) => {
-                    self.execute_item(item);
+                FrontAction::BarrierItem(item) => {
+                    self.execute_barrier_item(item);
                 }
             }
-
-            let mut st = self.inner.lock().unwrap();
-            st.in_flight = st.in_flight.saturating_sub(1);
         }
 
-        // Ensure any trailing GPU uploads committed in this pass are landed before returning.
+        // Kick off any trailing GPU uploads asynchronously so the Metal copy queue starts
+        // immediately without blocking the worker thread.
         if did_work {
-            if let Err(hr) = self.flush_gpu_uploads() {
-                log::warn!(target: "dstorage", "DirectStorage trailing GPU copy flush failed: {hr:#010x}");
+            if let Err(hr) = self.submit_gpu_uploads_async() {
+                log::warn!(target: "dstorage", "DirectStorage trailing GPU copy submit failed: {hr:#010x}");
             }
         }
     }
 
+    fn ensure_worker_started(self: &Arc<Self>) {
+        let mut wguard = self.worker.lock().unwrap();
+        let mut st = self.inner.lock().unwrap();
+        if st.closed || st.worker_started {
+            return;
+        }
+        let q = Arc::clone(self);
+        match std::thread::Builder::new()
+            .name("dstorage-queue".into())
+            .spawn(move || q.worker_loop())
+        {
+            Ok(handle) => {
+                *wguard = Some(handle);
+                st.worker_started = true;
+            }
+            Err(e) => {
+                log::error!(target: "dstorage", "failed to spawn dstorage-queue worker: {e}");
+            }
+        }
+    }
+
+    fn notify_worker(&self) {
+        let mut st = self.inner.lock().unwrap();
+        if st.closed {
+            return;
+        }
+        st.custom_ready_gen = st.custom_ready_gen.wrapping_add(1);
+        self.wake.notify_one();
+    }
+
+    fn shutdown(self: &Arc<Self>) {
+        {
+            let mut st = self.inner.lock().unwrap();
+            st.closed = true;
+            st.pending.clear();
+            st.submitted.clear();
+            st.in_flight = 0;
+            self.wake.notify_all();
+        }
+        custom_decomp_state().cancel_pending_for_queue(self);
+        let handle = self.worker.lock().unwrap().take();
+        if let Some(h) = handle {
+            if h.thread().id() != std::thread::current().id() {
+                let _ = h.join();
+            }
+        }
+        // Re-cancel after joining the worker thread so any batch that was already
+        // past the `closed` check when `shutdown()` began cannot leave behind a
+        // stale entry in the process-wide custom decompression queue.
+        custom_decomp_state().cancel_pending_for_queue(self);
+        *self.uploader.lock().unwrap() = None;
+    }
+
     fn execute_submit(self: &Arc<Self>) {
-        let moved = {
+        let (moved, need_spawn) = {
             let mut st = self.inner.lock().unwrap();
             if st.closed || st.pending.is_empty() {
-                false
+                (false, false)
             } else {
                 let count = st.pending.len();
                 let drained: Vec<QueueItem> = st.pending.drain(..).collect();
@@ -1605,11 +1987,16 @@ impl QueueState {
                     st.submitted.push_back(SubmittedEntry::Item(item));
                 }
                 st.in_flight = st.in_flight.saturating_add(count);
-                true
+                let spawn = !st.worker_started;
+                if !spawn {
+                    self.wake.notify_one();
+                }
+                (true, spawn)
             }
         };
-        if moved {
-            self.drain_submitted();
+        if moved && need_spawn {
+            self.ensure_worker_started();
+            self.wake.notify_one();
         }
     }
 
@@ -1859,17 +2246,7 @@ unsafe extern "win64" fn ds_queue_close(this: *mut c_void) {
     let Some(obj) = com_from_iface::<QueueObj>(this, queue_vtable()) else {
         return;
     };
-    let q = &obj.inner.state;
-    {
-        let mut st = q.inner.lock().unwrap();
-        st.closed = true;
-        st.pending.clear();
-        st.submitted.clear();
-        st.in_flight = 0;
-    }
-    custom_decomp_state().cancel_pending_for_queue(q);
-    let _exec = q.exec_lock.lock().unwrap();
-    *q.uploader.lock().unwrap() = None;
+    obj.inner.state.shutdown();
 }
 
 unsafe extern "win64" fn ds_queue_get_error_event(this: *mut c_void) -> HANDLE {
@@ -2030,11 +2407,14 @@ pub(super) fn new_queue_obj(desc: DSTORAGE_QUEUE_DESC, name_buf: Option<Box<[u8]
             submitted: VecDeque::new(),
             in_flight: 0,
             closed: false,
+            worker_started: false,
+            custom_ready_gen: 0,
             failure_count: 0,
             first_failure: None,
             batch_first_error: None,
         }),
-        exec_lock: Mutex::new(()),
+        wake: Condvar::new(),
+        worker: Mutex::new(None),
         uploader: Mutex::new(None),
     });
     ComObj::new(queue_vtable(), QueueObj { state }) as usize
@@ -2048,29 +2428,34 @@ pub(super) fn new_queue_obj(desc: DSTORAGE_QUEUE_DESC, name_buf: Option<Box<[u8]
 //   6: GetRequests1 (IDStorageCustomDecompressionQueue1)
 // ============================================================================
 
-/// Owned heap byte buffer whose raw address remains valid across moves / HashMap
-/// rehashes (no `&mut` aliasing while caller worker threads write into `DstBuffer`).
+/// Owned heap byte buffer backed by [`PooledBuf`] whose raw address remains
+/// valid across moves / HashMap rehashes (no `&mut` aliasing while caller worker
+/// threads write into `DstBuffer`), and recycles back into the shared buffer pool
+/// on drop or conversion.
 struct RawHeapBuf {
     ptr: *mut u8,
     len: usize,
+    init_len: usize,
     cap: usize,
 }
 
 unsafe impl Send for RawHeapBuf {}
 
 impl RawHeapBuf {
-    fn from_vec(mut v: Vec<u8>) -> Self {
-        let ptr = v.as_mut_ptr();
-        let len = v.len();
-        let cap = v.capacity();
-        std::mem::forget(v);
-        Self { ptr, len, cap }
+    fn from_pooled(buf: PooledBuf) -> Self {
+        let (ptr, len, init_len, cap) = buf.into_raw_parts();
+        Self {
+            ptr,
+            len,
+            init_len,
+            cap,
+        }
     }
 
-    fn into_vec(self) -> Vec<u8> {
-        let v = unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) };
+    fn into_pooled(self) -> PooledBuf {
+        let p = unsafe { PooledBuf::from_raw_parts(self.ptr, self.len, self.init_len, self.cap) };
         std::mem::forget(self);
-        v
+        p
     }
 
     #[inline]
@@ -2100,7 +2485,12 @@ impl RawHeapBuf {
 impl Drop for RawHeapBuf {
     fn drop(&mut self) {
         unsafe {
-            drop(Vec::from_raw_parts(self.ptr, self.len, self.cap));
+            drop(PooledBuf::from_raw_parts(
+                self.ptr,
+                self.len,
+                self.init_len,
+                self.cap,
+            ));
         }
     }
 }
@@ -2137,26 +2527,26 @@ impl CustomDecompQueueState {
         }
     }
 
-    fn enqueue(
+    fn enqueue_batch(
         &self,
-        compression_format: u8,
-        src_bytes: Vec<u8>,
-        dst_size: usize,
-        queue: Arc<QueueState>,
-        completion: Arc<Mutex<CustomDecompCompletion>>,
+        queue: &Arc<QueueState>,
+        items: Vec<(u8, PooledBuf, usize, Arc<Mutex<CustomDecompCompletion>>)>,
     ) {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let job = CustomDecompJob {
-            id,
-            compression_format,
-            src_buf: RawHeapBuf::from_vec(src_bytes),
-            dst_buf: RawHeapBuf::from_vec(vec![0u8; dst_size]),
-            queue,
-            completion,
-        };
         let mut st = self.inner.lock().unwrap();
-        st.pending.push_back(job);
-        self.event.set();
+        for (compression_format, src_bytes, dst_size, completion) in items {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            st.pending.push_back(CustomDecompJob {
+                id,
+                compression_format,
+                src_buf: RawHeapBuf::from_pooled(src_bytes),
+                dst_buf: RawHeapBuf::from_pooled(PooledBuf::acquire(dst_size)),
+                queue: Arc::clone(queue),
+                completion,
+            });
+        }
+        if !st.pending.is_empty() {
+            self.event.set();
+        }
     }
 
     fn cancel_pending_for_queue(&self, queue: &Arc<QueueState>) {
@@ -2247,9 +2637,9 @@ impl CustomDecompQueueState {
             for r in parsed {
                 let job = st.in_flight.remove(&r.id).unwrap();
                 let decompressed = if r.result >= 0 {
-                    job.dst_buf.into_vec()
+                    job.dst_buf.into_pooled()
                 } else {
-                    Vec::new()
+                    PooledBuf::acquire(0)
                 };
                 *job.completion.lock().unwrap() = CustomDecompCompletion::Done {
                     hresult: r.result,
@@ -2264,9 +2654,10 @@ impl CustomDecompQueueState {
             }
         }
 
-        // Resume each affected queue outside custom_queue's mutex to preserve lock order.
+        // Wake each affected queue's async worker outside custom_queue's mutex to preserve
+        // lock order and return immediately without blocking decompression worker threads.
         for q in affected_queues {
-            q.drain_submitted();
+            q.notify_worker();
         }
         S_OK
     }
