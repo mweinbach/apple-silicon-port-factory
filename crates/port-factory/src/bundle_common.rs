@@ -209,32 +209,40 @@ pub fn appledouble_sibling_name(file_name: &OsStr) -> Option<OsString> {
     }
 }
 
-/// Validate the header bytes (at least the first 128 bytes when present) and exact byte length of
-/// a macOS XNU AppleDouble v2 extended-attribute sidecar file (`._*`), matching Apple's
-/// `vfs_xattr.c` format (`ADH_MAGIC` + `ADH_VERSION` + `"Mac OS X        "` + 2 entries for
-/// `AD_FINDERINFO` (9) and `AD_RESOURCE` (2) + embedded `"ATTR"` xattr header + exact file size).
-pub fn is_valid_macos_appledouble_header(header: &[u8], file_size: u64) -> bool {
+/// Validate the header and embedded XNU extended-attribute table of a macOS AppleDouble v2
+/// sidecar file (`._*`), matching Apple's `bsd/vfs/vfs_xattr.c` format (`ADH_MAGIC` +
+/// `ADH_VERSION` + `"Mac OS X        "` + 2 non-overlapping entries for `AD_FINDERINFO` (9) and
+/// `AD_RESOURCE` (2) covering the exact file length + embedded `"ATTR"` header + every
+/// `attr_entry_t` record, UTF-8 NUL-terminated unique name, and non-overlapping data range).
+pub fn is_valid_macos_appledouble_header(bytes: &[u8], file_size: u64) -> bool {
     const ADH_HEADER_SIZE: u64 = 50; // 26-byte header + 2 * 12-byte entry descriptors
     const AD_FINDERINFO: u32 = 9;
     const AD_RESOURCE: u32 = 2;
     const ATTR_HDR_SIZE: u64 = 36;
+    const ATTR_ENTRY_HDR_SIZE: u64 = 11; // offset(4) + length(4) + flags(2) + namelen(1)
+    const ATTR_MAX_HDR_SIZE: u64 = 65_536; // XNU `ATTR_MAX_HDR_SIZE`
+    const XATTR_MAX_NAME_WITH_NUL: usize = 128; // XNU `XATTR_MAXNAMELEN` (127) + NUL
 
-    if header.len() < ADH_HEADER_SIZE as usize || file_size < ADH_HEADER_SIZE {
+    if bytes.len() < ADH_HEADER_SIZE as usize || file_size < ADH_HEADER_SIZE {
         return false;
     }
-    if &header[0..4] != &[0x00, 0x05, 0x16, 0x07]
-        || &header[4..8] != &[0x00, 0x02, 0x00, 0x00]
-        || &header[8..24] != b"Mac OS X        "
+    if &bytes[0..4] != &[0x00, 0x05, 0x16, 0x07]
+        || &bytes[4..8] != &[0x00, 0x02, 0x00, 0x00]
+        || &bytes[8..24] != b"Mac OS X        "
     {
         return false;
     }
-    let num_entries = u16::from_be_bytes([header[24], header[25]]);
+    let num_entries = u16::from_be_bytes([bytes[24], bytes[25]]);
     if num_entries != 2 {
         return false;
     }
 
+    let read_be_u16 = |off: usize| -> Option<u16> {
+        let slice: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(u16::from_be_bytes(slice))
+    };
     let read_be_u32 = |off: usize| -> Option<u32> {
-        let slice: [u8; 4] = header.get(off..off + 4)?.try_into().ok()?;
+        let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
         Some(u32::from_be_bytes(slice))
     };
 
@@ -283,66 +291,167 @@ pub fn is_valid_macos_appledouble_header(header: &[u8], file_size: u64) -> bool 
     }
 
     // XNU places `attr_header_t` (36 bytes, magic `"ATTR"`) at 4-byte-aligned `finder_off + 32`.
-    let Some(attr_off) = finder_off
-        .checked_add(35)
-        .map(|v| v & !3)
-    else {
+    let Some(attr_off) = finder_off.checked_add(35).map(|v| v & !3) else {
         return false;
     };
     let Some(attr_hdr_end) = attr_off.checked_add(ATTR_HDR_SIZE) else {
         return false;
     };
-    if attr_hdr_end > finder_end || attr_hdr_end > header.len() as u64 {
+    if attr_hdr_end > finder_end || attr_hdr_end > bytes.len() as u64 {
         return false;
     }
     let ao = attr_off as usize;
-    if header.get(ao..ao + 4) != Some(b"ATTR".as_slice()) {
+    if bytes.get(ao..ao + 4) != Some(b"ATTR".as_slice()) {
         return false;
     }
-    let (Some(attr_total_size), Some(attr_data_start), Some(attr_data_len)) = (
+    let (Some(attr_total_size), Some(attr_data_start), Some(attr_data_len), Some(num_attrs)) = (
         read_be_u32(ao + 8),
         read_be_u32(ao + 12),
         read_be_u32(ao + 16),
+        read_be_u16(ao + 34),
     ) else {
         return false;
     };
     let attr_total_size = attr_total_size as u64;
     let attr_data_start = attr_data_start as u64;
     let attr_data_len = attr_data_len as u64;
-    if attr_total_size < attr_hdr_end || attr_total_size > finder_end {
+    if attr_total_size < attr_hdr_end
+        || attr_total_size > finder_end
+        || attr_total_size > ATTR_MAX_HDR_SIZE
+    {
         return false;
     }
-    if attr_data_start < attr_hdr_end {
+    if attr_data_start < attr_hdr_end
+        || attr_data_start > attr_total_size
+        || attr_data_start > bytes.len() as u64
+    {
         return false;
     }
     let Some(attr_data_end) = attr_data_start.checked_add(attr_data_len) else {
         return false;
     };
-    attr_data_end <= attr_total_size
+    if attr_data_end > attr_total_size {
+        return false;
+    }
+    if num_attrs == 0 {
+        return attr_data_len == 0;
+    }
+
+    // Validate every `attr_entry_t` in `attr_hdr_end..attr_data_start` per XNU `vfs_xattr.c`.
+    let mut pos = attr_hdr_end;
+    let mut seen_names: HashSet<&[u8]> = HashSet::with_capacity(num_attrs as usize);
+    let mut data_ranges: Vec<(u64, u64)> = Vec::with_capacity(num_attrs as usize);
+
+    for _ in 0..num_attrs {
+        let Some(min_end) = pos.checked_add(ATTR_ENTRY_HDR_SIZE) else {
+            return false;
+        };
+        if min_end > attr_data_start {
+            return false;
+        }
+        let p = pos as usize;
+        let (Some(a_off), Some(a_len), Some(&namelen_byte)) =
+            (read_be_u32(p), read_be_u32(p + 4), bytes.get(p + 10))
+        else {
+            return false;
+        };
+        let namelen = namelen_byte as usize;
+        // XNU requires a non-empty, NUL-terminated UTF-8 name up to `XATTR_MAXNAMELEN` (127) + NUL.
+        if !(2..=XATTR_MAX_NAME_WITH_NUL).contains(&namelen) {
+            return false;
+        }
+        let name_start = p + ATTR_ENTRY_HDR_SIZE as usize;
+        let name_end = name_start + namelen;
+        if (name_end as u64) > attr_data_start {
+            return false;
+        }
+        let Some(name_slice) = bytes.get(name_start..name_end) else {
+            return false;
+        };
+        if name_slice[namelen - 1] != 0 {
+            return false;
+        }
+        let name_body = &name_slice[..namelen - 1];
+        if name_body.contains(&0) || std::str::from_utf8(name_body).is_err() {
+            return false;
+        }
+        if !seen_names.insert(name_body) {
+            return false;
+        }
+
+        let a_off = a_off as u64;
+        let a_len = a_len as u64;
+        let Some(a_end) = a_off.checked_add(a_len) else {
+            return false;
+        };
+        if a_off < attr_data_start || a_end > attr_data_end {
+            return false;
+        }
+        if a_len > 0 {
+            data_ranges.push((a_off, a_end));
+        }
+
+        // XNU `ATTR_NEXT`: advance past the 4-byte-aligned entry record.
+        let aligned_entry_len = ((ATTR_ENTRY_HDR_SIZE + namelen as u64) + 3) & !3;
+        let Some(next_pos) = pos.checked_add(aligned_entry_len) else {
+            return false;
+        };
+        if next_pos > attr_data_start {
+            return false;
+        }
+        pos = next_pos;
+    }
+
+    // Non-empty attribute payloads must not overlap.
+    data_ranges.sort_unstable_by_key(|&(start, _)| start);
+    for pair in data_ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return false;
+        }
+    }
+
+    true
 }
 
 /// Returns `true` when `path` is a regular file (never a symlink or directory) whose contents
 /// parse as a genuine macOS XNU AppleDouble v2 extended-attribute sidecar.
 pub fn is_valid_macos_appledouble_file(path: &Path) -> bool {
+    const ATTR_MAX_HDR_SIZE: usize = 65_536;
+
     let Ok(meta) = fs::symlink_metadata(path) else {
         return false;
     };
     if !meta.file_type().is_file() {
         return false;
     }
+    let file_size = meta.len();
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    let mut buf = [0u8; 128];
-    let mut read_len = 0usize;
-    while read_len < buf.len() {
-        match file.read(&mut buf[read_len..]) {
-            Ok(0) => break,
-            Ok(n) => read_len += n,
-            Err(_) => return false,
+    let read_target = (file_size as usize).min(ATTR_MAX_HDR_SIZE);
+    if read_target <= 4096 {
+        let mut stack_buf = [0u8; 4096];
+        let mut read_len = 0usize;
+        while read_len < read_target {
+            match file.read(&mut stack_buf[read_len..read_target]) {
+                Ok(0) => break,
+                Ok(n) => read_len += n,
+                Err(_) => return false,
+            }
         }
+        is_valid_macos_appledouble_header(&stack_buf[..read_len], file_size)
+    } else {
+        let mut heap_buf = vec![0u8; read_target];
+        let mut read_len = 0usize;
+        while read_len < read_target {
+            match file.read(&mut heap_buf[read_len..read_target]) {
+                Ok(0) => break,
+                Ok(n) => read_len += n,
+                Err(_) => return false,
+            }
+        }
+        is_valid_macos_appledouble_header(&heap_buf[..read_len], file_size)
     }
-    is_valid_macos_appledouble_header(&buf[..read_len], meta.len())
 }
 
 /// Returns `true` when `path` is a genuine macOS AppleDouble (`._<sibling>`) sidecar file on a
@@ -1512,12 +1621,20 @@ pub(crate) mod tests {
         buf[38..42].copy_from_slice(&2u32.to_be_bytes());
         buf[42..46].copy_from_slice(&3810u32.to_be_bytes());
         buf[46..50].copy_from_slice(&286u32.to_be_bytes());
-        // XNU attr_header_t @ offset 84
+        // XNU attr_header_t @ offset 84 (36 bytes -> ends at 120)
         buf[84..88].copy_from_slice(b"ATTR");
         buf[92..96].copy_from_slice(&3810u32.to_be_bytes()); // total_size
         buf[96..100].copy_from_slice(&152u32.to_be_bytes()); // data_start
         buf[100..104].copy_from_slice(&11u32.to_be_bytes()); // data_length
         buf[118..120].copy_from_slice(&1u16.to_be_bytes()); // num_attrs
+        // Entry 0 (`attr_entry_t` @ offset 120): com.apple.provenance (11 bytes @ 152)
+        let name = b"com.apple.provenance\0";
+        buf[120..124].copy_from_slice(&152u32.to_be_bytes()); // offset
+        buf[124..128].copy_from_slice(&11u32.to_be_bytes()); // length
+        buf[128..130].copy_from_slice(&0u16.to_be_bytes()); // flags
+        buf[130] = name.len() as u8; // namelen = 21
+        buf[131..131 + name.len()].copy_from_slice(name);
+        buf[152..163].copy_from_slice(&[0x01, 0x02, 0x00, 0x8d, 0xb8, 0x5b, 0x7b, 0xf7, 0xfd, 0x98, 0xa0]);
         buf
     }
 
@@ -1541,6 +1658,82 @@ pub(crate) mod tests {
         let mut one_entry = valid.clone();
         one_entry[24..26].copy_from_slice(&1u16.to_be_bytes());
         assert!(!is_valid_macos_appledouble_header(&one_entry, one_entry.len() as u64));
+
+        // Reject invalid embedded xattr table entries (Codex P2 regression checks).
+        let mut bogus_count = valid.clone();
+        bogus_count[118..120].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert!(!is_valid_macos_appledouble_header(&bogus_count, bogus_count.len() as u64));
+
+        let mut bogus_off_len = valid.clone();
+        bogus_off_len[120..124].copy_from_slice(&u32::MAX.to_be_bytes());
+        bogus_off_len[124..128].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(!is_valid_macos_appledouble_header(&bogus_off_len, bogus_off_len.len() as u64));
+
+        let mut missing_nul = valid.clone();
+        missing_nul[151] = b'x'; // overwrite trailing NUL of com.apple.provenance
+        assert!(!is_valid_macos_appledouble_header(&missing_nul, missing_nul.len() as u64));
+
+        let mut embedded_nul = valid.clone();
+        embedded_nul[135] = 0; // embedded NUL inside name
+        assert!(!is_valid_macos_appledouble_header(&embedded_nul, embedded_nul.len() as u64));
+
+        let mut invalid_utf8 = valid.clone();
+        invalid_utf8[131] = 0xFF;
+        assert!(!is_valid_macos_appledouble_header(&invalid_utf8, invalid_utf8.len() as u64));
+
+        let mut empty_name = valid.clone();
+        empty_name[130] = 1; // namelen = 1 (just NUL)
+        empty_name[131] = 0;
+        assert!(!is_valid_macos_appledouble_header(&empty_name, empty_name.len() as u64));
+
+        let mut zero_attrs_nonzero_len = valid.clone();
+        zero_attrs_nonzero_len[118..120].copy_from_slice(&0u16.to_be_bytes());
+        assert!(!is_valid_macos_appledouble_header(
+            &zero_attrs_nonzero_len,
+            zero_attrs_nonzero_len.len() as u64
+        ));
+
+        let mut zero_attrs_clean = valid.clone();
+        zero_attrs_clean[96..100].copy_from_slice(&120u32.to_be_bytes()); // data_start = 120
+        zero_attrs_clean[100..104].copy_from_slice(&0u32.to_be_bytes()); // data_length = 0
+        zero_attrs_clean[118..120].copy_from_slice(&0u16.to_be_bytes()); // num_attrs = 0
+        assert!(is_valid_macos_appledouble_header(
+            &zero_attrs_clean,
+            zero_attrs_clean.len() as u64
+        ));
+
+        // Two valid non-overlapping xattr entries pass; overlapping or duplicate names fail.
+        let mut two_attrs = valid.clone();
+        let name2 = b"com.apple.test\0";
+        two_attrs[96..100].copy_from_slice(&180u32.to_be_bytes()); // data_start = 180
+        two_attrs[100..104].copy_from_slice(&15u32.to_be_bytes()); // data_length = 11 + 4
+        two_attrs[118..120].copy_from_slice(&2u16.to_be_bytes()); // num_attrs = 2
+        // Entry 0 @ 120..152 -> data @ 180..191
+        two_attrs[120..124].copy_from_slice(&180u32.to_be_bytes());
+        two_attrs[124..128].copy_from_slice(&11u32.to_be_bytes());
+        // Entry 1 @ 152..180 (11 + 15 = 26 -> aligned 28) -> data @ 191..195
+        two_attrs[152..156].copy_from_slice(&191u32.to_be_bytes());
+        two_attrs[156..160].copy_from_slice(&4u32.to_be_bytes());
+        two_attrs[160..162].copy_from_slice(&0u16.to_be_bytes());
+        two_attrs[162] = name2.len() as u8;
+        two_attrs[163..163 + name2.len()].copy_from_slice(name2);
+        assert!(is_valid_macos_appledouble_header(&two_attrs, two_attrs.len() as u64));
+
+        let mut overlapping_attrs = two_attrs.clone();
+        overlapping_attrs[152..156].copy_from_slice(&190u32.to_be_bytes()); // overlaps 180..191
+        assert!(!is_valid_macos_appledouble_header(
+            &overlapping_attrs,
+            overlapping_attrs.len() as u64
+        ));
+
+        let mut dup_name = two_attrs.clone();
+        let name1 = b"com.apple.provenance\0";
+        dup_name[96..100].copy_from_slice(&184u32.to_be_bytes()); // 152 + 32 = 184
+        dup_name[120..124].copy_from_slice(&184u32.to_be_bytes());
+        dup_name[152..156].copy_from_slice(&195u32.to_be_bytes());
+        dup_name[162] = name1.len() as u8;
+        dup_name[163..163 + name1.len()].copy_from_slice(name1);
+        assert!(!is_valid_macos_appledouble_header(&dup_name, dup_name.len() as u64));
 
         // Reject FinderInfo-only header lacking XNU ATTR section.
         let mut no_attr = vec![0u8; 82];
