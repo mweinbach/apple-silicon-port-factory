@@ -16,6 +16,7 @@
 //! # let _ = (layout, ps); Ok(()) }
 //! ```
 
+pub mod air_tbuf;
 pub mod bitcode;
 pub mod cache;
 pub mod compiler;
