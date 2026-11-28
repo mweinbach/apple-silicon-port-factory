@@ -1343,8 +1343,9 @@ fn configure_manifest_native_modules(
     let mut out = Vec::new();
     for (dll, spec) in &manifest.native_modules {
         let resolved = win32_rt::native_module::resolve_module_path(&spec.path, base_dir);
-        // Protect every declared path before guest execution even when skipped by routing.
-        win32_rt::path::protect_native_file(&resolved);
+        // Protect every declared path and its transitive Mach-O dependencies before guest
+        // execution even when skipped by routing.
+        win32_rt::native_module::protect_native_module_tree(&resolved);
         if !route_authorizes_native_module(routing, dll) {
             log::info!(
                 "port-runner: skipping native module {} (effective route {:?} does not authorize native builtin)",

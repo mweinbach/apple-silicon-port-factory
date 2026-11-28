@@ -359,6 +359,246 @@ fn precheck_macho_arch(path: &Path) -> Result<(), NativeModuleError> {
     Ok(())
 }
 
+const LC_LOAD_DYLIB: u32 = 0x0000_000C;
+const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018;
+const LC_RPATH: u32 = 0x8000_001C;
+const LC_REEXPORT_DYLIB: u32 = 0x8000_001F;
+const LC_LAZY_LOAD_DYLIB: u32 = 0x0000_0020;
+const LC_LOAD_UPWARD_DYLIB: u32 = 0x8000_0023;
+
+/// Extract `(deps, rpaths)` from the host-architecture 64-bit Mach-O slice of `path`.
+fn read_macho_deps_and_rpaths(path: &Path) -> Option<(Vec<String>, Vec<String>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let expected_cpu = expected_macho_cputype()?;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut hdr = [0u8; 4096];
+    let n = f.read(&mut hdr).ok()?;
+    if n < 32 {
+        return None;
+    }
+
+    let magic_le = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let magic_be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+
+    let slice_offset: u64 = if magic_le == MH_MAGIC_64 {
+        let cputype = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if cputype != expected_cpu {
+            return None;
+        }
+        0
+    } else if magic_be == FAT_MAGIC || magic_be == FAT_MAGIC_64 {
+        let is_64 = magic_be == FAT_MAGIC_64;
+        let entry_size = if is_64 { 32usize } else { 20usize };
+        let nfat = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        if nfat == 0 || nfat > 64 || 8 + nfat * entry_size > n {
+            return None;
+        }
+        let mut found_off = None;
+        for i in 0..nfat {
+            let off = 8 + i * entry_size;
+            let cputype = u32::from_be_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]]);
+            if cputype == expected_cpu {
+                found_off = Some(if is_64 {
+                    u64::from_be_bytes([
+                        hdr[off + 8],
+                        hdr[off + 9],
+                        hdr[off + 10],
+                        hdr[off + 11],
+                        hdr[off + 12],
+                        hdr[off + 13],
+                        hdr[off + 14],
+                        hdr[off + 15],
+                    ])
+                } else {
+                    u32::from_be_bytes([hdr[off + 8], hdr[off + 9], hdr[off + 10], hdr[off + 11]])
+                        as u64
+                });
+                break;
+            }
+        }
+        found_off?
+    } else {
+        return None;
+    };
+
+    f.seek(SeekFrom::Start(slice_offset)).ok()?;
+    let mut mh = [0u8; 32];
+    f.read_exact(&mut mh).ok()?;
+    if u32::from_le_bytes([mh[0], mh[1], mh[2], mh[3]]) != MH_MAGIC_64 {
+        return None;
+    }
+    let ncmds = u32::from_le_bytes([mh[16], mh[17], mh[18], mh[19]]) as usize;
+    let sizeofcmds = u32::from_le_bytes([mh[20], mh[21], mh[22], mh[23]]) as usize;
+    // Cap load-command buffer defensively at 4 MiB.
+    if sizeofcmds == 0 || sizeofcmds > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut cmds = vec![0u8; sizeofcmds];
+    f.read_exact(&mut cmds).ok()?;
+
+    let mut deps = Vec::new();
+    let mut rpaths = Vec::new();
+    let mut pos = 0usize;
+    for _ in 0..ncmds {
+        if pos + 8 > cmds.len() {
+            break;
+        }
+        let cmd = u32::from_le_bytes([cmds[pos], cmds[pos + 1], cmds[pos + 2], cmds[pos + 3]]);
+        let cmdsize =
+            u32::from_le_bytes([cmds[pos + 4], cmds[pos + 5], cmds[pos + 6], cmds[pos + 7]])
+                as usize;
+        if cmdsize < 8 || pos + cmdsize > cmds.len() {
+            break;
+        }
+        let is_dep = matches!(
+            cmd,
+            LC_LOAD_DYLIB
+                | LC_LOAD_WEAK_DYLIB
+                | LC_REEXPORT_DYLIB
+                | LC_LAZY_LOAD_DYLIB
+                | LC_LOAD_UPWARD_DYLIB
+        );
+        if (is_dep || cmd == LC_RPATH) && cmdsize >= 12 {
+            let str_off = u32::from_le_bytes([
+                cmds[pos + 8],
+                cmds[pos + 9],
+                cmds[pos + 10],
+                cmds[pos + 11],
+            ]) as usize;
+            if str_off >= 12 && str_off < cmdsize {
+                let slice = &cmds[pos + str_off..pos + cmdsize];
+                let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                if let Ok(s) = std::str::from_utf8(&slice[..end]) {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        if cmd == LC_RPATH {
+                            rpaths.push(s.to_string());
+                        } else {
+                            deps.push(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        pos += cmdsize;
+    }
+    Some((deps, rpaths))
+}
+
+fn expand_dyld_token(raw: &str, loader_dir: Option<&Path>, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(rest) = raw.strip_prefix("@loader_path") {
+        let base = loader_dir?;
+        let rel = rest.trim_start_matches('/');
+        return Some(if rel.is_empty() { base.to_path_buf() } else { base.join(rel) });
+    }
+    if let Some(rest) = raw.strip_prefix("@executable_path") {
+        let base = exe_dir?;
+        let rel = rest.trim_start_matches('/');
+        return Some(if rel.is_empty() { base.to_path_buf() } else { base.join(rel) });
+    }
+    Some(PathBuf::from(raw))
+}
+
+fn is_apple_system_dylib(dep: &str) -> bool {
+    dep.starts_with("/usr/lib/") || dep.starts_with("/System/Library/")
+}
+
+fn protect_macho_tree_inner(
+    path: &Path,
+    inherited_rpaths: &[PathBuf],
+    exe_dir: Option<&Path>,
+    visited: &mut std::collections::HashSet<PathBuf>,
+    depth: usize,
+) {
+    crate::path::protect_native_file(path);
+    if depth >= 16 {
+        return;
+    }
+    let visit_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !visited.insert(visit_key.clone()) {
+        return;
+    }
+    let Some((deps, raw_rpaths)) = read_macho_deps_and_rpaths(path) else {
+        return;
+    };
+    let loader_dir = visit_key.parent().or_else(|| path.parent());
+
+    let mut rpaths = Vec::with_capacity(raw_rpaths.len() + inherited_rpaths.len());
+    for rp in &raw_rpaths {
+        if let Some(expanded) = expand_dyld_token(rp, loader_dir, exe_dir) {
+            if !rpaths.contains(&expanded) {
+                rpaths.push(expanded);
+            }
+        }
+    }
+    for rp in inherited_rpaths {
+        if !rpaths.contains(rp) {
+            rpaths.push(rp.clone());
+        }
+    }
+
+    for dep in deps {
+        if is_apple_system_dylib(&dep) {
+            continue;
+        }
+        if let Some(rest) = dep.strip_prefix("@rpath/") {
+            // Protect every `@rpath` search candidate (including earlier non-existent slots so a
+            // guest cannot drop a shadowing dylib ahead of the real dependency), and recurse into
+            // every resolved candidate on disk.
+            let mut candidates: Vec<PathBuf> = rpaths.iter().map(|rp| rp.join(rest)).collect();
+            if let Some(ld) = loader_dir {
+                let fallback = ld.join(rest);
+                if !candidates.contains(&fallback) {
+                    candidates.push(fallback);
+                }
+            }
+            for cand in candidates {
+                crate::path::protect_native_file(&cand);
+                if cand.is_file() {
+                    protect_macho_tree_inner(&cand, &rpaths, exe_dir, visited, depth + 1);
+                }
+            }
+        } else if let Some(resolved) = expand_dyld_token(&dep, loader_dir, exe_dir) {
+            let full = if resolved.is_absolute() {
+                resolved
+            } else if let Some(ld) = loader_dir {
+                ld.join(resolved)
+            } else {
+                resolved
+            };
+            protect_macho_tree_inner(&full, &rpaths, exe_dir, visited, depth + 1);
+        }
+    }
+}
+
+/// Protect a configured native host `.dylib` AND all of its transitive non-system Mach-O
+/// dependencies (`LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`,
+/// `LC_LAZY_LOAD_DYLIB`, `LC_LOAD_UPWARD_DYLIB`, including `@loader_path`,
+/// `@executable_path`, and `@rpath` search candidates) against guest VFS mutation before
+/// `dlopen` and before guest code executes.
+pub fn protect_native_module_tree(root: &Path) {
+    let cur_exe = std::env::current_exe().ok();
+    let exe_dir = cur_exe
+        .as_deref()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let mut initial_rpaths = Vec::new();
+    if let Some(ref exe_path) = cur_exe {
+        if let Some((_deps, raw_rpaths)) = read_macho_deps_and_rpaths(exe_path) {
+            for rp in raw_rpaths {
+                if let Some(expanded) =
+                    expand_dyld_token(&rp, exe_dir.as_deref(), exe_dir.as_deref())
+                {
+                    if !initial_rpaths.contains(&expanded) {
+                        initial_rpaths.push(expanded);
+                    }
+                }
+            }
+        }
+    }
+    let mut visited = std::collections::HashSet::new();
+    protect_macho_tree_inner(root, &initial_rpaths, exe_dir.as_deref(), &mut visited, 0);
+}
+
 unsafe fn take_dlerror() -> String {
     let p = libc::dlerror();
     if p.is_null() {
@@ -926,10 +1166,10 @@ pub fn register_native_module(
     exports: &BTreeMap<String, port_manifest::NativeExportSpec>,
 ) -> Arc<NativeModuleBinding> {
     let norm_dll = crate::canonical_dll(guest_dll);
-    // Protect/pin the configured native-module path and inode against guest VFS mutation
-    // before `dlopen` and before guest code executes (even if placed inside a guest-writable
-    // directory or not yet present on disk).
-    crate::path::protect_native_file(&resolved_path);
+    // Protect/pin the configured native-module path, inode, and all transitive non-system
+    // Mach-O dependencies (`@loader_path`/`@executable_path`/`@rpath`) against guest VFS
+    // mutation before `dlopen` and before guest code executes.
+    protect_native_module_tree(&resolved_path);
     let open_res = NativeModule::open(&resolved_path).map(Arc::new);
 
     let mut statuses = Vec::with_capacity(exports.len());
@@ -1094,7 +1334,7 @@ pub fn disable_for_child_process(
     for (dll, spec) in &manifest.native_modules {
         let norm_dll = crate::canonical_dll(dll);
         let resolved = resolve_module_path(&spec.path, base_dir);
-        crate::path::protect_native_file(&resolved);
+        protect_native_module_tree(&resolved);
         crate::mark_native_authoritative_dll(&norm_dll, true);
         crate::clear_export_overrides_for_dll(&norm_dll);
         crate::replace_extra_builtin_dll(&norm_dll, None);
@@ -1835,5 +2075,102 @@ exports = ["EOS_Initialize -> fixture_add"]
 
         unregister_for_test("eossdk-win64-shipping.dll");
         assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_some());
+
+        // 3. Transitive non-system Mach-O dependencies (`@loader_path` and `@rpath`) in a
+        // guest-writable game tree are recursively protected before dlopen, while sibling
+        // guest data remains writable.
+        #[cfg(target_os = "macos")]
+        {
+            let rpath_dir = game_dir.join("deps_rpath");
+            std::fs::create_dir_all(&rpath_dir).expect("create deps_rpath");
+
+            let leaf_c = tmp.0.join("dep_leaf.c");
+            let leaf_dylib = rpath_dir.join("libdep_leaf.dylib");
+            std::fs::write(
+                &leaf_c,
+                "#include <stdint.h>\nint64_t dep_leaf_val(void) { return 7; }\n",
+            )
+            .unwrap();
+            let st_leaf = Command::new("cc")
+                .args([
+                    "-dynamiclib",
+                    "-O2",
+                    "-install_name",
+                    "@rpath/libdep_leaf.dylib",
+                ])
+                .arg(&leaf_c)
+                .arg("-o")
+                .arg(&leaf_dylib)
+                .status()
+                .unwrap();
+            assert!(st_leaf.success(), "cc failed building libdep_leaf.dylib");
+
+            let mid_c = tmp.0.join("dep_mid.c");
+            let mid_dylib = game_dir.join("libdep_mid.dylib");
+            std::fs::write(
+                &mid_c,
+                "#include <stdint.h>\nextern int64_t dep_leaf_val(void);\nint64_t dep_mid_val(void) { return dep_leaf_val() * 6; }\n",
+            )
+            .unwrap();
+            let st_mid = Command::new("cc")
+                .args([
+                    "-dynamiclib",
+                    "-O2",
+                    "-install_name",
+                    "@loader_path/libdep_mid.dylib",
+                    "-Wl,-rpath,@loader_path/deps_rpath",
+                ])
+                .arg(&mid_c)
+                .arg(&leaf_dylib)
+                .arg("-o")
+                .arg(&mid_dylib)
+                .status()
+                .unwrap();
+            assert!(st_mid.success(), "cc failed building libdep_mid.dylib");
+
+            let top_c = tmp.0.join("dep_top.c");
+            let top_dylib = game_dir.join("libdep_top.dylib");
+            std::fs::write(
+                &top_c,
+                "#include <stdint.h>\nextern int64_t dep_mid_val(void);\nint64_t dep_top_val(void) { return dep_mid_val(); }\n",
+            )
+            .unwrap();
+            let st_top = Command::new("cc")
+                .args(["-dynamiclib", "-O2"])
+                .arg(&top_c)
+                .arg(&mid_dylib)
+                .arg("-o")
+                .arg(&top_dylib)
+                .status()
+                .unwrap();
+            assert!(st_top.success(), "cc failed building libdep_top.dylib");
+
+            let mut top_exps = BTreeMap::new();
+            top_exps.insert(
+                "DepTopVal".to_string(),
+                port_manifest::NativeExportSpec::intptr8("dep_top_val"),
+            );
+            let b_top = register_native_module("test_dep_chain.dll", top_dylib.clone(), &top_exps);
+            assert!(b_top.loaded_module().is_some());
+            let top_ptr = crate::DllRegistry::lookup("test_dep_chain.dll", "DepTopVal")
+                .expect("DepTopVal resolved");
+            unsafe {
+                let f: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                    std::mem::transmute(top_ptr);
+                assert_eq!(f(0, 0, 0, 0, 0, 0, 0, 0), 42);
+            }
+
+            // Root, @loader_path direct dep, and @rpath transitive dep must all be protected.
+            assert!(crate::path::is_protected_host_write(&top_dylib));
+            assert!(crate::path::is_protected_host_write(&mid_dylib));
+            assert!(crate::path::is_protected_host_write(&leaf_dylib));
+            assert!(crate::path::is_protected_host_remove_or_rename(&mid_dylib));
+            assert!(crate::path::is_protected_host_remove_or_rename(&leaf_dylib));
+            // Unrelated sibling files remain writable.
+            assert!(!crate::path::is_protected_host_write(&game_dir.join("sibling_data.pak")));
+            assert!(!crate::path::is_protected_host_write(&rpath_dir.join("unrelated.dat")));
+
+            unregister_for_test("test_dep_chain.dll");
+        }
     }
 }
