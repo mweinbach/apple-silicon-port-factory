@@ -104,6 +104,81 @@ const IDX_MAGIC: [u8; 4] = *b"M4IX";
 const IDX_VERSION: u32 = 1;
 const KIND_COMPUTE: u8 = 1;
 const KIND_RENDER: u8 = 2;
+const PREWARMED_MANIFESTS_FILE: &str = "prewarmed_manifests.txt";
+
+std::thread_local! {
+    static ARCHIVE_ONLY_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Executes `f` in archive-only mode on the current thread: [`PipelineCache::compute_pipeline`]
+/// and [`PipelineCache::render_pipeline`] satisfy requests exclusively from in-memory dedup or
+/// loaded `MTL4Archive`s, returning an error on miss without ever invoking `MTL4Compiler`,
+/// incrementing failure counters, or marking the cache dirty.
+pub fn run_archive_only<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ARCHIVE_ONLY_MODE.with(|c| c.set(self.0));
+        }
+    }
+    let prev = ARCHIVE_ONLY_MODE.with(|c| c.replace(true));
+    let _g = Guard(prev);
+    f()
+}
+
+/// Returns `true` while executing inside [`run_archive_only`] on the current thread.
+pub fn is_archive_only_mode() -> bool {
+    ARCHIVE_ONLY_MODE.with(|c| c.get())
+}
+
+/// Offline inspection summary of a device's Tier-2 `MTL4Archive` directory (no `MTL4Compiler`
+/// created and no archives loaded into Metal).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeviceCacheSummary {
+    pub device_identity: String,
+    pub device_dir: PathBuf,
+    pub archive_files: usize,
+    pub index_files: usize,
+    pub indexed_keys: usize,
+    pub total_archive_bytes: u64,
+    pub prewarmed_manifest_digests: Vec<u128>,
+}
+
+fn read_prewarmed_manifests(device_dir: &Path) -> HashSet<u128> {
+    let mut out = HashSet::new();
+    let Ok(text) = std::fs::read_to_string(device_dir.join(PREWARMED_MANIFESTS_FILE)) else {
+        return out;
+    };
+    for line in text.lines() {
+        let Some(tok) = line.split_whitespace().next() else {
+            continue;
+        };
+        if let Ok(v) = u128::from_str_radix(tok.trim(), 16) {
+            if v != 0 {
+                out.insert(v);
+            }
+        }
+    }
+    out
+}
+
+fn write_prewarmed_manifests(device_dir: &Path, digests: &HashSet<u128>) -> Result<(), Error> {
+    let mut sorted: Vec<u128> = digests.iter().copied().filter(|&d| d != 0).collect();
+    sorted.sort_unstable();
+    let mut buf = String::with_capacity(sorted.len() * 33);
+    for d in sorted {
+        buf.push_str(&format!("{d:032x}\n"));
+    }
+    let dst = device_dir.join(PREWARMED_MANIFESTS_FILE);
+    let tmp = device_dir.join(format!("{TMP_PREFIX}{PREWARMED_MANIFESTS_FILE}.{}", std::process::id()));
+    std::fs::write(&tmp, buf.as_bytes())
+        .map_err(|e| Error::Io(format!("pso cache: write {}: {e}", tmp.display())))?;
+    if let Err(e) = std::fs::rename(&tmp, &dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io(format!("pso cache: rename {}: {e}", dst.display())));
+    }
+    Ok(())
+}
 
 /// Number of cold `MTL4Compiler` compiles between automatic mid-frame flush + compiler
 /// resets (`PORT_IOS_PSO_RESET_BATCH`, default `12` on iOS, `0` = disabled on macOS).
@@ -381,6 +456,8 @@ pub struct PipelineCache {
     unindexed_archives: Vec<usize>,
     /// Human-readable `MTLDevice.name | macOS build` identity string.
     device_id_str: String,
+    /// Set of portable `PsoManifest` content digests already prewarmed into this device's archives.
+    prewarmed_manifests: Mutex<HashSet<u128>>,
     flush_on_drop: bool,
     compute: RwLock<HashMap<u128, ComputePipeline>>,
     render: RwLock<HashMap<u128, RenderPipeline>>,
@@ -526,7 +603,7 @@ pub fn device_identity(device: &ProtocolObject<dyn MTLDevice>) -> String {
 }
 
 /// Directory name for [`device_identity`]: a readable GPU name plus a hash of the full identity.
-fn device_dir_name(device: &ProtocolObject<dyn MTLDevice>) -> String {
+pub fn device_dir_name(device: &ProtocolObject<dyn MTLDevice>) -> String {
     let id = device_identity(device);
     let name: String = device
         .name()
@@ -535,6 +612,53 @@ fn device_dir_name(device: &ProtocolObject<dyn MTLDevice>) -> String {
         .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
         .collect();
     format!("{}-{:016x}", name.trim_matches('-'), crate::hash::xxh64(id.as_bytes(), 0))
+}
+
+/// Inspects a device's Tier-2 `MTL4Archive` directory on disk without opening Metal archives or
+/// creating an `MTL4Compiler`.
+pub fn inspect_device_cache(
+    pso_root: &Path,
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> DeviceCacheSummary {
+    let dev_id = device_identity(device);
+    let dev_dir = pso_root.join(device_dir_name(device));
+    let mut summary = DeviceCacheSummary {
+        device_identity: dev_id,
+        device_dir: dev_dir.clone(),
+        ..Default::default()
+    };
+    if !dev_dir.is_dir() {
+        return summary;
+    }
+    let mut digests: Vec<u128> = read_prewarmed_manifests(&dev_dir).into_iter().collect();
+    digests.sort_unstable();
+    summary.prewarmed_manifest_digests = digests;
+    if let Ok(rd) = std::fs::read_dir(&dev_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(TMP_PREFIX) {
+                continue;
+            }
+            match p.extension().and_then(|e| e.to_str()) {
+                Some(ARCHIVE_EXT) => {
+                    summary.archive_files += 1;
+                    summary.total_archive_bytes += std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                    if let Some(entries) = read_archive_index(&p) {
+                        summary.indexed_keys += entries.len();
+                    }
+                }
+                Some(IDX_EXT) => {
+                    summary.index_files += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    summary
 }
 
 impl PipelineCache {
@@ -649,6 +773,11 @@ impl PipelineCache {
             bg_mu: Mutex::new(BgFlushState::default()),
             bg_cv: Condvar::new(),
         });
+        let prewarmed_manifests = flush_core
+            .device_dir
+            .as_deref()
+            .map(read_prewarmed_manifests)
+            .unwrap_or_default();
         Ok(Self {
             flush_core,
             bg_thread: Mutex::new(None),
@@ -658,6 +787,7 @@ impl PipelineCache {
             key_to_archive: RwLock::new(key_to_archive),
             unindexed_archives,
             device_id_str,
+            prewarmed_manifests: Mutex::new(prewarmed_manifests),
             flush_on_drop: config.flush_on_drop,
             compute: RwLock::new(HashMap::new()),
             render: RwLock::new(HashMap::new()),
@@ -700,6 +830,53 @@ impl PipelineCache {
     /// `MTL4Archive` binaries (i.e. first launch on a new Mac or after a macOS update).
     pub fn is_cold_device(&self) -> bool {
         self.flush_core.device_dir.is_some() && self.archives.is_empty()
+    }
+
+    /// Number of `MTL4Archive` files loaded for this device at open.
+    pub fn loaded_archive_count(&self) -> usize {
+        self.archives.len()
+    }
+
+    /// Number of `(kind, key)` entries indexed via verified `.idx` sidecars across loaded archives.
+    pub fn indexed_key_count(&self) -> usize {
+        self.key_to_archive.read().unwrap().len()
+    }
+
+    /// Number of loaded archives lacking a verified `.idx` sidecar.
+    pub fn unindexed_archive_count(&self) -> usize {
+        self.unindexed_archives.len()
+    }
+
+    /// True if `key` is indexed in a loaded compute archive.
+    pub fn has_indexed_compute_key(&self, key: u128) -> bool {
+        self.key_to_archive.read().unwrap().contains_key(&(KIND_COMPUTE, key))
+    }
+
+    /// True if `key` is indexed in a loaded render/mesh archive.
+    pub fn has_indexed_render_key(&self, key: u128) -> bool {
+        self.key_to_archive.read().unwrap().contains_key(&(KIND_RENDER, key))
+    }
+
+    /// True if a portable `PsoManifest` with `digest` has already been prewarmed into this
+    /// `(GPU, OS build)` archive directory.
+    pub fn is_manifest_prewarmed(&self, digest: u128) -> bool {
+        digest != 0 && self.prewarmed_manifests.lock().unwrap().contains(&digest)
+    }
+
+    /// Records `digest` as prewarmed for this `(GPU, OS build)` directory and persists the
+    /// ledger to `<device_dir>/prewarmed_manifests.txt`.
+    pub fn mark_manifest_prewarmed(&self, digest: u128) -> Result<(), Error> {
+        if digest == 0 {
+            return Ok(());
+        }
+        let mut set = self.prewarmed_manifests.lock().unwrap();
+        if !set.insert(digest) {
+            return Ok(());
+        }
+        if let Some(dir) = self.flush_core.device_dir.as_deref() {
+            write_prewarmed_manifests(dir, &set)?;
+        }
+        Ok(())
     }
 
     pub fn is_compacting(&self) -> bool {
@@ -789,9 +966,10 @@ impl PipelineCache {
             None
         };
 
+        let archive_only = is_archive_only_mode();
         let mut did_compile = false;
         let p = objc2::rc::autoreleasepool(|_| -> Result<P, Error> {
-            if !self.flush_core.compacting && !self.archives.is_empty() {
+            if (!self.flush_core.compacting || archive_only) && !self.archives.is_empty() {
                 let t = Instant::now();
                 let hit = if let Some(k) = key {
                     let indexed_slot = self.key_to_archive.read().unwrap().get(&(kind, k)).copied();
@@ -831,6 +1009,9 @@ impl PipelineCache {
                     self.flush_core.counters.archive_hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(p);
                 }
+            }
+            if archive_only {
+                return Err(Error::Metal(format!("{what}: archive-only cache miss")));
             }
             let _permit = self.compile_limiter.acquire();
             // Another worker may have finished compiling this exact key while we waited.
@@ -1620,6 +1801,69 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
         let _p2 = warm.compute_pipeline_from_function(Some(0xB2), &lib2, "k_bg2").expect("hit2");
         let st = warm.stats();
         assert_eq!((st.archive_hits, st.compiles), (2, 0), "{st:?}");
+        drop(warm);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_only_mode_and_prewarmed_manifest_ledger_work_across_reopen() {
+        let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        if !dev.supportsFamily(objc2_metal::MTLGPUFamily::Metal4) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("pso-cache-archonly-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 64,
+            flush_on_drop: false,
+        };
+        let digest = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210u128;
+        {
+            let cold = PipelineCache::open(&dev, &cfg).expect("open cold");
+            assert!(!cold.is_manifest_prewarmed(digest));
+            let lib = cold
+                .library_from_source("ao1", "kernel void k_ao1(device uint *o [[buffer(0)]]) { o[0] = 7; }")
+                .expect("msl");
+            let _ = cold
+                .compute_pipeline_from_function(Some(0xA01), &lib, "k_ao1")
+                .expect("compile");
+            let _ = cold.flush().expect("flush").expect("archive written");
+            cold.mark_manifest_prewarmed(digest).expect("mark ledger");
+            assert!(cold.is_manifest_prewarmed(digest));
+        }
+
+        let summary = inspect_device_cache(&dir, &dev);
+        assert_eq!(summary.archive_files, 1);
+        assert_eq!(summary.indexed_keys, 1);
+        assert_eq!(summary.prewarmed_manifest_digests, vec![digest]);
+
+        let warm = PipelineCache::open(&dev, &cfg).expect("reopen warm");
+        assert!(warm.is_manifest_prewarmed(digest));
+        assert_eq!(warm.loaded_archive_count(), 1);
+        assert_eq!(warm.indexed_key_count(), 1);
+        assert!(warm.has_indexed_compute_key(0xA01));
+
+        let lib_hit = warm
+            .library_from_source("ao1", "kernel void k_ao1(device uint *o [[buffer(0)]]) { o[0] = 7; }")
+            .expect("msl hit");
+        let lib_miss = warm
+            .library_from_source("ao2", "kernel void k_ao2(device uint *o [[buffer(0)]]) { o[0] = 8; }")
+            .expect("msl miss");
+
+        // Archive-only hit succeeds without compiling.
+        let hit = run_archive_only(|| warm.compute_pipeline_from_function(Some(0xA01), &lib_hit, "k_ao1"));
+        assert!(hit.is_ok(), "expected archive-only hit: {hit:?}");
+
+        // Archive-only miss errors cleanly without compiling, failing, or dirtying cache.
+        let miss = run_archive_only(|| warm.compute_pipeline_from_function(Some(0xA02), &lib_miss, "k_ao2"));
+        assert!(miss.is_err(), "expected archive-only miss");
+        let st = warm.stats();
+        assert_eq!((st.archive_hits, st.compiles, st.failures), (1, 0, 0), "{st:?}");
+        assert!(warm.flush().expect("flush clean").is_none(), "archive-only miss must not dirty cache");
+
         drop(warm);
         let _ = std::fs::remove_dir_all(&dir);
     }

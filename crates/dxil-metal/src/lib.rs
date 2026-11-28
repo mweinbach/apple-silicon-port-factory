@@ -29,6 +29,7 @@ pub mod manifest;
 pub mod pe;
 #[cfg(feature = "metal")]
 pub mod pso_cache;
+pub mod pso_manifest;
 pub mod reflection;
 pub mod rfx;
 pub mod root_signature;

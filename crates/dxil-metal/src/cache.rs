@@ -97,6 +97,30 @@ struct Counters {
 
 type Cell = Arc<OnceLock<Result<Arc<CompiledShader>, Error>>>;
 
+std::thread_local! {
+    static SHADER_CACHE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Executes `f` in strict cache-only mode on the current thread: Tier-1 shader lookups succeed
+/// only from memory, primary disk cache, or bundled fallback cache and return `Err(Error::Load)`
+/// on miss without invoking Metal Shader Converter / `dxil-metald` or poisoning negative caches.
+pub fn run_cache_only<R>(f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SHADER_CACHE_ONLY.with(|c| c.set(self.0));
+        }
+    }
+    let prev = SHADER_CACHE_ONLY.with(|c| c.replace(true));
+    let _g = Guard(prev);
+    f()
+}
+
+/// Returns `true` while executing inside [`run_cache_only`] on the current thread.
+pub fn is_cache_only_mode() -> bool {
+    SHADER_CACHE_ONLY.with(|c| c.get())
+}
+
 /// Memory + disk cache keyed by a 128-bit content key.
 pub struct ShaderCache {
     config: CacheConfig,
@@ -104,7 +128,10 @@ pub struct ShaderCache {
     namespace: String,
     /// Optional read-only fallback directory (e.g. bundled `Contents/Resources/ShaderCache/<ns>`).
     fallback_dir: Option<PathBuf>,
-    memory: Mutex<HashMap<u128, Arc<CompiledShader>>>,
+    /// Converter namespace of `fallback_dir` when present (may differ from `namespace` when a
+    /// bundled `irX.Y.Z-uuid-*` cache seeds a host `irX.Y.Z-<size>-<mtime>` cache or vice versa).
+    fallback_namespace: Option<String>,
+    memory: RwLock<HashMap<u128, Arc<CompiledShader>>>,
     memory_bytes: AtomicU64,
     inflight: Mutex<HashMap<u128, Cell>>,
     failed: Mutex<HashMap<u128, Error>>,
@@ -122,12 +149,15 @@ fn resolve_namespace_dir(root: &Path, namespace: &str) -> Option<PathBuf> {
     if let Some((prefix, _suffix)) = namespace.rsplit_once('-') {
         prefixes.push(format!("{prefix}-"));
     }
-    // `irX.Y.Z-uuid-<hex>` should also match legacy `irX.Y.Z-<size>-<mtime>` caches built by
-    // the same Metal Shader Converter version (e.g. pre-UUID prewarmed caches).
-    if let Some((ver_prefix, _rest)) = namespace.split_once("-uuid-") {
-        let ver_dash = format!("{ver_prefix}-");
-        if !prefixes.contains(&ver_dash) {
-            prefixes.push(ver_dash);
+    // Match any converter cache built by the same Metal Shader Converter version (`irX.Y.Z-*`)
+    // symmetrically across UUID-keyed (`ir4.0.1-uuid-<hex>`) and legacy mtime-keyed
+    // (`ir4.0.1-<size>-<mtime>`) directories.
+    if namespace.starts_with("ir") {
+        if let Some((ver_prefix, _rest)) = namespace.split_once('-') {
+            let ver_dash = format!("{ver_prefix}-");
+            if !prefixes.contains(&ver_dash) {
+                prefixes.push(ver_dash);
+            }
         }
     }
     for prefix_dash in prefixes {
@@ -249,11 +279,15 @@ impl ShaderCache {
             .and_then(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
             .unwrap_or(raw_ns);
         let fallback_dir = find_bundled_cache_dir(&resolved_ns, config.disk_dir.as_deref());
+        let fallback_namespace = fallback_dir
+            .as_ref()
+            .and_then(|d| d.file_name().and_then(|n| n.to_str()).map(String::from));
         Self {
             config,
             namespace: resolved_ns,
             fallback_dir,
-            memory: Mutex::default(),
+            fallback_namespace,
+            memory: RwLock::default(),
             memory_bytes: AtomicU64::new(0),
             inflight: Mutex::default(),
             failed: Mutex::default(),
@@ -277,6 +311,11 @@ impl ShaderCache {
         self.fallback_dir.as_deref()
     }
 
+    /// Converter namespace of [`Self::fallback_dir`], if present.
+    pub fn fallback_namespace(&self) -> Option<&str> {
+        self.fallback_namespace.as_deref()
+    }
+
     /// Path of the disk entry for `key` (if the disk cache is enabled).
     pub fn entry_path(&self, key: u128) -> Option<PathBuf> {
         let hex = format!("{key:032x}");
@@ -289,11 +328,47 @@ impl ShaderCache {
     }
 
     /// True if `key` is already cached in memory, in the primary disk cache, or in the
-    /// read-only fallback cache.
+    /// read-only fallback cache (under the same namespace key).
     pub fn has_cached_entry(&self, key: u128) -> bool {
-        self.memory.lock().unwrap().contains_key(&key)
+        self.memory.read().unwrap().contains_key(&key)
             || self.entry_path(key).is_some_and(|p| p.exists())
             || self.fallback_entry_path(key).is_some_and(|p| p.exists())
+    }
+
+    /// True if `fallback_key` exists on disk inside [`Self::fallback_dir`].
+    pub fn has_fallback_entry(&self, fallback_key: u128) -> bool {
+        self.fallback_entry_path(fallback_key).is_some_and(|p| p.exists())
+    }
+
+    /// Copies the cached `.aw2s` entry for `key` (from primary disk cache, memory, or fallback
+    /// cache) into `dst_cache_root/<namespace>/<xx>/<hex>.aw2s`. Returns `Ok(Some(bytes_written))`
+    /// if the entry was found and copied, or `Ok(None)` if not cached.
+    pub fn copy_entry_to(&self, key: u128, dst_cache_root: &Path) -> Result<Option<u64>, Error> {
+        let hex = format!("{key:032x}");
+        let dst = dst_cache_root
+            .join(&self.namespace)
+            .join(&hex[..2])
+            .join(format!("{hex}.aw2s"));
+        if dst.is_file() {
+            let len = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+            return Ok(Some(len));
+        }
+        if let Some(src) = self.entry_path(key).filter(|p| p.is_file()) {
+            let raw = std::fs::read(&src).map_err(|e| Error::Io(format!("{}: {e}", src.display())))?;
+            write_atomic(&dst, &raw).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+            return Ok(Some(raw.len() as u64));
+        }
+        if let Some(s) = self.memory.read().unwrap().get(&key).cloned() {
+            let raw = encode_entry(&s);
+            write_atomic(&dst, &raw).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+            return Ok(Some(raw.len() as u64));
+        }
+        if let Some(fb) = self.fallback_entry_path(key).filter(|p| p.is_file()) {
+            let raw = std::fs::read(&fb).map_err(|e| Error::Io(format!("{}: {e}", fb.display())))?;
+            write_atomic(&dst, &raw).map_err(|e| Error::Io(format!("{}: {e}", dst.display())))?;
+            return Ok(Some(raw.len() as u64));
+        }
+        Ok(None)
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -314,7 +389,7 @@ impl ShaderCache {
 
     /// Drops all in-memory entries and remembered failures (disk is untouched).
     pub fn clear_memory(&self) {
-        self.memory.lock().unwrap().clear();
+        self.memory.write().unwrap().clear();
         self.memory_bytes.store(0, Relaxed);
         self.failed.lock().unwrap().clear();
         self.transient.lock().unwrap().clear();
@@ -327,19 +402,34 @@ impl ShaderCache {
         key: u128,
         compile: impl FnOnce() -> Result<CompiledShader, Error>,
     ) -> Result<Arc<CompiledShader>, Error> {
-        if let Some(hit) = self.memory.lock().unwrap().get(&key) {
+        self.get_or_compile_with_fallback_key(key, None, compile)
+    }
+
+    /// Like [`Self::get_or_compile`], additionally probing [`Self::fallback_dir`] under
+    /// `fallback_key` when the bundled fallback cache uses a sibling converter namespace (e.g.
+    /// `ir4.0.1-uuid-*` seeding `ir4.0.1-<size>-<mtime>`).
+    pub fn get_or_compile_with_fallback_key(
+        &self,
+        key: u128,
+        fallback_key: Option<u128>,
+        compile: impl FnOnce() -> Result<CompiledShader, Error>,
+    ) -> Result<Arc<CompiledShader>, Error> {
+        let cache_only = is_cache_only_mode();
+        if let Some(hit) = self.memory.read().unwrap().get(&key) {
             self.counters.memory_hits.fetch_add(1, Relaxed);
             return Ok(hit.clone());
         }
-        if let Some(e) = self.failed.lock().unwrap().get(&key) {
-            self.counters.negative_hits.fetch_add(1, Relaxed);
-            return Err(e.clone());
+        if !cache_only {
+            if let Some(e) = self.failed.lock().unwrap().get(&key) {
+                self.counters.negative_hits.fetch_add(1, Relaxed);
+                return Err(e.clone());
+            }
         }
         let cell = {
             let mut inflight = self.inflight.lock().unwrap();
             // Re-check under the lock: a finishing thread inserts into memory before
             // removing its in-flight cell.
-            if let Some(hit) = self.memory.lock().unwrap().get(&key) {
+            if let Some(hit) = self.memory.read().unwrap().get(&key) {
                 self.counters.memory_hits.fetch_add(1, Relaxed);
                 return Ok(hit.clone());
             }
@@ -349,7 +439,7 @@ impl ShaderCache {
         let result = cell
             .get_or_init(|| {
                 ran = true;
-                self.load_or_compile(key, compile)
+                self.load_or_compile(key, fallback_key, cache_only, compile)
             })
             .clone();
         if ran {
@@ -359,9 +449,10 @@ impl ShaderCache {
                     let sz = s.metallib.len() as u64;
                     if self.memory_bytes.load(Relaxed) + sz <= self.config.memory_limit_bytes {
                         self.memory_bytes.fetch_add(sz, Relaxed);
-                        self.memory.lock().unwrap().insert(key, s.clone());
+                        self.memory.write().unwrap().insert(key, s.clone());
                     }
                 }
+                Err(_) if cache_only => {}
                 Err(e) if is_deterministic(e) => {
                     self.failed.lock().unwrap().insert(key, e.clone());
                 }
@@ -422,7 +513,13 @@ impl ShaderCache {
         }
     }
 
-    fn load_or_compile(&self, key: u128, compile: impl FnOnce() -> Result<CompiledShader, Error>) -> Result<Arc<CompiledShader>, Error> {
+    fn load_or_compile(
+        &self,
+        key: u128,
+        fallback_key: Option<u128>,
+        cache_only: bool,
+        compile: impl FnOnce() -> Result<CompiledShader, Error>,
+    ) -> Result<Arc<CompiledShader>, Error> {
         let path = self.entry_path(key);
         let failure_path = path.as_ref().map(|p| p.with_extension("aw2e"));
         if let Some(path) = &path {
@@ -431,23 +528,37 @@ impl ShaderCache {
                 return Ok(Arc::new(s));
             }
         }
-        if let Some(fb_path) = self.fallback_entry_path(key) {
-            if let Some(s) = self.read_disk(&fb_path, |b| decode_entry(b, key)) {
+        let fb_key = fallback_key.unwrap_or(key);
+        if let Some(fb_path) = self.fallback_entry_path(fb_key) {
+            if let Some(mut s) = self.read_disk(&fb_path, |b| decode_entry(b, fb_key)) {
                 self.counters.disk_hits.fetch_add(1, Relaxed);
+                if fb_key != key {
+                    s.key = key;
+                }
                 if let Some(primary) = &path {
                     if primary != &fb_path && !primary.exists() {
-                        if let Ok(raw) = std::fs::read(&fb_path) {
+                        if fb_key != key {
+                            let _ = write_atomic(primary, &encode_entry(&s));
+                        } else if let Ok(raw) = std::fs::read(&fb_path) {
                             let _ = write_atomic(primary, &raw);
                         }
                     }
                 }
                 return Ok(Arc::new(s));
             }
-            let fb_fail = fb_path.with_extension("aw2e");
-            if let Some(e) = self.read_disk(&fb_fail, |b| decode_failure(b, key)) {
-                self.counters.negative_hits.fetch_add(1, Relaxed);
-                return Err(e);
+            if !cache_only {
+                let fb_fail = fb_path.with_extension("aw2e");
+                if let Some(e) = self.read_disk(&fb_fail, |b| decode_failure(b, fb_key)) {
+                    self.counters.negative_hits.fetch_add(1, Relaxed);
+                    return Err(e);
+                }
             }
+        }
+        if cache_only {
+            return Err(Error::Load(format!(
+                "shader cache-only miss for key {key:032x} (namespace={})",
+                self.namespace
+            )));
         }
         if let Some(fp) = &failure_path {
             if let Some(e) = self.read_disk(fp, |b| decode_failure(b, key)) {
@@ -783,22 +894,39 @@ impl ShaderPipeline {
 
     /// Cached compile.
     pub fn compile(&self, req: &CompileRequest) -> Result<Arc<CompiledShader>, Error> {
-        if let Some(m) = self.manifest.read().unwrap().as_ref() {
-            if let Err(e) = m.record(req) {
-                log::warn!(target: "shaders", "shader manifest: {e}");
+        let dxil_hash = hash128(req.dxil);
+        let fp64_lower = crate::bitcode::needs_fp64_lowering_for_hash(dxil_hash, req.dxil);
+        if !is_cache_only_mode() {
+            if let Some(m) = self.manifest.read().unwrap().as_ref() {
+                if let Err(e) = m.record_with_dxil_hash(req, dxil_hash, fp64_lower) {
+                    log::warn!(target: "shaders", "shader manifest: {e}");
+                }
             }
         }
-        let mut key = req.cache_key(&self.fingerprint);
+        let mut key = req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, &self.fingerprint);
+        let fb_ns = self
+            .cache
+            .fallback_namespace()
+            .filter(|&ns| ns != self.fingerprint.as_str());
+        let mut fb_key = fb_ns.map(|ns| req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, ns));
         // Non-library shaders prewarmed via `rfx`/`pe` pass `Some(entry_point)`, whereas runtime
         // `compile_stage` passes `None`. Check the explicit entry-point key if `None` is not cached
         // (checking memory, primary disk cache, AND read-only bundled fallback cache).
-        if req.entry_point.is_none() && !self.cache.has_cached_entry(key) {
+        if req.entry_point.is_none()
+            && !self.cache.has_cached_entry(key)
+            && !fb_key.is_some_and(|fk| self.cache.has_fallback_entry(fk))
+        {
             if let Ok(c) = crate::dxbc::Container::parse(req.dxil) {
                 if c.program().is_none_or(|p| p.kind != crate::dxbc::ProgramKind::Library) {
                     let ep = c.entry_point().unwrap_or_else(|| "main".to_string());
-                    let alt = CompileRequest { entry_point: Some(&ep), ..*req }.cache_key(&self.fingerprint);
-                    if self.cache.has_cached_entry(alt) {
+                    let alt_req = CompileRequest { entry_point: Some(&ep), ..*req };
+                    let alt = alt_req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, &self.fingerprint);
+                    let alt_fb = fb_ns.map(|ns| alt_req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, ns));
+                    if self.cache.has_cached_entry(alt)
+                        || alt_fb.is_some_and(|fk| self.cache.has_fallback_entry(fk))
+                    {
                         key = alt;
+                        fb_key = alt_fb;
                     }
                 }
             }
@@ -807,7 +935,7 @@ impl ShaderPipeline {
         // without it and check afterwards, so cache hits are checked too and a mismatching
         // request can't poison the negative cache for correct ones.
         let inner = CompileRequest { expected_stage: None, ..*req };
-        let s = self.cache.get_or_compile(key, || match &self.backend {
+        let s = self.cache.get_or_compile_with_fallback_key(key, fb_key, || match &self.backend {
             Backend::InProcess => compile_uncached(&inner),
             Backend::Helper(c) => c.compile(&inner, key),
             Backend::CacheOnly => Err(Error::Load(format!(
@@ -914,5 +1042,63 @@ mod cache_only_tests {
         assert!(!fail_path.exists(), "cache-only miss must not poison disk failure cache");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cross_namespace_fallback_hits_and_rekeys_to_primary() {
+        let root = std::env::temp_dir().join(format!("dxil_cross_ns_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let primary_root = root.join("primary");
+        let fallback_root = root.join("fallback");
+        let primary_ns = "ir4.0.1-60039344-1791220727";
+        let fallback_ns = "ir4.0.1-uuid-deadbeef";
+        std::fs::create_dir_all(primary_root.join(primary_ns)).unwrap();
+        std::fs::create_dir_all(fallback_root.join(fallback_ns)).unwrap();
+
+        let opts = CompileOptions::default();
+        let fake_dxil = b"DXBC_CROSS_NS_SHADER";
+        let req = CompileRequest::new(fake_dxil, None, &opts).stage(ShaderStage::Fragment);
+        let fb_key = req.cache_key(fallback_ns);
+        let primary_key = req.cache_key(primary_ns);
+        assert_ne!(fb_key, primary_key);
+
+        let seeded = dummy_compiled(fb_key, ShaderStage::Fragment, b"MTLB_FROM_BUNDLE");
+        let fb_hex = format!("{fb_key:032x}");
+        let fb_file = fallback_root
+            .join(fallback_ns)
+            .join(&fb_hex[..2])
+            .join(format!("{fb_hex}.aw2s"));
+        write_atomic(&fb_file, &encode_entry(&seeded)).unwrap();
+
+        let prev_fb = std::env::var_os("PORT_SHADER_CACHE_FALLBACK");
+        std::env::set_var("PORT_SHADER_CACHE_FALLBACK", &fallback_root);
+        let cfg = CacheConfig { disk_dir: Some(primary_root.clone()), memory_limit_bytes: 16 << 20 };
+        let pipe = ShaderPipeline::with_backend(cfg, BackendKind::CacheOnly).expect("open pipeline");
+        if let Some(v) = prev_fb {
+            std::env::set_var("PORT_SHADER_CACHE_FALLBACK", v);
+        } else {
+            std::env::remove_var("PORT_SHADER_CACHE_FALLBACK");
+        }
+
+        assert_eq!(pipe.converter_fingerprint(), primary_ns);
+        assert_eq!(pipe.cache().fallback_namespace(), Some(fallback_ns));
+
+        // Cache-only lookup hits fallback under fallback_ns and re-keys into primary_ns.
+        let hit = run_cache_only(|| pipe.compile(&req)).expect("cross-ns fallback hit");
+        assert_eq!(hit.key, primary_key);
+        assert_eq!(hit.metallib, b"MTLB_FROM_BUNDLE");
+        assert_eq!(pipe.stats().disk_hits, 1);
+        assert!(
+            pipe.cache().entry_path(primary_key).unwrap().is_file(),
+            "re-keyed entry should be persisted to primary cache"
+        );
+
+        // Strict run_cache_only rejects misses cleanly without compiling or writing `.aw2e`.
+        let miss_req = CompileRequest::new(b"DXBC_UNCACHED", None, &opts).stage(ShaderStage::Vertex);
+        let err = run_cache_only(|| pipe.compile(&miss_req)).expect_err("cache-only miss");
+        assert!(matches!(err, Error::Load(_)));
+        assert_eq!(pipe.stats().compiles, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

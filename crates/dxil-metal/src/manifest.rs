@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use crate::compiler::{CompileOptions, CompileRequest};
 use crate::hash::{hash128, xxh64};
@@ -123,12 +123,25 @@ fn parse_records(b: &[u8]) -> (Vec<ManifestEntry>, bool) {
 pub struct ManifestWriter {
     dir: PathBuf,
     file: Mutex<File>,
-    seen: Mutex<HashSet<u128>>,
+    seen: RwLock<HashSet<u128>>,
+    stored_dxil: Mutex<HashSet<u128>>,
+    stored_rs: Mutex<HashSet<u128>>,
 }
 
 impl ManifestWriter {
     /// Opens (creating if needed) the manifest at `dir`.
     pub fn open(dir: impl Into<PathBuf>) -> Result<Self, Error> {
+        Self::open_with_fallbacks(dir, Vec::new())
+    }
+
+    /// Opens the writable manifest at `dir`, pre-seeding its deduplication set (`seen`) with
+    /// request keys already present in read-only `fallback_dirs` (e.g. a bundled `.app` shader
+    /// manifest). Avoids rewriting already-bundled DXIL/RTS0 blobs on warm launches while keeping
+    /// `dir` self-contained for any newly encountered shaders.
+    pub fn open_with_fallbacks(
+        dir: impl Into<PathBuf>,
+        fallback_dirs: Vec<PathBuf>,
+    ) -> Result<Self, Error> {
         let dir = dir.into();
         std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
         let path = dir.join(RECORDS);
@@ -142,7 +155,37 @@ impl ManifestWriter {
             log::warn!(target: "shaders", "{}: ignoring torn/corrupt tail after {} records", path.display(), entries.len());
         }
         let file = OpenOptions::new().create(true).append(true).open(&path).map_err(|e| io(&path, e))?;
-        Ok(Self { dir, file: Mutex::new(file), seen: Mutex::new(entries.iter().map(|e| e.key).collect()) })
+        let mut seen = HashSet::with_capacity(entries.len());
+        let mut stored_dxil = HashSet::new();
+        let mut stored_rs = HashSet::new();
+        for e in &entries {
+            seen.insert(e.key);
+            stored_dxil.insert(e.dxil_hash);
+            if let Some(h) = e.root_signature {
+                stored_rs.insert(h);
+            }
+            if let Some(h) = e.local_root_signature {
+                stored_rs.insert(h);
+            }
+        }
+        for fb in fallback_dirs {
+            if fb == dir {
+                continue;
+            }
+            if let Ok(m) = Manifest::load(&fb) {
+                seen.reserve(m.entries.len());
+                for e in &m.entries {
+                    seen.insert(e.key);
+                }
+            }
+        }
+        Ok(Self {
+            dir,
+            file: Mutex::new(file),
+            seen: RwLock::new(seen),
+            stored_dxil: Mutex::new(stored_dxil),
+            stored_rs: Mutex::new(stored_rs),
+        })
     }
 
     /// `PORT_SHADER_MANIFEST` / `AW2_SHADER_MANIFEST` = directory, or `off`/`0`/empty to disable.
@@ -156,7 +199,7 @@ impl ManifestWriter {
             Some(v) => PathBuf::from(v),
             None => crate::CacheConfig::from_env().disk_dir?.join("manifest"),
         };
-        match Self::open(&dir) {
+        match Self::open_with_fallbacks(&dir, Manifest::discover_fallback_dirs()) {
             Ok(m) => Some(m),
             Err(e) => {
                 log::warn!(target: "shaders", "shader manifest disabled: {e}");
@@ -171,7 +214,7 @@ impl ManifestWriter {
 
     /// Number of distinct requests recorded (including earlier runs).
     pub fn len(&self) -> usize {
-        self.seen.lock().unwrap().len()
+        self.seen.read().unwrap().len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -179,16 +222,35 @@ impl ManifestWriter {
 
     /// Records `req`. Returns `Ok(true)` if it was new.
     pub fn record(&self, req: &CompileRequest) -> Result<bool, Error> {
-        let key = req.cache_key("");
-        if self.seen.lock().unwrap().contains(&key) {
+        let dxil_hash = hash128(req.dxil);
+        let fp64_lower = crate::bitcode::needs_fp64_lowering_for_hash(dxil_hash, req.dxil);
+        self.record_with_dxil_hash(req, dxil_hash, fp64_lower)
+    }
+
+    /// Like [`Self::record`], reusing a precomputed `dxil_hash` and `fp64_lower` flag to avoid
+    /// hashing DXIL or walking LLVM bitcode twice on the hot compile path.
+    pub fn record_with_dxil_hash(
+        &self,
+        req: &CompileRequest,
+        dxil_hash: u128,
+        fp64_lower: bool,
+    ) -> Result<bool, Error> {
+        let key = req.cache_key_with_dxil_hash(dxil_hash, fp64_lower, "");
+        if self.seen.read().unwrap().contains(&key) {
             return Ok(false);
         }
-        let dxil_hash = hash128(req.dxil);
-        write_once(&dxil_path(&self.dir, dxil_hash), req.dxil)?;
+        if !self.stored_dxil.lock().unwrap().contains(&dxil_hash) {
+            write_once(&dxil_path(&self.dir, dxil_hash), req.dxil)?;
+            self.stored_dxil.lock().unwrap().insert(dxil_hash);
+        }
         let store_rs = |rs: Option<&RootSignature>| -> Result<Option<u128>, Error> {
             let Some(rs) = rs else { return Ok(None) };
-            write_once(&rs_path(&self.dir, rs.hash()), &rs.desc().to_rts0())?;
-            Ok(Some(rs.hash()))
+            let h = rs.hash();
+            if !self.stored_rs.lock().unwrap().contains(&h) {
+                write_once(&rs_path(&self.dir, h), &rs.desc().to_rts0())?;
+                self.stored_rs.lock().unwrap().insert(h);
+            }
+            Ok(Some(h))
         };
         let entry = ManifestEntry {
             key,
@@ -204,7 +266,7 @@ impl ManifestWriter {
         rec.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         rec.extend_from_slice(&payload);
         rec.extend_from_slice(&xxh64(&payload, 0).to_le_bytes());
-        let mut seen = self.seen.lock().unwrap();
+        let mut seen = self.seen.write().unwrap();
         if !seen.insert(key) {
             return Ok(false);
         }
@@ -221,9 +283,35 @@ pub struct Manifest {
 }
 
 impl Manifest {
+    /// Discovers read-only bundled/fallback Tier-1 shader manifest directories
+    /// (`PORT_SHADER_MANIFEST_FALLBACK`, `<PORT_SHADER_CACHE_FALLBACK>/manifest`, and app-bundle
+    /// `Resources/ShaderCache/manifest`).
+    pub fn discover_fallback_dirs() -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        let mut push_if_valid = |d: PathBuf| {
+            if d.join(RECORDS).is_file() && !out.contains(&d) {
+                out.push(d);
+            }
+        };
+        if let Some(v) = std::env::var_os("PORT_SHADER_MANIFEST_FALLBACK").filter(|v| !v.is_empty()) {
+            push_if_valid(PathBuf::from(v));
+        }
+        if let Some(v) = std::env::var_os("PORT_SHADER_CACHE_FALLBACK").filter(|v| !v.is_empty()) {
+            push_if_valid(PathBuf::from(v).join("manifest"));
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                push_if_valid(parent.join("ShaderCache/manifest"));
+                push_if_valid(parent.join("../Resources/ShaderCache/manifest"));
+            }
+        }
+        out
+    }
+
     /// Discovers existing manifest directories in priority order: writable user manifest
-    /// (`PORT_SHADER_MANIFEST` / `AW2_SHADER_MANIFEST` / `<shader cache>/manifest`) plus any
-    /// read-only bundled fallback (`PORT_SHADER_MANIFEST_FALLBACK` / `Contents/Resources/ShaderCache/manifest`).
+    /// (`PORT_SHADER_MANIFEST` / `AW2_SHADER_MANIFEST` / `<shader cache>/manifest` +
+    /// per-game `<shader cache>/manifests/<id>`) plus any read-only bundled fallback
+    /// (`PORT_SHADER_MANIFEST_FALLBACK` / `Contents/Resources/ShaderCache/manifest`).
     pub fn discover_dirs() -> Vec<PathBuf> {
         let mut out = Vec::new();
         let mut push_if_valid = |d: PathBuf| {
@@ -239,22 +327,88 @@ impl Manifest {
             None => {
                 if let Some(d) = crate::CacheConfig::from_env().disk_dir {
                     push_if_valid(d.join("manifest"));
+                    if let Ok(rd) = std::fs::read_dir(d.join("manifests")) {
+                        let mut subs: Vec<PathBuf> = rd
+                            .flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.is_dir())
+                            .collect();
+                        subs.sort();
+                        for sub in subs {
+                            push_if_valid(sub);
+                        }
+                    }
                 }
             }
         }
-        if let Some(v) = std::env::var_os("PORT_SHADER_MANIFEST_FALLBACK").filter(|v| !v.is_empty()) {
-            push_if_valid(PathBuf::from(v));
-        }
-        if let Some(v) = std::env::var_os("PORT_SHADER_CACHE_FALLBACK").filter(|v| !v.is_empty()) {
-            push_if_valid(PathBuf::from(v).join("manifest"));
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                push_if_valid(parent.join("ShaderCache/manifest"));
-                push_if_valid(parent.join("../Resources/ShaderCache/manifest"));
-            }
+        for fb in Self::discover_fallback_dirs() {
+            push_if_valid(fb);
         }
         out
+    }
+
+    /// Merges and deduplicates one or more Tier-1 shader manifest directories into `dst_dir`,
+    /// copying only referenced valid DXIL and RTS0 blobs and writing `records.aw2m` atomically.
+    /// Returns `(entries_written, blobs_copied)`.
+    pub fn export_portable(src_dirs: &[PathBuf], dst_dir: &Path) -> Result<(usize, usize), Error> {
+        std::fs::create_dir_all(dst_dir).map_err(|e| io(dst_dir, e))?;
+        let mut seen_keys = HashSet::new();
+        let mut copied_dxil = HashSet::new();
+        let mut copied_rs = HashSet::new();
+        let mut records_buf = Vec::new();
+        let mut entries_written = 0usize;
+        let mut blobs_copied = 0usize;
+
+        for dir in src_dirs {
+            let m = Self::load(dir)?;
+            for e in &m.entries {
+                if !seen_keys.insert(e.key) {
+                    continue;
+                }
+                let Ok(dxil_bytes) = m.dxil(e) else {
+                    continue;
+                };
+                let rs_bytes = match e.root_signature {
+                    Some(h) if !copied_rs.contains(&h) => match m.root_signature_blob(h) {
+                        Ok(b) => Some((h, b)),
+                        Err(_) => continue,
+                    },
+                    _ => None,
+                };
+                let lrs_bytes = match e.local_root_signature {
+                    Some(h) if !copied_rs.contains(&h) && rs_bytes.as_ref().is_none_or(|(rh, _)| *rh != h) => {
+                        match m.root_signature_blob(h) {
+                            Ok(b) => Some((h, b)),
+                            Err(_) => continue,
+                        }
+                    }
+                    _ => None,
+                };
+                if copied_dxil.insert(e.dxil_hash) {
+                    write_once(&dxil_path(dst_dir, e.dxil_hash), &dxil_bytes)?;
+                    blobs_copied += 1;
+                }
+                if let Some((h, b)) = rs_bytes {
+                    write_once(&rs_path(dst_dir, h), &b)?;
+                    copied_rs.insert(h);
+                    blobs_copied += 1;
+                }
+                if let Some((h, b)) = lrs_bytes {
+                    write_once(&rs_path(dst_dir, h), &b)?;
+                    copied_rs.insert(h);
+                    blobs_copied += 1;
+                }
+                let payload = encode_entry(e);
+                records_buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                records_buf.extend_from_slice(&payload);
+                records_buf.extend_from_slice(&xxh64(&payload, 0).to_le_bytes());
+                entries_written += 1;
+            }
+        }
+
+        let dst_records = dst_dir.join(RECORDS);
+        crate::cache::write_atomic(&dst_records, &records_buf).map_err(|e| io(&dst_records, e))?;
+        Ok((entries_written, blobs_copied))
     }
 
     pub fn load(dir: impl Into<PathBuf>) -> Result<Self, Error> {
@@ -287,5 +441,64 @@ impl Manifest {
     pub fn root_signature_blob(&self, hash: u128) -> Result<Vec<u8>, Error> {
         let p = rs_path(&self.dir, hash);
         std::fs::read(&p).map_err(|err| io(&p, err))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::{CompileOptions, CompileRequest};
+    use crate::root_signature::{RootSignatureDesc, RootSignatureVersion};
+
+    #[test]
+    fn fallback_manifest_dedupes_writes_while_new_entries_stay_self_contained() {
+        let root = std::env::temp_dir().join(format!(
+            "dxil_manifest_fallback_dedupe_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fallback_dir = root.join("fallback");
+        let writable_dir = root.join("writable");
+
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![],
+            static_samplers: vec![],
+            flags: 0,
+        });
+        let bundled_dxil = b"DXBC-bundled-shader";
+        let new_dxil = b"DXBC-new-shader";
+
+        let opts = CompileOptions::default();
+        {
+            let fb = ManifestWriter::open(&fallback_dir).unwrap();
+            let req = CompileRequest::new(bundled_dxil, Some(&rs), &opts);
+            assert!(fb.record(&req).unwrap());
+        }
+
+        {
+            let w = ManifestWriter::open_with_fallbacks(&writable_dir, vec![fallback_dir.clone()])
+                .unwrap();
+            let req_bundled = CompileRequest::new(bundled_dxil, Some(&rs), &opts);
+            assert!(
+                !w.record(&req_bundled).unwrap(),
+                "already-bundled shader must dedupe without disk writes"
+            );
+            assert!(
+                !writable_dir.join("dxil").exists(),
+                "warm bundled hit must not write duplicate dxil blobs"
+            );
+
+            let req_new = CompileRequest::new(new_dxil, Some(&rs), &opts);
+            assert!(w.record(&req_new).unwrap(), "new shader must be recorded");
+        }
+
+        let loaded = Manifest::load(&writable_dir).unwrap();
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.dxil(&loaded.entries[0]).unwrap(), new_dxil);
+        let rs_h = loaded.entries[0].root_signature.unwrap();
+        assert!(!loaded.root_signature_blob(rs_h).unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

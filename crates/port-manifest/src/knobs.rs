@@ -3542,7 +3542,16 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-2 MTL4Archive PSO cache directory (0/off disables).",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-loader"],
+        crates: &["dxil-metal", "port-factory", "port-loader"],
+    },
+    KnobSpec {
+        name: "PORT_PSO_HYDRATE",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "1",
+        description: "Background archive-only warm PSO hydration into memory on macOS warm launches (0/off disables).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
     },
     KnobSpec {
         name: "PORT_PSO_MANIFEST",
@@ -3551,7 +3560,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable directory for GPU/OS-independent PSO recipe manifests.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "port-loader"],
+        crates: &["d3d12-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_PSO_MANIFEST_FALLBACK",
@@ -3884,7 +3893,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Path to writable Tier-1 shader manifest file.",
         affects_aot_key: false,
-        crates: &["dxil-metal", "port-loader"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
     },
     KnobSpec {
         name: "PORT_SHADER_MANIFEST_FALLBACK",
