@@ -179,9 +179,19 @@ fn resolve_namespace_dir(root: &Path, namespace: &str) -> Option<PathBuf> {
     None
 }
 
+fn is_fallback_disabled(v: &std::ffi::OsStr) -> bool {
+    v.to_str().is_some_and(|s| {
+        let t = s.trim();
+        t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none")
+    })
+}
+
 fn fallback_cache_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(v) = std::env::var_os("PORT_SHADER_CACHE_FALLBACK").filter(|v| !v.is_empty()) {
+        if is_fallback_disabled(&v) {
+            return roots;
+        }
         roots.push(PathBuf::from(v));
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -1133,6 +1143,54 @@ mod cache_only_tests {
         }
         assert!(cache.inflight.lock().unwrap().is_empty());
         assert!(cache.failed.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn port_shader_cache_fallback_zero_disables_all_fallback_roots() {
+        let root = std::env::temp_dir().join(format!("dxil_fb_disable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let primary_root = root.join("primary");
+        let fake_home = root.join("home");
+        let home_fb = fake_home.join("Library/Caches/port-factory/shaders");
+        let ns = "ir4.0.1-uuid-0123456789abcdef0123456789abcdef";
+        std::fs::create_dir_all(primary_root.join(ns)).unwrap();
+
+        let opts = CompileOptions::default();
+        let req = CompileRequest::new(b"DXBC_ONLY_IN_HOME_FB", None, &opts).stage(ShaderStage::Compute);
+        let key = req.cache_key(ns);
+        let hex = format!("{key:032x}");
+        let fb_file = home_fb.join(ns).join(&hex[..2]).join(format!("{hex}.aw2s"));
+        write_atomic(&fb_file, &encode_entry(&dummy_compiled(key, ShaderStage::Compute, b"MTLB_HOME"))).unwrap();
+
+        let prev_fb = std::env::var_os("PORT_SHADER_CACHE_FALLBACK");
+        let prev_home = std::env::var_os("HOME");
+        std::env::set_var("HOME", &fake_home);
+        for disable_val in ["0", "off", "none"] {
+            std::env::set_var("PORT_SHADER_CACHE_FALLBACK", disable_val);
+            assert!(
+                fallback_cache_roots().is_empty(),
+                "PORT_SHADER_CACHE_FALLBACK={disable_val} must disable all fallback roots"
+            );
+        }
+        std::env::set_var("PORT_SHADER_CACHE_FALLBACK", "0");
+        let cfg = CacheConfig { disk_dir: Some(primary_root.clone()), memory_limit_bytes: 16 << 20 };
+        let pipe = ShaderPipeline::with_backend(cfg, BackendKind::CacheOnly).expect("open pipeline");
+        if let Some(v) = prev_fb {
+            std::env::set_var("PORT_SHADER_CACHE_FALLBACK", v);
+        } else {
+            std::env::remove_var("PORT_SHADER_CACHE_FALLBACK");
+        }
+        if let Some(v) = prev_home {
+            std::env::set_var("HOME", v);
+        } else {
+            std::env::remove_var("HOME");
+        }
+
+        assert!(pipe.cache().fallback_namespace().is_none());
+        let err = run_cache_only(|| pipe.compile(&req)).expect_err("must not fall back to HOME cache");
+        assert!(matches!(err, Error::Load(_)));
 
         let _ = std::fs::remove_dir_all(&root);
     }

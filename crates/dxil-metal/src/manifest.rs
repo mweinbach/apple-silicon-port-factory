@@ -297,6 +297,13 @@ impl Manifest {
             push_if_valid(PathBuf::from(v));
         }
         if let Some(v) = std::env::var_os("PORT_SHADER_CACHE_FALLBACK").filter(|v| !v.is_empty()) {
+            let disabled = v.to_str().is_some_and(|s| {
+                let t = s.trim();
+                t == "0" || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none")
+            });
+            if disabled {
+                return out;
+            }
             push_if_valid(PathBuf::from(v).join("manifest"));
         }
         if let Ok(exe) = std::env::current_exe() {

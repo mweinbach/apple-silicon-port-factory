@@ -3873,7 +3873,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::Path,
         default: "",
-        description: "Read-only fallback Tier-1 shader cache directory (e.g. bundled .app).",
+        description: "Read-only fallback Tier-1 shader cache directory (e.g. bundled .app; 0/off/none disables all fallback discovery).",
         affects_aot_key: false,
         crates: &["d3d12-metal", "dxil-metal", "port-factory"],
     },

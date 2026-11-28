@@ -128,10 +128,15 @@ impl PsoPrewarmReport {
     }
 
     pub fn verification_passed(&self) -> bool {
-        match &self.runner {
+        let runner_ok = match &self.runner {
             Some(r) if r.verify_ran => r.verify_passed,
             _ => true,
-        }
+        };
+        let export_complete = self
+            .export_report
+            .as_ref()
+            .is_none_or(|e| e.recipes_skipped_missing_blobs == 0);
+        runner_ok && export_complete
     }
 
     /// Reported `(tier1_failed, pso_failed)` counts from the offline prewarm runner.
@@ -149,23 +154,38 @@ impl PsoPrewarmReport {
     }
 
     /// Computes the canonical CLI exit code and optional error message for `pso-prewarm` and
-    /// `aot-prewarm --with-pso-prewarm`, failing on verification misses, blob integrity errors,
-    /// Tier-1/PSO compilation failures, or non-zero runner exit codes.
+    /// `aot-prewarm --with-pso-prewarm`, failing on verification misses, dropped export recipes,
+    /// blob integrity errors, Tier-1/PSO compilation failures, or non-zero runner exit codes.
     pub fn exit_status(&self, verify_blob_hashes: bool) -> (i32, Option<String>) {
         let blob_errors: usize = self
             .manifest_summaries
             .iter()
             .map(|m| m.missing_blobs + m.corrupt_blobs)
             .sum();
-        let failed_verify = !self.verification_passed();
+        let runner_verify_failed = self
+            .runner
+            .as_ref()
+            .is_some_and(|r| r.verify_ran && !r.verify_passed);
+        let export_skipped = self
+            .export_report
+            .as_ref()
+            .map(|e| e.recipes_skipped_missing_blobs)
+            .unwrap_or(0);
         let failed_blobs = verify_blob_hashes && blob_errors > 0;
         let (t1_failed, pso_failed) = self.prewarm_failures();
         let failed_prewarm = t1_failed > 0 || pso_failed > 0;
 
-        if failed_verify {
+        if runner_verify_failed {
             (
                 exit_codes::VERIFICATION_FAILED,
                 Some("PSO archive cache verification reported misses or compiles".to_string()),
+            )
+        } else if export_skipped > 0 {
+            (
+                exit_codes::VERIFICATION_FAILED,
+                Some(format!(
+                    "portable export dropped {export_skipped} recipe(s) due to missing or corrupt blobs"
+                )),
             )
         } else if failed_blobs {
             (
@@ -754,8 +774,15 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
             &dst_shader_cache,
         )?;
         ensure_zero_mtl4a_in_dir(&dst_shader_cache);
+        let export_dropped = exp.recipes_skipped_missing_blobs;
         report.export_report = Some(exp);
         report.exported_to = Some(dst_shader_cache);
+        // Reject incomplete exports before prewarm/verification so `--export-bundle ... --verify`
+        // never reports a passing subset when requested recipes were dropped due to missing or
+        // corrupt blobs.
+        if export_dropped > 0 && !opts.inspect_only {
+            return Ok(report);
+        }
     }
 
     if opts.inspect_only {
@@ -821,7 +848,10 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
             cmd.env("PORT_SHADER_CACHE", exported_sc);
             cmd.env("PORT_PSO_CACHE", &host_pso_cache);
             if clear_fallback {
-                cmd.env_remove("PORT_SHADER_CACHE_FALLBACK");
+                // Explicitly disable ALL fallback shader-cache discovery (`game.toml [knobs]`,
+                // exe-relative bundle paths, and `~/Library/Caches/port-factory/shaders`) so
+                // strict export verification reads strictly from the exported bundle on disk.
+                cmd.env("PORT_SHADER_CACHE_FALLBACK", "0");
             } else {
                 // Seed from an explicit `--shader-cache`, else the input `.app` bundle's own
                 // `Contents/Resources/ShaderCache` (e.g. `--game-dir Source.app --export-bundle
@@ -1641,10 +1671,71 @@ mod tests {
         assert!(lines[0].contains(&format!("SC={}", dst_dir.display())), "{}", lines[0]);
         assert!(lines[0].contains(&format!("FB={}", src_sc.display())), "{}", lines[0]);
         assert!(lines[0].contains(&format!("PSO={}", host_pso.display())), "{}", lines[0]);
-        // Pass 2 (verify): clears PORT_SHADER_CACHE_FALLBACK so DestExport is verified standalone.
+        // Pass 2 (verify): sets PORT_SHADER_CACHE_FALLBACK=0 so DestExport is verified strictly
+        // disk-only (disabling game.toml knobs, bundle paths, and ~/Library/Caches fallbacks).
         assert!(lines[1].contains("--verify-pso-cache"), "{}", lines[1]);
         assert!(lines[1].contains(&format!("SC={}", dst_dir.display())), "{}", lines[1]);
-        assert!(lines[1].contains("FB=|"), "expected empty fallback during verify: {}", lines[1]);
+        assert!(
+            lines[1].contains("FB=0|"),
+            "expected PORT_SHADER_CACHE_FALLBACK=0 during strict verify: {}",
+            lines[1]
+        );
+    }
+
+    #[test]
+    fn export_bundle_with_dropped_recipes_fails_verification() {
+        let tmp = TempDirGuard::create_unique("pso_export_dropped_fail").unwrap();
+        let src_manifest = tmp.path().join("partial");
+        fs::create_dir_all(&src_manifest).unwrap();
+
+        let rs = b"RTS0_PARTIAL";
+        let cs_ok = b"DXBC_PARTIAL_OK";
+        let rs_h = hash128(rs);
+        let cs_ok_h = hash128(cs_ok);
+        let cs_missing_h = hash128(b"DXBC_PARTIAL_MISSING");
+        write_atomic_once(&blob_path(&src_manifest, rs_h), rs).unwrap();
+        write_atomic_once(&blob_path(&src_manifest, cs_ok_h), cs_ok).unwrap();
+
+        let good = PsoRecipe::Compute {
+            rs_hash: rs_h,
+            cs_hash: cs_ok_h,
+            pin_tg: true,
+            immut_opt: true,
+        };
+        let broken = PsoRecipe::Compute {
+            rs_hash: rs_h,
+            cs_hash: cs_missing_h,
+            pin_tg: false,
+            immut_opt: true,
+        };
+        let mut records = Vec::new();
+        records.extend_from_slice(&encode_framed_payload(&encode_recipe(&good)));
+        records.extend_from_slice(&encode_framed_payload(&encode_recipe(&broken)));
+        fs::write(src_manifest.join(RECORDS_FILE), &records).unwrap();
+
+        let dst_dir = tmp.path().join("ExportOut");
+        let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        opts.pso_manifest_dirs.push(src_manifest);
+        opts.export_bundle_dir = Some(dst_dir);
+        opts.verify = true;
+        // Even with a bogus runner path, export drops must reject before invoking port-runner.
+        opts.runner_override = Some(tmp.path().join("must-not-run"));
+
+        let rep = run_pso_prewarm(&opts).unwrap();
+        let exp = rep.export_report.as_ref().expect("export report present");
+        assert_eq!(exp.recipes_written, 1);
+        assert_eq!(exp.recipes_skipped_missing_blobs, 1);
+        assert!(
+            rep.runner.is_none(),
+            "incomplete export must not run misleading subset verification"
+        );
+        assert!(!rep.verification_passed());
+        let (code, msg) = rep.exit_status(false);
+        assert_eq!(code, exit_codes::VERIFICATION_FAILED);
+        assert!(
+            msg.as_deref().unwrap_or("").contains("dropped 1 recipe"),
+            "unexpected error message: {msg:?}"
+        );
     }
 
     #[test]
