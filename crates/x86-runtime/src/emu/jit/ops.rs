@@ -68,6 +68,33 @@ impl Tr<'_> {
         match op.kind {
             K_NOP => {}
             K_MOV_RR => {
+                // Fuse `mov r0, r1; shl/shr/sar r0, imm` (32/64-bit, dead flags) into 1 ARM64 shift.
+                if w >= 32 && op.r0 != op.r1 && k + 1 < self.body && self.pf == super::lazy::PF_NONE {
+                    let n = self.ops[k + 1];
+                    let c = n.imm as u32;
+                    if n.kind == K_SHIFT_RI
+                        && n.w == w
+                        && n.r0 == op.r0
+                        && c != 0
+                        && c < w as u32
+                        && self.live[k + 2] == 0
+                    {
+                        let d = g(op.r0);
+                        let s = g(op.r1);
+                        let x = w == 64;
+                        match n.x & 0x3F {
+                            fast::SHIFT_SHL => self.a.lsl_i(x, d, s, c),
+                            fast::SHIFT_SHR => self.a.lsr_i(x, d, s, c),
+                            _ => self.a.asr_i(x, d, s, c),
+                        }
+                        self.set_lb(op.r0, w);
+                        self.fs.host = 0;
+                        self.fs.mem &= !FALL;
+                        self.fs.src = Src::None;
+                        self.skip = 1;
+                        return;
+                    }
+                }
                 if w == 32 || op.r0 != op.r1 {
                     self.wr_gpr(op.r0, w, g(op.r1));
                 } else {
@@ -87,9 +114,10 @@ impl Tr<'_> {
                 if w == 64
                     && (!mem::tso() || !stack_tso())
                     && !self.is_explicit_volatile(k)
-                    && op.base == 4
+                    && op.base < RNONE
+                    && (self.rsp_alias & (1u16 << op.base)) != 0
                     && op.index == RNONE
-                    && op.r0 != 4
+                    && op.r0 != op.base
                     && op.disp % 8 == 0
                     && (-512..=504).contains(&op.disp)
                 {
@@ -99,13 +127,13 @@ impl Tr<'_> {
                             && !self.is_explicit_volatile(k + 1)
                             && n.kind == K_MOV_RM
                             && n.w == 64
-                            && n.base == 4
+                            && n.base == op.base
                             && n.index == RNONE
                             && n.disp == op.disp + 8
-                            && n.r0 != 4
+                            && n.r0 != op.base
                             && n.r0 != op.r0
                     }) {
-                        self.a.ldp_x(g(op.r0), g(n.r0), g(4), op.disp as i32);
+                        self.a.ldp_x(g(op.r0), g(n.r0), g(op.base), op.disp as i32);
                         self.set_lb(op.r0, 64);
                         self.set_lb(n.r0, 64);
                         self.skip = 1;
@@ -124,7 +152,8 @@ impl Tr<'_> {
                 if w == 64
                     && (!mem::tso() || !stack_tso())
                     && !self.is_explicit_volatile(k)
-                    && op.base == 4
+                    && op.base < RNONE
+                    && (self.rsp_alias & (1u16 << op.base)) != 0
                     && op.index == RNONE
                     && op.disp % 8 == 0
                     && (-512..=504).contains(&op.disp)
@@ -135,11 +164,11 @@ impl Tr<'_> {
                             && !self.is_explicit_volatile(k + 1)
                             && n.kind == K_MOV_MR
                             && n.w == 64
-                            && n.base == 4
+                            && n.base == op.base
                             && n.index == RNONE
                             && n.disp == op.disp + 8
                     }) {
-                        self.a.stp_x(g(op.r1), g(n.r1), g(4), op.disp as i32);
+                        self.a.stp_x(g(op.r1), g(n.r1), g(op.base), op.disp as i32);
                         self.skip = 1;
                         return;
                     }
@@ -324,7 +353,7 @@ impl Tr<'_> {
             }
             K_VST => {
                 let a = self.addr_into(&op, XA);
-                let chk = Self::chk_of(&op);
+                let chk = self.chk_of_op(&op);
                 let s = OFF_XMM + (op.r1 as u32 & 15) * 16;
                 match op.w >> 4 {
                     2 => {
@@ -861,7 +890,7 @@ impl Tr<'_> {
                         return;
                     }
                 }
-                if Self::chk_of(op) == Chk::Full {
+                if self.chk_of_op(op) == Chk::Full {
                     let a = self.addr_into(op, XA);
                     let se = self.side_exit_here(k);
                     self.range_check_op(k, a, se);
@@ -871,6 +900,21 @@ impl Tr<'_> {
             self.fs.mem &= !FALL;
             return;
         }
+        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+        if self.term_zero_jcc
+            && k + 1 == self.body
+            && w >= 32
+            && ((matches!(op.kind, K_ALU_RR | K_CMPJ_RR) && sub == A_TEST && op.r0 == op.r1)
+                || (matches!(op.kind, K_ALU_RI | K_CMPJ_RI) && sub == A_CMP && (op.imm & mask) == 0))
+        {
+            // Trailing `test r, r; je/jne` or `cmp r, 0; je/jne` with all flags dead after the
+            // branch: elide `tst`/`cmp` and let the terminator emit a single `cbz`/`cbnz`.
+            self.zero_branch = Some((g(op.r0), w == 64));
+            self.fs.host = 0;
+            self.fs.mem &= !FALL;
+            self.fs.src = Src::None;
+            return;
+        }
         // Operands.
         let mut addr = 0u32;
         let a_reg = if mem_a {
@@ -878,7 +922,7 @@ impl Tr<'_> {
                 self.load_op(k, T0, op, w);
             } else {
                 addr = self.addr_into(op, XA);
-                self.load(k, T0, addr, w, Self::chk_of(op));
+                self.load(k, T0, addr, w, self.chk_of_op(op));
             }
             T0
         } else {
@@ -896,7 +940,6 @@ impl Tr<'_> {
                 B::R(T1)
             }
         };
-        let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
         if matches!(sub, A_ADC | A_SBB) {
             self.flag_reg(FC, T6);
         }
@@ -1048,6 +1091,36 @@ impl Tr<'_> {
                 B::R(r) => {
                     self.a.ubfm(false, T4, r, 0, w - 1);
                     self.a.logic_rr(false, 3, ZR, a_reg, T4, 0, 0);
+                }
+            }
+            res = ZR;
+        } else if sub == A_CMP && need_nzcv && (la & (FS | FO | FP)) == 0 {
+            // 8/16-bit unsigned/equality `cmp a, b` when only CF/ZF are live: zero-extend `a`
+            // (already zero-extended when loaded from memory) and subtract `b` via UXTB/UXTH or
+            // immediate, setting exact Z and !C (= CF) in 1–2 instructions instead of 2×LSL+SUBS.
+            let a_z = if mem_a {
+                a_reg
+            } else {
+                self.a.ubfm(false, T3, a_reg, 0, w - 1);
+                T3
+            };
+            match b {
+                B::R(r) => {
+                    if matches!(op.kind, K_ALU_RM | K_CMPJ_RM) {
+                        self.a.addsub_rr(false, true, true, ZR, a_z, r, 0);
+                    } else {
+                        let ext_opt = if w == 8 { 0 } else { 1 }; // UXTB / UXTH
+                        self.a.addsub_rx(false, true, true, ZR, a_z, r, ext_opt, 0);
+                    }
+                }
+                B::I(v) => {
+                    let mv = v & mask;
+                    if mv < 4096 {
+                        self.a.addsub_ri(false, true, true, ZR, a_z, mv as u32, false);
+                    } else {
+                        self.a.mov_imm(false, T4, mv);
+                        self.a.addsub_rr(false, true, true, ZR, a_z, T4, 0);
+                    }
                 }
             }
             res = ZR;
@@ -1208,6 +1281,49 @@ impl Tr<'_> {
         if w >= 32 && la == 0 && c != 0 && c < w {
             let d = g(op.r0);
             let x = w == 64;
+            // Fuse `shl/shr/sar r0, c; and/or/xor r0, r1` (`r1 != r0`, shift flags dead) into
+            // a single ARM64 shifted-operand logical instruction (`and/orr/eor rd, rn, rd, shift #c`).
+            if k + 1 < self.body && self.pf == super::lazy::PF_NONE {
+                let n = self.ops[k + 1];
+                let nsub = n.x & 0x3F;
+                if n.kind == fast::K_ALU_RR
+                    && n.w as u32 == w
+                    && n.r0 == op.r0
+                    && n.r1 != op.r0
+                    && matches!(nsub, A_AND | A_OR | A_XOR)
+                {
+                    let la2 = self.live[k + 2];
+                    let need_nzcv = la2 & FNZCV != 0;
+                    let need_pf = la2 & FP != 0;
+                    let arm_shift = match sub {
+                        fast::SHIFT_SHL => 0,
+                        fast::SHIFT_SHR => 1,
+                        _ => 2,
+                    };
+                    let opc = match nsub {
+                        A_AND => if need_nzcv { 3 } else { 0 },
+                        A_OR => 1,
+                        _ => 2,
+                    };
+                    self.a.logic_rr(x, opc, d, g(n.r1), d, arm_shift, c);
+                    if need_nzcv && (opc == 1 || opc == 2) {
+                        self.a.logic_rr(x, 3, ZR, d, d, 0, 0);
+                    }
+                    self.set_lb(op.r0, w as u8);
+                    let pf_mem = need_pf && !self.pf_defer(k + 1, d, op.r0);
+                    if pf_mem {
+                        self.a.str(8, d, XCPU, OFF_PFV);
+                    }
+                    self.fs.mem &= !FALL;
+                    if pf_mem {
+                        self.fs.mem |= FP;
+                    }
+                    self.fs.host = if need_nzcv { la2 & FNZCV } else { 0 };
+                    self.fs.src = Src::Logic;
+                    self.skip = 1;
+                    return;
+                }
+            }
             match sub {
                 fast::SHIFT_SHL => self.a.lsl_i(x, d, d, c),
                 fast::SHIFT_SHR => self.a.lsr_i(x, d, d, c),
@@ -1278,6 +1394,23 @@ impl Tr<'_> {
         let w = op.w as u32;
         let sub = op.x & 0x3F;
         let la = self.live[k + 1];
+        // Fast path: 32/64-bit variable shift with all flags dead. ARM64 `lslv`/`lsrv`/`asrv`
+        // natively mask the shift count mod 32/64, leave 64-bit untouched on count 0, and
+        // zero-extend 32-bit destinations even on count 0 — matching x86-64 hardware exactly.
+        if la == 0 && (w == 64 || w == 32) && (!self.lb_on || w == 32 || !tracked(op.r0)) {
+            let d = g(op.r0);
+            let op2 = match sub {
+                fast::SHIFT_SHL => 8,
+                fast::SHIFT_SHR => 9,
+                _ => 10,
+            };
+            self.a.shiftv(w == 64, op2, d, d, g(1));
+            self.set_lb(op.r0, w as u8);
+            self.fs.host = 0;
+            self.fs.mem &= !FALL;
+            self.fs.src = Src::None;
+            return;
+        }
         // Count 0 leaves everything unchanged: live flags must be in memory either way.
         self.flush_flags(la);
         if tracked(op.r0) {
@@ -1292,24 +1425,34 @@ impl Tr<'_> {
             fast::SHIFT_SHL => {
                 if w < 64 {
                     self.a.shiftv(true, 8, T4, ua, T6);
-                    self.a.ubfx(T2, T4, w, 1);
+                    if la & (FC | FO) != 0 {
+                        self.a.ubfx(T2, T4, w, 1);
+                    }
                     self.a.ubfm(true, T1, T4, 0, w - 1);
                 } else {
                     self.a.shiftv(true, 8, T1, ua, T6);
-                    self.a.movz(true, T4, 64, 0);
-                    self.a.addsub_rr(true, true, false, T4, T4, T6, 0);
-                    self.a.shiftv(true, 9, T2, ua, T4);
-                    self.a.ubfx(T2, T2, 0, 1);
+                    if la & (FC | FO) != 0 {
+                        self.a.movz(true, T4, 64, 0);
+                        self.a.addsub_rr(true, true, false, T4, T4, T6, 0);
+                        self.a.shiftv(true, 9, T2, ua, T4);
+                        self.a.ubfx(T2, T2, 0, 1);
+                    }
                 }
-                self.a.ubfx(T3, T1, w - 1, 1);
-                self.a.logic_rr(true, 2, T3, T3, T2, 0, 0);
+                if la & FO != 0 {
+                    self.a.ubfx(T3, T1, w - 1, 1);
+                    self.a.logic_rr(true, 2, T3, T3, T2, 0, 0);
+                }
             }
             fast::SHIFT_SHR => {
                 self.a.shiftv(true, 9, T1, ua, T6);
-                self.a.addsub_ri(true, true, false, T4, T6, 1, false);
-                self.a.shiftv(true, 9, T2, ua, T4);
-                self.a.ubfx(T2, T2, 0, 1);
-                self.a.ubfx(T3, ua, w - 1, 1);
+                if la & FC != 0 {
+                    self.a.addsub_ri(true, true, false, T4, T6, 1, false);
+                    self.a.shiftv(true, 9, T2, ua, T4);
+                    self.a.ubfx(T2, T2, 0, 1);
+                }
+                if la & FO != 0 {
+                    self.a.ubfx(T3, ua, w - 1, 1);
+                }
             }
             _ => {
                 let sa = if w < 64 {
@@ -1322,9 +1465,11 @@ impl Tr<'_> {
                 if w < 64 {
                     self.a.ubfm(true, T1, T1, 0, w - 1);
                 }
-                self.a.addsub_ri(true, true, false, T4, T6, 1, false);
-                self.a.shiftv(true, 10, T2, sa, T4);
-                self.a.ubfx(T2, T2, 0, 1);
+                if la & FC != 0 {
+                    self.a.addsub_ri(true, true, false, T4, T6, 1, false);
+                    self.a.shiftv(true, 10, T2, sa, T4);
+                    self.a.ubfx(T2, T2, 0, 1);
+                }
                 of_zero = true;
             }
         }
@@ -1575,6 +1720,19 @@ impl Tr<'_> {
                 self.flush_flags(live_out);
                 let lbk = self.abi_lb();
                 self.flush_lb();
+                if let Some((reg, x64)) = self.zero_branch.take() {
+                    let f = if cc == 5 { self.a.cbz(x64, reg) } else { self.a.cbnz(x64, reg) };
+                    let taken_host = near && self.target_host;
+                    if !taken_host {
+                        self.cond_links.push((f, target));
+                        self.exit_to(fall);
+                    } else {
+                        self.exit_to(fall);
+                        self.a.bind(f);
+                        self.emit_tail_target(target, fall, lbk, EXIT_JCC);
+                    }
+                    return;
+                }
                 let c = self.cond(cc);
                 let taken_host = near && self.target_host;
                 if !taken_host {
@@ -1817,7 +1975,7 @@ impl Tr<'_> {
                     if ic_enabled() && self.ras_miss_ic != 0 {
                         self.ic_colds.push(super::translate::IcCold::RetRasMiss {
                             miss_fix: miss,
-                            slot_byte_off: super::cache::ic_slot_byte_off(op.ip),
+                            slot_idx: super::cache::ic_slot_idx(op.ip),
                         });
                     } else {
                         self.a.bind(miss);

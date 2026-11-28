@@ -792,6 +792,13 @@ impl Loader {
         if norm.starts_with("api-ms-win-") || norm.starts_with("ext-ms-win-") {
             return Some(Source::Builtin(w::canonical_dll(&norm)));
         }
+        let canon_norm = w::canonical_dll(&norm);
+        if w::is_native_authoritative_dll(&canon_norm) && w::find_builtin(&canon_norm).is_none() {
+            log::warn!(
+                "{norm} (canonical {canon_norm}): claimed by native-module binding but unavailable/disabled — refusing guest PE or offline builtin fallback"
+            );
+            return None;
+        }
         let has_sep = name.contains('\\') || name.contains('/');
         let is_datafile = (opts.flags & w::kernel32::module::DATAFILE_LOAD_FLAGS_MASK) != 0;
 
@@ -812,6 +819,12 @@ impl Loader {
                     Some(p) => w::canonical_dll(&p),
                     None => w::canonical_dll(&norm),
                 };
+                if w::is_native_authoritative_dll(&target) && w::find_builtin(&target).is_none() {
+                    log::warn!(
+                        "{norm} (provider {target}): claimed by native-module binding but unavailable/disabled — refusing guest PE or offline builtin fallback"
+                    );
+                    return None;
+                }
                 if has_sep {
                     if !is_datafile && w::find_builtin(&target).is_some() {
                         return Some(Source::Builtin(target));
@@ -3481,6 +3494,56 @@ bundled_plugins = ["dbghelp.dll", "arm64_only.dll", "corrupt.dll", "valid_plugin
         assert!(!mapped_names.contains(&"corrupt.dll"), "corrupt DLL must not be mapped");
 
         reset_dll_search_state();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn native_authoritative_tombstone_blocks_guest_pe_and_builtin_fallback() {
+        let root = std::env::temp_dir().join(format!(
+            "port-loader-native-tombstone-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Place a real guest PE DLL in game_dir.
+        let guest_dll = root.join("child_tombstone_pe.dll");
+        std::fs::write(&guest_dll, b"MZ\x90\x00").unwrap();
+
+        // Simulate a child runner started with `--pe` and NO manifest (empty default routing).
+        let default_routing = port_manifest::GameManifest::default().routing_table(&[], None);
+        let l = Loader::new_instance(
+            root.clone(),
+            "T:\\TombstoneTest".into(),
+            false,
+            default_routing,
+            false,
+        );
+
+        // Before claiming the DLL as native-authoritative, the guest PE is classified as GameDir.
+        assert!(
+            matches!(l.classify("child_tombstone_pe.dll"), Some(Source::GameDir(_))),
+            "unclaimed guest PE should classify as GameDir"
+        );
+
+        // Propagate a parent native-binding claim via the exact PORT_CHILD_PROTECTED_NATIVE format.
+        let encoded = w::process::encode_env_list(&[(
+            "N".to_string(),
+            "child_tombstone_pe.dll".to_string(),
+        )]);
+        assert_eq!(w::path::apply_encoded_protected_native(&encoded), 1);
+
+        // Now even with default/empty child routing and a guest PE present on disk,
+        // classify must fail closed (None), refusing guest PE fallback.
+        assert!(
+            l.classify("child_tombstone_pe.dll").is_none(),
+            "inherited native-authoritative claim must refuse guest PE fallback"
+        );
+        assert!(
+            l.classify("T:\\TombstoneTest\\child_tombstone_pe.dll").is_none(),
+            "explicit-path load of claimed DLL must also fail closed"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

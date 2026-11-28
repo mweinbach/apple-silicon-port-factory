@@ -1724,21 +1724,37 @@ impl Tr<'_> {
     }
 
     /// Branch to the 16-byte-boundary-crossing slow path iff `[XA .. XA + bytes)` crosses a
-    /// 16-byte granule boundary. Preserves NZCV; clobbers only `XS`. Returns `None` for 1-byte
-    /// accesses, which can never cross a 16-byte boundary.
-    fn emit_cross16_branch(&mut self, bytes: u32) -> Option<usize> {
-        match bytes {
-            1 => None,
-            n if n == 16 || !crate::emu::features::host().has(crate::emu::features::HostFeatures::LSE2) => {
-                self.a.logic_ri(false, 0, XS, XA, enc_logic_imm((n - 1) as u64, false).unwrap());
-                Some(self.a.cbnz(false, XS))
+    /// 16-byte granule boundary (or is misaligned when `!LSE2`). Preserves NZCV; clobbers only
+    /// `XS`. Returns `None` for 1-byte accesses or statically provably non-crossing `Chk::Abs`
+    /// constant addresses. When `elem_shifted` is true (register-indexed `lock bts/btr/btc`),
+    /// `XA` has been offset by a dynamic multiple of `bytes`, which preserves natural alignment
+    /// `(XA & (bytes - 1))` but not `XA & 15`, so static elision requires natural alignment.
+    fn emit_cross16_branch(&mut self, op: &FastOp, bytes: u32, elem_shifted: bool) -> Option<usize> {
+        if bytes == 1 {
+            return None;
+        }
+        let has_lse2 = crate::emu::features::host().has(crate::emu::features::HostFeatures::LSE2);
+        if let Chk::Abs(align16) = Self::chk_of(op) {
+            let a = align16 as u32;
+            let safe = if bytes == 16 {
+                a == 0
+            } else if has_lse2 && !elem_shifted {
+                a + bytes <= 16
+            } else {
+                (a & (bytes - 1)) == 0
+            };
+            if safe {
+                return None;
             }
-            _ => {
-                self.a.logic_ri(false, 0, XS, XA, enc_logic_imm(15, false).unwrap());
-                self.a.addsub_ri(false, false, false, XS, XS, bytes - 1, false);
-                self.a.lsr_i(false, XS, XS, 4);
-                Some(self.a.cbnz(false, XS))
-            }
+        }
+        if bytes == 16 || !has_lse2 {
+            self.a.logic_ri(false, 0, XS, XA, enc_logic_imm((bytes - 1) as u64, false).unwrap());
+            Some(self.a.cbnz(false, XS))
+        } else {
+            self.a.logic_ri(false, 0, XS, XA, enc_logic_imm(15, false).unwrap());
+            self.a.addsub_ri(false, false, false, XS, XS, bytes - 1, false);
+            self.a.lsr_i(false, XS, XS, 4);
+            Some(self.a.cbnz(false, XS))
         }
     }
 
@@ -1795,7 +1811,7 @@ impl Tr<'_> {
                     self.a.mov_rr(true, T1, g(op.r1));
                 }
                 let x = wb == 64;
-                let cross = self.emit_cross16_branch(wb / 8);
+                let cross = self.emit_cross16_branch(op, wb / 8, false);
                 // Fast path: single-instruction LSE atomics (FEAT_LSE2 supports misaligned
                 // addresses inside a 16-byte granule with single-copy atomicity).
                 match sub {
@@ -1967,25 +1983,19 @@ impl Tr<'_> {
                 } else {
                     self.a.movz(true, T4, 1, 0);
                     self.a.shiftv(true, 8, T4, T4, T1);
-                    let cross = self.emit_cross16_branch(wb / 8);
+                    let cross = self.emit_cross16_branch(op, wb / 8, op.r0 == 0);
                     match sub {
                         10 => self.a.ldsetal(wb, T4, T0, XA),
                         11 => self.a.ldclral(wb, T4, T0, XA),
                         _ => self.a.ldeoral(wb, T4, T0, XA),
                     }
                     if let Some(cross) = cross {
-                        let done = self.a.b();
-                        self.a.bind(cross);
-                        self.emit_shard_lock_acquire(XS, T5, T6);
-                        self.a.ldr(wb, T0, XA, 0);
-                        match sub {
-                            10 => self.a.logic_rr(true, 1, T2, T0, T4, 0, 0),
-                            11 => self.a.bic_rr(true, T2, T0, T4),
-                            _ => self.a.logic_rr(true, 2, T2, T0, T4, 0, 0),
-                        }
-                        self.a.str(wb, T2, XA, 0);
-                        self.a.stlr(32, ZR, XS);
-                        self.a.bind(done);
+                        self.atomic_colds.push(super::translate::AtomicCold {
+                            fix: cross,
+                            back: self.a.pos,
+                            sub,
+                            wb,
+                        });
                     }
                     self.a.dmb_ish();
                     self.a.shiftv(true, 9, T3, T0, T1);
@@ -1998,27 +2008,16 @@ impl Tr<'_> {
             15 => {
                 // cmpxchg [mem], r1
                 self.a.mov_rr(true, T1, g(op.r1));
-                let cross = self.emit_cross16_branch(wb / 8);
+                let cross = self.emit_cross16_branch(op, wb / 8, false);
                 self.a.mov_rr(wb == 64, T0, g(0));
                 self.a.casal(wb, T0, T1, XA);
                 if let Some(cross) = cross {
-                    let done = self.a.b();
-                    self.a.bind(cross);
-                    self.emit_shard_lock_acquire(XS, T5, T6);
-                    self.a.ldr(wb, T0, XA, 0);
-                    if wb == 64 {
-                        self.a.addsub_rr(true, true, true, ZR, g(0), T0, 0);
-                    } else if wb == 32 {
-                        self.a.addsub_rr(false, true, true, ZR, g(0), T0, 0);
-                    } else {
-                        self.a.ubfm(false, T3, g(0), 0, wb - 1);
-                        self.a.addsub_rr(false, true, true, ZR, T3, T0, 0);
-                    }
-                    let no_store = self.a.bcond(NE);
-                    self.a.str(wb, T1, XA, 0);
-                    self.a.bind(no_store);
-                    self.a.stlr(32, ZR, XS);
-                    self.a.bind(done);
+                    self.atomic_colds.push(super::translate::AtomicCold {
+                        fix: cross,
+                        back: self.a.pos,
+                        sub,
+                        wb,
+                    });
                 }
                 self.a.dmb_ish();
                 let sh = 64 - wb;
@@ -2053,19 +2052,21 @@ impl Tr<'_> {
                 self.a.ubfm(true, T1, g(3), 0, 31);
                 self.a.lsl_i(true, T2, g(1), 32);
                 self.a.logic_rr(true, 1, T1, T1, T2, 0, 0); // desired = ecx:ebx
-                let cross = self.emit_cross16_branch(8).unwrap();
+                let cross = self.emit_cross16_branch(op, 8, false);
                 self.a.mov_rr(true, T2, T0);
                 self.a.casal(64, T2, T1, XA);
-                let done = self.a.b();
-                self.a.bind(cross);
-                self.emit_shard_lock_acquire(XS, T5, T6);
-                self.a.ldr(64, T2, XA, 0);
-                self.a.logic_rr(true, 2, T3, T2, T0, 0, 0);
-                let no_store = self.a.cbnz(true, T3);
-                self.a.str(64, T1, XA, 0);
-                self.a.bind(no_store);
-                self.a.stlr(32, ZR, XS);
-                self.a.bind(done);
+                if let Some(cross) = cross {
+                    let done = self.a.b();
+                    self.a.bind(cross);
+                    self.emit_shard_lock_acquire(XS, T5, T6);
+                    self.a.ldr(64, T2, XA, 0);
+                    self.a.logic_rr(true, 2, T3, T2, T0, 0, 0);
+                    let no_store = self.a.cbnz(true, T3);
+                    self.a.str(64, T1, XA, 0);
+                    self.a.bind(no_store);
+                    self.a.stlr(32, ZR, XS);
+                    self.a.bind(done);
+                }
                 self.a.dmb_ish();
                 self.a.logic_rr(true, 2, T3, T2, T0, 0, 0);
                 let mismatch = self.a.cbnz(true, T3);
@@ -2084,26 +2085,28 @@ impl Tr<'_> {
             }
             _ => {
                 // cmpxchg16b [mem]
-                let cross = self.emit_cross16_branch(16).unwrap();
+                let cross = self.emit_cross16_branch(op, 16, false);
                 self.a.mov_rr(true, T0, g(0));
                 self.a.mov_rr(true, T1, g(2));
                 self.a.mov_rr(true, T2, g(3));
                 self.a.mov_rr(true, T3, g(1));
                 self.a.caspal_x(T0, T2, XA);
-                let done = self.a.b();
-                self.a.bind(cross);
-                self.emit_shard_lock_acquire(XS, T5, T6);
-                self.a.ldr(64, T0, XA, 0);
-                self.a.ldr(64, T1, XA, 8);
-                self.a.logic_rr(true, 2, T2, T0, g(0), 0, 0);
-                self.a.logic_rr(true, 2, T3, T1, g(2), 0, 0);
-                self.a.logic_rr(true, 1, T2, T2, T3, 0, 0);
-                let no_store = self.a.cbnz(true, T2);
-                self.a.str(64, g(3), XA, 0);
-                self.a.str(64, g(1), XA, 8);
-                self.a.bind(no_store);
-                self.a.stlr(32, ZR, XS);
-                self.a.bind(done);
+                if let Some(cross) = cross {
+                    let done = self.a.b();
+                    self.a.bind(cross);
+                    self.emit_shard_lock_acquire(XS, T5, T6);
+                    self.a.ldr(64, T0, XA, 0);
+                    self.a.ldr(64, T1, XA, 8);
+                    self.a.logic_rr(true, 2, T2, T0, g(0), 0, 0);
+                    self.a.logic_rr(true, 2, T3, T1, g(2), 0, 0);
+                    self.a.logic_rr(true, 1, T2, T2, T3, 0, 0);
+                    let no_store = self.a.cbnz(true, T2);
+                    self.a.str(64, g(3), XA, 0);
+                    self.a.str(64, g(1), XA, 8);
+                    self.a.bind(no_store);
+                    self.a.stlr(32, ZR, XS);
+                    self.a.bind(done);
+                }
                 self.a.dmb_ish();
                 self.a.logic_rr(true, 2, T2, T0, g(0), 0, 0);
                 self.a.logic_rr(true, 2, T3, T1, g(2), 0, 0);
@@ -2133,6 +2136,23 @@ impl Tr<'_> {
             let x = c.wb == 64;
             self.emit_shard_lock_acquire(XS, T5, T6);
             self.a.ldr(c.wb, T0, XA, 0);
+            if c.sub == 15 {
+                if c.wb == 64 {
+                    self.a.addsub_rr(true, true, true, ZR, g(0), T0, 0);
+                } else if c.wb == 32 {
+                    self.a.addsub_rr(false, true, true, ZR, g(0), T0, 0);
+                } else {
+                    self.a.ubfm(false, T3, g(0), 0, c.wb - 1);
+                    self.a.addsub_rr(false, true, true, ZR, T3, T0, 0);
+                }
+                let no_store = self.a.bcond(NE);
+                self.a.str(c.wb, T1, XA, 0);
+                self.a.bind(no_store);
+                self.a.stlr(32, ZR, XS);
+                let back = self.a.b();
+                self.a.patch(back, c.back);
+                continue;
+            }
             match c.sub {
                 0 | 14 => self.a.addsub_rr(x, false, false, T2, T0, T1, 0),
                 1 => self.a.addsub_rr(x, true, false, T2, T0, T1, 0),
@@ -2143,6 +2163,9 @@ impl Tr<'_> {
                 6 => self.a.addsub_ri(x, true, false, T2, T0, 1, false),
                 7 => self.a.emit(sf(x) | 0x2A20_03E0 | T0 << 16 | 31 << 5 | T2),
                 8 => self.a.addsub_rr(x, true, false, T2, ZR, T0, 0),
+                10 => self.a.logic_rr(true, 1, T2, T0, T4, 0, 0),
+                11 => self.a.bic_rr(true, T2, T0, T4),
+                12 => self.a.logic_rr(true, 2, T2, T0, T4, 0, 0),
                 _ => self.a.mov_rr(x, T2, T1),
             }
             self.a.str(c.wb, T2, XA, 0);

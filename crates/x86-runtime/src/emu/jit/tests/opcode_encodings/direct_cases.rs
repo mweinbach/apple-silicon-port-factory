@@ -32,6 +32,8 @@ fn register_translated_instructions(cases: &mut Cases) {
         lookup_rip_ic: 0,
         lookup_jmp_ic: 0,
         lookup_call_ic: 0,
+        plain_call_ic: 0,
+        plain_jmp_ic: 0,
         ras_miss_ic: 0,
     };
     let mut prep = Prep {
@@ -39,6 +41,7 @@ fn register_translated_instructions(cases: &mut Cases) {
         k: 1,
         host: false,
         wr: [0; BLK_MAX_INSNS],
+        has_wr: false,
         term: Term::Fall(0),
         target_host: false,
         lazy: false,
@@ -294,5 +297,20 @@ fn register_stubs(cases: &mut Cases) {
             ("nop", "nop"),
         ],
         &bank[veneer..veneer + 4],
+    );
+    cases.check(
+        "addsub_rx",
+        &[
+            ("cmp_subs_addsub_ext", "cmp w3, w24, uxtb"),
+            ("cmp_subs_addsub_ext", "cmp w3, w24, uxth"),
+            ("add_addsub_ext", "add w4, w5, w6, uxth #2"),
+            ("subs_addsub_ext", "subs x7, x8, w9, sxtw #3"),
+        ],
+        |a| {
+            a.addsub_rx(false, true, true, 31, 3, 24, 0, 0);
+            a.addsub_rx(false, true, true, 31, 3, 24, 1, 0);
+            a.addsub_rx(false, false, false, 4, 5, 6, 1, 2);
+            a.addsub_rx(true, true, true, 7, 8, 9, 6, 3);
+        },
     );
 }

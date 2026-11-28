@@ -744,7 +744,99 @@ pub fn protect_native_subtree(dir: &Path) {
     let canon = resolve_canonical_host(dir);
     let mut set = protected_native().write().unwrap_or_else(|e| e.into_inner());
     push_unique_path(&mut set.subtrees, canon.clone());
+    push_missing_ancestors(&mut set, &canon);
     record_dir_file_inodes(&mut set, &canon, 0);
+}
+
+fn push_missing_ancestors(set: &mut ProtectedNativeSet, target: &Path) {
+    let mut cur = target.parent();
+    while let Some(anc) = cur {
+        if anc.as_os_str().is_empty() || std::fs::symlink_metadata(anc).is_ok() {
+            break;
+        }
+        push_unique_path(&mut set.files, anc.to_path_buf());
+        cur = anc.parent();
+    }
+}
+
+/// Register an individual host native file (such as a configured `[native_modules]` `.dylib`,
+/// even if placed inside an otherwise guest-writable game directory or not yet present on disk)
+/// as protected against guest VFS writes, truncation, renames, replacement, removal, and link
+/// aliases. Missing intermediate ancestor directories are also protected so guests cannot
+/// create symlinks or directories hijacking an uncreated path, while existing sibling files
+/// remain writable.
+pub fn protect_native_file(file_path: &Path) {
+    if file_path.as_os_str().is_empty() {
+        return;
+    }
+    let canon = resolve_canonical_host(file_path);
+    let parent_canon = resolve_parent_canonical_host(file_path);
+    let mut set = protected_native().write().unwrap_or_else(|e| e.into_inner());
+    push_unique_path(&mut set.files, canon.clone());
+    push_unique_path(&mut set.files, parent_canon.clone());
+    push_missing_ancestors(&mut set, &canon);
+    push_missing_ancestors(&mut set, &parent_canon);
+    if let Some(di) = file_dev_ino(file_path, true) {
+        push_unique_inode(&mut set.inodes, di);
+    }
+    if let Some(di) = file_dev_ino(file_path, false) {
+        push_unique_inode(&mut set.inodes, di);
+    }
+}
+
+/// Serialize all currently protected native files, protected subtrees, and native-module
+/// authoritative DLL claims for propagation across `CreateProcessW` -> child `port-runner`
+/// (so guest-spawned children cannot mutate explicit `--manifest` files, configured
+/// `[native_modules]` dylibs, or transitive dependencies, AND fail closed instead of
+/// falling back to guest PEs or compiled-in offline builtins for claimed DLLs).
+pub fn encode_protected_native() -> String {
+    let set = protected_native().read().unwrap_or_else(|e| e.into_inner());
+    let auth_dlls = crate::native_authoritative_dlls_snapshot();
+    let mut pairs: Vec<(String, String)> =
+        Vec::with_capacity(set.files.len() + set.subtrees.len() + auth_dlls.len());
+    for f in &set.files {
+        pairs.push(("F".to_string(), f.to_string_lossy().into_owned()));
+    }
+    for d in &set.subtrees {
+        pairs.push(("D".to_string(), d.to_string_lossy().into_owned()));
+    }
+    for dll in auth_dlls {
+        pairs.push(("N".to_string(), dll));
+    }
+    crate::process::encode_env_list(&pairs)
+}
+
+/// Apply a serialized protected-native list produced by [`encode_protected_native`] into
+/// this process's `ProtectedNativeSet` and authoritative native-module tombstone set,
+/// returning the number of entries registered.
+pub fn apply_encoded_protected_native(raw: &str) -> usize {
+    let Some(pairs) = crate::process::decode_env_list(raw) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for (kind, path_str) in pairs {
+        if path_str.is_empty() {
+            continue;
+        }
+        match kind.as_str() {
+            "F" => {
+                protect_native_file(Path::new(&path_str));
+                count += 1;
+            }
+            "D" => {
+                protect_native_subtree(Path::new(&path_str));
+                count += 1;
+            }
+            "N" => {
+                crate::mark_native_authoritative_dll(&path_str, true);
+                crate::clear_export_overrides_for_dll(&path_str);
+                crate::replace_extra_builtin_dll(&path_str, None);
+                count += 1;
+            }
+            _ => {}
+        }
+    }
+    count
 }
 
 /// True if `host` (following symlinks or via its canonical parent or inode) targets a
@@ -862,18 +954,30 @@ pub(crate) mod tests {
 
     pub(crate) struct ProtectedNativeTestGuard {
         prev: ProtectedNativeSet,
+        prev_auth: std::collections::HashSet<String>,
         mount_key: Option<String>,
     }
 
     impl Drop for ProtectedNativeTestGuard {
         fn drop(&mut self) {
             *protected_native().write().unwrap_or_else(|e| e.into_inner()) = self.prev.clone();
+            crate::restore_native_authoritative_dlls_for_test(self.prev_auth.clone());
             if let Some(ref key) = self.mount_key {
                 let mut m = MOUNTS.write().unwrap();
                 m.retain(|x| &x.key != key);
                 drop(m);
                 path_cache().write().unwrap().clear();
             }
+        }
+    }
+
+    pub(crate) fn snapshot_protected_native_for_test() -> ProtectedNativeTestGuard {
+        let prev = protected_native().read().unwrap_or_else(|e| e.into_inner()).clone();
+        let prev_auth = crate::snapshot_native_authoritative_dlls_for_test();
+        ProtectedNativeTestGuard {
+            prev,
+            prev_auth,
+            mount_key: None,
         }
     }
 
@@ -885,8 +989,13 @@ pub(crate) mod tests {
         let key = normalize(mount_prefix).trim_end_matches('\\').to_ascii_uppercase();
         add_mount(mount_prefix, mount_host);
         let prev = protected_native().read().unwrap_or_else(|e| e.into_inner()).clone();
+        let prev_auth = crate::snapshot_native_authoritative_dlls_for_test();
         protect_native_runner(exe_path);
-        ProtectedNativeTestGuard { prev, mount_key: Some(key) }
+        ProtectedNativeTestGuard {
+            prev,
+            prev_auth,
+            mount_key: Some(key),
+        }
     }
 
     #[test]

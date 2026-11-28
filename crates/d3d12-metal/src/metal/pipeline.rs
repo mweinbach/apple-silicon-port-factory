@@ -7,6 +7,7 @@ mod dxil_hk;
 mod graphics;
 mod opts;
 mod reflection;
+mod slot_plan;
 
 #[cfg(test)]
 mod tests;
@@ -48,6 +49,10 @@ pub use opts::{
     SHADER_PSO_OPT_V2_SALT,
 };
 pub(crate) use reflection::ShaderStageSummary;
+pub(crate) use slot_plan::{
+    dedup_keys_into, next_pso_uid, slot_bloom_bit, CompactIncrementalOutcome, PlansRef, SlotPlan,
+    StageSlotPlans,
+};
 pub use reflection::{
     metallib_res_desc_heap_unused, msc_resource_usages, msc_stage_may_read_cbv_from_reflection,
     msc_used_resources, shader_uses_uav, shader_writes_buf_uav, shader_writes_uav,

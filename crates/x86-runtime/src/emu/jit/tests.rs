@@ -306,6 +306,8 @@ fn sys_state_arm64_emitter_encodes_all_ops_with_zero_relocs() {
         lookup_rip_ic: 0x1104,
         lookup_jmp_ic: 0x1204,
         lookup_call_ic: 0x1304,
+        plain_call_ic: 0x1340,
+        plain_jmp_ic: 0x1240,
         ras_miss_ic: 0x1504,
     };
 
@@ -323,6 +325,7 @@ fn sys_state_arm64_emitter_encodes_all_ops_with_zero_relocs() {
                     k: 1,
                     host: false,
                     wr: [0; BLK_MAX_INSNS],
+                    has_wr: false,
                     term: Term::Fall(ins.next_ip()),
                     target_host: false,
                     lazy: false,
@@ -441,6 +444,8 @@ fn indirect_branch_ic_emitter_encodes_zero_relocs_and_uses_ic_table() {
         lookup_rip_ic: 0x1104,
         lookup_jmp_ic: 0x1204,
         lookup_call_ic: 0x1304,
+        plain_call_ic: 0x1340,
+        plain_jmp_ic: 0x1240,
         host_xfer: 0x1400,
         ras_miss: 0x1500,
         ras_miss_ic: 0x1504,
@@ -478,6 +483,7 @@ fn indirect_branch_ic_emitter_encodes_zero_relocs_and_uses_ic_table() {
                 k: 1,
                 host: false,
                 wr: [0; BLK_MAX_INSNS],
+                has_wr: false,
                 term,
                 target_host: false,
                 lazy: false,
