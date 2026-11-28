@@ -162,13 +162,6 @@ pub fn install_depot_downloader(install_dir: Option<&Path>) -> Result<PathBuf> {
 
     set_executable_mode(&bin_path)?;
 
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine", &target_dir.to_string_lossy()])
-            .status();
-    }
-
     // Best-effort symlink into ~/.local/bin/DepotDownloader when using default install dir.
     if install_dir.is_none() {
         let local_bin = home.join(".local/bin");
@@ -538,6 +531,7 @@ pub fn port_steam_game(workspace_root: &Path, opts: &SteamPortOptions) -> Result
         bundle_shader_cache_from: None,
         pso_manifest_from: None,
         prewarm_host_pso_cache: opts.precompile_shaders,
+        codesign_identity: None,
     };
     convert_steam_game(workspace_root, &convert_opts)?;
 
@@ -827,9 +821,6 @@ pub fn export_app_bundle(app_path: &Path, dest: &Path, force: bool) -> Result<Pa
 
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine", &dest_app.to_string_lossy()])
-            .status();
         match verify_bundle_codesign_fast(&dest_app, true) {
             Ok(res) if !res.passed => {
                 eprintln!(

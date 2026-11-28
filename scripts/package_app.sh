@@ -111,6 +111,8 @@ cat > "$CONTENTS_DIR/Info.plist" << EOF
     </dict>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>Alan Wake 2 needs access to the external drive where the app bundle and game files are stored in order to load game assets, shaders, and precompiled code.</string>
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
 </dict>
@@ -162,9 +164,6 @@ APP_DIR="$(cd "$CONTENTS_DIR/.." && pwd)"
     echo "================================================================================"
 } >> "$LOG_FILE" 2>&1
 
-# Strip Gatekeeper quarantine xattrs on executables/dylibs if copied from another Mac/drive
-xattr -dr com.apple.quarantine "$MACOS_DIR" "$CONTENTS_DIR/Frameworks" 2>/dev/null || true
-
 export PORT_MANIFEST="${PORT_MANIFEST:-$CONTENTS_DIR/Resources/game.toml}"
 export PORT_SHADER_CACHE_FALLBACK="${PORT_SHADER_CACHE_FALLBACK:-$CONTENTS_DIR/Resources/ShaderCache}"
 export PORT_SHADER_MANIFEST_FALLBACK="${PORT_SHADER_MANIFEST_FALLBACK:-$CONTENTS_DIR/Resources/ShaderCache/manifest}"
@@ -191,13 +190,6 @@ fi
 
 if [ "$STATUS" -ne 0 ]; then
     echo "[wrapper] aw2-loader exited with status $STATUS at $(date '+%Y-%m-%d %H:%M:%S %z')" >> "$LOG_FILE"
-    if [ "${AW2_HEADLESS:-0}" != "1" ]; then
-        TAIL_MSG="$(tail -n 15 "$LOG_FILE" 2>/dev/null | tr '"' "'" | tr '\\' '/')"
-        BUTTON="$(/usr/bin/osascript -e "button returned of (display alert \"Alan Wake 2 Failed to Boot (exit $STATUS)\" message \"Log saved to:\n$LOG_FILE\n\nRecent log output:\n$TAIL_MSG\" as critical buttons {\"Show Log\", \"OK\"} default button \"Show Log\")" 2>/dev/null || true)"
-        if [ "$BUTTON" = "Show Log" ]; then
-            open -a Console "$LOG_FILE" 2>/dev/null || open -e "$LOG_FILE" 2>/dev/null || true
-        fi
-    fi
 fi
 exit "$STATUS"
 WRAPEOF
@@ -318,13 +310,38 @@ if [[ -d "$SHADER_SRC" ]]; then
 fi
 
 echo "[6/6] Codesigning bundle Mach-O binaries..."
+SIGN_ID="${PORT_CODESIGN_IDENTITY:--}"
+ENT_TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$ENT_TMP_DIR"' EXIT
+RUNTIME_ENT="$ENT_TMP_DIR/runtime.entitlements"
+cat > "$RUNTIME_ENT" << 'ENTEOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+</dict>
+</plist>
+ENTEOF
+
+SIGN_EXEC_FLAGS=()
+SIGN_LIB_FLAGS=()
+if [[ "$SIGN_ID" != "-" ]]; then
+    SIGN_EXEC_FLAGS+=(--options runtime)
+    if [[ "$SIGN_ID" == *"Developer ID"* ]]; then
+        SIGN_EXEC_FLAGS+=(--timestamp)
+        SIGN_LIB_FLAGS+=(--timestamp)
+    fi
+fi
+
 for dylib in "$FRAMEWORKS_DIR"/*.dylib; do
-    [[ -f "$dylib" ]] && codesign --force --sign - "$dylib"
+    [[ -f "$dylib" ]] && codesign --force --sign "$SIGN_ID" "${SIGN_LIB_FLAGS[@]}" "$dylib"
 done
-codesign --force --sign - "$MACOS_DIR/dxil-metald"
-codesign --force --sign - "$MACOS_DIR/aw2-loader"
-codesign --force --sign - "$APP_BUNDLE"
-echo "Built self-contained macOS app bundle: $APP_BUNDLE"
+codesign --force --sign "$SIGN_ID" "${SIGN_EXEC_FLAGS[@]}" "$MACOS_DIR/dxil-metald"
+codesign --force --sign "$SIGN_ID" "${SIGN_EXEC_FLAGS[@]}" --entitlements "$RUNTIME_ENT" "$MACOS_DIR/aw2-loader"
+codesign --force --sign "$SIGN_ID" "${SIGN_EXEC_FLAGS[@]}" --entitlements "$RUNTIME_ENT" "$APP_BUNDLE"
+echo "Built self-contained macOS app bundle: $APP_BUNDLE (signing identity: $SIGN_ID)"
 
 if [[ -n "$COPY_TO" ]]; then
     if [[ "$COPY_TO" == *.app ]]; then
@@ -346,7 +363,7 @@ if [[ -n "$COPY_TO" ]]; then
             mkdir -p "$DEST_APP/Contents/Resources/symbols"
             COPYFILE_DISABLE=1 rsync -rlptDW --inplace --modify-window=2 "$APP_BUNDLE/Contents/Resources/symbols/" "$DEST_APP/Contents/Resources/symbols/"
         fi
-        codesign --force --sign - "$DEST_APP"
+        codesign --force --sign "$SIGN_ID" "${SIGN_EXEC_FLAGS[@]}" --entitlements "$RUNTIME_ENT" "$DEST_APP"
     else
         COPYFILE_DISABLE=1 rsync -rlptDW --inplace --modify-window=2 "$APP_BUNDLE/" "$DEST_APP/"
     fi

@@ -10,7 +10,9 @@
 //! - Run `bundle-verify` inline, launch `.app` bundles, reveal in Finder, and export to
 //!   any mounted external SSD under `/Volumes/`
 
-use crate::bundle_common::{codesign_ad_hoc, set_executable_mode};
+use crate::bundle_common::{
+    codesign_macos_target, resolve_macos_codesign_identity, set_executable_mode, MacOsSignOptions,
+};
 use crate::steam_library::{
     default_apps_dir, find_depot_downloader, generate_info_plist, list_external_volumes,
     list_packaged_bundles, sanitize_game_title, scan_all_steam_libraries, verify_app_bundle,
@@ -338,8 +340,10 @@ pub fn build_launcher_app_bundle(workspace_root: &Path, out_app: &Path) -> Resul
     {
         // Sign nested helper binaries first, then sign the `.app` bundle once (signing the
         // bundle signs `CFBundleExecutable` and seals `CodeResources` in a single pass).
-        codesign_ad_hoc(&macos.join("port-factory"));
-        codesign_ad_hoc(out_app);
+        let sign_id = resolve_macos_codesign_identity(None)?;
+        let sign_opts = MacOsSignOptions::for_identity(&sign_id);
+        codesign_macos_target(&macos.join("port-factory"), &sign_opts, None, true)?;
+        codesign_macos_target(out_app, &sign_opts, None, true)?;
     }
 
     Ok(out_app.to_path_buf())

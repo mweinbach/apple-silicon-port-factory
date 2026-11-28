@@ -745,7 +745,10 @@ fn writes_steam_browser_html_from_template() {
 #[cfg(unix)]
 #[test]
 fn copy_game_payload_produces_bundle_passing_external_symlinks_check() {
-    use crate::bundle_common::{codesign_ad_hoc, copy_game_payload};
+    use crate::bundle_common::{
+        codesign_macos_target, copy_game_payload, generate_macos_runtime_entitlements_plist,
+        MacOsSignOptions,
+    };
     use std::os::unix::fs::symlink;
 
     let root = make_temp_dir("copy_game_symlinks_bundle");
@@ -884,12 +887,22 @@ fn copy_game_payload_produces_bundle_passing_external_symlinks_check() {
         b"GAME_ASSET"
     );
 
-    codesign_ad_hoc(&stub_dylib);
-    codesign_ad_hoc(&macos_dir.join("dxil-metald"));
-    codesign_ad_hoc(&macos_dir.join("port-runner"));
-    codesign_ad_hoc(&app_dir);
+    let ent_path = root.path().join("runtime.entitlements");
+    fs::write(&ent_path, generate_macos_runtime_entitlements_plist()).unwrap();
+    let sign_opts = MacOsSignOptions::for_identity("-");
+    codesign_macos_target(&stub_dylib, &sign_opts, None, false).unwrap();
+    codesign_macos_target(&macos_dir.join("dxil-metald"), &sign_opts, None, true).unwrap();
+    codesign_macos_target(
+        &macos_dir.join("port-runner"),
+        &sign_opts,
+        Some(&ent_path),
+        true,
+    )
+    .unwrap();
+    codesign_macos_target(&app_dir, &sign_opts, Some(&ent_path), true).unwrap();
 
-    // Fresh `--copy-game` bundle must pass `game_payload`, `external_symlinks`, and `codesign`.
+    // Fresh `--copy-game` bundle must pass `game_payload`, `external_symlinks`, `codesign`,
+    // `privacy_usage_descriptions`, `entitlements`, and `no_quarantine_stripping`.
     let report = verify_app_bundle(&app_dir).unwrap();
     let check_status = |rep: &BundleVerifyReport, name: &str| {
         rep.checks
@@ -907,13 +920,33 @@ fn copy_game_payload_produces_bundle_passing_external_symlinks_check() {
         "external_symlinks failed: {:?}",
         check_status(&report, "external_symlinks")
     );
-    #[cfg(target_os = "macos")]
     assert_eq!(
-        check_status(&report, "codesign").map(|(s, _)| s),
+        check_status(&report, "privacy_usage_descriptions").map(|(s, _)| s),
         Some(BundleCheckStatus::Pass),
-        "codesign failed: {:?}",
-        check_status(&report, "codesign")
+        "privacy_usage_descriptions failed: {:?}",
+        check_status(&report, "privacy_usage_descriptions")
     );
+    assert_eq!(
+        check_status(&report, "no_quarantine_stripping").map(|(s, _)| s),
+        Some(BundleCheckStatus::Pass),
+        "no_quarantine_stripping failed: {:?}",
+        check_status(&report, "no_quarantine_stripping")
+    );
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            check_status(&report, "codesign").map(|(s, _)| s),
+            Some(BundleCheckStatus::Pass),
+            "codesign failed: {:?}",
+            check_status(&report, "codesign")
+        );
+        assert_eq!(
+            check_status(&report, "entitlements").map(|(s, _)| s),
+            Some(BundleCheckStatus::Pass),
+            "entitlements failed: {:?}",
+            check_status(&report, "entitlements")
+        );
+    }
 
     // `bundle-verify`'s `external_symlinks` check must keep failing if escaping or dangling links
     // make it into the bundle.
@@ -1429,6 +1462,7 @@ fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
             bundle_shader_cache_from: None,
             pso_manifest_from: None,
             prewarm_host_pso_cache: false,
+            codesign_identity: None,
         },
     )
     .unwrap();
@@ -1572,6 +1606,7 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
             bundle_shader_cache_from: None,
             pso_manifest_from: None,
             prewarm_host_pso_cache: false,
+            codesign_identity: None,
         },
     )
     .unwrap();
@@ -1858,4 +1893,229 @@ fn bundle_verify_checks_bundled_pso_manifest_integrity() {
         .expect("pso_manifest check must be present");
     assert_eq!(bad_check.status, BundleCheckStatus::Fail, "{bad_check:?}");
     assert!(bad_check.detail.contains("1 missing"), "{bad_check:?}");
+}
+
+#[test]
+fn bundle_verify_audits_privacy_usage_descriptions_and_quarantine_stripping() {
+    use super::verify::audit_info_plist_privacy_keys;
+
+    // 1. Generated Info.plist passes cleanly.
+    let good_plist = generate_info_plist("Sample Game", "SampleGame", "1");
+    assert!(
+        audit_info_plist_privacy_keys(&good_plist).is_empty(),
+        "generated Info.plist should pass privacy audit: {:?}",
+        audit_info_plist_privacy_keys(&good_plist)
+    );
+
+    // 2. Missing NSRemovableVolumesUsageDescription fails.
+    let missing_rv = good_plist.replace("NSRemovableVolumesUsageDescription", "CFBundleUnusedKey");
+    let issues = audit_info_plist_privacy_keys(&missing_rv);
+    assert!(
+        issues.iter().any(|s| s.contains("missing NSRemovableVolumesUsageDescription")),
+        "{issues:?}"
+    );
+
+    // 3. Placeholder description fails.
+    let placeholder_plist = r#"<plist><dict>
+        <key>NSRemovableVolumesUsageDescription</key>
+        <string>TODO</string>
+    </dict></plist>"#;
+    let ph_issues = audit_info_plist_privacy_keys(placeholder_plist);
+    assert!(
+        ph_issues.iter().any(|s| s.contains("placeholder")),
+        "{ph_issues:?}"
+    );
+
+    // 3b. Non-string value after NSRemovableVolumesUsageDescription must not skip to a later string.
+    let non_string_plist = r#"<plist><dict>
+        <key>NSRemovableVolumesUsageDescription</key>
+        <true/>
+        <key>CFBundleName</key>
+        <string>Long Enough Sibling String Value</string>
+    </dict></plist>"#;
+    let non_str_issues = audit_info_plist_privacy_keys(non_string_plist);
+    assert!(
+        non_str_issues
+            .iter()
+            .any(|s| s.contains("missing NSRemovableVolumesUsageDescription")),
+        "{non_str_issues:?}"
+    );
+
+    // 4. Forbidden broad/unused privacy keys fail.
+    let broad_plist = good_plist.replace(
+        "</dict>",
+        "    <key>NSAppleEventsUsageDescription</key>\n    <string>Automation</string>\n    <key>NSDocumentsFolderUsageDescription</key>\n    <string>Docs</string>\n</dict>",
+    );
+    let broad_issues = audit_info_plist_privacy_keys(&broad_plist);
+    assert!(
+        broad_issues.iter().any(|s| s.contains("NSAppleEventsUsageDescription") && s.contains("NSDocumentsFolderUsageDescription")),
+        "{broad_issues:?}"
+    );
+
+    // 5. Generated launcher source contains zero quarantine-stripping code.
+    let launcher_src = generate_bundle_launcher_source(&BundleLauncherConfig {
+        clean_title: "Sample Game",
+        store: Some("steam"),
+        app_id: "12345",
+        steam_app_id: Some("12345"),
+        exe_rel: "Sample.exe",
+        image_base: 0x1_4000_0000,
+        size_of_image: 0x10000,
+        aot_fn_count: 0,
+        aot_dylib_name: "",
+        extra_aot_dylibs: &[],
+    });
+    let quarantine_attr = format!("{}{}", "com.apple.", "quarantine");
+    assert!(
+        !launcher_src.contains(&quarantine_attr),
+        "generated launcher must not reference quarantine attribute"
+    );
+
+    // 6. `verify_app_bundle` catches quarantine-stripping scripts/binaries inside the bundle.
+    let tmp = make_temp_dir("verify_privacy_quarantine");
+    let app = tmp.path().join("CleanApp.app");
+    fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    fs::create_dir_all(app.join("Contents/Resources/AOT")).unwrap();
+    fs::write(app.join("Contents/Info.plist"), &good_plist).unwrap();
+    fs::write(app.join("Contents/Resources/AOT/clean_standalone_main.rs"), &launcher_src).unwrap();
+
+    let clean_rep = verify_app_bundle(&app).unwrap();
+    let find_check = |rep: &BundleVerifyReport, name: &str| {
+        rep.checks.iter().find(|c| c.name == name).cloned()
+    };
+    assert_eq!(
+        find_check(&clean_rep, "privacy_usage_descriptions").map(|c| c.status),
+        Some(BundleCheckStatus::Pass)
+    );
+    assert_eq!(
+        find_check(&clean_rep, "no_quarantine_stripping").map(|c| c.status),
+        Some(BundleCheckStatus::Pass)
+    );
+
+    // Inject a quarantine-stripping script in Contents/MacOS/ and verify failure.
+    let bad_script = app.join("Contents/MacOS/CleanApp");
+    fs::write(&bad_script, format!("#!/bin/sh\n/usr/bin/xattr -dr {quarantine_attr} \"$0\"\n")).unwrap();
+    let bad_rep = verify_app_bundle(&app).unwrap();
+    let q_check = find_check(&bad_rep, "no_quarantine_stripping").unwrap();
+    assert_eq!(q_check.status, BundleCheckStatus::Fail, "{q_check:?}");
+    assert!(q_check.detail.contains("Contents/MacOS/CleanApp"), "{q_check:?}");
+
+    // Replace with `xattr -c` script (without naming the quarantine attribute) and verify it still fails.
+    fs::write(&bad_script, "#!/bin/sh\nxattr -cr \"$0\"\n").unwrap();
+    let bad_rep2 = verify_app_bundle(&app).unwrap();
+    let q_check2 = find_check(&bad_rep2, "no_quarantine_stripping").unwrap();
+    assert_eq!(q_check2.status, BundleCheckStatus::Fail, "{q_check2:?}");
+}
+
+#[test]
+fn entitlements_policy_and_sign_options_enforce_narrow_macos_model() {
+    use super::verify::{
+        parse_codesign_metadata, parse_entitlement_keys, validate_target_entitlements,
+    };
+    use crate::bundle_common::{
+        generate_macos_runtime_entitlements_plist, resolve_macos_codesign_identity, MacOsSignOptions,
+    };
+
+    // Signing option matrix
+    let adhoc = MacOsSignOptions::for_identity("-");
+    assert!(adhoc.is_ad_hoc());
+    assert!(!adhoc.hardened_runtime);
+    assert!(!adhoc.timestamp);
+    assert!(adhoc.describe().contains("Open Anyway"));
+
+    let dev = MacOsSignOptions::for_identity("Apple Development: Example (TEAM123)");
+    assert!(!dev.is_ad_hoc());
+    assert!(dev.hardened_runtime);
+    assert!(!dev.timestamp);
+
+    let dev_id = MacOsSignOptions::for_identity("Developer ID Application: Example (TEAM123)");
+    assert!(!dev_id.is_ad_hoc());
+    assert!(dev_id.hardened_runtime);
+    assert!(dev_id.timestamp);
+    assert!(dev_id.describe().contains("notarytool"));
+
+    assert_eq!(resolve_macos_codesign_identity(Some("-")).unwrap(), "-");
+    assert!(resolve_macos_codesign_identity(Some("   ")).is_err());
+
+    // Generated runtime entitlements contain strictly com.apple.security.cs.allow-jit.
+    let gen_ent = generate_macos_runtime_entitlements_plist();
+    assert_eq!(
+        parse_entitlement_keys(gen_ent),
+        vec!["com.apple.security.cs.allow-jit".to_string()]
+    );
+
+    // Explicit <false/> entries are ignored.
+    let with_false = r#"<plist><dict>
+        <key>com.apple.security.cs.allow-jit</key><true/>
+        <key>com.apple.security.cs.disable-library-validation</key><false/>
+    </dict></plist>"#;
+    assert_eq!(
+        parse_entitlement_keys(with_false),
+        vec!["com.apple.security.cs.allow-jit".to_string()]
+    );
+
+    // Valid ad-hoc runtime + valid cert Hardened Runtime pass.
+    let adhoc_meta = parse_codesign_metadata(
+        "Executable=/tmp/Foo\nCodeDirectory v=20400 size=500 flags=0x2(adhoc) hashes=10+5\nSignature=adhoc\nTeamIdentifier=not set\n",
+    );
+    assert!(adhoc_meta.is_ad_hoc);
+    assert!(!adhoc_meta.hardened_runtime);
+    let allow_jit = vec!["com.apple.security.cs.allow-jit".to_string()];
+    assert!(
+        validate_target_entitlements("port-runner", true, true, false, &adhoc_meta, &allow_jit)
+            .is_empty()
+    );
+    assert!(
+        validate_target_entitlements("dxil-metald", true, false, true, &adhoc_meta, &[]).is_empty()
+    );
+
+    let cert_hr_meta = parse_codesign_metadata(
+        "Executable=/tmp/Foo\nCodeDirectory v=20500 size=500 flags=0x10000(runtime) hashes=10+5\nAuthority=Developer ID Application: Example\nTimestamp=Nov 28, 2026\nTeamIdentifier=TEAM123\n",
+    );
+    assert!(!cert_hr_meta.is_ad_hoc);
+    assert!(cert_hr_meta.hardened_runtime);
+    assert!(cert_hr_meta.has_timestamp);
+    assert!(
+        validate_target_entitlements("port-runner", true, true, false, &cert_hr_meta, &allow_jit)
+            .is_empty()
+    );
+
+    // Reject missing allow-jit on port-runner.
+    let missing_jit =
+        validate_target_entitlements("port-runner", true, true, false, &adhoc_meta, &[]);
+    assert!(missing_jit.iter().any(|s| s.contains("allow-jit")), "{missing_jit:?}");
+
+    // Reject broad/forbidden entitlements.
+    let broad = vec![
+        "com.apple.security.cs.allow-jit".to_string(),
+        "com.apple.security.cs.disable-library-validation".to_string(),
+        "com.apple.security.files.all".to_string(),
+        "com.apple.security.personal-information.location".to_string(),
+    ];
+    let broad_errs =
+        validate_target_entitlements("port-runner", true, true, false, &cert_hr_meta, &broad);
+    assert!(broad_errs.iter().any(|s| s.contains("disable-library-validation")), "{broad_errs:?}");
+    assert!(broad_errs.iter().any(|s| s.contains("files.all")), "{broad_errs:?}");
+    assert!(broad_errs.iter().any(|s| s.contains("personal-information.location")), "{broad_errs:?}");
+
+    // Reject entitlements on dxil-metald helper.
+    let helper_errs =
+        validate_target_entitlements("dxil-metald", true, false, true, &adhoc_meta, &allow_jit);
+    assert!(!helper_errs.is_empty(), "dxil-metald must reject allow-jit");
+
+    // Reject ad-hoc + Hardened Runtime mismatch (breaks dlopen of bundled dylibs).
+    let adhoc_hr_meta = parse_codesign_metadata(
+        "CodeDirectory v=20500 size=500 flags=0x10002(adhoc,runtime)\nSignature=adhoc\n",
+    );
+    let mismatch_adhoc =
+        validate_target_entitlements("port-runner", true, true, false, &adhoc_hr_meta, &allow_jit);
+    assert!(mismatch_adhoc.iter().any(|s| s.contains("Library Validation")), "{mismatch_adhoc:?}");
+
+    // Reject cert-signed executable without Hardened Runtime.
+    let cert_no_hr_meta = parse_codesign_metadata(
+        "CodeDirectory v=20400 size=500 flags=0x0(none)\nAuthority=Developer ID Application: Example\n",
+    );
+    let mismatch_cert =
+        validate_target_entitlements("port-runner", true, true, false, &cert_no_hr_meta, &allow_jit);
+    assert!(mismatch_cert.iter().any(|s| s.contains("without Hardened Runtime")), "{mismatch_cert:?}");
 }

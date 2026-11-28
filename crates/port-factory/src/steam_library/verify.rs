@@ -175,6 +175,24 @@ pub fn verify_app_bundle_with_options(
                 bundle_executable.as_deref().unwrap_or("<missing>")
             ),
         );
+
+        let privacy_issues = audit_info_plist_privacy_keys(&plist_xml);
+        if privacy_issues.is_empty() {
+            push(
+                &mut checks,
+                "privacy_usage_descriptions",
+                BundleCheckStatus::Pass,
+                "NSRemovableVolumesUsageDescription present; zero broad/unused TCC usage descriptions"
+                    .to_string(),
+            );
+        } else {
+            push(
+                &mut checks,
+                "privacy_usage_descriptions",
+                BundleCheckStatus::Fail,
+                privacy_issues.join("; "),
+            );
+        }
     }
 
     // 2. Core executables
@@ -719,6 +737,44 @@ pub fn verify_app_bundle_with_options(
                 format!("could not invoke codesign: {e:#}"),
             ),
         }
+
+        // 7b. Entitlements & Hardened Runtime hygiene audit on `.app`, runtime binary,
+        //     `dxil-metald`, and bundled dylibs.
+        let runtime_bin = if has_port_runner {
+            Some((&runner_path, "Contents/MacOS/port-runner"))
+        } else if aw2_runner_path.is_file() {
+            Some((&aw2_runner_path, "Contents/MacOS/aw2-loader"))
+        } else {
+            None
+        };
+        let (ent_status, ent_detail) = audit_bundle_entitlements_macos(
+            app_path,
+            runtime_bin,
+            shaderd_path.is_file().then_some(&shaderd_path),
+            &frameworks_dir,
+        );
+        push(&mut checks, "entitlements", ent_status, ent_detail);
+    }
+
+    // 7c. Zero quarantine-stripping code or scripts shipped inside the `.app` bundle.
+    let quarantine_hits = scan_bundle_for_quarantine_stripping(app_path);
+    if quarantine_hits.is_empty() {
+        push(
+            &mut checks,
+            "no_quarantine_stripping",
+            BundleCheckStatus::Pass,
+            "zero quarantine-stripping code or scripts inside bundle".to_string(),
+        );
+    } else {
+        push(
+            &mut checks,
+            "no_quarantine_stripping",
+            BundleCheckStatus::Fail,
+            format!(
+                "found forbidden quarantine-stripping reference(s) in: {}",
+                quarantine_hits.join("; ")
+            ),
+        );
     }
 
     // 8. Live `env_clear()` cold-launch checks
@@ -852,4 +908,563 @@ pub fn format_bundle_verify_report(report: &BundleVerifyReport) -> String {
     };
     out.push_str(&format!("Result: {verdict}\n"));
     out
+}
+
+/// Broad or unused macOS TCC privacy usage-description keys that universal game bundles
+/// must never declare.
+const FORBIDDEN_PLIST_PRIVACY_KEYS: &[&str] = &[
+    "NSSystemAdministrationUsageDescription",
+    "NSAppleEventsUsageDescription",
+    "NSAppDataUsageDescription",
+    "NSCameraUsageDescription",
+    "NSMicrophoneUsageDescription",
+    "NSDocumentsFolderUsageDescription",
+    "NSDesktopFolderUsageDescription",
+    "NSDownloadsFolderUsageDescription",
+    "NSContactsUsageDescription",
+    "NSCalendarsUsageDescription",
+    "NSRemindersUsageDescription",
+    "NSPhotoLibraryUsageDescription",
+    "NSLocationUsageDescription",
+    "NSLocationAlwaysUsageDescription",
+    "NSLocationWhenInUseUsageDescription",
+    "NSLocationAlwaysAndWhenInUseUsageDescription",
+];
+
+/// Extract all `<key>...</key>` names from an XML property list.
+pub(crate) fn extract_plist_keys(plist_xml: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut rest = plist_xml;
+    while let Some(start) = rest.find("<key>") {
+        let after = &rest[start + "<key>".len()..];
+        let Some(end) = after.find("</key>") else {
+            break;
+        };
+        keys.push(after[..end].trim().to_string());
+        rest = &after[end + "</key>".len()..];
+    }
+    keys
+}
+
+/// Extract the `<string>...</string>` value immediately following `<key>{key}</key>`
+/// (without skipping across sibling XML tags).
+fn extract_immediate_plist_string(plist_xml: &str, key: &str) -> Option<String> {
+    let needle = format!("<key>{key}</key>");
+    let pos = plist_xml.find(&needle)?;
+    let after_key = plist_xml[pos + needle.len()..].trim_start();
+    let after_open = after_key.strip_prefix("<string>")?;
+    let end = after_open.find("</string>")?;
+    Some(after_open[..end].trim().to_string())
+}
+
+/// Audit an `Info.plist` for macOS privacy usage-description hygiene:
+/// - requires a real, non-placeholder `NSRemovableVolumesUsageDescription`
+/// - forbids broad or unused privacy keys (AppleEvents, Camera, Microphone, Documents, etc.)
+pub(crate) fn audit_info_plist_privacy_keys(plist_xml: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    match extract_immediate_plist_string(plist_xml, "NSRemovableVolumesUsageDescription") {
+        None => issues.push("missing NSRemovableVolumesUsageDescription in Contents/Info.plist".to_string()),
+        Some(desc) => {
+            let trimmed = desc.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            let is_placeholder = trimmed.len() < 12
+                || matches!(
+                    lower.as_str(),
+                    "todo" | "tbd" | "fixme" | "placeholder" | "example" | "..."
+                )
+                || lower.starts_with("todo:")
+                || lower.contains("placeholder");
+            if is_placeholder {
+                issues.push(format!(
+                    "NSRemovableVolumesUsageDescription is empty or placeholder ({trimmed:?})"
+                ));
+            }
+        }
+    }
+
+    let keys = extract_plist_keys(plist_xml);
+    let mut forbidden_found: Vec<String> = keys
+        .into_iter()
+        .filter(|k| FORBIDDEN_PLIST_PRIVACY_KEYS.contains(&k.as_str()))
+        .collect();
+    forbidden_found.sort();
+    forbidden_found.dedup();
+    if !forbidden_found.is_empty() {
+        issues.push(format!(
+            "forbidden broad/unused privacy plist key(s): {}",
+            forbidden_found.join(", ")
+        ));
+    }
+    issues
+}
+
+/// Parsed signature metadata from `codesign -dvv <target>` stderr.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CodesignMetadata {
+    pub is_ad_hoc: bool,
+    pub authority: Option<String>,
+    pub team_identifier: Option<String>,
+    pub hardened_runtime: bool,
+    pub has_timestamp: bool,
+}
+
+/// Parse signature mode, authority, Hardened Runtime flag, and timestamp from `codesign -dvv` stderr.
+pub(crate) fn parse_codesign_metadata(stderr: &str) -> CodesignMetadata {
+    let mut meta = CodesignMetadata::default();
+    for raw in stderr.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("Signature=") {
+            if rest.trim().eq_ignore_ascii_case("adhoc") {
+                meta.is_ad_hoc = true;
+            }
+        } else if let Some(rest) = line.strip_prefix("Authority=") {
+            if meta.authority.is_none() {
+                let val = rest.trim();
+                if !val.is_empty() {
+                    meta.authority = Some(val.to_string());
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("TeamIdentifier=") {
+            let val = rest.trim();
+            if !val.is_empty() && !val.eq_ignore_ascii_case("not set") {
+                meta.team_identifier = Some(val.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("Timestamp=") {
+            if !rest.trim().is_empty() && !rest.trim().eq_ignore_ascii_case("none") {
+                meta.has_timestamp = true;
+            }
+        } else if line.starts_with("CodeDirectory ") {
+            if let Some(flags_pos) = line.find("flags=") {
+                let after = &line[flags_pos + "flags=".len()..];
+                if let (Some(lp), Some(rp)) = (after.find('('), after.find(')')) {
+                    if rp > lp {
+                        for tok in after[lp + 1..rp].split(',') {
+                            let t = tok.trim();
+                            if t == "runtime" {
+                                meta.hardened_runtime = true;
+                            } else if t == "adhoc" {
+                                meta.is_ad_hoc = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if meta.authority.is_none() && !meta.is_ad_hoc {
+        meta.is_ad_hoc = true;
+    }
+    meta
+}
+
+/// Extract granted entitlement keys from XML emitted by `codesign -d --entitlements :-`.
+/// Keys explicitly set to `<false/>` are ignored.
+pub(crate) fn parse_entitlement_keys(xml: &str) -> Vec<String> {
+    let mut granted = Vec::new();
+    let mut rest = xml;
+    while let Some(k_start) = rest.find("<key>") {
+        let after_key = &rest[k_start + "<key>".len()..];
+        let Some(k_end) = after_key.find("</key>") else {
+            break;
+        };
+        let key = after_key[..k_end].trim().to_string();
+        let after_val_ws = after_key[k_end + "</key>".len()..].trim_start();
+        let is_false = after_val_ws.starts_with("<false/>") || after_val_ws.starts_with("<false />");
+        if !key.is_empty() && !is_false {
+            granted.push(key);
+        }
+        rest = after_val_ws;
+    }
+    granted
+}
+
+const FORBIDDEN_ENTITLEMENTS_EXACT: &[&str] = &[
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.cs.allow-dyld-environment-variables",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.debugger",
+    "com.apple.security.automation.apple-events",
+    "com.apple.security.device.camera",
+    "com.apple.security.device.microphone",
+    "com.apple.security.device.audio-input",
+    "com.apple.security.files.all",
+    "com.apple.private.app-sandbox.unquarantine",
+    "com.apple.security.private.app-sandbox.unquarantine",
+];
+
+const FORBIDDEN_ENTITLEMENT_PREFIXES: &[&str] = &[
+    "com.apple.security.personal-information.",
+    "com.apple.security.temporary-exception.",
+    "com.apple.private.tcc.",
+    "com.apple.security.private.tcc.",
+];
+
+const ALLOW_JIT_ENTITLEMENT: &str = "com.apple.security.cs.allow-jit";
+
+fn is_forbidden_entitlement(key: &str) -> bool {
+    FORBIDDEN_ENTITLEMENTS_EXACT.contains(&key)
+        || FORBIDDEN_ENTITLEMENT_PREFIXES
+            .iter()
+            .any(|pfx| key.starts_with(pfx))
+}
+
+/// Validate a single signed target's entitlements and Hardened Runtime consistency.
+pub(crate) fn validate_target_entitlements(
+    label: &str,
+    is_executable: bool,
+    require_allow_jit: bool,
+    forbid_all_entitlements: bool,
+    meta: &CodesignMetadata,
+    granted_keys: &[String],
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    for key in granted_keys {
+        if is_forbidden_entitlement(key) {
+            issues.push(format!("{label}: forbidden entitlement {key}"));
+        }
+    }
+    if forbid_all_entitlements {
+        let non_forbidden: Vec<&String> = granted_keys
+            .iter()
+            .filter(|k| !is_forbidden_entitlement(k))
+            .collect();
+        if !non_forbidden.is_empty() {
+            issues.push(format!(
+                "{label}: unexpected entitlement(s) on helper/library ({})",
+                non_forbidden
+                    .into_iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+    } else if require_allow_jit {
+        if !granted_keys.iter().any(|k| k == ALLOW_JIT_ENTITLEMENT) {
+            issues.push(format!(
+                "{label}: missing required {ALLOW_JIT_ENTITLEMENT} entitlement"
+            ));
+        }
+        let unexpected: Vec<&str> = granted_keys
+            .iter()
+            .map(String::as_str)
+            .filter(|k| *k != ALLOW_JIT_ENTITLEMENT && !is_forbidden_entitlement(k))
+            .collect();
+        if !unexpected.is_empty() {
+            issues.push(format!(
+                "{label}: unexpected non-minimal entitlement(s): {}",
+                unexpected.join(", ")
+            ));
+        }
+    }
+
+    if is_executable {
+        if !meta.is_ad_hoc && !meta.hardened_runtime {
+            issues.push(format!(
+                "{label}: signed with certificate ({}) without Hardened Runtime (--options runtime)",
+                meta.authority.as_deref().unwrap_or("unknown")
+            ));
+        }
+        if meta.is_ad_hoc && meta.hardened_runtime {
+            issues.push(format!(
+                "{label}: ad-hoc signature has Hardened Runtime (--options runtime) enabled, which breaks dlopen of bundled dylibs under Library Validation"
+            ));
+        }
+    }
+    issues
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_target_codesign(path: &Path) -> Result<(CodesignMetadata, Vec<String>), String> {
+    let meta_out = Command::new("codesign")
+        .args(["-dvv", &path.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("failed to run codesign -dvv: {e}"))?;
+    if !meta_out.status.success() {
+        return Err(format!(
+            "unsigned or invalid signature ({})",
+            String::from_utf8_lossy(&meta_out.stderr).trim()
+        ));
+    }
+    let meta = parse_codesign_metadata(&String::from_utf8_lossy(&meta_out.stderr));
+
+    let ent_out = Command::new("codesign")
+        .args(["-d", "--entitlements", ":-", &path.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("failed to run codesign -d --entitlements: {e}"))?;
+    if !ent_out.status.success() {
+        return Err(format!(
+            "codesign -d --entitlements failed ({})",
+            String::from_utf8_lossy(&ent_out.stderr).trim()
+        ));
+    }
+    let ent_xml = String::from_utf8_lossy(&ent_out.stdout);
+    let granted = parse_entitlement_keys(&ent_xml);
+    Ok((meta, granted))
+}
+
+#[cfg(target_os = "macos")]
+fn audit_bundle_entitlements_macos(
+    app_path: &Path,
+    runtime_bin: Option<(&PathBuf, &str)>,
+    shaderd_path: Option<&PathBuf>,
+    frameworks_dir: &Path,
+) -> (BundleCheckStatus, String) {
+    let mut issues = Vec::new();
+    let mut app_meta: Option<CodesignMetadata> = None;
+
+    match inspect_target_codesign(app_path) {
+        Ok((meta, granted)) => {
+            issues.extend(validate_target_entitlements(
+                "bundle",
+                true,
+                true,
+                false,
+                &meta,
+                &granted,
+            ));
+            app_meta = Some(meta);
+        }
+        Err(e) => issues.push(format!("bundle: {e}")),
+    }
+
+    if let Some((bin, label)) = runtime_bin {
+        if is_macho_file(bin) {
+            match inspect_target_codesign(bin) {
+                Ok((meta, granted)) => {
+                    issues.extend(validate_target_entitlements(
+                        label,
+                        true,
+                        true,
+                        false,
+                        &meta,
+                        &granted,
+                    ));
+                }
+                Err(e) => issues.push(format!("{label}: {e}")),
+            }
+        }
+    }
+
+    if let Some(shaderd) = shaderd_path {
+        if is_macho_file(shaderd) {
+            match inspect_target_codesign(shaderd) {
+                Ok((meta, granted)) => {
+                    issues.extend(validate_target_entitlements(
+                        "Contents/MacOS/dxil-metald",
+                        true,
+                        false,
+                        true,
+                        &meta,
+                        &granted,
+                    ));
+                }
+                Err(e) => issues.push(format!("Contents/MacOS/dxil-metald: {e}")),
+            }
+        }
+    }
+
+    let macos_dir = app_path.join("Contents/MacOS");
+    let skip_macos_names: Vec<std::ffi::OsString> = [
+        runtime_bin.and_then(|(b, _)| b.file_name().map(|n| n.to_os_string())),
+        shaderd_path.and_then(|s| s.file_name().map(|n| n.to_os_string())),
+        extract_plist_string(
+            &fs::read_to_string(app_path.join("Contents/Info.plist")).unwrap_or_default(),
+            "CFBundleExecutable",
+        )
+        .map(std::ffi::OsString::from),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if let Ok(rd) = fs::read_dir(&macos_dir) {
+        let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() || skip_macos_names.contains(&entry.file_name()) {
+                continue;
+            }
+            let p = entry.path();
+            if is_macho_file(&p) {
+                let rel = p
+                    .strip_prefix(app_path)
+                    .unwrap_or(&p)
+                    .display()
+                    .to_string();
+                match inspect_target_codesign(&p) {
+                    Ok((meta, granted)) => {
+                        issues.extend(validate_target_entitlements(
+                            &rel,
+                            true,
+                            false,
+                            false,
+                            &meta,
+                            &granted,
+                        ));
+                    }
+                    Err(e) => issues.push(format!("{rel}: {e}")),
+                }
+            }
+        }
+    }
+
+    if let Ok(rd) = fs::read_dir(frameworks_dir) {
+        let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_file() {
+                continue;
+            }
+            let p = entry.path();
+            if is_macho_file(&p) {
+                let rel = p
+                    .strip_prefix(app_path)
+                    .unwrap_or(&p)
+                    .display()
+                    .to_string();
+                match inspect_target_codesign(&p) {
+                    Ok((meta, granted)) => {
+                        issues.extend(validate_target_entitlements(
+                            &rel,
+                            false,
+                            false,
+                            true,
+                            &meta,
+                            &granted,
+                        ));
+                    }
+                    Err(e) => issues.push(format!("{rel}: {e}")),
+                }
+            }
+        }
+    }
+
+    if !issues.is_empty() {
+        return (BundleCheckStatus::Fail, issues.join("; "));
+    }
+
+    let mode_desc = match app_meta {
+        Some(ref m) if !m.is_ad_hoc => {
+            let ts = if m.has_timestamp { "+ timestamp" } else { "no timestamp" };
+            format!(
+                "signed ({}, Hardened Runtime, {ts})",
+                m.authority.as_deref().unwrap_or("certificate")
+            )
+        }
+        _ => "ad-hoc signed (first launch on another Mac: System Settings -> Privacy & Security -> Open Anyway)".to_string(),
+    };
+    (
+        BundleCheckStatus::Pass,
+        format!(
+            "minimal allow-jit entitlement only, zero broad entitlements, zero helper/dylib entitlements; {mode_desc}"
+        ),
+    )
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return false;
+    }
+    haystack
+        .windows(needle_lower.len())
+        .any(|w| w.iter().zip(needle_lower).all(|(&b, &n)| b.to_ascii_lowercase() == n))
+}
+
+fn quarantine_xattr_needle() -> Vec<u8> {
+    // Constructed piecewise so this verifier binary does not embed the contiguous
+    // attribute name string itself.
+    [b"com.apple.".as_slice(), b"quarantine".as_slice()].concat()
+}
+
+/// Scan bundle executables, launcher sources, and scripts (skipping large read-only game,
+/// AOT, shader, and symbol payloads) for any quarantine-stripping references.
+pub(crate) fn scan_bundle_for_quarantine_stripping(app_path: &Path) -> Vec<String> {
+    let mut hits = Vec::new();
+    let needle = quarantine_xattr_needle();
+    let contents = app_path.join("Contents");
+    let skip_dirs = [
+        contents.join("Resources/Game"),
+        contents.join("Resources/AotCache"),
+        contents.join("Resources/ShaderCache"),
+        contents.join("Resources/symbols"),
+        contents.join("_CodeSignature"),
+        contents.join("Frameworks"),
+    ];
+
+    let mut stack = vec![contents];
+    while let Some(dir) = stack.pop() {
+        if skip_dirs.iter().any(|s| dir == *s) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut entries: Vec<fs::DirEntry> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            let p = entry.path();
+            if ft.is_dir() {
+                stack.push(p);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            // Skip oversized non-MacOS data blobs (e.g. .icns or packaged assets), while always
+            // inspecting everything inside Contents/MacOS/ and Contents/Resources/AOT/.
+            let in_macos = p.starts_with(app_path.join("Contents/MacOS"));
+            let file_len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if !in_macos && file_len > 4 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&p) else {
+                continue;
+            };
+            let rel = p
+                .strip_prefix(app_path)
+                .unwrap_or(&p)
+                .display()
+                .to_string();
+            if contains_ascii_case_insensitive(&bytes, &needle) {
+                hits.push(format!("{rel} (references quarantine xattr)"));
+                continue;
+            }
+            // For UTF-8 text scripts / launcher source files, also flag `xattr -c` / `xattr -d`
+            // commands that strip extended attributes.
+            if !is_macho_file(&p) {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let lower = text.to_ascii_lowercase();
+                    if (lower.contains("xattr")
+                        && (lower.contains(" -d")
+                            || lower.contains(" -dr")
+                            || lower.contains(" -rd")
+                            || lower.contains(" -c")
+                            || lower.contains(" -cr")
+                            || lower.contains(" -rc")
+                            || lower.contains("\"-d\"")
+                            || lower.contains("\"-dr\"")
+                            || lower.contains("\"-rd\"")
+                            || lower.contains("\"-c\"")
+                            || lower.contains("\"-cr\"")
+                            || lower.contains("\"-rc\"")))
+                        || lower.contains("removexattr")
+                    {
+                        hits.push(format!("{rel} (invokes xattr deletion/clearing)"));
+                    }
+                }
+            }
+        }
+    }
+    hits
 }

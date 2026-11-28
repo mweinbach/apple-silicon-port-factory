@@ -756,15 +756,204 @@ fn show_startup_error_alert(msg: &str) {
         "{msg}\n\nLog file:\n{}",
         log_path.display()
     );
-    let escaped = body.replace('\\', "\\\\").replace('"', "\\\"");
-    let title = format!("{app_name} Failed to Start").replace('"', "\\\"");
-    let script = format!(
-        "display alert \"{title}\" message \"{escaped}\" as critical buttons {{\"OK\"}} default button \"OK\""
-    );
-    let _ = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(script)
-        .status();
+    let title = format!("{app_name} Failed to Start");
+    win32_rt::macos::bookmarks::show_critical_alert(&title, &body);
+}
+
+fn resolve_game_dir_and_exe_with_access(
+    args: &Args,
+    bookmark_key: &str,
+    display_name: &str,
+    interactive_gui: bool,
+) -> anyhow::Result<(
+    std::path::PathBuf,
+    std::path::PathBuf,
+    Option<win32_rt::macos::bookmarks::SecurityScopedAccess>,
+)> {
+    let cur_exe = std::env::current_exe().ok();
+    let in_app_bundle = cur_exe
+        .as_deref()
+        .and_then(win32_rt::macos::bookmarks::enclosing_app_bundle)
+        .is_some();
+
+    let initial_exe = args
+        .pe_path
+        .clone()
+        .unwrap_or_else(|| args.game_dir.join(&args.exe));
+    let initial_dir = if !args.explicit_game_dir {
+        if let Some(ref pe) = args.pe_path {
+            pe.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .to_path_buf()
+        } else {
+            args.game_dir.clone()
+        }
+    } else {
+        args.game_dir.clone()
+    };
+
+    let finalize_paths = |dir: std::path::PathBuf, exe: std::path::PathBuf| {
+        let canon_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let canon_exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+        (canon_dir, canon_exe)
+    };
+
+    // Fast path: target game root and PE live inside the enclosing `.app` bundle.
+    let initial_inside_bundle = cur_exe.as_deref().is_some_and(|ce| {
+        win32_rt::macos::bookmarks::is_path_inside_enclosing_app_bundle(ce, &initial_dir)
+            && win32_rt::macos::bookmarks::is_path_inside_enclosing_app_bundle(ce, &initial_exe)
+    });
+    let bundled_exe_present = initial_inside_bundle && initial_exe.is_file();
+    if bundled_exe_present {
+        let (dir, exe) = finalize_paths(initial_dir, initial_exe);
+        return Ok((dir, exe, None));
+    }
+
+    let translator_root = args
+        .drive_c_dir
+        .clone()
+        .unwrap_or_else(win32_rt::path::default_translator_root);
+    let mut active_access: Option<win32_rt::macos::bookmarks::SecurityScopedAccess> = None;
+    let mut resolved_dir = initial_dir.clone();
+    let mut resolved_exe = initial_exe.clone();
+
+    // When the target PE is not bundled inside the `.app` (external game dir or missing default),
+    // try activating a persisted macOS security-scoped bookmark first.
+    let wants_bookmark_lookup = !bundled_exe_present
+        && (in_app_bundle
+            || !resolved_exe.is_file()
+            || std::fs::File::open(&resolved_exe).is_err());
+    if wants_bookmark_lookup {
+        if let Some((bm_dir, guard)) = win32_rt::macos::bookmarks::load_persisted_bookmark(
+            &translator_root,
+            bookmark_key,
+            true,
+        ) {
+            if args.pe_path.is_some() || args.explicit_game_dir {
+                let canon_bm = std::fs::canonicalize(&bm_dir).unwrap_or_else(|_| bm_dir.clone());
+                let canon_init_dir =
+                    std::fs::canonicalize(&initial_dir).unwrap_or_else(|_| initial_dir.clone());
+                let canon_init_exe =
+                    std::fs::canonicalize(&initial_exe).unwrap_or_else(|_| initial_exe.clone());
+                if canon_init_dir.starts_with(&canon_bm)
+                    && canon_init_exe.starts_with(&canon_bm)
+                    && initial_exe.is_file()
+                {
+                    log::info!(
+                        "port-runner: activated persisted security-scoped bookmark for {}",
+                        guard.path().display()
+                    );
+                    active_access = Some(guard);
+                }
+            } else {
+                let bm_exe = bm_dir.join(&args.exe);
+                if bm_exe.is_file() {
+                    resolved_dir = bm_dir;
+                    resolved_exe = bm_exe;
+                    log::info!(
+                        "port-runner: activated persisted security-scoped bookmark for {}",
+                        guard.path().display()
+                    );
+                    active_access = Some(guard);
+                }
+            }
+        }
+    }
+
+    let resolved_inside_bundle = cur_exe.as_deref().is_some_and(|ce| {
+        win32_rt::macos::bookmarks::is_path_inside_enclosing_app_bundle(ce, &resolved_dir)
+    });
+    match std::fs::File::open(&resolved_exe) {
+        Ok(_) => {
+            if in_app_bundle
+                && !resolved_inside_bundle
+                && active_access.is_none()
+                && cfg!(target_os = "macos")
+            {
+                if let Err(e) = win32_rt::macos::bookmarks::save_persisted_bookmark(
+                    &translator_root,
+                    bookmark_key,
+                    &resolved_dir,
+                    true,
+                ) {
+                    log::debug!(
+                        "port-runner: could not persist read-only bookmark for {}: {e}",
+                        resolved_dir.display()
+                    );
+                }
+            }
+            let (dir, exe) = finalize_paths(resolved_dir, resolved_exe);
+            Ok((dir, exe, active_access))
+        }
+        Err(err) => {
+            let needs_user_folder = matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            );
+            if needs_user_folder
+                && interactive_gui
+                && cfg!(target_os = "macos")
+                && !args.exe.is_empty()
+            {
+                let prompt_msg = format!(
+                    "Select the folder containing {} so {} can access your game files using a scoped macOS folder permission (no Full Disk Access required).",
+                    args.exe, display_name
+                );
+                let panel_title = format!("Locate {display_name} Folder");
+                let initial_hint = resolved_dir.is_dir().then_some(resolved_dir.as_path());
+                if let Some(chosen) = win32_rt::macos::bookmarks::choose_directory_with_open_panel(
+                    &panel_title,
+                    &prompt_msg,
+                    "Grant Access",
+                    initial_hint,
+                ) {
+                    let chosen_exe = chosen.join(&args.exe);
+                    if !chosen_exe.is_file() {
+                        anyhow::bail!(
+                            "selected folder {} does not contain {}",
+                            chosen.display(),
+                            args.exe
+                        );
+                    }
+                    let _ = std::fs::File::open(&chosen_exe).map_err(|e| {
+                        anyhow::anyhow!(
+                            "cannot open {} after folder selection: {e}",
+                            chosen_exe.display()
+                        )
+                    })?;
+                    let guard = match win32_rt::macos::bookmarks::save_persisted_bookmark(
+                        &translator_root,
+                        bookmark_key,
+                        &chosen,
+                        true,
+                    ) {
+                        Ok(_) => win32_rt::macos::bookmarks::load_persisted_bookmark(
+                            &translator_root,
+                            bookmark_key,
+                            true,
+                        )
+                        .map(|(_, g)| g),
+                        Err(e) => {
+                            log::warn!(
+                                "port-runner: could not persist security-scoped bookmark for {}: {e}",
+                                chosen.display()
+                            );
+                            None
+                        }
+                    };
+                    let (dir, exe) = finalize_paths(chosen, chosen_exe);
+                    return Ok((dir, exe, guard));
+                }
+                anyhow::bail!(
+                    "game folder selection cancelled (missing or inaccessible {})",
+                    resolved_exe.display()
+                );
+            }
+            let (dir, exe) = finalize_paths(resolved_dir, resolved_exe);
+            Ok((dir, exe, active_access))
+        }
+    }
 }
 
 fn cli_manifest_arg() -> Option<std::path::PathBuf> {
@@ -1403,7 +1592,7 @@ fn configure_manifest_native_modules(
 }
 
 fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
-    use anyhow::{bail, Context};
+    use anyhow::bail;
     use win32_rt as w;
 
     register_builtin_plugins();
@@ -1766,24 +1955,6 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         );
     }
 
-    let game_dir = args.game_dir.canonicalize().with_context(|| format!("game dir {}", args.game_dir.display()))?;
-    let exe_host = match &args.pe_path {
-        Some(p) => p.canonicalize().with_context(|| format!("pe path {}", p.display()))?,
-        None => game_dir.join(&args.exe),
-    };
-    if !exe_host.is_file() {
-        bail!("{} not found", exe_host.display());
-    }
-    boot_report::update_target(
-        exe_host.display().to_string(),
-        game_dir.display().to_string(),
-        args.manifest_path.as_ref().map(|p| p.display().to_string()),
-    );
-    frame_breakdown::update_target(
-        exe_host.display().to_string(),
-        game_dir.display().to_string(),
-        args.manifest_path.as_ref().map(|p| p.display().to_string()),
-    );
     let exe_stem = std::path::Path::new(&args.exe)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1799,6 +1970,41 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| exe_stem.clone());
+    let bookmark_key = manifest
+        .as_ref()
+        .and_then(|m| m.id.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| exe_stem.to_ascii_lowercase());
+    let interactive_gui = !args.no_run
+        && !args.json
+        && !args.prewarm_aot
+        && !args.prewarm_shaders
+        && !args.ops_report
+        && !args.list_exports
+        && args.call_export.is_none()
+        && args.timeout_secs.is_none()
+        && args.max_frames.is_none()
+        && !args.diff_test
+        && !args.audio_harness
+        && !child_process_mode
+        && std::env::var_os("PORT_HEADLESS").map_or(true, |v| v != "1")
+        && std::env::var_os("AW2_HEADLESS").map_or(true, |v| v != "1");
+    let (game_dir, exe_host, _game_dir_access) = resolve_game_dir_and_exe_with_access(
+        &args,
+        &bookmark_key,
+        &display_name,
+        interactive_gui,
+    )?;
+    boot_report::update_target(
+        exe_host.display().to_string(),
+        game_dir.display().to_string(),
+        args.manifest_path.as_ref().map(|p| p.display().to_string()),
+    );
+    frame_breakdown::update_target(
+        exe_host.display().to_string(),
+        game_dir.display().to_string(),
+        args.manifest_path.as_ref().map(|p| p.display().to_string()),
+    );
     let game_win_dir = manifest
         .as_ref()
         .and_then(|m| m.win_dir.clone())
@@ -3013,6 +3219,232 @@ exports = ["ChildNoop -> child_noop"]
             !marker_path.exists(),
             "dylib constructor must not run for disabled or guest-only routes"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolve_game_dir_activates_persisted_security_scoped_bookmark() {
+        let dir = std::env::temp_dir().join(format!(
+            "port-loader-bookmark-resolve-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let translator = dir.join("Translator");
+        let game_dir = dir.join("ExternalGame");
+        std::fs::create_dir_all(&translator).unwrap();
+        std::fs::create_dir_all(&game_dir).unwrap();
+        let exe_path = game_dir.join("Sample.exe");
+        std::fs::write(&exe_path, b"MZ").unwrap();
+
+        win32_rt::macos::bookmarks::save_persisted_bookmark(
+            &translator,
+            "sample-bookmark-test",
+            &game_dir,
+            true,
+        )
+        .expect("save persisted bookmark");
+
+        // When no explicit --game-dir is given, resolver loads the persisted bookmark and
+        // returns an active SecurityScopedAccess guard pointing at the canonical external dir.
+        let args = parse_args_from(
+            [
+                "--exe",
+                "Sample.exe",
+                "--drive-c",
+                translator.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        let (resolved_dir, resolved_exe, access) = resolve_game_dir_and_exe_with_access(
+            &args,
+            "sample-bookmark-test",
+            "Sample Game",
+            false,
+        )
+        .expect("resolve via persisted bookmark");
+        let canon_game = std::fs::canonicalize(&game_dir).unwrap();
+        assert_eq!(std::fs::canonicalize(&resolved_dir).unwrap(), canon_game);
+        assert_eq!(
+            std::fs::canonicalize(&resolved_exe).unwrap(),
+            canon_game.join("Sample.exe")
+        );
+        let guard = access.expect("expected active SecurityScopedAccess guard");
+        assert_eq!(std::fs::canonicalize(guard.path()).unwrap(), canon_game);
+        drop(guard);
+
+        // When --game-dir points at a different explicit folder, the bookmark for the first
+        // folder is not misapplied to the unrelated path.
+        let other_dir = dir.join("OtherGame");
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let other_exe = other_dir.join("Sample.exe");
+        std::fs::write(&other_exe, b"MZ").unwrap();
+        let explicit_args = parse_args_from(
+            [
+                "--game-dir",
+                other_dir.to_str().unwrap(),
+                "--exe",
+                "Sample.exe",
+                "--drive-c",
+                translator.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        let (res_other_dir, res_other_exe, other_access) = resolve_game_dir_and_exe_with_access(
+            &explicit_args,
+            "sample-bookmark-test",
+            "Sample Game",
+            false,
+        )
+        .expect("resolve explicit other dir");
+        assert_eq!(res_other_dir, std::fs::canonicalize(&other_dir).unwrap());
+        assert_eq!(res_other_exe, std::fs::canonicalize(&other_exe).unwrap());
+        assert!(other_access.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_game_dir_preserves_explicit_root_when_pe_is_nested() {
+        let dir = std::env::temp_dir().join(format!(
+            "port-loader-nested-pe-root-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let translator = dir.join("Translator");
+        let game_root = dir.join("Game");
+        let nested_bin_dir = game_root.join("Binaries").join("Win64");
+        std::fs::create_dir_all(&translator).unwrap();
+        std::fs::create_dir_all(&nested_bin_dir).unwrap();
+        let nested_exe = nested_bin_dir.join("NestedGame.exe");
+        std::fs::write(&nested_exe, b"MZ").unwrap();
+        let canon_game_root = std::fs::canonicalize(&game_root).unwrap();
+        let canon_nested_bin = std::fs::canonicalize(&nested_bin_dir).unwrap();
+        let canon_nested_exe = std::fs::canonicalize(&nested_exe).unwrap();
+
+        // 1. Both --game-dir and --pe supplied (--game-dir before --pe, matching bundle launcher):
+        //    explicit game root must be preserved (and canonicalized) rather than replaced with Binaries/Win64.
+        let both_args = parse_args_from(
+            [
+                "--game-dir",
+                game_root.to_str().unwrap(),
+                "--pe",
+                nested_exe.to_str().unwrap(),
+                "--drive-c",
+                translator.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        let (dir_both, exe_both, _) = resolve_game_dir_and_exe_with_access(
+            &both_args,
+            "nested-pe-test",
+            "Nested Game",
+            false,
+        )
+        .expect("resolve with both --game-dir and --pe");
+        assert_eq!(dir_both, canon_game_root);
+        assert_eq!(exe_both, canon_nested_exe);
+
+        // 2. Both --pe and --game-dir supplied in reverse order: explicit game root still preserved.
+        let rev_args = parse_args_from(
+            [
+                "--pe",
+                nested_exe.to_str().unwrap(),
+                "--game-dir",
+                game_root.to_str().unwrap(),
+                "--drive-c",
+                translator.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        let (dir_rev, exe_rev, _) = resolve_game_dir_and_exe_with_access(
+            &rev_args,
+            "nested-pe-test",
+            "Nested Game",
+            false,
+        )
+        .expect("resolve with --pe before --game-dir");
+        assert_eq!(dir_rev, canon_game_root);
+        assert_eq!(exe_rev, canon_nested_exe);
+
+        // 3. Only --pe supplied (no explicit --game-dir): game root is derived from PE's parent.
+        let pe_only_args = parse_args_from(
+            [
+                "--pe",
+                nested_exe.to_str().unwrap(),
+                "--drive-c",
+                translator.to_str().unwrap(),
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        let (dir_pe_only, exe_pe_only, _) = resolve_game_dir_and_exe_with_access(
+            &pe_only_args,
+            "nested-pe-test",
+            "Nested Game",
+            false,
+        )
+        .expect("resolve with --pe only");
+        assert_eq!(dir_pe_only, canon_nested_bin);
+        assert_eq!(exe_pe_only, canon_nested_exe);
+
+        // 4. Symlinked / non-canonical --game-dir and --pe must be canonicalized so plugin
+        //    discovery and Win32 mount prefix stripping match canonical host paths.
+        #[cfg(unix)]
+        {
+            let game_link = dir.join("GameLink");
+            std::os::unix::fs::symlink(&game_root, &game_link).unwrap();
+            let dotted_game_dir = game_link.join("Binaries").join("..");
+            let link_pe = game_link.join("Binaries").join("Win64").join("NestedGame.exe");
+            let sym_args = parse_args_from(
+                [
+                    "--game-dir",
+                    dotted_game_dir.to_str().unwrap(),
+                    "--pe",
+                    link_pe.to_str().unwrap(),
+                    "--drive-c",
+                    translator.to_str().unwrap(),
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+            let (dir_sym, exe_sym, _) = resolve_game_dir_and_exe_with_access(
+                &sym_args,
+                "nested-pe-test",
+                "Nested Game",
+                false,
+            )
+            .expect("resolve symlinked/dotted --game-dir and --pe");
+            assert_eq!(dir_sym, canon_game_root);
+            assert_eq!(exe_sym, canon_nested_exe);
+        }
+
+        // 5. On macOS, a persisted security-scoped bookmark covering the explicit game root
+        //    still preserves and canonicalizes the explicit root and nested PE path.
+        #[cfg(target_os = "macos")]
+        {
+            win32_rt::macos::bookmarks::save_persisted_bookmark(
+                &translator,
+                "nested-pe-test",
+                &game_root,
+                true,
+            )
+            .expect("save persisted bookmark for game root");
+            let (dir_bm, exe_bm, _) = resolve_game_dir_and_exe_with_access(
+                &both_args,
+                "nested-pe-test",
+                "Nested Game",
+                false,
+            )
+            .expect("resolve with persisted root bookmark");
+            assert_eq!(dir_bm, canon_game_root);
+            assert_eq!(exe_bm, canon_nested_exe);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

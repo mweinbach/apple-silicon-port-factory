@@ -15,8 +15,9 @@ use crate::aot::{compile_pe_file_to_rust, AotOptions};
 use crate::audit_game::detect_v8_or_cohtml_in_game_dir;
 use crate::bundle_codesign::record_bundle_signing_receipt;
 use crate::bundle_common::{
-    codesign_ad_hoc, codesign_ad_hoc_checked, copy_game_payload, copy_portable_shader_cache,
-    find_or_build_release_binary, otool_install_names, set_executable_mode,
+    codesign_macos_target, copy_game_payload, copy_portable_shader_cache,
+    find_or_build_release_binary, generate_macos_runtime_entitlements_plist, otool_install_names,
+    resolve_macos_codesign_identity, set_executable_mode, MacOsSignOptions, TempDirGuard,
 };
 use crate::gpu_shaders::precompile_shaders_for_paths;
 use crate::pso_prewarm::{
@@ -85,6 +86,9 @@ pub struct SteamConvertOptions {
     /// Tier-1 `.aw2s` into the bundle and host `MTL4Archive` into the local host cache
     /// (strictly outside the `.app` bundle).
     pub prewarm_host_pso_cache: bool,
+    /// Optional macOS `codesign` signing identity (e.g. `"Developer ID Application: ..."`).
+    /// When `None`, falls back to `PORT_CODESIGN_IDENTITY`, else ad-hoc (`"-"`).
+    pub codesign_identity: Option<String>,
 }
 
 /// Environment inputs used to locate host runtime frameworks when staging an `.app` bundle.
@@ -512,6 +516,8 @@ pub fn generate_info_plist(clean_title: &str, exec_ident: &str, build_id: &str) 
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSRemovableVolumesUsageDescription</key>
+    <string>{title_xml} needs access to the external drive where the app bundle and game files are stored in order to load game assets, shaders, and precompiled code.</string>
 </dict>
 </plist>
 "#
@@ -879,6 +885,7 @@ pub struct SteamConvertResult {
     pub aot_dylib_path: Option<PathBuf>,
     pub standalone_executable: Option<PathBuf>,
     pub staged_frameworks: StagedFrameworks,
+    pub signing_summary: String,
     pub warnings: Vec<String>,
     pub stage_timings: BundleStageTimings,
 }
@@ -1145,6 +1152,7 @@ pub fn convert_steam_game(
                 aot_dylib_path: None,
                 standalone_executable: None,
                 staged_frameworks: StagedFrameworks::default(),
+                signing_summary: String::new(),
                 warnings,
                 stage_timings: BundleStageTimings::default(),
             })
@@ -1183,6 +1191,7 @@ pub fn convert_steam_game(
                 aot_dylib_path: None,
                 standalone_executable: None,
                 staged_frameworks: StagedFrameworks::default(),
+                signing_summary: String::new(),
                 warnings,
                 stage_timings: BundleStageTimings {
                     shader_precompile_secs: stats.elapsed_secs,
@@ -1210,6 +1219,7 @@ pub fn convert_steam_game(
                 opts.bundle_shader_cache_from.as_deref(),
                 opts.pso_manifest_from.as_deref(),
                 opts.prewarm_host_pso_cache,
+                opts.codesign_identity.as_deref(),
                 acquire_manifest.as_ref(),
                 store_label,
                 warnings,
@@ -1233,6 +1243,7 @@ fn package_macos_game_bundle(
     bundle_shader_cache_from: Option<&Path>,
     pso_manifest_from: Option<&Path>,
     prewarm_host_pso_cache: bool,
+    codesign_identity: Option<&str>,
     acquire_manifest: Option<&AcquireManifest>,
     store_label: Option<String>,
     mut warnings: Vec<String>,
@@ -1240,6 +1251,8 @@ fn package_macos_game_bundle(
 ) -> Result<SteamConvertResult> {
     let t_total = Instant::now();
     let mut stage_timings = BundleStageTimings::default();
+    let resolved_sign_identity = resolve_macos_codesign_identity(codesign_identity)?;
+    let sign_opts = MacOsSignOptions::for_identity(&resolved_sign_identity);
 
     let contents_dir = out_app.join("Contents");
     let macos_dir = contents_dir.join("MacOS");
@@ -1773,25 +1786,39 @@ fn package_macos_game_bundle(
         let _ = set_executable_mode(bin);
     }
 
-    // 9. Ad-hoc sign nested Mach-O binaries in Frameworks and MacOS (`dxil-metald`, `port-runner`),
+    // 9. Sign nested Mach-O binaries in Frameworks (no entitlements) and MacOS (`dxil-metald`
+    //    with zero entitlements; `port-runner` with minimal `com.apple.security.cs.allow-jit`),
     //    then sign the `.app` bundle ONCE (do NOT sign `standalone_bin_path` separately first,
     //    because signing `CFBundleExecutable` resolves to the enclosing `.app` bundle and hashes
     //    the entire `Contents/Resources/Game` payload a full extra time!).
+    //    When signing with an explicit certificate identity (`--sign-identity` /
+    //    `PORT_CODESIGN_IDENTITY`), Hardened Runtime (`--options runtime`, plus `--timestamp` for
+    //    Developer ID) is enabled on executables; ad-hoc (`-`) omits Hardened Runtime so Library
+    //    Validation does not reject `dlopen` of bundled dylibs lacking a Team ID.
     let t_sign = Instant::now();
+    let ent_tmp = TempDirGuard::create_unique("port-factory-entitlements")?;
+    let runtime_ent_path = ent_tmp.path().join("runtime.entitlements");
+    fs::write(&runtime_ent_path, generate_macos_runtime_entitlements_plist()).with_context(
+        || format!("writing runtime entitlements {}", runtime_ent_path.display()),
+    )?;
     if let Ok(rd) = fs::read_dir(&frameworks_dir) {
         for f in rd.flatten() {
             let p = f.path();
             if p.is_file() {
-                codesign_ad_hoc(&p);
+                codesign_macos_target(&p, &sign_opts, None, false)?;
             }
         }
     }
-    for bin in [macos_dir.join("dxil-metald"), macos_dir.join("port-runner")] {
-        if bin.is_file() {
-            codesign_ad_hoc(&bin);
-        }
+    let shaderd_bin_dst = macos_dir.join("dxil-metald");
+    if shaderd_bin_dst.is_file() {
+        codesign_macos_target(&shaderd_bin_dst, &sign_opts, None, true)?;
     }
-    codesign_ad_hoc_checked(out_app)?;
+    let runner_bin_dst = macos_dir.join("port-runner");
+    if runner_bin_dst.is_file() {
+        codesign_macos_target(&runner_bin_dst, &sign_opts, Some(&runtime_ent_path), true)?;
+    }
+    codesign_macos_target(out_app, &sign_opts, Some(&runtime_ent_path), true)?;
+    drop(ent_tmp);
 
     // Record an external `CDHash`-bound verification receipt immediately after signing (strictly
     // outside the `.app` bundle so the signature remains untouched) so `bundle-verify` on the
@@ -1828,6 +1855,7 @@ fn package_macos_game_bundle(
         aot_dylib_path,
         standalone_executable: Some(standalone_bin_path),
         staged_frameworks,
+        signing_summary: sign_opts.describe(),
         warnings,
         stage_timings,
     })

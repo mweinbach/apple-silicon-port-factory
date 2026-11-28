@@ -360,7 +360,7 @@ pub fn cmd_steam_postinstall(args: &[String]) -> Result<i32> {
 pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         return Err(usage_err(
-            "steam-convert requires <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--out PATH] [--shader-limit N]",
+            "steam-convert requires <APPID_OR_NAME_OR_DIR> [--format app|aot-crate|shaders] [--out PATH] [--shader-limit N] [--sign-identity ID]",
         ));
     }
     let mut target: Option<String> = None;
@@ -372,6 +372,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let mut bundle_shader_cache_from: Option<PathBuf> = None;
     let mut pso_manifest_from: Option<PathBuf> = None;
     let mut prewarm_host_pso_cache = true;
+    let mut codesign_identity: Option<String> = None;
 
     let mut cur = ArgCursor::new(args);
     while let Some(a) = cur.next() {
@@ -397,6 +398,12 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
                 pso_manifest_from = Some(cur.next_path_or_err("--pso-manifest requires DIR")?);
             }
             "--no-host-pso-prewarm" => prewarm_host_pso_cache = false,
+            "--sign-identity" => {
+                codesign_identity = Some(
+                    cur.next_or_err("--sign-identity requires a macOS codesign identity (or '-')")?
+                        .to_string(),
+                );
+            }
             "--shader-limit" | "--limit" => {
                 let raw = cur.next_or_err("--shader-limit requires N")?;
                 let parsed: usize = raw
@@ -444,6 +451,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         bundle_shader_cache_from,
         pso_manifest_from,
         prewarm_host_pso_cache,
+        codesign_identity,
     };
 
     let root = workspace_root();
@@ -482,6 +490,9 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
             }
         );
         println!("  V8 / Cohtml Jitless: {}", res.v8_jitless);
+        if !res.signing_summary.is_empty() {
+            println!("  Code Signing       : {}", res.signing_summary);
+        }
         if let Some(ref err) = res.aot_prewarm_error {
             println!(
                 "  AOT Block Cache    : FAILED ({} .aot module(s)) — {err}",
