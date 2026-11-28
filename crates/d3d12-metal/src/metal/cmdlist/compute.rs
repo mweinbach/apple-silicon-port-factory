@@ -25,7 +25,7 @@ impl CommandList {
             .then(|| descriptor::resolve_shader_heap(resource))
             .flatten();
         self.binds.cs_bind_cache.valid = false;
-        self.binds.gfx_bind_cache.valid = false;
+        self.binds.gfx_bind_cache.invalidate();
     }
 
     /// `SetPipelineState` with a compute PSO.
@@ -146,16 +146,18 @@ impl CommandList {
                 || has_any_slots)
                 && !pso.access.heap_indexed_or_unknown
             {
-                let pso_ptr = Arc::as_ptr(&pso) as usize;
-                let reg_gen = resource::res_registry_gen();
+                let pso_uid = pso.uid;
+                let buf_gen = resource::res_buf_gen();
+                let tex_gen = resource::res_tex_gen();
                 let desc_gen = if want_gen_cache { descriptor::desc_heap_gen() } else { 0 };
                 let root_gen = self.compute_root.bind_gen;
                 let heap0_base = self.heaps[0];
                 if want_gen_cache
                     && self.binds.cs_bind_cache.matches_gen(
-                        pso_ptr,
+                        pso_uid,
                         want_spans,
-                        reg_gen,
+                        buf_gen,
+                        tex_gen,
                         desc_gen,
                         root_gen,
                         heap0_base,
@@ -188,60 +190,65 @@ impl CommandList {
                         self.binds.cs_bind_cache.bounded_read_exact,
                     )
                 } else {
-                    let mut tokens = std::mem::take(&mut self.binds.cs_bind_tokens);
-                    tokens.clear();
-                    let uav_plan_idx = uav_slots.and_then(|s| {
-                        (!s.is_empty()).then(|| {
-                            self.binds
-                                .slot_plans
-                                .get_or_compile(pso_ptr, 0, s, &self.compute_root)
-                        })
-                    });
-                    let u_ok = match uav_plan_idx {
-                        Some(idx) => self.binds.slot_plans.plan(idx).extract_tokens(
-                            &self.compute_root,
-                            self.heap0_cpu,
-                            &mut tokens,
-                        ),
-                        None => true,
-                    };
-                    let uav_tok_end = tokens.len();
-                    let r_slots_opt: &[ComputeBind] = if let Some(s) = read_slots {
-                        s
-                    } else if want_bounded {
-                        pso.access.bounded_read_slots.as_slice()
+                    let plans = pso.slot_plans();
+                    let need_uav_plan = uav_slots.is_some_and(|s| !s.is_empty());
+                    let use_full_read_plan = read_slots.is_some_and(|s| !s.is_empty());
+                    let use_bounded_read_plan =
+                        read_slots.is_none() && want_bounded && !pso.access.bounded_read_slots.is_empty();
+                    let read_plan = if use_full_read_plan {
+                        Some(&plans.read)
+                    } else if use_bounded_read_plan {
+                        Some(&plans.bounded_read)
                     } else {
-                        &[]
+                        None
                     };
-                    let read_plan_idx = (u_ok && !r_slots_opt.is_empty()).then(|| {
-                        self.binds.slot_plans.get_or_compile(
-                            pso_ptr,
-                            1,
-                            r_slots_opt,
-                            &self.compute_root,
-                        )
-                    });
-                    let r_ok = if !u_ok {
-                        false
-                    } else if let Some(idx) = read_plan_idx {
-                        self.binds.slot_plans.plan(idx).extract_tokens(
-                            &self.compute_root,
-                            self.heap0_cpu,
-                            &mut tokens,
-                        )
-                    } else {
-                        true
-                    };
-                    let res = if r_ok
-                        && self.binds.cs_bind_cache.matches_tokens(
-                            pso_ptr,
-                            want_spans,
-                            want_bounded,
-                            reg_gen,
-                            heap0_base,
-                            &tokens,
-                        )
+                    let uav_len = if need_uav_plan { plans.uav.total_tokens } else { 0 };
+                    let read_len = read_plan.map_or(0, |pl| pl.total_tokens);
+                    let total_len = uav_len + read_len;
+                    let header_ok = self.binds.cs_bind_cache.matches_header(
+                        pso_uid,
+                        want_spans,
+                        want_bounded,
+                        buf_gen,
+                        tex_gen,
+                        heap0_base,
+                    );
+                    // Single-pass in-place match+extract on `cs_bind_cache.tokens` (zero
+                    // writes on hit, zero second `heap0` read on miss).
+                    let (tok_hit, in_place_ok) = if self.binds.cs_bind_cache.valid
+                        && self.binds.cs_bind_cache.uav_tok_end == uav_len
+                        && self.binds.cs_bind_cache.tokens.len() == total_len
                     {
+                        let u_res = if need_uav_plan {
+                            plans.uav.extract_and_match_full(
+                                &self.compute_root,
+                                self.heap0_cpu,
+                                &mut self.binds.cs_bind_cache.tokens[..uav_len],
+                            )
+                        } else {
+                            Some(true)
+                        };
+                        let r_res = if u_res.is_some() {
+                            if let Some(pl) = read_plan {
+                                pl.extract_and_match_full(
+                                    &self.compute_root,
+                                    self.heap0_cpu,
+                                    &mut self.binds.cs_bind_cache.tokens[uav_len..],
+                                )
+                            } else {
+                                Some(true)
+                            }
+                        } else {
+                            None
+                        };
+                        (
+                            header_ok && u_res == Some(true) && r_res == Some(true),
+                            Some((u_res.is_some(), r_res.is_some())),
+                        )
+                    } else {
+                        (false, None)
+                    };
+                    if tok_hit {
                         scratch_uav.clear();
                         scratch_uav.extend_from_slice(&self.binds.cs_bind_cache.uavs);
                         scratch_read.clear();
@@ -276,125 +283,294 @@ impl CommandList {
                             self.binds.cs_bind_cache.bounded_read_exact,
                         )
                     } else {
-                        let (ue, fre, bre, resolved_gen) = if has_any_slots {
-                            let va_cache = &mut *self.binds.buf_va_cache;
-                            let slot_plans = &self.binds.slot_plans;
-                            let compute_root = &self.compute_root;
-                            let heap0 = self.heap0_cpu;
-                            resource::with_resource_registry(|reg| {
-                                let ue = if let Some(s) = uav_slots {
-                                    if s.is_empty() {
-                                        scratch_uav.clear();
-                                        if want_spans {
-                                            scratch_uav_spans.clear();
-                                        }
-                                        true
-                                    } else if u_ok {
-                                        uav_plan_idx.is_some_and(|idx| {
-                                            slot_plans.plan(idx).resolve_from_tokens(
-                                                reg,
+                        let (mut tokens, u_ok, uav_tok_end, r_ok) =
+                            if let Some((u_ok, r_ok)) = in_place_ok {
+                                (
+                                    std::mem::take(&mut self.binds.cs_bind_cache.tokens),
+                                    u_ok,
+                                    uav_len,
+                                    r_ok,
+                                )
+                            } else {
+                                let mut toks = std::mem::take(&mut self.binds.cs_bind_tokens);
+                                toks.clear();
+                                let u_ok = if need_uav_plan {
+                                    plans.uav.extract_tokens(
+                                        &self.compute_root,
+                                        self.heap0_cpu,
+                                        &mut toks,
+                                    )
+                                } else {
+                                    true
+                                };
+                                let u_end = toks.len();
+                                let r_ok = if !u_ok {
+                                    false
+                                } else if let Some(pl) = read_plan {
+                                    pl.extract_tokens(
+                                        &self.compute_root,
+                                        self.heap0_cpu,
+                                        &mut toks,
+                                    )
+                                } else {
+                                    true
+                                };
+                                (toks, u_ok, u_end, r_ok)
+                            };
+                        let (ue, fre, bre, resolved_buf_gen, resolved_tex_gen, used_buf, used_tex) =
+                            if has_any_slots {
+                                let va_cache = &mut *self.binds.buf_va_cache;
+                                let tex_cache = &mut *self.binds.tex_id_cache;
+                                // Attempt lock-free resolution via `BufVaCache` + `TexIdCache`
+                                // before taking the global `ResRegistry` read lock.
+                                let lockfree = if u_ok && r_ok {
+                                    let mut ub = false;
+                                    let mut ut = false;
+                                    let mut ok = true;
+                                    let ue = if let Some(s) = uav_slots {
+                                        if s.is_empty() {
+                                            scratch_uav.clear();
+                                            if want_spans {
+                                                scratch_uav_spans.clear();
+                                            }
+                                            true
+                                        } else if let Some((b, t)) =
+                                            plans.uav.try_resolve_from_tokens_lockfree(
+                                                buf_gen,
+                                                tex_gen,
                                                 va_cache,
+                                                tex_cache,
                                                 &tokens[..uav_tok_end],
                                                 &mut scratch_uav,
                                                 want_spans.then_some(&mut scratch_uav_spans),
                                             )
-                                        })
-                                    } else {
-                                        Self::resolve_slots_with_reg(
-                                            reg,
-                                            va_cache,
-                                            s,
-                                            compute_root,
-                                            heap0,
-                                            &mut scratch_uav,
-                                            want_spans.then_some(&mut scratch_uav_spans),
-                                        )
-                                    }
-                                } else {
-                                    false
-                                };
-                                let mut resolve_reads =
-                                    |s: &[ComputeBind],
-                                     out: &mut Vec<usize>,
-                                     sp: Option<&mut Vec<crate::metal::resource::SubRange>>|
-                                     -> bool {
-                                        if s.is_empty() {
-                                            out.clear();
-                                            if let Some(sp) = sp {
-                                                sp.clear();
-                                            }
+                                        {
+                                            ub |= b;
+                                            ut |= t;
                                             true
-                                        } else if r_ok {
-                                            read_plan_idx.is_some_and(|idx| {
-                                                slot_plans.plan(idx).resolve_from_tokens(
+                                        } else {
+                                            ok = false;
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    let (fre, bre) = if !ok {
+                                        (false, false)
+                                    } else if let Some(s) = read_slots {
+                                        if s.is_empty() {
+                                            scratch_read.clear();
+                                            if want_spans {
+                                                scratch_read_spans.clear();
+                                            }
+                                            (true, true)
+                                        } else if let Some((b, t)) =
+                                            plans.read.try_resolve_from_tokens_lockfree(
+                                                buf_gen,
+                                                tex_gen,
+                                                va_cache,
+                                                tex_cache,
+                                                &tokens[uav_tok_end..],
+                                                &mut scratch_read,
+                                                want_spans.then_some(&mut scratch_read_spans),
+                                            )
+                                        {
+                                            ub |= b;
+                                            ut |= t;
+                                            (true, true)
+                                        } else {
+                                            ok = false;
+                                            (false, false)
+                                        }
+                                    } else if want_bounded {
+                                        if pso.access.bounded_read_slots.is_empty() {
+                                            scratch_read.clear();
+                                            if want_spans {
+                                                scratch_read_spans.clear();
+                                            }
+                                            (false, true)
+                                        } else if let Some((b, t)) =
+                                            plans.bounded_read.try_resolve_from_tokens_lockfree(
+                                                buf_gen,
+                                                tex_gen,
+                                                va_cache,
+                                                tex_cache,
+                                                &tokens[uav_tok_end..],
+                                                &mut scratch_read,
+                                                want_spans.then_some(&mut scratch_read_spans),
+                                            )
+                                        {
+                                            ub |= b;
+                                            ut |= t;
+                                            (false, true)
+                                        } else {
+                                            ok = false;
+                                            (false, false)
+                                        }
+                                    } else {
+                                        (false, false)
+                                    };
+                                    ok.then_some((ue, fre, bre, buf_gen, tex_gen, ub, ut))
+                                } else {
+                                    None
+                                };
+                                if let Some(hit) = lockfree {
+                                    hit
+                                } else {
+                                    let compute_root = &self.compute_root;
+                                    let heap0 = self.heap0_cpu;
+                                    resource::with_resource_registry(|reg| {
+                                        let mut ub = false;
+                                        let mut ut = false;
+                                        let ue = if let Some(s) = uav_slots {
+                                            if s.is_empty() {
+                                                scratch_uav.clear();
+                                                if want_spans {
+                                                    scratch_uav_spans.clear();
+                                                }
+                                                true
+                                            } else if u_ok {
+                                                if let Some((b, t)) = plans.uav.resolve_from_tokens_ex(
                                                     reg,
                                                     va_cache,
-                                                    &tokens[uav_tok_end..],
-                                                    out,
-                                                    sp,
+                                                    tex_cache,
+                                                    &tokens[..uav_tok_end],
+                                                    &mut scratch_uav,
+                                                    want_spans.then_some(&mut scratch_uav_spans),
+                                                ) {
+                                                    ub |= b;
+                                                    ut |= t;
+                                                    true
+                                                } else {
+                                                    ub = true;
+                                                    ut = true;
+                                                    false
+                                                }
+                                            } else {
+                                                ub = true;
+                                                ut = true;
+                                                Self::resolve_slots_with_reg(
+                                                    reg,
+                                                    va_cache,
+                                                    tex_cache,
+                                                    s,
+                                                    compute_root,
+                                                    heap0,
+                                                    &mut scratch_uav,
+                                                    want_spans.then_some(&mut scratch_uav_spans),
                                                 )
-                                            })
+                                            }
                                         } else {
-                                            Self::resolve_slots_with_reg(
-                                                reg,
-                                                va_cache,
+                                            false
+                                        };
+                                        let mut resolve_reads =
+                                            |s: &[ComputeBind],
+                                             plan: &crate::metal::pipeline::SlotPlan,
+                                             out: &mut Vec<usize>,
+                                             sp: Option<&mut Vec<crate::metal::resource::SubRange>>|
+                                             -> bool {
+                                                if s.is_empty() {
+                                                    out.clear();
+                                                    if let Some(sp) = sp {
+                                                        sp.clear();
+                                                    }
+                                                    true
+                                                } else if r_ok {
+                                                    if let Some((b, t)) = plan.resolve_from_tokens_ex(
+                                                        reg,
+                                                        va_cache,
+                                                        tex_cache,
+                                                        &tokens[uav_tok_end..],
+                                                        out,
+                                                        sp,
+                                                    ) {
+                                                        ub |= b;
+                                                        ut |= t;
+                                                        true
+                                                    } else {
+                                                        ub = true;
+                                                        ut = true;
+                                                        false
+                                                    }
+                                                } else {
+                                                    ub = true;
+                                                    ut = true;
+                                                    Self::resolve_slots_with_reg(
+                                                        reg,
+                                                        va_cache,
+                                                        tex_cache,
+                                                        s,
+                                                        compute_root,
+                                                        heap0,
+                                                        out,
+                                                        sp,
+                                                    )
+                                                }
+                                            };
+                                        let fre = read_slots.is_some_and(|s| {
+                                            resolve_reads(
                                                 s,
-                                                compute_root,
-                                                heap0,
-                                                out,
-                                                sp,
+                                                &plans.read,
+                                                &mut scratch_read,
+                                                want_spans.then_some(&mut scratch_read_spans),
                                             )
-                                        }
-                                    };
-                                let fre = read_slots.is_some_and(|s| {
-                                    resolve_reads(
-                                        s,
-                                        &mut scratch_read,
-                                        want_spans.then_some(&mut scratch_read_spans),
-                                    )
-                                });
-                                let bre = if fre {
-                                    true
-                                } else if want_bounded {
-                                    resolve_reads(
-                                        &pso.access.bounded_read_slots,
-                                        &mut scratch_read,
-                                        want_spans.then_some(&mut scratch_read_spans),
-                                    )
-                                } else {
-                                    false
-                                };
-                                (ue, fre, bre, resource::res_registry_gen())
-                            })
-                        } else {
-                            let ue = uav_slots.is_some();
-                            if ue {
-                                scratch_uav.clear();
-                                if want_spans {
-                                    scratch_uav_spans.clear();
+                                        });
+                                        let bre = if fre {
+                                            true
+                                        } else if want_bounded {
+                                            resolve_reads(
+                                                &pso.access.bounded_read_slots,
+                                                &plans.bounded_read,
+                                                &mut scratch_read,
+                                                want_spans.then_some(&mut scratch_read_spans),
+                                            )
+                                        } else {
+                                            false
+                                        };
+                                        (
+                                            ue,
+                                            fre,
+                                            bre,
+                                            resource::res_buf_gen(),
+                                            resource::res_tex_gen(),
+                                            ub,
+                                            ut,
+                                        )
+                                    })
                                 }
-                            }
-                            let fre = read_slots.is_some();
-                            if fre || want_bounded {
-                                scratch_read.clear();
-                                if want_spans {
-                                    scratch_read_spans.clear();
+                            } else {
+                                let ue = uav_slots.is_some();
+                                if ue {
+                                    scratch_uav.clear();
+                                    if want_spans {
+                                        scratch_uav_spans.clear();
+                                    }
                                 }
-                            }
-                            (ue, fre, fre || want_bounded, reg_gen)
-                        };
+                                let fre = read_slots.is_some();
+                                if fre || want_bounded {
+                                    scratch_read.clear();
+                                    if want_spans {
+                                        scratch_read_spans.clear();
+                                    }
+                                }
+                                (ue, fre, fre || want_bounded, buf_gen, tex_gen, false, false)
+                            };
                         if self.cs_intra_safe_active() && (ue || fre || bre) {
                             self.bump_cs_intra_stat();
                         }
                         if r_ok {
                             self.binds.cs_bind_cache.store(
-                                pso_ptr,
+                                pso_uid,
                                 want_spans,
                                 want_bounded,
-                                resolved_gen,
+                                resolved_buf_gen,
+                                resolved_tex_gen,
+                                used_buf,
+                                used_tex,
                                 desc_gen,
                                 root_gen,
                                 heap0_base,
+                                uav_tok_end,
                                 &mut tokens,
                                 ue,
                                 fre,
@@ -407,10 +583,9 @@ impl CommandList {
                         } else {
                             self.binds.cs_bind_cache.valid = false;
                         }
+                        self.binds.cs_bind_tokens = tokens;
                         (ue, fre, bre)
-                    };
-                    self.binds.cs_bind_tokens = tokens;
-                    res
+                    }
                 }
             } else {
                 let need_reg = uav_slots.is_some_and(|s| !s.is_empty())
@@ -418,6 +593,7 @@ impl CommandList {
                     || (want_bounded && !pso.access.bounded_read_slots.is_empty());
                 if need_reg {
                     let va_cache = &mut *self.binds.buf_va_cache;
+                    let tex_cache = &mut *self.binds.tex_id_cache;
                     let compute_root = &self.compute_root;
                     let heap0 = self.heap0_cpu;
                     resource::with_resource_registry(|reg| {
@@ -425,6 +601,7 @@ impl CommandList {
                             Self::resolve_slots_with_reg(
                                 reg,
                                 va_cache,
+                                tex_cache,
                                 s,
                                 compute_root,
                                 heap0,
@@ -436,6 +613,7 @@ impl CommandList {
                             Self::resolve_slots_with_reg(
                                 reg,
                                 va_cache,
+                                tex_cache,
                                 s,
                                 compute_root,
                                 heap0,
@@ -449,6 +627,7 @@ impl CommandList {
                             Self::resolve_slots_with_reg(
                                 reg,
                                 va_cache,
+                                tex_cache,
                                 &pso.access.bounded_read_slots,
                                 compute_root,
                                 heap0,

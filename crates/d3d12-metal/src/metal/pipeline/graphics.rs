@@ -229,6 +229,7 @@ pub struct TessellationEmulation {
 }
 
 pub struct GraphicsPipeline {
+    pub(crate) uid: u64,
     pub pso: Retained<MtlRenderPipeline>,
     pub rs: Arc<RootSignature>,
     pub raster: RasterState,
@@ -273,6 +274,9 @@ pub struct GraphicsPipeline {
     /// Zero-salt per-stage binding profiles (`AW2_GFX_DESC_TABLE_EXACT=1`).
     pub vs_access: ComputeAccess,
     pub ps_access: Option<ComputeAccess>,
+    /// Precompiled per-stage slot-extraction plans (eliminates per-`CommandList` `SlotPlanCache`).
+    pub(crate) vs_plans: super::StageSlotPlans,
+    pub(crate) ps_plans: Option<super::StageSlotPlans>,
     /// Embedded handle-kind profiles (eliminating `HK_PROFILE_REGISTRY.read()` on draw).
     pub vs_hk_profile: HandleKindProfile,
     pub ps_hk_profile: Option<HandleKindProfile>,
@@ -362,6 +366,16 @@ pub fn infer_vertex_input_format(vs_dxil: &[u8], reflected_name: &str) -> u32 {
 }
 
 impl GraphicsPipeline {
+    #[inline(always)]
+    pub(crate) fn vs_plans(&self) -> super::PlansRef<'_> {
+        super::PlansRef::resolve(&self.vs_plans, &self.vs_access)
+    }
+
+    #[inline(always)]
+    pub(crate) fn ps_plans(&self) -> Option<super::PlansRef<'_>> {
+        super::PlansRef::resolve_opt(self.ps_plans.as_ref(), self.ps_access.as_ref())
+    }
+
     pub fn new(
         rs: Arc<RootSignature>,
         d: &GraphicsDesc,
@@ -632,7 +646,10 @@ impl GraphicsPipeline {
             }
             None => (None, None),
         };
+        let vs_plans = super::StageSlotPlans::from_access(&vs_access);
+        let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
+            uid: super::next_pso_uid(),
             pso,
             rs,
             raster: d.raster,
@@ -660,6 +677,8 @@ impl GraphicsPipeline {
             uses_uav,
             vs_access,
             ps_access,
+            vs_plans,
+            ps_plans,
             vs_hk_profile,
             ps_hk_profile,
             vs,
@@ -1048,7 +1067,10 @@ impl GraphicsPipeline {
             }
             None => (None, None),
         };
+        let vs_plans = super::StageSlotPlans::from_access(&vs_access);
+        let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
+            uid: super::next_pso_uid(),
             pso,
             rs,
             raster: d.raster,
@@ -1076,6 +1098,8 @@ impl GraphicsPipeline {
             uses_uav,
             vs_access,
             ps_access,
+            vs_plans,
+            ps_plans,
             vs_hk_profile,
             ps_hk_profile,
             vs,
@@ -1401,7 +1425,10 @@ impl GraphicsPipeline {
             }
             None => (None, None),
         };
+        let vs_plans = super::StageSlotPlans::from_access(&vs_access);
+        let ps_plans = ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
+            uid: super::next_pso_uid(),
             pso,
             rs,
             raster: d.raster,
@@ -1429,6 +1456,8 @@ impl GraphicsPipeline {
             uses_uav,
             vs_access,
             ps_access,
+            vs_plans,
+            ps_plans,
             vs_hk_profile,
             ps_hk_profile,
             vs: vs.clone(),

@@ -405,7 +405,7 @@ impl CommandList {
         self.ts_scratch_keep = Some(alloc.ts_scratch_leases.clone());
         self.icb.reset_for_begin(alloc.icb_scratch.clone(), alloc.icbs.clone());
         self.binds.cs_bind_cache.valid = false;
-        self.binds.gfx_bind_cache.valid = false;
+        self.binds.gfx_bind_cache.invalidate();
         self.pending_mfx_wait_fence = None;
         self.pending_mfx_wait_stages = MTLStages::empty();
         self.pending_mfx_after = MTLStages::empty();
@@ -439,7 +439,7 @@ impl CommandList {
         self.end_encoder();
         self.rp_sync.cur_draw_exact_valid = false;
         self.binds.cs_bind_cache.valid = false;
-        self.binds.gfx_bind_cache.valid = false;
+        self.binds.gfx_bind_cache.invalidate();
         self.rp_sync.cs_hk_profile = super::pipeline::HandleKindProfile::OPAQUE;
         self.compute_root = RootState::default();
         self.gfx_root = RootState::default();

@@ -210,6 +210,7 @@ impl CommandList {
         self.bar.enc_cur_sync = [StageSync::default(); 7];
         let had_uav_gfx = std::mem::replace(&mut self.bar.enc_had_uav_gfx, false) || self.gfx.pass_uav;
         let was_draw_pass = std::mem::replace(&mut self.gfx.draw_pass, false);
+        self.gfx.targets_clean = false;
         if was_draw_pass && !had_uav_gfx {
             stats::inc(&stats::c::draw_pass_no_uav);
         }
@@ -1906,11 +1907,9 @@ impl CommandList {
     pub(super) fn ib_add_touch(&mut self, touch: Option<&[usize]>) {
         match touch {
             Some(t) => {
-                if let Some(v) = self.ib.ib_touch.as_mut_vec() {
+                if self.ib.ib_touch.is_exact() {
                     for &r in t {
-                        if !v.contains(&r) {
-                            v.push(r);
-                        }
+                        self.ib.ib_touch.insert_res(r);
                     }
                 }
             }

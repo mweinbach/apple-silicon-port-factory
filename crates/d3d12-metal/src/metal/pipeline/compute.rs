@@ -141,17 +141,24 @@ pub fn compute_pipeline_from_function_tg_opts(
 }
 
 pub struct ComputePipeline {
+    pub(crate) uid: u64,
     pub pso: Retained<MtlComputePipeline>,
     pub rs: Arc<RootSignature>,
     pub threadgroup: [u32; 3],
     pub shader: Arc<CompiledShader>,
     pub access: ComputeAccess,
+    pub(crate) slot_plans: super::StageSlotPlans,
     pub hk_profile: HandleKindProfile,
 }
 unsafe impl Send for ComputePipeline {}
 unsafe impl Sync for ComputePipeline {}
 
 impl ComputePipeline {
+    #[inline(always)]
+    pub(crate) fn slot_plans(&self) -> super::PlansRef<'_> {
+        super::PlansRef::resolve(&self.slot_plans, &self.access)
+    }
+
     pub fn new(rs: Arc<RootSignature>, dxil: &[u8], label: &str) -> Result<ComputePipeline, String> {
         Self::new_with_all_opts(rs, dxil, label, cs_pso_tg(), shader_immutable_opt())
     }
@@ -235,6 +242,16 @@ impl ComputePipeline {
         let pso = cache
             .compute_pipeline(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline: {e}"))?;
-        Ok(ComputePipeline { pso, rs, threadgroup, shader, access, hk_profile })
+        let slot_plans = super::StageSlotPlans::from_access(&access);
+        Ok(ComputePipeline {
+            uid: super::next_pso_uid(),
+            pso,
+            rs,
+            threadgroup,
+            shader,
+            access,
+            slot_plans,
+            hk_profile,
+        })
     }
 }

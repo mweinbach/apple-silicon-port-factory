@@ -127,6 +127,13 @@ pub struct MeshPipeline {
     pub as_access: Option<crate::metal::pipeline::ComputeAccess>,
     pub ms_access: crate::metal::pipeline::ComputeAccess,
     pub ps_access: Option<crate::metal::pipeline::ComputeAccess>,
+    /// Precompiled per-stage slot-extraction plans.
+    #[allow(dead_code)]
+    pub(crate) as_plans: Option<crate::metal::pipeline::StageSlotPlans>,
+    #[allow(dead_code)]
+    pub(crate) ms_plans: crate::metal::pipeline::StageSlotPlans,
+    #[allow(dead_code)]
+    pub(crate) ps_plans: Option<crate::metal::pipeline::StageSlotPlans>,
     /// Embedded handle-kind profiles (eliminating `HK_PROFILE_REGISTRY.read()` on draw).
     pub as_hk_profile: Option<crate::metal::pipeline::HandleKindProfile>,
     pub ms_hk_profile: crate::metal::pipeline::HandleKindProfile,
@@ -387,6 +394,9 @@ impl MeshPipeline {
             }
             None => (None, None),
         };
+        let as_plans = as_access.as_ref().map(crate::metal::pipeline::StageSlotPlans::from_access);
+        let ms_plans = crate::metal::pipeline::StageSlotPlans::from_access(&ms_access);
+        let ps_plans = ps_access.as_ref().map(crate::metal::pipeline::StageSlotPlans::from_access);
         let ds = if d.dsv_format == 0 { DepthStencilState::without_depth_stencil() } else { d.depth_stencil };
         Ok(MeshPipeline {
             pre_raster_reads,
@@ -403,6 +413,9 @@ impl MeshPipeline {
             as_access,
             ms_access,
             ps_access,
+            as_plans,
+            ms_plans,
+            ps_plans,
             as_hk_profile,
             ms_hk_profile,
             ps_hk_profile,

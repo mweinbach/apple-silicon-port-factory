@@ -20,9 +20,9 @@ use crate::metal::resource::{
 };
 
 use super::reflection::{
-    metallib_res_desc_heap_unused, msc_stage_may_read_cbv_from_reflection, msc_used_resources,
-    stage_may_read_cbv_buffer_with, ComputeAccess, MscUsedResource, ShaderStageSummary, READS_BUF,
-    READS_TEX,
+    cached_metallib_res_desc_heap_unused, msc_stage_may_read_cbv_from_reflection,
+    msc_used_resources, stage_may_read_cbv_buffer_with, ComputeAccess, MscUsedResource,
+    ShaderStageSummary, READS_BUF, READS_TEX,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -451,7 +451,7 @@ fn build_handle_kind_profile_raw(
             .as_ref()
             .is_none_or(|c| (c.feature_flags() & RESOURCE_HEAP_INDEXING) != 0);
         let used_opt = msc_used_resources(shader.reflection.json.as_str());
-        let air_unused = metallib_res_desc_heap_unused(&shader.metallib)
+        let air_unused = cached_metallib_res_desc_heap_unused(shader)
             && used_opt.as_deref().is_some_and(|u| !u.is_empty() || ru_opt == Some(0));
         compute_unbounded_srv_hk_from_parts(
             psv_opt.as_deref(),

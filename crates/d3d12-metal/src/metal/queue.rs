@@ -1293,14 +1293,14 @@ impl Queue {
                 f.pending_sig_queue.store(0, Ordering::Release);
                 f.pending_sig_value.store(0, Ordering::Release);
                 f.poll_count.store(0, Ordering::Release);
-                f.emitted_sig_value.fetch_max(v, Ordering::AcqRel);
                 f.ev.setSignaledValue(v);
+                f.note_cpu_signal_applied(v);
             }
             if let Some((ev, gv)) = greater_sig {
                 let cbs = q.take_pending_cbs_locked();
                 if fence_ptr != 0 {
                     let f = unsafe { &*(fence_ptr as *const Fence) };
-                    f.emitted_sig_value.fetch_max(gv, Ordering::AcqRel);
+                    f.note_gpu_signal_emitted(gv);
                 }
                 q.dispatch_commit_and_signals_locked(cbs, vec![(ev, gv)]);
             }
@@ -1350,7 +1350,7 @@ impl Queue {
                 );
                 f.pending_sig_value.store(0, Ordering::Release);
                 f.poll_count.store(0, Ordering::Release);
-                f.emitted_sig_value.fetch_max(entry.val, Ordering::AcqRel);
+                f.note_gpu_signal_emitted(entry.val);
             }
             if entry.enqueued_epoch < cur_epoch {
                 super::encstats::inc(&super::encstats::c::fence_sig_coalesced);
@@ -1406,6 +1406,7 @@ impl Queue {
             self.dispatch_commit_and_signals_locked(cbs, sigs);
             return v - 1;
         }
+        self.timeline.note_gpu_signal_emitted(v);
         sigs.push((self.timeline.ev.clone(), v));
         self.dispatch_commit_and_signals_locked(cbs, sigs);
         self.timeline_state
@@ -1468,6 +1469,7 @@ impl Queue {
                     self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                     SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                 }
+                self.timeline.note_gpu_signal_emitted(v);
                 sigs.push((self.timeline.ev.clone(), v));
                 self.dispatch_commit_and_signals_locked(pending, sigs);
             } else {
@@ -1498,6 +1500,7 @@ impl Queue {
                 for (ev, sv) in sigs {
                     self.q.signalEvent_value(ProtocolObject::from_ref(&*ev), sv);
                 }
+                self.timeline.note_gpu_signal_emitted(v);
                 self.q.signalEvent_value(ProtocolObject::from_ref(&*self.timeline.ev), v);
             }
             self.timeline_state
@@ -1876,7 +1879,7 @@ impl Queue {
         }
         let has_unmet_wait = {
             let wt = f.wait_target.load(O::SeqCst);
-            wt != 0 && f.emitted_sig_value.load(O::Acquire) < wt
+            wt != 0 && f.emitted_sig_value() < wt
         };
         if self.kind == ListType::Direct
             && !self.is_swapchain_internal
@@ -1917,14 +1920,14 @@ impl Queue {
             // published `wait_target` while we were deferring, flush immediately so
             // it can never deadlock even with `AW2_D3D_CS=0`.
             let wt_after = f.wait_target.load(O::SeqCst);
-            if wt_after != 0 && f.emitted_sig_value.load(O::Acquire) < wt_after {
+            if wt_after != 0 && f.emitted_sig_value() < wt_after {
                 self.flush_fence_signals_locked();
             }
             return;
         }
         let cbs = self.take_pending_cbs_locked();
         let mut sigs = self.take_deferred_fence_signals_locked();
-        f.emitted_sig_value.fetch_max(v, O::AcqRel);
+        f.note_gpu_signal_emitted(v);
         sigs.push((f.ev.clone(), v));
         self.dispatch_commit_and_signals_locked(cbs, sigs);
     }

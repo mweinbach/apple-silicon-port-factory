@@ -803,6 +803,7 @@ fn g45_stage_b_gfx_desc_table_exact_resolves_per_resource_vs_ps_ia_binds_and_gua
     .unwrap();
     // Model a graphics PSO whose PS reads root CBV `param 0` + descriptor-table SRV `TableEntry(1, 0)` (`READS_TEX`):
     let pso = Arc::new(GraphicsPipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,
@@ -854,6 +855,8 @@ fn g45_stage_b_gfx_desc_table_exact_resolves_per_resource_vs_ps_ia_binds_and_gua
         }),
         vs_hk_profile: pso_base.vs_hk_profile,
         ps_hk_profile: pso_base.ps_hk_profile,
+        vs_plans: Default::default(),
+        ps_plans: None,
         icb_desc: None,
         icb_pso: std::sync::OnceLock::new(),
     });

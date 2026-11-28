@@ -235,18 +235,39 @@ impl<'a> CompileRequest<'a> {
     /// Cache key: DXIL hash + root signature hashes + entry + options + converter identity.
     pub fn cache_key(&self, converter_fingerprint: &str) -> u128 {
         let mut k = KeyHasher::new("dxil-metal/compile/v1");
-        k.u128(hash128(self.dxil));
+        let dxil_hash = hash128(self.dxil);
+        k.u128(dxil_hash);
         k.u128(self.root_signature.map_or(0, |r| r.hash()));
         k.u128(self.local_root_signature.map_or(0, |r| r.hash()));
         k.bytes(self.entry_point.unwrap_or("").as_bytes());
         self.options.hash_into(&mut k);
         k.bytes(converter_fingerprint.as_bytes());
-        if crate::bitcode::needs_fp64_lowering(self.dxil) {
+        if cached_needs_fp64_lowering(dxil_hash, self.dxil) {
             k.bytes(b"fp64-lower/v1");
         }
         k.bytes(b"air-tbuf/v2");
         k.finish()
     }
+}
+
+/// Process-wide memoization of [`crate::bitcode::needs_fp64_lowering`] keyed by
+/// the 128-bit DXIL content hash (already computed by [`CompileRequest::cache_key`])
+/// so repeated PSO creations sharing a shader never re-parse its LLVM bitcode.
+fn cached_needs_fp64_lowering(dxil_hash: u128, dxil: &[u8]) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    static CACHE: OnceLock<RwLock<HashMap<u128, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(&v) = cache.read().unwrap().get(&dxil_hash) {
+        return v;
+    }
+    let v = crate::bitcode::needs_fp64_lowering(dxil);
+    let mut g = cache.write().unwrap();
+    if g.len() >= 32_768 {
+        g.clear();
+    }
+    g.insert(dxil_hash, v);
+    v
 }
 
 /// A converted shader.
