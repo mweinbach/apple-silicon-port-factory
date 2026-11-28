@@ -973,6 +973,102 @@ fn work_queue_put_work_item_and_custom_queue() {
         com_call_release(st1);
         com_call_release(st2);
         com_call_release(cb);
+
+        // MFASYNC_CALLBACK_QUEUE_MULTITHREADED must dispatch work concurrently on >1 worker:
+        // item 1 blocks on a barrier that only item 2 (queued on the same MULTITHREADED queue)
+        // can satisfy — a single-worker queue would deadlock here.
+        #[repr(C)]
+        struct BarrierCallback {
+            vtbl: *const usize,
+            refs: std::sync::atomic::AtomicU32,
+            barrier: std::sync::Arc<std::sync::Barrier>,
+            done: std::sync::Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
+        }
+        unsafe extern "win64" fn barrier_cb_qi(
+            this: usize,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if ppv.is_null() {
+                return crate::types::E_POINTER;
+            }
+            std::ptr::write_unaligned(ppv, std::ptr::null_mut());
+            let g = crate::com::read_guid(riid).unwrap();
+            if g == IID_IUnknown || g == IID_IMFAsyncCallback {
+                let cb = &*(this as *const BarrierCallback);
+                cb.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::ptr::write_unaligned(ppv, this as *mut c_void);
+                return S_OK;
+            }
+            crate::types::E_NOINTERFACE
+        }
+        unsafe extern "win64" fn barrier_cb_add_ref(this: usize) -> u32 {
+            let cb = &*(this as *const BarrierCallback);
+            cb.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+        }
+        unsafe extern "win64" fn barrier_cb_release(this: usize) -> u32 {
+            let cb = &*(this as *const BarrierCallback);
+            let prev = cb.refs.fetch_sub(1, std::sync::atomic::Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+                drop(Box::from_raw(this as *mut BarrierCallback));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn barrier_cb_get_params(
+            _this: usize,
+            _pflags: *mut u32,
+            _pqueue: *mut u32,
+        ) -> HRESULT {
+            crate::types::E_NOTIMPL
+        }
+        unsafe extern "win64" fn barrier_cb_invoke(
+            this: usize,
+            _p_async_result: *mut c_void,
+        ) -> HRESULT {
+            let cb = &*(this as *const BarrierCallback);
+            cb.barrier.wait();
+            let (m, cv) = &*cb.done;
+            let mut count = m.lock().unwrap();
+            *count += 1;
+            cv.notify_all();
+            S_OK
+        }
+        static BARRIER_VTBL: std::sync::OnceLock<[usize; 5]> = std::sync::OnceLock::new();
+        let bvtbl = BARRIER_VTBL.get_or_init(|| {
+            crate::com::register_vtable([
+                barrier_cb_qi as *const () as usize,
+                barrier_cb_add_ref as *const () as usize,
+                barrier_cb_release as *const () as usize,
+                barrier_cb_get_params as *const () as usize,
+                barrier_cb_invoke as *const () as usize,
+            ])
+        });
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let done = std::sync::Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+        let bcb = Box::into_raw(Box::new(BarrierCallback {
+            vtbl: bvtbl.as_ptr(),
+            refs: std::sync::atomic::AtomicU32::new(1),
+            barrier,
+            done: std::sync::Arc::clone(&done),
+        })) as *mut c_void;
+
+        assert_eq!(MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, bcb, std::ptr::null_mut()), S_OK);
+        assert_eq!(MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, bcb, std::ptr::null_mut()), S_OK);
+        {
+            let (m, cv) = &*done;
+            let mut g = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while *g < 2 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "MFASYNC_CALLBACK_QUEUE_MULTITHREADED deadlocked instead of running concurrently");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+        }
+        com_call_release(bcb);
     }
 }
 

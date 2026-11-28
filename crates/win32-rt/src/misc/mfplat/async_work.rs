@@ -119,12 +119,15 @@ unsafe extern "win64" fn async_res_get_state(this: usize, out: *mut *mut c_void)
     let Some(r) = async_res_ref(this) else {
         return E_INVALIDARG;
     };
-    let st = r.inner.lock().unwrap_or_else(|e| e.into_inner()).state;
-    if st == 0 {
-        // Per Microsoft Learn IMFAsyncResult::GetState: returns E_POINTER when no state object was set.
-        return E_POINTER;
-    }
-    com_call_add_ref(st as *mut c_void);
+    let st = {
+        let inner = r.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.state == 0 {
+            // Per Microsoft Learn IMFAsyncResult::GetState: returns E_POINTER when no state object was set.
+            return E_POINTER;
+        }
+        com_call_add_ref(inner.state as *mut c_void);
+        inner.state
+    };
     std::ptr::write_unaligned(out, st as *mut c_void);
     S_OK
 }
@@ -152,12 +155,15 @@ unsafe extern "win64" fn async_res_get_object(this: usize, out: *mut *mut c_void
     let Some(r) = async_res_ref(this) else {
         return E_INVALIDARG;
     };
-    let obj = r.inner.lock().unwrap_or_else(|e| e.into_inner()).object;
-    if obj == 0 {
-        // Per Microsoft Learn IMFAsyncResult::GetObject: returns E_POINTER when no object is associated.
-        return E_POINTER;
-    }
-    com_call_add_ref(obj as *mut c_void);
+    let obj = {
+        let inner = r.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.object == 0 {
+            // Per Microsoft Learn IMFAsyncResult::GetObject: returns E_POINTER when no object is associated.
+            return E_POINTER;
+        }
+        com_call_add_ref(inner.object as *mut c_void);
+        inner.object
+    };
     std::ptr::write_unaligned(out, obj as *mut c_void);
     S_OK
 }
@@ -217,13 +223,11 @@ unsafe fn async_result_get_callback(async_res: *mut c_void) -> Option<usize> {
     if vt != async_result_vtable().as_ptr() {
         return None;
     }
-    let cb = {
-        let r = &*(async_res as *const AsyncResultObj);
-        r.inner.lock().unwrap_or_else(|e| e.into_inner()).callback
-    };
-    if cb != 0 {
-        com_call_add_ref(cb as *mut c_void);
-        Some(cb)
+    let r = &*(async_res as *const AsyncResultObj);
+    let inner = r.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if inner.callback != 0 {
+        com_call_add_ref(inner.callback as *mut c_void);
+        Some(inner.callback)
     } else {
         None
     }
@@ -279,10 +283,14 @@ pub(super) unsafe fn invoke_callback(p_async_result: *mut c_void) -> HRESULT {
 // Media Foundation Work Queues
 // ============================================================================
 
+const MULTITHREADED_MAX_WORKERS: usize = 8;
+
 struct WorkQueueInner {
     items: VecDeque<usize>, // AddRef'd IMFAsyncResult*
     closed: bool,
-    worker_started: bool,
+    active_workers: usize,
+    idle_workers: usize,
+    max_workers: usize,
 }
 
 struct WorkQueue {
@@ -291,12 +299,14 @@ struct WorkQueue {
 }
 
 impl WorkQueue {
-    fn new() -> Arc<Self> {
+    fn new(max_workers: usize) -> Arc<Self> {
         Arc::new(Self {
             inner: Mutex::new(WorkQueueInner {
                 items: VecDeque::new(),
                 closed: false,
-                worker_started: false,
+                active_workers: 0,
+                idle_workers: 0,
+                max_workers: max_workers.max(1),
             }),
             cv: Condvar::new(),
         })
@@ -309,9 +319,9 @@ impl WorkQueue {
                 return MF_E_INVALID_WORKQUEUE;
             }
             st.items.push_back(async_res);
-            let spawn = !st.worker_started;
+            let spawn = st.items.len() > st.idle_workers && st.active_workers < st.max_workers;
             if spawn {
-                st.worker_started = true;
+                st.active_workers += 1;
             }
             self.cv.notify_one();
             spawn
@@ -328,10 +338,12 @@ impl WorkQueue {
                                 break Some(item);
                             }
                             if st.closed {
-                                st.worker_started = false;
+                                st.active_workers = st.active_workers.saturating_sub(1);
                                 break None;
                             }
+                            st.idle_workers += 1;
                             st = q.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            st.idle_workers = st.idle_workers.saturating_sub(1);
                         }
                     };
                     let Some(item) = next else {
@@ -345,14 +357,16 @@ impl WorkQueue {
                 0
             });
             if crate::thread::spawn(body, 256 * 1024, false, false).is_err() {
-                // Roll back the queued item if worker spawning is disabled (e.g. NO_SPAWN difftest).
+                // Roll back the queued item only when zero workers remain to service it.
                 // Caller retains ownership of `async_res` and releases it on error.
                 let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                st.worker_started = false;
-                if let Some(pos) = st.items.iter().rposition(|&x| x == async_res) {
-                    st.items.remove(pos);
+                st.active_workers = st.active_workers.saturating_sub(1);
+                if st.active_workers == 0 {
+                    if let Some(pos) = st.items.iter().rposition(|&x| x == async_res) {
+                        st.items.remove(pos);
+                    }
+                    return E_FAIL;
                 }
-                return E_FAIL;
             }
         }
         S_OK
@@ -399,11 +413,23 @@ fn is_standard_queue(dw_queue: u32) -> bool {
     )
 }
 
+fn standard_queue_concurrency(dw_queue: u32) -> usize {
+    match dw_queue {
+        MFASYNC_CALLBACK_QUEUE_MULTITHREADED | MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION => {
+            MULTITHREADED_MAX_WORKERS
+        }
+        _ => 1,
+    }
+}
+
 fn lookup_queue(dw_queue: u32) -> Option<Arc<WorkQueue>> {
     let mut reg = work_queues().lock().unwrap_or_else(|e| e.into_inner());
     if is_standard_queue(dw_queue) {
+        let concurrency = standard_queue_concurrency(dw_queue);
         return Some(Arc::clone(
-            reg.standard.entry(dw_queue).or_insert_with(WorkQueue::new),
+            reg.standard
+                .entry(dw_queue)
+                .or_insert_with(|| WorkQueue::new(concurrency)),
         ));
     }
     reg.custom.get(&dw_queue).map(|(_, q)| Arc::clone(q))
@@ -416,7 +442,7 @@ pub(super) unsafe fn allocate_work_queue(pdw_work_queue: *mut u32) -> HRESULT {
     let mut reg = work_queues().lock().unwrap_or_else(|e| e.into_inner());
     let id = reg.next_custom_id;
     reg.next_custom_id = reg.next_custom_id.wrapping_add(1).max(0x0001_0001);
-    reg.custom.insert(id, (1, WorkQueue::new()));
+    reg.custom.insert(id, (1, WorkQueue::new(1)));
     std::ptr::write_unaligned(pdw_work_queue, id);
     S_OK
 }

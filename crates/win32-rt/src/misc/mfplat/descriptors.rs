@@ -190,12 +190,12 @@ unsafe extern "win64" fn mth_get_media_type_by_index(
     };
     let mt = {
         let st = h.state.lock().unwrap_or_else(|e| e.into_inner());
-        match st.media_types.get(idx as usize).copied() {
-            Some(p) => p,
-            None => return MF_E_NO_MORE_TYPES,
-        }
+        let Some(p) = st.media_types.get(idx as usize).copied() else {
+            return MF_E_NO_MORE_TYPES;
+        };
+        com_call_add_ref(p as *mut c_void);
+        p
     };
-    com_call_add_ref(mt as *mut c_void);
     std::ptr::write_unaligned(out, mt as *mut c_void);
     S_OK
 }
@@ -232,11 +232,16 @@ unsafe extern "win64" fn mth_get_current_media_type(
     let Some(h) = mth_ref(this) else {
         return E_INVALIDARG;
     };
-    let cur = h.state.lock().unwrap_or_else(|e| e.into_inner()).current_type;
-    if cur == 0 {
-        return MF_E_NOT_INITIALIZED;
-    }
-    com_call_add_ref(cur as *mut c_void);
+    let cur = {
+        let st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.current_type == 0 {
+            return MF_E_NOT_INITIALIZED;
+        }
+        // Retain the returned media type while still holding `h.state` so a racing
+        // SetCurrentMediaType cannot replace and drop the last reference before AddRef.
+        com_call_add_ref(st.current_type as *mut c_void);
+        st.current_type
+    };
     std::ptr::write_unaligned(out, cur as *mut c_void);
     S_OK
 }
