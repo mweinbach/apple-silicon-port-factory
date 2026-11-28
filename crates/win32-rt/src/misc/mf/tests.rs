@@ -5291,14 +5291,55 @@ fn media_session_immediate_replacement_flushes_reused_stream_sink() {
         assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
 
         // Give topo1's pump time to pull [0xA1] from src1 and enqueue it into the shared sink's
-        // clock scheduler (clock is frozen at 0, so [0xA1] stays queued).
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        // clock scheduler (clock is frozen at 0, so [0xA1] stays queued). Also queue MEEndOfStream
+        // on topo1's stream so topo1's pump places an active EOS marker behind [0xA1] in the shared
+        // sink — flushing it on immediate replacement emits MEStreamSinkMarker(E_ABORT) which the
+        // replacement pump must ignore rather than treating as a fatal error!
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let topo1_stream = (*(src1 as *const TestMediaSource)).stream as *mut c_void;
+        assert_eq!(
+            com_call_slot_raw(
+                topo1_stream,
+                6, // IMFMediaEventGenerator::QueueEvent
+                &[
+                    ME_END_OF_STREAM as u64,
+                    (&Guid::ZERO as *const Guid) as u64,
+                    S_OK as u32 as u64,
+                    0,
+                ],
+            )
+            .unwrap() as HRESULT,
+            S_OK
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
         assert_eq!(log.0.lock().unwrap().samples.len(), 0);
 
         // Immediately replace topo1 with topo2 sharing the exact same sink: must flush [0xA1]
-        // without shutting down the shared sink, then immediately deliver [0xB2] at t = 0!
+        // and its queued EOS marker without shutting down the shared sink or failing topo2 on the
+        // retired E_ABORT marker, then immediately deliver [0xB2] at t = 0 to MESessionEnded!
         assert_eq!(s_set_topo(sess, MFSESSION_SETTOPOLOGY_IMMEDIATE, topo2), S_OK);
-        wait_for_session_event(sess, ME_SESSION_ENDED);
+        let s_get_ev: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            vslot(sess, 3);
+        let mut saw_ended = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !saw_ended && std::time::Instant::now() < deadline {
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            if s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev) == S_OK && !ev.is_null() {
+                let mut met = 0u32;
+                let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
+                com_call_release(ev);
+                assert_ne!(
+                    met, ME_ERROR,
+                    "retired presentation's E_ABORT marker must not fail replacement topology"
+                );
+                if met == ME_SESSION_ENDED {
+                    saw_ended = true;
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert!(saw_ended, "expected MESessionEnded for replacement topology");
 
         // Even after advancing clock past 50_000_000, flushed sample [0xA1] must NEVER fire!
         (*ts).state.lock().unwrap().1 = 60_000_000;

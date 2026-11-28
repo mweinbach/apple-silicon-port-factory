@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
@@ -45,6 +45,17 @@ const VT_I8: u16 = 20;
 
 const MFSTREAMSINK_MARKER_ENDOFSEGMENT: u32 = 1;
 const E_NOTIMPL: HRESULT = 0x8000_4001u32 as HRESULT;
+
+static NEXT_EOS_MARKER_COOKIE: AtomicI64 = AtomicI64::new(1);
+
+fn alloc_eos_marker_cookie() -> i64 {
+    loop {
+        let v = NEXT_EOS_MARKER_COOKIE.fetch_add(1, Ordering::Relaxed);
+        if v != 0 {
+            return v;
+        }
+    }
+}
 
 const MFCLOCK_STATE_RUNNING: u32 = 1;
 const MFCLOCK_STATE_STOPPED: u32 = 2;
@@ -1251,7 +1262,6 @@ unsafe fn spawn_pipeline_pump(
         }
 
         let mut cur_res: Option<PumpResources> = Some(initial_res);
-        let mut next_marker_cookie: i64 = 1;
 
         'topology: while !pump_is_stopped(&ctrl_c) {
             let Some(res) = cur_res.as_ref() else {
@@ -1321,6 +1331,44 @@ unsafe fn spawn_pipeline_pump(
                         let mut ev_hr: HRESULT = S_OK;
                         let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
                         let _ = com_call_slot(ev, 35, (&mut ev_hr as *mut HRESULT) as u64, 0, 0);
+                        if met == ME_STREAM_SINK_MARKER {
+                            let mut matched_active = false;
+                            if let Some(expected_cookie) = route.eos_marker_cookie {
+                                let mut pv = [0u8; 24];
+                                if com_call_slot(ev, 36, pv.as_mut_ptr() as u64, 0, 0) >= 0 {
+                                    let vt = std::ptr::read_unaligned(pv.as_ptr() as *const u16);
+                                    let val = std::ptr::read_unaligned(
+                                        pv.as_ptr().add(8) as *const i64,
+                                    );
+                                    let _ = PropVariantClear(pv.as_mut_ptr());
+                                    if vt == VT_I8 && val == expected_cookie {
+                                        matched_active = true;
+                                    }
+                                }
+                            }
+                            com_call_release(ev);
+                            if matched_active {
+                                if ev_hr < 0 {
+                                    if !pump_is_stopped(&ctrl_c) {
+                                        emit_session_event(
+                                            res.eq_addr as *mut c_void,
+                                            ME_ERROR,
+                                            ev_hr,
+                                            std::ptr::null_mut(),
+                                            None,
+                                        );
+                                        had_error = true;
+                                    }
+                                    route.ended = true;
+                                    break;
+                                }
+                                route.sink_drained = true;
+                                route.ended = true;
+                            }
+                            // Unmatched markers (including E_ABORT from flushing a retired
+                            // presentation or explicit seek on a reused sink) are ignored.
+                            continue;
+                        }
                         if met == ME_ERROR || ev_hr < 0 {
                             com_call_release(ev);
                             let err_hr = if ev_hr < 0 { ev_hr } else { E_FAIL };
@@ -1338,22 +1386,6 @@ unsafe fn spawn_pipeline_pump(
                         match met {
                             ME_STREAM_SINK_REQUEST_SAMPLE => {
                                 route.sink_demand = route.sink_demand.saturating_add(1);
-                            }
-                            ME_STREAM_SINK_MARKER => {
-                                if let Some(expected_cookie) = route.eos_marker_cookie {
-                                    let mut pv = [0u8; 24];
-                                    if com_call_slot(ev, 36, pv.as_mut_ptr() as u64, 0, 0) >= 0 {
-                                        let vt = std::ptr::read_unaligned(pv.as_ptr() as *const u16);
-                                        let val = std::ptr::read_unaligned(
-                                            pv.as_ptr().add(8) as *const i64,
-                                        );
-                                        let _ = PropVariantClear(pv.as_mut_ptr());
-                                        if vt == VT_I8 && val == expected_cookie {
-                                            route.sink_drained = true;
-                                            route.ended = true;
-                                        }
-                                    }
-                                }
                             }
                             ME_STREAM_SINK_STOPPED | ME_STREAM_SINK_PAUSED => {
                                 // Clear any stale pre-stop/pre-pause demand before subsequent
@@ -1623,8 +1655,7 @@ unsafe fn spawn_pipeline_pump(
                             // Place an end-of-segment marker on the stream sink and wait for
                             // MEStreamSinkMarker so async/clock-scheduled sinks finish delivering
                             // their final buffered sample before the presentation is retired.
-                            let cookie = next_marker_cookie;
-                            next_marker_cookie = next_marker_cookie.wrapping_add(1).max(1);
+                            let cookie = alloc_eos_marker_cookie();
                             let mut pv_ctx = [0u8; 24];
                             std::ptr::write_unaligned(pv_ctx.as_mut_ptr() as *mut u16, VT_I8);
                             std::ptr::write_unaligned(
