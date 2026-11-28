@@ -1275,9 +1275,39 @@ fn apply_startup_manifest_knobs(
     Ok(temp_static_aot_stage)
 }
 
+fn route_authorizes_native_module(
+    routing: &port_manifest::DllRoutingTable,
+    guest_dll: &str,
+) -> bool {
+    let norm = pe_image::normalize_dll_name(guest_dll);
+    let canon = win32_rt::canonical_dll(guest_dll);
+    let self_ok = match routing.route(&norm) {
+        port_manifest::DllRoute::Builtin { provider: None } => true,
+        port_manifest::DllRoute::Builtin { provider: Some(p) } => {
+            win32_rt::canonical_dll(&p) == canon
+        }
+        _ => false,
+    };
+    if !self_ok {
+        return false;
+    }
+    if canon != norm {
+        if let Some(canon_route) = routing.routes().get(&canon) {
+            match canon_route {
+                port_manifest::DllRoute::Builtin { provider: None } => {}
+                port_manifest::DllRoute::Builtin { provider: Some(p) }
+                    if win32_rt::canonical_dll(p) == canon => {}
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 fn configure_manifest_native_modules(
     manifest: &port_manifest::GameManifest,
     base_dir: &std::path::Path,
+    routing: &port_manifest::DllRoutingTable,
     child_process_mode: bool,
 ) -> Vec<std::sync::Arc<win32_rt::native_module::NativeModuleBinding>> {
     if child_process_mode {
@@ -1287,10 +1317,29 @@ fn configure_manifest_native_modules(
                 manifest.native_modules.len()
             );
         }
-        win32_rt::DllRegistry::disable_native_modules_for_child_process(manifest, base_dir)
-    } else {
-        win32_rt::DllRegistry::register_native_modules_from_manifest(manifest, base_dir)
+        return win32_rt::DllRegistry::disable_native_modules_for_child_process(manifest, base_dir);
     }
+
+    let mut out = Vec::new();
+    for (dll, spec) in &manifest.native_modules {
+        let resolved = win32_rt::native_module::resolve_module_path(&spec.path, base_dir);
+        // Protect every declared path before guest execution even when skipped by routing.
+        win32_rt::path::protect_native_file(&resolved);
+        if !route_authorizes_native_module(routing, dll) {
+            log::info!(
+                "port-runner: skipping native module {} (effective route {:?} does not authorize native builtin)",
+                dll,
+                routing.route(dll)
+            );
+            continue;
+        }
+        out.push(win32_rt::DllRegistry::register_native_module(
+            dll,
+            resolved,
+            &spec.exports,
+        ));
+    }
+    out
 }
 
 fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
@@ -1602,11 +1651,6 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         log_dir_name,
         legacy_remedy_migration,
     });
-    if let Some(m) = &manifest {
-        w::middleware::configure_from_manifest(m);
-        let base_dir = manifest_dir.as_deref().unwrap_or(&game_dir);
-        configure_manifest_native_modules(m, base_dir, child_process_mode);
-    }
     let env_override: Option<String> = if args.no_builtin_overrides {
         Some("0".to_string())
     } else {
@@ -1621,6 +1665,11 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         None => port_manifest::GameManifest::default()
             .routing_table(plugin_dll_routes, env_override.as_deref()),
     };
+    if let Some(m) = &manifest {
+        w::middleware::configure_from_manifest(m);
+        let base_dir = manifest_dir.as_deref().unwrap_or(&game_dir);
+        configure_manifest_native_modules(m, base_dir, &routing, child_process_mode);
+    }
     if let Some(p) = plugin {
         p.on_pre_load();
     }
@@ -2657,7 +2706,8 @@ path = "Game/libchild_ctor.dylib"
 exports = ["ChildNoop -> child_noop"]
 "#;
         let manifest = target::TargetManifest::parse(toml);
-        let bindings = configure_manifest_native_modules(&manifest, &dir, true);
+        let routing = manifest.routing_table(&[], None);
+        let bindings = configure_manifest_native_modules(&manifest, &dir, &routing, true);
         assert_eq!(bindings.len(), 1);
         assert!(
             bindings[0].loaded_module().is_none(),
@@ -2679,6 +2729,64 @@ exports = ["ChildNoop -> child_noop"]
         );
         // Sibling guest files inside Game/ remain writable.
         assert!(!win32_rt::path::is_protected_host_write(&game_sub.join("save.dat")));
+
+        // Also verify parent-process launch honors disabled / guest-only / --no-builtin-overrides
+        // routes BEFORE calling dlopen (constructor must never run).
+        let toml_routes = r#"
+[app]
+id = "loader-native-mod-route-test"
+
+[dlls]
+"route_disabled_fixture.dll" = "disabled"
+"route_guest_only_fixture.dll" = "guest-only"
+
+[native_modules."route_disabled_fixture.dll"]
+path = "Game/libchild_ctor.dylib"
+exports = ["ChildNoop -> child_noop"]
+
+[native_modules."route_guest_only_fixture.dll"]
+path = "Game/libchild_ctor.dylib"
+exports = ["ChildNoop -> child_noop"]
+
+[native_modules."route_env_blocked_fixture.dll"]
+path = "Game/libchild_ctor.dylib"
+exports = ["ChildNoop -> child_noop"]
+"#;
+        let m_routes = target::TargetManifest::parse(toml_routes);
+        // With --no-builtin-overrides (env_override = Some("0")), ALL three are blocked before dlopen.
+        let r_no_overrides = m_routes.routing_table(&[], Some("0"));
+        let b_none = configure_manifest_native_modules(&m_routes, &dir, &r_no_overrides, false);
+        assert!(b_none.is_empty(), "--no-builtin-overrides must skip all native modules");
+        assert!(
+            !marker_path.exists(),
+            "dylib constructor must not run when --no-builtin-overrides is active"
+        );
+        assert!(win32_rt::DllRegistry::find_builtin("route_disabled_fixture.dll").is_none());
+        assert!(win32_rt::DllRegistry::find_builtin("route_guest_only_fixture.dll").is_none());
+        assert!(win32_rt::DllRegistry::find_builtin("route_env_blocked_fixture.dll").is_none());
+
+        // Without env override, disabled & guest-only stay blocked before dlopen while an
+        // authorized route is permitted.
+        let r_default = m_routes.routing_table(&[], None);
+        assert!(!route_authorizes_native_module(&r_default, "route_disabled_fixture.dll"));
+        assert!(!route_authorizes_native_module(&r_default, "route_guest_only_fixture.dll"));
+        assert!(route_authorizes_native_module(&r_default, "route_env_blocked_fixture.dll"));
+
+        let mut m_only_blocked = m_routes.clone();
+        m_only_blocked
+            .native_modules
+            .remove("route_env_blocked_fixture.dll");
+        let r_only_blocked = m_only_blocked.routing_table(&[], None);
+        let b_blocked =
+            configure_manifest_native_modules(&m_only_blocked, &dir, &r_only_blocked, false);
+        assert!(
+            b_blocked.is_empty(),
+            "disabled and guest-only native modules must not be loaded"
+        );
+        assert!(
+            !marker_path.exists(),
+            "dylib constructor must not run for disabled or guest-only routes"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
