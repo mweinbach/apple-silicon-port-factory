@@ -1,18 +1,430 @@
 //! User-mode synchronization primitives whose state lives in Windows-owned
 //! memory: CRITICAL_SECTION, SRWLOCK, CONDITION_VARIABLE, INIT_ONCE,
-//! WaitOnAddress, SLIST. Blocking uses `parking_lot_core` keyed by address.
+//! WaitOnAddress, SLIST.
+//!
+//! Contended blocking uses a sharded, 128-byte cache-line-aligned intrusive
+//! wait table (`AddrWaitTable`) backed by each thread's own 128B-aligned
+//! [`crate::park::Parker`] (`__ulock_wait` / `__ulock_wake`), eliminating
+//! `parking_lot_core`'s macOS `pthread_cond` / `pthread_mutex` syscall overhead
+//! and 64-byte bucket false sharing.
 
+use crate::park::{self, Parker, WordLock};
 use crate::types::*;
-use parking_lot_core::{
-    park, unpark_all, unpark_filter, unpark_one, FilterOp, ParkResult, ParkToken, UnparkToken,
-    DEFAULT_PARK_TOKEN, DEFAULT_UNPARK_TOKEN,
-};
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-fn deadline(ms: u32) -> Option<Instant> {
-    (ms != INFINITE).then(|| Instant::now() + Duration::from_millis(ms as u64))
+// ---------------------------------------------------------------------------
+// Sharded 128B-aligned intrusive wait table backed by per-thread `__ulock`
+// ---------------------------------------------------------------------------
+
+const WAIT_BUCKET_BITS: u32 = 8;
+const WAIT_BUCKETS: usize = 1 << WAIT_BUCKET_BITS; // 256 buckets * 128 B = 32 KiB
+const MAX_CONCURRENT_WAIT_SPINNERS: u32 = 2;
+
+const TOKEN_DEFAULT: u8 = 0;
+const TOKEN_SRW_READER: u8 = 1;
+const TOKEN_SRW_WRITER: u8 = 2;
+const TOKEN_CV: u8 = 3;
+
+const UNPARK_DEFAULT: u8 = 0;
+const UNPARK_ALLOW_READER: u8 = 1;
+const UNPARK_WRITER_HANDOFF: u8 = 2;
+
+/// Enable wait morphing from `SleepConditionVariableSRW` (exclusive, infinite)
+/// directly onto the associated `SRWLOCK`'s wait queue on `Wake*ConditionVariable`
+/// (`PORT_CV_REQUEUE=0` disables for A/B profiling).
+#[inline(always)]
+fn cv_requeue_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !std::env::var("PORT_CV_REQUEUE")
+            .ok()
+            .is_some_and(|v| v.trim() == "0")
+    })
+}
+
+thread_local! {
+    static SYNC_PARKER: Arc<Parker> = Arc::new(Parker::new());
+}
+
+#[inline]
+fn sync_parker() -> Arc<Parker> {
+    SYNC_PARKER.try_with(Arc::clone).unwrap_or_else(|_| Arc::new(Parker::new()))
+}
+
+#[inline]
+fn try_claim_spinner(spinners: &AtomicU32) -> bool {
+    let mut cur = spinners.load(Relaxed);
+    while cur < MAX_CONCURRENT_WAIT_SPINNERS {
+        match spinners.compare_exchange_weak(cur, cur + 1, Acquire, Relaxed) {
+            Ok(_) => return true,
+            Err(v) => cur = v,
+        }
+    }
+    false
+}
+
+/// Stack-allocated doubly-linked intrusive waiter node.
+///
+/// SAFETY: All non-atomic fields are owned exclusively by the enclosing bucket's
+/// `WordLock` while `in_queue == true`. A waker writes `unpark_token`,
+/// `requeued`, `cv_accounted`, clones `Arc<Parker>`, unlinks the node, and then
+/// stores `in_queue = false` with `Release` ordering. Once the waiter observes
+/// `in_queue.load(Acquire) == false`, it regains exclusive ownership of the node
+/// without re-acquiring the bucket lock.
+struct WaitNode {
+    prev: *mut WaitNode,
+    next: *mut WaitNode,
+    key: usize,
+    requeue_srw: usize,
+    parker: *const Parker,
+    park_token: u8,
+    unpark_token: u8,
+    requeued: bool,
+    cv_accounted: bool,
+    in_queue: AtomicBool,
+    bucket_idx: AtomicU16,
+}
+
+impl WaitNode {
+    #[inline]
+    const fn new(
+        key: usize,
+        park_token: u8,
+        requeue_srw: usize,
+        bucket_idx: u16,
+        parker: *const Parker,
+    ) -> Self {
+        Self {
+            prev: std::ptr::null_mut(),
+            next: std::ptr::null_mut(),
+            key,
+            requeue_srw,
+            parker,
+            park_token,
+            unpark_token: UNPARK_DEFAULT,
+            requeued: false,
+            cv_accounted: false,
+            in_queue: AtomicBool::new(false),
+            bucket_idx: AtomicU16::new(bucket_idx),
+        }
+    }
+}
+
+/// Cache-line-aligned (128 B on Apple Silicon) wait bucket preventing false
+/// sharing between unrelated addresses.
+#[repr(align(128))]
+struct AddrBucket {
+    lock: WordLock,
+    /// Number of waiters currently queued (or validating) in this bucket.
+    /// Zero allows lock-free zero-waiter wakes after a `SeqCst` fence.
+    waiters: AtomicU32,
+    /// Active spinners on addresses hashing to this bucket (capped at 2).
+    spinners: AtomicU32,
+    head: UnsafeCell<*mut WaitNode>,
+    tail: UnsafeCell<*mut WaitNode>,
+}
+
+unsafe impl Sync for AddrBucket {}
+
+impl AddrBucket {
+    const fn new() -> Self {
+        Self {
+            lock: WordLock::new(),
+            waiters: AtomicU32::new(0),
+            spinners: AtomicU32::new(0),
+            head: UnsafeCell::new(std::ptr::null_mut()),
+            tail: UnsafeCell::new(std::ptr::null_mut()),
+        }
+    }
+
+    #[inline]
+    unsafe fn push_tail_locked(&self, node: *mut WaitNode) {
+        let head = &mut *self.head.get();
+        let tail = &mut *self.tail.get();
+        (*node).prev = *tail;
+        (*node).next = std::ptr::null_mut();
+        if !(*tail).is_null() {
+            (**tail).next = node;
+        } else {
+            *head = node;
+        }
+        *tail = node;
+    }
+
+    #[inline]
+    unsafe fn unlink_locked(&self, node: *mut WaitNode) {
+        let head = &mut *self.head.get();
+        let tail = &mut *self.tail.get();
+        let prev = (*node).prev;
+        let next = (*node).next;
+        if !prev.is_null() {
+            (*prev).next = next;
+        } else {
+            *head = next;
+        }
+        if !next.is_null() {
+            (*next).prev = prev;
+        } else {
+            *tail = prev;
+        }
+        (*node).prev = std::ptr::null_mut();
+        (*node).next = std::ptr::null_mut();
+    }
+
+    /// Unlink `node`, decrement `waiters`, record `unpark_token`, clone its
+    /// `Arc<Parker>`, and release ownership (`in_queue = false`, `Release`).
+    #[inline]
+    unsafe fn pop_node_locked(&self, node: *mut WaitNode, unpark_token: u8) -> Arc<Parker> {
+        self.unlink_locked(node);
+        self.waiters.fetch_sub(1, Relaxed);
+        (*node).unpark_token = unpark_token;
+        Arc::increment_strong_count((*node).parker);
+        let parker = Arc::from_raw((*node).parker);
+        (*node).in_queue.store(false, Release);
+        parker
+    }
+}
+
+static WAIT_TABLE: [AddrBucket; WAIT_BUCKETS] = [const { AddrBucket::new() }; WAIT_BUCKETS];
+
+#[inline(always)]
+fn bucket_of(key: usize) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - WAIT_BUCKET_BITS)) & (WAIT_BUCKETS - 1)
+}
+
+/// Small stack-allocated batch for calling `Parker::unpark()` outside bucket locks.
+struct SyncWakeBatch {
+    inline: [Option<Arc<Parker>>; 16],
+    len: usize,
+    extra: Vec<Arc<Parker>>,
+}
+
+impl SyncWakeBatch {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [const { None }; 16],
+            len: 0,
+            extra: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, p: Arc<Parker>) {
+        if self.len < 16 {
+            self.inline[self.len] = Some(p);
+            self.len += 1;
+        } else {
+            self.extra.push(p);
+        }
+    }
+
+    #[inline]
+    fn unpark_all(mut self) {
+        for slot in &mut self.inline[..self.len] {
+            if let Some(p) = slot.take() {
+                p.unpark();
+            }
+        }
+        for p in self.extra {
+            p.unpark();
+        }
+    }
+}
+
+enum ParkOutcome {
+    /// Validation returned `false` before sleeping.
+    Invalid,
+    /// Woken by a waker (or early after being morphed onto `SRWLOCK`).
+    Unparked { token: u8, cv_accounted: bool },
+    /// Deadline expired or interrupted by `TerminateThread`.
+    TimedOut { cv_accounted: bool },
+}
+
+/// Park the current thread on `key` while `validate()` holds under the bucket lock.
+///
+/// Dekker ordering: increments `bucket.waiters` with `SeqCst` + full `SeqCst` fence
+/// strictly BEFORE calling `validate()`, pairing with every waker's `fence(SeqCst)`
+/// before checking `bucket.waiters.load(Acquire)`.
+#[inline]
+fn park_on_addr(
+    key: usize,
+    park_token: u8,
+    requeue_srw: usize,
+    deadline_ticks: Option<u64>,
+    is_lock: bool,
+    mut validate: impl FnMut() -> bool,
+) -> ParkOutcome {
+    let parker = sync_parker();
+    let init_idx = bucket_of(key);
+    let node = UnsafeCell::new(WaitNode::new(
+        key,
+        park_token,
+        requeue_srw,
+        init_idx as u16,
+        Arc::as_ptr(&parker),
+    ));
+    let node_ptr = node.get();
+
+    loop {
+        // Arm strictly BEFORE inserting into the bucket so any subsequent pop+unpark
+        // is guaranteed to observe IDLE/SLEEPING rather than racing with arm().
+        parker.arm();
+        let b = &WAIT_TABLE[init_idx];
+        b.lock.lock();
+        // Publish waiter presence with a full StoreLoad barrier BEFORE re-checking
+        // the guest predicate (`validate`), preventing lost wakeups on ARM64.
+        b.waiters.fetch_add(1, SeqCst);
+        std::sync::atomic::fence(SeqCst);
+        if !validate() {
+            b.waiters.fetch_sub(1, Relaxed);
+            b.lock.unlock();
+            return ParkOutcome::Invalid;
+        }
+        unsafe {
+            (*node_ptr).key = key;
+            (*node_ptr).park_token = park_token;
+            (*node_ptr).unpark_token = UNPARK_DEFAULT;
+            (*node_ptr).requeue_srw = requeue_srw;
+            (*node_ptr).requeued = false;
+            (*node_ptr).cv_accounted = false;
+            (*node_ptr).bucket_idx.store(init_idx as u16, Relaxed);
+            (*node_ptr).in_queue.store(true, Relaxed);
+            b.push_tail_locked(node_ptr);
+        }
+        b.lock.unlock();
+
+        let interrupted = if is_lock {
+            parker.park_lock_sleep_only_ticks(deadline_ticks)
+        } else {
+            parker.park_sleep_only_ticks(deadline_ticks)
+        };
+
+        // Fast path: waker already unlinked `node` and released ownership ->
+        // zero bucket lock acquisition on wakeup.
+        if !unsafe { (*node_ptr).in_queue.load(Acquire) } {
+            let (token, cv_accounted) =
+                unsafe { ((*node_ptr).unpark_token, (*node_ptr).cv_accounted) };
+            return ParkOutcome::Unparked { token, cv_accounted };
+        }
+
+        // Slow path: still marked `in_queue` (timeout, EINTR, or stale prior unpark).
+        // Lock the node's current bucket (retrying if concurrently morphed to another bucket).
+        let mut unlinked_by_self = false;
+        loop {
+            let idx = unsafe { (*node_ptr).bucket_idx.load(Acquire) } as usize;
+            let cur_b = &WAIT_TABLE[idx];
+            cur_b.lock.lock();
+            if !unsafe { (*node_ptr).in_queue.load(Relaxed) } {
+                cur_b.lock.unlock();
+                break;
+            }
+            if unsafe { (*node_ptr).bucket_idx.load(Relaxed) } as usize != idx {
+                cur_b.lock.unlock();
+                continue;
+            }
+            unsafe {
+                cur_b.unlink_locked(node_ptr);
+                cur_b.waiters.fetch_sub(1, Relaxed);
+                (*node_ptr).in_queue.store(false, Relaxed);
+            }
+            unlinked_by_self = true;
+            cur_b.lock.unlock();
+            break;
+        }
+
+        let (token, requeued, cv_accounted) = unsafe {
+            ((*node_ptr).unpark_token, (*node_ptr).requeued, (*node_ptr).cv_accounted)
+        };
+        if !unlinked_by_self {
+            return ParkOutcome::Unparked { token, cv_accounted };
+        }
+        if requeued {
+            // Already morphed from CV -> SRW (and `cv_accounted == true`); return so
+            // `cv_wait` proceeds directly to reacquiring the SRWLock.
+            return ParkOutcome::Unparked { token: UNPARK_DEFAULT, cv_accounted };
+        }
+        if interrupted || park::deadline_expired(deadline_ticks) {
+            return ParkOutcome::TimedOut { cv_accounted };
+        }
+        // Spurious early return from a stale delayed unpark on a prior wait: re-validate and retry.
+    }
+}
+
+/// Wake one waiter parked on `key` (FIFO from `head`, used for locks).
+#[inline]
+fn unpark_one_fifo(key: usize) {
+    std::sync::atomic::fence(SeqCst);
+    let b = &WAIT_TABLE[bucket_of(key)];
+    if b.waiters.load(SeqCst) == 0 {
+        return;
+    }
+    let mut woke: Option<Arc<Parker>> = None;
+    b.lock.lock();
+    let mut cur = unsafe { *b.head.get() };
+    while !cur.is_null() {
+        let next = unsafe { (*cur).next };
+        if unsafe { (*cur).key } == key {
+            woke = Some(unsafe { b.pop_node_locked(cur, UNPARK_DEFAULT) });
+            break;
+        }
+        cur = next;
+    }
+    b.lock.unlock();
+    if let Some(p) = woke {
+        p.unpark();
+    }
+}
+
+/// Wake one waiter parked on `key` (LIFO from `tail` for warm worker-pool caches).
+#[inline]
+fn unpark_one_lifo(key: usize) {
+    std::sync::atomic::fence(SeqCst);
+    let b = &WAIT_TABLE[bucket_of(key)];
+    if b.waiters.load(SeqCst) == 0 {
+        return;
+    }
+    let mut woke: Option<Arc<Parker>> = None;
+    b.lock.lock();
+    let mut cur = unsafe { *b.tail.get() };
+    while !cur.is_null() {
+        let prev = unsafe { (*cur).prev };
+        if unsafe { (*cur).key } == key {
+            woke = Some(unsafe { b.pop_node_locked(cur, UNPARK_DEFAULT) });
+            break;
+        }
+        cur = prev;
+    }
+    b.lock.unlock();
+    if let Some(p) = woke {
+        p.unpark();
+    }
+}
+
+/// Wake all waiters parked on `key` (LIFO unpark order for warm cache locality).
+#[inline]
+fn unpark_all_key(key: usize) {
+    std::sync::atomic::fence(SeqCst);
+    let b = &WAIT_TABLE[bucket_of(key)];
+    if b.waiters.load(SeqCst) == 0 {
+        return;
+    }
+    let mut batch = SyncWakeBatch::new();
+    b.lock.lock();
+    let mut cur = unsafe { *b.tail.get() };
+    while !cur.is_null() {
+        let prev = unsafe { (*cur).prev };
+        if unsafe { (*cur).key } == key {
+            batch.push(unsafe { b.pop_node_locked(cur, UNPARK_DEFAULT) });
+        }
+        cur = prev;
+    }
+    b.lock.unlock();
+    batch.unpark_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -34,24 +446,43 @@ pub struct CriticalSection {
     pub spin_count: usize,
 }
 
+#[cold]
 unsafe fn cs_lock_slow(cs: &CriticalSection) {
     let key = cs as *const _ as usize;
-    let mut c = cs.lock_count.load(Relaxed);
-    // Brief spin first.
-    for _ in 0..(cs.spin_count & 0xFFFF).min(4000) {
-        if c == -1 && cs.lock_count.compare_exchange(-1, 0, Acquire, Relaxed).is_ok() {
-            return;
+    let spin_cfg = cs.spin_count & 0xFFFF;
+    if spin_cfg > 0 {
+        let iters = spin_cfg.min(4000);
+        let max_ticks = park::us_to_ticks(16);
+        let start = park::ticks_now();
+        let mut c = cs.lock_count.load(Relaxed);
+        for i in 0..iters {
+            if c == -1 && cs.lock_count.compare_exchange_weak(-1, 0, Acquire, Relaxed).is_ok() {
+                park::record_lock_spin_hit();
+                return;
+            }
+            std::hint::spin_loop();
+            if (i & 7) == 7 && park::ticks_now().wrapping_sub(start) >= max_ticks {
+                break;
+            }
+            c = cs.lock_count.load(Relaxed);
         }
-        std::hint::spin_loop();
-        c = cs.lock_count.load(Relaxed);
+    } else if park::spin_lock_until(u64::MAX, || {
+        cs.lock_count.load(Relaxed) == -1
+            && cs.lock_count.compare_exchange_weak(-1, 0, Acquire, Relaxed).is_ok()
+    }) {
+        return;
     }
+
+    let mut c = cs.lock_count.load(Relaxed);
     if c != 1 {
         c = cs.lock_count.swap(1, Acquire);
     }
     if c != -1 {
         let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
         while c != -1 {
-            park(key, || cs.lock_count.load(Relaxed) == 1, || {}, |_, _| {}, DEFAULT_PARK_TOKEN, None);
+            let _ = park_on_addr(key, TOKEN_DEFAULT, 0, None, true, || {
+                cs.lock_count.load(Acquire) == 1
+            });
             c = cs.lock_count.swap(1, Acquire);
         }
     }
@@ -111,17 +542,10 @@ pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
         }
         let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
         loop {
-            park(
-                key,
-                || {
-                    let _g = unaligned_lock(key);
-                    std::ptr::read_unaligned(base.add(0x08) as *const i32) == 1
-                },
-                || {},
-                |_, _| {},
-                DEFAULT_PARK_TOKEN,
-                None,
-            );
+            let _ = park_on_addr(key, TOKEN_DEFAULT, 0, None, true, || {
+                let _g = unaligned_lock(key);
+                std::ptr::read_unaligned(base.add(0x08) as *const i32) == 1
+            });
             let _g = unaligned_lock(key);
             let lc = std::ptr::read_unaligned(base.add(0x08) as *const i32);
             if lc == -1 {
@@ -200,7 +624,7 @@ pub unsafe extern "win64" fn LeaveCriticalSection(cs: *mut CriticalSection) {
             lc == 1
         };
         if wake {
-            unpark_one(key, |_| DEFAULT_UNPARK_TOKEN);
+            unpark_one_fifo(key);
         }
         return;
     }
@@ -210,7 +634,7 @@ pub unsafe extern "win64" fn LeaveCriticalSection(cs: *mut CriticalSection) {
     }
     cs.owning_thread.store(0, Relaxed);
     if cs.lock_count.swap(-1, Release) == 1 {
-        unpark_one(cs as *const _ as usize, |_| DEFAULT_UNPARK_TOKEN);
+        unpark_one_fifo(cs as *const _ as usize);
     }
 }
 
@@ -334,6 +758,17 @@ impl AtomicWord {
         }
     }
     #[inline]
+    unsafe fn fetch_or(self, val: usize, order: std::sync::atomic::Ordering) -> usize {
+        if (self.0 as usize) & 7 == 0 {
+            (&*(self.0 as *const AtomicUsize)).fetch_or(val, order)
+        } else {
+            let _g = unaligned_lock(self.0 as usize);
+            let prev = std::ptr::read_unaligned(self.0);
+            std::ptr::write_unaligned(self.0, prev | val);
+            prev
+        }
+    }
+    #[inline]
     unsafe fn fetch_add(self, val: usize, order: std::sync::atomic::Ordering) -> usize {
         if (self.0 as usize) & 7 == 0 {
             (&*(self.0 as *const AtomicUsize)).fetch_add(val, order)
@@ -371,11 +806,6 @@ pub const SRW_WAITING_WRITER: usize = 4;
 pub const SRW_READER: usize = 8;
 const SRW_READERS_MASK: usize = !7;
 
-const SRW_TOKEN_READER: ParkToken = ParkToken(0);
-const SRW_TOKEN_WRITER: ParkToken = ParkToken(1);
-const SRW_UNPARK_ALLOW_READER: UnparkToken = UnparkToken(1);
-const SRW_UNPARK_WRITER_HANDOFF: UnparkToken = UnparkToken(2);
-
 #[inline]
 unsafe fn srw(p: *mut c_void) -> AtomicWord {
     AtomicWord::from_ptr(p)
@@ -392,24 +822,12 @@ unsafe fn srw_park_writer(lock: AtomicWord) -> bool {
     }
     let key = lock.addr();
     let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
-    let t0 = crate::park::ticks_now();
-    let r = park(
-        key,
-        || {
-            let s = lock.load(Relaxed);
-            (s & (SRW_PARKED | SRW_WAITING_WRITER) == (SRW_PARKED | SRW_WAITING_WRITER))
-                && (s & (SRW_WRITER | SRW_READERS_MASK) != 0)
-        },
-        || {},
-        |_, _| {},
-        SRW_TOKEN_WRITER,
-        None,
-    );
-    if !matches!(r, ParkResult::Invalid) {
-        let sleep_us = crate::park::ticks_to_us(crate::park::ticks_now().wrapping_sub(t0));
-        crate::park::record_sleep_outcome(sleep_us, false);
-    }
-    matches!(r, ParkResult::Unparked(tok) if tok == SRW_UNPARK_WRITER_HANDOFF)
+    let r = park_on_addr(key, TOKEN_SRW_WRITER, 0, None, true, || {
+        let s = lock.load(Acquire);
+        (s & (SRW_PARKED | SRW_WAITING_WRITER) == (SRW_PARKED | SRW_WAITING_WRITER))
+            && (s & (SRW_WRITER | SRW_READERS_MASK) != 0)
+    });
+    matches!(r, ParkOutcome::Unparked { token, .. } if token == UNPARK_WRITER_HANDOFF)
 }
 
 unsafe fn srw_park_reader(lock: AtomicWord, block_mask: usize) -> bool {
@@ -422,126 +840,71 @@ unsafe fn srw_park_reader(lock: AtomicWord, block_mask: usize) -> bool {
     }
     let key = lock.addr();
     let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
-    let t0 = crate::park::ticks_now();
-    let r = park(
-        key,
-        || {
-            let s = lock.load(Relaxed);
-            s & SRW_PARKED != 0 && (s & block_mask != 0)
-        },
-        || {},
-        |_, _| {},
-        SRW_TOKEN_READER,
-        None,
-    );
-    if !matches!(r, ParkResult::Invalid) {
-        let sleep_us = crate::park::ticks_to_us(crate::park::ticks_now().wrapping_sub(t0));
-        crate::park::record_sleep_outcome(sleep_us, false);
-    }
-    matches!(r, ParkResult::Unparked(tok) if tok == SRW_UNPARK_ALLOW_READER)
+    let r = park_on_addr(key, TOKEN_SRW_READER, 0, None, true, || {
+        let s = lock.load(Acquire);
+        s & SRW_PARKED != 0 && (s & block_mask != 0)
+    });
+    matches!(r, ParkOutcome::Unparked { token, .. } if token == UNPARK_ALLOW_READER)
 }
 
 #[cold]
 unsafe fn srw_wake(lock: AtomicWord) {
-    use std::cell::Cell;
-    // Writer-priority wake: if SRW_WAITING_WRITER is set, scan strictly for the first waiting
-    // writer (skipping any readers queued ahead of it) and keep SRW_WAITING_WRITER set across the
-    // wake so barging readers cannot starve the woken writer before it acquires SRW_WRITER.
-    let prefer_writer = lock.load(Relaxed) & SRW_WAITING_WRITER != 0;
-    let woke_writer = Cell::new(false);
-    let woke_reader = Cell::new(false);
-    let has_remaining_writer = Cell::new(false);
-    let retry_readers = Cell::new(false);
-    unpark_filter(
-        lock.addr(),
-        |token| {
-            if token == SRW_TOKEN_WRITER {
-                if woke_writer.get() || woke_reader.get() {
-                    has_remaining_writer.set(true);
-                    FilterOp::Skip
+    // Single-lock-pass writer-priority wake: if any writer is queued on `key`,
+    // wake strictly the first queued writer (FIFO) and keep `SRW_WAITING_WRITER`
+    // set so barging readers cannot starve it. Otherwise wake all queued readers
+    // for `key` and clear both `SRW_PARKED` and `SRW_WAITING_WRITER`.
+    let key = lock.addr();
+    let b = &WAIT_TABLE[bucket_of(key)];
+    let mut batch = SyncWakeBatch::new();
+    b.lock.lock();
+
+    let mut first_writer: *mut WaitNode = std::ptr::null_mut();
+    let mut extra_writer = false;
+    let mut has_any_reader = false;
+    let mut cur = *b.head.get();
+    while !cur.is_null() {
+        let next = (*cur).next;
+        if (*cur).key == key {
+            if (*cur).park_token == TOKEN_SRW_WRITER {
+                if first_writer.is_null() {
+                    first_writer = cur;
                 } else {
-                    woke_writer.set(true);
-                    FilterOp::Unpark
+                    extra_writer = true;
                 }
-            } else if prefer_writer || woke_writer.get() {
-                FilterOp::Skip
             } else {
-                woke_reader.set(true);
-                FilterOp::Unpark
+                has_any_reader = true;
             }
-        },
-        |res| {
-            let mut clear = 0usize;
-            if !res.have_more_threads {
-                clear |= SRW_PARKED;
-                if !woke_writer.get() {
-                    clear |= SRW_WAITING_WRITER;
-                }
-            } else if !woke_writer.get() && !has_remaining_writer.get() {
-                clear |= SRW_WAITING_WRITER;
-                if prefer_writer {
-                    retry_readers.set(true);
-                }
+            // Once we have the first FIFO writer AND know at least one more waiter
+            // remains for `key`, neither `SRW_PARKED` nor `SRW_WAITING_WRITER` can be
+            // cleared — stop walking remote-stack WaitNodes immediately.
+            if !first_writer.is_null() && (extra_writer || has_any_reader) {
+                break;
             }
-            if clear != 0 {
-                lock.fetch_and(!clear, Relaxed);
-            }
-            if woke_writer.get() {
-                SRW_UNPARK_WRITER_HANDOFF
-            } else if woke_reader.get() {
-                SRW_UNPARK_ALLOW_READER
-            } else {
-                DEFAULT_UNPARK_TOKEN
-            }
-        },
-    );
-    // SRW_WAITING_WRITER was set (e.g., from a prior handoff) but no writer remained in the queue;
-    // wake any queued readers now that SRW_WAITING_WRITER has been cleared.
-    if retry_readers.get() {
-        let woke_writer2 = Cell::new(false);
-        let woke_reader2 = Cell::new(false);
-        let has_remaining_writer2 = Cell::new(false);
-        unpark_filter(
-            lock.addr(),
-            |token| {
-                if token == SRW_TOKEN_WRITER {
-                    if woke_writer2.get() || woke_reader2.get() {
-                        has_remaining_writer2.set(true);
-                        FilterOp::Skip
-                    } else {
-                        woke_writer2.set(true);
-                        FilterOp::Unpark
-                    }
-                } else if woke_writer2.get() {
-                    FilterOp::Skip
-                } else {
-                    woke_reader2.set(true);
-                    FilterOp::Unpark
-                }
-            },
-            |res| {
-                let mut clear = 0usize;
-                if !res.have_more_threads {
-                    clear |= SRW_PARKED;
-                    if !woke_writer2.get() {
-                        clear |= SRW_WAITING_WRITER;
-                    }
-                } else if !woke_writer2.get() && !has_remaining_writer2.get() {
-                    clear |= SRW_WAITING_WRITER;
-                }
-                if clear != 0 {
-                    lock.fetch_and(!clear, Relaxed);
-                }
-                if woke_writer2.get() {
-                    SRW_UNPARK_WRITER_HANDOFF
-                } else if woke_reader2.get() {
-                    SRW_UNPARK_ALLOW_READER
-                } else {
-                    DEFAULT_UNPARK_TOKEN
-                }
-            },
-        );
+        }
+        cur = next;
     }
+
+    if !first_writer.is_null() {
+        batch.push(b.pop_node_locked(first_writer, UNPARK_WRITER_HANDOFF));
+        if !extra_writer && !has_any_reader {
+            lock.fetch_and(!SRW_PARKED, Relaxed);
+        }
+    } else if has_any_reader {
+        let mut cur = *b.head.get();
+        while !cur.is_null() {
+            let next = (*cur).next;
+            if (*cur).key == key {
+                batch.push(b.pop_node_locked(cur, UNPARK_ALLOW_READER));
+            }
+            cur = next;
+        }
+        lock.fetch_and(!(SRW_PARKED | SRW_WAITING_WRITER), Relaxed);
+    } else {
+        lock.fetch_and(!(SRW_PARKED | SRW_WAITING_WRITER), Relaxed);
+    }
+
+    b.lock.unlock();
+    batch.unpark_all();
 }
 
 pub unsafe extern "win64" fn InitializeSRWLock(p: *mut c_void) {
@@ -555,10 +918,13 @@ pub unsafe extern "win64" fn TryAcquireSRWLockExclusive(p: *mut c_void) -> BOOLE
     (s & (SRW_WRITER | SRW_READERS_MASK) == 0 && l.compare_exchange(s, s | SRW_WRITER, Acquire, Relaxed).is_ok()) as u8
 }
 
-#[inline(never)]
-pub unsafe extern "win64" fn AcquireSRWLockExclusive(p: *mut c_void) {
+#[inline]
+unsafe fn acquire_srw_exclusive_inner(p: *mut c_void, mut owns_waiting_bit: bool) {
     let l = srw(p);
-    let mut owns_waiting_bit = false;
+    // Uncontended single-CAS fast path.
+    if !owns_waiting_bit && l.compare_exchange_weak(0, SRW_WRITER, Acquire, Relaxed).is_ok() {
+        return;
+    }
     loop {
         let s = l.load(Relaxed);
         if s & (SRW_WRITER | SRW_READERS_MASK) == 0 {
@@ -572,7 +938,7 @@ pub unsafe extern "win64" fn AcquireSRWLockExclusive(p: *mut c_void) {
             }
             continue;
         }
-        if crate::park::spin_until(None, 16, || {
+        if park::spin_lock_until(u64::MAX, || {
             let s = l.load(Relaxed);
             if s & (SRW_WRITER | SRW_READERS_MASK) == 0 {
                 let next = if owns_waiting_bit && (s & SRW_PARKED == 0) {
@@ -590,6 +956,11 @@ pub unsafe extern "win64" fn AcquireSRWLockExclusive(p: *mut c_void) {
             owns_waiting_bit = true;
         }
     }
+}
+
+#[inline(never)]
+pub unsafe extern "win64" fn AcquireSRWLockExclusive(p: *mut c_void) {
+    acquire_srw_exclusive_inner(p, false);
 }
 
 #[inline(never)]
@@ -631,7 +1002,7 @@ pub unsafe extern "win64" fn AcquireSRWLockShared(p: *mut c_void) {
             }
             continue;
         }
-        if crate::park::spin_until(None, 16, || {
+        if park::spin_lock_until(u64::MAX, || {
             let s = l.load(Relaxed);
             s & block_mask == 0 && l.compare_exchange_weak(s, s + SRW_READER, Acquire, Relaxed).is_ok()
         }) {
@@ -653,8 +1024,8 @@ pub unsafe extern "win64" fn ReleaseSRWLockShared(p: *mut c_void) {
 // ---------------------------------------------------------------------------
 // CONDITION_VARIABLE (pointer-sized):
 //   bits  0..16: active waiter count (spinning + parked; 0 skips wake work)
-//   bits 16..32: parked waiter count (actually sleeping in parking_lot_core;
-//                0 skips unpark_one/unpark_all while still waking spinners via seq)
+//   bits 16..32: parked waiter count (actually sleeping in WAIT_TABLE;
+//                0 skips bucket lock / unpark while still waking spinners via seq)
 //   bits 32..64: sequence counter
 // ---------------------------------------------------------------------------
 
@@ -666,43 +1037,68 @@ const CV_PARKED_INC: usize = 1usize << CV_PARKED_SHIFT;
 const CV_SEQ_SHIFT: u32 = 32;
 const CV_SEQ_INC: usize = 1usize << CV_SEQ_SHIFT;
 
-unsafe fn cv_wait(cv: *mut c_void, ms: u32, release: impl FnOnce(), reacquire: impl FnOnce()) -> BOOL {
+unsafe fn cv_wait(
+    cv: *mut c_void,
+    ms: u32,
+    requeue_srw: usize,
+    release: impl FnOnce(),
+    reacquire: impl FnOnce(bool),
+) -> BOOL {
     let word = AtomicWord::from_ptr(cv);
     let s0 = word.fetch_add(CV_ACTIVE_INC, SeqCst);
     let seq0 = s0 >> CV_SEQ_SHIFT;
     release();
-    let dl = deadline(ms);
-    if ms != 0
-        && crate::park::spin_until(dl, u64::MAX, || (word.load(Acquire) >> CV_SEQ_SHIFT) != seq0)
-    {
+
+    if ms == 0 {
+        let woken = (word.load(Acquire) >> CV_SEQ_SHIFT) != seq0;
         word.fetch_sub(CV_ACTIVE_INC, Release);
-        reacquire();
-        return TRUE;
+        reacquire(false);
+        if woken {
+            return TRUE;
+        }
+        crate::teb::set_last_error(err::ERROR_TIMEOUT);
+        return FALSE;
     }
-    // Advertise parked before entering `parking_lot_core::park`; total-ordered with
+
+    let dl = park::deadline_from_ms(ms);
+    let cv_bucket = &WAIT_TABLE[bucket_of(cv as usize)];
+    if park::spin_enabled() && try_claim_spinner(&cv_bucket.spinners) {
+        let hit = park::spin_until_ticks(dl, u64::MAX, || (word.load(Acquire) >> CV_SEQ_SHIFT) != seq0);
+        cv_bucket.spinners.fetch_sub(1, Release);
+        if hit {
+            word.fetch_sub(CV_ACTIVE_INC, Release);
+            reacquire(false);
+            return TRUE;
+        }
+    }
+
+    // Advertise parked before entering `WAIT_TABLE`; total-ordered with
     // `Wake*ConditionVariable`'s `fetch_add(CV_SEQ_INC, SeqCst)` on the same word.
     let s1 = word.fetch_add(CV_PARKED_INC, SeqCst);
     if (s1 >> CV_SEQ_SHIFT) != seq0 {
         word.fetch_sub(CV_ACTIVE_INC + CV_PARKED_INC, Release);
-        reacquire();
+        reacquire(false);
         return TRUE;
     }
-    let t0 = crate::park::ticks_now();
-    let r = park(
-        cv as usize,
-        || (word.load(Acquire) >> CV_SEQ_SHIFT) == seq0,
-        || {},
-        |_, _| {},
-        DEFAULT_PARK_TOKEN,
-        dl,
-    );
-    let timed_out = matches!(r, ParkResult::TimedOut);
-    if !matches!(r, ParkResult::Invalid) {
-        let sleep_us = crate::park::ticks_to_us(crate::park::ticks_now().wrapping_sub(t0));
-        crate::park::record_sleep_outcome(sleep_us, timed_out);
+
+    // Only allow wait morphing onto exclusive SRWLock for infinite waits so
+    // morphed waiters never interact with CV timeout handling.
+    let morph_srw = if ms == INFINITE { requeue_srw } else { 0 };
+    let r = park_on_addr(cv as usize, TOKEN_CV, morph_srw, dl, false, || {
+        (word.load(SeqCst) >> CV_SEQ_SHIFT) == seq0
+    });
+
+    let (timed_out, cv_accounted, srw_handoff) = match r {
+        ParkOutcome::Invalid => (false, false, false),
+        ParkOutcome::Unparked { token, cv_accounted } => {
+            (false, cv_accounted, token == UNPARK_WRITER_HANDOFF)
+        }
+        ParkOutcome::TimedOut { cv_accounted } => (true, cv_accounted, false),
+    };
+    if !cv_accounted {
+        word.fetch_sub(CV_ACTIVE_INC + CV_PARKED_INC, Release);
     }
-    word.fetch_sub(CV_ACTIVE_INC + CV_PARKED_INC, Release);
-    reacquire();
+    reacquire(srw_handoff);
     if timed_out {
         crate::teb::set_last_error(err::ERROR_TIMEOUT);
         return FALSE;
@@ -720,11 +1116,12 @@ pub unsafe extern "win64" fn SleepConditionVariableCS(cv: *mut c_void, cs: *mut 
     cv_wait(
         cv,
         ms,
+        0,
         || {
             cs_set_recursion(cs, 1);
             LeaveCriticalSection(cs);
         },
-        || {
+        |_| {
             EnterCriticalSection(cs);
             cs_set_recursion(cs, rec);
         },
@@ -735,12 +1132,40 @@ pub unsafe extern "win64" fn SleepConditionVariableSRW(cv: *mut c_void, lock: *m
     const CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 1;
     let t0 = crate::hitch::span_begin();
     let r = if flags & CONDITION_VARIABLE_LOCKMODE_SHARED != 0 {
-        cv_wait(cv, ms, || ReleaseSRWLockShared(lock), || AcquireSRWLockShared(lock))
+        cv_wait(cv, ms, 0, || ReleaseSRWLockShared(lock), |_| AcquireSRWLockShared(lock))
     } else {
-        cv_wait(cv, ms, || ReleaseSRWLockExclusive(lock), || AcquireSRWLockExclusive(lock))
+        cv_wait(
+            cv,
+            ms,
+            lock as usize,
+            || ReleaseSRWLockExclusive(lock),
+            |handoff| acquire_srw_exclusive_inner(lock, handoff),
+        )
     };
     crate::hitch::span_end(t0, crate::hitch::SPAN_CV_WAIT);
     r
+}
+
+/// Try to ensure `SRW_PARKED | SRW_WAITING_WRITER` is set on `srw_word` while
+/// `srw_word` is currently held. Returns `true` if `srw_word` is held and the
+/// parked bit is guaranteed visible to the holder's future `ReleaseSRWLock*`,
+/// or `false` if `srw_word` is currently free.
+#[inline]
+unsafe fn srw_mark_parked_if_held(srw_word: AtomicWord) -> bool {
+    let mut s = srw_word.load(Relaxed);
+    loop {
+        if s & (SRW_WRITER | SRW_READERS_MASK) == 0 {
+            return false;
+        }
+        let want = s | SRW_PARKED | SRW_WAITING_WRITER;
+        if s == want {
+            return true;
+        }
+        match srw_word.compare_exchange_weak(s, want, AcqRel, Relaxed) {
+            Ok(_) => return true,
+            Err(v) => s = v,
+        }
+    }
 }
 
 #[inline(never)]
@@ -749,14 +1174,76 @@ pub unsafe extern "win64" fn WakeConditionVariable(cv: *mut c_void) {
     // predicate without a SeqCst barrier.
     std::sync::atomic::fence(SeqCst);
     let w = AtomicWord::from_ptr(cv);
-    if (w.load(Acquire) & (CV_ACTIVE_MASK | CV_PARKED_MASK)) == 0 {
+    if (w.load(SeqCst) & (CV_ACTIVE_MASK | CV_PARKED_MASK)) == 0 {
         return;
     }
     let prev = w.fetch_add(CV_SEQ_INC, SeqCst);
-    if (prev & CV_PARKED_MASK) != 0 {
-        unpark_one(cv as usize, |_| DEFAULT_UNPARK_TOKEN);
-    } else {
-        crate::park::record_cheap_wake_stat();
+    if (prev & CV_PARKED_MASK) == 0 {
+        park::record_cheap_wake_stat();
+        return;
+    }
+
+    let cv_key = cv as usize;
+    let cv_idx = bucket_of(cv_key);
+    let cv_b = &WAIT_TABLE[cv_idx];
+    if cv_b.waiters.load(SeqCst) == 0 {
+        return;
+    }
+
+    let mut woke: Option<Arc<Parker>> = None;
+    cv_b.lock.lock();
+    let mut cur = *cv_b.tail.get();
+    while !cur.is_null() {
+        let prev_node = (*cur).prev;
+        if (*cur).key == cv_key && (*cur).park_token == TOKEN_CV {
+            let srw_addr = (*cur).requeue_srw;
+            // Wait morphing: if the caller still holds the associated exclusive SRWLock,
+            // move the waiter directly onto the SRWLock wait queue instead of waking it
+            // into an immediate SRW collision.
+            if srw_addr != 0 && cv_requeue_enabled() {
+                let srw_word = AtomicWord::from_ptr(srw_addr as *mut c_void);
+                if srw_word.load(Relaxed) & (SRW_WRITER | SRW_READERS_MASK) != 0 {
+                    let srw_idx = bucket_of(srw_addr);
+                    let srw_b = &WAIT_TABLE[srw_idx];
+                    let same_bucket = srw_idx == cv_idx;
+                    if same_bucket || srw_b.lock.try_lock() {
+                        cv_b.unlink_locked(cur);
+                        (*cur).key = srw_addr;
+                        (*cur).park_token = TOKEN_SRW_WRITER;
+                        (*cur).requeue_srw = 0;
+                        (*cur).requeued = true;
+                        (*cur).cv_accounted = true;
+                        (*cur).bucket_idx.store(srw_idx as u16, Release);
+                        srw_b.push_tail_locked(cur);
+                        if !same_bucket {
+                            srw_b.waiters.fetch_add(1, SeqCst);
+                            cv_b.waiters.fetch_sub(1, Relaxed);
+                        }
+                        // Decrement CV counts strictly before releasing `srw_b` or
+                        // popping the node, so neither caller nor waiter can UAF `cv`.
+                        w.fetch_sub(CV_ACTIVE_INC + CV_PARKED_INC, Release);
+                        if !srw_mark_parked_if_held(srw_word) {
+                            // Lock became free while morphing: wake the node directly.
+                            woke = Some(srw_b.pop_node_locked(cur, UNPARK_DEFAULT));
+                        }
+                        if !same_bucket {
+                            srw_b.lock.unlock();
+                        }
+                        break;
+                    }
+                }
+            }
+            (*cur).cv_accounted = true;
+            // Decrement CV counts strictly before `pop_node_locked` releases `in_queue`.
+            w.fetch_sub(CV_ACTIVE_INC + CV_PARKED_INC, Release);
+            woke = Some(cv_b.pop_node_locked(cur, UNPARK_DEFAULT));
+            break;
+        }
+        cur = prev_node;
+    }
+    cv_b.lock.unlock();
+    if let Some(p) = woke {
+        p.unpark();
     }
 }
 
@@ -764,15 +1251,163 @@ pub unsafe extern "win64" fn WakeConditionVariable(cv: *mut c_void) {
 pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut c_void) {
     std::sync::atomic::fence(SeqCst);
     let w = AtomicWord::from_ptr(cv);
-    if (w.load(Acquire) & (CV_ACTIVE_MASK | CV_PARKED_MASK)) == 0 {
+    if (w.load(SeqCst) & (CV_ACTIVE_MASK | CV_PARKED_MASK)) == 0 {
         return;
     }
     let prev = w.fetch_add(CV_SEQ_INC, SeqCst);
-    if (prev & CV_PARKED_MASK) != 0 {
-        unpark_all(cv as usize, DEFAULT_UNPARK_TOKEN);
-    } else {
-        crate::park::record_cheap_wake_stat();
+    if (prev & CV_PARKED_MASK) == 0 {
+        park::record_cheap_wake_stat();
+        return;
     }
+
+    let cv_key = cv as usize;
+    let cv_idx = bucket_of(cv_key);
+    let cv_b = &WAIT_TABLE[cv_idx];
+    if cv_b.waiters.load(SeqCst) == 0 {
+        return;
+    }
+
+    let mut batch = SyncWakeBatch::new();
+    cv_b.lock.lock();
+
+    // Peek the first matching waiter (O(1) in the uncollided case) to see if we
+    // can wait-morph exclusive SRWLock waiters in a single pass.
+    let mut morph_srw: usize = 0;
+    if cv_requeue_enabled() {
+        let mut cur = *cv_b.tail.get();
+        while !cur.is_null() {
+            if (*cur).key == cv_key && (*cur).park_token == TOKEN_CV {
+                morph_srw = (*cur).requeue_srw;
+                break;
+            }
+            cur = (*cur).prev;
+        }
+    }
+
+    // Local singly-linked list (via `node.next`) of directly-popped CV waiters whose
+    // `in_queue` stays `true` until after the single batched `w.fetch_sub(...)`.
+    let mut pop_head: *mut WaitNode = std::ptr::null_mut();
+    let mut pop_tail: *mut WaitNode = std::ptr::null_mut();
+    let mut pop_count: u32 = 0;
+
+    let mut morphed = false;
+    if morph_srw != 0 {
+        let srw_word = AtomicWord::from_ptr(morph_srw as *mut c_void);
+        let should_morph = cv_b.waiters.load(Relaxed) >= 2
+            || (srw_word.load(Relaxed) & (SRW_WRITER | SRW_READERS_MASK) != 0);
+        if should_morph {
+            let srw_idx = bucket_of(morph_srw);
+            let srw_b = &WAIT_TABLE[srw_idx];
+            let same_bucket = srw_idx == cv_idx;
+            if same_bucket || srw_b.lock.try_lock() {
+                let mut first_morphed: *mut WaitNode = std::ptr::null_mut();
+                let mut requeued_count: u32 = 0;
+                // Walk LIFO (tail -> prev) once so the hottest worker wakes first,
+                // batching `waiters` and CV count updates outside the loop.
+                let mut cur = *cv_b.tail.get();
+                while !cur.is_null() {
+                    let prev_node = (*cur).prev;
+                    if (*cur).key == cv_key && (*cur).park_token == TOKEN_CV {
+                        if (*cur).requeue_srw == morph_srw {
+                            cv_b.unlink_locked(cur);
+                            (*cur).key = morph_srw;
+                            (*cur).park_token = TOKEN_SRW_WRITER;
+                            (*cur).requeue_srw = 0;
+                            (*cur).requeued = true;
+                            (*cur).cv_accounted = true;
+                            (*cur).bucket_idx.store(srw_idx as u16, Release);
+                            srw_b.push_tail_locked(cur);
+                            if first_morphed.is_null() {
+                                first_morphed = cur;
+                            }
+                            requeued_count += 1;
+                        } else {
+                            cv_b.unlink_locked(cur);
+                            (*cur).cv_accounted = true;
+                            if pop_tail.is_null() {
+                                pop_head = cur;
+                            } else {
+                                (*pop_tail).next = cur;
+                            }
+                            pop_tail = cur;
+                            pop_count += 1;
+                        }
+                    }
+                    cur = prev_node;
+                }
+                let total_cv = requeued_count + pop_count;
+                if total_cv > 0 {
+                    debug_assert!((total_cv as usize) <= CV_ACTIVE_MASK);
+                    if same_bucket {
+                        if pop_count > 0 {
+                            cv_b.waiters.fetch_sub(pop_count, Relaxed);
+                        }
+                    } else {
+                        if requeued_count > 0 {
+                            srw_b.waiters.fetch_add(requeued_count, SeqCst);
+                        }
+                        cv_b.waiters.fetch_sub(total_cv, Relaxed);
+                    }
+                    // Update CV word strictly before releasing `in_queue` on any waiter
+                    // or unlocking `srw_b` so freeing `cv` on either side cannot UAF.
+                    w.fetch_sub((total_cv as usize) * (CV_ACTIVE_INC + CV_PARKED_INC), Release);
+                }
+                if requeued_count > 0 && !srw_mark_parked_if_held(srw_word) {
+                    // SRWLock is currently free: publish SRW_PARKED | SRW_WAITING_WRITER
+                    // BEFORE popping `first_morphed` so `first_morphed` cannot observe
+                    // `in_queue == false` and release the lock before the bit is visible.
+                    if requeued_count > 1 {
+                        srw_word.fetch_or(SRW_PARKED | SRW_WAITING_WRITER, AcqRel);
+                    }
+                    batch.push(srw_b.pop_node_locked(first_morphed, UNPARK_DEFAULT));
+                }
+                if !same_bucket {
+                    srw_b.lock.unlock();
+                }
+                morphed = true;
+            }
+        }
+    }
+
+    if !morphed {
+        let mut cur = *cv_b.tail.get();
+        while !cur.is_null() {
+            let prev_node = (*cur).prev;
+            if (*cur).key == cv_key && (*cur).park_token == TOKEN_CV {
+                cv_b.unlink_locked(cur);
+                (*cur).cv_accounted = true;
+                if pop_tail.is_null() {
+                    pop_head = cur;
+                } else {
+                    (*pop_tail).next = cur;
+                }
+                pop_tail = cur;
+                pop_count += 1;
+            }
+            cur = prev_node;
+        }
+        if pop_count > 0 {
+            debug_assert!((pop_count as usize) <= CV_ACTIVE_MASK);
+            cv_b.waiters.fetch_sub(pop_count, Relaxed);
+            w.fetch_sub((pop_count as usize) * (CV_ACTIVE_INC + CV_PARKED_INC), Release);
+        }
+    }
+
+    // Release ownership of directly-popped CV nodes now that `w` will never be touched again.
+    let mut pnode = pop_head;
+    while !pnode.is_null() {
+        let next = (*pnode).next;
+        (*pnode).next = std::ptr::null_mut();
+        (*pnode).unpark_token = UNPARK_DEFAULT;
+        Arc::increment_strong_count((*pnode).parker);
+        let parker = Arc::from_raw((*pnode).parker);
+        (*pnode).in_queue.store(false, Release);
+        batch.push(parker);
+        pnode = next;
+    }
+
+    cv_b.lock.unlock();
+    batch.unpark_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -854,14 +1489,9 @@ pub unsafe extern "win64" fn InitOnceBeginInitialize(
                             }
                         }
                         1 => {
-                            park(
-                                once as usize,
-                                || word.load(Acquire) & 3 == 1,
-                                || {},
-                                |_, _| {},
-                                DEFAULT_PARK_TOKEN,
-                                None,
-                            );
+                            let _ = park_on_addr(once as usize, TOKEN_DEFAULT, 0, None, false, || {
+                                word.load(Acquire) & 3 == 1
+                            });
                         }
                         _ => {
                             // Asynchronous initialization is already in progress; synchronous call fails.
@@ -890,7 +1520,7 @@ pub unsafe extern "win64" fn InitOnceComplete(once: *mut c_void, flags: u32, ctx
         let done = (ctx as usize & !3) | 2;
         match a.compare_exchange(3, done, AcqRel, Acquire) {
             Ok(_) => {
-                unpark_all(once as usize, DEFAULT_UNPARK_TOKEN);
+                unpark_all_key(once as usize);
                 TRUE
             }
             Err(cur) if (cur & 3) == 2 => {
@@ -906,7 +1536,7 @@ pub unsafe extern "win64" fn InitOnceComplete(once: *mut c_void, flags: u32, ctx
     } else if flags & INIT_ONCE_INIT_FAILED != 0 {
         match a.compare_exchange(1, 0, AcqRel, Acquire) {
             Ok(_) => {
-                unpark_all(once as usize, DEFAULT_UNPARK_TOKEN);
+                unpark_all_key(once as usize);
                 TRUE
             }
             Err(_) => {
@@ -918,7 +1548,7 @@ pub unsafe extern "win64" fn InitOnceComplete(once: *mut c_void, flags: u32, ctx
         let done = (ctx as usize & !3) | 2;
         match a.compare_exchange(1, done, AcqRel, Acquire) {
             Ok(_) => {
-                unpark_all(once as usize, DEFAULT_UNPARK_TOKEN);
+                unpark_all_key(once as usize);
                 TRUE
             }
             Err(_) => {
@@ -1015,18 +1645,23 @@ pub unsafe extern "win64" fn WaitOnAddress(addr: *mut c_void, cmp: *const c_void
     if !mem_equal(addr, cmp, size) {
         return TRUE;
     }
-    let dl = deadline(ms);
-    if ms != 0 && crate::park::spin_until(dl, u64::MAX, || !mem_equal(addr, cmp, size)) {
-        return TRUE;
+    if ms == 0 {
+        crate::teb::set_last_error(err::ERROR_TIMEOUT);
+        return FALSE;
     }
-    let t0 = crate::park::ticks_now();
-    let r = park(addr as usize, || mem_equal(addr, cmp, size), || {}, |_, _| {}, DEFAULT_PARK_TOKEN, dl);
-    let timed_out = matches!(r, ParkResult::TimedOut);
-    if !matches!(r, ParkResult::Invalid) {
-        let sleep_us = crate::park::ticks_to_us(crate::park::ticks_now().wrapping_sub(t0));
-        crate::park::record_sleep_outcome(sleep_us, timed_out);
+    let dl = park::deadline_from_ms(ms);
+    let b = &WAIT_TABLE[bucket_of(addr as usize)];
+    if park::spin_enabled() && try_claim_spinner(&b.spinners) {
+        let hit = park::spin_until_ticks(dl, u64::MAX, || !mem_equal(addr, cmp, size));
+        b.spinners.fetch_sub(1, Release);
+        if hit {
+            return TRUE;
+        }
     }
-    if timed_out {
+    let r = park_on_addr(addr as usize, TOKEN_DEFAULT, 0, dl, false, || {
+        mem_equal(addr, cmp, size)
+    });
+    if matches!(r, ParkOutcome::TimedOut { .. }) {
         crate::teb::set_last_error(err::ERROR_TIMEOUT);
         return FALSE;
     }
@@ -1034,15 +1669,13 @@ pub unsafe extern "win64" fn WaitOnAddress(addr: *mut c_void, cmp: *const c_void
 }
 
 pub unsafe extern "win64" fn WakeByAddressSingle(addr: *mut c_void) {
-    // Pair with `WaitOnAddress`'s Acquire load even when prior writes came from non-TSO host
-    // helpers (`memcpy`/etc.) or when no waiter is parked in `parking_lot_core`.
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    unpark_one(addr as usize, |_| DEFAULT_UNPARK_TOKEN);
+    // `unpark_one_lifo` issues a `SeqCst` fence before reading `bucket.waiters`
+    // and skips locking/syscalls entirely when no waiter is parked in the bucket.
+    unpark_one_lifo(addr as usize);
 }
 
 pub unsafe extern "win64" fn WakeByAddressAll(addr: *mut c_void) {
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    unpark_all(addr as usize, DEFAULT_UNPARK_TOKEN);
+    unpark_all_key(addr as usize);
 }
 
 // ---------------------------------------------------------------------------
@@ -1992,5 +2625,435 @@ mod tests {
             }
         }
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn srw_cv_job_pool_16_workers_no_lost_wakeups_and_morphing() {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::Barrier;
+
+        struct Pool {
+            lock: AtomicUsize,
+            cv: AtomicUsize,
+            jobs: AtomicU64,
+            done: AtomicU32,
+        }
+
+        let pool = Arc::new(Pool {
+            lock: AtomicUsize::new(0),
+            cv: AtomicUsize::new(0),
+            jobs: AtomicU64::new(0),
+            done: AtomicU32::new(0),
+        });
+        const WORKERS: usize = 16;
+        const WAVES: u64 = 120;
+        const JOBS_PER_WAVE: u64 = 32;
+        let expected_total = WAVES * JOBS_PER_WAVE;
+        let completed = Arc::new(AtomicU64::new(0));
+        let start = Arc::new(Barrier::new(WORKERS + 1));
+
+        let mut workers = Vec::with_capacity(WORKERS);
+        for _ in 0..WORKERS {
+            let p = Arc::clone(&pool);
+            let done_cnt = Arc::clone(&completed);
+            let b = Arc::clone(&start);
+            workers.push(std::thread::spawn(move || unsafe {
+                let lp = &p.lock as *const AtomicUsize as *mut c_void;
+                let cvp = &p.cv as *const AtomicUsize as *mut c_void;
+                b.wait();
+                loop {
+                    AcquireSRWLockExclusive(lp);
+                    while p.jobs.load(Relaxed) == 0 && p.done.load(Relaxed) == 0 {
+                        assert_eq!(SleepConditionVariableSRW(cvp, lp, INFINITE, 0), TRUE);
+                    }
+                    let got = if p.jobs.load(Relaxed) > 0 {
+                        p.jobs.fetch_sub(1, Relaxed);
+                        true
+                    } else {
+                        false
+                    };
+                    let quit = p.done.load(Relaxed) != 0 && p.jobs.load(Relaxed) == 0;
+                    ReleaseSRWLockExclusive(lp);
+                    if got {
+                        done_cnt.fetch_add(1, AcqRel);
+                    } else if quit {
+                        break;
+                    }
+                }
+                crate::teb::uninstall();
+            }));
+        }
+
+        start.wait();
+        unsafe {
+            let lp = &pool.lock as *const AtomicUsize as *mut c_void;
+            let cvp = &pool.cv as *const AtomicUsize as *mut c_void;
+            for wave in 0..WAVES {
+                match wave % 4 {
+                    0 => {
+                        // WakeAll while holding SRWLock (0-wake morphing onto SRW queue).
+                        AcquireSRWLockExclusive(lp);
+                        pool.jobs.fetch_add(JOBS_PER_WAVE, Relaxed);
+                        WakeAllConditionVariable(cvp);
+                        ReleaseSRWLockExclusive(lp);
+                    }
+                    1 => {
+                        // WakeAll after releasing SRWLock (1 direct wake + remaining morphed).
+                        AcquireSRWLockExclusive(lp);
+                        pool.jobs.fetch_add(JOBS_PER_WAVE, Relaxed);
+                        ReleaseSRWLockExclusive(lp);
+                        WakeAllConditionVariable(cvp);
+                    }
+                    2 => {
+                        // Individual WakeConditionVariable calls while holding SRWLock.
+                        for _ in 0..JOBS_PER_WAVE {
+                            AcquireSRWLockExclusive(lp);
+                            pool.jobs.fetch_add(1, Relaxed);
+                            WakeConditionVariable(cvp);
+                            ReleaseSRWLockExclusive(lp);
+                        }
+                    }
+                    _ => {
+                        // Individual WakeConditionVariable calls after releasing SRWLock.
+                        for _ in 0..JOBS_PER_WAVE {
+                            AcquireSRWLockExclusive(lp);
+                            pool.jobs.fetch_add(1, Relaxed);
+                            ReleaseSRWLockExclusive(lp);
+                            WakeConditionVariable(cvp);
+                        }
+                    }
+                }
+                // Periodically let workers park into deep __ulock_wait sleeps.
+                if wave % 12 == 0 {
+                    std::thread::sleep(Duration::from_micros(250));
+                }
+            }
+            // Wait for all jobs to drain with a hard timeout catching any lost wakeup.
+            let dl = Instant::now() + Duration::from_secs(10);
+            while completed.load(Acquire) < expected_total {
+                assert!(
+                    Instant::now() < dl,
+                    "lost wakeup in 16-worker SRW+CV job pool: {}/{}",
+                    completed.load(Acquire),
+                    expected_total
+                );
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            AcquireSRWLockExclusive(lp);
+            pool.done.store(1, Release);
+            WakeAllConditionVariable(cvp);
+            ReleaseSRWLockExclusive(lp);
+        }
+
+        for h in workers {
+            h.join().unwrap();
+        }
+        assert_eq!(completed.load(Acquire), expected_total);
+        assert_eq!(pool.lock.load(SeqCst), 0, "SRWLock must return to 0");
+        assert_eq!(
+            pool.cv.load(SeqCst) & (CV_ACTIVE_MASK | CV_PARKED_MASK),
+            0,
+            "CV active/parked counts must return to 0"
+        );
+    }
+
+    #[test]
+    fn cv_wait_morph_allows_immediate_cv_destruction_after_wake_all() {
+        use std::sync::Barrier;
+
+        for _round in 0..40 {
+            let lock = Arc::new(AtomicUsize::new(0));
+            let cv_box = Box::new(AtomicUsize::new(0));
+            let cv_raw = Box::into_raw(cv_box);
+            let ready = Arc::new(AtomicUsize::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            const WAITERS: usize = 8;
+            let bar = Arc::new(Barrier::new(WAITERS + 1));
+
+            let mut hs = Vec::with_capacity(WAITERS);
+            for _ in 0..WAITERS {
+                let l = Arc::clone(&lock);
+                let r = Arc::clone(&ready);
+                let d = Arc::clone(&done);
+                let b = Arc::clone(&bar);
+                let cv_addr = cv_raw as usize;
+                hs.push(std::thread::spawn(move || unsafe {
+                    let lp = &*l as *const AtomicUsize as *mut c_void;
+                    let cvp = cv_addr as *mut c_void;
+                    b.wait();
+                    AcquireSRWLockExclusive(lp);
+                    r.fetch_add(1, AcqRel);
+                    while !d.load(Acquire) {
+                        assert_eq!(SleepConditionVariableSRW(cvp, lp, INFINITE, 0), TRUE);
+                    }
+                    ReleaseSRWLockExclusive(lp);
+                    crate::teb::uninstall();
+                }));
+            }
+
+            bar.wait();
+            unsafe {
+                let lp = &*lock as *const AtomicUsize as *mut c_void;
+                let cvp = cv_raw as *mut c_void;
+                // Wait until all 8 waiters are parked in WAIT_TABLE on `cv`.
+                let dl = Instant::now() + Duration::from_secs(5);
+                while ready.load(Acquire) < WAITERS
+                    || (((*cv_raw).load(Acquire) & CV_PARKED_MASK) >> CV_PARKED_SHIFT) < WAITERS
+                {
+                    assert!(Instant::now() < dl, "waiters did not park on CV");
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                AcquireSRWLockExclusive(lp);
+                done.store(true, Release);
+                // Wake (or morph) all 8 parked waiters while holding `lock`. Because all 8
+                // parked waiters are accounted before WakeAllConditionVariable returns,
+                // freeing `cv` immediately before releasing `lock` must be safe under both
+                // `PORT_CV_REQUEUE=1` and `PORT_CV_REQUEUE=0`.
+                WakeAllConditionVariable(cvp);
+                assert_eq!((*cv_raw).load(Acquire) & (CV_ACTIVE_MASK | CV_PARKED_MASK), 0);
+                let mut boxed = Box::from_raw(cv_raw);
+                *boxed.get_mut() = 0xDEAD_BEEF_DEAD_BEEF;
+                drop(boxed);
+                ReleaseSRWLockExclusive(lp);
+
+                for h in hs {
+                    h.join().unwrap();
+                }
+            }
+            assert_eq!(lock.load(SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn wait_on_address_lost_wakeup_aba_and_bucket_collision_stress() {
+        use std::sync::Barrier;
+
+        // 1. High-concurrency ABA + lost-wakeup stress across 1, 2, 4, 8-byte addresses
+        //    (including unaligned addresses and zero-ms poll).
+        #[repr(align(16))]
+        #[allow(dead_code)]
+        struct AlignedBuf([u8; 32]);
+        struct SharedCells(UnsafeCell<AlignedBuf>);
+        unsafe impl Sync for SharedCells {}
+        unsafe impl Send for SharedCells {}
+
+        let buf = Arc::new(SharedCells(UnsafeCell::new(AlignedBuf([0u8; 32]))));
+        let offsets_and_sizes: [(usize, usize); 5] = [
+            (0, 1), // 1-byte
+            (2, 2), // 2-byte aligned
+            (3, 2), // 2-byte unaligned
+            (8, 4), // 4-byte aligned
+            (17, 8), // 8-byte unaligned
+        ];
+        for (off, sz) in offsets_and_sizes {
+            let p_base = buf.0.get() as usize + off;
+            let stop = Arc::new(AtomicBool::new(false));
+            let progress = Arc::new(AtomicUsize::new(0));
+            let bar = Arc::new(Barrier::new(5));
+            let mut waiters = Vec::new();
+            for wid in 0..4usize {
+                let st = Arc::clone(&stop);
+                let pr = Arc::clone(&progress);
+                let b = Arc::clone(&bar);
+                waiters.push(std::thread::spawn(move || unsafe {
+                    let p = p_base as *mut c_void;
+                    b.wait();
+                    let mut seen = 0u64;
+                    while !st.load(Acquire) {
+                        let cur = match sz {
+                            1 => std::ptr::read_unaligned(p as *const u8) as u64,
+                            2 => std::ptr::read_unaligned(p as *const u16) as u64,
+                            4 => std::ptr::read_unaligned(p as *const u32) as u64,
+                            _ => std::ptr::read_unaligned(p as *const u64),
+                        };
+                        if cur != seen {
+                            seen = cur;
+                            pr.fetch_add(1, Relaxed);
+                        }
+                        let cmp_bytes = cur.to_ne_bytes();
+                        if wid == 3 {
+                            // Exercise 0-ms immediate timeout fast path.
+                            let _ = WaitOnAddress(p, cmp_bytes.as_ptr() as *const c_void, sz, 0);
+                            std::thread::yield_now();
+                        } else {
+                            let ms = if wid == 2 { 1 } else { 200 };
+                            let _ = WaitOnAddress(p, cmp_bytes.as_ptr() as *const c_void, sz, ms);
+                        }
+                    }
+                    crate::teb::uninstall();
+                }));
+            }
+            bar.wait();
+            unsafe {
+                let p = p_base as *mut c_void;
+                for step in 1u64..=300 {
+                    // Alternate monotonic updates and rapid ABA (val -> 0 -> val) flips.
+                    let val = if step % 5 == 0 { 0u64 } else { step };
+                    match sz {
+                        1 => std::ptr::write_unaligned(p as *mut u8, val as u8),
+                        2 => std::ptr::write_unaligned(p as *mut u16, val as u16),
+                        4 => std::ptr::write_unaligned(p as *mut u32, val as u32),
+                        _ => std::ptr::write_unaligned(p as *mut u64, val),
+                    }
+                    if step % 3 == 0 {
+                        WakeByAddressAll(p);
+                    } else {
+                        WakeByAddressSingle(p);
+                    }
+                }
+                stop.store(true, Release);
+                // Final flip + WakeByAddressAll guarantees no waiter can hang.
+                match sz {
+                    1 => std::ptr::write_unaligned(p as *mut u8, 0xFE),
+                    2 => std::ptr::write_unaligned(p as *mut u16, 0xFEFE),
+                    4 => std::ptr::write_unaligned(p as *mut u32, 0xFEFE_FEFE),
+                    _ => std::ptr::write_unaligned(p as *mut u64, 0xFEFE_FEFE_FEFE_FEFE),
+                }
+                WakeByAddressAll(p);
+            }
+            for w in waiters {
+                w.join().unwrap();
+            }
+            assert!(progress.load(Acquire) > 0, "WaitOnAddress size={sz} off={off} saw no progress");
+        }
+
+        // 2. Bucket-collision stress: place an SRWLOCK, a CV, a WaitOnAddress u32, and a
+        //    CRITICAL_SECTION onto keys that deliberately hash to the EXACT SAME WAIT_TABLE bucket.
+        let slab = Box::leak(vec![0u64; 8192].into_boxed_slice());
+        let base_ptr = slab.as_ptr() as usize;
+        let target_b = bucket_of(base_ptr);
+        let mut same_bucket_addrs: Vec<usize> = Vec::new();
+        for idx in (0..slab.len()).step_by(8) {
+            let a = base_ptr + idx * 8;
+            if bucket_of(a) == target_b {
+                same_bucket_addrs.push(a);
+                if same_bucket_addrs.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same_bucket_addrs.len(), 4, "must find 4 colliding keys in WAIT_TABLE");
+        let srw_addr = same_bucket_addrs[0];
+        let cv_addr = same_bucket_addrs[1];
+        let woa_addr = same_bucket_addrs[2];
+        let cs_addr = same_bucket_addrs[3];
+        unsafe {
+            InitializeSRWLock(srw_addr as *mut c_void);
+            InitializeConditionVariable(cv_addr as *mut c_void);
+            InitializeCriticalSection(cs_addr as *mut CriticalSection);
+        }
+
+        let srw_counter = Arc::new(AtomicUsize::new(0));
+        let cs_counter = Arc::new(AtomicUsize::new(0));
+        let cv_flag = Arc::new(AtomicU32::new(0));
+        let bar = Arc::new(Barrier::new(8));
+        let mut hs = Vec::new();
+
+        // 2 SRW writers + 1 SRW reader on srw_addr
+        for i in 0..3 {
+            let c = Arc::clone(&srw_counter);
+            let b = Arc::clone(&bar);
+            hs.push(std::thread::spawn(move || unsafe {
+                let lp = srw_addr as *mut c_void;
+                b.wait();
+                for _ in 0..800 {
+                    if i < 2 {
+                        AcquireSRWLockExclusive(lp);
+                        c.fetch_add(1, Relaxed);
+                        ReleaseSRWLockExclusive(lp);
+                    } else {
+                        AcquireSRWLockShared(lp);
+                        let _ = c.load(Relaxed);
+                        ReleaseSRWLockShared(lp);
+                    }
+                }
+                crate::teb::uninstall();
+            }));
+        }
+        // 2 CS threads on cs_addr (same bucket!)
+        for _ in 0..2 {
+            let c = Arc::clone(&cs_counter);
+            let b = Arc::clone(&bar);
+            hs.push(std::thread::spawn(move || unsafe {
+                let cp = cs_addr as *mut CriticalSection;
+                b.wait();
+                for _ in 0..800 {
+                    EnterCriticalSection(cp);
+                    c.fetch_add(1, Relaxed);
+                    LeaveCriticalSection(cp);
+                }
+                crate::teb::uninstall();
+            }));
+        }
+        // 1 CV waiter on cv_addr + srw_addr (same bucket -> exercises same-bucket wait morph!)
+        {
+            let f = Arc::clone(&cv_flag);
+            let b = Arc::clone(&bar);
+            hs.push(std::thread::spawn(move || unsafe {
+                let lp = srw_addr as *mut c_void;
+                let cvp = cv_addr as *mut c_void;
+                b.wait();
+                for target in 1u32..=100 {
+                    AcquireSRWLockExclusive(lp);
+                    while f.load(Acquire) < target {
+                        assert_eq!(SleepConditionVariableSRW(cvp, lp, INFINITE, 0), TRUE);
+                    }
+                    ReleaseSRWLockExclusive(lp);
+                }
+                crate::teb::uninstall();
+            }));
+        }
+        // 1 WaitOnAddress waiter on woa_addr (same bucket!)
+        {
+            let b = Arc::clone(&bar);
+            hs.push(std::thread::spawn(move || unsafe {
+                let wp = woa_addr as *mut c_void;
+                let a = &*(woa_addr as *const AtomicU32);
+                b.wait();
+                for expected in 0u32..100 {
+                    let cmp = expected;
+                    while a.load(Acquire) == expected {
+                        assert_eq!(
+                            WaitOnAddress(wp, &cmp as *const u32 as *const c_void, 4, 5_000),
+                            TRUE,
+                            "lost wakeup on colliding WaitOnAddress bucket"
+                        );
+                    }
+                }
+                crate::teb::uninstall();
+            }));
+        }
+
+        // Driver thread signals CV and WaitOnAddress across 100 rounds while SRW and CS contend.
+        bar.wait();
+        unsafe {
+            let lp = srw_addr as *mut c_void;
+            let cvp = cv_addr as *mut c_void;
+            let wp = woa_addr as *mut c_void;
+            let a = &*(woa_addr as *const AtomicU32);
+            for step in 1u32..=100 {
+                AcquireSRWLockExclusive(lp);
+                cv_flag.store(step, Release);
+                WakeConditionVariable(cvp);
+                ReleaseSRWLockExclusive(lp);
+
+                a.store(step, Release);
+                WakeByAddressSingle(wp);
+                if step % 10 == 0 {
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+            }
+        }
+
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(srw_counter.load(Acquire), 1600);
+        assert_eq!(cs_counter.load(Acquire), 1600);
+        assert_eq!(unsafe { (*(srw_addr as *const AtomicUsize)).load(SeqCst) }, 0);
+        assert_eq!(
+            unsafe { (*(cv_addr as *const AtomicUsize)).load(SeqCst) & (CV_ACTIVE_MASK | CV_PARKED_MASK) },
+            0
+        );
     }
 }
