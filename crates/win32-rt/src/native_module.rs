@@ -430,7 +430,10 @@ fn read_macho_deps_and_rpaths(path: &Path) -> Option<(Vec<String>, Vec<String>)>
     let ncmds = u32::from_le_bytes([mh[16], mh[17], mh[18], mh[19]]) as usize;
     let sizeofcmds = u32::from_le_bytes([mh[20], mh[21], mh[22], mh[23]]) as usize;
     // Cap load-command buffer defensively at 4 MiB.
-    if sizeofcmds == 0 || sizeofcmds > 4 * 1024 * 1024 {
+    if sizeofcmds == 0 {
+        return Some((Vec::new(), Vec::new()));
+    }
+    if sizeofcmds > 4 * 1024 * 1024 {
         return None;
     }
     let mut cmds = vec![0u8; sizeofcmds];
@@ -503,80 +506,18 @@ fn is_apple_system_dylib(dep: &str) -> bool {
     dep.starts_with("/usr/lib/") || dep.starts_with("/System/Library/")
 }
 
-fn protect_macho_tree_inner(
-    path: &Path,
-    inherited_rpaths: &[PathBuf],
-    exe_dir: Option<&Path>,
-    visited: &mut std::collections::HashSet<PathBuf>,
-    depth: usize,
-) {
-    crate::path::protect_native_file(path);
-    if depth >= 16 {
-        return;
-    }
-    let visit_key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(visit_key.clone()) {
-        return;
-    }
-    let Some((deps, raw_rpaths)) = read_macho_deps_and_rpaths(path) else {
-        return;
-    };
-    let loader_dir = visit_key.parent().or_else(|| path.parent());
+const MAX_PROTECTED_MACHO_NODES: usize = 4096;
 
-    let mut rpaths = Vec::with_capacity(raw_rpaths.len() + inherited_rpaths.len());
-    for rp in &raw_rpaths {
-        if let Some(expanded) = expand_dyld_token(rp, loader_dir, exe_dir) {
-            if !rpaths.contains(&expanded) {
-                rpaths.push(expanded);
-            }
-        }
-    }
-    for rp in inherited_rpaths {
-        if !rpaths.contains(rp) {
-            rpaths.push(rp.clone());
-        }
-    }
-
-    for dep in deps {
-        if is_apple_system_dylib(&dep) {
-            continue;
-        }
-        if let Some(rest) = dep.strip_prefix("@rpath/") {
-            // Protect every `@rpath` search candidate (including earlier non-existent slots so a
-            // guest cannot drop a shadowing dylib ahead of the real dependency), and recurse into
-            // every resolved candidate on disk.
-            let mut candidates: Vec<PathBuf> = rpaths.iter().map(|rp| rp.join(rest)).collect();
-            if let Some(ld) = loader_dir {
-                let fallback = ld.join(rest);
-                if !candidates.contains(&fallback) {
-                    candidates.push(fallback);
-                }
-            }
-            for cand in candidates {
-                crate::path::protect_native_file(&cand);
-                if cand.is_file() {
-                    protect_macho_tree_inner(&cand, &rpaths, exe_dir, visited, depth + 1);
-                }
-            }
-        } else if let Some(resolved) = expand_dyld_token(&dep, loader_dir, exe_dir) {
-            let full = if resolved.is_absolute() {
-                resolved
-            } else if let Some(ld) = loader_dir {
-                ld.join(resolved)
-            } else {
-                resolved
-            };
-            protect_macho_tree_inner(&full, &rpaths, exe_dir, visited, depth + 1);
-        }
-    }
-}
-
-/// Protect a configured native host `.dylib` AND all of its transitive non-system Mach-O
-/// dependencies (`LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`,
-/// `LC_LAZY_LOAD_DYLIB`, `LC_LOAD_UPWARD_DYLIB`, including `@loader_path`,
-/// `@executable_path`, and `@rpath` search candidates) against guest VFS mutation before
-/// `dlopen` and before guest code executes.
-pub fn protect_native_module_tree(root: &Path) {
+/// Protect a configured native host `.dylib` AND the complete graph of its transitive
+/// non-system Mach-O dependencies (`LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`,
+/// `LC_REEXPORT_DYLIB`, `LC_LAZY_LOAD_DYLIB`, `LC_LOAD_UPWARD_DYLIB`, including
+/// `@loader_path`, `@executable_path`, and `@rpath` search candidates) against guest VFS
+/// mutation before `dlopen` and before guest code executes.
+///
+/// Uses an iterative worklist with cycle detection (no arbitrary recursion depth cap).
+/// Returns `Err(NativeModuleError::LoadFailed)` if the graph exceeds the defensive node
+/// cap so callers fail closed instead of leaving dependencies unprotected.
+pub fn protect_native_module_tree(root: &Path) -> Result<(), NativeModuleError> {
     let cur_exe = std::env::current_exe().ok();
     let exe_dir = cur_exe
         .as_deref()
@@ -595,8 +536,99 @@ pub fn protect_native_module_tree(root: &Path) {
             }
         }
     }
-    let mut visited = std::collections::HashSet::new();
-    protect_macho_tree_inner(root, &initial_rpaths, exe_dir.as_deref(), &mut visited, 0);
+
+    let mut queue: std::collections::VecDeque<(PathBuf, Vec<PathBuf>)> =
+        std::collections::VecDeque::new();
+    let mut visited_rpaths: std::collections::HashMap<PathBuf, Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    queue.push_back((root.to_path_buf(), initial_rpaths));
+
+    while let Some((path, inherited_rpaths)) = queue.pop_front() {
+        crate::path::protect_native_file(&path);
+        let visit_key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let loader_dir = visit_key.parent().or_else(|| path.parent());
+
+        let Some((deps, raw_rpaths)) = read_macho_deps_and_rpaths(&path) else {
+            continue;
+        };
+
+        let mut effective_rpaths = Vec::with_capacity(raw_rpaths.len() + inherited_rpaths.len());
+        for rp in &raw_rpaths {
+            if let Some(expanded) = expand_dyld_token(rp, loader_dir, exe_dir.as_deref()) {
+                if !effective_rpaths.contains(&expanded) {
+                    effective_rpaths.push(expanded);
+                }
+            }
+        }
+        for rp in &inherited_rpaths {
+            if !effective_rpaths.contains(rp) {
+                effective_rpaths.push(rp.clone());
+            }
+        }
+
+        let is_first_visit = !visited_rpaths.contains_key(&visit_key);
+        if is_first_visit && visited_rpaths.len() >= MAX_PROTECTED_MACHO_NODES {
+            let e = NativeModuleError::LoadFailed {
+                path: root.to_path_buf(),
+                detail: format!(
+                    "transitive Mach-O dependency graph exceeded defensive cap of {MAX_PROTECTED_MACHO_NODES} libraries"
+                ),
+            };
+            report_failure("native_module::protect_native_module_tree", &e);
+            return Err(e);
+        }
+
+        let seen = visited_rpaths.entry(visit_key.clone()).or_default();
+        let mut added_new_rpath = false;
+        for rp in &effective_rpaths {
+            if !seen.contains(rp) {
+                seen.push(rp.clone());
+                added_new_rpath = true;
+            }
+        }
+        if !is_first_visit && !added_new_rpath {
+            continue;
+        }
+        let all_rpaths = seen.clone();
+
+        for dep in deps {
+            if is_apple_system_dylib(&dep) {
+                continue;
+            }
+            if let Some(rest) = dep.strip_prefix("@rpath/") {
+                // Protect every `@rpath` search candidate (including earlier non-existent slots so a
+                // guest cannot drop a shadowing dylib ahead of the real dependency), and enqueue
+                // every resolved candidate on disk.
+                let mut candidates: Vec<PathBuf> =
+                    all_rpaths.iter().map(|rp| rp.join(rest)).collect();
+                if let Some(ld) = loader_dir {
+                    let fallback = ld.join(rest);
+                    if !candidates.contains(&fallback) {
+                        candidates.push(fallback);
+                    }
+                }
+                for cand in candidates {
+                    crate::path::protect_native_file(&cand);
+                    if cand.is_file() {
+                        queue.push_back((cand, all_rpaths.clone()));
+                    }
+                }
+            } else if let Some(resolved) = expand_dyld_token(&dep, loader_dir, exe_dir.as_deref()) {
+                let full = if resolved.is_absolute() {
+                    resolved
+                } else if let Some(ld) = loader_dir {
+                    ld.join(resolved)
+                } else {
+                    resolved
+                };
+                crate::path::protect_native_file(&full);
+                if full.is_file() {
+                    queue.push_back((full, all_rpaths.clone()));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 unsafe fn take_dlerror() -> String {
@@ -1168,9 +1200,12 @@ pub fn register_native_module(
     let norm_dll = crate::canonical_dll(guest_dll);
     // Protect/pin the configured native-module path, inode, and all transitive non-system
     // Mach-O dependencies (`@loader_path`/`@executable_path`/`@rpath`) against guest VFS
-    // mutation before `dlopen` and before guest code executes.
-    protect_native_module_tree(&resolved_path);
-    let open_res = NativeModule::open(&resolved_path).map(Arc::new);
+    // mutation before `dlopen` and before guest code executes. Fail closed if dependency
+    // protection cannot complete.
+    let open_res = match protect_native_module_tree(&resolved_path) {
+        Ok(()) => NativeModule::open(&resolved_path).map(Arc::new),
+        Err(prot_err) => Err(prot_err),
+    };
 
     let mut statuses = Vec::with_capacity(exports.len());
     let mut builtin_exports: Vec<crate::Export> = Vec::new();
@@ -1334,7 +1369,7 @@ pub fn disable_for_child_process(
     for (dll, spec) in &manifest.native_modules {
         let norm_dll = crate::canonical_dll(dll);
         let resolved = resolve_module_path(&spec.path, base_dir);
-        protect_native_module_tree(&resolved);
+        let _ = protect_native_module_tree(&resolved);
         crate::mark_native_authoritative_dll(&norm_dll, true);
         crate::clear_export_overrides_for_dll(&norm_dll);
         crate::replace_extra_builtin_dll(&norm_dll, None);
@@ -2171,6 +2206,63 @@ exports = ["EOS_Initialize -> fixture_add"]
             assert!(!crate::path::is_protected_host_write(&rpath_dir.join("unrelated.dat")));
 
             unregister_for_test("test_dep_chain.dll");
+
+            // 4. Deep dependency chains (> 16 hops) and cycles must traverse completely
+            // without hitting an arbitrary recursion depth cap.
+            let deep_dir = game_dir.join("deep_chain");
+            std::fs::create_dir_all(&deep_dir).expect("create deep_chain");
+            let expected_cpu = expected_macho_cputype().expect("host cputype");
+            let write_synthetic_macho = |dst: &Path, dep_name: Option<&str>| {
+                let mut cmd_bytes = Vec::new();
+                let ncmds: u32 = if let Some(dep) = dep_name {
+                    // dylib_command: cmd(4) + cmdsize(4) + name.offset(4) + timestamp(4)
+                    // + current_version(4) + compat_version(4) + nul-terminated string, 8-byte aligned.
+                    let name_off: u32 = 24;
+                    let raw_len = 24 + dep.len() + 1;
+                    let cmdsize = (raw_len + 7) & !7;
+                    cmd_bytes.extend_from_slice(&LC_LOAD_DYLIB.to_le_bytes());
+                    cmd_bytes.extend_from_slice(&(cmdsize as u32).to_le_bytes());
+                    cmd_bytes.extend_from_slice(&name_off.to_le_bytes());
+                    cmd_bytes.extend_from_slice(&0u32.to_le_bytes());
+                    cmd_bytes.extend_from_slice(&0u32.to_le_bytes());
+                    cmd_bytes.extend_from_slice(&0u32.to_le_bytes());
+                    cmd_bytes.extend_from_slice(dep.as_bytes());
+                    cmd_bytes.push(0);
+                    while cmd_bytes.len() < cmdsize {
+                        cmd_bytes.push(0);
+                    }
+                    1
+                } else {
+                    0
+                };
+                let mut buf = Vec::with_capacity(32 + cmd_bytes.len());
+                buf.extend_from_slice(&MH_MAGIC_64.to_le_bytes());
+                buf.extend_from_slice(&expected_cpu.to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes()); // cpusubtype
+                buf.extend_from_slice(&6u32.to_le_bytes()); // MH_DYLIB
+                buf.extend_from_slice(&ncmds.to_le_bytes());
+                buf.extend_from_slice(&(cmd_bytes.len() as u32).to_le_bytes());
+                buf.extend_from_slice(&0u32.to_le_bytes()); // flags
+                buf.extend_from_slice(&0u32.to_le_bytes()); // reserved
+                buf.extend_from_slice(&cmd_bytes);
+                std::fs::write(dst, buf).unwrap();
+            };
+
+            // Create a 20-link chain (0 -> 1 -> ... -> 19 -> 0 cycle) exceeding depth 16.
+            for i in 0..20usize {
+                let p = deep_dir.join(format!("chain_{i}.dylib"));
+                let next = format!("@loader_path/chain_{}.dylib", (i + 1) % 20);
+                write_synthetic_macho(&p, Some(&next));
+            }
+            let root_deep = deep_dir.join("chain_0.dylib");
+            protect_native_module_tree(&root_deep).expect("deep chain with cycle must succeed");
+            for i in 0..20usize {
+                let p = deep_dir.join(format!("chain_{i}.dylib"));
+                assert!(
+                    crate::path::is_protected_host_write(&p),
+                    "chain_{i}.dylib at depth {i} must be protected"
+                );
+            }
         }
     }
 }
