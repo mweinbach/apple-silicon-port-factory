@@ -524,6 +524,12 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
     }
 
     let shader_manifest_dir = if let Some(ref explicit) = opts.shader_manifest_dir {
+        if !explicit.join("records.aw2m").is_file() {
+            bail!(
+                "Tier-1 shader manifest not found at {} (expected records.aw2m)",
+                explicit.display()
+            );
+        }
         Some(explicit.clone())
     } else if let Some(ref sc) = app_bundle_shader_cache {
         let cand = sc.join("manifest");
@@ -566,20 +572,18 @@ pub fn export_portable_pso_bundle(
     let exp = export_portable_manifests(src_pso_manifest_dirs, &dst_pso_manifest)
         .map_err(anyhow::Error::msg)?;
     if let Some(src_sm) = src_shader_manifest_dir {
-        if src_sm.join("records.aw2m").is_file() {
-            let dst_sm = dst_shader_cache_dir.join("manifest");
-            dxil_metal::manifest::Manifest::export_portable(
-                std::slice::from_ref(&src_sm.to_path_buf()),
-                &dst_sm,
+        let dst_sm = dst_shader_cache_dir.join("manifest");
+        dxil_metal::manifest::Manifest::export_portable(
+            std::slice::from_ref(&src_sm.to_path_buf()),
+            &dst_sm,
+        )
+        .with_context(|| {
+            format!(
+                "exporting Tier-1 shader manifest from {} to {}",
+                src_sm.display(),
+                dst_sm.display()
             )
-            .with_context(|| {
-                format!(
-                    "exporting Tier-1 shader manifest from {} to {}",
-                    src_sm.display(),
-                    dst_sm.display()
-                )
-            })?;
-        }
+        })?;
     }
     Ok(exp)
 }
@@ -1827,11 +1831,30 @@ mod tests {
         .unwrap();
 
         let dst_ok = tmp.path().join("dst_export_clean");
-        let err = export_portable_pso_bundle(&[src_pso], Some(&src_sm_missing), &dst_ok)
+        let err = export_portable_pso_bundle(&[src_pso.clone()], Some(&src_sm_missing), &dst_ok)
             .expect_err("missing Tier-1 DXIL blob must fail bundle export");
         assert!(
             format!("{err:#}").contains("missing or corrupt DXIL"),
             "unexpected error: {err:#}"
+        );
+
+        // Missing explicitly requested Tier-1 shader manifest must fail resolution, verify, and export.
+        let nonexistent_sm = tmp.path().join("missing_shader_manifest");
+        let err_exp = export_portable_pso_bundle(&[src_pso.clone()], Some(&nonexistent_sm), &dst_ok)
+            .expect_err("missing explicit Tier-1 shader manifest must fail export");
+        assert!(
+            format!("{err_exp:#}").contains("Tier-1 shader manifest"),
+            "unexpected error: {err_exp:#}"
+        );
+        let mut opts_missing = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        opts_missing.pso_manifest_dirs.push(src_pso);
+        opts_missing.shader_manifest_dir = Some(nonexistent_sm);
+        opts_missing.verify_only = true;
+        let err_res = resolve_manifest_inputs(&opts_missing)
+            .expect_err("missing explicit --shader-manifest must fail input resolution");
+        assert!(
+            format!("{err_res:#}").contains("records.aw2m"),
+            "unexpected error: {err_res:#}"
         );
     }
 

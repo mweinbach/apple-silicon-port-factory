@@ -1524,15 +1524,33 @@ pub fn verify_cache_hits_for_current_device(
     let pso_dir = PipelineCacheConfig::from_env()
         .dir
         .ok_or_else(|| "PSO disk cache is disabled (PORT_PSO_CACHE=0)".to_string())?;
-    let owned_dirs;
+    let mut owned_dirs;
     let dirs = match manifest_dirs {
         Some(d) => d,
         None => {
             owned_dirs = PsoManifest::discover_dirs();
+            if let Some(explicit_pm) = std::env::var_os("PORT_PSO_MANIFEST")
+                .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
+                .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
+            {
+                let p = PathBuf::from(explicit_pm);
+                if !owned_dirs.contains(&p) {
+                    owned_dirs.insert(0, p);
+                }
+            }
             &owned_dirs
         }
     };
-    let shader_dirs = dxil_metal::manifest::Manifest::discover_dirs();
+    let mut shader_dirs = dxil_metal::manifest::Manifest::discover_dirs();
+    if let Some(explicit_sm) = std::env::var_os("PORT_SHADER_MANIFEST")
+        .or_else(|| std::env::var_os("AW2_SHADER_MANIFEST"))
+        .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
+    {
+        let p = PathBuf::from(explicit_sm);
+        if !shader_dirs.contains(&p) {
+            shader_dirs.insert(0, p);
+        }
+    }
     let jobs = jobs.filter(|&n| n > 0).unwrap_or_else(default_prewarm_jobs);
     verify_cache_hits_in_dir_with_shaders(&pso_dir, dirs, &shader_dirs, jobs)
 }
@@ -2517,6 +2535,21 @@ mod tests {
                 assert_eq!((fail_res.tier1_total, fail_res.tier1_hits, fail_res.tier1_misses), (1, 0, 1));
             }
         }
+
+        // Explicitly requested missing Tier-1 shader manifest must fail strictly instead of being
+        // silently skipped during discovery.
+        let missing_sm = root.join("nonexistent_shader_manifest");
+        let err = verify_cache_hits_in_dir_with_shaders(
+            &pso_dir,
+            std::slice::from_ref(&pso_manifest_dir),
+            std::slice::from_ref(&missing_sm),
+            1,
+        )
+        .expect_err("missing explicit Tier-1 shader manifest must error");
+        assert!(
+            err.contains("shader verify: failed to load manifest"),
+            "unexpected error: {err}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
