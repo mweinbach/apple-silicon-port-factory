@@ -106,7 +106,7 @@ impl DllRegistry {
     pub fn register_native_module(
         guest_dll: &str,
         resolved_path: std::path::PathBuf,
-        exports: &std::collections::BTreeMap<String, String>,
+        exports: &std::collections::BTreeMap<String, port_manifest::NativeExportSpec>,
     ) -> std::sync::Arc<native_module::NativeModuleBinding> {
         native_module::register_native_module(guest_dll, resolved_path, exports)
     }
@@ -140,6 +140,23 @@ impl DllRegistry {
 pub fn register_builtin_dll(dll: BuiltinDll) {
     let leaked: &'static BuiltinDll = Box::leak(Box::new(dll));
     EXTRA_DLLS.write().unwrap().push(leaked);
+}
+
+/// Replace or remove any dynamically registered builtin DLL matching `dll_name`.
+pub(crate) fn replace_extra_builtin_dll(dll_name: &str, replacement: Option<BuiltinDll>) {
+    let c = canonical_dll(dll_name);
+    let mut extra = EXTRA_DLLS.write().unwrap();
+    extra.retain(|d| d.name != c);
+    if let Some(dll) = replacement {
+        let leaked: &'static BuiltinDll = Box::leak(Box::new(dll));
+        extra.push(leaked);
+    }
+}
+
+/// Remove all dynamic export overrides previously registered for `dll_name`.
+pub(crate) fn clear_export_overrides_for_dll(dll_name: &str) {
+    let c = canonical_dll(dll_name);
+    EXPORT_OVERRIDES.write().unwrap().retain(|(d, _, _)| d != &c);
 }
 
 /// Register a dynamic DLL alias (`from` -> `to`, both normalized to lowercase with `.dll`).
@@ -408,7 +425,6 @@ pub fn builtin_dlls() -> &'static [BuiltinDll] {
             BuiltinDll { name: "eossdk-win64-shipping.dll", exports: eossdk::EXPORTS, ordinals: &[] },
         ];
         v.extend(misc::dlls());
-        v.extend(EXTRA_DLLS.read().unwrap().iter().map(|d| **d));
         v
     })
 }

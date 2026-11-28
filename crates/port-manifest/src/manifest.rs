@@ -60,6 +60,165 @@ pub struct StorageManifestConfig {
     pub archive_dir: Option<String>,
 }
 
+/// Calling-convention contract for a manifest-forwarded native host `.dylib` export.
+///
+/// Manifest auto-forwarding explicitly validates the ABI so exports with floating-point
+/// or aggregate by-value parameters never silently drop XMM registers on ARM64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeExportAbi {
+    /// Up to 8 integer/pointer arguments, integer/pointer or void return (`rax`/`x0`).
+    /// Structs must be passed by pointer and marshaled unaligned-safely.
+    IntPtr8,
+    /// Explicitly declared signature or ABI not supported by generic manifest auto-forwarding
+    /// (e.g. floating-point by-value parameters/returns, which require a typed `win64_bridge!`
+    /// wrapper). Rejected honestly at bind time.
+    Unsupported(String),
+}
+
+impl Default for NativeExportAbi {
+    fn default() -> Self {
+        Self::IntPtr8
+    }
+}
+
+impl NativeExportAbi {
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("intptr8")
+            || trimmed.eq_ignore_ascii_case("intptr")
+            || trimmed.eq_ignore_ascii_case("int8")
+            || trimmed.eq_ignore_ascii_case("int")
+        {
+            Self::IntPtr8
+        } else {
+            Self::Unsupported(trimmed.to_string())
+        }
+    }
+}
+
+/// One exported symbol binding inside `[native_modules."<guest.dll>"]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NativeExportSpec {
+    /// Host C symbol name to resolve via `dlsym`.
+    pub symbol: String,
+    /// Declared calling-convention contract for automatic forwarding.
+    pub abi: NativeExportAbi,
+}
+
+impl NativeExportSpec {
+    pub fn intptr8(symbol: impl Into<String>) -> Self {
+        Self {
+            symbol: symbol.into(),
+            abi: NativeExportAbi::IntPtr8,
+        }
+    }
+
+    pub fn parse_target(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        // Detect explicit C-style signature like `fixture_scale_f32(u32, f32, f64) -> f64`
+        // or `foo(int, float)`. Only all-integer/pointer signatures with <= 8 params are IntPtr8.
+        if let Some(lparen) = trimmed.find('(') {
+            let sym = trimmed[..lparen].trim();
+            if sym.is_empty() {
+                return None;
+            }
+            let sig = trimmed[lparen..].trim();
+            let abi = classify_c_signature(sig);
+            return Some(Self {
+                symbol: sym.to_string(),
+                abi,
+            });
+        }
+        // Optional explicit `: <abi>` suffix, e.g. `c_add : intptr8` or `c_scale : float`.
+        if let Some((sym_part, abi_part)) = trimmed.split_once(':') {
+            let sym = sym_part.trim();
+            if sym.is_empty() {
+                return None;
+            }
+            return Some(Self {
+                symbol: sym.to_string(),
+                abi: NativeExportAbi::parse(abi_part),
+            });
+        }
+        Some(Self::intptr8(trimmed))
+    }
+}
+
+fn is_intptr_type_token(tok: &str) -> bool {
+    let t = tok.trim();
+    if t.is_empty() || t.ends_with('*') || t.contains('*') {
+        return !t.is_empty();
+    }
+    matches!(
+        t.to_ascii_lowercase().as_str(),
+        "void"
+            | "bool"
+            | "i8"
+            | "u8"
+            | "i16"
+            | "u16"
+            | "i32"
+            | "u32"
+            | "i64"
+            | "u64"
+            | "isize"
+            | "usize"
+            | "int"
+            | "uint"
+            | "long"
+            | "ulong"
+            | "size_t"
+            | "ssize_t"
+            | "int8_t"
+            | "uint8_t"
+            | "int16_t"
+            | "uint16_t"
+            | "int32_t"
+            | "uint32_t"
+            | "int64_t"
+            | "uint64_t"
+            | "intptr_t"
+            | "uintptr_t"
+            | "ptr"
+            | "handle"
+            | "hresult"
+            | "dword"
+            | "qword"
+    )
+}
+
+fn classify_c_signature(sig: &str) -> NativeExportAbi {
+    let Some(inner_and_ret) = sig.strip_prefix('(') else {
+        return NativeExportAbi::Unsupported(sig.to_string());
+    };
+    let Some((params_raw, ret_raw)) = inner_and_ret.split_once(')') else {
+        return NativeExportAbi::Unsupported(sig.to_string());
+    };
+    let params_trimmed = params_raw.trim();
+    let params: Vec<&str> = if params_trimmed.is_empty() || params_trimmed.eq_ignore_ascii_case("void") {
+        Vec::new()
+    } else {
+        params_trimmed.split(',').map(str::trim).collect()
+    };
+    if params.len() > 8 || params.iter().any(|p| !is_intptr_type_token(p)) {
+        return NativeExportAbi::Unsupported(sig.to_string());
+    }
+    let ret_trimmed = ret_raw.trim();
+    if !ret_trimmed.is_empty() {
+        let Some(ret_ty) = ret_trimmed.strip_prefix("->").map(str::trim) else {
+            return NativeExportAbi::Unsupported(sig.to_string());
+        };
+        if !is_intptr_type_token(ret_ty) {
+            return NativeExportAbi::Unsupported(sig.to_string());
+        }
+    }
+    NativeExportAbi::IntPtr8
+}
+
 /// Declarative host-side native dynamic library binding for a guest DLL
 /// (`[native_modules."<guest.dll>"]` in `game.toml`).
 ///
@@ -70,8 +229,8 @@ pub struct NativeModuleSpec {
     /// Host path to the user-supplied native dynamic library (`.dylib`).
     /// Relative paths resolve against the manifest directory (or game directory).
     pub path: String,
-    /// Explicit mapping of `guest_export_name -> host_c_symbol_name`.
-    pub exports: BTreeMap<String, String>,
+    /// Explicit mapping of `guest_export_name -> NativeExportSpec`.
+    pub exports: BTreeMap<String, NativeExportSpec>,
 }
 
 /// Declarative per-game manifest loaded from `games/<id>/game.toml` or an `.app` bundle.
@@ -338,16 +497,24 @@ impl GameManifest {
                 entry.path = unquote(raw_val);
             } else if key_trimmed.eq_ignore_ascii_case("exports") {
                 for item in parse_string_list_value(raw_val) {
-                    if let Some((guest, host)) = item.split_once("->") {
-                        let g = guest.trim();
-                        let h = host.trim();
-                        if !g.is_empty() && !h.is_empty() {
-                            entry.exports.insert(g.to_string(), h.to_string());
+                    let trimmed = item.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let (guest_name, target_raw) = match trimmed.split_once("->") {
+                        Some((lhs, rhs)) if !lhs.contains('(') => (lhs.trim(), rhs.trim()),
+                        _ => {
+                            let guest = trimmed
+                                .split(['(', ':'])
+                                .next()
+                                .unwrap_or(trimmed)
+                                .trim();
+                            (guest, trimmed)
                         }
-                    } else {
-                        let sym = item.trim();
-                        if !sym.is_empty() {
-                            entry.exports.insert(sym.to_string(), sym.to_string());
+                    };
+                    if !guest_name.is_empty() {
+                        if let Some(spec) = NativeExportSpec::parse_target(target_raw) {
+                            entry.exports.insert(guest_name.to_string(), spec);
                         }
                     }
                 }
@@ -357,8 +524,10 @@ impl GameManifest {
             {
                 let g = unquote(guest_sym.trim());
                 let h = unquote(raw_val);
-                if !g.is_empty() && !h.is_empty() {
-                    entry.exports.insert(g, h);
+                if !g.is_empty() {
+                    if let Some(spec) = NativeExportSpec::parse_target(&h) {
+                        entry.exports.insert(g, spec);
+                    }
                 }
             }
             return;
@@ -582,11 +751,20 @@ impl GameManifest {
                 let items: Vec<String> = spec
                     .exports
                     .iter()
-                    .map(|(guest, host)| {
-                        if guest == host {
-                            guest.clone()
-                        } else {
-                            format!("{guest} -> {host}")
+                    .map(|(guest, exp)| match &exp.abi {
+                        NativeExportAbi::IntPtr8 => {
+                            if guest == &exp.symbol {
+                                guest.clone()
+                            } else {
+                                format!("{guest} -> {}", exp.symbol)
+                            }
+                        }
+                        NativeExportAbi::Unsupported(sig) => {
+                            if sig.starts_with('(') {
+                                format!("{guest} -> {}{sig}", exp.symbol)
+                            } else {
+                                format!("{guest} -> {} : {sig}", exp.symbol)
+                            }
                         }
                     })
                     .collect();
@@ -1140,8 +1318,15 @@ keep_dlls = [
             },
         );
         let mut nm_exports = BTreeMap::new();
-        nm_exports.insert("ExampleAdd".into(), "ExampleAdd".into());
-        nm_exports.insert("ExampleFill".into(), "c_example_fill".into());
+        nm_exports.insert("ExampleAdd".into(), NativeExportSpec::intptr8("ExampleAdd"));
+        nm_exports.insert("ExampleFill".into(), NativeExportSpec::intptr8("c_example_fill"));
+        nm_exports.insert(
+            "ExampleFloat".into(),
+            NativeExportSpec {
+                symbol: "c_scale".into(),
+                abi: NativeExportAbi::Unsupported("(u32, f32, f64) -> f64".into()),
+            },
+        );
         original.native_modules.insert(
             "example_host.dll".into(),
             NativeModuleSpec {

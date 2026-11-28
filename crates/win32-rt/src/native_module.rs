@@ -146,6 +146,14 @@ pub enum NativeModuleError {
         symbol: String,
         detail: String,
     },
+    /// Export declares a calling convention (e.g. floating-point by-value params/return)
+    /// not supported by the generic integer/pointer manifest forwarding thunk pool.
+    UnsupportedAbi {
+        module: String,
+        symbol: String,
+        abi: String,
+        detail: String,
+    },
     /// The static W^X-safe forwarding thunk pool is full.
     ThunkPoolExhausted { module: String, symbol: String },
 }
@@ -159,6 +167,7 @@ impl NativeModuleError {
             Self::WrongArchitecture { .. } => err::ERROR_BAD_EXE_FORMAT,
             Self::LoadFailed { .. } => err::ERROR_MOD_NOT_FOUND,
             Self::SymbolMissing { .. } => err::ERROR_PROC_NOT_FOUND,
+            Self::UnsupportedAbi { .. } => err::ERROR_NOT_SUPPORTED,
             Self::ThunkPoolExhausted { .. } => err::ERROR_NOT_ENOUGH_MEMORY,
         }
     }
@@ -192,6 +201,15 @@ impl fmt::Display for NativeModuleError {
                 symbol,
                 detail,
             } => write!(f, "dlsym({module}!{symbol}) failed: {detail}"),
+            Self::UnsupportedAbi {
+                module,
+                symbol,
+                abi,
+                detail,
+            } => write!(
+                f,
+                "unsupported manifest forwarding ABI {abi:?} for {module}!{symbol}: {detail}"
+            ),
             Self::ThunkPoolExhausted { module, symbol } => {
                 write!(f, "native-module thunk pool exhausted binding {module}!{symbol}")
             }
@@ -632,8 +650,19 @@ pub unsafe fn with_guest_inout<T: Copy, R>(
 }
 
 // ---------------------------------------------------------------------------
-// W^X-safe Win64 <-> AAPCS64 forwarding thunk pool
+// W^X-safe Win64 <-> AAPCS64 forwarding thunk pool (IntPtr8 C ABI)
 // ---------------------------------------------------------------------------
+//
+// Manifest-forwarded thunks explicitly support the integer/pointer C ABI
+// (`NativeExportAbi::IntPtr8`: up to 8 integer/pointer arguments, integer/pointer
+// or void return). Native C exports with floating-point by-value parameters or
+// returns must NOT be forwarded through these integer slots; use a typed wrapper
+// combining `NativeModule::symbol` with `win64_bridge!` / `bridge_entry!`.
+//
+// Once a thunk slot is published for `(guest_dll, guest_export)`, its address is
+// permanently associated with that export and is NEVER recycled for another export
+// or DLL: re-registration updates its target in place, and removed exports are
+// marked `Revoked` while being removed from `DllRegistry`.
 
 #[derive(Clone)]
 enum ThunkSlot {
@@ -643,7 +672,7 @@ enum ThunkSlot {
         _module: Arc<NativeModule>,
         target: usize,
     },
-    Failed {
+    Revoked {
         err: NativeModuleError,
     },
 }
@@ -653,6 +682,14 @@ const THUNK_POOL_SIZE: usize = 64;
 fn thunk_slots() -> &'static RwLock<Vec<ThunkSlot>> {
     static SLOTS: OnceLock<RwLock<Vec<ThunkSlot>>> = OnceLock::new();
     SLOTS.get_or_init(|| RwLock::new(vec![ThunkSlot::Free; THUNK_POOL_SIZE]))
+}
+
+/// Permanent mapping `(norm_dll, guest_export) -> slot_idx`.
+/// Published slot indices are never recycled to unrelated exports so existing IAT
+/// entries and previously returned `GetProcAddress` pointers never alias another API.
+fn published_slots() -> &'static RwLock<BTreeMap<(String, String), usize>> {
+    static PUB: OnceLock<RwLock<BTreeMap<(String, String), usize>>> = OnceLock::new();
+    PUB.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
 #[inline]
@@ -677,9 +714,10 @@ unsafe fn dispatch_thunk_slot(
                 std::mem::transmute(target);
             f(a0, a1, a2, a3, a4, a5, a6, a7)
         }
-        ThunkSlot::Failed { err } => {
+        ThunkSlot::Revoked { err } => {
             report_failure("native_module::thunk_call", &err);
-            0
+            // Return non-zero E_NOTIMPL (0x80004001) — never 0 (`S_OK` / `EOS_Success`).
+            crate::types::E_NOTIMPL as u32 as u64
         }
         ThunkSlot::Free => {
             let e = NativeModuleError::SymbolMissing {
@@ -688,7 +726,7 @@ unsafe fn dispatch_thunk_slot(
                 detail: "forwarding thunk slot is not bound".to_string(),
             };
             report_failure("native_module::thunk_call", &e);
-            0
+            crate::types::E_NOTIMPL as u32 as u64
         }
     }
 }
@@ -735,31 +773,56 @@ define_thunk_pool!(
    60 => native_thunk_60,  61 => native_thunk_61,  62 => native_thunk_62,  63 => native_thunk_63,
 );
 
-fn alloc_thunk_slot(
-    module_name: &str,
-    symbol: &str,
+/// Allocate a permanent thunk slot for `(norm_dll, guest_export)`, or update its
+/// existing published slot in place if this `(norm_dll, guest_export)` was bound before.
+fn bind_or_update_thunk_slot(
+    norm_dll: &str,
+    guest_export: &str,
     state: ThunkSlot,
 ) -> Result<(usize, *const ()), NativeModuleError> {
+    let key = (norm_dll.to_string(), guest_export.to_string());
+    let mut pub_map = published_slots().write().unwrap_or_else(|e| e.into_inner());
     let mut slots = thunk_slots().write().unwrap_or_else(|e| e.into_inner());
-    let Some(idx) = slots.iter().position(|s| matches!(s, ThunkSlot::Free)) else {
-        let e = NativeModuleError::ThunkPoolExhausted {
-            module: module_name.to_string(),
-            symbol: symbol.to_string(),
+
+    let idx = if let Some(&existing_idx) = pub_map.get(&key) {
+        existing_idx
+    } else {
+        let Some(free_idx) = slots.iter().position(|s| matches!(s, ThunkSlot::Free)) else {
+            let e = NativeModuleError::ThunkPoolExhausted {
+                module: norm_dll.to_string(),
+                symbol: guest_export.to_string(),
+            };
+            report_failure("native_module::bind_or_update_thunk_slot", &e);
+            return Err(e);
         };
-        report_failure("native_module::alloc_thunk_slot", &e);
-        return Err(e);
+        pub_map.insert(key, free_idx);
+        free_idx
     };
+
     slots[idx] = state;
     let ptr = THUNK_FNS[idx];
     crate::register_native_va(ptr as usize as u64, ptr as usize);
     Ok((idx, ptr))
 }
 
-fn free_thunk_slots(indices: &[usize]) {
+/// Mark previously published slots for `norm_dll` that are NOT in `kept_exports` as
+/// `ThunkSlot::Revoked` without freeing or recycling them to unrelated exports.
+fn revoke_removed_slots(
+    norm_dll: &str,
+    kept_exports: &std::collections::BTreeSet<String>,
+    reason: &NativeModuleError,
+) {
+    let pub_map = published_slots().read().unwrap_or_else(|e| e.into_inner());
     let mut slots = thunk_slots().write().unwrap_or_else(|e| e.into_inner());
-    for &idx in indices {
-        if let Some(slot) = slots.get_mut(idx) {
-            *slot = ThunkSlot::Free;
+    for ((dll, export_name), &idx) in pub_map.iter() {
+        if dll == norm_dll && !kept_exports.contains(export_name) {
+            if let Some(slot) = slots.get_mut(idx) {
+                if !matches!(slot, ThunkSlot::Free) {
+                    *slot = ThunkSlot::Revoked {
+                        err: reason.clone(),
+                    };
+                }
+            }
         }
     }
 }
@@ -788,7 +851,6 @@ pub struct NativeModuleBinding {
     pub resolved_path: PathBuf,
     pub module: Result<Arc<NativeModule>, NativeModuleError>,
     pub exports: Vec<ExportBindingStatus>,
-    slot_indices: Vec<usize>,
 }
 
 impl NativeModuleBinding {
@@ -800,6 +862,11 @@ impl NativeModuleBinding {
     /// Returns the load error if `dlopen` failed.
     pub fn load_error(&self) -> Option<&NativeModuleError> {
         self.module.as_ref().err()
+    }
+
+    /// Look up the binding status for a specific guest export name.
+    pub fn export_status(&self, guest_export: &str) -> Option<&ExportBindingStatus> {
+        self.exports.iter().find(|e| e.guest_export == guest_export)
     }
 }
 
@@ -821,97 +888,152 @@ pub fn resolve_module_path(raw_path: &str, base_dir: &Path) -> PathBuf {
     }
 }
 
-/// Bind one guest DLL to a user-supplied native `.dylib`, allocate Win64 <-> AAPCS64
-/// forwarding thunks for each declared export, and register them in [`crate::DllRegistry`].
+/// Bind one guest DLL to a user-supplied native `.dylib`, validate each export's
+/// calling convention (`NativeExportAbi::IntPtr8`), allocate or update its permanent
+/// Win64 <-> AAPCS64 forwarding thunk, and publish ONLY resolved exports in
+/// [`crate::DllRegistry`].
 ///
-/// Missing modules, wrong-architecture binaries, and missing symbols never fabricate
-/// success: every declared export receives an honest failing thunk that logs the real
-/// [`NativeModuleError`] and sets the documented Win32 last-error code when invoked.
+/// # Honest failure propagation
+/// * If `dlopen` fails (missing module, wrong architecture, load error), **nothing**
+///   is published to `DllRegistry` (any stale registration for `guest_dll` is removed
+///   and its prior slots are revoked without recycling), so `LoadLibrary` /
+///   `DllRegistry::find_builtin` / `DllRegistry::lookup` fail honestly rather than
+///   returning a callable stub that returns `0` (`S_OK` / `EOS_Success`).
+/// * If an individual export fails ABI validation (`UnsupportedAbi`) or `dlsym`
+///   (`SymbolMissing`), that export is NOT published to `DllRegistry` (`lookup` returns
+///   `None`, matching `ERROR_PROC_NOT_FOUND` / trap thunk behavior).
 pub fn register_native_module(
     guest_dll: &str,
     resolved_path: PathBuf,
-    exports: &BTreeMap<String, String>,
+    exports: &BTreeMap<String, port_manifest::NativeExportSpec>,
 ) -> Arc<NativeModuleBinding> {
     let norm_dll = pe_image::normalize_dll_name(guest_dll);
     let open_res = NativeModule::open(&resolved_path).map(Arc::new);
 
     let mut statuses = Vec::with_capacity(exports.len());
-    let mut builtin_exports: Vec<crate::Export> = Vec::with_capacity(exports.len());
-    let mut slot_indices = Vec::with_capacity(exports.len());
+    let mut builtin_exports: Vec<crate::Export> = Vec::new();
+    let mut kept_exports = std::collections::BTreeSet::new();
 
-    for (guest_name, host_sym) in exports {
-        let (slot_state, sym_err) = match &open_res {
-            Ok(m) => match m.symbol_raw(host_sym) {
-                Ok(ptr) => (
-                    ThunkSlot::Bound {
-                        _module: Arc::clone(m),
-                        target: ptr as usize,
-                    },
-                    None,
-                ),
-                Err(e) => (ThunkSlot::Failed { err: e.clone() }, Some(e)),
-            },
-            Err(load_err) => (
-                ThunkSlot::Failed {
-                    err: load_err.clone(),
-                },
-                Some(load_err.clone()),
-            ),
-        };
+    // Clear stale DllRegistry overrides for this DLL before publishing the new set.
+    crate::clear_export_overrides_for_dll(&norm_dll);
 
-        match alloc_thunk_slot(&norm_dll, host_sym, slot_state) {
-            Ok((idx, thunk_ptr)) => {
-                slot_indices.push(idx);
-                let leaked_export_name: &'static str =
-                    Box::leak(guest_name.clone().into_boxed_str());
-                builtin_exports.push(crate::Export {
-                    name: leaked_export_name,
-                    ptr: crate::Ptr(thunk_ptr),
-                });
-                crate::DllRegistry::register_export_override(&norm_dll, guest_name.clone(), thunk_ptr);
+    match &open_res {
+        Err(load_err) => {
+            crate::replace_extra_builtin_dll(&norm_dll, None);
+            revoke_removed_slots(&norm_dll, &kept_exports, load_err);
+            for (guest_name, exp_spec) in exports {
                 statuses.push(ExportBindingStatus {
                     guest_export: guest_name.clone(),
-                    host_symbol: host_sym.clone(),
-                    thunk_ptr: Some(thunk_ptr),
-                    error: sym_err,
-                });
-            }
-            Err(pool_err) => {
-                statuses.push(ExportBindingStatus {
-                    guest_export: guest_name.clone(),
-                    host_symbol: host_sym.clone(),
+                    host_symbol: exp_spec.symbol.clone(),
                     thunk_ptr: None,
-                    error: Some(pool_err),
+                    error: Some(load_err.clone()),
                 });
             }
         }
-    }
+        Ok(module) => {
+            for (guest_name, exp_spec) in exports {
+                if let port_manifest::NativeExportAbi::Unsupported(ref abi) = exp_spec.abi {
+                    let abi_err = NativeModuleError::UnsupportedAbi {
+                        module: norm_dll.clone(),
+                        symbol: exp_spec.symbol.clone(),
+                        abi: abi.clone(),
+                        detail: "manifest forwarding supports IntPtr8 (<= 8 integer/pointer args, int/ptr/void return) only; use NativeModule::symbol with win64_bridge! for floating-point ABIs".to_string(),
+                    };
+                    report_failure("native_module::validate_abi", &abi_err);
+                    statuses.push(ExportBindingStatus {
+                        guest_export: guest_name.clone(),
+                        host_symbol: exp_spec.symbol.clone(),
+                        thunk_ptr: None,
+                        error: Some(abi_err),
+                    });
+                    continue;
+                }
 
-    // Register the guest DLL itself in DllRegistry so `find_builtin` and PE loader
-    // synthesis recognize it even if it is not one of the compiled-in Win32 DLLs.
-    let leaked_dll_name: &'static str = Box::leak(norm_dll.clone().into_boxed_str());
-    let leaked_exports: &'static [crate::Export] = Box::leak(builtin_exports.into_boxed_slice());
-    crate::DllRegistry::register_builtin(crate::BuiltinDll {
-        name: leaked_dll_name,
-        exports: leaked_exports,
-        ordinals: &[],
-    });
+                match module.symbol_raw(&exp_spec.symbol) {
+                    Ok(raw_ptr) => {
+                        let state = ThunkSlot::Bound {
+                            _module: Arc::clone(module),
+                            target: raw_ptr as usize,
+                        };
+                        match bind_or_update_thunk_slot(&norm_dll, guest_name, state) {
+                            Ok((_idx, thunk_ptr)) => {
+                                kept_exports.insert(guest_name.clone());
+                                let leaked_export_name: &'static str =
+                                    Box::leak(guest_name.clone().into_boxed_str());
+                                builtin_exports.push(crate::Export {
+                                    name: leaked_export_name,
+                                    ptr: crate::Ptr(thunk_ptr),
+                                });
+                                crate::DllRegistry::register_export_override(
+                                    &norm_dll,
+                                    guest_name.clone(),
+                                    thunk_ptr,
+                                );
+                                statuses.push(ExportBindingStatus {
+                                    guest_export: guest_name.clone(),
+                                    host_symbol: exp_spec.symbol.clone(),
+                                    thunk_ptr: Some(thunk_ptr),
+                                    error: None,
+                                });
+                            }
+                            Err(pool_err) => {
+                                statuses.push(ExportBindingStatus {
+                                    guest_export: guest_name.clone(),
+                                    host_symbol: exp_spec.symbol.clone(),
+                                    thunk_ptr: None,
+                                    error: Some(pool_err),
+                                });
+                            }
+                        }
+                    }
+                    Err(sym_err) => {
+                        statuses.push(ExportBindingStatus {
+                            guest_export: guest_name.clone(),
+                            host_symbol: exp_spec.symbol.clone(),
+                            thunk_ptr: None,
+                            error: Some(sym_err),
+                        });
+                    }
+                }
+            }
+
+            let revoked_reason = NativeModuleError::SymbolMissing {
+                module: norm_dll.clone(),
+                symbol: "<removed>".to_string(),
+                detail: "export removed or failed during native module re-registration".to_string(),
+            };
+            revoke_removed_slots(&norm_dll, &kept_exports, &revoked_reason);
+
+            if builtin_exports.is_empty() {
+                crate::replace_extra_builtin_dll(&norm_dll, None);
+            } else {
+                let leaked_dll_name: &'static str =
+                    Box::leak(norm_dll.clone().into_boxed_str());
+                let leaked_exports: &'static [crate::Export] =
+                    Box::leak(builtin_exports.into_boxed_slice());
+                crate::replace_extra_builtin_dll(
+                    &norm_dll,
+                    Some(crate::BuiltinDll {
+                        name: leaked_dll_name,
+                        exports: leaked_exports,
+                        ordinals: &[],
+                    }),
+                );
+            }
+        }
+    }
 
     let binding = Arc::new(NativeModuleBinding {
         guest_dll: norm_dll.clone(),
         resolved_path,
         module: open_res,
         exports: statuses,
-        slot_indices,
     });
 
-    let prev = bindings_table()
+    bindings_table()
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .insert(norm_dll, Arc::clone(&binding));
-    if let Some(old) = prev {
-        free_thunk_slots(&old.slot_indices);
-    }
 
     binding
 }
@@ -940,17 +1062,24 @@ pub fn get_binding(guest_dll: &str) -> Option<Arc<NativeModuleBinding>> {
         .cloned()
 }
 
-/// Unregister a native module binding and release its forwarding thunk slots (for tests).
+/// Unregister a native module binding from `DllRegistry` and revoke its published slots
+/// without recycling slot indices (for test isolation).
 #[cfg(test)]
 pub(crate) fn unregister_for_test(guest_dll: &str) {
     let norm = pe_image::normalize_dll_name(guest_dll);
-    let removed = bindings_table()
+    bindings_table()
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&norm);
-    if let Some(b) = removed {
-        free_thunk_slots(&b.slot_indices);
-    }
+    crate::clear_export_overrides_for_dll(&norm);
+    crate::replace_extra_builtin_dll(&norm, None);
+    let empty = std::collections::BTreeSet::new();
+    let reason = NativeModuleError::SymbolMissing {
+        module: norm.clone(),
+        symbol: "<unregistered>".to_string(),
+        detail: "native module unregistered in test teardown".to_string(),
+    };
+    revoke_removed_slots(&norm, &empty, &reason);
 }
 
 #[cfg(test)]
@@ -1156,6 +1285,7 @@ double fixture_scale_f32(uint32_t id, float factor, double bias) {
         assert!((scaled - 26.25).abs() < 1e-9, "expected 26.25, got {scaled}");
 
         // 4. Manifest -> DllRegistry -> Win64 forwarding thunk call
+        // Includes valid IntPtr8 exports, a missing symbol, and an unsupported float ABI export.
         let manifest_src = format!(
             r#"
 [app]
@@ -1167,6 +1297,7 @@ exports = [
     "FixtureAdd -> fixture_add",
     "FixtureSum8 -> fixture_sum8",
     "MissingExport -> does_not_exist_sym",
+    "FloatExport -> fixture_scale_f32(u32, f32, f64) -> f64",
 ]
 "#,
             dylib_path.file_name().unwrap().to_string_lossy()
@@ -1181,8 +1312,25 @@ exports = [
             .expect("FixtureAdd registered in DllRegistry");
         let sum8_ptr = crate::DllRegistry::lookup("test_fixture_mod.dll", "FixtureSum8")
             .expect("FixtureSum8 registered in DllRegistry");
-        let missing_ptr = crate::DllRegistry::lookup("test_fixture_mod.dll", "MissingExport")
-            .expect("MissingExport registered as honest failing thunk");
+
+        // Missing symbols and unsupported floating-point ABIs must NOT be registered as callable
+        // exports (never silently returning 0 / S_OK or dropping XMM args).
+        assert!(
+            crate::DllRegistry::lookup("test_fixture_mod.dll", "MissingExport").is_none(),
+            "missing dlsym export must not be registered in DllRegistry"
+        );
+        assert!(matches!(
+            bindings[0].export_status("MissingExport").and_then(|s| s.error.as_ref()),
+            Some(NativeModuleError::SymbolMissing { .. })
+        ));
+        assert!(
+            crate::DllRegistry::lookup("test_fixture_mod.dll", "FloatExport").is_none(),
+            "unsupported float ABI export must not be registered in IntPtr8 thunk pool"
+        );
+        assert!(matches!(
+            bindings[0].export_status("FloatExport").and_then(|s| s.error.as_ref()),
+            Some(NativeModuleError::UnsupportedAbi { .. })
+        ));
 
         unsafe {
             let add_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
@@ -1192,16 +1340,84 @@ exports = [
             let sum8_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
                 std::mem::transmute(sum8_ptr);
             assert_eq!(sum8_fn(10, 20, 30, 40, 50, 60, 70, 80), 2040);
+        }
 
-            // Missing symbol thunk fails honestly: returns 0 and sets ERROR_PROC_NOT_FOUND.
+        // 5. Re-registering the same guest DLL updates published thunk slots in place
+        // and revokes removed exports without recycling their thunk addresses.
+        let v2_src = r#"
+#include <stdint.h>
+int64_t fixture_add(int64_t a, int64_t b) { return a + b + 1000; }
+int64_t fixture_other(int64_t a, int64_t b) { return a * b; }
+"#;
+        let v2_c = tmp.0.join("fixture_v2.c");
+        let v2_dylib = tmp.0.join("libfixture_v2.dylib");
+        std::fs::write(&v2_c, v2_src).unwrap();
+        let st = Command::new("cc")
+            .args(["-dynamiclib", "-O2"])
+            .arg(&v2_c)
+            .arg("-o")
+            .arg(&v2_dylib)
+            .status()
+            .unwrap();
+        assert!(st.success(), "cc failed compiling v2 fixture");
+
+        let mut v2_exports = BTreeMap::new();
+        v2_exports.insert(
+            "FixtureAdd".to_string(),
+            port_manifest::NativeExportSpec::intptr8("fixture_add"),
+        );
+        // FixtureSum8 is intentionally removed in v2!
+        let b2 = register_native_module("test_fixture_mod.dll", v2_dylib.clone(), &v2_exports);
+        assert!(b2.loaded_module().is_some());
+
+        let add_ptr_v2 = crate::DllRegistry::lookup("test_fixture_mod.dll", "FixtureAdd")
+            .expect("FixtureAdd still registered after reload");
+        assert_eq!(
+            add_ptr_v2, add_ptr,
+            "re-registering must keep published thunk address stable in place"
+        );
+        assert!(
+            crate::DllRegistry::lookup("test_fixture_mod.dll", "FixtureSum8").is_none(),
+            "removed export must be cleared from DllRegistry"
+        );
+
+        // Registering a brand-new DLL must NEVER recycle FixtureSum8's revoked slot address.
+        let mut other_exports = BTreeMap::new();
+        other_exports.insert(
+            "OtherMul".to_string(),
+            port_manifest::NativeExportSpec::intptr8("fixture_other"),
+        );
+        let b_other = register_native_module("test_other_mod.dll", v2_dylib, &other_exports);
+        assert!(b_other.loaded_module().is_some());
+        let other_ptr = crate::DllRegistry::lookup("test_other_mod.dll", "OtherMul")
+            .expect("OtherMul registered");
+        assert_ne!(
+            other_ptr, sum8_ptr,
+            "published slot from removed export must never be recycled to another export"
+        );
+
+        unsafe {
+            // Existing IAT pointer `add_ptr` now dispatches to v2's implementation!
+            let add_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(add_ptr);
+            assert_eq!(add_fn(100, 23, 0, 0, 0, 0, 0, 0) as i64, 1123);
+
+            // Stale pointer to removed `sum8_ptr` fails with non-zero E_NOTIMPL (never 0 / S_OK).
             crate::teb::set_last_error(0);
-            let missing_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
-                std::mem::transmute(missing_ptr);
-            assert_eq!(missing_fn(1, 2, 3, 4, 5, 6, 7, 8), 0);
+            let stale_sum8: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(sum8_ptr);
+            let stale_ret = stale_sum8(1, 2, 3, 4, 5, 6, 7, 8);
+            assert_ne!(stale_ret, 0, "revoked slot must never return 0 / S_OK");
+            assert_eq!(stale_ret, crate::types::E_NOTIMPL as u32 as u64);
             assert_eq!(crate::teb::last_error(), err::ERROR_PROC_NOT_FOUND);
+
+            let mul_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(other_ptr);
+            assert_eq!(mul_fn(6, 7, 0, 0, 0, 0, 0, 0), 42);
         }
 
         unregister_for_test("test_fixture_mod.dll");
+        unregister_for_test("test_other_mod.dll");
     }
 
     #[test]
@@ -1218,6 +1434,22 @@ exports = [
         );
         assert_eq!(err_missing.win32_error(), err::ERROR_MOD_NOT_FOUND);
         assert_eq!(crate::teb::last_error(), err::ERROR_MOD_NOT_FOUND);
+
+        // Missing module registered via DllRegistry must NOT publish a fake builtin or callable export.
+        let mut missing_exps = BTreeMap::new();
+        missing_exps.insert(
+            "MissingModCall".to_string(),
+            port_manifest::NativeExportSpec::intptr8("fixture_add"),
+        );
+        let missing_binding =
+            register_native_module("test_missing_mod.dll", missing_path, &missing_exps);
+        assert!(matches!(
+            missing_binding.load_error(),
+            Some(NativeModuleError::MissingModule { .. })
+        ));
+        assert!(crate::DllRegistry::find_builtin("test_missing_mod.dll").is_none());
+        assert!(crate::DllRegistry::lookup("test_missing_mod.dll", "MissingModCall").is_none());
+        unregister_for_test("test_missing_mod.dll");
 
         // 2. Foreign-architecture Mach-O dylib -> WrongArchitecture + ERROR_BAD_EXE_FORMAT
         #[cfg(target_os = "macos")]
@@ -1237,23 +1469,20 @@ exports = [
             assert_eq!(err_arch.win32_error(), err::ERROR_BAD_EXE_FORMAT);
             assert_eq!(crate::teb::last_error(), err::ERROR_BAD_EXE_FORMAT);
 
-            // Wiring a foreign-arch module via manifest/DllRegistry keeps honest failure.
+            // Wiring a foreign-arch module via manifest/DllRegistry rejects it honestly:
+            // no builtin DLL and no callable exports are published.
             let mut exps = BTreeMap::new();
-            exps.insert("ForeignCall".to_string(), "fixture_add".to_string());
+            exps.insert(
+                "ForeignCall".to_string(),
+                port_manifest::NativeExportSpec::intptr8("fixture_add"),
+            );
             let binding = register_native_module("test_foreign_mod.dll", foreign_dylib, &exps);
             assert!(matches!(
                 binding.load_error(),
                 Some(NativeModuleError::WrongArchitecture { .. })
             ));
-            let ptr = crate::DllRegistry::lookup("test_foreign_mod.dll", "ForeignCall")
-                .expect("honest failing thunk must be registered");
-            unsafe {
-                crate::teb::set_last_error(0);
-                let f: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
-                    std::mem::transmute(ptr);
-                assert_eq!(f(1, 2, 0, 0, 0, 0, 0, 0), 0);
-                assert_eq!(crate::teb::last_error(), err::ERROR_BAD_EXE_FORMAT);
-            }
+            assert!(crate::DllRegistry::find_builtin("test_foreign_mod.dll").is_none());
+            assert!(crate::DllRegistry::lookup("test_foreign_mod.dll", "ForeignCall").is_none());
             unregister_for_test("test_foreign_mod.dll");
         }
 

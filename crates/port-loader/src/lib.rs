@@ -2475,6 +2475,9 @@ uint64_t pair_mix(const Pair *in_p, Pair *out_p) {
     out_p->b = in_p->b * 3;
     return (uint64_t)out_p->a + out_p->b;
 }
+double scale_f32(uint32_t id, float factor, double bias) {
+    return ((double)id) * ((double)factor) + bias;
+}
 "#;
         let src_path = dir.join("pair_mix.c");
         let dylib_path = dir.join("libpair_mix.dylib");
@@ -2547,6 +2550,48 @@ exports = ["PairMix -> pair_mix"]
             assert_eq!(ret, 312);
         }
 
+        // End-to-end mixed int+float Win64 <-> AAPCS64 call through win64_bridge! +
+        // x86_runtime::emu::call_host_with_xmm (real guest-to-host XMM register path).
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::sync::atomic::Ordering;
+            let sym_ptr = bindings[0]
+                .loaded_module()
+                .unwrap()
+                .symbol_raw("scale_f32")
+                .expect("resolve scale_f32");
+            NATIVE_MOD_SCALE_PTR.store(sym_ptr as usize, Ordering::Release);
+
+            let entry = win32_rt::bridge_entry!(native_mod_scale_wrapper) as usize;
+            let mut gpr = [0u64; 8];
+            gpr[0] = 10; // slot 1 (RCX): id = 10
+            let xmm_in: [u128; 4] = [
+                0,
+                (2.5f32.to_bits() as u64) as u128, // slot 2 (XMM1): factor = 2.5f32
+                1.25f64.to_bits() as u128,         // slot 3 (XMM2): bias = 1.25f64
+                0,
+            ];
+            let (_x0, d0) = unsafe {
+                x86_runtime::emu::call_host_with_xmm(entry, gpr, xmm_in, [0; 8])
+            };
+            let got = f64::from_bits(d0 as u64);
+            assert!((got - 26.25).abs() < 1e-9, "expected 26.25, got {got}");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(target_arch = "aarch64")]
+    static NATIVE_MOD_SCALE_PTR: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe extern "C" fn native_mod_scale_wrapper(id: u32, factor: f32, bias: f64) -> f64 {
+        let f: unsafe extern "C" fn(u32, f32, f64) -> f64 =
+            std::mem::transmute(NATIVE_MOD_SCALE_PTR.load(std::sync::atomic::Ordering::Acquire));
+        f(id, factor, bias)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    win32_rt::win64_bridge!(fn native_mod_scale_wrapper(u32, f32, f64) -> f64);
 }
