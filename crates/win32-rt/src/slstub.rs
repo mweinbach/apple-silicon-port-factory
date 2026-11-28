@@ -349,6 +349,7 @@ struct DlssOpts {
     output_width: u32,
     output_height: u32,
     pre_exposure: f32,
+    exposure_scale: f32,
     color_buffers_hdr: bool,
     use_auto_exposure: bool,
 }
@@ -360,6 +361,7 @@ impl Default for DlssOpts {
             output_width: 0,
             output_height: 0,
             pre_exposure: 1.0,
+            exposure_scale: 1.0,
             color_buffers_hdr: true,
             use_auto_exposure: false,
         }
@@ -526,6 +528,11 @@ unsafe fn read_dlss_options(ptr: *const c_void) -> DlssOpts {
         } else {
             1.0
         },
+        exposure_scale: if is_valid_sl_float(raw.exposure_scale) && raw.exposure_scale > 0.0 {
+            raw.exposure_scale
+        } else {
+            1.0
+        },
         color_buffers_hdr: raw.color_buffers_hdr != SL_BOOL_FALSE,
         use_auto_exposure,
     }
@@ -656,13 +663,14 @@ unsafe extern "win64" fn sl_dlss_set_options(
     vp.opts = opts;
     log::info!(
         target: "d3d",
-        "slDLSSSetOptions(vp={vp_id}): mode={} out={}x{} hdr={} auto_exp={} pre_exp={:.3}",
+        "slDLSSSetOptions(vp={vp_id}): mode={} out={}x{} hdr={} auto_exp={} pre_exp={:.3} exp_scale={:.3}",
         opts.mode,
         opts.output_width,
         opts.output_height,
         opts.color_buffers_hdr,
         opts.use_auto_exposure,
         opts.pre_exposure,
+        opts.exposure_scale,
     );
     OK
 }
@@ -1091,8 +1099,11 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             first_eval: true,
             ..Default::default()
         });
-        // Defense-in-depth expiration: discard any global tag tagged in a previous Present epoch.
-        entry.tags.retain(|_, b| b.present_epoch == cur_epoch);
+        // Defense-in-depth expiration: discard present-scoped global tags from an earlier Present
+        // epoch while preserving `eValidUntilEvaluate` tags until this viewport actually evaluates.
+        entry.tags.retain(|_, b| {
+            b.lifecycle == LIFECYCLE_VALID_UNTIL_EVALUATE || b.present_epoch == cur_epoch
+        });
         let opts = local_opts.unwrap_or(entry.opts);
         let consts = local_consts
             .or_else(|| entry.consts_by_frame.get(&frame_idx).copied())
@@ -1141,6 +1152,18 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         log::warn!(
             target: "d3d",
             "slEvaluateFeature(DLSS, vp={vp_id}): cameraMotionIncluded=eFalse (object-only motion vectors) is not supported -> eErrorFeatureNotSupported"
+        );
+        return ERROR_FEATURE_NOT_SUPPORTED;
+    }
+
+    // MetalFX applies `preExposure` directly, but does not expose a separate `exposureScale`
+    // multiplier for `exposureTexture`. Reject non-unit values honestly rather than silently
+    // running temporal accumulation with the wrong exposure normalization.
+    if use_temporal && (opts.exposure_scale - 1.0).abs() > 1e-4 {
+        log::warn!(
+            target: "d3d",
+            "slEvaluateFeature(DLSS, vp={vp_id}): non-unit DLSSOptions::exposureScale={:.4} is not supported -> eErrorFeatureNotSupported",
+            opts.exposure_scale,
         );
         return ERROR_FEATURE_NOT_SUPPORTED;
     }
@@ -1674,6 +1697,7 @@ mod tests {
             output_width: 1920,
             output_height: 1080,
             pre_exposure: 1.0,
+            exposure_scale: 1.0,
             color_buffers_hdr: true,
             use_auto_exposure: false,
         };
@@ -2205,6 +2229,121 @@ mod tests {
                 assert!(entry.tags.contains_key(&K_BUFFER_TYPE_SCALING_INPUT_COLOR));
                 assert!(entry.tags.contains_key(&K_BUFFER_TYPE_SCALING_OUTPUT_COLOR));
                 assert!(!entry.tags.contains_key(&K_BUFFER_TYPE_EXPOSURE));
+            }
+
+            // Viewport B tags resources with `eValidUntilEvaluate`; an unrelated swapchain Present
+            // must NOT expire viewport B's tags before viewport B calls `slEvaluateFeature`.
+            let vp_b = SlViewportHandle { base: mk_base(VIEWPORT_HANDLE_TYPE, 1), value: 12 };
+            let eval_tags = [
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_in,
+                    buf_type: K_BUFFER_TYPE_SCALING_INPUT_COLOR,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_EVALUATE,
+                    extent: SlExtent { top: 0, left: 0, width: 1280, height: 720 },
+                },
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_out,
+                    buf_type: K_BUFFER_TYPE_SCALING_OUTPUT_COLOR,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_EVALUATE,
+                    extent: SlExtent { top: 0, left: 0, width: 1920, height: 1080 },
+                },
+            ];
+            assert_eq!(
+                slSetTag(&vp_b as *const _ as *const u32, eval_tags.as_ptr() as *const c_void, eval_tags.len() as u32, std::ptr::null_mut()),
+                OK
+            );
+            crate::present::on_present(crate::present::PresentApi::D3d12, 0, 0);
+            {
+                let st = state().lock().unwrap();
+                let entry_b = st.viewports.get(&12).unwrap();
+                assert_eq!(
+                    entry_b.tags.len(),
+                    2,
+                    "eValidUntilEvaluate tags must survive unrelated swapchain Presents"
+                );
+            }
+            // Even when `slEvaluateFeature` runs in a later Present epoch, viewport B's
+            // `eValidUntilEvaluate` color/output tags must still be retained (reaching the
+            // exposureScale / cmd check rather than being evicted by the epoch filter).
+            let mut token_b: *const c_void = std::ptr::null();
+            assert_eq!(slGetNewFrameToken(&mut token_b, &5), OK);
+            let mut opts_off = SlDlssOptionsV1 {
+                base: mk_base(DLSS_OPTIONS_TYPE, 1),
+                mode: 3,
+                output_width: 1920,
+                output_height: 1080,
+                sharpness: 0.0,
+                pre_exposure: 1.0,
+                exposure_scale: 1.0,
+                color_buffers_hdr: SL_BOOL_TRUE,
+                indicator_invert_axis_x: SL_BOOL_FALSE,
+                indicator_invert_axis_y: SL_BOOL_FALSE,
+                _pad0: 0,
+                dlaa_preset: 0,
+                quality_preset: 0,
+                balanced_preset: 0,
+                performance_preset: 0,
+                ultra_performance_preset: 0,
+                ultra_quality_preset: 0,
+            };
+            // Passing null cmd after Present: if tags were preserved, we fail on null cmd
+            // while tags still exist in `entry_b` (not prematurely wiped before evaluation).
+            let vp_b_ptr: *const SlBaseStructure = &vp_b as *const _ as *const SlBaseStructure;
+            assert_eq!(
+                sl_dlss_set_options(&vp_b as *const _ as *const c_void, &opts_off as *const _ as *const c_void),
+                OK
+            );
+            assert_eq!(
+                slEvaluateFeature(K_FEATURE_DLSS, token_b, &vp_b_ptr as *const _ as *const c_void, 1, std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            {
+                let st = state().lock().unwrap();
+                let entry_b = st.viewports.get(&12).unwrap();
+                assert_eq!(
+                    entry_b.tags.len(),
+                    2,
+                    "epoch filter in slEvaluateFeature must not strip eValidUntilEvaluate tags"
+                );
+            }
+            // Non-unit DLSSOptions::exposureScale must be preserved and honestly rejected
+            // during temporal evaluation instead of silently ignored.
+            let r_depth = mk_res(0x3000);
+            let r_mv = mk_res(0x4000);
+            let temporal_tags = [
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_depth,
+                    buf_type: K_BUFFER_TYPE_DEPTH,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_EVALUATE,
+                    extent: SlExtent { top: 0, left: 0, width: 1280, height: 720 },
+                },
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_mv,
+                    buf_type: K_BUFFER_TYPE_MOTION_VECTORS,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_EVALUATE,
+                    extent: SlExtent { top: 0, left: 0, width: 1280, height: 720 },
+                },
+            ];
+            assert_eq!(
+                slSetTag(&vp_b as *const _ as *const u32, temporal_tags.as_ptr() as *const c_void, temporal_tags.len() as u32, std::ptr::null_mut()),
+                OK
+            );
+            opts_off.exposure_scale = 2.5;
+            assert!((read_dlss_options(&opts_off as *const _ as *const c_void).exposure_scale - 2.5).abs() < 1e-6);
+            assert_eq!(
+                sl_dlss_set_options(&vp_b as *const _ as *const c_void, &opts_off as *const _ as *const c_void),
+                OK
+            );
+            let rc_exp = slEvaluateFeature(K_FEATURE_DLSS, token_b, &vp_b_ptr as *const _ as *const c_void, 1, std::ptr::null_mut());
+            if crate::d3d12::cmdlist::temporal_upscale_enabled() {
+                assert_eq!(
+                    rc_exp, ERROR_FEATURE_NOT_SUPPORTED,
+                    "non-unit DLSSOptions::exposureScale must be rejected honestly rather than ignored"
+                );
             }
             assert_eq!(slShutdown(), OK);
         }

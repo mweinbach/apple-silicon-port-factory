@@ -2225,6 +2225,7 @@ unsafe fn verify_tsa_timestamp_chain(
     outer_all_certs_der: &[Vec<u8>],
     chain_flags: u32,
     generic_chain: Option<GenericChainPolicy>,
+    p_crypto_policy: *const c_void,
 ) -> bool {
     let has_ts_eku = super::crypt32::cert_eku_oids(&ts.tsa_cert_der)
         .is_some_and(|oids| oids.iter().any(|o| o.as_slice() == OID_TIME_STAMPING));
@@ -2272,6 +2273,7 @@ unsafe fn verify_tsa_timestamp_chain(
         std::ptr::null(),
         chain_flags,
         tsa_generic,
+        p_crypto_policy,
     );
     if !tsa_store.is_null() {
         super::crypt32::CertCloseStore(tsa_store, 0);
@@ -2280,6 +2282,7 @@ unsafe fn verify_tsa_timestamp_chain(
     rc == ERROR_SUCCESS
 }
 
+#[cfg(test)]
 unsafe fn verify_pkcs7_signer_chain(
     verified: &VerifiedAuthenticode,
     all_certs_der: &[Vec<u8>],
@@ -2289,6 +2292,40 @@ unsafe fn verify_pkcs7_signer_chain(
     dw_prov_flags: u32,
     generic_chain: Option<GenericChainPolicy>,
 ) -> i32 {
+    verify_pkcs7_signer_chain_with_crypto_policy(
+        verified,
+        all_certs_der,
+        policy_oid,
+        policy_extra,
+        chain_flags,
+        dw_prov_flags,
+        generic_chain,
+        std::ptr::null(),
+    )
+}
+
+unsafe fn verify_pkcs7_signer_chain_with_crypto_policy(
+    verified: &VerifiedAuthenticode,
+    all_certs_der: &[Vec<u8>],
+    policy_oid: usize,
+    policy_extra: *const c_void,
+    chain_flags: u32,
+    dw_prov_flags: u32,
+    generic_chain: Option<GenericChainPolicy>,
+    p_crypto_policy: *const c_void,
+) -> i32 {
+    if !p_crypto_policy.is_null()
+        && !matches!(
+            verified.signer.hash_alg_oid_str.as_str(),
+            "2.16.840.1.101.3.4.2.1" | "2.16.840.1.101.3.4.2.2" | "2.16.840.1.101.3.4.2.3"
+        )
+    {
+        log::warn!(
+            "WinVerifyTrust: rejected weak PKCS#7 SignerInfo digest {} under strong-sign pCryptoPolicy",
+            verified.signer.hash_alg_oid_str
+        );
+        return TRUST_E_BAD_DIGEST;
+    }
     let Some(leaf) = verified.certs.first() else {
         return TRUST_E_NOSIGNATURE;
     };
@@ -2322,7 +2359,7 @@ unsafe fn verify_pkcs7_signer_chain(
             .is_some_and(|oids| oids.iter().any(|o| o.as_slice() == OID_KP_LIFETIME_SIGNING));
     let verified_ts_ft: Option<u64> = if !lifetime_signing {
         verified.timestamp.as_ref().and_then(|ts| {
-            verify_tsa_timestamp_chain(ts, all_certs_der, chain_flags, generic_chain)
+            verify_tsa_timestamp_chain(ts, all_certs_der, chain_flags, generic_chain, p_crypto_policy)
                 .then_some(ts.signing_filetime)
         })
     } else {
@@ -2341,6 +2378,7 @@ unsafe fn verify_pkcs7_signer_chain(
         policy_extra,
         chain_flags,
         generic_chain,
+        p_crypto_policy,
     );
     if !extra_store.is_null() {
         super::crypt32::CertCloseStore(extra_store, 0);
@@ -2596,6 +2634,7 @@ unsafe fn verify_cert_via_chain_policy(
     policy_extra: *const c_void,
     chain_flags: u32,
     generic_chain: Option<GenericChainPolicy>,
+    p_crypto_policy: *const c_void,
 ) -> i32 {
     if cert_ctx.is_null() {
         return TRUST_E_NOSIGNATURE;
@@ -2616,8 +2655,105 @@ unsafe fn verify_cert_via_chain_policy(
     };
 
     let h_chain_engine = generic_chain.map_or(std::ptr::null_mut(), |g| g.h_chain_engine);
-    let p_chain_para = generic_chain.map_or(std::ptr::null(), |g| g.p_chain_para);
+    let base_chain_para = generic_chain.map_or(std::ptr::null(), |g| g.p_chain_para);
     let effective_chain_flags = chain_flags | generic_chain.map_or(0, |g| g.dw_flags);
+
+    // Propagate `WINTRUST_SIGNATURE_SETTINGS.pCryptoPolicy` (`CERT_STRONG_SIGN_PARA`)
+    // into `CERT_CHAIN_PARA.pStrongSignPara` (+0x50) so `CertGetCertificateChain` enforces
+    // strong public-key sizes and signature algorithms across the full signer chain.
+    let mut merged_chain_para = [0u8; 0x60];
+    let mut extra_strong_check_needed = false;
+    let p_chain_para = if !p_crypto_policy.is_null() {
+        if !base_chain_para.is_null() {
+            let orig_cb = std::ptr::read_unaligned(base_chain_para as *const u32) as usize;
+            if orig_cb < 0x20 {
+                if !extra_store.is_null() {
+                    super::crypt32::CertCloseStore(extra_store, 0);
+                }
+                return CERT_E_CHAINING;
+            }
+            let copy_len = orig_cb.min(merged_chain_para.len());
+            std::ptr::copy_nonoverlapping(
+                base_chain_para as *const u8,
+                merged_chain_para.as_mut_ptr(),
+                copy_len,
+            );
+            let existing_strong = if orig_cb >= 0x58 {
+                std::ptr::read_unaligned((base_chain_para as *const u8).add(0x50) as *const *const c_void)
+            } else {
+                std::ptr::null()
+            };
+            if !existing_strong.is_null() && existing_strong != p_crypto_policy {
+                // Caller supplied both `CERT_CHAIN_PARA.pStrongSignPara` and a distinct
+                // `WINTRUST_SIGNATURE_SETTINGS.pCryptoPolicy`: enforce both strictly.
+                extra_strong_check_needed = true;
+                base_chain_para
+            } else {
+                std::ptr::write_unaligned(merged_chain_para.as_mut_ptr() as *mut u32, 0x60u32);
+                std::ptr::write_unaligned(
+                    merged_chain_para.as_mut_ptr().add(0x50) as *mut *const c_void,
+                    p_crypto_policy,
+                );
+                std::ptr::write_unaligned(merged_chain_para.as_mut_ptr().add(0x58) as *mut u32, 0u32);
+                merged_chain_para.as_ptr() as *const c_void
+            }
+        } else {
+            std::ptr::write_unaligned(merged_chain_para.as_mut_ptr() as *mut u32, 0x60u32);
+            std::ptr::write_unaligned(
+                merged_chain_para.as_mut_ptr().add(0x50) as *mut *const c_void,
+                p_crypto_policy,
+            );
+            std::ptr::write_unaligned(merged_chain_para.as_mut_ptr().add(0x58) as *mut u32, 0u32);
+            merged_chain_para.as_ptr() as *const c_void
+        }
+    } else {
+        base_chain_para
+    };
+
+    if extra_strong_check_needed {
+        let mut strong_only_para = [0u8; 0x60];
+        std::ptr::write_unaligned(strong_only_para.as_mut_ptr() as *mut u32, 0x60u32);
+        std::ptr::write_unaligned(
+            strong_only_para.as_mut_ptr().add(0x50) as *mut *const c_void,
+            p_crypto_policy,
+        );
+        let mut strong_chain: *mut c_void = std::ptr::null_mut();
+        let strong_ok = super::crypt32::CertGetCertificateChain(
+            h_chain_engine,
+            cert_ctx,
+            p_time,
+            extra_store,
+            strong_only_para.as_ptr() as *const c_void,
+            effective_chain_flags,
+            std::ptr::null_mut(),
+            &mut strong_chain,
+        );
+        if strong_ok == 0 || strong_chain.is_null() {
+            if !extra_store.is_null() {
+                super::crypt32::CertCloseStore(extra_store, 0);
+            }
+            return CERT_E_CHAINING;
+        }
+        let mut strong_pol_para = [0u8; 0x18];
+        std::ptr::write_unaligned(strong_pol_para.as_mut_ptr() as *mut u32, 0x18u32);
+        let mut strong_pol_status = [0u8; 0x18];
+        std::ptr::write_unaligned(strong_pol_status.as_mut_ptr() as *mut u32, 0x18u32);
+        let strong_pol_ok = super::crypt32::CertVerifyCertificateChainPolicy(
+            policy_oid as *const u8,
+            strong_chain,
+            strong_pol_para.as_ptr() as *const c_void,
+            strong_pol_status.as_mut_ptr() as *mut c_void,
+        );
+        let strong_err = std::ptr::read_unaligned(strong_pol_status.as_ptr().add(4) as *const u32);
+        super::crypt32::CertFreeCertificateChain(strong_chain);
+        if strong_pol_ok == 0 || strong_err != 0 {
+            if !extra_store.is_null() {
+                super::crypt32::CertCloseStore(extra_store, 0);
+            }
+            return if strong_err != 0 { strong_err as i32 } else { CERT_E_CHAINING };
+        }
+    }
+
     let mut chain_ctx: *mut c_void = std::ptr::null_mut();
     let ok = super::crypt32::CertGetCertificateChain(
         h_chain_engine,
@@ -2924,6 +3060,61 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
         std::ptr::null()
     };
 
+    // Parse `WINTRUST_DATA.pSignatureSettings` (@ +0x50 when cbStruct >= 0x58) up front so
+    // `pCryptoPolicy` (`CERT_STRONG_SIGN_PARA`) is validated fail-closed and propagated into
+    // `CERT_CHAIN_PARA` across every verification path (primary/nested PE, catalog, blob, cert).
+    let p_sig_settings = if cb_struct >= 0x58 {
+        std::ptr::read_unaligned(base.add(0x50) as *const *mut u8)
+    } else {
+        std::ptr::null_mut()
+    };
+    let (sig_index, sig_flags, p_crypto_policy) = if !p_sig_settings.is_null() {
+        let cb_sig = std::ptr::read_unaligned(p_sig_settings as *const u32);
+        if cb_sig < 0x18 {
+            return 0x8007_0057u32 as i32; // E_INVALIDARG
+        }
+        let idx = std::ptr::read_unaligned(p_sig_settings.add(0x04) as *const u32);
+        let flags = std::ptr::read_unaligned(p_sig_settings.add(0x08) as *const u32);
+        let p_cp = if cb_sig >= 0x20 {
+            std::ptr::read_unaligned(p_sig_settings.add(0x18) as *const *const c_void)
+        } else {
+            std::ptr::null()
+        };
+        if !p_cp.is_null() {
+            let p_cp_bytes = p_cp as *const u8;
+            let cb_cp = std::ptr::read_unaligned(p_cp_bytes as *const u32);
+            if cb_cp < 0x10 {
+                return 0x8007_0057u32 as i32; // E_INVALIDARG
+            }
+            let choice = std::ptr::read_unaligned(p_cp_bytes.add(0x04) as *const u32);
+            if choice != CERT_STRONG_SIGN_OID_INFO_CHOICE {
+                log::warn!(
+                    "WinVerifyTrust: unsupported pCryptoPolicy dwInfoChoice={choice} -> failing closed"
+                );
+                return 0x8000_4001u32 as i32; // E_NOTIMPL
+            }
+            let psz = std::ptr::read_unaligned(p_cp_bytes.add(0x08) as *const *const u8);
+            if psz.is_null() {
+                return 0x8007_0057u32 as i32; // E_INVALIDARG
+            }
+            let oid = crate::strings::from_ansi(psz);
+            if !matches!(
+                oid.as_str(),
+                "1.3.6.1.4.1.311.72.1.1"
+                    | "1.3.6.1.4.1.311.72.1.2"
+                    | "1.3.6.1.4.1.311.72.1.3"
+            ) {
+                log::warn!(
+                    "WinVerifyTrust: unrecognized pCryptoPolicy OID {oid:?} -> failing closed"
+                );
+                return 0x8000_4001u32 as i32; // E_NOTIMPL
+            }
+        }
+        (idx, flags, p_cp)
+    } else {
+        (0, 0, std::ptr::null())
+    };
+
     match union_choice {
         WTD_CHOICE_FILE => {
             let pcwsz_path = std::ptr::read_unaligned(p_union.add(0x08) as *const *const u16);
@@ -2959,49 +3150,6 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 }
             };
 
-            let p_sig_settings = if cb_struct >= 0x58 {
-                std::ptr::read_unaligned(base.add(0x50) as *const *mut u8)
-            } else {
-                std::ptr::null_mut()
-            };
-            let (sig_index, sig_flags, require_strong_hash) = if !p_sig_settings.is_null() {
-                let cb_sig = std::ptr::read_unaligned(p_sig_settings as *const u32);
-                if cb_sig < 0x18 {
-                    return 0x8007_0057u32 as i32; // E_INVALIDARG
-                }
-                let idx = std::ptr::read_unaligned(p_sig_settings.add(0x04) as *const u32);
-                let flags = std::ptr::read_unaligned(p_sig_settings.add(0x08) as *const u32);
-                let strong = if cb_sig >= 0x20 {
-                    let p_crypto = std::ptr::read_unaligned(p_sig_settings.add(0x18) as *const *const u8);
-                    if !p_crypto.is_null() {
-                        let cb_cp = std::ptr::read_unaligned(p_crypto as *const u32);
-                        let choice = if cb_cp >= 0x10 {
-                            std::ptr::read_unaligned(p_crypto.add(0x04) as *const u32)
-                        } else {
-                            0
-                        };
-                        if choice == CERT_STRONG_SIGN_OID_INFO_CHOICE {
-                            let psz = std::ptr::read_unaligned(p_crypto.add(0x08) as *const *const u8);
-                            if !psz.is_null() {
-                                let oid = crate::strings::from_ansi(psz);
-                                oid == "1.3.6.1.4.1.311.72.1.1" || oid == "1.3.6.1.4.1.311.72.1.2"
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                (idx, flags, strong)
-            } else {
-                (0, 0, false)
-            };
-
             let layout = match extract_pe_authenticode_layout(&bytes) {
                 Ok(l) => l,
                 Err(code) => {
@@ -3017,22 +3165,10 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 );
             }
 
-            let verify_one = |idx: u32, blob: &[u8]| -> (Option<VerifiedAuthenticode>, i32) {
+            let verify_one = |_idx: u32, blob: &[u8]| -> (Option<VerifiedAuthenticode>, i32) {
                 match verify_pe_pkcs7(&bytes, &layout, blob) {
                     Ok(verified) => {
-                        if require_strong_hash
-                            && matches!(
-                                verified.signer.hash_alg_oid_str.as_str(),
-                                "1.2.840.113549.2.5" | "1.3.14.3.2.26"
-                            )
-                        {
-                            log::warn!(
-                                "WinVerifyTrust({label:?}): sig[{idx}] rejected weak digest {} under strong-sign policy",
-                                verified.signer.hash_alg_oid_str
-                            );
-                            return (Some(verified), TRUST_E_BAD_DIGEST);
-                        }
-                        let chain_rc = verify_pkcs7_signer_chain(
+                        let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                             &verified,
                             &verified.all_certs_der,
                             chain_policy_oid,
@@ -3040,6 +3176,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                             chain_flags,
                             dw_prov_flags,
                             generic_chain.clone(),
+                            p_crypto_policy,
                         );
                         (Some(verified), chain_rc)
                     }
@@ -3198,7 +3335,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
             }
 
             // Step 3: Validate the catalog signer's certificate chain & action policy.
-            let chain_rc = verify_pkcs7_signer_chain(
+            let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                 &p7.verified,
                 &p7.all_certs_der,
                 chain_policy_oid,
@@ -3206,6 +3343,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 chain_flags,
                 dw_prov_flags,
                 generic_chain,
+                p_crypto_policy,
             );
             if state_action == WTD_STATEACTION_VERIFY {
                 let h = alloc_provider_state(p7.verified, data);
@@ -3236,7 +3374,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                     .then(|| std::slice::from_raw_parts(pb_obj, cb_obj));
                 match verify_standalone_pkcs7(sig_slice, obj_opt) {
                     Ok(p7) => {
-                        let chain_rc = verify_pkcs7_signer_chain(
+                        let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                             &p7.verified,
                             &p7.all_certs_der,
                             chain_policy_oid,
@@ -3244,6 +3382,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                             chain_flags,
                             dw_prov_flags,
                             generic_chain,
+                            p_crypto_policy,
                         );
                         if state_action == WTD_STATEACTION_VERIFY {
                             let h = alloc_provider_state(p7.verified, data);
@@ -3258,7 +3397,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 if obj_slice.len() >= 2 && &obj_slice[..2] == b"MZ" {
                     match verify_pe_authenticode(obj_slice) {
                         Ok(verified) => {
-                            let chain_rc = verify_pkcs7_signer_chain(
+                            let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                                 &verified,
                                 &verified.all_certs_der,
                                 chain_policy_oid,
@@ -3266,6 +3405,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                                 chain_flags,
                                 dw_prov_flags,
                                 generic_chain,
+                                p_crypto_policy,
                             );
                             if state_action == WTD_STATEACTION_VERIFY {
                                 let h = alloc_provider_state(verified, data);
@@ -3278,7 +3418,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 } else {
                     match verify_standalone_pkcs7(obj_slice, None) {
                         Ok(p7) => {
-                            let chain_rc = verify_pkcs7_signer_chain(
+                            let chain_rc = verify_pkcs7_signer_chain_with_crypto_policy(
                                 &p7.verified,
                                 &p7.all_certs_der,
                                 chain_policy_oid,
@@ -3286,6 +3426,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                                 chain_flags,
                                 dw_prov_flags,
                                 generic_chain,
+                                p_crypto_policy,
                             );
                             if state_action == WTD_STATEACTION_VERIFY {
                                 let h = alloc_provider_state(p7.verified, data);
@@ -3357,6 +3498,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 policy_extra,
                 chain_flags,
                 generic_chain,
+                p_crypto_policy,
             );
             super::crypt32::CertFreeCertificateContext(found_cert);
             rc
@@ -3393,6 +3535,7 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 policy_extra,
                 chain_flags,
                 generic_chain,
+                p_crypto_policy,
             )
         }
         other => {
@@ -6391,6 +6534,90 @@ mod tests {
                 TRUST_E_BAD_DIGEST
             );
             std::ptr::write_unaligned(file_info.as_mut_ptr().add(0x08) as *mut *const u16, win_path_w.as_ptr());
+
+            // 3c. Full pCryptoPolicy enforcement on primary & nested chains: a SHA-256 signature
+            //     made with a weak 1024-bit RSA key must PASS without pCryptoPolicy and FAIL with
+            //     TRUST_E_CERT_SIGNATURE when pCryptoPolicy specifies szOID_CERT_STRONG_SIGN_OS_*.
+            const TRUST_E_CERT_SIGNATURE: i32 = 0x8009_6004u32 as i32;
+            let weak_1024_key = RsaKey::generate(1024).expect("generate 1024-bit RSA key");
+            let weak_1024_cert = mk_cert(4, "NestedRootCA", "Weak1024Signer", &weak_1024_key, &root_key, false);
+            let weak_nested_p7 = build_p7(4, &weak_1024_cert, &weak_1024_key, None);
+            let weak_nested_unauth = der_tlv(
+                0xA1,
+                &der_tlv(
+                    0x30,
+                    &[der_tlv(0x06, OID_NESTED_SIGNATURE), der_tlv(0x31, &weak_nested_p7)].concat(),
+                ),
+            );
+            let weak_sec_pe = embed_p7(&build_p7(2, &primary_cert, &primary_key, Some(&weak_nested_unauth)));
+            let weak_sec_host = temp_dir.join("weak_nested_1024.dll");
+            std::fs::write(&weak_sec_host, &weak_sec_pe).expect("write weak nested PE");
+            let weak_sec_w = crate::strings::to_wide_z(r"W:\weak_nested_1024.dll");
+            std::ptr::write_unaligned(file_info.as_mut_ptr().add(0x08) as *mut *const u16, weak_sec_w.as_ptr());
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x04) as *mut u32, 1u32);
+            // With pCryptoPolicy = NULL, 1024-bit RSA + SHA-256 verifies cleanly.
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x18) as *mut *const u8, std::ptr::null());
+            assert_eq!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                ERROR_SUCCESS
+            );
+            // With pCryptoPolicy = strong-sign OID, 1024-bit RSA secondary signature MUST be rejected.
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x18) as *mut *const u8, strong_para.as_ptr());
+            assert_eq!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                TRUST_E_CERT_SIGNATURE
+            );
+
+            // 3d. Primary 1024-bit RSA + SHA-256 signature is also rejected under pCryptoPolicy.
+            let weak_pri_pe = embed_p7(&weak_nested_p7);
+            let weak_pri_host = temp_dir.join("weak_primary_1024.dll");
+            std::fs::write(&weak_pri_host, &weak_pri_pe).expect("write weak primary PE");
+            let weak_pri_w = crate::strings::to_wide_z(r"W:\weak_primary_1024.dll");
+            std::ptr::write_unaligned(file_info.as_mut_ptr().add(0x08) as *mut *const u16, weak_pri_w.as_ptr());
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x04) as *mut u32, 0u32);
+            assert_eq!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                TRUST_E_CERT_SIGNATURE
+            );
+
+            // 3e. Unsupported pCryptoPolicy (serialized info or unknown OID) fails closed even on a valid 2048-bit PE.
+            std::ptr::write_unaligned(file_info.as_mut_ptr().add(0x08) as *mut *const u16, win_path_w.as_ptr());
+            let unknown_oid = b"1.2.3.4.5\0";
+            let mut bad_cp = [0u8; 0x10];
+            std::ptr::write_unaligned(bad_cp.as_mut_ptr() as *mut u32, 0x10u32);
+            std::ptr::write_unaligned(bad_cp.as_mut_ptr().add(0x04) as *mut u32, CERT_STRONG_SIGN_OID_INFO_CHOICE);
+            std::ptr::write_unaligned(bad_cp.as_mut_ptr().add(0x08) as *mut *const u8, unknown_oid.as_ptr());
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x18) as *mut *const u8, bad_cp.as_ptr());
+            assert_ne!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                ERROR_SUCCESS
+            );
+            std::ptr::write_unaligned(bad_cp.as_mut_ptr().add(0x04) as *mut u32, 1u32); // CERT_STRONG_SIGN_SERIALIZED_INFO_CHOICE
+            assert_ne!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                ERROR_SUCCESS
+            );
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x18) as *mut *const u8, strong_para.as_ptr());
 
             // 4. Streamline `isSignedByNVIDIA` CryptoAPI pipeline:
             //    CryptQueryObject -> CryptMsgGetParam(CMSG_SIGNER_INFO_PARAM) -> UnauthAttrs 1.3.6.1.4.1.311.2.4.1
