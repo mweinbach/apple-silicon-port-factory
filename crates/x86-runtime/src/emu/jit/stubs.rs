@@ -595,7 +595,8 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     let plain_xmm_jmp = a.tbnz(1, 1);
 
     // Streamlined pure-integer `DF_PLAIN` body (`needs_xmm == 0`): no `[sp, #88]` spill/reload,
-    // no `needs_xmm` branches, inline `v16..v31` spill/reload with straight-line `ymm_dirty == 0`.
+    // no `needs_xmm` branches, inline `v16..v31` spill/reload with straight-line `ymm_dirty == 0`,
+    // and scalar stack/XCPU loads scheduled ahead of vector spill/reload bursts to hide L1 latency.
     let plain_int_shared = a.pos;
     a.addsub_ri(true, true, false, 31, 31, 80, false); // sub sp, sp, #80
     a.stp_x(8, 9, 31, 0);
@@ -603,58 +604,80 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     a.stp_x(12, 13, 31, 32);
     a.stp_x(14, 15, 31, 48);
     a.stp_x(30, T3, 31, 64);
+    if ras {
+        a.str(64, XRAS, XCPU, OFF_RAS);
+    }
     let (plain_spill_ymm, plain_spill_resume) = if xpin {
         let f = a.tbnz(XBUD, 0);
         let res = a.pos;
+        // Issue guest stack arg loads before the 8× `stp q` burst fills the store queue;
+        // `XRAS` (`x7`) is already saved and `stp q` does not touch `x4..x7`.
+        a.ldp_x(4, 5, g(4), 0x20);
+        a.ldp_x(6, 7, g(4), 0x30);
         for i in 0..8u32 {
             a.stp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
         }
         (Some(f), res)
     } else {
+        a.ldp_x(4, 5, g(4), 0x20);
+        a.ldp_x(6, 7, g(4), 0x30);
         (None, 0)
     };
-    if ras {
-        a.str(64, XRAS, XCPU, OFF_RAS);
-    }
     for (j, gi) in [1u8, 2, 8, 9].into_iter().enumerate() {
         a.mov_rr(true, j as u32, g(gi));
     }
-    a.ldp_x(4, 5, g(4), 0x20);
-    a.ldp_x(6, 7, g(4), 0x30);
     a.blr(XA);
+    // Capture `x0` into callee-saved `g(0)` immediately so `x0` is free during restores.
+    a.mov_rr(true, g(0), 0);
     a.ldp_x(8, 9, 31, 0);
     a.ldp_x(10, 11, 31, 16);
     a.ldp_x(12, 13, 31, 32);
     a.ldp_x(14, 15, 31, 48);
-    let (plain_reload_ymm, plain_reload_resume) = if xpin {
-        for i in 0..8u32 {
-            a.ldp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
-        }
-        let f = a.tbnz(XBUD, 0);
-        for r in 0..8u32 {
-            a.v_zero(8 + r);
-        }
-        (Some(f), a.pos)
-    } else {
-        (None, 0)
-    };
+    // Issue `XRAS` and `OFF_PLAINHITS` loads early so their L1 latency overlaps `ldp q` / `movi`.
     if ras {
         a.ldr(64, XRAS, XCPU, OFF_RAS);
     }
-    a.ldp_x(30, T3, 31, 64);
-    a.addsub_ri(true, false, false, 31, 31, 80, false); // add sp, sp, #80
-
-    // Shared return epilogue for both `plain_int_shared` and `plain_xmm_shared`.
-    let plain_epilogue = a.pos;
-    a.mov_rr(true, g(0), 0);
-    if lb_on {
-        a.str(8, ZR, XCPU, OFF_LB);
-    }
     if cfg.count_plain_hits {
         a.ldr(64, 2, XCPU, OFF_PLAINHITS);
-        a.addsub_ri(true, false, false, 2, 2, 1, false);
-        a.str(64, 2, XCPU, OFF_PLAINHITS);
     }
+    let plain_reload_ymm = if xpin {
+        for i in 0..4u32 {
+            a.ldp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
+        }
+        if cfg.count_plain_hits {
+            a.addsub_ri(true, false, false, 2, 2, 1, false);
+            a.str(64, 2, XCPU, OFF_PLAINHITS);
+        }
+        if lb_on {
+            a.str(8, ZR, XCPU, OFF_LB);
+        }
+        for i in 4..8u32 {
+            a.ldp_q(16 + 2 * i, 17 + 2 * i, XCPU, (OFF_XMM + 32 * i) as i32);
+        }
+        let f = a.tbnz(XBUD, 0);
+        // Hot fallthrough (`ymm_dirty == 0`): `x30` will not be clobbered, so pop `[sp, #64]`
+        // before the 8× SIMD `movi` sequence to hide its load latency before `cbnz x30` / RAS pop.
+        a.ldp_x(30, T3, 31, 64);
+        a.addsub_ri(true, false, false, 31, 31, 80, false); // add sp, sp, #80
+        for r in 0..8u32 {
+            a.v_zero(8 + r);
+        }
+        Some(f)
+    } else {
+        if lb_on {
+            a.str(8, ZR, XCPU, OFF_LB);
+        }
+        if cfg.count_plain_hits {
+            a.addsub_ri(true, false, false, 2, 2, 1, false);
+            a.str(64, 2, XCPU, OFF_PLAINHITS);
+        }
+        a.ldp_x(30, T3, 31, 64);
+        a.addsub_ri(true, false, false, 31, 31, 80, false); // add sp, sp, #80
+        None
+    };
+
+    // Shared return dispatch for `plain_int_shared` (falls straight through) and `plain_xmm_shared`.
+    let plain_dispatch_ret = a.pos;
     let plain_ret_call = a.cbnz(true, 30);
     // Tail-jump epilogue (straight-line fallthrough when x30 == 0).
     a.mov_rr(true, 0, T3);
@@ -697,7 +720,7 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     };
 
     // Cold dirty-YMM helpers for `plain_int_shared` (only taken when `XBUD` bit 0 == 1;
-    // `x30` is already saved at `[sp, #64]` so sharing `spill_ymm_only` / `reload_ymm_only` is exact).
+    // `x30` is still saved at `[sp, #64]` so sharing `spill_ymm_only` / `reload_ymm_only` is exact).
     if let (Some(f), Some(sp_ymm)) = (plain_spill_ymm, spill_ymm_only) {
         a.bind(f);
         let addr = a.addr_of(sp_ymm);
@@ -709,8 +732,10 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
         a.bind(f);
         let addr = a.addr_of(rl_ymm);
         a.bl_to(addr);
+        a.ldp_x(30, T3, 31, 64);
+        a.addsub_ri(true, false, false, 31, 31, 80, false); // add sp, sp, #80
         let b_res = a.b();
-        a.patch(b_res, plain_reload_resume);
+        a.patch(b_res, plain_dispatch_ret);
     }
 
     // `lookup_call[_ic]` hit a tagged entry (`x1` bit 0 == 1, `gen == 0`): populate `[T4]` and
@@ -783,8 +808,17 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     }
     a.ldp_x(30, T3, 31, 64);
     a.addsub_ri(true, false, false, 31, 31, 96, false); // add sp, sp, #96
+    a.mov_rr(true, g(0), 0);
+    if lb_on {
+        a.str(8, ZR, XCPU, OFF_LB);
+    }
+    if cfg.count_plain_hits {
+        a.ldr(64, 2, XCPU, OFF_PLAINHITS);
+        a.addsub_ri(true, false, false, 2, 2, 1, false);
+        a.str(64, 2, XCPU, OFF_PLAINHITS);
+    }
     let to_epi = a.b();
-    a.patch(to_epi, plain_epilogue);
+    a.patch(to_epi, plain_dispatch_ret);
 
     // Shared zero-spill inline fast-thunk dispatcher for both `lookup_call`/`plain_call_ic`
     // (bit 58 == 0) and `lookup_jmp`/`plain_jmp_ic` (bit 58 == 1). Preserves `x0` (target VA),

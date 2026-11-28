@@ -407,8 +407,9 @@ pub(super) const JSET_BITS: u32 = JBITS - 1;
 const JLEN: usize = 1 << JBITS;
 pub(in crate::emu) const JMUL: u64 = 0x9E37_79B9_7F4A_7C15;
 
-/// Per-thread 2-way polymorphic indirect-branch inline cache dimensions (4096 sets × 32B = 128 KiB).
-pub(super) const IC_BITS: u32 = 12;
+/// Per-thread 2-way polymorphic indirect-branch inline cache dimensions (2048 sets × 32B = 64 KiB,
+/// fitting cleanly inside half of Apple Silicon's 128 KiB L1D cache).
+pub(super) const IC_BITS: u32 = 11;
 pub(super) const IC_SETS: usize = 1 << IC_BITS;
 
 /// One 2-way inline-cache set (32 bytes, layout read directly by translated ARM64 code).
@@ -589,7 +590,7 @@ pub(in crate::emu) struct JitCache {
     rdtscp_slow: usize,
     pub(super) index: Box<[JEnt]>,
     pub(super) meta: Box<[JMeta]>,
-    /// Per-thread 2-way polymorphic indirect-branch inline cache (32 KiB, W^X clean).
+    /// Per-thread 2-way polymorphic indirect-branch inline cache (64 KiB, W^X clean).
     ic_table: Box<[IcSet]>,
     /// Lazy tier-isolated lookup tables used only when `translated_accounting_enabled()` is true:
     /// `aot_table` holds only AOT + `DF_PLAIN` host entries and `jit_table` holds only runtime-JIT
