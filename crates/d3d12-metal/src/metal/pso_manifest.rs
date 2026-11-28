@@ -563,6 +563,9 @@ impl PsoManifestWriter {
 /// Scopes default writable `PORT_PSO_MANIFEST` and `PORT_SHADER_MANIFEST` per game
 /// (`<pso_cache>/pso_manifests/<sanitized_id>` and `<shader_cache>/manifests/<sanitized_id>`)
 /// when a `game.toml` `[app] id` is present and neither env var was explicitly overridden.
+static AUTO_SCOPED_PSO_MANIFEST: AtomicBool = AtomicBool::new(false);
+static AUTO_SCOPED_SHADER_MANIFEST: AtomicBool = AtomicBool::new(false);
+
 pub fn scope_default_manifests_for_app_id(app_id: &str) {
     let trimmed = app_id.trim();
     if trimmed.is_empty() {
@@ -575,7 +578,10 @@ pub fn scope_default_manifests_for_app_id(app_id: &str) {
             let per_game = dxil_metal::pso_manifest::per_game_manifest_dir(&pso_root, trimmed);
             std::env::set_var("PORT_PSO_MANIFEST", &per_game);
             std::env::set_var("AW2_PSO_MANIFEST", &per_game);
+            AUTO_SCOPED_PSO_MANIFEST.store(true, Ordering::Relaxed);
         }
+    } else {
+        AUTO_SCOPED_PSO_MANIFEST.store(false, Ordering::Relaxed);
     }
     if std::env::var_os("PORT_SHADER_MANIFEST").is_none()
         && std::env::var_os("AW2_SHADER_MANIFEST").is_none()
@@ -585,7 +591,10 @@ pub fn scope_default_manifests_for_app_id(app_id: &str) {
                 dxil_metal::pso_manifest::per_game_shader_manifest_dir(&shader_root, trimmed);
             std::env::set_var("PORT_SHADER_MANIFEST", &per_game);
             std::env::set_var("AW2_SHADER_MANIFEST", &per_game);
+            AUTO_SCOPED_SHADER_MANIFEST.store(true, Ordering::Relaxed);
         }
+    } else {
+        AUTO_SCOPED_SHADER_MANIFEST.store(false, Ordering::Relaxed);
     }
 }
 
@@ -737,7 +746,9 @@ impl PsoManifest {
         match std::env::var_os("PORT_PSO_MANIFEST")
             .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
         {
-            Some(v) if v.is_empty() || v == "0" || v == "off" => {}
+            Some(v) if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") => {
+                return out;
+            }
             Some(v) => push_if_valid(PathBuf::from(v)),
             None => {
                 if let Some(d) = PipelineCacheConfig::from_env().dir {
@@ -1529,26 +1540,30 @@ pub fn verify_cache_hits_for_current_device(
         Some(d) => d,
         None => {
             owned_dirs = PsoManifest::discover_dirs();
-            if let Some(explicit_pm) = std::env::var_os("PORT_PSO_MANIFEST")
-                .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
-                .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
-            {
-                let p = PathBuf::from(explicit_pm);
-                if !owned_dirs.contains(&p) {
-                    owned_dirs.insert(0, p);
+            if !AUTO_SCOPED_PSO_MANIFEST.load(Ordering::Relaxed) {
+                if let Some(explicit_pm) = std::env::var_os("PORT_PSO_MANIFEST")
+                    .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
+                    .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
+                {
+                    let p = PathBuf::from(explicit_pm);
+                    if !owned_dirs.contains(&p) {
+                        owned_dirs.insert(0, p);
+                    }
                 }
             }
             &owned_dirs
         }
     };
     let mut shader_dirs = dxil_metal::manifest::Manifest::discover_dirs();
-    if let Some(explicit_sm) = std::env::var_os("PORT_SHADER_MANIFEST")
-        .or_else(|| std::env::var_os("AW2_SHADER_MANIFEST"))
-        .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
-    {
-        let p = PathBuf::from(explicit_sm);
-        if !shader_dirs.contains(&p) {
-            shader_dirs.insert(0, p);
+    if !AUTO_SCOPED_SHADER_MANIFEST.load(Ordering::Relaxed) {
+        if let Some(explicit_sm) = std::env::var_os("PORT_SHADER_MANIFEST")
+            .or_else(|| std::env::var_os("AW2_SHADER_MANIFEST"))
+            .filter(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("off"))
+        {
+            let p = PathBuf::from(explicit_sm);
+            if !shader_dirs.contains(&p) {
+                shader_dirs.insert(0, p);
+            }
         }
     }
     let jobs = jobs.filter(|&n| n > 0).unwrap_or_else(default_prewarm_jobs);
@@ -2550,6 +2565,47 @@ mod tests {
             err.contains("shader verify: failed to load manifest"),
             "unexpected error: {err}"
         );
+
+        // Auto-scoped nonexistent per-game default PSO manifest must NOT block shader-only
+        // verification when the user passed an explicit valid Tier-1 shader manifest.
+        let prev_pso_cache = std::env::var_os("PORT_PSO_CACHE");
+        let prev_pso_m = std::env::var_os("PORT_PSO_MANIFEST");
+        let prev_aw2_pso_m = std::env::var_os("AW2_PSO_MANIFEST");
+        let prev_sm = std::env::var_os("PORT_SHADER_MANIFEST");
+        let prev_aw2_sm = std::env::var_os("AW2_SHADER_MANIFEST");
+        let prev_auto_pso = AUTO_SCOPED_PSO_MANIFEST.load(Ordering::Relaxed);
+        let prev_auto_sm = AUTO_SCOPED_SHADER_MANIFEST.load(Ordering::Relaxed);
+
+        std::env::set_var("PORT_PSO_CACHE", &pso_dir);
+        std::env::remove_var("PORT_PSO_MANIFEST");
+        std::env::remove_var("AW2_PSO_MANIFEST");
+        std::env::set_var("PORT_SHADER_MANIFEST", &shader_manifest_dir);
+        std::env::remove_var("AW2_SHADER_MANIFEST");
+        scope_default_manifests_for_app_id("shader-only-game");
+        assert!(AUTO_SCOPED_PSO_MANIFEST.load(Ordering::Relaxed));
+        assert!(!AUTO_SCOPED_SHADER_MANIFEST.load(Ordering::Relaxed));
+
+        let shader_only_res = verify_cache_hits_for_current_device(None, Some(1));
+
+        AUTO_SCOPED_PSO_MANIFEST.store(prev_auto_pso, Ordering::Relaxed);
+        AUTO_SCOPED_SHADER_MANIFEST.store(prev_auto_sm, Ordering::Relaxed);
+        for (k, v) in [
+            ("PORT_PSO_CACHE", prev_pso_cache),
+            ("PORT_PSO_MANIFEST", prev_pso_m),
+            ("AW2_PSO_MANIFEST", prev_aw2_pso_m),
+            ("PORT_SHADER_MANIFEST", prev_sm),
+            ("AW2_SHADER_MANIFEST", prev_aw2_sm),
+        ] {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+
+        let shader_only_res = shader_only_res
+            .expect("shader-only verify must succeed when auto-scoped PSO manifest is absent");
+        assert!(shader_only_res.passed(), "{shader_only_res:?}");
+        assert_eq!((shader_only_res.pso_total, shader_only_res.tier1_total, shader_only_res.tier1_hits), (0, 1, 1));
 
         let _ = std::fs::remove_dir_all(&root);
     }

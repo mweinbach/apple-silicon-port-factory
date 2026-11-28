@@ -860,6 +860,13 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
         for dir in &runner_pso_dirs {
             cmd.arg("--pso-manifest").arg(dir);
         }
+        if runner_pso_dirs.is_empty() {
+            // Shader-only invocation (no PSO manifest discovered or requested): disable PSO
+            // manifest discovery so `scope_default_manifests_for_app_id` or unrelated global
+            // `pso_manifest` directories cannot interfere with Tier-1-only prewarm/verify.
+            cmd.env("PORT_PSO_MANIFEST", "0");
+            cmd.env("AW2_PSO_MANIFEST", "0");
+        }
         if let Some(n) = opts.jobs {
             cmd.arg("--prewarm-jobs").arg(n.to_string());
         }
