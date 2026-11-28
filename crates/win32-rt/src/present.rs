@@ -139,7 +139,9 @@ struct ScriptAction {
     start: u32,
     end: u32,
     name: String,
-    mac_key: Option<(u16, Option<u16>)>,
+    /// `(mac_keycode, emits_char)`: when `emits_char` is true, character output is
+    /// translated at dispatch time from active keyboard modifier state (`Shift`/`CapsLock`/`Ctrl`).
+    mac_key: Option<(u16, bool)>,
     buttons: u16,
     left_trigger: u8,
     right_trigger: u8,
@@ -161,81 +163,103 @@ impl ScriptAction {
     }
 }
 
-/// Map a keyboard-only `key_<name>` suffix to `(mac_keycode, optional_utf16_char)`.
-fn parse_script_key(key: &str) -> Option<(u16, Option<u16>)> {
+/// Map a keyboard-only `key_<name>` suffix to `(mac_keycode, emits_char)`.
+fn parse_script_key(key: &str) -> Option<(u16, bool)> {
     let entry = match key {
-        "a" => (0x00, Some(b'a' as u16)),
-        "s" => (0x01, Some(b's' as u16)),
-        "d" => (0x02, Some(b'd' as u16)),
-        "f" => (0x03, Some(b'f' as u16)),
-        "h" => (0x04, Some(b'h' as u16)),
-        "g" => (0x05, Some(b'g' as u16)),
-        "z" => (0x06, Some(b'z' as u16)),
-        "x" => (0x07, Some(b'x' as u16)),
-        "c" => (0x08, Some(b'c' as u16)),
-        "v" => (0x09, Some(b'v' as u16)),
-        "b" => (0x0B, Some(b'b' as u16)),
-        "q" => (0x0C, Some(b'q' as u16)),
-        "w" => (0x0D, Some(b'w' as u16)),
-        "e" => (0x0E, Some(b'e' as u16)),
-        "r" => (0x0F, Some(b'r' as u16)),
-        "y" => (0x10, Some(b'y' as u16)),
-        "t" => (0x11, Some(b't' as u16)),
-        "1" => (0x12, Some(b'1' as u16)),
-        "2" => (0x13, Some(b'2' as u16)),
-        "3" => (0x14, Some(b'3' as u16)),
-        "4" => (0x15, Some(b'4' as u16)),
-        "6" => (0x16, Some(b'6' as u16)),
-        "5" => (0x17, Some(b'5' as u16)),
-        "9" => (0x19, Some(b'9' as u16)),
-        "7" => (0x1A, Some(b'7' as u16)),
-        "8" => (0x1C, Some(b'8' as u16)),
-        "0" => (0x1D, Some(b'0' as u16)),
-        "o" => (0x1F, Some(b'o' as u16)),
-        "u" => (0x20, Some(b'u' as u16)),
-        "i" => (0x22, Some(b'i' as u16)),
-        "p" => (0x23, Some(b'p' as u16)),
-        "enter" | "return" => (0x24, Some(0x0D)),
-        "l" => (0x25, Some(b'l' as u16)),
-        "j" => (0x26, Some(b'j' as u16)),
-        "k" => (0x28, Some(b'k' as u16)),
-        "n" => (0x2D, Some(b'n' as u16)),
-        "m" => (0x2E, Some(b'm' as u16)),
-        "tab" => (0x30, Some(0x09)),
-        "space" => (0x31, Some(0x20)),
-        "backspace" | "back" => (0x33, Some(0x08)),
-        "esc" | "escape" => (0x35, Some(0x1B)),
-        "shift" | "lshift" => (0x38, None),
-        "rshift" => (0x3C, None),
-        "alt" | "lalt" => (0x3A, None),
-        "ralt" => (0x3D, None),
-        "ctrl" | "lctrl" => (0x3B, None),
-        "rctrl" => (0x3E, None),
-        "f1" => (0x7A, None),
-        "f2" => (0x78, None),
-        "f3" => (0x63, None),
-        "f4" => (0x76, None),
-        "f5" => (0x60, None),
-        "f6" => (0x61, None),
-        "f7" => (0x62, None),
-        "f8" => (0x64, None),
-        "f9" => (0x65, None),
-        "f10" => (0x6D, None),
-        "f11" => (0x67, None),
-        "f12" => (0x6F, None),
-        "insert" | "ins" => (0x72, None),
-        "home" => (0x73, None),
-        "pageup" | "pgup" => (0x74, None),
-        "delete" | "del" => (0x75, None),
-        "end" => (0x77, None),
-        "pagedown" | "pgdn" => (0x79, None),
-        "left" => (0x7B, None),
-        "right" => (0x7C, None),
-        "down" => (0x7D, None),
-        "up" => (0x7E, None),
+        "a" => (0x00, true),
+        "s" => (0x01, true),
+        "d" => (0x02, true),
+        "f" => (0x03, true),
+        "h" => (0x04, true),
+        "g" => (0x05, true),
+        "z" => (0x06, true),
+        "x" => (0x07, true),
+        "c" => (0x08, true),
+        "v" => (0x09, true),
+        "b" => (0x0B, true),
+        "q" => (0x0C, true),
+        "w" => (0x0D, true),
+        "e" => (0x0E, true),
+        "r" => (0x0F, true),
+        "y" => (0x10, true),
+        "t" => (0x11, true),
+        "1" => (0x12, true),
+        "2" => (0x13, true),
+        "3" => (0x14, true),
+        "4" => (0x15, true),
+        "6" => (0x16, true),
+        "5" => (0x17, true),
+        "9" => (0x19, true),
+        "7" => (0x1A, true),
+        "8" => (0x1C, true),
+        "0" => (0x1D, true),
+        "o" => (0x1F, true),
+        "u" => (0x20, true),
+        "i" => (0x22, true),
+        "p" => (0x23, true),
+        "enter" | "return" => (0x24, true),
+        "l" => (0x25, true),
+        "j" => (0x26, true),
+        "k" => (0x28, true),
+        "n" => (0x2D, true),
+        "m" => (0x2E, true),
+        "tab" => (0x30, true),
+        "space" => (0x31, true),
+        "backspace" | "back" => (0x33, true),
+        "esc" | "escape" => (0x35, true),
+        "shift" | "lshift" => (0x38, false),
+        "rshift" => (0x3C, false),
+        "alt" | "lalt" => (0x3A, false),
+        "ralt" => (0x3D, false),
+        "ctrl" | "lctrl" => (0x3B, false),
+        "rctrl" => (0x3E, false),
+        "f1" => (0x7A, false),
+        "f2" => (0x78, false),
+        "f3" => (0x63, false),
+        "f4" => (0x76, false),
+        "f5" => (0x60, false),
+        "f6" => (0x61, false),
+        "f7" => (0x62, false),
+        "f8" => (0x64, false),
+        "f9" => (0x65, false),
+        "f10" => (0x6D, false),
+        "f11" => (0x67, false),
+        "f12" => (0x6F, false),
+        "insert" | "ins" => (0x72, false),
+        "home" => (0x73, false),
+        "pageup" | "pgup" => (0x74, false),
+        "delete" | "del" => (0x75, false),
+        "end" => (0x77, false),
+        "pagedown" | "pgdn" => (0x79, false),
+        "left" => (0x7B, false),
+        "right" => (0x7C, false),
+        "down" => (0x7D, false),
+        "up" => (0x7E, false),
         _ => return None,
     };
     Some(entry)
+}
+
+/// True for macOS modifier keycodes (`Shift`, `Alt`, `Ctrl`) so same-frame
+/// scripted combos update modifier state before character keys are translated.
+fn is_script_modifier_mac(mac: u16) -> bool {
+    matches!(mac, 0x38 | 0x3C | 0x3A | 0x3D | 0x3B | 0x3E)
+}
+
+/// Resolve UTF-16 character output for a scripted key press using the live
+/// keyboard modifier state (`Shift`, `CapsLock`, `Ctrl`).
+fn translate_script_key_chars(mac: u16, emits_char: bool) -> Vec<u16> {
+    use crate::user32::{input, keymap};
+
+    if !emits_char || input::async_down(keymap::VK_CONTROL) {
+        return Vec::new();
+    }
+    let Some(key) = keymap::from_mac(mac) else {
+        return Vec::new();
+    };
+    keymap::us_char(key.vk as u32, input::shift_down(), input::caps_on())
+        .into_iter()
+        .collect()
 }
 
 /// Map a gamepad-only `pad_<name>` suffix to XInput state fields
@@ -317,46 +341,28 @@ fn parse_input_script(script: &str) -> Vec<ScriptAction> {
                 (None, b, lt, rt, lx, ly, rx, ry)
             } else {
                 match name.as_str() {
-                    "enter" => (Some((0x24, Some(0x0D))), btn::A, 0, 0, 0, 0, 0, 0),
-                    "space" => (Some((0x31, Some(0x20))), btn::A, 0, 0, 0, 0, 0, 0),
-                    "a" => (Some((0x24, Some(0x0D))), btn::A, 0, 0, 0, 0, 0, 0),
-                    "esc" | "b" => (Some((0x35, Some(0x1B))), btn::B, 0, 0, 0, 0, 0, 0),
-                    "x" => (Some((0x07, Some(b'x' as u16))), btn::X, 0, 0, 0, 0, 0, 0),
-                    "y" => (Some((0x10, Some(b'y' as u16))), btn::Y, 0, 0, 0, 0, 0, 0),
-                    "start" => (Some((0x24, Some(0x0D))), btn::START, 0, 0, 0, 0, 0, 0),
+                    "enter" => (Some((0x24, true)), btn::A, 0, 0, 0, 0, 0, 0),
+                    "space" => (Some((0x31, true)), btn::A, 0, 0, 0, 0, 0, 0),
+                    "a" => (Some((0x24, true)), btn::A, 0, 0, 0, 0, 0, 0),
+                    "esc" | "b" => (Some((0x35, true)), btn::B, 0, 0, 0, 0, 0, 0),
+                    "x" => (Some((0x07, true)), btn::X, 0, 0, 0, 0, 0, 0),
+                    "y" => (Some((0x10, true)), btn::Y, 0, 0, 0, 0, 0, 0),
+                    "start" => (Some((0x24, true)), btn::START, 0, 0, 0, 0, 0, 0),
                     "back" | "select" | "tab" => {
-                        (Some((0x30, Some(0x09))), btn::BACK, 0, 0, 0, 0, 0, 0)
+                        (Some((0x30, true)), btn::BACK, 0, 0, 0, 0, 0, 0)
                     }
-                    "lb" => (
-                        Some((0x0C, Some(b'q' as u16))),
-                        btn::LEFT_SHOULDER,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ),
-                    "rb" => (
-                        Some((0x0E, Some(b'e' as u16))),
-                        btn::RIGHT_SHOULDER,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    ),
+                    "lb" => (Some((0x0C, true)), btn::LEFT_SHOULDER, 0, 0, 0, 0, 0, 0),
+                    "rb" => (Some((0x0E, true)), btn::RIGHT_SHOULDER, 0, 0, 0, 0, 0, 0),
                     "lt" => (None, 0, 255, 0, 0, 0, 0, 0),
                     "rt" => (None, 0, 0, 255, 0, 0, 0, 0),
-                    "up" => (Some((0x7E, None)), btn::DPAD_UP, 0, 0, 0, 0, 0, 0),
-                    "down" => (Some((0x7D, None)), btn::DPAD_DOWN, 0, 0, 0, 0, 0, 0),
-                    "left" => (Some((0x7B, None)), btn::DPAD_LEFT, 0, 0, 0, 0, 0, 0),
-                    "right" => (Some((0x7C, None)), btn::DPAD_RIGHT, 0, 0, 0, 0, 0, 0),
-                    "ls_up" => (Some((0x0D, None)), 0, 0, 0, 0, i16::MAX, 0, 0),
-                    "ls_down" => (Some((0x01, None)), 0, 0, 0, 0, i16::MIN, 0, 0),
-                    "ls_left" => (Some((0x00, None)), 0, 0, 0, i16::MIN, 0, 0, 0),
-                    "ls_right" => (Some((0x02, None)), 0, 0, 0, i16::MAX, 0, 0, 0),
+                    "up" => (Some((0x7E, false)), btn::DPAD_UP, 0, 0, 0, 0, 0, 0),
+                    "down" => (Some((0x7D, false)), btn::DPAD_DOWN, 0, 0, 0, 0, 0, 0),
+                    "left" => (Some((0x7B, false)), btn::DPAD_LEFT, 0, 0, 0, 0, 0, 0),
+                    "right" => (Some((0x7C, false)), btn::DPAD_RIGHT, 0, 0, 0, 0, 0, 0),
+                    "ls_up" => (Some((0x0D, false)), 0, 0, 0, 0, i16::MAX, 0, 0),
+                    "ls_down" => (Some((0x01, false)), 0, 0, 0, 0, i16::MIN, 0, 0),
+                    "ls_left" => (Some((0x00, false)), 0, 0, 0, i16::MIN, 0, 0, 0),
+                    "ls_right" => (Some((0x02, false)), 0, 0, 0, i16::MAX, 0, 0, 0),
                     _ => continue,
                 }
             };
@@ -430,26 +436,10 @@ fn run_input_script_step(hwnd: usize, frame: u32, script: &str) {
         );
     }
     let mut gamepad_changed = false;
+    // Apply releases first, then modifier presses, then all remaining presses so
+    // same-frame modifier+character combos translate consistently regardless of order.
     for a in &actions {
-        if frame == a.start {
-            if a.uses_gamepad() {
-                gamepad_changed = true;
-            }
-            log::info!(
-                target: "d3d",
-                "input script: frame {frame} {} down (hold={})",
-                a.name,
-                a.end.saturating_sub(a.start)
-            );
-            if let Some((mac, ch)) = a.mac_key {
-                input::native_key(NativeKey {
-                    mac,
-                    down: true,
-                    repeat: false,
-                    chars: ch.into_iter().collect(),
-                });
-            }
-        } else if frame == a.end {
+        if frame == a.end {
             if a.uses_gamepad() {
                 gamepad_changed = true;
             }
@@ -468,6 +458,34 @@ fn run_input_script_step(hwnd: usize, frame: u32, script: &str) {
                         chars: Vec::new(),
                     });
                 }
+            }
+        }
+    }
+    for pass_modifiers in [true, false] {
+        for a in &actions {
+            if frame != a.start {
+                continue;
+            }
+            let is_mod = a.mac_key.is_some_and(|(mac, _)| is_script_modifier_mac(mac));
+            if is_mod != pass_modifiers {
+                continue;
+            }
+            if a.uses_gamepad() {
+                gamepad_changed = true;
+            }
+            log::info!(
+                target: "d3d",
+                "input script: frame {frame} {} down (hold={})",
+                a.name,
+                a.end.saturating_sub(a.start)
+            );
+            if let Some((mac, emits_char)) = a.mac_key {
+                input::native_key(NativeKey {
+                    mac,
+                    down: true,
+                    repeat: false,
+                    chars: translate_script_key_chars(mac, emits_char),
+                });
             }
         }
     }
@@ -586,10 +604,10 @@ mod tests {
             assert!(a.mac_key.is_some(), "expected mac_key for {}", a.name);
             assert!(!a.uses_gamepad(), "key_* action {} must not touch gamepad", a.name);
         }
-        assert_eq!(actions[0].mac_key, Some((0x31, Some(0x20))));
-        assert_eq!(actions[1].mac_key, Some((0x0D, Some(b'w' as u16))));
-        assert_eq!(actions[2].mac_key, Some((0x38, None)));
-        assert_eq!(actions[3].mac_key, Some((0x60, None)));
+        assert_eq!(actions[0].mac_key, Some((0x31, true)));
+        assert_eq!(actions[1].mac_key, Some((0x0D, true)));
+        assert_eq!(actions[2].mac_key, Some((0x38, false)));
+        assert_eq!(actions[3].mac_key, Some((0x60, false)));
         assert_eq!(
             combined_gamepad_at(&actions, 12),
             crate::misc::xinput1_4::Gamepad::default()
@@ -691,6 +709,38 @@ mod tests {
         assert_eq!(st.gamepad, Gamepad::default());
 
         xinput1_4::backend_disconnect(0);
+        input::release_all_keys();
+    }
+
+    #[test]
+    fn input_script_translates_characters_using_active_modifier_state() {
+        use crate::user32::input;
+
+        input::release_all_keys();
+        // Unshifted 'a' and '1'
+        assert_eq!(translate_script_key_chars(0x00, true), vec![b'a' as u16]);
+        assert_eq!(translate_script_key_chars(0x12, true), vec![b'1' as u16]);
+
+        // Hold Shift via scripted key_shift, then verify 'a' -> 'A' and '1' -> '!'.
+        let script = "10:key_shift:10, 12:key_a:2, 14:key_1:2, 25:key_ctrl:5";
+        run_input_script_step(0, 10, script);
+        assert!(input::shift_down());
+        assert_eq!(translate_script_key_chars(0x00, true), vec![b'A' as u16]);
+        assert_eq!(translate_script_key_chars(0x12, true), vec![b'!' as u16]);
+        assert_eq!(translate_script_key_chars(0x38, false), Vec::<u16>::new());
+
+        // Release Shift at frame 20 -> returns to lowercase / unshifted digit.
+        run_input_script_step(0, 20, script);
+        assert!(!input::shift_down());
+        assert_eq!(translate_script_key_chars(0x00, true), vec![b'a' as u16]);
+        assert_eq!(translate_script_key_chars(0x12, true), vec![b'1' as u16]);
+
+        // Hold Ctrl at frame 25 -> suppresses printable character emission.
+        run_input_script_step(0, 25, script);
+        assert_eq!(translate_script_key_chars(0x08, true), Vec::<u16>::new());
+        run_input_script_step(0, 30, script);
+        assert_eq!(translate_script_key_chars(0x08, true), vec![b'c' as u16]);
+
         input::release_all_keys();
     }
 }
