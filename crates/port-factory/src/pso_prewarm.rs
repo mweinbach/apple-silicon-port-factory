@@ -106,6 +106,10 @@ pub struct RunnerPrewarmStats {
     pub verify_archive_hits: u64,
     pub verify_memory_hits: u64,
     pub verify_compiles: u64,
+    pub verify_tier1_total: usize,
+    pub verify_tier1_hits: usize,
+    pub verify_tier1_misses: usize,
+    pub verify_tier1_compiles: u64,
     pub verify_elapsed_ms: u64,
 }
 
@@ -308,6 +312,10 @@ impl PsoPrewarmReport {
                         .u64("archive_hits", r.verify_archive_hits)
                         .u64("memory_hits", r.verify_memory_hits)
                         .u64("compiles", r.verify_compiles)
+                        .usize("tier1_total", r.verify_tier1_total)
+                        .usize("tier1_hits", r.verify_tier1_hits)
+                        .usize("tier1_misses", r.verify_tier1_misses)
+                        .u64("tier1_compiles", r.verify_tier1_compiles)
                         .u64("elapsed_ms", r.verify_elapsed_ms)
                         .build(),
                 );
@@ -730,6 +738,10 @@ pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
         st.verify_archive_hits = extract_json_u64(ver, "archive_hits").unwrap_or(0);
         st.verify_memory_hits = extract_json_u64(ver, "memory_hits").unwrap_or(0);
         st.verify_compiles = extract_json_u64(ver, "compiles").unwrap_or(0);
+        st.verify_tier1_total = extract_json_u64(ver, "tier1_total").unwrap_or(0) as usize;
+        st.verify_tier1_hits = extract_json_u64(ver, "tier1_hits").unwrap_or(0) as usize;
+        st.verify_tier1_misses = extract_json_u64(ver, "tier1_misses").unwrap_or(0) as usize;
+        st.verify_tier1_compiles = extract_json_u64(ver, "tier1_compiles").unwrap_or(0);
         st.verify_elapsed_ms = extract_json_u64(ver, "elapsed_ms").unwrap_or(0);
     }
     Some(st)
@@ -898,9 +910,13 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
             .or_else(|| shader_manifest_dir.clone());
         if let Some(ref sm) = runner_shader_manifest {
             cmd.env("PORT_SHADER_MANIFEST", sm);
-        } else if !opts.pso_manifest_dirs.is_empty() {
-            // Explicit `--pso-manifest` without `--shader-manifest`: prevent unrelated global
-            // `~/Translator/ShaderCache/manifest` entries from being compiled alongside this target.
+        } else if !opts.pso_manifest_dirs.is_empty()
+            || report.app_id.is_some()
+            || app_bundle_shader_cache.is_some()
+        {
+            // Targeted invocation with no Tier-1 shader manifest for this game/app: prevent
+            // unrelated global `ShaderCache/manifest` or other games' `manifests/*` from being
+            // prewarmed or verified alongside this target.
             cmd.env("PORT_SHADER_MANIFEST", "0");
         }
         if std::env::var_os("PORT_SHADERD").is_none() && std::env::var_os("AW2_SHADERD").is_none()
@@ -973,6 +989,10 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
                 main_stats.verify_archive_hits = v_stats.verify_archive_hits;
                 main_stats.verify_memory_hits = v_stats.verify_memory_hits;
                 main_stats.verify_compiles = v_stats.verify_compiles;
+                main_stats.verify_tier1_total = v_stats.verify_tier1_total;
+                main_stats.verify_tier1_hits = v_stats.verify_tier1_hits;
+                main_stats.verify_tier1_misses = v_stats.verify_tier1_misses;
+                main_stats.verify_tier1_compiles = v_stats.verify_tier1_compiles;
                 main_stats.verify_elapsed_ms = v_stats.verify_elapsed_ms;
             } else {
                 report.runner = Some(v_stats);
@@ -1111,16 +1131,20 @@ pub fn format_pso_prewarm_report(report: &PsoPrewarmReport) -> String {
         if r.verify_ran {
             let _ = writeln!(
                 s,
-                "  Archive Verify   : {} ({}/{} recipes hit, {} misses; archives={}, indexed_keys={}, archive_hits={}, memory_hits={}, compiles={}, {} ms)",
+                "  Archive Verify   : {} (pso {}/{} hit, {} misses; tier1 {}/{} hit, {} misses; archives={}, indexed_keys={}, archive_hits={}, memory_hits={}, compiles={}, tier1_compiles={}, {} ms)",
                 if r.verify_passed { "PASS" } else { "FAIL" },
                 r.verify_pso_hits,
                 r.verify_pso_total,
                 r.verify_pso_misses,
+                r.verify_tier1_hits,
+                r.verify_tier1_total,
+                r.verify_tier1_misses,
                 r.verify_archives_loaded,
                 r.verify_indexed_keys,
                 r.verify_archive_hits,
                 r.verify_memory_hits,
                 r.verify_compiles,
+                r.verify_tier1_compiles,
                 r.verify_elapsed_ms
             );
         }

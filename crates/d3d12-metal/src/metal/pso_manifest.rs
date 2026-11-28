@@ -850,12 +850,19 @@ pub struct PsoVerifyReport {
     pub archive_hits: u64,
     pub memory_hits: u64,
     pub compiles: u64,
+    pub tier1_total: usize,
+    pub tier1_hits: usize,
+    pub tier1_misses: usize,
+    pub tier1_compiles: u64,
     pub elapsed_ms: u64,
 }
 
 impl PsoVerifyReport {
     pub fn passed(&self) -> bool {
-        self.pso_misses == 0 && self.compiles == 0
+        self.pso_misses == 0
+            && self.compiles == 0
+            && self.tier1_misses == 0
+            && self.tier1_compiles == 0
     }
 }
 
@@ -1305,6 +1312,19 @@ pub fn verify_cache_hits_in_dir(
     manifest_dirs: &[PathBuf],
     jobs: usize,
 ) -> Result<PsoVerifyReport, String> {
+    verify_cache_hits_in_dir_with_shaders(pso_cache_dir, manifest_dirs, &[], jobs)
+}
+
+/// Validates that every PSO recipe in `manifest_dirs` hits `MTL4Archive` + persisted Tier-1
+/// `.aw2s` cache AND every standalone Tier-1 shader entry in `shader_manifest_dirs` (such as
+/// ray-tracing export visible functions not represented in `PsoRecipe`) hits persisted `.aw2s`
+/// cache on disk, with zero `MTL4Compiler` and zero Metal Shader Converter compiles.
+pub fn verify_cache_hits_in_dir_with_shaders(
+    pso_cache_dir: &Path,
+    manifest_dirs: &[PathBuf],
+    shader_manifest_dirs: &[PathBuf],
+    jobs: usize,
+) -> Result<PsoVerifyReport, String> {
     let t0 = Instant::now();
     let dev = crate::metal::device().ok_or_else(|| "no Metal 4 device available".to_string())?;
     let cfg = PipelineCacheConfig {
@@ -1320,64 +1340,164 @@ pub fn verify_cache_hits_in_dir(
         ..Default::default()
     };
 
-    let (manifests, items) = load_and_dedup_manifests_strict(manifest_dirs)?;
+    let (manifests, items) = if manifest_dirs.is_empty() && !shader_manifest_dirs.is_empty() {
+        (Vec::new(), Vec::new())
+    } else {
+        load_and_dedup_manifests_strict(manifest_dirs)?
+    };
     report.pso_total = items.len();
-    if items.is_empty() {
-        return Err("pso verify: loaded PSO manifest(s) contain 0 recipes to verify".to_string());
+
+    let mut shader_manifests = Vec::with_capacity(shader_manifest_dirs.len());
+    for d in shader_manifest_dirs {
+        let m = dxil_metal::manifest::Manifest::load(d)
+            .map_err(|e| format!("shader verify: failed to load manifest {}: {e}", d.display()))?;
+        shader_manifests.push(m);
+    }
+    let mut seen_t1 = HashSet::new();
+    let mut t1_entries = Vec::new();
+    for (mi, m) in shader_manifests.iter().enumerate() {
+        for e in &m.entries {
+            if seen_t1.insert(e.key) {
+                t1_entries.push((mi, e.clone()));
+            }
+        }
+    }
+    report.tier1_total = t1_entries.len();
+
+    if items.is_empty() && t1_entries.is_empty() {
+        return Err(
+            "pso verify: loaded PSO/shader manifest(s) contain 0 recipes to verify".to_string(),
+        );
     }
 
     let shader_pipe = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
+    let t1_compiles_before = shader_pipe.stats().compiles;
     // Evict any in-memory Tier-1 shader entries populated by an earlier pass in this process
     // (such as `--prewarm-shaders --verify-pso-cache`) so verification validates persisted `.aw2s`
     // files on disk rather than accepting preceding in-memory hits.
     shader_pipe.cache().clear_memory();
     let rs_cache: Mutex<HashMap<u128, Arc<RootSignature>>> = Mutex::new(HashMap::new());
-    let next_idx = AtomicUsize::new(0);
     let hit_count = AtomicUsize::new(0);
     let miss_count = AtomicUsize::new(0);
-    let worker_count = jobs.max(1).min(items.len());
 
-    let load_rs = |m: &PsoManifest, rs_hash: u128| -> Result<Arc<RootSignature>, String> {
-        if let Some(rs) = rs_cache.lock().unwrap().get(&rs_hash) {
-            return Ok(rs.clone());
-        }
-        let blob = m.read_blob(rs_hash)?;
-        let rs = shader_pipe
-            .root_signature(&blob)
-            .map_err(|e| format!("root signature {rs_hash:032x}: {e}"))?;
-        rs_cache.lock().unwrap().insert(rs_hash, rs.clone());
-        Ok(rs)
-    };
+    if !items.is_empty() {
+        let next_idx = AtomicUsize::new(0);
+        let worker_count = jobs.max(1).min(items.len());
+        let load_rs = |m: &PsoManifest, rs_hash: u128| -> Result<Arc<RootSignature>, String> {
+            if let Some(rs) = rs_cache.lock().unwrap().get(&rs_hash) {
+                return Ok(rs.clone());
+            }
+            let blob = m.read_blob(rs_hash)?;
+            let rs = shader_pipe
+                .root_signature(&blob)
+                .map_err(|e| format!("root signature {rs_hash:032x}: {e}"))?;
+            rs_cache.lock().unwrap().insert(rs_hash, rs.clone());
+            Ok(rs)
+        };
 
-    std::thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                let _guard = PrewarmGuard::enter();
-                dxil_metal::cache::run_cache_only(|| {
-                    dxil_metal::pso_cache::run_archive_only(|| loop {
-                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                        let Some((m_idx, entry)) = items.get(i) else {
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| {
+                    let _guard = PrewarmGuard::enter();
+                    dxil_metal::cache::run_cache_only(|| {
+                        dxil_metal::pso_cache::run_archive_only(|| loop {
+                            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                            let Some((m_idx, entry)) = items.get(i) else {
+                                break;
+                            };
+                            let m = &manifests[*m_idx];
+                            match replay_one_recipe(&fresh_cache, m, entry, &load_rs) {
+                                Ok(()) => {
+                                    hit_count.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(e) => {
+                                    miss_count.fetch_add(1, Ordering::Relaxed);
+                                    log::warn!(
+                                        target: "d3d",
+                                        "pso verify: recipe {:032x} missed cache: {e}",
+                                        entry.key
+                                    );
+                                }
+                            }
+                        })
+                    });
+                });
+            }
+        });
+    }
+
+    let t1_hit_count = AtomicUsize::new(0);
+    let t1_miss_count = AtomicUsize::new(0);
+    if !t1_entries.is_empty() {
+        // Clear memory again so standalone Tier-1 entries are validated strictly from disk even
+        // if a preceding step populated memory.
+        shader_pipe.cache().clear_memory();
+        let next_t1 = AtomicUsize::new(0);
+        let t1_workers = jobs.max(1).min(t1_entries.len());
+        let t1_rs_cache: Mutex<HashMap<u128, Arc<RootSignature>>> = Mutex::new(HashMap::new());
+        let load_t1_rs =
+            |m: &dxil_metal::manifest::Manifest, h: u128| -> Result<Arc<RootSignature>, String> {
+                if let Some(rs) = t1_rs_cache.lock().unwrap().get(&h) {
+                    return Ok(rs.clone());
+                }
+                let b = m.root_signature_blob(h).map_err(|err| format!("{err}"))?;
+                let rs = shader_pipe
+                    .root_signature(&b)
+                    .map_err(|err| format!("{err}"))?;
+                t1_rs_cache.lock().unwrap().insert(h, rs.clone());
+                Ok(rs)
+            };
+
+        std::thread::scope(|scope| {
+            for _ in 0..t1_workers {
+                scope.spawn(|| {
+                    dxil_metal::cache::run_cache_only(|| loop {
+                        let i = next_t1.fetch_add(1, Ordering::Relaxed);
+                        let Some((mi, e)) = t1_entries.get(i) else {
                             break;
                         };
-                        let m = &manifests[*m_idx];
-                        match replay_one_recipe(&fresh_cache, m, entry, &load_rs) {
+                        let m = &shader_manifests[*mi];
+                        let r = (|| -> Result<(), String> {
+                            let dxil = m.dxil(e).map_err(|err| format!("{err}"))?;
+                            let rs = e
+                                .root_signature
+                                .map(|h| load_t1_rs(m, h))
+                                .transpose()?;
+                            let lrs = e
+                                .local_root_signature
+                                .map(|h| load_t1_rs(m, h))
+                                .transpose()?;
+                            let req = CompileRequest {
+                                dxil: &dxil,
+                                entry_point: e.entry_point.as_deref(),
+                                expected_stage: e.expected_stage,
+                                root_signature: rs.as_deref(),
+                                local_root_signature: lrs.as_deref(),
+                                options: &e.options,
+                            };
+                            shader_pipe
+                                .compile(&req)
+                                .map(|_| ())
+                                .map_err(|err| format!("{err}"))
+                        })();
+                        match r {
                             Ok(()) => {
-                                hit_count.fetch_add(1, Ordering::Relaxed);
+                                t1_hit_count.fetch_add(1, Ordering::Relaxed);
                             }
-                            Err(e) => {
-                                miss_count.fetch_add(1, Ordering::Relaxed);
+                            Err(err) => {
+                                t1_miss_count.fetch_add(1, Ordering::Relaxed);
                                 log::warn!(
-                                    target: "d3d",
-                                    "pso verify: recipe {:032x} missed cache: {e}",
-                                    entry.key
+                                    target: "shaders",
+                                    "tier-1 verify: entry {:032x} missed disk cache: {err}",
+                                    e.key
                                 );
                             }
                         }
-                    })
+                    });
                 });
-            });
-        }
-    });
+            }
+        });
+    }
 
     let st = fresh_cache.stats();
     report.pso_hits = hit_count.load(Ordering::Relaxed);
@@ -1385,12 +1505,18 @@ pub fn verify_cache_hits_in_dir(
     report.archive_hits = st.archive_hits;
     report.memory_hits = st.memory_hits;
     report.compiles = st.compiles;
+    report.tier1_hits = t1_hit_count.load(Ordering::Relaxed);
+    report.tier1_misses = t1_miss_count.load(Ordering::Relaxed);
+    report.tier1_compiles = shader_pipe
+        .stats()
+        .compiles
+        .saturating_sub(t1_compiles_before);
     report.elapsed_ms = t0.elapsed().as_millis() as u64;
     Ok(report)
 }
 
 /// Validates cache hits against the current environment's `PORT_PSO_CACHE` directory and
-/// discovered (or explicitly provided) PSO manifests.
+/// discovered (or explicitly provided) PSO manifests, plus any discovered Tier-1 shader manifests.
 pub fn verify_cache_hits_for_current_device(
     manifest_dirs: Option<&[PathBuf]>,
     jobs: Option<usize>,
@@ -1406,8 +1532,9 @@ pub fn verify_cache_hits_for_current_device(
             &owned_dirs
         }
     };
+    let shader_dirs = dxil_metal::manifest::Manifest::discover_dirs();
     let jobs = jobs.filter(|&n| n > 0).unwrap_or_else(default_prewarm_jobs);
-    verify_cache_hits_in_dir(&pso_dir, dirs, jobs)
+    verify_cache_hits_in_dir_with_shaders(&pso_dir, dirs, &shader_dirs, jobs)
 }
 
 /// Prewarms any missing Tier-1 `.metallib` shaders (from recorded `dxil-metal` manifests) and
@@ -2302,6 +2429,92 @@ mod tests {
                     "verification must fail when Tier-1 `.aw2s` is missing from disk even if previously warm in memory: {verify_res:?}"
                 );
                 assert_eq!(verify_res.pso_misses, 1);
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_rejects_missing_standalone_tier1_shader_manifest_entry() {
+        let Some(dev) = crate::metal::device() else {
+            return;
+        };
+        if !dxil_metal::converter_available() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "d3d12_pso_verify_standalone_t1_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let pso_manifest_dir = root.join("pso_manifest");
+        let shader_manifest_dir = root.join("shader_manifest");
+        let pso_dir = root.join("pso_cache");
+
+        let rs = cs_root_signature();
+        let dxil = fixed_cs_dxil();
+        let writer = PsoManifestWriter::open(&pso_manifest_dir).unwrap();
+        assert!(writer.record_compute(&rs, &dxil, true, true).unwrap());
+        drop(writer);
+
+        // Record a standalone Tier-1 shader request with a renamed Metal function name so its
+        // `.aw2s` key is NOT referenced by the PSO recipe above (mirrors RT export visible fns).
+        let mut standalone_opts = dxil_metal::CompileOptions::default();
+        standalone_opts.metal_function_name = Some("standalone_t1_verify_fn".into());
+        let standalone_req = CompileRequest::new(&dxil, Some(&rs), &standalone_opts)
+            .stage(dxil_metal::ShaderStage::Compute);
+        let sm_writer = dxil_metal::manifest::ManifestWriter::open(&shader_manifest_dir).unwrap();
+        assert!(sm_writer.record(&standalone_req).unwrap());
+        drop(sm_writer);
+
+        // Prewarm the PSO AND compile the standalone Tier-1 shader into the host ShaderCache.
+        let shader_pipe = ShaderPipeline::global().unwrap();
+        let _ = shader_pipe.compile(&standalone_req).unwrap();
+        let cfg = PipelineCacheConfig {
+            dir: Some(pso_dir.clone()),
+            max_archives: 16,
+            flush_on_drop: false,
+        };
+        let cold = PipelineCache::open(&dev.dev, &cfg).unwrap();
+        let rep = prewarm_into_cache(&cold, std::slice::from_ref(&pso_manifest_dir), 1).unwrap();
+        assert_eq!((rep.pso_compiled, rep.pso_failed), (1, 0));
+        drop(cold);
+
+        // Warm check: both the PSO recipe and the standalone Tier-1 shader hit on disk.
+        let pass_res = verify_cache_hits_in_dir_with_shaders(
+            &pso_dir,
+            std::slice::from_ref(&pso_manifest_dir),
+            std::slice::from_ref(&shader_manifest_dir),
+            1,
+        )
+        .unwrap();
+        assert!(pass_res.passed(), "warm verification must pass: {pass_res:?}");
+        assert_eq!((pass_res.pso_hits, pass_res.pso_misses), (1, 0));
+        assert_eq!((pass_res.tier1_total, pass_res.tier1_hits, pass_res.tier1_misses), (1, 1, 0));
+
+        // Delete ONLY the standalone Tier-1 `.aw2s` file while keeping the PSO archive and PSO's
+        // own `.aw2s` file intact; verification must fail with `tier1_misses == 1`.
+        let standalone_key = standalone_req.cache_key(shader_pipe.converter_fingerprint());
+        let entry_path = shader_pipe.cache().entry_path(standalone_key);
+        let saved = entry_path.as_ref().and_then(|p| std::fs::read(p).ok());
+        if let (Some(p), Some(bytes)) = (entry_path, saved) {
+            let _ = std::fs::remove_file(&p);
+            let fail_res = verify_cache_hits_in_dir_with_shaders(
+                &pso_dir,
+                std::slice::from_ref(&pso_manifest_dir),
+                std::slice::from_ref(&shader_manifest_dir),
+                1,
+            )
+            .unwrap();
+            let _ = std::fs::write(&p, &bytes);
+            if !shader_pipe.cache().has_fallback_entry(standalone_key) {
+                assert!(
+                    !fail_res.passed(),
+                    "verification must fail when standalone Tier-1 `.aw2s` is missing: {fail_res:?}"
+                );
+                assert_eq!((fail_res.pso_hits, fail_res.pso_misses), (1, 0));
+                assert_eq!((fail_res.tier1_total, fail_res.tier1_hits, fail_res.tier1_misses), (1, 0, 1));
             }
         }
 

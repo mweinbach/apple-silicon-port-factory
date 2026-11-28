@@ -1437,6 +1437,10 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                             .u64("archive_hits", v.archive_hits)
                             .u64("memory_hits", v.memory_hits)
                             .u64("compiles", v.compiles)
+                            .usize("tier1_total", v.tier1_total)
+                            .usize("tier1_hits", v.tier1_hits)
+                            .usize("tier1_misses", v.tier1_misses)
+                            .u64("tier1_compiles", v.tier1_compiles)
                             .u64("elapsed_ms", v.elapsed_ms)
                             .build(),
                     );
@@ -1489,16 +1493,20 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         }
         if let Some(ref v) = rep.verified {
             println!(
-                "  Archive Verify   : {} ({}/{} hit, {} miss; archives={}, indexed_keys={}, archive_hits={}, memory_hits={}, compiles={}, {} ms)",
+                "  Archive Verify   : {} (pso {}/{} hit, {} miss; tier1 {}/{} hit, {} miss; archives={}, indexed_keys={}, archive_hits={}, memory_hits={}, compiles={}, tier1_compiles={}, {} ms)",
                 if v.passed() { "PASS" } else { "FAIL" },
                 v.pso_hits,
                 v.pso_total,
                 v.pso_misses,
+                v.tier1_hits,
+                v.tier1_total,
+                v.tier1_misses,
                 v.archives_loaded,
                 v.indexed_keys,
                 v.archive_hits,
                 v.memory_hits,
                 v.compiles,
+                v.tier1_compiles,
                 v.elapsed_ms
             );
         }

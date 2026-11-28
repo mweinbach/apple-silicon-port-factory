@@ -329,7 +329,9 @@ impl Manifest {
         match std::env::var_os("PORT_SHADER_MANIFEST")
             .or_else(|| std::env::var_os("AW2_SHADER_MANIFEST"))
         {
-            Some(v) if v.is_empty() || v == "0" || v == "off" => {}
+            Some(v) if v.is_empty() || v == "0" || v.eq_ignore_ascii_case("off") => {
+                return out;
+            }
             Some(v) => push_if_valid(PathBuf::from(v)),
             None => {
                 if let Some(d) = crate::CacheConfig::from_env().disk_dir {
