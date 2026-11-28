@@ -136,7 +136,7 @@ unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *
             Obj::add_ref(inline[i]);
             lp[i] = cs::SendPtr(inline[i] as *const _);
         }
-        cs::submit(move || {
+        cs::submit_queue_op(move || {
             let mut ls: [cmdlist::PL; INLINE_CAP] = [std::ptr::null_mut(); INLINE_CAP];
             for i in 0..len {
                 ls[i] = lp[i].get() as cmdlist::PL;
@@ -168,7 +168,7 @@ unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *
         Obj::add_ref(l);
     }
     let lp: Vec<cs::SendPtr<Obj<cmdlist::CommandList>>> = ls.iter().map(|&l| cs::SendPtr(l as *const _)).collect();
-    cs::submit(move || {
+    cs::submit_queue_op(move || {
         let ls: Vec<cmdlist::PL> = lp.iter().map(|p| p.get() as cmdlist::PL).collect();
         submit_lists(&q, &ls, t_ecl);
         for l in ls {
@@ -218,7 +218,7 @@ unsafe extern "win64" fn signal(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     let mf = cs::SendPtr(&f.f as *const d3d12_metal::metal::fence::Fence);
     let fp = cs::SendPtr(fp as *const c_void);
     com_add_ref(fp.0 as *mut c_void);
-    cs::submit(move || {
+    cs::submit_queue_op(move || {
         crate::hitch::queue_op(crate::hitch::QOP_SIGNAL_EXEC, kind, fp.get() as u64, v);
         q.signal(&*mf.get(), v);
         com_release(fp.get() as *mut c_void);
@@ -240,7 +240,7 @@ unsafe extern "win64" fn wait(this: PQ, f: *mut c_void, v: u64) -> HRESULT {
     let mf = cs::SendPtr(&f.f as *const d3d12_metal::metal::fence::Fence);
     let fp = cs::SendPtr(fp as *const c_void);
     com_add_ref(fp.0 as *mut c_void);
-    cs::submit(move || {
+    cs::submit_queue_op(move || {
         crate::hitch::queue_op(crate::hitch::QOP_WAIT_EXEC, kind, fp.get() as u64, v);
         q.wait(&*mf.get(), v);
         com_release(fp.get() as *mut c_void);

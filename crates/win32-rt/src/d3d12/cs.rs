@@ -123,6 +123,17 @@ impl<S> Drop for CmdBuf<S> {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+struct CsJob {
+    run: Job,
+    /// True for lightweight queue-level operations (`ExecuteCommandLists`, `Signal`,
+    /// `Wait`) that can safely coalesce with buffered command buffers already queued
+    /// on a `Queue`. False for command-list encoding batches (`CmdBuf::run`),
+    /// allocator resets, and deferred drops: buffered closed CBs are flushed to Metal
+    /// BEFORE running those jobs so the GPU never sits idle while the CS thread
+    /// spends 0.5-1.5 ms encoding the next command list.
+    queue_op: bool,
+}
+
 struct Cs {
     q: Mutex<State>,
     work: Condvar,
@@ -130,7 +141,7 @@ struct Cs {
 }
 
 struct State {
-    jobs: VecDeque<Job>,
+    jobs: VecDeque<CsJob>,
     pushed: u64,
     done: u64,
     waiters: usize,
@@ -193,7 +204,14 @@ fn run_thread() {
                 if let Some(j) = st.jobs.pop_front() {
                     break j;
                 }
-                if d3d12_metal::metal::queue::has_pending_work() {
+                if d3d12_metal::metal::queue::has_pending_cbs() {
+                    // Never sleep on an empty CS queue while closed command buffers
+                    // sit uncommitted: flush them to Metal immediately so the GPU
+                    // overlaps the recording thread's CPU work.
+                    drop(st);
+                    d3d12_metal::metal::queue::Queue::flush_all_pending_cbs();
+                    st = cs.q.lock().unwrap();
+                } else if d3d12_metal::metal::queue::has_pending_signals() {
                     let (new_st, timeout) = cs
                         .work
                         .wait_timeout(st, std::time::Duration::from_millis(2))
@@ -210,7 +228,13 @@ fn run_thread() {
             }
         };
         let t0 = crate::hitch::now_ns();
-        objc2::rc::autoreleasepool(|_| job());
+        // Flush any buffered closed command buffers before starting command-list
+        // encoding or allocator reset so previously submitted work reaches the GPU
+        // immediately rather than waiting behind the next list's encoding latency.
+        if !job.queue_op && d3d12_metal::metal::queue::has_pending_cbs() {
+            d3d12_metal::metal::queue::Queue::flush_all_pending_cbs();
+        }
+        objc2::rc::autoreleasepool(|_| (job.run)());
         let dt = crate::hitch::now_ns().saturating_sub(t0);
         CS_ENCODE_NS.fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
         CS_ENCODE_TOTAL_NS.fetch_add(dt, std::sync::atomic::Ordering::Relaxed);
@@ -223,13 +247,26 @@ fn run_thread() {
     }
 }
 
-/// Run `job` on the CS thread after everything submitted before it.
-pub fn submit(job: impl FnOnce() + Send + 'static) {
+fn push_job(job: impl FnOnce() + Send + 'static, queue_op: bool) {
     let cs = cs();
     let mut st = cs.q.lock().unwrap();
-    st.jobs.push_back(Box::new(job));
+    st.jobs.push_back(CsJob { run: Box::new(job), queue_op });
     st.pushed += 1;
     cs.work.notify_one();
+}
+
+/// Run `job` (command-list encoding, allocator reset, or deferred drop) on the
+/// CS thread after everything submitted before it. Any previously buffered closed
+/// command buffers are flushed to Metal before `job` runs.
+pub fn submit(job: impl FnOnce() + Send + 'static) {
+    push_job(job, false);
+}
+
+/// Run a queue-level operation (`ExecuteCommandLists`, `Signal`, `Wait`) on the
+/// CS thread after everything submitted before it, allowing adjacent queued
+/// submissions to coalesce into one Metal commit batch.
+pub fn submit_queue_op(job: impl FnOnce() + Send + 'static) {
+    push_job(job, true);
 }
 
 /// Defer dropping a GPU-backed object until every command previously queued on
@@ -291,5 +328,83 @@ impl<T> SendPtr<T> {
     #[inline(always)]
     pub fn get(self) -> *const T {
         self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn non_queue_op_flushes_pending_cbs_while_adjacent_queue_ops_coalesce() {
+        if !enabled() || d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        use d3d12_metal::metal::cmdlist::{CommandAllocator, CommandList};
+        use d3d12_metal::metal::queue::{ListType, Queue};
+        use d3d12_metal::metal::resource::Resource;
+        use d3d12_metal::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        let q = Arc::new(Queue::new(ListType::Direct, "cs drain-aware flush test").unwrap());
+        let make_buf = |ty: u32, fill: u32| {
+            let d = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let r = Resource::new_committed_default(&d, &HeapProperties { Type: ty, ..Default::default() }, "cs_flush_test").unwrap();
+            if let Some(p) = r.cpu_ptr() {
+                unsafe { *(p as *mut u32) = fill };
+            }
+            Arc::new(r)
+        };
+        let src = make_buf(heap_type::UPLOAD, 0xCAFE_BABE);
+        let dst = make_buf(heap_type::READBACK, 0);
+        let alloc = Arc::new(CommandAllocator::new(ListType::Direct).unwrap());
+        let list = Arc::new(Mutex::new(CommandList::new(ListType::Direct).unwrap()));
+
+        // Gate the CS thread so we can enqueue a queue_op followed by a non-queue_op
+        // deterministically and verify `has_pending_cbs()` is flushed BEFORE the
+        // non-queue_op runs.
+        let gate = Arc::new(Barrier::new(2));
+        let g2 = gate.clone();
+        submit(move || {
+            g2.wait();
+        });
+
+        let q1 = q.clone();
+        let l1 = list.clone();
+        let a1 = alloc.clone();
+        let s1 = src.clone();
+        let d1 = dst.clone();
+        submit_queue_op(move || {
+            let mut l = l1.lock().unwrap();
+            l.begin(&a1).unwrap();
+            l.copy_buffer(&d1, 0, &s1, 0, 16).unwrap();
+            l.close().unwrap();
+            let _ = q1.execute_command_lists(&mut [&mut *l]);
+        });
+        let seen_pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let sp = seen_pending.clone();
+        submit(move || {
+            sp.store(
+                d3d12_metal::metal::queue::has_pending_cbs(),
+                std::sync::atomic::Ordering::SeqCst,
+            );
+        });
+        gate.wait();
+        flush();
+        assert!(
+            !seen_pending.load(std::sync::atomic::Ordering::SeqCst),
+            "pending CBs from an earlier queue_op must be flushed before a subsequent non-queue_op encoding job runs"
+        );
+        q.wait_idle();
+        assert_eq!(unsafe { *(dst.cpu_ptr().unwrap() as *const u32) }, 0xCAFE_BABE);
     }
 }

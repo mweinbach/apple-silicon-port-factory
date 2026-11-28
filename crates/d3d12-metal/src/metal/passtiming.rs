@@ -383,9 +383,28 @@ impl PassLog {
     /// `t_ecl`: [`mach_now`] when the app called ExecuteCommandLists; the
     /// commit time is taken now.
     pub fn submitted(&mut self, t_ecl: u64, queue: u8, wait: u8) {
+        self.submitted_with_commit(t_ecl, mach_now(), queue, wait);
+    }
+
+    /// Like [`Self::submitted`], but leaves `t_commit` unstamped (`0`) until the
+    /// buffered command buffer is actually committed via [`Self::stamp_commit`].
+    pub fn submitted_deferred(&mut self, t_ecl: u64, queue: u8, wait: u8) {
+        self.submitted_with_commit(t_ecl, 0, queue, wait);
+    }
+
+    /// Record the actual `MTL4CommandQueue::commit:count:` timestamp if this log
+    /// was deferred during submit coalescing.
+    #[inline]
+    pub fn stamp_commit(&mut self, t_commit: u64) {
+        if self.t_commit == 0 {
+            self.t_commit = t_commit;
+        }
+    }
+
+    fn submitted_with_commit(&mut self, t_ecl: u64, t_commit: u64, queue: u8, wait: u8) {
         self.ord = LIST_ORD.fetch_add(1, Ordering::Relaxed);
         self.t_ecl = t_ecl;
-        self.t_commit = mach_now();
+        self.t_commit = t_commit;
         self.queue = queue;
         self.wait = wait;
         let frame = SUBMIT_FRAME.load(Ordering::Acquire);
@@ -845,14 +864,15 @@ fn resolve_slice_into(
                 if !isolate_copy_q {
                     a.list_gap += gap;
                 }
+                let tc = if t_commit != 0 { t_commit } else { t_ecl };
                 let sa = a.subs.entry((ord, queue, wait)).or_default();
                 sa.n += 1;
-                sa.ecl_commit += dns(t_commit, t_ecl).max(0) as u64;
-                sa.commit_start += dns(s, t_commit) as i64;
+                sa.ecl_commit += dns(tc, t_ecl).max(0) as u64;
+                sa.commit_start += dns(s, tc) as i64;
                 if gap > 0 {
                     sa.n_gap += 1;
                     sa.gap += gap;
-                    sa.commit_vs_idle += dns(t_commit, prev_end) as i64;
+                    sa.commit_vs_idle += dns(tc, prev_end) as i64;
                 }
             }
             Some(pk) => {
