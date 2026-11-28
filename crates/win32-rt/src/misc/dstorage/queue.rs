@@ -343,7 +343,9 @@ struct CopySlot {
 }
 
 struct CopyUploader {
-    queue: MtlQueue,
+    /// Heap-pinned because `d3d12_metal::metal::queue::Queue` registers its
+    /// `&self` address in a global active-queue table and unregisters it on drop.
+    queue: Box<MtlQueue>,
     staging_ring: Arc<MtlResource>,
     ring_cpu: *mut u8,
     seg_cap: usize,
@@ -359,7 +361,7 @@ unsafe impl Send for CopyUploader {}
 
 impl CopyUploader {
     fn new() -> Result<Self, i32> {
-        let queue = MtlQueue::new(ListType::Copy, "DirectStorage copy").ok_or(E_FAIL)?;
+        let queue = Box::new(MtlQueue::new(ListType::Copy, "DirectStorage copy").ok_or(E_FAIL)?);
         let requested = STAGING_BUFFER_SIZE.load(Ordering::Relaxed) as u64;
         let ring_bytes = requested.clamp(MIN_RING_BYTES, MAX_RING_BYTES);
         let seg_cap = ((ring_bytes as usize) / RING_SLOTS).next_multiple_of(4096);
@@ -1038,23 +1040,38 @@ impl CopyUploader {
 
         Ok(())
     }
-}
-
-impl Drop for CopyUploader {
-    fn drop(&mut self) {
+    /// Wait for every asynchronously submitted GPU copy to finish before releasing
+    /// the persistent staging ring, overflow upload buffers, and command allocators.
+    fn drain_and_wait_idle(&mut self) {
         for slot in &mut self.slots {
             if slot.open {
                 let _ = slot.cl.close();
                 slot.open = false;
             }
         }
-        self.queue.wait_idle();
+        let has_pending = self.last_submitted_v != 0
+            || self.slots.iter().any(|s| s.pending_v != 0 || !s.overflow.is_empty());
+        if has_pending {
+            self.queue.wait_idle();
+            if self.last_submitted_v != 0
+                && self.queue.timeline.completed() < self.last_submitted_v
+            {
+                self.queue.timeline.wait_cpu(self.last_submitted_v, u64::MAX);
+            }
+            self.last_submitted_v = 0;
+        }
         for slot in &mut self.slots {
             slot.overflow.clear();
             slot.overflow_bytes = 0;
             slot.pending_v = 0;
             slot.cursor = 0;
         }
+    }
+}
+
+impl Drop for CopyUploader {
+    fn drop(&mut self) {
+        self.drain_and_wait_idle();
     }
 }
 
@@ -2018,7 +2035,13 @@ impl QueueState {
         // past the `closed` check when `shutdown()` began cannot leave behind a
         // stale entry in the process-wide custom decompression queue.
         custom_decomp_state().cancel_pending_for_queue(self);
-        *self.uploader.lock().unwrap() = None;
+        // Drain and wait for all asynchronously submitted GPU copies before
+        // dropping the staging ring, overflow buffers, and command allocators.
+        let mut up_guard = self.uploader.lock().unwrap();
+        if let Some(ref mut uploader) = *up_guard {
+            uploader.drain_and_wait_idle();
+        }
+        *up_guard = None;
     }
 
     fn execute_submit(self: &Arc<Self>) {

@@ -2334,11 +2334,36 @@ fn dstorage_staging_ring_wraparound_and_overflow_gpu_readback() {
             assert_eq!(landed, *plain, "ring/overflow GPU chunk {i} mismatch");
         }
 
+        // Verify Close() after a trailing GPU upload without an explicit status/fence
+        // wait drains outstanding GPU copies cleanly before tearing down staging buffers.
+        let (off, ref plain, ref comp) = chunks[4];
+        let mut trailing_req = DSTORAGE_REQUEST {
+            options: DSTORAGE_REQUEST_OPTIONS::new(
+                DSTORAGE_COMPRESSION_FORMAT_GDEFLATE,
+                DSTORAGE_REQUEST_SOURCE_MEMORY,
+                DSTORAGE_REQUEST_DESTINATION_BUFFER,
+            ),
+            source: [0u8; 24],
+            destination: [0u8; 40],
+            uncompressed_size: plain.len() as u32,
+            _pad0: 0,
+            cancellation_tag: 99,
+            name: std::ptr::null(),
+        };
+        trailing_req.source[0..8].copy_from_slice(&(comp.as_ptr() as u64).to_le_bytes());
+        trailing_req.source[8..12].copy_from_slice(&(comp.len() as u32).to_le_bytes());
+        trailing_req.destination[0..8].copy_from_slice(&(gpu_buf as u64).to_le_bytes());
+        trailing_req.destination[8..16].copy_from_slice(&off.to_le_bytes());
+        trailing_req.destination[16..20].copy_from_slice(&(plain.len() as u32).to_le_bytes());
+        queue_enqueue_request(q, &trailing_req);
+        queue_submit(q);
+        queue_close(q);
+
         // Restore default 32 MiB staging buffer size.
         assert_eq!(set_staging(factory, 32 * 1024 * 1024), S_OK);
+        com_release(q);
         Obj::release(fence_obj);
         crate::d3d12::com::com_release(gpu_buf);
-        com_release(q);
         com_release(factory);
     }
 }
