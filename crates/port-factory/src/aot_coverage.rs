@@ -46,21 +46,32 @@ pub struct ModuleStaticCoverage {
     pub catalog_unmapped_instructions: u64,
     pub arm64_lowered_instructions: Option<u64>,
     pub non_arm64_instructions: Option<u64>,
+    pub unread_ranges: u64,
+    pub unread_range_samples: Vec<String>,
 }
 
 impl ModuleStaticCoverage {
     pub fn catalog_mapped_pct(&self) -> f64 {
-        pct(self.catalog_mapped_instructions, self.active_instructions)
+        if self.active_instructions == 0 && self.unread_ranges > 0 {
+            0.0
+        } else {
+            pct(self.catalog_mapped_instructions, self.active_instructions)
+        }
     }
 
     pub fn arm64_lowered_pct(&self) -> Option<f64> {
-        self.arm64_lowered_instructions
-            .map(|n| pct(n, self.active_instructions))
+        if self.active_instructions == 0 && self.unread_ranges > 0 {
+            self.arm64_lowered_instructions.map(|_| 0.0)
+        } else {
+            self.arm64_lowered_instructions
+                .map(|n| pct(n, self.active_instructions))
+        }
     }
 
     pub fn residual_count(&self) -> u64 {
         self.catalog_unmapped_instructions
             .max(self.non_arm64_instructions.unwrap_or(0))
+            .max(self.unread_ranges)
     }
 }
 
@@ -88,17 +99,31 @@ pub struct StaticCoverageReport {
     pub catalog_unmapped_instructions: u64,
     pub arm64_lowered_instructions: Option<u64>,
     pub non_arm64_instructions: Option<u64>,
+    pub unread_ranges: u64,
+    pub unread_range_samples: Vec<String>,
     pub residuals: Vec<StaticResidualGroup>,
 }
 
 impl StaticCoverageReport {
     pub fn catalog_mapped_pct(&self) -> f64 {
-        pct(self.catalog_mapped_instructions, self.active_instructions)
+        if self.active_instructions == 0 && self.has_incomplete_scan() {
+            0.0
+        } else {
+            pct(self.catalog_mapped_instructions, self.active_instructions)
+        }
     }
 
     pub fn arm64_lowered_pct(&self) -> Option<f64> {
-        self.arm64_lowered_instructions
-            .map(|n| pct(n, self.active_instructions))
+        if self.active_instructions == 0 && self.has_incomplete_scan() {
+            self.arm64_lowered_instructions.map(|_| 0.0)
+        } else {
+            self.arm64_lowered_instructions
+                .map(|n| pct(n, self.active_instructions))
+        }
+    }
+
+    pub fn has_incomplete_scan(&self) -> bool {
+        self.unread_ranges > 0 || !self.skipped.is_empty()
     }
 
     pub fn has_catalog_gaps(&self) -> bool {
@@ -110,7 +135,7 @@ impl StaticCoverageReport {
     }
 
     pub fn has_gaps(&self) -> bool {
-        self.has_catalog_gaps()
+        self.has_catalog_gaps() || self.has_incomplete_scan()
     }
 }
 
@@ -177,16 +202,27 @@ pub struct RuntimeReportSummary {
     pub top_sites: Vec<RuntimeFallbackSite>,
     pub top_jit_compiles: Vec<RuntimeJitSite>,
     pub by_module: Vec<RuntimeModuleResiduals>,
+    /// True when `top_sites` or `top_jit_compiles` was truncated by the producer's top-N cap,
+    /// making `by_module` a sampled lower bound rather than a complete per-module total.
+    pub by_module_is_sampled: bool,
+    pub sampled_fallback_steps: u64,
+    pub unattributed_fallback_steps: u64,
+    pub sampled_jit_compiles: u64,
+    pub unattributed_jit_compiles: u64,
 }
 
 impl RuntimeReportSummary {
-    pub fn non_aot_insns(&self) -> u64 {
-        self.runtime_jit_insns
-            .saturating_add(self.interp_fast_steps)
+    pub fn total_interp_steps(&self) -> u64 {
+        self.interp_fast_steps
             .saturating_add(self.interp_generic_steps)
             .saturating_add(self.interp_mmx_steps)
             .saturating_add(self.interp_trap_steps)
             .saturating_add(self.soft_fp_steps)
+    }
+
+    pub fn non_aot_insns(&self) -> u64 {
+        self.runtime_jit_insns
+            .saturating_add(self.total_interp_steps())
     }
 
     pub fn total_executed_insns(&self) -> u64 {
@@ -266,6 +302,12 @@ pub struct AotCoverageReport {
 }
 
 impl AotCoverageReport {
+    pub fn has_incomplete_scan(&self) -> bool {
+        self.static_cov
+            .as_ref()
+            .is_some_and(|s| s.has_incomplete_scan())
+    }
+
     pub fn has_catalog_gaps(&self) -> bool {
         self.static_cov.as_ref().is_some_and(|s| s.has_catalog_gaps())
     }
@@ -279,9 +321,10 @@ impl AotCoverageReport {
             || self.frame_breakdown.as_ref().is_some_and(|f| f.has_gaps())
     }
 
-    /// True if any static catalog-unmapped instruction or any runtime non-AOT fallback/JIT compile exists.
+    /// True if any static scan is incomplete, any static catalog-unmapped instruction exists,
+    /// or any runtime non-AOT fallback/JIT compile exists.
     pub fn has_gaps(&self) -> bool {
-        self.has_catalog_gaps() || self.has_runtime_gaps()
+        self.has_incomplete_scan() || self.has_catalog_gaps() || self.has_runtime_gaps()
     }
 
     /// True if [`Self::has_gaps`] is true OR any linear-`.pdata` non-Arm64 lowering form exists.
@@ -399,8 +442,9 @@ fn analyze_static_paths(paths: &[PathBuf], only_substr: Option<&str>) -> Result<
     }
 
     modules.sort_by(|a, b| {
-        b.catalog_unmapped_instructions
-            .cmp(&a.catalog_unmapped_instructions)
+        b.unread_ranges
+            .cmp(&a.unread_ranges)
+            .then_with(|| b.catalog_unmapped_instructions.cmp(&a.catalog_unmapped_instructions))
             .then_with(|| b.non_arm64_instructions.unwrap_or(0).cmp(&a.non_arm64_instructions.unwrap_or(0)))
             .then_with(|| b.active_instructions.cmp(&a.active_instructions))
             .then_with(|| a.module.cmp(&b.module))
@@ -412,6 +456,16 @@ fn analyze_static_paths(paths: &[PathBuf], only_substr: Option<&str>) -> Result<
     let active_instructions: u64 = modules.iter().map(|m| m.active_instructions).sum();
     let catalog_mapped_instructions: u64 = modules.iter().map(|m| m.catalog_mapped_instructions).sum();
     let catalog_unmapped_instructions: u64 = modules.iter().map(|m| m.catalog_unmapped_instructions).sum();
+    let unread_ranges: u64 = modules.iter().map(|m| m.unread_ranges).sum();
+    let mut unread_range_samples = Vec::new();
+    for m in &modules {
+        for s in &m.unread_range_samples {
+            if unread_range_samples.len() >= MAX_SAMPLE_SITES_PER_GROUP * 2 {
+                break;
+            }
+            unread_range_samples.push(s.clone());
+        }
+    }
     let arm64_lowered_instructions = has_lowering_check.then(|| {
         modules
             .iter()
@@ -456,6 +510,8 @@ fn analyze_static_paths(paths: &[PathBuf], only_substr: Option<&str>) -> Result<
         catalog_unmapped_instructions,
         arm64_lowered_instructions,
         non_arm64_instructions,
+        unread_ranges,
+        unread_range_samples,
         residuals: residual_list,
     })
 }
@@ -497,13 +553,25 @@ fn scan_pe_static_coverage(
 ) -> Result<ModuleStaticCoverage> {
     let pe = Pe::parse(data).with_context(|| format!("parse PE {module}"))?;
     let image_base = pe.headers.image_base;
-    let pdata = pe.runtime_functions().unwrap_or_default();
+    let pdata = pe
+        .runtime_functions()
+        .with_context(|| format!("parse .pdata of {module}"))?;
 
     let mut ranges: Vec<(u32, u32)> = Vec::new();
+    let mut unread_ranges = 0u64;
+    let mut unread_range_samples: Vec<String> = Vec::new();
     if !pdata.is_empty() {
         for rf in &pdata {
             if rf.end_rva > rf.begin_rva {
                 ranges.push((rf.begin_rva, rf.end_rva));
+            } else if rf.begin_rva > rf.end_rva {
+                unread_ranges += 1;
+                if unread_range_samples.len() < MAX_SAMPLE_SITES_PER_GROUP {
+                    unread_range_samples.push(format!(
+                        "{module}+0x{:x}..0x{:x} (invalid .pdata range)",
+                        rf.begin_rva, rf.end_rva
+                    ));
+                }
             }
         }
         ranges.sort_unstable_by_key(|&(b, _)| b);
@@ -531,8 +599,15 @@ fn scan_pe_static_coverage(
         }
         last_end = end_rva;
         let len = (end_rva - start) as usize;
-        let Ok(bytes) = pe.bytes_at(start, len) else {
-            continue;
+        let bytes = match pe.bytes_at(start, len) {
+            Ok(b) => b,
+            Err(e) => {
+                unread_ranges += 1;
+                if unread_range_samples.len() < MAX_SAMPLE_SITES_PER_GROUP {
+                    unread_range_samples.push(format!("{module}+0x{start:x}..0x{end_rva:x} ({e})"));
+                }
+                continue;
+            }
         };
 
         let mut dec = Decoder::with_ip(64, bytes, image_base + start as u64, DecoderOptions::NONE);
@@ -608,6 +683,8 @@ fn scan_pe_static_coverage(
         catalog_unmapped_instructions,
         arm64_lowered_instructions: has_lowering_check.then_some(arm64_lowered_instructions),
         non_arm64_instructions: has_lowering_check.then_some(non_arm64_instructions),
+        unread_ranges,
+        unread_range_samples,
     })
 }
 
@@ -789,6 +866,27 @@ pub fn parse_runtime_report_str(path_label: &str, raw: &str) -> Result<RuntimeRe
             .then_with(|| a.module.cmp(&b.module))
     });
 
+    let runtime_jit_compiles = get_u64(Some(fb), "runtime_jit_compiles");
+    let interp_fast_steps = get_u64(Some(fb), "interp_fast_steps");
+    let interp_generic_steps = get_u64(Some(fb), "interp_generic_steps");
+    let interp_mmx_steps = get_u64(Some(fb), "interp_mmx_steps");
+    let interp_trap_steps = get_u64(Some(fb), "interp_trap_steps");
+    let soft_fp_steps = get_u64(Some(fb), "soft_fp_steps");
+    let total_interp_steps = interp_fast_steps
+        .saturating_add(interp_generic_steps)
+        .saturating_add(interp_mmx_steps)
+        .saturating_add(interp_trap_steps)
+        .saturating_add(soft_fp_steps);
+    let sampled_fallback_steps: u64 = top_sites
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.count));
+    let sampled_jit_compiles: u64 = top_jit_compiles
+        .iter()
+        .fold(0u64, |acc, s| acc.saturating_add(s.count));
+    let unattributed_fallback_steps = total_interp_steps.saturating_sub(sampled_fallback_steps);
+    let unattributed_jit_compiles = runtime_jit_compiles.saturating_sub(sampled_jit_compiles);
+    let by_module_is_sampled = unattributed_fallback_steps > 0 || unattributed_jit_compiles > 0;
+
     Ok(RuntimeReportSummary {
         path: path_label.to_string(),
         exe: get_str(target, "exe"),
@@ -812,18 +910,23 @@ pub fn parse_runtime_report_str(path_label: &str, raw: &str) -> Result<RuntimeRe
         strict_mode: get_str(Some(fb), "strict_mode"),
         aot_insns: get_u64(Some(fb), "aot_insns"),
         runtime_jit_insns: get_u64(Some(fb), "runtime_jit_insns"),
-        runtime_jit_compiles: get_u64(Some(fb), "runtime_jit_compiles"),
-        interp_fast_steps: get_u64(Some(fb), "interp_fast_steps"),
-        interp_generic_steps: get_u64(Some(fb), "interp_generic_steps"),
-        interp_mmx_steps: get_u64(Some(fb), "interp_mmx_steps"),
-        interp_trap_steps: get_u64(Some(fb), "interp_trap_steps"),
-        soft_fp_steps: get_u64(Some(fb), "soft_fp_steps"),
+        runtime_jit_compiles,
+        interp_fast_steps,
+        interp_generic_steps,
+        interp_mmx_steps,
+        interp_trap_steps,
+        soft_fp_steps,
         total_fallbacks: get_u64(Some(fb), "total_fallbacks"),
         runtime_jit_reasons,
         top_mnemonics,
         top_sites,
         top_jit_compiles,
         by_module,
+        by_module_is_sampled,
+        sampled_fallback_steps,
+        unattributed_fallback_steps,
+        sampled_jit_compiles,
+        unattributed_jit_compiles,
     })
 }
 
@@ -1077,10 +1180,31 @@ pub fn format_aot_coverage_report(rep: &AotCoverageReport) -> String {
             );
         }
 
+        if st.has_incomplete_scan() {
+            let _ = writeln!(
+                out,
+                "  Static Scan     : INCOMPLETE (unread_ranges={}, skipped_files={})",
+                st.unread_ranges,
+                st.skipped.len()
+            );
+            if !st.unread_range_samples.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "  Unread Samples  : {}",
+                    st.unread_range_samples.join("; ")
+                );
+            }
+            for (path, err) in st.skipped.iter().take(rep.max_residuals) {
+                let _ = writeln!(out, "    skipped: {path} ({err})");
+            }
+        }
+
         if st.residuals.is_empty() {
-            let _ = writeln!(out, "  Static Residuals: 0 (100% static AOT mapped)");
+            if !st.has_incomplete_scan() {
+                let _ = writeln!(out, "  Static Residuals: 0 (100% static AOT mapped)");
+            }
         } else {
-            if st.catalog_unmapped_instructions == 0 {
+            if st.catalog_unmapped_instructions == 0 && !st.has_incomplete_scan() {
                 let _ = writeln!(
                     out,
                     "  Static Catalog  : 100.0000% mapped (0 unmapped); {} linear-.pdata non-Arm64 forms (may include inline jump-table/data bytes)",
@@ -1147,20 +1271,49 @@ pub fn format_aot_coverage_report(rep: &AotCoverageReport) -> String {
             let _ = writeln!(out, "  JIT Reasons  : {}", parts.join(", "));
         }
         if !rt.by_module.is_empty() {
-            let _ = writeln!(out, "  Residuals by Module:");
+            if rt.by_module_is_sampled {
+                let _ = writeln!(
+                    out,
+                    "  Residuals by Module (sampled lower bound from top {} fallback / {} JIT sites; unattributed: {} fallback steps, {} JIT compiles):",
+                    rt.top_sites.len(),
+                    rt.top_jit_compiles.len(),
+                    rt.unattributed_fallback_steps,
+                    rt.unattributed_jit_compiles
+                );
+            } else {
+                let _ = writeln!(out, "  Residuals by Module (complete across all reported sites):");
+            }
+            let fb_label = if rt.by_module_is_sampled {
+                "sampled_fallbacks"
+            } else {
+                "fallbacks"
+            };
+            let jit_label = if rt.by_module_is_sampled {
+                "sampled_jit_compiles"
+            } else {
+                "jit_compiles"
+            };
             for m in &rt.by_module {
                 let reasons: Vec<String> = m.reasons.iter().map(|(k, v)| format!("{k}:{v}")).collect();
                 let _ = writeln!(
                     out,
-                    "    {:<36} fallbacks={:<8} ({} sites)  jit_compiles={:<6} ({} sites)  [{}]",
+                    "    {:<36} {}={:<8} ({} sites)  {}={:<6} ({} sites)  [{}]",
                     m.module,
+                    fb_label,
                     m.fallback_steps,
                     m.fallback_sites,
+                    jit_label,
                     m.jit_compiles,
                     m.jit_compile_sites,
                     reasons.join(", ")
                 );
             }
+        } else if rt.by_module_is_sampled {
+            let _ = writeln!(
+                out,
+                "  Residuals by Module: unavailable (unattributed: {} fallback steps, {} JIT compiles)",
+                rt.unattributed_fallback_steps, rt.unattributed_jit_compiles
+            );
         }
         if !rt.top_jit_compiles.is_empty() {
             let shown = rt.top_jit_compiles.len().min(rep.max_residuals);
@@ -1268,7 +1421,17 @@ pub fn aot_coverage_data_json(rep: &AotCoverageReport) -> JsonValue {
                         .u64("active_instructions", m.active_instructions)
                         .u64("catalog_mapped_instructions", m.catalog_mapped_instructions)
                         .u64("catalog_unmapped_instructions", m.catalog_unmapped_instructions)
-                        .f64("catalog_mapped_pct", m.catalog_mapped_pct());
+                        .f64("catalog_mapped_pct", m.catalog_mapped_pct())
+                        .u64("unread_ranges", m.unread_ranges)
+                        .val(
+                            "unread_range_samples",
+                            JsonValue::Array(
+                                m.unread_range_samples
+                                    .iter()
+                                    .map(|s| JsonValue::Str(s.clone()))
+                                    .collect(),
+                            ),
+                        );
                     if let Some(n) = m.arm64_lowered_instructions {
                         o = o.u64("arm64_lowered_instructions", n);
                     }
@@ -1318,6 +1481,17 @@ pub fn aot_coverage_data_json(rep: &AotCoverageReport) -> JsonValue {
                 .u64("catalog_mapped_instructions", st.catalog_mapped_instructions)
                 .u64("catalog_unmapped_instructions", st.catalog_unmapped_instructions)
                 .f64("catalog_mapped_pct", st.catalog_mapped_pct())
+                .u64("unread_ranges", st.unread_ranges)
+                .bool("has_incomplete_scan", st.has_incomplete_scan())
+                .val(
+                    "unread_range_samples",
+                    JsonValue::Array(
+                        st.unread_range_samples
+                            .iter()
+                            .map(|s| JsonValue::Str(s.clone()))
+                            .collect(),
+                    ),
+                )
                 .usize("residual_groups_total", st.residuals.len())
                 .val("modules", JsonValue::Array(modules))
                 .val("residuals", JsonValue::Array(residuals))
@@ -1351,10 +1525,11 @@ pub fn aot_coverage_data_json(rep: &AotCoverageReport) -> JsonValue {
                         .collect();
                     JsonObj::new()
                         .str("module", m.module.clone())
-                        .u64("fallback_steps", m.fallback_steps)
-                        .usize("fallback_sites", m.fallback_sites)
-                        .u64("jit_compiles", m.jit_compiles)
-                        .usize("jit_compile_sites", m.jit_compile_sites)
+                        .bool("is_sampled_lower_bound", rt.by_module_is_sampled)
+                        .u64("sampled_fallback_steps", m.fallback_steps)
+                        .usize("sampled_fallback_sites", m.fallback_sites)
+                        .u64("sampled_jit_compiles", m.jit_compiles)
+                        .usize("sampled_jit_compile_sites", m.jit_compile_sites)
                         .val("reasons", JsonValue::Array(reasons))
                         .build()
                 })
@@ -1415,6 +1590,11 @@ pub fn aot_coverage_data_json(rep: &AotCoverageReport) -> JsonValue {
                 .u64("interp_trap_steps", rt.interp_trap_steps)
                 .u64("soft_fp_steps", rt.soft_fp_steps)
                 .u64("total_fallbacks", rt.total_fallbacks)
+                .bool("by_module_is_sampled", rt.by_module_is_sampled)
+                .u64("sampled_fallback_steps", rt.sampled_fallback_steps)
+                .u64("unattributed_fallback_steps", rt.unattributed_fallback_steps)
+                .u64("sampled_jit_compiles", rt.sampled_jit_compiles)
+                .u64("unattributed_jit_compiles", rt.unattributed_jit_compiles)
                 .val("by_module", JsonValue::Array(by_mod))
                 .val("top_jit_compiles", JsonValue::Array(jit_sites))
                 .val("top_sites", JsonValue::Array(sites))
@@ -1481,6 +1661,7 @@ pub fn aot_coverage_data_json(rep: &AotCoverageReport) -> JsonValue {
 
     JsonObj::new()
         .bool("has_gaps", rep.has_gaps())
+        .bool("has_incomplete_scan", rep.has_incomplete_scan())
         .bool("has_catalog_gaps", rep.has_catalog_gaps())
         .bool("has_lowering_gaps", rep.has_lowering_gaps())
         .bool("has_runtime_gaps", rep.has_runtime_gaps())
@@ -1574,6 +1755,45 @@ mod tests {
         assert_eq!(res2[0].catalog_tier, "UNMAPPED");
         assert_eq!(res2[0].count, 2);
         assert_eq!(res2[0].sample_sites, vec!["gap.dll+0x1003", "gap.dll+0x1009"]);
+
+        // 3. Truncated PE whose `.text` raw section extends past EOF must mark the scan
+        //    incomplete, report 0% (never 100%), and fail strict verification.
+        let mut trunc_pe = build_synthetic_pe(&clean_code);
+        trunc_pe.truncate(0x200);
+        let (cov3, _res3) = scan_pe_static_coverage_bytes("trunc.dll", &trunc_pe).unwrap();
+        assert_eq!(cov3.active_instructions, 0);
+        assert_eq!(cov3.unread_ranges, 1);
+        assert_eq!(cov3.unread_range_samples.len(), 1);
+        assert!((cov3.catalog_mapped_pct() - 0.0).abs() < 1e-6);
+        let static_rep = StaticCoverageReport {
+            has_lowering_check: false,
+            modules: vec![cov3],
+            skipped: Vec::new(),
+            total_instructions: 0,
+            trap_boundary_instructions: 0,
+            active_instructions: 0,
+            catalog_mapped_instructions: 0,
+            catalog_unmapped_instructions: 0,
+            arm64_lowered_instructions: None,
+            non_arm64_instructions: None,
+            unread_ranges: 1,
+            unread_range_samples: vec!["trunc.dll+0x1000..0x1007 (out of bounds)".to_string()],
+            residuals: Vec::new(),
+        };
+        assert!(static_rep.has_incomplete_scan());
+        assert!(static_rep.has_gaps());
+        assert!((static_rep.catalog_mapped_pct() - 0.0).abs() < 1e-6);
+        let rep = AotCoverageReport {
+            static_cov: Some(static_rep),
+            runtime_report: None,
+            frame_breakdown: None,
+            aot_cache: None,
+            max_residuals: 16,
+        };
+        assert!(rep.has_gaps());
+        let txt = format_aot_coverage_report(&rep);
+        assert!(txt.contains("INCOMPLETE"), "expected INCOMPLETE marker in:\n{txt}");
+        assert!(!txt.contains("100% static AOT mapped"));
     }
 
     #[test]
@@ -1638,12 +1858,67 @@ mod tests {
         assert_eq!(res.non_aot_insns(), 1000);
         assert_eq!(res.total_executed_insns(), 10000);
         assert!((res.runtime_aot_hit_pct() - 90.0).abs() < 1e-6);
+        assert!(!res.by_module_is_sampled);
+        assert_eq!(res.sampled_fallback_steps, 250);
+        assert_eq!(res.unattributed_fallback_steps, 0);
+        assert_eq!(res.sampled_jit_compiles, 3);
+        assert_eq!(res.unattributed_jit_compiles, 0);
         assert_eq!(res.by_module.len(), 3);
         assert_eq!(res.by_module[0].module, "foo.dll");
         assert_eq!(res.by_module[0].fallback_steps, 200);
         assert_eq!(res.by_module[0].jit_compiles, 2);
         assert_eq!(res.by_module[1].module, "bar.dll");
         assert_eq!(res.by_module[2].module, "game.exe");
+
+        // Top-site truncation: producer capped top_sites / top_jit_compiles below totals.
+        let sampled_json = r#"{
+          "schema_version": 1,
+          "target": {"exe": "game.exe", "manifest": ""},
+          "exit": {"kind": "clean_exit", "code": 0, "frames_presented": 120, "elapsed_ms": 2000},
+          "tiers": {"exec_mode": "auto", "aot_active": true, "aot_kills": 0, "aot_revived": 0, "decoded_interp_blocks": 50, "jit_blocks_compiled": 9},
+          "aot_fallbacks": {
+            "strict_mode": "report",
+            "aot_insns": 10000,
+            "runtime_jit_insns": 500,
+            "runtime_jit_compiles": 9,
+            "interp_fast_steps": 423,
+            "interp_generic_steps": 0,
+            "interp_mmx_steps": 0,
+            "interp_trap_steps": 0,
+            "soft_fp_steps": 0,
+            "total_fallbacks": 432,
+            "runtime_jit_reasons": [{"reason": "aot_miss", "count": 9}],
+            "top_mnemonics": [{"mnemonic": "mov", "count": 88}],
+            "top_sites": [
+              {"location": "foo.dll+0x1234", "ip": 4096, "kind": "interp_fast", "mnemonic": "mov", "count": 88}
+            ],
+            "top_jit_compiles": [
+              {"location": "foo.dll+0x2000", "ip": 12288, "reason": "aot_miss", "count": 3}
+            ]
+          }
+        }"#;
+        let sampled = parse_runtime_report_str("sampled.json", sampled_json).unwrap();
+        assert!(sampled.by_module_is_sampled);
+        assert_eq!(sampled.sampled_fallback_steps, 88);
+        assert_eq!(sampled.unattributed_fallback_steps, 335);
+        assert_eq!(sampled.sampled_jit_compiles, 3);
+        assert_eq!(sampled.unattributed_jit_compiles, 6);
+        let rep = AotCoverageReport {
+            static_cov: None,
+            runtime_report: Some(sampled),
+            frame_breakdown: None,
+            aot_cache: None,
+            max_residuals: 16,
+        };
+        let txt = format_aot_coverage_report(&rep);
+        assert!(txt.contains("sampled lower bound"), "expected sampled label in:\n{txt}");
+        let jv = aot_coverage_data_json(&rep);
+        assert_eq!(
+            jv.get("runtime_report")
+                .and_then(|r| r.get("by_module_is_sampled"))
+                .and_then(JsonValue::as_bool),
+            Some(true)
+        );
     }
 
     #[test]

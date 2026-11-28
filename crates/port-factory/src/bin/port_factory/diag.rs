@@ -745,7 +745,9 @@ pub fn cmd_aot_coverage(args: &[String]) -> Result<i32> {
     if json {
         let data = port_factory::aot_coverage::aot_coverage_data_json(&report);
         let err_msg = (code != exit_codes::OK).then(|| {
-            if strict_arm64 && !report.has_gaps() {
+            if report.has_incomplete_scan() {
+                "static AOT coverage scan incomplete (unreadable PE ranges or skipped files) (--strict)".to_string()
+            } else if strict_arm64 && !report.has_gaps() {
                 "linear-.pdata non-Arm64 lowering residuals detected (--strict-arm64)".to_string()
             } else {
                 "AOT coverage gaps or runtime fallbacks detected (--strict)".to_string()
