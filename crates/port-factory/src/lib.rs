@@ -24,6 +24,7 @@
 
 pub mod anticheat;
 pub mod aot;
+pub mod aot_coverage;
 pub mod audit_game;
 pub mod bench;
 pub mod boot_triage;

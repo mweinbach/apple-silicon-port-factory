@@ -365,6 +365,10 @@ fn is_our_attr_vtable(vt: *const usize) -> bool {
     vt == attr_vtable().as_ptr()
         || vt == media_type_vtable().as_ptr()
         || vt == super::sample::sample_vtable().as_ptr()
+        || vt == super::events::media_event_vtable().as_ptr()
+        || vt == super::descriptors::stream_desc_vtable().as_ptr()
+        || vt == super::descriptors::pres_desc_vtable().as_ptr()
+        || vt == super::mft_enum::activate_vtable().as_ptr()
 }
 
 pub(super) unsafe fn qi_attr_common(

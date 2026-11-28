@@ -84,6 +84,7 @@ pub mod err {
     pub const ERROR_DIR_NOT_EMPTY: u32 = 145;
     pub const ERROR_BAD_ARGUMENTS: u32 = 160;
     pub const ERROR_ALREADY_EXISTS: u32 = 183;
+    pub const ERROR_BAD_EXE_FORMAT: u32 = 193;
     pub const ERROR_ENVVAR_NOT_FOUND: u32 = 203;
     pub const ERROR_MORE_DATA: u32 = 234;
     pub const ERROR_NO_MORE_ITEMS: u32 = 259;
