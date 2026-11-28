@@ -2523,7 +2523,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &["AW2_AUTO_PLAY_SCRIPT"],
         kind: KnobType::Path,
         default: "",
-        description: "Comma-separated frame:action[:hold_frames] scripted keyboard/XInput events driven on swapchain Present (e.g. '200:space:60,300:enter').",
+        description: "Comma-separated frame:action[:hold_frames] scripted keyboard/XInput events driven on swapchain Present (supports dual actions like '200:space:60', keyboard-only 'key_*', and gamepad-only 'pad_*').",
         affects_aot_key: false,
         crates: &["win32-rt"],
     },

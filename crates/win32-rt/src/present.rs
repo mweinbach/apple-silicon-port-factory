@@ -145,6 +145,132 @@ struct ScriptAction {
     right_trigger: u8,
     thumb_lx: i16,
     thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+}
+
+impl ScriptAction {
+    fn uses_gamepad(&self) -> bool {
+        self.buttons != 0
+            || self.left_trigger != 0
+            || self.right_trigger != 0
+            || self.thumb_lx != 0
+            || self.thumb_ly != 0
+            || self.thumb_rx != 0
+            || self.thumb_ry != 0
+    }
+}
+
+/// Map a keyboard-only `key_<name>` suffix to `(mac_keycode, optional_utf16_char)`.
+fn parse_script_key(key: &str) -> Option<(u16, Option<u16>)> {
+    let entry = match key {
+        "a" => (0x00, Some(b'a' as u16)),
+        "s" => (0x01, Some(b's' as u16)),
+        "d" => (0x02, Some(b'd' as u16)),
+        "f" => (0x03, Some(b'f' as u16)),
+        "h" => (0x04, Some(b'h' as u16)),
+        "g" => (0x05, Some(b'g' as u16)),
+        "z" => (0x06, Some(b'z' as u16)),
+        "x" => (0x07, Some(b'x' as u16)),
+        "c" => (0x08, Some(b'c' as u16)),
+        "v" => (0x09, Some(b'v' as u16)),
+        "b" => (0x0B, Some(b'b' as u16)),
+        "q" => (0x0C, Some(b'q' as u16)),
+        "w" => (0x0D, Some(b'w' as u16)),
+        "e" => (0x0E, Some(b'e' as u16)),
+        "r" => (0x0F, Some(b'r' as u16)),
+        "y" => (0x10, Some(b'y' as u16)),
+        "t" => (0x11, Some(b't' as u16)),
+        "1" => (0x12, Some(b'1' as u16)),
+        "2" => (0x13, Some(b'2' as u16)),
+        "3" => (0x14, Some(b'3' as u16)),
+        "4" => (0x15, Some(b'4' as u16)),
+        "6" => (0x16, Some(b'6' as u16)),
+        "5" => (0x17, Some(b'5' as u16)),
+        "9" => (0x19, Some(b'9' as u16)),
+        "7" => (0x1A, Some(b'7' as u16)),
+        "8" => (0x1C, Some(b'8' as u16)),
+        "0" => (0x1D, Some(b'0' as u16)),
+        "o" => (0x1F, Some(b'o' as u16)),
+        "u" => (0x20, Some(b'u' as u16)),
+        "i" => (0x22, Some(b'i' as u16)),
+        "p" => (0x23, Some(b'p' as u16)),
+        "enter" | "return" => (0x24, Some(0x0D)),
+        "l" => (0x25, Some(b'l' as u16)),
+        "j" => (0x26, Some(b'j' as u16)),
+        "k" => (0x28, Some(b'k' as u16)),
+        "n" => (0x2D, Some(b'n' as u16)),
+        "m" => (0x2E, Some(b'm' as u16)),
+        "tab" => (0x30, Some(0x09)),
+        "space" => (0x31, Some(0x20)),
+        "backspace" | "back" => (0x33, Some(0x08)),
+        "esc" | "escape" => (0x35, Some(0x1B)),
+        "shift" | "lshift" => (0x38, None),
+        "rshift" => (0x3C, None),
+        "alt" | "lalt" => (0x3A, None),
+        "ralt" => (0x3D, None),
+        "ctrl" | "lctrl" => (0x3B, None),
+        "rctrl" => (0x3E, None),
+        "f1" => (0x7A, None),
+        "f2" => (0x78, None),
+        "f3" => (0x63, None),
+        "f4" => (0x76, None),
+        "f5" => (0x60, None),
+        "f6" => (0x61, None),
+        "f7" => (0x62, None),
+        "f8" => (0x64, None),
+        "f9" => (0x65, None),
+        "f10" => (0x6D, None),
+        "f11" => (0x67, None),
+        "f12" => (0x6F, None),
+        "insert" | "ins" => (0x72, None),
+        "home" => (0x73, None),
+        "pageup" | "pgup" => (0x74, None),
+        "delete" | "del" => (0x75, None),
+        "end" => (0x77, None),
+        "pagedown" | "pgdn" => (0x79, None),
+        "left" => (0x7B, None),
+        "right" => (0x7C, None),
+        "down" => (0x7D, None),
+        "up" => (0x7E, None),
+        _ => return None,
+    };
+    Some(entry)
+}
+
+/// Map a gamepad-only `pad_<name>` suffix to XInput state fields
+/// `(buttons, lt, rt, lx, ly, rx, ry)`.
+fn parse_script_pad(pad: &str) -> Option<(u16, u8, u8, i16, i16, i16, i16)> {
+    use crate::misc::xinput1_4::btn;
+
+    let entry = match pad {
+        "a" => (btn::A, 0, 0, 0, 0, 0, 0),
+        "b" => (btn::B, 0, 0, 0, 0, 0, 0),
+        "x" => (btn::X, 0, 0, 0, 0, 0, 0),
+        "y" => (btn::Y, 0, 0, 0, 0, 0, 0),
+        "start" => (btn::START, 0, 0, 0, 0, 0, 0),
+        "back" | "select" | "view" => (btn::BACK, 0, 0, 0, 0, 0, 0),
+        "lb" | "l1" => (btn::LEFT_SHOULDER, 0, 0, 0, 0, 0, 0),
+        "rb" | "r1" => (btn::RIGHT_SHOULDER, 0, 0, 0, 0, 0, 0),
+        "ls" | "l3" => (btn::LEFT_THUMB, 0, 0, 0, 0, 0, 0),
+        "rs" | "r3" => (btn::RIGHT_THUMB, 0, 0, 0, 0, 0, 0),
+        "lt" | "l2" => (0, 255, 0, 0, 0, 0, 0),
+        "rt" | "r2" => (0, 0, 255, 0, 0, 0, 0),
+        "up" | "dup" | "dpad_up" => (btn::DPAD_UP, 0, 0, 0, 0, 0, 0),
+        "down" | "ddown" | "dpad_down" => (btn::DPAD_DOWN, 0, 0, 0, 0, 0, 0),
+        "left" | "dleft" | "dpad_left" => (btn::DPAD_LEFT, 0, 0, 0, 0, 0, 0),
+        "right" | "dright" | "dpad_right" => (btn::DPAD_RIGHT, 0, 0, 0, 0, 0, 0),
+        "ls_up" => (0, 0, 0, 0, i16::MAX, 0, 0),
+        "ls_down" => (0, 0, 0, 0, i16::MIN, 0, 0),
+        "ls_left" => (0, 0, 0, i16::MIN, 0, 0, 0),
+        "ls_right" => (0, 0, 0, i16::MAX, 0, 0, 0),
+        "rs_up" => (0, 0, 0, 0, 0, 0, i16::MAX),
+        "rs_down" => (0, 0, 0, 0, 0, 0, i16::MIN),
+        "rs_left" => (0, 0, 0, 0, 0, i16::MIN, 0),
+        "rs_right" => (0, 0, 0, 0, 0, i16::MAX, 0),
+        _ => return None,
+    };
+    Some(entry)
 }
 
 fn parse_input_script(script: &str) -> Vec<ScriptAction> {
@@ -178,29 +304,61 @@ fn parse_input_script(script: &str) -> Vec<ScriptAction> {
             None => DEFAULT_SCRIPT_HOLD_FRAMES,
         };
         let name = action_s.trim().to_ascii_lowercase();
-        let (mac_key, buttons, left_trigger, right_trigger, thumb_lx, thumb_ly) =
-            match name.as_str() {
-                "enter" => (Some((0x24, Some(0x0D))), btn::A, 0, 0, 0, 0),
-                "space" => (Some((0x31, Some(0x20))), btn::A, 0, 0, 0, 0),
-                "a" => (Some((0x24, Some(0x0D))), btn::A, 0, 0, 0, 0),
-                "esc" | "b" => (Some((0x35, Some(0x1B))), btn::B, 0, 0, 0, 0),
-                "x" => (Some((0x07, Some(b'x' as u16))), btn::X, 0, 0, 0, 0),
-                "y" => (Some((0x10, Some(b'y' as u16))), btn::Y, 0, 0, 0, 0),
-                "start" => (Some((0x24, Some(0x0D))), btn::START, 0, 0, 0, 0),
-                "back" | "select" | "tab" => (Some((0x30, Some(0x09))), btn::BACK, 0, 0, 0, 0),
-                "lb" => (Some((0x0C, Some(b'q' as u16))), btn::LEFT_SHOULDER, 0, 0, 0, 0),
-                "rb" => (Some((0x0E, Some(b'e' as u16))), btn::RIGHT_SHOULDER, 0, 0, 0, 0),
-                "lt" => (None, 0, 255, 0, 0, 0),
-                "rt" => (None, 0, 0, 255, 0, 0),
-                "up" => (Some((0x7E, None)), btn::DPAD_UP, 0, 0, 0, 0),
-                "down" => (Some((0x7D, None)), btn::DPAD_DOWN, 0, 0, 0, 0),
-                "left" => (Some((0x7B, None)), btn::DPAD_LEFT, 0, 0, 0, 0),
-                "right" => (Some((0x7C, None)), btn::DPAD_RIGHT, 0, 0, 0, 0),
-                "ls_up" => (Some((0x0D, None)), 0, 0, 0, 0, i16::MAX),
-                "ls_down" => (Some((0x01, None)), 0, 0, 0, 0, i16::MIN),
-                "ls_left" => (Some((0x00, None)), 0, 0, 0, i16::MIN, 0),
-                "ls_right" => (Some((0x02, None)), 0, 0, 0, i16::MAX, 0),
-                _ => continue,
+        let (mac_key, buttons, left_trigger, right_trigger, thumb_lx, thumb_ly, thumb_rx, thumb_ry) =
+            if let Some(key) = name.strip_prefix("key_") {
+                let Some(mk) = parse_script_key(key) else {
+                    continue;
+                };
+                (Some(mk), 0, 0, 0, 0, 0, 0, 0)
+            } else if let Some(pad) = name.strip_prefix("pad_") {
+                let Some((b, lt, rt, lx, ly, rx, ry)) = parse_script_pad(pad) else {
+                    continue;
+                };
+                (None, b, lt, rt, lx, ly, rx, ry)
+            } else {
+                match name.as_str() {
+                    "enter" => (Some((0x24, Some(0x0D))), btn::A, 0, 0, 0, 0, 0, 0),
+                    "space" => (Some((0x31, Some(0x20))), btn::A, 0, 0, 0, 0, 0, 0),
+                    "a" => (Some((0x24, Some(0x0D))), btn::A, 0, 0, 0, 0, 0, 0),
+                    "esc" | "b" => (Some((0x35, Some(0x1B))), btn::B, 0, 0, 0, 0, 0, 0),
+                    "x" => (Some((0x07, Some(b'x' as u16))), btn::X, 0, 0, 0, 0, 0, 0),
+                    "y" => (Some((0x10, Some(b'y' as u16))), btn::Y, 0, 0, 0, 0, 0, 0),
+                    "start" => (Some((0x24, Some(0x0D))), btn::START, 0, 0, 0, 0, 0, 0),
+                    "back" | "select" | "tab" => {
+                        (Some((0x30, Some(0x09))), btn::BACK, 0, 0, 0, 0, 0, 0)
+                    }
+                    "lb" => (
+                        Some((0x0C, Some(b'q' as u16))),
+                        btn::LEFT_SHOULDER,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ),
+                    "rb" => (
+                        Some((0x0E, Some(b'e' as u16))),
+                        btn::RIGHT_SHOULDER,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ),
+                    "lt" => (None, 0, 255, 0, 0, 0, 0, 0),
+                    "rt" => (None, 0, 0, 255, 0, 0, 0, 0),
+                    "up" => (Some((0x7E, None)), btn::DPAD_UP, 0, 0, 0, 0, 0, 0),
+                    "down" => (Some((0x7D, None)), btn::DPAD_DOWN, 0, 0, 0, 0, 0, 0),
+                    "left" => (Some((0x7B, None)), btn::DPAD_LEFT, 0, 0, 0, 0, 0, 0),
+                    "right" => (Some((0x7C, None)), btn::DPAD_RIGHT, 0, 0, 0, 0, 0, 0),
+                    "ls_up" => (Some((0x0D, None)), 0, 0, 0, 0, i16::MAX, 0, 0),
+                    "ls_down" => (Some((0x01, None)), 0, 0, 0, 0, i16::MIN, 0, 0),
+                    "ls_left" => (Some((0x00, None)), 0, 0, 0, i16::MIN, 0, 0, 0),
+                    "ls_right" => (Some((0x02, None)), 0, 0, 0, i16::MAX, 0, 0, 0),
+                    _ => continue,
+                }
             };
         out.push(ScriptAction {
             start,
@@ -212,6 +370,8 @@ fn parse_input_script(script: &str) -> Vec<ScriptAction> {
             right_trigger,
             thumb_lx,
             thumb_ly,
+            thumb_rx,
+            thumb_ry,
         });
     }
     out
@@ -221,6 +381,8 @@ fn combined_gamepad_at(actions: &[ScriptAction], frame: u32) -> crate::misc::xin
     let mut gp = crate::misc::xinput1_4::Gamepad::default();
     let mut lx: i32 = 0;
     let mut ly: i32 = 0;
+    let mut rx: i32 = 0;
+    let mut ry: i32 = 0;
     for a in actions {
         if a.start <= frame && frame < a.end {
             gp.buttons |= a.buttons;
@@ -228,19 +390,35 @@ fn combined_gamepad_at(actions: &[ScriptAction], frame: u32) -> crate::misc::xin
             gp.right_trigger = gp.right_trigger.max(a.right_trigger);
             lx += a.thumb_lx as i32;
             ly += a.thumb_ly as i32;
+            rx += a.thumb_rx as i32;
+            ry += a.thumb_ry as i32;
         }
     }
     gp.thumb_lx = lx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
     gp.thumb_ly = ly.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    gp.thumb_rx = rx.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+    gp.thumb_ry = ry.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
     gp
 }
 
-/// Generic scripted input runner (`PORT_INPUT_SCRIPT="900:down,960:enter:60"`).
+/// Generic scripted input runner (`PORT_INPUT_SCRIPT="900:key_space:4,1000:pad_ls_up:60"`).
+///
+/// Supports legacy dual-device actions (`enter`, `space`, `ls_up`, ...) as well as
+/// single-device keyboard-only (`key_*`) and XInput-only (`pad_*`) actions so titles
+/// that switch prompts or drop confirms on simultaneous keyboard + controller traffic
+/// can be driven cleanly.
 fn run_input_script_step(hwnd: usize, frame: u32, script: &str) {
     use crate::misc::xinput1_4::{self, DeviceInfo};
     use crate::user32::input::{self, NativeKey};
     input::force_focus_for_autoplay(hwnd);
-    if frame == 30 {
+    let actions = parse_input_script(script);
+    let connect_frame = actions
+        .iter()
+        .filter(|a| a.uses_gamepad())
+        .map(|a| a.start)
+        .min()
+        .map(|first| first.clamp(1, 30));
+    if connect_frame == Some(frame) {
         xinput1_4::backend_connect(
             0,
             DeviceInfo {
@@ -251,11 +429,12 @@ fn run_input_script_step(hwnd: usize, frame: u32, script: &str) {
             },
         );
     }
-    let actions = parse_input_script(script);
     let mut gamepad_changed = false;
     for a in &actions {
         if frame == a.start {
-            gamepad_changed = true;
+            if a.uses_gamepad() {
+                gamepad_changed = true;
+            }
             log::info!(
                 target: "d3d",
                 "input script: frame {frame} {} down (hold={})",
@@ -271,7 +450,9 @@ fn run_input_script_step(hwnd: usize, frame: u32, script: &str) {
                 });
             }
         } else if frame == a.end {
-            gamepad_changed = true;
+            if a.uses_gamepad() {
+                gamepad_changed = true;
+            }
             log::info!(target: "d3d", "input script: frame {frame} {} up", a.name);
             if let Some((mac, _)) = a.mac_key {
                 let still_held = actions.iter().any(|other| {
@@ -388,5 +569,128 @@ mod tests {
         // At frame 260, everything is released.
         let gp260 = combined_gamepad_at(&actions, 260);
         assert_eq!(gp260, crate::misc::xinput1_4::Gamepad::default());
+    }
+
+    #[test]
+    fn input_script_parses_single_device_key_and_pad_actions() {
+        use crate::misc::xinput1_4::btn;
+
+        let actions = parse_input_script(
+            "10:key_space:4, 12:key_w:8, 15:key_shift:3, 18:key_f5:2, 20:key_bogus:5, \
+             30:pad_ls_up:20, 30:pad_rt:10, 32:pad_a:5, 34:pad_rs_right:6, 35:pad_l3:4, 40:pad_bogus:5",
+        );
+        assert_eq!(actions.len(), 9);
+
+        // Keyboard-only actions carry mac_key and zero gamepad state.
+        for a in &actions[..4] {
+            assert!(a.mac_key.is_some(), "expected mac_key for {}", a.name);
+            assert!(!a.uses_gamepad(), "key_* action {} must not touch gamepad", a.name);
+        }
+        assert_eq!(actions[0].mac_key, Some((0x31, Some(0x20))));
+        assert_eq!(actions[1].mac_key, Some((0x0D, Some(b'w' as u16))));
+        assert_eq!(actions[2].mac_key, Some((0x38, None)));
+        assert_eq!(actions[3].mac_key, Some((0x60, None)));
+        assert_eq!(
+            combined_gamepad_at(&actions, 12),
+            crate::misc::xinput1_4::Gamepad::default()
+        );
+
+        // Gamepad-only actions carry zero mac_key and merge cleanly.
+        for a in &actions[4..] {
+            assert!(a.mac_key.is_none(), "pad_* action {} must not emit keyboard", a.name);
+            assert!(a.uses_gamepad(), "expected gamepad state for {}", a.name);
+        }
+        let gp35 = combined_gamepad_at(&actions, 35);
+        assert_eq!(gp35.buttons, btn::A | btn::LEFT_THUMB);
+        assert_eq!(gp35.right_trigger, 255);
+        assert_eq!(gp35.thumb_ly, i16::MAX);
+        assert_eq!(gp35.thumb_rx, i16::MAX);
+
+        let gp45 = combined_gamepad_at(&actions, 45);
+        assert_eq!(gp45.buttons, 0);
+        assert_eq!(gp45.right_trigger, 0);
+        assert_eq!(gp45.thumb_ly, i16::MAX);
+        assert_eq!(gp45.thumb_rx, 0);
+    }
+
+    #[test]
+    fn input_script_single_device_dispatch_isolates_keyboard_and_xinput() {
+        use crate::misc::xinput1_4::{self, btn, Gamepad, State, XInputGetState};
+        use crate::user32::input;
+
+        const ERROR_SUCCESS: u32 = 0;
+        const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
+
+        // Start from a clean disconnected controller and released keyboard state.
+        xinput1_4::backend_disconnect(0);
+        input::release_all_keys();
+
+        // 1. Keyboard-only script must NOT connect a virtual gamepad or update XInput.
+        let kb_only = "10:key_space:4";
+        for frame in 1..=35 {
+            run_input_script_step(0, frame, kb_only);
+            if frame == 10 {
+                assert!(input::async_down(0x20), "VK_SPACE should be down at frame 10");
+            } else if frame == 14 {
+                assert!(!input::async_down(0x20), "VK_SPACE should be released at frame 14");
+            }
+        }
+        let mut st = State::default();
+        assert_eq!(unsafe { XInputGetState(0, &mut st) }, ERROR_DEVICE_NOT_CONNECTED);
+
+        // 2. Mixed script: key_* transitions must NOT bump XInput packet number, and
+        //    pad_* transitions must NOT press keyboard keys.
+        let mixed = "40:key_space:4, 50:pad_ls_up:10, 50:pad_rt:5, 52:pad_a:3";
+        for frame in 1..=30 {
+            run_input_script_step(0, frame, mixed);
+        }
+        assert_eq!(unsafe { XInputGetState(0, &mut st) }, ERROR_SUCCESS);
+        let pkt_after_connect = st.packet;
+
+        for frame in 31..=45 {
+            run_input_script_step(0, frame, mixed);
+            if frame == 40 {
+                assert!(input::async_down(0x20));
+            } else if frame == 44 {
+                assert!(!input::async_down(0x20));
+            }
+            assert_eq!(unsafe { XInputGetState(0, &mut st) }, ERROR_SUCCESS);
+            assert_eq!(
+                st.packet, pkt_after_connect,
+                "key_space transition at frame {frame} must not bump XInput packet"
+            );
+        }
+
+        // Frame 50: pad_ls_up + pad_rt -> XInput updated, keyboard W untouched.
+        run_input_script_step(0, 50, mixed);
+        assert!(!input::async_down(b'W'), "pad_ls_up must not press keyboard W");
+        assert_eq!(unsafe { XInputGetState(0, &mut st) }, ERROR_SUCCESS);
+        assert!(st.packet != pkt_after_connect);
+        assert_eq!(st.gamepad.thumb_ly, i16::MAX);
+        assert_eq!(st.gamepad.right_trigger, 255);
+        assert_eq!(st.gamepad.buttons, 0);
+
+        // Frame 52: pad_a added -> btn::A set, keyboard Enter untouched.
+        run_input_script_step(0, 52, mixed);
+        assert!(!input::async_down(0x0D), "pad_a must not press keyboard Enter");
+        assert_eq!(unsafe { XInputGetState(0, &mut st) }, ERROR_SUCCESS);
+        assert_eq!(st.gamepad.buttons, btn::A);
+        assert_eq!(st.gamepad.thumb_ly, i16::MAX);
+        assert_eq!(st.gamepad.right_trigger, 255);
+
+        // Frame 55: pad_rt and pad_a released, pad_ls_up still held.
+        run_input_script_step(0, 55, mixed);
+        assert_eq!(unsafe { XInputGetState(0, &mut st) }, ERROR_SUCCESS);
+        assert_eq!(st.gamepad.buttons, 0);
+        assert_eq!(st.gamepad.right_trigger, 0);
+        assert_eq!(st.gamepad.thumb_ly, i16::MAX);
+
+        // Frame 60: all pad_* actions released.
+        run_input_script_step(0, 60, mixed);
+        assert_eq!(unsafe { XInputGetState(0, &mut st) }, ERROR_SUCCESS);
+        assert_eq!(st.gamepad, Gamepad::default());
+
+        xinput1_4::backend_disconnect(0);
+        input::release_all_keys();
     }
 }
