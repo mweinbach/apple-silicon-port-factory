@@ -1038,6 +1038,15 @@ pub unsafe extern "win64" fn GetThreadDesktop(_tid: u32) -> usize {
     DESKTOP_HANDLE
 }
 
+pub unsafe extern "win64" fn SetThreadDesktop(h_desktop: usize) -> BOOL {
+    if h_desktop == DESKTOP_HANDLE {
+        TRUE
+    } else {
+        set_error(crate::types::err::ERROR_INVALID_HANDLE);
+        FALSE
+    }
+}
+
 pub unsafe extern "win64" fn OpenInputDesktop(_flags: u32, _inherit: BOOL, _access: u32) -> usize {
     DESKTOP_HANDLE
 }
@@ -4258,6 +4267,19 @@ mod tests {
             crate::misc::gdi32::SelectObject(dc, old_bm);
             crate::misc::gdi32::DeleteObject(hbm);
             crate::misc::gdi32::DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn set_thread_desktop_accepts_default_and_rejects_invalid() {
+        unsafe {
+            assert!(crate::lookup("user32.dll", "SetThreadDesktop").is_some());
+            let desk = GetThreadDesktop(0);
+            assert_eq!(SetThreadDesktop(desk), TRUE);
+            assert_eq!(SetThreadDesktop(0), FALSE);
+            assert_eq!(crate::teb::last_error(), crate::types::err::ERROR_INVALID_HANDLE);
+            assert_eq!(SetThreadDesktop(0xDEAD_BEEF), FALSE);
+            assert_eq!(crate::teb::last_error(), crate::types::err::ERROR_INVALID_HANDLE);
         }
     }
 }
