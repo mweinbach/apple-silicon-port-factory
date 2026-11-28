@@ -881,3 +881,80 @@ fn child_exit_decodes_wait_status_variants() {
     assert_eq!(ChildExit::from_raw(super::handler::EXIT_FAULT << 8).describe(), "exited(91)");
     assert_eq!(ChildExit::from_raw(-libc::ECHILD).describe(), format!("waitpid_err({})", libc::ECHILD));
 }
+
+#[test]
+fn tracked_ranges_excludes_vm_reclaim_regions() {
+    let pg = super::handler::page();
+    let rw = libc::PROT_READ | libc::PROT_WRITE;
+    let regs = [
+        memmap::Region { lo: 0x1_0000_0000, hi: 0x1_0000_0000 + 2 * pg, prot: rw, share: 2, tag: 0 },
+        memmap::Region {
+            lo: 0x2_0000_0000,
+            hi: 0x2_0000_0000 + 4 * pg,
+            prot: rw,
+            share: 1,
+            tag: memmap::VM_MEMORY_VM_RECLAIM,
+        },
+        memmap::Region { lo: 0x3_0000_0000, hi: 0x3_0000_0000 + 2 * pg, prot: rw, share: 1, tag: 2 },
+    ];
+    let tracked = unsafe { memmap::tracked_ranges(&regs, &[]) };
+    assert_eq!(tracked.len(), 2, "{tracked:x?}");
+    assert_eq!((tracked[0][0], tracked[0][1]), (regs[0].lo, regs[0].hi));
+    assert_eq!((tracked[1][0], tracked[1][1]), (regs[2].lo, regs[2].hi));
+}
+
+/// Regression test for macOS deferred VM reclamation (`VM_MEMORY_VM_RECLAIM`, tag 22):
+/// write-protecting XNU's reclamation ring buffer causes the kernel to fail `copyout` under
+/// memory pressure and kill the run child with uncaught `SIGKILL`
+/// (`kGUARD_EXC_RECLAIM_COPYIO_FAILURE`, `fault_sig = 0`).
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn deferred_reclaim_flush_during_run_does_not_sigkill_child() {
+    // Exercise large allocations so libmalloc enrolls the deferred-reclaim ring on OSes that
+    // use `vm_reclaim`, then resolve the flush entry point in the parent before forking.
+    let mut bufs: Vec<Vec<u8>> = (0..4).map(|i| vec![i as u8 + 1; 8 << 20]).collect();
+    core::hint::black_box(&mut bufs);
+    drop(bufs);
+
+    let regions = unsafe { memmap::regions() };
+    let tracked = unsafe { memmap::tracked_ranges(&regions, &[]) };
+    let mut saw_reclaim_region = false;
+    for r in regions.iter().filter(|r| r.tag == memmap::VM_MEMORY_VM_RECLAIM) {
+        saw_reclaim_region = true;
+        assert!(
+            tracked.iter().all(|t| t[1] <= r.lo || t[0] >= r.hi),
+            "VM_MEMORY_VM_RECLAIM region [{:#x}, {:#x}) must never be write-protected",
+            r.lo,
+            r.hi
+        );
+    }
+
+    type FlushFn = unsafe extern "C" fn(u32, u32, *mut u64, *mut u64) -> i32;
+    let sym = unsafe {
+        libc::dlsym(libc::RTLD_DEFAULT, c"mach_vm_deferred_reclamation_buffer_flush".as_ptr())
+    };
+    if sym.is_null() {
+        return;
+    }
+    let flush: FlushFn = unsafe { core::mem::transmute(sym) };
+    let body = move || unsafe {
+        let mut bytes_reclaimed = 0u64;
+        let mut next_deadline = 0u64;
+        let kr = flush(memmap::task_self(), u32::MAX, &mut bytes_reclaimed, &mut next_deadline);
+        (kr as u64, 0u128)
+    };
+    let r = probe("vm_reclaim_flush", false, &body, &body);
+    assert_eq!(
+        r.outcome(),
+        Outcome::Equal,
+        "runs=[{}] {r:?} diag={:?}",
+        r.run_diagnostics(),
+        diag()
+    );
+    for idx in 0..3 {
+        assert_eq!(r.run_exit(idx), ChildExit::Exited(0), "runs=[{}]", r.run_diagnostics());
+        if saw_reclaim_region {
+            assert_eq!(r.rax[idx], 0, "expected KERN_SUCCESS from vm_reclaim flush: {r:?}");
+        }
+    }
+}
