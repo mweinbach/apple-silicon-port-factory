@@ -1502,6 +1502,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_CODESIGN_IDENTITY",
+        aliases: &[],
+        kind: KnobType::String,
+        default: "-",
+        description: "macOS codesign signing identity for packaged .app bundles (e.g. Developer ID Application; '-' = ad-hoc).",
+        affects_aot_key: false,
+        crates: &["port-factory"],
+    },
+    KnobSpec {
         name: "PORT_COMPACT_ICB",
         aliases: &[],
         kind: KnobType::Bool,
