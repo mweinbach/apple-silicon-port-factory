@@ -315,14 +315,12 @@ pub fn is_valid_macos_appledouble_header(bytes: &[u8], file_size: u64) -> bool {
     let attr_total_size = attr_total_size as u64;
     let attr_data_start = attr_data_start as u64;
     let attr_data_len = attr_data_len as u64;
-    if attr_total_size < attr_hdr_end
-        || attr_total_size > finder_end
-        || attr_total_size > ATTR_MAX_HDR_SIZE
-    {
+    if attr_total_size < attr_hdr_end || attr_total_size > finder_end {
         return false;
     }
     if attr_data_start < attr_hdr_end
         || attr_data_start > attr_total_size
+        || attr_data_start > ATTR_MAX_HDR_SIZE
         || attr_data_start > bytes.len() as u64
     {
         return false;
@@ -428,7 +426,7 @@ pub fn is_valid_macos_appledouble_file(path: &Path) -> bool {
     let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    let read_target = (file_size as usize).min(ATTR_MAX_HDR_SIZE);
+    let read_target = file_size.min(ATTR_MAX_HDR_SIZE as u64) as usize;
     if read_target <= 4096 {
         let mut stack_buf = [0u8; 4096];
         let mut read_len = 0usize;
@@ -1749,6 +1747,41 @@ pub(crate) mod tests {
         no_attr[46..50].copy_from_slice(&0u32.to_be_bytes());
         assert!(!is_valid_macos_appledouble_header(&no_attr, no_attr.len() as u64));
 
+        // Large valid xattr payload (> 64 KiB total_size, header/table <= 64 KiB) MUST PASS,
+        // whereas an attr header/table extending past ATTR_MAX_HDR_SIZE (64 KiB) MUST FAIL.
+        let large_payload_len: u32 = 70_000;
+        let large_data_start: u32 = 152;
+        let large_total_size: u32 = large_data_start + large_payload_len;
+        let large_finder_len: u32 = large_total_size - 50;
+        let large_rsrc_len: u32 = 286;
+        let large_file_size = (large_total_size + large_rsrc_len) as usize;
+        let mut large_ad = vec![0u8; large_file_size];
+        large_ad[..152].copy_from_slice(&valid[..152]);
+        large_ad[34..38].copy_from_slice(&large_finder_len.to_be_bytes());
+        large_ad[42..46].copy_from_slice(&large_total_size.to_be_bytes());
+        large_ad[46..50].copy_from_slice(&large_rsrc_len.to_be_bytes());
+        large_ad[92..96].copy_from_slice(&large_total_size.to_be_bytes());
+        large_ad[96..100].copy_from_slice(&large_data_start.to_be_bytes());
+        large_ad[100..104].copy_from_slice(&large_payload_len.to_be_bytes());
+        large_ad[120..124].copy_from_slice(&large_data_start.to_be_bytes());
+        large_ad[124..128].copy_from_slice(&large_payload_len.to_be_bytes());
+        assert!(is_valid_macos_appledouble_header(
+            &large_ad[..65_536],
+            large_ad.len() as u64
+        ));
+
+        let mut oversize_hdr = large_ad.clone();
+        let bad_data_start: u32 = 65_537;
+        let bad_payload_len: u32 = large_total_size - bad_data_start;
+        oversize_hdr[96..100].copy_from_slice(&bad_data_start.to_be_bytes());
+        oversize_hdr[100..104].copy_from_slice(&bad_payload_len.to_be_bytes());
+        oversize_hdr[120..124].copy_from_slice(&bad_data_start.to_be_bytes());
+        oversize_hdr[124..128].copy_from_slice(&bad_payload_len.to_be_bytes());
+        assert!(!is_valid_macos_appledouble_header(
+            &oversize_hdr[..65_536],
+            oversize_hdr.len() as u64
+        ));
+
         // Sibling name extraction rules.
         assert_eq!(
             appledouble_sibling_name(OsStr::new("._Info.plist")),
@@ -1785,6 +1818,14 @@ pub(crate) mod tests {
         assert!(is_appledouble_sidecar(&sidecar, false));
         assert!(!is_appledouble_sidecar(&double_sidecar, false));
         assert!(!is_appledouble_sidecar(&orphan, false));
+
+        // Verify `is_valid_macos_appledouble_file` reads and accepts a >64 KiB xattr sidecar on disk.
+        let large_sidecar = ir.join("._large.aw2s");
+        fs::write(ir.join("large.aw2s"), b"AW2S").unwrap();
+        fs::write(&large_sidecar, &large_ad).unwrap();
+        assert!(is_appledouble_sidecar(&large_sidecar, false));
+        fs::remove_file(&large_sidecar).unwrap();
+        fs::remove_file(ir.join("large.aw2s")).unwrap();
 
         #[cfg(unix)]
         {
