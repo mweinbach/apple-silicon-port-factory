@@ -4,7 +4,8 @@ use super::acquire_manifest::{load_acquire_manifest, ACQUIRE_MANIFEST_FILENAME};
 use super::macos_bundle::{is_macho_file, parse_vtool_macos_versions, version_major};
 use crate::bundle_codesign::verify_bundle_codesign_fast;
 use crate::bundle_common::{
-    extract_plist_string, otool_install_names, otool_linked_libs, scan_shader_cache,
+    extract_plist_string, is_appledouble_sidecar, otool_install_names, otool_linked_libs,
+    scan_shader_cache, volume_supports_native_xattrs,
 };
 use anyhow::Result;
 use port_manifest::GameManifest;
@@ -574,12 +575,16 @@ pub fn verify_app_bundle_with_options(
 
     // 6. Prewarmed AotCache & portable ShaderCache (zero host-specific `*.mtl4a` bloat)
     let aot_cache_dir = resources_dir.join("AotCache");
+    let aot_native_xattrs = volume_supports_native_xattrs(&aot_cache_dir);
     let mut aot_count = 0usize;
     let mut aot_bytes = 0u64;
     if let Ok(rd) = fs::read_dir(&aot_cache_dir) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("aot") {
+            if p.is_file()
+                && !is_appledouble_sidecar(&p, aot_native_xattrs)
+                && p.extension().and_then(|s| s.to_str()) == Some("aot")
+            {
                 aot_count += 1;
                 aot_bytes += fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
             }
