@@ -1789,7 +1789,7 @@ impl JitCache {
             } else {
                 "aot_miss"
             };
-            crate::emu::aot_strict::record_jit_compile(ip, reason);
+            crate::emu::aot_strict::record_jit_compile_timed(ip, reason, ns);
         }
         if crate::emu::jit_stats::enabled() {
             crate::emu::jit_stats::compile(ns, r.is_some());

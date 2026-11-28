@@ -413,6 +413,26 @@ thread_local! {
 }
 
 static THREADS: Mutex<Vec<Arc<ThreadObj>>> = Mutex::new(Vec::new());
+static INITIAL_TID: AtomicU32 = AtomicU32::new(0);
+
+/// Windows TID of the process's initial guest thread (`0` if not yet spawned).
+pub fn initial_tid() -> u32 {
+    INITIAL_TID.load(Ordering::Acquire)
+}
+
+/// Query Mach `THREAD_BASIC_INFO` CPU time `(kernel_100ns, user_100ns)` for an arbitrary live
+/// Darwin Mach thread port (e.g. host runtime threads like `d3d12-metal-cs`).
+pub fn mach_thread_cpu_100ns(port: u32) -> Option<(u64, u64)> {
+    #[cfg(target_vendor = "apple")]
+    {
+        sched::thread_cpu_times_100ns(port)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = port;
+        None
+    }
+}
 
 /// Take the current thread's `ThreadObj` context (for cooperative fiber handoff).
 pub(crate) fn take_current_thread_context() -> Option<Arc<ThreadObj>> {
@@ -933,7 +953,11 @@ pub fn spawn_with_start_address(
         let lo = mem as usize + guard;
         let hi = lo + size;
         let obj = ThreadObj::new(suspended);
-        obj.tid.store(teb::alloc_tid() as usize, Ordering::Relaxed);
+        let tid = teb::alloc_tid();
+        obj.tid.store(tid as usize, Ordering::Relaxed);
+        if is_initial {
+            INITIAL_TID.store(tid, Ordering::Release);
+        }
         obj.start_address.store(start_address, Ordering::Release);
         *defer_lock(&obj.stack_alloc) = Some((mem as usize, total));
         defer_lock(&THREADS).push(obj.clone());

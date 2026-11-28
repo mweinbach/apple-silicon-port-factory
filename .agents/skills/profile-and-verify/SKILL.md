@@ -13,6 +13,7 @@ checks) and full profiler env-var reference.
 
 | Bottleneck | Built-in Tool / Env Var | Output & Analysis |
 |---|---|---|
+| **Unified per-frame CPU/JIT/bridge/GPU-pass/Present breakdown** | `PORT_FRAME_BREAKDOWN=<out.json>` (`--frame-breakdown`), optional `PORT_FRAME_BREAKDOWN_RANGE=start..end` (`port-loader/src/frame_breakdown.rs`) | Emits structured JSON + `.summary.txt` + limiter diagnosis: per-thread CPU by role (`main`/`render`/`submit`/`jobs`), JIT/AOT compile stalls, bridge call counts, Metal 4 GPU pass times, and Present pacing. |
 | **Hitches, frame spikes, multi-thread freezes** | Always on (`win32-rt/src/hitch.rs`): `AW2_HITCH_OP_MS=20`, `AW2_HITCH_MS=50`, `AW2_STALL_MS=250` (`=0` disables) | Emits `[HITCH:FRAME]` breakdowns & live `SIGUSR2` mixed PE+host backtraces to `out/hitch/hitch-<pid>.log`. |
 | **Native ARM64 AOT vs host CPU hotspots** | `AW2_PC_SAMPLE=500` (`x86-runtime/src/pc_sample.rs`, zero codegen change so `.aot` caches stay valid!) | Mach `ARM_THREAD_STATE64` sampler writing per-module AOT block RVAs & `dladdr` host symbols every 30 s (`pc-sample-<pid>.txt`). |
 | **Interpreter / `GENERIC_INTERP` hotspots** | `AW2_EMU_PROF=1` (funcs + IP + host calls), `=2` (+ generic mnemonics), `=3` (+ fast ops) (`emu_prof.rs`) | Writes `out/hitch/emu-prof-<pid>.log` and annotates `[HITCH:FRAME]` reports. |

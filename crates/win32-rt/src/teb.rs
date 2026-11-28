@@ -106,6 +106,18 @@ pub fn current_raw() -> *mut u8 {
     unsafe { gs_read(off::SELF) as *mut u8 }
 }
 
+/// Windows TID of the current thread if it has a TEB, or `0` for non-guest host threads
+/// (never adopts a foreign thread).
+#[inline(always)]
+pub fn current_tid() -> u32 {
+    let t = current_raw();
+    if t.is_null() {
+        0
+    } else {
+        unsafe { field::<u64>(t, off::CLIENT_ID_THREAD) as u32 }
+    }
+}
+
 #[inline(always)]
 pub unsafe fn field<T: Copy>(teb: *mut u8, offset: usize) -> T {
     std::ptr::read_unaligned(teb.add(offset) as *const T)

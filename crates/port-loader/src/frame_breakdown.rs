@@ -1,0 +1,1718 @@
+//! Unified generic per-frame performance breakdown profiler
+//! (`--frame-breakdown <PATH>` / `PORT_FRAME_BREAKDOWN`, optional
+//! `--frame-breakdown-range <START>..<END>` / `PORT_FRAME_BREAKDOWN_RANGE`).
+//!
+//! Captures a single self-contained JSON report plus a human-readable `.summary.txt`
+//! (and log summary) across a frame window covering:
+//! 1. **Present pacing**: `dt_ms`, `present_ms`, non-Present CPU time, `gpu_busy_ms`,
+//!    `sync` intervals, percentiles (`p50`/`p95`/`p99`), jitter, and hitch counts.
+//! 2. **Guest & runtime CPU time per thread**: grouped into generic roles (`main`,
+//!    `render`, `submit`, `jobs`, `io`, `audio`, `other`) plus per-thread user/kernel
+//!    CPU times from Mach `THREAD_BASIC_INFO` and host `d3d12-metal-cs` encode/flush stats.
+//! 3. **JIT/AOT miss & compile stalls**: per-frame `aot_misses`, `jit_compiles`,
+//!    `jit_compile_ms`, `aot_kills`, interpreter fallback steps, and AOT hit ratio.
+//! 4. **Bridge call counts**: `jit_host_xfer` (slow vs `xfer_plain`), `call_va8`
+//!    host→guest entries, and D3D12 `ExecuteCommandLists` / Metal CB counts.
+//! 5. **GPU command-buffer time per pass**: structured `MTL4CounterHeap` intervals from
+//!    `d3d12_metal::metal::passtiming` (by encoder kind, top passes, top shaders/MetalFX,
+//!    barrier idle, and submission latencies).
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use d3d12_metal::metal::passtiming::PassTimingSnapshot;
+
+/// Inclusive-start, optional exclusive-end (or inclusive via `..=`) 1-based frame window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameRange {
+    pub start: u32,
+    /// Exclusive upper bound (`None` = until process exit).
+    pub end_exclusive: Option<u32>,
+}
+
+impl Default for FrameRange {
+    fn default() -> Self {
+        Self { start: 1, end_exclusive: None }
+    }
+}
+
+impl FrameRange {
+    /// Parse `"100..400"` (`[100, 400)`), `"100..=400"` (`[100, 400]`),
+    /// `"1500.."` (`[1500, ∞)`), or `"..300"` (`[1, 300)`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Ok(Self::default());
+        }
+        let (left, right, inclusive) = if let Some((a, b)) = s.split_once("..=") {
+            (a.trim(), b.trim(), true)
+        } else if let Some((a, b)) = s.split_once("..") {
+            (a.trim(), b.trim(), false)
+        } else {
+            return Err(format!(
+                "invalid frame breakdown range {raw:?} (expected START..END, START..=END, START.., or ..END)"
+            ));
+        };
+        let start = if left.is_empty() {
+            1u32
+        } else {
+            let v: u32 = left
+                .parse()
+                .map_err(|_| format!("invalid range start {left:?} in {raw:?}"))?;
+            if v == 0 {
+                return Err(format!("frame range start must be >= 1, got {raw:?}"));
+            }
+            v
+        };
+        let end_exclusive = if right.is_empty() {
+            if inclusive {
+                return Err(format!("inclusive range {raw:?} requires an end frame"));
+            }
+            None
+        } else {
+            let v: u32 = right
+                .parse()
+                .map_err(|_| format!("invalid range end {right:?} in {raw:?}"))?;
+            let excl = if inclusive {
+                v.checked_add(1)
+                    .ok_or_else(|| format!("frame range end overflow in {raw:?}"))?
+            } else {
+                v
+            };
+            if excl <= start {
+                return Err(format!(
+                    "frame range end must be > start ({start}), got {raw:?}"
+                ));
+            }
+            Some(excl)
+        };
+        Ok(Self { start, end_exclusive })
+    }
+
+    #[inline]
+    pub fn contains(&self, frame: u32) -> bool {
+        frame >= self.start && self.end_exclusive.is_none_or(|end| frame < end)
+    }
+
+    #[inline]
+    pub fn is_last_frame(&self, frame: u32) -> bool {
+        self.end_exclusive.is_some_and(|end| frame + 1 == end)
+    }
+}
+
+/// Generic engine-agnostic thread role categories.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ThreadRole {
+    Main,
+    Render,
+    Submit,
+    Jobs,
+    Io,
+    Audio,
+    Other,
+}
+
+impl ThreadRole {
+    pub const ALL: [ThreadRole; 7] = [
+        Self::Main,
+        Self::Render,
+        Self::Submit,
+        Self::Jobs,
+        Self::Io,
+        Self::Audio,
+        Self::Other,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::Render => "render",
+            Self::Submit => "submit",
+            Self::Jobs => "jobs",
+            Self::Io => "io",
+            Self::Audio => "audio",
+            Self::Other => "other",
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Main => 0,
+            Self::Render => 1,
+            Self::Submit => 2,
+            Self::Jobs => 3,
+            Self::Io => 4,
+            Self::Audio => 5,
+            Self::Other => 6,
+        }
+    }
+}
+
+/// Generic thread-role classifier using OS thread metadata and observed graphics activity
+/// (zero game-specific identifiers).
+pub fn classify_thread_role(
+    tid: u32,
+    name: &str,
+    start_address: usize,
+    sibling_count: usize,
+    initial_tid: u32,
+    present_tid: u32,
+    submit_tid: u32,
+    is_host_cs: bool,
+) -> ThreadRole {
+    if is_host_cs {
+        return ThreadRole::Submit;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("submit")
+        || lower.contains("cmdqueue")
+        || lower.contains("command queue")
+        || lower.contains("present")
+    {
+        return ThreadRole::Submit;
+    }
+    if lower.contains("render")
+        || lower.contains("gfx")
+        || lower.contains("d3d")
+        || lower.contains("rhi")
+    {
+        return ThreadRole::Render;
+    }
+    if lower.contains("audio")
+        || lower.contains("sound")
+        || lower.contains("wwise")
+        || lower.contains("fmod")
+        || lower.contains("xaudio")
+        || lower.contains("mixer")
+        || lower.contains("bink")
+    {
+        return ThreadRole::Audio;
+    }
+    if lower.contains("io")
+        || lower.contains("stream")
+        || lower.contains("disk")
+        || lower.contains("file")
+        || lower.contains("archive")
+        || lower.contains("asset")
+        || lower.contains("loading")
+    {
+        return ThreadRole::Io;
+    }
+    if lower.contains("job")
+        || lower.contains("worker")
+        || lower.contains("task")
+        || lower.contains("pool")
+        || lower.contains("fiber")
+        || lower.contains("async")
+        || lower.contains("pipeline")
+        || lower.contains("compile")
+        || lower.contains("physics")
+    {
+        return ThreadRole::Jobs;
+    }
+    if tid != 0 && tid == present_tid && tid != initial_tid {
+        return ThreadRole::Render;
+    }
+    if tid != 0 && tid == submit_tid && tid != initial_tid && tid != present_tid {
+        return ThreadRole::Submit;
+    }
+    if (tid != 0 && tid == initial_tid)
+        || lower.contains("main")
+        || lower.contains("message")
+        || lower.contains("gamethread")
+    {
+        return ThreadRole::Main;
+    }
+    if start_address != 0 && sibling_count >= 3 {
+        return ThreadRole::Jobs;
+    }
+    ThreadRole::Other
+}
+
+/// Synthetic TID assigned to the host `d3d12-metal-cs` command-stream encoding thread.
+const HOST_CS_TID: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Default)]
+struct ThreadCpuSample {
+    kernel_100ns: u64,
+    user_100ns: u64,
+}
+
+#[derive(Clone, Default)]
+struct ThreadAccum {
+    tid: u32,
+    name: String,
+    role: Option<ThreadRole>,
+    user_100ns: u64,
+    kernel_100ns: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FrameRecord {
+    frame: u32,
+    elapsed_ms: f64,
+    dt_ms: f64,
+    present_ms: f64,
+    cpu_non_present_ms: f64,
+    sync: u32,
+    gpu_busy_ms: f64,
+    cs_encode_ms: f64,
+    cs_flush_wait_ms: f64,
+    role_cpu_ms: [f64; 7],
+    aot_misses: u64,
+    jit_compiles: u64,
+    jit_compile_ms: f64,
+    aot_kills: u64,
+    interp_fast_steps: u64,
+    interp_generic_steps: u64,
+    aot_insns: u64,
+    runtime_jit_insns: u64,
+    slow_bridge_calls: u64,
+    plain_bridge_calls: u64,
+    host_to_guest_calls: u64,
+    d3d12_ecl_calls: u64,
+    d3d12_submit_cbs: u64,
+}
+
+struct PrevSnapshot {
+    ts_ns: u64,
+    gpu_busy_ns: Option<u64>,
+    cs_encode_ns: u64,
+    cs_flush_ns: u64,
+    ecl_calls: u64,
+    submit_cbs: u64,
+    jit: x86_runtime::emu::FrameJitSnapshot,
+    aot_kills: u64,
+    bridge: x86_runtime::emu::BridgeCallCounters,
+    threads: HashMap<u32, ThreadCpuSample>,
+}
+
+struct BreakdownState {
+    path: PathBuf,
+    range: FrameRange,
+    exe: String,
+    game_dir: String,
+    manifest: String,
+    first_ts_ns: Option<u64>,
+    prev: Option<PrevSnapshot>,
+    window_started: bool,
+    written: bool,
+    present_tid: u32,
+    submit_tid: u32,
+    frames: Vec<FrameRecord>,
+    thread_accums: HashMap<u32, ThreadAccum>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    gpu_passes: Option<PassTimingSnapshot>,
+}
+
+static STATE: Mutex<Option<BreakdownState>> = Mutex::new(None);
+
+/// Configure the unified per-frame breakdown profiler and install its Present & exit hooks.
+pub fn configure(
+    path: PathBuf,
+    range: FrameRange,
+    exe: String,
+    game_dir: String,
+    manifest: Option<String>,
+) {
+    {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Some(BreakdownState {
+            path: path.clone(),
+            range,
+            exe,
+            game_dir,
+            manifest: manifest.unwrap_or_default(),
+            first_ts_ns: None,
+            prev: None,
+            window_started: false,
+            written: false,
+            present_tid: 0,
+            submit_tid: 0,
+            frames: Vec::with_capacity(512),
+            thread_accums: HashMap::new(),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            gpu_passes: None,
+        });
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        d3d12_metal::metal::queue::enable_perf_meter();
+        d3d12_metal::metal::passtiming::enable_programmatic();
+    }
+    x86_runtime::emu::enable_translated_accounting();
+    x86_runtime::emu::enable_bridge_counters();
+    win32_rt::present::register_present_hook(on_present_hook);
+    win32_rt::process::register_exit_hook(write_on_exit);
+    log::info!(
+        target: "perf",
+        "frame_breakdown: enabled -> {} (range {}..{})",
+        path.display(),
+        range.start,
+        range
+            .end_exclusive
+            .map(|e| e.to_string())
+            .unwrap_or_default(),
+    );
+}
+
+/// Update target metadata after manifest/PE canonicalization.
+pub fn update_target(exe: String, game_dir: String, manifest: Option<String>) {
+    if let Ok(mut g) = STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            st.exe = exe;
+            st.game_dir = game_dir;
+            if let Some(m) = manifest {
+                st.manifest = m;
+            }
+        }
+    }
+}
+
+fn capture_thread_snapshot(
+    cs_mach_port: u32,
+) -> (
+    HashMap<u32, ThreadCpuSample>,
+    Vec<(u32, String, usize, bool, ThreadCpuSample)>,
+) {
+    let live = win32_rt::thread::all_threads();
+    let mut map = HashMap::with_capacity(live.len() + 1);
+    let mut meta = Vec::with_capacity(live.len() + 1);
+    for t in live {
+        let tid = t.tid.load(std::sync::atomic::Ordering::Relaxed) as u32;
+        if tid == 0 {
+            continue;
+        }
+        let (_, _, k, u) = t.times_100ns();
+        let name = t.name.lock().map(|g| g.clone()).unwrap_or_default();
+        let start_addr = t.start_address.load(std::sync::atomic::Ordering::Relaxed);
+        let sample = ThreadCpuSample { kernel_100ns: k, user_100ns: u };
+        map.insert(tid, sample);
+        meta.push((tid, name, start_addr, false, sample));
+    }
+    if cs_mach_port != 0 {
+        if let Some((k, u)) = win32_rt::thread::mach_thread_cpu_100ns(cs_mach_port) {
+            let sample = ThreadCpuSample { kernel_100ns: k, user_100ns: u };
+            map.insert(HOST_CS_TID, sample);
+            meta.push((
+                HOST_CS_TID,
+                "d3d12-metal-cs".to_string(),
+                0,
+                true,
+                sample,
+            ));
+        }
+    }
+    (map, meta)
+}
+
+fn take_baseline(now_ns: u64) -> (PrevSnapshot, Vec<(u32, String, usize, bool, ThreadCpuSample)>, u32) {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let gpu_busy_ns = d3d12_metal::metal::queue::perf_meter_total_busy_ns();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let gpu_busy_ns = None;
+
+    let (cs_encode_ns, cs_flush_ns, _cs_jobs, cs_mach_port) =
+        win32_rt::d3d12::cs::cumulative_stats();
+    let (ecl_calls, _ecl_lists, submit_cbs, submit_tid) =
+        win32_rt::d3d12::queue::submit_counters();
+    let jit = x86_runtime::emu::frame_jit_snapshot();
+    let aot_kills = x86_runtime::emu::tier_stats().aot_kills;
+    let bridge = x86_runtime::emu::bridge_call_counters();
+    let (threads, thread_meta) = capture_thread_snapshot(cs_mach_port);
+
+    (
+        PrevSnapshot {
+            ts_ns: now_ns,
+            gpu_busy_ns,
+            cs_encode_ns,
+            cs_flush_ns,
+            ecl_calls,
+            submit_cbs,
+            jit,
+            aot_kills,
+            bridge,
+            threads,
+        },
+        thread_meta,
+        submit_tid,
+    )
+}
+
+fn on_present_hook(_hwnd: usize, frame: u32) {
+    let (now_ns, present_ns, sync, present_tid) = win32_rt::present::last_present_meta();
+    let mut should_emit = false;
+    {
+        let Ok(mut guard) = STATE.lock() else { return };
+        let Some(st) = guard.as_mut() else { return };
+        if st.written {
+            return;
+        }
+        if st.first_ts_ns.is_none() {
+            st.first_ts_ns = Some(now_ns);
+        }
+        if present_tid != 0 {
+            st.present_tid = present_tid;
+        }
+
+        // Before the configured window: keep a fresh baseline right before `range.start`.
+        if frame < st.range.start {
+            if frame + 1 == st.range.start {
+                let (snap, _meta, submit_tid) = take_baseline(now_ns);
+                if submit_tid != 0 {
+                    st.submit_tid = submit_tid;
+                }
+                st.prev = Some(snap);
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                d3d12_metal::metal::passtiming::reset();
+                st.window_started = true;
+            }
+            return;
+        }
+
+        if !st.range.contains(frame) {
+            return;
+        }
+
+        if !st.window_started {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            d3d12_metal::metal::passtiming::reset();
+            st.window_started = true;
+        }
+
+        let (cur, thread_meta, submit_tid) = take_baseline(now_ns);
+        if submit_tid != 0 {
+            st.submit_tid = submit_tid;
+        }
+
+        let initial_tid = win32_rt::thread::initial_tid();
+        let mut start_counts: HashMap<usize, usize> = HashMap::new();
+        for &(_, _, start_addr, is_host_cs, _) in &thread_meta {
+            if !is_host_cs && start_addr != 0 {
+                *start_counts.entry(start_addr).or_insert(0) += 1;
+            }
+        }
+
+        let mut role_cpu_100ns = [0u64; 7];
+        if let Some(prev) = st.prev.as_ref() {
+            let dt_ns = now_ns.saturating_sub(prev.ts_ns);
+            let dt_ms = dt_ns as f64 / 1e6;
+            let present_ms = present_ns as f64 / 1e6;
+            let cpu_non_present_ms = (dt_ms - present_ms).max(0.0);
+            let gpu_busy_ms = match (cur.gpu_busy_ns, prev.gpu_busy_ns) {
+                (Some(c), Some(p)) => c.saturating_sub(p) as f64 / 1e6,
+                _ => 0.0,
+            };
+            let cs_encode_ms = cur.cs_encode_ns.saturating_sub(prev.cs_encode_ns) as f64 / 1e6;
+            let cs_flush_wait_ms = cur.cs_flush_ns.saturating_sub(prev.cs_flush_ns) as f64 / 1e6;
+
+            for (tid, name, start_addr, is_host_cs, sample) in thread_meta {
+                let p_sample = prev.threads.get(&tid).copied().unwrap_or_default();
+                let dk = sample.kernel_100ns.saturating_sub(p_sample.kernel_100ns);
+                let du = sample.user_100ns.saturating_sub(p_sample.user_100ns);
+                let sib = start_counts.get(&start_addr).copied().unwrap_or(0);
+                let role = classify_thread_role(
+                    tid,
+                    &name,
+                    start_addr,
+                    sib,
+                    initial_tid,
+                    st.present_tid,
+                    st.submit_tid,
+                    is_host_cs,
+                );
+                role_cpu_100ns[role.index()] =
+                    role_cpu_100ns[role.index()].saturating_add(dk + du);
+                let acc = st.thread_accums.entry(tid).or_insert_with(|| ThreadAccum {
+                    tid,
+                    name: name.clone(),
+                    role: Some(role),
+                    user_100ns: 0,
+                    kernel_100ns: 0,
+                });
+                if acc.name.is_empty() && !name.is_empty() {
+                    acc.name = name;
+                }
+                acc.role = Some(role);
+                acc.user_100ns = acc.user_100ns.saturating_add(du);
+                acc.kernel_100ns = acc.kernel_100ns.saturating_add(dk);
+            }
+
+            let mut role_cpu_ms = [0.0f64; 7];
+            for i in 0..7 {
+                role_cpu_ms[i] = role_cpu_100ns[i] as f64 / 10_000.0;
+            }
+
+            let elapsed_ms = now_ns.saturating_sub(st.first_ts_ns.unwrap_or(now_ns)) as f64 / 1e6;
+            st.frames.push(FrameRecord {
+                frame,
+                elapsed_ms,
+                dt_ms,
+                present_ms,
+                cpu_non_present_ms,
+                sync,
+                gpu_busy_ms,
+                cs_encode_ms,
+                cs_flush_wait_ms,
+                role_cpu_ms,
+                aot_misses: cur.jit.aot_misses.saturating_sub(prev.jit.aot_misses),
+                jit_compiles: cur
+                    .jit
+                    .runtime_jit_compiles
+                    .saturating_sub(prev.jit.runtime_jit_compiles),
+                jit_compile_ms: cur
+                    .jit
+                    .jit_compile_ns
+                    .saturating_sub(prev.jit.jit_compile_ns) as f64
+                    / 1e6,
+                aot_kills: cur.aot_kills.saturating_sub(prev.aot_kills),
+                interp_fast_steps: cur
+                    .jit
+                    .interp_fast_steps
+                    .saturating_sub(prev.jit.interp_fast_steps),
+                interp_generic_steps: cur
+                    .jit
+                    .interp_generic_steps
+                    .saturating_sub(prev.jit.interp_generic_steps),
+                aot_insns: cur.jit.aot_insns.saturating_sub(prev.jit.aot_insns),
+                runtime_jit_insns: cur
+                    .jit
+                    .runtime_jit_insns
+                    .saturating_sub(prev.jit.runtime_jit_insns),
+                slow_bridge_calls: cur
+                    .bridge
+                    .slow_xfer_total
+                    .saturating_sub(prev.bridge.slow_xfer_total),
+                plain_bridge_calls: cur
+                    .bridge
+                    .plain_xfer_total
+                    .saturating_sub(prev.bridge.plain_xfer_total),
+                host_to_guest_calls: cur
+                    .bridge
+                    .host_to_guest_total
+                    .saturating_sub(prev.bridge.host_to_guest_total),
+                d3d12_ecl_calls: cur.ecl_calls.saturating_sub(prev.ecl_calls),
+                d3d12_submit_cbs: cur.submit_cbs.saturating_sub(prev.submit_cbs),
+            });
+        }
+
+        st.prev = Some(cur);
+
+        if st.range.is_last_frame(frame) {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            {
+                let n = st.frames.len().max(1) as u64;
+                st.gpu_passes = d3d12_metal::metal::passtiming::snapshot(n, true);
+            }
+            should_emit = true;
+        }
+    }
+
+    if should_emit {
+        write_report_now();
+    }
+}
+
+/// Process exit hook: flush any unemitted frame breakdown window to disk and log summary.
+pub fn write_on_exit() {
+    write_report_now();
+}
+
+fn write_report_now() {
+    let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(st) = guard.as_mut() else { return };
+    if st.written {
+        return;
+    }
+    st.written = true;
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if st.gpu_passes.is_none() && !st.frames.is_empty() {
+        let n = st.frames.len().max(1) as u64;
+        st.gpu_passes = d3d12_metal::metal::passtiming::snapshot(n, false);
+    }
+
+    let report = build_report(st);
+    let json = render_json(&report);
+    let summary = render_summary(&report);
+    let path = st.path.clone();
+    drop(guard);
+
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::write(&path, &json) {
+        Ok(()) => log::info!(target: "perf", "frame_breakdown: wrote {}", path.display()),
+        Err(e) => log::warn!(
+            target: "perf",
+            "frame_breakdown: failed to write {}: {e}",
+            path.display()
+        ),
+    }
+
+    let summary_path = summary_path_for(&path);
+    if let Err(e) = std::fs::write(&summary_path, &summary) {
+        log::warn!(
+            target: "perf",
+            "frame_breakdown: failed to write {}: {e}",
+            summary_path.display()
+        );
+    } else {
+        log::info!(
+            target: "perf",
+            "frame_breakdown: wrote {}",
+            summary_path.display()
+        );
+    }
+    for line in summary.lines() {
+        log::info!(target: "perf", "{line}");
+    }
+}
+
+fn summary_path_for(json_path: &Path) -> PathBuf {
+    let mut s = json_path.as_os_str().to_os_string();
+    if json_path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        let mut p = json_path.to_path_buf();
+        p.set_extension("summary.txt");
+        return p;
+    }
+    s.push(".summary.txt");
+    PathBuf::from(s)
+}
+
+#[derive(Clone, Debug, Default)]
+struct DistStats {
+    mean: f64,
+    p50: f64,
+    p95: f64,
+    p99: f64,
+    min: f64,
+    max: f64,
+}
+
+fn compute_dist(vals: &[f64]) -> DistStats {
+    if vals.is_empty() {
+        return DistStats::default();
+    }
+    let mut s: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
+    if s.is_empty() {
+        return DistStats::default();
+    }
+    s.sort_by(|a, b| a.total_cmp(b));
+    let n = s.len();
+    let mean = s.iter().sum::<f64>() / n as f64;
+    let pct = |p: f64| -> f64 {
+        let idx = ((p * (n.saturating_sub(1)) as f64).round() as usize).min(n - 1);
+        s[idx]
+    };
+    DistStats {
+        mean,
+        p50: pct(0.50),
+        p95: pct(0.95),
+        p99: pct(0.99),
+        min: s[0],
+        max: s[n - 1],
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RoleSummary {
+    role: &'static str,
+    total_ms: f64,
+    ms_per_frame: f64,
+    pct_of_frame_wall: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ThreadSummary {
+    tid: u32,
+    name: String,
+    role: &'static str,
+    user_ms: f64,
+    kernel_ms: f64,
+    total_ms: f64,
+    ms_per_frame: f64,
+    pct_of_frame_wall: f64,
+}
+
+#[derive(Clone, Debug)]
+struct LimiterDiagnosis {
+    primary: &'static str,
+    detail: String,
+}
+
+struct BreakdownReport {
+    exe: String,
+    game_dir: String,
+    manifest: String,
+    requested_start: u32,
+    requested_end_exclusive: Option<u32>,
+    first_frame: u32,
+    last_frame: u32,
+    frame_count: usize,
+    wall_ms_total: f64,
+    fps: f64,
+    dt_ms: DistStats,
+    present_ms: DistStats,
+    cpu_non_present_ms: DistStats,
+    gpu_busy_ms: DistStats,
+    cs_encode_ms: DistStats,
+    cs_flush_wait_ms: DistStats,
+    hitches_25ms: usize,
+    hitches_50ms: usize,
+    sync_vsync_frames: usize,
+    sync_immediate_frames: usize,
+    roles: Vec<RoleSummary>,
+    threads: Vec<ThreadSummary>,
+    aot_misses_total: u64,
+    jit_compiles_total: u64,
+    jit_compile_ms_total: f64,
+    jit_compile_max_frame_ms: f64,
+    aot_kills_total: u64,
+    interp_fast_total: u64,
+    interp_generic_total: u64,
+    aot_insns_total: u64,
+    runtime_jit_insns_total: u64,
+    aot_hit_pct: f64,
+    slow_bridge_total: u64,
+    plain_bridge_total: u64,
+    host_to_guest_total: u64,
+    d3d12_ecl_total: u64,
+    d3d12_submit_cbs_total: u64,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    gpu_passes: Option<PassTimingSnapshot>,
+    limiter: LimiterDiagnosis,
+    frames: Vec<FrameRecord>,
+}
+
+fn diagnose_limiter(
+    dt: &DistStats,
+    pres: &DistStats,
+    cpu_np: &DistStats,
+    gpu: &DistStats,
+    cs_enc: &DistStats,
+    cs_flush: &DistStats,
+    jit_compile_ms_per_frame: f64,
+    sync_vsync_pct: f64,
+    threads: &[ThreadSummary],
+    top_gpu_label: Option<&str>,
+) -> LimiterDiagnosis {
+    if dt.mean <= 0.0 {
+        return LimiterDiagnosis {
+            primary: "insufficient_frames",
+            detail: "no frames captured in breakdown window".to_string(),
+        };
+    }
+    if jit_compile_ms_per_frame >= 2.0 {
+        return LimiterDiagnosis {
+            primary: "jit_compile_stalls",
+            detail: format!(
+                "runtime JIT compiles average {jit_compile_ms_per_frame:.2} ms/frame (of {:.2} ms frame time)",
+                dt.mean
+            ),
+        };
+    }
+    if pres.mean >= 0.55 * dt.mean && gpu.mean < 0.70 * dt.mean && cpu_np.mean < 0.50 * dt.mean {
+        let vsync_note = if sync_vsync_pct >= 50.0 {
+            format!("VSync sync>=1 on {sync_vsync_pct:.0}% of frames")
+        } else {
+            "non-VSync Present wait".to_string()
+        };
+        return LimiterDiagnosis {
+            primary: "present_pacing",
+            detail: format!(
+                "Present wait dominates ({:.2} ms/f = {:.0}% of {:.2} ms frame; {vsync_note}); non-Present CPU {:.2} ms/f, CS encode {:.2} ms/f, GPU busy {:.2} ms/f",
+                pres.mean,
+                100.0 * pres.mean / dt.mean,
+                dt.mean,
+                cpu_np.mean,
+                cs_enc.mean,
+                gpu.mean,
+            ),
+        };
+    }
+    if gpu.mean >= 0.75 * dt.mean && gpu.mean >= cpu_np.mean {
+        let pass_note = top_gpu_label
+            .map(|s| format!("; top pass: {s}"))
+            .unwrap_or_default();
+        return LimiterDiagnosis {
+            primary: "gpu_bound",
+            detail: format!(
+                "GPU busy {:.2} ms/f ({:.0}% of {:.2} ms frame) vs non-Present CPU {:.2} ms/f{pass_note}",
+                gpu.mean,
+                100.0 * gpu.mean / dt.mean,
+                dt.mean,
+                cpu_np.mean,
+            ),
+        };
+    }
+    if cs_flush.mean >= 0.30 * dt.mean || cs_enc.mean >= 0.65 * dt.mean {
+        return LimiterDiagnosis {
+            primary: "cpu_submit_cs",
+            detail: format!(
+                "D3D12 command-stream encoding ({:.2} ms/f) / flush wait ({:.2} ms/f) saturating {:.2} ms frame (GPU busy {:.2} ms/f)",
+                cs_enc.mean, cs_flush.mean, dt.mean, gpu.mean,
+            ),
+        };
+    }
+    if let Some(top_t) = threads.first() {
+        return LimiterDiagnosis {
+            primary: "cpu_guest",
+            detail: format!(
+                "CPU-limited: non-Present CPU {:.2} ms/f, GPU busy {:.2} ms/f; hottest thread [{}: tid {:#x} {:?}] at {:.2} ms/f ({:.0}% of wall)",
+                cpu_np.mean,
+                gpu.mean,
+                top_t.role,
+                top_t.tid,
+                top_t.name,
+                top_t.ms_per_frame,
+                top_t.pct_of_frame_wall,
+            ),
+        };
+    }
+    LimiterDiagnosis {
+        primary: "cpu_guest",
+        detail: format!(
+            "CPU-limited: non-Present CPU {:.2} ms/f vs GPU busy {:.2} ms/f (frame {:.2} ms/f)",
+            cpu_np.mean, gpu.mean, dt.mean
+        ),
+    }
+}
+
+fn build_report(st: &BreakdownState) -> BreakdownReport {
+    let n = st.frames.len();
+    let nf = n.max(1) as f64;
+    let first_frame = st.frames.first().map_or(0, |f| f.frame);
+    let last_frame = st.frames.last().map_or(0, |f| f.frame);
+
+    let dts: Vec<f64> = st.frames.iter().map(|f| f.dt_ms).collect();
+    let press: Vec<f64> = st.frames.iter().map(|f| f.present_ms).collect();
+    let cpus: Vec<f64> = st.frames.iter().map(|f| f.cpu_non_present_ms).collect();
+    let gpus: Vec<f64> = st.frames.iter().map(|f| f.gpu_busy_ms).collect();
+    let cs_encs: Vec<f64> = st.frames.iter().map(|f| f.cs_encode_ms).collect();
+    let cs_flushes: Vec<f64> = st.frames.iter().map(|f| f.cs_flush_wait_ms).collect();
+
+    let wall_ms_total: f64 = dts.iter().sum();
+    let dt_ms = compute_dist(&dts);
+    let present_ms = compute_dist(&press);
+    let cpu_non_present_ms = compute_dist(&cpus);
+    let gpu_busy_ms = compute_dist(&gpus);
+    let cs_encode_ms = compute_dist(&cs_encs);
+    let cs_flush_wait_ms = compute_dist(&cs_flushes);
+    let fps = if dt_ms.mean > 0.0 {
+        1000.0 / dt_ms.mean
+    } else {
+        0.0
+    };
+    let hitches_25ms = dts.iter().filter(|&&d| d >= 25.0).count();
+    let hitches_50ms = dts.iter().filter(|&&d| d >= 50.0).count();
+    let sync_vsync_frames = st.frames.iter().filter(|f| f.sync >= 1).count();
+    let sync_immediate_frames = n.saturating_sub(sync_vsync_frames);
+
+    let mut role_totals_ms = [0.0f64; 7];
+    for f in &st.frames {
+        for i in 0..7 {
+            role_totals_ms[i] += f.role_cpu_ms[i];
+        }
+    }
+    let roles: Vec<RoleSummary> = ThreadRole::ALL
+        .iter()
+        .map(|&r| {
+            let total_ms = role_totals_ms[r.index()];
+            let mpf = total_ms / nf;
+            let pct = if dt_ms.mean > 0.0 {
+                100.0 * mpf / dt_ms.mean
+            } else {
+                0.0
+            };
+            RoleSummary {
+                role: r.as_str(),
+                total_ms,
+                ms_per_frame: mpf,
+                pct_of_frame_wall: pct,
+            }
+        })
+        .collect();
+
+    let mut threads: Vec<ThreadSummary> = st
+        .thread_accums
+        .values()
+        .map(|a| {
+            let user_ms = a.user_100ns as f64 / 10_000.0;
+            let kernel_ms = a.kernel_100ns as f64 / 10_000.0;
+            let total_ms = user_ms + kernel_ms;
+            let mpf = total_ms / nf;
+            let pct = if dt_ms.mean > 0.0 {
+                100.0 * mpf / dt_ms.mean
+            } else {
+                0.0
+            };
+            ThreadSummary {
+                tid: a.tid,
+                name: a.name.clone(),
+                role: a.role.unwrap_or(ThreadRole::Other).as_str(),
+                user_ms,
+                kernel_ms,
+                total_ms,
+                ms_per_frame: mpf,
+                pct_of_frame_wall: pct,
+            }
+        })
+        .filter(|t| t.total_ms > 0.001)
+        .collect();
+    threads.sort_by(|a, b| b.total_ms.total_cmp(&a.total_ms));
+
+    let aot_misses_total: u64 = st.frames.iter().map(|f| f.aot_misses).sum();
+    let jit_compiles_total: u64 = st.frames.iter().map(|f| f.jit_compiles).sum();
+    let jit_compile_ms_total: f64 = st.frames.iter().map(|f| f.jit_compile_ms).sum();
+    let jit_compile_max_frame_ms = st
+        .frames
+        .iter()
+        .map(|f| f.jit_compile_ms)
+        .fold(0.0f64, f64::max);
+    let aot_kills_total: u64 = st.frames.iter().map(|f| f.aot_kills).sum();
+    let interp_fast_total: u64 = st.frames.iter().map(|f| f.interp_fast_steps).sum();
+    let interp_generic_total: u64 = st.frames.iter().map(|f| f.interp_generic_steps).sum();
+    let aot_insns_total: u64 = st.frames.iter().map(|f| f.aot_insns).sum();
+    let runtime_jit_insns_total: u64 = st.frames.iter().map(|f| f.runtime_jit_insns).sum();
+    let tot_insns = aot_insns_total
+        .saturating_add(runtime_jit_insns_total)
+        .saturating_add(interp_fast_total)
+        .saturating_add(interp_generic_total);
+    let aot_hit_pct = if tot_insns > 0 {
+        100.0 * aot_insns_total as f64 / tot_insns as f64
+    } else {
+        100.0
+    };
+
+    let slow_bridge_total: u64 = st.frames.iter().map(|f| f.slow_bridge_calls).sum();
+    let plain_bridge_total: u64 = st.frames.iter().map(|f| f.plain_bridge_calls).sum();
+    let host_to_guest_total: u64 = st.frames.iter().map(|f| f.host_to_guest_calls).sum();
+    let d3d12_ecl_total: u64 = st.frames.iter().map(|f| f.d3d12_ecl_calls).sum();
+    let d3d12_submit_cbs_total: u64 = st.frames.iter().map(|f| f.d3d12_submit_cbs).sum();
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let top_gpu_label: Option<String> = st.gpu_passes.as_ref().and_then(|gp| {
+        gp.top_shaders.first().map(|s| {
+            let tag = s.tag.unwrap_or("shader");
+            format!(
+                "{} {:#018x} [{}] {}x{} ({:.2} ms/f)",
+                s.kind, s.shader_key, tag, s.w, s.h, s.dur_ms
+            )
+        })
+    });
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let top_gpu_label: Option<String> = None;
+
+    let sync_vsync_pct = 100.0 * sync_vsync_frames as f64 / nf;
+    let limiter = diagnose_limiter(
+        &dt_ms,
+        &present_ms,
+        &cpu_non_present_ms,
+        &gpu_busy_ms,
+        &cs_encode_ms,
+        &cs_flush_wait_ms,
+        jit_compile_ms_total / nf,
+        sync_vsync_pct,
+        &threads,
+        top_gpu_label.as_deref(),
+    );
+
+    BreakdownReport {
+        exe: st.exe.clone(),
+        game_dir: st.game_dir.clone(),
+        manifest: st.manifest.clone(),
+        requested_start: st.range.start,
+        requested_end_exclusive: st.range.end_exclusive,
+        first_frame,
+        last_frame,
+        frame_count: n,
+        wall_ms_total,
+        fps,
+        dt_ms,
+        present_ms,
+        cpu_non_present_ms,
+        gpu_busy_ms,
+        cs_encode_ms,
+        cs_flush_wait_ms,
+        hitches_25ms,
+        hitches_50ms,
+        sync_vsync_frames,
+        sync_immediate_frames,
+        roles,
+        threads,
+        aot_misses_total,
+        jit_compiles_total,
+        jit_compile_ms_total,
+        jit_compile_max_frame_ms,
+        aot_kills_total,
+        interp_fast_total,
+        interp_generic_total,
+        aot_insns_total,
+        runtime_jit_insns_total,
+        aot_hit_pct,
+        slow_bridge_total,
+        plain_bridge_total,
+        host_to_guest_total,
+        d3d12_ecl_total,
+        d3d12_submit_cbs_total,
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        gpu_passes: st.gpu_passes.clone(),
+        limiter,
+        frames: st.frames.clone(),
+    }
+}
+
+fn render_summary(r: &BreakdownReport) -> String {
+    let nf = r.frame_count.max(1) as f64;
+    let mut s = String::with_capacity(2048);
+    let _ = writeln!(s, "=== Per-Frame Breakdown Summary ===");
+    let _ = writeln!(
+        s,
+        "Target: {} | Window: frames {}..={} ({} frames, {:.1} ms wall) | FPS: {:.2}",
+        r.exe, r.first_frame, r.last_frame, r.frame_count, r.wall_ms_total, r.fps
+    );
+    let _ = writeln!(
+        s,
+        "Primary Limiter: [{}] {}",
+        r.limiter.primary, r.limiter.detail
+    );
+    let _ = writeln!(s, "\n[Present Pacing]");
+    let _ = writeln!(
+        s,
+        "  frame dt_ms        : mean={:6.2}  p50={:6.2}  p95={:6.2}  p99={:6.2}  min={:6.2}  max={:6.2}  (hitches >=25ms: {}, >=50ms: {})",
+        r.dt_ms.mean, r.dt_ms.p50, r.dt_ms.p95, r.dt_ms.p99, r.dt_ms.min, r.dt_ms.max, r.hitches_25ms, r.hitches_50ms
+    );
+    let _ = writeln!(
+        s,
+        "  present_ms         : mean={:6.2}  p50={:6.2}  p95={:6.2}  max={:6.2}  (sync>=1: {}, sync=0: {})",
+        r.present_ms.mean, r.present_ms.p50, r.present_ms.p95, r.present_ms.max, r.sync_vsync_frames, r.sync_immediate_frames
+    );
+    let _ = writeln!(
+        s,
+        "  cpu_non_present_ms : mean={:6.2}  p50={:6.2}  p95={:6.2}  max={:6.2}",
+        r.cpu_non_present_ms.mean, r.cpu_non_present_ms.p50, r.cpu_non_present_ms.p95, r.cpu_non_present_ms.max
+    );
+    let _ = writeln!(
+        s,
+        "  gpu_busy_ms        : mean={:6.2}  p50={:6.2}  p95={:6.2}  max={:6.2}",
+        r.gpu_busy_ms.mean, r.gpu_busy_ms.p50, r.gpu_busy_ms.p95, r.gpu_busy_ms.max
+    );
+    let _ = writeln!(
+        s,
+        "  cs_encode_ms       : mean={:6.2}  p95={:6.2}  | cs_flush_wait_ms: mean={:6.2}  p95={:6.2}",
+        r.cs_encode_ms.mean, r.cs_encode_ms.p95, r.cs_flush_wait_ms.mean, r.cs_flush_wait_ms.p95
+    );
+
+    let _ = writeln!(s, "\n[CPU Time by Thread Role (Mach user+kernel)]");
+    for role in &r.roles {
+        if role.total_ms > 0.001 {
+            let _ = writeln!(
+                s,
+                "  {:<8} : {:6.2} ms/frame ({:5.1}% of wall, {:8.1} ms total)",
+                role.role, role.ms_per_frame, role.pct_of_frame_wall, role.total_ms
+            );
+        }
+    }
+    let _ = writeln!(s, "  Top individual threads:");
+    for t in r.threads.iter().take(12) {
+        let tid_str = if t.tid == HOST_CS_TID {
+            "host-cs".to_string()
+        } else {
+            format!("{:#x}", t.tid)
+        };
+        let _ = writeln!(
+            s,
+            "    {:>8} [{:<6}] {:<26} : {:6.2} ms/f (user {:5.2}, sys {:5.2}, {:5.1}% wall)",
+            tid_str,
+            t.role,
+            if t.name.is_empty() { "<unnamed>" } else { &t.name },
+            t.ms_per_frame,
+            t.user_ms / nf,
+            t.kernel_ms / nf,
+            t.pct_of_frame_wall,
+        );
+    }
+
+    let _ = writeln!(s, "\n[JIT / AOT & Bridge Calls]");
+    let _ = writeln!(
+        s,
+        "  AOT hit rate       : {:.4}% (aot_insns={}, runtime_jit_insns={}, interp_fast={}, interp_generic={})",
+        r.aot_hit_pct, r.aot_insns_total, r.runtime_jit_insns_total, r.interp_fast_total, r.interp_generic_total
+    );
+    let _ = writeln!(
+        s,
+        "  JIT/AOT stalls     : aot_misses={} jit_compiles={} jit_compile_ms={:.3} (max_frame={:.3} ms) aot_kills={}",
+        r.aot_misses_total, r.jit_compiles_total, r.jit_compile_ms_total, r.jit_compile_max_frame_ms, r.aot_kills_total
+    );
+    let _ = writeln!(
+        s,
+        "  Bridge calls/frame : slow_xfer={:.1}  plain_xfer={:.1}  host_to_guest={:.1}  d3d12_ecl={:.1}  metal_cbs={:.1}",
+        r.slow_bridge_total as f64 / nf,
+        r.plain_bridge_total as f64 / nf,
+        r.host_to_guest_total as f64 / nf,
+        r.d3d12_ecl_total as f64 / nf,
+        r.d3d12_submit_cbs_total as f64 / nf,
+    );
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(gp) = &r.gpu_passes {
+        let _ = writeln!(s, "\n[GPU Command-Buffer Time per Pass]");
+        let _ = writeln!(
+            s,
+            "  lists/f={:.1} busy={:.3} ms/f idle_in_list={:.3} ms/f idle_list_start={:.3} ms/f (barriers none={:.3} masked={:.3} full={:.3}; bad={} overflow={} no_slice={})",
+            gp.lists_per_frame,
+            gp.busy_ms,
+            gp.idle_in_list_ms,
+            gp.idle_list_start_ms,
+            gp.idle_by_barrier_ms[0],
+            gp.idle_by_barrier_ms[1],
+            gp.idle_by_barrier_ms[2],
+            gp.bad,
+            gp.overflow,
+            gp.no_slice,
+        );
+        for k in &gp.by_kind {
+            if k.count_per_frame > 0.0 || k.dur_ms > 0.0 {
+                let _ = writeln!(
+                    s,
+                    "  kind {:<8} : dur={:6.3}ms excl={:6.3}ms idle={:6.3}ms n/f={:.1}",
+                    k.kind, k.dur_ms, k.excl_ms, k.idle_ms, k.count_per_frame
+                );
+            }
+        }
+        let _ = writeln!(s, "  Top GPU passes/shaders:");
+        for sh in gp.top_shaders.iter().take(12) {
+            let tag = sh.tag.map_or(String::new(), |t| format!(" [{t}]"));
+            let _ = writeln!(
+                s,
+                "    {:6.3} ms/f ({:4.1}%) {:<7} {:016x} {:>4}x{:<4} n/f={:4.1} mean={:6.1}us draws={:.1} disp={:.1}{tag}",
+                sh.dur_ms,
+                sh.pct,
+                sh.kind,
+                sh.shader_key,
+                sh.w,
+                sh.h,
+                sh.count_per_frame,
+                sh.mean_us,
+                sh.draws,
+                sh.dispatches,
+            );
+        }
+    }
+    s
+}
+
+fn fmt_f(v: f64) -> String {
+    if v.is_finite() {
+        format!("{v:.4}")
+    } else {
+        "0.0".to_string()
+    }
+}
+
+fn write_dist_json(out: &mut String, d: &DistStats) {
+    let _ = write!(
+        out,
+        "{{\"mean\":{},\"p50\":{},\"p95\":{},\"p99\":{},\"min\":{},\"max\":{}}}",
+        fmt_f(d.mean),
+        fmt_f(d.p50),
+        fmt_f(d.p95),
+        fmt_f(d.p99),
+        fmt_f(d.min),
+        fmt_f(d.max),
+    );
+}
+
+fn render_json(r: &BreakdownReport) -> String {
+    let nf = r.frame_count.max(1) as f64;
+    let mut out = String::with_capacity(8192);
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": 1,");
+    let _ = writeln!(out, "  \"target\": {{");
+    let _ = writeln!(out, "    \"exe\": {},", json_quote(&r.exe));
+    let _ = writeln!(out, "    \"game_dir\": {},", json_quote(&r.game_dir));
+    let _ = writeln!(out, "    \"manifest\": {}", json_quote(&r.manifest));
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"window\": {{");
+    let _ = writeln!(out, "    \"requested_start\": {},", r.requested_start);
+    match r.requested_end_exclusive {
+        Some(e) => {
+            let _ = writeln!(out, "    \"requested_end_exclusive\": {e},");
+        }
+        None => {
+            let _ = writeln!(out, "    \"requested_end_exclusive\": null,");
+        }
+    }
+    let _ = writeln!(out, "    \"first_frame\": {},", r.first_frame);
+    let _ = writeln!(out, "    \"last_frame\": {},", r.last_frame);
+    let _ = writeln!(out, "    \"frame_count\": {},", r.frame_count);
+    let _ = writeln!(out, "    \"wall_ms_total\": {},", fmt_f(r.wall_ms_total));
+    let _ = writeln!(out, "    \"fps\": {}", fmt_f(r.fps));
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"limiter\": {{");
+    let _ = writeln!(out, "    \"primary\": {},", json_quote(r.limiter.primary));
+    let _ = writeln!(out, "    \"detail\": {}", json_quote(&r.limiter.detail));
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"present_pacing\": {{");
+    let _ = write!(out, "    \"dt_ms\": ");
+    write_dist_json(&mut out, &r.dt_ms);
+    let _ = writeln!(out, ",");
+    let _ = write!(out, "    \"present_ms\": ");
+    write_dist_json(&mut out, &r.present_ms);
+    let _ = writeln!(out, ",");
+    let _ = write!(out, "    \"cpu_non_present_ms\": ");
+    write_dist_json(&mut out, &r.cpu_non_present_ms);
+    let _ = writeln!(out, ",");
+    let _ = write!(out, "    \"gpu_busy_ms\": ");
+    write_dist_json(&mut out, &r.gpu_busy_ms);
+    let _ = writeln!(out, ",");
+    let _ = write!(out, "    \"cs_encode_ms\": ");
+    write_dist_json(&mut out, &r.cs_encode_ms);
+    let _ = writeln!(out, ",");
+    let _ = write!(out, "    \"cs_flush_wait_ms\": ");
+    write_dist_json(&mut out, &r.cs_flush_wait_ms);
+    let _ = writeln!(out, ",");
+    let _ = writeln!(out, "    \"hitches_25ms\": {},", r.hitches_25ms);
+    let _ = writeln!(out, "    \"hitches_50ms\": {},", r.hitches_50ms);
+    let _ = writeln!(out, "    \"sync_vsync_frames\": {},", r.sync_vsync_frames);
+    let _ = writeln!(out, "    \"sync_immediate_frames\": {}", r.sync_immediate_frames);
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"cpu_by_role\": [");
+    for (i, role) in r.roles.iter().enumerate() {
+        let comma = if i + 1 < r.roles.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"role\":{},\"total_ms\":{},\"ms_per_frame\":{},\"pct_of_frame_wall\":{}}}{comma}",
+            json_quote(role.role),
+            fmt_f(role.total_ms),
+            fmt_f(role.ms_per_frame),
+            fmt_f(role.pct_of_frame_wall),
+        );
+    }
+    let _ = writeln!(out, "  ],");
+
+    let _ = writeln!(out, "  \"threads\": [");
+    for (i, t) in r.threads.iter().enumerate() {
+        let comma = if i + 1 < r.threads.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"tid\":{},\"name\":{},\"role\":{},\"user_ms\":{},\"kernel_ms\":{},\"total_ms\":{},\"ms_per_frame\":{},\"pct_of_frame_wall\":{}}}{comma}",
+            t.tid,
+            json_quote(&t.name),
+            json_quote(t.role),
+            fmt_f(t.user_ms),
+            fmt_f(t.kernel_ms),
+            fmt_f(t.total_ms),
+            fmt_f(t.ms_per_frame),
+            fmt_f(t.pct_of_frame_wall),
+        );
+    }
+    let _ = writeln!(out, "  ],");
+
+    let _ = writeln!(out, "  \"jit_aot\": {{");
+    let _ = writeln!(out, "    \"aot_insns\": {},", r.aot_insns_total);
+    let _ = writeln!(out, "    \"runtime_jit_insns\": {},", r.runtime_jit_insns_total);
+    let _ = writeln!(out, "    \"aot_hit_pct\": {},", fmt_f(r.aot_hit_pct));
+    let _ = writeln!(out, "    \"aot_misses\": {},", r.aot_misses_total);
+    let _ = writeln!(out, "    \"jit_compiles\": {},", r.jit_compiles_total);
+    let _ = writeln!(out, "    \"jit_compile_ms_total\": {},", fmt_f(r.jit_compile_ms_total));
+    let _ = writeln!(
+        out,
+        "    \"jit_compile_ms_per_frame\": {},",
+        fmt_f(r.jit_compile_ms_total / nf)
+    );
+    let _ = writeln!(
+        out,
+        "    \"jit_compile_max_frame_ms\": {},",
+        fmt_f(r.jit_compile_max_frame_ms)
+    );
+    let _ = writeln!(out, "    \"aot_kills\": {},", r.aot_kills_total);
+    let _ = writeln!(out, "    \"interp_fast_steps\": {},", r.interp_fast_total);
+    let _ = writeln!(out, "    \"interp_generic_steps\": {}", r.interp_generic_total);
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"bridge_calls\": {{");
+    let _ = writeln!(out, "    \"slow_host_xfer_total\": {},", r.slow_bridge_total);
+    let _ = writeln!(
+        out,
+        "    \"slow_host_xfer_per_frame\": {},",
+        fmt_f(r.slow_bridge_total as f64 / nf)
+    );
+    let _ = writeln!(out, "    \"plain_host_xfer_total\": {},", r.plain_bridge_total);
+    let _ = writeln!(
+        out,
+        "    \"plain_host_xfer_per_frame\": {},",
+        fmt_f(r.plain_bridge_total as f64 / nf)
+    );
+    let _ = writeln!(out, "    \"host_to_guest_va8_total\": {},", r.host_to_guest_total);
+    let _ = writeln!(
+        out,
+        "    \"host_to_guest_va8_per_frame\": {},",
+        fmt_f(r.host_to_guest_total as f64 / nf)
+    );
+    let _ = writeln!(out, "    \"d3d12_ecl_total\": {},", r.d3d12_ecl_total);
+    let _ = writeln!(
+        out,
+        "    \"d3d12_ecl_per_frame\": {},",
+        fmt_f(r.d3d12_ecl_total as f64 / nf)
+    );
+    let _ = writeln!(out, "    \"d3d12_submit_cbs_total\": {},", r.d3d12_submit_cbs_total);
+    let _ = writeln!(
+        out,
+        "    \"d3d12_submit_cbs_per_frame\": {}",
+        fmt_f(r.d3d12_submit_cbs_total as f64 / nf)
+    );
+    let _ = writeln!(out, "  }},");
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(gp) = &r.gpu_passes {
+        let _ = writeln!(out, "  \"gpu_passes\": {{");
+        let _ = writeln!(out, "    \"frames\": {},", gp.frames);
+        let _ = writeln!(out, "    \"lists_per_frame\": {},", fmt_f(gp.lists_per_frame));
+        let _ = writeln!(out, "    \"busy_ms\": {},", fmt_f(gp.busy_ms));
+        let _ = writeln!(out, "    \"idle_in_list_ms\": {},", fmt_f(gp.idle_in_list_ms));
+        let _ = writeln!(out, "    \"idle_list_start_ms\": {},", fmt_f(gp.idle_list_start_ms));
+        let _ = writeln!(
+            out,
+            "    \"idle_by_barrier_ms\": [{}, {}, {}],",
+            fmt_f(gp.idle_by_barrier_ms[0]),
+            fmt_f(gp.idle_by_barrier_ms[1]),
+            fmt_f(gp.idle_by_barrier_ms[2])
+        );
+        let _ = writeln!(out, "    \"bad\": {},", gp.bad);
+        let _ = writeln!(out, "    \"overflow\": {},", gp.overflow);
+        let _ = writeln!(out, "    \"no_slice\": {},", gp.no_slice);
+        let _ = writeln!(out, "    \"by_kind\": [");
+        for (i, k) in gp.by_kind.iter().enumerate() {
+            let comma = if i + 1 < gp.by_kind.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "      {{\"kind\":{},\"dur_ms\":{},\"excl_ms\":{},\"idle_ms\":{},\"count_per_frame\":{}}}{comma}",
+                json_quote(k.kind),
+                fmt_f(k.dur_ms),
+                fmt_f(k.excl_ms),
+                fmt_f(k.idle_ms),
+                fmt_f(k.count_per_frame),
+            );
+        }
+        let _ = writeln!(out, "    ],");
+        let _ = writeln!(out, "    \"top_passes\": [");
+        for (i, p) in gp.top_passes.iter().enumerate() {
+            let comma = if i + 1 < gp.top_passes.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "      {{\"list_ord\":{},\"enc_ord\":{},\"kind\":{},\"w\":{},\"h\":{},\"dur_ms\":{},\"excl_ms\":{},\"idle_ms\":{},\"count_per_frame\":{},\"mean_us\":{},\"draws\":{},\"dispatches\":{},\"icb\":{}}}{comma}",
+                p.list_ord,
+                p.enc_ord,
+                json_quote(p.kind),
+                p.w,
+                p.h,
+                fmt_f(p.dur_ms),
+                fmt_f(p.excl_ms),
+                fmt_f(p.idle_ms),
+                fmt_f(p.count_per_frame),
+                fmt_f(p.mean_us),
+                fmt_f(p.draws),
+                fmt_f(p.dispatches),
+                fmt_f(p.icb),
+            );
+        }
+        let _ = writeln!(out, "    ],");
+        let _ = writeln!(out, "    \"top_shaders\": [");
+        for (i, sh) in gp.top_shaders.iter().enumerate() {
+            let comma = if i + 1 < gp.top_shaders.len() { "," } else { "" };
+            let tag_json = match sh.tag {
+                Some(t) => json_quote(t),
+                None => "null".to_string(),
+            };
+            let _ = writeln!(
+                out,
+                "      {{\"kind\":{},\"shader_key\":{},\"tag\":{tag_json},\"w\":{},\"h\":{},\"dur_ms\":{},\"excl_ms\":{},\"pct\":{},\"count_per_frame\":{},\"mean_us\":{},\"draws\":{},\"dispatches\":{},\"icb\":{}}}{comma}",
+                json_quote(sh.kind),
+                json_quote(&format!("{:016x}", sh.shader_key)),
+                sh.w,
+                sh.h,
+                fmt_f(sh.dur_ms),
+                fmt_f(sh.excl_ms),
+                fmt_f(sh.pct),
+                fmt_f(sh.count_per_frame),
+                fmt_f(sh.mean_us),
+                fmt_f(sh.draws),
+                fmt_f(sh.dispatches),
+                fmt_f(sh.icb),
+            );
+        }
+        let _ = writeln!(out, "    ],");
+        let _ = writeln!(out, "    \"submits\": [");
+        for (i, sb) in gp.submits.iter().enumerate() {
+            let comma = if i + 1 < gp.submits.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "      {{\"list_ord\":{},\"queue\":{},\"wait\":{},\"count_per_frame\":{},\"ecl_to_commit_us\":{},\"commit_to_start_us\":{},\"idle_ms\":{},\"commit_vs_idle_us\":{}}}{comma}",
+                sb.list_ord,
+                sb.queue,
+                sb.wait,
+                fmt_f(sb.count_per_frame),
+                fmt_f(sb.ecl_to_commit_us),
+                fmt_f(sb.commit_to_start_us),
+                fmt_f(sb.idle_ms),
+                fmt_f(sb.commit_vs_idle_us),
+            );
+        }
+        let _ = writeln!(out, "    ]");
+        let _ = writeln!(out, "  }},");
+    } else {
+        let _ = writeln!(out, "  \"gpu_passes\": null,");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = writeln!(out, "  \"gpu_passes\": null,");
+
+    let _ = writeln!(out, "  \"frames\": [");
+    for (i, f) in r.frames.iter().enumerate() {
+        let comma = if i + 1 < r.frames.len() { "," } else { "" };
+        let _ = writeln!(
+            out,
+            "    {{\"frame\":{},\"elapsed_ms\":{},\"dt_ms\":{},\"present_ms\":{},\"cpu_non_present_ms\":{},\"sync\":{},\"gpu_busy_ms\":{},\"cs_encode_ms\":{},\"cs_flush_wait_ms\":{},\"cpu_main_ms\":{},\"cpu_render_ms\":{},\"cpu_submit_ms\":{},\"cpu_jobs_ms\":{},\"cpu_other_ms\":{},\"aot_misses\":{},\"jit_compiles\":{},\"jit_compile_ms\":{},\"slow_bridge_calls\":{},\"plain_bridge_calls\":{},\"d3d12_ecl_calls\":{}}}{comma}",
+            f.frame,
+            fmt_f(f.elapsed_ms),
+            fmt_f(f.dt_ms),
+            fmt_f(f.present_ms),
+            fmt_f(f.cpu_non_present_ms),
+            f.sync,
+            fmt_f(f.gpu_busy_ms),
+            fmt_f(f.cs_encode_ms),
+            fmt_f(f.cs_flush_wait_ms),
+            fmt_f(f.role_cpu_ms[ThreadRole::Main.index()]),
+            fmt_f(f.role_cpu_ms[ThreadRole::Render.index()]),
+            fmt_f(f.role_cpu_ms[ThreadRole::Submit.index()]),
+            fmt_f(f.role_cpu_ms[ThreadRole::Jobs.index()]),
+            fmt_f(
+                f.role_cpu_ms[ThreadRole::Io.index()]
+                    + f.role_cpu_ms[ThreadRole::Audio.index()]
+                    + f.role_cpu_ms[ThreadRole::Other.index()]
+            ),
+            f.aot_misses,
+            f.jit_compiles,
+            fmt_f(f.jit_compile_ms),
+            f.slow_bridge_calls,
+            f.plain_bridge_calls,
+            f.d3d12_ecl_calls,
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    out.push_str("}\n");
+    out
+}
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_range_parsing_and_membership() {
+        let r1 = FrameRange::parse("100..400").unwrap();
+        assert_eq!(r1, FrameRange { start: 100, end_exclusive: Some(400) });
+        assert!(!r1.contains(99));
+        assert!(r1.contains(100));
+        assert!(r1.contains(399));
+        assert!(r1.is_last_frame(399));
+        assert!(!r1.contains(400));
+
+        let r2 = FrameRange::parse("50..=75").unwrap();
+        assert_eq!(r2, FrameRange { start: 50, end_exclusive: Some(76) });
+        assert!(r2.contains(75));
+        assert!(r2.is_last_frame(75));
+        assert!(!r2.contains(76));
+
+        let r3 = FrameRange::parse("200..").unwrap();
+        assert_eq!(r3, FrameRange { start: 200, end_exclusive: None });
+        assert!(r3.contains(10_000));
+        assert!(!r3.is_last_frame(10_000));
+
+        let r4 = FrameRange::parse("..50").unwrap();
+        assert_eq!(r4, FrameRange { start: 1, end_exclusive: Some(50) });
+
+        assert!(FrameRange::parse("0..10").is_err());
+        assert!(FrameRange::parse("10..10").is_err());
+        assert!(FrameRange::parse("20..10").is_err());
+        assert!(FrameRange::parse("10..=").is_err());
+        assert!(FrameRange::parse("bad").is_err());
+    }
+
+    #[test]
+    fn thread_role_classification_is_generic() {
+        assert_eq!(
+            classify_thread_role(HOST_CS_TID, "d3d12-metal-cs", 0, 1, 0x100, 0x1c8, 0x1fc, true),
+            ThreadRole::Submit
+        );
+        assert_eq!(
+            classify_thread_role(0x100, "", 0x140001000, 1, 0x100, 0x1c8, 0x1fc, false),
+            ThreadRole::Main
+        );
+        assert_eq!(
+            classify_thread_role(0x1c8, "InternalRenderThread", 0x140002000, 1, 0x100, 0x1c8, 0x1fc, false),
+            ThreadRole::Render
+        );
+        assert_eq!(
+            classify_thread_role(0x1fc, "Submit Thread", 0x140003000, 2, 0x100, 0x1c8, 0x1fc, false),
+            ThreadRole::Submit
+        );
+        assert_eq!(
+            classify_thread_role(0x208, "Physics Worker 0", 0x140004000, 8, 0x100, 0x1c8, 0x1fc, false),
+            ThreadRole::Jobs
+        );
+        // Unnamed worker pool (3+ threads sharing same guest start_address) -> Jobs.
+        assert_eq!(
+            classify_thread_role(0x210, "", 0x140005000, 6, 0x100, 0x1c8, 0x1fc, false),
+            ThreadRole::Jobs
+        );
+        assert_eq!(
+            classify_thread_role(0x1bc, "Archive Resolve IO", 0x140006000, 1, 0x100, 0x1c8, 0x1fc, false),
+            ThreadRole::Io
+        );
+        assert_eq!(
+            classify_thread_role(0x238, "Audio Mixer", 0x140007000, 1, 0x100, 0x1c8, 0x1fc, false),
+            ThreadRole::Audio
+        );
+    }
+
+    #[test]
+    fn limiter_diagnosis_and_json_summary_roundtrip() {
+        let mut st = BreakdownState {
+            path: PathBuf::from("/tmp/test_breakdown.json"),
+            range: FrameRange::parse("10..12").unwrap(),
+            exe: "TestGame.exe".to_string(),
+            game_dir: "/tmp/game".to_string(),
+            manifest: "games/test/game.toml".to_string(),
+            first_ts_ns: Some(0),
+            prev: None,
+            window_started: true,
+            written: false,
+            present_tid: 0x1c8,
+            submit_tid: 0x1fc,
+            frames: vec![
+                FrameRecord {
+                    frame: 10,
+                    elapsed_ms: 100.0,
+                    dt_ms: 16.6,
+                    present_ms: 12.0,
+                    cpu_non_present_ms: 4.6,
+                    sync: 1,
+                    gpu_busy_ms: 3.1,
+                    cs_encode_ms: 2.2,
+                    cs_flush_wait_ms: 0.4,
+                    role_cpu_ms: [1.0, 2.5, 2.0, 0.8, 0.0, 0.2, 0.0],
+                    aot_misses: 0,
+                    jit_compiles: 0,
+                    jit_compile_ms: 0.0,
+                    aot_kills: 0,
+                    interp_fast_steps: 0,
+                    interp_generic_steps: 0,
+                    aot_insns: 1_000_000,
+                    runtime_jit_insns: 0,
+                    slow_bridge_calls: 120,
+                    plain_bridge_calls: 450,
+                    host_to_guest_calls: 15,
+                    d3d12_ecl_calls: 4,
+                    d3d12_submit_cbs: 8,
+                },
+                FrameRecord {
+                    frame: 11,
+                    elapsed_ms: 116.8,
+                    dt_ms: 16.8,
+                    present_ms: 12.2,
+                    cpu_non_present_ms: 4.6,
+                    sync: 1,
+                    gpu_busy_ms: 3.3,
+                    cs_encode_ms: 2.4,
+                    cs_flush_wait_ms: 0.5,
+                    role_cpu_ms: [1.1, 2.6, 2.1, 0.9, 0.0, 0.2, 0.0],
+                    aot_misses: 0,
+                    jit_compiles: 0,
+                    jit_compile_ms: 0.0,
+                    aot_kills: 0,
+                    interp_fast_steps: 0,
+                    interp_generic_steps: 0,
+                    aot_insns: 1_000_000,
+                    runtime_jit_insns: 0,
+                    slow_bridge_calls: 122,
+                    plain_bridge_calls: 460,
+                    host_to_guest_calls: 16,
+                    d3d12_ecl_calls: 4,
+                    d3d12_submit_cbs: 8,
+                },
+            ],
+            thread_accums: HashMap::from([(
+                0x1c8,
+                ThreadAccum {
+                    tid: 0x1c8,
+                    name: "RenderThread".to_string(),
+                    role: Some(ThreadRole::Render),
+                    user_100ns: 45_000,
+                    kernel_100ns: 6_000,
+                },
+            )]),
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            gpu_passes: None,
+        };
+        let rep = build_report(&st);
+        assert_eq!(rep.limiter.primary, "present_pacing");
+        assert_eq!(rep.frame_count, 2);
+        assert!((rep.aot_hit_pct - 100.0).abs() < 1e-6);
+
+        let json = render_json(&rep);
+        assert!(json.contains("\"schema_version\": 1"));
+        assert!(json.contains("\"primary\": \"present_pacing\""));
+        assert!(json.contains("\"slow_host_xfer_total\": 242"));
+        assert!(json.contains("\"plain_host_xfer_total\": 910"));
+
+        let sum = render_summary(&rep);
+        assert!(sum.contains("Primary Limiter: [present_pacing]"));
+        assert!(sum.contains("RenderThread"));
+        assert_eq!(
+            summary_path_for(Path::new("/tmp/foo.json")),
+            PathBuf::from("/tmp/foo.summary.txt")
+        );
+
+        // GPU-bound diagnosis case.
+        st.frames[0].present_ms = 1.0;
+        st.frames[0].cpu_non_present_ms = 15.6;
+        st.frames[0].gpu_busy_ms = 16.0;
+        st.frames[1].present_ms = 1.0;
+        st.frames[1].cpu_non_present_ms = 15.8;
+        st.frames[1].gpu_busy_ms = 16.2;
+        let rep_gpu = build_report(&st);
+        assert_eq!(rep_gpu.limiter.primary, "gpu_bound");
+    }
+}

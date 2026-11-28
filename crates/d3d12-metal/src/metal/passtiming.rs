@@ -257,6 +257,7 @@ pub struct PassLog {
 
 static LIST_ORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static NO_SLICE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FORCE_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
@@ -284,9 +285,24 @@ fn split_from_env() -> bool {
         .is_some_and(|v| v.trim() == "2")
 }
 
-pub fn enabled() -> bool {
+/// Whether `PORT_PASS_TIMING` / `AW2_PASS_TIMING` was explicitly enabled via environment.
+pub fn env_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(enabled_from_env)
+}
+
+/// Programmatically enable pass timing (used by unified frame breakdown diagnostics).
+pub fn enable_programmatic() {
+    FORCE_ENABLED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether pass timing was enabled programmatically (e.g., by `--frame-breakdown`).
+pub fn programmatic_enabled() -> bool {
+    FORCE_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+}
+
+pub fn enabled() -> bool {
+    FORCE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) || env_enabled()
 }
 
 /// `PORT_PASS_TIMING=2` (legacy alias `AW2_PASS_TIMING=2`): give every
@@ -734,6 +750,223 @@ pub(crate) fn resolve_for_test_with(logs: Vec<PassLog>, copy_light: bool) -> Tes
         .collect();
     drop(logs);
     TestPassSummary { bad: st.agg.bad, kind_n: st.agg.kind_n, shaders, raw_ts }
+}
+
+/// Per-encoder-kind GPU timing summary (averaged per frame).
+#[derive(Clone, Debug, Default)]
+pub struct PassKindTiming {
+    pub kind: &'static str,
+    pub dur_ms: f64,
+    pub excl_ms: f64,
+    pub idle_ms: f64,
+    pub count_per_frame: f64,
+}
+
+/// One costliest GPU pass (`(list_ord, enc_ord, kind, w, h)`) averaged per frame.
+#[derive(Clone, Debug)]
+pub struct PassEntryTiming {
+    pub list_ord: u32,
+    pub enc_ord: u32,
+    pub kind: &'static str,
+    pub w: u32,
+    pub h: u32,
+    pub dur_ms: f64,
+    pub excl_ms: f64,
+    pub idle_ms: f64,
+    pub count_per_frame: f64,
+    pub mean_us: f64,
+    pub draws: f64,
+    pub dispatches: f64,
+    pub icb: f64,
+    pub sync_counts: [u64; 3],
+}
+
+/// One costliest shader/internal pass group averaged per frame.
+#[derive(Clone, Debug)]
+pub struct ShaderPassTiming {
+    pub kind: &'static str,
+    pub shader_key: u64,
+    pub tag: Option<&'static str>,
+    pub w: u32,
+    pub h: u32,
+    pub dur_ms: f64,
+    pub excl_ms: f64,
+    pub pct: f64,
+    pub count_per_frame: f64,
+    pub mean_us: f64,
+    pub draws: f64,
+    pub dispatches: f64,
+    pub icb: f64,
+}
+
+/// CPU→GPU command-buffer submission latency summary for one list ordinal.
+#[derive(Clone, Debug)]
+pub struct SubmitLatencyTiming {
+    pub list_ord: u32,
+    pub queue: u8,
+    pub wait: u8,
+    pub count_per_frame: f64,
+    pub ecl_to_commit_us: f64,
+    pub commit_to_start_us: f64,
+    pub idle_ms: f64,
+    pub idle_count_per_frame: f64,
+    pub commit_vs_idle_us: f64,
+}
+
+/// Structured GPU pass-timing snapshot exported to JSON/summary profilers.
+#[derive(Clone, Debug, Default)]
+pub struct PassTimingSnapshot {
+    pub frames: u64,
+    pub lists_per_frame: f64,
+    pub busy_ms: f64,
+    pub idle_in_list_ms: f64,
+    pub idle_list_start_ms: f64,
+    pub idle_by_barrier_ms: [f64; 3],
+    pub bad: u64,
+    pub overflow: u64,
+    pub no_slice: u64,
+    pub by_kind: Vec<PassKindTiming>,
+    pub top_passes: Vec<PassEntryTiming>,
+    pub top_shaders: Vec<ShaderPassTiming>,
+    pub submits: Vec<SubmitLatencyTiming>,
+}
+
+/// Reset accumulated pass-timing aggregates without disturbing timeline continuity.
+pub fn reset() {
+    if let Ok(mut g) = STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            st.agg = Agg::default();
+        }
+    }
+    NO_SLICE.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn build_snapshot(a: &Agg, frames: u64, no_slice: u64, max_entries: usize) -> PassTimingSnapshot {
+    let f = frames.max(1) as f64;
+    let ms = |ns: u64| ns as f64 / 1e6 / f;
+    let gap_in: u64 = a.kind_gap.iter().sum();
+
+    let mut by_kind = Vec::with_capacity(kind::COUNT);
+    for k in 0..kind::COUNT {
+        by_kind.push(PassKindTiming {
+            kind: kind::NAMES[k],
+            dur_ms: ms(a.kind_dur[k]),
+            excl_ms: ms(a.kind_excl[k]),
+            idle_ms: ms(a.kind_gap[k]),
+            count_per_frame: a.kind_n[k] as f64 / f,
+        });
+    }
+
+    let mut subs_vec: Vec<_> = a.subs.iter().collect();
+    subs_vec.sort_by_key(|(k, _)| *k);
+    let submits = subs_vec
+        .into_iter()
+        .map(|(&(lord, q, w), sa)| {
+            let n = sa.n.max(1) as f64;
+            let ng = sa.n_gap.max(1) as f64;
+            SubmitLatencyTiming {
+                list_ord: lord,
+                queue: q,
+                wait: w,
+                count_per_frame: sa.n as f64 / f,
+                ecl_to_commit_us: sa.ecl_commit as f64 / 1e3 / n,
+                commit_to_start_us: sa.commit_start as f64 / 1e3 / n,
+                idle_ms: ms(sa.gap),
+                idle_count_per_frame: sa.n_gap as f64 / f,
+                commit_vs_idle_us: sa.commit_vs_idle as f64 / 1e3 / ng,
+            }
+        })
+        .collect();
+
+    let mut passes_vec: Vec<_> = a.passes.iter().collect();
+    passes_vec.sort_by(|x, y| (y.1.excl + y.1.gap).cmp(&(x.1.excl + x.1.gap)));
+    let top_passes = passes_vec
+        .into_iter()
+        .take(max_entries)
+        .map(|(&(lord, ord, k, w, h), p)| {
+            let n = p.n.max(1) as f64;
+            PassEntryTiming {
+                list_ord: lord,
+                enc_ord: ord,
+                kind: kind::NAMES[(k as usize).min(kind::COUNT - 1)],
+                w,
+                h,
+                dur_ms: ms(p.dur),
+                excl_ms: ms(p.excl),
+                idle_ms: ms(p.gap),
+                count_per_frame: p.n as f64 / f,
+                mean_us: p.dur as f64 / 1e3 / n,
+                draws: p.draws as f64 / n,
+                dispatches: p.dispatches as f64 / n,
+                icb: p.icb as f64 / n,
+                sync_counts: p.sync,
+            }
+        })
+        .collect();
+
+    let total_shader_dur: u64 = a.shaders.values().map(|p| p.dur).sum();
+    let mut shaders_vec: Vec<_> = a.shaders.iter().collect();
+    shaders_vec.sort_by(|x, y| y.1.dur.cmp(&x.1.dur));
+    let top_shaders = shaders_vec
+        .into_iter()
+        .take(max_entries)
+        .map(|(&(k, key, w, h), p)| {
+            let n = p.n.max(1) as f64;
+            ShaderPassTiming {
+                kind: kind::NAMES[(k as usize).min(kind::COUNT - 1)],
+                shader_key: key,
+                tag: synth::name(key),
+                w,
+                h,
+                dur_ms: ms(p.dur),
+                excl_ms: ms(p.excl),
+                pct: p.dur as f64 * 100.0 / total_shader_dur.max(1) as f64,
+                count_per_frame: p.n as f64 / f,
+                mean_us: p.dur as f64 / 1e3 / n,
+                draws: p.draws as f64 / n,
+                dispatches: p.dispatches as f64 / n,
+                icb: p.icb as f64 / n,
+            }
+        })
+        .collect();
+
+    PassTimingSnapshot {
+        frames: frames.max(1),
+        lists_per_frame: a.lists as f64 / f,
+        busy_ms: ms(a.busy),
+        idle_in_list_ms: ms(gap_in),
+        idle_list_start_ms: ms(a.list_gap),
+        idle_by_barrier_ms: [ms(a.sync_gap[0]), ms(a.sync_gap[1]), ms(a.sync_gap[2])],
+        bad: a.bad,
+        overflow: a.overflow,
+        no_slice,
+        by_kind,
+        top_passes,
+        top_shaders,
+        submits,
+    }
+}
+
+/// Capture a structured snapshot of GPU pass timings averaged over `frames` frames.
+/// When `reset_agg` is true, resets the accumulated aggregates after snapshotting.
+pub fn snapshot(frames: u64, reset_agg: bool) -> Option<PassTimingSnapshot> {
+    let mut g = STATE.lock().ok()?;
+    let st = g.as_mut()?;
+    if st.agg.lists == 0 {
+        return None;
+    }
+    let no_slice = if reset_agg {
+        NO_SLICE.swap(0, std::sync::atomic::Ordering::Relaxed)
+    } else {
+        NO_SLICE.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let snap = if reset_agg {
+        let a = std::mem::take(&mut st.agg);
+        build_snapshot(&a, frames, no_slice, 40)
+    } else {
+        build_snapshot(&st.agg, frames, no_slice, 40)
+    };
+    Some(snap)
 }
 
 /// Log per-frame averages over the last `frames` frames and reset.
@@ -1209,5 +1442,38 @@ mod tests {
         // Packing resolved counter-heap timestamps must skip the reserved discarded pair [0, 1].
         let raw_ts = [999, 0, 1_000, 1_500, 1_500, 3_500];
         assert_eq!(pack_pass_timestamps(&log.slots, &raw_ts), vec![1_000, 1_500, 1_500, 3_500]);
+    }
+
+    #[test]
+    fn build_snapshot_exports_per_kind_pass_shader_and_submit_timings() {
+        let freq = 1_000_000_000_u128; // 1 tick = 1 ns
+        let metas = [
+            PassMeta { kind: kind::DRAW, sync: 1, draws: 12, w: 1920, h: 1080, shader: 0x1111, ..Default::default() },
+            PassMeta { kind: kind::ML, sync: 1, dispatches: 1, w: 1920, h: 1080, shader: synth::METALFX_TEMPORAL, ..Default::default() },
+        ];
+        let mut st = State { agg: Agg::default(), last_end: 0, last_end_by_q: [0; 4] };
+        resolve_slice_into(
+            &mut st,
+            0,
+            0,
+            0,
+            500_000,
+            600_000,
+            &metas,
+            &[1_000_000, 3_000_000, 3_500_000, 4_500_000],
+            false,
+            freq,
+        );
+        let snap = build_snapshot(&st.agg, 2, 0, 16);
+        assert_eq!(snap.frames, 2);
+        assert!((snap.busy_ms - 1.5).abs() < 1e-6); // (2ms + 1ms) / 2 frames
+        assert!((snap.idle_in_list_ms - 0.25).abs() < 1e-6); // 0.5ms / 2 frames
+        assert_eq!(snap.by_kind.len(), kind::COUNT);
+        assert_eq!(snap.top_passes.len(), 2);
+        assert_eq!(snap.top_shaders.len(), 2);
+        assert_eq!(snap.top_shaders[0].shader_key, 0x1111);
+        assert_eq!(snap.top_shaders[1].tag, Some("port:metalfx_temporal"));
+        assert_eq!(snap.submits.len(), 1);
+        assert!((snap.submits[0].ecl_to_commit_us - 100.0).abs() < 1e-3);
     }
 }
