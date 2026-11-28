@@ -1007,18 +1007,140 @@ pub struct UNICODE_STRING {
     pub buf: *mut u16,
 }
 
+#[repr(C)]
+pub struct ANSI_STRING {
+    pub len: u16,
+    pub max: u16,
+    pub buf: *mut u8,
+}
+
 pub unsafe extern "win64" fn RtlInitUnicodeString(us: *mut UNICODE_STRING, s: LPCWSTR) {
+    if us.is_null() {
+        return;
+    }
     let n = if s.is_null() { 0 } else { wcslen(s) };
-    (*us).len = (n * 2) as u16;
-    (*us).max = if s.is_null() { 0 } else { (n * 2 + 2) as u16 };
-    (*us).buf = s as *mut u16;
+    let bytes = n.saturating_mul(2).min(0xFFFC) as u16;
+    std::ptr::write_unaligned(
+        us,
+        UNICODE_STRING {
+            len: bytes,
+            max: if s.is_null() { 0 } else { bytes + 2 },
+            buf: s as *mut u16,
+        },
+    );
 }
 
 pub unsafe extern "win64" fn RtlFreeUnicodeString(us: *mut UNICODE_STRING) {
-    if !(*us).buf.is_null() {
-        heap::free((*us).buf as *mut c_void);
-        (*us).buf = std::ptr::null_mut();
+    if us.is_null() {
+        return;
     }
+    let cur = std::ptr::read_unaligned(us);
+    if !cur.buf.is_null() {
+        heap::free(cur.buf as *mut c_void);
+    }
+    std::ptr::write_unaligned(
+        us,
+        UNICODE_STRING {
+            len: 0,
+            max: 0,
+            buf: std::ptr::null_mut(),
+        },
+    );
+}
+
+pub unsafe extern "win64" fn RtlInitAnsiString(dest: *mut ANSI_STRING, src: LPCSTR) {
+    if dest.is_null() {
+        return;
+    }
+    if src.is_null() {
+        std::ptr::write_unaligned(
+            dest,
+            ANSI_STRING {
+                len: 0,
+                max: 0,
+                buf: std::ptr::null_mut(),
+            },
+        );
+        return;
+    }
+    let len = strlen(src).min(0xFFFE) as u16;
+    std::ptr::write_unaligned(
+        dest,
+        ANSI_STRING {
+            len,
+            max: len + 1,
+            buf: src as *mut u8,
+        },
+    );
+}
+
+pub unsafe extern "win64" fn RtlAnsiStringToUnicodeString(
+    dest: *mut UNICODE_STRING,
+    src: *const ANSI_STRING,
+    allocate_dest: u8,
+) -> NTSTATUS {
+    if dest.is_null() || src.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let src_val = std::ptr::read_unaligned(src);
+    let src_len = src_val.len as usize;
+    if src_len > 0 && src_val.buf.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let raw_bytes = if src_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(src_val.buf as *const u8, src_len)
+    };
+    let utf16: Vec<u16> = String::from_utf8_lossy(raw_bytes).encode_utf16().collect();
+    let Some(byte_len) = utf16.len().checked_mul(2) else {
+        return STATUS_BUFFER_OVERFLOW;
+    };
+    let Some(need_max) = byte_len.checked_add(2) else {
+        return STATUS_BUFFER_OVERFLOW;
+    };
+    if need_max > u16::MAX as usize {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+
+    if allocate_dest != 0 {
+        let buf = heap::alloc(need_max, false) as *mut u16;
+        if buf.is_null() {
+            return STATUS_NO_MEMORY;
+        }
+        if byte_len > 0 {
+            std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, buf as *mut u8, byte_len);
+        }
+        std::ptr::write_unaligned((buf as *mut u8).add(byte_len) as *mut u16, 0);
+        std::ptr::write_unaligned(
+            dest,
+            UNICODE_STRING {
+                len: byte_len as u16,
+                max: need_max as u16,
+                buf,
+            },
+        );
+        return STATUS_SUCCESS;
+    }
+
+    let mut dst_val = std::ptr::read_unaligned(dest);
+    if (dst_val.max as usize) < need_max {
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if dst_val.buf.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if byte_len > 0 {
+        std::ptr::copy_nonoverlapping(
+            utf16.as_ptr() as *const u8,
+            dst_val.buf as *mut u8,
+            byte_len,
+        );
+    }
+    std::ptr::write_unaligned((dst_val.buf as *mut u8).add(byte_len) as *mut u16, 0);
+    dst_val.len = byte_len as u16;
+    std::ptr::write_unaligned(dest, dst_val);
+    STATUS_SUCCESS
 }
 
 static RAND_STATE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -3769,6 +3891,76 @@ mod tests {
                     assert_ne!(addrs[i], addrs[j]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn rtl_ansi_string_init_and_unicode_conversion() {
+        unsafe {
+            // Unaligned ANSI_STRING / UNICODE_STRING structs must not trap.
+            let mut raw_as = [0u8; std::mem::size_of::<ANSI_STRING>() + 1];
+            let unaligned_as = raw_as.as_mut_ptr().add(1) as *mut ANSI_STRING;
+            let text = b"DirectStorage\xC3\xA9\0";
+            RtlInitAnsiString(unaligned_as, text.as_ptr());
+            let parsed_as = std::ptr::read_unaligned(unaligned_as);
+            assert_eq!(parsed_as.len, (text.len() - 1) as u16);
+            assert_eq!(parsed_as.max, text.len() as u16);
+            assert_eq!(parsed_as.buf, text.as_ptr() as *mut u8);
+
+            // AllocateDestinationString = TRUE + RtlFreeUnicodeString round-trip.
+            let mut raw_us = [0u8; std::mem::size_of::<UNICODE_STRING>() + 1];
+            let unaligned_us = raw_us.as_mut_ptr().add(1) as *mut UNICODE_STRING;
+            assert_eq!(RtlAnsiStringToUnicodeString(unaligned_us, unaligned_as, 1), STATUS_SUCCESS);
+            let out_us = std::ptr::read_unaligned(unaligned_us);
+            assert_eq!(out_us.len as usize, "DirectStorageé".encode_utf16().count() * 2);
+            assert_eq!(out_us.max, out_us.len + 2);
+            assert_eq!(from_wide(out_us.buf), "DirectStorageé");
+            RtlFreeUnicodeString(unaligned_us);
+            let freed_us = std::ptr::read_unaligned(unaligned_us);
+            assert!(freed_us.buf.is_null());
+            assert_eq!(freed_us.len, 0);
+
+            // AllocateDestinationString = FALSE into unaligned caller buffer.
+            let mut wide_storage = [0xAAu8; 65];
+            let odd_wide = wide_storage.as_mut_ptr().add(1) as *mut u16;
+            std::ptr::write_unaligned(
+                unaligned_us,
+                UNICODE_STRING {
+                    len: 0,
+                    max: 64,
+                    buf: odd_wide,
+                },
+            );
+            assert_eq!(RtlAnsiStringToUnicodeString(unaligned_us, unaligned_as, 0), STATUS_SUCCESS);
+            let filled = std::ptr::read_unaligned(unaligned_us);
+            assert_eq!(filled.len as usize, "DirectStorageé".encode_utf16().count() * 2);
+            assert_eq!(filled.max, 64);
+            assert_eq!(from_wide(filled.buf), "DirectStorageé");
+
+            // Buffer too small returns STATUS_BUFFER_OVERFLOW without clobbering.
+            let mut small_us = UNICODE_STRING {
+                len: 0,
+                max: 6,
+                buf: odd_wide,
+            };
+            assert_eq!(RtlAnsiStringToUnicodeString(&mut small_us, unaligned_as, 0), STATUS_BUFFER_OVERFLOW);
+
+            // NULL source in RtlInitAnsiString produces empty descriptor; converts to empty NUL wide string.
+            RtlInitAnsiString(unaligned_as, std::ptr::null());
+            let empty_as = std::ptr::read_unaligned(unaligned_as);
+            assert_eq!(empty_as.len, 0);
+            assert_eq!(empty_as.max, 0);
+            assert!(empty_as.buf.is_null());
+            assert_eq!(RtlAnsiStringToUnicodeString(unaligned_us, unaligned_as, 1), STATUS_SUCCESS);
+            let empty_us = std::ptr::read_unaligned(unaligned_us);
+            assert_eq!(empty_us.len, 0);
+            assert_eq!(empty_us.max, 2);
+            assert_eq!(std::ptr::read_unaligned(empty_us.buf), 0);
+            RtlFreeUnicodeString(unaligned_us);
+
+            // NULL dest/src returns STATUS_INVALID_PARAMETER.
+            assert_eq!(RtlAnsiStringToUnicodeString(std::ptr::null_mut(), unaligned_as, 1), STATUS_INVALID_PARAMETER);
+            assert_eq!(RtlAnsiStringToUnicodeString(unaligned_us, std::ptr::null(), 1), STATUS_INVALID_PARAMETER);
         }
     }
 }
