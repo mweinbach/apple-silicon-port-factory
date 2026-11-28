@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::types::{BOOL, LPCWSTR};
 
@@ -356,8 +356,8 @@ struct GpImageObj {
     backing: PixelBacking,
 }
 
-fn images() -> &'static Mutex<HashMap<usize, GpImageObj>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, GpImageObj>>> = OnceLock::new();
+fn images() -> &'static Mutex<HashMap<usize, Arc<Mutex<GpImageObj>>>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, Arc<Mutex<GpImageObj>>>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -366,8 +366,19 @@ fn insert_image(img: GpImageObj) -> usize {
     images()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(h, img);
+        .insert(h, Arc::new(Mutex::new(img)));
     h
+}
+
+fn get_image(handle: *mut c_void) -> Option<Arc<Mutex<GpImageObj>>> {
+    if handle.is_null() {
+        return None;
+    }
+    images()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(handle as usize))
+        .cloned()
 }
 
 // ============================================================================
@@ -555,22 +566,98 @@ fn materialize_rgba(img: &GpImageObj) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Read a single pixel at `(x, y)` in O(1) with zero heap allocations and convert
+/// `PixelFormat32bppPARGB` from premultiplied storage back to straight `ARGB`.
 fn read_pixel_argb(img: &GpImageObj, x: u32, y: u32) -> Option<u32> {
     if x >= img.width || y >= img.height {
         return None;
     }
-    let bpp = pixel_format_bpp(img.format)?;
-    let row_bytes = min_row_bytes(img.width, bpp)?;
-    let mut row = vec![0u8; row_bytes];
-    if !read_scanline(img, y, row_bytes, &mut row) {
-        return None;
+    let ux = x as usize;
+    let (byte_off, byte_len) = match img.format {
+        PIXEL_FORMAT_32BPP_ARGB | PIXEL_FORMAT_32BPP_PARGB | PIXEL_FORMAT_32BPP_RGB => {
+            (ux.checked_mul(4)?, 4usize)
+        }
+        PIXEL_FORMAT_24BPP_RGB => (ux.checked_mul(3)?, 3usize),
+        PIXEL_FORMAT_16BPP_RGB555 | PIXEL_FORMAT_16BPP_RGB565 | PIXEL_FORMAT_16BPP_ARGB1555 => {
+            (ux.checked_mul(2)?, 2usize)
+        }
+        PIXEL_FORMAT_8BPP_INDEXED => (ux, 1usize),
+        PIXEL_FORMAT_1BPP_INDEXED => (ux / 8, 1usize),
+        _ => return None,
+    };
+
+    let mut raw = [0u8; 4];
+    match &img.backing {
+        PixelBacking::Owned { bytes, stride } => {
+            let off = (y as usize).checked_mul(*stride)?.checked_add(byte_off)?;
+            let end = off.checked_add(byte_len)?;
+            if end > bytes.len() {
+                return None;
+            }
+            raw[..byte_len].copy_from_slice(&bytes[off..end]);
+        }
+        PixelBacking::External { scan0, stride } => {
+            let delta = (y as i128) * (*stride as i128) + (byte_off as i128);
+            let addr = u64::try_from((*scan0 as i128) + delta).ok()?;
+            if !crate::crash::safe_read(addr, &mut raw[..byte_len]) {
+                return None;
+            }
+        }
     }
-    let mut rgba_row = vec![0u8; (img.width as usize).checked_mul(4)?];
-    if !decode_scanline_to_rgba(img.format, &row, img.width, &mut rgba_row) {
-        return None;
-    }
-    let off = (x as usize) * 4;
-    let (r, g, b, a) = (rgba_row[off], rgba_row[off + 1], rgba_row[off + 2], rgba_row[off + 3]);
+
+    let (r, g, b, a) = match img.format {
+        PIXEL_FORMAT_32BPP_ARGB => (raw[2], raw[1], raw[0], raw[3]),
+        PIXEL_FORMAT_32BPP_PARGB => {
+            // Per Windows GDI+ Bitmap::GetPixel contract, unpremultiply PARGB -> straight ARGB.
+            let a = raw[3];
+            if a == 0 {
+                (0, 0, 0, 0)
+            } else if a == 255 {
+                (raw[2], raw[1], raw[0], 255)
+            } else {
+                let a32 = a as u32;
+                let r = (((raw[2] as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+                let g = (((raw[1] as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+                let b = (((raw[0] as u32) * 255 + a32 / 2) / a32).min(255) as u8;
+                (r, g, b, a)
+            }
+        }
+        PIXEL_FORMAT_32BPP_RGB | PIXEL_FORMAT_24BPP_RGB => (raw[2], raw[1], raw[0], 0xFF),
+        PIXEL_FORMAT_16BPP_RGB555 => {
+            let v = u16::from_le_bytes([raw[0], raw[1]]);
+            (
+                ((((v >> 10) & 0x1F) * 255 + 15) / 31) as u8,
+                ((((v >> 5) & 0x1F) * 255 + 15) / 31) as u8,
+                (((v & 0x1F) * 255 + 15) / 31) as u8,
+                0xFF,
+            )
+        }
+        PIXEL_FORMAT_16BPP_RGB565 => {
+            let v = u16::from_le_bytes([raw[0], raw[1]]);
+            (
+                ((((v >> 11) & 0x1F) * 255 + 15) / 31) as u8,
+                ((((v >> 5) & 0x3F) * 255 + 31) / 63) as u8,
+                (((v & 0x1F) * 255 + 15) / 31) as u8,
+                0xFF,
+            )
+        }
+        PIXEL_FORMAT_16BPP_ARGB1555 => {
+            let v = u16::from_le_bytes([raw[0], raw[1]]);
+            (
+                ((((v >> 10) & 0x1F) * 255 + 15) / 31) as u8,
+                ((((v >> 5) & 0x1F) * 255 + 15) / 31) as u8,
+                (((v & 0x1F) * 255 + 15) / 31) as u8,
+                if (v & 0x8000) != 0 { 0xFF } else { 0 },
+            )
+        }
+        PIXEL_FORMAT_8BPP_INDEXED => (raw[0], raw[0], raw[0], 0xFF),
+        PIXEL_FORMAT_1BPP_INDEXED => {
+            let bit = (raw[0] >> (7 - (ux % 8))) & 1;
+            let v = if bit != 0 { 0xFF } else { 0 };
+            (v, v, v, 0xFF)
+        }
+        _ => return None,
+    };
     Some(((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
 }
 
@@ -585,7 +672,7 @@ fn write_pixel_argb(img: &mut GpImageObj, x: u32, y: u32, argb: u32) -> bool {
 
     let write_into = |dst: &mut [u8], fmt: PixelFormat, ux: usize| -> bool {
         match fmt {
-            PIXEL_FORMAT_32BPP_ARGB | PIXEL_FORMAT_32BPP_PARGB => {
+            PIXEL_FORMAT_32BPP_ARGB => {
                 let off = ux * 4;
                 if off + 4 > dst.len() {
                     return false;
@@ -593,6 +680,19 @@ fn write_pixel_argb(img: &mut GpImageObj, x: u32, y: u32, argb: u32) -> bool {
                 dst[off] = b;
                 dst[off + 1] = g;
                 dst[off + 2] = r;
+                dst[off + 3] = a;
+                true
+            }
+            PIXEL_FORMAT_32BPP_PARGB => {
+                // Per Windows GDI+ Bitmap::SetPixel contract, premultiply straight ARGB into PARGB storage.
+                let off = ux * 4;
+                if off + 4 > dst.len() {
+                    return false;
+                }
+                let a32 = a as u32;
+                dst[off] = ((b as u32 * a32 + 127) / 255) as u8;
+                dst[off + 1] = ((g as u32 * a32 + 127) / 255) as u8;
+                dst[off + 2] = ((r as u32 * a32 + 127) / 255) as u8;
                 dst[off + 3] = a;
                 true
             }
@@ -1449,48 +1549,47 @@ pub unsafe extern "win64" fn GdipCloneImage(
     if image.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let src = {
-        let map = images().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(obj) = map.get(&(image as usize)) else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        obj.clone()
+    let Some(entry) = get_image(image) else {
+        return STATUS_INVALID_PARAMETER;
     };
     // Clone always produces an owned snapshot so disposing or freeing an external scan0 cannot dangle it.
-    let owned_obj = match &src.backing {
-        PixelBacking::Owned { .. } => src,
-        PixelBacking::External { .. } => {
-            let Some(bpp) = pixel_format_bpp(src.format) else {
-                return STATUS_INVALID_PARAMETER;
-            };
-            let Some(row_bytes) = min_row_bytes(src.width, bpp) else {
-                return STATUS_OUT_OF_MEMORY;
-            };
-            let Some(owned_stride) = aligned_stride(src.width, bpp) else {
-                return STATUS_OUT_OF_MEMORY;
-            };
-            let Some(total) = owned_stride.checked_mul(src.height as usize) else {
-                return STATUS_OUT_OF_MEMORY;
-            };
-            if total > MAX_OWNED_BYTES {
-                return STATUS_OUT_OF_MEMORY;
-            }
-            let mut copy = vec![0u8; total];
-            for y in 0..src.height {
-                let off = (y as usize) * owned_stride;
-                if !read_scanline(&src, y, row_bytes, &mut copy[off..off + row_bytes]) {
-                    return STATUS_GENERIC_ERROR;
+    let owned_obj = {
+        let src = entry.lock().unwrap_or_else(|e| e.into_inner());
+        match &src.backing {
+            PixelBacking::Owned { .. } => src.clone(),
+            PixelBacking::External { .. } => {
+                let Some(bpp) = pixel_format_bpp(src.format) else {
+                    return STATUS_INVALID_PARAMETER;
+                };
+                let Some(row_bytes) = min_row_bytes(src.width, bpp) else {
+                    return STATUS_OUT_OF_MEMORY;
+                };
+                let Some(owned_stride) = aligned_stride(src.width, bpp) else {
+                    return STATUS_OUT_OF_MEMORY;
+                };
+                let Some(total) = owned_stride.checked_mul(src.height as usize) else {
+                    return STATUS_OUT_OF_MEMORY;
+                };
+                if total > MAX_OWNED_BYTES {
+                    return STATUS_OUT_OF_MEMORY;
                 }
-            }
-            GpImageObj {
-                width: src.width,
-                height: src.height,
-                format: src.format,
-                raw_format: src.raw_format,
-                backing: PixelBacking::Owned {
-                    bytes: copy,
-                    stride: owned_stride,
-                },
+                let mut copy = vec![0u8; total];
+                for y in 0..src.height {
+                    let off = (y as usize) * owned_stride;
+                    if !read_scanline(&src, y, row_bytes, &mut copy[off..off + row_bytes]) {
+                        return STATUS_GENERIC_ERROR;
+                    }
+                }
+                GpImageObj {
+                    width: src.width,
+                    height: src.height,
+                    format: src.format,
+                    raw_format: src.raw_format,
+                    backing: PixelBacking::Owned {
+                        bytes: copy,
+                        stride: owned_stride,
+                    },
+                }
             }
         }
     };
@@ -1527,11 +1626,11 @@ pub unsafe extern "win64" fn GdipGetImageWidth(image: *mut c_void, width: *mut u
     if image.is_null() || width.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let map = images().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(obj) = map.get(&(image as usize)) else {
+    let Some(entry) = get_image(image) else {
         return STATUS_INVALID_PARAMETER;
     };
-    width.write_unaligned(obj.width);
+    let w = entry.lock().unwrap_or_else(|e| e.into_inner()).width;
+    width.write_unaligned(w);
     STATUS_OK
 }
 
@@ -1543,11 +1642,11 @@ pub unsafe extern "win64" fn GdipGetImageHeight(image: *mut c_void, height: *mut
     if image.is_null() || height.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let map = images().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(obj) = map.get(&(image as usize)) else {
+    let Some(entry) = get_image(image) else {
         return STATUS_INVALID_PARAMETER;
     };
-    height.write_unaligned(obj.height);
+    let h = entry.lock().unwrap_or_else(|e| e.into_inner()).height;
+    height.write_unaligned(h);
     STATUS_OK
 }
 
@@ -1562,11 +1661,11 @@ pub unsafe extern "win64" fn GdipGetImagePixelFormat(
     if image.is_null() || format.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let map = images().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(obj) = map.get(&(image as usize)) else {
+    let Some(entry) = get_image(image) else {
         return STATUS_INVALID_PARAMETER;
     };
-    format.write_unaligned(obj.format);
+    let fmt = entry.lock().unwrap_or_else(|e| e.into_inner()).format;
+    format.write_unaligned(fmt);
     STATUS_OK
 }
 
@@ -1581,11 +1680,11 @@ pub unsafe extern "win64" fn GdipGetImageRawFormat(
     if image.is_null() || format.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let map = images().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(obj) = map.get(&(image as usize)) else {
+    let Some(entry) = get_image(image) else {
         return STATUS_INVALID_PARAMETER;
     };
-    format.write_unaligned(obj.raw_format);
+    let raw = entry.lock().unwrap_or_else(|e| e.into_inner()).raw_format;
+    format.write_unaligned(raw);
     STATUS_OK
 }
 
@@ -1602,14 +1701,14 @@ pub unsafe extern "win64" fn GdipBitmapGetPixel(
     if bitmap.is_null() || color.is_null() || x < 0 || y < 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let img = {
-        let map = images().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(obj) = map.get(&(bitmap as usize)) else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        obj.clone()
+    let Some(entry) = get_image(bitmap) else {
+        return STATUS_INVALID_PARAMETER;
     };
-    let Some(argb) = read_pixel_argb(&img, x as u32, y as u32) else {
+    let argb = {
+        let img = entry.lock().unwrap_or_else(|e| e.into_inner());
+        read_pixel_argb(&img, x as u32, y as u32)
+    };
+    let Some(argb) = argb else {
         return STATUS_INVALID_PARAMETER;
     };
     color.write_unaligned(argb);
@@ -1629,11 +1728,14 @@ pub unsafe extern "win64" fn GdipBitmapSetPixel(
     if bitmap.is_null() || x < 0 || y < 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut map = images().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(obj) = map.get_mut(&(bitmap as usize)) else {
+    let Some(entry) = get_image(bitmap) else {
         return STATUS_INVALID_PARAMETER;
     };
-    if write_pixel_argb(obj, x as u32, y as u32, color) {
+    let ok = {
+        let mut obj = entry.lock().unwrap_or_else(|e| e.into_inner());
+        write_pixel_argb(&mut obj, x as u32, y as u32, color)
+    };
+    if ok {
         STATUS_OK
     } else {
         STATUS_INVALID_PARAMETER
@@ -1723,15 +1825,15 @@ pub unsafe extern "win64" fn GdipSaveImageToFile(
         }
     }
 
-    let img = {
-        let map = images().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(obj) = map.get(&(image as usize)) else {
-            return STATUS_INVALID_PARAMETER;
-        };
-        obj.clone()
+    let Some(entry) = get_image(image) else {
+        return STATUS_INVALID_PARAMETER;
     };
-    let Some(rgba) = materialize_rgba(&img) else {
-        return STATUS_GENERIC_ERROR;
+    let (width, height, format, rgba) = {
+        let obj = entry.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rgba) = materialize_rgba(&obj) else {
+            return STATUS_GENERIC_ERROR;
+        };
+        (obj.width, obj.height, obj.format, rgba)
     };
     let jpeg_quality = if codec.clsid == CLSID_JPEG_CODEC {
         extract_jpeg_quality(encoder_params)
@@ -1743,10 +1845,10 @@ pub unsafe extern "win64" fn GdipSaveImageToFile(
     {
         if apple_imageio::encode_rgba_to_file(
             &host_path,
-            img.width,
-            img.height,
+            width,
+            height,
             &rgba,
-            img.format,
+            format,
             codec,
             jpeg_quality,
         ) {
@@ -1758,7 +1860,7 @@ pub unsafe extern "win64" fn GdipSaveImageToFile(
 
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
-        let _ = (rgba, jpeg_quality);
+        let _ = (width, height, format, rgba, jpeg_quality);
         STATUS_GENERIC_ERROR
     }
 }
@@ -2078,6 +2180,59 @@ mod tests {
             assert_eq!(GdipBitmapGetPixel(gp_owned, 2, 1, &mut got), STATUS_OK);
             assert_eq!(got, 0x8012_3456);
             assert_eq!(GdipDisposeImage(gp_owned), STATUS_OK);
+
+            // PixelFormat32bppPARGB: SetPixel premultiplies into backing storage, GetPixel
+            // unpremultiplies back to straight ARGB, and PNG save preserves premultiplied color
+            // without over-brightening.
+            let mut pargb_buf = [0u8; 8]; // 2x1 PARGB, stride=8
+            // Pixel (0, 0): caller-supplied premultiplied red (R_p=64, G_p=0, B_p=0, A=128) -> straight R~128
+            pargb_buf[0..4].copy_from_slice(&[0, 0, 64, 128]);
+            let mut gp_pargb: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                GdipCreateBitmapFromScan0(
+                    2,
+                    1,
+                    8,
+                    PIXEL_FORMAT_32BPP_PARGB,
+                    pargb_buf.as_mut_ptr(),
+                    &mut gp_pargb,
+                ),
+                STATUS_OK
+            );
+            let mut p0 = 0u32;
+            assert_eq!(GdipBitmapGetPixel(gp_pargb, 0, 0, &mut p0), STATUS_OK);
+            assert_eq!((p0 >> 24) & 0xFF, 128);
+            assert!((127..=129).contains(&((p0 >> 16) & 0xFF)), "unpremultiplied R~128, got {p0:#x}");
+            assert_eq!(p0 & 0xFFFF, 0);
+
+            // SetPixel(1, 0, 0x80800000) must store premultiplied red (~64) in backing bytes.
+            assert_eq!(GdipBitmapSetPixel(gp_pargb, 1, 0, 0x8080_0000), STATUS_OK);
+            assert_eq!(pargb_buf[4], 0);
+            assert_eq!(pargb_buf[5], 0);
+            assert!((63..=65).contains(&pargb_buf[6]), "stored PARGB red must be premultiplied ~64, got {}", pargb_buf[6]);
+            assert_eq!(pargb_buf[7], 128);
+
+            // Round-trip PARGB bitmap through PNG and verify straight R~128, A=128 (not over-brightened ~255).
+            let pargb_png = crate::strings::to_wide_z("G:\\pargb.png");
+            assert_eq!(
+                GdipSaveImageToFile(gp_pargb, pargb_png.as_ptr(), &png_clsid, std::ptr::null()),
+                STATUS_OK
+            );
+            let mut pargb_reloaded: *mut c_void = std::ptr::null_mut();
+            assert_eq!(GdipCreateBitmapFromFile(pargb_png.as_ptr(), &mut pargb_reloaded), STATUS_OK);
+            let mut pr1 = 0u32;
+            assert_eq!(GdipBitmapGetPixel(pargb_reloaded, 1, 0, &mut pr1), STATUS_OK);
+            assert_eq!((pr1 >> 24) & 0xFF, 128);
+            assert!((125..=131).contains(&((pr1 >> 16) & 0xFF)), "saved PARGB PNG must round-trip to straight R~128, got {pr1:#x}");
+            assert_eq!(GdipDisposeImage(pargb_reloaded), STATUS_OK);
+
+            // Zero-alpha SetPixel/GetPixel on PARGB must not divide by zero.
+            assert_eq!(GdipBitmapSetPixel(gp_pargb, 1, 0, 0x00FF_8040), STATUS_OK);
+            assert_eq!(&pargb_buf[4..8], &[0, 0, 0, 0]);
+            let mut pz = 1u32;
+            assert_eq!(GdipBitmapGetPixel(gp_pargb, 1, 0, &mut pz), STATUS_OK);
+            assert_eq!(pz, 0);
+            assert_eq!(GdipDisposeImage(gp_pargb), STATUS_OK);
 
             GdiplusShutdown(tok);
             assert_eq!(GdipGetImageEncodersSize(&mut num, &mut size), STATUS_GDIPLUS_NOT_INITIALIZED);
