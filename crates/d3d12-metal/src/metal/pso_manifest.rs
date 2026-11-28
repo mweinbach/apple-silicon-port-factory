@@ -1320,6 +1320,10 @@ pub fn verify_cache_hits_in_dir(
     }
 
     let shader_pipe = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
+    // Evict any in-memory Tier-1 shader entries populated by an earlier pass in this process
+    // (such as `--prewarm-shaders --verify-pso-cache`) so verification validates persisted `.aw2s`
+    // files on disk rather than accepting preceding in-memory hits.
+    shader_pipe.cache().clear_memory();
     let rs_cache: Mutex<HashMap<u128, Arc<RootSignature>>> = Mutex::new(HashMap::new());
     let next_idx = AtomicUsize::new(0);
     let hit_count = AtomicUsize::new(0);
@@ -2233,6 +2237,66 @@ mod tests {
         assert!(compacting.is_compacting());
         assert!(!should_hydrate_cache(&compacting));
         drop(compacting);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_rejects_missing_persisted_tier1_entry_even_when_warm_in_memory() {
+        let Some(dev) = crate::metal::device() else {
+            return;
+        };
+        if !dxil_metal::converter_available() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "d3d12_pso_verify_disk_t1_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let manifest_dir = root.join("pso_manifest");
+        let pso_dir = root.join("pso_cache");
+
+        let rs = cs_root_signature();
+        let dxil = fixed_cs_dxil();
+        let writer = PsoManifestWriter::open(&manifest_dir).unwrap();
+        assert!(writer.record_compute(&rs, &dxil, true, true).unwrap());
+        drop(writer);
+
+        let cfg = PipelineCacheConfig {
+            dir: Some(pso_dir.clone()),
+            max_archives: 16,
+            flush_on_drop: false,
+        };
+        let cold = PipelineCache::open(&dev.dev, &cfg).unwrap();
+        let rep = prewarm_into_cache(&cold, std::slice::from_ref(&manifest_dir), 1).unwrap();
+        assert_eq!((rep.pso_compiled, rep.pso_failed), (1, 0));
+        drop(cold);
+
+        // Locate the persisted Tier-1 `.aw2s` entry written by prewarm and temporarily remove it
+        // from disk while it is still warm in `ShaderPipeline::global()` memory.
+        let shader_pipe = ShaderPipeline::global().unwrap();
+        let opts = dxil_metal::CompileOptions::default();
+        let req = CompileRequest::new(&dxil, Some(&rs), &opts)
+            .stage(dxil_metal::ShaderStage::Compute);
+        let key = req.cache_key(shader_pipe.converter_fingerprint());
+        let entry_path = shader_pipe.cache().entry_path(key);
+        let saved = entry_path.as_ref().and_then(|p| std::fs::read(p).ok());
+        if let (Some(p), Some(bytes)) = (entry_path, saved) {
+            let _ = std::fs::remove_file(&p);
+            // If a sibling fallback copy exists on this host, we cannot simulate a missing file
+            // without touching unrelated dirs; only assert miss when no fallback copy shadows it.
+            let verify_res =
+                verify_cache_hits_in_dir(&pso_dir, std::slice::from_ref(&manifest_dir), 1).unwrap();
+            let _ = std::fs::write(&p, &bytes);
+            if !shader_pipe.cache().has_fallback_entry(key) {
+                assert!(
+                    !verify_res.passed(),
+                    "verification must fail when Tier-1 `.aw2s` is missing from disk even if previously warm in memory: {verify_res:?}"
+                );
+                assert_eq!(verify_res.pso_misses, 1);
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

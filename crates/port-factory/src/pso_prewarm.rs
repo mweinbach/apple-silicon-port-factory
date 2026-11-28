@@ -413,7 +413,7 @@ pub fn resolve_manifest_inputs(opts: &PsoPrewarmOptions) -> Result<ResolvedManif
                 }
             }
         }
-        if pso_dirs.is_empty() {
+        if pso_dirs.is_empty() && app_id.is_none() {
             push_unique_manifest_dir(&mut pso_dirs, pso_cache_root.join("pso_manifest"));
             if let Ok(rd) = fs::read_dir(pso_cache_root.join("pso_manifests")) {
                 let mut subs: Vec<PathBuf> = rd
@@ -708,16 +708,6 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
         None => find_or_build_host_port_runner(&opts.workspace_root)?,
     };
 
-    let mut cmd = Command::new(&runner);
-    if let Some(ref mp) = resolved_manifest_toml {
-        cmd.arg("--manifest").arg(mp);
-    }
-    if !opts.verify_only {
-        cmd.arg("--prewarm-shaders");
-    }
-    if opts.verify || opts.verify_only {
-        cmd.arg("--verify-pso-cache");
-    }
     // Pass explicit manifest director(ies) so `port-runner` prewarms and verifies exactly the
     // targeted game's manifest(s) (rather than unrelated games). When `--export-bundle` merged
     // manifests into a bundle dir, pass the exported manifest so `prewarmed_manifests.txt`
@@ -732,62 +722,88 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
     } else {
         pso_dirs.clone()
     };
-    for dir in &runner_pso_dirs {
-        cmd.arg("--pso-manifest").arg(dir);
-    }
-    if let Some(n) = opts.jobs {
-        cmd.arg("--prewarm-jobs").arg(n.to_string());
-    }
-    cmd.arg("--json");
 
-    if let Some(ref exported_sc) = report.exported_to {
-        // Route portable Tier-1 `.aw2s` shader cache entries directly into the exported bundle
-        // while keeping device-specific `MTL4Archive` PSOs strictly outside it on the host.
-        cmd.env("PORT_SHADER_CACHE", exported_sc);
-        cmd.env("PORT_PSO_CACHE", &host_pso_cache);
-        if opts.verify_only {
-            // Verify the exported bundle's own Tier-1 `.aw2s` entries rather than masking misses
-            // behind the host's cache.
-            cmd.env_remove("PORT_SHADER_CACHE_FALLBACK");
-        } else if host_shader_cache != *exported_sc {
-            // Seed from existing host `.aw2s` entries (which `ShaderCache` copies/re-keys into
-            // `PORT_SHADER_CACHE`) so already-converted shaders do not recompile.
-            cmd.env("PORT_SHADER_CACHE_FALLBACK", &host_shader_cache);
+    // When exporting a portable bundle AND verifying (`--export-bundle <DIR> --verify`), run
+    // verification in a second fresh `port-runner` invocation with `PORT_SHADER_CACHE_FALLBACK`
+    // cleared so verification strictly proves the exported bundle itself persisted every
+    // required Tier-1 `.aw2s` entry to disk (rather than passing via host cache fallback).
+    let separate_export_verify =
+        report.exported_to.is_some() && opts.verify && !opts.verify_only;
+
+    let build_runner_cmd = |do_prewarm: bool, do_verify: bool, clear_fallback: bool| -> Command {
+        let mut cmd = Command::new(&runner);
+        if let Some(ref mp) = resolved_manifest_toml {
+            cmd.arg("--manifest").arg(mp);
         }
-    } else {
-        if let Some(ref sc) = opts.shader_cache_dir {
-            cmd.env("PORT_SHADER_CACHE", sc);
+        if do_prewarm {
+            cmd.arg("--prewarm-shaders");
         }
-        if let Some(ref pc) = opts.pso_cache_dir {
-            cmd.env("PORT_PSO_CACHE", pc);
+        if do_verify {
+            cmd.arg("--verify-pso-cache");
         }
-        // When inspecting, prewarming, or verifying an input `.app` bundle, pass its bundled
-        // `Contents/Resources/ShaderCache` as `PORT_SHADER_CACHE_FALLBACK` because the child is
-        // the workspace host `port-runner` (not the bundled executable).
-        if let Some(ref app_sc) = app_bundle_shader_cache {
-            if host_shader_cache != *app_sc {
-                cmd.env("PORT_SHADER_CACHE_FALLBACK", app_sc);
+        for dir in &runner_pso_dirs {
+            cmd.arg("--pso-manifest").arg(dir);
+        }
+        if let Some(n) = opts.jobs {
+            cmd.arg("--prewarm-jobs").arg(n.to_string());
+        }
+        cmd.arg("--json");
+
+        if let Some(ref exported_sc) = report.exported_to {
+            // Route portable Tier-1 `.aw2s` shader cache entries directly into the exported bundle
+            // while keeping device-specific `MTL4Archive` PSOs strictly outside it on the host.
+            cmd.env("PORT_SHADER_CACHE", exported_sc);
+            cmd.env("PORT_PSO_CACHE", &host_pso_cache);
+            if clear_fallback {
+                cmd.env_remove("PORT_SHADER_CACHE_FALLBACK");
+            } else if host_shader_cache != *exported_sc {
+                // Seed from existing host `.aw2s` entries (which `ShaderCache` copies/re-keys into
+                // `PORT_SHADER_CACHE`) so already-converted shaders do not recompile.
+                cmd.env("PORT_SHADER_CACHE_FALLBACK", &host_shader_cache);
+            }
+        } else {
+            if let Some(ref sc) = opts.shader_cache_dir {
+                cmd.env("PORT_SHADER_CACHE", sc);
+            }
+            if let Some(ref pc) = opts.pso_cache_dir {
+                cmd.env("PORT_PSO_CACHE", pc);
+            }
+            // When inspecting, prewarming, or verifying an input `.app` bundle, pass its bundled
+            // `Contents/Resources/ShaderCache` as `PORT_SHADER_CACHE_FALLBACK` because the child is
+            // the workspace host `port-runner` (not the bundled executable).
+            if let Some(ref app_sc) = app_bundle_shader_cache {
+                if host_shader_cache != *app_sc {
+                    cmd.env("PORT_SHADER_CACHE_FALLBACK", app_sc);
+                }
             }
         }
-    }
-    if let Some(ref sm) = shader_manifest_dir {
-        cmd.env("PORT_SHADER_MANIFEST", sm);
-    } else if !opts.pso_manifest_dirs.is_empty() {
-        // Explicit `--pso-manifest` without `--shader-manifest`: prevent unrelated global
-        // `~/Translator/ShaderCache/manifest` entries from being compiled alongside this target.
-        cmd.env("PORT_SHADER_MANIFEST", "0");
-    }
-    if std::env::var_os("PORT_SHADERD").is_none() && std::env::var_os("AW2_SHADERD").is_none() {
-        if let Some(sibling) = runner.parent().map(|d| d.join("dxil-metald")) {
-            if sibling.is_file() {
-                cmd.env("PORT_SHADERD", sibling);
-            }
-        } else if let Ok(helper) = find_or_build_release_binary(&opts.workspace_root, "dxil-metald")
+        if let Some(ref sm) = shader_manifest_dir {
+            cmd.env("PORT_SHADER_MANIFEST", sm);
+        } else if !opts.pso_manifest_dirs.is_empty() {
+            // Explicit `--pso-manifest` without `--shader-manifest`: prevent unrelated global
+            // `~/Translator/ShaderCache/manifest` entries from being compiled alongside this target.
+            cmd.env("PORT_SHADER_MANIFEST", "0");
+        }
+        if std::env::var_os("PORT_SHADERD").is_none() && std::env::var_os("AW2_SHADERD").is_none()
         {
-            cmd.env("PORT_SHADERD", helper);
+            if let Some(sibling) = runner.parent().map(|d| d.join("dxil-metald")) {
+                if sibling.is_file() {
+                    cmd.env("PORT_SHADERD", sibling);
+                }
+            } else if let Ok(helper) =
+                find_or_build_release_binary(&opts.workspace_root, "dxil-metald")
+            {
+                cmd.env("PORT_SHADERD", helper);
+            }
         }
-    }
+        cmd
+    };
 
+    let mut cmd = build_runner_cmd(
+        !opts.verify_only,
+        (opts.verify && !separate_export_verify) || opts.verify_only,
+        opts.verify_only,
+    );
     let out = cmd
         .output()
         .with_context(|| format!("invoking {} for pso-prewarm", runner.display()))?;
@@ -815,6 +831,40 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
             report.runner_exit_code,
             stderr.trim()
         );
+    }
+
+    if separate_export_verify && report.runner_exit_code == 0 {
+        let mut verify_cmd = build_runner_cmd(false, true, true);
+        let v_out = verify_cmd
+            .output()
+            .with_context(|| format!("invoking {} for export bundle verification", runner.display()))?;
+        let v_stdout = String::from_utf8_lossy(&v_out.stdout);
+        let v_stderr = String::from_utf8_lossy(&v_out.stderr);
+        let v_code = v_out.status.code().unwrap_or(1);
+        report.runner_exit_code = v_code;
+        if let Some(v_stats) = parse_runner_prewarm_json(&v_stdout) {
+            if let Some(ref mut main_stats) = report.runner {
+                main_stats.verify_ran = v_stats.verify_ran;
+                main_stats.verify_passed = v_stats.verify_passed;
+                main_stats.verify_archives_loaded = v_stats.verify_archives_loaded;
+                main_stats.verify_indexed_keys = v_stats.verify_indexed_keys;
+                main_stats.verify_pso_total = v_stats.verify_pso_total;
+                main_stats.verify_pso_hits = v_stats.verify_pso_hits;
+                main_stats.verify_pso_misses = v_stats.verify_pso_misses;
+                main_stats.verify_archive_hits = v_stats.verify_archive_hits;
+                main_stats.verify_memory_hits = v_stats.verify_memory_hits;
+                main_stats.verify_compiles = v_stats.verify_compiles;
+                main_stats.verify_elapsed_ms = v_stats.verify_elapsed_ms;
+            } else {
+                report.runner = Some(v_stats);
+            }
+        } else if !v_out.status.success() {
+            bail!(
+                "port-runner export bundle verify failed (exit {}): {}",
+                v_code,
+                v_stderr.trim()
+            );
+        }
     }
     Ok(report)
 }
@@ -1414,5 +1464,46 @@ mod tests {
             let resolved = resolve_manifest_inputs(&opts).unwrap();
             assert_eq!(resolved.pso_dirs, vec![env_manifest_dir]);
         }
+    }
+
+    #[test]
+    fn target_app_id_without_recordings_does_not_leak_other_games_manifests() {
+        let tmp = TempDirGuard::create_unique("pso_scoped_no_leak").unwrap();
+        let pso_root = tmp.path().join("pso_root");
+        let other_game_dir = per_game_manifest_dir(&pso_root, "other-game");
+        let legacy_shared_dir = pso_root.join("pso_manifest");
+        write_sample_manifest(&other_game_dir);
+        write_sample_manifest(&legacy_shared_dir);
+
+        let manifest_toml = tmp.path().join("game.toml");
+        fs::write(
+            &manifest_toml,
+            "[app]\nid = \"unrecorded-game\"\nname = \"Unrecorded\"\nexe = \"Unrecorded.exe\"\n",
+        )
+        .unwrap();
+
+        let _env = EnvGuard::set(&[
+            ("PORT_PSO_MANIFEST", None),
+            ("AW2_PSO_MANIFEST", None),
+            ("PORT_PSO_CACHE", None),
+            ("AW2_PSO_CACHE", None),
+        ]);
+
+        // Targeted game without recordings must NOT fall back to unrelated games or legacy shared.
+        let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        opts.manifest_path = Some(manifest_toml);
+        opts.pso_cache_dir = Some(pso_root.clone());
+        let resolved = resolve_manifest_inputs(&opts).unwrap();
+        assert!(
+            resolved.pso_dirs.is_empty(),
+            "unrecorded target app must not pull in unrelated manifests: {:?}",
+            resolved.pso_dirs
+        );
+
+        // Untargeted (global) invocation with no app_id still discovers available manifests.
+        let mut global_opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        global_opts.pso_cache_dir = Some(pso_root);
+        let global_resolved = resolve_manifest_inputs(&global_opts).unwrap();
+        assert_eq!(global_resolved.pso_dirs.len(), 2);
     }
 }

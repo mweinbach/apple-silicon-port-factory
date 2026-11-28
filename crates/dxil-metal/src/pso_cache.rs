@@ -1315,7 +1315,11 @@ impl PipelineCache {
     /// write so no torn `tmp-*` files remain, writes newly compiled pipelines as a new
     /// archive + `.idx` sidecar, and if this session was compacting, removes superseded archives.
     pub fn flush(&self) -> Result<Option<PathBuf>, Error> {
-        self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(false, false))
+        let wrote = self.with_bg_flusher_quiesced(|| self.flush_core.flush_inner(false, false))?;
+        if self.flush_core.compacting && wrote.is_some() {
+            self.prewarmed_manifests.lock().unwrap().clear();
+        }
+        Ok(wrote)
     }
 
     pub fn stats(&self) -> PipelineCacheStats {
@@ -1427,6 +1431,10 @@ impl FlushCore {
                             let _ = std::fs::remove_file(p);
                             let _ = std::fs::remove_file(idx_path(p));
                         }
+                        // Compaction replaces all pre-existing archives with only pipelines
+                        // captured in this session; invalidate the prewarmed-manifest ledger so
+                        // subsequent launches re-prewarm any evicted bundled recipes.
+                        let _ = std::fs::remove_file(dir.join(PREWARMED_MANIFESTS_FILE));
                     }
                     let st = self.stats();
                     log::info!(
@@ -1960,5 +1968,75 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
             1,
             "XPC disconnect retries must run strictly one at a time"
         );
+    }
+
+    #[test]
+    fn compacting_flush_invalidates_prewarmed_manifest_ledger() {
+        let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "dxil_pso_compact_ledger_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cfg = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 16,
+            flush_on_drop: false,
+        };
+        let digest = 0x1111_2222_3333_4444_5555_6666_7777_8888u128;
+        let cache = PipelineCache::open(&dev, &cfg).expect("open cache");
+        let lib1 = cache
+            .library_from_source(
+                "cl1",
+                "kernel void k_cl1(device uint *out [[buffer(0)]]) { out[0] = 1; }",
+            )
+            .unwrap();
+        let _p1 = cache.compute_pipeline_from_function(Some(0xc1), &lib1, "k_cl1").unwrap();
+        assert!(cache.flush_incremental().unwrap().is_some());
+        let lib2 = cache
+            .library_from_source(
+                "cl2",
+                "kernel void k_cl2(device uint *out [[buffer(0)]]) { out[0] = 2; }",
+            )
+            .unwrap();
+        let _p2 = cache.compute_pipeline_from_function(Some(0xc2), &lib2, "k_cl2").unwrap();
+        assert!(cache.flush_incremental().unwrap().is_some());
+        cache.mark_manifest_prewarmed(digest).unwrap();
+        assert!(cache.is_manifest_prewarmed(digest));
+        drop(cache);
+
+        // Reopen in compacting mode (2 archives > max_archives=1) and perform final flush.
+        let compact_cfg = PipelineCacheConfig {
+            dir: Some(dir.clone()),
+            max_archives: 1,
+            flush_on_drop: false,
+        };
+        let compact = PipelineCache::open(&dev, &compact_cfg).expect("open compacting");
+        assert!(compact.is_compacting());
+        assert!(compact.is_manifest_prewarmed(digest));
+        let lib3 = compact
+            .library_from_source(
+                "cl3",
+                "kernel void k_cl3(device uint *out [[buffer(0)]]) { out[0] = 3; }",
+            )
+            .unwrap();
+        let _p3 = compact.compute_pipeline_from_function(Some(0xc3), &lib3, "k_cl3").unwrap();
+        assert!(compact.flush().unwrap().is_some());
+        assert!(
+            !compact.is_manifest_prewarmed(digest),
+            "compacting final flush must clear in-memory prewarmed ledger"
+        );
+        drop(compact);
+
+        // Reopen after compaction: digest must no longer be marked prewarmed on disk.
+        let reopened = PipelineCache::open(&dev, &cfg).expect("reopen after compaction");
+        assert!(
+            !reopened.is_manifest_prewarmed(digest),
+            "compacting final flush must invalidate prewarmed_manifests.txt on disk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
