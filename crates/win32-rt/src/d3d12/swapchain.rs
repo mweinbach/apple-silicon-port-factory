@@ -558,7 +558,10 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
             }
             if d3d12_metal::metal::passtiming::enabled() {
                 d3d12_metal::metal::passtiming::frame_mark();
-                if n % 600 == 0 {
+                if n % 600 == 0
+                    && d3d12_metal::metal::passtiming::env_enabled()
+                    && !d3d12_metal::metal::passtiming::programmatic_enabled()
+                {
                     d3d12_metal::metal::passtiming::dump(600);
                 }
             }
@@ -570,7 +573,7 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
                     guard.record_frame(n, now_ns, present_ns, sync, gpu_busy_total_ns);
                 }
             }
-            crate::present::on_present(crate::present::PresentApi::D3d12, s.hwnd, present_ns);
+            crate::present::on_present_with_sync(crate::present::PresentApi::D3d12, s.hwnd, present_ns, sync);
             S_OK
         }
         Err(e) => {

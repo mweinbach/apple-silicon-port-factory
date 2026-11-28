@@ -83,9 +83,28 @@ pub unsafe fn create(desc: *const CommandQueueDesc, riid: *const Guid, out: *mut
     hr
 }
 
+static ECL_CALLS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ECL_LISTS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUBMIT_CBS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_SUBMIT_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Monotonic D3D12 command-queue submission counters:
+/// `(execute_command_lists_calls, submitted_lists, committed_metal_cbs, last_caller_tid)`.
+pub fn submit_counters() -> (u64, u64, u64, u32) {
+    (
+        ECL_CALLS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+        ECL_LISTS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+        SUBMIT_CBS_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+        LAST_SUBMIT_TID.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *mut c_void) {
     const INLINE_CAP: usize = 8;
     crate::shadow::guard_host("d3d12 ExecuteCommandLists");
+    ECL_CALLS_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ECL_LISTS_TOTAL.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    LAST_SUBMIT_TID.store(crate::teb::current_tid() as u32, std::sync::atomic::Ordering::Relaxed);
     super::tr::sync_uploads();
     tr!(
         let ids: Vec<u64> = (0..n as usize).map(|i| *lists.add(i) as u64).collect();
@@ -170,6 +189,7 @@ unsafe fn submit_lists(q: &Queue, ls: &[cmdlist::PL], t_ecl: u64) {
     let res = q.submit_prepared(batch);
     let elapsed_ns = scope.elapsed_ns();
     drop(scope);
+    SUBMIT_CBS_TOTAL.fetch_add(res.submitted_cbs as u64, std::sync::atomic::Ordering::Relaxed);
     crate::hitch::record_cmd_submit(res.submitted_cbs as u64, elapsed_ns);
     log::trace!(
         target: "d3d",

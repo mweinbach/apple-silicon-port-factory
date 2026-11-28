@@ -21,6 +21,7 @@ win64_abi::win64_mods! {
 
 mod aot_dylib;
 mod boot_report;
+pub mod frame_breakdown;
 pub mod ios_host;
 pub mod run_limits;
 mod shader_prewarm;
@@ -206,6 +207,8 @@ struct Args {
     audio_harness: bool,
     diff_test: bool,
     report_json: Option<std::path::PathBuf>,
+    frame_breakdown: Option<std::path::PathBuf>,
+    frame_breakdown_range: Option<frame_breakdown::FrameRange>,
     fail_on_unimpl_op: Option<bool>,
     knobs: bool,
     game_args: Vec<String>,
@@ -241,6 +244,9 @@ fn usage() -> ! {
            --no-run                map + resolve only; report unresolved imports and exit (exit 3 if unresolved > 0)\n\
            --json                  emit stable schema v1 JSON envelope on stdout\n\
            --report-json PATH      write one structured JSON boot report on exit (or $PORT_REPORT_JSON)\n\
+           --frame-breakdown PATH  write per-frame CPU/JIT/bridge/GPU-pass/Present breakdown JSON + summary (or $PORT_FRAME_BREAKDOWN)\n\
+           --frame-breakdown-range START..END\n\
+                                   optional 1-based frame capture window for --frame-breakdown (or $PORT_FRAME_BREAKDOWN_RANGE)\n\
            --timeout-secs SECS     terminate live run after SECS seconds with exit code 124 (positive float/int)\n\
            --max-frames N          stop live run cleanly (exit 0) after N presented frames (>= 1)\n\
            --no-avx                do not re-exec with ROSETTA_ADVERTISE_AVX=1\n\
@@ -321,6 +327,8 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         report_json: std::env::var_os("PORT_REPORT_JSON")
             .filter(|v| !v.is_empty())
             .map(std::path::PathBuf::from),
+        frame_breakdown: None,
+        frame_breakdown_range: None,
         fail_on_unimpl_op: None,
         knobs: false,
         game_args: Vec::new(),
@@ -397,6 +405,18 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             "--no-run" => a.no_run = true,
             "--report-json" => {
                 a.report_json = Some(std::path::PathBuf::from(next_val(&mut it, "--report-json")?));
+            }
+            "--frame-breakdown" => {
+                a.frame_breakdown = Some(std::path::PathBuf::from(next_val(
+                    &mut it,
+                    "--frame-breakdown",
+                )?));
+            }
+            "--frame-breakdown-range" => {
+                let raw = next_val(&mut it, "--frame-breakdown-range")?;
+                a.frame_breakdown_range = Some(
+                    frame_breakdown::FrameRange::parse(&raw).map_err(usage_err)?,
+                );
             }
             "--json" => a.json = true,
             "--timeout-secs" => {
@@ -1428,6 +1448,27 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
             args.manifest_path.as_ref().map(|p| p.display().to_string()),
         );
     }
+    let fb_path = args.frame_breakdown.clone().or_else(|| {
+        let raw = port_manifest::knobs::get_str("PORT_FRAME_BREAKDOWN");
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed))
+    });
+    if let Some(fb_path) = fb_path {
+        let range = match args.frame_breakdown_range {
+            Some(r) => r,
+            None => {
+                let raw = port_manifest::knobs::get_str("PORT_FRAME_BREAKDOWN_RANGE");
+                frame_breakdown::FrameRange::parse(&raw).map_err(usage_err)?
+            }
+        };
+        frame_breakdown::configure(
+            fb_path,
+            range,
+            args.exe.clone(),
+            args.game_dir.display().to_string(),
+            args.manifest_path.as_ref().map(|p| p.display().to_string()),
+        );
+    }
     if child_process_mode {
         log::info!(
             "port-runner: child-process mode — disk-sourced native AOT caches and dylibs disabled (using in-memory translator)"
@@ -1481,6 +1522,11 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         bail!("{} not found", exe_host.display());
     }
     boot_report::update_target(
+        exe_host.display().to_string(),
+        game_dir.display().to_string(),
+        args.manifest_path.as_ref().map(|p| p.display().to_string()),
+    );
+    frame_breakdown::update_target(
         exe_host.display().to_string(),
         game_dir.display().to_string(),
         args.manifest_path.as_ref().map(|p| p.display().to_string()),
@@ -2122,6 +2168,27 @@ mod tests {
                 .map(String::from),
         );
         assert_eq!(a.report_json, Some(std::path::PathBuf::from("/tmp/report.json")));
+    }
+
+    #[test]
+    fn parse_frame_breakdown_flags() {
+        let a = parse_args_from(
+            [
+                "--pe",
+                "/tmp/game/app.exe",
+                "--frame-breakdown",
+                "/tmp/fb.json",
+                "--frame-breakdown-range",
+                "100..400",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        assert_eq!(a.frame_breakdown, Some(std::path::PathBuf::from("/tmp/fb.json")));
+        assert_eq!(
+            a.frame_breakdown_range,
+            Some(frame_breakdown::FrameRange { start: 100, end_exclusive: Some(400) })
+        );
     }
 
     #[test]

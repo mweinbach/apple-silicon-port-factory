@@ -86,14 +86,11 @@ unsafe fn emit_static_stubs_inner(
     want_stubs: &AotStubOffs,
 ) -> Result<(AotStubOffs, Option<usize>, usize), String> {
     let want_ras = (want_stubs[6] != u32::MAX).then_some(want_stubs[6] as usize);
-    // Try standard production stub flags first, then test/stats counter variants if the
-    // `.aot` file was produced by a test or `AW2_JIT_STATS=1` build.
-    let candidates: [(bool, bool); 3] = [(false, false), (true, false), (true, true)];
+    // Try standard production stub flags (`count_plain_hits = true`) first, then
+    // `AW2_JIT_STATS=1` and legacy no-plain-count variants for older `.aot` files.
+    let candidates: [(bool, bool); 4] = [(false, true), (true, true), (false, false), (true, false)];
     let mut last_got = AotStubOffs::default();
     for &(count_probe, count_plain) in &candidates {
-        if count_plain && !cfg!(test) {
-            continue;
-        }
         core::ptr::write_bytes(buf, 0, STUBS_BYTES / 4);
         let mut a = Asm::new(buf, vbase, STUBS_BYTES / 4);
         let cfg = StubCfg::from_aot_knobs(knobs, want_ras, count_probe, count_plain);
