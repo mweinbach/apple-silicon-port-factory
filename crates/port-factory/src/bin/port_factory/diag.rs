@@ -742,17 +742,19 @@ pub fn cmd_aot_coverage(args: &[String]) -> Result<i32> {
     } else {
         exit_codes::OK
     };
+    let err_msg = (code != exit_codes::OK).then(|| {
+        if report.has_incomplete_scan() {
+            "static AOT coverage scan incomplete (unreadable PE ranges or skipped files) (--strict)".to_string()
+        } else if strict_arm64 && report.has_lowering_check_unavailable() {
+            "ARM64 instruction lowering check is unavailable on this host (--strict-arm64 requires aarch64-apple-darwin)".to_string()
+        } else if strict_arm64 && !report.has_gaps() {
+            "linear-.pdata non-Arm64 lowering residuals detected (--strict-arm64)".to_string()
+        } else {
+            "AOT coverage gaps or runtime fallbacks detected (--strict)".to_string()
+        }
+    });
     if json {
         let data = port_factory::aot_coverage::aot_coverage_data_json(&report);
-        let err_msg = (code != exit_codes::OK).then(|| {
-            if report.has_incomplete_scan() {
-                "static AOT coverage scan incomplete (unreadable PE ranges or skipped files) (--strict)".to_string()
-            } else if strict_arm64 && !report.has_gaps() {
-                "linear-.pdata non-Arm64 lowering residuals detected (--strict-arm64)".to_string()
-            } else {
-                "AOT coverage gaps or runtime fallbacks detected (--strict)".to_string()
-            }
-        });
         return Ok(emit_json(&JsonEnvelope::with_status(
             "aot-coverage",
             code,
@@ -761,5 +763,8 @@ pub fn cmd_aot_coverage(args: &[String]) -> Result<i32> {
         )));
     }
     print!("{}", port_factory::aot_coverage::format_aot_coverage_report(&report));
+    if let Some(msg) = err_msg {
+        eprintln!("Error: {msg}");
+    }
     Ok(code)
 }

@@ -312,6 +312,12 @@ impl AotCoverageReport {
         self.static_cov.as_ref().is_some_and(|s| s.has_catalog_gaps())
     }
 
+    pub fn has_lowering_check_unavailable(&self) -> bool {
+        self.static_cov
+            .as_ref()
+            .is_some_and(|s| !s.has_lowering_check)
+    }
+
     pub fn has_lowering_gaps(&self) -> bool {
         self.static_cov.as_ref().is_some_and(|s| s.has_lowering_gaps())
     }
@@ -327,9 +333,10 @@ impl AotCoverageReport {
         self.has_incomplete_scan() || self.has_catalog_gaps() || self.has_runtime_gaps()
     }
 
-    /// True if [`Self::has_gaps`] is true OR any linear-`.pdata` non-Arm64 lowering form exists.
+    /// True if [`Self::has_gaps`] is true, any linear-`.pdata` non-Arm64 lowering form exists,
+    /// OR static analysis ran on a host where ARM64 lowering checks are unavailable.
     pub fn has_strict_arm64_gaps(&self) -> bool {
-        self.has_gaps() || self.has_lowering_gaps()
+        self.has_gaps() || self.has_lowering_gaps() || self.has_lowering_check_unavailable()
     }
 }
 
@@ -1794,6 +1801,36 @@ mod tests {
         let txt = format_aot_coverage_report(&rep);
         assert!(txt.contains("INCOMPLETE"), "expected INCOMPLETE marker in:\n{txt}");
         assert!(!txt.contains("100% static AOT mapped"));
+
+        // 4. Static report without ARM64 lowering check (non-aarch64-macos host) must NOT
+        //    pass --strict-arm64 silently even when catalog coverage is 100%.
+        let mut clean_no_lowering = cov;
+        clean_no_lowering.arm64_lowered_instructions = None;
+        clean_no_lowering.non_arm64_instructions = None;
+        let no_low_rep = AotCoverageReport {
+            static_cov: Some(StaticCoverageReport {
+                has_lowering_check: false,
+                modules: vec![clean_no_lowering],
+                skipped: Vec::new(),
+                total_instructions: 4,
+                trap_boundary_instructions: 1,
+                active_instructions: 3,
+                catalog_mapped_instructions: 3,
+                catalog_unmapped_instructions: 0,
+                arm64_lowered_instructions: None,
+                non_arm64_instructions: None,
+                unread_ranges: 0,
+                unread_range_samples: Vec::new(),
+                residuals: Vec::new(),
+            }),
+            runtime_report: None,
+            frame_breakdown: None,
+            aot_cache: None,
+            max_residuals: 16,
+        };
+        assert!(!no_low_rep.has_gaps());
+        assert!(no_low_rep.has_lowering_check_unavailable());
+        assert!(no_low_rep.has_strict_arm64_gaps());
     }
 
     #[test]
