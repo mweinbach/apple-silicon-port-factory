@@ -2282,28 +2282,6 @@ unsafe fn verify_tsa_timestamp_chain(
     rc == ERROR_SUCCESS
 }
 
-#[cfg(test)]
-unsafe fn verify_pkcs7_signer_chain(
-    verified: &VerifiedAuthenticode,
-    all_certs_der: &[Vec<u8>],
-    policy_oid: usize,
-    policy_extra: *const c_void,
-    chain_flags: u32,
-    dw_prov_flags: u32,
-    generic_chain: Option<GenericChainPolicy>,
-) -> i32 {
-    verify_pkcs7_signer_chain_with_crypto_policy(
-        verified,
-        all_certs_der,
-        policy_oid,
-        policy_extra,
-        chain_flags,
-        dw_prov_flags,
-        generic_chain,
-        std::ptr::null(),
-    )
-}
-
 unsafe fn verify_pkcs7_signer_chain_with_crypto_policy(
     verified: &VerifiedAuthenticode,
     all_certs_der: &[Vec<u8>],
@@ -3730,6 +3708,27 @@ pub unsafe extern "win64" fn Tbsi_GetDeviceInfo(_size: u32, _info: *mut c_void) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    unsafe fn verify_pkcs7_signer_chain(
+        verified: &VerifiedAuthenticode,
+        all_certs_der: &[Vec<u8>],
+        policy_oid: usize,
+        policy_extra: *const c_void,
+        chain_flags: u32,
+        dw_prov_flags: u32,
+        generic_chain: Option<GenericChainPolicy>,
+    ) -> i32 {
+        verify_pkcs7_signer_chain_with_crypto_policy(
+            verified,
+            all_certs_der,
+            policy_oid,
+            policy_extra,
+            chain_flags,
+            dw_prov_flags,
+            generic_chain,
+            std::ptr::null(),
+        )
+    }
 
     fn der_children(mut buf: &[u8]) -> Option<Vec<DerElem<'_>>> {
         let mut out = Vec::new();
