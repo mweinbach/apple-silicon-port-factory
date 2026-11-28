@@ -244,7 +244,7 @@ impl<'a> CompileRequest<'a> {
         if crate::bitcode::needs_fp64_lowering(self.dxil) {
             k.bytes(b"fp64-lower/v1");
         }
-        k.bytes(b"air-tbuf/v1");
+        k.bytes(b"air-tbuf/v2");
         k.finish()
     }
 }

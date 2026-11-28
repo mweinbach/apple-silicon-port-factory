@@ -662,3 +662,288 @@ fn air_tbuf_rewriter_atomics_execute_on_metal_gpu() {
     assert_eq!(unsafe { *(bs_data.contents().as_ptr() as *const i32) }, -1234);
     assert_eq!(unsafe { *(bs_data.contents().as_ptr().cast::<i32>().add(5)) }, 0, "OOB signed atomic wrote memory");
 }
+
+#[test]
+fn air_tbuf_rewriter_d3d_conversion_rules_saturation_rtz_and_srgb_on_metal_gpu() {
+    let Some(orig_metallib) = compile_msl_to_metallib(MSL_TEST_SRC) else {
+        eprintln!("skipping GPU air_tbuf D3D conversion test: xcrun metal unavailable");
+        return;
+    };
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        eprintln!("skipping GPU air_tbuf D3D conversion test: no Metal device");
+        return;
+    };
+    let rewritten = rewrite_metallib_typed_buffers(&orig_metallib)
+        .expect("rewrite_metallib_typed_buffers must rewrite typed-buffer metallib");
+    let tmp = std::env::temp_dir().join(format!("dxil-air-tbuf-d3d-{}.metallib", std::process::id()));
+    std::fs::write(&tmp, &rewritten).expect("write rewritten metallib");
+    let url = NSURL::fileURLWithPath(&NSString::from_str(tmp.to_str().unwrap()));
+    let lib = device.newLibraryWithURL_error(&url).expect("Metal library");
+    let _ = std::fs::remove_file(&tmp);
+    let func = lib.newFunctionWithName(&NSString::from_str("test_tbuf_all")).expect("fn");
+    let pso = device.newComputePipelineStateWithFunction_error(&func).expect("pso");
+    let queue = device.newCommandQueue().expect("queue");
+    let alloc_buf = |len: usize| {
+        device.newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared).expect("buf")
+    };
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Args {
+        f: u64,
+        u: u64,
+        s: u64,
+        out_f: u64,
+        out_u: u64,
+        out_s: u64,
+        out_w: u64,
+    }
+
+    let sw_desc = |buf: &ProtocolObject<dyn MTLBuffer>, bytes: u64, fmt: SwTypedFormat| DescriptorTableEntry {
+        gpu_va: buf.gpuAddress(),
+        texture_view_id: 0,
+        metadata: buffer_metadata_sw(bytes, fmt, DEFAULT_SWIZZLE),
+    };
+
+    let run = |f_descs: [DescriptorTableEntry; 2],
+               u_descs: [DescriptorTableEntry; 2],
+               s_descs: [DescriptorTableEntry; 2],
+               res: &[&ProtocolObject<dyn MTLResource>],
+               threads: usize|
+     -> Vec<[f32; 4]> {
+        let bf = alloc_buf(48);
+        let bu = alloc_buf(48);
+        let bs = alloc_buf(48);
+        unsafe {
+            let pf = bf.contents().as_ptr() as *mut u8;
+            std::ptr::copy_nonoverlapping(f_descs[0].to_bytes().as_ptr(), pf, 24);
+            std::ptr::copy_nonoverlapping(f_descs[1].to_bytes().as_ptr(), pf.add(24), 24);
+            let pu = bu.contents().as_ptr() as *mut u8;
+            std::ptr::copy_nonoverlapping(u_descs[0].to_bytes().as_ptr(), pu, 24);
+            std::ptr::copy_nonoverlapping(u_descs[1].to_bytes().as_ptr(), pu.add(24), 24);
+            let ps = bs.contents().as_ptr() as *mut u8;
+            std::ptr::copy_nonoverlapping(s_descs[0].to_bytes().as_ptr(), ps, 24);
+            std::ptr::copy_nonoverlapping(s_descs[1].to_bytes().as_ptr(), ps.add(24), 24);
+        }
+        let out_f = alloc_buf(threads * 16);
+        let out_u = alloc_buf(threads * 16);
+        let out_s = alloc_buf(threads * 16);
+        let out_w = alloc_buf(16);
+        let args_buf = alloc_buf(std::mem::size_of::<Args>());
+        unsafe {
+            std::ptr::write_unaligned(
+                args_buf.contents().as_ptr() as *mut Args,
+                Args {
+                    f: bf.gpuAddress(),
+                    u: bu.gpuAddress(),
+                    s: bs.gpuAddress(),
+                    out_f: out_f.gpuAddress(),
+                    out_u: out_u.gpuAddress(),
+                    out_s: out_s.gpuAddress(),
+                    out_w: out_w.gpuAddress(),
+                },
+            );
+        }
+        let cb = queue.commandBuffer().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&pso);
+        unsafe { enc.setBuffer_offset_atIndex(Some(&args_buf), 0, 0) };
+        for r in [
+            ProtocolObject::from_ref(&*bf),
+            ProtocolObject::from_ref(&*bu),
+            ProtocolObject::from_ref(&*bs),
+            ProtocolObject::from_ref(&*out_f),
+            ProtocolObject::from_ref(&*out_u),
+            ProtocolObject::from_ref(&*out_s),
+            ProtocolObject::from_ref(&*out_w),
+        ] {
+            enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+        }
+        for &r in res {
+            enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: threads, height: 1, depth: 1 },
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "GPU err: {:?}", cb.error());
+        unsafe { std::slice::from_raw_parts(out_f.contents().as_ptr() as *const [f32; 4], threads).to_vec() }
+    };
+
+    // 1) Integer UAV narrowing saturation (R16_UINT, R8_SINT, R10G10B10A2_UINT)
+    //    + Half-float RTZ narrowing & finite overflow clamping (R16G16B16A16_FLOAT).
+    let f32_src = alloc_buf(64);
+    let f16_dst = alloc_buf(64);
+    let u32_src = alloc_buf(64);
+    let u16_dst = alloc_buf(64);
+    let s32_src = alloc_buf(64);
+    let s8_dst = alloc_buf(64);
+    let f_vals: [[f32; 4]; 2] = [
+        [1.0009, -1.0009, 65536.0, -1e20],
+        [f32::INFINITY, f32::NEG_INFINITY, f32::NAN, 2.0f32.powi(-24)],
+    ];
+    let u_vals: [u32; 2] = [65536, u32::MAX];
+    let s_vals: [i32; 2] = [128, -200];
+    unsafe {
+        std::ptr::copy_nonoverlapping(f_vals.as_ptr() as *const u8, f32_src.contents().as_ptr() as *mut u8, 32);
+        std::ptr::copy_nonoverlapping(u_vals.as_ptr() as *const u8, u32_src.contents().as_ptr() as *mut u8, 8);
+        std::ptr::copy_nonoverlapping(s_vals.as_ptr() as *const u8, s32_src.contents().as_ptr() as *mut u8, 8);
+    }
+    run(
+        [
+            sw_desc(&f32_src, 32, SwTypedFormat::R32G32B32A32Float),
+            sw_desc(&f16_dst, 16, SwTypedFormat::R16G16B16A16Float),
+        ],
+        [
+            sw_desc(&u32_src, 8, SwTypedFormat::R32Uint),
+            sw_desc(&u16_dst, 4, SwTypedFormat::R16Uint),
+        ],
+        [
+            sw_desc(&s32_src, 8, SwTypedFormat::R32Sint),
+            sw_desc(&s8_dst, 2, SwTypedFormat::R8Sint),
+        ],
+        &[
+            ProtocolObject::from_ref(&*f32_src),
+            ProtocolObject::from_ref(&*f16_dst),
+            ProtocolObject::from_ref(&*u32_src),
+            ProtocolObject::from_ref(&*u16_dst),
+            ProtocolObject::from_ref(&*s32_src),
+            ProtocolObject::from_ref(&*s8_dst),
+        ],
+        2,
+    );
+    let f16_out: [[u16; 4]; 2] = unsafe { *(f16_dst.contents().as_ptr() as *const [[u16; 4]; 2]) };
+    assert_eq!(f16_out[0], [0x3c00, 0xbc00, 0x7bff, 0xfbff], "f16 RTZ & finite overflow mismatch");
+    assert_eq!(f16_out[1][0], 0x7c00, "+Inf must stay +Inf");
+    assert_eq!(f16_out[1][1], 0xfc00, "-Inf must stay -Inf");
+    assert_eq!(f16_out[1][2] & 0x7c00, 0x7c00);
+    assert_ne!(f16_out[1][2] & 0x03ff, 0, "NaN must remain NaN");
+    assert_eq!(f16_out[1][3], 0x0001, "2^-24 subnormal must encode to 0x0001");
+
+    let u16_out: [u16; 2] = unsafe { *(u16_dst.contents().as_ptr() as *const [u16; 2]) };
+    assert_eq!(u16_out, [65535, 65535], "R16_UINT store must saturate to 65535");
+    let s8_out: [i8; 2] = unsafe { *(s8_dst.contents().as_ptr() as *const [i8; 2]) };
+    assert_eq!(s8_out, [127, -128], "R8_SINT store must saturate to [-128, 127]");
+
+    // 2) R11G11B10_FLOAT RTZ narrowing & finite overflow + R10G10B10A2_UINT saturation
+    //    + R16_SINT saturation.
+    let r11_dst = alloc_buf(64);
+    let u32x4_src = alloc_buf(64);
+    let u10a2_dst = alloc_buf(64);
+    let s16_dst = alloc_buf(64);
+    let f_r11_vals: [[f32; 4]; 2] = [
+        [1.015, 65536.0, 65536.0, 1.0],
+        [f32::INFINITY, -5.0, f32::NAN, 1.0],
+    ];
+    let u_10a2_vals: [[u32; 4]; 1] = [[2000, 1024, 500, 7]];
+    let s_16_vals: [i32; 2] = [40000, -40000];
+    unsafe {
+        std::ptr::copy_nonoverlapping(f_r11_vals.as_ptr() as *const u8, f32_src.contents().as_ptr() as *mut u8, 32);
+        std::ptr::copy_nonoverlapping(u_10a2_vals.as_ptr() as *const u8, u32x4_src.contents().as_ptr() as *mut u8, 16);
+        std::ptr::copy_nonoverlapping(s_16_vals.as_ptr() as *const u8, s32_src.contents().as_ptr() as *mut u8, 8);
+    }
+    run(
+        [
+            sw_desc(&f32_src, 32, SwTypedFormat::R32G32B32A32Float),
+            sw_desc(&r11_dst, 8, SwTypedFormat::R11G11B10Float),
+        ],
+        [
+            sw_desc(&u32x4_src, 16, SwTypedFormat::R32G32B32A32Uint),
+            sw_desc(&u10a2_dst, 4, SwTypedFormat::R10G10B10A2Uint),
+        ],
+        [
+            sw_desc(&s32_src, 8, SwTypedFormat::R32Sint),
+            sw_desc(&s16_dst, 4, SwTypedFormat::R16Sint),
+        ],
+        &[
+            ProtocolObject::from_ref(&*f32_src),
+            ProtocolObject::from_ref(&*r11_dst),
+            ProtocolObject::from_ref(&*u32x4_src),
+            ProtocolObject::from_ref(&*u10a2_dst),
+            ProtocolObject::from_ref(&*s32_src),
+            ProtocolObject::from_ref(&*s16_dst),
+        ],
+        2,
+    );
+    let r11_out: [u32; 2] = unsafe { *(r11_dst.contents().as_ptr() as *const [u32; 2]) };
+    assert_eq!(
+        r11_out[0],
+        0x3c0u32 | (0x7bfu32 << 11) | (0x3dfu32 << 22),
+        "R11G11B10_FLOAT RTZ & finite overflow mismatch"
+    );
+    assert_eq!(
+        r11_out[1],
+        0x7c0u32 | (0x000u32 << 11) | (0x3f0u32 << 22),
+        "R11G11B10_FLOAT +Inf/neg/NaN mismatch"
+    );
+    let u10a2_out: u32 = unsafe { *(u10a2_dst.contents().as_ptr() as *const u32) };
+    assert_eq!(
+        u10a2_out,
+        1023u32 | (1023u32 << 10) | (500u32 << 20) | (3u32 << 30),
+        "R10G10B10A2_UINT store must saturate each channel"
+    );
+    let s16_out: [i16; 2] = unsafe { *(s16_dst.contents().as_ptr() as *const [i16; 2]) };
+    assert_eq!(s16_out, [32767, -32768], "R16_SINT store must saturate to [-32768, 32767]");
+
+    // 3) Exhaustive 256-entry R8G8B8A8_UNORM_SRGB accuracy & exact endpoints (`0 -> 0.0`, `255 -> 1.0`).
+    let srgb_all = alloc_buf(256 * 4);
+    let srgb_dummy_dst = alloc_buf(256 * 4);
+    let dummy_u = alloc_buf(16);
+    let dummy_s = alloc_buf(16);
+    unsafe {
+        let p = srgb_all.contents().as_ptr() as *mut u8;
+        for i in 0..256usize {
+            *p.add(i * 4) = i as u8;
+            *p.add(i * 4 + 1) = (255 - i) as u8;
+            *p.add(i * 4 + 2) = i as u8;
+            *p.add(i * 4 + 3) = i as u8;
+        }
+    }
+    let srgb_out = run(
+        [
+            sw_desc(&srgb_all, 256 * 4, SwTypedFormat::R8G8B8A8UnormSrgb),
+            sw_desc(&srgb_dummy_dst, 4, SwTypedFormat::R8G8B8A8Unorm),
+        ],
+        [
+            sw_desc(&dummy_u, 4, SwTypedFormat::R32Uint),
+            sw_desc(&dummy_u, 4, SwTypedFormat::R32Uint),
+        ],
+        [
+            sw_desc(&dummy_s, 4, SwTypedFormat::R32Sint),
+            sw_desc(&dummy_s, 4, SwTypedFormat::R32Sint),
+        ],
+        &[
+            ProtocolObject::from_ref(&*srgb_all),
+            ProtocolObject::from_ref(&*srgb_dummy_dst),
+            ProtocolObject::from_ref(&*dummy_u),
+            ProtocolObject::from_ref(&*dummy_s),
+        ],
+        256,
+    );
+    assert_eq!(srgb_out[0][0].to_bits(), 0.0f32.to_bits(), "sRGB byte 0 must be exact 0.0");
+    assert_eq!(srgb_out[255][0].to_bits(), 1.0f32.to_bits(), "sRGB byte 255 must be exact 1.0");
+    let lin_to_srgb_exact = |y: f64| -> f64 {
+        if y <= 0.0031308 {
+            y * 12.92
+        } else {
+            1.055 * y.powf(1.0 / 2.4) - 0.055
+        }
+    };
+    let mut max_inv_err = 0.0f64;
+    for (i, v) in srgb_out.iter().enumerate() {
+        let inv = lin_to_srgb_exact((v[0] as f64).max(0.0)) * 255.0;
+        let err = (inv - i as f64).abs();
+        if err > max_inv_err {
+            max_inv_err = err;
+        }
+        assert!(
+            err < 0.5,
+            "sRGB byte {i} linear={} -> inverse sRGB {inv:.4} exceeds D3D 0.5 tolerance (err={err:.4})",
+            v[0]
+        );
+    }
+    assert!(max_inv_err < 0.05, "expected max inverse-sRGB error < 0.05, got {max_inv_err:.5}");
+}

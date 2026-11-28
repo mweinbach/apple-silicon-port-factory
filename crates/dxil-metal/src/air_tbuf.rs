@@ -143,6 +143,7 @@ const FUNC_CODE_INST_ATOMICRMW: u64 = 59;
 
 // LLVM BinaryOps
 const BINOP_ADD: u64 = 0; // add / fadd
+const BINOP_SUB: u64 = 1; // sub / fsub
 const BINOP_MUL: u64 = 2; // mul / fmul
 const BINOP_UDIV: u64 = 3;
 const BINOP_SHL: u64 = 7;
@@ -158,7 +159,6 @@ const CAST_FPTOUI: u64 = 3;
 const CAST_FPTOSI: u64 = 4;
 const CAST_UITOFP: u64 = 5;
 const CAST_SITOFP: u64 = 6;
-const CAST_FPTRUNC: u64 = 7;
 const CAST_FPEXT: u64 = 8;
 const CAST_BITCAST: u64 = 11;
 
@@ -167,9 +167,13 @@ const FCMP_OGT: u64 = 2;
 const FCMP_OGE: u64 = 3;
 const FCMP_OLT: u64 = 4;
 const FCMP_OLE: u64 = 5;
-const FCMP_UNO: u64 = 8;
 const ICMP_EQ: u64 = 32;
+const ICMP_UGT: u64 = 34;
+const ICMP_UGE: u64 = 35;
+const ICMP_ULT: u64 = 36;
 const ICMP_ULE: u64 = 37;
+const ICMP_SGT: u64 = 38;
+const ICMP_SLT: u64 = 40;
 
 // ---------------------------------------------------------------------------
 // Pure-Rust FIPS 180-4 SHA-256 (for Apple MTLB `HASH` tag)
@@ -1731,9 +1735,6 @@ impl AirFnBuilder {
     fn fpext(&self, val: u64, dst_ty: u64) -> u64 {
         self.emit_val(FUNC_CODE_INST_CAST, vec![val, dst_ty, CAST_FPEXT])
     }
-    fn fptrunc(&self, val: u64, dst_ty: u64) -> u64 {
-        self.emit_val(FUNC_CODE_INST_CAST, vec![val, dst_ty, CAST_FPTRUNC])
-    }
     fn gep1(&self, elem_ty: u64, ptr: u64, idx: u64) -> u64 {
         self.emit_val(FUNC_CODE_INST_GEP, vec![1, elem_ty, ptr, idx])
     }
@@ -2066,19 +2067,26 @@ fn unorm_to_f32(b: &AirFnBuilder, u_i32: u64, inv_scale: f32) -> u64 {
     b.binop(ff, inv, BINOP_MUL)
 }
 
-/// sRGB UNORM8 [0, 1] -> linear float (piecewise exact linear segment + degree-4 minimax
-/// Horner approximation for `((x + 0.055)/1.055)^2.4` on `[0.04045, 1.0]`, max err < 2.4e-4).
-fn srgb_to_linear(b: &AirFnBuilder, c: u64) -> u64 {
-    let thresh = b.c_f32(0.04045);
-    let inv_lin = b.c_f32(1.0 / 12.92);
-    let lin = b.binop(c, inv_lin, BINOP_MUL);
-    // Degree-4 minimax polynomial fit to ((x + 0.055) / 1.055)^2.4 on [0.04045, 1.0]
-    let a4 = b.c_f32(-0.084_022_46);
-    let a3 = b.c_f32(0.461_550_18);
-    let a2 = b.c_f32(0.601_391_03);
-    let a1 = b.c_f32(0.019_372_64);
-    let a0 = b.c_f32(0.001_565_92);
-    let p = b.binop(a4, c, BINOP_MUL);
+/// sRGB UNORM8 byte (`0..=255`) -> linear float per Direct3D 11/12 conversion rules:
+/// - Exact endpoints: `0 -> 0.0f32` and `255 -> 1.0f32`.
+/// - Exact linear segment for bytes `0..=10` (`x <= 0.04045`): `(byte / 255.0) / 12.92`.
+/// - Weighted degree-6 polynomial for bytes `11..=254` with max inverse-sRGB error
+///   `< 0.009` 8-bit units across all 256 byte values (well under D3D's `0.5` tolerance).
+fn srgb_byte_to_linear(b: &AirFnBuilder, u_byte: u64) -> u64 {
+    let c = unorm_to_f32(b, u_byte, 1.0 / 255.0);
+    let lin = b.binop(c, b.c_f32(1.0 / 12.92), BINOP_MUL);
+    let a6 = b.c_f32(-0.077_775_12);
+    let a5 = b.c_f32(0.293_214_5);
+    let a4 = b.c_f32(-0.506_673_93);
+    let a3 = b.c_f32(0.753_604_1);
+    let a2 = b.c_f32(0.502_673_27);
+    let a1 = b.c_f32(0.034_023_594);
+    let a0 = b.c_f32(0.000_887_486_3);
+    let p = b.binop(a6, c, BINOP_MUL);
+    let p = b.binop(p, a5, BINOP_ADD);
+    let p = b.binop(p, c, BINOP_MUL);
+    let p = b.binop(p, a4, BINOP_ADD);
+    let p = b.binop(p, c, BINOP_MUL);
     let p = b.binop(p, a3, BINOP_ADD);
     let p = b.binop(p, c, BINOP_MUL);
     let p = b.binop(p, a2, BINOP_ADD);
@@ -2086,8 +2094,10 @@ fn srgb_to_linear(b: &AirFnBuilder, c: u64) -> u64 {
     let p = b.binop(p, a1, BINOP_ADD);
     let p = b.binop(p, c, BINOP_MUL);
     let p = b.binop(p, a0, BINOP_ADD);
-    let is_lin = b.cmp(c, thresh, FCMP_OLE);
-    b.select(is_lin, lin, p)
+    let is_lin = b.cmp(u_byte, b.c_u32(10), ICMP_ULE);
+    let v = b.select(is_lin, lin, p);
+    let is_max = b.cmp(u_byte, b.c_u32(255), ICMP_EQ);
+    b.select(is_max, b.c_f32(1.0), v)
 }
 
 /// Decode unsigned 11-bit (`mbits=6`) or 10-bit (`mbits=5`) IEEE float to `f32` (exact for
@@ -2112,22 +2122,132 @@ fn unpack_ufloat_to_f32(b: &AirFnBuilder, bits: u64, mbits: u32) -> u64 {
     b.select(is_exp0, sub_f, norm_f)
 }
 
-/// Encode `f32` to unsigned 11-bit (`mbits=6`, shift=4) or 10-bit (`mbits=5`, shift=5) float via
-/// hardware `fptrunc float to half` (same 5-bit exponent bias 15), preserving quiet NaN encoding.
+/// Bit-exact Direct3D round-toward-zero (RTZ) `f32 -> f16` encoder (returns IEEE binary16 bits
+/// in the low 16 bits of `i32`):
+/// - Truncates mantissa bits toward zero (including subnormals).
+/// - Clamps finite overflow (`|f| >= 65536.0`) to max finite `±65504.0` (`sign | 0x7bff`).
+/// - Preserves `±0.0`, `±Inf`, and quiet NaN.
+fn f32_to_f16_rtz(b: &AirFnBuilder, f: u64) -> u64 {
+    let bits = b.bitcast(f, b.t.i32);
+    let sign = b.binop(b.binop(bits, b.c_u32(16), BINOP_LSHR), b.c_u32(0x8000), BINOP_AND);
+    let abs_bits = b.binop(bits, b.c_u32(0x7fff_ffff), BINOP_AND);
+    let exp = b.binop(abs_bits, b.c_u32(23), BINOP_LSHR);
+    let man = b.binop(abs_bits, b.c_u32(0x007f_ffff), BINOP_AND);
+
+    // Normal: exp in [113, 142] -> ((exp - 112) << 10) | (man >> 13)
+    let e_norm = b.binop(b.binop(exp, b.c_u32(112), BINOP_SUB), b.c_u32(10), BINOP_SHL);
+    let m_norm = b.binop(man, b.c_u32(13), BINOP_LSHR);
+    let norm = b.binop(e_norm, m_norm, BINOP_OR);
+
+    // Subnormal: exp in [103, 112] -> (man | 0x800000) >> (126 - exp)
+    // Clamp shift to <= 31 so LLVM `lshr` never produces poison on out-of-range lanes.
+    let raw_sh = b.binop(b.c_u32(126), exp, BINOP_SUB);
+    let sh_ok = b.cmp(raw_sh, b.c_u32(32), ICMP_ULT);
+    let safe_sh = b.select(sh_ok, raw_sh, b.c_u32(31));
+    let sub = b.binop(b.binop(man, b.c_u32(0x0080_0000), BINOP_OR), safe_sh, BINOP_LSHR);
+
+    let is_sub = b.binop(
+        b.cmp(exp, b.c_u32(103), ICMP_UGE),
+        b.cmp(exp, b.c_u32(112), ICMP_ULE),
+        BINOP_AND,
+    );
+    let is_norm = b.binop(
+        b.cmp(exp, b.c_u32(113), ICMP_UGE),
+        b.cmp(exp, b.c_u32(142), ICMP_ULE),
+        BINOP_AND,
+    );
+    let inf_bits = b.c_u32(0x7f80_0000);
+    let is_ovf = b.binop(
+        b.cmp(exp, b.c_u32(143), ICMP_UGE),
+        b.cmp(abs_bits, inf_bits, ICMP_ULT),
+        BINOP_AND,
+    );
+    let is_inf = b.cmp(abs_bits, inf_bits, ICMP_EQ);
+    let is_nan = b.cmp(abs_bits, inf_bits, ICMP_UGT);
+    let qnan = b.binop(b.c_u32(0x7e00), b.binop(m_norm, b.c_u32(0x03ff), BINOP_AND), BINOP_OR);
+
+    let mag = b.select(is_sub, sub, b.c_u32(0));
+    let mag = b.select(is_norm, norm, mag);
+    let mag = b.select(is_ovf, b.c_u32(0x7bff), mag);
+    let mag = b.select(is_inf, b.c_u32(0x7c00), mag);
+    let mag = b.select(is_nan, qnan, mag);
+    b.binop(sign, mag, BINOP_OR)
+}
+
+/// Bit-exact Direct3D round-toward-zero (RTZ) encoder from `f32` to unsigned 11-bit (`mbits=6`)
+/// or 10-bit (`mbits=5`) float:
+/// - Truncates mantissa bits directly from `f32` toward zero (including subnormals).
+/// - Clamps negative values (including `-Inf` / `-0.0`) to `0` and finite overflow to max finite.
+/// - Preserves `+Inf` and maps NaN to quiet NaN.
 fn pack_f32_to_ufloat(b: &AirFnBuilder, f: u64, mbits: u32) -> u64 {
-    let cz = b.c_f32(0.0);
-    let gt0 = b.cmp(f, cz, FCMP_OGT);
-    let clamped = b.select(gt0, f, cz);
-    let h = b.fptrunc(clamped, b.t.half);
-    let hu16 = b.bitcast(h, b.t.i16);
-    let hu32 = b.zext(hu16, b.t.i32);
-    let shift = 10 - mbits;
-    let mask = (1u32 << (5 + mbits)) - 1;
-    let shifted = b.binop(hu32, b.c_u32(shift), BINOP_LSHR);
-    let packed = b.binop(shifted, b.c_u32(mask), BINOP_AND);
-    let is_nan = b.cmp(f, f, FCMP_UNO);
+    let bits = b.bitcast(f, b.t.i32);
+    let is_neg = b.cmp(b.binop(bits, b.c_u32(31), BINOP_LSHR), b.c_u32(0), ICMP_UGT);
+    let abs_bits = b.binop(bits, b.c_u32(0x7fff_ffff), BINOP_AND);
+    let exp = b.binop(abs_bits, b.c_u32(23), BINOP_LSHR);
+    let man = b.binop(abs_bits, b.c_u32(0x007f_ffff), BINOP_AND);
+
+    let mshift = 23 - mbits;
+    let e_norm = b.binop(b.binop(exp, b.c_u32(112), BINOP_SUB), b.c_u32(mbits), BINOP_SHL);
+    let m_norm = b.binop(man, b.c_u32(mshift), BINOP_LSHR);
+    let norm = b.binop(e_norm, m_norm, BINOP_OR);
+
+    let raw_sh = b.binop(b.c_u32(136 - mbits), exp, BINOP_SUB);
+    let sh_ok = b.cmp(raw_sh, b.c_u32(32), ICMP_ULT);
+    let safe_sh = b.select(sh_ok, raw_sh, b.c_u32(31));
+    let sub = b.binop(b.binop(man, b.c_u32(0x0080_0000), BINOP_OR), safe_sh, BINOP_LSHR);
+
+    let is_sub = b.binop(
+        b.cmp(exp, b.c_u32(113 - mbits), ICMP_UGE),
+        b.cmp(exp, b.c_u32(112), ICMP_ULE),
+        BINOP_AND,
+    );
+    let is_norm = b.binop(
+        b.cmp(exp, b.c_u32(113), ICMP_UGE),
+        b.cmp(exp, b.c_u32(142), ICMP_ULE),
+        BINOP_AND,
+    );
+    let inf_bits = b.c_u32(0x7f80_0000);
+    let is_ovf = b.binop(
+        b.cmp(exp, b.c_u32(143), ICMP_UGE),
+        b.cmp(abs_bits, inf_bits, ICMP_ULT),
+        BINOP_AND,
+    );
+    let is_inf = b.cmp(abs_bits, inf_bits, ICMP_EQ);
+    let is_nan = b.cmp(abs_bits, inf_bits, ICMP_UGT);
+
+    let max_fin = b.c_u32((0x1fu32 << mbits) - 1);
+    let pos_inf = b.c_u32(0x1fu32 << mbits);
     let qnan = b.c_u32((0x1fu32 << mbits) | (1u32 << (mbits - 1)));
-    b.select(is_nan, qnan, packed)
+
+    let res = b.select(is_sub, sub, b.c_u32(0));
+    let res = b.select(is_norm, norm, res);
+    let res = b.select(is_ovf, max_fin, res);
+    let res = b.select(is_inf, pos_inf, res);
+    let res = b.select(is_neg, b.c_u32(0), res);
+    b.select(is_nan, qnan, res)
+}
+
+fn clamp_u32(b: &AirFnBuilder, v: u64, max_u: u32) -> u64 {
+    let hi = b.c_u32(max_u);
+    let gt = b.cmp(v, hi, ICMP_UGT);
+    b.select(gt, hi, v)
+}
+
+fn clamp_i32(b: &AirFnBuilder, v: u64, min_i: i32, max_i: i32) -> u64 {
+    let lo = b.c_i32(min_i);
+    let hi = b.c_i32(max_i);
+    let v1 = b.select(b.cmp(v, hi, ICMP_SGT), hi, v);
+    b.select(b.cmp(v1, lo, ICMP_SLT), lo, v1)
+}
+
+fn saturate_int(b: &AirFnBuilder, v: u64, bits: u32, signed: bool) -> u64 {
+    match (bits, signed) {
+        (8, false) => clamp_u32(b, v, u8::MAX as u32),
+        (16, false) => clamp_u32(b, v, u16::MAX as u32),
+        (8, true) => clamp_i32(b, v, i8::MIN as i32, i8::MAX as i32),
+        (16, true) => clamp_i32(b, v, i16::MIN as i32, i16::MAX as i32),
+        _ => v,
+    }
 }
 
 /// Emit a byte-offset bounds check (`coord64 * bpe + bpe <= byte_size`) returning the
@@ -2237,9 +2357,10 @@ fn store_elem_f32(b: &AirFnBuilder, p_i8: u64, byte_off: i64, val_f32: u64, is_h
         b.gep1(b.t.i8, p_i8, o)
     };
     if is_half {
-        let ph = b.bitcast(p, b.t.half_p1);
-        let h = b.fptrunc(val_f32, b.t.half);
-        b.store(ph, h, 2);
+        let p16 = b.bitcast(p, b.t.i16_p1);
+        let h_bits = f32_to_f16_rtz(b, val_f32);
+        let h16 = b.trunc(h_bits, b.t.i16);
+        b.store(p16, h16, 2);
     } else {
         let pf = b.bitcast(p, b.t.f32_p1);
         b.store(pf, val_f32, 3);
@@ -2481,11 +2602,10 @@ fn emit_read_f32_slow(
                 b.make_v4f32(f0, f0, f0, av)
             }
             SwTypedFormat::R8G8B8A8UnormSrgb | SwTypedFormat::B8G8R8A8UnormSrgb => {
-                let inv = 1.0f32 / 255.0;
-                let c0 = srgb_to_linear(&b, unorm_to_f32(&b, load_elem_u32(&b, ep, 0, 8, false), inv));
-                let c1 = srgb_to_linear(&b, unorm_to_f32(&b, load_elem_u32(&b, ep, 1, 8, false), inv));
-                let c2 = srgb_to_linear(&b, unorm_to_f32(&b, load_elem_u32(&b, ep, 2, 8, false), inv));
-                let a = unorm_to_f32(&b, load_elem_u32(&b, ep, 3, 8, false), inv);
+                let c0 = srgb_byte_to_linear(&b, load_elem_u32(&b, ep, 0, 8, false));
+                let c1 = srgb_byte_to_linear(&b, load_elem_u32(&b, ep, 1, 8, false));
+                let c2 = srgb_byte_to_linear(&b, load_elem_u32(&b, ep, 2, 8, false));
+                let a = unorm_to_f32(&b, load_elem_u32(&b, ep, 3, 8, false), 1.0 / 255.0);
                 if sf == SwTypedFormat::B8G8R8A8UnormSrgb {
                     b.make_v4f32(c2, c1, c0, a)
                 } else {
@@ -2573,23 +2693,30 @@ fn emit_write_int_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes)
     let z = b.extractelt(val, b.c_i32(2));
     let wv = b.extractelt(val, b.c_i32(3));
 
-    // Note: truncating/storing integer bits is identical for UINT and SINT of the same width!
-    let groups: &[(u32, u32, &[SwTypedFormat])] = &[
-        (32, 1, &[SwTypedFormat::R32Uint, SwTypedFormat::R32Sint]),
-        (32, 2, &[SwTypedFormat::R32G32Uint, SwTypedFormat::R32G32Sint]),
-        (32, 3, &[SwTypedFormat::R32G32B32Uint, SwTypedFormat::R32G32B32Sint]),
-        (32, 4, &[SwTypedFormat::R32G32B32A32Uint, SwTypedFormat::R32G32B32A32Sint]),
-        (16, 1, &[SwTypedFormat::R16Uint, SwTypedFormat::R16Sint]),
-        (16, 2, &[SwTypedFormat::R16G16Uint, SwTypedFormat::R16G16Sint]),
-        (16, 4, &[SwTypedFormat::R16G16B16A16Uint, SwTypedFormat::R16G16B16A16Sint]),
-        (8, 1, &[SwTypedFormat::R8Uint, SwTypedFormat::R8Sint]),
-        (8, 2, &[SwTypedFormat::R8G8Uint, SwTypedFormat::R8G8Sint]),
-        (8, 4, &[SwTypedFormat::R8G8B8A8Uint, SwTypedFormat::R8G8B8A8Sint]),
+    // Direct3D requires narrowing integer UAV stores to saturate to the destination range
+    // (`[0, max]` for UINT, `[min, max]` for SINT) rather than wrapping/truncating.
+    let groups: &[(u32, u32, bool, &[SwTypedFormat])] = &[
+        (32, 1, false, &[SwTypedFormat::R32Uint, SwTypedFormat::R32Sint]),
+        (32, 2, false, &[SwTypedFormat::R32G32Uint, SwTypedFormat::R32G32Sint]),
+        (32, 3, false, &[SwTypedFormat::R32G32B32Uint, SwTypedFormat::R32G32B32Sint]),
+        (32, 4, false, &[SwTypedFormat::R32G32B32A32Uint, SwTypedFormat::R32G32B32A32Sint]),
+        (16, 1, false, &[SwTypedFormat::R16Uint]),
+        (16, 2, false, &[SwTypedFormat::R16G16Uint]),
+        (16, 4, false, &[SwTypedFormat::R16G16B16A16Uint]),
+        (16, 1, true, &[SwTypedFormat::R16Sint]),
+        (16, 2, true, &[SwTypedFormat::R16G16Sint]),
+        (16, 4, true, &[SwTypedFormat::R16G16B16A16Sint]),
+        (8, 1, false, &[SwTypedFormat::R8Uint]),
+        (8, 2, false, &[SwTypedFormat::R8G8Uint]),
+        (8, 4, false, &[SwTypedFormat::R8G8B8A8Uint]),
+        (8, 1, true, &[SwTypedFormat::R8Sint]),
+        (8, 2, true, &[SwTypedFormat::R8G8Sint]),
+        (8, 4, true, &[SwTypedFormat::R8G8B8A8Sint]),
     ];
 
     let mut cases = Vec::new();
     let mut bbs = Vec::with_capacity(groups.len());
-    for &(_, _, sfs) in groups {
+    for &(_, _, _, sfs) in groups {
         let bb = b.new_bb();
         bbs.push(bb);
         for &sf in sfs {
@@ -2601,30 +2728,33 @@ fn emit_write_int_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes)
 
     b.switch(t.i32, fmt, done_bb, &cases);
 
-    for (idx, &(bits, lanes, sfs)) in groups.iter().enumerate() {
+    for (idx, &(bits, lanes, signed, sfs)) in groups.iter().enumerate() {
         b.set_bb(bbs[idx]);
         let ep = emit_bounds_check(&b, va, coord64, byte_size, sfs[0].bpe(), done_bb);
         let stride = (bits / 8) as i64;
-        store_elem_int(&b, ep, 0, x, bits);
+        let sx = saturate_int(&b, x, bits, signed);
+        store_elem_int(&b, ep, 0, sx, bits);
         if lanes >= 2 {
-            store_elem_int(&b, ep, stride, y, bits);
+            let sy = saturate_int(&b, y, bits, signed);
+            store_elem_int(&b, ep, stride, sy, bits);
         }
         if lanes >= 3 {
-            store_elem_int(&b, ep, stride * 2, z, bits);
+            let sz = saturate_int(&b, z, bits, signed);
+            store_elem_int(&b, ep, stride * 2, sz, bits);
         }
         if lanes >= 4 {
-            store_elem_int(&b, ep, stride * 3, wv, bits);
+            let sw = saturate_int(&b, wv, bits, signed);
+            store_elem_int(&b, ep, stride * 3, sw, bits);
         }
         b.ret_void();
     }
 
     b.set_bb(bb_10a2);
     let ep = emit_bounds_check(&b, va, coord64, byte_size, 4, done_bb);
-    let m10 = b.c_u32(0x3ff);
-    let r = b.binop(x, m10, BINOP_AND);
-    let g = b.binop(b.binop(y, m10, BINOP_AND), b.c_u32(10), BINOP_SHL);
-    let bv = b.binop(b.binop(z, m10, BINOP_AND), b.c_u32(20), BINOP_SHL);
-    let a = b.binop(b.binop(wv, b.c_u32(3), BINOP_AND), b.c_u32(30), BINOP_SHL);
+    let r = clamp_u32(&b, x, 0x3ff);
+    let g = b.binop(clamp_u32(&b, y, 0x3ff), b.c_u32(10), BINOP_SHL);
+    let bv = b.binop(clamp_u32(&b, z, 0x3ff), b.c_u32(20), BINOP_SHL);
+    let a = b.binop(clamp_u32(&b, wv, 3), b.c_u32(30), BINOP_SHL);
     let packed = b.binop(b.binop(r, g, BINOP_OR), b.binop(bv, a, BINOP_OR), BINOP_OR);
     store_elem_int(&b, ep, 0, packed, 32);
     b.ret_void();
