@@ -46,6 +46,11 @@ const FEATURE_REQ_D3D12_SUPPORTED: u32 = 1 << 1;
 const SL_BOOL_FALSE: u8 = 0;
 const SL_BOOL_TRUE: u8 = 1;
 
+// `sl::ResourceLifecycle` (`sl_core_types.h`).
+const LIFECYCLE_ONLY_VALID_NOW: u32 = 0;
+const LIFECYCLE_VALID_UNTIL_PRESENT: u32 = 1;
+const LIFECYCLE_VALID_UNTIL_EVALUATE: u32 = 2;
+
 // `sl::StructType` GUIDs from `sl_core_types.h`, `sl_consts.h`, `sl_dlss.h`.
 const PREFERENCES_TYPE: Guid = guid("1ca10965-bf8e-432b-8da1-6716d879fb14");
 const FRAME_TOKEN_TYPE: Guid = guid("830a0f35-db84-4171-a804-59b206499b18");
@@ -296,6 +301,45 @@ struct TaggedBuf {
     native: usize,
     res_size: [u32; 2],
     extent: SlExtent,
+    lifecycle: u32,
+}
+
+/// Owned D3D12 snapshot texture allocated by `slSetTag` for `eOnlyValidNow` volatile inputs.
+struct OwnedSnapshot(*mut c_void);
+
+unsafe impl Send for OwnedSnapshot {}
+
+impl Drop for OwnedSnapshot {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { crate::d3d12::cmdlist::release_resource_iface(self.0) };
+        }
+    }
+}
+
+/// 3-slot ring of reusable snapshot textures per `(viewport, buffer_type)` so pipelined
+/// frames in flight do not overwrite an earlier frame's volatile snapshot before GPU execution.
+#[derive(Default)]
+struct SnapshotRing {
+    slots: [Option<OwnedSnapshot>; 3],
+    next: usize,
+}
+
+impl SnapshotRing {
+    fn take_next(&mut self) -> (usize, Option<*mut c_void>) {
+        let idx = self.next % self.slots.len();
+        self.next = (idx + 1) % self.slots.len();
+        let raw = self.slots[idx].take().map(|mut s| {
+            let p = s.0;
+            s.0 = std::ptr::null_mut();
+            p
+        });
+        (idx, raw)
+    }
+
+    fn put_back(&mut self, idx: usize, raw: Option<*mut c_void>) {
+        self.slots[idx] = raw.filter(|p| !p.is_null()).map(OwnedSnapshot);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -326,6 +370,7 @@ struct SlConsts {
     jitter_offset: [f32; 2],
     mvec_scale: [f32; 2],
     depth_inverted: bool,
+    camera_motion_included: Option<bool>,
     reset: bool,
     motion_vectors_jittered: bool,
 }
@@ -334,6 +379,7 @@ struct SlConsts {
 struct ViewportState {
     opts: DlssOpts,
     tags: HashMap<u32, TaggedBuf>,
+    volatile_snapshots: HashMap<u32, SnapshotRing>,
     consts_by_frame: HashMap<u32, SlConsts>,
     latest_consts: Option<SlConsts>,
     first_eval: bool,
@@ -456,6 +502,11 @@ unsafe fn read_dlss_options(ptr: *const c_void) -> DlssOpts {
 
 unsafe fn read_sl_constants(ptr: *const c_void) -> SlConsts {
     let raw = std::ptr::read_unaligned(ptr as *const SlConstantsV1);
+    let camera_motion_included = match raw.camera_motion_included {
+        SL_BOOL_FALSE => Some(false),
+        SL_BOOL_TRUE => Some(true),
+        _ => None,
+    };
     SlConsts {
         jitter_offset: [
             if is_valid_sl_float(raw.jitter_offset[0]) { raw.jitter_offset[0] } else { 0.0 },
@@ -466,26 +517,29 @@ unsafe fn read_sl_constants(ptr: *const c_void) -> SlConsts {
             if is_valid_sl_float(raw.mvec_scale[1]) { raw.mvec_scale[1] } else { f32::NAN },
         ],
         depth_inverted: raw.depth_inverted == SL_BOOL_TRUE,
+        camera_motion_included,
         reset: raw.reset == SL_BOOL_TRUE,
         motion_vectors_jittered: raw.motion_vectors_jittered == SL_BOOL_TRUE,
     }
 }
 
-unsafe fn read_resource_tag(tag_ptr: *const SlResourceTag) -> (u32, Option<TaggedBuf>) {
+unsafe fn read_resource_tag(tag_ptr: *const SlResourceTag) -> (u32, u32, Option<TaggedBuf>) {
     let tag = std::ptr::read_unaligned(tag_ptr);
     if tag.resource.is_null() {
-        return (tag.buf_type, None);
+        return (tag.buf_type, tag.lifecycle, None);
     }
     let res = std::ptr::read_unaligned(tag.resource);
     if res.native.is_null() {
-        return (tag.buf_type, None);
+        return (tag.buf_type, tag.lifecycle, None);
     }
     (
         tag.buf_type,
+        tag.lifecycle,
         Some(TaggedBuf {
             native: res.native as usize,
             res_size: [res.width, res.height],
             extent: tag.extent,
+            lifecycle: tag.lifecycle,
         }),
     )
 }
@@ -635,10 +689,13 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
             }
         }
     }
-    let mut st = state().lock().unwrap();
-    st.render_api = render_api;
-    st.dlss_loaded = dlss_loaded;
-    st.viewports.clear();
+    let dropped_viewports = {
+        let mut st = state().lock().unwrap();
+        st.render_api = render_api;
+        st.dlss_loaded = dlss_loaded;
+        std::mem::take(&mut st.viewports)
+    };
+    drop(dropped_viewports);
     log::info!(
         "sl.interposer (builtin): slInit(sdk={sdk_version:#x}, render_api={render_api}) -> eOk (kFeatureDLSS MetalFX bridge loaded={dlss_loaded})"
     );
@@ -646,9 +703,12 @@ pub unsafe extern "win64" fn slInit(pref: *const c_void, sdk_version: u64) -> i3
 }
 
 pub unsafe extern "win64" fn slShutdown() -> i32 {
-    let mut st = state().lock().unwrap();
-    st.viewports.clear();
-    st.dlss_loaded = false;
+    let dropped_viewports = {
+        let mut st = state().lock().unwrap();
+        st.dlss_loaded = false;
+        std::mem::take(&mut st.viewports)
+    };
+    drop(dropped_viewports);
     OK
 }
 
@@ -721,11 +781,14 @@ pub unsafe extern "win64" fn slAllocateResources(
 }
 
 pub unsafe extern "win64" fn slFreeResources(feature: u32, vp: *const u32) -> i32 {
-    if feature == K_FEATURE_DLSS {
+    let dropped = if feature == K_FEATURE_DLSS {
         let vp_id = read_viewport_id(vp as *const c_void);
         let mut st = state().lock().unwrap();
-        st.viewports.remove(&vp_id);
-    }
+        st.viewports.remove(&vp_id)
+    } else {
+        None
+    };
+    drop(dropped);
     log::debug!("slFreeResources({})", feature_name(feature));
     OK
 }
@@ -734,32 +797,122 @@ pub unsafe extern "win64" fn slSetTag(
     vp: *const u32,
     tags: *const c_void,
     n: u32,
-    _cmd: *mut c_void,
+    cmd: *mut c_void,
 ) -> i32 {
     if tags.is_null() || n == 0 {
         return ERROR_INVALID_PARAMETER;
     }
-    let mut st = state().lock().unwrap();
-    if !dlss_supported_for_api(st.render_api) {
-        return ERROR_FEATURE_NOT_SUPPORTED;
+    {
+        let st = state().lock().unwrap();
+        if !dlss_supported_for_api(st.render_api) {
+            return ERROR_FEATURE_NOT_SUPPORTED;
+        }
     }
     let vp_id = read_viewport_id(vp as *const c_void);
-    let entry = st.viewports.entry(vp_id).or_insert_with(|| ViewportState {
-        first_eval: true,
-        ..Default::default()
-    });
     let base = tags as *const SlResourceTag;
-    for i in 0..(n as usize).min(64) {
-        let (btype, buf) = read_resource_tag(base.add(i));
-        match buf {
-            Some(b) => {
+    let count = (n as usize).min(64);
+
+    // Pre-read and validate the entire batch before mutating viewport state or recording copies.
+    let mut parsed = Vec::with_capacity(count);
+    for i in 0..count {
+        let (btype, lifecycle, buf) = read_resource_tag(base.add(i));
+        if let Some(b) = buf {
+            if !matches!(
+                lifecycle,
+                LIFECYCLE_ONLY_VALID_NOW
+                    | LIFECYCLE_VALID_UNTIL_PRESENT
+                    | LIFECYCLE_VALID_UNTIL_EVALUATE
+            ) {
+                log::warn!(
+                    target: "d3d",
+                    "slSetTag(vp={vp_id}, buf={btype}): unknown lifecycle {lifecycle} -> eErrorInvalidParameter"
+                );
+                return ERROR_INVALID_PARAMETER;
+            }
+            if lifecycle == LIFECYCLE_ONLY_VALID_NOW {
+                if btype == K_BUFFER_TYPE_SCALING_OUTPUT_COLOR {
+                    log::warn!(
+                        target: "d3d",
+                        "slSetTag(vp={vp_id}): eOnlyValidNow is invalid for scaling output buffer -> eErrorInvalidParameter"
+                    );
+                    return ERROR_INVALID_PARAMETER;
+                }
+                if cmd.is_null()
+                    || !crate::d3d12::cmdlist::is_valid_command_list(cmd)
+                    || !crate::d3d12::cmdlist::is_valid_resource(b.native as *mut c_void)
+                {
+                    log::warn!(
+                        target: "d3d",
+                        "slSetTag(vp={vp_id}, buf={btype}): eOnlyValidNow requires a valid D3D12 command list and resource to snapshot -> eErrorInvalidParameter"
+                    );
+                    return ERROR_INVALID_PARAMETER;
+                }
+            }
+        }
+        parsed.push((btype, lifecycle, buf));
+    }
+
+    let mut dropped_rings: Vec<SnapshotRing> = Vec::new();
+    for (btype, lifecycle, opt_buf) in parsed {
+        match opt_buf {
+            None => {
+                let mut st = state().lock().unwrap();
+                if let Some(entry) = st.viewports.get_mut(&vp_id) {
+                    entry.tags.remove(&btype);
+                    if let Some(ring) = entry.volatile_snapshots.remove(&btype) {
+                        dropped_rings.push(ring);
+                    }
+                }
+            }
+            Some(mut b) if lifecycle == LIFECYCLE_ONLY_VALID_NOW => {
+                // Take the next ring slot outside the SlState lock so D3D12 allocation/copy
+                // never executes while holding the Streamline mutex.
+                let (slot_idx, mut raw_slot) = {
+                    let mut st = state().lock().unwrap();
+                    let entry = st.viewports.entry(vp_id).or_insert_with(|| ViewportState {
+                        first_eval: true,
+                        ..Default::default()
+                    });
+                    entry.volatile_snapshots.entry(btype).or_default().take_next()
+                };
+                let snap = crate::d3d12::cmdlist::snapshot_resource(
+                    cmd,
+                    b.native as *mut c_void,
+                    &mut raw_slot,
+                );
+                let mut st = state().lock().unwrap();
+                let entry = st.viewports.entry(vp_id).or_insert_with(|| ViewportState {
+                    first_eval: true,
+                    ..Default::default()
+                });
+                entry
+                    .volatile_snapshots
+                    .entry(btype)
+                    .or_default()
+                    .put_back(slot_idx, raw_slot);
+                let Some((snap_ptr, dims)) = snap else {
+                    drop(st);
+                    drop(dropped_rings);
+                    return ERROR_INVALID_PARAMETER;
+                };
+                b.native = snap_ptr as usize;
+                b.res_size = dims;
                 entry.tags.insert(btype, b);
             }
-            None => {
-                entry.tags.remove(&btype);
+            Some(b) => {
+                let mut st = state().lock().unwrap();
+                let entry = st.viewports.entry(vp_id).or_insert_with(|| ViewportState {
+                    first_eval: true,
+                    ..Default::default()
+                });
+                entry.tags.insert(btype, b);
+                if let Some(ring) = entry.volatile_snapshots.remove(&btype) {
+                    dropped_rings.push(ring);
+                }
             }
         }
     }
+    drop(dropped_rings);
     OK
 }
 
@@ -879,7 +1032,7 @@ pub unsafe extern "win64" fn slEvaluateFeature(
                 if hdr.struct_type == VIEWPORT_HANDLE_TYPE {
                     vp_id = read_viewport_id(cur as *const c_void);
                 } else if hdr.struct_type == RESOURCE_TAG_TYPE {
-                    let (bt, buf) = read_resource_tag(cur as *const SlResourceTag);
+                    let (bt, _lifecycle, buf) = read_resource_tag(cur as *const SlResourceTag);
                     local_tags.insert(bt, buf);
                 } else if hdr.struct_type == DLSS_OPTIONS_TYPE {
                     local_opts = Some(read_dlss_options(cur as *const c_void));
@@ -903,11 +1056,7 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             .or_else(|| entry.consts_by_frame.get(&frame_idx).copied())
             .or(entry.latest_consts)
             .unwrap_or_default();
-        let first = entry.first_eval;
-        entry.first_eval = false;
-        let log_first = !entry.logged_first_eval;
-        entry.logged_first_eval = true;
-        (opts, consts, entry.tags.clone(), first, log_first)
+        (opts, consts, entry.tags.clone(), entry.first_eval, !entry.logged_first_eval)
     };
 
     if opts.mode == 0 {
@@ -940,6 +1089,24 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         .or_else(|| tags.get(&K_BUFFER_TYPE_BIAS_CURRENT_COLOR_HINT))
         .copied();
 
+    let has_temporal = depth.is_some() && mvec.is_some();
+    let use_temporal = crate::d3d12::cmdlist::temporal_upscale_enabled() && has_temporal;
+
+    // `cameraMotionIncluded == eFalse` supplies object-only motion vectors and requires
+    // reconstructing camera motion from depth + `clipToPrevClip`, which MetalFX does not do.
+    // Reject honestly rather than silently feeding object-only MVs to temporal reprojection.
+    if use_temporal && consts.camera_motion_included == Some(false) {
+        log::warn!(
+            target: "d3d",
+            "slEvaluateFeature(DLSS, vp={vp_id}): cameraMotionIncluded=eFalse (object-only motion vectors) is not supported -> eErrorFeatureNotSupported"
+        );
+        return ERROR_FEATURE_NOT_SUPPORTED;
+    }
+
+    if cmd.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+
     let desc = build_dlss_temporal_desc(
         color_in,
         color_out,
@@ -952,13 +1119,11 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         first_eval,
         |p| crate::d3d12::cmdlist::resource_dimensions(p as *mut c_void),
     );
-    let has_temporal = depth.is_some() && mvec.is_some();
-    let use_temporal = crate::d3d12::cmdlist::temporal_upscale_enabled() && has_temporal;
 
     if should_log {
         log::info!(
             target: "d3d",
-            "slEvaluateFeature(DLSS, vp={vp_id}): temporal={use_temporal} mode={} render={}x{} upscale={}x{} jitter=({:.3},{:.3}) mv_scale=({:.2},{:.2}) pre_exp={:.3} auto_exp={} depth_rev={} drs={} out_res_mv={} jit_mv={} depth={} mv={} exp={} reactive={}",
+            "slEvaluateFeature(DLSS, vp={vp_id}): temporal={use_temporal} mode={} render={}x{} upscale={}x{} jitter=({:.3},{:.3}) mv_scale=({:.2},{:.2}) pre_exp={:.3} auto_exp={} depth_rev={} cam_mv={:?} drs={} out_res_mv={} jit_mv={} depth={} mv={} exp={} reactive={}",
             opts.mode,
             desc.render_size[0],
             desc.render_size[1],
@@ -971,6 +1136,7 @@ pub unsafe extern "win64" fn slEvaluateFeature(
             desc.pre_exposure,
             desc.auto_exposure,
             desc.depth_reversed,
+            consts.camera_motion_included,
             desc.dynamic_resolution,
             desc.output_resolution_motion_vectors,
             desc.jittered_motion_vectors,
@@ -981,22 +1147,35 @@ pub unsafe extern "win64" fn slEvaluateFeature(
         );
     }
 
-    if !cmd.is_null() {
-        if use_temporal {
-            crate::d3d12::cmdlist::upscale_temporal(cmd, desc);
-        } else {
-            crate::d3d12::cmdlist::upscale_resources_subrect(
-                cmd,
-                desc.output,
-                desc.color,
-                desc.render_size,
-                desc.upscale_size,
-                desc.color_origin,
-                desc.output_origin,
-            );
+    let encoded = if use_temporal {
+        crate::d3d12::cmdlist::upscale_temporal(cmd, desc)
+    } else {
+        crate::d3d12::cmdlist::upscale_resources_subrect(
+            cmd,
+            desc.output,
+            desc.color,
+            desc.render_size,
+            desc.upscale_size,
+            desc.color_origin,
+            desc.output_origin,
+        )
+    };
+
+    // Mark first evaluation complete (only when encoding succeeded) and evict
+    // `eValidUntilEvaluate` global tags so caller-destroyed resources cannot be
+    // dereferenced on a later frame.
+    {
+        let mut st = state().lock().unwrap();
+        if let Some(entry) = st.viewports.get_mut(&vp_id) {
+            if encoded {
+                entry.first_eval = false;
+                entry.logged_first_eval = true;
+            }
+            entry.tags.retain(|_, b| b.lifecycle != LIFECYCLE_VALID_UNTIL_EVALUATE);
         }
     }
-    OK
+
+    if encoded { OK } else { ERROR_INVALID_PARAMETER }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1421,21 +1600,25 @@ mod tests {
             native: 0x1000,
             res_size: [1920, 1080],
             extent: SlExtent { top: 4, left: 8, width: 1280, height: 720 },
+            lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
         };
         let color_out = TaggedBuf {
             native: 0x2000,
             res_size: [1920, 1080],
             extent: SlExtent { top: 0, left: 0, width: 1920, height: 1080 },
+            lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
         };
         let depth = TaggedBuf {
             native: 0x3000,
             res_size: [1920, 1080],
             extent: SlExtent { top: 4, left: 8, width: 1280, height: 720 },
+            lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
         };
         let mvec = TaggedBuf {
             native: 0x4000,
             res_size: [1920, 1080],
             extent: SlExtent { top: 0, left: 0, width: 1920, height: 1080 },
+            lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
         };
         let opts = DlssOpts {
             mode: 3,
@@ -1450,6 +1633,7 @@ mod tests {
             jitter_offset: [0.25, -0.375],
             mvec_scale: [-1.0, 1.0],
             depth_inverted: true,
+            camera_motion_included: Some(true),
             reset: false,
             motion_vectors_jittered: true,
         };
@@ -1523,6 +1707,359 @@ mod tests {
             assert_eq!(slIsFeatureLoaded(K_FEATURE_DLSS, &mut loaded), OK);
             assert!(loaded, "DLSS must be detected from an unaligned feature array");
             assert_eq!(slShutdown(), OK);
+        }
+    }
+
+    #[test]
+    fn sl_evaluate_feature_rejects_object_only_motion_vectors() {
+        unsafe {
+            assert_eq!(slInit(std::ptr::null(), 0), OK);
+            let mut token: *const c_void = std::ptr::null();
+            assert_eq!(slGetNewFrameToken(&mut token, &1), OK);
+            let vp = SlViewportHandle { base: mk_base(VIEWPORT_HANDLE_TYPE, 1), value: 3 };
+
+            let mk_consts = |cam_included: u8| -> SlConstantsV1 {
+                let mut c: SlConstantsV1 = std::mem::zeroed();
+                c.base = mk_base(CONSTANTS_TYPE, 1);
+                c.mvec_scale = [1.0, 1.0];
+                c.depth_inverted = SL_BOOL_TRUE;
+                c.camera_motion_included = cam_included;
+                c.reset = SL_BOOL_FALSE;
+                c
+            };
+
+            let c_false = mk_consts(SL_BOOL_FALSE);
+            assert_eq!(read_sl_constants(&c_false as *const _ as *const c_void).camera_motion_included, Some(false));
+            let c_true = mk_consts(SL_BOOL_TRUE);
+            assert_eq!(read_sl_constants(&c_true as *const _ as *const c_void).camera_motion_included, Some(true));
+            let c_invalid = mk_consts(2);
+            assert_eq!(read_sl_constants(&c_invalid as *const _ as *const c_void).camera_motion_included, None);
+
+            assert_eq!(
+                slSetConstants(
+                    &c_false as *const _ as *const c_void,
+                    token,
+                    &vp as *const _ as *const u32,
+                ),
+                OK
+            );
+
+            let mk_res = |ptr: usize| SlResource {
+                base: mk_base(guid("3a9d70cf-2418-4b72-8391-13f8721c7261"), 1),
+                res_type: 0,
+                _pad0: [0; 7],
+                native: ptr as *mut c_void,
+                memory: std::ptr::null_mut(),
+                view: std::ptr::null_mut(),
+                state: 0,
+                width: 1280,
+                height: 720,
+                native_format: 0,
+            };
+            let r_in = mk_res(0x1000);
+            let r_out = mk_res(0x2000);
+            let r_depth = mk_res(0x3000);
+            let r_mv = mk_res(0x4000);
+            let tags = [
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_in,
+                    buf_type: K_BUFFER_TYPE_SCALING_INPUT_COLOR,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+                    extent: SlExtent { top: 0, left: 0, width: 1280, height: 720 },
+                },
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_out,
+                    buf_type: K_BUFFER_TYPE_SCALING_OUTPUT_COLOR,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+                    extent: SlExtent { top: 0, left: 0, width: 1920, height: 1080 },
+                },
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_depth,
+                    buf_type: K_BUFFER_TYPE_DEPTH,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+                    extent: SlExtent { top: 0, left: 0, width: 1280, height: 720 },
+                },
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &r_mv,
+                    buf_type: K_BUFFER_TYPE_MOTION_VECTORS,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_PRESENT,
+                    extent: SlExtent { top: 0, left: 0, width: 1280, height: 720 },
+                },
+            ];
+            assert_eq!(
+                slSetTag(&vp as *const _ as *const u32, tags.as_ptr() as *const c_void, tags.len() as u32, std::ptr::null_mut()),
+                OK
+            );
+            let vp_ptr: *const SlBaseStructure = &vp as *const _ as *const SlBaseStructure;
+            let rc = slEvaluateFeature(
+                K_FEATURE_DLSS,
+                token,
+                &vp_ptr as *const _ as *const c_void,
+                1,
+                std::ptr::null_mut(),
+            );
+            if crate::d3d12::cmdlist::temporal_upscale_enabled() {
+                assert_eq!(
+                    rc, ERROR_FEATURE_NOT_SUPPORTED,
+                    "cameraMotionIncluded=eFalse must be rejected honestly rather than feeding object-only MVs to MetalFX"
+                );
+            }
+            assert_eq!(slShutdown(), OK);
+        }
+    }
+
+    #[test]
+    fn sl_set_tag_only_valid_now_snapshots_and_survives_source_release() {
+        use crate::d3d12::com::{com_release, Obj};
+        use crate::d3d12::vtables::{
+            ID3D12CommandQueue1, ID3D12GraphicsCommandList10, IID_ID3D12CommandAllocator,
+            IID_ID3D12CommandQueue, IID_ID3D12GraphicsCommandList, IID_ID3D12Resource,
+        };
+        use crate::d3d12::{cmdlist, cs, queue, resource};
+        use d3d12_metal::metal::queue::ListType;
+        use d3d12_metal::types::{
+            dim, heap_type, resource_flags, CommandQueueDesc, HeapProperties, ResourceDesc,
+        };
+
+        unsafe {
+            assert_eq!(slInit(std::ptr::null(), 0), OK);
+            let vp = SlViewportHandle { base: mk_base(VIEWPORT_HANDLE_TYPE, 1), value: 9 };
+
+            // Validation failures on eOnlyValidNow / unknown lifecycle never install volatile tags.
+            let fake_res = SlResource {
+                base: mk_base(guid("3a9d70cf-2418-4b72-8391-13f8721c7261"), 1),
+                res_type: 0,
+                _pad0: [0; 7],
+                native: 0x1234 as *mut c_void,
+                memory: std::ptr::null_mut(),
+                view: std::ptr::null_mut(),
+                state: 0,
+                width: 64,
+                height: 64,
+                native_format: 0,
+            };
+            let bad_null_cmd = SlResourceTag {
+                base: mk_base(RESOURCE_TAG_TYPE, 1),
+                resource: &fake_res,
+                buf_type: K_BUFFER_TYPE_SCALING_INPUT_COLOR,
+                lifecycle: LIFECYCLE_ONLY_VALID_NOW,
+                extent: SlExtent { top: 0, left: 0, width: 64, height: 64 },
+            };
+            assert_eq!(
+                slSetTag(&vp as *const _ as *const u32, &bad_null_cmd as *const _ as *const c_void, 1, std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER,
+                "eOnlyValidNow with null command list must fail"
+            );
+            let bad_lifecycle = SlResourceTag { lifecycle: 99, ..bad_null_cmd };
+            assert_eq!(
+                slSetTag(&vp as *const _ as *const u32, &bad_lifecycle as *const _ as *const c_void, 1, std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+
+            if d3d12_metal::metal::device().is_none() {
+                assert_eq!(slShutdown(), OK);
+                return;
+            }
+
+            let qd = CommandQueueDesc { Type: ListType::Direct as u32, Priority: 0, Flags: 0, NodeMask: 1 };
+            let mut q_ptr = std::ptr::null_mut();
+            assert_eq!(queue::create(&qd, &IID_ID3D12CommandQueue, &mut q_ptr), crate::types::S_OK);
+            let q_obj = Obj::<queue::CommandQueue>::from_iface(q_ptr).unwrap();
+
+            let mut alloc_ptr = std::ptr::null_mut();
+            assert_eq!(
+                queue::create_allocator(ListType::Direct as u32, &IID_ID3D12CommandAllocator, &mut alloc_ptr),
+                crate::types::S_OK
+            );
+            let mut list_ptr = std::ptr::null_mut();
+            assert_eq!(
+                cmdlist::create(
+                    ListType::Direct as u32,
+                    alloc_ptr,
+                    std::ptr::null_mut(),
+                    &IID_ID3D12GraphicsCommandList,
+                    &mut list_ptr,
+                ),
+                crate::types::S_OK
+            );
+
+            let hp = HeapProperties { Type: heap_type::DEFAULT, ..Default::default() };
+            let mk_tex = |w: u64, h: u32, fmt: u32, flags: u32| -> *mut c_void {
+                let rd = ResourceDesc {
+                    Dimension: dim::TEXTURE2D,
+                    Width: w,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: fmt,
+                    SampleCount: 1,
+                    Flags: flags,
+                    ..Default::default()
+                };
+                let mut out = std::ptr::null_mut();
+                assert_eq!(
+                    resource::create_committed(&hp, 0, &rd, 0, std::ptr::null(), &IID_ID3D12Resource, &mut out),
+                    crate::types::S_OK
+                );
+                out
+            };
+
+            let src_color = mk_tex(128, 128, 10, resource_flags::ALLOW_RENDER_TARGET); // RGBA16F
+            let dst_color = mk_tex(256, 256, 10, resource_flags::ALLOW_UNORDERED_ACCESS | resource_flags::ALLOW_RENDER_TARGET);
+            let depth_tex = mk_tex(128, 128, 40, resource_flags::ALLOW_DEPTH_STENCIL); // D32_FLOAT
+            let mv_tex = mk_tex(128, 128, 34, resource_flags::ALLOW_RENDER_TARGET); // RG16F
+
+            // Output buffer cannot be eOnlyValidNow.
+            let sl_out_bad = SlResource {
+                base: mk_base(guid("3a9d70cf-2418-4b72-8391-13f8721c7261"), 1),
+                res_type: 0,
+                _pad0: [0; 7],
+                native: dst_color,
+                memory: std::ptr::null_mut(),
+                view: std::ptr::null_mut(),
+                state: 0,
+                width: 256,
+                height: 256,
+                native_format: 0,
+            };
+            let bad_out_tag = SlResourceTag {
+                base: mk_base(RESOURCE_TAG_TYPE, 1),
+                resource: &sl_out_bad,
+                buf_type: K_BUFFER_TYPE_SCALING_OUTPUT_COLOR,
+                lifecycle: LIFECYCLE_ONLY_VALID_NOW,
+                extent: SlExtent { top: 0, left: 0, width: 256, height: 256 },
+            };
+            assert_eq!(
+                slSetTag(&vp as *const _ as *const u32, &bad_out_tag as *const _ as *const c_void, 1, list_ptr),
+                ERROR_INVALID_PARAMETER
+            );
+
+            // Tag volatile input color with eOnlyValidNow and immediately destroy caller's resource.
+            let sl_in = SlResource { native: src_color, width: 0, height: 0, ..sl_out_bad };
+            let volatile_tag = SlResourceTag {
+                base: mk_base(RESOURCE_TAG_TYPE, 1),
+                resource: &sl_in,
+                buf_type: K_BUFFER_TYPE_SCALING_INPUT_COLOR,
+                lifecycle: LIFECYCLE_ONLY_VALID_NOW,
+                extent: SlExtent::default(),
+            };
+            assert_eq!(
+                slSetTag(&vp as *const _ as *const u32, &volatile_tag as *const _ as *const c_void, 1, list_ptr),
+                OK
+            );
+
+            let snap_ptr = {
+                let st = state().lock().unwrap();
+                let entry = st.viewports.get(&9).expect("viewport 9 exists");
+                let tagged = entry.tags.get(&K_BUFFER_TYPE_SCALING_INPUT_COLOR).expect("color tag stored");
+                assert_ne!(
+                    tagged.native, src_color as usize,
+                    "eOnlyValidNow must store a private GPU snapshot, not the volatile source pointer"
+                );
+                assert_eq!(tagged.res_size, [128, 128]);
+                tagged.native as *mut c_void
+            };
+            assert_eq!(cmdlist::resource_dimensions(snap_ptr), Some([128, 128]));
+
+            // Release the caller's original volatile resource before slEvaluateFeature runs.
+            let src_obj = Obj::<resource::Resource>::from_iface(src_color).unwrap();
+            assert_eq!(Obj::release(src_obj), 0);
+
+            // Tag output + depth + motion vectors with eValidUntilEvaluate, set valid constants, evaluate.
+            let sl_depth = SlResource { native: depth_tex, width: 128, height: 128, ..sl_out_bad };
+            let sl_mv = SlResource { native: mv_tex, width: 128, height: 128, ..sl_out_bad };
+            let eval_tags = [
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &sl_out_bad,
+                    buf_type: K_BUFFER_TYPE_SCALING_OUTPUT_COLOR,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_EVALUATE,
+                    extent: SlExtent { top: 0, left: 0, width: 256, height: 256 },
+                },
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &sl_depth,
+                    buf_type: K_BUFFER_TYPE_DEPTH,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_EVALUATE,
+                    extent: SlExtent { top: 0, left: 0, width: 128, height: 128 },
+                },
+                SlResourceTag {
+                    base: mk_base(RESOURCE_TAG_TYPE, 1),
+                    resource: &sl_mv,
+                    buf_type: K_BUFFER_TYPE_MOTION_VECTORS,
+                    lifecycle: LIFECYCLE_VALID_UNTIL_EVALUATE,
+                    extent: SlExtent { top: 0, left: 0, width: 128, height: 128 },
+                },
+            ];
+            assert_eq!(
+                slSetTag(&vp as *const _ as *const u32, eval_tags.as_ptr() as *const c_void, eval_tags.len() as u32, list_ptr),
+                OK
+            );
+
+            let mut token: *const c_void = std::ptr::null();
+            assert_eq!(slGetNewFrameToken(&mut token, &2), OK);
+            let mut c_ok: SlConstantsV1 = std::mem::zeroed();
+            c_ok.base = mk_base(CONSTANTS_TYPE, 1);
+            c_ok.mvec_scale = [1.0, 1.0];
+            c_ok.depth_inverted = SL_BOOL_TRUE;
+            c_ok.camera_motion_included = SL_BOOL_TRUE;
+            c_ok.reset = SL_BOOL_TRUE;
+            assert_eq!(
+                slSetConstants(&c_ok as *const _ as *const c_void, token, &vp as *const _ as *const u32),
+                OK
+            );
+
+            let vp_ptr: *const SlBaseStructure = &vp as *const _ as *const SlBaseStructure;
+            assert_eq!(
+                slEvaluateFeature(K_FEATURE_DLSS, token, &vp_ptr as *const _ as *const c_void, 1, list_ptr),
+                OK
+            );
+
+            // Verify eValidUntilEvaluate tags were evicted while the owned snapshot remained intact.
+            {
+                let st = state().lock().unwrap();
+                let entry = st.viewports.get(&9).expect("viewport 9 exists");
+                assert!(!entry.tags.contains_key(&K_BUFFER_TYPE_SCALING_OUTPUT_COLOR));
+                assert!(!entry.tags.contains_key(&K_BUFFER_TYPE_DEPTH));
+                assert!(!entry.tags.contains_key(&K_BUFFER_TYPE_MOTION_VECTORS));
+                assert!(entry.tags.contains_key(&K_BUFFER_TYPE_SCALING_INPUT_COLOR));
+            }
+
+            // Close and submit on the Metal 4 queue to verify the snapshot copy + MetalFX
+            // temporal upscale execute cleanly even though `src_color` was already released.
+            let list_vtbl = *(list_ptr as *const *const usize);
+            let close_slot = ID3D12GraphicsCommandList10
+                .iter()
+                .position(|&m| m == "Close")
+                .unwrap();
+            let close_fn: unsafe extern "win64" fn(*mut c_void) -> crate::types::HRESULT =
+                std::mem::transmute(*list_vtbl.add(close_slot));
+            assert_eq!(close_fn(list_ptr), crate::types::S_OK);
+
+            let q_vtbl = *(q_ptr as *const *const usize);
+            let ecl_slot = ID3D12CommandQueue1
+                .iter()
+                .position(|&m| m == "ExecuteCommandLists")
+                .unwrap();
+            let ecl_fn: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) =
+                std::mem::transmute(*q_vtbl.add(ecl_slot));
+            let lists = [list_ptr];
+            ecl_fn(q_ptr, 1, lists.as_ptr());
+
+            assert_eq!(slShutdown(), OK);
+            com_release(dst_color);
+            com_release(depth_tex);
+            com_release(mv_tex);
+            com_release(list_ptr);
+            com_release(alloc_ptr);
+
+            cs::flush();
+            Obj::get(q_obj).q.wait_idle();
+            com_release(q_ptr);
         }
     }
 }
