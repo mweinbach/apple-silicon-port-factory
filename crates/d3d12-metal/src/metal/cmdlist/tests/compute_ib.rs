@@ -1004,6 +1004,7 @@ fn g41_vs_buf_defer_exact_skips_fullscreen_vs_barrier_and_fires_on_indexed_or_cb
         "root CBV descriptor matching cb0 must mark VS CBV buffer read"
     );
     let pso_cbv = Arc::new(GraphicsPipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_fs.pso.clone(),
         rs: pso_fs.rs.clone(),
         raster: pso_fs.raster,
@@ -1037,6 +1038,8 @@ fn g41_vs_buf_defer_exact_skips_fullscreen_vs_barrier_and_fires_on_indexed_or_cb
         ps_access: pso_fs.ps_access.clone(),
         vs_hk_profile: pso_fs.vs_hk_profile,
         ps_hk_profile: pso_fs.ps_hk_profile,
+        vs_plans: Default::default(),
+        ps_plans: None,
         icb_desc: None,
         icb_pso: std::sync::OnceLock::new(),
     });
@@ -1733,6 +1736,7 @@ fn g42_sm66_gfx_stage_exact_skips_false_vs_tex_and_buf_stalls_and_uav_splits_on_
     // `READS_TEX | READS_BUF`, `vs_reads_cbv_or_ia = true`, and `writes_uav = true`,
     // while `metallib_res_desc_heap_unused` proved exact zero SM 6.6 heap/UAV usage!
     let pso_sm66 = Arc::new(GraphicsPipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,
@@ -1766,6 +1770,8 @@ fn g42_sm66_gfx_stage_exact_skips_false_vs_tex_and_buf_stalls_and_uav_splits_on_
         ps_access: pso_base.ps_access.clone(),
         vs_hk_profile: pso_base.vs_hk_profile,
         ps_hk_profile: pso_base.ps_hk_profile,
+        vs_plans: Default::default(),
+        ps_plans: None,
         icb_desc: None,
         icb_pso: std::sync::OnceLock::new(),
     });
@@ -2406,11 +2412,13 @@ fn g43_stage_a_sm66_cs_stage_exact_narrows_dead_ro_classes_without_cs_end_after_
     // (`msc_refined = false`), while `exact_classes_from_metallib` proved `msc_exact_classes == READS_TEX`
     // (zero buffer SRV/CBV reads!).
     let pso_sm66 = Arc::new(ComputePipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         shader: pso_base.shader.clone(),
         threadgroup: pso_base.threadgroup,
         hk_profile: pso_base.hk_profile,
+        slot_plans: Default::default(),
         access: ComputeAccess {
             uav_slots: pso_base.access.uav_slots.clone(),
             read_slots: None,
@@ -2551,6 +2559,7 @@ fn g43_stage_b_list_start_render_split_splits_first_render_and_protects_later_ve
         .unwrap(),
     );
     let pso_vs_tex = Arc::new(GraphicsPipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_no_tex.pso.clone(),
         rs: pso_no_tex.rs.clone(),
         raster: pso_no_tex.raster,
@@ -2584,6 +2593,8 @@ fn g43_stage_b_list_start_render_split_splits_first_render_and_protects_later_ve
         ps_access: None,
         vs_hk_profile: pso_no_tex.vs_hk_profile,
         ps_hk_profile: pso_no_tex.ps_hk_profile,
+        vs_plans: Default::default(),
+        ps_plans: None,
         icb_desc: None,
         icb_pso: std::sync::OnceLock::new(),
     });
@@ -3188,6 +3199,7 @@ fn g44_rp_keep_write_exact_ps_uav_preserves_cs_uav_mid_skip_under_dom_fold_on_gp
     );
     // PS-UAV PSO (`vs_writes_uav = false`, `ps_writes_uav = true`, `sm66_writes_uav = true`):
     let pso_ps_uav = Arc::new(GraphicsPipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,
@@ -3221,6 +3233,8 @@ fn g44_rp_keep_write_exact_ps_uav_preserves_cs_uav_mid_skip_under_dom_fold_on_gp
         ps_access: pso_base.ps_access.clone(),
         vs_hk_profile: pso_base.vs_hk_profile,
         ps_hk_profile: pso_base.ps_hk_profile,
+        vs_plans: Default::default(),
+        ps_plans: None,
         icb_desc: None,
         icb_pso: std::sync::OnceLock::new(),
     });

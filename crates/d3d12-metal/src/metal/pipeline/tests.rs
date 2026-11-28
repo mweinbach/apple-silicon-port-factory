@@ -353,6 +353,18 @@ fn g40_air_no_res_heap_and_stage_usage_refinement() {
         !metallib_res_desc_heap_unused(&build_mock_metallib(b"MTLB", true, 1, 0, true)),
         "duplicate res_desc_heap_ab symbol MUST fail closed"
     );
+    // Multiple `RBUF` magic bytes earlier in payload: backwards scan must pick the last `RBUF`
+    // and Horspool search must still locate the single `struct.res_desc_heap_ab\0` accurately.
+    let mut multi_rbuf = build_mock_metallib(b"MTLB", true, 1, 0, false);
+    multi_rbuf.splice(8..12, *b"RBUF");
+    assert!(
+        metallib_res_desc_heap_unused(&multi_rbuf),
+        "earlier spurious RBUF bytes before real RBUF section must still parse cleanly"
+    );
+    assert!(
+        !metallib_res_desc_heap_unused(b"MTLB"),
+        "truncated metallib must fail closed without panicking"
+    );
 
     let rs = northlight_like_root_sig_with(false);
     let dxil_heap = fake_dxbc_with_sfi0(1u64 << 25);

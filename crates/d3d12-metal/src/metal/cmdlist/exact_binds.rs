@@ -1,16 +1,16 @@
 //! Exact descriptor-table / root-argument bind resolution and caching for
 //! compute, graphics, and mesh pipelines.
 
-use super::state::{res_class, DrawSegExact, SlotPlan};
+use super::state::{res_bloom_bit, res_class, DrawSegExact, IaBindCache, StageBindCache};
 use super::CommandList;
 use crate::metal::binding::RootState;
 use crate::metal::pipeline::{
     resolve_pso_hk_profile, ComputeAccess, ComputeBind, GraphicsPipeline, HandleKindProfile,
-    MAX_VERTEX_SLOTS, READS_BUF, READS_TEX,
+    StageSlotPlans, MAX_VERTEX_SLOTS, READS_BUF, READS_TEX,
 };
 use crate::metal::resource::{
-    push_subrange, res_registry_gen, with_resource_registry, BufVaCache, ResRegistry, Resource,
-    SubRange, HK_ALL, HK_CBV_BUF, HK_RAW_STRUCT_BUF, HK_TYPED_BUF,
+    push_subrange, res_buf_gen, res_tex_gen, with_resource_registry, BufVaCache, ResRegistry,
+    Resource, SubRange, TexIdCache, HK_ALL, HK_CBV_BUF, HK_RAW_STRUCT_BUF, HK_TYPED_BUF,
 };
 
 const ALL_BUF_HK: u32 = HK_RAW_STRUCT_BUF | HK_TYPED_BUF | HK_CBV_BUF;
@@ -27,24 +27,12 @@ fn ps_none_unbounded(ps_read_classes: u8, ps_writes_uav: bool) -> (u8, bool) {
     }
 }
 
-/// Mark every non-zero resource in `src` as GPU-used and append unique IDs to `dst`.
-#[inline]
-pub(super) fn mark_and_extend_unique(src: &[usize], dst: &mut Vec<usize>) {
-    for &r in src {
-        if r != 0 {
-            unsafe { (*(r as *const Resource)).mark_gpu_used() };
-        }
-        if !dst.contains(&r) {
-            dst.push(r);
-        }
-    }
-}
-
 impl CommandList {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_stage_access_with_reg(
         reg: &ResRegistry,
         va_cache: &mut BufVaCache,
+        tex_cache: &mut TexIdCache,
         access: &ComputeAccess,
         root: &RootState,
         heap0: Option<(u64, u64, usize)>,
@@ -63,8 +51,9 @@ impl CommandList {
         match &access.uav_slots {
             Some(slots) => {
                 if !slots.is_empty() {
-                    if Self::resolve_slots_with_reg(reg, va_cache, slots, root, heap0, scratch, None)
-                    {
+                    if Self::resolve_slots_with_reg(
+                        reg, va_cache, tex_cache, slots, root, heap0, scratch, None,
+                    ) {
                         for &r in scratch.iter() {
                             if r != 0 && !dst.contains(&r) {
                                 dst.push(r);
@@ -90,6 +79,7 @@ impl CommandList {
             if Self::resolve_slots_with_reg(
                 reg,
                 va_cache,
+                tex_cache,
                 &access.bounded_read_slots,
                 root,
                 heap0,
@@ -110,84 +100,10 @@ impl CommandList {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn resolve_stage_access_from_tokens(
-        reg: &ResRegistry,
-        va_cache: &mut BufVaCache,
-        access: &ComputeAccess,
-        uav_plan: Option<(&SlotPlan, &[u64])>,
-        read_plan: Option<(&SlotPlan, &[u64])>,
-        patch_root_invalid: bool,
-        scratch: &mut Vec<usize>,
-        dst: &mut Vec<usize>,
-        mut uav_dst: Option<&mut Vec<usize>>,
-    ) -> (u8, bool, bool) {
-        if access.heap_indexed_or_unknown {
-            return (READS_BUF | READS_TEX, true, true);
-        }
-        if patch_root_invalid {
-            return (access.uav_classes | access.read_classes, true, true);
-        }
-        let mut unbounded = access.unbounded_srv_classes;
-        let mut slot_failed = false;
-        let mut uav_failed = false;
-        match &access.uav_slots {
-            Some(slots) => {
-                if !slots.is_empty() {
-                    let ok = uav_plan.is_some_and(|(pl, toks)| {
-                        pl.resolve_from_tokens(reg, va_cache, toks, scratch, None)
-                    });
-                    if ok {
-                        for &r in scratch.iter() {
-                            if r != 0 {
-                                if !dst.contains(&r) {
-                                    dst.push(r);
-                                }
-                                if let Some(ud) = uav_dst.as_deref_mut() {
-                                    if !ud.contains(&r) {
-                                        ud.push(r);
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        unbounded |= access.uav_classes;
-                        slot_failed = true;
-                        uav_failed = true;
-                    }
-                }
-            }
-            None => {
-                unbounded |= access.uav_classes;
-                uav_failed = true;
-            }
-        }
-        if access.read_slots.is_none()
-            && access.unbounded_srv_classes == 0
-            && access.bounded_read_slots.is_empty()
-            && access.read_classes != 0
-        {
-            unbounded |= access.read_classes;
-        } else if !access.bounded_read_slots.is_empty() {
-            let ok = read_plan.is_some_and(|(pl, toks)| {
-                pl.resolve_from_tokens(reg, va_cache, toks, scratch, None)
-            });
-            if ok {
-                for &r in scratch.iter() {
-                    if r != 0 && !dst.contains(&r) {
-                        dst.push(r);
-                    }
-                }
-            } else {
-                unbounded |= access.read_classes;
-                slot_failed = true;
-            }
-        }
-        (unbounded, slot_failed, uav_failed)
-    }
-
     pub(super) fn resolve_uav_write_with_reg(
         reg: &ResRegistry,
         va_cache: &mut BufVaCache,
+        tex_cache: &mut TexIdCache,
         access: &ComputeAccess,
         root: &RootState,
         heap0: Option<(u64, u64, usize)>,
@@ -202,7 +118,7 @@ impl CommandList {
                 if slots.is_empty() {
                     false
                 } else if Self::resolve_slots_with_reg(
-                    reg, va_cache, slots, root, heap0, scratch, None,
+                    reg, va_cache, tex_cache, slots, root, heap0, scratch, None,
                 ) {
                     for &r in scratch.iter() {
                         if r != 0 && !dst.contains(&r) {
@@ -222,6 +138,7 @@ impl CommandList {
     pub(super) fn stage_access_overlaps_hazard(
         reg: &ResRegistry,
         va_cache: &mut BufVaCache,
+        tex_cache: &mut TexIdCache,
         access: &ComputeAccess,
         root: &RootState,
         heap0: Option<(u64, u64, usize)>,
@@ -239,7 +156,7 @@ impl CommandList {
             Some(slots) => {
                 if !slots.is_empty() {
                     if Self::resolve_slots_with_reg(
-                        reg, va_cache, slots, root, heap0, scratch, None,
+                        reg, va_cache, tex_cache, slots, root, heap0, scratch, None,
                     ) {
                         if scratch.iter().any(|r| *r != 0 && hazard_res.contains(r)) {
                             return true;
@@ -265,6 +182,7 @@ impl CommandList {
             if Self::resolve_slots_with_reg(
                 reg,
                 va_cache,
+                tex_cache,
                 &access.bounded_read_slots,
                 root,
                 heap0,
@@ -281,6 +199,632 @@ impl CommandList {
         false
     }
 
+    /// Resolve one graphics stage (`VS` or `PS`) into its independent [`StageBindCache`]
+    /// using precompiled [`StageSlotPlans`], zero-copy `tokens_match`, and lock-free
+    /// `BufVaCache` / `TexIdCache` resolution before falling back to `ResRegistry::read()`.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_gfx_stage_cached(
+        stage: &mut StageBindCache,
+        prev_exact: &mut Vec<usize>,
+        prev_uav: &mut Vec<usize>,
+        va_cache: &mut BufVaCache,
+        tex_cache: &mut TexIdCache,
+        scratch: &mut Vec<usize>,
+        pso_uid: u64,
+        acc: &ComputeAccess,
+        plans: &StageSlotPlans,
+        stage_writes_uav: bool,
+        root: &RootState,
+        heap0: Option<(u64, u64, usize)>,
+        heap0_base: u64,
+        buf_gen: u64,
+        tex_gen: u64,
+        do_gfx: bool,
+        do_uav_eff: bool,
+        patch_root_invalid: bool,
+    ) {
+        let want_uav = do_uav_eff && stage_writes_uav;
+        let mode_flags: u8 =
+            (do_gfx as u8) | ((want_uav as u8) << 1) | ((patch_root_invalid as u8) << 2);
+
+        if !do_gfx && !want_uav {
+            if stage.matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base) {
+                return;
+            }
+            prev_exact.clear();
+            std::mem::swap(&mut stage.exact, prev_exact);
+            prev_uav.clear();
+            std::mem::swap(&mut stage.uav_exact, prev_uav);
+            stage.unb = 0;
+            stage.slot_failed = true;
+            stage.uav_unb = false;
+            stage.bump_exact_gen_if_changed(prev_exact);
+            stage.bump_uav_gen_if_changed(prev_uav);
+            stage.valid = true;
+            stage.pso_uid = pso_uid;
+            stage.mode_flags = mode_flags;
+            stage.heap0_base = heap0_base;
+            stage.used_buf = false;
+            stage.used_tex = false;
+            stage.uav_tok_end = 0;
+            stage.tokens.clear();
+            stage.slot_keys.clear();
+            stage.slot_keys_valid = false;
+            return;
+        }
+
+        if patch_root_invalid || acc.heap_indexed_or_unknown {
+            if stage.matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base) {
+                return;
+            }
+            prev_exact.clear();
+            std::mem::swap(&mut stage.exact, prev_exact);
+            prev_uav.clear();
+            std::mem::swap(&mut stage.uav_exact, prev_uav);
+            stage.unb = if do_gfx {
+                if acc.heap_indexed_or_unknown {
+                    READS_BUF | READS_TEX
+                } else {
+                    acc.uav_classes | acc.read_classes
+                }
+            } else {
+                0
+            };
+            stage.slot_failed = true;
+            stage.uav_unb = patch_root_invalid || want_uav;
+            stage.bump_exact_gen_if_changed(prev_exact);
+            stage.bump_uav_gen_if_changed(prev_uav);
+            stage.valid = true;
+            stage.pso_uid = pso_uid;
+            stage.mode_flags = mode_flags;
+            stage.heap0_base = heap0_base;
+            stage.used_buf = false;
+            stage.used_tex = false;
+            stage.uav_tok_end = 0;
+            stage.tokens.clear();
+            stage.slot_keys.clear();
+            stage.slot_keys_valid = false;
+            return;
+        }
+
+        let need_uav = acc.uav_slots.as_ref().is_some_and(|s| !s.is_empty());
+        let need_read = do_gfx && !acc.bounded_read_slots.is_empty();
+
+        if !need_uav && !need_read {
+            if stage.matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base) {
+                return;
+            }
+            prev_exact.clear();
+            std::mem::swap(&mut stage.exact, prev_exact);
+            prev_uav.clear();
+            std::mem::swap(&mut stage.uav_exact, prev_uav);
+            if do_gfx {
+                let mut u = acc.unbounded_srv_classes;
+                if acc.uav_slots.is_none() {
+                    u |= acc.uav_classes;
+                }
+                if acc.read_slots.is_none()
+                    && acc.unbounded_srv_classes == 0
+                    && acc.bounded_read_slots.is_empty()
+                    && acc.read_classes != 0
+                {
+                    u |= acc.read_classes;
+                }
+                stage.unb = u;
+                stage.slot_failed = false;
+            } else {
+                stage.unb = 0;
+                stage.slot_failed = true;
+            }
+            stage.uav_unb = want_uav && acc.uav_slots.is_none();
+            stage.bump_exact_gen_if_changed(prev_exact);
+            stage.bump_uav_gen_if_changed(prev_uav);
+            stage.valid = true;
+            stage.pso_uid = pso_uid;
+            stage.mode_flags = mode_flags;
+            stage.heap0_base = heap0_base;
+            stage.used_buf = false;
+            stage.used_tex = false;
+            stage.uav_tok_end = 0;
+            stage.tokens.clear();
+            stage.slot_keys.clear();
+            stage.slot_keys_valid = false;
+            return;
+        }
+
+        // Single-pass fused compact match + incremental lock-free resolution:
+        // reads `heap0` ONCE, skips `va_cache`/`tex_cache` on unchanged tokens, and
+        // skips `stage.exact` rebuilds when a changed VA resolves to the same mega-buffer.
+        let uav_len = if need_uav { plans.uav.total_tokens_compact } else { 0 };
+        let read_len = if need_read { plans.bounded_read.total_tokens_compact } else { 0 };
+        let total_len = uav_len + read_len;
+        let header_ok = stage.matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base);
+        let can_reuse_keys = header_ok
+            && stage.slot_keys_valid
+            && stage.uav_tok_end == uav_len
+            && stage.tokens.len() == total_len
+            && stage.slot_keys.len() == total_len;
+        if !can_reuse_keys {
+            if stage.tokens.len() != total_len {
+                stage.tokens.resize(total_len, 0);
+            }
+            if stage.slot_keys.len() != total_len {
+                stage.slot_keys.resize(total_len, 0);
+            }
+        }
+        let u_out = if need_uav {
+            plans.uav.extract_and_resolve_compact_incremental(
+                root,
+                heap0,
+                buf_gen,
+                tex_gen,
+                va_cache,
+                tex_cache,
+                &mut stage.tokens[..uav_len],
+                &mut stage.slot_keys[..uav_len],
+                can_reuse_keys,
+            )
+        } else {
+            Some(crate::metal::pipeline::CompactIncrementalOutcome {
+                all_lockfree: true,
+                keys_changed: false,
+                used_buf: false,
+                used_tex: false,
+            })
+        };
+        let r_out = if u_out.is_some() {
+            if need_read {
+                plans.bounded_read.extract_and_resolve_compact_incremental(
+                    root,
+                    heap0,
+                    buf_gen,
+                    tex_gen,
+                    va_cache,
+                    tex_cache,
+                    &mut stage.tokens[uav_len..],
+                    &mut stage.slot_keys[uav_len..],
+                    can_reuse_keys,
+                )
+            } else {
+                Some(crate::metal::pipeline::CompactIncrementalOutcome {
+                    all_lockfree: true,
+                    keys_changed: false,
+                    used_buf: false,
+                    used_tex: false,
+                })
+            }
+        } else {
+            None
+        };
+
+        if let (Some(uo), Some(ro)) = (u_out, r_out) {
+            if uo.all_lockfree && ro.all_lockfree {
+                let used_buf = uo.used_buf || ro.used_buf;
+                let used_tex = uo.used_tex || ro.used_tex;
+                if can_reuse_keys && !uo.keys_changed && !ro.keys_changed {
+                    stage.buf_gen = buf_gen;
+                    stage.tex_gen = tex_gen;
+                    stage.used_buf = used_buf;
+                    stage.used_tex = used_tex;
+                    return;
+                }
+
+                prev_exact.clear();
+                std::mem::swap(&mut stage.exact, prev_exact);
+                prev_uav.clear();
+                std::mem::swap(&mut stage.uav_exact, prev_uav);
+
+                let mut exact_bloom = 0u64;
+                if need_uav && want_uav {
+                    let mut uav_bloom = 0u64;
+                    crate::metal::pipeline::dedup_keys_into(
+                        &stage.slot_keys[..uav_len],
+                        &mut stage.uav_exact,
+                        &mut uav_bloom,
+                    );
+                    if do_gfx {
+                        stage.exact.extend_from_slice(&stage.uav_exact);
+                        exact_bloom = uav_bloom;
+                    }
+                } else if need_uav && do_gfx {
+                    crate::metal::pipeline::dedup_keys_into(
+                        &stage.slot_keys[..uav_len],
+                        &mut stage.exact,
+                        &mut exact_bloom,
+                    );
+                }
+                if need_read {
+                    crate::metal::pipeline::dedup_keys_into(
+                        &stage.slot_keys[uav_len..],
+                        &mut stage.exact,
+                        &mut exact_bloom,
+                    );
+                }
+
+                let mut base_unb = 0u8;
+                if do_gfx {
+                    base_unb = acc.unbounded_srv_classes;
+                    if acc.uav_slots.is_none() {
+                        base_unb |= acc.uav_classes;
+                    }
+                    if acc.read_slots.is_none()
+                        && acc.unbounded_srv_classes == 0
+                        && acc.bounded_read_slots.is_empty()
+                        && acc.read_classes != 0
+                    {
+                        base_unb |= acc.read_classes;
+                    }
+                }
+                stage.unb = base_unb;
+                stage.slot_failed = !do_gfx;
+                stage.uav_unb = want_uav && acc.uav_slots.is_none();
+                stage.valid = true;
+                stage.slot_keys_valid = true;
+                stage.pso_uid = pso_uid;
+                stage.mode_flags = mode_flags;
+                stage.heap0_base = heap0_base;
+                stage.uav_tok_end = uav_len;
+                stage.buf_gen = buf_gen;
+                stage.tex_gen = tex_gen;
+                stage.used_buf = used_buf;
+                stage.used_tex = used_tex;
+                stage.bump_exact_gen_if_changed(prev_exact);
+                stage.bump_uav_gen_if_changed(prev_uav);
+                return;
+            }
+        }
+
+        let uav_tok_ok = u_out.is_some();
+        let read_tok_ok = r_out.is_some();
+        let uav_tok_end = uav_len;
+
+        prev_exact.clear();
+        std::mem::swap(&mut stage.exact, prev_exact);
+        prev_uav.clear();
+        std::mem::swap(&mut stage.uav_exact, prev_uav);
+
+        let mut base_unb = 0u8;
+        if do_gfx {
+            base_unb = acc.unbounded_srv_classes;
+            if acc.uav_slots.is_none() {
+                base_unb |= acc.uav_classes;
+            }
+            if acc.read_slots.is_none()
+                && acc.unbounded_srv_classes == 0
+                && acc.bounded_read_slots.is_empty()
+                && acc.read_classes != 0
+            {
+                base_unb |= acc.read_classes;
+            }
+        }
+
+        {
+            let mut unb = base_unb;
+            let mut slot_failed = !do_gfx;
+            let mut uav_unb = want_uav && acc.uav_slots.is_none();
+            let mut reg_used_buf = false;
+            let mut reg_used_tex = false;
+            let mut exact_bloom = 0u64;
+            let (r_bg, r_tg) = with_resource_registry(|reg| {
+                if need_uav {
+                    if uav_tok_ok {
+                        if want_uav {
+                            let mut uav_bloom = 0u64;
+                            if let Some((ub, ut)) = plans.uav.resolve_compact_append(
+                                reg,
+                                va_cache,
+                                tex_cache,
+                                &stage.tokens[..uav_tok_end],
+                                &mut stage.uav_exact,
+                                &mut uav_bloom,
+                            ) {
+                                reg_used_buf |= ub;
+                                reg_used_tex |= ut;
+                                if do_gfx {
+                                    stage.exact.extend_from_slice(&stage.uav_exact);
+                                    exact_bloom = uav_bloom;
+                                }
+                            } else {
+                                stage.uav_exact.clear();
+                                if do_gfx {
+                                    unb |= acc.uav_classes;
+                                    slot_failed = true;
+                                }
+                                uav_unb = true;
+                                reg_used_buf = true;
+                                reg_used_tex = true;
+                            }
+                        } else if do_gfx {
+                            if let Some((ub, ut)) = plans.uav.resolve_compact_append(
+                                reg,
+                                va_cache,
+                                tex_cache,
+                                &stage.tokens[..uav_tok_end],
+                                &mut stage.exact,
+                                &mut exact_bloom,
+                            ) {
+                                reg_used_buf |= ub;
+                                reg_used_tex |= ut;
+                            } else {
+                                stage.exact.clear();
+                                exact_bloom = 0;
+                                unb |= acc.uav_classes;
+                                slot_failed = true;
+                                reg_used_buf = true;
+                                reg_used_tex = true;
+                            }
+                        }
+                    } else if let Some(slots) = acc.uav_slots.as_deref() {
+                        if Self::resolve_slots_with_reg(
+                            reg, va_cache, tex_cache, slots, root, heap0, scratch, None,
+                        ) {
+                            reg_used_buf = true;
+                            reg_used_tex = true;
+                            for &r in scratch.iter() {
+                                if r != 0 {
+                                    if do_gfx && !stage.exact.contains(&r) {
+                                        stage.exact.push(r);
+                                        exact_bloom |=
+                                            crate::metal::pipeline::slot_bloom_bit(r);
+                                    }
+                                    if want_uav && !stage.uav_exact.contains(&r) {
+                                        stage.uav_exact.push(r);
+                                    }
+                                }
+                            }
+                        } else {
+                            if do_gfx {
+                                unb |= acc.uav_classes;
+                                slot_failed = true;
+                            }
+                            if want_uav {
+                                uav_unb = true;
+                            }
+                            reg_used_buf = true;
+                            reg_used_tex = true;
+                        }
+                    }
+                }
+                if need_read {
+                    if read_tok_ok {
+                        let start_len = stage.exact.len();
+                        let saved_bloom = exact_bloom;
+                        if let Some((ub, ut)) = plans.bounded_read.resolve_compact_append(
+                            reg,
+                            va_cache,
+                            tex_cache,
+                            &stage.tokens[uav_tok_end..],
+                            &mut stage.exact,
+                            &mut exact_bloom,
+                        ) {
+                            reg_used_buf |= ub;
+                            reg_used_tex |= ut;
+                        } else {
+                            stage.exact.truncate(start_len);
+                            exact_bloom = saved_bloom;
+                            unb |= acc.read_classes;
+                            slot_failed = true;
+                            reg_used_buf = true;
+                            reg_used_tex = true;
+                        }
+                    } else if Self::resolve_slots_with_reg(
+                        reg,
+                        va_cache,
+                        tex_cache,
+                        &acc.bounded_read_slots,
+                        root,
+                        heap0,
+                        scratch,
+                        None,
+                    ) {
+                        reg_used_buf = true;
+                        reg_used_tex = true;
+                        for &r in scratch.iter() {
+                            if r != 0 && !stage.exact.contains(&r) {
+                                stage.exact.push(r);
+                            }
+                        }
+                    } else {
+                        unb |= acc.read_classes;
+                        slot_failed = true;
+                        reg_used_buf = true;
+                        reg_used_tex = true;
+                    }
+                }
+                (res_buf_gen(), res_tex_gen())
+            });
+            stage.unb = unb;
+            stage.slot_failed = slot_failed;
+            stage.uav_unb = uav_unb;
+            stage.valid = uav_tok_ok && read_tok_ok;
+            stage.slot_keys_valid = false;
+            stage.pso_uid = pso_uid;
+            stage.mode_flags = mode_flags;
+            stage.heap0_base = heap0_base;
+            stage.uav_tok_end = uav_tok_end;
+            stage.buf_gen = r_bg;
+            stage.tex_gen = r_tg;
+            stage.used_buf = reg_used_buf;
+            stage.used_tex = reg_used_tex;
+        }
+
+        stage.bump_exact_gen_if_changed(prev_exact);
+        stage.bump_uav_gen_if_changed(prev_uav);
+    }
+
+    /// Resolve IA vertex/index/indirect/predication buffer VAs into [`IaBindCache`]
+    /// with zero-copy VA matching and lock-free `BufVaCache` resolution before
+    /// falling back to `ResRegistry::read()`.
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_gfx_ia_cached(
+        ia: &mut IaBindCache,
+        prev_exact: &mut Vec<usize>,
+        va_cache: &mut BufVaCache,
+        vertex_slots: u32,
+        indexed: bool,
+        indirect: bool,
+        patch_vb: bool,
+        patch_ib: bool,
+        indirect_vas: Option<&[u64]>,
+        do_gfx: bool,
+        vbs: &[(u64, u32, u32); MAX_VERTEX_SLOTS as usize],
+        ib: Option<(u64, u32, u32)>,
+        pred: Option<super::state::Predication>,
+        buf_gen: u64,
+    ) {
+        let flags: u8 = (indexed as u8)
+            | ((indirect as u8) << 1)
+            | ((patch_vb as u8) << 2)
+            | ((patch_ib as u8) << 3)
+            | ((do_gfx as u8) << 4)
+            | ((indirect_vas.is_some() as u8) << 5);
+
+        if !do_gfx {
+            if ia.valid && ia.flags == flags && ia.vertex_slots == vertex_slots {
+                return;
+            }
+            prev_exact.clear();
+            std::mem::swap(&mut ia.exact, prev_exact);
+            ia.unb = 0;
+            ia.va_failed = false;
+            ia.bump_exact_gen_if_changed(prev_exact);
+            ia.valid = true;
+            ia.flags = flags;
+            ia.vertex_slots = vertex_slots;
+            ia.used_buf = false;
+            ia.vas.clear();
+            return;
+        }
+
+        let pred_va = pred.map_or(0, |pr| pr.gpu_va);
+
+        // Single-pass in-place VA match + update: walks VB bitmask ONCE on both hit and miss.
+        let expected_vas = (if vertex_slots != 0 && !patch_vb {
+            (vertex_slots & ((1u32 << MAX_VERTEX_SLOTS) - 1)).count_ones() as usize
+        } else {
+            0
+        }) + usize::from(indexed && !patch_ib)
+            + if indirect { indirect_vas.map_or(0, |v| v.len()) } else { 0 }
+            + 1;
+        let header_ok = ia.valid
+            && ia.flags == flags
+            && ia.vertex_slots == vertex_slots
+            && (!ia.used_buf || ia.buf_gen == buf_gen);
+
+        if ia.valid && ia.flags == flags && ia.vertex_slots == vertex_slots && ia.vas.len() == expected_vas {
+            let mut pos = 0usize;
+            let mut matched = true;
+            if vertex_slots != 0 && !patch_vb {
+                let mut vm = vertex_slots & ((1u32 << MAX_VERTEX_SLOTS) - 1);
+                while vm != 0 {
+                    let slot = vm.trailing_zeros() as usize;
+                    vm &= vm - 1;
+                    let va = vbs[slot].0;
+                    if ia.vas[pos] != va {
+                        ia.vas[pos] = va;
+                        matched = false;
+                    }
+                    pos += 1;
+                }
+            }
+            if indexed && !patch_ib {
+                let ib_va = ib.map_or(0, |(va, _, _)| va);
+                if ia.vas[pos] != ib_va {
+                    ia.vas[pos] = ib_va;
+                    matched = false;
+                }
+                pos += 1;
+            }
+            if indirect {
+                if let Some(vas) = indirect_vas {
+                    let end = pos + vas.len();
+                    if &ia.vas[pos..end] != vas {
+                        ia.vas[pos..end].copy_from_slice(vas);
+                        matched = false;
+                    }
+                    pos = end;
+                }
+            }
+            if ia.vas[pos] != pred_va {
+                ia.vas[pos] = pred_va;
+                matched = false;
+            }
+            if header_ok && matched {
+                return;
+            }
+        } else {
+            ia.vas.clear();
+            if vertex_slots != 0 && !patch_vb {
+                let mut vm = vertex_slots & ((1u32 << MAX_VERTEX_SLOTS) - 1);
+                while vm != 0 {
+                    let slot = vm.trailing_zeros() as usize;
+                    vm &= vm - 1;
+                    ia.vas.push(vbs[slot].0);
+                }
+            }
+            if indexed && !patch_ib {
+                ia.vas.push(ib.map_or(0, |(va, _, _)| va));
+            }
+            if indirect {
+                if let Some(vas) = indirect_vas {
+                    ia.vas.extend_from_slice(vas);
+                }
+            }
+            ia.vas.push(pred_va);
+        }
+
+        prev_exact.clear();
+        std::mem::swap(&mut ia.exact, prev_exact);
+
+        let base_fail = (vertex_slots != 0 && patch_vb)
+            || (indexed && patch_ib)
+            || (indirect && indirect_vas.is_none());
+
+        // Attempt lock-free resolution over all non-zero VAs via `BufVaCache`.
+        let mut all_hit = true;
+        let mut any_va = false;
+        for &va in &ia.vas {
+            if va != 0 {
+                any_va = true;
+                if let Some((_, _, key)) = va_cache.lookup(buf_gen, va) {
+                    if ia.exact.last() != Some(&key) && !ia.exact.contains(&key) {
+                        ia.exact.push(key);
+                    }
+                } else {
+                    all_hit = false;
+                    break;
+                }
+            }
+        }
+
+        if all_hit {
+            ia.va_failed = base_fail;
+            ia.unb = if base_fail { READS_BUF } else { 0 };
+            ia.buf_gen = buf_gen;
+            ia.used_buf = any_va;
+        } else {
+            ia.exact.clear();
+            let mut va_failed = base_fail;
+            let r_bg = with_resource_registry(|reg| {
+                for &va in &ia.vas {
+                    if va != 0 && !reg.push_buffer_va_cached(va_cache, va, &mut ia.exact) {
+                        va_failed = true;
+                    }
+                }
+                res_buf_gen()
+            });
+            ia.va_failed = va_failed;
+            ia.unb = if va_failed { READS_BUF } else { 0 };
+            ia.buf_gen = r_bg;
+            ia.used_buf = true;
+        }
+
+        ia.valid = true;
+        ia.flags = flags;
+        ia.vertex_slots = vertex_slots;
+        ia.bump_exact_gen_if_changed(prev_exact);
+    }
+
     /// Compute the effective `(pre_unb_hk, ps_unb_hk)` masks from `self.binds.gfx_bind_cache`
     /// and pipeline stage handle-kind profiles (shared across draw-setup, encoder commit,
     /// and pre-pass segment snapshotting).
@@ -288,21 +832,21 @@ impl CommandList {
     fn gfx_cached_unb_hk(&self, p: &GraphicsPipeline) -> (u32, u32, u32, u32) {
         let (pre_hk, ps_hk, mut pre_unb_hk, mut ps_unb_hk) = self.gfx_pso_stage_hk(p);
         let cache = &self.binds.gfx_bind_cache;
-        if cache.pre_slot_failed {
+        if cache.vs.slot_failed {
             pre_unb_hk |= pre_hk;
         }
-        if cache.pre_va_failed {
+        if cache.ia.va_failed {
             pre_unb_hk |= ALL_BUF_HK;
         }
-        if cache.ps_slot_failed {
+        if cache.ps.slot_failed {
             ps_unb_hk |= ps_hk;
         }
         (pre_hk, ps_hk, pre_unb_hk, ps_unb_hk)
     }
 
-    /// Resolve a graphics draw's pre-raster, pixel, and UAV-write bindings into
-    /// `self.binds.gfx_bind_cache`, taking ZERO `res_registry` locks on a token-cache hit
-    /// and at most ONE `res_registry` read lock on a cache miss.
+    /// Resolve a graphics draw's pre-raster (VS + IA), pixel (PS), and UAV-write
+    /// bindings into the split `self.binds.gfx_bind_cache`, taking ZERO `res_registry`
+    /// locks on token hits OR lock-free `BufVaCache`/`TexIdCache` hits.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_gfx_binds_cached(
         &mut self,
@@ -316,545 +860,129 @@ impl CommandList {
         do_gfx: bool,
         do_uav: bool,
     ) {
-        let pso_ptr = p as *const GraphicsPipeline as usize;
         let do_uav_eff = do_uav && !patch_root_invalid;
-        let flags: u8 = (indexed as u8)
-            | ((indirect as u8) << 1)
-            | ((patch_root_invalid as u8) << 2)
-            | ((patch_vb as u8) << 3)
-            | ((patch_ib as u8) << 4)
-            | ((do_gfx as u8) << 5)
-            | ((do_uav_eff as u8) << 6);
-        let reg_gen = res_registry_gen();
+        let buf_gen = res_buf_gen();
+        let tex_gen = res_tex_gen();
         let heap0_base = self.heaps[0];
-
-        let mut tokens = std::mem::take(&mut self.binds.gfx_bind_tokens);
-        tokens.clear();
-        let mut tokens_ok = true;
-        let mut vs_uav_span: Option<(usize, usize, usize)> = None;
-        let mut vs_read_span: Option<(usize, usize, usize)> = None;
-        let mut ps_uav_span: Option<(usize, usize, usize)> = None;
-        let mut ps_read_span: Option<(usize, usize, usize)> = None;
-        if !patch_root_invalid {
-            if (do_gfx || (do_uav_eff && p.vs_writes_uav)) && !p.vs_access.heap_indexed_or_unknown {
-                if let Some(slots) = &p.vs_access.uav_slots {
-                    if !slots.is_empty() {
-                        let lo = tokens.len();
-                        let idx = self.binds.slot_plans.get_or_compile(
-                            pso_ptr,
-                            0,
-                            slots,
-                            &self.gfx_root,
-                        );
-                        if self.binds.slot_plans.plan(idx).extract_tokens(
-                            &self.gfx_root,
-                            self.heap0_cpu,
-                            &mut tokens,
-                        ) {
-                            vs_uav_span = Some((idx, lo, tokens.len()));
-                        } else {
-                            tokens_ok = false;
-                        }
-                    }
-                }
-                if tokens_ok && do_gfx && !p.vs_access.bounded_read_slots.is_empty() {
-                    let lo = tokens.len();
-                    let idx = self.binds.slot_plans.get_or_compile(
-                        pso_ptr,
-                        1,
-                        &p.vs_access.bounded_read_slots,
-                        &self.gfx_root,
-                    );
-                    if self.binds.slot_plans.plan(idx).extract_tokens(
-                        &self.gfx_root,
-                        self.heap0_cpu,
-                        &mut tokens,
-                    ) {
-                        vs_read_span = Some((idx, lo, tokens.len()));
-                    } else {
-                        tokens_ok = false;
-                    }
-                }
-            }
-            if tokens_ok {
-                if let Some(ps_acc) = &p.ps_access {
-                    if (do_gfx || (do_uav_eff && p.ps_writes_uav)) && !ps_acc.heap_indexed_or_unknown
-                    {
-                        if let Some(slots) = &ps_acc.uav_slots {
-                            if !slots.is_empty() {
-                                let lo = tokens.len();
-                                let idx = self.binds.slot_plans.get_or_compile(
-                                    pso_ptr,
-                                    2,
-                                    slots,
-                                    &self.gfx_root,
-                                );
-                                if self.binds.slot_plans.plan(idx).extract_tokens(
-                                    &self.gfx_root,
-                                    self.heap0_cpu,
-                                    &mut tokens,
-                                ) {
-                                    ps_uav_span = Some((idx, lo, tokens.len()));
-                                } else {
-                                    tokens_ok = false;
-                                }
-                            }
-                        }
-                        if tokens_ok && do_gfx && !ps_acc.bounded_read_slots.is_empty() {
-                            let lo = tokens.len();
-                            let idx = self.binds.slot_plans.get_or_compile(
-                                pso_ptr,
-                                3,
-                                &ps_acc.bounded_read_slots,
-                                &self.gfx_root,
-                            );
-                            if self.binds.slot_plans.plan(idx).extract_tokens(
-                                &self.gfx_root,
-                                self.heap0_cpu,
-                                &mut tokens,
-                            ) {
-                                ps_read_span = Some((idx, lo, tokens.len()));
-                            } else {
-                                tokens_ok = false;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if tokens_ok && do_gfx {
-            if p.vertex_slots != 0 && !patch_vb {
-                let mut vm = p.vertex_slots;
-                while vm != 0 {
-                    let slot = vm.trailing_zeros() as usize;
-                    vm &= vm - 1;
-                    if slot < MAX_VERTEX_SLOTS as usize {
-                        tokens.push(self.gfx.vbs[slot].0);
-                    }
-                }
-            }
-            if indexed && !patch_ib {
-                tokens.push(self.gfx.ib.map_or(0, |(va, _, _)| va));
-            }
-            if indirect {
-                match indirect_vas {
-                    Some(vas) => {
-                        tokens.push(vas.len() as u64);
-                        tokens.extend_from_slice(vas);
-                    }
-                    None => tokens.push(u64::MAX),
-                }
-            }
-            tokens.push(self.predication.map_or(0, |pr| pr.gpu_va));
-        }
-
-        if tokens_ok
-            && self
-                .binds
-                .gfx_bind_cache
-                .matches(pso_ptr, flags, reg_gen, heap0_base, &tokens)
-        {
-            self.binds.gfx_bind_tokens = tokens;
-            return;
-        }
+        let heap0 = self.heap0_cpu;
+        let pso_uid = p.uid;
 
         let mut scratch = std::mem::take(&mut self.ib.ib_scratch_op);
         let gfx_root = &self.gfx_root;
-        let heap0 = self.heap0_cpu;
-        let vbs = self.gfx.vbs;
+        let vbs = &self.gfx.vbs;
         let ib = self.gfx.ib;
         let pred = self.predication;
         let va_cache = &mut *self.binds.buf_va_cache;
-        let slot_plans = &self.binds.slot_plans;
+        let tex_cache = &mut *self.binds.tex_id_cache;
         let cache = &mut self.binds.gfx_bind_cache;
-        cache.pre_exact.clear();
-        cache.ps_exact.clear();
-        cache.uav_exact.clear();
-        let mut pre_unb = 0u8;
-        let mut ps_unb = 0u8;
-        let mut uav_unb = patch_root_invalid;
-        let mut pre_slot_failed = false;
-        let mut pre_va_failed = false;
-        let mut ps_slot_failed = false;
 
-        let has_slots = !patch_root_invalid
-            && ((do_gfx
-                && (p.vs_access.uav_slots.as_ref().is_some_and(|s| !s.is_empty())
-                    || !p.vs_access.bounded_read_slots.is_empty()
-                    || p.ps_access.as_ref().is_some_and(|a| {
-                        a.uav_slots.as_ref().is_some_and(|s| !s.is_empty())
-                            || !a.bounded_read_slots.is_empty()
-                    })))
-                || (do_uav_eff
-                    && ((p.vs_writes_uav
-                        && p.vs_access.uav_slots.as_ref().is_some_and(|s| !s.is_empty()))
-                        || (p.ps_writes_uav
-                            && p.ps_access.as_ref().is_some_and(|a| {
-                                a.uav_slots.as_ref().is_some_and(|s| !s.is_empty())
-                            })))));
-        let has_vas = do_gfx
-            && ((p.vertex_slots != 0 && !patch_vb && {
-                let mut vm = p.vertex_slots;
-                let mut any = false;
-                while vm != 0 {
-                    let slot = vm.trailing_zeros() as usize;
-                    vm &= vm - 1;
-                    if slot < MAX_VERTEX_SLOTS as usize && vbs[slot].0 != 0 {
-                        any = true;
-                        break;
-                    }
-                }
-                any
-            }) || (indexed && !patch_ib && ib.is_some_and(|(va, _, _)| va != 0))
-                || (indirect && indirect_vas.is_some_and(|vas| vas.iter().any(|&va| va != 0)))
-                || pred.is_some_and(|pr| pr.gpu_va != 0));
+        // 1) Independent VS stage resolution (precompiled SlotPlans).
+        let vs_plans = p.vs_plans();
+        Self::resolve_gfx_stage_cached(
+            &mut cache.vs,
+            &mut cache.prev_exact,
+            &mut cache.prev_uav,
+            va_cache,
+            tex_cache,
+            &mut scratch,
+            pso_uid,
+            &p.vs_access,
+            &vs_plans,
+            p.vs_writes_uav,
+            gfx_root,
+            heap0,
+            heap0_base,
+            buf_gen,
+            tex_gen,
+            do_gfx,
+            do_uav_eff,
+            patch_root_invalid,
+        );
 
-        let resolved_gen = if has_slots || has_vas {
-            with_resource_registry(|reg| {
-                let mut handled_vs_uav = false;
-                let mut handled_ps_uav = false;
-                if do_gfx {
-                    if tokens_ok {
-                        let vs_uav_arg =
-                            vs_uav_span.map(|(idx, lo, hi)| (slot_plans.plan(idx), &tokens[lo..hi]));
-                        let vs_read_arg =
-                            vs_read_span.map(|(idx, lo, hi)| (slot_plans.plan(idx), &tokens[lo..hi]));
-                        let want_vs_uav = do_uav_eff && p.vs_writes_uav;
-                        let (pu, pf, uf) = Self::resolve_stage_access_from_tokens(
-                            reg,
-                            va_cache,
-                            &p.vs_access,
-                            vs_uav_arg,
-                            vs_read_arg,
-                            patch_root_invalid,
-                            &mut scratch,
-                            &mut cache.pre_exact,
-                            want_vs_uav.then_some(&mut cache.uav_exact),
-                        );
-                        pre_unb = pu;
-                        pre_slot_failed = pf;
-                        if want_vs_uav {
-                            if uf {
-                                uav_unb = true;
-                            }
-                            handled_vs_uav = true;
-                        }
-                    } else {
-                        let (pu, pf) = Self::resolve_stage_access_with_reg(
-                            reg,
-                            va_cache,
-                            &p.vs_access,
-                            gfx_root,
-                            heap0,
-                            patch_root_invalid,
-                            &mut scratch,
-                            &mut cache.pre_exact,
-                        );
-                        pre_unb = pu;
-                        pre_slot_failed = pf;
-                    }
-                    if p.vertex_slots != 0 {
-                        if patch_vb {
-                            pre_unb |= READS_BUF;
-                            pre_va_failed = true;
-                        } else {
-                            let mut vm = p.vertex_slots;
-                            while vm != 0 {
-                                let slot = vm.trailing_zeros() as usize;
-                                vm &= vm - 1;
-                                if slot < MAX_VERTEX_SLOTS as usize {
-                                    let (va, _, _) = vbs[slot];
-                                    if va != 0
-                                        && !reg.push_buffer_va_cached(
-                                            va_cache,
-                                            va,
-                                            &mut cache.pre_exact,
-                                        )
-                                    {
-                                        pre_unb |= READS_BUF;
-                                        pre_va_failed = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if indexed {
-                        if patch_ib {
-                            pre_unb |= READS_BUF;
-                            pre_va_failed = true;
-                        } else if let Some((va, _, _)) = ib {
-                            if va != 0
-                                && !reg.push_buffer_va_cached(va_cache, va, &mut cache.pre_exact)
-                            {
-                                pre_unb |= READS_BUF;
-                                pre_va_failed = true;
-                            }
-                        }
-                    }
-                    if indirect {
-                        if let Some(vas) = indirect_vas {
-                            for &va in vas {
-                                if va != 0
-                                    && !reg.push_buffer_va_cached(
-                                        va_cache,
-                                        va,
-                                        &mut cache.pre_exact,
-                                    )
-                                {
-                                    pre_unb |= READS_BUF;
-                                    pre_va_failed = true;
-                                }
-                            }
-                        } else {
-                            pre_unb |= READS_BUF;
-                            pre_va_failed = true;
-                        }
-                    }
-                    if let Some(pr) = pred {
-                        if pr.gpu_va != 0
-                            && !reg.push_buffer_va_cached(
-                                va_cache,
-                                pr.gpu_va,
-                                &mut cache.pre_exact,
-                            )
-                        {
-                            pre_unb |= READS_BUF;
-                            pre_va_failed = true;
-                        }
-                    }
-                    match &p.ps_access {
-                        Some(ps_acc) if tokens_ok => {
-                            let ps_uav_arg = ps_uav_span
-                                .map(|(idx, lo, hi)| (slot_plans.plan(idx), &tokens[lo..hi]));
-                            let ps_read_arg = ps_read_span
-                                .map(|(idx, lo, hi)| (slot_plans.plan(idx), &tokens[lo..hi]));
-                            let want_ps_uav = do_uav_eff && p.ps_writes_uav;
-                            let (psu, psf, uf) = Self::resolve_stage_access_from_tokens(
-                                reg,
-                                va_cache,
-                                ps_acc,
-                                ps_uav_arg,
-                                ps_read_arg,
-                                patch_root_invalid,
-                                &mut scratch,
-                                &mut cache.ps_exact,
-                                want_ps_uav.then_some(&mut cache.uav_exact),
-                            );
-                            ps_unb = psu;
-                            ps_slot_failed = psf;
-                            if want_ps_uav {
-                                if uf {
-                                    uav_unb = true;
-                                }
-                                handled_ps_uav = true;
-                            }
-                        }
-                        Some(ps_acc) => {
-                            let (psu, psf) = Self::resolve_stage_access_with_reg(
-                                reg,
-                                va_cache,
-                                ps_acc,
-                                gfx_root,
-                                heap0,
-                                patch_root_invalid,
-                                &mut scratch,
-                                &mut cache.ps_exact,
-                            );
-                            ps_unb = psu;
-                            ps_slot_failed = psf;
-                        }
-                        None => (ps_unb, ps_slot_failed) = ps_none_unbounded(p.ps_read_classes, p.ps_writes_uav),
-                    }
-                } else {
-                    pre_slot_failed = true;
-                    ps_slot_failed = true;
-                }
-                if do_uav_eff {
-                    if p.vs_writes_uav && !handled_vs_uav {
-                        let failed = if tokens_ok {
-                            if p.vs_access.heap_indexed_or_unknown {
-                                true
-                            } else {
-                                match &p.vs_access.uav_slots {
-                                    Some(slots) if slots.is_empty() => false,
-                                    Some(_) => {
-                                        if let Some((idx, lo, hi)) = vs_uav_span {
-                                            if slot_plans.plan(idx).resolve_from_tokens(
-                                                reg,
-                                                va_cache,
-                                                &tokens[lo..hi],
-                                                &mut scratch,
-                                                None,
-                                            ) {
-                                                for &r in scratch.iter() {
-                                                    if r != 0 && !cache.uav_exact.contains(&r) {
-                                                        cache.uav_exact.push(r);
-                                                    }
-                                                }
-                                                false
-                                            } else {
-                                                true
-                                            }
-                                        } else {
-                                            true
-                                        }
-                                    }
-                                    None => true,
-                                }
-                            }
-                        } else {
-                            Self::resolve_uav_write_with_reg(
-                                reg,
-                                va_cache,
-                                &p.vs_access,
-                                gfx_root,
-                                heap0,
-                                &mut scratch,
-                                &mut cache.uav_exact,
-                            )
-                        };
-                        if failed {
-                            uav_unb = true;
-                        }
-                    }
-                    if p.ps_writes_uav && !handled_ps_uav {
-                        match &p.ps_access {
-                            Some(ps_acc) => {
-                                let failed = if tokens_ok {
-                                    if ps_acc.heap_indexed_or_unknown {
-                                        true
-                                    } else {
-                                        match &ps_acc.uav_slots {
-                                            Some(slots) if slots.is_empty() => false,
-                                            Some(_) => {
-                                                if let Some((idx, lo, hi)) = ps_uav_span {
-                                                    if slot_plans.plan(idx).resolve_from_tokens(
-                                                        reg,
-                                                        va_cache,
-                                                        &tokens[lo..hi],
-                                                        &mut scratch,
-                                                        None,
-                                                    ) {
-                                                        for &r in scratch.iter() {
-                                                            if r != 0 && !cache.uav_exact.contains(&r) {
-                                                                cache.uav_exact.push(r);
-                                                            }
-                                                        }
-                                                        false
-                                                    } else {
-                                                        true
-                                                    }
-                                                } else {
-                                                    true
-                                                }
-                                            }
-                                            None => true,
-                                        }
-                                    }
-                                } else {
-                                    Self::resolve_uav_write_with_reg(
-                                        reg,
-                                        va_cache,
-                                        ps_acc,
-                                        gfx_root,
-                                        heap0,
-                                        &mut scratch,
-                                        &mut cache.uav_exact,
-                                    )
-                                };
-                                if failed {
-                                    uav_unb = true;
-                                }
-                            }
-                            None => uav_unb = true,
-                        }
-                    }
-                }
-                res_registry_gen()
-            })
-        } else {
-            // Fast path: no root/table slots or buffer VAs require registry lookup.
-            if do_gfx {
-                let stage_no_slot_unb = |acc: &ComputeAccess| -> (u8, bool) {
-                    if acc.heap_indexed_or_unknown {
-                        return (READS_BUF | READS_TEX, true);
-                    }
-                    if patch_root_invalid {
-                        return (acc.uav_classes | acc.read_classes, true);
-                    }
-                    let mut u = acc.unbounded_srv_classes;
-                    if acc.uav_slots.is_none() {
-                        u |= acc.uav_classes;
-                    }
-                    if acc.read_slots.is_none()
-                        && acc.unbounded_srv_classes == 0
-                        && acc.bounded_read_slots.is_empty()
-                        && acc.read_classes != 0
-                    {
-                        u |= acc.read_classes;
-                    }
-                    (u, false)
-                };
-                let (pu, pf) = stage_no_slot_unb(&p.vs_access);
-                pre_unb = pu;
-                pre_slot_failed = pf;
-                if (p.vertex_slots != 0 && patch_vb)
-                    || (indexed && patch_ib)
-                    || (indirect && indirect_vas.is_none())
+        // 2) Independent IA (VB/IB/indirect/pred) buffer-VA resolution.
+        Self::resolve_gfx_ia_cached(
+            &mut cache.ia,
+            &mut cache.prev_exact,
+            va_cache,
+            p.vertex_slots,
+            indexed,
+            indirect,
+            patch_vb,
+            patch_ib,
+            indirect_vas,
+            do_gfx,
+            vbs,
+            ib,
+            pred,
+            buf_gen,
+        );
+
+        // 3) Independent PS stage resolution (precompiled SlotPlans).
+        match (&p.ps_access, p.ps_plans()) {
+            (Some(ps_acc), Some(ps_plans)) => {
+                Self::resolve_gfx_stage_cached(
+                    &mut cache.ps,
+                    &mut cache.prev_exact,
+                    &mut cache.prev_uav,
+                    va_cache,
+                    tex_cache,
+                    &mut scratch,
+                    pso_uid,
+                    ps_acc,
+                    &ps_plans,
+                    p.ps_writes_uav,
+                    gfx_root,
+                    heap0,
+                    heap0_base,
+                    buf_gen,
+                    tex_gen,
+                    do_gfx,
+                    do_uav_eff,
+                    patch_root_invalid,
+                );
+            }
+            _ => {
+                let want_ps_uav = do_uav_eff && p.ps_writes_uav;
+                let mode_flags: u8 =
+                    (do_gfx as u8) | ((want_ps_uav as u8) << 1) | ((patch_root_invalid as u8) << 2);
+                if !cache
+                    .ps
+                    .matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base)
                 {
-                    pre_unb |= READS_BUF;
-                    pre_va_failed = true;
-                }
-                match &p.ps_access {
-                    Some(ps_acc) => {
-                        let (psu, psf) = stage_no_slot_unb(ps_acc);
-                        ps_unb = psu;
-                        ps_slot_failed = psf;
+                    cache.prev_exact.clear();
+                    std::mem::swap(&mut cache.ps.exact, &mut cache.prev_exact);
+                    cache.prev_uav.clear();
+                    std::mem::swap(&mut cache.ps.uav_exact, &mut cache.prev_uav);
+                    if do_gfx {
+                        let (psu, psf) = ps_none_unbounded(p.ps_read_classes, p.ps_writes_uav);
+                        cache.ps.unb = psu;
+                        cache.ps.slot_failed = psf;
+                    } else {
+                        cache.ps.unb = 0;
+                        cache.ps.slot_failed = true;
                     }
-                    None => (ps_unb, ps_slot_failed) = ps_none_unbounded(p.ps_read_classes, p.ps_writes_uav),
-                }
-            } else {
-                pre_slot_failed = true;
-                ps_slot_failed = true;
-            }
-            if do_uav_eff {
-                let stage_uav_unb = |acc: &ComputeAccess| -> bool {
-                    acc.heap_indexed_or_unknown || acc.uav_slots.is_none()
-                };
-                if p.vs_writes_uav && stage_uav_unb(&p.vs_access) {
-                    uav_unb = true;
-                }
-                if p.ps_writes_uav {
-                    match &p.ps_access {
-                        Some(ps_acc) => {
-                            if stage_uav_unb(ps_acc) {
-                                uav_unb = true;
-                            }
-                        }
-                        None => uav_unb = true,
-                    }
+                    cache.ps.uav_unb = want_ps_uav;
+                    cache.ps.bump_exact_gen_if_changed(&cache.prev_exact);
+                    cache.ps.bump_uav_gen_if_changed(&cache.prev_uav);
+                    cache.ps.valid = true;
+                    cache.ps.pso_uid = pso_uid;
+                    cache.ps.mode_flags = mode_flags;
+                    cache.ps.heap0_base = heap0_base;
+                    cache.ps.used_buf = false;
+                    cache.ps.used_tex = false;
+                    cache.ps.uav_tok_end = 0;
+                    cache.ps.tokens.clear();
+                    cache.ps.slot_keys.clear();
+                    cache.ps.slot_keys_valid = false;
                 }
             }
-            reg_gen
-        };
-
-        cache.pre_unb = pre_unb;
-        cache.ps_unb = ps_unb;
-        cache.uav_unb = uav_unb;
-        cache.pre_slot_failed = pre_slot_failed;
-        cache.pre_va_failed = pre_va_failed;
-        cache.ps_slot_failed = ps_slot_failed;
-        if tokens_ok {
-            cache.valid = true;
-            cache.pso_ptr = pso_ptr;
-            cache.flags = flags;
-            cache.reg_gen = resolved_gen;
-            cache.heap0_base = heap0_base;
-            std::mem::swap(&mut cache.tokens, &mut tokens);
-        } else {
-            cache.valid = false;
         }
-        self.binds.gfx_bind_tokens = tokens;
+
+        cache.uav_unb = patch_root_invalid
+            || (do_uav_eff
+                && ((p.vs_writes_uav && cache.vs.uav_unb)
+                    || (p.ps_writes_uav && cache.ps.uav_unb)));
+
         self.ib.ib_scratch_op = scratch;
     }
 
@@ -871,13 +999,15 @@ impl CommandList {
             hazard_classes |= res_class(r);
         }
         let cache = &self.binds.gfx_bind_cache;
-        if ((cache.pre_unb | cache.ps_unb) & hazard_classes) != 0 {
+        if ((cache.pre_unb() | cache.ps.unb) & hazard_classes) != 0 {
             return true;
         }
         cache
-            .pre_exact
+            .vs
+            .exact
             .iter()
-            .chain(cache.ps_exact.iter())
+            .chain(cache.ia.exact.iter())
+            .chain(cache.ps.exact.iter())
             .any(|r| self.rp_sync.pass_uav_hazard_res.contains(r))
     }
 
@@ -888,14 +1018,19 @@ impl CommandList {
         self.rp_sync.cur_draw_pre_exact.clear();
         self.rp_sync
             .cur_draw_pre_exact
-            .extend_from_slice(&cache.pre_exact);
+            .extend_from_slice(&cache.vs.exact);
+        for &r in &cache.ia.exact {
+            if !self.rp_sync.cur_draw_pre_exact.contains(&r) {
+                self.rp_sync.cur_draw_pre_exact.push(r);
+            }
+        }
         self.rp_sync.cur_draw_ps_exact.clear();
         self.rp_sync
             .cur_draw_ps_exact
-            .extend_from_slice(&cache.ps_exact);
-        self.rp_sync.cur_draw_pre_unb = cache.pre_unb;
+            .extend_from_slice(&cache.ps.exact);
+        self.rp_sync.cur_draw_pre_unb = cache.pre_unb();
         self.rp_sync.cur_draw_pre_unb_hk = pre_unb_hk;
-        self.rp_sync.cur_draw_ps_unb = cache.ps_unb;
+        self.rp_sync.cur_draw_ps_unb = cache.ps.unb;
         self.rp_sync.cur_draw_ps_unb_hk = ps_unb_hk;
         self.rp_sync.cur_draw_exact_valid = true;
     }
@@ -904,12 +1039,22 @@ impl CommandList {
     pub(super) fn commit_gfx_bind_cache_to_enc(&mut self, p: &GraphicsPipeline) {
         let (_, _, pre_unb_hk, ps_unb_hk) = self.gfx_cached_unb_hk(p);
         let cache = &self.binds.gfx_bind_cache;
-        self.rp_sync.enc_pre_raster_unbounded_classes |= cache.pre_unb;
+        self.rp_sync.enc_pre_raster_unbounded_classes |= cache.pre_unb();
         self.rp_sync.enc_pre_raster_unb_hk |= pre_unb_hk;
-        mark_and_extend_unique(&cache.pre_exact, &mut self.rp_sync.enc_pre_raster_exact_res);
-        self.rp_sync.enc_ps_unbounded_classes |= cache.ps_unb;
+        if self.rp_sync.enc_committed_vs_gen != cache.vs.exact_gen {
+            self.rp_sync.extend_enc_pre_exact(&cache.vs.exact);
+            self.rp_sync.enc_committed_vs_gen = cache.vs.exact_gen;
+        }
+        if self.rp_sync.enc_committed_ia_gen != cache.ia.exact_gen {
+            self.rp_sync.extend_enc_pre_exact(&cache.ia.exact);
+            self.rp_sync.enc_committed_ia_gen = cache.ia.exact_gen;
+        }
+        self.rp_sync.enc_ps_unbounded_classes |= cache.ps.unb;
         self.rp_sync.enc_ps_unb_hk |= ps_unb_hk;
-        mark_and_extend_unique(&cache.ps_exact, &mut self.rp_sync.enc_ps_exact_res);
+        if self.rp_sync.enc_committed_ps_gen != cache.ps.exact_gen {
+            self.rp_sync.extend_enc_ps_exact(&cache.ps.exact);
+            self.rp_sync.enc_committed_ps_gen = cache.ps.exact_gen;
+        }
     }
 
     #[inline]
@@ -921,10 +1066,14 @@ impl CommandList {
             self.rp_sync.enc_uav_write_unbounded = true;
             return;
         }
-        for &r in &self.binds.gfx_bind_cache.uav_exact {
-            if r != 0 && !self.rp_sync.enc_uav_write_exact_res.contains(&r) {
-                self.rp_sync.enc_uav_write_exact_res.push(r);
-            }
+        let cache = &self.binds.gfx_bind_cache;
+        if self.rp_sync.enc_committed_vs_uav_gen != cache.vs.uav_gen {
+            self.rp_sync.extend_enc_uav_exact(&cache.vs.uav_exact);
+            self.rp_sync.enc_committed_vs_uav_gen = cache.vs.uav_gen;
+        }
+        if self.rp_sync.enc_committed_ps_uav_gen != cache.ps.uav_gen {
+            self.rp_sync.extend_enc_uav_exact(&cache.ps.uav_exact);
+            self.rp_sync.enc_committed_ps_uav_gen = cache.ps.uav_gen;
         }
     }
 
@@ -948,10 +1097,12 @@ impl CommandList {
         let heap0 = self.heap0_cpu;
         let hazard_res = &self.rp_sync.pass_uav_hazard_res;
         let va_cache = &mut *self.binds.buf_va_cache;
+        let tex_cache = &mut *self.binds.tex_id_cache;
         let hit = with_resource_registry(|reg| {
             if Self::stage_access_overlaps_hazard(
                 reg,
                 va_cache,
+                tex_cache,
                 &p.ms_access,
                 gfx_root,
                 heap0,
@@ -965,6 +1116,7 @@ impl CommandList {
                 if Self::stage_access_overlaps_hazard(
                     reg,
                     va_cache,
+                    tex_cache,
                     as_acc,
                     gfx_root,
                     heap0,
@@ -980,6 +1132,7 @@ impl CommandList {
                     if Self::stage_access_overlaps_hazard(
                         reg,
                         va_cache,
+                        tex_cache,
                         ps_acc,
                         gfx_root,
                         heap0,
@@ -1014,14 +1167,17 @@ impl CommandList {
         let mut scratch = std::mem::take(&mut self.ib.ib_scratch_op);
         let gfx_root = &self.gfx_root;
         let heap0 = self.heap0_cpu;
+        let start = self.rp_sync.enc_uav_write_exact_res.len();
         let dst = &mut self.rp_sync.enc_uav_write_exact_res;
         let va_cache = &mut *self.binds.buf_va_cache;
+        let tex_cache = &mut *self.binds.tex_id_cache;
         let unb = with_resource_registry(|reg| {
             let mut u = false;
             if p.ms_as_writes_uav {
                 if Self::resolve_uav_write_with_reg(
                     reg,
                     va_cache,
+                    tex_cache,
                     &p.ms_access,
                     gfx_root,
                     heap0,
@@ -1034,6 +1190,7 @@ impl CommandList {
                     if Self::resolve_uav_write_with_reg(
                         reg,
                         va_cache,
+                        tex_cache,
                         as_acc,
                         gfx_root,
                         heap0,
@@ -1050,6 +1207,7 @@ impl CommandList {
                         if Self::resolve_uav_write_with_reg(
                             reg,
                             va_cache,
+                            tex_cache,
                             ps_acc,
                             gfx_root,
                             heap0,
@@ -1064,6 +1222,9 @@ impl CommandList {
             }
             u
         });
+        for &r in &self.rp_sync.enc_uav_write_exact_res[start..] {
+            self.rp_sync.enc_uav_bloom |= res_bloom_bit(r);
+        }
         if unb {
             self.rp_sync.enc_uav_write_unbounded = true;
         }
@@ -1101,17 +1262,32 @@ impl CommandList {
                 );
                 let (pre_hk, ps_hk, pre_unb_hk, ps_unb_hk) = self.gfx_cached_unb_hk(p);
                 let cache = &self.binds.gfx_bind_cache;
+                let mut pre_exact = Vec::with_capacity(cache.vs.exact.len() + cache.ia.exact.len());
+                pre_exact.extend_from_slice(&cache.vs.exact);
+                for &r in &cache.ia.exact {
+                    if !pre_exact.contains(&r) {
+                        pre_exact.push(r);
+                    }
+                }
+                let mut uav_exact =
+                    Vec::with_capacity(cache.vs.uav_exact.len() + cache.ps.uav_exact.len());
+                uav_exact.extend_from_slice(&cache.vs.uav_exact);
+                for &r in &cache.ps.uav_exact {
+                    if !uav_exact.contains(&r) {
+                        uav_exact.push(r);
+                    }
+                }
                 (
                     pre_hk,
                     ps_hk,
                     pre_unb_hk,
                     ps_unb_hk,
-                    cache.pre_unb,
-                    cache.pre_exact.clone(),
-                    cache.ps_unb,
-                    cache.ps_exact.clone(),
+                    cache.pre_unb(),
+                    pre_exact,
+                    cache.ps.unb,
+                    cache.ps.exact.clone(),
                     cache.uav_unb,
-                    cache.uav_exact.clone(),
+                    uav_exact,
                 )
             } else {
                 let (pre_hk, ps_hk, _, _) = self.gfx_pso_stage_hk(p);
@@ -1246,6 +1422,7 @@ impl CommandList {
         heap0: Option<(u64, u64, usize)>,
         pred: Option<super::state::Predication>,
         va_cache: &mut BufVaCache,
+        tex_cache: &mut TexIdCache,
         scratch: &mut Vec<usize>,
         exact_pre: &mut Vec<usize>,
         exact_ps: &mut Vec<usize>,
@@ -1258,6 +1435,7 @@ impl CommandList {
             let (mut pre_u, mf) = Self::resolve_stage_access_with_reg(
                 reg,
                 va_cache,
+                tex_cache,
                 &p.ms_access,
                 gfx_root,
                 heap0,
@@ -1270,6 +1448,7 @@ impl CommandList {
                 let (au, af) = Self::resolve_stage_access_with_reg(
                     reg,
                     va_cache,
+                    tex_cache,
                     as_acc,
                     gfx_root,
                     heap0,
@@ -1294,6 +1473,7 @@ impl CommandList {
                     let (psu, psf) = Self::resolve_stage_access_with_reg(
                         reg,
                         va_cache,
+                        tex_cache,
                         ps_acc,
                         gfx_root,
                         heap0,
@@ -1341,6 +1521,7 @@ impl CommandList {
             self.heap0_cpu,
             self.predication,
             &mut self.binds.buf_va_cache,
+            &mut self.binds.tex_id_cache,
             &mut scratch,
             &mut self.rp_sync.cur_draw_pre_exact,
             &mut self.rp_sync.cur_draw_ps_exact,
@@ -1357,16 +1538,14 @@ impl CommandList {
     pub(super) fn commit_cur_draw_exact_to_enc(&mut self) {
         self.rp_sync.enc_pre_raster_unbounded_classes |= self.rp_sync.cur_draw_pre_unb;
         self.rp_sync.enc_pre_raster_unb_hk |= self.rp_sync.cur_draw_pre_unb_hk;
-        mark_and_extend_unique(
-            &self.rp_sync.cur_draw_pre_exact,
-            &mut self.rp_sync.enc_pre_raster_exact_res,
-        );
+        let cur_pre = std::mem::take(&mut self.rp_sync.cur_draw_pre_exact);
+        self.rp_sync.extend_enc_pre_exact(&cur_pre);
+        self.rp_sync.cur_draw_pre_exact = cur_pre;
         self.rp_sync.enc_ps_unbounded_classes |= self.rp_sync.cur_draw_ps_unb;
         self.rp_sync.enc_ps_unb_hk |= self.rp_sync.cur_draw_ps_unb_hk;
-        mark_and_extend_unique(
-            &self.rp_sync.cur_draw_ps_exact,
-            &mut self.rp_sync.enc_ps_exact_res,
-        );
+        let cur_ps = std::mem::take(&mut self.rp_sync.cur_draw_ps_exact);
+        self.rp_sync.extend_enc_ps_exact(&cur_ps);
+        self.rp_sync.cur_draw_ps_exact = cur_ps;
     }
 
     pub(super) fn record_mesh_stage_exact_binds(
@@ -1386,16 +1565,19 @@ impl CommandList {
             self.heap0_cpu,
             self.predication,
             &mut self.binds.buf_va_cache,
+            &mut self.binds.tex_id_cache,
             &mut scratch,
             &mut self.rp_sync.enc_pre_raster_exact_res,
             &mut self.rp_sync.enc_ps_exact_res,
         );
         for &r in &self.rp_sync.enc_pre_raster_exact_res[pre_start..] {
+            self.rp_sync.enc_pre_bloom |= res_bloom_bit(r);
             if r != 0 {
                 unsafe { (*(r as *const Resource)).mark_gpu_used() };
             }
         }
         for &r in &self.rp_sync.enc_ps_exact_res[ps_start..] {
+            self.rp_sync.enc_ps_bloom |= res_bloom_bit(r);
             if r != 0 {
                 unsafe { (*(r as *const Resource)).mark_gpu_used() };
             }
@@ -1407,9 +1589,11 @@ impl CommandList {
         self.ib.ib_scratch_op = scratch;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn resolve_slots_with_reg(
         reg: &ResRegistry,
         cache: &mut BufVaCache,
+        tex_cache: &mut TexIdCache,
         slots: &[ComputeBind],
         root: &RootState,
         heap0: Option<(u64, u64, usize)>,
@@ -1480,7 +1664,7 @@ impl CommandList {
                             return false;
                         }
                         if tex_id != 0 && (meta >> 63) == 0 {
-                            let Some(rk) = reg.lookup_texture_id(tex_id) else {
+                            let Some(rk) = reg.lookup_texture_id_cached(tex_cache, tex_id) else {
                                 return false;
                             };
                             if out.last() != Some(&rk) && !out.contains(&rk) {
@@ -1491,7 +1675,7 @@ impl CommandList {
                             }
                         }
                     } else if tex_id != 0 {
-                        let Some(rk) = reg.lookup_texture_id(tex_id) else {
+                        let Some(rk) = reg.lookup_texture_id_cached(tex_cache, tex_id) else {
                             return false;
                         };
                         if out.last() != Some(&rk) && !out.contains(&rk) {
@@ -1507,7 +1691,7 @@ impl CommandList {
         true
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn extract_compute_slot_tokens(
         slots: &[ComputeBind],
         root: &RootState,
@@ -1560,7 +1744,8 @@ impl CommandList {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metal::cmdlist::state::SlotPlanCache;
+    use crate::metal::cmdlist::state::TrackedSet;
+    use crate::metal::pipeline::SlotPlan;
     use dxil_metal::root_signature::{
         flags, DescriptorRange, DescriptorRangeType, RootDescriptor, RootDescriptorKind,
         RootParameter, RootParameterKind, RootSignatureDesc, RootSignatureVersion,
@@ -1580,7 +1765,6 @@ mod tests {
         RootSignature::new_deferred(RootSignatureDesc {
             version: RootSignatureVersion::V1_1,
             parameters: vec![
-                // param 0: root CBV descriptor (u64)
                 RootParameter {
                     kind: RootParameterKind::Descriptor(
                         RootDescriptorKind::Cbv,
@@ -1588,7 +1772,6 @@ mod tests {
                     ),
                     visibility: 0,
                 },
-                // param 1: SRV/UAV descriptor table (u64)
                 RootParameter {
                     kind: RootParameterKind::DescriptorTable(vec![range(
                         DescriptorRangeType::Srv,
@@ -1597,7 +1780,6 @@ mod tests {
                     )]),
                     visibility: 0,
                 },
-                // param 2: 4x32-bit root constants (16 bytes -> param_u64 is None)
                 RootParameter {
                     kind: RootParameterKind::Constants {
                         shader_register: 1,
@@ -1606,7 +1788,6 @@ mod tests {
                     },
                     visibility: 0,
                 },
-                // param 3: second descriptor table (u64)
                 RootParameter {
                     kind: RootParameterKind::DescriptorTable(vec![range(
                         DescriptorRangeType::Uav,
@@ -1622,7 +1803,6 @@ mod tests {
     }
 
     fn make_rs_b() -> Arc<RootSignature> {
-        // Different layout: param 0 = CBV, param 1 = 4x32-bit constants (NOT a u64 slot!).
         RootSignature::new_deferred(RootSignatureDesc {
             version: RootSignatureVersion::V1_1,
             parameters: vec![
@@ -1648,7 +1828,7 @@ mod tests {
     }
 
     #[test]
-    fn slot_plan_cache_matches_reference_and_keys_by_rs_pso_and_epoch() {
+    fn precompiled_slot_plan_matches_reference_tokens_match_and_lockfree() {
         let rs_a = make_rs_a();
         let rs_b = make_rs_b();
         assert_ne!(rs_a.hash(), rs_b.hash());
@@ -1656,7 +1836,6 @@ mod tests {
         let mut root = RootState::default();
         root.set_root_signature(rs_a.clone()).unwrap();
 
-        // Backing fake descriptor heap with 16 entries (24 bytes each = 384 bytes).
         let mut heap_mem = vec![0u64; 16 * 3];
         let hbase: u64 = 0x1_0000_0000;
         let hlen: u64 = (heap_mem.len() * 8) as u64;
@@ -1668,56 +1847,71 @@ mod tests {
             mem[idx * 3 + 1] = tex_id;
             mem[idx * 3 + 2] = meta;
         };
-        // Buffer descriptors and texture descriptors (with upper 32 bits of meta set to verify masking).
         write_entry(&mut heap_mem, 1, 0x10_0100, 0, (0xABCDu64 << 32) | 0x400);
         write_entry(&mut heap_mem, 4, 0, 0x7777, (0x1234u64 << 32) | 0x20);
         write_entry(&mut heap_mem, 2, 0x20_0200, 0, 0x800);
         write_entry(&mut heap_mem, 8, 0x30_0000, 0, 0x100);
 
         root.set_descriptor(0, 0x10_0000).unwrap();
-        root.set_table(1, hbase + 24).unwrap(); // starts at entry 1
-        root.set_table(3, hbase + 8 * 24).unwrap(); // starts at entry 8
+        root.set_table(1, hbase + 24).unwrap();
+        root.set_table(3, hbase + 8 * 24).unwrap();
 
         let mut reg = ResRegistry::default();
         reg.insert_buffer(0x10_0000, 0x12_0000, 11);
         reg.insert_buffer(0x20_0000, 0x22_0000, 22);
         reg.insert_buffer(0x30_0000, 0x31_0000, 33);
         reg.insert_tex_id(0x7777, 44);
+        let bg = res_buf_gen();
+        let tg = res_tex_gen();
 
-        // Coalesced out-of-order TableRun on param 1 + RootVa on param 0 + TableRun on param 3.
         let slots_a = vec![
             ComputeBind::RootVa { param: 0 },
-            ComputeBind::TableEntry { param: 1, byte_offset: 3 * 24 }, // entry 4 (tex 44)
-            ComputeBind::TableEntry { param: 1, byte_offset: 0 },      // entry 1 (buf 11, len 0x400)
-            ComputeBind::TableEntry { param: 1, byte_offset: 24 },     // entry 2 (buf 22, len 0x800)
-            ComputeBind::TableEntry { param: 3, byte_offset: 0 },      // entry 8 (buf 33, len 0x100)
+            ComputeBind::TableEntry { param: 1, byte_offset: 3 * 24 },
+            ComputeBind::TableEntry { param: 1, byte_offset: 0 },
+            ComputeBind::TableEntry { param: 1, byte_offset: 24 },
+            ComputeBind::TableEntry { param: 3, byte_offset: 0 },
         ];
-        let slots_uav = vec![ComputeBind::TableEntry { param: 3, byte_offset: 0 }];
+        let plan_a = SlotPlan::compile(&slots_a);
 
-        let mut cache = SlotPlanCache::new();
-        let pso_a: usize = 0x1000;
-        let pso_b: usize = 0x2000;
-
-        // 1) Token extraction and resource resolution match reference identically (with and without spans).
-        let idx_read = cache.get_or_compile(pso_a, 1, &slots_a, &root);
-        let idx_uav = cache.get_or_compile(pso_a, 0, &slots_uav, &root);
-        assert_ne!(idx_read, idx_uav, "distinct stage_tags for same PSO must not collide");
-
+        // 1) Token extraction, zero-copy `tokens_match`, and resolution match reference identically.
         let mut plan_toks = Vec::new();
         let mut ref_toks = Vec::new();
-        assert!(cache.plan(idx_read).extract_tokens(&root, heap0, &mut plan_toks));
+        assert!(plan_a.extract_tokens(&root, heap0, &mut plan_toks));
         assert!(CommandList::extract_compute_slot_tokens(&slots_a, &root, heap0, &mut ref_toks));
         assert_eq!(plan_toks, ref_toks);
+        assert!(plan_a.tokens_match(&root, heap0, &plan_toks));
+
+        // Mutating one descriptor entry must immediately fail `tokens_match`.
+        write_entry(&mut heap_mem, 2, 0x20_0400, 0, 0x800);
+        assert!(!plan_a.tokens_match(&root, heap0, &plan_toks));
+        write_entry(&mut heap_mem, 2, 0x20_0200, 0, 0x800);
+        assert!(plan_a.tokens_match(&root, heap0, &plan_toks));
 
         let mut va_cache_plan = BufVaCache::new();
+        let mut tex_cache_plan = TexIdCache::new();
         let mut va_cache_ref = BufVaCache::new();
+        let mut tex_cache_ref = TexIdCache::new();
         let mut out_plan = Vec::new();
         let mut out_ref = Vec::new();
         let mut spans_plan = Vec::new();
         let mut spans_ref = Vec::new();
-        assert!(cache.plan(idx_read).resolve_from_tokens(
+
+        // Cold caches miss lock-free resolution, then locked resolution warms both caches.
+        assert!(plan_a
+            .try_resolve_from_tokens_lockfree(
+                bg,
+                tg,
+                &mut va_cache_plan,
+                &mut tex_cache_plan,
+                &plan_toks,
+                &mut out_plan,
+                Some(&mut spans_plan),
+            )
+            .is_none());
+        assert!(plan_a.resolve_from_tokens(
             &reg,
             &mut va_cache_plan,
+            &mut tex_cache_plan,
             &plan_toks,
             &mut out_plan,
             Some(&mut spans_plan),
@@ -1725,6 +1919,7 @@ mod tests {
         assert!(CommandList::resolve_slots_with_reg(
             &reg,
             &mut va_cache_ref,
+            &mut tex_cache_ref,
             &slots_a,
             &root,
             heap0,
@@ -1734,43 +1929,70 @@ mod tests {
         assert_eq!(out_plan, out_ref);
         assert_eq!(spans_plan, spans_ref);
 
-        // 2) `base_gpu == 0` emits zeroed triples identically to reference.
+        // Warm caches resolve lock-free with identical output (even at different offsets in mega buffers!).
+        let mut out_lf = Vec::new();
+        let mut spans_lf = Vec::new();
+        let lf = plan_a.try_resolve_from_tokens_lockfree(
+            bg,
+            tg,
+            &mut va_cache_plan,
+            &mut tex_cache_plan,
+            &plan_toks,
+            &mut out_lf,
+            Some(&mut spans_lf),
+        );
+        assert_eq!(lf, Some((true, true)));
+        assert_eq!(out_lf, out_ref);
+        assert_eq!(spans_lf, spans_ref);
+
+        // Different offset inside the same buffer still resolves lock-free via `BufVaCache::hot`.
+        let mut shifted_toks = plan_toks.clone();
+        shifted_toks[0] = 0x11_9000; // +100 KiB inside buffer 11 [0x10_0000, 0x12_0000)
+        assert_eq!(
+            plan_a.try_resolve_from_tokens_lockfree(
+                bg,
+                tg,
+                &mut va_cache_plan,
+                &mut tex_cache_plan,
+                &shifted_toks,
+                &mut out_lf,
+                None,
+            ),
+            Some((true, true))
+        );
+        assert_eq!(out_lf, out_ref);
+
+        // 2) `base_gpu == 0` emits zeroed triples and matches `tokens_match` identically.
         root.set_table(1, 0).unwrap();
         plan_toks.clear();
         ref_toks.clear();
-        assert!(cache.plan(idx_read).extract_tokens(&root, heap0, &mut plan_toks));
+        assert!(plan_a.extract_tokens(&root, heap0, &mut plan_toks));
         assert!(CommandList::extract_compute_slot_tokens(&slots_a, &root, heap0, &mut ref_toks));
         assert_eq!(plan_toks, ref_toks);
+        assert!(plan_a.tokens_match(&root, heap0, &plan_toks));
 
         // 3) Out-of-bounds heap0 fails identically to reference.
-        root.set_table(1, hbase + hlen - 24).unwrap(); // offset 3*24 exceeds h_end
+        root.set_table(1, hbase + hlen - 24).unwrap();
         plan_toks.clear();
         ref_toks.clear();
-        assert!(!cache.plan(idx_read).extract_tokens(&root, heap0, &mut plan_toks));
+        assert!(!plan_a.extract_tokens(&root, heap0, &mut plan_toks));
         assert!(!CommandList::extract_compute_slot_tokens(&slots_a, &root, heap0, &mut ref_toks));
-        assert!(!cache.plan(idx_read).extract_tokens(&root, None, &mut plan_toks));
+        assert!(!plan_a.extract_tokens(&root, None, &mut plan_toks));
 
-        // 4) Switching root signature (`rs_a` -> `rs_b`) changes `rs_hash` and invalidates the
-        //    cached plan (param 1 is now 16-byte constants -> plan must compile as invalid).
+        // 4) Switching root signature (`rs_a` -> `rs_b`) fails `extract_tokens` & `tokens_match`
+        //    dynamically because param 1 is now 16-byte constants (`param_u64(1) == None`).
         root.set_root_signature(rs_b).unwrap();
         root.set_descriptor(0, 0x10_0000).unwrap();
-        let idx_rs_b = cache.get_or_compile(pso_a, 1, &slots_a, &root);
         plan_toks.clear();
-        assert!(!cache.plan(idx_rs_b).extract_tokens(&root, heap0, &mut plan_toks));
+        assert!(!plan_a.extract_tokens(&root, heap0, &mut plan_toks));
+        assert!(!plan_a.tokens_match(&root, heap0, &ref_toks));
 
-        // 5) Distinct PSOs with the same RS can each cache their own valid plans, and
-        //    `invalidate()` (as called on `CommandList::begin()`) bumps the epoch.
-        let slots_root_only = vec![ComputeBind::RootVa { param: 0 }];
-        let idx_pso_b = cache.get_or_compile(pso_b, 1, &slots_root_only, &root);
+        // 5) Root-only plan succeeds on `rs_b`.
+        let plan_root_only = SlotPlan::compile(&[ComputeBind::RootVa { param: 0 }]);
         plan_toks.clear();
-        assert!(cache.plan(idx_pso_b).extract_tokens(&root, heap0, &mut plan_toks));
+        assert!(plan_root_only.extract_tokens(&root, heap0, &mut plan_toks));
         assert_eq!(plan_toks, vec![0x10_0000]);
-
-        cache.invalidate();
-        let idx_after_inv = cache.get_or_compile(pso_b, 1, &slots_root_only, &root);
-        plan_toks.clear();
-        assert!(cache.plan(idx_after_inv).extract_tokens(&root, heap0, &mut plan_toks));
-        assert_eq!(plan_toks, vec![0x10_0000]);
+        assert!(plan_root_only.tokens_match(&root, heap0, &plan_toks));
     }
 
     #[test]
@@ -1779,15 +2001,13 @@ mod tests {
         root.set_root_signature(make_rs_a()).unwrap();
 
         let mut heap = [0u64; 16 * 3];
-        // Entry 0: structured buffer UAV with attached counter (`typed_buffer == 0`, `tex_id != 0`).
         heap[0] = 0x10_0000;
-        heap[1] = 0x8888; // counter buffer texture-view ID -> resource 55
-        heap[2] = 0x200 | (3u64 << 32); // size=0x200, el_off=3, typed_buffer=0
+        heap[1] = 0x8888;
+        heap[2] = 0x200 | (3u64 << 32);
 
-        // Entry 1: typed buffer view (`typed_buffer == 1`, `tex_id != 0`).
         heap[3] = 0x20_0000;
-        heap[4] = 0x9999; // same-resource typed texture-buffer view -> resource 22
-        heap[5] = 0x400 | (1u64 << 63); // size=0x400, typed_buffer=1
+        heap[4] = 0x9999;
+        heap[5] = 0x400 | (1u64 << 63);
 
         let hcpu = heap.as_ptr() as usize;
         let hbase = 0x5000_0000u64;
@@ -1804,35 +2024,50 @@ mod tests {
 
         let slot_counter = vec![ComputeBind::TableEntry { param: 1, byte_offset: 0 }];
         let slot_typed = vec![ComputeBind::TableEntry { param: 1, byte_offset: 24 }];
+        let plan_ctr = SlotPlan::compile(&slot_counter);
+        let plan_typ = SlotPlan::compile(&slot_typed);
 
-        let mut cache = SlotPlanCache::new();
-        let idx_ctr = cache.get_or_compile(0x3000, 0, &slot_counter, &root);
-        let idx_typ = cache.get_or_compile(0x3000, 1, &slot_typed, &root);
-
-        // Structured UAV with counter must resolve BOTH the data buffer (11, tight span)
-        // AND the counter buffer (55, whole resource) via both token and direct paths.
         let mut plan_toks = Vec::new();
         let mut ref_toks = Vec::new();
-        assert!(cache.plan(idx_ctr).extract_tokens(&root, heap0, &mut plan_toks));
+        assert!(plan_ctr.extract_tokens(&root, heap0, &mut plan_toks));
         assert!(CommandList::extract_compute_slot_tokens(&slot_counter, &root, heap0, &mut ref_toks));
         assert_eq!(plan_toks, ref_toks);
 
         let mut va_a = BufVaCache::new();
+        let mut tex_a = TexIdCache::new();
         let mut va_b = BufVaCache::new();
+        let mut tex_b = TexIdCache::new();
         let (mut out_plan, mut out_ref) = (Vec::new(), Vec::new());
         let (mut sp_plan, mut sp_ref) = (Vec::new(), Vec::new());
-        assert!(cache.plan(idx_ctr).resolve_from_tokens(&reg, &mut va_a, &plan_toks, &mut out_plan, Some(&mut sp_plan)));
-        assert!(CommandList::resolve_slots_with_reg(&reg, &mut va_b, &slot_counter, &root, heap0, &mut out_ref, Some(&mut sp_ref)));
+        assert!(plan_ctr.resolve_from_tokens(
+            &reg,
+            &mut va_a,
+            &mut tex_a,
+            &plan_toks,
+            &mut out_plan,
+            Some(&mut sp_plan),
+        ));
+        assert!(CommandList::resolve_slots_with_reg(
+            &reg,
+            &mut va_b,
+            &mut tex_b,
+            &slot_counter,
+            &root,
+            heap0,
+            &mut out_ref,
+            Some(&mut sp_ref),
+        ));
         assert_eq!(out_plan, vec![11, 55]);
         assert_eq!(out_ref, vec![11, 55]);
-        assert_eq!(sp_plan, vec![SubRange { r: 11, lo: 0x10_0000, hi: 0x10_0200 }, SubRange::whole(55)]);
+        assert_eq!(
+            sp_plan,
+            vec![SubRange { r: 11, lo: 0x10_0000, hi: 0x10_0200 }, SubRange::whole(55)]
+        );
         assert_eq!(sp_ref, sp_plan);
 
-        // Typed buffer (`typed_buffer == 1`) must keep ONLY the tight buffer span without
-        // widening to `SubRange::whole(22)` or needing a counter lookup.
         plan_toks.clear();
         ref_toks.clear();
-        assert!(cache.plan(idx_typ).extract_tokens(&root, heap0, &mut plan_toks));
+        assert!(plan_typ.extract_tokens(&root, heap0, &mut plan_toks));
         assert!(CommandList::extract_compute_slot_tokens(&slot_typed, &root, heap0, &mut ref_toks));
         assert_eq!(plan_toks, ref_toks);
 
@@ -1840,11 +2075,317 @@ mod tests {
         out_ref.clear();
         sp_plan.clear();
         sp_ref.clear();
-        assert!(cache.plan(idx_typ).resolve_from_tokens(&reg, &mut va_a, &plan_toks, &mut out_plan, Some(&mut sp_plan)));
-        assert!(CommandList::resolve_slots_with_reg(&reg, &mut va_b, &slot_typed, &root, heap0, &mut out_ref, Some(&mut sp_ref)));
+        assert!(plan_typ.resolve_from_tokens(
+            &reg,
+            &mut va_a,
+            &mut tex_a,
+            &plan_toks,
+            &mut out_plan,
+            Some(&mut sp_plan),
+        ));
+        assert!(CommandList::resolve_slots_with_reg(
+            &reg,
+            &mut va_b,
+            &mut tex_b,
+            &slot_typed,
+            &root,
+            heap0,
+            &mut out_ref,
+            Some(&mut sp_ref),
+        ));
         assert_eq!(out_plan, vec![22]);
         assert_eq!(out_ref, vec![22]);
         assert_eq!(sp_plan, vec![SubRange { r: 22, lo: 0x20_0000, hi: 0x20_0400 }]);
         assert_eq!(sp_ref, sp_plan);
+
+        // Compact 2-word single-pass path must keep counter `tex_id` when bit 63 == 0,
+        // suppress typed-buffer `tex_id` when bit 63 == 1, and update in place on mismatch.
+        let mut ctr_compact = Vec::new();
+        assert!(plan_ctr.extract_tokens_compact(&root, heap0, &mut ctr_compact));
+        assert_eq!(ctr_compact, vec![0x10_0000, 0x8888]);
+        assert_eq!(plan_ctr.extract_and_match_compact(&root, heap0, &mut ctr_compact), Some(true));
+        let mut ctr_out = Vec::new();
+        let mut ctr_bloom = 0u64;
+        assert_eq!(
+            plan_ctr.resolve_compact_append(
+                &reg,
+                &mut va_a,
+                &mut tex_a,
+                &ctr_compact,
+                &mut ctr_out,
+                &mut ctr_bloom,
+            ),
+            Some((true, true))
+        );
+        assert_eq!(ctr_out, vec![11, 55]);
+
+        let mut typ_compact = Vec::new();
+        assert!(plan_typ.extract_tokens_compact(&root, heap0, &mut typ_compact));
+        assert_eq!(typ_compact, vec![0x20_0000, 0]);
+        let mut typ_out = Vec::new();
+        let mut typ_bloom = 0u64;
+        assert_eq!(
+            plan_typ.try_resolve_compact_lockfree_append(
+                reg.buf_gen(),
+                res_tex_gen(),
+                &mut va_a,
+                &mut tex_a,
+                &typ_compact,
+                &mut typ_out,
+                &mut typ_bloom,
+            ),
+            Some((true, false))
+        );
+        assert_eq!(typ_out, vec![22]);
+
+        // Incremental fused match+resolve: cold populate -> same-mega-buffer offset change
+        // leaves `keys_changed == false` -> switching resource sets `keys_changed == true`.
+        let mut inc_toks = vec![0u64; plan_ctr.total_tokens_compact];
+        let mut inc_keys = vec![0usize; plan_ctr.total_tokens_compact];
+        let r0 = plan_ctr
+            .extract_and_resolve_compact_incremental(
+                &root,
+                heap0,
+                reg.buf_gen(),
+                res_tex_gen(),
+                &mut va_a,
+                &mut tex_a,
+                &mut inc_toks,
+                &mut inc_keys,
+                false,
+            )
+            .expect("cold incremental resolve must succeed");
+        assert!(r0.all_lockfree && r0.keys_changed && r0.used_buf && r0.used_tex);
+        assert_eq!(inc_keys, vec![11, 55]);
+
+        // Shift VA inside the SAME buffer 11 (`0x10_0000 -> 0x10_1000`): token changes,
+        // `va_cache` resolves to the SAME key 11, so `keys_changed` MUST stay `false`!
+        unsafe {
+            *(hcpu as *mut u64) = 0x10_1000;
+        }
+        let r1 = plan_ctr
+            .extract_and_resolve_compact_incremental(
+                &root,
+                heap0,
+                reg.buf_gen(),
+                res_tex_gen(),
+                &mut va_a,
+                &mut tex_a,
+                &mut inc_toks,
+                &mut inc_keys,
+                true,
+            )
+            .expect("warm incremental resolve must succeed");
+        assert!(r1.all_lockfree && !r1.keys_changed && r1.used_buf && r1.used_tex);
+        assert_eq!(inc_keys, vec![11, 55]);
+
+        // Switch buffer VA to buffer 22 (`0x20_0000`): `keys_changed` MUST become `true`!
+        unsafe {
+            *(hcpu as *mut u64) = 0x20_0000;
+        }
+        let r2 = plan_ctr
+            .extract_and_resolve_compact_incremental(
+                &root,
+                heap0,
+                reg.buf_gen(),
+                res_tex_gen(),
+                &mut va_a,
+                &mut tex_a,
+                &mut inc_toks,
+                &mut inc_keys,
+                true,
+            )
+            .expect("changed-resource incremental resolve must succeed");
+        assert!(r2.all_lockfree && r2.keys_changed && r2.used_buf && r2.used_tex);
+        assert_eq!(inc_keys, vec![22, 55]);
+        let _ = std::hint::black_box(&heap);
+    }
+
+    #[test]
+    fn tracked_set_hash_slots_deduplicate_and_rehash_cleanly() {
+        let mut set: TrackedSet<usize> = TrackedSet::new_exact();
+        for i in 1..=200usize {
+            let key = i * 64;
+            set.insert_res(key);
+            assert!(set.hits_res(key));
+        }
+        assert_eq!(set.items.len(), 200);
+        assert!(!set.hash_slots.is_empty());
+        // Re-inserting all 200 keys must produce zero duplicates.
+        for i in 1..=200usize {
+            set.insert_res(i * 64);
+        }
+        assert_eq!(set.items.len(), 200);
+        assert!(!set.hits_res(999 * 64));
+
+        // `copy_from` preserves exact membership and hash index; `clear_exact` resets cleanly.
+        let mut copy: TrackedSet<usize> = TrackedSet::new_exact();
+        copy.copy_from(&set);
+        assert_eq!(copy.items.len(), 200);
+        assert!(copy.hits_res(150 * 64));
+        assert!(!copy.hits_res(201 * 64));
+
+        set.clear_exact();
+        assert!(set.items.is_empty());
+        assert!(set.hash_slots.is_empty());
+        assert!(!set.hits_res(64));
+        assert!(!set.hits_res(0));
+    }
+
+    #[test]
+    fn split_gfx_bind_cache_isolates_vs_ia_and_ps_stages_and_preserves_gens() {
+        use crate::metal::cmdlist::state::GfxBindCache;
+        use crate::metal::pipeline::StageSlotPlans;
+        use crate::metal::resource::{res_buf_gen, res_tex_gen, with_resource_registry, Resource};
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let mk_buf = |size: u64| {
+            let mut hp = HeapProperties::default();
+            hp.Type = heap_type::UPLOAD;
+            Resource::new_committed(
+                &ResourceDesc {
+                    Dimension: dim::BUFFER,
+                    Width: size,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleCount: 1,
+                    Layout: 1,
+                    ..Default::default()
+                },
+                &hp,
+                objc2_metal::MTLTextureUsage::empty(),
+                "split_gfx_cache_buf",
+            )
+            .unwrap()
+        };
+        let cbv_ring = mk_buf(64 * 1024);
+        let mega_vb = mk_buf(64 * 1024);
+        let ps_buf = mk_buf(4096);
+        cbv_ring.register_ptr();
+        mega_vb.register_ptr();
+        ps_buf.register_ptr();
+        let cbv_key = &cbv_ring as *const Resource as usize;
+        let vb_key = &mega_vb as *const Resource as usize;
+        let ps_key = &ps_buf as *const Resource as usize;
+
+        let rs = make_rs_a();
+        let mut root = RootState::default();
+        root.set_root_signature(rs).unwrap();
+        let mut heap_mem = [0u64; 16 * 3];
+        heap_mem[0] = ps_buf.gpu_va;
+        heap_mem[2] = 4096;
+        let hbase = 0x7000_0000u64;
+        let heap0 = Some((hbase, (heap_mem.len() * 8) as u64, heap_mem.as_ptr() as usize));
+        root.set_descriptor(0, cbv_ring.gpu_va).unwrap();
+        root.set_table(1, hbase).unwrap();
+
+        let vs_acc = ComputeAccess {
+            uav_slots: Some(Vec::new()),
+            read_slots: Some(vec![ComputeBind::RootVa { param: 0 }]),
+            bounded_read_slots: vec![ComputeBind::RootVa { param: 0 }],
+            unbounded_srv_classes: 0,
+            uav_classes: 0,
+            read_classes: READS_BUF,
+            uav_srv_classes: 0,
+            heap_indexed_or_unknown: false,
+            touches_textures: false,
+            msc_refined: true,
+            msc_exact_classes: READS_BUF,
+        };
+        let ps_acc = ComputeAccess {
+            uav_slots: Some(Vec::new()),
+            read_slots: Some(vec![ComputeBind::TableEntry { param: 1, byte_offset: 0 }]),
+            bounded_read_slots: vec![ComputeBind::TableEntry { param: 1, byte_offset: 0 }],
+            unbounded_srv_classes: 0,
+            uav_classes: 0,
+            read_classes: READS_BUF,
+            uav_srv_classes: 0,
+            heap_indexed_or_unknown: false,
+            touches_textures: false,
+            msc_refined: true,
+            msc_exact_classes: READS_BUF,
+        };
+        let vs_plans = StageSlotPlans::from_access(&vs_acc);
+        let ps_plans = StageSlotPlans::from_access(&ps_acc);
+        assert!(vs_plans.matches_access(&vs_acc));
+        assert!(ps_plans.matches_access(&ps_acc));
+
+        let mut cache = GfxBindCache::default();
+        let mut va_cache = BufVaCache::new();
+        let mut tex_cache = TexIdCache::new();
+        let mut scratch = Vec::new();
+        let mut vbs = [(0u64, 0u32, 0u32); MAX_VERTEX_SLOTS as usize];
+        vbs[0] = (mega_vb.gpu_va, 4096, 32);
+
+        // Draw 1: cold populate all 3 stages.
+        let bg = res_buf_gen();
+        let tg = res_tex_gen();
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.vs, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            1, &vs_acc, &vs_plans, false, &root, heap0, hbase, bg, tg, true, false, false,
+        );
+        CommandList::resolve_gfx_ia_cached(
+            &mut cache.ia, &mut cache.prev_exact, &mut va_cache,
+            1, false, false, false, false, Some(&[]), true, &vbs, None, None, bg,
+        );
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            1, &ps_acc, &ps_plans, false, &root, heap0, hbase, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.vs.exact, vec![cbv_key]);
+        assert_eq!(cache.ia.exact, vec![vb_key]);
+        assert_eq!(cache.ps.exact, vec![ps_key]);
+        let (vs_g1, ia_g1, ps_g1) = (cache.vs.exact_gen, cache.ia.exact_gen, cache.ps.exact_gen);
+        assert!(vs_g1 >= 1 && ia_g1 >= 1 && ps_g1 >= 1);
+
+        // Draw 2: shift BOTH VB offset (+16 KiB inside `mega_vb`) AND VS root CBV offset
+        // (+32 KiB inside `cbv_ring`), keeping PS untouched.
+        // - PS hits zero-copy `tokens_match` (gen unchanged).
+        // - VS and IA miss tokens, resolve LOCK-FREE via `BufVaCache::hot` to the SAME
+        //   resource keys, so `vs_gen` and `ia_gen` ALSO remain unchanged!
+        root.set_descriptor(0, cbv_ring.gpu_va + 32 * 1024).unwrap();
+        vbs[0].0 = mega_vb.gpu_va + 16 * 1024;
+        // Hold `with_resource_registry` read lock only to assert zero deadlock; lock-free
+        // path doesn't even touch it.
+        let _ = with_resource_registry(|_| ());
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.vs, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            1, &vs_acc, &vs_plans, false, &root, heap0, hbase, bg, tg, true, false, false,
+        );
+        CommandList::resolve_gfx_ia_cached(
+            &mut cache.ia, &mut cache.prev_exact, &mut va_cache,
+            1, false, false, false, false, Some(&[]), true, &vbs, None, None, bg,
+        );
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            1, &ps_acc, &ps_plans, false, &root, heap0, hbase, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.vs.exact, vec![cbv_key]);
+        assert_eq!(cache.ia.exact, vec![vb_key]);
+        assert_eq!(cache.ps.exact, vec![ps_key]);
+        assert_eq!(cache.vs.exact_gen, vs_g1, "same mega-buffer at new offset must not bump vs.exact_gen");
+        assert_eq!(cache.ia.exact_gen, ia_g1, "same mega-VB at new offset must not bump ia.exact_gen");
+        assert_eq!(cache.ps.exact_gen, ps_g1, "unchanged PS table must hit cache without bumping ps.exact_gen");
+
+        // Draw 3: switch VS root CBV to a DIFFERENT buffer (`ps_buf`) -> `vs.exact_gen` MUST bump,
+        // while `ia.exact_gen` and `ps.exact_gen` remain unchanged!
+        root.set_descriptor(0, ps_buf.gpu_va).unwrap();
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.vs, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            1, &vs_acc, &vs_plans, false, &root, heap0, hbase, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.vs.exact, vec![ps_key]);
+        assert_ne!(cache.vs.exact_gen, vs_g1, "different resolved resource must bump vs.exact_gen");
+        assert_eq!(cache.ia.exact_gen, ia_g1);
+        assert_eq!(cache.ps.exact_gen, ps_g1);
     }
 }

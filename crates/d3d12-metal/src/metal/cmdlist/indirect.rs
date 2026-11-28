@@ -1,6 +1,5 @@
 //! `ExecuteIndirect`, GPU ICB batching & expansion, and ICB scratch/param allocation.
 
-use super::exact_binds::mark_and_extend_unique;
 use super::opts::{
     barrier_masks, icb_reuse_enabled, ios_icb_pass_cap, legacy_barriers, IOS_ICB_PASS_SPLITS,
 };
@@ -932,23 +931,16 @@ impl CommandList {
                     if self.opts.opt_gfx_desc_table_exact {
                         self.rp_sync.enc_pre_raster_unbounded_classes |= meta.pre_unb;
                         self.rp_sync.enc_pre_raster_unb_hk |= meta.pre_unb_hk;
-                        mark_and_extend_unique(
-                            &meta.pre_exact,
-                            &mut self.rp_sync.enc_pre_raster_exact_res,
-                        );
+                        self.rp_sync.extend_enc_pre_exact(&meta.pre_exact);
                         self.rp_sync.enc_ps_unbounded_classes |= meta.ps_unb;
                         self.rp_sync.enc_ps_unb_hk |= meta.ps_unb_hk;
-                        mark_and_extend_unique(&meta.ps_exact, &mut self.rp_sync.enc_ps_exact_res);
+                        self.rp_sync.extend_enc_ps_exact(&meta.ps_exact);
                     }
                     if meta.writes_uav && self.opts.opt_rp_split_exact_keep {
                         if meta.uav_unb {
                             self.rp_sync.enc_uav_write_unbounded = true;
                         } else {
-                            for &r in &meta.uav_exact {
-                                if !self.rp_sync.enc_uav_write_exact_res.contains(&r) {
-                                    self.rp_sync.enc_uav_write_exact_res.push(r);
-                                }
-                            }
+                            self.rp_sync.extend_enc_uav_exact(&meta.uav_exact);
                         }
                     }
                     self.record_gfx_draw_uav_writes(
@@ -1611,6 +1603,7 @@ impl CommandList {
                     || self.opts.opt_cs_fast_bind_exact)
                     && !pso.access.heap_indexed_or_unknown;
                 let va_cache = &mut *self.binds.buf_va_cache;
+                let tex_cache = &mut *self.binds.tex_id_cache;
                 let compute_root = &self.compute_root;
                 let heap0 = self.heap0_cpu;
                 let (uav_exact, full_read_exact, bounded_read_exact) = if !non_const_patch {
@@ -1619,6 +1612,7 @@ impl CommandList {
                             Self::resolve_slots_with_reg(
                                 reg,
                                 va_cache,
+                                tex_cache,
                                 s,
                                 compute_root,
                                 heap0,
@@ -1630,6 +1624,7 @@ impl CommandList {
                             Self::resolve_slots_with_reg(
                                 reg,
                                 va_cache,
+                                tex_cache,
                                 s,
                                 compute_root,
                                 heap0,
@@ -1643,6 +1638,7 @@ impl CommandList {
                             Self::resolve_slots_with_reg(
                                 reg,
                                 va_cache,
+                                tex_cache,
                                 &pso.access.bounded_read_slots,
                                 compute_root,
                                 heap0,

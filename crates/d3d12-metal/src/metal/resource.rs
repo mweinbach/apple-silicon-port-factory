@@ -218,34 +218,56 @@ impl BufVaCache {
 
     #[inline(always)]
     fn page_slot(va: u64) -> usize {
-        (((va >> 12) ^ (va >> 21)) as usize) & 511
+        // 16 KiB Apple Silicon page granularity (4x wider coverage per slot than 4 KiB
+        // while keeping O(1) direct-mapped lookup before any victim scan).
+        (((va >> 14) ^ (va >> 23)) as usize) & 511
     }
 
     #[inline(always)]
-    fn lookup(&mut self, buf_gen: u64, va: u64) -> Option<(u64, u64, usize)> {
-        if buf_gen == 0 {
-            return None;
+    fn insert_mru(&mut self, buf_gen: u64, entry: BufVaEntry) {
+        for e in &self.mru {
+            if e.gen == buf_gen && e.key == entry.key && e.start == entry.start && e.end == entry.end {
+                return;
+            }
         }
-        // Fast 1-entry MRU front check for consecutive slots into the same buffer
-        // (even across 64 KiB page boundaries) on the same cache line as `mru_cursor`.
-        let l = self.last;
-        if l.gen == buf_gen && va >= l.start && va < l.end {
-            return Some((l.start, l.end, l.key));
-        }
-        // Check O(1) direct-mapped page table before the 4-entry collision MRU.
-        let p = self.page[Self::page_slot(va)];
-        if p.gen == buf_gen && va >= p.start && va < p.end {
-            self.last = p;
-            return Some((p.start, p.end, p.key));
-        }
+        self.mru[self.mru_cursor & 3] = entry;
+        self.mru_cursor = self.mru_cursor.wrapping_add(1);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lookup_mru(&mut self, buf_gen: u64, va: u64, slot: usize) -> Option<(u64, u64, usize)> {
+        // 4-entry victim/mega-buffer fallback only on page miss; promotes hit into
+        // `page[slot]` so subsequent lookups to this 16 KiB page hit in O(1).
         for e in &self.mru {
             if e.gen == buf_gen && va >= e.start && va < e.end {
                 let hit = *e;
                 self.last = hit;
+                self.page[slot] = hit;
                 return Some((hit.start, hit.end, hit.key));
             }
         }
         None
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup(&mut self, buf_gen: u64, va: u64) -> Option<(u64, u64, usize)> {
+        if buf_gen == 0 {
+            return None;
+        }
+        // Fast 1-entry MRU front check for consecutive slots into the same buffer.
+        let l = self.last;
+        if l.gen == buf_gen && va >= l.start && va < l.end {
+            return Some((l.start, l.end, l.key));
+        }
+        // O(1) direct-mapped 16 KiB page table FIRST (single array load, zero loops).
+        let slot = Self::page_slot(va);
+        let p = self.page[slot];
+        if p.gen == buf_gen && va >= p.start && va < p.end {
+            self.last = p;
+            return Some((p.start, p.end, p.key));
+        }
+        self.lookup_mru(buf_gen, va, slot)
     }
 
     #[inline(always)]
@@ -258,14 +280,74 @@ impl BufVaCache {
         let slot = Self::page_slot(va);
         let prev = self.page[slot];
         self.page[slot] = entry;
-        // Spill displaced live entry into the 4-entry MRU so hash collisions stay hot.
-        if prev.gen == buf_gen
-            && prev.key != key
-            && !self.mru.iter().any(|e| e.gen == buf_gen && e.start == prev.start && e.end == prev.end)
-        {
-            self.mru[self.mru_cursor & 3] = prev;
-            self.mru_cursor = self.mru_cursor.wrapping_add(1);
+        if prev.gen == buf_gen && prev.key != key {
+            self.insert_mru(buf_gen, prev);
         }
+        // Keep >= 64 KiB multi-page buffers (upload rings, VBs/IBs) resident in the
+        // 4-entry fallback so brand-new 16 KiB pages resolve lock-free on first touch.
+        if end.saturating_sub(start) >= (1 << 16) {
+            self.insert_mru(buf_gen, entry);
+        }
+    }
+}
+
+/// Per-command-list direct-mapped cache of `MTLResourceID -> Resource key`,
+/// invalidated in O(1) whenever [`ResRegistry::tex_gen`] changes.
+#[derive(Clone, Copy)]
+struct TexIdEntry {
+    id: u64,
+    key: usize,
+    gen: u64,
+}
+
+impl TexIdEntry {
+    const EMPTY: Self = Self { id: 0, key: 0, gen: 0 };
+}
+
+pub(crate) struct TexIdCache {
+    last: TexIdEntry,
+    slots: [TexIdEntry; 512],
+}
+
+impl TexIdCache {
+    pub(crate) const fn new() -> Self {
+        Self { last: TexIdEntry::EMPTY, slots: [TexIdEntry::EMPTY; 512] }
+    }
+
+    pub(crate) fn new_boxed() -> Box<Self> {
+        Box::new(Self::new())
+    }
+
+    #[inline(always)]
+    fn slot(id: u64) -> usize {
+        (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup(&mut self, tex_gen: u64, id: u64) -> Option<usize> {
+        if tex_gen == 0 || id == 0 {
+            return None;
+        }
+        let l = self.last;
+        if l.gen == tex_gen && l.id == id {
+            return Some(l.key);
+        }
+        let s = self.slots[Self::slot(id)];
+        if s.gen == tex_gen && s.id == id {
+            self.last = s;
+            return Some(s.key);
+        }
+        None
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert(&mut self, tex_gen: u64, id: u64, key: usize) {
+        if tex_gen == 0 || id == 0 {
+            return;
+        }
+        let entry = TexIdEntry { id, key, gen: tex_gen };
+        self.last = entry;
+        self.slots[Self::slot(id)] = entry;
     }
 }
 
@@ -277,9 +359,13 @@ pub struct ResRegistry {
     tex_ids: HashMap<u64, usize, BuildHasherDefault<U64MixHasher>>,
     /// Globally unique generation stamped on every `buffers` mutation (0 = empty/unmodified).
     buf_gen: u64,
+    /// Globally unique generation stamped on every `tex_ids` mutation (0 = empty/unmodified).
+    tex_gen: u64,
 }
 
 static RES_REGISTRY_GEN: AtomicU64 = AtomicU64::new(1);
+static RES_BUF_GEN: AtomicU64 = AtomicU64::new(1);
+static RES_TEX_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
 pub fn res_registry_gen() -> u64 {
@@ -287,11 +373,36 @@ pub fn res_registry_gen() -> u64 {
 }
 
 #[inline]
+pub(crate) fn res_buf_gen() -> u64 {
+    RES_BUF_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn res_tex_gen() -> u64 {
+    RES_TEX_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
 fn bump_res_registry_gen() -> u64 {
     RES_REGISTRY_GEN.fetch_add(1, Ordering::Release).wrapping_add(1)
 }
 
+#[inline]
+fn bump_res_buf_gen() -> u64 {
+    RES_BUF_GEN.fetch_add(1, Ordering::Release).wrapping_add(1)
+}
+
+#[inline]
+fn bump_res_tex_gen() -> u64 {
+    RES_TEX_GEN.fetch_add(1, Ordering::Release).wrapping_add(1)
+}
+
 impl ResRegistry {
+    #[inline(always)]
+    pub(crate) fn buf_gen(&self) -> u64 {
+        self.buf_gen
+    }
+
     fn recompute_max_end(&mut self, from: usize) {
         let mut cur = if from > 0 { self.buffers[from - 1].max_end } else { 0 };
         for b in &mut self.buffers[from..] {
@@ -310,7 +421,8 @@ impl ResRegistry {
         }
         self.buffers.insert(idx, BufRange { start, end, max_end: end, key });
         self.recompute_max_end(idx);
-        self.buf_gen = bump_res_registry_gen();
+        self.buf_gen = bump_res_buf_gen();
+        bump_res_registry_gen();
     }
 
     fn remove_buffer(&mut self, start: u64, key: usize) {
@@ -325,7 +437,8 @@ impl ResRegistry {
             if self.buffers[i].key == key {
                 self.buffers.remove(i);
                 self.recompute_max_end(i);
-                self.buf_gen = bump_res_registry_gen();
+                self.buf_gen = bump_res_buf_gen();
+                bump_res_registry_gen();
                 break;
             }
         }
@@ -342,6 +455,7 @@ impl ResRegistry {
     #[inline]
     pub(crate) fn insert_tex_id(&mut self, id: u64, key: usize) {
         if self.tex_ids.insert(id, key) != Some(key) {
+            self.tex_gen = bump_res_tex_gen();
             bump_res_registry_gen();
         }
     }
@@ -349,6 +463,7 @@ impl ResRegistry {
     #[inline]
     fn remove_tex_id(&mut self, id: u64) {
         if self.tex_ids.remove(&id).is_some() {
+            self.tex_gen = bump_res_tex_gen();
             bump_res_registry_gen();
         }
     }
@@ -536,6 +651,18 @@ impl ResRegistry {
     #[inline]
     pub fn lookup_texture_id(&self, id: u64) -> Option<usize> {
         self.tex_ids.get(&id).copied()
+    }
+
+    /// Resolve a texture view's `gpuResourceID._impl` using a per-command-list [`TexIdCache`].
+    #[inline]
+    pub(crate) fn lookup_texture_id_cached(&self, cache: &mut TexIdCache, id: u64) -> Option<usize> {
+        let tg = self.tex_gen;
+        if let Some(rk) = cache.lookup(tg, id) {
+            return Some(rk);
+        }
+        let rk = self.tex_ids.get(&id).copied()?;
+        cache.insert(tg, id, rk);
+        Some(rk)
     }
 }
 
@@ -858,8 +985,14 @@ pub fn texture_descriptor(desc: &ResourceDesc, extra_usage: MTLTextureUsage) -> 
     // PixelFormatView disables lossless compression, and Metal needs it only
     // for views that change the pixel layout: sRGB/linear casts don't, and
     // the members of a D3D12 typeless colour family share one layout.
-    // Depth/stencil resources keep it for plane and depth-as-colour views.
-    if allow_depth || fi.has_stencil() || fmt == MTLPixelFormat::Depth32Float_Stencil8 {
+    // Depth/stencil resources keep it for plane and depth-as-colour views,
+    // and typeless BC resources (which never have lossless framebuffer
+    // compression) keep it for signed/unsigned/float casts (e.g. BC4/5/6H).
+    if allow_depth
+        || fi.has_stencil()
+        || fmt == MTLPixelFormat::Depth32Float_Stencil8
+        || (fi.block_w > 1 && fi.num == format::Num::Typeless)
+    {
         usage |= MTLTextureUsage::PixelFormatView;
     }
     td.setUsage(usage);
@@ -2117,5 +2250,63 @@ mod tests {
         out.clear();
         assert!(reg.push_buffer_va_cached(&mut cache_b, 0x20_0100, &mut out));
         assert_eq!(out, vec![202]);
+    }
+
+    #[test]
+    fn buf_va_hot_array_and_tex_id_cache_isolate_buf_and_tex_gens() {
+        let mut reg = ResRegistry::default();
+        let mut va_cache = BufVaCache::new();
+        let mut tex_cache = TexIdCache::new();
+
+        // Insert 4 distinct mega-buffers (16 MiB each) and prime `va_cache`.
+        for i in 0..4u64 {
+            let base = 0x1_0000_0000 + i * 0x0200_0000;
+            reg.insert_buffer(base, base + 0x0100_0000, (i as usize + 1) * 100);
+        }
+        reg.insert_tex_id(0xAAA1, 701);
+        reg.insert_tex_id(0xAAA2, 702);
+
+        let mut out = Vec::new();
+        for i in 0..4u64 {
+            let base = 0x1_0000_0000 + i * 0x0200_0000;
+            out.clear();
+            assert!(reg.push_buffer_va_cached(&mut va_cache, base + 0x100, &mut out));
+            assert_eq!(out, vec![(i as usize + 1) * 100]);
+        }
+        assert_eq!(reg.lookup_texture_id_cached(&mut tex_cache, 0xAAA1), Some(701));
+        assert_eq!(reg.lookup_texture_id_cached(&mut tex_cache, 0xAAA2), Some(702));
+
+        let bg = reg.buf_gen;
+        let tg = reg.tex_gen;
+
+        // Every one of the 4 mega-buffers must hit lock-free at completely different
+        // offsets (> 1 MiB away, distinct 16 KiB pages!) via `BufVaCache::mru` and
+        // promote into `page[]` for O(1) follow-up hits.
+        for i in 0..4u64 {
+            let base = 0x1_0000_0000 + i * 0x0200_0000;
+            let hit = va_cache.lookup(bg, base + 0x0080_1234);
+            assert_eq!(hit, Some((base, base + 0x0100_0000, (i as usize + 1) * 100)));
+        }
+
+        // Adding a texture bumps `tex_gen` but leaves `buf_gen` intact (and vice versa).
+        reg.insert_tex_id(0xAAA3, 703);
+        assert_eq!(reg.buf_gen, bg, "texture insertion must not invalidate buf_gen");
+        assert_ne!(reg.tex_gen, tg, "texture insertion must bump tex_gen");
+        assert_eq!(tex_cache.lookup(reg.tex_gen, 0xAAA1), None, "old tex_gen must miss TexIdCache");
+        assert!(
+            va_cache.lookup(reg.buf_gen, 0x1_0000_0000 + 0x0040_0000).is_some(),
+            "BufVaCache must remain hot across texture streaming"
+        );
+
+        let tg2 = reg.tex_gen;
+        assert_eq!(reg.lookup_texture_id_cached(&mut tex_cache, 0xAAA1), Some(701));
+        assert_eq!(tex_cache.lookup(tg2, 0xAAA1), Some(701));
+        reg.insert_buffer(0x9_0000_0000, 0x9_0010_0000, 999);
+        assert_eq!(reg.tex_gen, tg2, "buffer insertion must not invalidate tex_gen");
+        assert_eq!(
+            tex_cache.lookup(reg.tex_gen, 0xAAA1),
+            Some(701),
+            "TexIdCache must remain hot across buffer allocations"
+        );
     }
 }

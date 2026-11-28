@@ -23,22 +23,70 @@ const MAX_BOUNDED_ARRAY: u32 = 128;
 pub const READS_TEX: u8 = 1;
 pub const READS_BUF: u8 = 2;
 
+/// Fast Horspool substring search for a fixed non-empty needle (avoids byte-by-byte
+/// `slice::windows(24)` scanning over tens/hundreds of KiB `.metallib` blobs).
+#[inline]
+fn find_bytes_horspool(haystack: &[u8], needle: &[u8], skip: &[usize; 256]) -> Option<usize> {
+    let n = needle.len();
+    let h = haystack.len();
+    if n == 0 || h < n {
+        return None;
+    }
+    let last = n - 1;
+    let last_byte = needle[last];
+    let mut i = 0usize;
+    let limit = h - n;
+    while i <= limit {
+        let c = haystack[i + last];
+        if c == last_byte && &haystack[i..i + last] == &needle[..last] {
+            return Some(i);
+        }
+        i += skip[c as usize];
+    }
+    None
+}
+
 /// Fail-closed check on an embedded `.metallib`'s `RBUF` reflection chunk proving that
 /// MSC's `ResourceDescriptorHeap` argument buffer (`struct.res_desc_heap_ab`, `buffer(0)`)
 /// is statically marked `unused == 1` by the AIR compiler.
 pub fn metallib_res_desc_heap_unused(metallib: &[u8]) -> bool {
     const NAME: &[u8] = b"struct.res_desc_heap_ab\0";
-    if !metallib.starts_with(b"MTLB") {
+    const NAME_SKIP: [usize; 256] = {
+        let mut t = [NAME.len(); 256];
+        let mut i = 0;
+        while i + 1 < NAME.len() {
+            t[NAME[i] as usize] = NAME.len() - 1 - i;
+            i += 1;
+        }
+        t
+    };
+    if !metallib.starts_with(b"MTLB") || metallib.len() < 4 + 27 + NAME.len() {
         return false;
     }
-    if metallib.windows(NAME.len()).filter(|w| *w == NAME).count() != 1 {
-        return false;
+    // `RBUF` sits near the end of `.metallib` containers; scanning backwards for
+    // `b"RBUF"` and validating the 27-byte FlatBuffer header first rejects
+    // negative cases before scanning the leading AIR bitcode bytes.
+    let mut rbuf_pos = None;
+    let mut i = metallib.len() - 4;
+    loop {
+        if metallib[i] == b'R'
+            && metallib[i + 1] == b'B'
+            && metallib[i + 2] == b'U'
+            && metallib[i + 3] == b'F'
+        {
+            rbuf_pos = Some(i);
+            break;
+        }
+        if i == 0 {
+            break;
+        }
+        i -= 1;
     }
-    let Some(rbuf_pos) = metallib.windows(4).rposition(|w| w == b"RBUF") else {
+    let Some(rbuf_pos) = rbuf_pos else {
         return false;
     };
     let tail = &metallib[rbuf_pos..];
-    let Some(rpos) = tail.windows(NAME.len()).position(|w| w == NAME) else {
+    let Some(rpos) = find_bytes_horspool(tail, NAME, &NAME_SKIP) else {
         return false;
     };
     if rpos < 27 {
@@ -49,8 +97,46 @@ pub fn metallib_res_desc_heap_unused(metallib: &[u8]) -> bool {
     //                             location_index=0u32, location_count=1u32
     //   [rpos - 16 .. rpos - 12]: vtable soffset_t (varies per shader)
     //   [rpos - 12 .. rpos]:      typename uoffset_t=8u32, name uoffset_t=4u32, strlen=23u32
-    tail[rpos - 27..rpos - 16] == [0x01, 0x02, 0x01, 0, 0, 0, 0, 1, 0, 0, 0]
-        && tail[rpos - 12..rpos] == [8, 0, 0, 0, 4, 0, 0, 0, 23, 0, 0, 0]
+    if tail[rpos - 27..rpos - 16] != [0x01, 0x02, 0x01, 0, 0, 0, 0, 1, 0, 0, 0]
+        || tail[rpos - 12..rpos] != [8, 0, 0, 0, 4, 0, 0, 0, 23, 0, 0, 0]
+    {
+        return false;
+    }
+    // Fail closed if `NAME` appears more than once anywhere in the `.metallib`
+    // (either after `rpos` in `tail` or in the prefix before `rbuf_pos`).
+    if find_bytes_horspool(&tail[rpos + 1..], NAME, &NAME_SKIP).is_some() {
+        return false;
+    }
+    let prefix_end = (rbuf_pos + NAME.len() - 1).min(metallib.len());
+    if find_bytes_horspool(&metallib[..prefix_end], NAME, &NAME_SKIP)
+        .is_some_and(|p| p != rbuf_pos + rpos)
+    {
+        return false;
+    }
+    true
+}
+
+/// Process-wide cache of [`metallib_res_desc_heap_unused`] keyed by `CompiledShader::key`
+/// (skipping when `key == 0`, e.g. synthetic test shaders).
+#[inline]
+pub(crate) fn cached_metallib_res_desc_heap_unused(sh: &CompiledShader) -> bool {
+    if sh.key == 0 {
+        return metallib_res_desc_heap_unused(&sh.metallib);
+    }
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    static CACHE: OnceLock<RwLock<HashMap<u128, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    if let Some(&v) = cache.read().unwrap().get(&sh.key) {
+        return v;
+    }
+    let v = metallib_res_desc_heap_unused(&sh.metallib);
+    let mut g = cache.write().unwrap();
+    if g.len() >= 32_768 {
+        g.clear();
+    }
+    g.insert(sh.key, v);
+    v
 }
 
 /// One entry of Metal Shader Converter's `"UsedResources"` reflection array.
@@ -817,7 +903,7 @@ impl ShaderStageSummary {
 
         let ru_opt = msc_resource_usages(sh);
         let used_resources = msc_used_resources(sh.reflection.json.as_str());
-        let res_desc_heap_unused = metallib_res_desc_heap_unused(&sh.metallib);
+        let res_desc_heap_unused = cached_metallib_res_desc_heap_unused(sh);
         let msc_cbv_opt = msc_stage_may_read_cbv_from_parts(
             res_desc_heap_unused,
             used_resources.as_deref(),
@@ -1212,16 +1298,15 @@ impl ComputeAccess {
                     acc.touches_textures = false;
                     acc.unbounded_srv_classes &= !READS_TEX;
                 }
-                acc.msc_exact_classes = Self::exact_classes_from_metallib(
-                    &shader.metallib,
-                    shader.reflection.json.as_str(),
+                acc.msc_exact_classes = Self::exact_classes_from_shader(
+                    shader,
                     ru,
                     stage_may_read_cbv_buffer_with(shader, dxil, rs, false),
                     rs,
                 );
             }
         }
-        let air_unused = metallib_res_desc_heap_unused(&shader.metallib)
+        let air_unused = cached_metallib_res_desc_heap_unused(shader)
             && msc_used_resources(shader.reflection.json.as_str()).is_some_and(|u| {
                 !u.is_empty()
                     || ru_opt == Some(0)
@@ -1275,6 +1360,27 @@ impl ComputeAccess {
         ec
     }
 
+    fn exact_classes_from_shader(
+        shader: &CompiledShader,
+        ru: u32,
+        fallback_has_cbv: bool,
+        rs: &RootSignature,
+    ) -> u8 {
+        if (ru & !0x3e) != 0 {
+            return READS_TEX | READS_BUF;
+        }
+        let has_cbv =
+            msc_stage_may_read_cbv_from_shader(shader, rs).unwrap_or(fallback_has_cbv);
+        let mut ec = 0u8;
+        if (ru & (2 | 32)) != 0 || has_cbv {
+            ec |= READS_BUF;
+        }
+        if (ru & 8) != 0 {
+            ec |= READS_TEX;
+        }
+        ec
+    }
+
     pub fn from_dxil_and_shader_with_opts(
         dxil: &[u8],
         rs: &RootSignature,
@@ -1292,9 +1398,8 @@ impl ComputeAccess {
                     acc.touches_textures = false;
                     acc.unbounded_srv_classes &= !READS_TEX;
                 }
-                acc.msc_exact_classes = Self::exact_classes_from_metallib(
-                    &shader.metallib,
-                    shader.reflection.json.as_str(),
+                acc.msc_exact_classes = Self::exact_classes_from_shader(
+                    shader,
                     ru,
                     stage_may_read_cbv_buffer_with(shader, dxil, rs, false),
                     rs,
@@ -1302,7 +1407,7 @@ impl ComputeAccess {
             }
         }
         let air_unused = opt_air_no_res_heap
-            && metallib_res_desc_heap_unused(&shader.metallib)
+            && cached_metallib_res_desc_heap_unused(shader)
             && msc_used_resources(shader.reflection.json.as_str())
                 .is_some_and(|u| !u.is_empty() || ru_opt == Some(0));
         if air_unused {
@@ -1492,6 +1597,14 @@ pub fn msc_stage_may_read_cbv_from_reflection(
     msc_stage_may_read_cbv_from_parts(true, Some(&used), rs)
 }
 
+fn msc_stage_may_read_cbv_from_shader(sh: &CompiledShader, rs: &RootSignature) -> Option<bool> {
+    if !cached_metallib_res_desc_heap_unused(sh) {
+        return None;
+    }
+    let used = msc_used_resources(sh.reflection.json.as_str())?;
+    msc_stage_may_read_cbv_from_parts(true, Some(&used), rs)
+}
+
 /// Whether a shader stage may read any GPU buffer via a root CBV descriptor,
 /// CBV descriptor table, or SM 6.6 `RESOURCE_HEAP_INDEXING` (`1 << 25`).
 /// When `opt_sm66` is `true`, both SM 6.5 and SM 6.6 stages whose embedded
@@ -1504,7 +1617,7 @@ pub fn stage_may_read_cbv_buffer_with(
     opt_sm66: bool,
 ) -> bool {
     let msc_cbv = if opt_sm66 {
-        msc_stage_may_read_cbv_from_reflection(&sh.metallib, sh.reflection.json.as_str(), rs)
+        msc_stage_may_read_cbv_from_shader(sh, rs)
     } else {
         None
     };
@@ -1586,7 +1699,7 @@ pub fn shader_uses_uav(sh: &CompiledShader, bytecode: &[u8], rs: &RootSignature)
             }
         }
     }
-    if !metallib_res_desc_heap_unused(&sh.metallib) {
+    if !cached_metallib_res_desc_heap_unused(sh) {
         return true;
     }
     if let Some(ru) = msc_resource_usages(sh) {
@@ -1662,7 +1775,7 @@ pub fn stage_srv_uav_classes(
     opt_v2: bool,
 ) -> u8 {
     let base = stage_reads_resources_with(sh, bytecode, opt_v2);
-    if base == 0 || !opt_v2 || !metallib_res_desc_heap_unused(&sh.metallib) {
+    if base == 0 || !opt_v2 || !cached_metallib_res_desc_heap_unused(sh) {
         return base;
     }
     let Some(used) = msc_used_resources(sh.reflection.json.as_str()) else {

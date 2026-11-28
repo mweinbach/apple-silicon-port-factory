@@ -1016,6 +1016,7 @@ impl CommandList {
             (k, None) => k,
         };
         stats::inc(&stats::c::clear_deferred);
+        self.gfx.targets_clean = false;
         self.clears.pending_clears.push(PendingClear {
             view,
             kind,

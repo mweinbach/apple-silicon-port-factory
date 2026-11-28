@@ -864,11 +864,13 @@ fn ib_tight_skips_disjoint_barriers_and_orders_true_raw_war_waw_and_blit_on_gpu(
     assert!(!l.ib.ib_obl_tight.is_empty(), "compute_clear_batch must record per-resource Dispatch obligation");
 
     let pso_unbounded_srv = Arc::new(ComputePipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_bounded.pso.clone(),
         rs: pso_bounded.rs.clone(),
         threadgroup: pso_bounded.threadgroup,
         shader: pso_bounded.shader.clone(),
         hk_profile: pso_bounded.hk_profile,
+        slot_plans: Default::default(),
         access: ComputeAccess {
             uav_slots: pso_bounded.access.uav_slots.clone(),
             read_slots: None,
@@ -951,6 +953,7 @@ fn rp_keep_write_and_smart_uav0_keep_pass_and_preserve_war_and_uav_splits_on_gpu
     let pso_no_uav = Arc::new(GraphicsPipeline::new(rs_empty.clone(), &gdesc, "g30_vs_depth").unwrap());
     assert!(!pso_no_uav.writes_uav);
     let pso_writes_uav = Arc::new(GraphicsPipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_no_uav.pso.clone(),
         rs: pso_no_uav.rs.clone(),
         raster: pso_no_uav.raster,
@@ -984,6 +987,8 @@ fn rp_keep_write_and_smart_uav0_keep_pass_and_preserve_war_and_uav_splits_on_gpu
         ps_access: pso_no_uav.ps_access.clone(),
         vs_hk_profile: pso_no_uav.vs_hk_profile,
         ps_hk_profile: pso_no_uav.ps_hk_profile,
+        vs_plans: Default::default(),
+        ps_plans: None,
         icb_desc: None,
         icb_pso: std::sync::OnceLock::new(),
     });
@@ -1436,11 +1441,13 @@ fn ib_exact_obl_skips_false_uav_and_vb_barriers_for_bindless_srv_while_ordering_
     // Model `skinning:transformCS`: exact `uav_slots` (`u0`), exact `bounded_read_slots` (`t0`),
     // `read_slots = None` due to an unbounded Buffer SRV table (`unbounded_srv_classes = READS_BUF`).
     let pso_skinning_like = Arc::new(ComputePipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_base.pso,
         rs: pso_base.rs,
         threadgroup: pso_base.threadgroup,
         shader: pso_base.shader,
         hk_profile: pso_base.hk_profile,
+        slot_plans: Default::default(),
         access: ComputeAccess {
             uav_slots: pso_base.access.uav_slots,
             read_slots: None,
@@ -2192,11 +2199,13 @@ fn barrier_tight_v2_eliminates_false_frag_to_vtx_on_kept_writes_and_generic_read
     .unwrap();
     let cs_base = ComputePipeline::new(cs_rs.clone(), &cs_dxil, "g32_v2_cs").unwrap();
     let cs_pso = Arc::new(ComputePipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: cs_base.pso,
         rs: cs_base.rs,
         threadgroup: cs_base.threadgroup,
         shader: cs_base.shader,
         hk_profile: cs_base.hk_profile,
+        slot_plans: Default::default(),
         access: ComputeAccess {
             uav_slots: cs_base.access.uav_slots,
             read_slots: None,
@@ -2626,6 +2635,7 @@ fn uav0_clear_overlap_narrows_post_clear_dispatch_wait_and_coalesces_layered_and
     )
     .unwrap();
     let pso_writes_uav = Arc::new(GraphicsPipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,
@@ -2659,6 +2669,8 @@ fn uav0_clear_overlap_narrows_post_clear_dispatch_wait_and_coalesces_layered_and
         ps_access: None,
         vs_hk_profile: pso_base.vs_hk_profile,
         ps_hk_profile: pso_base.ps_hk_profile,
+        vs_plans: Default::default(),
+        ps_plans: None,
         icb_desc: None,
         icb_pso: std::sync::OnceLock::new(),
     });

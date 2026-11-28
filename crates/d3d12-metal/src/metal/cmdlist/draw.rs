@@ -127,7 +127,9 @@ impl CommandList {
         if self.gfx.pso.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p)) {
             return;
         }
-        self.binds.gfx_bind_cache.valid = false;
+        if self.gfx.pso.as_ref().is_none_or(|c| c.rtv_formats != p.rtv_formats) {
+            self.gfx.targets_clean = false;
+        }
         self.gfx.pso = Some(p);
         self.gfx.mesh = None;
         self.gfx.dirty |= GFX_DIRTY_PSO;
@@ -143,7 +145,9 @@ impl CommandList {
         if self.gfx.mesh.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p)) {
             return;
         }
-        self.binds.gfx_bind_cache.valid = false;
+        if self.gfx.mesh.as_ref().is_none_or(|c| c.rtv_formats != p.rtv_formats) {
+            self.gfx.targets_clean = false;
+        }
         self.gfx.mesh = Some(p);
         self.gfx.pso = None;
         self.gfx.dirty |= GFX_DIRTY_PSO;
@@ -157,11 +161,14 @@ impl CommandList {
         }
         self.gfx.rtvs = rtvs;
         self.gfx.dsv = dsv;
-        if !same && self.gfx.draw_pass {
-            if self.opts.opt_rp_split_exact_keep {
-                self.gfx.had_target_rebind = true;
-            } else {
-                self.end_encoder();
+        if !same {
+            self.gfx.targets_clean = false;
+            if self.gfx.draw_pass {
+                if self.opts.opt_rp_split_exact_keep {
+                    self.gfx.had_target_rebind = true;
+                } else {
+                    self.end_encoder();
+                }
             }
         }
     }
@@ -263,6 +270,7 @@ impl CommandList {
         }
         stats::inc(&stats::c::disc_whole);
         if !self.clears.discards.contains(&key) {
+            self.gfx.targets_clean = false;
             self.clears.discards.push(key);
         }
     }
@@ -427,6 +435,16 @@ impl CommandList {
         opening_pre_raster_reads: u8,
         pso_rtv_override: Option<&[u32]>,
     ) -> Result<(Retained<ProtocolObject<dyn MTL4RenderCommandEncoder>>, (usize, usize)), String> {
+        if pso_rtv_override.is_none() && self.gfx.targets_clean {
+            if let (Encoder::Render(e), true) = (&self.enc, self.gfx.draw_pass) {
+                if !self.rp_sync.rp_kept_writes.is_empty()
+                    && self.rp_sync.rp_kept_writes.iter().any(|kw| kw.eff_s1 == 0)
+                {
+                    self.rp_sync.rp_kept_later_draw = true;
+                }
+                return Ok((e.clone(), self.gfx.pass_size));
+            }
+        }
         let (rtv_buf, rtv_len) = self.effective_rtvs_for(pso_rtv_override);
         let rtvs = &rtv_buf[..rtv_len];
         let dsv = self.gfx.dsv.filter(|v| v.resource != 0);
@@ -456,16 +474,26 @@ impl CommandList {
                     if std::mem::replace(&mut self.gfx.had_target_rebind, false) {
                         stats::inc(&stats::c::rp_split_exact_keep);
                     }
-                    if self.rp_sync.rp_kept_writes.iter().any(|kw| kw.eff_s1 == 0) {
+                    if !self.rp_sync.rp_kept_writes.is_empty()
+                        && self.rp_sync.rp_kept_writes.iter().any(|kw| kw.eff_s1 == 0)
+                    {
                         self.rp_sync.rp_kept_later_draw = true;
+                    }
+                    if pso_rtv_override.is_none() {
+                        self.gfx.targets_clean = true;
                     }
                     return Ok((e.clone(), self.gfx.pass_size));
                 }
             } else if !same_open {
                 self.end_encoder();
             } else {
-                if self.rp_sync.rp_kept_writes.iter().any(|kw| kw.eff_s1 == 0) {
+                if !self.rp_sync.rp_kept_writes.is_empty()
+                    && self.rp_sync.rp_kept_writes.iter().any(|kw| kw.eff_s1 == 0)
+                {
                     self.rp_sync.rp_kept_later_draw = true;
+                }
+                if pso_rtv_override.is_none() {
+                    self.gfx.targets_clean = true;
                 }
                 return Ok((e.clone(), self.gfx.pass_size));
             }
@@ -648,6 +676,7 @@ impl CommandList {
             .ok_or("render encoder")?;
         e.setArgumentTable_atStages(&self.table, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
         self.gfx.draw_pass = true;
+        self.gfx.targets_clean = pso_rtv_override.is_none();
         self.gfx.open_rtvs.clear();
         self.gfx.open_rtvs.extend_from_slice(rtvs);
         self.gfx.open_dsv = dsv;

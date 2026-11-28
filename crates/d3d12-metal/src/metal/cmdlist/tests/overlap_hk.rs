@@ -634,11 +634,13 @@ fn g49_d_cs_intra_barrier_v2_class_touch_and_pure_war_uav_write_only() {
         ],
     };
     let pso_unb_buf = Arc::new(ComputePipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_raw.pso.clone(),
         rs: pso_raw.rs.clone(),
         threadgroup: pso_raw.threadgroup,
         shader: pso_raw.shader.clone(),
         hk_profile: pso_raw.hk_profile,
+        slot_plans: Default::default(),
         access: ComputeAccess {
             touches_textures: true,
             heap_indexed_or_unknown: false,
@@ -1733,11 +1735,13 @@ fn g50_d_cs_fast_bind_placed_exact_no_enc_barrier_inflation_gpu_readback() {
         ],
     };
     let pso_unb_buf = Arc::new(ComputePipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_raw.pso.clone(),
         rs: pso_raw.rs.clone(),
         shader: pso_raw.shader.clone(),
         threadgroup: pso_raw.threadgroup,
         hk_profile: pso_raw.hk_profile,
+        slot_plans: Default::default(),
         access: ComputeAccess {
             touches_textures: true,
             heap_indexed_or_unknown: false,
@@ -1977,11 +1981,13 @@ fn g50_abcd_combined_gpu_readback_and_bad_zero() {
     };
     let cs_key = cs_raw.shader.key;
     let cs_unb_pso = Arc::new(ComputePipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: cs_raw.pso.clone(),
         rs: cs_raw.rs.clone(),
         shader: cs_raw.shader.clone(),
         threadgroup: cs_raw.threadgroup,
         hk_profile: cs_raw.hk_profile,
+        slot_plans: Default::default(),
         access: ComputeAccess {
             touches_textures: true,
             heap_indexed_or_unknown: false,
@@ -2379,11 +2385,13 @@ fn g51_a_sm66_handle_kind_v2_unb_narrow_and_ro_war_and_util_clear() {
     let mut sh_unb = pso.shader.clone();
     Arc::make_mut(&mut sh_unb).key = shader_unb_buf_key;
     let pso_unb_buf = Arc::new(ComputePipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso.pso.clone(),
         rs: pso.rs.clone(),
         shader: sh_unb,
         threadgroup: pso.threadgroup,
         hk_profile: pso.hk_profile,
+        slot_plans: Default::default(),
         access: ComputeAccess {
             touches_textures: true,
             heap_indexed_or_unknown: true,
@@ -3121,7 +3129,7 @@ fn g51_d_cs_bind_intra_safe_tier1_gen_and_desc_copy_invalidation() {
             if enable_d && resource == tex_b_id {
                 let cache = &list.binds.cs_bind_cache;
                 let matches = |epoch| cache.matches_gen(
-                    cache.pso_ptr, cache.want_spans, cache.reg_gen,
+                    cache.pso_uid, cache.want_spans, cache.buf_gen, cache.tex_gen,
                     epoch, cache.root_gen, cache.heap0_base,
                 );
                 assert!(matches(cache.desc_gen));

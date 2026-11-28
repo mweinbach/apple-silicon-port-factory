@@ -394,12 +394,11 @@ impl CommandList {
                 let buf = b.buffer().ok_or("footprint source is not a buffer")?;
                 let tex = t.texture().ok_or("copy destination is not a texture")?;
                 let (mip, slice, plane) = split_subresource(t, s);
-                let fi = crate::format::info(fp.format);
+                let plane_fmt = crate::layout::plane_format(t.desc.Format, plane);
+                let plane_fi = crate::format::info(plane_fmt);
+                let fi = if fp.format != 0 { crate::format::info(fp.format) } else { plane_fi };
                 let (bw, bh) = (fi.block_w.max(1), fi.block_h.max(1));
-                let bpe = crate::format::info(crate::layout::plane_format(t.desc.Format, plane))
-                    .bytes
-                    .max(fi.bytes)
-                    .max(1) as u64;
+                let bpe = plane_fi.bytes.max(fi.bytes).max(1) as u64;
                 let b0 = bx.unwrap_or(CopyBox {
                     left: 0,
                     top: 0,
@@ -419,7 +418,12 @@ impl CommandList {
                     + (b0.left / bw) as u64 * bpe;
                 let mw = (tex.width() >> mip).max(1) as u32;
                 let mh = (tex.height() >> mip).max(1) as u32;
-                let md = if tex.textureType() == MTLTextureType::Type3D {
+                let is_3d = tex.textureType() == MTLTextureType::Type3D;
+                let is_1d = matches!(
+                    tex.textureType(),
+                    MTLTextureType::Type1D | MTLTextureType::Type1DArray
+                );
+                let md = if is_3d {
                     (tex.depth() >> mip).max(1) as u32
                 } else {
                     1
@@ -431,13 +435,24 @@ impl CommandList {
                     return Ok(());
                 }
                 let copy_rows = h.div_ceil(bh) as u64;
-                let src_image = if d <= 1 { fp.row_pitch as u64 * copy_rows } else { image };
+                let (src_bpr, src_bpi) = if is_1d {
+                    (0usize, 0usize)
+                } else if !is_3d {
+                    // For 2D/2DArray/Cube textures Metal ignores `sourceBytesPerImage`
+                    // (and recommends 0); passing 0 prevents false validation errors when
+                    // an upload buffer is tightly sized to `GetCopyableFootprints`'s
+                    // unpadded final row.
+                    (fp.row_pitch as usize, 0usize)
+                } else {
+                    let bpi = if d <= 1 { fp.row_pitch as u64 * copy_rows } else { image };
+                    (fp.row_pitch as usize, bpi as usize)
+                };
                 unsafe {
                     e.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
                         buf,
                         off as usize,
-                        fp.row_pitch as usize,
-                        src_image as usize,
+                        src_bpr,
+                        src_bpi,
                         MTLSize { width: w as usize, height: h as usize, depth: d as usize },
                         tex,
                         slice as usize,
@@ -451,15 +466,19 @@ impl CommandList {
                 let buf = b.buffer().ok_or("footprint destination is not a buffer")?;
                 let tex = t.texture().ok_or("copy source is not a texture")?;
                 let (mip, slice, plane) = split_subresource(t, s);
-                let fi = crate::format::info(fp.format);
+                let plane_fmt = crate::layout::plane_format(t.desc.Format, plane);
+                let plane_fi = crate::format::info(plane_fmt);
+                let fi = if fp.format != 0 { crate::format::info(fp.format) } else { plane_fi };
                 let (bw, bh) = (fi.block_w.max(1), fi.block_h.max(1));
-                let bpe = crate::format::info(crate::layout::plane_format(t.desc.Format, plane))
-                    .bytes
-                    .max(fi.bytes)
-                    .max(1) as u64;
+                let bpe = plane_fi.bytes.max(fi.bytes).max(1) as u64;
                 let mw = (tex.width() >> mip).max(1) as u32;
                 let mh = (tex.height() >> mip).max(1) as u32;
-                let md = if tex.textureType() == MTLTextureType::Type3D {
+                let is_3d = tex.textureType() == MTLTextureType::Type3D;
+                let is_1d = matches!(
+                    tex.textureType(),
+                    MTLTextureType::Type1D | MTLTextureType::Type1DArray
+                );
+                let md = if is_3d {
                     (tex.depth() >> mip).max(1) as u32
                 } else {
                     1
@@ -488,7 +507,14 @@ impl CommandList {
                     return Ok(());
                 }
                 let copy_rows = h.div_ceil(bh) as u64;
-                let dst_image = if d <= 1 { fp.row_pitch as u64 * copy_rows } else { image };
+                let (dst_bpr, dst_bpi) = if is_1d {
+                    (0usize, 0usize)
+                } else if !is_3d {
+                    (fp.row_pitch as usize, 0usize)
+                } else {
+                    let bpi = if d <= 1 { fp.row_pitch as u64 * copy_rows } else { image };
+                    (fp.row_pitch as usize, bpi as usize)
+                };
                 unsafe {
                     e.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
                         tex,
@@ -498,8 +524,8 @@ impl CommandList {
                         MTLSize { width: w as usize, height: h as usize, depth: d as usize },
                         buf,
                         off as usize,
-                        fp.row_pitch as usize,
-                        dst_image as usize,
+                        dst_bpr,
+                        dst_bpi,
                         plane_option(tex, plane),
                     )
                 };
@@ -1715,6 +1741,192 @@ mod tests {
                     assert_eq!(px, [x as u8 * 17, y as u8 * 29, (x ^ y) as u8 * 13, 0xA5], "RGBA8 CopyResource ({x},{y}) mismatch");
                 }
             }
+        }
+    }
+
+    /// Regression test for tight `GetCopyableFootprints` BC uploads/readbacks (unpadded last row),
+    /// `fp.format == 0` block-size fallback, `Type1D` copies, and typeless BC format views
+    /// (`BC4_TYPELESS -> BC4_SNORM`, `BC5_TYPELESS -> BC5_SNORM`, `BC6H_TYPELESS -> BC6H_SF16`,
+    /// `BC7_TYPELESS -> BC7_UNORM_SRGB`) under `MTL_DEBUG_LAYER=1`.
+    #[test]
+    fn tight_bc_and_1d_copy_texture_region_and_typeless_bc_views_on_gpu() {
+        use crate::layout::copyable_footprints;
+        use crate::metal::cmdlist::CommandAllocator;
+        use crate::metal::queue::{ListType, Queue};
+        use crate::metal::resource::Resource;
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let mk_buf = |ht: u32, size: u64| {
+            let mut hp = HeapProperties::default();
+            hp.Type = ht;
+            let d = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            Resource::new_committed(&d, &hp, MTLTextureUsage::empty(), "tight_bc_buf").unwrap()
+        };
+        let mk_tex2d = |w: u64, h: u32, mips: u16, fmt: u32| {
+            let mut hp = HeapProperties::default();
+            hp.Type = heap_type::DEFAULT;
+            let d = ResourceDesc {
+                Dimension: dim::TEXTURE2D,
+                Width: w,
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: mips,
+                Format: fmt,
+                SampleCount: 1,
+                ..Default::default()
+            };
+            Resource::new_committed(&d, &hp, MTLTextureUsage::empty(), "tight_bc_tex").unwrap()
+        };
+
+        let q = Queue::new(ListType::Direct, "tight_bc_q").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+
+        // 1) Tightly-sized `GetCopyableFootprints` round-trip for BC1 (8 B/block),
+        //    BC4 (8 B/block), BC5 (16 B/block), BC6H (16 B/block), and BC7 (16 B/block),
+        //    including non-multiple-of-4 sub-mips (12x12 -> 6x6 -> 3x3 -> 1x1) where
+        //    the final row is unpadded (< row_pitch) AND `fp.format == 0` fallback.
+        let bc_formats = [71u32, 80, 83, 95, 98]; // BC1_UNORM, BC4_UNORM, BC5_UNORM, BC6H_UF16, BC7_UNORM
+        for (fi_idx, &fmt) in bc_formats.iter().enumerate() {
+            let tex = mk_tex2d(12, 12, 4, fmt);
+            let (layouts, total_bytes) = copyable_footprints(&tex.desc, 0, 4, 0).unwrap();
+            let up = mk_buf(heap_type::UPLOAD, total_bytes);
+            let rb = mk_buf(heap_type::READBACK, total_bytes);
+            let mut expected = vec![0u8; total_bytes as usize];
+            for (mip, lay) in layouts.iter().enumerate() {
+                for row in 0..lay.num_rows as usize {
+                    let row_off = lay.footprint.offset as usize + row * lay.footprint.row_pitch as usize;
+                    for b in 0..lay.row_size as usize {
+                        expected[row_off + b] = ((fi_idx * 37 + mip * 19 + row * 13 + b * 7 + 1) & 0xFF) as u8;
+                    }
+                }
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(expected.as_ptr(), up.cpu_ptr().unwrap() as *mut u8, total_bytes as usize);
+            }
+
+            list.begin(&alloc).unwrap();
+            for (mip, lay) in layouts.iter().enumerate() {
+                let mut fp_up = lay.footprint;
+                if mip % 2 == 1 {
+                    // Exercise `fp.format == 0` block-size fallback on odd mips.
+                    fp_up.format = 0;
+                }
+                list.copy_texture_region(
+                    CopyLoc::Subresource(&tex, mip as u32),
+                    [0, 0, 0],
+                    CopyLoc::Footprint(&up, fp_up),
+                    None,
+                )
+                .unwrap();
+            }
+            for (mip, lay) in layouts.iter().enumerate() {
+                let mut fp_rb = lay.footprint;
+                if mip % 2 == 1 {
+                    fp_rb.format = 0;
+                }
+                list.copy_texture_region(
+                    CopyLoc::Footprint(&rb, fp_rb),
+                    [0, 0, 0],
+                    CopyLoc::Subresource(&tex, mip as u32),
+                    None,
+                )
+                .unwrap();
+            }
+            list.close().unwrap();
+            let _ = q.execute_command_lists(&mut [&mut list]);
+            q.wait_idle();
+            alloc.reset();
+
+            unsafe {
+                let got_ptr = rb.cpu_ptr().unwrap() as *const u8;
+                for (mip, lay) in layouts.iter().enumerate() {
+                    for row in 0..lay.num_rows as usize {
+                        let row_off = lay.footprint.offset as usize + row * lay.footprint.row_pitch as usize;
+                        let got = std::slice::from_raw_parts(got_ptr.add(row_off), lay.row_size as usize);
+                        let exp = &expected[row_off..row_off + lay.row_size as usize];
+                        assert_eq!(got, exp, "BC fmt {fmt} mip {mip} row {row} mismatch");
+                    }
+                }
+            }
+        }
+
+        // 2) Typeless BC textures allow signed/unsigned/float/sRGB views under `MTL_DEBUG_LAYER=1`.
+        let typeless_views = [
+            (79u32, MTLPixelFormat::BC4_RSnorm),    // BC4_TYPELESS -> BC4_SNORM
+            (82u32, MTLPixelFormat::BC5_RGSnorm),   // BC5_TYPELESS -> BC5_SNORM
+            (94u32, MTLPixelFormat::BC6H_RGBFloat), // BC6H_TYPELESS -> BC6H_SF16
+            (97u32, MTLPixelFormat::BC7_RGBAUnorm_sRGB), // BC7_TYPELESS -> BC7_UNORM_SRGB
+        ];
+        for (typeless_dxgi, view_mtl) in typeless_views {
+            let t = mk_tex2d(8, 8, 1, typeless_dxgi);
+            let v = t.texture_view(view_mtl, MTLTextureType::Type2D, (0, 1), (0, 1));
+            assert!(
+                v.is_some(),
+                "typeless BC format {typeless_dxgi} must create view {view_mtl:?} cleanly"
+            );
+        }
+
+        // 3) `Type1D` tight `GetCopyableFootprints` copy round-trip under `MTL_DEBUG_LAYER=1`.
+        let mut hp_def = HeapProperties::default();
+        hp_def.Type = heap_type::DEFAULT;
+        let tex1d = Resource::new_committed(
+            &ResourceDesc {
+                Dimension: dim::TEXTURE1D,
+                Width: 16,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: 28, // R8G8B8A8_UNORM
+                SampleCount: 1,
+                ..Default::default()
+            },
+            &hp_def,
+            MTLTextureUsage::empty(),
+            "tight_1d_tex",
+        )
+        .unwrap();
+        let (lays1d, total1d) = copyable_footprints(&tex1d.desc, 0, 1, 0).unwrap();
+        let up1d = mk_buf(heap_type::UPLOAD, total1d);
+        let rb1d = mk_buf(heap_type::READBACK, total1d);
+        let exp1d: Vec<u8> = (0..total1d as usize).map(|i| (i * 5 + 3) as u8).collect();
+        unsafe {
+            std::ptr::copy_nonoverlapping(exp1d.as_ptr(), up1d.cpu_ptr().unwrap() as *mut u8, total1d as usize);
+        }
+        list.begin(&alloc).unwrap();
+        list.copy_texture_region(
+            CopyLoc::Subresource(&tex1d, 0),
+            [0, 0, 0],
+            CopyLoc::Footprint(&up1d, lays1d[0].footprint),
+            None,
+        )
+        .unwrap();
+        list.copy_texture_region(
+            CopyLoc::Footprint(&rb1d, lays1d[0].footprint),
+            [0, 0, 0],
+            CopyLoc::Subresource(&tex1d, 0),
+            None,
+        )
+        .unwrap();
+        list.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut list]);
+        q.wait_idle();
+        alloc.reset();
+        unsafe {
+            let got1d = std::slice::from_raw_parts(rb1d.cpu_ptr().unwrap() as *const u8, total1d as usize);
+            assert_eq!(got1d, exp1d.as_slice(), "Type1D tight CopyTextureRegion mismatch");
         }
     }
 }
