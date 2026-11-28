@@ -53,6 +53,11 @@ cargo opsdb -- aot-prewarm /path/to/Game/Game.exe --aot-dir /custom/cache --max-
 
 # Equivalent direct port-runner invocation
 cargo runner -- --pe /path/to/Game/Game.exe --prewarm-aot
+
+# Measure combined static per-module AOT mapping + runtime AOT hit rate and residuals
+cargo opsdb -- aot-coverage /path/to/Game/ --report-json report.json --frame-breakdown breakdown.json --aot-dir /custom/cache
+cargo opsdb -- aot-coverage /path/to/Game/ --report-json report.json --strict --json
+# Add --strict-arm64 to also fail on linear-.pdata non-Arm64 lowering residuals
 ```
 Default cache directory: `~/Library/Caches/port-factory/aot` (override with `PORT_AOT_DIR`; reads
 legacy `~/Library/Caches/aw2-port/aot` as a fallback when no env override is set).

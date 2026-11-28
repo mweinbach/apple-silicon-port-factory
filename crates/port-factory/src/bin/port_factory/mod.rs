@@ -81,6 +81,8 @@ pub fn usage() -> ! {
                                                 Generate a standalone, zero-dependency embeddable Rust crate\n\
            aot-prewarm [PE_FILE] [--manifest FILE] [--game-dir DIR] [--aot-dir DIR] [--max-funcs N]\n\
                                                 Offline-precompile relocatable ARM64 .aot block caches via port-runner\n\
+           aot-coverage [PE_OR_GAME_DIR...] [--report-json FILE] [--frame-breakdown FILE] [--aot-dir DIR] [--only SUBSTR] [--max-residuals N] [--strict] [--strict-arm64] [--json]\n\
+                                                Report per-module static AOT-mapped % + grouped residuals and runtime AOT-hit % + fallback/JIT residuals\n\
            aot-static-obj [PE_OR_AOT] --out <DIR_OR_O> [--platform ios|ios-sim|macos] [--manifest FILE] [--game-dir DIR] [--max-funcs N]\n\
                                                 Compile PE or v5 .aot into Apple-signed ARM64 Mach-O .aot.o object(s) (zero MAP_JIT)\n\
            ios-bundle <PE_OR_DIR_OR_TOML> --out <PATH.app|PATH.ipa> [--target device|sim] [--title NAME] [--bundle-id ID] [--exe NAME] [--manifest FILE] [--release] [--deployment-target 17.0] [--no-static-aot] [--aot-max-funcs N] [--extra-aot-obj FILE.o] [--no-precompile-shaders] [--bundle-shader-cache [DIR]] [--optimize-storage none|lossless|high|compact] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--opt-jobs N] [--opt-dry-run] [--sign ID] [--provisioning-profile FILE] [--xcode-project]\n\
