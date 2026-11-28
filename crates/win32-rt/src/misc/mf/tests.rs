@@ -5609,10 +5609,102 @@ fn media_session_preserves_pending_eos_marker_across_pause_and_resume() {
         for p in [
             topo1, src1, pd1, sd1, act1, cb1,
             topo2, src2, pd2, sd2, act2, cb2,
-            mt,
         ] {
             com_call_release(p);
         }
+
+        // Case 2: Calling Start(VT_EMPTY) in-place while ALREADY Started (no Pause) after
+        // source EOS and EOS-marker placement must likewise preserve the pending drain state,
+        // deliver [0xF1], recognize the marker, promote topo2, deliver [0xF2], and end cleanly.
+        {
+            let (cb1, log1) = make_grabber_callback();
+            let (cb2, log2) = make_grabber_callback();
+            let (topo1, src1, pd1, sd1, act1) = build_single_stream_topology(
+                mt,
+                cb1,
+                vec![make_sample_with_bytes(&[0xF1], 0, 500_000, 100_000)],
+            );
+            let (topo2, src2, pd2, sd2, act2) = build_single_stream_topology(
+                mt,
+                cb2,
+                vec![make_sample_with_bytes(&[0xF2], 0, 0, 100_000)],
+            );
+
+            let mut sess: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+            let mut clk: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+            let ts = Box::into_raw(Box::new(PauseResumeTs {
+                vtbl_ts: vtbl_ts.as_ptr(),
+                vtbl_sink: vtbl_sink.as_ptr(),
+                refs: AtomicU32::new(1),
+                state: Mutex::new((2, 0)),
+            }));
+            assert_eq!(com_call_slot(clk, 8, ts as u64, 0, 0), S_OK);
+
+            let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+                vslot(sess, 7);
+            let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+                vslot(sess, 9);
+            let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+            assert_eq!(s_set_topo(sess, 0, topo1), S_OK);
+            assert_eq!(s_set_topo(sess, 0, topo2), S_OK);
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let topo1_stream = (*(src1 as *const TestMediaSource)).stream as *mut c_void;
+            assert_eq!(
+                com_call_slot_raw(
+                    topo1_stream,
+                    6,
+                    &[
+                        ME_END_OF_STREAM as u64,
+                        (&Guid::ZERO as *const Guid) as u64,
+                        S_OK as u32 as u64,
+                        0,
+                    ],
+                )
+                .unwrap() as HRESULT,
+                S_OK
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert_eq!(log1.0.lock().unwrap().samples.len(), 0);
+            assert_eq!(log2.0.lock().unwrap().started, 0);
+
+            // In-place Start(VT_EMPTY) while still Started (clock advances to 200_000 first so
+            // we also verify live position is preserved across the current-position restart).
+            (*ts).state.lock().unwrap().1 = 200_000;
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+            assert_eq!(log1.0.lock().unwrap().samples.len(), 0);
+
+            (*ts).state.lock().unwrap().1 = 500_000;
+            wait_for_session_event(sess, ME_SESSION_ENDED);
+
+            {
+                let g1 = log1.0.lock().unwrap();
+                assert_eq!(g1.samples.len(), 1);
+                assert_eq!(g1.samples[0].4, vec![0xF1]);
+            }
+            {
+                let g2 = log2.0.lock().unwrap();
+                assert_eq!(g2.samples.len(), 1);
+                assert_eq!(g2.samples[0].4, vec![0xF2]);
+            }
+
+            assert_eq!(s_shutdown(sess), S_OK);
+            com_call_release(clk);
+            com_call_release(ts as *mut c_void);
+            com_call_release(sess);
+            for p in [
+                topo1, src1, pd1, sd1, act1, cb1,
+                topo2, src2, pd2, sd2, act2, cb2,
+            ] {
+                com_call_release(p);
+            }
+        }
+
+        com_call_release(mt);
     }
 }
 

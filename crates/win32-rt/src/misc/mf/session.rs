@@ -1726,14 +1726,18 @@ unsafe fn spawn_pipeline_pump(
                 }
             }
 
-            // If the pump was stopped due to Pause() (not natural completion or error), preserve
-            // each route's pending EOS / marker / buffered-sample drain state on the current
-            // topology so a subsequent Start(VT_EMPTY) resume finishes draining seamlessly.
+            // If the pump was stopped early during Pause() or an in-place Start(VT_EMPTY)
+            // restart (not natural completion or fatal error), preserve each route's pending
+            // EOS / marker / buffered-sample drain state on the current topology so resuming at
+            // the current position finishes draining seamlessly.
             if !natural_end && fatal_err_hr.is_none() {
                 let mut discarded_resume: Vec<RouteResumeState> = Vec::new();
                 {
                     let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-                    if !st.shutdown && st.run_state == SessionRunState::Paused {
+                    if !st.shutdown
+                        && (st.run_state == SessionRunState::Paused
+                            || st.run_state == SessionRunState::Started)
+                    {
                         if let Some(cur) = st.current_topology.as_mut() {
                             if cur.topology == res.topo_addr {
                                 for (dst, src) in
@@ -3084,12 +3088,14 @@ unsafe fn start_current_topology_sync(
         p.stop_and_wait();
     }
 
-    // Discard saved pause/resume state on Stop -> Start or explicit VT_I8 seeks (outside the lock
-    // so COM releases never happen while holding `state`). For Paused -> Start(VT_EMPTY), keep the
-    // saved state intact until `IMFMediaSource::Start` succeeds so a failed resume doesn't drop it.
-    let is_paused_resume =
-        prev_run_state == SessionRunState::Paused && start_offset == PRESENTATION_CURRENT_POSITION;
-    if !is_paused_resume {
+    // Discard saved drain state on Stop -> Start or explicit VT_I8 seeks (outside the lock so COM
+    // releases never happen while holding `state`). For Paused -> Start(VT_EMPTY) and in-place
+    // Started -> Start(VT_EMPTY) restarts, keep the saved state intact until `IMFMediaSource::Start`
+    // succeeds so pending EOS markers and buffered samples finish draining seamlessly.
+    let is_current_pos_resume = (prev_run_state == SessionRunState::Paused
+        || prev_run_state == SessionRunState::Started)
+        && start_offset == PRESENTATION_CURRENT_POSITION;
+    if !is_current_pos_resume {
         let discarded_resume = {
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cur) = st.current_topology.as_mut() {
@@ -3137,7 +3143,7 @@ unsafe fn start_current_topology_sync(
             // stop every source and the presentation clock and commit a consistent Stopped state
             // so the session never stays Started with a running clock and no pump.
             let preserve_paused = prev_run_state == SessionRunState::Paused
-                && is_paused_resume
+                && is_current_pos_resume
                 && started_sources.is_empty()
                 && !flushed_sinks;
             if preserve_paused {
@@ -3215,7 +3221,7 @@ unsafe fn start_current_topology_sync(
         pump_sources.push(s);
     }
 
-    let initial_resume = if is_paused_resume {
+    let initial_resume = if is_current_pos_resume {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(cur) = st.current_topology.as_mut() {
             if cur.topology == topo_ptr {
