@@ -5,6 +5,7 @@
 //! [`crate::unwind`] (Rtl* functions that kernel32 forwards to ntdll).
 
 pub mod file;
+pub mod ioring;
 pub mod memory;
 pub mod module;
 pub mod process;
