@@ -344,11 +344,8 @@ pub unsafe extern "win64" fn CreateIoRing(
     }
 
     let sq_cap = round_queue_size(submission_queue_size, MAX_SQ_SIZE);
-    let cq_req = if completion_queue_size == 0 {
-        sq_cap.saturating_mul(2).min(MAX_CQ_SIZE)
-    } else {
-        completion_queue_size
-    };
+    let min_cq = sq_cap.saturating_mul(2).min(MAX_CQ_SIZE);
+    let cq_req = completion_queue_size.max(min_cq);
     let cq_cap = round_queue_size(cq_req, MAX_CQ_SIZE);
 
     let state = Arc::new(IoRingState {
@@ -508,16 +505,10 @@ pub unsafe extern "win64" fn SubmitIoRing(
     let (batch, mut reg_bufs) = {
         let mut q = ring.queues.lock().unwrap_or_else(|e| e.into_inner());
         let free_cq = ring.cq_cap.saturating_sub(q.cq.len());
-        if !q.sq.is_empty() && free_cq == 0 {
+        if q.sq.len() > free_cq {
             return IORING_E_COMPLETION_QUEUE_TOO_FULL;
         }
-        let take = q.sq.len().min(free_cq);
-        let mut batch = Vec::with_capacity(take);
-        for _ in 0..take {
-            if let Some(entry) = q.sq.pop_front() {
-                batch.push(entry);
-            }
-        }
+        let batch: Vec<SqEntry> = q.sq.drain(..).collect();
         (batch, q.registered_buffers.clone())
     };
 
@@ -850,6 +841,62 @@ mod tests {
             assert_eq!((cqe.user_data, cqe.result_code), (0x2003, S_OK));
             assert_eq!(PopIoRingCompletion(ring, &mut cqe), S_OK);
             assert_eq!((cqe.user_data, cqe.result_code), (0x2004, E_INVALIDARG));
+
+            // Partial CQ space must reject the whole batch without mutating SQ:
+            // with sq_cap=4, cq_cap=8, leave 7 unconsumed completions (free_cq=1), queue 4 reads ->
+            // SubmitIoRing must return IORING_E_COMPLETION_QUEUE_TOO_FULL with submitted=0 and keep all 4 queued.
+            for i in 0..4usize {
+                assert_eq!(BuildIoRingReadFile(ring, &fref, &dref_raw, 4, 0, 0x3000 + i, 0), S_OK);
+            }
+            assert_eq!(SubmitIoRing(ring, 4, 0, &mut submitted), S_OK);
+            assert_eq!(submitted, 4);
+            for i in 0..3usize {
+                assert_eq!(BuildIoRingReadFile(ring, &fref, &dref_raw, 4, 0, 0x3100 + i, 0), S_OK);
+            }
+            assert_eq!(SubmitIoRing(ring, 3, 0, &mut submitted), S_OK);
+            assert_eq!(submitted, 3);
+            // CQ now holds 7 of 8 entries (1 free slot). Queue a full batch of 4 reads.
+            for i in 0..4usize {
+                assert_eq!(BuildIoRingReadFile(ring, &fref, &dref_raw, 4, 0, 0x3200 + i, 0), S_OK);
+            }
+            submitted = 99;
+            assert_eq!(SubmitIoRing(ring, 0, 0, &mut submitted), IORING_E_COMPLETION_QUEUE_TOO_FULL);
+            assert_eq!(submitted, 0);
+            // SQ must still be full (none of the 4 entries were consumed).
+            assert_eq!(
+                BuildIoRingReadFile(ring, &fref, &dref_raw, 4, 0, 0x3299, 0),
+                IORING_E_SUBMISSION_QUEUE_FULL
+            );
+            // Pop 3 entries (leaving 4 in CQ -> 4 free slots), then resubmit all 4 cleanly.
+            for _ in 0..3 {
+                assert_eq!(PopIoRingCompletion(ring, &mut cqe), S_OK);
+            }
+            assert_eq!(SubmitIoRing(ring, 4, 0, &mut submitted), S_OK);
+            assert_eq!(submitted, 4);
+            // Drain remaining 4 + 4 = 8 completions and verify the 4 batch entries arrived intact.
+            for _ in 0..4 {
+                assert_eq!(PopIoRingCompletion(ring, &mut cqe), S_OK);
+            }
+            for i in 0..4usize {
+                assert_eq!(PopIoRingCompletion(ring, &mut cqe), S_OK);
+                assert_eq!((cqe.user_data, cqe.result_code, cqe.information), (0x3200 + i, S_OK, 4));
+            }
+            assert_eq!(PopIoRingCompletion(ring, &mut cqe), S_FALSE);
+
+            // Explicit small completionQueueSize must still enforce cq_cap >= 2 * sq_cap.
+            let mut small_cq_ring: HIORING = std::ptr::null_mut();
+            assert_eq!(CreateIoRing(IORING_VERSION_3, 0, 8, 1, &mut small_cq_ring), S_OK);
+            for round in 0..2usize {
+                for i in 0..8usize {
+                    assert_eq!(
+                        BuildIoRingReadFile(small_cq_ring, &fref, &dref_raw, 2, 0, 0x4000 + round * 16 + i, 0),
+                        S_OK
+                    );
+                }
+                assert_eq!(SubmitIoRing(small_cq_ring, 8, 0, &mut submitted), S_OK);
+                assert_eq!(submitted, 8);
+            }
+            assert_eq!(CloseIoRing(small_cq_ring), S_OK);
 
             // Clean up handles and ring; double close returns E_HANDLE.
             assert_eq!(CloseIoRing(ring), S_OK);
