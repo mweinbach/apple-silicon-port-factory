@@ -492,6 +492,7 @@ struct TestMediaSource {
     starts: AtomicU32,
     pauses: AtomicU32,
     stops: AtomicU32,
+    pause_hr: AtomicU32,
 }
 
 impl Drop for TestMediaSource {
@@ -596,6 +597,10 @@ unsafe extern "win64" fn tsrc_stop(this: usize) -> HRESULT {
 unsafe extern "win64" fn tsrc_pause(this: usize) -> HRESULT {
     let s = &*(this as *const TestMediaSource);
     s.pauses.fetch_add(1, Ordering::AcqRel);
+    let configured_hr = s.pause_hr.load(Ordering::Acquire) as HRESULT;
+    if configured_hr < 0 {
+        return configured_hr;
+    }
     let _ = com_call_slot_raw(
         s.eq as *mut c_void,
         7,
@@ -679,6 +684,7 @@ unsafe fn make_test_media_source(
         starts: AtomicU32::new(0),
         pauses: AtomicU32::new(0),
         stops: AtomicU32::new(0),
+        pause_hr: AtomicU32::new(S_OK as u32),
     })) as *mut c_void;
 
     (source, pd, sd)
@@ -726,7 +732,10 @@ fn sample_grabber_sink_activate_and_media_session_end_to_end_pipeline() {
 
         let mut chars = 0u32;
         assert_eq!(get_chars(sink, &mut chars), S_OK);
-        assert_ne!(chars & MEDIASINK_FIXED_STREAMS, 0);
+        // Verify exact Windows mfidl.h bits: MEDIASINK_FIXED_STREAMS (0x1) | MEDIASINK_RATELESS (0x4),
+        // and NOT MEDIASINK_CLOCK_REQUIRED (0x8).
+        assert_eq!(chars, 0x0000_0001 | 0x0000_0004);
+        assert_eq!(chars & 0x0000_0008, 0);
         let mut dummy_ss: *mut c_void = std::ptr::null_mut();
         assert_eq!(add_ss(sink, 1, mt, &mut dummy_ss), MF_E_STREAMSINKS_FIXED);
         let mut ss_cnt = 0u32;
@@ -883,7 +892,8 @@ fn sample_grabber_sink_activate_and_media_session_end_to_end_pipeline() {
         assert_eq!(s_set_topo(sess, 0, topo), S_OK);
         let mut caps = 0u32;
         assert_eq!(s_get_caps(sess, &mut caps), S_OK);
-        assert_eq!(caps, MFSESSIONCAP_START | MFSESSIONCAP_PAUSE);
+        // Verify exact Windows mfapi.h bits: MFSESSIONCAP_START (0x1) | MFSESSIONCAP_PAUSE (0x4).
+        assert_eq!(caps, 0x0000_0001 | 0x0000_0004);
         assert_eq!(s_get_full(sess, MFSESSION_GETFULLTOPOLOGY_CURRENT, 0, &mut full_t), S_OK);
         assert_eq!(full_t, topo);
         com_call_release(full_t);
@@ -1514,6 +1524,309 @@ fn media_session_reentrant_stop_pause_close_from_on_process_sample_does_not_dead
                 wait_for_session_event(sess, ME_SESSION_ENDED);
                 assert_eq!((*cb_raw).samples_seen.load(Ordering::SeqCst), 3);
             }
+
+            assert_eq!(s_shutdown(sess), S_OK);
+            com_call_release(sess);
+            for p in [topo, src, pd, sd, act, cb] {
+                com_call_release(p);
+            }
+        }
+
+        com_call_release(mt);
+    }
+}
+
+unsafe fn build_topology_with_existing_activate(
+    mt: *mut c_void,
+    act: *mut c_void,
+    samples: Vec<*mut c_void>,
+) -> (*mut c_void, *mut c_void, *mut c_void, *mut c_void) {
+    let (source, pd, sd) = make_test_media_source(mt, samples);
+    let mut src_node: *mut c_void = std::ptr::null_mut();
+    let mut out_node: *mut c_void = std::ptr::null_mut();
+    assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &mut src_node), S_OK);
+    assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &mut out_node), S_OK);
+    assert_eq!(com_call_slot(src_node, 27, (&MF_TOPONODE_SOURCE as *const Guid) as u64, source as u64, 0), S_OK);
+    assert_eq!(com_call_slot(src_node, 27, (&MF_TOPONODE_PRESENTATION_DESCRIPTOR as *const Guid) as u64, pd as u64, 0), S_OK);
+    assert_eq!(com_call_slot(src_node, 27, (&MF_TOPONODE_STREAM_DESCRIPTOR as *const Guid) as u64, sd as u64, 0), S_OK);
+    assert_eq!(com_call_slot(out_node, 33, act as u64, 0, 0), S_OK);
+    assert_eq!(com_call_slot(src_node, 40, 0, out_node as u64, 0), S_OK);
+    let mut topo: *mut c_void = std::ptr::null_mut();
+    assert_eq!(MFCreateTopology(&mut topo), S_OK);
+    assert_eq!(com_call_slot(topo, 34, src_node as u64, 0, 0), S_OK);
+    assert_eq!(com_call_slot(topo, 34, out_node as u64, 0, 0), S_OK);
+    com_call_release(src_node);
+    com_call_release(out_node);
+    (topo, source, pd, sd)
+}
+
+#[test]
+fn media_session_preserves_shared_sink_across_queued_topologies() {
+    unsafe {
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+
+        // One shared SampleGrabberSinkActivate reused across topo1, topo2, and cleared topo3!
+        let (cb, log) = make_grabber_callback();
+        let mut shared_act: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateSampleGrabberSinkActivate(mt, cb, &mut shared_act), S_OK);
+
+        let (topo1, src1, pd1, sd1) = build_topology_with_existing_activate(
+            mt,
+            shared_act,
+            vec![
+                make_sample_with_bytes(&[0x11], 0, 10, 10),
+                make_sample_with_bytes(&[0x22], 0, 20, 10),
+            ],
+        );
+        let (topo2, src2, pd2, sd2) = build_topology_with_existing_activate(
+            mt,
+            shared_act,
+            vec![
+                make_sample_with_bytes(&[0x33], 0, 30, 10),
+                make_sample_with_bytes(&[0x44], 0, 40, 10),
+            ],
+        );
+        let (topo3, src3, pd3, sd3) = build_topology_with_existing_activate(
+            mt,
+            shared_act,
+            vec![make_sample_with_bytes(&[0x55], 0, 50, 10)],
+        );
+
+        let mut sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+        let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+            vslot(sess, 7);
+        let s_clear: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 8);
+        let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+            vslot(sess, 9);
+        let s_close: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 12);
+        let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+        // Queue topo3 then clear it: must NOT shut down the shared sink used by topo1!
+        assert_eq!(s_set_topo(sess, 0, topo1), S_OK);
+        assert_eq!(s_set_topo(sess, 0, topo3), S_OK);
+        assert_eq!(s_clear(sess), S_OK);
+        assert_eq!(log.0.lock().unwrap().shutdown, 0);
+
+        // Queue topo2 sharing the exact same sink activate and run both presentations to completion.
+        assert_eq!(s_set_topo(sess, 0, topo2), S_OK);
+        let pv_empty = [0u8; 24];
+        assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+        wait_for_session_event(sess, ME_SESSION_ENDED);
+
+        {
+            let g = log.0.lock().unwrap();
+            assert_eq!(g.shutdown, 0, "shared sink must stay alive across promoted topology");
+            let payloads: Vec<Vec<u8>> = g.samples.iter().map(|s| s.4.clone()).collect();
+            assert_eq!(payloads, vec![vec![0x11], vec![0x22], vec![0x33], vec![0x44]]);
+        }
+
+        // Closing the session shuts down the shared sink once nothing references it anymore.
+        assert_eq!(s_close(sess), S_OK);
+        assert_eq!(log.0.lock().unwrap().shutdown, 1);
+
+        assert_eq!(s_shutdown(sess), S_OK);
+        com_call_release(sess);
+        for p in [
+            topo1, src1, pd1, sd1,
+            topo2, src2, pd2, sd2,
+            topo3, src3, pd3, sd3,
+            shared_act, cb, mt,
+        ] {
+            com_call_release(p);
+        }
+    }
+}
+
+#[test]
+fn media_session_propagates_source_pause_failure_without_faking_paused_state() {
+    unsafe {
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+        let pv_empty = [0u8; 24];
+
+        // 1. Off-pump Pause() when IMFMediaSource::Pause returns MF_E_INVALID_STATE_TRANSITION.
+        {
+            let (cb, log) = make_grabber_callback();
+            let (topo, src, pd, sd, act) = build_single_stream_topology(
+                mt,
+                cb,
+                vec![make_sample_with_bytes(&[0xAA], 0, 10, 10)],
+            );
+            (*(src as *const TestMediaSource))
+                .pause_hr
+                .store(MF_E_INVALID_STATE_TRANSITION as u32, Ordering::Release);
+
+            let mut sess: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+            let s_get_ev: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+                vslot(sess, 3);
+            let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+                vslot(sess, 7);
+            let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+                vslot(sess, 9);
+            let s_pause: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 10);
+            let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+            let s_get_clk: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+                vslot(sess, 14);
+
+            assert_eq!(s_set_topo(sess, 0, topo), S_OK);
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+            wait_for_session_event(sess, ME_SESSION_ENDED);
+
+            // Pause must propagate source failure and keep clock running without MESessionPaused.
+            assert_eq!(s_pause(sess), MF_E_INVALID_STATE_TRANSITION);
+            assert_eq!(log.0.lock().unwrap().paused, 0);
+            let mut clk: *mut c_void = std::ptr::null_mut();
+            assert_eq!(s_get_clk(sess, &mut clk), S_OK);
+            let mut cstate = 0u32;
+            assert_eq!(com_call_slot(clk, 6, 0, (&mut cstate as *mut u32) as u64, 0), S_OK);
+            assert_eq!(cstate, 1, "clock must stay MFCLOCK_STATE_RUNNING after failed Pause");
+            com_call_release(clk);
+
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev),
+                crate::misc::mfplat::MF_E_NO_EVENTS_AVAILABLE
+            );
+
+            assert_eq!(s_shutdown(sess), S_OK);
+            com_call_release(sess);
+            for p in [topo, src, pd, sd, act, cb] {
+                com_call_release(p);
+            }
+        }
+
+        // 2. Re-entrant Pause() inside OnProcessSample when source rejects Pause:
+        //    Pause returns the failing HRESULT, pump stays alive, and all 3 samples still drain!
+        {
+            #[repr(C)]
+            struct PauseFailCb {
+                vtbl: *const usize,
+                refs: AtomicU32,
+                session: Mutex<usize>,
+                pause_result: Mutex<Option<HRESULT>>,
+                samples_seen: AtomicU32,
+                paused_clk_cb: AtomicU32,
+            }
+            unsafe extern "win64" fn pfc_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+                write_null_out(ppv);
+                let g = read_guid(riid).unwrap();
+                if g == IID_IUnknown || g == IID_IMFClockStateSink || g == IID_IMFSampleGrabberSinkCallback {
+                    (&*(this as *const PauseFailCb)).refs.fetch_add(1, Ordering::AcqRel);
+                    std::ptr::write_unaligned(ppv, this as *mut c_void);
+                    return S_OK;
+                }
+                E_NOINTERFACE
+            }
+            unsafe extern "win64" fn pfc_add_ref(this: usize) -> u32 {
+                (&*(this as *const PauseFailCb)).refs.fetch_add(1, Ordering::AcqRel) + 1
+            }
+            unsafe extern "win64" fn pfc_release(this: usize) -> u32 {
+                let c = &*(this as *const PauseFailCb);
+                let prev = c.refs.fetch_sub(1, Ordering::Release);
+                if prev == 1 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    drop(Box::from_raw(this as *mut PauseFailCb));
+                    0
+                } else {
+                    prev.saturating_sub(1)
+                }
+            }
+            unsafe extern "win64" fn pfc_on_pause(this: usize, _t: i64) -> HRESULT {
+                (&*(this as *const PauseFailCb)).paused_clk_cb.fetch_add(1, Ordering::SeqCst);
+                S_OK
+            }
+            unsafe extern "win64" fn pfc_on_process(
+                this: usize,
+                _m: *const Guid,
+                _f: u32,
+                _t: i64,
+                _d: i64,
+                _b: *const u8,
+                _l: u32,
+            ) -> HRESULT {
+                let c = &*(this as *const PauseFailCb);
+                let n = c.samples_seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    let sess = *c.session.lock().unwrap();
+                    let hr = com_call_slot(sess as *mut c_void, 10, 0, 0, 0);
+                    *c.pause_result.lock().unwrap() = Some(hr);
+                }
+                S_OK
+            }
+            unsafe extern "win64" fn pfc_on_shutdown(_this: usize) -> HRESULT {
+                S_OK
+            }
+            static PFC_VTBL: OnceLock<[usize; 11]> = OnceLock::new();
+            let vtbl = PFC_VTBL.get_or_init(|| {
+                register_vtable([
+                    pfc_qi as *const () as usize,
+                    pfc_add_ref as *const () as usize,
+                    pfc_release as *const () as usize,
+                    rgcb_noop2 as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    pfc_on_pause as *const () as usize,
+                    rgcb_noop1 as *const () as usize,
+                    rgcb_noop_rate as *const () as usize,
+                    rgcb_noop_clk as *const () as usize,
+                    pfc_on_process as *const () as usize,
+                    pfc_on_shutdown as *const () as usize,
+                ])
+            });
+            let cb_raw = Box::into_raw(Box::new(PauseFailCb {
+                vtbl: vtbl.as_ptr(),
+                refs: AtomicU32::new(1),
+                session: Mutex::new(0),
+                pause_result: Mutex::new(None),
+                samples_seen: AtomicU32::new(0),
+                paused_clk_cb: AtomicU32::new(0),
+            }));
+            let cb = cb_raw as *mut c_void;
+
+            let (topo, src, pd, sd, act) = build_single_stream_topology(
+                mt,
+                cb,
+                vec![
+                    make_sample_with_bytes(&[1], 0, 10, 10),
+                    make_sample_with_bytes(&[2], 0, 20, 10),
+                    make_sample_with_bytes(&[3], 0, 30, 10),
+                ],
+            );
+            (*(src as *const TestMediaSource))
+                .pause_hr
+                .store(MF_E_INVALID_STATE_TRANSITION as u32, Ordering::Release);
+
+            let mut sess: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+            *(*cb_raw).session.lock().unwrap() = sess as usize;
+
+            let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+                vslot(sess, 7);
+            let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+                vslot(sess, 9);
+            let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+            assert_eq!(s_set_topo(sess, 0, topo), S_OK);
+            assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+
+            // Playback must continue uninterrupted through all 3 samples and reach MESessionEnded!
+            wait_for_session_event(sess, ME_SESSION_ENDED);
+            assert_eq!(
+                *(*cb_raw).pause_result.lock().unwrap(),
+                Some(MF_E_INVALID_STATE_TRANSITION)
+            );
+            assert_eq!((*cb_raw).samples_seen.load(Ordering::SeqCst), 3);
+            assert_eq!((*cb_raw).paused_clk_cb.load(Ordering::SeqCst), 0);
 
             assert_eq!(s_shutdown(sess), S_OK);
             com_call_release(sess);

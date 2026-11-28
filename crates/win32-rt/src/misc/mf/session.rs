@@ -512,13 +512,26 @@ impl LoadedTopology {
             .collect()
     }
 
-    unsafe fn shutdown_and_release(mut self) {
+    unsafe fn shutdown_and_release_except(mut self, keep_sinks: &[usize]) {
         for r in self.routes.drain(..) {
             if r.stream_sink != 0 {
                 com_call_release(r.stream_sink as *mut c_void);
             }
         }
-        shutdown_and_release_sinks(std::mem::take(&mut self.sinks));
+        let mut to_shutdown = Vec::new();
+        for s in self.sinks.drain(..) {
+            if s == 0 {
+                continue;
+            }
+            if keep_sinks.contains(&s) {
+                // Sink is still referenced by the current or a queued topology: release this
+                // topology's reference without shutting the sink down.
+                com_call_release(s as *mut c_void);
+            } else {
+                to_shutdown.push(s);
+            }
+        }
+        shutdown_and_release_sinks(to_shutdown);
         for rs in self.sources.drain(..) {
             if rs.pd != 0 {
                 com_call_release(rs.pd as *mut c_void);
@@ -536,13 +549,19 @@ impl LoadedTopology {
 
 impl Drop for LoadedTopology {
     fn drop(&mut self) {
+        // Release refs only (never shut down sinks implicitly on Drop so failed topology
+        // resolution never tears down a sink still owned by the caller or another topology).
         unsafe {
             for r in self.routes.drain(..) {
                 if r.stream_sink != 0 {
                     com_call_release(r.stream_sink as *mut c_void);
                 }
             }
-            shutdown_and_release_sinks(std::mem::take(&mut self.sinks));
+            for s in self.sinks.drain(..) {
+                if s != 0 {
+                    com_call_release(s as *mut c_void);
+                }
+            }
             for rs in self.sources.drain(..) {
                 if rs.pd != 0 {
                     com_call_release(rs.pd as *mut c_void);
@@ -594,10 +613,9 @@ enum DeferredPumpAction {
         clk: ComRef,
         sources: Vec<ComRef>,
     },
-    Pause {
+    CompletePause {
         eq: ComRef,
         clk: ComRef,
-        sources: Vec<ComRef>,
     },
     Close {
         eq: ComRef,
@@ -615,6 +633,7 @@ enum DeferredPumpAction {
         topo_qi: ComRef,
         attach_sinks: Vec<ComRef>,
         dropped: Vec<LoadedTopology>,
+        keep_sinks: Vec<usize>,
     },
     Start {
         expected_gen: u64,
@@ -769,12 +788,12 @@ unsafe fn extract_event_unknown(ev: *mut c_void, riid: &Guid) -> *mut c_void {
     out
 }
 
-unsafe fn stop_and_shutdown_topology(topo: LoadedTopology) {
+unsafe fn stop_and_shutdown_topology_except(topo: LoadedTopology, keep_sinks: &[usize]) {
     for rs in &topo.sources {
         // IMFMediaSource::Stop is slot 10.
         let _ = com_call_slot(rs.source as *mut c_void, 10, 0, 0, 0);
     }
-    topo.shutdown_and_release();
+    topo.shutdown_and_release_except(keep_sinks);
 }
 
 unsafe fn execute_deferred_action(
@@ -783,23 +802,30 @@ unsafe fn execute_deferred_action(
 ) {
     match action {
         DeferredPumpAction::Stop { eq, clk, sources } => {
+            let mut stop_hr = S_OK;
             for s in &sources {
-                let _ = com_call_slot(s.as_ptr(), 10, 0, 0, 0);
+                let hr = com_call_slot(s.as_ptr(), 10, 0, 0, 0);
+                if hr < 0 && stop_hr >= 0 {
+                    stop_hr = hr;
+                }
             }
             let _ = com_call_slot(clk.as_ptr(), 14, 0, 0, 0);
-            emit_session_event(eq.as_ptr(), ME_SESSION_STOPPED, S_OK, std::ptr::null_mut(), None);
+            emit_session_event(
+                eq.as_ptr(),
+                ME_SESSION_STOPPED,
+                stop_hr,
+                std::ptr::null_mut(),
+                None,
+            );
         }
-        DeferredPumpAction::Pause { eq, clk, sources } => {
-            for s in &sources {
-                let _ = com_call_slot(s.as_ptr(), 11, 0, 0, 0);
-            }
+        DeferredPumpAction::CompletePause { eq, clk } => {
             let _ = com_call_slot(clk.as_ptr(), 15, 0, 0, 0);
             emit_session_event(eq.as_ptr(), ME_SESSION_PAUSED, S_OK, std::ptr::null_mut(), None);
         }
         DeferredPumpAction::Close { eq, clk, topos } => {
             let _ = com_call_slot(clk.as_ptr(), 14, 0, 0, 0);
             for t in topos {
-                stop_and_shutdown_topology(t);
+                stop_and_shutdown_topology_except(t, &[]);
             }
             emit_session_event(eq.as_ptr(), ME_SESSION_CLOSED, S_OK, std::ptr::null_mut(), None);
         }
@@ -808,7 +834,7 @@ unsafe fn execute_deferred_action(
                 let _ = com_call_slot(clk.as_ptr(), 14, 0, 0, 0);
             }
             for t in topos {
-                stop_and_shutdown_topology(t);
+                stop_and_shutdown_topology_except(t, &[]);
             }
             if !eq.is_null() {
                 let _ = com_call_slot(eq.as_ptr(), 9, 0, 0, 0);
@@ -820,9 +846,10 @@ unsafe fn execute_deferred_action(
             topo_qi,
             attach_sinks,
             dropped,
+            keep_sinks,
         } => {
             for t in dropped {
-                stop_and_shutdown_topology(t);
+                stop_and_shutdown_topology_except(t, &keep_sinks);
             }
             if !attach_sinks.is_empty() {
                 let raw: Vec<usize> = attach_sinks.iter().map(|c| c.0).collect();
@@ -1236,6 +1263,7 @@ unsafe fn spawn_pipeline_pump(
                 FinalEnded,
                 Promote {
                     prev_topo: Option<LoadedTopology>,
+                    keep_sinks: Vec<usize>,
                     eq: ComRef,
                     clk: ComRef,
                     next_topo_ptr: usize,
@@ -1273,8 +1301,10 @@ unsafe fn spawn_pipeline_pump(
                     let eq = ComRef::new(st.event_queue as *mut c_void);
                     let clk = ComRef::new(st.clock as *mut c_void);
                     let prev_topo = st.current_topology.replace(next_topo);
+                    let keep_sinks = collect_live_sinks(&st);
                     NextStep::Promote {
                         prev_topo,
+                        keep_sinks,
                         eq,
                         clk,
                         next_topo_ptr,
@@ -1304,6 +1334,7 @@ unsafe fn spawn_pipeline_pump(
                 }
                 NextStep::Promote {
                     prev_topo,
+                    keep_sinks,
                     eq,
                     clk,
                     next_topo_ptr,
@@ -1311,10 +1342,11 @@ unsafe fn spawn_pipeline_pump(
                     sources_pd,
                     routes,
                 } => {
-                    // Release previous topology's pump references BEFORE shutting it down.
+                    // Release previous topology's pump references BEFORE tearing it down,
+                    // preserving any sinks still shared with the promoted or pending topologies.
                     cur_res = None;
                     if let Some(prev) = prev_topo {
-                        stop_and_shutdown_topology(prev);
+                        stop_and_shutdown_topology_except(prev, &keep_sinks);
                     }
 
                     if pump_is_stopped(&ctrl_c) {
@@ -1801,6 +1833,17 @@ fn retire_active_pump(st: &mut MediaSessionState) {
     }
 }
 
+fn collect_live_sinks(st: &MediaSessionState) -> Vec<usize> {
+    let mut sinks = Vec::new();
+    if let Some(ref cur) = st.current_topology {
+        sinks.extend_from_slice(&cur.sinks);
+    }
+    for q in &st.queued_topologies {
+        sinks.extend_from_slice(&q.sinks);
+    }
+    sinks
+}
+
 impl Drop for MediaSessionState {
     fn drop(&mut self) {
         if let Some(p) = self.pump.take() {
@@ -1810,10 +1853,10 @@ impl Drop for MediaSessionState {
             p.stop_and_wait();
         }
         if let Some(cur) = self.current_topology.take() {
-            unsafe { cur.shutdown_and_release() };
+            unsafe { cur.shutdown_and_release_except(&[]) };
         }
         for q in self.queued_topologies.drain(..) {
-            unsafe { q.shutdown_and_release() };
+            unsafe { q.shutdown_and_release_except(&[]) };
         }
         if self.clock != 0 {
             let p = std::mem::replace(&mut self.clock, 0);
@@ -2108,11 +2151,11 @@ unsafe extern "win64" fn session_set_topology(
     let state_ptr = Arc::as_ptr(&obj.state) as usize;
     let on_pump = current_pump_ctrl_for(state_ptr);
     let mut attach_sinks: Vec<usize> = Vec::new();
-    let (became_current, deferred_enqueued, old_pumps, dropped) = {
+    let (became_current, deferred_enqueued, old_pumps, dropped, keep_sinks) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             drop(st);
-            resolved.shutdown_and_release();
+            drop(resolved);
             com_call_release(topo_qi);
             com_call_release(clk);
             com_call_release(eq);
@@ -2134,6 +2177,7 @@ unsafe extern "win64" fn session_set_topology(
             if immediate {
                 old.extend(st.queued_topologies.drain(..));
             }
+            let keep_sinks = collect_live_sinks(&st);
             if let Some(ctrl) = on_pump {
                 retire_active_pump(&mut st);
                 let attach_refs = attach_sinks
@@ -2149,16 +2193,17 @@ unsafe extern "win64" fn session_set_topology(
                         topo_qi: ComRef::new(topo_qi),
                         attach_sinks: attach_refs,
                         dropped: old,
+                        keep_sinks,
                     },
                 );
-                (true, true, Vec::new(), Vec::new())
+                (true, true, Vec::new(), Vec::new(), Vec::new())
             } else {
                 let prev_pumps = take_all_pumps(&mut st);
-                (true, false, prev_pumps, old)
+                (true, false, prev_pumps, old, keep_sinks)
             }
         } else {
             st.queued_topologies.push_back(resolved);
-            (false, false, Vec::new(), Vec::new())
+            (false, false, Vec::new(), Vec::new(), Vec::new())
         }
     };
 
@@ -2170,7 +2215,7 @@ unsafe extern "win64" fn session_set_topology(
         p.stop_and_wait();
     }
     for t in dropped {
-        stop_and_shutdown_topology(t);
+        stop_and_shutdown_topology_except(t, &keep_sinks);
     }
     if !attach_sinks.is_empty() {
         attach_clock_to_sinks(&attach_sinks, clk);
@@ -2198,17 +2243,18 @@ unsafe extern "win64" fn session_clear_topologies(this: usize) -> HRESULT {
     let Some(obj) = session_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let (eq, dropped) = {
+    let (eq, dropped, keep_sinks) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_SHUTDOWN;
         }
         com_call_add_ref(st.event_queue as *mut c_void);
         let q: Vec<LoadedTopology> = st.queued_topologies.drain(..).collect();
-        (st.event_queue as *mut c_void, q)
+        let keep_sinks = collect_live_sinks(&st);
+        (st.event_queue as *mut c_void, q, keep_sinks)
     };
     for t in dropped {
-        t.shutdown_and_release();
+        t.shutdown_and_release_except(&keep_sinks);
     }
     emit_session_event(
         eq,
@@ -2478,7 +2524,10 @@ unsafe extern "win64" fn session_pause(this: usize) -> HRESULT {
     };
     let state_ptr = Arc::as_ptr(&obj.state) as usize;
     let on_pump = current_pump_ctrl_for(state_ptr);
-    let (pumps, eq, clk, sources) = {
+
+    // Snapshot sources without committing Paused or stopping the pump yet so any source rejecting
+    // IMFMediaSource::Pause leaves playback running cleanly and propagates the failing HRESULT.
+    let (pause_gen, eq, clk, sources_pd) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutdown {
             return MF_E_SHUTDOWN;
@@ -2486,51 +2535,83 @@ unsafe extern "win64" fn session_pause(this: usize) -> HRESULT {
         if st.run_state != SessionRunState::Started {
             return MF_E_INVALID_STATE_TRANSITION;
         }
-        st.run_state = SessionRunState::Paused;
         st.op_gen = st.op_gen.wrapping_add(1);
+        let pause_gen = st.op_gen;
         com_call_add_ref(st.event_queue as *mut c_void);
         com_call_add_ref(st.clock as *mut c_void);
         let eq = st.event_queue as *mut c_void;
         let clk = st.clock as *mut c_void;
-        let srcs: Vec<usize> = st
+        let sources_pd = st
             .current_topology
             .as_ref()
-            .map(|c| {
-                c.sources
-                    .iter()
-                    .map(|rs| {
-                        com_call_add_ref(rs.source as *mut c_void);
-                        rs.source
-                    })
-                    .collect()
-            })
+            .map(|c| c.retain_sources())
             .unwrap_or_default();
+        (pause_gen, eq, clk, sources_pd)
+    };
+
+    let mut paused_so_far: Vec<(usize, usize)> = Vec::with_capacity(sources_pd.len());
+    for &(src, pd) in &sources_pd {
+        // IMFMediaSource::Pause is slot 11.
+        let phr = com_call_slot(src as *mut c_void, 11, 0, 0, 0);
+        if phr < 0 {
+            // Roll back any already-paused earlier sources in a multi-source topology.
+            let pv_empty = [0u8; 24];
+            for (s, p) in paused_so_far {
+                let _ = com_call_slot(
+                    s as *mut c_void,
+                    9,
+                    p as u64,
+                    (&Guid::ZERO as *const Guid) as u64,
+                    pv_empty.as_ptr() as u64,
+                );
+            }
+            for (s, p) in sources_pd {
+                com_call_release(p as *mut c_void);
+                com_call_release(s as *mut c_void);
+            }
+            com_call_release(clk);
+            com_call_release(eq);
+            return phr;
+        }
+        paused_so_far.push((src, pd));
+    }
+    for (s, p) in sources_pd {
+        com_call_release(p as *mut c_void);
+        com_call_release(s as *mut c_void);
+    }
+
+    // All sources paused cleanly: now commit SessionRunState::Paused and stop/defer the pump.
+    let pumps = {
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            drop(st);
+            com_call_release(clk);
+            com_call_release(eq);
+            return MF_E_SHUTDOWN;
+        }
+        if st.op_gen != pause_gen || st.run_state != SessionRunState::Started {
+            drop(st);
+            com_call_release(clk);
+            com_call_release(eq);
+            return MF_E_INVALID_STATE_TRANSITION;
+        }
+        st.run_state = SessionRunState::Paused;
         if let Some(ctrl) = on_pump {
             retire_active_pump(&mut st);
             drop(st);
             enqueue_deferred_action(
                 &ctrl,
-                DeferredPumpAction::Pause {
+                DeferredPumpAction::CompletePause {
                     eq: ComRef::new(eq),
                     clk: ComRef::new(clk),
-                    sources: srcs
-                        .into_iter()
-                        .map(|s| ComRef::new(s as *mut c_void))
-                        .collect(),
                 },
             );
             return S_OK;
         }
-        let pumps = take_all_pumps(&mut st);
-        (pumps, eq, clk, srcs)
+        take_all_pumps(&mut st)
     };
     for p in pumps {
         p.stop_and_wait();
-    }
-    for s in sources {
-        // IMFMediaSource::Pause is slot 11.
-        let _ = com_call_slot(s as *mut c_void, 11, 0, 0, 0);
-        com_call_release(s as *mut c_void);
     }
     // IMFPresentationClock::Pause is slot 15.
     let _ = com_call_slot(clk, 15, 0, 0, 0);
@@ -2595,17 +2676,21 @@ unsafe extern "win64" fn session_stop(this: usize) -> HRESULT {
     for p in pumps {
         p.stop_and_wait();
     }
+    let mut stop_hr = S_OK;
     for s in sources {
         // IMFMediaSource::Stop is slot 10.
-        let _ = com_call_slot(s as *mut c_void, 10, 0, 0, 0);
+        let hr = com_call_slot(s as *mut c_void, 10, 0, 0, 0);
+        if hr < 0 && stop_hr >= 0 {
+            stop_hr = hr;
+        }
         com_call_release(s as *mut c_void);
     }
     // IMFPresentationClock::Stop is slot 14.
     let _ = com_call_slot(clk, 14, 0, 0, 0);
     com_call_release(clk);
-    emit_session_event(eq, ME_SESSION_STOPPED, S_OK, std::ptr::null_mut(), None);
+    emit_session_event(eq, ME_SESSION_STOPPED, stop_hr, std::ptr::null_mut(), None);
     com_call_release(eq);
-    S_OK
+    stop_hr
 }
 
 unsafe extern "win64" fn session_close(this: usize) -> HRESULT {
@@ -2652,7 +2737,7 @@ unsafe extern "win64" fn session_close(this: usize) -> HRESULT {
     let _ = com_call_slot(clk, 14, 0, 0, 0);
     com_call_release(clk);
     for t in topos {
-        stop_and_shutdown_topology(t);
+        stop_and_shutdown_topology_except(t, &[]);
     }
     emit_session_event(eq, ME_SESSION_CLOSED, S_OK, std::ptr::null_mut(), None);
     com_call_release(eq);
@@ -2710,7 +2795,7 @@ unsafe extern "win64" fn session_shutdown(this: usize) -> HRESULT {
         com_call_release(clk as *mut c_void);
     }
     for t in topos {
-        stop_and_shutdown_topology(t);
+        stop_and_shutdown_topology_except(t, &[]);
     }
     if eq != 0 {
         // IMFMediaEventQueue::Shutdown is slot 9.

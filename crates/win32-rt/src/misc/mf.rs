@@ -35,15 +35,15 @@ pub const MF_TOPOLOGY_SOURCESTREAM_NODE: u32 = 1;
 pub const MF_TOPOLOGY_TRANSFORM_NODE: u32 = 2;
 pub const MF_TOPOLOGY_TEE_NODE: u32 = 3;
 
-// Media sink characteristics (_MF_MEDIA_SINK_CHARACTERISTICS)
+// Media sink characteristics (_MF_MEDIA_SINK_CHARACTERISTICS, mfidl.h)
 pub const MEDIASINK_FIXED_STREAMS: u32 = 0x0000_0001;
-pub const MEDIASINK_RATELESS: u32 = 0x0000_0008;
+pub const MEDIASINK_RATELESS: u32 = 0x0000_0004;
 
-// Media Session flags & capabilities
+// Media Session flags & capabilities (mfapi.h)
 pub const MFSESSION_SETTOPOLOGY_IMMEDIATE: u32 = 0x0000_0001;
 pub const MFSESSION_GETFULLTOPOLOGY_CURRENT: u32 = 0x0000_0001;
 pub const MFSESSIONCAP_START: u32 = 0x0000_0001;
-pub const MFSESSIONCAP_PAUSE: u32 = 0x0000_0008;
+pub const MFSESSIONCAP_PAUSE: u32 = 0x0000_0004;
 pub const PRESENTATION_CURRENT_POSITION: i64 = i64::MAX;
 
 // Media Session & Stream Sink MediaEventType values (mfobjects.h)
