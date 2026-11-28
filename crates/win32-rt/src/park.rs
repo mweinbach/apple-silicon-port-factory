@@ -666,6 +666,10 @@ impl Parker {
         let mut timed_out = false;
         let mut interrupted = false;
         loop {
+            if crate::thread::is_current_terminate_requested() {
+                interrupted = true;
+                break;
+            }
             let Some(timeout_us) = next_timeout_us() else {
                 timed_out = true;
                 break;

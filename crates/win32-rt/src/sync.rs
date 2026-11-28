@@ -259,6 +259,10 @@ fn park_on_addr(
     is_lock: bool,
     mut validate: impl FnMut() -> bool,
 ) -> ParkOutcome {
+    // Keep async `TerminateThread` (SIGUSR1) deferred while our stack-local `WaitNode`
+    // may be linked in `WAIT_TABLE` so the node is always unlinked before `pthread_exit`
+    // can reclaim this stack. Declared before `parker` so `parker` drops before `_term_defer`.
+    let _term_defer = crate::thread::TerminateDeferGuard::enter();
     let parker = sync_parker();
     let init_idx = bucket_of(key);
     let node = UnsafeCell::new(WaitNode::new(
@@ -319,11 +323,13 @@ fn park_on_addr(
             let idx = unsafe { (*node_ptr).bucket_idx.load(Acquire) } as usize;
             let cur_b = &WAIT_TABLE[idx];
             cur_b.lock.lock();
-            if !unsafe { (*node_ptr).in_queue.load(Relaxed) } {
+            // Acquire pairs with a waker's Release store of `in_queue = false` even if
+            // the node was morphed to and popped from a different bucket before we locked `cur_b`.
+            if !unsafe { (*node_ptr).in_queue.load(Acquire) } {
                 cur_b.lock.unlock();
                 break;
             }
-            if unsafe { (*node_ptr).bucket_idx.load(Relaxed) } as usize != idx {
+            if unsafe { (*node_ptr).bucket_idx.load(Acquire) } as usize != idx {
                 cur_b.lock.unlock();
                 continue;
             }
@@ -3055,5 +3061,85 @@ mod tests {
             unsafe { (*(cv_addr as *const AtomicUsize)).load(SeqCst) & (CV_ACTIVE_MASK | CV_PARKED_MASK) },
             0
         );
+    }
+
+    #[test]
+    fn terminate_thread_while_parked_in_wait_table_unlinks_safely() {
+        // Terminating guest threads parked in `WAIT_TABLE` (`WaitOnAddress`, `SRWLOCK`,
+        // `CONDITION_VARIABLE`) must defer SIGUSR1 `pthread_exit` until the stack-local
+        // `WaitNode` is unlinked, leaving the bucket clean and free of dangling pointers.
+        for round in 0..12 {
+            let cell = Arc::new(AtomicU32::new(7));
+            let key = &*cell as *const AtomicU32 as usize;
+            let b = &WAIT_TABLE[bucket_of(key)];
+
+            let cell_w = Arc::clone(&cell);
+            let obj = crate::thread::spawn(
+                Box::new(move || unsafe {
+                    let cmp = 7u32;
+                    let _ = WaitOnAddress(
+                        &*cell_w as *const AtomicU32 as *mut c_void,
+                        &cmp as *const u32 as *const c_void,
+                        4,
+                        INFINITE,
+                    );
+                    0u32
+                }),
+                64 * 1024,
+                false,
+                false,
+            )
+            .expect("spawn WaitOnAddress waiter");
+
+            // Wait until the waiter has registered its stack WaitNode in `WAIT_TABLE`.
+            let dl = Instant::now() + Duration::from_secs(2);
+            while b.waiters.load(Acquire) == 0 {
+                assert!(Instant::now() < dl, "round {round}: waiter did not park in WAIT_TABLE");
+                std::thread::sleep(Duration::from_micros(50));
+            }
+
+            assert!(crate::thread::terminate_thread(&obj, 0xCAFE_0000 + round));
+            // Wait for the terminated thread to finish exiting and clean up.
+            let dl_exit = Instant::now() + Duration::from_secs(2);
+            while obj.exit_code().is_none() {
+                assert!(Instant::now() < dl_exit, "round {round}: terminated waiter did not exit");
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            assert_eq!(obj.exit_code(), Some(0xCAFE_0000 + round));
+            assert_eq!(
+                b.waiters.load(Acquire),
+                0,
+                "round {round}: stack WaitNode leaked in WAIT_TABLE after TerminateThread"
+            );
+
+            // Force a bucket traversal and another wait/wake cycle on the same key to
+            // prove the intrusive list has zero dangling pointers.
+            unsafe {
+                WakeByAddressAll(&*cell as *const AtomicU32 as *mut c_void);
+            }
+            let cell2 = Arc::clone(&cell);
+            let h2 = std::thread::spawn(move || unsafe {
+                let cmp = 7u32;
+                assert_eq!(
+                    WaitOnAddress(
+                        &*cell2 as *const AtomicU32 as *mut c_void,
+                        &cmp as *const u32 as *const c_void,
+                        4,
+                        5_000,
+                    ),
+                    TRUE
+                );
+                crate::teb::uninstall();
+            });
+            let dl2 = Instant::now() + Duration::from_secs(2);
+            while b.waiters.load(Acquire) == 0 {
+                assert!(Instant::now() < dl2, "round {round}: follow-up waiter did not park");
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            cell.store(8, Release);
+            unsafe { WakeByAddressSingle(&*cell as *const AtomicU32 as *mut c_void) };
+            h2.join().unwrap();
+            assert_eq!(b.waiters.load(Acquire), 0);
+        }
     }
 }
