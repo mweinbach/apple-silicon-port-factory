@@ -4,8 +4,9 @@
 
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -76,6 +77,297 @@ pub fn set_executable_mode(path: &Path) -> Result<()> {
         let _ = path;
     }
     Ok(())
+}
+
+/// Returns `true` when the filesystem containing `path` natively supports extended attributes
+/// (`VOL_CAP_INT_EXTENDED_ATTR`, e.g. APFS / HFS+), or `false` when macOS stores extended
+/// attributes in AppleDouble (`._*`) sidecar files (e.g. ExFAT / FAT32 external SSDs).
+///
+/// Fails closed (`true`) if the volume capability cannot be queried so native-xattr volumes
+/// never silently ignore `._*` files.
+pub fn volume_supports_native_xattrs(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+        use std::os::unix::ffi::OsStrExt;
+
+        #[repr(C)]
+        struct AttrList {
+            bitmapcount: u16,
+            reserved: u16,
+            commonattr: u32,
+            volattr: u32,
+            dirattr: u32,
+            fileattr: u32,
+            forkattr: u32,
+        }
+
+        #[repr(C)]
+        struct VolCapabilitiesAttrBuf {
+            length: u32,
+            capabilities: [u32; 4],
+            valid: [u32; 4],
+        }
+
+        extern "C" {
+            fn getattrlist(
+                path: *const c_char,
+                attr_list: *mut c_void,
+                attr_buf: *mut c_void,
+                attr_buf_size: usize,
+                options: c_uint,
+            ) -> c_int;
+        }
+
+        const ATTR_BIT_MAP_COUNT: u16 = 5;
+        const ATTR_VOL_INFO: u32 = 0x8000_0000;
+        const ATTR_VOL_CAPABILITIES: u32 = 0x0002_0000;
+        const VOL_CAPABILITIES_INTERFACES: usize = 1;
+        const VOL_CAP_INT_EXTENDED_ATTR: u32 = 0x0000_4000;
+
+        let mut probe = Some(path);
+        while let Some(cur) = probe {
+            if cur.exists() {
+                let Ok(c_path) = CString::new(cur.as_os_str().as_bytes()) else {
+                    return true;
+                };
+                let mut alist = AttrList {
+                    bitmapcount: ATTR_BIT_MAP_COUNT,
+                    reserved: 0,
+                    commonattr: 0,
+                    volattr: ATTR_VOL_INFO | ATTR_VOL_CAPABILITIES,
+                    dirattr: 0,
+                    fileattr: 0,
+                    forkattr: 0,
+                };
+                let mut buf = VolCapabilitiesAttrBuf {
+                    length: 0,
+                    capabilities: [0; 4],
+                    valid: [0; 4],
+                };
+                let rc = unsafe {
+                    getattrlist(
+                        c_path.as_ptr(),
+                        (&mut alist as *mut AttrList).cast(),
+                        (&mut buf as *mut VolCapabilitiesAttrBuf).cast(),
+                        std::mem::size_of::<VolCapabilitiesAttrBuf>(),
+                        0,
+                    )
+                };
+                if rc == 0
+                    && (buf.length as usize) >= std::mem::size_of::<VolCapabilitiesAttrBuf>()
+                    && (buf.valid[VOL_CAPABILITIES_INTERFACES] & VOL_CAP_INT_EXTENDED_ATTR) != 0
+                {
+                    return (buf.capabilities[VOL_CAPABILITIES_INTERFACES]
+                        & VOL_CAP_INT_EXTENDED_ATTR)
+                        != 0;
+                }
+                return true;
+            }
+            probe = cur.parent();
+        }
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// If `file_name` is a macOS AppleDouble sidecar name (`._<sibling>`), returns `<sibling>`.
+///
+/// Rejects empty siblings, `.` / `..`, nested `._._*` names (XNU forbids AppleDouble files for
+/// AppleDouble files), and any name containing path separators or NUL bytes.
+pub fn appledouble_sibling_name(file_name: &OsStr) -> Option<OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let rest = file_name.as_bytes().strip_prefix(b"._")?;
+        if rest.is_empty()
+            || rest == b"."
+            || rest == b".."
+            || rest.starts_with(b"._")
+            || rest.iter().any(|&b| b == b'/' || b == b'\\' || b == 0)
+        {
+            return None;
+        }
+        Some(OsString::from_vec(rest.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let rest = file_name.to_str()?.strip_prefix("._")?;
+        if rest.is_empty()
+            || rest == "."
+            || rest == ".."
+            || rest.starts_with("._")
+            || rest.contains(['/', '\\', '\0'])
+        {
+            return None;
+        }
+        Some(OsString::from(rest))
+    }
+}
+
+/// Validate the header bytes (at least the first 128 bytes when present) and exact byte length of
+/// a macOS XNU AppleDouble v2 extended-attribute sidecar file (`._*`), matching Apple's
+/// `vfs_xattr.c` format (`ADH_MAGIC` + `ADH_VERSION` + `"Mac OS X        "` + 2 entries for
+/// `AD_FINDERINFO` (9) and `AD_RESOURCE` (2) + embedded `"ATTR"` xattr header + exact file size).
+pub fn is_valid_macos_appledouble_header(header: &[u8], file_size: u64) -> bool {
+    const ADH_HEADER_SIZE: u64 = 50; // 26-byte header + 2 * 12-byte entry descriptors
+    const AD_FINDERINFO: u32 = 9;
+    const AD_RESOURCE: u32 = 2;
+    const ATTR_HDR_SIZE: u64 = 36;
+
+    if header.len() < ADH_HEADER_SIZE as usize || file_size < ADH_HEADER_SIZE {
+        return false;
+    }
+    if &header[0..4] != &[0x00, 0x05, 0x16, 0x07]
+        || &header[4..8] != &[0x00, 0x02, 0x00, 0x00]
+        || &header[8..24] != b"Mac OS X        "
+    {
+        return false;
+    }
+    let num_entries = u16::from_be_bytes([header[24], header[25]]);
+    if num_entries != 2 {
+        return false;
+    }
+
+    let read_be_u32 = |off: usize| -> Option<u32> {
+        let slice: [u8; 4] = header.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(slice))
+    };
+
+    let mut finder: Option<(u64, u64)> = None;
+    let mut rsrc: Option<(u64, u64)> = None;
+    for idx in 0..2 {
+        let base = 26 + idx * 12;
+        let (Some(id), Some(off), Some(len)) = (
+            read_be_u32(base),
+            read_be_u32(base + 4),
+            read_be_u32(base + 8),
+        ) else {
+            return false;
+        };
+        let off = off as u64;
+        let len = len as u64;
+        if off < ADH_HEADER_SIZE {
+            return false;
+        }
+        match id {
+            AD_FINDERINFO if finder.is_none() => finder = Some((off, len)),
+            AD_RESOURCE if rsrc.is_none() => rsrc = Some((off, len)),
+            _ => return false,
+        }
+    }
+
+    let (Some((finder_off, finder_len)), Some((rsrc_off, rsrc_len))) = (finder, rsrc) else {
+        return false;
+    };
+    let (Some(finder_end), Some(rsrc_end)) = (
+        finder_off.checked_add(finder_len),
+        rsrc_off.checked_add(rsrc_len),
+    ) else {
+        return false;
+    };
+
+    // Entries must not overlap and must cover the exact file length (reject trailing payload smuggling).
+    if !(finder_end <= rsrc_off || rsrc_end <= finder_off) {
+        return false;
+    }
+    if finder_end.max(rsrc_end) != file_size {
+        return false;
+    }
+    if finder_len <= 32 {
+        return false;
+    }
+
+    // XNU places `attr_header_t` (36 bytes, magic `"ATTR"`) at 4-byte-aligned `finder_off + 32`.
+    let Some(attr_off) = finder_off
+        .checked_add(35)
+        .map(|v| v & !3)
+    else {
+        return false;
+    };
+    let Some(attr_hdr_end) = attr_off.checked_add(ATTR_HDR_SIZE) else {
+        return false;
+    };
+    if attr_hdr_end > finder_end || attr_hdr_end > header.len() as u64 {
+        return false;
+    }
+    let ao = attr_off as usize;
+    if header.get(ao..ao + 4) != Some(b"ATTR".as_slice()) {
+        return false;
+    }
+    let (Some(attr_total_size), Some(attr_data_start), Some(attr_data_len)) = (
+        read_be_u32(ao + 8),
+        read_be_u32(ao + 12),
+        read_be_u32(ao + 16),
+    ) else {
+        return false;
+    };
+    let attr_total_size = attr_total_size as u64;
+    let attr_data_start = attr_data_start as u64;
+    let attr_data_len = attr_data_len as u64;
+    if attr_total_size < attr_hdr_end || attr_total_size > finder_end {
+        return false;
+    }
+    if attr_data_start < attr_hdr_end {
+        return false;
+    }
+    let Some(attr_data_end) = attr_data_start.checked_add(attr_data_len) else {
+        return false;
+    };
+    attr_data_end <= attr_total_size
+}
+
+/// Returns `true` when `path` is a regular file (never a symlink or directory) whose contents
+/// parse as a genuine macOS XNU AppleDouble v2 extended-attribute sidecar.
+pub fn is_valid_macos_appledouble_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 128];
+    let mut read_len = 0usize;
+    while read_len < buf.len() {
+        match file.read(&mut buf[read_len..]) {
+            Ok(0) => break,
+            Ok(n) => read_len += n,
+            Err(_) => return false,
+        }
+    }
+    is_valid_macos_appledouble_header(&buf[..read_len], meta.len())
+}
+
+/// Returns `true` when `path` is a genuine macOS AppleDouble (`._<sibling>`) sidecar file on a
+/// volume that lacks native extended attributes (`volume_has_native_xattrs == false`), paired
+/// with an existing sibling in the same directory.
+///
+/// Always returns `false` on native-xattr volumes (APFS / HFS+) so unsealed `._*` files are
+/// never ignored there.
+pub fn is_appledouble_sidecar(path: &Path, volume_has_native_xattrs: bool) -> bool {
+    if volume_has_native_xattrs {
+        return false;
+    }
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let Some(sibling_name) = appledouble_sibling_name(file_name) else {
+        return false;
+    };
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if fs::symlink_metadata(parent.join(sibling_name)).is_err() {
+        return false;
+    }
+    is_valid_macos_appledouble_file(path)
 }
 
 /// Summary of entries copied or skipped by [`copy_dir_recursive_with_report`] and
@@ -264,6 +556,7 @@ fn walk_copy_dir(
     rel_parent: &Path,
     dst_root_canon: &Path,
     skip_canon: Option<&Path>,
+    src_has_native_xattrs: bool,
     active_dirs: &mut HashSet<PathBuf>,
     pending_symlinks: &mut Vec<PendingSymlink>,
     report: &mut CopyDirReport,
@@ -320,6 +613,7 @@ fn walk_copy_dir(
                 &child_rel,
                 dst_root_canon,
                 skip_canon,
+                src_has_native_xattrs,
                 active_dirs,
                 pending_symlinks,
                 report,
@@ -327,6 +621,9 @@ fn walk_copy_dir(
             active_dirs.remove(&sp_canon);
             res?;
         } else if ft.is_file() {
+            if is_appledouble_sidecar(&sp, src_has_native_xattrs) {
+                continue;
+            }
             if let Some(skip) = skip_canon {
                 if fs::canonicalize(&sp).ok().as_deref() == Some(skip) {
                     continue;
@@ -363,6 +660,7 @@ pub fn copy_dir_recursive_with_report(
         .with_context(|| format!("creating destination directory {}", dst.display()))?;
     let dst_root_canon = fs::canonicalize(dst)
         .with_context(|| format!("canonicalizing destination directory {}", dst.display()))?;
+    let src_has_native_xattrs = volume_supports_native_xattrs(&src_root_canon);
 
     let mut active_dirs = HashSet::new();
     active_dirs.insert(src_root_canon.clone());
@@ -375,6 +673,7 @@ pub fn copy_dir_recursive_with_report(
         Path::new(""),
         &dst_root_canon,
         skip_canon,
+        src_has_native_xattrs,
         &mut active_dirs,
         &mut pending_symlinks,
         &mut report,
@@ -533,8 +832,9 @@ pub fn copy_game_payload(
     })
 }
 
-/// Recursively copy non-symlink files from `src` to `dst`, skipping host-specific `*.mtl4a` files.
-fn copy_dir_skip_mtl4a(src: &Path, dst: &Path) -> Result<usize> {
+/// Recursively copy non-symlink files from `src` to `dst`, skipping host-specific `*.mtl4a` files
+/// and macOS AppleDouble (`._*`) sidecars on non-native-xattr volumes.
+fn copy_dir_skip_mtl4a(src: &Path, dst: &Path, src_has_native_xattrs: bool) -> Result<usize> {
     fs::create_dir_all(dst)?;
     let mut count = 0usize;
     for entry in fs::read_dir(src)?.flatten() {
@@ -547,8 +847,11 @@ fn copy_dir_skip_mtl4a(src: &Path, dst: &Path) -> Result<usize> {
         let src_p = entry.path();
         let dst_p = dst.join(entry.file_name());
         if ft.is_dir() {
-            count += copy_dir_skip_mtl4a(&src_p, &dst_p)?;
+            count += copy_dir_skip_mtl4a(&src_p, &dst_p, src_has_native_xattrs)?;
         } else if ft.is_file() {
+            if is_appledouble_sidecar(&src_p, src_has_native_xattrs) {
+                continue;
+            }
             if src_p
                 .extension()
                 .and_then(|s| s.to_str())
@@ -572,6 +875,7 @@ pub fn copy_portable_shader_cache(src_root: &Path, dst_root: &Path) -> Result<us
     }
     fs::create_dir_all(dst_root)
         .with_context(|| format!("creating {}", dst_root.display()))?;
+    let src_has_native_xattrs = volume_supports_native_xattrs(src_root);
 
     let mut total = 0usize;
     for entry in fs::read_dir(src_root)?.flatten() {
@@ -586,7 +890,7 @@ pub fn copy_portable_shader_cache(src_root: &Path, dst_root: &Path) -> Result<us
         if name_str.starts_with("ir") || name_str == "manifest" {
             let dst_sub = dst_root.join(&name);
             let _ = fs::remove_dir_all(&dst_sub);
-            total += copy_dir_skip_mtl4a(&entry.path(), &dst_sub)?;
+            total += copy_dir_skip_mtl4a(&entry.path(), &dst_sub, src_has_native_xattrs)?;
         }
     }
 
@@ -594,7 +898,7 @@ pub fn copy_portable_shader_cache(src_root: &Path, dst_root: &Path) -> Result<us
     if pso_manifest_src.is_dir() {
         let pso_manifest_dst = dst_root.join("pso/pso_manifest");
         let _ = fs::remove_dir_all(&pso_manifest_dst);
-        total += copy_dir_skip_mtl4a(&pso_manifest_src, &pso_manifest_dst)?;
+        total += copy_dir_skip_mtl4a(&pso_manifest_src, &pso_manifest_dst, src_has_native_xattrs)?;
     }
 
     Ok(total)
@@ -612,6 +916,7 @@ pub fn copy_ios_shader_cache(src_root: &Path, dst_root: &Path) -> Result<usize> 
     }
     fs::create_dir_all(dst_root)
         .with_context(|| format!("creating {}", dst_root.display()))?;
+    let src_has_native_xattrs = volume_supports_native_xattrs(src_root);
 
     let mut total = 0usize;
     for entry in fs::read_dir(src_root)?.flatten() {
@@ -625,7 +930,7 @@ pub fn copy_ios_shader_cache(src_root: &Path, dst_root: &Path) -> Result<usize> 
         if name.to_string_lossy().starts_with("ir") {
             let dst_sub = dst_root.join(&name);
             let _ = fs::remove_dir_all(&dst_sub);
-            total += copy_dir_skip_mtl4a(&entry.path(), &dst_sub)?;
+            total += copy_dir_skip_mtl4a(&entry.path(), &dst_sub, src_has_native_xattrs)?;
         }
     }
 
@@ -647,6 +952,15 @@ pub struct ShaderCacheScan {
 /// Walk a bundle's `ShaderCache` directory without following symlinks and tally portable shader
 /// files vs host-specific `*.mtl4a` archives.
 pub fn scan_shader_cache(shader_cache_dir: &Path, rel_base: &Path) -> ShaderCacheScan {
+    let volume_has_native_xattrs = volume_supports_native_xattrs(shader_cache_dir);
+    scan_shader_cache_with_xattr_mode(shader_cache_dir, rel_base, volume_has_native_xattrs)
+}
+
+pub(crate) fn scan_shader_cache_with_xattr_mode(
+    shader_cache_dir: &Path,
+    rel_base: &Path,
+    volume_has_native_xattrs: bool,
+) -> ShaderCacheScan {
     let mut scan = ShaderCacheScan::default();
     if !shader_cache_dir.is_dir() {
         return scan;
@@ -656,7 +970,13 @@ pub fn scan_shader_cache(shader_cache_dir: &Path, rel_base: &Path) -> ShaderCach
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in rd.flatten() {
+        let entries: Vec<fs::DirEntry> = rd.flatten().collect();
+        let sibling_names: HashSet<OsString> = if volume_has_native_xattrs {
+            HashSet::new()
+        } else {
+            entries.iter().map(|e| e.file_name()).collect()
+        };
+        for entry in entries {
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -667,6 +987,13 @@ pub fn scan_shader_cache(shader_cache_dir: &Path, rel_base: &Path) -> ShaderCach
             if ft.is_dir() {
                 stack.push(p);
             } else if ft.is_file() {
+                if !volume_has_native_xattrs
+                    && appledouble_sibling_name(&entry.file_name())
+                        .is_some_and(|sib| sibling_names.contains(&sib))
+                    && is_valid_macos_appledouble_file(&p)
+                {
+                    continue;
+                }
                 let ext = p.extension().and_then(|s| s.to_str());
                 if ext.is_some_and(|e| e.eq_ignore_ascii_case("mtl4a")) {
                     scan.mtl4a_files.push(
@@ -906,7 +1233,7 @@ pub fn otool_install_names(macho_path: &Path, arch: Option<&str>) -> BTreeSet<St
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1169,5 +1496,128 @@ mod tests {
         assert_eq!(report.symlinks_skipped_escaping, 1);
         assert_eq!(report.symlinks_skipped_dangling, 0);
         assert_eq!(report.symlinks_skipped_cycle, 1);
+    }
+
+    pub(crate) fn make_synthetic_macos_appledouble() -> Vec<u8> {
+        let mut buf = vec![0u8; 4096];
+        buf[0..4].copy_from_slice(&0x0005_1607u32.to_be_bytes()); // ADH_MAGIC
+        buf[4..8].copy_from_slice(&0x0002_0000u32.to_be_bytes()); // ADH_VERSION
+        buf[8..24].copy_from_slice(b"Mac OS X        "); // ADH_MACOSX
+        buf[24..26].copy_from_slice(&2u16.to_be_bytes()); // num_entries = 2
+        // Entry 0: AD_FINDERINFO (id=9, off=50, len=3760)
+        buf[26..30].copy_from_slice(&9u32.to_be_bytes());
+        buf[30..34].copy_from_slice(&50u32.to_be_bytes());
+        buf[34..38].copy_from_slice(&3760u32.to_be_bytes());
+        // Entry 1: AD_RESOURCE (id=2, off=3810, len=286)
+        buf[38..42].copy_from_slice(&2u32.to_be_bytes());
+        buf[42..46].copy_from_slice(&3810u32.to_be_bytes());
+        buf[46..50].copy_from_slice(&286u32.to_be_bytes());
+        // XNU attr_header_t @ offset 84
+        buf[84..88].copy_from_slice(b"ATTR");
+        buf[92..96].copy_from_slice(&3810u32.to_be_bytes()); // total_size
+        buf[96..100].copy_from_slice(&152u32.to_be_bytes()); // data_start
+        buf[100..104].copy_from_slice(&11u32.to_be_bytes()); // data_length
+        buf[118..120].copy_from_slice(&1u16.to_be_bytes()); // num_attrs
+        buf
+    }
+
+    #[test]
+    fn appledouble_header_and_sidecar_validation_is_strict() {
+        let valid = make_synthetic_macos_appledouble();
+        assert!(is_valid_macos_appledouble_header(&valid, valid.len() as u64));
+
+        // Reject trailing payload bytes smuggled after the AppleDouble container.
+        assert!(!is_valid_macos_appledouble_header(&valid, (valid.len() + 1) as u64));
+
+        // Reject corrupted ATTR magic, wrong ADH magic, and 0/1-entry headers.
+        let mut bad_attr = valid.clone();
+        bad_attr[84..88].copy_from_slice(b"\0\0\0\0");
+        assert!(!is_valid_macos_appledouble_header(&bad_attr, bad_attr.len() as u64));
+
+        let mut bad_magic = valid.clone();
+        bad_magic[0] = 0xFF;
+        assert!(!is_valid_macos_appledouble_header(&bad_magic, bad_magic.len() as u64));
+
+        let mut one_entry = valid.clone();
+        one_entry[24..26].copy_from_slice(&1u16.to_be_bytes());
+        assert!(!is_valid_macos_appledouble_header(&one_entry, one_entry.len() as u64));
+
+        // Reject FinderInfo-only header lacking XNU ATTR section.
+        let mut no_attr = vec![0u8; 82];
+        no_attr[0..4].copy_from_slice(&0x0005_1607u32.to_be_bytes());
+        no_attr[4..8].copy_from_slice(&0x0002_0000u32.to_be_bytes());
+        no_attr[8..24].copy_from_slice(b"Mac OS X        ");
+        no_attr[24..26].copy_from_slice(&2u16.to_be_bytes());
+        no_attr[26..30].copy_from_slice(&9u32.to_be_bytes());
+        no_attr[30..34].copy_from_slice(&50u32.to_be_bytes());
+        no_attr[34..38].copy_from_slice(&32u32.to_be_bytes());
+        no_attr[38..42].copy_from_slice(&2u32.to_be_bytes());
+        no_attr[42..46].copy_from_slice(&82u32.to_be_bytes());
+        no_attr[46..50].copy_from_slice(&0u32.to_be_bytes());
+        assert!(!is_valid_macos_appledouble_header(&no_attr, no_attr.len() as u64));
+
+        // Sibling name extraction rules.
+        assert_eq!(
+            appledouble_sibling_name(OsStr::new("._Info.plist")),
+            Some(OsString::from("Info.plist"))
+        );
+        assert_eq!(
+            appledouble_sibling_name(OsStr::new(".__CodeSignature")),
+            Some(OsString::from("_CodeSignature"))
+        );
+        for bad_name in ["._", "._.", "._..", "._._Info.plist", "Info.plist", "._a/b"] {
+            assert_eq!(
+                appledouble_sibling_name(OsStr::new(bad_name)),
+                None,
+                "expected {bad_name:?} to be rejected"
+            );
+        }
+
+        // Filesystem sidecar checks & shader cache scan.
+        let root = TempDirGuard::create_unique("port-factory-appledouble").unwrap();
+        let sc = root.path().join("ShaderCache");
+        let ir = sc.join("ir4.0.1-test");
+        fs::create_dir_all(&ir).unwrap();
+
+        let shader = ir.join("abc.aw2s");
+        let sidecar = ir.join("._abc.aw2s");
+        let double_sidecar = ir.join("._._abc.aw2s");
+        let orphan = ir.join("._orphan.aw2s");
+        fs::write(&shader, b"AW2S").unwrap();
+        fs::write(&sidecar, &valid).unwrap();
+        fs::write(&double_sidecar, &valid).unwrap();
+        fs::write(&orphan, &valid).unwrap();
+
+        assert!(!is_appledouble_sidecar(&sidecar, true));
+        assert!(is_appledouble_sidecar(&sidecar, false));
+        assert!(!is_appledouble_sidecar(&double_sidecar, false));
+        assert!(!is_appledouble_sidecar(&orphan, false));
+
+        #[cfg(unix)]
+        {
+            let link_ad = ir.join("._link.aw2s");
+            fs::write(ir.join("link.aw2s"), b"AW2S").unwrap();
+            std::os::unix::fs::symlink("._abc.aw2s", &link_ad).unwrap();
+            assert!(!is_appledouble_sidecar(&link_ad, false));
+            fs::remove_file(&link_ad).unwrap();
+            fs::remove_file(ir.join("link.aw2s")).unwrap();
+        }
+
+        fs::remove_file(&double_sidecar).unwrap();
+        fs::remove_file(&orphan).unwrap();
+
+        let exfat_scan = scan_shader_cache_with_xattr_mode(&sc, root.path(), false);
+        assert_eq!(exfat_scan.aw2s_files, 1);
+        assert_eq!(exfat_scan.portable_files, 1);
+
+        let apfs_scan = scan_shader_cache_with_xattr_mode(&sc, root.path(), true);
+        assert_eq!(apfs_scan.aw2s_files, 2);
+        assert_eq!(apfs_scan.portable_files, 2);
+
+        #[cfg(target_os = "macos")]
+        assert!(
+            volume_supports_native_xattrs(root.path()),
+            "macOS temp dir on APFS should report native xattr support"
+        );
     }
 }
