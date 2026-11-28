@@ -19,8 +19,13 @@ use crate::bundle_common::{
     find_or_build_release_binary, otool_install_names, set_executable_mode,
 };
 use crate::gpu_shaders::precompile_shaders_for_paths;
+use crate::pso_prewarm::{
+    default_pso_cache_root, discover_per_game_pso_manifest, discover_per_game_shader_manifest,
+    ensure_zero_mtl4a_in_dir, export_portable_pso_bundle, run_pso_prewarm, PsoPrewarmOptions,
+};
 use crate::scaffold::generate_embeddable_aot_crate;
 use crate::scanner::collect_pe_files;
+use crate::vfs::WinFs;
 use crate::win32_db::Win32Database;
 use anyhow::{bail, Context, Result};
 use pe_image::Pe;
@@ -72,6 +77,14 @@ pub struct SteamConvertOptions {
     /// Tier-1 entries (`ir*`, `manifest/`, `pso/pso_manifest/`, excluding host-specific
     /// `*.mtl4a` archives) are copied into `Contents/Resources/ShaderCache/`.
     pub bundle_shader_cache_from: Option<PathBuf>,
+    /// Optional explicit portable PSO manifest directory (`records.p2m` + `blobs/`) to export
+    /// into `Contents/Resources/ShaderCache/pso/pso_manifest/`. When `None`, `steam-convert`
+    /// auto-discovers `<pso_cache>/pso_manifests/<app_id>` if recorded.
+    pub pso_manifest_from: Option<PathBuf>,
+    /// When a portable PSO manifest is bundled and `precompile_shaders` is enabled, prewarm
+    /// Tier-1 `.aw2s` into the bundle and host `MTL4Archive` into the local host cache
+    /// (strictly outside the `.app` bundle).
+    pub prewarm_host_pso_cache: bool,
 }
 
 /// Environment inputs used to locate host runtime frameworks when staging an `.app` bundle.
@@ -856,6 +869,8 @@ pub struct SteamConvertResult {
     pub shaders_converted: usize,
     pub shaders_total: usize,
     pub shaders_failed: usize,
+    pub pso_recipes_bundled: usize,
+    pub host_pso_prewarmed: usize,
     pub registry_keys_seeded: usize,
     pub aot_cache_modules: usize,
     pub aot_prewarm_error: Option<String>,
@@ -1120,6 +1135,8 @@ pub fn convert_steam_game(
                 shaders_converted: 0,
                 shaders_total: 0,
                 shaders_failed: 0,
+                pso_recipes_bundled: 0,
+                host_pso_prewarmed: 0,
                 registry_keys_seeded: post.registry_entries.len(),
                 aot_cache_modules: 0,
                 aot_prewarm_error: None,
@@ -1156,6 +1173,8 @@ pub fn convert_steam_game(
                 shaders_converted: stats.active_wave32_converted,
                 shaders_total: stats.active_wave32_exports,
                 shaders_failed: stats.active_wave32_failed,
+                pso_recipes_bundled: 0,
+                host_pso_prewarmed: 0,
                 registry_keys_seeded: 0,
                 aot_cache_modules: 0,
                 aot_prewarm_error: None,
@@ -1189,6 +1208,8 @@ pub fn convert_steam_game(
                 shader_limit,
                 opts.max_aot_functions,
                 opts.bundle_shader_cache_from.as_deref(),
+                opts.pso_manifest_from.as_deref(),
+                opts.prewarm_host_pso_cache,
                 acquire_manifest.as_ref(),
                 store_label,
                 warnings,
@@ -1210,6 +1231,8 @@ fn package_macos_game_bundle(
     shader_limit: usize,
     max_aot_functions: usize,
     bundle_shader_cache_from: Option<&Path>,
+    pso_manifest_from: Option<&Path>,
+    prewarm_host_pso_cache: bool,
     acquire_manifest: Option<&AcquireManifest>,
     store_label: Option<String>,
     mut warnings: Vec<String>,
@@ -1324,6 +1347,9 @@ fn package_macos_game_bundle(
             acquire_manifest,
         })
     });
+    let manifest_app_id = GameManifest::parse(&manifest_toml)
+        .id
+        .filter(|s| !s.trim().is_empty());
     fs::write(&manifest_path, manifest_toml)?;
 
     // Copy runtime frameworks (`libmetalirconverter.dylib`, optional `libdxilconv.dylib`,
@@ -1409,6 +1435,91 @@ fn package_macos_game_bundle(
         if let Ok(copied) = copy_portable_shader_cache(src_cache, &shader_cache_dir) {
             shaders_converted += copied;
         }
+    }
+    // 6a. Portable per-game PsoManifest bundling (`Contents/Resources/ShaderCache/pso/pso_manifest`)
+    //     plus optional warm Tier-1 `.aw2s` (inside bundle) + host `MTL4Archive` prewarming
+    //     (strictly outside the `.app` bundle).
+    let mut pso_recipes_bundled = 0usize;
+    let mut host_pso_prewarmed = 0usize;
+    let host_shader_root = WinFs::default_shader_cache_dir();
+    let host_pso_root = default_pso_cache_root(None);
+    let resolved_pso_manifest = pso_manifest_from.map(Path::to_path_buf).or_else(|| {
+        manifest_app_id
+            .as_deref()
+            .and_then(|id| discover_per_game_pso_manifest(&host_pso_root, id))
+    });
+    let resolved_shader_manifest = manifest_app_id
+        .as_deref()
+        .and_then(|id| discover_per_game_shader_manifest(&host_shader_root, id));
+    if let Some(ref src_pso) = resolved_pso_manifest {
+        if src_pso
+            .join(dxil_metal::pso_manifest::RECORDS_FILE)
+            .is_file()
+        {
+            match export_portable_pso_bundle(
+                std::slice::from_ref(src_pso),
+                resolved_shader_manifest.as_deref(),
+                &shader_cache_dir,
+            ) {
+                Ok(exp) => {
+                    pso_recipes_bundled = exp.recipes_written;
+                    if exp.recipes_skipped_missing_blobs > 0 {
+                        warnings.push(format!(
+                            "bundled PsoManifest skipped {} recipe(s) with missing blobs",
+                            exp.recipes_skipped_missing_blobs
+                        ));
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("failed to bundle PsoManifest {}: {e:#}", src_pso.display());
+                    eprintln!("warning: {msg}");
+                    warnings.push(msg);
+                }
+            }
+        } else if pso_manifest_from.is_some() {
+            let msg = format!(
+                "requested --pso-manifest {} has no {}",
+                src_pso.display(),
+                dxil_metal::pso_manifest::RECORDS_FILE
+            );
+            eprintln!("warning: {msg}");
+            warnings.push(msg);
+        }
+    }
+    if pso_recipes_bundled > 0 && precompile_shaders && prewarm_host_pso_cache {
+        let mut pso_opts = PsoPrewarmOptions::new(workspace_root.to_path_buf());
+        pso_opts.manifest_path = Some(manifest_path.clone());
+        pso_opts.pso_manifest_dirs = vec![shader_cache_dir.join("pso/pso_manifest")];
+        pso_opts.shader_manifest_dir = shader_cache_dir
+            .join("manifest/records.aw2m")
+            .is_file()
+            .then(|| shader_cache_dir.join("manifest"));
+        // Write portable Tier-1 `.aw2s` into the bundle and host-specific `MTL4Archive`
+        // strictly outside the bundle into the host's local PSO cache root.
+        pso_opts.shader_cache_dir = Some(shader_cache_dir.clone());
+        pso_opts.pso_cache_dir = Some(host_pso_root);
+        pso_opts.runner_override = Some(loader_bin.clone());
+        match run_pso_prewarm(&pso_opts) {
+            Ok(rep) => {
+                if let Some(ref r) = rep.runner {
+                    host_pso_prewarmed = r.pso_compiled;
+                    shaders_converted += r.tier1_new_compiles;
+                    if r.pso_failed > 0 {
+                        warnings.push(format!(
+                            "host PSO prewarm compiled {}/{} recipe(s) ({} failed)",
+                            r.pso_compiled, r.pso_total, r.pso_failed
+                        ));
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("host PSO prewarm skipped: {e:#}");
+                eprintln!("warning: {msg}");
+                warnings.push(msg);
+            }
+        }
+        // Defensive guarantee: zero device-specific `*.mtl4a` inside the portable `.app`.
+        ensure_zero_mtl4a_in_dir(&shader_cache_dir);
     }
     stage_timings.shader_precompile_secs = t_shaders.elapsed().as_secs_f64();
 
@@ -1702,6 +1813,8 @@ fn package_macos_game_bundle(
         shaders_converted,
         shaders_total,
         shaders_failed,
+        pso_recipes_bundled,
+        host_pso_prewarmed,
         registry_keys_seeded: post.registry_entries.len(),
         aot_cache_modules,
         aot_prewarm_error,

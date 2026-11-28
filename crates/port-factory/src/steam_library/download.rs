@@ -534,6 +534,8 @@ pub fn port_steam_game(workspace_root: &Path, opts: &SteamPortOptions) -> Result
         shader_limit: opts.shader_limit,
         max_aot_functions: 0,
         bundle_shader_cache_from: None,
+        pso_manifest_from: None,
+        prewarm_host_pso_cache: opts.precompile_shaders,
     };
     convert_steam_game(workspace_root, &convert_opts)?;
 

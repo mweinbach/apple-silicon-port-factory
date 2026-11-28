@@ -370,6 +370,8 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let mut shader_limit: Option<usize> = None;
     let mut max_aot_functions = 2000usize;
     let mut bundle_shader_cache_from: Option<PathBuf> = None;
+    let mut pso_manifest_from: Option<PathBuf> = None;
+    let mut prewarm_host_pso_cache = true;
 
     let mut cur = ArgCursor::new(args);
     while let Some(a) = cur.next() {
@@ -391,6 +393,10 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
                 // Self-contained copy into `Contents/Resources/Game` is always enabled.
             }
             "--no-shaders" => precompile_shaders = false,
+            "--pso-manifest" => {
+                pso_manifest_from = Some(cur.next_path_or_err("--pso-manifest requires DIR")?);
+            }
+            "--no-host-pso-prewarm" => prewarm_host_pso_cache = false,
             "--shader-limit" | "--limit" => {
                 let raw = cur.next_or_err("--shader-limit requires N")?;
                 let parsed: usize = raw
@@ -436,6 +442,8 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         shader_limit,
         max_aot_functions,
         bundle_shader_cache_from,
+        pso_manifest_from,
+        prewarm_host_pso_cache,
     };
 
     let root = workspace_root();
@@ -504,6 +512,12 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         println!(
             "  Shader Pipeline    : {} Metal shader(s) pre-compiled",
             res.shaders_converted
+        );
+    }
+    if res.pso_recipes_bundled > 0 || res.host_pso_prewarmed > 0 {
+        println!(
+            "  PSO Prewarm        : {} portable recipe(s) bundled, {} host MTL4Archive PSO(s) prewarmed",
+            res.pso_recipes_bundled, res.host_pso_prewarmed
         );
     }
     if res.format == ConversionFormat::MacOsApp {

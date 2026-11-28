@@ -1,0 +1,908 @@
+//! Generic offline shader & Metal 4 PSO prewarming, manifest inspection, portable bundle
+//! export, and strict archive-only cache-hit verification (`cargo opsdb -- pso-prewarm`).
+//!
+//! `port-factory` intentionally does not depend on `d3d12-metal` or Metal directly. Instead:
+//! - Manifest parsing, integrity inspection, deduplication, and portable bundle export run in
+//!   pure Rust via [`dxil_metal::pso_manifest`].
+//! - GPU compilation into `MTL4Archive` and strict archive-only verification invoke the host
+//!   `port-runner` binary (`--prewarm-shaders` / `--verify-pso-cache --json`), keeping Metal 4
+//!   calls strictly inside `d3d12-metal` / `dxil-metal`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
+use dxil_metal::pso_manifest::{
+    export_portable_manifests, per_game_manifest_dir, per_game_shader_manifest_dir,
+    ExportPsoManifestReport, PortablePsoManifest, PsoManifestSummary, RECORDS_FILE,
+};
+use port_manifest::GameManifest;
+
+use crate::bundle_common::{find_or_build_host_port_runner, find_or_build_release_binary};
+use crate::json_output::{JsonObj, JsonValue};
+use crate::vfs::WinFs;
+
+/// Options for [`run_pso_prewarm`].
+#[derive(Debug, Clone)]
+pub struct PsoPrewarmOptions {
+    pub workspace_root: PathBuf,
+    /// Optional `game.toml` manifest (used for per-game `id` discovery and knobs).
+    pub manifest_path: Option<PathBuf>,
+    /// Optional game directory or `.app` bundle path.
+    pub game_dir: Option<PathBuf>,
+    /// Explicit portable PSO manifest director(ies) (`records.p2m` + `blobs/`).
+    pub pso_manifest_dirs: Vec<PathBuf>,
+    /// Explicit portable Tier-1 shader manifest directory (`records.aw2m` + `dxil/` + `rs/`).
+    pub shader_manifest_dir: Option<PathBuf>,
+    /// Override writable Tier-1 `.aw2s` shader cache root (`PORT_SHADER_CACHE`).
+    pub shader_cache_dir: Option<PathBuf>,
+    /// Override writable Tier-2 `MTL4Archive` PSO cache root (`PORT_PSO_CACHE`).
+    pub pso_cache_dir: Option<PathBuf>,
+    /// Worker thread count override (`--prewarm-jobs N`).
+    pub jobs: Option<usize>,
+    /// After prewarming, re-open a fresh `PipelineCache` and validate 100% archive-only hits.
+    pub verify: bool,
+    /// Skip compiling; only validate archive-only hits against existing `MTL4Archive`s.
+    pub verify_only: bool,
+    /// Pure-Rust manifest inspection only (do not invoke `port-runner`).
+    pub inspect_only: bool,
+    /// Hash-verify every referenced blob during inspection (slower, checks bit-rot).
+    pub verify_blob_hashes: bool,
+    /// Export deduplicated portable `pso_manifest` (and optional `shader_manifest`) into this
+    /// target directory or `.app` bundle's `Contents/Resources/ShaderCache/` (zero `*.mtl4a`).
+    pub export_bundle_dir: Option<PathBuf>,
+    /// Optional pre-resolved `port-runner` binary path (useful in tests or `steam-convert`).
+    pub runner_override: Option<PathBuf>,
+}
+
+impl PsoPrewarmOptions {
+    pub fn new(workspace_root: PathBuf) -> Self {
+        Self {
+            workspace_root,
+            manifest_path: None,
+            game_dir: None,
+            pso_manifest_dirs: Vec::new(),
+            shader_manifest_dir: None,
+            shader_cache_dir: None,
+            pso_cache_dir: None,
+            jobs: None,
+            verify: false,
+            verify_only: false,
+            inspect_only: false,
+            verify_blob_hashes: false,
+            export_bundle_dir: None,
+            runner_override: None,
+        }
+    }
+}
+
+/// Parsed JSON payload returned by `port-runner --prewarm-shaders --json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunnerPrewarmStats {
+    pub device_identity: String,
+    pub was_cold_device: bool,
+    pub manifests_processed: usize,
+    pub tier1_total: usize,
+    pub tier1_compiled: usize,
+    pub tier1_failed: usize,
+    pub tier1_cache_hits: usize,
+    pub tier1_new_compiles: usize,
+    pub pso_total: usize,
+    pub pso_compiled: usize,
+    pub pso_failed: usize,
+    pub pso_archive_hits: usize,
+    pub pso_memory_hits: usize,
+    pub pso_new_compiles: usize,
+    pub archive_written: Option<PathBuf>,
+    pub elapsed_ms: u64,
+    pub verify_ran: bool,
+    pub verify_passed: bool,
+    pub verify_archives_loaded: usize,
+    pub verify_indexed_keys: usize,
+    pub verify_pso_total: usize,
+    pub verify_pso_hits: usize,
+    pub verify_pso_misses: usize,
+    pub verify_archive_hits: u64,
+    pub verify_memory_hits: u64,
+    pub verify_compiles: u64,
+    pub verify_elapsed_ms: u64,
+}
+
+/// Complete result returned by [`run_pso_prewarm`].
+#[derive(Debug, Clone, Default)]
+pub struct PsoPrewarmReport {
+    pub app_id: Option<String>,
+    pub pso_manifest_dirs: Vec<PathBuf>,
+    pub shader_manifest_dir: Option<PathBuf>,
+    pub manifest_summaries: Vec<PsoManifestSummary>,
+    pub export_report: Option<ExportPsoManifestReport>,
+    pub exported_to: Option<PathBuf>,
+    pub runner: Option<RunnerPrewarmStats>,
+    pub runner_exit_code: i32,
+}
+
+impl PsoPrewarmReport {
+    pub fn total_unique_recipes(&self) -> usize {
+        self.manifest_summaries.iter().map(|s| s.unique_recipes).sum()
+    }
+
+    pub fn verification_passed(&self) -> bool {
+        match &self.runner {
+            Some(r) if r.verify_ran => r.verify_passed,
+            _ => true,
+        }
+    }
+
+    pub fn to_json_data(&self) -> JsonValue {
+        let mut summaries_arr = Vec::with_capacity(self.manifest_summaries.len());
+        for s in &self.manifest_summaries {
+            summaries_arr.push(
+                JsonObj::new()
+                    .str("dir", s.dir.display().to_string())
+                    .usize("total_records", s.total_records)
+                    .usize("unique_recipes", s.unique_recipes)
+                    .usize("compute", s.compute)
+                    .usize("graphics", s.graphics)
+                    .usize("graphics_icb", s.graphics_icb)
+                    .usize("mesh", s.mesh)
+                    .usize("mesh_icb", s.mesh_icb)
+                    .usize("geometry", s.geometry)
+                    .usize("tessellation", s.tessellation)
+                    .usize("unique_blobs", s.unique_blobs)
+                    .usize("present_blobs", s.present_blobs)
+                    .usize("missing_blobs", s.missing_blobs)
+                    .usize("corrupt_blobs", s.corrupt_blobs)
+                    .u64("total_blob_bytes", s.total_blob_bytes)
+                    .bool("clean_tail", s.clean_tail)
+                    .str("content_digest", format!("{:032x}", s.content_digest))
+                    .build(),
+            );
+        }
+        let mut obj = JsonObj::new()
+            .opt_str("app_id", self.app_id.clone())
+            .str_array(
+                "pso_manifest_dirs",
+                self.pso_manifest_dirs
+                    .iter()
+                    .map(|p| p.display().to_string()),
+            )
+            .opt_str(
+                "shader_manifest_dir",
+                self.shader_manifest_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string()),
+            )
+            .val("manifests", JsonValue::Array(summaries_arr));
+
+        if let Some(ref exp) = self.export_report {
+            obj = obj.val(
+                "export",
+                JsonObj::new()
+                    .opt_str(
+                        "destination",
+                        self.exported_to.as_ref().map(|p| p.display().to_string()),
+                    )
+                    .usize("recipes_written", exp.recipes_written)
+                    .usize(
+                        "recipes_skipped_missing_blobs",
+                        exp.recipes_skipped_missing_blobs,
+                    )
+                    .usize("blobs_copied", exp.blobs_copied)
+                    .u64("bytes_copied", exp.bytes_copied)
+                    .str("content_digest", format!("{:032x}", exp.content_digest))
+                    .build(),
+            );
+        }
+        if let Some(ref r) = self.runner {
+            let mut robj = JsonObj::new()
+                .str("device_identity", r.device_identity.clone())
+                .bool("was_cold_device", r.was_cold_device)
+                .usize("manifests_processed", r.manifests_processed)
+                .usize("tier1_total", r.tier1_total)
+                .usize("tier1_compiled", r.tier1_compiled)
+                .usize("tier1_failed", r.tier1_failed)
+                .usize("tier1_cache_hits", r.tier1_cache_hits)
+                .usize("tier1_new_compiles", r.tier1_new_compiles)
+                .usize("pso_total", r.pso_total)
+                .usize("pso_compiled", r.pso_compiled)
+                .usize("pso_failed", r.pso_failed)
+                .usize("pso_archive_hits", r.pso_archive_hits)
+                .usize("pso_memory_hits", r.pso_memory_hits)
+                .usize("pso_new_compiles", r.pso_new_compiles)
+                .opt_str(
+                    "archive_written",
+                    r.archive_written.as_ref().map(|p| p.display().to_string()),
+                )
+                .u64("elapsed_ms", r.elapsed_ms);
+            if r.verify_ran {
+                robj = robj.val(
+                    "verify",
+                    JsonObj::new()
+                        .bool("passed", r.verify_passed)
+                        .usize("archives_loaded", r.verify_archives_loaded)
+                        .usize("indexed_keys", r.verify_indexed_keys)
+                        .usize("pso_total", r.verify_pso_total)
+                        .usize("pso_hits", r.verify_pso_hits)
+                        .usize("pso_misses", r.verify_pso_misses)
+                        .u64("archive_hits", r.verify_archive_hits)
+                        .u64("memory_hits", r.verify_memory_hits)
+                        .u64("compiles", r.verify_compiles)
+                        .u64("elapsed_ms", r.verify_elapsed_ms)
+                        .build(),
+                );
+            }
+            obj = obj.val("prewarm", robj.build());
+        }
+        obj.build()
+    }
+}
+
+/// Default writable Tier-2 PSO cache root (`PORT_PSO_CACHE` / `AW2_PSO_CACHE` /
+/// `<default shader cache>/pso`).
+pub fn default_pso_cache_root(shader_cache_override: Option<&Path>) -> PathBuf {
+    if let Some(v) = std::env::var_os("PORT_PSO_CACHE")
+        .or_else(|| std::env::var_os("AW2_PSO_CACHE"))
+        .filter(|v| !v.is_empty() && v != "0" && v != "off")
+    {
+        return PathBuf::from(v);
+    }
+    shader_cache_override
+        .map(Path::to_path_buf)
+        .unwrap_or_else(WinFs::default_shader_cache_dir)
+        .join("pso")
+}
+
+/// Looks up a per-game recorded PSO manifest directory (`<pso_root>/pso_manifests/<id>`)
+/// containing a valid `records.p2m` file. Never returns the legacy shared `pso_manifest/` dir so
+/// bundle packaging never leaks another game's recipes.
+pub fn discover_per_game_pso_manifest(pso_cache_root: &Path, app_id: &str) -> Option<PathBuf> {
+    if app_id.trim().is_empty() {
+        return None;
+    }
+    let dir = per_game_manifest_dir(pso_cache_root, app_id);
+    dir.join(RECORDS_FILE).is_file().then_some(dir)
+}
+
+/// Looks up a per-game recorded Tier-1 shader manifest directory (`<shader_root>/manifests/<id>`)
+/// containing `records.aw2m`.
+pub fn discover_per_game_shader_manifest(shader_cache_root: &Path, app_id: &str) -> Option<PathBuf> {
+    if app_id.trim().is_empty() {
+        return None;
+    }
+    let dir = per_game_shader_manifest_dir(shader_cache_root, app_id);
+    dir.join("records.aw2m").is_file().then_some(dir)
+}
+
+fn is_app_bundle_dir(p: &Path) -> bool {
+    p.is_dir()
+        && p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        && p.join("Contents").is_dir()
+}
+
+fn load_app_id_from_manifest(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let m = GameManifest::parse(&text);
+    m.id.filter(|s| !s.trim().is_empty())
+}
+
+fn push_unique_manifest_dir(pso_dirs: &mut Vec<PathBuf>, d: PathBuf) {
+    if d.join(RECORDS_FILE).is_file() && !pso_dirs.contains(&d) {
+        pso_dirs.push(d);
+    }
+}
+
+/// Resolves target `app_id`, PSO manifest director(ies), and optional Tier-1 shader manifest dir.
+pub fn resolve_manifest_inputs(
+    opts: &PsoPrewarmOptions,
+) -> Result<(Option<String>, Option<PathBuf>, Vec<PathBuf>, Option<PathBuf>)> {
+    let mut resolved_manifest_toml = opts.manifest_path.clone();
+    let mut app_bundle_shader_cache: Option<PathBuf> = None;
+
+    if let Some(ref gd) = opts.game_dir {
+        if is_app_bundle_dir(gd) {
+            let res = gd.join("Contents/Resources");
+            if resolved_manifest_toml.is_none() && res.join("game.toml").is_file() {
+                resolved_manifest_toml = Some(res.join("game.toml"));
+            }
+            let sc = res.join("ShaderCache");
+            if sc.is_dir() {
+                app_bundle_shader_cache = Some(sc);
+            }
+        } else if resolved_manifest_toml.is_none() && gd.join("game.toml").is_file() {
+            resolved_manifest_toml = Some(gd.join("game.toml"));
+        }
+    }
+
+    let app_id = resolved_manifest_toml
+        .as_deref()
+        .and_then(load_app_id_from_manifest);
+
+    let shader_cache_root = opts
+        .shader_cache_dir
+        .clone()
+        .unwrap_or_else(WinFs::default_shader_cache_dir);
+    let pso_cache_root = opts
+        .pso_cache_dir
+        .clone()
+        .unwrap_or_else(|| default_pso_cache_root(opts.shader_cache_dir.as_deref()));
+
+    let mut pso_dirs: Vec<PathBuf> = Vec::new();
+
+    if !opts.pso_manifest_dirs.is_empty() {
+        for explicit in &opts.pso_manifest_dirs {
+            if !explicit.join(RECORDS_FILE).is_file() {
+                bail!(
+                    "PSO manifest not found at {} (expected {RECORDS_FILE})",
+                    explicit.display()
+                );
+            }
+            push_unique_manifest_dir(&mut pso_dirs, explicit.clone());
+        }
+    } else {
+        if let Some(ref sc) = app_bundle_shader_cache {
+            push_unique_manifest_dir(&mut pso_dirs, sc.join("pso/pso_manifest"));
+        }
+        if let Some(ref id) = app_id {
+            if let Some(per_game) = discover_per_game_pso_manifest(&pso_cache_root, id) {
+                push_unique_manifest_dir(&mut pso_dirs, per_game);
+            }
+        }
+        if pso_dirs.is_empty() {
+            if let Some(v) = std::env::var_os("PORT_PSO_MANIFEST")
+                .or_else(|| std::env::var_os("AW2_PSO_MANIFEST"))
+                .filter(|v| !v.is_empty() && v != "0" && v != "off")
+            {
+                push_unique_manifest_dir(&mut pso_dirs, PathBuf::from(v));
+            }
+        }
+        if pso_dirs.is_empty() {
+            push_unique_manifest_dir(&mut pso_dirs, pso_cache_root.join("pso_manifest"));
+            if let Ok(rd) = fs::read_dir(pso_cache_root.join("pso_manifests")) {
+                let mut subs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                subs.sort();
+                for sub in subs {
+                    push_unique_manifest_dir(&mut pso_dirs, sub);
+                }
+            }
+        }
+    }
+
+    let shader_manifest_dir = if let Some(ref explicit) = opts.shader_manifest_dir {
+        Some(explicit.clone())
+    } else if let Some(ref sc) = app_bundle_shader_cache {
+        let cand = sc.join("manifest");
+        cand.join("records.aw2m").is_file().then_some(cand)
+    } else if let Some(ref id) = app_id {
+        discover_per_game_shader_manifest(&shader_cache_root, id)
+    } else {
+        let def = shader_cache_root.join("manifest");
+        def.join("records.aw2m").is_file().then_some(def)
+    };
+
+    Ok((app_id, resolved_manifest_toml, pso_dirs, shader_manifest_dir))
+}
+
+/// Exports portable PSO recipes (deduplicated `records.p2m` + only referenced blobs) and optional
+/// Tier-1 shader manifest into `dst_shader_cache_dir` (e.g. `<App>.app/Contents/Resources/ShaderCache`),
+/// strictly excluding host-specific `*.mtl4a` archives.
+pub fn export_portable_pso_bundle(
+    src_pso_manifest_dirs: &[PathBuf],
+    src_shader_manifest_dir: Option<&Path>,
+    dst_shader_cache_dir: &Path,
+) -> Result<ExportPsoManifestReport> {
+    let dst_pso_manifest = dst_shader_cache_dir.join("pso").join("pso_manifest");
+    let exp = export_portable_manifests(src_pso_manifest_dirs, &dst_pso_manifest)
+        .map_err(anyhow::Error::msg)?;
+    if let Some(src_sm) = src_shader_manifest_dir {
+        if src_sm.join("records.aw2m").is_file() {
+            let dst_sm = dst_shader_cache_dir.join("manifest");
+            let _ = dxil_metal::manifest::Manifest::export_portable(
+                std::slice::from_ref(&src_sm.to_path_buf()),
+                &dst_sm,
+            );
+        }
+    }
+    Ok(exp)
+}
+
+/// Removes any accidentally present host-specific `*.mtl4a` / `*.idx` files under a bundle
+/// `ShaderCache` root.
+pub fn ensure_zero_mtl4a_in_dir(dir: &Path) -> usize {
+    let mut removed = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e == "mtl4a")
+            {
+                let _ = fs::remove_file(&p);
+                let _ = fs::remove_file(p.with_extension("idx"));
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Lightweight JSON field extractors for the structured envelope emitted by
+/// `port-runner --prewarm-shaders --json` (zero `serde` dependency).
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if after.starts_with("null") {
+        return None;
+    }
+    let after = after.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = after.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+fn extract_json_u64(json: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn extract_json_bool(json: &str, key: &str) -> Option<bool> {
+    let needle = format!("\"{key}\"");
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if after.starts_with("true") {
+        Some(true)
+    } else if after.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn extract_json_object<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let idx = json.find(&needle)?;
+    let rest = &json[idx + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    if !after.starts_with('{') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, ch) in after.char_indices() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(&after[..=i]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+pub fn parse_runner_prewarm_json(stdout: &str) -> Option<RunnerPrewarmStats> {
+    let data = extract_json_object(stdout, "data").unwrap_or(stdout);
+    let device_identity = extract_json_str(data, "device_identity")?;
+    let mut st = RunnerPrewarmStats {
+        device_identity,
+        was_cold_device: extract_json_bool(data, "was_cold_device").unwrap_or(false),
+        manifests_processed: extract_json_u64(data, "manifests_processed").unwrap_or(0) as usize,
+        tier1_total: extract_json_u64(data, "tier1_total").unwrap_or(0) as usize,
+        tier1_compiled: extract_json_u64(data, "tier1_compiled").unwrap_or(0) as usize,
+        tier1_failed: extract_json_u64(data, "tier1_failed").unwrap_or(0) as usize,
+        tier1_cache_hits: extract_json_u64(data, "tier1_cache_hits").unwrap_or(0) as usize,
+        tier1_new_compiles: extract_json_u64(data, "tier1_new_compiles").unwrap_or(0) as usize,
+        pso_total: extract_json_u64(data, "pso_total").unwrap_or(0) as usize,
+        pso_compiled: extract_json_u64(data, "pso_compiled").unwrap_or(0) as usize,
+        pso_failed: extract_json_u64(data, "pso_failed").unwrap_or(0) as usize,
+        pso_archive_hits: extract_json_u64(data, "pso_archive_hits").unwrap_or(0) as usize,
+        pso_memory_hits: extract_json_u64(data, "pso_memory_hits").unwrap_or(0) as usize,
+        pso_new_compiles: extract_json_u64(data, "pso_new_compiles").unwrap_or(0) as usize,
+        archive_written: extract_json_str(data, "archive_written").map(PathBuf::from),
+        elapsed_ms: extract_json_u64(data, "elapsed_ms").unwrap_or(0),
+        ..Default::default()
+    };
+    if let Some(ver) = extract_json_object(data, "verify") {
+        st.verify_ran = true;
+        st.verify_passed = extract_json_bool(ver, "passed").unwrap_or(false);
+        st.verify_archives_loaded = extract_json_u64(ver, "archives_loaded").unwrap_or(0) as usize;
+        st.verify_indexed_keys = extract_json_u64(ver, "indexed_keys").unwrap_or(0) as usize;
+        st.verify_pso_total = extract_json_u64(ver, "pso_total").unwrap_or(0) as usize;
+        st.verify_pso_hits = extract_json_u64(ver, "pso_hits").unwrap_or(0) as usize;
+        st.verify_pso_misses = extract_json_u64(ver, "pso_misses").unwrap_or(0) as usize;
+        st.verify_archive_hits = extract_json_u64(ver, "archive_hits").unwrap_or(0);
+        st.verify_memory_hits = extract_json_u64(ver, "memory_hits").unwrap_or(0);
+        st.verify_compiles = extract_json_u64(ver, "compiles").unwrap_or(0);
+        st.verify_elapsed_ms = extract_json_u64(ver, "elapsed_ms").unwrap_or(0);
+    }
+    Some(st)
+}
+
+/// Runs the generic offline PSO manifest inspection, export, `MTL4Archive` prewarming, and
+/// optional strict archive-only cache-hit verification workflow.
+pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
+    let (app_id, resolved_manifest_toml, pso_dirs, shader_manifest_dir) =
+        resolve_manifest_inputs(opts)?;
+
+    let mut manifest_summaries = Vec::with_capacity(pso_dirs.len());
+    for dir in &pso_dirs {
+        let loaded = PortablePsoManifest::load(dir).map_err(anyhow::Error::msg)?;
+        manifest_summaries.push(loaded.inspect(opts.verify_blob_hashes));
+    }
+
+    let mut report = PsoPrewarmReport {
+        app_id,
+        pso_manifest_dirs: pso_dirs.clone(),
+        shader_manifest_dir: shader_manifest_dir.clone(),
+        manifest_summaries,
+        export_report: None,
+        exported_to: None,
+        runner: None,
+        runner_exit_code: 0,
+    };
+
+    // Export portable bundle if requested (`--export-bundle <APP_OR_DIR>`).
+    if let Some(ref dst_raw) = opts.export_bundle_dir {
+        if pso_dirs.is_empty() {
+            bail!("cannot export portable PSO bundle: no PsoManifest (records.p2m) discovered");
+        }
+        let dst_shader_cache = if is_app_bundle_dir(dst_raw) {
+            dst_raw.join("Contents/Resources/ShaderCache")
+        } else {
+            dst_raw.clone()
+        };
+        let exp = export_portable_pso_bundle(
+            &pso_dirs,
+            shader_manifest_dir.as_deref(),
+            &dst_shader_cache,
+        )?;
+        ensure_zero_mtl4a_in_dir(&dst_shader_cache);
+        report.export_report = Some(exp);
+        report.exported_to = Some(dst_shader_cache);
+    }
+
+    if opts.inspect_only {
+        return Ok(report);
+    }
+
+    if pso_dirs.is_empty() && shader_manifest_dir.is_none() {
+        bail!(
+            "no PSO manifest (records.p2m) or Tier-1 shader manifest (records.aw2m) found; \
+             run the game once to record its PSOs, or pass --pso-manifest <DIR>"
+        );
+    }
+
+    let runner = match &opts.runner_override {
+        Some(p) => p.clone(),
+        None => find_or_build_host_port_runner(&opts.workspace_root)?,
+    };
+
+    let mut cmd = Command::new(&runner);
+    if let Some(ref mp) = resolved_manifest_toml {
+        cmd.arg("--manifest").arg(mp);
+    }
+    if !opts.verify_only {
+        cmd.arg("--prewarm-shaders");
+    }
+    if opts.verify || opts.verify_only {
+        cmd.arg("--verify-pso-cache");
+    }
+    // Pass explicit manifest director(ies) so `port-runner` prewarms and verifies exactly the
+    // targeted game's manifest(s) (rather than unrelated games). When `--export-bundle` merged
+    // manifests into a bundle dir, pass the exported manifest so `prewarmed_manifests.txt`
+    // records the exact bundled digest on the host immediately.
+    let runner_pso_dirs: Vec<PathBuf> = if let Some(ref exported_sc) = report.exported_to {
+        let exported_pso = exported_sc.join("pso/pso_manifest");
+        if exported_pso.join(RECORDS_FILE).is_file() {
+            vec![exported_pso]
+        } else {
+            pso_dirs.clone()
+        }
+    } else {
+        pso_dirs.clone()
+    };
+    for dir in &runner_pso_dirs {
+        cmd.arg("--pso-manifest").arg(dir);
+    }
+    if let Some(n) = opts.jobs {
+        cmd.arg("--prewarm-jobs").arg(n.to_string());
+    }
+    cmd.arg("--json");
+
+    if let Some(ref sc) = opts.shader_cache_dir {
+        cmd.env("PORT_SHADER_CACHE", sc);
+    }
+    if let Some(ref pc) = opts.pso_cache_dir {
+        cmd.env("PORT_PSO_CACHE", pc);
+    }
+    if let Some(ref sm) = shader_manifest_dir {
+        cmd.env("PORT_SHADER_MANIFEST", sm);
+    } else if !opts.pso_manifest_dirs.is_empty() {
+        // Explicit `--pso-manifest` without `--shader-manifest`: prevent unrelated global
+        // `~/Translator/ShaderCache/manifest` entries from being compiled alongside this target.
+        cmd.env("PORT_SHADER_MANIFEST", "0");
+    }
+    if std::env::var_os("PORT_SHADERD").is_none() && std::env::var_os("AW2_SHADERD").is_none() {
+        if let Some(sibling) = runner.parent().map(|d| d.join("dxil-metald")) {
+            if sibling.is_file() {
+                cmd.env("PORT_SHADERD", sibling);
+            }
+        } else if let Ok(helper) = find_or_build_release_binary(&opts.workspace_root, "dxil-metald")
+        {
+            cmd.env("PORT_SHADERD", helper);
+        }
+    }
+
+    let out = cmd
+        .output()
+        .with_context(|| format!("invoking {} for pso-prewarm", runner.display()))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    report.runner_exit_code = out.status.code().unwrap_or(1);
+    report.runner = parse_runner_prewarm_json(&stdout);
+
+    if report.runner.is_none() && !out.status.success() {
+        bail!(
+            "port-runner pso-prewarm failed (exit {}): {}",
+            report.runner_exit_code,
+            stderr.trim()
+        );
+    }
+    Ok(report)
+}
+
+/// Formats a human-readable summary of [`PsoPrewarmReport`].
+pub fn format_pso_prewarm_report(report: &PsoPrewarmReport) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = writeln!(s, "=== Metal 4 Shader & PSO Prewarm ===");
+    if let Some(ref id) = report.app_id {
+        let _ = writeln!(s, "  App ID           : {id}");
+    }
+    if report.manifest_summaries.is_empty() {
+        let _ = writeln!(s, "  PSO Manifests    : (none found)");
+    } else {
+        for m in &report.manifest_summaries {
+            let _ = writeln!(
+                s,
+                "  PSO Manifest     : {} ({} unique recipes: cs={} gfx={} gfx_icb={} mesh={} mesh_icb={} gs={} tess={}; blobs={}/{}, missing={}, corrupt={}, {:.2} MiB, digest={:032x})",
+                m.dir.display(),
+                m.unique_recipes,
+                m.compute,
+                m.graphics,
+                m.graphics_icb,
+                m.mesh,
+                m.mesh_icb,
+                m.geometry,
+                m.tessellation,
+                m.present_blobs,
+                m.unique_blobs,
+                m.missing_blobs,
+                m.corrupt_blobs,
+                m.total_blob_bytes as f64 / (1024.0 * 1024.0),
+                m.content_digest,
+            );
+        }
+    }
+    if let Some(ref exp) = report.export_report {
+        let _ = writeln!(
+            s,
+            "  Portable Export  : {} ({} recipes, {} blobs, {:.2} MiB, {} skipped, digest={:032x})",
+            report
+                .exported_to
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            exp.recipes_written,
+            exp.blobs_copied,
+            exp.bytes_copied as f64 / (1024.0 * 1024.0),
+            exp.recipes_skipped_missing_blobs,
+            exp.content_digest,
+        );
+    }
+    if let Some(ref r) = report.runner {
+        let _ = writeln!(s, "  Device / OS      : {}", r.device_identity);
+        let _ = writeln!(s, "  Cold Device      : {}", r.was_cold_device);
+        let _ = writeln!(
+            s,
+            "  Tier-1 Shaders   : {}/{} ready (cache_hits={}, new_compiles={}, failed={})",
+            r.tier1_compiled, r.tier1_total, r.tier1_cache_hits, r.tier1_new_compiles, r.tier1_failed
+        );
+        let _ = writeln!(
+            s,
+            "  Metal 4 PSOs     : {}/{} ready (archive_hits={}, memory_hits={}, new_compiles={}, failed={})",
+            r.pso_compiled,
+            r.pso_total,
+            r.pso_archive_hits,
+            r.pso_memory_hits,
+            r.pso_new_compiles,
+            r.pso_failed
+        );
+        if let Some(ref arch) = r.archive_written {
+            let _ = writeln!(s, "  Archive Written  : {}", arch.display());
+        }
+        let _ = writeln!(s, "  Prewarm Elapsed  : {} ms", r.elapsed_ms);
+        if r.verify_ran {
+            let _ = writeln!(
+                s,
+                "  Archive Verify   : {} ({}/{} recipes hit, {} misses; archives={}, indexed_keys={}, archive_hits={}, memory_hits={}, compiles={}, {} ms)",
+                if r.verify_passed { "PASS" } else { "FAIL" },
+                r.verify_pso_hits,
+                r.verify_pso_total,
+                r.verify_pso_misses,
+                r.verify_archives_loaded,
+                r.verify_indexed_keys,
+                r.verify_archive_hits,
+                r.verify_memory_hits,
+                r.verify_compiles,
+                r.verify_elapsed_ms
+            );
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundle_common::TempDirGuard;
+    use dxil_metal::hash::hash128;
+    use dxil_metal::pso_manifest::{
+        blob_path, encode_framed_payload, encode_recipe, write_atomic_once, PsoRecipe,
+    };
+
+    fn write_sample_manifest(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let rs = b"RTS0_TEST";
+        let cs = b"DXBC_TEST";
+        let rs_h = hash128(rs);
+        let cs_h = hash128(cs);
+        write_atomic_once(&blob_path(dir, rs_h), rs).unwrap();
+        write_atomic_once(&blob_path(dir, cs_h), cs).unwrap();
+        let recipe = PsoRecipe::Compute {
+            rs_hash: rs_h,
+            cs_hash: cs_h,
+            pin_tg: true,
+            immut_opt: true,
+        };
+        let framed = encode_framed_payload(&encode_recipe(&recipe));
+        fs::write(dir.join(RECORDS_FILE), &framed).unwrap();
+    }
+
+    #[test]
+    fn inspect_and_export_bundle_excludes_mtl4a_and_parses_runner_json() {
+        let tmp = TempDirGuard::create_unique("pso_prewarm_unit").unwrap();
+        let src_manifest = tmp.path().join("recorded");
+        write_sample_manifest(&src_manifest);
+
+        let fake_app = tmp.path().join("Sample.app");
+        let fake_sc = fake_app.join("Contents/Resources/ShaderCache");
+        fs::create_dir_all(fake_sc.join("pso/device-a")).unwrap();
+        // Plant a stray host archive that export must strip.
+        fs::write(fake_sc.join("pso/device-a/stray.mtl4a"), b"STRAY").unwrap();
+
+        let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        opts.pso_manifest_dirs.push(src_manifest.clone());
+        opts.inspect_only = true;
+        opts.verify_blob_hashes = true;
+        opts.export_bundle_dir = Some(fake_app.clone());
+
+        let rep = run_pso_prewarm(&opts).unwrap();
+        assert_eq!(rep.total_unique_recipes(), 1);
+        assert_eq!(rep.manifest_summaries[0].missing_blobs, 0);
+        assert_eq!(rep.manifest_summaries[0].corrupt_blobs, 0);
+        let exp = rep.export_report.as_ref().unwrap();
+        assert_eq!(exp.recipes_written, 1);
+        assert_eq!(exp.blobs_copied, 2);
+        assert!(fake_sc.join("pso/pso_manifest/records.p2m").is_file());
+        assert!(!fake_sc.join("pso/device-a/stray.mtl4a").exists());
+
+        let sample_json = r#"{
+  "schema_version": 1,
+  "command": "port-runner",
+  "status": "ok",
+  "exit_code": 0,
+  "data": {
+    "device_identity": "Apple M3 Ultra | Version 27.0",
+    "was_cold_device": true,
+    "manifests_processed": 1,
+    "tier1_compiled": 10,
+    "tier1_total": 10,
+    "tier1_failed": 0,
+    "tier1_cache_hits": 4,
+    "tier1_new_compiles": 6,
+    "pso_compiled": 12,
+    "pso_total": 12,
+    "pso_failed": 0,
+    "pso_archive_hits": 2,
+    "pso_memory_hits": 1,
+    "pso_new_compiles": 9,
+    "archive_written": "/tmp/a.mtl4a",
+    "elapsed_ms": 1234,
+    "verify": {
+      "passed": true,
+      "archives_loaded": 1,
+      "indexed_keys": 12,
+      "pso_total": 12,
+      "pso_hits": 12,
+      "pso_misses": 0,
+      "archive_hits": 12,
+      "memory_hits": 0,
+      "compiles": 0,
+      "elapsed_ms": 88
+    }
+  }
+}"#;
+        let parsed = parse_runner_prewarm_json(sample_json).expect("parse runner json");
+        assert_eq!(parsed.device_identity, "Apple M3 Ultra | Version 27.0");
+        assert_eq!(parsed.pso_new_compiles, 9);
+        assert!(parsed.verify_ran);
+        assert!(parsed.verify_passed);
+        assert_eq!(parsed.verify_archive_hits, 12);
+        assert_eq!(parsed.verify_compiles, 0);
+    }
+
+    #[test]
+    fn per_game_manifest_discovery_uses_sanitized_app_id() {
+        let tmp = TempDirGuard::create_unique("pso_per_game_disc").unwrap();
+        let pso_root = tmp.path().join("pso");
+        let dir = per_game_manifest_dir(&pso_root, "Spider-Man 2");
+        write_sample_manifest(&dir);
+        let found = discover_per_game_pso_manifest(&pso_root, "Spider-Man 2").unwrap();
+        assert_eq!(found, dir);
+        assert!(discover_per_game_pso_manifest(&pso_root, "other-game").is_none());
+    }
+}

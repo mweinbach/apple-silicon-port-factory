@@ -635,6 +635,61 @@ pub fn verify_app_bundle_with_options(
         );
     }
 
+    let bundled_pso_manifest = resources_dir.join("ShaderCache/pso/pso_manifest");
+    if bundled_pso_manifest
+        .join(dxil_metal::pso_manifest::RECORDS_FILE)
+        .is_file()
+    {
+        match dxil_metal::pso_manifest::PortablePsoManifest::load(&bundled_pso_manifest) {
+            Ok(m) => {
+                let s = m.inspect(opts.full_rehash);
+                if s.missing_blobs > 0 || s.corrupt_blobs > 0 {
+                    push(
+                        &mut checks,
+                        "pso_manifest",
+                        BundleCheckStatus::Fail,
+                        format!(
+                            "bundled PsoManifest has {} missing and {} corrupt blob(s) across {} unique recipe(s)",
+                            s.missing_blobs, s.corrupt_blobs, s.unique_recipes
+                        ),
+                    );
+                } else if s.unique_recipes == 0 {
+                    push(
+                        &mut checks,
+                        "pso_manifest",
+                        BundleCheckStatus::Warn,
+                        "bundled PsoManifest contains 0 recipes".to_string(),
+                    );
+                } else {
+                    push(
+                        &mut checks,
+                        "pso_manifest",
+                        BundleCheckStatus::Pass,
+                        format!(
+                            "{} portable PSO recipe(s) (cs={} gfx={} gfx_icb={} mesh={} gs={} tess={}; {} blobs, {:.2} MiB, digest={:032x})",
+                            s.unique_recipes,
+                            s.compute,
+                            s.graphics,
+                            s.graphics_icb,
+                            s.mesh + s.mesh_icb,
+                            s.geometry,
+                            s.tessellation,
+                            s.present_blobs,
+                            s.total_blob_bytes as f64 / (1024.0 * 1024.0),
+                            s.content_digest
+                        ),
+                    );
+                }
+            }
+            Err(e) => push(
+                &mut checks,
+                "pso_manifest",
+                BundleCheckStatus::Fail,
+                format!("unreadable bundled PsoManifest: {e}"),
+            ),
+        }
+    }
+
     // 7. Code signature verification (Mach-O `--deep --strict --ignore-resources` +
     //    `CodeDirectory` slot -3 binding + parallel SHA-256 / CDHash receipt verification)
     #[cfg(target_os = "macos")]
