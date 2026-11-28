@@ -131,6 +131,10 @@ pub struct ShaderCache {
     /// Converter namespace of `fallback_dir` when present (may differ from `namespace` when a
     /// bundled `irX.Y.Z-uuid-*` cache seeds a host `irX.Y.Z-<size>-<mtime>` cache or vice versa).
     fallback_namespace: Option<String>,
+    /// Maps a primary-namespace shader key to its corresponding fallback-namespace key when the
+    /// primary and fallback caches use different converter namespaces (needed so synthesized
+    /// `stage_in` entries can resolve and re-key from the fallback cache alongside their VS).
+    fallback_keys: RwLock<HashMap<u128, u128>>,
     memory: RwLock<HashMap<u128, Arc<CompiledShader>>>,
     memory_bytes: AtomicU64,
     inflight: Mutex<HashMap<u128, Cell>>,
@@ -297,6 +301,7 @@ impl ShaderCache {
             namespace: resolved_ns,
             fallback_dir,
             fallback_namespace,
+            fallback_keys: RwLock::default(),
             memory: RwLock::default(),
             memory_bytes: AtomicU64::new(0),
             inflight: Mutex::default(),
@@ -304,6 +309,20 @@ impl ShaderCache {
             transient: Mutex::default(),
             counters: Counters::default(),
         }
+    }
+
+    fn remember_fallback_key(&self, primary_key: u128, fallback_key: u128) {
+        if primary_key == fallback_key {
+            return;
+        }
+        if self.fallback_keys.read().unwrap().get(&primary_key) == Some(&fallback_key) {
+            return;
+        }
+        self.fallback_keys.write().unwrap().insert(primary_key, fallback_key);
+    }
+
+    fn lookup_fallback_key(&self, primary_key: u128) -> Option<u128> {
+        self.fallback_keys.read().unwrap().get(&primary_key).copied()
     }
 
     pub fn config(&self) -> &CacheConfig {
@@ -932,6 +951,9 @@ impl ShaderPipeline {
         // The expected stage is not part of the key (it doesn't change the output): compile
         // without it and check afterwards, so cache hits are checked too and a mismatching
         // request can't poison the negative cache for correct ones.
+        if let Some(fk) = fb_key {
+            self.cache.remember_fallback_key(key, fk);
+        }
         let inner = CompileRequest { expected_stage: None, ..*req };
         let s = self.cache.get_or_compile_with_fallback_key(key, fb_key, || match &self.backend {
             Backend::InProcess => compile_uncached(&inner),
@@ -958,19 +980,36 @@ impl ShaderPipeline {
         self.compile(&CompileRequest::new(dxil, root_signature, options).stage(stage))
     }
 
-    /// Cached stage-in function synthesis for a vertex shader compiled with
-    /// `StageInMode::SeparateFunction`.
-    pub fn stage_in(&self, vertex: &CompiledShader, layout: &[InputElement], options: &CompileOptions) -> Result<Arc<CompiledShader>, Error> {
+    fn stage_in_key(
+        vertex_key: u128,
+        layout: &[InputElement],
+        options: &CompileOptions,
+        fingerprint: &str,
+    ) -> u128 {
         let mut k = KeyHasher::new("dxil-metal/stage-in/v1");
-        k.u128(vertex.key);
+        k.u128(vertex_key);
         for e in layout {
             k.bytes(e.semantic_name.as_bytes()).u32(e.semantic_index).u32(e.format).u32(e.input_slot);
             k.u32(e.aligned_byte_offset).u32(e.input_slot_class).u32(e.instance_data_step_rate);
         }
         options.hash_into(&mut k);
-        k.bytes(self.fingerprint.as_bytes());
-        let key = k.finish();
-        self.cache.get_or_compile(key, || match &self.backend {
+        k.bytes(fingerprint.as_bytes());
+        k.finish()
+    }
+
+    /// Cached stage-in function synthesis for a vertex shader compiled with
+    /// `StageInMode::SeparateFunction`.
+    pub fn stage_in(&self, vertex: &CompiledShader, layout: &[InputElement], options: &CompileOptions) -> Result<Arc<CompiledShader>, Error> {
+        let key = Self::stage_in_key(vertex.key, layout, options, &self.fingerprint);
+        let fb_key = self
+            .cache
+            .fallback_namespace()
+            .filter(|&ns| ns != self.fingerprint.as_str())
+            .and_then(|ns| {
+                let vs_fb_key = self.cache.lookup_fallback_key(vertex.key)?;
+                Some(Self::stage_in_key(vs_fb_key, layout, options, ns))
+            });
+        self.cache.get_or_compile_with_fallback_key(key, fb_key, || match &self.backend {
             Backend::InProcess => stage_in_shader(vertex, layout, options, key),
             Backend::Helper(c) => c.stage_in(vertex, layout, options, key),
             Backend::CacheOnly => Err(Error::Load(format!(
@@ -1096,6 +1135,70 @@ mod cache_only_tests {
         let err = run_cache_only(|| pipe.compile(&miss_req)).expect_err("cache-only miss");
         assert!(matches!(err, Error::Load(_)));
         assert_eq!(pipe.stats().compiles, 0);
+
+        // Cross-namespace fallback must ALSO resolve and re-key synthesized stage-in entries
+        // alongside their vertex shaders (used by geometry and tessellation pipelines).
+        let vs_dxil = b"DXBC_CROSS_NS_VS";
+        let vs_req = CompileRequest::new(vs_dxil, None, &opts).stage(ShaderStage::Vertex);
+        let vs_fb_key = vs_req.cache_key(fallback_ns);
+        let vs_primary_key = vs_req.cache_key(primary_ns);
+        let vs_hex = format!("{vs_fb_key:032x}");
+        write_atomic(
+            &fallback_root.join(fallback_ns).join(&vs_hex[..2]).join(format!("{vs_hex}.aw2s")),
+            &encode_entry(&dummy_compiled(vs_fb_key, ShaderStage::Vertex, b"MTLB_VS_BUNDLE")),
+        )
+        .unwrap();
+
+        let layout = vec![InputElement {
+            semantic_name: "POSITION".to_string(),
+            semantic_index: 0,
+            format: 6,
+            input_slot: 0,
+            aligned_byte_offset: 0,
+            input_slot_class: 0,
+            instance_data_step_rate: 0,
+        }];
+        let si_fb_key = ShaderPipeline::stage_in_key(vs_fb_key, &layout, &opts, fallback_ns);
+        let si_primary_key = ShaderPipeline::stage_in_key(vs_primary_key, &layout, &opts, primary_ns);
+        assert_ne!(si_fb_key, si_primary_key);
+        let si_hex = format!("{si_fb_key:032x}");
+        write_atomic(
+            &fallback_root.join(fallback_ns).join(&si_hex[..2]).join(format!("{si_hex}.aw2s")),
+            &encode_entry(&dummy_compiled(si_fb_key, ShaderStage::Vertex, b"MTLB_SI_BUNDLE")),
+        )
+        .unwrap();
+
+        let vs_hit = run_cache_only(|| pipe.compile(&vs_req)).expect("cross-ns VS fallback hit");
+        assert_eq!(vs_hit.key, vs_primary_key);
+        let si_hit =
+            run_cache_only(|| pipe.stage_in(&vs_hit, &layout, &opts)).expect("cross-ns stage-in hit");
+        assert_eq!(si_hit.key, si_primary_key);
+        assert_eq!(si_hit.metallib, b"MTLB_SI_BUNDLE");
+        assert!(
+            pipe.cache().entry_path(si_primary_key).unwrap().is_file(),
+            "re-keyed stage-in entry must be persisted to primary cache"
+        );
+        assert_eq!(pipe.stats().compiles, 0);
+
+        // Re-open primary cache strictly disk-only with fallbacks disabled; both VS and stage-in
+        // must hit from the re-keyed primary cache.
+        let prev_fb2 = std::env::var_os("PORT_SHADER_CACHE_FALLBACK");
+        std::env::set_var("PORT_SHADER_CACHE_FALLBACK", "0");
+        let pipe2 = ShaderPipeline::with_backend(
+            CacheConfig { disk_dir: Some(primary_root.clone()), memory_limit_bytes: 16 << 20 },
+            BackendKind::CacheOnly,
+        )
+        .expect("reopen primary-only pipeline");
+        if let Some(v) = prev_fb2 {
+            std::env::set_var("PORT_SHADER_CACHE_FALLBACK", v);
+        } else {
+            std::env::remove_var("PORT_SHADER_CACHE_FALLBACK");
+        }
+        let vs_hit2 = run_cache_only(|| pipe2.compile(&vs_req)).expect("primary VS hit");
+        let si_hit2 =
+            run_cache_only(|| pipe2.stage_in(&vs_hit2, &layout, &opts)).expect("primary stage-in hit");
+        assert_eq!(si_hit2.key, si_primary_key);
+        assert_eq!(si_hit2.metallib, b"MTLB_SI_BUNDLE");
 
         let _ = std::fs::remove_dir_all(&root);
     }
