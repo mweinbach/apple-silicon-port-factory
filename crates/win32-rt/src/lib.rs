@@ -55,6 +55,7 @@ win64_abi::win64_mods! {
     pub mod d3d11;
     pub mod slstub;
     pub mod eossdk;
+    pub mod native_module;
 }
 
 pub mod config;
@@ -74,14 +75,160 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-static EXTRA_DLLS: RwLock<Vec<BuiltinDll>> = RwLock::new(Vec::new());
+static EXTRA_DLLS: RwLock<Vec<&'static BuiltinDll>> = RwLock::new(Vec::new());
 static EXTRA_ALIASES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 static EXPORT_OVERRIDES: RwLock<Vec<(String, String, Ptr)>> = RwLock::new(Vec::new());
+/// DLLs explicitly claimed by native-module host bindings. When a canonical DLL name
+/// is in this set, `find_builtin` and `lookup` MUST NOT fall back to compiled-in
+/// offline builtin tables (so failed loads or missing exports fail closed instead of
+/// silently executing offline builtin stubs or mixing native/builtin handles).
+static NATIVE_AUTHORITATIVE_DLLS: OnceLock<RwLock<std::collections::HashSet<String>>> =
+    OnceLock::new();
 
-/// Register an additional builtin DLL at startup (before PE loading resolves imports).
-/// Allows game targets and optional middleware crates to plug in DLLs without editing `win32-rt`.
+fn native_authoritative_dlls() -> &'static RwLock<std::collections::HashSet<String>> {
+    NATIVE_AUTHORITATIVE_DLLS.get_or_init(|| RwLock::new(std::collections::HashSet::new()))
+}
+
+pub(crate) fn mark_native_authoritative_dll(dll_name: &str, authoritative: bool) {
+    let c = canonical_dll(dll_name);
+    let mut set = native_authoritative_dlls()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if authoritative {
+        set.insert(c);
+    } else {
+        set.remove(&c);
+    }
+}
+
+fn is_native_authoritative_canonical(canonical_name: &str) -> bool {
+    native_authoritative_dlls()
+        .read()
+        .map_or(false, |s| s.contains(canonical_name))
+}
+
+/// True when `dll_name` (canonicalized) is claimed by a native-module binding and must
+/// never fall back to compiled-in offline builtins or guest PEs when unavailable.
+pub fn is_native_authoritative_dll(dll_name: &str) -> bool {
+    let c = canonical_dll(dll_name);
+    is_native_authoritative_canonical(&c)
+}
+
+/// Return a sorted snapshot of all canonical DLL names currently claimed by native-module
+/// bindings (for propagating fail-closed tombstones to guest-spawned child runners).
+pub fn native_authoritative_dlls_snapshot() -> Vec<String> {
+    let mut out: Vec<String> = native_authoritative_dlls()
+        .read()
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_native_authoritative_dlls_for_test() -> std::collections::HashSet<String> {
+    native_authoritative_dlls()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[cfg(test)]
+pub(crate) fn restore_native_authoritative_dlls_for_test(
+    prev: std::collections::HashSet<String>,
+) {
+    *native_authoritative_dlls()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = prev;
+}
+
+/// Process-wide dynamic registry for builtin DLLs, DLL aliases, export overrides,
+/// and user-supplied native host module bindings.
+///
+/// Allows runtime wiring from `game.toml` manifests or optional crates without
+/// touching `win32-rt` call sites.
+pub struct DllRegistry;
+
+impl DllRegistry {
+    /// Register an additional builtin DLL (visible immediately to [`find_builtin`] and [`lookup`]).
+    pub fn register_builtin(dll: BuiltinDll) {
+        register_builtin_dll(dll);
+    }
+
+    /// Register a dynamic DLL alias (`from` -> `to`, normalized to lowercase with `.dll`).
+    pub fn register_alias(from: impl AsRef<str>, to: impl AsRef<str>) {
+        register_dll_alias(from, to);
+    }
+
+    /// Override a specific `dll!name` export at runtime (takes precedence over builtin tables).
+    pub fn register_export_override(dll: impl AsRef<str>, name: impl Into<String>, ptr: *const ()) {
+        register_export_override(dll, name, ptr);
+    }
+
+    /// Bind a guest DLL to a user-supplied native host `.dylib` and register its forwarded exports.
+    pub fn register_native_module(
+        guest_dll: &str,
+        resolved_path: std::path::PathBuf,
+        exports: &std::collections::BTreeMap<String, port_manifest::NativeExportSpec>,
+    ) -> std::sync::Arc<native_module::NativeModuleBinding> {
+        native_module::register_native_module(guest_dll, resolved_path, exports)
+    }
+
+    /// Bind and register all `[native_modules."<dll>"]` declarations from a `GameManifest`.
+    pub fn register_native_modules_from_manifest(
+        manifest: &port_manifest::GameManifest,
+        base_dir: &std::path::Path,
+    ) -> Vec<std::sync::Arc<native_module::NativeModuleBinding>> {
+        native_module::configure_from_manifest(manifest, base_dir)
+    }
+
+    /// Disable all `[native_modules."<dll>"]` declarations in `PORT_CHILD_PROCESS=1` mode
+    /// without calling `dlopen`, while protecting their paths and failing closed (no builtin fallback).
+    pub fn disable_native_modules_for_child_process(
+        manifest: &port_manifest::GameManifest,
+        base_dir: &std::path::Path,
+    ) -> Vec<std::sync::Arc<native_module::NativeModuleBinding>> {
+        native_module::disable_for_child_process(manifest, base_dir)
+    }
+
+    /// Look up a registered native module binding by guest DLL name.
+    pub fn native_module(guest_dll: &str) -> Option<std::sync::Arc<native_module::NativeModuleBinding>> {
+        native_module::get_binding(guest_dll)
+    }
+
+    /// Find a builtin DLL (compiled-in or dynamically registered).
+    pub fn find_builtin(dll: &str) -> Option<&'static BuiltinDll> {
+        find_builtin(dll)
+    }
+
+    /// Resolve `dll!name` across overrides, dynamic builtins, and compiled-in tables.
+    pub fn lookup(dll: &str, name: &str) -> Option<*const ()> {
+        lookup(dll, name)
+    }
+}
+
+/// Register an additional builtin DLL at startup (or dynamically via [`DllRegistry`]).
+/// Allows game targets, manifests, and optional middleware crates to plug in DLLs without editing `win32-rt`.
 pub fn register_builtin_dll(dll: BuiltinDll) {
-    EXTRA_DLLS.write().unwrap().push(dll);
+    let leaked: &'static BuiltinDll = Box::leak(Box::new(dll));
+    EXTRA_DLLS.write().unwrap().push(leaked);
+}
+
+/// Replace or remove any dynamically registered builtin DLL matching `dll_name`.
+pub(crate) fn replace_extra_builtin_dll(dll_name: &str, replacement: Option<BuiltinDll>) {
+    let c = canonical_dll(dll_name);
+    let mut extra = EXTRA_DLLS.write().unwrap();
+    extra.retain(|d| d.name != c);
+    if let Some(dll) = replacement {
+        let leaked: &'static BuiltinDll = Box::leak(Box::new(dll));
+        extra.push(leaked);
+    }
+}
+
+/// Remove all dynamic export overrides previously registered for `dll_name`.
+pub(crate) fn clear_export_overrides_for_dll(dll_name: &str) {
+    let c = canonical_dll(dll_name);
+    EXPORT_OVERRIDES.write().unwrap().retain(|(d, _, _)| d != &c);
 }
 
 /// Register a dynamic DLL alias (`from` -> `to`, both normalized to lowercase with `.dll`).
@@ -351,7 +498,6 @@ pub fn builtin_dlls() -> &'static [BuiltinDll] {
             BuiltinDll { name: "eossdk-win64-shipping.dll", exports: eossdk::EXPORTS, ordinals: &[] },
         ];
         v.extend(misc::dlls());
-        v.extend(EXTRA_DLLS.read().unwrap().iter().copied());
         v
     })
 }
@@ -372,6 +518,14 @@ pub fn canonical_dll(dll: &str) -> String {
 
 pub fn find_builtin(dll: &str) -> Option<&'static BuiltinDll> {
     let c = canonical_dll(dll);
+    if let Ok(extra) = EXTRA_DLLS.read() {
+        if let Some(d) = extra.iter().rev().find(|d| d.name == c) {
+            return Some(*d);
+        }
+    }
+    if is_native_authoritative_canonical(&c) {
+        return None;
+    }
     builtin_dlls().iter().find(|d| d.name == c)
 }
 
@@ -394,6 +548,18 @@ pub fn lookup(dll: &str, name: &str) -> Option<*const ()> {
                 return Some(op.0);
             }
         }
+    }
+    if let Ok(extra) = EXTRA_DLLS.read() {
+        for d in extra.iter().rev() {
+            if d.name == c {
+                if let Some(e) = d.exports.iter().find(|e| e.name == name) {
+                    return Some(e.ptr.0);
+                }
+            }
+        }
+    }
+    if is_native_authoritative_canonical(&c) {
+        return None;
     }
     let t = tables();
     if let Some(p) = t.get(c.as_str()).and_then(|m| m.get(name)) {
@@ -430,6 +596,15 @@ pub fn lookup_ordinal(dll: &str, ordinal: u16) -> Option<*const ()> {
 
 /// Name of the builtin export at exactly `addr`, if any (for symbolization).
 pub fn builtin_name_for(addr: usize) -> Option<(&'static str, &'static str)> {
+    if let Ok(extra) = EXTRA_DLLS.read() {
+        for d in extra.iter().rev() {
+            for e in d.exports {
+                if e.ptr.0 as usize == addr {
+                    return Some((d.name, e.name));
+                }
+            }
+        }
+    }
     for d in builtin_dlls() {
         for e in d.exports {
             if e.ptr.0 as usize == addr {
@@ -1524,5 +1699,41 @@ mod tests {
         // Restore previous globals so other serial tests stay isolated.
         UNREGISTERED_HOST_TEXT_CHECKER.store(prev_chk, Ordering::Release);
         NATIVE_VA_REGISTRAR.store(prev_reg, Ordering::Release);
+    }
+
+    #[test]
+    fn ntdll_and_kernel32_never_export_wine_markers() {
+        const WINE_MARKERS: &[&str] = &[
+            "wine_get_version",
+            "wine_get_host_version",
+            "wine_get_build_id",
+            "wine_nt_to_unix_file_name",
+            "wine_unix_to_nt_file_name",
+            "wine_get_unix_file_name",
+            "wine_get_dos_file_name",
+            "wine_server_call",
+            "wine_server_fd_to_handle",
+            "wine_server_handle_to_fd",
+            "__wine_dbg_output",
+            "__wine_get_main_args",
+        ];
+
+        for dll in ["ntdll.dll", "kernel32.dll"] {
+            for marker in WINE_MARKERS {
+                assert!(
+                    lookup(dll, marker).is_none(),
+                    "{dll} must never export Wine marker {marker:?}"
+                );
+            }
+            let builtin = find_builtin(dll).unwrap_or_else(|| panic!("missing builtin {dll}"));
+            for exp in builtin.exports {
+                let lower = exp.name.to_ascii_lowercase();
+                assert!(
+                    !lower.starts_with("wine_") && !lower.starts_with("__wine_"),
+                    "{dll} must never export Wine-prefixed symbol {:?}",
+                    exp.name
+                );
+            }
+        }
     }
 }

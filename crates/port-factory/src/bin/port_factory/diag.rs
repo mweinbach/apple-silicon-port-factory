@@ -680,3 +680,93 @@ pub fn cmd_boot_triage(args: &[String]) -> Result<i32> {
 
     Ok(env.exit_code)
 }
+
+pub fn cmd_aot_coverage(args: &[String]) -> Result<i32> {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        return Err(usage_err(
+            "usage: port-factory aot-coverage [PE_OR_GAME_DIR...] [--report-json FILE] [--frame-breakdown FILE] [--aot-dir DIR] [--only SUBSTR] [--max-residuals N] [--strict] [--strict-arm64] [--json]",
+        ));
+    }
+    let mut opts = port_factory::aot_coverage::AotCoverageOptions {
+        max_residuals: 32,
+        ..Default::default()
+    };
+    let mut strict = false;
+    let mut strict_arm64 = false;
+    let mut json = false;
+    let mut cur = ArgCursor::new(args);
+    while let Some(a) = cur.next() {
+        match a {
+            "--report-json" => {
+                opts.report_json = Some(cur.next_path_or_err("--report-json requires FILE")?);
+            }
+            "--frame-breakdown" => {
+                opts.frame_breakdown = Some(cur.next_path_or_err("--frame-breakdown requires FILE")?);
+            }
+            "--aot-dir" => {
+                opts.aot_dir = Some(cur.next_path_or_err("--aot-dir requires DIR")?);
+            }
+            "--only" => {
+                opts.only_substr = Some(
+                    cur.next_or_err("--only requires a substring")?
+                        .to_ascii_lowercase(),
+                );
+            }
+            "--max-residuals" => {
+                let raw = cur.next_or_err("--max-residuals requires N")?;
+                opts.max_residuals = raw
+                    .parse()
+                    .map_err(|_| usage_err(format!("invalid --max-residuals {raw:?}")))?;
+            }
+            "--strict" => strict = true,
+            "--strict-arm64" => strict_arm64 = true,
+            "--json" => json = true,
+            s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
+            p => opts.inputs.push(PathBuf::from(p)),
+        }
+    }
+    if opts.inputs.is_empty()
+        && opts.report_json.is_none()
+        && opts.frame_breakdown.is_none()
+        && opts.aot_dir.is_none()
+    {
+        return Err(usage_err(
+            "aot-coverage requires at least one PE/game directory or one of --report-json / --frame-breakdown / --aot-dir",
+        ));
+    }
+
+    let report = port_factory::aot_coverage::analyze_aot_coverage(&opts)?;
+    let failed = (strict_arm64 && report.has_strict_arm64_gaps()) || (strict && report.has_gaps());
+    let code = if failed {
+        exit_codes::VERIFICATION_FAILED
+    } else {
+        exit_codes::OK
+    };
+    let err_msg = (code != exit_codes::OK).then(|| {
+        if report.has_incomplete_scan() {
+            "static AOT coverage scan incomplete (unreadable PE ranges or skipped files) (--strict)".to_string()
+        } else if report.has_unexecuted_runtime() {
+            "runtime AOT coverage report has zero executed guest instructions (no-run or early startup failure) (--strict)".to_string()
+        } else if strict_arm64 && report.has_lowering_check_unavailable() {
+            "ARM64 instruction lowering check is unavailable on this host (--strict-arm64 requires aarch64-apple-darwin)".to_string()
+        } else if strict_arm64 && !report.has_gaps() {
+            "linear-.pdata non-Arm64 lowering residuals detected (--strict-arm64)".to_string()
+        } else {
+            "AOT coverage gaps or runtime fallbacks detected (--strict)".to_string()
+        }
+    });
+    if json {
+        let data = port_factory::aot_coverage::aot_coverage_data_json(&report);
+        return Ok(emit_json(&JsonEnvelope::with_status(
+            "aot-coverage",
+            code,
+            data,
+            err_msg,
+        )));
+    }
+    print!("{}", port_factory::aot_coverage::format_aot_coverage_report(&report));
+    if let Some(msg) = err_msg {
+        eprintln!("Error: {msg}");
+    }
+    Ok(code)
+}

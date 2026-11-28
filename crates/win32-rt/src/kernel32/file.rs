@@ -4348,7 +4348,7 @@ pub unsafe extern "win64" fn CreateHardLinkW(new: LPCWSTR, existing: LPCWSTR, _s
             return FALSE;
         }
     };
-    if path::is_protected_host_write(&n) || path::is_protected_host_alias_target(&e) {
+    if path::is_protected_host_remove_or_rename(&n) || path::is_protected_host_alias_target(&e) {
         set_err(err::ERROR_ACCESS_DENIED);
         return FALSE;
     }
@@ -4369,7 +4369,7 @@ pub unsafe extern "win64" fn CreateSymbolicLinkW(link: LPCWSTR, target: LPCWSTR,
             return 0;
         }
     };
-    if path::is_protected_host_write(&l) || path::is_protected_host_alias_target(&t) {
+    if path::is_protected_host_remove_or_rename(&l) || path::is_protected_host_alias_target(&t) {
         set_err(err::ERROR_ACCESS_DENIED);
         return 0;
     }
