@@ -69,6 +69,13 @@ const WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT: u32 = 0x0000_0080;
 const WTD_LIFETIME_SIGNING_FLAG: u32 = 0x0000_0800;
 const WTD_CACHE_ONLY_URL_RETRIEVAL: u32 = 0x0000_1000;
 
+// WINTRUST_SIGNATURE_SETTINGS.dwFlags (+0x08 inside pSignatureSettings @ WINTRUST_DATA+0x50)
+const WSS_VERIFY_SPECIFIC: u32 = 0x0000_0001;
+const WSS_GET_SECONDARY_SIG_COUNT: u32 = 0x0000_0002;
+
+// CERT_STRONG_SIGN_PARA.dwInfoChoice
+const CERT_STRONG_SIGN_OID_INFO_CHOICE: u32 = 2;
+
 const CERT_CHAIN_POLICY_AUTHENTICODE_TS: usize = 3;
 
 // CertGetCertificateChain dwFlags mapped from WINTRUST_DATA revocation fields
@@ -83,11 +90,14 @@ const X509_ASN_ENCODING: u32 = 1;
 const MAX_CMS_CERTS: usize = 128;
 const MAX_CMS_SIGNERS: usize = 32;
 const MAX_CMS_AUTH_ATTRS: usize = 64;
+const MAX_NESTED_SIGS: usize = 16;
 
 // DER OID value bytes
 const OID_DATA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01];
 const OID_SIGNED_DATA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02];
 const OID_SPC_INDIRECT_DATA: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x04];
+/// `szOID_NESTED_SIGNATURE` (`1.3.6.1.4.1.311.2.4.1`): secondary Authenticode PKCS#7 in UnauthAttrs.
+const OID_NESTED_SIGNATURE: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x04, 0x01];
 const OID_CTL: &[u8] = &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x0A, 0x01];
 const OID_CONTENT_TYPE: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x03];
 const OID_MESSAGE_DIGEST: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x04];
@@ -677,9 +687,15 @@ fn extract_verified_timestamp(
 /// Extract PE Authenticode slices + embedded PKCS#7 blob and cryptographically verify:
 /// 1. PE Authenticode digest == `SpcIndirectDataContent.messageDigest`,
 /// 2. `SignerInfo` `messageDigest` attribute == hash of `SpcIndirectDataContent` inner value,
-/// 3. `SignerInfo` RSA PKCS#1 v1.5 signature over SET-tagged authenticated attributes,
-/// 4. RSA signatures of any certificate chain links present in `SignedData.certificates`.
-fn verify_pe_authenticode(bytes: &[u8]) -> Result<VerifiedAuthenticode, i32> {
+struct PeAuthenticodeLayout<'a> {
+    checksum_off: usize,
+    sec_dir_off: usize,
+    sec_off: usize,
+    sec_sz: usize,
+    primary_pkcs7: &'a [u8],
+}
+
+fn extract_pe_authenticode_layout(bytes: &[u8]) -> Result<PeAuthenticodeLayout<'_>, i32> {
     if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
         return Err(TRUST_E_SUBJECT_FORM_UNKNOWN);
     }
@@ -710,7 +726,88 @@ fn verify_pe_authenticode(bytes: &[u8]) -> Result<VerifiedAuthenticode, i32> {
     if w_cert_type != WIN_CERT_TYPE_PKCS_SIGNED_DATA || dw_len < 8 || dw_len > sec_sz {
         return Err(TRUST_E_NOSIGNATURE);
     }
-    let pkcs7_raw = &bytes[sec_off + 8..sec_off + dw_len];
+    let primary_pkcs7 = &bytes[sec_off + 8..sec_off + dw_len];
+    Ok(PeAuthenticodeLayout {
+        checksum_off,
+        sec_dir_off,
+        sec_off,
+        sec_sz,
+        primary_pkcs7,
+    })
+}
+
+/// Extract secondary nested PKCS#7 `ContentInfo` blobs (`OID_NESTED_SIGNATURE` =
+/// `1.3.6.1.4.1.311.2.4.1`) from a primary Authenticode PKCS#7 `SignedData` blob.
+fn extract_pe_nested_signatures(pkcs7_raw: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let Some((ci, _)) = parse_der_elem(pkcs7_raw) else { return out };
+    if ci.tag != 0x30 {
+        return out;
+    }
+    let Some(ci_kids) = der_children_bounded(ci.val, 8) else { return out };
+    if ci_kids.len() < 2 || ci_kids[0].tag != 0x06 || ci_kids[0].val != OID_SIGNED_DATA || ci_kids[1].tag != 0xA0 {
+        return out;
+    }
+    let Some((sd_seq, _)) = parse_der_elem(ci_kids[1].val) else { return out };
+    if sd_seq.tag != 0x30 {
+        return out;
+    }
+    let Some(sd_kids) = der_children_bounded(sd_seq.val, 16) else { return out };
+    for &elem in sd_kids.iter().skip(3) {
+        if elem.tag != 0x31 {
+            continue;
+        }
+        let Some(si_list) = der_children_bounded(elem.val, MAX_CMS_SIGNERS) else { continue };
+        for si in si_list {
+            if si.tag != 0x30 {
+                continue;
+            }
+            let Some(kids) = der_children_bounded(si.val, 16) else { continue };
+            let mut pos = 3usize;
+            if kids.get(pos).is_some_and(|e| e.tag == 0xA0) {
+                pos += 1;
+            }
+            // Skip digestEncryptionAlgorithm and encryptedDigest to reach optional [1] unauthAttrs.
+            let Some(ua) = kids.get(pos + 2).copied().filter(|e| e.tag == 0xA1) else { continue };
+            let Some(attrs) = der_children_bounded(ua.val, MAX_CMS_AUTH_ATTRS) else { continue };
+            for attr in attrs {
+                if attr.tag != 0x30 {
+                    continue;
+                }
+                let Some(ak) = der_children_bounded(attr.val, 8) else { continue };
+                if ak.len() >= 2 && ak[0].tag == 0x06 && ak[0].val == OID_NESTED_SIGNATURE && ak[1].tag == 0x31 {
+                    let Some(vals) = der_children_bounded(ak[1].val, MAX_NESTED_SIGS) else { continue };
+                    for v in vals {
+                        if v.tag == 0x30 && out.len() < MAX_NESTED_SIGS {
+                            out.push(v.raw);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 3. `SignerInfo` RSA PKCS#1 v1.5 signature over SET-tagged authenticated attributes,
+/// 4. RSA signatures of any certificate chain links present in `SignedData.certificates`.
+fn verify_pe_authenticode(bytes: &[u8]) -> Result<VerifiedAuthenticode, i32> {
+    let layout = extract_pe_authenticode_layout(bytes)?;
+    verify_pe_pkcs7(bytes, &layout, layout.primary_pkcs7)
+}
+
+fn verify_pe_pkcs7(
+    bytes: &[u8],
+    layout: &PeAuthenticodeLayout<'_>,
+    pkcs7_raw: &[u8],
+) -> Result<VerifiedAuthenticode, i32> {
+    let PeAuthenticodeLayout {
+        checksum_off,
+        sec_dir_off,
+        sec_off,
+        sec_sz,
+        ..
+    } = *layout;
 
     // ContentInfo SEQUENCE { contentType OID(signedData), [0] EXPLICIT SignedData }
     let (ci, _) = parse_der_elem(pkcs7_raw).ok_or(TRUST_E_BAD_DIGEST)?;
@@ -970,12 +1067,7 @@ fn verify_pe_authenticode(bytes: &[u8]) -> Result<VerifiedAuthenticode, i32> {
 }
 
 pub(crate) struct ParsedSignerInfo {
-    pub version: u32,
-    pub issuer_raw: Vec<u8>,
-    pub serial_be: Vec<u8>,
-    pub hash_alg_oid_str: String,
-    pub enc_alg_oid_str: String,
-    pub encrypted_hash: Vec<u8>,
+    pub signer_info_raw: Vec<u8>,
 }
 
 pub(crate) struct ParsedPkcs7Info {
@@ -1059,38 +1151,12 @@ fn parse_pkcs7_signed_data(pkcs7_raw: &[u8], embedded_in_pe: bool) -> Option<Par
                 if kids.len() < 5 || kids[1].tag != 0x30 {
                     continue;
                 }
-                let version = if kids[0].tag == 0x02 && !kids[0].val.is_empty() {
-                    kids[0].val[kids[0].val.len() - 1] as u32
-                } else {
-                    1
-                };
                 let Some(ias) = der_children_bounded(kids[1].val, 4) else { continue };
                 if ias.len() < 2 || ias[0].tag != 0x30 || ias[1].tag != 0x02 {
                     continue;
                 }
-                let issuer_raw = ias[0].raw.to_vec();
-                let serial_be = ias[1].val.to_vec();
-                let hash_alg_oid = parse_alg_id_oid(kids[2]).unwrap_or(OID_SHA256);
-                let mut pos = 3usize;
-                if kids.get(pos).is_some_and(|e| e.tag == 0xA0) {
-                    pos += 1;
-                }
-                let enc_alg_oid = kids
-                    .get(pos)
-                    .and_then(|&e| parse_alg_id_oid(e))
-                    .unwrap_or(OID_RSA_ENCRYPTION);
-                let encrypted_hash = kids
-                    .get(pos + 1)
-                    .filter(|e| e.tag == 0x04)
-                    .map(|e| e.val.to_vec())
-                    .unwrap_or_default();
                 signers.push(ParsedSignerInfo {
-                    version,
-                    issuer_raw,
-                    serial_be,
-                    hash_alg_oid_str: decode_oid_str(hash_alg_oid),
-                    enc_alg_oid_str: decode_oid_str(enc_alg_oid),
-                    encrypted_hash,
+                    signer_info_raw: si.raw.to_vec(),
                 });
             }
         }
@@ -1107,6 +1173,11 @@ pub(crate) fn parse_pkcs7_or_pe_authenticode(bytes: &[u8]) -> Option<ParsedPkcs7
     if let Some(pkcs7) = extract_pe_pkcs7_slice(bytes) {
         return parse_pkcs7_signed_data(pkcs7, true);
     }
+    parse_pkcs7_signed_data(bytes, false)
+}
+
+/// Parse a standalone DER-encoded PKCS#7 `SignedData` blob (used by `CERT_STORE_PROV_PKCS7`).
+pub(crate) fn parse_standalone_pkcs7_info(bytes: &[u8]) -> Option<ParsedPkcs7Info> {
     parse_pkcs7_signed_data(bytes, false)
 }
 
@@ -2888,33 +2959,155 @@ pub unsafe extern "win64" fn WinVerifyTrust(_hwnd: *mut c_void, action: *const u
                 }
             };
 
-            match verify_pe_authenticode(&bytes) {
-                Ok(verified) => {
-                    let ncerts = verified.certs.len();
-                    let chain_rc = verify_pkcs7_signer_chain(
-                        &verified,
-                        &verified.all_certs_der,
-                        chain_policy_oid,
-                        policy_extra,
-                        chain_flags,
-                        dw_prov_flags,
-                        generic_chain,
-                    );
-                    if state_action == WTD_STATEACTION_VERIFY {
-                        let h = alloc_provider_state(verified, data);
-                        std::ptr::write_unaligned(state_data_slot, h);
-                    }
-                    if chain_rc == ERROR_SUCCESS {
-                        log::info!("WinVerifyTrust({label:?}): verified PE Authenticode digest + PKCS#7 signature + signer chain ({ncerts} cert(s))");
+            let p_sig_settings = if cb_struct >= 0x58 {
+                std::ptr::read_unaligned(base.add(0x50) as *const *mut u8)
+            } else {
+                std::ptr::null_mut()
+            };
+            let (sig_index, sig_flags, require_strong_hash) = if !p_sig_settings.is_null() {
+                let cb_sig = std::ptr::read_unaligned(p_sig_settings as *const u32);
+                if cb_sig < 0x18 {
+                    return 0x8007_0057u32 as i32; // E_INVALIDARG
+                }
+                let idx = std::ptr::read_unaligned(p_sig_settings.add(0x04) as *const u32);
+                let flags = std::ptr::read_unaligned(p_sig_settings.add(0x08) as *const u32);
+                let strong = if cb_sig >= 0x20 {
+                    let p_crypto = std::ptr::read_unaligned(p_sig_settings.add(0x18) as *const *const u8);
+                    if !p_crypto.is_null() {
+                        let cb_cp = std::ptr::read_unaligned(p_crypto as *const u32);
+                        let choice = if cb_cp >= 0x10 {
+                            std::ptr::read_unaligned(p_crypto.add(0x04) as *const u32)
+                        } else {
+                            0
+                        };
+                        if choice == CERT_STRONG_SIGN_OID_INFO_CHOICE {
+                            let psz = std::ptr::read_unaligned(p_crypto.add(0x08) as *const *const u8);
+                            if !psz.is_null() {
+                                let oid = crate::strings::from_ansi(psz);
+                                oid == "1.3.6.1.4.1.311.72.1.1" || oid == "1.3.6.1.4.1.311.72.1.2"
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
                     } else {
-                        log::warn!("WinVerifyTrust({label:?}): PE Authenticode signer chain rejected ({chain_rc:#010x})");
+                        false
                     }
-                    chain_rc
-                }
+                } else {
+                    false
+                };
+                (idx, flags, strong)
+            } else {
+                (0, 0, false)
+            };
+
+            let layout = match extract_pe_authenticode_layout(&bytes) {
+                Ok(l) => l,
                 Err(code) => {
-                    log::warn!("WinVerifyTrust({label:?}): Authenticode verification failed ({code:#010x})");
-                    code
+                    log::warn!("WinVerifyTrust({label:?}): Authenticode layout failed ({code:#010x})");
+                    return code;
                 }
+            };
+            let nested_blobs = extract_pe_nested_signatures(layout.primary_pkcs7);
+            if !p_sig_settings.is_null() && (sig_flags & WSS_GET_SECONDARY_SIG_COUNT) != 0 {
+                std::ptr::write_unaligned(
+                    p_sig_settings.add(0x0C) as *mut u32,
+                    nested_blobs.len() as u32,
+                );
+            }
+
+            let verify_one = |idx: u32, blob: &[u8]| -> (Option<VerifiedAuthenticode>, i32) {
+                match verify_pe_pkcs7(&bytes, &layout, blob) {
+                    Ok(verified) => {
+                        if require_strong_hash
+                            && matches!(
+                                verified.signer.hash_alg_oid_str.as_str(),
+                                "1.2.840.113549.2.5" | "1.3.14.3.2.26"
+                            )
+                        {
+                            log::warn!(
+                                "WinVerifyTrust({label:?}): sig[{idx}] rejected weak digest {} under strong-sign policy",
+                                verified.signer.hash_alg_oid_str
+                            );
+                            return (Some(verified), TRUST_E_BAD_DIGEST);
+                        }
+                        let chain_rc = verify_pkcs7_signer_chain(
+                            &verified,
+                            &verified.all_certs_der,
+                            chain_policy_oid,
+                            policy_extra,
+                            chain_flags,
+                            dw_prov_flags,
+                            generic_chain.clone(),
+                        );
+                        (Some(verified), chain_rc)
+                    }
+                    Err(code) => (None, code),
+                }
+            };
+
+            let (chosen_idx, chosen_verified, chosen_rc) =
+                if !p_sig_settings.is_null() && (sig_flags & WSS_VERIFY_SPECIFIC) != 0 {
+                    let blob = if sig_index == 0 {
+                        layout.primary_pkcs7
+                    } else {
+                        match nested_blobs.get((sig_index - 1) as usize) {
+                            Some(&b) => b,
+                            None => {
+                                log::warn!(
+                                    "WinVerifyTrust({label:?}): requested secondary sig index {sig_index} out of range (count={}) -> TRUST_E_NOSIGNATURE",
+                                    nested_blobs.len()
+                                );
+                                return TRUST_E_NOSIGNATURE;
+                            }
+                        }
+                    };
+                    let (v, rc) = verify_one(sig_index, blob);
+                    (sig_index, v, rc)
+                } else {
+                    let (v0, rc0) = verify_one(0, layout.primary_pkcs7);
+                    if rc0 == ERROR_SUCCESS || nested_blobs.is_empty() {
+                        (0, v0, rc0)
+                    } else {
+                        let mut best = (0, v0, rc0);
+                        for (i, &nb) in nested_blobs.iter().enumerate() {
+                            let idx = (i + 1) as u32;
+                            let (vi, rci) = verify_one(idx, nb);
+                            if rci == ERROR_SUCCESS {
+                                best = (idx, vi, rci);
+                                break;
+                            }
+                        }
+                        best
+                    }
+                };
+
+            if !p_sig_settings.is_null() && chosen_rc == ERROR_SUCCESS {
+                std::ptr::write_unaligned(p_sig_settings.add(0x10) as *mut u32, chosen_idx);
+            }
+            if let Some(verified) = chosen_verified {
+                let ncerts = verified.certs.len();
+                if state_action == WTD_STATEACTION_VERIFY {
+                    let h = alloc_provider_state(verified, data);
+                    std::ptr::write_unaligned(state_data_slot, h);
+                }
+                if chosen_rc == ERROR_SUCCESS {
+                    log::info!(
+                        "WinVerifyTrust({label:?}): verified PE Authenticode sig[{chosen_idx}] digest + PKCS#7 signature + signer chain ({ncerts} cert(s), secondary={})",
+                        nested_blobs.len()
+                    );
+                } else {
+                    log::warn!(
+                        "WinVerifyTrust({label:?}): PE Authenticode sig[{chosen_idx}] rejected ({chosen_rc:#010x})"
+                    );
+                }
+                chosen_rc
+            } else {
+                log::warn!(
+                    "WinVerifyTrust({label:?}): Authenticode sig[{chosen_idx}] verification failed ({chosen_rc:#010x})"
+                );
+                chosen_rc
             }
         }
         WTD_CHOICE_CATALOG => {
@@ -5865,6 +6058,456 @@ mod tests {
             crate::misc::crypt32::CertCloseStore(inter_store, 0);
             crate::misc::crypt32::CertFreeCertificateContext(leaf_ctx);
         }
+    }
+
+    #[test]
+    fn wintrust_nested_signature_settings_and_streamline_pkcs7_flow() {
+        use crate::misc::bcrypt::{Digest, RsaKey};
+        use crate::misc::crypt32;
+
+        fn der_tlv(tag: u8, val: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if val.len() < 0x80 {
+                out.push(val.len() as u8);
+            } else if val.len() <= 0xFF {
+                out.push(0x81);
+                out.push(val.len() as u8);
+            } else {
+                out.push(0x82);
+                out.push((val.len() >> 8) as u8);
+                out.push((val.len() & 0xFF) as u8);
+            }
+            out.extend_from_slice(val);
+            out
+        }
+        fn der_uint(bytes: &[u8]) -> Vec<u8> {
+            let trimmed = match bytes.iter().position(|&b| b != 0) {
+                Some(i) => &bytes[i..],
+                None => &[0],
+            };
+            let mut v = Vec::with_capacity(trimmed.len() + 1);
+            if (trimmed[0] & 0x80) != 0 {
+                v.push(0);
+            }
+            v.extend_from_slice(trimmed);
+            der_tlv(0x02, &v)
+        }
+        fn mk_spki(k: &RsaKey) -> Vec<u8> {
+            let mut rsa_pub_body = der_uint(&k.pub_key.n);
+            rsa_pub_body.extend_from_slice(&der_uint(&k.pub_key.e));
+            let rsa_pub_seq = der_tlv(0x30, &rsa_pub_body);
+            let mut bs = vec![0u8];
+            bs.extend_from_slice(&rsa_pub_seq);
+            let alg_body = [der_tlv(0x06, OID_RSA_ENCRYPTION), der_tlv(0x05, &[])].concat();
+            der_tlv(0x30, &[der_tlv(0x30, &alg_body), der_tlv(0x03, &bs)].concat())
+        }
+        fn mk_dn(cn: &str) -> Vec<u8> {
+            let atv = [der_tlv(0x06, &[0x55, 0x04, 0x03]), der_tlv(0x0C, cn.as_bytes())].concat();
+            der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)))
+        }
+        fn mk_cert(
+            serial: u8,
+            issuer_cn: &str,
+            subject_cn: &str,
+            subj_key: &RsaKey,
+            sign_key: &RsaKey,
+            is_ca: bool,
+        ) -> Vec<u8> {
+            let sig_alg = der_tlv(
+                0x30,
+                &[der_tlv(0x06, OID_SHA256_WITH_RSA), der_tlv(0x05, &[])].concat(),
+            );
+            let validity = der_tlv(
+                0x30,
+                &[der_tlv(0x17, b"200101000000Z"), der_tlv(0x17, b"351231235959Z")].concat(),
+            );
+            let mut exts = Vec::new();
+            if is_ca {
+                // basicConstraints CA=TRUE
+                let bc_val = der_tlv(0x30, &der_tlv(0x01, &[0xFF]));
+                let ext = der_tlv(
+                    0x30,
+                    &[der_tlv(0x06, &[0x55, 0x1D, 0x13]), der_tlv(0x01, &[0xFF]), der_tlv(0x04, &bc_val)].concat(),
+                );
+                exts.extend_from_slice(&ext);
+            } else {
+                // EKU: codeSigning (1.3.6.1.5.5.7.3.3)
+                let eku_val = der_tlv(0x30, &der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03]));
+                let ext = der_tlv(
+                    0x30,
+                    &[der_tlv(0x06, &[0x55, 0x1D, 0x25]), der_tlv(0x04, &eku_val)].concat(),
+                );
+                exts.extend_from_slice(&ext);
+            }
+            let tbs = der_tlv(
+                0x30,
+                &[
+                    der_tlv(0xA0, &der_tlv(0x02, &[2])), // v3
+                    der_tlv(0x02, &[serial]),
+                    sig_alg.clone(),
+                    mk_dn(issuer_cn),
+                    validity,
+                    mk_dn(subject_cn),
+                    mk_spki(subj_key),
+                    der_tlv(0xA3, &der_tlv(0x30, &exts)),
+                ]
+                .concat(),
+            );
+            let sig = sign_key.sign_pkcs1(Some(Digest::Sha256), &Digest::Sha256.hash(&tbs)).unwrap();
+            let mut sig_bs = vec![0u8];
+            sig_bs.extend_from_slice(&sig);
+            der_tlv(0x30, &[tbs, sig_alg, der_tlv(0x03, &sig_bs)].concat())
+        }
+
+        let root_key = RsaKey::generate(2048).expect("gen root");
+        let primary_key = RsaKey::generate(2048).expect("gen primary");
+        let secondary_key = RsaKey::generate(2048).expect("gen secondary");
+
+        let root_cert = mk_cert(1, "NestedRootCA", "NestedRootCA", &root_key, &root_key, true);
+        let primary_cert = mk_cert(2, "NestedRootCA", "PrimarySigner", &primary_key, &root_key, false);
+        let secondary_cert = mk_cert(3, "NestedRootCA", "SecondarySigner", &secondary_key, &root_key, false);
+
+        // Minimal PE32+ image (0x200 bytes) + Authenticode SHA-256 hash.
+        let mut base_pe = vec![0u8; 0x200];
+        base_pe[0..2].copy_from_slice(b"MZ");
+        base_pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        base_pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        base_pe[0x98..0x9A].copy_from_slice(&0x20Bu16.to_le_bytes());
+        let pe_hash = Digest::Sha256.hash_slices(&[
+            &base_pe[..0xD8],       // before CheckSum (+0x80 + 24 + 64 = 0xD8)
+            &base_pe[0xDC..0x128],  // CheckSum+4 .. SecurityDir (+0x80 + 24 + 112 + 32 = 0x128)
+            &base_pe[0x130..0x200], // SecurityDir+8 .. end of image
+        ]);
+
+        let sha256_alg = der_tlv(0x30, &[der_tlv(0x06, OID_SHA256), der_tlv(0x05, &[])].concat());
+        let rsa_alg = der_tlv(0x30, &[der_tlv(0x06, OID_RSA_ENCRYPTION), der_tlv(0x05, &[])].concat());
+        let spc_inner = [
+            der_tlv(0x30, &[der_tlv(0x06, &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x82, 0x37, 0x02, 0x01, 0x0F])].concat()),
+            der_tlv(0x30, &[sha256_alg.clone(), der_tlv(0x04, &pe_hash)].concat()),
+        ]
+        .concat();
+        let spc_seq = der_tlv(0x30, &spc_inner);
+        let spc_md = Digest::Sha256.hash(&spc_inner);
+        let aa_inner = [
+            der_tlv(0x30, &[der_tlv(0x06, OID_CONTENT_TYPE), der_tlv(0x31, &der_tlv(0x06, OID_SPC_INDIRECT_DATA))].concat()),
+            der_tlv(0x30, &[der_tlv(0x06, OID_MESSAGE_DIGEST), der_tlv(0x31, &der_tlv(0x04, &spc_md))].concat()),
+        ]
+        .concat();
+        let aa_a0 = der_tlv(0xA0, &aa_inner);
+        let aa_set = der_tlv(0x31, &aa_inner);
+        let aa_hash = Digest::Sha256.hash(&aa_set);
+
+        let build_p7 = |serial: u8, cert: &[u8], key: &RsaKey, unauth: Option<&[u8]>| -> Vec<u8> {
+            let sig = key.sign_pkcs1(Some(Digest::Sha256), &aa_hash).unwrap();
+            let ias = der_tlv(0x30, &[mk_dn("NestedRootCA"), der_tlv(0x02, &[serial])].concat());
+            let mut si_body = [
+                der_tlv(0x02, &[1]),
+                ias,
+                sha256_alg.clone(),
+                aa_a0.clone(),
+                rsa_alg.clone(),
+                der_tlv(0x04, &sig),
+            ]
+            .concat();
+            if let Some(u) = unauth {
+                si_body.extend_from_slice(u);
+            }
+            let si = der_tlv(0x30, &si_body);
+            let eci = der_tlv(
+                0x30,
+                &[der_tlv(0x06, OID_SPC_INDIRECT_DATA), der_tlv(0xA0, &spc_seq)].concat(),
+            );
+            let sd = der_tlv(
+                0x30,
+                &[
+                    der_tlv(0x02, &[1]),
+                    der_tlv(0x31, &sha256_alg),
+                    eci,
+                    der_tlv(0xA0, cert),
+                    der_tlv(0x31, &si),
+                ]
+                .concat(),
+            );
+            der_tlv(0x30, &[der_tlv(0x06, OID_SIGNED_DATA), der_tlv(0xA0, &sd)].concat())
+        };
+
+        let nested_p7 = build_p7(3, &secondary_cert, &secondary_key, None);
+        let nested_unauth = der_tlv(
+            0xA1,
+            &der_tlv(
+                0x30,
+                &[der_tlv(0x06, OID_NESTED_SIGNATURE), der_tlv(0x31, &nested_p7)].concat(),
+            ),
+        );
+        let primary_p7 = build_p7(2, &primary_cert, &primary_key, Some(&nested_unauth));
+
+        let embed_p7 = |p7: &[u8]| -> Vec<u8> {
+            let mut pe = base_pe.clone();
+            let sec_off = pe.len() as u32;
+            let cert_len = (8 + p7.len() + 7) & !7;
+            pe[0x128..0x12C].copy_from_slice(&sec_off.to_le_bytes());
+            pe[0x12C..0x130].copy_from_slice(&(cert_len as u32).to_le_bytes());
+            pe.extend_from_slice(&(cert_len as u32).to_le_bytes());
+            pe.extend_from_slice(&0x0200u16.to_le_bytes());
+            pe.extend_from_slice(&WIN_CERT_TYPE_PKCS_SIGNED_DATA.to_le_bytes());
+            pe.extend_from_slice(p7);
+            while pe.len() < sec_off as usize + cert_len {
+                pe.push(0);
+            }
+            pe
+        };
+
+        let dual_pe = embed_p7(&primary_p7);
+        let temp_dir = std::env::temp_dir().join(format!("port_wintrust_nested_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_dir);
+        crate::path::add_mount("W:", &temp_dir);
+        let host_path = temp_dir.join("dual_signed.dll");
+        let win_path = r"W:\dual_signed.dll".to_string();
+        std::fs::write(&host_path, &dual_pe).expect("write dual-signed PE");
+        let win_path_w = crate::strings::to_wide_z(&win_path);
+
+        unsafe {
+            // Custom chain engine trusting NestedRootCA.
+            let root_st = crypt32::CertOpenStore(2 as *const u8, 0, 0, 0, std::ptr::null());
+            assert_eq!(
+                crypt32::CertAddEncodedCertificateToStore(
+                    root_st,
+                    X509_ASN_ENCODING,
+                    root_cert.as_ptr(),
+                    root_cert.len() as u32,
+                    4,
+                    std::ptr::null_mut(),
+                ),
+                1
+            );
+            let mut eng_cfg = [0u8; 0x60];
+            std::ptr::write_unaligned(eng_cfg.as_mut_ptr() as *mut u32, eng_cfg.len() as u32);
+            std::ptr::write_unaligned(eng_cfg.as_mut_ptr().add(0x40) as *mut *mut c_void, root_st);
+            let mut eng: *mut c_void = std::ptr::null_mut();
+            assert_eq!(crypt32::CertCreateCertificateChainEngine(eng_cfg.as_ptr() as *const c_void, &mut eng), 1);
+
+            let mut signer_chain_info = [0u8; 0x28];
+            std::ptr::write_unaligned(signer_chain_info.as_mut_ptr() as *mut u32, 0x28u32);
+            std::ptr::write_unaligned(signer_chain_info.as_mut_ptr().add(0x08) as *mut *mut c_void, eng);
+            let mut gc_para = [0u8; 0x28];
+            std::ptr::write_unaligned(gc_para.as_mut_ptr() as *mut u32, 0x28u32);
+            std::ptr::write_unaligned(gc_para.as_mut_ptr().add(0x08) as *mut *const u8, signer_chain_info.as_ptr());
+
+            let mut file_info = [0u8; 0x20];
+            std::ptr::write_unaligned(file_info.as_mut_ptr() as *mut u32, 0x20u32);
+            std::ptr::write_unaligned(file_info.as_mut_ptr().add(0x08) as *mut *const u16, win_path_w.as_ptr());
+
+            let strong_oid = b"1.3.6.1.4.1.311.72.1.2\0";
+            let mut strong_para = [0u8; 0x10];
+            std::ptr::write_unaligned(strong_para.as_mut_ptr() as *mut u32, 0x10u32);
+            std::ptr::write_unaligned(strong_para.as_mut_ptr().add(0x04) as *mut u32, CERT_STRONG_SIGN_OID_INFO_CHOICE);
+            std::ptr::write_unaligned(strong_para.as_mut_ptr().add(0x08) as *mut *const u8, strong_oid.as_ptr());
+
+            let mut sig_settings = [0u8; 0x20];
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr() as *mut u32, 0x20u32); // cbStruct
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x04) as *mut u32, 0u32); // dwIndex = 0
+            std::ptr::write_unaligned(
+                sig_settings.as_mut_ptr().add(0x08) as *mut u32,
+                WSS_GET_SECONDARY_SIG_COUNT | WSS_VERIFY_SPECIFIC,
+            );
+            std::ptr::write_unaligned(
+                sig_settings.as_mut_ptr().add(0x18) as *mut *const u8,
+                strong_para.as_ptr(),
+            );
+
+            let mut wtd = [0u8; 0x58];
+            std::ptr::write_unaligned(wtd.as_mut_ptr() as *mut u32, 0x58u32);
+            std::ptr::write_unaligned(wtd.as_mut_ptr().add(0x08) as *mut *const c_void, gc_para.as_ptr() as *const c_void);
+            std::ptr::write_unaligned(wtd.as_mut_ptr().add(0x20) as *mut u32, WTD_CHOICE_FILE);
+            std::ptr::write_unaligned(wtd.as_mut_ptr().add(0x28) as *mut *const u8, file_info.as_ptr());
+            std::ptr::write_unaligned(wtd.as_mut_ptr().add(0x30) as *mut u32, WTD_STATEACTION_VERIFY);
+            std::ptr::write_unaligned(wtd.as_mut_ptr().add(0x50) as *mut *mut u8, sig_settings.as_mut_ptr());
+
+            // 1. Primary signature verifies & reports cSecondarySigs == 1, dwVerifiedSigIndex == 0.
+            assert_eq!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(std::ptr::read_unaligned(sig_settings.as_ptr().add(0x0C) as *const u32), 1);
+            assert_eq!(std::ptr::read_unaligned(sig_settings.as_ptr().add(0x10) as *const u32), 0);
+            std::ptr::write_unaligned(wtd.as_mut_ptr().add(0x30) as *mut u32, WTD_STATEACTION_CLOSE);
+            assert_eq!(WinVerifyTrust(std::ptr::null_mut(), WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(), wtd.as_mut_ptr() as *mut c_void), ERROR_SUCCESS);
+
+            // 2. Secondary signature (dwIndex = 1) verifies cryptographically & reports dwVerifiedSigIndex == 1.
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x04) as *mut u32, 1u32);
+            std::ptr::write_unaligned(wtd.as_mut_ptr().add(0x30) as *mut u32, WTD_STATEACTION_VERIFY);
+            assert_eq!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(std::ptr::read_unaligned(sig_settings.as_ptr().add(0x10) as *const u32), 1);
+            std::ptr::write_unaligned(wtd.as_mut_ptr().add(0x30) as *mut u32, WTD_STATEACTION_CLOSE);
+            assert_eq!(WinVerifyTrust(std::ptr::null_mut(), WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(), wtd.as_mut_ptr() as *mut c_void), ERROR_SUCCESS);
+
+            // 3. Out-of-range secondary index (dwIndex = 2) fails with TRUST_E_NOSIGNATURE.
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x04) as *mut u32, 2u32);
+            std::ptr::write_unaligned(wtd.as_mut_ptr().add(0x30) as *mut u32, 0u32);
+            assert_eq!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                TRUST_E_NOSIGNATURE
+            );
+
+            // 3b. Tampered secondary signature fails with TRUST_E_BAD_DIGEST when requested specifically.
+            let mut bad_nested = nested_p7.clone();
+            let last = bad_nested.len() - 1;
+            bad_nested[last] ^= 0x01;
+            let bad_unauth = der_tlv(
+                0xA1,
+                &der_tlv(
+                    0x30,
+                    &[der_tlv(0x06, OID_NESTED_SIGNATURE), der_tlv(0x31, &bad_nested)].concat(),
+                ),
+            );
+            let bad_primary = build_p7(2, &primary_cert, &primary_key, Some(&bad_unauth));
+            let bad_pe = embed_p7(&bad_primary);
+            let bad_host = temp_dir.join("bad_nested.dll");
+            std::fs::write(&bad_host, &bad_pe).expect("write bad nested PE");
+            let bad_win_w = crate::strings::to_wide_z(r"W:\bad_nested.dll");
+            std::ptr::write_unaligned(file_info.as_mut_ptr().add(0x08) as *mut *const u16, bad_win_w.as_ptr());
+            std::ptr::write_unaligned(sig_settings.as_mut_ptr().add(0x04) as *mut u32, 1u32);
+            assert_eq!(
+                WinVerifyTrust(
+                    std::ptr::null_mut(),
+                    WINTRUST_ACTION_GENERIC_CHAIN_VERIFY.as_ptr(),
+                    wtd.as_mut_ptr() as *mut c_void,
+                ),
+                TRUST_E_BAD_DIGEST
+            );
+            std::ptr::write_unaligned(file_info.as_mut_ptr().add(0x08) as *mut *const u16, win_path_w.as_ptr());
+
+            // 4. Streamline `isSignedByNVIDIA` CryptoAPI pipeline:
+            //    CryptQueryObject -> CryptMsgGetParam(CMSG_SIGNER_INFO_PARAM) -> UnauthAttrs 1.3.6.1.4.1.311.2.4.1
+            //    -> CryptMsgOpenToDecode/Update/GetParam -> CertOpenStore(CERT_STORE_PROV_PKCS7)
+            //    -> CertFindCertificateInStore(CERT_FIND_SUBJECT_CERT)
+            //    -> CryptDecodeObjectEx(CNG_RSA_PUBLIC_KEY_BLOB, CRYPT_DECODE_ALLOC_FLAG)
+            let mut h_store: *mut c_void = std::ptr::null_mut();
+            let mut h_msg: *mut c_void = std::ptr::null_mut();
+            let mut enc = 0u32;
+            let mut ctype = 0u32;
+            let mut ftype = 0u32;
+            assert_eq!(
+                crypt32::CryptQueryObject(
+                    1,      // CERT_QUERY_OBJECT_FILE
+                    win_path_w.as_ptr() as *const c_void,
+                    1 << 10, // CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED
+                    1 << 1,  // CERT_QUERY_FORMAT_FLAG_BINARY
+                    0,
+                    &mut enc,
+                    &mut ctype,
+                    &mut ftype,
+                    &mut h_store,
+                    &mut h_msg,
+                    std::ptr::null_mut(),
+                ),
+                1
+            );
+            assert!(!h_store.is_null() && !h_msg.is_null());
+
+            let mut cb_si = 0u32;
+            assert_eq!(crypt32::CryptMsgGetParam(h_msg, 6, 0, std::ptr::null_mut(), &mut cb_si), 1);
+            assert!(cb_si > 0);
+            let mut si_buf = vec![0u8; cb_si as usize];
+            assert_eq!(crypt32::CryptMsgGetParam(h_msg, 6, 0, si_buf.as_mut_ptr() as *mut c_void, &mut cb_si), 1);
+
+            // CMSG_SIGNER_INFO.UnauthAttrs: cAttr @ +0x78, rgAttr @ +0x80.
+            let unauth_count = std::ptr::read_unaligned(si_buf.as_ptr().add(0x78) as *const u32);
+            let unauth_ptr = std::ptr::read_unaligned(si_buf.as_ptr().add(0x80) as *const *const u8);
+            assert_eq!(unauth_count, 1);
+            assert!(!unauth_ptr.is_null());
+            let attr_oid_ptr = std::ptr::read_unaligned(unauth_ptr as *const *const u8);
+            assert_eq!(crate::strings::from_ansi(attr_oid_ptr), "1.3.6.1.4.1.311.2.4.1");
+            let attr_val_ptr = std::ptr::read_unaligned(unauth_ptr.add(0x10) as *const *const CryptDataBlob);
+            let nested_blob = std::ptr::read_unaligned(attr_val_ptr);
+            assert_eq!(nested_blob.cb_data as usize, nested_p7.len());
+
+            // Decode nested PKCS#7 message & open CERT_STORE_PROV_PKCS7 (5) store.
+            let h_msg2 = crypt32::CryptMsgOpenToDecode(0x0001_0001, 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            assert!(!h_msg2.is_null());
+            assert_eq!(crypt32::CryptMsgUpdate(h_msg2, nested_blob.pb_data, nested_blob.cb_data, 1), 1);
+            let mut cb_si2 = 0u32;
+            assert_eq!(crypt32::CryptMsgGetParam(h_msg2, 6, 0, std::ptr::null_mut(), &mut cb_si2), 1);
+            let mut si2_buf = vec![0u8; cb_si2 as usize];
+            assert_eq!(crypt32::CryptMsgGetParam(h_msg2, 6, 0, si2_buf.as_mut_ptr() as *mut c_void, &mut cb_si2), 1);
+
+            let h_store2 = crypt32::CertOpenStore(
+                5 as *const u8, // CERT_STORE_PROV_PKCS7
+                0x0001_0001,
+                0,
+                0,
+                &nested_blob as *const CryptDataBlob as *const c_void,
+            );
+            assert!(!h_store2.is_null(), "CERT_STORE_PROV_PKCS7 must open store from nested PKCS#7 blob");
+
+            // Build CERT_INFO with Issuer (+0x30) + SerialNumber (+0x08) from CMSG_SIGNER_INFO2 (+0x08, +0x18).
+            let mut cert_info = [0u8; std::mem::size_of::<CertInfo>()];
+            let issuer2 = std::ptr::read_unaligned(si2_buf.as_ptr().add(0x08) as *const CryptDataBlob);
+            let serial2 = std::ptr::read_unaligned(si2_buf.as_ptr().add(0x18) as *const CryptDataBlob);
+            std::ptr::write_unaligned(cert_info.as_mut_ptr().add(std::mem::offset_of!(CertInfo, issuer)) as *mut CryptDataBlob, issuer2);
+            std::ptr::write_unaligned(cert_info.as_mut_ptr().add(std::mem::offset_of!(CertInfo, serial_number)) as *mut CryptDataBlob, serial2);
+
+            let cert_ctx = crypt32::CertFindCertificateInStore(
+                h_store2,
+                0x0001_0001,
+                0,
+                0x000B_0000, // CERT_FIND_SUBJECT_CERT
+                cert_info.as_ptr() as *const c_void,
+                std::ptr::null_mut(),
+            );
+            assert!(!cert_ctx.is_null(), "CertFindCertificateInStore must find nested signer cert");
+            let p_cert_info = (*(cert_ctx as *const CertContext)).p_cert_info;
+            let spki_pk = &(*p_cert_info).subject_public_key_info.public_key;
+
+            // Decode CNG_RSA_PUBLIC_KEY_BLOB (72) with CRYPT_DECODE_ALLOC_FLAG (0x8000).
+            let mut decoded_ptr: *mut u8 = std::ptr::null_mut();
+            let mut decoded_len = 0u32;
+            assert_eq!(
+                crypt32::CryptDecodeObjectEx(
+                    0x0001_0001,
+                    72 as *const u8,
+                    spki_pk.pb_data,
+                    spki_pk.cb_data,
+                    0x8000, // CRYPT_DECODE_ALLOC_FLAG
+                    std::ptr::null(),
+                    &mut decoded_ptr as *mut *mut u8 as *mut c_void,
+                    &mut decoded_len,
+                ),
+                1
+            );
+            assert!(!decoded_ptr.is_null());
+            let decoded = std::slice::from_raw_parts(decoded_ptr, decoded_len as usize);
+            assert_eq!(&decoded[0..4], b"RSA1");
+            assert_eq!(u32::from_le_bytes(decoded[4..8].try_into().unwrap()), 2048);
+            let cb_exp = u32::from_le_bytes(decoded[8..12].try_into().unwrap()) as usize;
+            let cb_mod = u32::from_le_bytes(decoded[12..16].try_into().unwrap()) as usize;
+            assert_eq!(&decoded[24 + cb_exp..24 + cb_exp + cb_mod], secondary_key.pub_key.n.as_slice());
+
+            crate::kernel32::memory::LocalFree(decoded_ptr as *mut c_void);
+            crypt32::CertFreeCertificateContext(cert_ctx);
+            crypt32::CertCloseStore(h_store2, 0);
+            crypt32::CryptMsgClose(h_msg2);
+            crypt32::CryptMsgClose(h_msg);
+            crypt32::CertCloseStore(h_store, 0);
+            crypt32::CertFreeCertificateChainEngine(eng);
+            crypt32::CertCloseStore(root_st, 0);
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
 

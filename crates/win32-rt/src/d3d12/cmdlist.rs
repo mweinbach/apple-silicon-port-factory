@@ -1009,6 +1009,13 @@ pub unsafe fn upscale_resources(
     upscale_resources_subrect(list, dst, src, render_size, upscale_size, [0, 0], [0, 0])
 }
 
+/// Return `[width, height]` of a D3D12 resource COM interface (used by upscaler bridges
+/// when a caller omits explicit texture dimensions on tagged resources).
+pub unsafe fn resource_dimensions(iface: *mut c_void) -> Option<[u32; 2]> {
+    let d = resource::from_ptr(iface)?;
+    Some([d.r.desc.Width as u32, d.r.desc.Height])
+}
+
 pub unsafe fn upscale_resources_subrect(
     list: *mut c_void,
     dst: *mut c_void,
