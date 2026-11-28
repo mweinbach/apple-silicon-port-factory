@@ -28,6 +28,7 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 pub const MF_E_UNSUPPORTED_TIME_FORMAT: HRESULT = 0xC00D_36F6u32 as HRESULT;
 pub const MF_E_TOPO_UNSUPPORTED: HRESULT = 0xC00D_5214u32 as HRESULT;
 pub const MF_E_CLOCK_NO_TIME_SOURCE: HRESULT = 0xC00D_9C41u32 as HRESULT;
+pub const MF_E_CLOCK_NOT_SIMPLE: HRESULT = 0xC00D_9C43u32 as HRESULT;
 
 // MF_TOPOLOGY_TYPE
 pub const MF_TOPOLOGY_OUTPUT_NODE: u32 = 0;
@@ -91,6 +92,7 @@ pub const IID_IMFMediaSession: Guid = guid("90377834-21d0-4dee-8214-ba2e3e6c1127
 pub const IID_IMFMediaSource: Guid = guid("279a808d-aec7-40c8-9c6b-a6b492c78a66");
 pub const IID_IMFMediaStream: Guid = guid("d182108f-4ec6-443f-aa42-a71106ec825f");
 pub const IID_IMFClock: Guid = guid("2eb1e945-18b8-4139-9b1a-d5d584818530");
+pub const IID_IMFPresentationTimeSource: Guid = guid("7ff12cce-f76f-41c2-863b-1666c8e5e139");
 pub const IID_IMFPresentationClock: Guid = guid("868ce85c-8ea9-4f55-ab82-b009a910a805");
 pub const IID_IMFClockStateSink: Guid = guid("f6696e82-74f7-4f3d-a178-8a5e09c3659f");
 pub const IID_IMFMediaSink: Guid = guid("6ef2a660-47c0-4666-b13d-cbb717f2fa2c");

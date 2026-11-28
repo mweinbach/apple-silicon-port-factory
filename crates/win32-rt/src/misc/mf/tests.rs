@@ -2183,3 +2183,285 @@ fn media_session_immediate_topology_replacement_restarts_playback() {
         com_call_release(mt);
     }
 }
+
+#[test]
+fn presentation_clock_honors_installed_time_source_and_validates_contract() {
+    unsafe {
+        #[derive(Default)]
+        struct TsState {
+            chars: u32,
+            clock_state: u32,
+            time_100ns: i64,
+            sys_100ns: i64,
+            continuity_key: u32,
+            starts: Vec<i64>,
+            stops: usize,
+            pauses: usize,
+            restarts: usize,
+            start_hr: HRESULT,
+            supports_sink: bool,
+        }
+
+        #[repr(C)]
+        struct TestTimeSource {
+            vtbl_ts: *const usize,   // offset 0: IMFPresentationTimeSource
+            vtbl_sink: *const usize, // offset 8: IMFClockStateSink
+            refs: AtomicU32,
+            st: Mutex<TsState>,
+        }
+        const TS_SINK_OFF: usize = std::mem::offset_of!(TestTimeSource, vtbl_sink);
+
+        unsafe fn ts_qi_inner(
+            obj: &TestTimeSource,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            write_null_out(ppv);
+            let g = read_guid(riid).unwrap();
+            let base = obj as *const TestTimeSource as usize;
+            if g == IID_IUnknown || g == IID_IMFClock || g == IID_IMFPresentationTimeSource {
+                obj.refs.fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, base as *mut c_void);
+                return S_OK;
+            }
+            if g == IID_IMFClockStateSink && obj.st.lock().unwrap().supports_sink {
+                obj.refs.fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, (base + TS_SINK_OFF) as *mut c_void);
+                return S_OK;
+            }
+            E_NOINTERFACE
+        }
+        unsafe fn ts_rel_inner(base: *mut TestTimeSource) -> u32 {
+            let prev = (*base).refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(base));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn ts_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            ts_qi_inner(&*(this as *const TestTimeSource), riid, ppv)
+        }
+        unsafe extern "win64" fn ts_add_ref(this: usize) -> u32 {
+            (&*(this as *const TestTimeSource)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn ts_release(this: usize) -> u32 {
+            ts_rel_inner(this as *mut TestTimeSource)
+        }
+        unsafe extern "win64" fn ts_get_chars(this: usize, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(out, (&*(this as *const TestTimeSource)).st.lock().unwrap().chars);
+            S_OK
+        }
+        unsafe extern "win64" fn ts_get_corr(
+            this: usize,
+            _res: u32,
+            pt: *mut i64,
+            ps: *mut i64,
+        ) -> HRESULT {
+            let g = (&*(this as *const TestTimeSource)).st.lock().unwrap();
+            std::ptr::write_unaligned(pt, g.time_100ns);
+            std::ptr::write_unaligned(ps, g.sys_100ns);
+            S_OK
+        }
+        unsafe extern "win64" fn ts_get_cont(this: usize, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(
+                out,
+                (&*(this as *const TestTimeSource)).st.lock().unwrap().continuity_key,
+            );
+            S_OK
+        }
+        unsafe extern "win64" fn ts_get_state(this: usize, _res: u32, out: *mut u32) -> HRESULT {
+            std::ptr::write_unaligned(
+                out,
+                (&*(this as *const TestTimeSource)).st.lock().unwrap().clock_state,
+            );
+            S_OK
+        }
+        unsafe extern "win64" fn ts_get_props(_this: usize, out: *mut u8) -> HRESULT {
+            std::ptr::write_bytes(out, 0, 48);
+            std::ptr::write_unaligned(out.add(32) as *mut u64, 10_000_000);
+            S_OK
+        }
+        unsafe extern "win64" fn ts_get_underlying(_this: usize, out: *mut *mut c_void) -> HRESULT {
+            write_null_out(out);
+            crate::misc::mfplat::MF_E_NO_CLOCK
+        }
+
+        unsafe extern "win64" fn tss_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            ts_qi_inner(&*((this - TS_SINK_OFF) as *const TestTimeSource), riid, ppv)
+        }
+        unsafe extern "win64" fn tss_add_ref(this: usize) -> u32 {
+            (&*((this - TS_SINK_OFF) as *const TestTimeSource))
+                .refs
+                .fetch_add(1, Ordering::AcqRel)
+                + 1
+        }
+        unsafe extern "win64" fn tss_release(this: usize) -> u32 {
+            ts_rel_inner((this - TS_SINK_OFF) as *mut TestTimeSource)
+        }
+        unsafe extern "win64" fn tss_on_start(this: usize, _sys: i64, off: i64) -> HRESULT {
+            let mut g = (&*((this - TS_SINK_OFF) as *const TestTimeSource)).st.lock().unwrap();
+            if g.start_hr < 0 {
+                return g.start_hr;
+            }
+            g.starts.push(off);
+            g.clock_state = 1; // RUNNING
+            g.time_100ns = off;
+            S_OK
+        }
+        unsafe extern "win64" fn tss_on_stop(this: usize, _sys: i64) -> HRESULT {
+            let mut g = (&*((this - TS_SINK_OFF) as *const TestTimeSource)).st.lock().unwrap();
+            g.stops += 1;
+            g.clock_state = 2; // STOPPED
+            g.time_100ns = 0;
+            S_OK
+        }
+        unsafe extern "win64" fn tss_on_pause(this: usize, _sys: i64) -> HRESULT {
+            let mut g = (&*((this - TS_SINK_OFF) as *const TestTimeSource)).st.lock().unwrap();
+            g.pauses += 1;
+            g.clock_state = 3; // PAUSED
+            S_OK
+        }
+        unsafe extern "win64" fn tss_on_restart(this: usize, _sys: i64) -> HRESULT {
+            let mut g = (&*((this - TS_SINK_OFF) as *const TestTimeSource)).st.lock().unwrap();
+            g.restarts += 1;
+            g.clock_state = 1; // RUNNING
+            S_OK
+        }
+        unsafe extern "win64" fn tss_on_rate(_this: usize, _sys: i64, _rate: f32) -> HRESULT {
+            S_OK
+        }
+
+        static TS_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+        static TSS_VTBL: OnceLock<[usize; 8]> = OnceLock::new();
+        let vtbl_ts = TS_VTBL.get_or_init(|| {
+            register_vtable([
+                ts_qi as *const () as usize,
+                ts_add_ref as *const () as usize,
+                ts_release as *const () as usize,
+                ts_get_chars as *const () as usize,
+                ts_get_corr as *const () as usize,
+                ts_get_cont as *const () as usize,
+                ts_get_state as *const () as usize,
+                ts_get_props as *const () as usize,
+                ts_get_underlying as *const () as usize,
+            ])
+        });
+        let vtbl_sink = TSS_VTBL.get_or_init(|| {
+            register_vtable([
+                tss_qi as *const () as usize,
+                tss_add_ref as *const () as usize,
+                tss_release as *const () as usize,
+                tss_on_start as *const () as usize,
+                tss_on_stop as *const () as usize,
+                tss_on_pause as *const () as usize,
+                tss_on_restart as *const () as usize,
+                tss_on_rate as *const () as usize,
+            ])
+        });
+
+        let make_ts = |chars: u32, supports_sink: bool| -> *mut TestTimeSource {
+            Box::into_raw(Box::new(TestTimeSource {
+                vtbl_ts: vtbl_ts.as_ptr(),
+                vtbl_sink: vtbl_sink.as_ptr(),
+                refs: AtomicU32::new(1),
+                st: Mutex::new(TsState {
+                    chars,
+                    clock_state: 2,
+                    time_100ns: 0,
+                    sys_100ns: 777_000,
+                    continuity_key: 42,
+                    starts: Vec::new(),
+                    stops: 0,
+                    pauses: 0,
+                    restarts: 0,
+                    start_hr: S_OK,
+                    supports_sink,
+                }),
+            }))
+        };
+
+        let mut sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+        let mut clk: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+
+        let set_ts: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT = vslot(clk, 8);
+        let get_ts: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT = vslot(clk, 9);
+        let get_time: unsafe extern "win64" fn(*mut c_void, *mut i64) -> HRESULT = vslot(clk, 10);
+        let add_sink: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT = vslot(clk, 11);
+        let start_clk: unsafe extern "win64" fn(*mut c_void, i64) -> HRESULT = vslot(clk, 13);
+        let stop_clk: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(clk, 14);
+        let pause_clk: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(clk, 15);
+
+        // 1. Reject time sources missing IMFClockStateSink (E_NOINTERFACE) or non-10MHz
+        //    (MF_E_CLOCK_NOT_SIMPLE).
+        let no_sink_ts = make_ts(0x1, false);
+        assert_eq!(set_ts(clk, no_sink_ts as *mut c_void), E_NOINTERFACE);
+        com_call_release(no_sink_ts as *mut c_void);
+
+        let non_simple_ts = make_ts(0x0, true);
+        assert_eq!(set_ts(clk, non_simple_ts as *mut c_void), MF_E_CLOCK_NOT_SIMPLE);
+        com_call_release(non_simple_ts as *mut c_void);
+
+        // 2. Install a compliant multi-interface time source and verify clock queries & transitions
+        //    are driven by the time source rather than local Instant.
+        let good_ts = make_ts(0x1, true);
+        assert_eq!(set_ts(clk, good_ts as *mut c_void), S_OK);
+        let mut got_ts: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_ts(clk, &mut got_ts), S_OK);
+        assert_eq!(got_ts, good_ts as *mut c_void);
+        com_call_release(got_ts);
+
+        let (cb, log) = make_grabber_callback();
+        assert_eq!(add_sink(clk, cb), S_OK);
+
+        // Start -> time source OnClockStart receives 123_000 and drives GetTime / GetCorrelatedTime.
+        assert_eq!(start_clk(clk, 123_000), S_OK);
+        assert_eq!((*good_ts).st.lock().unwrap().starts, vec![123_000]);
+        assert_eq!(log.0.lock().unwrap().started, 1);
+
+        (*good_ts).st.lock().unwrap().time_100ns = 9_876_543;
+        let mut t = 0i64;
+        assert_eq!(get_time(clk, &mut t), S_OK);
+        assert_eq!(t, 9_876_543);
+        let (mut ct, mut st_t) = (0i64, 0i64);
+        assert_eq!(
+            com_call_slot(clk, 4, 0, (&mut ct as *mut i64) as u64, (&mut st_t as *mut i64) as u64),
+            S_OK
+        );
+        assert_eq!((ct, st_t), (9_876_543, 777_000));
+        let mut cont_key = 0u32;
+        assert_eq!(com_call_slot(clk, 5, (&mut cont_key as *mut u32) as u64, 0, 0), S_OK);
+        assert_eq!(cont_key, 42);
+        let mut cstate = 0u32;
+        assert_eq!(com_call_slot(clk, 6, 0, (&mut cstate as *mut u32) as u64, 0), S_OK);
+        assert_eq!(cstate, 1);
+
+        // Pause -> Resume (OnClockRestart) -> Stop notify the time source's IMFClockStateSink.
+        assert_eq!(pause_clk(clk), S_OK);
+        assert_eq!((*good_ts).st.lock().unwrap().pauses, 1);
+        assert_eq!(start_clk(clk, PRESENTATION_CURRENT_POSITION), S_OK);
+        assert_eq!((*good_ts).st.lock().unwrap().restarts, 1);
+        assert_eq!(stop_clk(clk), S_OK);
+        assert_eq!((*good_ts).st.lock().unwrap().stops, 1);
+
+        // Propagate time-source OnClockStart error without notifying downstream sinks.
+        (*good_ts).st.lock().unwrap().start_hr = E_FAIL;
+        let prev_started = log.0.lock().unwrap().started;
+        assert_eq!(start_clk(clk, 500), E_FAIL);
+        assert_eq!(log.0.lock().unwrap().started, prev_started);
+
+        // Detach time source via SetTimeSource(NULL) cleanly.
+        assert_eq!(set_ts(clk, std::ptr::null_mut()), S_OK);
+        assert_eq!(get_ts(clk, &mut got_ts), MF_E_CLOCK_NO_TIME_SOURCE);
+
+        com_call_release(good_ts as *mut c_void);
+        com_call_release(cb);
+        com_call_release(clk);
+        assert_eq!(com_call_slot(sess, 13, 0, 0, 0), S_OK);
+        com_call_release(sess);
+    }
+}

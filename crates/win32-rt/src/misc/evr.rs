@@ -17,7 +17,7 @@ use crate::d3d11::types::{IID_ID3D11Texture2D, IID_IDXGISurface};
 use crate::misc::mfplat::sample::{fill_sample_slots, SampleObj};
 use crate::misc::mfplat::{
     IID_IMFAttributes, IID_IMFSample, MFCreateAsyncResult, MFCreateDXGISurfaceBuffer,
-    MFInvokeCallback, MF_E_NOT_INITIALIZED,
+    MFInvokeCallback, MF_E_NOTACCEPTING, MF_E_NOT_INITIALIZED,
 };
 use crate::types::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, FALSE, HRESULT, S_OK};
 
@@ -282,51 +282,63 @@ unsafe extern "win64" fn tracked_set_allocator(
     let Some(obj) = vsample_from_offset(this, OFFSET_TRACKED) else {
         return E_INVALIDARG;
     };
+    // Per IMFTrackedSample::SetAllocator, fail with MF_E_NOTACCEPTING if the sample already
+    // has an owner; another allocator may only be registered after the callback has fired.
+    {
+        let extra = obj.evr.lock().unwrap_or_else(|e| e.into_inner());
+        if extra.allocator.is_some() {
+            return MF_E_NOTACCEPTING;
+        }
+    }
+    if p_sample_allocator.is_null() {
+        return S_OK;
+    }
+
     let base_addr = this - OFFSET_TRACKED;
-    let new_alloc = if p_sample_allocator.is_null() {
-        None
-    } else {
-        com_call_add_ref(p_sample_allocator);
-        // Detect the common pattern where callers pass the sample itself as `pUnkState`
-        // so we do not create a self-reference cycle preventing Release from reaching 0.
-        let mut state_is_self = false;
-        let mut retained_state = 0usize;
-        if !punk_state.is_null() {
-            let mut state_unk: *mut c_void = std::ptr::null_mut();
-            if com_call_qi(punk_state, &IID_IUnknown, &mut state_unk) == S_OK
-                && !state_unk.is_null()
-            {
-                let same = state_unk as usize == base_addr;
-                com_call_release(state_unk);
-                if same {
-                    state_is_self = true;
-                } else {
-                    com_call_add_ref(punk_state);
-                    retained_state = punk_state as usize;
-                }
+    com_call_add_ref(p_sample_allocator);
+    // Detect the common pattern where callers pass the sample itself as `pUnkState`
+    // so we do not create a self-reference cycle preventing Release from reaching 0.
+    let mut state_is_self = false;
+    let mut retained_state = 0usize;
+    if !punk_state.is_null() {
+        let mut state_unk: *mut c_void = std::ptr::null_mut();
+        if com_call_qi(punk_state, &IID_IUnknown, &mut state_unk) == S_OK && !state_unk.is_null() {
+            let same = state_unk as usize == base_addr;
+            com_call_release(state_unk);
+            if same {
+                state_is_self = true;
             } else {
                 com_call_add_ref(punk_state);
                 retained_state = punk_state as usize;
             }
+        } else {
+            com_call_add_ref(punk_state);
+            retained_state = punk_state as usize;
         }
-        Some(TrackedAllocator {
-            callback: p_sample_allocator as usize,
-            state: retained_state,
-            state_is_self,
-        })
+    }
+    let new_alloc = TrackedAllocator {
+        callback: p_sample_allocator as usize,
+        state: retained_state,
+        state_is_self,
     };
 
-    let old = {
+    let rejected = {
         let mut extra = obj.evr.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut extra.allocator, new_alloc)
+        if extra.allocator.is_some() {
+            Some(new_alloc)
+        } else {
+            extra.allocator = Some(new_alloc);
+            None
+        }
     };
-    if let Some(prev) = old {
-        if prev.callback != 0 {
-            com_call_release(prev.callback as *mut c_void);
+    if let Some(alloc) = rejected {
+        if alloc.callback != 0 {
+            com_call_release(alloc.callback as *mut c_void);
         }
-        if !prev.state_is_self && prev.state != 0 {
-            com_call_release(prev.state as *mut c_void);
+        if !alloc.state_is_self && alloc.state != 0 {
+            com_call_release(alloc.state as *mut c_void);
         }
+        return MF_E_NOTACCEPTING;
     }
     S_OK
 }
@@ -574,14 +586,27 @@ mod tests {
                 notified: Arc::clone(&notified),
             })) as *mut c_void;
 
+            let notified2 = Arc::new((Mutex::new(None), Condvar::new()));
+            let cb2 = Box::into_raw(Box::new(AllocCb {
+                vtbl: vtbl.as_ptr(),
+                refs: AtomicU32::new(1),
+                notified: Arc::clone(&notified2),
+            })) as *mut c_void;
+
             let mut tracked: *mut c_void = std::ptr::null_mut();
             assert_eq!(com_call_qi(sample, &IID_IMFTrackedSample, &mut tracked), S_OK);
             let set_alloc: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT =
                 vslot(tracked, 3);
             assert_eq!(set_alloc(tracked, cb, sample), S_OK);
+
+            // Second registration while an owner is active must fail with MF_E_NOTACCEPTING
+            // without displacing the original owner or leaking `cb2`.
+            assert_eq!(set_alloc(tracked, cb2, std::ptr::null_mut()), MF_E_NOTACCEPTING);
+            assert_eq!(set_alloc(tracked, std::ptr::null_mut(), std::ptr::null_mut()), MF_E_NOTACCEPTING);
+            assert_eq!((*(cb2 as *const AllocCb)).refs.load(Ordering::Acquire), 1);
             com_call_release(tracked);
 
-            // Releasing last external ref must invoke the tracked allocator callback with `sample`.
+            // Releasing last external ref must invoke the original tracked allocator (`cb`, not `cb2`).
             let expected_sample = sample as usize;
             assert_eq!(com_call_release(sample), 0);
 
@@ -599,8 +624,34 @@ mod tests {
             };
             assert_eq!(recycled_obj, expected_sample);
             assert_eq!(got_state, expected_sample);
-            // Release recycled sample (now allocator is cleared, so it frees cleanly).
-            com_call_release(recycled_obj as *mut c_void);
+            assert!(notified2.0.lock().unwrap().is_none());
+
+            // Now that the first callback has fired and cleared ownership, registering `cb2` succeeds!
+            let recycled_sample = recycled_obj as *mut c_void;
+            let mut tracked2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(recycled_sample, &IID_IMFTrackedSample, &mut tracked2), S_OK);
+            assert_eq!(set_alloc(tracked2, cb2, recycled_sample), S_OK);
+            com_call_release(tracked2);
+            // Release our recycled reference; once the work queue also releases `ar`, refcount
+            // reaches 0 and `cb2` receives the sample.
+            com_call_release(recycled_sample);
+
+            let (recycled_obj2, got_state2) = {
+                let (m, cv) = &*notified2;
+                let mut g = m.lock().unwrap();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while g.is_none() {
+                    let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                    assert!(!rem.is_zero(), "timed out waiting for second IMFTrackedSample allocator callback");
+                    let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                    g = ng;
+                }
+                g.take().unwrap()
+            };
+            assert_eq!(recycled_obj2, expected_sample);
+            assert_eq!(got_state2, expected_sample);
+            com_call_release(recycled_obj2 as *mut c_void);
+            com_call_release(cb2);
             com_call_release(cb);
         }
     }

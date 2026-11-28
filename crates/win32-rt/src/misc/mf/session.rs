@@ -22,11 +22,12 @@ use crate::misc::ole32::PropVariantClear;
 use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, S_OK};
 
 use super::{
-    IID_IMFClock, IID_IMFMediaSession, IID_IMFMediaSink, IID_IMFMediaSource, IID_IMFMediaStream,
-    IID_IMFPresentationClock, IID_IMFStreamSink, IID_IMFTopology, MFSESSIONCAP_PAUSE,
+    IID_IMFClock, IID_IMFClockStateSink, IID_IMFMediaSession, IID_IMFMediaSink,
+    IID_IMFMediaSource, IID_IMFMediaStream, IID_IMFPresentationClock,
+    IID_IMFPresentationTimeSource, IID_IMFStreamSink, IID_IMFTopology, MFSESSIONCAP_PAUSE,
     MFSESSIONCAP_START, MFSESSION_GETFULLTOPOLOGY_CURRENT, MFSESSION_SETTOPOLOGY_IMMEDIATE,
-    MF_E_CLOCK_NO_TIME_SOURCE, MF_E_TOPO_UNSUPPORTED, MF_E_UNSUPPORTED_TIME_FORMAT,
-    MF_EVENT_TOPOLOGY_STATUS, MF_TOPOLOGY_OUTPUT_NODE, MF_TOPOLOGY_SOURCESTREAM_NODE,
+    MF_E_CLOCK_NOT_SIMPLE, MF_E_CLOCK_NO_TIME_SOURCE, MF_E_TOPO_UNSUPPORTED,
+    MF_E_UNSUPPORTED_TIME_FORMAT, MF_EVENT_TOPOLOGY_STATUS, MF_TOPOLOGY_OUTPUT_NODE, MF_TOPOLOGY_SOURCESTREAM_NODE,
     MF_TOPOLOGY_TEE_NODE, MF_TOPOLOGY_TRANSFORM_NODE, MF_TOPONODE_PRESENTATION_DESCRIPTOR,
     MF_TOPONODE_SOURCE, MF_TOPONODE_STREAMID, MF_TOPONODE_STREAM_DESCRIPTOR, MF_TOPOSTATUS_ENDED,
     MF_TOPOSTATUS_READY, MF_TOPOSTATUS_STARTED_SOURCE, ME_END_OF_PRESENTATION, ME_END_OF_STREAM,
@@ -71,8 +72,9 @@ struct ClockState {
     state: u32,
     base_offset_100ns: i64,
     start_instant: Option<Instant>,
-    time_source: usize, // AddRef'd IMFPresentationTimeSource*
-    sinks: Vec<usize>,  // AddRef'd IMFClockStateSink*
+    time_source: usize,      // AddRef'd IMFPresentationTimeSource*
+    time_source_sink: usize, // AddRef'd IMFClockStateSink* QI'd from `time_source`
+    sinks: Vec<usize>,       // AddRef'd IMFClockStateSink*
 }
 
 impl ClockState {
@@ -90,6 +92,10 @@ impl ClockState {
 
 impl Drop for ClockState {
     fn drop(&mut self) {
+        if self.time_source_sink != 0 {
+            let p = std::mem::replace(&mut self.time_source_sink, 0);
+            unsafe { com_call_release(p as *mut c_void) };
+        }
         if self.time_source != 0 {
             let p = std::mem::replace(&mut self.time_source, 0);
             unsafe { com_call_release(p as *mut c_void) };
@@ -115,6 +121,16 @@ unsafe fn clock_ref<'a>(this: usize) -> Option<&'a PresentationClockObj> {
         None
     } else {
         Some(&*(this as *const PresentationClockObj))
+    }
+}
+
+unsafe fn retain_clock_time_source(c: &PresentationClockObj) -> *mut c_void {
+    let st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.time_source != 0 {
+        com_call_add_ref(st.time_source as *mut c_void);
+        st.time_source as *mut c_void
+    } else {
+        std::ptr::null_mut()
     }
 }
 
@@ -169,8 +185,14 @@ unsafe extern "win64" fn clock_get_characteristics(this: usize, out: *mut u32) -
     if out.is_null() {
         return E_POINTER;
     }
-    if clock_ref(this).is_none() {
+    let Some(c) = clock_ref(this) else {
         return E_INVALIDARG;
+    };
+    let ts = retain_clock_time_source(c);
+    if !ts.is_null() {
+        let hr = com_call_slot(ts, 3, out as u64, 0, 0);
+        com_call_release(ts);
+        return hr;
     }
     std::ptr::write_unaligned(out, MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ);
     S_OK
@@ -178,7 +200,7 @@ unsafe extern "win64" fn clock_get_characteristics(this: usize, out: *mut u32) -
 
 unsafe extern "win64" fn clock_get_correlated_time(
     this: usize,
-    _reserved: u32,
+    reserved: u32,
     pll_clock_time: *mut i64,
     phns_sys_time: *mut i64,
 ) -> HRESULT {
@@ -188,6 +210,18 @@ unsafe extern "win64" fn clock_get_correlated_time(
     let Some(c) = clock_ref(this) else {
         return E_INVALIDARG;
     };
+    let ts = retain_clock_time_source(c);
+    if !ts.is_null() {
+        let hr = com_call_slot(
+            ts,
+            4,
+            reserved as u64,
+            pll_clock_time as u64,
+            phns_sys_time as u64,
+        );
+        com_call_release(ts);
+        return hr;
+    }
     let t = c
         .state
         .lock()
@@ -202,20 +236,32 @@ unsafe extern "win64" fn clock_get_continuity_key(this: usize, out: *mut u32) ->
     if out.is_null() {
         return E_POINTER;
     }
-    if clock_ref(this).is_none() {
+    let Some(c) = clock_ref(this) else {
         return E_INVALIDARG;
+    };
+    let ts = retain_clock_time_source(c);
+    if !ts.is_null() {
+        let hr = com_call_slot(ts, 5, out as u64, 0, 0);
+        com_call_release(ts);
+        return hr;
     }
     std::ptr::write_unaligned(out, 0);
     S_OK
 }
 
-unsafe extern "win64" fn clock_get_state(this: usize, _reserved: u32, out: *mut u32) -> HRESULT {
+unsafe extern "win64" fn clock_get_state(this: usize, reserved: u32, out: *mut u32) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
     let Some(c) = clock_ref(this) else {
         return E_INVALIDARG;
     };
+    let ts = retain_clock_time_source(c);
+    if !ts.is_null() {
+        let hr = com_call_slot(ts, 6, reserved as u64, out as u64, 0);
+        com_call_release(ts);
+        return hr;
+    }
     let st = c.state.lock().unwrap_or_else(|e| e.into_inner()).state;
     std::ptr::write_unaligned(out, st);
     S_OK
@@ -228,8 +274,14 @@ unsafe extern "win64" fn clock_get_properties(
     if out.is_null() {
         return E_POINTER;
     }
-    if clock_ref(this).is_none() {
+    let Some(c) = clock_ref(this) else {
         return E_INVALIDARG;
+    };
+    let ts = retain_clock_time_source(c);
+    if !ts.is_null() {
+        let hr = com_call_slot(ts, 7, out as u64, 0, 0);
+        com_call_release(ts);
+        return hr;
     }
     std::ptr::write_unaligned(
         out,
@@ -250,15 +302,48 @@ unsafe extern "win64" fn clock_set_time_source(this: usize, p_ts: *mut c_void) -
     let Some(c) = clock_ref(this) else {
         return E_INVALIDARG;
     };
-    if !p_ts.is_null() {
-        com_call_add_ref(p_ts);
-    }
-    let old = {
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut st.time_source, p_ts as usize)
+    let (new_ts, new_ts_sink) = if p_ts.is_null() {
+        (0usize, 0usize)
+    } else {
+        // Per IMFPresentationClock::SetTimeSource, the time source must implement both
+        // IMFPresentationTimeSource and IMFClockStateSink and advertise 10 MHz frequency.
+        let mut ts_ptr: *mut c_void = std::ptr::null_mut();
+        let qhr = com_call_qi(p_ts, &IID_IMFPresentationTimeSource, &mut ts_ptr);
+        if qhr < 0 || ts_ptr.is_null() {
+            return if qhr < 0 { qhr } else { E_NOINTERFACE };
+        }
+        let mut ts_sink: *mut c_void = std::ptr::null_mut();
+        let shr = com_call_qi(p_ts, &IID_IMFClockStateSink, &mut ts_sink);
+        if shr < 0 || ts_sink.is_null() {
+            com_call_release(ts_ptr);
+            return if shr < 0 { shr } else { E_NOINTERFACE };
+        }
+        let mut chars = 0u32;
+        let chr = com_call_slot(ts_ptr, 3, (&mut chars as *mut u32) as u64, 0, 0);
+        if chr < 0 {
+            com_call_release(ts_sink);
+            com_call_release(ts_ptr);
+            return chr;
+        }
+        if (chars & MFCLOCK_CHARACTERISTICS_FLAG_FREQUENCY_10MHZ) == 0 {
+            com_call_release(ts_sink);
+            com_call_release(ts_ptr);
+            return MF_E_CLOCK_NOT_SIMPLE;
+        }
+        (ts_ptr as usize, ts_sink as usize)
     };
-    if old != 0 {
-        com_call_release(old as *mut c_void);
+    let (old_ts, old_ts_sink) = {
+        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::replace(&mut st.time_source, new_ts),
+            std::mem::replace(&mut st.time_source_sink, new_ts_sink),
+        )
+    };
+    if old_ts_sink != 0 {
+        com_call_release(old_ts_sink as *mut c_void);
+    }
+    if old_ts != 0 {
+        com_call_release(old_ts as *mut c_void);
     }
     S_OK
 }
@@ -290,6 +375,25 @@ unsafe extern "win64" fn clock_get_time(this: usize, out: *mut i64) -> HRESULT {
     let Some(c) = clock_ref(this) else {
         return E_INVALIDARG;
     };
+    let ts = retain_clock_time_source(c);
+    if !ts.is_null() {
+        let mut clock_time = 0i64;
+        let mut sys_time = 0i64;
+        // Time source frequency is verified 10 MHz (100ns units) on SetTimeSource.
+        let hr = com_call_slot(
+            ts,
+            4,
+            0,
+            (&mut clock_time as *mut i64) as u64,
+            (&mut sys_time as *mut i64) as u64,
+        );
+        com_call_release(ts);
+        if hr < 0 {
+            return hr;
+        }
+        std::ptr::write_unaligned(out, clock_time);
+        return S_OK;
+    }
     let t = c
         .state
         .lock()
@@ -340,8 +444,8 @@ unsafe extern "win64" fn clock_start(this: usize, start_offset: i64) -> HRESULT 
         return E_INVALIDARG;
     };
     let sys_t = system_time_100ns();
-    let (sinks, was_paused_resume, eff_offset) = {
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+    let (ts_sink, sinks, was_paused_resume, eff_offset) = {
+        let st = c.state.lock().unwrap_or_else(|e| e.into_inner());
         let resume =
             st.state == MFCLOCK_STATE_PAUSED && start_offset == PRESENTATION_CURRENT_POSITION;
         let offset = if start_offset == PRESENTATION_CURRENT_POSITION {
@@ -349,9 +453,9 @@ unsafe extern "win64" fn clock_start(this: usize, start_offset: i64) -> HRESULT 
         } else {
             start_offset
         };
-        st.base_offset_100ns = offset;
-        st.start_instant = Some(Instant::now());
-        st.state = MFCLOCK_STATE_RUNNING;
+        if st.time_source_sink != 0 {
+            com_call_add_ref(st.time_source_sink as *mut c_void);
+        }
         let snap: Vec<usize> = st
             .sinks
             .iter()
@@ -360,15 +464,39 @@ unsafe extern "win64" fn clock_start(this: usize, start_offset: i64) -> HRESULT 
                 com_call_add_ref(p as *mut c_void);
             })
             .collect();
-        (snap, resume, offset)
+        (st.time_source_sink, snap, resume, offset)
     };
-    for s in sinks {
-        if was_paused_resume {
-            // IMFClockStateSink::OnClockRestart is slot 6.
-            let _ = com_call_slot(s as *mut c_void, 6, sys_t as u64, 0, 0);
+    // Notify the installed presentation time source first; propagate failure without mutating
+    // clock state or notifying downstream sinks.
+    if ts_sink != 0 {
+        let ts_hr = if was_paused_resume {
+            com_call_slot(ts_sink as *mut c_void, 6, sys_t as u64, 0, 0)
         } else {
-            // IMFClockStateSink::OnClockStart is slot 3.
-            let _ = com_call_slot(s as *mut c_void, 3, sys_t as u64, eff_offset as u64, 0);
+            com_call_slot(ts_sink as *mut c_void, 3, sys_t as u64, eff_offset as u64, 0)
+        };
+        com_call_release(ts_sink as *mut c_void);
+        if ts_hr < 0 {
+            for s in sinks {
+                com_call_release(s as *mut c_void);
+            }
+            return ts_hr;
+        }
+    }
+    {
+        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.base_offset_100ns = eff_offset;
+        st.start_instant = Some(Instant::now());
+        st.state = MFCLOCK_STATE_RUNNING;
+    }
+    for s in sinks {
+        if s != ts_sink {
+            if was_paused_resume {
+                // IMFClockStateSink::OnClockRestart is slot 6.
+                let _ = com_call_slot(s as *mut c_void, 6, sys_t as u64, 0, 0);
+            } else {
+                // IMFClockStateSink::OnClockStart is slot 3.
+                let _ = com_call_slot(s as *mut c_void, 3, sys_t as u64, eff_offset as u64, 0);
+            }
         }
         com_call_release(s as *mut c_void);
     }
@@ -380,22 +508,42 @@ unsafe extern "win64" fn clock_stop(this: usize) -> HRESULT {
         return E_INVALIDARG;
     };
     let sys_t = system_time_100ns();
-    let sinks: Vec<usize> = {
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.state = MFCLOCK_STATE_STOPPED;
-        st.base_offset_100ns = 0;
-        st.start_instant = None;
-        st.sinks
+    let (ts_sink, sinks) = {
+        let st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.time_source_sink != 0 {
+            com_call_add_ref(st.time_source_sink as *mut c_void);
+        }
+        let snap: Vec<usize> = st
+            .sinks
             .iter()
             .copied()
             .inspect(|&p| {
                 com_call_add_ref(p as *mut c_void);
             })
-            .collect()
+            .collect();
+        (st.time_source_sink, snap)
     };
+    if ts_sink != 0 {
+        let ts_hr = com_call_slot(ts_sink as *mut c_void, 4, sys_t as u64, 0, 0);
+        com_call_release(ts_sink as *mut c_void);
+        if ts_hr < 0 {
+            for s in sinks {
+                com_call_release(s as *mut c_void);
+            }
+            return ts_hr;
+        }
+    }
+    {
+        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.state = MFCLOCK_STATE_STOPPED;
+        st.base_offset_100ns = 0;
+        st.start_instant = None;
+    }
     for s in sinks {
-        // IMFClockStateSink::OnClockStop is slot 4.
-        let _ = com_call_slot(s as *mut c_void, 4, sys_t as u64, 0, 0);
+        if s != ts_sink {
+            // IMFClockStateSink::OnClockStop is slot 4.
+            let _ = com_call_slot(s as *mut c_void, 4, sys_t as u64, 0, 0);
+        }
         com_call_release(s as *mut c_void);
     }
     S_OK
@@ -406,22 +554,42 @@ unsafe extern "win64" fn clock_pause(this: usize) -> HRESULT {
         return E_INVALIDARG;
     };
     let sys_t = system_time_100ns();
-    let sinks: Vec<usize> = {
-        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.base_offset_100ns = st.current_time_100ns();
-        st.start_instant = None;
-        st.state = MFCLOCK_STATE_PAUSED;
-        st.sinks
+    let (ts_sink, sinks) = {
+        let st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.time_source_sink != 0 {
+            com_call_add_ref(st.time_source_sink as *mut c_void);
+        }
+        let snap: Vec<usize> = st
+            .sinks
             .iter()
             .copied()
             .inspect(|&p| {
                 com_call_add_ref(p as *mut c_void);
             })
-            .collect()
+            .collect();
+        (st.time_source_sink, snap)
     };
+    if ts_sink != 0 {
+        let ts_hr = com_call_slot(ts_sink as *mut c_void, 5, sys_t as u64, 0, 0);
+        com_call_release(ts_sink as *mut c_void);
+        if ts_hr < 0 {
+            for s in sinks {
+                com_call_release(s as *mut c_void);
+            }
+            return ts_hr;
+        }
+    }
+    {
+        let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.base_offset_100ns = st.current_time_100ns();
+        st.start_instant = None;
+        st.state = MFCLOCK_STATE_PAUSED;
+    }
     for s in sinks {
-        // IMFClockStateSink::OnClockPause is slot 5.
-        let _ = com_call_slot(s as *mut c_void, 5, sys_t as u64, 0, 0);
+        if s != ts_sink {
+            // IMFClockStateSink::OnClockPause is slot 5.
+            let _ = com_call_slot(s as *mut c_void, 5, sys_t as u64, 0, 0);
+        }
         com_call_release(s as *mut c_void);
     }
     S_OK
@@ -460,6 +628,7 @@ unsafe fn create_presentation_clock() -> *mut c_void {
             base_offset_100ns: 0,
             start_instant: None,
             time_source: 0,
+            time_source_sink: 0,
             sinks: Vec::new(),
         }),
     });
