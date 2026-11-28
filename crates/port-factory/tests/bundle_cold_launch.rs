@@ -20,9 +20,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use port_factory::bundle_common::{
+    codesign_macos_target, generate_macos_runtime_entitlements_plist, MacOsSignOptions,
+};
 use port_factory::steam_library::{
     format_bundle_verify_report, generate_bundle_launcher_source, generate_game_manifest_toml,
-    generate_info_plist, stage_bundle_frameworks, verify_app_bundle, BundleLauncherConfig,
+    generate_info_plist, stage_bundle_frameworks, verify_app_bundle, BundleCheckStatus,
+    BundleLauncherConfig,
 };
 
 struct TempDirGuard(PathBuf);
@@ -194,6 +198,7 @@ fn info_plist_and_manifest_are_valid_for_finder_cold_launch() {
     assert!(plist_xml.contains("<string>Cold &amp; Test</string>"));
     assert!(plist_xml.contains("<key>NSHighResolutionCapable</key>"));
     assert!(plist_xml.contains("<true/>"));
+    assert!(plist_xml.contains("<key>NSRemovableVolumesUsageDescription</key>"));
     assert!(plist_xml.contains("<key>LSMinimumSystemVersion</key>"));
     assert!(plist_xml.contains("<key>CFBundleVersion</key>\n    <string>1</string>"));
 
@@ -522,37 +527,32 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         fs::set_permissions(&bundled_runner, fs::Permissions::from_mode(0o755)).unwrap();
     }
     #[cfg(target_os = "macos")]
+    let runtime_ent_path = {
+        let p = tmp.0.join("runtime.entitlements");
+        fs::write(&p, generate_macos_runtime_entitlements_plist()).unwrap();
+        p
+    };
+    #[cfg(target_os = "macos")]
     {
+        let sign_opts = MacOsSignOptions::for_identity("-");
         if real_shaderd.is_none() {
             let _ = fs::remove_file(&bundled_shaderd);
         }
         for entry in fs::read_dir(&frameworks_dir).unwrap().flatten() {
             let p = entry.path();
             if p.is_file() {
-                let sign = Command::new("codesign")
-                    .args(["--force", "--sign", "-", &p.to_string_lossy()])
-                    .output()
+                codesign_macos_target(&p, &sign_opts, None, false)
                     .expect("codesign framework");
-                assert!(
-                    sign.status.success(),
-                    "codesign failed on {}: {}",
-                    p.display(),
-                    String::from_utf8_lossy(&sign.stderr)
-                );
             }
         }
-        for target in [&bundled_runner, &app_dir] {
-            let sign = Command::new("codesign")
-                .args(["--force", "--sign", "-", &target.to_string_lossy()])
-                .output()
-                .expect("codesign bundle binary");
-            assert!(
-                sign.status.success(),
-                "codesign failed on {}: {}",
-                target.display(),
-                String::from_utf8_lossy(&sign.stderr)
-            );
+        if bundled_shaderd.is_file() {
+            codesign_macos_target(&bundled_shaderd, &sign_opts, None, true)
+                .expect("codesign dxil-metald");
         }
+        codesign_macos_target(&bundled_runner, &sign_opts, Some(&runtime_ent_path), true)
+            .expect("codesign port-runner with allow-jit");
+        codesign_macos_target(&app_dir, &sign_opts, Some(&runtime_ent_path), true)
+            .expect("codesign .app bundle with allow-jit");
         let verify = Command::new("codesign")
             .args(["--verify", "--deep", "--strict", &app_dir.to_string_lossy()])
             .output()
@@ -674,11 +674,9 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         // Re-sign the bundle after Step C1 populated `Contents/Resources/AotCache/*.aot`.
         #[cfg(target_os = "macos")]
         {
-            let resign = Command::new("codesign")
-                .args(["--force", "--sign", "-", &app_dir.to_string_lossy()])
-                .output()
+            let sign_opts = MacOsSignOptions::for_identity("-");
+            codesign_macos_target(&app_dir, &sign_opts, Some(&runtime_ent_path), true)
                 .expect("re-sign .app bundle with prewarmed AotCache");
-            assert!(resign.status.success(), "codesign failed: {}", String::from_utf8_lossy(&resign.stderr));
         }
 
         let new_mac_home = tmp.0.join("new_mac_user_home");
@@ -742,6 +740,23 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
                     "verify_app_bundle failed on ColdTest.app:\n{}",
                     format_bundle_verify_report(&report)
                 );
+                for required_check in [
+                    "privacy_usage_descriptions",
+                    "entitlements",
+                    "no_quarantine_stripping",
+                ] {
+                    let st = report
+                        .checks
+                        .iter()
+                        .find(|c| c.name == required_check)
+                        .map(|c| c.status);
+                    assert_eq!(
+                        st,
+                        Some(BundleCheckStatus::Pass),
+                        "expected {required_check} to PASS:\n{}",
+                        format_bundle_verify_report(&report)
+                    );
+                }
             }
         }
     }

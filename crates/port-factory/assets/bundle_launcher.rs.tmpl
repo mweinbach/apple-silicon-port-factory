@@ -67,18 +67,7 @@ fn main() {
     let game_dir = resources_dir.join("Game");
     let target_pe = game_dir.join(__EXE_REL_DEBUG__);
     let loader_bin = macos_dir.join("port-runner");
-
-    // Best-effort strip Gatekeeper quarantine xattrs on executables/dylibs when copied from an
-    // external SSD or another Mac, only when the bundle is writable (skipping read-only installs).
-    if dir_is_writable(macos_dir) {
-        let _ = std::process::Command::new("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine"])
-            .arg(macos_dir)
-            .arg(&frameworks_dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
+    let has_bundled_game = target_pe.is_file();
 
     let mut aot_dylibs = Vec::new();
     let primary_aot_name: &str = __AOT_DYLIB_NAME_DEBUG__;
@@ -121,11 +110,17 @@ fn main() {
     };
 
     let mut cmd = std::process::Command::new(&loader_bin);
-    cmd.arg("--game-dir")
-        .arg(&game_dir)
-        .arg("--pe")
-        .arg(&target_pe)
-        .args(&args)
+    if has_bundled_game {
+        cmd.arg("--game-dir")
+            .arg(&game_dir)
+            .arg("--pe")
+            .arg(&target_pe);
+    } else {
+        // External game directory outside the `.app` bundle: pass `--exe` and let `port-runner`
+        // resolve the user-chosen folder via persisted security-scoped bookmark or `NSOpenPanel`.
+        cmd.arg("--exe").arg(__EXE_REL_DEBUG__);
+    }
+    cmd.args(&args)
         .env("PATH", &bundled_path)
         .env("DYLD_FALLBACK_LIBRARY_PATH", &dyld_fallback);
 
@@ -139,7 +134,7 @@ fn main() {
             .env("SteamGameId", bundled_steam_app_id);
     }
 
-    if env_unset("PORT_GAME_DIR") {
+    if has_bundled_game && env_unset("PORT_GAME_DIR") {
         cmd.env("PORT_GAME_DIR", &game_dir);
     }
     if bundled_manifest.is_file() && env_unset("PORT_MANIFEST") {

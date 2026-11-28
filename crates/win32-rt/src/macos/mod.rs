@@ -39,6 +39,7 @@
 //! [`window_shared`] expose the layer and live client size to other
 //! modules (the future dxgi swap chain) from any thread.
 
+pub mod bookmarks;
 pub mod display;
 pub mod gamepad;
 pub mod hidmgr;

@@ -1231,6 +1231,145 @@ pub fn find_or_build_release_binary(workspace_root: &Path, bin_name: &str) -> Re
     bail!("failed to build {bin_name}")
 }
 
+/// Minimal macOS entitlements plist for bundled `port-runner` and outer `.app`
+/// executables: grants ONLY `com.apple.security.cs.allow-jit` (required by
+/// `x86-runtime`'s `MAP_JIT` ARM64 block pages under Hardened Runtime) and zero
+/// broad filesystem, library-validation, DYLD, camera, microphone, or AppleEvents
+/// exceptions.
+pub fn generate_macos_runtime_entitlements_plist() -> &'static str {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+</dict>
+</plist>
+"#
+}
+
+/// Code-signing configuration for macOS `.app` bundles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacOsSignOptions {
+    /// Signing identity passed to `codesign --sign <identity>` (`"-"` for ad-hoc).
+    pub identity: String,
+    /// Enable Hardened Runtime (`--options runtime`) on executables. Enabled
+    /// automatically for non-ad-hoc certificate identities; disabled for ad-hoc
+    /// signatures because ad-hoc binaries have no Team ID and Library Validation
+    /// would reject `dlopen` of bundled dylibs.
+    pub hardened_runtime: bool,
+    /// Include Apple secure timestamp (`--timestamp`), required for Developer ID
+    /// notarization.
+    pub timestamp: bool,
+}
+
+impl MacOsSignOptions {
+    /// Build honest macOS signing options for a resolved signing identity.
+    pub fn for_identity(identity: &str) -> Self {
+        let trimmed = identity.trim();
+        let is_adhoc = trimmed.is_empty() || trimmed == "-";
+        let is_developer_id = !is_adhoc && trimmed.contains("Developer ID");
+        Self {
+            identity: if is_adhoc {
+                "-".to_string()
+            } else {
+                trimmed.to_string()
+            },
+            hardened_runtime: !is_adhoc,
+            timestamp: is_developer_id,
+        }
+    }
+
+    pub fn is_ad_hoc(&self) -> bool {
+        self.identity == "-"
+    }
+
+    /// Human-readable summary of signing mode and honest Gatekeeper expectation.
+    pub fn describe(&self) -> String {
+        if self.is_ad_hoc() {
+            "ad-hoc (-) + allow-jit (first launch on another Mac: System Settings -> Privacy & Security -> Open Anyway)".to_string()
+        } else if self.timestamp {
+            format!(
+                "{} (Hardened Runtime + timestamp + allow-jit; ready for notarytool)",
+                self.identity
+            )
+        } else {
+            format!(
+                "{} (Hardened Runtime + allow-jit)",
+                self.identity
+            )
+        }
+    }
+}
+
+/// Resolve the macOS signing identity from an explicit CLI argument, falling
+/// back to `PORT_CODESIGN_IDENTITY`, and defaulting to ad-hoc (`"-"`).
+pub fn resolve_macos_codesign_identity(explicit: Option<&str>) -> Result<String> {
+    if let Some(raw) = explicit {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("--sign-identity must not be empty (pass '-' for ad-hoc signing)");
+        }
+        return Ok(trimmed.to_string());
+    }
+    if let Some(env_id) = std::env::var_os("PORT_CODESIGN_IDENTITY") {
+        let s = env_id.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+    Ok("-".to_string())
+}
+
+/// Sign a macOS Mach-O binary, dylib, or `.app` bundle with [`MacOsSignOptions`]
+/// and optional entitlements plist.
+///
+/// Set `is_executable = false` for `.dylib` libraries (no `--options runtime`,
+/// no entitlements — matching Apple's macOS 15+ `codesign` default).
+pub fn codesign_macos_target(
+    path: &Path,
+    opts: &MacOsSignOptions,
+    entitlements: Option<&Path>,
+    is_executable: bool,
+) -> Result<()> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (path, opts, entitlements, is_executable);
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("codesign");
+        cmd.args(["--force", "--sign", &opts.identity]);
+        if is_executable && opts.hardened_runtime {
+            cmd.args(["--options", "runtime"]);
+        }
+        if opts.timestamp {
+            cmd.arg("--timestamp");
+        }
+        if is_executable {
+            if let Some(ent) = entitlements.filter(|p| p.is_file()) {
+                cmd.arg("--entitlements").arg(ent);
+            }
+        }
+        cmd.arg(path);
+        let out = cmd
+            .output()
+            .with_context(|| format!("running codesign on {}", path.display()))?;
+        if !out.status.success() {
+            bail!(
+                "codesign ({}) failed on {} (status {}): {}",
+                opts.identity,
+                path.display(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Best-effort ad-hoc `codesign --force --sign - <path>`.
 pub fn codesign_ad_hoc(path: &Path) {
     let _ = Command::new("codesign")
