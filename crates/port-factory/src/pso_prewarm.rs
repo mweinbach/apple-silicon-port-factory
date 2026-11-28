@@ -560,10 +560,17 @@ pub fn export_portable_pso_bundle(
     if let Some(src_sm) = src_shader_manifest_dir {
         if src_sm.join("records.aw2m").is_file() {
             let dst_sm = dst_shader_cache_dir.join("manifest");
-            let _ = dxil_metal::manifest::Manifest::export_portable(
+            dxil_metal::manifest::Manifest::export_portable(
                 std::slice::from_ref(&src_sm.to_path_buf()),
                 &dst_sm,
-            );
+            )
+            .with_context(|| {
+                format!(
+                    "exporting Tier-1 shader manifest from {} to {}",
+                    src_sm.display(),
+                    dst_sm.display()
+                )
+            })?;
         }
     }
     Ok(exp)
@@ -883,7 +890,13 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
                 }
             }
         }
-        if let Some(ref sm) = shader_manifest_dir {
+        let runner_shader_manifest = report
+            .exported_to
+            .as_ref()
+            .map(|sc| sc.join("manifest"))
+            .filter(|m| m.join("records.aw2m").is_file())
+            .or_else(|| shader_manifest_dir.clone());
+        if let Some(ref sm) = runner_shader_manifest {
             cmd.env("PORT_SHADER_MANIFEST", sm);
         } else if !opts.pso_manifest_dirs.is_empty() {
             // Explicit `--pso-manifest` without `--shader-manifest`: prevent unrelated global
@@ -1735,6 +1748,40 @@ mod tests {
         assert!(
             msg.as_deref().unwrap_or("").contains("dropped 1 recipe"),
             "unexpected error message: {msg:?}"
+        );
+    }
+
+    #[test]
+    fn export_bundle_propagates_tier1_manifest_export_failure() {
+        let tmp = TempDirGuard::create_unique("pso_export_t1_fail").unwrap();
+        let src_pso = tmp.path().join("src_pso");
+        write_sample_manifest(&src_pso);
+
+        let src_sm = tmp.path().join("src_sm");
+        fs::create_dir_all(&src_sm).unwrap();
+        fs::write(src_sm.join("records.aw2m"), b"").unwrap();
+
+        // Plant a regular file at dst/manifest so Tier-1 manifest export cannot create the dir.
+        let dst = tmp.path().join("dst_export");
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(dst.join("manifest"), b"BLOCKING_FILE").unwrap();
+
+        let err = export_portable_pso_bundle(&[src_pso.clone()], Some(&src_sm), &dst)
+            .expect_err("Tier-1 manifest export failure must propagate");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("Tier-1 shader manifest"),
+            "unexpected error: {msg}"
+        );
+
+        let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        opts.pso_manifest_dirs.push(src_pso);
+        opts.shader_manifest_dir = Some(src_sm);
+        opts.export_bundle_dir = Some(dst);
+        opts.inspect_only = true;
+        assert!(
+            run_pso_prewarm(&opts).is_err(),
+            "run_pso_prewarm must fail when Tier-1 manifest export fails"
         );
     }
 

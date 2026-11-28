@@ -891,9 +891,21 @@ impl PortablePsoManifest {
     }
 }
 
+/// Ensures `path` contains content matching `expected_hash`, skipping the write if an existing
+/// file already hash-verifies and atomically replacing missing or corrupt files otherwise.
+fn write_verified_blob(path: &Path, expected_hash: u128, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(existing) = std::fs::read(path) {
+        if hash128(&existing) == expected_hash {
+            return Ok(());
+        }
+    }
+    crate::cache::write_atomic(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// Merges and deduplicates one or more portable PSO manifest directories into `dst_dir`, copying
 /// only the valid blobs referenced by complete recipes and writing a clean `records.p2m`
-/// atomically. Safe to call when `dst_dir` already exists (overwrites `records.p2m` cleanly).
+/// atomically. Safe to call when `dst_dir` already exists (overwrites `records.p2m` cleanly and
+/// atomically replaces any corrupt destination blobs).
 pub fn export_portable_manifests(
     src_dirs: &[PathBuf],
     dst_dir: &Path,
@@ -946,7 +958,7 @@ pub fn export_portable_manifests(
             }
             for (h, bytes) in blobs_to_copy {
                 let dst_blob = blob_path(dst_dir, h);
-                write_atomic_once(&dst_blob, &bytes)?;
+                write_verified_blob(&dst_blob, h, &bytes)?;
                 let len = bytes.len() as u64;
                 copied_blobs.insert(h, len);
                 report.blobs_copied += 1;
@@ -1238,6 +1250,57 @@ mod tests {
         assert_eq!(sum.present_blobs, 3);
         assert_eq!(sum.missing_blobs, 0);
         assert_eq!(sum.corrupt_blobs, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_portable_manifests_replaces_corrupt_destination_blob() {
+        let root = std::env::temp_dir().join(format!(
+            "dxil_pso_manifest_replace_corrupt_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+
+        let b_rs = b"RTS0_VALID_RS";
+        let b_cs = b"DXBC_VALID_CS";
+        let h_rs = hash128(b_rs);
+        let h_cs = hash128(b_cs);
+        write_atomic_once(&blob_path(&src, h_rs), b_rs).unwrap();
+        write_atomic_once(&blob_path(&src, h_cs), b_cs).unwrap();
+
+        let recipe = PsoRecipe::Compute {
+            rs_hash: h_rs,
+            cs_hash: h_cs,
+            pin_tg: true,
+            immut_opt: true,
+        };
+        std::fs::write(
+            src.join(RECORDS_FILE),
+            encode_framed_payload(&encode_recipe(&recipe)),
+        )
+        .unwrap();
+
+        // Pre-populate destination with corrupt bytes at the target blob path.
+        let dst_cs_path = blob_path(&dst, h_cs);
+        std::fs::create_dir_all(dst_cs_path.parent().unwrap()).unwrap();
+        std::fs::write(&dst_cs_path, b"CORRUPT_DEST_BLOB").unwrap();
+
+        let exp = export_portable_manifests(std::slice::from_ref(&src), &dst).unwrap();
+        assert_eq!(exp.recipes_written, 1);
+        assert_eq!(exp.recipes_skipped_missing_blobs, 0);
+        assert_eq!(exp.blobs_copied, 2);
+
+        let exported = PortablePsoManifest::load(&dst).unwrap();
+        let sum = exported.inspect(true);
+        assert_eq!(sum.unique_recipes, 1);
+        assert_eq!(sum.present_blobs, 2);
+        assert_eq!(sum.missing_blobs, 0);
+        assert_eq!(sum.corrupt_blobs, 0);
+        assert_eq!(exported.read_blob(h_cs).unwrap(), b_cs);
 
         let _ = std::fs::remove_dir_all(&root);
     }

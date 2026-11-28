@@ -369,7 +369,7 @@ impl Manifest {
         for dir in src_dirs {
             let m = Self::load(dir)?;
             for e in &m.entries {
-                if !seen_keys.insert(e.key) {
+                if seen_keys.contains(&e.key) {
                     continue;
                 }
                 let Ok(dxil_bytes) = m.dxil(e) else {
@@ -392,16 +392,29 @@ impl Manifest {
                     _ => None,
                 };
                 if copied_dxil.insert(e.dxil_hash) {
-                    write_once(&dxil_path(dst_dir, e.dxil_hash), &dxil_bytes)?;
+                    let dst_p = dxil_path(dst_dir, e.dxil_hash);
+                    let valid_existing = std::fs::read(&dst_p)
+                        .ok()
+                        .is_some_and(|b| hash128(&b) == e.dxil_hash);
+                    if !valid_existing {
+                        crate::cache::write_atomic(&dst_p, &dxil_bytes)
+                            .map_err(|err| io(&dst_p, err))?;
+                    }
                     blobs_copied += 1;
                 }
                 if let Some((h, b)) = rs_bytes {
-                    write_once(&rs_path(dst_dir, h), &b)?;
+                    let dst_p = rs_path(dst_dir, h);
+                    if std::fs::read(&dst_p).ok().as_deref() != Some(b.as_slice()) {
+                        crate::cache::write_atomic(&dst_p, &b).map_err(|err| io(&dst_p, err))?;
+                    }
                     copied_rs.insert(h);
                     blobs_copied += 1;
                 }
                 if let Some((h, b)) = lrs_bytes {
-                    write_once(&rs_path(dst_dir, h), &b)?;
+                    let dst_p = rs_path(dst_dir, h);
+                    if std::fs::read(&dst_p).ok().as_deref() != Some(b.as_slice()) {
+                        crate::cache::write_atomic(&dst_p, &b).map_err(|err| io(&dst_p, err))?;
+                    }
                     copied_rs.insert(h);
                     blobs_copied += 1;
                 }
@@ -409,6 +422,7 @@ impl Manifest {
                 records_buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
                 records_buf.extend_from_slice(&payload);
                 records_buf.extend_from_slice(&xxh64(&payload, 0).to_le_bytes());
+                seen_keys.insert(e.key);
                 entries_written += 1;
             }
         }
