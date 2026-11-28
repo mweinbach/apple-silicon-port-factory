@@ -80,7 +80,12 @@ const PENDING_REMOVAL_MAX_BYTES: usize = 32 << 20;
 
 #[derive(Default)]
 struct ResidencyState {
-    dirty: bool,
+    /// True when at least one `addAllocation:` has been staged since the last
+    /// `MTLResidencySet::commit()`. Only additions MUST commit before the next
+    /// GPU command-buffer submission; removals stay safely retained in
+    /// `pending_removals` until the next add-driven commit, removal cap, or
+    /// explicit `commit_residency()`.
+    add_dirty: bool,
     /// Allocations removed via `removeAllocation:` whose removal has not yet been
     /// committed. Kept retained until after `MTLResidencySet::commit()` completes so
     /// no allocation can deallocate while still referenced by the previously-committed
@@ -115,7 +120,10 @@ pub struct Device {
     /// `commit`) against concurrent reads (`addResidencySet`, `MTL4CommandQueue::commit:count:`).
     /// Metal residency sets are not thread-safe for concurrent mutation vs commit/validation.
     residency_state: RwLock<ResidencyState>,
+    /// Fast-path mirror of `ResidencyState::add_dirty` (checked on every GPU submit).
     residency_dirty_fast: AtomicBool,
+    /// Fast-path mirror of `!ResidencyState::pending_removals.is_empty()`.
+    residency_removals_fast: AtomicBool,
 }
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
@@ -206,6 +214,7 @@ pub fn device() -> Option<&'static Device> {
                 residency,
                 residency_state: RwLock::new(ResidencyState::default()),
                 residency_dirty_fast: AtomicBool::new(false),
+                residency_removals_fast: AtomicBool::new(false),
                 dev,
             };
             log::info!(
@@ -305,7 +314,7 @@ impl Device {
         let mut st = self.residency_state.write().unwrap();
         self.residency.addAllocation(a);
         super::encstats::inc(&super::encstats::c::res_add);
-        st.dirty = true;
+        st.add_dirty = true;
         self.residency_dirty_fast.store(true, Ordering::Release);
     }
 
@@ -315,7 +324,6 @@ impl Device {
             let mut st = self.residency_state.write().unwrap();
             self.residency.removeAllocation(a);
             super::encstats::inc(&super::encstats::c::res_remove);
-            st.dirty = true;
             st.pending_removals.push(a.retain());
             st.pending_removal_bytes = st.pending_removal_bytes.saturating_add(a.allocatedSize());
             if st.pending_removals.len() >= PENDING_REMOVAL_MAX_COUNT
@@ -323,12 +331,17 @@ impl Device {
             {
                 self.residency.commit();
                 super::encstats::inc(&super::encstats::c::res_commit);
-                st.dirty = false;
+                st.add_dirty = false;
                 st.pending_removal_bytes = 0;
                 drained = std::mem::take(&mut st.pending_removals);
                 self.residency_dirty_fast.store(false, Ordering::Release);
+                self.residency_removals_fast.store(false, Ordering::Release);
             } else {
-                self.residency_dirty_fast.store(true, Ordering::Release);
+                // Removals alone do NOT set `add_dirty` / `residency_dirty_fast`: the
+                // previously-committed residency snapshot remains valid while
+                // `pending_removals` retains each removed allocation, avoiding full
+                // residency-set commits on the GPU submit hot path during background drops.
+                self.residency_removals_fast.store(true, Ordering::Release);
             }
         }
         drop(drained);
@@ -341,20 +354,50 @@ impl Device {
         q.addResidencySet(&self.residency);
     }
 
-    /// Commit pending residency changes (called before each queue submit).
+    /// Commit all pending residency additions and removals (called on explicit
+    /// idle drains, reclamation barriers, and tests).
     #[inline]
     pub fn commit_residency(&self) {
+        if !self.residency_dirty_fast.load(Ordering::Acquire)
+            && !self.residency_removals_fast.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let drained = {
+            let mut st = self.residency_state.write().unwrap();
+            if st.add_dirty || !st.pending_removals.is_empty() {
+                self.residency.commit();
+                super::encstats::inc(&super::encstats::c::res_commit);
+                st.add_dirty = false;
+                st.pending_removal_bytes = 0;
+                self.residency_dirty_fast.store(false, Ordering::Release);
+                self.residency_removals_fast.store(false, Ordering::Release);
+                std::mem::take(&mut st.pending_removals)
+            } else {
+                self.residency_dirty_fast.store(false, Ordering::Release);
+                self.residency_removals_fast.store(false, Ordering::Release);
+                Vec::new()
+            }
+        };
+        drop(drained);
+    }
+
+    /// Commit pending residency additions (also piggybacking any queued removals)
+    /// without forcing a full residency commit when only removals are pending.
+    #[inline]
+    fn commit_residency_adds(&self) {
         if !self.residency_dirty_fast.load(Ordering::Acquire) {
             return;
         }
         let drained = {
             let mut st = self.residency_state.write().unwrap();
-            if st.dirty {
+            if st.add_dirty {
                 self.residency.commit();
                 super::encstats::inc(&super::encstats::c::res_commit);
-                st.dirty = false;
+                st.add_dirty = false;
                 st.pending_removal_bytes = 0;
                 self.residency_dirty_fast.store(false, Ordering::Release);
+                self.residency_removals_fast.store(false, Ordering::Release);
                 std::mem::take(&mut st.pending_removals)
             } else {
                 Vec::new()
@@ -363,22 +406,26 @@ impl Device {
         drop(drained);
     }
 
-    /// Ensure all pending residency updates are committed, then execute `f`
+    /// Ensure all pending residency additions are committed, then execute `f`
     /// while holding a shared read lock on the device residency set so no
     /// concurrent `addAllocation` / `removeAllocation` / `commit` can mutate
     /// `self.residency` while Metal's `MTL4CommandQueue::commit:count:` reads it.
+    ///
+    /// Removal-only updates do not trigger a residency commit here: removed
+    /// allocations stay strongly retained in `pending_removals` until the next
+    /// add-driven commit, removal cap, or explicit [`Self::commit_residency`].
     #[inline]
     pub fn with_committed_residency<R>(&self, f: impl FnOnce() -> R) -> R {
         loop {
             if self.residency_dirty_fast.load(Ordering::Acquire) {
-                self.commit_residency();
+                self.commit_residency_adds();
             }
             let r = self.residency_state.read().unwrap();
-            if !r.dirty {
+            if !r.add_dirty {
                 return f();
             }
             drop(r);
-            self.commit_residency();
+            self.commit_residency_adds();
         }
     }
 }
@@ -649,14 +696,29 @@ mod tests {
         drop(b);
         {
             let st = dev.residency_state.read().unwrap();
-            assert!(st.dirty);
+            assert!(!st.add_dirty, "removal alone must not mark add_dirty");
+            assert!(!dev.residency_dirty_fast.load(Ordering::Acquire));
+            assert!(dev.residency_removals_fast.load(Ordering::Acquire));
             assert_eq!(st.pending_removals.len(), 1);
             assert!(st.pending_removal_bytes >= 4096);
         }
+        // `with_committed_residency` must skip committing on removal-only updates while
+        // keeping the removed allocation retained until an explicit commit or cap.
+        let commits_before = super::super::encstats::c::res_commit.load(Ordering::Relaxed);
+        dev.with_committed_residency(|| {
+            let st = dev.residency_state.read().unwrap();
+            assert_eq!(st.pending_removals.len(), 1);
+        });
+        assert_eq!(
+            super::super::encstats::c::res_commit.load(Ordering::Relaxed),
+            commits_before,
+            "with_committed_residency must not commit for removal-only residency updates"
+        );
         dev.commit_residency();
         {
             let st = dev.residency_state.read().unwrap();
-            assert!(!st.dirty);
+            assert!(!st.add_dirty);
+            assert!(!dev.residency_removals_fast.load(Ordering::Acquire));
             assert!(st.pending_removals.is_empty());
             assert_eq!(st.pending_removal_bytes, 0);
         }
@@ -674,7 +736,9 @@ mod tests {
         }
         {
             let st = dev.residency_state.read().unwrap();
-            assert!(!st.dirty);
+            assert!(!st.add_dirty);
+            assert!(!dev.residency_dirty_fast.load(Ordering::Acquire));
+            assert!(!dev.residency_removals_fast.load(Ordering::Acquire));
             assert!(st.pending_removals.is_empty());
             assert_eq!(st.pending_removal_bytes, 0);
         }

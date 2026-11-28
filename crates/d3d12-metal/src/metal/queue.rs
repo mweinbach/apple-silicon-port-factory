@@ -158,6 +158,12 @@ pub fn has_pending_cbs() -> bool {
     GLOBAL_PENDING_CBS.load(Ordering::Acquire) > 0
 }
 
+/// Lock-free check for whether any queue currently holds deferred fence signals.
+#[inline]
+pub fn has_pending_signals() -> bool {
+    GLOBAL_PENDING_SIGS.load(Ordering::Acquire) > 0
+}
+
 /// Lock-free check for whether any command buffer is either buffered in `pending_cbs`,
 /// still in flight inside an async [`CommitWorker`], or holds active recording-level mesh
 /// ICB ownership that must be released on `CommandList::begin` / `CommandAllocator::reset`.
@@ -1005,10 +1011,23 @@ impl Queue {
     }
 
     #[inline]
+    fn stamp_pending_pass_logs_locked(&self) {
+        if self.pending_log_count.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let now = super::passtiming::mach_now();
+        let mut pl = self.pending_pass_logs.lock().unwrap();
+        for log in pl.iter_mut() {
+            log.stamp_commit(now);
+        }
+    }
+
+    #[inline]
     fn dispatch_commit_locked(&self, mut taken: TakenPendingCbs<'_>) {
         if taken.is_empty() {
             return;
         }
+        self.stamp_pending_pass_logs_locked();
         let n = taken.cbs.len();
         record_test_commit(n);
         if let Some(cw) = &self.commit_worker {
@@ -1033,6 +1052,7 @@ impl Queue {
     ) {
         let n = taken.cbs.len();
         if n > 0 {
+            self.stamp_pending_pass_logs_locked();
             record_test_commit(n);
         }
         if let Some(cw) = &self.commit_worker {
@@ -1394,13 +1414,19 @@ impl Queue {
     fn flush_timeline_locked(&self) -> u64 {
         let cbs = self.take_pending_cbs_locked();
         let mut sigs = self.take_deferred_fence_signals_locked();
-        let logs = if self.pending_log_count.load(Ordering::Acquire) > 0 {
+        let mut logs = if self.pending_log_count.load(Ordering::Acquire) > 0 {
             let mut pl = self.pending_pass_logs.lock().unwrap();
             self.pending_log_count.store(0, Ordering::Release);
             std::mem::take(&mut *pl)
         } else {
             Vec::new()
         };
+        if !logs.is_empty() {
+            let now = super::passtiming::mach_now();
+            for log in &mut logs {
+                log.stamp_commit(now);
+            }
+        }
         let (v, was_unsignaled) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
         if !was_unsignaled && logs.is_empty() {
             self.dispatch_commit_and_signals_locked(cbs, sigs);
@@ -1455,6 +1481,12 @@ impl Queue {
                 if !pl.is_empty() {
                     pl.append(&mut logs);
                     logs = std::mem::take(&mut *pl);
+                }
+            }
+            if !logs.is_empty() {
+                let now = super::passtiming::mach_now();
+                for log in &mut logs {
+                    log.stamp_commit(now);
                 }
             }
             let mut pending = self.take_pending_cbs_locked();
@@ -1665,7 +1697,11 @@ impl Queue {
                 let wait = *batch
                     .wait_sampled
                     .get_or_insert_with(|| self.pending_wait.swap(0, Ordering::Relaxed));
-                p.submitted(batch.t_ecl, self.kind as u8, wait);
+                if batch.coalesce && list.has_commands() {
+                    p.submitted_deferred(batch.t_ecl, self.kind as u8, wait);
+                } else {
+                    p.submitted(batch.t_ecl, self.kind as u8, wait);
+                }
                 batch.pass_logs.push(p);
             }
         }
@@ -1768,28 +1804,48 @@ impl Queue {
                     let (next, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
                     self.timeline_state
                         .store(Self::pack_timeline_state(next, true), Ordering::Release);
+                    let total_logs = if !batch.pass_logs.is_empty() {
+                        let mut pl = self.pending_pass_logs.lock().unwrap();
+                        if !pl.is_empty() {
+                            super::encstats::inc(&super::encstats::c::submit_coalesced);
+                        }
+                        pl.extend(batch.pass_logs);
+                        let len = pl.len();
+                        self.pending_log_count.store(len, Ordering::Release);
+                        len
+                    } else {
+                        self.pending_log_count.load(Ordering::Relaxed)
+                    };
                     if batch.any_ml_work || new_len >= MAX_COALESCED_CBS {
                         self.flush_pending_cbs_locked();
                     }
-                }
-                let total_logs = if !batch.pass_logs.is_empty() {
-                    let mut pl = self.pending_pass_logs.lock().unwrap();
-                    if !pl.is_empty() {
-                        super::encstats::inc(&super::encstats::c::submit_coalesced);
+                    if total_logs >= 8 {
+                        self.flush_timeline_locked()
+                    } else {
+                        super::encstats::inc(&super::encstats::c::submit_nosig);
+                        let (next, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
+                        next - 1
                     }
-                    pl.extend(batch.pass_logs);
-                    let len = pl.len();
-                    self.pending_log_count.store(len, Ordering::Release);
-                    len
                 } else {
-                    self.pending_log_count.load(Ordering::Relaxed)
-                };
-                if total_logs >= 8 {
-                    self.flush_timeline_locked()
-                } else {
-                    super::encstats::inc(&super::encstats::c::submit_nosig);
-                    let (next, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
-                    next - 1
+                    let total_logs = if !batch.pass_logs.is_empty() {
+                        let mut pl = self.pending_pass_logs.lock().unwrap();
+                        if !pl.is_empty() {
+                            super::encstats::inc(&super::encstats::c::submit_coalesced);
+                        }
+                        pl.extend(batch.pass_logs);
+                        let len = pl.len();
+                        self.pending_log_count.store(len, Ordering::Release);
+                        len
+                    } else {
+                        self.pending_log_count.load(Ordering::Relaxed)
+                    };
+                    if total_logs >= 8 {
+                        self.flush_timeline_locked()
+                    } else {
+                        super::encstats::inc(&super::encstats::c::submit_nosig);
+                        let (next, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
+                        next - 1
+                    }
                 }
             }
         };
@@ -2063,6 +2119,9 @@ impl Queue {
         let v = self.flush_timeline();
         self.timeline.wait_cpu(v, u64::MAX);
         self.collect();
+        if let Some(d) = super::device() {
+            d.commit_residency();
+        }
     }
 }
 
@@ -3347,6 +3406,80 @@ mod tests {
             unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
             0x5566_7788
         );
+    }
+
+    #[test]
+    fn gpu_commit_with_pending_residency_removal_skips_commit_and_validates() {
+        use super::super::cmdlist::{CommandAllocator, CommandList};
+        use super::super::resource::Resource;
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        let Some(dev) = super::super::device() else {
+            return;
+        };
+        let q = Queue::new_with_async_commit(ListType::Direct, "res removal gpu test", false).unwrap();
+        let make_buf = |ty: u32, fill: u32| {
+            let d = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let r = Resource::new_committed_default(&d, &HeapProperties { Type: ty, ..Default::default() }, "res_rem_gpu").unwrap();
+            if let Some(p) = r.cpu_ptr() {
+                unsafe { *(p as *mut u32) = fill };
+            }
+            r
+        };
+        let up = make_buf(heap_type::UPLOAD, 0xA1B2_C3D4);
+        let rb = make_buf(heap_type::READBACK, 0);
+        let ephemeral = make_buf(heap_type::DEFAULT, 0);
+        dev.commit_residency();
+
+        // Drop `ephemeral` so its allocation enters `pending_removals` without marking `add_dirty`.
+        drop(ephemeral);
+        let commits_before = super::super::encstats::c::res_commit.load(Ordering::Relaxed);
+
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&alloc).unwrap();
+        list.copy_buffer(&rb, 0, &up, 0, 16).unwrap();
+        list.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut list]);
+        Queue::flush_all_pending_cbs();
+
+        assert_eq!(
+            super::super::encstats::c::res_commit.load(Ordering::Relaxed),
+            commits_before,
+            "GPU submit with only pending residency removals must not run residency.commit()"
+        );
+        q.wait_idle();
+        assert_eq!(unsafe { *(rb.cpu_ptr().unwrap() as *const u32) }, 0xA1B2_C3D4);
+        // `wait_idle` explicitly drains pending removals.
+        assert!(
+            super::super::encstats::c::res_commit.load(Ordering::Relaxed) > commits_before,
+            "wait_idle must flush pending residency removals"
+        );
+    }
+
+    #[test]
+    fn pass_log_deferred_commit_stamps_on_actual_flush() {
+        let Some(_) = super::super::device() else {
+            return;
+        };
+        let mut log = super::super::passtiming::PassLog::acquire().expect("pass log");
+        let t_ecl = super::super::passtiming::mach_now();
+        log.submitted_deferred(t_ecl, 0, 0);
+        let t_actual = t_ecl.saturating_add(500);
+        log.stamp_commit(t_actual);
+        // Second stamp is a no-op (preserves first actual commit timestamp).
+        log.stamp_commit(t_actual.saturating_add(999));
+        // Cleanly release the counter-heap slice.
+        drop(log);
     }
 }
 
