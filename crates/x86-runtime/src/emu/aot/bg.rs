@@ -305,14 +305,15 @@ fn bg_job_inner(
         );
         return None;
     }
-    let mut prof = read_profile(name, &key.image_hash);
-    let replayed = unsafe { super::callbacks::load_replayed_callback_roots(name, base, size) };
-    if !replayed.is_empty() {
-        prof.extend(replayed.into_iter().map(|c| c.rva));
-        prof.sort_unstable();
-        prof.dedup();
-    }
-    if prof.is_empty() {
+    let prof = read_profile(name, &key.image_hash);
+    let mut replayed: Vec<u32> =
+        unsafe { super::callbacks::load_replayed_callback_roots(name, base, size) }
+            .into_iter()
+            .map(|c| c.rva)
+            .collect();
+    replayed.sort_unstable();
+    replayed.dedup();
+    if prof.is_empty() && replayed.is_empty() {
         log::info!(
             "emu aot: {name}: no profile yet (recording; AW2_DLL_AOT=2 builds at a later start)"
         );
@@ -321,13 +322,22 @@ fn bg_job_inner(
     let install = match count_missing {
         None => true,
         Some(counter) => {
-            let new = counter(&prof);
-            if new * BG_STALE_DIV <= prof.len() && new <= BG_STALE_MAX {
+            // Check recorded AOT-miss profile blocks separately from replayed callbacks so
+            // tens of thousands of already-cached runtime callbacks cannot dilute real runtime
+            // JIT/interpreter misses below the staleness threshold.
+            let prof_miss = if prof.is_empty() { 0 } else { counter(&prof) };
+            let cb_miss = if replayed.is_empty() { 0 } else { counter(&replayed) };
+            let prof_stale = prof_miss > 0
+                && (prof_miss * BG_STALE_DIV > prof.len() || prof_miss > BG_STALE_MAX);
+            let cb_stale = cb_miss > 0
+                && (cb_miss * BG_STALE_DIV > replayed.len() || cb_miss > BG_STALE_MAX);
+            if !prof_stale && !cb_stale {
                 return None;
             }
             log::info!(
-                "emu aot: {name}: {new} of {} profiled blocks not in the cache; rebuilding it in the background for the next run",
-                prof.len()
+                "emu aot: {name}: {prof_miss}/{} profiled block(s) and {cb_miss}/{} callback(s) not in the cache; rebuilding it in the background for the next run",
+                prof.len(),
+                replayed.len(),
             );
             false
         }
