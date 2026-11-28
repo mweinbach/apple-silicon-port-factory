@@ -6,12 +6,12 @@ use super::vtables::*;
 use super::{failed, register_names};
 use crate::types::*;
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub struct Device {
     pub mtl: &'static d3d12_metal::metal::Device,
-    removed_reason: Mutex<HRESULT>,
+    removed_reason: AtomicI32,
 }
 
 static CLASS: OnceLock<Class> = OnceLock::new();
@@ -108,13 +108,13 @@ pub unsafe fn create_device(adapter: *mut c_void, min_level: u32, riid: *const G
     }
     if min_level > MAX_FEATURE_LEVEL || min_level < 0x9100 {
         if !out.is_null() {
-            *out = std::ptr::null_mut();
+            std::ptr::write_unaligned(out, std::ptr::null_mut());
         }
         return failed!(DXGI_ERROR_UNSUPPORTED, "D3D12CreateDevice(min level {min_level:#x}, {iid:?}): max is 12_1");
     }
     let Some(mtl) = d3d12_metal::metal::device() else {
         if !out.is_null() {
-            *out = std::ptr::null_mut();
+            std::ptr::write_unaligned(out, std::ptr::null_mut());
         }
         return failed!(DXGI_ERROR_UNSUPPORTED, "D3D12CreateDevice: no Metal 4 device");
     };
@@ -125,16 +125,16 @@ pub unsafe fn create_device(adapter: *mut c_void, min_level: u32, riid: *const G
     let _g = CREATE_LOCK.lock().unwrap();
     let existing = DEVICE.load(Ordering::Acquire);
     let hr = if !existing.is_null() {
-        query_out(existing, riid, out)
+        query_out_obj(existing as *mut Obj<Device>, riid, out)
     } else {
-        let d = Obj::new(Device { mtl, removed_reason: Mutex::new(S_OK) });
+        let d = Obj::new(Device { mtl, removed_reason: AtomicI32::new(S_OK) });
         DEVICE.store(d as *mut c_void, Ordering::Release);
         crate::process::register_exit_hook(d3d12_metal::metal::pipeline::flush_pso_cache_if_initialized);
-        let hr = query_out(d as *mut c_void, riid, out);
+        let hr = query_out_obj(d, riid, out);
         Obj::release(d);
         hr
     };
-    log::info!(target: "d3d", "D3D12CreateDevice(min level {min_level:#x}, {iid:?}) -> {hr:#x} ({:?})", *out);
+    log::info!(target: "d3d", "D3D12CreateDevice(min level {min_level:#x}, {iid:?}) -> {hr:#x} ({:?})", std::ptr::read_unaligned(out));
     if let Some(id) = tr::created(hr, out) {
         tr::set_device(id);
         tr!(Call::CreateDevice { device: id, feature_level: min_level });
@@ -179,7 +179,7 @@ unsafe extern "win64" fn get_descriptor_handle_increment_size(_this: PD, ty: u32
 }
 
 unsafe extern "win64" fn get_device_removed_reason(this: PD) -> HRESULT {
-    *(*this).inner.removed_reason.lock().unwrap()
+    (*this).inner.removed_reason.load(Ordering::Acquire)
 }
 
 unsafe extern "win64" fn set_stable_power_state(_this: PD, enable: BOOL) -> HRESULT {
@@ -189,7 +189,9 @@ unsafe extern "win64" fn set_stable_power_state(_this: PD, enable: BOOL) -> HRES
 
 /// Struct return (MSVC): `LUID* GetAdapterLuid(this, LUID* ret)`.
 unsafe extern "win64" fn get_adapter_luid(_this: PD, ret: *mut u64) -> *mut u64 {
-    *ret = crate::dxgi::adapter::adapter_luid();
+    if !ret.is_null() {
+        std::ptr::write_unaligned(ret, crate::dxgi::adapter::adapter_luid());
+    }
     ret
 }
 
@@ -225,14 +227,14 @@ unsafe extern "win64" fn create_fence(_this: PD, initial: u64, flags: u32, riid:
     if out.is_null() {
         return S_FALSE;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     if flags & !1 != 0 {
         // SHARED / SHARED_CROSS_ADAPTER: no cross-process sharing here.
         log::warn!(target: "d3d", "CreateFence: flags {flags:#x} (sharing) ignored");
     }
     let Some(f) = d3d12_metal::metal::fence::Fence::new(initial) else { return failed!(E_OUTOFMEMORY, "CreateFence: newSharedEvent failed") };
     let o = Obj::new(super::fence::Fence { f, flags });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     tr!(Call::CreateFence { device: tr::device(), fence: tr::created(hr, out).unwrap_or(0), initial_value: initial, flags });
     hr
@@ -291,7 +293,9 @@ unsafe extern "win64" fn create_committed_resource1(
 
 /// Struct return: `D3D12_HEAP_PROPERTIES* (this, ret, nodeMask, heapType)`.
 unsafe extern "win64" fn get_custom_heap_properties(_this: PD, ret: *mut d3d12_metal::types::HeapProperties, _node: u32, ty: u32) -> *mut d3d12_metal::types::HeapProperties {
-    *ret = d3d12_metal::types::HeapProperties { Type: ty, ..Default::default() }.custom();
+    if !ret.is_null() {
+        std::ptr::write_unaligned(ret, d3d12_metal::types::HeapProperties { Type: ty, ..Default::default() }.custom());
+    }
     ret
 }
 
@@ -310,38 +314,39 @@ unsafe extern "win64" fn get_copyable_footprints(
     row_sizes: *mut u64,
     total: *mut u64,
 ) {
-    let r = if desc.is_null() { None } else { d3d12_metal::layout::copyable_footprints(&*desc, first, n, base) };
+    let parsed_desc = (!desc.is_null()).then(|| std::ptr::read_unaligned(desc));
+    let r = parsed_desc.as_ref().and_then(|d| d3d12_metal::layout::copyable_footprints(d, first, n, base));
     let Some((ls, t)) = r else {
-        log::warn!(target: "d3d", "GetCopyableFootprints({:?}, {first}, {n}): invalid", if desc.is_null() { None } else { Some(*desc) });
+        log::warn!(target: "d3d", "GetCopyableFootprints({parsed_desc:?}, {first}, {n}): invalid");
         for i in 0..n as usize {
             if !layouts.is_null() {
-                *layouts.add(i) = Default::default();
+                std::ptr::write_unaligned(layouts.add(i), Default::default());
             }
             if !rows.is_null() {
-                *rows.add(i) = u32::MAX;
+                std::ptr::write_unaligned(rows.add(i), u32::MAX);
             }
             if !row_sizes.is_null() {
-                *row_sizes.add(i) = u64::MAX;
+                std::ptr::write_unaligned(row_sizes.add(i), u64::MAX);
             }
         }
         if !total.is_null() {
-            *total = u64::MAX;
+            std::ptr::write_unaligned(total, u64::MAX);
         }
         return;
     };
     for (i, l) in ls.iter().enumerate() {
         if !layouts.is_null() {
-            *layouts.add(i) = l.footprint;
+            std::ptr::write_unaligned(layouts.add(i), l.footprint);
         }
         if !rows.is_null() {
-            *rows.add(i) = l.num_rows;
+            std::ptr::write_unaligned(rows.add(i), l.num_rows);
         }
         if !row_sizes.is_null() {
-            *row_sizes.add(i) = l.row_size;
+            std::ptr::write_unaligned(row_sizes.add(i), l.row_size);
         }
     }
     if !total.is_null() {
-        *total = t;
+        std::ptr::write_unaligned(total, t);
     }
 }
 
@@ -455,7 +460,12 @@ unsafe extern "win64" fn create_query_heap(_this: PD, desc: *const super::heap::
 unsafe extern "win64" fn create_command_signature(_this: PD, desc: *const super::pso::CommandSignatureDesc, rs: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     let hr = super::pso::create_command_signature(desc, rs, riid, out);
     tr!(
-        let (stride, args) = if desc.is_null() { (0, &[][..]) } else { ((*desc).byte_stride, tr::raw_n((*desc).args, (*desc).num_args as usize)) };
+        let (stride, args) = if desc.is_null() {
+            (0, &[][..])
+        } else {
+            let d = std::ptr::read_unaligned(desc);
+            (d.byte_stride, tr::raw_n(d.args, d.num_args as usize))
+        };
         Call::CreateCommandSignature { device: tr::device(), signature: tr::created(hr, out).unwrap_or(0), root_signature: rs as u64, byte_stride: stride, arguments: args }
     );
     hr
@@ -506,17 +516,18 @@ unsafe extern "win64" fn get_raytracing_acceleration_structure_prebuild_info(
         return;
     }
     if desc.is_null() {
-        *info = Default::default();
+        std::ptr::write_unaligned(info, Default::default());
         return;
     }
-    match d3d12_metal::rt::d3d::Inputs::from_raw(&*desc).and_then(|i| d3d12_metal::rt::accel::prebuild_info(&i)) {
+    let d = std::ptr::read_unaligned(desc);
+    match d3d12_metal::rt::d3d::Inputs::from_raw(&d).and_then(|i| d3d12_metal::rt::accel::prebuild_info(&i)) {
         Ok(pi) => {
-            log::trace!(target: "d3d", "GetRaytracingAccelerationStructurePrebuildInfo({:?}) -> {pi:?}", *desc);
-            *info = pi;
+            log::trace!(target: "d3d", "GetRaytracingAccelerationStructurePrebuildInfo({d:?}) -> {pi:?}");
+            std::ptr::write_unaligned(info, pi);
         }
         Err(e) => {
-            log::warn!(target: "d3d", "GetRaytracingAccelerationStructurePrebuildInfo({:?}): {e}", *desc);
-            *info = Default::default();
+            log::warn!(target: "d3d", "GetRaytracingAccelerationStructurePrebuildInfo({d:?}): {e}");
+            std::ptr::write_unaligned(info, Default::default());
         }
     }
 }
@@ -541,6 +552,56 @@ unsafe extern "win64" fn enqueue_make_resident(_this: PD, _flags: u32, _n: u32, 
 
 unsafe extern "win64" fn set_residency_priority(_this: PD, _n: u32, _objects: *const *mut c_void, _priorities: *const u32) -> HRESULT {
     S_OK
+}
+
+/// Pure-integer leaf `ID3D12Device` COM methods (`<= 8` integer args, no XMM args, never
+/// re-enter guest code) eligible for `DF_PLAIN` direct calls.
+pub(crate) fn plain_fns() -> &'static [usize] {
+    static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        vec![
+            get_node_count as *const () as usize,
+            check_feature_support as *const () as usize,
+            get_descriptor_handle_increment_size as *const () as usize,
+            get_device_removed_reason as *const () as usize,
+            set_stable_power_state as *const () as usize,
+            get_adapter_luid as *const () as usize,
+            create_command_queue as *const () as usize,
+            create_command_allocator as *const () as usize,
+            create_command_list as *const () as usize,
+            create_command_list1 as *const () as usize,
+            create_fence as *const () as usize,
+            create_descriptor_heap as *const () as usize,
+            create_committed_resource as *const () as usize,
+            get_custom_heap_properties as *const () as usize,
+            get_resource_allocation_info as *const () as usize,
+            get_resource_allocation_info1 as *const () as usize,
+            create_root_signature as *const () as usize,
+            create_heap as *const () as usize,
+            create_placed_resource as *const () as usize,
+            create_query_heap as *const () as usize,
+            create_command_signature as *const () as usize,
+            get_raytracing_acceleration_structure_prebuild_info as *const () as usize,
+            make_resident as *const () as usize,
+            evict as *const () as usize,
+            enqueue_make_resident as *const () as usize,
+            set_residency_priority as *const () as usize,
+        ]
+        .into_boxed_slice()
+    })
+}
+
+/// Pure-integer 9-arg leaf `ID3D12Device` COM methods whose 9th (stack) argument is a single
+/// 8-byte pointer so Apple AAPCS64 stack layout matches Win64 8-byte qword slots (`DF_PLAIN_STACK`).
+pub(crate) fn plain_stack_fns() -> &'static [usize] {
+    static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        vec![
+            get_copyable_footprints as *const () as usize,
+            create_committed_resource1 as *const () as usize,
+        ]
+        .into_boxed_slice()
+    })
 }
 
 #[cfg(test)]

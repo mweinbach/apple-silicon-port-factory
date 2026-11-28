@@ -850,13 +850,83 @@ pub fn plain_builtin_fns() -> &'static [usize] {
             ucrt::string::_wcsset as *const () as usize,
             ucrt::string::_wcsnset as *const () as usize,
             ucrt::string::wmemset as *const () as usize,
+            // UCRT pure-host leaf multibyte/wide & integer utility functions (<= 5 int args,
+            // zero XMM args, never invoke guest comparator callbacks).
+            ucrt::convert::mbstowcs as *const () as usize,
+            ucrt::convert::wcstombs as *const () as usize,
+            ucrt::convert::mbstowcs_s as *const () as usize,
+            ucrt::convert::wcstombs_s as *const () as usize,
+            ucrt::convert::mbtowc as *const () as usize,
+            ucrt::convert::mbrtowc as *const () as usize,
+            ucrt::convert::mblen as *const () as usize,
+            ucrt::convert::mbrlen as *const () as usize,
+            ucrt::convert::wctomb as *const () as usize,
+            ucrt::convert::wctomb_s as *const () as usize,
+            ucrt::convert::wcrtomb as *const () as usize,
+            ucrt::convert::wcrtomb_s as *const () as usize,
+            ucrt::convert::btowc as *const () as usize,
+            ucrt::convert::wctob as *const () as usize,
+            ucrt::convert::mbsinit as *const () as usize,
+            ucrt::convert::mbsrtowcs as *const () as usize,
+            ucrt::convert::wcsrtombs as *const () as usize,
+            ucrt::convert::rand as *const () as usize,
+            ucrt::convert::srand as *const () as usize,
+            ucrt::convert::rand_s as *const () as usize,
+            ucrt::convert::abs as *const () as usize,
+            ucrt::convert::labs as *const () as usize,
+            ucrt::convert::llabs as *const () as usize,
+            ucrt::convert::_abs64 as *const () as usize,
+            ucrt::convert::imaxabs as *const () as usize,
+            ucrt::convert::div as *const () as usize,
+            ucrt::convert::ldiv as *const () as usize,
+            ucrt::convert::lldiv as *const () as usize,
+            ucrt::convert::_rotl as *const () as usize,
+            ucrt::convert::_rotr as *const () as usize,
+            ucrt::convert::_rotl64 as *const () as usize,
+            ucrt::convert::_rotr64 as *const () as usize,
+            ucrt::convert::_lrotl as *const () as usize,
+            ucrt::convert::_lrotr as *const () as usize,
+            ucrt::convert::_byteswap_ushort as *const () as usize,
+            ucrt::convert::_byteswap_ulong as *const () as usize,
+            ucrt::convert::_byteswap_uint64 as *const () as usize,
             // Pointer-taking float classification helpers (1 pointer arg, i16 return, no XMM args)
             ucrt::math::_dtest as *const () as usize,
             ucrt::math::_ldtest as *const () as usize,
             ucrt::math::_fdtest as *const () as usize,
         ];
         v.extend_from_slice(d3d12::plain_com_fns());
+        v.extend_from_slice(dxgi::plain_com_fns());
         v.extend_from_slice(d3d11::plain_com_fns());
+        v.into_boxed_slice()
+    })
+}
+
+/// Pure-integer leaf Win32/COM builtins taking 9..16 args (`DF_PLAIN | DF_PLAIN_STACK`),
+/// with zero XMM args and never calling back into guest code.
+///
+/// Invariant: every stack argument from arg 9 onward must be 8-byte sized/aligned
+/// (or a single 9th argument) so Apple AAPCS64 stack argument packing matches Win64
+/// 8-byte qword slots.
+pub fn plain_stack_builtin_fns() -> &'static [usize] {
+    static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        let mut v = vec![
+            advapi32::RegCreateKeyExA as *const () as usize,
+            advapi32::RegCreateKeyExW as *const () as usize,
+        ];
+        v.extend_from_slice(d3d12::plain_com_stack_fns());
+        v.into_boxed_slice()
+    })
+}
+
+/// Pure-host leaf builtins routed through `win64_bridge!` (16 raw `u64` slots + 4 `f64`
+/// XMM slots on aarch64, never calling back into guest code) eligible for
+/// `DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK`.
+pub fn plain_xmm_stack_builtin_fns() -> &'static [usize] {
+    static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        let mut v = Vec::new();
+        v.extend_from_slice(d3d12::plain_com_xmm_stack_fns());
         v.into_boxed_slice()
     })
 }
@@ -1236,9 +1306,42 @@ mod tests {
             ("xinput1_4.dll", "XInputGetStateEx"),
             ("msvcp140.dll", "_Thrd_yield"),
             ("api-ms-win-crt-private-l1-1-0.dll", "_o_free"),
+            ("ucrtbase.dll", "mbstowcs_s"),
+            ("ucrtbase.dll", "wcstombs_s"),
+            ("ucrtbase.dll", "mbstowcs"),
+            ("ucrtbase.dll", "wcstombs"),
+            ("ucrtbase.dll", "mbrtowc"),
+            ("ucrtbase.dll", "wcrtomb"),
         ] {
             let p = lookup(dll, sym).unwrap_or_else(|| panic!("missing {dll}!{sym}")) as usize;
             assert!(plain.contains(&p), "{dll}!{sym} missing from plain_builtin_fns");
+        }
+
+        // Functions with guest comparator callbacks must stay strictly excluded from DF_PLAIN.
+        for sym in ["qsort", "qsort_s", "bsearch", "bsearch_s"] {
+            let p = lookup("ucrtbase.dll", sym).unwrap() as usize;
+            assert!(!plain.contains(&p), "ucrtbase.dll!{sym} must NOT be in plain_builtin_fns");
+        }
+
+        let plain_stack: std::collections::HashSet<usize> =
+            plain_stack_builtin_fns().iter().copied().collect();
+        let plain_xmm_stack: std::collections::HashSet<usize> =
+            plain_xmm_stack_builtin_fns().iter().copied().collect();
+        for (dll, sym) in [
+            ("advapi32.dll", "RegCreateKeyExA"),
+            ("advapi32.dll", "RegCreateKeyExW"),
+        ] {
+            let p = lookup(dll, sym).unwrap_or_else(|| panic!("missing {dll}!{sym}")) as usize;
+            assert!(plain_stack.contains(&p), "{dll}!{sym} missing from plain_stack_builtin_fns");
+            assert!(!plain.contains(&p), "{dll}!{sym} must NOT be in 8-arg plain_builtin_fns");
+        }
+        for p in &plain_stack {
+            assert!(!plain.contains(p), "function {p:#x} present in both plain and plain_stack");
+            assert!(!math.contains(p), "function {p:#x} present in both pure_float_math and plain_stack");
+        }
+        for p in &plain_xmm_stack {
+            assert!(!plain.contains(p), "function {p:#x} present in both plain and plain_xmm_stack");
+            assert!(!plain_stack.contains(p), "function {p:#x} present in both plain_stack and plain_xmm_stack");
         }
 
         // OS-mode `_o_*` aliases resolve on api-ms-win-crt-private-l1-1-0.dll / ucrtbase.dll

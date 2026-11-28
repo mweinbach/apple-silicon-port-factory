@@ -396,11 +396,11 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
 }
 
 unsafe extern "win64" fn get_parent(this: PS, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query_out(Obj::get(this).factory as *mut c_void, riid, out)
+    query_out_obj(Obj::get(this).factory as *mut Obj<Factory>, riid, out)
 }
 
 unsafe extern "win64" fn get_device_sc(this: PS, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query_out(Obj::get(this).queue as *mut c_void, riid, out)
+    query_out_obj(Obj::get(this).queue as *mut Obj<super::queue::CommandQueue>, riid, out)
 }
 
 unsafe fn do_present(this: PS, sync: u32, flags: u32) -> HRESULT {
@@ -602,12 +602,12 @@ unsafe extern "win64" fn get_buffer(this: PS, i: u32, riid: *const Guid, out: *m
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     let st = Obj::get(this).st.lock().unwrap();
     let Some(b) = st.buffers.get(i as usize) else {
         return failed!(DXGI_ERROR_INVALID_CALL, "IDXGISwapChain::GetBuffer({i}): only {} buffers", st.buffers.len());
     };
-    let hr = query_out(*b as *mut c_void, riid, out);
+    let hr = query_out_obj(*b, riid, out);
     tr!(Call::GetSwapChainBuffer { swapchain: this as u64, index: i, resource: tr::created(hr, out).unwrap_or(0) });
     hr
 }
@@ -817,7 +817,7 @@ unsafe extern "win64" fn get_frame_statistics(this: PS, out: *mut crate::dxgi::a
     let s = Obj::get(this);
     let pr = s.st.lock().unwrap().present_refresh;
     let pc = s.presents.load(Ordering::Acquire);
-    *out = crate::dxgi::adapter::frame_statistics(pc, pr);
+    std::ptr::write_unaligned(out, crate::dxgi::adapter::frame_statistics(pc, pr));
     S_OK
 }
 
@@ -825,7 +825,7 @@ unsafe extern "win64" fn get_last_present_count(this: PS, out: *mut u32) -> HRES
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = Obj::get(this).presents.load(Ordering::Acquire);
+    std::ptr::write_unaligned(out, Obj::get(this).presents.load(Ordering::Acquire));
     S_OK
 }
 
@@ -833,7 +833,7 @@ unsafe extern "win64" fn get_desc1(this: PS, out: *mut SwapChainDesc1) -> HRESUL
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = Obj::get(this).st.lock().unwrap().desc;
+    std::ptr::write_unaligned(out, Obj::get(this).st.lock().unwrap().desc);
     S_OK
 }
 
@@ -841,7 +841,7 @@ unsafe extern "win64" fn get_fullscreen_desc(this: PS, out: *mut FullscreenDesc)
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = Obj::get(this).st.lock().unwrap().fs;
+    std::ptr::write_unaligned(out, Obj::get(this).st.lock().unwrap().fs);
     S_OK
 }
 
@@ -849,7 +849,7 @@ unsafe extern "win64" fn get_hwnd(this: PS, out: *mut HWND) -> HRESULT {
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = Obj::get(this).hwnd as HWND;
+    std::ptr::write_unaligned(out, Obj::get(this).hwnd as HWND);
     S_OK
 }
 
@@ -885,7 +885,7 @@ unsafe extern "win64" fn get_rotation(this: PS, out: *mut u32) -> HRESULT {
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    *out = Obj::get(this).st.lock().unwrap().rotation;
+    std::ptr::write_unaligned(out, Obj::get(this).st.lock().unwrap().rotation);
     S_OK
 }
 
@@ -903,8 +903,8 @@ unsafe extern "win64" fn get_source_size(this: PS, w: *mut u32, h: *mut u32) -> 
         return E_INVALIDARG;
     }
     let (sw, sh) = Obj::get(this).st.lock().unwrap().source_size;
-    *w = sw;
-    *h = sh;
+    std::ptr::write_unaligned(w, sw);
+    std::ptr::write_unaligned(h, sh);
     S_OK
 }
 
@@ -962,7 +962,7 @@ unsafe extern "win64" fn get_maximum_frame_latency(this: PS, out: *mut u32) -> H
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = Obj::get(this).st.lock().unwrap().max_latency;
+    std::ptr::write_unaligned(out, Obj::get(this).st.lock().unwrap().max_latency);
     S_OK
 }
 
@@ -976,8 +976,9 @@ unsafe extern "win64" fn check_color_space_support(_this: PS, cs: u32, out: *mut
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = if d3d12_metal::metal::swapchain::color_space_supported(cs) { 1 } else { 0 };
-    log::debug!(target: "d3d", "CheckColorSpaceSupport({cs}) -> {}", *out);
+    let supported = if d3d12_metal::metal::swapchain::color_space_supported(cs) { 1 } else { 0 };
+    std::ptr::write_unaligned(out, supported);
+    log::debug!(target: "d3d", "CheckColorSpaceSupport({cs}) -> {supported}");
     S_OK
 }
 
@@ -993,6 +994,41 @@ unsafe extern "win64" fn set_color_space1(this: PS, cs: u32) -> HRESULT {
 unsafe extern "win64" fn set_hdr_metadata(_this: PS, ty: u32, size: u32, _data: *const c_void) -> HRESULT {
     log::debug!(target: "d3d", "SetHDRMetaData(type {ty}, {size} bytes)");
     S_OK
+}
+
+/// Pure-integer leaf `IDXGISwapChain` COM methods (`<= 8` integer args, no XMM args,
+/// never re-enter guest code) eligible for `DF_PLAIN`.
+///
+/// `Present`/`Present1`/`ResizeBuffers*`/`SetFullscreenState`/`GetFullscreenState`/
+/// `SetColorSpace1` are intentionally excluded because they may invoke guest hooks,
+/// AppKit sync hops, or COM `AddRef`/`Release` on guest `IDXGIOutput*` targets.
+pub(crate) fn plain_fns() -> &'static [usize] {
+    static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        vec![
+            get_parent as *const () as usize,
+            get_device_sc as *const () as usize,
+            get_buffer as *const () as usize,
+            get_desc as *const () as usize,
+            get_desc1 as *const () as usize,
+            get_fullscreen_desc as *const () as usize,
+            get_hwnd as *const () as usize,
+            get_last_present_count as *const () as usize,
+            get_frame_statistics as *const () as usize,
+            is_temporary_mono_supported as *const () as usize,
+            get_rotation as *const () as usize,
+            set_rotation as *const () as usize,
+            get_source_size as *const () as usize,
+            set_source_size as *const () as usize,
+            get_maximum_frame_latency as *const () as usize,
+            set_maximum_frame_latency as *const () as usize,
+            get_frame_latency_waitable_object as *const () as usize,
+            get_current_back_buffer_index as *const () as usize,
+            check_color_space_support as *const () as usize,
+            set_hdr_metadata as *const () as usize,
+        ]
+        .into_boxed_slice()
+    })
 }
 
 #[cfg(test)]

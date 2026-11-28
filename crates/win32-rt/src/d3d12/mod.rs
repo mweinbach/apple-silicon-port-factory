@@ -621,7 +621,7 @@ mod deserializer {
             Err(hr) => return hr,
         };
         let obj = Obj::new(RootSigDeserializer { v10 });
-        let hr = query_out(obj as *mut c_void, riid, out);
+        let hr = query_out_obj(obj, riid, out);
         Obj::release(obj);
         hr
     }
@@ -657,7 +657,7 @@ mod deserializer {
             unconverted,
             converted: Mutex::new([None, None, None]),
         });
-        let hr = query_out(obj as *mut c_void, riid, out);
+        let hr = query_out_obj(obj, riid, out);
         Obj::release(obj);
         hr
     }
@@ -689,13 +689,44 @@ pub fn plain_com_fns() -> &'static [usize] {
     static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
     FNS.get_or_init(|| {
         let mut v = Vec::new();
+        v.extend_from_slice(device::plain_fns());
         v.extend_from_slice(cmdlist::plain_fns());
         v.extend_from_slice(descheap::plain_fns());
         v.extend_from_slice(queue::plain_fns());
         v.extend_from_slice(fence::plain_fns());
         v.extend_from_slice(resource::plain_fns());
+        v.extend_from_slice(heap::plain_fns());
+        v.extend_from_slice(swapchain::plain_fns());
+        v.extend_from_slice(&com::iunknown_leaf_fns::<device::Device>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<queue::CommandQueue>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<queue::CommandAllocator>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<cmdlist::CommandList>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<descheap::DescriptorHeap>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<resource::Resource>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<heap::Heap>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<heap::QueryHeap>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<fence::Fence>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<pso::RootSignature>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<pso::CommandSignature>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<pso::PipelineState>());
+        v.extend_from_slice(&com::device_child_leaf_fns::<pso::StateObject>());
+        v.extend_from_slice(&com::iunknown_leaf_fns::<pso::StateObjectProperties>());
+        v.extend_from_slice(&com::iunknown_leaf_fns::<swapchain::SwapChain>());
+        v.extend_from_slice(&com::iunknown_leaf_fns::<blob::Blob>());
         v.into_boxed_slice()
     })
+}
+
+/// Pure-integer leaf D3D12 COM methods taking 9+ args whose stack arguments are
+/// 8-byte aligned/sized (`DF_PLAIN | DF_PLAIN_STACK`).
+pub fn plain_com_stack_fns() -> &'static [usize] {
+    device::plain_stack_fns()
+}
+
+/// Pure-host leaf D3D12 COM methods routed through `win64_bridge!` (16 raw `u64`
+/// slots + 4 `f64` XMM slots on aarch64, `DF_PLAIN | DF_PLAIN_XMM | DF_PLAIN_STACK`).
+pub fn plain_com_xmm_stack_fns() -> &'static [usize] {
+    cmdlist::plain_xmm_stack_fns()
 }
 
 #[cfg(test)]
@@ -1126,6 +1157,183 @@ mod tests {
             }
             com_release(out_stream);
             com_release(rs_com);
+        }
+    }
+
+    #[test]
+    fn d3d12_and_dxgi_plain_com_dispatch_allow_deny_and_no_guest_reentry() {
+        use std::collections::HashSet;
+
+        let plain: HashSet<usize> = crate::plain_builtin_fns().iter().copied().collect();
+        let plain_stack: HashSet<usize> = crate::plain_stack_builtin_fns().iter().copied().collect();
+        let plain_xmm_stack: HashSet<usize> =
+            crate::plain_xmm_stack_builtin_fns().iter().copied().collect();
+
+        let slot_addr = |vtbl: *const usize, names: &[&str], name: &str| -> usize {
+            let idx = names
+                .iter()
+                .position(|&m| m == name)
+                .unwrap_or_else(|| panic!("slot {name} not found"));
+            unsafe { *vtbl.add(idx) }
+        };
+
+        let dev_vtbl = device::Device::class().vtbl;
+        for name in [
+            "QueryInterface",
+            "AddRef",
+            "GetNodeCount",
+            "CheckFeatureSupport",
+            "GetDescriptorHandleIncrementSize",
+            "GetDeviceRemovedReason",
+            "SetStablePowerState",
+            "GetAdapterLuid",
+            "CreateCommandQueue",
+            "CreateCommandAllocator",
+            "CreateCommandList",
+            "CreateCommandList1",
+            "CreateFence",
+            "CreateDescriptorHeap",
+            "CreateCommittedResource",
+            "GetCustomHeapProperties",
+            "GetResourceAllocationInfo",
+            "GetResourceAllocationInfo1",
+            "CreateRootSignature",
+            "CreateHeap",
+            "CreatePlacedResource",
+            "CreateQueryHeap",
+            "CreateCommandSignature",
+            "GetRaytracingAccelerationStructurePrebuildInfo",
+            "MakeResident",
+            "Evict",
+            "EnqueueMakeResident",
+            "SetResidencyPriority",
+        ] {
+            let p = slot_addr(dev_vtbl, ID3D12Device14, name);
+            assert!(plain.contains(&p), "ID3D12Device14::{name} missing from plain_builtin_fns");
+        }
+        for name in ["GetCopyableFootprints", "CreateCommittedResource1"] {
+            let p = slot_addr(dev_vtbl, ID3D12Device14, name);
+            assert!(
+                plain_stack.contains(&p),
+                "ID3D12Device14::{name} missing from plain_stack_builtin_fns"
+            );
+            assert!(
+                !plain.contains(&p),
+                "ID3D12Device14::{name} must NOT be in 8-arg plain_builtin_fns"
+            );
+        }
+        for name in [
+            "Release",
+            "GetPrivateData",
+            "SetPrivateData",
+            "SetPrivateDataInterface",
+            "CreateGraphicsPipelineState",
+            "CreateComputePipelineState",
+            "CreatePipelineState",
+        ] {
+            let p = slot_addr(dev_vtbl, ID3D12Device14, name);
+            assert!(!plain.contains(&p), "ID3D12Device14::{name} must NOT be in plain_builtin_fns");
+            assert!(
+                !plain_stack.contains(&p),
+                "ID3D12Device14::{name} must NOT be in plain_stack_builtin_fns"
+            );
+        }
+
+        let cl_vtbl = cmdlist::CommandList::class().vtbl;
+        for name in ["QueryInterface", "AddRef", "GetDevice"] {
+            let p = slot_addr(cl_vtbl, ID3D12GraphicsCommandList10, name);
+            assert!(plain.contains(&p), "ID3D12GraphicsCommandList10::{name} missing from plain_builtin_fns");
+        }
+        for name in ["ClearDepthStencilView", "OMSetDepthBounds"] {
+            let p = slot_addr(cl_vtbl, ID3D12GraphicsCommandList10, name);
+            assert!(
+                plain_xmm_stack.contains(&p),
+                "ID3D12GraphicsCommandList10::{name} missing from plain_xmm_stack_builtin_fns"
+            );
+            assert!(
+                !plain.contains(&p),
+                "ID3D12GraphicsCommandList10::{name} must NOT be in plain_builtin_fns"
+            );
+        }
+        for name in ["Release", "GetPrivateData", "SetPrivateData", "SetPrivateDataInterface"] {
+            let p = slot_addr(cl_vtbl, ID3D12GraphicsCommandList10, name);
+            assert!(!plain.contains(&p), "ID3D12GraphicsCommandList10::{name} must NOT be in plain_builtin_fns");
+        }
+
+        let heap_vtbl = heap::Heap::class().vtbl;
+        for name in ["QueryInterface", "AddRef", "GetDevice", "GetDesc"] {
+            let p = slot_addr(heap_vtbl, ID3D12Heap1, name);
+            assert!(plain.contains(&p), "ID3D12Heap1::{name} missing from plain_builtin_fns");
+        }
+        let res_vtbl = resource::Resource::class().vtbl;
+        for name in ["QueryInterface", "AddRef", "GetDevice", "GetDesc", "GetGPUVirtualAddress"] {
+            let p = slot_addr(res_vtbl, ID3D12Resource2, name);
+            assert!(plain.contains(&p), "ID3D12Resource2::{name} missing from plain_builtin_fns");
+        }
+
+        // SwapChain: GetCurrentBackBufferIndex (slot 36) / CheckColorSpaceSupport (slot 37) are DF_PLAIN;
+        // Present (slot 8) / Present1 (slot 22) / Release (slot 2) stay off DF_PLAIN.
+        let sc_vtbl = swapchain::SwapChain::class().vtbl;
+        unsafe {
+            assert!(plain.contains(&*sc_vtbl.add(0)), "IDXGISwapChain::QueryInterface missing");
+            assert!(plain.contains(&*sc_vtbl.add(1)), "IDXGISwapChain::AddRef missing");
+            assert!(!plain.contains(&*sc_vtbl.add(2)), "IDXGISwapChain::Release must stay off DF_PLAIN");
+            assert!(!plain.contains(&*sc_vtbl.add(8)), "IDXGISwapChain::Present must stay off DF_PLAIN");
+            assert!(!plain.contains(&*sc_vtbl.add(22)), "IDXGISwapChain1::Present1 must stay off DF_PLAIN");
+            assert!(plain.contains(&*sc_vtbl.add(36)), "IDXGISwapChain3::GetCurrentBackBufferIndex missing");
+            assert!(plain.contains(&*sc_vtbl.add(37)), "IDXGISwapChain3::CheckColorSpaceSupport missing");
+        }
+
+        // Adapter: QueryVideoMemoryInfo (slot 14) / SetVideoMemoryReservation (slot 15) are DF_PLAIN.
+        let ad_vtbl = crate::dxgi::adapter::Adapter::class().vtbl;
+        unsafe {
+            assert!(plain.contains(&*ad_vtbl.add(0)), "IDXGIAdapter::QueryInterface missing");
+            assert!(plain.contains(&*ad_vtbl.add(1)), "IDXGIAdapter::AddRef missing");
+            assert!(!plain.contains(&*ad_vtbl.add(2)), "IDXGIAdapter::Release must stay off DF_PLAIN");
+            assert!(plain.contains(&*ad_vtbl.add(14)), "IDXGIAdapter3::QueryVideoMemoryInfo missing");
+            assert!(plain.contains(&*ad_vtbl.add(15)), "IDXGIAdapter3::SetVideoMemoryReservation missing");
+        }
+
+        // Prove host COM constructors & leaf accessors never re-enter guest dispatch (`call_guest8`).
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        unsafe fn panic_on_guest_reentry(
+            va: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> u64 {
+            panic!("DF_PLAIN D3D12/DXGI leaf unexpectedly re-entered guest dispatcher at {va:#x}");
+        }
+        let _guard = crate::tests::install_test_guest_dispatcher(Some(panic_on_guest_reentry));
+        unsafe {
+            let mut dev: *mut c_void = std::ptr::null_mut();
+            assert_eq!(D3D12CreateDevice(std::ptr::null_mut(), 0xb000, &IID_ID3D12Device, &mut dev), S_OK);
+            let rem_fn: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(slot_addr(dev_vtbl, ID3D12Device14, "GetDeviceRemovedReason"));
+            assert_eq!(rem_fn(dev), S_OK);
+
+            let mut fence: *mut c_void = std::ptr::null_mut();
+            let cf_fn: unsafe extern "win64" fn(*mut c_void, u64, u32, *const Guid, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(slot_addr(dev_vtbl, ID3D12Device14, "CreateFence"));
+            assert_eq!(cf_fn(dev, 7, 0, &IID_ID3D12Fence, &mut fence), S_OK);
+            assert!(!fence.is_null());
+
+            let mut dev2: *mut c_void = std::ptr::null_mut();
+            let gd_fn: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(slot_addr(fence::Fence::class().vtbl, ID3D12Fence1, "GetDevice"));
+            assert_eq!(gd_fn(fence, &IID_ID3D12Device, &mut dev2), S_OK);
+            assert_eq!(dev2, dev);
+
+            Obj::release(Obj::<fence::Fence>::from_iface(fence).unwrap());
+            Obj::release(Obj::<device::Device>::from_iface(dev2).unwrap());
+            Obj::release(Obj::<device::Device>::from_iface(dev).unwrap());
         }
     }
 }

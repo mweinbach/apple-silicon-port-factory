@@ -383,7 +383,7 @@ impl<T: ComClass> Obj<T> {
         if p.is_null() {
             return None;
         }
-        (*(p as *const *const usize) == T::class().vtbl).then_some(p as *mut Obj<T>)
+        (std::ptr::read_unaligned(p as *const *const usize) == T::class().vtbl).then_some(p as *mut Obj<T>)
     }
     pub fn debug_name(&self) -> String {
         self.name.lock().unwrap().clone().unwrap_or_default()
@@ -409,16 +409,16 @@ pub unsafe extern "win64" fn qi<T: ComClass>(this: *mut Obj<T>, riid: *const Gui
     if out.is_null() {
         return E_POINTER;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     let Some(iid) = Guid::read(riid) else { return E_POINTER };
     let c = T::class();
     if iid == IID_IUnknown || c.iids.contains(&iid) {
         Obj::add_ref(this);
-        *out = this as *mut c_void;
+        std::ptr::write_unaligned(out, this as *mut c_void);
         return S_OK;
     }
     if let Some(p) = T::query_extra(this, &iid) {
-        *out = p;
+        std::ptr::write_unaligned(out, p);
         return S_OK;
     }
     crate::com::warn_qi_failed_once(c.name, &iid);
@@ -468,6 +468,39 @@ pub unsafe fn query_out(obj: *mut c_void, riid: *const Guid, out: *mut *mut c_vo
     }
     let Some(iid) = Guid::read(riid) else { return E_POINTER };
     com_query(obj, &iid, out)
+}
+
+/// Direct `QueryInterface` on a known host-owned [`Obj<T>`] without bouncing through
+/// the guest COM vtable dispatch (`call_guest8`), so host constructors and leaf accessors
+/// remain strictly callback-free.
+pub unsafe fn query_out_obj<T: ComClass>(obj: *mut Obj<T>, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
+    if obj.is_null() {
+        if !out.is_null() {
+            std::ptr::write_unaligned(out, std::ptr::null_mut());
+        }
+        return E_POINTER;
+    }
+    qi::<T>(obj, riid, out)
+}
+
+/// Pure-host leaf `IUnknown` methods (`QueryInterface`, `AddRef`) for classes whose
+/// `ComClass::query_extra` never calls back into guest code.
+///
+/// `Release`, `SetPrivateData`, `SetPrivateDataInterface`, and `GetPrivateData` are
+/// deliberately excluded because `PrivateData` may AddRef/Release guest COM objects
+/// stored via `SetPrivateDataInterface`.
+pub(crate) fn iunknown_leaf_fns<T: ComClass>() -> [usize; 2] {
+    [qi::<T> as *const () as usize, add_ref::<T> as *const () as usize]
+}
+
+/// Pure-host leaf `IUnknown` + `ID3D12DeviceChild::GetDevice` methods for D3D12 child
+/// classes whose `ComClass::query_extra` never calls back into guest code.
+pub(crate) fn device_child_leaf_fns<T: ComClass>() -> [usize; 3] {
+    [
+        qi::<T> as *const () as usize,
+        add_ref::<T> as *const () as usize,
+        get_device::<T> as *const () as usize,
+    ]
 }
 
 /// Lazily build a class once.
@@ -546,11 +579,11 @@ pub unsafe extern "win64" fn get_device<T: ComClass>(_this: *mut Obj<T>, riid: *
     let d = DEVICE.load(Ordering::Acquire);
     if d.is_null() {
         if !out.is_null() {
-            *out = std::ptr::null_mut();
+            std::ptr::write_unaligned(out, std::ptr::null_mut());
         }
         return E_FAIL;
     }
-    query_out(d, riid, out)
+    query_out_obj(d as *mut Obj<super::device::Device>, riid, out)
 }
 
 /// Build a vtable for `iface` whose slot order is `names` (a generated
