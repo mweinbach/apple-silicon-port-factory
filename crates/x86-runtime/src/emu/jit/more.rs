@@ -391,7 +391,7 @@ impl Tr<'_> {
                         self.a.str(64, XRAS, XCPU, OFF_RAS);
                     }
                     if self.bud_dec {
-                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * (n - c.k)) as u32, false);
+                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * (n - c.k)) as u32, false);
                     }
                     self.a.addsub_ri(true, true, false, 31, 31, 16, false);
                     self.a.stp_x(XBUD, XCPU, 31, 0);
@@ -429,7 +429,7 @@ impl Tr<'_> {
                     self.xstore(c.xd);
                     self.flush_ymm_dirty_mask(c.ymm_dirty_pending);
                     if self.bud_dec && n > c.k + 1 {
-                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * (n - (c.k + 1))) as u32, false);
+                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * (n - (c.k + 1))) as u32, false);
                     }
                     let next_ip = self.ops[c.k].ip.wrapping_add(self.ops[c.k].len as u64);
                     self.a.mov_imm(true, T0, next_ip);
@@ -444,12 +444,12 @@ impl Tr<'_> {
                     self.a.mov_imm(true, T1, next_ip);
                     self.a.str(64, T1, XCPU, OFF_RIP);
                     if self.bud_dec && n > c.k + 1 {
-                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * (n - (c.k + 1))) as u32, false);
+                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * (n - (c.k + 1))) as u32, false);
                     }
                     let done = self.a.b();
                     self.a.bind(is_fault);
                     if self.bud_dec {
-                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * (n - c.k)) as u32, false);
+                        self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * (n - c.k)) as u32, false);
                     }
                     self.a.bind(done);
                     for i in 0..8 {
@@ -1011,6 +1011,7 @@ impl Tr<'_> {
                         self.a.ldr(64, XBUD, 31, 8);
                         if self.reload_xmm != 0 {
                             self.a.bl_to(self.reload_xmm);
+                            self.a.str(64, XBUD, 31, 8);
                         }
                         self.a.ldp_x(XCPU, 30, 31, 64);
                         self.a.ldp_x(13, 14, 31, 48);

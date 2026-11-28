@@ -254,7 +254,7 @@ pub(super) enum IcCold {
     /// entries via `plain_stub` (`Some(plain_jmp_ic)` for `jmp`, `None` for `ret`), else populates via `lookup_stub`.
     Branch {
         miss_ne: usize,
-        miss_tag: usize,
+        miss_tag: Option<usize>,
         hot_hit: usize,
         bud_fix: Option<usize>,
         lookup_stub: usize,
@@ -264,7 +264,6 @@ pub(super) enum IcCold {
     /// `plain_call_ic`, else calls/branches `lookup_call_ic`.
     Call {
         miss_ne: usize,
-        miss_tag: usize,
         hot_hit: usize,
         bud_fix: Option<usize>,
         unal_fix: Option<usize>,
@@ -349,6 +348,9 @@ pub(super) struct Tr<'a> {
     /// Bitmask of `ymm_hi[0..16]` written by 256-bit ops in this block whose `Cpu::jx.ymm_dirty`
     /// and `XBUD` bit-0 update is coalesced until block exit / `vzeroupper` / side exit.
     pub(super) ymm_dirty_pending: u16,
+    /// Deferred cold call to `reload_xmm` when `xpin` is active and this block executes vector/XMM
+    /// instructions while `XBUD` bit 2 (`xmm_spilled`) may be 1: `Some((tbnz_site, resume_pos))`.
+    pub(super) xmm_reload_cold: Option<(usize, usize)>,
     /// Deferred cold calls to `clear_ymm_hi`: `(tbnz_site, resume_pos, (zmm_mask << 16) | ymm_mask)`.
     pub(super) ymm_colds: Vec<(usize, usize, u32)>,
     /// (branch to fallback, resume after counter sample, ordered read).
@@ -584,7 +586,7 @@ impl Tr<'_> {
             }
             self.live[k] = (self.live[k + 1] & !kl) | r;
         }
-        // Entry: budget check (`XBUD = (budget << 2) | (zmm_dirty << 1) | any_upper_dirty`, so subtract `4 * n`).
+        // Entry: budget check (`XBUD = (budget << 3) | (xmm_spilled << 2) | (zmm_dirty << 1) | any_upper_dirty`, so subtract `8 * n`).
         let bud_be = budget_backedge_enabled();
         let bud_dec = !bud_be || !budget_light_enabled() || self.term_tests_budget(&term);
         self.bud_dec = bud_dec;
@@ -593,12 +595,20 @@ impl Tr<'_> {
             && !(bud_be && self.term_tests_budget(&term));
         self.zero_branch = None;
         if bud_dec {
-            self.a.addsub_ri(true, true, false, XBUD, XBUD, (4 * n) as u32, false);
+            self.a.addsub_ri(true, true, false, XBUD, XBUD, (8 * n) as u32, false);
         }
         let bfix = (!bud_be).then(|| self.a.tbnz(XBUD, 63));
 
         let body = if matches!(term, Term::Fall(_)) { n } else { n - 1 };
         self.body = body;
+        // Lazy XMM reload (`XBUD` bit 2 = `xmm_spilled`): integer-only blocks pay zero instructions;
+        // vector/XMM/system-state blocks check bit 2 once at entry (before any `clear_ymm_hi` or
+        // vector op) and lazily reload `v16..v31` + `v8..v15` out of line, preserving all GPRs/NZCV.
+        self.xmm_reload_cold = None;
+        if self.xpin && self.reload_xmm != 0 && self.block_uses_xmm(body) {
+            let fix = self.a.tbnz(XBUD, 2);
+            self.xmm_reload_cold = Some((fix, self.a.pos));
+        }
         // Lazy `Cpu::ymm_hi` and `Avx512State::zmm_hi` zeroing for VEX ops:
         // - Bit 0 of `XBUD` (`x8`) mirrors `(ymm_dirty | zmm_hi_dirty) != 0` (VEX-128 / `vzeroupper`).
         // - Bit 1 of `XBUD` (`x8`) mirrors `zmm_hi_dirty != 0` (pure VEX-256; never taken in AVX2 loops).
@@ -652,8 +662,15 @@ impl Tr<'_> {
         // Out-of-line code.
         if let Some(bfix) = bfix {
             self.a.bind(bfix);
-            self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * n) as u32, false);
+            self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * n) as u32, false);
             self.exit_side(self.ops[0].ip);
+        }
+        if let Some((fix, back)) = self.xmm_reload_cold.take() {
+            self.a.bind(fix);
+            self.a.bl_to(self.reload_xmm);
+            let here = self.a.pos;
+            self.a.b();
+            self.a.patch(here, back);
         }
         let mut slow = core::mem::take(&mut self.slow);
         for s in &slow {
@@ -714,7 +731,7 @@ impl Tr<'_> {
             self.flush_ymm_dirty_mask(se.ymm_dirty_pending);
             self.flush_x87_top_for_exit(se.x87_top_known, se.x87_top_dirty, se.x87_sw_top_dirty);
             if self.bud_dec {
-                self.a.addsub_ri(true, false, false, XBUD, XBUD, (4 * (n - se.k)) as u32, false);
+                self.a.addsub_ri(true, false, false, XBUD, XBUD, (8 * (n - se.k)) as u32, false);
             }
             self.exit_side(self.ops[se.k].ip);
             (self.fs, self.lb, self.pf) = saved;
@@ -825,8 +842,8 @@ impl Tr<'_> {
 
     /// Indirect guest call (`T0` = dynamic target, `fall` = return address) with a per-site
     /// 2-way polymorphic inline cache backed by `Cpu::jx.ic_table` (W^X & shifted-base safe).
-    /// Way 0 is checked inline in the hot path with a dedicated `blr x2`/`br x2` BTB entry;
-    /// way 1 and miss populate live out-of-line in [`Self::emit_ic_colds`].
+    /// Way 0 is checked inline in the hot path (with same-cache-line `plain_call_ic` dispatch so
+    /// cached COM/Win32 calls avoid the far AOT cold section); way 1 and miss populate live out-of-line.
     pub(super) fn call_ic_or_lookup(&mut self, op_ip: u64, fall: u64) {
         if !ic_enabled() || self.lookup_call_ic == 0 || self.plain_call_ic == 0 {
             self.call_lookup(fall);
@@ -839,11 +856,13 @@ impl Tr<'_> {
             self.a.movz(true, XS, idx, 0);
             self.a.addsub_rr(true, false, false, XA, XA, XS, 5);
         }
-        self.a.ldp_x(T1, T2, XA, 0);
-        self.a.addsub_rr(true, true, true, ZR, T1, T0, 0); // cmp x1, x0
+        // Load `ip0` into `T2` and `code0` directly into `T1` (the input register expected by
+        // `plain_call_ic`), eliminating `mov T1, T2` on cached plain/fast hits.
+        self.a.ldp_x(T2, T1, XA, 0);
+        self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
         let miss_ne = self.a.bcond(NE);
         // Bit 0 == 1 catches both cached `DF_PLAIN`/fast entries and `IcSet::EMPTY` (`code == 1`).
-        let miss_tag = self.a.tbnz(T2, 0);
+        let miss_tag = self.a.tbnz(T1, 0);
         let hot_hit = self.a.pos;
         let unal_fix = if pushpop_enabled() {
             self.a.str_pre(T3, g(4), -8);
@@ -861,33 +880,41 @@ impl Tr<'_> {
             Some(unal)
         };
         let adr = if self.ras_miss != 0 {
-            let a_pos = self.a.adr(T1);
-            super::stubs::ras_push(&mut self.a, T3, T1);
+            let a_pos = self.a.adr(T2);
+            super::stubs::ras_push(&mut self.a, T3, T2);
             Some(a_pos)
         } else {
             None
         };
         let bud_fix = if budget_backedge_enabled() {
             if budget_light_enabled() {
-                self.a.addsub_ri(true, true, false, XBUD, XBUD, 4, false);
+                self.a.addsub_ri(true, true, false, XBUD, XBUD, 8, false);
             }
             Some(self.a.tbnz(XBUD, 63))
         } else {
             None
         };
         let hot_landing = if let Some(adr_pos) = adr {
-            self.a.blr(T2);
+            self.a.blr(T1);
             let land = self.a.pos;
             self.a.patch_adr(adr_pos, land);
             self.exit_to(fall);
             Some(land)
         } else {
-            self.a.br(T2);
+            self.a.br(T1);
             None
         };
+        // Keep way-0 cached plain/fast dispatch right in the hot section (same cache line).
+        self.a.bind(miss_tag);
+        if let Some(land) = hot_landing {
+            self.a.bl_to(self.plain_call_ic);
+            let b_land = self.a.b();
+            self.a.patch(b_land, land);
+        } else {
+            self.a.b_to(self.plain_call_ic);
+        }
         self.ic_colds.push(IcCold::Call {
             miss_ne,
-            miss_tag,
             hot_hit,
             bud_fix,
             unal_fix,
@@ -926,18 +953,27 @@ impl Tr<'_> {
             self.a.movz(true, XS, idx, 0);
             self.a.addsub_rr(true, false, false, XA, XA, XS, 5);
         }
-        self.a.ldp_x(T1, T2, XA, 0);
-        self.a.addsub_rr(true, true, true, ZR, T1, T0, 0); // cmp x1, x0
+        // Load `ip0` into `T2` and `code0` directly into `T1` (`plain_jmp_ic`'s input register).
+        self.a.ldp_x(T2, T1, XA, 0);
+        self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
         let miss_ne = self.a.bcond(NE);
-        let miss_tag = self.a.tbnz(T2, 0);
+        let miss_tag_fix = self.a.tbnz(T1, 0);
         let hot_hit = self.a.pos;
         let bud = budget_backedge_enabled();
         let bud_light = budget_light_enabled();
         if bud_light && (rip_bud_light || bud) {
-            self.a.addsub_ri(true, true, false, XBUD, XBUD, 4, false);
+            self.a.addsub_ri(true, true, false, XBUD, XBUD, 8, false);
         }
         let bud_fix = bud.then(|| self.a.tbnz(XBUD, 63));
-        self.a.br(T2);
+        self.a.br(T1);
+        let miss_tag = if let Some(pstub) = plain_stub {
+            // Keep way-0 cached plain/fast tail-jump dispatch in the hot section (same cache line).
+            self.a.bind(miss_tag_fix);
+            self.a.b_to(pstub);
+            None
+        } else {
+            Some(miss_tag_fix)
+        };
         self.ic_colds.push(IcCold::Branch {
             miss_ne,
             miss_tag,
@@ -956,18 +992,18 @@ impl Tr<'_> {
             match ic {
                 IcCold::Branch { miss_ne, miss_tag, hot_hit, bud_fix, lookup_stub, plain_stub } => {
                     self.a.bind(miss_ne);
-                    self.a.ldp_x(T1, T2, XA, 16);
-                    self.a.addsub_rr(true, true, true, ZR, T1, T0, 0); // cmp x1, x0
+                    self.a.ldp_x(T2, T1, XA, 16);
+                    self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
                     let miss_w1 = self.a.bcond(NE);
-                    let hit_w1 = self.a.tbz(T2, 0);
+                    let hit_w1 = self.a.tbz(T1, 0);
                     self.a.patch(hit_w1, hot_hit);
                     if let Some(pstub) = plain_stub {
-                        self.a.bind(miss_tag);
-                        self.a.mov_rr(true, T1, T2);
                         self.a.b_to(pstub);
                         self.a.bind(miss_w1);
                     } else {
-                        self.a.bind(miss_tag);
+                        if let Some(mt) = miss_tag {
+                            self.a.bind(mt);
+                        }
                         self.a.bind(miss_w1);
                     }
                     self.a.mov_rr(true, T4, XA);
@@ -979,15 +1015,13 @@ impl Tr<'_> {
                         self.a.b_to(self.exit);
                     }
                 }
-                IcCold::Call { miss_ne, miss_tag, hot_hit, bud_fix, unal_fix, hot_landing } => {
+                IcCold::Call { miss_ne, hot_hit, bud_fix, unal_fix, hot_landing } => {
                     self.a.bind(miss_ne);
-                    self.a.ldp_x(T1, T2, XA, 16);
-                    self.a.addsub_rr(true, true, true, ZR, T1, T0, 0); // cmp x1, x0
+                    self.a.ldp_x(T2, T1, XA, 16);
+                    self.a.addsub_rr(true, true, true, ZR, T2, T0, 0); // cmp x2, x0
                     let miss_w1 = self.a.bcond(NE);
-                    let hit_w1 = self.a.tbz(T2, 0);
+                    let hit_w1 = self.a.tbz(T1, 0);
                     self.a.patch(hit_w1, hot_hit);
-                    self.a.bind(miss_tag);
-                    self.a.mov_rr(true, T1, T2);
                     if let Some(land) = hot_landing {
                         self.a.bl_to(self.plain_call_ic);
                         let b_land = self.a.b();
@@ -1098,6 +1132,23 @@ impl Tr<'_> {
         }
         self.a.movz(true, 2, kind, 0);
         self.a.b_to(self.host_xfer);
+    }
+
+    /// Whether any op in `ops[..body]` reads/writes pinned vector state (`v8..v31`, `Cpu::xmm`,
+    /// `Cpu::ymm_hi`, `XBUD[1:0]`) or calls a helper that assumes `v8..v31` are resident.
+    /// Pure-integer/stack/branch/atomic/string/MMX blocks return `false` so they emit zero
+    /// lazy-XMM-reload instructions at entry.
+    pub(super) fn block_uses_xmm(&self, body: usize) -> bool {
+        use fast::*;
+        for op in &self.ops[..body] {
+            if op.kind == K_VZU
+                || xmm_class(op) != XClass::Free
+                || (op.kind == K_SYS_MISC && !matches!(op.x & 0x3F, 0..=3 | 6 | 8 | 10..=12))
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Bitmask of guest XMM registers whose upper 128-bit YMM half is cleared by a VEX-128
@@ -1601,9 +1652,6 @@ impl Tr<'_> {
         self.a.ldp_x(12, 13, 31, 32);
         self.a.ldp_x(14, 15, 31, 48);
         self.a.addsub_ri(true, false, false, 31, 31, 80, false); // add sp, sp, #80
-        if self.xpin {
-            self.a.bl_to(self.reload_xmm);
-        }
         if self.ras_miss != 0 {
             self.a.ldr(64, XRAS, XCPU, OFF_RAS);
         }
@@ -1616,13 +1664,13 @@ impl Tr<'_> {
             self.a.bind(ok);
         }
         self.a.mov_rr(true, g(0), 0);
-        // Only write `q0` back to guest `xmm0` for float-ABI (`needs_xmm`) callees; integer-only
-        // `DF_PLAIN` builtins preserve guest `xmm0` instead of clobbering it with leftover `q0`.
+        // Only write `q0` back to `Cpu::xmm[0]` and reload pinned vectors for float-ABI
+        // (`needs_xmm`) callees; integer-only `DF_PLAIN` callees leave `XBUD` bit 2 (`xmm_spilled`)
+        // set so back-to-back integer host calls skip all XMM spills and reloads.
         if needs_xmm {
+            self.a.str(128, 0, XCPU, OFF_XMM);
             if self.xpin {
-                self.a.v_mov(16, 0);
-            } else {
-                self.a.str(128, 0, XCPU, OFF_XMM);
+                self.a.bl_to(self.reload_xmm);
             }
         }
         self.set_lb(0, 64);
