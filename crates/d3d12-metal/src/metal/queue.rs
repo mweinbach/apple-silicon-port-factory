@@ -466,7 +466,7 @@ fn deferred_reaper() -> &'static DeferredReaper {
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 unsafe {
                     // Match `USER_INITIATED` so dropping GPU resources (which touches
-                    // `Device::residency_dirty`) never priority-inverts `d3d12-metal-cs`.
+                    // `Device::residency_state`) never priority-inverts `d3d12-metal-cs`.
                     libc::pthread_set_qos_class_self_np(
                         libc::qos_class_t::QOS_CLASS_USER_INITIATED,
                         0,
@@ -3235,6 +3235,115 @@ mod tests {
         q.wait_idle();
         fence.wait_cpu(48, u64::MAX);
         assert_eq!(unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) }, 0xB1B2_B3B4);
+    }
+
+    /// Regression test for Apple MetalTools `MTL_SHADER_VALIDATION=1` crash
+    /// (`HeapUsageTable::processHeapEntry` -> `-[MTLGPUDebugHeap enumerateBufferIndices:]`
+    /// sent to a deallocated heap) when a `CommandList` that dispatched compute shaders
+    /// is reused after a previously-resident `Heap` has been dropped and evicted from the
+    /// device residency set.
+    #[test]
+    fn gpu_cmdlist_reuse_after_heap_drop_survives_shader_validation() {
+        use crate::metal::clear::ClearValue;
+        use crate::metal::cmdlist::{CommandAllocator, CommandList};
+        use crate::metal::heap::Heap;
+        use crate::metal::resource::Resource;
+        use crate::types::{dim, heap_type, resource_flags, HeapDesc, HeapProperties, ResourceDesc};
+
+        let Some(dev) = crate::metal::device() else {
+            return;
+        };
+        let q = Queue::new(ListType::Direct, "sv-heap-drop").unwrap();
+        let alloc1 = CommandAllocator::new(ListType::Direct).unwrap();
+        let alloc2 = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+
+        let uav_buf_desc = ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let uav_buf = Resource::new_committed(
+            &uav_buf_desc,
+            &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+            MTLTextureUsage::empty(),
+            "sv-uav-buf",
+        )
+        .unwrap();
+        let rb_desc = ResourceDesc { Flags: 0, ..uav_buf_desc };
+        let rb = Resource::new_committed(
+            &rb_desc,
+            &HeapProperties { Type: heap_type::READBACK, ..Default::default() },
+            MTLTextureUsage::empty(),
+            "sv-rb-buf",
+        )
+        .unwrap();
+        // D3D12_UNORDERED_ACCESS_VIEW_DESC for R32_UINT typed buffer (64 elements).
+        let mut uav_desc = [0u8; 40];
+        uav_desc[0..4].copy_from_slice(&42u32.to_le_bytes()); // DXGI_FORMAT_R32_UINT
+        uav_desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // D3D12_UAV_DIMENSION_BUFFER
+        uav_desc[16..20].copy_from_slice(&64u32.to_le_bytes()); // NumElements
+
+        // Phase 1: create a placement Heap + placed buffer, record & commit a compute
+        // shader dispatch (`clear_uav`) on `list` while the heap is resident.
+        {
+            let heap = Arc::new(
+                Heap::new(
+                    &HeapDesc {
+                        SizeInBytes: 64 * 1024,
+                        Properties: HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+                        Alignment: 64 * 1024,
+                        Flags: 0,
+                    },
+                    "sv-ephemeral-heap",
+                )
+                .unwrap(),
+            );
+            let _placed = Resource::new_placed(
+                &heap,
+                0,
+                &uav_buf_desc,
+                MTLTextureUsage::empty(),
+                "sv-placed-buf",
+            )
+            .unwrap();
+            list.begin(&alloc1).unwrap();
+            list.clear_uav(&uav_buf, Some(&uav_desc), ClearValue::Uint([0x1122_3344, 0, 0, 0]), &[])
+                .unwrap();
+            list.barrier();
+            list.copy_buffer(&rb, 0, &uav_buf, 0, 16).unwrap();
+            list.close().unwrap();
+            let _ = q.execute_command_lists(&mut [&mut list]);
+            q.wait_idle();
+            assert_eq!(
+                unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+                0x1122_3344
+            );
+            // Drop `_placed` and `heap`: removes `MTLHeap` from `Device::residency`.
+        }
+        // Commit the residency removal and release `pending_removals` so the `MTLHeap`
+        // is truly deallocated before `list` is reused (reproducing the MetalTools UAF).
+        dev.commit_residency();
+
+        // Phase 2: reuse the exact same `CommandList` for a second compute dispatch and commit.
+        list.begin(&alloc2).unwrap();
+        list.clear_uav(&uav_buf, Some(&uav_desc), ClearValue::Uint([0x5566_7788, 0, 0, 0]), &[])
+            .unwrap();
+        list.barrier();
+        list.copy_buffer(&rb, 0, &uav_buf, 0, 16).unwrap();
+        list.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut list]);
+        q.wait_idle();
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+            0x5566_7788
+        );
     }
 }
 

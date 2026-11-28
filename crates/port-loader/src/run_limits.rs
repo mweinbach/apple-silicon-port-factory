@@ -255,6 +255,10 @@ pub fn start_timeout_watchdog() {
                             Some(exit_codes::TIMEOUT as u32),
                         );
                         crate::frame_breakdown::flush_for_watchdog();
+                        // Flush any runtime-discovered AOT miss profiles and callback roots
+                        // (both strictly use `try_lock`, so they can never deadlock here).
+                        x86_runtime::emu::aot_profile_dump();
+                        x86_runtime::emu::flush_runtime_callbacks();
                         // Terminate immediately via `_exit` so a deadlocked guest mutex
                         // cannot block the timeout watchdog.
                         unsafe { libc::_exit(exit_codes::TIMEOUT) }

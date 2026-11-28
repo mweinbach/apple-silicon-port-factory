@@ -904,6 +904,224 @@ unsafe fn base_reloc_code_rvas(base: usize, size: usize, text: &[(usize, usize)]
     out
 }
 
+/// Discover `.pdata`-gap jump-thunk tables and `int3`-delimited short jump trampolines inside
+/// executable sections of `[base, base + size)`:
+/// 1. Contiguous runs of `>= 4` valid 5-byte `E9 rel32` jump thunks (MSVC Incremental Link
+///    Tables / linker jump-thunk tables) whose targets land inside `text`.
+/// 2. `int3` (`0xCC`)-delimited short trampolines (`>= 4` leading `0xCC` bytes, `5..=32` bytes
+///    decoding cleanly into `1..=4` valid instructions ending in `E9 rel32` targeting `text`,
+///    followed immediately by `>= 4` trailing `0xCC` bytes or the end of the `.pdata` gap —
+///    such as embedded interpreter/builtin dispatch stubs and `.pdata`-less jump thunks).
+unsafe fn pdata_gap_thunk_rvas(
+    base: usize,
+    size: usize,
+    text: &[(usize, usize)],
+    fmap: &FuncMap,
+) -> Vec<u32> {
+    use iced_x86::{Decoder, DecoderOptions, FlowControl as F, Mnemonic as M};
+
+    const MIN_E9_RUN: usize = 4;
+    const MIN_CC_PAD: usize = 4;
+    const MAX_TRAMP_LEN: usize = 32;
+    const MAX_TRAMP_INSNS: usize = 4;
+
+    let mut out = Vec::new();
+    if base == 0 || size < 0x400 || text.is_empty() {
+        return out;
+    }
+
+    let in_text_ip = |ip: u64| text.iter().any(|&(s, e)| (s as u64..e as u64).contains(&ip));
+
+    // Merge `.pdata` ranges so gap computation is O(P + S).
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(fmap.ranges.len());
+    for &(b, e, _) in &fmap.ranges {
+        if b >= e {
+            continue;
+        }
+        if let Some(last) = merged.last_mut() {
+            if b <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((b, e));
+    }
+
+    for &(sec_s, sec_e) in text {
+        if sec_s < base || sec_e <= sec_s || sec_e - base > size {
+            continue;
+        }
+        let sec_lo = (sec_s - base) as u32;
+        let sec_hi = (sec_e - base) as u32;
+
+        // Compute uncovered gaps `[g_start, g_end)` within `[sec_lo, sec_hi)`.
+        let mut gaps: Vec<(u32, u32)> = Vec::new();
+        let mut cur = sec_lo;
+        let first_idx = merged.partition_point(|&(_, e)| e <= sec_lo);
+        for &(pb, pe) in &merged[first_idx..] {
+            if pb >= sec_hi {
+                break;
+            }
+            if pb > cur {
+                gaps.push((cur, pb.min(sec_hi)));
+            }
+            cur = cur.max(pe.min(sec_hi));
+        }
+        if cur < sec_hi {
+            gaps.push((cur, sec_hi));
+        }
+
+        for (g_start, g_end) in gaps {
+            let glen = (g_end - g_start) as usize;
+            if glen < 5 {
+                continue;
+            }
+            let buf = core::slice::from_raw_parts((base + g_start as usize) as *const u8, glen);
+
+            // Pass 1: contiguous 5-byte `E9 rel32` ILT / jump-thunk tables.
+            let mut e9_spans: Vec<(usize, usize)> = Vec::new();
+            let mut i = 0usize;
+            while i + MIN_E9_RUN * 5 <= glen {
+                if buf[i] == 0xE9 {
+                    let mut run = 0usize;
+                    let mut j = i;
+                    while j + 5 <= glen && buf[j] == 0xE9 {
+                        let rel = i32::from_le_bytes([
+                            buf[j + 1],
+                            buf[j + 2],
+                            buf[j + 3],
+                            buf[j + 4],
+                        ]) as i64;
+                        let entry_ip = base as u64 + g_start as u64 + j as u64;
+                        let tgt_ip = entry_ip.wrapping_add(5).wrapping_add(rel as u64);
+                        if tgt_ip == entry_ip || !in_text_ip(tgt_ip) {
+                            break;
+                        }
+                        run += 1;
+                        j += 5;
+                    }
+                    if run >= MIN_E9_RUN {
+                        for k in 0..run {
+                            out.push(g_start + (i + k * 5) as u32);
+                        }
+                        e9_spans.push((i, j));
+                        i = j;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+
+            // Pass 2: `0xCC`-delimited short jump trampolines (`5..=32` bytes, `1..=4` clean
+            // instructions ending in `E9 rel32` targeting `text`).
+            // Seed `cc_run` from up to `MIN_CC_PAD` trailing `0xCC` bytes right before `g_start`
+            // inside the same executable section so a trampoline at the very start of a `.pdata`
+            // gap still sees the preceding function's `int3` alignment pad.
+            let mut cc_run = 0usize;
+            let pre_avail = ((g_start - sec_lo) as usize).min(MIN_CC_PAD);
+            for back in 1..=pre_avail {
+                if *((base + g_start as usize - back) as *const u8) == 0xCC {
+                    cc_run += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut span_idx = 0usize;
+            let mut pos = 0usize;
+            while pos < glen {
+                while span_idx < e9_spans.len() && e9_spans[span_idx].1 <= pos {
+                    span_idx += 1;
+                }
+                if span_idx < e9_spans.len() && pos >= e9_spans[span_idx].0 {
+                    pos = e9_spans[span_idx].1;
+                    cc_run = 0;
+                    continue;
+                }
+                let b = buf[pos];
+                if b == 0xCC {
+                    cc_run += 1;
+                    pos += 1;
+                    continue;
+                }
+                if cc_run >= MIN_CC_PAD && b != 0x00 && b != 0x90 {
+                    let start = pos;
+                    let limit = (start + MAX_TRAMP_LEN + 1).min(glen);
+                    let mut end = start;
+                    let mut hit_trail_cc = false;
+                    while end < limit {
+                        if end + MIN_CC_PAD <= glen
+                            && buf[end] == 0xCC
+                            && buf[end + 1] == 0xCC
+                            && buf[end + 2] == 0xCC
+                            && buf[end + 3] == 0xCC
+                        {
+                            hit_trail_cc = true;
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let slen = end - start;
+                    let at_gap_end = !hit_trail_cc && end == glen && slen <= MAX_TRAMP_LEN;
+                    if (hit_trail_cc || at_gap_end)
+                        && (5..=MAX_TRAMP_LEN).contains(&slen)
+                        && buf[end - 5] == 0xE9
+                    {
+                        let entry_rva = g_start + start as u32;
+                        let entry_ip = base as u64 + entry_rva as u64;
+                        let rel = i32::from_le_bytes([
+                            buf[end - 4],
+                            buf[end - 3],
+                            buf[end - 2],
+                            buf[end - 1],
+                        ]) as i64;
+                        let tgt_ip = entry_ip
+                            .wrapping_add(slen as u64)
+                            .wrapping_add(rel as u64);
+                        if tgt_ip != entry_ip && in_text_ip(tgt_ip) {
+                            let mut dec = Decoder::with_ip(
+                                64,
+                                &buf[start..end],
+                                entry_ip,
+                                DecoderOptions::NONE,
+                            );
+                            let mut insn_count = 0usize;
+                            let mut ok = false;
+                            while dec.can_decode() && insn_count < MAX_TRAMP_INSNS {
+                                let ins = dec.decode();
+                                if ins.is_invalid()
+                                    || matches!(ins.mnemonic(), M::Int3 | M::Ud2 | M::Hlt)
+                                {
+                                    break;
+                                }
+                                insn_count += 1;
+                                if dec.ip() == entry_ip + slen as u64 {
+                                    ok = ins.mnemonic() == M::Jmp
+                                        && ins.flow_control() == F::UnconditionalBranch
+                                        && ins.near_branch_target() == tgt_ip;
+                                    break;
+                                }
+                                if ins.flow_control() != F::Next {
+                                    break;
+                                }
+                            }
+                            if ok {
+                                out.push(entry_rva);
+                            }
+                        }
+                    }
+                    pos = if hit_trail_cc { end } else { start + 1 };
+                    cc_run = 0;
+                } else {
+                    cc_run = 0;
+                    pos += 1;
+                }
+            }
+        }
+    }
+
+    out
+}
+
 /// Discover profile-free function root RVAs directly from a mapped PE32+ image:
 /// 1. Every `.pdata` (`RUNTIME_FUNCTION`) entry's `begin_rva`,
 /// 2. `AddressOfEntryPoint`,
@@ -912,7 +1130,10 @@ unsafe fn base_reloc_code_rvas(base: usize, size: usize, text: &[(usize, usize)]
 /// 5. Load Config Control Flow Guard (`GuardCFFunctionTable` / `GuardLongJumpTargetTable`),
 /// 6. PE Base Relocation (`DataDirectory[5]`, `IMAGE_REL_BASED_DIR64`) executable-section
 ///    targets (vtables / function-pointer tables; with a stripped-`.reloc` fallback scan),
-///    when `PORT_AOT_RELOC_ROOTS` is enabled (default 1).
+///    when `PORT_AOT_RELOC_ROOTS` is enabled (default 1),
+/// 7. Static callback / unwind / EH-continuation / CRT initializer roots,
+/// 8. `.pdata`-gap contiguous `E9 rel32` jump-thunk tables and `int3`-delimited short jump
+///    trampolines.
 ///
 /// Filtered to executable sections, sorted deterministically, deduplicated, and capped at
 /// `max_roots` when `max_roots > 0`.
@@ -953,6 +1174,11 @@ pub(super) unsafe fn discover_pe_roots(base: usize, size: usize, max_roots: usiz
     for cb in super::callbacks::discover_static_callback_roots(base, size, &text) {
         if in_text(cb.rva) {
             roots.push(cb.rva);
+        }
+    }
+    for rva in pdata_gap_thunk_rvas(base, size, &text, &fmap) {
+        if in_text(rva) {
+            roots.push(rva);
         }
     }
     roots.sort_unstable();

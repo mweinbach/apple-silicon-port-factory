@@ -317,6 +317,11 @@ fn present_one(
         let slot = st.get(job.slot).ok_or("no staging texture")?;
         (slot.tex.0.clone(), slot.linear_view.as_ref().map(|v| v.0.clone()))
     };
+    if super::device::shader_validation_enabled() {
+        if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+            ring.cbs[i] = fresh;
+        }
+    }
     let cb = ring.cbs[i].clone();
     cb.beginCommandBufferWithAllocator(&ring.allocs[i].a);
     let after_stages = if sh.opt_present_blit_narrow.load(Ordering::Relaxed) {

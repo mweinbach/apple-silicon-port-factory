@@ -4655,3 +4655,317 @@ fn aot_checksum64_matches_h128_and_parallel_decode_mmap_roundtrip() {
     drop(mapped);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Delay-import `FF 25` thunks (`DataDirectory[13]`) must never be dereferenced by
+/// `resolve_host_callable`: callers bake `assume(thunk_va, false)` which stays valid both
+/// before and after `__delayLoadHelper2` binds the slot to a native host function, avoiding
+/// spurious `revalidate_dir` kills. Non-delay IAT `FF 25` thunks continue resolving normally.
+#[test]
+fn aot_delay_import_thunk_does_not_kill_caller_on_resolution() {
+    extern "C" fn dummy_host_fn() -> u64 {
+        0x1234
+    }
+
+    let prev_base = crate::exe::base();
+    let prev_pref = crate::exe::preferred_base();
+    let prev_size = crate::exe::image_size();
+
+    let mut pe = TestMappedBuf::alloc(0x8000, 0x2_4200_0000);
+    let base = pe.base();
+    let pe_len = pe.len;
+    let base64 = base as u64;
+    let buf = pe.as_slice_mut();
+    init_synth_pe(buf, base64, 0x1000, 0x1000, 0x3000, 0x4000, 0x3000, None, None);
+
+    let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    // DataDirectory[13] (Delay Import Descriptor) at 0x4200 (2 entries: 1 descriptor + null).
+    let opt = 0x58;
+    w32(buf, opt + 112 + 13 * 8, 0x4200);
+    w32(buf, opt + 112 + 13 * 8 + 4, 64);
+    // Descriptor 0: grAttrs=1 (RVA), rvaDLLName=0x4280, rvaIAT=0x4300.
+    w32(buf, 0x4200, 1);
+    w32(buf, 0x4204, 0x4280);
+    w32(buf, 0x420C, 0x4300);
+    buf[0x4280..0x4289].copy_from_slice(b"delay.dll");
+
+    // Delay IAT slot @ 0x4300 initially points to lazy guest stub @ 0x1200 (null-terminated @ 0x4308).
+    let delay_slot_va = base64 + 0x4300;
+    let lazy_stub_va = base64 + 0x1200;
+    w64(buf, 0x4300, lazy_stub_va);
+    w64(buf, 0x4308, 0);
+    buf[0x1200..0x1206].copy_from_slice(&[0xB8, 7, 0, 0, 0, 0xC3]);
+
+    // Regular (non-delay) IAT slot @ 0x4340 points to registered native host VA.
+    let reg_slot_va = base64 + 0x4340;
+    let host_va: u64 = 0x0000_0007_7710_0100;
+    let host_ptr = dummy_host_fn as *const () as usize;
+    crate::exe::register_native_va(host_va, host_ptr);
+    w64(buf, 0x4340, host_va);
+
+    // Delay FF 25 thunk @ 0x1100 -> [0x4300]; regular FF 25 thunk @ 0x1120 -> [0x4340].
+    let delay_thunk_va = base64 + 0x1100;
+    let reg_thunk_va = base64 + 0x1120;
+    let d_disp = (delay_slot_va as i64 - (delay_thunk_va + 6) as i64) as i32;
+    buf[0x1100..0x1102].copy_from_slice(&[0xFF, 0x25]);
+    buf[0x1102..0x1106].copy_from_slice(&d_disp.to_le_bytes());
+    let r_disp = (reg_slot_va as i64 - (reg_thunk_va + 6) as i64) as i32;
+    buf[0x1120..0x1122].copy_from_slice(&[0xFF, 0x25]);
+    buf[0x1122..0x1126].copy_from_slice(&r_disp.to_le_bytes());
+
+    // Caller @ 0x1000: `call delay_thunk_va; ret`.
+    let caller_va = base64 + 0x1000;
+    let call_rel = (delay_thunk_va as i64 - (caller_va + 5) as i64) as i32;
+    buf[0x1000] = 0xE8;
+    buf[0x1001..0x1005].copy_from_slice(&call_rel.to_le_bytes());
+    buf[0x1005] = 0xC3;
+
+    crate::exe::set_preferred_base(base64, pe_len as u64);
+    crate::exe::set_base(base);
+
+    assert!(crate::exe::is_delay_import_iat_slot(delay_slot_va as usize));
+    assert!(!crate::exe::is_delay_import_iat_slot(reg_slot_va as usize));
+    assert_eq!(crate::emu::resolve_host_callable(delay_thunk_va), None);
+    assert_eq!(crate::emu::resolve_host_callable(reg_thunk_va), Some(host_ptr));
+
+    // Install AOT blocks for caller + delay thunk, then simulate delay-load resolution writing
+    // `host_va` into the delay IAT slot and bumping `VA_GEN`.
+    let (live, _, _) = unsafe { test_install(&[caller_va, delay_thunk_va], || {}) };
+    assert_eq!(live, 2);
+
+    // Mutate delay-import IAT slot to the resolved native host VA and trigger revalidation.
+    w64(buf, 0x4300, host_va);
+    let extra_va: u64 = 0x0000_0007_7710_0200;
+    crate::exe::register_native_va(extra_va, host_ptr);
+    revalidate(crate::exe::va_gen());
+    assert_eq!(
+        crate::emu::resolve_host_callable(delay_thunk_va),
+        None,
+        "resolved delay-import thunk must remain non-host-callable so callers are never killed"
+    );
+    assert!(
+        find(caller_va).is_some(),
+        "caller of resolved delay-import thunk must remain alive in AOT after revalidation"
+    );
+    assert!(
+        find(delay_thunk_va).is_some(),
+        "delay-import thunk block must remain alive in AOT after revalidation"
+    );
+
+    TEST_AOT.with(|c| c.set(false));
+    teardown_test_modules(&["test"]);
+    crate::exe::unregister_native_va(extra_va);
+    crate::exe::unregister_native_va(host_va);
+    crate::exe::set_preferred_base(prev_pref, prev_size);
+    crate::exe::set_base(prev_base);
+}
+
+/// `.pdata`-gap discovery finds contiguous 5-byte `E9 rel32` ILT thunk tables (`>= 4` valid
+/// entries) and `0xCC`-delimited short jump trampolines (`1..=4` clean instructions ending in
+/// `E9 rel32`), while rejecting short `< 4` `E9` runs and non-code data between `0xCC` pads.
+#[test]
+fn aot_discover_pdata_gap_e9_thunks_and_int3_trampolines() {
+    let mut pe = TestMappedBuf::alloc(0x8000, 0x2_4210_0000);
+    let base = pe.base();
+    let base64 = base as u64;
+    let buf = pe.as_slice_mut();
+    init_synth_pe(buf, base64, 0x1000, 0x1000, 0x3000, 0x4000, 0x3000, None, Some((0x4400, 24)));
+
+    let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    // Two `.pdata` functions: [0x1000..0x1040) and [0x2000..0x2040), leaving a gap [0x1040..0x2000).
+    w32(buf, 0x4400, 0x1000);
+    w32(buf, 0x4404, 0x1040);
+    w32(buf, 0x4408, 0x4500);
+    w32(buf, 0x440C, 0x2000);
+    w32(buf, 0x4410, 0x2040);
+    w32(buf, 0x4414, 0x4500);
+    buf[0x4500] = 0x01;
+    buf[0x1000..0x1006].copy_from_slice(&[0xB8, 1, 0, 0, 0, 0xC3]);
+    buf[0x2000..0x2006].copy_from_slice(&[0xB8, 2, 0, 0, 0, 0xC3]);
+
+    // 1. Contiguous 5-entry `E9 rel32` ILT thunk table at 0x1100..0x1119 targeting 0x2000.
+    let e9_base: usize = 0x1100;
+    for k in 0..5usize {
+        let rva = e9_base + k * 5;
+        let rel = (0x2000i64 - (rva as i64 + 5)) as i32;
+        buf[rva] = 0xE9;
+        buf[rva + 1..rva + 5].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    // 2. Short 3-entry `E9` run at 0x1200 (below threshold of 4, surrounded by 0x00, not 0xCC).
+    for k in 0..3usize {
+        let rva = 0x1200 + k * 5;
+        let rel = (0x2000i64 - (rva as i64 + 5)) as i32;
+        buf[rva] = 0xE9;
+        buf[rva + 1..rva + 5].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    // 3. `0xCC`-delimited 12-byte dispatch trampolines at 0x1414 and 0x1434 (4-byte aligned,
+    //    NOT 16-byte aligned, matching embedded builtin trampolines):
+    //    `mov rbx, [r13 + 0x1690]; jmp 0x2000`
+    buf[0x1400..0x1460].fill(0xCC);
+    for &rva in &[0x1414usize, 0x1434usize] {
+        buf[rva..rva + 7].copy_from_slice(&[0x49, 0x8B, 0x9D, 0x90, 0x16, 0x00, 0x00]);
+        let rel = (0x2000i64 - (rva as i64 + 12)) as i32;
+        buf[rva + 7] = 0xE9;
+        buf[rva + 8..rva + 12].copy_from_slice(&rel.to_le_bytes());
+    }
+
+    // 4. Negative case: `0xCC`-padded random data containing `0xE9` that does NOT decode cleanly
+    //    to the exact `0xE9` terminator (0x0F 0x0B = ud2 before `E9`).
+    buf[0x1500..0x1530].fill(0xCC);
+    buf[0x1510..0x1512].copy_from_slice(&[0x0F, 0x0B]); // ud2
+    let bad_rel = (0x2000i64 - (0x1510i64 + 7)) as i32;
+    buf[0x1512] = 0xE9;
+    buf[0x1513..0x1517].copy_from_slice(&bad_rel.to_le_bytes());
+
+    let roots = unsafe { discover_pe_roots(base, pe.len, 0) };
+    for k in 0..5u32 {
+        let rva = e9_base as u32 + k * 5;
+        assert!(roots.contains(&rva), "missing gap E9 thunk root {rva:#x}");
+    }
+    assert!(!roots.contains(&0x1200), "short 3-entry E9 run without 0xCC pad must not be seeded");
+    assert!(roots.contains(&0x1414), "missing 0xCC-delimited trampoline root 0x1414");
+    assert!(roots.contains(&0x1434), "missing 0xCC-delimited trampoline root 0x1434");
+    assert!(!roots.contains(&0x1510), "ud2 + E9 junk island must be rejected");
+}
+
+/// Static CFG closure discovers:
+/// 1. Split-constant register-indirect jumps (`lea rax, [rip+A]; lea rax, [rax+B]; jmp rax`);
+/// 2. Intra-function `LEA reg, [rip + disp32]` continuations (`lea rax, [rip+disp]; ret; <cont>`);
+/// 3. Standalone 1-insn `jmp reg` continuations inside a `.pdata` range (`call helper; jmp rax; <cont>`).
+#[test]
+fn aot_discover_const_indirect_jmp_intra_lea_and_call_jmp_reg_continuation() {
+    let mut pe = TestMappedBuf::alloc(0x8000, 0x2_4220_0000);
+    let base = pe.base();
+    let base64 = base as u64;
+    let buf = pe.as_slice_mut();
+    init_synth_pe(buf, base64, 0x1000, 0x1000, 0x3000, 0x4000, 0x3000, None, Some((0x4400, 36)));
+
+    let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    // Three `.pdata` functions: [0x1000..0x1100), [0x1200..0x1300), [0x1400..0x1500).
+    for (i, (s, e)) in [(0x1000u32, 0x1100u32), (0x1200, 0x1300), (0x1400, 0x1500)]
+        .iter()
+        .enumerate()
+    {
+        w32(buf, 0x4400 + i * 12, *s);
+        w32(buf, 0x4400 + i * 12 + 4, *e);
+        w32(buf, 0x4400 + i * 12 + 8, 0x4500);
+    }
+    buf[0x4500] = 0x01;
+
+    // 1. Function 0x1000: split-constant `lea rax, [rip + (0x1080 - 0x40)]; lea rax, [rax + 0x40]; jmp rax`
+    //    -> targets 0x1080.
+    let mut c1 = Vec::new();
+    emit_lea_rip(&mut c1, base64 + 0x1000, 0 /* rax */, base64 + 0x1040);
+    c1.extend_from_slice(&[0x48, 0x8D, 0x40, 0x40]); // lea rax, [rax + 0x40]
+    c1.extend_from_slice(&[0xFF, 0xE0]); // jmp rax
+    buf[0x1000..0x1000 + c1.len()].copy_from_slice(&c1);
+    buf[0x1080..0x1086].copy_from_slice(&[0xB8, 0x11, 0, 0, 0, 0xC3]);
+
+    // 2. Function 0x1200: `lea rax, [rip + 1]; ret; mov eax, 0x22; ret`
+    //    Continuation sits at 0x1208 immediately after `0xC3` (`ret`) inside the same `.pdata` fn.
+    let mut c2 = Vec::new();
+    emit_lea_rip(&mut c2, base64 + 0x1200, 0 /* rax */, base64 + 0x1208);
+    c2.push(0xC3); // ret (at 0x1207)
+    assert_eq!(c2.len(), 8);
+    c2.extend_from_slice(&[0xB8, 0x22, 0, 0, 0, 0xC3]); // continuation at 0x1208
+    buf[0x1200..0x1200 + c2.len()].copy_from_slice(&c2);
+
+    // 3. Function 0x1400: `call 0x1480; jmp rax; nop; mov eax, 0x33; ret`
+    //    Continuation sits at 0x1407 right after the 1-insn `jmp rax` block at 0x1405.
+    let mut c3 = Vec::new();
+    let call_rel = (0x1480i64 - 0x1405i64) as i32;
+    c3.push(0xE8);
+    c3.extend_from_slice(&call_rel.to_le_bytes());
+    c3.extend_from_slice(&[0xFF, 0xE0]); // jmp rax (1-insn block @ 0x1405)
+    c3.extend_from_slice(&[0x90, 0xB8, 0x33, 0, 0, 0, 0xC3]); // continuation @ 0x1407
+    buf[0x1400..0x1400 + c3.len()].copy_from_slice(&c3);
+    buf[0x1480..0x1481].copy_from_slice(&[0xC3]); // dummy helper
+
+    let mut bc = Box::new(BlockCache::new());
+    let (ips, _) = unsafe { discover(&mut *bc, base, pe.len, &[0x1000, 0x1200, 0x1400], 8) };
+    assert!(
+        ips.contains(&(base64 + 0x1080)),
+        "missing split-constant `jmp rax` target 0x1080"
+    );
+    assert!(
+        ips.contains(&(base64 + 0x1208)),
+        "missing intra-function `lea [rip+disp]` continuation 0x1208"
+    );
+    assert!(
+        ips.contains(&(base64 + 0x1407)),
+        "missing `call; jmp rax` continuation 0x1407"
+    );
+}
+
+/// Many already-cached replayed callbacks must NOT dilute a small number of real uncached
+/// `profile/*.tsv` misses below `bg_job`'s rebuild threshold.
+#[test]
+fn aot_bg_job_not_diluted_by_cached_replayed_callbacks() {
+    use super::callbacks::{clear_runtime_callbacks_for_test, flush_runtime_callbacks};
+
+    let dir = test_dir("bg-no-dilution");
+    let prev_aot_dir = std::env::var_os("PORT_AOT_DIR");
+    let prev_aw2_dir = std::env::var_os("AW2_DLL_AOT_DIR");
+    std::env::set_var("PORT_AOT_DIR", &dir);
+    std::env::remove_var("AW2_DLL_AOT_DIR");
+    clear_runtime_callbacks_for_test();
+
+    let mut pe = TestMappedBuf::alloc(0x4000, 0x2_4230_0000);
+    let base = pe.base();
+    let base64 = base as u64;
+    let buf = pe.as_slice_mut();
+    init_synth_pe(buf, base64, 0x1000, 0x1000, 0x2000, 0x3000, 0x1000, None, None);
+
+    // Populate 64 already-cached callback blocks at 0x1000 + i*0x10, plus 2 uncached misses
+    // at 0x1800 and 0x1810.
+    let mut loaded_ips = Vec::with_capacity(64);
+    for i in 0..64u32 {
+        let rva = 0x1000 + i * 0x10;
+        buf[rva as usize..rva as usize + 6].copy_from_slice(&[0xB8, i as u8, 0, 0, 0, 0xC3]);
+        loaded_ips.push(base64 + rva as u64);
+    }
+    buf[0x1800..0x1806].copy_from_slice(&[0xB8, 99, 0, 0, 0, 0xC3]);
+    buf[0x1810..0x1816].copy_from_slice(&[0xB8, 100, 0, 0, 0, 0xC3]);
+
+    let mod_name = "bg_no_dilution_test.dll";
+    module_mapped(mod_name, base, pe.len);
+    let key = unsafe { module_key(base, pe.len) };
+
+    // Persist 64 already-cached callbacks into `callbacks/*.tsv`.
+    for &ip in &loaded_ips {
+        assert!(record_runtime_callback(ip, CallbackKind::GenericCallback));
+    }
+    flush_runtime_callbacks();
+
+    // Without any uncached profile misses, all 64 callbacks are already in `loaded_ips` -> None.
+    assert!(bg_job(mod_name, base, pe.len, key, Some(&loaded_ips)).is_none());
+
+    // Now persist 2 uncached AOT misses into `profile/<mod>-<hash>.tsv`. Together with 64 cached
+    // callbacks, diluted ratio would be 2/66 = 3% (< 10%), but separated ratio is 2/2 = 100% -> Some.
+    let pfile = super::format::profile_file(mod_name, &key.image_hash);
+    std::fs::create_dir_all(pfile.parent().unwrap()).unwrap();
+    std::fs::write(&pfile, "0x1800\t1\n0x1810\t1\n").unwrap();
+
+    let job = bg_job(mod_name, base, pe.len, key, Some(&loaded_ips));
+    assert!(
+        job.is_some(),
+        "2 uncached profile misses must schedule a background rebuild even with 64 cached callbacks"
+    );
+
+    if let Ok(mut m) = MAPPED.lock() {
+        m.retain(|x| x.name != mod_name);
+    }
+    clear_runtime_callbacks_for_test();
+    match prev_aot_dir {
+        Some(v) => std::env::set_var("PORT_AOT_DIR", v),
+        None => std::env::remove_var("PORT_AOT_DIR"),
+    }
+    match prev_aw2_dir {
+        Some(v) => std::env::set_var("AW2_DLL_AOT_DIR", v),
+        None => std::env::remove_var("AW2_DLL_AOT_DIR"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

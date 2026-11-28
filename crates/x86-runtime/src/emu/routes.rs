@@ -45,6 +45,7 @@ pub fn resolve_host_callable(va_or_addr: u64) -> Option<usize> {
                     let slot = (m as i64).wrapping_add(6).wrapping_add(disp) as usize;
                     if slot >= img_lo
                         && slot.saturating_add(8) <= img_hi
+                        && !crate::exe::is_delay_import_iat_slot(slot)
                         && win32_rt::kernel32::memory::is_speculative_read_safe(slot, 8)
                     {
                         let target = rd::<u64>(slot);
