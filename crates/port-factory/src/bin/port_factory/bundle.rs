@@ -179,16 +179,8 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
         pso_opts.verify = verify_pso;
         pso_opts.runner_override = Some(runner);
         let rep = run_pso_prewarm(&pso_opts)?;
-        let ok = rep.verification_passed() && rep.runner_exit_code == 0;
-        let code = if ok {
-            exit_codes::OK
-        } else if !rep.verification_passed() {
-            exit_codes::VERIFICATION_FAILED
-        } else {
-            rep.runner_exit_code
-        };
+        let (code, err_msg) = rep.exit_status(false);
         if json {
-            let err_msg = (!ok).then(|| "PSO prewarm or archive verification failed".to_string());
             return Ok(emit_json(&JsonEnvelope::with_status(
                 "aot-prewarm",
                 code,
@@ -197,6 +189,9 @@ pub fn cmd_aot_prewarm(args: &[String]) -> Result<i32> {
             )));
         }
         print!("{}", format_pso_prewarm_report(&rep));
+        if let Some(ref msg) = err_msg {
+            eprintln!("Error: {msg}");
+        }
         return Ok(code);
     }
     Ok(exit_codes::OK)
@@ -278,31 +273,9 @@ pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
     }
 
     let rep = run_pso_prewarm(&opts)?;
-    let blob_errors: usize = rep
-        .manifest_summaries
-        .iter()
-        .map(|m| m.missing_blobs + m.corrupt_blobs)
-        .sum();
-    let failed_verify = !rep.verification_passed();
-    let failed_blobs = opts.verify_blob_hashes && blob_errors > 0;
-    let code = if failed_verify || failed_blobs {
-        exit_codes::VERIFICATION_FAILED
-    } else if rep.runner_exit_code != 0 {
-        rep.runner_exit_code
-    } else {
-        exit_codes::OK
-    };
+    let (code, err_msg) = rep.exit_status(opts.verify_blob_hashes);
 
     if json {
-        let err_msg = if failed_verify {
-            Some("PSO archive cache verification reported misses or compiles".to_string())
-        } else if failed_blobs {
-            Some(format!("PSO manifest has {blob_errors} missing/corrupt blob(s)"))
-        } else if rep.runner_exit_code != 0 {
-            Some(format!("port-runner exited with code {}", rep.runner_exit_code))
-        } else {
-            None
-        };
         return Ok(emit_json(&JsonEnvelope::with_status(
             "pso-prewarm",
             code,
@@ -311,6 +284,9 @@ pub fn cmd_pso_prewarm(args: &[String]) -> Result<i32> {
         )));
     }
     print!("{}", format_pso_prewarm_report(&rep));
+    if let Some(ref msg) = err_msg {
+        eprintln!("Error: {msg}");
+    }
     Ok(code)
 }
 

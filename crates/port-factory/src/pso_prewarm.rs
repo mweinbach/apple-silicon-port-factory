@@ -20,7 +20,7 @@ use dxil_metal::pso_manifest::{
 use port_manifest::GameManifest;
 
 use crate::bundle_common::{find_or_build_host_port_runner, find_or_build_release_binary};
-use crate::json_output::{JsonObj, JsonValue};
+use crate::json_output::{exit_codes, JsonObj, JsonValue};
 use crate::vfs::WinFs;
 
 /// Options for [`run_pso_prewarm`].
@@ -131,6 +131,66 @@ impl PsoPrewarmReport {
         match &self.runner {
             Some(r) if r.verify_ran => r.verify_passed,
             _ => true,
+        }
+    }
+
+    /// Reported `(tier1_failed, pso_failed)` counts from the offline prewarm runner.
+    pub fn prewarm_failures(&self) -> (usize, usize) {
+        self.runner
+            .as_ref()
+            .map(|r| (r.tier1_failed, r.pso_failed))
+            .unwrap_or((0, 0))
+    }
+
+    /// True when offline prewarming reported zero Tier-1 shader and zero Metal 4 PSO failures.
+    pub fn prewarm_succeeded(&self) -> bool {
+        let (t1, pso) = self.prewarm_failures();
+        t1 == 0 && pso == 0
+    }
+
+    /// Computes the canonical CLI exit code and optional error message for `pso-prewarm` and
+    /// `aot-prewarm --with-pso-prewarm`, failing on verification misses, blob integrity errors,
+    /// Tier-1/PSO compilation failures, or non-zero runner exit codes.
+    pub fn exit_status(&self, verify_blob_hashes: bool) -> (i32, Option<String>) {
+        let blob_errors: usize = self
+            .manifest_summaries
+            .iter()
+            .map(|m| m.missing_blobs + m.corrupt_blobs)
+            .sum();
+        let failed_verify = !self.verification_passed();
+        let failed_blobs = verify_blob_hashes && blob_errors > 0;
+        let (t1_failed, pso_failed) = self.prewarm_failures();
+        let failed_prewarm = t1_failed > 0 || pso_failed > 0;
+
+        if failed_verify {
+            (
+                exit_codes::VERIFICATION_FAILED,
+                Some("PSO archive cache verification reported misses or compiles".to_string()),
+            )
+        } else if failed_blobs {
+            (
+                exit_codes::VERIFICATION_FAILED,
+                Some(format!("PSO manifest has {blob_errors} missing/corrupt blob(s)")),
+            )
+        } else if failed_prewarm {
+            let code = if self.runner_exit_code != 0 {
+                self.runner_exit_code
+            } else {
+                exit_codes::RUNTIME_ERROR
+            };
+            (
+                code,
+                Some(format!(
+                    "shader/PSO prewarm reported {t1_failed} Tier-1 and {pso_failed} PSO failure(s)"
+                )),
+            )
+        } else if self.runner_exit_code != 0 {
+            (
+                self.runner_exit_code,
+                Some(format!("port-runner exited with code {}", self.runner_exit_code)),
+            )
+        } else {
+            (exit_codes::OK, None)
         }
     }
 
@@ -1579,5 +1639,39 @@ mod tests {
         assert!(lines[1].contains("--verify-pso-cache"), "{}", lines[1]);
         assert!(lines[1].contains(&format!("SC={}", dst_dir.display())), "{}", lines[1]);
         assert!(lines[1].contains("FB=|"), "expected empty fallback during verify: {}", lines[1]);
+    }
+
+    #[test]
+    fn exit_status_fails_on_tier1_or_pso_compile_failures() {
+        let mut rep = PsoPrewarmReport::default();
+        rep.runner = Some(RunnerPrewarmStats {
+            tier1_total: 4,
+            tier1_compiled: 4,
+            pso_total: 4,
+            pso_compiled: 4,
+            ..Default::default()
+        });
+        assert!(rep.prewarm_succeeded());
+        assert_eq!(rep.exit_status(false), (exit_codes::OK, None));
+
+        // Even if the child runner exited 0 and `--verify` was not passed, non-zero compile
+        // failure counters must produce a failing exit code and error message.
+        rep.runner.as_mut().unwrap().tier1_failed = 2;
+        assert!(!rep.prewarm_succeeded());
+        let (code, msg) = rep.exit_status(false);
+        assert_eq!(code, exit_codes::RUNTIME_ERROR);
+        assert!(msg.as_deref().unwrap_or("").contains("2 Tier-1"));
+
+        rep.runner.as_mut().unwrap().tier1_failed = 0;
+        rep.runner.as_mut().unwrap().pso_failed = 3;
+        let (code, msg) = rep.exit_status(false);
+        assert_eq!(code, exit_codes::RUNTIME_ERROR);
+        assert!(msg.as_deref().unwrap_or("").contains("3 PSO"));
+
+        // Strict verification failures keep VERIFICATION_FAILED precedence.
+        rep.runner.as_mut().unwrap().verify_ran = true;
+        rep.runner.as_mut().unwrap().verify_passed = false;
+        let (code, _) = rep.exit_status(false);
+        assert_eq!(code, exit_codes::VERIFICATION_FAILED);
     }
 }

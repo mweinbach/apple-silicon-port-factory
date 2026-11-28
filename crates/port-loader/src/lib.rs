@@ -1391,11 +1391,14 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
             }
             rep.verified = Some(ver);
         }
+        let prewarm_failed = args.prewarm_shaders && (rep.tier1_failed > 0 || rep.pso_failed > 0);
         let verify_ok = rep.verified.as_ref().is_none_or(|v| v.passed());
-        let exit_code = if verify_ok {
-            run_limits::exit_codes::OK
-        } else {
+        let exit_code = if !verify_ok {
             run_limits::exit_codes::VERIFICATION_FAILED
+        } else if prewarm_failed {
+            run_limits::exit_codes::RUNTIME_ERROR
+        } else {
+            run_limits::exit_codes::OK
         };
         if args.json {
             #[cfg(feature = "cli")]
@@ -1438,7 +1441,16 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                             .build(),
                     );
                 }
-                let err_msg = (!verify_ok).then(|| "PSO archive cache verification reported misses or compiles".to_string());
+                let err_msg = if !verify_ok {
+                    Some("PSO archive cache verification reported misses or compiles".to_string())
+                } else if prewarm_failed {
+                    Some(format!(
+                        "shader/PSO prewarm reported {} Tier-1 and {} PSO failure(s)",
+                        rep.tier1_failed, rep.pso_failed
+                    ))
+                } else {
+                    None
+                };
                 run_limits::write_json_stdout(
                     &JsonEnvelope::with_status("port-runner", exit_code, obj.build(), err_msg)
                         .to_json_pretty(),

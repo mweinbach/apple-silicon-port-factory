@@ -1504,10 +1504,15 @@ fn package_macos_game_bundle(
                 if let Some(ref r) = rep.runner {
                     host_pso_prewarmed = r.pso_compiled;
                     shaders_converted += r.tier1_new_compiles;
-                    if r.pso_failed > 0 {
+                    if r.tier1_failed > 0 || r.pso_failed > 0 {
                         warnings.push(format!(
-                            "host PSO prewarm compiled {}/{} recipe(s) ({} failed)",
-                            r.pso_compiled, r.pso_total, r.pso_failed
+                            "host PSO prewarm compiled {}/{} Tier-1 ({} failed) and {}/{} PSO(s) ({} failed)",
+                            r.tier1_compiled,
+                            r.tier1_total,
+                            r.tier1_failed,
+                            r.pso_compiled,
+                            r.pso_total,
+                            r.pso_failed
                         ));
                     }
                 }

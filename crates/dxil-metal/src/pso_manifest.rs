@@ -904,7 +904,8 @@ pub fn export_portable_manifests(
     }
     std::fs::create_dir_all(dst_dir).map_err(|e| format!("{}: {e}", dst_dir.display()))?;
 
-    let mut seen_recipes = HashSet::new();
+    let mut exported_recipes = HashSet::new();
+    let mut skipped_recipes = HashSet::new();
     let mut copied_blobs: HashMap<u128, u64> = HashMap::new();
     let mut written_entries: Vec<PsoManifestEntry> = Vec::new();
     let mut records_buf = Vec::new();
@@ -912,26 +913,35 @@ pub fn export_portable_manifests(
 
     for m in &manifests {
         for entry in &m.entries {
-            if !seen_recipes.insert(entry.key) {
+            if exported_recipes.contains(&entry.key) || skipped_recipes.contains(&entry.key) {
                 continue;
             }
             let hashes = entry.recipe.blob_hashes();
             let mut blobs_to_copy: Vec<(u128, Vec<u8>)> = Vec::new();
             let mut all_ok = true;
             for h in hashes {
-                if copied_blobs.contains_key(&h) {
+                if copied_blobs.contains_key(&h)
+                    || blobs_to_copy.iter().any(|(existing, _)| *existing == h)
+                {
                     continue;
                 }
-                match m.read_blob(h) {
-                    Ok(bytes) => blobs_to_copy.push((h, bytes)),
-                    Err(_) => {
+                let resolved = m.read_blob(h).ok().or_else(|| {
+                    manifests.iter().find_map(|other| {
+                        (!std::ptr::eq(other, m))
+                            .then(|| other.read_blob(h).ok())
+                            .flatten()
+                    })
+                });
+                match resolved {
+                    Some(bytes) => blobs_to_copy.push((h, bytes)),
+                    None => {
                         all_ok = false;
                         break;
                     }
                 }
             }
             if !all_ok {
-                report.recipes_skipped_missing_blobs += 1;
+                skipped_recipes.insert(entry.key);
                 continue;
             }
             for (h, bytes) in blobs_to_copy {
@@ -945,9 +955,11 @@ pub fn export_portable_manifests(
             let payload = encode_recipe(&entry.recipe);
             records_buf.extend_from_slice(&encode_framed_payload(&payload));
             written_entries.push(entry.clone());
+            exported_recipes.insert(entry.key);
             report.recipes_written += 1;
         }
     }
+    report.recipes_skipped_missing_blobs = skipped_recipes.len();
 
     let records_dst = dst_dir.join(RECORDS_FILE);
     crate::cache::write_atomic(&records_dst, &records_buf)
@@ -1153,6 +1165,79 @@ mod tests {
         assert_eq!(exp_sum.corrupt_blobs, 0);
         assert_eq!(exp_sum.content_digest, exp.content_digest);
         assert_ne!(exp.content_digest, 0);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_portable_manifests_recovers_recipe_from_later_complete_manifest() {
+        let root = std::env::temp_dir().join(format!(
+            "dxil_pso_manifest_merge_recover_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let src1 = root.join("src1");
+        let src2 = root.join("src2");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(&src1).unwrap();
+        std::fs::create_dir_all(&src2).unwrap();
+
+        let b_rs = b"RTS0_MERGE_RS";
+        let b_cs1 = b"DXBC_MERGE_CS1";
+        let b_cs2 = b"DXBC_MERGE_CS2";
+        let h_rs = hash128(b_rs);
+        let h_cs1 = hash128(b_cs1);
+        let h_cs2 = hash128(b_cs2);
+        let h_missing = hash128(b"NEVER_PRESENT");
+
+        // src1 has corrupt cs1, missing cs2, and a truly missing recipe (duplicated twice).
+        write_atomic_once(&blob_path(&src1, h_rs), b_rs).unwrap();
+        write_atomic_once(&blob_path(&src1, h_cs1), b"CORRUPT_BYTES").unwrap();
+
+        // src2 has valid cs1 (with duplicate recipe1) and valid cs2 (even without repeating recipe2).
+        write_atomic_once(&blob_path(&src2, h_rs), b_rs).unwrap();
+        write_atomic_once(&blob_path(&src2, h_cs1), b_cs1).unwrap();
+        write_atomic_once(&blob_path(&src2, h_cs2), b_cs2).unwrap();
+
+        let recipe1 = PsoRecipe::Compute {
+            rs_hash: h_rs,
+            cs_hash: h_cs1,
+            pin_tg: true,
+            immut_opt: true,
+        };
+        let recipe2 = PsoRecipe::Compute {
+            rs_hash: h_rs,
+            cs_hash: h_cs2,
+            pin_tg: false,
+            immut_opt: true,
+        };
+        let recipe_missing = PsoRecipe::Compute {
+            rs_hash: h_rs,
+            cs_hash: h_missing,
+            pin_tg: false,
+            immut_opt: false,
+        };
+
+        let mut rec1 = Vec::new();
+        for r in [&recipe1, &recipe2, &recipe_missing, &recipe_missing] {
+            rec1.extend_from_slice(&encode_framed_payload(&encode_recipe(r)));
+        }
+        std::fs::write(src1.join(RECORDS_FILE), &rec1).unwrap();
+
+        let rec2 = encode_framed_payload(&encode_recipe(&recipe1));
+        std::fs::write(src2.join(RECORDS_FILE), &rec2).unwrap();
+
+        let exp = export_portable_manifests(&[src1, src2], &dst).unwrap();
+        assert_eq!(exp.recipes_written, 2, "both recipe1 and recipe2 must be recovered");
+        assert_eq!(exp.recipes_skipped_missing_blobs, 1, "unique missing recipe counted once");
+        assert_eq!(exp.blobs_copied, 3);
+
+        let exported = PortablePsoManifest::load(&dst).unwrap();
+        let sum = exported.inspect(true);
+        assert_eq!(sum.unique_recipes, 2);
+        assert_eq!(sum.present_blobs, 3);
+        assert_eq!(sum.missing_blobs, 0);
+        assert_eq!(sum.corrupt_blobs, 0);
 
         let _ = std::fs::remove_dir_all(&root);
     }
