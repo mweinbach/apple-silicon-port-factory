@@ -361,7 +361,7 @@ fn park_on_addr(
     }
 }
 
-/// Wake one waiter parked on `key` (FIFO from `head`, used for locks).
+/// Wake one waiter parked on `key` (FIFO from `head`, used for locks and `WakeByAddressSingle`).
 #[inline]
 fn unpark_one_fifo(key: usize) {
     std::sync::atomic::fence(SeqCst);
@@ -369,6 +369,9 @@ fn unpark_one_fifo(key: usize) {
     if b.waiters.load(SeqCst) == 0 {
         return;
     }
+    // Defer async `TerminateThread` across both removal and `unpark()` so unlocking
+    // `b.lock` cannot `pthread_exit` and strand an already-unlinked waiter asleep.
+    let _term_defer = crate::thread::TerminateDeferGuard::enter();
     let mut woke: Option<Arc<Parker>> = None;
     b.lock.lock();
     let mut cur = unsafe { *b.head.get() };
@@ -386,31 +389,6 @@ fn unpark_one_fifo(key: usize) {
     }
 }
 
-/// Wake one waiter parked on `key` (LIFO from `tail` for warm worker-pool caches).
-#[inline]
-fn unpark_one_lifo(key: usize) {
-    std::sync::atomic::fence(SeqCst);
-    let b = &WAIT_TABLE[bucket_of(key)];
-    if b.waiters.load(SeqCst) == 0 {
-        return;
-    }
-    let mut woke: Option<Arc<Parker>> = None;
-    b.lock.lock();
-    let mut cur = unsafe { *b.tail.get() };
-    while !cur.is_null() {
-        let prev = unsafe { (*cur).prev };
-        if unsafe { (*cur).key } == key {
-            woke = Some(unsafe { b.pop_node_locked(cur, UNPARK_DEFAULT) });
-            break;
-        }
-        cur = prev;
-    }
-    b.lock.unlock();
-    if let Some(p) = woke {
-        p.unpark();
-    }
-}
-
 /// Wake all waiters parked on `key` (LIFO unpark order for warm cache locality).
 #[inline]
 fn unpark_all_key(key: usize) {
@@ -419,6 +397,9 @@ fn unpark_all_key(key: usize) {
     if b.waiters.load(SeqCst) == 0 {
         return;
     }
+    // Defer async `TerminateThread` across both removal and `unpark_all()` so unlocking
+    // `b.lock` cannot `pthread_exit` and strand already-unlinked waiters asleep.
+    let _term_defer = crate::thread::TerminateDeferGuard::enter();
     let mut batch = SyncWakeBatch::new();
     b.lock.lock();
     let mut cur = unsafe { *b.tail.get() };
@@ -861,6 +842,7 @@ unsafe fn srw_wake(lock: AtomicWord) {
     // for `key` and clear both `SRW_PARKED` and `SRW_WAITING_WRITER`.
     let key = lock.addr();
     let b = &WAIT_TABLE[bucket_of(key)];
+    let _term_defer = crate::thread::TerminateDeferGuard::enter();
     let mut batch = SyncWakeBatch::new();
     b.lock.lock();
 
@@ -1068,13 +1050,20 @@ unsafe fn cv_wait(
 
     let dl = park::deadline_from_ms(ms);
     let cv_bucket = &WAIT_TABLE[bucket_of(cv as usize)];
-    if park::spin_enabled() && try_claim_spinner(&cv_bucket.spinners) {
-        let hit = park::spin_until_ticks(dl, u64::MAX, || (word.load(Acquire) >> CV_SEQ_SHIFT) != seq0);
-        cv_bucket.spinners.fetch_sub(1, Release);
-        if hit {
-            word.fetch_sub(CV_ACTIVE_INC, Release);
-            reacquire(false);
-            return TRUE;
+    if park::spin_enabled() {
+        let _spin_defer = crate::thread::TerminateDeferGuard::enter();
+        if try_claim_spinner(&cv_bucket.spinners) {
+            let hit = park::spin_until_ticks(dl, u64::MAX, || {
+                (word.load(Acquire) >> CV_SEQ_SHIFT) != seq0
+                    || crate::thread::is_current_terminate_requested()
+            });
+            cv_bucket.spinners.fetch_sub(1, Release);
+            drop(_spin_defer);
+            if hit {
+                word.fetch_sub(CV_ACTIVE_INC, Release);
+                reacquire(false);
+                return TRUE;
+            }
         }
     }
 
@@ -1196,6 +1185,7 @@ pub unsafe extern "win64" fn WakeConditionVariable(cv: *mut c_void) {
         return;
     }
 
+    let _term_defer = crate::thread::TerminateDeferGuard::enter();
     let mut woke: Option<Arc<Parker>> = None;
     cv_b.lock.lock();
     let mut cur = *cv_b.tail.get();
@@ -1273,6 +1263,7 @@ pub unsafe extern "win64" fn WakeAllConditionVariable(cv: *mut c_void) {
         return;
     }
 
+    let _term_defer = crate::thread::TerminateDeferGuard::enter();
     let mut batch = SyncWakeBatch::new();
     cv_b.lock.lock();
 
@@ -1657,11 +1648,17 @@ pub unsafe extern "win64" fn WaitOnAddress(addr: *mut c_void, cmp: *const c_void
     }
     let dl = park::deadline_from_ms(ms);
     let b = &WAIT_TABLE[bucket_of(addr as usize)];
-    if park::spin_enabled() && try_claim_spinner(&b.spinners) {
-        let hit = park::spin_until_ticks(dl, u64::MAX, || !mem_equal(addr, cmp, size));
-        b.spinners.fetch_sub(1, Release);
-        if hit {
-            return TRUE;
+    if park::spin_enabled() {
+        let _spin_defer = crate::thread::TerminateDeferGuard::enter();
+        if try_claim_spinner(&b.spinners) {
+            let hit = park::spin_until_ticks(dl, u64::MAX, || {
+                !mem_equal(addr, cmp, size) || crate::thread::is_current_terminate_requested()
+            });
+            b.spinners.fetch_sub(1, Release);
+            drop(_spin_defer);
+            if hit {
+                return TRUE;
+            }
         }
     }
     let r = park_on_addr(addr as usize, TOKEN_DEFAULT, 0, dl, false, || {
@@ -1675,9 +1672,10 @@ pub unsafe extern "win64" fn WaitOnAddress(addr: *mut c_void, cmp: *const c_void
 }
 
 pub unsafe extern "win64" fn WakeByAddressSingle(addr: *mut c_void) {
-    // `unpark_one_lifo` issues a `SeqCst` fence before reading `bucket.waiters`
+    // Per Windows docs, WakeByAddressSingle wakes the first thread to wait (FIFO).
+    // `unpark_one_fifo` issues a `SeqCst` fence before reading `bucket.waiters`
     // and skips locking/syscalls entirely when no waiter is parked in the bucket.
-    unpark_one_lifo(addr as usize);
+    unpark_one_fifo(addr as usize);
 }
 
 pub unsafe extern "win64" fn WakeByAddressAll(addr: *mut c_void) {
@@ -2771,6 +2769,8 @@ mod tests {
             let lock = Arc::new(AtomicUsize::new(0));
             let cv_box = Box::new(AtomicUsize::new(0));
             let cv_raw = Box::into_raw(cv_box);
+            let cv_b = &WAIT_TABLE[bucket_of(cv_raw as usize)];
+            let base_waiters = cv_b.waiters.load(Acquire);
             let ready = Arc::new(AtomicUsize::new(0));
             let done = Arc::new(AtomicBool::new(false));
             const WAITERS: usize = 8;
@@ -2801,10 +2801,12 @@ mod tests {
             unsafe {
                 let lp = &*lock as *const AtomicUsize as *mut c_void;
                 let cvp = cv_raw as *mut c_void;
-                // Wait until all 8 waiters are parked in WAIT_TABLE on `cv`.
+                // Wait until all 8 waiters are actually linked in WAIT_TABLE on `cv`
+                // (not merely past `CV_PARKED_INC` before `park_on_addr`).
                 let dl = Instant::now() + Duration::from_secs(5);
                 while ready.load(Acquire) < WAITERS
                     || (((*cv_raw).load(Acquire) & CV_PARKED_MASK) >> CV_PARKED_SHIFT) < WAITERS
+                    || cv_b.waiters.load(Acquire) < base_waiters + WAITERS as u32
                 {
                     assert!(Instant::now() < dl, "waiters did not park on CV");
                     std::thread::sleep(Duration::from_micros(50));
@@ -2892,7 +2894,16 @@ mod tests {
             bar.wait();
             unsafe {
                 let p = p_base as *mut c_void;
-                for step in 1u64..=300 {
+                let dl = Instant::now() + Duration::from_secs(5);
+                let mut step = 1u64;
+                // Run at least 300 updates and keep driving until waiters actually observe
+                // progress (zero-waiter WakeByAddress* is fast enough to finish 300 steps
+                // before peer threads leave `Barrier::wait()`).
+                while step <= 300 || progress.load(Acquire) < 8 {
+                    assert!(
+                        Instant::now() < dl,
+                        "WaitOnAddress size={sz} off={off} made no progress after {step} steps"
+                    );
                     // Alternate monotonic updates and rapid ABA (val -> 0 -> val) flips.
                     let val = if step % 5 == 0 { 0u64 } else { step };
                     match sz {
@@ -2906,6 +2917,10 @@ mod tests {
                     } else {
                         WakeByAddressSingle(p);
                     }
+                    if step % 32 == 0 {
+                        std::thread::yield_now();
+                    }
+                    step += 1;
                 }
                 stop.store(true, Release);
                 // Final flip + WakeByAddressAll guarantees no waiter can hang.
@@ -3141,5 +3156,174 @@ mod tests {
             h2.join().unwrap();
             assert_eq!(b.waiters.load(Acquire), 0);
         }
+    }
+
+    #[test]
+    fn wake_by_address_single_wakes_waiters_in_fifo_order() {
+        use std::sync::mpsc;
+
+        let cell = Arc::new(AtomicU32::new(0));
+        let key = &*cell as *const AtomicU32 as usize;
+        let b = &WAIT_TABLE[bucket_of(key)];
+        let base_waiters = b.waiters.load(Acquire);
+
+        const N: usize = 4;
+        let (tx, rx) = mpsc::channel();
+        let mut hs = Vec::with_capacity(N);
+
+        // Enqueue waiters one by one so their order in `WAIT_TABLE` is strictly 0, 1, 2, 3.
+        for id in 0..N {
+            let cell_w = Arc::clone(&cell);
+            let tx_w = tx.clone();
+            hs.push(std::thread::spawn(move || unsafe {
+                let cmp = 0u32;
+                assert_eq!(
+                    WaitOnAddress(
+                        &*cell_w as *const AtomicU32 as *mut c_void,
+                        &cmp as *const u32 as *const c_void,
+                        4,
+                        5_000,
+                    ),
+                    TRUE
+                );
+                tx_w.send(id).unwrap();
+                crate::teb::uninstall();
+            }));
+            let dl = Instant::now() + Duration::from_secs(2);
+            while b.waiters.load(Acquire) < base_waiters + (id as u32) + 1 {
+                assert!(Instant::now() < dl, "waiter {id} did not park in WAIT_TABLE");
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
+
+        // Flip cell so each woken waiter exits immediately, then wake strictly one at a time.
+        cell.store(1, Release);
+        let mut woken = Vec::with_capacity(N);
+        for step in 0..N {
+            unsafe { WakeByAddressSingle(&*cell as *const AtomicU32 as *mut c_void) };
+            let got = rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_else(|_| panic!("step {step}: WakeByAddressSingle did not wake a waiter"));
+            woken.push(got);
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+        assert_eq!(woken, vec![0, 1, 2, 3], "WakeByAddressSingle must wake waiters in FIFO order");
+        assert_eq!(b.waiters.load(Acquire), base_waiters);
+    }
+
+    #[test]
+    fn terminate_thread_during_wake_still_delivers_unpark() {
+        // Reproduce the unlock-before-notify TerminateThread window:
+        // Hold `b.lock` while a guest waker thread enters `WakeByAddressAll`, deliver
+        // `TerminateThread` while the waker is inside the wake critical section, then
+        // release `b.lock`. The waker must NOT `pthread_exit` on `b.lock.unlock()` before
+        // calling `batch.unpark_all()`, so the infinite waiter wakes cleanly.
+        let mut exercised = 0u32;
+        for round in 0u32..24 {
+            let cell = Arc::new(AtomicU32::new(0));
+            let key = &*cell as *const AtomicU32 as usize;
+            let b = &WAIT_TABLE[bucket_of(key)];
+
+            let cell_waiter = Arc::clone(&cell);
+            let waiter_done = Arc::new(AtomicBool::new(false));
+            let wd_w = Arc::clone(&waiter_done);
+            let waiter = std::thread::spawn(move || unsafe {
+                let cmp = 0u32;
+                while cell_waiter.load(Acquire) == 0 {
+                    assert_eq!(
+                        WaitOnAddress(
+                            &*cell_waiter as *const AtomicU32 as *mut c_void,
+                            &cmp as *const u32 as *const c_void,
+                            4,
+                            INFINITE,
+                        ),
+                        TRUE
+                    );
+                }
+                wd_w.store(true, Release);
+                crate::teb::uninstall();
+            });
+
+            let dl = Instant::now() + Duration::from_secs(2);
+            while b.waiters.load(Acquire) == 0 {
+                assert!(Instant::now() < dl, "round {round}: waiter did not park");
+                std::thread::sleep(Duration::from_micros(50));
+            }
+
+            // Hold `b.lock` so the waker blocks on `b.lock.lock()` inside `unpark_all_key`
+            // after entering its outer `TerminateDeferGuard`.
+            let waker_entered = Arc::new(AtomicBool::new(false));
+            let we_w = Arc::clone(&waker_entered);
+            let cell_waker = Arc::clone(&cell);
+            b.lock.lock();
+            cell.store(1, Release);
+            let waker_obj = crate::thread::spawn(
+                Box::new(move || unsafe {
+                    we_w.store(true, Release);
+                    WakeByAddressAll(&*cell_waker as *const AtomicU32 as *mut c_void);
+                    0x9999_9999u32
+                }),
+                64 * 1024,
+                false,
+                false,
+            )
+            .expect("spawn waker thread");
+
+            let dl_e = Instant::now() + Duration::from_secs(2);
+            while !waker_entered.load(Acquire) {
+                assert!(Instant::now() < dl_e, "round {round}: waker did not start");
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            // Give the waker time to enter `unpark_all_key` and block on `b.lock.lock()`.
+            std::thread::sleep(Duration::from_millis(5));
+
+            // Deliver TerminateThread from a helper thread while `b.lock` is still held.
+            let waker_for_term = Arc::clone(&waker_obj);
+            let term_h = std::thread::spawn(move || {
+                crate::thread::terminate_thread(&waker_for_term, 0xBEEF_0000 + round)
+            });
+            std::thread::sleep(Duration::from_millis(4));
+
+            // Release `b.lock`: if the waker entered `unpark_all_key`, it pops the waiter,
+            // unlocks `b.lock` WITHOUT exiting early, calls `batch.unpark_all()`, and exits
+            // when its outer `TerminateDeferGuard` drops.
+            b.lock.unlock();
+
+            assert!(term_h.join().unwrap(), "round {round}: terminate_thread failed");
+            let dl_exit = Instant::now() + Duration::from_secs(2);
+            while waker_obj.exit_code().is_none() {
+                assert!(Instant::now() < dl_exit, "round {round}: waker did not exit");
+                std::thread::sleep(Duration::from_micros(50));
+            }
+
+            if b.waiters.load(Acquire) == 0 {
+                // Waker definitely ran `unpark_all_key` and popped the node from `WAIT_TABLE`.
+                // Verify it also completed `batch.unpark_all()` before exiting on termination.
+                assert_eq!(waker_obj.exit_code(), Some(0xBEEF_0000 + round));
+                let dl_w = Instant::now() + Duration::from_secs(2);
+                while !waiter_done.load(Acquire) {
+                    assert!(
+                        Instant::now() < dl_w,
+                        "round {round}: infinite waiter stranded after waker popped it and was terminated"
+                    );
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                exercised += 1;
+            } else {
+                // Scheduler jitter: SIGUSR1 killed waker before entering `unpark_all_key`.
+                unsafe { WakeByAddressAll(&*cell as *const AtomicU32 as *mut c_void) };
+            }
+            waiter.join().unwrap();
+            assert_eq!(b.waiters.load(Acquire), 0);
+            if exercised >= 4 {
+                break;
+            }
+        }
+        assert!(
+            exercised >= 4,
+            "expected at least 4 terminated-during-wake rounds to exercise unpark delivery, got {exercised}"
+        );
     }
 }
