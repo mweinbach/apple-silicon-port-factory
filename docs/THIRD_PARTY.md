@@ -31,6 +31,7 @@ Fetched via `./scripts/third_party.sh` (plain `git clone --depth 1`, no git subm
 | `faudio` | `FNA-XNA/FAudio` | Reference for XAudio2 semantics (today `xaudio2_9redist.dll` runs on our CoreAudio WASAPI shim). |
 | `vgmstream` | `vgmstream/vgmstream` | Wwise `.wem` Vorbis codebook tables (consumed at build time by `crates/wwise-audio/build.rs`) and decoder reference. |
 | `wwiser` | `bnnm/wwiser` | Wwise 2022.1 (v145) `.bnk` HIRC layout reference for `crates/wwise-audio`. |
+| `DirectStorage` / `NVIDIA/libdeflate` | `microsoft/DirectStorage` (Apache-2.0) · `NVIDIA/libdeflate` (MIT / Apache-2.0, Eric Biggers & NVIDIA) | Microsoft GDeflate v1 specification, 32-way interleaved Deflate64 bitstream layout, and 2-level Huffman decode-table algorithm referenced by `crates/win32-rt/src/misc/dstorage/gdeflate.rs`. |
 
 ### Alan Wake 2 / engine middleware references
 Pinned to match the versions shipped by Alan Wake 2 v1.2.10:
