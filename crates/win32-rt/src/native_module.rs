@@ -923,7 +923,7 @@ pub fn register_native_module(
     resolved_path: PathBuf,
     exports: &BTreeMap<String, port_manifest::NativeExportSpec>,
 ) -> Arc<NativeModuleBinding> {
-    let norm_dll = pe_image::normalize_dll_name(guest_dll);
+    let norm_dll = crate::canonical_dll(guest_dll);
     // Protect/pin the configured native-module path and inode against guest VFS mutation
     // before `dlopen` and before guest code executes (even if placed inside a guest-writable
     // directory or not yet present on disk).
@@ -1090,7 +1090,7 @@ pub fn disable_for_child_process(
     let mut out = Vec::with_capacity(manifest.native_modules.len());
     let empty_kept = std::collections::BTreeSet::new();
     for (dll, spec) in &manifest.native_modules {
-        let norm_dll = pe_image::normalize_dll_name(dll);
+        let norm_dll = crate::canonical_dll(dll);
         let resolved = resolve_module_path(&spec.path, base_dir);
         crate::path::protect_native_file(&resolved);
         crate::mark_native_authoritative_dll(&norm_dll, true);
@@ -1133,7 +1133,7 @@ pub fn disable_for_child_process(
 
 /// Query a previously registered native module binding by guest DLL name.
 pub fn get_binding(guest_dll: &str) -> Option<Arc<NativeModuleBinding>> {
-    let norm = pe_image::normalize_dll_name(guest_dll);
+    let norm = crate::canonical_dll(guest_dll);
     bindings_table()
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -1145,7 +1145,7 @@ pub fn get_binding(guest_dll: &str) -> Option<Arc<NativeModuleBinding>> {
 /// without recycling slot indices (for test isolation).
 #[cfg(test)]
 pub(crate) fn unregister_for_test(guest_dll: &str) {
-    let norm = pe_image::normalize_dll_name(guest_dll);
+    let norm = crate::canonical_dll(guest_dll);
     bindings_table()
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -1538,6 +1538,34 @@ int64_t fixture_other(int64_t a, int64_t b) { return a * b; }
 
         unregister_for_test("test_fixture_mod.dll");
         unregister_for_test("test_other_mod.dll");
+
+        // 6. Aliased DLL names (e.g. `xinput1_3.dll` -> canonical `xinput1_4.dll`) publish
+        // and resolve consistently through `find_builtin`, `lookup`, and `get_binding`.
+        let mut alias_exps = BTreeMap::new();
+        alias_exps.insert(
+            "XInputGetState".to_string(),
+            port_manifest::NativeExportSpec::intptr8("fixture_add"),
+        );
+        let b_alias = register_native_module("xinput1_3.dll", dylib_path, &alias_exps);
+        assert!(b_alias.loaded_module().is_some());
+        assert_eq!(b_alias.guest_dll, "xinput1_4.dll");
+        let found_alias = crate::DllRegistry::find_builtin("xinput1_3.dll")
+            .expect("aliased native module must be discoverable via find_builtin");
+        assert_eq!(found_alias.name, "xinput1_4.dll");
+        assert!(crate::DllRegistry::find_builtin("xinput1_4.dll").is_some());
+        assert!(crate::DllRegistry::native_module("xinput1_3.dll").is_some());
+        assert!(crate::DllRegistry::native_module("xinput1_4.dll").is_some());
+        let alias_fn_ptr = crate::DllRegistry::lookup("xinput1_3.dll", "XInputGetState")
+            .expect("aliased export lookup");
+        assert_eq!(
+            crate::DllRegistry::lookup("xinput1_4.dll", "XInputGetState"),
+            Some(alias_fn_ptr)
+        );
+        // Unlisted exports on the aliased canonical DLL still fail closed (no builtin fallback).
+        assert!(crate::DllRegistry::lookup("xinput1_4.dll", "XInputSetState").is_none());
+        unregister_for_test("xinput1_3.dll");
+        assert!(crate::DllRegistry::find_builtin("xinput1_4.dll").is_some());
+        assert!(crate::DllRegistry::lookup("xinput1_4.dll", "XInputSetState").is_some());
     }
 
     #[test]
