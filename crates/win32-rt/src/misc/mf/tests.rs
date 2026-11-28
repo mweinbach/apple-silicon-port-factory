@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use super::*;
@@ -410,6 +410,8 @@ struct TestMediaStream {
     eq: usize,
     sd: usize,
     samples: Mutex<VecDeque<usize>>, // AddRef'd IMFSample*
+    hold_requests: AtomicBool,
+    requests: AtomicU32,
 }
 
 impl Drop for TestMediaStream {
@@ -487,6 +489,11 @@ unsafe extern "win64" fn tms_get_sd(this: usize, out: *mut *mut c_void) -> HRESU
 }
 unsafe extern "win64" fn tms_request_sample(this: usize, _token: *mut c_void) -> HRESULT {
     let s = &*(this as *const TestMediaStream);
+    s.requests.fetch_add(1, Ordering::AcqRel);
+    if s.hold_requests.load(Ordering::Acquire) {
+        // Accept the request asynchronously without fulfilling it yet.
+        return S_OK;
+    }
     let next = s.samples.lock().unwrap().pop_front();
     if let Some(sample) = next {
         // QueueEventParamUnk (slot 8) with MEMediaSample
@@ -519,6 +526,7 @@ struct TestMediaSource {
     pauses: AtomicU32,
     stops: AtomicU32,
     pause_hr: AtomicU32,
+    start_hr: AtomicU32,
 }
 
 impl Drop for TestMediaSource {
@@ -601,6 +609,10 @@ unsafe extern "win64" fn tsrc_start(
     _pos: *const u8,
 ) -> HRESULT {
     let s = &*(this as *const TestMediaSource);
+    let configured_hr = s.start_hr.load(Ordering::Acquire) as HRESULT;
+    if configured_hr < 0 {
+        return configured_hr;
+    }
     let n = s.starts.fetch_add(1, Ordering::AcqRel);
     let met = if n == 0 { ME_NEW_STREAM } else { ME_UPDATED_STREAM };
     com_call_slot_raw(
@@ -698,6 +710,8 @@ unsafe fn make_test_media_source(
         eq: stream_eq as usize,
         sd: sd as usize,
         samples: Mutex::new(samples.into_iter().map(|p| p as usize).collect()),
+        hold_requests: AtomicBool::new(false),
+        requests: AtomicU32::new(0),
     })) as *mut c_void;
 
     com_call_add_ref(pd);
@@ -711,6 +725,7 @@ unsafe fn make_test_media_source(
         pauses: AtomicU32::new(0),
         stops: AtomicU32::new(0),
         pause_hr: AtomicU32::new(S_OK as u32),
+        start_hr: AtomicU32::new(S_OK as u32),
     })) as *mut c_void;
 
     (source, pd, sd)
@@ -5722,6 +5737,315 @@ fn sample_grabber_preserves_i64_max_sentinel_for_missing_time_and_duration() {
         assert_eq!(com_call_slot(sink, 11, 0, 0, 0), S_OK);
         assert_eq!(com_call_slot(sess, 13, 0, 0, 0), S_OK);
         for p in [ssink, sink, clk, sess, act, cb, mt] {
+            com_call_release(p);
+        }
+    }
+}
+
+#[test]
+fn media_session_halts_pump_when_source_emits_fatal_me_error_with_pending_request() {
+    unsafe {
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+
+        // Build a 2-source topology where src1 holds its RequestSample pending (never fulfilling
+        // it) and emits MEError(E_FAIL) on its source event queue, while src2 also holds requests
+        // so the pump would spin forever unless fatal source MEError halts the entire pipeline.
+        let (src1, pd1, sd1) = make_test_media_source(mt, vec![]);
+        let (src2, pd2, sd2) = make_test_media_source(mt, vec![]);
+        let stream1 = (*(src1 as *const TestMediaSource)).stream as *const TestMediaStream;
+        let stream2 = (*(src2 as *const TestMediaSource)).stream as *const TestMediaStream;
+        (*stream1).hold_requests.store(true, Ordering::Release);
+        (*stream2).hold_requests.store(true, Ordering::Release);
+
+        let (cb1, log1) = make_grabber_callback();
+        let (cb2, log2) = make_grabber_callback();
+        let mut act1: *mut c_void = std::ptr::null_mut();
+        let mut act2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateSampleGrabberSinkActivate(mt, cb1, &mut act1), S_OK);
+        assert_eq!(MFCreateSampleGrabberSinkActivate(mt, cb2, &mut act2), S_OK);
+
+        let mut topo: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateTopology(&mut topo), S_OK);
+        let add_pair = |src: *mut c_void, pd: *mut c_void, sd: *mut c_void, act: *mut c_void| {
+            let mut snode: *mut c_void = std::ptr::null_mut();
+            let mut onode: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &mut snode), S_OK);
+            assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &mut onode), S_OK);
+            assert_eq!(
+                com_call_slot(snode, 27, (&MF_TOPONODE_SOURCE as *const Guid) as u64, src as u64, 0),
+                S_OK
+            );
+            assert_eq!(
+                com_call_slot(
+                    snode,
+                    27,
+                    (&MF_TOPONODE_PRESENTATION_DESCRIPTOR as *const Guid) as u64,
+                    pd as u64,
+                    0,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                com_call_slot(
+                    snode,
+                    27,
+                    (&MF_TOPONODE_STREAM_DESCRIPTOR as *const Guid) as u64,
+                    sd as u64,
+                    0,
+                ),
+                S_OK
+            );
+            assert_eq!(com_call_slot(onode, 33, act as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(snode, 40, 0, onode as u64, 0), S_OK);
+            assert_eq!(com_call_slot(topo, 34, snode as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(topo, 34, onode as u64, 0, 0), S_OK);
+            com_call_release(snode);
+            com_call_release(onode);
+        };
+        add_pair(src1, pd1, sd1, act1);
+        add_pair(src2, pd2, sd2, act2);
+
+        let mut sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+        let s_get_ev: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            vslot(sess, 3);
+        let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+            vslot(sess, 7);
+        let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+            vslot(sess, 9);
+        let s_pause: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 10);
+        let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+        let pv_empty = [0u8; 24];
+        assert_eq!(s_set_topo(sess, 0, topo), S_OK);
+        assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+
+        // Wait until stream1 has an outstanding pending RequestSample in flight.
+        let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (*stream1).requests.load(Ordering::Acquire) == 0 {
+            assert!(std::time::Instant::now() < dl, "timed out waiting for stream1 RequestSample");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Emit asynchronous fatal MEError(E_FAIL) on src1 while stream1 still has pending_requests=1.
+        assert_eq!(
+            com_call_slot_raw(
+                src1,
+                6, // IMFMediaEventGenerator::QueueEvent
+                &[
+                    ME_ERROR as u64,
+                    (&Guid::ZERO as *const Guid) as u64,
+                    E_FAIL as u32 as u64,
+                    0,
+                ],
+            )
+            .unwrap() as HRESULT,
+            S_OK
+        );
+
+        // Session MUST immediately emit MEError(E_FAIL), halt the pump, stop BOTH sources & clock,
+        // and transition out of Started without hanging or emitting MESessionEnded.
+        let mut saw_err_hr: Option<HRESULT> = None;
+        let dl_ev = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while saw_err_hr.is_none() && std::time::Instant::now() < dl_ev {
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            if s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev) == S_OK && !ev.is_null() {
+                let mut met = 0u32;
+                let mut ev_hr: HRESULT = S_OK;
+                let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
+                let _ = com_call_slot(ev, 35, (&mut ev_hr as *mut HRESULT) as u64, 0, 0);
+                com_call_release(ev);
+                assert_ne!(met, ME_SESSION_ENDED, "fatal source MEError must not emit MESessionEnded");
+                if met == ME_ERROR {
+                    saw_err_hr = Some(ev_hr);
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        assert_eq!(saw_err_hr, Some(E_FAIL));
+        assert!(
+            (*(src1 as *const TestMediaSource)).stops.load(Ordering::Acquire) >= 1,
+            "failed source must be stopped"
+        );
+        assert!(
+            (*(src2 as *const TestMediaSource)).stops.load(Ordering::Acquire) >= 1,
+            "sibling source must also be stopped on fatal pipeline error"
+        );
+        assert_eq!(
+            s_pause(sess),
+            MF_E_INVALID_STATE_TRANSITION,
+            "session must be Stopped after fatal pipeline error"
+        );
+        let mut clk: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+        let mut clk_state = 0u32;
+        assert_eq!(com_call_slot(clk, 6, 0, (&mut clk_state as *mut u32) as u64, 0), S_OK);
+        assert_eq!(clk_state, 2, "presentation clock must be STOPPED after fatal pipeline error");
+        com_call_release(clk);
+
+        // Even if src2 subsequently receives a sample, the halted pump must NOT deliver it.
+        (*stream2).samples.lock().unwrap().push_back(
+            make_sample_with_bytes(&[0xBB], 0, 0, 100_000) as usize,
+        );
+        (*stream2).hold_requests.store(false, Ordering::Release);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(log1.0.lock().unwrap().samples.len(), 0);
+        assert_eq!(log2.0.lock().unwrap().samples.len(), 0);
+
+        assert_eq!(s_shutdown(sess), S_OK);
+        com_call_release(sess);
+        for p in [topo, src1, pd1, sd1, act1, cb1, src2, pd2, sd2, act2, cb2, mt] {
+            com_call_release(p);
+        }
+    }
+}
+
+#[test]
+fn media_session_stops_sources_and_clock_when_seek_restart_is_rejected() {
+    unsafe {
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+
+        // 2-source topology: both start cleanly and hold requests open during active playback.
+        let (src1, pd1, sd1) = make_test_media_source(mt, vec![]);
+        let (src2, pd2, sd2) = make_test_media_source(mt, vec![]);
+        let stream1 = (*(src1 as *const TestMediaSource)).stream as *const TestMediaStream;
+        let stream2 = (*(src2 as *const TestMediaSource)).stream as *const TestMediaStream;
+        (*stream1).hold_requests.store(true, Ordering::Release);
+        (*stream2).hold_requests.store(true, Ordering::Release);
+
+        let (cb1, log1) = make_grabber_callback();
+        let (cb2, log2) = make_grabber_callback();
+        let mut act1: *mut c_void = std::ptr::null_mut();
+        let mut act2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateSampleGrabberSinkActivate(mt, cb1, &mut act1), S_OK);
+        assert_eq!(MFCreateSampleGrabberSinkActivate(mt, cb2, &mut act2), S_OK);
+
+        let mut topo: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateTopology(&mut topo), S_OK);
+        let add_pair = |src: *mut c_void, pd: *mut c_void, sd: *mut c_void, act: *mut c_void| {
+            let mut snode: *mut c_void = std::ptr::null_mut();
+            let mut onode: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &mut snode), S_OK);
+            assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &mut onode), S_OK);
+            assert_eq!(
+                com_call_slot(snode, 27, (&MF_TOPONODE_SOURCE as *const Guid) as u64, src as u64, 0),
+                S_OK
+            );
+            assert_eq!(
+                com_call_slot(
+                    snode,
+                    27,
+                    (&MF_TOPONODE_PRESENTATION_DESCRIPTOR as *const Guid) as u64,
+                    pd as u64,
+                    0,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                com_call_slot(
+                    snode,
+                    27,
+                    (&MF_TOPONODE_STREAM_DESCRIPTOR as *const Guid) as u64,
+                    sd as u64,
+                    0,
+                ),
+                S_OK
+            );
+            assert_eq!(com_call_slot(onode, 33, act as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(snode, 40, 0, onode as u64, 0), S_OK);
+            assert_eq!(com_call_slot(topo, 34, snode as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(topo, 34, onode as u64, 0, 0), S_OK);
+            com_call_release(snode);
+            com_call_release(onode);
+        };
+        add_pair(src1, pd1, sd1, act1);
+        add_pair(src2, pd2, sd2, act2);
+
+        let mut sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+        let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+            vslot(sess, 7);
+        let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+            vslot(sess, 9);
+        let s_pause: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 10);
+        let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+        let pv_empty = [0u8; 24];
+        assert_eq!(s_set_topo(sess, 0, topo), S_OK);
+        assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+        wait_for_session_event(sess, ME_SESSION_STARTED);
+
+        let mut clk: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+        let mut clk_state = 0u32;
+        assert_eq!(com_call_slot(clk, 6, 0, (&mut clk_state as *mut u32) as u64, 0), S_OK);
+        assert_eq!(clk_state, 1, "clock should be RUNNING during active playback");
+
+        // Now make src2 reject an explicit VT_I8 seek restart while src1 accepts it.
+        (*(src2 as *const TestMediaSource))
+            .start_hr
+            .store(E_FAIL as u32, Ordering::Release);
+        let mut pv_seek = [0u8; 24];
+        std::ptr::write_unaligned(pv_seek.as_mut_ptr() as *mut u16, 20u16); // VT_I8
+        std::ptr::write_unaligned(pv_seek.as_mut_ptr().add(8) as *mut i64, 1_000_000i64);
+
+        assert_eq!(s_start(sess, std::ptr::null(), pv_seek.as_ptr()), E_FAIL);
+
+        // Both sources and the presentation clock must be STOPPED, and session state must be
+        // Stopped (not left claiming Started with no pump).
+        assert_eq!(
+            (*(src1 as *const TestMediaSource)).stops.load(Ordering::Acquire),
+            1,
+            "src1 must be stopped after src2 rejected seek restart"
+        );
+        assert_eq!(
+            (*(src2 as *const TestMediaSource)).stops.load(Ordering::Acquire),
+            1,
+            "src2 must also be stopped when seek restart fails during active playback"
+        );
+        assert_eq!(com_call_slot(clk, 6, 0, (&mut clk_state as *mut u32) as u64, 0), S_OK);
+        assert_eq!(clk_state, 2, "presentation clock must be STOPPED after rejected restart");
+        assert_eq!(
+            s_pause(sess),
+            MF_E_INVALID_STATE_TRANSITION,
+            "Pause must reject Stopped state after failed seek restart"
+        );
+
+        // Clearing the error and restarting with real samples must recover cleanly to MESessionEnded.
+        (*(src2 as *const TestMediaSource))
+            .start_hr
+            .store(S_OK as u32, Ordering::Release);
+        (*stream1).samples.lock().unwrap().push_back(
+            make_sample_with_bytes(&[0xC1], 0, 0, 100_000) as usize,
+        );
+        (*stream2).samples.lock().unwrap().push_back(
+            make_sample_with_bytes(&[0xC2], 0, 0, 100_000) as usize,
+        );
+        (*stream1).hold_requests.store(false, Ordering::Release);
+        (*stream2).hold_requests.store(false, Ordering::Release);
+
+        assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+        wait_for_session_event(sess, ME_SESSION_ENDED);
+        assert_eq!(log1.0.lock().unwrap().samples.len(), 1);
+        assert_eq!(log1.0.lock().unwrap().samples[0].4, vec![0xC1]);
+        assert_eq!(log2.0.lock().unwrap().samples.len(), 1);
+        assert_eq!(log2.0.lock().unwrap().samples[0].4, vec![0xC2]);
+
+        assert_eq!(s_shutdown(sess), S_OK);
+        com_call_release(clk);
+        com_call_release(sess);
+        for p in [topo, src1, pd1, sd1, act1, cb1, src2, pd2, sd2, act2, cb2, mt] {
             com_call_release(p);
         }
     }
