@@ -1031,20 +1031,43 @@ mod apple_imageio {
         }
 
         // Choose the exact CGImageAlphaInfo matching the source pixel format and target codec.
-        let alpha_info = if !codec.supports_alpha {
-            K_CG_IMAGE_ALPHA_NONE_SKIP_LAST
+        // When dropping alpha for non-alpha codecs (BMP/JPEG), unpremultiply PARGB so
+        // equivalent ARGB and PARGB bitmaps produce identical RGB output.
+        let normalized_buf;
+        let (pixel_slice, alpha_info) = if !codec.supports_alpha {
+            if src_format == PIXEL_FORMAT_32BPP_PARGB {
+                let mut unpremul = rgba[..expected].to_vec();
+                for px in unpremul.chunks_exact_mut(4) {
+                    let a = px[3] as u32;
+                    if a == 0 {
+                        px[0] = 0;
+                        px[1] = 0;
+                        px[2] = 0;
+                    } else if a < 255 {
+                        px[0] = (((px[0] as u32) * 255 + a / 2) / a).min(255) as u8;
+                        px[1] = (((px[1] as u32) * 255 + a / 2) / a).min(255) as u8;
+                        px[2] = (((px[2] as u32) * 255 + a / 2) / a).min(255) as u8;
+                    }
+                    px[3] = 0xFF;
+                }
+                normalized_buf = unpremul;
+                (normalized_buf.as_slice(), K_CG_IMAGE_ALPHA_NONE_SKIP_LAST)
+            } else {
+                (&rgba[..expected], K_CG_IMAGE_ALPHA_NONE_SKIP_LAST)
+            }
         } else {
-            match src_format {
+            let info = match src_format {
                 PIXEL_FORMAT_32BPP_PARGB => K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
                 PIXEL_FORMAT_32BPP_ARGB | PIXEL_FORMAT_16BPP_ARGB1555 => K_CG_IMAGE_ALPHA_LAST,
                 _ => K_CG_IMAGE_ALPHA_NONE_SKIP_LAST,
-            }
+            };
+            (&rgba[..expected], info)
         };
 
         unsafe {
             let cf_data = CfGuard(CFDataCreate(
                 std::ptr::null(),
-                rgba.as_ptr(),
+                pixel_slice.as_ptr(),
                 expected as isize,
             ));
             if cf_data.0.is_null() {
@@ -2225,6 +2248,24 @@ mod tests {
             assert_eq!((pr1 >> 24) & 0xFF, 128);
             assert!((125..=131).contains(&((pr1 >> 16) & 0xFF)), "saved PARGB PNG must round-trip to straight R~128, got {pr1:#x}");
             assert_eq!(GdipDisposeImage(pargb_reloaded), STATUS_OK);
+
+            // Saving PARGB to a non-alpha codec (BMP) must unpremultiply RGB before dropping alpha
+            // so output matches straight ARGB (R~128, not darkened ~64).
+            let pargb_bmp = crate::strings::to_wide_z("G:\\pargb.bmp");
+            assert_eq!(
+                GdipSaveImageToFile(gp_pargb, pargb_bmp.as_ptr(), &bmp_clsid, std::ptr::null()),
+                STATUS_OK
+            );
+            let mut pargb_bmp_reloaded: *mut c_void = std::ptr::null_mut();
+            assert_eq!(GdipCreateBitmapFromFile(pargb_bmp.as_ptr(), &mut pargb_bmp_reloaded), STATUS_OK);
+            let mut bmp_p1 = 0u32;
+            assert_eq!(GdipBitmapGetPixel(pargb_bmp_reloaded, 1, 0, &mut bmp_p1), STATUS_OK);
+            assert_eq!((bmp_p1 >> 24) & 0xFF, 0xFF);
+            assert!(
+                (126..=130).contains(&((bmp_p1 >> 16) & 0xFF)),
+                "PARGB saved to BMP must unpremultiply to straight R~128, got {bmp_p1:#x}"
+            );
+            assert_eq!(GdipDisposeImage(pargb_bmp_reloaded), STATUS_OK);
 
             // Zero-alpha SetPixel/GetPixel on PARGB must not divide by zero.
             assert_eq!(GdipBitmapSetPixel(gp_pargb, 1, 0, 0x00FF_8040), STATUS_OK);
