@@ -700,10 +700,56 @@ pub(super) fn wc_encode_slice_cp(cp: u32, units: &[u16]) -> Result<Vec<u8>, ()> 
 
 unsafe fn mbs_to_wcs(dst: *mut u16, src: *const u8, n: usize) -> usize {
     let bytes = crate::strings::cstr_slice(src);
-    let mut out: Vec<u16> = Vec::new();
+    let cp = mb_cp();
+    if cp == 0 {
+        if dst.is_null() {
+            return bytes.len();
+        }
+        let k = bytes.len().min(n);
+        for (i, &b) in bytes[..k].iter().enumerate() {
+            std::ptr::write_unaligned(dst.add(i), b as u16);
+        }
+        if k < n {
+            std::ptr::write_unaligned(dst.add(k), 0);
+        }
+        return k;
+    }
+    if cp == 65001 {
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            if bytes.is_ascii() {
+                if dst.is_null() {
+                    return bytes.len();
+                }
+                let k = bytes.len().min(n);
+                for (i, &b) in bytes[..k].iter().enumerate() {
+                    std::ptr::write_unaligned(dst.add(i), b as u16);
+                }
+                if k < n {
+                    std::ptr::write_unaligned(dst.add(k), 0);
+                }
+                return k;
+            }
+            if dst.is_null() {
+                return s.encode_utf16().count();
+            }
+            let mut k = 0usize;
+            for u in s.encode_utf16() {
+                if k >= n {
+                    break;
+                }
+                std::ptr::write_unaligned(dst.add(k), u);
+                k += 1;
+            }
+            if k < n {
+                std::ptr::write_unaligned(dst.add(k), 0);
+            }
+            return k;
+        }
+    }
+    let mut out: Vec<u16> = Vec::with_capacity(if dst.is_null() { bytes.len() } else { bytes.len().min(n) });
     let mut i = 0;
     while i < bytes.len() {
-        match mb_decode(&bytes[i..]) {
+        match mb_decode_cp(cp, &bytes[i..]) {
             Ok(Some((w, k))) => {
                 out.extend(w);
                 i += k;
@@ -721,48 +767,80 @@ unsafe fn mbs_to_wcs(dst: *mut u16, src: *const u8, n: usize) -> usize {
         return out.len();
     }
     let k = out.len().min(n);
-    std::ptr::copy_nonoverlapping(out.as_ptr(), dst, k);
+    for (idx, &u) in out[..k].iter().enumerate() {
+        std::ptr::write_unaligned(dst.add(idx), u);
+    }
     if k < n {
-        *dst.add(k) = 0;
+        std::ptr::write_unaligned(dst.add(k), 0);
     }
     k
 }
 
 unsafe fn wcs_to_mbs(dst: *mut u8, src: *const u16, n: usize) -> usize {
-    let w = crate::strings::wide_slice(src);
-    let mut out: Vec<u8> = Vec::new();
-    let s;
-    if mb_cp() == 65001 {
-        s = String::from_utf16(w).map_err(|_| ());
-        match s {
-            Ok(st) => {
-                for ch in st.chars() {
-                    let mut b = [0u8; 4];
-                    let e = ch.encode_utf8(&mut b);
-                    if !dst.is_null() && out.len() + e.len() > n {
-                        break;
-                    }
-                    out.extend_from_slice(e.as_bytes());
-                }
-            }
-            Err(()) => {
+    let len = crate::strings::wcslen(src);
+    let cp = mb_cp();
+    if cp == 0 {
+        let limit = if dst.is_null() { len } else { len.min(n) };
+        for i in 0..limit {
+            if src.add(i).read_unaligned() >= 256 {
                 errno::set(EILSEQ);
                 return usize::MAX;
             }
         }
-    } else {
-        for &c in w {
-            match wc_encode(c) {
-                Ok(b) => {
-                    if !dst.is_null() && out.len() + b.len() > n {
-                        break;
-                    }
-                    out.extend(b);
-                }
-                Err(()) => {
+        if dst.is_null() {
+            return len;
+        }
+        for i in 0..limit {
+            *dst.add(i) = src.add(i).read_unaligned() as u8;
+        }
+        if limit < n {
+            *dst.add(limit) = 0;
+        }
+        return limit;
+    }
+    if cp == 65001 {
+        let mut total = 0usize;
+        for r in char::decode_utf16((0..len).map(|i| src.add(i).read_unaligned())) {
+            match r {
+                Ok(ch) => total += ch.len_utf8(),
+                Err(_) => {
                     errno::set(EILSEQ);
                     return usize::MAX;
                 }
+            }
+        }
+        if dst.is_null() {
+            return total;
+        }
+        let mut written = 0usize;
+        let mut buf = [0u8; 4];
+        for r in char::decode_utf16((0..len).map(|i| src.add(i).read_unaligned())) {
+            let ch = r.unwrap();
+            let enc = ch.encode_utf8(&mut buf).as_bytes();
+            if written + enc.len() > n {
+                break;
+            }
+            std::ptr::copy_nonoverlapping(enc.as_ptr(), dst.add(written), enc.len());
+            written += enc.len();
+        }
+        if written < n {
+            *dst.add(written) = 0;
+        }
+        return written;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(if dst.is_null() { len } else { len.min(n) });
+    for i in 0..len {
+        let c = src.add(i).read_unaligned();
+        match wc_encode_cp(cp, c) {
+            Ok(b) => {
+                if !dst.is_null() && out.len() + b.len() > n {
+                    break;
+                }
+                out.extend(b);
+            }
+            Err(()) => {
+                errno::set(EILSEQ);
+                return usize::MAX;
             }
         }
     }
@@ -786,35 +864,64 @@ pub unsafe extern "win64" fn wcstombs(dst: *mut u8, src: *const u16, n: usize) -
 const TRUNCATE: usize = usize::MAX;
 
 pub unsafe extern "win64" fn mbstowcs_s(ret: *mut usize, dst: *mut u16, sz: usize, src: *const u8, count: usize) -> i32 {
-    if src.is_null() || (dst.is_null() && sz != 0) {
+    if src.is_null() || (dst.is_null() && sz != 0) || (!dst.is_null() && sz == 0) {
         errno::set(EINVAL);
         invalid_parameter("mbstowcs_s");
         return EINVAL;
     }
+    let cp = mb_cp();
+    let bytes = crate::strings::cstr_slice(src);
+    if cp == 0 || (cp == 65001 && bytes.is_ascii()) {
+        let need = bytes.len();
+        if dst.is_null() {
+            if !ret.is_null() {
+                std::ptr::write_unaligned(ret, need + 1);
+            }
+            return 0;
+        }
+        let want = if count == TRUNCATE { need.min(sz - 1) } else { need.min(count) };
+        if want + 1 > sz {
+            std::ptr::write_unaligned(dst, 0);
+            errno::set(super::errno::ERANGE);
+            invalid_parameter("mbstowcs_s");
+            return super::errno::ERANGE;
+        }
+        for (i, &b) in bytes[..want].iter().enumerate() {
+            std::ptr::write_unaligned(dst.add(i), b as u16);
+        }
+        std::ptr::write_unaligned(dst.add(want), 0);
+        if !ret.is_null() {
+            std::ptr::write_unaligned(ret, want + 1);
+        }
+        if count == TRUNCATE && need > want {
+            return super::errno::STRUNCATE;
+        }
+        return 0;
+    }
     let need = mbs_to_wcs(std::ptr::null_mut(), src, 0);
     if need == usize::MAX {
         if !dst.is_null() {
-            *dst = 0;
+            std::ptr::write_unaligned(dst, 0);
         }
         return EILSEQ;
     }
     if dst.is_null() {
         if !ret.is_null() {
-            *ret = need + 1;
+            std::ptr::write_unaligned(ret, need + 1);
         }
         return 0;
     }
     let want = if count == TRUNCATE { need.min(sz - 1) } else { need.min(count) };
     if want + 1 > sz {
-        *dst = 0;
+        std::ptr::write_unaligned(dst, 0);
         errno::set(super::errno::ERANGE);
         invalid_parameter("mbstowcs_s");
         return super::errno::ERANGE;
     }
     let n = mbs_to_wcs(dst, src, want);
-    *dst.add(n) = 0;
+    std::ptr::write_unaligned(dst.add(n), 0);
     if !ret.is_null() {
-        *ret = n + 1;
+        std::ptr::write_unaligned(ret, n + 1);
     }
     if count == TRUNCATE && need > want {
         return super::errno::STRUNCATE;
@@ -823,7 +930,7 @@ pub unsafe extern "win64" fn mbstowcs_s(ret: *mut usize, dst: *mut u16, sz: usiz
 }
 
 pub unsafe extern "win64" fn wcstombs_s(ret: *mut usize, dst: *mut u8, sz: usize, src: *const u16, count: usize) -> i32 {
-    if src.is_null() || (dst.is_null() && sz != 0) {
+    if src.is_null() || (dst.is_null() && sz != 0) || (!dst.is_null() && sz == 0) {
         errno::set(EINVAL);
         invalid_parameter("wcstombs_s");
         return EINVAL;
@@ -837,7 +944,7 @@ pub unsafe extern "win64" fn wcstombs_s(ret: *mut usize, dst: *mut u8, sz: usize
     }
     if dst.is_null() {
         if !ret.is_null() {
-            *ret = need + 1;
+            std::ptr::write_unaligned(ret, need + 1);
         }
         return 0;
     }
@@ -851,7 +958,7 @@ pub unsafe extern "win64" fn wcstombs_s(ret: *mut usize, dst: *mut u8, sz: usize
     let n = wcs_to_mbs(dst, src, want);
     *dst.add(n) = 0;
     if !ret.is_null() {
-        *ret = n + 1;
+        std::ptr::write_unaligned(ret, n + 1);
     }
     if count == TRUNCATE && need > want {
         return super::errno::STRUNCATE;
@@ -1246,6 +1353,80 @@ mod tests {
             assert_eq!(crate::strings::from_ansi(b.as_ptr()), "-255");
             srand(1);
             assert_eq!(rand(), 41); // MSVC's first rand() after srand(1)
+        }
+    }
+
+    #[test]
+    fn mbstowcs_and_wcstombs_fast_paths_handle_c_utf8_unaligned_and_errors() {
+        unsafe extern "win64" fn noop_invalid_param(
+            _e: *const u16,
+            _f: *const u16,
+            _file: *const u16,
+            _line: u32,
+            _r: usize,
+        ) {
+        }
+        unsafe {
+            assert!(!crate::ucrt::locale::setlocale(2 /* LC_CTYPE */, b"C\0".as_ptr()).is_null());
+
+            // Unaligned buffers for C locale fast path.
+            let mut raw_w = [0xAAu8; 32];
+            let unaligned_w = raw_w.as_mut_ptr().add(1) as *mut u16;
+            let mut raw_ret = [0u8; 16];
+            let unaligned_ret = raw_ret.as_mut_ptr().add(3) as *mut usize;
+
+            assert_eq!(mbstowcs_s(unaligned_ret, std::ptr::null_mut(), 0, b"hello\0".as_ptr(), TRUNCATE), 0);
+            assert_eq!(std::ptr::read_unaligned(unaligned_ret), 6);
+
+            assert_eq!(mbstowcs_s(unaligned_ret, unaligned_w, 8, b"hello\0".as_ptr(), TRUNCATE), 0);
+            assert_eq!(std::ptr::read_unaligned(unaligned_ret), 6);
+            let got_w: Vec<u16> = (0..6).map(|i| unaligned_w.add(i).read_unaligned()).collect();
+            assert_eq!(got_w, [b'h' as u16, b'e' as u16, b'l' as u16, b'l' as u16, b'o' as u16, 0]);
+
+            // Truncation returns STRUNCATE and NUL-terminates within sz.
+            assert_eq!(mbstowcs_s(unaligned_ret, unaligned_w, 4, b"hello\0".as_ptr(), TRUNCATE), super::errno::STRUNCATE);
+            assert_eq!(std::ptr::read_unaligned(unaligned_ret), 4);
+            let trunc_w: Vec<u16> = (0..4).map(|i| unaligned_w.add(i).read_unaligned()).collect();
+            assert_eq!(trunc_w, [b'h' as u16, b'e' as u16, b'l' as u16, 0]);
+
+            // Round-trip wide -> C narrow from unaligned u16 input.
+            let mut mb_buf = [0u8; 8];
+            assert_eq!(wcstombs_s(unaligned_ret, mb_buf.as_mut_ptr(), 8, unaligned_w, TRUNCATE), 0);
+            assert_eq!(std::ptr::read_unaligned(unaligned_ret), 4);
+            assert_eq!(&mb_buf[..4], b"hel\0");
+
+            // Non-null dst with sz == 0 must return EINVAL cleanly (no sz - 1 underflow).
+            let prev = crate::ucrt::runtime::_set_invalid_parameter_handler(noop_invalid_param as *const () as usize);
+            assert_eq!(mbstowcs_s(unaligned_ret, unaligned_w, 0, b"hi\0".as_ptr(), TRUNCATE), EINVAL);
+            assert_eq!(wcstombs_s(unaligned_ret, mb_buf.as_mut_ptr(), 0, unaligned_w, TRUNCATE), EINVAL);
+            let _ = crate::ucrt::runtime::_set_invalid_parameter_handler(prev);
+
+            // UTF-8 locale: ASCII fast path + non-ASCII + surrogate pair + EILSEQ invalid UTF-8.
+            assert!(!crate::ucrt::locale::setlocale(2, b".UTF8\0".as_ptr()).is_null());
+            let utf8_src = "café😀\0";
+            let mut w_utf8 = [0u16; 16];
+            let mut conv = 0usize;
+            assert_eq!(mbstowcs_s(&mut conv, w_utf8.as_mut_ptr(), w_utf8.len(), utf8_src.as_ptr(), TRUNCATE), 0);
+            let want_w: Vec<u16> = "café😀\0".encode_utf16().collect();
+            assert_eq!(conv, want_w.len());
+            assert_eq!(&w_utf8[..conv], &want_w[..]);
+
+            let mut back = [0u8; 32];
+            assert_eq!(wcstombs_s(&mut conv, back.as_mut_ptr(), back.len(), w_utf8.as_ptr(), TRUNCATE), 0);
+            assert_eq!(conv, utf8_src.len());
+            assert_eq!(&back[..conv], utf8_src.as_bytes());
+
+            let bad_utf8 = [0xFFu8, 0xFE, 0];
+            errno::set(0);
+            assert_eq!(mbstowcs_s(&mut conv, w_utf8.as_mut_ptr(), w_utf8.len(), bad_utf8.as_ptr(), TRUNCATE), EILSEQ);
+            assert_eq!(errno::get(), EILSEQ);
+
+            let bad_utf16 = [0xD800u16, 0]; // lone surrogate
+            errno::set(0);
+            assert_eq!(wcstombs_s(&mut conv, back.as_mut_ptr(), back.len(), bad_utf16.as_ptr(), TRUNCATE), EILSEQ);
+            assert_eq!(errno::get(), EILSEQ);
+
+            assert!(!crate::ucrt::locale::setlocale(2, b"C\0".as_ptr()).is_null());
         }
     }
 }

@@ -1930,14 +1930,32 @@ unsafe fn xfer_plain(
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 #[inline]
 fn jit_xfer_done(cpu: &mut Cpu) -> u64 {
+    // Re-entrant nested guest callbacks invoked by the host function share this thread's
+    // `TLS_AVX512` state; reconcile `zmm_hi_dirty` before returning to `host_xfer` (which syncs `XBUD[1:0]`).
+    cpu.jx.zmm_hi_dirty = super::avx512::current_zmm_hi_dirty_mask();
     #[cfg(debug_assertions)]
-    for i in 0..16 {
-        debug_assert!(
-            cpu.ymm_hi[i] == 0 || (cpu.jx.ymm_dirty & (1u16 << i)) != 0,
-            "ymm_dirty stale at reg {i} after jit_host_xfer: ymm_hi={:#x}, ymm_dirty={:#x}",
-            cpu.ymm_hi[i],
-            cpu.jx.ymm_dirty
-        );
+    {
+        for i in 0..16 {
+            debug_assert!(
+                cpu.ymm_hi[i] == 0 || (cpu.jx.ymm_dirty & (1u16 << i)) != 0,
+                "ymm_dirty stale at reg {i} after jit_host_xfer: ymm_hi={:#x}, ymm_dirty={:#x}",
+                cpu.ymm_hi[i],
+                cpu.jx.ymm_dirty
+            );
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            let st = super::avx512::avx512_snapshot();
+            for i in 0..16 {
+                debug_assert!(
+                    (st.zmm_hi[i][0] == 0 && st.zmm_hi[i][1] == 0)
+                        || (cpu.jx.zmm_hi_dirty & (1u16 << i)) != 0,
+                    "zmm_hi_dirty stale at reg {i} after jit_host_xfer: zmm_hi={:032x?}, zmm_hi_dirty={:#x}",
+                    st.zmm_hi[i],
+                    cpu.jx.zmm_hi_dirty
+                );
+            }
+        }
     }
     if crate::exe::va_gen() as u64 != cpu.jx.ctx_vagen {
         jit::EXIT_RIP

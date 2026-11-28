@@ -95,13 +95,18 @@ pub(super) unsafe fn callout<F: FnOnce() -> (u64, u128)>(
     let cp = cpu as *mut Cpu as *const Cpu;
     unsafe {
         if e.is_null() || (*e).link.kind != EH_EMU_ENTRY || (*e).cpu != cp {
-            return Some(f());
+            let res = f();
+            cpu.jx.zmm_hi_dirty = super::avx512::current_zmm_hi_dirty_mask();
+            return Some(res);
         }
         (*e).callout_fn.set(host_fn);
         (*(*e).snap.get()).write(Snapshot::take_in(c, cp as usize, emu_sp));
         let mut landed = 0;
         let r = anchor::enter_with((*(*e).anchor.get()).as_mut_ptr(), f, &mut landed);
         (*e).callout_fn.set(0);
+        // Sync `zmm_hi_dirty` from `TLS_AVX512` before landing cleanup or normal return, since a
+        // re-entrant guest callback or exception filter on this thread may have modified `zmm_hi`.
+        cpu.jx.zmm_hi_dirty = super::avx512::current_zmm_hi_dirty_mask();
         if r.is_none() {
             (*(*e).snap.get()).assume_init_ref().restore();
             let l = (*(*e).landing.get()).assume_init_ref();

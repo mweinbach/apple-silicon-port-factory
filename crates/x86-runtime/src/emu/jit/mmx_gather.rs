@@ -338,6 +338,8 @@ impl Tr<'_> {
         self.x_clobber_hi(d);
         if !dst_ymm {
             self.clear_ymm_hi(d);
+        } else {
+            self.clear_zmm_hi(d);
         }
         // Normal completion zeroes the entire mask YMM register.
         self.a.v_zero(0);

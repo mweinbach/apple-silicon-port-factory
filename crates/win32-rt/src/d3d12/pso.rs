@@ -37,7 +37,7 @@ pub unsafe fn create_root_signature(blob: *const u8, size: usize, riid: *const G
         return failed!(E_INVALIDARG, "CreateRootSignature: empty blob");
     }
     if !out.is_null() {
-        *out = std::ptr::null_mut();
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
     let bytes = std::slice::from_raw_parts(blob, size);
     let p = match dxil_metal::ShaderPipeline::global() {
@@ -53,7 +53,7 @@ pub unsafe fn create_root_signature(blob: *const u8, size: usize, riid: *const G
     }
     log::debug!(target: "d3d", "CreateRootSignature({size} bytes): {} parameters, {} static samplers", rs.desc().parameters.len(), rs.desc().static_samplers.len());
     let o = Obj::new(RootSignature { rs });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
 }
@@ -104,11 +104,17 @@ pub unsafe fn command_signature_from_ptr<'a>(p: *mut c_void) -> Option<&'a Comma
 }
 
 pub unsafe fn create_command_signature(desc: *const CommandSignatureDesc, rs: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    if desc.is_null() || (*desc).args.is_null() || (*desc).num_args == 0 {
+    if desc.is_null() {
         return failed!(E_INVALIDARG, "CreateCommandSignature: empty desc");
     }
-    let d = &*desc;
-    let args = std::slice::from_raw_parts(d.args, d.num_args as usize).to_vec();
+    let d = std::ptr::read_unaligned(desc);
+    if d.args.is_null() || d.num_args == 0 {
+        return failed!(E_INVALIDARG, "CreateCommandSignature: empty desc");
+    }
+    let mut args = Vec::with_capacity(d.num_args as usize);
+    for i in 0..d.num_args as usize {
+        args.push(std::ptr::read_unaligned(d.args.add(i)));
+    }
     // Only the last argument may be a draw/dispatch; anything before it
     // changes root arguments and needs a root signature.
     let needs_rs = args.iter().any(|a| matches!(a.ty, 5 | 6 | 7 | 8 | 11));
@@ -119,14 +125,14 @@ pub unsafe fn create_command_signature(desc: *const CommandSignatureDesc, rs: *m
     if out.is_null() {
         return S_FALSE;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     log::debug!(target: "d3d", "CreateCommandSignature(stride {}, {args:?})", d.byte_stride);
     let layout = d3d12_metal::metal::indirect::IndirectLayout::new(d.byte_stride, &args.iter().map(|a| (a.ty, a.u)).collect::<Vec<_>>());
     if let Err(e) = &layout {
         log::warn!(target: "d3d", "CreateCommandSignature({args:?}): {e} (ExecuteIndirect with it will trap)");
     }
     let o = Obj::new(CommandSignature { stride: d.byte_stride, args, root_signature, layout });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
 }
@@ -170,7 +176,7 @@ pub unsafe fn pso_from_ptr<'a>(p: *mut c_void) -> Option<&'a PipelineState> {
 }
 
 unsafe extern "win64" fn pso_get_root_signature(this: *mut Obj<PipelineState>, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query_out(Obj::get(this).root_signature as *mut c_void, riid, out)
+    query_out_obj(Obj::get(this).root_signature as *mut Obj<RootSignature>, riid, out)
 }
 
 /// `D3D12_SHADER_BYTECODE`.
@@ -201,7 +207,7 @@ const _: () = assert!(std::mem::size_of::<ComputePipelineDesc>() == 56);
 unsafe fn finish_pso(kind: PipelineKind, rs: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     com_add_ref(rs);
     let o = Obj::new(PipelineState { kind, root_signature: rs as usize });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
 }
@@ -864,7 +870,7 @@ pub unsafe fn create_state_object(
         t.elapsed()
     );
     let o = Obj::new(StateObject { so });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     if tr::on() {
         tr::record(&tr::Call::CreateStateObject {
@@ -923,7 +929,7 @@ pub unsafe fn add_to_state_object(
         t.elapsed()
     );
     let o = Obj::new(StateObject { so });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     if tr::on() {
         tr::record(&tr::Call::AddToStateObject {

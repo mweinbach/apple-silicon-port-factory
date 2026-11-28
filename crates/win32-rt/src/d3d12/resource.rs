@@ -75,9 +75,9 @@ pub unsafe fn create_committed(
     if props.is_null() || desc.is_null() {
         return failed!(E_INVALIDARG, "CreateCommittedResource: null heap properties / desc");
     }
-    let (p, d) = (*props, *desc);
+    let (p, d) = (std::ptr::read_unaligned(props), std::ptr::read_unaligned(desc));
     if !out.is_null() {
-        *out = std::ptr::null_mut();
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
     let scope = crate::hitch::Scope::enter(crate::hitch::ActKind::ResourceAlloc, d.Width);
     let r = match MtlResource::new_committed_default(&d, &p, "") {
@@ -94,7 +94,7 @@ pub unsafe fn create_committed(
     }
     log::trace!(target: "d3d", "CreateCommittedResource({d:?}, heap {}) va {:#x}", p.Type, r.gpu_va);
     let o = Resource::wrap(Arc::new(r), heap_flags, state);
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
 }

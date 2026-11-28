@@ -46,7 +46,7 @@ pub unsafe fn create_heap(desc: *const HeapDesc, riid: *const Guid, out: *mut *m
         d.Alignment = d3d12_metal::metal::resource::DEFAULT_ALIGNMENT;
     }
     if !out.is_null() {
-        *out = std::ptr::null_mut();
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
     let h = match MtlHeap::new(&d, "") {
         Ok(h) => h,
@@ -58,7 +58,7 @@ pub unsafe fn create_heap(desc: *const HeapDesc, riid: *const Guid, out: *mut *m
     }
     log::debug!(target: "d3d", "CreateHeap({:#x} bytes, heap type {}, flags {:#x})", d.SizeInBytes, d.Properties.Type, d.Flags);
     let o = Obj::new(Heap { h: Arc::new(h) });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
 }
@@ -88,7 +88,7 @@ pub unsafe fn create_placed_resource(
         return failed!(E_INVALIDARG, "CreatePlacedResource: null desc");
     }
     if !out.is_null() {
-        *out = std::ptr::null_mut();
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
     let d = std::ptr::read_unaligned(desc);
     let h = &Obj::get(h).h;
@@ -101,7 +101,7 @@ pub unsafe fn create_placed_resource(
         return S_FALSE;
     }
     let o = Resource::wrap(Arc::new(r), h.desc.Flags, state);
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
 }
@@ -163,7 +163,7 @@ pub unsafe fn create_query_heap(desc: *const QueryHeapDesc, riid: *const Guid, o
     if out.is_null() {
         return S_FALSE;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     let q = match d3d12_metal::metal::query::QueryHeap::try_new(d.ty, d.count) {
         Ok(q) => q,
         Err(d3d12_metal::metal::query::QueryHeapError::InvalidArg(e)) => {
@@ -175,9 +175,14 @@ pub unsafe fn create_query_heap(desc: *const QueryHeapDesc, riid: *const Guid, o
     };
     log::debug!(target: "d3d", "CreateQueryHeap({d:?})");
     let o = Obj::new(QueryHeap { desc: d, q: Arc::new(q) });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
+}
+
+pub(crate) fn plain_fns() -> &'static [usize] {
+    static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
+    FNS.get_or_init(|| vec![heap_get_desc as *const () as usize].into_boxed_slice())
 }
 
 #[cfg(test)]
