@@ -104,6 +104,14 @@ pub fn is_malloc_tag(t: u32) -> bool {
     (1..=11).contains(&t)
 }
 
+/// XNU deferred memory reclamation ring buffer (`VM_MEMORY_VM_RECLAIM` in `<mach/vm_statistics.h>`).
+pub const VM_MEMORY_VM_RECLAIM: u32 = 22;
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+pub(crate) unsafe fn task_self() -> u32 {
+    mach_task_self_
+}
+
 const LC_SEGMENT_64: u32 = 0x19;
 const S_THREAD_LOCAL_REGULAR: u32 = 0x11;
 const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12;
@@ -344,7 +352,8 @@ pub unsafe fn tlv_debug() -> String {
 }
 
 /// Tracked range table (`[lo, hi, flags]`, sorted): writable non-executable regions minus
-/// `hard` (rounded outward to pages). Flags: bit 0 shared, bits 8..11 protection.
+/// `hard` (rounded outward to pages) and XNU's `VM_MEMORY_VM_RECLAIM` deferred-reclamation
+/// ring buffer. Flags: bit 0 shared, bits 8..11 protection.
 pub unsafe fn tracked_ranges(regs: &[Region], hard: &[(usize, usize)]) -> Vec<[usize; 3]> {
     let pg = page();
     let mut hard: Vec<(usize, usize)> =
@@ -352,7 +361,15 @@ pub unsafe fn tracked_ranges(regs: &[Region], hard: &[(usize, usize)]) -> Vec<[u
     hard.sort_unstable();
     let mut out = Vec::with_capacity(regs.len());
     for r in regs {
-        if r.prot & libc::PROT_WRITE == 0 || r.prot & libc::PROT_EXEC != 0 {
+        // `VM_MEMORY_VM_RECLAIM` (tag 22) is XNU's kernel-written deferred reclamation ring
+        // buffer (`libmalloc` / `vm_reclaim.c`). Write-protecting it causes the kernel's async
+        // reclamation thread to fail `copyout` to the ring header under memory pressure and
+        // immediately terminate the run child with `EXC_GUARD`
+        // (`kGUARD_EXC_RECLAIM_COPYIO_FAILURE` -> uncaught `SIGKILL`, `fault_sig = 0`).
+        if r.prot & libc::PROT_WRITE == 0
+            || r.prot & libc::PROT_EXEC != 0
+            || r.tag == VM_MEMORY_VM_RECLAIM
+        {
             continue;
         }
         let shared = !matches!(r.share, SM_COW | SM_PRIVATE | SM_EMPTY | SM_PRIVATE_ALIASED);
