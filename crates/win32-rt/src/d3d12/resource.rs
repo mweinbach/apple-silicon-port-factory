@@ -40,6 +40,10 @@ impl ComClass for Resource {
             iids: &[IID_ID3D12Object, IID_ID3D12DeviceChild, IID_ID3D12Pageable, IID_ID3D12Resource, IID_ID3D12Resource1, IID_ID3D12Resource2],
         })
     }
+
+    fn final_release(&self) {
+        super::cs::defer_gpu_drop(self.r.clone());
+    }
 }
 
 pub type PR = *mut Obj<Resource>;
@@ -186,4 +190,113 @@ pub(crate) fn plain_fns() -> &'static [usize] {
         ]
         .into_boxed_slice()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::d3d12::{cmdlist, cs, descheap, heap, queue};
+    use d3d12_metal::metal::queue::ListType;
+    use d3d12_metal::types::{
+        CommandQueueDesc, DescriptorHeapDesc, HeapDesc, HeapProperties, ResourceDesc,
+        dim, heap_type, resource_flags,
+    };
+
+    #[test]
+    fn placed_texture_residency_and_deferred_com_release_on_gpu() {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        unsafe {
+            let qd = CommandQueueDesc { Type: ListType::Direct as u32, Priority: 0, Flags: 0, NodeMask: 1 };
+            let mut q_ptr = std::ptr::null_mut();
+            assert_eq!(queue::create(&qd, &IID_ID3D12CommandQueue, &mut q_ptr), S_OK);
+            let q_obj = Obj::<queue::CommandQueue>::from_iface(q_ptr).unwrap();
+
+            let mut alloc_ptr = std::ptr::null_mut();
+            assert_eq!(queue::create_allocator(ListType::Direct as u32, &IID_ID3D12CommandAllocator, &mut alloc_ptr), S_OK);
+
+            let mut list_ptr = std::ptr::null_mut();
+            assert_eq!(
+                cmdlist::create(ListType::Direct as u32, alloc_ptr, std::ptr::null_mut(), &IID_ID3D12GraphicsCommandList, &mut list_ptr),
+                S_OK
+            );
+
+            let hd = HeapDesc {
+                SizeInBytes: 4 << 20,
+                Properties: HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+                Alignment: 65536,
+                Flags: 0x84,
+            };
+            let mut heap_ptr = std::ptr::null_mut();
+            assert_eq!(heap::create_heap(&hd, &IID_ID3D12Heap, &mut heap_ptr), S_OK);
+
+            let rd = ResourceDesc {
+                Dimension: dim::TEXTURE2D,
+                Width: 480,
+                Height: 270,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: 54, // DXGI_FORMAT_R16_FLOAT
+                SampleCount: 1,
+                Flags: resource_flags::ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut tex_ptr = std::ptr::null_mut();
+            assert_eq!(
+                heap::create_placed_resource(heap_ptr, 0, &rd, 0, std::ptr::null(), &IID_ID3D12Resource, &mut tex_ptr),
+                S_OK
+            );
+
+            let dhd = DescriptorHeapDesc { Type: 2 /* RTV */, NumDescriptors: 1, Flags: 0, NodeMask: 0 };
+            let mut rtv_heap_ptr = std::ptr::null_mut();
+            assert_eq!(descheap::create(&dhd, &IID_ID3D12DescriptorHeap, &mut rtv_heap_ptr), S_OK);
+            let rtv_h = Obj::<descheap::DescriptorHeap>::from_iface(rtv_heap_ptr)
+                .map(|o| Obj::get(o).h.cpu_base)
+                .unwrap();
+            descheap::create_render_target_view(std::ptr::null_mut(), tex_ptr, std::ptr::null(), rtv_h);
+
+            // Record ClearRenderTargetView + Close + ExecuteCommandLists through the COM
+            // vtables (exercising the async CS pipeline), then immediately Release every
+            // COM object before flushing/waiting so `final_release` -> `cs::defer_gpu_drop`
+            // keeps the placed texture, heap, descriptor heap, and allocator resident and
+            // alive across encoding and GPU execution under `MTL_DEBUG_LAYER=1`.
+            let list_vtbl = *(list_ptr as *const *const usize);
+            let clear_slot = ID3D12GraphicsCommandList10
+                .iter()
+                .position(|&m| m == "ClearRenderTargetView")
+                .unwrap();
+            let close_slot = ID3D12GraphicsCommandList10
+                .iter()
+                .position(|&m| m == "Close")
+                .unwrap();
+            let clear_fn: unsafe extern "win64" fn(*mut c_void, usize, *const [f32; 4], u32, *const c_void) =
+                std::mem::transmute(*list_vtbl.add(clear_slot));
+            let close_fn: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(*list_vtbl.add(close_slot));
+            let color = [0.25f32, 0.5, 0.75, 1.0];
+            clear_fn(list_ptr, rtv_h, &color, 0, std::ptr::null());
+            assert_eq!(close_fn(list_ptr), S_OK);
+
+            let q_vtbl = *(q_ptr as *const *const usize);
+            let ecl_slot = ID3D12CommandQueue1
+                .iter()
+                .position(|&m| m == "ExecuteCommandLists")
+                .unwrap();
+            let ecl_fn: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void) =
+                std::mem::transmute(*q_vtbl.add(ecl_slot));
+            let lists = [list_ptr];
+            ecl_fn(q_ptr, 1, lists.as_ptr());
+
+            com_release(tex_ptr);
+            com_release(heap_ptr);
+            com_release(rtv_heap_ptr);
+            com_release(list_ptr);
+            com_release(alloc_ptr);
+
+            cs::flush();
+            Obj::get(q_obj).q.wait_idle();
+            com_release(q_ptr);
+        }
+    }
 }

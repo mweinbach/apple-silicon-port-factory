@@ -246,7 +246,7 @@ unsafe extern "win64" fn get_desc(this: PQ, ret: *mut CommandQueueDesc) -> *mut 
 // ---------------------------------------------------------------------------
 
 pub struct CommandAllocator {
-    pub a: MtlAllocator,
+    pub a: Arc<MtlAllocator>,
 }
 
 static ACLASS: OnceLock<Class> = OnceLock::new();
@@ -258,6 +258,10 @@ impl ComClass for CommandAllocator {
             vtbl: build_named::<CommandAllocator>("ID3D12CommandAllocator", ID3D12CommandAllocator, &[m!("Reset" => allocator_reset)]),
             iids: &[IID_ID3D12Object, IID_ID3D12DeviceChild, IID_ID3D12Pageable, IID_ID3D12CommandAllocator],
         })
+    }
+
+    fn final_release(&self) {
+        cs::defer_gpu_drop(self.a.clone());
     }
 }
 
@@ -272,7 +276,7 @@ pub unsafe fn create_allocator(ty: u32, riid: *const Guid, out: *mut *mut c_void
     }
     *out = std::ptr::null_mut();
     let Some(a) = MtlAllocator::new(kind) else { return failed!(E_OUTOFMEMORY, "CreateCommandAllocator({kind:?}): newCommandAllocator failed") };
-    let o = Obj::new(CommandAllocator { a });
+    let o = Obj::new(CommandAllocator { a: Arc::new(a) });
     let hr = query_out(o as *mut c_void, riid, out);
     Obj::release(o);
     hr
