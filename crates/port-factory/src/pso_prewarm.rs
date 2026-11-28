@@ -756,10 +756,20 @@ pub fn run_pso_prewarm(opts: &PsoPrewarmOptions) -> Result<PsoPrewarmReport> {
             cmd.env("PORT_PSO_CACHE", &host_pso_cache);
             if clear_fallback {
                 cmd.env_remove("PORT_SHADER_CACHE_FALLBACK");
-            } else if host_shader_cache != *exported_sc {
-                // Seed from existing host `.aw2s` entries (which `ShaderCache` copies/re-keys into
-                // `PORT_SHADER_CACHE`) so already-converted shaders do not recompile.
-                cmd.env("PORT_SHADER_CACHE_FALLBACK", &host_shader_cache);
+            } else {
+                // Seed from an explicit `--shader-cache`, else the input `.app` bundle's own
+                // `Contents/Resources/ShaderCache` (e.g. `--game-dir Source.app --export-bundle
+                // Dest`), else the resolved host shader cache so already-converted `.aw2s` entries
+                // are copied/re-keyed into `PORT_SHADER_CACHE` without re-converting.
+                let seed_fallback = opts
+                    .shader_cache_dir
+                    .as_ref()
+                    .filter(|p| *p != exported_sc)
+                    .or_else(|| app_bundle_shader_cache.as_ref().filter(|p| *p != exported_sc))
+                    .or_else(|| (host_shader_cache != *exported_sc).then_some(&host_shader_cache));
+                if let Some(fb) = seed_fallback {
+                    cmd.env("PORT_SHADER_CACHE_FALLBACK", fb);
+                }
             }
         } else {
             if let Some(ref sc) = opts.shader_cache_dir {
@@ -1505,5 +1515,69 @@ mod tests {
         global_opts.pso_cache_dir = Some(pso_root);
         let global_resolved = resolve_manifest_inputs(&global_opts).unwrap();
         assert_eq!(global_resolved.pso_dirs.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_bundle_from_source_app_seeds_from_source_app_and_verifies_without_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDirGuard::create_unique("pso_export_from_app").unwrap();
+        let src_app = tmp.path().join("Source.app");
+        let src_res = src_app.join("Contents/Resources");
+        let src_sc = src_res.join("ShaderCache");
+        let src_pso_manifest = src_sc.join("pso/pso_manifest");
+        fs::create_dir_all(&src_res).unwrap();
+        fs::write(
+            src_res.join("game.toml"),
+            "[app]\nid = \"source-game\"\nname = \"Source\"\nexe = \"Source.exe\"\n",
+        )
+        .unwrap();
+        write_sample_manifest(&src_pso_manifest);
+
+        let dst_dir = tmp.path().join("DestExport");
+        let host_pso = tmp.path().join("host_pso");
+        fs::create_dir_all(&host_pso).unwrap();
+
+        let env_log = tmp.path().join("calls.log");
+        let fake_runner = tmp.path().join("fake-export-verify-runner.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             printf 'ARGS=%s|SC=%s|FB=%s|PSO=%s\\n' \"$*\" \"$PORT_SHADER_CACHE\" \"$PORT_SHADER_CACHE_FALLBACK\" \"$PORT_PSO_CACHE\" >> \"{}\"\n\
+             printf '{{\"schema_version\":1,\"command\":\"port-runner\",\"status\":\"ok\",\"exit_code\":0,\"data\":{{\"device_identity\":\"TestGPU\",\"was_cold_device\":false,\"manifests_processed\":1,\"tier1_compiled\":0,\"tier1_total\":0,\"tier1_failed\":0,\"tier1_cache_hits\":1,\"tier1_new_compiles\":0,\"pso_compiled\":1,\"pso_total\":1,\"pso_failed\":0,\"pso_archive_hits\":1,\"pso_memory_hits\":0,\"pso_new_compiles\":0,\"archive_written\":null,\"elapsed_ms\":1,\"verify\":{{\"passed\":true,\"archives_loaded\":1,\"indexed_keys\":1,\"pso_total\":1,\"pso_hits\":1,\"pso_misses\":0,\"archive_hits\":1,\"memory_hits\":0,\"compiles\":0,\"elapsed_ms\":1}}}}}}'\n",
+            env_log.display()
+        );
+        fs::write(&fake_runner, script).unwrap();
+        let mut perms = fs::metadata(&fake_runner).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake_runner, perms).unwrap();
+
+        let _env = EnvGuard::set(&[
+            ("PORT_SHADER_CACHE", None),
+            ("AW2_SHADER_CACHE", None),
+            ("PORT_SHADER_CACHE_FALLBACK", None),
+        ]);
+
+        let mut opts = PsoPrewarmOptions::new(tmp.path().to_path_buf());
+        opts.game_dir = Some(src_app);
+        opts.export_bundle_dir = Some(dst_dir.clone());
+        opts.pso_cache_dir = Some(host_pso.clone());
+        opts.verify = true;
+        opts.runner_override = Some(fake_runner);
+
+        let rep = run_pso_prewarm(&opts).unwrap();
+        assert_eq!(rep.runner_exit_code, 0);
+        let log = fs::read_to_string(&env_log).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 2, "expected separate prewarm + verify calls: {log}");
+        // Pass 1 (prewarm): seeds PORT_SHADER_CACHE_FALLBACK from Source.app's ShaderCache.
+        assert!(lines[0].contains("--prewarm-shaders"), "{}", lines[0]);
+        assert!(lines[0].contains(&format!("SC={}", dst_dir.display())), "{}", lines[0]);
+        assert!(lines[0].contains(&format!("FB={}", src_sc.display())), "{}", lines[0]);
+        assert!(lines[0].contains(&format!("PSO={}", host_pso.display())), "{}", lines[0]);
+        // Pass 2 (verify): clears PORT_SHADER_CACHE_FALLBACK so DestExport is verified standalone.
+        assert!(lines[1].contains("--verify-pso-cache"), "{}", lines[1]);
+        assert!(lines[1].contains(&format!("SC={}", dst_dir.display())), "{}", lines[1]);
+        assert!(lines[1].contains("FB=|"), "expected empty fallback during verify: {}", lines[1]);
     }
 }
