@@ -1304,12 +1304,32 @@ fn route_authorizes_native_module(
     true
 }
 
+fn is_live_run(args: &Args) -> bool {
+    !args.no_run
+        && !args.prewarm_aot
+        && !args.prewarm_shaders
+        && args.emit_static_o.is_none()
+        && !args.list_exports
+        && !args.diff_test
+        && !args.audio_harness
+}
+
 fn configure_manifest_native_modules(
     manifest: &port_manifest::GameManifest,
     base_dir: &std::path::Path,
     routing: &port_manifest::DllRoutingTable,
     child_process_mode: bool,
+    live_run: bool,
 ) -> Vec<std::sync::Arc<win32_rt::native_module::NativeModuleBinding>> {
+    if !live_run {
+        if !manifest.native_modules.is_empty() {
+            log::info!(
+                "port-runner: offline/non-live mode — skipping {} manifest native module(s) without calling dlopen",
+                manifest.native_modules.len()
+            );
+        }
+        return Vec::new();
+    }
     if child_process_mode {
         if !manifest.native_modules.is_empty() {
             log::warn!(
@@ -1665,10 +1685,11 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         None => port_manifest::GameManifest::default()
             .routing_table(plugin_dll_routes, env_override.as_deref()),
     };
+    let live_run = is_live_run(&args);
     if let Some(m) = &manifest {
         w::middleware::configure_from_manifest(m);
         let base_dir = manifest_dir.as_deref().unwrap_or(&game_dir);
-        configure_manifest_native_modules(m, base_dir, &routing, child_process_mode);
+        configure_manifest_native_modules(m, base_dir, &routing, child_process_mode, live_run);
     }
     if let Some(p) = plugin {
         p.on_pre_load();
@@ -1724,11 +1745,6 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         v8_jitless,
     );
     signals::install_handlers();
-    let live_run = !args.no_run
-        && !args.prewarm_aot
-        && args.emit_static_o.is_none()
-        && !args.list_exports
-        && !args.diff_test;
     if live_run {
         w::hitch::start_watchdog();
     }
@@ -2707,7 +2723,28 @@ exports = ["ChildNoop -> child_noop"]
 "#;
         let manifest = target::TargetManifest::parse(toml);
         let routing = manifest.routing_table(&[], None);
-        let bindings = configure_manifest_native_modules(&manifest, &dir, &routing, true);
+        // Offline / map-only modes must never dlopen native modules even when routing authorizes them.
+        for offline_args in [
+            vec!["--no-run"],
+            vec!["--prewarm-aot"],
+            vec!["--prewarm-shaders"],
+            vec!["--emit-static-o", "/tmp/out"],
+            vec!["--list-exports"],
+            vec!["--diff-test"],
+            vec!["--audio-harness"],
+        ] {
+            let parsed = parse_args_from(offline_args.into_iter().map(String::from));
+            assert!(!is_live_run(&parsed));
+        }
+        assert!(is_live_run(&parse_args_from(std::iter::empty::<String>())));
+        let b_offline = configure_manifest_native_modules(&manifest, &dir, &routing, false, false);
+        assert!(b_offline.is_empty(), "offline mode must skip native module dlopen");
+        assert!(
+            !marker_path.exists(),
+            "dylib constructor must never execute in offline/non-live mode"
+        );
+
+        let bindings = configure_manifest_native_modules(&manifest, &dir, &routing, true, true);
         assert_eq!(bindings.len(), 1);
         assert!(
             bindings[0].loaded_module().is_none(),
@@ -2755,7 +2792,8 @@ exports = ["ChildNoop -> child_noop"]
         let m_routes = target::TargetManifest::parse(toml_routes);
         // With --no-builtin-overrides (env_override = Some("0")), ALL three are blocked before dlopen.
         let r_no_overrides = m_routes.routing_table(&[], Some("0"));
-        let b_none = configure_manifest_native_modules(&m_routes, &dir, &r_no_overrides, false);
+        let b_none =
+            configure_manifest_native_modules(&m_routes, &dir, &r_no_overrides, false, true);
         assert!(b_none.is_empty(), "--no-builtin-overrides must skip all native modules");
         assert!(
             !marker_path.exists(),
@@ -2777,8 +2815,13 @@ exports = ["ChildNoop -> child_noop"]
             .native_modules
             .remove("route_env_blocked_fixture.dll");
         let r_only_blocked = m_only_blocked.routing_table(&[], None);
-        let b_blocked =
-            configure_manifest_native_modules(&m_only_blocked, &dir, &r_only_blocked, false);
+        let b_blocked = configure_manifest_native_modules(
+            &m_only_blocked,
+            &dir,
+            &r_only_blocked,
+            false,
+            true,
+        );
         assert!(
             b_blocked.is_empty(),
             "disabled and guest-only native modules must not be loaded"
