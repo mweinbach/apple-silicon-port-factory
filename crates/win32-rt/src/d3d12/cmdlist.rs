@@ -266,6 +266,12 @@ unsafe fn res_ptr(p: *mut c_void) -> Option<cs::SendPtr<Res>> {
     resource::from_ptr(p).map(|d| cs::SendPtr(Arc::as_ptr(&d.r)))
 }
 
+/// Owned `Arc` clone of the Metal resource behind an `ID3D12Resource*` (safe across
+/// deferred CS recording even if the caller releases the COM object immediately).
+unsafe fn res_arc(p: *mut c_void) -> Option<Arc<Res>> {
+    resource::from_ptr(p).map(|d| d.r.clone())
+}
+
 unsafe extern "win64" fn set_name_list(this: PL, name: *const u16) -> HRESULT {
     let label = read_wstr(name);
     rec(this, move |s| s.l.label = label);
@@ -899,7 +905,13 @@ pub fn temporal_upscale_enabled() -> bool {
     d3d12_metal::metal::metalfx::is_temporal_enabled()
 }
 
+/// Evict all cached `MTL4FXTemporalScaler` history entries associated with `context_id`.
+pub fn evict_temporal_scaler_context(context_id: u64) {
+    d3d12_metal::metal::metalfx::evict_temporal_scaler_context(context_id);
+}
+
 pub struct TemporalUpscaleDesc {
+    pub context_id: u64,
     pub output: *mut c_void,
     pub color: *mut c_void,
     pub depth: *mut c_void,
@@ -929,7 +941,7 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         log::error!(target: "d3d", "upscale_temporal: foreign command list {list:?}");
         return false;
     };
-    let (Some(d), Some(c)) = (res_ptr(desc.output), res_ptr(desc.color)) else {
+    let (Some(d), Some(c)) = (res_arc(desc.output), res_arc(desc.color)) else {
         log::error!(
             target: "d3d",
             "upscale_temporal: foreign resource (output={:?}, color={:?})",
@@ -938,7 +950,7 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         );
         return false;
     };
-    let (Some(depth), Some(motion)) = (res_ptr(desc.depth), res_ptr(desc.motion)) else {
+    let (Some(depth), Some(motion)) = (res_arc(desc.depth), res_arc(desc.motion)) else {
         return upscale_resources_subrect(
             list,
             desc.output,
@@ -949,8 +961,9 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
             desc.output_origin,
         );
     };
-    let exposure = if desc.exposure.is_null() { None } else { res_ptr(desc.exposure) };
-    let reactive = if desc.reactive_mask.is_null() { None } else { res_ptr(desc.reactive_mask) };
+    let exposure = if desc.exposure.is_null() { None } else { res_arc(desc.exposure) };
+    let reactive = if desc.reactive_mask.is_null() { None } else { res_arc(desc.reactive_mask) };
+    let context_id = desc.context_id;
     let render_size = desc.render_size;
     let upscale_size = desc.upscale_size;
     let jitter_offset = desc.jitter_offset;
@@ -969,15 +982,16 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
     let output_origin = desc.output_origin;
     rec(this, move |l| {
         let mut params = d3d12_metal::metal::metalfx::TemporalUpscaleParams::new(
-            &*d.0,
-            &*c.0,
-            &*depth.0,
-            &*motion.0,
+            &d,
+            &c,
+            &depth,
+            &motion,
             render_size,
             upscale_size,
         );
-        params.exposure = exposure.as_ref().map(|r| &*r.0);
-        params.reactive_mask = reactive.as_ref().map(|r| &*r.0);
+        params.context_id = context_id;
+        params.exposure = exposure.as_deref();
+        params.reactive_mask = reactive.as_deref();
         params.jitter_offset = jitter_offset;
         params.motion_vector_scale = motion_vector_scale;
         params.reset = reset;
@@ -1009,6 +1023,97 @@ pub unsafe fn upscale_resources(
     upscale_resources_subrect(list, dst, src, render_size, upscale_size, [0, 0], [0, 0])
 }
 
+/// Return `[width, height]` of a D3D12 resource COM interface (used by upscaler bridges
+/// when a caller omits explicit texture dimensions on tagged resources).
+pub unsafe fn resource_dimensions(iface: *mut c_void) -> Option<[u32; 2]> {
+    let d = resource::from_ptr(iface)?;
+    Some([d.r.desc.Width as u32, d.r.desc.Height])
+}
+
+/// Returns `true` when `iface` is a valid D3D12 `CommandList` COM object created by us.
+pub unsafe fn is_valid_command_list(iface: *mut c_void) -> bool {
+    Obj::<CommandList>::from_iface(iface).is_some()
+}
+
+/// Returns `true` when `iface` is a valid D3D12 `Resource` COM object created by us.
+pub unsafe fn is_valid_resource(iface: *mut c_void) -> bool {
+    resource::from_ptr(iface).is_some()
+}
+
+/// Release one reference on an owned D3D12 `Resource` COM interface (deferring Metal drop
+/// until queued GPU work drains).
+pub unsafe fn release_resource_iface(iface: *mut c_void) {
+    if let Some(obj) = Obj::<resource::Resource>::from_iface(iface) {
+        Obj::release(obj);
+    }
+}
+
+/// Snapshot a volatile D3D12 resource's current GPU contents on `list` into a private
+/// committed resource (`*reuse`), reusing `*reuse` when its descriptor matches.
+///
+/// Captures `Arc` handles in the recorded copy command so the copy stays valid even if the
+/// caller overwrites or releases `src` immediately after returning.
+pub unsafe fn snapshot_resource(
+    list: *mut c_void,
+    src: *mut c_void,
+    reuse: &mut Option<*mut c_void>,
+) -> Option<(*mut c_void, [u32; 2])> {
+    let this = Obj::<CommandList>::from_iface(list)?;
+    let src_res = resource::from_ptr(src)?;
+    let mut desc = src_res.r.desc;
+    desc.Alignment = 0;
+    desc.Flags &= !d3d12_metal::types::resource_flags::DENY_SHADER_RESOURCE;
+
+    let same_desc = |a: &d3d12_metal::types::ResourceDesc,
+                     b: &d3d12_metal::types::ResourceDesc| {
+        a.Dimension == b.Dimension
+            && a.Width == b.Width
+            && a.Height == b.Height
+            && a.DepthOrArraySize == b.DepthOrArraySize
+            && a.MipLevels == b.MipLevels
+            && a.Format == b.Format
+            && a.SampleCount == b.SampleCount
+            && a.SampleQuality == b.SampleQuality
+            && a.Layout == b.Layout
+            && a.Flags == b.Flags
+    };
+
+    let dst_iface = match *reuse {
+        Some(existing)
+            if resource::from_ptr(existing).is_some_and(|r| same_desc(&r.r.desc, &desc)) =>
+        {
+            existing
+        }
+        _ => {
+            let heap_props = d3d12_metal::types::HeapProperties {
+                Type: d3d12_metal::types::heap_type::DEFAULT,
+                ..Default::default()
+            };
+            let mtl = match Res::new_committed_default(&desc, &heap_props, "sl_volatile_snapshot") {
+                Ok(r) => r,
+                Err(e) => {
+                    log::warn!(target: "d3d", "snapshot_resource({desc:?}): {e:?}");
+                    return None;
+                }
+            };
+            let new_ptr = resource::Resource::wrap(Arc::new(mtl), 0, 0) as *mut c_void;
+            if let Some(old) = reuse.replace(new_ptr) {
+                release_resource_iface(old);
+            }
+            new_ptr
+        }
+    };
+
+    let src_arc = src_res.r.clone();
+    let dst_arc = resource::from_ptr(dst_iface)?.r.clone();
+    rec(this, move |l| {
+        if let Err(e) = l.l.copy_resource(&dst_arc, &src_arc) {
+            log::warn!(target: "d3d", "snapshot_resource copy_resource: {e}");
+        }
+    });
+    Some((dst_iface, [desc.Width as u32, desc.Height]))
+}
+
 pub unsafe fn upscale_resources_subrect(
     list: *mut c_void,
     dst: *mut c_void,
@@ -1022,14 +1127,14 @@ pub unsafe fn upscale_resources_subrect(
         log::error!(target: "d3d", "upscale_resources: foreign command list {list:?}");
         return false;
     };
-    let (Some(d), Some(s)) = (res_ptr(dst), res_ptr(src)) else {
+    let (Some(d), Some(s)) = (res_arc(dst), res_arc(src)) else {
         log::error!(target: "d3d", "upscale_resources: foreign resource ({dst:?}, {src:?})");
         return false;
     };
     rec(this, move |l| {
         if let Err(e) = l.l.upscale_resource_subrect(
-            &*d.0,
-            &*s.0,
+            &d,
+            &s,
             render_size,
             upscale_size,
             src_origin,

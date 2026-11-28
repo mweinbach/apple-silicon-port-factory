@@ -816,6 +816,7 @@ impl CommandList {
         let mut key = crate::metal::metalfx::TemporalScalerKey::new(
             in_w, in_h, w, h, s_fmt, depth_fmt, motion_fmt, d_fmt,
         )
+        .with_context_id(params.context_id)
         .with_reactive_format(reactive_fmt)
         .with_auto_exposure(params.auto_exposure)
         .with_dynamic_resolution(dynamic_resolution)

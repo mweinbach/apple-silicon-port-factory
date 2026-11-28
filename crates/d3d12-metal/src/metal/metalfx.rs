@@ -131,6 +131,7 @@ pub fn temporal_encode_count() -> u64 {
 /// `auto_exposure`, `dynamic_resolution`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TemporalScalerKey {
+    pub context_id: u64,
     pub input_w: u32,
     pub input_h: u32,
     pub output_w: u32,
@@ -158,6 +159,7 @@ impl TemporalScalerKey {
         output_fmt: MTLPixelFormat,
     ) -> Self {
         Self {
+            context_id: 0,
             input_w,
             input_h,
             output_w,
@@ -172,6 +174,11 @@ impl TemporalScalerKey {
             output_resolution_motion_vectors: false,
             jittered_motion_vectors: false,
         }
+    }
+
+    pub fn with_context_id(mut self, context_id: u64) -> Self {
+        self.context_id = context_id;
+        self
     }
 
     pub fn with_reactive_format(mut self, fmt: Option<MTLPixelFormat>) -> Self {
@@ -225,6 +232,7 @@ pub struct TemporalEncodeInputs<'a> {
 
 /// High-level D3D12 `Resource` parameters for `CommandList::upscale_temporal`.
 pub struct TemporalUpscaleParams<'a> {
+    pub context_id: u64,
     pub output: &'a Resource,
     pub color: &'a Resource,
     pub depth: &'a Resource,
@@ -260,6 +268,7 @@ impl<'a> TemporalUpscaleParams<'a> {
         upscale_size: [u32; 2],
     ) -> Self {
         Self {
+            context_id: 0,
             output,
             color,
             depth,
@@ -764,6 +773,18 @@ pub fn has_cached_temporal_scaler(key: TemporalScalerKey) -> bool {
         .unwrap()
         .get(&key)
         .is_some_and(Option::is_some)
+}
+
+/// Remove all cached `MTL4FXTemporalScaler` instances belonging to `context_id`
+/// (e.g. when a Streamline viewport or upscaler context is freed).
+pub fn evict_temporal_scaler_context(context_id: u64) {
+    let Some(rt) = runtime() else {
+        return;
+    };
+    rt.temporal_scalers
+        .lock()
+        .unwrap()
+        .retain(|k, _| k.context_id != context_id);
 }
 
 /// Fetch or create a cached `MTL4FXTemporalScaler` for `key`.
@@ -1978,5 +1999,44 @@ mod tests {
             Some(v) => std::env::set_var("PORT_METAL41_METALFX_OFFSETS", v),
             None => std::env::remove_var("PORT_METAL41_METALFX_OFFSETS"),
         }
+    }
+
+    #[test]
+    fn temporal_scaler_cache_isolates_history_by_context_id() {
+        if crate::metal::device().is_none() || !is_temporal_enabled() {
+            return;
+        }
+        let ctx_a = 0x5445_5354_0000_0001u64;
+        let ctx_b = 0x5445_5354_0000_0002u64;
+        evict_temporal_scaler_context(ctx_a);
+        evict_temporal_scaler_context(ctx_b);
+
+        let base = TemporalScalerKey::new(
+            128,
+            128,
+            256,
+            256,
+            MTLPixelFormat::RGBA16Float,
+            MTLPixelFormat::Depth32Float,
+            MTLPixelFormat::RG16Float,
+            MTLPixelFormat::RGBA16Float,
+        );
+        let key_a = base.with_context_id(ctx_a);
+        let key_b = base.with_context_id(ctx_b);
+        let scaler_a = get_or_create_temporal_scaler(key_a).expect("scaler A created");
+        let scaler_b = get_or_create_temporal_scaler(key_b).expect("scaler B created");
+        assert!(
+            !Arc::ptr_eq(&scaler_a, &scaler_b),
+            "distinct context_ids with identical formats/dims must get independent temporal scalers"
+        );
+        assert!(has_cached_temporal_scaler(key_a));
+        assert!(has_cached_temporal_scaler(key_b));
+
+        evict_temporal_scaler_context(ctx_a);
+        assert!(!has_cached_temporal_scaler(key_a));
+        assert!(has_cached_temporal_scaler(key_b));
+
+        evict_temporal_scaler_context(ctx_b);
+        assert!(!has_cached_temporal_scaler(key_b));
     }
 }
