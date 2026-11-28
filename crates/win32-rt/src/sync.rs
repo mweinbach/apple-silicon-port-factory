@@ -873,11 +873,17 @@ unsafe fn srw_wake(lock: AtomicWord) {
     }
 
     if !first_writer.is_null() {
-        batch.push(b.pop_node_locked(first_writer, UNPARK_WRITER_HANDOFF));
+        // Clear `SRW_PARKED` strictly BEFORE `pop_node_locked` releases `in_queue = false`
+        // so a final writer waking early (e.g. stale delayed notification) cannot reacquire
+        // while `SRW_PARKED` is still set and leave `SRW_WAITING_WRITER` orphaned.
         if !extra_writer && !has_any_reader {
-            lock.fetch_and(!SRW_PARKED, Relaxed);
+            lock.fetch_and(!SRW_PARKED, Release);
         }
+        batch.push(b.pop_node_locked(first_writer, UNPARK_WRITER_HANDOFF));
     } else if has_any_reader {
+        // Clear `SRW_PARKED | SRW_WAITING_WRITER` strictly BEFORE popping readers so no
+        // early-waking reader observes stale waiter bits or races with a new waiter's bits.
+        lock.fetch_and(!(SRW_PARKED | SRW_WAITING_WRITER), Release);
         let mut cur = *b.head.get();
         while !cur.is_null() {
             let next = (*cur).next;
@@ -886,9 +892,8 @@ unsafe fn srw_wake(lock: AtomicWord) {
             }
             cur = next;
         }
-        lock.fetch_and(!(SRW_PARKED | SRW_WAITING_WRITER), Relaxed);
     } else {
-        lock.fetch_and(!(SRW_PARKED | SRW_WAITING_WRITER), Relaxed);
+        lock.fetch_and(!(SRW_PARKED | SRW_WAITING_WRITER), Release);
     }
 
     b.lock.unlock();
