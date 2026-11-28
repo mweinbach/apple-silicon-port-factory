@@ -34,9 +34,13 @@
 //! `PORT_VERIFY_CACHE_DIR`), so the signed `.app` bundle stays 100% pristine and valid for
 //! Finder launch and Apple's `codesign --verify --deep --strict`.
 
-use crate::bundle_common::{codesign_verify_deep_strict, extract_plist_string};
+use crate::bundle_common::{
+    appledouble_sibling_name, codesign_verify_deep_strict, extract_plist_string,
+    is_valid_macos_appledouble_file, volume_supports_native_xattrs,
+};
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -928,18 +932,33 @@ enum DiskEntryKind {
 /// keyed by its `Contents/`-relative forward-slash path. Nested code bundle directories present
 /// in `files2` (e.g. `Frameworks/Foo.framework`) are recorded as `NestedCodeDir` without
 /// descending so their own `codesign --verify --deep --strict -R ...` verifies them recursively.
+///
+/// On non-native-xattr volumes (`volume_has_native_xattrs == false`, e.g. ExFAT / FAT32 SSDs),
+/// macOS stores extended attributes (such as `com.apple.provenance`) in AppleDouble (`._<sibling>`)
+/// sidecar files alongside sealed bundle entries. Genuine, unsealed XNU AppleDouble v2 sidecars
+/// paired with an existing sibling are validated in parallel and omitted to match Apple's
+/// `codesign --verify --deep --strict`; orphan, tampered, symlinked, or native-xattr-volume `._*`
+/// files are never omitted and fail verification as unsealed additions.
 fn collect_bundle_entries(
     contents_dir: &Path,
     main_exec_rel: &str,
     files2: &BTreeMap<String, CodeResourcesEntry>,
+    volume_has_native_xattrs: bool,
 ) -> Result<BTreeMap<String, DiskEntryKind>> {
     let mut found = BTreeMap::new();
+    let mut ad_candidates: Vec<(String, PathBuf)> = Vec::new();
     let mut stack = vec![contents_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
             continue;
         };
-        for entry in rd.flatten() {
+        let entries: Vec<fs::DirEntry> = rd.flatten().collect();
+        let sibling_names: HashSet<OsString> = if volume_has_native_xattrs {
+            HashSet::new()
+        } else {
+            entries.iter().map(|e| e.file_name()).collect()
+        };
+        for entry in entries {
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -964,10 +983,44 @@ fn collect_bundle_entries(
                     stack.push(p);
                 }
             } else if ft.is_file() {
+                if !volume_has_native_xattrs
+                    && !files2.contains_key(&rel)
+                    && appledouble_sibling_name(&entry.file_name())
+                        .is_some_and(|sib| sibling_names.contains(&sib))
+                {
+                    ad_candidates.push((rel, p));
+                    continue;
+                }
                 found.insert(rel, DiskEntryKind::File);
             }
         }
     }
+
+    if !ad_candidates.is_empty() {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(ad_candidates.len().max(1));
+        let next_idx = AtomicUsize::new(0);
+        let rejected: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    let Some((rel, full_path)) = ad_candidates.get(i) else {
+                        break;
+                    };
+                    if !is_valid_macos_appledouble_file(full_path) {
+                        rejected.lock().unwrap().push(rel.clone());
+                    }
+                });
+            }
+        });
+        for rel in rejected.into_inner().unwrap() {
+            found.insert(rel, DiskEntryKind::File);
+        }
+    }
+
     Ok(found)
 }
 
@@ -1176,6 +1229,21 @@ pub fn verify_bundle_codesign_fast_in(
     full_rehash: bool,
     cache_dir: Option<&Path>,
 ) -> Result<FastCodesignVerifyResult> {
+    let volume_has_native_xattrs = volume_supports_native_xattrs(&app_path.join("Contents"));
+    verify_bundle_codesign_fast_with_xattr_mode(
+        app_path,
+        full_rehash,
+        cache_dir,
+        volume_has_native_xattrs,
+    )
+}
+
+fn verify_bundle_codesign_fast_with_xattr_mode(
+    app_path: &Path,
+    full_rehash: bool,
+    cache_dir: Option<&Path>,
+    volume_has_native_xattrs: bool,
+) -> Result<FastCodesignVerifyResult> {
     let t0 = Instant::now();
 
     // Step 1: Verify the main `CFBundleExecutable`, Info.plist (slot -1), requirements,
@@ -1268,7 +1336,8 @@ pub fn verify_bundle_codesign_fast_in(
     // Step 3: Walk `Contents/` (including `MacOS/` helpers and `Frameworks/`) and verify the
     // exact set of files, symlinks, and nested code objects against `files2`.
     let contents_dir = app_path.join("Contents");
-    let disk_entries = collect_bundle_entries(&contents_dir, &main_exec_rel, &files2)?;
+    let disk_entries =
+        collect_bundle_entries(&contents_dir, &main_exec_rel, &files2, volume_has_native_xattrs)?;
 
     let mut unsealed_added = Vec::new();
     let mut bad_symlinks = Vec::new();
@@ -1961,5 +2030,197 @@ mod tests {
         // Final sanity check: restored bundle passes cleanly again!
         let final_ok = verify_bundle_codesign_fast_in(&app_dir, false, Some(&receipt_cache)).unwrap();
         assert!(final_ok.passed, "restored bundle should pass: {}", final_ok.detail);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fast_codesign_verify_handles_non_native_xattr_appledouble_sidecars_strictly() {
+        let root = TempDirGuard::create_unique("port-factory-codesign-ad").unwrap();
+        let receipt_cache = root.path().join("receipts");
+        fs::create_dir_all(&receipt_cache).unwrap();
+
+        let app_dir = root.path().join("AdTest.app");
+        let contents = app_dir.join("Contents");
+        let macos = contents.join("MacOS");
+        let resources = contents.join("Resources");
+        let game_dir = resources.join("Game");
+        fs::create_dir_all(&macos).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+
+        fs::write(
+            contents.join("Info.plist"),
+            crate::steam_library::generate_info_plist("AdTest", "AdTest", "1"),
+        )
+        .unwrap();
+        fs::write(resources.join("game.toml"), "[app]\nid = \"adtest\"\n").unwrap();
+        fs::write(game_dir.join("asset1.bin"), vec![0x5Au8; 16 * 1024]).unwrap();
+
+        let stub_rs = root.path().join("stub.rs");
+        fs::write(&stub_rs, "fn main() {}\n").unwrap();
+        let exe = macos.join("AdTest");
+        let st = Command::new("rustc")
+            .args([
+                "--edition=2021",
+                &stub_rs.to_string_lossy(),
+                "-o",
+                &exe.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+
+        codesign_ad_hoc_checked(&app_dir).unwrap();
+
+        let valid_ad = crate::bundle_common::tests::make_synthetic_macos_appledouble();
+        let sidecars = [
+            contents.join("._Info.plist"),
+            contents.join(".__CodeSignature"),
+            contents.join("._MacOS"),
+            contents.join("._Resources"),
+            macos.join("._AdTest"),
+            resources.join("._Game"),
+            resources.join("._game.toml"),
+            game_dir.join("._asset1.bin"),
+        ];
+        for p in &sidecars {
+            fs::write(p, &valid_ad).unwrap();
+        }
+
+        // 1. On native-xattr volumes (APFS), even genuine AppleDouble sidecars MUST FAIL.
+        let apfs_res =
+            verify_bundle_codesign_fast_with_xattr_mode(&app_dir, true, Some(&receipt_cache), true)
+                .unwrap();
+        assert!(
+            !apfs_res.passed,
+            "AppleDouble sidecars must fail on native-xattr volumes"
+        );
+        assert!(apfs_res.detail.contains("unsealed"), "{}", apfs_res.detail);
+
+        // 2. On non-native-xattr volumes (ExFAT / FAT32), genuine AppleDouble sidecars paired
+        //    with existing siblings MUST PASS while still hashing all real sealed files.
+        let exfat_res = verify_bundle_codesign_fast_with_xattr_mode(
+            &app_dir,
+            true,
+            Some(&receipt_cache),
+            false,
+        )
+        .unwrap();
+        assert!(
+            exfat_res.passed,
+            "genuine AppleDouble sidecars should pass on non-native-xattr volumes: {}",
+            exfat_res.detail
+        );
+        assert_eq!(exfat_res.hashed_files, 2); // game.toml + asset1.bin
+
+        // 3. Orphan AppleDouble (no sibling) MUST FAIL even on non-native-xattr volumes.
+        let orphan = game_dir.join("._orphan.bin");
+        fs::write(&orphan, &valid_ad).unwrap();
+        let orphan_res = verify_bundle_codesign_fast_with_xattr_mode(
+            &app_dir,
+            true,
+            Some(&receipt_cache),
+            false,
+        )
+        .unwrap();
+        assert!(!orphan_res.passed, "orphan AppleDouble must fail");
+        assert!(
+            orphan_res.detail.contains("._orphan.bin"),
+            "{}",
+            orphan_res.detail
+        );
+        fs::remove_file(&orphan).unwrap();
+
+        // 4. Tampered non-AppleDouble `._asset1.bin` MUST FAIL.
+        let asset_ad = game_dir.join("._asset1.bin");
+        fs::write(&asset_ad, b"NOT_APPLEDOUBLE").unwrap();
+        let bad_res = verify_bundle_codesign_fast_with_xattr_mode(
+            &app_dir,
+            true,
+            Some(&receipt_cache),
+            false,
+        )
+        .unwrap();
+        assert!(!bad_res.passed, "non-AppleDouble ._ file must fail");
+        assert!(bad_res.detail.contains("._asset1.bin"), "{}", bad_res.detail);
+
+        // 5. Trailing payload appended to valid AppleDouble MUST FAIL.
+        let mut smuggled = valid_ad.clone();
+        smuggled.push(0x41);
+        fs::write(&asset_ad, &smuggled).unwrap();
+        let smug_res = verify_bundle_codesign_fast_with_xattr_mode(
+            &app_dir,
+            true,
+            Some(&receipt_cache),
+            false,
+        )
+        .unwrap();
+        assert!(!smug_res.passed, "AppleDouble with trailing bytes must fail");
+        assert!(
+            smug_res.detail.contains("._asset1.bin"),
+            "{}",
+            smug_res.detail
+        );
+        fs::write(&asset_ad, &valid_ad).unwrap();
+
+        // 6. Double-prefixed `._._asset1.bin` MUST FAIL.
+        let double_ad = game_dir.join("._._asset1.bin");
+        fs::write(&double_ad, &valid_ad).unwrap();
+        let double_res = verify_bundle_codesign_fast_with_xattr_mode(
+            &app_dir,
+            true,
+            Some(&receipt_cache),
+            false,
+        )
+        .unwrap();
+        assert!(!double_res.passed, "double-prefixed ._._ file must fail");
+        assert!(
+            double_res.detail.contains("._._asset1.bin"),
+            "{}",
+            double_res.detail
+        );
+        fs::remove_file(&double_ad).unwrap();
+
+        // 7. Symlinked `._` sidecar MUST FAIL.
+        let sym_ad = resources.join("._game.toml");
+        fs::remove_file(&sym_ad).unwrap();
+        std::os::unix::fs::symlink("Game/._asset1.bin", &sym_ad).unwrap();
+        let sym_res = verify_bundle_codesign_fast_with_xattr_mode(
+            &app_dir,
+            true,
+            Some(&receipt_cache),
+            false,
+        )
+        .unwrap();
+        assert!(!sym_res.passed, "symlinked ._ sidecar must fail");
+        assert!(sym_res.detail.contains("._game.toml"), "{}", sym_res.detail);
+        fs::remove_file(&sym_ad).unwrap();
+        fs::write(&sym_ad, &valid_ad).unwrap();
+
+        // 8. Unsealed real file accompanied by a valid AppleDouble sidecar MUST STILL FAIL on the real file.
+        let evil = game_dir.join("evil.bin");
+        let evil_ad = game_dir.join("._evil.bin");
+        fs::write(&evil, b"UNSEALED").unwrap();
+        fs::write(&evil_ad, &valid_ad).unwrap();
+        let evil_res = verify_bundle_codesign_fast_with_xattr_mode(
+            &app_dir,
+            true,
+            Some(&receipt_cache),
+            false,
+        )
+        .unwrap();
+        assert!(!evil_res.passed, "unsealed file with sidecar must still fail");
+        assert!(evil_res.detail.contains("evil.bin"), "{}", evil_res.detail);
+        fs::remove_file(&evil).unwrap();
+        fs::remove_file(&evil_ad).unwrap();
+
+        // Restored bundle passes cleanly again under non-native-xattr mode.
+        let restored = verify_bundle_codesign_fast_with_xattr_mode(
+            &app_dir,
+            true,
+            Some(&receipt_cache),
+            false,
+        )
+        .unwrap();
+        assert!(restored.passed, "restored bundle should pass: {}", restored.detail);
     }
 }

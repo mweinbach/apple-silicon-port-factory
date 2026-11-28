@@ -10,13 +10,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-const BLOCKINFO: u64 = 0;
-const MODULE_BLOCK: u64 = 8;
-const CONSTANTS_BLOCK: u64 = 11;
-const FUNCTION_BLOCK: u64 = 12;
-const VALUE_SYMTAB_BLOCK: u64 = 14;
-const METADATA_BLOCK: u64 = 15;
-const TYPE_BLOCK_NEW: u64 = 17;
+pub(crate) const BLOCKINFO: u64 = 0;
+pub(crate) const MODULE_BLOCK: u64 = 8;
+pub(crate) const CONSTANTS_BLOCK: u64 = 11;
+pub(crate) const FUNCTION_BLOCK: u64 = 12;
+pub(crate) const VALUE_SYMTAB_BLOCK: u64 = 14;
+pub(crate) const METADATA_BLOCK: u64 = 15;
+pub(crate) const TYPE_BLOCK_NEW: u64 = 17;
 
 const METADATA_STRING: u64 = 1;
 const METADATA_VALUE: u64 = 2;
@@ -130,7 +130,7 @@ const VST_CODE_FNENTRY: u64 = 3;
 const BLOCKINFO_CODE_SETBID: u64 = 1;
 
 #[derive(Clone, Debug)]
-enum Op {
+pub(crate) enum Op {
     Literal(u64),
     Fixed(u32),
     Vbr(u32),
@@ -139,15 +139,15 @@ enum Op {
     Blob,
 }
 
-type Abbrev = Vec<Op>;
+pub(crate) type Abbrev = Vec<Op>;
 
-struct Bits<'a> {
-    data: &'a [u8],
-    pos: usize, // bit position
+pub(crate) struct Bits<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) pos: usize, // bit position
 }
 
 impl<'a> Bits<'a> {
-    fn read(&mut self, n: u32) -> Option<u64> {
+    pub(crate) fn read(&mut self, n: u32) -> Option<u64> {
         if n == 0 {
             return Some(0);
         }
@@ -167,7 +167,7 @@ impl<'a> Bits<'a> {
         Some(v)
     }
 
-    fn vbr(&mut self, n: u32) -> Option<u64> {
+    pub(crate) fn vbr(&mut self, n: u32) -> Option<u64> {
         if !(2..=32).contains(&n) {
             return None;
         }
@@ -187,11 +187,11 @@ impl<'a> Bits<'a> {
         }
     }
 
-    fn align32(&mut self) {
+    pub(crate) fn align32(&mut self) {
         self.pos = self.pos.next_multiple_of(32);
     }
 
-    fn at_end(&self) -> bool {
+    pub(crate) fn at_end(&self) -> bool {
         self.pos >= self.data.len() * 8
     }
 }
@@ -211,7 +211,7 @@ fn read_scalar(b: &mut Bits, op: &Op) -> Option<u64> {
 }
 
 /// Reads an abbreviated record: (code, operands). Blob bytes become one operand each.
-fn read_abbrev_record(b: &mut Bits, a: &Abbrev) -> Option<(u64, Vec<u64>)> {
+pub(crate) fn read_abbrev_record(b: &mut Bits, a: &Abbrev) -> Option<(u64, Vec<u64>)> {
     let mut vals = Vec::new();
     let mut i = 0;
     while i < a.len() {
@@ -244,7 +244,7 @@ fn read_abbrev_record(b: &mut Bits, a: &Abbrev) -> Option<(u64, Vec<u64>)> {
     Some((code, vals))
 }
 
-fn read_define_abbrev(b: &mut Bits) -> Option<Abbrev> {
+pub(crate) fn read_define_abbrev(b: &mut Bits) -> Option<Abbrev> {
     let n = b.vbr(5)?;
     let mut ops = Vec::with_capacity(n as usize);
     for _ in 0..n {
@@ -556,13 +556,13 @@ pub fn dxil_part_bitcode(dxil_part: &[u8]) -> Option<&[u8]> {
 
 /// Writes LSB-first bit fields, like LLVM's BitstreamWriter.
 #[derive(Default)]
-struct W {
-    out: Vec<u8>,
-    bit: usize,
+pub(crate) struct W {
+    pub(crate) out: Vec<u8>,
+    pub(crate) bit: usize,
 }
 
 impl W {
-    fn put(&mut self, v: u64, n: u32) {
+    pub(crate) fn put(&mut self, v: u64, n: u32) {
         for i in 0..n {
             if self.bit.is_multiple_of(8) {
                 self.out.push(0);
@@ -573,7 +573,7 @@ impl W {
             self.bit += 1;
         }
     }
-    fn vbr(&mut self, mut v: u64, n: u32) {
+    pub(crate) fn vbr(&mut self, mut v: u64, n: u32) {
         let hi = 1u64 << (n - 1);
         loop {
             if v < hi {
@@ -584,13 +584,13 @@ impl W {
             v >>= n - 1;
         }
     }
-    fn align(&mut self) {
+    pub(crate) fn align(&mut self) {
         while !self.bit.is_multiple_of(32) {
             self.put(0, 1);
         }
     }
     /// ENTER_SUBBLOCK with a placeholder length; returns the length word's byte index.
-    fn enter(&mut self, w: u32, id: u64, new_w: u32) -> usize {
+    pub(crate) fn enter(&mut self, w: u32, id: u64, new_w: u32) -> usize {
         self.put(1, w);
         self.vbr(id, 8);
         self.vbr(new_w as u64, 4);
@@ -599,13 +599,13 @@ impl W {
         self.put(0, 32);
         at
     }
-    fn end(&mut self, w: u32, len_at: usize) {
+    pub(crate) fn end(&mut self, w: u32, len_at: usize) {
         self.put(0, w);
         self.align();
         let words = ((self.out.len() - len_at - 4) / 4) as u32;
         self.out[len_at..len_at + 4].copy_from_slice(&words.to_le_bytes());
     }
-    fn unabbrev(&mut self, w: u32, code: u64, ops: &[u64]) {
+    pub(crate) fn unabbrev(&mut self, w: u32, code: u64, ops: &[u64]) {
         self.put(3, w);
         self.vbr(code, 6);
         self.vbr(ops.len() as u64, 6);
@@ -613,7 +613,7 @@ impl W {
             self.vbr(o, 6);
         }
     }
-    fn copy_subblock(&mut self, w: u32, id: u64, sub_w: u32, raw_bytes: &[u8]) {
+    pub(crate) fn copy_subblock(&mut self, w: u32, id: u64, sub_w: u32, raw_bytes: &[u8]) {
         self.put(1, w);
         self.vbr(id, 8);
         self.vbr(sub_w as u64, 4);

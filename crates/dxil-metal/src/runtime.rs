@@ -41,7 +41,187 @@ pub const DESCRIPTOR_TABLE_ENTRY_SIZE: usize = 24;
 const BUF_SIZE_MASK: u64 = 0xffff_ffff;
 const TEX_VIEW_OFFSET: u64 = 32;
 const TEX_VIEW_MASK: u64 = 0xff;
+/// Bits `40..46` of `IRDescriptorTableEntry.metadata` carry [`SwTypedFormat`] (`0` = native
+/// Metal hardware `MTLTextureTypeTextureBuffer`, non-zero = software raw-buffer decode/encode
+/// in [`crate::air_tbuf`] for views exceeding Metal's `maxTextureBufferWidth` or lacking
+/// hardware pixel-format support such as `R32G32B32_*` on Apple7–9).
+pub const SW_FORMAT_OFFSET: u64 = 40;
+pub const SW_FORMAT_MASK: u64 = 0x3f;
+/// Bits `48..60` of `IRDescriptorTableEntry.metadata` carry the 12-bit D3D12
+/// `Shader4ComponentMapping` swizzle when [`SW_FORMAT_OFFSET`] is non-zero.
+pub const SWIZZLE_OFFSET: u64 = 48;
+pub const SWIZZLE_MASK: u64 = 0xfff;
+/// 12-bit identity `Shader4ComponentMapping` (`R=0, G=1, B=2, A=3`, i.e., `0x1688 & 0xfff`).
+pub const DEFAULT_SWIZZLE: u32 = 0x0688;
 const TYPED_BUFFER_OFFSET: u64 = 63;
+
+/// Software typed-buffer format tag packed in bits `40..46` of
+/// `IRDescriptorTableEntry.metadata`. `Native` (`0`) selects the unmodified Metal
+/// `texture_buffer_1d` hardware fast path.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SwTypedFormat {
+    Native = 0,
+    // 32-bit float
+    R32Float = 1,
+    R32G32Float = 2,
+    R32G32B32Float = 3,
+    R32G32B32A32Float = 4,
+    // 16-bit float
+    R16Float = 5,
+    R16G16Float = 6,
+    R16G16B16A16Float = 7,
+    // 8-bit UNORM / SNORM
+    R8Unorm = 8,
+    R8G8Unorm = 9,
+    R8G8B8A8Unorm = 10,
+    B8G8R8A8Unorm = 11,
+    R8Snorm = 12,
+    R8G8Snorm = 13,
+    R8G8B8A8Snorm = 14,
+    // 16-bit UNORM / SNORM
+    R16Unorm = 15,
+    R16G16Unorm = 16,
+    R16G16B16A16Unorm = 17,
+    R16Snorm = 18,
+    R16G16Snorm = 19,
+    R16G16B16A16Snorm = 20,
+    // Packed float / unorm
+    R10G10B10A2Unorm = 21,
+    R11G11B10Float = 22,
+    // 32-bit UINT / SINT
+    R32Uint = 23,
+    R32G32Uint = 24,
+    R32G32B32Uint = 25,
+    R32G32B32A32Uint = 26,
+    R32Sint = 27,
+    R32G32Sint = 28,
+    R32G32B32Sint = 29,
+    R32G32B32A32Sint = 30,
+    // 16-bit UINT / SINT
+    R16Uint = 31,
+    R16G16Uint = 32,
+    R16G16B16A16Uint = 33,
+    R16Sint = 34,
+    R16G16Sint = 35,
+    R16G16B16A16Sint = 36,
+    // 8-bit UINT / SINT
+    R8Uint = 37,
+    R8G8Uint = 38,
+    R8G8B8A8Uint = 39,
+    R8Sint = 40,
+    R8G8Sint = 41,
+    R8G8B8A8Sint = 42,
+    // Packed UINT
+    R10G10B10A2Uint = 43,
+    // Extra 8-bit variants
+    B8G8R8X8Unorm = 44,
+    A8Unorm = 45,
+    R8G8B8A8UnormSrgb = 46,
+    B8G8R8A8UnormSrgb = 47,
+}
+
+impl SwTypedFormat {
+    /// Map a `DXGI_FORMAT` enum value to its software typed-buffer format tag and bytes-per-element.
+    pub const fn from_dxgi(dxgi: u32) -> Option<(Self, u64)> {
+        Some(match dxgi {
+            2 => (Self::R32G32B32A32Float, 16),
+            3 => (Self::R32G32B32A32Uint, 16),
+            4 => (Self::R32G32B32A32Sint, 16),
+            6 => (Self::R32G32B32Float, 12),
+            7 => (Self::R32G32B32Uint, 12),
+            8 => (Self::R32G32B32Sint, 12),
+            10 => (Self::R16G16B16A16Float, 8),
+            11 => (Self::R16G16B16A16Unorm, 8),
+            12 => (Self::R16G16B16A16Uint, 8),
+            13 => (Self::R16G16B16A16Snorm, 8),
+            14 => (Self::R16G16B16A16Sint, 8),
+            16 => (Self::R32G32Float, 8),
+            17 => (Self::R32G32Uint, 8),
+            18 => (Self::R32G32Sint, 8),
+            24 => (Self::R10G10B10A2Unorm, 4),
+            25 => (Self::R10G10B10A2Uint, 4),
+            26 => (Self::R11G11B10Float, 4),
+            28 => (Self::R8G8B8A8Unorm, 4),
+            29 => (Self::R8G8B8A8UnormSrgb, 4),
+            30 => (Self::R8G8B8A8Uint, 4),
+            31 => (Self::R8G8B8A8Snorm, 4),
+            32 => (Self::R8G8B8A8Sint, 4),
+            34 => (Self::R16G16Float, 4),
+            35 => (Self::R16G16Unorm, 4),
+            36 => (Self::R16G16Uint, 4),
+            37 => (Self::R16G16Snorm, 4),
+            38 => (Self::R16G16Sint, 4),
+            41 => (Self::R32Float, 4),
+            42 => (Self::R32Uint, 4),
+            43 => (Self::R32Sint, 4),
+            49 => (Self::R8G8Unorm, 2),
+            50 => (Self::R8G8Uint, 2),
+            51 => (Self::R8G8Snorm, 2),
+            52 => (Self::R8G8Sint, 2),
+            54 => (Self::R16Float, 2),
+            56 => (Self::R16Unorm, 2),
+            57 => (Self::R16Uint, 2),
+            58 => (Self::R16Snorm, 2),
+            59 => (Self::R16Sint, 2),
+            61 => (Self::R8Unorm, 1),
+            62 => (Self::R8Uint, 1),
+            63 => (Self::R8Snorm, 1),
+            64 => (Self::R8Sint, 1),
+            65 => (Self::A8Unorm, 1),
+            87 => (Self::B8G8R8A8Unorm, 4),
+            88 => (Self::B8G8R8X8Unorm, 4),
+            91 => (Self::B8G8R8A8UnormSrgb, 4),
+            _ => return None,
+        })
+    }
+
+    /// Bytes per element for a software typed-buffer format (`0` for [`Self::Native`]).
+    pub const fn bpe(self) -> u64 {
+        match self {
+            Self::Native => 0,
+            Self::R8Unorm | Self::R8Snorm | Self::R8Uint | Self::R8Sint | Self::A8Unorm => 1,
+            Self::R16Float
+            | Self::R16Unorm
+            | Self::R16Snorm
+            | Self::R16Uint
+            | Self::R16Sint
+            | Self::R8G8Unorm
+            | Self::R8G8Snorm
+            | Self::R8G8Uint
+            | Self::R8G8Sint => 2,
+            Self::R32Float
+            | Self::R32Uint
+            | Self::R32Sint
+            | Self::R16G16Float
+            | Self::R16G16Unorm
+            | Self::R16G16Snorm
+            | Self::R16G16Uint
+            | Self::R16G16Sint
+            | Self::R8G8B8A8Unorm
+            | Self::B8G8R8A8Unorm
+            | Self::B8G8R8X8Unorm
+            | Self::R8G8B8A8UnormSrgb
+            | Self::B8G8R8A8UnormSrgb
+            | Self::R8G8B8A8Snorm
+            | Self::R8G8B8A8Uint
+            | Self::R8G8B8A8Sint
+            | Self::R10G10B10A2Unorm
+            | Self::R10G10B10A2Uint
+            | Self::R11G11B10Float => 4,
+            Self::R32G32Float
+            | Self::R32G32Uint
+            | Self::R32G32Sint
+            | Self::R16G16B16A16Float
+            | Self::R16G16B16A16Unorm
+            | Self::R16G16B16A16Snorm
+            | Self::R16G16B16A16Uint
+            | Self::R16G16B16A16Sint => 8,
+            Self::R32G32B32Float | Self::R32G32B32Uint | Self::R32G32B32Sint => 12,
+            Self::R32G32B32A32Float | Self::R32G32B32A32Uint | Self::R32G32B32A32Sint => 16,
+        }
+    }
+}
 
 /// `IRDescriptorTableEntry`.
 #[repr(C)]
@@ -72,6 +252,15 @@ pub fn buffer_metadata(size: u64, texture_view_offset_in_elements: u32, typed_bu
     (size & BUF_SIZE_MASK)
         | ((texture_view_offset_in_elements as u64 & TEX_VIEW_MASK) << TEX_VIEW_OFFSET)
         | ((typed_buffer as u64) << TYPED_BUFFER_OFFSET)
+}
+
+/// Metadata encoding for a software-emulated typed buffer view (oversized `> 2^28` elements or
+/// format unsupported by native Metal texture buffers such as `R32G32B32_*` on Apple7–9).
+pub fn buffer_metadata_sw(size: u64, sw_format: SwTypedFormat, swizzle_12bit: u32) -> u64 {
+    (size & BUF_SIZE_MASK)
+        | (((sw_format as u64) & SW_FORMAT_MASK) << SW_FORMAT_OFFSET)
+        | (((swizzle_12bit as u64) & SWIZZLE_MASK) << SWIZZLE_OFFSET)
+        | (1u64 << TYPED_BUFFER_OFFSET)
 }
 
 impl DescriptorTableEntry {

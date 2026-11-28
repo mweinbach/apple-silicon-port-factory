@@ -492,6 +492,7 @@ fn build_temporal_desc(
     let out_res_mv = (create_flags & NGX_DLSS_FLAG_MV_LOW_RES) == 0 && create_flags != 0;
 
     let desc = crate::d3d12::cmdlist::TemporalUpscaleDesc {
+        context_id: 0,
         output: color_out as *mut c_void,
         color: color_in as *mut c_void,
         depth: depth as *mut c_void,

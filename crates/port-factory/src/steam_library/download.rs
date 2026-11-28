@@ -9,7 +9,9 @@ use super::discovery::{
 use super::macos_bundle::{convert_steam_game, ConversionFormat, SteamConvertOptions};
 use super::vdf::apply_post_install;
 use super::verify::{format_bundle_verify_report, verify_app_bundle, BundleVerifyReport};
-use crate::bundle_common::set_executable_mode;
+use crate::bundle_common::{
+    is_appledouble_sidecar, set_executable_mode, volume_supports_native_xattrs,
+};
 #[cfg(target_os = "macos")]
 use crate::bundle_codesign::verify_bundle_codesign_fast;
 use anyhow::{bail, Context, Result};
@@ -632,15 +634,17 @@ pub fn list_packaged_bundles(workspace_root: &Path) -> Vec<PackagedBundleInfo> {
                 .and_then(|s| GameManifest::parse(&s).exe)
                 .unwrap_or_default();
 
-            let aot_modules = fs::read_dir(res.join("AotCache"))
+            let aot_dir = res.join("AotCache");
+            let aot_native_xattrs = volume_supports_native_xattrs(&aot_dir);
+            let aot_modules = fs::read_dir(&aot_dir)
                 .ok()
                 .map(|r| {
                     r.flatten()
                         .filter(|e| {
-                            e.path()
-                                .extension()
-                                .and_then(|s| s.to_str())
-                                == Some("aot")
+                            let p = e.path();
+                            p.is_file()
+                                && !is_appledouble_sidecar(&p, aot_native_xattrs)
+                                && p.extension().and_then(|s| s.to_str()) == Some("aot")
                         })
                         .count()
                 })
