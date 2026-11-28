@@ -62,7 +62,7 @@ pub unsafe fn create(desc: *const DescriptorHeapDesc, riid: *const Guid, out: *m
     if out.is_null() {
         return S_FALSE;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     let label = format!("descriptor heap type {} x{}", d.Type, d.NumDescriptors);
     let h = match MtlHeap::new(d.Type, d.NumDescriptors, d.Flags & SHADER_VISIBLE != 0, &label) {
         Ok(h) => h,
@@ -70,7 +70,7 @@ pub unsafe fn create(desc: *const DescriptorHeapDesc, riid: *const Guid, out: *m
     };
     log::debug!(target: "d3d", "CreateDescriptorHeap({d:?}) cpu {:#x} gpu {:#x}", h.cpu_base, h.gpu_base);
     let o = Obj::new(DescriptorHeap { h: Arc::new(h), desc: d });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
 }

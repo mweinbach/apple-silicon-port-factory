@@ -65,21 +65,21 @@ pub unsafe fn create(desc: *const CommandQueueDesc, riid: *const Guid, out: *mut
     if desc.is_null() {
         return failed!(E_INVALIDARG, "CreateCommandQueue: null desc");
     }
-    let d = *desc;
+    let d = std::ptr::read_unaligned(desc);
     let Some(kind) = ListType::from_raw(d.Type).filter(|k| *k != ListType::Bundle) else {
         return failed!(E_INVALIDARG, "CreateCommandQueue: type {}", d.Type);
     };
     if out.is_null() {
         return S_FALSE;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     let Some(q) = Queue::new(kind, &format!("D3D12 {kind:?} queue")) else {
         return failed!(E_OUTOFMEMORY, "CreateCommandQueue({d:?}): MTL4CommandQueue creation failed");
     };
     let o = Obj::new(CommandQueue { q: Arc::new(q), desc: d });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
-    log::info!(target: "d3d", "CreateCommandQueue({d:?}) -> {hr:#x} ({:?})", *out);
+    log::info!(target: "d3d", "CreateCommandQueue({d:?}) -> {hr:#x} ({:?})", std::ptr::read_unaligned(out));
     hr
 }
 
@@ -294,10 +294,10 @@ pub unsafe fn create_allocator(ty: u32, riid: *const Guid, out: *mut *mut c_void
     if out.is_null() {
         return S_FALSE;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     let Some(a) = MtlAllocator::new(kind) else { return failed!(E_OUTOFMEMORY, "CreateCommandAllocator({kind:?}): newCommandAllocator failed") };
     let o = Obj::new(CommandAllocator { a: Arc::new(a) });
-    let hr = query_out(o as *mut c_void, riid, out);
+    let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     hr
 }

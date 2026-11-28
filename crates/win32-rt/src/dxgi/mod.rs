@@ -95,12 +95,12 @@ pub unsafe extern "win64" fn CreateDXGIFactory2(flags: u32, riid: *const Guid, o
     if out.is_null() {
         return E_POINTER;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     if flags & DXGI_CREATE_FACTORY_DEBUG != 0 {
         log::info!(target: "d3d", "CreateDXGIFactory2: DXGI_CREATE_FACTORY_DEBUG ignored (no debug layer)");
     }
     let f = Obj::new(Factory { flags, window: AtomicUsize::new(0) });
-    let hr = query_out(f as *mut c_void, riid, out);
+    let hr = query_out_obj(f, riid, out);
     Obj::release(f);
     log::info!(target: "d3d", "CreateDXGIFactory2(flags {flags:#x}, {:?}) -> {hr:#x}", Guid::read(riid).unwrap_or_default());
     hr
@@ -201,7 +201,7 @@ type PF = *mut Obj<Factory>;
 
 unsafe extern "win64" fn factory_get_parent(_this: PF, _riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     if !out.is_null() {
-        *out = std::ptr::null_mut();
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
     E_NOINTERFACE
 }
@@ -210,11 +210,11 @@ unsafe extern "win64" fn enum_adapters(this: PF, i: u32, out: *mut *mut c_void) 
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     if i != 0 || crate::d3d12::mtl::device().is_none() {
         return DXGI_ERROR_NOT_FOUND;
     }
-    *out = adapter::new_adapter(this) as *mut c_void;
+    std::ptr::write_unaligned(out, adapter::new_adapter(this) as *mut c_void);
     S_OK
 }
 
@@ -222,13 +222,13 @@ unsafe extern "win64" fn enum_adapter_by_gpu_preference(this: PF, i: u32, pref: 
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     log::debug!(target: "d3d", "EnumAdapterByGpuPreference({i}, pref {pref})");
     if i != 0 || crate::d3d12::mtl::device().is_none() {
         return DXGI_ERROR_NOT_FOUND;
     }
     let a = adapter::new_adapter(this);
-    let hr = query_out(a as *mut c_void, riid, out);
+    let hr = query_out_obj(a, riid, out);
     Obj::release(a);
     hr
 }
@@ -237,13 +237,13 @@ unsafe extern "win64" fn enum_adapter_by_luid(this: PF, luid: u64, riid: *const 
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     if crate::d3d12::mtl::device().is_none() || luid != adapter::adapter_luid() {
         log::warn!(target: "d3d", "EnumAdapterByLuid({luid:#x}): no such adapter");
         return DXGI_ERROR_NOT_FOUND;
     }
     let a = adapter::new_adapter(this);
-    let hr = query_out(a as *mut c_void, riid, out);
+    let hr = query_out_obj(a, riid, out);
     Obj::release(a);
     hr
 }
@@ -296,7 +296,7 @@ unsafe extern "win64" fn get_window_association(this: PF, out: *mut HWND) -> HRE
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    *out = Obj::get(this).window.load(Ordering::Relaxed) as HWND;
+    std::ptr::write_unaligned(out, Obj::get(this).window.load(Ordering::Relaxed) as HWND);
     S_OK
 }
 
@@ -567,7 +567,7 @@ const DXGI_FEATURE_PRESENT_ALLOW_TEARING: u32 = 0;
 unsafe extern "win64" fn check_feature_support(_this: PF, feature: u32, data: *mut c_void, size: u32) -> HRESULT {
     match feature {
         DXGI_FEATURE_PRESENT_ALLOW_TEARING if size == 4 && !data.is_null() => {
-            *(data as *mut BOOL) = TRUE;
+            std::ptr::write_unaligned(data as *mut BOOL, TRUE);
             S_OK
         }
         _ => {
@@ -575,6 +575,32 @@ unsafe extern "win64" fn check_feature_support(_this: PF, feature: u32, data: *m
             E_INVALIDARG
         }
     }
+}
+
+/// Pure-integer leaf DXGI COM vtable methods (`<= 8` integer args, no XMM args,
+/// never re-enter guest code) eligible for `DF_PLAIN` direct calls.
+pub fn plain_com_fns() -> &'static [usize] {
+    static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        let mut v = vec![
+            factory_get_parent as *const () as usize,
+            enum_adapters as *const () as usize,
+            enum_adapter_by_gpu_preference as *const () as usize,
+            enum_adapter_by_luid as *const () as usize,
+            enum_warp_adapter as *const () as usize,
+            create_software_adapter as *const () as usize,
+            make_window_association as *const () as usize,
+            get_window_association as *const () as usize,
+            is_current as *const () as usize,
+            is_windowed_stereo_enabled as *const () as usize,
+            get_creation_flags as *const () as usize,
+            check_feature_support as *const () as usize,
+            get_shared_resource_adapter_luid as *const () as usize,
+        ];
+        v.extend_from_slice(&iunknown_leaf_fns::<Factory>());
+        v.extend_from_slice(adapter::plain_fns());
+        v.into_boxed_slice()
+    })
 }
 
 #[cfg(test)]

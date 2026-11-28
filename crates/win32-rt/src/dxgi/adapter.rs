@@ -156,7 +156,7 @@ pub unsafe fn new_adapter(factory: *mut Obj<Factory>) -> PA {
 }
 
 unsafe extern "win64" fn adapter_get_parent(this: PA, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query_out(Obj::get(this).factory as *mut c_void, riid, out)
+    query_out_obj(Obj::get(this).factory, riid, out)
 }
 
 /// DXGI_ADAPTER_DESC3 layout (DESC/DESC1/DESC2 are prefixes of it).
@@ -343,7 +343,7 @@ unsafe extern "win64" fn query_video_memory_info(_this: PA, node: u32, group: u3
         return E_INVALIDARG;
     }
     let (budget, current_usage) = mtl::dynamic_vram_budget();
-    *out = match group {
+    let info = match group {
         // DXGI_MEMORY_SEGMENT_GROUP_LOCAL: everything lives here (unified memory).
         0 => VideoMemoryInfo {
             budget,
@@ -356,11 +356,39 @@ unsafe extern "win64" fn query_video_memory_info(_this: PA, node: u32, group: u3
         1 => VideoMemoryInfo { budget: 0, current_usage: 0, available_for_reservation: 0, current_reservation: 0 },
         _ => return E_INVALIDARG,
     };
+    std::ptr::write_unaligned(out, info);
     S_OK
 }
 
 unsafe extern "win64" fn set_video_memory_reservation(_this: PA, _node: u32, _group: u32, _bytes: u64) -> HRESULT {
     S_OK
+}
+
+/// Pure-integer leaf `IDXGIAdapter` / `IDXGIOutput` COM methods (`<= 8` integer args,
+/// no XMM args, never re-enter guest code) eligible for `DF_PLAIN`.
+pub(crate) fn plain_fns() -> &'static [usize] {
+    static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
+    FNS.get_or_init(|| {
+        let mut v = vec![
+            adapter_get_parent as *const () as usize,
+            get_desc as *const () as usize,
+            get_desc1 as *const () as usize,
+            get_desc2 as *const () as usize,
+            get_desc3 as *const () as usize,
+            check_interface_support as *const () as usize,
+            query_video_memory_info as *const () as usize,
+            set_video_memory_reservation as *const () as usize,
+            register_budget_event as *const () as usize,
+            unregister_budget_event as *const () as usize,
+            register_hcp_teardown_event as *const () as usize,
+            unregister_hcp_teardown_event as *const () as usize,
+            enum_outputs as *const () as usize,
+            output_get_parent as *const () as usize,
+        ];
+        v.extend_from_slice(&iunknown_leaf_fns::<Adapter>());
+        v.extend_from_slice(&iunknown_leaf_fns::<Output>());
+        v.into_boxed_slice()
+    })
 }
 
 unsafe extern "win64" fn enum_outputs(this: PA, i: u32, out: *mut *mut c_void) -> HRESULT {
@@ -498,7 +526,7 @@ fn monitor(o: &Output) -> crate::macos::display::Monitor {
 }
 
 unsafe extern "win64" fn output_get_parent(this: PO, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    query_out(Obj::get(this).adapter as *mut c_void, riid, out)
+    query_out_obj(Obj::get(this).adapter, riid, out)
 }
 
 #[repr(C)]
