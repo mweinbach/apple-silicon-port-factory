@@ -961,3 +961,116 @@ fn air_tbuf_rewriter_d3d_conversion_rules_saturation_rtz_and_srgb_on_metal_gpu()
     }
     assert!(max_inv_err < 0.05, "expected max inverse-sRGB error < 0.05, got {max_inv_err:.5}");
 }
+
+#[test]
+fn air_tbuf_rewriter_emits_expected_helper_attributes() {
+    let Some(orig_metallib) = compile_msl_to_metallib(MSL_TEST_SRC) else {
+        eprintln!("skipping air_tbuf attribute test: xcrun metal unavailable");
+        return;
+    };
+    let rewritten = rewrite_metallib_typed_buffers(&orig_metallib)
+        .expect("rewrite_metallib_typed_buffers must rewrite typed-buffer metallib");
+
+    // Extract embedded AIR bitcode payload from the single-entry MTLB container.
+    assert!(rewritten.len() >= 88 && &rewritten[0..4] == b"MTLB");
+    let bc_off = u64::from_le_bytes(rewritten[72..80].try_into().unwrap()) as usize;
+    let bc_sz = u64::from_le_bytes(rewritten[80..88].try_into().unwrap()) as usize;
+    let bc = &rewritten[bc_off..bc_off + bc_sz];
+    assert!(
+        &bc[0..4] == b"BC\xc0\xde" || &bc[0..4] == &[0xde, 0xc0, 0x17, 0x0b],
+        "expected LLVM bitcode or wrapper magic inside MTLB, got {:02x?}",
+        &bc[0..4]
+    );
+
+    let tmp_bc = unique_temp_path("dxil-air-tbuf-attrs", ".air");
+    std::fs::write(&tmp_bc, bc).expect("write extracted AIR bitcode");
+    let dis = Command::new("xcrun")
+        .args(["metal-dis", "-o", "-"])
+        .arg(&tmp_bc)
+        .output();
+    let _ = std::fs::remove_file(&tmp_bc);
+    let out = match dis {
+        Ok(o) => o,
+        Err(_) => {
+            eprintln!("skipping air_tbuf attribute test: xcrun metal-dis unavailable");
+            return;
+        }
+    };
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("unable to find utility") || stderr.contains("not found") {
+            eprintln!("skipping air_tbuf attribute test: xcrun metal-dis unavailable");
+            return;
+        }
+        panic!("xcrun metal-dis failed:\n{stderr}");
+    }
+    let ir = String::from_utf8_lossy(&out.stdout);
+
+    // Collect `attributes #N = { ... }` definitions.
+    let mut attr_groups: std::collections::HashMap<String, Vec<String>> = Default::default();
+    for line in ir.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("attributes #") {
+            if let Some((num, body)) = rest.split_once(" = {") {
+                if let Some(inner) = body.strip_suffix('}') {
+                    let tokens = inner.split_whitespace().map(|s| s.to_string()).collect();
+                    attr_groups.insert(format!("#{num}"), tokens);
+                }
+            }
+        }
+    }
+
+    let mut slow_read = 0usize;
+    let mut slow_write = 0usize;
+    let mut fast_read = 0usize;
+    let mut fast_write = 0usize;
+
+    for line in ir.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("define ") || !trimmed.contains("@__port_tbuf_") {
+            continue;
+        }
+        let name_start = trimmed.find("@__port_tbuf_").unwrap() + 1;
+        let name_end = trimmed[name_start..].find('(').unwrap() + name_start;
+        let fn_name = &trimmed[name_start..name_end];
+        let hash_pos = trimmed
+            .rfind('#')
+            .unwrap_or_else(|| panic!("helper {fn_name} missing attribute group: {trimmed}"));
+        let group_id = trimmed[hash_pos..].split_whitespace().next().unwrap();
+        let attrs = attr_groups
+            .get(group_id)
+            .unwrap_or_else(|| panic!("missing attributes definition for {group_id} on {fn_name}"));
+        let has = |a: &str| attrs.iter().any(|t| t == a);
+
+        if fn_name.starts_with("__port_tbuf_read_") && fn_name.ends_with("_slow") {
+            slow_read += 1;
+            assert!(has("cold") && has("noinline") && has("nounwind") && has("readonly") && has("willreturn"),
+                "{fn_name} expected cold+noinline+nounwind+readonly+willreturn, got {attrs:?}");
+            assert!(!has("alwaysinline"), "{fn_name} must not be alwaysinline: {attrs:?}");
+        } else if fn_name.starts_with("__port_tbuf_write_") && fn_name.ends_with("_slow") {
+            slow_write += 1;
+            assert!(has("cold") && has("noinline") && has("nounwind") && has("willreturn"),
+                "{fn_name} expected cold+noinline+nounwind+willreturn, got {attrs:?}");
+            assert!(!has("readonly") && !has("alwaysinline"),
+                "{fn_name} must not be readonly or alwaysinline: {attrs:?}");
+        } else if fn_name.starts_with("__port_tbuf_read_") || fn_name.starts_with("__port_tbuf_get_width_") {
+            fast_read += 1;
+            assert!(has("alwaysinline") && has("nounwind") && has("readonly") && has("willreturn"),
+                "{fn_name} expected alwaysinline+nounwind+readonly+willreturn, got {attrs:?}");
+            assert!(!has("cold") && !has("noinline"), "{fn_name} must not be cold/noinline: {attrs:?}");
+        } else if fn_name.starts_with("__port_tbuf_write_") || fn_name.starts_with("__port_tbuf_fence_") {
+            fast_write += 1;
+            assert!(has("alwaysinline") && has("nounwind") && has("willreturn"),
+                "{fn_name} expected alwaysinline+nounwind+willreturn, got {attrs:?}");
+            assert!(!has("readonly") && !has("cold") && !has("noinline"),
+                "{fn_name} must not be readonly/cold/noinline: {attrs:?}");
+        } else {
+            panic!("unexpected helper function name: {fn_name}");
+        }
+    }
+
+    assert_eq!(slow_read, 2, "expected read_f32_slow + read_int_slow");
+    assert_eq!(slow_write, 2, "expected write_f32_slow + write_int_slow");
+    assert!(fast_read >= 4, "expected read + get_width wrappers, got {fast_read}");
+    assert!(fast_write >= 4, "expected write + fence wrappers, got {fast_write}");
+}

@@ -661,6 +661,8 @@ fn g45_stage_a_desc_table_res_exact_elides_disjoint_uav_and_bounded_class_barrie
     let run_case = |exact_on: bool| -> (u64, u64, u64, Vec<f32>) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_desc_table_res_exact = exact_on;
+        l.opts.opt_cs_intra_barrier_v2 = false;
+        l.opts.opt_sm66_handle_kind_v2 = false;
         let cnt0 = stats::c::desc_table_cs_exact.load(Relaxed);
 
         l.begin(&alloc).unwrap();
@@ -903,6 +905,8 @@ fn g45_stage_b_gfx_desc_table_exact_resolves_per_resource_vs_ps_ia_binds_and_gua
     let run_case = |exact_on: bool| -> (u32, u32, u32, u32, u32, u64, u32) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_gfx_desc_table_exact = exact_on;
+        l.opts.opt_cs_intra_barrier_v2 = false;
+        l.opts.opt_sm66_handle_kind_v2 = false;
         let cnt0 = stats::c::gfx_desc_table_exact.load(Relaxed);
 
         l.begin(&alloc).unwrap();
@@ -2191,6 +2195,8 @@ fn g47_stage_b_cs_intra_barrier_exact_skips_disjoint_and_orders_real_hazard_on_g
     let run_case = |exact_on: bool| -> (u64, u64, u64, [f32; 4], [f32; 4], [f32; 4]) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_cs_intra_barrier_exact = exact_on;
+        l.opts.opt_cs_intra_barrier_v2 = false;
+        l.opts.opt_sm66_handle_kind_v2 = false;
         let ex0 = stats::c::cs_intra_barrier_exact.load(Relaxed);
         l.begin(&alloc).unwrap();
         l.pt_armed = true;
