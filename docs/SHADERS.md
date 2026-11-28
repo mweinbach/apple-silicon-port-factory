@@ -47,19 +47,31 @@ caches compiled Metal 4 pipeline archives (`MTL4Archive`) on disk. Its default b
      `Contents/Resources/ShaderCache`) while writing new entries to the writable user cache
      (`PORT_SHADER_CACHE` / `AW2_SHADER_CACHE`, default `~/Translator/ShaderCache`).
 
-4. **Metal 4 PSO Archive Cache & Cold-Device Prewarming (`src/pso_cache.rs`, `crates/d3d12-metal/src/metal/pso_manifest.rs`)**
+4. **Metal 4 PSO Archive Cache, Cold-Device Prewarming & Warm Hydration (`src/pso_cache.rs`, `src/pso_manifest.rs`, `crates/d3d12-metal/src/metal/pso_manifest.rs`)**
    - Wraps `MTL4Compiler` and `MTL4Archive` (`PORT_PSO_CACHE` / `AW2_PSO_CACHE`, default
      `<shader cache>/pso/<gpu>-<hash(MTLDevice.name | macOS build)>/`) so compiled
      `MTLComputePipelineState` and `MTLRenderPipelineState` binaries persist per GPU + macOS build
      with automatic compaction, corrupt-archive recovery, periodic `Present` flushes (D3D12 &
      D3D11), and guaranteed flush on `ExitProcess`.
-   - Records GPU- and OS-independent Compute/Graphics/Mesh PSO recipes into `pso_manifest/records.p2m`
-     (with optional read-only bundled fallback `PORT_PSO_MANIFEST_FALLBACK`).
-   - When launched on a **new Mac or after a macOS update** (`is_cold_device() == true`, 0 loaded
-     `.mtl4a` archives for the current GPU+OS), `port-runner` automatically precompiles recorded
-     Tier-1 shaders and Metal 4 PSOs in parallel into the new device's `MTL4Archive` before
-     entering the game (`PORT_PREWARM_SHADERS=auto|force|0`, or run explicitly via
-     `port-runner --prewarm-shaders`).
+   - Records GPU- and OS-independent Compute, Graphics (including lazy-ICB variants), Mesh, Geometry,
+     and Tessellation PSO recipes into portable `records.p2m` + content-addressed `blobs/`. When a
+     `game.toml` provides `[app] id`, `port-runner` scopes default writable manifests per game
+     (`<pso cache>/pso_manifests/<id>` and `<shader cache>/manifests/<id>`) so bundles never mix
+     recipes across games, while deduplicating against any read-only bundled fallback
+     (`PORT_PSO_MANIFEST_FALLBACK`, `PORT_SHADER_MANIFEST_FALLBACK`) to avoid redundant Frame 0
+     disk writes.
+   - Prewarmed manifest content digests are tracked per GPU+OS build in
+     `<device_dir>/prewarmed_manifests.txt`. When launched on a **new Mac, after a macOS update**,
+     or with an **unseen bundled `.app` `PsoManifest`**, `port-runner` automatically precompiles
+     recorded Tier-1 shaders and Metal 4 PSOs in parallel into the local device's `MTL4Archive`
+     before entering the game (`PORT_PREWARM_SHADERS=auto|force|0`).
+   - On warm launches, `PORT_PSO_HYDRATE` (default `1` on macOS, `0` on iOS) hydrates archived
+     recipes in the background under strict `run_cache_only` + `run_archive_only` mode (0 GPU
+     compiles) while `port-runner` loads guest PEs so `Create*PipelineState` hits in-memory
+     pipelines immediately.
+   - Offline prewarm, portable bundle export (portable Tier-1 `.aw2s` + `PsoManifest` inside `.app`,
+     zero host-specific `*.mtl4a`), and strict archive-only cache-hit validation are exposed via
+     `cargo opsdb -- pso-prewarm` (and `port-runner --prewarm-shaders --verify-pso-cache`).
 
 5. **Function-constant specialization (`crates/d3d12-metal/src/metal/pipeline.rs`)**
    - When the converter emits Metal function constants (`reflection.needs_function_constants`, e.g.
@@ -81,11 +93,18 @@ caches compiled Metal 4 pipeline archives (`MTL4Archive`) on disk. Its default b
 
 ## 3. CLI & Prewarming
 
-- **Universal shader inspection & conversion (`port-factory`):**
+- **Universal shader & Metal 4 PSO prewarming (`port-factory` / `port-runner`):**
   ```sh
   cargo opsdb -- shader-inspect path/to/shader.dxil
   cargo opsdb -- shader-convert path/to/shader.spv --msl-out out.metal --out out.metallib
   cargo opsdb -- precompile-shaders /path/to/game/
+
+  # Inspect, offline-prewarm into MTL4Archive, and verify 100% archive-only cache hits
+  cargo opsdb -- pso-prewarm --manifest games/<id>/game.toml --verify
+  cargo opsdb -- pso-prewarm --pso-manifest /path/to/pso_manifest --export-bundle out/apps/Game.app --verify
+  cargo opsdb -- pso-prewarm --pso-manifest /path/to/pso_manifest --verify-only --json
+  cargo opsdb -- aot-prewarm --manifest games/<id>/game.toml --game-dir /path/to/game --with-pso-prewarm --verify
+  cargo runner -- --prewarm-shaders --pso-manifest /path/to/pso_manifest --verify-pso-cache --json
   ```
 - **Alan Wake 2 `.binrfx` corpus prewarming (`dxil-metal --features tools`):**
   ```sh
