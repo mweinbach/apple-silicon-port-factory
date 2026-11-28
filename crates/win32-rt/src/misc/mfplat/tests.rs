@@ -702,3 +702,468 @@ fn dxgi_device_manager_and_surface_buffer() {
         com_call_release(d3d11_dev);
     }
 }
+
+#[repr(C)]
+struct TestAsyncCallback {
+    vtbl: *const usize,
+    refs: std::sync::atomic::AtomicU32,
+    preferred_queue: u32,
+    calls: std::sync::Arc<(std::sync::Mutex<Vec<(usize, usize)>>, std::sync::Condvar)>,
+}
+
+unsafe extern "win64" fn test_cb_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return crate::types::E_POINTER;
+    }
+    std::ptr::write_unaligned(ppv, std::ptr::null_mut());
+    let g = crate::com::read_guid(riid).unwrap();
+    if g == IID_IUnknown || g == IID_IMFAsyncCallback {
+        let cb = &*(this as *const TestAsyncCallback);
+        cb.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        return S_OK;
+    }
+    crate::types::E_NOINTERFACE
+}
+
+unsafe extern "win64" fn test_cb_add_ref(this: usize) -> u32 {
+    let cb = &*(this as *const TestAsyncCallback);
+    cb.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+unsafe extern "win64" fn test_cb_release(this: usize) -> u32 {
+    let cb = &*(this as *const TestAsyncCallback);
+    let prev = cb.refs.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        drop(Box::from_raw(this as *mut TestAsyncCallback));
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+
+unsafe extern "win64" fn test_cb_get_params(
+    this: usize,
+    pflags: *mut u32,
+    pqueue: *mut u32,
+) -> HRESULT {
+    let cb = &*(this as *const TestAsyncCallback);
+    if cb.preferred_queue == 0 {
+        return crate::types::E_NOTIMPL;
+    }
+    if !pflags.is_null() {
+        std::ptr::write_unaligned(pflags, 0);
+    }
+    if !pqueue.is_null() {
+        std::ptr::write_unaligned(pqueue, cb.preferred_queue);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn test_cb_invoke(this: usize, p_async_result: *mut c_void) -> HRESULT {
+    let cb = &*(this as *const TestAsyncCallback);
+    // AddRef p_async_result so the test thread can safely call EndGetEvent / GetStatus on it.
+    crate::com::com_call_add_ref(p_async_result);
+    let get_state_no_ref: unsafe extern "win64" fn(*mut c_void) -> *mut c_void =
+        vslot(p_async_result, 7);
+    let st = get_state_no_ref(p_async_result) as usize;
+    let (m, cv) = &*cb.calls;
+    m.lock().unwrap().push((p_async_result as usize, st));
+    cv.notify_all();
+    S_OK
+}
+
+fn make_test_callback(
+    preferred_queue: u32,
+) -> (
+    *mut c_void,
+    std::sync::Arc<(std::sync::Mutex<Vec<(usize, usize)>>, std::sync::Condvar)>,
+) {
+    static VTBL: std::sync::OnceLock<[usize; 5]> = std::sync::OnceLock::new();
+    let vtbl = VTBL.get_or_init(|| {
+        crate::com::register_vtable([
+            test_cb_qi as *const () as usize,
+            test_cb_add_ref as *const () as usize,
+            test_cb_release as *const () as usize,
+            test_cb_get_params as *const () as usize,
+            test_cb_invoke as *const () as usize,
+        ])
+    });
+    let calls = std::sync::Arc::new((std::sync::Mutex::new(Vec::new()), std::sync::Condvar::new()));
+    let obj = Box::new(TestAsyncCallback {
+        vtbl: vtbl.as_ptr(),
+        refs: std::sync::atomic::AtomicU32::new(1),
+        preferred_queue,
+        calls: std::sync::Arc::clone(&calls),
+    });
+    (Box::into_raw(obj) as *mut c_void, calls)
+}
+
+#[test]
+fn media_event_and_event_queue_sync_async_and_shutdown() {
+    unsafe {
+        assert!(crate::lookup("mfplat.dll", "MFCreateMediaEvent").is_some());
+        assert!(crate::lookup("mfplat.dll", "MFCreateEventQueue").is_some());
+        assert!(crate::lookup("mfplat.dll", "MFPutWorkItem").is_some());
+
+        // 1. MFCreateMediaEvent with PROPVARIANT UI4 value + IMFAttributes.
+        let ext = guid("11112222-3333-4444-5555-666677778888");
+        let mut pv_in = [0u8; 24];
+        std::ptr::write_unaligned(pv_in.as_mut_ptr() as *mut u16, 19u16); // VT_UI4
+        std::ptr::write_unaligned(pv_in.as_mut_ptr().add(8) as *mut u32, 0x1234_5678);
+
+        let mut ev: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaEvent(101, &ext, S_OK, pv_in.as_ptr(), &mut ev), S_OK);
+        assert!(!ev.is_null());
+
+        let get_type: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(ev, 33);
+        let get_ext: unsafe extern "win64" fn(*mut c_void, *mut Guid) -> HRESULT = vslot(ev, 34);
+        let get_status: unsafe extern "win64" fn(*mut c_void, *mut HRESULT) -> HRESULT = vslot(ev, 35);
+        let get_val: unsafe extern "win64" fn(*mut c_void, *mut u8) -> HRESULT = vslot(ev, 36);
+
+        let mut met = 0u32;
+        let mut got_ext = Guid::default();
+        let mut got_hr = -1i32;
+        let mut pv_out = [0u8; 24];
+        assert_eq!(get_type(ev, &mut met), S_OK);
+        assert_eq!(get_ext(ev, &mut got_ext), S_OK);
+        assert_eq!(get_status(ev, &mut got_hr), S_OK);
+        assert_eq!(get_val(ev, pv_out.as_mut_ptr()), S_OK);
+        assert_eq!(met, 101);
+        assert_eq!(got_ext, ext);
+        assert_eq!(got_hr, S_OK);
+        assert_eq!(std::ptr::read_unaligned(pv_out.as_ptr() as *const u16), 19);
+        assert_eq!(std::ptr::read_unaligned(pv_out.as_ptr().add(8) as *const u32), 0x1234_5678);
+        clear_propvariant_local(pv_out.as_mut_ptr());
+
+        // 2. MFCreateEventQueue: NO_WAIT empty -> MF_E_NO_EVENTS_AVAILABLE; QueueEvent -> FIFO GetEvent.
+        let mut q: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateEventQueue(&mut q), S_OK);
+        let get_ev: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT = vslot(q, 3);
+        let begin_ev: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT = vslot(q, 4);
+        let end_ev: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT = vslot(q, 5);
+        let queue_ev: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT = vslot(q, 6);
+        let queue_var: unsafe extern "win64" fn(*mut c_void, u32, *const Guid, HRESULT, *const u8) -> HRESULT = vslot(q, 7);
+        let queue_unk: unsafe extern "win64" fn(*mut c_void, u32, *const Guid, HRESULT, *mut c_void) -> HRESULT = vslot(q, 8);
+        let shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(q, 9);
+
+        let mut popped: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_ev(q, MF_EVENT_FLAG_NO_WAIT, &mut popped), MF_E_NO_EVENTS_AVAILABLE);
+        assert_eq!(queue_ev(q, ev), S_OK);
+        assert_eq!(get_ev(q, MF_EVENT_FLAG_NO_WAIT, &mut popped), S_OK);
+        assert_eq!(popped, ev);
+        com_call_release(popped);
+        com_call_release(ev);
+
+        // 3. Async BeginGetEvent -> second subscriber rejected with MF_E_MULTIPLE_SUBSCRIBERS ->
+        //    QueueEventParamUnk wakes subscriber on work queue -> EndGetEvent retrieves event & IUnknown value.
+        let mut state_obj: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut state_obj, 2), S_OK);
+        let (cb, calls) = make_test_callback(0);
+        assert_eq!(begin_ev(q, cb, state_obj), S_OK);
+        assert_eq!(begin_ev(q, cb, std::ptr::null_mut()), MF_E_MULTIPLE_SUBSCRIBERS);
+
+        let mut payload: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut payload, 1), S_OK);
+        assert_eq!(queue_unk(q, 202, &ext, S_OK, payload), S_OK);
+
+        let (ar_ptr, got_state) = {
+            let (m, cv) = &*calls;
+            let mut g = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.is_empty() {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for BeginGetEvent callback");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            g.remove(0)
+        };
+        assert_eq!(got_state, state_obj as usize);
+
+        let mut async_ev: *mut c_void = std::ptr::null_mut();
+        assert_eq!(end_ev(q, ar_ptr as *mut c_void, &mut async_ev), S_OK);
+        assert!(!async_ev.is_null());
+        let get_type2: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(async_ev, 33);
+        let get_val2: unsafe extern "win64" fn(*mut c_void, *mut u8) -> HRESULT = vslot(async_ev, 36);
+        let mut met2 = 0u32;
+        assert_eq!(get_type2(async_ev, &mut met2), S_OK);
+        assert_eq!(met2, 202);
+        let mut pv_unk = [0u8; 24];
+        assert_eq!(get_val2(async_ev, pv_unk.as_mut_ptr()), S_OK);
+        assert_eq!(std::ptr::read_unaligned(pv_unk.as_ptr() as *const u16), 13); // VT_UNKNOWN
+        assert_eq!(std::ptr::read_unaligned(pv_unk.as_ptr().add(8) as *const usize), payload as usize);
+        crate::misc::ole32::PropVariantClear(pv_unk.as_mut_ptr());
+        com_call_release(async_ev);
+        com_call_release(ar_ptr as *mut c_void);
+
+        // 4. Pending BeginGetEvent during Shutdown wakes subscriber with MF_E_SHUTDOWN.
+        assert_eq!(begin_ev(q, cb, std::ptr::null_mut()), S_OK);
+        assert_eq!(shutdown(q), S_OK);
+        assert_eq!(queue_var(q, 303, &ext, S_OK, std::ptr::null()), MF_E_SHUTDOWN);
+
+        let (sd_ar, _) = {
+            let (m, cv) = &*calls;
+            let mut g = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.is_empty() {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for Shutdown callback");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            g.remove(0)
+        };
+        let mut after_sd: *mut c_void = std::ptr::null_mut();
+        assert_eq!(end_ev(q, sd_ar as *mut c_void, &mut after_sd), MF_E_SHUTDOWN);
+        assert!(after_sd.is_null());
+        com_call_release(sd_ar as *mut c_void);
+
+        com_call_release(payload);
+        com_call_release(state_obj);
+        com_call_release(cb);
+        com_call_release(q);
+    }
+}
+
+#[test]
+fn work_queue_put_work_item_and_custom_queue() {
+    unsafe {
+        let mut wq = 0u32;
+        assert_eq!(MFAllocateWorkQueue(&mut wq), S_OK);
+        assert!(wq >= 0x0001_0001);
+
+        let (cb, calls) = make_test_callback(wq);
+        assert_eq!(MFPutWorkItem(0xDEAD_BEEF, cb, std::ptr::null_mut()), MF_E_INVALID_WORKQUEUE);
+
+        let mut st1: *mut c_void = std::ptr::null_mut();
+        let mut st2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut st1, 1), S_OK);
+        assert_eq!(MFCreateAttributes(&mut st2, 1), S_OK);
+
+        // Two items queued onto serial custom queue must execute in strict FIFO order.
+        assert_eq!(MFPutWorkItem(wq, cb, st1), S_OK);
+        assert_eq!(MFPutWorkItem(wq, cb, st2), S_OK);
+
+        let results = {
+            let (m, cv) = &*calls;
+            let mut g = m.lock().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.len() < 2 {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for MFPutWorkItem callbacks");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            std::mem::take(&mut *g)
+        };
+        assert_eq!(results[0].1, st1 as usize);
+        assert_eq!(results[1].1, st2 as usize);
+        for (ar, _) in results {
+            com_call_release(ar as *mut c_void);
+        }
+
+        assert_eq!(MFUnlockWorkQueue(wq), S_OK);
+        assert_eq!(MFUnlockWorkQueue(wq), MF_E_INVALID_WORKQUEUE);
+        com_call_release(st1);
+        com_call_release(st2);
+        com_call_release(cb);
+    }
+}
+
+#[test]
+fn stream_and_presentation_descriptors_media_type_handler_and_clone() {
+    unsafe {
+        assert!(crate::lookup("mfplat.dll", "MFCreateStreamDescriptor").is_some());
+        assert!(crate::lookup("mfplat.dll", "MFCreatePresentationDescriptor").is_some());
+
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71"); // MFMediaType_Video
+        let mut mt0: *mut c_void = std::ptr::null_mut();
+        let mut mt1: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt0), S_OK);
+        assert_eq!(MFCreateMediaType(&mut mt1), S_OK);
+
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt0, 24);
+        assert_eq!(set_guid(mt0, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+        assert_eq!(set_guid(mt0, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12), S_OK);
+        assert_eq!(set_guid(mt1, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+        assert_eq!(set_guid(mt1, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12), S_OK);
+
+        let types = [mt0];
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateStreamDescriptor(7, 1, types.as_ptr(), &mut sd), S_OK);
+
+        let get_id: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(sd, 33);
+        let get_mth: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT = vslot(sd, 34);
+        let mut sid = 0u32;
+        assert_eq!(get_id(sd, &mut sid), S_OK);
+        assert_eq!(sid, 7);
+
+        let mut mth: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_mth(sd, &mut mth), S_OK);
+        let is_sup: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> HRESULT = vslot(mth, 3);
+        let get_cnt: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(mth, 4);
+        let get_by_idx: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT = vslot(mth, 5);
+        let set_cur: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT = vslot(mth, 6);
+        let get_cur: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT = vslot(mth, 7);
+        let get_maj: unsafe extern "win64" fn(*mut c_void, *mut Guid) -> HRESULT = vslot(mth, 8);
+
+        let mut cnt = 0u32;
+        assert_eq!(get_cnt(mth, &mut cnt), S_OK);
+        assert_eq!(cnt, 1);
+        let mut cur: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_cur(mth, &mut cur), MF_E_NOT_INITIALIZED);
+        assert_eq!(is_sup(mth, mt1, std::ptr::null_mut()), S_OK);
+        assert_eq!(set_cur(mth, mt1), S_OK);
+        assert_eq!(get_cur(mth, &mut cur), S_OK);
+        assert_eq!(cur, mt1);
+        com_call_release(cur);
+        let mut maj = Guid::default();
+        assert_eq!(get_maj(mth, &mut maj), S_OK);
+        assert_eq!(maj, video_major);
+        let mut out_mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_by_idx(mth, 0, &mut out_mt), S_OK);
+        assert_eq!(out_mt, mt0);
+        com_call_release(out_mt);
+        assert_eq!(get_by_idx(mth, 1, &mut out_mt), MF_E_NO_MORE_TYPES);
+
+        // IMFPresentationDescriptor: streams start deselected; SelectStream / Clone preserve state & attributes.
+        let sds = [sd];
+        let mut pd: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreatePresentationDescriptor(1, sds.as_ptr(), &mut pd), S_OK);
+
+        let pd_cnt: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(pd, 33);
+        let pd_get: unsafe extern "win64" fn(*mut c_void, u32, *mut BOOL, *mut *mut c_void) -> HRESULT = vslot(pd, 34);
+        let pd_sel: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(pd, 35);
+        let pd_desel: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(pd, 36);
+        let pd_clone: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT = vslot(pd, 37);
+        let pd_set_u32: unsafe extern "win64" fn(*mut c_void, *const Guid, u32) -> HRESULT = vslot(pd, 21);
+        let pd_get_u32: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u32) -> HRESULT = vslot(pd, 7);
+
+        let tag_key = guid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+        assert_eq!(pd_set_u32(pd, &tag_key, 42), S_OK);
+        let mut n_sd = 0u32;
+        assert_eq!(pd_cnt(pd, &mut n_sd), S_OK);
+        assert_eq!(n_sd, 1);
+
+        let mut selected: BOOL = TRUE;
+        let mut got_sd: *mut c_void = std::ptr::null_mut();
+        assert_eq!(pd_get(pd, 0, &mut selected, &mut got_sd), S_OK);
+        assert_eq!(selected, FALSE);
+        assert_eq!(got_sd, sd);
+        com_call_release(got_sd);
+
+        assert_eq!(pd_sel(pd, 0), S_OK);
+        assert_eq!(pd_sel(pd, 1), E_INVALIDARG);
+
+        let mut pd2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(pd_clone(pd, &mut pd2), S_OK);
+        // Deselecting on original must not alter the clone.
+        assert_eq!(pd_desel(pd, 0), S_OK);
+        assert_eq!(pd_get(pd2, 0, &mut selected, &mut got_sd), S_OK);
+        assert_eq!(selected, TRUE);
+        com_call_release(got_sd);
+        let mut tag_val = 0u32;
+        assert_eq!(pd_get_u32(pd2, &tag_key, &mut tag_val), S_OK);
+        assert_eq!(tag_val, 42);
+
+        com_call_release(pd2);
+        com_call_release(pd);
+        com_call_release(mth);
+        com_call_release(sd);
+        com_call_release(mt1);
+        com_call_release(mt0);
+    }
+}
+
+#[test]
+fn mft_enum_ex_empty_and_registered_activate() {
+    unsafe {
+        assert!(crate::lookup("mfplat.dll", "MFTEnumEx").is_some());
+
+        let cat = guid("d6c02d4b-6833-45b4-971a-05a4b04bab91"); // MFT_CATEGORY_VIDEO_DECODER
+        let mut arr: *mut *mut c_void = 0x1234usize as *mut *mut c_void;
+        let mut count = 99u32;
+        assert_eq!(
+            MFTEnumEx(
+                &cat,
+                mft_enum::MFT_ENUM_FLAG_SYNCMFT,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut arr,
+                &mut count,
+            ),
+            S_OK
+        );
+        assert!(arr.is_null());
+        assert_eq!(count, 0);
+
+        // Register a temporary MFT and verify category/type filtering, attributes, and activation.
+        let test_clsid = guid("99998888-7777-6666-5555-444433332222");
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let h264_sub = guid("34363248-0000-0010-8000-00aa00389b71");
+        let in_info = mft_enum::MftRegisterTypeInfo {
+            guid_major_type: video_major,
+            guid_subtype: h264_sub,
+        };
+        let out_info = mft_enum::MftRegisterTypeInfo {
+            guid_major_type: video_major,
+            guid_subtype: MF_VIDEO_FORMAT_NV12,
+        };
+        mft_enum::register_test_mft(mft_enum::RegisteredMft {
+            clsid: test_clsid,
+            category: cat,
+            friendly_name: "Test H264 Decoder".to_string(),
+            flags: mft_enum::MFT_ENUM_FLAG_SYNCMFT | mft_enum::MFT_ENUM_FLAG_LOCALMFT,
+            input_types: vec![in_info],
+            output_types: vec![out_info],
+            factory: Some(std::sync::Arc::new(|riid, ppv| {
+                let mut attrs: *mut c_void = std::ptr::null_mut();
+                let hr = MFCreateAttributes(&mut attrs, 1);
+                if hr < 0 {
+                    return hr;
+                }
+                let qhr = com_call_qi(attrs, riid, ppv);
+                com_call_release(attrs);
+                qhr
+            })),
+        });
+
+        assert_eq!(
+            MFTEnumEx(&cat, 0, &in_info, &out_info, &mut arr, &mut count),
+            S_OK
+        );
+        assert_eq!(count, 1);
+        assert!(!arr.is_null());
+        let act = std::ptr::read_unaligned(arr);
+        assert!(!act.is_null());
+
+        let get_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut Guid) -> HRESULT =
+            vslot(act, 10);
+        let mut got_clsid = Guid::default();
+        assert_eq!(get_guid(act, &mft_enum::MFT_TRANSFORM_CLSID_ATTRIBUTE, &mut got_clsid), S_OK);
+        assert_eq!(got_clsid, test_clsid);
+
+        let activate: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+            vslot(act, 33);
+        let shutdown_obj: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(act, 34);
+        let mut obj1: *mut c_void = std::ptr::null_mut();
+        let mut obj2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(activate(act, &IID_IMFAttributes, &mut obj1), S_OK);
+        assert_eq!(activate(act, &IID_IMFAttributes, &mut obj2), S_OK);
+        assert_eq!(obj1, obj2, "repeated ActivateObject must return cached instance");
+        assert_eq!(shutdown_obj(act), S_OK);
+        com_call_release(obj1);
+        com_call_release(obj2);
+        com_call_release(act);
+        CoTaskMemFree(arr as *mut c_void);
+
+        mft_enum::unregister_test_mft(&test_clsid);
+    }
+}
