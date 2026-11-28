@@ -64,6 +64,9 @@ std::thread_local! {
             k: [0; 8],
         })
     };
+    /// Sticky per-thread hint: `false` guarantees `TLS_AVX512.zmm_hi[0..16]` are all zero,
+    /// keeping `current_zmm_hi_dirty_mask()` O(1) on threads that never dirty ZMM `[511:256]`.
+    static TLS_AVX512_ZMM_HI_NONZERO: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// Raw pointer to the current thread's [`Avx512State`] (stored in `Cpu::jx.avx512_state`).
@@ -82,6 +85,7 @@ pub(super) fn with_avx512_mut<R>(f: impl FnOnce(&mut Avx512State) -> R) -> R {
 #[cfg(test)]
 pub fn avx512_reset() {
     with_avx512_mut(|st| *st = Avx512State::default());
+    TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.set(false));
 }
 
 /// Snapshot this thread's [`Avx512State`].
@@ -93,17 +97,44 @@ pub fn avx512_snapshot() -> Avx512State {
 /// Restore this thread's [`Avx512State`] from a prior snapshot.
 #[cfg(target_arch = "aarch64")]
 pub fn avx512_restore(st: Avx512State) {
+    let dirty = zmm_hi_dirty_mask(&st) != 0;
     with_avx512_mut(|cur| *cur = st);
+    TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.set(dirty));
 }
 
 /// Compute the 16-bit dirty mask of `zmm0..15` upper halves (`[511:256]`) in `st`.
-#[cfg(target_arch = "aarch64")]
+#[inline]
 pub(super) fn zmm_hi_dirty_mask(st: &Avx512State) -> u16 {
     let mut mask = 0u16;
     for i in 0..16 {
         if st.zmm_hi[i][0] != 0 || st.zmm_hi[i][1] != 0 {
             mask |= 1u16 << i;
         }
+    }
+    mask
+}
+
+/// Compute this thread's exact 16-bit `zmm_hi_dirty` mask from `TLS_AVX512`.
+/// Fast O(1) when this thread has no non-zero `zmm_hi[0..16]` state.
+#[inline(always)]
+pub(super) fn current_zmm_hi_dirty_mask() -> u16 {
+    if !TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.get()) {
+        debug_assert_eq!(
+            TLS_AVX512.with(|c| zmm_hi_dirty_mask(unsafe { &*c.get() })),
+            0,
+            "TLS_AVX512_ZMM_HI_NONZERO was false while TLS_AVX512.zmm_hi had non-zero lanes"
+        );
+        return 0;
+    }
+    current_zmm_hi_dirty_mask_slow()
+}
+
+#[cold]
+#[inline(never)]
+fn current_zmm_hi_dirty_mask_slow() -> u16 {
+    let mask = TLS_AVX512.with(|c| zmm_hi_dirty_mask(unsafe { &*c.get() }));
+    if mask == 0 {
+        TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.set(false));
     }
     mask
 }
@@ -125,6 +156,7 @@ pub(super) fn clear_zmm_hi_reg(cpu: &mut Cpu, d: usize) {
 pub(super) fn clear_all_zmm_hi(cpu: &mut Cpu) {
     with_avx512_mut(|st| st.zmm_hi = [[0; 2]; 16]);
     cpu.jx.zmm_hi_dirty = 0;
+    TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.set(false));
 }
 
 // =================================================================================================
@@ -1021,6 +1053,7 @@ fn write_zmm_vl(cpu: &mut Cpu, st: &mut Avx512State, reg: u8, vl: u8, v: [u128; 
         st.zmm_hi[r] = [out[2], out[3]];
         if out[2] != 0 || out[3] != 0 {
             cpu.jx.zmm_hi_dirty |= 1u16 << r;
+            TLS_AVX512_ZMM_HI_NONZERO.with(|f| f.set(true));
         } else {
             cpu.jx.zmm_hi_dirty &= !(1u16 << r);
         }

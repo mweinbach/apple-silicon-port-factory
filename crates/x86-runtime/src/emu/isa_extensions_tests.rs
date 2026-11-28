@@ -2113,3 +2113,179 @@ fn vex_zmm_hi_preserved_on_earlier_side_exit_across_jit_and_aot() {
         }
     }
 }
+
+#[test]
+fn sequential_and_reentrant_emu_run_full_syncs_zmm_hi_dirty_all_4_tiers() {
+    // Regression test for fresh `Cpu` construction (`emu_run_full` -> `emu_run_region`) and
+    // re-entrant host->guest callbacks sharing per-thread `TLS_AVX512` state:
+    // 1. Sequential `emu_run_full`: call 1 leaves `zmm0[511:256]` non-zero (no `vzeroupper`);
+    //    call 2 creates a fresh `Cpu` on the same thread without resetting `TLS_AVX512` and runs
+    //    VEX-128 (`vpxor xmm0`), VEX-256 (`vmovdqu ymm0`), or `vzeroupper` followed by EVEX store.
+    //    Must neither trigger `JitCache::run()` dirty-mask assertions nor retain stale ZMM bits.
+    // 2. Re-entrant callback: outer `emu_run_full` starts with clean `zmm_hi == 0`, calls a host
+    //    function which invokes an inner `emu_run_full` that dirties `zmm0[511:256]`, then returns
+    //    to the outer `emu_run_full` which runs `vpxor xmm0, xmm0, xmm0; vmovdqu64 [dst], zmm0`.
+    let mut init = vec![0u8; 256];
+    for i in 0..64 {
+        init[i] = (i as u8).wrapping_mul(5).wrapping_add(1);
+    }
+    for i in 0..32 {
+        init[0x40 + i] = 0x70u8.wrapping_add(i as u8);
+    }
+
+    // Call 1: dirties `zmm0[511:256]` and returns WITHOUT `vzeroupper`.
+    let dirty_code = {
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.vmovdqu64(zmm0, zmmword_ptr(rcx)).unwrap();
+        a.ret().unwrap();
+        a.assemble(0x1_4000_B000).unwrap()
+    };
+    // Call 2a: VEX-128 clear + EVEX store
+    let vex128_code = {
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.vpxor(xmm0, xmm0, xmm0).unwrap();
+        a.vmovdqu64(zmmword_ptr(rcx + 0x80), zmm0).unwrap();
+        a.ret().unwrap();
+        a.assemble(0x1_4000_B100).unwrap()
+    };
+    // Call 2b: VEX-256 write + EVEX store
+    let vex256_code = {
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.vmovdqu(ymm0, ymmword_ptr(rcx + 0x40)).unwrap();
+        a.vmovdqu64(zmmword_ptr(rcx + 0x80), zmm0).unwrap();
+        a.ret().unwrap();
+        a.assemble(0x1_4000_B200).unwrap()
+    };
+    // Call 2c: `vzeroupper` + EVEX store
+    let vzu_code = {
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.vzeroupper().unwrap();
+        a.vmovdqu64(zmmword_ptr(rcx + 0x80), zmm0).unwrap();
+        a.ret().unwrap();
+        a.assemble(0x1_4000_B300).unwrap()
+    };
+
+    for (tier, fast, compiled, cached) in [
+        ("generic", false, false, false),
+        ("FastOp", true, false, false),
+        ("JIT", true, true, false),
+        ("disk AOT", true, true, true),
+    ] {
+        let place_code = |bytes: &[u8]| -> *mut u8 {
+            let p = jit_tests::arena_alloc(bytes.len() + 16, 16);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+                std::ptr::write_bytes(p.add(bytes.len()), 0xcc, 16);
+            }
+            p
+        };
+        let p_dirty = place_code(&dirty_code);
+        let p_v128 = place_code(&vex128_code);
+        let p_v256 = place_code(&vex256_code);
+        let p_vzu = place_code(&vzu_code);
+        let data = jit_tests::arena_alloc(init.len(), 64);
+
+        let fast_off = TEST_FAST_OFF.with(|s| s.replace(!fast));
+        jit::force(if compiled { 1 } else { 2 });
+        if cached {
+            let mut ips = Vec::new();
+            for (ptr, bytes) in [
+                (p_dirty, &dirty_code),
+                (p_v128, &vex128_code),
+                (p_v256, &vex256_code),
+                (p_vzu, &vzu_code),
+            ] {
+                ips.extend(
+                    Decoder::with_ip(64, bytes, ptr as u64, DecoderOptions::NONE)
+                        .into_iter()
+                        .map(|ins| ins.ip()),
+                );
+            }
+            assert!(unsafe { aot::test_install(&ips, || {}).0 } > 0);
+        }
+
+        // Part 1: sequential `emu_run_full` (no `avx512_reset` between Call 1 and Call 2!)
+        for (case, p_second, expect_lo, expect_hi) in [
+            ("VEX-128", p_v128, [0u8; 32], [0u8; 32]),
+            (
+                "VEX-256",
+                p_v256,
+                init[0x40..0x60].try_into().unwrap(),
+                [0u8; 32],
+            ),
+            ("vzeroupper", p_vzu, [0u8; 32], [0u8; 32]),
+        ] {
+            unsafe { std::ptr::copy_nonoverlapping(init.as_ptr(), data, init.len()) };
+            avx512::avx512_reset();
+            unsafe {
+                // Call 1 dirties `TLS_AVX512.zmm_hi[0]` and exits.
+                emu_run_full(p_dirty as u64, [data as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]);
+                // Call 2 starts a fresh `Cpu` on the same thread inheriting `TLS_AVX512`.
+                emu_run_full(p_second as u64, [data as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]);
+            }
+            let out = unsafe { std::slice::from_raw_parts(data, init.len()) };
+            if case != "vzeroupper" {
+                assert_eq!(&out[0x80..0xA0], &expect_lo, "{tier} ({case}): lo 32B mismatch");
+            }
+            assert_eq!(
+                &out[0xA0..0xC0],
+                &expect_hi,
+                "{tier} ({case}): stale zmm_hi[0] leaked across sequential emu_run_full"
+            );
+        }
+
+        // Part 2: re-entrant host -> nested `emu_run_full` callback that dirties `zmm0_hi`.
+        static INNER_CODE_IP: AtomicU64 = AtomicU64::new(0);
+        unsafe extern "win64" fn host_dirty_zmm_cb(buf: u64) -> u64 {
+            let ip = INNER_CODE_IP.load(Ordering::Acquire);
+            emu_run_full(ip, [buf, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]);
+            0
+        }
+        INNER_CODE_IP.store(p_dirty as u64, Ordering::Release);
+        let host_va = crate::eh_rt::testutil::native_va(host_dirty_zmm_cb as *const () as usize);
+        let outer_code = {
+            let mut a = CodeAssembler::new(64).unwrap();
+            a.sub(rsp, 0x28).unwrap();
+            a.mov(qword_ptr(rsp + 0x20), rcx).unwrap();
+            a.mov(rax, host_va).unwrap();
+            a.call(rax).unwrap(); // re-entrant host call dirties TLS_AVX512.zmm_hi[0]!
+            a.mov(rcx, qword_ptr(rsp + 0x20)).unwrap();
+            a.vpxor(xmm0, xmm0, xmm0).unwrap();
+            a.vmovdqu64(zmmword_ptr(rcx + 0xC0), zmm0).unwrap();
+            a.add(rsp, 0x28).unwrap();
+            a.ret().unwrap();
+            a.assemble(0x1_4000_B400).unwrap()
+        };
+        let p_outer = place_code(&outer_code);
+        if cached {
+            aot::test_uninstall();
+            let mut ips = Vec::new();
+            for (ptr, bytes) in [(p_dirty, &dirty_code), (p_outer, &outer_code)] {
+                ips.extend(
+                    Decoder::with_ip(64, bytes, ptr as u64, DecoderOptions::NONE)
+                        .into_iter()
+                        .map(|ins| ins.ip()),
+                );
+            }
+            assert!(unsafe { aot::test_install(&ips, || {}).0 } > 0);
+        }
+        unsafe { std::ptr::copy_nonoverlapping(init.as_ptr(), data, init.len()) };
+        avx512::avx512_reset();
+        unsafe {
+            emu_run_full(p_outer as u64, [data as u64, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]);
+        }
+        let out = unsafe { std::slice::from_raw_parts(data, init.len()) };
+        assert_eq!(
+            &out[0xC0..0x100],
+            &[0u8; 64],
+            "{tier}: stale zmm_hi[0] leaked across re-entrant host->guest callback"
+        );
+
+        if cached {
+            aot::test_uninstall();
+        }
+        jit::force(0);
+        TEST_FAST_OFF.with(|s| s.set(fast_off));
+    }
+    avx512::avx512_reset();
+}

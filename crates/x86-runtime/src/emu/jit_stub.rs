@@ -61,7 +61,7 @@ impl Default for JitScratch {
             aot_dir: 0,
             aot_probe_hits: 0,
             ymm_dirty: 0,
-            zmm_hi_dirty: 0,
+            zmm_hi_dirty: super::avx512::current_zmm_hi_dirty_mask(),
             _pad_xmm: 0,
             lb_on: 1,
             _pad_dirty: 0,

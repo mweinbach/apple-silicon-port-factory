@@ -1545,7 +1545,7 @@ impl JitCache {
             }
         }
         cpu.jx.ymm_dirty = yd;
-        cpu.jx.zmm_hi_dirty = crate::emu::avx512::zmm_hi_dirty_mask(&crate::emu::avx512::avx512_snapshot());
+        cpu.jx.zmm_hi_dirty = crate::emu::avx512::current_zmm_hi_dirty_mask();
         if !self.ras_ring.is_null() {
             cpu.jx.ras = self.ras_top;
             cpu.jx.ctx_ras_cell = &mut self.ras_top as *mut u64 as usize;

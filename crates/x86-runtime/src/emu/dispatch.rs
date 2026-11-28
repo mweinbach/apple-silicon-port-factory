@@ -1930,6 +1930,9 @@ unsafe fn xfer_plain(
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 #[inline]
 fn jit_xfer_done(cpu: &mut Cpu) -> u64 {
+    // Re-entrant nested guest callbacks invoked by the host function share this thread's
+    // `TLS_AVX512` state; reconcile `zmm_hi_dirty` before returning to `host_xfer` (which syncs `XBUD[1:0]`).
+    cpu.jx.zmm_hi_dirty = super::avx512::current_zmm_hi_dirty_mask();
     #[cfg(debug_assertions)]
     {
         for i in 0..16 {
