@@ -1975,6 +1975,9 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
         let Some(dev) = objc2_metal::MTLCreateSystemDefaultDevice() else {
             return;
         };
+        if !dev.supportsFamily(objc2_metal::MTLGPUFamily::Metal4) {
+            return;
+        }
         let dir = std::env::temp_dir().join(format!(
             "dxil_pso_compact_ledger_{}",
             std::process::id()
