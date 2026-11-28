@@ -4252,6 +4252,35 @@ pub unsafe extern "win64" fn GetBinaryTypeW(_app_name: LPCWSTR, binary_type: *mu
     TRUE
 }
 
+const SHUTDOWN_NORETRY: u32 = 0x0000_0001;
+/// Packed `(flags << 32) | level`; Windows default level is `0x280`, flags `0`.
+static SHUTDOWN_PARAMS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0x0280);
+
+pub unsafe extern "win64" fn SetProcessShutdownParameters(level: u32, flags: u32) -> BOOL {
+    if level > 0x04FF || (flags & !SHUTDOWN_NORETRY) != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let packed = ((flags as u64) << 32) | (level as u64);
+    SHUTDOWN_PARAMS.store(packed, Ordering::Relaxed);
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetProcessShutdownParameters(
+    level: *mut u32,
+    flags: *mut u32,
+) -> BOOL {
+    if level.is_null() || flags.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let packed = SHUTDOWN_PARAMS.load(Ordering::Relaxed);
+    std::ptr::write_unaligned(level, (packed & 0xFFFF_FFFF) as u32);
+    std::ptr::write_unaligned(flags, (packed >> 32) as u32);
+    TRUE
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -5827,6 +5856,38 @@ pub(crate) mod tests {
                 0
             );
             assert_eq!(crate::teb::last_error(), err::ERROR_MR_MID_NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn process_shutdown_parameters_roundtrip_and_validation() {
+        unsafe {
+            assert!(crate::lookup("kernel32.dll", "SetProcessShutdownParameters").is_some());
+            assert!(crate::lookup("kernel32.dll", "GetProcessShutdownParameters").is_some());
+
+            let mut orig_lvl = 0u32;
+            let mut orig_flg = 0u32;
+            assert_eq!(GetProcessShutdownParameters(&mut orig_lvl, &mut orig_flg), TRUE);
+            assert!(orig_lvl <= 0x04FF);
+
+            // Invalid level (> 0x4FF) or unknown flags rejected.
+            assert_eq!(SetProcessShutdownParameters(0x0500, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(SetProcessShutdownParameters(0x0100, 0x0002), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(GetProcessShutdownParameters(std::ptr::null_mut(), &mut orig_flg), FALSE);
+
+            // Valid update + unaligned readback.
+            assert_eq!(SetProcessShutdownParameters(0x0100, SHUTDOWN_NORETRY), TRUE);
+            let mut raw = [0u8; 9];
+            let lvl_ptr = raw.as_mut_ptr().add(1) as *mut u32;
+            let flg_ptr = raw.as_mut_ptr().add(5) as *mut u32;
+            assert_eq!(GetProcessShutdownParameters(lvl_ptr, flg_ptr), TRUE);
+            assert_eq!(std::ptr::read_unaligned(lvl_ptr), 0x0100);
+            assert_eq!(std::ptr::read_unaligned(flg_ptr), SHUTDOWN_NORETRY);
+
+            // Restore prior process state.
+            assert_eq!(SetProcessShutdownParameters(orig_lvl, orig_flg), TRUE);
         }
     }
 }

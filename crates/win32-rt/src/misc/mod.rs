@@ -50,6 +50,7 @@ pub mod mmdevapi;
 pub mod mono_2_0_bdwgc;
 pub mod mscoree;
 pub mod msctf;
+pub mod msimg32;
 pub mod msvcp140;
 pub mod msvcp140_codecvt_ids;
 pub mod normaliz;

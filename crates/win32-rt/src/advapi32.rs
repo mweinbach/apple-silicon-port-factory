@@ -1328,9 +1328,10 @@ impl TokenObj {
         let raw = h as isize;
         // Windows 8+ pseudo-token handles: GetCurrentProcessToken (-4),
         // GetCurrentThreadToken (-5), GetCurrentThreadEffectiveToken (-6).
-        // Per Windows docs, -4 and -6 grant TOKEN_QUERY | TOKEN_QUERY_SOURCE (0x0018),
-        // while -5 fails with ERROR_NO_TOKEN (1008) when the thread is not impersonating.
-        let tok = if raw == -4 || raw == -6 {
+        // Per Windows docs, all three grant TOKEN_QUERY | TOKEN_QUERY_SOURCE (0x0018);
+        // -5 fails with ERROR_NO_TOKEN (1008) when the thread is not impersonating, while
+        // -6 returns the active thread impersonation token or falls back to the process token.
+        let tok = if raw == -4 {
             let (token_id, auth_id, modified_id) = process_token_ids();
             Self {
                 token_type: TOKEN_PRIMARY,
@@ -1341,7 +1342,38 @@ impl TokenObj {
                 modified_id,
             }
         } else if raw == -5 {
-            return Err(1008); // ERROR_NO_TOKEN
+            let Some(t) = current_thread_impersonation_token() else {
+                return Err(1008); // ERROR_NO_TOKEN
+            };
+            Self {
+                token_type: t.token_type,
+                imp_level: t.imp_level,
+                access: 0x0008 | 0x0010,
+                token_id: t.token_id,
+                auth_id: t.auth_id,
+                modified_id: t.modified_id,
+            }
+        } else if raw == -6 {
+            if let Some(t) = current_thread_impersonation_token() {
+                Self {
+                    token_type: t.token_type,
+                    imp_level: t.imp_level,
+                    access: 0x0008 | 0x0010,
+                    token_id: t.token_id,
+                    auth_id: t.auth_id,
+                    modified_id: t.modified_id,
+                }
+            } else {
+                let (token_id, auth_id, modified_id) = process_token_ids();
+                Self {
+                    token_type: TOKEN_PRIMARY,
+                    imp_level: SECURITY_IMPERSONATION,
+                    access: 0x0008 | 0x0010,
+                    token_id,
+                    auth_id,
+                    modified_id,
+                }
+            }
         } else if let Some(tok) = handles::get_as::<Self>(h) {
             Self {
                 token_type: tok.token_type,
@@ -1539,18 +1571,90 @@ pub unsafe extern "win64" fn OpenProcessToken(process: HANDLE, access: u32, out:
     TRUE
 }
 
+fn thread_impersonation_tokens() -> &'static std::sync::Mutex<std::collections::HashMap<u32, Arc<TokenObj>>> {
+    static TOKENS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u32, Arc<TokenObj>>>> =
+        std::sync::OnceLock::new();
+    TOKENS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct ThreadImpersonationCleanup(std::cell::Cell<u32>);
+
+impl Drop for ThreadImpersonationCleanup {
+    fn drop(&mut self) {
+        let tid = self.0.replace(0);
+        if tid != 0 {
+            thread_impersonation_tokens()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&tid);
+        }
+    }
+}
+
+thread_local! {
+    static THREAD_IMPERSONATION_CLEANUP: ThreadImpersonationCleanup =
+        const { ThreadImpersonationCleanup(std::cell::Cell::new(0)) };
+}
+
+fn current_thread_impersonation_token() -> Option<Arc<TokenObj>> {
+    let tid = unsafe { crate::kernel32::threads::GetCurrentThreadId() };
+    thread_impersonation_tokens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .cloned()
+}
+
+fn set_current_thread_impersonation_token(tok: Option<Arc<TokenObj>>) {
+    let tid = unsafe { crate::kernel32::threads::GetCurrentThreadId() };
+    let mut map = thread_impersonation_tokens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match tok {
+        Some(t) => {
+            map.insert(tid, t);
+            let _ = THREAD_IMPERSONATION_CLEANUP.try_with(|c| c.0.set(tid));
+        }
+        None => {
+            map.remove(&tid);
+            let _ = THREAD_IMPERSONATION_CLEANUP.try_with(|c| c.0.set(0));
+        }
+    }
+}
+
 pub unsafe extern "win64" fn OpenThreadToken(
-    _thread: HANDLE,
-    _access: u32,
+    thread: HANDLE,
+    access: u32,
     _open_as_self: BOOL,
     out: *mut HANDLE,
 ) -> BOOL {
     if out.is_null() {
         return err(ERROR_INVALID_PARAMETER, FALSE);
     }
-    // ERROR_NO_TOKEN = 1008 when thread is not impersonating.
     std::ptr::write_unaligned(out, std::ptr::null_mut());
-    err(1008, FALSE)
+    let tid = crate::kernel32::threads::GetThreadId(thread);
+    if tid == 0 {
+        return err(ERROR_INVALID_HANDLE, FALSE);
+    }
+    let active = thread_impersonation_tokens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .cloned();
+    let Some(tok) = active else {
+        // ERROR_NO_TOKEN = 1008 when thread is not impersonating.
+        return err(1008, FALSE);
+    };
+    let h = handles::insert(Arc::new(TokenObj {
+        token_type: tok.token_type,
+        imp_level: tok.imp_level,
+        access: TokenObj::access_mask(access),
+        token_id: tok.token_id,
+        auth_id: tok.auth_id,
+        modified_id: tok.modified_id,
+    }));
+    std::ptr::write_unaligned(out, h);
+    TRUE
 }
 
 pub unsafe extern "win64" fn GetTokenInformation(
@@ -1948,11 +2052,60 @@ pub unsafe extern "win64" fn DuplicateTokenEx(
     TRUE
 }
 
-pub unsafe extern "win64" fn ImpersonateLoggedOnUser(_token: HANDLE) -> BOOL {
+pub unsafe extern "win64" fn ImpersonateLoggedOnUser(token: HANDLE) -> BOOL {
+    let original = match TokenObj::resolve(token, 0x0008 /* TOKEN_QUERY */) {
+        Ok(t) => t,
+        Err(e) => return err(e, FALSE),
+    };
+    let required = if original.token_type == TOKEN_IMPERSONATION {
+        0x0004 // TOKEN_IMPERSONATE
+    } else {
+        0x0002 // TOKEN_DUPLICATE
+    };
+    if (original.access & required) != required {
+        return err(ERROR_ACCESS_DENIED, FALSE);
+    }
+    let imp_level = if original.token_type == TOKEN_IMPERSONATION {
+        original.imp_level
+    } else {
+        SECURITY_IMPERSONATION
+    };
+    let imp = Arc::new(TokenObj {
+        token_type: TOKEN_IMPERSONATION,
+        imp_level,
+        access: original.access,
+        token_id: original.token_id,
+        auth_id: original.auth_id,
+        modified_id: original.modified_id,
+    });
+    set_current_thread_impersonation_token(Some(imp));
+    TRUE
+}
+
+pub unsafe extern "win64" fn ImpersonateNamedPipeClient(h_named_pipe: HANDLE) -> BOOL {
+    const ERROR_INVALID_FUNCTION: u32 = 1;
+    const ERROR_CANNOT_IMPERSONATE: u32 = 1368;
+
+    let Some(file_obj) = crate::kernel32::file::get_file(h_named_pipe) else {
+        return err(ERROR_INVALID_HANDLE, FALSE);
+    };
+    if file_obj.kind != crate::kernel32::file::FileKind::Pipe {
+        return err(ERROR_INVALID_FUNCTION, FALSE);
+    }
+    if file_obj.fd() < 0 {
+        return err(ERROR_CANNOT_IMPERSONATE, FALSE);
+    }
+    let imp = new_token_obj(
+        TOKEN_IMPERSONATION,
+        SECURITY_IMPERSONATION,
+        TokenObj::access_mask(0x000F_01FF),
+    );
+    set_current_thread_impersonation_token(Some(imp));
     TRUE
 }
 
 pub unsafe extern "win64" fn RevertToSelf() -> BOOL {
+    set_current_thread_impersonation_token(None);
     TRUE
 }
 
@@ -9202,6 +9355,135 @@ mod tests {
                 ERROR_INVALID_PARAMETER
             );
             assert_eq!(EventUnregister(reg), ERROR_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn impersonate_named_pipe_client_validates_pipe_state() {
+        unsafe {
+            assert!(crate::lookup("advapi32.dll", "ImpersonateNamedPipeClient").is_some());
+            assert_eq!(ImpersonateNamedPipeClient(std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+
+            // Real anonymous pipe pair installs an impersonation token visible via OpenThreadToken
+            // and cleared cleanly by RevertToSelf.
+            let mut tok: HANDLE = std::ptr::null_mut();
+            assert_eq!(OpenThreadToken(handles::CURRENT_THREAD, 0x0008, TRUE, &mut tok), FALSE);
+            assert_eq!(crate::teb::last_error(), 1008); // ERROR_NO_TOKEN
+            assert!(tok.is_null());
+
+            let mut r: HANDLE = std::ptr::null_mut();
+            let mut w: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                crate::kernel32::file::CreatePipe(&mut r, &mut w, std::ptr::null_mut(), 0),
+                TRUE
+            );
+            assert_eq!(ImpersonateNamedPipeClient(r), TRUE);
+            assert_eq!(OpenThreadToken(handles::CURRENT_THREAD, 0x0008, TRUE, &mut tok), TRUE);
+            assert!(!tok.is_null());
+            let mut tok_type = 0u32;
+            let mut imp_lvl = 0u32;
+            let mut ret_len = 0u32;
+            assert_eq!(
+                GetTokenInformation(tok, 8, &mut tok_type as *mut u32 as *mut u8, 4, &mut ret_len),
+                TRUE
+            );
+            assert_eq!(tok_type, TOKEN_IMPERSONATION);
+            assert_eq!(
+                GetTokenInformation(tok, 9, &mut imp_lvl as *mut u32 as *mut u8, 4, &mut ret_len),
+                TRUE
+            );
+            assert_eq!(imp_lvl, SECURITY_IMPERSONATION);
+            // Windows 8+ pseudo-handles -5 (GetCurrentThreadToken) and -6 (GetCurrentThreadEffectiveToken)
+            // must also reflect the active impersonation token while impersonating.
+            let mut pseudo_type = 0u32;
+            assert_eq!(
+                GetTokenInformation((-5isize) as HANDLE, 8, &mut pseudo_type as *mut u32 as *mut u8, 4, &mut ret_len),
+                TRUE
+            );
+            assert_eq!(pseudo_type, TOKEN_IMPERSONATION);
+            pseudo_type = 0;
+            assert_eq!(
+                GetTokenInformation((-6isize) as HANDLE, 8, &mut pseudo_type as *mut u32 as *mut u8, 4, &mut ret_len),
+                TRUE
+            );
+            assert_eq!(pseudo_type, TOKEN_IMPERSONATION);
+            assert_eq!(crate::kernel32::threads::CloseHandle(tok), TRUE);
+
+            assert_eq!(RevertToSelf(), TRUE);
+            assert_eq!(OpenThreadToken(handles::CURRENT_THREAD, 0x0008, TRUE, &mut tok), FALSE);
+            assert_eq!(crate::teb::last_error(), 1008);
+            assert_eq!(
+                GetTokenInformation((-5isize) as HANDLE, 8, &mut pseudo_type as *mut u32 as *mut u8, 4, &mut ret_len),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), 1008);
+            pseudo_type = 0;
+            assert_eq!(
+                GetTokenInformation((-6isize) as HANDLE, 8, &mut pseudo_type as *mut u32 as *mut u8, 4, &mut ret_len),
+                TRUE
+            );
+            assert_eq!(pseudo_type, TOKEN_PRIMARY);
+
+            // ImpersonateLoggedOnUser enforces TOKEN_QUERY | TOKEN_DUPLICATE on primary tokens
+            // and installs a live thread impersonation token.
+            let mut proc_q: HANDLE = std::ptr::null_mut();
+            assert_eq!(OpenProcessToken(handles::CURRENT_PROCESS, 0x0008, &mut proc_q), TRUE);
+            assert_eq!(ImpersonateLoggedOnUser(proc_q), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_ACCESS_DENIED);
+            assert_eq!(crate::kernel32::threads::CloseHandle(proc_q), TRUE);
+
+            let mut proc_qd: HANDLE = std::ptr::null_mut();
+            assert_eq!(OpenProcessToken(handles::CURRENT_PROCESS, 0x0008 | 0x0002, &mut proc_qd), TRUE);
+            assert_eq!(ImpersonateLoggedOnUser(proc_qd), TRUE);
+            assert_eq!(OpenThreadToken(handles::CURRENT_THREAD, 0x0008, TRUE, &mut tok), TRUE);
+            assert_eq!(crate::kernel32::threads::CloseHandle(tok), TRUE);
+            assert_eq!(RevertToSelf(), TRUE);
+            assert_eq!(crate::kernel32::threads::CloseHandle(proc_qd), TRUE);
+
+            // Unconnected named pipe server has no client fd yet -> ERROR_CANNOT_IMPERSONATE (1368).
+            let pname = crate::strings::to_wide_z(&format!(
+                "\\\\.\\pipe\\pf_imp_unconnected_{}",
+                std::process::id()
+            ));
+            let srv = crate::kernel32::file::CreateNamedPipeW(
+                pname.as_ptr(),
+                3,
+                0,
+                1,
+                4096,
+                4096,
+                0,
+                std::ptr::null_mut(),
+            );
+            assert_ne!(srv, INVALID_HANDLE_VALUE);
+            assert_eq!(ImpersonateNamedPipeClient(srv), FALSE);
+            assert_eq!(crate::teb::last_error(), 1368); // ERROR_CANNOT_IMPERSONATE
+            assert_eq!(crate::kernel32::threads::CloseHandle(srv), TRUE);
+
+            // Exiting worker thread cleans up its impersonation token from the global table.
+            let r_raw = r as usize;
+            let worker_tid = std::thread::spawn(move || {
+                assert_eq!(ImpersonateNamedPipeClient(r_raw as HANDLE), TRUE);
+                crate::kernel32::threads::GetCurrentThreadId()
+            })
+            .join()
+            .unwrap();
+            assert!(!thread_impersonation_tokens().lock().unwrap().contains_key(&worker_tid));
+
+            assert_eq!(crate::kernel32::threads::CloseHandle(r), TRUE);
+            assert_eq!(crate::kernel32::threads::CloseHandle(w), TRUE);
+
+            // Non-pipe kernel handle (Event) fails honestly with ERROR_INVALID_HANDLE.
+            let ev = crate::kernel32::threads::CreateEventW(
+                std::ptr::null_mut(),
+                TRUE,
+                FALSE,
+                std::ptr::null(),
+            );
+            assert_eq!(ImpersonateNamedPipeClient(ev), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+            assert_eq!(crate::kernel32::threads::CloseHandle(ev), TRUE);
         }
     }
 }
