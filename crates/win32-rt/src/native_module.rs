@@ -671,6 +671,9 @@ enum ThunkSlot {
         /// Keeps the owning `NativeModule` alive while the export is registered.
         _module: Arc<NativeModule>,
         target: usize,
+        /// Per-parameter integer normalization for Apple ARM64 / System V caller-extension
+        /// of narrow integers (`i8`/`u8`/`i16`/`u16`/`bool`).
+        param_norms: [port_manifest::NativeIntNorm; 8],
     },
     Revoked {
         err: NativeModuleError,
@@ -709,10 +712,23 @@ unsafe fn dispatch_thunk_slot(
         g.get(slot_idx).cloned().unwrap_or(ThunkSlot::Free)
     };
     match slot {
-        ThunkSlot::Bound { target, .. } => {
+        ThunkSlot::Bound {
+            target,
+            param_norms,
+            ..
+        } => {
             let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
                 std::mem::transmute(target);
-            f(a0, a1, a2, a3, a4, a5, a6, a7)
+            f(
+                param_norms[0].normalize(a0),
+                param_norms[1].normalize(a1),
+                param_norms[2].normalize(a2),
+                param_norms[3].normalize(a3),
+                param_norms[4].normalize(a4),
+                param_norms[5].normalize(a5),
+                param_norms[6].normalize(a6),
+                param_norms[7].normalize(a7),
+            )
         }
         ThunkSlot::Revoked { err } => {
             report_failure("native_module::thunk_call", &err);
@@ -914,6 +930,9 @@ pub fn register_native_module(
     let mut builtin_exports: Vec<crate::Export> = Vec::new();
     let mut kept_exports = std::collections::BTreeSet::new();
 
+    // Mark this DLL authoritative for native-module routing so failed loads and
+    // missing/rejected exports NEVER fall back to compiled-in offline builtin tables.
+    crate::mark_native_authoritative_dll(&norm_dll, true);
     // Clear stale DllRegistry overrides for this DLL before publishing the new set.
     crate::clear_export_overrides_for_dll(&norm_dll);
 
@@ -932,28 +951,32 @@ pub fn register_native_module(
         }
         Ok(module) => {
             for (guest_name, exp_spec) in exports {
-                if let port_manifest::NativeExportAbi::Unsupported(ref abi) = exp_spec.abi {
-                    let abi_err = NativeModuleError::UnsupportedAbi {
-                        module: norm_dll.clone(),
-                        symbol: exp_spec.symbol.clone(),
-                        abi: abi.clone(),
-                        detail: "manifest forwarding supports IntPtr8 (<= 8 integer/pointer args, int/ptr/void return) only; use NativeModule::symbol with win64_bridge! for floating-point ABIs".to_string(),
-                    };
-                    report_failure("native_module::validate_abi", &abi_err);
-                    statuses.push(ExportBindingStatus {
-                        guest_export: guest_name.clone(),
-                        host_symbol: exp_spec.symbol.clone(),
-                        thunk_ptr: None,
-                        error: Some(abi_err),
-                    });
-                    continue;
-                }
+                let param_norms = match &exp_spec.abi {
+                    port_manifest::NativeExportAbi::IntPtr8 { param_norms, .. } => *param_norms,
+                    port_manifest::NativeExportAbi::Unsupported(abi) => {
+                        let abi_err = NativeModuleError::UnsupportedAbi {
+                            module: norm_dll.clone(),
+                            symbol: exp_spec.symbol.clone(),
+                            abi: abi.clone(),
+                            detail: "manifest forwarding supports IntPtr8 (<= 8 integer/pointer args, int/ptr/void return) only; use NativeModule::symbol with win64_bridge! for floating-point ABIs".to_string(),
+                        };
+                        report_failure("native_module::validate_abi", &abi_err);
+                        statuses.push(ExportBindingStatus {
+                            guest_export: guest_name.clone(),
+                            host_symbol: exp_spec.symbol.clone(),
+                            thunk_ptr: None,
+                            error: Some(abi_err),
+                        });
+                        continue;
+                    }
+                };
 
                 match module.symbol_raw(&exp_spec.symbol) {
                     Ok(raw_ptr) => {
                         let state = ThunkSlot::Bound {
                             _module: Arc::clone(module),
                             target: raw_ptr as usize,
+                            param_norms,
                         };
                         match bind_or_update_thunk_slot(&norm_dll, guest_name, state) {
                             Ok((_idx, thunk_ptr)) => {
@@ -1071,6 +1094,7 @@ pub(crate) fn unregister_for_test(guest_dll: &str) {
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&norm);
+    crate::mark_native_authoritative_dll(&norm, false);
     crate::clear_export_overrides_for_dll(&norm);
     crate::replace_extra_builtin_dll(&norm, None);
     let empty = std::collections::BTreeSet::new();
@@ -1151,6 +1175,10 @@ int32_t fixture_transform_record(const FixtureRecord *in_rec, FixtureRecord *out
 
 double fixture_scale_f32(uint32_t id, float factor, double bias) {
     return ((double)id) * ((double)factor) + bias;
+}
+
+int32_t fixture_narrow_args(signed char x, unsigned short y, _Bool flag) {
+    return (int32_t)x + (int32_t)y + (flag ? 100 : 0);
 }
 "#;
 
@@ -1296,6 +1324,7 @@ path = "{}"
 exports = [
     "FixtureAdd -> fixture_add",
     "FixtureSum8 -> fixture_sum8",
+    "FixtureNarrow -> fixture_narrow_args(i8, u16, bool) -> i32",
     "MissingExport -> does_not_exist_sym",
     "FloatExport -> fixture_scale_f32(u32, f32, f64) -> f64",
 ]
@@ -1312,6 +1341,8 @@ exports = [
             .expect("FixtureAdd registered in DllRegistry");
         let sum8_ptr = crate::DllRegistry::lookup("test_fixture_mod.dll", "FixtureSum8")
             .expect("FixtureSum8 registered in DllRegistry");
+        let narrow_ptr = crate::DllRegistry::lookup("test_fixture_mod.dll", "FixtureNarrow")
+            .expect("FixtureNarrow registered in DllRegistry");
 
         // Missing symbols and unsupported floating-point ABIs must NOT be registered as callable
         // exports (never silently returning 0 / S_OK or dropping XMM args).
@@ -1340,6 +1371,38 @@ exports = [
             let sum8_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
                 std::mem::transmute(sum8_ptr);
             assert_eq!(sum8_fn(10, 20, 30, 40, 50, 60, 70, 80), 2040);
+
+            // Narrow integer args with dirty upper Win64 register bits must be sign-/zero-extended
+            // for Apple ARM64 caller-extension rules:
+            //   x = 0xDEAD_BEEF_CAFE_00FF -> i8(-1)
+            //   y = 0x1234_5678_9ABC_002A -> u16(42)
+            //   flag = 0xDEAD_0000_0000_0000 -> bool(false, low byte is 0)
+            //   expected: -1 + 42 + 0 = 41
+            let narrow_fn: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(narrow_ptr);
+            let res_false = narrow_fn(
+                0xDEAD_BEEF_CAFE_00FF,
+                0x1234_5678_9ABC_002A,
+                0xDEAD_0000_0000_0000,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ) as i32;
+            assert_eq!(res_false, 41);
+            // With low byte non-zero (0x01) -> flag=true -> -1 + 42 + 100 = 141.
+            let res_true = narrow_fn(
+                0xDEAD_BEEF_CAFE_00FF,
+                0x1234_5678_9ABC_002A,
+                0xDEAD_0000_0000_0001,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ) as i32;
+            assert_eq!(res_true, 141);
         }
 
         // 5. Re-registering the same guest DLL updates published thunk slots in place
@@ -1512,5 +1575,64 @@ int64_t fixture_other(int64_t a, int64_t b) { return a * b; }
         );
         assert_eq!(err_sym.win32_error(), err::ERROR_PROC_NOT_FOUND);
         assert_eq!(crate::teb::last_error(), err::ERROR_PROC_NOT_FOUND);
+
+        // 6. Native module replacing a compiled-in builtin DLL must fail closed (NEVER fall back
+        // to the compiled-in offline builtin on load failure or for missing/unlisted exports).
+        assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_some());
+        assert!(crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Initialize").is_some());
+
+        // 6a. Failed native load over compiled-in builtin -> find_builtin & lookup both None.
+        let mut eos_fail_exps = BTreeMap::new();
+        eos_fail_exps.insert(
+            "EOS_Initialize".to_string(),
+            port_manifest::NativeExportSpec::intptr8("fixture_add"),
+        );
+        let failed_override = register_native_module(
+            "eossdk-win64-shipping.dll",
+            tmp.0.join("missing_override.dylib"),
+            &eos_fail_exps,
+        );
+        assert!(failed_override.load_error().is_some());
+        assert!(
+            crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_none(),
+            "failed native binding over compiled-in builtin must not fall back to builtin DLL"
+        );
+        assert!(
+            crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Initialize").is_none(),
+            "failed native binding over compiled-in builtin must not fall back to offline EOS_Initialize"
+        );
+
+        // 6b. Partial native load over compiled-in builtin -> resolved native export works,
+        // while missing/unlisted exports stay None instead of mixing native & offline handles.
+        let mut eos_partial_exps = BTreeMap::new();
+        eos_partial_exps.insert(
+            "EOS_Shutdown".to_string(),
+            port_manifest::NativeExportSpec::intptr8("fixture_add"),
+        );
+        eos_partial_exps.insert(
+            "EOS_Initialize".to_string(),
+            port_manifest::NativeExportSpec::intptr8("missing_init_symbol"),
+        );
+        let partial_override = register_native_module(
+            "eossdk-win64-shipping.dll",
+            valid_dylib,
+            &eos_partial_exps,
+        );
+        assert!(partial_override.loaded_module().is_some());
+        assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_some());
+        assert!(crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Shutdown").is_some());
+        assert!(
+            crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Initialize").is_none(),
+            "missing native export must not fall back to compiled-in EOS_Initialize"
+        );
+        assert!(
+            crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Platform_Create").is_none(),
+            "unlisted export on native-bound DLL must not fall back to compiled-in builtin"
+        );
+
+        // Restoring via test teardown brings back the compiled-in builtin cleanly.
+        unregister_for_test("eossdk-win64-shipping.dll");
+        assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_some());
+        assert!(crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Initialize").is_some());
     }
 }

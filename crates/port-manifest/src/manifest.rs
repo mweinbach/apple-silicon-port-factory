@@ -60,15 +60,71 @@ pub struct StorageManifestConfig {
     pub archive_dir: Option<String>,
 }
 
+/// Per-parameter normalization required when forwarding a Win64 integer/pointer
+/// register slot to the host Apple ARM64 / System V C ABI.
+///
+/// Windows x64 callers may leave upper register bits unspecified for narrow integer
+/// parameters (`i8`/`u8`/`i16`/`u16`/`bool`), whereas Apple's ARM64 C ABI requires
+/// the caller to extend narrow parameters to 32 bits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NativeIntNorm {
+    /// 32-bit/64-bit integer or pointer — forwarded verbatim.
+    #[default]
+    Wide,
+    /// `u8` / `uint8_t` — zero-extended from low 8 bits.
+    ZeroExt8,
+    /// `i8` / `int8_t` — sign-extended from low 8 bits.
+    SignExt8,
+    /// `u16` / `uint16_t` — zero-extended from low 16 bits.
+    ZeroExt16,
+    /// `i16` / `int16_t` — sign-extended from low 16 bits.
+    SignExt16,
+    /// C `bool` / `_Bool` — low byte normalized to `0` or `1`.
+    Bool,
+}
+
+impl NativeIntNorm {
+    /// Normalize a raw 64-bit Win64 argument slot before invoking the native C callee.
+    #[inline]
+    pub const fn normalize(self, raw: u64) -> u64 {
+        match self {
+            Self::Wide => raw,
+            Self::ZeroExt8 => (raw as u8) as u64,
+            Self::SignExt8 => (raw as i8) as i64 as u64,
+            Self::ZeroExt16 => (raw as u16) as u64,
+            Self::SignExt16 => (raw as i16) as i64 as u64,
+            Self::Bool => ((raw as u8) != 0) as u64,
+        }
+    }
+
+    pub const fn type_name(self) -> &'static str {
+        match self {
+            Self::Wide => "u64",
+            Self::ZeroExt8 => "u8",
+            Self::SignExt8 => "i8",
+            Self::ZeroExt16 => "u16",
+            Self::SignExt16 => "i16",
+            Self::Bool => "bool",
+        }
+    }
+}
+
 /// Calling-convention contract for a manifest-forwarded native host `.dylib` export.
 ///
 /// Manifest auto-forwarding explicitly validates the ABI so exports with floating-point
-/// or aggregate by-value parameters never silently drop XMM registers on ARM64.
+/// or aggregate by-value parameters never silently drop XMM registers on ARM64, and
+/// preserves narrow integer parameter width/signedness for Apple ARM64 caller-extension.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeExportAbi {
-    /// Up to 8 integer/pointer arguments, integer/pointer or void return (`rax`/`x0`).
-    /// Structs must be passed by pointer and marshaled unaligned-safely.
-    IntPtr8,
+    /// Up to 8 integer/pointer arguments with per-slot normalization, integer/pointer
+    /// or void return (`rax`/`x0`). Bare declarations default to `[Wide; 8]` (32/64-bit
+    /// integer/pointer args); narrow integer parameters must be declared in the signature
+    /// so caller extension is preserved.
+    IntPtr8 {
+        param_norms: [NativeIntNorm; 8],
+        /// Original explicit C signature when narrow params were declared (for TOML round-trip).
+        signature: Option<String>,
+    },
     /// Explicitly declared signature or ABI not supported by generic manifest auto-forwarding
     /// (e.g. floating-point by-value parameters/returns, which require a typed `win64_bridge!`
     /// wrapper). Rejected honestly at bind time.
@@ -77,11 +133,18 @@ pub enum NativeExportAbi {
 
 impl Default for NativeExportAbi {
     fn default() -> Self {
-        Self::IntPtr8
+        Self::wide_intptr8()
     }
 }
 
 impl NativeExportAbi {
+    pub const fn wide_intptr8() -> Self {
+        Self::IntPtr8 {
+            param_norms: [NativeIntNorm::Wide; 8],
+            signature: None,
+        }
+    }
+
     pub fn parse(raw: &str) -> Self {
         let trimmed = raw.trim();
         if trimmed.is_empty()
@@ -90,7 +153,7 @@ impl NativeExportAbi {
             || trimmed.eq_ignore_ascii_case("int8")
             || trimmed.eq_ignore_ascii_case("int")
         {
-            Self::IntPtr8
+            Self::wide_intptr8()
         } else {
             Self::Unsupported(trimmed.to_string())
         }
@@ -110,7 +173,7 @@ impl NativeExportSpec {
     pub fn intptr8(symbol: impl Into<String>) -> Self {
         Self {
             symbol: symbol.into(),
-            abi: NativeExportAbi::IntPtr8,
+            abi: NativeExportAbi::wide_intptr8(),
         }
     }
 
@@ -120,7 +183,7 @@ impl NativeExportSpec {
             return None;
         }
         // Detect explicit C-style signature like `fixture_scale_f32(u32, f32, f64) -> f64`
-        // or `foo(int, float)`. Only all-integer/pointer signatures with <= 8 params are IntPtr8.
+        // or `c_narrow(i8, u16, bool) -> i32`.
         if let Some(lparen) = trimmed.find('(') {
             let sym = trimmed[..lparen].trim();
             if sym.is_empty() {
@@ -148,47 +211,34 @@ impl NativeExportSpec {
     }
 }
 
-fn is_intptr_type_token(tok: &str) -> bool {
+fn classify_intptr_param(tok: &str) -> Option<NativeIntNorm> {
     let t = tok.trim();
-    if t.is_empty() || t.ends_with('*') || t.contains('*') {
-        return !t.is_empty();
+    if t.is_empty() {
+        return None;
     }
-    matches!(
-        t.to_ascii_lowercase().as_str(),
-        "void"
-            | "bool"
-            | "i8"
-            | "u8"
-            | "i16"
-            | "u16"
-            | "i32"
-            | "u32"
-            | "i64"
-            | "u64"
-            | "isize"
-            | "usize"
-            | "int"
-            | "uint"
-            | "long"
-            | "ulong"
-            | "size_t"
-            | "ssize_t"
-            | "int8_t"
-            | "uint8_t"
-            | "int16_t"
-            | "uint16_t"
-            | "int32_t"
-            | "uint32_t"
-            | "int64_t"
-            | "uint64_t"
-            | "intptr_t"
-            | "uintptr_t"
-            | "ptr"
-            | "handle"
-            | "hresult"
-            | "dword"
-            | "qword"
-    )
+    if t.contains('*') {
+        return Some(NativeIntNorm::Wide);
+    }
+    match t.to_ascii_lowercase().as_str() {
+        "bool" | "_bool" | "boolean" => Some(NativeIntNorm::Bool),
+        "i8" | "int8_t" | "signed char" | "schar" => Some(NativeIntNorm::SignExt8),
+        "u8" | "uint8_t" | "unsigned char" | "byte" | "uchar" => Some(NativeIntNorm::ZeroExt8),
+        "i16" | "int16_t" | "short" | "signed short" => Some(NativeIntNorm::SignExt16),
+        "u16" | "uint16_t" | "unsigned short" | "word" | "wchar" | "ushort" => {
+            Some(NativeIntNorm::ZeroExt16)
+        }
+        "i32" | "u32" | "i64" | "u64" | "isize" | "usize" | "int" | "uint" | "long" | "ulong"
+        | "size_t" | "ssize_t" | "int32_t" | "uint32_t" | "int64_t" | "uint64_t" | "intptr_t"
+        | "uintptr_t" | "ptr" | "handle" | "hresult" | "dword" | "qword" => {
+            Some(NativeIntNorm::Wide)
+        }
+        _ => None,
+    }
+}
+
+fn is_intptr_ret_token(tok: &str) -> bool {
+    let t = tok.trim();
+    t.eq_ignore_ascii_case("void") || classify_intptr_param(t).is_some()
 }
 
 fn classify_c_signature(sig: &str) -> NativeExportAbi {
@@ -204,19 +254,33 @@ fn classify_c_signature(sig: &str) -> NativeExportAbi {
     } else {
         params_trimmed.split(',').map(str::trim).collect()
     };
-    if params.len() > 8 || params.iter().any(|p| !is_intptr_type_token(p)) {
+    if params.len() > 8 {
         return NativeExportAbi::Unsupported(sig.to_string());
+    }
+    let mut param_norms = [NativeIntNorm::Wide; 8];
+    let mut has_narrow = false;
+    for (idx, p) in params.iter().enumerate() {
+        let Some(norm) = classify_intptr_param(p) else {
+            return NativeExportAbi::Unsupported(sig.to_string());
+        };
+        if norm != NativeIntNorm::Wide {
+            has_narrow = true;
+        }
+        param_norms[idx] = norm;
     }
     let ret_trimmed = ret_raw.trim();
     if !ret_trimmed.is_empty() {
         let Some(ret_ty) = ret_trimmed.strip_prefix("->").map(str::trim) else {
             return NativeExportAbi::Unsupported(sig.to_string());
         };
-        if !is_intptr_type_token(ret_ty) {
+        if !is_intptr_ret_token(ret_ty) {
             return NativeExportAbi::Unsupported(sig.to_string());
         }
     }
-    NativeExportAbi::IntPtr8
+    NativeExportAbi::IntPtr8 {
+        param_norms,
+        signature: has_narrow.then(|| sig.to_string()),
+    }
 }
 
 /// Declarative host-side native dynamic library binding for a guest DLL
@@ -752,7 +816,13 @@ impl GameManifest {
                     .exports
                     .iter()
                     .map(|(guest, exp)| match &exp.abi {
-                        NativeExportAbi::IntPtr8 => {
+                        NativeExportAbi::IntPtr8 {
+                            signature: Some(sig),
+                            ..
+                        } => format!("{guest} -> {}{sig}", exp.symbol),
+                        NativeExportAbi::IntPtr8 {
+                            signature: None, ..
+                        } => {
                             if guest == &exp.symbol {
                                 guest.clone()
                             } else {
@@ -1320,6 +1390,10 @@ keep_dlls = [
         let mut nm_exports = BTreeMap::new();
         nm_exports.insert("ExampleAdd".into(), NativeExportSpec::intptr8("ExampleAdd"));
         nm_exports.insert("ExampleFill".into(), NativeExportSpec::intptr8("c_example_fill"));
+        nm_exports.insert(
+            "ExampleNarrow".into(),
+            NativeExportSpec::parse_target("c_narrow(i8, u16, bool) -> i32").unwrap(),
+        );
         nm_exports.insert(
             "ExampleFloat".into(),
             NativeExportSpec {

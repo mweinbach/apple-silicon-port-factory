@@ -78,6 +78,34 @@ use std::sync::{OnceLock, RwLock};
 static EXTRA_DLLS: RwLock<Vec<&'static BuiltinDll>> = RwLock::new(Vec::new());
 static EXTRA_ALIASES: RwLock<Vec<(String, String)>> = RwLock::new(Vec::new());
 static EXPORT_OVERRIDES: RwLock<Vec<(String, String, Ptr)>> = RwLock::new(Vec::new());
+/// DLLs explicitly claimed by native-module host bindings. When a canonical DLL name
+/// is in this set, `find_builtin` and `lookup` MUST NOT fall back to compiled-in
+/// offline builtin tables (so failed loads or missing exports fail closed instead of
+/// silently executing offline builtin stubs or mixing native/builtin handles).
+static NATIVE_AUTHORITATIVE_DLLS: OnceLock<RwLock<std::collections::HashSet<String>>> =
+    OnceLock::new();
+
+fn native_authoritative_dlls() -> &'static RwLock<std::collections::HashSet<String>> {
+    NATIVE_AUTHORITATIVE_DLLS.get_or_init(|| RwLock::new(std::collections::HashSet::new()))
+}
+
+pub(crate) fn mark_native_authoritative_dll(dll_name: &str, authoritative: bool) {
+    let c = canonical_dll(dll_name);
+    let mut set = native_authoritative_dlls()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if authoritative {
+        set.insert(c);
+    } else {
+        set.remove(&c);
+    }
+}
+
+fn is_native_authoritative_dll(canonical_name: &str) -> bool {
+    native_authoritative_dlls()
+        .read()
+        .map_or(false, |s| s.contains(canonical_name))
+}
 
 /// Process-wide dynamic registry for builtin DLLs, DLL aliases, export overrides,
 /// and user-supplied native host module bindings.
@@ -450,6 +478,9 @@ pub fn find_builtin(dll: &str) -> Option<&'static BuiltinDll> {
             return Some(*d);
         }
     }
+    if is_native_authoritative_dll(&c) {
+        return None;
+    }
     builtin_dlls().iter().find(|d| d.name == c)
 }
 
@@ -481,6 +512,9 @@ pub fn lookup(dll: &str, name: &str) -> Option<*const ()> {
                 }
             }
         }
+    }
+    if is_native_authoritative_dll(&c) {
+        return None;
     }
     let t = tables();
     if let Some(p) = t.get(c.as_str()).and_then(|m| m.get(name)) {

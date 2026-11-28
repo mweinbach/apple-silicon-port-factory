@@ -19,8 +19,8 @@ pub use knobs::{
     KnobSpec, KnobType, ResolvedKnob, KNOBS,
 };
 pub use manifest::{
-    GameManifest, MiddlewareSelection, NativeExportAbi, NativeExportSpec, NativeModuleSpec,
-    StorageManifestConfig,
+    GameManifest, MiddlewareSelection, NativeExportAbi, NativeExportSpec, NativeIntNorm,
+    NativeModuleSpec, StorageManifestConfig,
 };
 pub use middleware::{
     detect_middleware_from_dlls, family_all_dlls, find_by_dll, find_family, find_version,
