@@ -101,10 +101,45 @@ pub(crate) fn mark_native_authoritative_dll(dll_name: &str, authoritative: bool)
     }
 }
 
-fn is_native_authoritative_dll(canonical_name: &str) -> bool {
+fn is_native_authoritative_canonical(canonical_name: &str) -> bool {
     native_authoritative_dlls()
         .read()
         .map_or(false, |s| s.contains(canonical_name))
+}
+
+/// True when `dll_name` (canonicalized) is claimed by a native-module binding and must
+/// never fall back to compiled-in offline builtins or guest PEs when unavailable.
+pub fn is_native_authoritative_dll(dll_name: &str) -> bool {
+    let c = canonical_dll(dll_name);
+    is_native_authoritative_canonical(&c)
+}
+
+/// Return a sorted snapshot of all canonical DLL names currently claimed by native-module
+/// bindings (for propagating fail-closed tombstones to guest-spawned child runners).
+pub fn native_authoritative_dlls_snapshot() -> Vec<String> {
+    let mut out: Vec<String> = native_authoritative_dlls()
+        .read()
+        .map(|s| s.iter().cloned().collect())
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn snapshot_native_authoritative_dlls_for_test() -> std::collections::HashSet<String> {
+    native_authoritative_dlls()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+#[cfg(test)]
+pub(crate) fn restore_native_authoritative_dlls_for_test(
+    prev: std::collections::HashSet<String>,
+) {
+    *native_authoritative_dlls()
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = prev;
 }
 
 /// Process-wide dynamic registry for builtin DLLs, DLL aliases, export overrides,
@@ -487,7 +522,7 @@ pub fn find_builtin(dll: &str) -> Option<&'static BuiltinDll> {
             return Some(*d);
         }
     }
-    if is_native_authoritative_dll(&c) {
+    if is_native_authoritative_canonical(&c) {
         return None;
     }
     builtin_dlls().iter().find(|d| d.name == c)
@@ -522,7 +557,7 @@ pub fn lookup(dll: &str, name: &str) -> Option<*const ()> {
             }
         }
     }
-    if is_native_authoritative_dll(&c) {
+    if is_native_authoritative_canonical(&c) {
         return None;
     }
     let t = tables();

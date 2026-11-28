@@ -768,25 +768,31 @@ pub fn protect_native_file(file_path: &Path) {
     }
 }
 
-/// Serialize all currently protected native files and subtrees for propagation across
-/// `CreateProcessW` -> child `port-runner` (so guest-spawned children cannot mutate
-/// explicit `--manifest` files, configured `[native_modules]` dylibs, or their
-/// transitive dependencies even when the child does not rediscover the parent manifest).
+/// Serialize all currently protected native files, protected subtrees, and native-module
+/// authoritative DLL claims for propagation across `CreateProcessW` -> child `port-runner`
+/// (so guest-spawned children cannot mutate explicit `--manifest` files, configured
+/// `[native_modules]` dylibs, or transitive dependencies, AND fail closed instead of
+/// falling back to guest PEs or compiled-in offline builtins for claimed DLLs).
 pub fn encode_protected_native() -> String {
     let set = protected_native().read().unwrap_or_else(|e| e.into_inner());
+    let auth_dlls = crate::native_authoritative_dlls_snapshot();
     let mut pairs: Vec<(String, String)> =
-        Vec::with_capacity(set.files.len() + set.subtrees.len());
+        Vec::with_capacity(set.files.len() + set.subtrees.len() + auth_dlls.len());
     for f in &set.files {
         pairs.push(("F".to_string(), f.to_string_lossy().into_owned()));
     }
     for d in &set.subtrees {
         pairs.push(("D".to_string(), d.to_string_lossy().into_owned()));
     }
+    for dll in auth_dlls {
+        pairs.push(("N".to_string(), dll));
+    }
     crate::process::encode_env_list(&pairs)
 }
 
 /// Apply a serialized protected-native list produced by [`encode_protected_native`] into
-/// this process's `ProtectedNativeSet`, returning the number of entries registered.
+/// this process's `ProtectedNativeSet` and authoritative native-module tombstone set,
+/// returning the number of entries registered.
 pub fn apply_encoded_protected_native(raw: &str) -> usize {
     let Some(pairs) = crate::process::decode_env_list(raw) else {
         return 0;
@@ -803,6 +809,12 @@ pub fn apply_encoded_protected_native(raw: &str) -> usize {
             }
             "D" => {
                 protect_native_subtree(Path::new(&path_str));
+                count += 1;
+            }
+            "N" => {
+                crate::mark_native_authoritative_dll(&path_str, true);
+                crate::clear_export_overrides_for_dll(&path_str);
+                crate::replace_extra_builtin_dll(&path_str, None);
                 count += 1;
             }
             _ => {}
@@ -926,12 +938,14 @@ pub(crate) mod tests {
 
     pub(crate) struct ProtectedNativeTestGuard {
         prev: ProtectedNativeSet,
+        prev_auth: std::collections::HashSet<String>,
         mount_key: Option<String>,
     }
 
     impl Drop for ProtectedNativeTestGuard {
         fn drop(&mut self) {
             *protected_native().write().unwrap_or_else(|e| e.into_inner()) = self.prev.clone();
+            crate::restore_native_authoritative_dlls_for_test(self.prev_auth.clone());
             if let Some(ref key) = self.mount_key {
                 let mut m = MOUNTS.write().unwrap();
                 m.retain(|x| &x.key != key);
@@ -943,8 +957,10 @@ pub(crate) mod tests {
 
     pub(crate) fn snapshot_protected_native_for_test() -> ProtectedNativeTestGuard {
         let prev = protected_native().read().unwrap_or_else(|e| e.into_inner()).clone();
+        let prev_auth = crate::snapshot_native_authoritative_dlls_for_test();
         ProtectedNativeTestGuard {
             prev,
+            prev_auth,
             mount_key: None,
         }
     }
@@ -957,8 +973,13 @@ pub(crate) mod tests {
         let key = normalize(mount_prefix).trim_end_matches('\\').to_ascii_uppercase();
         add_mount(mount_prefix, mount_host);
         let prev = protected_native().read().unwrap_or_else(|e| e.into_inner()).clone();
+        let prev_auth = crate::snapshot_native_authoritative_dlls_for_test();
         protect_native_runner(exe_path);
-        ProtectedNativeTestGuard { prev, mount_key: Some(key) }
+        ProtectedNativeTestGuard {
+            prev,
+            prev_auth,
+            mount_key: Some(key),
+        }
     }
 
     #[test]

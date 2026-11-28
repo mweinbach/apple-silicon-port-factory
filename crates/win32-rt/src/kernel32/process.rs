@@ -4621,6 +4621,8 @@ pub(crate) mod tests {
         crate::path::protect_native_file(&manifest_file);
         crate::path::protect_native_file(&native_dylib);
         crate::path::protect_native_subtree(&subtree_dir);
+        crate::mark_native_authoritative_dll("eossdk-win64-shipping.dll", true);
+        crate::mark_native_authoritative_dll("xinput1_3.dll", true);
 
         let cmd = build_child_runner_command(
             std::path::Path::new("/usr/bin/true"),
@@ -4642,14 +4644,23 @@ pub(crate) mod tests {
         let _child_guard = crate::path::tests::snapshot_protected_native_for_test();
         assert!(!crate::path::is_protected_host_write(&manifest_file));
         assert!(!crate::path::is_protected_host_write(&native_dylib));
+        assert!(!crate::is_native_authoritative_dll("eossdk-win64-shipping.dll"));
+        assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_some());
 
         let restored = crate::path::apply_encoded_protected_native(&encoded);
-        assert!(restored >= 3);
+        assert!(restored >= 5);
         assert!(crate::path::is_protected_host_write(&manifest_file));
         assert!(crate::path::is_protected_host_write(&native_dylib));
         assert!(crate::path::is_protected_host_remove_or_rename(&native_dylib));
         assert!(crate::path::is_protected_host_write(&subtree_dir.join("any.bin")));
         assert!(!crate::path::is_protected_host_write(&game_dir.join("save.dat")));
+        // Inherited native-authoritative DLL claims must fail closed in the child
+        // (never falling back to compiled-in offline builtins).
+        assert!(crate::is_native_authoritative_dll("eossdk-win64-shipping.dll"));
+        assert!(crate::is_native_authoritative_dll("xinput1_3.dll"));
+        assert!(crate::is_native_authoritative_dll("xinput1_4.dll"));
+        assert!(crate::DllRegistry::find_builtin("eossdk-win64-shipping.dll").is_none());
+        assert!(crate::DllRegistry::lookup("eossdk-win64-shipping.dll", "EOS_Initialize").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
