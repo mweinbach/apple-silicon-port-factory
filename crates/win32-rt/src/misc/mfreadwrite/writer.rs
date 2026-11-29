@@ -251,6 +251,70 @@ fn parse_mf_aac_user_data(blob: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Parse H.264 `MF_MT_MPEG_SEQUENCE_HEADER` in Annex-B, 4-byte length-prefixed, or raw `avcC` form.
+fn parse_h264_seq_header(hdr: &[u8]) -> (Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut sps_list = Vec::new();
+    let mut pps_list = Vec::new();
+    let nals: Vec<&[u8]> = if super::muxer::has_annex_b_start_code(hdr) {
+        super::muxer::split_annex_b_nals(hdr)
+    } else if let Some(lp) = super::muxer::split_length_prefixed_nals(hdr) {
+        lp
+    } else if hdr.len() >= 7
+        && hdr[0] == 1
+        && (hdr[4] & 0xFC) == 0xFC
+        && (hdr[5] & 0xE0) == 0xE0
+        && !super::muxer::extract_param_sets_from_avcc(hdr).is_empty()
+    {
+        return (Some(hdr.to_vec()), sps_list, pps_list);
+    } else {
+        Vec::new()
+    };
+    for nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        match nal[0] & 0x1F {
+            7 if !sps_list.iter().any(|x| x.as_slice() == nal) => sps_list.push(nal.to_vec()),
+            8 if !pps_list.iter().any(|x| x.as_slice() == nal) => pps_list.push(nal.to_vec()),
+            _ => {}
+        }
+    }
+    (None, sps_list, pps_list)
+}
+
+/// Parse HEVC `MF_MT_MPEG_SEQUENCE_HEADER` in Annex-B, 4-byte length-prefixed, or raw `hvcC` form.
+fn parse_hevc_seq_header(
+    hdr: &[u8],
+) -> (Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+    let mut vps_list = Vec::new();
+    let mut sps_list = Vec::new();
+    let mut pps_list = Vec::new();
+    let nals: Vec<&[u8]> = if super::muxer::has_annex_b_start_code(hdr) {
+        super::muxer::split_annex_b_nals(hdr)
+    } else if let Some(lp) = super::muxer::split_length_prefixed_nals(hdr) {
+        lp
+    } else if hdr.len() >= 23
+        && hdr[0] == 1
+        && !super::muxer::extract_param_sets_from_hvcc(hdr).is_empty()
+    {
+        return (Some(hdr.to_vec()), vps_list, sps_list, pps_list);
+    } else {
+        Vec::new()
+    };
+    for nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        match (nal[0] >> 1) & 0x3F {
+            32 if !vps_list.iter().any(|x| x.as_slice() == nal) => vps_list.push(nal.to_vec()),
+            33 if !sps_list.iter().any(|x| x.as_slice() == nal) => sps_list.push(nal.to_vec()),
+            34 if !pps_list.iter().any(|x| x.as_slice() == nal) => pps_list.push(nal.to_vec()),
+            _ => {}
+        }
+    }
+    (None, vps_list, sps_list, pps_list)
+}
+
 // ============================================================================
 // Stream descriptor & per-stream encoder state
 // ============================================================================
@@ -366,54 +430,34 @@ fn validate_target_for_container(
                     return Err(MF_E_INVALIDMEDIATYPE);
                 }
                 if mt.subtype == MFVideoFormat_H264 {
-                    let mut sps_list = Vec::new();
-                    let mut pps_list = Vec::new();
-                    if let Some(hdr) = &mt.seq_header {
-                        for nal in super::muxer::split_annex_b_nals(hdr) {
-                            if nal.is_empty() {
-                                continue;
-                            }
-                            match nal[0] & 0x1F {
-                                7 => sps_list.push(nal.to_vec()),
-                                8 => pps_list.push(nal.to_vec()),
-                                _ => {}
-                            }
-                        }
-                    }
+                    let (avcc, sps_list, pps_list) = mt
+                        .seq_header
+                        .as_deref()
+                        .map(parse_h264_seq_header)
+                        .unwrap_or_default();
                     Ok(TrackFormat::VideoH264 {
                         width: mt.width,
                         height: mt.height,
                         fps_num: mt.fps_num,
                         fps_den: mt.fps_den,
                         avg_bitrate: mt.avg_bitrate,
-                        avcc: None,
+                        avcc,
                         sps_list,
                         pps_list,
                     })
                 } else if mt.subtype == MFVideoFormat_HEVC {
-                    let mut vps_list = Vec::new();
-                    let mut sps_list = Vec::new();
-                    let mut pps_list = Vec::new();
-                    if let Some(hdr) = &mt.seq_header {
-                        for nal in super::muxer::split_annex_b_nals(hdr) {
-                            if nal.is_empty() {
-                                continue;
-                            }
-                            match (nal[0] >> 1) & 0x3F {
-                                32 => vps_list.push(nal.to_vec()),
-                                33 => sps_list.push(nal.to_vec()),
-                                34 => pps_list.push(nal.to_vec()),
-                                _ => {}
-                            }
-                        }
-                    }
+                    let (hvcc, vps_list, sps_list, pps_list) = mt
+                        .seq_header
+                        .as_deref()
+                        .map(parse_hevc_seq_header)
+                        .unwrap_or_default();
                     Ok(TrackFormat::VideoHevc {
                         width: mt.width,
                         height: mt.height,
                         fps_num: mt.fps_num,
                         fps_den: mt.fps_den,
                         avg_bitrate: mt.avg_bitrate,
-                        hvcc: None,
+                        hvcc,
                         vps_list,
                         sps_list,
                         pps_list,
@@ -477,54 +521,34 @@ fn validate_target_for_container(
                     return Err(MF_E_INVALIDMEDIATYPE);
                 }
                 if mt.subtype == MFVideoFormat_H264 {
-                    let mut sps_list = Vec::new();
-                    let mut pps_list = Vec::new();
-                    if let Some(hdr) = &mt.seq_header {
-                        for nal in super::muxer::split_annex_b_nals(hdr) {
-                            if nal.is_empty() {
-                                continue;
-                            }
-                            match nal[0] & 0x1F {
-                                7 => sps_list.push(nal.to_vec()),
-                                8 => pps_list.push(nal.to_vec()),
-                                _ => {}
-                            }
-                        }
-                    }
+                    let (avcc, sps_list, pps_list) = mt
+                        .seq_header
+                        .as_deref()
+                        .map(parse_h264_seq_header)
+                        .unwrap_or_default();
                     Ok(TrackFormat::VideoH264 {
                         width: mt.width,
                         height: mt.height,
                         fps_num: mt.fps_num,
                         fps_den: mt.fps_den,
                         avg_bitrate: mt.avg_bitrate,
-                        avcc: None,
+                        avcc,
                         sps_list,
                         pps_list,
                     })
                 } else if mt.subtype == MFVideoFormat_HEVC {
-                    let mut vps_list = Vec::new();
-                    let mut sps_list = Vec::new();
-                    let mut pps_list = Vec::new();
-                    if let Some(hdr) = &mt.seq_header {
-                        for nal in super::muxer::split_annex_b_nals(hdr) {
-                            if nal.is_empty() {
-                                continue;
-                            }
-                            match (nal[0] >> 1) & 0x3F {
-                                32 => vps_list.push(nal.to_vec()),
-                                33 => sps_list.push(nal.to_vec()),
-                                34 => pps_list.push(nal.to_vec()),
-                                _ => {}
-                            }
-                        }
-                    }
+                    let (hvcc, vps_list, sps_list, pps_list) = mt
+                        .seq_header
+                        .as_deref()
+                        .map(parse_hevc_seq_header)
+                        .unwrap_or_default();
                     Ok(TrackFormat::VideoHevc {
                         width: mt.width,
                         height: mt.height,
                         fps_num: mt.fps_num,
                         fps_den: mt.fps_den,
                         avg_bitrate: mt.avg_bitrate,
-                        hvcc: None,
+                        hvcc,
                         vps_list,
                         sps_list,
                         pps_list,

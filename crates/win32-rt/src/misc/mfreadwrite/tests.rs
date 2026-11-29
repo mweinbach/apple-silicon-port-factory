@@ -2863,3 +2863,184 @@ fn video_flush_forces_keyframe_on_next_encoded_frame() {
         }
     }
 }
+
+#[test]
+fn mp4_length_prefixed_passthrough_extracts_avcc_and_hvcc() {
+    fn pack_lp(nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in nals {
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+
+    fn pack_annex_b(nals: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for nal in nals {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+        }
+        out
+    }
+
+    unsafe {
+        // 1. H.264: identical SPS/PPS/IDR in length-prefixed vs Annex-B passthrough (no seq header)
+        // must produce the exact same `avcC` box, preserve length-prefixed framing verbatim, and
+        // detect the IDR keyframe in `stss`.
+        let sps: [u8; 7] = [0x67, 0x42, 0xE0, 0x1E, 0xDA, 0x05, 0x82];
+        let pps: [u8; 4] = [0x68, 0xCE, 0x38, 0x80];
+        let mut idr_256 = vec![0x65u8; 256]; // 256-byte IDR (`00 00 01 00` length prefix)
+        idr_256[1] = 0x88;
+        let non_idr: [u8; 6] = [0x41, 0x9A, 0x11, 0x22, 0x33, 0x44];
+
+        let lp_sample0 = pack_lp(&[&sps, &pps, &idr_256]);
+        let lp_sample1 = pack_lp(&[&non_idr]);
+        let ab_sample0 = pack_annex_b(&[&sps, &pps, &idr_256]);
+        let ab_sample1 = pack_annex_b(&[&non_idr]);
+
+        let write_h264 = |s0: &[u8], s1: &[u8]| -> Vec<u8> {
+            let (bs, st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+            let url = wide("h264_cfg.mp4");
+            let mut sw: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+                S_OK
+            );
+            com_call_release(bs);
+            let mt = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 500_000);
+            let mut idx = 0u32;
+            assert_eq!(
+                com_call_slot(sw, 3, mt as u64, (&mut idx as *mut u32) as u64, 0),
+                S_OK
+            );
+            com_call_release(mt);
+            assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+            // Leave CleanPoint=false to confirm IDR detection also works on length-prefixed NALs.
+            let sample0 = make_sample_1d(s0, 0, 333_333, false);
+            let sample1 = make_sample_1d(s1, 333_333, 333_333, false);
+            assert_eq!(com_call_slot(sw, 6, 0, sample0 as u64, 0), S_OK);
+            assert_eq!(com_call_slot(sw, 6, 0, sample1 as u64, 0), S_OK);
+            com_call_release(sample0);
+            com_call_release(sample1);
+            assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+            com_call_release(sw);
+            let data = st.lock().unwrap().data.clone();
+            data
+        };
+
+        let lp_mp4 = write_h264(&lp_sample0, &lp_sample1);
+        let ab_mp4 = write_h264(&ab_sample0, &ab_sample1);
+
+        let extract_avcc_and_stss = |mp4: &[u8]| -> (Vec<u8>, Vec<u8>, Vec<u32>) {
+            let top = parse_mp4_boxes(mp4);
+            let mdat = find_box(&top, b"mdat").unwrap().payload.to_vec();
+            let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+            let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            let stsd = find_box(&stbl, b"stsd").unwrap();
+            let entries = parse_mp4_boxes(&stsd.payload[8..]);
+            let avc1 = find_box(&entries, b"avc1").expect("missing avc1");
+            let avc1_sub = parse_mp4_boxes(&avc1.payload[78..]);
+            let avcc = find_box(&avc1_sub, b"avcC")
+                .expect("missing avcC")
+                .payload
+                .to_vec();
+            let stss = find_box(&stbl, b"stss").expect("missing stss");
+            let cnt = u32::from_be_bytes(stss.payload[4..8].try_into().unwrap()) as usize;
+            let syncs: Vec<u32> = (0..cnt)
+                .map(|i| {
+                    u32::from_be_bytes(stss.payload[8 + i * 4..12 + i * 4].try_into().unwrap())
+                })
+                .collect();
+            (mdat, avcc, syncs)
+        };
+
+        let (lp_mdat, lp_avcc, lp_syncs) = extract_avcc_and_stss(&lp_mp4);
+        let (ab_mdat, ab_avcc, ab_syncs) = extract_avcc_and_stss(&ab_mp4);
+        assert_eq!(lp_avcc, ab_avcc, "length-prefixed and Annex-B must emit identical avcC");
+        assert_eq!(lp_mdat, ab_mdat, "length-prefixed mdat bytes must stay intact");
+        assert_eq!(lp_syncs, vec![1]);
+        assert_eq!(ab_syncs, vec![1]);
+
+        // 2. HEVC: length-prefixed VPS/SPS/PPS/IDR passthrough (no seq header) must emit `hvcC`,
+        // preserve payload bytes verbatim, and record the IRAP frame in `stss`.
+        let vps: [u8; 6] = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF]; // type 32
+        let hsps: [u8; 6] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00]; // type 33
+        let hpps: [u8; 4] = [0x44, 0x01, 0xC1, 0x73]; // type 34
+        let hidr: [u8; 6] = [0x26, 0x01, 0xAF, 0x01, 0x02, 0x03]; // type 19 (IDR_W_RADL)
+        let htrail: [u8; 5] = [0x02, 0x01, 0xD0, 0x01, 0x02]; // type 1 (TRAIL_R)
+
+        let hlp0 = pack_lp(&[&vps, &hsps, &hpps, &hidr]);
+        let hlp1 = pack_lp(&[&htrail]);
+        let hab0 = pack_annex_b(&[&vps, &hsps, &hpps, &hidr]);
+        let hab1 = pack_annex_b(&[&htrail]);
+
+        let write_hevc = |s0: &[u8], s1: &[u8]| -> Vec<u8> {
+            let (bs, st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+            let url = wide("hevc_cfg.mp4");
+            let mut sw: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+                S_OK
+            );
+            com_call_release(bs);
+            let mt = make_video_mt(&MFVideoFormat_HEVC, 128, 96, 30, 500_000);
+            let mut idx = 0u32;
+            assert_eq!(
+                com_call_slot(sw, 3, mt as u64, (&mut idx as *mut u32) as u64, 0),
+                S_OK
+            );
+            com_call_release(mt);
+            assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+            let sample0 = make_sample_1d(s0, 0, 333_333, false);
+            let sample1 = make_sample_1d(s1, 333_333, 333_333, false);
+            assert_eq!(com_call_slot(sw, 6, 0, sample0 as u64, 0), S_OK);
+            assert_eq!(com_call_slot(sw, 6, 0, sample1 as u64, 0), S_OK);
+            com_call_release(sample0);
+            com_call_release(sample1);
+            assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+            com_call_release(sw);
+            let data = st.lock().unwrap().data.clone();
+            data
+        };
+
+        let hlp_mp4 = write_hevc(&hlp0, &hlp1);
+        let hab_mp4 = write_hevc(&hab0, &hab1);
+
+        let extract_hvcc_and_stss = |mp4: &[u8]| -> (Vec<u8>, Vec<u8>, Vec<u32>) {
+            let top = parse_mp4_boxes(mp4);
+            let mdat = find_box(&top, b"mdat").unwrap().payload.to_vec();
+            let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+            let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            let stsd = find_box(&stbl, b"stsd").unwrap();
+            let entries = parse_mp4_boxes(&stsd.payload[8..]);
+            let hvc1 = find_box(&entries, b"hvc1").expect("missing hvc1");
+            let hvc1_sub = parse_mp4_boxes(&hvc1.payload[78..]);
+            let hvcc = find_box(&hvc1_sub, b"hvcC")
+                .expect("missing hvcC")
+                .payload
+                .to_vec();
+            let stss = find_box(&stbl, b"stss").expect("missing stss");
+            let cnt = u32::from_be_bytes(stss.payload[4..8].try_into().unwrap()) as usize;
+            let syncs: Vec<u32> = (0..cnt)
+                .map(|i| {
+                    u32::from_be_bytes(stss.payload[8 + i * 4..12 + i * 4].try_into().unwrap())
+                })
+                .collect();
+            (mdat, hvcc, syncs)
+        };
+
+        let (hlp_mdat, hlp_hvcc, hlp_syncs) = extract_hvcc_and_stss(&hlp_mp4);
+        let (hab_mdat, hab_hvcc, hab_syncs) = extract_hvcc_and_stss(&hab_mp4);
+        assert_eq!(hlp_hvcc, hab_hvcc, "length-prefixed and Annex-B HEVC must emit identical hvcC");
+        assert_eq!(hlp_mdat, hab_mdat, "length-prefixed HEVC mdat bytes must stay intact");
+        assert_eq!(hlp_syncs, vec![1]);
+        assert_eq!(hab_syncs, vec![1]);
+    }
+}
