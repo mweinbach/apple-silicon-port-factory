@@ -4355,6 +4355,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["win32-rt"],
     },
     KnobSpec {
+        name: "PORT_WPAD_URL",
+        aliases: &["WPAD_URL"],
+        kind: KnobType::String,
+        default: "",
+        description: "Override WPAD auto-proxy PAC URL returned by jsproxy.dll!DetectAutoProxyUrl.",
+        affects_aot_key: false,
+        crates: &["win32-rt"],
+    },
+    KnobSpec {
         name: "PORT_X86_VERIFY",
         aliases: &[],
         kind: KnobType::Path,

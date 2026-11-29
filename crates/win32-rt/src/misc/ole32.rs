@@ -436,6 +436,9 @@ unsafe fn try_builtin_dll_get_class_object(
         super::wbemdisp::DllGetClassObject,
         super::msxml3::DllGetClassObject,
         super::mlang::DllGetClassObject,
+        super::hnetcfg::DllGetClassObject,
+        super::netprofm::DllGetClassObject,
+        super::netcfgx::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -7459,6 +7462,48 @@ mod tests {
                 ("CLSID_XMLHTTPRequest", crate::com::guid("ed8c108e-4349-11d2-91a4-00c04f7969e8").to_bytes()),
                 ("CLSID_CMultiLanguage", crate::com::guid("275c23e2-3747-11d0-9fea-00aa003f8646").to_bytes()),
                 ("CLSID_CMLangConvertCharset", crate::com::guid("d66d6f99-cdaa-11d0-b822-00c04fc9b31f").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+        }
+    }
+
+    #[test]
+    fn wave3_net_http_ws_usb_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_NetFwMgr", crate::com::guid("304CE942-6E39-40D8-943A-B913C40C9CD4").to_bytes()),
+                ("CLSID_NetFwPolicy2", crate::com::guid("E2B3C97F-6AE1-41AC-817A-F6F92166D7DD").to_bytes()),
+                ("CLSID_NetFwAuthorizedApplication", crate::com::guid("EC9846B3-2762-4A6B-A214-6ACB603462D2").to_bytes()),
+                ("CLSID_NetFwOpenPort", crate::com::guid("0CA545C6-37AD-4A6C-BF92-9F7610067EF5").to_bytes()),
+                ("CLSID_NetFwRule", crate::com::guid("2C5BC43E-3369-4C33-AB0C-BE9469677AF4").to_bytes()),
+                ("CLSID_UPnPNAT", crate::com::guid("AE1E00AA-3FD5-403C-8A27-2BBDC30CD0E1").to_bytes()),
+                ("CLSID_NetworkListManager", crate::com::guid("DCB00C01-570F-4A9B-8D69-199FDBA5723B").to_bytes()),
+                ("CLSID_CNetCfg", crate::com::guid("5B035261-40F9-11D1-AAEC-00805FC1270E").to_bytes()),
             ];
             for (name, clsid) in clsids {
                 let mut obj: *mut c_void = std::ptr::null_mut();

@@ -325,6 +325,9 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "wbemcore.dll" {
         return "wbemprox.dll".into();
     }
+    if n == "icmp.dll" {
+        return "iphlpapi.dll".into();
+    }
     match n.as_str() {
         "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
         "windows.devices.enumeration.dll" => return "windows_devices_enumeration.dll".into(),
@@ -863,6 +866,7 @@ mod tests {
         assert_eq!(canonical_dll("msado60.dll"), "msado15.dll");
         assert_eq!(canonical_dll("wmi.dll"), "advapi32.dll");
         assert_eq!(canonical_dll("wbemcore.dll"), "wbemprox.dll");
+        assert_eq!(canonical_dll("icmp.dll"), "iphlpapi.dll");
         for (dotted, canonical) in [
             ("windows.devices.bluetooth.dll", "windows_devices_bluetooth.dll"),
             ("windows.devices.enumeration.dll", "windows_devices_enumeration.dll"),
@@ -1091,6 +1095,22 @@ mod tests {
             "mlang.dll",
             "msdelta.dll",
             "mspatcha.dll",
+            "mswsock.dll",
+            "httpapi.dll",
+            "websocket.dll",
+            "webservices.dll",
+            "dhcpcsvc6.dll",
+            "fwpuclnt.dll",
+            "netprofm.dll",
+            "netcfgx.dll",
+            "rasapi32.dll",
+            "rasdlg.dll",
+            "hnetcfg.dll",
+            "jsproxy.dll",
+            "winusb.dll",
+            "ndfapi.dll",
+            "qwave.dll",
+            "traffic.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }
