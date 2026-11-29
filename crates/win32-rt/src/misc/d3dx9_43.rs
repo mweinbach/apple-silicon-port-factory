@@ -1995,6 +1995,154 @@ mod tests {
     }
 
     #[test]
+    fn assemble_shader_rejects_multibyte_utf8_without_panic() {
+        unsafe {
+            for src in [
+                "vs_3_0\nadd \u{feff}r0, v0, c0\n".as_bytes(),
+                "vs_3_0\nadd \u{fffd}0, v0, c0\n".as_bytes(),
+                b"vs_3_0\nadd \xFF0, v0, c0\n".as_slice(),
+            ] {
+                let mut sh_blob: *mut c_void = std::ptr::null_mut();
+                let mut err_blob: *mut c_void = std::ptr::null_mut();
+                let hr = D3DXAssembleShader(
+                    src.as_ptr(),
+                    src.len() as u32,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    0,
+                    &mut sh_blob,
+                    &mut err_blob,
+                );
+                assert_eq!(hr, image::D3DXERR_INVALIDDATA);
+                assert!(sh_blob.is_null());
+                if !err_blob.is_null() {
+                    assert_eq!(com_call_release(err_blob), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dds_bounds_and_ctab_overflow_safety() {
+        unsafe {
+            // 1. Legacy DDS with mip_levels = 100 (>= 32 shift overflow hazard)
+            let mut dds_huge_mips = vec![0u8; 128];
+            dds_huge_mips[0..4].copy_from_slice(b"DDS ");
+            dds_huge_mips[4..8].copy_from_slice(&124u32.to_le_bytes());
+            dds_huge_mips[8..12].copy_from_slice(&0x0002_1007u32.to_le_bytes());
+            dds_huge_mips[12..16].copy_from_slice(&4u32.to_le_bytes());
+            dds_huge_mips[16..20].copy_from_slice(&4u32.to_le_bytes());
+            dds_huge_mips[28..32].copy_from_slice(&100u32.to_le_bytes());
+            dds_huge_mips[76..80].copy_from_slice(&32u32.to_le_bytes());
+            dds_huge_mips[80..84].copy_from_slice(&0x4u32.to_le_bytes());
+            dds_huge_mips[84..88].copy_from_slice(b"DXT1");
+            let mut info = D3DXIMAGE_INFO::default();
+            assert_eq!(
+                D3DXGetImageInfoFromFileInMemory(
+                    dds_huge_mips.as_ptr() as *const c_void,
+                    dds_huge_mips.len() as u32,
+                    &mut info
+                ),
+                image::D3DXERR_INVALIDDATA
+            );
+
+            // 2. Legacy 4x4 DDS with mip_levels = 10 (> max_mip_levels(4,4,1) = 3)
+            dds_huge_mips[28..32].copy_from_slice(&10u32.to_le_bytes());
+            assert_eq!(
+                D3DXGetImageInfoFromFileInMemory(
+                    dds_huge_mips.as_ptr() as *const c_void,
+                    dds_huge_mips.len() as u32,
+                    &mut info
+                ),
+                image::D3DXERR_INVALIDDATA
+            );
+
+            // 3. DX10 DDS cubemap with arraySize = 0x4000_0000 (array_size * 6 overflow)
+            let mut dds_dx10 = vec![0u8; 148];
+            dds_dx10[0..4].copy_from_slice(b"DDS ");
+            dds_dx10[4..8].copy_from_slice(&124u32.to_le_bytes());
+            dds_dx10[8..12].copy_from_slice(&0x0002_1007u32.to_le_bytes());
+            dds_dx10[12..16].copy_from_slice(&4u32.to_le_bytes());
+            dds_dx10[16..20].copy_from_slice(&4u32.to_le_bytes());
+            dds_dx10[28..32].copy_from_slice(&1u32.to_le_bytes());
+            dds_dx10[76..80].copy_from_slice(&32u32.to_le_bytes());
+            dds_dx10[80..84].copy_from_slice(&0x4u32.to_le_bytes());
+            dds_dx10[84..88].copy_from_slice(b"DX10");
+            dds_dx10[128..132].copy_from_slice(&28u32.to_le_bytes()); // R8G8B8A8_UNORM
+            dds_dx10[132..136].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+            dds_dx10[136..140].copy_from_slice(&0x4u32.to_le_bytes()); // TEXTURECUBE
+            dds_dx10[140..144].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+            assert_eq!(
+                D3DXGetImageInfoFromFileInMemory(
+                    dds_dx10.as_ptr() as *const c_void,
+                    dds_dx10.len() as u32,
+                    &mut info
+                ),
+                image::D3DXERR_INVALIDDATA
+            );
+
+            // 4. DX10 DDS with arraySize = 4096 (> MAX_DDS_ARRAY_SIZE)
+            dds_dx10[136..140].copy_from_slice(&0u32.to_le_bytes());
+            dds_dx10[140..144].copy_from_slice(&4096u32.to_le_bytes());
+            assert_eq!(
+                D3DXGetImageInfoFromFileInMemory(
+                    dds_dx10.as_ptr() as *const c_void,
+                    dds_dx10.len() as u32,
+                    &mut info
+                ),
+                image::D3DXERR_INVALIDDATA
+            );
+
+            // 5. CTAB with maximal rows/cols/elements saturates cleanly without overflow
+            let mut ctab_bytes = vec![0u8; 96];
+            ctab_bytes[0..4].copy_from_slice(&28u32.to_le_bytes());
+            ctab_bytes[4..8].copy_from_slice(&64u32.to_le_bytes());
+            ctab_bytes[8..12].copy_from_slice(&0xFFFE_0300u32.to_le_bytes());
+            ctab_bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+            ctab_bytes[16..20].copy_from_slice(&28u32.to_le_bytes());
+            ctab_bytes[28..32].copy_from_slice(&56u32.to_le_bytes());
+            ctab_bytes[32..34].copy_from_slice(&2u16.to_le_bytes());
+            ctab_bytes[40..44].copy_from_slice(&68u32.to_le_bytes());
+            ctab_bytes[56..60].copy_from_slice(b"big\0");
+            ctab_bytes[64..68].copy_from_slice(b"fxc\0");
+            ctab_bytes[68..70].copy_from_slice(&3u16.to_le_bytes());
+            ctab_bytes[70..72].copy_from_slice(&3u16.to_le_bytes());
+            ctab_bytes[72..74].copy_from_slice(&0xFFFFu16.to_le_bytes()); // Rows
+            ctab_bytes[74..76].copy_from_slice(&0xFFFFu16.to_le_bytes()); // Cols
+            ctab_bytes[76..78].copy_from_slice(&0xFFFFu16.to_le_bytes()); // Elements
+
+            let ctab_dwords = ctab_bytes.len() / 4;
+            let mut bytecode = Vec::new();
+            bytecode.push(0xFFFE_0300u32);
+            bytecode.push(0xFFFEu32 | (((ctab_dwords + 1) as u32) << 16));
+            bytecode.push(u32::from_le_bytes(*b"CTAB"));
+            for chunk in ctab_bytes.chunks_exact(4) {
+                bytecode.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            bytecode.push(0x0000_FFFFu32);
+
+            let mut ctab_iface: *mut c_void = std::ptr::null_mut();
+            assert_eq!(D3DXGetShaderConstantTable(bytecode.as_ptr(), &mut ctab_iface), S_OK);
+            let vtbl = *(ctab_iface as *const *const *const c_void);
+            let get_by_name: unsafe extern "win64" fn(*mut c_void, *const u8, *const u8) -> *const u8 =
+                std::mem::transmute(*vtbl.add(9));
+            let get_cdesc: unsafe extern "win64" fn(
+                *mut c_void,
+                *const u8,
+                *mut shader::D3DXCONSTANT_DESC,
+                *mut u32,
+            ) -> HRESULT = std::mem::transmute(*vtbl.add(6));
+            let h = get_by_name(ctab_iface, std::ptr::null(), b"big\0".as_ptr());
+            assert!(!h.is_null());
+            let mut cdesc = std::mem::zeroed::<shader::D3DXCONSTANT_DESC>();
+            let mut cnt = 1u32;
+            assert_eq!(get_cdesc(ctab_iface, h, &mut cdesc, &mut cnt), S_OK);
+            assert_eq!(cdesc.Bytes, u32::MAX);
+            assert_eq!(com_call_release(ctab_iface), 0);
+        }
+    }
+
+    #[test]
     fn exports_present_in_d3dx9_43_table() {
         for sym in [
             "D3DXVec2Normalize",

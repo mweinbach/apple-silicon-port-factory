@@ -16,6 +16,8 @@ pub const D3DX_DEFAULT: u32 = 0xFFFF_FFFF;
 pub const D3DX11_ERR_FILE_NOT_FOUND: HRESULT = 0x887C_0002u32 as i32;
 
 const MAX_IMAGE_DIM: u32 = 32768;
+const MAX_DDS_ARRAY_SIZE: u32 = 2048;
+const MAX_DDS_SUBRESOURCES: usize = 32768;
 const MAX_DECODE_BYTES: usize = 256 * 1024 * 1024;
 
 // D3D9 D3DFORMAT constants
@@ -499,7 +501,7 @@ fn parse_dds_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
     const DDSCAPS2_VOLUME: u32 = 0x200000;
     const FOURCC_DX10: u32 = u32::from_le_bytes(*b"DX10");
 
-    let mip_levels = if (flags & DDSD_MIPMAPCOUNT) != 0 && raw_mips > 0 {
+    let raw_mip_levels = if (flags & DDSD_MIPMAPCOUNT) != 0 && raw_mips > 0 {
         raw_mips
     } else {
         1
@@ -515,13 +517,30 @@ fn parse_dds_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
         let mut array_size = rd_u32_le(data, 140).ok_or(D3DXERR_INVALIDDATA)?.max(1);
         let is_cube = (misc_flag & D3D11_RESOURCE_MISC_TEXTURECUBE) != 0;
         if is_cube {
-            array_size = array_size.saturating_mul(6);
+            array_size = array_size.checked_mul(6).ok_or(D3DXERR_INVALIDDATA)?;
+        }
+        if array_size > MAX_DDS_ARRAY_SIZE {
+            return Err(D3DXERR_INVALIDDATA);
         }
         let depth = if res_dim == D3D11_RESOURCE_DIMENSION_TEXTURE3D {
             raw_depth.max(1)
         } else {
             1
         };
+        if depth > MAX_IMAGE_DIM {
+            return Err(D3DXERR_INVALIDDATA);
+        }
+        let max_mips = max_mip_levels(width, height, depth);
+        if raw_mip_levels > max_mips {
+            return Err(D3DXERR_INVALIDDATA);
+        }
+        let mip_levels = raw_mip_levels;
+        let sub_count = (array_size as usize)
+            .checked_mul(mip_levels as usize)
+            .ok_or(D3DXERR_INVALIDDATA)?;
+        if sub_count == 0 || sub_count > MAX_DDS_SUBRESOURCES {
+            return Err(D3DXERR_INVALIDDATA);
+        }
         let d3d9_rt = if is_cube {
             D3DRTYPE_CUBETEXTURE
         } else if res_dim == D3D11_RESOURCE_DIMENSION_TEXTURE3D {
@@ -578,6 +597,14 @@ fn parse_dds_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
     let is_cube = (caps2 & DDSCAPS2_CUBEMAP) != 0;
     let is_vol = (caps2 & DDSCAPS2_VOLUME) != 0 || ((flags & DDSD_DEPTH) != 0 && raw_depth > 1);
     let depth = if is_vol { raw_depth.max(1) } else { 1 };
+    if depth > MAX_IMAGE_DIM {
+        return Err(D3DXERR_INVALIDDATA);
+    }
+    let max_mips = max_mip_levels(width, height, depth);
+    if raw_mip_levels > max_mips {
+        return Err(D3DXERR_INVALIDDATA);
+    }
+    let mip_levels = raw_mip_levels;
     let array_size = if is_cube { 6 } else { 1 };
     let d3d9_rt = if is_cube {
         D3DRTYPE_CUBETEXTURE
@@ -1583,27 +1610,47 @@ fn decode_tga_rgba8(data: &[u8]) -> Result<(u32, u32, Vec<u8>), HRESULT> {
 }
 
 fn decode_dds_subresources(data: &[u8], info: &ParsedImageInfo) -> Result<DecodedTexture, HRESULT> {
+    let max_mips = max_mip_levels(info.width, info.height, info.depth);
+    if info.mip_levels == 0 || info.mip_levels > max_mips || info.mip_levels > 31 {
+        return Err(D3DXERR_INVALIDDATA);
+    }
+    if info.array_size == 0 || info.array_size > MAX_DDS_ARRAY_SIZE {
+        return Err(D3DXERR_INVALIDDATA);
+    }
+    let total_subs = (info.array_size as usize)
+        .checked_mul(info.mip_levels as usize)
+        .filter(|&n| n <= MAX_DDS_SUBRESOURCES)
+        .ok_or(D3DXERR_INVALIDDATA)?;
+
     let mut off = info.dds_data_offset;
-    let mut subs = Vec::with_capacity((info.array_size * info.mip_levels) as usize);
+    let mut subs = Vec::with_capacity(total_subs);
     let legacy_needs_rgba = info.dds_is_bgra_legacy && info.dxgi_format == DXGI_FORMAT_R8G8B8A8_UNORM;
 
     for _slice in 0..info.array_size {
         for mip in 0..info.mip_levels {
-            let mw = (info.width >> mip).max(1);
-            let mh = (info.height >> mip).max(1);
-            let md = (info.depth >> mip).max(1);
+            let mw = info.width.checked_shr(mip).unwrap_or(0).max(1);
+            let mh = info.height.checked_shr(mip).unwrap_or(0).max(1);
+            let md = info.depth.checked_shr(mip).unwrap_or(0).max(1);
             if legacy_needs_rgba {
                 let src_bpp = info.dds_bitcount.max(8) as usize / 8;
-                let src_row = mw as usize * src_bpp;
-                let src_slice = src_row * mh as usize;
-                let src_total = src_slice * md as usize;
-                if off + src_total > data.len() {
+                let src_row = (mw as usize).checked_mul(src_bpp).ok_or(E_OUTOFMEMORY)?;
+                let src_slice = src_row.checked_mul(mh as usize).ok_or(E_OUTOFMEMORY)?;
+                let src_total = src_slice.checked_mul(md as usize).ok_or(E_OUTOFMEMORY)?;
+                let end = off.checked_add(src_total).ok_or(D3DXERR_INVALIDDATA)?;
+                if end > data.len() {
                     return Err(D3DXERR_INVALIDDATA);
                 }
-                let src = &data[off..off + src_total];
-                off += src_total;
-                let npix = mw as usize * mh as usize * md as usize;
-                let mut rgba = vec![0u8; npix * 4];
+                let src = &data[off..end];
+                off = end;
+                let npix = (mw as usize)
+                    .checked_mul(mh as usize)
+                    .and_then(|v| v.checked_mul(md as usize))
+                    .ok_or(E_OUTOFMEMORY)?;
+                let rgba_len = npix.checked_mul(4).ok_or(E_OUTOFMEMORY)?;
+                if rgba_len > MAX_DECODE_BYTES {
+                    return Err(E_OUTOFMEMORY);
+                }
+                let mut rgba = vec![0u8; rgba_len];
                 for p in 0..npix {
                     let si = p * src_bpp;
                     let di = p * 4;
@@ -1673,15 +1720,16 @@ fn decode_dds_subresources(data: &[u8], info: &ParsedImageInfo) -> Result<Decode
                 let total = (slice_pitch as usize)
                     .checked_mul(md as usize)
                     .ok_or(E_OUTOFMEMORY)?;
-                if off + total > data.len() {
+                let end = off.checked_add(total).ok_or(D3DXERR_INVALIDDATA)?;
+                if end > data.len() {
                     return Err(D3DXERR_INVALIDDATA);
                 }
                 subs.push(DecodedSubresource {
-                    data: data[off..off + total].to_vec(),
+                    data: data[off..end].to_vec(),
                     row_pitch,
                     slice_pitch,
                 });
-                off += total;
+                off = end;
             }
         }
     }

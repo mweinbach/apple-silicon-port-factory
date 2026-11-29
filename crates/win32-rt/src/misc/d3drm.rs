@@ -467,6 +467,7 @@ struct D3DRmState {
     search_path: String,
     default_texture_colors: u32,
     default_texture_shades: u32,
+    options: u32,
 }
 
 struct Direct3DRMInner {
@@ -637,12 +638,35 @@ unsafe extern "win64" fn rm_create_shadow_impl(
 }
 crate::win64_bridge!(fn rm_create_shadow_impl(*mut c_void, *mut c_void, *mut c_void, f32, f32, f32, f32, f32, f32, *mut *mut c_void) -> HRESULT);
 
+unsafe extern "win64" fn rm_set_options(this: PDirect3DRM, options: u32) -> HRESULT {
+    if this.is_null() {
+        return D3DRMERR_BADVALUE;
+    }
+    let obj = ComObj::inner(this);
+    if let Ok(mut st) = obj.state.lock() {
+        st.options = options;
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn rm_get_options(this: PDirect3DRM, out_options: *mut u32) -> HRESULT {
+    if this.is_null() || out_options.is_null() {
+        return D3DRMERR_BADVALUE;
+    }
+    let obj = ComObj::inner(this);
+    let val = obj.state.lock().map(|st| st.options).unwrap_or(0);
+    out_options.write_unaligned(val);
+    S_OK
+}
+
 unsafe extern "win64" fn rm_not_impl() -> HRESULT {
     E_NOTIMPL
 }
 
 fn d3drm_vtable() -> *const usize {
-    static VTBL: OnceLock<[usize; 35]> = OnceLock::new();
+    // Full 41-slot vtable covering IDirect3DRM (0..34), IDirect3DRM2 (+slot 35),
+    // and IDirect3DRM3 (+slots 36..40) so QI for all three IIDs is memory-safe.
+    static VTBL: OnceLock<[usize; 41]> = OnceLock::new();
     register_vtable_once(&VTBL, || {
         [
             rm_qi as *const () as usize,                         // 0: QueryInterface
@@ -680,6 +704,12 @@ fn d3drm_vtable() -> *const usize {
             rm_not_impl as *const () as usize,                   // 32: EnumerateObjects
             rm_not_impl as *const () as usize,                   // 33: Load
             crate::bridge_entry!(rm_tick_impl) as usize,         // 34: Tick
+            rm_not_impl as *const () as usize,                   // 35: CreateProgressiveMesh (RM2/RM3)
+            rm_not_impl as *const () as usize,                   // 36: RegisterClient (RM3)
+            rm_not_impl as *const () as usize,                   // 37: UnregisterClient (RM3)
+            rm_not_impl as *const () as usize,                   // 38: CreateClippedVisual (RM3)
+            rm_set_options as *const () as usize,                // 39: SetOptions (RM3)
+            rm_get_options as *const () as usize,                // 40: GetOptions (RM3)
         ]
     })
 }
@@ -693,6 +723,7 @@ fn create_d3drm_instance() -> PDirect3DRM {
                 search_path: String::new(),
                 default_texture_colors: 8,
                 default_texture_shades: 16,
+                options: 0,
             }),
         },
     )
@@ -878,6 +909,65 @@ mod tests {
             assert_eq!(get_sp(rm, &mut sz, buf.as_mut_ptr()), S_OK);
             assert_eq!(&buf[..14], b"C:\\Art;C:\\Mesh");
 
+            assert_eq!(com_call_release(rm), 0);
+        }
+    }
+
+    #[test]
+    fn direct3drm_qi_rm2_and_rm3_vtable_slots() {
+        unsafe {
+            let mut rm: *mut c_void = std::ptr::null_mut();
+            assert_eq!(Direct3DRMCreate(&mut rm), S_OK);
+            assert!(!rm.is_null());
+
+            let vtbl = *(rm as *const *const *const c_void);
+            let qi: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(*vtbl.add(0));
+
+            let mut rm2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(qi(rm, &IID_IDirect3DRM2, &mut rm2), S_OK);
+            assert!(!rm2.is_null());
+
+            let mut rm3: *mut c_void = std::ptr::null_mut();
+            assert_eq!(qi(rm, &IID_IDirect3DRM3, &mut rm3), S_OK);
+            assert!(!rm3.is_null());
+
+            // Invoke IDirect3DRM2 slot 35 (CreateProgressiveMesh) and
+            // IDirect3DRM3 slots 36..40 (RegisterClient, UnregisterClient,
+            // CreateClippedVisual, SetOptions, GetOptions) to confirm all
+            // slots exist in the vtable and behave safely.
+            let vtbl3 = *(rm3 as *const *const *const c_void);
+            let create_pm: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute(*vtbl3.add(35));
+            let reg_client: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u32) -> HRESULT =
+                std::mem::transmute(*vtbl3.add(36));
+            let unreg_client: unsafe extern "win64" fn(*mut c_void, *const Guid) -> HRESULT =
+                std::mem::transmute(*vtbl3.add(37));
+            let create_cv: unsafe extern "win64" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(*vtbl3.add(38));
+            let set_options: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT =
+                std::mem::transmute(*vtbl3.add(39));
+            let get_options: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT =
+                std::mem::transmute(*vtbl3.add(40));
+
+            let mut out_pm: *mut c_void = std::ptr::null_mut();
+            assert_eq!(create_pm(rm2, &mut out_pm), E_NOTIMPL);
+            let mut client_id = 0u32;
+            assert_eq!(reg_client(rm3, &IID_IDirect3DRM3, &mut client_id), E_NOTIMPL);
+            assert_eq!(unreg_client(rm3, &IID_IDirect3DRM3), E_NOTIMPL);
+            let mut out_cv: *mut c_void = std::ptr::null_mut();
+            assert_eq!(create_cv(rm3, std::ptr::null_mut(), &mut out_cv), E_NOTIMPL);
+
+            assert_eq!(set_options(rm3, 0x1234_5678), S_OK);
+            let mut opts = 0u32;
+            assert_eq!(get_options(rm3, &mut opts), S_OK);
+            assert_eq!(opts, 0x1234_5678);
+
+            assert_eq!(com_call_release(rm3), 2);
+            assert_eq!(com_call_release(rm2), 1);
             assert_eq!(com_call_release(rm), 0);
         }
     }

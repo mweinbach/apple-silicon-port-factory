@@ -570,13 +570,44 @@ pub unsafe extern "win64" fn D3DX11GetImageInfoFromResourceA(
     info: *mut D3DX11_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
+    if resource.is_null() {
+        if !out_hr.is_null() {
+            out_hr.write_unaligned(E_FAIL);
+        }
+        return E_FAIL;
+    }
+    if !pump.is_null() {
+        let mut loader: *mut c_void = std::ptr::null_mut();
+        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = async_io::create_async_resource_loader_a(module, resource, &mut loader);
+        if hr < 0 {
+            if !out_hr.is_null() {
+                out_hr.write_unaligned(hr);
+            }
+            return hr;
+        }
+        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
+        if hr < 0 {
+            if !out_hr.is_null() {
+                out_hr.write_unaligned(hr);
+            }
+            return hr;
+        }
+        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
+    }
     let Ok(bytes) = read_resource_a(module, resource) else {
         if !out_hr.is_null() {
             out_hr.write_unaligned(E_FAIL);
         }
         return E_FAIL;
     };
-    D3DX11GetImageInfoFromMemory(bytes.as_ptr() as *const c_void, bytes.len(), pump, info, out_hr)
+    D3DX11GetImageInfoFromMemory(
+        bytes.as_ptr() as *const c_void,
+        bytes.len(),
+        std::ptr::null_mut(),
+        info,
+        out_hr,
+    )
 }
 
 pub unsafe extern "win64" fn D3DX11GetImageInfoFromResourceW(
@@ -586,13 +617,44 @@ pub unsafe extern "win64" fn D3DX11GetImageInfoFromResourceW(
     info: *mut D3DX11_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
+    if resource.is_null() {
+        if !out_hr.is_null() {
+            out_hr.write_unaligned(E_FAIL);
+        }
+        return E_FAIL;
+    }
+    if !pump.is_null() {
+        let mut loader: *mut c_void = std::ptr::null_mut();
+        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = async_io::create_async_resource_loader_w(module, resource, &mut loader);
+        if hr < 0 {
+            if !out_hr.is_null() {
+                out_hr.write_unaligned(hr);
+            }
+            return hr;
+        }
+        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
+        if hr < 0 {
+            if !out_hr.is_null() {
+                out_hr.write_unaligned(hr);
+            }
+            return hr;
+        }
+        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
+    }
     let Ok(bytes) = read_resource_w(module, resource) else {
         if !out_hr.is_null() {
             out_hr.write_unaligned(E_FAIL);
         }
         return E_FAIL;
     };
-    D3DX11GetImageInfoFromMemory(bytes.as_ptr() as *const c_void, bytes.len(), pump, info, out_hr)
+    D3DX11GetImageInfoFromMemory(
+        bytes.as_ptr() as *const c_void,
+        bytes.len(),
+        std::ptr::null_mut(),
+        info,
+        out_hr,
+    )
 }
 
 // ============================================================================
@@ -1164,6 +1226,17 @@ pub unsafe extern "win64" fn D3DX11LoadTextureFromTexture(
         } else {
             (0, 0, 0)
         };
+        // CopySubresourceRegion takes 9 arguments (exceeding call_guest8's 8-arg limit),
+        // so only invoke slot 46 directly when `ctx` is verified to be our native host
+        // `D3d11Context` (never transmute a guest/hooked x86-64 COM vtable on ARM64).
+        let Some(_native_ctx) =
+            crate::d3d12::com::Obj::<crate::d3d11::context::D3d11Context>::from_iface(ctx)
+        else {
+            if !owned_ctx.is_null() {
+                com_call_release(owned_ctx);
+            }
+            return E_NOTIMPL;
+        };
         let vtbl = std::ptr::read_unaligned(ctx as *const *const usize);
         if !vtbl.is_null() {
             let fn_addr = std::ptr::read_unaligned(vtbl.add(46));
@@ -1182,8 +1255,16 @@ pub unsafe extern "win64" fn D3DX11LoadTextureFromTexture(
                 ) = std::mem::transmute(fn_addr);
                 for e in 0..num_elems {
                     for m in 0..num_mips {
-                        let s_sub = (info.SrcFirstElement + e) * src_mips + (info.SrcFirstMip + m);
-                        let d_sub = (info.DstFirstElement + e) * dst_mips + (info.DstFirstMip + m);
+                        let s_sub = info
+                            .SrcFirstElement
+                            .saturating_add(e)
+                            .saturating_mul(src_mips)
+                            .saturating_add(info.SrcFirstMip.saturating_add(m));
+                        let d_sub = info
+                            .DstFirstElement
+                            .saturating_add(e)
+                            .saturating_mul(dst_mips)
+                            .saturating_add(info.DstFirstMip.saturating_add(m));
                         copy_region(
                             ctx,
                             dst_texture,
@@ -1464,6 +1545,7 @@ mod tests {
             slots[2] = mock_release as *const () as usize;
             slots[5] = mock_create_tex2d as *const () as usize;
             slots[7] = mock_create_srv as *const () as usize;
+            slots[46] = 0xDEAD_BEEF; // poison slot 46: must never be transmuted on non-native ctx
             slots[47] = mock_copy_res as *const () as usize;
             slots
         });
@@ -1507,12 +1589,169 @@ mod tests {
             assert_eq!(dev.srv_created, 1);
             assert_eq!(src_info.ImageFileFormat, D3DX10_IFF_BMP);
 
-            // CopyResource path in D3DX11LoadTextureFromTexture
+            // CopyResource path in D3DX11LoadTextureFromTexture (separate mock texture vtable
+            // where slot 7 is ID3D11Resource::GetType, not ID3D11Device::CreateShaderResourceView).
+            static RES_VTBL: OnceLock<[usize; 16]> = OnceLock::new();
+            unsafe extern "win64" fn mock_get_type(_this: *mut c_void, out_ty: *mut u32) {
+                if !out_ty.is_null() {
+                    out_ty.write_unaligned(resource_dim::TEXTURE2D);
+                }
+            }
+            unsafe extern "win64" fn mock_get_desc(
+                _this: *mut c_void,
+                out_desc: *mut D3D11_TEXTURE2D_DESC,
+            ) {
+                if !out_desc.is_null() {
+                    let mut d = D3D11_TEXTURE2D_DESC::default();
+                    d.Width = 2;
+                    d.Height = 2;
+                    d.MipLevels = 1;
+                    d.ArraySize = 1;
+                    out_desc.write_unaligned(d);
+                }
+            }
+            let res_vtbl_ptr = register_vtable_once(&RES_VTBL, || {
+                let mut slots = [mock_noop as *const () as usize; 16];
+                slots[0] = mock_qi as *const () as usize;
+                slots[1] = mock_add_ref as *const () as usize;
+                slots[2] = mock_release as *const () as usize;
+                slots[7] = mock_get_type as *const () as usize;
+                slots[10] = mock_get_desc as *const () as usize;
+                slots
+            });
+            let mut tex = MockD3D11Obj {
+                vtbl: res_vtbl_ptr,
+                refcount: AtomicU32::new(1),
+                last_tex_w: 0,
+                last_tex_h: 0,
+                last_tex_fmt: 0,
+                last_first_pixel: [0; 4],
+                srv_created: 0,
+                copy_res_calls: 0,
+            };
+            let tex_ptr = &mut tex as *mut MockD3D11Obj as *mut c_void;
+
             assert_eq!(
-                D3DX11LoadTextureFromTexture(dev_ptr, dev_ptr, std::ptr::null(), dev_ptr),
+                D3DX11LoadTextureFromTexture(dev_ptr, tex_ptr, std::ptr::null(), tex_ptr),
                 S_OK
             );
             assert_eq!(dev.copy_res_calls, 1);
+
+            // Partial-copy path with a non-native (mock/guest) context must return E_NOTIMPL
+            // rather than directly transmuting vtable slot 46 (CopySubresourceRegion).
+            let load_info = D3DX11_TEXTURE_LOAD_INFO {
+                pSrcBox: std::ptr::null_mut(),
+                pDstBox: std::ptr::null_mut(),
+                SrcFirstMip: 0,
+                DstFirstMip: 0,
+                NumMips: 1,
+                SrcFirstElement: 0,
+                DstFirstElement: 0,
+                NumElements: 1,
+                Filter: 0,
+                MipFilter: 0,
+            };
+            assert_eq!(
+                D3DX11LoadTextureFromTexture(dev_ptr, tex_ptr, &load_info, tex_ptr),
+                E_NOTIMPL
+            );
+        }
+    }
+
+    fn make_synthetic_pe_with_rcdata(name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x200 + payload.len()];
+        pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(&0x4550u32.to_le_bytes());
+        pe[0xC4..0xC8].copy_from_slice(&16u32.to_le_bytes());
+        pe[0xD8..0xDC].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[0xDC..0xE0].copy_from_slice(&0x100u32.to_le_bytes());
+
+        let root = 0x100usize;
+        pe[root + 14..root + 16].copy_from_slice(&1u16.to_le_bytes());
+        pe[root + 16..root + 20].copy_from_slice(&10u32.to_le_bytes());
+        pe[root + 20..root + 24].copy_from_slice(&(0x8000_0000u32 | 0x18).to_le_bytes());
+
+        let tdir = root + 0x18;
+        pe[tdir + 12..tdir + 14].copy_from_slice(&1u16.to_le_bytes());
+        pe[tdir + 16..tdir + 20].copy_from_slice(&(0x8000_0000u32 | 0x58).to_le_bytes());
+        pe[tdir + 20..tdir + 24].copy_from_slice(&(0x8000_0000u32 | 0x30).to_le_bytes());
+
+        let ldir = root + 0x30;
+        pe[ldir + 14..ldir + 16].copy_from_slice(&1u16.to_le_bytes());
+        pe[ldir + 16..ldir + 20].copy_from_slice(&0x0409u32.to_le_bytes());
+        pe[ldir + 20..ldir + 24].copy_from_slice(&0x48u32.to_le_bytes());
+
+        let dent = root + 0x48;
+        pe[dent..dent + 4].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[dent + 4..dent + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let npos = root + 0x58;
+        pe[npos..npos + 2].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
+        for (i, ch) in utf16.iter().enumerate() {
+            pe[npos + 2 + i * 2..npos + 4 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+
+        pe[0x200..0x200 + payload.len()].copy_from_slice(payload);
+        pe
+    }
+
+    #[test]
+    fn async_resource_image_info_queues_safely_on_pump_d3dx11() {
+        unsafe {
+            let bmp = make_2x2_bmp();
+            let pe = make_synthetic_pe_with_rcdata("BMPIMG", &bmp);
+            let hmod = pe.as_ptr() as *mut c_void;
+
+            let mut pump: *mut c_void = std::ptr::null_mut();
+            assert_eq!(D3DX11CreateThreadPump(1, 1, &mut pump), S_OK);
+            assert!(!pump.is_null());
+
+            let mut info_a = D3DX11_IMAGE_INFO::default();
+            let mut hr_a: HRESULT = E_FAIL;
+            let mut info_w = D3DX11_IMAGE_INFO::default();
+            let mut hr_w: HRESULT = E_FAIL;
+
+            assert_eq!(
+                D3DX11GetImageInfoFromResourceA(
+                    hmod,
+                    b"BMPIMG\0".as_ptr(),
+                    pump,
+                    &mut info_a,
+                    &mut hr_a,
+                ),
+                S_OK
+            );
+            let res_w: Vec<u16> = "BMPIMG\0".encode_utf16().collect();
+            assert_eq!(
+                D3DX11GetImageInfoFromResourceW(
+                    hmod,
+                    res_w.as_ptr(),
+                    pump,
+                    &mut info_w,
+                    &mut hr_w,
+                ),
+                S_OK
+            );
+
+            let vtbl = *(pump as *const *const *const c_void);
+            let get_count: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(4));
+            let wait_all: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(*vtbl.add(5));
+            assert_eq!(get_count(pump), 2);
+            assert_eq!(wait_all(pump), S_OK);
+            assert_eq!(get_count(pump), 0);
+            assert_eq!(hr_a, S_OK);
+            assert_eq!(info_a.Width, 2);
+            assert_eq!(info_a.Height, 2);
+            assert_eq!(info_a.ImageFileFormat, D3DX10_IFF_BMP);
+            assert_eq!(hr_w, S_OK);
+            assert_eq!(info_w.Width, 2);
+            assert_eq!(info_w.Height, 2);
+            assert_eq!(info_w.ImageFileFormat, D3DX10_IFF_BMP);
+            assert_eq!(com_call_release(pump), 0);
         }
     }
 

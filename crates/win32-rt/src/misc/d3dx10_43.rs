@@ -1164,13 +1164,44 @@ pub unsafe extern "win64" fn D3DX10GetImageInfoFromResourceA(
     info: *mut D3DX10_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
+    if resource.is_null() {
+        if !out_hr.is_null() {
+            out_hr.write_unaligned(E_FAIL);
+        }
+        return E_FAIL;
+    }
+    if !pump.is_null() {
+        let mut loader: *mut c_void = std::ptr::null_mut();
+        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = async_io::create_async_resource_loader_a(module, resource, &mut loader);
+        if hr < 0 {
+            if !out_hr.is_null() {
+                out_hr.write_unaligned(hr);
+            }
+            return hr;
+        }
+        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
+        if hr < 0 {
+            if !out_hr.is_null() {
+                out_hr.write_unaligned(hr);
+            }
+            return hr;
+        }
+        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
+    }
     let Ok(bytes) = read_resource_a(module, resource) else {
         if !out_hr.is_null() {
             out_hr.write_unaligned(E_FAIL);
         }
         return E_FAIL;
     };
-    D3DX10GetImageInfoFromMemory(bytes.as_ptr() as *const c_void, bytes.len(), pump, info, out_hr)
+    D3DX10GetImageInfoFromMemory(
+        bytes.as_ptr() as *const c_void,
+        bytes.len(),
+        std::ptr::null_mut(),
+        info,
+        out_hr,
+    )
 }
 
 pub unsafe extern "win64" fn D3DX10GetImageInfoFromResourceW(
@@ -1180,13 +1211,44 @@ pub unsafe extern "win64" fn D3DX10GetImageInfoFromResourceW(
     info: *mut D3DX10_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
+    if resource.is_null() {
+        if !out_hr.is_null() {
+            out_hr.write_unaligned(E_FAIL);
+        }
+        return E_FAIL;
+    }
+    if !pump.is_null() {
+        let mut loader: *mut c_void = std::ptr::null_mut();
+        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
+        let hr = async_io::create_async_resource_loader_w(module, resource, &mut loader);
+        if hr < 0 {
+            if !out_hr.is_null() {
+                out_hr.write_unaligned(hr);
+            }
+            return hr;
+        }
+        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
+        if hr < 0 {
+            if !out_hr.is_null() {
+                out_hr.write_unaligned(hr);
+            }
+            return hr;
+        }
+        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
+    }
     let Ok(bytes) = read_resource_w(module, resource) else {
         if !out_hr.is_null() {
             out_hr.write_unaligned(E_FAIL);
         }
         return E_FAIL;
     };
-    D3DX10GetImageInfoFromMemory(bytes.as_ptr() as *const c_void, bytes.len(), pump, info, out_hr)
+    D3DX10GetImageInfoFromMemory(
+        bytes.as_ptr() as *const c_void,
+        bytes.len(),
+        std::ptr::null_mut(),
+        info,
+        out_hr,
+    )
 }
 
 // ============================================================================
@@ -1932,6 +1994,124 @@ mod tests {
             let txt = String::from_utf8_lossy(&(*obj).inner.0);
             assert!(txt.contains("42"), "preprocessed text: {txt}");
             assert_eq!(com_call_release(out), 0);
+        }
+    }
+
+    fn make_synthetic_pe_with_rcdata(name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut pe = vec![0u8; 0x200 + payload.len()];
+        // DOS header ("MZ") + e_lfanew = 0x40
+        pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
+        pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        // PE signature ("PE\0\0")
+        pe[0x40..0x44].copy_from_slice(&0x4550u32.to_le_bytes());
+        // Optional header at 0x58: NumberOfRvaAndSizes at +108 (0xC4) = 16
+        pe[0xC4..0xC8].copy_from_slice(&16u32.to_le_bytes());
+        // Resource DataDirectory[2] at 0x58 + 112 + 16 = 0xD8: RVA = 0x100, Size = 0x100
+        pe[0xD8..0xDC].copy_from_slice(&0x100u32.to_le_bytes());
+        pe[0xDC..0xE0].copy_from_slice(&0x100u32.to_le_bytes());
+
+        // Root resource dir at 0x100: 1 ID entry -> RT_RCDATA (10) -> subdir +0x18
+        let root = 0x100usize;
+        pe[root + 14..root + 16].copy_from_slice(&1u16.to_le_bytes());
+        pe[root + 16..root + 20].copy_from_slice(&10u32.to_le_bytes());
+        pe[root + 20..root + 24].copy_from_slice(&(0x8000_0000u32 | 0x18).to_le_bytes());
+
+        // Type subdir at root + 0x18: 1 named entry -> name at +0x58 -> lang subdir +0x30
+        let tdir = root + 0x18;
+        pe[tdir + 12..tdir + 14].copy_from_slice(&1u16.to_le_bytes());
+        pe[tdir + 16..tdir + 20].copy_from_slice(&(0x8000_0000u32 | 0x58).to_le_bytes());
+        pe[tdir + 20..tdir + 24].copy_from_slice(&(0x8000_0000u32 | 0x30).to_le_bytes());
+
+        // Lang subdir at root + 0x30: 1 ID entry -> 0x0409 -> data entry at +0x48
+        let ldir = root + 0x30;
+        pe[ldir + 14..ldir + 16].copy_from_slice(&1u16.to_le_bytes());
+        pe[ldir + 16..ldir + 20].copy_from_slice(&0x0409u32.to_le_bytes());
+        pe[ldir + 20..ldir + 24].copy_from_slice(&0x48u32.to_le_bytes());
+
+        // Data entry at root + 0x48: data RVA = 0x200, size = payload.len()
+        let dent = root + 0x48;
+        pe[dent..dent + 4].copy_from_slice(&0x200u32.to_le_bytes());
+        pe[dent + 4..dent + 8].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+        // Resource name UTF-16 string at root + 0x58
+        let utf16: Vec<u16> = name.encode_utf16().collect();
+        let npos = root + 0x58;
+        pe[npos..npos + 2].copy_from_slice(&(utf16.len() as u16).to_le_bytes());
+        for (i, ch) in utf16.iter().enumerate() {
+            pe[npos + 2 + i * 2..npos + 4 + i * 2].copy_from_slice(&ch.to_le_bytes());
+        }
+
+        // Payload at 0x200
+        pe[0x200..0x200 + payload.len()].copy_from_slice(payload);
+        pe
+    }
+
+    #[test]
+    fn async_resource_image_info_queues_safely_on_pump() {
+        unsafe {
+            let mut png = Vec::new();
+            png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+            png.extend_from_slice(&13u32.to_be_bytes());
+            png.extend_from_slice(b"IHDR");
+            png.extend_from_slice(&96u32.to_be_bytes());
+            png.extend_from_slice(&48u32.to_be_bytes());
+            png.extend_from_slice(&[8, 6, 0, 0, 0]);
+            png.extend_from_slice(&0u32.to_be_bytes());
+
+            let pe = make_synthetic_pe_with_rcdata("TEXIMG", &png);
+            let hmod = pe.as_ptr() as *mut c_void;
+
+            let mut pump: *mut c_void = std::ptr::null_mut();
+            assert_eq!(D3DX10CreateThreadPump(1, 1, &mut pump), S_OK);
+            assert!(!pump.is_null());
+
+            let mut info_a = D3DX10_IMAGE_INFO::default();
+            let mut hr_a: HRESULT = E_FAIL;
+            let mut info_w = D3DX10_IMAGE_INFO::default();
+            let mut hr_w: HRESULT = E_FAIL;
+
+            // Submit both ANSI and wide resource info requests with a live thread pump;
+            // the async path uses create_async_resource_loader_{a,w} (owning loader)
+            // rather than borrowing a temporary Vec<u8> across return.
+            assert_eq!(
+                D3DX10GetImageInfoFromResourceA(
+                    hmod,
+                    b"TEXIMG\0".as_ptr(),
+                    pump,
+                    &mut info_a,
+                    &mut hr_a,
+                ),
+                S_OK
+            );
+            let res_w: Vec<u16> = "TEXIMG\0".encode_utf16().collect();
+            assert_eq!(
+                D3DX10GetImageInfoFromResourceW(
+                    hmod,
+                    res_w.as_ptr(),
+                    pump,
+                    &mut info_w,
+                    &mut hr_w,
+                ),
+                S_OK
+            );
+
+            let vtbl = *(pump as *const *const *const c_void);
+            let get_count: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*vtbl.add(4));
+            let wait_all: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(*vtbl.add(5));
+            assert_eq!(get_count(pump), 2);
+            assert_eq!(wait_all(pump), S_OK);
+            assert_eq!(get_count(pump), 0);
+            assert_eq!(hr_a, S_OK);
+            assert_eq!(info_a.Width, 96);
+            assert_eq!(info_a.Height, 48);
+            assert_eq!(info_a.ImageFileFormat, D3DX10_IFF_PNG);
+            assert_eq!(hr_w, S_OK);
+            assert_eq!(info_w.Width, 96);
+            assert_eq!(info_w.Height, 48);
+            assert_eq!(info_w.ImageFileFormat, D3DX10_IFF_PNG);
+            assert_eq!(com_call_release(pump), 0);
         }
     }
 

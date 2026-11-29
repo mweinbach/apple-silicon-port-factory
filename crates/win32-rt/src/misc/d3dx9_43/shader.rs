@@ -270,31 +270,34 @@ fn parse_register_base(name: &str, is_ps: bool, major: u32) -> Result<(u32, u32)
             return Ok((D3DSPR_ADDR, 0));
         }
     }
-    let bytes = lower.as_bytes();
-    if bytes.len() < 2 {
+    let mut chars = lower.chars();
+    let Some(prefix) = chars.next() else {
         return Err(format!("invalid register '{name}'"));
-    }
-    let num: u32 = lower[1..]
-        .parse()
-        .map_err(|_| format!("invalid register index in '{name}'"))?;
-    let rt = match bytes[0] {
-        b'r' => D3DSPR_TEMP,
-        b'v' => D3DSPR_INPUT,
-        b'c' => D3DSPR_CONST,
-        b'a' => D3DSPR_ADDR,
-        b't' => D3DSPR_ADDR,
-        b'o' => {
+    };
+    let rt = match prefix {
+        'r' => D3DSPR_TEMP,
+        'v' => D3DSPR_INPUT,
+        'c' => D3DSPR_CONST,
+        'a' | 't' => D3DSPR_ADDR,
+        'o' => {
             if is_ps && major < 3 {
                 D3DSPR_COLOROUT
             } else {
                 D3DSPR_TEXCRDOUT
             }
         }
-        b's' => D3DSPR_SAMPLER,
-        b'i' => D3DSPR_CONSTINT,
-        b'b' => D3DSPR_CONSTBOOL,
+        's' => D3DSPR_SAMPLER,
+        'i' => D3DSPR_CONSTINT,
+        'b' => D3DSPR_CONSTBOOL,
         _ => return Err(format!("unknown register '{name}'")),
     };
+    let rest = chars.as_str();
+    if rest.is_empty() {
+        return Err(format!("invalid register '{name}'"));
+    }
+    let num: u32 = rest
+        .parse()
+        .map_err(|_| format!("invalid register index in '{name}'"))?;
     Ok((rt, num))
 }
 
@@ -1489,8 +1492,10 @@ fn parse_ctab(ctab: &[u8]) -> (CString, u32, Vec<ConstantEntry>) {
 
     let mut entries = Vec::with_capacity(count.min(1024));
     for i in 0..count.min(1024) {
-        let base = info_off + i * 20;
-        if base + 20 > ctab.len() {
+        let Some(base) = info_off.checked_add(i * 20) else {
+            break;
+        };
+        if base.checked_add(20).is_none_or(|end| end > ctab.len()) {
             break;
         }
         let name_off = rd_u32(ctab, base).unwrap_or(0) as usize;
@@ -1500,19 +1505,23 @@ fn parse_ctab(ctab: &[u8]) -> (CString, u32, Vec<ConstantEntry>) {
         let type_off = rd_u32(ctab, base + 12).unwrap_or(0) as usize;
         let def_off = rd_u32(ctab, base + 16).unwrap_or(0) as usize;
 
-        let (class, ty, rows, cols, elems, members) = if type_off + 16 <= ctab.len() {
-            (
-                rd_u16(ctab, type_off).unwrap_or(0) as u32,
-                rd_u16(ctab, type_off + 2).unwrap_or(0) as u32,
-                rd_u16(ctab, type_off + 4).unwrap_or(0) as u32,
-                rd_u16(ctab, type_off + 6).unwrap_or(0) as u32,
-                rd_u16(ctab, type_off + 8).unwrap_or(1).max(1) as u32,
-                rd_u16(ctab, type_off + 10).unwrap_or(0) as u32,
-            )
-        } else {
-            (0, 0, 1, 1, 1, 0)
-        };
-        let bytes = rows * cols * elems * 4;
+        let (class, ty, rows, cols, elems, members) =
+            if type_off.checked_add(16).is_some_and(|end| end <= ctab.len()) {
+                (
+                    rd_u16(ctab, type_off).unwrap_or(0) as u32,
+                    rd_u16(ctab, type_off + 2).unwrap_or(0) as u32,
+                    rd_u16(ctab, type_off + 4).unwrap_or(0) as u32,
+                    rd_u16(ctab, type_off + 6).unwrap_or(0) as u32,
+                    rd_u16(ctab, type_off + 8).unwrap_or(1).max(1) as u32,
+                    rd_u16(ctab, type_off + 10).unwrap_or(0) as u32,
+                )
+            } else {
+                (0, 0, 1, 1, 1, 0)
+            };
+        let bytes = rows
+            .saturating_mul(cols)
+            .saturating_mul(elems)
+            .saturating_mul(4);
         let name = CString::new(cstr_from_slice(ctab, name_off)).unwrap_or_default();
         entries.push(ConstantEntry {
             name,
