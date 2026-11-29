@@ -500,6 +500,29 @@ unsafe extern "win64" fn mpw_sb_noop(_this: *mut c_void) {}
 unsafe extern "win64" fn mpw_sb_eof(_this: *mut c_void) -> i32 { -1 }
 unsafe extern "win64" fn mpw_sb_weof(_this: *mut c_void) -> u16 { 0xFFFF }
 unsafe extern "win64" fn mpw_sb_zero(_this: *mut c_void) -> i64 { 0 }
+unsafe extern "win64" fn mpw_sb_seekoff(
+    _this: *mut c_void,
+    out: *mut [i64; 3],
+    _off: i64,
+    _way: i32,
+    _mode: i32,
+) -> *mut [i64; 3] {
+    if !out.is_null() {
+        ptr::write_unaligned(out, [-1, 0, 0]);
+    }
+    out
+}
+unsafe extern "win64" fn mpw_sb_seekpos(
+    _this: *mut c_void,
+    out: *mut [i64; 3],
+    _pos: *const [i64; 3],
+    _mode: i32,
+) -> *mut [i64; 3] {
+    if !out.is_null() {
+        ptr::write_unaligned(out, [-1, 0, 0]);
+    }
+    out
+}
 unsafe extern "win64" fn mpw_sb_sync(_this: *mut c_void) -> i32 { 0 }
 unsafe extern "win64" fn mpw_sb_self(this: *mut c_void, _buf: *mut c_void, _n: i64) -> *mut c_void {
     this
@@ -531,8 +554,8 @@ static MPW_STREAMBUF_VTABLE: [Ptr; 15] = [
     Ptr(mpw_sb_eof as *const ()),
     Ptr(mpw_sb_zero as *const ()),
     Ptr(mpw_sb_xsputn as *const ()),
-    Ptr(mpw_sb_zero as *const ()),
-    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_seekoff as *const ()),
+    Ptr(mpw_sb_seekpos as *const ()),
     Ptr(mpw_sb_self as *const ()),
     Ptr(mpw_sb_sync as *const ()),
     Ptr(mpw_sb_noop as *const ()),
@@ -549,8 +572,8 @@ static MPW_STREAMBUF_W_VTABLE: [Ptr; 15] = [
     Ptr(mpw_sb_weof as *const ()),
     Ptr(mpw_sb_zero as *const ()),
     Ptr(mpw_sb_w_xsputn as *const ()),
-    Ptr(mpw_sb_zero as *const ()),
-    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_seekoff as *const ()),
+    Ptr(mpw_sb_seekpos as *const ()),
     Ptr(mpw_sb_self as *const ()),
     Ptr(mpw_sb_sync as *const ()),
     Ptr(mpw_sb_noop as *const ()),
@@ -2205,6 +2228,20 @@ mod tests {
             assert_eq!(*STD_WCOUT.vbtable.add(1), 0x10);
             assert!(!STD_WCERR.vbtable.is_null());
             assert!(!STD_WCLOG.vbtable.is_null());
+
+            // Streambuf slots 10 (seekoff) & 11 (seekpos) honor 24-byte sret ABI: write [-1, 0, 0] and return `out`
+            let mut pos = [0x1234i64; 3];
+            let ret_off = mpw_sb_seekoff(CIN_BUF.0.get().cast(), &mut pos, 0, 1, 1);
+            assert_eq!(ret_off, &mut pos as *mut [i64; 3]);
+            assert_eq!(pos, [-1, 0, 0]);
+            let mut pos2 = [0x5678i64; 3];
+            let ret_pos = mpw_sb_seekpos(WCOUT_BUF.0.get().cast(), &mut pos2, &pos, 2);
+            assert_eq!(ret_pos, &mut pos2 as *mut [i64; 3]);
+            assert_eq!(pos2, [-1, 0, 0]);
+            assert_eq!(MPW_STREAMBUF_VTABLE[10].0, mpw_sb_seekoff as *const ());
+            assert_eq!(MPW_STREAMBUF_VTABLE[11].0, mpw_sb_seekpos as *const ());
+            assert_eq!(MPW_STREAMBUF_W_VTABLE[10].0, mpw_sb_seekoff as *const ());
+            assert_eq!(MPW_STREAMBUF_W_VTABLE[11].0, mpw_sb_seekpos as *const ());
             assert_eq!(mpw_dtest(&x), -1);
             let inf = f64::INFINITY;
             assert_eq!(mpw_dtest(&inf), 1);

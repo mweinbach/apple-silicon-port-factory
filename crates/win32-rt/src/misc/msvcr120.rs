@@ -513,7 +513,18 @@ unsafe fn dup_cstr(s: *const u8) -> *const u8 {
     mem
 }
 
+fn ensure_exc_vtables_registered() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        crate::com::register_vtbl_struct(&EXCEPTION_VTABLE);
+        crate::com::register_vtbl_struct(&BAD_CAST_VTABLE);
+        crate::com::register_vtbl_struct(&BAD_TYPEID_VTABLE);
+        crate::com::register_vtbl_struct(&NON_RTTI_VTABLE);
+    });
+}
+
 unsafe fn init_exc(this: *mut MsvcException, vt: *const *const (), msg: *const u8, copy: bool) -> *mut MsvcException {
+    ensure_exc_vtables_registered();
     if this.is_null() {
         return ptr::null_mut();
     }
@@ -2487,7 +2498,12 @@ mod tests {
             m120_exc_ctor_str(&mut exc, &msg);
             let w = m120_exc_what(&exc);
             assert_eq!(std::ffi::CStr::from_ptr(w.cast()).to_str().unwrap(), "boom");
-            m120_exc_dtor(&mut exc);
+            // Virtual destructor (slot 0) must be registered for ARM64 VA_DISPATCH
+            assert_eq!(
+                crate::com::com_call_slot_raw((&mut exc as *mut MsvcException).cast(), 0, &[0]),
+                Some((&mut exc as *mut MsvcException) as u64)
+            );
+            assert!(exc.what.is_null());
 
             let obj = 0x1234usize as *const c_void;
             assert_eq!(m120_is_exc_obj_to_be_destroyed(obj), 1);

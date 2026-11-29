@@ -1416,8 +1416,10 @@ unsafe extern "win64" fn strstreambuf_dtor(this: *mut Strstreambuf) {
     if (*this).dynamic != 0 && (*this).constant == 0 && !(*this).base.base.is_null() {
         strstreambuf_free_mem(this, (*this).base.base);
         (*this).base.base = std::ptr::null_mut();
-        (*this).base.allocated = 0;
     }
+    // Strstreambuf owns its own allocation lifecycle (respecting `constant`/freeze and
+    // custom `f_free`); clear `base.allocated` so `streambuf_dtor` never frees it.
+    (*this).base.allocated = 0;
     streambuf_dtor(&mut (*this).base);
 }
 
@@ -1456,7 +1458,7 @@ unsafe extern "win64" fn strstreambuf_doallocate(this: *mut Streambuf) -> i32 {
     if buf.is_null() {
         return EOF;
     }
-    streambuf_setb(this, buf, buf.add(size), 1);
+    streambuf_setb(this, buf, buf.add(size), 0);
     streambuf_setp(this, buf, buf.add(size));
     streambuf_setg(this, buf, buf, buf);
     1
@@ -4050,6 +4052,19 @@ mod tests {
             assert_eq!(strstreambuf_seekoff(&mut ssb.base, 4, SEEKDIR_BEG, OPENMODE_IN), 4);
             assert_eq!(streambuf_sgetc(&mut ssb.base), b'4' as i32);
             strstreambuf_dtor(&mut ssb);
+
+            // 4. strstreambuf::str() freezes ownership; dtor must NOT free frozen caller-owned buffer
+            let mut dyn_ssb: Strstreambuf = std::mem::zeroed();
+            strstreambuf_ctor(&mut dyn_ssb);
+            assert_eq!(streambuf_sputn(&mut dyn_ssb.base, b"frozen!".as_ptr(), 7), 7);
+            let frozen_ptr = strstreambuf_str(&mut dyn_ssb);
+            assert!(!frozen_ptr.is_null());
+            assert_eq!(dyn_ssb.constant, 1);
+            assert_eq!(dyn_ssb.base.allocated, 0);
+            strstreambuf_dtor(&mut dyn_ssb);
+            // Frozen buffer must still be readable and owned by caller until caller frees it
+            assert_eq!(std::slice::from_raw_parts(frozen_ptr, 7), b"frozen!");
+            crate::ucrt::heap::free(frozen_ptr.cast());
         }
     }
 }

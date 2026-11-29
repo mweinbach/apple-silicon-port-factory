@@ -2011,11 +2011,68 @@ static ETA_WRS_VTBL: IWeakReferenceSourceVtbl = IWeakReferenceSourceVtbl {
     get_weak_reference: eta_wrs_get_weak_reference,
 };
 
-unsafe fn create_event_target_array(count: u32) -> *mut EventTargetArray {
+unsafe fn try_allocate_with_weak_ref(offset: isize, size: usize) -> Option<*mut c_void> {
+    register_vtbl_struct(&CONTROL_BLOCK_VTBL);
+    const INLINE_MAX: usize = 128;
+    let (cb, obj) = if size > INLINE_MAX {
+        let cb = try_allocate(std::mem::size_of::<ControlBlock>()) as *mut ControlBlock;
+        if cb.is_null() {
+            return None;
+        }
+        let obj = try_allocate(size);
+        if obj.is_null() {
+            heap_free(cb as *mut c_void);
+            return None;
+        }
+        std::ptr::write_unaligned(
+            cb,
+            ControlBlock {
+                vtbl: &CONTROL_BLOCK_VTBL,
+                ref_weak: AtomicI32::new(1),
+                ref_strong: AtomicI32::new(1),
+                object: AtomicUsize::new(obj as usize),
+                is_inline: 0,
+                unknown: 0,
+                is_exception: 0,
+                _pad: [0; 5],
+            },
+        );
+        (cb, obj)
+    } else {
+        let cb = try_allocate(std::mem::size_of::<ControlBlock>() + size) as *mut ControlBlock;
+        if cb.is_null() {
+            return None;
+        }
+        let obj = (cb as *mut u8).add(std::mem::size_of::<ControlBlock>()) as *mut c_void;
+        std::ptr::write_unaligned(
+            cb,
+            ControlBlock {
+                vtbl: &CONTROL_BLOCK_VTBL,
+                ref_weak: AtomicI32::new(1),
+                ref_strong: AtomicI32::new(1),
+                object: AtomicUsize::new(obj as usize),
+                is_inline: 1,
+                unknown: 0,
+                is_exception: 0,
+                _pad: [0; 5],
+            },
+        );
+        (cb, obj)
+    };
+    let slot = (obj as *mut u8).wrapping_offset(offset) as *mut *mut ControlBlock;
+    std::ptr::write_unaligned(slot, cb);
+    Some(obj)
+}
+
+unsafe fn try_create_event_target_array(count: u32) -> Result<*mut EventTargetArray, HRESULT> {
     register_vtbl_struct(&ETA_INSPECTABLE_VTBL);
     register_vtbl_struct(&ETA_WRS_VTBL);
-    let total = ETA_HEADER_SIZE + (count as usize) * std::mem::size_of::<*mut c_void>();
-    let eta = heap_allocate_with_weak_ref(ETA_BLOCK_OFF as isize, total) as *mut EventTargetArray;
+    let delegates_bytes = (count as usize)
+        .checked_mul(std::mem::size_of::<*mut c_void>())
+        .ok_or(E_OUTOFMEMORY)?;
+    let total = ETA_HEADER_SIZE.checked_add(delegates_bytes).ok_or(E_OUTOFMEMORY)?;
+    let eta = try_allocate_with_weak_ref(ETA_BLOCK_OFF as isize, total)
+        .ok_or(E_OUTOFMEMORY)? as *mut EventTargetArray;
     (*eta).inspectable_vtbl = &ETA_INSPECTABLE_VTBL;
     (*eta).weakref_src_vtbl = &ETA_WRS_VTBL;
     (*eta).marshal = std::ptr::null_mut();
@@ -2027,10 +2084,10 @@ unsafe fn create_event_target_array(count: u32) -> *mut EventTargetArray {
         (*cb).ref_strong.store(-1, Ordering::Release);
         control_block_release_target(cb);
         control_block_release(cb);
-        winrt_raise_com_exception(hr);
+        return Err(hr);
     }
     (*eta).marshal = ftm;
-    eta
+    Ok(eta)
 }
 
 #[repr(C)]
@@ -2054,6 +2111,20 @@ unsafe extern "win64" fn event_source_uninitialize(source: *mut *mut c_void) {
     }
 }
 
+unsafe fn snapshot_event_targets(
+    source: *mut *mut EventTargetArray,
+    lock: *mut EventLock,
+) -> *mut EventTargetArray {
+    AcquireSRWLockShared(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
+    let old = std::ptr::read_unaligned(source);
+    if !old.is_null() {
+        // Pure atomic increment on our own ControlBlock — zero COM calls under lock.
+        eta_add_ref(old as *mut c_void);
+    }
+    ReleaseSRWLockShared(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
+    old
+}
+
 unsafe extern "win64" fn event_source_add(
     source: *mut *mut EventTargetArray,
     lock: *mut EventLock,
@@ -2073,33 +2144,69 @@ unsafe extern "win64" fn event_source_add(
         winrt_raise_com_exception(if hr < 0 { hr } else { E_FAIL });
     }
 
-    AcquireSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
-    let old = std::ptr::read_unaligned(source);
-    let old_count = if old.is_null() { 0 } else { (*old).count };
-    let new_eta = create_event_target_array(old_count + 1);
-    let new_dels = eta_delegates_ptr(new_eta);
-    if !old.is_null() {
-        let old_dels = eta_delegates_ptr(old);
-        for i in 0..(old_count as usize) {
-            let d = std::ptr::read_unaligned(old_dels.add(i));
-            com_call_add_ref(d);
-            std::ptr::write_unaligned(new_dels.add(i), d);
+    let token = agile as usize as i64;
+    loop {
+        // Snapshot current targets under shared lock, then perform all allocation and COM
+        // AddRef / FTM calls completely unlocked (no lock-held COM calls, no lock-held raises).
+        let old = snapshot_event_targets(source, lock);
+        let old_count = if old.is_null() { 0 } else { (*old).count };
+        let new_eta = match old_count
+            .checked_add(1)
+            .ok_or(E_OUTOFMEMORY)
+            .and_then(|n| try_create_event_target_array(n))
+        {
+            Ok(eta) => eta,
+            Err(err_hr) => {
+                if !old.is_null() {
+                    eta_release(old as *mut c_void);
+                }
+                com_call_release(agile);
+                if err_hr == E_OUTOFMEMORY {
+                    winrt_raise_out_of_memory_exception();
+                } else {
+                    winrt_raise_com_exception(err_hr);
+                }
+            }
+        };
+
+        let new_dels = eta_delegates_ptr(new_eta);
+        if !old.is_null() {
+            let old_dels = eta_delegates_ptr(old);
+            for i in 0..(old_count as usize) {
+                let d = std::ptr::read_unaligned(old_dels.add(i));
+                com_call_add_ref(d);
+                std::ptr::write_unaligned(new_dels.add(i), d);
+            }
+        }
+        com_call_add_ref(agile);
+        std::ptr::write_unaligned(new_dels.add(old_count as usize), agile);
+
+        // Commit pointer swap under exclusive locks without any COM calls or raises.
+        AcquireSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
+        AcquireSRWLockExclusive(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
+        let cur = std::ptr::read_unaligned(source);
+        let swapped = cur == old;
+        if swapped {
+            std::ptr::write_unaligned(source, new_eta);
+        }
+        ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
+        ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
+
+        if swapped {
+            if !old.is_null() {
+                // Release both our snapshot reference and the source's replaced reference.
+                eta_release(old as *mut c_void);
+                eta_release(old as *mut c_void);
+            }
+            com_call_release(agile);
+            return token;
+        }
+        // Another writer raced us; release our speculative array + snapshot and retry.
+        eta_release(new_eta as *mut c_void);
+        if !old.is_null() {
+            eta_release(old as *mut c_void);
         }
     }
-    com_call_add_ref(agile);
-    std::ptr::write_unaligned(new_dels.add(old_count as usize), agile);
-    let token = agile as usize as i64;
-
-    AcquireSRWLockExclusive(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
-    std::ptr::write_unaligned(source, new_eta);
-    ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
-    ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
-
-    if !old.is_null() {
-        com_call_release(old as *mut c_void);
-    }
-    com_call_release(agile);
-    token
 }
 
 unsafe extern "win64" fn event_source_remove(
@@ -2110,49 +2217,72 @@ unsafe extern "win64" fn event_source_remove(
     if source.is_null() || lock.is_null() {
         return;
     }
-    AcquireSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
-    let old = std::ptr::read_unaligned(source);
-    if old.is_null() {
-        ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
-        return;
-    }
-    let count = (*old).count as usize;
-    let old_dels = eta_delegates_ptr(old);
-    let mut found = None;
-    for i in 0..count {
-        if std::ptr::read_unaligned(old_dels.add(i)) as usize as i64 == token {
-            found = Some(i);
-            break;
+    loop {
+        let old = snapshot_event_targets(source, lock);
+        if old.is_null() {
+            return;
         }
-    }
-    let Some(rm_idx) = found else {
-        ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
-        return;
-    };
-    let new_eta = if count > 1 {
-        let eta = create_event_target_array((count - 1) as u32);
-        let new_dels = eta_delegates_ptr(eta);
-        let mut dst = 0usize;
+        let count = (*old).count as usize;
+        let old_dels = eta_delegates_ptr(old);
+        let mut found = None;
         for i in 0..count {
-            if i == rm_idx {
-                continue;
+            if std::ptr::read_unaligned(old_dels.add(i)) as usize as i64 == token {
+                found = Some(i);
+                break;
             }
-            let d = std::ptr::read_unaligned(old_dels.add(i));
-            com_call_add_ref(d);
-            std::ptr::write_unaligned(new_dels.add(dst), d);
-            dst += 1;
         }
-        eta
-    } else {
-        std::ptr::null_mut()
-    };
+        let Some(rm_idx) = found else {
+            eta_release(old as *mut c_void);
+            return;
+        };
+        let new_eta = if count > 1 {
+            let eta = match try_create_event_target_array((count - 1) as u32) {
+                Ok(eta) => eta,
+                Err(err_hr) => {
+                    eta_release(old as *mut c_void);
+                    if err_hr == E_OUTOFMEMORY {
+                        winrt_raise_out_of_memory_exception();
+                    } else {
+                        winrt_raise_com_exception(err_hr);
+                    }
+                }
+            };
+            let new_dels = eta_delegates_ptr(eta);
+            let mut dst = 0usize;
+            for i in 0..count {
+                if i == rm_idx {
+                    continue;
+                }
+                let d = std::ptr::read_unaligned(old_dels.add(i));
+                com_call_add_ref(d);
+                std::ptr::write_unaligned(new_dels.add(dst), d);
+                dst += 1;
+            }
+            eta
+        } else {
+            std::ptr::null_mut()
+        };
 
-    AcquireSRWLockExclusive(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
-    std::ptr::write_unaligned(source, new_eta);
-    ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
-    ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
+        AcquireSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
+        AcquireSRWLockExclusive(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
+        let cur = std::ptr::read_unaligned(source);
+        let swapped = cur == old;
+        if swapped {
+            std::ptr::write_unaligned(source, new_eta);
+        }
+        ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).targets_ptr_lock) as *mut c_void);
+        ReleaseSRWLockExclusive(std::ptr::addr_of_mut!((*lock).add_remove_lock) as *mut c_void);
 
-    com_call_release(old as *mut c_void);
+        if swapped {
+            eta_release(old as *mut c_void);
+            eta_release(old as *mut c_void);
+            return;
+        }
+        if !new_eta.is_null() {
+            eta_release(new_eta as *mut c_void);
+        }
+        eta_release(old as *mut c_void);
+    }
 }
 
 unsafe extern "win64" fn event_source_get_target_array(
