@@ -476,6 +476,8 @@ unsafe fn try_builtin_dll_get_class_object(
         super::mmcndmgr::DllGetClassObject,
         super::msident::DllGetClassObject,
         super::infosoft::DllGetClassObject,
+        super::sti::DllGetClassObject,
+        super::wiaservc::DllGetClassObject,
         super::shdocvw::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
@@ -8003,6 +8005,54 @@ mod tests {
                     std::ptr::null_mut(),
                     CLSCTX_INPROC_SERVER,
                     iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+        }
+    }
+
+    #[test]
+    fn wave5_final_hardware_comms_scan_com_clsids() {
+        unsafe {
+            let cases: &[(&str, [u8; 16], [u8; 16])] = &[
+                (
+                    "CLSID_Sti",
+                    crate::com::guid("b323f8e0-2e68-11d0-90ea-00aa0060f86c").to_bytes(),
+                    crate::com::guid("641bd880-2dc8-11d0-90ea-00aa0060f86c").to_bytes(),
+                ),
+                (
+                    "CLSID_WiaDevMgr",
+                    crate::com::guid("a1f4e726-8cf1-11d1-bf92-0060081ed811").to_bytes(),
+                    crate::com::guid("5eb2502a-8cf1-11d1-bf92-0060081ed811").to_bytes(),
+                ),
+                (
+                    "CLSID_WiaDevMgr2",
+                    crate::com::guid("b6c292bc-7c88-41ee-8b54-8ec92617e599").to_bytes(),
+                    crate::com::guid("79c07cf1-cbdd-41ee-8ec3-f00080cada7a").to_bytes(),
+                ),
+            ];
+            for (name, clsid, iid) in cases {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid.as_ptr(),
                     &mut obj,
                 );
                 assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
