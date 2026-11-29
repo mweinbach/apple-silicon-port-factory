@@ -1163,3 +1163,93 @@ fn geometry_tessellate_rect_concave_l_shape_and_ellipse() {
         release_com(fac);
     }
 }
+
+#[test]
+fn stroke_style_validation_builtin_patterns_and_get_dashes_zero_padding() {
+    unsafe {
+        let mut fac: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                &IID_ID2D1_FACTORY1 as *const GUID as *const u8,
+                std::ptr::null(),
+                &mut fac,
+            ),
+            S_OK
+        );
+
+        let sample_dashes = [3.0f32, 1.0f32];
+        let mut style: *mut c_void = 0x1usize as *mut c_void;
+
+        // CUSTOM style without dashes -> E_INVALIDARG and out zeroed.
+        let custom_props = D2D1_STROKE_STYLE_PROPERTIES {
+            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+            ..D2D1_STROKE_STYLE_PROPERTIES::default()
+        };
+        assert_eq!(
+            fac_create_stroke_style(fac as PFactory, &custom_props, std::ptr::null(), 0, &mut style),
+            E_INVALIDARG
+        );
+        assert!(style.is_null());
+        assert_eq!(
+            fac_create_stroke_style(fac as PFactory, &custom_props, sample_dashes.as_ptr(), 0, &mut style),
+            E_INVALIDARG
+        );
+        assert!(style.is_null());
+
+        // Builtin style with custom dashes -> E_INVALIDARG.
+        let dot_props = D2D1_STROKE_STYLE_PROPERTIES {
+            dashStyle: D2D1_DASH_STYLE_DOT,
+            ..D2D1_STROKE_STYLE_PROPERTIES::default()
+        };
+        assert_eq!(
+            fac_create_stroke_style(fac as PFactory, &dot_props, sample_dashes.as_ptr(), 2, &mut style),
+            E_INVALIDARG
+        );
+
+        // Out-of-range dashStyle -> E_INVALIDARG (also on CreateStrokeStyle1).
+        let bad_props1 = D2D1_STROKE_STYLE_PROPERTIES1 {
+            base: D2D1_STROKE_STYLE_PROPERTIES {
+                dashStyle: 99,
+                ..D2D1_STROKE_STYLE_PROPERTIES::default()
+            },
+            transformType: 0,
+        };
+        assert_eq!(
+            fac_create_stroke_style1(fac as PFactory, &bad_props1, std::ptr::null(), 0, &mut style),
+            E_INVALIDARG
+        );
+
+        // Builtin styles report canonical dash counts/patterns and GetDashes zero-fills trailing slots.
+        let expected: &[(u32, &[f32])] = &[
+            (D2D1_DASH_STYLE_SOLID, &[]),
+            (D2D1_DASH_STYLE_DASH, &[2.0, 2.0]),
+            (D2D1_DASH_STYLE_DOT, &[0.0, 2.0]),
+            (D2D1_DASH_STYLE_DASH_DOT, &[2.0, 2.0, 0.0, 2.0]),
+            (D2D1_DASH_STYLE_DASH_DOT_DOT, &[2.0, 2.0, 0.0, 2.0, 0.0, 2.0]),
+        ];
+        for &(dash_style, want) in expected {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                dashStyle: dash_style,
+                ..D2D1_STROKE_STYLE_PROPERTIES::default()
+            };
+            assert_eq!(
+                fac_create_stroke_style(fac as PFactory, &props, std::ptr::null(), 0, &mut style),
+                S_OK
+            );
+            let get_count: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(vtbl_of(style).add(11).read_unaligned());
+            let get_dashes: unsafe extern "win64" fn(*mut c_void, *mut f32, u32) =
+                std::mem::transmute(vtbl_of(style).add(12).read_unaligned());
+
+            assert_eq!(get_count(style), want.len() as u32);
+            let mut buf = [-1.0f32; 8];
+            get_dashes(style, buf.as_mut_ptr(), 8);
+            assert_eq!(&buf[..want.len()], want);
+            assert!(buf[want.len()..].iter().all(|&v| v == 0.0));
+            release_com(style);
+        }
+
+        release_com(fac);
+    }
+}

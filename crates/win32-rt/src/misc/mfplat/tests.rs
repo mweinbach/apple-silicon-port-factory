@@ -1,6 +1,8 @@
 //! Unit tests for `mfplat.dll`.
 
-use super::attributes::{attr_set_double, clear_propvariant_local, MF_VIDEO_FORMAT_NV12};
+use super::attributes::{attr_set_double, clear_propvariant_local};
+
+const MF_VIDEO_FORMAT_NV12: Guid = guid("3231564e-0000-0010-8000-00aa00389b71");
 use super::buffer::{buf_lock, buf_set_current_length, buf_unlock};
 use super::*;
 use crate::com::{com_call_qi, com_call_release, IID_IUnknown};
@@ -8,7 +10,7 @@ use crate::d3d11::types::{
     D3D11_TEXTURE2D_DESC, DXGI_SAMPLE_DESC, IID_ID3D11Texture2D, IID_IDXGISurface,
 };
 use crate::misc::ole32::CoTaskMemFree;
-use crate::types::{E_INVALIDARG, FALSE, HANDLE, TRUE};
+use crate::types::{E_INVALIDARG, FALSE, HANDLE, S_FALSE, TRUE};
 
 unsafe fn vslot<F: Copy>(obj: *mut c_void, idx: usize) -> F {
     let vt = std::ptr::read_unaligned(obj as *const *const usize);
@@ -219,7 +221,10 @@ fn attributes_and_media_type_all_value_types() {
 
         let mut bbuf = [0u8; 8];
         let mut blen = 0u32;
-        assert_eq!(get_blob(mt, &k_blob, bbuf.as_mut_ptr(), 2, &mut blen), MF_E_BUFFERTOOSMALL);
+        assert_eq!(
+            get_blob(mt, &k_blob, bbuf.as_mut_ptr(), 2, &mut blen),
+            STRSAFE_E_INSUFFICIENT_BUFFER
+        );
         assert_eq!(blen, 5);
         assert_eq!(get_blob(mt, &k_blob, bbuf.as_mut_ptr(), 8, &mut blen), S_OK);
         assert_eq!(&bbuf[..5], &blob);
@@ -233,9 +238,14 @@ fn attributes_and_media_type_all_value_types() {
         let mut major = Guid::default();
         assert_eq!(get_major(mt, &mut major), S_OK);
         assert_eq!(major, k_guid);
-        let mut comp = TRUE;
+        // Without MF_MT_ALL_SAMPLES_INDEPENDENT set, Windows treats the format as compressed (TRUE);
+        // setting MF_MT_ALL_SAMPLES_INDEPENDENT = 1 marks it uncompressed (FALSE).
+        let mut comp = FALSE;
         assert_eq!(is_comp(mt, &mut comp), S_OK);
-        assert_eq!(comp, FALSE); // NV12 is uncompressed
+        assert_eq!(comp, TRUE);
+        assert_eq!(set_u32(mt, &MF_MT_ALL_SAMPLES_INDEPENDENT, 1), S_OK);
+        assert_eq!(is_comp(mt, &mut comp), S_OK);
+        assert_eq!(comp, FALSE);
 
         // CopyAllItems into another IMFMediaType + IsEqual
         let mut mt2: *mut c_void = std::ptr::null_mut();
@@ -243,7 +253,7 @@ fn attributes_and_media_type_all_value_types() {
         assert_eq!(copy_all(mt, mt2), S_OK);
         let mut cnt = 0u32;
         assert_eq!(get_count(mt2, &mut cnt), S_OK);
-        assert_eq!(cnt, 9);
+        assert_eq!(cnt, 10);
         let mut eq_flags = 0u32;
         assert_eq!(is_eq(mt, mt2, &mut eq_flags), S_OK);
         assert_eq!(
@@ -1700,5 +1710,189 @@ fn mft_enum_ex_empty_and_registered_activate() {
         CoTaskMemFree(arr as *mut c_void);
 
         mft_enum::unregister_test_mft(&test_clsid);
+    }
+}
+
+#[test]
+fn mf_attributes_type_mismatch_optional_len_mediatype_equal_and_sample_conformance() {
+    unsafe {
+        let mut attrs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 4), S_OK);
+
+        let get_u32: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u32) -> HRESULT = vslot(attrs, 7);
+        let get_u64: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u64) -> HRESULT = vslot(attrs, 8);
+        let get_f64: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut f64) -> HRESULT = vslot(attrs, 9);
+        let get_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut Guid) -> HRESULT = vslot(attrs, 10);
+        let get_str_len: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u32) -> HRESULT = vslot(attrs, 11);
+        let get_str: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u16, u32, *mut u32) -> HRESULT =
+            vslot(attrs, 12);
+        let get_alloc_str: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut u16, *mut u32) -> HRESULT =
+            vslot(attrs, 13);
+        let get_blob_size: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u32) -> HRESULT = vslot(attrs, 14);
+        let get_blob: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u8, u32, *mut u32) -> HRESULT =
+            vslot(attrs, 15);
+        let get_alloc_blob: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut u8, *mut u32) -> HRESULT =
+            vslot(attrs, 16);
+        let get_unk: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid, *mut *mut c_void) -> HRESULT =
+            vslot(attrs, 17);
+        let set_item: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT = vslot(attrs, 18);
+        let set_u32: unsafe extern "win64" fn(*mut c_void, *const Guid, u32) -> HRESULT = vslot(attrs, 21);
+        let set_str: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u16) -> HRESULT = vslot(attrs, 25);
+        let set_blob: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8, u32) -> HRESULT = vslot(attrs, 26);
+        let set_unk: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut c_void) -> HRESULT = vslot(attrs, 27);
+
+        let k1 = guid("10000001-0000-0000-0000-000000000001");
+        let k2 = guid("10000002-0000-0000-0000-000000000002");
+        let k3 = guid("10000003-0000-0000-0000-000000000003");
+        let k_null_unk = guid("10000004-0000-0000-0000-000000000004");
+
+        // 1. Type mismatch on every typed getter returns MF_E_INVALIDTYPE (not MF_E_ATTRIBUTENOTFOUND).
+        assert_eq!(set_u32(attrs, &k1, 42), S_OK);
+        let mut v64 = 0u64;
+        let mut vf64 = 0.0f64;
+        let mut vg = Guid::default();
+        let mut vlen = 0u32;
+        let mut sbuf = [0xFFFFu16; 8];
+        let mut bbuf = [0u8; 8];
+        let mut alloc_s: *mut u16 = std::ptr::null_mut();
+        let mut alloc_b: *mut u8 = std::ptr::null_mut();
+        let mut unk_out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_u64(attrs, &k1, &mut v64), MF_E_INVALIDTYPE);
+        assert_eq!(get_f64(attrs, &k1, &mut vf64), MF_E_INVALIDTYPE);
+        assert_eq!(get_guid(attrs, &k1, &mut vg), MF_E_INVALIDTYPE);
+        assert_eq!(get_str_len(attrs, &k1, &mut vlen), MF_E_INVALIDTYPE);
+        assert_eq!(get_str(attrs, &k1, sbuf.as_mut_ptr(), 8, &mut vlen), MF_E_INVALIDTYPE);
+        assert_eq!(get_alloc_str(attrs, &k1, &mut alloc_s, &mut vlen), MF_E_INVALIDTYPE);
+        assert_eq!(get_blob_size(attrs, &k1, &mut vlen), MF_E_INVALIDTYPE);
+        assert_eq!(get_blob(attrs, &k1, bbuf.as_mut_ptr(), 8, &mut vlen), MF_E_INVALIDTYPE);
+        assert_eq!(get_alloc_blob(attrs, &k1, &mut alloc_b, &mut vlen), MF_E_INVALIDTYPE);
+        assert_eq!(get_unk(attrs, &k1, &IID_IUnknown, &mut unk_out), MF_E_INVALIDTYPE);
+
+        // Stored NULL IUnknown returns MF_E_INVALIDTYPE on GetUnknown.
+        assert_eq!(set_unk(attrs, &k_null_unk, std::ptr::null_mut()), S_OK);
+        assert_eq!(get_unk(attrs, &k_null_unk, &IID_IUnknown, &mut unk_out), MF_E_INVALIDTYPE);
+
+        // Unsupported PROPVARIANT vt returns MF_E_INVALIDTYPE.
+        let mut bad_pv = [0u8; 24];
+        std::ptr::write_unaligned(bad_pv.as_mut_ptr() as *mut u16, 3u16); // VT_I4
+        assert_eq!(set_item(attrs, &k1, bad_pv.as_ptr()), MF_E_INVALIDTYPE);
+
+        // 2. GetString writes NUL at buf[0] on insufficient buffer; GetAllocatedString/Blob accept NULL out_len.
+        let ws: Vec<u16> = "ABCDE\0".encode_utf16().collect();
+        assert_eq!(set_str(attrs, &k2, ws.as_ptr()), S_OK);
+        let mut v32 = 0u32;
+        assert_eq!(get_u32(attrs, &k2, &mut v32), MF_E_INVALIDTYPE);
+        sbuf[0] = 0x1234;
+        assert_eq!(get_str(attrs, &k2, sbuf.as_mut_ptr(), 3, &mut vlen), STRSAFE_E_INSUFFICIENT_BUFFER);
+        assert_eq!(sbuf[0], 0);
+        assert_eq!(vlen, 5);
+
+        assert_eq!(get_alloc_str(attrs, &k2, &mut alloc_s, std::ptr::null_mut()), S_OK);
+        assert!(!alloc_s.is_null());
+        CoTaskMemFree(alloc_s as *mut c_void);
+
+        let blob = [1u8, 2, 3, 4];
+        assert_eq!(set_blob(attrs, &k3, blob.as_ptr(), blob.len() as u32), S_OK);
+        assert_eq!(get_alloc_blob(attrs, &k3, &mut alloc_b, std::ptr::null_mut()), S_OK);
+        assert!(!alloc_b.is_null());
+        assert_eq!(std::slice::from_raw_parts(alloc_b, 4), &blob);
+        CoTaskMemFree(alloc_b as *mut c_void);
+        com_call_release(attrs);
+
+        // 3. IMFMediaType::IsEqual: missing MF_MT_MAJOR_TYPE -> E_INVALIDARG; independent EQUAL_* flags.
+        let mut mt_a: *mut c_void = std::ptr::null_mut();
+        let mut mt_b: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt_a), S_OK);
+        assert_eq!(MFCreateMediaType(&mut mt_b), S_OK);
+        let mt_set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt_a, 24);
+        let mt_set_u32: unsafe extern "win64" fn(*mut c_void, *const Guid, u32) -> HRESULT = vslot(mt_a, 21);
+        let mt_is_equal: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut u32) -> HRESULT =
+            vslot(mt_a, 35);
+
+        let mut flags = 0xFFFFu32;
+        assert_eq!(mt_is_equal(mt_a, mt_b, &mut flags), E_INVALIDARG);
+        assert_eq!(flags, 0);
+
+        let maj_a = guid("20000001-0000-0000-0000-000000000001");
+        let maj_b = guid("20000002-0000-0000-0000-000000000002");
+        assert_eq!(mt_set_guid(mt_a, &MF_MT_MAJOR_TYPE, &maj_a), S_OK);
+        assert_eq!(mt_set_guid(mt_b, &MF_MT_MAJOR_TYPE, &maj_b), S_OK);
+        assert_eq!(mt_set_u32(mt_a, &k1, 7), S_OK);
+        assert_eq!(mt_set_u32(mt_b, &k1, 7), S_OK);
+        // Different major types, but matching (absent) subtypes, format data, and user data.
+        assert_eq!(mt_is_equal(mt_a, mt_b, &mut flags), S_FALSE);
+        assert_eq!(
+            flags,
+            MF_MEDIATYPE_EQUAL_FORMAT_TYPES
+                | MF_MEDIATYPE_EQUAL_FORMAT_DATA
+                | MF_MEDIATYPE_EQUAL_FORMAT_USER_DATA
+        );
+        com_call_release(mt_b);
+        com_call_release(mt_a);
+
+        // 4. IMFSample::ConvertToContiguousBuffer(NULL) succeeds and flattens in place;
+        //    IMFSample::CopyToBuffer resets dest current length to 0 on MF_E_BUFFERTOOSMALL.
+        let mut sample: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateSample(&mut sample), S_OK);
+        let mut b1: *mut c_void = std::ptr::null_mut();
+        let mut b2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMemoryBuffer(4, &mut b1), S_OK);
+        assert_eq!(MFCreateMemoryBuffer(4, &mut b2), S_OK);
+        let buf_lock: unsafe extern "win64" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HRESULT =
+            vslot(b1, 3);
+        let buf_unlock: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(b1, 4);
+        let buf_get_len: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(b1, 5);
+        let buf_set_len: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(b1, 6);
+
+        let mut p: *mut u8 = std::ptr::null_mut();
+        assert_eq!(buf_lock(b1, &mut p, std::ptr::null_mut(), std::ptr::null_mut()), S_OK);
+        std::ptr::copy_nonoverlapping(b"ABCD".as_ptr(), p, 4);
+        assert_eq!(buf_unlock(b1), S_OK);
+        assert_eq!(buf_set_len(b1, 4), S_OK);
+
+        assert_eq!(buf_lock(b2, &mut p, std::ptr::null_mut(), std::ptr::null_mut()), S_OK);
+        std::ptr::copy_nonoverlapping(b"EFGH".as_ptr(), p, 4);
+        assert_eq!(buf_unlock(b2), S_OK);
+        assert_eq!(buf_set_len(b2, 4), S_OK);
+
+        let add_buf: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT = vslot(sample, 42);
+        let get_buf_count: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(sample, 39);
+        let conv_contig: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT = vslot(sample, 41);
+        let copy_to_buf: unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT = vslot(sample, 46);
+
+        // Empty sample still returns E_UNEXPECTED even with NULL out.
+        assert_eq!(conv_contig(sample, std::ptr::null_mut()), E_UNEXPECTED);
+
+        assert_eq!(add_buf(sample, b1), S_OK);
+        assert_eq!(add_buf(sample, b2), S_OK);
+        com_call_release(b1);
+        com_call_release(b2);
+
+        // CopyToBuffer into an undersized destination zeroes dest's current length.
+        let mut tiny: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMemoryBuffer(4, &mut tiny), S_OK);
+        assert_eq!(buf_set_len(tiny, 3), S_OK);
+        assert_eq!(copy_to_buf(sample, tiny), MF_E_BUFFERTOOSMALL);
+        let mut tiny_len = 99u32;
+        assert_eq!(buf_get_len(tiny, &mut tiny_len), S_OK);
+        assert_eq!(tiny_len, 0);
+        com_call_release(tiny);
+
+        // ConvertToContiguousBuffer(NULL) flattens [b1, b2] into 1 buffer without leaking a ref.
+        assert_eq!(conv_contig(sample, std::ptr::null_mut()), S_OK);
+        let mut nbuf = 0u32;
+        assert_eq!(get_buf_count(sample, &mut nbuf), S_OK);
+        assert_eq!(nbuf, 1);
+
+        let mut merged: *mut c_void = std::ptr::null_mut();
+        assert_eq!(conv_contig(sample, &mut merged), S_OK);
+        let mut mlen = 0u32;
+        assert_eq!(buf_lock(merged, &mut p, std::ptr::null_mut(), &mut mlen), S_OK);
+        assert_eq!(mlen, 8);
+        assert_eq!(std::slice::from_raw_parts(p, 8), b"ABCDEFGH");
+        assert_eq!(buf_unlock(merged), S_OK);
+        com_call_release(merged);
+        com_call_release(sample);
     }
 }

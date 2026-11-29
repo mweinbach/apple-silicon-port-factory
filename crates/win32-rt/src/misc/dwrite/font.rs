@@ -777,11 +777,14 @@ pub(super) unsafe extern "win64" fn face_get_glyph_indices(
     count: u32,
     out_indices: *mut u16,
 ) -> HRESULT {
-    if this.is_null() {
+    if this.is_null() || out_indices.is_null() {
         return E_INVALIDARG;
     }
-    if count > 0 && (code_points.is_null() || out_indices.is_null()) {
-        return E_POINTER;
+    if code_points.is_null() {
+        for i in 0..(count as usize) {
+            out_indices.add(i).write_unaligned(0);
+        }
+        return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
     for i in 0..(count as usize) {

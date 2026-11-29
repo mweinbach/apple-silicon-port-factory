@@ -689,8 +689,12 @@ unsafe extern "win64" fn ss_dashes_count(this: PStrokeStyle) -> u32 {
 unsafe extern "win64" fn ss_get_dashes(this: PStrokeStyle, dashes: *mut f32, count: u32) {
     if this.is_null() || dashes.is_null() { return; }
     let d = &ComObj::inner(this).data.dashes;
-    for i in 0..(count as usize).min(d.len()) {
+    let copy_n = (count as usize).min(d.len());
+    for i in 0..copy_n {
         dashes.add(i).write_unaligned(d[i]);
+    }
+    for i in copy_n..(count as usize) {
+        dashes.add(i).write_unaligned(0.0);
     }
 }
 unsafe extern "win64" fn ss_transform_type(this: PStrokeStyle) -> u32 {

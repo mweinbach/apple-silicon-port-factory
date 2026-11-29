@@ -154,6 +154,34 @@ unsafe extern "win64" fn fac_create_path_geom(this: PFactory, out: *mut *mut c_v
     out.write_unaligned(obj as *mut c_void);
     S_OK
 }
+unsafe fn resolve_stroke_dashes(
+    dash_style: u32,
+    dashes: *const f32,
+    dashes_count: u32,
+) -> Result<Vec<f32>, HRESULT> {
+    if dash_style == D2D1_DASH_STYLE_CUSTOM {
+        if dashes.is_null() || dashes_count == 0 {
+            return Err(E_INVALIDARG);
+        }
+        let mut d = Vec::with_capacity(dashes_count as usize);
+        for i in 0..(dashes_count as usize) {
+            d.push(dashes.add(i).read_unaligned());
+        }
+        return Ok(d);
+    }
+    if !dashes.is_null() && dashes_count > 0 {
+        return Err(E_INVALIDARG);
+    }
+    match dash_style {
+        D2D1_DASH_STYLE_SOLID => Ok(Vec::new()),
+        D2D1_DASH_STYLE_DASH => Ok(vec![2.0, 2.0]),
+        D2D1_DASH_STYLE_DOT => Ok(vec![0.0, 2.0]),
+        D2D1_DASH_STYLE_DASH_DOT => Ok(vec![2.0, 2.0, 0.0, 2.0]),
+        D2D1_DASH_STYLE_DASH_DOT_DOT => Ok(vec![2.0, 2.0, 0.0, 2.0, 0.0, 2.0]),
+        _ => Err(E_INVALIDARG),
+    }
+}
+
 unsafe extern "win64" fn fac_create_stroke_style(
     this: PFactory,
     props: *const D2D1_STROKE_STYLE_PROPERTIES,
@@ -161,15 +189,16 @@ unsafe extern "win64" fn fac_create_stroke_style(
     dashes_count: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || props.is_null() || out.is_null() { return E_POINTER; }
-    let Some(fac) = ComPtr::retain(this as *mut c_void) else { return E_INVALIDARG; };
-    let p = props.read_unaligned();
-    let mut d = Vec::new();
-    if !dashes.is_null() && dashes_count > 0 {
-        for i in 0..(dashes_count as usize) {
-            d.push(dashes.add(i).read_unaligned());
-        }
+    if !out.is_null() {
+        out.write_unaligned(std::ptr::null_mut());
     }
+    if this.is_null() || props.is_null() || out.is_null() { return E_POINTER; }
+    let p = props.read_unaligned();
+    let d = match resolve_stroke_dashes(p.dashStyle, dashes, dashes_count) {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    let Some(fac) = ComPtr::retain(this as *mut c_void) else { return E_INVALIDARG; };
     let obj = ComObj::new(
         stroke_style_vtbl(),
         StrokeStyleInner { factory: fac, data: StrokeStyleData { props: p, transform_type: 0, dashes: d } },
@@ -310,15 +339,16 @@ unsafe extern "win64" fn fac_create_stroke_style1(
     dashes_count: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || props1.is_null() || out.is_null() { return E_POINTER; }
-    let Some(fac) = ComPtr::retain(this as *mut c_void) else { return E_INVALIDARG; };
-    let p = props1.read_unaligned();
-    let mut d = Vec::new();
-    if !dashes.is_null() && dashes_count > 0 {
-        for i in 0..(dashes_count as usize) {
-            d.push(dashes.add(i).read_unaligned());
-        }
+    if !out.is_null() {
+        out.write_unaligned(std::ptr::null_mut());
     }
+    if this.is_null() || props1.is_null() || out.is_null() { return E_POINTER; }
+    let p = props1.read_unaligned();
+    let d = match resolve_stroke_dashes(p.base.dashStyle, dashes, dashes_count) {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    let Some(fac) = ComPtr::retain(this as *mut c_void) else { return E_INVALIDARG; };
     let obj = ComObj::new(
         stroke_style_vtbl(),
         StrokeStyleInner {

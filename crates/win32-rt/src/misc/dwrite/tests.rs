@@ -3908,3 +3908,94 @@ fn text_analyzer_get_glyphs_honors_is_sideways_vertical_alternates_and_fallback_
         let _ = release_com(fac);
     }
 }
+
+#[test]
+fn custom_rendering_params_and_get_glyph_indices_validation() {
+    unsafe {
+        let mut fac: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            DWriteCreateFactory(
+                DWRITE_FACTORY_TYPE_SHARED,
+                &IID_IDWRITE_FACTORY as *const GUID as *const u8,
+                &mut fac,
+            ),
+            S_OK
+        );
+
+        // CreateCustomRenderingParams validates clearTypeLevel (0..=1), pixelGeometry (0..=2),
+        // and renderingMode (0..=6), and zeroes *out on error.
+        let mut params: *mut c_void = 0x1usize as *mut c_void;
+        assert_eq!(
+            fac_create_custom_rendering_params(fac as PFactory, 1.0, 0.0, 1.5, 0, 0, &mut params),
+            E_INVALIDARG
+        );
+        assert!(params.is_null());
+        params = 0x1usize as *mut c_void;
+        assert_eq!(
+            fac_create_custom_rendering_params(fac as PFactory, 1.0, 0.0, -0.1, 0, 0, &mut params),
+            E_INVALIDARG
+        );
+        assert!(params.is_null());
+        assert_eq!(
+            fac_create_custom_rendering_params(fac as PFactory, 1.0, 0.0, 0.5, 3, 0, &mut params),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            fac_create_custom_rendering_params(fac as PFactory, 1.0, 0.0, 0.5, 0, 7, &mut params),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            fac_create_custom_rendering_params(fac as PFactory, 1.8, 0.5, 1.0, 2, 6, &mut params),
+            S_OK
+        );
+        assert!(!params.is_null());
+        let _ = release_com(params);
+
+        // IDWriteFontFace::GetGlyphIndices rejects null pointers even when count == 0,
+        // and zeroes out_indices[0..count] when code_points is null.
+        let fallback_meta = Arc::new(super::sfnt::FontMeta {
+            family_name: "Test".to_string(),
+            face_name: "Regular".to_string(),
+            weight: DWRITE_FONT_WEIGHT_NORMAL,
+            stretch: DWRITE_FONT_STRETCH_NORMAL,
+            style: DWRITE_FONT_STYLE_NORMAL,
+            is_symbol: false,
+            is_monospace: false,
+            face_type: DWRITE_FONT_FACE_TYPE_TRUETYPE,
+            face_index: 0,
+            glyph_count: 256,
+            metrics: super::sfnt::default_fallback_metrics(),
+            info_strings: std::collections::HashMap::new(),
+            file_path: None,
+            raw_bytes: None,
+            custom_file: None,
+        });
+        let face_ptr = new_font_face(FontFaceInner::from_meta(fallback_meta, 0));
+        let cp = ['A' as u32];
+        let mut out = [11u16, 11u16];
+        assert_eq!(
+            face_get_glyph_indices(face_ptr as PFontFace, std::ptr::null(), 0, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            face_get_glyph_indices(face_ptr as PFontFace, cp.as_ptr(), 0, std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            face_get_glyph_indices(face_ptr as PFontFace, std::ptr::null(), 0, out.as_mut_ptr()),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            face_get_glyph_indices(face_ptr as PFontFace, cp.as_ptr(), 0, out.as_mut_ptr()),
+            S_OK
+        );
+        assert_eq!(
+            face_get_glyph_indices(face_ptr as PFontFace, std::ptr::null(), 1, out.as_mut_ptr()),
+            E_INVALIDARG
+        );
+        assert_eq!(out, [0, 11]);
+
+        let _ = release_com(face_ptr);
+        let _ = release_com(fac);
+    }
+}

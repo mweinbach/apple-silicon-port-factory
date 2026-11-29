@@ -302,37 +302,19 @@ pub(super) fn extract_blob_part(bytes: &[u8], part: u32) -> Result<Vec<u8>, HRES
             build_dxbc_container(dxbc.version, &[p]).ok_or(E_FAIL)
         }
         D3D_BLOB_INPUT_AND_OUTPUT_SIGNATURE_BLOB => {
-            let mut parts = Vec::with_capacity(2);
-            if let Some(p) = dxbc.first_of(&[b"ISG1", b"ISGN"]) {
-                parts.push(p);
-            }
-            if let Some(p) = dxbc.first_of(&[b"OSG1", b"OSG5", b"OSGN"]) {
-                parts.push(p);
-            }
-            if parts.is_empty() {
-                return Err(E_FAIL);
-            }
-            build_dxbc_container(dxbc.version, &parts).ok_or(E_FAIL)
+            let inp = dxbc.first_of(&[b"ISG1", b"ISGN"]).ok_or(E_FAIL)?;
+            let outp = dxbc.first_of(&[b"OSG1", b"OSG5", b"OSGN"]).ok_or(E_FAIL)?;
+            build_dxbc_container(dxbc.version, &[inp, outp]).ok_or(E_FAIL)
         }
         D3D_BLOB_PATCH_CONSTANT_SIGNATURE_BLOB => {
             let p = dxbc.first_of(&[b"PSG1", b"PCSG"]).ok_or(E_FAIL)?;
             build_dxbc_container(dxbc.version, &[p]).ok_or(E_FAIL)
         }
         D3D_BLOB_ALL_SIGNATURE_BLOB => {
-            let mut parts = Vec::with_capacity(3);
-            if let Some(p) = dxbc.first_of(&[b"ISG1", b"ISGN"]) {
-                parts.push(p);
-            }
-            if let Some(p) = dxbc.first_of(&[b"OSG1", b"OSG5", b"OSGN"]) {
-                parts.push(p);
-            }
-            if let Some(p) = dxbc.first_of(&[b"PSG1", b"PCSG"]) {
-                parts.push(p);
-            }
-            if parts.is_empty() {
-                return Err(E_FAIL);
-            }
-            build_dxbc_container(dxbc.version, &parts).ok_or(E_FAIL)
+            let inp = dxbc.first_of(&[b"ISG1", b"ISGN"]).ok_or(E_FAIL)?;
+            let outp = dxbc.first_of(&[b"OSG1", b"OSG5", b"OSGN"]).ok_or(E_FAIL)?;
+            let patch = dxbc.first_of(&[b"PSG1", b"PCSG"]).ok_or(E_FAIL)?;
+            build_dxbc_container(dxbc.version, &[inp, outp, patch]).ok_or(E_FAIL)
         }
         D3D_BLOB_DEBUG_INFO => dxbc
             .first_of(&[b"SDBG", b"SPDB", b"ILDB"])
