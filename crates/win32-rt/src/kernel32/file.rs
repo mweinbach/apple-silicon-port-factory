@@ -1268,9 +1268,35 @@ pub unsafe extern "win64" fn CreateFileA(
 }
 
 pub unsafe extern "win64" fn CreateFile2(name: LPCWSTR, access: u32, share: u32, disposition: u32, params: *const u32) -> HANDLE {
-    // CREATEFILE2_EXTENDED_PARAMETERS { dwSize, dwFileAttributes, dwFileFlags, ... }
-    let flags = if params.is_null() { 0 } else { *params.add(1) | *params.add(2) };
-    CreateFileW(name, access, share, std::ptr::null_mut(), disposition, flags, std::ptr::null_mut())
+    // CREATEFILE2_EXTENDED_PARAMETERS (x64, 32 bytes):
+    // +0  dwSize: u32
+    // +4  dwFileAttributes: u32 (low 16 bits only)
+    // +8  dwFileFlags: u32 (high 16 bits only)
+    // +12 dwSecurityQosFlags: u32 (0x001F_0000 mask)
+    // +16 lpSecurityAttributes: *mut c_void
+    // +24 hTemplateFile: HANDLE
+    let (flags, sec, template) = if params.is_null() {
+        (0u32, std::ptr::null_mut(), std::ptr::null_mut())
+    } else {
+        let p = params as *const u8;
+        let size = std::ptr::read_unaligned(p as *const u32);
+        if size < 32 {
+            set_err(err::ERROR_INVALID_PARAMETER);
+            return INVALID_HANDLE_VALUE;
+        }
+        let file_attrs = std::ptr::read_unaligned(p.add(4) as *const u32) & 0x0000_FFFF;
+        let file_flags = std::ptr::read_unaligned(p.add(8) as *const u32) & 0xFFFF_0000;
+        let qos_flags = std::ptr::read_unaligned(p.add(12) as *const u32) & 0x001F_0000;
+        let sec = std::ptr::read_unaligned(p.add(16) as *const *mut c_void);
+        let template = std::ptr::read_unaligned(p.add(24) as *const HANDLE);
+        (file_attrs | file_flags | qos_flags, sec, template)
+    };
+    CreateFileW(name, access, share, sec, disposition, flags, template)
+}
+
+/// Expose `(win_path, is_dir)` for an open `FileObj` handle (used by NT relative `RootDirectory` opens).
+pub(crate) fn file_win_path(h: HANDLE) -> Option<(String, bool)> {
+    get_file(h).map(|f| (f.win_path.clone(), f.kind == FileKind::Dir))
 }
 
 pub unsafe extern "win64" fn ReOpenFile(h: HANDLE, access: u32, _share: u32, flags: u32) -> HANDLE {
@@ -1925,7 +1951,14 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
     }
 
     let io_scope = (f.kind == FileKind::Disk).then(|| crate::hitch::Scope::enter(crate::hitch::ActKind::FileIo, n as u64));
-    let off = (!ov.is_null() && f.kind == FileKind::Disk).then(|| read_ov_offset(ov));
+    let off = (!ov.is_null() && f.kind == FileKind::Disk).then(|| {
+        let raw = read_ov_offset(ov);
+        if raw == u64::MAX {
+            file_size(&f).unwrap_or(0)
+        } else {
+            raw
+        }
+    });
     let res = write_file_from_guest(&f, buf as *const u8, n as usize, off);
     if let Some(sc) = io_scope {
         let elapsed_ns = sc.elapsed_ns();
@@ -2442,11 +2475,15 @@ pub unsafe extern "win64" fn SetFilePointer(h: HANDLE, lo: i32, hi: *mut i32, me
         set_err(err::ERROR_INVALID_HANDLE);
         return u32::MAX;
     };
-    let dist = if hi.is_null() { lo as i64 } else { ((*hi as i64) << 32) | (lo as u32 as i64) };
+    let dist = if hi.is_null() {
+        lo as i64
+    } else {
+        ((std::ptr::read_unaligned(hi) as i64) << 32) | (lo as u32 as i64)
+    };
     match seek(&f, dist, method) {
         Ok(p) => {
             if !hi.is_null() {
-                *hi = (p >> 32) as i32;
+                std::ptr::write_unaligned(hi, (p >> 32) as i32);
             }
             set_err(0);
             p as u32
@@ -2504,7 +2541,7 @@ pub unsafe extern "win64" fn GetFileSize(h: HANDLE, hi: *mut u32) -> u32 {
     match file_size(&f) {
         Ok(s) => {
             if !hi.is_null() {
-                *hi = (s >> 32) as u32;
+                std::ptr::write_unaligned(hi, (s >> 32) as u32);
             }
             set_err(0);
             s as u32
@@ -3436,33 +3473,87 @@ pub unsafe extern "win64" fn GetFileTime(h: HANDLE, c: *mut FILETIME, a: *mut FI
     TRUE
 }
 
-pub unsafe extern "win64" fn GetFinalPathNameByHandleW(h: HANDLE, buf: *mut u16, cap: u32, flags: u32) -> u32 {
+fn format_final_path(h: HANDLE, flags: u32) -> Result<String, u32> {
+    const VOLUME_NAME_DOS: u32 = 0x0;
+    const VOLUME_NAME_GUID: u32 = 0x1;
+    const VOLUME_NAME_NT: u32 = 0x2;
+    const VOLUME_NAME_NONE: u32 = 0x4;
+    const FILE_NAME_OPENED: u32 = 0x8;
+    let vol = flags & 0x7;
+    if (flags & !(0x7 | FILE_NAME_OPENED)) != 0 || !matches!(vol, VOLUME_NAME_DOS | VOLUME_NAME_GUID | VOLUME_NAME_NT | VOLUME_NAME_NONE) {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
     let Some(f) = get_file(h) else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return 0;
+        return Err(err::ERROR_INVALID_HANDLE);
     };
-    // VOLUME_NAME_DOS (0) gets the \\?\ prefix; VOLUME_NAME_NONE (4) drops the drive.
-    let s = if flags & 4 != 0 { f.win_path.get(2..).unwrap_or("").to_string() } else { format!("\\\\?\\{}", f.win_path) };
-    let need = s.encode_utf16().count() as u32;
-    if need + 1 > cap {
+    let s = match vol {
+        VOLUME_NAME_DOS => format!("\\\\?\\{}", f.win_path),
+        VOLUME_NAME_GUID => {
+            let rest = f
+                .win_path
+                .get(2..)
+                .unwrap_or("")
+                .trim_start_matches('\\');
+            format!("\\\\?\\Volume{{00000000-0000-0000-0000-000000000001}}\\{rest}")
+        }
+        VOLUME_NAME_NT => path::win32_to_nt_device_path(&f.win_path),
+        VOLUME_NAME_NONE => {
+            let rest = f.win_path.get(2..).unwrap_or("");
+            if rest.is_empty() {
+                "\\".to_string()
+            } else {
+                rest.to_string()
+            }
+        }
+        _ => unreachable!(),
+    };
+    Ok(s)
+}
+
+pub unsafe extern "win64" fn GetFinalPathNameByHandleW(h: HANDLE, buf: *mut u16, cap: u32, flags: u32) -> u32 {
+    let s = match format_final_path(h, flags) {
+        Ok(s) => s,
+        Err(e) => {
+            set_err(e);
+            return 0;
+        }
+    };
+    let wide: Vec<u16> = s.encode_utf16().collect();
+    let need = wide.len() as u32;
+    if cap == 0 || need + 1 > cap {
+        set_err(err::ERROR_NOT_ENOUGH_MEMORY);
         return need + 1;
     }
-    write_wide_buf(&s, buf, cap as usize);
+    if buf.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
+    std::ptr::write_unaligned(buf.add(wide.len()), 0u16);
     need
 }
 
 pub unsafe extern "win64" fn GetFinalPathNameByHandleA(h: HANDLE, buf: *mut u8, cap: u32, flags: u32) -> u32 {
-    let mut w = vec![0u16; 1024];
-    let n = GetFinalPathNameByHandleW(h, w.as_mut_ptr(), 1024, flags);
-    if n == 0 || n > 1024 {
-        return n;
+    let s = match format_final_path(h, flags) {
+        Ok(s) => s,
+        Err(e) => {
+            set_err(e);
+            return 0;
+        }
+    };
+    let bytes = s.as_bytes();
+    let need = bytes.len() as u32;
+    if cap == 0 || need + 1 > cap {
+        set_err(err::ERROR_NOT_ENOUGH_MEMORY);
+        return need;
     }
-    let s = String::from_utf16_lossy(&w[..n as usize]);
-    if s.len() as u32 + 1 > cap {
-        return s.len() as u32 + 1;
+    if buf.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
     }
-    write_ansi_buf(&s, buf, cap as usize);
-    s.len() as u32
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
+    *buf.add(bytes.len()) = 0;
+    need
 }
 
 // ---------------------------------------------------------------------------
@@ -4176,6 +4267,30 @@ pub unsafe extern "win64" fn CreateIoCompletionPort(
     completion_key: usize,
     _concurrent_threads: u32,
 ) -> HANDLE {
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    if file_handle.is_null() {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return std::ptr::null_mut();
+    }
+    if file_handle == INVALID_HANDLE_VALUE {
+        if !existing_port.is_null() {
+            set_err(err::ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
+        set_err(0);
+        return handles::insert(std::sync::Arc::new(IoCompletionPort::new()));
+    }
+    // On Windows, regular disk files must be opened with FILE_FLAG_OVERLAPPED to associate with an IOCP.
+    if let Some(f) = get_file(file_handle) {
+        if f.kind == FileKind::Disk && (f.flags & FILE_FLAG_OVERLAPPED) == 0 {
+            set_err(err::ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
+    }
+    let Some(binding) = lookup_io_completion_binding(file_handle) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return std::ptr::null_mut();
+    };
     let (port_handle, iocp) = if !existing_port.is_null() {
         let Some(p) = handles::get_as::<IoCompletionPort>(existing_port) else {
             set_err(err::ERROR_INVALID_HANDLE);
@@ -4188,22 +4303,14 @@ pub unsafe extern "win64" fn CreateIoCompletionPort(
         let h = handles::insert(p2);
         (h, p)
     };
-    if !file_handle.is_null() && file_handle != INVALID_HANDLE_VALUE {
-        let Some(binding) = lookup_io_completion_binding(file_handle) else {
-            if existing_port.is_null() {
-                handles::close(port_handle);
-            }
-            set_err(err::ERROR_INVALID_HANDLE);
-            return std::ptr::null_mut();
-        };
-        if let Err(e) = binding.bind_iocp(iocp, completion_key) {
-            if existing_port.is_null() {
-                handles::close(port_handle);
-            }
-            set_err(e);
-            return std::ptr::null_mut();
+    if let Err(e) = binding.bind_iocp(iocp, completion_key) {
+        if existing_port.is_null() {
+            handles::close(port_handle);
         }
+        set_err(e);
+        return std::ptr::null_mut();
     }
+    set_err(0);
     port_handle
 }
 
@@ -4382,34 +4489,71 @@ pub unsafe extern "win64" fn CreateSymbolicLinkW(link: LPCWSTR, target: LPCWSTR,
     }
 }
 
+fn full_path_preserving_trailing_sep(raw: &str) -> String {
+    let trailing = raw.ends_with('\\') || raw.ends_with('/');
+    let mut full = path::absolute(raw);
+    if trailing && !full.ends_with('\\') {
+        full.push('\\');
+    }
+    full
+}
+
 pub unsafe extern "win64" fn GetFullPathNameW(name: LPCWSTR, cap: u32, buf: *mut u16, file_part: *mut *mut u16) -> u32 {
-    let full = path::absolute(&from_wide(name));
+    if name.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let raw = from_wide(name);
+    if raw.is_empty() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let full = full_path_preserving_trailing_sep(&raw);
     let w = to_wide(&full);
     if w.len() as u32 + 1 > cap {
         return w.len() as u32 + 1;
     }
+    if buf.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     std::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len());
-    *buf.add(w.len()) = 0;
+    std::ptr::write_unaligned(buf.add(w.len()), 0u16);
     if !file_part.is_null() {
-        *file_part = match w.iter().rposition(|&c| c == b'\\' as u16) {
+        let fp = match w.iter().rposition(|&c| c == b'\\' as u16) {
             Some(i) if i + 1 < w.len() => buf.add(i + 1),
             _ => std::ptr::null_mut(),
         };
+        std::ptr::write_unaligned(file_part, fp);
     }
     w.len() as u32
 }
 
 pub unsafe extern "win64" fn GetFullPathNameA(name: LPCSTR, cap: u32, buf: *mut u8, file_part: *mut *mut u8) -> u32 {
-    let full = path::absolute(&from_ansi(name));
+    if name.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let raw = from_ansi(name);
+    if raw.is_empty() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let full = full_path_preserving_trailing_sep(&raw);
     if full.len() as u32 + 1 > cap {
         return full.len() as u32 + 1;
     }
+    if buf.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     write_ansi_buf(&full, buf, cap as usize);
     if !file_part.is_null() {
-        *file_part = match full.rfind('\\') {
+        let fp = match full.rfind('\\') {
             Some(i) if i + 1 < full.len() => buf.add(i + 1),
             _ => std::ptr::null_mut(),
         };
+        std::ptr::write_unaligned(file_part, fp);
     }
     full.len() as u32
 }
@@ -13496,6 +13640,152 @@ mod tests {
             assert!(!n4.is_null());
             assert_eq!(teb::last_error(), 0);
             assert_eq!(crate::kernel32::threads::CloseHandle(n4), TRUE);
+        }
+    }
+
+    #[test]
+    fn create_file2_iocp_final_path_and_full_path_conformance() {
+        #[repr(C)]
+        struct CreateFile2Params {
+            dw_size: u32,
+            dw_file_attributes: u32,
+            dw_file_flags: u32,
+            dw_security_qos_flags: u32,
+            lp_security_attributes: *mut c_void,
+            h_template_file: HANDLE,
+        }
+        #[repr(C)]
+        struct SecAttr {
+            n_length: u32,
+            _pad: u32,
+            sec_desc: *mut c_void,
+            b_inherit_handle: BOOL,
+        }
+
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+
+        crate::path::add_mount("U:\\", std::path::Path::new("/"));
+        let tmp = std::env::temp_dir().join(format!("win32_rt_cf2_conformance_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let win_str = format!("U:{}", tmp.to_string_lossy().replace('/', "\\"));
+        let win_w = to_wide_z(&win_str);
+
+        unsafe {
+            // CreateIoCompletionPort rejects NULL file handle and INVALID_HANDLE_VALUE + existing port.
+            assert!(CreateIoCompletionPort(std::ptr::null_mut(), std::ptr::null_mut(), 0, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            let port = CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1);
+            assert!(!port.is_null());
+            assert!(CreateIoCompletionPort(INVALID_HANDLE_VALUE, port, 0, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            // CreateFile2 rejects dwSize < 32.
+            let bad_params = CreateFile2Params {
+                dw_size: 16,
+                dw_file_attributes: 0,
+                dw_file_flags: 0,
+                dw_security_qos_flags: 0,
+                lp_security_attributes: std::ptr::null_mut(),
+                h_template_file: std::ptr::null_mut(),
+            };
+            assert_eq!(
+                CreateFile2(win_w.as_ptr(), GENERIC_READ | GENERIC_WRITE, 7, CREATE_ALWAYS, &bad_params as *const _ as *const u32),
+                INVALID_HANDLE_VALUE
+            );
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            // Putting FILE_FLAG_OVERLAPPED in dwFileAttributes (wrong field!) must NOT enable overlapped mode.
+            let wrong_field = CreateFile2Params {
+                dw_size: std::mem::size_of::<CreateFile2Params>() as u32,
+                dw_file_attributes: FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE,
+                dw_file_flags: FILE_ATTRIBUTE_NORMAL,
+                dw_security_qos_flags: 0,
+                lp_security_attributes: std::ptr::null_mut(),
+                h_template_file: std::ptr::null_mut(),
+            };
+            let h_sync = CreateFile2(win_w.as_ptr(), GENERIC_READ | GENERIC_WRITE, 7, CREATE_ALWAYS, &wrong_field as *const _ as *const u32);
+            assert_ne!(h_sync, INVALID_HANDLE_VALUE);
+            assert!(CreateIoCompletionPort(h_sync, port, 1, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(crate::kernel32::threads::CloseHandle(h_sync), TRUE);
+            assert!(tmp.exists(), "FILE_FLAG_DELETE_ON_CLOSE in dwFileAttributes must be ignored");
+
+            // Putting flags in dwFileFlags + bInheritHandle in lpSecurityAttributes works.
+            let mut sa = SecAttr {
+                n_length: std::mem::size_of::<SecAttr>() as u32,
+                _pad: 0,
+                sec_desc: std::ptr::null_mut(),
+                b_inherit_handle: TRUE,
+            };
+            let good_params = CreateFile2Params {
+                dw_size: std::mem::size_of::<CreateFile2Params>() as u32,
+                dw_file_attributes: FILE_ATTRIBUTE_NORMAL,
+                dw_file_flags: FILE_FLAG_OVERLAPPED | FILE_FLAG_DELETE_ON_CLOSE,
+                dw_security_qos_flags: 0,
+                lp_security_attributes: &mut sa as *mut _ as *mut c_void,
+                h_template_file: std::ptr::null_mut(),
+            };
+            let h_ov = CreateFile2(win_w.as_ptr(), GENERIC_READ | GENERIC_WRITE, 7, CREATE_ALWAYS, &good_params as *const _ as *const u32);
+            assert_ne!(h_ov, INVALID_HANDLE_VALUE);
+            assert_eq!(handles::get_flags(h_ov), Some(handles::HANDLE_FLAG_INHERIT));
+            assert_eq!(CreateIoCompletionPort(h_ov, port, 0x42, 0), port);
+
+            // GetFinalPathNameByHandleW/A: VOLUME_NAME_DOS/GUID/NT/NONE, invalid flags, and short buffer semantics.
+            assert_eq!(GetFinalPathNameByHandleW(h_ov, std::ptr::null_mut(), 0, 0x3), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            let expected_dos = format!("\\\\?\\{}", path::absolute(&win_str));
+            let expected_guid = format!(
+                "\\\\?\\Volume{{00000000-0000-0000-0000-000000000001}}\\{}",
+                path::absolute(&win_str)[2..].trim_start_matches('\\')
+            );
+            let expected_nt = path::win32_to_nt_device_path(&path::absolute(&win_str));
+            let expected_none = path::absolute(&win_str)[2..].to_string();
+
+            let mut wbuf = [0x1111u16; 512];
+            assert_eq!(GetFinalPathNameByHandleW(h_ov, std::ptr::null_mut(), 0, 0), expected_dos.encode_utf16().count() as u32 + 1);
+            assert_eq!(teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
+            let n_dos = GetFinalPathNameByHandleW(h_ov, wbuf.as_mut_ptr(), wbuf.len() as u32, 0);
+            assert_eq!(String::from_utf16_lossy(&wbuf[..n_dos as usize]), expected_dos);
+
+            let n_guid = GetFinalPathNameByHandleW(h_ov, wbuf.as_mut_ptr(), wbuf.len() as u32, 1);
+            assert_eq!(String::from_utf16_lossy(&wbuf[..n_guid as usize]), expected_guid);
+
+            let n_nt = GetFinalPathNameByHandleW(h_ov, wbuf.as_mut_ptr(), wbuf.len() as u32, 2);
+            assert_eq!(String::from_utf16_lossy(&wbuf[..n_nt as usize]), expected_nt);
+
+            let n_none = GetFinalPathNameByHandleW(h_ov, wbuf.as_mut_ptr(), wbuf.len() as u32, 4);
+            assert_eq!(String::from_utf16_lossy(&wbuf[..n_none as usize]), expected_none);
+
+            let mut abuf = [0x11u8; 512];
+            assert_eq!(GetFinalPathNameByHandleA(h_ov, abuf.as_mut_ptr(), expected_dos.len() as u32, 0), expected_dos.len() as u32);
+            assert_eq!(teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
+            assert_eq!(abuf[0], 0x11, "short buffer must remain unmodified");
+            let na = GetFinalPathNameByHandleA(h_ov, abuf.as_mut_ptr(), abuf.len() as u32, 0);
+            assert_eq!(std::str::from_utf8(&abuf[..na as usize]).unwrap(), expected_dos);
+
+            assert_eq!(crate::kernel32::threads::CloseHandle(h_ov), TRUE);
+            assert_eq!(crate::kernel32::threads::CloseHandle(port), TRUE);
+            assert!(!tmp.exists(), "FILE_FLAG_DELETE_ON_CLOSE in dwFileFlags must unlink on close");
+
+            // GetFullPathNameW/A: NULL/empty returns 0; trailing separator is preserved with file_part == NULL.
+            let empty_w = [0u16];
+            assert_eq!(GetFullPathNameW(std::ptr::null(), 512, wbuf.as_mut_ptr(), std::ptr::null_mut()), 0);
+            assert_eq!(GetFullPathNameW(empty_w.as_ptr(), 512, wbuf.as_mut_ptr(), std::ptr::null_mut()), 0);
+
+            let dir_w = to_wide_z("C:\\Alpha\\Beta\\");
+            let mut fp_w: *mut u16 = 0xDEADusize as *mut u16;
+            let n_dir = GetFullPathNameW(dir_w.as_ptr(), wbuf.len() as u32, wbuf.as_mut_ptr(), &mut fp_w);
+            assert_eq!(String::from_utf16_lossy(&wbuf[..n_dir as usize]), "C:\\Alpha\\Beta\\");
+            assert!(fp_w.is_null(), "trailing backslash must set file_part to NULL");
+
+            let file_a = c"C:\\Alpha\\Beta\\file.txt";
+            let mut fp_a: *mut u8 = std::ptr::null_mut();
+            let n_fa = GetFullPathNameA(file_a.as_ptr() as *const u8, abuf.len() as u32, abuf.as_mut_ptr(), &mut fp_a);
+            assert_eq!(std::str::from_utf8(&abuf[..n_fa as usize]).unwrap(), "C:\\Alpha\\Beta\\file.txt");
+            assert_eq!(from_ansi(fp_a), "file.txt");
         }
     }
 }

@@ -2452,26 +2452,6 @@ pub unsafe extern "win64" fn ZwRaiseException(
     )
 }
 
-unsafe fn object_attributes_raw_name(obj_attr: *const c_void) -> Option<String> {
-    if obj_attr.is_null() {
-        return None;
-    }
-    let name_ptr = std::ptr::read_unaligned((obj_attr as *const u8).add(16) as *const *const UNICODE_STRING);
-    if name_ptr.is_null() {
-        return None;
-    }
-    let us = std::ptr::read_unaligned(name_ptr);
-    if us.buf.is_null() || us.len == 0 {
-        return None;
-    }
-    let words = (us.len as usize) / 2;
-    let mut tmp = Vec::with_capacity(words);
-    for i in 0..words {
-        tmp.push(std::ptr::read_unaligned(us.buf.add(i)));
-    }
-    Some(String::from_utf16_lossy(&tmp))
-}
-
 fn nt_path_to_win32(nt: &str) -> String {
     if let Some(win) = crate::path::nt_device_path_to_win32(nt) {
         return win;
@@ -2482,6 +2462,65 @@ fn nt_path_to_win32(nt: &str) -> String {
         .or_else(|| nt.strip_prefix("\\\\?\\"))
         .unwrap_or(nt);
     crate::path::nt_device_path_to_win32(stripped).unwrap_or_else(|| stripped.to_string())
+}
+
+unsafe fn resolve_nt_file_path(obj_attr: *const c_void) -> Result<String, NTSTATUS> {
+    if obj_attr.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let root_dir = std::ptr::read_unaligned((obj_attr as *const u8).add(8) as *const HANDLE);
+    let name_ptr = std::ptr::read_unaligned((obj_attr as *const u8).add(16) as *const *const UNICODE_STRING);
+    if name_ptr.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let us = std::ptr::read_unaligned(name_ptr);
+    let raw = if us.len == 0 {
+        String::new()
+    } else if us.buf.is_null() {
+        return Err(STATUS_INVALID_PARAMETER);
+    } else {
+        let words = (us.len as usize) / 2;
+        let mut tmp = Vec::with_capacity(words);
+        for i in 0..words {
+            tmp.push(std::ptr::read_unaligned(us.buf.add(i)));
+        }
+        String::from_utf16_lossy(&tmp)
+    };
+    if !root_dir.is_null() {
+        let Some((root_win, is_dir)) = crate::kernel32::file::file_win_path(root_dir) else {
+            return Err(STATUS_INVALID_HANDLE);
+        };
+        if raw.starts_with('\\') {
+            return Err(STATUS_OBJECT_NAME_INVALID);
+        }
+        if raw.is_empty() {
+            return Ok(root_win);
+        }
+        if !is_dir {
+            return Err(STATUS_NOT_A_DIRECTORY);
+        }
+        return Ok(format!("{}\\{}", root_win.trim_end_matches('\\'), raw));
+    }
+    if raw.is_empty() {
+        return Err(STATUS_OBJECT_NAME_INVALID);
+    }
+    Ok(nt_path_to_win32(&raw))
+}
+
+fn win32_file_err_to_ntstatus(e: u32) -> NTSTATUS {
+    match e {
+        err::ERROR_FILE_NOT_FOUND => STATUS_OBJECT_NAME_NOT_FOUND,
+        err::ERROR_PATH_NOT_FOUND => STATUS_OBJECT_PATH_NOT_FOUND,
+        err::ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED,
+        err::ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE,
+        err::ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER,
+        err::ERROR_ALREADY_EXISTS | err::ERROR_FILE_EXISTS => STATUS_OBJECT_NAME_COLLISION,
+        err::ERROR_HANDLE_EOF => STATUS_END_OF_FILE,
+        err::ERROR_NOACCESS => STATUS_ACCESS_VIOLATION,
+        err::ERROR_INVALID_NAME => STATUS_OBJECT_NAME_INVALID,
+        err::ERROR_BROKEN_PIPE => 0xC000_014Bu32 as i32, // STATUS_PIPE_BROKEN
+        _ => STATUS_UNSUCCESSFUL,
+    }
 }
 
 pub unsafe extern "win64" fn NtCreateFile(
@@ -2497,56 +2536,121 @@ pub unsafe extern "win64" fn NtCreateFile(
     _ea_buffer: *mut c_void,
     _ea_length: u32,
 ) -> NTSTATUS {
-    if file_handle.is_null() || object_attributes.is_null() {
+    const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
+    const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
+    const FILE_DELETE_ON_CLOSE: u32 = 0x0000_1000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+    if file_handle.is_null() || object_attributes.is_null() || io_status_block.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(raw) = object_attributes_raw_name(object_attributes) else {
+    std::ptr::write_unaligned(file_handle, std::ptr::null_mut());
+    if create_disposition > 5 {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (create_options & FILE_DIRECTORY_FILE) != 0 && (create_options & FILE_NON_DIRECTORY_FILE) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let win_path = match resolve_nt_file_path(object_attributes) {
+        Ok(p) => p,
+        Err(st) => {
+            std::ptr::write_unaligned(io_status_block as *mut i32, st);
+            std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, 0);
+            return st;
+        }
     };
-    let win_path = nt_path_to_win32(&raw);
+    let host_meta = crate::path::to_host(&win_path).and_then(|hp| std::fs::metadata(&hp).ok().map(|m| (hp, m)));
+    let existed_before = host_meta.is_some();
+    if let Some((_, ref meta)) = host_meta {
+        if meta.is_dir() && (create_options & FILE_NON_DIRECTORY_FILE) != 0 {
+            std::ptr::write_unaligned(io_status_block as *mut i32, STATUS_FILE_IS_A_DIRECTORY);
+            std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, 0);
+            return STATUS_FILE_IS_A_DIRECTORY;
+        }
+        if !meta.is_dir() && (create_options & FILE_DIRECTORY_FILE) != 0 {
+            std::ptr::write_unaligned(io_status_block as *mut i32, STATUS_NOT_A_DIRECTORY);
+            std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, 0);
+            return STATUS_NOT_A_DIRECTORY;
+        }
+    } else if (create_options & FILE_DIRECTORY_FILE) != 0 && matches!(create_disposition, 2 | 3) {
+        if let Some(hp) = crate::path::to_host(&win_path) {
+            if let Err(e) = std::fs::create_dir(&hp) {
+                let st = match e.raw_os_error() {
+                    Some(libc::ENOENT) => STATUS_OBJECT_PATH_NOT_FOUND,
+                    Some(libc::EEXIST) => STATUS_OBJECT_NAME_COLLISION,
+                    Some(libc::EACCES) | Some(libc::EPERM) => STATUS_ACCESS_DENIED,
+                    _ => STATUS_UNSUCCESSFUL,
+                };
+                std::ptr::write_unaligned(io_status_block as *mut i32, st);
+                std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, 0);
+                return st;
+            }
+        }
+    }
+
     let wpath = to_wide_z(&win_path);
     // FILE_SUPERSEDE=0, FILE_OPEN=1, FILE_CREATE=2, FILE_OPEN_IF=3, FILE_OVERWRITE=4, FILE_OVERWRITE_IF=5
     let win_disp = match create_disposition {
         0 | 5 => 2, // CREATE_ALWAYS
         1 => 3,     // OPEN_EXISTING
-        2 => 1,     // CREATE_NEW
+        2 => if (create_options & FILE_DIRECTORY_FILE) != 0 && !existed_before { 3 } else { 1 }, // CREATE_NEW
         3 => 4,     // OPEN_ALWAYS
         4 => 5,     // TRUNCATE_EXISTING
-        _ => 3,
+        _ => unreachable!(),
     };
-    // FILE_DIRECTORY_FILE = 0x01 -> FILE_FLAG_BACKUP_SEMANTICS = 0x0200_0000
-    let flags = file_attributes | if create_options & 0x1 != 0 { 0x0200_0000 } else { 0 };
+    let mut flags = file_attributes & 0x0000_FFFF;
+    if (create_options & FILE_DIRECTORY_FILE) != 0 || host_meta.as_ref().is_some_and(|(_, m)| m.is_dir()) {
+        flags |= FILE_FLAG_BACKUP_SEMANTICS;
+    }
+    if (create_options & FILE_DELETE_ON_CLOSE) != 0 {
+        flags |= FILE_FLAG_DELETE_ON_CLOSE;
+    }
+    #[repr(C)]
+    struct SecAttr {
+        n_length: u32,
+        _pad: u32,
+        sec_desc: *mut c_void,
+        b_inherit_handle: BOOL,
+    }
+    let mut sa = SecAttr {
+        n_length: std::mem::size_of::<SecAttr>() as u32,
+        _pad: 0,
+        sec_desc: std::ptr::null_mut(),
+        b_inherit_handle: if (object_attributes_flags(object_attributes) & OBJ_INHERIT) != 0 {
+            TRUE
+        } else {
+            FALSE
+        },
+    };
     let h = crate::kernel32::file::CreateFileW(
         wpath.as_ptr(),
         desired_access,
         share_access,
-        std::ptr::null_mut(),
+        &mut sa as *mut _ as *mut c_void,
         win_disp,
         flags,
         std::ptr::null_mut(),
     );
     if h == INVALID_HANDLE_VALUE || h.is_null() {
-        let e = teb::last_error();
-        let st = match e {
-            err::ERROR_FILE_NOT_FOUND => 0xC000_0034u32 as i32, // STATUS_OBJECT_NAME_NOT_FOUND
-            err::ERROR_PATH_NOT_FOUND => 0xC000_003Au32 as i32, // STATUS_OBJECT_PATH_NOT_FOUND
-            err::ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED,
-            err::ERROR_ALREADY_EXISTS | err::ERROR_FILE_EXISTS => 0xC000_0035u32 as i32, // STATUS_OBJECT_NAME_COLLISION
-            _ => 0xC000_0001u32 as i32, // STATUS_UNSUCCESSFUL
-        };
-        if !io_status_block.is_null() {
-            std::ptr::write_unaligned(io_status_block as *mut i32, st);
-            std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, 0);
-        }
+        let st = win32_file_err_to_ntstatus(teb::last_error());
+        std::ptr::write_unaligned(io_status_block as *mut i32, st);
+        std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, 0);
         return st;
     }
     std::ptr::write_unaligned(file_handle, h);
-    if !io_status_block.is_null() {
-        std::ptr::write_unaligned(io_status_block as *mut i32, STATUS_SUCCESS);
-        // FILE_OPENED = 1, FILE_CREATED = 2
-        let info: usize = if create_disposition == 2 { 2 } else { 1 };
-        std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, info);
-    }
+    // FILE_SUPERSEDED=0, FILE_OPENED=1, FILE_CREATED=2, FILE_OVERWRITTEN=3
+    let info: usize = match create_disposition {
+        0 => if existed_before { 0 } else { 2 },
+        1 => 1,
+        2 => 2,
+        3 => if existed_before { 1 } else { 2 },
+        4 => 3,
+        5 => if existed_before { 3 } else { 2 },
+        _ => 1,
+    };
+    std::ptr::write_unaligned(io_status_block as *mut i32, STATUS_SUCCESS);
+    std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, info);
     STATUS_SUCCESS
 }
 
@@ -2619,17 +2723,17 @@ pub unsafe extern "win64" fn NtQueryAttributesFile(
     if object_attributes.is_null() || file_info.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(raw) = object_attributes_raw_name(object_attributes) else {
-        return STATUS_INVALID_PARAMETER;
+    let win_path = match resolve_nt_file_path(object_attributes) {
+        Ok(p) => p,
+        Err(st) => return st,
     };
-    let win_path = nt_path_to_win32(&raw);
     let mut wide: Vec<u16> = win_path.encode_utf16().collect();
     wide.push(0);
     // WIN32_FILE_ATTRIBUTE_DATA is 36 bytes:
     // +0 attrs(u32), +4 creation(u64), +12 access(u64), +20 write(u64), +28 size_hi(u32), +32 size_lo(u32)
     let mut fad = [0u8; 36];
     if crate::kernel32::file::GetFileAttributesExW(wide.as_ptr(), 0, fad.as_mut_ptr()) == 0 {
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        return win32_file_err_to_ntstatus(teb::last_error());
     }
     let attrs = u32::from_le_bytes(fad[0..4].try_into().unwrap());
     let creation = u64::from_le_bytes(fad[4..12].try_into().unwrap());
@@ -2658,15 +2762,15 @@ pub unsafe extern "win64" fn NtQueryFullAttributesFile(
     if object_attributes.is_null() || file_info.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(raw) = object_attributes_raw_name(object_attributes) else {
-        return STATUS_INVALID_PARAMETER;
+    let win_path = match resolve_nt_file_path(object_attributes) {
+        Ok(p) => p,
+        Err(st) => return st,
     };
-    let win_path = nt_path_to_win32(&raw);
     let mut wide: Vec<u16> = win_path.encode_utf16().collect();
     wide.push(0);
     let mut fad = [0u8; 36];
     if crate::kernel32::file::GetFileAttributesExW(wide.as_ptr(), 0, fad.as_mut_ptr()) == 0 {
-        return STATUS_OBJECT_NAME_NOT_FOUND;
+        return win32_file_err_to_ntstatus(teb::last_error());
     }
     let attrs = u32::from_le_bytes(fad[0..4].try_into().unwrap());
     let creation = u64::from_le_bytes(fad[4..12].try_into().unwrap());
@@ -2988,7 +3092,7 @@ pub unsafe extern "win64" fn ZwCreateEvent(
 
 pub unsafe extern "win64" fn NtReadFile(
     file: HANDLE,
-    _event: HANDLE,
+    event: HANDLE,
     _apc_routine: *const c_void,
     _apc_ctx: *mut c_void,
     io_status_block: *mut u8,
@@ -2997,6 +3101,23 @@ pub unsafe extern "win64" fn NtReadFile(
     byte_offset: *const i64,
     _key: *const u32,
 ) -> NTSTATUS {
+    const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
+    if io_status_block.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let ev = if !event.is_null() {
+        let Some(e) = crate::handles::get_as::<crate::handles::Event>(event) else {
+            return if crate::handles::get(event).is_some() {
+                STATUS_OBJECT_TYPE_MISMATCH
+            } else {
+                STATUS_INVALID_HANDLE
+            };
+        };
+        e.reset();
+        Some(e)
+    } else {
+        None
+    };
     let mut ov: crate::kernel32::file::OVERLAPPED = std::mem::zeroed();
     let ov_ptr = if !byte_offset.is_null() {
         let off = std::ptr::read_unaligned(byte_offset);
@@ -3004,8 +3125,10 @@ pub unsafe extern "win64" fn NtReadFile(
             ov.offset = off as u32;
             ov.offset_high = (off as u64 >> 32) as u32;
             &mut ov as *mut _
-        } else {
+        } else if off == FILE_USE_FILE_POINTER_POSITION {
             std::ptr::null_mut()
+        } else {
+            return STATUS_INVALID_PARAMETER;
         }
     } else {
         std::ptr::null_mut()
@@ -3013,16 +3136,15 @@ pub unsafe extern "win64" fn NtReadFile(
     let mut got: u32 = 0;
     let ok = crate::kernel32::file::ReadFile(file, buffer, length, &mut got, ov_ptr);
     let st = if ok != 0 {
+        if let Some(e) = ev {
+            e.set();
+        }
         STATUS_SUCCESS
-    } else if crate::teb::last_error() == err::ERROR_HANDLE_EOF {
-        0xC000_0011u32 as i32 // STATUS_END_OF_FILE
     } else {
-        STATUS_INVALID_HANDLE
+        win32_file_err_to_ntstatus(teb::last_error())
     };
-    if !io_status_block.is_null() {
-        std::ptr::write_unaligned(io_status_block as *mut i32, st);
-        std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, got as usize);
-    }
+    std::ptr::write_unaligned(io_status_block as *mut i32, st);
+    std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, got as usize);
     st
 }
 
@@ -3042,7 +3164,7 @@ pub unsafe extern "win64" fn ZwReadFile(
 
 pub unsafe extern "win64" fn NtWriteFile(
     file: HANDLE,
-    _event: HANDLE,
+    event: HANDLE,
     _apc_routine: *const c_void,
     _apc_ctx: *mut c_void,
     io_status_block: *mut u8,
@@ -3051,6 +3173,24 @@ pub unsafe extern "win64" fn NtWriteFile(
     byte_offset: *const i64,
     _key: *const u32,
 ) -> NTSTATUS {
+    const FILE_WRITE_TO_END_OF_FILE: i64 = -1;
+    const FILE_USE_FILE_POINTER_POSITION: i64 = -2;
+    if io_status_block.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let ev = if !event.is_null() {
+        let Some(e) = crate::handles::get_as::<crate::handles::Event>(event) else {
+            return if crate::handles::get(event).is_some() {
+                STATUS_OBJECT_TYPE_MISMATCH
+            } else {
+                STATUS_INVALID_HANDLE
+            };
+        };
+        e.reset();
+        Some(e)
+    } else {
+        None
+    };
     let mut ov: crate::kernel32::file::OVERLAPPED = std::mem::zeroed();
     let ov_ptr = if !byte_offset.is_null() {
         let off = std::ptr::read_unaligned(byte_offset);
@@ -3058,19 +3198,30 @@ pub unsafe extern "win64" fn NtWriteFile(
             ov.offset = off as u32;
             ov.offset_high = (off as u64 >> 32) as u32;
             &mut ov as *mut _
-        } else {
+        } else if off == FILE_WRITE_TO_END_OF_FILE {
+            ov.offset = u32::MAX;
+            ov.offset_high = u32::MAX;
+            &mut ov as *mut _
+        } else if off == FILE_USE_FILE_POINTER_POSITION {
             std::ptr::null_mut()
+        } else {
+            return STATUS_INVALID_PARAMETER;
         }
     } else {
         std::ptr::null_mut()
     };
     let mut wrote: u32 = 0;
     let ok = crate::kernel32::file::WriteFile(file, buffer, length, &mut wrote, ov_ptr);
-    let st = if ok != 0 { STATUS_SUCCESS } else { STATUS_INVALID_HANDLE };
-    if !io_status_block.is_null() {
-        std::ptr::write_unaligned(io_status_block as *mut i32, st);
-        std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, wrote as usize);
-    }
+    let st = if ok != 0 {
+        if let Some(e) = ev {
+            e.set();
+        }
+        STATUS_SUCCESS
+    } else {
+        win32_file_err_to_ntstatus(teb::last_error())
+    };
+    std::ptr::write_unaligned(io_status_block as *mut i32, st);
+    std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, wrote as usize);
     st
 }
 
@@ -4426,5 +4577,144 @@ mod tests {
             rel_sz = 0;
             assert_eq!(NtFreeVirtualMemory(cur, &mut rel_base, &mut rel_sz, MEM_RELEASE), STATUS_MEMORY_NOT_ALLOCATED);
         }
+    }
+
+    #[test]
+    fn nt_file_root_dir_dispositions_offsets_and_event_semantics() {
+        #[repr(C)]
+        struct ObjAttr {
+            length: u32,
+            _pad0: u32,
+            root_dir: HANDLE,
+            object_name: *const UNICODE_STRING,
+            attributes: u32,
+            _pad1: u32,
+            sec_desc: *mut c_void,
+            sec_qos: *mut c_void,
+        }
+
+        crate::path::add_mount("U:\\", std::path::Path::new("/"));
+        let dir = std::env::temp_dir().join(format!("win32_rt_ntfile_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir_win = format!("\\??\\U:{}", dir.to_string_lossy().replace('/', "\\"));
+        let dir_w = to_wide_z(&dir_win);
+        let dir_us = UNICODE_STRING {
+            len: ((dir_w.len() - 1) * 2) as u16,
+            max: (dir_w.len() * 2) as u16,
+            buf: dir_w.as_ptr() as *mut u16,
+        };
+        let oa_dir = ObjAttr {
+            length: std::mem::size_of::<ObjAttr>() as u32,
+            _pad0: 0,
+            root_dir: std::ptr::null_mut(),
+            object_name: &dir_us,
+            attributes: 0,
+            _pad1: 0,
+            sec_desc: std::ptr::null_mut(),
+            sec_qos: std::ptr::null_mut(),
+        };
+
+        unsafe {
+            let mut iosb = [0u8; 16];
+            let mut hdir: HANDLE = std::ptr::null_mut();
+            // Opening a directory with FILE_NON_DIRECTORY_FILE fails with STATUS_FILE_IS_A_DIRECTORY.
+            assert_eq!(
+                NtCreateFile(&mut hdir, 0x8010_0000, &oa_dir as *const _ as *const c_void, iosb.as_mut_ptr(), std::ptr::null(), 0, 7, 1, 0x40, std::ptr::null_mut(), 0),
+                STATUS_FILE_IS_A_DIRECTORY
+            );
+            assert!(hdir.is_null());
+
+            // Opening a directory with FILE_DIRECTORY_FILE succeeds with FILE_OPENED (1).
+            assert_eq!(
+                NtCreateFile(&mut hdir, 0x8010_0000, &oa_dir as *const _ as *const c_void, iosb.as_mut_ptr(), std::ptr::null(), 0, 7, 1, 0x01, std::ptr::null_mut(), 0),
+                STATUS_SUCCESS
+            );
+            assert_eq!(std::ptr::read_unaligned(iosb.as_ptr().add(8) as *const usize), 1);
+
+            // Relative create under RootDirectory: leading '\' is rejected with STATUS_OBJECT_NAME_INVALID.
+            let bad_rel_w = to_wide_z("\\child.txt");
+            let bad_rel_us = UNICODE_STRING { len: ((bad_rel_w.len() - 1) * 2) as u16, max: (bad_rel_w.len() * 2) as u16, buf: bad_rel_w.as_ptr() as *mut u16 };
+            let oa_bad_rel = ObjAttr { root_dir: hdir, object_name: &bad_rel_us, ..oa_dir };
+            let mut hfile: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                NtCreateFile(&mut hfile, 0xC010_0000, &oa_bad_rel as *const _ as *const c_void, iosb.as_mut_ptr(), std::ptr::null(), 0x80, 7, 2, 0x40, std::ptr::null_mut(), 0),
+                STATUS_OBJECT_NAME_INVALID
+            );
+
+            // Invalid create_disposition > 5 fails with STATUS_INVALID_PARAMETER.
+            let rel_w = to_wide_z("child.txt");
+            let rel_us = UNICODE_STRING { len: ((rel_w.len() - 1) * 2) as u16, max: (rel_w.len() * 2) as u16, buf: rel_w.as_ptr() as *mut u16 };
+            let oa_rel = ObjAttr { root_dir: hdir, object_name: &rel_us, attributes: OBJ_INHERIT, ..oa_dir };
+            assert_eq!(
+                NtCreateFile(&mut hfile, 0xC010_0000, &oa_rel as *const _ as *const c_void, iosb.as_mut_ptr(), std::ptr::null(), 0x80, 7, 9, 0x40, std::ptr::null_mut(), 0),
+                STATUS_INVALID_PARAMETER
+            );
+
+            // Relative FILE_OPEN_IF on new file reports FILE_CREATED (2) and applies OBJ_INHERIT.
+            assert_eq!(
+                NtCreateFile(&mut hfile, 0xC010_0000, &oa_rel as *const _ as *const c_void, iosb.as_mut_ptr(), std::ptr::null(), 0x80, 7, 3, 0x40, std::ptr::null_mut(), 0),
+                STATUS_SUCCESS
+            );
+            assert_eq!(std::ptr::read_unaligned(iosb.as_ptr().add(8) as *const usize), 2);
+            assert_eq!(crate::handles::get_flags(hfile), Some(crate::handles::HANDLE_FLAG_INHERIT));
+
+            // NtWriteFile with event + FILE_WRITE_TO_END_OF_FILE (-1) appends and signals event.
+            let ev = crate::kernel32::threads::CreateEventW(std::ptr::null_mut(), TRUE, FALSE, std::ptr::null());
+            let off0: i64 = 0;
+            assert_eq!(
+                NtWriteFile(hfile, ev, std::ptr::null(), std::ptr::null_mut(), iosb.as_mut_ptr(), b"hello".as_ptr() as *const c_void, 5, &off0, std::ptr::null()),
+                STATUS_SUCCESS
+            );
+            assert_eq!(crate::kernel32::threads::WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
+            let off_eof: i64 = -1;
+            assert_eq!(
+                NtWriteFile(hfile, ev, std::ptr::null(), std::ptr::null_mut(), iosb.as_mut_ptr(), b"-world".as_ptr() as *const c_void, 6, &off_eof, std::ptr::null()),
+                STATUS_SUCCESS
+            );
+            assert_eq!(crate::kernel32::threads::WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
+
+            // NtReadFile rejects -1 and < -2 offsets with STATUS_INVALID_PARAMETER, and reads full payload at 0.
+            let mut rbuf = [0u8; 16];
+            assert_eq!(
+                NtReadFile(hfile, std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut(), iosb.as_mut_ptr(), rbuf.as_mut_ptr() as *mut c_void, 16, &off_eof, std::ptr::null()),
+                STATUS_INVALID_PARAMETER
+            );
+            let bad_off: i64 = -5;
+            assert_eq!(
+                NtReadFile(hfile, std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut(), iosb.as_mut_ptr(), rbuf.as_mut_ptr() as *mut c_void, 16, &bad_off, std::ptr::null()),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                NtReadFile(hfile, ev, std::ptr::null(), std::ptr::null_mut(), iosb.as_mut_ptr(), rbuf.as_mut_ptr() as *mut c_void, 11, &off0, std::ptr::null()),
+                STATUS_SUCCESS
+            );
+            assert_eq!(&rbuf[..11], b"hello-world");
+
+            // NtQueryFullAttributesFile works via RootDirectory and reports STATUS_OBJECT_PATH_NOT_FOUND for missing parent.
+            let mut full_info = [0u8; 56];
+            assert_eq!(NtQueryFullAttributesFile(&oa_rel as *const _ as *const c_void, full_info.as_mut_ptr()), STATUS_SUCCESS);
+            assert_eq!(std::ptr::read_unaligned(full_info.as_ptr().add(40) as *const u64), 11);
+
+            let missing_dir_w = to_wide_z("no_such_dir\\file.txt");
+            let missing_dir_us = UNICODE_STRING { len: ((missing_dir_w.len() - 1) * 2) as u16, max: (missing_dir_w.len() * 2) as u16, buf: missing_dir_w.as_ptr() as *mut u16 };
+            let oa_missing_parent = ObjAttr { root_dir: hdir, object_name: &missing_dir_us, ..oa_dir };
+            assert_eq!(
+                NtQueryAttributesFile(&oa_missing_parent as *const _ as *const c_void, full_info.as_mut_ptr()),
+                STATUS_OBJECT_PATH_NOT_FOUND
+            );
+
+            // Opening regular file with FILE_DIRECTORY_FILE fails with STATUS_NOT_A_DIRECTORY.
+            let mut hbad: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                NtCreateFile(&mut hbad, 0x8010_0000, &oa_rel as *const _ as *const c_void, iosb.as_mut_ptr(), std::ptr::null(), 0, 7, 1, 0x01, std::ptr::null_mut(), 0),
+                STATUS_NOT_A_DIRECTORY
+            );
+
+            assert_eq!(NtClose(ev), STATUS_SUCCESS);
+            assert_eq!(NtClose(hfile), STATUS_SUCCESS);
+            assert_eq!(NtClose(hdir), STATUS_SUCCESS);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
