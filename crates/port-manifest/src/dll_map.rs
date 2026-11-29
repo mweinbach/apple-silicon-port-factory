@@ -395,6 +395,9 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "tzres.dll.mui" {
         return "tzres.dll".into();
     }
+    if n == "twain_32.dll" {
+        return "twaindsm.dll".into();
+    }
     match n.as_str() {
         "windows.applicationmodel.dll" => return "windows_applicationmodel.dll".into(),
         "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
@@ -1054,6 +1057,7 @@ mod tests {
             "resutils.dll"
         );
         assert_eq!(canonical_dll("tzres.dll.mui"), "tzres.dll");
+        assert_eq!(canonical_dll("twain_32.dll"), "twaindsm.dll");
 
         // DLLs that MUST keep their own names
         for own in [
