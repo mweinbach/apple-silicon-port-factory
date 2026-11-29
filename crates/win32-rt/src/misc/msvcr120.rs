@@ -24,6 +24,9 @@ use crate::ucrt::printf::{
     LEGACY_MSVCRT_COMPATIBILITY, LEGACY_THREE_DIGIT_EXPONENTS, __stdio_common_vsprintf_s,
     __stdio_common_vswprintf_s,
 };
+use crate::ucrt::scanf::{
+    __stdio_common_vfscanf, __stdio_common_vsscanf, __stdio_common_vswscanf,
+};
 use crate::va::win64_varargs_thunk;
 use crate::{Export, Ptr};
 
@@ -48,7 +51,8 @@ mod host_libm {
         pub fn logbf(x: f32) -> f32;
         pub fn remquo(x: f64, y: f64, quo: *mut i32) -> f64;
         pub fn remquof(x: f32, y: f32, quo: *mut i32) -> f32;
-        pub fn nexttowardf(x: f32, y: f64) -> f32;
+        pub fn scalbln(x: f64, exp: libc::c_long) -> f64;
+        pub fn scalblnf(x: f32, exp: libc::c_long) -> f32;
     }
 }
 
@@ -330,10 +334,8 @@ static DATA_TZNAME: SyncStatic<[*const u8; 2]> = SyncStatic([STR_UTC.as_ptr(), S
 static DATA_MB_CUR_MAX: AtomicI32 = AtomicI32::new(1);
 static DATA_IOB: SyncStatic<[u8; 48 * 3]> = SyncStatic([0u8; 48 * 3]);
 static DATA_MBCTYPE: [u8; 257] = [0u8; 257];
-static DATA_WCTYPE: [u16; 257] = [0u16; 257];
+static DATA_WCTYPE: [u16; 257] = super::crtdll::build_ascii_ctype_table();
 static DATA_PCTYPE: SyncStatic<*const u16> = SyncStatic(unsafe { DATA_WCTYPE.as_ptr().add(1) });
-static STR_ERR_OK: &[u8] = b"No error\0";
-static DATA_SYS_ERRLIST: SyncStatic<[*const u8; 1]> = SyncStatic([STR_ERR_OK.as_ptr()]);
 static DATA_SYS_NERR: AtomicI32 = AtomicI32::new(43);
 static DATA_BADIOINFO: SyncStatic<[u8; 64]> = SyncStatic([0u8; 64]);
 static DATA_PIOINFO: SyncStatic<[*const u8; 64]> = SyncStatic([ptr::null(); 64]);
@@ -939,8 +941,8 @@ unsafe extern "win64" fn m120_stc_is_canceling(this: *const StructuredTaskCollec
 
 unsafe extern "win64" fn m120_stc_schedule(_this: *mut StructuredTaskCollection, chore: *mut usize) {
     if !chore.is_null() {
-        // _UnrealizedChore::m_pFunction is at offset 0x08 (after vtable or first pointer)
-        let func = ptr::read_unaligned(chore);
+        // _UnrealizedChore::m_pFunction sits at offset 0x08 (after the vtable pointer at +0x00).
+        let func = ptr::read_unaligned(chore.add(1));
         if func != 0 {
             crate::call_guest8(func, chore as u64, 0, 0, 0, 0, 0, 0, 0);
         }
@@ -991,8 +993,42 @@ unsafe extern "win64" fn swprintf_s_impl(args: *const u64) -> i32 {
     __stdio_common_vswprintf_s(SECURE_FMT_OPTS, buf, count, fmt, ptr::null_mut(), va)
 }
 
+const SECURE_SCANF_OPT: u64 = 1; // _CRT_INTERNAL_SCANF_SECURECRT
+
+unsafe extern "win64" fn scanf_s_impl(args: *const u64) -> i32 {
+    let fmt = ptr::read_unaligned(args) as usize as *const u8;
+    let va = args.add(1) as *const u8;
+    let stdin = crate::ucrt::stdio::__acrt_iob_func(0);
+    __stdio_common_vfscanf(SECURE_SCANF_OPT, stdin, fmt, ptr::null_mut(), va)
+}
+
+unsafe extern "win64" fn fscanf_s_impl(args: *const u64) -> i32 {
+    let stream = ptr::read_unaligned(args) as usize as *mut c_void;
+    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u8;
+    let va = args.add(2) as *const u8;
+    __stdio_common_vfscanf(SECURE_SCANF_OPT, stream.cast(), fmt, ptr::null_mut(), va)
+}
+
+unsafe extern "win64" fn sscanf_s_impl(args: *const u64) -> i32 {
+    let buf = ptr::read_unaligned(args) as usize as *const u8;
+    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u8;
+    let va = args.add(2) as *const u8;
+    __stdio_common_vsscanf(SECURE_SCANF_OPT, buf, usize::MAX, fmt, ptr::null_mut(), va)
+}
+
+unsafe extern "win64" fn swscanf_s_impl(args: *const u64) -> i32 {
+    let buf = ptr::read_unaligned(args) as usize as *const u16;
+    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u16;
+    let va = args.add(2) as *const u8;
+    __stdio_common_vswscanf(SECURE_SCANF_OPT, buf, usize::MAX, fmt, ptr::null_mut(), va)
+}
+
 win64_varargs_thunk!(sprintf_s => sprintf_s_impl);
 win64_varargs_thunk!(swprintf_s => swprintf_s_impl);
+win64_varargs_thunk!(scanf_s => scanf_s_impl);
+win64_varargs_thunk!(fscanf_s => fscanf_s_impl);
+win64_varargs_thunk!(sscanf_s => sscanf_s_impl);
+win64_varargs_thunk!(swscanf_s => swscanf_s_impl);
 
 unsafe extern "win64" fn m120_vsprintf_s(
     buf: *mut u8,
@@ -1162,7 +1198,23 @@ crate::win64_bridge!(fn m120_fdimf(f32, f32) -> f32);
 unsafe extern "win64" fn m120_logbf(x: f32) -> f32 { host_libm::logbf(x) }
 crate::win64_bridge!(fn m120_logbf(f32) -> f32);
 
-unsafe extern "win64" fn m120_nexttowardf(x: f32, y: f64) -> f32 { host_libm::nexttowardf(x, y) }
+unsafe extern "win64" fn m120_nexttowardf(x: f32, y: f64) -> f32 {
+    if x.is_nan() {
+        return x;
+    }
+    if y.is_nan() {
+        return y as f32;
+    }
+    let xd = x as f64;
+    if xd == y {
+        return y as f32;
+    }
+    if xd < y {
+        x.next_up()
+    } else {
+        x.next_down()
+    }
+}
 crate::win64_bridge!(fn m120_nexttowardf(f32, f64) -> f32);
 
 unsafe extern "win64" fn m120_remquo(x: f64, y: f64, quo: *mut i32) -> f64 {
@@ -1186,12 +1238,12 @@ unsafe extern "win64" fn m120_remquof(x: f32, y: f32, quo: *mut i32) -> f32 {
 crate::win64_bridge!(fn m120_remquof(f32, f32, *mut i32) -> f32);
 
 unsafe extern "win64" fn m120_scalbln(x: f64, exp: i32) -> f64 {
-    x * (exp as f64).exp2()
+    host_libm::scalbln(x, exp as libc::c_long)
 }
 crate::win64_bridge!(fn m120_scalbln(f64, i32) -> f64);
 
 unsafe extern "win64" fn m120_scalblnf(x: f32, exp: i32) -> f32 {
-    x * (exp as f32).exp2()
+    host_libm::scalblnf(x, exp as libc::c_long)
 }
 crate::win64_bridge!(fn m120_scalblnf(f32, i32) -> f32);
 
@@ -1320,7 +1372,7 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "_pwctype", ptr: Ptr(&DATA_PCTYPE as *const _ as *const ()) },
     Export { name: "_wctype", ptr: Ptr(DATA_WCTYPE.as_ptr() as *const ()) },
     Export { name: "_mbctype", ptr: Ptr(DATA_MBCTYPE.as_ptr() as *const ()) },
-    Export { name: "_sys_errlist", ptr: Ptr(&DATA_SYS_ERRLIST as *const _ as *const ()) },
+    Export { name: "_sys_errlist", ptr: Ptr(&super::crtdll::SYS_ERRLIST_43 as *const _ as *const ()) },
     Export { name: "_sys_nerr", ptr: Ptr(&DATA_SYS_NERR as *const AtomicI32 as *const ()) },
     Export { name: "__badioinfo", ptr: Ptr(&DATA_BADIOINFO as *const _ as *const ()) },
     Export { name: "__pioinfo", ptr: Ptr(&DATA_PIOINFO as *const _ as *const ()) },
@@ -1430,10 +1482,6 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "fprintf_s", ptr: Ptr(super::crtdll::fprintf as *const ()) },
     Export { name: "wprintf_s", ptr: Ptr(super::crtdll::wprintf as *const ()) },
     Export { name: "fwprintf_s", ptr: Ptr(super::crtdll::fwprintf as *const ()) },
-    Export { name: "scanf_s", ptr: Ptr(super::crtdll::scanf as *const ()) },
-    Export { name: "fscanf_s", ptr: Ptr(super::crtdll::fscanf as *const ()) },
-    Export { name: "sscanf_s", ptr: Ptr(super::crtdll::sscanf as *const ()) },
-    Export { name: "swscanf_s", ptr: Ptr(super::crtdll::swscanf as *const ()) },
     Export { name: "gets", ptr: Ptr(super::crtdll::crt_gets as *const ()) },
     Export { name: "gets_s", ptr: Ptr(m120_gets_s as *const ()) },
     Export { name: "getwchar", ptr: Ptr(super::crtdll::crt_fgetwchar as *const ()) },
@@ -2472,6 +2520,55 @@ mod tests {
             m120_imaxdiv(&mut d, 17, 5);
             assert_eq!(d.quot, 3);
             assert_eq!(d.rem, 2);
+
+            // scalbln / scalblnf edge cases: no NaN for 0 * 2^1024, no overflow for 1e-300 * 2^1024
+            assert_eq!(m120_scalbln(0.0, 1024), 0.0);
+            let tiny_scaled = m120_scalbln(1e-300, 1024);
+            assert!(tiny_scaled.is_finite() && tiny_scaled > 0.0);
+            assert_eq!(m120_scalblnf(0.0, 200), 0.0);
+            let tiny_f = m120_scalblnf(1e-35, 130);
+            assert!(tiny_f.is_finite() && tiny_f > 0.0);
+
+            // pure-Rust nexttowardf handles f64 distinction cleanly
+            let up = m120_nexttowardf(1.0f32, 1.0 + 1e-12);
+            assert_eq!(up, 1.0f32.next_up());
+            let dn = m120_nexttowardf(1.0f32, 1.0 - 1e-12);
+            assert_eq!(dn, 1.0f32.next_down());
+            assert_eq!(m120_nexttowardf(-0.0f32, 0.0f64).to_bits(), 0.0f32.to_bits());
+        }
+    }
+
+    #[test]
+    fn secure_scanf_ctype_table_and_sys_errlist() {
+        unsafe {
+            // sscanf_s with %s consumes (dst, buf_size) pair cleanly before %d
+            let mut word = [0u8; 16];
+            let mut num: i32 = 0;
+            let input = b"hello 42\0";
+            let fmt = b"%s %d\0";
+            let args: [u64; 5] = [
+                input.as_ptr() as u64,
+                fmt.as_ptr() as u64,
+                word.as_mut_ptr() as u64,
+                word.len() as u64,
+                (&mut num as *mut i32) as u64,
+            ];
+            assert_eq!(sscanf_s_impl(args.as_ptr()), 2);
+            assert_eq!(&word[..5], b"hello");
+            assert_eq!(num, 42);
+
+            // _pctype ASCII table must be populated (non-zero for 'A', '5', ' ')
+            let pctype = *m120_p_pctype();
+            assert_ne!(*pctype.add(b'A' as usize) & 0x0001, 0);
+            assert_ne!(*pctype.add(b'5' as usize) & 0x0004, 0);
+            assert_ne!(*pctype.add(b' ' as usize) & 0x0008, 0);
+
+            // _sys_errlist has all 43 valid strings matching _sys_nerr
+            assert_eq!(DATA_SYS_NERR.load(Ordering::Acquire) as usize, crate::misc::crtdll::SYS_ERRLIST_43.0.len());
+            assert_eq!(
+                std::ffi::CStr::from_ptr(crate::misc::crtdll::SYS_ERRLIST_43.0[22].cast()).to_str().unwrap(),
+                "Invalid argument"
+            );
         }
     }
 }

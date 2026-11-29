@@ -52,7 +52,7 @@ mod host_libm {
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
-struct SyncStatic<T>(T);
+pub(crate) struct SyncStatic<T>(pub(crate) T);
 unsafe impl<T> Sync for SyncStatic<T> {}
 
 static HUGE_DLL: f64 = f64::INFINITY;
@@ -87,14 +87,57 @@ static TZ_UTC: &[u8] = b"UTC\0";
 static TZ_EMPTY: &[u8] = b"\0";
 static TZNAME_DLL: SyncStatic<[*const u8; 2]> = SyncStatic([TZ_UTC.as_ptr(), TZ_EMPTY.as_ptr()]);
 static SYS_NERR_DLL: AtomicI32 = AtomicI32::new(43);
-static ERR_OK: &[u8] = b"No error\0";
-static SYS_ERRLIST_DLL: SyncStatic<[*const u8; 1]> = SyncStatic([ERR_OK.as_ptr()]);
+pub(crate) static SYS_ERRLIST_43: SyncStatic<[*const u8; 43]> = SyncStatic([
+    b"No error\0".as_ptr(),
+    b"Operation not permitted\0".as_ptr(),
+    b"No such file or directory\0".as_ptr(),
+    b"No such process\0".as_ptr(),
+    b"Interrupted function call\0".as_ptr(),
+    b"Input/output error\0".as_ptr(),
+    b"No such device or address\0".as_ptr(),
+    b"Arg list too long\0".as_ptr(),
+    b"Exec format error\0".as_ptr(),
+    b"Bad file descriptor\0".as_ptr(),
+    b"No child processes\0".as_ptr(),
+    b"Resource temporarily unavailable\0".as_ptr(),
+    b"Not enough space\0".as_ptr(),
+    b"Permission denied\0".as_ptr(),
+    b"Bad address\0".as_ptr(),
+    b"Unknown error\0".as_ptr(),
+    b"Resource device\0".as_ptr(),
+    b"File exists\0".as_ptr(),
+    b"Improper link\0".as_ptr(),
+    b"No such device\0".as_ptr(),
+    b"Not a directory\0".as_ptr(),
+    b"Is a directory\0".as_ptr(),
+    b"Invalid argument\0".as_ptr(),
+    b"Too many open files in system\0".as_ptr(),
+    b"Too many open files\0".as_ptr(),
+    b"Inappropriate I/O control operation\0".as_ptr(),
+    b"Unknown error\0".as_ptr(),
+    b"File too large\0".as_ptr(),
+    b"No space left on device\0".as_ptr(),
+    b"Invalid seek\0".as_ptr(),
+    b"Read-only file system\0".as_ptr(),
+    b"Too many links\0".as_ptr(),
+    b"Broken pipe\0".as_ptr(),
+    b"Domain error\0".as_ptr(),
+    b"Result too large\0".as_ptr(),
+    b"Unknown error\0".as_ptr(),
+    b"Resource deadlock avoided\0".as_ptr(),
+    b"Unknown error\0".as_ptr(),
+    b"Filename too long\0".as_ptr(),
+    b"No locks available\0".as_ptr(),
+    b"Function not implemented\0".as_ptr(),
+    b"Directory not empty\0".as_ptr(),
+    b"Illegal byte sequence\0".as_ptr(),
+]);
 static IOB_LEGACY: SyncStatic<[u8; 48 * 3]> = SyncStatic([0u8; 48 * 3]);
 static MBCTYPE_TBL: [u8; 257] = [0u8; 257];
 static NEW_HANDLER: AtomicUsize = AtomicUsize::new(0);
 static UMASK_VAL: AtomicI32 = AtomicI32::new(0);
 
-const fn build_ascii_ctype_table() -> [u16; 257] {
+pub(crate) const fn build_ascii_ctype_table() -> [u16; 257] {
     let mut t = [0u16; 257];
     let mut i = 0usize;
     while i < 128 {
@@ -1452,7 +1495,7 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "_osversion_dll", ptr: Ptr(&OSVERSION_DLL as *const AtomicI32 as *const ()) },
     Export { name: "_pctype_dll", ptr: Ptr(&PCTYPE_PTR as *const _ as *const ()) },
     Export { name: "_pgmptr_dll", ptr: Ptr(&PGMPTR_DLL as *const _ as *const ()) },
-    Export { name: "_sys_errlist", ptr: Ptr(&SYS_ERRLIST_DLL as *const _ as *const ()) },
+    Export { name: "_sys_errlist", ptr: Ptr(&SYS_ERRLIST_43 as *const _ as *const ()) },
     Export { name: "_sys_nerr_dll", ptr: Ptr(&SYS_NERR_DLL as *const AtomicI32 as *const ()) },
     Export { name: "_timezone_dll", ptr: Ptr(&TIMEZONE_DLL as *const AtomicI32 as *const ()) },
     Export { name: "_tzname", ptr: Ptr(&TZNAME_DLL as *const _ as *const ()) },
@@ -1687,6 +1730,15 @@ mod tests {
             let n = sprintf_impl(args.as_ptr());
             assert_eq!(n, 6);
             assert_eq!(&out[..6], b"val=77");
+
+            // All 43 _sys_errlist entries must match ucrt::errno::MESSAGES
+            let nerr = SYS_NERR_DLL.load(Ordering::Acquire) as usize;
+            assert_eq!(nerr, SYS_ERRLIST_43.0.len());
+            for (i, &p) in SYS_ERRLIST_43.0.iter().enumerate() {
+                assert!(!p.is_null());
+                let s = std::ffi::CStr::from_ptr(p.cast()).to_str().unwrap();
+                assert_eq!(s, crate::ucrt::errno::MESSAGES[i]);
+            }
         }
     }
 }

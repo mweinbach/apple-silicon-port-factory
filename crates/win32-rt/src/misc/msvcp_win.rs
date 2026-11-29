@@ -9,12 +9,15 @@
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
+use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::OnceLock;
-use std::sync::atomic::AtomicUsize;
 
-use super::msvcp140::{self, CndInternal, Collvec, Cvtvec, MtxInternal, ThrdT, Xtime};
+use super::msvcp140::{
+    self, BasicIos, BasicIosW, BasicStreambuf, BasicStreambufW, CndInternal, Collvec, Cvtvec,
+    MtxInternal, StaticOstream, ThrdT, Xtime,
+};
 use crate::kernel32::file::{
     CopyFileW, CreateDirectoryW, CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, DeleteFileW,
     FindClose, FindFirstFileW, FindNextFileW, GetCurrentDirectoryW, GetFileAttributesExW,
@@ -38,6 +41,13 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 
 #[inline]
 fn resolve_msvcp140(name: &str) -> usize {
+    static STREAM_VTBLS_REG: std::sync::Once = std::sync::Once::new();
+    STREAM_VTBLS_REG.call_once(|| {
+        crate::com::register_vtbl_struct(&MPW_BASIC_IOS_VTABLE);
+        crate::com::register_vtbl_struct(&MPW_BASIC_IOS_W_VTABLE);
+        crate::com::register_vtbl_struct(&MPW_STREAMBUF_VTABLE);
+        crate::com::register_vtbl_struct(&MPW_STREAMBUF_W_VTABLE);
+    });
     for exp in msvcp140::EXTRA_EXPORTS {
         if exp.name == name {
             return exp.ptr.0 as usize;
@@ -480,21 +490,226 @@ fwd_mp!(mp_219, "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_J
 // Additional standard stream objects (`cin`, `clog`, `wcin`, `wcout`, `wcerr`, `wclog`)
 // ---------------------------------------------------------------------------
 
-#[repr(C, align(8))]
-struct StaticStreamStub([AtomicUsize; 24]);
+static MPW_ISTREAM_VBTABLE: [i32; 2] = [0, 0x18];
+static MPW_OSTREAM_VBTABLE: [i32; 2] = [0, 0x10];
 
-impl StaticStreamStub {
-    const fn new() -> Self {
-        Self([const { AtomicUsize::new(0) }; 24])
+unsafe extern "win64" fn mpw_stream_dtor(_this: *mut c_void, _flags: u32) -> *mut c_void {
+    _this
+}
+unsafe extern "win64" fn mpw_sb_noop(_this: *mut c_void) {}
+unsafe extern "win64" fn mpw_sb_eof(_this: *mut c_void) -> i32 { -1 }
+unsafe extern "win64" fn mpw_sb_weof(_this: *mut c_void) -> u16 { 0xFFFF }
+unsafe extern "win64" fn mpw_sb_zero(_this: *mut c_void) -> i64 { 0 }
+unsafe extern "win64" fn mpw_sb_sync(_this: *mut c_void) -> i32 { 0 }
+unsafe extern "win64" fn mpw_sb_self(this: *mut c_void, _buf: *mut c_void, _n: i64) -> *mut c_void {
+    this
+}
+unsafe extern "win64" fn mpw_sb_overflow(_this: *mut c_void, ch: i32) -> i32 {
+    if ch == -1 { 0 } else { ch }
+}
+unsafe extern "win64" fn mpw_sb_w_overflow(_this: *mut c_void, ch: u16) -> u16 {
+    if ch == 0xFFFF { 0 } else { ch }
+}
+unsafe extern "win64" fn mpw_sb_xsputn(_this: *mut c_void, _src: *const u8, count: i64) -> i64 {
+    count.max(0)
+}
+unsafe extern "win64" fn mpw_sb_w_xsputn(_this: *mut c_void, _src: *const u16, count: i64) -> i64 {
+    count.max(0)
+}
+
+static MPW_BASIC_IOS_VTABLE: [Ptr; 1] = [Ptr(mpw_stream_dtor as *const ())];
+static MPW_BASIC_IOS_W_VTABLE: [Ptr; 1] = [Ptr(mpw_stream_dtor as *const ())];
+
+static MPW_STREAMBUF_VTABLE: [Ptr; 15] = [
+    Ptr(mpw_stream_dtor as *const ()),
+    Ptr(mpw_sb_noop as *const ()),
+    Ptr(mpw_sb_noop as *const ()),
+    Ptr(mpw_sb_overflow as *const ()),
+    Ptr(mpw_sb_eof as *const ()),
+    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_eof as *const ()),
+    Ptr(mpw_sb_eof as *const ()),
+    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_xsputn as *const ()),
+    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_self as *const ()),
+    Ptr(mpw_sb_sync as *const ()),
+    Ptr(mpw_sb_noop as *const ()),
+];
+
+static MPW_STREAMBUF_W_VTABLE: [Ptr; 15] = [
+    Ptr(mpw_stream_dtor as *const ()),
+    Ptr(mpw_sb_noop as *const ()),
+    Ptr(mpw_sb_noop as *const ()),
+    Ptr(mpw_sb_w_overflow as *const ()),
+    Ptr(mpw_sb_weof as *const ()),
+    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_weof as *const ()),
+    Ptr(mpw_sb_weof as *const ()),
+    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_w_xsputn as *const ()),
+    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_zero as *const ()),
+    Ptr(mpw_sb_self as *const ()),
+    Ptr(mpw_sb_sync as *const ()),
+    Ptr(mpw_sb_noop as *const ()),
+];
+
+struct SyncSb(UnsafeCell<BasicStreambuf>);
+unsafe impl Sync for SyncSb {}
+
+struct SyncSbW(UnsafeCell<BasicStreambufW>);
+unsafe impl Sync for SyncSbW {}
+
+const fn empty_sb() -> BasicStreambuf {
+    BasicStreambuf {
+        vtable: MPW_STREAMBUF_VTABLE.as_ptr(),
+        gfirst: ptr::null_mut(),
+        pfirst: ptr::null_mut(),
+        igfirst: ptr::null_mut(),
+        ipfirst: ptr::null_mut(),
+        gnext: ptr::null_mut(),
+        pnext: ptr::null_mut(),
+        ignext: ptr::null_mut(),
+        ipnext: ptr::null_mut(),
+        gcount: 0,
+        pcount: 0,
+        igcount: ptr::null_mut(),
+        ipcount: ptr::null_mut(),
+        plocale: ptr::null_mut(),
     }
 }
 
-static STD_CIN: StaticStreamStub = StaticStreamStub::new();
-static STD_CLOG: StaticStreamStub = StaticStreamStub::new();
-static STD_WCIN: StaticStreamStub = StaticStreamStub::new();
-static STD_WCOUT: StaticStreamStub = StaticStreamStub::new();
-static STD_WCERR: StaticStreamStub = StaticStreamStub::new();
-static STD_WCLOG: StaticStreamStub = StaticStreamStub::new();
+const fn empty_sb_w() -> BasicStreambufW {
+    BasicStreambufW {
+        vtable: MPW_STREAMBUF_W_VTABLE.as_ptr(),
+        gfirst: ptr::null_mut(),
+        pfirst: ptr::null_mut(),
+        igfirst: ptr::null_mut(),
+        ipfirst: ptr::null_mut(),
+        gnext: ptr::null_mut(),
+        pnext: ptr::null_mut(),
+        ignext: ptr::null_mut(),
+        ipnext: ptr::null_mut(),
+        gcount: 0,
+        pcount: 0,
+        igcount: ptr::null_mut(),
+        ipcount: ptr::null_mut(),
+        plocale: ptr::null_mut(),
+    }
+}
+
+static CIN_BUF: SyncSb = SyncSb(UnsafeCell::new(empty_sb()));
+static CLOG_BUF: SyncSb = SyncSb(UnsafeCell::new(empty_sb()));
+static WCIN_BUF: SyncSbW = SyncSbW(UnsafeCell::new(empty_sb_w()));
+static WCOUT_BUF: SyncSbW = SyncSbW(UnsafeCell::new(empty_sb_w()));
+static WCERR_BUF: SyncSbW = SyncSbW(UnsafeCell::new(empty_sb_w()));
+static WCLOG_BUF: SyncSbW = SyncSbW(UnsafeCell::new(empty_sb_w()));
+
+#[repr(C, align(16))]
+struct StaticIstream {
+    vbtable: *const i32,
+    chcount: i64,
+    vtordisp: u64,
+    ios: BasicIos,
+}
+unsafe impl Sync for StaticIstream {}
+
+#[repr(C, align(16))]
+struct StaticIstreamW {
+    vbtable: *const i32,
+    chcount: i64,
+    vtordisp: u64,
+    ios: BasicIosW,
+}
+unsafe impl Sync for StaticIstreamW {}
+
+#[repr(C, align(16))]
+struct StaticOstreamW {
+    vbtable: *const i32,
+    vtordisp: u64,
+    ios: BasicIosW,
+}
+unsafe impl Sync for StaticOstreamW {}
+
+const fn init_basic_ios(sb: *mut BasicStreambuf, fmtfl: i32, tie: *mut c_void) -> BasicIos {
+    BasicIos {
+        vtable: MPW_BASIC_IOS_VTABLE.as_ptr(),
+        stdstr: 0,
+        mystate: 0,
+        except: 0,
+        fmtfl,
+        _pad0: 0,
+        prec: 6,
+        wide: 0,
+        arr: ptr::null_mut(),
+        calls: ptr::null_mut(),
+        ploc: ptr::null_mut(),
+        mystrbuf: sb,
+        tiestr: tie,
+        fillch: b' ',
+        _pad1: [0; 7],
+    }
+}
+
+const fn init_basic_ios_w(sb: *mut BasicStreambufW, fmtfl: i32, tie: *mut c_void) -> BasicIosW {
+    BasicIosW {
+        vtable: MPW_BASIC_IOS_W_VTABLE.as_ptr(),
+        stdstr: 0,
+        mystate: 0,
+        except: 0,
+        fmtfl,
+        _pad0: 0,
+        prec: 6,
+        wide: 0,
+        arr: ptr::null_mut(),
+        calls: ptr::null_mut(),
+        ploc: ptr::null_mut(),
+        mystrbuf: sb,
+        tiestr: tie,
+        fillch: b' ' as u16,
+        _pad1: [0; 6],
+    }
+}
+
+static STD_CIN: StaticIstream = StaticIstream {
+    vbtable: MPW_ISTREAM_VBTABLE.as_ptr(),
+    chcount: 0,
+    vtordisp: 0,
+    ios: init_basic_ios(CIN_BUF.0.get(), 0x201, &msvcp140::COUT as *const StaticOstream as *mut c_void),
+};
+
+static STD_CLOG: StaticOstream = StaticOstream {
+    vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
+    vtordisp: 0,
+    ios: init_basic_ios(CLOG_BUF.0.get(), 0x201, ptr::null_mut()),
+};
+
+static STD_WCOUT: StaticOstreamW = StaticOstreamW {
+    vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
+    vtordisp: 0,
+    ios: init_basic_ios_w(WCOUT_BUF.0.get(), 0x201, ptr::null_mut()),
+};
+
+static STD_WCIN: StaticIstreamW = StaticIstreamW {
+    vbtable: MPW_ISTREAM_VBTABLE.as_ptr(),
+    chcount: 0,
+    vtordisp: 0,
+    ios: init_basic_ios_w(WCIN_BUF.0.get(), 0x201, &STD_WCOUT as *const StaticOstreamW as *mut c_void),
+};
+
+static STD_WCERR: StaticOstreamW = StaticOstreamW {
+    vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
+    vtordisp: 0,
+    ios: init_basic_ios_w(WCERR_BUF.0.get(), 0x203, &STD_WCOUT as *const StaticOstreamW as *mut c_void),
+};
+
+static STD_WCLOG: StaticOstreamW = StaticOstreamW {
+    vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
+    vtordisp: 0,
+    ios: init_basic_ios_w(WCLOG_BUF.0.get(), 0x201, ptr::null_mut()),
+};
 
 // ---------------------------------------------------------------------------
 // IEEE 754 floating-point constant data exports (`_Denorm` .. `_LSnan`)
@@ -961,16 +1176,51 @@ unsafe extern "win64" fn mpw_crt_lcmap_string_w(
 // Math & string-to-number helpers (`_Exp`, `_Cosh`, `_Sinh`, `_Dtest`, `_Sto*`)
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn mpw_exp(px: *mut f64, y: f64, scale: i32) -> i16 {
+mod host_libm {
+    extern "C" {
+        pub fn ldexp(x: f64, exp: i32) -> f64;
+    }
+}
+
+/// MSVC Dinkumware `short _Exp(double *px, double y, short eoff)`:
+/// computes `*px = y * exp(*px) * 2^eoff` without spurious intermediate overflow/NaN
+/// and returns the MSVC FP class code (`0` = zero, `-1` = finite, `1` = inf, `2` = NaN).
+unsafe extern "win64" fn mpw_exp(px: *mut f64, y: f64, eoff: i16) -> i16 {
     if px.is_null() {
         return 0;
     }
+    let x = ptr::read_unaligned(px);
+    if x.is_nan() || y.is_nan() {
+        ptr::write_unaligned(px, f64::NAN);
+        return 2;
+    }
     if y == 0.0 {
-        ptr::write_unaligned(px, 0.0);
+        ptr::write_unaligned(px, 0.0f64.copysign(y));
         return 0;
     }
-    let x = ptr::read_unaligned(px);
-    let v = y * x.exp() * (scale as f64).exp2();
+    if x.is_infinite() {
+        let v = if x.is_sign_negative() {
+            0.0f64.copysign(y)
+        } else {
+            f64::INFINITY.copysign(y)
+        };
+        ptr::write_unaligned(px, v);
+        return if v == 0.0 { 0 } else { 1 };
+    }
+    // Split x / ln(2) into integer k + fractional remainder so frac.exp() stays in [1, 2).
+    let scaled_log2 = x / std::f64::consts::LN_2;
+    let v = if scaled_log2 > 1e6 {
+        f64::INFINITY.copysign(y)
+    } else if scaled_log2 < -1e6 {
+        0.0f64.copysign(y)
+    } else {
+        let k = scaled_log2.floor();
+        let frac = x - k * std::f64::consts::LN_2;
+        let total_exp = (k as i64)
+            .saturating_add(eoff as i64)
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        host_libm::ldexp(y * frac.exp(), total_exp)
+    };
     ptr::write_unaligned(px, v);
     if v.is_nan() {
         2
@@ -982,7 +1232,7 @@ unsafe extern "win64" fn mpw_exp(px: *mut f64, y: f64, scale: i32) -> i16 {
         -1
     }
 }
-crate::win64_bridge!(fn mpw_exp(*mut f64, f64, i32) -> i16);
+crate::win64_bridge!(fn mpw_exp(*mut f64, f64, i16) -> i16);
 
 unsafe extern "win64" fn mpw_cosh(x: f64, y: f64) -> f64 {
     y * x.cosh()
@@ -1933,6 +2183,28 @@ mod tests {
             let mut x = 0.0f64;
             assert_eq!(mpw_exp(&mut x, 2.0, 3), -1);
             assert!((x - 16.0).abs() < 1e-12);
+            // Negative i16 eoff and large cancelling scale (no spurious overflow/NaN)
+            let mut x_neg = 0.0f64;
+            assert_eq!(mpw_exp(&mut x_neg, 1.0, -1i16), -1);
+            assert!((x_neg - 0.5).abs() < 1e-12);
+            let mut x_cancel = -1000.0 * std::f64::consts::LN_2;
+            assert_eq!(mpw_exp(&mut x_cancel, 1.0, 1024i16), -1);
+            assert!((x_cancel - 16_777_216.0).abs() < 1e-6);
+            let mut x_tiny = 0.0f64;
+            assert_eq!(mpw_exp(&mut x_tiny, 1e-300, 1024i16), -1);
+            assert!(x_tiny.is_finite() && x_tiny > 0.0);
+
+            // Standard streams have valid non-null vbtables pointing to BasicIos / BasicIosW
+            assert!(!STD_CIN.vbtable.is_null());
+            assert_eq!(*STD_CIN.vbtable.add(1), 0x18);
+            assert!(!STD_CLOG.vbtable.is_null());
+            assert_eq!(*STD_CLOG.vbtable.add(1), 0x10);
+            assert!(!STD_WCIN.vbtable.is_null());
+            assert_eq!(*STD_WCIN.vbtable.add(1), 0x18);
+            assert!(!STD_WCOUT.vbtable.is_null());
+            assert_eq!(*STD_WCOUT.vbtable.add(1), 0x10);
+            assert!(!STD_WCERR.vbtable.is_null());
+            assert!(!STD_WCLOG.vbtable.is_null());
             assert_eq!(mpw_dtest(&x), -1);
             let inf = f64::INFINITY;
             assert_eq!(mpw_dtest(&inf), 1);

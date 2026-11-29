@@ -90,7 +90,7 @@ static IOS_FLOCKC_INIT: AtomicI32 = AtomicI32::new(1);
 static IOS_SUNK_WITH_STDIO: AtomicI32 = AtomicI32::new(0);
 static IOS_MAXBIT: AtomicI32 = AtomicI32::new(0x8000);
 static IOS_CURINDEX: AtomicI32 = AtomicI32::new(-1);
-static IOS_STATEBUF: [AtomicI32; STATEBUF_SIZE] = [const { AtomicI32::new(0) }; STATEBUF_SIZE];
+static IOS_STATEBUF: [AtomicUsize; STATEBUF_SIZE] = [const { AtomicUsize::new(0) }; STATEBUF_SIZE];
 
 #[repr(transparent)]
 struct SyncCell<T>(UnsafeCell<T>);
@@ -1358,7 +1358,8 @@ unsafe extern "win64" fn strstreambuf_buffer_ctor(
             }
             l
         } else {
-            usize::MAX / 2
+            // Matching Wine INT_MAX, clamped so `buf + len` never wraps past `isize::MAX`.
+            (i32::MAX as usize).min((isize::MAX as usize).saturating_sub(buf as usize))
         };
         let end = buf.wrapping_add(len);
         streambuf_setb(&mut (*this).base, buf, end, 0);
@@ -1561,17 +1562,19 @@ unsafe extern "win64" fn strstreambuf_seekoff(
     if this.is_null() || (*this).base.is_null() {
         return EOF;
     }
-    let base = (*this).base as isize;
-    let end = (*this).ebuf as isize;
+    let base = (*this).base as usize;
+    let end = (*this).ebuf as usize;
     let mut new_pos = EOF;
     if (mode & OPENMODE_IN) != 0 {
         let origin = match dir {
             SEEKDIR_BEG => base,
-            SEEKDIR_CUR => (*this).gptr as isize,
-            SEEKDIR_END => (*this).egptr as isize,
+            SEEKDIR_CUR => (*this).gptr as usize,
+            SEEKDIR_END => (*this).egptr as usize,
             _ => return EOF,
         };
-        let target = origin + off as isize;
+        let Some(target) = origin.checked_add_signed(off as isize) else {
+            return EOF;
+        };
         if target < base || target > end {
             return EOF;
         }
@@ -1581,11 +1584,13 @@ unsafe extern "win64" fn strstreambuf_seekoff(
     if (mode & OPENMODE_OUT) != 0 {
         let origin = match dir {
             SEEKDIR_BEG => base,
-            SEEKDIR_CUR => (*this).pptr as isize,
+            SEEKDIR_CUR => (*this).pptr as usize,
             SEEKDIR_END => end,
             _ => return EOF,
         };
-        let target = origin + off as isize;
+        let Some(target) = origin.checked_add_signed(off as isize) else {
+            return EOF;
+        };
         if target < base || target > end {
             return EOF;
         }
@@ -1742,7 +1747,7 @@ unsafe extern "win64" fn ios_ctor(this: *mut Ios) -> *mut Ios {
     if this.is_null() {
         return std::ptr::null_mut();
     }
-    std::ptr::write(this, zero_ios());
+    std::ptr::write_unaligned(this, zero_ios());
     InitializeCriticalSection(std::ptr::addr_of_mut!((*this).lock));
     this
 }
@@ -1947,14 +1952,13 @@ unsafe extern "win64" fn ios_xalloc() -> i32 {
 }
 unsafe extern "win64" fn ios_iword(this: *mut Ios, idx: i32) -> *mut i32 {
     let _ = this;
-    if (idx as usize) < STATEBUF_SIZE {
-        &IOS_STATEBUF[idx as usize] as *const AtomicI32 as *mut i32
-    } else {
-        &IOS_STATEBUF[0] as *const AtomicI32 as *mut i32
-    }
+    let slot = if idx >= 0 && (idx as usize) < STATEBUF_SIZE { idx as usize } else { 0 };
+    &IOS_STATEBUF[slot] as *const AtomicUsize as *mut i32
 }
 unsafe extern "win64" fn ios_pword(this: *mut Ios, idx: i32) -> *mut *mut c_void {
-    ios_iword(this, idx) as *mut *mut c_void
+    let _ = this;
+    let slot = if idx >= 0 && (idx as usize) < STATEBUF_SIZE { idx as usize } else { 0 };
+    &IOS_STATEBUF[slot] as *const AtomicUsize as *mut *mut c_void
 }
 unsafe extern "win64" fn ios_lockptr(this: *mut Ios) -> *mut CriticalSection {
     if this.is_null() { std::ptr::null_mut() } else { std::ptr::addr_of_mut!((*this).lock) }
@@ -2617,8 +2621,9 @@ unsafe extern "win64" fn istream_get_str(
         (*ios).state |= IOSTATE_BADBIT;
         return this;
     }
-    let mut n = 0i32;
-    while n + 1 < lim {
+    let mut written = 0i32;
+    let mut extracted = 0i32;
+    while written + 1 < lim {
         let c = streambuf_sgetc(sb);
         if c == EOF {
             (*ios).state |= IOSTATE_EOFBIT;
@@ -2627,22 +2632,18 @@ unsafe extern "win64" fn istream_get_str(
         if c == (delim & 0xFF) {
             if (*this).extract_delim != 0 {
                 let _ = streambuf_sbumpc(sb);
-                n += 1;
+                extracted += 1;
             }
             break;
         }
         let _ = streambuf_sbumpc(sb);
-        std::ptr::write_unaligned(buf.add(n as usize), c as u8);
-        n += 1;
+        std::ptr::write_unaligned(buf.add(written as usize), c as u8);
+        written += 1;
+        extracted += 1;
     }
-    let term_idx = if (*this).extract_delim != 0 && n > 0 && n < lim {
-        (n - 1) as usize
-    } else {
-        n as usize
-    };
-    std::ptr::write_unaligned(buf.add(term_idx.min((lim - 1) as usize)), 0);
-    (*this).count = n;
-    if n == 0 {
+    std::ptr::write_unaligned(buf.add(written as usize), 0);
+    (*this).count = extracted;
+    if extracted == 0 {
         (*ios).state |= IOSTATE_FAILBIT;
     }
     this
@@ -3998,6 +3999,57 @@ mod tests {
             ios_dec(&mut io);
             assert_ne!(ios_flags_get(&io) & FLAGS_DEC, 0);
             ios_dtor(&mut io);
+        }
+    }
+
+    #[test]
+    fn msvcirt_pword_getline_eof_and_negative_strstreambuf_seek() {
+        unsafe {
+            // 1. ios_pword slots 6 and 7 are distinct 8-byte slots (no clobber / OOB write)
+            let mut io: Ios = std::mem::zeroed();
+            ios_ctor(&mut io);
+            let p6 = ios_pword(&mut io, 6);
+            let p7 = ios_pword(&mut io, 7);
+            assert_eq!((p7 as usize) - (p6 as usize), std::mem::size_of::<usize>());
+            let v6 = 0x1122_3344_5566_7788usize as *mut c_void;
+            let v7 = 0x8877_6655_4433_2211usize as *mut c_void;
+            std::ptr::write_unaligned(p6, v6);
+            std::ptr::write_unaligned(p7, v7);
+            assert_eq!(std::ptr::read_unaligned(p6), v6);
+            assert_eq!(std::ptr::read_unaligned(p7), v7);
+            ios_dtor(&mut io);
+
+            // 2. istream_getline at EOF and at lim-1 does not truncate last character
+            #[repr(C)]
+            struct FullIstrstream {
+                is: Istream,
+                ios: Ios,
+            }
+            let mut src = *b"hello\0";
+            let mut iss: FullIstrstream = std::mem::zeroed();
+            istrstream_str_ctor(&mut iss.is, src.as_mut_ptr(), 1);
+            let mut out = [b'X'; 16];
+            istream_getline(&mut iss.is, out.as_mut_ptr(), 16, b'\n' as i32);
+            assert_eq!(std::ffi::CStr::from_ptr(out.as_ptr() as *const c_char), c"hello");
+            assert_eq!(iss.is.count, 5);
+            istream_vbase_dtor(&mut iss.is);
+
+            let mut src2 = *b"abcdef\0";
+            let mut iss2: FullIstrstream = std::mem::zeroed();
+            istrstream_str_ctor(&mut iss2.is, src2.as_mut_ptr(), 1);
+            let mut out2 = [b'X'; 8];
+            istream_getline(&mut iss2.is, out2.as_mut_ptr(), 5, b'\n' as i32);
+            assert_eq!(std::ffi::CStr::from_ptr(out2.as_ptr() as *const c_char), c"abcd");
+            assert_eq!(iss2.is.count, 4);
+            istream_vbase_dtor(&mut iss2.is);
+
+            // 3. strstreambuf initialized with size < 0 seeks cleanly without pointer wraparound
+            let mut raw_buf = *b"0123456789\0";
+            let mut ssb: Strstreambuf = std::mem::zeroed();
+            strstreambuf_buffer_ctor(&mut ssb, raw_buf.as_mut_ptr(), -1, std::ptr::null_mut());
+            assert_eq!(strstreambuf_seekoff(&mut ssb.base, 4, SEEKDIR_BEG, OPENMODE_IN), 4);
+            assert_eq!(streambuf_sgetc(&mut ssb.base), b'4' as i32);
+            strstreambuf_dtor(&mut ssb);
         }
     }
 }

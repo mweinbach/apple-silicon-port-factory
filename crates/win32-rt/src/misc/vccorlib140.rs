@@ -477,7 +477,7 @@ unsafe fn allocate_control_block(
 ) -> *mut ControlBlock {
     register_vtbl_struct(&CONTROL_BLOCK_VTBL);
     let cb = heap_allocate(std::mem::size_of::<ControlBlock>()) as *mut ControlBlock;
-    std::ptr::write(
+    std::ptr::write_unaligned(
         cb,
         ControlBlock {
             vtbl: &CONTROL_BLOCK_VTBL,
@@ -504,7 +504,7 @@ unsafe extern "win64" fn control_block_init(
         return;
     }
     register_vtbl_struct(&CONTROL_BLOCK_VTBL);
-    std::ptr::write(
+    std::ptr::write_unaligned(
         this,
         ControlBlock {
             vtbl: &CONTROL_BLOCK_VTBL,
@@ -529,7 +529,7 @@ unsafe extern "win64" fn heap_allocate_with_weak_ref(offset: isize, size: usize)
             heap_free(cb as *mut c_void);
             winrt_raise_out_of_memory_exception();
         }
-        std::ptr::write(
+        std::ptr::write_unaligned(
             cb,
             ControlBlock {
                 vtbl: &CONTROL_BLOCK_VTBL,
@@ -546,7 +546,7 @@ unsafe extern "win64" fn heap_allocate_with_weak_ref(offset: isize, size: usize)
     } else {
         let cb = heap_allocate(std::mem::size_of::<ControlBlock>() + size) as *mut ControlBlock;
         let obj = (cb as *mut u8).add(std::mem::size_of::<ControlBlock>()) as *mut c_void;
-        std::ptr::write(
+        std::ptr::write_unaligned(
             cb,
             ControlBlock {
                 vtbl: &CONTROL_BLOCK_VTBL,
@@ -577,7 +577,7 @@ unsafe extern "win64" fn heap_allocate_exception_with_weak_ref(
         heap_free(cb as *mut c_void);
         winrt_raise_out_of_memory_exception();
     }
-    std::ptr::write(
+    std::ptr::write_unaligned(
         cb,
         ControlBlock {
             vtbl: &CONTROL_BLOCK_VTBL,
@@ -1536,7 +1536,7 @@ unsafe extern "win64" fn abi_make_type_id(desc: *const AbiTypeDescriptor) -> *mu
     register_vtbl_struct(&PTYPE_PRINTABLE_VTBL);
     register_vtbl_struct(&PTYPE_CLOSABLE_VTBL);
     let obj = heap_allocate(std::mem::size_of::<PlatformType>()) as *mut PlatformType;
-    std::ptr::write(
+    std::ptr::write_unaligned(
         obj,
         PlatformType {
             inspectable_vtbl: &PTYPE_INSPECTABLE_VTBL,

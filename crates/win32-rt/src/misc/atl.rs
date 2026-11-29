@@ -167,6 +167,8 @@ const IID_IRegistrarBase: Guid = guid("e21f8a85-b05d-4243-8183-c7cb405588f7");
 const IID_IRegistrar: Guid = guid("44ec053b-400f-11d0-9dcd-00a0c90391d3");
 const IID_IErrorInfo: Guid = guid("1cf2b120-547d-101b-8e65-08002b2bd119");
 const IID_IOleObject: Guid = guid("00000112-0000-0000-c000-000000000046");
+const IID_IOleWindow: Guid = guid("00000114-0000-0000-c000-000000000046");
+const IID_IOleInPlaceUIWindow: Guid = guid("00000115-0000-0000-c000-000000000046");
 const IID_IOleClientSite: Guid = guid("00000118-0000-0000-c000-000000000046");
 const IID_IOleContainer: Guid = guid("0000011b-0000-0000-c000-000000000046");
 const IID_IOleInPlaceSite: Guid = guid("00000119-0000-0000-c000-000000000046");
@@ -587,6 +589,27 @@ pub unsafe extern "win64" fn AtlUnmarshalPtr(
         return STG_E_INVALIDPOINTER;
     }
     let iface = packet.obj_ptr as *mut c_void;
+    // Invalidate the marshaled packet in `stm` before releasing so a subsequent
+    // `AtlFreeMarshalStream` does not release the consumed reference a second time.
+    let zero_pkt = InProcMarshalPacket {
+        magic: 0,
+        _reserved: 0,
+        iid: Guid::ZERO,
+        obj_ptr: 0,
+    };
+    let mut written: u32 = 0;
+    let _ = com_call_slot(stm, 5, 0, 0, 0, 0, 0, 0, 0);
+    let _ = com_call_slot(
+        stm,
+        4,
+        (&zero_pkt as *const InProcMarshalPacket) as u64,
+        std::mem::size_of::<InProcMarshalPacket>() as u64,
+        (&mut written as *mut u32) as u64,
+        0,
+        0,
+        0,
+        0,
+    );
     let hr = com_call_qi(iface, iid, pp_unk);
     com_call_release(iface);
     hr
@@ -621,6 +644,25 @@ pub unsafe extern "win64" fn AtlFreeMarshalStream(stm: *mut c_void) -> HRESULT {
         && packet.magic == ATL_MARSHAL_MAGIC
         && packet.obj_ptr != 0
     {
+        let zero_pkt = InProcMarshalPacket {
+            magic: 0,
+            _reserved: 0,
+            iid: Guid::ZERO,
+            obj_ptr: 0,
+        };
+        let mut written: u32 = 0;
+        let _ = com_call_slot(stm, 5, 0, 0, 0, 0, 0, 0, 0);
+        let _ = com_call_slot(
+            stm,
+            4,
+            (&zero_pkt as *const InProcMarshalPacket) as u64,
+            std::mem::size_of::<InProcMarshalPacket>() as u64,
+            (&mut written as *mut u32) as u64,
+            0,
+            0,
+            0,
+            0,
+        );
         com_call_release(packet.obj_ptr as *mut c_void);
     }
     com_call_release(stm);
@@ -1714,15 +1756,30 @@ unsafe fn registrar_file_impl(
         let err = crate::kernel32::process::GetLastError();
         return (0x8007_0000u32 | (err & 0xFFFF)) as i32;
     }
-    let len = GetFileSize(h, std::ptr::null_mut()) as usize;
+    let len_u32 = GetFileSize(h, std::ptr::null_mut());
+    if len_u32 == u32::MAX {
+        let err = crate::kernel32::process::GetLastError();
+        CloseHandle(h);
+        return if err == 0 { E_FAIL } else { (0x8007_0000u32 | (err & 0xFFFF)) as i32 };
+    }
+    let len = len_u32 as usize;
+    if len > 64 * 1024 * 1024 {
+        CloseHandle(h);
+        return E_OUTOFMEMORY;
+    }
     let mut buf = vec![0u8; len];
     let mut read = 0u32;
-    let ok = ReadFile(h, buf.as_mut_ptr() as *mut c_void, len as u32, &mut read, std::ptr::null_mut());
+    let ok = if len == 0 {
+        1
+    } else {
+        ReadFile(h, buf.as_mut_ptr() as *mut c_void, len_u32, &mut read, std::ptr::null_mut())
+    };
     CloseHandle(h);
     if ok == 0 {
         return E_FAIL;
     }
-    let script = String::from_utf8_lossy(&buf[..read as usize]);
+    let valid = (read as usize).min(buf.len());
+    let script = String::from_utf8_lossy(&buf[..valid]);
     rgs_string_register(ComObj::inner(this), &script, do_register)
 }
 
@@ -1876,18 +1933,35 @@ pub(crate) unsafe fn atl_update_registry_from_resource_d_impl(
     }
 
     let ty_registry = strings::to_wide_z("REGISTRY");
-    let slot = if b_register != 0 { 5 } else { 6 };
-    let hr = com_call_slot(
-        reg,
-        slot,
-        mod_buf.as_ptr() as u64,
-        res as u64,
-        ty_registry.as_ptr() as u64,
-        0,
-        0,
-        0,
-        0,
-    ) as HRESULT;
+    let hr = if is_intresource(res as usize) {
+        // IRegistrar::ResourceRegister (slot 11) / ResourceUnregister (slot 12) take UINT nID.
+        let slot = if b_register != 0 { 11 } else { 12 };
+        com_call_slot(
+            reg,
+            slot,
+            mod_buf.as_ptr() as u64,
+            (res as usize as u32) as u64,
+            ty_registry.as_ptr() as u64,
+            0,
+            0,
+            0,
+            0,
+        ) as HRESULT
+    } else {
+        // IRegistrar::ResourceRegisterSz (slot 5) / ResourceUnregisterSz (slot 6) take LPCOLESTR.
+        let slot = if b_register != 0 { 5 } else { 6 };
+        com_call_slot(
+            reg,
+            slot,
+            mod_buf.as_ptr() as u64,
+            res as u64,
+            ty_registry.as_ptr() as u64,
+            0,
+            0,
+            0,
+            0,
+        ) as HRESULT
+    };
 
     if owned_reg {
         com_call_release(reg);
@@ -1999,13 +2073,53 @@ struct IocsState {
     orig_wndproc: usize,
 }
 
-struct IocsInner {
+/// Multi-interface ATL ActiveX container (`IOCS`), mirroring Wine `dlls/atl/atl_ax.c`.
+///
+/// Each supported COM interface has its own sub-object vtable pointer and properly
+/// laid-out vtable so `QueryInterface` returns an interface-accurate pointer and
+/// method slots never collide or read out of bounds.
+#[repr(C)]
+struct IocsObject {
+    client_site_vtbl: *const usize,
+    container_vtbl: *const usize,
+    inplace_site_vtbl: *const usize,
+    inplace_frame_vtbl: *const usize,
+    control_site_vtbl: *const usize,
+    refs: AtomicU32,
     state: Mutex<IocsState>,
 }
 
-unsafe fn iocs_detach_inner(inner: &IocsInner) {
+impl IocsObject {
+    #[inline]
+    unsafe fn from_sub(sub: *mut c_void, byte_offset: usize) -> *mut Self {
+        (sub as *mut u8).sub(byte_offset) as *mut Self
+    }
+    #[inline]
+    unsafe fn add_ref(obj: *mut Self) -> u32 {
+        if obj.is_null() {
+            return 0;
+        }
+        (*obj).refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    #[inline]
+    unsafe fn release(obj: *mut Self) -> u32 {
+        if obj.is_null() {
+            return 0;
+        }
+        let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            iocs_detach_object(&*obj);
+            drop(Box::from_raw(obj));
+            0
+        } else {
+            prev - 1
+        }
+    }
+}
+
+unsafe fn iocs_detach_object(obj: &IocsObject) {
     let (hwnd, orig_wp, ctrl) = {
-        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         let h = st.hwnd;
         let wp = st.orig_wndproc;
         let c = st.control;
@@ -2028,47 +2142,63 @@ unsafe fn iocs_detach_inner(inner: &IocsInner) {
     }
 }
 
-unsafe extern "win64" fn iocs_qi(
-    this: *mut ComObj<IocsInner>,
+unsafe fn iocs_qi_base(obj: *mut IocsObject, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    if obj.is_null() || riid.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(iid) = read_guid(riid) else {
+        return E_INVALIDARG;
+    };
+    let iface_ptr: *mut c_void = if iid == IID_IUnknown || iid == IID_IOleClientSite {
+        std::ptr::addr_of_mut!((*obj).client_site_vtbl) as *mut c_void
+    } else if iid == IID_IOleContainer {
+        std::ptr::addr_of_mut!((*obj).container_vtbl) as *mut c_void
+    } else if iid == IID_IOleWindow
+        || iid == IID_IOleInPlaceSite
+        || iid == IID_IOleInPlaceSiteEx
+        || iid == IID_IOleInPlaceSiteWindowless
+    {
+        std::ptr::addr_of_mut!((*obj).inplace_site_vtbl) as *mut c_void
+    } else if iid == IID_IOleInPlaceUIWindow || iid == IID_IOleInPlaceFrame {
+        std::ptr::addr_of_mut!((*obj).inplace_frame_vtbl) as *mut c_void
+    } else if iid == IID_IOleControlSite {
+        std::ptr::addr_of_mut!((*obj).control_site_vtbl) as *mut c_void
+    } else {
+        return E_NOINTERFACE;
+    };
+    IocsObject::add_ref(obj);
+    std::ptr::write_unaligned(ppv, iface_ptr);
+    S_OK
+}
+
+// --- IOleClientSite sub-object (offset 0x00, 9 slots) ---
+
+unsafe extern "win64" fn iocs_cs_qi(
+    this: *mut c_void,
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    qi_helper(
-        this,
-        riid,
-        ppv,
-        &[
-            IID_IOleClientSite,
-            IID_IOleContainer,
-            IID_IOleInPlaceSite,
-            IID_IOleInPlaceSiteEx,
-            IID_IOleInPlaceSiteWindowless,
-            IID_IOleInPlaceFrame,
-            IID_IOleControlSite,
-        ],
-    )
+    iocs_qi_base(this as *mut IocsObject, riid, ppv)
 }
 
-unsafe extern "win64" fn iocs_release(this: *mut ComObj<IocsInner>) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        iocs_detach_inner(ComObj::inner(this));
-        drop(Box::from_raw(this));
-        0
-    } else {
-        prev - 1
-    }
+unsafe extern "win64" fn iocs_cs_add_ref(this: *mut c_void) -> u32 {
+    IocsObject::add_ref(this as *mut IocsObject)
 }
 
-unsafe extern "win64" fn iocs_save_object(_this: *mut ComObj<IocsInner>) -> HRESULT {
+unsafe extern "win64" fn iocs_cs_release(this: *mut c_void) -> u32 {
+    IocsObject::release(this as *mut IocsObject)
+}
+
+unsafe extern "win64" fn iocs_save_object(_this: *mut c_void) -> HRESULT {
     E_NOTIMPL
 }
 
 unsafe extern "win64" fn iocs_get_moniker(
-    _this: *mut ComObj<IocsInner>,
+    _this: *mut c_void,
     _assign: DWORD,
     _which: DWORD,
     ppmk: *mut *mut c_void,
@@ -2078,40 +2208,565 @@ unsafe extern "win64" fn iocs_get_moniker(
 }
 
 unsafe extern "win64" fn iocs_get_container(
-    this: *mut ComObj<IocsInner>,
+    this: *mut c_void,
     pp_container: *mut *mut c_void,
 ) -> HRESULT {
-    iocs_qi(this, &IID_IOleContainer, pp_container)
+    iocs_qi_base(this as *mut IocsObject, &IID_IOleContainer, pp_container)
 }
 
-unsafe extern "win64" fn iocs_show_object(_this: *mut ComObj<IocsInner>) -> HRESULT {
+unsafe extern "win64" fn iocs_show_object(_this: *mut c_void) -> HRESULT {
     S_OK
 }
 
-unsafe extern "win64" fn iocs_on_show_window(
-    _this: *mut ComObj<IocsInner>,
-    _show: BOOL,
-) -> HRESULT {
+unsafe extern "win64" fn iocs_on_show_window(_this: *mut c_void, _show: BOOL) -> HRESULT {
     E_NOTIMPL
 }
 
-unsafe extern "win64" fn iocs_request_new_layout(_this: *mut ComObj<IocsInner>) -> HRESULT {
+unsafe extern "win64" fn iocs_request_new_layout(_this: *mut c_void) -> HRESULT {
     E_NOTIMPL
 }
 
-fn iocs_vtbl() -> *const usize {
+fn iocs_client_site_vtbl() -> *const usize {
     static VTBL: OnceLock<[usize; 9]> = OnceLock::new();
     register_vtable_once(&VTBL, || {
         [
-            iocs_qi as *const () as usize,
-            com_add_ref::<IocsInner> as *const () as usize,
-            iocs_release as *const () as usize,
+            iocs_cs_qi as *const () as usize,
+            iocs_cs_add_ref as *const () as usize,
+            iocs_cs_release as *const () as usize,
             iocs_save_object as *const () as usize,
             iocs_get_moniker as *const () as usize,
             iocs_get_container as *const () as usize,
             iocs_show_object as *const () as usize,
             iocs_on_show_window as *const () as usize,
             iocs_request_new_layout as *const () as usize,
+        ]
+    })
+}
+
+// --- IOleContainer sub-object (6 slots: IUnknown + IParseDisplayName + IOleContainer) ---
+
+unsafe extern "win64" fn iocs_cont_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, container_vtbl));
+    iocs_qi_base(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn iocs_cont_add_ref(this: *mut c_void) -> u32 {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, container_vtbl));
+    IocsObject::add_ref(obj)
+}
+
+unsafe extern "win64" fn iocs_cont_release(this: *mut c_void) -> u32 {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, container_vtbl));
+    IocsObject::release(obj)
+}
+
+unsafe extern "win64" fn iocs_cont_parse_display_name(
+    _this: *mut c_void,
+    _pbc: *mut c_void,
+    _display_name: LPCWSTR,
+    pch_eaten: *mut u32,
+    ppmk_out: *mut *mut c_void,
+) -> HRESULT {
+    if !pch_eaten.is_null() {
+        std::ptr::write_unaligned(pch_eaten, 0);
+    }
+    write_null_out(ppmk_out);
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_cont_enum_objects(
+    _this: *mut c_void,
+    _flags: DWORD,
+    ppenum: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppenum);
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_cont_lock_container(_this: *mut c_void, _lock: BOOL) -> HRESULT {
+    S_OK
+}
+
+fn iocs_container_vtbl() -> *const usize {
+    static VTBL: OnceLock<[usize; 6]> = OnceLock::new();
+    register_vtable_once(&VTBL, || {
+        [
+            iocs_cont_qi as *const () as usize,
+            iocs_cont_add_ref as *const () as usize,
+            iocs_cont_release as *const () as usize,
+            iocs_cont_parse_display_name as *const () as usize,
+            iocs_cont_enum_objects as *const () as usize,
+            iocs_cont_lock_container as *const () as usize,
+        ]
+    })
+}
+
+// --- IOleInPlaceSiteWindowless sub-object (30 slots: IUnknown + IOleWindow +
+//     IOleInPlaceSite + IOleInPlaceSiteEx + IOleInPlaceSiteWindowless) ---
+
+unsafe extern "win64" fn iocs_ips_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, inplace_site_vtbl));
+    iocs_qi_base(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn iocs_ips_add_ref(this: *mut c_void) -> u32 {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, inplace_site_vtbl));
+    IocsObject::add_ref(obj)
+}
+
+unsafe extern "win64" fn iocs_ips_release(this: *mut c_void) -> u32 {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, inplace_site_vtbl));
+    IocsObject::release(obj)
+}
+
+unsafe extern "win64" fn iocs_ips_get_window(this: *mut c_void, phwnd: *mut HWND) -> HRESULT {
+    if phwnd.is_null() {
+        return E_POINTER;
+    }
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, inplace_site_vtbl));
+    let hwnd = (*obj).state.lock().unwrap_or_else(|e| e.into_inner()).hwnd;
+    std::ptr::write_unaligned(phwnd, hwnd);
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_context_sensitive_help(
+    _this: *mut c_void,
+    _enter_mode: BOOL,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_can_inplace_activate(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_on_inplace_activate(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_on_ui_activate(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_get_window_context(
+    this: *mut c_void,
+    pp_frame: *mut *mut c_void,
+    pp_doc: *mut *mut c_void,
+    lprc_pos: *mut [i32; 4],
+    lprc_clip: *mut [i32; 4],
+    lp_frame_info: *mut u8,
+) -> HRESULT {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, inplace_site_vtbl));
+    write_null_out(pp_doc);
+    if !pp_frame.is_null() {
+        let _ = iocs_qi_base(obj, &IID_IOleInPlaceFrame, pp_frame);
+    }
+    let hwnd = (*obj).state.lock().unwrap_or_else(|e| e.into_inner()).hwnd;
+    let rect = [0i32; 4];
+    if !lprc_pos.is_null() {
+        std::ptr::write_unaligned(lprc_pos, rect);
+    }
+    if !lprc_clip.is_null() {
+        std::ptr::write_unaligned(lprc_clip, rect);
+    }
+    if !lp_frame_info.is_null() {
+        // OLEINPLACEFRAMEINFO: cb(u32), fMDIApp(BOOL), hwndFrame(HWND), haccel(HACCEL), cAccelEntries(u32)
+        std::ptr::write_unaligned(lp_frame_info as *mut u32, 32);
+        std::ptr::write_unaligned(lp_frame_info.add(4) as *mut i32, FALSE);
+        std::ptr::write_unaligned(lp_frame_info.add(8) as *mut HWND, hwnd);
+        std::ptr::write_unaligned(lp_frame_info.add(16) as *mut usize, 0);
+        std::ptr::write_unaligned(lp_frame_info.add(24) as *mut u32, 0);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_scroll(_this: *mut c_void, _scroll_extant: u64) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_on_ui_deactivate(_this: *mut c_void, _undoable: BOOL) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_on_inplace_deactivate(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_discard_undo_state(_this: *mut c_void) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_deactivate_and_undo(_this: *mut c_void) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_on_pos_rect_change(
+    _this: *mut c_void,
+    _lprc_pos_rect: *const [i32; 4],
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_on_inplace_activate_ex(
+    _this: *mut c_void,
+    pf_no_redraw: *mut BOOL,
+    _flags: DWORD,
+) -> HRESULT {
+    if !pf_no_redraw.is_null() {
+        std::ptr::write_unaligned(pf_no_redraw, FALSE);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_on_inplace_deactivate_ex(
+    _this: *mut c_void,
+    _no_redraw: BOOL,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_request_ui_activate(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_can_windowless_activate(_this: *mut c_void) -> HRESULT {
+    S_FALSE
+}
+
+unsafe extern "win64" fn iocs_ips_get_capture(_this: *mut c_void) -> HRESULT {
+    S_FALSE
+}
+
+unsafe extern "win64" fn iocs_ips_set_capture(_this: *mut c_void, _capture: BOOL) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_get_focus(_this: *mut c_void) -> HRESULT {
+    S_FALSE
+}
+
+unsafe extern "win64" fn iocs_ips_set_focus(_this: *mut c_void, _focus: BOOL) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_get_dc(
+    _this: *mut c_void,
+    _prc: *const [i32; 4],
+    _flags: DWORD,
+    phdc: *mut HANDLE,
+) -> HRESULT {
+    if !phdc.is_null() {
+        std::ptr::write_unaligned(phdc, std::ptr::null_mut());
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_release_dc(_this: *mut c_void, _hdc: HANDLE) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_invalidate_rect(
+    _this: *mut c_void,
+    _prc: *const [i32; 4],
+    _erase: BOOL,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_invalidate_rgn(
+    _this: *mut c_void,
+    _hrgn: HANDLE,
+    _erase: BOOL,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ips_scroll_rect(
+    _this: *mut c_void,
+    _dx: i32,
+    _dy: i32,
+    _prc_scroll: *const [i32; 4],
+    _prc_clip: *const [i32; 4],
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_adjust_rect(
+    _this: *mut c_void,
+    _prc: *mut [i32; 4],
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ips_on_def_window_message(
+    _this: *mut c_void,
+    _msg: UINT,
+    _wparam: WPARAM,
+    _lparam: LPARAM,
+    pl_result: *mut LRESULT,
+) -> HRESULT {
+    if !pl_result.is_null() {
+        std::ptr::write_unaligned(pl_result, 0);
+    }
+    S_FALSE
+}
+
+fn iocs_inplace_site_vtbl() -> *const usize {
+    static VTBL: OnceLock<[usize; 30]> = OnceLock::new();
+    register_vtable_once(&VTBL, || {
+        [
+            iocs_ips_qi as *const () as usize,
+            iocs_ips_add_ref as *const () as usize,
+            iocs_ips_release as *const () as usize,
+            iocs_ips_get_window as *const () as usize,
+            iocs_ips_context_sensitive_help as *const () as usize,
+            iocs_ips_can_inplace_activate as *const () as usize,
+            iocs_ips_on_inplace_activate as *const () as usize,
+            iocs_ips_on_ui_activate as *const () as usize,
+            iocs_ips_get_window_context as *const () as usize,
+            iocs_ips_scroll as *const () as usize,
+            iocs_ips_on_ui_deactivate as *const () as usize,
+            iocs_ips_on_inplace_deactivate as *const () as usize,
+            iocs_ips_discard_undo_state as *const () as usize,
+            iocs_ips_deactivate_and_undo as *const () as usize,
+            iocs_ips_on_pos_rect_change as *const () as usize,
+            iocs_ips_on_inplace_activate_ex as *const () as usize,
+            iocs_ips_on_inplace_deactivate_ex as *const () as usize,
+            iocs_ips_request_ui_activate as *const () as usize,
+            iocs_ips_can_windowless_activate as *const () as usize,
+            iocs_ips_get_capture as *const () as usize,
+            iocs_ips_set_capture as *const () as usize,
+            iocs_ips_get_focus as *const () as usize,
+            iocs_ips_set_focus as *const () as usize,
+            iocs_ips_get_dc as *const () as usize,
+            iocs_ips_release_dc as *const () as usize,
+            iocs_ips_invalidate_rect as *const () as usize,
+            iocs_ips_invalidate_rgn as *const () as usize,
+            iocs_ips_scroll_rect as *const () as usize,
+            iocs_ips_adjust_rect as *const () as usize,
+            iocs_ips_on_def_window_message as *const () as usize,
+        ]
+    })
+}
+
+// --- IOleInPlaceFrame sub-object (15 slots: IUnknown + IOleWindow +
+//     IOleInPlaceUIWindow + IOleInPlaceFrame) ---
+
+unsafe extern "win64" fn iocs_ipf_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, inplace_frame_vtbl));
+    iocs_qi_base(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn iocs_ipf_add_ref(this: *mut c_void) -> u32 {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, inplace_frame_vtbl));
+    IocsObject::add_ref(obj)
+}
+
+unsafe extern "win64" fn iocs_ipf_release(this: *mut c_void) -> u32 {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, inplace_frame_vtbl));
+    IocsObject::release(obj)
+}
+
+unsafe extern "win64" fn iocs_ipf_get_window(this: *mut c_void, phwnd: *mut HWND) -> HRESULT {
+    if phwnd.is_null() {
+        return E_POINTER;
+    }
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, inplace_frame_vtbl));
+    let hwnd = (*obj).state.lock().unwrap_or_else(|e| e.into_inner()).hwnd;
+    std::ptr::write_unaligned(phwnd, hwnd);
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ipf_context_sensitive_help(
+    _this: *mut c_void,
+    _enter_mode: BOOL,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ipf_get_border(
+    _this: *mut c_void,
+    _lprect: *mut [i32; 4],
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ipf_request_border_space(
+    _this: *mut c_void,
+    _pborderwidths: *const [i32; 4],
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ipf_set_border_space(
+    _this: *mut c_void,
+    _pborderwidths: *const [i32; 4],
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ipf_set_active_object(
+    _this: *mut c_void,
+    _p_active_obj: *mut c_void,
+    _psz_obj_name: LPCWSTR,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ipf_insert_menus(
+    _this: *mut c_void,
+    _hmenu_shared: HANDLE,
+    _lp_menu_widths: *mut c_void,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ipf_set_menu(
+    _this: *mut c_void,
+    _hmenu_shared: HANDLE,
+    _holemenu: HANDLE,
+    _hwnd_active_obj: HWND,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ipf_remove_menus(
+    _this: *mut c_void,
+    _hmenu_shared: HANDLE,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ipf_set_status_text(
+    _this: *mut c_void,
+    _psz_status_text: LPCWSTR,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ipf_enable_modeless(_this: *mut c_void, _enable: BOOL) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ipf_translate_accelerator(
+    _this: *mut c_void,
+    _lpmsg: *mut MSG,
+    _w_id: u16,
+) -> HRESULT {
+    S_FALSE
+}
+
+fn iocs_inplace_frame_vtbl() -> *const usize {
+    static VTBL: OnceLock<[usize; 15]> = OnceLock::new();
+    register_vtable_once(&VTBL, || {
+        [
+            iocs_ipf_qi as *const () as usize,
+            iocs_ipf_add_ref as *const () as usize,
+            iocs_ipf_release as *const () as usize,
+            iocs_ipf_get_window as *const () as usize,
+            iocs_ipf_context_sensitive_help as *const () as usize,
+            iocs_ipf_get_border as *const () as usize,
+            iocs_ipf_request_border_space as *const () as usize,
+            iocs_ipf_set_border_space as *const () as usize,
+            iocs_ipf_set_active_object as *const () as usize,
+            iocs_ipf_insert_menus as *const () as usize,
+            iocs_ipf_set_menu as *const () as usize,
+            iocs_ipf_remove_menus as *const () as usize,
+            iocs_ipf_set_status_text as *const () as usize,
+            iocs_ipf_enable_modeless as *const () as usize,
+            iocs_ipf_translate_accelerator as *const () as usize,
+        ]
+    })
+}
+
+// --- IOleControlSite sub-object (10 slots) ---
+
+unsafe extern "win64" fn iocs_ctrl_qi(
+    this: *mut c_void,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, control_site_vtbl));
+    iocs_qi_base(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn iocs_ctrl_add_ref(this: *mut c_void) -> u32 {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, control_site_vtbl));
+    IocsObject::add_ref(obj)
+}
+
+unsafe extern "win64" fn iocs_ctrl_release(this: *mut c_void) -> u32 {
+    let obj = IocsObject::from_sub(this, std::mem::offset_of!(IocsObject, control_site_vtbl));
+    IocsObject::release(obj)
+}
+
+unsafe extern "win64" fn iocs_ctrl_on_control_info_changed(_this: *mut c_void) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ctrl_lock_inplace_active(_this: *mut c_void, _lock: BOOL) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ctrl_get_extended_control(
+    _this: *mut c_void,
+    pp_disp: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(pp_disp);
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ctrl_transform_coords(
+    _this: *mut c_void,
+    _p_ptl_himetric: *mut Sizel,
+    _p_ptf_container: *mut [f32; 2],
+    _flags: DWORD,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ctrl_translate_accelerator(
+    _this: *mut c_void,
+    _p_msg: *mut MSG,
+    _grf_modifiers: DWORD,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn iocs_ctrl_on_focus(_this: *mut c_void, _got_focus: BOOL) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn iocs_ctrl_show_property_frame(_this: *mut c_void) -> HRESULT {
+    E_NOTIMPL
+}
+
+fn iocs_control_site_vtbl() -> *const usize {
+    static VTBL: OnceLock<[usize; 10]> = OnceLock::new();
+    register_vtable_once(&VTBL, || {
+        [
+            iocs_ctrl_qi as *const () as usize,
+            iocs_ctrl_add_ref as *const () as usize,
+            iocs_ctrl_release as *const () as usize,
+            iocs_ctrl_on_control_info_changed as *const () as usize,
+            iocs_ctrl_lock_inplace_active as *const () as usize,
+            iocs_ctrl_get_extended_control as *const () as usize,
+            iocs_ctrl_transform_coords as *const () as usize,
+            iocs_ctrl_translate_accelerator as *const () as usize,
+            iocs_ctrl_on_focus as *const () as usize,
+            iocs_ctrl_show_property_frame as *const () as usize,
         ]
     })
 }
@@ -2126,15 +2781,15 @@ unsafe extern "win64" fn iocs_wndproc(
     if raw == 0 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let obj = raw as *mut ComObj<IocsInner>;
-    let orig = ComObj::inner(obj)
+    let obj = raw as *mut IocsObject;
+    let orig = (*obj)
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .orig_wndproc;
     if msg == WM_NCDESTROY {
-        iocs_detach_inner(ComObj::inner(obj));
-        iocs_release(obj);
+        iocs_detach_object(&*obj);
+        IocsObject::release(obj);
     }
     if orig != 0 {
         crate::call_guest8(orig, hwnd as u64, msg as u64, wparam as u64, lparam as u64, 0, 0, 0, 0)
@@ -2249,16 +2904,19 @@ pub unsafe extern "win64" fn AtlAxAttachControl(
         control
     };
 
-    let obj = ComObj::new(
-        iocs_vtbl(),
-        IocsInner {
-            state: Mutex::new(IocsState {
-                hwnd,
-                control: stored_ctrl,
-                orig_wndproc: 0,
-            }),
-        },
-    );
+    let obj = Box::into_raw(Box::new(IocsObject {
+        client_site_vtbl: iocs_client_site_vtbl(),
+        container_vtbl: iocs_container_vtbl(),
+        inplace_site_vtbl: iocs_inplace_site_vtbl(),
+        inplace_frame_vtbl: iocs_inplace_frame_vtbl(),
+        control_site_vtbl: iocs_control_site_vtbl(),
+        refs: AtomicU32::new(1),
+        state: Mutex::new(IocsState {
+            hwnd,
+            control: stored_ctrl,
+            orig_wndproc: 0,
+        }),
+    }));
 
     if hr_ole >= 0 && !ole_obj.is_null() {
         let _ = com_call_slot(ole_obj, 3, obj as u64, 0, 0, 0, 0, 0, 0);
@@ -2268,20 +2926,20 @@ pub unsafe extern "win64" fn AtlAxAttachControl(
         let wp = iocs_wndproc as *const () as usize;
         crate::register_native_va(wp as u64, wp);
         let orig = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, wp as isize) as usize;
-        ComObj::inner(obj)
+        (*obj)
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .orig_wndproc = orig;
-        ComObj::add_ref(obj);
+        IocsObject::add_ref(obj);
         SetPropW(hwnd, iocs_prop_ptr(), obj as usize);
     }
 
     if !container.is_null() {
-        ComObj::add_ref(obj);
+        IocsObject::add_ref(obj);
         std::ptr::write_unaligned(container, obj as *mut c_void);
     }
-    iocs_release(obj);
+    IocsObject::release(obj);
 
     if !hwnd.is_null() { S_OK } else { S_FALSE }
 }
@@ -2425,8 +3083,8 @@ pub unsafe extern "win64" fn AtlAxGetHost(hwnd: HWND, host: *mut *mut c_void) ->
     if raw == 0 {
         return E_FAIL;
     }
-    let obj = raw as *mut ComObj<IocsInner>;
-    iocs_qi(obj, &IID_IUnknown, host)
+    let obj = raw as *mut IocsObject;
+    iocs_qi_base(obj, &IID_IUnknown, host)
 }
 
 pub unsafe extern "win64" fn AtlAxGetControl(hwnd: HWND, p_unk: *mut *mut c_void) -> HRESULT {
@@ -2438,8 +3096,8 @@ pub unsafe extern "win64" fn AtlAxGetControl(hwnd: HWND, p_unk: *mut *mut c_void
     if raw == 0 {
         return E_FAIL;
     }
-    let obj = raw as *mut ComObj<IocsInner>;
-    let ctrl = ComObj::inner(obj)
+    let obj = raw as *mut IocsObject;
+    let ctrl = (*obj)
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2527,14 +3185,25 @@ unsafe fn convert_ax_dialog_template(src_tmpl: *const u8) -> Option<Vec<u16>> {
         }
         off = title_end;
 
-        let extra_bytes = rd16(off) as usize;
-        if extra_bytes != 0 {
-            let words = (extra_bytes + 1) / 2;
-            push_words(&mut out, off, off + words * 2);
-            off += words * 2;
-        } else {
+        let extra_count = rd16(off) as usize;
+        if extra_count == 0 {
             out.push(0);
             off += 2;
+        } else {
+            // DLGITEMTEMPLATEEX.extraCount counts only the creation-data bytes following the
+            // 2-byte extraCount WORD; standard DLGITEMTEMPLATE includes the 2-byte count itself.
+            let total_bytes = if ext { 2 + extra_count } else { extra_count.max(2) };
+            let mut p = off;
+            let end_b = off + total_bytes;
+            while p + 2 <= end_b {
+                out.push(rd16(p));
+                p += 2;
+            }
+            if p < end_b {
+                let last_byte = std::ptr::read_unaligned(src_tmpl.add(p));
+                out.push(last_byte as u16);
+            }
+            off = end_b;
         }
     }
     Some(out)
@@ -3351,9 +4020,142 @@ mod tests {
             assert_eq!(AtlUnmarshalPtr(stm, &IID_MOCK_ALT, &mut out), S_OK);
             assert_eq!(out, &mut obj as *mut MockUnk as *mut c_void);
             assert_eq!(obj.refs.load(Ordering::Acquire), 2);
+            // Calling AtlFreeMarshalStream after AtlUnmarshalPtr must NOT double-release `obj`.
+            assert_eq!(AtlFreeMarshalStream(stm), S_OK);
+            assert_eq!(obj.refs.load(Ordering::Acquire), 2);
             com_call_release(out);
-            com_call_release(stm);
             assert_eq!(obj.refs.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn atl_iocs_distinct_interface_vtables_and_dispatch() {
+        unsafe {
+            let mut mock = MockUnk {
+                vtbl: mock_vtbl(),
+                refs: AtomicU32::new(1),
+                other_iface_offset: 0,
+            };
+            let mut site: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                AtlAxAttachControl(
+                    &mut mock as *mut MockUnk as *mut c_void,
+                    std::ptr::null_mut(),
+                    &mut site,
+                ),
+                S_FALSE
+            );
+            assert!(!site.is_null());
+
+            let mut cont: *mut c_void = std::ptr::null_mut();
+            let mut ips: *mut c_void = std::ptr::null_mut();
+            let mut ipf: *mut c_void = std::ptr::null_mut();
+            let mut ctrl_site: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(site, &IID_IOleContainer, &mut cont), S_OK);
+            assert_eq!(com_call_qi(site, &IID_IOleInPlaceSiteWindowless, &mut ips), S_OK);
+            assert_eq!(com_call_qi(site, &IID_IOleInPlaceFrame, &mut ipf), S_OK);
+            assert_eq!(com_call_qi(site, &IID_IOleControlSite, &mut ctrl_site), S_OK);
+
+            // Distinct COM sub-object pointers for distinct interfaces
+            assert_ne!(site, cont);
+            assert_ne!(site, ips);
+            assert_ne!(site, ipf);
+            assert_ne!(site, ctrl_site);
+            assert_ne!(cont, ips);
+
+            // COM IUnknown identity holds across all sub-objects
+            let mut unk_a: *mut c_void = std::ptr::null_mut();
+            let mut unk_b: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(cont, &IID_IUnknown, &mut unk_a), S_OK);
+            assert_eq!(com_call_qi(ctrl_site, &IID_IUnknown, &mut unk_b), S_OK);
+            assert_eq!(unk_a, site);
+            assert_eq!(unk_b, site);
+
+            // Invoke high/distinct vtable slots safely without crashing or misdispatching
+            let mut ppenum: *mut c_void = 0x1234usize as *mut c_void;
+            assert_eq!(
+                super::com_call_slot(cont, 4, 0, (&mut ppenum as *mut *mut c_void) as u64, 0, 0, 0, 0, 0)
+                    as HRESULT,
+                E_NOTIMPL
+            );
+            assert!(ppenum.is_null());
+            // IOleInPlaceSite::CanInPlaceActivate (slot 5)
+            assert_eq!(super::com_call_slot(ips, 5, 0, 0, 0, 0, 0, 0, 0) as HRESULT, S_OK);
+            // IOleInPlaceSiteWindowless::CanWindowlessActivate (slot 18) & OnDefWindowMessage (slot 29)
+            assert_eq!(super::com_call_slot(ips, 18, 0, 0, 0, 0, 0, 0, 0) as HRESULT, S_FALSE);
+            let mut lres: LRESULT = 99;
+            assert_eq!(
+                super::com_call_slot(ips, 29, 0, 0, 0, (&mut lres as *mut LRESULT) as u64, 0, 0, 0)
+                    as HRESULT,
+                S_FALSE
+            );
+            assert_eq!(lres, 0);
+            // IOleInPlaceFrame::EnableModeless (slot 13)
+            assert_eq!(super::com_call_slot(ipf, 13, 1, 0, 0, 0, 0, 0, 0) as HRESULT, S_OK);
+            // IOleControlSite::OnFocus (slot 8)
+            assert_eq!(super::com_call_slot(ctrl_site, 8, 1, 0, 0, 0, 0, 0, 0) as HRESULT, S_OK);
+
+            com_call_release(unk_a);
+            com_call_release(unk_b);
+            com_call_release(ctrl_site);
+            com_call_release(ipf);
+            com_call_release(ips);
+            com_call_release(cont);
+            com_call_release(site);
+            assert_eq!(mock.refs.load(Ordering::Acquire), 1);
+        }
+    }
+
+    #[test]
+    fn atl_convert_ax_dialog_template_ex_extra_count() {
+        unsafe {
+            // Build a DLGTEMPLATEEX with 2 items:
+            // Item 1 has extraCount = 4 bytes ([0x11, 0x22, 0x33, 0x44])
+            // Item 2 has class "{1234}" and extraCount = 1 byte ([0x5A])
+            let mut raw: Vec<u16> = Vec::new();
+            // DLGTEMPLATEEX header (26 bytes = 13 u16s)
+            raw.push(1); // dlgVer
+            raw.push(0xFFFF); // signature
+            raw.extend_from_slice(&[0, 0]); // helpID
+            raw.extend_from_slice(&[0, 0]); // exStyle
+            raw.extend_from_slice(&[0, 0]); // style (no DS_SETFONT)
+            raw.push(2); // cDlgItems = 2
+            raw.extend_from_slice(&[0, 0, 100, 100]); // x, y, cx, cy
+            raw.push(0); // menu = ""
+            raw.push(0); // class = ""
+            raw.push(0); // title = ""
+            // Align to 4 bytes before Item 1
+            if raw.len() % 2 != 0 {
+                raw.push(0);
+            }
+            // Item 1: DLGITEMTEMPLATEEX (24 bytes = 12 u16s)
+            raw.extend_from_slice(&[0; 12]);
+            raw.extend_from_slice(&[0xFFFF, 0x0080]); // class atom: Button
+            raw.push(0); // title = ""
+            raw.push(4); // extraCount = 4 payload bytes
+            raw.push(0x2211); // payload bytes 0..2
+            raw.push(0x4433); // payload bytes 2..4
+            // Align to 4 bytes before Item 2
+            if raw.len() % 2 != 0 {
+                raw.push(0);
+            }
+            // Item 2: DLGITEMTEMPLATEEX (24 bytes = 12 u16s)
+            raw.extend_from_slice(&[0; 12]);
+            for ch in "{1234}\0".encode_utf16() {
+                raw.push(ch);
+            }
+            raw.push(0); // title = ""
+            raw.push(1); // extraCount = 1 payload byte
+            raw.push(0x005A); // 1 payload byte 0x5A (+ trailing pad)
+
+            let conv = convert_ax_dialog_template(raw.as_ptr() as *const u8).unwrap();
+            // Item 1's 4 payload bytes (0x2211, 0x4433) must NOT be truncated
+            assert!(conv.windows(3).any(|w| w == [4, 0x2211, 0x4433]));
+            // Item 2's class "{1234}" must be rewritten to "AtlAxWin" followed by "{1234}"
+            let ax_win = strings::to_wide_z("AtlAxWin");
+            assert!(conv.windows(ax_win.len()).any(|w| w == ax_win.as_slice()));
+            // Item 2's 1-byte creation data must be preserved
+            assert!(conv.windows(2).any(|w| w == [1, 0x005A]));
         }
     }
 
