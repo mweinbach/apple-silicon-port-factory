@@ -460,6 +460,13 @@ unsafe fn try_builtin_dll_get_class_object(
         super::wmp::DllGetClassObject,
         super::wmphoto::DllGetClassObject,
         super::photometadatahandler::DllGetClassObject,
+        super::explorerframe::DllGetClassObject,
+        super::browseui::DllGetClassObject,
+        super::thumbcache::DllGetClassObject,
+        super::hlink::DllGetClassObject,
+        super::inkobj::DllGetClassObject,
+        super::rtscom::DllGetClassObject,
+        super::shdocvw::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -7848,6 +7855,55 @@ mod tests {
                 ("CLSID_PhotoMetadataHandler", crate::com::guid("a38b883c-1682-497e-97b0-0a3a9e801682").to_bytes()),
                 ("CLSID_IeProxyPSFactoryBuffer", crate::com::guid("a4a1a128-768f-41e0-bf75-e4fddd701cba").to_bytes()),
                 ("CLSID_DispExPSFactoryBuffer", crate::com::guid("a6ef9860-c720-11d0-9337-00a0c90dcaa9").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+        }
+    }
+
+    #[test]
+    fn wave4_shell_text_tablet_ink_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_InternetShortcut", crate::com::guid("fbf23b40-e3f0-101b-8488-00aa003e56f8").to_bytes()),
+                ("CLSID_NamespaceTreeControl", crate::com::guid("ae054212-3535-4430-83ed-d501aa6680e6").to_bytes()),
+                ("CLSID_TaskbarList", crate::com::guid("56fdf344-fd6d-11d0-958a-006097c9a090").to_bytes()),
+                ("CLSID_AutoComplete", crate::com::guid("00bb2763-6a77-11d0-a535-00c04fd7d062").to_bytes()),
+                ("CLSID_ACLMulti", crate::com::guid("00bb2765-6a77-11d0-a535-00c04fd7d062").to_bytes()),
+                ("CLSID_ACListISF", crate::com::guid("03c036f1-a186-11d0-824a-00aa005b4383").to_bytes()),
+                ("CLSID_ProgressDialog", crate::com::guid("f8383852-fcd3-11d1-a6b9-006097df5bd4").to_bytes()),
+                ("CLSID_CompCatCacheDaemon", crate::com::guid("8c7461ef-2b13-11d2-be35-3078302c2030").to_bytes()),
+                ("CLSID_LocalThumbnailCache", crate::com::guid("50ef4544-ac9f-4a8e-b21b-8a26180db13f").to_bytes()),
+                ("CLSID_SharedBitmap", crate::com::guid("4db26476-6787-4046-b836-e8412a9e8a27").to_bytes()),
+                ("CLSID_StdHlink", crate::com::guid("79eac9d0-baf9-11ce-8c82-00aa004ba90b").to_bytes()),
+                ("CLSID_StdHlinkBrowseContext", crate::com::guid("79eac9d1-baf9-11ce-8c82-00aa004ba90b").to_bytes()),
+                ("CLSID_InkRecognizers", crate::com::guid("9fd4e808-f6e6-4e65-98d3-aa39054c1255").to_bytes()),
+                ("CLSID_InkRectangle", crate::com::guid("43b07326-aae0-4b62-a83d-5fd768b7353c").to_bytes()),
+                ("CLSID_RealTimeStylus", crate::com::guid("e26b366d-f998-43ce-836f-cb6d904432b0").to_bytes()),
             ];
             for (name, clsid) in clsids {
                 let mut obj: *mut c_void = std::ptr::null_mut();
