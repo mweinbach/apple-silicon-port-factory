@@ -7,6 +7,7 @@
 //! and track duration, and handles all standard `DRV_*` and `MCI_*` commands.
 
 use std::collections::HashMap;
+use std::mem::offset_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -342,11 +343,13 @@ pub unsafe extern "win64" fn DriverProc(
         MCI_OPEN_DRIVER => {
             let mut file_name = String::new();
             let mut meta: Option<MidiHeaderMeta> = None;
-            let parms = dw_param2 as *const MciOpenParmsW;
+            let parms = dw_param2 as *const u8;
             if !parms.is_null() && (flags & MCI_OPEN_ELEMENT) != 0 {
-                let p = std::ptr::read_unaligned(parms);
-                if !p.lpstr_element_name.is_null() {
-                    file_name = crate::strings::from_wide(p.lpstr_element_name);
+                let elem_ptr = std::ptr::read_unaligned(
+                    parms.add(offset_of!(MciOpenParmsW, lpstr_element_name)) as *const *const u16,
+                );
+                if !elem_ptr.is_null() {
+                    file_name = crate::strings::from_wide(elem_ptr);
                     if let Some(host_path) = crate::path::to_host(&file_name) {
                         if let Ok(bytes) = std::fs::read(&host_path) {
                             meta = parse_smf_metadata(&bytes);
@@ -513,56 +516,77 @@ pub unsafe extern "win64" fn DriverProc(
             }
         }
         MCI_SET => {
-            let parms = dw_param2 as *const MciSeqSetParms;
-            if parms.is_null() {
+            let base = dw_param2 as *const u8;
+            if base.is_null() {
                 MCIERR_NULL_PARAMETER_BLOCK
             } else {
-                let p = std::ptr::read_unaligned(parms);
                 let mut map = seq_devices().lock().unwrap_or_else(|e| e.into_inner());
                 let Some(dev) = map.get_mut(&dw_dev_id) else {
                     return MCIERR_INVALID_DEVICE_ID as LONG_PTR;
                 };
                 if (flags & MCI_SET_TIME_FORMAT) != 0 {
-                    match p.dw_time_format {
+                    let tf = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciSeqSetParms, dw_time_format)) as *const DWORD,
+                    );
+                    match tf {
                         MCI_FORMAT_MILLISECONDS | MCI_SEQ_FORMAT_SONGPTR => {
-                            dev.time_format = p.dw_time_format;
+                            dev.time_format = tf;
                         }
                         _ => return MCIERR_BAD_TIME_FORMAT as LONG_PTR,
                     }
                 }
                 if (flags & MCI_SEQ_SET_TEMPO) != 0 {
-                    dev.tempo_bpm = p.dw_tempo.max(1);
+                    let tempo = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciSeqSetParms, dw_tempo)) as *const DWORD,
+                    );
+                    dev.tempo_bpm = tempo.max(1);
                 }
                 if (flags & MCI_SEQ_SET_PORT) != 0 {
-                    dev.port = p.dw_port;
+                    dev.port = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciSeqSetParms, dw_port)) as *const DWORD,
+                    );
                 }
                 if (flags & MCI_SEQ_SET_MASTER) != 0 {
-                    dev.master = p.dw_master;
+                    dev.master = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciSeqSetParms, dw_master)) as *const DWORD,
+                    );
                 }
                 if (flags & MCI_SEQ_SET_SLAVE) != 0 {
-                    dev.slave = p.dw_slave;
+                    dev.slave = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciSeqSetParms, dw_slave)) as *const DWORD,
+                    );
                 }
                 if (flags & MCI_SEQ_SET_OFFSET) != 0 {
-                    dev.offset = p.dw_offset;
+                    dev.offset = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciSeqSetParms, dw_offset)) as *const DWORD,
+                    );
                 }
                 MMSYSERR_NOERROR
             }
         }
         MCI_PLAY => {
-            let parms = dw_param2 as *const MciPlayParms;
+            let parms = dw_param2 as *const u8;
             let mut map = seq_devices().lock().unwrap_or_else(|e| e.into_inner());
             let Some(dev) = map.get_mut(&dw_dev_id) else {
                 return MCIERR_INVALID_DEVICE_ID as LONG_PTR;
             };
             let mut start = dev.current_pos_ms();
             let mut end = dev.length_ms;
-            if !parms.is_null() {
-                let p = std::ptr::read_unaligned(parms);
+            if (flags & (MCI_FROM | MCI_TO)) != 0 {
+                if parms.is_null() {
+                    return MCIERR_NULL_PARAMETER_BLOCK as LONG_PTR;
+                }
                 if (flags & MCI_FROM) != 0 {
-                    start = dev.cur_format_to_ms(p.dw_from);
+                    let dw_from = std::ptr::read_unaligned(
+                        parms.add(offset_of!(MciPlayParms, dw_from)) as *const DWORD,
+                    );
+                    start = dev.cur_format_to_ms(dw_from);
                 }
                 if (flags & MCI_TO) != 0 {
-                    end = dev.cur_format_to_ms(p.dw_to);
+                    let dw_to = std::ptr::read_unaligned(
+                        parms.add(offset_of!(MciPlayParms, dw_to)) as *const DWORD,
+                    );
+                    end = dev.cur_format_to_ms(dw_to);
                 }
             }
             if end < start {
@@ -724,6 +748,50 @@ mod tests {
             );
             let ret_tempo = status.dw_return;
             assert_eq!(ret_tempo, 140);
+
+            assert_eq!(DriverProc(h, std::ptr::null_mut(), MCI_CLOSE_DRIVER, 0, 0), 0);
+            assert_eq!(DriverProc(h, std::ptr::null_mut(), DRV_CLOSE, 0, 0), DRVCNF_OK);
+        }
+    }
+
+    #[test]
+    fn mciseq_small_set_and_generic_play_parms() {
+        use crate::misc::mcicda::MciSetParms;
+
+        unsafe {
+            let h = DriverProc(0, std::ptr::null_mut(), DRV_OPEN, 0, 0) as DWORD_PTR;
+            assert_ne!(h, 0);
+            assert_eq!(DriverProc(h, std::ptr::null_mut(), MCI_OPEN_DRIVER, 0, 0), 0);
+
+            // 16-byte MCI_SET_PARMS (smaller than 36-byte MciSeqSetParms)
+            let set_small = MciSetParms {
+                dw_callback: 0,
+                dw_time_format: MCI_SEQ_FORMAT_SONGPTR,
+                dw_audio: 0,
+            };
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_SET,
+                    MCI_SET_TIME_FORMAT as LONG_PTR,
+                    (&set_small as *const MciSetParms) as LONG_PTR,
+                ),
+                0
+            );
+
+            // 8-byte MCI_GENERIC_PARMS passed to MCI_PLAY without MCI_FROM/MCI_TO
+            let generic_parms: DWORD_PTR = 0;
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_PLAY,
+                    0,
+                    (&generic_parms as *const DWORD_PTR) as LONG_PTR,
+                ),
+                0
+            );
 
             assert_eq!(DriverProc(h, std::ptr::null_mut(), MCI_CLOSE_DRIVER, 0, 0), 0);
             assert_eq!(DriverProc(h, std::ptr::null_mut(), DRV_CLOSE, 0, 0), DRVCNF_OK);

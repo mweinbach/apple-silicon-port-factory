@@ -581,10 +581,13 @@ pub unsafe extern "win64" fn DriverProc(
                 if parms.is_null() {
                     return MCIERR_NULL_PARAMETER_BLOCK as LONG_PTR;
                 }
-                let p = std::ptr::read_unaligned(parms);
-                match p.dw_time_format {
+                let dw_time_format = std::ptr::read_unaligned(
+                    (parms as *const u8).add(std::mem::offset_of!(MciSetParms, dw_time_format))
+                        as *const DWORD,
+                );
+                match dw_time_format {
                     MCI_FORMAT_MILLISECONDS | MCI_FORMAT_MSF | MCI_FORMAT_TMSF => {
-                        dev.time_format = p.dw_time_format;
+                        dev.time_format = dw_time_format;
                     }
                     _ => return MCIERR_BAD_TIME_FORMAT as LONG_PTR,
                 }
@@ -603,13 +606,22 @@ pub unsafe extern "win64" fn DriverProc(
             let total = dev.total_len_ms();
             let mut start = dev.current_pos_ms();
             let mut end = total;
-            if !parms.is_null() {
-                let p = std::ptr::read_unaligned(parms);
+            if (flags & (MCI_FROM | MCI_TO)) != 0 {
+                if parms.is_null() {
+                    return MCIERR_NULL_PARAMETER_BLOCK as LONG_PTR;
+                }
+                let base = parms as *const u8;
                 if (flags & MCI_FROM) != 0 {
-                    start = dev.time_to_ms(p.dw_from).min(total);
+                    let dw_from = std::ptr::read_unaligned(
+                        base.add(std::mem::offset_of!(MciPlayParms, dw_from)) as *const DWORD,
+                    );
+                    start = dev.time_to_ms(dw_from).min(total);
                 }
                 if (flags & MCI_TO) != 0 {
-                    end = dev.time_to_ms(p.dw_to).min(total);
+                    let dw_to = std::ptr::read_unaligned(
+                        base.add(std::mem::offset_of!(MciPlayParms, dw_to)) as *const DWORD,
+                    );
+                    end = dev.time_to_ms(dw_to).min(total);
                 }
             }
             if start > end {

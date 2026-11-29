@@ -403,9 +403,9 @@ fn try_decode_mp3_ffmpeg(
     out_spec: &AudioStreamSpec,
 ) -> Option<Vec<u8>> {
     use crate::misc::mediadecoders::ffmpeg::{
-        ffmpeg, AVFRAME_DATA_OFF, AVFRAME_FORMAT_OFF, AVFRAME_NB_SAMPLES_OFF, AVPACKET_DATA_OFF,
-        AVPACKET_SIZE_OFF, AV_CODEC_ID_MP3, AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP,
-        AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P,
+        ffmpeg, AvChannelLayout, AVFRAME_CH_LAYOUT_OFF, AVFRAME_DATA_OFF, AVFRAME_FORMAT_OFF,
+        AVFRAME_NB_SAMPLES_OFF, AVPACKET_DATA_OFF, AVPACKET_SIZE_OFF, AV_CODEC_ID_MP3,
+        AV_SAMPLE_FMT_FLT, AV_SAMPLE_FMT_FLTP, AV_SAMPLE_FMT_S16, AV_SAMPLE_FMT_S16P,
     };
 
     let api = ffmpeg()?;
@@ -457,36 +457,46 @@ fn try_decode_mp3_ffmpeg(
                 let fmt = ptr::read_unaligned(
                     (avframe as *const u8).add(AVFRAME_FORMAT_OFF) as *const i32,
                 );
+                let ch_layout = ptr::read_unaligned(
+                    (avframe as *const u8).add(AVFRAME_CH_LAYOUT_OFF) as *const AvChannelLayout,
+                );
+                let src_ch = ch_layout.nb_channels.max(0) as usize;
                 let data_ptrs = ptr::read_unaligned(
                     (avframe as *const u8).add(AVFRAME_DATA_OFF) as *const [*mut u8; 8],
                 );
-                if nb_samples == 0 || data_ptrs[0].is_null() {
+                if nb_samples == 0 || src_ch == 0 || data_ptrs[0].is_null() {
+                    continue;
+                }
+                if nb_samples.checked_mul(src_ch).is_none() {
                     continue;
                 }
                 for i in 0..nb_samples {
                     for ch in 0..target_ch {
+                        let src_c = ch.min(src_ch - 1);
                         let sample_f32 = match fmt {
                             AV_SAMPLE_FMT_FLTP => {
-                                let plane = if !data_ptrs[ch.min(7)].is_null() {
-                                    data_ptrs[ch.min(7)]
+                                let plane_idx = src_c.min(7);
+                                let plane = if !data_ptrs[plane_idx].is_null() {
+                                    data_ptrs[plane_idx]
                                 } else {
                                     data_ptrs[0]
                                 };
                                 ptr::read_unaligned((plane as *const f32).add(i))
                             }
                             AV_SAMPLE_FMT_FLT => {
-                                ptr::read_unaligned((data_ptrs[0] as *const f32).add(i * target_ch + ch))
+                                ptr::read_unaligned((data_ptrs[0] as *const f32).add(i * src_ch + src_c))
                             }
                             AV_SAMPLE_FMT_S16P => {
-                                let plane = if !data_ptrs[ch.min(7)].is_null() {
-                                    data_ptrs[ch.min(7)]
+                                let plane_idx = src_c.min(7);
+                                let plane = if !data_ptrs[plane_idx].is_null() {
+                                    data_ptrs[plane_idx]
                                 } else {
                                     data_ptrs[0]
                                 };
                                 ptr::read_unaligned((plane as *const i16).add(i)) as f32 / 32768.0
                             }
                             AV_SAMPLE_FMT_S16 => {
-                                ptr::read_unaligned((data_ptrs[0] as *const i16).add(i * target_ch + ch))
+                                ptr::read_unaligned((data_ptrs[0] as *const i16).add(i * src_ch + src_c))
                                     as f32
                                     / 32768.0
                             }
@@ -617,24 +627,46 @@ static DMO_VTBL: OnceLock<[usize; 24]> = OnceLock::new();
 static MFT_VTBL: OnceLock<[usize; 26]> = OnceLock::new();
 static CF_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
 
-#[inline]
-unsafe fn obj_from_dmo(this: usize) -> &'static Mp3DecObj {
-    &*(this as *const Mp3DecObj)
-}
-#[inline]
-unsafe fn obj_from_mft(this: usize) -> &'static Mp3DecObj {
-    &*((this - offset_of!(Mp3DecObj, vtbl_mft)) as *const Mp3DecObj)
+macro_rules! require_obj {
+    ($expr:expr) => {{
+        let p = $expr;
+        if p.is_null() {
+            return E_POINTER;
+        }
+        p
+    }};
 }
 
-unsafe fn mp3_qi_inner(obj: &Mp3DecObj, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+#[inline]
+unsafe fn obj_from_dmo(this: usize) -> *mut Mp3DecObj {
+    if this == 0 {
+        ptr::null_mut()
+    } else {
+        this as *mut Mp3DecObj
+    }
+}
+#[inline]
+unsafe fn obj_from_mft(this: usize) -> *mut Mp3DecObj {
+    let off = offset_of!(Mp3DecObj, vtbl_mft);
+    if this <= off {
+        ptr::null_mut()
+    } else {
+        (this - off) as *mut Mp3DecObj
+    }
+}
+
+unsafe fn mp3_qi_inner(obj: *mut Mp3DecObj, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
     if ppv.is_null() {
         return E_POINTER;
     }
     write_null_out(ppv);
+    if obj.is_null() {
+        return E_POINTER;
+    }
     let Some(iid) = read_guid(riid) else {
         return E_POINTER;
     };
-    let base = obj as *const Mp3DecObj as usize;
+    let base = obj as usize;
     let target = if iid == IID_IUnknown || iid == IID_IMediaObject {
         base
     } else if iid == IID_IMFTransform {
@@ -642,22 +674,30 @@ unsafe fn mp3_qi_inner(obj: &Mp3DecObj, riid: *const Guid, ppv: *mut *mut c_void
     } else {
         return E_NOINTERFACE;
     };
-    obj.ref_count.fetch_add(1, Ordering::Relaxed);
+    (*obj).ref_count.fetch_add(1, Ordering::Relaxed);
     ptr::write_unaligned(ppv, target as *mut c_void);
     S_OK
 }
 
-unsafe fn mp3_add_ref(obj: &Mp3DecObj) -> u32 {
-    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+unsafe fn mp3_add_ref(obj: *mut Mp3DecObj) -> u32 {
+    if obj.is_null() {
+        return 0;
+    }
+    (*obj).ref_count.fetch_add(1, Ordering::Relaxed) + 1
 }
 
-unsafe fn mp3_release(obj: &Mp3DecObj) -> u32 {
-    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(Box::from_raw(obj as *const Mp3DecObj as *mut Mp3DecObj));
+unsafe fn mp3_release(obj: *mut Mp3DecObj) -> u32 {
+    if obj.is_null() {
+        return 0;
     }
-    prev - 1
+    let prev = (*obj).ref_count.fetch_sub(1, Ordering::Release);
+    if prev <= 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(obj));
+        0
+    } else {
+        prev - 1
+    }
 }
 
 unsafe extern "win64" fn dmo_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -682,10 +722,11 @@ unsafe extern "win64" fn mft_release(this: usize) -> u32 {
 // --- IMediaObject (slots 3..23) ---
 
 unsafe extern "win64" fn dmo_get_stream_count(
-    _this: usize,
+    this: usize,
     pc_in: *mut DWORD,
     pc_out: *mut DWORD,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_dmo(this));
     if pc_in.is_null() || pc_out.is_null() {
         return E_POINTER;
     }
@@ -695,10 +736,11 @@ unsafe extern "win64" fn dmo_get_stream_count(
 }
 
 unsafe extern "win64" fn dmo_get_input_stream_info(
-    _this: usize,
+    this: usize,
     idx: DWORD,
     flags: *mut DWORD,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
@@ -710,10 +752,11 @@ unsafe extern "win64" fn dmo_get_input_stream_info(
 }
 
 unsafe extern "win64" fn dmo_get_output_stream_info(
-    _this: usize,
+    this: usize,
     idx: DWORD,
     flags: *mut DWORD,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
@@ -728,11 +771,12 @@ unsafe extern "win64" fn dmo_get_output_stream_info(
 }
 
 unsafe extern "win64" fn dmo_get_input_type(
-    _this: usize,
+    this: usize,
     idx: DWORD,
     type_idx: DWORD,
     pmt: *mut DmoMediaType,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
@@ -761,10 +805,11 @@ unsafe extern "win64" fn dmo_get_output_type(
     type_idx: DWORD,
     pmt: *mut DmoMediaType,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
-    let st = obj_from_dmo(this).state.lock().unwrap();
+    let st = (*obj).state.lock().unwrap();
     if st.input.is_none() {
         return DMO_E_TYPE_NOT_SET;
     }
@@ -784,12 +829,12 @@ unsafe extern "win64" fn dmo_set_input_type(
     pmt: *const DmoMediaType,
     flags: DWORD,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
-    let obj = obj_from_dmo(this);
     if (flags & DMO_SET_TYPEF_CLEAR) != 0 {
-        let mut st = obj.state.lock().unwrap();
+        let mut st = (*obj).state.lock().unwrap();
         st.input = None;
         st.pending_in = None;
         st.decoded_out.clear();
@@ -800,7 +845,7 @@ unsafe extern "win64" fn dmo_set_input_type(
         Err(hr) => return hr,
     };
     if (flags & DMO_SET_TYPEF_TEST_ONLY) == 0 {
-        let mut st = obj.state.lock().unwrap();
+        let mut st = (*obj).state.lock().unwrap();
         st.input = Some(spec);
         st.pending_in = None;
         st.decoded_out.clear();
@@ -814,19 +859,19 @@ unsafe extern "win64" fn dmo_set_output_type(
     pmt: *const DmoMediaType,
     flags: DWORD,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
-    let obj = obj_from_dmo(this);
     if (flags & DMO_SET_TYPEF_CLEAR) != 0 {
-        obj.state.lock().unwrap().output = None;
+        (*obj).state.lock().unwrap().output = None;
         return S_OK;
     }
     let spec = match parse_audio_dmo_media_type(pmt, MP3_OUTPUT_SUBTYPES) {
         Ok(s) => s,
         Err(hr) => return hr,
     };
-    let mut st = obj.state.lock().unwrap();
+    let mut st = (*obj).state.lock().unwrap();
     if st.input.is_none() {
         return DMO_E_TYPE_NOT_SET;
     }
@@ -844,13 +889,14 @@ unsafe extern "win64" fn dmo_get_input_current_type(
     idx: DWORD,
     pmt: *mut DmoMediaType,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
     if pmt.is_null() {
         return E_POINTER;
     }
-    let Some(spec) = obj_from_dmo(this).state.lock().unwrap().input.clone() else {
+    let Some(spec) = (*obj).state.lock().unwrap().input.clone() else {
         return DMO_E_TYPE_NOT_SET;
     };
     write_audio_dmo_media_type(pmt, &spec, true)
@@ -861,13 +907,14 @@ unsafe extern "win64" fn dmo_get_output_current_type(
     idx: DWORD,
     pmt: *mut DmoMediaType,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
     if pmt.is_null() {
         return E_POINTER;
     }
-    let Some(spec) = obj_from_dmo(this).state.lock().unwrap().output.clone() else {
+    let Some(spec) = (*obj).state.lock().unwrap().output.clone() else {
         return DMO_E_TYPE_NOT_SET;
     };
     write_audio_dmo_media_type(pmt, &spec, true)
@@ -880,13 +927,14 @@ unsafe extern "win64" fn dmo_get_input_size_info(
     pcb_lookahead: *mut DWORD,
     pcb_align: *mut DWORD,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
     if pcb_size.is_null() || pcb_lookahead.is_null() || pcb_align.is_null() {
         return E_POINTER;
     }
-    let st = obj_from_dmo(this).state.lock().unwrap();
+    let st = (*obj).state.lock().unwrap();
     if st.input.is_none() || st.output.is_none() {
         return DMO_E_TYPE_NOT_SET;
     }
@@ -902,13 +950,14 @@ unsafe extern "win64" fn dmo_get_output_size_info(
     pcb_size: *mut DWORD,
     pcb_align: *mut DWORD,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
     if pcb_size.is_null() || pcb_align.is_null() {
         return E_POINTER;
     }
-    let st = obj_from_dmo(this).state.lock().unwrap();
+    let st = (*obj).state.lock().unwrap();
     if st.input.is_none() {
         return DMO_E_TYPE_NOT_SET;
     }
@@ -922,38 +971,43 @@ unsafe extern "win64" fn dmo_get_output_size_info(
 }
 
 unsafe extern "win64" fn dmo_get_input_max_latency(
-    _this: usize,
+    this: usize,
     idx: DWORD,
     _prt: *mut i64,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
     E_NOTIMPL
 }
 unsafe extern "win64" fn dmo_set_input_max_latency(
-    _this: usize,
+    this: usize,
     idx: DWORD,
     _rt: i64,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
     E_NOTIMPL
 }
 unsafe extern "win64" fn dmo_flush(this: usize) -> HRESULT {
-    let mut st = obj_from_dmo(this).state.lock().unwrap();
+    let obj = require_obj!(obj_from_dmo(this));
+    let mut st = (*obj).state.lock().unwrap();
     st.pending_in = None;
     st.decoded_out.clear();
     S_OK
 }
-unsafe extern "win64" fn dmo_discontinuity(_this: usize, idx: DWORD) -> HRESULT {
+unsafe extern "win64" fn dmo_discontinuity(this: usize, idx: DWORD) -> HRESULT {
+    let _obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
     S_OK
 }
-unsafe extern "win64" fn dmo_alloc_streaming(_this: usize) -> HRESULT {
+unsafe extern "win64" fn dmo_alloc_streaming(this: usize) -> HRESULT {
+    let _obj = require_obj!(obj_from_dmo(this));
     S_OK
 }
 unsafe extern "win64" fn dmo_free_streaming(this: usize) -> HRESULT {
@@ -965,13 +1019,14 @@ unsafe extern "win64" fn dmo_get_input_status(
     idx: DWORD,
     flags: *mut DWORD,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
     if flags.is_null() {
         return E_POINTER;
     }
-    let st = obj_from_dmo(this).state.lock().unwrap();
+    let st = (*obj).state.lock().unwrap();
     if st.input.is_none() || st.output.is_none() {
         return DMO_E_TYPE_NOT_SET;
     }
@@ -995,15 +1050,15 @@ unsafe extern "win64" fn dmo_process_input(
     rt_timestamp: i64,
     rt_timelength: i64,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_dmo(this));
     if idx != 0 {
         return DMO_E_INVALIDSTREAMINDEX;
     }
     if p_buffer.is_null() {
         return E_POINTER;
     }
-    let obj = obj_from_dmo(this);
     {
-        let st = obj.state.lock().unwrap();
+        let st = (*obj).state.lock().unwrap();
         if st.input.is_none() || st.output.is_none() {
             return DMO_E_TYPE_NOT_SET;
         }
@@ -1025,7 +1080,7 @@ unsafe extern "win64" fn dmo_process_input(
             hdr.samples_per_frame,
         );
     }
-    let mut st = obj.state.lock().unwrap();
+    let mut st = (*obj).state.lock().unwrap();
     if st.pending_in.is_some() {
         return DMO_E_NOTACCEPTING;
     }
@@ -1056,15 +1111,15 @@ unsafe extern "win64" fn dmo_process_output(
     if !pdw_status.is_null() {
         ptr::write_unaligned(pdw_status, 0);
     }
+    let obj = require_obj!(obj_from_dmo(this));
     if count != 1 {
         return E_INVALIDARG;
     }
     if p_outputs.is_null() {
         return E_POINTER;
     }
-    let obj = obj_from_dmo(this);
     let (out_spec, maybe_pkt) = {
-        let mut st = obj.state.lock().unwrap();
+        let mut st = (*obj).state.lock().unwrap();
         if st.input.is_none() {
             return DMO_E_TYPE_NOT_SET;
         }
@@ -1079,7 +1134,7 @@ unsafe extern "win64" fn dmo_process_output(
 
     if let Some(pkt) = maybe_pkt {
         if let Some(pcm) = try_decode_mp3_ffmpeg(&pkt.data, &out_spec) {
-            let mut st = obj.state.lock().unwrap();
+            let mut st = (*obj).state.lock().unwrap();
             st.decoded_out.extend(pcm);
             st.last_flags = pkt.flags;
             st.last_ts = pkt.timestamp;
@@ -1094,7 +1149,7 @@ unsafe extern "win64" fn dmo_process_output(
     out_buf.dw_status = 0;
 
     let (chunk, more, flags, ts, dur) = {
-        let mut st = obj.state.lock().unwrap();
+        let mut st = (*obj).state.lock().unwrap();
         if st.decoded_out.is_empty() {
             return S_FALSE;
         }
@@ -1135,19 +1190,21 @@ unsafe extern "win64" fn dmo_process_output(
     S_OK
 }
 
-unsafe extern "win64" fn dmo_lock(_this: usize, _b_lock: i32) -> HRESULT {
+unsafe extern "win64" fn dmo_lock(this: usize, _b_lock: i32) -> HRESULT {
+    let _obj = require_obj!(obj_from_dmo(this));
     S_OK
 }
 
 // --- IMFTransform (slots 3..25) ---
 
 unsafe extern "win64" fn mft_get_stream_limits(
-    _this: usize,
+    this: usize,
     in_min: *mut DWORD,
     in_max: *mut DWORD,
     out_min: *mut DWORD,
     out_max: *mut DWORD,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     if in_min.is_null() || in_max.is_null() || out_min.is_null() || out_max.is_null() {
         return E_POINTER;
     }
@@ -1159,10 +1216,11 @@ unsafe extern "win64" fn mft_get_stream_limits(
 }
 
 unsafe extern "win64" fn mft_get_stream_count(
-    _this: usize,
+    this: usize,
     inputs: *mut DWORD,
     outputs: *mut DWORD,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     if inputs.is_null() || outputs.is_null() {
         return E_POINTER;
     }
@@ -1172,20 +1230,22 @@ unsafe extern "win64" fn mft_get_stream_count(
 }
 
 unsafe extern "win64" fn mft_get_stream_ids(
-    _this: usize,
+    this: usize,
     _in_sz: DWORD,
     _inputs: *mut DWORD,
     _out_sz: DWORD,
     _outputs: *mut DWORD,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     E_NOTIMPL
 }
 
 unsafe extern "win64" fn mft_get_input_stream_info(
-    _this: usize,
+    this: usize,
     id: DWORD,
     info: *mut MftInputStreamInfo,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
@@ -1210,13 +1270,14 @@ unsafe extern "win64" fn mft_get_output_stream_info(
     id: DWORD,
     info: *mut MftOutputStreamInfo,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
     if info.is_null() {
         return E_POINTER;
     }
-    let st = obj_from_mft(this).state.lock().unwrap();
+    let st = (*obj).state.lock().unwrap();
     let sz = st
         .output
         .as_ref()
@@ -1234,7 +1295,8 @@ unsafe extern "win64" fn mft_get_output_stream_info(
     S_OK
 }
 
-unsafe extern "win64" fn mft_get_attributes(_this: usize, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn mft_get_attributes(this: usize, out: *mut *mut c_void) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     if out.is_null() {
         return E_POINTER;
     }
@@ -1242,10 +1304,11 @@ unsafe extern "win64" fn mft_get_attributes(_this: usize, out: *mut *mut c_void)
 }
 
 unsafe extern "win64" fn mft_get_input_stream_attributes(
-    _this: usize,
+    this: usize,
     id: DWORD,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
@@ -1256,10 +1319,11 @@ unsafe extern "win64" fn mft_get_input_stream_attributes(
 }
 
 unsafe extern "win64" fn mft_get_output_stream_attributes(
-    _this: usize,
+    this: usize,
     id: DWORD,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
@@ -1269,23 +1333,26 @@ unsafe extern "win64" fn mft_get_output_stream_attributes(
     E_NOTIMPL
 }
 
-unsafe extern "win64" fn mft_delete_input_stream(_this: usize, _id: DWORD) -> HRESULT {
+unsafe extern "win64" fn mft_delete_input_stream(this: usize, _id: DWORD) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     E_NOTIMPL
 }
 unsafe extern "win64" fn mft_add_input_streams(
-    _this: usize,
+    this: usize,
     _streams: DWORD,
     _ids: *mut DWORD,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     E_NOTIMPL
 }
 
 unsafe extern "win64" fn mft_get_input_available_type(
-    _this: usize,
+    this: usize,
     id: DWORD,
     index: DWORD,
     out_mt: *mut *mut c_void,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
@@ -1321,6 +1388,7 @@ unsafe extern "win64" fn mft_get_output_available_type(
     index: DWORD,
     out_mt: *mut *mut c_void,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
@@ -1328,7 +1396,7 @@ unsafe extern "win64" fn mft_get_output_available_type(
         return E_POINTER;
     }
     write_null_out(out_mt);
-    let st = obj_from_mft(this).state.lock().unwrap();
+    let st = (*obj).state.lock().unwrap();
     if st.input.is_none() {
         return MF_E_TRANSFORM_TYPE_NOT_SET;
     }
@@ -1351,12 +1419,12 @@ unsafe extern "win64" fn mft_set_input_type(
     mt: *mut c_void,
     flags: DWORD,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
-    let obj = obj_from_mft(this);
     if mt.is_null() {
-        let mut st = obj.state.lock().unwrap();
+        let mut st = (*obj).state.lock().unwrap();
         st.input = None;
         st.pending_in = None;
         st.decoded_out.clear();
@@ -1367,7 +1435,7 @@ unsafe extern "win64" fn mft_set_input_type(
         Err(hr) => return hr,
     };
     if (flags & MFT_SET_TYPE_TEST_ONLY) == 0 {
-        let mut st = obj.state.lock().unwrap();
+        let mut st = (*obj).state.lock().unwrap();
         st.input = Some(spec);
         st.pending_in = None;
         st.decoded_out.clear();
@@ -1381,19 +1449,19 @@ unsafe extern "win64" fn mft_set_output_type(
     mt: *mut c_void,
     flags: DWORD,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
-    let obj = obj_from_mft(this);
     if mt.is_null() {
-        obj.state.lock().unwrap().output = None;
+        (*obj).state.lock().unwrap().output = None;
         return S_OK;
     }
     let spec = match parse_audio_mf_media_type(mt, MP3_OUTPUT_SUBTYPES) {
         Ok(s) => s,
         Err(hr) => return hr,
     };
-    let mut st = obj.state.lock().unwrap();
+    let mut st = (*obj).state.lock().unwrap();
     if st.input.is_none() {
         return MF_E_TRANSFORM_TYPE_NOT_SET;
     }
@@ -1411,6 +1479,7 @@ unsafe extern "win64" fn mft_get_input_current_type(
     id: DWORD,
     out_mt: *mut *mut c_void,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
@@ -1418,7 +1487,7 @@ unsafe extern "win64" fn mft_get_input_current_type(
         return E_POINTER;
     }
     write_null_out(out_mt);
-    let Some(spec) = obj_from_mft(this).state.lock().unwrap().input.clone() else {
+    let Some(spec) = (*obj).state.lock().unwrap().input.clone() else {
         return MF_E_TRANSFORM_TYPE_NOT_SET;
     };
     match create_audio_mf_media_type(&spec) {
@@ -1435,6 +1504,7 @@ unsafe extern "win64" fn mft_get_output_current_type(
     id: DWORD,
     out_mt: *mut *mut c_void,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
@@ -1442,7 +1512,7 @@ unsafe extern "win64" fn mft_get_output_current_type(
         return E_POINTER;
     }
     write_null_out(out_mt);
-    let Some(spec) = obj_from_mft(this).state.lock().unwrap().output.clone() else {
+    let Some(spec) = (*obj).state.lock().unwrap().output.clone() else {
         return MF_E_TRANSFORM_TYPE_NOT_SET;
     };
     match create_audio_mf_media_type(&spec) {
@@ -1459,13 +1529,14 @@ unsafe extern "win64" fn mft_get_input_status(
     id: DWORD,
     flags: *mut DWORD,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
     if flags.is_null() {
         return E_POINTER;
     }
-    let st = obj_from_mft(this).state.lock().unwrap();
+    let st = (*obj).state.lock().unwrap();
     if st.input.is_none() || st.output.is_none() {
         return MF_E_TRANSFORM_TYPE_NOT_SET;
     }
@@ -1475,32 +1546,36 @@ unsafe extern "win64" fn mft_get_input_status(
 }
 
 unsafe extern "win64" fn mft_get_output_status(this: usize, flags: *mut DWORD) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     if flags.is_null() {
         return E_POINTER;
     }
-    let st = obj_from_mft(this).state.lock().unwrap();
+    let st = (*obj).state.lock().unwrap();
     let ready = st.pending_in.is_some() || !st.decoded_out.is_empty();
     ptr::write_unaligned(flags, if ready { MFT_OUTPUT_STATUS_SAMPLE_READY } else { 0 });
     S_OK
 }
 
-unsafe extern "win64" fn mft_set_output_bounds(_this: usize, _lower: i64, _upper: i64) -> HRESULT {
+unsafe extern "win64" fn mft_set_output_bounds(this: usize, _lower: i64, _upper: i64) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     E_NOTIMPL
 }
 unsafe extern "win64" fn mft_process_event(
-    _this: usize,
+    this: usize,
     id: DWORD,
     _event: *mut c_void,
 ) -> HRESULT {
+    let _obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
     E_NOTIMPL
 }
 unsafe extern "win64" fn mft_process_message(this: usize, msg: u32, _param: usize) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     match msg {
         MFT_MESSAGE_COMMAND_FLUSH => {
-            let mut st = obj_from_mft(this).state.lock().unwrap();
+            let mut st = (*obj).state.lock().unwrap();
             st.pending_in = None;
             st.decoded_out.clear();
             S_OK
@@ -1518,15 +1593,15 @@ unsafe extern "win64" fn mft_process_input(
     sample: *mut c_void,
     _flags: DWORD,
 ) -> HRESULT {
+    let obj = require_obj!(obj_from_mft(this));
     if id != 0 {
         return MF_E_INVALIDSTREAMNUMBER;
     }
     if sample.is_null() {
         return E_POINTER;
     }
-    let obj = obj_from_mft(this);
     {
-        let st = obj.state.lock().unwrap();
+        let st = (*obj).state.lock().unwrap();
         if st.input.is_none() || st.output.is_none() {
             return MF_E_TRANSFORM_TYPE_NOT_SET;
         }
@@ -1537,7 +1612,7 @@ unsafe extern "win64" fn mft_process_input(
     let Some((bytes, ts, dur)) = read_mf_sample(sample) else {
         return E_INVALIDARG;
     };
-    let mut st = obj.state.lock().unwrap();
+    let mut st = (*obj).state.lock().unwrap();
     if st.pending_in.is_some() {
         return MF_E_NOTACCEPTING;
     }
@@ -1560,15 +1635,15 @@ unsafe extern "win64" fn mft_process_output(
     if !status.is_null() {
         ptr::write_unaligned(status, 0);
     }
+    let obj = require_obj!(obj_from_mft(this));
     if count != 1 {
         return E_INVALIDARG;
     }
     if samples.is_null() {
         return E_POINTER;
     }
-    let obj = obj_from_mft(this);
     let (out_spec, maybe_pkt) = {
-        let mut st = obj.state.lock().unwrap();
+        let mut st = (*obj).state.lock().unwrap();
         if st.input.is_none() {
             return MF_E_TRANSFORM_TYPE_NOT_SET;
         }
@@ -1583,7 +1658,7 @@ unsafe extern "win64" fn mft_process_output(
 
     if let Some(pkt) = maybe_pkt {
         if let Some(pcm) = try_decode_mp3_ffmpeg(&pkt.data, &out_spec) {
-            let mut st = obj.state.lock().unwrap();
+            let mut st = (*obj).state.lock().unwrap();
             st.decoded_out.extend(pcm);
             st.last_ts = pkt.timestamp;
             st.last_dur = pkt.duration;
@@ -1593,7 +1668,7 @@ unsafe extern "win64" fn mft_process_output(
     }
 
     let (chunk, ts, dur) = {
-        let mut st = obj.state.lock().unwrap();
+        let mut st = (*obj).state.lock().unwrap();
         if st.decoded_out.is_empty() {
             return MF_E_TRANSFORM_NEED_MORE_INPUT;
         }
@@ -1686,8 +1761,8 @@ unsafe fn create_mp3_instance(riid: *const Guid, ppv: *mut *mut c_void) -> HRESU
         ref_count: AtomicU32::new(1),
         state: Mutex::new(Mp3DecState::new()),
     }));
-    let hr = mp3_qi_inner(&*obj, riid, ppv);
-    mp3_release(&*obj);
+    let hr = mp3_qi_inner(obj, riid, ppv);
+    mp3_release(obj);
     hr
 }
 
@@ -1917,6 +1992,23 @@ mod tests {
 
             com_call_release(mft);
             com_call_release(dmo);
+        }
+    }
+
+    #[test]
+    fn mp3dmod_null_this_guards() {
+        unsafe {
+            let mut out: *mut c_void = ptr::null_mut();
+            let mut flags = 0u32;
+            assert_eq!(dmo_qi(0, &IID_IUnknown, &mut out), E_POINTER);
+            assert_eq!(dmo_add_ref(0), 0);
+            assert_eq!(dmo_release(0), 0);
+            assert_eq!(dmo_flush(0), E_POINTER);
+            assert_eq!(mft_qi(0, &IID_IUnknown, &mut out), E_POINTER);
+            assert_eq!(mft_qi(4, &IID_IUnknown, &mut out), E_POINTER);
+            assert_eq!(mft_add_ref(0), 0);
+            assert_eq!(mft_release(0), 0);
+            assert_eq!(mft_get_output_status(0, &mut flags), E_POINTER);
         }
     }
 }

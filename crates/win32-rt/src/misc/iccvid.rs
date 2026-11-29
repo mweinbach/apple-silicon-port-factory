@@ -563,6 +563,7 @@ unsafe fn decompress_query(
         || !fourcc_eq_ci(bi_in.bi_compression, FOURCC_CVID)
         || bi_in.bi_width <= 0
         || bi_in.bi_height == 0
+        || bi_in.bi_height == i32::MIN
     {
         return ICERR_BADFORMAT;
     }
@@ -571,7 +572,8 @@ unsafe fn decompress_query(
         if bi_out.bi_compression != BI_RGB
             || !matches!(bi_out.bi_bit_count, 15 | 16 | 24 | 32)
             || bi_out.bi_width != bi_in.bi_width
-            || bi_out.bi_height.abs() != bi_in.bi_height.abs()
+            || bi_out.bi_height == i32::MIN
+            || bi_out.bi_height.unsigned_abs() != bi_in.bi_height.unsigned_abs()
         {
             return ICERR_BADFORMAT;
         }
@@ -953,6 +955,34 @@ mod tests {
 
             DriverProc(h, ptr::null_mut(), ICM_DECOMPRESS_END, 0, 0);
             assert_eq!(DriverProc(h, ptr::null_mut(), DRV_CLOSE, 0, 0), 1);
+        }
+    }
+
+    #[test]
+    fn iccvid_rejects_i32_min_height() {
+        unsafe {
+            let bi_in = BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: 8,
+                bi_height: i32::MIN,
+                bi_planes: 1,
+                bi_bit_count: 24,
+                bi_compression: FOURCC_CVID,
+                ..Default::default()
+            };
+            let bi_out = BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: 8,
+                bi_height: i32::MIN,
+                bi_planes: 1,
+                bi_bit_count: 24,
+                bi_compression: BI_RGB,
+                ..Default::default()
+            };
+            assert_eq!(
+                DriverProc(0, ptr::null_mut(), ICM_DECOMPRESS_QUERY, &bi_in as *const _ as LPARAM, &bi_out as *const _ as LPARAM),
+                ICERR_BADFORMAT
+            );
         }
     }
 }

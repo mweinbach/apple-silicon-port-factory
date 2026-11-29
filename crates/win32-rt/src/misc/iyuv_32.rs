@@ -71,6 +71,7 @@ fn is_valid_iyuv_bi(bi: &BitmapInfoHeader) -> bool {
         && is_iyuv_fourcc(bi.bi_compression)
         && bi.bi_width > 0
         && bi.bi_height != 0
+        && bi.bi_height != i32::MIN
         && (bi.bi_width & 1) == 0
         && (bi.bi_height.unsigned_abs() & 1) == 0
 }
@@ -79,6 +80,7 @@ fn is_valid_rgb_or_packed_bi(bi: &BitmapInfoHeader) -> bool {
     if bi.bi_size < std::mem::size_of::<BitmapInfoHeader>() as u32
         || bi.bi_width <= 0
         || bi.bi_height == 0
+        || bi.bi_height == i32::MIN
     {
         return false;
     }
@@ -335,7 +337,7 @@ unsafe fn compress_query(
         let bi_out = ptr::read_unaligned(lpbi_out);
         if !is_valid_iyuv_bi(&bi_out)
             || bi_out.bi_width != bi_in.bi_width
-            || bi_out.bi_height.abs() != bi_in.bi_height.abs()
+            || bi_out.bi_height.unsigned_abs() != bi_in.bi_height.unsigned_abs()
         {
             return ICERR_BADFORMAT;
         }
@@ -358,7 +360,7 @@ unsafe fn decompress_query(
         let bi_out = ptr::read_unaligned(lpbi_out);
         if !is_valid_rgb_or_packed_bi(&bi_out)
             || bi_out.bi_width != bi_in.bi_width
-            || bi_out.bi_height.abs() != bi_in.bi_height.abs()
+            || bi_out.bi_height.unsigned_abs() != bi_in.bi_height.unsigned_abs()
         {
             return ICERR_BADFORMAT;
         }
@@ -451,12 +453,15 @@ pub unsafe extern "win64" fn DriverProc(
                 return std::mem::size_of::<BitmapInfoHeader>() as LRESULT;
             }
             let bi_in = ptr::read_unaligned(lpbi_in);
+            let Some(out_h) = bi_in.bi_height.checked_abs() else {
+                return ICERR_BADFORMAT;
+            };
             let w = bi_in.bi_width as usize;
-            let h = bi_in.bi_height.unsigned_abs() as usize;
+            let h = out_h as usize;
             let out = BitmapInfoHeader {
                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                 bi_width: bi_in.bi_width,
-                bi_height: bi_in.bi_height.abs(),
+                bi_height: out_h,
                 bi_planes: 1,
                 bi_bit_count: 12,
                 bi_compression: FOURCC_IYUV,
@@ -476,7 +481,7 @@ pub unsafe extern "win64" fn DriverProc(
                 return 0;
             }
             let bi_in = ptr::read_unaligned(lpbi_in);
-            if bi_in.bi_width <= 0 || bi_in.bi_height == 0 {
+            if bi_in.bi_width <= 0 || bi_in.bi_height == 0 || bi_in.bi_height == i32::MIN {
                 return 0;
             }
             let w = bi_in.bi_width as usize;
@@ -565,17 +570,20 @@ pub unsafe extern "win64" fn DriverProc(
                 return std::mem::size_of::<BitmapInfoHeader>() as LRESULT;
             }
             let bi_in = ptr::read_unaligned(lpbi_in);
+            let Some(out_h) = bi_in.bi_height.checked_abs() else {
+                return ICERR_BADFORMAT;
+            };
             let Some(stride) = dib_row_bytes(bi_in.bi_width, 24) else {
                 return ICERR_BADFORMAT;
             };
             let out = BitmapInfoHeader {
                 bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
                 bi_width: bi_in.bi_width,
-                bi_height: bi_in.bi_height.abs(),
+                bi_height: out_h,
                 bi_planes: 1,
                 bi_bit_count: 24,
                 bi_compression: BI_RGB,
-                bi_size_image: (stride * bi_in.bi_height.unsigned_abs() as usize) as u32,
+                bi_size_image: (stride * out_h as usize) as u32,
                 bi_x_pels_per_meter: bi_in.bi_x_pels_per_meter,
                 bi_y_pels_per_meter: bi_in.bi_y_pels_per_meter,
                 bi_clr_used: 0,
@@ -786,6 +794,47 @@ mod tests {
             }
 
             assert_eq!(DriverProc(h, ptr::null_mut(), DRV_CLOSE, 0, 0), 1);
+        }
+    }
+
+    #[test]
+    fn iyuv_rejects_i32_min_height() {
+        unsafe {
+            let bi_min = BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: 16,
+                bi_height: i32::MIN,
+                bi_planes: 1,
+                bi_bit_count: 12,
+                bi_compression: FOURCC_IYUV,
+                ..Default::default()
+            };
+            let bi_rgb_min = BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: 16,
+                bi_height: i32::MIN,
+                bi_planes: 1,
+                bi_bit_count: 24,
+                bi_compression: BI_RGB,
+                ..Default::default()
+            };
+            let mut bi_out = BitmapInfoHeader::default();
+            assert_eq!(
+                DriverProc(0, ptr::null_mut(), ICM_DECOMPRESS_QUERY, &bi_min as *const _ as LPARAM, 0),
+                ICERR_BADFORMAT
+            );
+            assert_eq!(
+                DriverProc(0, ptr::null_mut(), ICM_DECOMPRESS_GET_FORMAT, &bi_min as *const _ as LPARAM, &mut bi_out as *mut _ as LPARAM),
+                ICERR_BADFORMAT
+            );
+            assert_eq!(
+                DriverProc(0, ptr::null_mut(), ICM_COMPRESS_QUERY, &bi_rgb_min as *const _ as LPARAM, 0),
+                ICERR_BADFORMAT
+            );
+            assert_eq!(
+                DriverProc(0, ptr::null_mut(), ICM_COMPRESS_GET_FORMAT, &bi_rgb_min as *const _ as LPARAM, &mut bi_out as *mut _ as LPARAM),
+                ICERR_BADFORMAT
+            );
         }
     }
 }

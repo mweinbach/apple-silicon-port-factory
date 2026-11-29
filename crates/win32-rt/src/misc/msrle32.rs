@@ -302,7 +302,7 @@ fn is_supported_mrle(bi: &BitmapInfoHeader) -> bool {
     if bi.bi_size < std::mem::size_of::<BitmapInfoHeader>() as u32 || bi.bi_planes != 1 {
         return false;
     }
-    if bi.bi_width <= 0 || bi.bi_height == 0 {
+    if bi.bi_width <= 0 || bi.bi_height == 0 || bi.bi_height == i32::MIN {
         return false;
     }
     match bi.bi_compression {
@@ -322,7 +322,7 @@ fn is_supported_dib(bi: &BitmapInfoHeader) -> bool {
     if !matches!(bi.bi_bit_count, 1 | 4 | 8 | 15 | 16 | 24 | 32) {
         return false;
     }
-    if bi.bi_width <= 0 || bi.bi_height == 0 {
+    if bi.bi_width <= 0 || bi.bi_height == 0 || bi.bi_height == i32::MIN {
         return false;
     }
     let abs_h = bi.bi_height.unsigned_abs() as u64;
@@ -937,7 +937,7 @@ unsafe fn compress_query(
         }
         if let Some(ref bi_i) = bi_in {
             if bi_i.bi_width != bi_out.bi_width
-                || bi_i.bi_height.abs() != bi_out.bi_height.abs()
+                || bi_i.bi_height.unsigned_abs() != bi_out.bi_height.unsigned_abs()
                 || bi_i.bi_bit_count > bi_out.bi_bit_count
             {
                 return ICERR_UNSUPPORTED;
@@ -1115,7 +1115,7 @@ unsafe fn decompress_query(
             return ICERR_BADFORMAT;
         }
         if bi_in.bi_width != bi_out.bi_width
-            || bi_in.bi_height.abs() != bi_out.bi_height.abs()
+            || bi_in.bi_height.unsigned_abs() != bi_out.bi_height.unsigned_abs()
             || bi_in.bi_bit_count != bi_out.bi_bit_count
         {
             return ICERR_BADFORMAT;
@@ -1746,6 +1746,24 @@ mod tests {
 
             DriverProc(h_enc, ptr::null_mut(), DRV_CLOSE, 0, 0);
             DriverProc(h_dec, ptr::null_mut(), DRV_CLOSE, 0, 0);
+        }
+    }
+
+    #[test]
+    fn msrle_rejects_i32_min_height() {
+        unsafe {
+            let h = DriverProc(0, ptr::null_mut(), DRV_OPEN, 0, 0) as usize;
+            let bi_dib = make_bi(8, i32::MIN, 8, BI_RGB);
+            let bi_rle = make_bi(8, i32::MIN, 8, BI_RLE8);
+            assert_eq!(
+                DriverProc(h, ptr::null_mut(), ICM_COMPRESS_QUERY, &bi_dib.hdr as *const _ as LPARAM, &bi_rle.hdr as *const _ as LPARAM),
+                ICERR_BADFORMAT
+            );
+            assert_eq!(
+                DriverProc(h, ptr::null_mut(), ICM_DECOMPRESS_QUERY, &bi_rle.hdr as *const _ as LPARAM, &bi_dib.hdr as *const _ as LPARAM),
+                ICERR_BADFORMAT
+            );
+            DriverProc(h, ptr::null_mut(), DRV_CLOSE, 0, 0);
         }
     }
 }

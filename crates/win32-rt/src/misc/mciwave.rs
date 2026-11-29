@@ -8,6 +8,7 @@
 //! and `MCI_FORMAT_BYTES`.
 
 use std::collections::HashMap;
+use std::mem::offset_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -290,11 +291,16 @@ pub unsafe extern "win64" fn DriverProc(
         MCI_OPEN_DRIVER => {
             let mut file_name = String::new();
             let mut meta: Option<WavMeta> = None;
-            let parms = dw_param2 as *const MciWaveOpenParmsW;
+            let parms = dw_param2 as *const u8;
             if !parms.is_null() && (flags & MCI_OPEN_ELEMENT) != 0 {
-                let p = std::ptr::read_unaligned(parms);
-                if !p.lpstr_element_name.is_null() {
-                    file_name = crate::strings::from_wide(p.lpstr_element_name);
+                // Read only `lpstr_element_name` (offset 20, within 36-byte `MCI_OPEN_PARMSW`),
+                // so callers passing `MCI_OPEN_PARMSW` without `MCI_WAVE_OPEN_BUFFER` are never over-read.
+                let elem_ptr = std::ptr::read_unaligned(
+                    parms.add(offset_of!(MciWaveOpenParmsW, lpstr_element_name))
+                        as *const *const u16,
+                );
+                if !elem_ptr.is_null() {
+                    file_name = crate::strings::from_wide(elem_ptr);
                     if let Some(host_path) = crate::path::to_host(&file_name) {
                         if let Ok(bytes) = std::fs::read(&host_path) {
                             meta = parse_riff_wav(&bytes);
@@ -461,55 +467,105 @@ pub unsafe extern "win64" fn DriverProc(
             }
         }
         MCI_SET => {
-            let parms = dw_param2 as *const MciWaveSetParms;
-            if parms.is_null() {
+            let base = dw_param2 as *const u8;
+            if base.is_null() {
                 MCIERR_NULL_PARAMETER_BLOCK
             } else {
-                let p = std::ptr::read_unaligned(parms);
                 let mut map = wave_devices().lock().unwrap_or_else(|e| e.into_inner());
                 let Some(dev) = map.get_mut(&dw_dev_id) else {
                     return MCIERR_INVALID_DEVICE_ID as LONG_PTR;
                 };
                 if (flags & MCI_SET_TIME_FORMAT) != 0 {
-                    match p.dw_time_format {
+                    let tf = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciWaveSetParms, dw_time_format)) as *const DWORD,
+                    );
+                    match tf {
                         MCI_FORMAT_MILLISECONDS | MCI_FORMAT_SAMPLES | MCI_FORMAT_BYTES => {
-                            dev.time_format = p.dw_time_format;
+                            dev.time_format = tf;
                         }
                         _ => return MCIERR_BAD_TIME_FORMAT as LONG_PTR,
                     }
                 }
-                if (flags & MCI_WAVE_SET_FORMATTAG) != 0 { dev.format_tag = p.w_format_tag as u16; }
-                if (flags & MCI_WAVE_SET_CHANNELS) != 0 { dev.channels = (p.n_channels as u16).max(1); }
-                if (flags & MCI_WAVE_SET_SAMPLESPERSEC) != 0 { dev.samples_per_sec = p.n_samples_per_sec.max(1); }
-                if (flags & MCI_WAVE_SET_BITSPERSAMPLE) != 0 { dev.bits_per_sample = (p.w_bits_per_sample as u16).max(8); }
+                let mut recompute_block_align = false;
+                let mut recompute_avg_bytes = false;
+                if (flags & MCI_WAVE_SET_FORMATTAG) != 0 {
+                    let v = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciWaveSetParms, w_format_tag)) as *const UINT,
+                    );
+                    dev.format_tag = v as u16;
+                }
+                if (flags & MCI_WAVE_SET_CHANNELS) != 0 {
+                    let v = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciWaveSetParms, n_channels)) as *const UINT,
+                    );
+                    dev.channels = (v as u16).max(1);
+                    recompute_block_align = true;
+                    recompute_avg_bytes = true;
+                }
+                if (flags & MCI_WAVE_SET_SAMPLESPERSEC) != 0 {
+                    let v = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciWaveSetParms, n_samples_per_sec)) as *const DWORD,
+                    );
+                    dev.samples_per_sec = v.max(1);
+                    recompute_avg_bytes = true;
+                }
+                if (flags & MCI_WAVE_SET_BITSPERSAMPLE) != 0 {
+                    let v = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciWaveSetParms, w_bits_per_sample)) as *const UINT,
+                    );
+                    dev.bits_per_sample = (v as u16).max(8);
+                    recompute_block_align = true;
+                    recompute_avg_bytes = true;
+                }
                 if (flags & MCI_WAVE_SET_BLOCKALIGN) != 0 {
-                    dev.block_align = (p.n_block_align as u16).max(1);
-                } else {
-                    dev.block_align = (dev.channels * (dev.bits_per_sample / 8)).max(1);
+                    let v = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciWaveSetParms, n_block_align)) as *const UINT,
+                    );
+                    dev.block_align = (v as u16).max(1);
+                    recompute_avg_bytes = true;
+                } else if recompute_block_align {
+                    dev.block_align = dev
+                        .channels
+                        .saturating_mul(dev.bits_per_sample / 8)
+                        .max(1);
                 }
                 if (flags & MCI_WAVE_SET_AVGBYTESPERSEC) != 0 {
-                    dev.avg_bytes_per_sec = p.n_avg_bytes_per_sec.max(1);
-                } else {
-                    dev.avg_bytes_per_sec = dev.samples_per_sec.saturating_mul(dev.block_align as u32).max(1);
+                    let v = std::ptr::read_unaligned(
+                        base.add(offset_of!(MciWaveSetParms, n_avg_bytes_per_sec)) as *const DWORD,
+                    );
+                    dev.avg_bytes_per_sec = v.max(1);
+                } else if recompute_avg_bytes {
+                    dev.avg_bytes_per_sec = dev
+                        .samples_per_sec
+                        .saturating_mul(dev.block_align as u32)
+                        .max(1);
                 }
                 MMSYSERR_NOERROR
             }
         }
         MCI_PLAY => {
-            let parms = dw_param2 as *const MciPlayParms;
+            let parms = dw_param2 as *const u8;
             let mut map = wave_devices().lock().unwrap_or_else(|e| e.into_inner());
             let Some(dev) = map.get_mut(&dw_dev_id) else {
                 return MCIERR_INVALID_DEVICE_ID as LONG_PTR;
             };
             let mut start = dev.current_pos_bytes();
             let mut end = dev.data_bytes;
-            if !parms.is_null() {
-                let p = std::ptr::read_unaligned(parms);
+            if (flags & (MCI_FROM | MCI_TO)) != 0 {
+                if parms.is_null() {
+                    return MCIERR_NULL_PARAMETER_BLOCK as LONG_PTR;
+                }
                 if (flags & MCI_FROM) != 0 {
-                    start = dev.format_to_bytes(p.dw_from);
+                    let dw_from = std::ptr::read_unaligned(
+                        parms.add(offset_of!(MciPlayParms, dw_from)) as *const DWORD,
+                    );
+                    start = dev.format_to_bytes(dw_from);
                 }
                 if (flags & MCI_TO) != 0 {
-                    end = dev.format_to_bytes(p.dw_to);
+                    let dw_to = std::ptr::read_unaligned(
+                        parms.add(offset_of!(MciPlayParms, dw_to)) as *const DWORD,
+                    );
+                    end = dev.format_to_bytes(dw_to);
                 }
             }
             if end < start {
@@ -696,6 +752,166 @@ mod tests {
             );
             let sr = st.dw_return;
             assert_eq!(sr, 48_000);
+
+            assert_eq!(DriverProc(h, std::ptr::null_mut(), MCI_CLOSE_DRIVER, 0, 0), 0);
+            assert_eq!(DriverProc(h, std::ptr::null_mut(), DRV_CLOSE, 0, 0), DRVCNF_OK);
+        }
+    }
+
+    #[test]
+    fn mciwave_small_structs_and_block_align_saturation() {
+        use crate::misc::mcicda::MciSetParms;
+        use crate::misc::mciseq::MciOpenParmsW;
+
+        unsafe {
+            let h = DriverProc(0, std::ptr::null_mut(), DRV_OPEN, 0, 0) as DWORD_PTR;
+            assert_ne!(h, 0);
+
+            // 36-byte MCI_OPEN_PARMSW (without 40-byte dwBufferSeconds)
+            let open_small = MciOpenParmsW {
+                dw_callback: 0,
+                w_device_id: 0,
+                lpstr_device_type: std::ptr::null(),
+                lpstr_element_name: std::ptr::null(),
+                lpstr_alias: std::ptr::null(),
+            };
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_OPEN_DRIVER,
+                    MCI_OPEN_ELEMENT as LONG_PTR,
+                    (&open_small as *const MciOpenParmsW) as LONG_PTR,
+                ),
+                0
+            );
+
+            // Set a custom block_align & avg_bytes_per_sec first.
+            let set_fmt = MciWaveSetParms {
+                dw_callback: 0,
+                dw_time_format: 0,
+                dw_audio: 0,
+                w_input: 0,
+                w_output: 0,
+                w_format_tag: 1,
+                n_channels: 2,
+                n_samples_per_sec: 44_100,
+                n_avg_bytes_per_sec: 99_999,
+                n_block_align: 12,
+                w_bits_per_sample: 16,
+            };
+            let fmt_flags = MCI_WAVE_SET_BLOCKALIGN | MCI_WAVE_SET_AVGBYTESPERSEC;
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_SET,
+                    fmt_flags as LONG_PTR,
+                    (&set_fmt as *const MciWaveSetParms) as LONG_PTR,
+                ),
+                0
+            );
+
+            // 16-byte MCI_SET_PARMS for MCI_SET_TIME_FORMAT must not over-read or clobber block_align/avg_bytes_per_sec.
+            let set_small = MciSetParms {
+                dw_callback: 0,
+                dw_time_format: MCI_FORMAT_BYTES,
+                dw_audio: 0,
+            };
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_SET,
+                    MCI_SET_TIME_FORMAT as LONG_PTR,
+                    (&set_small as *const MciSetParms) as LONG_PTR,
+                ),
+                0
+            );
+
+            let mut st = MciStatusParms {
+                dw_callback: 0,
+                dw_return: 0,
+                dw_item: MCI_WAVE_STATUS_BLOCKALIGN,
+                dw_track: 0,
+            };
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_STATUS,
+                    MCI_STATUS_ITEM as LONG_PTR,
+                    (&mut st as *mut MciStatusParms) as LONG_PTR,
+                ),
+                0
+            );
+            let ba = st.dw_return;
+            assert_eq!(ba, 12);
+
+            st.dw_item = MCI_WAVE_STATUS_AVGBYTESPERSEC;
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_STATUS,
+                    MCI_STATUS_ITEM as LONG_PTR,
+                    (&mut st as *mut MciStatusParms) as LONG_PTR,
+                ),
+                0
+            );
+            let abr = st.dw_return;
+            assert_eq!(abr, 99_999);
+
+            // 8-byte MCI_GENERIC_PARMS passed to MCI_PLAY without MCI_FROM/MCI_TO must not over-read.
+            let generic_parms: DWORD_PTR = 0;
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_PLAY,
+                    0,
+                    (&generic_parms as *const DWORD_PTR) as LONG_PTR,
+                ),
+                0
+            );
+
+            // Huge channels * (bits_per_sample / 8) must saturate instead of panicking.
+            let set_huge = MciWaveSetParms {
+                dw_callback: 0,
+                dw_time_format: 0,
+                dw_audio: 0,
+                w_input: 0,
+                w_output: 0,
+                w_format_tag: 1,
+                n_channels: 0xFFFF,
+                n_samples_per_sec: 48_000,
+                n_avg_bytes_per_sec: 0,
+                n_block_align: 0,
+                w_bits_per_sample: 0xFFFF,
+            };
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_SET,
+                    (MCI_WAVE_SET_CHANNELS | MCI_WAVE_SET_BITSPERSAMPLE) as LONG_PTR,
+                    (&set_huge as *const MciWaveSetParms) as LONG_PTR,
+                ),
+                0
+            );
+            st.dw_item = MCI_WAVE_STATUS_BLOCKALIGN;
+            assert_eq!(
+                DriverProc(
+                    h,
+                    std::ptr::null_mut(),
+                    MCI_STATUS,
+                    MCI_STATUS_ITEM as LONG_PTR,
+                    (&mut st as *mut MciStatusParms) as LONG_PTR,
+                ),
+                0
+            );
+            let sat_ba = st.dw_return;
+            assert_eq!(sat_ba, u16::MAX as DWORD_PTR);
 
             assert_eq!(DriverProc(h, std::ptr::null_mut(), MCI_CLOSE_DRIVER, 0, 0), 0);
             assert_eq!(DriverProc(h, std::ptr::null_mut(), DRV_CLOSE, 0, 0), DRVCNF_OK);
