@@ -392,6 +392,9 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "winspool.drv" {
         return "winspool_drv.dll".into();
     }
+    if n == "tzres.dll.mui" {
+        return "tzres.dll".into();
+    }
     match n.as_str() {
         "windows.applicationmodel.dll" => return "windows_applicationmodel.dll".into(),
         "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
@@ -1050,6 +1053,7 @@ mod tests {
             canonical_dll("ext-ms-win-cluster-resutils-l1-1-3.dll"),
             "resutils.dll"
         );
+        assert_eq!(canonical_dll("tzres.dll.mui"), "tzres.dll");
 
         // DLLs that MUST keep their own names
         for own in [
