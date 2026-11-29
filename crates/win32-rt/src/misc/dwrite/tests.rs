@@ -3999,3 +3999,768 @@ fn custom_rendering_params_and_get_glyph_indices_validation() {
         let _ = release_com(fac);
     }
 }
+
+/// Builds a compact valid TrueType SFNT with `head`, `hhea`, `maxp`, `OS/2`, `hmtx`, `cmap` (fmt 4),
+/// `loca`, `glyf` (glyph 1 has a quadratic curve), `name`, and optional `kern` (format-0 horizontal).
+fn build_synthetic_ttf_with_kern(kern_pairs: &[(u16, u16, i16)]) -> Vec<u8> {
+    let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+
+    // head (54 bytes): upem=1000, bbox=(-10,-200,800,750), indexToLocFormat=1 (long)
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+    head[36..38].copy_from_slice(&(-10i16).to_be_bytes());
+    head[38..40].copy_from_slice(&(-200i16).to_be_bytes());
+    head[40..42].copy_from_slice(&800i16.to_be_bytes());
+    head[42..44].copy_from_slice(&750i16.to_be_bytes());
+    head[50..52].copy_from_slice(&1i16.to_be_bytes());
+    tables.push((*b"head", head));
+
+    // hhea (36 bytes): ascent=800, descent=-200, lineGap=50, caretSlopeRise=10, slopeRun=2, offset=5, numHMetrics=4
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+    hhea[8..10].copy_from_slice(&50i16.to_be_bytes());
+    hhea[18..20].copy_from_slice(&10i16.to_be_bytes());
+    hhea[20..22].copy_from_slice(&2i16.to_be_bytes());
+    hhea[22..24].copy_from_slice(&5i16.to_be_bytes());
+    hhea[34..36].copy_from_slice(&4u16.to_be_bytes());
+    tables.push((*b"hhea", hhea));
+
+    // maxp (6 bytes): version 0.5, numGlyphs=4 (0=.notdef, 1='A', 2='V', 3='o')
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0000_5000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&4u16.to_be_bytes());
+    tables.push((*b"maxp", maxp));
+
+    // OS/2 (96 bytes, version 2): weight=400, width=5, sub/super, fsSelection=USE_TYPO_METRICS(0x80)
+    let mut os2 = vec![0u8; 96];
+    os2[0..2].copy_from_slice(&2u16.to_be_bytes());
+    os2[4..6].copy_from_slice(&400u16.to_be_bytes());
+    os2[6..8].copy_from_slice(&5u16.to_be_bytes());
+    os2[10..12].copy_from_slice(&650i16.to_be_bytes()); // ySubscriptXSize
+    os2[12..14].copy_from_slice(&600i16.to_be_bytes()); // ySubscriptYSize
+    os2[14..16].copy_from_slice(&10i16.to_be_bytes());  // ySubscriptXOffset
+    os2[16..18].copy_from_slice(&75i16.to_be_bytes());  // ySubscriptYOffset
+    os2[18..20].copy_from_slice(&640i16.to_be_bytes()); // ySuperscriptXSize
+    os2[20..22].copy_from_slice(&590i16.to_be_bytes()); // ySuperscriptYSize
+    os2[22..24].copy_from_slice(&15i16.to_be_bytes());  // ySuperscriptXOffset
+    os2[24..26].copy_from_slice(&350i16.to_be_bytes()); // ySuperscriptYOffset
+    os2[26..28].copy_from_slice(&50i16.to_be_bytes());  // yStrikeoutSize
+    os2[28..30].copy_from_slice(&260i16.to_be_bytes()); // yStrikeoutPosition
+    os2[62..64].copy_from_slice(&0x0080u16.to_be_bytes());
+    os2[68..70].copy_from_slice(&800i16.to_be_bytes());
+    os2[70..72].copy_from_slice(&(-200i16).to_be_bytes());
+    os2[72..74].copy_from_slice(&50i16.to_be_bytes());
+    os2[74..76].copy_from_slice(&800u16.to_be_bytes());
+    os2[76..78].copy_from_slice(&200u16.to_be_bytes());
+    os2[86..88].copy_from_slice(&500i16.to_be_bytes());
+    os2[88..90].copy_from_slice(&700i16.to_be_bytes());
+    tables.push((*b"OS/2", os2));
+
+    // hmtx: 4 glyphs (adv, lsb)
+    let mut hmtx = Vec::new();
+    for &(adv, lsb) in &[(500u16, 0i16), (600, 20), (600, 10), (500, 15)] {
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&lsb.to_be_bytes());
+    }
+    tables.push((*b"hmtx", hmtx));
+
+    // cmap format 4 mapping: 'A'(0x41)->1, 'V'(0x56)->2, 'o'(0x6F)->3
+    let segs: &[(u16, u16, i16)] = &[
+        (0x0041, 0x0041, 1 - 0x0041),
+        (0x0056, 0x0056, 2 - 0x0056),
+        (0x006F, 0x006F, 3 - 0x006F),
+        (0xFFFF, 0xFFFF, 1),
+    ];
+    let seg_count = segs.len() as u16;
+    let mut sub4 = Vec::new();
+    sub4.extend_from_slice(&4u16.to_be_bytes()); // format
+    let sub_len = 16u16 + seg_count * 8;
+    sub4.extend_from_slice(&sub_len.to_be_bytes());
+    sub4.extend_from_slice(&0u16.to_be_bytes()); // language
+    sub4.extend_from_slice(&(seg_count * 2).to_be_bytes());
+    sub4.extend_from_slice(&8u16.to_be_bytes()); // searchRange
+    sub4.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
+    sub4.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+    for &(_, end_c, _) in segs { sub4.extend_from_slice(&end_c.to_be_bytes()); }
+    sub4.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    for &(start_c, _, _) in segs { sub4.extend_from_slice(&start_c.to_be_bytes()); }
+    for &(_, _, delta) in segs { sub4.extend_from_slice(&delta.to_be_bytes()); }
+    for _ in segs { sub4.extend_from_slice(&0u16.to_be_bytes()); } // idRangeOffset = 0
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // platform Windows
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // encoding Unicode BMP
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // offset
+    cmap.extend_from_slice(&sub4);
+    tables.push((*b"cmap", cmap));
+
+    // glyf + loca: glyph 1 has 1 contour with 3 points: on(0,0), off(250,700), on(500,0) -> quadratic curve + closing line!
+    let mut g1 = Vec::new();
+    g1.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours
+    g1.extend_from_slice(&0i16.to_be_bytes()); // xMin
+    g1.extend_from_slice(&0i16.to_be_bytes()); // yMin
+    g1.extend_from_slice(&500i16.to_be_bytes()); // xMax
+    g1.extend_from_slice(&700i16.to_be_bytes()); // yMax
+    g1.extend_from_slice(&2u16.to_be_bytes()); // endPtsOfContours[0] = 2 (3 pts)
+    g1.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+    // flags: pt0 on-curve (0x01), pt1 off-curve (0x00), pt2 on-curve (0x01) — all 16-bit signed deltas
+    g1.extend_from_slice(&[0x01, 0x00, 0x01]);
+    // x deltas: 0, +250, +250
+    for dx in [0i16, 250, 250] { g1.extend_from_slice(&dx.to_be_bytes()); }
+    // y deltas: 0, +700, -700
+    for dy in [0i16, 700, -700] { g1.extend_from_slice(&dy.to_be_bytes()); }
+    while g1.len() % 4 != 0 { g1.push(0); }
+    let g1_len = g1.len() as u32;
+    let mut loca = Vec::new();
+    for off in [0u32, 0, g1_len, g1_len, g1_len] {
+        loca.extend_from_slice(&off.to_be_bytes());
+    }
+    tables.push((*b"loca", loca));
+    tables.push((*b"glyf", g1));
+
+    // name table: family = "KernTest"
+    let fam_u16: Vec<u16> = "KernTest".encode_utf16().collect();
+    let mut str_bytes = Vec::new();
+    for u in &fam_u16 { str_bytes.extend_from_slice(&u.to_be_bytes()); }
+    let mut name_tbl = Vec::new();
+    name_tbl.extend_from_slice(&0u16.to_be_bytes()); // format
+    name_tbl.extend_from_slice(&1u16.to_be_bytes()); // count
+    name_tbl.extend_from_slice(&18u16.to_be_bytes()); // stringOffset = 6 + 12
+    name_tbl.extend_from_slice(&3u16.to_be_bytes()); // platform Windows
+    name_tbl.extend_from_slice(&1u16.to_be_bytes()); // encoding Unicode
+    name_tbl.extend_from_slice(&0x0409u16.to_be_bytes()); // en-US
+    name_tbl.extend_from_slice(&1u16.to_be_bytes()); // nameID=1 (Family)
+    name_tbl.extend_from_slice(&(str_bytes.len() as u16).to_be_bytes());
+    name_tbl.extend_from_slice(&0u16.to_be_bytes()); // offset
+    name_tbl.extend_from_slice(&str_bytes);
+    tables.push((*b"name", name_tbl));
+
+    // Optional kern table (version 0, 1 format-0 horizontal subtable)
+    if !kern_pairs.is_empty() {
+        let mut sorted = kern_pairs.to_vec();
+        sorted.sort_by_key(|&(l, r, _)| (l, r));
+        let n_pairs = sorted.len() as u16;
+        let sub_len = (14 + sorted.len() * 6) as u16;
+        let mut kern = Vec::new();
+        kern.extend_from_slice(&0u16.to_be_bytes()); // version 0
+        kern.extend_from_slice(&1u16.to_be_bytes()); // nTables = 1
+        kern.extend_from_slice(&0u16.to_be_bytes()); // subtable version 0
+        kern.extend_from_slice(&sub_len.to_be_bytes());
+        kern.extend_from_slice(&0x0001u16.to_be_bytes()); // format 0 + horizontal bit
+        kern.extend_from_slice(&n_pairs.to_be_bytes());
+        kern.extend_from_slice(&6u16.to_be_bytes()); // searchRange
+        kern.extend_from_slice(&0u16.to_be_bytes()); // entrySelector
+        kern.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+        for (l, r, v) in sorted {
+            kern.extend_from_slice(&l.to_be_bytes());
+            kern.extend_from_slice(&r.to_be_bytes());
+            kern.extend_from_slice(&v.to_be_bytes());
+        }
+        tables.push((*b"kern", kern));
+    }
+
+    tables.sort_by_key(|(t, _)| *t);
+    let num_tables = tables.len() as u16;
+    let header_len = 12 + tables.len() * 16;
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    let mut cur_off = header_len;
+    let mut padded_tables = Vec::new();
+    for (tag, mut data) in tables {
+        let len = data.len() as u32;
+        out.extend_from_slice(&tag);
+        out.extend_from_slice(&0u32.to_be_bytes()); // checksum
+        out.extend_from_slice(&(cur_off as u32).to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+        while data.len() % 4 != 0 { data.push(0); }
+        cur_off += data.len();
+        padded_tables.push(data);
+    }
+    for data in padded_tables {
+        out.extend_from_slice(&data);
+    }
+    out
+}
+
+#[test]
+fn local_font_file_loader_and_read_file_fragment_bounds() {
+    use super::font::new_font_file_stream;
+    unsafe {
+        let ttf = build_synthetic_ttf_with_kern(&[(1, 2, -120)]);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "dwrite_read_fragment_test_{}.ttf",
+            std::process::id()
+        ));
+        fs::write(&tmp_path, &ttf).unwrap();
+
+        let mut fac: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            DWriteCreateFactory(
+                DWRITE_FACTORY_TYPE_SHARED,
+                &IID_IDWRITE_FACTORY as *const GUID as *const u8,
+                &mut fac,
+            ),
+            S_OK
+        );
+
+        let create_ff_ref: unsafe extern "win64" fn(*mut c_void, *const u16, *const u64, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(fac).add(7).read_unaligned());
+        let mut ff: *mut c_void = std::ptr::null_mut();
+        let path_w = wide(&tmp_path.to_string_lossy());
+        assert_eq!(create_ff_ref(fac, path_w.as_ptr(), std::ptr::null(), &mut ff), S_OK);
+        assert!(!ff.is_null());
+
+        let get_ref_key: unsafe extern "win64" fn(*mut c_void, *mut *const c_void, *mut u32) -> HRESULT =
+            std::mem::transmute(vtbl_of(ff).add(3).read_unaligned());
+        let get_loader: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(ff).add(4).read_unaligned());
+
+        let mut key: *const c_void = std::ptr::null();
+        let mut key_sz = 0u32;
+        assert_eq!(get_ref_key(ff, &mut key, &mut key_sz), S_OK);
+        assert!(!key.is_null() && key_sz > 8);
+
+        let mut loader: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_loader(ff, &mut loader), S_OK);
+        assert!(!loader.is_null());
+
+        // QI loader -> IDWriteLocalFontFileLoader succeeds; bogus IID fails & nulls out.
+        let qi: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(loader).add(0).read_unaligned());
+        let mut local_loader: *mut c_void = std::ptr::null_mut();
+        assert_eq!(qi(loader, &IID_IDWRITE_LOCAL_FONT_FILE_LOADER as *const GUID as *const u8, &mut local_loader), S_OK);
+        let bogus = Guid::new(0x1111_2222, 3, 4, [5; 8]).to_win_guid();
+        let mut bad: *mut c_void = 0x1usize as *mut c_void;
+        assert_eq!(qi(loader, &bogus as *const GUID as *const u8, &mut bad), E_NOINTERFACE);
+        assert!(bad.is_null());
+
+        let get_path_len: unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut u32) -> HRESULT =
+            std::mem::transmute(vtbl_of(local_loader).add(4).read_unaligned());
+        let get_path: unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut u16, u32) -> HRESULT =
+            std::mem::transmute(vtbl_of(local_loader).add(5).read_unaligned());
+        let get_wt: unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut u64) -> HRESULT =
+            std::mem::transmute(vtbl_of(local_loader).add(6).read_unaligned());
+        let create_stream: unsafe extern "win64" fn(*mut c_void, *const c_void, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(local_loader).add(3).read_unaligned());
+
+        let mut plen = 0u32;
+        assert_eq!(get_path_len(local_loader, key, key_sz, &mut plen), S_OK);
+        let mut pbuf = vec![0u16; plen as usize + 1];
+        assert_eq!(get_path(local_loader, key, key_sz, pbuf.as_mut_ptr(), pbuf.len() as u32), S_OK);
+        assert_eq!(String::from_utf16_lossy(&pbuf[..plen as usize]), tmp_path.to_string_lossy());
+        let mut wt = 0u64;
+        assert_eq!(get_wt(local_loader, key, key_sz, &mut wt), S_OK);
+        assert_ne!(wt, 0);
+
+        let mut stream: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_stream(local_loader, key, key_sz, &mut stream), S_OK);
+        let read_frag: unsafe extern "win64" fn(*mut c_void, *mut *const c_void, u64, u64, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(stream).add(3).read_unaligned());
+        let rel_frag: unsafe extern "win64" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(vtbl_of(stream).add(4).read_unaligned());
+        let get_fsize: unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT =
+            std::mem::transmute(vtbl_of(stream).add(5).read_unaligned());
+        let get_stream_wt: unsafe extern "win64" fn(*mut c_void, *mut u64) -> HRESULT =
+            std::mem::transmute(vtbl_of(stream).add(6).read_unaligned());
+
+        let mut fsize = 0u64;
+        assert_eq!(get_fsize(stream, &mut fsize), S_OK);
+        assert_eq!(fsize as usize, ttf.len());
+        let mut swt = 0u64;
+        assert_eq!(get_stream_wt(stream, &mut swt), S_OK);
+        assert_eq!(swt, wt);
+
+        // Last single byte succeeds, context is nulled.
+        let mut frag: *const c_void = std::ptr::null();
+        let mut ctx: *mut c_void = 0xDEADusize as *mut c_void;
+        assert_eq!(read_frag(stream, &mut frag, fsize - 1, 1, &mut ctx), S_OK);
+        assert!(ctx.is_null());
+        assert!(!frag.is_null());
+        assert_eq!(*(frag as *const u8), *ttf.last().unwrap());
+        rel_frag(stream, ctx);
+
+        // Zero-size read within bounds succeeds; offset == filesize fails even for size 0 (Wine 11.23 fix).
+        assert_eq!(read_frag(stream, &mut frag, 0, 0, &mut ctx), S_OK);
+        assert!(!frag.is_null() && ctx.is_null());
+
+        frag = 0xDEADusize as *const c_void;
+        ctx = 0xDEADusize as *mut c_void;
+        assert_eq!(read_frag(stream, &mut frag, fsize, 0, &mut ctx), E_FAIL);
+        assert!(frag.is_null() && ctx.is_null());
+
+        // Past-end and u64::MAX overflow fail cleanly and zero outputs.
+        frag = 0xDEADusize as *const c_void;
+        ctx = 0xDEADusize as *mut c_void;
+        assert_eq!(read_frag(stream, &mut frag, 0, fsize + 1, &mut ctx), E_FAIL);
+        assert!(frag.is_null() && ctx.is_null());
+
+        frag = 0xDEADusize as *const c_void;
+        ctx = 0xDEADusize as *mut c_void;
+        assert_eq!(read_frag(stream, &mut frag, u64::MAX, 1, &mut ctx), E_FAIL);
+        assert!(frag.is_null() && ctx.is_null());
+
+        // Full-stream read returns stable base pointer.
+        let mut frag1: *const c_void = std::ptr::null();
+        let mut frag2: *const c_void = std::ptr::null();
+        assert_eq!(read_frag(stream, &mut frag1, 0, fsize, &mut ctx), S_OK);
+        assert_eq!(read_frag(stream, &mut frag2, 0, fsize, &mut ctx), S_OK);
+        assert_eq!(frag1, frag2);
+
+        // In-memory stream returns E_NOTIMPL on GetLastWriteTime and enforces same bounds.
+        let mem_stream = new_font_file_stream(Arc::new(vec![10u8, 20, 30, 40]), None);
+        let mut mwt = 99u64;
+        assert_eq!(get_stream_wt(mem_stream, &mut mwt), E_NOTIMPL);
+        assert_eq!(mwt, 0);
+        assert_eq!(read_frag(mem_stream, &mut frag, 4, 0, &mut ctx), E_FAIL);
+        assert_eq!(read_frag(mem_stream, &mut frag, 2, 2, &mut ctx), S_OK);
+        assert_eq!(*(frag as *const u8), 30);
+
+        let _ = release_com(mem_stream);
+        let _ = release_com(stream);
+        let _ = release_com(local_loader);
+        let _ = release_com(loader);
+        let _ = release_com(ff);
+        let _ = release_com(fac);
+        let _ = fs::remove_file(&tmp_path);
+    }
+}
+
+#[test]
+fn font_face1_kerning_pairs_advances_unicode_ranges_gdi_metrics_and_cubic_outline() {
+    use super::font::{
+        face1_get_caret_metrics, face1_get_design_glyph_advances,
+        face1_get_gdi_compatible_glyph_advances, face1_get_gdi_compatible_metrics,
+        face1_get_kerning_pair_adjustments, face1_get_metrics, face1_get_unicode_ranges,
+        face1_has_kerning_pairs, face_get_gdi_compatible_glyph_metrics, face_get_glyph_run_outline,
+    };
+    unsafe {
+        let ttf = Arc::new(build_synthetic_ttf_with_kern(&[(1, 2, -120), (2, 3, -45)]));
+        let metas = super::sfnt::parse_font_bytes_metadata(Arc::clone(&ttf), "KernTest");
+        assert_eq!(metas.len(), 1);
+        let face_ptr = new_font_face(FontFaceInner::from_meta(Arc::new(metas[0].clone()), 0));
+
+        // QI to IDWriteFontFace1 succeeds; bogus IID fails & nulls out.
+        let qi: unsafe extern "win64" fn(*mut c_void, *const u8, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(face_ptr).add(0).read_unaligned());
+        let mut face1: *mut c_void = std::ptr::null_mut();
+        assert_eq!(qi(face_ptr, &IID_IDWRITE_FONT_FACE1 as *const GUID as *const u8, &mut face1), S_OK);
+        assert_eq!(face1, face_ptr);
+        let bogus = Guid::new(0xAAAA_BBBB, 1, 2, [9; 8]).to_win_guid();
+        let mut bad: *mut c_void = 0x1usize as *mut c_void;
+        assert_eq!(qi(face_ptr, &bogus as *const GUID as *const u8, &mut bad), E_NOINTERFACE);
+        assert!(bad.is_null());
+
+        // Kerning pairs from TrueType `kern` format-0 table.
+        assert_eq!(face1_has_kerning_pairs(face_ptr as PFontFace), TRUE);
+        let gids = [1u16, 2, 3];
+        let mut adjs = [999i32; 3];
+        assert_eq!(face1_get_kerning_pair_adjustments(face_ptr as PFontFace, 3, gids.as_ptr(), adjs.as_mut_ptr()), S_OK);
+        assert_eq!(adjs, [-120, -45, 0]);
+        assert_eq!(face1_get_kerning_pair_adjustments(face_ptr as PFontFace, 0, std::ptr::null(), std::ptr::null_mut()), S_OK);
+        assert_eq!(face1_get_kerning_pair_adjustments(face_ptr as PFontFace, 2, std::ptr::null(), adjs.as_mut_ptr()), E_INVALIDARG);
+        assert_eq!(&adjs[..2], &[0, 0]);
+
+        // DWRITE_FONT_METRICS1 + DWRITE_CARET_METRICS + GDI-compatible metrics rounding & validation.
+        let mut m1 = DWRITE_FONT_METRICS1::default();
+        face1_get_metrics(face_ptr as PFontFace, &mut m1);
+        assert_eq!(m1.designUnitsPerEm, 1000);
+        assert_eq!((m1.glyphBoxLeft, m1.glyphBoxBottom, m1.glyphBoxRight, m1.glyphBoxTop), (-10, -200, 800, 750));
+        assert_eq!((m1.subscriptSizeX, m1.subscriptPositionY, m1.superscriptPositionY), (650, -75, 350));
+        assert_eq!(m1.hasTypographicMetrics, TRUE);
+
+        let mut caret = DWRITE_CARET_METRICS::default();
+        face1_get_caret_metrics(face_ptr as PFontFace, &mut caret);
+        assert_eq!((caret.slopeRise, caret.slopeRun, caret.offset), (10, 2, 5));
+
+        let mut gdi_m1 = m1;
+        assert_eq!(face1_get_gdi_compatible_metrics(face_ptr as PFontFace, 0.0, 1.0, std::ptr::null(), &mut gdi_m1), E_INVALIDARG);
+        assert_eq!(gdi_m1.designUnitsPerEm, 0);
+        assert_eq!(face1_get_gdi_compatible_metrics(face_ptr as PFontFace, 12.0, 1.0, std::ptr::null(), &mut gdi_m1), S_OK);
+        assert_eq!(gdi_m1.designUnitsPerEm, 1000);
+        // At 12px/1000upem, scale=0.012: 800*0.012=9.6 -> rounds to 10px -> 10/0.012=833.33 -> 833 DU!
+        assert_eq!(gdi_m1.ascent, 833);
+
+        // Advances & GDI-compatible glyph metrics.
+        let mut design_adv = [0i32; 3];
+        assert_eq!(face1_get_design_glyph_advances(face_ptr as PFontFace, 3, gids.as_ptr(), design_adv.as_mut_ptr(), FALSE), S_OK);
+        assert_eq!(design_adv, [600, 600, 500]);
+
+        let mut gdi_adv = [0i32; 3];
+        assert_eq!(
+            face1_get_gdi_compatible_glyph_advances(face_ptr as PFontFace, 12.0, 1.0, std::ptr::null(), FALSE, FALSE, 3, gids.as_ptr(), gdi_adv.as_mut_ptr()),
+            S_OK
+        );
+        // 600*0.012 = 7.2 -> 7px -> 7/0.012 = 583 DU.
+        assert_eq!(gdi_adv[0], 583);
+
+        let mut gdi_gms = [DWRITE_GLYPH_METRICS::default(); 2];
+        assert_eq!(
+            face_get_gdi_compatible_glyph_metrics(face_ptr as PFontFace, 12.0, 1.0, std::ptr::null(), FALSE, gids.as_ptr(), 2, gdi_gms.as_mut_ptr(), FALSE),
+            S_OK
+        );
+        assert_eq!(gdi_gms[0].advanceWidth, 583);
+
+        // Unicode ranges from cmap format 4.
+        let mut ucount = 0u32;
+        assert_eq!(face1_get_unicode_ranges(face_ptr as PFontFace, 0, std::ptr::null_mut(), &mut ucount), E_NOT_SUFFICIENT_BUFFER);
+        assert_eq!(ucount, 3);
+        let mut uranges = vec![DWRITE_UNICODE_RANGE::default(); ucount as usize];
+        assert_eq!(face1_get_unicode_ranges(face_ptr as PFontFace, ucount, uranges.as_mut_ptr(), &mut ucount), S_OK);
+        assert_eq!(uranges[0], DWRITE_UNICODE_RANGE { first: 0x41, last: 0x41 });
+        assert_eq!(uranges[1], DWRITE_UNICODE_RANGE { first: 0x56, last: 0x56 });
+        assert_eq!(uranges[2], DWRITE_UNICODE_RANGE { first: 0x6F, last: 0x6F });
+
+        // GetGlyphRunOutline emits SetFillMode(WINDING), cubic Beziers via AddBeziers, and handles RTL/sideways.
+        #[repr(C)]
+        struct OutlineSink {
+            vtbl: *const usize,
+            fill_mode: u32,
+            figures: u32,
+            beziers: u32,
+            lines: u32,
+            first_x: f32,
+        }
+        unsafe extern "win64" fn os_qi(_: *mut c_void, _: *const u8, ppv: *mut *mut c_void) -> HRESULT {
+            if !ppv.is_null() { ppv.write_unaligned(std::ptr::null_mut()); }
+            E_NOINTERFACE
+        }
+        unsafe extern "win64" fn os_ar(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "win64" fn os_rel(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "win64" fn os_set_fm(this: *mut c_void, mode: u32) {
+            (*(this as *mut OutlineSink)).fill_mode = mode;
+        }
+        unsafe extern "win64" fn os_set_sf(_: *mut c_void, _: u32) {}
+        unsafe extern "win64" fn os_begin(this: *mut c_void, pt: u64, _: u32) {
+            let s = &mut *(this as *mut OutlineSink);
+            s.figures += 1;
+            s.first_x = f32::from_bits(pt as u32);
+        }
+        unsafe extern "win64" fn os_lines(this: *mut c_void, _: *const [f32; 2], cnt: u32) {
+            (*(this as *mut OutlineSink)).lines += cnt;
+        }
+        unsafe extern "win64" fn os_beziers(this: *mut c_void, _: *const [f32; 6], cnt: u32) {
+            (*(this as *mut OutlineSink)).beziers += cnt;
+        }
+        unsafe extern "win64" fn os_end(_: *mut c_void, _: u32) {}
+        unsafe extern "win64" fn os_close(_: *mut c_void) -> HRESULT { S_OK }
+        let vtbl: [usize; 10] = [
+            os_qi as *const () as usize, os_ar as *const () as usize, os_rel as *const () as usize,
+            os_set_fm as *const () as usize, os_set_sf as *const () as usize, os_begin as *const () as usize,
+            os_lines as *const () as usize, os_beziers as *const () as usize, os_end as *const () as usize,
+            os_close as *const () as usize,
+        ];
+        crate::com::register_vtable_ptrs(&vtbl);
+
+        let mut sink = OutlineSink { vtbl: vtbl.as_ptr(), fill_mode: 0, figures: 0, beziers: 0, lines: 0, first_x: 999.0 };
+        let g1 = [1u16];
+        assert_eq!(
+            face_get_glyph_run_outline(face_ptr as PFontFace, 20.0, g1.as_ptr(), std::ptr::null(), std::ptr::null(), 1, FALSE, FALSE, &mut sink as *mut _ as *mut c_void),
+            S_OK
+        );
+        assert_eq!(sink.fill_mode, 1, "GetGlyphRunOutline must set WINDING fill mode");
+        assert_eq!(sink.figures, 1);
+        assert!(sink.beziers >= 1, "quadratic glyf contour must elevate to AddBeziers");
+        assert!(sink.lines >= 1);
+        assert!((sink.first_x - 0.0).abs() < 1e-3);
+
+        // RTL shifts glyph origin left by advance width (600 * 20 / 1000 = 12.0 -> first_x = -12.0).
+        let mut rtl_sink = OutlineSink { vtbl: vtbl.as_ptr(), fill_mode: 0, figures: 0, beziers: 0, lines: 0, first_x: 0.0 };
+        assert_eq!(
+            face_get_glyph_run_outline(face_ptr as PFontFace, 20.0, g1.as_ptr(), std::ptr::null(), std::ptr::null(), 1, FALSE, TRUE, &mut rtl_sink as *mut _ as *mut c_void),
+            S_OK
+        );
+        assert!((rtl_sink.first_x - (-12.0)).abs() < 1e-2, "RTL first_x={}", rtl_sink.first_x);
+
+        let _ = release_com(face1);
+        let _ = release_com(face_ptr);
+    }
+}
+
+#[test]
+fn font_family_wws_vector_matching_and_style_filtering() {
+    use super::font::{new_font_collection, FontCollectionData};
+    unsafe {
+        let make_meta = |face: &str, weight: u32, stretch: u32, style: u32| -> Arc<super::sfnt::FontMeta> {
+            Arc::new(super::sfnt::FontMeta {
+                family_name: "MatchFam".to_string(),
+                face_name: face.to_string(),
+                weight,
+                stretch,
+                style,
+                is_symbol: false,
+                is_monospace: false,
+                face_type: DWRITE_FONT_FACE_TYPE_TRUETYPE,
+                face_index: 0,
+                glyph_count: 256,
+                metrics: super::sfnt::default_fallback_metrics(),
+                info_strings: std::collections::HashMap::new(),
+                file_path: None,
+                raw_bytes: None,
+                custom_file: None,
+            })
+        };
+        let col_data = Arc::new(FontCollectionData::from_metas(vec![
+            make_meta("Regular", 400, 5, DWRITE_FONT_STYLE_NORMAL),
+            make_meta("SemiBold", 600, 5, DWRITE_FONT_STYLE_NORMAL),
+            make_meta("Bold", 700, 5, DWRITE_FONT_STYLE_NORMAL),
+            make_meta("Italic", 400, 5, DWRITE_FONT_STYLE_ITALIC),
+            make_meta("Oblique", 400, 5, DWRITE_FONT_STYLE_OBLIQUE),
+            make_meta("Condensed", 400, 3, DWRITE_FONT_STYLE_NORMAL),
+        ]));
+        let col = new_font_collection(col_data);
+        let get_fam: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(col).add(4).read_unaligned());
+        let mut fam: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_fam(col, 0, &mut fam), S_OK);
+
+        let get_first: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(fam).add(7).read_unaligned());
+        let get_matching: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(fam).add(8).read_unaligned());
+
+        // Weight 500 is equidistant from 400 and 600; Wine dot-product tie-breaker favors 600 (positive dot product).
+        let mut f_tie: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_first(fam, 500, 5, DWRITE_FONT_STYLE_NORMAL, &mut f_tie), S_OK);
+        let get_w: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_of(f_tie).add(4).read_unaligned());
+        let get_st: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_of(f_tie).add(6).read_unaligned());
+        assert_eq!(get_w(f_tie), 600);
+        let _ = release_com(f_tie);
+
+        // GetMatchingFonts with NORMAL filters out OBLIQUE (keeps Normal + Italic = 5 faces).
+        let mut list_norm: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_matching(fam, 400, 5, DWRITE_FONT_STYLE_NORMAL, &mut list_norm), S_OK);
+        let list_count: unsafe extern "win64" fn(*mut c_void) -> u32 =
+            std::mem::transmute(vtbl_of(list_norm).add(4).read_unaligned());
+        let list_get: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(list_norm).add(5).read_unaligned());
+        assert_eq!(list_count(list_norm), 5);
+        for i in 0..5 {
+            let mut f: *mut c_void = std::ptr::null_mut();
+            assert_eq!(list_get(list_norm, i, &mut f), S_OK);
+            assert_ne!(get_st(f), DWRITE_FONT_STYLE_OBLIQUE);
+            let _ = release_com(f);
+        }
+
+        // GetMatchingFonts with OBLIQUE keeps Oblique + Italic (= 2 faces) with Oblique first.
+        let mut list_obl: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_matching(fam, 400, 5, DWRITE_FONT_STYLE_OBLIQUE, &mut list_obl), S_OK);
+        assert_eq!(list_count(list_obl), 2);
+        let mut f0: *mut c_void = std::ptr::null_mut();
+        assert_eq!(list_get(list_obl, 0, &mut f0), S_OK);
+        assert_eq!(get_st(f0), DWRITE_FONT_STYLE_OBLIQUE);
+
+        let _ = release_com(f0);
+        let _ = release_com(list_obl);
+        let _ = release_com(list_norm);
+        let _ = release_com(fam);
+        let _ = release_com(col);
+    }
+}
+
+#[test]
+fn text_layout_per_attribute_ranges_tabs_kerning_and_inline_objects() {
+    use super::font::{new_font_collection, FontCollectionData};
+    use super::layout::{
+        tl_get_font_size, tl_get_inline_object, tl_set_font_size, tl_set_inline_object,
+    };
+    unsafe {
+        let mut fac: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            DWriteCreateFactory(
+                DWRITE_FACTORY_TYPE_SHARED,
+                &IID_IDWRITE_FACTORY as *const GUID as *const u8,
+                &mut fac,
+            ),
+            S_OK
+        );
+
+        let mut fmt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            fac_create_text_format(
+                fac as PFactory,
+                wide("Segoe UI").as_ptr(),
+                std::ptr::null_mut(),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                16.0,
+                wide("en-us").as_ptr(),
+                &mut fmt,
+            ),
+            S_OK
+        );
+
+        // 1. Per-attribute range isolation: changing font size on [0..3) must NOT split underline [0..6).
+        let txt: Vec<u16> = "ABCDEFGH".encode_utf16().collect();
+        let mut layout: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            fac_create_text_layout(fac as PFactory, txt.as_ptr(), txt.len() as u32, fmt, 400.0, 200.0, &mut layout),
+            S_OK
+        );
+        assert_eq!(tl_set_underline(layout as PTextLayout, TRUE, 0u64 | (6u64 << 32)), S_OK);
+        assert_eq!(tl_set_font_size(layout as PTextLayout, 24.0, 0u64 | (3u64 << 32)), S_OK);
+        let mut ul = FALSE;
+        let mut r = DWRITE_TEXT_RANGE::default();
+        assert_eq!(tl_get_underline(layout as PTextLayout, 0, &mut ul, &mut r), S_OK);
+        assert_eq!(ul, TRUE);
+        assert_eq!(r, DWRITE_TEXT_RANGE { startPosition: 0, length: 6 });
+        let mut fsz = 0.0f32;
+        assert_eq!(tl_get_font_size(layout as PTextLayout, 0, &mut fsz, &mut r), S_OK);
+        assert!((fsz - 24.0).abs() < 1e-3);
+        assert_eq!(r, DWRITE_TEXT_RANGE { startPosition: 0, length: 3 });
+        // Out-of-bounds position returns format default and zero length.
+        assert_eq!(tl_get_font_size(layout as PTextLayout, 99, &mut fsz, &mut r), S_OK);
+        assert!((fsz - 16.0).abs() < 1e-3);
+        assert_eq!(r, DWRITE_TEXT_RANGE { startPosition: 99, length: 0 });
+
+        // 2. Inline object layout, hit-testing (isText == FALSE), and DrawInlineObject callback.
+        #[repr(C)]
+        struct MockInline {
+            vtbl: *const usize,
+        }
+        unsafe extern "win64" fn mi_qi(_: *mut c_void, _: *const u8, ppv: *mut *mut c_void) -> HRESULT {
+            if !ppv.is_null() { ppv.write_unaligned(std::ptr::null_mut()); }
+            E_NOINTERFACE
+        }
+        unsafe extern "win64" fn mi_ar(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "win64" fn mi_rel(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "win64" fn mi_draw(_: *mut c_void, _: *mut c_void, _: *mut c_void, _: f32, _: f32, _: BOOL, _: BOOL, _: *mut c_void) -> HRESULT { S_OK }
+        unsafe extern "win64" fn mi_metrics(_: *mut c_void, out: *mut DWRITE_INLINE_OBJECT_METRICS) -> HRESULT {
+            out.write_unaligned(DWRITE_INLINE_OBJECT_METRICS { width: 32.0, height: 28.0, baseline: 22.0, supportsSideways: FALSE });
+            S_OK
+        }
+        unsafe extern "win64" fn mi_overhang(_: *mut c_void, out: *mut DWRITE_OVERHANG_METRICS) -> HRESULT {
+            out.write_unaligned(DWRITE_OVERHANG_METRICS::default());
+            S_OK
+        }
+        unsafe extern "win64" fn mi_break(_: *mut c_void, b: *mut u32, a: *mut u32) -> HRESULT {
+            b.write_unaligned(0);
+            a.write_unaligned(0);
+            S_OK
+        }
+        let mi_vtbl: [usize; 7] = [
+            mi_qi as *const () as usize, mi_ar as *const () as usize, mi_rel as *const () as usize,
+            mi_draw as *const () as usize, mi_metrics as *const () as usize,
+            mi_overhang as *const () as usize, mi_break as *const () as usize,
+        ];
+        crate::com::register_vtable_ptrs(&mi_vtbl);
+        let mut inline_obj = MockInline { vtbl: mi_vtbl.as_ptr() };
+        let inline_ptr = &mut inline_obj as *mut MockInline as *mut c_void;
+
+        assert_eq!(tl_set_inline_object(layout as PTextLayout, inline_ptr, 2u64 | (3u64 << 32)), S_OK);
+        let mut got_io: *mut c_void = std::ptr::null_mut();
+        assert_eq!(tl_get_inline_object(layout as PTextLayout, 2, &mut got_io, &mut r), S_OK);
+        assert_eq!(got_io, inline_ptr);
+        assert_eq!(r, DWRITE_TEXT_RANGE { startPosition: 2, length: 3 });
+
+        // Hit-test position 2 (inside the 3-char collapsed inline object): width=32, length=3, isText=FALSE.
+        let mut hx = 0.0f32;
+        let mut hy = 0.0f32;
+        let mut htm = DWRITE_HIT_TEST_METRICS::default();
+        assert_eq!(tl_hit_test_text_position(layout as PTextLayout, 2, FALSE, &mut hx, &mut hy, &mut htm), S_OK);
+        assert_eq!(htm.isText, FALSE);
+        assert_eq!(htm.length, 3);
+        assert!((htm.width - 32.0).abs() < 1e-2);
+        let mut tm = DWRITE_TEXT_METRICS::default();
+        assert_eq!(tl_get_metrics(layout as PTextLayout, &mut tm), S_OK);
+        assert!(tm.height >= 28.0, "inline object height 28 must expand line height, got {}", tm.height);
+
+        // Draw invokes DrawInlineObject on mock renderer.
+        #[repr(C)]
+        struct InlineRenderer {
+            vtbl: *const usize,
+            inline_calls: u32,
+            last_obj: *mut c_void,
+        }
+        unsafe extern "win64" fn ir_nop(_: *mut c_void, _: *mut c_void, _: *mut c_void) -> HRESULT { S_OK }
+        unsafe extern "win64" fn ir_gr(_: *mut c_void, _: *mut c_void, _: f32, _: f32, _: u32, _: *const DWRITE_GLYPH_RUN, _: *const DWRITE_GLYPH_RUN_DESCRIPTION, _: *mut c_void) -> HRESULT { S_OK }
+        unsafe extern "win64" fn ir_ul(_: *mut c_void, _: *mut c_void, _: f32, _: f32, _: *const DWRITE_UNDERLINE, _: *mut c_void) -> HRESULT { S_OK }
+        unsafe extern "win64" fn ir_sk(_: *mut c_void, _: *mut c_void, _: f32, _: f32, _: *const DWRITE_STRIKETHROUGH, _: *mut c_void) -> HRESULT { S_OK }
+        unsafe extern "win64" fn ir_io(this: *mut c_void, _: *mut c_void, _: f32, _: f32, obj: *mut c_void, _: BOOL, _: BOOL, _: *mut c_void) -> HRESULT {
+            let m = &mut *(this as *mut InlineRenderer);
+            m.inline_calls += 1;
+            m.last_obj = obj;
+            S_OK
+        }
+        let ir_vtbl: [usize; 10] = [
+            mi_qi as *const () as usize, mi_ar as *const () as usize, mi_rel as *const () as usize,
+            ir_nop as *const () as usize, ir_nop as *const () as usize, ir_nop as *const () as usize,
+            ir_gr as *const () as usize, ir_ul as *const () as usize, ir_sk as *const () as usize,
+            ir_io as *const () as usize,
+        ];
+        crate::com::register_vtable_ptrs(&ir_vtbl);
+        let mut rend = InlineRenderer { vtbl: ir_vtbl.as_ptr(), inline_calls: 0, last_obj: std::ptr::null_mut() };
+        assert_eq!(tl_draw(layout as PTextLayout, std::ptr::null_mut(), &mut rend as *mut _ as *mut c_void, 0.0, 0.0), S_OK);
+        assert_eq!(rend.inline_calls, 1);
+        assert_eq!(rend.last_obj, inline_ptr);
+
+        // 3. Pair kerning in layout: "AV" with -120 DU kern is narrower than 2 * 600 * 20 / 1000 = 24.0 DIPs.
+        let kern_ttf = Arc::new(build_synthetic_ttf_with_kern(&[(1, 2, -120)]));
+        let kern_metas: Vec<Arc<super::sfnt::FontMeta>> = super::sfnt::parse_font_bytes_metadata(kern_ttf, "KernTest")
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let kern_col = new_font_collection(Arc::new(FontCollectionData::from_metas(kern_metas)));
+        let mut kfmt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            fac_create_text_format(
+                fac as PFactory,
+                wide("KernTest").as_ptr(),
+                kern_col,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                20.0,
+                wide("en-us").as_ptr(),
+                &mut kfmt,
+            ),
+            S_OK
+        );
+        let av: Vec<u16> = "AV".encode_utf16().collect();
+        let mut klayout: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_text_layout(fac as PFactory, av.as_ptr(), 2, kfmt, 400.0, 100.0, &mut klayout), S_OK);
+        let mut ktm = DWRITE_TEXT_METRICS::default();
+        assert_eq!(tl_get_metrics(klayout as PTextLayout, &mut ktm), S_OK);
+        // Unkerned = (600 + 600) * 20 / 1000 = 24.0; with -120 DU kern = (480 + 600) * 20 / 1000 = 21.6.
+        assert!((ktm.width - 21.6).abs() < 0.05, "expected kerned AV width 21.6, got {}", ktm.width);
+
+        // 4. Incremental tab stops align the character after '\t' to the next multiple of tab_stop.
+        let tab_txt: Vec<u16> = "A\tB".encode_utf16().collect();
+        let mut tlayout: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_text_layout(fac as PFactory, tab_txt.as_ptr(), tab_txt.len() as u32, kfmt, 400.0, 100.0, &mut tlayout), S_OK);
+        assert_eq!(super::layout::tl_set_tab_stop(tlayout as PTextLayout, 40.0), S_OK);
+        let mut bx = 0.0f32;
+        let mut by = 0.0f32;
+        let mut bhtm = DWRITE_HIT_TEST_METRICS::default();
+        assert_eq!(tl_hit_test_text_position(tlayout as PTextLayout, 2, FALSE, &mut bx, &mut by, &mut bhtm), S_OK);
+        assert!((bx - 40.0).abs() < 0.05, "'B' after 'A\\t' must align to tab stop 40.0, got {bx}");
+
+        let tab_txt2: Vec<u16> = "AAAA\tB".encode_utf16().collect();
+        let mut tlayout2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_text_layout(fac as PFactory, tab_txt2.as_ptr(), tab_txt2.len() as u32, kfmt, 400.0, 100.0, &mut tlayout2), S_OK);
+        assert_eq!(super::layout::tl_set_tab_stop(tlayout2 as PTextLayout, 40.0), S_OK);
+        assert_eq!(tl_hit_test_text_position(tlayout2 as PTextLayout, 5, FALSE, &mut bx, &mut by, &mut bhtm), S_OK);
+        // 4 * 12.0 = 48.0 -> next multiple of 40.0 is 80.0!
+        assert!((bx - 80.0).abs() < 0.05, "'B' after 'AAAA\\t' must align to tab stop 80.0, got {bx}");
+
+        let _ = release_com(tlayout2);
+        let _ = release_com(tlayout);
+        let _ = release_com(klayout);
+        let _ = release_com(kfmt);
+        let _ = release_com(kern_col);
+        let _ = release_com(layout);
+        let _ = release_com(fmt);
+        let _ = release_com(fac);
+    }
+}

@@ -77,6 +77,657 @@ const OBJ_BITMAP: u32 = 7;
 const OBJ_REGION: u32 = 8;
 const OBJ_MEMDC: u32 = 10;
 
+// Region complexity & combine mode constants (wingdi.h)
+const RGN_ERROR: i32 = 0;
+const NULLREGION: i32 = 1;
+const SIMPLEREGION: i32 = 2;
+const COMPLEXREGION: i32 = 3;
+
+const RGN_AND: i32 = 1;
+const RGN_OR: i32 = 2;
+const RGN_XOR: i32 = 3;
+const RGN_DIFF: i32 = 4;
+const RGN_COPY: i32 = 5;
+
+// Graphics mode / world transform / mapping mode constants (wingdi.h)
+const GM_COMPATIBLE: i32 = 1;
+const GM_ADVANCED: i32 = 2;
+
+const MWT_IDENTITY: u32 = 1;
+const MWT_LEFTMULTIPLY: u32 = 2;
+const MWT_RIGHTMULTIPLY: u32 = 3;
+const MWT_SET: u32 = 4;
+
+const MM_TEXT: i32 = 1;
+const MM_LOMETRIC: i32 = 2;
+const MM_HIMETRIC: i32 = 3;
+const MM_LOENGLISH: i32 = 4;
+const MM_HIENGLISH: i32 = 5;
+const MM_TWIPS: i32 = 6;
+const MM_ISOTROPIC: i32 = 7;
+const MM_ANISOTROPIC: i32 = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GdiRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+const _: () = assert!(std::mem::size_of::<GdiRect>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct POINT {
+    pub x: i32,
+    pub y: i32,
+}
+const _: () = assert!(std::mem::size_of::<POINT>() == 8);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct XFORM {
+    pub eM11: f32,
+    pub eM12: f32,
+    pub eM21: f32,
+    pub eM22: f32,
+    pub eDx: f32,
+    pub eDy: f32,
+}
+const _: () = assert!(std::mem::size_of::<XFORM>() == 24);
+
+impl XFORM {
+    const fn identity() -> Self {
+        Self { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: 0.0, eDy: 0.0 }
+    }
+
+    fn is_identity(&self) -> bool {
+        self.eM11 == 1.0
+            && self.eM12 == 0.0
+            && self.eM21 == 0.0
+            && self.eM22 == 1.0
+            && self.eDx == 0.0
+            && self.eDy == 0.0
+    }
+
+    fn combine(lhs: &Self, rhs: &Self) -> Option<Self> {
+        let out = Self {
+            eM11: lhs.eM11 * rhs.eM11 + lhs.eM12 * rhs.eM21,
+            eM12: lhs.eM11 * rhs.eM12 + lhs.eM12 * rhs.eM22,
+            eM21: lhs.eM21 * rhs.eM11 + lhs.eM22 * rhs.eM21,
+            eM22: lhs.eM21 * rhs.eM12 + lhs.eM22 * rhs.eM22,
+            eDx: lhs.eDx * rhs.eM11 + lhs.eDy * rhs.eM21 + rhs.eDx,
+            eDy: lhs.eDx * rhs.eM12 + lhs.eDy * rhs.eM22 + rhs.eDy,
+        };
+        if out.eM11.is_finite()
+            && out.eM12.is_finite()
+            && out.eM21.is_finite()
+            && out.eM22.is_finite()
+            && out.eDx.is_finite()
+            && out.eDy.is_finite()
+        {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    // Based on Wine 11.23 dlls/win32u/dc.c (LGPL-2.1-or-later)
+    fn invert(&self) -> Option<Self> {
+        let det = (self.eM11 as f64) * (self.eM22 as f64) - (self.eM12 as f64) * (self.eM21 as f64);
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let m11 = (self.eM22 as f64) / det;
+        let m12 = -(self.eM12 as f64) / det;
+        let m21 = -(self.eM21 as f64) / det;
+        let m22 = (self.eM11 as f64) / det;
+        let dx = -(self.eDx as f64) * m11 - (self.eDy as f64) * m21;
+        let dy = -(self.eDx as f64) * m12 - (self.eDy as f64) * m22;
+        Some(Self {
+            eM11: m11 as f32,
+            eM12: m12 as f32,
+            eM21: m21 as f32,
+            eM22: m22 as f32,
+            eDx: dx as f32,
+            eDy: dy as f32,
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TEXTMETRICA {
+    pub tmHeight: i32,
+    pub tmAscent: i32,
+    pub tmDescent: i32,
+    pub tmInternalLeading: i32,
+    pub tmExternalLeading: i32,
+    pub tmAveCharWidth: i32,
+    pub tmMaxCharWidth: i32,
+    pub tmWeight: i32,
+    pub tmOverhang: i32,
+    pub tmDigitizedAspectX: i32,
+    pub tmDigitizedAspectY: i32,
+    pub tmFirstChar: u8,
+    pub tmLastChar: u8,
+    pub tmDefaultChar: u8,
+    pub tmBreakChar: u8,
+    pub tmItalic: u8,
+    pub tmUnderlined: u8,
+    pub tmStruckOut: u8,
+    pub tmPitchAndFamily: u8,
+    pub tmCharSet: u8,
+}
+const _: () = assert!(std::mem::size_of::<TEXTMETRICA>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TEXTMETRICW {
+    pub tmHeight: i32,
+    pub tmAscent: i32,
+    pub tmDescent: i32,
+    pub tmInternalLeading: i32,
+    pub tmExternalLeading: i32,
+    pub tmAveCharWidth: i32,
+    pub tmMaxCharWidth: i32,
+    pub tmWeight: i32,
+    pub tmOverhang: i32,
+    pub tmDigitizedAspectX: i32,
+    pub tmDigitizedAspectY: i32,
+    pub tmFirstChar: u16,
+    pub tmLastChar: u16,
+    pub tmDefaultChar: u16,
+    pub tmBreakChar: u16,
+    pub tmItalic: u8,
+    pub tmUnderlined: u8,
+    pub tmStruckOut: u8,
+    pub tmPitchAndFamily: u8,
+    pub tmCharSet: u8,
+}
+const _: () = assert!(std::mem::size_of::<TEXTMETRICW>() == 60);
+
+/// Y-X-banded GDI region representation (sorted non-overlapping horizontal bands with coalescing).
+// Based on Wine 11.23 dlls/win32u/region.c (LGPL-2.1-or-later)
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegionData {
+    rects: Vec<GdiRect>,
+    extents: GdiRect,
+}
+
+impl RegionData {
+    fn empty() -> Self {
+        Self { rects: Vec::new(), extents: GdiRect::default() }
+    }
+
+    fn from_rect(l: i32, t: i32, r: i32, b: i32) -> Self {
+        let (left, right) = if l <= r { (l, r) } else { (r, l) };
+        let (top, bottom) = if t <= b { (t, b) } else { (b, t) };
+        if left == right || top == bottom {
+            return Self::empty();
+        }
+        let rect = GdiRect { left, top, right, bottom };
+        Self { rects: vec![rect], extents: rect }
+    }
+
+    fn from_ellipse(l: i32, t: i32, r: i32, b: i32) -> Self {
+        let (left, right) = if l <= r { (l, r) } else { (r, l) };
+        let (top, bottom) = if t <= b { (t, b) } else { (b, t) };
+        // Windows CreateEllipticRgn excludes the bottom-right pixel row/col like GDI ellipses.
+        let w = (right - left) - 1;
+        let h = (bottom - top) - 1;
+        if w <= 0 || h <= 0 {
+            return Self::empty();
+        }
+        let rx = w as f64 * 0.5;
+        let ry = h as f64 * 0.5;
+        let cx = left as f64 + rx;
+        let cy = top as f64 + ry;
+        let mut reg = Self::empty();
+        let mut prev_band = 0usize;
+        for y in top..(top + h) {
+            let dy = (y as f64 + 0.5) - cy;
+            let norm = 1.0 - (dy * dy) / (ry * ry);
+            if norm <= 0.0 {
+                continue;
+            }
+            let dx = rx * norm.sqrt();
+            let x0 = (cx - dx).round() as i32;
+            let x1 = (cx + dx).round() as i32;
+            if x0 < x1 {
+                let cur_band = reg.rects.len();
+                reg.rects.push(GdiRect { left: x0, top: y, right: x1, bottom: y + 1 });
+                prev_band = Self::coalesce(&mut reg.rects, prev_band, cur_band);
+            }
+        }
+        reg.recompute_extents();
+        reg
+    }
+
+    fn from_round_rect(l: i32, t: i32, r: i32, b: i32, cw: i32, ch: i32) -> Self {
+        let (left, right) = if l <= r { (l, r) } else { (r, l) };
+        let (top, bottom) = if t <= b { (t, b) } else { (b, t) };
+        let w = (right - left) - 1;
+        let h = (bottom - top) - 1;
+        if w <= 0 || h <= 0 {
+            return Self::empty();
+        }
+        let ew = cw.abs().min(w);
+        let eh = ch.abs().min(h);
+        if ew <= 1 || eh <= 1 {
+            return Self::from_rect(left, top, left + w, top + h);
+        }
+        let rx = ew as f64 * 0.5;
+        let ry = eh as f64 * 0.5;
+        let mut reg = Self::empty();
+        let mut prev_band = 0usize;
+        for y in top..(top + h) {
+            let ym = y as f64 + 0.5;
+            let inset = if ym < top as f64 + ry {
+                let dy = (top as f64 + ry) - ym;
+                let t2 = (1.0 - (dy * dy) / (ry * ry)).max(0.0);
+                rx - rx * t2.sqrt()
+            } else if ym > (top + h) as f64 - ry {
+                let dy = ym - ((top + h) as f64 - ry);
+                let t2 = (1.0 - (dy * dy) / (ry * ry)).max(0.0);
+                rx - rx * t2.sqrt()
+            } else {
+                0.0
+            };
+            let x0 = (left as f64 + inset).round() as i32;
+            let x1 = ((left + w) as f64 - inset).round() as i32;
+            if x0 < x1 {
+                let cur_band = reg.rects.len();
+                reg.rects.push(GdiRect { left: x0, top: y, right: x1, bottom: y + 1 });
+                prev_band = Self::coalesce(&mut reg.rects, prev_band, cur_band);
+            }
+        }
+        reg.recompute_extents();
+        reg
+    }
+
+    fn complexity(&self) -> i32 {
+        match self.rects.len() {
+            0 => NULLREGION,
+            1 => SIMPLEREGION,
+            _ => COMPLEXREGION,
+        }
+    }
+
+    fn recompute_extents(&mut self) {
+        if self.rects.is_empty() {
+            self.extents = GdiRect::default();
+            return;
+        }
+        let mut l = i32::MAX;
+        let mut r = i32::MIN;
+        let t = self.rects[0].top;
+        let b = self.rects.last().unwrap().bottom;
+        for rc in &self.rects {
+            if rc.left < l { l = rc.left; }
+            if rc.right > r { r = rc.right; }
+        }
+        self.extents = GdiRect { left: l, top: t, right: r, bottom: b };
+    }
+
+    fn offset(&mut self, dx: i32, dy: i32) {
+        if self.rects.is_empty() || (dx == 0 && dy == 0) {
+            return;
+        }
+        for rc in &mut self.rects {
+            rc.left = rc.left.wrapping_add(dx);
+            rc.right = rc.right.wrapping_add(dx);
+            rc.top = rc.top.wrapping_add(dy);
+            rc.bottom = rc.bottom.wrapping_add(dy);
+        }
+        self.extents.left = self.extents.left.wrapping_add(dx);
+        self.extents.right = self.extents.right.wrapping_add(dx);
+        self.extents.top = self.extents.top.wrapping_add(dy);
+        self.extents.bottom = self.extents.bottom.wrapping_add(dy);
+    }
+
+    fn pt_in_region(&self, x: i32, y: i32) -> bool {
+        if self.rects.is_empty()
+            || x < self.extents.left
+            || x >= self.extents.right
+            || y < self.extents.top
+            || y >= self.extents.bottom
+        {
+            return false;
+        }
+        for rc in &self.rects {
+            if y < rc.top {
+                break;
+            }
+            if y < rc.bottom && x >= rc.left && x < rc.right {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn rect_in_region(&self, rc: &GdiRect) -> bool {
+        let (l, r) = if rc.left <= rc.right { (rc.left, rc.right) } else { (rc.right, rc.left) };
+        let (t, b) = if rc.top <= rc.bottom { (rc.top, rc.bottom) } else { (rc.bottom, rc.top) };
+        if l >= r || t >= b || self.rects.is_empty() {
+            return false;
+        }
+        if r <= self.extents.left || l >= self.extents.right || b <= self.extents.top || t >= self.extents.bottom {
+            return false;
+        }
+        for band in &self.rects {
+            if band.top >= b {
+                break;
+            }
+            if band.bottom > t && band.left < r && band.right > l {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Coalesces the band starting at `cur_start` into the previous band at `prev_start` if their
+    /// Y boundaries touch and X intervals are identical.
+    // Based on Wine 11.23 dlls/win32u/region.c REGION_Coalesce (LGPL-2.1-or-later)
+    fn coalesce(rects: &mut Vec<GdiRect>, prev_start: usize, cur_start: usize) -> usize {
+        if cur_start <= prev_start || cur_start >= rects.len() {
+            return cur_start;
+        }
+        let prev_len = cur_start - prev_start;
+        let band_top = rects[cur_start].top;
+        let mut cur_len = 0usize;
+        while cur_start + cur_len < rects.len() && rects[cur_start + cur_len].top == band_top {
+            cur_len += 1;
+        }
+        if cur_len == prev_len && cur_len > 0 && rects[prev_start].bottom == rects[cur_start].top {
+            let mut same = true;
+            for i in 0..prev_len {
+                if rects[prev_start + i].left != rects[cur_start + i].left
+                    || rects[prev_start + i].right != rects[cur_start + i].right
+                {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
+                let new_bot = rects[cur_start].bottom;
+                for i in 0..prev_len {
+                    rects[prev_start + i].bottom = new_bot;
+                }
+                rects.drain(cur_start..cur_start + cur_len);
+                return prev_start;
+            }
+        }
+        cur_start
+    }
+
+    /// Band-sweep boolean operation over two Y-X-banded regions (`REGION_RegionOp`).
+    // Based on Wine 11.23 dlls/win32u/region.c (LGPL-2.1-or-later)
+    fn region_op(
+        reg1: &Self,
+        reg2: &Self,
+        overlap_fn: fn(&mut Vec<GdiRect>, &[GdiRect], &[GdiRect], i32, i32),
+        non_o1: Option<fn(&mut Vec<GdiRect>, &[GdiRect], i32, i32)>,
+        non_o2: Option<fn(&mut Vec<GdiRect>, &[GdiRect], i32, i32)>,
+    ) -> Self {
+        let r1 = &reg1.rects;
+        let r2 = &reg2.rects;
+        let mut out = Vec::with_capacity(r1.len() + r2.len());
+        let mut i1 = 0usize;
+        let mut i2 = 0usize;
+        let mut ybot = reg1.extents.top.min(reg2.extents.top);
+        let mut prev_band = 0usize;
+
+        while i1 < r1.len() && i2 < r2.len() {
+            let mut b1_end = i1 + 1;
+            while b1_end < r1.len() && r1[b1_end].top == r1[i1].top {
+                b1_end += 1;
+            }
+            let mut b2_end = i2 + 1;
+            while b2_end < r2.len() && r2[b2_end].top == r2[i2].top {
+                b2_end += 1;
+            }
+
+            let cur_band = out.len();
+            let ytop = if r1[i1].top < r2[i2].top {
+                let top = r1[i1].top.max(ybot);
+                let bot = r1[i1].bottom.min(r2[i2].top);
+                if top < bot {
+                    if let Some(f) = non_o1 {
+                        f(&mut out, &r1[i1..b1_end], top, bot);
+                    }
+                }
+                r2[i2].top
+            } else if r2[i2].top < r1[i1].top {
+                let top = r2[i2].top.max(ybot);
+                let bot = r2[i2].bottom.min(r1[i1].top);
+                if top < bot {
+                    if let Some(f) = non_o2 {
+                        f(&mut out, &r2[i2..b2_end], top, bot);
+                    }
+                }
+                r1[i1].top
+            } else {
+                r1[i1].top
+            };
+            if out.len() != cur_band {
+                prev_band = Self::coalesce(&mut out, prev_band, cur_band);
+            }
+
+            ybot = r1[i1].bottom.min(r2[i2].bottom);
+            let cur_band = out.len();
+            if ybot > ytop {
+                overlap_fn(&mut out, &r1[i1..b1_end], &r2[i2..b2_end], ytop, ybot);
+            }
+            if out.len() != cur_band {
+                prev_band = Self::coalesce(&mut out, prev_band, cur_band);
+            }
+
+            if r1[i1].bottom == ybot {
+                i1 = b1_end;
+            }
+            if r2[i2].bottom == ybot {
+                i2 = b2_end;
+            }
+        }
+
+        if i1 < r1.len() {
+            if let Some(f) = non_o1 {
+                while i1 < r1.len() {
+                    let mut b1_end = i1 + 1;
+                    while b1_end < r1.len() && r1[b1_end].top == r1[i1].top {
+                        b1_end += 1;
+                    }
+                    let cur_band = out.len();
+                    let top = r1[i1].top.max(ybot);
+                    if top < r1[i1].bottom {
+                        f(&mut out, &r1[i1..b1_end], top, r1[i1].bottom);
+                    }
+                    if out.len() != cur_band {
+                        prev_band = Self::coalesce(&mut out, prev_band, cur_band);
+                    }
+                    i1 = b1_end;
+                }
+            }
+        } else if i2 < r2.len() {
+            if let Some(f) = non_o2 {
+                while i2 < r2.len() {
+                    let mut b2_end = i2 + 1;
+                    while b2_end < r2.len() && r2[b2_end].top == r2[i2].top {
+                        b2_end += 1;
+                    }
+                    let cur_band = out.len();
+                    let top = r2[i2].top.max(ybot);
+                    if top < r2[i2].bottom {
+                        f(&mut out, &r2[i2..b2_end], top, r2[i2].bottom);
+                    }
+                    if out.len() != cur_band {
+                        prev_band = Self::coalesce(&mut out, prev_band, cur_band);
+                    }
+                    i2 = b2_end;
+                }
+            }
+        }
+
+        let mut res = Self { rects: out, extents: GdiRect::default() };
+        res.recompute_extents();
+        res
+    }
+
+    fn copy_band(out: &mut Vec<GdiRect>, band: &[GdiRect], top: i32, bottom: i32) {
+        for r in band {
+            out.push(GdiRect { left: r.left, top, right: r.right, bottom });
+        }
+    }
+
+    fn intersect_band(out: &mut Vec<GdiRect>, b1: &[GdiRect], b2: &[GdiRect], top: i32, bottom: i32) {
+        let (mut i1, mut i2) = (0usize, 0usize);
+        while i1 < b1.len() && i2 < b2.len() {
+            let l = b1[i1].left.max(b2[i2].left);
+            let r = b1[i1].right.min(b2[i2].right);
+            if l < r {
+                out.push(GdiRect { left: l, top, right: r, bottom });
+            }
+            if b1[i1].right < b2[i2].right {
+                i1 += 1;
+            } else if b2[i2].right < b1[i1].right {
+                i2 += 1;
+            } else {
+                i1 += 1;
+                i2 += 1;
+            }
+        }
+    }
+
+    fn union_band(out: &mut Vec<GdiRect>, b1: &[GdiRect], b2: &[GdiRect], top: i32, bottom: i32) {
+        let merge = |out: &mut Vec<GdiRect>, r: &GdiRect| {
+            if let Some(last) = out.last_mut() {
+                if last.top == top && last.bottom == bottom && last.right >= r.left {
+                    if last.right < r.right {
+                        last.right = r.right;
+                    }
+                    return;
+                }
+            }
+            out.push(GdiRect { left: r.left, top, right: r.right, bottom });
+        };
+        let (mut i1, mut i2) = (0usize, 0usize);
+        while i1 < b1.len() && i2 < b2.len() {
+            if b1[i1].left < b2[i2].left {
+                merge(out, &b1[i1]);
+                i1 += 1;
+            } else {
+                merge(out, &b2[i2]);
+                i2 += 1;
+            }
+        }
+        while i1 < b1.len() {
+            merge(out, &b1[i1]);
+            i1 += 1;
+        }
+        while i2 < b2.len() {
+            merge(out, &b2[i2]);
+            i2 += 1;
+        }
+    }
+
+    fn subtract_band(out: &mut Vec<GdiRect>, b1: &[GdiRect], b2: &[GdiRect], top: i32, bottom: i32) {
+        if b1.is_empty() {
+            return;
+        }
+        let (mut i1, mut i2) = (0usize, 0usize);
+        let mut left = b1[0].left;
+        while i1 < b1.len() && i2 < b2.len() {
+            if b2[i2].right <= left {
+                i2 += 1;
+            } else if b2[i2].left <= left {
+                left = b2[i2].right;
+                if left >= b1[i1].right {
+                    i1 += 1;
+                    if i1 < b1.len() {
+                        left = b1[i1].left;
+                    }
+                } else {
+                    i2 += 1;
+                }
+            } else if b2[i2].left < b1[i1].right {
+                out.push(GdiRect { left, top, right: b2[i2].left, bottom });
+                left = b2[i2].right;
+                if left >= b1[i1].right {
+                    i1 += 1;
+                    if i1 < b1.len() {
+                        left = b1[i1].left;
+                    }
+                } else {
+                    i2 += 1;
+                }
+            } else {
+                if b1[i1].right > left {
+                    out.push(GdiRect { left, top, right: b1[i1].right, bottom });
+                }
+                i1 += 1;
+                if i1 < b1.len() {
+                    left = b1[i1].left;
+                }
+            }
+        }
+        while i1 < b1.len() {
+            if b1[i1].right > left {
+                out.push(GdiRect { left, top, right: b1[i1].right, bottom });
+            }
+            i1 += 1;
+            if i1 < b1.len() {
+                left = b1[i1].left;
+            }
+        }
+    }
+
+    fn intersect(a: &Self, b: &Self) -> Self {
+        if a.rects.is_empty()
+            || b.rects.is_empty()
+            || a.extents.right <= b.extents.left
+            || b.extents.right <= a.extents.left
+            || a.extents.bottom <= b.extents.top
+            || b.extents.bottom <= a.extents.top
+        {
+            return Self::empty();
+        }
+        Self::region_op(a, b, Self::intersect_band, None, None)
+    }
+
+    fn union(a: &Self, b: &Self) -> Self {
+        if a.rects.is_empty() {
+            return b.clone();
+        }
+        if b.rects.is_empty() {
+            return a.clone();
+        }
+        Self::region_op(a, b, Self::union_band, Some(Self::copy_band), Some(Self::copy_band))
+    }
+
+    fn subtract(a: &Self, b: &Self) -> Self {
+        if a.rects.is_empty() {
+            return Self::empty();
+        }
+        if b.rects.is_empty()
+            || a.extents.right <= b.extents.left
+            || b.extents.right <= a.extents.left
+            || a.extents.bottom <= b.extents.top
+            || b.extents.bottom <= a.extents.top
+        {
+            return a.clone();
+        }
+        Self::region_op(a, b, Self::subtract_band, Some(Self::copy_band), None)
+    }
+
+    fn xor(a: &Self, b: &Self) -> Self {
+        let ab = Self::subtract(a, b);
+        let ba = Self::subtract(b, a);
+        Self::union(&ab, &ba)
+    }
+}
+
 // LOGFONT pitch bits
 const FIXED_PITCH: u8 = 1;
 
@@ -363,6 +1014,17 @@ struct DcData {
     bk_mode: i32,
     stretch_blt_mode: i32,
     gamma_ramp: Option<Box<[u16; 768]>>,
+    clip_rgn: Option<RegionData>,
+    graphics_mode: i32,
+    map_mode: i32,
+    wnd_org: (i32, i32),
+    wnd_ext: (i32, i32),
+    vport_org: (i32, i32),
+    vport_ext: (i32, i32),
+    world_xform: XFORM,
+    world_to_vport: XFORM,
+    vport_to_world: XFORM,
+    vport_to_world_valid: bool,
 }
 
 impl DcData {
@@ -378,8 +1040,84 @@ impl DcData {
             bk_mode: 2, // OPAQUE
             stretch_blt_mode: 1, // BLACKONWHITE
             gamma_ramp: None,
+            clip_rgn: None,
+            graphics_mode: GM_COMPATIBLE,
+            map_mode: MM_TEXT,
+            wnd_org: (0, 0),
+            wnd_ext: (1, 1),
+            vport_org: (0, 0),
+            vport_ext: (1, 1),
+            world_xform: XFORM::identity(),
+            world_to_vport: XFORM::identity(),
+            vport_to_world: XFORM::identity(),
+            vport_to_world_valid: true,
         }
     }
+
+    // Based on Wine 11.23 dlls/win32u/dc.c DC_UpdateXforms (LGPL-2.1-or-later)
+    fn update_xforms(&mut self) {
+        let sx = (self.vport_ext.0 as f64) / (self.wnd_ext.0.max(i32::MIN + 1) as f64);
+        let sy = (self.vport_ext.1 as f64) / (self.wnd_ext.1.max(i32::MIN + 1) as f64);
+        let wnd_to_vp = XFORM {
+            eM11: sx as f32,
+            eM12: 0.0,
+            eM21: 0.0,
+            eM22: sy as f32,
+            eDx: (self.vport_org.0 as f64 - sx * self.wnd_org.0 as f64) as f32,
+            eDy: (self.vport_org.1 as f64 - sy * self.wnd_org.1 as f64) as f32,
+        };
+        self.world_to_vport = XFORM::combine(&self.world_xform, &wnd_to_vp).unwrap_or(wnd_to_vp);
+        if let Some(inv) = self.world_to_vport.invert() {
+            self.vport_to_world = inv;
+            self.vport_to_world_valid = true;
+        } else {
+            self.vport_to_world = XFORM::identity();
+            self.vport_to_world_valid = false;
+        }
+    }
+
+    // Based on Wine 11.23 dlls/win32u/mapping.c MAPPING_FixIsotropic (LGPL-2.1-or-later)
+    fn fix_isotropic(&mut self, dev_w_px: i32, dev_h_px: i32, dev_w_mm: i32, dev_h_mm: i32) {
+        if self.wnd_ext.0 == 0 || self.wnd_ext.1 == 0 || dev_w_px <= 0 || dev_h_px <= 0 {
+            return;
+        }
+        let xdim = ((self.vport_ext.0 as f64) * (dev_w_mm as f64)
+            / ((dev_w_px as f64) * (self.wnd_ext.0 as f64)))
+        .abs();
+        let ydim = ((self.vport_ext.1 as f64) * (dev_h_mm as f64)
+            / ((dev_h_px as f64) * (self.wnd_ext.1 as f64)))
+        .abs();
+        if xdim > ydim && xdim > 0.0 {
+            let min_cx = if self.vport_ext.0 >= 0 { 1 } else { -1 };
+            let nx = gdi_round(self.vport_ext.0 as f64 * ydim / xdim);
+            self.vport_ext.0 = if nx == 0 { min_cx } else { nx };
+        } else if ydim > 0.0 {
+            let min_cy = if self.vport_ext.1 >= 0 { 1 } else { -1 };
+            let ny = gdi_round(self.vport_ext.1 as f64 * xdim / ydim);
+            self.vport_ext.1 = if ny == 0 { min_cy } else { ny };
+        }
+    }
+}
+
+#[inline]
+fn gdi_round(v: f64) -> i32 {
+    (v + 0.5).floor() as i32
+}
+
+#[inline]
+fn gdi_muldiv(a: i32, b: i32, c: i32) -> i32 {
+    if c == 0 {
+        return -1;
+    }
+    let (a, c) = if c < 0 { (-a as i64, -c as i64) } else { (a as i64, c as i64) };
+    let b = b as i64;
+    let prod = a * b;
+    let res = if (a < 0 && b < 0) || (a >= 0 && b >= 0) {
+        (prod + c / 2) / c
+    } else {
+        (prod - c / 2) / c
+    };
+    res.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
 #[derive(Clone, Debug)]
@@ -389,7 +1127,7 @@ enum Obj {
     Brush(BrushData),
     Pen(PenData),
     Bitmap(BitmapData),
-    Region,
+    Region(RegionData),
 }
 
 const STOCK_BASE: usize = 0x0090_0000;
@@ -880,7 +1618,7 @@ pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
         return FALSE;
     }
     match m.remove(&h) {
-        Some(Obj::Font(_) | Obj::Brush(_) | Obj::Pen(_) | Obj::Region) => TRUE,
+        Some(Obj::Font(_) | Obj::Brush(_) | Obj::Pen(_) | Obj::Region(_)) => TRUE,
         Some(Obj::Bitmap(bm)) => {
             // Drop `bm` outside the global object-table lock; `BitmapBuffer::drop` frees
             // owned storage once the last shared reference (including any in-flight draw) ends.
@@ -920,7 +1658,7 @@ pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
             Some(Obj::Brush(_)) => OBJ_BRUSH,
             Some(Obj::Pen(_)) => OBJ_PEN,
             Some(Obj::Bitmap(_)) => OBJ_BITMAP,
-            Some(Obj::Region) => OBJ_REGION,
+            Some(Obj::Region(_)) => OBJ_REGION,
             _ => 0,
         }
     };
@@ -940,13 +1678,29 @@ pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
             return 0;
         }
     }
+    let copied_rgn = if kind == OBJ_REGION {
+        match m.get(&obj) {
+            Some(Obj::Region(r)) => Some(r.clone()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     match m.get_mut(&hdc) {
         Some(Obj::Dc(dc)) => match kind {
             OBJ_FONT => std::mem::replace(&mut dc.font, obj),
             OBJ_BRUSH => std::mem::replace(&mut dc.brush, obj),
             OBJ_PEN => std::mem::replace(&mut dc.pen, obj),
             OBJ_BITMAP => std::mem::replace(&mut dc.bitmap, obj),
-            OBJ_REGION => 2, // SIMPLEREGION
+            OBJ_REGION => {
+                if let Some(rgn) = copied_rgn {
+                    let c = rgn.complexity() as usize;
+                    dc.clip_rgn = Some(rgn);
+                    c
+                } else {
+                    0
+                }
+            }
             _ => 0,
         },
         _ => 0,
@@ -975,7 +1729,7 @@ pub unsafe extern "win64" fn GetObjectType(h: usize) -> u32 {
         Some(Obj::Brush(_)) => OBJ_BRUSH,
         Some(Obj::Pen(_)) => OBJ_PEN,
         Some(Obj::Bitmap(_)) => OBJ_BITMAP,
-        Some(Obj::Region) => OBJ_REGION,
+        Some(Obj::Region(_)) => OBJ_REGION,
         None => 0,
     };
     if ty == 0 {
@@ -1073,6 +1827,111 @@ pub unsafe extern "win64" fn GetTextExtentPoint32A(hdc: usize, s: LPCSTR, n: i32
     let bytes = if n > 0 { std::slice::from_raw_parts(s, n as usize) } else { &[] };
     let text = String::from_utf8_lossy(bytes);
     out.write_unaligned(measure_text(&font, &text));
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetTextExtentPointA(hdc: usize, s: LPCSTR, n: i32, out: *mut SIZE) -> BOOL {
+    GetTextExtentPoint32A(hdc, s, n, out)
+}
+
+fn build_text_metric_common(font: &FontData) -> (i32, i32, i32, i32, i32, i32, i32, i32) {
+    let height = if font.height != 0 { font.height.unsigned_abs() as i32 } else { 16 };
+    let internal_leading = (height * 12 + 50) / 100;
+    let descent = (height * 20 + 50) / 100;
+    let ascent = (height - descent).max(1);
+    let external_leading = 0;
+    let mono = font.is_monospace();
+    let base_ave = if font.width > 0 {
+        font.width
+    } else if mono {
+        (height * 58 + 50) / 100
+    } else {
+        (height * 50 + 50) / 100
+    };
+    let ave_w = if font.weight >= 700 { (base_ave * 108 + 50) / 100 } else { base_ave }.max(1);
+    let max_w = if mono { ave_w } else { ((height * 85 + 50) / 100).max(ave_w) };
+    let weight = if font.weight > 0 { font.weight } else { 400 };
+    (height, ascent, descent, internal_leading, external_leading, ave_w, max_w, weight)
+}
+
+// Based on Wine 11.23 dlls/gdi32/font.c (LGPL-2.1-or-later)
+pub unsafe extern "win64" fn GetTextMetricsW(hdc: usize, lptm: *mut TEXTMETRICW) -> BOOL {
+    if lptm.is_null() {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let font = {
+        let m = objs().lock().unwrap();
+        let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+            crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+            return FALSE;
+        };
+        resolve_font(&m, dc.font)
+    };
+    let (h, asc, desc, ilead, elead, ave_w, max_w, weight) = build_text_metric_common(&font);
+    let dpi = crate::user32::window::dpi().max(96) as i32;
+    // In TEXTMETRIC, TMPF_FIXED_PITCH (bit 0) is CLEAR for fixed-pitch and SET for variable-pitch!
+    let mut pf = font.pitch_and_family & 0xF0;
+    if !font.is_monospace() {
+        pf |= 0x01;
+    }
+    pf |= 0x04; // TMPF_TRUETYPE
+    lptm.write_unaligned(TEXTMETRICW {
+        tmHeight: h,
+        tmAscent: asc,
+        tmDescent: desc,
+        tmInternalLeading: ilead,
+        tmExternalLeading: elead,
+        tmAveCharWidth: ave_w,
+        tmMaxCharWidth: max_w,
+        tmWeight: weight,
+        tmOverhang: 0,
+        tmDigitizedAspectX: dpi,
+        tmDigitizedAspectY: dpi,
+        tmFirstChar: 0x0020,
+        tmLastChar: 0xFFFF,
+        tmDefaultChar: 0x001F,
+        tmBreakChar: 0x0020,
+        tmItalic: font.italic,
+        tmUnderlined: font.underline,
+        tmStruckOut: font.strike_out,
+        tmPitchAndFamily: pf,
+        tmCharSet: font.charset,
+    });
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetTextMetricsA(hdc: usize, lptm: *mut TEXTMETRICA) -> BOOL {
+    if lptm.is_null() {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let mut tmw = TEXTMETRICW::default();
+    if GetTextMetricsW(hdc, &mut tmw) == FALSE {
+        return FALSE;
+    }
+    lptm.write_unaligned(TEXTMETRICA {
+        tmHeight: tmw.tmHeight,
+        tmAscent: tmw.tmAscent,
+        tmDescent: tmw.tmDescent,
+        tmInternalLeading: tmw.tmInternalLeading,
+        tmExternalLeading: tmw.tmExternalLeading,
+        tmAveCharWidth: tmw.tmAveCharWidth,
+        tmMaxCharWidth: tmw.tmMaxCharWidth,
+        tmWeight: tmw.tmWeight,
+        tmOverhang: tmw.tmOverhang,
+        tmDigitizedAspectX: tmw.tmDigitizedAspectX,
+        tmDigitizedAspectY: tmw.tmDigitizedAspectY,
+        tmFirstChar: tmw.tmFirstChar.min(0xFF) as u8,
+        tmLastChar: 0xFF,
+        tmDefaultChar: tmw.tmDefaultChar.min(0xFF) as u8,
+        tmBreakChar: tmw.tmBreakChar.min(0xFF) as u8,
+        tmItalic: tmw.tmItalic,
+        tmUnderlined: tmw.tmUnderlined,
+        tmStruckOut: tmw.tmStruckOut,
+        tmPitchAndFamily: tmw.tmPitchAndFamily,
+        tmCharSet: tmw.tmCharSet,
+    });
     TRUE
 }
 
@@ -3032,14 +3891,702 @@ pub unsafe extern "win64" fn GetObjectA(h: usize, cb: i32, pv: *mut u8) -> i32 {
     get_object_impl(h, cb, pv, false)
 }
 
-pub unsafe extern "win64" fn CreateRectRgn(_l: i32, _t: i32, _r: i32, _b: i32) -> usize {
+fn alloc_region(rgn: RegionData) -> usize {
     let h = NEXT.fetch_add(4, Ordering::Relaxed);
-    objs().lock().unwrap().insert(h, Obj::Region);
+    objs().lock().unwrap().insert(h, Obj::Region(rgn));
     h
 }
 
-pub unsafe extern "win64" fn CombineRgn(_dst: usize, _s1: usize, _s2: usize, _mode: i32) -> i32 {
-    2 // SIMPLEREGION
+fn dc_device_bounds(m: &HashMap<usize, Obj>, dc: &DcData) -> GdiRect {
+    if dc.window == 0 {
+        if let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) {
+            return GdiRect { left: 0, top: 0, right: bm.width as i32, bottom: bm.height as i32 };
+        }
+    }
+    let displays = crate::macos::display::get();
+    let mon = displays.monitors[0].rect;
+    GdiRect { left: 0, top: 0, right: mon.width().max(1), bottom: mon.height().max(1) }
+}
+
+// ============================================================================
+// Regions & DC Clipping (Based on Wine 11.23 dlls/win32u/region.c, LGPL-2.1-or-later)
+// ============================================================================
+
+pub unsafe extern "win64" fn CreateRectRgn(l: i32, t: i32, r: i32, b: i32) -> usize {
+    alloc_region(RegionData::from_rect(l, t, r, b))
+}
+
+pub unsafe extern "win64" fn CreateRectRgnIndirect(lprc: *const GdiRect) -> usize {
+    if lprc.is_null() {
+        return 0;
+    }
+    let rc = lprc.read_unaligned();
+    alloc_region(RegionData::from_rect(rc.left, rc.top, rc.right, rc.bottom))
+}
+
+pub unsafe extern "win64" fn SetRectRgn(hrgn: usize, l: i32, t: i32, r: i32, b: i32) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get_mut(&hrgn) else {
+        return FALSE;
+    };
+    *rgn = RegionData::from_rect(l, t, r, b);
+    TRUE
+}
+
+pub unsafe extern "win64" fn CreateEllipticRgn(l: i32, t: i32, r: i32, b: i32) -> usize {
+    alloc_region(RegionData::from_ellipse(l, t, r, b))
+}
+
+pub unsafe extern "win64" fn CreateEllipticRgnIndirect(lprc: *const GdiRect) -> usize {
+    if lprc.is_null() {
+        return 0;
+    }
+    let rc = lprc.read_unaligned();
+    alloc_region(RegionData::from_ellipse(rc.left, rc.top, rc.right, rc.bottom))
+}
+
+pub unsafe extern "win64" fn CreateRoundRectRgn(l: i32, t: i32, r: i32, b: i32, w: i32, h: i32) -> usize {
+    alloc_region(RegionData::from_round_rect(l, t, r, b, w, h))
+}
+
+pub unsafe extern "win64" fn CombineRgn(dst: usize, s1: usize, s2: usize, mode: i32) -> i32 {
+    let mut m = objs().lock().unwrap();
+    if !matches!(m.get(&dst), Some(Obj::Region(_))) {
+        return RGN_ERROR;
+    }
+    let Some(Obj::Region(r1)) = m.get(&s1).cloned() else {
+        return RGN_ERROR;
+    };
+    let result = match mode {
+        RGN_COPY => r1,
+        RGN_AND | RGN_OR | RGN_XOR | RGN_DIFF => {
+            let Some(Obj::Region(r2)) = m.get(&s2).cloned() else {
+                return RGN_ERROR;
+            };
+            match mode {
+                RGN_AND => RegionData::intersect(&r1, &r2),
+                RGN_OR => RegionData::union(&r1, &r2),
+                RGN_XOR => RegionData::xor(&r1, &r2),
+                RGN_DIFF => RegionData::subtract(&r1, &r2),
+                _ => unreachable!(),
+            }
+        }
+        _ => return RGN_ERROR,
+    };
+    let complexity = result.complexity();
+    if let Some(Obj::Region(out)) = m.get_mut(&dst) {
+        *out = result;
+    }
+    complexity
+}
+
+pub unsafe extern "win64" fn GetRgnBox(hrgn: usize, lprc: *mut GdiRect) -> i32 {
+    if lprc.is_null() {
+        return RGN_ERROR;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get(&hrgn) else {
+        return RGN_ERROR;
+    };
+    lprc.write_unaligned(rgn.extents);
+    rgn.complexity()
+}
+
+pub unsafe extern "win64" fn OffsetRgn(hrgn: usize, dx: i32, dy: i32) -> i32 {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get_mut(&hrgn) else {
+        return RGN_ERROR;
+    };
+    rgn.offset(dx, dy);
+    rgn.complexity()
+}
+
+pub unsafe extern "win64" fn PtInRegion(hrgn: usize, x: i32, y: i32) -> BOOL {
+    let m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get(&hrgn) else {
+        return FALSE;
+    };
+    if rgn.pt_in_region(x, y) { TRUE } else { FALSE }
+}
+
+pub unsafe extern "win64" fn RectInRegion(hrgn: usize, lprc: *const GdiRect) -> BOOL {
+    if lprc.is_null() {
+        return FALSE;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get(&hrgn) else {
+        return FALSE;
+    };
+    if rgn.rect_in_region(&lprc.read_unaligned()) { TRUE } else { FALSE }
+}
+
+pub unsafe extern "win64" fn EqualRgn(hrgn1: usize, hrgn2: usize) -> BOOL {
+    let m = objs().lock().unwrap();
+    let (Some(Obj::Region(r1)), Some(Obj::Region(r2))) = (m.get(&hrgn1), m.get(&hrgn2)) else {
+        return FALSE;
+    };
+    if r1 == r2 { TRUE } else { FALSE }
+}
+
+pub unsafe extern "win64" fn GetRegionData(hrgn: usize, count: u32, lp_data: *mut u8) -> u32 {
+    let m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get(&hrgn) else {
+        return 0;
+    };
+    let n_rects = rgn.rects.len();
+    let rgn_size = n_rects * 16;
+    let total = 32 + rgn_size;
+    if lp_data.is_null() {
+        return total as u32;
+    }
+    if (count as usize) < total {
+        return 0;
+    }
+    // RGNDATAHEADER (32 bytes): dwSize=32, iType=RDH_RECTANGLES(1), nCount, nRgnSize, rcBound
+    let mut hdr = [0u8; 32];
+    hdr[0..4].copy_from_slice(&32u32.to_le_bytes());
+    hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+    hdr[8..12].copy_from_slice(&(n_rects as u32).to_le_bytes());
+    hdr[12..16].copy_from_slice(&(rgn_size as u32).to_le_bytes());
+    hdr[16..20].copy_from_slice(&rgn.extents.left.to_le_bytes());
+    hdr[20..24].copy_from_slice(&rgn.extents.top.to_le_bytes());
+    hdr[24..28].copy_from_slice(&rgn.extents.right.to_le_bytes());
+    hdr[28..32].copy_from_slice(&rgn.extents.bottom.to_le_bytes());
+    std::ptr::copy_nonoverlapping(hdr.as_ptr(), lp_data, 32);
+    for (i, rc) in rgn.rects.iter().enumerate() {
+        (lp_data.add(32 + i * 16) as *mut GdiRect).write_unaligned(*rc);
+    }
+    total as u32
+}
+
+pub unsafe extern "win64" fn ExtSelectClipRgn(hdc: usize, hrgn: usize, mode: i32) -> i32 {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc_snap)) = m.get(&hdc).cloned() else {
+        return RGN_ERROR;
+    };
+    if hrgn == 0 {
+        if mode != RGN_COPY {
+            return RGN_ERROR;
+        }
+        if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+            dc.clip_rgn = None;
+        }
+        return SIMPLEREGION;
+    }
+    let Some(Obj::Region(src)) = m.get(&hrgn).cloned() else {
+        return RGN_ERROR;
+    };
+    let dev_rc = dc_device_bounds(&m, &dc_snap);
+    let cur = dc_snap.clip_rgn.unwrap_or_else(|| RegionData::from_rect(dev_rc.left, dev_rc.top, dev_rc.right, dev_rc.bottom));
+    let new_rgn = match mode {
+        RGN_COPY => src,
+        RGN_AND => RegionData::intersect(&cur, &src),
+        RGN_OR => RegionData::union(&cur, &src),
+        RGN_XOR => RegionData::xor(&cur, &src),
+        RGN_DIFF => RegionData::subtract(&cur, &src),
+        _ => return RGN_ERROR,
+    };
+    let c = new_rgn.complexity();
+    if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+        dc.clip_rgn = Some(new_rgn);
+    }
+    c
+}
+
+pub unsafe extern "win64" fn SelectClipRgn(hdc: usize, hrgn: usize) -> i32 {
+    ExtSelectClipRgn(hdc, hrgn, RGN_COPY)
+}
+
+pub unsafe extern "win64" fn GetClipRgn(hdc: usize, hrgn: usize) -> i32 {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return -1;
+    };
+    let clip = dc.clip_rgn.clone();
+    let Some(rgn_data) = clip else {
+        return 0;
+    };
+    let Some(Obj::Region(dst)) = m.get_mut(&hrgn) else {
+        return -1;
+    };
+    *dst = rgn_data;
+    1
+}
+
+pub unsafe extern "win64" fn GetClipBox(hdc: usize, lprc: *mut GdiRect) -> i32 {
+    if lprc.is_null() {
+        return RGN_ERROR;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return RGN_ERROR;
+    };
+    if let Some(ref clip) = dc.clip_rgn {
+        lprc.write_unaligned(clip.extents);
+        clip.complexity()
+    } else {
+        let rc = dc_device_bounds(&m, dc);
+        lprc.write_unaligned(rc);
+        if rc.left < rc.right && rc.top < rc.bottom { SIMPLEREGION } else { NULLREGION }
+    }
+}
+
+pub unsafe extern "win64" fn IntersectClipRect(hdc: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc_snap)) = m.get(&hdc).cloned() else {
+        return RGN_ERROR;
+    };
+    let dev_rc = dc_device_bounds(&m, &dc_snap);
+    let cur = dc_snap.clip_rgn.unwrap_or_else(|| RegionData::from_rect(dev_rc.left, dev_rc.top, dev_rc.right, dev_rc.bottom));
+    let sub = RegionData::from_rect(l, t, r, b);
+    let next = RegionData::intersect(&cur, &sub);
+    let c = next.complexity();
+    if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+        dc.clip_rgn = Some(next);
+    }
+    c
+}
+
+pub unsafe extern "win64" fn ExcludeClipRect(hdc: usize, l: i32, t: i32, r: i32, b: i32) -> i32 {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc_snap)) = m.get(&hdc).cloned() else {
+        return RGN_ERROR;
+    };
+    let dev_rc = dc_device_bounds(&m, &dc_snap);
+    let cur = dc_snap.clip_rgn.unwrap_or_else(|| RegionData::from_rect(dev_rc.left, dev_rc.top, dev_rc.right, dev_rc.bottom));
+    let sub = RegionData::from_rect(l, t, r, b);
+    let next = RegionData::subtract(&cur, &sub);
+    let c = next.complexity();
+    if let Some(Obj::Dc(dc)) = m.get_mut(&hdc) {
+        dc.clip_rgn = Some(next);
+    }
+    c
+}
+
+// ============================================================================
+// 2D World & Window/Viewport Mapping Transforms
+// Based on Wine 11.23 dlls/win32u/mapping.c & dlls/win32u/dc.c (LGPL-2.1-or-later)
+// ============================================================================
+
+fn primary_dev_metrics() -> (i32, i32, i32, i32) {
+    let displays = crate::macos::display::get();
+    let mon = displays.monitors[0].rect;
+    let dpi = crate::user32::window::dpi().max(96) as i32;
+    let w = mon.width().max(1);
+    let h = mon.height().max(1);
+    let w_mm = displays.primary_mm.map_or_else(|| ((w as f64) / (dpi as f64) * 25.4).round() as i32, |mm| mm.0).max(1);
+    let h_mm = displays.primary_mm.map_or_else(|| ((h as f64) / (dpi as f64) * 25.4).round() as i32, |mm| mm.1).max(1);
+    (w, h, w_mm, h_mm)
+}
+
+pub unsafe extern "win64" fn SetGraphicsMode(hdc: usize, mode: i32) -> i32 {
+    if mode != GM_COMPATIBLE && mode != GM_ADVANCED {
+        return 0;
+    }
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return 0;
+    };
+    if mode == GM_COMPATIBLE && !dc.world_xform.is_identity() {
+        return 0;
+    }
+    let prev = dc.graphics_mode;
+    dc.graphics_mode = mode;
+    prev
+}
+
+pub unsafe extern "win64" fn GetGraphicsMode(hdc: usize) -> i32 {
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return 0;
+    };
+    dc.graphics_mode
+}
+
+pub unsafe extern "win64" fn CombineTransform(out: *mut XFORM, x1: *const XFORM, x2: *const XFORM) -> BOOL {
+    if out.is_null() || x1.is_null() || x2.is_null() {
+        return FALSE;
+    }
+    let m1 = x1.read_unaligned();
+    let m2 = x2.read_unaligned();
+    let Some(res) = XFORM::combine(&m1, &m2) else {
+        return FALSE;
+    };
+    out.write_unaligned(res);
+    TRUE
+}
+
+pub unsafe extern "win64" fn ModifyWorldTransform(hdc: usize, xform: *const XFORM, mode: u32) -> BOOL {
+    if xform.is_null() && mode != MWT_IDENTITY {
+        return FALSE;
+    }
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    let ok = match mode {
+        MWT_IDENTITY => {
+            dc.world_xform = XFORM::identity();
+            true
+        }
+        MWT_LEFTMULTIPLY => {
+            if dc.graphics_mode != GM_ADVANCED {
+                false
+            } else if let Some(c) = XFORM::combine(&xform.read_unaligned(), &dc.world_xform) {
+                dc.world_xform = c;
+                true
+            } else {
+                false
+            }
+        }
+        MWT_RIGHTMULTIPLY => {
+            if dc.graphics_mode != GM_ADVANCED {
+                false
+            } else if let Some(c) = XFORM::combine(&dc.world_xform, &xform.read_unaligned()) {
+                dc.world_xform = c;
+                true
+            } else {
+                false
+            }
+        }
+        MWT_SET => {
+            let xf = xform.read_unaligned();
+            let det = xf.eM11 * xf.eM22 - xf.eM12 * xf.eM21;
+            if dc.graphics_mode == GM_ADVANCED && det.is_finite() && det != 0.0 {
+                dc.world_xform = xf;
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+    if ok {
+        dc.update_xforms();
+        TRUE
+    } else {
+        FALSE
+    }
+}
+
+pub unsafe extern "win64" fn SetWorldTransform(hdc: usize, xform: *const XFORM) -> BOOL {
+    ModifyWorldTransform(hdc, xform, MWT_SET)
+}
+
+pub unsafe extern "win64" fn GetWorldTransform(hdc: usize, out: *mut XFORM) -> BOOL {
+    if out.is_null() {
+        return FALSE;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return FALSE;
+    };
+    out.write_unaligned(dc.world_xform);
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetMapMode(hdc: usize, mode: i32) -> i32 {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return 0;
+    };
+    let prev = dc.map_mode;
+    if mode == prev && (mode == MM_ISOTROPIC || mode == MM_ANISOTROPIC) {
+        return prev;
+    }
+    let (res_x, res_y, mm_x, mm_y) = primary_dev_metrics();
+    match mode {
+        MM_TEXT => {
+            dc.wnd_ext = (1, 1);
+            dc.vport_ext = (1, 1);
+        }
+        MM_LOMETRIC | MM_ISOTROPIC => {
+            dc.wnd_ext = (mm_x * 10, mm_y * 10);
+            dc.vport_ext = (res_x, -res_y);
+        }
+        MM_HIMETRIC => {
+            dc.wnd_ext = (mm_x * 100, mm_y * 100);
+            dc.vport_ext = (res_x, -res_y);
+        }
+        MM_LOENGLISH => {
+            dc.wnd_ext = (gdi_muldiv(1000, mm_x, 254), gdi_muldiv(1000, mm_y, 254));
+            dc.vport_ext = (res_x, -res_y);
+        }
+        MM_HIENGLISH => {
+            dc.wnd_ext = (gdi_muldiv(10000, mm_x, 254), gdi_muldiv(10000, mm_y, 254));
+            dc.vport_ext = (res_x, -res_y);
+        }
+        MM_TWIPS => {
+            dc.wnd_ext = (gdi_muldiv(14400, mm_x, 254), gdi_muldiv(14400, mm_y, 254));
+            dc.vport_ext = (res_x, -res_y);
+        }
+        MM_ANISOTROPIC => {}
+        _ => return 0,
+    }
+    dc.map_mode = mode;
+    dc.update_xforms();
+    prev
+}
+
+pub unsafe extern "win64" fn GetMapMode(hdc: usize) -> i32 {
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return 0;
+    };
+    dc.map_mode
+}
+
+pub unsafe extern "win64" fn SetWindowOrgEx(hdc: usize, x: i32, y: i32, prev: *mut POINT) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    if !prev.is_null() {
+        prev.write_unaligned(POINT { x: dc.wnd_org.0, y: dc.wnd_org.1 });
+    }
+    dc.wnd_org = (x, y);
+    dc.update_xforms();
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetWindowOrgEx(hdc: usize, out: *mut POINT) -> BOOL {
+    if out.is_null() {
+        return FALSE;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return FALSE;
+    };
+    out.write_unaligned(POINT { x: dc.wnd_org.0, y: dc.wnd_org.1 });
+    TRUE
+}
+
+pub unsafe extern "win64" fn OffsetWindowOrgEx(hdc: usize, dx: i32, dy: i32, prev: *mut POINT) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    if !prev.is_null() {
+        prev.write_unaligned(POINT { x: dc.wnd_org.0, y: dc.wnd_org.1 });
+    }
+    dc.wnd_org = (dc.wnd_org.0.wrapping_add(dx), dc.wnd_org.1.wrapping_add(dy));
+    dc.update_xforms();
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetViewportOrgEx(hdc: usize, x: i32, y: i32, prev: *mut POINT) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    if !prev.is_null() {
+        prev.write_unaligned(POINT { x: dc.vport_org.0, y: dc.vport_org.1 });
+    }
+    dc.vport_org = (x, y);
+    dc.update_xforms();
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetViewportOrgEx(hdc: usize, out: *mut POINT) -> BOOL {
+    if out.is_null() {
+        return FALSE;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return FALSE;
+    };
+    out.write_unaligned(POINT { x: dc.vport_org.0, y: dc.vport_org.1 });
+    TRUE
+}
+
+pub unsafe extern "win64" fn OffsetViewportOrgEx(hdc: usize, dx: i32, dy: i32, prev: *mut POINT) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    if !prev.is_null() {
+        prev.write_unaligned(POINT { x: dc.vport_org.0, y: dc.vport_org.1 });
+    }
+    dc.vport_org = (dc.vport_org.0.wrapping_add(dx), dc.vport_org.1.wrapping_add(dy));
+    dc.update_xforms();
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetWindowExtEx(hdc: usize, cx: i32, cy: i32, prev: *mut SIZE) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    if !prev.is_null() {
+        prev.write_unaligned(SIZE { cx: dc.wnd_ext.0, cy: dc.wnd_ext.1 });
+    }
+    if dc.map_mode == MM_ISOTROPIC || dc.map_mode == MM_ANISOTROPIC {
+        if cx == 0 || cy == 0 {
+            return FALSE;
+        }
+        dc.wnd_ext = (cx, cy);
+        if dc.map_mode == MM_ISOTROPIC {
+            let (rx, ry, mx, my) = primary_dev_metrics();
+            dc.fix_isotropic(rx, ry, mx, my);
+        }
+        dc.update_xforms();
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetWindowExtEx(hdc: usize, out: *mut SIZE) -> BOOL {
+    if out.is_null() {
+        return FALSE;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return FALSE;
+    };
+    out.write_unaligned(SIZE { cx: dc.wnd_ext.0, cy: dc.wnd_ext.1 });
+    TRUE
+}
+
+pub unsafe extern "win64" fn ScaleWindowExtEx(
+    hdc: usize,
+    xn: i32,
+    xd: i32,
+    yn: i32,
+    yd: i32,
+    prev: *mut SIZE,
+) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    if !prev.is_null() {
+        prev.write_unaligned(SIZE { cx: dc.wnd_ext.0, cy: dc.wnd_ext.1 });
+    }
+    if dc.map_mode == MM_ISOTROPIC || dc.map_mode == MM_ANISOTROPIC {
+        if xn == 0 || xd == 0 || yn == 0 || yd == 0 {
+            return FALSE;
+        }
+        let nx = ((dc.wnd_ext.0 as i64) * (xn as i64) / (xd as i64)) as i32;
+        let ny = ((dc.wnd_ext.1 as i64) * (yn as i64) / (yd as i64)) as i32;
+        dc.wnd_ext = (if nx == 0 { 1 } else { nx }, if ny == 0 { 1 } else { ny });
+        if dc.map_mode == MM_ISOTROPIC {
+            let (rx, ry, mx, my) = primary_dev_metrics();
+            dc.fix_isotropic(rx, ry, mx, my);
+        }
+        dc.update_xforms();
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn SetViewportExtEx(hdc: usize, cx: i32, cy: i32, prev: *mut SIZE) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    if !prev.is_null() {
+        prev.write_unaligned(SIZE { cx: dc.vport_ext.0, cy: dc.vport_ext.1 });
+    }
+    if dc.map_mode == MM_ISOTROPIC || dc.map_mode == MM_ANISOTROPIC {
+        if cx == 0 || cy == 0 {
+            return FALSE;
+        }
+        dc.vport_ext = (cx, cy);
+        if dc.map_mode == MM_ISOTROPIC {
+            let (rx, ry, mx, my) = primary_dev_metrics();
+            dc.fix_isotropic(rx, ry, mx, my);
+        }
+        dc.update_xforms();
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetViewportExtEx(hdc: usize, out: *mut SIZE) -> BOOL {
+    if out.is_null() {
+        return FALSE;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return FALSE;
+    };
+    out.write_unaligned(SIZE { cx: dc.vport_ext.0, cy: dc.vport_ext.1 });
+    TRUE
+}
+
+pub unsafe extern "win64" fn ScaleViewportExtEx(
+    hdc: usize,
+    xn: i32,
+    xd: i32,
+    yn: i32,
+    yd: i32,
+    prev: *mut SIZE,
+) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    if !prev.is_null() {
+        prev.write_unaligned(SIZE { cx: dc.vport_ext.0, cy: dc.vport_ext.1 });
+    }
+    if dc.map_mode == MM_ISOTROPIC || dc.map_mode == MM_ANISOTROPIC {
+        if xn == 0 || xd == 0 || yn == 0 || yd == 0 {
+            return FALSE;
+        }
+        let nx = ((dc.vport_ext.0 as i64) * (xn as i64) / (xd as i64)) as i32;
+        let ny = ((dc.vport_ext.1 as i64) * (yn as i64) / (yd as i64)) as i32;
+        dc.vport_ext = (if nx == 0 { 1 } else { nx }, if ny == 0 { 1 } else { ny });
+        if dc.map_mode == MM_ISOTROPIC {
+            let (rx, ry, mx, my) = primary_dev_metrics();
+            dc.fix_isotropic(rx, ry, mx, my);
+        }
+        dc.update_xforms();
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn LPtoDP(hdc: usize, pts: *mut POINT, count: i32) -> BOOL {
+    if count < 0 || (count > 0 && pts.is_null()) {
+        return FALSE;
+    }
+    let xf = {
+        let m = objs().lock().unwrap();
+        let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+            return FALSE;
+        };
+        dc.world_to_vport
+    };
+    for i in 0..(count as usize) {
+        let p = pts.add(i).read_unaligned();
+        let x = p.x as f64;
+        let y = p.y as f64;
+        let nx = gdi_round(x * xf.eM11 as f64 + y * xf.eM21 as f64 + xf.eDx as f64);
+        let ny = gdi_round(x * xf.eM12 as f64 + y * xf.eM22 as f64 + xf.eDy as f64);
+        pts.add(i).write_unaligned(POINT { x: nx, y: ny });
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn DPtoLP(hdc: usize, pts: *mut POINT, count: i32) -> BOOL {
+    if count < 0 || (count > 0 && pts.is_null()) {
+        return FALSE;
+    }
+    let (xf, valid) = {
+        let m = objs().lock().unwrap();
+        let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+            return FALSE;
+        };
+        (dc.vport_to_world, dc.vport_to_world_valid)
+    };
+    if !valid {
+        return FALSE;
+    }
+    for i in 0..(count as usize) {
+        let p = pts.add(i).read_unaligned();
+        let x = p.x as f64;
+        let y = p.y as f64;
+        let nx = gdi_round(x * xf.eM11 as f64 + y * xf.eM21 as f64 + xf.eDx as f64);
+        let ny = gdi_round(x * xf.eM12 as f64 + y * xf.eM22 as f64 + xf.eDy as f64);
+        pts.add(i).write_unaligned(POINT { x: nx, y: ny });
+    }
+    TRUE
 }
 
 pub unsafe extern "win64" fn GetDeviceGammaRamp(hdc: usize, ramp: *mut u16) -> BOOL {
@@ -3693,6 +5240,163 @@ mod tests {
             objs().lock().unwrap().remove(&win_dc);
             DeleteDC(dc1);
             DeleteDC(dc2);
+        }
+    }
+
+    #[test]
+    fn gdi32_regions_boolean_combine_hit_test_and_dc_clipping() {
+        unsafe {
+            // CreateRectRgn normalizes inverted coordinates & empty rects produce NULLREGION.
+            let r1 = CreateRectRgn(10, 10, 0, 0); // normalized to (0,0)-(10,10)
+            let r2 = CreateRectRgn(5, 0, 15, 10);
+            let dst = CreateRectRgn(0, 0, 0, 0);
+            let mut rc = GdiRect::default();
+            assert_eq!(GetRgnBox(dst, &mut rc), NULLREGION);
+            assert_eq!(rc, GdiRect::default());
+            assert_eq!(GetRgnBox(r1, &mut rc), SIMPLEREGION);
+            assert_eq!(rc, GdiRect { left: 0, top: 0, right: 10, bottom: 10 });
+
+            // RGN_OR of (0,0,10,10) | (5,0,15,10) coalesces to single SIMPLEREGION (0,0,15,10).
+            assert_eq!(CombineRgn(dst, r1, r2, RGN_OR), SIMPLEREGION);
+            assert_eq!(GetRgnBox(dst, &mut rc), SIMPLEREGION);
+            assert_eq!(rc, GdiRect { left: 0, top: 0, right: 15, bottom: 10 });
+
+            // RGN_AND -> (5,0,10,10)
+            assert_eq!(CombineRgn(dst, r1, r2, RGN_AND), SIMPLEREGION);
+            assert_eq!(GetRgnBox(dst, &mut rc), SIMPLEREGION);
+            assert_eq!(rc, GdiRect { left: 5, top: 0, right: 10, bottom: 10 });
+            assert_eq!(PtInRegion(dst, 5, 5), TRUE);
+            assert_eq!(PtInRegion(dst, 10, 5), FALSE); // right edge exclusive
+
+            // RGN_XOR -> two disjoint rects (0,0,5,10) and (10,0,15,10) -> COMPLEXREGION!
+            assert_eq!(CombineRgn(dst, r1, r2, RGN_XOR), COMPLEXREGION);
+            assert_eq!(PtInRegion(dst, 2, 5), TRUE);
+            assert_eq!(PtInRegion(dst, 7, 5), FALSE);
+            assert_eq!(PtInRegion(dst, 12, 5), TRUE);
+            assert_eq!(RectInRegion(dst, &GdiRect { left: 6, top: 2, right: 9, bottom: 8 }), FALSE);
+            assert_eq!(RectInRegion(dst, &GdiRect { left: 4, top: 2, right: 6, bottom: 8 }), TRUE);
+
+            // GetRegionData serializes RGNDATAHEADER + 2 RECTs (32 + 32 = 64 bytes).
+            let sz = GetRegionData(dst, 0, std::ptr::null_mut());
+            assert_eq!(sz, 64);
+            let mut buf = vec![0u8; 64];
+            assert_eq!(GetRegionData(dst, 64, buf.as_mut_ptr()), 64);
+            assert_eq!(u32::from_le_bytes(buf[8..12].try_into().unwrap()), 2);
+
+            // RGN_DIFF with self == NULLREGION; OffsetRgn + EqualRgn roundtrip.
+            let diff = CreateRectRgn(0, 0, 0, 0);
+            assert_eq!(CombineRgn(diff, r1, r2, RGN_DIFF), SIMPLEREGION);
+            assert_eq!(GetRgnBox(diff, &mut rc), SIMPLEREGION);
+            assert_eq!(rc, GdiRect { left: 0, top: 0, right: 5, bottom: 10 });
+            assert_eq!(OffsetRgn(diff, 10, 20), SIMPLEREGION);
+            let expected = CreateRectRgnIndirect(&GdiRect { left: 10, top: 20, right: 15, bottom: 30 });
+            assert_eq!(EqualRgn(diff, expected), TRUE);
+
+            // Elliptic & RoundRect regions contain center and exclude outer corners.
+            let el = CreateEllipticRgn(0, 0, 21, 21);
+            assert_eq!(PtInRegion(el, 10, 10), TRUE);
+            assert_eq!(PtInRegion(el, 0, 0), FALSE);
+            let rr = CreateRoundRectRgn(0, 0, 21, 21, 10, 10);
+            assert_eq!(PtInRegion(rr, 10, 10), TRUE);
+            assert_eq!(PtInRegion(rr, 0, 0), FALSE);
+
+            // DC clipping integration: SelectClipRgn, GetClipRgn, IntersectClipRect, ExcludeClipRect, GetClipBox.
+            let dc = CreateCompatibleDC(0);
+            let got = CreateRectRgn(0, 0, 0, 0);
+            assert_eq!(GetClipRgn(dc, got), 0); // no clip region initially
+            assert_eq!(SelectClipRgn(dc, r1), SIMPLEREGION);
+            assert_eq!(GetClipRgn(dc, got), 1);
+            assert_eq!(EqualRgn(got, r1), TRUE);
+            assert_eq!(IntersectClipRect(dc, 2, 3, 20, 20), SIMPLEREGION);
+            assert_eq!(GetClipBox(dc, &mut rc), SIMPLEREGION);
+            assert_eq!(rc, GdiRect { left: 2, top: 3, right: 10, bottom: 10 });
+            // Excluding an interior notch creates COMPLEXREGION.
+            assert_eq!(ExcludeClipRect(dc, 4, 4, 8, 8), COMPLEXREGION);
+            // Reset clip region with SelectClipRgn(dc, 0).
+            assert_eq!(SelectClipRgn(dc, 0), SIMPLEREGION);
+            assert_eq!(GetClipRgn(dc, got), 0);
+
+            DeleteObject(got);
+            DeleteObject(rr);
+            DeleteObject(el);
+            DeleteObject(expected);
+            DeleteObject(diff);
+            DeleteObject(dst);
+            DeleteObject(r2);
+            DeleteObject(r1);
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn gdi32_world_viewport_transforms_lptodp_and_text_metrics() {
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            assert_eq!(GetGraphicsMode(dc), GM_COMPATIBLE);
+            assert_eq!(GetMapMode(dc), MM_TEXT);
+
+            // SetWorldTransform fails in GM_COMPATIBLE, succeeds in GM_ADVANCED; singular matrix rejected.
+            let scale2 = XFORM { eM11: 2.0, eM12: 0.0, eM21: 0.0, eM22: 3.0, eDx: 10.0, eDy: -5.0 };
+            assert_eq!(SetWorldTransform(dc, &scale2), FALSE);
+            assert_eq!(SetGraphicsMode(dc, GM_ADVANCED), GM_COMPATIBLE);
+            assert_eq!(SetWorldTransform(dc, &scale2), TRUE);
+            // Cannot switch back to GM_COMPATIBLE while world transform is non-identity.
+            assert_eq!(SetGraphicsMode(dc, GM_COMPATIBLE), 0);
+
+            let singular = XFORM { eM11: 1.0, eM12: 1.0, eM21: 1.0, eM22: 1.0, eDx: 0.0, eDy: 0.0 };
+            assert_eq!(SetWorldTransform(dc, &singular), FALSE);
+
+            // CombineTransform + ModifyWorldTransform (right-multiply translation by (5, 7)).
+            let trans = XFORM { eM11: 1.0, eM12: 0.0, eM21: 0.0, eM22: 1.0, eDx: 5.0, eDy: 7.0 };
+            let mut combined = XFORM::identity();
+            assert_eq!(CombineTransform(&mut combined, &scale2, &trans), TRUE);
+            assert_eq!(ModifyWorldTransform(dc, &trans, MWT_RIGHTMULTIPLY), TRUE);
+            let mut got_xf = XFORM::identity();
+            assert_eq!(GetWorldTransform(dc, &mut got_xf), TRUE);
+            assert_eq!(got_xf, combined);
+
+            // Window/viewport origin & anisotropic scale + LPtoDP / DPtoLP roundtrip.
+            assert_eq!(SetMapMode(dc, MM_ANISOTROPIC), MM_TEXT);
+            assert_eq!(SetWindowOrgEx(dc, 2, 4, std::ptr::null_mut()), TRUE);
+            assert_eq!(SetViewportOrgEx(dc, 100, 50, std::ptr::null_mut()), TRUE);
+            assert_eq!(SetWindowExtEx(dc, 1, 1, std::ptr::null_mut()), TRUE);
+            assert_eq!(SetViewportExtEx(dc, 2, 2, std::ptr::null_mut()), TRUE);
+
+            // For point (3, 4):
+            // world_xform = (2*3 + 15, 3*4 + 2) = (21, 14)
+            // wnd->vp: (2*(21 - 2) + 100, 2*(14 - 4) + 50) = (138, 70)
+            let mut pts = [POINT { x: 3, y: 4 }];
+            assert_eq!(LPtoDP(dc, pts.as_mut_ptr(), 1), TRUE);
+            assert_eq!(pts[0], POINT { x: 138, y: 70 });
+            assert_eq!(DPtoLP(dc, pts.as_mut_ptr(), 1), TRUE);
+            assert_eq!(pts[0], POINT { x: 3, y: 4 });
+
+            // Reset to identity allows returning to GM_COMPATIBLE.
+            assert_eq!(ModifyWorldTransform(dc, std::ptr::null(), MWT_IDENTITY), TRUE);
+            assert_eq!(SetGraphicsMode(dc, GM_COMPATIBLE), GM_ADVANCED);
+
+            // GetTextMetricsA / GetTextMetricsW reflect selected font metrics.
+            let font = CreateFontW(
+                -24, 0, 0, 0, 700, 1, 1, 0, 0, 0, 0, 0, FIXED_PITCH as usize,
+                "Consolas\0".encode_utf16().collect::<Vec<u16>>().as_ptr(),
+            );
+            let old_f = SelectObject(dc, font);
+            let mut tmw = TEXTMETRICW::default();
+            let mut tma = TEXTMETRICA::default();
+            assert_eq!(GetTextMetricsW(dc, &mut tmw), TRUE);
+            assert_eq!(GetTextMetricsA(dc, &mut tma), TRUE);
+            assert_eq!(tmw.tmHeight, 24);
+            assert_eq!(tmw.tmAscent + tmw.tmDescent, 24);
+            assert_eq!(tmw.tmWeight, 700);
+            assert_eq!(tmw.tmItalic, 1);
+            assert_eq!(tmw.tmUnderlined, 1);
+            assert_eq!(tmw.tmPitchAndFamily & 0x01, 0, "fixed pitch must clear TMPF_FIXED_PITCH bit");
+            assert_eq!(tma.tmHeight, tmw.tmHeight);
+            assert_eq!(tma.tmAveCharWidth, tmw.tmAveCharWidth);
+
+            SelectObject(dc, old_f);
+            DeleteObject(font);
+            DeleteDC(dc);
         }
     }
 }

@@ -989,6 +989,326 @@ impl SfntFace {
         let tag = open_type_tag.to_le_bytes();
         self.tables.get(&tag).copied()
     }
+
+    fn table_slice(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+        let &(off, len) = self.tables.get(tag)?;
+        self.raw.get(off..off + len)
+    }
+
+    /// Extended `DWRITE_FONT_METRICS1` fields read from `head` and `OS/2` tables.
+    pub(super) fn fill_metrics1(&self, base: DWRITE_FONT_METRICS) -> DWRITE_FONT_METRICS1 {
+        let (mut gx_l, mut gx_b, mut gx_r, mut gx_t) = (0i16, -(base.descent as i16), base.designUnitsPerEm as i16, base.ascent as i16);
+        if let Some(head) = self.table_slice(b"head") {
+            if let (Some(x_min), Some(y_min), Some(x_max), Some(y_max)) =
+                (be_i16(head, 36), be_i16(head, 38), be_i16(head, 40), be_i16(head, 42))
+            {
+                gx_l = x_min;
+                gx_b = y_min;
+                gx_r = x_max;
+                gx_t = y_max;
+            }
+        }
+        let upem = base.designUnitsPerEm as i32;
+        let mut sub_sx = ((upem * 65) / 100) as i16;
+        let mut sub_sy = ((upem * 60) / 100) as i16;
+        let mut sub_px = 0i16;
+        let mut sub_py = ((upem * 75) / 1000) as i16;
+        let mut sup_sx = ((upem * 65) / 100) as i16;
+        let mut sup_sy = ((upem * 60) / 100) as i16;
+        let mut sup_px = 0i16;
+        let mut sup_py = ((upem * 35) / 100) as i16;
+        let mut has_typo = crate::types::FALSE;
+        if let Some(os2) = self.table_slice(b"OS/2") {
+            if let Some(v) = be_i16(os2, 10) { sub_sx = v; }
+            if let Some(v) = be_i16(os2, 12) { sub_sy = v; }
+            if let Some(v) = be_i16(os2, 14) { sub_px = v; }
+            if let Some(v) = be_i16(os2, 16) { sub_py = -v; }
+            if let Some(v) = be_i16(os2, 18) { sup_sx = v; }
+            if let Some(v) = be_i16(os2, 20) { sup_sy = v; }
+            if let Some(v) = be_i16(os2, 22) { sup_px = v; }
+            if let Some(v) = be_i16(os2, 24) { sup_py = v; }
+            let fs_sel = be_u16(os2, 62).unwrap_or(0);
+            if (fs_sel & (1 << 7)) != 0 {
+                has_typo = crate::types::TRUE;
+            }
+        }
+        DWRITE_FONT_METRICS1 {
+            designUnitsPerEm: base.designUnitsPerEm,
+            ascent: base.ascent,
+            descent: base.descent,
+            lineGap: base.lineGap,
+            capHeight: base.capHeight,
+            xHeight: base.xHeight,
+            underlinePosition: base.underlinePosition,
+            underlineThickness: base.underlineThickness,
+            strikethroughPosition: base.strikethroughPosition,
+            strikethroughThickness: base.strikethroughThickness,
+            glyphBoxLeft: gx_l,
+            glyphBoxTop: gx_t,
+            glyphBoxRight: gx_r,
+            glyphBoxBottom: gx_b,
+            subscriptPositionX: sub_px,
+            subscriptPositionY: sub_py,
+            subscriptSizeX: sub_sx,
+            subscriptSizeY: sub_sy,
+            superscriptPositionX: sup_px,
+            superscriptPositionY: sup_py,
+            superscriptSizeX: sup_sx,
+            superscriptSizeY: sup_sy,
+            hasTypographicMetrics: has_typo,
+        }
+    }
+
+    /// Caret slope and offset from the `hhea` table.
+    pub(super) fn caret_metrics(&self) -> DWRITE_CARET_METRICS {
+        if let Some(hhea) = self.table_slice(b"hhea") {
+            let rise = be_i16(hhea, 18).unwrap_or(1);
+            let run = be_i16(hhea, 20).unwrap_or(0);
+            let offset = be_i16(hhea, 22).unwrap_or(0);
+            return DWRITE_CARET_METRICS {
+                slopeRise: if rise == 0 && run == 0 { 1 } else { rise },
+                slopeRun: run,
+                offset,
+            };
+        }
+        DWRITE_CARET_METRICS { slopeRise: 1, slopeRun: 0, offset: 0 }
+    }
+
+    /// Checks whether the TrueType `kern` table contains a format-0 horizontal kerning subtable.
+    // Based on Wine 11.23 dlls/dwrite/opentype.c (LGPL-2.1-or-later)
+    pub(super) fn has_kerning_pairs(&self) -> bool {
+        let Some(kern) = self.table_slice(b"kern") else {
+            return false;
+        };
+        let Some(version) = be_u16(kern, 0) else {
+            return false;
+        };
+        if version != 0 {
+            return false;
+        }
+        let subtable_count = (be_u16(kern, 2).unwrap_or(0) as usize).min(32);
+        let mut offset = 4usize;
+        for _ in 0..subtable_count {
+            let Some(sub_ver) = be_u16(kern, offset) else { break };
+            let Some(sub_len) = be_u16(kern, offset + 2).map(|v| v as usize) else { break };
+            let Some(coverage) = be_u16(kern, offset + 4) else { break };
+            if sub_len < 6 {
+                break;
+            }
+            // Format 0 (`(coverage >> 8) == 0`, `sub_ver == 0`) with horizontal coverage bit (`coverage & 1`).
+            if sub_ver == 0 && (coverage >> 8) == 0 && (coverage & 1) != 0 && sub_len >= 14 {
+                return true;
+            }
+            let Some(next) = offset.checked_add(sub_len) else { break };
+            if next > kern.len() {
+                break;
+            }
+            offset = next;
+        }
+        false
+    }
+
+    /// Binary-searches TrueType `kern` format-0 horizontal subtables for `(left_gid, right_gid)`.
+    // Based on Wine 11.23 dlls/dwrite/opentype.c (LGPL-2.1-or-later)
+    pub(super) fn kerning_pair_adjustment(&self, left_gid: u16, right_gid: u16) -> i32 {
+        let Some(kern) = self.table_slice(b"kern") else {
+            return 0;
+        };
+        if be_u16(kern, 0) != Some(0) {
+            return 0;
+        }
+        let subtable_count = (be_u16(kern, 2).unwrap_or(0) as usize).min(32);
+        let key = ((left_gid as u32) << 16) | (right_gid as u32);
+        let mut offset = 4usize;
+        for _ in 0..subtable_count {
+            let Some(sub_ver) = be_u16(kern, offset) else { break };
+            let Some(sub_len) = be_u16(kern, offset + 2).map(|v| v as usize) else { break };
+            let Some(coverage) = be_u16(kern, offset + 4) else { break };
+            if sub_len < 6 {
+                break;
+            }
+            if sub_ver == 0 && (coverage >> 8) == 0 && (coverage & 1) != 0 && sub_len >= 14 {
+                let pair_count = be_u16(kern, offset + 6).unwrap_or(0) as usize;
+                let pairs_off = offset + 14;
+                let max_pairs = kern.len().saturating_sub(pairs_off) / 6;
+                let n = pair_count.min(max_pairs);
+                let mut lo = 0usize;
+                let mut hi = n;
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let rec = pairs_off + mid * 6;
+                    let Some(k) = be_u32(kern, rec) else { break };
+                    if key < k {
+                        hi = mid;
+                    } else if key > k {
+                        lo = mid + 1;
+                    } else {
+                        return be_i16(kern, rec + 4).unwrap_or(0) as i32;
+                    }
+                }
+            }
+            let Some(next) = offset.checked_add(sub_len) else { break };
+            if next > kern.len() {
+                break;
+            }
+            offset = next;
+        }
+        0
+    }
+
+    /// Computes kerning adjustments for a sequence of glyphs (`adjustments[count - 1] = 0`).
+    // Based on Wine 11.23 dlls/dwrite/opentype.c (LGPL-2.1-or-later)
+    pub(super) fn get_kerning_pair_adjustments(&self, glyphs: &[u16], out: &mut [i32]) {
+        let count = glyphs.len().min(out.len());
+        if count == 0 {
+            return;
+        }
+        if !self.has_kerning_pairs() {
+            out[..count].fill(0);
+            return;
+        }
+        for i in 0..(count - 1) {
+            out[i] = self.kerning_pair_adjustment(glyphs[i], glyphs[i + 1]);
+        }
+        out[count - 1] = 0;
+    }
+
+    /// Extracts sorted, merged Unicode codepoint ranges covered by the active `cmap` subtable.
+    pub(super) fn unicode_ranges(&self) -> Vec<DWRITE_UNICODE_RANGE> {
+        let Some((fmt, off)) = self.cmap_subtable else {
+            return Vec::new();
+        };
+        let b = self.raw.as_slice();
+        let mut raw_ranges: Vec<DWRITE_UNICODE_RANGE> = Vec::new();
+        match fmt {
+            12 => {
+                let n_groups = be_u32(b, off + 12).unwrap_or(0) as usize;
+                for i in 0..n_groups {
+                    let g = off + 16 + i * 12;
+                    let (Some(start), Some(end)) = (be_u32(b, g), be_u32(b, g + 4)) else { break };
+                    if start <= end {
+                        raw_ranges.push(DWRITE_UNICODE_RANGE { first: start, last: end });
+                    }
+                }
+            }
+            4 => {
+                let seg_count_x2 = be_u16(b, off + 6).unwrap_or(0) as usize;
+                let seg_count = seg_count_x2 / 2;
+                let end_base = off + 14;
+                let start_base = end_base + seg_count_x2 + 2;
+                for i in 0..seg_count {
+                    let (Some(start), Some(end)) = (be_u16(b, start_base + i * 2), be_u16(b, end_base + i * 2)) else {
+                        break;
+                    };
+                    if start == 0xFFFF && end == 0xFFFF {
+                        break;
+                    }
+                    if start <= end {
+                        raw_ranges.push(DWRITE_UNICODE_RANGE { first: start as u32, last: end as u32 });
+                    }
+                }
+            }
+            0 => {
+                let mut cur_start: Option<u32> = None;
+                for cp in 0u32..256u32 {
+                    let gid = b.get(off + 6 + cp as usize).copied().unwrap_or(0);
+                    if gid != 0 {
+                        if cur_start.is_none() {
+                            cur_start = Some(cp);
+                        }
+                    } else if let Some(st) = cur_start.take() {
+                        raw_ranges.push(DWRITE_UNICODE_RANGE { first: st, last: cp - 1 });
+                    }
+                }
+                if let Some(st) = cur_start {
+                    raw_ranges.push(DWRITE_UNICODE_RANGE { first: st, last: 255 });
+                }
+            }
+            _ => {}
+        }
+        raw_ranges.sort_by_key(|r| (r.first, r.last));
+        let mut merged: Vec<DWRITE_UNICODE_RANGE> = Vec::with_capacity(raw_ranges.len());
+        for r in raw_ranges {
+            if let Some(last) = merged.last_mut() {
+                if r.first <= last.last.saturating_add(1) {
+                    last.last = last.last.max(r.last);
+                    continue;
+                }
+            }
+            merged.push(r);
+        }
+        merged
+    }
+}
+
+/// Exact outline segment emitted from a TrueType quadratic contour (lines & degree-elevated cubics).
+pub(super) enum OutlineSegment {
+    Line((f32, f32)),
+    Cubic((f32, f32), (f32, f32), (f32, f32)),
+}
+
+/// Converts a TrueType quadratic contour into a starting point plus exact line / cubic Bezier
+/// segments via quadratic-to-cubic degree elevation (`c1 = p0 + 2/3*(q - p0)`, `c2 = p2 + 2/3*(q - p2)`).
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
+pub(super) fn contour_to_cubic_segments(
+    contour: &[(f32, f32, bool)],
+    mut transform: impl FnMut(f32, f32) -> (f32, f32),
+) -> Option<((f32, f32), Vec<OutlineSegment>)> {
+    let n = contour.len();
+    if n < 2 {
+        return None;
+    }
+    let first_on = contour.iter().position(|p| p.2);
+    let mut expanded: Vec<(f32, f32, bool)> = Vec::with_capacity(n + 2);
+    if let Some(idx) = first_on {
+        for i in 0..n {
+            expanded.push(contour[(idx + i) % n]);
+        }
+        expanded.push(contour[idx]);
+    } else {
+        let p0 = contour[n - 1];
+        let p1 = contour[0];
+        let mid = ((p0.0 + p1.0) * 0.5, (p0.1 + p1.1) * 0.5, true);
+        expanded.push(mid);
+        expanded.extend_from_slice(contour);
+        expanded.push(mid);
+    }
+
+    let start = transform(expanded[0].0, expanded[0].1);
+    let mut segs = Vec::with_capacity(expanded.len());
+    let mut cur = start;
+    let mut i = 0usize;
+    while i + 1 < expanded.len() {
+        if expanded[i + 1].2 {
+            let p1 = transform(expanded[i + 1].0, expanded[i + 1].1);
+            segs.push(OutlineSegment::Line(p1));
+            cur = p1;
+            i += 1;
+        } else {
+            let q = transform(expanded[i + 1].0, expanded[i + 1].1);
+            let p2 = if i + 2 < expanded.len() && expanded[i + 2].2 {
+                let pt = transform(expanded[i + 2].0, expanded[i + 2].1);
+                i += 2;
+                pt
+            } else if i + 2 < expanded.len() {
+                let next_off = transform(expanded[i + 2].0, expanded[i + 2].1);
+                i += 1;
+                ((q.0 + next_off.0) * 0.5, (q.1 + next_off.1) * 0.5)
+            } else {
+                break;
+            };
+            const TWO_THIRDS: f32 = 2.0 / 3.0;
+            let c1 = (cur.0 + TWO_THIRDS * (q.0 - cur.0), cur.1 + TWO_THIRDS * (q.1 - cur.1));
+            let c2 = (p2.0 + TWO_THIRDS * (q.0 - p2.0), p2.1 + TWO_THIRDS * (q.1 - p2.1));
+            segs.push(OutlineSegment::Cubic(c1, c2, p2));
+            cur = p2;
+        }
+    }
+    if segs.is_empty() {
+        None
+    } else {
+        Some((start, segs))
+    }
 }
 
 pub(super) fn load_cached_file_bytes(path: &Path) -> Option<Arc<Vec<u8>>> {
@@ -1164,14 +1484,6 @@ pub(crate) struct RasterizedGlyph {
     pub width: u32,
     pub height: u32,
     pub alpha: Vec<u8>,
-}
-
-pub(super) fn flatten_quad_contour(
-    contour: &[(f32, f32, bool)],
-    scale: f32,
-    italic_shear: f32,
-) -> Vec<(f32, f32)> {
-    flatten_quad_contour_transformed(contour, scale, italic_shear, (1.0, 0.0, 0.0, 1.0), (0.0, 0.0))
 }
 
 fn flatten_quad_contour_transformed(
