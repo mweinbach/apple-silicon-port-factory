@@ -365,19 +365,23 @@ struct TaskObj {
 #[inline]
 unsafe fn task_from_itask(p: *mut c_void) -> Option<*mut TaskObj> {
     if p.is_null() {
-        None
-    } else {
-        Some((p as *mut u8).sub(offset_of!(TaskObj, task_vtbl)) as *mut TaskObj)
+        return None;
     }
+    if std::ptr::read_unaligned(p as *const *const usize) != itask_vtbl() {
+        return None;
+    }
+    Some((p as *mut u8).sub(offset_of!(TaskObj, task_vtbl)) as *mut TaskObj)
 }
 
 #[inline]
 unsafe fn task_from_persist(p: *mut c_void) -> Option<*mut TaskObj> {
     if p.is_null() {
-        None
-    } else {
-        Some((p as *mut u8).sub(offset_of!(TaskObj, persist_vtbl)) as *mut TaskObj)
+        return None;
     }
+    if std::ptr::read_unaligned(p as *const *const usize) != persist_file_vtbl() {
+        return None;
+    }
+    Some((p as *mut u8).sub(offset_of!(TaskObj, persist_vtbl)) as *mut TaskObj)
 }
 
 unsafe fn task_qi_impl(obj: *mut TaskObj, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -1671,6 +1675,20 @@ mod tests {
             let mut pf_p: *mut c_void = std::ptr::null_mut();
             assert_eq!(com_call_qi(task_p, &IID_IPersistFile, &mut pf_p), S_OK);
             assert_eq!(pf_save(pf_p, std::ptr::null(), FALSE), S_OK);
+
+            // AddWorkItem must reject non-ITask COM pointers (e.g. IPersistFile* or foreign vtable).
+            let bad_name = to_wide_z("MsTaskBadWorkItem");
+            assert_eq!(ts_add_work_item(sched, bad_name.as_ptr(), pf_p), E_INVALIDARG);
+            let fake_vtbl: [usize; 3] = [0, 0, 0];
+            let mut fake_obj: *const usize = fake_vtbl.as_ptr();
+            assert_eq!(
+                ts_add_work_item(sched, bad_name.as_ptr(), (&mut fake_obj as *mut *const usize) as *mut c_void),
+                E_INVALIDARG
+            );
+            // Valid ITask* succeeds.
+            let added_name = to_wide_z("MsTaskAddedItem");
+            assert_eq!(ts_add_work_item(sched, added_name.as_ptr(), task_p), S_OK);
+            assert_eq!(ts_delete(sched, added_name.as_ptr()), S_OK);
 
             // Activate persisted job and read application name back
             let mut act_p: *mut c_void = std::ptr::null_mut();

@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
     com_call_add_ref, com_call_release, guid, read_guid, register_vtable_once, write_null_out,
@@ -132,6 +132,33 @@ struct TargetProcess {
     modules: Vec<ModuleEntry>,
 }
 
+/// Reference-counted ownership guard for a stored COM callback interface pointer.
+///
+/// Cloning `Arc<RetainedCom>` under `state.lock()` keeps the COM object alive after unlocking
+/// without calling `AddRef`/`Release` while holding the mutex, preventing concurrent UAF races
+/// between `Get*Callbacks*`, `Set*Callbacks*`, and final `Release`.
+struct RetainedCom(usize);
+
+impl RetainedCom {
+    /// AddRef `ptr` (outside any mutex) and return a guard owning that reference.
+    unsafe fn retain(ptr: *mut c_void) -> Arc<Self> {
+        com_call_add_ref(ptr);
+        Arc::new(Self(ptr as usize))
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
+impl Drop for RetainedCom {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { com_call_release(self.0 as *mut c_void) };
+        }
+    }
+}
+
 struct DebugClientState {
     engine_options: u32,
     process_options: u32,
@@ -154,11 +181,11 @@ struct DebugClientState {
     quit_lock_string: String,
     targets: Vec<TargetProcess>,
     current_target: usize,
-    event_callbacks: usize,
-    event_callbacks_wide: usize,
-    output_callbacks: usize,
-    output_callbacks_wide: usize,
-    input_callbacks: usize,
+    event_callbacks: Option<Arc<RetainedCom>>,
+    event_callbacks_wide: Option<Arc<RetainedCom>>,
+    output_callbacks: Option<Arc<RetainedCom>>,
+    output_callbacks_wide: Option<Arc<RetainedCom>>,
+    input_callbacks: Option<Arc<RetainedCom>>,
 }
 
 impl Default for DebugClientState {
@@ -185,11 +212,11 @@ impl Default for DebugClientState {
             quit_lock_string: String::new(),
             targets: Vec::new(),
             current_target: 0,
-            event_callbacks: 0,
-            event_callbacks_wide: 0,
-            output_callbacks: 0,
-            output_callbacks_wide: 0,
-            input_callbacks: 0,
+            event_callbacks: None,
+            event_callbacks_wide: None,
+            output_callbacks: None,
+            output_callbacks_wide: None,
+            input_callbacks: None,
         }
     }
 }
@@ -449,25 +476,21 @@ unsafe fn client_release_impl(obj: *mut DebugClientObj) -> u32 {
     let prev = (*obj).refs.fetch_sub(1, Ordering::AcqRel);
     if prev <= 1 {
         let boxed = Box::from_raw(obj);
-        let cbs = {
+        let cbs: [Option<Arc<RetainedCom>>; 5] = {
             let mut st = boxed.state.lock().unwrap_or_else(|e| e.into_inner());
             let list = [
-                std::mem::take(&mut st.event_callbacks),
-                std::mem::take(&mut st.event_callbacks_wide),
-                std::mem::take(&mut st.output_callbacks),
-                std::mem::take(&mut st.output_callbacks_wide),
-                std::mem::take(&mut st.input_callbacks),
+                st.event_callbacks.take(),
+                st.event_callbacks_wide.take(),
+                st.output_callbacks.take(),
+                st.output_callbacks_wide.take(),
+                st.input_callbacks.take(),
             ];
             st.targets.clear();
             list
         };
         drop(boxed);
         // Release external COM callbacks after dropping locks & object.
-        for cb in cbs {
-            if cb != 0 {
-                com_call_release(cb as *mut c_void);
-            }
-        }
+        drop(cbs);
         0
     } else {
         prev - 1
@@ -674,6 +697,47 @@ unsafe extern "win64" fn dc_create_client(
     create_debug_client_obj(&IID_IDebugClient, 0, client_out)
 }
 
+unsafe fn get_callback_slot(
+    state: &Mutex<DebugClientState>,
+    out: *mut *mut c_void,
+    select: impl FnOnce(&DebugClientState) -> &Option<Arc<RetainedCom>>,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let retained = {
+        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+        select(&st).clone()
+    };
+    if let Some(rc) = retained {
+        let ptr = rc.as_ptr();
+        com_call_add_ref(ptr);
+        drop(rc);
+        std::ptr::write_unaligned(out, ptr);
+    } else {
+        write_null_out(out);
+    }
+    S_OK
+}
+
+unsafe fn set_callback_slot(
+    state: &Mutex<DebugClientState>,
+    cb: *mut c_void,
+    select: impl FnOnce(&mut DebugClientState) -> &mut Option<Arc<RetainedCom>>,
+) -> HRESULT {
+    let new_rc = if cb.is_null() {
+        None
+    } else {
+        Some(RetainedCom::retain(cb))
+    };
+    let old_rc = {
+        let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(select(&mut st), new_rc)
+    };
+    drop(old_rc);
+    S_OK
+}
+
 unsafe extern "win64" fn dc_get_input_callbacks(
     this: *mut c_void,
     out: *mut *mut c_void,
@@ -681,35 +745,14 @@ unsafe extern "win64" fn dc_get_input_callbacks(
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if out.is_null() {
-        return E_POINTER;
-    }
-    let cb = {
-        let st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.input_callbacks
-    };
-    std::ptr::write_unaligned(out, cb as *mut c_void);
-    if cb != 0 {
-        com_call_add_ref(cb as *mut c_void);
-    }
-    S_OK
+    get_callback_slot(&(*obj).state, out, |st| &st.input_callbacks)
 }
 
 unsafe extern "win64" fn dc_set_input_callbacks(this: *mut c_void, cb: *mut c_void) -> HRESULT {
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if !cb.is_null() {
-        com_call_add_ref(cb);
-    }
-    let old = {
-        let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut st.input_callbacks, cb as usize)
-    };
-    if old != 0 {
-        com_call_release(old as *mut c_void);
-    }
-    S_OK
+    set_callback_slot(&(*obj).state, cb, |st| &mut st.input_callbacks)
 }
 
 unsafe extern "win64" fn dc_get_output_callbacks(
@@ -719,35 +762,14 @@ unsafe extern "win64" fn dc_get_output_callbacks(
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if out.is_null() {
-        return E_POINTER;
-    }
-    let cb = {
-        let st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.output_callbacks
-    };
-    std::ptr::write_unaligned(out, cb as *mut c_void);
-    if cb != 0 {
-        com_call_add_ref(cb as *mut c_void);
-    }
-    S_OK
+    get_callback_slot(&(*obj).state, out, |st| &st.output_callbacks)
 }
 
 unsafe extern "win64" fn dc_set_output_callbacks(this: *mut c_void, cb: *mut c_void) -> HRESULT {
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if !cb.is_null() {
-        com_call_add_ref(cb);
-    }
-    let old = {
-        let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut st.output_callbacks, cb as usize)
-    };
-    if old != 0 {
-        com_call_release(old as *mut c_void);
-    }
-    S_OK
+    set_callback_slot(&(*obj).state, cb, |st| &mut st.output_callbacks)
 }
 
 unsafe extern "win64" fn dc_get_output_mask(this: *mut c_void, mask: *mut u32) -> HRESULT {
@@ -840,37 +862,14 @@ unsafe extern "win64" fn dc_get_event_callbacks(
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if out.is_null() {
-        return E_POINTER;
-    }
-    let cb = {
-        let st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.event_callbacks
-    };
-    if cb != 0 {
-        std::ptr::write_unaligned(out, cb as *mut c_void);
-        com_call_add_ref(cb as *mut c_void);
-    } else {
-        write_null_out(out);
-    }
-    S_OK
+    get_callback_slot(&(*obj).state, out, |st| &st.event_callbacks)
 }
 
 unsafe extern "win64" fn dc_set_event_callbacks(this: *mut c_void, cb: *mut c_void) -> HRESULT {
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if !cb.is_null() {
-        com_call_add_ref(cb);
-    }
-    let old = {
-        let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut st.event_callbacks, cb as usize)
-    };
-    if old != 0 {
-        com_call_release(old as *mut c_void);
-    }
-    S_OK
+    set_callback_slot(&(*obj).state, cb, |st| &mut st.event_callbacks)
 }
 
 unsafe extern "win64" fn dc_flush_callbacks(this: *mut c_void) -> HRESULT {
@@ -919,18 +918,7 @@ unsafe extern "win64" fn dc_get_output_callbacks_wide(
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if out.is_null() {
-        return E_POINTER;
-    }
-    let cb = {
-        let st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.output_callbacks_wide
-    };
-    std::ptr::write_unaligned(out, cb as *mut c_void);
-    if cb != 0 {
-        com_call_add_ref(cb as *mut c_void);
-    }
-    S_OK
+    get_callback_slot(&(*obj).state, out, |st| &st.output_callbacks_wide)
 }
 
 unsafe extern "win64" fn dc_set_output_callbacks_wide(
@@ -940,17 +928,7 @@ unsafe extern "win64" fn dc_set_output_callbacks_wide(
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if !cb.is_null() {
-        com_call_add_ref(cb);
-    }
-    let old = {
-        let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut st.output_callbacks_wide, cb as usize)
-    };
-    if old != 0 {
-        com_call_release(old as *mut c_void);
-    }
-    S_OK
+    set_callback_slot(&(*obj).state, cb, |st| &mut st.output_callbacks_wide)
 }
 
 unsafe extern "win64" fn dc_get_output_line_prefix_wide(
@@ -1004,18 +982,7 @@ unsafe extern "win64" fn dc_get_event_callbacks_wide(
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if out.is_null() {
-        return E_POINTER;
-    }
-    let cb = {
-        let st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.event_callbacks_wide
-    };
-    std::ptr::write_unaligned(out, cb as *mut c_void);
-    if cb != 0 {
-        com_call_add_ref(cb as *mut c_void);
-    }
-    S_OK
+    get_callback_slot(&(*obj).state, out, |st| &st.event_callbacks_wide)
 }
 
 unsafe extern "win64" fn dc_set_event_callbacks_wide(
@@ -1025,17 +992,7 @@ unsafe extern "win64" fn dc_set_event_callbacks_wide(
     let Some(obj) = obj_from_client(this) else {
         return E_INVALIDARG;
     };
-    if !cb.is_null() {
-        com_call_add_ref(cb);
-    }
-    let old = {
-        let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut st.event_callbacks_wide, cb as usize)
-    };
-    if old != 0 {
-        com_call_release(old as *mut c_void);
-    }
-    S_OK
+    set_callback_slot(&(*obj).state, cb, |st| &mut st.event_callbacks_wide)
 }
 
 unsafe extern "win64" fn dc_push_output_line_prefix(
@@ -1097,7 +1054,7 @@ unsafe extern "win64" fn dc_get_number_input_callbacks(
         return E_POINTER;
     }
     let st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-    std::ptr::write_unaligned(count, u32::from(st.input_callbacks != 0));
+    std::ptr::write_unaligned(count, u32::from(st.input_callbacks.is_some()));
     S_OK
 }
 
@@ -1112,7 +1069,8 @@ unsafe extern "win64" fn dc_get_number_output_callbacks(
         return E_POINTER;
     }
     let st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-    let n = u32::from(st.output_callbacks != 0) + u32::from(st.output_callbacks_wide != 0);
+    let n = u32::from(st.output_callbacks.is_some())
+        + u32::from(st.output_callbacks_wide.is_some());
     std::ptr::write_unaligned(count, n);
     S_OK
 }
@@ -1129,7 +1087,8 @@ unsafe extern "win64" fn dc_get_number_event_callbacks(
         return E_POINTER;
     }
     let st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-    let n = u32::from(st.event_callbacks != 0) + u32::from(st.event_callbacks_wide != 0);
+    let n = u32::from(st.event_callbacks.is_some())
+        + u32::from(st.event_callbacks_wide.is_some());
     std::ptr::write_unaligned(count, n);
     S_OK
 }
@@ -1300,6 +1259,25 @@ unsafe extern "win64" fn ds_read_virtual(
     S_OK
 }
 
+/// Write memory in the current process via `mach_vm_write` without faulting on unmapped,
+/// read-only, or W^X executable pages.
+fn safe_write(addr: u64, bytes: &[u8]) -> bool {
+    if addr < 0x1000 || bytes.is_empty() {
+        return false;
+    }
+    if addr.checked_add(bytes.len() as u64).is_none() {
+        return false;
+    }
+    let Ok(cnt) = u32::try_from(bytes.len()) else {
+        return false;
+    };
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn mach_vm_write(task: u32, addr: u64, data: usize, count: u32) -> i32;
+    }
+    unsafe { mach_vm_write(mach_task_self_, addr, bytes.as_ptr() as usize, cnt) == 0 }
+}
+
 unsafe extern "win64" fn ds_write_virtual(
     this: *mut c_void,
     offset: u64,
@@ -1332,11 +1310,24 @@ unsafe extern "win64" fn ds_write_virtual(
     if pid != 0 && pid != current_pid() {
         return 0x8007_0005u32 as i32;
     }
-    let mut probe = [0u8; 1];
-    if !crate::crash::safe_read(offset, &mut probe) {
+    // Stage source bytes safely via `safe_read` so overlapping self-process writes never hit UB
+    // and unreadable source pointers fail cleanly without faulting.
+    let mut staging = Vec::new();
+    if staging.try_reserve_exact(buffer_size as usize).is_err() {
+        if !bytes_written.is_null() {
+            std::ptr::write_unaligned(bytes_written, 0);
+        }
+        return E_OUTOFMEMORY;
+    }
+    staging.resize(buffer_size as usize, 0);
+    if !crate::crash::safe_read(buffer as usize as u64, &mut staging)
+        || !safe_write(offset, &staging)
+    {
+        if !bytes_written.is_null() {
+            std::ptr::write_unaligned(bytes_written, 0);
+        }
         return 0x8007_012Bu32 as i32;
     }
-    std::ptr::copy_nonoverlapping(buffer as *const u8, offset as usize as *mut u8, buffer_size as usize);
     if !bytes_written.is_null() {
         std::ptr::write_unaligned(bytes_written, buffer_size);
     }
@@ -1382,9 +1373,9 @@ unsafe extern "win64" fn ds_write_pointers_virtual(
 }
 
 fn dataspaces_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 23]> = OnceLock::new();
+    static V: OnceLock<[usize; 29]> = OnceLock::new();
     register_vtable_once(&V, || {
-        let mut t = [method_not_impl as *const () as usize; 23];
+        let mut t = [method_not_impl as *const () as usize; 29];
         t[0] = ds_qi as *const () as usize;
         t[1] = ds_addref as *const () as usize;
         t[2] = ds_release as *const () as usize;
@@ -2770,9 +2761,9 @@ unsafe extern "win64" fn sys_get_current_process_executable_name(
 }
 
 fn sysobj_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 32]> = OnceLock::new();
+    static V: OnceLock<[usize; 46]> = OnceLock::new();
     register_vtable_once(&V, || {
-        let mut t = [method_not_impl as *const () as usize; 32];
+        let mut t = [method_not_impl as *const () as usize; 46];
         t[0] = sys_qi as *const () as usize;
         t[1] = sys_addref as *const () as usize;
         t[2] = sys_release as *const () as usize;
@@ -3053,6 +3044,233 @@ mod tests {
             assert_eq!(com_call_release(symbols), 2);
             assert_eq!(com_call_release(control), 1);
             assert_eq!(com_call_release(client), 0);
+        }
+    }
+
+    #[test]
+    fn dataspaces2_and_sysobj3_vtable_slots_in_bounds() {
+        unsafe {
+            let mut client: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DebugCreate(&IID_IDebugClient, &mut client), S_OK);
+
+            // IDebugDataSpaces2 has 29 slots (0..28); slot 28 is QueryVirtual.
+            let mut ds2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(client, &IID_IDebugDataSpaces2, &mut ds2), S_OK);
+            let ds2_vtbl = std::ptr::read_unaligned(ds2 as *const *const usize);
+            let query_virtual_fn: unsafe extern "win64" fn(*mut c_void, u64, *mut c_void) -> HRESULT =
+                std::mem::transmute(*ds2_vtbl.add(28));
+            assert_eq!(query_virtual_fn(ds2, 0x1000, std::ptr::null_mut()), E_NOTIMPL);
+
+            // IDebugSystemObjects3 has 46 slots (0..45); slot 45 is GetCurrentSystemServerName.
+            let mut sys3: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(client, &IID_IDebugSystemObjects3, &mut sys3), S_OK);
+            let sys3_vtbl = std::ptr::read_unaligned(sys3 as *const *const usize);
+            let get_srv_name_fn: unsafe extern "win64" fn(*mut c_void, LPSTR, u32, *mut u32) -> HRESULT =
+                std::mem::transmute(*sys3_vtbl.add(45));
+            assert_eq!(
+                get_srv_name_fn(sys3, std::ptr::null_mut(), 0, std::ptr::null_mut()),
+                E_NOTIMPL
+            );
+
+            assert_eq!(com_call_release(sys3), 2);
+            assert_eq!(com_call_release(ds2), 1);
+            assert_eq!(com_call_release(client), 0);
+        }
+    }
+
+    #[test]
+    fn write_virtual_safe_writable_overlap_and_readonly() {
+        unsafe {
+            let mut client: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DebugCreate(&IID_IDebugClient, &mut client), S_OK);
+            let mut control: *mut c_void = std::ptr::null_mut();
+            let mut ds: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(client, &IID_IDebugControl, &mut control), S_OK);
+            assert_eq!(com_call_qi(client, &IID_IDebugDataSpaces, &mut ds), S_OK);
+
+            let pid = current_pid();
+            assert_eq!(dc_attach_process(client, 0, pid, DEBUG_ATTACH_NONINVASIVE), S_OK);
+            assert_eq!(ctl_wait_for_event(control, 0, INFINITE), S_OK);
+
+            // 1. Valid write to writable memory.
+            let mut target = *b"0123456789abcdef";
+            let src = *b"HELLO!";
+            let mut written = 0u32;
+            assert_eq!(
+                ds_write_virtual(
+                    ds,
+                    target.as_mut_ptr() as usize as u64,
+                    src.as_ptr() as *const c_void,
+                    src.len() as u32,
+                    &mut written
+                ),
+                S_OK
+            );
+            assert_eq!(written, 6);
+            assert_eq!(&target[..6], b"HELLO!");
+
+            // 2. Overlapping self-process write must be overlap-safe.
+            let mut overlap = *b"ABCDEFGH";
+            assert_eq!(
+                ds_write_virtual(
+                    ds,
+                    overlap.as_mut_ptr().add(2) as usize as u64,
+                    overlap.as_ptr() as *const c_void,
+                    6,
+                    &mut written
+                ),
+                S_OK
+            );
+            assert_eq!(written, 6);
+            assert_eq!(&overlap, b"ABABCDEF");
+
+            // 3. Read-only (PROT_READ) page must fail cleanly without faulting.
+            let ro_page = libc::mmap(
+                std::ptr::null_mut(),
+                4096,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(ro_page, libc::MAP_FAILED);
+            written = 99;
+            assert_eq!(
+                ds_write_virtual(
+                    ds,
+                    ro_page as usize as u64,
+                    src.as_ptr() as *const c_void,
+                    4,
+                    &mut written
+                ),
+                0x8007_012Bu32 as i32
+            );
+            assert_eq!(written, 0);
+            libc::munmap(ro_page, 4096);
+
+            // 4. Executable (W^X RX) code page must fail cleanly without faulting.
+            assert_eq!(
+                ds_write_virtual(
+                    ds,
+                    ds_write_virtual as *const () as usize as u64,
+                    src.as_ptr() as *const c_void,
+                    4,
+                    &mut written
+                ),
+                0x8007_012Bu32 as i32
+            );
+            assert_eq!(written, 0);
+
+            // 5. Unmapped address must fail cleanly without faulting.
+            assert_eq!(
+                ds_write_virtual(ds, 0x0000_0000_DEAD_0000, src.as_ptr() as *const c_void, 4, &mut written),
+                0x8007_012Bu32 as i32
+            );
+
+            assert_eq!(dc_detach_processes(client), S_OK);
+            assert_eq!(com_call_release(ds), 2);
+            assert_eq!(com_call_release(control), 1);
+            assert_eq!(com_call_release(client), 0);
+        }
+    }
+
+    #[repr(C)]
+    struct MockCallback {
+        vtbl: *const usize,
+        refs: AtomicU32,
+        drops: Arc<AtomicU32>,
+    }
+
+    unsafe extern "win64" fn mock_cb_qi(
+        _this: *mut MockCallback,
+        _riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        write_null_out(ppv);
+        E_NOINTERFACE
+    }
+
+    unsafe extern "win64" fn mock_cb_addref(this: *mut MockCallback) -> u32 {
+        (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    unsafe extern "win64" fn mock_cb_release(this: *mut MockCallback) -> u32 {
+        let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            let boxed = Box::from_raw(this);
+            boxed.drops.fetch_add(1, Ordering::AcqRel);
+            0
+        } else {
+            prev - 1
+        }
+    }
+
+    fn mock_cb_vtbl() -> *const usize {
+        static V: OnceLock<[usize; 3]> = OnceLock::new();
+        register_vtable_once(&V, || {
+            [
+                mock_cb_qi as *const () as usize,
+                mock_cb_addref as *const () as usize,
+                mock_cb_release as *const () as usize,
+            ]
+        })
+    }
+
+    fn new_mock_cb(drops: Arc<AtomicU32>) -> *mut c_void {
+        Box::into_raw(Box::new(MockCallback {
+            vtbl: mock_cb_vtbl(),
+            refs: AtomicU32::new(1),
+            drops,
+        })) as *mut c_void
+    }
+
+    #[test]
+    fn retained_callbacks_refcount_and_concurrent_get_set() {
+        unsafe {
+            let mut client: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DebugCreate(&IID_IDebugClient, &mut client), S_OK);
+
+            // Single-threaded refcount lifecycle check.
+            let drops = Arc::new(AtomicU32::new(0));
+            let cb = new_mock_cb(Arc::clone(&drops));
+            assert_eq!(dc_set_output_callbacks(client, cb), S_OK);
+            // Release caller's own ref; client now holds the sole reference via RetainedCom.
+            assert_eq!(com_call_release(cb), 1);
+            assert_eq!(drops.load(Ordering::Acquire), 0);
+
+            let mut got: *mut c_void = std::ptr::null_mut();
+            assert_eq!(dc_get_output_callbacks(client, &mut got), S_OK);
+            assert_eq!(got, cb);
+            assert_eq!(com_call_release(got), 1);
+
+            // Concurrent Get/Set race stress test (must never UAF when setters drop old callbacks).
+            let client_addr = client as usize;
+            let drops_c = Arc::clone(&drops);
+            let setter = std::thread::spawn(move || {
+                let cli = client_addr as *mut c_void;
+                for _ in 0..200 {
+                    let fresh = new_mock_cb(Arc::clone(&drops_c));
+                    assert_eq!(dc_set_output_callbacks(cli, fresh), S_OK);
+                    com_call_release(fresh);
+                    assert_eq!(dc_set_output_callbacks(cli, std::ptr::null_mut()), S_OK);
+                }
+            });
+            let getter = std::thread::spawn(move || {
+                let cli = client_addr as *mut c_void;
+                for _ in 0..400 {
+                    let mut p: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(dc_get_output_callbacks(cli, &mut p), S_OK);
+                    if !p.is_null() {
+                        com_call_release(p);
+                    }
+                }
+            });
+            setter.join().unwrap();
+            getter.join().unwrap();
+
+            assert_eq!(com_call_release(client), 0);
+            // Initial 1 + 200 fresh callbacks must all have been released cleanly to 0.
+            assert_eq!(drops.load(Ordering::Acquire), 201);
         }
     }
 }

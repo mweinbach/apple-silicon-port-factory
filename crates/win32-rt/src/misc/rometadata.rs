@@ -211,14 +211,13 @@ fn parse_scope_bytes(bytes: &[u8], scope_name: String) -> Result<ParsedScope, HR
                 let mut rpos = 24usize;
                 for tid in 0..64usize {
                     if (valid & (1u64 << tid)) != 0 {
-                        if let Some(cnt) = le_u32(slice, rpos) {
-                            table_counts[tid] = cnt;
-                            rpos += 4;
-                        }
+                        let cnt = le_u32(slice, rpos).ok_or(CLDB_E_FILE_CORRUPT)?;
+                        table_counts[tid] = cnt;
+                        rpos += 4;
                     }
                 }
                 // Walk tables 0x00 (Module), 0x01 (TypeRef), 0x02 (TypeDef) to collect
-                // TypeRef.ResolutionScope and TypeDef.Flags.
+                // TypeRef.ResolutionScope and TypeDef.Flags, rejecting truncated/overflowing streams.
                 let mod_row = 2 + str_sz + 3 * guid_sz;
                 let rs_max = table_counts[0x00]
                     .max(table_counts[0x1A])
@@ -232,15 +231,27 @@ fn parse_scope_bytes(bytes: &[u8], scope_name: String) -> Result<ParsedScope, HR
                 let field_sz = if table_counts[0x04] >= (1 << 16) { 4usize } else { 2 };
                 let method_sz = if table_counts[0x06] >= (1 << 16) { 4usize } else { 2 };
 
-                if let Some(skip) = (table_counts[0x00] as usize).checked_mul(mod_row) {
-                    rpos = rpos.saturating_add(skip);
-                }
+                let mod_bytes = (table_counts[0x00] as usize)
+                    .checked_mul(mod_row)
+                    .ok_or(CLDB_E_FILE_CORRUPT)?;
+                rpos = rpos
+                    .checked_add(mod_bytes)
+                    .filter(|&e| e <= slice.len())
+                    .ok_or(CLDB_E_FILE_CORRUPT)?;
+
                 let tr_row = rs_sz + 2 * str_sz;
-                for _ in 0..table_counts[0x01] {
+                let tr_count = table_counts[0x01] as usize;
+                let tr_bytes = tr_count.checked_mul(tr_row).ok_or(CLDB_E_FILE_CORRUPT)?;
+                let tr_end = rpos
+                    .checked_add(tr_bytes)
+                    .filter(|&e| e <= slice.len())
+                    .ok_or(CLDB_E_FILE_CORRUPT)?;
+                typeref_res_scopes.reserve(tr_count);
+                for _ in 0..tr_count {
                     let coded = if rs_sz == 4 {
-                        le_u32(slice, rpos).unwrap_or(0)
+                        le_u32(slice, rpos).ok_or(CLDB_E_FILE_CORRUPT)?
                     } else {
-                        le_u16(slice, rpos).unwrap_or(0) as u32
+                        le_u16(slice, rpos).ok_or(CLDB_E_FILE_CORRUPT)? as u32
                     };
                     let tok = if coded == 0 {
                         0
@@ -254,13 +265,23 @@ fn parse_scope_bytes(bytes: &[u8], scope_name: String) -> Result<ParsedScope, HR
                         (tbl << 24) | (coded >> 2)
                     };
                     typeref_res_scopes.push(tok);
-                    rpos = rpos.saturating_add(tr_row);
+                    rpos += tr_row;
                 }
+                debug_assert_eq!(rpos, tr_end);
+
                 let td_row = 4 + 2 * str_sz + tdor_sz + field_sz + method_sz;
-                for _ in 0..table_counts[0x02] {
-                    typedef_flags.push(le_u32(slice, rpos).unwrap_or(0));
-                    rpos = rpos.saturating_add(td_row);
+                let td_count = table_counts[0x02] as usize;
+                let td_bytes = td_count.checked_mul(td_row).ok_or(CLDB_E_FILE_CORRUPT)?;
+                let td_end = rpos
+                    .checked_add(td_bytes)
+                    .filter(|&e| e <= slice.len())
+                    .ok_or(CLDB_E_FILE_CORRUPT)?;
+                typedef_flags.reserve(td_count);
+                for _ in 0..td_count {
+                    typedef_flags.push(le_u32(slice, rpos).ok_or(CLDB_E_FILE_CORRUPT)?);
+                    rpos += td_row;
                 }
+                debug_assert_eq!(rpos, td_end);
             }
             _ => {}
         }
@@ -1278,7 +1299,7 @@ fn tables_vtbl() -> *const usize {
     })
 }
 
-// --- IMetaDataAssemblyImport (18 slots) ---
+// --- IMetaDataAssemblyImport (17 slots) ---
 
 unsafe extern "win64" fn asm_qi(
     p: *mut c_void,
@@ -1358,14 +1379,14 @@ unsafe extern "win64" fn asm_get_assembly_from_scope(
 }
 
 fn asm_import_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 18]> = OnceLock::new();
+    static V: OnceLock<[usize; 17]> = OnceLock::new();
     register_vtable_once(&V, || {
-        let mut t = [md_not_impl as *const () as usize; 18];
+        let mut t = [md_not_impl as *const () as usize; 17];
         t[0] = asm_qi as *const () as usize;
         t[1] = asm_addref as *const () as usize;
         t[2] = asm_release as *const () as usize;
         t[3] = asm_get_assembly_props as *const () as usize;
-        t[13] = asm_get_assembly_from_scope as *const () as usize;
+        t[12] = asm_get_assembly_from_scope as *const () as usize;
         t
     })
 }
@@ -1720,16 +1741,47 @@ mod tests {
             assert_eq!(tr_scope, 0x2300_0001);
             assert_eq!(read_wide_z(tr_name.as_ptr(), 64), "System.Object");
 
-            // QueryInterface for IMetaDataAssemblyImport.
+            // QueryInterface for IMetaDataAssemblyImport and dispatch via COM vtable slots.
             let mut asm: *mut c_void = std::ptr::null_mut();
             assert_eq!(com_call_qi(imp, &IID_IMetaDataAssemblyImport, &mut asm), S_OK);
+            let asm_vtbl = std::ptr::read_unaligned(asm as *const *const usize);
+            let get_asm_from_scope_fn: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT =
+                std::mem::transmute(*asm_vtbl.add(12));
             let mut atk = 0u32;
-            assert_eq!(asm_get_assembly_from_scope(asm, &mut atk), S_OK);
+            assert_eq!(get_asm_from_scope_fn(asm, &mut atk), S_OK);
             assert_eq!(atk, 0x2000_0001);
+
+            // Slot 13 is FindExportedTypeByName (unimplemented): must return E_NOTIMPL
+            // and must not overwrite the read-only szName pointer.
+            let find_exported_fn: unsafe extern "win64" fn(
+                *mut c_void,
+                LPCWSTR,
+                u32,
+                *mut u32,
+            ) -> HRESULT = std::mem::transmute(*asm_vtbl.add(13));
+            let ro_name = to_wide_z("Exported.Foo");
+            let orig_word = ro_name[0];
+            let mut exp_tok = 0u32;
+            assert_eq!(find_exported_fn(asm, ro_name.as_ptr(), 0, &mut exp_tok), E_NOTIMPL);
+            assert_eq!(ro_name[0], orig_word);
+
+            // Slot 3 is GetAssemblyProps.
+            let get_asm_props_fn: unsafe extern "win64" fn(
+                *mut c_void,
+                u32,
+                *mut *const c_void,
+                *mut u32,
+                *mut u32,
+                LPWSTR,
+                u32,
+                *mut u32,
+                *mut c_void,
+                *mut u32,
+            ) -> HRESULT = std::mem::transmute(*asm_vtbl.add(3));
             let mut aname = [0u16; 64];
             let mut alen = 0u32;
             assert_eq!(
-                asm_get_assembly_props(
+                get_asm_props_fn(
                     asm,
                     atk,
                     std::ptr::null_mut(),
@@ -1748,6 +1800,66 @@ mod tests {
             assert_eq!(com_call_release(asm), 2);
             assert_eq!(com_call_release(tbl), 1);
             assert_eq!(com_call_release(imp), 0);
+            assert_eq!(com_call_release(disp), 0);
+        }
+    }
+
+    #[test]
+    fn truncated_tilde_table_counts_rejected_without_oom() {
+        // Build a minimal BSJB metadata blob with a #~ stream claiming 0xFFFF_FFFF TypeRef rows.
+        let mut blob = Vec::<u8>::new();
+        blob.extend_from_slice(b"BSJB");
+        blob.extend_from_slice(&1u16.to_le_bytes()); // MajorVersion
+        blob.extend_from_slice(&1u16.to_le_bytes()); // MinorVersion
+        blob.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+        let ver = b"v4.0.30319\0\0";
+        blob.extend_from_slice(&(ver.len() as u32).to_le_bytes());
+        blob.extend_from_slice(ver);
+        blob.extend_from_slice(&0u16.to_le_bytes()); // Flags
+        blob.extend_from_slice(&1u16.to_le_bytes()); // 1 stream: #~
+
+        // Stream header for "#~\0\0" (12 bytes: offset, size, name)
+        let stream_off = (blob.len() + 12) as u32;
+        let mut tilde = Vec::<u8>::new();
+        tilde.extend_from_slice(&0u32.to_le_bytes()); // Reserved
+        tilde.push(2); // Major
+        tilde.push(0); // Minor
+        tilde.push(0); // HeapSizes
+        tilde.push(1); // Reserved
+        let valid: u64 = (1u64 << 0x01) | (1u64 << 0x02); // TypeRef + TypeDef
+        tilde.extend_from_slice(&valid.to_le_bytes());
+        tilde.extend_from_slice(&0u64.to_le_bytes()); // Sorted
+        tilde.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // huge TypeRef count
+        tilde.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // huge TypeDef count
+
+        blob.extend_from_slice(&stream_off.to_le_bytes());
+        blob.extend_from_slice(&(tilde.len() as u32).to_le_bytes());
+        blob.extend_from_slice(b"#~\0\0");
+        blob.extend_from_slice(&tilde);
+
+        unsafe {
+            let mut disp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                MetaDataGetDispenser(
+                    &CLSID_CorMetaDataDispenser,
+                    &IID_IMetaDataDispenserEx,
+                    &mut disp
+                ),
+                S_OK
+            );
+            let mut imp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                disp_open_scope_on_memory(
+                    disp as *mut ComObj<DispenserInner>,
+                    blob.as_ptr() as *const c_void,
+                    blob.len() as u32,
+                    0,
+                    &IID_IMetaDataImport2,
+                    &mut imp
+                ),
+                CLDB_E_FILE_CORRUPT
+            );
+            assert!(imp.is_null());
             assert_eq!(com_call_release(disp), 0);
         }
     }
