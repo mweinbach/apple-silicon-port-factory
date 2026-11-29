@@ -8,6 +8,7 @@ use crate::misc::gdi32::{self, SIZE, TEXTMETRICW};
 use crate::strings;
 use crate::types::*;
 use crate::user32::RECT;
+use crate::va::win64_varargs_thunk;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::OnceLock;
@@ -1772,6 +1773,8 @@ pub unsafe extern "win64" fn ScriptShape(
     S_OK
 }
 
+// Stack integer args from arg 9 onward are widened to 8-byte `isize` so Apple Darwin
+// AAPCS64 stack argument layout matches Win64 8-byte qword slots (see `win32-rt/src/lib.rs`).
 pub unsafe extern "win64" fn ScriptShapeOpenType(
     hdc: usize,
     psc: *mut *mut c_void,
@@ -1782,14 +1785,16 @@ pub unsafe extern "win64" fn ScriptShapeOpenType(
     _rp_range_props: *const *const c_void,
     _c_ranges: i32,
     chars: LPCWSTR,
-    c_chars: i32,
-    c_max_glyphs: i32,
+    c_chars: isize,
+    c_max_glyphs: isize,
     log_clust: *mut u16,
     p_char_props: *mut SCRIPT_CHARPROP,
     out_glyphs: *mut u16,
     out_glyph_props: *mut SCRIPT_GLYPHPROP,
     pc_glyphs: *mut i32,
 ) -> HRESULT {
+    let c_chars = c_chars as i32;
+    let c_max_glyphs = c_max_glyphs as i32;
     if chars.is_null()
         || psa.is_null()
         || log_clust.is_null()
@@ -1868,26 +1873,31 @@ pub unsafe extern "win64" fn ScriptPlace(
     S_OK
 }
 
-pub unsafe extern "win64" fn ScriptPlaceOpenType(
-    hdc: usize,
-    psc: *mut *mut c_void,
-    psa: *mut SCRIPT_ANALYSIS,
-    _tag_script: u32,
-    _tag_lang_sys: u32,
-    _rc_range_chars: *const i32,
-    _rp_range_props: *const *const c_void,
-    _c_ranges: i32,
-    _chars: LPCWSTR,
-    _log_clust: *const u16,
-    _p_char_props: *const SCRIPT_CHARPROP,
-    _c_chars: i32,
-    glyphs: *const u16,
-    p_glyph_props: *const SCRIPT_GLYPHPROP,
-    c_glyphs: i32,
-    pi_advance: *mut i32,
-    p_goffset: *mut GOFFSET,
-    p_abc: *mut ABC,
-) -> HRESULT {
+// `ScriptPlaceOpenType` takes 18 Win64 arguments, which exceeds `host_call_asm`'s
+// 16-argument forwarding cap on ARM64 (where `[sp+0x40]/[sp+0x48]` hold saved `x19`/`x20`).
+// Route through `win64_varargs_thunk!` so all 18 Win64 qword slots are read directly from
+// the guest's contiguous Win64 argument area via `crate::incoming_rsp()`.
+win64_varargs_thunk!(ScriptPlaceOpenType => script_place_open_type_impl);
+
+unsafe extern "win64" fn script_place_open_type_impl(args: *const u64) -> HRESULT {
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let (rsp_lo, rsp_hi) = crate::incoming_rsp();
+        if rsp_lo == 0 || args as u64 != rsp_lo || rsp_hi.saturating_sub(rsp_lo) < 18 * 8 {
+            return E_INVALIDARG;
+        }
+    }
+    let hdc = std::ptr::read_unaligned(args.add(0)) as usize;
+    let psc = std::ptr::read_unaligned(args.add(1)) as usize as *mut *mut c_void;
+    let psa = std::ptr::read_unaligned(args.add(2)) as usize as *mut SCRIPT_ANALYSIS;
+    // args[3..=11]: tagScript, tagLangSys, rcRangeChars, rpRangeProperties, cRanges,
+    //               pwcChars, pwLogClust, pCharProps, cChars
+    let glyphs = std::ptr::read_unaligned(args.add(12)) as usize as *const u16;
+    let p_glyph_props = std::ptr::read_unaligned(args.add(13)) as usize as *const SCRIPT_GLYPHPROP;
+    let c_glyphs = std::ptr::read_unaligned(args.add(14)) as i32;
+    let pi_advance = std::ptr::read_unaligned(args.add(15)) as usize as *mut i32;
+    let p_goffset = std::ptr::read_unaligned(args.add(16)) as usize as *mut GOFFSET;
+    let p_abc = std::ptr::read_unaligned(args.add(17)) as usize as *mut ABC;
     if glyphs.is_null() || p_glyph_props.is_null() || pi_advance.is_null() || c_glyphs < 0 {
         return E_INVALIDARG;
     }
@@ -1922,7 +1932,7 @@ pub unsafe extern "win64" fn ScriptCPtoX(
     let advances: Vec<i32> = (0..c_glyphs as usize).map(|i| pi_advance.add(i).read_unaligned()).collect();
     let (spans, total_w) = compute_cluster_spans(c_chars as usize, c_glyphs as usize, &log_clust, &advances, rtl);
 
-    let cp = i_cp + if f_trailing != FALSE { 1 } else { 0 };
+    let cp = if f_trailing != FALSE { i_cp.saturating_add(1) } else { i_cp };
     if cp <= 0 {
         pi_x.write_unaligned(if rtl { total_w } else { 0 });
         return S_OK;
@@ -2187,13 +2197,14 @@ pub unsafe extern "win64" fn ScriptTextOut(
     _lprc: *const RECT,
     _psa: *const SCRIPT_ANALYSIS,
     _pwc_reserved: LPCWSTR,
-    _i_reserved: i32,
+    _i_reserved: isize,
     pw_glyphs: *const u16,
-    c_glyphs: i32,
+    c_glyphs: isize,
     _pi_advance: *const i32,
     _pi_justify: *const i32,
     _p_goffset: *const GOFFSET,
 ) -> HRESULT {
+    let c_glyphs = c_glyphs as i32;
     if hdc == 0 || psc.is_null() || pw_glyphs.is_null() || c_glyphs < 0 {
         return E_INVALIDARG;
     }
@@ -2309,7 +2320,9 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
         let end = raw_items.get(idx + 1).map(|x| x.0).unwrap_or(chars.len());
         let run_chars = &chars[start..end];
         let mut sa_mut = sa;
-        let max_g = (c_glyphs as usize).max(run_chars.len() * 2 + 16);
+        let min_g = run_chars.len().saturating_mul(2).saturating_add(16);
+        let hint_g = (c_glyphs.max(0) as usize).min(min_g.saturating_add(4096));
+        let max_g = hint_g.max(min_g);
         let mut glyphs = vec![0u16; max_g];
         let mut log_clust = vec![0u16; run_chars.len()];
         let mut visattr = vec![SCRIPT_VISATTR::default(); max_g];
@@ -2399,7 +2412,7 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
     if (dw_flags & (SSA_CLIP | SSA_FIT)) != 0 && i_req_width > 0 && total_w > i_req_width {
         let mut acc = 0i32;
         let mut fit = 0i32;
-        for run in &runs {
+        'fit_loop: for run in &runs {
             let mut ldx = vec![0i32; run.char_len];
             let _ = ScriptGetLogicalWidths(
                 &run.item.a,
@@ -2411,10 +2424,10 @@ pub unsafe extern "win64" fn ScriptStringAnalyse(
                 ldx.as_mut_ptr(),
             );
             for w in ldx {
-                if acc + w > i_req_width {
-                    break;
+                if acc.saturating_add(w) > i_req_width {
+                    break 'fit_loop;
                 }
-                acc += w;
+                acc = acc.saturating_add(w);
                 fit += 1;
             }
         }
@@ -2667,7 +2680,7 @@ pub unsafe extern "win64" fn ScriptStringOut(
             std::ptr::null(),
             0,
             run.glyphs.as_ptr(),
-            run.glyphs.len() as i32,
+            run.glyphs.len() as isize,
             run.advances.as_ptr(),
             std::ptr::null(),
             run.goffsets.as_ptr(),
@@ -2825,11 +2838,12 @@ pub unsafe extern "win64" fn ScriptPositionSingleGlyph(
     _tag_feature: u32,
     _l_parameter: i32,
     w_glyph_id: u16,
-    i_advance: i32,
+    i_advance: isize,
     g_offset_packed: u64,
     pi_out_advance: *mut i32,
     p_out_goffset: *mut GOFFSET,
 ) -> HRESULT {
+    let i_advance = i_advance as i32;
     if pi_out_advance.is_null() || p_out_goffset.is_null() {
         return E_INVALIDARG;
     }
@@ -3090,7 +3104,8 @@ mod tests {
             assert_eq!(mapped[3], b']' as u16);
             assert_eq!(mapped[5], b'[' as u16);
 
-            // ScriptShapeOpenType + ScriptPlaceOpenType + ScriptJustify.
+            // ScriptShapeOpenType (including widened 8-byte stack args with dirty upper 32 bits)
+            // + ScriptPlaceOpenType (18-arg Win64 varargs thunk) + ScriptJustify.
             let text: Vec<u16> = "a b c".encode_utf16().collect();
             let mut sa = SCRIPT_ANALYSIS::default();
             sa.set_script(SCRIPT_LATIN);
@@ -3099,29 +3114,93 @@ mod tests {
             let mut g = [0u16; 8];
             let mut gprops = [SCRIPT_GLYPHPROP::default(); 8];
             let mut ng = 0i32;
+            let dirty_5 = ((0xDEAD_BEEFu64 << 32) | 5u64) as isize;
+            let dirty_8 = ((0xCAFE_BABEu64 << 32) | 8u64) as isize;
             assert_eq!(
                 ScriptShapeOpenType(
                     hdc, &mut sc, &mut sa, ot_tag(b"latn"), ot_tag(b"dflt"),
                     std::ptr::null(), std::ptr::null(), 0,
-                    text.as_ptr(), 5, 8, lc.as_mut_ptr(), cprops.as_mut_ptr(),
+                    text.as_ptr(), dirty_5, dirty_8, lc.as_mut_ptr(), cprops.as_mut_ptr(),
                     g.as_mut_ptr(), gprops.as_mut_ptr(), &mut ng,
                 ),
                 S_OK
             );
             assert_eq!(ng, 5);
             let mut adv = [0i32; 5];
-            let mut goff = [GOFFSET::default(); 5];
+            let mut goff = [GOFFSET { du: 99, dv: 99 }; 5];
             let mut abc = ABC::default();
-            assert_eq!(
-                ScriptPlaceOpenType(
-                    hdc, &mut sc, &mut sa, ot_tag(b"latn"), ot_tag(b"dflt"),
-                    std::ptr::null(), std::ptr::null(), 0,
-                    text.as_ptr(), lc.as_ptr(), cprops.as_ptr(), 5,
-                    g.as_ptr(), gprops.as_ptr(), ng,
-                    adv.as_mut_ptr(), goff.as_mut_ptr(), &mut abc,
-                ),
-                S_OK
-            );
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static TEST_USP_RSP_LO: AtomicU64 = AtomicU64::new(0);
+                static TEST_USP_RSP_HI: AtomicU64 = AtomicU64::new(0);
+                fn test_usp_rsp() -> (u64, u64) {
+                    (TEST_USP_RSP_LO.load(Ordering::Acquire), TEST_USP_RSP_HI.load(Ordering::Acquire))
+                }
+                // Without incoming_rsp, calling the 18-arg thunk safely returns E_INVALIDARG.
+                TEST_USP_RSP_LO.store(0, Ordering::Release);
+                TEST_USP_RSP_HI.store(0, Ordering::Release);
+                crate::set_incoming_rsp_reader(test_usp_rsp);
+                assert_eq!(
+                    ScriptPlaceOpenType(
+                        hdc as u64, &mut sc as *mut _ as u64, &mut sa as *mut _ as u64,
+                        ot_tag(b"latn") as u64, 0, 0, 0, 0, 0, 0, 0, 0,
+                    ),
+                    E_INVALIDARG
+                );
+                // Full 18-slot Win64 guest stack frame (args 0..3 homed into [0..4], args 4..17 in [4..18]).
+                let mut stack = [0u64; 24];
+                stack[4] = ot_tag(b"dflt") as u64;
+                stack[8] = text.as_ptr() as u64;
+                stack[9] = lc.as_ptr() as u64;
+                stack[10] = cprops.as_ptr() as u64;
+                stack[11] = 5;
+                stack[12] = g.as_ptr() as u64;
+                stack[13] = gprops.as_ptr() as u64;
+                stack[14] = ng as u64;
+                stack[15] = adv.as_mut_ptr() as u64;
+                stack[16] = goff.as_mut_ptr() as u64;
+                stack[17] = &mut abc as *mut _ as u64;
+                let lo = stack.as_ptr() as u64;
+                TEST_USP_RSP_LO.store(lo, Ordering::Release);
+                TEST_USP_RSP_HI.store(lo + (stack.len() * 8) as u64, Ordering::Release);
+                let hr = ScriptPlaceOpenType(
+                    hdc as u64, &mut sc as *mut _ as u64, &mut sa as *mut _ as u64,
+                    ot_tag(b"latn") as u64, stack[4], 0, 0, 0,
+                    stack[8], stack[9], stack[10], stack[11],
+                );
+                TEST_USP_RSP_LO.store(0, Ordering::Release);
+                TEST_USP_RSP_HI.store(0, Ordering::Release);
+                assert_eq!(hr, S_OK);
+                assert_eq!(goff[0], GOFFSET { du: 0, dv: 0 });
+                assert_eq!(abc.abc_b as i32, adv.iter().sum::<i32>());
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                let args: [u64; 18] = [
+                    hdc as u64,
+                    &mut sc as *mut _ as u64,
+                    &mut sa as *mut _ as u64,
+                    ot_tag(b"latn") as u64,
+                    ot_tag(b"dflt") as u64,
+                    0,
+                    0,
+                    0,
+                    text.as_ptr() as u64,
+                    lc.as_ptr() as u64,
+                    cprops.as_ptr() as u64,
+                    5,
+                    g.as_ptr() as u64,
+                    gprops.as_ptr() as u64,
+                    ng as u64,
+                    adv.as_mut_ptr() as u64,
+                    goff.as_mut_ptr() as u64,
+                    &mut abc as *mut _ as u64,
+                ];
+                assert_eq!(script_place_open_type_impl(args.as_ptr()), S_OK);
+                assert_eq!(goff[0], GOFFSET { du: 0, dv: 0 });
+                assert_eq!(abc.abc_b as i32, adv.iter().sum::<i32>());
+            }
             let vis: Vec<SCRIPT_VISATTR> = gprops[..5].iter().map(|p| p.sva).collect();
             let mut just = [0i32; 5];
             assert_eq!(ScriptJustify(vis.as_ptr(), adv.as_ptr(), 5, 20, 0, just.as_mut_ptr()), S_OK);
@@ -3144,6 +3223,39 @@ mod tests {
             assert_eq!(ScriptCPtoX(0, FALSE, 3, 3, rtl_lc.as_ptr(), rtl_vis.as_ptr(), rtl_adv.as_ptr(), &sa_rtl, &mut x_lead0), S_OK);
             assert_eq!(ScriptCPtoX(0, TRUE, 3, 3, rtl_lc.as_ptr(), rtl_vis.as_ptr(), rtl_adv.as_ptr(), &sa_rtl, &mut x_trail0), S_OK);
             assert_eq!((x_lead0, x_trail0), (30, 20));
+            // i_cp == i32::MAX with f_trailing = TRUE must saturate without overflowing.
+            let mut x_max = -1i32;
+            assert_eq!(ScriptCPtoX(i32::MAX, TRUE, 3, 3, rtl_lc.as_ptr(), rtl_vis.as_ptr(), rtl_adv.as_ptr(), &sa_rtl, &mut x_max), S_OK);
+            assert_eq!(x_max, 0);
+
+            // ScriptStringAnalyse: negative c_glyphs must clamp safely, and multi-run SSA_CLIP
+            // must break out of the outer run loop once width is exceeded.
+            let multi: Vec<u16> = "AB\u{05D0}i".encode_utf16().collect();
+            let custom_dx = [20i32, 20, 5, 5];
+            let mut ssa_clip: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                ScriptStringAnalyse(
+                    hdc,
+                    multi.as_ptr() as *const c_void,
+                    multi.len() as i32,
+                    -7,
+                    -1,
+                    SSA_GLYPHS | SSA_CLIP,
+                    30,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    custom_dx.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut ssa_clip,
+                ),
+                S_OK
+            );
+            // First char width=20 fits; second char width=20 exceeds 30 -> clip must stop at 1,
+            // NOT pick up narrow width=5 chars from the subsequent Hebrew/Latin runs.
+            assert_eq!(*ScriptString_pcOutChars(ssa_clip), 1);
+            assert_eq!((*ScriptString_pSize(ssa_clip)).cx, 20);
+            assert_eq!(ScriptStringFree(&mut ssa_clip), S_OK);
 
             let (mut cp, mut tr) = (0i32, 0i32);
             assert_eq!(ScriptXtoCP(28, 3, 3, rtl_lc.as_ptr(), rtl_vis.as_ptr(), rtl_adv.as_ptr(), &sa_rtl, &mut cp, &mut tr), S_OK);

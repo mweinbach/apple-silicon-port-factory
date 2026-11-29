@@ -335,20 +335,13 @@ struct AnimatableProp {
 }
 
 impl AnimatableProp {
-    fn set_scalar(&mut self, v: f32) {
+    fn set_scalar(&mut self, v: f32) -> Option<ComPtr> {
         self.value = v;
-        self.anim = None;
+        self.anim.take()
     }
 
-    unsafe fn set_anim(&mut self, p: *mut c_void) -> HRESULT {
-        if p.is_null() {
-            return E_INVALIDARG;
-        }
-        let Some(cp) = ComPtr::retain(p) else {
-            return E_INVALIDARG;
-        };
-        self.anim = Some(cp);
-        S_OK
+    fn set_anim(&mut self, cp: ComPtr) -> Option<ComPtr> {
+        self.anim.replace(cp)
     }
 }
 
@@ -380,25 +373,38 @@ unsafe extern "win64" fn xform_qi(
 }
 
 unsafe fn xform_set_prop_anim(this: PTransform, idx: usize, anim: *mut c_void) -> HRESULT {
-    if this.is_null() {
+    if this.is_null() || anim.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(p) = st.props.get_mut(idx) else {
+    let Some(cp) = ComPtr::retain(anim) else {
         return E_INVALIDARG;
     };
-    p.set_anim(anim)
+    let mut incoming = Some(cp);
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = st.props.get_mut(idx) else {
+            drop(st);
+            drop(incoming);
+            return E_INVALIDARG;
+        };
+        p.set_anim(incoming.take().unwrap())
+    };
+    drop(old);
+    S_OK
 }
 
 unsafe fn xform_set_prop_f32(this: PTransform, idx: usize, val: f32) -> HRESULT {
     if this.is_null() || !val.is_finite() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(p) = st.props.get_mut(idx) else {
-        return E_INVALIDARG;
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(p) = st.props.get_mut(idx) else {
+            return E_INVALIDARG;
+        };
+        p.set_scalar(val)
     };
-    p.set_scalar(val);
+    drop(old);
     S_OK
 }
 
@@ -521,7 +527,11 @@ unsafe extern "win64" fn effect_group_set_transform3d(
         return E_INVALIDARG;
     }
     let retained = if xform.is_null() { None } else { ComPtr::retain(xform) };
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).extra_transform = retained;
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut st.extra_transform, retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -772,12 +782,16 @@ unsafe extern "win64" fn filter_set_input(
     if this.is_null() || index > 16 {
         return E_INVALIDARG;
     }
-    let mut ins = ComObj::inner(this).inputs.lock().unwrap_or_else(|e| e.into_inner());
-    let idx = index as usize;
-    if ins.len() <= idx {
-        ins.resize_with(idx + 1, || None);
-    }
-    ins[idx] = if input.is_null() { None } else { ComPtr::retain(input) };
+    let retained = if input.is_null() { None } else { ComPtr::retain(input) };
+    let old = {
+        let mut ins = ComObj::inner(this).inputs.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = index as usize;
+        if ins.len() <= idx {
+            ins.resize_with(idx + 1, || None);
+        }
+        std::mem::replace(&mut ins[idx], retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -1414,15 +1428,18 @@ unsafe extern "win64" fn vis_qi(
 
 // Slot 3: SetOffsetX(IDCompositionAnimation*)  [MSVC reversed overload #2]
 unsafe extern "win64" fn vis_set_offset_x_anim(this: PVisual, anim: *mut c_void) -> HRESULT {
-    if this.is_null() {
+    if this.is_null() || anim.is_null() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .offset_x
-        .set_anim(anim)
+    let Some(cp) = ComPtr::retain(anim) else {
+        return E_INVALIDARG;
+    };
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        st.offset_x.set_anim(cp)
+    };
+    drop(old);
+    S_OK
 }
 
 // Slot 4: SetOffsetX(float)  [MSVC reversed overload #1]
@@ -1430,27 +1447,29 @@ unsafe extern "win64" fn vis_set_offset_x_f32(this: PVisual, offset_x: f32) -> H
     if this.is_null() || !offset_x.is_finite() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .offset_x
-        .set_scalar(offset_x);
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        st.offset_x.set_scalar(offset_x)
+    };
+    drop(old);
     S_OK
 }
 crate::win64_bridge!(fn vis_set_offset_x_f32(PVisual, f32) -> HRESULT);
 
 // Slot 5: SetOffsetY(IDCompositionAnimation*)
 unsafe extern "win64" fn vis_set_offset_y_anim(this: PVisual, anim: *mut c_void) -> HRESULT {
-    if this.is_null() {
+    if this.is_null() || anim.is_null() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .offset_y
-        .set_anim(anim)
+    let Some(cp) = ComPtr::retain(anim) else {
+        return E_INVALIDARG;
+    };
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        st.offset_y.set_anim(cp)
+    };
+    drop(old);
+    S_OK
 }
 
 // Slot 6: SetOffsetY(float)
@@ -1458,12 +1477,11 @@ unsafe extern "win64" fn vis_set_offset_y_f32(this: PVisual, offset_y: f32) -> H
     if this.is_null() || !offset_y.is_finite() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this)
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .offset_y
-        .set_scalar(offset_y);
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        st.offset_y.set_scalar(offset_y)
+    };
+    drop(old);
     S_OK
 }
 crate::win64_bridge!(fn vis_set_offset_y_f32(PVisual, f32) -> HRESULT);
@@ -1473,8 +1491,12 @@ unsafe extern "win64" fn vis_set_transform_obj(this: PVisual, xform: *mut c_void
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    st.transform_obj = if xform.is_null() { None } else { ComPtr::retain(xform) };
+    let retained = if xform.is_null() { None } else { ComPtr::retain(xform) };
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut st.transform_obj, retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -1486,9 +1508,13 @@ unsafe extern "win64" fn vis_set_transform_mat(
     if this.is_null() || matrix.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    st.transform_matrix = matrix.read_unaligned();
-    st.transform_obj = None;
+    let m = matrix.read_unaligned();
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        st.transform_matrix = m;
+        st.transform_obj.take()
+    };
+    drop(old);
     S_OK
 }
 
@@ -1497,8 +1523,12 @@ unsafe extern "win64" fn vis_set_transform_parent(this: PVisual, parent: *mut c_
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    st.transform_parent = if parent.is_null() { None } else { ComPtr::retain(parent) };
+    let retained = if parent.is_null() { None } else { ComPtr::retain(parent) };
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut st.transform_parent, retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -1507,8 +1537,12 @@ unsafe extern "win64" fn vis_set_effect(this: PVisual, effect: *mut c_void) -> H
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    st.effect = if effect.is_null() { None } else { ComPtr::retain(effect) };
+    let retained = if effect.is_null() { None } else { ComPtr::retain(effect) };
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut st.effect, retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -1535,9 +1569,13 @@ unsafe extern "win64" fn vis_set_clip_obj(this: PVisual, clip: *mut c_void) -> H
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    st.clip_obj = if clip.is_null() { None } else { ComPtr::retain(clip) };
-    st.clip_rect = None;
+    let retained = if clip.is_null() { None } else { ComPtr::retain(clip) };
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        st.clip_rect = None;
+        std::mem::replace(&mut st.clip_obj, retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -1546,9 +1584,13 @@ unsafe extern "win64" fn vis_set_clip_rect(this: PVisual, rect: *const D2D_RECT_
     if this.is_null() || rect.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    st.clip_rect = Some(rect.read_unaligned());
-    st.clip_obj = None;
+    let r = rect.read_unaligned();
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        st.clip_rect = Some(r);
+        st.clip_obj.take()
+    };
+    drop(old);
     S_OK
 }
 
@@ -1557,8 +1599,12 @@ unsafe extern "win64" fn vis_set_content(this: PVisual, content: *mut c_void) ->
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    st.content = if content.is_null() { None } else { ComPtr::retain(content) };
+    let retained = if content.is_null() { None } else { ComPtr::retain(content) };
+    let old = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut st.content, retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -1575,23 +1621,33 @@ unsafe extern "win64" fn vis_add_visual(
     if reference_visual == visual {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    if st.children.iter().any(|c| c.as_ptr() == visual) {
-        return E_INVALIDARG;
-    }
-    let pos = if reference_visual.is_null() {
-        if insert_above != FALSE { st.children.len() } else { 0 }
-    } else {
-        let Some(idx) = st.children.iter().position(|c| c.as_ptr() == reference_visual) else {
-            return E_INVALIDARG;
-        };
-        if insert_above != FALSE { idx + 1 } else { idx }
-    };
     let Some(cp) = ComPtr::retain(visual) else {
         return E_INVALIDARG;
     };
-    st.children.insert(pos, cp);
-    S_OK
+    let mut incoming = Some(cp);
+    let hr = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.children.iter().any(|c| c.as_ptr() == visual) {
+            E_INVALIDARG
+        } else {
+            let pos = if reference_visual.is_null() {
+                Some(if insert_above != FALSE { st.children.len() } else { 0 })
+            } else {
+                st.children
+                    .iter()
+                    .position(|c| c.as_ptr() == reference_visual)
+                    .map(|idx| if insert_above != FALSE { idx + 1 } else { idx })
+            };
+            if let Some(pos) = pos {
+                st.children.insert(pos, incoming.take().unwrap());
+                S_OK
+            } else {
+                E_INVALIDARG
+            }
+        }
+    };
+    drop(incoming);
+    hr
 }
 
 // Slot 17: RemoveVisual
@@ -1599,11 +1655,14 @@ unsafe extern "win64" fn vis_remove_visual(this: PVisual, visual: *mut c_void) -
     if this.is_null() || visual.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(idx) = st.children.iter().position(|c| c.as_ptr() == visual) else {
-        return E_INVALIDARG;
+    let removed = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(idx) = st.children.iter().position(|c| c.as_ptr() == visual) else {
+            return E_INVALIDARG;
+        };
+        st.children.remove(idx)
     };
-    st.children.remove(idx);
+    drop(removed);
     S_OK
 }
 
@@ -1612,7 +1671,11 @@ unsafe extern "win64" fn vis_remove_all_visuals(this: PVisual) -> HRESULT {
     if this.is_null() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).children.clear();
+    let removed = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut st.children)
+    };
+    drop(removed);
     S_OK
 }
 
@@ -1729,7 +1792,11 @@ unsafe extern "win64" fn target_set_root(this: PTarget, visual: *mut c_void) -> 
         return E_INVALIDARG;
     }
     let retained = if visual.is_null() { None } else { ComPtr::retain(visual) };
-    *ComObj::inner(this).root.lock().unwrap_or_else(|e| e.into_inner()) = retained;
+    let old = {
+        let mut guard = ComObj::inner(this).root.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *guard, retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -1795,10 +1862,16 @@ impl DCompDeviceObj {
     }
 
     unsafe fn from_dev2(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(std::mem::offset_of!(Self, vtbl_dev2)) as *mut Self
     }
 
     unsafe fn from_dev3(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(std::mem::offset_of!(Self, vtbl_dev3)) as *mut Self
     }
 
@@ -2224,6 +2297,10 @@ macro_rules! dev_iface_thunks {
             pub unsafe extern "win64" fn check_device_state(this: *mut c_void, valid: *mut BOOL) -> HRESULT {
                 if valid.is_null() { return E_POINTER; }
                 let dev = DCompDeviceObj::$from(this);
+                if dev.is_null() {
+                    valid.write_unaligned(FALSE);
+                    return E_INVALIDARG;
+                }
                 valid.write_unaligned(if (*dev).valid.load(Ordering::Acquire) { TRUE } else { FALSE });
                 S_OK
             }
@@ -2727,6 +2804,119 @@ mod tests {
             com_call_release(m2);
             com_call_release(vsurf);
             com_call_release(dev);
+        }
+    }
+
+    #[test]
+    fn dcomp_null_this_secondary_interfaces_and_reentrant_com_callbacks() {
+        unsafe {
+            // 1. Null-this safety on secondary interfaces (dev2/dev3 must not wrap via pointer sub).
+            assert_eq!(dev2::add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(dev2::release(std::ptr::null_mut()), 0);
+            assert_eq!(dev2::commit(std::ptr::null_mut()), E_INVALIDARG);
+            assert_eq!(dev3::add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(dev3::release(std::ptr::null_mut()), 0);
+            let mut valid = TRUE;
+            assert_eq!(dev1::check_device_state(std::ptr::null_mut(), &mut valid), E_INVALIDARG);
+            assert_eq!(valid, FALSE);
+            valid = TRUE;
+            assert_eq!(dev2::check_device_state(std::ptr::null_mut(), &mut valid), E_INVALIDARG);
+            assert_eq!(valid, FALSE);
+            valid = TRUE;
+            assert_eq!(dev3::check_device_state(std::ptr::null_mut(), &mut valid), E_INVALIDARG);
+            assert_eq!(valid, FALSE);
+
+            // 2. Re-entrant COM object whose AddRef/Release lock the owning visual/transform/filter/target.
+            struct ReentrantProbe {
+                visual: PVisual,
+                transform: PTransform,
+                filter: PFilterEffect,
+                target: PTarget,
+                hits: AtomicU32,
+            }
+            unsafe extern "win64" fn probe_qi(
+                this: *mut ComObj<ReentrantProbe>,
+                riid: *const Guid,
+                ppv: *mut *mut c_void,
+            ) -> HRESULT {
+                qi_helper(this, riid, ppv, &[])
+            }
+            unsafe extern "win64" fn probe_add_ref(this: *mut ComObj<ReentrantProbe>) -> u32 {
+                let inner = ComObj::inner(this);
+                inner.hits.fetch_add(1, Ordering::Relaxed);
+                // Re-enter locks that previously would deadlock if held across AddRef.
+                let _ = vis_set_composite_mode(inner.visual, 1);
+                drop(ComObj::inner(inner.transform).state.lock().unwrap());
+                drop(ComObj::inner(inner.filter).inputs.lock().unwrap());
+                drop(ComObj::inner(inner.target).root.lock().unwrap());
+                com_add_ref(this)
+            }
+            unsafe extern "win64" fn probe_release(this: *mut ComObj<ReentrantProbe>) -> u32 {
+                let inner = ComObj::inner(this);
+                inner.hits.fetch_add(1, Ordering::Relaxed);
+                // Re-enter locks that previously would deadlock if held across Release.
+                let _ = vis_set_composite_mode(inner.visual, 2);
+                drop(ComObj::inner(inner.transform).state.lock().unwrap());
+                drop(ComObj::inner(inner.filter).inputs.lock().unwrap());
+                drop(ComObj::inner(inner.target).root.lock().unwrap());
+                com_release(this)
+            }
+            static PROBE_VTBL: OnceLock<[usize; 3]> = OnceLock::new();
+            let vtbl = register_vtable_once(&PROBE_VTBL, || {
+                [
+                    probe_qi as *const () as usize,
+                    probe_add_ref as *const () as usize,
+                    probe_release as *const () as usize,
+                ]
+            });
+
+            let visual = new_visual();
+            let xform = make_prop_obj(effect_group_vtbl(), IIDS_EFFECT_GROUP, 1, Vec::new());
+            let filter = new_filter_effect(IID_IDCompositionGaussianBlurEffect, gaussian_blur_vtbl());
+            let target = new_target(0x10043 as HWND, TRUE != FALSE);
+
+            let probe = ComObj::new(
+                vtbl,
+                ReentrantProbe {
+                    visual,
+                    transform: xform,
+                    filter,
+                    target,
+                    hits: AtomicU32::new(0),
+                },
+            );
+            let probe_ptr = probe as *mut c_void;
+
+            // Visual properties + children add/remove/clear (AddRef & Release re-enter visual.state).
+            assert_eq!(vis_set_offset_x_anim(visual, probe_ptr), S_OK);
+            assert_eq!(vis_set_offset_x_f32(visual, 1.0), S_OK);
+            assert_eq!(vis_set_transform_obj(visual, probe_ptr), S_OK);
+            assert_eq!(vis_set_transform_mat(visual, &D2D_MATRIX_3X2_F::IDENTITY), S_OK);
+            assert_eq!(vis_set_content(visual, probe_ptr), S_OK);
+            assert_eq!(vis_set_content(visual, std::ptr::null_mut()), S_OK);
+            assert_eq!(vis_add_visual(visual, probe_ptr, TRUE, std::ptr::null_mut()), S_OK);
+            assert_eq!(vis_add_visual(visual, probe_ptr, TRUE, std::ptr::null_mut()), E_INVALIDARG); // fails & drops outside lock
+            assert_eq!(vis_remove_visual(visual, probe_ptr), S_OK);
+            assert_eq!(vis_add_visual(visual, probe_ptr, TRUE, std::ptr::null_mut()), S_OK);
+            assert_eq!(vis_remove_all_visuals(visual), S_OK);
+
+            // Transform, effect group, filter input, and target root.
+            assert_eq!(xform_set_prop_anim(xform, 0, probe_ptr), S_OK);
+            assert_eq!(xform_set_prop_f32(xform, 0, 0.5), S_OK);
+            assert_eq!(effect_group_set_transform3d(xform, probe_ptr), S_OK);
+            assert_eq!(effect_group_set_transform3d(xform, std::ptr::null_mut()), S_OK);
+            assert_eq!(filter_set_input(filter, 0, probe_ptr, 0), S_OK);
+            assert_eq!(filter_set_input(filter, 0, std::ptr::null_mut(), 0), S_OK);
+            assert_eq!(target_set_root(target, probe_ptr), S_OK);
+            assert_eq!(target_set_root(target, std::ptr::null_mut()), S_OK);
+
+            assert!(ComObj::inner(probe).hits.load(Ordering::Relaxed) >= 16);
+
+            com_call_release(probe_ptr);
+            com_call_release(target as *mut c_void);
+            com_call_release(filter as *mut c_void);
+            com_call_release(xform as *mut c_void);
+            com_call_release(visual as *mut c_void);
         }
     }
 }

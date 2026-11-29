@@ -20,7 +20,7 @@ use crate::user32::{monitor as u32mon, RECT};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -212,9 +212,11 @@ pub struct DXVA2_ConfigPictureDecode {
     pub config_host_inverse_scan: u32,
     pub config_specific_idct: u32,
     pub config_4_grouped_coefs: u32,
-    pub config_min_render_target_buff_count: u32,
+    pub config_min_render_target_buff_count: u16,
     pub config_decoder_specific: u16,
 }
+const _: () = assert!(std::mem::size_of::<DXVA2_ConfigPictureDecode>() == 100);
+const _: () = assert!(std::mem::offset_of!(DXVA2_ConfigPictureDecode, config_decoder_specific) == 98);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -500,7 +502,7 @@ struct DeviceHandleSlot {
 }
 
 struct DeviceManagerState {
-    device: Option<ComPtr>,
+    device: Option<Arc<ComPtr>>,
     handles: Vec<DeviceHandleSlot>,
     locking_handle: usize,
 }
@@ -541,9 +543,15 @@ impl DeviceManagerObj {
         p as *mut Self
     }
     unsafe fn from_vp(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(std::mem::offset_of!(Self, vtbl_vp)) as *mut Self
     }
     unsafe fn from_vd(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(std::mem::offset_of!(Self, vtbl_vd)) as *mut Self
     }
 
@@ -637,7 +645,7 @@ unsafe extern "win64" fn mgr_reset_device(
             }
             st.locking_handle = 0;
         }
-        let prev_dev = st.device.replace(new_dev);
+        let prev_dev = st.device.replace(Arc::new(new_dev));
         (prev_dev, dropped_blocks)
     };
     drop(old_state);
@@ -767,13 +775,16 @@ unsafe extern "win64" fn mgr_lock_device(
     if (st.handles[idx].flags & HANDLE_FLAG_OPEN) == 0 {
         return E_HANDLE;
     }
-    let Some(ref dev) = st.device else {
+    let Some(dev) = st.device.clone() else {
         return DXVA2_E_NOT_INITIALIZED;
     };
     let dev_ptr = dev.as_ptr();
     st.locking_handle = h_device as usize;
     drop(st);
+    // Keep the cloned `Arc<ComPtr>` alive across `AddRef` so a concurrent `ResetDevice`
+    // cannot release the last COM reference before the caller's reference is acquired.
     com_call_add_ref(dev_ptr);
+    drop(dev);
     pp_device.write_unaligned(dev_ptr);
     S_OK
 }
@@ -1176,14 +1187,15 @@ unsafe extern "win64" fn vd_svc_qi(
         return E_POINTER;
     };
     let obj = DeviceManagerObj::from_vd(this);
-    if iid == IID_IDirectXVideoDecoderService
-        || iid == IID_IDirectXVideoAccelerationService
-        || iid == IID_IUnknown
-    {
+    if iid == IID_IDirectXVideoDecoderService {
         DeviceManagerObj::add_ref(obj);
         ppv.write_unaligned(&raw mut (*obj).vtbl_vd as *mut c_void);
         S_OK
-    } else if iid == IID_IDirectXVideoProcessorService {
+    } else if iid == IID_IDirectXVideoProcessorService
+        || iid == IID_IDirectXVideoAccelerationService
+        || iid == IID_IUnknown
+    {
+        // Canonical IUnknown identity shared with `vp_svc_qi`.
         DeviceManagerObj::add_ref(obj);
         ppv.write_unaligned(&raw mut (*obj).vtbl_vp as *mut c_void);
         S_OK
@@ -2412,6 +2424,29 @@ mod tests {
             assert_eq!(range.max_value.value, 100);
             com_call_release(vp);
 
+            // COM IUnknown identity between vp_svc and vd_svc on the same DeviceManagerObj.
+            let vp_qi: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+                vtbl_fn(vp_svc, 0);
+            let mut vd_from_vp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(vp_qi(vp_svc, &IID_IDirectXVideoDecoderService, &mut vd_from_vp), S_OK);
+            assert!(!vd_from_vp.is_null());
+            let vd_qi: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
+                vtbl_fn(vd_from_vp, 0);
+            let mut unk_from_vp: *mut c_void = std::ptr::null_mut();
+            let mut unk_from_vd: *mut c_void = std::ptr::null_mut();
+            assert_eq!(vp_qi(vp_svc, &IID_IUnknown, &mut unk_from_vp), S_OK);
+            assert_eq!(vd_qi(vd_from_vp, &IID_IUnknown, &mut unk_from_vd), S_OK);
+            assert_eq!(unk_from_vp, unk_from_vd);
+            com_call_release(unk_from_vp);
+            com_call_release(unk_from_vd);
+            com_call_release(vd_from_vp);
+
+            // Null-this safety on secondary COM interfaces (must not wrap via pointer sub).
+            assert_eq!(vp_svc_add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(vp_svc_release(std::ptr::null_mut()), 0);
+            assert_eq!(vd_svc_add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(vd_svc_release(std::ptr::null_mut()), 0);
+
             // ResetDevice invalidates existing handle h1 -> DXVA2_E_NEW_VIDEO_DEVICE.
             assert_eq!(reset_dev(mgr, dev, token), S_OK);
             assert_eq!(test_dev(mgr, h1), DXVA2_E_NEW_VIDEO_DEVICE);
@@ -2425,10 +2460,19 @@ mod tests {
             assert_eq!(DXVA2CreateVideoService(dev, &IID_IDirectXVideoDecoderService, &mut vd_svc), S_OK);
             let get_dec_guids: unsafe extern "win64" fn(*mut c_void, *mut u32, *mut *mut Guid) -> HRESULT =
                 vtbl_fn(vd_svc, 4);
+            let get_dec_cfgs: unsafe extern "win64" fn(
+                *mut c_void, *const Guid, *const DXVA2_VideoDesc, *mut c_void, *mut u32, *mut *mut DXVA2_ConfigPictureDecode
+            ) -> HRESULT = vtbl_fn(vd_svc, 6);
             let mut dec_cnt = 0u32;
             let mut dec_guids: *mut Guid = std::ptr::null_mut();
             assert_eq!(get_dec_guids(vd_svc, &mut dec_cnt, &mut dec_guids), S_OK);
             assert_eq!(dec_cnt, 3);
+            let mut cfg_cnt = 0u32;
+            let mut cfgs: *mut DXVA2_ConfigPictureDecode = std::ptr::null_mut();
+            assert_eq!(get_dec_cfgs(vd_svc, dec_guids, &desc, std::ptr::null_mut(), &mut cfg_cnt, &mut cfgs), S_OK);
+            assert_eq!(cfg_cnt, 1);
+            assert_eq!((*cfgs).config_min_render_target_buff_count, 4u16);
+            CoTaskMemFree(cfgs as *mut c_void);
             CoTaskMemFree(dec_guids as *mut c_void);
             com_call_release(vd_svc);
 

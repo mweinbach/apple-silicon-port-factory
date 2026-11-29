@@ -2000,7 +2000,7 @@ pub unsafe extern "win64" fn GetColorDirectoryW(
         set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    std::ptr::copy_nonoverlapping(wide.as_ptr(), buffer, wide.len());
+    std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, buffer as *mut u8, wide.len() * 2);
     size.write_unaligned(needed);
     TRUE
 }
@@ -2062,7 +2062,7 @@ pub unsafe extern "win64" fn GetStandardColorSpaceProfileW(
         set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    std::ptr::copy_nonoverlapping(wide.as_ptr(), profile, wide.len());
+    std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, profile as *mut u8, wide.len() * 2);
     size.write_unaligned(needed);
     TRUE
 }
@@ -2577,10 +2577,11 @@ pub unsafe extern "win64" fn TranslateBitmapBits(
     input_stride: u32,
     dst_bits: *mut u8,
     output_fmt: u32,
-    output_stride: u32,
+    output_stride: usize,
     callback: usize,
     cb_data: LPARAM,
 ) -> BOOL {
+    let output_stride = output_stride as u32;
     let Some(tr) = get_transform(handle) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
@@ -3082,7 +3083,7 @@ pub unsafe extern "win64" fn WcsGetDefaultColorProfile(
         set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
+    std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, name as *mut u8, wide.len() * 2);
     TRUE
 }
 
@@ -3308,6 +3309,25 @@ mod tests {
             assert_eq!(GetStandardColorSpaceProfileW(std::ptr::null(), LCS_sRGB, srgb_buf.as_mut_ptr(), &mut srgb_sz), TRUE);
             let srgb_path = strings::read_wide_z(srgb_buf.as_ptr(), 512);
             assert!(srgb_path.ends_with(DEFAULT_SRGB_FILENAME));
+
+            // Unaligned (odd-address) LPWSTR guest buffers must work without alignment UB.
+            let mut dir_w_sz = 0u32;
+            assert_eq!(GetColorDirectoryW(std::ptr::null(), std::ptr::null_mut(), &mut dir_w_sz), FALSE);
+            let mut unaligned_raw = vec![0u8; (dir_w_sz as usize).max(srgb_sz as usize) + 64];
+            let odd_ptr = unaligned_raw.as_mut_ptr().add(1) as LPWSTR;
+            assert_eq!(odd_ptr as usize & 1, 1);
+            let mut sz_copy = dir_w_sz;
+            assert_eq!(GetColorDirectoryW(std::ptr::null(), odd_ptr, &mut sz_copy), TRUE);
+            assert_eq!(strings::read_wide_z(odd_ptr, 512), DEFAULT_COLOR_DIR_WIN);
+
+            let mut srgb_sz_copy = srgb_sz;
+            assert_eq!(GetStandardColorSpaceProfileW(std::ptr::null(), LCS_sRGB, odd_ptr, &mut srgb_sz_copy), TRUE);
+            assert!(strings::read_wide_z(odd_ptr, 512).ends_with(DEFAULT_SRGB_FILENAME));
+
+            let mut wcs_sz = 0u32;
+            assert_eq!(WcsGetDefaultColorProfileSize(0, std::ptr::null(), 0, 0, 0, &mut wcs_sz), TRUE);
+            assert_eq!(WcsGetDefaultColorProfile(0, std::ptr::null(), 0, 0, 0, wcs_sz, odd_ptr), TRUE);
+            assert_eq!(strings::read_wide_z(odd_ptr, 512), DEFAULT_SRGB_FILENAME);
 
             // Associate & disassociate built-in sRGB profile with a display device.
             let dev = b"DISPLAY1\0";
