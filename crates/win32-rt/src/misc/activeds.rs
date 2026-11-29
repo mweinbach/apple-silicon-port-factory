@@ -14,8 +14,9 @@ use crate::com::{
     IID_IDispatch,
 };
 use crate::misc::oleaut32::{
-    SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement, SysAllocString,
-    SysAllocStringLen, SysFreeString, VariantClear, VariantCopy, VariantInit,
+    SafeArrayAccessData, SafeArrayCreateVector, SafeArrayDestroy, SafeArrayGetDim,
+    SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayPutElement, SafeArrayUnaccessData,
+    SysAllocString, SysAllocStringLen, SysFreeString, VariantInit,
 };
 use crate::strings::{read_wide_z, read_wide_z_opt, write_wide_z, DEFAULT_MAX_STR_LEN};
 use crate::types::{
@@ -68,6 +69,7 @@ pub const IID_IENUM_VARIANT: Guid = guid("00020404-0000-0000-c000-000000000046")
 
 const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as HRESULT;
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as HRESULT;
+const DISP_E_TYPEMISMATCH: HRESULT = 0x8002_0005u32 as HRESULT;
 const ERROR_INVALID_INDEX: u32 = 1413;
 
 pub const E_ADS_BAD_PATHNAME: HRESULT = 0x8000_5000u32 as HRESULT;
@@ -125,11 +127,26 @@ pub const ADSTYPE_DN_WITH_STRING: u32 = 28;
 
 // VARIANT / PROPVARIANT VARTYPE constants
 const VT_EMPTY: u16 = 0;
+const VT_NULL: u16 = 1;
+const VT_I2: u16 = 2;
 const VT_I4: u16 = 3;
+const VT_R4: u16 = 4;
+const VT_R8: u16 = 5;
+const VT_CY: u16 = 6;
+const VT_DATE: u16 = 7;
 const VT_BSTR: u16 = 8;
+const VT_ERROR: u16 = 10;
 const VT_BOOL: u16 = 11;
 const VT_VARIANT: u16 = 12;
+const VT_DECIMAL: u16 = 14;
+const VT_I1: u16 = 16;
+const VT_UI1: u16 = 17;
+const VT_UI2: u16 = 18;
+const VT_UI4: u16 = 19;
 const VT_I8: u16 = 20;
+const VT_UI8: u16 = 21;
+const VT_INT: u16 = 22;
+const VT_UINT: u16 = 23;
 const VT_LPWSTR: u16 = 31;
 const VT_BLOB: u16 = 65;
 const VT_ARRAY: u16 = 0x2000;
@@ -733,7 +750,10 @@ pub unsafe extern "win64" fn PropVariantToAdsType(
     if dw_num_variant == 0 {
         return S_OK;
     }
-    let arr = AllocADsMem(dw_num_variant * std::mem::size_of::<AdsValue>() as DWORD) as *mut AdsValue;
+    let Some(alloc_bytes) = dw_num_variant.checked_mul(std::mem::size_of::<AdsValue>() as DWORD) else {
+        return E_OUTOFMEMORY;
+    };
+    let arr = AllocADsMem(alloc_bytes) as *mut AdsValue;
     if arr.is_null() {
         return E_OUTOFMEMORY;
     }
@@ -741,7 +761,18 @@ pub unsafe extern "win64" fn PropVariantToAdsType(
         let pv = std::ptr::read_unaligned(p_variant.add(i));
         let av = match pv.vt {
             VT_BSTR | VT_LPWSTR => {
-                let s = AllocADsStr(pv.val1 as usize as LPWSTR);
+                let src_ptr = pv.val1 as usize as LPWSTR;
+                let s = if src_ptr.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    let p = AllocADsStr(src_ptr);
+                    if p.is_null() {
+                        AdsFreeAdsValues(arr, i as DWORD);
+                        FreeADsMem(arr as LPVOID);
+                        return E_OUTOFMEMORY;
+                    }
+                    p
+                };
                 AdsValue {
                     dw_type: ADSTYPE_CASE_IGNORE_STRING,
                     _pad: 0,
@@ -770,19 +801,22 @@ pub unsafe extern "win64" fn PropVariantToAdsType(
             VT_BLOB => {
                 let len = (pv.val1 & 0xFFFF_FFFF) as DWORD;
                 let src = pv.val2 as usize as *const u8;
-                let dst = if len > 0 && !src.is_null() {
+                let (out_len, dst) = if len > 0 && !src.is_null() {
                     let p = AllocADsMem(len) as *mut u8;
-                    if !p.is_null() {
-                        std::ptr::copy_nonoverlapping(src, p, len as usize);
+                    if p.is_null() {
+                        AdsFreeAdsValues(arr, i as DWORD);
+                        FreeADsMem(arr as LPVOID);
+                        return E_OUTOFMEMORY;
                     }
-                    p
+                    std::ptr::copy_nonoverlapping(src, p, len as usize);
+                    (len as u64, p)
                 } else {
-                    std::ptr::null_mut()
+                    (0, std::ptr::null_mut())
                 };
                 AdsValue {
                     dw_type: ADSTYPE_OCTET_STRING,
                     _pad: 0,
-                    data1: len as u64,
+                    data1: out_len,
                     data2: dst as usize as u64,
                 }
             }
@@ -1370,19 +1404,21 @@ unsafe fn create_pathname(riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
 // IADsDNWithBinary COM class (CLSID_DNWithBinary)
 // ---------------------------------------------------------------------------
 
-struct DnWithBinaryState {
-    dn: Option<String>,
-    bin: Variant,
+/// Owned Rust representation of `IADsDNWithBinary::BinaryValue` so state inside
+/// the `Mutex` holds no raw COM/SAFEARRAY/BSTR pointers (preventing UAF races
+/// across concurrent `get_BinaryValue` / `put_BinaryValue` calls and ensuring no
+/// COM calls ever occur under lock or in `Drop`).
+#[derive(Clone)]
+enum OwnedBinaryValue {
+    Empty,
+    ByteArray(Vec<u8>),
+    Bstr(String),
+    Scalar(Variant),
 }
 
-impl Drop for DnWithBinaryState {
-    fn drop(&mut self) {
-        let mut copy = self.bin;
-        self.bin = Variant::default();
-        unsafe {
-            VariantClear(&mut copy as *mut Variant as *mut u8);
-        }
-    }
+struct DnWithBinaryState {
+    dn: Option<String>,
+    bin: OwnedBinaryValue,
 }
 
 struct DnWithBinaryInner {
@@ -1408,16 +1444,65 @@ unsafe extern "win64" fn dnb_get_binary_value(
         return E_INVALIDARG;
     }
     VariantInit(value as *mut u8);
-    // Copy raw Variant descriptor under lock, then invoke VariantCopy outside the Mutex
-    // so COM AddRef (if VT_DISPATCH/VT_UNKNOWN) never runs while holding a lock.
-    let src = {
+    let owned = {
         let st = ComObj::inner(this)
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        st.bin
+        st.bin.clone()
     };
-    VariantCopy(value as *mut u8, &src as *const Variant as *const u8)
+    match owned {
+        OwnedBinaryValue::Empty => S_OK,
+        OwnedBinaryValue::ByteArray(bytes) => {
+            let Ok(count) = u32::try_from(bytes.len()) else {
+                return E_OUTOFMEMORY;
+            };
+            let sa = SafeArrayCreateVector(VT_UI1, 0, count);
+            if sa.is_null() {
+                return E_OUTOFMEMORY;
+            }
+            if !bytes.is_empty() {
+                let mut data: *mut c_void = std::ptr::null_mut();
+                let hr = SafeArrayAccessData(sa, &mut data);
+                if hr != S_OK {
+                    SafeArrayDestroy(sa);
+                    return hr;
+                }
+                if !data.is_null() {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
+                }
+                SafeArrayUnaccessData(sa);
+            }
+            std::ptr::write_unaligned(
+                value,
+                Variant {
+                    vt: VT_ARRAY | VT_UI1,
+                    val1: sa as usize as u64,
+                    ..Variant::default()
+                },
+            );
+            S_OK
+        }
+        OwnedBinaryValue::Bstr(s) => {
+            let b = bstr_from_str(&s);
+            if b.is_null() {
+                return E_OUTOFMEMORY;
+            }
+            std::ptr::write_unaligned(
+                value,
+                Variant {
+                    vt: VT_BSTR,
+                    val1: b as usize as u64,
+                    ..Variant::default()
+                },
+            );
+            S_OK
+        }
+        OwnedBinaryValue::Scalar(v) => {
+            std::ptr::write_unaligned(value, v);
+            S_OK
+        }
+    }
 }
 
 /// Win64 passes 24-byte `VARIANT` by hidden pointer (`*const Variant`).
@@ -1428,19 +1513,62 @@ unsafe extern "win64" fn dnb_put_binary_value(
     if this.is_null() || value.is_null() {
         return E_INVALIDARG;
     }
-    let mut new_copy = Variant::default();
-    let hr = VariantCopy(&mut new_copy as *mut Variant as *mut u8, value as *const u8);
-    if hr != S_OK {
-        return hr;
-    }
-    let mut old = {
-        let mut st = ComObj::inner(this)
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut st.bin, new_copy)
+    let v = std::ptr::read_unaligned(value);
+    let owned = match v.vt {
+        VT_EMPTY => OwnedBinaryValue::Empty,
+        vt if vt == (VT_ARRAY | VT_UI1) => {
+            let sa = v.val1 as usize as *mut u8;
+            if sa.is_null() {
+                return E_INVALIDARG;
+            }
+            if SafeArrayGetDim(sa as *const u16) != 1 {
+                return DISP_E_TYPEMISMATCH;
+            }
+            let (mut lb, mut ub) = (0i32, -1i32);
+            if SafeArrayGetLBound(sa, 1, &mut lb) != S_OK
+                || SafeArrayGetUBound(sa, 1, &mut ub) != S_OK
+            {
+                return E_INVALIDARG;
+            }
+            let len = if ub < lb {
+                0usize
+            } else {
+                (ub as i64 - lb as i64 + 1) as usize
+            };
+            let mut bytes = Vec::new();
+            if len > 0 {
+                if bytes.try_reserve_exact(len).is_err() {
+                    return E_OUTOFMEMORY;
+                }
+                let mut data: *mut c_void = std::ptr::null_mut();
+                let hr = SafeArrayAccessData(sa, &mut data);
+                if hr != S_OK {
+                    return hr;
+                }
+                if !data.is_null() {
+                    bytes.resize(len, 0);
+                    std::ptr::copy_nonoverlapping(data as *const u8, bytes.as_mut_ptr(), len);
+                }
+                SafeArrayUnaccessData(sa);
+            }
+            OwnedBinaryValue::ByteArray(bytes)
+        }
+        VT_BSTR => {
+            let s = read_wide_z_opt(v.val1 as usize as LPCWSTR, DEFAULT_MAX_STR_LEN)
+                .unwrap_or_default();
+            OwnedBinaryValue::Bstr(s)
+        }
+        VT_NULL | VT_I2 | VT_I4 | VT_R4 | VT_R8 | VT_CY | VT_DATE | VT_ERROR | VT_BOOL
+        | VT_DECIMAL | VT_I1 | VT_UI1 | VT_UI2 | VT_UI4 | VT_I8 | VT_UI8 | VT_INT | VT_UINT => {
+            OwnedBinaryValue::Scalar(v)
+        }
+        _ => return DISP_E_TYPEMISMATCH,
     };
-    VariantClear(&mut old as *mut Variant as *mut u8);
+    let mut st = ComObj::inner(this)
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    st.bin = owned;
     S_OK
 }
 
@@ -1514,10 +1642,7 @@ pub(crate) unsafe fn create_dn_with_binary(
         DnWithBinaryInner {
             state: Mutex::new(DnWithBinaryState {
                 dn: None,
-                bin: Variant {
-                    vt: VT_EMPTY,
-                    ..Variant::default()
-                },
+                bin: OwnedBinaryValue::Empty,
             }),
         },
     );
@@ -1765,10 +1890,7 @@ pub unsafe extern "win64" fn DllUnregisterServer() -> HRESULT {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::misc::oleaut32::{
-        SafeArrayAccessData, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
-        SafeArrayUnaccessData,
-    };
+    use crate::misc::oleaut32::{SafeArrayGetElement, VariantClear};
     use crate::strings::to_wide_z;
 
     #[test]
@@ -1940,7 +2062,7 @@ mod tests {
 
             ComObj::release(path);
 
-            // Instantiate CLSID_DNWithBinary via DllGetClassObject.
+            // Instantiate CLSID_DNWithBinary via DllGetClassObject and test owned binary round-trip.
             let mut dnb_raw: *mut c_void = std::ptr::null_mut();
             assert_eq!(create_dn_with_binary(&IID_IADS_DN_WITH_BINARY, &mut dnb_raw), S_OK);
             let dnb = dnb_raw as *mut ComObj<DnWithBinaryInner>;
@@ -1950,6 +2072,41 @@ mod tests {
             assert_eq!(dnb_get_dn_string(dnb, &mut got_dn), S_OK);
             assert_eq!(read_wide_z(got_dn, 64), "CN=Test,DC=corp");
             SysFreeString(got_dn);
+
+            let sa_in = SafeArrayCreateVector(VT_UI1, 0, 4);
+            assert!(!sa_in.is_null());
+            let mut sa_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(SafeArrayAccessData(sa_in, &mut sa_ptr), S_OK);
+            std::ptr::copy_nonoverlapping(b"\xDE\xAD\xBE\xEF".as_ptr(), sa_ptr as *mut u8, 4);
+            assert_eq!(SafeArrayUnaccessData(sa_in), S_OK);
+            let mut bin_in = Variant {
+                vt: VT_ARRAY | VT_UI1,
+                val1: sa_in as usize as u64,
+                ..Variant::default()
+            };
+            assert_eq!(dnb_put_binary_value(dnb, &bin_in), S_OK);
+            // Clearing caller's variant must not affect stored owned copy.
+            assert_eq!(VariantClear(&mut bin_in as *mut Variant as *mut u8), S_OK);
+
+            let mut bin_out = Variant::default();
+            assert_eq!(dnb_get_binary_value(dnb, &mut bin_out), S_OK);
+            assert_eq!(bin_out.vt, VT_ARRAY | VT_UI1);
+            // Replacing stored value must not invalidate bin_out.
+            let empty_v = Variant::default();
+            assert_eq!(dnb_put_binary_value(dnb, &empty_v), S_OK);
+            let sa_out = bin_out.val1 as usize as *mut u8;
+            let mut out_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(SafeArrayAccessData(sa_out, &mut out_ptr), S_OK);
+            assert_eq!(std::slice::from_raw_parts(out_ptr as *const u8, 4), b"\xDE\xAD\xBE\xEF");
+            assert_eq!(SafeArrayUnaccessData(sa_out), S_OK);
+            assert_eq!(VariantClear(&mut bin_out as *mut Variant as *mut u8), S_OK);
+
+            // Unsupported COM pointer variant returns DISP_E_TYPEMISMATCH.
+            let bad_var = Variant {
+                vt: 13, // VT_UNKNOWN
+                ..Variant::default()
+            };
+            assert_eq!(dnb_put_binary_value(dnb, &bad_var), DISP_E_TYPEMISMATCH);
             ComObj::release(dnb);
 
             // ADsOpenObject / ADsGetObject routing into built-in LDAP provider.
@@ -1999,6 +2156,17 @@ mod tests {
             FreeADsMem(ads_vals as LPVOID);
             VariantClear(&mut pv_out as *mut Variant as *mut u8);
             VariantClear(&mut pv_in as *mut Variant as *mut u8);
+
+            // Overflowing dw_num_variant must cleanly return E_OUTOFMEMORY without wrapping.
+            let dummy = Variant::default();
+            let mut ovf_vals: *mut AdsValue = 0xDEADusize as *mut AdsValue;
+            let mut ovf_cnt = 99u32;
+            assert_eq!(
+                PropVariantToAdsType(&dummy, u32::MAX, &mut ovf_vals, &mut ovf_cnt),
+                E_OUTOFMEMORY
+            );
+            assert!(ovf_vals.is_null());
+            assert_eq!(ovf_cnt, 0);
         }
     }
 }

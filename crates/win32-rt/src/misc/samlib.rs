@@ -167,6 +167,56 @@ const _: () = assert!(std::mem::size_of::<LogonHours>() == 16);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct UserLogonInformation {
+    pub user_name: SamUnicodeString,
+    pub full_name: SamUnicodeString,
+    pub user_id: ULONG,
+    pub primary_group_id: ULONG,
+    pub home_directory: SamUnicodeString,
+    pub home_directory_drive: SamUnicodeString,
+    pub script_path: SamUnicodeString,
+    pub profile_path: SamUnicodeString,
+    pub workstations: SamUnicodeString,
+    pub last_logon: i64,
+    pub last_logoff: i64,
+    pub password_last_set: i64,
+    pub password_can_change: i64,
+    pub password_must_change: i64,
+    pub logon_hours: LogonHours,
+    pub bad_password_count: u16,
+    pub logon_count: u16,
+    pub user_account_control: ULONG,
+}
+const _: () = assert!(std::mem::size_of::<UserLogonInformation>() == 184);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UserAccountInformation {
+    pub user_name: SamUnicodeString,
+    pub full_name: SamUnicodeString,
+    pub user_id: ULONG,
+    pub primary_group_id: ULONG,
+    pub home_directory: SamUnicodeString,
+    pub home_directory_drive: SamUnicodeString,
+    pub script_path: SamUnicodeString,
+    pub profile_path: SamUnicodeString,
+    pub admin_comment: SamUnicodeString,
+    pub workstations: SamUnicodeString,
+    pub last_logon: i64,
+    pub last_logoff: i64,
+    pub logon_hours: LogonHours,
+    pub bad_password_count: u16,
+    pub logon_count: u16,
+    pub _pad_ts: ULONG,
+    pub password_last_set: i64,
+    pub account_expires: i64,
+    pub user_account_control: ULONG,
+    pub _pad_end: ULONG,
+}
+const _: () = assert!(std::mem::size_of::<UserAccountInformation>() == 200);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct UserAllInformation {
     pub last_logon: i64,
     pub last_logoff: i64,
@@ -960,7 +1010,92 @@ pub unsafe extern "win64" fn SamQueryInformationUser(
             std::ptr::write_unaligned(buffer, raw as LPVOID);
             STATUS_SUCCESS
         }
-        USER_ALL_INFORMATION | USER_ACCOUNT_INFORMATION | USER_LOGON_INFORMATION => {
+        USER_LOGON_INFORMATION => {
+            let hdr = std::mem::size_of::<UserLogonInformation>();
+            let total = hdr
+                + ustr_storage_bytes(&user.name)
+                + ustr_storage_bytes(&user.full_name)
+                + ustr_storage_bytes(&user.home_dir)
+                + ustr_storage_bytes("C:")
+                + ustr_storage_bytes(&user.script_path)
+                + ustr_storage_bytes(&user.profile_path);
+            let mut p = match SamPacker::alloc(total, hdr) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            let info = UserLogonInformation {
+                user_name: p.push_unicode_string(&user.name),
+                full_name: p.push_unicode_string(&user.full_name),
+                user_id: user.rid,
+                primary_group_id: user.primary_group_rid,
+                home_directory: p.push_unicode_string(&user.home_dir),
+                home_directory_drive: p.push_unicode_string("C:"),
+                script_path: p.push_unicode_string(&user.script_path),
+                profile_path: p.push_unicode_string(&user.profile_path),
+                workstations: SamUnicodeString::empty(),
+                last_logon: 0,
+                last_logoff: 0,
+                password_last_set: 0,
+                password_can_change: 0,
+                password_must_change: i64::MAX,
+                logon_hours: LogonHours {
+                    units_per_week: 0,
+                    _pad: [0; 3],
+                    logon_hours: std::ptr::null_mut(),
+                },
+                bad_password_count: 0,
+                logon_count: 1,
+                user_account_control: user.account_control,
+            };
+            std::ptr::write_unaligned(p.base() as *mut UserLogonInformation, info);
+            std::ptr::write_unaligned(buffer, p.base() as LPVOID);
+            STATUS_SUCCESS
+        }
+        USER_ACCOUNT_INFORMATION => {
+            let hdr = std::mem::size_of::<UserAccountInformation>();
+            let total = hdr
+                + ustr_storage_bytes(&user.name)
+                + ustr_storage_bytes(&user.full_name)
+                + ustr_storage_bytes(&user.home_dir)
+                + ustr_storage_bytes("C:")
+                + ustr_storage_bytes(&user.script_path)
+                + ustr_storage_bytes(&user.profile_path)
+                + ustr_storage_bytes(&user.admin_comment);
+            let mut p = match SamPacker::alloc(total, hdr) {
+                Ok(p) => p,
+                Err(st) => return st,
+            };
+            let info = UserAccountInformation {
+                user_name: p.push_unicode_string(&user.name),
+                full_name: p.push_unicode_string(&user.full_name),
+                user_id: user.rid,
+                primary_group_id: user.primary_group_rid,
+                home_directory: p.push_unicode_string(&user.home_dir),
+                home_directory_drive: p.push_unicode_string("C:"),
+                script_path: p.push_unicode_string(&user.script_path),
+                profile_path: p.push_unicode_string(&user.profile_path),
+                admin_comment: p.push_unicode_string(&user.admin_comment),
+                workstations: SamUnicodeString::empty(),
+                last_logon: 0,
+                last_logoff: 0,
+                logon_hours: LogonHours {
+                    units_per_week: 0,
+                    _pad: [0; 3],
+                    logon_hours: std::ptr::null_mut(),
+                },
+                bad_password_count: 0,
+                logon_count: 1,
+                _pad_ts: 0,
+                password_last_set: 0,
+                account_expires: i64::MAX,
+                user_account_control: user.account_control,
+                _pad_end: 0,
+            };
+            std::ptr::write_unaligned(p.base() as *mut UserAccountInformation, info);
+            std::ptr::write_unaligned(buffer, p.base() as LPVOID);
+            STATUS_SUCCESS
+        }
+        USER_ALL_INFORMATION => {
             let hdr = std::mem::size_of::<UserAllInformation>();
             let total = hdr
                 + ustr_storage_bytes(&user.name)
@@ -1614,10 +1749,11 @@ pub unsafe extern "win64" fn SamCreateUser2InDomain(
 
 pub unsafe extern "win64" fn SamDeleteUser(user_handle: HANDLE) -> NTSTATUS {
     let mut db = sam_db().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(SamObject::User { domain_idx, rid }) = db.handles.remove(&(user_handle as usize))
-    else {
-        return STATUS_INVALID_HANDLE;
+    let (domain_idx, rid) = match db.handles.get(&(user_handle as usize)) {
+        Some(SamObject::User { domain_idx, rid }) => (*domain_idx, *rid),
+        _ => return STATUS_INVALID_HANDLE,
     };
+    db.handles.remove(&(user_handle as usize));
     let dom = &mut db.domains[domain_idx];
     if let Some(pos) = dom.users.iter().position(|u| u.rid == rid) {
         dom.users.remove(pos);
@@ -1670,10 +1806,11 @@ pub unsafe extern "win64" fn SamCreateGroupInDomain(
 
 pub unsafe extern "win64" fn SamDeleteGroup(group_handle: HANDLE) -> NTSTATUS {
     let mut db = sam_db().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(SamObject::Group { domain_idx, rid }) = db.handles.remove(&(group_handle as usize))
-    else {
-        return STATUS_INVALID_HANDLE;
+    let (domain_idx, rid) = match db.handles.get(&(group_handle as usize)) {
+        Some(SamObject::Group { domain_idx, rid }) => (*domain_idx, *rid),
+        _ => return STATUS_INVALID_HANDLE,
     };
+    db.handles.remove(&(group_handle as usize));
     let dom = &mut db.domains[domain_idx];
     if let Some(pos) = dom.groups.iter().position(|g| g.rid == rid) {
         dom.groups.remove(pos);
@@ -1726,10 +1863,11 @@ pub unsafe extern "win64" fn SamCreateAliasInDomain(
 
 pub unsafe extern "win64" fn SamDeleteAlias(alias_handle: HANDLE) -> NTSTATUS {
     let mut db = sam_db().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(SamObject::Alias { domain_idx, rid }) = db.handles.remove(&(alias_handle as usize))
-    else {
-        return STATUS_INVALID_HANDLE;
+    let (domain_idx, rid) = match db.handles.get(&(alias_handle as usize)) {
+        Some(SamObject::Alias { domain_idx, rid }) => (*domain_idx, *rid),
+        _ => return STATUS_INVALID_HANDLE,
     };
+    db.handles.remove(&(alias_handle as usize));
     let dom = &mut db.domains[domain_idx];
     if let Some(pos) = dom.aliases.iter().position(|a| a.rid == rid) {
         dom.aliases.remove(pos);
@@ -2185,6 +2323,43 @@ mod tests {
             assert_eq!(all.user_id, DOMAIN_USER_RID_ADMIN);
             assert_eq!(read_unicode_string(&all.user_name).as_deref(), Some("Administrator"));
             SamFreeMemory(all_buf);
+
+            // Verify exact UserLogonInformation (3) and UserAccountInformation (5) layouts.
+            let mut logon_buf: LPVOID = std::ptr::null_mut();
+            assert_eq!(
+                SamQueryInformationUser(huser, USER_LOGON_INFORMATION, &mut logon_buf),
+                STATUS_SUCCESS
+            );
+            let logon = std::ptr::read_unaligned(logon_buf as *const UserLogonInformation);
+            assert_eq!(read_unicode_string(&logon.user_name).as_deref(), Some("Administrator"));
+            assert_eq!(logon.user_id, DOMAIN_USER_RID_ADMIN);
+            assert_eq!(logon.primary_group_id, DOMAIN_GROUP_RID_USERS);
+            assert_eq!(logon.password_must_change, i64::MAX);
+            assert_eq!(logon.logon_count, 1);
+            SamFreeMemory(logon_buf);
+
+            let mut acct_buf: LPVOID = std::ptr::null_mut();
+            assert_eq!(
+                SamQueryInformationUser(huser, USER_ACCOUNT_INFORMATION, &mut acct_buf),
+                STATUS_SUCCESS
+            );
+            let acct = std::ptr::read_unaligned(acct_buf as *const UserAccountInformation);
+            assert_eq!(read_unicode_string(&acct.user_name).as_deref(), Some("Administrator"));
+            assert_eq!(acct.user_id, DOMAIN_USER_RID_ADMIN);
+            assert_eq!(acct.primary_group_id, DOMAIN_GROUP_RID_USERS);
+            assert_eq!(acct.account_expires, i64::MAX);
+            SamFreeMemory(acct_buf);
+
+            // Calling SamDelete* with a mismatched handle type must fail without destroying it.
+            assert_eq!(SamDeleteUser(hdom), STATUS_INVALID_HANDLE);
+            assert_eq!(SamDeleteGroup(huser), STATUS_INVALID_HANDLE);
+            assert_eq!(SamDeleteAlias(huser), STATUS_INVALID_HANDLE);
+            let mut verify_buf: LPVOID = std::ptr::null_mut();
+            assert_eq!(
+                SamQueryInformationUser(huser, USER_NAME_INFORMATION, &mut verify_buf),
+                STATUS_SUCCESS
+            );
+            SamFreeMemory(verify_buf);
 
             // RidToSid.
             let mut usid: *mut u8 = std::ptr::null_mut();

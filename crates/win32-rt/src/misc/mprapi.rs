@@ -393,6 +393,39 @@ pub unsafe extern "win64" fn MprInfoDelete(header: LPVOID) -> DWORD {
     ERROR_SUCCESS
 }
 
+const MAX_RTR_INFO_SIZE: usize = 64 * 1024 * 1024;
+
+fn validate_rtr_header(hdr: &RtrInfoBlockHeader) -> Result<(usize, usize), DWORD> {
+    let hdr_sz = std::mem::size_of::<RtrInfoBlockHeader>();
+    let toc_sz = std::mem::size_of::<RtrTocEntry>();
+    let total_sz = hdr.size as usize;
+    if total_sz < hdr_sz || total_sz > MAX_RTR_INFO_SIZE {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let count = hdr.toc_entries_count as usize;
+    let max_tocs = (total_sz - hdr_sz) / toc_sz;
+    if count > max_tocs {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    Ok((total_sz, count))
+}
+
+fn validate_rtr_toc_span(toc: &RtrTocEntry, total_sz: usize) -> Result<(usize, usize), DWORD> {
+    let off = toc.offset as usize;
+    let blen = (toc.info_size as usize)
+        .checked_mul(toc.count as usize)
+        .ok_or(ERROR_INVALID_PARAMETER)?;
+    let end = off.checked_add(blen).ok_or(ERROR_INVALID_PARAMETER)?;
+    if off > total_sz || end > total_sz {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    Ok((off, blen))
+}
+
+fn align8_checked(len: usize) -> Option<usize> {
+    len.checked_add(7).map(|n| n & !7)
+}
+
 pub unsafe extern "win64" fn MprInfoDuplicate(
     header: LPVOID,
     new_header: *mut LPVOID,
@@ -402,7 +435,9 @@ pub unsafe extern "win64" fn MprInfoDuplicate(
     }
     std::ptr::write_unaligned(new_header, std::ptr::null_mut());
     let hdr = std::ptr::read_unaligned(header as *const RtrInfoBlockHeader);
-    let sz = (hdr.size as usize).max(std::mem::size_of::<RtrInfoBlockHeader>());
+    let Ok((sz, _)) = validate_rtr_header(&hdr) else {
+        return ERROR_INVALID_PARAMETER;
+    };
     let copy = crate::heap::alloc(sz, false) as *mut u8;
     if copy.is_null() {
         return ERROR_NOT_ENOUGH_MEMORY;
@@ -442,13 +477,21 @@ pub unsafe extern "win64" fn MprInfoBlockFind(
         return ERROR_INVALID_PARAMETER;
     }
     let hdr = std::ptr::read_unaligned(header as *const RtrInfoBlockHeader);
+    let (total_sz, count) = match validate_rtr_header(&hdr) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let base = header as *mut u8;
     let toc_base = base.add(std::mem::size_of::<RtrInfoBlockHeader>());
-    for i in 0..(hdr.toc_entries_count as usize) {
+    for i in 0..count {
         let toc = std::ptr::read_unaligned(
             toc_base.add(i * std::mem::size_of::<RtrTocEntry>()) as *const RtrTocEntry,
         );
         if toc.info_type == info_type {
+            let (off, _) = match validate_rtr_toc_span(&toc, total_sz) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
             if !item_size.is_null() {
                 std::ptr::write_unaligned(item_size, toc.info_size);
             }
@@ -456,7 +499,7 @@ pub unsafe extern "win64" fn MprInfoBlockFind(
                 std::ptr::write_unaligned(item_count, toc.count);
             }
             if !item_data.is_null() {
-                std::ptr::write_unaligned(item_data, base.add(toc.offset as usize));
+                std::ptr::write_unaligned(item_data, base.add(off));
             }
             return ERROR_SUCCESS;
         }
@@ -477,29 +520,54 @@ pub unsafe extern "win64" fn MprInfoBlockAdd(
     }
     std::ptr::write_unaligned(new_header, std::ptr::null_mut());
     let old_hdr = std::ptr::read_unaligned(header as *const RtrInfoBlockHeader);
+    let (old_sz, old_count) = match validate_rtr_header(&old_hdr) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Some(new_len) = (item_size as usize).checked_mul(item_count as usize) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if new_len > MAX_RTR_INFO_SIZE {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+
     let old_base = header as *const u8;
     let hdr_sz = std::mem::size_of::<RtrInfoBlockHeader>();
     let toc_sz = std::mem::size_of::<RtrTocEntry>();
-    let old_count = old_hdr.toc_entries_count as usize;
-    let mut blocks: Vec<(RtrTocEntry, Vec<u8>)> = Vec::with_capacity(old_count + 1);
+    let mut blocks: Vec<(RtrTocEntry, Vec<u8>)> = Vec::new();
+    if blocks.try_reserve_exact(old_count.saturating_add(1)).is_err() {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
 
     for i in 0..old_count {
         let toc = std::ptr::read_unaligned(old_base.add(hdr_sz + i * toc_sz) as *const RtrTocEntry);
         if toc.info_type == info_type {
             return ERROR_ALREADY_EXISTS;
         }
-        let blen = (toc.info_size as usize).saturating_mul(toc.count as usize);
-        let mut data = vec![0u8; blen];
-        if blen > 0 && (toc.offset as usize).saturating_add(blen) <= old_hdr.size as usize {
-            std::ptr::copy_nonoverlapping(old_base.add(toc.offset as usize), data.as_mut_ptr(), blen);
+        let (off, blen) = match validate_rtr_toc_span(&toc, old_sz) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut data = Vec::new();
+        if blen > 0 {
+            if data.try_reserve_exact(blen).is_err() {
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
+            data.resize(blen, 0);
+            std::ptr::copy_nonoverlapping(old_base.add(off), data.as_mut_ptr(), blen);
         }
         blocks.push((toc, data));
     }
 
-    let new_len = (item_size as usize).saturating_mul(item_count as usize);
-    let mut new_data = vec![0u8; new_len];
-    if new_len > 0 && !item_data.is_null() {
-        std::ptr::copy_nonoverlapping(item_data, new_data.as_mut_ptr(), new_len);
+    let mut new_data = Vec::new();
+    if new_len > 0 {
+        if new_data.try_reserve_exact(new_len).is_err() {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        }
+        new_data.resize(new_len, 0);
+        if !item_data.is_null() {
+            std::ptr::copy_nonoverlapping(item_data, new_data.as_mut_ptr(), new_len);
+        }
     }
     blocks.push((
         RtrTocEntry {
@@ -511,10 +579,18 @@ pub unsafe extern "win64" fn MprInfoBlockAdd(
         new_data,
     ));
 
-    let data_start = hdr_sz + blocks.len() * toc_sz;
+    let Some(data_start) = blocks.len().checked_mul(toc_sz).and_then(|n| hdr_sz.checked_add(n)) else {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    };
     let mut total_size = data_start;
     for (_, d) in &blocks {
-        total_size += (d.len() + 7) & !7;
+        let Some(padded) = align8_checked(d.len()).and_then(|p| total_size.checked_add(p)) else {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        };
+        total_size = padded;
+    }
+    if total_size > MAX_RTR_INFO_SIZE || total_size > u32::MAX as usize {
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
 
     let out = crate::heap::alloc(total_size, true) as *mut u8;
@@ -550,11 +626,17 @@ pub unsafe extern "win64" fn MprInfoBlockRemove(
     }
     std::ptr::write_unaligned(new_header, std::ptr::null_mut());
     let old_hdr = std::ptr::read_unaligned(header as *const RtrInfoBlockHeader);
+    let (old_sz, old_count) = match validate_rtr_header(&old_hdr) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
     let old_base = header as *const u8;
     let hdr_sz = std::mem::size_of::<RtrInfoBlockHeader>();
     let toc_sz = std::mem::size_of::<RtrTocEntry>();
-    let old_count = old_hdr.toc_entries_count as usize;
-    let mut blocks: Vec<(RtrTocEntry, Vec<u8>)> = Vec::with_capacity(old_count);
+    let mut blocks: Vec<(RtrTocEntry, Vec<u8>)> = Vec::new();
+    if blocks.try_reserve_exact(old_count).is_err() {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
     let mut found = false;
 
     for i in 0..old_count {
@@ -563,20 +645,35 @@ pub unsafe extern "win64" fn MprInfoBlockRemove(
             found = true;
             continue;
         }
-        let blen = (toc.info_size as usize).saturating_mul(toc.count as usize);
-        let mut data = vec![0u8; blen];
-        if blen > 0 && (toc.offset as usize).saturating_add(blen) <= old_hdr.size as usize {
-            std::ptr::copy_nonoverlapping(old_base.add(toc.offset as usize), data.as_mut_ptr(), blen);
+        let (off, blen) = match validate_rtr_toc_span(&toc, old_sz) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let mut data = Vec::new();
+        if blen > 0 {
+            if data.try_reserve_exact(blen).is_err() {
+                return ERROR_NOT_ENOUGH_MEMORY;
+            }
+            data.resize(blen, 0);
+            std::ptr::copy_nonoverlapping(old_base.add(off), data.as_mut_ptr(), blen);
         }
         blocks.push((toc, data));
     }
     if !found {
         return ERROR_NOT_FOUND;
     }
-    let data_start = hdr_sz + blocks.len() * toc_sz;
+    let Some(data_start) = blocks.len().checked_mul(toc_sz).and_then(|n| hdr_sz.checked_add(n)) else {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    };
     let mut total_size = data_start;
     for (_, d) in &blocks {
-        total_size += (d.len() + 7) & !7;
+        let Some(padded) = align8_checked(d.len()).and_then(|p| total_size.checked_add(p)) else {
+            return ERROR_NOT_ENOUGH_MEMORY;
+        };
+        total_size = padded;
+    }
+    if total_size > MAX_RTR_INFO_SIZE || total_size > u32::MAX as usize {
+        return ERROR_NOT_ENOUGH_MEMORY;
     }
     let out = crate::heap::alloc(total_size, true) as *mut u8;
     if out.is_null() {
@@ -1042,6 +1139,76 @@ mod tests {
             );
             assert_eq!(MprInfoDelete(hdr2), ERROR_SUCCESS);
             assert_eq!(MprInfoDelete(hdr3), ERROR_SUCCESS);
+
+            // Malformed guest headers must be rejected safely without OOB reads or OOM aborts.
+            let mut bad_tiny = RtrInfoBlockHeader {
+                version: RTR_INFO_BLOCK_VERSION,
+                size: 4, // < size_of::<RtrInfoBlockHeader>()
+                toc_entries_count: 0,
+            };
+            let mut bad_out: LPVOID = std::ptr::null_mut();
+            assert_eq!(
+                MprInfoBlockFind(&mut bad_tiny as *mut _ as LPVOID, 1, &mut isz, &mut icnt, &mut idata),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MprInfoBlockAdd(&mut bad_tiny as *mut _ as LPVOID, 1, 4, 1, payload.as_ptr(), &mut bad_out),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MprInfoBlockRemove(&mut bad_tiny as *mut _ as LPVOID, 1, &mut bad_out),
+                ERROR_INVALID_PARAMETER
+            );
+
+            let mut bad_count = RtrInfoBlockHeader {
+                version: RTR_INFO_BLOCK_VERSION,
+                size: 12,
+                toc_entries_count: 0x0FFF_FFFF,
+            };
+            assert_eq!(
+                MprInfoBlockFind(&mut bad_count as *mut _ as LPVOID, 1, &mut isz, &mut icnt, &mut idata),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MprInfoBlockAdd(&mut bad_count as *mut _ as LPVOID, 1, 4, 1, payload.as_ptr(), &mut bad_out),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MprInfoBlockRemove(&mut bad_count as *mut _ as LPVOID, 1, &mut bad_out),
+                ERROR_INVALID_PARAMETER
+            );
+
+            // Valid header size with 1 TOC entry whose offset points past hdr.size.
+            #[repr(C)]
+            struct BadTocBuf {
+                hdr: RtrInfoBlockHeader,
+                toc: RtrTocEntry,
+            }
+            let mut bad_toc = BadTocBuf {
+                hdr: RtrInfoBlockHeader {
+                    version: RTR_INFO_BLOCK_VERSION,
+                    size: std::mem::size_of::<BadTocBuf>() as DWORD,
+                    toc_entries_count: 1,
+                },
+                toc: RtrTocEntry {
+                    info_type: 0x99,
+                    info_size: 4,
+                    count: 1,
+                    offset: 4096, // OOB
+                },
+            };
+            assert_eq!(
+                MprInfoBlockFind(&mut bad_toc as *mut _ as LPVOID, 0x99, &mut isz, &mut icnt, &mut idata),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MprInfoBlockAdd(&mut bad_toc as *mut _ as LPVOID, 0xAA, 4, 1, payload.as_ptr(), &mut bad_out),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                MprInfoBlockRemove(&mut bad_toc as *mut _ as LPVOID, 0xAA, &mut bad_out),
+                ERROR_INVALID_PARAMETER
+            );
         }
     }
 }

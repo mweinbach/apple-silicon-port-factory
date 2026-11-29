@@ -53,62 +53,62 @@ pub const IID_IADS_AD_SYSTEM_INFO: Guid = guid("5bb11929-afd1-11d2-9cb9-0000f87a
 const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as HRESULT;
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as HRESULT;
 
-// Win32 directory / network error codes
+// Win32 directory / network error codes (winerror.h)
 const ERROR_CANCELLED: DWORD = 1223;
 const ERROR_CONNECTION_UNAVAIL: DWORD = 1201;
+const ERROR_LOGON_FAILURE: DWORD = 1326;
 const ERROR_NONE_MAPPED: DWORD = 1332;
 const ERROR_CANT_ACCESS_DOMAIN_INFO: DWORD = 1351;
+const ERROR_DS_NO_ATTRIBUTE_OR_VALUE: DWORD = 8202;
+const ERROR_DS_INVALID_ATTRIBUTE_SYNTAX: DWORD = 8203;
+const ERROR_DS_ATTRIBUTE_TYPE_UNDEFINED: DWORD = 8204;
+const ERROR_DS_ATTRIBUTE_OR_VALUE_EXISTS: DWORD = 8205;
+const ERROR_DS_BUSY: DWORD = 8206;
+const ERROR_DS_UNAVAILABLE: DWORD = 8207;
+const ERROR_DS_OBJ_CLASS_VIOLATION: DWORD = 8212;
+const ERROR_DS_CANT_ON_NON_LEAF: DWORD = 8213;
+const ERROR_DS_CANT_ON_RDN: DWORD = 8214;
+const ERROR_DS_CANT_MOD_OBJ_CLASS: DWORD = 8215;
 const ERROR_DS_OPERATIONS_ERROR: DWORD = 8224;
 const ERROR_DS_PROTOCOL_ERROR: DWORD = 8225;
 const ERROR_DS_TIMELIMIT_EXCEEDED: DWORD = 8226;
 const ERROR_DS_SIZELIMIT_EXCEEDED: DWORD = 8227;
-const ERROR_DS_COMPARE_FALSE: DWORD = 8228;
-const ERROR_DS_COMPARE_TRUE: DWORD = 8229;
-const ERROR_DS_AUTH_METHOD_NOT_SUPPORTED: DWORD = 8230;
-const ERROR_DS_STRONG_AUTH_REQUIRED: DWORD = 8231;
+const ERROR_DS_ADMIN_LIMIT_EXCEEDED: DWORD = 8228;
+const ERROR_DS_COMPARE_FALSE: DWORD = 8229;
+const ERROR_DS_COMPARE_TRUE: DWORD = 8230;
+const ERROR_DS_AUTH_METHOD_NOT_SUPPORTED: DWORD = 8231;
+const ERROR_DS_STRONG_AUTH_REQUIRED: DWORD = 8232;
+const ERROR_DS_INAPPROPRIATE_AUTH: DWORD = 8233;
+const ERROR_DS_AUTH_UNKNOWN: DWORD = 8234;
 const ERROR_DS_REFERRAL: DWORD = 8235;
-const ERROR_DS_ADMIN_LIMIT_EXCEEDED: DWORD = 8236;
-const ERROR_DS_UNAVAILABLE_CRIT_EXTENSION: DWORD = 8237;
-const ERROR_DS_CONFIDENTIALITY_REQUIRED: DWORD = 8238;
-const ERROR_DS_NO_ATTRIBUTE_OR_VALUE: DWORD = 8202;
-const ERROR_DS_ATTRIBUTE_TYPE_UNDEFINED: DWORD = 8204;
-const ERROR_DS_INAPPROPRIATE_MATCHING: DWORD = 8205;
+const ERROR_DS_UNAVAILABLE_CRIT_EXTENSION: DWORD = 8236;
+const ERROR_DS_CONFIDENTIALITY_REQUIRED: DWORD = 8237;
+const ERROR_DS_INAPPROPRIATE_MATCHING: DWORD = 8238;
 const ERROR_DS_CONSTRAINT_VIOLATION: DWORD = 8239;
-const ERROR_DS_ATTRIBUTE_OR_VALUE_EXISTS: DWORD = 8206;
-const ERROR_DS_INVALID_ATTRIBUTE_SYNTAX: DWORD = 8207;
 const ERROR_DS_NO_SUCH_OBJECT: DWORD = 8240;
 const ERROR_DS_ALIAS_PROBLEM: DWORD = 8241;
 const ERROR_DS_INVALID_DN_SYNTAX: DWORD = 8242;
 const ERROR_DS_IS_LEAF: DWORD = 8243;
 const ERROR_DS_ALIAS_DEREF_PROBLEM: DWORD = 8244;
-const ERROR_DS_INAPPROPRIATE_AUTH: DWORD = 8245;
-const ERROR_DS_SEC_DESC_INVALID: DWORD = 8357;
-const ERROR_DS_INSUFF_ACCESS_RIGHTS: DWORD = 8344;
-const ERROR_DS_BUSY: DWORD = 8206;
-const ERROR_DS_UNAVAILABLE: DWORD = 8207;
 const ERROR_DS_UNWILLING_TO_PERFORM: DWORD = 8245;
 const ERROR_DS_LOOP_DETECT: DWORD = 8246;
-const ERROR_DS_SORT_CONTROL_MISSING: DWORD = 8261;
-const ERROR_DS_OFFSET_RANGE_ERROR: DWORD = 8262;
 const ERROR_DS_NAMING_VIOLATION: DWORD = 8247;
-const ERROR_DS_OBJ_CLASS_VIOLATION: DWORD = 8212;
-const ERROR_DS_CANT_ON_NON_LEAF: DWORD = 8213;
-const ERROR_DS_CANT_ON_RDN: DWORD = 8214;
-const ERROR_DS_CANT_MOD_OBJ_CLASS: DWORD = 8215;
 const ERROR_DS_OBJECT_RESULTS_TOO_LARGE: DWORD = 8248;
 const ERROR_DS_AFFECTS_MULTIPLE_DSAS: DWORD = 8249;
 const ERROR_DS_SERVER_DOWN: DWORD = 8250;
 const ERROR_DS_LOCAL_ERROR: DWORD = 8251;
 const ERROR_DS_ENCODING_ERROR: DWORD = 8252;
 const ERROR_DS_DECODING_ERROR: DWORD = 8253;
-const ERROR_DS_AUTH_UNKNOWN: DWORD = 8255;
-const ERROR_DS_FILTER_UNKNOWN: DWORD = 8256;
-const ERROR_DS_PARAM_ERROR: DWORD = 8258;
-const ERROR_DS_NOT_SUPPORTED: DWORD = 8259;
-const ERROR_DS_CONTROL_NOT_FOUND: DWORD = 8260;
-const ERROR_DS_NO_RESULTS_RETURNED: DWORD = 8263;
-const ERROR_DS_CLIENT_LOOP: DWORD = 8265;
-const ERROR_DS_REFERRAL_LIMIT_EXCEEDED: DWORD = 8266;
+const ERROR_DS_FILTER_UNKNOWN: DWORD = 8254;
+const ERROR_DS_PARAM_ERROR: DWORD = 8255;
+const ERROR_DS_NOT_SUPPORTED: DWORD = 8256;
+const ERROR_DS_NO_RESULTS_RETURNED: DWORD = 8257;
+const ERROR_DS_CONTROL_NOT_FOUND: DWORD = 8258;
+const ERROR_DS_CLIENT_LOOP: DWORD = 8259;
+const ERROR_DS_REFERRAL_LIMIT_EXCEEDED: DWORD = 8260;
+const ERROR_DS_SORT_CONTROL_MISSING: DWORD = 8261;
+const ERROR_DS_OFFSET_RANGE_ERROR: DWORD = 8262;
+const ERROR_DS_INSUFF_ACCESS_RIGHTS: DWORD = 8344;
 
 // ADS_SEARCHPREF_ENUM / ADS_STATUSENUM / ADS_SCOPEENUM / ADS_OPTION_ENUM
 const ADS_SEARCHPREF_SIZE_LIMIT: u32 = 2;
@@ -206,7 +206,7 @@ pub fn map_ldap_error(err: DWORD) -> DWORD {
         0x23 => ERROR_DS_IS_LEAF,
         0x24 => ERROR_DS_ALIAS_DEREF_PROBLEM,
         0x30 => ERROR_DS_INAPPROPRIATE_AUTH,
-        0x31 => ERROR_DS_SEC_DESC_INVALID,
+        0x31 => ERROR_LOGON_FAILURE,
         0x32 => ERROR_DS_INSUFF_ACCESS_RIGHTS,
         0x33 => ERROR_DS_BUSY,
         0x34 => ERROR_DS_UNAVAILABLE,
@@ -659,15 +659,27 @@ struct LdapNamespaceObj {
 
 impl LdapNamespaceObj {
     unsafe fn from_open(iface: *mut c_void) -> *mut Self {
+        if iface.is_null() {
+            return std::ptr::null_mut();
+        }
         (iface as *mut u8).sub(std::mem::offset_of!(Self, vtbl_open)) as *mut Self
     }
     unsafe fn from_search(iface: *mut c_void) -> *mut Self {
+        if iface.is_null() {
+            return std::ptr::null_mut();
+        }
         (iface as *mut u8).sub(std::mem::offset_of!(Self, vtbl_search)) as *mut Self
     }
     unsafe fn from_dirobj(iface: *mut c_void) -> *mut Self {
+        if iface.is_null() {
+            return std::ptr::null_mut();
+        }
         (iface as *mut u8).sub(std::mem::offset_of!(Self, vtbl_dirobj)) as *mut Self
     }
     unsafe fn from_options(iface: *mut c_void) -> *mut Self {
+        if iface.is_null() {
+            return std::ptr::null_mut();
+        }
         (iface as *mut u8).sub(std::mem::offset_of!(Self, vtbl_options)) as *mut Self
     }
 
@@ -692,10 +704,12 @@ impl LdapNamespaceObj {
     }
 
     unsafe fn query_interface(this: *mut Self, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-        if riid.is_null() || out.is_null() {
+        if !out.is_null() {
+            write_null_out(out);
+        }
+        if this.is_null() || riid.is_null() || out.is_null() {
             return E_INVALIDARG;
         }
-        write_null_out(out);
         let Some(iid) = read_guid(riid) else {
             return E_INVALIDARG;
         };
@@ -915,9 +929,16 @@ unsafe fn attr_to_variant(attr: &CachedAttr, force_array: bool, out: *mut Varian
                 if sa.is_null() {
                     return E_OUTOFMEMORY;
                 }
-                let mut data: *mut c_void = std::ptr::null_mut();
-                if SafeArrayAccessData(sa, &mut data) == S_OK && !data.is_null() && !bytes.is_empty() {
-                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
+                if !bytes.is_empty() {
+                    let mut data: *mut c_void = std::ptr::null_mut();
+                    let hr = SafeArrayAccessData(sa, &mut data);
+                    if hr != S_OK {
+                        SafeArrayDestroy(sa);
+                        return hr;
+                    }
+                    if !data.is_null() {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data as *mut u8, bytes.len());
+                    }
                     SafeArrayUnaccessData(sa);
                 }
                 Variant {
@@ -1061,20 +1082,7 @@ unsafe extern "win64" fn ldapns_get_info_ex(
 
 // IADsOpenDSObject methods
 unsafe extern "win64" fn openobj_qi(iface: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    if riid.is_null() || out.is_null() {
-        return E_INVALIDARG;
-    }
-    let Some(iid) = read_guid(riid) else {
-        return E_INVALIDARG;
-    };
-    let this = LdapNamespaceObj::from_open(iface);
-    if iid == IID_IADS_OPEN_DS_OBJECT || iid == IID_IDispatch || iid == IID_IUnknown {
-        LdapNamespaceObj::add_ref(this);
-        std::ptr::write_unaligned(out, iface);
-        return S_OK;
-    }
-    write_null_out(out);
-    E_NOINTERFACE
+    LdapNamespaceObj::query_interface(LdapNamespaceObj::from_open(iface), riid, out)
 }
 unsafe extern "win64" fn openobj_add_ref(iface: *mut c_void) -> u32 {
     LdapNamespaceObj::add_ref(LdapNamespaceObj::from_open(iface))
@@ -1187,20 +1195,7 @@ struct SearchContext {
 }
 
 unsafe extern "win64" fn search_qi(iface: *mut c_void, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
-    if riid.is_null() || out.is_null() {
-        return E_INVALIDARG;
-    }
-    let Some(iid) = read_guid(riid) else {
-        return E_INVALIDARG;
-    };
-    let this = LdapNamespaceObj::from_search(iface);
-    if iid == IID_IDIRECTORY_SEARCH || iid == IID_IUnknown {
-        LdapNamespaceObj::add_ref(this);
-        std::ptr::write_unaligned(out, iface);
-        return S_OK;
-    }
-    write_null_out(out);
-    E_NOINTERFACE
+    LdapNamespaceObj::query_interface(LdapNamespaceObj::from_search(iface), riid, out)
 }
 unsafe extern "win64" fn search_add_ref(iface: *mut c_void) -> u32 {
     LdapNamespaceObj::add_ref(LdapNamespaceObj::from_search(iface))
@@ -1218,6 +1213,9 @@ unsafe extern "win64" fn search_set_pref(
         return E_ADS_BAD_PARAMETER;
     }
     let this = LdapNamespaceObj::from_search(iface);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let mut st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     for i in 0..(count as usize) {
         let mut p = std::ptr::read_unaligned(prefs.add(i));
@@ -1312,6 +1310,9 @@ unsafe extern "win64" fn search_execute(
         return E_ADS_BAD_PARAMETER;
     }
     let this = LdapNamespaceObj::from_search(iface);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let (ld, base_dn, scope, attrsonly) = {
         let st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
         let obj = st
@@ -1400,6 +1401,9 @@ unsafe extern "win64" fn search_get_next_row(iface: *mut c_void, res: LPVOID) ->
         return E_ADS_BAD_PARAMETER;
     }
     let this = LdapNamespaceObj::from_search(iface);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let ld = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).ld;
     let ctx = &mut *(res as *mut SearchContext);
     if !ctx.started {
@@ -1433,6 +1437,9 @@ unsafe extern "win64" fn search_get_next_col_name(
     }
     std::ptr::write_unaligned(name_out, std::ptr::null_mut());
     let this = LdapNamespaceObj::from_search(iface);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let ld = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).ld;
     let ctx = &mut *(res as *mut SearchContext);
     if ctx.entry == 0 {
@@ -1478,6 +1485,9 @@ unsafe extern "win64" fn search_get_column(
     }
     let col_name = read_wide_z(name, DEFAULT_MAX_STR_LEN);
     let this = LdapNamespaceObj::from_search(iface);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let (ld, host, ads_type) = {
         let st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
         (st.ld, st.host.clone(), get_schema_type(&col_name, &st.schema_defs))
@@ -1728,6 +1738,9 @@ unsafe extern "win64" fn options_get_option(
         return E_ADS_BAD_PARAMETER;
     }
     let this = LdapNamespaceObj::from_options(iface);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let (ld, host, referrals) = {
         let st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
         (st.ld, st.host.clone(), st.search.referrals)
@@ -1786,6 +1799,9 @@ unsafe extern "win64" fn options_set_option(
         return E_ADS_BAD_PARAMETER;
     }
     let this = LdapNamespaceObj::from_options(iface);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let mut st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     if st.ld == 0 {
         return E_NOTIMPL;
@@ -2118,10 +2134,29 @@ mod tests {
 
     #[test]
     fn ldap_path_schema_and_error_mapping() {
-        // Error mapping.
+        // Error mapping (verified against winerror.h).
         assert_eq!(map_ldap_error(0x00), ERROR_SUCCESS);
+        assert_eq!(map_ldap_error(0x0B), 8228); // ERROR_DS_ADMIN_LIMIT_EXCEEDED
+        assert_eq!(map_ldap_error(0x0C), 8236); // ERROR_DS_UNAVAILABLE_CRIT_EXTENSION
+        assert_eq!(map_ldap_error(0x0D), 8237); // ERROR_DS_CONFIDENTIALITY_REQUIRED
+        assert_eq!(map_ldap_error(0x12), 8238); // ERROR_DS_INAPPROPRIATE_MATCHING
+        assert_eq!(map_ldap_error(0x14), 8205); // ERROR_DS_ATTRIBUTE_OR_VALUE_EXISTS
+        assert_eq!(map_ldap_error(0x15), 8203); // ERROR_DS_INVALID_ATTRIBUTE_SYNTAX
         assert_eq!(map_ldap_error(0x20), ERROR_DS_NO_SUCH_OBJECT);
+        assert_eq!(map_ldap_error(0x30), 8233); // ERROR_DS_INAPPROPRIATE_AUTH
+        assert_eq!(map_ldap_error(0x31), 1326); // ERROR_LOGON_FAILURE
+        assert_eq!(map_ldap_error(0x33), 8206); // ERROR_DS_BUSY
+        assert_eq!(map_ldap_error(0x34), 8207); // ERROR_DS_UNAVAILABLE
+        assert_eq!(map_ldap_error(0x35), 8245); // ERROR_DS_UNWILLING_TO_PERFORM
         assert_eq!(map_ldap_error(0x51), ERROR_DS_SERVER_DOWN);
+        assert_eq!(map_ldap_error(0x56), 8234); // ERROR_DS_AUTH_UNKNOWN
+        assert_eq!(map_ldap_error(0x57), 8254); // ERROR_DS_FILTER_UNKNOWN
+        assert_eq!(map_ldap_error(0x59), 8255); // ERROR_DS_PARAM_ERROR
+        assert_eq!(map_ldap_error(0x5C), 8256); // ERROR_DS_NOT_SUPPORTED
+        assert_eq!(map_ldap_error(0x5D), 8258); // ERROR_DS_CONTROL_NOT_FOUND
+        assert_eq!(map_ldap_error(0x5E), 8257); // ERROR_DS_NO_RESULTS_RETURNED
+        assert_eq!(map_ldap_error(0x60), 8259); // ERROR_DS_CLIENT_LOOP
+        assert_eq!(map_ldap_error(0x61), 8260); // ERROR_DS_REFERRAL_LIMIT_EXCEEDED
 
         // LDAP path parsing.
         assert_eq!(
@@ -2210,14 +2245,57 @@ mod tests {
                 LdapNamespaceObj::query_interface(ns, &IID_IDIRECTORY_SEARCH, &mut srch),
                 E_NOINTERFACE
             );
-            // IADsOpenDSObject IS available.
+            // IADsOpenDSObject IS available; verify COM identity & symmetry through openobj_qi.
             let mut open_if: *mut c_void = std::ptr::null_mut();
             assert_eq!(
                 LdapNamespaceObj::query_interface(ns, &IID_IADS_OPEN_DS_OBJECT, &mut open_if),
                 S_OK
             );
+            assert_ne!(open_if, ns_raw);
+            let mut unk_from_open: *mut c_void = std::ptr::null_mut();
+            assert_eq!(openobj_qi(open_if, &IID_IUnknown, &mut unk_from_open), S_OK);
+            assert_eq!(unk_from_open, ns_raw); // COM identity: canonical IUnknown == &vtbl_iads
+            LdapNamespaceObj::release(unk_from_open as *mut LdapNamespaceObj);
+
+            let mut dir_from_open: *mut c_void = std::ptr::null_mut();
+            assert_eq!(openobj_qi(open_if, &IID_IDIRECTORY_OBJECT, &mut dir_from_open), S_OK);
+            assert!(!dir_from_open.is_null());
+            dirobj_release(dir_from_open);
+
+            // Null interface and null riid guards must zero *out and return E_INVALIDARG.
+            let mut sentinel: *mut c_void = 0xDEADusize as *mut c_void;
+            assert_eq!(openobj_qi(std::ptr::null_mut(), &IID_IUnknown, &mut sentinel), E_INVALIDARG);
+            assert!(sentinel.is_null());
+            let mut sentinel2: *mut c_void = 0xDEADusize as *mut c_void;
+            assert_eq!(openobj_qi(open_if, std::ptr::null(), &mut sentinel2), E_INVALIDARG);
+            assert!(sentinel2.is_null());
+            let mut sentinel3: *mut c_void = 0xDEADusize as *mut c_void;
+            assert_eq!(search_qi(std::ptr::null_mut(), &IID_IUnknown, &mut sentinel3), E_INVALIDARG);
+            assert!(sentinel3.is_null());
+
             openobj_release(open_if);
             LdapNamespaceObj::release(ns);
+
+            // Empty octet string must not leave the SAFEARRAY locked on VariantClear.
+            let empty_octet = CachedAttr {
+                name: "objectSid".to_string(),
+                ads_type: ADSTYPE_OCTET_STRING,
+                values: vec![String::new()],
+            };
+            let mut v = Variant::default();
+            assert_eq!(attr_to_variant(&empty_octet, false, &mut v), S_OK);
+            assert_eq!(v.vt, VT_ARRAY | VT_UI1);
+            assert_eq!(VariantClear(&mut v as *mut Variant as *mut u8), S_OK);
+
+            // Non-empty octet string round-trips and unlocks cleanly.
+            let nonempty_octet = CachedAttr {
+                name: "objectSid".to_string(),
+                ads_type: ADSTYPE_OCTET_STRING,
+                values: vec!["ABCD".to_string()],
+            };
+            assert_eq!(attr_to_variant(&nonempty_octet, false, &mut v), S_OK);
+            assert_eq!(v.vt, VT_ARRAY | VT_UI1);
+            assert_eq!(VariantClear(&mut v as *mut Variant as *mut u8), S_OK);
 
             // Unknown CLSID returns CLASS_E_CLASSNOTAVAILABLE.
             let unknown = guid("11111111-2222-3333-4444-555555555555");
