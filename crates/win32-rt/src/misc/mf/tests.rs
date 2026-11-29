@@ -6279,3 +6279,204 @@ fn media_session_clear_current_flag_handles_matching_mismatching_null_and_pendin
         com_call_release(mt);
     }
 }
+
+#[test]
+fn media_session_reentrant_stop_from_on_clock_start_suppresses_started_event() {
+    use std::sync::atomic::AtomicUsize;
+
+    #[repr(C)]
+    struct StopOnStartCb {
+        vtbl: *const usize,
+        refs: AtomicU32,
+        session: AtomicUsize,
+        samples: AtomicU32,
+    }
+
+    unsafe extern "win64" fn scb_qi(
+        this: usize,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        write_null_out(ppv);
+        let g = read_guid(riid).unwrap();
+        if g == IID_IUnknown
+            || g == IID_IMFClockStateSink
+            || g == IID_IMFSampleGrabberSinkCallback
+        {
+            (&*(this as *const StopOnStartCb))
+                .refs
+                .fetch_add(1, Ordering::AcqRel);
+            std::ptr::write_unaligned(ppv, this as *mut c_void);
+            return S_OK;
+        }
+        E_NOINTERFACE
+    }
+    unsafe extern "win64" fn scb_add_ref(this: usize) -> u32 {
+        (&*(this as *const StopOnStartCb))
+            .refs
+            .fetch_add(1, Ordering::AcqRel)
+            + 1
+    }
+    unsafe extern "win64" fn scb_release(this: usize) -> u32 {
+        let obj = &*(this as *const StopOnStartCb);
+        let prev = obj.refs.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            drop(Box::from_raw(this as *mut StopOnStartCb));
+            0
+        } else {
+            prev.saturating_sub(1)
+        }
+    }
+    unsafe extern "win64" fn scb_on_clock_start(this: usize, _sys: i64, _off: i64) -> HRESULT {
+        let obj = &*(this as *const StopOnStartCb);
+        let sess = obj.session.swap(0, Ordering::AcqRel);
+        if sess != 0 {
+            // Re-entrantly call IMFMediaSession::Stop (slot 11) from inside OnClockStart.
+            let hr = com_call_slot(sess as *mut c_void, 11, 0, 0, 0);
+            assert_eq!(hr, S_OK);
+        }
+        S_OK
+    }
+    unsafe extern "win64" fn scb_on_clock_stop(_this: usize, _sys: i64) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "win64" fn scb_on_clock_pause(_this: usize, _sys: i64) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "win64" fn scb_on_clock_restart(_this: usize, _sys: i64) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "win64" fn scb_on_clock_rate(_this: usize, _sys: i64, _rate: f32) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "win64" fn scb_on_set_clk(_this: usize, _clk: *mut c_void) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "win64" fn scb_on_sample(
+        this: usize,
+        _major: *const Guid,
+        _flags: u32,
+        _t: i64,
+        _d: i64,
+        _buf: *const u8,
+        _len: u32,
+    ) -> HRESULT {
+        (&*(this as *const StopOnStartCb))
+            .samples
+            .fetch_add(1, Ordering::AcqRel);
+        S_OK
+    }
+    unsafe extern "win64" fn scb_on_shutdown(_this: usize) -> HRESULT {
+        S_OK
+    }
+
+    static SCB_VTBL: OnceLock<[usize; 11]> = OnceLock::new();
+    let vtbl = SCB_VTBL.get_or_init(|| {
+        register_vtable([
+            scb_qi as *const () as usize,
+            scb_add_ref as *const () as usize,
+            scb_release as *const () as usize,
+            scb_on_clock_start as *const () as usize,
+            scb_on_clock_stop as *const () as usize,
+            scb_on_clock_pause as *const () as usize,
+            scb_on_clock_restart as *const () as usize,
+            scb_on_clock_rate as *const () as usize,
+            scb_on_set_clk as *const () as usize,
+            scb_on_sample as *const () as usize,
+            scb_on_shutdown as *const () as usize,
+        ])
+    });
+
+    unsafe {
+        let video_major = guid("73646976-0000-0010-8000-00aa00389b71");
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(mt, 24);
+        assert_eq!(set_guid(mt, &MF_MT_MAJOR_TYPE, &video_major), S_OK);
+
+        let cb = Box::into_raw(Box::new(StopOnStartCb {
+            vtbl: vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
+            session: AtomicUsize::new(0),
+            samples: AtomicU32::new(0),
+        }));
+        let (topo, src, pd, sd, act) = build_single_stream_topology(
+            mt,
+            cb as *mut c_void,
+            vec![make_sample_with_bytes(&[0xD1], 0, 0, 100_000)],
+        );
+
+        let mut sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+        (*cb).session.store(sess as usize, Ordering::Release);
+
+        let s_get_ev: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            vslot(sess, 3);
+        let s_set_topo: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT =
+            vslot(sess, 7);
+        let s_start: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+            vslot(sess, 9);
+        let s_pause: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 10);
+        let s_shutdown: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(sess, 13);
+
+        let pv_empty = [0u8; 24];
+        assert_eq!(s_set_topo(sess, 0, topo), S_OK);
+        assert_eq!(s_start(sess, std::ptr::null(), pv_empty.as_ptr()), S_OK);
+
+        // Drain all queued session events: we must see MESessionStopped and NEVER a stale
+        // MESessionStarted or MF_TOPOSTATUS_STARTED_SOURCE emitted after Stop() canceled Start().
+        let mut saw_stopped = false;
+        loop {
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            if s_get_ev(sess, MF_EVENT_FLAG_NO_WAIT, &mut ev) != S_OK || ev.is_null() {
+                break;
+            }
+            let mut met = 0u32;
+            let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
+            if met == ME_SESSION_TOPOLOGY_STATUS {
+                let mut ts = 0u32;
+                if com_call_slot(
+                    ev,
+                    7,
+                    (&MF_EVENT_TOPOLOGY_STATUS as *const Guid) as u64,
+                    (&mut ts as *mut u32) as u64,
+                    0,
+                ) == S_OK
+                {
+                    assert_ne!(
+                        ts, MF_TOPOSTATUS_STARTED_SOURCE,
+                        "canceled Start must not emit MF_TOPOSTATUS_STARTED_SOURCE"
+                    );
+                }
+            }
+            com_call_release(ev);
+            assert_ne!(
+                met, ME_SESSION_STARTED,
+                "canceled Start must not emit MESessionStarted after re-entrant Stop()"
+            );
+            assert_ne!(met, ME_SESSION_ENDED);
+            if met == ME_SESSION_STOPPED {
+                saw_stopped = true;
+            }
+        }
+        assert!(saw_stopped, "expected MESessionStopped from re-entrant Stop()");
+        assert_eq!((*cb).samples.load(Ordering::Acquire), 0);
+        assert_eq!((*(src as *const TestMediaSource)).stops.load(Ordering::Acquire), 1);
+        assert_eq!(s_pause(sess), MF_E_INVALID_STATE_TRANSITION);
+
+        let mut clk: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sess, 14, (&mut clk as *mut *mut c_void) as u64, 0, 0), S_OK);
+        let mut clk_state = 0u32;
+        assert_eq!(com_call_slot(clk, 6, 0, (&mut clk_state as *mut u32) as u64, 0), S_OK);
+        assert_eq!(clk_state, 2, "clock must remain STOPPED after re-entrant Stop()");
+        com_call_release(clk);
+
+        assert_eq!(s_shutdown(sess), S_OK);
+        com_call_release(sess);
+        for p in [topo, src, pd, sd, act, cb as *mut c_void, mt] {
+            com_call_release(p);
+        }
+    }
+}

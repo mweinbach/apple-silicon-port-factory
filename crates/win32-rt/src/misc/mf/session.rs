@@ -87,6 +87,7 @@ fn system_time_100ns() -> i64 {
 
 struct ClockState {
     state: u32,
+    gen: u64,
     base_offset_100ns: i64,
     start_instant: Option<Instant>,
     time_source: usize,      // AddRef'd IMFPresentationTimeSource*
@@ -522,7 +523,7 @@ unsafe extern "win64" fn clock_start(this: usize, start_offset: i64) -> HRESULT 
             return ts_hr;
         }
     }
-    {
+    let my_gen = {
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
         if start_offset == PRESENTATION_CURRENT_POSITION
             && st.state == MFCLOCK_STATE_RUNNING
@@ -534,15 +535,20 @@ unsafe extern "win64" fn clock_start(this: usize, start_offset: i64) -> HRESULT 
         }
         st.start_instant = Some(Instant::now());
         st.state = MFCLOCK_STATE_RUNNING;
-    }
+        st.gen = st.gen.wrapping_add(1);
+        st.gen
+    };
     for s in sinks {
         if s != ts_sink {
-            if was_paused_resume {
-                // IMFClockStateSink::OnClockRestart is slot 6.
-                let _ = com_call_slot(s as *mut c_void, 6, sys_t as u64, 0, 0);
-            } else {
-                // IMFClockStateSink::OnClockStart is slot 3.
-                let _ = com_call_slot(s as *mut c_void, 3, sys_t as u64, eff_offset as u64, 0);
+            let still_current = c.state.lock().unwrap_or_else(|e| e.into_inner()).gen == my_gen;
+            if still_current {
+                if was_paused_resume {
+                    // IMFClockStateSink::OnClockRestart is slot 6.
+                    let _ = com_call_slot(s as *mut c_void, 6, sys_t as u64, 0, 0);
+                } else {
+                    // IMFClockStateSink::OnClockStart is slot 3.
+                    let _ = com_call_slot(s as *mut c_void, 3, sys_t as u64, eff_offset as u64, 0);
+                }
             }
         }
         com_call_release(s as *mut c_void);
@@ -580,14 +586,16 @@ unsafe extern "win64" fn clock_stop(this: usize) -> HRESULT {
             return ts_hr;
         }
     }
-    {
+    let my_gen = {
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
         st.state = MFCLOCK_STATE_STOPPED;
         st.base_offset_100ns = 0;
         st.start_instant = None;
-    }
+        st.gen = st.gen.wrapping_add(1);
+        st.gen
+    };
     for s in sinks {
-        if s != ts_sink {
+        if s != ts_sink && c.state.lock().unwrap_or_else(|e| e.into_inner()).gen == my_gen {
             // IMFClockStateSink::OnClockStop is slot 4.
             let _ = com_call_slot(s as *mut c_void, 4, sys_t as u64, 0, 0);
         }
@@ -626,14 +634,16 @@ unsafe extern "win64" fn clock_pause(this: usize) -> HRESULT {
             return ts_hr;
         }
     }
-    {
+    let my_gen = {
         let mut st = c.state.lock().unwrap_or_else(|e| e.into_inner());
         st.base_offset_100ns = st.current_time_100ns();
         st.start_instant = None;
         st.state = MFCLOCK_STATE_PAUSED;
-    }
+        st.gen = st.gen.wrapping_add(1);
+        st.gen
+    };
     for s in sinks {
-        if s != ts_sink {
+        if s != ts_sink && c.state.lock().unwrap_or_else(|e| e.into_inner()).gen == my_gen {
             // IMFClockStateSink::OnClockPause is slot 5.
             let _ = com_call_slot(s as *mut c_void, 5, sys_t as u64, 0, 0);
         }
@@ -672,6 +682,7 @@ unsafe fn create_presentation_clock() -> *mut c_void {
         refs: AtomicU32::new(1),
         state: Mutex::new(ClockState {
             state: MFCLOCK_STATE_STOPPED,
+            gen: 0,
             base_offset_100ns: 0,
             start_instant: None,
             time_source: 0,
@@ -2142,6 +2153,27 @@ unsafe fn spawn_pipeline_pump(
                                 std::ptr::null_mut(),
                                 None,
                             );
+                            com_call_release(next_topo_ptr as *mut c_void);
+                            drop(eq);
+                            drop(clk);
+                            break 'topology;
+                        }
+                        let still_active = !pump_is_stopped(&ctrl_c) && {
+                            let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                            !st.shutdown
+                                && st.run_state == SessionRunState::Started
+                                && st
+                                    .current_topology
+                                    .as_ref()
+                                    .is_some_and(|c| c.topology == next_topo_ptr)
+                        };
+                        if !still_active {
+                            for s in next_pump_sources {
+                                com_call_release(s as *mut c_void);
+                            }
+                            for (_, _, ssink) in routes {
+                                com_call_release(ssink as *mut c_void);
+                            }
                             com_call_release(next_topo_ptr as *mut c_void);
                             drop(eq);
                             drop(clk);
@@ -3655,11 +3687,12 @@ unsafe fn start_current_topology_sync(
     // MESessionEnded. If IMFPresentationClock::Start fails (e.g., installed time source rejects
     // OnClockStart), roll back sources, pump, and session state and propagate the error honestly.
     let mut final_hr = S_OK;
+    let mut should_release_gate = false;
     if !pump_is_stopped(&pump_gate) {
         // IMFPresentationClock::Start is slot 13.
         let clk_hr = com_call_slot(clk, 13, start_offset as u64, 0, 0);
         if clk_hr < 0 {
-            let aborted_pump = {
+            let (aborted_pump, same_gen) = {
                 let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
                 let taken = if st
                     .pump
@@ -3670,7 +3703,8 @@ unsafe fn start_current_topology_sync(
                 } else {
                     None
                 };
-                if !st.shutdown && st.op_gen == start_gen {
+                let same_gen = !st.shutdown && st.op_gen == start_gen;
+                if same_gen {
                     st.run_state = if prev_run_state == SessionRunState::Closed {
                         SessionRunState::Closed
                     } else {
@@ -3683,7 +3717,7 @@ unsafe fn start_current_topology_sync(
                         }
                     }
                 }
-                taken
+                (taken, same_gen)
             };
             if let Some(p) = aborted_pump {
                 p.stop_and_wait();
@@ -3693,11 +3727,14 @@ unsafe fn start_current_topology_sync(
                 pump_gate.1.notify_all();
             }
             for started in started_sources {
-                let _ = com_call_slot(started as *mut c_void, 10, 0, 0, 0);
+                if same_gen {
+                    let _ = com_call_slot(started as *mut c_void, 10, 0, 0, 0);
+                }
                 com_call_release(started as *mut c_void);
             }
-            if prev_run_state == SessionRunState::Started
-                || prev_run_state == SessionRunState::Paused
+            if same_gen
+                && (prev_run_state == SessionRunState::Started
+                    || prev_run_state == SessionRunState::Paused)
             {
                 let _ = com_call_slot(clk, 14, 0, 0, 0);
             }
@@ -3706,16 +3743,33 @@ unsafe fn start_current_topology_sync(
             for started in started_sources {
                 com_call_release(started as *mut c_void);
             }
-            if first_start {
-                emit_session_event(
-                    eq,
-                    ME_SESSION_TOPOLOGY_STATUS,
-                    S_OK,
-                    topo_ptr as *mut c_void,
-                    Some(MF_TOPOSTATUS_STARTED_SOURCE),
-                );
+            // Revalidate after clock callbacks return: a re-entrant OnClockStart/OnClockRestart
+            // callback may have called Stop/Pause/Close/Shutdown/SetTopology and canceled this
+            // start. Never emit stale STARTED_SOURCE/MESessionStarted or open the pump gate if so.
+            let still_active = {
+                let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                !st.shutdown
+                    && st.op_gen == start_gen
+                    && st.run_state == SessionRunState::Started
+                    && st
+                        .pump
+                        .as_ref()
+                        .is_some_and(|p| Arc::ptr_eq(&p.ctrl, &pump_gate))
+                    && !pump_is_stopped(&pump_gate)
+            };
+            if still_active {
+                if first_start {
+                    emit_session_event(
+                        eq,
+                        ME_SESSION_TOPOLOGY_STATUS,
+                        S_OK,
+                        topo_ptr as *mut c_void,
+                        Some(MF_TOPOSTATUS_STARTED_SOURCE),
+                    );
+                }
+                emit_session_event(eq, ME_SESSION_STARTED, S_OK, std::ptr::null_mut(), None);
+                should_release_gate = true;
             }
-            emit_session_event(eq, ME_SESSION_STARTED, S_OK, std::ptr::null_mut(), None);
         }
     } else {
         for started in started_sources {
@@ -3726,7 +3780,7 @@ unsafe fn start_current_topology_sync(
     com_call_release(topo_ptr as *mut c_void);
     com_call_release(eq);
 
-    if final_hr >= 0 {
+    if final_hr >= 0 && should_release_gate {
         pump_release_gate(&pump_gate);
     }
     final_hr
