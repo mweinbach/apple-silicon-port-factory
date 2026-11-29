@@ -16,7 +16,7 @@ use crate::types::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -86,26 +86,57 @@ unsafe fn write_trust_level(out: *mut i32) -> HRESULT {
 }
 
 // ============================================================================
+// Reference-counted COM guard (never invokes COM while holding a Mutex)
+// ============================================================================
+
+/// Reference-counted ownership guard for a single COM reference stored inside a
+/// free-threaded (`IAgileObject`) collection.
+///
+/// Cloning `Arc<RetainedCom>` under a mutex keeps the underlying COM object alive
+/// after unlocking without invoking `AddRef`/`Release` while holding the mutex.
+/// `IUnknown::Release` only runs when the last `Arc` drops (always outside any mutex).
+struct RetainedCom(usize);
+
+impl RetainedCom {
+    /// Wrap an already-owned COM reference (caller transfers 1 ref without AddRef).
+    fn from_owned(ptr: *mut c_void) -> Arc<Self> {
+        Arc::new(Self(ptr as usize))
+    }
+
+    /// AddRef `ptr` (outside any mutex) and return a guard owning that reference.
+    unsafe fn retain(ptr: *mut c_void) -> Arc<Self> {
+        com_call_add_ref(ptr);
+        Arc::new(Self(ptr as usize))
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
+impl Drop for RetainedCom {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { com_call_release(self.0 as *mut c_void) };
+        }
+    }
+}
+
+// ============================================================================
 // PropertySet: IPropertySet + IMap<HSTRING, IInspectable*>
 // ============================================================================
 
 struct PropertySetData {
-    entries: Mutex<HashMap<String, usize>>,
+    entries: Mutex<HashMap<String, Option<Arc<RetainedCom>>>>,
 }
 
 impl Drop for PropertySetData {
     fn drop(&mut self) {
-        let mut to_release = Vec::new();
-        if let Ok(mut guard) = self.entries.lock() {
-            for (_, ptr_val) in guard.drain() {
-                if ptr_val != 0 {
-                    to_release.push(ptr_val as *mut c_void);
-                }
-            }
-        }
-        for p in to_release {
-            unsafe { com_call_release(p) };
-        }
+        let drained: Vec<Option<Arc<RetainedCom>>> = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        drop(drained);
     }
 }
 
@@ -202,16 +233,20 @@ unsafe extern "win64" fn pset_lookup(
     write_null_out(out);
     let key_str = hstring_to_rust(key);
     let obj = &*PropertySetObj::from_map(this);
-    let found = {
-        let guard = obj.data.entries.lock().unwrap();
-        guard.get(&key_str).copied()
+    let found: Option<Option<Arc<RetainedCom>>> = {
+        let guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&key_str).cloned()
     };
     match found {
-        Some(ptr_val) => {
-            let p = ptr_val as *mut c_void;
-            if !p.is_null() {
-                com_call_add_ref(p);
-            }
+        Some(opt_guard) => {
+            let p = if let Some(h) = opt_guard {
+                let ptr = h.as_ptr();
+                com_call_add_ref(ptr);
+                drop(h);
+                ptr
+            } else {
+                std::ptr::null_mut()
+            };
             std::ptr::write_unaligned(out, p);
             S_OK
         }
@@ -224,7 +259,7 @@ unsafe extern "win64" fn pset_get_size(this: *mut c_void, out: *mut u32) -> HRES
         return E_POINTER;
     }
     let obj = &*PropertySetObj::from_map(this);
-    let len = obj.data.entries.lock().unwrap().len() as u32;
+    let len = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
     std::ptr::write_unaligned(out, len);
     S_OK
 }
@@ -235,7 +270,7 @@ unsafe extern "win64" fn pset_has_key(this: *mut c_void, key: usize, out: *mut u
     }
     let key_str = hstring_to_rust(key);
     let obj = &*PropertySetObj::from_map(this);
-    let has = obj.data.entries.lock().unwrap().contains_key(&key_str);
+    let has = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key_str);
     std::ptr::write_unaligned(out, u8::from(has));
     S_OK
 }
@@ -246,15 +281,10 @@ unsafe extern "win64" fn pset_get_view(this: *mut c_void, out: *mut *mut c_void)
     }
     write_null_out(out);
     let obj = &*PropertySetObj::from_map(this);
-    let snapshot: Vec<(String, usize)> = {
-        let guard = obj.data.entries.lock().unwrap();
-        guard.iter().map(|(k, &v)| (k.clone(), v)).collect()
+    let snapshot: Vec<(String, Option<Arc<RetainedCom>>)> = {
+        let guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     };
-    for &(_, ptr_val) in &snapshot {
-        if ptr_val != 0 {
-            com_call_add_ref(ptr_val as *mut c_void);
-        }
-    }
     std::ptr::write_unaligned(out, create_map_view(snapshot));
     S_OK
 }
@@ -269,20 +299,18 @@ unsafe extern "win64" fn pset_insert(
         return E_POINTER;
     }
     let key_str = hstring_to_rust(key);
-    if !value.is_null() {
-        com_call_add_ref(value);
-    }
+    let retained = if value.is_null() {
+        None
+    } else {
+        Some(RetainedCom::retain(value))
+    };
     let obj = &*PropertySetObj::from_map(this);
     let prev = {
-        let mut guard = obj.data.entries.lock().unwrap();
-        guard.insert(key_str, value as usize)
+        let mut guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(key_str, retained)
     };
     let replaced = prev.is_some();
-    if let Some(old_val) = prev {
-        if old_val != 0 {
-            com_call_release(old_val as *mut c_void);
-        }
-    }
+    drop(prev);
     std::ptr::write_unaligned(out_replaced, u8::from(replaced));
     S_OK
 }
@@ -291,32 +319,25 @@ unsafe extern "win64" fn pset_remove(this: *mut c_void, key: usize) -> HRESULT {
     let key_str = hstring_to_rust(key);
     let obj = &*PropertySetObj::from_map(this);
     let removed = {
-        let mut guard = obj.data.entries.lock().unwrap();
+        let mut guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&key_str)
     };
-    match removed {
-        Some(old_val) => {
-            if old_val != 0 {
-                com_call_release(old_val as *mut c_void);
-            }
-            S_OK
-        }
-        None => E_BOUNDS,
+    let existed = removed.is_some();
+    drop(removed);
+    if existed {
+        S_OK
+    } else {
+        E_BOUNDS
     }
 }
 
 unsafe extern "win64" fn pset_clear(this: *mut c_void) -> HRESULT {
     let obj = &*PropertySetObj::from_map(this);
-    let old_vals: Vec<*mut c_void> = {
-        let mut guard = obj.data.entries.lock().unwrap();
-        guard
-            .drain()
-            .filter_map(|(_, v)| if v != 0 { Some(v as *mut c_void) } else { None })
-            .collect()
+    let old_vals: Vec<Option<Arc<RetainedCom>>> = {
+        let mut guard = obj.data.entries.lock().unwrap_or_else(|e| e.into_inner());
+        guard.drain().map(|(_, v)| v).collect()
     };
-    for p in old_vals {
-        com_call_release(p);
-    }
+    drop(old_vals);
     S_OK
 }
 
@@ -382,17 +403,7 @@ unsafe fn create_property_set() -> *mut c_void {
 // ============================================================================
 
 struct MapViewData {
-    entries: HashMap<String, usize>,
-}
-
-impl Drop for MapViewData {
-    fn drop(&mut self) {
-        for (_, v) in self.entries.drain() {
-            if v != 0 {
-                unsafe { com_call_release(v as *mut c_void) };
-            }
-        }
-    }
+    entries: HashMap<String, Option<Arc<RetainedCom>>>,
 }
 
 static MAP_VIEW_VTBL: OnceLock<[usize; 10]> = OnceLock::new();
@@ -438,12 +449,15 @@ unsafe extern "win64" fn map_view_lookup(
     }
     write_null_out(out);
     let key_str = hstring_to_rust(key);
-    match ComObj::inner(this).entries.get(&key_str).copied() {
-        Some(ptr_val) => {
-            let p = ptr_val as *mut c_void;
-            if !p.is_null() {
-                com_call_add_ref(p);
-            }
+    match ComObj::inner(this).entries.get(&key_str) {
+        Some(opt_guard) => {
+            let p = if let Some(h) = opt_guard {
+                let ptr = h.as_ptr();
+                com_call_add_ref(ptr);
+                ptr
+            } else {
+                std::ptr::null_mut()
+            };
             std::ptr::write_unaligned(out, p);
             S_OK
         }
@@ -486,7 +500,7 @@ unsafe extern "win64" fn map_view_split(
     S_OK
 }
 
-unsafe fn create_map_view(items: Vec<(String, usize)>) -> *mut c_void {
+unsafe fn create_map_view(items: Vec<(String, Option<Arc<RetainedCom>>)>) -> *mut c_void {
     let vtbl = register_vtable_once(&MAP_VIEW_VTBL, || {
         [
             map_view_qi as *const () as usize,
@@ -512,7 +526,7 @@ struct AppDataContainerData {
     name: String,
     locality: i32,
     values_ptr: usize,
-    containers: Mutex<HashMap<String, usize>>,
+    containers: Mutex<HashMap<String, Arc<RetainedCom>>>,
 }
 
 impl Drop for AppDataContainerData {
@@ -520,17 +534,11 @@ impl Drop for AppDataContainerData {
         if self.values_ptr != 0 {
             unsafe { com_call_release(self.values_ptr as *mut c_void) };
         }
-        let mut children = Vec::new();
-        if let Ok(mut guard) = self.containers.lock() {
-            for (_, v) in guard.drain() {
-                if v != 0 {
-                    children.push(v as *mut c_void);
-                }
-            }
-        }
-        for c in children {
-            unsafe { com_call_release(c) };
-        }
+        let children: Vec<Arc<RetainedCom>> = {
+            let mut guard = self.containers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        drop(children);
     }
 }
 
@@ -619,39 +627,45 @@ unsafe extern "win64" fn container_create_container(
         return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
-    let existing = {
-        let guard = inner.containers.lock().unwrap();
-        guard.get(&child_name).copied()
+    let existing: Option<Arc<RetainedCom>> = {
+        let guard = inner.containers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.get(&child_name).cloned()
     };
-    if let Some(ptr_val) = existing {
-        let p = ptr_val as *mut c_void;
+    if let Some(h) = existing {
+        let p = h.as_ptr();
         com_call_add_ref(p);
+        drop(h);
         std::ptr::write_unaligned(out, p);
         return S_OK;
     }
     if disposition == CREATE_DISPOSITION_EXISTING {
         return 0x8007_0002u32 as i32;
     }
-    let created = create_container(child_name.clone(), inner.locality);
-    let winner = {
-        let mut guard = inner.containers.lock().unwrap();
-        if let Some(&other) = guard.get(&child_name) {
-            Err(other as *mut c_void)
+    let created = RetainedCom::from_owned(create_container(child_name.clone(), inner.locality));
+    let winner: Result<Arc<RetainedCom>, (Arc<RetainedCom>, Arc<RetainedCom>)> = {
+        let mut guard = inner.containers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(other) = guard.get(&child_name).cloned() {
+            Err((other, created))
         } else {
-            guard.insert(child_name, created as usize);
-            Ok(created)
+            let keep_alive = Arc::clone(&created);
+            guard.insert(child_name, created);
+            Ok(keep_alive)
         }
     };
     match winner {
-        Ok(p) => {
+        Ok(h) => {
+            let p = h.as_ptr();
             com_call_add_ref(p);
+            drop(h);
             std::ptr::write_unaligned(out, p);
             S_OK
         }
-        Err(existing_p) => {
-            com_call_release(created);
-            com_call_add_ref(existing_p);
-            std::ptr::write_unaligned(out, existing_p);
+        Err((existing_h, unused_created)) => {
+            drop(unused_created);
+            let p = existing_h.as_ptr();
+            com_call_add_ref(p);
+            drop(existing_h);
+            std::ptr::write_unaligned(out, p);
             S_OK
         }
     }
@@ -661,15 +675,11 @@ unsafe extern "win64" fn container_delete_container(
     name: usize,
 ) -> HRESULT {
     let child_name = hstring_to_rust(name);
-    let removed = {
-        let mut guard = ComObj::inner(this).containers.lock().unwrap();
+    let removed: Option<Arc<RetainedCom>> = {
+        let mut guard = ComObj::inner(this).containers.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&child_name)
     };
-    if let Some(ptr_val) = removed {
-        if ptr_val != 0 {
-            com_call_release(ptr_val as *mut c_void);
-        }
-    }
+    drop(removed);
     S_OK
 }
 
@@ -709,7 +719,7 @@ unsafe fn create_container(name: String, locality: i32) -> *mut c_void {
 struct ApplicationDataState {
     version: AtomicU32,
     next_token: AtomicI64,
-    handlers: Mutex<HashMap<i64, usize>>,
+    handlers: Mutex<HashMap<i64, Arc<RetainedCom>>>,
     local_settings: usize,
     roaming_settings: usize,
 }
@@ -722,17 +732,11 @@ impl Drop for ApplicationDataState {
         if self.roaming_settings != 0 {
             unsafe { com_call_release(self.roaming_settings as *mut c_void) };
         }
-        let mut to_release = Vec::new();
-        if let Ok(mut guard) = self.handlers.lock() {
-            for (_, v) in guard.drain() {
-                if v != 0 {
-                    to_release.push(v as *mut c_void);
-                }
-            }
-        }
-        for p in to_release {
-            unsafe { com_call_release(p) };
-        }
+        let to_release: Vec<Arc<RetainedCom>> = {
+            let mut guard = self.handlers.lock().unwrap_or_else(|e| e.into_inner());
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        drop(to_release);
     }
 }
 
@@ -895,12 +899,12 @@ unsafe extern "win64" fn app_data_add_data_changed(
     if handler.is_null() {
         return E_INVALIDARG;
     }
-    com_call_add_ref(handler);
+    let retained = RetainedCom::retain(handler);
     let inner = ComObj::inner(this);
     let token = inner.next_token.fetch_add(1, Ordering::Relaxed);
     {
-        let mut guard = inner.handlers.lock().unwrap();
-        guard.insert(token, handler as usize);
+        let mut guard = inner.handlers.lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(token, retained);
     }
     std::ptr::write_unaligned(out_token, token);
     S_OK
@@ -909,15 +913,11 @@ unsafe extern "win64" fn app_data_remove_data_changed(
     this: *mut ComObj<ApplicationDataState>,
     token: i64,
 ) -> HRESULT {
-    let removed = {
-        let mut guard = ComObj::inner(this).handlers.lock().unwrap();
+    let removed: Option<Arc<RetainedCom>> = {
+        let mut guard = ComObj::inner(this).handlers.lock().unwrap_or_else(|e| e.into_inner());
         guard.remove(&token)
     };
-    if let Some(ptr_val) = removed {
-        if ptr_val != 0 {
-            com_call_release(ptr_val as *mut c_void);
-        }
-    }
+    drop(removed);
     S_OK
 }
 unsafe extern "win64" fn app_data_signal_data_changed(
@@ -1281,6 +1281,190 @@ mod tests {
             com_call_release(app_data);
             com_call_release(statics);
             com_call_release(fac);
+        }
+    }
+
+    #[test]
+    fn property_set_concurrent_lookup_view_insert_remove_clear() {
+        struct TrackedVal {
+            drops: Arc<AtomicU32>,
+        }
+        impl Drop for TrackedVal {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        static TRACKED_VAL_VTBL: OnceLock<[usize; 6]> = OnceLock::new();
+        unsafe extern "win64" fn tv_qi(
+            this: *mut ComObj<TrackedVal>,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            qi_helper(this, riid, ppv, &[IID_IInspectable, IID_IAgileObject])
+        }
+        unsafe extern "win64" fn tv_iids(
+            _this: *mut ComObj<TrackedVal>,
+            c: *mut u32,
+            i: *mut *mut Guid,
+        ) -> HRESULT {
+            write_iids(c, i, &[])
+        }
+        unsafe extern "win64" fn tv_name(
+            _this: *mut ComObj<TrackedVal>,
+            o: *mut usize,
+        ) -> HRESULT {
+            write_hstring(o, "Test.TrackedVal")
+        }
+        unsafe extern "win64" fn tv_trust(
+            _this: *mut ComObj<TrackedVal>,
+            o: *mut i32,
+        ) -> HRESULT {
+            write_trust_level(o)
+        }
+        let tv_vtbl = register_vtable_once(&TRACKED_VAL_VTBL, || {
+            [
+                tv_qi as *const () as usize,
+                com_add_ref::<TrackedVal> as *const () as usize,
+                com_release::<TrackedVal> as *const () as usize,
+                tv_iids as *const () as usize,
+                tv_name as *const () as usize,
+                tv_trust as *const () as usize,
+            ]
+        });
+
+        unsafe {
+            let pset = create_property_set();
+            let mut map: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(pset, &IID_IMap_HSTRING_IInspectable, &mut map), S_OK);
+            com_call_release(pset);
+
+            let drops = Arc::new(AtomicU32::new(0));
+            let created = Arc::new(AtomicU32::new(0));
+
+            // Writer thread hammers Insert (replace), Remove, Clear with fresh COM objects.
+            com_call_add_ref(map);
+            let map_w = map as usize;
+            let drops_w = Arc::clone(&drops);
+            let created_w = Arc::clone(&created);
+            let vtbl_addr = tv_vtbl as usize;
+            let writer = std::thread::spawn(move || {
+                let m = map_w as *mut c_void;
+                let vtbl = vtbl_addr as *const usize;
+                let keys = ["alpha", "beta", "gamma", "delta"];
+                for iter in 0..80usize {
+                    let k = rust_to_hstring(keys[iter % keys.len()]).unwrap();
+                    let val = ComObj::new(vtbl, TrackedVal { drops: Arc::clone(&drops_w) })
+                        as *mut c_void;
+                    created_w.fetch_add(1, Ordering::SeqCst);
+                    let mut replaced = 0u8;
+                    assert_eq!(
+                        com_call_slot(m, 10, k as u64, val as u64, &mut replaced as *mut _ as u64),
+                        S_OK
+                    );
+                    com_call_release(val);
+                    if iter % 3 == 0 {
+                        let _ = com_call_slot(m, 11, k as u64, 0, 0); // Remove
+                    }
+                    if iter % 11 == 0 {
+                        assert_eq!(com_call_slot(m, 12, 0, 0, 0), S_OK); // Clear
+                    }
+                    WindowsDeleteString(k);
+                }
+                com_call_release(m);
+            });
+
+            // Reader thread hammers Lookup and GetView concurrently.
+            com_call_add_ref(map);
+            let map_r = map as usize;
+            let reader = std::thread::spawn(move || {
+                let m = map_r as *mut c_void;
+                let keys = ["alpha", "beta", "gamma", "delta"];
+                for iter in 0..120usize {
+                    let k = rust_to_hstring(keys[iter % keys.len()]).unwrap();
+                    let mut found: *mut c_void = std::ptr::null_mut();
+                    let hr = com_call_slot(m, 6, k as u64, &mut found as *mut _ as u64, 0);
+                    if hr == S_OK && !found.is_null() {
+                        com_call_release(found);
+                    }
+                    let mut view: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(com_call_slot(m, 9, &mut view as *mut _ as u64, 0, 0), S_OK);
+                    let mut vfound: *mut c_void = std::ptr::null_mut();
+                    let vhr = com_call_slot(view, 6, k as u64, &mut vfound as *mut _ as u64, 0);
+                    if vhr == S_OK && !vfound.is_null() {
+                        com_call_release(vfound);
+                    }
+                    com_call_release(view);
+                    WindowsDeleteString(k);
+                }
+                com_call_release(m);
+            });
+
+            writer.join().unwrap();
+            reader.join().unwrap();
+            com_call_release(map);
+
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                created.load(Ordering::SeqCst),
+                "every inserted COM value must be cleanly released without UAF or leak"
+            );
+        }
+    }
+
+    #[test]
+    fn container_concurrent_create_and_delete() {
+        unsafe {
+            let parent = create_container("Root".to_string(), LOCALITY_LOCAL);
+            let mut handles = Vec::new();
+
+            // 2 creator threads racing on overlapping names + 1 deleter thread
+            for t in 0..2usize {
+                com_call_add_ref(parent);
+                let p_addr = parent as usize;
+                handles.push(std::thread::spawn(move || {
+                    let p = p_addr as *mut c_void;
+                    let names = ["Audio", "Video", "Input", "Controls"];
+                    for i in 0..80usize {
+                        let nm_str = names[(i + t) % names.len()];
+                        let nm = rust_to_hstring(nm_str).unwrap();
+                        let mut child: *mut c_void = std::ptr::null_mut();
+                        assert_eq!(
+                            com_call_slot(p, 10, nm as u64, 0, &mut child as *mut _ as u64),
+                            S_OK
+                        );
+                        assert!(!child.is_null());
+                        // Exercise returned COM pointer to confirm it is live.
+                        let mut got_name: usize = 0;
+                        assert_eq!(
+                            com_call_slot(child, 6, &mut got_name as *mut _ as u64, 0, 0),
+                            S_OK
+                        );
+                        assert_eq!(hstring_to_rust(got_name), nm_str);
+                        WindowsDeleteString(got_name);
+                        com_call_release(child);
+                        WindowsDeleteString(nm);
+                    }
+                    com_call_release(p);
+                }));
+            }
+
+            com_call_add_ref(parent);
+            let p_del = parent as usize;
+            handles.push(std::thread::spawn(move || {
+                let p = p_del as *mut c_void;
+                let names = ["Audio", "Video", "Input", "Controls"];
+                for i in 0..100usize {
+                    let nm = rust_to_hstring(names[i % names.len()]).unwrap();
+                    assert_eq!(com_call_slot(p, 11, nm as u64, 0, 0), S_OK);
+                    WindowsDeleteString(nm);
+                }
+                com_call_release(p);
+            }));
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            com_call_release(parent);
         }
     }
 
