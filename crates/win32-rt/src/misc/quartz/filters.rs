@@ -1239,6 +1239,18 @@ pub fn create_pin(
     })) as *mut c_void
 }
 
+/// Clear the non-owning `owner_filter` back-pointer on a `PinObj` before its
+/// owning filter is freed, preventing use-after-free in `IPin::QueryPinInfo`.
+pub(crate) unsafe fn detach_pin_owner(pin: usize) {
+    if pin != 0 {
+        let vtbl = std::ptr::read_unaligned(pin as *const *const usize);
+        if vtbl == pin_vtable() {
+            let pin_obj = &*(pin as *const PinObj);
+            pin_obj.state.lock().unwrap_or_else(|e| e.into_inner()).owner_filter = 0;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Generic DirectShow BaseFilter + AsyncReader (IFileSourceFilter)
 // ---------------------------------------------------------------------------
@@ -1325,12 +1337,7 @@ unsafe fn filter_release_inner(base_ptr: *mut BaseFilterObj) -> u32 {
         }
         for p in pins {
             if p != 0 {
-                // Clear back-pointer on our PinObj before releasing.
-                let vtbl = std::ptr::read_unaligned(p as *const *const usize);
-                if vtbl == pin_vtable() {
-                    let pin = &*(p as *const PinObj);
-                    pin.state.lock().unwrap_or_else(|e| e.into_inner()).owner_filter = 0;
-                }
+                detach_pin_owner(p);
                 com_call_release(p as *mut c_void);
             }
         }

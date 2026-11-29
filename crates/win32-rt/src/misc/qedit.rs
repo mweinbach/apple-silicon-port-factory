@@ -139,6 +139,7 @@ unsafe fn sg_release_inner(base_ptr: *mut SampleGrabberObj) -> u32 {
         }
         for p in pins {
             if p != 0 {
+                crate::misc::quartz::filters::detach_pin_owner(p);
                 com_call_release(p as *mut c_void);
             }
         }
@@ -2166,5 +2167,25 @@ mod tests {
         }
         let _ = std::fs::remove_file(&host_avi);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn pin_outliving_sample_grabber_detaches_owner_safely() {
+        unsafe {
+            let mut sg: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                create_instance(&CLSID_SampleGrabber, &IID_IBaseFilter, std::ptr::null_mut(), &mut sg),
+                Some(S_OK)
+            );
+            let pin_id: Vec<u16> = "In\0".encode_utf16().collect();
+            let mut pin: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(sg, 11, pin_id.as_ptr() as u64, (&mut pin as *mut *mut c_void) as u64, 0), S_OK);
+            assert!(!pin.is_null());
+            com_call_release(sg);
+            let mut info = crate::misc::quartz::abi::PinInfo::default();
+            assert_eq!(com_call_slot(pin, 8, (&mut info as *mut crate::misc::quartz::abi::PinInfo) as u64, 0, 0), S_OK);
+            assert!(info.p_filter.is_null());
+            com_call_release(pin);
+        }
     }
 }

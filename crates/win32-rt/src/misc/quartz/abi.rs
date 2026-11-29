@@ -335,6 +335,16 @@ pub struct PinInfo {
     pub ach_name: [u16; MAX_PIN_NAME],
 }
 
+impl Default for PinInfo {
+    fn default() -> Self {
+        Self {
+            p_filter: std::ptr::null_mut(),
+            dir: 0,
+            ach_name: [0; MAX_PIN_NAME],
+        }
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<PinInfo>() == 272);
 
 #[repr(C)]

@@ -619,7 +619,9 @@ unsafe fn builtin_handle_message(
             let bi_out = std::ptr::read_unaligned(icd.lpbi_output);
             let w = bi_in.bi_width.unsigned_abs() as usize;
             let h = bi_in.bi_height.unsigned_abs() as usize;
-            if w == 0 || h == 0 {
+            let out_w = bi_out.bi_width.unsigned_abs() as usize;
+            let out_h = bi_out.bi_height.unsigned_abs() as usize;
+            if w == 0 || h == 0 || out_w != w || out_h != h {
                 return ICERR_BADFORMAT;
             }
             match codec {
@@ -2958,6 +2960,68 @@ mod tests {
             );
             assert_eq!(&dst_px[0..3], &[10, 20, 30]);
             assert_eq!(&dst_px[3..6], &[10, 20, 30]);
+        }
+    }
+
+    #[test]
+    fn ic_decompress_rejects_mismatched_dimensions() {
+        unsafe {
+            // DIB 24->32 with smaller output dimensions must return ICERR_BADFORMAT, not panic
+            let hic_dib = ICOpen(ICTYPE_VIDEO, FCC_DIB, ICMODE_DECOMPRESS);
+            assert_ne!(hic_dib, 0);
+            let mut bi_in = BitmapInfoHeader {
+                bi_size: 40,
+                bi_width: 8,
+                bi_height: 4,
+                bi_planes: 1,
+                bi_bit_count: 24,
+                bi_compression: BI_RGB,
+                ..Default::default()
+            };
+            let mut bi_out = BitmapInfoHeader {
+                bi_size: 40,
+                bi_width: 2,
+                bi_height: 2,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                bi_compression: BI_RGB,
+                ..Default::default()
+            };
+            let mut src = [0u8; 8 * 4 * 3];
+            let mut dst = [0u8; 2 * 2 * 4];
+            assert_eq!(
+                ICDecompress(
+                    hic_dib,
+                    0,
+                    &mut bi_in,
+                    src.as_mut_ptr() as *mut c_void,
+                    &mut bi_out,
+                    dst.as_mut_ptr() as *mut c_void,
+                ),
+                ICERR_BADFORMAT as u32
+            );
+            assert_eq!(ICClose(hic_dib), ICERR_OK);
+
+            // YUY2 with mismatched output height/width must return ICERR_BADFORMAT
+            let hic_yuy2 = ICOpen(ICTYPE_VIDEO, FCC_YUY2, ICMODE_DECOMPRESS);
+            assert_ne!(hic_yuy2, 0);
+            bi_in.bi_bit_count = 16;
+            bi_in.bi_compression = FCC_YUY2;
+            bi_out.bi_bit_count = 24;
+            let mut yuy2_src = [0u8; 8 * 4 * 2];
+            let mut rgb_dst = [0u8; 2 * 2 * 3];
+            assert_eq!(
+                ICDecompress(
+                    hic_yuy2,
+                    0,
+                    &mut bi_in,
+                    yuy2_src.as_mut_ptr() as *mut c_void,
+                    &mut bi_out,
+                    rgb_dst.as_mut_ptr() as *mut c_void,
+                ),
+                ICERR_BADFORMAT as u32
+            );
+            assert_eq!(ICClose(hic_yuy2), ICERR_OK);
         }
     }
 }

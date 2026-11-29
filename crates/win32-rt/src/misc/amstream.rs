@@ -715,6 +715,16 @@ unsafe extern "win64" fn mst_alloc_sample(
         .map(|o| mstrm_alloc_sample(o, pp))
         .unwrap_or(E_INVALIDARG)
 }
+unsafe extern "win64" fn mst_create_shared(
+    this: usize,
+    _ex: *mut c_void,
+    _f: u32,
+    pp: *mut *mut c_void,
+) -> HRESULT {
+    mstrm_from_off(this, MS_OFF_TYPED)
+        .map(|o| mstrm_alloc_sample(o, pp))
+        .unwrap_or(E_INVALIDARG)
+}
 
 unsafe extern "win64" fn dd_get_format(
     this: usize,
@@ -930,7 +940,7 @@ fn dd_stream_vtable() -> *const usize {
             mst_get_info as *const () as usize,
             msa_set_same_fmt as *const () as usize,
             mst_alloc_sample as *const () as usize,
-            mst_alloc_sample as *const () as usize,
+            mst_create_shared as *const () as usize,
             msa_send_eos as *const () as usize,
             dd_get_format as *const () as usize,
             dd_set_format as *const () as usize,
@@ -953,7 +963,7 @@ fn audio_stream_vtable() -> *const usize {
             mst_get_info as *const () as usize,
             msa_set_same_fmt as *const () as usize,
             mst_alloc_sample as *const () as usize,
-            mst_alloc_sample as *const () as usize,
+            mst_create_shared as *const () as usize,
             msa_send_eos as *const () as usize,
             au_get_format as *const () as usize,
             au_set_format as *const () as usize,
@@ -1405,6 +1415,9 @@ impl Drop for MmStreamInner {
         unsafe {
             for s in streams {
                 if s != 0 {
+                    // Detach non-owning parent_mm back-pointer (IAMMediaStream::JoinAMMultiMediaStream)
+                    // before releasing the stream, preventing UAF on surviving stream refs.
+                    let _ = com_call_slot(s as *mut c_void, 11, 0, 0, 0);
                     com_call_release(s as *mut c_void);
                 }
             }
@@ -2116,6 +2129,93 @@ mod tests {
         let dll = dlls.iter().find(|d| d.name == "amstream.dll").expect("amstream.dll missing");
         for name in ["DllCanUnloadNow", "DllGetClassObject", "DllRegisterServer", "DllUnregisterServer"] {
             assert!(dll.exports.iter().any(|e| e.name == name), "missing amstream export {name}");
+        }
+    }
+
+    #[test]
+    fn typed_stream_create_shared_sample_and_parent_detach_on_drop() {
+        unsafe {
+            let mut mms: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                create_instance(
+                    &CLSID_AMMultiMediaStream,
+                    &IID_IAMMultiMediaStream,
+                    std::ptr::null_mut(),
+                    &mut mms,
+                ),
+                Some(S_OK)
+            );
+            assert_eq!(com_call_slot(mms, 12, STREAMTYPE_READ as u64, 0, 0), S_OK);
+
+            // Add video + audio streams (IAMMultiMediaStream::AddMediaStream = slot 15)
+            let mut v_stream: *mut c_void = std::ptr::null_mut();
+            let hr = crate::com::com_call_slot_raw(
+                mms,
+                15,
+                &[
+                    0,
+                    (&MSPID_PrimaryVideo as *const Guid) as u64,
+                    0,
+                    (&mut v_stream as *mut *mut c_void) as u64,
+                ],
+            )
+            .unwrap() as HRESULT;
+            assert_eq!(hr, S_OK);
+            assert!(!v_stream.is_null());
+
+            let mut a_stream: *mut c_void = std::ptr::null_mut();
+            let hr2 = crate::com::com_call_slot_raw(
+                mms,
+                15,
+                &[
+                    0,
+                    (&MSPID_PrimaryAudio as *const Guid) as u64,
+                    0,
+                    (&mut a_stream as *mut *mut c_void) as u64,
+                ],
+            )
+            .unwrap() as HRESULT;
+            assert_eq!(hr2, S_OK);
+            assert!(!a_stream.is_null());
+
+            // QI typed IDirectDrawMediaStream and call CreateSharedSample (slot 7) with non-zero dwFlags
+            let mut dd_stream: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(v_stream, &IID_IDirectDrawMediaStream, &mut dd_stream), S_OK);
+            let mut shared_v: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(dd_stream, 7, 0, 0x1234, (&mut shared_v as *mut *mut c_void) as u64),
+                S_OK
+            );
+            assert!(!shared_v.is_null());
+            com_call_release(shared_v);
+            com_call_release(dd_stream);
+
+            // QI typed IAudioMediaStream and call CreateSharedSample (slot 7) with non-zero dwFlags
+            let mut au_stream: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(a_stream, &IID_IAudioMediaStream, &mut au_stream), S_OK);
+            let mut shared_a: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(au_stream, 7, 0, 0x5678, (&mut shared_a as *mut *mut c_void) as u64),
+                S_OK
+            );
+            assert!(!shared_a.is_null());
+            com_call_release(shared_a);
+            com_call_release(au_stream);
+
+            // Release IAMMultiMediaStream while still holding v_stream and a_stream;
+            // GetMultiMediaStream (slot 3) must safely return NULL (no UAF).
+            com_call_release(mms);
+
+            let mut mm_out: *mut c_void = 0xDEAD as *mut c_void;
+            assert_eq!(com_call_slot(v_stream, 3, (&mut mm_out as *mut *mut c_void) as u64, 0, 0), S_OK);
+            assert!(mm_out.is_null());
+
+            let mut mm_out2: *mut c_void = 0xBEEF as *mut c_void;
+            assert_eq!(com_call_slot(a_stream, 3, (&mut mm_out2 as *mut *mut c_void) as u64, 0, 0), S_OK);
+            assert!(mm_out2.is_null());
+
+            com_call_release(a_stream);
+            com_call_release(v_stream);
         }
     }
 }

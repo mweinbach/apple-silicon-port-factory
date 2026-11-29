@@ -396,13 +396,13 @@ pub unsafe extern "win64" fn DriverProc(
                     }
                 }
                 if dev.graph != 0 {
-                    com_call_add_ref(dev.graph as *mut c_void);
                     Some((dev.graph, dev.time_format, dev.audio_on))
                 } else {
                     None
                 }
             };
             if let Some((fg, tf, audio_on)) = fg_opt {
+                com_call_add_ref(fg as *mut c_void);
                 if (flags & MCI_SET_TIME_FORMAT) != 0 && (flags & MCI_TEST) == 0 {
                     let mut ms: *mut c_void = std::ptr::null_mut();
                     if com_call_qi(fg as *mut c_void, &IID_IMediaSeeking, &mut ms) == S_OK
@@ -694,13 +694,13 @@ pub unsafe extern "win64" fn DriverProc(
                     }
                 }
                 if dev.graph != 0 {
-                    com_call_add_ref(dev.graph as *mut c_void);
                     Some((dev.graph, dev.hwnd, dev.visible))
                 } else {
                     None
                 }
             };
             if let Some((fg, hwnd, visible)) = fg_opt {
+                com_call_add_ref(fg as *mut c_void);
                 if (flags & MCI_TEST) == 0 {
                     let mut vw: *mut c_void = std::ptr::null_mut();
                     if com_call_qi(fg as *mut c_void, &IID_IVideoWindow, &mut vw) == S_OK
@@ -880,6 +880,40 @@ mod tests {
             );
             let got_rc = where_parms.rc;
             assert_eq!(got_rc, [10, 20, 640, 480]);
+
+            // MCI_SET (time format + audio) and MCI_WINDOW exercise lock-released AddRef paths
+            let set_parms = MciSetParms {
+                dw_callback: 0,
+                dw_time_format: MCI_FORMAT_FRAMES,
+                dw_audio: 0,
+            };
+            assert_eq!(
+                DriverProc(
+                    dev_id,
+                    std::ptr::null_mut(),
+                    MCI_SET,
+                    (MCI_SET_TIME_FORMAT | MCI_SET_AUDIO | MCI_SET_OFF) as isize,
+                    (&set_parms as *const MciSetParms) as isize,
+                ),
+                0
+            );
+            let cap_w: Vec<u16> = "Quartz Test\0".encode_utf16().collect();
+            let win_parms = MciDgvWindowParmsW {
+                dw_callback: 0,
+                h_wnd: 0x1234,
+                n_cmd_show: 1,
+                lpstr_text: cap_w.as_ptr(),
+            };
+            assert_eq!(
+                DriverProc(
+                    dev_id,
+                    std::ptr::null_mut(),
+                    MCI_WINDOW,
+                    (MCI_DGV_WINDOW_HWND | MCI_DGV_WINDOW_STATE | MCI_DGV_WINDOW_TEXT) as isize,
+                    (&win_parms as *const MciDgvWindowParmsW) as isize,
+                ),
+                0
+            );
 
             // Close releases FilterGraph cleanly
             assert_eq!(DriverProc(dev_id, std::ptr::null_mut(), MCI_CLOSE_DRIVER, 0, 0), 0);
