@@ -412,20 +412,21 @@ pub unsafe extern "win64" fn _vcomp_for_static_simple_init(
         }
         return;
     }
-    let step_u = step as u32;
-    let iterations = if increment != 0 {
-        1u32.wrapping_add(last.wrapping_sub(first) / step_u)
+    let step_u = step as u64;
+    let iterations: u64 = if increment != 0 {
+        1u64 + (last.wrapping_sub(first) as u64 / step_u)
     } else {
-        let it = 1u32.wrapping_add(first.wrapping_sub(last) / step_u);
+        let it = 1u64 + (first.wrapping_sub(last) as u64 / step_u);
         step = step.wrapping_neg();
         it
     };
-    let mut per_thread = iterations / num_threads;
-    let remaining = iterations - per_thread * num_threads;
-    if thread_num < remaining {
+    let nt = num_threads as u64;
+    let mut per_thread = iterations / nt;
+    let remaining = iterations - per_thread * nt;
+    if (thread_num as u64) < remaining {
         per_thread += 1;
     } else if per_thread != 0 {
-        first = first.wrapping_add(remaining.wrapping_mul(step as u32));
+        first = first.wrapping_add((remaining as u32).wrapping_mul(step as u32));
     } else {
         if !begin.is_null() {
             std::ptr::write_unaligned(begin, first);
@@ -435,8 +436,8 @@ pub unsafe extern "win64" fn _vcomp_for_static_simple_init(
         }
         return;
     }
-    let b = first.wrapping_add(per_thread.wrapping_mul(thread_num).wrapping_mul(step as u32));
-    let e = b.wrapping_add(per_thread.wrapping_sub(1).wrapping_mul(step as u32));
+    let b = first.wrapping_add((per_thread as u32).wrapping_mul(thread_num).wrapping_mul(step as u32));
+    let e = b.wrapping_add(((per_thread - 1) as u32).wrapping_mul(step as u32));
     if !begin.is_null() {
         std::ptr::write_unaligned(begin, b);
     }
@@ -573,15 +574,17 @@ pub unsafe extern "win64" fn _vcomp_for_static_init(
         chunksize = 1;
     }
     let cs = chunksize as u64;
-    let num_chunks = iterations.div_ceil(cs) as u32;
-    let per_thread = num_chunks / num_threads;
-    let remaining = num_chunks - per_thread * num_threads;
+    let num_chunks = iterations.div_ceil(cs);
+    let nt = num_threads.max(1) as u64;
+    let per_thread = num_chunks / nt;
+    let remaining = num_chunks - per_thread * nt;
     let b = first.wrapping_add((thread_num as i32).wrapping_mul(chunksize).wrapping_mul(step));
     let e = b.wrapping_add(chunksize.wrapping_sub(1).wrapping_mul(step));
     let nx = chunksize.wrapping_mul(num_threads as i32).wrapping_mul(step);
-    let lc = first.wrapping_add((num_chunks.wrapping_sub(1) as i32).wrapping_mul(chunksize).wrapping_mul(step));
+    let lc = first.wrapping_add(((num_chunks - 1) as i32).wrapping_mul(chunksize).wrapping_mul(step));
     if !loops.is_null() {
-        std::ptr::write_unaligned(loops, per_thread + u32::from(thread_num < remaining));
+        let thread_loops = per_thread + u64::from((thread_num as u64) < remaining);
+        std::ptr::write_unaligned(loops, u32::try_from(thread_loops).unwrap_or(u32::MAX));
     }
     if !begin.is_null() {
         std::ptr::write_unaligned(begin, b);
@@ -692,7 +695,14 @@ pub unsafe extern "win64" fn _vcomp_for_static_init_i8(
 
 pub unsafe extern "win64" fn _vcomp_for_static_end() {}
 
-fn for_dynamic_init_common(flags: u32, mut first: u64, last: u64, mut step: i64, chunksize: u64) {
+fn for_dynamic_init_common(
+    flags: u32,
+    mut first: u64,
+    last: u64,
+    span: u64,
+    mut step: i64,
+    chunksize: u64,
+) {
     let mut ty = flags & !VCOMP_DYNAMIC_FLAGS_INCREMENT;
     with_tls(|t| {
         if step <= 0 {
@@ -700,13 +710,10 @@ fn for_dynamic_init_common(flags: u32, mut first: u64, last: u64, mut step: i64,
             return;
         }
         let step_u = step as u128;
-        let iterations: u128 = if (flags & VCOMP_DYNAMIC_FLAGS_INCREMENT) != 0 {
-            1u128 + (last.wrapping_sub(first) as u128 / step_u)
-        } else {
-            let it = 1u128 + (first.wrapping_sub(last) as u128 / step_u);
+        let iterations: u128 = 1u128 + (span as u128 / step_u);
+        if (flags & VCOMP_DYNAMIC_FLAGS_INCREMENT) == 0 {
             step = step.wrapping_neg();
-            it
-        };
+        }
         let num_threads = t.team.num_threads().max(1) as u128;
         let thread_num = t.thread_num as u128;
         if ty == VCOMP_DYNAMIC_FLAGS_STATIC {
@@ -785,7 +792,12 @@ pub unsafe extern "win64" fn _vcomp_for_dynamic_init(
     step: i32,
     chunksize: u32,
 ) {
-    for_dynamic_init_common(flags, first as u64, last as u64, step as i64, chunksize as u64);
+    let span = if (flags & VCOMP_DYNAMIC_FLAGS_INCREMENT) != 0 {
+        last.wrapping_sub(first) as u64
+    } else {
+        first.wrapping_sub(last) as u64
+    };
+    for_dynamic_init_common(flags, first as u64, last as u64, span, step as i64, chunksize as u64);
 }
 
 pub unsafe extern "win64" fn _vcomp_for_dynamic_init_i8(
@@ -795,7 +807,12 @@ pub unsafe extern "win64" fn _vcomp_for_dynamic_init_i8(
     step: i64,
     chunksize: u64,
 ) {
-    for_dynamic_init_common(flags, first, last, step, chunksize);
+    let span = if (flags & VCOMP_DYNAMIC_FLAGS_INCREMENT) != 0 {
+        last.wrapping_sub(first)
+    } else {
+        first.wrapping_sub(last)
+    };
+    for_dynamic_init_common(flags, first, last, span, step, chunksize);
 }
 
 pub unsafe extern "win64" fn _vcomp_for_dynamic_next(begin: *mut u32, end: *mut u32) -> i32 {
@@ -1820,6 +1837,196 @@ mod tests {
             assert_eq!(_vcomp_for_dynamic_next_i8(&mut db, &mut de), 1);
             assert_eq!((db, de), (0, u64::MAX));
             assert_eq!(_vcomp_for_dynamic_next_i8(&mut db, &mut de), 0);
+
+            with_tls(|t| *t = saved);
+        }
+    }
+
+    #[test]
+    fn dynamic_32bit_signed_crossing_zero_both_directions() {
+        unsafe {
+            let saved = with_tls(|t| t.clone());
+            let team4 = TeamShared::new(4);
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team4), 0, true));
+
+            // 1) Ascending chunked: for (int i = -5; i <= 5; ++i), chunksize = 3.
+            _vcomp_for_dynamic_init(
+                VCOMP_DYNAMIC_FLAGS_CHUNKED | VCOMP_DYNAMIC_FLAGS_INCREMENT,
+                (-5i32) as u32,
+                5u32,
+                1,
+                3,
+            );
+            let mut visited = Vec::new();
+            let (mut b, mut e) = (0u32, 0u32);
+            while _vcomp_for_dynamic_next(&mut b, &mut e) != 0 {
+                let mut cur = b as i32;
+                let end = e as i32;
+                assert!(cur <= end && visited.len() < 32);
+                loop {
+                    visited.push(cur);
+                    if cur == end {
+                        break;
+                    }
+                    cur += 1;
+                }
+            }
+            assert_eq!(visited, vec![-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5]);
+
+            // 2) Descending chunked: for (int i = 5; i >= -5; --i), chunksize = 4.
+            _vcomp_for_dynamic_init(
+                VCOMP_DYNAMIC_FLAGS_CHUNKED,
+                5u32,
+                (-5i32) as u32,
+                1,
+                4,
+            );
+            visited.clear();
+            while _vcomp_for_dynamic_next(&mut b, &mut e) != 0 {
+                let mut cur = b as i32;
+                let end = e as i32;
+                assert!(cur >= end && visited.len() < 32);
+                loop {
+                    visited.push(cur);
+                    if cur == end {
+                        break;
+                    }
+                    cur -= 1;
+                }
+            }
+            assert_eq!(visited, vec![5, 4, 3, 2, 1, 0, -1, -2, -3, -4, -5]);
+
+            // 3) Ascending guided with step = 2: -5..=5 -> [-5, -3, -1, 1, 3, 5].
+            _vcomp_for_dynamic_init(
+                VCOMP_DYNAMIC_FLAGS_GUIDED | VCOMP_DYNAMIC_FLAGS_INCREMENT,
+                (-5i32) as u32,
+                5u32,
+                2,
+                1,
+            );
+            visited.clear();
+            while _vcomp_for_dynamic_next(&mut b, &mut e) != 0 {
+                let mut cur = b as i32;
+                let end = e as i32;
+                assert!(cur <= end && visited.len() < 32);
+                loop {
+                    visited.push(cur);
+                    if cur == end {
+                        break;
+                    }
+                    cur += 2;
+                }
+            }
+            assert_eq!(visited, vec![-5, -3, -1, 1, 3, 5]);
+
+            // 4) Descending guided with step = 2: 5..=-5 -> [5, 3, 1, -1, -3, -5].
+            _vcomp_for_dynamic_init(
+                VCOMP_DYNAMIC_FLAGS_GUIDED,
+                5u32,
+                (-5i32) as u32,
+                2,
+                1,
+            );
+            visited.clear();
+            while _vcomp_for_dynamic_next(&mut b, &mut e) != 0 {
+                let mut cur = b as i32;
+                let end = e as i32;
+                assert!(cur >= end && visited.len() < 32);
+                loop {
+                    visited.push(cur);
+                    if cur == end {
+                        break;
+                    }
+                    cur -= 2;
+                }
+            }
+            assert_eq!(visited, vec![5, 3, 1, -1, -3, -5]);
+
+            // 5) Static-via-dynamic crossing zero across 2 threads: -5..=5 -> [-5..=0], [1..=5].
+            let team2 = TeamShared::new(2);
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team2), 0, true));
+            _vcomp_for_dynamic_init(
+                VCOMP_DYNAMIC_FLAGS_STATIC | VCOMP_DYNAMIC_FLAGS_INCREMENT,
+                (-5i32) as u32,
+                5u32,
+                1,
+                1,
+            );
+            assert_eq!(_vcomp_for_dynamic_next(&mut b, &mut e), 1);
+            assert_eq!((b as i32, e as i32), (-5, 0));
+            assert_eq!(_vcomp_for_dynamic_next(&mut b, &mut e), 0);
+
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team2), 1, true));
+            _vcomp_for_dynamic_init(
+                VCOMP_DYNAMIC_FLAGS_STATIC | VCOMP_DYNAMIC_FLAGS_INCREMENT,
+                (-5i32) as u32,
+                5u32,
+                1,
+                1,
+            );
+            assert_eq!(_vcomp_for_dynamic_next(&mut b, &mut e), 1);
+            assert_eq!((b as i32, e as i32), (1, 5));
+            assert_eq!(_vcomp_for_dynamic_next(&mut b, &mut e), 0);
+
+            with_tls(|t| *t = saved);
+        }
+    }
+
+    #[test]
+    fn static_32bit_full_span_no_truncation_or_wrap() {
+        unsafe {
+            let saved = with_tls(|t| t.clone());
+
+            // 1) _vcomp_for_static_simple_init over 0..=u32::MAX on 2-thread team.
+            let team2 = TeamShared::new(2);
+            let (mut b0, mut e0, mut b1, mut e1) = (0u32, 0u32, 0u32, 0u32);
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team2), 0, true));
+            _vcomp_for_static_simple_init(0, u32::MAX, 1, 1, &mut b0, &mut e0);
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team2), 1, true));
+            _vcomp_for_static_simple_init(0, u32::MAX, 1, 1, &mut b1, &mut e1);
+            assert_eq!((b0, e0), (0, 0x7FFF_FFFF));
+            assert_eq!((b1, e1), (0x8000_0000, u32::MAX));
+
+            // Signed full span i32::MIN..=i32::MAX ascending & descending on 2-thread team.
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team2), 0, true));
+            _vcomp_for_static_simple_init(i32::MIN as u32, i32::MAX as u32, 1, 1, &mut b0, &mut e0);
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team2), 1, true));
+            _vcomp_for_static_simple_init(i32::MIN as u32, i32::MAX as u32, 1, 1, &mut b1, &mut e1);
+            assert_eq!((b0 as i32, e0 as i32), (i32::MIN, -1));
+            assert_eq!((b1 as i32, e1 as i32), (0, i32::MAX));
+
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team2), 0, true));
+            _vcomp_for_static_simple_init(i32::MAX as u32, i32::MIN as u32, 1, 0, &mut b0, &mut e0);
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team2), 1, true));
+            _vcomp_for_static_simple_init(i32::MAX as u32, i32::MIN as u32, 1, 0, &mut b1, &mut e1);
+            assert_eq!((b0 as i32, e0 as i32), (i32::MAX, 0));
+            assert_eq!((b1 as i32, e1 as i32), (-1, i32::MIN));
+
+            // 2) _vcomp_for_static_init over i32::MIN..=i32::MAX with step=1, chunksize=1 on 4-thread team.
+            let team4 = TeamShared::new(4);
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team4), 0, true));
+            let (mut loops, mut b, mut e, mut nx, mut lc) = (0u32, 0i32, 0i32, 0i32, 0i32);
+            _vcomp_for_static_init(i32::MIN, i32::MAX, 1, 1, &mut loops, &mut b, &mut e, &mut nx, &mut lc);
+            assert_eq!(loops, 1u32 << 30);
+            assert_eq!(b, i32::MIN);
+            assert_eq!(e, i32::MIN);
+            assert_eq!(nx, 4);
+            assert_eq!(lc, i32::MAX);
+
+            // Descending i32::MAX..=i32::MIN with step=1, chunksize=2 on 2-thread team.
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team2), 0, true));
+            _vcomp_for_static_init(i32::MAX, i32::MIN, 1, 2, &mut loops, &mut b, &mut e, &mut nx, &mut lc);
+            assert_eq!(loops, 1u32 << 30);
+            assert_eq!(b, i32::MAX);
+            assert_eq!(e, i32::MAX - 1);
+            assert_eq!(lc, i32::MIN + 1);
+
+            // Single-threaded full i32::MIN..=i32::MAX with chunksize=1 saturates loops instead of truncating to 0.
+            let team1 = TeamShared::new(1);
+            with_tls(|t| *t = ThreadState::for_team(Arc::clone(&team1), 0, false));
+            _vcomp_for_static_init(i32::MIN, i32::MAX, 1, 1, &mut loops, &mut b, &mut e, &mut nx, &mut lc);
+            assert_eq!(loops, u32::MAX);
+            assert_eq!(lc, i32::MAX);
 
             with_tls(|t| *t = saved);
         }
