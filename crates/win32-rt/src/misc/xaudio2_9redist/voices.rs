@@ -515,8 +515,7 @@ unsafe extern "win64" fn xa2_start_engine(this: *mut XAudio2Engine) -> i32 {
         if let Err(e) = ctrl.start() {
             log::warn!(target: "audio", "xaudio2: StartEngine failed to start output stream: {e}");
         }
-        let _g = wake.0.lock().unwrap();
-        wake.1.notify_all();
+        wake.set();
     }
     S_OK
 }

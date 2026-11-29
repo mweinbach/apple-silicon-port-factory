@@ -78,6 +78,7 @@ impl CaptureTimer {
         let thread = std::thread::Builder::new()
             .name("wasapi-capture-timer".into())
             .spawn(move || {
+                crate::thread::sched::promote_current_thread_interactive();
                 let mut next = Instant::now();
                 while !q2.load(Ordering::Acquire) {
                     next += period;
@@ -117,11 +118,15 @@ struct RenderState {
     tap: Option<Tap>,
     scratch: Vec<f32>,
     scratch2: Vec<f32>,
-    /// Queue depth (frames) we want in steady state: 2 device slices + one
-    /// Wwise frame, from the granted IO size; grows with observed slices.
-    target_base: u32,
-    /// Adaptive headroom on (see [`Stream::padding`]); `AW2_AUDIO_LOW_LATENCY=0` disables.
-    low_latency: bool,
+    /// Granted CoreAudio IO slice expressed in client-rate frames (used to size
+    /// the client render thread's Mach time-constraint period accurately).
+    io_slice_client: u32,
+    /// Diagnostic PCM silence tracker (only active under `PORT_AUDIO_VERBOSE=1`).
+    diag_had_audio: bool,
+    diag_sil_frames: u64,
+    diag_sil_flag_frames: u64,
+    diag_sil_logged: bool,
+    diag_sil_start_ns: u64,
 }
 
 impl Drop for RenderState {
@@ -772,24 +777,19 @@ impl Stream {
         matches!(self.io, StreamIo::Capture(_))
     }
 
-    /// Reported padding. For render streams: frames queued and not yet pulled
-    /// (with adaptive headroom unless `AW2_AUDIO_LOW_LATENCY=0`). For capture
-    /// streams: frames currently available to read in the capture buffer.
+    /// Honest WASAPI padding. For render streams: exact frames queued in the
+    /// lock-free ring and not yet consumed by the host audio device (always
+    /// `0` during offline oracle discard). For capture streams: frames queued
+    /// and ready to read from `IAudioCaptureClient`.
     fn padding(&mut self) -> u32 {
         let fmt = self.fmt;
         let buffer_frames = self.buffer_frames;
-        let seen = self.shared.max_slice.load(Ordering::Relaxed) as u32;
         match &mut self.io {
-            StreamIo::Render(r) => {
+            StreamIo::Render(_) => {
                 if OFFLINE_DISCARD.load(Ordering::Relaxed) {
                     return 0;
                 }
-                let len = (self.shared.ring.len() as u32).min(buffer_frames);
-                if !r.low_latency || len == 0 {
-                    return len;
-                }
-                let target = r.target_base.max(2 * (seen + 16) + 512).min(buffer_frames);
-                (len + buffer_frames - target).min(buffer_frames)
+                (self.shared.ring.len() as u32).min(buffer_frames)
             }
             StreamIo::Capture(c) => {
                 c.advance(&fmt, buffer_frames);
@@ -849,37 +849,36 @@ fn is_invalid(s: &Stream) -> bool {
     s.shared.invalid.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// Promote the thread that services the render client (Wwise's audio
-/// thread; it waits on the client event and refills the CoreAudio ring)
-/// to a Mach time-constraint thread. On macOS the period matches one
-/// 512-frame Wwise tick (`10.67 ms`, `5.33 ms` computation); on iOS
-/// RemoteIO delivers 1024-frame slices (`21.33 ms`), so we match the
-/// actual IO slice with a generous 75% computation budget so XNU does not
-/// demote the audio thread out of realtime during multi-block mixes.
-/// Once per thread; not in offline (oracle) rendering.
-/// `AW2_AUDIO_RT=0` disables.
-fn promote_render_thread(rate: u32, io_slice_frames: u32) {
-    thread_local!(static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
-    if DONE.with(|d| d.get()) || OFFLINE_DISCARD.load(std::sync::atomic::Ordering::Relaxed) {
+/// Promote the calling audio render/mixer thread (WASAPI, Spatial Audio, or
+/// XAudio2) to top interactive QoS plus a Mach time-constraint policy matching
+/// the active device IO period (`io_slice_frames` at `rate` Hz), with a 75%
+/// computation budget so XNU does not demote the thread during multi-block
+/// catch-up mixes or transient JIT/GC jitter.
+/// Re-applies if `(rate, period_frames)` changes; skipped in offline oracle
+/// rendering. `PORT_AUDIO_RT=0` (legacy `AW2_AUDIO_RT=0`) keeps interactive
+/// QoS without Mach time-constraint promotion.
+pub(crate) fn promote_render_thread(rate: u32, io_slice_frames: u32) {
+    thread_local!(static LAST_APPLIED: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) });
+    if OFFLINE_DISCARD.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
-    DONE.with(|d| d.set(true));
-    if std::env::var("AW2_AUDIO_RT").is_ok_and(|v| v == "0") {
-        log::info!(target: "audio", "AW2_AUDIO_RT=0: render thread keeps its normal scheduling");
+    let period_frames = io_slice_frames.clamp(480, 2048);
+    let key = (rate.max(1), period_frames);
+    if LAST_APPLIED.with(|d| d.get()) == Some(key) {
         return;
     }
+    LAST_APPLIED.with(|d| d.set(Some(key)));
     use crate::thread::sched;
-    let period_frames = if cfg!(target_os = "ios") {
-        io_slice_frames.clamp(512, 2048) as u64
-    } else {
-        512
-    };
-    let period_ns = period_frames * 1_000_000_000u64 / rate.max(1) as u64;
-    let comp_ns = if cfg!(target_os = "ios") {
-        (period_ns * 3) / 4
-    } else {
-        period_ns / 2
-    };
+    // Establish top interactive QoS above Win32 NORMAL workers (USER_INTERACTIVE -2)
+    // before requesting Mach RT, so even if RT is disabled or unavailable the thread
+    // stays ahead of game worker pools.
+    sched::promote_current_thread_interactive();
+    if backend::audio_rt_disabled() {
+        log::info!(target: "audio", "PORT_AUDIO_RT=0: render thread keeps interactive QoS without Mach RT");
+        return;
+    }
+    let period_ns = (period_frames as u64) * 1_000_000_000u64 / (rate.max(1) as u64);
+    let comp_ns = (period_ns * 3) / 4;
     let tc = sched::time_constraint_for(period_ns, comp_ns, period_ns);
     let (tid, name) = crate::thread::current_thread_object()
         .map(|t| (t.tid.load(std::sync::atomic::Ordering::Relaxed), t.name.lock().unwrap().clone()))
@@ -1139,9 +1138,31 @@ pub fn initialize(
     } else {
         let out_channels = if f.channels == mix.channels { f.channels } else { mix.channels };
         let matrix = (out_channels != f.channels).then(|| channel_matrix(f.channels, f.mask, out_channels, mix.mask));
-        // The ring is allocated for the worst case (a 4096-frame device slice at
-        // display sleep); the client-visible buffer size is decided below.
-        let ring_cap = requested.max(2 * backend::MAX_SLICE * f.rate.div_ceil(core.ep.info.rate.max(1)) + 1024);
+        let floor = std::env::var("PORT_AUDIO_MIN_BUFFER_FRAMES")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("AW2_AUDIO_MIN_BUFFER_FRAMES").ok().filter(|s| !s.trim().is_empty()))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let low_latency = !std::env::var("PORT_AUDIO_LOW_LATENCY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("AW2_AUDIO_LOW_LATENCY").ok().filter(|s| !s.trim().is_empty()))
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"));
+        // The ring backing capacity always covers the worst-case CoreAudio slice
+        // (4096 frames on display sleep) as well as any requested duration, floor,
+        // or recently observed oversized hardware slice.
+        let slice_mult = if cfg!(target_os = "ios") { 4 } else { 2 };
+        let observed_oversized = backend::recent_oversized_slice_frames(f.rate);
+        let observed_min_cap = if observed_oversized > 0 {
+            slice_mult * (observed_oversized + 16) + period_frames
+        } else {
+            0
+        };
+        let ring_cap = requested
+            .max(floor)
+            .max(observed_min_cap)
+            .max(2 * backend::MAX_SLICE * f.rate.div_ceil(core.ep.info.rate.max(1)) + 1024);
         let source_id = alloc_loopback_source_id();
         let gain = backend::PlaybackGain::new(
             session.clone(),
@@ -1157,7 +1178,7 @@ pub fn initialize(
             out_channels,
             Some(gain),
         );
-        let io_request = 512; // device frames; ~one Wwise frame
+        let io_request = 512; // device frames (~10.7 ms @ 48 kHz)
         let out = match OutputStream::open(&core.ep.info, f.rate, out_channels, shared.clone(), io_request) {
             Ok(o) => o,
             Err(e) => {
@@ -1171,19 +1192,26 @@ pub fn initialize(
                 }
             }
         };
-        // GetBufferSize >= 2 worst-case device slices (MaximumFramesPerSlice =
-        // 4096, in client frames + SRC slack) + one Wwise frame, so a 4096-frame
-        // slice (display sleep) can always be served while the client refills
-        // (docs/design/ADVICE_M2_A1.md §2.1). Steady-state latency is governed by
-        // `target` (2 granted slices + 512), see `Stream::padding`.
-        let to_client = |dev_frames: u32| (dev_frames as u64 * f.rate as u64).div_ceil(core.ep.info.rate.max(1) as u64) as u32 + 16;
-        let slice = to_client(out.io_frames);
-        let worst = to_client(backend::MAX_SLICE);
-        let floor = std::env::var("AW2_AUDIO_MIN_BUFFER_FRAMES").ok().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let buffer_frames = requested.max(2 * worst + 512).max(floor).min(ring_cap);
-        let slice_mult = if cfg!(target_os = "ios") { 4 } else { 2 };
-        let target_base = requested.max(slice_mult * slice + 512).min(buffer_frames);
-        let low_latency = std::env::var("AW2_AUDIO_LOW_LATENCY").map(|v| v != "0").unwrap_or(true);
+        // Size the WASAPI shared-mode buffer honestly to the client's requested
+        // duration, floored at 2 granted CoreAudio slices (+ SRC slack) plus one
+        // engine period so asynchronous CoreAudio pulls never race client refills
+        // without inflating GetBufferSize or faking GetCurrentPadding.
+        let dev_rate = if out.kind == backend::Backend::Null {
+            f.rate.max(1) as u64
+        } else {
+            core.ep.info.rate.max(1) as u64
+        };
+        let to_client_exact = |dev_frames: u32| (dev_frames as u64 * f.rate as u64).div_ceil(dev_rate) as u32;
+        let io_slice_client = to_client_exact(out.io_frames).max(observed_oversized);
+        let slice = io_slice_client + 16;
+        let worst = to_client_exact(backend::MAX_SLICE) + 16;
+        let min_safe = if low_latency {
+            slice_mult * slice + period_frames
+        } else {
+            2 * worst + period_frames
+        };
+        let buffer_frames = requested.max(min_safe).max(floor).min(ring_cap);
+        shared.advertised_buffer_frames.store(buffer_frames, Ordering::Release);
         let tap = tap::next_path().and_then(|p| match Tap::create(p.clone(), f) {
             Ok(t) => Some(t),
             Err(e) => {
@@ -1193,10 +1221,10 @@ pub fn initialize(
         });
         log::info!(
             target: "audio",
-            "IAudioClient::Initialize on '{}': {} Hz {} ch {:?} (mix {} Hz {} ch), flags {flags:#x}, buffer {} frames ({} hns requested), steady-state target {} frames{}, device slice {} frames, backend {:?}{}{}",
-            core.ep.info.name, f.rate, f.channels, f.sample, mix.rate, mix.channels, buffer_frames, dur, target_base,
-            if low_latency { "" } else { " (AW2_AUDIO_LOW_LATENCY=0: full buffer)" },
-            out.io_frames, out.kind,
+            "IAudioClient::Initialize on '{}': {} Hz {} ch {:?} (mix {} Hz {} ch), flags {flags:#x}, buffer {} frames ({} hns requested, min_safe {}{}), device slice {} frames ({} client frames), backend {:?}{}{}",
+            core.ep.info.name, f.rate, f.channels, f.sample, mix.rate, mix.channels, buffer_frames, dur, min_safe,
+            if low_latency { "" } else { ", PORT_AUDIO_LOW_LATENCY=0" },
+            out.io_frames, io_slice_client, out.kind,
             if f.rate != core.ep.info.rate { " [host SRC]" } else { "" },
             if matrix.is_some() { " [channel matrix]" } else { "" },
         );
@@ -1222,8 +1250,12 @@ pub fn initialize(
                 tap,
                 scratch: Vec::new(),
                 scratch2: Vec::new(),
-                target_base,
-                low_latency,
+                io_slice_client,
+                diag_had_audio: false,
+                diag_sil_frames: 0,
+                diag_sil_flag_frames: 0,
+                diag_sil_logged: false,
+                diag_sil_start_ns: 0,
             }),
         };
         (shared, stream)
@@ -1286,6 +1318,11 @@ mod client {
         }
         with_stream!(this, |s| {
             let pad = s.padding();
+            if backend::audio_verbose() {
+                s.shared.diag.last_pad_ns.store(crate::hitch::now_ns(), Ordering::Relaxed);
+                s.shared.diag.pad_calls.fetch_add(1, Ordering::Relaxed);
+                s.shared.diag.last_reported_pad.store(pad, Ordering::Relaxed);
+            }
             write_out(out, pad)
         })
     }
@@ -1403,7 +1440,11 @@ mod client {
             match ctrl.start() {
                 Ok(()) => {
                     set_loopback_source_started(&ep_id, source_id, true);
-                    log::debug!(target: "audio", "IAudioClient::Start (padding {pad})");
+                    if backend::audio_verbose() {
+                        log::info!(target: "audio", "IAudioClient::Start (padding {pad})");
+                    } else {
+                        log::debug!(target: "audio", "IAudioClient::Start (padding {pad})");
+                    }
                     S_OK
                 }
                 Err(e) => {
@@ -1452,6 +1493,9 @@ mod client {
         };
         // Never hold `core.st` across `AudioOutputUnitStop`.
         if let Some((ctrl, ep_id, source_id)) = render_ctrl {
+            if backend::audio_verbose() {
+                log::info!(target: "audio", "IAudioClient::Stop (was_started={was}, invalid={invalid})");
+            }
             ctrl.stop();
             set_loopback_source_started(&ep_id, source_id, false);
         }
@@ -1728,8 +1772,6 @@ fn submit(s: &mut Stream, ch_gains: &[f32; 8], frames: u32, flags: u32) {
     let n = frames as usize;
     let bytes = n * s.fmt.block_align as usize;
     let padding_before = s.padding();
-    let seen = s.shared.max_slice.load(Ordering::Relaxed) as u32;
-    let buffer_frames = s.buffer_frames;
     let fmt = s.fmt;
     let StreamIo::Render(r) = &mut s.io else {
         return;
@@ -1748,13 +1790,29 @@ fn submit(s: &mut Stream, ch_gains: &[f32; 8], frames: u32, flags: u32) {
         if let Some(t) = &mut r.tap {
             t.submit(frames, flags, padding_before, None, bytes);
         }
-        // Silence beyond the steady-state target (Wwise's full-buffer silent
-        // prefill) is not queued: it counts as played immediately (IAudioClock
-        // includes it), so it adds no latency.
-        let target = r.target_base.max(2 * (seen + 16) + 512).min(buffer_frames);
-        let keep = if r.low_latency { n.min((target as usize).saturating_sub(s.shared.ring.len())) } else { n };
-        s.shared.ring.push_silence(keep);
-        s.dropped_silence += (n - keep) as u64;
+        s.shared.ring.push_silence(n);
+        if backend::audio_verbose() && s.started && r.diag_had_audio {
+            if r.diag_sil_frames == 0 {
+                r.diag_sil_start_ns = crate::hitch::now_ns();
+            }
+            r.diag_sil_frames += frames as u64;
+            r.diag_sil_flag_frames += frames as u64;
+            let thresh = (fmt.rate as u64) / 2;
+            if !r.diag_sil_logged && r.diag_sil_frames >= thresh {
+                r.diag_sil_logged = true;
+                s.shared.diag.pcm_silence_episodes.fetch_add(1, Ordering::Relaxed);
+                let sid = s.shared.diag_stream_id;
+                let ms = r.diag_sil_frames as f64 * 1000.0 / fmt.rate.max(1) as f64;
+                log::warn!(
+                    target: "audio",
+                    "[AUDIO-DIAG:PCM_SILENCE_START s#{sid}] dur={ms:.1}ms frames={} (flag_silent={}) ring={} under_f={}",
+                    r.diag_sil_frames,
+                    r.diag_sil_flag_frames,
+                    s.shared.ring.len(),
+                    s.shared.underrun_frames.load(Ordering::Relaxed)
+                );
+            }
+        }
     } else {
         let raw: &[u8] = unsafe { std::slice::from_raw_parts(r.staging.as_ptr() as *const u8, bytes) };
         if let Some(t) = &mut r.tap {
@@ -1789,6 +1847,62 @@ fn submit(s: &mut Stream, ch_gains: &[f32; 8], frames: u32, flags: u32) {
                 &r.scratch
             }
         };
+        if backend::audio_verbose() && s.started {
+            let mut peak = 0.0f32;
+            for &sample in pushed {
+                let a = sample.abs();
+                if a > peak {
+                    peak = a;
+                }
+            }
+            let prev_peak = f32::from_bits(s.shared.diag.win_peak_bits.load(Ordering::Relaxed));
+            if peak > prev_peak {
+                s.shared.diag.win_peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+            }
+            if peak >= 1e-5 {
+                s.shared.diag.submit_nonzero_calls.fetch_add(1, Ordering::Relaxed);
+                r.diag_had_audio = true;
+                if r.diag_sil_logged {
+                    let sid = s.shared.diag_stream_id;
+                    let ms = r.diag_sil_frames as f64 * 1000.0 / fmt.rate.max(1) as f64;
+                    let wall_ms = crate::hitch::now_ns().saturating_sub(r.diag_sil_start_ns) as f64 / 1e6;
+                    log::warn!(
+                        target: "audio",
+                        "[AUDIO-DIAG:PCM_SILENCE_END s#{sid}] dur={ms:.1}ms wall={wall_ms:.1}ms frames={} (flag_silent={}) resumed_peak={peak:.4} ring={} under_f={}",
+                        r.diag_sil_frames,
+                        r.diag_sil_flag_frames,
+                        s.shared.ring.len(),
+                        s.shared.underrun_frames.load(Ordering::Relaxed)
+                    );
+                }
+                r.diag_sil_frames = 0;
+                r.diag_sil_flag_frames = 0;
+                r.diag_sil_logged = false;
+            } else {
+                s.shared.diag.submit_zero_pcm_calls.fetch_add(1, Ordering::Relaxed);
+                if r.diag_had_audio {
+                    if r.diag_sil_frames == 0 {
+                        r.diag_sil_start_ns = crate::hitch::now_ns();
+                    }
+                    r.diag_sil_frames += frames as u64;
+                    let thresh = (fmt.rate as u64) / 2;
+                    if !r.diag_sil_logged && r.diag_sil_frames >= thresh {
+                        r.diag_sil_logged = true;
+                        s.shared.diag.pcm_silence_episodes.fetch_add(1, Ordering::Relaxed);
+                        let sid = s.shared.diag_stream_id;
+                        let ms = r.diag_sil_frames as f64 * 1000.0 / fmt.rate.max(1) as f64;
+                        log::warn!(
+                            target: "audio",
+                            "[AUDIO-DIAG:PCM_SILENCE_START s#{sid}] dur={ms:.1}ms frames={} (flag_silent={}) ring={} under_f={}",
+                            r.diag_sil_frames,
+                            r.diag_sil_flag_frames,
+                            s.shared.ring.len(),
+                            s.shared.underrun_frames.load(Ordering::Relaxed)
+                        );
+                    }
+                }
+            }
+        }
         s.shared.ring.push(pushed);
     }
     s.frames_written += frames as u64;
@@ -1813,15 +1927,38 @@ mod render {
             return AUDCLNT_E_WRONG_ENDPOINT_TYPE;
         }
         let io_slice = match &s.io {
-            StreamIo::Render(r) => r.out.io_frames,
+            StreamIo::Render(r) => r.io_slice_client,
             StreamIo::Capture(_) => 512,
         };
         promote_render_thread(s.fmt.rate, io_slice);
+        if backend::audio_verbose() {
+            let now_ns = crate::hitch::now_ns();
+            s.shared.diag.last_getbuf_ns.store(now_ns, Ordering::Relaxed);
+            s.shared.diag.getbuf_calls.fetch_add(1, Ordering::Relaxed);
+            if s.shared.diag.client_tid.load(Ordering::Relaxed) == 0 {
+                let tid = crate::teb::thread_id();
+                if tid != 0 {
+                    s.shared.diag.client_tid.store(tid, Ordering::Relaxed);
+                }
+                s.shared.diag.client_port.store(crate::thread::sched::current_port(), Ordering::Relaxed);
+            }
+        }
         if s.pending.is_some() {
             return AUDCLNT_E_OUT_OF_ORDER;
         }
         let pad = s.padding();
         if frames > s.buffer_frames - pad {
+            if backend::audio_verbose() {
+                s.shared.diag.getbuf_too_large.fetch_add(1, Ordering::Relaxed);
+                log::warn!(
+                    target: "audio",
+                    "[AUDIO-DIAG:GETBUF_2LG s#{}] req={frames} pad={pad} buf={} ring={} max_slice={}",
+                    s.shared.diag_stream_id,
+                    s.buffer_frames,
+                    s.shared.ring.len(),
+                    s.shared.max_slice.load(Ordering::Relaxed)
+                );
+            }
             return AUDCLNT_E_BUFFER_TOO_LARGE;
         }
         s.pending = Some(frames);
@@ -1853,6 +1990,35 @@ mod render {
         }
         s.pending = None;
         if frames > 0 {
+            if backend::audio_verbose() {
+                let now_ns = crate::hitch::now_ns();
+                let prev_sub = s.shared.diag.last_submit_ns.swap(now_ns, Ordering::Relaxed);
+                let gb_ns = s.shared.diag.last_getbuf_ns.load(Ordering::Relaxed);
+                if gb_ns != 0 {
+                    let hold_ns = now_ns.saturating_sub(gb_ns);
+                    s.shared.diag.max_hold_ns.fetch_max(hold_ns, Ordering::Relaxed);
+                }
+                s.shared.diag.submit_calls.fetch_add(1, Ordering::Relaxed);
+                if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 {
+                    s.shared.diag.submit_silent_calls.fetch_add(1, Ordering::Relaxed);
+                }
+                if prev_sub != 0 {
+                    let gap_ns = now_ns.saturating_sub(prev_sub);
+                    s.shared.diag.max_submit_gap_ns.fetch_max(gap_ns, Ordering::Relaxed);
+                    if gap_ns >= 40_000_000 {
+                        let sid = s.shared.diag_stream_id;
+                        let ring_before = s.shared.ring.len();
+                        let cport = s.shared.diag.client_port.load(Ordering::Relaxed);
+                        let rt_ok = cport != 0 && crate::thread::sched::time_constraint(cport).is_some();
+                        let pad = s.padding();
+                        log::warn!(
+                            target: "audio",
+                            "[AUDIO-DIAG:SUBMIT_GAP s#{sid}] gap={:.1}ms frames={frames} flags={flags:#x} ring_before={ring_before} pad={pad} rt={rt_ok}",
+                            gap_ns as f64 / 1e6,
+                        );
+                    }
+                }
+            }
             let ch_gains = core.channel_volumes.snapshot();
             submit(s, &ch_gains, frames, flags);
         }

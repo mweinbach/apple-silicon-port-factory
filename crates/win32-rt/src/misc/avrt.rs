@@ -1,12 +1,14 @@
 //! avrt.dll: MMCSS (Multimedia Class Scheduler Service) on Mach scheduling.
-//! Imported by xaudio2_9redist.dll (its mixing thread joins "Pro Audio"/
-//! "Audio"). Audio tasks become Mach time-constraint threads (10 ms period —
-//! the WASAPI shared-mode period XAudio2 processes at — 5 ms computation,
-//! 10 ms constraint; same scheme as `audioclient::promote_render_thread`);
-//! the other stock MMCSS tasks get a precedence boost. Reverting restores
-//! the standard policy and the thread's Win32 priority. Only plain mach calls
-//! (`thread::sched`), so this is safe on Win32 threads.
-//! `AW2_AUDIO_RT=0` turns audio tasks into a plain boost too.
+//! Imported by xaudio2_9redist.dll and audio engines (mixing threads join
+//! "Pro Audio"/"Audio"). Audio tasks become Mach time-constraint threads
+//! (10 ms period — the WASAPI shared-mode period — 7.5 ms computation, 10 ms
+//! constraint; same 75% budget scheme as `audioclient::promote_render_thread`);
+//! the other stock MMCSS tasks get a Darwin QoS boost on Apple targets (avoiding
+//! legacy `THREAD_PRECEDENCE_POLICY`, which permanently disables pthread QoS
+//! with `EPERM` on XNU). Reverting restores the standard policy and the thread's
+//! Win32 priority. Only plain Mach/pthread calls (`thread::sched`), so this is
+//! safe on Win32 threads. `PORT_AUDIO_RT=0` (legacy `AW2_AUDIO_RT=0`) turns
+//! audio tasks into an interactive QoS boost instead of Mach RT.
 
 use crate::strings::*;
 use crate::thread::sched;
@@ -27,7 +29,7 @@ const RT_PERIOD_NS: u64 = 10_000_000;
 pub enum Class {
     /// Mach time-constraint thread.
     Realtime,
-    /// Precedence importance of this Win32 priority (+ AvSetMmThreadPriority).
+    /// Boosted scheduling corresponding to this Win32 priority (+ AvSetMmThreadPriority).
     Boost(i32),
 }
 
@@ -55,7 +57,7 @@ static NEXT_HANDLE: AtomicUsize = AtomicUsize::new(0);
 static NEXT_TASK_INDEX: AtomicU32 = AtomicU32::new(1);
 
 fn rt_disabled() -> bool {
-    std::env::var("AW2_AUDIO_RT").is_ok_and(|v| v == "0")
+    crate::audio::backend::audio_rt_disabled()
 }
 
 fn current_win_priority() -> i32 {
@@ -65,10 +67,26 @@ fn current_win_priority() -> i32 {
 fn apply(port: u32, class: Class, avrt_prio: i32) -> Result<(), i32> {
     match class {
         Class::Realtime => {
-            let tc = sched::time_constraint_for(RT_PERIOD_NS, RT_PERIOD_NS / 2, RT_PERIOD_NS);
+            if port == sched::current_port() {
+                sched::promote_current_thread_interactive();
+            }
+            let tc = sched::time_constraint_for(RT_PERIOD_NS, (RT_PERIOD_NS * 3) / 4, RT_PERIOD_NS);
             sched::set_time_constraint(port, &tc)
         }
-        Class::Boost(p) => sched::set_importance(port, sched::importance_for((p + avrt_prio).clamp(-15, 15))),
+        Class::Boost(p) => {
+            let prio = (p + avrt_prio).clamp(-15, 15);
+            #[cfg(target_vendor = "apple")]
+            {
+                if port == sched::current_port() {
+                    sched::apply_self_qos(prio);
+                }
+                Ok(())
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                sched::set_importance(port, sched::importance_for(prio))
+            }
+        }
     }
 }
 
@@ -87,7 +105,7 @@ unsafe fn set_task(task: &str, index: *mut u32) -> HANDLE {
     let port = sched::current_port();
     let tid = crate::thread::current_thread_object().map(|t| t.tid.load(Ordering::Relaxed)).unwrap_or(0);
     match apply(port, class, 0) {
-        Ok(()) => log::info!(target: "audio", "AvSetMmThreadCharacteristics({task:?}) on tid 0x{tid:x} -> {class:?}{}", if class == Class::Realtime { " (Mach time-constraint 10/5/10 ms)" } else { "" }),
+        Ok(()) => log::info!(target: "audio", "AvSetMmThreadCharacteristics({task:?}) on tid 0x{tid:x} -> {class:?}{}", if class == Class::Realtime { " (Mach time-constraint 10/7.5/10 ms)" } else { "" }),
         // Still succeed: the thread runs, just without the boost.
         Err(kr) => log::warn!(target: "audio", "AvSetMmThreadCharacteristics({task:?}) on tid 0x{tid:x}: thread_policy_set failed (kern_return {kr})"),
     }
@@ -135,7 +153,20 @@ pub unsafe extern "win64" fn AvRevertMmThreadCharacteristics(h: HANDLE) -> BOOL 
             log::warn!(target: "audio", "AvRevertMmThreadCharacteristics: standard policy failed (kern_return {kr})");
         }
     }
-    let _ = sched::set_importance(r.port, sched::importance_for(current_win_priority()));
+    #[cfg(target_vendor = "apple")]
+    {
+        if r.port == sched::current_port() {
+            sched::apply_self_qos(current_win_priority());
+        } else if r.tid != 0 {
+            if let Some(t) = crate::thread::find_by_tid(r.tid as u32) {
+                let _ = sched::apply_win_priority(&t, t.priority.load(Ordering::Acquire));
+            }
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = sched::set_importance(r.port, sched::importance_for(current_win_priority()));
+    }
     log::debug!(target: "audio", "AvRevertMmThreadCharacteristics({:?}, tid 0x{:x})", r.task, r.tid);
     TRUE
 }
@@ -208,6 +239,51 @@ mod tests {
             assert_eq!(AvRevertMmThreadCharacteristics(h), FALSE);
             let bad = b"Nope\0";
             assert!(AvSetMmThreadCharacteristicsA(bad.as_ptr() as LPCSTR, &mut idx).is_null());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn avrt_boost_and_revert_preserve_apple_pthread_qos() {
+        std::thread::spawn(|| unsafe {
+            let mut idx = 0u32;
+            // 1. Boosted non-RT task ("Games") must use Darwin QoS, NOT THREAD_PRECEDENCE_POLICY,
+            //    so pthread_set_qos_class_self_np continues to succeed (no permanent EPERM).
+            let games = b"Games\0";
+            let h_games = AvSetMmThreadCharacteristicsA(games.as_ptr() as LPCSTR, &mut idx);
+            assert!(!h_games.is_null());
+            let got_qos = sched::current_qos();
+            assert!(
+                matches!(got_qos, Some((libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0))),
+                "Games MMCSS task should boost to QOS_CLASS_USER_INTERACTIVE (0), got {got_qos:?}"
+            );
+            assert_eq!(AvRevertMmThreadCharacteristics(h_games), TRUE);
+            let rc1 = libc::pthread_set_qos_class_self_np(
+                libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+                0,
+            );
+            assert_eq!(rc1, 0, "pthread_set_qos_class_self_np must not return EPERM after Games revert");
+
+            // 2. Realtime ("Pro Audio") must grant 75% RT computation (7.5/10 ms) and revert cleanly.
+            let pro = b"Pro Audio\0";
+            let h_pro = AvSetMmThreadCharacteristicsA(pro.as_ptr() as LPCSTR, &mut idx);
+            assert!(!h_pro.is_null());
+            if !rt_disabled() {
+                let tc = sched::time_constraint(sched::current_port())
+                    .expect("Pro Audio should apply Mach RT");
+                let ratio = tc.computation as f64 / tc.period.max(1) as f64;
+                assert!(
+                    (0.70..=0.80).contains(&ratio),
+                    "Pro Audio RT computation ratio should be ~0.75, got {ratio:.3} ({tc:?})"
+                );
+            }
+            assert_eq!(AvRevertMmThreadCharacteristics(h_pro), TRUE);
+            assert!(
+                sched::time_constraint(sched::current_port()).is_none(),
+                "Pro Audio revert should drop Mach RT"
+            );
         })
         .join()
         .unwrap();

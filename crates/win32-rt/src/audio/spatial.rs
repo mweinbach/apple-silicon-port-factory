@@ -1239,6 +1239,16 @@ mod render_stream {
         if core.is_invalid() {
             return SPTLAUDCLNT_E_RESOURCES_INVALIDATED;
         }
+        let io_client = if core._out.kind == Backend::Null {
+            core.out_io_frames
+        } else {
+            (core.out_io_frames as u64 * SPATIAL_SAMPLE_RATE as u64)
+                .div_ceil(core.ep.info.rate.max(1) as u64) as u32
+        };
+        crate::audio::audioclient::promote_render_thread(
+            SPATIAL_SAMPLE_RATE,
+            io_client.max(QUANTUM_FRAMES),
+        );
         let mut st = core.st.lock().unwrap();
         if st.in_update {
             return SPTLAUDCLNT_E_OUT_OF_ORDER;

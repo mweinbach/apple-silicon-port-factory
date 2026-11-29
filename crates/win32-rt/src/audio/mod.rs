@@ -29,10 +29,12 @@
 //! * `AW2_AUDIO_RATE=device|<hz>` — mix format rate (default 48000; AUHAL resamples).
 //! * `AW2_AUDIO_CHANNELS=device|1|2|4|6|8` — mix format channels (default 2).
 //! * `AW2_AUDIO_DEVICE=<name substring|UID>` — output device for the default endpoint.
-//! * `AW2_AUDIO_MIN_BUFFER_FRAMES=<n>` — floor for `GetBufferSize`.
-//! * `AW2_AUDIO_LOW_LATENCY=0` — report true padding (client keeps the whole
-//!   ~180 ms buffer queued) instead of adaptive headroom (`audioclient::Stream::padding`).
-//! * `AW2_AUDIO_RT=0` — don't promote the render thread to a Mach time-constraint thread.
+//! * `PORT_AUDIO_MIN_BUFFER_FRAMES=<n>` (legacy `AW2_AUDIO_MIN_BUFFER_FRAMES`) — floor for `GetBufferSize`.
+//! * `PORT_AUDIO_LOW_LATENCY=0` (legacy `AW2_AUDIO_LOW_LATENCY=0`) — size `GetBufferSize` to the
+//!   4096-frame worst-case display-sleep slice instead of the granted CoreAudio IO slice.
+//! * `PORT_AUDIO_RT=0` (legacy `AW2_AUDIO_RT=0`) — disable Mach time-constraint promotion on audio threads.
+//! * `PORT_AUDIO_VERBOSE=1` (legacy `AW2_AUDIO_VERBOSE=1`) — emit realtime-safe CoreAudio/WASAPI
+//!   underrun, pump-latency, HAL-overload, and client-timing diagnostics.
 //! * `AW2_AUDIO_DEVICE_EVENTS=0` — don't watch CoreAudio device changes.
 
 pub mod activate;
