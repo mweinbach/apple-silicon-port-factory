@@ -1001,6 +1001,54 @@ mod tests {
             assert_eq!(ReadDWORD(0, obj, handle, &mut dw), S_OK);
             assert_eq!(dw, 7);
 
+            // Verify WriteSingle / WriteDouble + ReadPropertyValue round-trip for CIM_REAL32/CIM_REAL64
+            assert!(EXTRA_EXPORTS.iter().any(|e| e.name == "WriteSingle"));
+            assert!(EXTRA_EXPORTS.iter().any(|e| e.name == "WriteDouble"));
+
+            let mut v_r4 = [0u8; 24];
+            oleaut32::VariantInit(v_r4.as_mut_ptr());
+            std::ptr::write_unaligned(v_r4.as_mut_ptr() as *mut u16, 4u16); // VT_R4
+            std::ptr::write_unaligned(v_r4.as_mut_ptr().add(8) as *mut f32, 0.0f32);
+            let w_f32 = to_wide_z("FloatProp");
+            assert_eq!(Put(0, obj, w_f32.as_ptr(), 0, v_r4.as_mut_ptr(), 4), S_OK); // CIM_REAL32 = 4
+
+            let mut v_r8 = [0u8; 24];
+            oleaut32::VariantInit(v_r8.as_mut_ptr());
+            std::ptr::write_unaligned(v_r8.as_mut_ptr() as *mut u16, 5u16); // VT_R8
+            std::ptr::write_unaligned(v_r8.as_mut_ptr().add(8) as *mut f64, 0.0f64);
+            let w_f64 = to_wide_z("DoubleProp");
+            assert_eq!(Put(0, obj, w_f64.as_ptr(), 0, v_r8.as_mut_ptr(), 5), S_OK); // CIM_REAL64 = 5
+
+            let (mut h_f32, mut h_f64) = (0i32, 0i32);
+            assert_eq!(
+                GetPropertyHandle(0, obj, w_f32.as_ptr(), std::ptr::null_mut(), &mut h_f32),
+                S_OK
+            );
+            assert_eq!(
+                GetPropertyHandle(0, obj, w_f64.as_ptr(), std::ptr::null_mut(), &mut h_f64),
+                S_OK
+            );
+
+            assert_eq!(write_single_impl(0, obj, h_f32, 3.25f32), S_OK);
+            let mut raw4 = [0u8; 4];
+            let mut n4 = 0i32;
+            assert_eq!(
+                ReadPropertyValue(0, obj, h_f32, 4, &mut n4, raw4.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(n4, 4);
+            assert_eq!(f32::from_le_bytes(raw4), 3.25f32);
+
+            assert_eq!(write_double_impl(0, obj, h_f64, -42.875f64), S_OK);
+            let mut raw8 = [0u8; 8];
+            let mut n8 = 0i32;
+            assert_eq!(
+                ReadPropertyValue(0, obj, h_f64, 8, &mut n8, raw8.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(n8, 8);
+            assert_eq!(f64::from_le_bytes(raw8), -42.875f64);
+
             com_call_release(obj);
             com_call_release(cloned);
             com_call_release(enm);

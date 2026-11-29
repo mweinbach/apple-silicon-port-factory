@@ -1460,20 +1460,62 @@ fn create_swbem_locator() -> *mut c_void {
 // ISWbemNamedValue & ISWbemNamedValueSet
 // ---------------------------------------------------------------------------
 
+struct OwnedVariant([u8; 24]);
+
+impl OwnedVariant {
+    unsafe fn empty() -> Self {
+        let mut raw = [0u8; 24];
+        VariantInit(raw.as_mut_ptr());
+        Self(raw)
+    }
+
+    unsafe fn from_copy(src: *const u8) -> Result<Self, HRESULT> {
+        let mut v = Self::empty();
+        if !src.is_null() {
+            let hr = VariantCopy(v.0.as_mut_ptr(), src);
+            if hr != S_OK {
+                return Err(hr);
+            }
+        }
+        Ok(v)
+    }
+
+    fn as_ptr(&self) -> *const u8 {
+        self.0.as_ptr()
+    }
+}
+
+impl Drop for OwnedVariant {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = VariantClear(self.0.as_mut_ptr());
+        }
+    }
+}
+
+struct OwnedNamedValue(*mut ComObj<NamedValueInner>);
+unsafe impl Send for OwnedNamedValue {}
+unsafe impl Sync for OwnedNamedValue {}
+
+impl Drop for OwnedNamedValue {
+    fn drop(&mut self) {
+        let p = self.0;
+        self.0 = std::ptr::null_mut();
+        if !p.is_null() {
+            unsafe {
+                com_release::<NamedValueInner>(p);
+            }
+        }
+    }
+}
+
 struct NamedValueInner {
     name: String,
-    val: Mutex<[u8; 24]>,
+    val: Mutex<std::sync::Arc<OwnedVariant>>,
 }
 
 impl Drop for NamedValueInner {
     fn drop(&mut self) {
-        let mut g = self.val.lock().unwrap_or_else(|e| e.into_inner());
-        let mut copy = *g;
-        *g = [0u8; 24];
-        drop(g);
-        unsafe {
-            let _ = VariantClear(copy.as_mut_ptr());
-        }
         ACTIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -1493,9 +1535,16 @@ unsafe extern "win64" fn nv_get_value(
     if this.is_null() || pvar.is_null() {
         return E_POINTER;
     }
-    let raw = *ComObj::inner(this).val.lock().unwrap_or_else(|e| e.into_inner());
+    let val_arc = std::sync::Arc::clone(
+        &ComObj::inner(this)
+            .val
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     VariantInit(pvar);
-    VariantCopy(pvar, raw.as_ptr())
+    let hr = VariantCopy(pvar, val_arc.as_ptr());
+    drop(val_arc);
+    hr
 }
 
 unsafe extern "win64" fn nv_put_value(
@@ -1505,18 +1554,15 @@ unsafe extern "win64" fn nv_put_value(
     if this.is_null() || pvar.is_null() {
         return E_POINTER;
     }
-    let mut new_val = [0u8; 24];
-    VariantInit(new_val.as_mut_ptr());
-    let hr = VariantCopy(new_val.as_mut_ptr(), pvar);
-    if hr != S_OK {
-        return hr;
-    }
+    let new_val = match OwnedVariant::from_copy(pvar) {
+        Ok(v) => std::sync::Arc::new(v),
+        Err(hr) => return hr,
+    };
     let old = {
         let mut g = ComObj::inner(this).val.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::replace(&mut *g, new_val)
     };
-    let mut old_mut = old;
-    let _ = VariantClear(old_mut.as_mut_ptr());
+    drop(old);
     S_OK
 }
 
@@ -1549,27 +1595,23 @@ fn named_value_vtbl() -> *const usize {
     })
 }
 
-unsafe fn create_named_value(name: String, src_var: *const u8) -> Result<*mut c_void, HRESULT> {
-    let mut val = [0u8; 24];
-    VariantInit(val.as_mut_ptr());
-    if !src_var.is_null() {
-        let hr = VariantCopy(val.as_mut_ptr(), src_var);
-        if hr != S_OK {
-            return Err(hr);
-        }
-    }
+unsafe fn create_named_value(
+    name: String,
+    src_var: *const u8,
+) -> Result<*mut ComObj<NamedValueInner>, HRESULT> {
+    let owned = std::sync::Arc::new(OwnedVariant::from_copy(src_var)?);
     ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     Ok(ComObj::new(
         named_value_vtbl(),
         NamedValueInner {
             name,
-            val: Mutex::new(val),
+            val: Mutex::new(owned),
         },
-    ) as *mut c_void)
+    ))
 }
 
 struct NamedValueSetInner {
-    items: Mutex<Vec<(String, OwnedCom)>>,
+    items: Mutex<Vec<(String, OwnedNamedValue)>>,
 }
 
 impl Drop for NamedValueSetInner {
@@ -1594,18 +1636,19 @@ unsafe extern "win64" fn nvs_new_enum(
     if this.is_null() || pp_unk.is_null() {
         return E_POINTER;
     }
-    let ptrs: Vec<*mut c_void> = {
+    let items: Vec<OwnedCom> = {
         let g = ComObj::inner(this)
             .items
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        g.iter().map(|(_, o)| o.raw()).collect()
+        let mut out = Vec::with_capacity(g.len());
+        for (_, item) in g.iter() {
+            // Pure atomic AddRef on our own ComObj<NamedValueInner>; no guest code runs.
+            com_add_ref::<NamedValueInner>(item.0);
+            out.push(OwnedCom::adopt(item.0 as *mut c_void));
+        }
+        out
     };
-    let mut items = Vec::with_capacity(ptrs.len());
-    for p in ptrs {
-        com_call_add_ref(p);
-        items.push(OwnedCom::adopt(p));
-    }
     std::ptr::write_unaligned(pp_unk, create_enum_variant(items));
     S_OK
 }
@@ -1628,12 +1671,15 @@ unsafe extern "win64" fn nvs_item(
             .unwrap_or_else(|e| e.into_inner());
         g.iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-            .map(|(_, o)| o.raw())
+            .map(|(_, item)| {
+                // Pure atomic AddRef on our own ComObj<NamedValueInner>; no guest code runs.
+                com_add_ref::<NamedValueInner>(item.0);
+                item.0 as *mut c_void
+            })
     };
     let Some(ptr) = found else {
         return WBEM_E_NOT_FOUND;
     };
-    com_call_add_ref(ptr);
     std::ptr::write_unaligned(pp_nv, ptr);
     S_OK
 }
@@ -1670,7 +1716,12 @@ unsafe extern "win64" fn nvs_add(
         Ok(p) => p,
         Err(hr) => return hr,
     };
-    let old_removed: Option<OwnedCom> = {
+    // Add the caller's ref before inserting into `items` so a concurrent Remove/DeleteAll
+    // cannot free `nv` before we hand it back in `*pp_nv`.
+    if !pp_nv.is_null() {
+        com_add_ref::<NamedValueInner>(nv);
+    }
+    let old_removed: Option<OwnedNamedValue> = {
         let mut g = ComObj::inner(this)
             .items
             .lock()
@@ -1680,13 +1731,12 @@ unsafe extern "win64" fn nvs_add(
         } else {
             None
         };
-        g.push((key, OwnedCom::adopt(nv)));
+        g.push((key, OwnedNamedValue(nv)));
         old
     };
     drop(old_removed);
     if !pp_nv.is_null() {
-        com_call_add_ref(nv);
-        std::ptr::write_unaligned(pp_nv, nv);
+        std::ptr::write_unaligned(pp_nv, nv as *mut c_void);
     }
     S_OK
 }
@@ -1700,7 +1750,7 @@ unsafe extern "win64" fn nvs_remove(
         return WBEM_E_INVALID_PARAMETER;
     }
     let key = from_wide(name);
-    let removed: Option<OwnedCom> = {
+    let removed: Option<OwnedNamedValue> = {
         let mut g = ComObj::inner(this)
             .items
             .lock()
@@ -1725,16 +1775,22 @@ unsafe extern "win64" fn nvs_clone(
         return E_POINTER;
     }
     let cloned = create_named_value_set();
-    let entries: Vec<(String, *mut c_void)> = {
+    let entries: Vec<(String, OwnedNamedValue)> = {
         let g = ComObj::inner(this)
             .items
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        g.iter().map(|(k, o)| (k.clone(), o.raw())).collect()
+        let mut out = Vec::with_capacity(g.len());
+        for (k, item) in g.iter() {
+            // Pure atomic AddRef on our own ComObj<NamedValueInner>; release happens outside lock.
+            com_add_ref::<NamedValueInner>(item.0);
+            out.push((k.clone(), OwnedNamedValue(item.0)));
+        }
+        out
     };
-    for (k, ptr) in entries {
+    for (k, nv) in entries {
         let mut v = [0u8; 24];
-        if nv_get_value(ptr as *mut ComObj<NamedValueInner>, v.as_mut_ptr()) == S_OK {
+        if nv_get_value(nv.0, v.as_mut_ptr()) == S_OK {
             let wk = to_wide_z(&k);
             let _ = nvs_add(
                 cloned as *mut ComObj<NamedValueSetInner>,
@@ -1745,6 +1801,7 @@ unsafe extern "win64" fn nvs_clone(
             );
             let _ = VariantClear(v.as_mut_ptr());
         }
+        drop(nv);
     }
     std::ptr::write_unaligned(pp_out, cloned);
     S_OK
@@ -1754,7 +1811,7 @@ unsafe extern "win64" fn nvs_delete_all(this: *mut ComObj<NamedValueSetInner>) -
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let old: Vec<(String, OwnedCom)> = {
+    let old: Vec<(String, OwnedNamedValue)> = {
         let mut g = ComObj::inner(this)
             .items
             .lock()
@@ -2264,6 +2321,64 @@ mod tests {
                 42
             );
             VariantClear(out_v.as_mut_ptr());
+
+            // Put a BSTR value, read it back, clone the set, enumerate, and remove
+            let mut bv = [0u8; 24];
+            VariantInit(bv.as_mut_ptr());
+            let bstr_val = alloc_bstr_str("hello-wmi");
+            std::ptr::write_unaligned(bv.as_mut_ptr() as *mut u16, VT_BSTR);
+            std::ptr::write_unaligned(bv.as_mut_ptr().add(8) as *mut *mut u16, bstr_val);
+            assert_eq!(
+                nv_put_value(nv as *mut ComObj<NamedValueInner>, bv.as_mut_ptr()),
+                S_OK
+            );
+            VariantClear(bv.as_mut_ptr());
+
+            let mut cloned_set: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                nvs_clone(nvs as *mut ComObj<NamedValueSetInner>, &mut cloned_set),
+                S_OK
+            );
+            assert!(!cloned_set.is_null());
+
+            let mut item_nv: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                nvs_item(
+                    cloned_set as *mut ComObj<NamedValueSetInner>,
+                    k,
+                    0,
+                    &mut item_nv
+                ),
+                S_OK
+            );
+            let mut out_bv = [0u8; 24];
+            assert_eq!(
+                nv_get_value(item_nv as *mut ComObj<NamedValueInner>, out_bv.as_mut_ptr()),
+                S_OK
+            );
+            assert_eq!(
+                std::ptr::read_unaligned(out_bv.as_ptr() as *const u16),
+                VT_BSTR
+            );
+            let out_b = std::ptr::read_unaligned(out_bv.as_ptr().add(8) as *const *const u16);
+            assert_eq!(from_wide(out_b), "hello-wmi");
+            VariantClear(out_bv.as_mut_ptr());
+
+            let mut enm: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                nvs_new_enum(cloned_set as *mut ComObj<NamedValueSetInner>, &mut enm),
+                S_OK
+            );
+            assert!(!enm.is_null());
+            com_call_release(enm);
+
+            assert_eq!(
+                nvs_remove(cloned_set as *mut ComObj<NamedValueSetInner>, k, 0),
+                S_OK
+            );
+            com_call_release(item_nv);
+            com_call_release(cloned_set);
+
             SysFreeString(k);
             com_call_release(nv);
             com_call_release(nvs);

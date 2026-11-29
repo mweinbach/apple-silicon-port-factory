@@ -1184,8 +1184,22 @@ unsafe extern "win64" fn co_compare_to(
     let Some(other_obj) = ComObj::<ClassObjInner>::from_iface(other, class_obj_vtbl()) else {
         return WBEM_S_FALSE;
     };
-    let a = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    let b = other_obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    let p_this = this as usize;
+    let p_other = other_obj as *const ComObj<ClassObjInner> as usize;
+    if p_this == p_other {
+        return WBEM_S_NO_ERROR;
+    }
+    // Canonical pointer-address lock ordering prevents AB-BA deadlock under concurrent
+    // CompareTo(a, b) / CompareTo(b, a).
+    let (a, b) = if p_this < p_other {
+        let g1 = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        let g2 = other_obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        (g1, g2)
+    } else {
+        let g2 = other_obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let g1 = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        (g1, g2)
+    };
     if a.class_name.eq_ignore_ascii_case(&b.class_name) && a.props.len() == b.props.len() {
         let all_eq = a.props.iter().zip(b.props.iter()).all(|(pa, pb)| {
             pa.name.eq_ignore_ascii_case(&pb.name) && pa.value == pb.value
@@ -1377,6 +1391,25 @@ unsafe extern "win64" fn co_write_property_value(
         return WBEM_E_INVALID_PARAMETER;
     };
     match p.cim_type {
+        CIM_UINT8 | CIM_SINT8 if bytes.len() == 1 => {
+            p.value = if p.cim_type == CIM_UINT8 {
+                WmiVal::UInt8(bytes[0])
+            } else {
+                WmiVal::SInt8(bytes[0] as i8)
+            };
+        }
+        CIM_UINT16 | CIM_SINT16 if bytes.len() == 2 => {
+            let v = u16::from_le_bytes([bytes[0], bytes[1]]);
+            p.value = if p.cim_type == CIM_UINT16 {
+                WmiVal::UInt16(v)
+            } else {
+                WmiVal::SInt16(v as i16)
+            };
+        }
+        CIM_BOOLEAN if bytes.len() == 2 => {
+            let v = i16::from_le_bytes([bytes[0], bytes[1]]);
+            p.value = WmiVal::Bool(v != 0);
+        }
         CIM_UINT32 | CIM_SINT32 if bytes.len() == 4 => {
             let v = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
             p.value = if p.cim_type == CIM_UINT32 {
@@ -1392,6 +1425,14 @@ unsafe extern "win64" fn co_write_property_value(
             } else {
                 WmiVal::SInt64(v as i64)
             };
+        }
+        CIM_REAL32 if bytes.len() == 4 => {
+            let v = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            p.value = WmiVal::Real32(v);
+        }
+        CIM_REAL64 if bytes.len() == 8 => {
+            let v = f64::from_le_bytes(bytes[..8].try_into().unwrap());
+            p.value = WmiVal::Real64(v);
         }
         CIM_STRING | CIM_DATETIME | CIM_REFERENCE => {
             let mut u16s = Vec::with_capacity(bytes.len() / 2);
@@ -1435,6 +1476,8 @@ unsafe extern "win64" fn co_read_property_value(
             WmiVal::SInt16(v) => v.to_le_bytes().to_vec(),
             WmiVal::UInt8(v) => vec![*v],
             WmiVal::SInt8(v) => vec![*v as u8],
+            WmiVal::Real32(v) => v.to_le_bytes().to_vec(),
+            WmiVal::Real64(v) => v.to_le_bytes().to_vec(),
             WmiVal::Bool(b) => (if *b { -1i16 } else { 0i16 }).to_le_bytes().to_vec(),
             WmiVal::String(s) | WmiVal::DateTime(s) | WmiVal::Reference(s) => {
                 to_wide_z(s).iter().flat_map(|u| u.to_le_bytes()).collect()
@@ -2151,17 +2194,29 @@ fn parse_object_path_class_and_keys(path: &str) -> Option<(String, Vec<(String, 
     if trimmed.is_empty() {
         return None;
     }
-    // Strip optional `\\server\root\cimv2:` prefix
-    let rel = if let Some(idx) = trimmed.rfind(':') {
-        // Make sure `:` isn't inside quotes (e.g. DeviceID="C:")
-        let prefix = &trimmed[..idx];
-        if !prefix.contains('"') && !prefix.contains('\'') && !prefix.contains('=') {
-            &trimmed[idx + 1..]
-        } else {
-            trimmed
-        }
+    // Strip optional `\\server` or `//server` prefix first so dots in server names
+    // (e.g. `\\.\ROOT\CIMV2:...` or `\\host.local\ROOT\CIMV2:...`) are not confused with
+    // the class/key `.` separator.
+    let (had_server, after_server) = if let Some(after) =
+        trimmed.strip_prefix("\\\\").or_else(|| trimmed.strip_prefix("//"))
+    {
+        let end = after.find(['\\', '/']).unwrap_or(after.len());
+        (true, &after[end..])
     } else {
-        trimmed
+        (false, trimmed)
+    };
+    // Recognize `:` as a namespace separator ONLY when it appears before any `.`, `=`, `"`, `'`.
+    let head_end = after_server
+        .find(['.', '=', '"', '\''])
+        .unwrap_or(after_server.len());
+    let head = &after_server[..head_end];
+    let rel = if let Some(idx) = head.find(':') {
+        &after_server[idx + 1..]
+    } else if had_server || head.contains(['\\', '/']) {
+        // Namespace-only path without a `:Class` suffix
+        return None;
+    } else {
+        after_server
     };
     let rel = rel.trim();
     if rel.is_empty() {
@@ -2170,8 +2225,27 @@ fn parse_object_path_class_and_keys(path: &str) -> Option<(String, Vec<(String, 
     if let Some(dot) = rel.find('.') {
         let cls = rel[..dot].trim().to_string();
         let rest = &rel[dot + 1..];
+        let mut parts = Vec::new();
+        let mut start = 0usize;
+        let mut in_quote: Option<char> = None;
+        let mut prev_bs = false;
+        for (i, ch) in rest.char_indices() {
+            if let Some(q) = in_quote {
+                if ch == q && !prev_bs {
+                    in_quote = None;
+                }
+                prev_bs = ch == '\\' && !prev_bs;
+            } else if ch == '"' || ch == '\'' {
+                in_quote = Some(ch);
+                prev_bs = false;
+            } else if ch == ',' {
+                parts.push(&rest[start..i]);
+                start = i + 1;
+            }
+        }
+        parts.push(&rest[start..]);
         let mut keys = Vec::new();
-        for part in rest.split(',') {
+        for part in parts {
             if let Some((k, v)) = part.split_once('=') {
                 let k = k.trim().to_string();
                 let v = v
@@ -3234,6 +3308,234 @@ mod tests {
             com_call_release(inst);
             com_call_release(cls_obj);
             SysFreeString(lang);
+            com_call_release(svc);
+        }
+    }
+
+    #[test]
+    fn object_path_colons_compare_to_and_real_property_access() {
+        // 1. Object path parsing with colons / backslashes inside key values
+        let (c1, k1) = parse_object_path_class_and_keys(
+            r#"\\MYHOST\ROOT\CIMV2:Win32_LogicalDisk.DeviceID="C:""#,
+        )
+        .unwrap();
+        assert_eq!(c1, "Win32_LogicalDisk");
+        assert_eq!(k1, vec![("DeviceID".to_string(), "C:".to_string())]);
+
+        let (c2, k2) = parse_object_path_class_and_keys(
+            r#"\\.\ROOT\CIMV2:Win32_LogicalDisk.DeviceID="C:""#,
+        )
+        .unwrap();
+        assert_eq!(c2, "Win32_LogicalDisk");
+        assert_eq!(k2, vec![("DeviceID".to_string(), "C:".to_string())]);
+
+        let (c3, k3) =
+            parse_object_path_class_and_keys(r#"Win32_LogicalDisk.DeviceID="C:""#).unwrap();
+        assert_eq!(c3, "Win32_LogicalDisk");
+        assert_eq!(k3, vec![("DeviceID".to_string(), "C:".to_string())]);
+
+        let (c4, k4) =
+            parse_object_path_class_and_keys(r#"Win32_Directory.Name="C:\\Windows""#).unwrap();
+        assert_eq!(c4, "Win32_Directory");
+        assert_eq!(k4, vec![("Name".to_string(), "C:\\Windows".to_string())]);
+
+        assert!(parse_object_path_class_and_keys(r#"\\MYHOST\ROOT\CIMV2"#).is_none());
+
+        unsafe {
+            let mut loc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(create_wbem_locator(&IID_IWbemLocator, &mut loc), S_OK);
+            let ns = bstr("ROOT\\CIMV2");
+            let mut svc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                loc_connect_server(
+                    loc as *mut ComObj<LocatorInner>,
+                    ns,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut svc
+                ),
+                S_OK
+            );
+            SysFreeString(ns);
+            com_call_release(loc);
+
+            // 2. Round-trip Win32_LogicalDisk __PATH (which contains `DeviceID="C:"`) via GetObject
+            let lang = bstr("WQL");
+            let q = bstr("SELECT * FROM Win32_LogicalDisk");
+            let mut enm: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                svc_exec_query(
+                    svc as *mut ComObj<ServicesInner>,
+                    lang,
+                    q,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut enm
+                ),
+                S_OK
+            );
+            SysFreeString(q);
+            SysFreeString(lang);
+
+            let mut disk1: *mut c_void = std::ptr::null_mut();
+            let mut ret = 0u32;
+            assert_eq!(
+                enum_next(enm as *mut ComObj<EnumInner>, -1, 1, &mut disk1, &mut ret),
+                S_OK
+            );
+            com_call_release(enm);
+
+            let mut path_v = [0u8; 24];
+            let wpath = to_wide_z("__PATH");
+            assert_eq!(
+                co_get(
+                    disk1 as *mut ComObj<ClassObjInner>,
+                    wpath.as_ptr(),
+                    0,
+                    path_v.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                S_OK
+            );
+            let full_path_str = read_var_str(&path_v);
+            assert!(full_path_str.contains("Win32_LogicalDisk.DeviceID=\"C:\""));
+            VariantClear(path_v.as_mut_ptr());
+
+            let full_path_bstr = bstr(&full_path_str);
+            let mut disk2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                svc_get_object(
+                    svc as *mut ComObj<ServicesInner>,
+                    full_path_bstr,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut disk2,
+                    std::ptr::null_mut()
+                ),
+                S_OK
+            );
+            SysFreeString(full_path_bstr);
+
+            // 3. CompareTo in both pointer orders (canonical lock ordering)
+            assert_eq!(
+                co_compare_to(disk1 as *mut ComObj<ClassObjInner>, 0, disk2),
+                WBEM_S_NO_ERROR
+            );
+            assert_eq!(
+                co_compare_to(disk2 as *mut ComObj<ClassObjInner>, 0, disk1),
+                WBEM_S_NO_ERROR
+            );
+
+            // 4. CIM_REAL32 & CIM_REAL64 via WritePropertyValue / ReadPropertyValue
+            let mut r4_var = [0u8; 24];
+            VariantInit(r4_var.as_mut_ptr());
+            std::ptr::write_unaligned(r4_var.as_mut_ptr() as *mut u16, VT_R4);
+            std::ptr::write_unaligned(r4_var.as_mut_ptr().add(8) as *mut f32, 1.5f32);
+            let w_r4 = to_wide_z("TestReal32");
+            assert_eq!(
+                co_put(
+                    disk1 as *mut ComObj<ClassObjInner>,
+                    w_r4.as_ptr(),
+                    0,
+                    r4_var.as_mut_ptr(),
+                    CIM_REAL32 as i32
+                ),
+                S_OK
+            );
+
+            let mut r8_var = [0u8; 24];
+            VariantInit(r8_var.as_mut_ptr());
+            std::ptr::write_unaligned(r8_var.as_mut_ptr() as *mut u16, VT_R8);
+            std::ptr::write_unaligned(r8_var.as_mut_ptr().add(8) as *mut f64, -2.25f64);
+            let w_r8 = to_wide_z("TestReal64");
+            assert_eq!(
+                co_put(
+                    disk1 as *mut ComObj<ClassObjInner>,
+                    w_r8.as_ptr(),
+                    0,
+                    r8_var.as_mut_ptr(),
+                    CIM_REAL64 as i32
+                ),
+                S_OK
+            );
+
+            let (mut h4, mut h8) = (0i32, 0i32);
+            assert_eq!(
+                co_get_property_handle(
+                    disk1 as *mut ComObj<ClassObjInner>,
+                    w_r4.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut h4
+                ),
+                S_OK
+            );
+            assert_eq!(
+                co_get_property_handle(
+                    disk1 as *mut ComObj<ClassObjInner>,
+                    w_r8.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut h8
+                ),
+                S_OK
+            );
+
+            let f32_bytes = 6.75f32.to_le_bytes();
+            assert_eq!(
+                co_write_property_value(
+                    disk1 as *mut ComObj<ClassObjInner>,
+                    h4,
+                    4,
+                    f32_bytes.as_ptr()
+                ),
+                S_OK
+            );
+            let mut out4 = [0u8; 4];
+            let mut got4 = 0i32;
+            assert_eq!(
+                co_read_property_value(
+                    disk1 as *mut ComObj<ClassObjInner>,
+                    h4,
+                    4,
+                    &mut got4,
+                    out4.as_mut_ptr()
+                ),
+                S_OK
+            );
+            assert_eq!(got4, 4);
+            assert_eq!(f32::from_le_bytes(out4), 6.75f32);
+
+            let f64_bytes = (-123.625f64).to_le_bytes();
+            assert_eq!(
+                co_write_property_value(
+                    disk1 as *mut ComObj<ClassObjInner>,
+                    h8,
+                    8,
+                    f64_bytes.as_ptr()
+                ),
+                S_OK
+            );
+            let mut out8 = [0u8; 8];
+            let mut got8 = 0i32;
+            assert_eq!(
+                co_read_property_value(
+                    disk1 as *mut ComObj<ClassObjInner>,
+                    h8,
+                    8,
+                    &mut got8,
+                    out8.as_mut_ptr()
+                ),
+                S_OK
+            );
+            assert_eq!(got8, 8);
+            assert_eq!(f64::from_le_bytes(out8), -123.625f64);
+
+            com_call_release(disk2);
+            com_call_release(disk1);
             com_call_release(svc);
         }
     }

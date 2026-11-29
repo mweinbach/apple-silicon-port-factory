@@ -118,10 +118,14 @@ impl PathState {
             rest = &after[end..];
         }
 
-        // Parse namespaces before ':' (or whole string if no ':' and contains slash)
-        let (ns_part, class_part) = if let Some(colon) = rest.find(':') {
+        // Only recognize `:` and `\`/`/` as namespace separators when they appear before
+        // any `.`, `=`, `"`, or `'` (so key values like `DeviceID="C:"` or
+        // `Name="C:\\Windows"` are never misparsed as namespaces).
+        let head_end = rest.find(['.', '=', '"', '\'']).unwrap_or(rest.len());
+        let head = &rest[..head_end];
+        let (ns_part, class_part) = if let Some(colon) = head.find(':') {
             (&rest[..colon], Some(&rest[colon + 1..]))
-        } else if rest.contains('\\') || rest.contains('/') {
+        } else if head.contains('\\') || head.contains('/') {
             (rest, None)
         } else {
             ("", Some(rest))
@@ -1466,6 +1470,27 @@ mod tests {
             assert_eq!(path_get_info(p, 0, &mut info), S_OK);
             assert_ne!(info & WBEMPATH_INFO_IS_INST_REF, 0);
             assert_ne!(info & WBEMPATH_INFO_HAS_MACHINE_NAME, 0);
+
+            // Relative path with colon in key value (`Win32_LogicalDisk.DeviceID="C:"`)
+            let rel_colon = to_wide_z("Win32_LogicalDisk.DeviceID=\"C:\"");
+            assert_eq!(path_set_text(p, 4, rel_colon.as_ptr()), S_OK);
+            let mut ns_cnt2 = 99u32;
+            assert_eq!(path_get_ns_count(p, &mut ns_cnt2), S_OK);
+            assert_eq!(ns_cnt2, 0);
+            let mut cls_len = 64u32;
+            let mut cls_buf = [0u16; 64];
+            assert_eq!(path_get_class_name(p, &mut cls_len, cls_buf.as_mut_ptr()), S_OK);
+            assert_eq!(from_wide(cls_buf.as_ptr()), "Win32_LogicalDisk");
+
+            // Relative path with backslash + colon in key value (`Win32_Directory.Name="C:\\Windows"`)
+            let rel_bs = to_wide_z("Win32_Directory.Name=\"C:\\\\Windows\"");
+            assert_eq!(path_set_text(p, 4, rel_bs.as_ptr()), S_OK);
+            let mut ns_cnt3 = 99u32;
+            assert_eq!(path_get_ns_count(p, &mut ns_cnt3), S_OK);
+            assert_eq!(ns_cnt3, 0);
+            cls_len = 64;
+            assert_eq!(path_get_class_name(p, &mut cls_len, cls_buf.as_mut_ptr()), S_OK);
+            assert_eq!(from_wide(cls_buf.as_ptr()), "Win32_Directory");
 
             com_call_release(path);
         }

@@ -297,6 +297,7 @@ unsafe fn extract_node_inner(ptr: *mut c_void) -> Option<(SharedDoc, NodeId, i32
         || vt == dom_attr_vtbl()
         || vt == dom_text_vtbl()
         || vt == dom_pi_vtbl()
+        || vt == dom_doctype_vtbl()
         || vt == dom_node_vtbl()
     {
         let obj = &*(ptr as *const ComObj<DomNodeInner>);
@@ -319,6 +320,7 @@ fn create_node_wrapper(doc: SharedDoc, node_id: NodeId) -> *mut c_void {
         NODE_ATTRIBUTE => dom_attr_vtbl(),
         NODE_TEXT | NODE_CDATA_SECTION | NODE_COMMENT => dom_text_vtbl(),
         NODE_PROCESSING_INSTRUCTION => dom_pi_vtbl(),
+        NODE_DOCUMENT_TYPE => dom_doctype_vtbl(),
         _ => dom_node_vtbl(),
     };
     ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
@@ -2258,6 +2260,39 @@ fn dom_pi_vtbl() -> *const usize {
 }
 
 // ---------------------------------------------------------------------------
+// IXMLDOMDocumentType (slots 43..46: get_name, get_entities, get_notations)
+// ---------------------------------------------------------------------------
+
+unsafe extern "win64" fn doctype_get_empty_map(
+    this: *mut ComObj<DomNodeInner>,
+    pp_map: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(pp_map);
+    if this.is_null() || pp_map.is_null() {
+        return E_INVALIDARG;
+    }
+    let inner = ComObj::inner(this);
+    std::ptr::write_unaligned(
+        pp_map,
+        create_named_map(Arc::clone(&inner.doc), inner.node_id),
+    );
+    S_OK
+}
+
+fn dom_doctype_vtbl() -> *const usize {
+    static VTBL: OnceLock<[usize; 46]> = OnceLock::new();
+    register_vtable_once(&VTBL, || {
+        let p = node_vtbl_prefix!();
+        let mut t = [0usize; 46];
+        t[..43].copy_from_slice(&p);
+        t[43] = node_get_name as *const () as usize;         // get_name
+        t[44] = doctype_get_empty_map as *const () as usize; // get_entities
+        t[45] = doctype_get_empty_map as *const () as usize; // get_notations
+        t
+    })
+}
+
+// ---------------------------------------------------------------------------
 // IXMLDOMCharacterData / Text / Comment / CDATASection (slots 43..52)
 // ---------------------------------------------------------------------------
 
@@ -3594,6 +3629,80 @@ mod tests {
     }
 
     #[test]
+    fn doctype_vtable_slots_work() {
+        unsafe {
+            let doc = create_dom_document_from_xml("<!DOCTYPE game><game><title>AW2</title></game>");
+            let d = doc as *mut ComObj<DomNodeInner>;
+
+            let mut dt: *mut c_void = std::ptr::null_mut();
+            assert_eq!(doc_get_doctype(d, &mut dt), S_OK);
+            assert!(!dt.is_null());
+
+            // QI for IXMLDOMDocumentType succeeds
+            let mut dt_qi: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot_raw(
+                    dt,
+                    0,
+                    &[
+                        &IID_IXMLDOMDocumentType as *const Guid as u64,
+                        &mut dt_qi as *mut *mut c_void as u64
+                    ]
+                )
+                .unwrap() as HRESULT,
+                S_OK
+            );
+            assert!(!dt_qi.is_null());
+
+            // Slot 43: IXMLDOMDocumentType::get_name
+            let mut name_bstr: *mut u16 = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot_raw(dt_qi, 43, &[&mut name_bstr as *mut *mut u16 as u64]).unwrap()
+                    as HRESULT,
+                S_OK
+            );
+            assert_eq!(from_wide(name_bstr), "game");
+            SysFreeString(name_bstr);
+
+            // Slot 44: IXMLDOMDocumentType::get_entities (empty named node map)
+            let mut entities: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot_raw(dt_qi, 44, &[&mut entities as *mut *mut c_void as u64]).unwrap()
+                    as HRESULT,
+                S_OK
+            );
+            assert!(!entities.is_null());
+            let mut ent_len = -1i32;
+            assert_eq!(
+                nm_length(entities as *mut ComObj<NamedMapInner>, &mut ent_len),
+                S_OK
+            );
+            assert_eq!(ent_len, 0);
+            com_call_release(entities);
+
+            // Slot 45: IXMLDOMDocumentType::get_notations (empty named node map)
+            let mut notations: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot_raw(dt_qi, 45, &[&mut notations as *mut *mut c_void as u64]).unwrap()
+                    as HRESULT,
+                S_OK
+            );
+            assert!(!notations.is_null());
+            let mut not_len = -1i32;
+            assert_eq!(
+                nm_length(notations as *mut ComObj<NamedMapInner>, &mut not_len),
+                S_OK
+            );
+            assert_eq!(not_len, 0);
+            com_call_release(notations);
+
+            com_call_release(dt_qi);
+            com_call_release(dt);
+            com_call_release(doc);
+        }
+    }
+
+    #[test]
     fn sax_reader_and_xmlhttp_instantiation() {
         unsafe {
             let mut cf: *mut c_void = std::ptr::null_mut();
@@ -3612,6 +3721,30 @@ mod tests {
                 S_OK
             );
             com_call_release(cf);
+
+            // Exercise put/getEntityResolver, put/getContentHandler, put/getDTDHandler,
+            // put/getErrorHandler using Arc<OwnedCom> storage without holding the lock
+            // across COM AddRef/Release calls.
+            let dummy = create_dom_document_from_xml("<dummy/>");
+            for (put_slot, get_slot) in [(8usize, 7usize), (10, 9), (12, 11), (14, 13)] {
+                assert_eq!(
+                    com_call_slot_raw(rdr, put_slot, &[dummy as u64]).unwrap() as HRESULT,
+                    S_OK
+                );
+                let mut got: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    com_call_slot_raw(rdr, get_slot, &[&mut got as *mut *mut c_void as u64])
+                        .unwrap() as HRESULT,
+                    S_OK
+                );
+                assert_eq!(got, dummy);
+                com_call_release(got);
+                assert_eq!(
+                    com_call_slot_raw(rdr, put_slot, &[0u64]).unwrap() as HRESULT,
+                    S_OK
+                );
+            }
+            com_call_release(dummy);
             com_call_release(rdr);
 
             let mut hcf: *mut c_void = std::ptr::null_mut();

@@ -19,7 +19,7 @@ use crate::types::*;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::Ordering;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const IID_ISAXXMLReader: Guid = guid("a4f96ed0-f829-476e-81c0-cdc7bd2a0802");
 pub const IID_ISAXAttributes: Guid = guid("f078abe1-45d2-4832-91ea-4466ce2f25c9");
@@ -423,10 +423,10 @@ pub fn create_sax_attributes(entries: Vec<SaxAttrEntry>) -> *mut c_void {
 
 struct SaxReaderState {
     features: HashMap<String, bool>,
-    content_handler: Option<OwnedCom>,
-    dtd_handler: Option<OwnedCom>,
-    error_handler: Option<OwnedCom>,
-    entity_resolver: Option<OwnedCom>,
+    content_handler: Option<Arc<OwnedCom>>,
+    dtd_handler: Option<Arc<OwnedCom>>,
+    error_handler: Option<Arc<OwnedCom>>,
+    entity_resolver: Option<Arc<OwnedCom>>,
     base_url: Vec<u16>,
     secure_base_url: Vec<u16>,
 }
@@ -555,21 +555,14 @@ unsafe fn sax_emit_node(
 unsafe fn sax_parse_string(this: *mut ComObj<SaxReaderInner>, xml_str: &str) -> HRESULT {
     let mut doc = XmlDocument::new();
     let ok = doc.load_xml(xml_str);
-    // Snapshot handlers outside the lock before invoking guest callbacks!
+    // Clone Arc<OwnedCom> under lock (pure atomic increment, zero guest COM calls),
+    // release the lock, and keep the Arcs alive across callback dispatch.
     let (ch, eh) = {
         let g = ComObj::inner(this)
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let ch = g
-            .content_handler
-            .as_ref()
-            .and_then(|o| OwnedCom::from_borrowed(o.raw()));
-        let eh = g
-            .error_handler
-            .as_ref()
-            .and_then(|o| OwnedCom::from_borrowed(o.raw()));
-        (ch, eh)
+        (g.content_handler.clone(), g.error_handler.clone())
     };
     if !ok {
         let code = doc.parse_error.error_code;
@@ -681,16 +674,17 @@ unsafe extern "win64" fn sax_get_entity_resolver(
     if this.is_null() || pp.is_null() {
         return E_POINTER;
     }
-    let ptr = ComObj::inner(this)
+    let holder = ComObj::inner(this)
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .entity_resolver
-        .as_ref()
-        .map(|o| o.raw());
-    if let Some(p) = ptr {
+        .clone();
+    if let Some(h) = holder {
+        let p = h.raw();
         com_call_add_ref(p);
         std::ptr::write_unaligned(pp, p);
+        drop(h);
     }
     S_OK
 }
@@ -702,7 +696,7 @@ unsafe extern "win64" fn sax_put_entity_resolver(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let new_h = OwnedCom::from_borrowed(p);
+    let new_h = OwnedCom::from_borrowed(p).map(Arc::new);
     let old = {
         let mut g = ComObj::inner(this)
             .state
@@ -722,16 +716,17 @@ unsafe extern "win64" fn sax_get_content_handler(
     if this.is_null() || pp.is_null() {
         return E_POINTER;
     }
-    let ptr = ComObj::inner(this)
+    let holder = ComObj::inner(this)
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .content_handler
-        .as_ref()
-        .map(|o| o.raw());
-    if let Some(p) = ptr {
+        .clone();
+    if let Some(h) = holder {
+        let p = h.raw();
         com_call_add_ref(p);
         std::ptr::write_unaligned(pp, p);
+        drop(h);
     }
     S_OK
 }
@@ -743,7 +738,7 @@ unsafe extern "win64" fn sax_put_content_handler(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let new_h = OwnedCom::from_borrowed(p);
+    let new_h = OwnedCom::from_borrowed(p).map(Arc::new);
     let old = {
         let mut g = ComObj::inner(this)
             .state
@@ -763,16 +758,17 @@ unsafe extern "win64" fn sax_get_dtd_handler(
     if this.is_null() || pp.is_null() {
         return E_POINTER;
     }
-    let ptr = ComObj::inner(this)
+    let holder = ComObj::inner(this)
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .dtd_handler
-        .as_ref()
-        .map(|o| o.raw());
-    if let Some(p) = ptr {
+        .clone();
+    if let Some(h) = holder {
+        let p = h.raw();
         com_call_add_ref(p);
         std::ptr::write_unaligned(pp, p);
+        drop(h);
     }
     S_OK
 }
@@ -784,7 +780,7 @@ unsafe extern "win64" fn sax_put_dtd_handler(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let new_h = OwnedCom::from_borrowed(p);
+    let new_h = OwnedCom::from_borrowed(p).map(Arc::new);
     let old = {
         let mut g = ComObj::inner(this)
             .state
@@ -804,16 +800,17 @@ unsafe extern "win64" fn sax_get_error_handler(
     if this.is_null() || pp.is_null() {
         return E_POINTER;
     }
-    let ptr = ComObj::inner(this)
+    let holder = ComObj::inner(this)
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .error_handler
-        .as_ref()
-        .map(|o| o.raw());
-    if let Some(p) = ptr {
+        .clone();
+    if let Some(h) = holder {
+        let p = h.raw();
         com_call_add_ref(p);
         std::ptr::write_unaligned(pp, p);
+        drop(h);
     }
     S_OK
 }
@@ -825,7 +822,7 @@ unsafe extern "win64" fn sax_put_error_handler(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let new_h = OwnedCom::from_borrowed(p);
+    let new_h = OwnedCom::from_borrowed(p).map(Arc::new);
     let old = {
         let mut g = ComObj::inner(this)
             .state
