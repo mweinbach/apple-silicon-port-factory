@@ -2345,8 +2345,10 @@ pub fn set_cached_pos(p: POINT) {
 
 fn clip_point(p: POINT) -> POINT {
     match *CLIP.lock().unwrap() {
-        Some(r) if r.right > r.left && r.bottom > r.top => {
-            POINT { x: p.x.clamp(r.left, r.right - 1), y: p.y.clamp(r.top, r.bottom - 1) }
+        Some(r) if r.right >= r.left && r.bottom >= r.top => {
+            let max_x = if r.right > r.left { r.right - 1 } else { r.left };
+            let max_y = if r.bottom > r.top { r.bottom - 1 } else { r.top };
+            POINT { x: p.x.clamp(r.left, max_x), y: p.y.clamp(r.top, max_y) }
         }
         _ => p,
     }
@@ -2480,6 +2482,10 @@ pub unsafe extern "win64" fn SetPhysicalCursorPos(x: i32, y: i32) -> BOOL {
 }
 
 /// Confines the cursor (Windows clips the real pointer):
+/// * inverted rectangles (`left > right || top > bottom`) are rejected with
+///   `ERROR_INVALID_PARAMETER` / `FALSE` (matching Wine 11.23 `dlls/win32u/input.c`
+///   `NtUserClipCursor`, LGPL-2.1-or-later);
+/// * valid clip rectangles are clamped to the virtual screen bounds;
 /// * the reported position is always clamped;
 /// * when physical cursor locking is allowed (`AW2_FULLSCREEN=1` or
 ///   `AW2_LOCK_CURSOR=1`), while the app is active and not in relative mode,
@@ -2489,7 +2495,26 @@ pub unsafe extern "win64" fn SetPhysicalCursorPos(x: i32, y: i32) -> BOOL {
 ///   is clamped so the macOS cursor can freely reach the title bar, Dock,
 ///   menu bar, or other windows.
 pub unsafe extern "win64" fn ClipCursor(r: *const RECT) -> BOOL {
-    let v = if r.is_null() { None } else { Some(*r) };
+    let v = if r.is_null() {
+        None
+    } else {
+        let rc = r.read_unaligned();
+        if rc.left > rc.right || rc.top > rc.bottom {
+            set_error(e::INVALID_PARAMETER);
+            return FALSE;
+        }
+        let vs = super::misc::virtual_screen();
+        let clamped = if let Some(inter) = rc.intersect(&vs) {
+            inter
+        } else {
+            let l = rc.left.clamp(vs.left, vs.right);
+            let t = rc.top.clamp(vs.top, vs.bottom);
+            let rr = rc.right.clamp(vs.left, vs.right).max(l);
+            let b = rc.bottom.clamp(vs.top, vs.bottom).max(t);
+            RECT::new(l, t, rr, b)
+        };
+        Some(clamped)
+    };
     let now_active = v.is_some_and(|rc| rc.right > rc.left && rc.bottom > rc.top);
     let prev_active = {
         let mut guard = CLIP.lock().unwrap();
@@ -2527,9 +2552,11 @@ pub fn clip_violation(screen: POINT) -> Option<POINT> {
 
 pub unsafe extern "win64" fn GetClipCursor(r: *mut RECT) -> BOOL {
     if r.is_null() {
+        set_error(e::NOACCESS);
         return FALSE;
     }
-    *r = CLIP.lock().unwrap().unwrap_or_else(super::misc::virtual_screen);
+    let rect = CLIP.lock().unwrap().unwrap_or_else(super::misc::virtual_screen);
+    r.write_unaligned(rect);
     TRUE
 }
 
@@ -3445,6 +3472,49 @@ mod tests {
             let mut non_contig = rgb565.clone();
             non_contig[40..44].copy_from_slice(&0xA000u32.to_le_bytes()); // 1010_0000_0000_0000
             assert!(decode_dib_bitmap_to_bgra(&non_contig).is_none());
+        }
+    }
+
+    #[test]
+    fn clip_cursor_validation_clamping_and_unaligned_io() {
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            assert_eq!(ClipCursor(std::ptr::null()), TRUE);
+            let vs = super::misc::virtual_screen();
+
+            // Null GetClipCursor fails cleanly.
+            assert_eq!(GetClipCursor(std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+
+            // Unaligned GetClipCursor returns full virtual screen when unclipped.
+            let mut raw = [0u8; std::mem::size_of::<RECT>() + 2];
+            let unaligned_r = raw.as_mut_ptr().add(1) as *mut RECT;
+            assert_eq!(GetClipCursor(unaligned_r), TRUE);
+            assert_eq!(unaligned_r.read_unaligned(), vs);
+
+            // Valid rect is clamped to virtual screen and written/read unaligned safely.
+            let want = RECT::new(vs.left - 50, vs.top + 10, vs.left + 200, vs.top + 150);
+            unaligned_r.write_unaligned(want);
+            assert_eq!(ClipCursor(unaligned_r), TRUE);
+            let mut got = RECT::default();
+            assert_eq!(GetClipCursor(&mut got), TRUE);
+            assert_eq!(got, RECT::new(vs.left, vs.top + 10, (vs.left + 200).min(vs.right), (vs.top + 150).min(vs.bottom)));
+
+            // Inverted rect must be rejected without clobbering the active clip rect.
+            let inverted = RECT::new(100, 100, 50, 200);
+            assert_eq!(ClipCursor(&inverted), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            let mut still = RECT::default();
+            assert_eq!(GetClipCursor(&mut still), TRUE);
+            assert_eq!(still, got);
+
+            // Degenerate zero-width rect (left == right) succeeds without panicking in clip_point.
+            let thin = RECT::new(vs.left + 10, vs.top + 10, vs.left + 10, vs.top + 50);
+            assert_eq!(ClipCursor(&thin), TRUE);
+            let clamped_pt = clip_point(POINT { x: vs.left + 99, y: vs.top + 99 });
+            assert_eq!(clamped_pt, POINT { x: vs.left + 10, y: vs.top + 49 });
+
+            assert_eq!(ClipCursor(std::ptr::null()), TRUE);
         }
     }
 }

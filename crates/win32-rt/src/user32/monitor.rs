@@ -14,6 +14,7 @@ use std::sync::Mutex;
 const HMONITOR_BASE: usize = 0x1000_0000;
 const MONITOR_DEFAULTTONULL: u32 = 0;
 const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const MONITORINFOF_PRIMARY: u32 = 1;
 
 /// Display ids in first-seen order; HMONITOR = base + 0x10 * index.
@@ -77,44 +78,87 @@ pub fn scale_for_window(hwnd: usize) -> f64 {
     window_monitor(hwnd, 2).map(|m| m.scale_factor).unwrap_or_else(|| primary().scale_factor)
 }
 
-fn area(a: &RECT, b: &RECT) -> i64 {
-    a.intersect(b).map(|r| r.width() as i64 * r.height() as i64).unwrap_or(0)
+fn area(a: &RECT, b: &RECT) -> u64 {
+    a.intersect(b)
+        .map(|r| (r.width() as u64).saturating_mul(r.height() as u64))
+        .unwrap_or(0)
 }
 
-fn dist2(r: &RECT, p: POINT) -> i64 {
-    let dx = (p.x - p.x.clamp(r.left, r.right - 1)) as i64;
-    let dy = (p.y - p.y.clamp(r.top, r.bottom - 1)) as i64;
+/// Squared edge-to-edge distance between two non-intersecting rectangles.
+/// Based on Wine 11.23 dlls/win32u/sysparams.c `get_monitor_from_rect` (LGPL-2.1-or-later).
+fn rect_dist2(a: &RECT, b: &RECT) -> u128 {
+    let dx: u128 = if a.right <= b.left {
+        (b.left as i64 - a.right as i64) as u128
+    } else if b.right <= a.left {
+        (a.left as i64 - b.right as i64) as u128
+    } else {
+        0
+    };
+    let dy: u128 = if a.bottom <= b.top {
+        (b.top as i64 - a.bottom as i64) as u128
+    } else if b.bottom <= a.top {
+        (a.top as i64 - b.bottom as i64) as u128
+    } else {
+        0
+    };
     dx * dx + dy * dy
 }
 
-/// Monitor for a rect: largest overlap, else nearest (or primary/none per flags).
+/// Monitor for a rect: largest overlap, else primary or nearest per bitflags.
+/// Based on Wine 11.23 dlls/win32u/sysparams.c `get_monitor_from_rect` (LGPL-2.1-or-later).
 fn from_rect(r: &RECT, flags: u32) -> Option<Monitor> {
     let ms = display::monitors();
-    if let Some(m) = ms.iter().filter(|m| area(&m.rect, r) > 0).max_by_key(|m| area(&m.rect, r)) {
-        return Some(m.clone());
-    }
-    match flags {
-        MONITOR_DEFAULTTONULL => None,
-        MONITOR_DEFAULTTOPRIMARY => Some(primary()),
-        _ => {
-            let c = POINT { x: r.left + r.width() / 2, y: r.top + r.height() / 2 };
-            ms.iter().min_by_key(|m| dist2(&m.rect, c)).cloned()
+    // Normalize empty/inverted rects to 1x1 at (left, top), matching Wine & Windows.
+    let rect = if r.right <= r.left || r.bottom <= r.top {
+        RECT::new(r.left, r.top, r.left.saturating_add(1), r.top.saturating_add(1))
+    } else {
+        *r
+    };
+    let mut found: Option<&Monitor> = None;
+    let mut max_area = 0u64;
+    let mut primary_mon: Option<&Monitor> = None;
+    let mut nearest: Option<&Monitor> = None;
+    let mut min_distance = u128::MAX;
+
+    for m in &ms {
+        let a = area(&m.rect, &rect);
+        if a > max_area {
+            max_area = a;
+            found = Some(m);
+        }
+        if found.is_none() && (flags & MONITOR_DEFAULTTONEAREST) != 0 {
+            let d = rect_dist2(&rect, &m.rect);
+            if d < min_distance {
+                min_distance = d;
+                nearest = Some(m);
+            }
+        }
+        if found.is_none() && (flags & MONITOR_DEFAULTTOPRIMARY) != 0 && m.primary {
+            primary_mon = Some(m);
         }
     }
+
+    if let Some(m) = found {
+        return Some(m.clone());
+    }
+    if flags == MONITOR_DEFAULTTONULL {
+        return None;
+    }
+    if let Some(m) = primary_mon {
+        return Some(m.clone());
+    }
+    if (flags & MONITOR_DEFAULTTOPRIMARY) != 0 {
+        return Some(primary());
+    }
+    nearest.cloned()
 }
 
 fn from_point(p: POINT, flags: u32) -> Option<Monitor> {
-    let ms = display::monitors();
-    if let Some(m) = ms.iter().find(|m| m.rect.contains(p.x, p.y)) {
-        return Some(m.clone());
-    }
-    match flags {
-        MONITOR_DEFAULTTONULL => None,
-        MONITOR_DEFAULTTOPRIMARY => Some(primary()),
-        _ => ms.iter().min_by_key(|m| dist2(&m.rect, p)).cloned(),
-    }
+    let rect = RECT::new(p.x, p.y, p.x.saturating_add(1), p.y.saturating_add(1));
+    from_rect(&rect, flags)
 }
 
+/// Based on Wine 11.23 dlls/win32u/sysparams.c `monitor_from_window` (LGPL-2.1-or-later).
 fn window_monitor(hwnd: usize, flags: u32) -> Option<Monitor> {
     let r = match window::get(hwnd) {
         Some(w) => {
@@ -126,7 +170,12 @@ fn window_monitor(hwnd: usize, flags: u32) -> Option<Monitor> {
                 window::window_rect_screen(hwnd)?
             }
         }
-        None => return if flags == MONITOR_DEFAULTTONULL { None } else { Some(primary()) },
+        None => {
+            if (flags & (MONITOR_DEFAULTTOPRIMARY | MONITOR_DEFAULTTONEAREST)) == 0 {
+                return None;
+            }
+            return from_rect(&RECT::new(0, 0, 1, 1), flags);
+        }
     };
     from_rect(&r, flags)
 }
@@ -1091,5 +1140,63 @@ mod tests {
             set_hdr[1] = 16; // undersized
             assert_eq!(DisplayConfigSetDeviceInfo(set_hdr.as_ptr()), e::INVALID_PARAMETER as i32);
         }
+    }
+
+    #[test]
+    fn monitor_from_rect_edge_distance_empty_rect_and_flag_bits() {
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let d = display::build_displays(
+            &[
+                display::ScreenDesc {
+                    id: 7001,
+                    frame_pt: (0.0, 0.0, 1000.0, 1000.0),
+                    visible_pt: (0.0, 0.0, 1000.0, 1000.0),
+                    backing_scale: 1.0,
+                    refresh_hz: 60,
+                    name: "Left Primary".into(),
+                },
+                display::ScreenDesc {
+                    id: 7002,
+                    frame_pt: (2000.0, 0.0, 1000.0, 1000.0),
+                    visible_pt: (2000.0, 0.0, 1000.0, 1000.0),
+                    backing_scale: 1.0,
+                    refresh_hz: 60,
+                    name: "Right Secondary".into(),
+                },
+            ],
+            1000.0,
+            true,
+        );
+        display::with_test_displays(d, || unsafe {
+            let h_left = hmonitor_for_id(7001);
+            let h_right = hmonitor_for_id(7002);
+            assert_ne!(h_left, 0);
+            assert_ne!(h_right, 0);
+            assert_ne!(h_left, h_right);
+
+            // Empty rect inside right monitor must normalize to 1x1 and match right monitor even with MONITOR_DEFAULTTONULL.
+            let empty_in_right = RECT::new(2200, 300, 2200, 300);
+            assert_eq!(MonitorFromRect(&empty_in_right, 0), h_right);
+
+            // Wide off-screen rect whose center is closer to left (x=1450) but whose right edge is much closer
+            // to right monitor (right=1990 vs left=1000 -> gap 10 vs gap 100): Wine edge-distance must pick right!
+            let wide_offscreen = RECT::new(1100, 1200, 1990, 1250);
+            assert_eq!(MonitorFromRect(&wide_offscreen, MONITOR_DEFAULTTONEAREST), h_right);
+
+            // Unknown flags bit (e.g. 4) without PRIMARY/NEAREST must return 0 for non-intersecting rect / invalid hwnd.
+            assert_eq!(MonitorFromRect(&wide_offscreen, 4), 0);
+            assert_eq!(MonitorFromWindow(0xDEAD_BEEF as HWND, 4), 0);
+            assert_eq!(MonitorFromWindow(0xDEAD_BEEF as HWND, MONITOR_DEFAULTTOPRIMARY), h_left);
+
+            // MONITOR_DEFAULTTOPRIMARY | MONITOR_DEFAULTTONEAREST prefers primary (matching Wine 11.23).
+            let near_right = RECT::new(2500, 1500, 2600, 1600);
+            assert_eq!(MonitorFromRect(&near_right, MONITOR_DEFAULTTOPRIMARY | MONITOR_DEFAULTTONEAREST), h_left);
+            assert_eq!(MonitorFromRect(&near_right, MONITOR_DEFAULTTONEAREST), h_right);
+
+            // MonitorFromPoint off-screen picks nearest monitor.
+            let pt_near_right = ((1200i32 as u32 as u64) << 32) | (2500i32 as u32 as u64);
+            assert_eq!(MonitorFromPoint(pt_near_right, MONITOR_DEFAULTTONEAREST), h_right);
+            assert_eq!(MonitorFromPoint(pt_near_right, 0), 0);
+        });
     }
 }

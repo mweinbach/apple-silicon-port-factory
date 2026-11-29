@@ -893,3 +893,173 @@ fn proxy_queries_and_wininet_roundtrip() {
 
     server.join().unwrap();
 }
+
+#[test]
+fn query_headers_number_systemtime_multi_index_coalesce_raw_and_custom() {
+    let _guard = OFFLINE_ENV_LOCK.read().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = read_http_request(&mut stream);
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n",
+                "Expires: Sunday, 06-Nov-94 08:49:37 GMT\r\n",
+                "Last-Modified: Sun Nov  6 08:49:37 1994\r\n",
+                "Set-Cookie: a=1\r\n",
+                "Set-Cookie: b=2\r\n",
+                "Set-Cookie: c=3\r\n",
+                "X-Big: 5000000000\r\n",
+                "Retry-After: 42 seconds\r\n",
+                "Content-Length: 2\r\n",
+                "Connection: close\r\n",
+                "\r\n",
+                "ok"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    const FLAG_SYSTEMTIME: u32 = 0x4000_0000;
+    const FLAG_COALESCE: u32 = 0x1000_0000;
+    const FLAG_NUMBER64: u32 = 0x0800_0000;
+    const FLAG_COALESCE_SEMI: u32 = 0x0100_0000;
+    const QUERY_DATE: u32 = 9;
+    const QUERY_EXPIRES: u32 = 10;
+    const QUERY_LAST_MODIFIED: u32 = 11;
+    const QUERY_RETRY_AFTER: u32 = 36;
+    const QUERY_SET_COOKIE: u32 = 43;
+
+    unsafe {
+        // Part 1: WinHttpQueryHeaders comprehensive matrix.
+        let session = WinHttpOpen(std::ptr::null(), WINHTTP_ACCESS_TYPE_NO_PROXY, std::ptr::null(), std::ptr::null(), 0);
+        let host = wide_z("127.0.0.1");
+        let conn = WinHttpConnect(session, host.as_ptr(), port, 0);
+        let path = wide_z("/hdrs");
+        let req = WinHttpOpenRequest(conn, std::ptr::null(), path.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null(), 0);
+        assert_eq!(WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null(), 0, 0, 0), TRUE);
+        assert_eq!(WinHttpReceiveResponse(req, std::ptr::null_mut()), TRUE);
+
+        // SYSTEMTIME parsing across RFC 1123, RFC 850 (2-digit year 94 -> 1994), and asctime().
+        for qid in [QUERY_DATE, QUERY_EXPIRES, QUERY_LAST_MODIFIED] {
+            let mut st: SYSTEMTIME = std::mem::zeroed();
+            let mut blen = std::mem::size_of::<SYSTEMTIME>() as u32;
+            assert_eq!(
+                WinHttpQueryHeaders(req, qid | FLAG_SYSTEMTIME, std::ptr::null(), &mut st as *mut _ as *mut u8, &mut blen, std::ptr::null_mut()),
+                TRUE
+            );
+            assert_eq!((st.wYear, st.wMonth, st.wDayOfWeek, st.wDay, st.wHour, st.wMinute, st.wSecond), (1994, 11, 0, 6, 8, 49, 37));
+        }
+
+        // NUMBER (with trailing non-digits like "42 seconds") and NUMBER64 (> u32::MAX).
+        let mut num32 = 0u32;
+        let mut nlen = 4u32;
+        assert_eq!(
+            WinHttpQueryHeaders(req, QUERY_RETRY_AFTER | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut num32 as *mut u32 as *mut u8, &mut nlen, std::ptr::null_mut()),
+            TRUE
+        );
+        assert_eq!(num32, 42);
+
+        let x_big = wide_z("X-Big:");
+        let mut num64 = 0u64;
+        let mut nlen64 = 8u32;
+        assert_eq!(
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_CUSTOM | FLAG_NUMBER64, x_big.as_ptr(), &mut num64 as *mut u64 as *mut u8, &mut nlen64, std::ptr::null_mut()),
+            TRUE
+        );
+        assert_eq!(num64, 5_000_000_000);
+        // NUMBER on RAW_HEADERS rejected with ERROR_INVALID_PARAMETER.
+        let mut blen = 4u32;
+        assert_eq!(
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut num32 as *mut u32 as *mut u8, &mut blen, std::ptr::null_mut()),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), super::state::ERROR_INVALID_PARAMETER);
+
+        // Multi-header lpdwIndex iteration: INSUFFICIENT_BUFFER must NOT advance index!
+        let mut idx = 0u32;
+        let mut small = [0u16; 2];
+        let mut slen = 4u32;
+        assert_eq!(
+            WinHttpQueryHeaders(req, QUERY_SET_COOKIE, std::ptr::null(), small.as_mut_ptr() as *mut u8, &mut slen, &mut idx),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(idx, 0, "INSUFFICIENT_BUFFER must not advance lpdwIndex");
+
+        let mut cookies = Vec::new();
+        loop {
+            let mut buf = [0u16; 32];
+            let mut blen = (buf.len() * 2) as u32;
+            if WinHttpQueryHeaders(req, QUERY_SET_COOKIE, std::ptr::null(), buf.as_mut_ptr() as *mut u8, &mut blen, &mut idx) == FALSE {
+                assert_eq!(crate::teb::last_error(), ERROR_WINHTTP_HEADER_NOT_FOUND);
+                break;
+            }
+            cookies.push(String::from_utf16_lossy(&buf[..(blen as usize / 2)]));
+        }
+        assert_eq!(cookies, vec!["a=1", "b=2", "c=3"]);
+        assert_eq!(idx, 3);
+
+        // COALESCE (comma) vs COALESCE_WITH_SEMICOLON.
+        let mut cbuf = [0u16; 64];
+        let mut clen = (cbuf.len() * 2) as u32;
+        assert_eq!(WinHttpQueryHeaders(req, QUERY_SET_COOKIE | FLAG_COALESCE, std::ptr::null(), cbuf.as_mut_ptr() as *mut u8, &mut clen, std::ptr::null_mut()), TRUE);
+        assert_eq!(String::from_utf16_lossy(&cbuf[..(clen as usize / 2)]), "a=1, b=2, c=3");
+        clen = (cbuf.len() * 2) as u32;
+        assert_eq!(WinHttpQueryHeaders(req, QUERY_SET_COOKIE | FLAG_COALESCE_SEMI, std::ptr::null(), cbuf.as_mut_ptr() as *mut u8, &mut clen, std::ptr::null_mut()), TRUE);
+        assert_eq!(String::from_utf16_lossy(&cbuf[..(clen as usize / 2)]), "a=1; b=2; c=3");
+
+        // RAW_HEADERS (double-NUL) vs RAW_HEADERS_CRLF (\r\n\r\n).
+        let mut raw_buf = [0u16; 512];
+        let mut rlen = (raw_buf.len() * 2) as u32;
+        assert_eq!(WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS, std::ptr::null(), raw_buf.as_mut_ptr() as *mut u8, &mut rlen, std::ptr::null_mut()), TRUE);
+        let units = &raw_buf[..(rlen as usize / 2) + 1];
+        assert_eq!(units[units.len() - 2], 0);
+        assert_eq!(units[units.len() - 1], 0);
+        let mut crlf_buf = [0u16; 512];
+        let mut crlf_len = (crlf_buf.len() * 2) as u32;
+        assert_eq!(WinHttpQueryHeaders(req, WINHTTP_QUERY_RAW_HEADERS_CRLF, std::ptr::null(), crlf_buf.as_mut_ptr() as *mut u8, &mut crlf_len, std::ptr::null_mut()), TRUE);
+        let crlf_s = String::from_utf16_lossy(&crlf_buf[..(crlf_len as usize / 2)]);
+        assert!(crlf_s.starts_with("HTTP/1.1 200 OK\r\n") && crlf_s.ends_with("\r\n\r\n"));
+
+        // STATUS_CODE with index > 0 returns HEADER_NOT_FOUND.
+        let mut bad_idx = 1u32;
+        let mut sc = 0u32;
+        let mut sc_len = 4u32;
+        assert_eq!(
+            WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, std::ptr::null(), &mut sc as *mut u32 as *mut u8, &mut sc_len, &mut bad_idx),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), ERROR_WINHTTP_HEADER_NOT_FOUND);
+
+        WinHttpCloseHandle(req);
+        WinHttpCloseHandle(conn);
+        WinHttpCloseHandle(session);
+
+        // Part 2: WinINet HttpQueryInfoA / HttpQueryInfoW custom header overwrite.
+        let inet = InternetOpenA(b"WinINetQueryTest\0".as_ptr(), 1, std::ptr::null(), std::ptr::null(), 0);
+        let url = wide_z(&format!("http://127.0.0.1:{port}/hdrs"));
+        let h = InternetOpenUrlW(inet, url.as_ptr(), std::ptr::null(), 0, 0, 0);
+        assert_ne!(h, 0);
+        let mut a_buf = [0u8; 64];
+        a_buf[..6].copy_from_slice(b"X-Big\0");
+        let mut a_len = a_buf.len() as u32;
+        assert_eq!(HttpQueryInfoA(h, WINHTTP_QUERY_CUSTOM, a_buf.as_mut_ptr(), &mut a_len, std::ptr::null_mut()), TRUE);
+        assert_eq!(&a_buf[..a_len as usize], b"5000000000");
+
+        let mut w_buf = [0u16; 64];
+        for (i, u) in "Retry-After".encode_utf16().enumerate() {
+            w_buf[i] = u;
+        }
+        let mut w_len = (w_buf.len() * 2) as u32;
+        assert_eq!(HttpQueryInfoW(h, WINHTTP_QUERY_CUSTOM, w_buf.as_mut_ptr() as *mut u8, &mut w_len, std::ptr::null_mut()), TRUE);
+        assert_eq!(String::from_utf16_lossy(&w_buf[..(w_len as usize / 2)]), "42 seconds");
+
+        assert_eq!(InternetCloseHandle(h), TRUE);
+        assert_eq!(InternetCloseHandle(inet), TRUE);
+    }
+
+    server.join().unwrap();
+}

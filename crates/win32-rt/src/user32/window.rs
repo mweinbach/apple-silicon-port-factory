@@ -90,6 +90,7 @@ pub struct WinData {
     pub message_only: bool,
     pub destroying: bool,
     pub erase_pending: bool,
+    pub nc_activated: bool,
 }
 
 pub struct Window {
@@ -208,16 +209,64 @@ pub fn scale() -> f64 {
 
 /// (left, top, right, bottom) non-client insets in pixels for a style at a
 /// specific display scale factor.
-pub fn nc_insets_for_scale(style: u32, _exstyle: u32, s: f64) -> (i32, i32, i32, i32) {
+///
+/// Top-level `WS_CAPTION` windows without extra Win32 frame edge styles keep
+/// macOS AppKit's titlebar-only inset `(0, 28*s, 0, 0)` so `AdjustWindowRect*`
+/// and `GetClientRect` stay consistent with native `NSWindow` frames.
+/// Captionless border/dialog styles, menu bars, tool-window captions, and
+/// extended edge styles (`WS_EX_CLIENTEDGE`, `WS_EX_STATICEDGE`,
+/// `WS_EX_DLGMODALFRAME`) follow Wine 11.23 `dlls/win32u/defwnd.c`
+/// `adjust_window_rect` (LGPL-2.1-or-later).
+pub fn nc_insets_for_scale(style: u32, exstyle: u32, s: f64) -> (i32, i32, i32, i32) {
+    nc_insets_for_scale_menu(style, exstyle, false, s)
+}
+
+fn nc_insets_for_scale_menu(style: u32, exstyle: u32, menu: bool, s: f64) -> (i32, i32, i32, i32) {
     if crate::macos::single_surface_mode() {
         return (0, 0, 0, 0);
     }
-    if style & ws::CHILD == 0 && style & ws::CAPTION == ws::CAPTION {
-        let h = (crate::macos::titlebar_height_pt() * s.max(0.5)).round() as i32;
-        (0, h, 0, 0)
-    } else {
-        (0, 0, 0, 0)
+    let scale = s.max(0.5);
+    let mut border = 0i32;
+    let has_caption = (style & ws::CAPTION) == ws::CAPTION;
+
+    // Extended edge styles (Wine 11.23 defwnd.c adjust_window_rect).
+    if (exstyle & (ws::EX_STATICEDGE | ws::EX_DLGMODALFRAME)) == ws::EX_STATICEDGE {
+        border += (1.0 * scale).round() as i32;
+    } else if (exstyle & ws::EX_DLGMODALFRAME) != 0 {
+        border += (3.0 * scale).round() as i32;
     }
+    if (exstyle & ws::EX_CLIENTEDGE) != 0 {
+        border += (2.0 * scale).round() as i32;
+    }
+
+    // Captionless border/dialog styles. Top-level WS_CAPTION windows on macOS
+    // use AppKit's borderless side/bottom frame so CreateWindowEx + GetClientRect
+    // round-trip cleanly.
+    if !has_caption {
+        if (style & ws::THICKFRAME) != 0 {
+            border += (4.0 * scale).round() as i32;
+        } else if (style & ws::DLGFRAME) != 0 {
+            border += (3.0 * scale).round() as i32;
+        } else if (style & ws::BORDER) != 0 {
+            border += (1.0 * scale).round() as i32;
+        }
+    }
+
+    let mut top = border;
+    if has_caption && (style & ws::CHILD) == 0 {
+        let cap_pt = if (exstyle & ws::EX_TOOLWINDOW) != 0 {
+            22.0
+        } else {
+            crate::macos::titlebar_height_pt()
+        };
+        top += (cap_pt * scale).round() as i32;
+    }
+    if menu {
+        // SM_CYMENU = 20 at 96 DPI (Wine 11.23 ncm.iMenuHeight + 1).
+        top += (20.0 * scale).round() as i32;
+    }
+
+    (border, top, border, border)
 }
 
 /// (left, top, right, bottom) non-client insets in pixels for a style.
@@ -250,27 +299,32 @@ pub fn window_from_client(c: &RECT, style: u32, exstyle: u32) -> RECT {
     window_from_client_for_scale(c, style, exstyle, scale())
 }
 
-unsafe fn adjust(r: *mut RECT, style: u32, exstyle: u32, s: f64) -> BOOL {
+unsafe fn adjust(r: *mut RECT, style: u32, menu: BOOL, exstyle: u32, s: f64) -> BOOL {
     if r.is_null() {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
     let cur = r.read_unaligned();
-    r.write_unaligned(window_from_client_for_scale(&cur, style, exstyle, s));
+    let (l, t, rr, b) = nc_insets_for_scale_menu(style, exstyle, menu != 0, s);
+    r.write_unaligned(RECT::new(cur.left - l, cur.top - t, cur.right + rr, cur.bottom + b));
     TRUE
 }
 
-pub unsafe extern "win64" fn AdjustWindowRectEx(r: *mut RECT, style: u32, _menu: BOOL, exstyle: u32) -> BOOL {
-    adjust(r, style, exstyle, scale())
+pub unsafe extern "win64" fn AdjustWindowRectEx(r: *mut RECT, style: u32, menu: BOOL, exstyle: u32) -> BOOL {
+    adjust(r, style, menu, exstyle, scale())
 }
 
-pub unsafe extern "win64" fn AdjustWindowRect(r: *mut RECT, style: u32, _menu: BOOL) -> BOOL {
-    adjust(r, style, 0, scale())
+pub unsafe extern "win64" fn AdjustWindowRect(r: *mut RECT, style: u32, menu: BOOL) -> BOOL {
+    adjust(r, style, menu, 0, scale())
 }
 
-pub unsafe extern "win64" fn AdjustWindowRectExForDpi(r: *mut RECT, style: u32, _menu: BOOL, exstyle: u32, dpi_arg: u32) -> BOOL {
-    let s = if dpi_arg >= 48 { dpi_arg as f64 / 96.0 } else { scale() };
-    adjust(r, style, exstyle, s)
+pub unsafe extern "win64" fn AdjustWindowRectExForDpi(r: *mut RECT, style: u32, menu: BOOL, exstyle: u32, dpi_arg: u32) -> BOOL {
+    if dpi_arg == 0 {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let s = dpi_arg as f64 / 96.0;
+    adjust(r, style, menu, exstyle, s)
 }
 
 // ---------------------------------------------------------------------------
@@ -594,6 +648,7 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
             message_only,
             destroying: false,
             erase_pending: true,
+            nc_activated: false,
         }),
     });
     {
@@ -1258,12 +1313,83 @@ pub unsafe extern "win64" fn GetLayeredWindowAttributes(
     TRUE
 }
 
-pub unsafe extern "win64" fn FlashWindow(_hwnd: HWND, _invert: BOOL) -> BOOL {
-    FALSE
+const FLASHW_STOP: u32 = 0;
+const FLASHW_CAPTION: u32 = 0x0000_0001;
+const FLASHW_TRAY: u32 = 0x0000_0002;
+const FLASHW_ALL: u32 = FLASHW_CAPTION | FLASHW_TRAY;
+
+/// `FLASHWINFO` (32 bytes on Win64).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct FLASHWINFO {
+    cb_size: u32,
+    hwnd: usize,
+    dw_flags: u32,
+    u_count: u32,
+    dw_timeout: u32,
+}
+const _: () = assert!(std::mem::size_of::<FLASHWINFO>() == 32);
+
+/// Based on Wine 11.23 dlls/user32/win.c `FlashWindow` (LGPL-2.1-or-later).
+pub unsafe extern "win64" fn FlashWindow(hwnd: HWND, invert: BOOL) -> BOOL {
+    let info = FLASHWINFO {
+        cb_size: std::mem::size_of::<FLASHWINFO>() as u32,
+        hwnd: hwnd as usize,
+        dw_flags: if invert != 0 { FLASHW_ALL } else { FLASHW_STOP },
+        u_count: 1,
+        dw_timeout: 0,
+    };
+    FlashWindowEx(&info as *const FLASHWINFO as *const u8)
 }
 
-pub unsafe extern "win64" fn FlashWindowEx(_info: *const u8) -> BOOL {
-    FALSE
+/// Non-blocking cross-thread `FlashWindowEx` using `SendNotifyMessage` semantics
+/// so calling from another thread never blocks on the window's owner thread.
+/// Based on Wine 11.23 dlls/win32u/window.c `NtUserFlashWindowEx` (LGPL-2.1-or-later).
+pub unsafe extern "win64" fn FlashWindowEx(info_ptr: *const u8) -> BOOL {
+    if info_ptr.is_null() {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
+    let info = (info_ptr as *const FLASHWINFO).read_unaligned();
+    if info.cb_size != std::mem::size_of::<FLASHWINFO>() as u32 || info.hwnd == 0 {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let Some(w) = get(info.hwnd) else {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    };
+    if info.hwnd == DESKTOP_HWND {
+        return FALSE;
+    }
+    let is_iconic = w.data().minimized;
+    if is_iconic {
+        let mut d = w.data();
+        if (info.dw_flags & FLASHW_CAPTION) != 0 && !d.nc_activated {
+            d.nc_activated = true;
+        } else if info.dw_flags == FLASHW_STOP {
+            d.nc_activated = false;
+        }
+        return TRUE;
+    }
+    let fg = super::input::GetForegroundWindow() as usize;
+    let wparam = {
+        let mut d = w.data();
+        let next = if info.dw_flags != FLASHW_STOP {
+            !d.nc_activated
+        } else {
+            info.hwnd == fg
+        };
+        if info.dw_flags == FLASHW_STOP || (info.dw_flags & FLASHW_CAPTION) != 0 {
+            d.nc_activated = next;
+        }
+        next
+    };
+    if info.dw_flags == FLASHW_STOP || (info.dw_flags & FLASHW_CAPTION) != 0 {
+        // Non-blocking across threads (Wine 11.23 send_notify_message fix).
+        let _ = message::SendNotifyMessageW(info.hwnd as HWND, wm::NCACTIVATE, wparam as WPARAM, 0);
+    }
+    if wparam { TRUE } else { FALSE }
 }
 
 pub unsafe extern "win64" fn SetWindowRgn(hwnd: HWND, _hrgn: usize, _redraw: BOOL) -> i32 {
@@ -2504,6 +2630,7 @@ pub(crate) fn create_virtual_dialog_hwnd(
             message_only: false,
             destroying: false,
             erase_pending: false,
+            nc_activated: false,
         }),
     });
     table().write().unwrap().map.insert(hwnd, win);
@@ -3265,5 +3392,73 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn adjust_window_rect_styles_and_flash_window_ex_cross_thread() {
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            // AdjustWindowRectExForDpi: dpi=0 fails cleanly; menu & extended edges scale by DPI.
+            let mut r0 = RECT::new(0, 0, 400, 300);
+            assert_eq!(AdjustWindowRectExForDpi(&mut r0, ws::CAPTION, FALSE, 0, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+
+            let mut r_menu = RECT::new(0, 0, 400, 300);
+            assert_eq!(AdjustWindowRectExForDpi(&mut r_menu, ws::CAPTION, TRUE, 0, 96), TRUE);
+            assert_eq!(r_menu, RECT::new(0, -(28 + 20), 400, 300));
+
+            let mut r_tool = RECT::new(0, 0, 400, 300);
+            assert_eq!(AdjustWindowRectExForDpi(&mut r_tool, ws::CAPTION, FALSE, ws::EX_TOOLWINDOW | ws::EX_CLIENTEDGE, 96), TRUE);
+            assert_eq!(r_tool, RECT::new(-2, -(22 + 2), 402, 302));
+
+            let mut r_border = RECT::new(10, 20, 110, 120);
+            assert_eq!(AdjustWindowRectExForDpi(&mut r_border, ws::BORDER, FALSE, ws::EX_STATICEDGE, 192), TRUE);
+            assert_eq!(r_border, RECT::new(10 - 4, 20 - 4, 110 + 4, 120 + 4));
+
+            // FlashWindowEx validation + cross-thread non-blocking behavior (owner thread NOT pumping).
+            assert_eq!(FlashWindowEx(std::ptr::null()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+            let bad = FLASHWINFO { cb_size: 16, hwnd: 0x1234, dw_flags: FLASHW_ALL, u_count: 1, dw_timeout: 0 };
+            assert_eq!(FlashWindowEx(&bad as *const FLASHWINFO as *const u8), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+
+            let (tx, rx) = std::sync::mpsc::channel::<usize>();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+            let owner = std::thread::spawn(move || {
+                let cls = register("Aw2FlashOwner");
+                let h = CreateWindowExW(
+                    0,
+                    cls.as_ptr(),
+                    std::ptr::null(),
+                    ws::CAPTION,
+                    0,
+                    0,
+                    200,
+                    150,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                assert!(!h.is_null());
+                tx.send(h as usize).unwrap();
+                // Deliberately block WITHOUT pumping messages until FlashWindowEx returns on caller thread!
+                done_rx.recv().unwrap();
+                let mut m = MSG::default();
+                // The non-blocking WM_NCACTIVATE notification must have been delivered to our queue.
+                let _ = message::PeekMessageW(&mut m, h, wm::NCACTIVATE, wm::NCACTIVATE, message::PM_REMOVE);
+                DestroyWindow(h);
+                class::UnregisterClassW(cls.as_ptr(), std::ptr::null_mut());
+            });
+
+            let hwnd = rx.recv().unwrap() as HWND;
+            // Must return immediately without deadlocking on the blocked owner thread.
+            let fi = FLASHWINFO { cb_size: 32, hwnd: hwnd as usize, dw_flags: FLASHW_CAPTION, u_count: 1, dw_timeout: 0 };
+            assert_eq!(FlashWindowEx(&fi as *const FLASHWINFO as *const u8), TRUE);
+            assert_eq!(FlashWindowEx(&fi as *const FLASHWINFO as *const u8), FALSE);
+            assert_eq!(FlashWindow(hwnd, TRUE), TRUE);
+            done_tx.send(()).unwrap();
+            owner.join().unwrap();
+        }
     }
 }

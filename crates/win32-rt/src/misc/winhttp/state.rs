@@ -113,6 +113,8 @@ const WINHTTP_QUERY_FLAG_SYSTEMTIME: u32 = 0x4000_0000;
 pub(super) const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const WINHTTP_QUERY_FLAG_COALESCE: u32 = 0x1000_0000;
 const WINHTTP_QUERY_FLAG_NUMBER64: u32 = 0x0800_0000;
+const WINHTTP_QUERY_FLAG_COALESCE_WITH_COMMA: u32 = 0x0400_0000;
+const WINHTTP_QUERY_FLAG_COALESCE_WITH_SEMICOLON: u32 = 0x0100_0000;
 
 const WINHTTP_QUERY_VERSION: u32 = 18;
 pub(super) const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
@@ -577,6 +579,7 @@ fn query_id_to_header_name(id: u32) -> Option<&'static str> {
         13 => Some("URI"),
         14 => Some("Derived-From"),
         15 => Some("Cost"),
+        16 => Some("Link"),
         17 => Some("Pragma"),
         23 => Some("Connection"),
         24 => Some("Accept"),
@@ -629,42 +632,96 @@ fn query_id_to_header_name(id: u32) -> Option<&'static str> {
     }
 }
 
-fn parse_http_date(s: &str) -> Option<SYSTEMTIME> {
-    let s = s.trim();
-    let (dow_str, rest) = s.split_once(',')?;
-    let day_of_week: u16 = match dow_str.trim().to_ascii_lowercase().as_str() {
-        "sun" | "sunday" => 0,
-        "mon" | "monday" => 1,
-        "tue" | "tuesday" => 2,
-        "wed" | "wednesday" => 3,
-        "thu" | "thursday" => 4,
-        "fri" | "friday" => 5,
-        "sat" | "saturday" => 6,
-        _ => return None,
-    };
-    let mut parts = rest.split_whitespace();
-    let day: u16 = parts.next()?.parse().ok()?;
-    let month: u16 = match parts.next()?.to_ascii_lowercase().as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
-    };
-    let year: u16 = parts.next()?.parse().ok()?;
-    let time_str = parts.next()?;
-    let mut tparts = time_str.split(':');
+fn parse_dow(s: &str) -> Option<u16> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "sun" | "sunday" => Some(0),
+        "mon" | "monday" => Some(1),
+        "tue" | "tuesday" => Some(2),
+        "wed" | "wednesday" => Some(3),
+        "thu" | "thursday" => Some(4),
+        "fri" | "friday" => Some(5),
+        "sat" | "saturday" => Some(6),
+        _ => None,
+    }
+}
+
+fn parse_month(s: &str) -> Option<u16> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "jan" | "january" => Some(1),
+        "feb" | "february" => Some(2),
+        "mar" | "march" => Some(3),
+        "apr" | "april" => Some(4),
+        "may" => Some(5),
+        "jun" | "june" => Some(6),
+        "jul" | "july" => Some(7),
+        "aug" | "august" => Some(8),
+        "sep" | "september" => Some(9),
+        "oct" | "october" => Some(10),
+        "nov" | "november" => Some(11),
+        "dec" | "december" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(s: &str) -> Option<(u16, u16, u16)> {
+    let mut tparts = s.split(':');
     let hour: u16 = tparts.next()?.parse().ok()?;
     let minute: u16 = tparts.next()?.parse().ok()?;
     let second: u16 = tparts.next()?.parse().ok()?;
+    if tparts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+fn normalize_http_year(y: u16) -> u16 {
+    if y < 100 {
+        if y >= 50 { 1900 + y } else { 2000 + y }
+    } else {
+        y
+    }
+}
+
+/// Parse RFC 1123, RFC 850, and ANSI C `asctime()` HTTP dates into `SYSTEMTIME`.
+/// Based on Wine 11.23 dlls/winhttp/request.c & dlls/wininet/http.c (LGPL-2.1-or-later).
+fn parse_http_date(s: &str) -> Option<SYSTEMTIME> {
+    let s = s.trim();
+    let (day_of_week, day, month, year, hour, minute, second) = if let Some((dow_str, rest)) = s.split_once(',') {
+        let dow = parse_dow(dow_str)?;
+        let mut parts = rest.split_whitespace();
+        let first = parts.next()?;
+        if first.contains('-') {
+            // RFC 850: "Sunday, 06-Nov-94 08:49:37 GMT"
+            let mut dmy = first.split('-');
+            let day: u16 = dmy.next()?.parse().ok()?;
+            let month = parse_month(dmy.next()?)?;
+            let year = normalize_http_year(dmy.next()?.parse().ok()?);
+            if dmy.next().is_some() {
+                return None;
+            }
+            let (hour, minute, second) = parse_hms(parts.next()?)?;
+            (dow, day, month, year, hour, minute, second)
+        } else {
+            // RFC 1123: "Sun, 06 Nov 1994 08:49:37 GMT"
+            let day: u16 = first.parse().ok()?;
+            let month = parse_month(parts.next()?)?;
+            let year = normalize_http_year(parts.next()?.parse().ok()?);
+            let (hour, minute, second) = parse_hms(parts.next()?)?;
+            (dow, day, month, year, hour, minute, second)
+        }
+    } else {
+        // ANSI C asctime(): "Sun Nov  6 08:49:37 1994"
+        let mut parts = s.split_whitespace();
+        let dow = parse_dow(parts.next()?)?;
+        let month = parse_month(parts.next()?)?;
+        let day: u16 = parts.next()?.parse().ok()?;
+        let (hour, minute, second) = parse_hms(parts.next()?)?;
+        let year = normalize_http_year(parts.next()?.parse().ok()?);
+        (dow, day, month, year, hour, minute, second)
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1601 {
+        return None;
+    }
     Some(SYSTEMTIME {
         wYear: year,
         wMonth: month,
@@ -675,6 +732,15 @@ fn parse_http_date(s: &str) -> Option<SYSTEMTIME> {
         wSecond: second,
         wMilliseconds: 0,
     })
+}
+
+fn parse_leading_u64(s: &str) -> Option<u64> {
+    let trimmed = s.trim_start();
+    let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u64>().ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -1233,7 +1299,15 @@ pub(super) unsafe fn query_headers_impl(
     let flag_number = (info_level & WINHTTP_QUERY_FLAG_NUMBER) != 0;
     let flag_number64 = (info_level & WINHTTP_QUERY_FLAG_NUMBER64) != 0;
     let flag_systemtime = (info_level & WINHTTP_QUERY_FLAG_SYSTEMTIME) != 0;
-    let flag_coalesce = (info_level & WINHTTP_QUERY_FLAG_COALESCE) != 0;
+    let flag_coalesce_semi = (info_level & WINHTTP_QUERY_FLAG_COALESCE_WITH_SEMICOLON) != 0;
+    let flag_coalesce_comma = (info_level & (WINHTTP_QUERY_FLAG_COALESCE | WINHTTP_QUERY_FLAG_COALESCE_WITH_COMMA)) != 0;
+
+    if (base == WINHTTP_QUERY_RAW_HEADERS || base == WINHTTP_QUERY_RAW_HEADERS_CRLF)
+        && (flag_number || flag_number64 || flag_systemtime)
+    {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
 
     let start_idx = if index.is_null() {
         0usize
@@ -1317,6 +1391,10 @@ pub(super) unsafe fn query_headers_impl(
         let mut advance_index = false;
         let value: String = match base {
             WINHTTP_QUERY_VERSION => {
+                if start_idx > 0 {
+                    crate::teb::set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                    return FALSE;
+                }
                 if flag_request {
                     req.version.clone()
                 } else {
@@ -1328,6 +1406,10 @@ pub(super) unsafe fn query_headers_impl(
                     crate::teb::set_last_error(ERROR_WINHTTP_INVALID_QUERY_REQUEST);
                     return FALSE;
                 }
+                if start_idx > 0 {
+                    crate::teb::set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                    return FALSE;
+                }
                 req.response.as_ref().unwrap().status_code.to_string()
             }
             WINHTTP_QUERY_STATUS_TEXT => {
@@ -1335,9 +1417,19 @@ pub(super) unsafe fn query_headers_impl(
                     crate::teb::set_last_error(ERROR_WINHTTP_INVALID_QUERY_REQUEST);
                     return FALSE;
                 }
+                if start_idx > 0 {
+                    crate::teb::set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                    return FALSE;
+                }
                 req.response.as_ref().unwrap().status_text.clone()
             }
-            WINHTTP_QUERY_REQUEST_METHOD => req.verb.clone(),
+            WINHTTP_QUERY_REQUEST_METHOD => {
+                if start_idx > 0 {
+                    crate::teb::set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
+                    return FALSE;
+                }
+                req.verb.clone()
+            }
             WINHTTP_QUERY_RAW_HEADERS_CRLF => {
                 let mut out = String::new();
                 if flag_request {
@@ -1364,8 +1456,12 @@ pub(super) unsafe fn query_headers_impl(
             }
             _ => {
                 let target_name: String = if base == WINHTTP_QUERY_CUSTOM {
-                    match custom_name.as_deref().filter(|s| !s.trim().is_empty()) {
-                        Some(n) => n.trim().to_string(),
+                    match custom_name
+                        .as_deref()
+                        .map(|s| s.trim().trim_end_matches(':').trim())
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(n) => n.to_string(),
                         None => {
                             crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
                             return FALSE;
@@ -1403,13 +1499,14 @@ pub(super) unsafe fn query_headers_impl(
                     crate::teb::set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
                     return FALSE;
                 }
-                if flag_coalesce {
+                if flag_coalesce_semi || flag_coalesce_comma {
                     if start_idx > 0 {
                         crate::teb::set_last_error(ERROR_WINHTTP_HEADER_NOT_FOUND);
                         return FALSE;
                     }
                     advance_index = true;
-                    matches.join(", ")
+                    let sep = if flag_coalesce_semi { "; " } else { ", " };
+                    matches.join(sep)
                 } else if start_idx < matches.len() {
                     advance_index = true;
                     matches[start_idx].to_string()
@@ -1421,7 +1518,11 @@ pub(super) unsafe fn query_headers_impl(
         };
 
         let ok = if flag_number {
-            let Ok(num) = value.trim().parse::<u32>() else {
+            let Some(num64) = parse_leading_u64(&value) else {
+                crate::teb::set_last_error(ERROR_WINHTTP_INVALID_SERVER_RESPONSE);
+                return FALSE;
+            };
+            let Ok(num) = u32::try_from(num64) else {
                 crate::teb::set_last_error(ERROR_WINHTTP_INVALID_SERVER_RESPONSE);
                 return FALSE;
             };
@@ -1437,7 +1538,7 @@ pub(super) unsafe fn query_headers_impl(
             }
             TRUE
         } else if flag_number64 {
-            let Ok(num) = value.trim().parse::<u64>() else {
+            let Some(num) = parse_leading_u64(&value) else {
                 crate::teb::set_last_error(ERROR_WINHTTP_INVALID_SERVER_RESPONSE);
                 return FALSE;
             };

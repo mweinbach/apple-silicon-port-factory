@@ -35,6 +35,7 @@ const MIB_IF_OPER_STATUS_OPERATIONAL: u32 = 5;
 
 // GetAdaptersAddresses flags
 const GAA_FLAG_SKIP_UNICAST: u32 = 0x0001;
+const GAA_FLAG_SKIP_FRIENDLY_NAME: u32 = 0x0020;
 
 // IP_ADAPTER_ADDRESSES_LH flags
 const IP_ADAPTER_NO_MULTICAST: u32 = 0x0010;
@@ -277,6 +278,52 @@ fn ipv6_match_prefix(dest: [u8; 16], ip: &HostIpv6) -> Option<u8> {
     Some(ip.prefix_len)
 }
 
+fn route_match_prefix(dest: [u8; 4], route_dest: [u8; 4], route_mask: [u8; 4]) -> Option<u8> {
+    let d = u32::from_be_bytes(dest);
+    let rd = u32::from_be_bytes(route_dest);
+    let m = u32::from_be_bytes(route_mask);
+    if (d & m) == (rd & m) {
+        Some(m.count_ones() as u8)
+    } else {
+        None
+    }
+}
+
+/// Choose the best IPv4 interface consulting host routes (longest-prefix match, lowest metric)
+/// before interface-subnet and default-adapter heuristics.
+/// Based on Wine 11.23 dlls/iphlpapi/iphlpapi_main.c `GetBestInterfaceEx` (LGPL-2.1-or-later).
+fn best_interface_v4_with_routes(ifaces: &[HostInterface], routes: &[ForwardRow], dest: [u8; 4]) -> Option<u32> {
+    if ifaces.is_empty() {
+        return None;
+    }
+    // Loopback destination 127.0.0.0/8 prefers an up loopback interface.
+    if dest[0] == 127 {
+        if let Some(lo) = ifaces.iter().find(|i| i.is_up() && i.is_loopback()) {
+            return Some(lo.index);
+        }
+    }
+    // Longest-prefix match in the host IPv4 routing table (breaking ties by lower metric).
+    let mut best_route: Option<(u8, u32, u32)> = None; // (prefix_len, metric, if_index)
+    for r in routes {
+        if !ifaces.iter().any(|i| i.index == r.if_index && i.is_up()) {
+            continue;
+        }
+        if let Some(plen) = route_match_prefix(dest, r.dest, r.mask) {
+            let better = match best_route {
+                None => true,
+                Some((bp, bm, _)) => plen > bp || (plen == bp && r.metric1 < bm),
+            };
+            if better {
+                best_route = Some((plen, r.metric1, r.if_index));
+            }
+        }
+    }
+    if let Some((_, _, idx)) = best_route {
+        return Some(idx);
+    }
+    best_interface_v4(ifaces, dest)
+}
+
 fn best_interface_v4(ifaces: &[HostInterface], dest: [u8; 4]) -> Option<u32> {
     if ifaces.is_empty() {
         return None;
@@ -377,8 +424,9 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
     let include_v4 = fam == WIN_AF_UNSPEC || fam == WIN_AF_INET;
     let include_v6 = fam == WIN_AF_UNSPEC || fam == WIN_AF_INET6;
     let skip_unicast = (flags & GAA_FLAG_SKIP_UNICAST) != 0;
+    let skip_friendly = (flags & GAA_FLAG_SKIP_FRIENDLY_NAME) != 0;
 
-    let adapters: Vec<&HostInterface> = all
+    let mut adapters: Vec<&HostInterface> = all
         .iter()
         .filter(|iface| {
             if fam == WIN_AF_INET {
@@ -390,6 +438,8 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
             }
         })
         .collect();
+    // Place non-loopback adapters before loopback (matching Windows / Wine 11.23).
+    adapters.sort_by_key(|iface| iface.is_loopback());
 
     if adapters.is_empty() {
         size.write_unaligned(0);
@@ -503,7 +553,7 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
         (p.add(0x018) as *mut usize).write_unaligned(first_unicast); // FirstUnicastAddress
         (p.add(0x038) as *mut usize).write_unaligned(dns_ptr as usize); // DnsSuffix
         (p.add(0x040) as *mut usize).write_unaligned(friendly_ptr as usize); // Description
-        (p.add(0x048) as *mut usize).write_unaligned(friendly_ptr as usize); // FriendlyName
+        (p.add(0x048) as *mut usize).write_unaligned(if skip_friendly { 0 } else { friendly_ptr as usize }); // FriendlyName
 
         let mac_len = iface.mac_len.min(8);
         if mac_len > 0 {
@@ -631,6 +681,7 @@ pub unsafe extern "win64" fn GetAdaptersInfo(adapter_info: *mut c_void, size: *m
         return ERROR_BUFFER_OVERFLOW;
     }
 
+    let routes = query_host_ipv4_routes(&all).unwrap_or_default();
     let base = adapter_info as *mut u8;
     std::ptr::write_bytes(base, 0, needed);
 
@@ -685,10 +736,23 @@ pub unsafe extern "win64" fn GetAdaptersInfo(adapter_info: *mut c_void, size: *m
             (node_p.add(0x28) as *mut u32).write_unaligned(iface.index);
         }
 
-        // GatewayList @0x1E8 default "0.0.0.0"
-        let zero_ip = b"0.0.0.0";
-        std::ptr::copy_nonoverlapping(zero_ip.as_ptr(), p.add(0x1E8 + 0x08), zero_ip.len());
-        std::ptr::copy_nonoverlapping(zero_ip.as_ptr(), p.add(0x1E8 + 0x18), zero_ip.len());
+        // GatewayList @0x1E8: real default gateway from host routing table if present, else "0.0.0.0".
+        let gw_opt = routes.iter().find(|r| {
+            r.if_index == iface.index
+                && r.dest == [0, 0, 0, 0]
+                && r.mask == [0, 0, 0, 0]
+                && r.route_type == MIB_IPROUTE_TYPE_INDIRECT
+        });
+        if let Some(gw) = gw_opt {
+            let gw_s = format_ipv4(gw.next_hop);
+            let mask_s = b"255.255.255.255";
+            std::ptr::copy_nonoverlapping(gw_s.as_ptr(), p.add(0x1E8 + 0x08), gw_s.len().min(15));
+            std::ptr::copy_nonoverlapping(mask_s.as_ptr(), p.add(0x1E8 + 0x18), mask_s.len());
+        } else {
+            let zero_ip = b"0.0.0.0";
+            std::ptr::copy_nonoverlapping(zero_ip.as_ptr(), p.add(0x1E8 + 0x08), zero_ip.len());
+            std::ptr::copy_nonoverlapping(zero_ip.as_ptr(), p.add(0x1E8 + 0x18), zero_ip.len());
+        }
     }
 
     size.write_unaligned(needed as u32);
@@ -700,8 +764,9 @@ pub unsafe extern "win64" fn GetBestInterface(dest_addr: u32, best_if_index: *mu
         return ERROR_INVALID_PARAMETER;
     }
     let ifaces = enumerate_host_interfaces();
+    let routes = query_host_ipv4_routes(&ifaces).unwrap_or_default();
     let dest = dest_addr.to_ne_bytes();
-    match best_interface_v4(&ifaces, dest) {
+    match best_interface_v4_with_routes(&ifaces, &routes, dest) {
         Some(idx) => {
             best_if_index.write_unaligned(idx);
             ERROR_SUCCESS
@@ -720,7 +785,8 @@ pub unsafe extern "win64" fn GetBestInterfaceEx(dest_addr: *const u8, best_if_in
         WIN_AF_INET => {
             let mut addr = [0u8; 4];
             std::ptr::copy_nonoverlapping(dest_addr.add(4), addr.as_mut_ptr(), 4);
-            best_interface_v4(&ifaces, addr)
+            let routes = query_host_ipv4_routes(&ifaces).unwrap_or_default();
+            best_interface_v4_with_routes(&ifaces, &routes, addr)
         }
         WIN_AF_INET6 => {
             let mut addr = [0u8; 16];
@@ -782,7 +848,7 @@ pub unsafe extern "win64" fn GetIfTable(if_table: *mut u8, size: *mut u32, order
         }); // dwOperStatus
         let descr_bytes = iface.name.as_bytes();
         let dlen = descr_bytes.len().min(255);
-        (row.add(0x258) as *mut u32).write_unaligned(dlen as u32); // dwDescrLen
+        (row.add(0x258) as *mut u32).write_unaligned((dlen + 1) as u32); // dwDescrLen (incl. NUL)
         std::ptr::copy_nonoverlapping(descr_bytes.as_ptr(), row.add(0x25C), dlen); // bDescr
     }
 
@@ -790,6 +856,7 @@ pub unsafe extern "win64" fn GetIfTable(if_table: *mut u8, size: *mut u32, order
     ERROR_SUCCESS
 }
 
+/// Based on Wine 11.23 dlls/iphlpapi/iphlpapi_main.c `GetIpAddrTable` (LGPL-2.1-or-later).
 pub unsafe extern "win64" fn GetIpAddrTable(ip_addr_table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
     if size.is_null() {
         return ERROR_INVALID_PARAMETER;
@@ -803,6 +870,9 @@ pub unsafe extern "win64" fn GetIpAddrTable(ip_addr_table: *mut u8, size: *mut u
     }
     if order != FALSE {
         rows.sort_by_key(|&(_, addr, _)| u32::from_be_bytes(addr));
+    } else {
+        // Place non-loopback addresses ahead of loopback when unsorted (matching Wine 11.23).
+        rows.sort_by_key(|&(_, addr, _)| addr[0] == 127);
     }
 
     let needed = 4 + rows.len() * MIB_IPADDRROW_SIZE;
@@ -1396,5 +1466,64 @@ mod tests {
         assert_eq!(full_rows[1].next_hop, [10, 8, 0, 2]);
         assert_eq!(full_rows[1].if_index, 12);
         assert_eq!(full_rows[1].route_type, MIB_IPROUTE_TYPE_DIRECT);
+
+        // 3. best_interface_v4_with_routes picks longest-prefix route (10.8/16 -> utun3, internet -> default en0).
+        assert_eq!(best_interface_v4_with_routes(&ifaces, &full_rows, [10, 8, 5, 9]), Some(12));
+        assert_eq!(best_interface_v4_with_routes(&ifaces, &full_rows, [8, 8, 8, 8]), Some(5));
+    }
+
+    #[test]
+    fn iphlpapi_gaa_skip_friendly_ipaddr_loopback_order_and_errors() {
+        unsafe {
+            // GAA_FLAG_SKIP_FRIENDLY_NAME zeroes FriendlyName while keeping Description populated.
+            let mut sz = 0u32;
+            assert_eq!(
+                GetAdaptersAddresses(WIN_AF_UNSPEC as u32, GAA_FLAG_SKIP_FRIENDLY_NAME, std::ptr::null_mut(), std::ptr::null_mut(), &mut sz),
+                ERROR_BUFFER_OVERFLOW
+            );
+            let mut buf = vec![0u8; sz as usize];
+            assert_eq!(
+                GetAdaptersAddresses(WIN_AF_UNSPEC as u32, GAA_FLAG_SKIP_FRIENDLY_NAME, std::ptr::null_mut(), buf.as_mut_ptr() as *mut c_void, &mut sz),
+                ERROR_SUCCESS
+            );
+            let mut ptr = buf.as_ptr() as usize;
+            let mut seen = 0usize;
+            while ptr != 0 {
+                let p = ptr as *const u8;
+                let desc_ptr = (p.add(0x040) as *const usize).read_unaligned();
+                let friendly_ptr = (p.add(0x048) as *const usize).read_unaligned();
+                assert_ne!(desc_ptr, 0);
+                assert_eq!(friendly_ptr, 0, "GAA_FLAG_SKIP_FRIENDLY_NAME must leave FriendlyName null");
+                seen += 1;
+                ptr = (p.add(0x008) as *const usize).read_unaligned();
+            }
+            assert!(seen > 0);
+
+            // Unsorted GetIpAddrTable puts non-loopback entries before 127.x.x.x (if any non-loopback exists).
+            let mut ip_sz = 0u32;
+            assert_eq!(GetIpAddrTable(std::ptr::null_mut(), &mut ip_sz, FALSE), ERROR_INSUFFICIENT_BUFFER);
+            let mut ip_buf = vec![0u8; ip_sz as usize];
+            assert_eq!(GetIpAddrTable(ip_buf.as_mut_ptr(), &mut ip_sz, FALSE), ERROR_SUCCESS);
+            let n = u32::from_le_bytes(ip_buf[0..4].try_into().unwrap()) as usize;
+            let mut saw_lo = false;
+            for i in 0..n {
+                let off = 4 + i * MIB_IPADDRROW_SIZE;
+                let first_octet = ip_buf[off];
+                if first_octet == 127 {
+                    saw_lo = true;
+                } else {
+                    assert!(!saw_lo, "non-loopback IPv4 row must precede loopback when order == FALSE");
+                }
+            }
+
+            // Invalid family / null pointer error checks.
+            let mut idx = 0u32;
+            let bad_sa = [99u16.to_le_bytes()[0], 99u16.to_le_bytes()[1], 0, 0, 0, 0, 0, 0];
+            assert_eq!(GetBestInterfaceEx(bad_sa.as_ptr(), &mut idx), ERROR_INVALID_PARAMETER);
+            assert_eq!(GetBestInterfaceEx(std::ptr::null(), &mut idx), ERROR_INVALID_PARAMETER);
+            assert_eq!(GetBestInterface(0, std::ptr::null_mut()), ERROR_INVALID_PARAMETER);
+            assert_eq!(GetIpAddrTable(std::ptr::null_mut(), std::ptr::null_mut(), FALSE), ERROR_INVALID_PARAMETER);
+            assert_eq!(GetIfTable(std::ptr::null_mut(), std::ptr::null_mut(), FALSE), ERROR_INVALID_PARAMETER);
+        }
     }
 }
