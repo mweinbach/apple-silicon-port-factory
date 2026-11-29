@@ -670,7 +670,9 @@ impl ContainerMuxer {
             ..
         }) = self.tracks.get_mut(track_idx)
         {
-            if !asc.is_empty() {
+            // Keep AVI `hdrl` length invariant after `begin_avi()` has reserved its header span.
+            let avi_len_locked = self.started && self.kind == ContainerKind::Avi;
+            if !asc.is_empty() && (!avi_len_locked || asc.len() == audio_specific_config.len()) {
                 *audio_specific_config = asc;
             }
         }
@@ -1028,7 +1030,7 @@ impl ContainerMuxer {
                         }
                         total_frames = tr.samples.len() as u32;
                     }
-                    let frame_sz = (*w as u64) * (*h as u64) * ((*bit_count as u64).max(8) / 8);
+                    let frame_sz = ((*w as u64) * (*h as u64) * (*bit_count as u64)) / 8;
                     max_bps = max_bps.saturating_add(frame_sz.min(u32::MAX as u64) as u32);
                 }
                 TrackFormat::AudioPcm {
@@ -1136,7 +1138,8 @@ impl ContainerMuxer {
                         *w as u16,
                         *h as u16,
                     );
-                    let img_sz = (*w).saturating_mul(*h).saturating_mul((*bit_count as u32) / 8);
+                    let img_sz = (((*w as u64) * (*h as u64) * (*bit_count as u64)) / 8)
+                        .min(u32::MAX as u64) as u32;
                     write_avi_video_strf(&mut strl_body, *w, *h, *bit_count, bi_comp, img_sz);
                 }
                 TrackFormat::AudioPcm {
@@ -1178,7 +1181,7 @@ impl ContainerMuxer {
                     sample_rate,
                     channels,
                     avg_bitrate,
-                    ..
+                    audio_specific_config,
                 } => {
                     let avg_bps = (*avg_bitrate / 8).max(16_000);
                     let max_sz = tr.samples.iter().map(|s| s.size).max().unwrap_or(0);
@@ -1194,16 +1197,29 @@ impl ContainerMuxer {
                         0,
                         0,
                     );
-                    let mut strf = Vec::with_capacity(26);
+                    let asc_fallback;
+                    let asc: &[u8] = if audio_specific_config.is_empty() {
+                        asc_fallback = build_aac_lc_audio_specific_config(*sample_rate, *channels);
+                        &asc_fallback
+                    } else {
+                        audio_specific_config.as_slice()
+                    };
+                    let cb_size = asc.len().min(u16::MAX as usize) as u16;
+                    let chunk_size = 18u32 + (cb_size as u32);
+                    let mut strf = Vec::with_capacity(8 + chunk_size as usize + 1);
                     strf.extend_from_slice(b"strf");
-                    strf.extend_from_slice(&18u32.to_le_bytes());
+                    strf.extend_from_slice(&chunk_size.to_le_bytes());
                     strf.extend_from_slice(&0x00FFu16.to_le_bytes()); // WAVE_FORMAT_RAW_AAC1
                     strf.extend_from_slice(&channels.to_le_bytes());
                     strf.extend_from_slice(&sample_rate.to_le_bytes());
                     strf.extend_from_slice(&avg_bps.to_le_bytes());
                     strf.extend_from_slice(&1u16.to_le_bytes());
                     strf.extend_from_slice(&0u16.to_le_bytes());
-                    strf.extend_from_slice(&0u16.to_le_bytes());
+                    strf.extend_from_slice(&cb_size.to_le_bytes());
+                    strf.extend_from_slice(&asc[..cb_size as usize]);
+                    if (chunk_size & 1) != 0 {
+                        strf.push(0); // RIFF word-alignment pad byte
+                    }
                     strl_body.extend_from_slice(&strf);
                 }
             }

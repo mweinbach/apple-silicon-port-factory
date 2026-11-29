@@ -2083,3 +2083,205 @@ fn avi_raw_rgb32_restores_bottom_up_row_order_from_2d_and_1d_buffers() {
         assert_eq!(chunks2[0], expected_bottom_up.as_slice());
     }
 }
+
+#[test]
+fn avi_aac_serializes_audio_specific_config_in_strf() {
+    unsafe {
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("aac_in_avi.avi");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let a_out = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, a_out as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(a_out);
+
+        let a_in = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, a_in as u64, 0), S_OK);
+        com_call_release(a_in);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let pcm = fill_pcm16_sine(48_000, 2, 2048);
+        let s = make_sample_1d(&pcm, 0, 426_666, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+        com_call_release(s);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        let avi = &st.data;
+        assert_eq!(
+            u32::from_le_bytes(avi[4..8].try_into().unwrap()) as usize,
+            avi.len() - 8
+        );
+        let strf_pos = avi.windows(4).position(|w| w == b"strf").expect("missing strf");
+        let chunk_sz = u32::from_le_bytes(avi[strf_pos + 4..strf_pos + 8].try_into().unwrap());
+        let fmt_tag = u16::from_le_bytes(avi[strf_pos + 8..strf_pos + 10].try_into().unwrap());
+        let cb_size = u16::from_le_bytes(avi[strf_pos + 24..strf_pos + 26].try_into().unwrap());
+        assert_eq!(fmt_tag, 0x00FF, "WAVE_FORMAT_RAW_AAC1");
+        assert!(cb_size >= 2, "AAC strf must serialize AudioSpecificConfig");
+        assert_eq!(chunk_sz, 18 + (cb_size as u32));
+        // 48kHz stereo AAC-LC AudioSpecificConfig starts with 0x11, 0x90.
+        assert_eq!(&avi[strf_pos + 26..strf_pos + 28], &[0x11, 0x90]);
+        assert!(avi.windows(4).any(|w| w == b"00wb"));
+    }
+}
+
+#[test]
+fn pcm_default_target_bit_depth_rejects_mismatched_input() {
+    use crate::misc::mfplat::MF_E_INVALIDMEDIATYPE;
+
+    unsafe {
+        let (bs, _st, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("pcm_bits_check.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        // Omit MF_MT_AUDIO_BITS_PER_SAMPLE on target -> defaults to 16-bit PCM.
+        let target_mt = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 0, 0);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, target_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(target_mt);
+
+        // 24-bit and 32-bit PCM inputs must be rejected against the effective 16-bit target.
+        let in_24 = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 24, 0);
+        assert_eq!(
+            com_call_slot(sw, 4, 0, in_24 as u64, 0),
+            MF_E_INVALIDMEDIATYPE
+        );
+        com_call_release(in_24);
+
+        let in_32 = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 32, 0);
+        assert_eq!(
+            com_call_slot(sw, 4, 0, in_32 as u64, 0),
+            MF_E_INVALIDMEDIATYPE
+        );
+        com_call_release(in_32);
+
+        // Matching 16-bit PCM input succeeds.
+        let in_16 = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, in_16 as u64, 0), S_OK);
+        com_call_release(in_16);
+        com_call_release(sw);
+    }
+}
+
+#[test]
+fn avi_raw_yuv_strips_padded_default_stride_for_yuy2_nv12_and_i420() {
+    use super::{MFVideoFormat_I420, MFVideoFormat_YUY2, MF_MT_DEFAULT_STRIDE};
+
+    fn first_00dc(avi: &[u8]) -> &[u8] {
+        let movi = avi.windows(4).position(|w| w == b"movi").unwrap();
+        assert_eq!(&avi[movi + 4..movi + 8], b"00dc");
+        let sz = u32::from_le_bytes(avi[movi + 8..movi + 12].try_into().unwrap()) as usize;
+        &avi[movi + 12..movi + 12 + sz]
+    }
+
+    unsafe {
+        let url = wide("raw_yuv.avi");
+
+        // 1. YUY2 4x2 (row_bytes=8) supplied with padded MF_MT_DEFAULT_STRIDE = 16.
+        let (bs1, st1, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs1, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs1);
+        let yuy2_mt = make_video_mt(&MFVideoFormat_YUY2, 4, 2, 30, 0);
+        set_u32(yuy2_mt, &MF_MT_DEFAULT_STRIDE, 16);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, yuy2_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(yuy2_mt);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let mut yuy2_padded = vec![0xEEu8; 32];
+        yuy2_padded[0..8].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        yuy2_padded[16..24].copy_from_slice(&[11, 12, 13, 14, 15, 16, 17, 18]);
+        let s1 = make_sample_1d(&yuy2_padded, 0, 333_333, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s1 as u64, 0), S_OK);
+        com_call_release(s1);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+        assert_eq!(
+            first_00dc(&st1.lock().unwrap().data),
+            &[1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18]
+        );
+
+        // 2. NV12 4x2 (tight = 4*2 Y + 4*1 UV = 12B) with padded MF_MT_DEFAULT_STRIDE = 8.
+        let (bs2, st2, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs2, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs2);
+        let nv12_mt = make_video_mt(&MFVideoFormat_NV12, 4, 2, 30, 0);
+        set_u32(nv12_mt, &MF_MT_DEFAULT_STRIDE, 8);
+        assert_eq!(
+            com_call_slot(sw, 3, nv12_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(nv12_mt);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let mut nv12_padded = vec![0xEEu8; 8 * 2 + 8];
+        nv12_padded[0..4].copy_from_slice(&[10, 11, 12, 13]);
+        nv12_padded[8..12].copy_from_slice(&[20, 21, 22, 23]);
+        nv12_padded[16..20].copy_from_slice(&[30, 31, 32, 33]);
+        let s2 = make_sample_1d(&nv12_padded, 0, 333_333, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s2 as u64, 0), S_OK);
+        com_call_release(s2);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+        assert_eq!(
+            first_00dc(&st2.lock().unwrap().data),
+            &[10, 11, 12, 13, 20, 21, 22, 23, 30, 31, 32, 33]
+        );
+
+        // 3. I420 4x2 (tight = 8B Y + 2B U + 2B V = 12B) with padded MF_MT_DEFAULT_STRIDE = 8 (uv_stride=4).
+        let (bs3, st3, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs3, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs3);
+        let i420_mt = make_video_mt(&MFVideoFormat_I420, 4, 2, 30, 0);
+        set_u32(i420_mt, &MF_MT_DEFAULT_STRIDE, 8);
+        assert_eq!(
+            com_call_slot(sw, 3, i420_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(i420_mt);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let mut i420_padded = vec![0xEEu8; 8 * 2 + 4 + 4];
+        i420_padded[0..4].copy_from_slice(&[1, 2, 3, 4]);
+        i420_padded[8..12].copy_from_slice(&[5, 6, 7, 8]);
+        i420_padded[16..18].copy_from_slice(&[90, 91]); // U plane
+        i420_padded[20..22].copy_from_slice(&[92, 93]); // V plane
+        let s3 = make_sample_1d(&i420_padded, 0, 333_333, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s3 as u64, 0), S_OK);
+        com_call_release(s3);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+        assert_eq!(
+            first_00dc(&st3.lock().unwrap().data),
+            &[1, 2, 3, 4, 5, 6, 7, 8, 90, 91, 92, 93]
+        );
+    }
+}

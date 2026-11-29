@@ -1098,7 +1098,7 @@ unsafe extern "win64" fn sw_add_stream(
     if qhr < 0 || mt_qi.is_null() {
         return if qhr < 0 { qhr } else { E_NOINTERFACE };
     }
-    let parsed = match parse_media_type(mt_qi) {
+    let mut parsed = match parse_media_type(mt_qi) {
         Ok(p) => {
             com_call_release(mt_qi);
             p
@@ -1120,6 +1120,14 @@ unsafe extern "win64" fn sw_add_stream(
         Ok(f) => f,
         Err(hr) => return hr,
     };
+    // Normalize stored target bit depth to the effective muxer default (e.g. 16-bit PCM / 32-bit
+    // Float when omitted) so SetInputMediaType rejects mismatched PCM bit depths cleanly.
+    if let TrackFormat::AudioPcm {
+        bits_per_sample, ..
+    } = &track_fmt
+    {
+        parsed.bits_per_sample = *bits_per_sample;
+    }
 
     // Commit stream atomically across `io` and `state` (serialize through `io` first, then `state`,
     // matching the consistent lock order `io` -> `state` never violated anywhere else).
@@ -1366,44 +1374,157 @@ unsafe extern "win64" fn sw_begin_writing(this: usize) -> HRESULT {
     S_OK
 }
 
-/// Normalize a raw 32-bit RGB/ARGB frame to tight bottom-up scanline order matching AVI
-/// `BI_RGB` headers (`biHeight > 0`), honoring top-down (`stride > 0`) and bottom-up (`stride < 0`)
-/// inputs as well as padded strides.
-fn normalize_bgra32_to_avi_bottom_up(
+/// Normalize a raw uncompressed video frame to its declared tight AVI layout:
+/// - `Bgra32`: tight bottom-up scanlines (`BI_RGB` with positive `biHeight`).
+/// - `Yuy2` / `Nv12` / `I420`: tight top-down packed/planar layout with any input stride padding stripped.
+fn normalize_raw_video_for_avi(
     src: Vec<u8>,
     w: usize,
     h: usize,
+    fmt: VideoInputFormat,
     stride_override: Option<i32>,
 ) -> Result<Vec<u8>, HRESULT> {
     if w == 0 || h == 0 {
         return Err(E_INVALIDARG);
     }
-    let row_bytes = w.checked_mul(4).ok_or(E_INVALIDARG)?;
-    let signed_stride = stride_override.unwrap_or(row_bytes as i32);
-    let src_stride = signed_stride.unsigned_abs() as usize;
-    if src_stride < row_bytes {
-        return Err(E_INVALIDARG);
+    match fmt {
+        VideoInputFormat::Bgra32 => {
+            let row_bytes = w.checked_mul(4).ok_or(E_INVALIDARG)?;
+            let signed_stride = stride_override.unwrap_or(row_bytes as i32);
+            let src_stride = signed_stride.unsigned_abs() as usize;
+            if src_stride < row_bytes {
+                return Err(E_INVALIDARG);
+            }
+            let min_len = src_stride
+                .checked_mul(h - 1)
+                .and_then(|v| v.checked_add(row_bytes))
+                .ok_or(E_INVALIDARG)?;
+            if src.len() < min_len {
+                return Err(E_INVALIDARG);
+            }
+            let tight_len = row_bytes.checked_mul(h).ok_or(E_INVALIDARG)?;
+            if signed_stride < 0 && src_stride == row_bytes && src.len() == tight_len {
+                return Ok(src);
+            }
+            let bottom_up_src = signed_stride < 0;
+            let mut out = vec![0u8; tight_len];
+            for dst_y in 0..h {
+                let src_y = if bottom_up_src { dst_y } else { h - 1 - dst_y };
+                let s_off = src_y * src_stride;
+                let d_off = dst_y * row_bytes;
+                out[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+            }
+            Ok(out)
+        }
+        VideoInputFormat::Yuy2 => {
+            let row_bytes = w.checked_mul(2).ok_or(E_INVALIDARG)?;
+            let signed_stride = stride_override.unwrap_or(row_bytes as i32);
+            let src_stride = signed_stride.unsigned_abs() as usize;
+            if src_stride < row_bytes {
+                return Err(E_INVALIDARG);
+            }
+            let min_len = src_stride
+                .checked_mul(h - 1)
+                .and_then(|v| v.checked_add(row_bytes))
+                .ok_or(E_INVALIDARG)?;
+            if src.len() < min_len {
+                return Err(E_INVALIDARG);
+            }
+            let tight_len = row_bytes.checked_mul(h).ok_or(E_INVALIDARG)?;
+            if signed_stride > 0 && src_stride == row_bytes && src.len() == tight_len {
+                return Ok(src);
+            }
+            let bottom_up_src = signed_stride < 0;
+            let mut out = vec![0u8; tight_len];
+            for dst_y in 0..h {
+                let src_y = if bottom_up_src { h - 1 - dst_y } else { dst_y };
+                let s_off = src_y * src_stride;
+                let d_off = dst_y * row_bytes;
+                out[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+            }
+            Ok(out)
+        }
+        VideoInputFormat::Nv12 => {
+            let y_stride = stride_override
+                .map(|s| s.unsigned_abs() as usize)
+                .unwrap_or(w);
+            if y_stride < w {
+                return Err(E_INVALIDARG);
+            }
+            let uv_h = (h + 1) / 2;
+            let uv_row_bytes = ((w + 1) & !1).min(y_stride);
+            let src_y_bytes = y_stride.checked_mul(h).ok_or(E_INVALIDARG)?;
+            let src_uv_min = y_stride
+                .checked_mul(uv_h - 1)
+                .and_then(|v| v.checked_add(uv_row_bytes))
+                .ok_or(E_INVALIDARG)?;
+            let min_len = src_y_bytes.checked_add(src_uv_min).ok_or(E_INVALIDARG)?;
+            if src.len() < min_len {
+                return Err(E_INVALIDARG);
+            }
+            let dst_y_bytes = w.checked_mul(h).ok_or(E_INVALIDARG)?;
+            let dst_uv_bytes = w.checked_mul(uv_h).ok_or(E_INVALIDARG)?;
+            let tight_len = dst_y_bytes.checked_add(dst_uv_bytes).ok_or(E_INVALIDARG)?;
+            if y_stride == w && src.len() == tight_len {
+                return Ok(src);
+            }
+            let mut out = vec![0u8; tight_len];
+            for y in 0..h {
+                out[y * w..y * w + w].copy_from_slice(&src[y * y_stride..y * y_stride + w]);
+            }
+            let copy_uv = uv_row_bytes.min(w);
+            for y in 0..uv_h {
+                let s_off = src_y_bytes + y * y_stride;
+                let d_off = dst_y_bytes + y * w;
+                out[d_off..d_off + copy_uv].copy_from_slice(&src[s_off..s_off + copy_uv]);
+            }
+            Ok(out)
+        }
+        VideoInputFormat::I420 => {
+            let y_stride = stride_override
+                .map(|s| s.unsigned_abs() as usize)
+                .unwrap_or(w);
+            let uv_w = (w + 1) / 2;
+            let uv_h = (h + 1) / 2;
+            let uv_stride = (y_stride + 1) / 2;
+            if y_stride < w || uv_stride < uv_w {
+                return Err(E_INVALIDARG);
+            }
+            let src_y_bytes = y_stride.checked_mul(h).ok_or(E_INVALIDARG)?;
+            let src_u_bytes = uv_stride.checked_mul(uv_h).ok_or(E_INVALIDARG)?;
+            let min_len = src_y_bytes
+                .checked_add(src_u_bytes)
+                .and_then(|v| v.checked_add(src_u_bytes))
+                .ok_or(E_INVALIDARG)?;
+            if src.len() < min_len {
+                return Err(E_INVALIDARG);
+            }
+            let dst_y_bytes = w.checked_mul(h).ok_or(E_INVALIDARG)?;
+            let dst_u_bytes = uv_w.checked_mul(uv_h).ok_or(E_INVALIDARG)?;
+            let tight_len = dst_y_bytes
+                .checked_add(dst_u_bytes)
+                .and_then(|v| v.checked_add(dst_u_bytes))
+                .ok_or(E_INVALIDARG)?;
+            if y_stride == w && uv_stride == uv_w && src.len() == tight_len {
+                return Ok(src);
+            }
+            let mut out = vec![0u8; tight_len];
+            for y in 0..h {
+                out[y * w..y * w + w].copy_from_slice(&src[y * y_stride..y * y_stride + w]);
+            }
+            let src_v_base = src_y_bytes + src_u_bytes;
+            let dst_v_base = dst_y_bytes + dst_u_bytes;
+            for y in 0..uv_h {
+                let su = src_y_bytes + y * uv_stride;
+                let du = dst_y_bytes + y * uv_w;
+                out[du..du + uv_w].copy_from_slice(&src[su..su + uv_w]);
+                let sv = src_v_base + y * uv_stride;
+                let dv = dst_v_base + y * uv_w;
+                out[dv..dv + uv_w].copy_from_slice(&src[sv..sv + uv_w]);
+            }
+            Ok(out)
+        }
     }
-    let min_len = src_stride
-        .checked_mul(h - 1)
-        .and_then(|v| v.checked_add(row_bytes))
-        .ok_or(E_INVALIDARG)?;
-    if src.len() < min_len {
-        return Err(E_INVALIDARG);
-    }
-    let tight_len = row_bytes.checked_mul(h).ok_or(E_INVALIDARG)?;
-    if signed_stride < 0 && src_stride == row_bytes && src.len() == tight_len {
-        return Ok(src);
-    }
-    let bottom_up_src = signed_stride < 0;
-    let mut out = vec![0u8; tight_len];
-    for dst_y in 0..h {
-        let src_y = if bottom_up_src { dst_y } else { h - 1 - dst_y };
-        let s_off = src_y * src_stride;
-        let d_off = dst_y * row_bytes;
-        out[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
-    }
-    Ok(out)
 }
 
 unsafe extern "win64" fn sw_write_sample(
@@ -1468,11 +1589,12 @@ unsafe extern "win64" fn sw_write_sample(
             None => return MF_E_INVALIDSTREAMNUMBER,
             Some(StreamEncoder::Passthrough) => {
                 let data = match (container_kind, expected_video_dims) {
-                    (ContainerKind::Avi, Some((w, h, VideoInputFormat::Bgra32))) => {
-                        match normalize_bgra32_to_avi_bottom_up(
+                    (ContainerKind::Avi, Some((w, h, fmt))) => {
+                        match normalize_raw_video_for_avi(
                             payload.bytes,
                             w as usize,
                             h as usize,
+                            fmt,
                             payload.stride_override,
                         ) {
                             Ok(b) => b,
