@@ -440,6 +440,10 @@ unsafe fn try_builtin_dll_get_class_object(
         super::netprofm::DllGetClassObject,
         super::netcfgx::DllGetClassObject,
         super::atl::DllGetClassObject,
+        super::inseng::DllGetClassObject,
+        super::wuapi::DllGetClassObject,
+        super::qmgr::DllGetClassObject,
+        super::qmgrprxy::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -7633,6 +7637,67 @@ mod tests {
                 com_call_release(cfac);
                 let _ = crate::misc::combase::WindowsDeleteString(chstr);
             }
+        }
+    }
+
+    #[test]
+    fn wave4_sys_install_services_acl_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_InstallEngine", crate::com::guid("6e449686-c509-11cf-aafa-00aa00b6015c").to_bytes()),
+                ("CLSID_UpdateSession", crate::com::guid("4cb43d7f-7eee-4906-8698-60da1c38f2fe").to_bytes()),
+                ("CLSID_AutomaticUpdates", crate::com::guid("bfe18e9c-6d87-4450-b37c-e02f0b373803").to_bytes()),
+                ("CLSID_SystemInformation", crate::com::guid("c01b9ba0-bea7-41ba-b604-d0a36f469133").to_bytes()),
+                ("CLSID_UpdateInstaller", crate::com::guid("d2e0fe7f-d23e-48e1-93c0-6fa8cc346474").to_bytes()),
+                ("CLSID_WindowsUpdateAgentInfo", crate::com::guid("c2e88c2f-6f5b-4aaa-894b-55c847ad3a2d").to_bytes()),
+                ("CLSID_BackgroundCopyManager", crate::com::guid("4991d34b-80a1-4291-83b6-3328366b9097").to_bytes()),
+                ("CLSID_BackgroundCopyManager1_5", crate::com::guid("f087771f-d74f-4c1a-bb8a-e16aca9124ea").to_bytes()),
+                ("CLSID_BackgroundCopyManager2_0", crate::com::guid("6d18ad12-bde3-4393-b311-099c346e6df9").to_bytes()),
+                ("CLSID_BackgroundCopyManager2_5", crate::com::guid("03ca98d6-ff5d-49b8-abc6-03dd84127020").to_bytes()),
+                ("CLSID_BackgroundCopyManager3_0", crate::com::guid("659cdea7-489e-11d9-a9cd-000d56965251").to_bytes()),
+                ("CLSID_PSFactoryBuffer", crate::com::guid("5ce34c0d-0dc9-4c1f-897c-daa1b78cee7c").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+
+            // Also verify direct IPSFactoryBuffer retrieval via CoGetClassObject for qmgrprxy.
+            let psfb_clsid = crate::misc::qmgrprxy::CLSID_QMGR_PS_FACTORY_BUFFER.to_bytes();
+            let iid_psfb = crate::misc::qmgrprxy::IID_IPS_FACTORY_BUFFER.to_bytes();
+            let mut psfb: *mut c_void = std::ptr::null_mut();
+            let hr_psfb = CoGetClassObject(
+                psfb_clsid.as_ptr(),
+                CLSCTX_INPROC_SERVER,
+                std::ptr::null_mut(),
+                iid_psfb.as_ptr(),
+                &mut psfb,
+            );
+            assert_eq!(hr_psfb, S_OK, "CoGetClassObject(CLSID_PSFactoryBuffer, IPSFactoryBuffer) failed: 0x{:08x}", hr_psfb as u32);
+            assert!(!psfb.is_null());
+            com_call_release(psfb);
         }
     }
 }
