@@ -1,6 +1,10 @@
 # Third-Party Tools, Optional References & Middleware
 
-No Wine, CrossOver, or D3DMetal code runs at runtime. External components fall into three groups:
+The runtime does not embed or invoke Wine, CrossOver, or D3DMetal at runtime; selected Win32/NT
+algorithms and compatibility logic ported or adapted from [Wine](https://www.winehq.org/)
+(Wine 11.23) and other `LGPL-2.1-or-later` references are permitted in Rust source files with
+proper attribution (see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and
+[LICENSE-LGPL-2.1](../LICENSE-LGPL-2.1)). External components fall into three groups:
 universal runtime/build libraries, optional shallow clones in the gitignored `third_party/` folder
 used as API/format references (no git submodules), and proprietary middleware shipped by games.
 
@@ -59,3 +63,14 @@ Pinned to match the versions shipped by Alan Wake 2 v1.2.10:
 | **Coherent Gameface (`cohtml`, `RenoirCore`, `v8`)** | Runs through `x86-runtime` + `d3d12-metal` (V8 with `--jitless` when configured via `game.toml` to avoid guest RWX codegen). |
 | **Bink 2 (`bink2w64.dll`)** | Runs through `x86-runtime`; BinkGPU SM 5.0 shaders convert via `libdxilconv` → Metal 4, and Bink audio runs via `xaudio2_9redist.dll` on our WASAPI shim. |
 | **Vendor upscalers & anti-tamper/SDKs (`sl.interposer`, `libxess`, EOS, Razer Chroma)** | Honest stubs or native redirects (`amd_fidelityfx_loader_dx12` routes upscaling to Apple `MTL4FXSpatialScaler` MetalFX). |
+
+---
+
+## 4. Permitted LGPL-2.1-or-later Reference Ports
+
+Original repository code remains dual-licensed under `MIT OR Apache-2.0` ([LICENSE-MIT](../LICENSE-MIT),
+[LICENSE-APACHE](../LICENSE-APACHE)). Portions ported or adapted from open-source `LGPL-2.1-or-later`
+references — in particular **[Wine](https://www.winehq.org/)** (reference release Wine 11.23,
+`https://gitlab.winehq.org/wine/wine`) — are permitted in Rust source files and governed by
+`LGPL-2.1-or-later` ([LICENSE-LGPL-2.1](../LICENSE-LGPL-2.1)). Ported files must retain clear
+upstream attribution notices and be recorded in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
