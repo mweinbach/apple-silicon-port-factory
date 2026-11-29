@@ -18,7 +18,7 @@ const CREATE_SUSPENDED: u32 = 0x4;
 const STACK_SIZE_PARAM_IS_A_RESERVATION: u32 = 0x10000;
 
 pub unsafe extern "win64" fn CreateThread(
-    _sec: *mut c_void,
+    sec: *mut c_void,
     stack: usize,
     start: Option<thread::ThreadProc>,
     param: *mut c_void,
@@ -30,6 +30,7 @@ pub unsafe extern "win64" fn CreateThread(
         return std::ptr::null_mut();
     };
     let _ = STACK_SIZE_PARAM_IS_A_RESERVATION;
+    let handle_flags = sec_attr_inherit_flags(sec);
     let size = if stack == 0 { thread::DEFAULT_STACK_SIZE.load(Ordering::Relaxed) } else { stack };
     let start_addr = start as usize;
     let param_u = param as usize;
@@ -43,7 +44,7 @@ pub unsafe extern "win64" fn CreateThread(
             if !tid_out.is_null() {
                 std::ptr::write_unaligned(tid_out, tid);
             }
-            handles::insert(t)
+            handles::insert_with_flags(t, handle_flags)
         }
         Err(e) => {
             if !thread::NO_SPAWN.load(Ordering::Relaxed) {
@@ -116,9 +117,19 @@ pub unsafe extern "win64" fn GetThreadId(h: HANDLE) -> u32 {
     0
 }
 
-pub unsafe extern "win64" fn OpenThread(_access: u32, _inherit: BOOL, tid: u32) -> HANDLE {
-    match thread::find_by_tid(tid) {
-        Some(t) => handles::insert(t),
+pub unsafe extern "win64" fn OpenThread(_access: u32, inherit: BOOL, tid: u32) -> HANDLE {
+    let found = if tid == 0 {
+        None
+    } else if tid == teb::thread_id() {
+        Some(thread::ensure_current_thread_object())
+    } else {
+        thread::find_by_tid(tid)
+    };
+    match found {
+        Some(t) => {
+            let flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
+            handles::insert_with_flags(t, flags)
+        }
         None => {
             set_err(err::ERROR_INVALID_PARAMETER);
             std::ptr::null_mut()
@@ -250,7 +261,13 @@ pub unsafe extern "win64" fn SetThreadPriority(h: HANDLE, prio: i32) -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetThreadPriority(h: HANDLE) -> i32 {
-    thread_obj(h).map(|t| t.priority.load(Ordering::Relaxed)).unwrap_or(0x7FFF_FFFF)
+    match thread_obj(h) {
+        Some(t) => t.priority.load(Ordering::Relaxed),
+        None => {
+            set_err(err::ERROR_INVALID_HANDLE);
+            0x7FFF_FFFF // THREAD_PRIORITY_ERROR_RETURN
+        }
+    }
 }
 
 pub unsafe extern "win64" fn SetThreadPriorityBoost(_h: HANDLE, _d: BOOL) -> BOOL {
@@ -360,39 +377,51 @@ pub unsafe extern "win64" fn SetThreadStackGuarantee(size: *mut u32) -> BOOL {
 }
 
 pub unsafe extern "win64" fn SetThreadDescription(h: HANDLE, name: LPCWSTR) -> HRESULT {
+    let Some(t) = thread_obj(h) else {
+        return (0x8007_0000u32 | err::ERROR_INVALID_HANDLE) as HRESULT;
+    };
     let n = from_wide(name);
-    if let Some(t) = thread_obj(h) {
-        log::debug!("thread 0x{:x} description {:?}", t.tid.load(Ordering::Relaxed), n);
-        if t.tid.load(Ordering::Relaxed) as u32 == teb::thread_id() {
-            if let Ok(c) = std::ffi::CString::new(n.chars().take(63).collect::<String>()) {
-                libc::pthread_setname_np(c.as_ptr());
-            }
+    log::debug!("thread 0x{:x} description {:?}", t.tid.load(Ordering::Relaxed), n);
+    if t.tid.load(Ordering::Relaxed) as u32 == teb::thread_id() {
+        if let Ok(c) = std::ffi::CString::new(n.chars().take(63).collect::<String>()) {
+            libc::pthread_setname_np(c.as_ptr());
         }
-        *thread::defer_lock(&t.name) = n;
     }
+    *thread::defer_lock(&t.name) = n;
     S_OK
 }
 
 pub unsafe extern "win64" fn GetThreadDescription(h: HANDLE, out: *mut *mut u16) -> HRESULT {
-    let n = thread_obj(h).map(|t| thread::defer_lock(&t.name).clone()).unwrap_or_default();
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(t) = thread_obj(h) else {
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
+        return (0x8007_0000u32 | err::ERROR_INVALID_HANDLE) as HRESULT;
+    };
+    let n = thread::defer_lock(&t.name).clone();
     let w = to_wide_z(&n);
     let p = crate::heap::alloc(w.len() * 2, false) as *mut u16;
+    if p.is_null() {
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
+        return E_OUTOFMEMORY;
+    }
     std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
-    *out = p;
+    std::ptr::write_unaligned(out, p);
     S_OK
 }
 
 pub unsafe extern "win64" fn QueueUserAPC(f: Option<thread::ApcProc>, h: HANDLE, data: usize) -> u32 {
-    match (f, thread_obj(h)) {
-        (Some(f), Some(t)) => {
-            thread::queue_apc(&t, f, data);
-            1
-        }
-        _ => {
-            set_err(err::ERROR_INVALID_HANDLE);
-            0
-        }
-    }
+    let Some(f) = f else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    let Some(t) = thread_obj(h) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    thread::queue_apc(&t, f, data);
+    1
 }
 
 pub unsafe extern "win64" fn BaseThreadInitThunk(
@@ -1326,39 +1355,83 @@ pub unsafe extern "win64" fn CloseHandle(h: HANDLE) -> BOOL {
     }
 }
 
-pub unsafe extern "win64" fn DuplicateHandle(
-    _sp: HANDLE,
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DuplicateError {
+    InvalidHandle,
+    AccessDenied,
+    InvalidParameter,
+}
+
+pub(crate) unsafe fn duplicate_object_inner(
+    sp: HANDLE,
     src: HANDLE,
-    _tp: HANDLE,
+    tp: HANDLE,
+    out: *mut HANDLE,
+    handle_flags: u32,
+    options: u32,
+) -> Result<(), DuplicateError> {
+    const DUPLICATE_CLOSE_SOURCE: u32 = 1;
+    const DUPLICATE_SAME_ACCESS: u32 = 2;
+    const DUPLICATE_SAME_ATTRIBUTES: u32 = 4;
+    if (options & !(DUPLICATE_CLOSE_SOURCE | DUPLICATE_SAME_ACCESS | DUPLICATE_SAME_ATTRIBUTES)) != 0 {
+        return Err(DuplicateError::InvalidParameter);
+    }
+    if !crate::kernel32::process::is_self(sp) {
+        if handles::get_as::<crate::kernel32::process::ChildProcessObj>(sp).is_some() {
+            return Err(DuplicateError::AccessDenied);
+        }
+        return Err(DuplicateError::InvalidHandle);
+    }
+    // Special Windows idiom: target process NULL + target handle NULL + DUPLICATE_CLOSE_SOURCE
+    // closes the source handle without creating a duplicate.
+    let close_only = tp.is_null() && out.is_null() && (options & DUPLICATE_CLOSE_SOURCE) != 0;
+    if !close_only && !crate::kernel32::process::is_self(tp) {
+        if handles::get_as::<crate::kernel32::process::ChildProcessObj>(tp).is_some() {
+            return Err(DuplicateError::AccessDenied);
+        }
+        return Err(DuplicateError::InvalidHandle);
+    }
+    let (obj, is_pseudo): (Arc<dyn KObject>, bool) = if src == handles::CURRENT_THREAD {
+        (thread::ensure_current_thread_object() as Arc<dyn KObject>, true)
+    } else if src == handles::CURRENT_PROCESS {
+        (crate::kernel32::process::current_process_object() as Arc<dyn KObject>, true)
+    } else if let Some(o) = handles::get(src) {
+        (o, false)
+    } else {
+        return Err(DuplicateError::InvalidHandle);
+    };
+    if !close_only && !out.is_null() {
+        let flags = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
+            handles::get_flags(src).unwrap_or(0)
+        } else {
+            handle_flags
+        };
+        std::ptr::write_unaligned(out, handles::insert_with_flags(obj, flags));
+    }
+    if (options & DUPLICATE_CLOSE_SOURCE) != 0 && !is_pseudo && !handles::is_protected_from_close(src) {
+        handles::close(src);
+    }
+    Ok(())
+}
+
+pub unsafe extern "win64" fn DuplicateHandle(
+    sp: HANDLE,
+    src: HANDLE,
+    tp: HANDLE,
     out: *mut HANDLE,
     _access: u32,
     inherit: BOOL,
     options: u32,
 ) -> BOOL {
-    const DUPLICATE_CLOSE_SOURCE: u32 = 1;
-    let obj: Option<Arc<dyn KObject>> = if src == handles::CURRENT_THREAD {
-        thread::current_thread_object().map(|t| t as Arc<dyn KObject>)
-    } else if src == handles::CURRENT_PROCESS {
-        if !out.is_null() {
-            std::ptr::write_unaligned(out, handles::CURRENT_PROCESS);
-        }
-        return TRUE;
-    } else {
-        handles::get(src)
-    };
-    match obj {
-        Some(o) => {
-            let flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
-            if !out.is_null() {
-                std::ptr::write_unaligned(out, handles::insert_with_flags(o, flags));
-            }
-            if options & DUPLICATE_CLOSE_SOURCE != 0 {
-                handles::close(src);
-            }
-            TRUE
-        }
-        None => {
-            set_err(err::ERROR_INVALID_HANDLE);
+    let flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
+    match duplicate_object_inner(sp, src, tp, out, flags, options) {
+        Ok(()) => TRUE,
+        Err(e) => {
+            set_err(match e {
+                DuplicateError::InvalidHandle => err::ERROR_INVALID_HANDLE,
+                DuplicateError::AccessDenied => err::ERROR_ACCESS_DENIED,
+                DuplicateError::InvalidParameter => err::ERROR_INVALID_PARAMETER,
+            });
             FALSE
         }
     }
@@ -2662,6 +2735,112 @@ mod tests {
             assert_eq!(CloseHandle(ev_clear), TRUE);
             assert_eq!(CloseHandle(ev_ready), TRUE);
             assert_eq!(CloseHandle(sem), TRUE);
+        }
+    }
+
+    #[test]
+    fn duplicate_handle_and_thread_api_error_semantics() {
+        unsafe {
+            // DuplicateHandle of CURRENT_PROCESS produces a real closable handle honoring inherit flag.
+            let mut proc_dup: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                DuplicateHandle(
+                    handles::CURRENT_PROCESS,
+                    handles::CURRENT_PROCESS,
+                    handles::CURRENT_PROCESS,
+                    &mut proc_dup,
+                    0,
+                    TRUE,
+                    2, // DUPLICATE_SAME_ACCESS
+                ),
+                TRUE
+            );
+            assert!(!proc_dup.is_null());
+            assert_ne!(proc_dup, handles::CURRENT_PROCESS);
+            let mut info = 0u32;
+            assert_eq!(GetHandleInformation(proc_dup, &mut info), TRUE);
+            assert_eq!(info, handles::HANDLE_FLAG_INHERIT);
+            assert_eq!(crate::kernel32::process::GetProcessId(proc_dup), std::process::id());
+            assert_eq!(CloseHandle(proc_dup), TRUE);
+
+            // DuplicateHandle of CURRENT_THREAD produces a real closable handle even on main/test thread.
+            let mut thr_dup: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                DuplicateHandle(
+                    handles::CURRENT_PROCESS,
+                    handles::CURRENT_THREAD,
+                    handles::CURRENT_PROCESS,
+                    &mut thr_dup,
+                    0,
+                    FALSE,
+                    2,
+                ),
+                TRUE
+            );
+            assert!(!thr_dup.is_null());
+            assert_ne!(thr_dup, handles::CURRENT_THREAD);
+            assert_eq!(GetThreadId(thr_dup), GetCurrentThreadId());
+            assert_eq!(CloseHandle(thr_dup), TRUE);
+
+            // Invalid source/target process handles and unknown options fail with documented errors.
+            let ev = CreateEventW(std::ptr::null_mut(), TRUE, FALSE, std::ptr::null());
+            assert!(!ev.is_null());
+            let mut out: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                DuplicateHandle(std::ptr::null_mut(), ev, handles::CURRENT_PROCESS, &mut out, 0, FALSE, 0),
+                FALSE
+            );
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(
+                DuplicateHandle(handles::CURRENT_PROCESS, ev, std::ptr::null_mut(), &mut out, 0, FALSE, 0),
+                FALSE
+            );
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(
+                DuplicateHandle(handles::CURRENT_PROCESS, ev, handles::CURRENT_PROCESS, &mut out, 0, FALSE, 0x80),
+                FALSE
+            );
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            // DuplicateHandle with DUPLICATE_CLOSE_SOURCE and NULL target closes source.
+            assert_eq!(
+                DuplicateHandle(handles::CURRENT_PROCESS, ev, std::ptr::null_mut(), std::ptr::null_mut(), 0, FALSE, 1),
+                TRUE
+            );
+            assert_eq!(CloseHandle(ev), FALSE);
+
+            // OpenThread on current TID honors inherit flag.
+            let ot = OpenThread(0x001F_FFFF, TRUE, GetCurrentThreadId());
+            assert!(!ot.is_null());
+            assert_eq!(GetHandleInformation(ot, &mut info), TRUE);
+            assert_eq!(info, handles::HANDLE_FLAG_INHERIT);
+            assert_eq!(GetThreadId(ot), GetCurrentThreadId());
+            assert_eq!(CloseHandle(ot), TRUE);
+
+            // GetThreadPriority sets ERROR_INVALID_HANDLE on bad handle.
+            teb::set_last_error(0);
+            assert_eq!(GetThreadPriority(0x1234_5678usize as HANDLE), 0x7FFF_FFFF);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+
+            // SetThreadDescription / GetThreadDescription validate handles and out pointer.
+            let bad = 0x1234_5678usize as HANDLE;
+            let expected_hresult = (0x8007_0000u32 | err::ERROR_INVALID_HANDLE) as HRESULT;
+            assert_eq!(SetThreadDescription(bad, std::ptr::null()), expected_hresult);
+            assert_eq!(GetThreadDescription(handles::CURRENT_THREAD, std::ptr::null_mut()), E_INVALIDARG);
+            let mut desc: *mut u16 = 0xBEEFusize as *mut u16;
+            assert_eq!(GetThreadDescription(bad, &mut desc), expected_hresult);
+            assert!(desc.is_null());
+
+            let label = to_wide_z("CoreOSWorker");
+            assert_eq!(SetThreadDescription(handles::CURRENT_THREAD, label.as_ptr()), S_OK);
+            assert_eq!(GetThreadDescription(handles::CURRENT_THREAD, &mut desc), S_OK);
+            assert!(!desc.is_null());
+            assert_eq!(from_wide(desc), "CoreOSWorker");
+            crate::heap::free(desc as *mut c_void);
+
+            // QueueUserAPC with NULL callback fails with ERROR_INVALID_PARAMETER.
+            assert_eq!(QueueUserAPC(None, handles::CURRENT_THREAD, 0), 0);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
         }
     }
 }

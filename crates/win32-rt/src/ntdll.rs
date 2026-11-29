@@ -1658,26 +1658,89 @@ pub unsafe extern "win64" fn ZwQueryPerformanceCounter(
 pub unsafe extern "win64" fn NtOpenProcess(
     out_handle: *mut HANDLE,
     _access: u32,
-    _obj_attr: *const c_void,
-    _client_id: *const c_void,
+    obj_attr: *const c_void,
+    client_id: *const c_void,
 ) -> NTSTATUS {
     if out_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    *out_handle = crate::handles::CURRENT_PROCESS;
-    STATUS_SUCCESS
+    if client_id.is_null() {
+        std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
+        return STATUS_INVALID_PARAMETER;
+    }
+    let cid = client_id as *const u8;
+    let pid = std::ptr::read_unaligned(cid as *const usize) as u32;
+    let tid = std::ptr::read_unaligned(cid.add(8) as *const usize) as u32;
+    let inherit_flags = if (object_attributes_flags(obj_attr) & OBJ_INHERIT) != 0 {
+        crate::handles::HANDLE_FLAG_INHERIT
+    } else {
+        0
+    };
+    let self_pid = std::process::id();
+    let tid_valid = |t: u32| t == teb::thread_id() || crate::thread::find_by_tid(t).is_some();
+    if pid == 0 && tid == 0 {
+        std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
+        return STATUS_INVALID_CID;
+    }
+    if pid == self_pid || (pid == 0 && tid_valid(tid)) {
+        if tid != 0 && !tid_valid(tid) {
+            std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
+            return STATUS_INVALID_CID;
+        }
+        let h = crate::handles::insert_with_flags(
+            crate::kernel32::process::current_process_object(),
+            inherit_flags,
+        );
+        std::ptr::write_unaligned(out_handle, h);
+        return STATUS_SUCCESS;
+    }
+    if tid == 0 {
+        if let Some(child) = crate::kernel32::process::find_child_process(pid) {
+            let h = crate::handles::insert_with_flags(child, inherit_flags);
+            std::ptr::write_unaligned(out_handle, h);
+            return STATUS_SUCCESS;
+        }
+    }
+    std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
+    STATUS_INVALID_CID
 }
 
 pub unsafe extern "win64" fn NtOpenThread(
     out_handle: *mut HANDLE,
     _access: u32,
-    _obj_attr: *const c_void,
-    _client_id: *const c_void,
+    obj_attr: *const c_void,
+    client_id: *const c_void,
 ) -> NTSTATUS {
     if out_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    *out_handle = crate::handles::CURRENT_THREAD;
+    if client_id.is_null() {
+        std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
+        return STATUS_INVALID_PARAMETER;
+    }
+    let cid = client_id as *const u8;
+    let pid = std::ptr::read_unaligned(cid as *const usize) as u32;
+    let tid = std::ptr::read_unaligned(cid.add(8) as *const usize) as u32;
+    if tid == 0 || (pid != 0 && pid != std::process::id()) {
+        std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
+        return STATUS_INVALID_CID;
+    }
+    let found = if tid == teb::thread_id() {
+        Some(crate::thread::ensure_current_thread_object())
+    } else {
+        crate::thread::find_by_tid(tid)
+    };
+    let Some(t) = found else {
+        std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
+        return STATUS_INVALID_CID;
+    };
+    let inherit_flags = if (object_attributes_flags(obj_attr) & OBJ_INHERIT) != 0 {
+        crate::handles::HANDLE_FLAG_INHERIT
+    } else {
+        0
+    };
+    let h = crate::handles::insert_with_flags(t, inherit_flags);
+    std::ptr::write_unaligned(out_handle, h);
     STATUS_SUCCESS
 }
 
@@ -1686,25 +1749,33 @@ pub unsafe extern "win64" fn NtDuplicateObject(
     src_handle: HANDLE,
     dst_proc: HANDLE,
     target_handle: *mut HANDLE,
-    desired_access: u32,
+    _desired_access: u32,
     handle_attributes: u32,
     options: u32,
 ) -> NTSTATUS {
-    const OBJ_INHERIT: u32 = 0x0000_0002;
-    let inherit = if (handle_attributes & OBJ_INHERIT) != 0 { TRUE } else { FALSE };
-    if crate::kernel32::threads::DuplicateHandle(
+    let mut flags = 0u32;
+    if (handle_attributes & OBJ_INHERIT) != 0 {
+        flags |= crate::handles::HANDLE_FLAG_INHERIT;
+    }
+    match crate::kernel32::threads::duplicate_object_inner(
         src_proc,
         src_handle,
         dst_proc,
         target_handle,
-        desired_access,
-        inherit,
+        flags,
         options,
-    ) != 0
-    {
-        STATUS_SUCCESS
-    } else {
-        STATUS_INVALID_HANDLE
+    ) {
+        Ok(()) => STATUS_SUCCESS,
+        Err(e) => {
+            if !target_handle.is_null() {
+                std::ptr::write_unaligned(target_handle, std::ptr::null_mut());
+            }
+            match e {
+                crate::kernel32::threads::DuplicateError::InvalidHandle => STATUS_INVALID_HANDLE,
+                crate::kernel32::threads::DuplicateError::AccessDenied => STATUS_ACCESS_DENIED,
+                crate::kernel32::threads::DuplicateError::InvalidParameter => STATUS_INVALID_PARAMETER,
+            }
+        }
     }
 }
 
@@ -4098,6 +4169,121 @@ mod tests {
             );
             assert!(h_bad.is_null());
             assert_eq!(NtClose(hm), STATUS_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn nt_open_process_thread_and_duplicate_object_semantics() {
+        #[repr(C)]
+        struct ClientId {
+            unique_process: usize,
+            unique_thread: usize,
+        }
+        #[repr(C)]
+        struct ObjAttr {
+            length: u32,
+            _pad0: u32,
+            root_dir: HANDLE,
+            object_name: *const UNICODE_STRING,
+            attributes: u32,
+            _pad1: u32,
+            sec_desc: *mut c_void,
+            sec_qos: *mut c_void,
+        }
+
+        unsafe {
+            let oa = ObjAttr {
+                length: std::mem::size_of::<ObjAttr>() as u32,
+                _pad0: 0,
+                root_dir: std::ptr::null_mut(),
+                object_name: std::ptr::null(),
+                attributes: OBJ_INHERIT,
+                _pad1: 0,
+                sec_desc: std::ptr::null_mut(),
+                sec_qos: std::ptr::null_mut(),
+            };
+            let oa_ptr = &oa as *const _ as *const c_void;
+
+            // NtOpenProcess rejects zero and bogus CLIENT_IDs and zeroes *out_handle.
+            let mut h: HANDLE = 0xDEADusize as HANDLE;
+            let cid_zero = ClientId { unique_process: 0, unique_thread: 0 };
+            assert_eq!(NtOpenProcess(&mut h, 0x1000, oa_ptr, &cid_zero as *const _ as *const c_void), STATUS_INVALID_CID);
+            assert!(h.is_null());
+
+            h = 0xDEADusize as HANDLE;
+            let cid_bad = ClientId { unique_process: 0xDEAD_BEEF, unique_thread: 0 };
+            assert_eq!(NtOpenProcess(&mut h, 0x1000, oa_ptr, &cid_bad as *const _ as *const c_void), STATUS_INVALID_CID);
+            assert!(h.is_null());
+
+            // NtOpenProcess on current PID produces a real closable handle with OBJ_INHERIT applied.
+            let cid_self = ClientId { unique_process: std::process::id() as usize, unique_thread: 0 };
+            assert_eq!(NtOpenProcess(&mut h, 0x1000, oa_ptr, &cid_self as *const _ as *const c_void), STATUS_SUCCESS);
+            assert!(!h.is_null());
+            assert_ne!(h, crate::handles::CURRENT_PROCESS);
+            assert_eq!(crate::handles::get_flags(h), Some(crate::handles::HANDLE_FLAG_INHERIT));
+            assert_eq!(NtClose(h), STATUS_SUCCESS);
+
+            // NtOpenThread validates both PID (if nonzero) and TID.
+            let cur_tid = teb::thread_id() as usize;
+            let cid_mismatch = ClientId { unique_process: 0xDEAD_BEEF, unique_thread: cur_tid };
+            h = 0xDEADusize as HANDLE;
+            assert_eq!(NtOpenThread(&mut h, 0x40, oa_ptr, &cid_mismatch as *const _ as *const c_void), STATUS_INVALID_CID);
+            assert!(h.is_null());
+
+            let cid_bad_tid = ClientId { unique_process: 0, unique_thread: 0xDEAD_BEEF };
+            h = 0xDEADusize as HANDLE;
+            assert_eq!(NtOpenThread(&mut h, 0x40, oa_ptr, &cid_bad_tid as *const _ as *const c_void), STATUS_INVALID_CID);
+            assert!(h.is_null());
+
+            let cid_thr = ClientId { unique_process: 0, unique_thread: cur_tid };
+            assert_eq!(NtOpenThread(&mut h, 0x40, oa_ptr, &cid_thr as *const _ as *const c_void), STATUS_SUCCESS);
+            assert!(!h.is_null());
+            assert_ne!(h, crate::handles::CURRENT_THREAD);
+            assert_eq!(crate::kernel32::threads::GetThreadId(h), cur_tid as u32);
+            assert_eq!(NtClose(h), STATUS_SUCCESS);
+
+            // NtDuplicateObject zeroes *target_handle on invalid handle and accepts NULL target_handle.
+            h = 0xBEEFusize as HANDLE;
+            assert_eq!(
+                NtDuplicateObject(
+                    crate::handles::CURRENT_PROCESS,
+                    0x1234_5678usize as HANDLE,
+                    crate::handles::CURRENT_PROCESS,
+                    &mut h,
+                    0,
+                    0,
+                    0,
+                ),
+                STATUS_INVALID_HANDLE
+            );
+            assert!(h.is_null());
+            assert_eq!(
+                NtDuplicateObject(
+                    crate::handles::CURRENT_PROCESS,
+                    crate::handles::CURRENT_PROCESS,
+                    crate::handles::CURRENT_PROCESS,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                ),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                NtDuplicateObject(
+                    crate::handles::CURRENT_PROCESS,
+                    crate::handles::CURRENT_PROCESS,
+                    crate::handles::CURRENT_PROCESS,
+                    &mut h,
+                    0,
+                    OBJ_INHERIT,
+                    0,
+                ),
+                STATUS_SUCCESS
+            );
+            assert_ne!(h, crate::handles::CURRENT_PROCESS);
+            assert_eq!(crate::handles::get_flags(h), Some(crate::handles::HANDLE_FLAG_INHERIT));
+            assert_eq!(NtClose(h), STATUS_SUCCESS);
         }
     }
 }
