@@ -41,6 +41,7 @@ pub const STATUS_OBJECT_NAME_COLLISION: NTSTATUS = 0xC000_0035u32 as i32;
 pub const STATUS_OBJECT_PATH_NOT_FOUND: NTSTATUS = 0xC000_003Au32 as i32;
 pub const STATUS_INVALID_PAGE_PROTECTION: NTSTATUS = 0xC000_0045u32 as i32;
 pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: NTSTATUS = 0xC000_0047u32 as i32;
+pub const STATUS_PRIVILEGE_NOT_HELD: NTSTATUS = 0xC000_0061u32 as i32;
 pub const STATUS_FILE_INVALID: NTSTATUS = 0xC000_0098u32 as i32;
 pub const STATUS_FREE_VM_NOT_AT_BASE: NTSTATUS = 0xC000_009Fu32 as i32;
 pub const STATUS_MEMORY_NOT_ALLOCATED: NTSTATUS = 0xC000_00A0u32 as i32;
@@ -1225,6 +1226,24 @@ pub unsafe extern "win64" fn RtlInitializeSRWLock(p: *mut c_void) {
     crate::sync::InitializeSRWLock(p)
 }
 
+fn vm_err_to_ntstatus(e: crate::kernel32::memory::NtVmError) -> NTSTATUS {
+    use crate::kernel32::memory::NtVmError;
+    match e {
+        NtVmError::InvalidHandle => STATUS_INVALID_HANDLE,
+        NtVmError::AccessDenied => STATUS_ACCESS_DENIED,
+        NtVmError::InvalidParameter => STATUS_INVALID_PARAMETER,
+        NtVmError::InvalidPageProtection => STATUS_INVALID_PAGE_PROTECTION,
+        NtVmError::ConflictingAddresses => STATUS_CONFLICTING_ADDRESSES,
+        NtVmError::NoMemory => STATUS_NO_MEMORY,
+        NtVmError::PrivilegeNotHeld => STATUS_PRIVILEGE_NOT_HELD,
+        NtVmError::MemoryNotAllocated => STATUS_MEMORY_NOT_ALLOCATED,
+        NtVmError::FreeVmNotAtBase => STATUS_FREE_VM_NOT_AT_BASE,
+        NtVmError::UnableToFreeVm => STATUS_UNABLE_TO_FREE_VM,
+        NtVmError::NotCommitted => STATUS_NOT_COMMITTED,
+        NtVmError::AccessViolation => STATUS_ACCESS_VIOLATION,
+    }
+}
+
 pub unsafe extern "win64" fn NtAllocateVirtualMemoryEx(
     proc_: HANDLE,
     base_addr: *mut *mut c_void,
@@ -1237,20 +1256,19 @@ pub unsafe extern "win64" fn NtAllocateVirtualMemoryEx(
     if base_addr.is_null() || region_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let p = crate::kernel32::memory::VirtualAlloc2(
-        proc_,
-        *base_addr,
-        *region_size,
-        alloc_type,
-        page_prot,
-        ext_params,
-        ext_count,
-    );
-    if p.is_null() {
-        0xC000_0017u32 as i32 // STATUS_NO_MEMORY
-    } else {
-        *base_addr = p;
-        STATUS_SUCCESS
+    let align = match crate::kernel32::memory::parse_extended_alignment(ext_params, ext_count) {
+        Ok(a) => a,
+        Err(_) => return STATUS_INVALID_PARAMETER,
+    };
+    let req_addr = std::ptr::read_unaligned(base_addr) as usize;
+    let req_size = std::ptr::read_unaligned(region_size);
+    match crate::kernel32::memory::nt_virtual_alloc(proc_, req_addr, req_size, alloc_type, page_prot, align) {
+        Ok((out_base, out_size)) => {
+            std::ptr::write_unaligned(base_addr, out_base as *mut c_void);
+            std::ptr::write_unaligned(region_size, out_size);
+            STATUS_SUCCESS
+        }
+        Err(e) => vm_err_to_ntstatus(e),
     }
 }
 
@@ -1361,13 +1379,26 @@ pub unsafe extern "win64" fn NtAllocateVirtualMemory(
     if base_addr.is_null() || region_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let p = crate::kernel32::memory::VirtualAllocEx(proc_, *base_addr, *region_size, alloc_type, protect);
-    if p.is_null() {
-        0xC000_0017u32 as i32 // STATUS_NO_MEMORY
-    } else {
-        *base_addr = p;
-        *region_size = (*region_size + 0xFFF) & !0xFFF;
-        STATUS_SUCCESS
+    // MEM_RESERVE_PLACEHOLDER (0x0004_0000) is only valid via NtAllocateVirtualMemoryEx / VirtualAlloc2.
+    if (alloc_type & 0x0004_0000) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let req_addr = std::ptr::read_unaligned(base_addr) as usize;
+    let req_size = std::ptr::read_unaligned(region_size);
+    match crate::kernel32::memory::nt_virtual_alloc(
+        proc_,
+        req_addr,
+        req_size,
+        alloc_type,
+        protect,
+        0x10000,
+    ) {
+        Ok((out_base, out_size)) => {
+            std::ptr::write_unaligned(base_addr, out_base as *mut c_void);
+            std::ptr::write_unaligned(region_size, out_size);
+            STATUS_SUCCESS
+        }
+        Err(e) => vm_err_to_ntstatus(e),
     }
 }
 
@@ -1391,10 +1422,15 @@ pub unsafe extern "win64" fn NtFreeVirtualMemory(
     if base_addr.is_null() || region_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if crate::kernel32::memory::VirtualFreeEx(proc_, *base_addr, *region_size, free_type) != 0 {
-        STATUS_SUCCESS
-    } else {
-        STATUS_INVALID_PARAMETER
+    let req_addr = std::ptr::read_unaligned(base_addr) as usize;
+    let req_size = std::ptr::read_unaligned(region_size);
+    match crate::kernel32::memory::nt_virtual_free(proc_, req_addr, req_size, free_type) {
+        Ok((out_base, out_size)) => {
+            std::ptr::write_unaligned(base_addr, out_base as *mut c_void);
+            std::ptr::write_unaligned(region_size, out_size);
+            STATUS_SUCCESS
+        }
+        Err(e) => vm_err_to_ntstatus(e),
     }
 }
 
@@ -1417,10 +1453,15 @@ pub unsafe extern "win64" fn NtProtectVirtualMemory(
     if base_addr.is_null() || region_size.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    if crate::kernel32::memory::VirtualProtectEx(proc_, *base_addr, *region_size, new_protect, old_protect) != 0 {
-        STATUS_SUCCESS
-    } else {
-        STATUS_INVALID_PARAMETER
+    let req_addr = std::ptr::read_unaligned(base_addr);
+    let req_size = std::ptr::read_unaligned(region_size);
+    match crate::kernel32::memory::nt_virtual_protect(proc_, req_addr, req_size, new_protect, old_protect) {
+        Ok((out_base, out_size)) => {
+            std::ptr::write_unaligned(base_addr, out_base as *mut c_void);
+            std::ptr::write_unaligned(region_size, out_size);
+            STATUS_SUCCESS
+        }
+        Err(e) => vm_err_to_ntstatus(e),
     }
 }
 
@@ -1442,12 +1483,13 @@ pub unsafe extern "win64" fn NtQueryVirtualMemory(
     len: usize,
     ret_len: *mut usize,
 ) -> NTSTATUS {
-    if !proc_.is_null() && !crate::kernel32::process::is_self(proc_) {
+    if let Err(e) = crate::kernel32::memory::check_vm_process_handle(proc_) {
+        let st = vm_err_to_ntstatus(e);
         if !ret_len.is_null() {
             std::ptr::write_unaligned(ret_len, 0);
         }
-        log::debug!("NtQueryVirtualMemory(proc={proc_:p}, class={info_class}, {base_addr:p}) -> STATUS_ACCESS_DENIED");
-        return STATUS_ACCESS_DENIED;
+        log::debug!("NtQueryVirtualMemory(proc={proc_:p}, class={info_class}, {base_addr:p}) -> {st:#x}");
+        return st;
     }
     match info_class {
         0 => {
@@ -1540,18 +1582,23 @@ pub unsafe extern "win64" fn ZwQueryVirtualMemory(
 }
 
 pub unsafe extern "win64" fn NtReadVirtualMemory(
-    _proc: HANDLE,
+    proc_: HANDLE,
     base_addr: *const c_void,
     buffer: *mut c_void,
     size: usize,
     bytes_read: *mut usize,
 ) -> NTSTATUS {
-    if base_addr.is_null() || buffer.is_null() {
+    if let Err(e) = crate::kernel32::memory::check_vm_process_handle(proc_) {
+        return vm_err_to_ntstatus(e);
+    }
+    if (base_addr.is_null() || buffer.is_null()) && size > 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    std::ptr::copy_nonoverlapping(base_addr as *const u8, buffer as *mut u8, size);
+    if size > 0 {
+        std::ptr::copy_nonoverlapping(base_addr as *const u8, buffer as *mut u8, size);
+    }
     if !bytes_read.is_null() {
-        *bytes_read = size;
+        std::ptr::write_unaligned(bytes_read, size);
     }
     STATUS_SUCCESS
 }
@@ -1563,13 +1610,18 @@ pub unsafe extern "win64" fn NtWriteVirtualMemory(
     size: usize,
     bytes_written: *mut usize,
 ) -> NTSTATUS {
-    if base_addr.is_null() || buffer.is_null() {
+    if let Err(e) = crate::kernel32::memory::check_vm_process_handle(proc_) {
+        return vm_err_to_ntstatus(e);
+    }
+    if (base_addr.is_null() || buffer.is_null()) && size > 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    std::ptr::copy_nonoverlapping(buffer as *const u8, base_addr as *mut u8, size);
-    let _ = crate::kernel32::memory::FlushInstructionCache(proc_, base_addr, size);
+    if size > 0 {
+        std::ptr::copy_nonoverlapping(buffer as *const u8, base_addr as *mut u8, size);
+        let _ = crate::kernel32::memory::FlushInstructionCache(proc_, base_addr, size);
+    }
     if !bytes_written.is_null() {
-        *bytes_written = size;
+        std::ptr::write_unaligned(bytes_written, size);
     }
     STATUS_SUCCESS
 }
@@ -4284,6 +4336,95 @@ mod tests {
             assert_ne!(h, crate::handles::CURRENT_PROCESS);
             assert_eq!(crate::handles::get_flags(h), Some(crate::handles::HANDLE_FLAG_INHERIT));
             assert_eq!(NtClose(h), STATUS_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn nt_virtual_memory_alignment_and_status_semantics() {
+        use crate::kernel32::memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE,
+        };
+        unsafe {
+            let cur = crate::handles::CURRENT_PROCESS;
+
+            // Reject invalid process handle and invalid protection.
+            let mut base: *mut c_void = std::ptr::null_mut();
+            let mut sz: usize = 0x10000;
+            assert_eq!(
+                NtAllocateVirtualMemory(std::ptr::null_mut(), &mut base, 0, &mut sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE),
+                STATUS_INVALID_HANDLE
+            );
+            assert_eq!(
+                NtAllocateVirtualMemory(cur, &mut base, 0, &mut sz, MEM_RESERVE | MEM_COMMIT, 0),
+                STATUS_INVALID_PAGE_PROTECTION
+            );
+
+            // Reserve + commit 0x10000 bytes.
+            base = std::ptr::null_mut();
+            sz = 0x10000;
+            assert_eq!(
+                NtAllocateVirtualMemory(cur, &mut base, 0, &mut sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE),
+                STATUS_SUCCESS
+            );
+            assert!(!base.is_null());
+            assert_eq!(sz, 0x10000);
+
+            // Conflicting reserve at same base returns STATUS_CONFLICTING_ADDRESSES.
+            let mut conflict_base = base;
+            let mut conflict_sz = 0x10000usize;
+            assert_eq!(
+                NtAllocateVirtualMemory(cur, &mut conflict_base, 0, &mut conflict_sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE),
+                STATUS_CONFLICTING_ADDRESSES
+            );
+
+            // NtProtectVirtualMemory rounds base down and size up to page boundaries, validates old_protect.
+            let mut p_base = (base as *mut u8).add(0x1FFF) as *mut c_void;
+            let mut p_sz: usize = 2;
+            let mut old_prot: u32 = 0;
+            assert_eq!(
+                NtProtectVirtualMemory(cur, &mut p_base, &mut p_sz, PAGE_READONLY, std::ptr::null_mut()),
+                STATUS_ACCESS_VIOLATION
+            );
+            assert_eq!(
+                NtProtectVirtualMemory(cur, &mut p_base, &mut p_sz, PAGE_READONLY, &mut old_prot),
+                STATUS_SUCCESS
+            );
+            assert_eq!(p_base, (base as *mut u8).add(0x1000) as *mut c_void);
+            assert_eq!(p_sz, 0x2000);
+            assert_eq!(old_prot, PAGE_READWRITE);
+
+            // NtFreeVirtualMemory(MEM_DECOMMIT) spanning two pages updates base/size to [0x1000, 0x3000).
+            let mut f_base = (base as *mut u8).add(0x1FFF) as *mut c_void;
+            let mut f_sz: usize = 2;
+            assert_eq!(NtFreeVirtualMemory(cur, &mut f_base, &mut f_sz, MEM_DECOMMIT), STATUS_SUCCESS);
+            assert_eq!(f_base, (base as *mut u8).add(0x1000) as *mut c_void);
+            assert_eq!(f_sz, 0x2000);
+
+            // Protecting decommitted pages returns STATUS_NOT_COMMITTED.
+            assert_eq!(
+                NtProtectVirtualMemory(cur, &mut f_base, &mut f_sz, PAGE_READWRITE, &mut old_prot),
+                STATUS_NOT_COMMITTED
+            );
+
+            // MEM_DECOMMIT / MEM_RELEASE with size == 0 at non-base page fails with STATUS_FREE_VM_NOT_AT_BASE
+            // without modifying caller's base/size.
+            let mut nb_base = (base as *mut u8).add(0x1001) as *mut c_void;
+            let mut nb_sz: usize = 0;
+            assert_eq!(NtFreeVirtualMemory(cur, &mut nb_base, &mut nb_sz, MEM_DECOMMIT), STATUS_FREE_VM_NOT_AT_BASE);
+            assert_eq!(nb_base, (base as *mut u8).add(0x1001) as *mut c_void);
+            assert_eq!(nb_sz, 0);
+            assert_eq!(NtFreeVirtualMemory(cur, &mut nb_base, &mut nb_sz, MEM_RELEASE), STATUS_FREE_VM_NOT_AT_BASE);
+
+            // MEM_RELEASE with size == 0 at base + 0xFFF rounds down to base and reports full size.
+            let mut rel_base = (base as *mut u8).add(0xFFF) as *mut c_void;
+            let mut rel_sz: usize = 0;
+            assert_eq!(NtFreeVirtualMemory(cur, &mut rel_base, &mut rel_sz, MEM_RELEASE), STATUS_SUCCESS);
+            assert_eq!(rel_base, base);
+            assert_eq!(rel_sz, 0x10000);
+
+            // Double release returns STATUS_MEMORY_NOT_ALLOCATED.
+            rel_sz = 0;
+            assert_eq!(NtFreeVirtualMemory(cur, &mut rel_base, &mut rel_sz, MEM_RELEASE), STATUS_MEMORY_NOT_ALLOCATED);
         }
     }
 }
