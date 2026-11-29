@@ -14,15 +14,17 @@ use crate::misc::dmcompos::create_chordmap_qi;
 use crate::misc::dmime::create_segment_qi;
 use crate::misc::dmusic::common::{
     create_dmus_track_qi, create_simple_dmobj_qi, dmus_get_class_object, read_istream_all,
-    read_wstr_ptr, write_istream_all, write_wstr_ptr, DmObjMeta, DmusObjectDesc, DmusTimeSignature,
-    CLASS_E_CLASSNOTAVAILABLE, CLSID_DirectMusicChordTrack, CLSID_DirectMusicCommandTrack,
-    CLSID_DirectMusicMelodyFormulationTrack, CLSID_DirectMusicMotifTrack,
-    CLSID_DirectMusicMuteTrack, CLSID_DirectMusicPatternTrack, CLSID_DirectMusicSection,
-    CLSID_DirectMusicStyle, CLSID_DirectMusicStyleTrack, DMUS_MAX_NAME, DMUS_PPQ,
-    IID_IDirectMusicBand, IID_IDirectMusicChordMap, IID_IDirectMusicObject,
-    IID_IDirectMusicPatternTrack, IID_IDirectMusicSegment, IID_IDirectMusicStyle,
-    IID_IDirectMusicStyle8, IID_IDirectMusicTrack, IID_IDirectMusicTrack8, IID_IPersist,
-    IID_IPersistStream,
+    read_wstr_ptr, write_istream_all, write_wstr_ptr, DmObjMeta, DmTrackState, DmusObjectDesc,
+    DmusTimeSignature, CLASS_E_CLASSNOTAVAILABLE, CLSID_DirectMusicChordTrack,
+    CLSID_DirectMusicCommandTrack, CLSID_DirectMusicMelodyFormulationTrack,
+    CLSID_DirectMusicMotifTrack, CLSID_DirectMusicMuteTrack, CLSID_DirectMusicPatternTrack,
+    CLSID_DirectMusicSection, CLSID_DirectMusicStyle, CLSID_DirectMusicStyleTrack,
+    DMUS_E_GET_UNSUPPORTED, DMUS_E_SET_UNSUPPORTED, DMUS_E_TYPE_UNSUPPORTED, DMUS_MAX_NAME,
+    DMUS_PPQ, DMUS_S_END, GUID_Download, GUID_DownloadToAudioPath, GUID_Unload,
+    GUID_UnloadFromAudioPath, IID_IDirectMusicBand, IID_IDirectMusicChordMap,
+    IID_IDirectMusicObject, IID_IDirectMusicPatternTrack, IID_IDirectMusicSegment,
+    IID_IDirectMusicStyle, IID_IDirectMusicStyle8, IID_IDirectMusicTrack, IID_IDirectMusicTrack8,
+    IID_IPersist, IID_IPersistStream,
 };
 use crate::types::*;
 use std::ffi::c_void;
@@ -353,25 +355,22 @@ unsafe extern "win64" fn style_ps_get_size_max(t: *mut c_void, pcb: *mut u64) ->
 }
 
 // ---------------------------------------------------------------------------
-// IDirectMusicPatternTrack (6 slots) + delegates Track8/IPersistStream
+// IDirectMusicPatternTrack (6 slots) + IDirectMusicTrack8 (18 slots) + IPersistStream (8 slots)
+// Single COM identity with shared refcount and symmetric QueryInterface.
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
 struct DmPatternTrackObj {
     vtbl_pat: *const usize,
+    vtbl_track: *const usize,
+    vtbl_persist: *const usize,
     refs: AtomicU32,
-    inner_track: *mut c_void,
-}
-
-impl Drop for DmPatternTrackObj {
-    fn drop(&mut self) {
-        let t = self.inner_track;
-        self.inner_track = ptr::null_mut();
-        unsafe { crate::misc::dmusic::common::safe_com_release(t); }
-    }
+    state: Mutex<DmTrackState>,
 }
 
 static PAT_VTBL: OnceLock<[usize; 6]> = OnceLock::new();
+static PAT_TRK_VTBL: OnceLock<[usize; 18]> = OnceLock::new();
+static PAT_PS_VTBL: OnceLock<[usize; 8]> = OnceLock::new();
 
 fn pat_vtbl() -> *const usize {
     PAT_VTBL
@@ -388,18 +387,86 @@ fn pat_vtbl() -> *const usize {
         .as_ptr()
 }
 
-unsafe fn create_pattern_track_qi(riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    let mut trk: *mut c_void = ptr::null_mut();
-    let hr = create_dmus_track_qi(CLSID_DirectMusicPatternTrack, &IID_IDirectMusicTrack8, &mut trk);
-    if hr < 0 { return hr; }
-    let obj = Box::into_raw(Box::new(DmPatternTrackObj {
+fn pat_trk_vtbl() -> *const usize {
+    PAT_TRK_VTBL
+        .get_or_init(|| {
+            register_vtable([
+                pat_trk_qi as *const () as usize,
+                pat_trk_add_ref as *const () as usize,
+                pat_trk_release as *const () as usize,
+                pat_trk_init as *const () as usize,
+                pat_trk_init_play as *const () as usize,
+                pat_trk_end_play as *const () as usize,
+                pat_trk_play as *const () as usize,
+                pat_trk_get_param as *const () as usize,
+                pat_trk_set_param as *const () as usize,
+                pat_trk_is_param_supported as *const () as usize,
+                pat_trk_add_notification_type as *const () as usize,
+                pat_trk_remove_notification_type as *const () as usize,
+                pat_trk_clone as *const () as usize,
+                pat_trk_play_ex as *const () as usize,
+                pat_trk_get_param_ex as *const () as usize,
+                pat_trk_set_param_ex as *const () as usize,
+                pat_trk_compose as *const () as usize,
+                pat_trk_join as *const () as usize,
+            ])
+        })
+        .as_ptr()
+}
+
+fn pat_ps_vtbl() -> *const usize {
+    PAT_PS_VTBL
+        .get_or_init(|| {
+            register_vtable([
+                pat_ps_qi as *const () as usize,
+                pat_ps_add_ref as *const () as usize,
+                pat_ps_release as *const () as usize,
+                pat_ps_get_class_id as *const () as usize,
+                pat_ps_is_dirty as *const () as usize,
+                pat_ps_load as *const () as usize,
+                pat_ps_save as *const () as usize,
+                pat_ps_get_size_max as *const () as usize,
+            ])
+        })
+        .as_ptr()
+}
+
+fn alloc_pattern_track_obj() -> *mut DmPatternTrackObj {
+    Box::into_raw(Box::new(DmPatternTrackObj {
         vtbl_pat: pat_vtbl(),
+        vtbl_track: pat_trk_vtbl(),
+        vtbl_persist: pat_ps_vtbl(),
         refs: AtomicU32::new(1),
-        inner_track: trk,
-    }));
+        state: Mutex::new(DmTrackState {
+            clsid: CLSID_DirectMusicPatternTrack,
+            meta: DmObjMeta::new(CLSID_DirectMusicPatternTrack),
+            tempo_bpm: 120.0,
+            time_sig: DmusTimeSignature {
+                mt_time: 0,
+                b_beats_per_measure: 4,
+                b_beat: 4,
+                w_grids_per_beat: 4,
+            },
+            notifications: Vec::new(),
+            downloaded: false,
+            raw_params: Vec::new(),
+        }),
+    }))
+}
+
+unsafe fn create_pattern_track_qi(riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    let obj = alloc_pattern_track_obj();
     let qhr = pat_qi(obj, riid, ppv);
     pat_release(obj);
     qhr
+}
+
+unsafe fn pat_from_trk(p: *mut c_void) -> *mut DmPatternTrackObj {
+    (p as *mut u8).sub(std::mem::offset_of!(DmPatternTrackObj, vtbl_track)) as *mut DmPatternTrackObj
+}
+
+unsafe fn pat_from_ps(p: *mut c_void) -> *mut DmPatternTrackObj {
+    (p as *mut u8).sub(std::mem::offset_of!(DmPatternTrackObj, vtbl_persist)) as *mut DmPatternTrackObj
 }
 
 unsafe extern "win64" fn pat_qi(this: *mut DmPatternTrackObj, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
@@ -411,8 +478,14 @@ unsafe extern "win64" fn pat_qi(this: *mut DmPatternTrackObj, riid: *const Guid,
         pat_add_ref(this);
         ptr::write_unaligned(ppv, this as *mut c_void);
         S_OK
-    } else if iid == IID_IDirectMusicTrack || iid == IID_IDirectMusicTrack8 || iid == IID_IPersist || iid == IID_IPersistStream {
-        crate::com::com_call_qi((*this).inner_track, riid, ppv)
+    } else if iid == IID_IDirectMusicTrack || iid == IID_IDirectMusicTrack8 {
+        pat_add_ref(this);
+        ptr::write_unaligned(ppv, &mut (*this).vtbl_track as *mut *const usize as *mut c_void);
+        S_OK
+    } else if iid == IID_IPersist || iid == IID_IPersistStream {
+        pat_add_ref(this);
+        ptr::write_unaligned(ppv, &mut (*this).vtbl_persist as *mut *const usize as *mut c_void);
+        S_OK
     } else {
         E_NOINTERFACE
     }
@@ -454,6 +527,242 @@ unsafe extern "win64" fn pat_set_pattern_by_name(
     if !pdw_length.is_null() {
         ptr::write_unaligned(pdw_length, (DMUS_PPQ * 4) as u32);
     }
+    S_OK
+}
+
+// IDirectMusicTrack8 thunks on DmPatternTrackObj
+unsafe extern "win64" fn pat_trk_qi(t: *mut c_void, r: *const Guid, p: *mut *mut c_void) -> HRESULT {
+    if t.is_null() { E_INVALIDARG } else { pat_qi(pat_from_trk(t), r, p) }
+}
+unsafe extern "win64" fn pat_trk_add_ref(t: *mut c_void) -> u32 {
+    if t.is_null() { 0 } else { pat_add_ref(pat_from_trk(t)) }
+}
+unsafe extern "win64" fn pat_trk_release(t: *mut c_void) -> u32 {
+    if t.is_null() { 0 } else { pat_release(pat_from_trk(t)) }
+}
+unsafe extern "win64" fn pat_trk_init(t: *mut c_void, _seg: *mut c_void) -> HRESULT {
+    if t.is_null() { E_INVALIDARG } else { S_OK }
+}
+unsafe extern "win64" fn pat_trk_init_play(
+    t: *mut c_void,
+    _ss: *mut c_void,
+    _perf: *mut c_void,
+    pp_state: *mut *mut c_void,
+    _vtid: u32,
+    _flags: u32,
+) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    if !pp_state.is_null() {
+        ptr::write_unaligned(pp_state, Box::into_raw(Box::new(0u64)) as *mut c_void);
+    }
+    S_OK
+}
+unsafe extern "win64" fn pat_trk_end_play(t: *mut c_void, p_state: *mut c_void) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    if !p_state.is_null() {
+        drop(Box::from_raw(p_state as *mut u64));
+    }
+    S_OK
+}
+unsafe extern "win64" fn pat_trk_play(
+    t: *mut c_void,
+    _st: *mut c_void,
+    _start: i32,
+    _end: i32,
+    _off: i32,
+    _flags: u32,
+    _perf: *mut c_void,
+    _ss: *mut c_void,
+    _vid: u32,
+) -> HRESULT {
+    if t.is_null() { E_INVALIDARG } else { DMUS_S_END }
+}
+unsafe extern "win64" fn pat_trk_get_param(
+    t: *mut c_void,
+    rguid: *const Guid,
+    _mt_time: i32,
+    pmt_next: *mut i32,
+    p_param: *mut c_void,
+) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    let Some(g) = read_guid(rguid) else { return E_POINTER; };
+    if p_param.is_null() { return E_POINTER; }
+    if !pmt_next.is_null() { ptr::write_unaligned(pmt_next, 0); }
+    let obj = pat_from_trk(t);
+    let st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, bytes)) = st.raw_params.iter().find(|(k, _)| *k == g) {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), p_param as *mut u8, bytes.len());
+        return S_OK;
+    }
+    DMUS_E_GET_UNSUPPORTED
+}
+unsafe extern "win64" fn pat_trk_set_param(
+    t: *mut c_void,
+    rguid: *const Guid,
+    _mt_time: i32,
+    _p_param: *mut c_void,
+) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    let Some(g) = read_guid(rguid) else { return E_POINTER; };
+    let obj = pat_from_trk(t);
+    let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+    if g == GUID_Download || g == GUID_DownloadToAudioPath {
+        st.downloaded = true;
+        return S_OK;
+    }
+    if g == GUID_Unload || g == GUID_UnloadFromAudioPath {
+        st.downloaded = false;
+        return S_OK;
+    }
+    DMUS_E_SET_UNSUPPORTED
+}
+unsafe extern "win64" fn pat_trk_is_param_supported(t: *mut c_void, rguid: *const Guid) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    let Some(g) = read_guid(rguid) else { return E_POINTER; };
+    if g == GUID_Download || g == GUID_Unload || g == GUID_DownloadToAudioPath || g == GUID_UnloadFromAudioPath {
+        S_OK
+    } else {
+        DMUS_E_TYPE_UNSUPPORTED
+    }
+}
+unsafe extern "win64" fn pat_trk_add_notification_type(t: *mut c_void, rguid: *const Guid) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    let Some(g) = read_guid(rguid) else { return E_POINTER; };
+    let obj = pat_from_trk(t);
+    let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.notifications.contains(&g) { st.notifications.push(g); }
+    S_OK
+}
+unsafe extern "win64" fn pat_trk_remove_notification_type(t: *mut c_void, rguid: *const Guid) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    let Some(g) = read_guid(rguid) else { return E_POINTER; };
+    let obj = pat_from_trk(t);
+    let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+    st.notifications.retain(|x| *x != g);
+    S_OK
+}
+unsafe extern "win64" fn pat_trk_clone(
+    t: *mut c_void,
+    _mt_start: i32,
+    _mt_end: i32,
+    pp_track: *mut *mut c_void,
+) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    if pp_track.is_null() { return E_POINTER; }
+    write_null_out(pp_track);
+    let src = pat_from_trk(t);
+    let (tempo, time_sig, raw_data, notifications) = {
+        let st = (*src).state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.tempo_bpm, st.time_sig, st.meta.raw_data.clone(), st.notifications.clone())
+    };
+    let cloned = alloc_pattern_track_obj();
+    {
+        let mut dst = (*cloned).state.lock().unwrap_or_else(|e| e.into_inner());
+        dst.tempo_bpm = tempo;
+        dst.time_sig = time_sig;
+        dst.meta.raw_data = raw_data;
+        dst.notifications = notifications;
+    }
+    let hr = pat_qi(cloned, &IID_IDirectMusicTrack, pp_track);
+    pat_release(cloned);
+    hr
+}
+unsafe extern "win64" fn pat_trk_play_ex(
+    t: *mut c_void,
+    _st: *mut c_void,
+    _rt_start: i64,
+    _rt_end: i64,
+    _rt_off: i64,
+    _flags: u32,
+    _perf: *mut c_void,
+    _ss: *mut c_void,
+    _vid: u32,
+) -> HRESULT {
+    if t.is_null() { E_INVALIDARG } else { DMUS_S_END }
+}
+unsafe extern "win64" fn pat_trk_get_param_ex(
+    t: *mut c_void,
+    rguid: *const Guid,
+    rt_time: i64,
+    prt_next: *mut i64,
+    p_param: *mut c_void,
+    _st: *mut c_void,
+    _flags: u32,
+) -> HRESULT {
+    let mut next_mt = 0i32;
+    let hr = pat_trk_get_param(t, rguid, rt_time as i32, &mut next_mt, p_param);
+    if !prt_next.is_null() { ptr::write_unaligned(prt_next, next_mt as i64); }
+    hr
+}
+unsafe extern "win64" fn pat_trk_set_param_ex(
+    t: *mut c_void,
+    rguid: *const Guid,
+    rt_time: i64,
+    p_param: *mut c_void,
+    _st: *mut c_void,
+    _flags: u32,
+) -> HRESULT {
+    pat_trk_set_param(t, rguid, rt_time as i32, p_param)
+}
+unsafe extern "win64" fn pat_trk_compose(
+    t: *mut c_void,
+    _ctx: *mut c_void,
+    _group: u32,
+    pp_res: *mut *mut c_void,
+) -> HRESULT {
+    pat_trk_clone(t, 0, 0, pp_res)
+}
+unsafe extern "win64" fn pat_trk_join(
+    t: *mut c_void,
+    _new_trk: *mut c_void,
+    _mt_join: i32,
+    _ctx: *mut c_void,
+    _group: u32,
+    pp_res: *mut *mut c_void,
+) -> HRESULT {
+    pat_trk_clone(t, 0, 0, pp_res)
+}
+
+// IPersistStream thunks on DmPatternTrackObj
+unsafe extern "win64" fn pat_ps_qi(t: *mut c_void, r: *const Guid, p: *mut *mut c_void) -> HRESULT {
+    if t.is_null() { E_INVALIDARG } else { pat_qi(pat_from_ps(t), r, p) }
+}
+unsafe extern "win64" fn pat_ps_add_ref(t: *mut c_void) -> u32 {
+    if t.is_null() { 0 } else { pat_add_ref(pat_from_ps(t)) }
+}
+unsafe extern "win64" fn pat_ps_release(t: *mut c_void) -> u32 {
+    if t.is_null() { 0 } else { pat_release(pat_from_ps(t)) }
+}
+unsafe extern "win64" fn pat_ps_get_class_id(t: *mut c_void, p: *mut Guid) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    if p.is_null() { return E_POINTER; }
+    write_guid(p, CLSID_DirectMusicPatternTrack);
+    S_OK
+}
+unsafe extern "win64" fn pat_ps_is_dirty(t: *mut c_void) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    if (*pat_from_ps(t)).state.lock().unwrap_or_else(|e| e.into_inner()).meta.dirty { S_OK } else { S_FALSE }
+}
+unsafe extern "win64" fn pat_ps_load(t: *mut c_void, stm: *mut c_void) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    let data = match read_istream_all(stm) { Ok(d) => d, Err(hr) => return hr };
+    (*pat_from_ps(t)).state.lock().unwrap_or_else(|e| e.into_inner()).meta.apply_loaded_bytes(data);
+    S_OK
+}
+unsafe extern "win64" fn pat_ps_save(t: *mut c_void, stm: *mut c_void, clear: i32) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    let bytes = {
+        let mut st = (*pat_from_ps(t)).state.lock().unwrap_or_else(|e| e.into_inner());
+        if clear != 0 { st.meta.dirty = false; }
+        st.meta.raw_data.clone()
+    };
+    write_istream_all(stm, &bytes)
+}
+unsafe extern "win64" fn pat_ps_get_size_max(t: *mut c_void, pcb: *mut u64) -> HRESULT {
+    if t.is_null() { return E_INVALIDARG; }
+    if pcb.is_null() { return E_POINTER; }
+    let sz = (*pat_from_ps(t)).state.lock().unwrap_or_else(|e| e.into_inner()).meta.raw_data.len() as u64;
+    ptr::write_unaligned(pcb, sz);
     S_OK
 }
 
@@ -545,7 +854,40 @@ mod tests {
             assert_eq!(call_slot(pat, 3, 0, &mut seg as *mut *mut c_void as u64, 0, 0, 0, 0, 0) as HRESULT, S_OK);
             assert!(!seg.is_null());
             com_call_release(seg);
+
+            // Verify COM identity & symmetry across PatternTrack, Track8, IPersistStream, and IUnknown
+            let mut trk: *mut c_void = ptr::null_mut();
+            let mut ps: *mut c_void = ptr::null_mut();
+            let mut unk_from_pat: *mut c_void = ptr::null_mut();
+            let mut unk_from_trk: *mut c_void = ptr::null_mut();
+            let mut unk_from_ps: *mut c_void = ptr::null_mut();
+            let mut pat_from_trk_qi: *mut c_void = ptr::null_mut();
+            assert_eq!(crate::com::com_call_qi(pat, &IID_IDirectMusicTrack8, &mut trk), S_OK);
+            assert_eq!(crate::com::com_call_qi(trk, &IID_IPersistStream, &mut ps), S_OK);
+            assert_eq!(crate::com::com_call_qi(pat, &IID_IUnknown, &mut unk_from_pat), S_OK);
+            assert_eq!(crate::com::com_call_qi(trk, &IID_IUnknown, &mut unk_from_trk), S_OK);
+            assert_eq!(crate::com::com_call_qi(ps, &IID_IUnknown, &mut unk_from_ps), S_OK);
+            assert_eq!(crate::com::com_call_qi(trk, &IID_IDirectMusicPatternTrack, &mut pat_from_trk_qi), S_OK);
+            assert_eq!(unk_from_pat, unk_from_trk);
+            assert_eq!(unk_from_pat, unk_from_ps);
+            assert_eq!(pat, pat_from_trk_qi);
+            com_call_release(pat_from_trk_qi);
+            com_call_release(unk_from_ps);
+            com_call_release(unk_from_trk);
+            com_call_release(unk_from_pat);
+            com_call_release(ps);
+            com_call_release(trk);
             com_call_release(pat);
+
+            // Also verify creating CLSID_DirectMusicPatternTrack directly for IID_IDirectMusicTrack8
+            // preserves IID_IDirectMusicPatternTrack reachability.
+            let mut trk2: *mut c_void = ptr::null_mut();
+            assert_eq!(create_pattern_track_qi(&IID_IDirectMusicTrack8, &mut trk2), S_OK);
+            let mut pat2: *mut c_void = ptr::null_mut();
+            assert_eq!(crate::com::com_call_qi(trk2, &IID_IDirectMusicPatternTrack, &mut pat2), S_OK);
+            assert!(!pat2.is_null());
+            com_call_release(pat2);
+            com_call_release(trk2);
         }
     }
 }

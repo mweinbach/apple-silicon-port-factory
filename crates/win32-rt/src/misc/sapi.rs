@@ -1961,14 +1961,12 @@ unsafe extern "win64" fn v_speak(
             });
         }
         let os = st.output_stream.as_ref().map(|p| p.as_ptr());
-        if let Some(p) = os {
-            crate::com::com_call_add_ref(p);
-        }
         (sn, os, st.notify_event, st.complete_event)
     };
 
-    // If an output stream is attached, write minimal silent PCM frames proportional to text length
+    // If an output stream is attached, retain it outside the mutex and write minimal silent PCM frames.
     if let Some(os) = out_stream_raw {
+        crate::com::com_call_add_ref(os);
         if text_len > 0 {
             let pcm_bytes = vec![0u8; (text_len.min(256)) * 64];
             let mut written = 0u32;

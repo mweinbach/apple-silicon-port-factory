@@ -288,14 +288,15 @@ unsafe fn mod_prepare(user: usize, lp_hdr: *mut MidiHdr, size: usize) -> u32 {
     if lp_hdr.is_null() || size < MIDIHDR_MIN_SIZE {
         return MMSYSERR_INVALPARAM;
     }
-    let mut hdr = std::ptr::read_unaligned(lp_hdr);
-    if hdr.lp_data.is_null() {
+    let lp_data = std::ptr::read_unaligned(std::ptr::addr_of!((*lp_hdr).lp_data));
+    if lp_data.is_null() {
         return MMSYSERR_INVALPARAM;
     }
-    if (hdr.dw_flags & MHDR_PREPARED) == 0 {
-        hdr.dw_flags |= MHDR_PREPARED;
-        hdr.dw_flags &= !(MHDR_DONE | MHDR_INQUEUE);
-        std::ptr::write_unaligned(lp_hdr, hdr);
+    let mut flags = std::ptr::read_unaligned(std::ptr::addr_of!((*lp_hdr).dw_flags));
+    if (flags & MHDR_PREPARED) == 0 {
+        flags |= MHDR_PREPARED;
+        flags &= !(MHDR_DONE | MHDR_INQUEUE);
+        std::ptr::write_unaligned(std::ptr::addr_of_mut!((*lp_hdr).dw_flags), flags);
     }
     MMSYSERR_NOERROR
 }
@@ -310,18 +311,19 @@ unsafe fn mod_unprepare(user: usize, lp_hdr: *mut MidiHdr, size: usize) -> u32 {
     if lp_hdr.is_null() || size < MIDIHDR_MIN_SIZE {
         return MMSYSERR_INVALPARAM;
     }
-    let mut hdr = std::ptr::read_unaligned(lp_hdr);
-    if hdr.lp_data.is_null() {
+    let lp_data = std::ptr::read_unaligned(std::ptr::addr_of!((*lp_hdr).lp_data));
+    if lp_data.is_null() {
         return MMSYSERR_INVALPARAM;
     }
-    if (hdr.dw_flags & MHDR_PREPARED) == 0 {
+    let mut flags = std::ptr::read_unaligned(std::ptr::addr_of!((*lp_hdr).dw_flags));
+    if (flags & MHDR_PREPARED) == 0 {
         return MMSYSERR_NOERROR;
     }
-    if (hdr.dw_flags & MHDR_INQUEUE) != 0 {
+    if (flags & MHDR_INQUEUE) != 0 {
         return MIDIERR_STILLPLAYING;
     }
-    hdr.dw_flags &= !MHDR_PREPARED;
-    std::ptr::write_unaligned(lp_hdr, hdr);
+    flags &= !MHDR_PREPARED;
+    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*lp_hdr).dw_flags), flags);
     MMSYSERR_NOERROR
 }
 
@@ -329,25 +331,26 @@ unsafe fn mod_long_data(user: usize, lp_hdr: *mut MidiHdr, size: usize) -> u32 {
     if lp_hdr.is_null() || size < MIDIHDR_MIN_SIZE {
         return MMSYSERR_INVALPARAM;
     }
-    let mut hdr = std::ptr::read_unaligned(lp_hdr);
-    if (hdr.dw_flags & MHDR_PREPARED) == 0 {
+    let mut flags = std::ptr::read_unaligned(std::ptr::addr_of!((*lp_hdr).dw_flags));
+    if (flags & MHDR_PREPARED) == 0 {
         return MIDIERR_UNPREPARED;
     }
-    if (hdr.dw_flags & MHDR_INQUEUE) != 0 {
+    if (flags & MHDR_INQUEUE) != 0 {
         return MIDIERR_STILLPLAYING;
     }
+    let buf_len = std::ptr::read_unaligned(std::ptr::addr_of!((*lp_hdr).dw_buffer_length));
     let notify = {
         let mut map = instances().lock().unwrap_or_else(|e| e.into_inner());
         let Some(inst) = map.get_mut(&user) else {
             return MMSYSERR_ERROR;
         };
         inst.running_status = 0;
-        inst.sysex_bytes_sent = inst.sysex_bytes_sent.saturating_add(hdr.dw_buffer_length as u64);
+        inst.sysex_bytes_sent = inst.sysex_bytes_sent.saturating_add(buf_len as u64);
         (inst.callback, inst.cb_type, inst.h_midi, inst.instance)
     };
-    hdr.dw_flags &= !MHDR_INQUEUE;
-    hdr.dw_flags |= MHDR_DONE;
-    std::ptr::write_unaligned(lp_hdr, hdr);
+    flags &= !MHDR_INQUEUE;
+    flags |= MHDR_DONE;
+    std::ptr::write_unaligned(std::ptr::addr_of_mut!((*lp_hdr).dw_flags), flags);
     notify_client(notify.0, notify.1, notify.2, MOM_DONE, notify.3, lp_hdr as usize, 0);
     MMSYSERR_NOERROR
 }
@@ -549,6 +552,32 @@ mod tests {
             assert_eq!(
                 modMessage(0, MODM_UNPREPARE, user, &mut hdr as *mut MidiHdr as usize, hdr_sz),
                 MMSYSERR_NOERROR
+            );
+
+            // Short legacy MIDIHDR (exact MIDIHDR_MIN_SIZE = 44 bytes) must not touch trailing bytes
+            let mut short_buf = [0xA5u8; std::mem::size_of::<MidiHdr>()];
+            short_buf[..MIDIHDR_MIN_SIZE].fill(0);
+            let short_ptr = short_buf.as_mut_ptr() as *mut MidiHdr;
+            std::ptr::write_unaligned(std::ptr::addr_of_mut!((*short_ptr).lp_data), sysex.as_mut_ptr());
+            std::ptr::write_unaligned(
+                std::ptr::addr_of_mut!((*short_ptr).dw_buffer_length),
+                sysex.len() as u32,
+            );
+            assert_eq!(
+                modMessage(0, MODM_PREPARE, user, short_ptr as usize, MIDIHDR_MIN_SIZE),
+                MMSYSERR_NOERROR
+            );
+            assert_eq!(
+                modMessage(0, MODM_LONGDATA, user, short_ptr as usize, MIDIHDR_MIN_SIZE),
+                MMSYSERR_NOERROR
+            );
+            assert_eq!(
+                modMessage(0, MODM_UNPREPARE, user, short_ptr as usize, MIDIHDR_MIN_SIZE),
+                MMSYSERR_NOERROR
+            );
+            assert!(
+                short_buf[MIDIHDR_MIN_SIZE..].iter().all(|&b| b == 0xA5),
+                "bytes past MIDIHDR_MIN_SIZE must remain untouched"
             );
 
             // Volume set/get
