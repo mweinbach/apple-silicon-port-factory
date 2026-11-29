@@ -2979,8 +2979,24 @@ fn mp4_length_prefixed_passthrough_extracts_avcc_and_hvcc() {
 
         // 2. HEVC: length-prefixed VPS/SPS/PPS/IDR passthrough (no seq header) must emit `hvcC`,
         // preserve payload bytes verbatim, and record the IRAP frame in `stss`.
-        let vps: [u8; 6] = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF]; // type 32
-        let hsps: [u8; 6] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00]; // type 33
+        let vps = make_test_hevc_vps(0, 0, 1, 0x6000_0000, [0x90, 0, 0, 0, 0, 0], 120, 0, 1);
+        let hsps = make_test_hevc_sps(
+            0,
+            0,
+            1,
+            0x6000_0000,
+            [0x90, 0, 0, 0, 0, 0],
+            120,
+            0,
+            1,
+            1,
+            128,
+            96,
+            false,
+            0,
+            0,
+            false,
+        );
         let hpps: [u8; 4] = [0x44, 0x01, 0xC1, 0x73]; // type 34
         let hidr: [u8; 6] = [0x26, 0x01, 0xAF, 0x01, 0x02, 0x03]; // type 19 (IDR_W_RADL)
         let htrail: [u8; 5] = [0x02, 0x01, 0xD0, 0x01, 0x02]; // type 1 (TRAIL_R)
@@ -3068,11 +3084,27 @@ fn mp4_passthrough_preserves_decoder_config_from_input_media_type() {
         h264_seq.extend_from_slice(&[0, 0, 0, 1]);
         h264_seq.extend_from_slice(&pps);
 
-        let vps: [u8; 6] = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
-        let hsps: [u8; 6] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00];
+        let vps = make_test_hevc_vps(0, 0, 1, 0x6000_0000, [0x90, 0, 0, 0, 0, 0], 120, 0, 1);
+        let hsps = make_test_hevc_sps(
+            0,
+            0,
+            1,
+            0x6000_0000,
+            [0x90, 0, 0, 0, 0, 0],
+            120,
+            0,
+            1,
+            1,
+            128,
+            96,
+            false,
+            0,
+            0,
+            false,
+        );
         let hpps: [u8; 4] = [0x44, 0x01, 0xC1, 0x73];
         let mut hevc_seq = Vec::new();
-        for nal in [&vps[..], &hsps[..], &hpps[..]] {
+        for nal in [vps.as_slice(), hsps.as_slice(), &hpps[..]] {
             hevc_seq.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             hevc_seq.extend_from_slice(nal);
         }
@@ -3309,19 +3341,35 @@ fn avi_annex_b_passthrough_prepends_out_of_band_param_sets_on_keyframes() {
         );
 
         // 2. HEVC AVI with raw `hvcC` supplied via SetInputMediaType and Annex-B slice samples.
-        let vps: [u8; 6] = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
-        let hsps: [u8; 6] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00];
+        let vps = make_test_hevc_vps(0, 0, 1, 0x6000_0000, [0x90, 0, 0, 0, 0, 0], 120, 0, 1);
+        let hsps = make_test_hevc_sps(
+            0,
+            0,
+            1,
+            0x6000_0000,
+            [0x90, 0, 0, 0, 0, 0],
+            120,
+            0,
+            1,
+            1,
+            128,
+            96,
+            false,
+            0,
+            0,
+            false,
+        );
         let hpps: [u8; 4] = [0x44, 0x01, 0xC1, 0x73];
         let hvcc = super::muxer::build_hvcc_from_param_sets(
-            &[vps.to_vec()],
-            &[hsps.to_vec()],
+            &[vps.clone()],
+            &[hsps.clone()],
             &[hpps.to_vec()],
         )
         .expect("valid hvcC");
         let hidr = vec![0u8, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01, 0x02, 0x03];
         let htrail = vec![0u8, 0, 0, 1, 0x02, 0x01, 0xD0, 0x01, 0x02];
         let mut expected_hevc_kf = Vec::new();
-        for ps in [&vps[..], &hsps[..], &hpps[..]] {
+        for ps in [vps.as_slice(), hsps.as_slice(), &hpps[..]] {
             expected_hevc_kf.extend_from_slice(&[0, 0, 0, 1]);
             expected_hevc_kf.extend_from_slice(ps);
         }
@@ -3370,5 +3418,333 @@ fn avi_annex_b_passthrough_prepends_out_of_band_param_sets_on_keyframes() {
             chunks2[1], htrail,
             "non-keyframe Annex-B HEVC AVI sample must stay unchanged"
         );
+    }
+}
+
+struct TestBitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits_in_cur: u8,
+}
+
+impl TestBitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            cur: 0,
+            bits_in_cur: 0,
+        }
+    }
+
+    fn write_bits(&mut self, val: u32, n: u8) {
+        for i in (0..n).rev() {
+            let bit = ((val >> i) & 1) as u8;
+            self.cur = (self.cur << 1) | bit;
+            self.bits_in_cur += 1;
+            if self.bits_in_cur == 8 {
+                self.bytes.push(self.cur);
+                self.cur = 0;
+                self.bits_in_cur = 0;
+            }
+        }
+    }
+
+    fn write_ue(&mut self, val: u32) {
+        let code_num = (val as u64) + 1;
+        let bits = 64 - code_num.leading_zeros() as u8;
+        let leading_zeros = bits - 1;
+        self.write_bits(0, leading_zeros);
+        self.write_bits(code_num as u32, bits);
+    }
+
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        self.write_bits(1, 1); // rbsp_stop_one_bit
+        if self.bits_in_cur > 0 {
+            self.cur <<= 8 - self.bits_in_cur;
+            self.bytes.push(self.cur);
+        }
+        self.bytes
+    }
+}
+
+fn rbsp_to_hevc_nal(nal_type: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut nal = Vec::with_capacity(2 + rbsp.len() + 8);
+    nal.push((nal_type & 0x3F) << 1);
+    nal.push(0x01); // nuh_layer_id=0, nuh_temporal_id_plus1=1
+    let mut zeros = 0u8;
+    for &b in rbsp {
+        if zeros >= 2 && b <= 0x03 {
+            nal.push(0x03); // emulation_prevention_three_byte
+            zeros = 0;
+        }
+        nal.push(b);
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    nal
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_test_hevc_ptl(
+    bw: &mut TestBitWriter,
+    profile_space: u8,
+    tier_flag: u8,
+    profile_idc: u8,
+    compat_flags: u32,
+    constraint_flags: [u8; 6],
+    level_idc: u8,
+    max_sub_layers_minus1: u8,
+    include_sub_layer_entries: bool,
+) {
+    bw.write_bits(profile_space as u32, 2);
+    bw.write_bits(tier_flag as u32, 1);
+    bw.write_bits(profile_idc as u32, 5);
+    bw.write_bits(compat_flags, 32);
+    for b in constraint_flags {
+        bw.write_bits(b as u32, 8);
+    }
+    bw.write_bits(level_idc as u32, 8);
+    for _ in 0..max_sub_layers_minus1 {
+        let p = u32::from(include_sub_layer_entries);
+        bw.write_bits(p, 1); // sub_layer_profile_present_flag
+        bw.write_bits(p, 1); // sub_layer_level_present_flag
+    }
+    if max_sub_layers_minus1 > 0 {
+        for _ in max_sub_layers_minus1..8 {
+            bw.write_bits(0, 2); // reserved_zero_2bits
+        }
+    }
+    if include_sub_layer_entries {
+        for _ in 0..max_sub_layers_minus1 {
+            // 88-bit sub_layer profile + 8-bit sub_layer_level_idc
+            bw.write_bits(profile_idc as u32, 8);
+            bw.write_bits(compat_flags, 32);
+            for b in constraint_flags {
+                bw.write_bits(b as u32, 8);
+            }
+            bw.write_bits(level_idc.saturating_sub(3) as u32, 8);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_test_hevc_vps(
+    profile_space: u8,
+    tier_flag: u8,
+    profile_idc: u8,
+    compat_flags: u32,
+    constraint_flags: [u8; 6],
+    level_idc: u8,
+    max_sub_layers_minus1: u8,
+    temporal_id_nested: u8,
+) -> Vec<u8> {
+    let mut bw = TestBitWriter::new();
+    bw.write_bits(0, 4); // vps_video_parameter_set_id
+    bw.write_bits(3, 2); // base_layer_internal + base_layer_available
+    bw.write_bits(0, 6); // vps_max_layers_minus1
+    bw.write_bits(max_sub_layers_minus1 as u32, 3);
+    bw.write_bits(temporal_id_nested as u32, 1);
+    bw.write_bits(0xFFFF, 16); // vps_reserved_0xffff_16bits
+    write_test_hevc_ptl(
+        &mut bw,
+        profile_space,
+        tier_flag,
+        profile_idc,
+        compat_flags,
+        constraint_flags,
+        level_idc,
+        max_sub_layers_minus1,
+        false,
+    );
+    rbsp_to_hevc_nal(32, &bw.finish_rbsp())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_test_hevc_sps(
+    profile_space: u8,
+    tier_flag: u8,
+    profile_idc: u8,
+    compat_flags: u32,
+    constraint_flags: [u8; 6],
+    level_idc: u8,
+    max_sub_layers_minus1: u8,
+    temporal_id_nested: u8,
+    chroma_format_idc: u32,
+    width: u32,
+    height: u32,
+    conformance_window: bool,
+    bit_depth_luma_minus8: u32,
+    bit_depth_chroma_minus8: u32,
+    include_sub_layer_entries: bool,
+) -> Vec<u8> {
+    let mut bw = TestBitWriter::new();
+    bw.write_bits(0, 4); // sps_video_parameter_set_id
+    bw.write_bits(max_sub_layers_minus1 as u32, 3);
+    bw.write_bits(temporal_id_nested as u32, 1);
+    write_test_hevc_ptl(
+        &mut bw,
+        profile_space,
+        tier_flag,
+        profile_idc,
+        compat_flags,
+        constraint_flags,
+        level_idc,
+        max_sub_layers_minus1,
+        include_sub_layer_entries,
+    );
+    bw.write_ue(0); // sps_seq_parameter_set_id
+    bw.write_ue(chroma_format_idc);
+    if chroma_format_idc == 3 {
+        bw.write_bits(0, 1); // separate_colour_plane_flag
+    }
+    bw.write_ue(width);
+    bw.write_ue(height);
+    if conformance_window {
+        bw.write_bits(1, 1);
+        bw.write_ue(0);
+        bw.write_ue(0);
+        bw.write_ue(0);
+        bw.write_ue(4); // crop 8px bottom (e.g. 1088 -> 1080)
+    } else {
+        bw.write_bits(0, 1);
+    }
+    bw.write_ue(bit_depth_luma_minus8);
+    bw.write_ue(bit_depth_chroma_minus8);
+    bw.write_ue(4); // log2_max_pic_order_cnt_lsb_minus4
+    rbsp_to_hevc_nal(33, &bw.finish_rbsp())
+}
+
+#[test]
+fn mp4_hevc_hvcc_derives_profile_tier_level_depth_chroma_and_layers() {
+    // 1. Main 10, High Tier, Level 5.1 (153), 10-bit 4:2:0, 3 temporal layers, non-nested,
+    //    with sub-layer PTL entries, conformance crop window, and emulation prevention bytes.
+    let cflags_m10 = [0xB0, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let vps_m10 = make_test_hevc_vps(0, 1, 2, 0x2000_0000, cflags_m10, 153, 2, 0);
+    let sps_m10 = make_test_hevc_sps(
+        0,
+        1,
+        2,
+        0x2000_0000,
+        cflags_m10,
+        153,
+        2,
+        0,
+        1,    // 4:2:0
+        3840, // 4K
+        2160,
+        true, // conformance window present
+        2,    // 10-bit luma
+        2,    // 10-bit chroma
+        true, // sub-layer profile+level entries present
+    );
+    // Confirm emulation prevention bytes (`00 00 03`) were actually exercised in the NAL!
+    assert!(
+        sps_m10.windows(3).any(|w| w == [0x00, 0x00, 0x03]),
+        "test SPS should exercise 00 00 03 emulation prevention removal"
+    );
+    let pps: Vec<u8> = vec![0x44, 0x01, 0xC1, 0x73];
+    let hvcc_m10 =
+        super::muxer::build_hvcc_from_param_sets(&[vps_m10], &[sps_m10], &[pps.clone()])
+            .expect("Main10 hvcC");
+    assert_eq!(hvcc_m10[0], 1); // configurationVersion
+    assert_eq!(hvcc_m10[1], (1 << 5) | 2); // space=0, tier=1 (High), profile_idc=2 (Main 10)
+    assert_eq!(
+        u32::from_be_bytes(hvcc_m10[2..6].try_into().unwrap()),
+        0x2000_0000
+    );
+    assert_eq!(&hvcc_m10[6..12], &cflags_m10);
+    assert_eq!(hvcc_m10[12], 153); // Level 5.1
+    assert_eq!(hvcc_m10[16] & 0x03, 1); // chromaFormat = 4:2:0
+    assert_eq!(hvcc_m10[17] & 0x07, 2); // bitDepthLumaMinus8 = 2 (10-bit)
+    assert_eq!(hvcc_m10[18] & 0x07, 2); // bitDepthChromaMinus8 = 2 (10-bit)
+    assert_eq!((hvcc_m10[21] >> 3) & 0x07, 3); // numTemporalLayers = 3
+    assert_eq!((hvcc_m10[21] >> 2) & 0x01, 0); // temporalIdNested = 0
+    assert_eq!(hvcc_m10[21] & 0x03, 3); // lengthSizeMinusOne = 3 (4-byte NAL len)
+
+    // 2. Main 4:2:2 12-bit (RExt profile_idc=4), Main Tier, Level 5.2 (156), 1 temporal layer, nested.
+    let cflags_rext = [0x90, 0x20, 0x00, 0x00, 0x00, 0x00];
+    let sps_422_12 = make_test_hevc_sps(
+        0,
+        0,
+        4,
+        0x0800_0000,
+        cflags_rext,
+        156,
+        0,
+        1,
+        2, // 4:2:2
+        1920,
+        1088,
+        true,
+        4, // 12-bit luma
+        4, // 12-bit chroma
+        false,
+    );
+    let hvcc_422 =
+        super::muxer::build_hvcc_from_param_sets(&[], &[sps_422_12], &[pps]).expect("RExt hvcC");
+    assert_eq!(hvcc_422[1], 4); // space=0, tier=0, profile_idc=4
+    assert_eq!(
+        u32::from_be_bytes(hvcc_422[2..6].try_into().unwrap()),
+        0x0800_0000
+    );
+    assert_eq!(&hvcc_422[6..12], &cflags_rext);
+    assert_eq!(hvcc_422[12], 156); // Level 5.2
+    assert_eq!(hvcc_422[16] & 0x03, 2); // chromaFormat = 4:2:2
+    assert_eq!(hvcc_422[17] & 0x07, 4); // bitDepthLumaMinus8 = 4 (12-bit)
+    assert_eq!(hvcc_422[18] & 0x07, 4); // bitDepthChromaMinus8 = 4 (12-bit)
+    assert_eq!((hvcc_422[21] >> 3) & 0x07, 1); // numTemporalLayers = 1
+    assert_eq!((hvcc_422[21] >> 2) & 0x01, 1); // temporalIdNested = 1
+
+    // 3. Cross-check against a REAL Apple VideoToolbox HEVC hardware-encoded `hvcC`:
+    //    extract VPS/SPS/PPS from VideoToolbox's `hvcC` and verify every derived header field
+    //    matches VideoToolbox's own `hvcC`!
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let mut enc = super::codecs::AppleVideoEncoder::new(
+            super::codecs::VideoCodec::Hevc,
+            super::codecs::VideoInputFormat::Nv12,
+            128,
+            96,
+            30,
+            1,
+            Some(500_000),
+        )
+        .expect("VideoToolbox HEVC encoder");
+        let nv12 = fill_nv12_frame(128, 96, 42);
+        let _ = enc.encode_frame(&nv12, None, 0, 333_333).unwrap();
+        let _ = enc.flush().unwrap();
+        let vt_hvcc = enc.codec_config().expect("VideoToolbox hvcC");
+        let param_sets = super::muxer::extract_param_sets_from_hvcc(&vt_hvcc);
+        let vps_list: Vec<Vec<u8>> = param_sets
+            .iter()
+            .filter(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 32)
+            .cloned()
+            .collect();
+        let sps_list: Vec<Vec<u8>> = param_sets
+            .iter()
+            .filter(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 33)
+            .cloned()
+            .collect();
+        let pps_list: Vec<Vec<u8>> = param_sets
+            .iter()
+            .filter(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 34)
+            .cloned()
+            .collect();
+        let built = super::muxer::build_hvcc_from_param_sets(&vps_list, &sps_list, &pps_list)
+            .expect("derived hvcC from VideoToolbox param sets");
+        // Profile/tier/level/compatibility/constraint bytes (1..13) must match VideoToolbox exactly!
+        assert_eq!(&built[0..13], &vt_hvcc[0..13]);
+        // Chroma format, luma/chroma bit depths, and temporal layer/nesting/NAL length bytes!
+        assert_eq!(built[16] & 0x03, vt_hvcc[16] & 0x03);
+        assert_eq!(built[17] & 0x07, vt_hvcc[17] & 0x07);
+        assert_eq!(built[18] & 0x07, vt_hvcc[18] & 0x07);
+        assert_eq!((built[21] >> 3) & 0x07, (vt_hvcc[21] >> 3) & 0x07); // numTemporalLayers
+        assert_eq!(built[21] & 0x03, vt_hvcc[21] & 0x03); // lengthSizeMinusOne
+        // When numTemporalLayers == 1, H.265 mandates sps_temporal_id_nesting_flag == 1
+        // (CoreMedia may leave the optional hvcC bit 0 meaning "0 or 1", whereas SPS yields 1).
+        if ((built[21] >> 3) & 0x07) == 1 {
+            assert_eq!((built[21] >> 2) & 0x01, 1);
+        } else {
+            assert_eq!((built[21] >> 2) & 0x01, (vt_hvcc[21] >> 2) & 0x01);
+        }
     }
 }

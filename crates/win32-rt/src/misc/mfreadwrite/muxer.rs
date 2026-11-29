@@ -520,15 +520,279 @@ pub(crate) fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     nals
 }
 
-/// Build an ISO 14496-15 `hvcC` configuration record from raw HEVC VPS/SPS/PPS NAL units.
+/// Strip ITU-T H.264/H.265 emulation prevention bytes (`0x00 0x00 0x03`) to recover raw RBSP.
+fn nal_to_rbsp(nal_payload: &[u8]) -> Vec<u8> {
+    let mut rbsp = Vec::with_capacity(nal_payload.len());
+    let mut zeros = 0u8;
+    for &b in nal_payload {
+        if zeros >= 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp.push(b);
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    rbsp
+}
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn remaining_bits(&self) -> usize {
+        self.data.len().saturating_mul(8).saturating_sub(self.bit_pos)
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        if self.bit_pos >= self.data.len().saturating_mul(8) {
+            return None;
+        }
+        let byte = self.data[self.bit_pos >> 3];
+        let shift = 7 - (self.bit_pos & 7);
+        self.bit_pos += 1;
+        Some(((byte >> shift) & 1) as u32)
+    }
+
+    fn read_bits(&mut self, n: u8) -> Option<u32> {
+        if n > 32 || (n as usize) > self.remaining_bits() {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Some(val)
+    }
+
+    fn skip_bits(&mut self, n: usize) -> Option<()> {
+        if n > self.remaining_bits() {
+            return None;
+        }
+        self.bit_pos += n;
+        Some(())
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut leading_zeros = 0u8;
+        while self.read_bit()? == 0 {
+            leading_zeros += 1;
+            if leading_zeros > 31 {
+                return None;
+            }
+        }
+        if leading_zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(leading_zeros)?;
+        let val = ((1u64 << leading_zeros) - 1) + (suffix as u64);
+        u32::try_from(val).ok()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HevcPtl {
+    profile_space: u8,
+    tier_flag: u8,
+    profile_idc: u8,
+    profile_compatibility_flags: u32,
+    constraint_flags: [u8; 6],
+    level_idc: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HevcSpsInfo {
+    ptl: HevcPtl,
+    num_temporal_layers: u8,
+    temporal_id_nested: u8,
+    chroma_format_idc: u8,
+    bit_depth_luma_minus8: u8,
+    bit_depth_chroma_minus8: u8,
+}
+
+/// Parse ITU-T H.265 Section 7.3.3 `profile_tier_level(1, max_sub_layers_minus1)`.
+fn parse_hevc_ptl(br: &mut BitReader<'_>, max_sub_layers_minus1: u8) -> Option<HevcPtl> {
+    let profile_space = br.read_bits(2)? as u8;
+    let tier_flag = br.read_bits(1)? as u8;
+    let profile_idc = br.read_bits(5)? as u8;
+    let profile_compatibility_flags = br.read_bits(32)?;
+    let mut constraint_flags = [0u8; 6];
+    for b in &mut constraint_flags {
+        *b = br.read_bits(8)? as u8;
+    }
+    let level_idc = br.read_bits(8)? as u8;
+
+    let n_sub = (max_sub_layers_minus1 as usize).min(7);
+    let mut sub_profile_present = [false; 7];
+    let mut sub_level_present = [false; 7];
+    for i in 0..n_sub {
+        sub_profile_present[i] = br.read_bit()? != 0;
+        sub_level_present[i] = br.read_bit()? != 0;
+    }
+    if n_sub > 0 {
+        for _ in n_sub..8 {
+            br.skip_bits(2)?;
+        }
+    }
+    for i in 0..n_sub {
+        if sub_profile_present[i] {
+            br.skip_bits(88)?;
+        }
+        if sub_level_present[i] {
+            br.skip_bits(8)?;
+        }
+    }
+
+    Some(HevcPtl {
+        profile_space,
+        tier_flag,
+        profile_idc,
+        profile_compatibility_flags,
+        constraint_flags,
+        level_idc,
+    })
+}
+
+/// Parse ITU-T H.265 Section 7.3.2.1 VPS NAL unit for PTL and temporal-layer metadata.
+fn parse_hevc_vps(nal: &[u8]) -> Option<(HevcPtl, u8, u8)> {
+    if nal.len() < 3 || ((nal[0] >> 1) & 0x3F) != 32 {
+        return None;
+    }
+    let rbsp = nal_to_rbsp(&nal[2..]);
+    let mut br = BitReader::new(&rbsp);
+    br.skip_bits(4)?; // vps_video_parameter_set_id
+    br.skip_bits(2)?; // vps_base_layer_internal_flag + vps_base_layer_available_flag
+    br.skip_bits(6)?; // vps_max_layers_minus1
+    let max_sub_layers_minus1 = br.read_bits(3)? as u8;
+    let temporal_id_nesting_flag = br.read_bits(1)? as u8;
+    br.skip_bits(16)?; // vps_reserved_0xffff_16bits
+    let ptl = parse_hevc_ptl(&mut br, max_sub_layers_minus1)?;
+    Some((ptl, (max_sub_layers_minus1 + 1).min(7), temporal_id_nesting_flag))
+}
+
+/// Parse ITU-T H.265 Section 7.3.2.2.1 SPS NAL unit for PTL, temporal-layer, chroma, and bit depths.
+fn parse_hevc_sps(nal: &[u8]) -> Option<HevcSpsInfo> {
+    if nal.len() < 3 || ((nal[0] >> 1) & 0x3F) != 33 {
+        return None;
+    }
+    let rbsp = nal_to_rbsp(&nal[2..]);
+    let mut br = BitReader::new(&rbsp);
+    br.skip_bits(4)?; // sps_video_parameter_set_id
+    let max_sub_layers_minus1 = br.read_bits(3)? as u8;
+    let temporal_id_nesting_flag = br.read_bits(1)? as u8;
+    let ptl = parse_hevc_ptl(&mut br, max_sub_layers_minus1)?;
+    let _sps_id = br.read_ue()?;
+    let chroma_format_idc = br.read_ue()?;
+    if chroma_format_idc > 3 {
+        return None;
+    }
+    if chroma_format_idc == 3 {
+        br.skip_bits(1)?; // separate_colour_plane_flag
+    }
+    let _pic_width = br.read_ue()?;
+    let _pic_height = br.read_ue()?;
+    if br.read_bit()? != 0 {
+        // conformance_window_flag
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+    }
+    let bit_depth_luma_minus8 = br.read_ue()?;
+    let bit_depth_chroma_minus8 = br.read_ue()?;
+    if bit_depth_luma_minus8 > 7 || bit_depth_chroma_minus8 > 7 {
+        return None;
+    }
+    Some(HevcSpsInfo {
+        ptl,
+        num_temporal_layers: (max_sub_layers_minus1 + 1).min(7),
+        temporal_id_nested: temporal_id_nesting_flag,
+        chroma_format_idc: chroma_format_idc as u8,
+        bit_depth_luma_minus8: bit_depth_luma_minus8 as u8,
+        bit_depth_chroma_minus8: bit_depth_chroma_minus8 as u8,
+    })
+}
+
+/// Build an ISO 14496-15 `hvcC` configuration record from raw HEVC VPS/SPS/PPS NAL units,
+/// deriving profile, tier, level, compatibility/constraint flags, chroma format, bit depths,
+/// and temporal-layer metadata from the parsed parameter sets.
 pub(crate) fn build_hvcc_from_param_sets(
     vps_list: &[Vec<u8>],
     sps_list: &[Vec<u8>],
     pps_list: &[Vec<u8>],
 ) -> Option<Vec<u8>> {
-    if sps_list.is_empty() && pps_list.is_empty() && vps_list.is_empty() {
+    if sps_list.is_empty() {
         return None;
     }
+    let mut ptl_seen = false;
+    let mut general_profile_space = 0u8;
+    let mut general_tier_flag = 0u8;
+    let mut general_profile_idc = 0u8;
+    let mut general_profile_compatibility_flags = u32::MAX;
+    let mut general_constraint_indicator_flags = [0xFFu8; 6];
+    let mut general_level_idc = 0u8;
+    let mut num_temporal_layers = 0u8;
+    let mut temporal_id_nested = 1u8;
+    let mut sps_seen = false;
+    let mut chroma_format_idc = 0u8;
+    let mut bit_depth_luma_minus8 = 0u8;
+    let mut bit_depth_chroma_minus8 = 0u8;
+
+    let mut merge_ptl = |ptl: HevcPtl, layers: u8, nested: u8| {
+        if !ptl_seen {
+            general_profile_space = ptl.profile_space;
+            general_tier_flag = ptl.tier_flag;
+            general_profile_idc = ptl.profile_idc;
+            general_profile_compatibility_flags = ptl.profile_compatibility_flags;
+            general_constraint_indicator_flags = ptl.constraint_flags;
+            general_level_idc = ptl.level_idc;
+            num_temporal_layers = layers.min(7);
+            temporal_id_nested = nested & 1;
+            ptl_seen = true;
+        } else {
+            general_profile_space = ptl.profile_space;
+            if general_tier_flag < ptl.tier_flag {
+                general_level_idc = ptl.level_idc;
+            } else if general_tier_flag == ptl.tier_flag {
+                general_level_idc = general_level_idc.max(ptl.level_idc);
+            }
+            general_tier_flag = general_tier_flag.max(ptl.tier_flag);
+            general_profile_idc = general_profile_idc.max(ptl.profile_idc);
+            general_profile_compatibility_flags &= ptl.profile_compatibility_flags;
+            for (dst, &src) in general_constraint_indicator_flags
+                .iter_mut()
+                .zip(&ptl.constraint_flags)
+            {
+                *dst &= src;
+            }
+            num_temporal_layers = num_temporal_layers.max(layers.min(7));
+            temporal_id_nested &= nested & 1;
+        }
+    };
+
+    for vps in vps_list {
+        if let Some((ptl, layers, nested)) = parse_hevc_vps(vps) {
+            merge_ptl(ptl, layers, nested);
+        }
+    }
+    for sps in sps_list {
+        if let Some(info) = parse_hevc_sps(sps) {
+            merge_ptl(info.ptl, info.num_temporal_layers, info.temporal_id_nested);
+            chroma_format_idc = info.chroma_format_idc;
+            bit_depth_luma_minus8 = info.bit_depth_luma_minus8;
+            bit_depth_chroma_minus8 = info.bit_depth_chroma_minus8;
+            sps_seen = true;
+        }
+    }
+    if !sps_seen || !ptl_seen {
+        return None;
+    }
+
     let mut arrays: Vec<(u8, &[Vec<u8>])> = Vec::new();
     if !vps_list.is_empty() {
         arrays.push((32, vps_list));
@@ -541,17 +805,21 @@ pub(crate) fn build_hvcc_from_param_sets(
     }
     let mut out = Vec::with_capacity(64);
     out.push(1); // configurationVersion
-    out.push(0x01); // general_profile_space=0, tier=0, profile_idc=1 (Main)
-    out.extend_from_slice(&0x6000_0000u32.to_be_bytes()); // general_profile_compatibility_flags
-    out.extend_from_slice(&[0x90, 0x00, 0x00, 0x00, 0x00, 0x00]); // constraint indicator flags
-    out.push(120); // general_level_idc (4.0)
-    out.extend_from_slice(&0xF000u16.to_be_bytes()); // min_spatial_segmentation_idc
-    out.push(0xFC); // parallelismType
-    out.push(0xFD); // chromaFormat = 1 (4:2:0)
-    out.push(0xF8); // bitDepthLumaMinus8 = 0
-    out.push(0xF8); // bitDepthChromaMinus8 = 0
-    out.extend_from_slice(&0u16.to_be_bytes()); // avgFrameRate
-    out.push(0x0F); // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3 (4B)
+    out.push(
+        ((general_profile_space & 0x03) << 6)
+            | ((general_tier_flag & 0x01) << 5)
+            | (general_profile_idc & 0x1F),
+    );
+    out.extend_from_slice(&general_profile_compatibility_flags.to_be_bytes());
+    out.extend_from_slice(&general_constraint_indicator_flags);
+    out.push(general_level_idc);
+    out.extend_from_slice(&0xF000u16.to_be_bytes()); // min_spatial_segmentation_idc = 0
+    out.push(0xFC); // parallelismType = 0
+    out.push(0xFC | (chroma_format_idc & 0x03));
+    out.push(0xF8 | (bit_depth_luma_minus8 & 0x07));
+    out.push(0xF8 | (bit_depth_chroma_minus8 & 0x07));
+    out.extend_from_slice(&0u16.to_be_bytes()); // avgFrameRate = 0
+    out.push(((num_temporal_layers & 0x07) << 3) | ((temporal_id_nested & 0x01) << 2) | 0x03);
     out.push(arrays.len() as u8);
     for (nal_type, list) in arrays {
         out.push(0x80 | (nal_type & 0x3F)); // array_completeness = 1
