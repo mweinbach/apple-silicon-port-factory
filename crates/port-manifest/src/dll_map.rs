@@ -29,7 +29,10 @@ pub fn canonical_dll(dll: &str) -> String {
     {
         return "advapi32.dll".into();
     }
-    if n.starts_with("api-ms-win-core-com-") || n.starts_with("api-ms-win-core-winrt-") {
+    if n.starts_with("api-ms-win-core-com-")
+        || n.starts_with("api-ms-win-core-winrt-")
+        || n == "iprop.dll"
+    {
         return "ole32.dll".into();
     }
     if n.starts_with("api-ms-win-ro-typeresolution-") {
@@ -45,6 +48,7 @@ pub fn canonical_dll(dll: &str) -> String {
         || n.starts_with("api-ms-win-appmodel-")
         || n == "kernelbase.dll"
         || n == "psapi.dll"
+        || n == "lz32.dll"
     {
         return "kernel32.dll".into();
     }
@@ -53,6 +57,9 @@ pub fn canonical_dll(dll: &str) -> String {
     }
     if n.starts_with("ext-ms-win-security-cryptui-") {
         return "cryptui.dll".into();
+    }
+    if n.starts_with("ext-ms-win-profapi-") {
+        return "profapi.dll".into();
     }
     if n.starts_with("ext-ms-win-") {
         return n;
@@ -112,7 +119,7 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "mscoreei.dll" {
         return "mscoree.dll".into();
     }
-    if n == "clr.dll" {
+    if n == "clr.dll" || n == "mscorwks.dll" {
         return "coreclr.dll".into();
     }
     if n == "steam_api.dll" {
@@ -148,7 +155,7 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "wsock32.dll" {
         return "ws2_32.dll".into();
     }
-    if n == "shlwapi.dll" {
+    if n == "shlwapi.dll" || n == "shfolder.dll" {
         return "shell32.dll".into();
     }
     if n == "comctl32.dll" {
@@ -784,6 +791,12 @@ mod tests {
         assert_eq!(canonical_dll("d3d9on12.dll"), "d3d9.dll");
         assert_eq!(canonical_dll("msvideo.dll"), "msvfw32.dll");
         assert_eq!(canonical_dll("wmvcore2.dll"), "wmvcore.dll");
+        assert_eq!(canonical_dll("shfolder.dll"), "shell32.dll");
+        assert_eq!(canonical_dll("lz32.dll"), "kernel32.dll");
+        assert_eq!(canonical_dll("mscorwks.dll"), "coreclr.dll");
+        assert_eq!(canonical_dll("iprop.dll"), "ole32.dll");
+        assert_eq!(canonical_dll("ext-ms-win-profapi-basicprofile-l1-1-0.dll"), "profapi.dll");
+        assert_eq!(canonical_dll("ext-ms-win-profapi-appcontainer-l1-1-0.dll"), "profapi.dll");
 
         // DLLs that MUST keep their own names
         for own in [
@@ -919,6 +932,17 @@ mod tests {
             "wmadmod.dll",
             "colorcnv.dll",
             "vidreszr.dll",
+            "profapi.dll",
+            "samlib.dll",
+            "activeds.dll",
+            "adsldp.dll",
+            "adsldpc.dll",
+            "dsrole.dll",
+            "dsquery.dll",
+            "dsuiext.dll",
+            "ntdsapi.dll",
+            "mprapi.dll",
+            "srvsvc.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }

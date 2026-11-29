@@ -421,6 +421,10 @@ unsafe fn try_builtin_dll_get_class_object(
         super::wmadmod::DllGetClassObject,
         super::colorcnv::DllGetClassObject,
         super::vidreszr::DllGetClassObject,
+        super::activeds::DllGetClassObject,
+        super::adsldp::DllGetClassObject,
+        super::dsquery::DllGetClassObject,
+        super::dsuiext::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -7104,6 +7108,48 @@ mod tests {
             );
             assert!(!sdk_cfg.is_null());
             com_call_release(sdk_cfg);
+        }
+    }
+
+    #[test]
+    fn wave3_directory_profile_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_Pathname", crate::misc::activeds::CLSID_PATHNAME.to_bytes()),
+                ("CLSID_DNWithString", crate::misc::activeds::CLSID_DN_WITH_STRING.to_bytes()),
+                ("CLSID_DNWithBinary", crate::misc::activeds::CLSID_DN_WITH_BINARY.to_bytes()),
+                ("CLSID_LDAP", crate::misc::adsldp::CLSID_LDAP.to_bytes()),
+                ("CLSID_LDAPNamespace", crate::misc::adsldp::CLSID_LDAP_NAMESPACE.to_bytes()),
+                ("CLSID_ADSystemInfo", crate::misc::adsldp::CLSID_AD_SYSTEM_INFO.to_bytes()),
+                ("CLSID_CommonQuery", crate::misc::dsquery::CLSID_COMMON_QUERY.to_bytes()),
+                ("CLSID_DsDisplaySpecifier", crate::misc::dsuiext::CLSID_DS_DISPLAY_SPECIFIER.to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
         }
     }
 }
