@@ -105,6 +105,9 @@ pub(crate) fn build_avcc_from_sps_pps(sps_list: &[Vec<u8>], pps_list: &[Vec<u8>]
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+pub(crate) use apple::{AppleAudioEncoder, AppleVideoEncoder};
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple {
     use super::*;
 
@@ -998,8 +1001,9 @@ mod apple {
     // ------------------------------------------------------------------------
 
     struct AudioFeedCtx<'a> {
-        pcm: &'a [u8],
-        offset: usize,
+        pcm_queue: &'a mut Vec<u8>,
+        active_input_buf: &'a mut Vec<u8>,
+        consumed_bytes: usize,
         frame_bytes: usize,
         channels: u32,
         eof: bool,
@@ -1013,30 +1017,43 @@ mod apple {
         in_user_data: *mut c_void,
     ) -> OSStatus {
         let ctx = &mut *(in_user_data as *mut AudioFeedCtx<'_>);
-        let rem = ctx.pcm.len().saturating_sub(ctx.offset);
         let avail_frames = if ctx.frame_bytes > 0 {
-            rem / ctx.frame_bytes
+            ctx.pcm_queue.len() / ctx.frame_bytes
         } else {
             0
         };
-        if avail_frames == 0 {
+        let max_frames = if ctx.frame_bytes > 0 {
+            (u32::MAX as usize) / ctx.frame_bytes
+        } else {
+            0
+        };
+        let requested = (*io_number_data_packets) as usize;
+        let provide = avail_frames.min(requested).min(max_frames);
+        if provide == 0 {
             *io_number_data_packets = 0;
             (*io_data).number_buffers = 1;
             (*io_data).buffers[0].number_channels = ctx.channels;
             (*io_data).buffers[0].data_byte_size = 0;
             (*io_data).buffers[0].data = std::ptr::null_mut();
-            return if ctx.eof { NO_ERR } else { K_AUDIO_NO_MORE_DATA };
+            return if requested == 0 || ctx.eof {
+                NO_ERR
+            } else {
+                K_AUDIO_NO_MORE_DATA
+            };
         }
-        let requested = (*io_number_data_packets) as usize;
-        let provide = avail_frames.min(requested);
+        // Per Apple's AudioConverterComplexInputDataProc contract, `active_input_buf` remained
+        // alive and immutable since the previous invocation and may now be safely replaced.
         let provide_bytes = provide * ctx.frame_bytes;
-        let ptr = ctx.pcm.as_ptr().add(ctx.offset) as *mut c_void;
-        ctx.offset += provide_bytes;
+        ctx.active_input_buf.clear();
+        ctx.active_input_buf
+            .extend_from_slice(&ctx.pcm_queue[..provide_bytes]);
+        ctx.pcm_queue.drain(..provide_bytes);
+        ctx.consumed_bytes += provide_bytes;
         *io_number_data_packets = provide as u32;
         (*io_data).number_buffers = 1;
         (*io_data).buffers[0].number_channels = ctx.channels;
         (*io_data).buffers[0].data_byte_size = provide_bytes as u32;
-        (*io_data).buffers[0].data = ptr;
+        (*io_data).buffers[0].data = ctx.active_input_buf.as_mut_ptr() as *mut c_void;
         NO_ERR
     }
 
@@ -1048,6 +1065,9 @@ mod apple {
         max_out_packet_bytes: usize,
         leading_prime_frames: u32,
         pcm_queue: Vec<u8>,
+        /// Dedicated storage for the buffer most recently supplied to `audio_input_proc`;
+        /// kept alive and unchanged until the next callback invocation, converter reset, or drop.
+        active_input_buf: Vec<u8>,
         segment_pts_100ns: Option<i64>,
         bytes_fed_in_segment: u64,
         samples_emitted: u64,
@@ -1278,6 +1298,7 @@ mod apple {
                 max_out_packet_bytes,
                 leading_prime_frames,
                 pcm_queue: Vec::new(),
+                active_input_buf: Vec::new(),
                 segment_pts_100ns: None,
                 bytes_fed_in_segment: 0,
                 samples_emitted: 0,
@@ -1317,6 +1338,7 @@ mod apple {
                         if reset_st != NO_ERR {
                             return Err(E_FAIL);
                         }
+                        self.active_input_buf.clear();
                         self.segment_pts_100ns = Some(pts_100ns);
                         self.bytes_fed_in_segment = 0;
                         self.samples_emitted = 0;
@@ -1373,6 +1395,7 @@ mod apple {
             if st != NO_ERR {
                 return Err(E_FAIL);
             }
+            self.active_input_buf.clear();
             Ok(())
         }
 
@@ -1399,8 +1422,9 @@ mod apple {
 
             while eof || self.pcm_queue.len() >= chunk_bytes {
                 let mut ctx = AudioFeedCtx {
-                    pcm: &self.pcm_queue,
-                    offset: 0,
+                    pcm_queue: &mut self.pcm_queue,
+                    active_input_buf: &mut self.active_input_buf,
+                    consumed_bytes: 0,
                     frame_bytes: self.frame_bytes,
                     channels: self.channels as u32,
                     eof,
@@ -1425,10 +1449,7 @@ mod apple {
                         &mut pkt_desc,
                     )
                 };
-                let consumed = ctx.offset.min(self.pcm_queue.len());
-                if consumed > 0 {
-                    self.pcm_queue.drain(..consumed);
-                }
+                let consumed = ctx.consumed_bytes;
                 if st != NO_ERR && st != K_AUDIO_NO_MORE_DATA {
                     return Err(E_FAIL);
                 }
@@ -1475,7 +1496,109 @@ mod apple {
             &self.audio_specific_config
         }
     }
-}
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-pub(crate) use apple::{AppleAudioEncoder, AppleVideoEncoder};
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn audio_input_proc_preserves_active_buffer_until_next_invocation() {
+            let mut enc = AppleAudioEncoder::new(48_000, 2, 16, false, Some(128_000))
+                .expect("AudioConverter AAC encoder");
+            let frame_bytes = enc.frame_bytes;
+            assert_eq!(frame_bytes, 4);
+
+            // Feed enough PCM to trigger AudioConverterFillComplexBuffer and populate `active_input_buf`.
+            let chunk1: Vec<u8> = (0..(4096 * frame_bytes))
+                .map(|i| ((i.wrapping_mul(13)) & 0xFF) as u8)
+                .collect();
+            let _ = enc.encode_pcm(&chunk1, 0).expect("encode first PCM chunk");
+            assert!(
+                !enc.active_input_buf.is_empty(),
+                "audio_input_proc should have populated active_input_buf"
+            );
+
+            let prev_ptr = enc.active_input_buf.as_ptr();
+            let prev_bytes = enc.active_input_buf.clone();
+
+            // Appending more PCM (< 1024 frames so FillComplexBuffer is not invoked) must leave
+            // `active_input_buf`'s backing allocation and bytes completely untouched.
+            let small_chunk = vec![0xA5u8; 256 * frame_bytes];
+            let pts_after = ((4096i128 * 10_000_000i128) / 48_000i128) as i64;
+            let _ = enc
+                .encode_pcm(&small_chunk, pts_after)
+                .expect("append sub-chunk PCM");
+            assert_eq!(enc.active_input_buf.as_ptr(), prev_ptr);
+            assert_eq!(enc.active_input_buf, prev_bytes);
+
+            // Returning K_AUDIO_NO_MORE_DATA on empty queue must also keep the previous buffer intact.
+            let mut empty_queue = Vec::new();
+            let mut ctx_empty = AudioFeedCtx {
+                pcm_queue: &mut empty_queue,
+                active_input_buf: &mut enc.active_input_buf,
+                consumed_bytes: 0,
+                frame_bytes,
+                channels: 2,
+                eof: false,
+            };
+            let mut req_pkts = 1024u32;
+            let mut io_list = AudioBufferList {
+                number_buffers: 1,
+                buffers: [AudioBuffer {
+                    number_channels: 2,
+                    data_byte_size: 0,
+                    data: std::ptr::null_mut(),
+                }],
+            };
+            let st_empty = unsafe {
+                audio_input_proc(
+                    std::ptr::null_mut(),
+                    &mut req_pkts,
+                    &mut io_list,
+                    std::ptr::null_mut(),
+                    (&mut ctx_empty as *mut AudioFeedCtx<'_>) as *mut c_void,
+                )
+            };
+            assert_eq!(st_empty, K_AUDIO_NO_MORE_DATA);
+            assert_eq!(req_pkts, 0);
+            assert!(io_list.buffers[0].data.is_null());
+            assert_eq!(enc.active_input_buf.as_ptr(), prev_ptr);
+            assert_eq!(enc.active_input_buf, prev_bytes);
+
+            // A subsequent callback invocation with queued PCM replaces `active_input_buf` and drains
+            // only the provided bytes from `pcm_queue`.
+            let mut queued = vec![0x3Cu8; 32 * frame_bytes];
+            let mut ctx_next = AudioFeedCtx {
+                pcm_queue: &mut queued,
+                active_input_buf: &mut enc.active_input_buf,
+                consumed_bytes: 0,
+                frame_bytes,
+                channels: 2,
+                eof: false,
+            };
+            let mut req_next = 16u32;
+            let st_next = unsafe {
+                audio_input_proc(
+                    std::ptr::null_mut(),
+                    &mut req_next,
+                    &mut io_list,
+                    std::ptr::null_mut(),
+                    (&mut ctx_next as *mut AudioFeedCtx<'_>) as *mut c_void,
+                )
+            };
+            assert_eq!(st_next, NO_ERR);
+            assert_eq!(req_next, 16);
+            assert_eq!(io_list.buffers[0].data_byte_size, (16 * frame_bytes) as u32);
+            assert_eq!(
+                io_list.buffers[0].data,
+                enc.active_input_buf.as_mut_ptr() as *mut c_void
+            );
+            assert_eq!(enc.active_input_buf, vec![0x3Cu8; 16 * frame_bytes]);
+            assert_eq!(queued.len(), 16 * frame_bytes);
+
+            // Reset clears `active_input_buf` only after `AudioConverterReset`.
+            enc.discard_pending().expect("discard_pending reset");
+            assert!(enc.active_input_buf.is_empty());
+        }
+    }
+}
