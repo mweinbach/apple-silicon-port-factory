@@ -431,6 +431,11 @@ unsafe fn try_builtin_dll_get_class_object(
         super::msado15::DllGetClassObject,
         super::msdaps::DllGetClassObject,
         super::msdasql::DllGetClassObject,
+        super::wbemprox::DllGetClassObject,
+        super::wmiutils::DllGetClassObject,
+        super::wbemdisp::DllGetClassObject,
+        super::msxml3::DllGetClassObject,
+        super::mlang::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -7429,6 +7434,56 @@ mod tests {
                 assert!(!cfac.is_null());
                 com_call_release(cfac);
                 let _ = crate::misc::combase::WindowsDeleteString(chstr);
+            }
+        }
+    }
+
+    #[test]
+    fn wave3_wmi_xml_mlang_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_WbemLocator", crate::com::guid("4590f811-1d3a-11d0-891f-00aa004b2e24").to_bytes()),
+                ("CLSID_WbemAdministrativeLocator", crate::com::guid("cb8555cc-9128-11d1-ad9b-00c04fd8fdff").to_bytes()),
+                ("CLSID_WbemContext", crate::com::guid("674b6698-ee92-11d0-ad71-00c04fd8fdff").to_bytes()),
+                ("CLSID_WbemDefPath", crate::com::guid("cf4cc405-e2c5-4ddd-b3ce-5e7582d8c9fa").to_bytes()),
+                ("CLSID_WbemStatusCode", crate::com::guid("eb87e1bd-3233-11d2-aec9-00c04fb68820").to_bytes()),
+                ("CLSID_SWbemLocator", crate::com::guid("76a64158-cb41-11d1-8b02-00600806d9b6").to_bytes()),
+                ("CLSID_SWbemNamedValueSet", crate::com::guid("9aed384e-ce8b-11d1-8b05-00600806d9b6").to_bytes()),
+                ("CLSID_WinMGMTS", crate::com::guid("172bddf8-ceea-11d1-8b05-00600806d9b6").to_bytes()),
+                ("CLSID_DOMDocument", crate::com::guid("2933bf90-7b36-11d2-b20e-00c04f983e60").to_bytes()),
+                ("CLSID_DOMDocument26", crate::com::guid("f5078f1b-c551-11d3-89b9-0000f81fe221").to_bytes()),
+                ("CLSID_DOMDocument30", crate::com::guid("f5078f32-c551-11d3-89b9-0000f81fe221").to_bytes()),
+                ("CLSID_DOMDocument40", crate::com::guid("88d969c0-f192-11d4-a65f-0040963251e5").to_bytes()),
+                ("CLSID_DOMDocument60", crate::com::guid("88d96a05-f192-11d4-a65f-0040963251e5").to_bytes()),
+                ("CLSID_XMLHTTPRequest", crate::com::guid("ed8c108e-4349-11d2-91a4-00c04f7969e8").to_bytes()),
+                ("CLSID_CMultiLanguage", crate::com::guid("275c23e2-3747-11d0-9fea-00aa003f8646").to_bytes()),
+                ("CLSID_CMLangConvertCharset", crate::com::guid("d66d6f99-cdaa-11d0-b822-00c04fc9b31f").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
             }
         }
     }

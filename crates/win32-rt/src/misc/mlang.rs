@@ -3367,10 +3367,6 @@ pub unsafe extern "win64" fn DllGetClassObject(
     if rclsid.is_null() || riid.is_null() {
         return E_INVALIDARG;
     }
-    let iid = ptr::read_unaligned(riid);
-    if iid != IID_IUnknown && iid != IID_IClassFactory {
-        return E_NOINTERFACE;
-    }
     let clsid = ptr::read_unaligned(rclsid);
     let kind = if clsid == CLSID_CMultiLanguage {
         MlangClassKind::MultiLanguage
@@ -3379,6 +3375,10 @@ pub unsafe extern "win64" fn DllGetClassObject(
     } else {
         return CLASS_E_CLASSNOTAVAILABLE;
     };
+    let iid = ptr::read_unaligned(riid);
+    if iid != IID_IUnknown && iid != IID_IClassFactory {
+        return E_NOINTERFACE;
+    }
     let cf = Box::new(MlangClassFactory {
         vtbl: &MLANG_CF_VTBL,
         refs: AtomicI32::new(1),

@@ -178,7 +178,7 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "sensapi.dll" || n == "wininet.dll" {
         return "winhttp.dll".into();
     }
-    if n == "userenv.dll" || n == "sechost.dll" || n == "cryptdll.dll" {
+    if n == "userenv.dll" || n == "sechost.dll" || n == "cryptdll.dll" || n == "wmi.dll" {
         return "advapi32.dll".into();
     }
     if n == "rsabase.dll" {
@@ -321,6 +321,9 @@ pub fn canonical_dll(dll: &str) -> String {
     }
     if n == "msado28.dll" || n == "msado60.dll" {
         return "msado15.dll".into();
+    }
+    if n == "wbemcore.dll" {
+        return "wbemprox.dll".into();
     }
     match n.as_str() {
         "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
@@ -858,6 +861,8 @@ mod tests {
         assert_eq!(canonical_dll("sqlite3.dll"), "winsqlite3.dll");
         assert_eq!(canonical_dll("msado28.dll"), "msado15.dll");
         assert_eq!(canonical_dll("msado60.dll"), "msado15.dll");
+        assert_eq!(canonical_dll("wmi.dll"), "advapi32.dll");
+        assert_eq!(canonical_dll("wbemcore.dll"), "wbemprox.dll");
         for (dotted, canonical) in [
             ("windows.devices.bluetooth.dll", "windows_devices_bluetooth.dll"),
             ("windows.devices.enumeration.dll", "windows_devices_enumeration.dll"),
@@ -1074,6 +1079,18 @@ mod tests {
             "msado15.dll",
             "msdaps.dll",
             "msdasql.dll",
+            "wbemprox.dll",
+            "wbemdisp.dll",
+            "wmiutils.dll",
+            "wminet_utils.dll",
+            "msxml6.dll",
+            "msxml3.dll",
+            "msxml.dll",
+            "msxml2.dll",
+            "msxml4.dll",
+            "mlang.dll",
+            "msdelta.dll",
+            "mspatcha.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }
