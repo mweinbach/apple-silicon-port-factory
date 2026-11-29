@@ -1277,7 +1277,10 @@ pub unsafe extern "win64" fn WTPacketsGet(
     };
     let pkt_sz = packet_byte_size(ctx.context.lc_pkt_data);
     if !lp_pkts.is_null() && pkt_sz > 0 {
-        std::ptr::write_bytes(lp_pkts as *mut u8, 0, pkt_sz * (c_max_pkts as usize));
+        let Some(blank_bytes) = pkt_sz.checked_mul(c_max_pkts as usize) else {
+            return 0;
+        };
+        std::ptr::write_bytes(lp_pkts as *mut u8, 0, blank_bytes);
     }
     if ctx.queue.is_empty() {
         return 0;
@@ -2079,11 +2082,11 @@ mod tests {
             assert_eq!(s1, 102);
 
             // Remaining packet is 103
-            let mut out = MyPkt::default();
-            assert_eq!(WTPacketsGet(hctx, 4, &mut out as *mut MyPkt as *mut c_void), 1);
-            let s2 = { out.serial };
+            let mut out = [MyPkt::default(); 4];
+            assert_eq!(WTPacketsGet(hctx, 4, out.as_mut_ptr() as *mut c_void), 1);
+            let s2 = { out[0].serial };
             assert_eq!(s2, 103);
-            assert_eq!(WTPacketsGet(hctx, 4, &mut out as *mut MyPkt as *mut c_void), 0);
+            assert_eq!(WTPacketsGet(hctx, 4, out.as_mut_ptr() as *mut c_void), 0);
 
             // Save & Restore
             let mut save_sz: u32 = 0;

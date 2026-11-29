@@ -505,6 +505,8 @@ pub unsafe extern "win64" fn TTCharToUnicode(
     E_NONE
 }
 
+// Stack integer args from arg 9 onward are widened to 8-byte `usize` so Apple
+// Darwin AAPCS64 stack argument layout matches Win64 8-byte qword slots.
 pub unsafe extern "win64" fn TTEmbedFont(
     hdc: usize,
     _ul_flags: u32,
@@ -514,8 +516,8 @@ pub unsafe extern "win64" fn TTEmbedFont(
     _lpfn_write_to_stream: *const c_void,
     _lpv_write_stream: *mut c_void,
     _pus_char_code_set: *const u16,
-    _us_char_code_count: u16,
-    _us_language: u16,
+    _us_char_code_count: usize,
+    _us_language: usize,
     _p_tt_embed_info: *const TTEMBEDINFO,
 ) -> i32 {
     if hdc == 0 {
@@ -533,8 +535,8 @@ pub unsafe extern "win64" fn TTEmbedFontEx(
     _lpfn_write_to_stream: *const c_void,
     _lpv_write_stream: *mut c_void,
     _pul_char_code_set: *const u32,
-    _us_char_code_count: u16,
-    _us_language: u16,
+    _us_char_code_count: usize,
+    _us_language: usize,
     _p_tt_embed_info: *const TTEMBEDINFO,
 ) -> i32 {
     if hdc == 0 {
@@ -554,8 +556,8 @@ pub unsafe extern "win64" fn TTEmbedFontFromFileA(
     _lpfn_write_to_stream: *const c_void,
     _lpv_write_stream: *mut c_void,
     _pus_char_code_set: *const u16,
-    _us_char_code_count: u16,
-    _us_language: u16,
+    _us_char_code_count: usize,
+    _us_language: usize,
     _p_tt_embed_info: *const TTEMBEDINFO,
 ) -> i32 {
     if hdc == 0 {

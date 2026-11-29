@@ -26,6 +26,8 @@ pub const TTFMFP_SUBSET1: u16 = 1;
 // is always NULL/unused. Declaring the 16 active parameters stays strictly within
 // ARM64 `host_call_asm`'s 16-argument forwarding window while preserving exact
 // Win64 `__cdecl` ABI compatibility (the caller cleans the stack on x86-64).
+// Stack integer args from arg 9 onward are widened to 8-byte `usize` so Apple
+// Darwin AAPCS64 stack argument layout matches Win64 8-byte qword slots.
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "win64" fn CreateFontPackage(
     src: *const u8,
@@ -36,11 +38,11 @@ pub unsafe extern "win64" fn CreateFontPackage(
     _flags: u16,
     _face_index: u16,
     format: u16,
-    _lang: u16,
-    _platform: u16,
-    _encoding: u16,
+    _lang: usize,
+    _platform: usize,
+    _encoding: usize,
     _keep_list: *const u16,
-    _keep_len: u16,
+    _keep_len: usize,
     allocproc: *const c_void,
     _reallocproc: *const c_void,
     _freeproc: *const c_void,
@@ -237,6 +239,42 @@ mod tests {
             assert_eq!(written as usize, src.len());
             assert_eq!(std::slice::from_raw_parts(dest, src.len()), src);
             dealloc(dest, Layout::from_size_align(src.len(), 1).unwrap());
+
+            // Verify 8-byte Win64 qword stack-slot ABI (as invoked by host_call_asm on Darwin ARM64):
+            // args 9..16 must sit at 8-byte strides so arg 14 (allocproc) is loaded from [sp+0x28].
+            let raw_fn: unsafe extern "win64" fn(
+                u64, u64, u64, u64, u64, u64, u64, u64,
+                u64, u64, u64, u64, u64, u64, u64, u64,
+            ) -> u32 = std::mem::transmute(CreateFontPackage as *const ());
+            let mut abi_dest: *mut u8 = std::ptr::null_mut();
+            let mut abi_dest_len: u32 = 0;
+            let mut abi_written: u32 = 0;
+            assert_eq!(
+                raw_fn(
+                    src.as_ptr() as u64,
+                    src.len() as u64,
+                    &mut abi_dest as *mut *mut u8 as u64,
+                    &mut abi_dest_len as *mut u32 as u64,
+                    &mut abi_written as *mut u32 as u64,
+                    0,
+                    0,
+                    TTFCFP_SUBSET as u64,
+                    0x1111, // arg 9: lang
+                    0x2222, // arg 10: platform
+                    0x3333, // arg 11: encoding
+                    0xDEAD, // arg 12: keep_list (sentinel — must NOT be read as allocproc)
+                    0x4444, // arg 13: keep_len
+                    alloc_va as u64, // arg 14: allocproc
+                    0,
+                    0,
+                ),
+                NO_ERROR
+            );
+            assert!(!abi_dest.is_null());
+            assert_eq!(abi_dest_len as usize, src.len());
+            assert_eq!(abi_written as usize, src.len());
+            assert_eq!(std::slice::from_raw_parts(abi_dest, src.len()), src);
+            dealloc(abi_dest, Layout::from_size_align(src.len(), 1).unwrap());
 
             // MergeFontPackage passthrough & honest delta rejection
             let mut mdest: *mut u8 = std::ptr::null_mut();
