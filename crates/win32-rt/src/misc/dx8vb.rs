@@ -22,7 +22,7 @@ use crate::types::{
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -39,9 +39,11 @@ pub const IID_IDirectX8: Guid = guid("e7ff1301-96a5-11d3-ac85-00c04fc2c602");
 const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as i32;
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 const D3D_SDK_VERSION_8: u32 = 220;
+const MAX_VB_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 static ACTIVE_LOCKS: AtomicU32 = AtomicU32::new(0);
 static NEXT_EVENT_ID: AtomicI32 = AtomicI32::new(1);
+static NEXT_BUFFER_HANDLE: AtomicUsize = AtomicUsize::new(0x0D8B_0004);
 
 fn register_names() {
     static ONCE: OnceLock<()> = OnceLock::new();
@@ -59,6 +61,7 @@ fn register_names() {
 
 struct Dx8VbState {
     events: HashMap<i32, bool>,
+    buffers: HashMap<usize, Vec<u8>>,
 }
 
 fn state() -> &'static Mutex<Dx8VbState> {
@@ -66,14 +69,9 @@ fn state() -> &'static Mutex<Dx8VbState> {
     STATE.get_or_init(|| {
         Mutex::new(Dx8VbState {
             events: HashMap::new(),
+            buffers: HashMap::new(),
         })
     })
-}
-
-/// Safe growable byte buffer backing `VB_NewBuffer` / `VB_Add*` / `VB_Get*`
-/// (each buffer is referenced through a guest-opaque `*mut c_void` pointer to `VbBuffer`).
-struct VbBuffer {
-    data: Vec<u8>,
 }
 
 // ============================================================================
@@ -1564,8 +1562,9 @@ pub unsafe extern "win64" fn VB_NewBuffer(
     if pp_buf.is_null() {
         return E_INVALIDARG;
     }
-    let b = Box::new(VbBuffer { data: Vec::new() });
-    pp_buf.write_unaligned(Box::into_raw(b).cast());
+    let handle = NEXT_BUFFER_HANDLE.fetch_add(4, Ordering::Relaxed);
+    state().lock().unwrap().buffers.insert(handle, Vec::new());
+    pp_buf.write_unaligned(handle as *mut c_void);
     if !offset.is_null() {
         offset.write_unaligned(0);
     }
@@ -1581,19 +1580,39 @@ pub unsafe extern "win64" fn VB_AddDataToBuffer(
     if pp_buf.is_null() || offset.is_null() || (len > 0 && data.is_null()) {
         return E_INVALIDARG;
     }
-    let mut ptr = pp_buf.read_unaligned() as *mut VbBuffer;
-    if ptr.is_null() {
-        ptr = Box::into_raw(Box::new(VbBuffer { data: Vec::new() }));
-        pp_buf.write_unaligned(ptr.cast());
+    let cur_i32 = offset.read_unaligned();
+    if cur_i32 < 0 {
+        return E_INVALIDARG;
     }
-    let buf = &mut *ptr;
-    let cur = offset.read_unaligned().max(0) as usize;
-    let end = cur.saturating_add(len as usize);
-    if end > buf.data.len() {
-        buf.data.resize(end, 0);
+    let cur = cur_i32 as usize;
+    let Some(end) = cur.checked_add(len as usize) else {
+        return E_INVALIDARG;
+    };
+    if end > MAX_VB_BUFFER_BYTES {
+        return E_INVALIDARG;
+    }
+
+    let raw_handle = pp_buf.read_unaligned() as usize;
+    let mut st = state().lock().unwrap();
+    let (handle, created) = if raw_handle == 0 {
+        let h = NEXT_BUFFER_HANDLE.fetch_add(4, Ordering::Relaxed);
+        st.buffers.insert(h, Vec::new());
+        (h, true)
+    } else {
+        (raw_handle, false)
+    };
+    let Some(buf) = st.buffers.get_mut(&handle) else {
+        return E_INVALIDARG;
+    };
+    if end > buf.len() {
+        buf.resize(end, 0);
     }
     if len > 0 {
-        std::ptr::copy_nonoverlapping(data as *const u8, buf.data.as_mut_ptr().add(cur), len as usize);
+        std::ptr::copy_nonoverlapping(data as *const u8, buf.as_mut_ptr().add(cur), len as usize);
+    }
+    drop(st);
+    if created {
+        pp_buf.write_unaligned(handle as *mut c_void);
     }
     offset.write_unaligned(end as i32);
     S_OK
@@ -1607,18 +1626,35 @@ pub unsafe extern "win64" fn VB_AddStringToBuffer(
     if pp_buf.is_null() || offset.is_null() {
         return E_INVALIDARG;
     }
+    let cur_i32 = offset.read_unaligned();
+    if cur_i32 < 0 {
+        return E_INVALIDARG;
+    }
     let char_len = if bstr.is_null() {
         0u32
     } else {
         oleaut32::SysStringLen(bstr)
     };
+    let Some(byte_len) = char_len.checked_mul(2) else {
+        return E_INVALIDARG;
+    };
+    let Some(total_add) = (byte_len as usize).checked_add(4) else {
+        return E_INVALIDARG;
+    };
+    let Some(final_end) = (cur_i32 as usize).checked_add(total_add) else {
+        return E_INVALIDARG;
+    };
+    if final_end > MAX_VB_BUFFER_BYTES {
+        return E_INVALIDARG;
+    }
+
     let len_bytes = char_len.to_le_bytes();
     let hr = VB_AddDataToBuffer(pp_buf, len_bytes.as_ptr().cast(), 4, offset);
     if hr < 0 {
         return hr;
     }
     if char_len > 0 {
-        VB_AddDataToBuffer(pp_buf, bstr.cast(), char_len * 2, offset)
+        VB_AddDataToBuffer(pp_buf, bstr.cast(), byte_len, offset)
     } else {
         S_OK
     }
@@ -1633,19 +1669,29 @@ pub unsafe extern "win64" fn VB_GetDataFromBuffer(
     if pp_buf.is_null() || offset.is_null() || (len > 0 && data.is_null()) {
         return E_INVALIDARG;
     }
-    let ptr = pp_buf.read_unaligned() as *mut VbBuffer;
-    if ptr.is_null() {
+    let handle = pp_buf.read_unaligned() as usize;
+    if handle == 0 {
         return E_INVALIDARG;
     }
-    let buf = &*ptr;
-    let cur = offset.read_unaligned().max(0) as usize;
-    let end = cur.saturating_add(len as usize);
-    if end > buf.data.len() {
+    let cur_i32 = offset.read_unaligned();
+    if cur_i32 < 0 {
+        return E_INVALIDARG;
+    }
+    let cur = cur_i32 as usize;
+    let Some(end) = cur.checked_add(len as usize) else {
+        return E_INVALIDARG;
+    };
+    let st = state().lock().unwrap();
+    let Some(buf) = st.buffers.get(&handle) else {
+        return E_INVALIDARG;
+    };
+    if end > buf.len() {
         return E_INVALIDARG;
     }
     if len > 0 {
-        std::ptr::copy_nonoverlapping(buf.data.as_ptr().add(cur), data as *mut u8, len as usize);
+        std::ptr::copy_nonoverlapping(buf.as_ptr().add(cur), data as *mut u8, len as usize);
     }
+    drop(st);
     offset.write_unaligned(end as i32);
     S_OK
 }
@@ -1659,28 +1705,49 @@ pub unsafe extern "win64" fn VB_GetStringFromBuffer(
         return E_POINTER;
     }
     out_bstr.write_unaligned(std::ptr::null_mut());
-    let mut len_bytes = [0u8; 4];
-    let hr = VB_GetDataFromBuffer(pp_buf, len_bytes.as_mut_ptr().cast(), 4, offset);
-    if hr < 0 {
-        return hr;
-    }
-    let char_len = u32::from_le_bytes(len_bytes);
-    if char_len > 1024 * 1024 {
+    if pp_buf.is_null() || offset.is_null() {
         return E_INVALIDARG;
     }
-    let mut u16_bytes = vec![0u8; (char_len as usize) * 2];
-    if char_len > 0 {
-        let hr2 = VB_GetDataFromBuffer(pp_buf, u16_bytes.as_mut_ptr().cast(), char_len * 2, offset);
-        if hr2 < 0 {
-            return hr2;
-        }
+    let handle = pp_buf.read_unaligned() as usize;
+    if handle == 0 {
+        return E_INVALIDARG;
     }
-    let u16s: Vec<u16> = u16_bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-        .collect();
+    let cur_i32 = offset.read_unaligned();
+    if cur_i32 < 0 {
+        return E_INVALIDARG;
+    }
+    let cur = cur_i32 as usize;
+
+    let (u16s, char_len, final_end) = {
+        let st = state().lock().unwrap();
+        let Some(buf) = st.buffers.get(&handle) else {
+            return E_INVALIDARG;
+        };
+        let Some(hdr_end) = cur.checked_add(4) else {
+            return E_INVALIDARG;
+        };
+        if hdr_end > buf.len() {
+            return E_INVALIDARG;
+        }
+        let char_len = u32::from_le_bytes(buf[cur..hdr_end].try_into().unwrap());
+        let Some(byte_len) = char_len.checked_mul(2) else {
+            return E_INVALIDARG;
+        };
+        let Some(end) = hdr_end.checked_add(byte_len as usize) else {
+            return E_INVALIDARG;
+        };
+        if end > buf.len() || end > MAX_VB_BUFFER_BYTES {
+            return E_INVALIDARG;
+        }
+        let u16s: Vec<u16> = buf[hdr_end..end]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        (u16s, char_len, end)
+    };
     let bstr = oleaut32::SysAllocStringLen(u16s.as_ptr(), char_len);
     out_bstr.write_unaligned(bstr);
+    offset.write_unaligned(final_end as i32);
     S_OK
 }
 
@@ -1872,6 +1939,11 @@ unsafe extern "win64" fn d3dx8_get_fvf_vertex_size(
     if (f & 0x0040) != 0 { size += 4; }  // D3DFVF_DIFFUSE
     if (f & 0x0080) != 0 { size += 4; }  // D3DFVF_SPECULAR
     let tex_count = (f & 0x0F00) >> 8;
+    // D3D8 supports at most 8 texture coordinate sets (D3DDP_MAXTEXCOORD = 8).
+    if tex_count > 8 {
+        out_size.write_unaligned(0);
+        return E_INVALIDARG;
+    }
     for i in 0..tex_count {
         let coord_bits = (f >> (16 + i * 2)) & 3;
         size += match coord_bits {
@@ -2152,7 +2224,18 @@ mod tests {
             assert!(!out_bstr.is_null());
             assert_eq!(oleaut32::SysStringLen(out_bstr), 5);
             oleaut32::SysFreeString(out_bstr);
-            drop(Box::from_raw(buf as *mut VbBuffer));
+
+            // Reject forged/unknown buffer handles, negative offsets, and unbounded lengths cleanly
+            let mut bogus: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+            let mut zero_off = 0i32;
+            assert_eq!(VB_AddDataToBuffer(&mut bogus, payload.as_ptr().cast(), 4, &mut zero_off), E_INVALIDARG);
+            assert_eq!(VB_GetDataFromBuffer(&mut bogus, read_payload.as_mut_ptr().cast(), 4, &mut zero_off), E_INVALIDARG);
+            let mut neg_off = -1i32;
+            assert_eq!(VB_AddDataToBuffer(&mut buf, payload.as_ptr().cast(), 4, &mut neg_off), E_INVALIDARG);
+            assert_eq!(VB_AddDataToBuffer(&mut buf, payload.as_ptr().cast(), u32::MAX, &mut zero_off), E_INVALIDARG);
+
+            // Clean up test buffer from handle table
+            state().lock().unwrap().buffers.remove(&(buf as usize));
 
             // COM activation of CLSID_DirectX8 & CLSID_D3DX8
             let mut cf: *mut c_void = std::ptr::null_mut();
@@ -2183,6 +2266,11 @@ mod tests {
             // D3DFVF_XYZ (0x02) | D3DFVF_NORMAL (0x10) | D3DFVF_TEX1 (0x100) => 12 + 12 + 8 = 32
             assert_eq!(d3dx8_get_fvf_vertex_size(d3dx as PD3DX8, 0x0112, &mut vsize), S_OK);
             assert_eq!(vsize, 32);
+            // Invalid tex_count > 8 (e.g. 9 and 15) must reject cleanly without shift overflow
+            assert_eq!(d3dx8_get_fvf_vertex_size(d3dx as PD3DX8, 0x0902, &mut vsize), E_INVALIDARG);
+            assert_eq!(vsize, 0);
+            assert_eq!(d3dx8_get_fvf_vertex_size(d3dx as PD3DX8, 0x0F02, &mut vsize), E_INVALIDARG);
+            assert_eq!(vsize, 0);
             ComObj::release(d3dx as PD3DX8);
             ComObj::release(cf2 as PClassFactory);
             assert_eq!(DllCanUnloadNow(), S_OK);

@@ -32,28 +32,30 @@ pub struct DXPMSAMPLE {
 }
 const _: () = assert!(std::mem::size_of::<DXPMSAMPLE>() == 4);
 
-/// Ordered-dither descriptor (`DXDITHERDESC` in `<dxtrans.h>`).
+/// Ordered-dither descriptor (`DXDITHERDESC` in `<dxtrans.h>` / `<dxhelper.h>`):
+/// 24 bytes on Win64; `DXDitherArray` dithers `pSamples` in place.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct DXDITHERDESC {
-    pub pSamples: *const DXPMSAMPLE,
+    pub pSamples: *mut DXPMSAMPLE,
     pub cSamples: DWORD,
     pub x: DWORD,
     pub y: DWORD,
     pub DestSurfaceFmt: DWORD,
-    pub pDest: *mut u8,
 }
-const _: () = assert!(std::mem::size_of::<DXDITHERDESC>() == 32);
+const _: () = assert!(std::mem::size_of::<DXDITHERDESC>() == 24);
 
-/// Linear interpolation state (`DXLIMAPINFO` in `<dxtrans.h>`).
+/// Per-sample linear interpolation descriptor (`DXLIMAPINFO` in `<dxtrans.h>`):
+/// 8 bytes per sample in the `pInfo` array passed to `DXLinearInterpolateArray`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DXLIMAPINFO {
-    pub ulIndex: DWORD,
-    pub ulFrac: DWORD,
-    pub ulInc: DWORD,
+    pub IndexFrac: f32,
+    pub Index: u16,
+    pub Weight: u8,
+    pub _pad: u8,
 }
-const _: () = assert!(std::mem::size_of::<DXLIMAPINFO>() == 12);
+const _: () = assert!(std::mem::size_of::<DXLIMAPINFO>() == 8);
 
 /// 4x4 Bayer ordered dithering threshold table (scaled 0..15).
 const BAYER_4X4: [[u8; 4]; 4] = [
@@ -165,7 +167,7 @@ unsafe extern "win64" fn dx_dither_array(p_desc: *const DXDITHERDESC) {
         return;
     }
     let desc = p_desc.read_unaligned();
-    if desc.pSamples.is_null() || desc.pDest.is_null() || desc.cSamples == 0 {
+    if desc.pSamples.is_null() || desc.cSamples == 0 {
         return;
     }
     let row = (desc.y as usize) & 3;
@@ -173,65 +175,57 @@ unsafe extern "win64" fn dx_dither_array(p_desc: *const DXDITHERDESC) {
         let s = read_sample(desc.pSamples, i);
         let col = ((desc.x as usize).wrapping_add(i)) & 3;
         let threshold = BAYER_4X4[row][col] as u16;
-        match desc.DestSurfaceFmt {
+        let dithered = match desc.DestSurfaceFmt {
             DXPF_RGB565 => {
-                let r = (((s.Red as u16) + (threshold >> 1)).min(255) >> 3) as u16;
-                let g = (((s.Green as u16) + (threshold >> 2)).min(255) >> 2) as u16;
-                let b = (((s.Blue as u16) + (threshold >> 1)).min(255) >> 3) as u16;
-                let px: u16 = (r << 11) | (g << 5) | b;
-                let bytes = px.to_le_bytes();
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), desc.pDest.add(i * 2), 2);
+                let r = (((s.Red as u16) + (threshold >> 1)).min(255) & 0xF8) as u8;
+                let g = (((s.Green as u16) + (threshold >> 2)).min(255) & 0xFC) as u8;
+                let b = (((s.Blue as u16) + (threshold >> 1)).min(255) & 0xF8) as u8;
+                DXPMSAMPLE { Blue: b, Green: g, Red: r, Alpha: s.Alpha }
             }
             DXPF_RGB555 | DXPF_ARGB1555 => {
-                let r = (((s.Red as u16) + (threshold >> 1)).min(255) >> 3) as u16;
-                let g = (((s.Green as u16) + (threshold >> 1)).min(255) >> 3) as u16;
-                let b = (((s.Blue as u16) + (threshold >> 1)).min(255) >> 3) as u16;
-                let a: u16 = if desc.DestSurfaceFmt == DXPF_ARGB1555 && s.Alpha >= 128 {
-                    0x8000
+                let r = (((s.Red as u16) + (threshold >> 1)).min(255) & 0xF8) as u8;
+                let g = (((s.Green as u16) + (threshold >> 1)).min(255) & 0xF8) as u8;
+                let b = (((s.Blue as u16) + (threshold >> 1)).min(255) & 0xF8) as u8;
+                let a = if desc.DestSurfaceFmt == DXPF_ARGB1555 {
+                    if s.Alpha >= 128 { 0xFF } else { 0x00 }
                 } else {
-                    0
+                    s.Alpha
                 };
-                let px: u16 = a | (r << 10) | (g << 5) | b;
-                let bytes = px.to_le_bytes();
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), desc.pDest.add(i * 2), 2);
+                DXPMSAMPLE { Blue: b, Green: g, Red: r, Alpha: a }
             }
-            DXPF_RGB24 => {
-                let b = [s.Blue, s.Green, s.Red];
-                std::ptr::copy_nonoverlapping(b.as_ptr(), desc.pDest.add(i * 3), 3);
-            }
-            _ => {
-                // ARGB32 / RGB32 fallback
-                let a = if desc.DestSurfaceFmt == DXPF_RGB32 { 0xFF } else { s.Alpha };
-                let b = [s.Blue, s.Green, s.Red, a];
-                std::ptr::copy_nonoverlapping(b.as_ptr(), desc.pDest.add(i * 4), 4);
-            }
-        }
+            DXPF_RGB32 => DXPMSAMPLE {
+                Blue: s.Blue,
+                Green: s.Green,
+                Red: s.Red,
+                Alpha: 0xFF,
+            },
+            _ => s,
+        };
+        write_sample(desc.pSamples, i, dithered);
     }
 }
 
 unsafe extern "win64" fn dx_linear_interpolate_array(
     p_src: *const DXPMSAMPLE,
-    p_info: *mut DXLIMAPINFO,
+    p_info: *const DXLIMAPINFO,
     p_dest: *mut DXPMSAMPLE,
     count: DWORD,
 ) {
     if p_src.is_null() || p_info.is_null() || p_dest.is_null() || count == 0 {
         return;
     }
-    let mut info = p_info.read_unaligned();
-    let mut pos: u64 = ((info.ulIndex as u64) << 16) | ((info.ulFrac as u64) & 0xFFFF);
-    let step: u64 = info.ulInc as u64;
     for i in 0..(count as usize) {
-        let idx = (pos >> 16) as usize;
-        let frac = (pos & 0xFFFF) as u32;
-        let inv = 65536 - frac;
+        let info = p_info.add(i).read_unaligned();
+        let idx = info.Index as usize;
+        let w = info.Weight as u32;
         let s0 = read_sample(p_src, idx);
-        let out = if frac == 0 {
+        let out = if w == 0 {
             s0
         } else {
             let s1 = read_sample(p_src, idx + 1);
+            let inv = 255 - w;
             let lerp = |a: u8, b: u8| -> u8 {
-                (((a as u32) * inv + (b as u32) * frac + 32768) >> 16).min(255) as u8
+                (((a as u32) * inv + (b as u32) * w + 127) / 255).min(255) as u8
             };
             DXPMSAMPLE {
                 Blue: lerp(s0.Blue, s1.Blue),
@@ -241,11 +235,7 @@ unsafe extern "win64" fn dx_linear_interpolate_array(
             }
         };
         write_sample(p_dest, i, out);
-        pos = pos.wrapping_add(step);
     }
-    info.ulIndex = (pos >> 16) as DWORD;
-    info.ulFrac = (pos & 0xFFFF) as DWORD;
-    p_info.write_unaligned(info);
 }
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
@@ -359,34 +349,44 @@ mod tests {
             assert_eq!(dst2[0], DXPMSAMPLE { Blue: 10, Green: 20, Red: 30, Alpha: 255 });
             assert_eq!(dst2[1], src);
 
-            // Dither to RGB565
-            let sample = [DXPMSAMPLE { Blue: 0, Green: 255, Red: 255, Alpha: 255 }];
-            let mut out565 = [0u8; 2];
+            // In-place dither to RGB565 (24-byte DXDITHERDESC)
+            let mut sample = [
+                DXPMSAMPLE { Blue: 3, Green: 255, Red: 255, Alpha: 200 },
+                DXPMSAMPLE { Blue: 4, Green: 129, Red: 201, Alpha: 255 },
+            ];
             let desc = DXDITHERDESC {
-                pSamples: sample.as_ptr(),
-                cSamples: 1,
+                pSamples: sample.as_mut_ptr(),
+                cSamples: 2,
                 x: 0,
                 y: 0,
                 DestSurfaceFmt: DXPF_RGB565,
-                pDest: out565.as_mut_ptr(),
             };
+            assert_eq!(std::mem::size_of_val(&desc), 24);
             dx_dither_array(&desc);
-            // Red=31<<11 (0xF800) | Green=63<<5 (0x07E0) | Blue=0 = 0xFFE0
-            assert_eq!(u16::from_le_bytes(out565), 0xFFE0);
+            // At (0,0): threshold=0 -> B=3&0xF8=0, G=255&0xFC=252, R=255&0xF8=248, Alpha preserved
+            assert_eq!(sample[0], DXPMSAMPLE { Blue: 0, Green: 252, Red: 248, Alpha: 200 });
+            // At (1,0): threshold=8 -> threshold>>1=4: B=(4+4)&0xF8=8, R=(201+4)&0xF8=200
+            assert_eq!(sample[1].Blue, 8);
+            assert_eq!(sample[1].Red, 200);
 
-            // Linear interpolation midpoint between black and white
+            // Per-sample 8-byte DXLIMAPINFO array interpolation (must not overwrite pInfo)
             let line = [
                 DXPMSAMPLE { Blue: 0, Green: 0, Red: 0, Alpha: 0 },
                 DXPMSAMPLE { Blue: 200, Green: 100, Red: 50, Alpha: 254 },
             ];
-            let mut info = DXLIMAPINFO {
-                ulIndex: 0,
-                ulFrac: 0x8000, // 0.5
-                ulInc: 0,
-            };
-            let mut interp_out = [DXPMSAMPLE::default()];
-            dx_linear_interpolate_array(line.as_ptr(), &mut info, interp_out.as_mut_ptr(), 1);
+            let info = [
+                DXLIMAPINFO { IndexFrac: 0.5, Index: 0, Weight: 128, _pad: 0 },
+                DXLIMAPINFO { IndexFrac: 1.0, Index: 1, Weight: 0, _pad: 0 },
+            ];
+            let info_snapshot = info;
+            assert_eq!(std::mem::size_of::<DXLIMAPINFO>(), 8);
+            let mut interp_out = [DXPMSAMPLE::default(); 2];
+            dx_linear_interpolate_array(line.as_ptr(), info.as_ptr(), interp_out.as_mut_ptr(), 2);
             assert_eq!(interp_out[0], DXPMSAMPLE { Blue: 100, Green: 50, Red: 25, Alpha: 127 });
+            // Weight == 0 at last element reads only line[1] without OOB read
+            assert_eq!(interp_out[1], line[1]);
+            // Caller DXLIMAPINFO array must remain untouched
+            assert_eq!(info, info_snapshot);
 
             // COM server checks
             assert_eq!(DllCanUnloadNow(), S_OK);

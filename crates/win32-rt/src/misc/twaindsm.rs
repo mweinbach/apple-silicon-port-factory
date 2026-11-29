@@ -226,7 +226,7 @@ struct DiscoveredDevice {
 
 struct ActiveSource {
     identity: TW_IDENTITY,
-    _hmod: usize,
+    hmod: usize,
     ds_entry: usize,
     pending_messages: VecDeque<u16>,
     ui_window: usize,
@@ -403,7 +403,7 @@ unsafe fn autodetect_sources() {
 unsafe fn handle_open_dsm(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u16 {
     let ev_msg = user_misc::RegisterWindowMessageA(b"WINE TWAIN_32 EVENT\0".as_ptr());
     let mut st = state().lock().unwrap();
-    let rc = if !st.initialized {
+    if !st.initialized {
         if !p_origin.is_null() {
             let mut orig = p_origin.read_unaligned();
             let groups = orig.SupportedGroups;
@@ -412,6 +412,12 @@ unsafe fn handle_open_dsm(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u1
                 p_origin.write_unaligned(orig);
             }
         }
+        // Per TWAIN DG_CONTROL/DAT_PARENT/MSG_OPENDSM, p_data is TW_MEMREF pointing to an HWND.
+        st.parent_hwnd = if p_data.is_null() {
+            0
+        } else {
+            (p_data as *const usize).read_unaligned()
+        };
         st.event_message = ev_msg;
         st.current_device = 0;
         st.initialized = true;
@@ -420,9 +426,7 @@ unsafe fn handle_open_dsm(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u1
     } else {
         st.tw_cc = TWCC_SEQERROR;
         TWRC_FAILURE
-    };
-    st.parent_hwnd = p_data as usize;
-    rc
+    }
 }
 
 unsafe fn handle_close_dsm(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u16 {
@@ -437,9 +441,12 @@ unsafe fn handle_close_dsm(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u
         st.tw_cc = TWCC_SUCCESS;
         std::mem::take(&mut st.active_sources)
     };
-    // Close any lingering open data sources outside the mutex.
+    // Close any lingering open data sources and release their loaded modules outside the mutex.
     for src in open_sources {
         let _ = invoke_ds_entry(src.ds_entry, p_origin, DG_CONTROL, DAT_IDENTITY, MSG_CLOSEDS, p_data);
+        if src.hmod != 0 {
+            FreeLibrary(src.hmod as HMODULE);
+        }
     }
     TWRC_SUCCESS
 }
@@ -582,6 +589,7 @@ unsafe fn handle_open_ds(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u16
     if invoke_ds_entry(ds_entry, std::ptr::null_mut(), DG_CONTROL, DAT_IDENTITY, MSG_GET, p_data)
         != TWRC_SUCCESS
     {
+        FreeLibrary(hmod);
         state().lock().unwrap().tw_cc = TWCC_OPERATIONERROR;
         return TWRC_FAILURE;
     }
@@ -600,6 +608,7 @@ unsafe fn handle_open_ds(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u16
     if invoke_ds_entry(ds_entry, p_origin, DG_CONTROL, DAT_IDENTITY, MSG_OPENDS, p_data)
         != TWRC_SUCCESS
     {
+        FreeLibrary(hmod);
         state().lock().unwrap().tw_cc = TWCC_OPERATIONERROR;
         return TWRC_FAILURE;
     }
@@ -608,7 +617,7 @@ unsafe fn handle_open_ds(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u16
     let mut st = state().lock().unwrap();
     st.active_sources.push(ActiveSource {
         identity: final_ident,
-        _hmod: hmod as usize,
+        hmod: hmod as usize,
         ds_entry,
         pending_messages: VecDeque::new(),
         ui_window: 0,
@@ -646,6 +655,9 @@ unsafe fn handle_close_ds(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u1
         MSG_CLOSEDS,
         p_data,
     );
+    if removed.hmod != 0 {
+        FreeLibrary(removed.hmod as HMODULE);
+    }
     state().lock().unwrap().tw_cc = if rc == TWRC_SUCCESS {
         TWCC_SUCCESS
     } else {
@@ -960,19 +972,22 @@ mod tests {
             let cc2 = { status.ConditionCode };
             assert_eq!(cc2, TWCC_SUCCESS);
 
-            // Open DSM (sets DF_DSM2 on DF_APP2 origins)
+            // Open DSM (sets DF_DSM2 on DF_APP2 origins and dereferences *(HWND*)p_data)
             assert_eq!(
                 DSM_Entry(&mut app_id, std::ptr::null_mut(), DG_CONTROL, DAT_PARENT, MSG_OPENDSM, (&mut hwnd as *mut usize).cast()),
                 TWRC_SUCCESS
             );
             let sg = { app_id.SupportedGroups };
             assert_ne!(sg & DF_DSM2, 0);
+            assert_eq!(state().lock().unwrap().parent_hwnd, 0x1234);
 
-            // Double open -> TWCC_SEQERROR
+            // Double open -> TWCC_SEQERROR and MUST NOT overwrite stored parent_hwnd
+            let mut other_hwnd: usize = 0x5678;
             assert_eq!(
-                DSM_Entry(&mut app_id, std::ptr::null_mut(), DG_CONTROL, DAT_PARENT, MSG_OPENDSM, (&mut hwnd as *mut usize).cast()),
+                DSM_Entry(&mut app_id, std::ptr::null_mut(), DG_CONTROL, DAT_PARENT, MSG_OPENDSM, (&mut other_hwnd as *mut usize).cast()),
                 TWRC_FAILURE
             );
+            assert_eq!(state().lock().unwrap().parent_hwnd, 0x1234);
             assert_eq!(
                 DSM_Entry(&mut app_id, std::ptr::null_mut(), DG_CONTROL, DAT_STATUS, MSG_GET, (&mut status as *mut TW_STATUS).cast()),
                 TWRC_SUCCESS
