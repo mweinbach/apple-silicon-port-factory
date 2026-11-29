@@ -17,6 +17,7 @@ pub const STATUS_USER_APC: NTSTATUS = 0x0000_00C0;
 pub const STATUS_TIMEOUT: NTSTATUS = 0x0000_0102;
 pub const STATUS_OBJECT_NAME_EXISTS: NTSTATUS = 0x4000_0000;
 pub const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005u32 as i32;
+pub const STATUS_NO_MORE_FILES: NTSTATUS = 0x8000_0006u32 as i32;
 pub const STATUS_NO_MORE_ENTRIES: NTSTATUS = 0x8000_001Au32 as i32;
 pub const STATUS_UNSUCCESSFUL: NTSTATUS = 0xC000_0001u32 as i32;
 pub const STATUS_NOT_IMPLEMENTED: NTSTATUS = 0xC000_0002u32 as i32;
@@ -26,6 +27,8 @@ pub const STATUS_ACCESS_VIOLATION: NTSTATUS = 0xC000_0005u32 as i32;
 pub const STATUS_INVALID_HANDLE: NTSTATUS = 0xC000_0008u32 as i32;
 pub const STATUS_INVALID_CID: NTSTATUS = 0xC000_000Bu32 as i32;
 pub const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000Du32 as i32;
+pub const STATUS_NO_SUCH_FILE: NTSTATUS = 0xC000_000Fu32 as i32;
+pub const STATUS_INVALID_DEVICE_REQUEST: NTSTATUS = 0xC000_0010u32 as i32;
 pub const STATUS_END_OF_FILE: NTSTATUS = 0xC000_0011u32 as i32;
 pub const STATUS_NO_MEMORY: NTSTATUS = 0xC000_0017u32 as i32;
 pub const STATUS_CONFLICTING_ADDRESSES: NTSTATUS = 0xC000_0018u32 as i32;
@@ -41,6 +44,7 @@ pub const STATUS_OBJECT_NAME_COLLISION: NTSTATUS = 0xC000_0035u32 as i32;
 pub const STATUS_OBJECT_PATH_NOT_FOUND: NTSTATUS = 0xC000_003Au32 as i32;
 pub const STATUS_INVALID_PAGE_PROTECTION: NTSTATUS = 0xC000_0045u32 as i32;
 pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: NTSTATUS = 0xC000_0047u32 as i32;
+pub const STATUS_SECTION_NOT_IMAGE: NTSTATUS = 0xC000_0049u32 as i32;
 pub const STATUS_PRIVILEGE_NOT_HELD: NTSTATUS = 0xC000_0061u32 as i32;
 pub const STATUS_FILE_INVALID: NTSTATUS = 0xC000_0098u32 as i32;
 pub const STATUS_FREE_VM_NOT_AT_BASE: NTSTATUS = 0xC000_009Fu32 as i32;
@@ -93,6 +97,7 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0x0000_0103 => err::ERROR_IO_PENDING,
         0x4000_0000 => 698, // STATUS_OBJECT_NAME_EXISTS -> ERROR_OBJECT_NAME_EXISTS
         0x8000_0005 => err::ERROR_MORE_DATA,
+        0x8000_0006 => err::ERROR_NO_MORE_FILES,
         0x8000_001A => err::ERROR_NO_MORE_ITEMS,
         0xC000_0001 => 31,  // STATUS_UNSUCCESSFUL -> ERROR_GEN_FAILURE
         0xC000_0002 => err::ERROR_CALL_NOT_IMPLEMENTED,
@@ -102,6 +107,8 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0xC000_0008 => err::ERROR_INVALID_HANDLE,
         0xC000_000B => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_CID
         0xC000_000D => err::ERROR_INVALID_PARAMETER,
+        0xC000_000F => err::ERROR_FILE_NOT_FOUND, // STATUS_NO_SUCH_FILE
+        0xC000_0010 => err::ERROR_INVALID_FUNCTION, // STATUS_INVALID_DEVICE_REQUEST
         0xC000_0011 => err::ERROR_HANDLE_EOF,
         0xC000_0017 => err::ERROR_NOT_ENOUGH_MEMORY,
         0xC000_0018 | 0xC000_0019 | 0xC000_002D | 0xC000_009F | 0xC000_00A0 | 0xC000_0141 => {
@@ -117,6 +124,7 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0xC000_003A => err::ERROR_PATH_NOT_FOUND,
         0xC000_0045 => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_PAGE_PROTECTION
         0xC000_0047 => err::ERROR_TOO_MANY_POSTS,
+        0xC000_0049 => err::ERROR_INVALID_PARAMETER, // STATUS_SECTION_NOT_IMAGE
         0xC000_0061 => err::ERROR_PRIVILEGE_NOT_HELD,
         0xC000_0098 => 1006, // STATUS_FILE_INVALID -> ERROR_FILE_INVALID
         0xC000_009D => 1167, // STATUS_DEVICE_NOT_CONNECTED -> ERROR_DEVICE_NOT_CONNECTED
@@ -933,15 +941,18 @@ pub unsafe extern "win64" fn NtSetTimerResolution(desired: u32, set: u8, current
         TIMER_RES.store(desired.max(5000), std::sync::atomic::Ordering::Relaxed);
     }
     if !current.is_null() {
-        *current = TIMER_RES.load(std::sync::atomic::Ordering::Relaxed);
+        std::ptr::write_unaligned(current, TIMER_RES.load(std::sync::atomic::Ordering::Relaxed));
     }
     STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn NtQueryTimerResolution(min: *mut u32, max: *mut u32, cur: *mut u32) -> NTSTATUS {
-    *min = 156_250;
-    *max = 5000;
-    *cur = TIMER_RES.load(std::sync::atomic::Ordering::Relaxed);
+    if min.is_null() || max.is_null() || cur.is_null() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    std::ptr::write_unaligned(min, 156_250);
+    std::ptr::write_unaligned(max, 5000);
+    std::ptr::write_unaligned(cur, TIMER_RES.load(std::sync::atomic::Ordering::Relaxed));
     STATUS_SUCCESS
 }
 
@@ -2530,13 +2541,18 @@ unsafe fn resolve_nt_file_path(obj_attr: *const c_void) -> Result<String, NTSTAT
 
 fn win32_file_err_to_ntstatus(e: u32) -> NTSTATUS {
     match e {
+        err::ERROR_INVALID_FUNCTION => STATUS_INVALID_DEVICE_REQUEST,
         err::ERROR_FILE_NOT_FOUND => STATUS_OBJECT_NAME_NOT_FOUND,
         err::ERROR_PATH_NOT_FOUND => STATUS_OBJECT_PATH_NOT_FOUND,
         err::ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED,
         err::ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE,
+        err::ERROR_NO_MORE_FILES => STATUS_NO_MORE_FILES,
+        err::ERROR_HANDLE_EOF => STATUS_END_OF_FILE,
+        err::ERROR_NOT_SUPPORTED => STATUS_NOT_SUPPORTED,
         err::ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER,
         err::ERROR_ALREADY_EXISTS | err::ERROR_FILE_EXISTS => STATUS_OBJECT_NAME_COLLISION,
-        err::ERROR_HANDLE_EOF => STATUS_END_OF_FILE,
+        err::ERROR_INSUFFICIENT_BUFFER => STATUS_BUFFER_TOO_SMALL,
+        err::ERROR_MORE_DATA => STATUS_BUFFER_OVERFLOW,
         err::ERROR_NOACCESS => STATUS_ACCESS_VIOLATION,
         err::ERROR_INVALID_NAME => STATUS_OBJECT_NAME_INVALID,
         err::ERROR_BROKEN_PIPE => 0xC000_014Bu32 as i32, // STATUS_PIPE_BROKEN
@@ -3329,6 +3345,1458 @@ pub unsafe extern "win64" fn LdrInitializeThunk(_ctx: *mut c_void, _ntdll_base: 
 
 pub unsafe extern "win64" fn RtlUserThreadStart(start: *const c_void, param: *mut c_void) {
     let _ = crate::kernel32::threads::BaseThreadInitThunk(0, start, param);
+}
+
+// ---------------------------------------------------------------------------
+// Internal pub(crate) NT syscall implementations wired into `ntsyscall.rs`.
+// Kept `pub(crate)` (non-exported) so existing `ntdll.dll` export tables stay
+// stable while direct `syscall` dispatch serves full native semantics.
+// ---------------------------------------------------------------------------
+
+#[inline]
+unsafe fn write_iosb(io_status_block: *mut u8, status: NTSTATUS, information: usize) {
+    std::ptr::write_unaligned(io_status_block as *mut i32, status);
+    std::ptr::write_unaligned(io_status_block.add(8) as *mut usize, information);
+}
+
+unsafe fn read_unicode_string_opt(ptr: *const UNICODE_STRING) -> Result<Option<String>, NTSTATUS> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    let us = std::ptr::read_unaligned(ptr);
+    if us.len == 0 {
+        return Ok(Some(String::new()));
+    }
+    if (us.len & 1) != 0 || us.buf.is_null() {
+        return Err(STATUS_OBJECT_NAME_INVALID);
+    }
+    let words = (us.len as usize) / 2;
+    let mut tmp = Vec::with_capacity(words);
+    for i in 0..words {
+        tmp.push(std::ptr::read_unaligned(us.buf.add(i)));
+    }
+    Ok(Some(String::from_utf16_lossy(&tmp)))
+}
+
+unsafe fn validate_optional_event(event: HANDLE) -> Result<Option<std::sync::Arc<crate::handles::Event>>, NTSTATUS> {
+    if event.is_null() {
+        return Ok(None);
+    }
+    if let Some(ev) = crate::handles::get_as::<crate::handles::Event>(event) {
+        ev.reset();
+        Ok(Some(ev))
+    } else if crate::handles::get(event).is_some() {
+        Err(STATUS_OBJECT_TYPE_MISMATCH)
+    } else {
+        Err(STATUS_INVALID_HANDLE)
+    }
+}
+
+pub(crate) unsafe fn nt_device_io_control_file(
+    file_handle: HANDLE,
+    event: HANDLE,
+    _apc_routine: *const c_void,
+    _apc_context: *mut c_void,
+    io_status_block: *mut u8,
+    io_control_code: u32,
+    input_buffer: *const c_void,
+    input_buffer_length: u32,
+    output_buffer: *mut c_void,
+    output_buffer_length: u32,
+) -> NTSTATUS {
+    if io_status_block.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let ev = match validate_optional_event(event) {
+        Ok(e) => e,
+        Err(st) => return st,
+    };
+    let mut returned: u32 = 0;
+    let ok = crate::kernel32::file::DeviceIoControl(
+        file_handle,
+        io_control_code,
+        input_buffer,
+        input_buffer_length,
+        output_buffer,
+        output_buffer_length,
+        &mut returned,
+        std::ptr::null_mut(),
+    );
+    let st = if ok != 0 {
+        if let Some(e) = ev {
+            e.set();
+        }
+        STATUS_SUCCESS
+    } else {
+        let mapped = win32_file_err_to_ntstatus(teb::last_error());
+        if mapped == STATUS_BUFFER_OVERFLOW {
+            if let Some(e) = ev {
+                e.set();
+            }
+        }
+        mapped
+    };
+    write_iosb(io_status_block, st, returned as usize);
+    st
+}
+
+fn nt_canonical_object_type_name(raw: &'static str) -> &'static str {
+    match raw {
+        "Mutex" => "Mutant",
+        "WaitableTimer" => "Timer",
+        "RegKey" => "Key",
+        "IoCompletionPort" => "IoCompletion",
+        "ChildProcess" => "Process",
+        "ChildThread" => "Thread",
+        other => other,
+    }
+}
+
+fn object_nt_name(obj: &std::sync::Arc<dyn crate::handles::KObject>) -> Option<String> {
+    if let Some(f) = obj.as_any().downcast_ref::<crate::kernel32::file::FileObj>() {
+        if !f.win_path.is_empty() {
+            return Some(if f.win_path.starts_with('\\') {
+                f.win_path.clone()
+            } else {
+                format!("\\??\\{}", f.win_path)
+            });
+        }
+        return None;
+    }
+    if let Some(ev) = obj.as_any().downcast_ref::<crate::handles::Event>() {
+        return ev.name.as_ref().map(|n| format!("\\BaseNamedObjects\\{n}"));
+    }
+    if let Some(m) = obj.as_any().downcast_ref::<crate::handles::MutexObj>() {
+        return m.name.as_ref().map(|n| format!("\\BaseNamedObjects\\{n}"));
+    }
+    if let Some(s) = obj.as_any().downcast_ref::<crate::handles::Semaphore>() {
+        return s.name.as_ref().map(|n| format!("\\BaseNamedObjects\\{n}"));
+    }
+    if let Some(t) = obj.as_any().downcast_ref::<crate::handles::WaitableTimer>() {
+        return t.name.as_ref().map(|n| format!("\\BaseNamedObjects\\{n}"));
+    }
+    None
+}
+
+pub(crate) unsafe fn nt_query_object(
+    handle: HANDLE,
+    object_information_class: u32,
+    object_information: *mut u8,
+    object_information_length: u32,
+    return_length: *mut u32,
+) -> NTSTATUS {
+    const OBJECT_BASIC_INFO_SIZE: usize = 56;
+    const OBJECT_NAME_HEADER_SIZE: usize = 16;
+    const OBJECT_TYPE_HEADER_SIZE: usize = 104;
+    const OBJECT_HANDLE_FLAG_INFO_SIZE: usize = 2;
+
+    if !return_length.is_null() {
+        std::ptr::write_unaligned(return_length, 0);
+    }
+    let (type_name, name_opt, flags, granted_access, handle_count, pointer_count): (
+        &'static str,
+        Option<String>,
+        u32,
+        u32,
+        u32,
+        u32,
+    ) = if handle == crate::handles::CURRENT_PROCESS {
+        ("Process", None, 0, 0x001F_FFFF, 1, 1)
+    } else if handle == crate::handles::CURRENT_THREAD {
+        ("Thread", None, 0, 0x001F_FFFF, 1, 1)
+    } else {
+        let Some(obj) = crate::handles::get(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let fl = crate::handles::get_flags(handle).unwrap_or(0);
+        let access = obj
+            .as_any()
+            .downcast_ref::<crate::kernel32::file::FileObj>()
+            .map(|f| f.access)
+            .unwrap_or(0x001F_0003);
+        let strong = std::sync::Arc::strong_count(&obj) as u32;
+        let hcnt = strong.saturating_sub(1).max(1);
+        (
+            nt_canonical_object_type_name(obj.type_name()),
+            object_nt_name(&obj),
+            fl,
+            access,
+            hcnt,
+            strong.max(1),
+        )
+    };
+
+    match object_information_class {
+        0 => {
+            // ObjectBasicInformation (56 bytes on x64)
+            if !return_length.is_null() {
+                std::ptr::write_unaligned(return_length, OBJECT_BASIC_INFO_SIZE as u32);
+            }
+            if (object_information_length as usize) < OBJECT_BASIC_INFO_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if object_information.is_null() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let name_len = match &name_opt {
+                Some(s) => OBJECT_NAME_HEADER_SIZE + (s.encode_utf16().count() + 1) * 2,
+                None => OBJECT_NAME_HEADER_SIZE,
+            };
+            let type_len = OBJECT_TYPE_HEADER_SIZE + (type_name.encode_utf16().count() + 1) * 2;
+            let attrs = if (flags & crate::handles::HANDLE_FLAG_INHERIT) != 0 { OBJ_INHERIT } else { 0 };
+            std::ptr::write_bytes(object_information, 0, OBJECT_BASIC_INFO_SIZE);
+            std::ptr::write_unaligned(object_information.add(0) as *mut u32, attrs);
+            std::ptr::write_unaligned(object_information.add(4) as *mut u32, granted_access);
+            std::ptr::write_unaligned(object_information.add(8) as *mut u32, handle_count);
+            std::ptr::write_unaligned(object_information.add(12) as *mut u32, pointer_count);
+            std::ptr::write_unaligned(object_information.add(36) as *mut u32, name_len as u32);
+            std::ptr::write_unaligned(object_information.add(40) as *mut u32, type_len as u32);
+            STATUS_SUCCESS
+        }
+        1 => {
+            // ObjectNameInformation: UNICODE_STRING (16B) + NUL-terminated UTF-16LE buffer
+            let wide_z = name_opt.as_deref().map(to_wide_z);
+            let needed = match &wide_z {
+                Some(w) => OBJECT_NAME_HEADER_SIZE + w.len() * 2,
+                None => OBJECT_NAME_HEADER_SIZE,
+            };
+            if !return_length.is_null() {
+                std::ptr::write_unaligned(return_length, needed as u32);
+            }
+            if (object_information_length as usize) < needed {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if object_information.is_null() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            std::ptr::write_bytes(object_information, 0, needed);
+            if let Some(w) = wide_z {
+                let str_bytes = ((w.len() - 1) * 2) as u16;
+                let max_bytes = (w.len() * 2) as u16;
+                let buf_ptr = object_information.add(OBJECT_NAME_HEADER_SIZE) as *mut u16;
+                std::ptr::write_unaligned(object_information.add(0) as *mut u16, str_bytes);
+                std::ptr::write_unaligned(object_information.add(2) as *mut u16, max_bytes);
+                std::ptr::write_unaligned(object_information.add(8) as *mut *mut u16, buf_ptr);
+                std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), buf_ptr.cast::<u8>(), w.len() * 2);
+            }
+            STATUS_SUCCESS
+        }
+        2 => {
+            // ObjectTypeInformation: OBJECT_TYPE_INFORMATION (104B on x64) + UTF-16LE TypeName
+            let wide_z = to_wide_z(type_name);
+            let needed = OBJECT_TYPE_HEADER_SIZE + wide_z.len() * 2;
+            if !return_length.is_null() {
+                std::ptr::write_unaligned(return_length, needed as u32);
+            }
+            if (object_information_length as usize) < needed {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if object_information.is_null() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            std::ptr::write_bytes(object_information, 0, needed);
+            let str_bytes = ((wide_z.len() - 1) * 2) as u16;
+            let max_bytes = (wide_z.len() * 2) as u16;
+            let buf_ptr = object_information.add(OBJECT_TYPE_HEADER_SIZE) as *mut u16;
+            std::ptr::write_unaligned(object_information.add(0) as *mut u16, str_bytes);
+            std::ptr::write_unaligned(object_information.add(2) as *mut u16, max_bytes);
+            std::ptr::write_unaligned(object_information.add(8) as *mut *mut u16, buf_ptr);
+            std::ptr::write_unaligned(object_information.add(84) as *mut u32, 0x001F_FFFFu32);
+            std::ptr::copy_nonoverlapping(wide_z.as_ptr().cast::<u8>(), buf_ptr.cast::<u8>(), wide_z.len() * 2);
+            STATUS_SUCCESS
+        }
+        4 => {
+            // ObjectHandleFlagInformation (2 bytes: Inherit: u8, ProtectFromClose: u8)
+            if !return_length.is_null() {
+                std::ptr::write_unaligned(return_length, OBJECT_HANDLE_FLAG_INFO_SIZE as u32);
+            }
+            if (object_information_length as usize) != OBJECT_HANDLE_FLAG_INFO_SIZE {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if object_information.is_null() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            std::ptr::write_unaligned(
+                object_information,
+                ((flags & crate::handles::HANDLE_FLAG_INHERIT) != 0) as u8,
+            );
+            std::ptr::write_unaligned(
+                object_information.add(1),
+                ((flags & crate::handles::HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0) as u8,
+            );
+            STATUS_SUCCESS
+        }
+        _ => STATUS_INVALID_INFO_CLASS,
+    }
+}
+
+pub(crate) unsafe fn nt_query_information_file(
+    file_handle: HANDLE,
+    io_status_block: *mut u8,
+    file_information: *mut u8,
+    length: u32,
+    file_information_class: u32,
+) -> NTSTATUS {
+    use std::os::unix::fs::MetadataExt;
+
+    if io_status_block.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(f) = crate::kernel32::file::get_file(file_handle) else {
+        let st = if crate::handles::get(file_handle).is_some() {
+            STATUS_OBJECT_TYPE_MISMATCH
+        } else {
+            STATUS_INVALID_HANDLE
+        };
+        write_iosb(io_status_block, st, 0);
+        return st;
+    };
+    if file_information.is_null() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+
+    let cap = length as usize;
+    let file_name_without_drive = || -> Vec<u16> {
+        let rel = f.win_path.get(2..).unwrap_or(f.win_path.as_str());
+        to_wide(rel)
+    };
+    let file_mode_flags = || -> u32 {
+        const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+        const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
+        if (f.flags & FILE_FLAG_OVERLAPPED) == 0 {
+            FILE_SYNCHRONOUS_IO_NONALERT
+        } else {
+            0
+        }
+    };
+    let query_pos = || -> Result<i64, NTSTATUS> {
+        let pos = libc::lseek(f.fd(), 0, libc::SEEK_CUR);
+        if pos < 0 {
+            Err(win32_file_err_to_ntstatus(errno_to_win32(last_errno())))
+        } else {
+            Ok(pos as i64)
+        }
+    };
+    let forward_fixed = |win32_class: u32, exact_len: usize| -> NTSTATUS {
+        if cap < exact_len {
+            write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+            return STATUS_INFO_LENGTH_MISMATCH;
+        }
+        if crate::kernel32::file::GetFileInformationByHandleEx(
+            file_handle,
+            win32_class,
+            file_information,
+            length,
+        ) != 0
+        {
+            write_iosb(io_status_block, STATUS_SUCCESS, exact_len);
+            STATUS_SUCCESS
+        } else {
+            let st = win32_file_err_to_ntstatus(teb::last_error());
+            write_iosb(io_status_block, st, 0);
+            st
+        }
+    };
+
+    match file_information_class {
+        4 => forward_fixed(0, 40),   // FileBasicInformation
+        5 => forward_fixed(1, 24),   // FileStandardInformation
+        6 => {
+            // FileInternalInformation (8 bytes: IndexNumber)
+            if cap < 8 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            match f.file().metadata() {
+                Ok(m) => {
+                    std::ptr::write_unaligned(file_information as *mut i64, m.ino() as i64);
+                    write_iosb(io_status_block, STATUS_SUCCESS, 8);
+                    STATUS_SUCCESS
+                }
+                Err(e) => {
+                    let st = win32_file_err_to_ntstatus(errno_to_win32(e.raw_os_error().unwrap_or(0)));
+                    write_iosb(io_status_block, st, 0);
+                    st
+                }
+            }
+        }
+        7 => {
+            // FileEaInformation (4 bytes: EaSize = 0)
+            if cap < 4 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            std::ptr::write_unaligned(file_information as *mut u32, 0);
+            write_iosb(io_status_block, STATUS_SUCCESS, 4);
+            STATUS_SUCCESS
+        }
+        8 => {
+            // FileAccessInformation (4 bytes: AccessFlags)
+            if cap < 4 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            std::ptr::write_unaligned(file_information as *mut u32, f.access);
+            write_iosb(io_status_block, STATUS_SUCCESS, 4);
+            STATUS_SUCCESS
+        }
+        9 | 48 => {
+            // FileNameInformation (9) / FileNormalizedNameInformation (48)
+            if cap < 4 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let w = file_name_without_drive();
+            let total_name_bytes = w.len() * 2;
+            std::ptr::write_unaligned(file_information as *mut u32, total_name_bytes as u32);
+            let avail_bytes = (cap - 4) & !1;
+            let copy_bytes = total_name_bytes.min(avail_bytes);
+            if copy_bytes > 0 {
+                std::ptr::copy_nonoverlapping(
+                    w.as_ptr().cast::<u8>(),
+                    file_information.add(4),
+                    copy_bytes,
+                );
+            }
+            let st = if copy_bytes < total_name_bytes {
+                STATUS_BUFFER_OVERFLOW
+            } else {
+                STATUS_SUCCESS
+            };
+            write_iosb(io_status_block, st, 4 + copy_bytes);
+            st
+        }
+        14 => {
+            // FilePositionInformation (8 bytes: CurrentByteOffset)
+            if cap < 8 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            match query_pos() {
+                Ok(pos) => {
+                    std::ptr::write_unaligned(file_information as *mut i64, pos);
+                    write_iosb(io_status_block, STATUS_SUCCESS, 8);
+                    STATUS_SUCCESS
+                }
+                Err(st) => {
+                    write_iosb(io_status_block, st, 0);
+                    st
+                }
+            }
+        }
+        16 => {
+            // FileModeInformation (4 bytes)
+            if cap < 4 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            std::ptr::write_unaligned(file_information as *mut u32, file_mode_flags());
+            write_iosb(io_status_block, STATUS_SUCCESS, 4);
+            STATUS_SUCCESS
+        }
+        17 => forward_fixed(17, 4), // FileAlignmentInformation
+        18 => {
+            // FileAllInformation: 96B fixed + 4B FileNameLength + UTF-16LE FileName
+            if cap < 100 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut basic = [0u8; 40];
+            let mut std_info = [0u8; 24];
+            if crate::kernel32::file::GetFileInformationByHandleEx(
+                file_handle,
+                0,
+                basic.as_mut_ptr(),
+                40,
+            ) == 0
+                || crate::kernel32::file::GetFileInformationByHandleEx(
+                    file_handle,
+                    1,
+                    std_info.as_mut_ptr(),
+                    24,
+                ) == 0
+            {
+                let st = win32_file_err_to_ntstatus(teb::last_error());
+                write_iosb(io_status_block, st, 0);
+                return st;
+            }
+            let ino = f.file().metadata().map(|m| m.ino() as i64).unwrap_or(0);
+            let pos = query_pos().unwrap_or(0);
+            let w = file_name_without_drive();
+            let total_name_bytes = w.len() * 2;
+            std::ptr::write_bytes(file_information, 0, 100);
+            std::ptr::copy_nonoverlapping(basic.as_ptr(), file_information.add(0), 40);
+            std::ptr::copy_nonoverlapping(std_info.as_ptr(), file_information.add(40), 24);
+            std::ptr::write_unaligned(file_information.add(64) as *mut i64, ino);
+            std::ptr::write_unaligned(file_information.add(72) as *mut u32, 0); // EaSize
+            std::ptr::write_unaligned(file_information.add(76) as *mut u32, f.access);
+            std::ptr::write_unaligned(file_information.add(80) as *mut i64, pos);
+            std::ptr::write_unaligned(file_information.add(88) as *mut u32, file_mode_flags());
+            std::ptr::write_unaligned(file_information.add(92) as *mut u32, 0); // AlignmentRequirement
+            std::ptr::write_unaligned(file_information.add(96) as *mut u32, total_name_bytes as u32);
+            let avail_bytes = (cap - 100) & !1;
+            let copy_bytes = total_name_bytes.min(avail_bytes);
+            if copy_bytes > 0 {
+                std::ptr::copy_nonoverlapping(
+                    w.as_ptr().cast::<u8>(),
+                    file_information.add(100),
+                    copy_bytes,
+                );
+            }
+            let st = if copy_bytes < total_name_bytes {
+                STATUS_BUFFER_OVERFLOW
+            } else {
+                STATUS_SUCCESS
+            };
+            write_iosb(io_status_block, st, 100 + copy_bytes);
+            st
+        }
+        22 => {
+            // FileStreamInformation (24 + "::$DATA" (14B) = 38 bytes for regular files)
+            if cap < 24 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if crate::kernel32::file::GetFileInformationByHandleEx(
+                file_handle,
+                7,
+                file_information,
+                length,
+            ) != 0
+            {
+                let name_bytes = std::ptr::read_unaligned(file_information.add(4) as *const u32) as usize;
+                write_iosb(io_status_block, STATUS_SUCCESS, 24 + name_bytes);
+                STATUS_SUCCESS
+            } else {
+                let st = win32_file_err_to_ntstatus(teb::last_error());
+                write_iosb(io_status_block, st, 0);
+                st
+            }
+        }
+        28 => forward_fixed(8, 16), // FileCompressionInformation
+        34 => {
+            // FileNetworkOpenInformation (56 bytes)
+            if cap < 56 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let mut basic = [0u8; 40];
+            let mut std_info = [0u8; 24];
+            if crate::kernel32::file::GetFileInformationByHandleEx(
+                file_handle,
+                0,
+                basic.as_mut_ptr(),
+                40,
+            ) == 0
+                || crate::kernel32::file::GetFileInformationByHandleEx(
+                    file_handle,
+                    1,
+                    std_info.as_mut_ptr(),
+                    24,
+                ) == 0
+            {
+                let st = win32_file_err_to_ntstatus(teb::last_error());
+                write_iosb(io_status_block, st, 0);
+                return st;
+            }
+            std::ptr::write_bytes(file_information, 0, 56);
+            std::ptr::copy_nonoverlapping(basic.as_ptr(), file_information.add(0), 32); // 4 timestamps
+            std::ptr::copy_nonoverlapping(std_info.as_ptr(), file_information.add(32), 16); // AllocationSize + EndOfFile
+            std::ptr::copy_nonoverlapping(basic.as_ptr().add(32), file_information.add(48), 4); // FileAttributes
+            write_iosb(io_status_block, STATUS_SUCCESS, 56);
+            STATUS_SUCCESS
+        }
+        35 => forward_fixed(9, 8),   // FileAttributeTagInformation
+        43 => forward_fixed(12, 4),  // FileIoPriorityHintInformation
+        55 => forward_fixed(13, 116), // FileRemoteProtocolInformation
+        59 => forward_fixed(18, 24), // FileIdInformation
+        71 => forward_fixed(23, 4),  // FileCaseSensitiveInformation
+        _ => {
+            write_iosb(io_status_block, STATUS_INVALID_INFO_CLASS, 0);
+            STATUS_INVALID_INFO_CLASS
+        }
+    }
+}
+
+pub(crate) unsafe fn nt_set_information_file(
+    file_handle: HANDLE,
+    io_status_block: *mut u8,
+    file_information: *const u8,
+    length: u32,
+    file_information_class: u32,
+) -> NTSTATUS {
+    if io_status_block.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(f) = crate::kernel32::file::get_file(file_handle) else {
+        let st = if crate::handles::get(file_handle).is_some() {
+            STATUS_OBJECT_TYPE_MISMATCH
+        } else {
+            STATUS_INVALID_HANDLE
+        };
+        write_iosb(io_status_block, st, 0);
+        return st;
+    };
+    if file_information.is_null() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let cap = length as usize;
+    let (win32_class, min_len): (u32, usize) = match file_information_class {
+        4 => (0, 40),  // FileBasicInformation
+        10 => (3, 20), // FileRenameInformation
+        13 => (4, 1),  // FileDispositionInformation
+        14 => {
+            // FilePositionInformation (8 bytes: CurrentByteOffset)
+            if cap < 8 {
+                write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            let off = std::ptr::read_unaligned(file_information as *const i64);
+            if off < 0 {
+                write_iosb(io_status_block, STATUS_INVALID_PARAMETER, 0);
+                return STATUS_INVALID_PARAMETER;
+            }
+            let res = libc::lseek(f.fd(), off, libc::SEEK_SET);
+            let st = if res < 0 {
+                win32_file_err_to_ntstatus(errno_to_win32(last_errno()))
+            } else {
+                STATUS_SUCCESS
+            };
+            write_iosb(io_status_block, st, 0);
+            return st;
+        }
+        19 => (5, 8),  // FileAllocationInformation
+        20 => (6, 8),  // FileEndOfFileInformation
+        43 => (12, 4), // FileIoPriorityHintInformation
+        64 => (21, 4), // FileDispositionInformationEx
+        65 => (22, 20), // FileRenameInformationEx
+        71 => (23, 4), // FileCaseSensitiveInformation
+        _ => {
+            write_iosb(io_status_block, STATUS_INVALID_INFO_CLASS, 0);
+            return STATUS_INVALID_INFO_CLASS;
+        }
+    };
+    if cap < min_len {
+        write_iosb(io_status_block, STATUS_INFO_LENGTH_MISMATCH, 0);
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+
+    // For FileRenameInformation(Ex), normalize NT `\??\` / `\DosDevices\` target paths
+    // when RootDirectory is NULL so `SetFileInformationByHandle` receives a Win32 path.
+    let mut normalized_rename: Vec<u8> = Vec::new();
+    let (info_ptr, info_len) = if matches!(file_information_class, 10 | 65) && cap >= 20 {
+        let root_dir = std::ptr::read_unaligned(file_information.add(8) as *const HANDLE);
+        let name_bytes = std::ptr::read_unaligned(file_information.add(16) as *const u32) as usize;
+        if root_dir.is_null() && name_bytes >= 2 && (name_bytes & 1) == 0 && 20 + name_bytes <= cap {
+            let units = read_wide_slice(file_information.add(20) as *const u16, name_bytes / 2);
+            let raw = String::from_utf16_lossy(&units);
+            let win = nt_path_to_win32(&raw);
+            if win != raw {
+                let w = to_wide(&win);
+                let new_name_bytes = w.len() * 2;
+                normalized_rename.resize(20 + new_name_bytes, 0);
+                std::ptr::copy_nonoverlapping(file_information, normalized_rename.as_mut_ptr(), 16);
+                normalized_rename[16..20].copy_from_slice(&(new_name_bytes as u32).to_le_bytes());
+                std::ptr::copy_nonoverlapping(
+                    w.as_ptr().cast::<u8>(),
+                    normalized_rename.as_mut_ptr().add(20),
+                    new_name_bytes,
+                );
+                (normalized_rename.as_ptr(), normalized_rename.len() as u32)
+            } else {
+                (file_information, length)
+            }
+        } else {
+            (file_information, length)
+        }
+    } else {
+        (file_information, length)
+    };
+
+    let ok = crate::kernel32::file::SetFileInformationByHandle(
+        file_handle,
+        win32_class,
+        info_ptr,
+        info_len,
+    );
+    let st = if ok != 0 {
+        STATUS_SUCCESS
+    } else {
+        win32_file_err_to_ntstatus(teb::last_error())
+    };
+    write_iosb(io_status_block, st, 0);
+    st
+}
+
+struct NtDirEntry {
+    name: String,
+    attrs: u32,
+    create: u64,
+    access: u64,
+    write: u64,
+    change: u64,
+    size: u64,
+    alloc_size: u64,
+    ino: u64,
+    reparse_tag: u32,
+}
+
+struct NtDirEnumState {
+    owner: std::sync::Weak<crate::kernel32::file::FileObj>,
+    mask: Option<String>,
+    entries: Vec<NtDirEntry>,
+    cursor: usize,
+}
+
+fn nt_dir_enums() -> &'static std::sync::Mutex<std::collections::HashMap<usize, NtDirEnumState>> {
+    static MAP: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, NtDirEnumState>>,
+    > = std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn nt_wildcard_match(pattern: &str, name: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" || pattern == "*.*" {
+        return true;
+    }
+    let pat: Vec<char> = pattern.chars().flat_map(|c| c.to_lowercase()).collect();
+    let txt: Vec<char> = name.chars().flat_map(|c| c.to_lowercase()).collect();
+    // DOS convention: trailing ".*" matches names without a dot (e.g. "foo.*" matches "foo").
+    let match_slice = |p: &[char], t: &[char]| -> bool {
+        let (mut pi, mut ti) = (0usize, 0usize);
+        let mut star_pi: Option<usize> = None;
+        let mut star_ti: usize = 0;
+        while ti < t.len() {
+            if pi < p.len() && (p[pi] == '?' || p[pi] == '>' || p[pi] == t[ti]) {
+                pi += 1;
+                ti += 1;
+            } else if pi < p.len() && (p[pi] == '*' || p[pi] == '<') {
+                star_pi = Some(pi);
+                star_ti = ti;
+                pi += 1;
+            } else if let Some(sp) = star_pi {
+                pi = sp + 1;
+                star_ti += 1;
+                ti = star_ti;
+            } else {
+                return false;
+            }
+        }
+        while pi < p.len() && (p[pi] == '*' || p[pi] == '<') {
+            pi += 1;
+        }
+        pi == p.len()
+    };
+    if match_slice(&pat, &txt) {
+        return true;
+    }
+    if !txt.contains(&'.') && pat.len() >= 2 && pat[pat.len() - 2] == '.' && pat[pat.len() - 1] == '*' {
+        return match_slice(&pat[..pat.len() - 2], &txt);
+    }
+    false
+}
+
+unsafe fn collect_nt_dir_entries(dir_fd: i32, mask: Option<&str>) -> Result<Vec<NtDirEntry>, NTSTATUS> {
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+    const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { libc::closedir(self.0) };
+            }
+        }
+    }
+
+    let times_of = |st: &libc::stat| -> (u64, u64, u64, u64) {
+        #[cfg(target_vendor = "apple")]
+        let (bsec, bnsec) = (st.st_birthtime as i64, st.st_birthtime_nsec as i64);
+        #[cfg(not(target_vendor = "apple"))]
+        let (bsec, bnsec) = (0i64, 0i64);
+        let ctime = unix_to_filetime(st.st_ctime as i64, st.st_ctime_nsec as i64);
+        let create = if bsec != 0 { unix_to_filetime(bsec, bnsec) } else { ctime };
+        let access = unix_to_filetime(st.st_atime as i64, st.st_atime_nsec as i64);
+        let write = unix_to_filetime(st.st_mtime as i64, st.st_mtime_nsec as i64);
+        (create, access, write, ctime)
+    };
+    let attrs_of = |st: &libc::stat, name: &str| -> u32 {
+        let mut a = if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_ARCHIVE
+        };
+        if (st.st_mode & 0o200) == 0 {
+            a |= FILE_ATTRIBUTE_READONLY;
+        }
+        if name.starts_with('.') && name != "." && name != ".." {
+            a |= FILE_ATTRIBUTE_HIDDEN;
+        }
+        a
+    };
+
+    let mut dir_st: libc::stat = std::mem::zeroed();
+    if libc::fstat(dir_fd, &mut dir_st) != 0 {
+        return Err(win32_file_err_to_ntstatus(errno_to_win32(last_errno())));
+    }
+    let live_dir_path: Option<std::path::PathBuf> = {
+        #[cfg(target_vendor = "apple")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let mut pbuf = [0u8; libc::PATH_MAX as usize];
+            if libc::fcntl(dir_fd, libc::F_GETPATH, pbuf.as_mut_ptr()) == 0 {
+                let cstr = std::ffi::CStr::from_ptr(pbuf.as_ptr() as *const libc::c_char);
+                Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(cstr.to_bytes())))
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            None
+        }
+    };
+    if live_dir_path.as_deref().is_some_and(crate::path::is_host_private_keystore_path) {
+        return Err(STATUS_ACCESS_DENIED);
+    }
+
+    let dup_fd = libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0);
+    if dup_fd < 0 {
+        return Err(win32_file_err_to_ntstatus(errno_to_win32(last_errno())));
+    }
+    let dirp = libc::fdopendir(dup_fd);
+    if dirp.is_null() {
+        let e = last_errno();
+        libc::close(dup_fd);
+        return Err(win32_file_err_to_ntstatus(errno_to_win32(e)));
+    }
+    let _guard = DirGuard(dirp);
+    libc::rewinddir(dirp);
+
+    let mut out = Vec::new();
+    let (dc, da, dw, dch) = times_of(&dir_st);
+    if mask.is_none_or(|m| nt_wildcard_match(m, ".")) {
+        out.push(NtDirEntry {
+            name: ".".to_string(),
+            attrs: FILE_ATTRIBUTE_DIRECTORY,
+            create: dc,
+            access: da,
+            write: dw,
+            change: dch,
+            size: 0,
+            alloc_size: 0,
+            ino: dir_st.st_ino as u64,
+            reparse_tag: 0,
+        });
+    }
+    let mut parent_st: libc::stat = std::mem::zeroed();
+    let parent_st = if libc::fstatat(dir_fd, b"..\0".as_ptr() as *const libc::c_char, &mut parent_st, 0) == 0 {
+        parent_st
+    } else {
+        dir_st
+    };
+    let (pc, pa, pw, pch) = times_of(&parent_st);
+    if mask.is_none_or(|m| nt_wildcard_match(m, "..")) {
+        out.push(NtDirEntry {
+            name: "..".to_string(),
+            attrs: FILE_ATTRIBUTE_DIRECTORY,
+            create: pc,
+            access: pa,
+            write: pw,
+            change: pch,
+            size: 0,
+            alloc_size: 0,
+            ino: parent_st.st_ino as u64,
+            reparse_tag: 0,
+        });
+    }
+
+    let mut children = Vec::new();
+    loop {
+        #[cfg(target_vendor = "apple")]
+        {
+            *libc::__error() = 0;
+        }
+        let ent = libc::readdir(dirp);
+        if ent.is_null() {
+            #[cfg(target_vendor = "apple")]
+            let e = *libc::__error();
+            #[cfg(not(target_vendor = "apple"))]
+            let e = 0;
+            if e != 0 {
+                return Err(win32_file_err_to_ntstatus(errno_to_win32(e)));
+            }
+            break;
+        }
+        let name_cstr = std::ffi::CStr::from_ptr((*ent).d_name.as_ptr());
+        if name_cstr.to_bytes() == b"." || name_cstr.to_bytes() == b".." {
+            continue;
+        }
+        #[cfg(unix)]
+        if let Some(ref base) = live_dir_path {
+            use std::os::unix::ffi::OsStrExt;
+            let child_path = base.join(std::ffi::OsStr::from_bytes(name_cstr.to_bytes()));
+            if crate::path::is_host_private_keystore_path(&child_path) {
+                continue;
+            }
+        }
+        let name = name_cstr.to_string_lossy().into_owned();
+        if let Some(m) = mask {
+            if !nt_wildcard_match(m, &name) {
+                continue;
+            }
+        }
+        let mut sm: libc::stat = std::mem::zeroed();
+        if libc::fstatat(dir_fd, name_cstr.as_ptr(), &mut sm, libc::AT_SYMLINK_NOFOLLOW) != 0 {
+            let e = last_errno();
+            if e == libc::ENOENT {
+                continue;
+            }
+            return Err(win32_file_err_to_ntstatus(errno_to_win32(e)));
+        }
+        let is_symlink = (sm.st_mode & libc::S_IFMT) == libc::S_IFLNK;
+        let m = if is_symlink {
+            let mut target_st: libc::stat = std::mem::zeroed();
+            if libc::fstatat(dir_fd, name_cstr.as_ptr(), &mut target_st, 0) == 0 {
+                target_st
+            } else {
+                sm
+            }
+        } else {
+            sm
+        };
+        let is_dir = (m.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        let mut attrs = attrs_of(&m, &name);
+        let reparse_tag = if is_symlink {
+            attrs |= FILE_ATTRIBUTE_REPARSE_POINT;
+            IO_REPARSE_TAG_SYMLINK
+        } else {
+            0
+        };
+        let (c, a, w, ch) = times_of(&m);
+        let size = if is_dir { 0 } else { m.st_size.max(0) as u64 };
+        let alloc_size = if is_dir { 0 } else { (m.st_blocks.max(0) as u64) * 512 };
+        children.push(NtDirEntry {
+            name,
+            attrs,
+            create: c,
+            access: a,
+            write: w,
+            change: ch,
+            size,
+            alloc_size,
+            ino: sm.st_ino as u64,
+            reparse_tag,
+        });
+    }
+    children.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.extend(children);
+    Ok(out)
+}
+
+pub(crate) unsafe fn nt_query_directory_file(
+    file_handle: HANDLE,
+    event: HANDLE,
+    _apc_routine: *const c_void,
+    _apc_context: *mut c_void,
+    io_status_block: *mut u8,
+    file_information: *mut u8,
+    length: u32,
+    file_information_class: u32,
+    return_single_entry: u8,
+    file_name: *const UNICODE_STRING,
+    restart_scan: u8,
+) -> NTSTATUS {
+    if io_status_block.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let ev = match validate_optional_event(event) {
+        Ok(e) => e,
+        Err(st) => return st,
+    };
+    let header_len: usize = match file_information_class {
+        1 => 64,  // FileDirectoryInformation
+        2 => 68,  // FileFullDirectoryInformation
+        3 => 94,  // FileBothDirectoryInformation
+        12 => 12, // FileNamesInformation
+        37 => 104, // FileIdBothDirectoryInformation
+        38 => 80, // FileIdFullDirectoryInformation
+        60 => 88, // FileIdExtdDirectoryInformation
+        _ => return STATUS_INVALID_INFO_CLASS,
+    };
+    let cap = length as usize;
+    if cap < header_len + 2 {
+        return STATUS_INFO_LENGTH_MISMATCH;
+    }
+    if file_information.is_null() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    let Some(f) = crate::kernel32::file::get_file(file_handle) else {
+        return if crate::handles::get(file_handle).is_some() {
+            STATUS_OBJECT_TYPE_MISMATCH
+        } else {
+            STATUS_INVALID_HANDLE
+        };
+    };
+    if f.kind != crate::kernel32::file::FileKind::Dir {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let req_mask = match read_unicode_string_opt(file_name) {
+        Ok(Some(s)) if !s.is_empty() => Some(s),
+        Ok(_) => None,
+        Err(st) => return st,
+    };
+
+    let key = std::sync::Arc::as_ptr(&f) as usize;
+    let mut enums = nt_dir_enums().lock().unwrap_or_else(|e| e.into_inner());
+    // Prune closed directory FileObj entries to prevent unbounded growth or address reuse aliasing.
+    enums.retain(|_, v| v.owner.strong_count() > 0);
+
+    let needs_init = match enums.get(&key) {
+        Some(existing) => {
+            !existing.owner.upgrade().is_some_and(|o| std::sync::Arc::ptr_eq(&o, &f))
+        }
+        None => true,
+    };
+    if needs_init || restart_scan != 0 {
+        let effective_mask = if needs_init {
+            req_mask
+        } else if req_mask.is_some() {
+            req_mask
+        } else {
+            enums.get(&key).and_then(|s| s.mask.clone())
+        };
+        let entries = match collect_nt_dir_entries(f.fd(), effective_mask.as_deref()) {
+            Ok(v) => v,
+            Err(st) => {
+                write_iosb(io_status_block, st, 0);
+                return st;
+            }
+        };
+        let is_empty = entries.is_empty();
+        enums.insert(
+            key,
+            NtDirEnumState {
+                owner: std::sync::Arc::downgrade(&f),
+                mask: effective_mask,
+                entries,
+                cursor: 0,
+            },
+        );
+        if needs_init && is_empty {
+            if let Some(e) = ev {
+                e.set();
+            }
+            write_iosb(io_status_block, STATUS_NO_SUCH_FILE, 0);
+            return STATUS_NO_SUCH_FILE;
+        }
+    }
+
+    let state = enums.get_mut(&key).unwrap();
+    if state.cursor >= state.entries.len() {
+        if let Some(e) = ev {
+            e.set();
+        }
+        write_iosb(io_status_block, STATUS_NO_MORE_FILES, 0);
+        return STATUS_NO_MORE_FILES;
+    }
+
+    let mut off = 0usize;
+    let mut last_off: Option<usize> = None;
+    let mut total_written = 0usize;
+    let mut overflow = false;
+
+    while state.cursor < state.entries.len() {
+        let entry = &state.entries[state.cursor];
+        let w = to_wide(&entry.name);
+        let name_bytes = w.len() * 2;
+        let rec_len = header_len + name_bytes;
+
+        if off + rec_len > cap {
+            if last_off.is_none() {
+                // First entry does not fully fit: write truncated first entry and report STATUS_BUFFER_OVERFLOW.
+                let dst = file_information;
+                std::ptr::write_bytes(dst, 0, header_len);
+                let copy_bytes = (cap - header_len) & !1;
+                write_nt_dir_entry_header(dst, file_information_class, state.cursor as u32, entry, name_bytes as u32);
+                if copy_bytes > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        w.as_ptr().cast::<u8>(),
+                        dst.add(header_len),
+                        copy_bytes,
+                    );
+                }
+                state.cursor += 1;
+                total_written = header_len + copy_bytes;
+                overflow = true;
+            }
+            break;
+        }
+
+        if let Some(prev) = last_off {
+            std::ptr::write_unaligned(file_information.add(prev) as *mut u32, (off - prev) as u32);
+        }
+        let dst = file_information.add(off);
+        std::ptr::write_bytes(dst, 0, header_len);
+        write_nt_dir_entry_header(dst, file_information_class, state.cursor as u32, entry, name_bytes as u32);
+        if name_bytes > 0 {
+            std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), dst.add(header_len), name_bytes);
+        }
+        last_off = Some(off);
+        total_written = off + rec_len;
+        state.cursor += 1;
+        if return_single_entry != 0 {
+            break;
+        }
+        let next_off = (off + rec_len + 7) & !7;
+        if next_off >= cap {
+            break;
+        }
+        off = next_off;
+    }
+
+    drop(enums);
+    let st = if overflow { STATUS_BUFFER_OVERFLOW } else { STATUS_SUCCESS };
+    write_iosb(io_status_block, st, total_written);
+    if let Some(e) = ev {
+        e.set();
+    }
+    st
+}
+
+unsafe fn write_nt_dir_entry_header(
+    dst: *mut u8,
+    info_class: u32,
+    file_index: u32,
+    entry: &NtDirEntry,
+    name_bytes: u32,
+) {
+    // NextEntryOffset at +0 is already zeroed by caller.
+    std::ptr::write_unaligned(dst.add(4) as *mut u32, file_index);
+    if info_class == 12 {
+        // FileNamesInformation: NextEntryOffset@0, FileIndex@4, FileNameLength@8, FileName@12
+        std::ptr::write_unaligned(dst.add(8) as *mut u32, name_bytes);
+        return;
+    }
+    std::ptr::write_unaligned(dst.add(8) as *mut u64, entry.create);
+    std::ptr::write_unaligned(dst.add(16) as *mut u64, entry.access);
+    std::ptr::write_unaligned(dst.add(24) as *mut u64, entry.write);
+    std::ptr::write_unaligned(dst.add(32) as *mut u64, entry.change);
+    std::ptr::write_unaligned(dst.add(40) as *mut u64, entry.size);
+    std::ptr::write_unaligned(dst.add(48) as *mut u64, entry.alloc_size);
+    std::ptr::write_unaligned(dst.add(56) as *mut u32, entry.attrs);
+    std::ptr::write_unaligned(dst.add(60) as *mut u32, name_bytes);
+    match info_class {
+        1 => {} // FileDirectoryInformation (header 64)
+        2 | 3 => {
+            // FileFullDirectoryInformation (header 68) / FileBothDirectoryInformation (header 94)
+            std::ptr::write_unaligned(dst.add(64) as *mut u32, entry.reparse_tag);
+        }
+        37 => {
+            // FileIdBothDirectoryInformation (header 104)
+            std::ptr::write_unaligned(dst.add(64) as *mut u32, entry.reparse_tag);
+            std::ptr::write_unaligned(dst.add(96) as *mut u64, entry.ino);
+        }
+        38 => {
+            // FileIdFullDirectoryInformation (header 80)
+            std::ptr::write_unaligned(dst.add(64) as *mut u32, entry.reparse_tag);
+            std::ptr::write_unaligned(dst.add(72) as *mut u64, entry.ino);
+        }
+        60 => {
+            // FileIdExtdDirectoryInformation (header 88)
+            std::ptr::write_unaligned(dst.add(64) as *mut u32, 0); // EaSize
+            std::ptr::write_unaligned(dst.add(68) as *mut u32, entry.reparse_tag);
+            std::ptr::write_unaligned(dst.add(72) as *mut u64, entry.ino); // FileId (128-bit low 64)
+        }
+        _ => {}
+    }
+}
+
+pub(crate) unsafe fn nt_open_key(
+    key_handle: *mut HANDLE,
+    desired_access: u32,
+    object_attributes: *const c_void,
+) -> NTSTATUS {
+    const HKEY_CLASSES_ROOT: HANDLE = 0x8000_0000usize as HANDLE;
+    const HKEY_CURRENT_USER: HANDLE = 0x8000_0001usize as HANDLE;
+    const HKEY_LOCAL_MACHINE: HANDLE = 0x8000_0002usize as HANDLE;
+    const HKEY_USERS: HANDLE = 0x8000_0003usize as HANDLE;
+
+    if key_handle.is_null() {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    std::ptr::write_unaligned(key_handle, std::ptr::null_mut());
+    if object_attributes.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let root_dir = std::ptr::read_unaligned((object_attributes as *const u8).add(8) as *const HANDLE);
+    let name_ptr =
+        std::ptr::read_unaligned((object_attributes as *const u8).add(16) as *const *const UNICODE_STRING);
+    let raw = match read_unicode_string_opt(name_ptr) {
+        Ok(Some(s)) => s,
+        Ok(None) => return STATUS_INVALID_PARAMETER,
+        Err(st) => return st,
+    };
+    let attrs = object_attributes_flags(object_attributes);
+
+    let rc = if !root_dir.is_null() {
+        if raw.starts_with('\\') {
+            return STATUS_OBJECT_NAME_INVALID;
+        }
+        let sub_w = to_wide_z(&raw);
+        crate::advapi32::RegOpenKeyExW(root_dir, sub_w.as_ptr(), 0, desired_access, key_handle)
+    } else {
+        let lower = raw.to_ascii_lowercase();
+        let trimmed = lower.trim_end_matches('\\');
+        if trimmed == "\\registry\\machine" {
+            let empty = [0u16];
+            crate::advapi32::RegOpenKeyExW(HKEY_LOCAL_MACHINE, empty.as_ptr(), 0, desired_access, key_handle)
+        } else if let Some(rest) = raw
+            .get("\\registry\\machine\\".len()..)
+            .filter(|_| lower.starts_with("\\registry\\machine\\"))
+        {
+            let sub_w = to_wide_z(rest);
+            crate::advapi32::RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub_w.as_ptr(), 0, desired_access, key_handle)
+        } else if trimmed == "\\registry\\user" {
+            let empty = [0u16];
+            crate::advapi32::RegOpenKeyExW(HKEY_USERS, empty.as_ptr(), 0, desired_access, key_handle)
+        } else if let Some(rest) = raw
+            .get("\\registry\\user\\".len()..)
+            .filter(|_| lower.starts_with("\\registry\\user\\"))
+        {
+            let sub_w = to_wide_z(rest);
+            let r1 = crate::advapi32::RegOpenKeyExW(HKEY_USERS, sub_w.as_ptr(), 0, desired_access, key_handle);
+            if r1 == err::ERROR_FILE_NOT_FOUND {
+                // Map `\Registry\User\<SID>\<subpath>` or `\Registry\User\.Default\<subpath>` to HKCU.
+                let after_user = rest.split_once('\\').map_or("", |(_, tail)| tail);
+                let hkcu_sub = to_wide_z(after_user);
+                crate::advapi32::RegOpenKeyExW(
+                    HKEY_CURRENT_USER,
+                    hkcu_sub.as_ptr(),
+                    0,
+                    desired_access,
+                    key_handle,
+                )
+            } else {
+                r1
+            }
+        } else if trimmed == "\\registry\\classes" {
+            let empty = [0u16];
+            crate::advapi32::RegOpenKeyExW(HKEY_CLASSES_ROOT, empty.as_ptr(), 0, desired_access, key_handle)
+        } else if let Some(rest) = raw
+            .get("\\registry\\classes\\".len()..)
+            .filter(|_| lower.starts_with("\\registry\\classes\\"))
+        {
+            let sub_w = to_wide_z(rest);
+            crate::advapi32::RegOpenKeyExW(HKEY_CLASSES_ROOT, sub_w.as_ptr(), 0, desired_access, key_handle)
+        } else if !raw.starts_with('\\') {
+            return STATUS_OBJECT_NAME_INVALID;
+        } else {
+            return STATUS_OBJECT_PATH_NOT_FOUND;
+        }
+    };
+
+    if rc == err::ERROR_SUCCESS {
+        if (attrs & OBJ_INHERIT) != 0 {
+            let opened = std::ptr::read_unaligned(key_handle);
+            crate::handles::set_flags(
+                opened,
+                crate::handles::HANDLE_FLAG_INHERIT,
+                crate::handles::HANDLE_FLAG_INHERIT,
+            );
+        }
+        STATUS_SUCCESS
+    } else {
+        match rc {
+            err::ERROR_FILE_NOT_FOUND => STATUS_OBJECT_NAME_NOT_FOUND,
+            err::ERROR_PATH_NOT_FOUND => STATUS_OBJECT_PATH_NOT_FOUND,
+            err::ERROR_ACCESS_DENIED => STATUS_ACCESS_DENIED,
+            err::ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE,
+            err::ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER,
+            _ => STATUS_UNSUCCESSFUL,
+        }
+    }
+}
+
+pub(crate) unsafe fn nt_open_section(
+    section_handle: *mut HANDLE,
+    _desired_access: u32,
+    object_attributes: *const c_void,
+) -> NTSTATUS {
+    if section_handle.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    std::ptr::write_unaligned(section_handle, std::ptr::null_mut());
+    if object_attributes.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(name) = object_attributes_name(object_attributes).filter(|s| !s.is_empty()) else {
+        return STATUS_OBJECT_NAME_INVALID;
+    };
+    let handle_flags = if (object_attributes_flags(object_attributes) & OBJ_INHERIT) != 0 {
+        crate::handles::HANDLE_FLAG_INHERIT
+    } else {
+        0
+    };
+    let mut names = crate::thread::defer_lock(crate::handles::named_objects());
+    if let Some(existing) = names.get(&name) {
+        if existing.has_open_handles() {
+            if existing.as_any().is::<crate::kernel32::file::MappingObj>() {
+                let h = crate::handles::insert_with_flags(existing.clone(), handle_flags);
+                drop(names);
+                std::ptr::write_unaligned(section_handle, h);
+                return STATUS_SUCCESS;
+            }
+            drop(names);
+            return STATUS_OBJECT_TYPE_MISMATCH;
+        }
+        names.remove(&name);
+    }
+    drop(names);
+    STATUS_OBJECT_NAME_NOT_FOUND
+}
+
+pub(crate) unsafe fn nt_query_section(
+    section_handle: HANDLE,
+    section_information_class: u32,
+    section_information: *mut u8,
+    section_information_length: usize,
+    return_length: *mut usize,
+) -> NTSTATUS {
+    const SECTION_BASIC_INFO_SIZE: usize = 24;
+    const SECTION_IMAGE_INFO_SIZE: usize = 64;
+    const SEC_COMMIT: u32 = 0x0800_0000;
+
+    if !return_length.is_null() {
+        std::ptr::write_unaligned(return_length, 0);
+    }
+    match section_information_class {
+        0 => {
+            // SectionBasicInformation (24 bytes on x64): BaseAddress@0, Attributes@8, Size@16
+            if section_information_length < SECTION_BASIC_INFO_SIZE {
+                if !return_length.is_null() {
+                    std::ptr::write_unaligned(return_length, SECTION_BASIC_INFO_SIZE);
+                }
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if section_information.is_null() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            let Some(size) = crate::kernel32::file::mapping_size(section_handle) else {
+                return if crate::handles::get(section_handle).is_some() {
+                    STATUS_OBJECT_TYPE_MISMATCH
+                } else {
+                    STATUS_INVALID_HANDLE
+                };
+            };
+            std::ptr::write_bytes(section_information, 0, SECTION_BASIC_INFO_SIZE);
+            std::ptr::write_unaligned(section_information.add(0) as *mut usize, 0);
+            std::ptr::write_unaligned(section_information.add(8) as *mut u32, SEC_COMMIT);
+            std::ptr::write_unaligned(section_information.add(16) as *mut i64, size as i64);
+            if !return_length.is_null() {
+                std::ptr::write_unaligned(return_length, SECTION_BASIC_INFO_SIZE);
+            }
+            STATUS_SUCCESS
+        }
+        1 => {
+            // SectionImageInformation (64 bytes on x64)
+            if section_information_length < SECTION_IMAGE_INFO_SIZE {
+                if !return_length.is_null() {
+                    std::ptr::write_unaligned(return_length, SECTION_IMAGE_INFO_SIZE);
+                }
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            if section_information.is_null() {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if crate::kernel32::file::mapping_size(section_handle).is_none() {
+                return if crate::handles::get(section_handle).is_some() {
+                    STATUS_OBJECT_TYPE_MISMATCH
+                } else {
+                    STATUS_INVALID_HANDLE
+                };
+            }
+            STATUS_SECTION_NOT_IMAGE
+        }
+        _ => STATUS_INVALID_INFO_CLASS,
+    }
+}
+
+pub(crate) unsafe fn nt_create_timer(
+    timer_handle: *mut HANDLE,
+    _desired_access: u32,
+    object_attributes: *const c_void,
+    timer_type: u32,
+) -> NTSTATUS {
+    // TIMER_TYPE: NotificationTimer = 0 (manual reset), SynchronizationTimer = 1 (auto reset).
+    if timer_handle.is_null() || timer_type > 1 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let attrs = object_attributes_flags(object_attributes);
+    let handle_flags = if (attrs & OBJ_INHERIT) != 0 {
+        crate::handles::HANDLE_FLAG_INHERIT
+    } else {
+        0
+    };
+    let manual_reset = timer_type == 0;
+    let name = object_attributes_name(object_attributes).filter(|s| !s.is_empty());
+
+    let Some(n) = name else {
+        let timer = std::sync::Arc::new(crate::handles::WaitableTimer::new(manual_reset, None));
+        std::ptr::write_unaligned(timer_handle, crate::handles::insert_with_flags(timer, handle_flags));
+        return STATUS_SUCCESS;
+    };
+
+    let mut names = crate::thread::defer_lock(crate::handles::named_objects());
+    if let Some(existing) = names.get(&n) {
+        if existing.has_open_handles() {
+            if !existing.as_any().is::<crate::handles::WaitableTimer>() {
+                drop(names);
+                std::ptr::write_unaligned(timer_handle, std::ptr::null_mut());
+                return STATUS_OBJECT_TYPE_MISMATCH;
+            }
+            if (attrs & OBJ_OPENIF) != 0 {
+                let h = crate::handles::insert_with_flags(existing.clone(), handle_flags);
+                drop(names);
+                std::ptr::write_unaligned(timer_handle, h);
+                return STATUS_OBJECT_NAME_EXISTS;
+            }
+            drop(names);
+            std::ptr::write_unaligned(timer_handle, std::ptr::null_mut());
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+        names.remove(&n);
+    }
+    let timer: std::sync::Arc<dyn crate::handles::KObject> =
+        std::sync::Arc::new(crate::handles::WaitableTimer::new(manual_reset, Some(n.clone())));
+    let h = crate::handles::insert_with_flags(timer.clone(), handle_flags);
+    names.insert(n, timer);
+    drop(names);
+    std::ptr::write_unaligned(timer_handle, h);
+    STATUS_SUCCESS
+}
+
+pub(crate) unsafe fn nt_wait_for_multiple_objects32(
+    count: u32,
+    handles32: *const i32,
+    wait_type: u32,
+    alertable: u8,
+    timeout: *const i64,
+) -> NTSTATUS {
+    const MAXIMUM_WAIT_OBJECTS: usize = 64;
+    if count == 0 || (count as usize) > MAXIMUM_WAIT_OBJECTS || handles32.is_null() || wait_type > 1 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut converted = [std::ptr::null_mut(); MAXIMUM_WAIT_OBJECTS];
+    for (i, slot) in converted.iter_mut().take(count as usize).enumerate() {
+        let h32 = std::ptr::read_unaligned(handles32.add(i));
+        *slot = (h32 as isize) as HANDLE;
+    }
+    NtWaitForMultipleObjects(count, converted.as_ptr(), wait_type, alertable, timeout)
 }
 
 #[cfg(test)]
