@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
-    com_add_ref, com_call_add_ref, com_call_release, com_call_slot_raw, com_release, read_guid,
+    com_add_ref, com_call_add_ref, com_call_slot_raw, com_release, read_guid,
     register_vtable_once, warn_qi_failed_once, write_null_out, ComObj, ComPtr, Guid, IID_IUnknown,
 };
 use crate::misc::wmasf::{parse_asf_header, ASF_AUDIO_MEDIA};
@@ -103,7 +103,7 @@ struct AsyncReaderState {
     started: bool,
     paused: bool,
     url: String,
-    callback: Option<ComPtr>,
+    callback: Option<Arc<ComPtr>>,
     context: usize,
     user_clock: bool,
     user_time: u64,
@@ -224,7 +224,7 @@ unsafe extern "win64" fn ar_open(
         Ok(t) => t,
         Err(hr) => return hr,
     };
-    let cb_ptr = ComPtr::retain(p_callback);
+    let cb_ptr = ComPtr::retain(p_callback).map(Arc::new);
     let old_cb = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         st.opened = true;
@@ -366,14 +366,13 @@ unsafe extern "win64" fn ar_start(
         st.started = true;
         st.paused = false;
         st.context = pv_context as usize;
-        st.callback.as_ref().map(|c| c.as_ptr())
+        st.callback.clone()
     };
-    if let Some(p) = cb {
-        com_call_add_ref(p);
+    if let Some(c) = cb {
+        let p = c.as_ptr();
         fire_status_callback(p, WMT_STARTED, S_OK, pv_context);
         fire_status_callback(p, WMT_END_OF_STREAMING, S_OK, pv_context);
         fire_status_callback(p, WMT_EOF, S_OK, pv_context);
-        com_call_release(p);
     }
     S_OK
 }
@@ -390,12 +389,10 @@ unsafe extern "win64" fn ar_stop(this: usize) -> HRESULT {
         }
         st.started = false;
         st.paused = false;
-        (st.callback.as_ref().map(|c| c.as_ptr()), st.context as *mut c_void)
+        (st.callback.clone(), st.context as *mut c_void)
     };
-    if let Some(p) = cb {
-        com_call_add_ref(p);
-        fire_status_callback(p, WMT_STOPPED, S_OK, ctx);
-        com_call_release(p);
+    if let Some(c) = cb {
+        fire_status_callback(c.as_ptr(), WMT_STOPPED, S_OK, ctx);
     }
     S_OK
 }
@@ -769,7 +766,7 @@ unsafe extern "win64" fn ar_adv_open_stream(
     if p_stream.is_null() || p_callback.is_null() {
         return E_INVALIDARG;
     }
-    let cb_ptr = ComPtr::retain(p_callback);
+    let cb_ptr = ComPtr::retain(p_callback).map(Arc::new);
     let old_cb = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         st.opened = true;
@@ -987,8 +984,8 @@ struct SyncReaderState {
     range_duration: i64,
     tracks: Vec<OutputTrack>,
     output_settings: HashMap<(u32, String), (u32, Vec<u8>)>,
-    output_allocators: HashMap<u32, ComPtr>,
-    stream_allocators: HashMap<u32, ComPtr>,
+    output_allocators: HashMap<u32, Arc<ComPtr>>,
+    stream_allocators: HashMap<u32, Arc<ComPtr>>,
 }
 
 struct SyncReaderInner {
@@ -1448,7 +1445,7 @@ unsafe extern "win64" fn sr_set_alloc_output(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let cp = if p_alloc.is_null() { None } else { ComPtr::retain(p_alloc) };
+    let cp = if p_alloc.is_null() { None } else { ComPtr::retain(p_alloc).map(Arc::new) };
     let old = {
         let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = cp {
@@ -1473,11 +1470,12 @@ unsafe extern "win64" fn sr_get_alloc_output(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let ptr = {
+    let alloc_arc = {
         let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.output_allocators.get(&out_num).map(|c| c.as_ptr())
+        st.output_allocators.get(&out_num).cloned()
     };
-    if let Some(p) = ptr {
+    if let Some(a) = alloc_arc {
+        let p = a.as_ptr();
         com_call_add_ref(p);
         std::ptr::write_unaligned(pp_alloc, p);
     }
@@ -1492,7 +1490,7 @@ unsafe extern "win64" fn sr_set_alloc_stream(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let cp = if p_alloc.is_null() { None } else { ComPtr::retain(p_alloc) };
+    let cp = if p_alloc.is_null() { None } else { ComPtr::retain(p_alloc).map(Arc::new) };
     let old = {
         let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = cp {
@@ -1517,11 +1515,12 @@ unsafe extern "win64" fn sr_get_alloc_stream(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let ptr = {
+    let alloc_arc = {
         let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.stream_allocators.get(&snum).map(|c| c.as_ptr())
+        st.stream_allocators.get(&snum).cloned()
     };
-    if let Some(p) = ptr {
+    if let Some(a) = alloc_arc {
+        let p = a.as_ptr();
         com_call_add_ref(p);
         std::ptr::write_unaligned(pp_alloc, p);
     }

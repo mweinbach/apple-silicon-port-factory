@@ -12,15 +12,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
     com_call_add_ref, com_call_qi, com_call_release, com_call_slot, guid, read_guid,
-    register_vtable, write_guid, write_null_out, Guid, IID_IClassFactory, IID_IUnknown,
+    register_vtable, write_null_out, Guid, IID_IClassFactory, IID_IUnknown,
 };
 use crate::misc::mferror::{
     MF_E_INVALIDMEDIATYPE, MF_E_INVALIDSTREAMNUMBER, MF_E_NOTACCEPTING, MF_E_NO_MORE_TYPES,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_TYPE_NOT_SET,
 };
 use crate::misc::mfplat::format_helpers::{
-    make_fourcc, mediatype_guid, D3DFMT_P8, D3DFMT_R5G6B5, D3DFMT_R8G8B8, D3DFMT_X1R5G5B5,
-    D3DFMT_X8R8G8B8, MEDIASUBTYPE_RGB24, MEDIASUBTYPE_RGB32, MEDIASUBTYPE_RGB555,
+    make_fourcc, mediatype_guid, MEDIASUBTYPE_RGB24, MEDIASUBTYPE_RGB32, MEDIASUBTYPE_RGB555,
     MEDIASUBTYPE_RGB565, MEDIASUBTYPE_RGB8, MF_MEDIA_TYPE_VIDEO, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_PIXEL_ASPECT_RATIO, MF_VIDEO_FORMAT_NV11,
     MF_VIDEO_FORMAT_NV12, MF_VIDEO_FORMAT_RGB24, MF_VIDEO_FORMAT_RGB32, MF_VIDEO_FORMAT_RGB555,
@@ -69,16 +68,6 @@ const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003;
 const MF_SA_D3D_AWARE: Guid = guid("eaa35c29-775e-488e-9b61-b3283e49583b");
 const MF_SA_D3D11_AWARE: Guid = guid("206b4fc8-fcf9-4c51-afe3-9764369e33a0");
 
-#[inline]
-const fn dmo_rgb_guid(fmt: u32) -> Guid {
-    Guid {
-        d1: fmt,
-        d2: 0x524f,
-        d3: 0x11ce,
-        d4: [0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70],
-    }
-}
-
 pub const MF_VIDEO_FORMAT_WMV1: Guid = mediatype_guid(make_fourcc(b'W', b'M', b'V', b'1'));
 pub const MF_VIDEO_FORMAT_WMV2: Guid = mediatype_guid(make_fourcc(b'W', b'M', b'V', b'2'));
 pub const MF_VIDEO_FORMAT_WMV3: Guid = mediatype_guid(make_fourcc(b'W', b'M', b'V', b'3'));
@@ -88,12 +77,6 @@ pub const MEDIASUBTYPE_WMVR: Guid = mediatype_guid(make_fourcc(b'W', b'M', b'V',
 pub const MEDIASUBTYPE_WMVA: Guid = mediatype_guid(make_fourcc(b'W', b'M', b'V', b'A'));
 pub const MF_VIDEO_FORMAT_WVC1: Guid = mediatype_guid(make_fourcc(b'W', b'V', b'C', b'1'));
 pub const MEDIASUBTYPE_VC1S: Guid = mediatype_guid(make_fourcc(b'V', b'C', b'1', b'S'));
-
-pub const DMO_VIDEO_FORMAT_RGB32: Guid = dmo_rgb_guid(D3DFMT_X8R8G8B8);
-pub const DMO_VIDEO_FORMAT_RGB24: Guid = dmo_rgb_guid(D3DFMT_R8G8B8);
-pub const DMO_VIDEO_FORMAT_RGB565: Guid = dmo_rgb_guid(D3DFMT_R5G6B5);
-pub const DMO_VIDEO_FORMAT_RGB555: Guid = dmo_rgb_guid(D3DFMT_X1R5G5B5);
-pub const DMO_VIDEO_FORMAT_RGB8: Guid = dmo_rgb_guid(D3DFMT_P8);
 
 const WMV_INPUT_SUBTYPES: &[Guid] = &[
     MF_VIDEO_FORMAT_WMV1,
@@ -107,32 +90,36 @@ const WMV_INPUT_SUBTYPES: &[Guid] = &[
     MEDIASUBTYPE_VC1S,
 ];
 
-const WMV_OUTPUT_SUBTYPES: &[Guid] = &[
+const WMV_MFT_OUTPUT_SUBTYPES: &[Guid] = &[
     MF_VIDEO_FORMAT_YV12,
     MF_VIDEO_FORMAT_YUY2,
     MF_VIDEO_FORMAT_UYVY,
     MF_VIDEO_FORMAT_YVYU,
     MF_VIDEO_FORMAT_NV11,
     MF_VIDEO_FORMAT_NV12,
-    DMO_VIDEO_FORMAT_RGB32,
-    DMO_VIDEO_FORMAT_RGB24,
-    DMO_VIDEO_FORMAT_RGB565,
-    DMO_VIDEO_FORMAT_RGB555,
-    DMO_VIDEO_FORMAT_RGB8,
+    MF_VIDEO_FORMAT_RGB32,
+    MF_VIDEO_FORMAT_RGB24,
+    MF_VIDEO_FORMAT_RGB565,
+    MF_VIDEO_FORMAT_RGB555,
+    MF_VIDEO_FORMAT_RGB8,
+];
+
+const WMV_DMO_OUTPUT_SUBTYPES: &[Guid] = &[
+    MF_VIDEO_FORMAT_YV12,
+    MF_VIDEO_FORMAT_YUY2,
+    MF_VIDEO_FORMAT_UYVY,
+    MF_VIDEO_FORMAT_YVYU,
+    MF_VIDEO_FORMAT_NV11,
+    MF_VIDEO_FORMAT_NV12,
+    MEDIASUBTYPE_RGB32,
+    MEDIASUBTYPE_RGB24,
+    MEDIASUBTYPE_RGB565,
+    MEDIASUBTYPE_RGB555,
+    MEDIASUBTYPE_RGB8,
 ];
 
 fn is_supported_wmv_output_subtype(s: &Guid) -> bool {
-    WMV_OUTPUT_SUBTYPES.contains(s)
-        || *s == MF_VIDEO_FORMAT_RGB32
-        || *s == MF_VIDEO_FORMAT_RGB24
-        || *s == MF_VIDEO_FORMAT_RGB565
-        || *s == MF_VIDEO_FORMAT_RGB555
-        || *s == MF_VIDEO_FORMAT_RGB8
-        || *s == MEDIASUBTYPE_RGB32
-        || *s == MEDIASUBTYPE_RGB24
-        || *s == MEDIASUBTYPE_RGB565
-        || *s == MEDIASUBTYPE_RGB555
-        || *s == MEDIASUBTYPE_RGB8
+    WMV_MFT_OUTPUT_SUBTYPES.contains(s) || WMV_DMO_OUTPUT_SUBTYPES.contains(s)
 }
 
 static SERVER_LOCKS: AtomicU64 = AtomicU64::new(0);
@@ -504,7 +491,7 @@ unsafe extern "win64" fn wmv_get_output_available_type(
         }
         (st.width, st.height, st.frame_rate, st.pixel_aspect)
     };
-    let Some(&subtype) = WMV_OUTPUT_SUBTYPES.get(type_index as usize) else {
+    let Some(&subtype) = WMV_MFT_OUTPUT_SUBTYPES.get(type_index as usize) else {
         return MF_E_NO_MORE_TYPES;
     };
     let mut mt: *mut c_void = std::ptr::null_mut();
@@ -864,33 +851,55 @@ fn wmv_mft_vtable() -> &'static [usize; 26] {
 
 // --- IMediaObject (24 slots: mediaobj.idl) ---
 
+/// Win64 `DMO_MEDIA_TYPE` (`mediaobj.idl`, 88 bytes):
+/// `majortype`(0), `subtype`(16), `bFixedSizeSamples`(32), `bTemporalCompression`(36),
+/// `lSampleSize`(40), `formattype`(44), 4-byte pad(60), `pUnk`(64), `cbFormat`(72), `pbFormat`(80).
+#[repr(C)]
+struct DmoMediaType {
+    majortype: Guid,
+    subtype: Guid,
+    b_fixed_size_samples: u32,
+    b_temporal_compression: u32,
+    l_sample_size: u32,
+    formattype: Guid,
+    p_unk: *mut c_void,
+    cb_format: u32,
+    pb_format: *mut u8,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<DmoMediaType>() == 88);
+    assert!(std::mem::offset_of!(DmoMediaType, formattype) == 44);
+    assert!(std::mem::offset_of!(DmoMediaType, p_unk) == 64);
+    assert!(std::mem::offset_of!(DmoMediaType, cb_format) == 72);
+    assert!(std::mem::offset_of!(DmoMediaType, pb_format) == 80);
+};
+
 unsafe fn write_dmo_media_type(dst: *mut u8, major: &Guid, subtype: &Guid, saved: Option<&DmoMediaTypeSaved>) {
-    // Win64 DMO_MEDIA_TYPE = 88 bytes
-    std::ptr::write_bytes(dst, 0, 88);
-    write_guid(dst as *mut Guid, *major);
-    write_guid(dst.add(16) as *mut Guid, *subtype);
-    if let Some(s) = saved {
-        std::ptr::write_unaligned(dst.add(32) as *mut u32, s.fixed_size);
-        std::ptr::write_unaligned(dst.add(36) as *mut u32, s.temporal_compression);
-        std::ptr::write_unaligned(dst.add(40) as *mut u32, s.sample_size);
-        write_guid(dst.add(48) as *mut Guid, s.formattype);
-    }
+    let raw = DmoMediaType {
+        majortype: *major,
+        subtype: *subtype,
+        b_fixed_size_samples: saved.map_or(0, |s| s.fixed_size),
+        b_temporal_compression: saved.map_or(0, |s| s.temporal_compression),
+        l_sample_size: saved.map_or(0, |s| s.sample_size),
+        formattype: saved.map_or(Guid::ZERO, |s| s.formattype),
+        p_unk: std::ptr::null_mut(),
+        cb_format: 0,
+        pb_format: std::ptr::null_mut(),
+    };
+    std::ptr::write_bytes(dst, 0, std::mem::size_of::<DmoMediaType>());
+    std::ptr::write_unaligned(dst as *mut DmoMediaType, raw);
 }
 
 unsafe fn read_dmo_media_type(src: *const u8) -> DmoMediaTypeSaved {
-    let majortype = read_guid(src as *const Guid).unwrap_or(Guid::ZERO);
-    let subtype = read_guid(src.add(16) as *const Guid).unwrap_or(Guid::ZERO);
-    let fixed_size = std::ptr::read_unaligned(src.add(32) as *const u32);
-    let temporal_compression = std::ptr::read_unaligned(src.add(36) as *const u32);
-    let sample_size = std::ptr::read_unaligned(src.add(40) as *const u32);
-    let formattype = read_guid(src.add(48) as *const Guid).unwrap_or(Guid::ZERO);
+    let raw = std::ptr::read_unaligned(src as *const DmoMediaType);
     DmoMediaTypeSaved {
-        majortype,
-        subtype,
-        fixed_size,
-        temporal_compression,
-        sample_size,
-        formattype,
+        majortype: raw.majortype,
+        subtype: raw.subtype,
+        fixed_size: raw.b_fixed_size_samples,
+        temporal_compression: raw.b_temporal_compression,
+        sample_size: raw.l_sample_size,
+        formattype: raw.formattype,
     }
 }
 
@@ -1002,7 +1011,7 @@ unsafe extern "win64" fn dmo_get_output_type(
     {
         return DMO_E_TYPE_NOT_SET;
     }
-    let Some(subtype) = WMV_OUTPUT_SUBTYPES.get(type_idx as usize) else {
+    let Some(subtype) = WMV_DMO_OUTPUT_SUBTYPES.get(type_idx as usize) else {
         return DMO_E_NO_MORE_ITEMS;
     };
     if !pmt.is_null() {
@@ -1620,6 +1629,84 @@ mod tests {
 
             com_call_release(dmo);
             com_call_release(out_mt);
+            com_call_release(in_mt);
+            com_call_release(mft);
+            com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn wmv_decoder_advertises_real_rgb_guids_and_preserves_dmo_formattype_offset_44() {
+        unsafe {
+            let mut cf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&CLSID_WMVDecoderMFT, &IID_IClassFactory, &mut cf),
+                S_OK
+            );
+            let mut mft: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(
+                    cf,
+                    3,
+                    0,
+                    &IID_IMFTransform as *const Guid as u64,
+                    (&mut mft as *mut *mut c_void) as u64,
+                ),
+                S_OK
+            );
+
+            // Set WMV3 input on MFT and check RGB32 output type (index 6) is real MF_VIDEO_FORMAT_RGB32
+            let mut in_mt: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(mft, 13, 0, 2, (&mut in_mt as *mut *mut c_void) as u64),
+                S_OK
+            );
+            assert_eq!(com_call_slot(mft, 15, 0, in_mt as u64, 0), S_OK);
+            let mut out_rgb: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(mft, 14, 0, 6, (&mut out_rgb as *mut *mut c_void) as u64),
+                S_OK
+            );
+            assert_eq!(attr_get_guid(out_rgb, &MF_MT_SUBTYPE), Some(MF_VIDEO_FORMAT_RGB32));
+
+            // Check IMediaObject DMO: formattype at offset 44 round-trips cleanly & output index 6 is MEDIASUBTYPE_RGB32
+            let mut dmo: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(mft, &IID_IMediaObject, &mut dmo), S_OK);
+
+            let format_videoinfo2 = guid("f72a76a0-eb0a-11d0-ace4-0000c0cc16ba");
+            let dmo_in = DmoMediaType {
+                majortype: MF_MEDIA_TYPE_VIDEO,
+                subtype: MF_VIDEO_FORMAT_WMV3,
+                b_fixed_size_samples: 0,
+                b_temporal_compression: 1,
+                l_sample_size: 4096,
+                formattype: format_videoinfo2,
+                p_unk: std::ptr::null_mut(),
+                cb_format: 0,
+                pb_format: std::ptr::null_mut(),
+            };
+            assert_eq!(
+                com_call_slot(dmo, 8, 0, (&dmo_in as *const DmoMediaType) as u64, 0),
+                S_OK
+            );
+
+            let mut dmo_cur = std::mem::zeroed::<DmoMediaType>();
+            assert_eq!(
+                com_call_slot(dmo, 10, 0, (&mut dmo_cur as *mut DmoMediaType) as u64, 0),
+                S_OK
+            );
+            assert_eq!(dmo_cur.formattype, format_videoinfo2);
+            assert_eq!(dmo_cur.l_sample_size, 4096);
+
+            let mut dmo_out = std::mem::zeroed::<DmoMediaType>();
+            assert_eq!(
+                com_call_slot(dmo, 7, 0, 6, (&mut dmo_out as *mut DmoMediaType) as u64),
+                S_OK
+            );
+            assert_eq!(dmo_out.subtype, MEDIASUBTYPE_RGB32);
+
+            com_call_release(dmo);
+            com_call_release(out_rgb);
             com_call_release(in_mt);
             com_call_release(mft);
             com_call_release(cf);

@@ -119,7 +119,7 @@ static ACTIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
 struct MediaItemState {
     user_data: usize,
     url: Option<String>,
-    object: Option<ComPtr>,
+    object: Option<Arc<ComPtr>>,
     start_pos_100ns: i64,
     stop_pos_100ns: i64,
     has_stop: bool,
@@ -224,10 +224,11 @@ unsafe extern "win64" fn item_get_object(this: PItem, pp_obj: *mut *mut c_void) 
     if item_is_player_shutdown(inner) {
         return MF_E_SHUTDOWN;
     }
-    let ptr = inner.state.lock().unwrap_or_else(|e| e.into_inner()).object.as_ref().map(|c| c.as_ptr());
-    let Some(p) = ptr else {
+    let obj_arc = inner.state.lock().unwrap_or_else(|e| e.into_inner()).object.clone();
+    let Some(obj_arc) = obj_arc else {
         return MF_E_NOT_FOUND;
     };
+    let p = obj_arc.as_ptr();
     com_call_add_ref(p);
     std::ptr::write_unaligned(pp_obj, p);
     S_OK
@@ -1021,7 +1022,7 @@ unsafe extern "win64" fn mp_get_state(this: usize, p_state: *mut u32) -> HRESULT
 unsafe fn mp_make_item(
     this: usize,
     url: Option<String>,
-    object: Option<ComPtr>,
+    object: Option<Arc<ComPtr>>,
     user_data: usize,
 ) -> *mut c_void {
     ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
@@ -1128,7 +1129,7 @@ unsafe extern "win64" fn mp_create_item_from_object(
         }
         (if sync == 0 { player_take_cb(&st) } else { None }, st.state)
     };
-    let item = mp_make_item(this, None, ComPtr::retain(p_unk), user_data);
+    let item = mp_make_item(this, None, ComPtr::retain(p_unk).map(Arc::new), user_data);
     if sync != 0 {
         std::ptr::write_unaligned(pp_item, item);
     } else {
@@ -1199,7 +1200,7 @@ unsafe extern "win64" fn mp_get_media_item(this: usize, pp_item: *mut *mut c_voi
     let Some(obj) = player_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let ptr = {
+    let item_arc = {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.state == MFP_MEDIAPLAYER_STATE_SHUTDOWN {
             return MF_E_SHUTDOWN;
@@ -1207,8 +1208,9 @@ unsafe extern "win64" fn mp_get_media_item(this: usize, pp_item: *mut *mut c_voi
         let Some(ref it) = st.current_item else {
             return MF_E_NOT_FOUND;
         };
-        it.as_ptr()
+        Arc::clone(it)
     };
+    let ptr = item_arc.as_ptr();
     com_call_add_ref(ptr);
     std::ptr::write_unaligned(pp_item, ptr);
     S_OK

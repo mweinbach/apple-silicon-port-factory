@@ -782,7 +782,7 @@ unsafe extern "win64" fn wave_clk_on_restart(this: usize, _systime: i64) -> HRES
     wave_queue_stream_event(obj, ME_STREAM_SINK_STARTED)
 }
 
-unsafe extern "C" fn wave_clk_on_set_rate(this: usize, _systime: i64, _rate: f32) -> HRESULT {
+unsafe extern "win64" fn wave_clk_on_set_rate(this: usize, _systime: i64, _rate: f32) -> HRESULT {
     if wave_from_offset(this, WAVE_OFF_CLOCK).is_none() {
         return E_INVALIDARG;
     }

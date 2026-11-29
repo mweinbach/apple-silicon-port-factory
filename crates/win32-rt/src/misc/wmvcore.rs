@@ -256,8 +256,14 @@ pub(crate) unsafe fn write_wide_out_u16(s: &str, buf: *mut u16, pcch: *mut u16) 
     if pcch.is_null() {
         return E_POINTER;
     }
-    let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    let needed = units.len().min(u16::MAX as usize) as u16;
+    let mut units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    if units.len() > u16::MAX as usize {
+        units.truncate(u16::MAX as usize);
+        if let Some(last) = units.last_mut() {
+            *last = 0;
+        }
+    }
+    let needed = units.len() as u16;
     let cap = std::ptr::read_unaligned(pcch);
     std::ptr::write_unaligned(pcch, needed);
     if buf.is_null() {
@@ -266,7 +272,11 @@ pub(crate) unsafe fn write_wide_out_u16(s: &str, buf: *mut u16, pcch: *mut u16) 
     if cap < needed {
         return NS_E_SDK_BUFFERTOOSMALL;
     }
-    std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, buf as *mut u8, units.len() * 2);
+    std::ptr::copy_nonoverlapping(
+        units.as_ptr() as *const u8,
+        buf as *mut u8,
+        (needed as usize) * 2,
+    );
     S_OK
 }
 
@@ -274,7 +284,13 @@ pub(crate) unsafe fn write_wide_out_u32(s: &str, buf: *mut u16, pcch: *mut u32) 
     if pcch.is_null() {
         return E_POINTER;
     }
-    let units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut units: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
+    if units.len() > u32::MAX as usize {
+        units.truncate(u32::MAX as usize);
+        if let Some(last) = units.last_mut() {
+            *last = 0;
+        }
+    }
     let needed = units.len() as u32;
     let cap = std::ptr::read_unaligned(pcch);
     std::ptr::write_unaligned(pcch, needed);
@@ -284,7 +300,11 @@ pub(crate) unsafe fn write_wide_out_u32(s: &str, buf: *mut u16, pcch: *mut u32) 
     if cap < needed {
         return NS_E_SDK_BUFFERTOOSMALL;
     }
-    std::ptr::copy_nonoverlapping(units.as_ptr() as *const u8, buf as *mut u8, units.len() * 2);
+    std::ptr::copy_nonoverlapping(
+        units.as_ptr() as *const u8,
+        buf as *mut u8,
+        (needed as usize) * 2,
+    );
     S_OK
 }
 
@@ -1756,10 +1776,10 @@ struct ProfileState {
     name: String,
     description: String,
     storage_format: u32,
-    streams: Vec<ComPtr>,
-    mut_ex: Vec<ComPtr>,
-    bw_sharing: Vec<ComPtr>,
-    prioritization: Option<ComPtr>,
+    streams: Vec<Arc<ComPtr>>,
+    mut_ex: Vec<Arc<ComPtr>>,
+    bw_sharing: Vec<Arc<ComPtr>>,
+    prioritization: Option<Arc<ComPtr>>,
 }
 
 struct ProfileInner {
@@ -1847,13 +1867,14 @@ unsafe extern "win64" fn prof_get_stream(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let ptr = {
+    let cfg_arc = {
         let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = st.streams.get(index as usize) else {
             return E_INVALIDARG;
         };
-        p.as_ptr()
+        Arc::clone(p)
     };
+    let ptr = cfg_arc.as_ptr();
     com_call_add_ref(ptr);
     std::ptr::write_unaligned(pp_cfg, ptr);
     S_OK
@@ -1870,11 +1891,12 @@ unsafe extern "win64" fn prof_get_stream_by_number(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let candidates: Vec<*mut c_void> = {
+    let candidates: Vec<Arc<ComPtr>> = {
         let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.streams.iter().map(|p| p.as_ptr()).collect()
+        st.streams.iter().map(Arc::clone).collect()
     };
-    for p in candidates {
+    for c in candidates {
+        let p = c.as_ptr();
         if stream_config_number(p) == stream_num {
             com_call_add_ref(p);
             std::ptr::write_unaligned(pp_cfg, p);
@@ -1906,11 +1928,12 @@ unsafe extern "win64" fn prof_remove_stream_by_number(this: PProfile, stream_num
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let ptrs: Vec<*mut c_void> = {
+    let candidates: Vec<Arc<ComPtr>> = {
         let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.streams.iter().map(|p| p.as_ptr()).collect()
+        st.streams.iter().map(Arc::clone).collect()
     };
-    for p in ptrs {
+    for c in candidates {
+        let p = c.as_ptr();
         if stream_config_number(p) == stream_num {
             return prof_remove_stream(this, p);
         }
@@ -1921,7 +1944,7 @@ unsafe extern "win64" fn prof_add_stream(this: PProfile, p_cfg: *mut c_void) -> 
     if this.is_null() || p_cfg.is_null() {
         return E_INVALIDARG;
     }
-    let Some(cp) = ComPtr::retain(p_cfg) else {
+    let Some(cp) = ComPtr::retain(p_cfg).map(Arc::new) else {
         return E_INVALIDARG;
     };
     ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).streams.push(cp);
@@ -1983,13 +2006,14 @@ unsafe extern "win64" fn prof_get_me(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let ptr = {
+    let me_arc = {
         let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = st.mut_ex.get(index as usize) else {
             return E_INVALIDARG;
         };
-        p.as_ptr()
+        Arc::clone(p)
     };
+    let ptr = me_arc.as_ptr();
     com_call_add_ref(ptr);
     std::ptr::write_unaligned(pp_me, ptr);
     S_OK
@@ -2013,7 +2037,7 @@ unsafe extern "win64" fn prof_add_me(this: PProfile, p_me: *mut c_void) -> HRESU
     if this.is_null() || p_me.is_null() {
         return E_INVALIDARG;
     }
-    let Some(cp) = ComPtr::retain(p_me) else {
+    let Some(cp) = ComPtr::retain(p_me).map(Arc::new) else {
         return E_INVALIDARG;
     };
     ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).mut_ex.push(cp);
@@ -2089,13 +2113,14 @@ unsafe extern "win64" fn prof_get_bw(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let ptr = {
+    let bw_arc = {
         let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(p) = st.bw_sharing.get(index as usize) else {
             return E_INVALIDARG;
         };
-        p.as_ptr()
+        Arc::clone(p)
     };
+    let ptr = bw_arc.as_ptr();
     com_call_add_ref(ptr);
     std::ptr::write_unaligned(pp_bw, ptr);
     S_OK
@@ -2119,7 +2144,7 @@ unsafe extern "win64" fn prof_add_bw(this: PProfile, p_bw: *mut c_void) -> HRESU
     if this.is_null() || p_bw.is_null() {
         return E_INVALIDARG;
     }
-    let Some(cp) = ComPtr::retain(p_bw) else {
+    let Some(cp) = ComPtr::retain(p_bw).map(Arc::new) else {
         return E_INVALIDARG;
     };
     ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).bw_sharing.push(cp);
@@ -2140,13 +2165,14 @@ unsafe extern "win64" fn prof_get_prio(this: PProfile, pp_prio: *mut *mut c_void
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let ptr = {
+    let prio_arc = {
         let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.prioritization.as_ref().map(|p| p.as_ptr())
+        st.prioritization.clone()
     };
-    let Some(p) = ptr else {
+    let Some(prio_arc) = prio_arc else {
         return ASF_E_NOTFOUND;
     };
+    let p = prio_arc.as_ptr();
     com_call_add_ref(p);
     std::ptr::write_unaligned(pp_prio, p);
     S_OK
@@ -2155,7 +2181,7 @@ unsafe extern "win64" fn prof_set_prio(this: PProfile, p_prio: *mut c_void) -> H
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let new_cp = if p_prio.is_null() { None } else { ComPtr::retain(p_prio) };
+    let new_cp = if p_prio.is_null() { None } else { ComPtr::retain(p_prio).map(Arc::new) };
     let old = {
         let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::replace(&mut st.prioritization, new_cp)
@@ -3126,6 +3152,48 @@ mod tests {
             assert_eq!(WMCreateIndexer(&mut idx), S_OK);
             assert_eq!(com_call_slot(idx, 4, 0, 0, 0), S_OK);
             com_call_release(idx);
+        }
+    }
+
+    #[test]
+    fn wmvcore_file_sink3_24_slots_and_wide_out_u16_clamping() {
+        unsafe {
+            // Verify IWMWriterFileSink3 slots 19 (GetMode), 21/22 (UnbufferedIO), 23 (CompleteOperations)
+            let mut fsink: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WMCreateWriterFileSink(&mut fsink), S_OK);
+            let mut fs3: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(fsink, &IID_IWMWriterFileSink3, &mut fs3), S_OK);
+
+            // GetMode null check -> E_POINTER; non-null writes initialized value
+            assert_eq!(com_call_slot(fs3, 19, 0, 0, 0), E_POINTER);
+            let mut mode = 0xDEAD_BEEFu32;
+            assert_eq!(com_call_slot(fs3, 19, (&mut mode as *mut u32) as u64, 0, 0), S_OK);
+            assert_eq!(mode, 0);
+
+            // SetUnbufferedIO(TRUE, FALSE) -> GetUnbufferedIO returns TRUE; null -> E_POINTER
+            assert_eq!(com_call_slot(fs3, 21, TRUE as u64, FALSE as u64, 0), S_OK);
+            assert_eq!(com_call_slot(fs3, 22, 0, 0, 0), E_POINTER);
+            let mut unbuf: BOOL = FALSE;
+            assert_eq!(com_call_slot(fs3, 22, (&mut unbuf as *mut BOOL) as u64, 0, 0), S_OK);
+            assert_eq!(unbuf, TRUE);
+
+            // CompleteOperations (slot 23)
+            assert_eq!(com_call_slot(fs3, 23, 0, 0, 0), S_OK);
+
+            com_call_release(fs3);
+            com_call_release(fsink);
+
+            // Verify write_wide_out_u16 clamps oversized strings safely with NUL terminator
+            let huge = "A".repeat((u16::MAX as usize) + 100);
+            let mut len = 0u16;
+            assert_eq!(write_wide_out_u16(&huge, std::ptr::null_mut(), &mut len), S_OK);
+            assert_eq!(len, u16::MAX);
+            let mut buf = vec![0xBEEFu16; u16::MAX as usize];
+            let mut cap = u16::MAX;
+            assert_eq!(write_wide_out_u16(&huge, buf.as_mut_ptr(), &mut cap), S_OK);
+            assert_eq!(cap, u16::MAX);
+            assert_eq!(buf[0], b'A' as u16);
+            assert_eq!(buf[(u16::MAX as usize) - 1], 0);
         }
     }
 }

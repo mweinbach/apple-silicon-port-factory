@@ -1087,17 +1087,25 @@ unsafe extern "win64" fn ci_parse_header(
         Ok(b) => b,
         Err(hr) => return hr,
     };
+    const MAX_ASF_HEADER_BYTES: usize = 64 * 1024 * 1024;
+    let Ok(off) = usize::try_from(cb_offset_within_header) else {
+        return E_INVALIDARG;
+    };
+    let Some(needed) = off.checked_add(chunk.len()) else {
+        return E_INVALIDARG;
+    };
+    if needed > MAX_ASF_HEADER_BYTES {
+        return E_INVALIDARG;
+    }
     let full_buf = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        let off = cb_offset_within_header as usize;
         if off == 0 {
             st.raw_header = chunk;
         } else {
-            let needed = off.saturating_add(chunk.len());
             if st.raw_header.len() < needed {
                 st.raw_header.resize(needed, 0);
             }
-            st.raw_header[off..off + chunk.len()].copy_from_slice(&chunk);
+            st.raw_header[off..needed].copy_from_slice(&chunk);
         }
         st.raw_header.clone()
     };
@@ -3041,7 +3049,7 @@ unsafe extern "win64" fn asf_clk_on_restart(this: usize, _systime: i64) -> HRESU
     asf_broadcast_stream_event(obj, ME_STREAM_SINK_STARTED)
 }
 
-unsafe extern "C" fn asf_clk_on_set_rate(this: usize, _systime: i64, _rate: f32) -> HRESULT {
+unsafe extern "win64" fn asf_clk_on_set_rate(this: usize, _systime: i64, _rate: f32) -> HRESULT {
     if asf_sink_from_offset(this, ASF_SINK_OFF_CLOCK).is_none() {
         return E_INVALIDARG;
     }
@@ -3605,9 +3613,9 @@ unsafe extern "win64" fn src_create_pd(this: usize, pp_pd: *mut *mut c_void) -> 
     let Some(pd) = pd else {
         return MF_E_NOT_INITIALIZED;
     };
-    // IMFPresentationDescriptor::Clone is slot 38
+    // IMFPresentationDescriptor::Clone is slot 37 (0..=37)
     let mut cloned: *mut c_void = std::ptr::null_mut();
-    let hr = com_call_slot(pd.as_ptr(), 38, (&mut cloned as *mut *mut c_void) as u64, 0, 0);
+    let hr = com_call_slot(pd.as_ptr(), 37, (&mut cloned as *mut *mut c_void) as u64, 0, 0);
     if hr >= 0 && !cloned.is_null() {
         std::ptr::write_unaligned(pp_pd, cloned);
         S_OK
@@ -3773,10 +3781,11 @@ unsafe extern "win64" fn bsh_begin_create_object(
         header_probe.len() as u64,
         (&mut bytes_read as *mut u32) as u64,
     );
-    let (status, source_obj): (HRESULT, *mut c_void) = if rhr < 0 || (bytes_read as usize) < ASF_MIN_HEADER_SIZE {
+    let n = (bytes_read as usize).min(header_probe.len());
+    let (status, source_obj): (HRESULT, *mut c_void) = if rhr < 0 || n < ASF_MIN_HEADER_SIZE {
         (MF_E_UNSUPPORTED_BYTESTREAM_TYPE, std::ptr::null_mut())
     } else {
-        match parse_asf_header(&header_probe[..bytes_read as usize]) {
+        match parse_asf_header(&header_probe[..n]) {
             Ok(info) => {
                 let mut eq: *mut c_void = std::ptr::null_mut();
                 if MFCreateEventQueue(&mut eq) >= 0 && !eq.is_null() {
@@ -4489,6 +4498,61 @@ mod tests {
             com_call_release(spl);
             com_call_release(mux);
             com_call_release(ci);
+        }
+    }
+
+    #[test]
+    fn asf_source_create_pd_clones_at_slot_37_and_parse_header_rejects_overflow() {
+        unsafe {
+            // 1. ParseHeader rejects overflowing or oversized guest header offsets without panicking
+            let mut ci: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateASFContentInfo(&mut ci), S_OK);
+            let mut buf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMemoryBuffer(32, &mut buf), S_OK);
+            assert_eq!(write_buffer_bytes(buf, &[0u8; 32]), S_OK);
+            assert_eq!(com_call_slot(ci, 4, buf as u64, u64::MAX, 0), E_INVALIDARG);
+            assert_eq!(com_call_slot(ci, 4, buf as u64, 128 * 1024 * 1024, 0), E_INVALIDARG);
+            com_call_release(buf);
+            com_call_release(ci);
+
+            // 2. AsfMediaSourceObj::CreatePresentationDescriptor calls slot 37 (Clone) safely
+            let mut eq: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateEventQueue(&mut eq), S_OK);
+            let mut mt: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+            assert_eq!(media_type_set_guid(mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO), S_OK);
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateStreamDescriptor(1, 1, &mt, &mut sd), S_OK);
+            let mut pd: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreatePresentationDescriptor(1, &sd, &mut pd), S_OK);
+            com_call_release(sd);
+            com_call_release(mt);
+
+            let src = Box::new(AsfMediaSourceObj {
+                vtbl: asf_media_source_vtable().as_ptr(),
+                refs: AtomicU32::new(1),
+                state: Mutex::new(AsfSourceState {
+                    shutdown: false,
+                    event_queue: OwnedCom::from_raw(eq).unwrap(),
+                    pd: OwnedCom::from_raw(pd),
+                }),
+            });
+            let src_ptr = Box::into_raw(src) as *mut c_void;
+            let mut cloned_pd: *mut c_void = std::ptr::null_mut();
+            // IMFMediaSource::CreatePresentationDescriptor is slot 8
+            assert_eq!(
+                com_call_slot(src_ptr, 8, (&mut cloned_pd as *mut *mut c_void) as u64, 0, 0),
+                S_OK
+            );
+            assert!(!cloned_pd.is_null());
+            let mut sd_cnt = 0u32;
+            assert_eq!(
+                com_call_slot(cloned_pd, 33, (&mut sd_cnt as *mut u32) as u64, 0, 0),
+                S_OK
+            );
+            assert_eq!(sd_cnt, 1);
+            com_call_release(cloned_pd);
+            com_call_release(src_ptr);
         }
     }
 }

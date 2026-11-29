@@ -841,7 +841,7 @@ unsafe extern "win64" fn cclk_on_restart(this: usize, _systime: i64) -> HRESULT 
     broadcast_stream_event(obj, ME_STREAM_SINK_STARTED)
 }
 
-unsafe extern "C" fn cclk_on_set_rate(this: usize, _systime: i64, _rate: f32) -> HRESULT {
+unsafe extern "win64" fn cclk_on_set_rate(this: usize, _systime: i64, _rate: f32) -> HRESULT {
     if sink_from_offset(this, OFF_CLOCK).is_none() {
         return E_INVALIDARG;
     }

@@ -301,7 +301,7 @@ unsafe extern "win64" fn aac_get_output_stream_info(
         return MF_E_INVALIDSTREAMNUMBER;
     }
     let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-    let cb_size = 1024 * st.channels.max(2) * 4;
+    let cb_size = 1024u32.saturating_mul(st.channels.max(2)).saturating_mul(4);
     // MFT_OUTPUT_STREAM_INFO (12 bytes): dwFlags(4), cbSize(4), cbAlignment(4)
     std::ptr::write_unaligned(p_info as *mut u32, 0x0000_0003); // WHOLE_SAMPLES | SINGLE_SAMPLE_PER_BUFFER
     std::ptr::write_unaligned(p_info.add(4) as *mut u32, cb_size);
@@ -418,8 +418,8 @@ unsafe extern "win64" fn aac_get_output_available_type(
         return if hr < 0 { hr } else { E_OUTOFMEMORY };
     }
     let bits: u32 = if subtype == MF_AUDIO_FORMAT_FLOAT { 32 } else { 16 };
-    let block_align = channels * (bits / 8);
-    let avg_bytes = sample_rate * block_align;
+    let block_align = channels.saturating_mul(bits / 8);
+    let avg_bytes = sample_rate.saturating_mul(block_align);
     attr_set_guid(mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO);
     attr_set_guid(mt, &MF_MT_SUBTYPE, &subtype);
     attr_set_u32(mt, &MF_MT_AUDIO_NUM_CHANNELS, channels);
@@ -463,11 +463,16 @@ unsafe extern "win64" fn aac_set_input_type(
     {
         return MF_E_INVALIDMEDIATYPE;
     }
+    let ch_opt = attr_get_u32(p_type, &MF_MT_AUDIO_NUM_CHANNELS);
+    let sr_opt = attr_get_u32(p_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND);
+    if ch_opt.is_some_and(|c| c == 0 || c > 64) || sr_opt.is_some_and(|s| !(8000..=384_000).contains(&s)) {
+        return MF_E_INVALIDMEDIATYPE;
+    }
     if (flags & MFT_SET_TYPE_TEST_ONLY) != 0 {
         return S_OK;
     }
-    let ch = attr_get_u32(p_type, &MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2);
-    let sr = attr_get_u32(p_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(48_000);
+    let ch = ch_opt.unwrap_or(2);
+    let sr = sr_opt.unwrap_or(48_000);
     let cloned = match clone_mt(p_type) {
         Ok(c) => c,
         Err(hr) => return hr,
@@ -1042,6 +1047,45 @@ mod tests {
             com_call_release(sample);
             com_call_release(out_mt);
             com_call_release(in_mt);
+            com_call_release(mft);
+            com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn aac_decoder_rejects_overflowing_channel_and_sample_rate_bounds() {
+        unsafe {
+            let mut cf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&CLSID_MSAACDecMFT, &IID_IClassFactory, &mut cf),
+                S_OK
+            );
+            let mut mft: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(
+                    cf,
+                    3,
+                    0,
+                    &IID_IMFTransform as *const Guid as u64,
+                    (&mut mft as *mut *mut c_void) as u64,
+                ),
+                S_OK
+            );
+
+            let mut bad_mt: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(mft, 13, 0, 0, (&mut bad_mt as *mut *mut c_void) as u64),
+                S_OK
+            );
+            attr_set_u32(bad_mt, &MF_MT_AUDIO_NUM_CHANNELS, u32::MAX);
+            attr_set_u32(bad_mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 48_000);
+            assert_eq!(com_call_slot(mft, 15, 0, bad_mt as u64, 0), MF_E_INVALIDMEDIATYPE);
+
+            attr_set_u32(bad_mt, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+            attr_set_u32(bad_mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, u32::MAX);
+            assert_eq!(com_call_slot(mft, 15, 0, bad_mt as u64, 0), MF_E_INVALIDMEDIATYPE);
+
+            com_call_release(bad_mt);
             com_call_release(mft);
             com_call_release(cf);
         }

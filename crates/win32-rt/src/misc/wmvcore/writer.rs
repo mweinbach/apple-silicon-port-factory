@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
-    com_add_ref, com_call_add_ref, com_call_release, com_call_slot, com_release, qi_helper,
+    com_add_ref, com_call_add_ref, com_call_slot, com_release, qi_helper,
     read_guid, register_vtable_once, warn_qi_failed_once, write_null_out, ComObj, ComPtr, Guid,
     IID_IUnknown,
 };
@@ -41,7 +41,7 @@ struct WriterState {
     sample_count: u64,
     byte_count: u64,
     inputs: Vec<OwnedWmMediaType>,
-    sinks: Vec<ComPtr>,
+    sinks: Vec<Arc<ComPtr>>,
     input_settings: HashMap<(u32, String), (u32, Vec<u8>)>,
 }
 
@@ -292,19 +292,17 @@ unsafe extern "win64" fn w_end_writing(this: usize) -> HRESULT {
     let Some(obj) = writer_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let sinks: Vec<*mut c_void> = {
+    let sinks: Vec<Arc<ComPtr>> = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.writing {
             return NS_E_INVALID_REQUEST;
         }
         st.writing = false;
-        st.sinks.iter().map(|s| s.as_ptr()).collect()
+        st.sinks.iter().map(Arc::clone).collect()
     };
     for s in sinks {
-        com_call_add_ref(s);
         // IWMWriterSink::OnEndWriting = slot 7
-        let _ = com_call_slot(s, 7, 0, 0, 0);
-        com_call_release(s);
+        let _ = com_call_slot(s.as_ptr(), 7, 0, 0, 0);
     }
     S_OK
 }
@@ -341,7 +339,7 @@ unsafe extern "win64" fn w_write_sample(
     // Query INSSBuffer::GetLength (slot 3) outside lock
     let mut len = 0u32;
     let _ = com_call_slot(p_sample, 3, (&mut len as *mut u32) as u64, 0, 0);
-    let sinks: Vec<*mut c_void> = {
+    let sinks: Vec<Arc<ComPtr>> = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.writing {
             return NS_E_INVALID_REQUEST;
@@ -352,13 +350,11 @@ unsafe extern "win64" fn w_write_sample(
         st.sample_count = st.sample_count.saturating_add(1);
         st.byte_count = st.byte_count.saturating_add(len as u64);
         st.writer_time_100ns = st.writer_time_100ns.max(sample_time);
-        st.sinks.iter().map(|s| s.as_ptr()).collect()
+        st.sinks.iter().map(Arc::clone).collect()
     };
     for s in sinks {
-        com_call_add_ref(s);
         // IWMWriterSink::OnDataUnit = slot 6
-        let _ = com_call_slot(s, 6, p_sample as u64, 0, 0);
-        com_call_release(s);
+        let _ = com_call_slot(s.as_ptr(), 6, p_sample as u64, 0, 0);
     }
     S_OK
 }
@@ -416,13 +412,14 @@ unsafe extern "win64" fn wadv_get_sink(
     let Some(obj) = writer_from_offset(this, W_OFF_ADV) else {
         return E_INVALIDARG;
     };
-    let ptr = {
+    let sink_arc = {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(s) = st.sinks.get(sink_num as usize) else {
             return E_INVALIDARG;
         };
-        s.as_ptr()
+        Arc::clone(s)
     };
+    let ptr = sink_arc.as_ptr();
     com_call_add_ref(ptr);
     std::ptr::write_unaligned(pp_sink, ptr);
     S_OK
@@ -431,7 +428,7 @@ unsafe extern "win64" fn wadv_add_sink(this: usize, p_sink: *mut c_void) -> HRES
     let Some(obj) = writer_from_offset(this, W_OFF_ADV) else {
         return E_INVALIDARG;
     };
-    let Some(cp) = ComPtr::retain(p_sink) else {
+    let Some(cp) = ComPtr::retain(p_sink).map(Arc::new) else {
         return E_INVALIDARG;
     };
     obj.state.lock().unwrap_or_else(|e| e.into_inner()).sinks.push(cp);
@@ -733,6 +730,8 @@ struct FileSinkState {
     bytes_written: u64,
     stopped: bool,
     auto_index: bool,
+    mode: u32,
+    unbuffered_io: bool,
 }
 type PFileSink = *mut ComObj<FileSinkInner>;
 
@@ -877,7 +876,60 @@ unsafe extern "win64" fn fs_get_auto_indexing(this: PFileSink, pf: *mut BOOL) ->
     std::ptr::write_unaligned(pf, if v { TRUE } else { FALSE });
     S_OK
 }
-unsafe extern "win64" fn fs_ok(this: PFileSink) -> HRESULT {
+unsafe extern "win64" fn fs_set_control_stream(
+    this: PFileSink,
+    _w_stream_number: u16,
+    _f_control: BOOL,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+unsafe extern "win64" fn fs_get_mode(this: PFileSink, pdw_mode: *mut u32) -> HRESULT {
+    if pdw_mode.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let mode = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).mode;
+    std::ptr::write_unaligned(pdw_mode, mode);
+    S_OK
+}
+unsafe extern "win64" fn fs_on_data_unit_ex(this: PFileSink, p_unit_ex: *mut c_void) -> HRESULT {
+    if this.is_null() || p_unit_ex.is_null() {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+unsafe extern "win64" fn fs_set_unbuffered_io(
+    this: PFileSink,
+    f_unbuffered: BOOL,
+    _f_restrict_mem: BOOL,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).unbuffered_io =
+        f_unbuffered != 0;
+    S_OK
+}
+unsafe extern "win64" fn fs_get_unbuffered_io(
+    this: PFileSink,
+    pf_unbuffered: *mut BOOL,
+) -> HRESULT {
+    if pf_unbuffered.is_null() {
+        return E_POINTER;
+    }
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let v = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).unbuffered_io;
+    std::ptr::write_unaligned(pf_unbuffered, if v { TRUE } else { FALSE });
+    S_OK
+}
+unsafe extern "win64" fn fs_complete_operations(this: PFileSink) -> HRESULT {
     if this.is_null() {
         return E_INVALIDARG;
     }
@@ -885,7 +937,7 @@ unsafe extern "win64" fn fs_ok(this: PFileSink) -> HRESULT {
 }
 
 fn file_sink_vtable() -> *const usize {
-    static VTBL: OnceLock<[usize; 22]> = OnceLock::new();
+    static VTBL: OnceLock<[usize; 24]> = OnceLock::new();
     register_vtable_once(&VTBL, || {
         [
             fs_qi as *const () as usize,
@@ -906,10 +958,12 @@ fn file_sink_vtable() -> *const usize {
             fs_is_closed as *const () as usize,
             fs_set_auto_indexing as *const () as usize,
             fs_get_auto_indexing as *const () as usize,
-            fs_ok as *const () as usize, // SetControlStream
-            fs_ok as *const () as usize, // GetMode
-            fs_ok as *const () as usize, // OnDataUnitEx
-            fs_ok as *const () as usize, // SetUnbufferedIO
+            fs_set_control_stream as *const () as usize,
+            fs_get_mode as *const () as usize,
+            fs_on_data_unit_ex as *const () as usize,
+            fs_set_unbuffered_io as *const () as usize,
+            fs_get_unbuffered_io as *const () as usize,
+            fs_complete_operations as *const () as usize,
         ]
     })
 }
@@ -927,6 +981,8 @@ pub(super) unsafe fn create_file_sink(pp_sink: *mut *mut c_void) -> HRESULT {
                 bytes_written: 0,
                 stopped: true,
                 auto_index: true,
+                mode: 0,
+                unbuffered_io: false,
             }),
         },
     );
