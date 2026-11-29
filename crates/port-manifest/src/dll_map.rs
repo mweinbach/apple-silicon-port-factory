@@ -374,6 +374,15 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "npcap.dll" {
         return "wpcap.dll".into();
     }
+    if n == "jscript9.dll" || n == "chakracore.dll" {
+        return "chakra.dll".into();
+    }
+    if n == "mshtml.tlb" {
+        return "mshtml.dll".into();
+    }
+    if n == "shdocvw.dll" {
+        return "ieframe.dll".into();
+    }
     match n.as_str() {
         "windows.applicationmodel.dll" => return "windows_applicationmodel.dll".into(),
         "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
@@ -1020,6 +1029,10 @@ mod tests {
         );
         assert_eq!(canonical_dll("ext-ms-win-gdi-dc-l1-2-0.dll"), "win32u.dll");
         assert_eq!(canonical_dll("npcap.dll"), "wpcap.dll");
+        assert_eq!(canonical_dll("jscript9.dll"), "chakra.dll");
+        assert_eq!(canonical_dll("chakracore.dll"), "chakra.dll");
+        assert_eq!(canonical_dll("mshtml.tlb"), "mshtml.dll");
+        assert_eq!(canonical_dll("shdocvw.dll"), "ieframe.dll");
 
         // DLLs that MUST keep their own names
         for own in [

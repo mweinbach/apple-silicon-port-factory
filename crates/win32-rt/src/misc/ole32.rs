@@ -448,6 +448,18 @@ unsafe fn try_builtin_dll_get_class_object(
         super::uianimation::DllGetClassObject,
         super::uiribbon::DllGetClassObject,
         super::inetcomm::DllGetClassObject,
+        super::mshtml::DllGetClassObject,
+        super::ieframe::DllGetClassObject,
+        super::ieproxy::DllGetClassObject,
+        super::jscript::DllGetClassObject,
+        super::vbscript::DllGetClassObject,
+        super::chakra::DllGetClassObject,
+        super::dispex::DllGetClassObject,
+        super::scrrun::DllGetClassObject,
+        super::scrobj::DllGetClassObject,
+        super::wmp::DllGetClassObject,
+        super::wmphoto::DllGetClassObject,
+        super::photometadatahandler::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -614,6 +626,19 @@ pub unsafe extern "win64" fn CoCreateInstance(
         }
         if c == super::comctl32_v6::CLSID_ImageList {
             return super::comctl32_v6::ImageList_CoCreateInstance(&c, outer, &i, out);
+        }
+        if c == CLSID_WIC_COLOR_TRANSFORM {
+            if !outer.is_null() {
+                return CLASS_E_NOAGGREGATION;
+            }
+            let mut ct: *mut c_void = std::ptr::null_mut();
+            let hr = super::windowscodecsext::WICCreateColorTransform_Proxy(&mut ct);
+            if hr < 0 || ct.is_null() {
+                return if hr < 0 { hr } else { E_FAIL };
+            }
+            let qhr = com_call_qi(ct, iid, out);
+            com_call_release(ct);
+            return qhr;
         }
     }
     // 3b. Built-in in-process COM server DLLs exposing DllGetClassObject.
@@ -1216,6 +1241,9 @@ fn register_class_factory_vtable() {
     }
 }
 
+const CLSID_WIC_COLOR_TRANSFORM: crate::com::Guid =
+    crate::com::guid("b4c57941-59e1-4c94-a12c-8477092f322a");
+
 unsafe fn is_registered_com_class(clsid: &[u8; 16]) -> bool {
     if *clsid == CLSID_MMDEVICEENUMERATOR_BYTES
         || *clsid == super::dinput8::CLSID_DIRECTINPUT8
@@ -1245,6 +1273,7 @@ unsafe fn is_registered_com_class(clsid: &[u8; 16]) -> bool {
         || clsid_g == super::wintypes::CLSID_CorMetaDataDispenser
         || clsid_g == super::wintypes::CLSID_CorMetaDataDispenserRuntime
         || clsid_g == super::comctl32_v6::CLSID_ImageList
+        || clsid_g == CLSID_WIC_COLOR_TRANSFORM
     {
         return true;
     }
@@ -7761,6 +7790,64 @@ mod tests {
                 ("CLSID_IMimeSecurity", crate::com::guid("fd853cde-7f86-11d0-8252-00c04fd85ab4").to_bytes()),
                 ("CLSID_IVirtualStream", crate::com::guid("fd853cdf-7f86-11d0-8252-00c04fd85ab4").to_bytes()),
                 ("CLSID_IMimeMessage", crate::com::guid("fd853ce3-7f86-11d0-8252-00c04fd85ab4").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+        }
+    }
+
+    #[test]
+    fn wave4_web_ie_script_media_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_HTMLDocument", crate::com::guid("25336920-03f9-11cf-8fd0-00aa00686f13").to_bytes()),
+                ("CLSID_MHTMLDocument", crate::com::guid("3050f3d9-98b5-11cf-bb82-00aa00bdce0b").to_bytes()),
+                ("CLSID_HTMLPluginDocument", crate::com::guid("25336921-03f9-11cf-8fd0-00aa00686f13").to_bytes()),
+                ("CLSID_HTMLLoadOptions", crate::com::guid("18845040-0fa5-11d1-ba19-00c04fd912d0").to_bytes()),
+                ("CLSID_WebBrowser", crate::com::guid("8856f961-340a-11d0-a96b-00c04fd705a2").to_bytes()),
+                ("CLSID_WebBrowser_V1", crate::com::guid("eab22ac3-30c1-11cf-a7eb-0000c05bae0b").to_bytes()),
+                ("CLSID_InternetExplorer", crate::com::guid("0002df01-0000-0000-c000-000000000046").to_bytes()),
+                ("CLSID_CUrlHistory", crate::com::guid("3c374a40-bae4-11cf-bf7d-00aa006946ee").to_bytes()),
+                ("CLSID_JScript", crate::com::guid("f414c260-6ac0-11cf-b6d1-00aa00bbbb58").to_bytes()),
+                ("CLSID_JScriptEncode", crate::com::guid("f414c262-6ac0-11cf-b6d1-00aa00bbbb58").to_bytes()),
+                ("CLSID_VBScript", crate::com::guid("b54f3741-5b07-11cf-a4b0-00aa004a55e8").to_bytes()),
+                ("CLSID_VBScriptRegExp", crate::com::guid("3f4daca4-160d-11d2-a8e9-00104b365c9f").to_bytes()),
+                ("CLSID_Chakra", crate::com::guid("16d51579-a30b-4c8b-a276-0ff4dc41e755").to_bytes()),
+                ("CLSID_ChakraEdge", crate::com::guid("1b7cd997-e5ff-4932-a7a6-2a9e636da385").to_bytes()),
+                ("CLSID_FileSystemObject", crate::com::guid("0d43fe01-f093-11cf-8940-00a0c9054228").to_bytes()),
+                ("CLSID_Dictionary", crate::com::guid("ee09b103-97e0-11cf-978f-00a02463e06f").to_bytes()),
+                ("CLSID_GenTypeLib", crate::com::guid("06290bd5-48aa-11d2-8432-006008c3fbfc").to_bytes()),
+                ("CLSID_WindowsMediaPlayer", crate::com::guid("6bf52a52-394a-11d3-b153-00c04f79faa6").to_bytes()),
+                ("CLSID_WICWmpDecoder", crate::com::guid("a26cec36-234c-4950-ae16-e34aace71d0d").to_bytes()),
+                ("CLSID_WICWmpEncoder", crate::com::guid("ac4ce3cb-e1c1-44cd-8215-5a1665509ec2").to_bytes()),
+                ("CLSID_WICColorTransform", crate::com::guid("b4c57941-59e1-4c94-a12c-8477092f322a").to_bytes()),
+                ("CLSID_PhotoMetadataHandler", crate::com::guid("a38b883c-1682-497e-97b0-0a3a9e801682").to_bytes()),
+                ("CLSID_IeProxyPSFactoryBuffer", crate::com::guid("a4a1a128-768f-41e0-bf75-e4fddd701cba").to_bytes()),
+                ("CLSID_DispExPSFactoryBuffer", crate::com::guid("a6ef9860-c720-11d0-9337-00a0c90dcaa9").to_bytes()),
             ];
             for (name, clsid) in clsids {
                 let mut obj: *mut c_void = std::ptr::null_mut();
