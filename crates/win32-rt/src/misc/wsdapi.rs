@@ -572,23 +572,24 @@ pub unsafe extern "win64" fn WSDXMLAddChild(
     if p_parent.is_null() || p_child.is_null() {
         return E_INVALIDARG;
     }
-    let mut child = std::ptr::read_unaligned(p_child);
-    if !child.Node.Parent.is_null() {
+    let child_node_ptr = p_child as *mut WSDXML_NODE;
+    let mut child_node = std::ptr::read_unaligned(child_node_ptr);
+    if !child_node.Parent.is_null() {
         return E_INVALIDARG;
     }
     let mut parent = std::ptr::read_unaligned(p_parent);
     if parent.FirstChild.is_null() {
-        parent.FirstChild = p_child as *mut WSDXML_NODE;
+        parent.FirstChild = child_node_ptr;
         std::ptr::write_unaligned(p_parent, parent);
     } else {
         let hr = WSDXMLAddSibling(parent.FirstChild as *mut WSDXML_ELEMENT, p_child);
         if hr < 0 {
             return hr;
         }
-        child = std::ptr::read_unaligned(p_child);
+        child_node = std::ptr::read_unaligned(child_node_ptr);
     }
-    child.Node.Parent = p_parent;
-    std::ptr::write_unaligned(p_child, child);
+    child_node.Parent = p_parent;
+    std::ptr::write_unaligned(child_node_ptr, child_node);
     WSDAttachLinkedMemory(p_parent as *mut c_void, p_child as *mut c_void);
     S_OK
 }
@@ -600,27 +601,31 @@ pub unsafe extern "win64" fn WSDXMLAddSibling(
     if p_first.is_null() || p_second.is_null() {
         return E_INVALIDARG;
     }
-    let first = std::ptr::read_unaligned(p_first);
-    if first.Node.Next.is_null() {
-        let mut updated = first;
-        updated.Node.Next = p_second as *mut WSDXML_NODE;
-        std::ptr::write_unaligned(p_first, updated);
+    // Operate strictly on the 24-byte `WSDXML_NODE` prefix because `p_first` (or `p_second`)
+    // may be a 32-byte `WSDXML_TEXT` node rather than a 56-byte `WSDXML_ELEMENT`.
+    let first_node_ptr = p_first as *mut WSDXML_NODE;
+    let second_node_ptr = p_second as *mut WSDXML_NODE;
+    let mut first_node = std::ptr::read_unaligned(first_node_ptr);
+    let shared_parent = first_node.Parent;
+    if first_node.Next.is_null() {
+        first_node.Next = second_node_ptr;
+        std::ptr::write_unaligned(first_node_ptr, first_node);
     } else {
-        let mut cur_ptr = first.Node.Next;
+        let mut cur_ptr = first_node.Next;
         loop {
             let mut cur = std::ptr::read_unaligned(cur_ptr);
             if cur.Next.is_null() {
-                cur.Next = p_second as *mut WSDXML_NODE;
+                cur.Next = second_node_ptr;
                 std::ptr::write_unaligned(cur_ptr, cur);
                 break;
             }
             cur_ptr = cur.Next;
         }
     }
-    let mut second = std::ptr::read_unaligned(p_second);
-    second.Node.Parent = first.Node.Parent;
-    std::ptr::write_unaligned(p_second, second);
-    WSDAttachLinkedMemory(first.Node.Parent as *mut c_void, p_second as *mut c_void);
+    let mut second_node = std::ptr::read_unaligned(second_node_ptr);
+    second_node.Parent = shared_parent;
+    std::ptr::write_unaligned(second_node_ptr, second_node);
+    WSDAttachLinkedMemory(shared_parent as *mut c_void, p_second as *mut c_void);
     S_OK
 }
 
@@ -1119,9 +1124,10 @@ struct UdpAddrState {
     exclusive: bool,
     ttl: DWORD,
     alias: Option<Guid>,
-    /// Stable cached UTF-16 strings returned by `GetTransportAddress` / `GetTransportAddressEx`.
-    cached_addr_unsafe: Box<[u16]>,
-    cached_addr_safe: Box<[u16]>,
+    /// Stable cached UTF-16 strings updated only when `sockaddr` changes (read-only getters
+    /// never reallocate or drop previously returned `LPCWSTR` buffers).
+    cached_addr_unsafe: Option<Box<[u16]>>,
+    cached_addr_safe: Option<Box<[u16]>>,
 }
 
 impl Default for UdpAddrState {
@@ -1133,8 +1139,27 @@ impl Default for UdpAddrState {
             exclusive: false,
             ttl: 1,
             alias: None,
-            cached_addr_unsafe: Box::new([0]),
-            cached_addr_safe: Box::new([0]),
+            cached_addr_unsafe: None,
+            cached_addr_safe: None,
+        }
+    }
+}
+
+impl UdpAddrState {
+    fn set_sockaddr_and_refresh(&mut self, sa: [u8; SOCKADDR_STORAGE_SIZE]) {
+        if self.sockaddr == sa {
+            return;
+        }
+        self.sockaddr = sa;
+        let next_unsafe = format_win_sockaddr(&self.sockaddr, false)
+            .map(|s| to_wide_z(&s).into_boxed_slice());
+        if self.cached_addr_unsafe != next_unsafe {
+            self.cached_addr_unsafe = next_unsafe;
+        }
+        let next_safe = format_win_sockaddr(&self.sockaddr, true)
+            .map(|s| to_wide_z(&s).into_boxed_slice());
+        if self.cached_addr_safe != next_safe {
+            self.cached_addr_safe = next_safe;
         }
     }
 }
@@ -1298,7 +1323,7 @@ unsafe extern "win64" fn udp_addr_deserialize(
         sa[2..4].copy_from_slice(&port.to_be_bytes());
     }
     let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.sockaddr = sa;
+    st.set_sockaddr_and_refresh(sa);
     if port != 0 {
         st.port = port;
     }
@@ -1343,18 +1368,11 @@ unsafe extern "win64" fn udp_addr_get_transport_address_ex(
     if ppsz_address.is_null() {
         return E_POINTER;
     }
-    std::ptr::write_unaligned(ppsz_address, std::ptr::null());
-    let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(formatted) = format_win_sockaddr(&st.sockaddr, f_safe != FALSE) else {
-        return S_OK;
-    };
-    let wide = to_wide_z(&formatted).into_boxed_slice();
+    let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
     let ptr = if f_safe != FALSE {
-        st.cached_addr_safe = wide;
-        st.cached_addr_safe.as_ptr()
+        st.cached_addr_safe.as_ref().map_or(std::ptr::null(), |b| b.as_ptr())
     } else {
-        st.cached_addr_unsafe = wide;
-        st.cached_addr_unsafe.as_ptr()
+        st.cached_addr_unsafe.as_ref().map_or(std::ptr::null(), |b| b.as_ptr())
     };
     std::ptr::write_unaligned(ppsz_address, ptr);
     S_OK
@@ -1380,7 +1398,7 @@ unsafe extern "win64" fn udp_addr_set_transport_address(
         Err(hr) => return hr,
     };
     let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.sockaddr = sa;
+    st.set_sockaddr_and_refresh(sa);
     S_OK
 }
 
@@ -1397,7 +1415,7 @@ unsafe extern "win64" fn udp_addr_set_sockaddr(
     let mut buf = [0u8; SOCKADDR_STORAGE_SIZE];
     std::ptr::copy_nonoverlapping(p_sock_addr, buf.as_mut_ptr(), SOCKADDR_STORAGE_SIZE);
     let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.sockaddr = buf;
+    st.set_sockaddr_and_refresh(buf);
     S_OK
 }
 
@@ -4857,6 +4875,104 @@ mod tests {
                 ),
                 E_INVALIDARG
             );
+        }
+    }
+
+    #[test]
+    fn xml_add_child_onto_element_with_text_first_child() {
+        unsafe {
+            let ns_uri = to_wide_z("http://example.com/xml-text-test");
+            let ns_pfx = to_wide_z("t");
+            let parent_local = to_wide_z("Parent");
+            let child1_local = to_wide_z("Child1");
+            let child2_local = to_wide_z("Child2");
+            let text_val = to_wide_z("initial text");
+
+            let mut ns = WSDXML_NAMESPACE {
+                Uri: ns_uri.as_ptr(),
+                PreferredPrefix: ns_pfx.as_ptr(),
+                Names: std::ptr::null_mut(),
+                NamesCount: 0,
+                Encoding: 0,
+            };
+            let mut p_name = WSDXML_NAME {
+                Space: &mut ns,
+                LocalName: parent_local.as_ptr() as LPWSTR,
+            };
+            let mut c1_name = WSDXML_NAME {
+                Space: &mut ns,
+                LocalName: child1_local.as_ptr() as LPWSTR,
+            };
+            let mut c2_name = WSDXML_NAME {
+                Space: &mut ns,
+                LocalName: child2_local.as_ptr() as LPWSTR,
+            };
+
+            let mut parent: *mut WSDXML_ELEMENT = std::ptr::null_mut();
+            let mut child1: *mut WSDXML_ELEMENT = std::ptr::null_mut();
+            let mut child2: *mut WSDXML_ELEMENT = std::ptr::null_mut();
+            assert_eq!(
+                WSDXMLBuildAnyForSingleElement(&mut p_name, text_val.as_ptr(), &mut parent),
+                S_OK
+            );
+            assert_eq!(
+                WSDXMLBuildAnyForSingleElement(&mut c1_name, std::ptr::null(), &mut child1),
+                S_OK
+            );
+            assert_eq!(
+                WSDXMLBuildAnyForSingleElement(&mut c2_name, std::ptr::null(), &mut child2),
+                S_OK
+            );
+
+            // parent.FirstChild is a 32-byte WSDXML_TEXT node; appending children must not OOB read/write
+            assert_eq!((*(*parent).FirstChild).Type, WSDXML_TEXT_TYPE);
+            assert_eq!(WSDXMLAddChild(parent, child1), S_OK);
+            assert_eq!(WSDXMLAddChild(parent, child2), S_OK);
+
+            let text_node = (*parent).FirstChild as *const WSDXML_TEXT;
+            assert_eq!(from_wide((*text_node).Text), "initial text");
+            assert_eq!((*text_node).Node.Next, child1 as *mut WSDXML_NODE);
+            assert_eq!((*child1).Node.Parent, parent);
+            assert_eq!((*child1).Node.Next, child2 as *mut WSDXML_NODE);
+            assert_eq!((*child2).Node.Parent, parent);
+            assert!((*child2).Node.Next.is_null());
+
+            assert_eq!(WSDXMLCleanupElement(parent), S_OK);
+        }
+    }
+
+    #[test]
+    fn udp_address_repeated_getters_keep_stable_pointer() {
+        unsafe {
+            let mut udp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WSDCreateUdpAddress(&mut udp), S_OK);
+
+            let addr_w = to_wide_z("10.20.30.40");
+            assert_eq!(com_call_slot(udp, 9, addr_w.as_ptr() as u64, 0, 0), S_OK);
+
+            let mut p1: LPCWSTR = std::ptr::null();
+            let mut p2: LPCWSTR = std::ptr::null();
+            assert_eq!(com_call_slot(udp, 7, (&mut p1 as *mut _) as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(udp, 7, (&mut p2 as *mut _) as u64, 0, 0), S_OK);
+            assert!(!p1.is_null());
+            assert_eq!(p1, p2, "read-only GetTransportAddress must not reallocate/free cached pointer");
+            assert_eq!(from_wide(p1), "10.20.30.40");
+
+            let mut s1: LPCWSTR = std::ptr::null();
+            let mut s2: LPCWSTR = std::ptr::null();
+            assert_eq!(com_call_slot(udp, 8, TRUE as u64, (&mut s1 as *mut _) as u64, 0), S_OK);
+            assert_eq!(com_call_slot(udp, 8, TRUE as u64, (&mut s2 as *mut _) as u64, 0), S_OK);
+            assert!(!s1.is_null());
+            assert_eq!(s1, s2, "read-only GetTransportAddressEx must not reallocate/free cached pointer");
+            assert_eq!(from_wide(s1), "10.20.30.40");
+
+            // Setting the identical address again also preserves pointer stability
+            assert_eq!(com_call_slot(udp, 9, addr_w.as_ptr() as u64, 0, 0), S_OK);
+            let mut p3: LPCWSTR = std::ptr::null();
+            assert_eq!(com_call_slot(udp, 7, (&mut p3 as *mut _) as u64, 0, 0), S_OK);
+            assert_eq!(p1, p3);
+
+            assert_eq!(com_call_release(udp), 0);
         }
     }
 }

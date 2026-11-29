@@ -63,26 +63,37 @@ impl PerfRegistry {
         }
     }
 
-    fn install_from_ini_or_name(&mut self, ini_or_name: &str) {
+    /// Allocate a `(counter_idx, help_idx)` pair using checked arithmetic so a saturated
+    /// `next_index` (e.g. `u32::MAX` after restoring a high-index backup) can never panic.
+    fn alloc_counter_pair(&mut self) -> Option<(u32, u32)> {
+        let idx = self.next_index;
+        let help_idx = idx.checked_add(1)?;
+        self.next_index = idx.checked_add(2).unwrap_or(u32::MAX);
+        Some((idx, help_idx))
+    }
+
+    fn install_from_ini_or_name(&mut self, ini_or_name: &str) -> DWORD {
         let trimmed = ini_or_name.trim().trim_matches('"');
         if trimmed.is_empty() {
-            return;
+            return ERROR_SUCCESS;
         }
         // Try reading an actual INI file if present via VFS path translation.
         if let Some(host_path) = crate::path::to_host(trimmed) {
             if let Ok(content) = std::fs::read_to_string(&host_path) {
-                self.parse_and_register_ini(trimmed, &content);
-                return;
+                return self.parse_and_register_ini(trimmed, &content);
             }
         }
         // Otherwise register a placeholder counter block for the service/file stem.
         let key = service_stem(trimmed);
-        let first = self.next_index;
+        let lower = key.to_ascii_lowercase();
+        self.unload_service(&lower);
+        let Some((first, help_idx)) = self.alloc_counter_pair() else {
+            return ERROR_OUTOFMEMORY;
+        };
         self.counter_text.insert(first, key.clone());
-        self.help_text.insert(first + 1, format!("{key} performance counters"));
-        self.next_index += 2;
+        self.help_text.insert(help_idx, format!("{key} performance counters"));
         self.services.insert(
-            key.to_ascii_lowercase(),
+            lower,
             ServiceCounters {
                 driver_name: key,
                 first_counter: first,
@@ -90,9 +101,10 @@ impl PerfRegistry {
                 counter_indices: vec![first],
             },
         );
+        ERROR_SUCCESS
     }
 
-    fn parse_and_register_ini(&mut self, fallback_name: &str, content: &str) {
+    fn parse_and_register_ini(&mut self, fallback_name: &str, content: &str) -> DWORD {
         let mut section = String::new();
         let mut driver_name = String::new();
         let mut names: BTreeMap<String, String> = BTreeMap::new();
@@ -132,25 +144,33 @@ impl PerfRegistry {
         let key = drv.to_ascii_lowercase();
         self.unload_service(&key);
 
-        let first = self.next_index;
         let mut indices = Vec::new();
         if names.is_empty() {
-            let idx = self.next_index;
+            let Some((idx, help_idx)) = self.alloc_counter_pair() else {
+                return ERROR_OUTOFMEMORY;
+            };
             self.counter_text.insert(idx, drv.clone());
-            self.help_text.insert(idx + 1, format!("{drv} performance counters"));
+            self.help_text.insert(help_idx, format!("{drv} performance counters"));
             indices.push(idx);
-            self.next_index += 2;
         } else {
             for (sym, display) in &names {
-                let idx = self.next_index;
+                let Some((idx, help_idx)) = self.alloc_counter_pair() else {
+                    for prev in &indices {
+                        self.counter_text.remove(prev);
+                        if let Some(h) = prev.checked_add(1) {
+                            self.help_text.remove(&h);
+                        }
+                    }
+                    return ERROR_OUTOFMEMORY;
+                };
                 self.counter_text.insert(idx, display.clone());
                 if let Some(help) = helps.get(sym) {
-                    self.help_text.insert(idx + 1, help.clone());
+                    self.help_text.insert(help_idx, help.clone());
                 }
                 indices.push(idx);
-                self.next_index += 2;
             }
         }
+        let first = indices[0];
         let last = *indices.last().unwrap_or(&first);
         self.services.insert(
             key,
@@ -161,6 +181,7 @@ impl PerfRegistry {
                 counter_indices: indices,
             },
         );
+        ERROR_SUCCESS
     }
 
     fn unload_service(&mut self, name_or_path: &str) {
@@ -168,7 +189,9 @@ impl PerfRegistry {
         if let Some(svc) = self.services.remove(&key) {
             for idx in svc.counter_indices {
                 self.counter_text.remove(&idx);
-                self.help_text.remove(&(idx + 1));
+                if let Some(help_idx) = idx.checked_add(1) {
+                    self.help_text.remove(&help_idx);
+                }
             }
         }
     }
@@ -341,7 +364,7 @@ pub unsafe extern "win64" fn InstallPerfDllW(
     log::debug!("loadperf!InstallPerfDllW(ini={ini:?}, flags={dw_flags:#x})");
     if !ini.is_empty() {
         let mut reg = perf_registry().lock().unwrap_or_else(|e| e.into_inner());
-        reg.install_from_ini_or_name(&ini);
+        return reg.install_from_ini_or_name(&ini);
     }
     ERROR_SUCCESS
 }
@@ -372,7 +395,7 @@ pub unsafe extern "win64" fn LoadPerfCounterTextStringsW(
     log::debug!("loadperf!LoadPerfCounterTextStringsW(cmd={cmd:?}, target={target:?}, quiet={b_quiet_mode_arg})");
     if !target.is_empty() {
         let mut reg = perf_registry().lock().unwrap_or_else(|e| e.into_inner());
-        reg.install_from_ini_or_name(&target);
+        return reg.install_from_ini_or_name(&target);
     }
     ERROR_SUCCESS
 }
@@ -699,10 +722,38 @@ mod tests {
             .iter()
             .all(|s| !s.contains('=')));
 
-        // Boundary check: u32::MAX counter index must saturate instead of panicking
+        // Boundary check: u32::MAX counter index must saturate instead of panicking,
+        // and subsequent installs/unloads must not overflow.
         let edge_backup = "[Counters]\n4294967295=MaxCounter\n[UnknownSection]\nShouldIgnore\n";
         restored.restore_backup(edge_backup);
         assert_eq!(restored.next_index, u32::MAX);
         assert!(!restored.trusted_services.contains("shouldignore"));
+
+        // Installing after saturation fails cleanly with ERROR_OUTOFMEMORY instead of panicking
+        assert_eq!(restored.install_from_ini_or_name("AfterMax.ini"), ERROR_OUTOFMEMORY);
+        assert_eq!(
+            restored.parse_and_register_ini(
+                "fallback",
+                "[info]\ndrivername=MaxIni\n[text]\nA_NAME=A\nA_HELP=HelpA\n"
+            ),
+            ERROR_OUTOFMEMORY
+        );
+        assert_eq!(
+            restored.parse_and_register_ini("empty_ini", "[info]\ndrivername=EmptyMax\n"),
+            ERROR_OUTOFMEMORY
+        );
+
+        // Edge case: unloading a service holding index u32::MAX or u32::MAX - 1 must not overflow
+        restored.services.insert(
+            "maxsvc".to_string(),
+            ServiceCounters {
+                driver_name: "maxsvc".to_string(),
+                first_counter: u32::MAX,
+                last_counter: u32::MAX,
+                counter_indices: vec![u32::MAX - 1, u32::MAX],
+            },
+        );
+        restored.unload_service("maxsvc");
+        assert!(!restored.services.contains_key("maxsvc"));
     }
 }
