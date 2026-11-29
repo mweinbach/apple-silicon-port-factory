@@ -1091,6 +1091,13 @@ fn execute_job_transfers(job_ptr: *mut JobComObj, job_arc: &Arc<Mutex<JobState>>
     };
 
     for file_arc in files {
+        {
+            let jg = job_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if jg.is_done() || jg.state == BG_JOB_STATE_SUSPENDED || jg.state == BG_JOB_STATE_ERROR
+            {
+                return;
+            }
+        }
         let (remote, local, already_done) = {
             let fg = file_arc.lock().unwrap_or_else(|e| e.into_inner());
             (
@@ -1118,6 +1125,10 @@ fn execute_job_transfers(job_ptr: *mut JobComObj, job_arc: &Arc<Mutex<JobState>>
 
         {
             let mut jg = job_arc.lock().unwrap_or_else(|e| e.into_inner());
+            if jg.is_done() || jg.state == BG_JOB_STATE_SUSPENDED || jg.state == BG_JOB_STATE_ERROR
+            {
+                return;
+            }
             jg.state = if is_http {
                 BG_JOB_STATE_CONNECTING
             } else {
@@ -1128,6 +1139,12 @@ fn execute_job_transfers(job_ptr: *mut JobComObj, job_arc: &Arc<Mutex<JobState>>
         let result: Result<u64, (u32, HRESULT)> = if is_http {
             {
                 let mut jg = job_arc.lock().unwrap_or_else(|e| e.into_inner());
+                if jg.is_done()
+                    || jg.state == BG_JOB_STATE_SUSPENDED
+                    || jg.state == BG_JOB_STATE_ERROR
+                {
+                    return;
+                }
                 jg.state = BG_JOB_STATE_TRANSFERRING;
             }
             transfer_single_file_http(
@@ -1149,7 +1166,7 @@ fn execute_job_transfers(job_ptr: *mut JobComObj, job_arc: &Arc<Mutex<JobState>>
             match crate::path::to_host(src_win).and_then(|src_h| std::fs::copy(&src_h, &stage_host).ok()) {
                 Some(nbytes) => {
                     let mut jg = job_arc.lock().unwrap_or_else(|e| e.into_inner());
-                    jg.progress.BytesTransferred += nbytes;
+                    jg.progress.BytesTransferred = jg.progress.BytesTransferred.saturating_add(nbytes);
                     Ok(nbytes)
                 }
                 None => Err((BG_ERROR_CONTEXT_LOCAL_FILE, 0x8007_0002u32 as i32)),
@@ -1158,6 +1175,14 @@ fn execute_job_transfers(job_ptr: *mut JobComObj, job_arc: &Arc<Mutex<JobState>>
 
         match result {
             Ok(nbytes) => {
+                let cancelled = {
+                    let jg = job_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    jg.is_done()
+                };
+                if cancelled {
+                    let _ = std::fs::remove_file(&stage_host);
+                    return;
+                }
                 {
                     let mut fg = file_arc.lock().unwrap_or_else(|e| e.into_inner());
                     fg.temp_host_path = Some(stage_host);
@@ -1167,6 +1192,9 @@ fn execute_job_transfers(job_ptr: *mut JobComObj, job_arc: &Arc<Mutex<JobState>>
                 }
                 let (cb_v2, notify_file) = {
                     let mut jg = job_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if jg.is_done() {
+                        return;
+                    }
                     jg.progress.FilesTransferred += 1;
                     jg.times.ModificationTime = FILETIME::from_u64(crate::types::now_filetime());
                     let want = jg.callback_is_v2
@@ -1189,6 +1217,9 @@ fn execute_job_transfers(job_ptr: *mut JobComObj, job_arc: &Arc<Mutex<JobState>>
                 let _ = std::fs::remove_file(&stage_host);
                 let cb_err = {
                     let mut jg = job_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    if jg.is_done() {
+                        return;
+                    }
                     jg.state = BG_JOB_STATE_ERROR;
                     jg.error_count += 1;
                     jg.error.context = ctx;
@@ -1216,15 +1247,36 @@ fn execute_job_transfers(job_ptr: *mut JobComObj, job_arc: &Arc<Mutex<JobState>>
         }
     }
 
-    // All files transferred!
+    // Re-verify state & completion after releasing the lock during transfers/callbacks:
+    // a callback or another thread may have called Cancel(), Suspend(), or AddFile().
     let cb_done = {
         let mut jg = job_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let total_bytes: u64 = jg
-            .files
-            .iter()
-            .map(|f| f.lock().unwrap_or_else(|e| e.into_inner()).progress.BytesTotal)
-            .sum();
-        jg.progress.BytesTotal = total_bytes;
+        if jg.is_done() || jg.state == BG_JOB_STATE_SUSPENDED || jg.state == BG_JOB_STATE_ERROR {
+            return;
+        }
+        let mut all_completed = !jg.files.is_empty();
+        let mut total_bytes: u64 = 0;
+        let mut any_unknown = false;
+        for f in &jg.files {
+            let fg = f.lock().unwrap_or_else(|e| e.into_inner());
+            if fg.progress.Completed == FALSE {
+                all_completed = false;
+            }
+            if fg.progress.BytesTotal == BG_SIZE_UNKNOWN {
+                any_unknown = true;
+            } else if !any_unknown {
+                match total_bytes.checked_add(fg.progress.BytesTotal) {
+                    Some(sum) if sum != BG_SIZE_UNKNOWN => total_bytes = sum,
+                    _ => any_unknown = true,
+                }
+            }
+        }
+        jg.progress.BytesTotal = if any_unknown { BG_SIZE_UNKNOWN } else { total_bytes };
+        if !all_completed {
+            // New incomplete files were added while unlocked; keep job queued rather than transferred.
+            jg.state = BG_JOB_STATE_QUEUED;
+            return;
+        }
         jg.state = BG_JOB_STATE_TRANSFERRED;
         let now = FILETIME::from_u64(crate::types::now_filetime());
         jg.times.ModificationTime = now;
@@ -1371,17 +1423,16 @@ unsafe extern "win64" fn job_cancel(this: *mut JobComObj) -> HRESULT {
 
     let mut hr = S_OK;
     for f in files {
-        let (tmp, local) = {
-            let mut fg = f.lock().unwrap_or_else(|e| e.into_inner());
-            (fg.temp_host_path.take(), fg.local_name.clone())
-        };
+        // BITS stages transfers in `temp_host_path` and never writes `local_name` until
+        // `Complete()` (after which `Cancel()` returns BG_E_INVALID_STATE), so Cancel only
+        // removes staged temporary files and never deletes pre-existing destination files.
+        let tmp = f
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .temp_host_path
+            .take();
         if let Some(tp) = tmp {
             if tp.exists() && std::fs::remove_file(&tp).is_err() {
-                hr = BG_S_UNABLE_TO_DELETE_FILES;
-            }
-        }
-        if let Some(lh) = crate::path::to_host(&local) {
-            if lh.exists() && std::fs::remove_file(&lh).is_err() {
                 hr = BG_S_UNABLE_TO_DELETE_FILES;
             }
         }
@@ -2834,12 +2885,253 @@ mod tests {
             assert!(err_hr < 0);
             com_call_release(err_obj);
 
-            // Cancel removes job from manager and sets state to CANCELLED.
+            // Pre-existing destination file must NOT be destroyed by Cancel().
+            std::fs::write(host.join("never_created.bin"), b"pre-existing-data").unwrap();
+
+            // Cancel removes job from manager, sets state to CANCELLED, and preserves local_name.
             assert_eq!(com_call_slot(job, 8, 0, 0, 0), S_OK);
             assert_eq!(com_call_slot(job, 14, &mut st as *mut _ as u64, 0, 0), S_OK);
             assert_eq!(st, BG_JOB_STATE_CANCELLED);
+            assert_eq!(
+                std::fs::read(host.join("never_created.bin")).unwrap(),
+                b"pre-existing-data"
+            );
 
             com_call_release(job);
+            com_call_release(mgr);
+        }
+        let _ = std::fs::remove_dir_all(&host);
+    }
+
+    #[derive(Clone, Copy)]
+    enum CbAction {
+        AddFile,
+        Suspend,
+        Cancel,
+    }
+
+    struct MutatingCallback {
+        action: CbAction,
+        extra_src: Vec<u16>,
+        extra_dst: Vec<u16>,
+        job_transferred_calls: AtomicU32,
+        file_transferred_calls: AtomicU32,
+    }
+
+    unsafe extern "win64" fn mcb_qi(
+        this: *mut ComObj<MutatingCallback>,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        qi_helper(
+            this,
+            riid,
+            ppv,
+            &[IID_IBACKGROUND_COPY_CALLBACK, IID_IBACKGROUND_COPY_CALLBACK2],
+        )
+    }
+
+    unsafe extern "win64" fn mcb_job_transferred(
+        this: *mut ComObj<MutatingCallback>,
+        _job: *mut c_void,
+    ) -> HRESULT {
+        ComObj::inner(this)
+            .job_transferred_calls
+            .fetch_add(1, Ordering::Relaxed);
+        S_OK
+    }
+
+    unsafe extern "win64" fn mcb_job_error(
+        _this: *mut ComObj<MutatingCallback>,
+        _job: *mut c_void,
+        _err: *mut c_void,
+    ) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "win64" fn mcb_job_modification(
+        _this: *mut ComObj<MutatingCallback>,
+        _job: *mut c_void,
+        _reserved: DWORD,
+    ) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "win64" fn mcb_file_transferred(
+        this: *mut ComObj<MutatingCallback>,
+        job: *mut c_void,
+        _file: *mut c_void,
+    ) -> HRESULT {
+        let inner = ComObj::inner(this);
+        inner.file_transferred_calls.fetch_add(1, Ordering::Relaxed);
+        match inner.action {
+            CbAction::AddFile => {
+                // Slot 4 = AddFile (adds an incomplete file with BytesTotal == BG_SIZE_UNKNOWN).
+                let _ = com_call_slot(
+                    job,
+                    4,
+                    inner.extra_src.as_ptr() as u64,
+                    inner.extra_dst.as_ptr() as u64,
+                    0,
+                );
+            }
+            CbAction::Suspend => {
+                // Slot 6 = Suspend.
+                let _ = com_call_slot(job, 6, 0, 0, 0);
+            }
+            CbAction::Cancel => {
+                // Slot 8 = Cancel.
+                let _ = com_call_slot(job, 8, 0, 0, 0);
+            }
+        }
+        S_OK
+    }
+
+    fn mutating_cb_vtbl() -> *const usize {
+        static VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+        register_vtable_once(&VTBL, || {
+            [
+                mcb_qi as *const () as usize,
+                com_add_ref::<MutatingCallback> as *const () as usize,
+                com_release::<MutatingCallback> as *const () as usize,
+                mcb_job_transferred as *const () as usize,
+                mcb_job_error as *const () as usize,
+                mcb_job_modification as *const () as usize,
+                mcb_file_transferred as *const () as usize,
+            ]
+        })
+    }
+
+    #[test]
+    fn bits_callback_add_file_suspend_and_cancel_preserve_state() {
+        let host = std::env::temp_dir().join(format!("qmgr_cb_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&host);
+        std::fs::create_dir_all(&host).unwrap();
+        std::fs::write(host.join("f1.bin"), b"first-file").unwrap();
+        std::fs::write(host.join("f2.bin"), b"second-file").unwrap();
+        let win_dir = format!("T:\\qmgr_cb_{}", std::process::id());
+        crate::path::add_mount(&win_dir, &host);
+
+        unsafe {
+            let mut cf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&CLSID_BACKGROUND_COPY_MANAGER3_0, &IID_IClassFactory, &mut cf),
+                S_OK
+            );
+            let mut mgr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(
+                    cf,
+                    3,
+                    0,
+                    &IID_IBACKGROUND_COPY_MANAGER as *const Guid as u64,
+                    &mut mgr as *mut _ as u64
+                ),
+                S_OK
+            );
+            com_call_release(cf);
+
+            for (idx, action) in [CbAction::AddFile, CbAction::Suspend, CbAction::Cancel]
+                .into_iter()
+                .enumerate()
+            {
+                let name = to_wide_z(&format!("CbJob{idx}"));
+                let mut job_id = Guid::ZERO;
+                let mut job: *mut c_void = std::ptr::null_mut();
+                let hr = com_call_slot_raw(
+                    mgr,
+                    3,
+                    &[
+                        name.as_ptr() as u64,
+                        BG_JOB_TYPE_DOWNLOAD as u64,
+                        &mut job_id as *mut Guid as u64,
+                        &mut job as *mut _ as u64,
+                    ],
+                )
+                .unwrap() as HRESULT;
+                assert_eq!(hr, S_OK);
+
+                let src1 = to_wide_z(&format!("{win_dir}\\f1.bin"));
+                let dst1 = to_wide_z(&format!("{win_dir}\\out_{idx}_1.bin"));
+                let src2 = to_wide_z(&format!("{win_dir}\\f2.bin"));
+                let dst2 = to_wide_z(&format!("{win_dir}\\out_{idx}_2.bin"));
+                if matches!(action, CbAction::Cancel) {
+                    std::fs::write(host.join(format!("out_{idx}_1.bin")), b"keep-me").unwrap();
+                }
+
+                assert_eq!(
+                    com_call_slot(job, 4, src1.as_ptr() as u64, dst1.as_ptr() as u64, 0),
+                    S_OK
+                );
+                let cb = ComObj::new(
+                    mutating_cb_vtbl(),
+                    MutatingCallback {
+                        action,
+                        extra_src: src2,
+                        extra_dst: dst2,
+                        job_transferred_calls: AtomicU32::new(0),
+                        file_transferred_calls: AtomicU32::new(0),
+                    },
+                );
+                // Slot 25 = SetNotifyInterface, Slot 23 = SetNotifyFlags
+                assert_eq!(com_call_slot(job, 25, cb as u64, 0, 0), S_OK);
+                assert_eq!(
+                    com_call_slot(
+                        job,
+                        23,
+                        (BG_NOTIFY_JOB_TRANSFERRED | BG_NOTIFY_FILE_TRANSFERRED) as u64,
+                        0,
+                        0,
+                    ),
+                    S_OK
+                );
+
+                // Resume triggers transfer + FileTransferred callback.
+                assert_eq!(com_call_slot(job, 7, 0, 0, 0), S_OK);
+                assert_eq!(
+                    ComObj::inner(cb).file_transferred_calls.load(Ordering::Relaxed),
+                    1
+                );
+                assert_eq!(
+                    ComObj::inner(cb).job_transferred_calls.load(Ordering::Relaxed),
+                    0
+                );
+
+                let mut st = 99u32;
+                assert_eq!(com_call_slot(job, 14, &mut st as *mut _ as u64, 0, 0), S_OK);
+                match action {
+                    CbAction::AddFile => {
+                        // Must NOT panic on BG_SIZE_UNKNOWN sum, and must NOT mark TRANSFERRED.
+                        assert_ne!(st, BG_JOB_STATE_TRANSFERRED);
+                        let mut prog = BG_JOB_PROGRESS::default();
+                        assert_eq!(
+                            com_call_slot(job, 12, &mut prog as *mut _ as u64, 0, 0),
+                            S_OK
+                        );
+                        assert_eq!(prog.BytesTotal, BG_SIZE_UNKNOWN);
+                        assert_eq!(prog.FilesTotal, 2);
+                        assert_eq!(prog.FilesTransferred, 1);
+                        let _ = com_call_slot(job, 8, 0, 0, 0); // cleanup
+                    }
+                    CbAction::Suspend => {
+                        assert_eq!(st, BG_JOB_STATE_SUSPENDED);
+                        let _ = com_call_slot(job, 8, 0, 0, 0); // cleanup
+                    }
+                    CbAction::Cancel => {
+                        assert_eq!(st, BG_JOB_STATE_CANCELLED);
+                        assert_eq!(
+                            std::fs::read(host.join(format!("out_{idx}_1.bin"))).unwrap(),
+                            b"keep-me"
+                        );
+                    }
+                }
+
+                // Clear callback before releasing so refcounts reach 0 cleanly.
+                let _ = com_call_slot(job, 25, 0, 0, 0);
+                com_release(cb);
+                com_call_release(job);
+            }
+
             com_call_release(mgr);
         }
         let _ = std::fs::remove_dir_all(&host);

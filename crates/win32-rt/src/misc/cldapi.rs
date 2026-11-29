@@ -76,6 +76,9 @@ const FILE_ATTRIBUTE_TAG_INFORMATION: u32 = 35;
 const FILE_ID_BOTH_DIRECTORY_INFORMATION: u32 = 37;
 const FILE_ID_FULL_DIRECTORY_INFORMATION: u32 = 38;
 
+pub const CF_MAX_PROVIDER_NAME_LENGTH: usize = 255;
+pub const CF_MAX_PROVIDER_VERSION_LENGTH: usize = 255;
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct CF_PLATFORM_INFO {
@@ -92,14 +95,94 @@ pub struct CF_SYNC_ROOT_BASIC_INFO {
 }
 const _: () = assert!(std::mem::size_of::<CF_SYNC_ROOT_BASIC_INFO>() == 8);
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CF_SYNC_ROOT_PROVIDER_INFO {
+    pub ProviderStatus: DWORD,
+    pub ProviderName: [u16; CF_MAX_PROVIDER_NAME_LENGTH + 1],
+    pub ProviderVersion: [u16; CF_MAX_PROVIDER_VERSION_LENGTH + 1],
+}
+const _: () = assert!(std::mem::size_of::<CF_SYNC_ROOT_PROVIDER_INFO>() == 1028);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_PROVIDER_INFO, ProviderStatus) == 0);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_PROVIDER_INFO, ProviderName) == 4);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_PROVIDER_INFO, ProviderVersion) == 516);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CF_SYNC_ROOT_STANDARD_INFO {
+    pub SyncRootFileId: i64,
+    pub HydrationPolicy: DWORD,
+    pub PopulationPolicy: DWORD,
+    pub InSyncPolicy: DWORD,
+    pub HardLinkPolicy: DWORD,
+    pub ProviderStatus: DWORD,
+    pub ProviderName: [u16; CF_MAX_PROVIDER_NAME_LENGTH + 1],
+    pub ProviderVersion: [u16; CF_MAX_PROVIDER_VERSION_LENGTH + 1],
+    pub SyncRootIdentityLength: DWORD,
+    pub SyncRootIdentity: [u8; 1],
+}
+const _: () = assert!(std::mem::size_of::<CF_SYNC_ROOT_STANDARD_INFO>() == 1064);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootFileId) == 0);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, HydrationPolicy) == 8);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, PopulationPolicy) == 12);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, InSyncPolicy) == 16);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, HardLinkPolicy) == 20);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, ProviderStatus) == 24);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, ProviderName) == 28);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, ProviderVersion) == 540);
+const _: () =
+    assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentityLength) == 1052);
+const _: () = assert!(std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity) == 1056);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CF_SYNC_REGISTRATION {
+    pub StructSize: DWORD,
+    pub ProviderName: LPCWSTR,
+    pub ProviderVersion: LPCWSTR,
+    pub SyncRootIdentity: LPCVOID,
+    pub SyncRootIdentityLength: DWORD,
+    pub FileIdentity: LPCVOID,
+    pub FileIdentityLength: DWORD,
+    pub ProviderId: [u8; 16],
+}
+const _: () = assert!(std::mem::size_of::<CF_SYNC_REGISTRATION>() == 72);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct CF_SYNC_POLICIES {
+    pub StructSize: DWORD,
+    pub Hydration: DWORD,
+    pub Population: DWORD,
+    pub InSync: DWORD,
+    pub HardLink: DWORD,
+    pub PlaceholderManagement: DWORD,
+}
+const _: () = assert!(std::mem::size_of::<CF_SYNC_POLICIES>() == 24);
+
 // ---------------------------------------------------------------------------
 // Sync-root registration & connection state
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct SyncRootEntry {
     norm_path: String,
     file_id: i64,
     provider_status: u32,
+    provider_name: String,
+    provider_version: String,
+    sync_root_identity: Vec<u8>,
+    hydration_policy: u32,
+    population_policy: u32,
+    in_sync_policy: u32,
+    hard_link_policy: u32,
+}
+
+fn fill_fixed_wide(dst: &mut [u16; 256], s: &str) {
+    dst.fill(0);
+    for (slot, unit) in dst.iter_mut().take(255).zip(s.encode_utf16()) {
+        *slot = unit;
+    }
 }
 
 struct SyncConnection {
@@ -260,8 +343,8 @@ pub unsafe extern "win64" fn CfGetPlaceholderInfo(
 
 pub unsafe extern "win64" fn CfRegisterSyncRoot(
     SyncRootPath: LPCWSTR,
-    _Registration: LPCVOID,
-    _Policies: LPCVOID,
+    Registration: LPCVOID,
+    Policies: LPCVOID,
     _RegisterFlags: u32,
 ) -> HRESULT {
     if SyncRootPath.is_null() {
@@ -271,13 +354,74 @@ pub unsafe extern "win64" fn CfRegisterSyncRoot(
     if path.is_empty() {
         return E_INVALIDARG;
     }
+
+    let mut provider_name = String::new();
+    let mut provider_version = String::new();
+    let mut sync_root_identity = Vec::new();
+    if !Registration.is_null() {
+        let base = Registration as *const u8;
+        let struct_size = std::ptr::read_unaligned(base as *const DWORD) as usize;
+        if struct_size >= 24 {
+            let pname = std::ptr::read_unaligned(base.add(8) as *const LPCWSTR);
+            if !pname.is_null() {
+                provider_name = from_wide(pname);
+            }
+            let pver = std::ptr::read_unaligned(base.add(16) as *const LPCWSTR);
+            if !pver.is_null() {
+                provider_version = from_wide(pver);
+            }
+        }
+        if struct_size >= 36 {
+            let id_ptr = std::ptr::read_unaligned(base.add(24) as *const LPCVOID);
+            let id_len = std::ptr::read_unaligned(base.add(32) as *const DWORD) as usize;
+            if !id_ptr.is_null() && id_len > 0 && id_len <= 64 * 1024 {
+                sync_root_identity.resize(id_len, 0);
+                std::ptr::copy_nonoverlapping(
+                    id_ptr as *const u8,
+                    sync_root_identity.as_mut_ptr(),
+                    id_len,
+                );
+            }
+        }
+    }
+
+    let mut hydration_policy = 0u32;
+    let mut population_policy = 0u32;
+    let mut in_sync_policy = 0u32;
+    let mut hard_link_policy = 0u32;
+    if !Policies.is_null() {
+        let base = Policies as *const u8;
+        let struct_size = std::ptr::read_unaligned(base as *const DWORD) as usize;
+        if struct_size >= 20 {
+            hydration_policy = std::ptr::read_unaligned(base.add(4) as *const DWORD);
+            population_policy = std::ptr::read_unaligned(base.add(8) as *const DWORD);
+            in_sync_policy = std::ptr::read_unaligned(base.add(12) as *const DWORD);
+            hard_link_policy = std::ptr::read_unaligned(base.add(16) as *const DWORD);
+        }
+    }
+
     let mut g = cloud_state().lock().unwrap_or_else(|e| e.into_inner());
-    if !g.roots.iter().any(|r| r.norm_path == path) {
+    if let Some(existing) = g.roots.iter_mut().find(|r| r.norm_path == path) {
+        existing.provider_name = provider_name;
+        existing.provider_version = provider_version;
+        existing.sync_root_identity = sync_root_identity;
+        existing.hydration_policy = hydration_policy;
+        existing.population_policy = population_policy;
+        existing.in_sync_policy = in_sync_policy;
+        existing.hard_link_policy = hard_link_policy;
+    } else {
         let fid = NEXT_ROOT_ID.fetch_add(1, Ordering::Relaxed);
         g.roots.push(SyncRootEntry {
             norm_path: path,
             file_id: fid,
             provider_status: 0,
+            provider_name,
+            provider_version,
+            sync_root_identity,
+            hydration_policy,
+            population_policy,
+            in_sync_policy,
+            hard_link_policy,
         });
     }
     S_OK
@@ -362,28 +506,87 @@ pub unsafe extern "win64" fn CfGetSyncRootInfoByPath(
     if norm.is_empty() {
         return E_INVALIDARG;
     }
-    let found_id = {
+    let found = {
         let g = cloud_state().lock().unwrap_or_else(|e| e.into_inner());
         g.roots
             .iter()
             .find(|r| is_under_root(&norm, &r.norm_path))
-            .map(|r| r.file_id)
+            .cloned()
     };
-    let Some(file_id) = found_id else {
+    let Some(entry) = found else {
         return HRESULT_NOT_UNDER_SYNC_ROOT;
     };
-    let needed = std::mem::size_of::<CF_SYNC_ROOT_BASIC_INFO>() as DWORD;
-    if !ReturnedLength.is_null() {
-        std::ptr::write_unaligned(ReturnedLength, needed);
+
+    match InfoClass {
+        CF_SYNC_ROOT_INFO_BASIC => {
+            let needed = std::mem::size_of::<CF_SYNC_ROOT_BASIC_INFO>() as DWORD;
+            if !ReturnedLength.is_null() {
+                std::ptr::write_unaligned(ReturnedLength, needed);
+            }
+            if InfoBuffer.is_null() || InfoBufferLength < needed {
+                return HRESULT_MORE_DATA;
+            }
+            std::ptr::write_unaligned(
+                InfoBuffer as *mut CF_SYNC_ROOT_BASIC_INFO,
+                CF_SYNC_ROOT_BASIC_INFO {
+                    SyncRootFileId: entry.file_id,
+                },
+            );
+            S_OK
+        }
+        CF_SYNC_ROOT_INFO_PROVIDER => {
+            let needed = std::mem::size_of::<CF_SYNC_ROOT_PROVIDER_INFO>() as DWORD;
+            if !ReturnedLength.is_null() {
+                std::ptr::write_unaligned(ReturnedLength, needed);
+            }
+            if InfoBuffer.is_null() || InfoBufferLength < needed {
+                return HRESULT_MORE_DATA;
+            }
+            let mut info = CF_SYNC_ROOT_PROVIDER_INFO {
+                ProviderStatus: entry.provider_status,
+                ProviderName: [0u16; CF_MAX_PROVIDER_NAME_LENGTH + 1],
+                ProviderVersion: [0u16; CF_MAX_PROVIDER_VERSION_LENGTH + 1],
+            };
+            fill_fixed_wide(&mut info.ProviderName, &entry.provider_name);
+            fill_fixed_wide(&mut info.ProviderVersion, &entry.provider_version);
+            std::ptr::write_unaligned(InfoBuffer as *mut CF_SYNC_ROOT_PROVIDER_INFO, info);
+            S_OK
+        }
+        CF_SYNC_ROOT_INFO_STANDARD => {
+            let id_offset = std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
+            let min_size = std::mem::size_of::<CF_SYNC_ROOT_STANDARD_INFO>();
+            let needed = (id_offset + entry.sync_root_identity.len()).max(min_size);
+            if !ReturnedLength.is_null() {
+                std::ptr::write_unaligned(ReturnedLength, needed as DWORD);
+            }
+            if InfoBuffer.is_null() || (InfoBufferLength as usize) < needed {
+                return HRESULT_MORE_DATA;
+            }
+            let mut out = vec![0u8; needed];
+            let mut info = CF_SYNC_ROOT_STANDARD_INFO {
+                SyncRootFileId: entry.file_id,
+                HydrationPolicy: entry.hydration_policy,
+                PopulationPolicy: entry.population_policy,
+                InSyncPolicy: entry.in_sync_policy,
+                HardLinkPolicy: entry.hard_link_policy,
+                ProviderStatus: entry.provider_status,
+                ProviderName: [0u16; CF_MAX_PROVIDER_NAME_LENGTH + 1],
+                ProviderVersion: [0u16; CF_MAX_PROVIDER_VERSION_LENGTH + 1],
+                SyncRootIdentityLength: entry.sync_root_identity.len() as DWORD,
+                SyncRootIdentity: [0u8; 1],
+            };
+            fill_fixed_wide(&mut info.ProviderName, &entry.provider_name);
+            fill_fixed_wide(&mut info.ProviderVersion, &entry.provider_version);
+            std::ptr::write_unaligned(out.as_mut_ptr() as *mut CF_SYNC_ROOT_STANDARD_INFO, info);
+            if !entry.sync_root_identity.is_empty() {
+                out[id_offset..id_offset + entry.sync_root_identity.len()]
+                    .copy_from_slice(&entry.sync_root_identity);
+            }
+            std::ptr::copy_nonoverlapping(out.as_ptr(), InfoBuffer as *mut u8, needed);
+            S_OK
+        }
+        _ => E_INVALIDARG,
     }
-    if InfoBuffer.is_null() || InfoBufferLength < needed {
-        return HRESULT_MORE_DATA;
-    }
-    std::ptr::write_unaligned(
-        InfoBuffer as *mut CF_SYNC_ROOT_BASIC_INFO,
-        CF_SYNC_ROOT_BASIC_INFO { SyncRootFileId: file_id },
-    );
-    S_OK
 }
 
 pub unsafe extern "win64" fn CfGetSyncRootInfoByHandle(
@@ -612,9 +815,35 @@ mod tests {
                 HRESULT_NOT_UNDER_SYNC_ROOT
             );
 
-            // Register + query child + connect + provider status + disconnect + unregister.
+            // Register with ProviderName/Version/Identity + Policies and verify all 3 InfoClasses.
+            let pname = to_wide_z("TestCloudProvider");
+            let pver = to_wide_z("2.4.1");
+            let identity = b"sync-root-identity-bytes";
+            let reg = CF_SYNC_REGISTRATION {
+                StructSize: std::mem::size_of::<CF_SYNC_REGISTRATION>() as DWORD,
+                ProviderName: pname.as_ptr(),
+                ProviderVersion: pver.as_ptr(),
+                SyncRootIdentity: identity.as_ptr() as LPCVOID,
+                SyncRootIdentityLength: identity.len() as DWORD,
+                FileIdentity: std::ptr::null(),
+                FileIdentityLength: 0,
+                ProviderId: [0u8; 16],
+            };
+            let policies = CF_SYNC_POLICIES {
+                StructSize: std::mem::size_of::<CF_SYNC_POLICIES>() as DWORD,
+                Hydration: 0x0002,
+                Population: 0x0001,
+                InSync: 0x0003,
+                HardLink: 0x0001,
+                PlaceholderManagement: 0,
+            };
             assert_eq!(
-                CfRegisterSyncRoot(root.as_ptr(), std::ptr::null(), std::ptr::null(), 0),
+                CfRegisterSyncRoot(
+                    root.as_ptr(),
+                    &reg as *const _ as LPCVOID,
+                    &policies as *const _ as LPCVOID,
+                    0,
+                ),
                 S_OK
             );
             assert_eq!(
@@ -652,6 +881,80 @@ mod tests {
             let mut pstatus = 0u32;
             assert_eq!(CfQuerySyncProviderStatus(conn_key, &mut pstatus), S_OK);
             assert_eq!(pstatus, 4);
+
+            // CF_SYNC_ROOT_INFO_PROVIDER: undersized buffer -> HRESULT_MORE_DATA with 1028,
+            // exact buffer -> ProviderStatus + ProviderName + ProviderVersion populated cleanly.
+            let mut small = [0u8; 16];
+            assert_eq!(
+                CfGetSyncRootInfoByPath(
+                    child.as_ptr(),
+                    CF_SYNC_ROOT_INFO_PROVIDER,
+                    small.as_mut_ptr() as LPVOID,
+                    small.len() as u32,
+                    &mut ret_len,
+                ),
+                HRESULT_MORE_DATA
+            );
+            assert_eq!(ret_len, std::mem::size_of::<CF_SYNC_ROOT_PROVIDER_INFO>() as u32);
+            let mut prov_info = CF_SYNC_ROOT_PROVIDER_INFO {
+                ProviderStatus: 0xFFFF_FFFF,
+                ProviderName: [0xBEEF; 256],
+                ProviderVersion: [0xCAFE; 256],
+            };
+            assert_eq!(
+                CfGetSyncRootInfoByPath(
+                    child.as_ptr(),
+                    CF_SYNC_ROOT_INFO_PROVIDER,
+                    &mut prov_info as *mut _ as LPVOID,
+                    std::mem::size_of::<CF_SYNC_ROOT_PROVIDER_INFO>() as u32,
+                    &mut ret_len,
+                ),
+                S_OK
+            );
+            assert_eq!(ret_len, 1028);
+            assert_eq!(prov_info.ProviderStatus, 4);
+            assert_eq!(from_wide(prov_info.ProviderName.as_ptr()), "TestCloudProvider");
+            assert_eq!(from_wide(prov_info.ProviderVersion.as_ptr()), "2.4.1");
+
+            // CF_SYNC_ROOT_INFO_STANDARD: undersized buffer -> HRESULT_MORE_DATA,
+            // full buffer -> SyncRootFileId, policies, provider info, and trailing SyncRootIdentity.
+            assert_eq!(
+                CfGetSyncRootInfoByPath(
+                    child.as_ptr(),
+                    CF_SYNC_ROOT_INFO_STANDARD,
+                    small.as_mut_ptr() as LPVOID,
+                    small.len() as u32,
+                    &mut ret_len,
+                ),
+                HRESULT_MORE_DATA
+            );
+            let expected_std =
+                std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity) + identity.len();
+            assert_eq!(ret_len as usize, expected_std);
+            let mut std_buf = vec![0xAAu8; expected_std];
+            assert_eq!(
+                CfGetSyncRootInfoByPath(
+                    child.as_ptr(),
+                    CF_SYNC_ROOT_INFO_STANDARD,
+                    std_buf.as_mut_ptr() as LPVOID,
+                    std_buf.len() as u32,
+                    &mut ret_len,
+                ),
+                S_OK
+            );
+            let std_info =
+                std::ptr::read_unaligned(std_buf.as_ptr() as *const CF_SYNC_ROOT_STANDARD_INFO);
+            assert_eq!(std_info.SyncRootFileId, basic.SyncRootFileId);
+            assert_eq!(std_info.HydrationPolicy, 0x0002);
+            assert_eq!(std_info.PopulationPolicy, 0x0001);
+            assert_eq!(std_info.InSyncPolicy, 0x0003);
+            assert_eq!(std_info.HardLinkPolicy, 0x0001);
+            assert_eq!(std_info.ProviderStatus, 4);
+            assert_eq!(from_wide(std_info.ProviderName.as_ptr()), "TestCloudProvider");
+            assert_eq!(from_wide(std_info.ProviderVersion.as_ptr()), "2.4.1");
+            assert_eq!(std_info.SyncRootIdentityLength as usize, identity.len());
+            let id_off = std::mem::offset_of!(CF_SYNC_ROOT_STANDARD_INFO, SyncRootIdentity);
+            assert_eq!(&std_buf[id_off..id_off + identity.len()], identity);
 
             assert_eq!(CfDisconnectSyncRoot(conn_key), S_OK);
             assert_eq!(CfDisconnectSyncRoot(conn_key), E_INVALIDARG);

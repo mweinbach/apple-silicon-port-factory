@@ -46,7 +46,7 @@ unsafe extern "win64" fn psfb_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_IPS_FACTORY_BUFFER, IID_IClassFactory])
+    qi_helper(this, riid, ppv, &[IID_IPS_FACTORY_BUFFER])
 }
 
 unsafe extern "win64" fn psfb_create_proxy(
@@ -207,7 +207,7 @@ pub unsafe extern "win64" fn GetProxyDllInfo(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::com::{com_call_release, com_call_slot};
+    use crate::com::{com_call_qi, com_call_release, com_call_slot};
 
     #[test]
     fn qmgrprxy_proxy_factory_and_info() {
@@ -224,6 +224,11 @@ mod tests {
                 S_OK
             );
             assert!(!fb.is_null());
+            // IPSFactoryBuffer must NOT advertise IClassFactory (incompatible vtable slots).
+            let mut bad_cf: *mut c_void = 0x1234usize as *mut c_void;
+            assert_eq!(com_call_qi(fb, &IID_IClassFactory, &mut bad_cf), E_NOINTERFACE);
+            assert!(bad_cf.is_null());
+
             let mut stub: *mut c_void = 0x1234usize as *mut c_void;
             assert_eq!(
                 com_call_slot(fb, 4, &CLSID_QMGR_PS_FACTORY_BUFFER as *const Guid as u64, 0, &mut stub as *mut _ as u64),
@@ -231,6 +236,21 @@ mod tests {
             );
             assert!(stub.is_null());
             com_call_release(fb);
+
+            // IClassFactory via DllGetClassObject creates an IPSFactoryBuffer instance cleanly.
+            let mut cf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&CLSID_QMGR_PS_FACTORY_BUFFER, &IID_IClassFactory, &mut cf),
+                S_OK
+            );
+            let mut fb2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(cf, 3, 0, &IID_IPS_FACTORY_BUFFER as *const Guid as u64, &mut fb2 as *mut _ as u64),
+                S_OK
+            );
+            assert!(!fb2.is_null());
+            com_call_release(fb2);
+            com_call_release(cf);
 
             assert_eq!(DllRegisterServer(), S_OK);
             assert_eq!(DllUnregisterServer(), S_OK);

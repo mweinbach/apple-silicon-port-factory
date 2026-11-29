@@ -2440,6 +2440,23 @@ pub unsafe extern "win64" fn ExtractFilesA(
             return E_FAIL;
         }
 
+        // Validate all CAB paths before extracting to prevent path traversal out of ExpandDir.
+        let sanitize_cab_rel = |raw: &str| -> Option<String> {
+            let norm = raw.replace('\\', "/");
+            let clean = norm.trim_start_matches('/');
+            if clean.is_empty()
+                || clean.split('/').any(|c| c == "..")
+                || clean.as_bytes().get(1) == Some(&b':')
+            {
+                None
+            } else {
+                Some(clean.to_string())
+            }
+        };
+        if cab_files.iter().any(|f| sanitize_cab_rel(f).is_none()) {
+            return E_FAIL;
+        }
+
         // Match every requested file against the CAB inventory.
         let mut matched_entries = Vec::<String>::new();
         for req in &wanted {
@@ -2447,7 +2464,10 @@ pub unsafe extern "win64" fn ExtractFilesA(
             let Some(found) = cab_files.iter().find(|f| norm_cab_rel(f) == req_norm) else {
                 return E_FAIL;
             };
-            matched_entries.push(found.clone());
+            let Some(clean) = sanitize_cab_rel(found) else {
+                return E_FAIL;
+            };
+            matched_entries.push(clean);
         }
 
         // Step 2: extract into a temporary staging folder inside ExpandDir, then move only matched files.
@@ -2469,14 +2489,9 @@ pub unsafe extern "win64" fn ExtractFilesA(
 
         let mut result = hr;
         if result == S_OK {
-            for rel in &matched_entries {
-                let rel_clean = rel.replace('\\', "/");
-                if rel_clean.split('/').any(|c| c == "..") {
-                    result = E_FAIL;
-                    break;
-                }
-                let src_p = stage_host.join(&rel_clean);
-                let dst_p = expand_host.join(&rel_clean);
+            for rel_clean in &matched_entries {
+                let src_p = stage_host.join(rel_clean);
+                let dst_p = expand_host.join(rel_clean);
                 if let Some(parent) = dst_p.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
@@ -4060,6 +4075,46 @@ mod tests {
                 ExtractFilesW(cab_w.as_ptr(), sel_w.as_ptr(), 0, missing_w.as_ptr(), std::ptr::null_mut(), 0),
                 E_FAIL
             );
+
+            // CAB entry with leading backslash/slash must stay confined inside ExpandDir
+            // (never escape onto the host root filesystem).
+            let leading_cab = build_uncompressed_cab(&[("\\leading.txt", b"safe-leading")]);
+            std::fs::write(host.join("leading.cab"), &leading_cab).unwrap();
+            let lead_dir = host.join("out_lead");
+            std::fs::create_dir_all(&lead_dir).unwrap();
+            let lead_cab_w = to_wide_z(&format!("{win}\\leading.cab"));
+            let lead_dir_w = to_wide_z(&format!("{win}\\out_lead"));
+            let lead_name_w = to_wide_z("leading.txt");
+            assert_eq!(
+                ExtractFilesW(
+                    lead_cab_w.as_ptr(),
+                    lead_dir_w.as_ptr(),
+                    0,
+                    lead_name_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                ),
+                S_OK
+            );
+            assert_eq!(std::fs::read(lead_dir.join("leading.txt")).unwrap(), b"safe-leading");
+
+            // CAB entry attempting directory traversal via `..` must fail.
+            let trav_cab = build_uncompressed_cab(&[("\\..\\escape.txt", b"bad")]);
+            std::fs::write(host.join("trav.cab"), &trav_cab).unwrap();
+            let trav_cab_w = to_wide_z(&format!("{win}\\trav.cab"));
+            let trav_name_w = to_wide_z("..\\escape.txt");
+            assert_eq!(
+                ExtractFilesW(
+                    trav_cab_w.as_ptr(),
+                    lead_dir_w.as_ptr(),
+                    0,
+                    trav_name_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    0,
+                ),
+                E_FAIL
+            );
+            assert!(!host.join("escape.txt").exists());
 
             // FileSaveRestoreW save -> overwrite -> restore round-trip.
             let bak_dir = host.join("bak");
