@@ -202,7 +202,8 @@ pub struct HwndIvar {
 
 define_class!(
     /// Borderless windows must still become key (game windows are
-    /// borderless popups).
+    /// borderless popups) and must not be constrained below the menu bar
+    /// by AppKit's default frame clamping.
     #[unsafe(super(NSWindow))]
     #[thread_kind = MainThreadOnly]
     #[name = "AW2Window"]
@@ -216,6 +217,17 @@ define_class!(
         #[unsafe(method(canBecomeMainWindow))]
         fn can_become_main(&self) -> bool {
             true
+        }
+        #[unsafe(method(constrainFrameRect:toScreen:))]
+        fn constrain_frame_rect_to_screen(
+            &self,
+            frame_rect: NSRect,
+            screen: Option<&NSScreen>,
+        ) -> NSRect {
+            if self.styleMask() == NSWindowStyleMask::Borderless {
+                return frame_rect;
+            }
+            unsafe { msg_send![super(self), constrainFrameRect: frame_rect, toScreen: screen] }
         }
     }
 );
@@ -305,16 +317,8 @@ define_class!(
         fn did_change_backing(&self, _n: &NSNotification) {
             let hwnd = self.hwnd();
             let changed = with_win(hwnd, |w| {
-                let s = if display::retina_enabled() {
-                    w.window.backingScaleFactor().max(1.0)
-                } else {
-                    1.0
-                };
-                w.layer.setContentsScale(s);
-                w.shared.scale.store(s.to_bits(), Ordering::Release);
-                let cr = w.window.contentRectForFrameRect(w.window.frame());
-                let client = display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height);
-                w.shared.set_client_size(client.width(), client.height());
+                let client = sync_layer_drawable_size(w);
+                let s = f64::from_bits(w.shared.scale.load(Ordering::Acquire));
                 let dpi = (s * 96.0).round().max(48.0) as u32;
                 log::info!("hwnd {hwnd:#x}: backing scale now {s} ({dpi} DPI)");
                 (dpi, client, w.programmatic.get() || w.window.isMiniaturized())
@@ -379,9 +383,25 @@ define_class!(
         }
         #[unsafe(method(applicationDidChangeScreenParameters:))]
         fn screens_changed(&self, _n: &NSNotification) {
-            display::refresh(mtm());
+            let changed = display::refresh(mtm());
+            let hwnds: Vec<usize> = WINDOWS.with(|m| {
+                let map = m.borrow();
+                for w in map.values() {
+                    let _ = sync_layer_drawable_size(w);
+                }
+                map.keys().copied().collect()
+            });
             update_presentation();
-            crate::dxgi::notify_adapters_changed();
+            if changed {
+                if let Some(primary) = display::monitors().into_iter().find(|m| m.primary) {
+                    let w = primary.rect.width().max(1);
+                    let h = primary.rect.height().max(1);
+                    for hwnd in hwnds {
+                        native_event(hwnd, NativeEvent::DisplayChanged { bpp: 32, width: w, height: h });
+                    }
+                }
+                crate::dxgi::notify_adapters_changed();
+            }
         }
     }
 );
@@ -443,11 +463,49 @@ pub(super) fn content_rect(hwnd: usize) -> Option<NSRect> {
     with_win(hwnd, |w| w.window.contentRectForFrameRect(w.window.frame()))
 }
 
+/// Keep `CAMetalLayer.contentsScale` and `drawableSize` locked to the window's
+/// live backing pixel size (`contentRect * backingScaleFactor`) inside a
+/// non-animated `CATransaction`, and update `WindowShared`.
+fn sync_layer_drawable_size(w: &NativeWin) -> RECT {
+    let cr = w.window.contentRectForFrameRect(w.window.frame());
+    let win_scale = if display::retina_enabled() {
+        let bs = w.window.backingScaleFactor();
+        if bs.is_finite() && bs > 0.0 {
+            bs
+        } else {
+            display::scale_for_cocoa_point(cr.origin.x + cr.size.width * 0.5, cr.origin.y + cr.size.height * 0.5)
+                .max(1.0)
+        }
+    } else {
+        1.0
+    };
+    let (dw, dh) = super::backing_drawable_size(
+        cr.size.width,
+        cr.size.height,
+        win_scale,
+        (cr.size.width * win_scale).round().max(1.0) as u32,
+        (cr.size.height * win_scale).round().max(1.0) as u32,
+    );
+    unsafe {
+        if let Some(ca_tx) = objc2::runtime::AnyClass::get(c"CATransaction") {
+            let _: () = msg_send![ca_tx, begin];
+            let _: () = msg_send![ca_tx, setDisableActions: true];
+            w.layer.setContentsScale(win_scale);
+            w.layer.setDrawableSize(objc2_core_foundation::CGSize::new(dw as f64, dh as f64));
+            let _: () = msg_send![ca_tx, commit];
+        } else {
+            w.layer.setContentsScale(win_scale);
+            w.layer.setDrawableSize(objc2_core_foundation::CGSize::new(dw as f64, dh as f64));
+        }
+    }
+    w.shared.scale.store(win_scale.to_bits(), Ordering::Release);
+    w.shared.set_client_size(dw as i32, dh as i32);
+    display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height)
+}
+
 fn frame_changed(hwnd: usize) {
     let Some((client, programmatic)) = with_win(hwnd, |w| {
-        let cr = w.window.contentRectForFrameRect(w.window.frame());
-        let client = display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height);
-        w.shared.set_client_size(client.width(), client.height());
+        let client = sync_layer_drawable_size(w);
         (client, w.programmatic.get() || w.window.isMiniaturized())
     }) else {
         return;
@@ -459,19 +517,19 @@ fn frame_changed(hwnd: usize) {
     update_presentation();
 }
 
+/// Map Win32 window style directly onto macOS `NSWindowStyleMask`:
+/// - Top-level windows with `WS_CAPTION` -> standard titled `NSWindow`
+///   (with `Miniaturizable` for `WS_MINIMIZEBOX` and `Resizable` whenever
+///   `WS_THICKFRAME` or `WS_MAXIMIZEBOX` is present, so windowed game frames
+///   support live drag-resizing and Zoom while fixed dialogs stay fixed-size).
+/// - Borderless / popup top-level windows (`WS_POPUP`, no `WS_CAPTION`) -> `Borderless`.
 fn style_mask(d: &NativeDesc) -> NSWindowStyleMask {
-    if !super::fullscreen_takeover() && d.style & ws::CHILD == 0 {
-        return NSWindowStyleMask::Titled
-            | NSWindowStyleMask::Closable
-            | NSWindowStyleMask::Miniaturizable
-            | NSWindowStyleMask::Resizable;
-    }
     if d.style & ws::CHILD == 0 && d.style & ws::CAPTION == ws::CAPTION {
         let mut m = NSWindowStyleMask::Titled | NSWindowStyleMask::Closable;
         if d.style & ws::MINIMIZEBOX != 0 {
             m |= NSWindowStyleMask::Miniaturizable;
         }
-        if d.style & ws::THICKFRAME != 0 {
+        if d.style & (ws::THICKFRAME | ws::MAXIMIZEBOX) != 0 {
             m |= NSWindowStyleMask::Resizable;
         }
         m
@@ -514,10 +572,9 @@ pub(super) fn init() {
         CGSetLocalEventsSuppressionInterval(0.0);
     }
     objc2_app_kit::NSEvent::setMouseCoalescingEnabled(false);
-    display::refresh(mtm);
+    let _ = display::refresh(mtm);
     super::keyboard::init_main_thread();
     init_task_dialog_dispatcher();
-    crate::dxgi::adapter::register_fullscreen_toggle(window_set_dxgi_fullscreen);
     log::info!("macos: NSApplication ready (main thread owns AppKit)");
 }
 
@@ -561,13 +618,6 @@ fn build_menu(mtm: MainThreadMarker, app: &NSApplication) {
             &NSString::from_str(""),
         );
         win_menu.addItem(&zoom_item);
-        let fs_item = NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            &NSString::from_str("Toggle Full Screen"),
-            Some(sel!(toggleFullScreen:)),
-            &NSString::from_str("f"),
-        );
-        win_menu.addItem(&fs_item);
         win_item.setSubmenu(Some(&win_menu));
 
         app.setMainMenu(Some(&bar));
@@ -621,7 +671,7 @@ fn display_title(title: &str) -> String {
     }
 }
 
-pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
+pub(super) fn window_create(hwnd: usize, mut desc: NativeDesc) -> Option<RECT> {
     let mtm = mtm();
     let content = cocoa_rect(&desc.client);
     let mask = style_mask(&desc);
@@ -634,21 +684,24 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
     window.setTitle(&NSString::from_str(&title));
     window.setAcceptsMouseMovedEvents(true);
     window.setBackgroundColor(Some(&NSColor::blackColor()));
-    if super::fullscreen_takeover() {
-        window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
-        window.setLevel(if desc.topmost { FLOATING_LEVEL } else { NORMAL_LEVEL });
+    // Keep all game windows out of macOS native fullscreen Spaces so Exclusive
+    // Fullscreen, Borderless, and Windowed transitions are instantaneous and
+    // never trigger Space-animation resize storms.
+    window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
+    window.setLevel(if super::fullscreen_takeover() && desc.topmost {
+        FLOATING_LEVEL
     } else {
-        window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenPrimary);
-        window.setLevel(NORMAL_LEVEL);
-    }
+        NORMAL_LEVEL
+    });
 
-    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), content.size);
+    let actual_cr = window.contentRectForFrameRect(window.frame());
+    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), actual_cr.size);
     let view: Retained<AW2View> = unsafe {
         let this = AW2View::alloc(mtm).set_ivars(());
         msg_send![super(this), initWithFrame: bounds]
     };
     // NSViewWidthSizable (2) | NSViewHeightSizable (16) = 18 so live window resize
-    // and green-button fullscreen resize the content view automatically.
+    // updates the content view automatically.
     let _: () = unsafe { msg_send![&*view, setAutoresizingMask: 18usize] };
     view.setWantsLayer(true);
 
@@ -657,9 +710,23 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
     let metal_view = NSView::initWithFrame(NSView::alloc(mtm), bounds);
     let _: () = unsafe { msg_send![&*metal_view, setAutoresizingMask: 18usize] };
     let layer = CAMetalLayer::new();
-    let win_scale = display::scale_for_rect(&desc.client);
+    let win_scale = if display::retina_enabled() {
+        let bs = window.backingScaleFactor();
+        if bs.is_finite() && bs > 0.0 { bs } else { display::scale_for_rect(&desc.client) }
+    } else {
+        1.0
+    };
+    let (dw, dh) = super::backing_drawable_size(
+        actual_cr.size.width,
+        actual_cr.size.height,
+        win_scale,
+        desc.client.width().max(1) as u32,
+        desc.client.height().max(1) as u32,
+    );
     layer.setContentsScale(win_scale);
+    layer.setDrawableSize(objc2_core_foundation::CGSize::new(dw as f64, dh as f64));
     layer.setOpaque(true);
+    // Aspect-preserving gravity ensures transient frames during a live drag never stretch.
     let _: () = unsafe { msg_send![&*layer, setContentsGravity: &*NSString::from_str("resizeAspect")] };
     metal_view.setLayer(Some(&layer));
     metal_view.setWantsLayer(true);
@@ -671,23 +738,34 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
     let delegate = AW2WindowDelegate::new(mtm, hwnd);
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
+    let actual_client = display::cocoa_to_px(
+        actual_cr.origin.x,
+        actual_cr.origin.y,
+        actual_cr.size.width,
+        actual_cr.size.height,
+    );
+    desc.client = actual_client;
     let shared = Arc::new(WindowShared {
         layer: Retained::as_ptr(&layer) as usize,
         client_px: AtomicU64::new(0),
-        scale: AtomicU64::new(window.backingScaleFactor().to_bits()),
+        swapchain_px: AtomicU64::new(0),
+        scale: AtomicU64::new(win_scale.to_bits()),
         occluded: AtomicBool::new(false),
     });
-    shared.set_client_size(desc.client.width(), desc.client.height());
+    shared.set_client_size(dw as i32, dh as i32);
     super::register_shared(hwnd, shared.clone());
     log::info!(
-        "NSWindow for hwnd {hwnd:#x}: {:?} content {}x{} px ({}x{} pt) at ({},{}) style {:?}",
+        "NSWindow for hwnd {hwnd:#x}: {:?} content {}x{} px ({}x{} pt, drawable {}x{} @ {}x) at ({},{}) style {:?}",
         title,
-        desc.client.width(),
-        desc.client.height(),
-        content.size.width,
-        content.size.height,
-        desc.client.left,
-        desc.client.top,
+        actual_client.width(),
+        actual_client.height(),
+        actual_cr.size.width,
+        actual_cr.size.height,
+        dw,
+        dh,
+        win_scale,
+        actual_client.left,
+        actual_client.top,
         mask
     );
     WINDOWS.with(|m| {
@@ -708,7 +786,7 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
             },
         )
     });
-    true
+    Some(actual_client)
 }
 
 pub(super) fn window_destroy(hwnd: usize) {
@@ -735,49 +813,82 @@ pub(super) fn window_destroy(hwnd: usize) {
 }
 
 pub(super) fn window_set_frame(hwnd: usize, client: RECT) {
-    with_win(hwnd, |w| {
-        if w.dxgi_fullscreen_saved.borrow().is_some() {
-            return;
+    let constrained = with_win(hwnd, |w| {
+        if let Some(saved) = w.dxgi_fullscreen_saved.borrow_mut().as_mut() {
+            // While in DXGI exclusive fullscreen, record the latest requested windowed
+            // client rect so exiting fullscreen restores the up-to-date frame.
+            w.desc.borrow_mut().client = client;
+            saved.frame = NSWindow::frameRectForContentRect_styleMask(
+                cocoa_rect(&client),
+                saved.style_mask,
+                mtm(),
+            );
+            return None;
         }
         let content = cocoa_rect(&client);
         let frame = w.window.frameRectForContentRect(content);
         w.programmatic.set(true);
         w.window.setFrame_display(frame, true);
         w.programmatic.set(false);
-        w.desc.borrow_mut().client = client;
-        w.shared.set_client_size(client.width(), client.height());
-    });
+        let actual = sync_layer_drawable_size(w);
+        w.desc.borrow_mut().client = actual;
+        (actual != client).then_some(actual)
+    })
+    .flatten();
     reposition_child_controls(hwnd);
+    if let Some(actual) = constrained {
+        native_event(hwnd, NativeEvent::Frame { client: actual });
+    }
     update_presentation();
 }
 
 pub(super) fn window_set_style(hwnd: usize, desc: NativeDesc) {
-    with_win(hwnd, |w| {
-        if w.dxgi_fullscreen_saved.borrow().is_some() {
-            let mut cur = w.desc.borrow_mut();
-            cur.title = desc.title;
-            cur.style = desc.style;
-            cur.exstyle = desc.exstyle;
-            cur.topmost = desc.topmost;
-            cur.dblclks = desc.dblclks;
-            return;
-        }
+    let constrained = with_win(hwnd, |w| {
         let mask = style_mask(&desc);
-        w.programmatic.set(true);
-        if w.window.styleMask() != mask {
-            log::debug!("hwnd {hwnd:#x}: style mask -> {mask:?}");
-            w.window.setStyleMask(mask);
-            w.window.makeFirstResponder(Some(&w.view));
-        }
         let level = if super::fullscreen_takeover() && desc.topmost {
             FLOATING_LEVEL
         } else {
             NORMAL_LEVEL
         };
+        if let Some(saved) = w.dxgi_fullscreen_saved.borrow_mut().as_mut() {
+            // Record the latest Win32 style/frame so leaving DXGI fullscreen
+            // lands directly in the requested Windowed or Borderless mode.
+            saved.style_mask = mask;
+            saved.level = level;
+            saved.frame = NSWindow::frameRectForContentRect_styleMask(
+                cocoa_rect(&desc.client),
+                mask,
+                mtm(),
+            );
+            *w.desc.borrow_mut() = desc;
+            return None;
+        }
+        let requested_client = desc.client;
+        let title = display_title(&desc.title);
+        w.programmatic.set(true);
+        let mask_changed = w.window.styleMask() != mask;
+        if mask_changed {
+            log::debug!("hwnd {hwnd:#x}: style mask -> {mask:?}");
+            w.window.setStyleMask(mask);
+            // AppKit drops the window title and first responder when toggling Borderless.
+            w.window.setTitle(&NSString::from_str(&title));
+            let frame = w.window.frameRectForContentRect(cocoa_rect(&requested_client));
+            w.window.setFrame_display(frame, true);
+            w.window.makeFirstResponder(Some(&w.view));
+        }
         w.window.setLevel(level);
         w.programmatic.set(false);
-        *w.desc.borrow_mut() = desc;
-    });
+        let actual = sync_layer_drawable_size(w);
+        let mut stored = desc;
+        stored.client = actual;
+        *w.desc.borrow_mut() = stored;
+        (mask_changed && actual != requested_client).then_some(actual)
+    })
+    .flatten();
+    reposition_child_controls(hwnd);
+    if let Some(actual) = constrained {
+        native_event(hwnd, NativeEvent::Frame { client: actual });
+    }
     update_presentation();
 }
 
@@ -800,7 +911,13 @@ fn monitor_cocoa_frame(w: &NativeWin, target_rect: Option<RECT>) -> NSRect {
     }
 }
 
-fn window_set_dxgi_fullscreen(hwnd: usize, fullscreen: bool, target_rect: Option<RECT>) -> Option<RECT> {
+/// Enter or exit DXGI exclusive fullscreen asynchronously on the AppKit main thread.
+///
+/// Exclusive fullscreen maps consistently onto a borderless `NSWindow` covering
+/// the target display's `NSScreen.frame` at `NORMAL_LEVEL` with
+/// `NSWindowCollectionBehavior::FullScreenNone` and menu bar / Dock auto-hide
+/// while key. The physical macOS display mode is never altered.
+pub(super) fn window_set_dxgi_fullscreen(hwnd: usize, fullscreen: bool, target_rect: Option<RECT>) {
     let result = with_win(hwnd, |w| {
         if fullscreen {
             let fs_frame = monitor_cocoa_frame(w, target_rect);
@@ -813,54 +930,61 @@ fn window_set_dxgi_fullscreen(hwnd: usize, fullscreen: bool, target_rect: Option
                 });
             }
             w.programmatic.set(true);
-            if !w.window.styleMask().contains(NSWindowStyleMask::FullScreen) {
-                w.window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
+            w.window.setCollectionBehavior(NSWindowCollectionBehavior::FullScreenNone);
+            if w.window.styleMask() != NSWindowStyleMask::Borderless {
                 w.window.setStyleMask(NSWindowStyleMask::Borderless);
-                w.window.setLevel(NORMAL_LEVEL);
-                w.window.setFrame_display(fs_frame, true);
-                w.window.makeFirstResponder(Some(&w.view));
             }
+            w.window.setLevel(NORMAL_LEVEL);
+            w.window.setFrame_display(fs_frame, true);
+            w.window.makeFirstResponder(Some(&w.view));
             w.programmatic.set(false);
-            let cr = w.window.contentRectForFrameRect(w.window.frame());
-            let client = display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height);
-            w.desc.borrow_mut().client = client;
-            w.shared.set_client_size(client.width(), client.height());
+            let actual = sync_layer_drawable_size(w);
             log::info!(
-                "NSWindow for hwnd {hwnd:#x}: entered DXGI borderless fullscreen ({}x{} px)",
-                client.width(),
-                client.height()
+                "NSWindow for hwnd {hwnd:#x}: entered DXGI borderless fullscreen ({}x{} px at {},{})",
+                actual.width(),
+                actual.height(),
+                actual.left,
+                actual.top,
             );
-            Some(client)
+            (true, None)
         } else {
-            let saved = w.dxgi_fullscreen_saved.borrow_mut().take()?;
+            let Some(saved) = w.dxgi_fullscreen_saved.borrow_mut().take() else {
+                return (false, None);
+            };
+            let (title, expected_client) = {
+                let d = w.desc.borrow();
+                (display_title(&d.title), d.client)
+            };
             w.programmatic.set(true);
-            if !w.window.styleMask().contains(NSWindowStyleMask::FullScreen) {
-                w.window.setStyleMask(saved.style_mask);
-                w.window.setLevel(saved.level);
-                w.window.setCollectionBehavior(saved.collection_behavior);
-                w.window.setFrame_display(saved.frame, true);
-                w.window.makeFirstResponder(Some(&w.view));
-                let title = display_title(&w.desc.borrow().title);
-                w.window.setTitle(&NSString::from_str(&title));
-            }
+            w.window.setStyleMask(saved.style_mask);
+            w.window.setLevel(saved.level);
+            w.window.setCollectionBehavior(saved.collection_behavior);
+            w.window.setFrame_display(saved.frame, true);
+            w.window.setTitle(&NSString::from_str(&title));
+            w.window.makeFirstResponder(Some(&w.view));
             w.programmatic.set(false);
-            let cr = w.window.contentRectForFrameRect(w.window.frame());
-            let client = display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height);
-            w.desc.borrow_mut().client = client;
-            w.shared.set_client_size(client.width(), client.height());
+            let actual = sync_layer_drawable_size(w);
+            w.desc.borrow_mut().client = actual;
             log::info!(
-                "NSWindow for hwnd {hwnd:#x}: restored windowed frame ({}x{} px)",
-                client.width(),
-                client.height()
+                "NSWindow for hwnd {hwnd:#x}: restored windowed frame ({}x{} px at {},{}) style {:?}",
+                actual.width(),
+                actual.height(),
+                actual.left,
+                actual.top,
+                saved.style_mask,
             );
-            Some(client)
+            (true, (actual != expected_client).then_some(actual))
         }
-    })
-    .flatten();
-    if result.is_some() {
-        update_presentation();
+    });
+    if let Some((changed, constrained)) = result {
+        if changed {
+            reposition_child_controls(hwnd);
+            if let Some(actual) = constrained {
+                native_event(hwnd, NativeEvent::Frame { client: actual });
+            }
+            update_presentation();
+        }
     }
-    result
 }
 
 fn should_suppress_focus_steal() -> bool {
@@ -939,7 +1063,10 @@ pub(super) fn window_minimize(hwnd: usize, minimize: bool) {
 }
 
 pub(super) fn window_set_title(hwnd: usize, title: String) {
-    with_win(hwnd, |w| w.window.setTitle(&NSString::from_str(&display_title(&title))));
+    with_win(hwnd, |w| {
+        w.window.setTitle(&NSString::from_str(&display_title(&title)));
+        w.desc.borrow_mut().title = title;
+    });
 }
 
 pub(super) fn window_activate(hwnd: usize) {
@@ -955,45 +1082,44 @@ pub(super) fn window_activate(hwnd: usize) {
     });
 }
 
-/// Auto-hide the menu bar and Dock when a key window is in DXGI borderless
-/// fullscreen or when `AW2_FULLSCREEN=1` explicitly opts into borderless takeover.
+/// Auto-hide the menu bar and Dock whenever a key window is in DXGI exclusive
+/// fullscreen or is a borderless window covering an entire display.
 fn update_presentation() {
     let mtm = mtm();
     let app = NSApplication::sharedApplication(mtm);
-    let (dxgi_fs, fullscreen) = WINDOWS.with(|m| {
+    let (dxgi_fs, borderless_fs) = WINDOWS.with(|m| {
         let monitors = display::monitors();
         let mut any_dxgi_fs = false;
-        let mut any_fs = false;
+        let mut any_borderless_fs = false;
         for w in m.borrow().values() {
             if !w.window.isKeyWindow() {
                 continue;
             }
             if w.dxgi_fullscreen_saved.borrow().is_some() {
                 any_dxgi_fs = true;
-                any_fs = true;
                 break;
             }
-            if !super::fullscreen_takeover() {
-                continue;
-            }
-            let d = w.desc.borrow();
-            if style_mask(&d) == NSWindowStyleMask::Borderless
-                && monitors.iter().any(|mon| {
-                    d.client.left <= mon.rect.left
-                        && d.client.top <= mon.rect.top
-                        && d.client.right >= mon.rect.right
-                        && d.client.bottom >= mon.rect.bottom
-                })
-            {
-                any_fs = true;
+            if w.window.styleMask() == NSWindowStyleMask::Borderless {
+                let cr = w.window.contentRectForFrameRect(w.window.frame());
+                let client = display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height);
+                if monitors.iter().any(|mon| {
+                    client.left <= mon.rect.left
+                        && client.top <= mon.rect.top
+                        && client.right >= mon.rect.right
+                        && client.bottom >= mon.rect.bottom
+                }) {
+                    any_borderless_fs = true;
+                }
             }
         }
-        (any_dxgi_fs, any_fs)
+        (any_dxgi_fs, any_borderless_fs)
     });
-    if super::set_dxgi_fullscreen_active(dxgi_fs) {
+    let dxgi_changed = super::set_dxgi_fullscreen_active(dxgi_fs);
+    let borderless_changed = super::set_borderless_fullscreen_active(borderless_fs);
+    if dxgi_changed || borderless_changed {
         crate::user32::cursor::update_state();
     }
-    let want = if fullscreen {
+    let want = if dxgi_fs || borderless_fs {
         NSApplicationPresentationOptions::AutoHideMenuBar | NSApplicationPresentationOptions::AutoHideDock
     } else {
         NSApplicationPresentationOptions::Default

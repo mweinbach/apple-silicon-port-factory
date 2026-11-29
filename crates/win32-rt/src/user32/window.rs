@@ -91,6 +91,9 @@ pub struct WinData {
     pub destroying: bool,
     pub erase_pending: bool,
     pub nc_activated: bool,
+    /// Set by `SetWindowLong(GWL_STYLE / GWL_EXSTYLE)` so the next `SetWindowPos` /
+    /// `MoveWindow` flushes style mask changes to AppKit even without `SWP_FRAMECHANGED`.
+    pub style_dirty: bool,
 }
 
 pub struct Window {
@@ -350,6 +353,8 @@ pub enum NativeEvent {
     Frame { client: RECT },
     /// The window moved to a monitor with a different backing scale / DPI.
     DpiChanged { dpi: u32, client: RECT },
+    /// The display resolution or screen topology changed (`WM_DISPLAYCHANGE`).
+    DisplayChanged { bpp: u32, width: i32, height: i32 },
     CloseRequested,
     Activated(bool),
     Minimized(bool),
@@ -368,20 +373,20 @@ unsafe fn handle_native_event(hwnd: usize, ev: NativeEvent) {
     let Some(w) = get(hwnd) else { return };
     match ev {
         NativeEvent::Frame { client } => {
-            let (style, exstyle, minimized) = {
+            let (style, exstyle, minimized, cur_rect, cur_client) = {
                 let d = w.data();
-                (d.style, d.exstyle, d.minimized)
+                (d.style, d.exstyle, d.minimized, d.rect, d.client)
             };
             if minimized {
                 return;
             }
             let s = crate::macos::display::scale_for_rect(&client);
             let r = window_from_client_for_scale(&client, style, exstyle, s);
-            let cur = w.data().rect;
-            if cur == r {
+            if cur_rect == r && cur_client == client {
                 return;
             }
-            set_window_pos_impl(&w, 0, r.left, r.top, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE, false);
+            // Do not echo the native AppKit frame back unless WM_WINDOWPOSCHANGING overrides it.
+            set_window_pos_core(&w, 0, r.left, r.top, r.width(), r.height(), SWP_NOZORDER | SWP_NOACTIVATE, false, false);
         }
         NativeEvent::DpiChanged { dpi: new_dpi, client } => {
             let (style, exstyle, minimized) = {
@@ -392,12 +397,14 @@ unsafe fn handle_native_event(hwnd: usize, ev: NativeEvent) {
                 return;
             }
             let s = (new_dpi.max(48) as f64) / 96.0;
-            let mut suggested = window_from_client_for_scale(&client, style, exstyle, s);
+            let initial_suggested = window_from_client_for_scale(&client, style, exstyle, s);
+            let mut suggested = initial_suggested;
             let wp = ((new_dpi & 0xFFFF) | ((new_dpi & 0xFFFF) << 16)) as WPARAM;
             send_message(hwnd, wm::DPICHANGED, wp, &mut suggested as *mut RECT as LPARAM);
             let cur = w.data().rect;
             if cur != suggested {
-                set_window_pos_impl(
+                let sync_native = suggested != initial_suggested;
+                set_window_pos_core(
                     &w,
                     0,
                     suggested.left,
@@ -406,8 +413,12 @@ unsafe fn handle_native_event(hwnd: usize, ev: NativeEvent) {
                     suggested.height(),
                     SWP_NOZORDER | SWP_NOACTIVATE,
                     false,
+                    sync_native,
                 );
             }
+        }
+        NativeEvent::DisplayChanged { bpp, width, height } => {
+            send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, make_long(width, height));
         }
         NativeEvent::CloseRequested => {
             send_message(hwnd, wm::SYSCOMMAND, super::defproc::SC_CLOSE, 0);
@@ -515,43 +526,79 @@ fn single_surface_top_level_rect(style: u32) -> Option<RECT> {
     }
 }
 
-fn framed_top_level_style(style: u32, exstyle: u32) -> (u32, u32) {
-    if crate::macos::single_surface_mode() && style & ws::CHILD == 0 {
-        // Locked single-surface mode (iOS or PORT_LOCK_DISPLAY_MODE): preserve
-        // game-visible style flags without forcing desktop window chrome, and
-        // never let EX_TOPMOST/caption change presentation geometry.
-        return (style, exstyle & !ws::EX_TOPMOST);
+/// Normalize top-level window styles for macOS without clobbering the game's
+/// requested Windowed (`WS_CAPTION`) vs Borderless (`WS_POPUP`) mode.
+///
+/// Unless `AW2_FULLSCREEN=1` explicitly opts into always-on-top takeover, strip
+/// `WS_EX_TOPMOST` so macOS apps (Cmd+Tab, overlays) remain usable.
+fn normalize_top_level_style(style: u32, exstyle: u32) -> (u32, u32) {
+    if style & ws::CHILD != 0 {
+        return (style, exstyle);
     }
-    if crate::macos::framed_mode() && style & ws::CHILD == 0 {
-        let s = (style & !ws::POPUP)
-            | ws::CAPTION
-            | ws::SYSMENU
-            | ws::MINIMIZEBOX
-            | ws::MAXIMIZEBOX
-            | ws::THICKFRAME;
-        let ex = exstyle & !ws::EX_TOPMOST;
-        (s, ex)
+    if crate::macos::single_surface_mode() || !crate::macos::fullscreen_takeover() {
+        (style, exstyle & !ws::EX_TOPMOST)
     } else {
         (style, exstyle)
     }
 }
 
-fn fit_framed_window_rect(rect: RECT, style: u32, exstyle: u32) -> RECT {
-    if !crate::macos::framed_mode() || style & ws::CHILD != 0 {
+/// On Windows, `rcWork.top` equals `rcMonitor.top` (the taskbar sits at the
+/// bottom), so games frequently place full-display borderless windows at
+/// `(rcWork.left, rcWork.top)` or subtract the workspace origin (`-rcWork.top`)
+/// with size `(mon_w, mon_h)`. On macOS the menu bar sits at the top
+/// (`work.top > rect.top`), which would shift a full-display borderless window
+/// off-origin, clip one edge, and block menu-bar / Dock auto-hide. Snap any
+/// full-display borderless window whose origin sits within the menu-bar /
+/// work-area inset band of `mon.rect.top_left` cleanly onto `mon.rect.top_left`.
+fn snap_borderless_fullscreen_rect(rect: RECT, style: u32) -> RECT {
+    if style & ws::CHILD != 0 || style & ws::CAPTION == ws::CAPTION {
+        return rect;
+    }
+    let w = rect.width();
+    let h = rect.height();
+    let ms = crate::macos::display::monitors();
+    let mon = ms
+        .iter()
+        .filter(|m| m.rect.intersect(&rect).is_some())
+        .max_by_key(|m| {
+            m.rect
+                .intersect(&rect)
+                .map(|r| r.width() as i64 * r.height() as i64)
+                .unwrap_or(0)
+        })
+        .or_else(|| ms.first());
+    if let Some(m) = mon {
+        let left_inset = (m.work.left - m.rect.left).max(0);
+        let top_inset = (m.work.top - m.rect.top).max(0);
+        if w >= m.rect.width()
+            && h >= m.rect.height()
+            && rect.left >= m.rect.left - left_inset
+            && rect.left <= m.work.left
+            && rect.top >= m.rect.top - top_inset
+            && rect.top <= m.work.top
+        {
+            return RECT::new(m.rect.left, m.rect.top, m.rect.left + w, m.rect.top + h);
+        }
+    }
+    rect
+}
+
+/// Adjust a newly created top-level window rect only when:
+/// - `PORT_WINDOW_SIZE` / `AW2_WINDOW_SIZE` explicitly overrides the initial client size,
+/// - a full-display borderless window was anchored at `rcWork.top` (menu-bar offset), or
+/// - a titled (`WS_CAPTION`) window's top edge would sit behind the macOS menu bar while its
+///   height still fits within the work area (shift `top` down without altering width or height).
+///
+/// Explicit client sizes and aspect ratios are preserved untouched — never shrunk or forced to 16:9.
+fn initial_top_level_rect(rect: RECT, style: u32, exstyle: u32) -> RECT {
+    if style & ws::CHILD != 0 {
         return rect;
     }
     let work = super::monitor::primary_work_area();
-    let mon = super::monitor::primary_rect();
     let (_, top_inset, _, _) = nc_insets(style, exstyle);
-    let max_cw = work.width().max(320);
-    let max_ch = (work.height() - top_inset).max(200);
-
-    let full_takeover_req = rect.width() >= mon.width() * 9 / 10
-        || rect.height() >= mon.height() * 9 / 10
-        || rect.width() > work.width()
-        || rect.height() > work.height();
-
     if let Some((cfg_w, cfg_h)) = crate::macos::configured_window_size() {
+        let max_cw = work.width().max(320);
+        let max_ch = (work.height() - top_inset).max(200);
         let cw = cfg_w.min(max_cw);
         let ch = cfg_h.min(max_ch);
         let win_h = ch + top_inset;
@@ -559,26 +606,15 @@ fn fit_framed_window_rect(rect: RECT, style: u32, exstyle: u32) -> RECT {
         let wy = work.top + (work.height() - win_h).max(0) / 2;
         return RECT::new(wx, wy, wx + cw, wy + win_h);
     }
-
-    if full_takeover_req {
-        let mut cw = (max_cw * 85 / 100) & !1;
-        let mut ch = (cw * 9 / 16) & !1;
-        if ch > max_ch * 88 / 100 {
-            ch = (max_ch * 85 / 100) & !1;
-            cw = ((ch * 16 / 9) & !1).min(max_cw);
-        }
-        let win_h = ch + top_inset;
-        let wx = work.left + (work.width() - cw).max(0) / 2;
-        let wy = work.top + (work.height() - win_h).max(0) / 2;
-        return RECT::new(wx, wy, wx + cw, wy + win_h);
+    if style & ws::CAPTION != ws::CAPTION {
+        return snap_borderless_fullscreen_rect(rect, style);
     }
-
-    // Smaller explicit window: keep its size, just ensure its title bar and frame stay inside work area.
-    let w = rect.width().min(work.width());
-    let h = rect.height().min(work.height());
-    let x = rect.left.clamp(work.left, (work.right - w).max(work.left));
-    let y = rect.top.clamp(work.top, (work.bottom - h).max(work.top));
-    RECT::new(x, y, x + w, y + h)
+    // Keep titled windows' titlebar accessible below the macOS menu bar when they fit.
+    if rect.top < work.top && rect.height() <= work.height() {
+        let dy = work.top - rect.top;
+        return rect.offset(0, dy);
+    }
+    rect
 }
 
 pub unsafe fn create_window(a: CreateArgs) -> usize {
@@ -600,7 +636,7 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
         style |= ws::CAPTION;
     }
     if !message_only {
-        (style, exstyle) = framed_top_level_style(style, exstyle);
+        (style, exstyle) = normalize_top_level_style(style, exstyle);
     }
     let (x, y, w, h) = default_rect(style, &a);
     let tid = crate::teb::thread_id();
@@ -614,7 +650,7 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
             // Child coordinates are relative to the parent's client area.
             rect = RECT::new(x, y, x + w, y + h);
         } else {
-            rect = fit_framed_window_rect(rect, style, exstyle);
+            rect = initial_top_level_rect(rect, style, exstyle);
         }
     }
     let (x, y, w, h) = (rect.left, rect.top, rect.width(), rect.height());
@@ -649,6 +685,7 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
             destroying: false,
             erase_pending: true,
             nc_activated: false,
+            style_dirty: false,
         }),
     });
     {
@@ -701,8 +738,16 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
     if style & ws::CHILD == 0 {
         if !message_only {
             let desc = native_desc(&win, &win.data());
-            if crate::macos::window_create(hwnd, desc) {
-                win.data().native = true;
+            if let Some(actual_client) = crate::macos::window_create(hwnd, desc) {
+                let mut d = win.data();
+                d.native = true;
+                if actual_client != d.client && !crate::macos::single_surface_mode() {
+                    let s = crate::macos::display::scale_for_rect(&actual_client);
+                    let actual_rect = window_from_client_for_scale(&actual_client, d.style, d.exstyle, s);
+                    d.client = actual_client;
+                    d.rect = actual_rect;
+                    d.normal = actual_rect;
+                }
             }
         }
     } else if let Some(kind) = super::controls::control_kind_for_class(&cls.name) {
@@ -1088,11 +1133,25 @@ pub unsafe extern "win64" fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL {
 
 /// SetWindowPos core. `internal` suppresses activation side effects used by
 /// ShowWindow/DestroyWindow.
-pub unsafe fn set_window_pos_impl(w: &Arc<Window>, after: usize, x: i32, y: i32, cx: i32, cy: i32, mut flags: u32, internal: bool) -> bool {
+pub unsafe fn set_window_pos_impl(w: &Arc<Window>, after: usize, x: i32, y: i32, cx: i32, cy: i32, flags: u32, internal: bool) -> bool {
+    set_window_pos_core(w, after, x, y, cx, cy, flags, internal, true)
+}
+
+unsafe fn set_window_pos_core(
+    w: &Arc<Window>,
+    after: usize,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    mut flags: u32,
+    internal: bool,
+    sync_native: bool,
+) -> bool {
     let hwnd = w.hwnd;
-    let (old_rect, old_client, style, exstyle, was_visible) = {
+    let (old_rect, old_client, style, exstyle, was_visible, style_dirty) = {
         let d = w.data();
-        (d.rect, d.client, d.style, d.exstyle, d.visible)
+        (d.rect, d.client, d.style, d.exstyle, d.visible, d.style_dirty)
     };
     let mut wp = WINDOWPOS {
         hwnd,
@@ -1103,6 +1162,7 @@ pub unsafe fn set_window_pos_impl(w: &Arc<Window>, after: usize, x: i32, y: i32,
         cy: if flags & SWP_NOSIZE != 0 { old_rect.height() } else { cy.max(0) },
         flags,
     };
+    let req_rect = RECT::new(wp.x, wp.y, wp.x + wp.cx, wp.y + wp.cy);
     if wp.x == old_rect.left && wp.y == old_rect.top {
         wp.flags |= SWP_NOMOVE;
     }
@@ -1121,15 +1181,25 @@ pub unsafe fn set_window_pos_impl(w: &Arc<Window>, after: usize, x: i32, y: i32,
     flags = wp.flags;
     let new_rect = RECT::new(wp.x, wp.y, wp.x + wp.cx, wp.y + wp.cy);
     let mut new_client = old_client;
-    if new_rect != old_rect || flags & SWP_FRAMECHANGED != 0 {
+    if new_rect != old_rect || style_dirty || flags & SWP_FRAMECHANGED != 0 {
         let mut r = new_rect;
         send_message(hwnd, wm::NCCALCSIZE, 0, &mut r as *mut RECT as LPARAM);
         new_client = r;
+    }
+    // If client origin or size changed (for example, toggling WS_CAPTION while
+    // keeping outer rect constant), ensure DefWindowProc(WM_WINDOWPOSCHANGED)
+    // dispatches WM_MOVE / WM_SIZE in order.
+    if new_client.left != old_client.left || new_client.top != old_client.top {
+        wp.flags &= !SWP_NOMOVE;
+    }
+    if new_client.width() != old_client.width() || new_client.height() != old_client.height() {
+        wp.flags &= !SWP_NOSIZE;
     }
     let (native, native_control, minimized) = {
         let mut d = w.data();
         d.rect = new_rect;
         d.client = new_client;
+        d.style_dirty = false;
         if flags & SWP_SHOWWINDOW != 0 {
             d.visible = true;
             d.style |= ws::VISIBLE;
@@ -1153,10 +1223,11 @@ pub unsafe fn set_window_pos_impl(w: &Arc<Window>, after: usize, x: i32, y: i32,
     }
     if native {
         let d = w.data();
-        if flags & SWP_FRAMECHANGED != 0 || flags & SWP_NOZORDER == 0 {
+        if style_dirty || flags & SWP_FRAMECHANGED != 0 || flags & SWP_NOZORDER == 0 {
             crate::macos::window_set_style(hwnd, native_desc(w, &d));
         }
-        if (new_client != old_client || flags & SWP_FRAMECHANGED != 0) && !minimized {
+        let should_sync_frame = sync_native || new_rect != req_rect;
+        if should_sync_frame && (new_client != old_client || style_dirty || flags & SWP_FRAMECHANGED != 0) && !minimized {
             crate::macos::window_set_frame(hwnd, d.client);
         }
         drop(d);
@@ -1200,6 +1271,125 @@ pub unsafe fn set_window_pos_impl(w: &Arc<Window>, after: usize, x: i32, y: i32,
     true
 }
 
+/// Broadcast `WM_DISPLAYCHANGE` to all top-level windows without blocking on
+/// cross-thread window owners.
+pub fn broadcast_display_change(bpp: u32, width: i32, height: i32) {
+    let cur_tid = if crate::macos::is_main_thread() { 0 } else { crate::teb::thread_id() };
+    let lp = make_long(width, height);
+    for hwnd in top_level_windows() {
+        let Some(w) = get(hwnd) else { continue };
+        if cur_tid != 0 && w.tid == cur_tid {
+            send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, lp);
+        } else if let Some(q) = message::queue_of(w.tid) {
+            q.call(move || {
+                send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, lp);
+            });
+        }
+    }
+}
+
+/// Apply a DXGI fullscreen or fullscreen-`ResizeTarget` geometry transition to `hwnd`:
+/// 1. Synchronously updates Win32 `rect` and `client` so immediate `GetClientRect` /
+///    `ResizeBuffers(0, 0)` calls see the new dimensions even cross-thread.
+/// 2. Delivers Windows' documented message ordering on the window's owner thread:
+///    optional `WM_DISPLAYCHANGE` -> `WM_WINDOWPOSCHANGING` -> `WM_WINDOWPOSCHANGED`
+///    (which dispatches `WM_MOVE` and `WM_SIZE` via `DefWindowProc`).
+///
+/// Does not call `macos::window_set_frame` so AppKit's full-display borderless
+/// fullscreen frame is never shrunk when presenting a non-native fullscreen mode.
+pub unsafe fn apply_dxgi_geometry(
+    hwnd: usize,
+    new_rect: RECT,
+    new_client: RECT,
+    display_change: Option<(u32, i32, i32)>,
+) {
+    let Some(w) = get(hwnd) else { return };
+    let (old_rect, old_client) = {
+        let mut d = w.data();
+        let old = (d.rect, d.client);
+        d.rect = new_rect;
+        d.client = new_client;
+        old
+    };
+    let mut wp_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    if new_client.left == old_client.left && new_client.top == old_client.top && new_rect.left == old_rect.left && new_rect.top == old_rect.top {
+        wp_flags |= SWP_NOMOVE;
+    }
+    if new_client.width() == old_client.width() && new_client.height() == old_client.height() && new_rect.width() == old_rect.width() && new_rect.height() == old_rect.height() {
+        wp_flags |= SWP_NOSIZE;
+    }
+    let deliver = move || {
+        if let Some((bpp, dw, dh)) = display_change {
+            send_message(hwnd, wm::DISPLAYCHANGE, bpp as WPARAM, make_long(dw, dh));
+        }
+        let mut wp = WINDOWPOS {
+            hwnd,
+            insert_after: 0,
+            x: new_rect.left,
+            y: new_rect.top,
+            cx: new_rect.width(),
+            cy: new_rect.height(),
+            flags: wp_flags,
+        };
+        send_message(hwnd, wm::WINDOWPOSCHANGING, 0, &mut wp as *mut WINDOWPOS as LPARAM);
+        send_message(hwnd, wm::WINDOWPOSCHANGED, 0, &mut wp as *mut WINDOWPOS as LPARAM);
+    };
+    if w.tid == crate::teb::thread_id() {
+        deliver();
+    } else if let Some(q) = message::queue_of(w.tid) {
+        q.call(deliver);
+    }
+}
+
+/// Resize a windowed HWND's client area to `(client_w, client_h)` for
+/// `IDXGISwapChain::ResizeTarget`, updating the native `NSWindow` / `CAMetalLayer`
+/// and dispatching `WM_WINDOWPOSCHANGING` -> `WM_WINDOWPOSCHANGED` -> `WM_SIZE`.
+pub unsafe fn resize_window_client(hwnd: usize, client_w: i32, client_h: i32) -> bool {
+    let Some(w) = get(hwnd) else { return false };
+    if crate::macos::single_surface_mode() {
+        return true;
+    }
+    let (old_rect, old_client, style, exstyle, native, minimized) = {
+        let d = w.data();
+        (d.rect, d.client, d.style, d.exstyle, d.native, d.minimized)
+    };
+    let s = crate::macos::display::scale_for_rect(&old_rect);
+    let new_client = RECT::new(old_client.left, old_client.top, old_client.left + client_w.max(1), old_client.top + client_h.max(1));
+    let new_win = window_from_client_for_scale(&new_client, style, exstyle, s);
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+    if w.tid == crate::teb::thread_id() {
+        return set_window_pos_core(&w, 0, old_rect.left, old_rect.top, new_win.width(), new_win.height(), flags, false, true);
+    }
+    // Cross-thread ResizeTarget: update Win32 geometry and native frame immediately so
+    // an ensuing ResizeBuffers(0, 0) on this thread sees the exact new size right away.
+    let updated_rect = RECT::new(old_rect.left, old_rect.top, old_rect.left + new_win.width(), old_rect.top + new_win.height());
+    let updated_client = client_from_window_for_scale(&updated_rect, style, exstyle, s);
+    {
+        let mut d = w.data();
+        d.rect = updated_rect;
+        d.client = updated_client;
+    }
+    if native && !minimized {
+        crate::macos::window_set_frame(hwnd, updated_client);
+    }
+    if let Some(q) = message::queue_of(w.tid) {
+        q.call(move || {
+            let mut wp = WINDOWPOS {
+                hwnd,
+                insert_after: 0,
+                x: updated_rect.left,
+                y: updated_rect.top,
+                cx: updated_rect.width(),
+                cy: updated_rect.height(),
+                flags,
+            };
+            send_message(hwnd, wm::WINDOWPOSCHANGING, 0, &mut wp as *mut WINDOWPOS as LPARAM);
+            send_message(hwnd, wm::WINDOWPOSCHANGED, 0, &mut wp as *mut WINDOWPOS as LPARAM);
+        });
+    }
+    true
+}
+
 fn invalidate(w: &Window) {
     w.data().erase_pending = true;
     if let Some(q) = message::queue_of(w.tid) {
@@ -1229,28 +1419,28 @@ pub unsafe extern "win64" fn SetWindowPos(hwnd: HWND, after: HWND, mut x: i32, m
                 }
             }
         }
-    } else if crate::macos::framed_mode() {
-        let (top_level, old_rect, style, exstyle) = {
+    } else {
+        let (top_level, old_rect, style) = {
             let d = w.data();
-            (is_top_level(&d), d.rect, d.style, d.exstyle)
+            (is_top_level(&d), d.rect, d.style)
         };
         if top_level {
-            if a == HWND_TOPMOST {
+            if !crate::macos::fullscreen_takeover() && a == HWND_TOPMOST {
                 a = HWND_TOP;
             }
-            if flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
+            if style & ws::CAPTION != ws::CAPTION && flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
                 let rx = if flags & SWP_NOMOVE != 0 { old_rect.left } else { x };
                 let ry = if flags & SWP_NOMOVE != 0 { old_rect.top } else { y };
                 let rw = if flags & SWP_NOSIZE != 0 { old_rect.width() } else { cx.max(0) };
                 let rh = if flags & SWP_NOSIZE != 0 { old_rect.height() } else { cy.max(0) };
                 let req = RECT::new(rx, ry, rx + rw, ry + rh);
-                let fitted = fit_framed_window_rect(req, style, exstyle);
-                if fitted != req {
-                    x = fitted.left;
-                    y = fitted.top;
-                    cx = fitted.width();
-                    cy = fitted.height();
-                    flags &= !(SWP_NOMOVE | SWP_NOSIZE);
+                let snapped = snap_borderless_fullscreen_rect(req, style);
+                if snapped != req {
+                    x = snapped.left;
+                    y = snapped.top;
+                    cx = snapped.width();
+                    cy = snapped.height();
+                    flags &= !SWP_NOMOVE;
                 }
             }
         }
@@ -2158,12 +2348,15 @@ fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
                 if idx == GWL_STYLE {
                     let was_vis = d.visible;
                     let was_en = d.enabled;
-                    let (s, _) = framed_top_level_style(ss.new, d.exstyle);
+                    let (s, _) = normalize_top_level_style(ss.new, d.exstyle);
                     ss.new = s;
                     // WS_VISIBLE changes the visibility state directly (no messages).
                     d.visible = ss.new & ws::VISIBLE != 0;
                     d.enabled = ss.new & ws::DISABLED == 0;
-                    d.style = ss.new;
+                    if d.style != ss.new {
+                        d.style = ss.new;
+                        d.style_dirty = true;
+                    }
                     let child_vis_changed = (d.style & ws::CHILD) != 0 && d.visible != was_vis;
                     let child_en_changed = d.enabled != was_en;
                     let lost_focus_eligibility = (was_vis && !d.visible) || (was_en && !d.enabled);
@@ -2174,9 +2367,12 @@ fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
                         lost_focus_eligibility,
                     )
                 } else {
-                    let (_, ex) = framed_top_level_style(d.style, ss.new);
+                    let (_, ex) = normalize_top_level_style(d.style, ss.new);
                     ss.new = ex;
-                    d.exstyle = ss.new;
+                    if d.exstyle != ss.new {
+                        d.exstyle = ss.new;
+                        d.style_dirty = true;
+                    }
                     d.topmost = ss.new & ws::EX_TOPMOST != 0;
                     (None, false, false, false)
                 }
@@ -2631,6 +2827,7 @@ pub(crate) fn create_virtual_dialog_hwnd(
             destroying: false,
             erase_pending: false,
             nc_activated: false,
+            style_dirty: false,
         }),
     });
     table().write().unwrap().map.insert(hwnd, win);
@@ -3465,5 +3662,83 @@ mod tests {
             done_tx.send(()).unwrap();
             owner.join().unwrap();
         }
+    }
+
+    #[test]
+    fn borderless_and_windowed_modes_preserve_style_aspect_and_message_order() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let d = crate::macos::display::build_displays(
+            &[crate::macos::display::ScreenDesc {
+                id: 978,
+                frame_pt: (0.0, 0.0, 3440.0, 1440.0),
+                visible_pt: (0.0, 0.0, 3440.0, 1400.0),
+                backing_scale: 1.0,
+                refresh_hz: 175,
+                name: "Ultrawide".into(),
+            }],
+            28.0,
+            true,
+        );
+        crate::macos::display::with_test_displays(d, || {
+            crate::macos::with_single_surface_mode(false, || {
+                std::thread::spawn(|| unsafe {
+                    let cls = register("Aw2TestThreeModes");
+                    // 1. Borderless WS_POPUP covering full 3440x1440 ultrawide anchored at +work.top (y=40)
+                    //    or workspace-relative -work.top (y=-40) must snap to (0, 0) covering the full display
+                    //    and must NOT be shrunk or given WS_CAPTION.
+                    assert_eq!(
+                        snap_borderless_fullscreen_rect(RECT::new(0, -40, 3440, 1400), ws::POPUP | ws::VISIBLE),
+                        RECT::new(0, 0, 3440, 1440),
+                    );
+                    let h = CreateWindowExW(
+                        0, cls.as_ptr(), std::ptr::null(), ws::POPUP | ws::VISIBLE,
+                        0, 40, 3440, 1440, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(),
+                    );
+                    assert!(!h.is_null());
+                    assert_eq!(GetWindowLongW(h, GWL_STYLE) as u32 & (ws::POPUP | ws::CAPTION), ws::POPUP);
+                    let mut wr = RECT::default();
+                    let mut cr = RECT::default();
+                    GetWindowRect(h, &mut wr);
+                    GetClientRect(h, &mut cr);
+                    assert_eq!(wr, RECT::new(0, 0, 3440, 1440));
+                    assert_eq!((cr.width(), cr.height()), (3440, 1440));
+
+                    // 2. Switch Borderless -> Windowed via SetWindowLong(GWL_STYLE) + MoveWindow (no SWP_FRAMECHANGED).
+                    LOG.lock().unwrap().clear();
+                    let windowed_style = ws::CAPTION | ws::SYSMENU | ws::MINIMIZEBOX | ws::MAXIMIZEBOX | ws::THICKFRAME | ws::VISIBLE;
+                    SetWindowLongW(h, GWL_STYLE, windowed_style as i32);
+                    assert!(get(h as usize).unwrap().data().style_dirty);
+                    MoveWindow(h, 100, 100, 2560, 1080 + 28, TRUE);
+                    assert!(!get(h as usize).unwrap().data().style_dirty);
+                    GetClientRect(h, &mut cr);
+                    assert_eq!((cr.width(), cr.height()), (2560, 1080));
+                    let seq = LOG.lock().unwrap().clone();
+                    let pos_changing = seq.iter().position(|&m| m == wm::WINDOWPOSCHANGING).expect("WM_WINDOWPOSCHANGING");
+                    let nccalc = seq.iter().position(|&m| m == wm::NCCALCSIZE).expect("WM_NCCALCSIZE");
+                    let pos_changed = seq.iter().position(|&m| m == wm::WINDOWPOSCHANGED).expect("WM_WINDOWPOSCHANGED");
+                    let mv = seq.iter().position(|&m| m == wm::MOVE).expect("WM_MOVE");
+                    let sz = seq.iter().position(|&m| m == wm::SIZE).expect("WM_SIZE");
+                    assert!(pos_changing < nccalc && nccalc < pos_changed && pos_changed < mv && mv < sz, "bad message order: {seq:?}");
+
+                    // 3. Switch Windowed -> Borderless keeping outer rect unchanged still triggers WM_SIZE because client height grows by titlebar.
+                    LOG.lock().unwrap().clear();
+                    SetWindowLongW(h, GWL_STYLE, (ws::POPUP | ws::VISIBLE) as i32);
+                    SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED);
+                    GetClientRect(h, &mut cr);
+                    assert_eq!((cr.width(), cr.height()), (2560, 1080 + 28));
+                    assert!(LOG.lock().unwrap().contains(&wm::SIZE));
+
+                    // 4. NativeEvent::DisplayChanged delivers WM_DISPLAYCHANGE.
+                    LOG.lock().unwrap().clear();
+                    handle_native_event(h as usize, NativeEvent::DisplayChanged { bpp: 32, width: 3440, height: 1440 });
+                    assert_eq!(*LOG.lock().unwrap(), vec![wm::DISPLAYCHANGE]);
+
+                    DestroyWindow(h);
+                    class::UnregisterClassW(cls.as_ptr(), std::ptr::null_mut());
+                })
+                .join()
+                .unwrap();
+            });
+        });
     }
 }

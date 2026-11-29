@@ -59,44 +59,6 @@ pub const UMD_DRIVER_DATE_STR: &str = "11-01-2026";
 /// Packed 64-bit WDDM 3.2 UMD driver version (`32.0.15.4000`) for `CheckInterfaceSupport`.
 pub const UMD_DRIVER_VERSION: u64 = (32u64 << 48) | (0u64 << 32) | (15u64 << 16) | 4000u64;
 
-#[cfg(target_os = "macos")]
-type FullscreenToggleFn = fn(usize, bool, Option<crate::user32::RECT>) -> Option<crate::user32::RECT>;
-
-#[cfg(target_os = "macos")]
-static FULLSCREEN_TOGGLE: OnceLock<FullscreenToggleFn> = OnceLock::new();
-
-/// Registered by `macos::appkit::init()` on the main thread so DXGI swapchains
-/// can toggle an `NSWindow` between framed windowed mode and borderless fullscreen.
-#[cfg(target_os = "macos")]
-pub(crate) fn register_fullscreen_toggle(f: FullscreenToggleFn) {
-    let _ = FULLSCREEN_TOGGLE.set(f);
-}
-
-/// Toggle native macOS borderless fullscreen for `hwnd`.
-///
-/// Returns the resulting client `RECT` in Win32 pixels when an `NSWindow`
-/// transition occurred, or `None` when headless, in `single_surface_mode()`,
-/// on iOS, or when `hwnd == 0`.
-pub(crate) fn set_native_fullscreen(
-    hwnd: usize,
-    fullscreen: bool,
-    target_rect: Option<crate::user32::RECT>,
-) -> Option<crate::user32::RECT> {
-    #[cfg(target_os = "macos")]
-    {
-        if hwnd == 0 || crate::macos::single_surface_mode() || !crate::macos::active() {
-            return None;
-        }
-        let handler = *FULLSCREEN_TOGGLE.get()?;
-        crate::macos::run_sync(move || handler(hwnd, fullscreen, target_rect)).flatten()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (hwnd, fullscreen, target_rect);
-        None
-    }
-}
-
 /// `AdapterLuid` as the u64 `LUID` passed by value (LowPart | HighPart << 32).
 pub fn adapter_luid() -> u64 {
     mtl::device().map(|d| d.registry_id).unwrap_or(0)
@@ -444,10 +406,27 @@ pub unsafe fn output_for_hwnd(factory: *mut Obj<Factory>, hwnd: usize, out: *mut
     hr
 }
 
+/// If `p` is one of our `IDXGIOutput` COM objects, return its monitor snapshot.
+pub(crate) unsafe fn output_monitor(p: *mut c_void) -> Option<crate::macos::display::Monitor> {
+    let o = Obj::<Output>::from_iface(p)?;
+    Some(monitor(Obj::get(o)))
+}
+
 /// If `p` is one of our `IDXGIOutput` COM objects, return its monitor rect in Win32 pixels.
 pub unsafe fn output_monitor_rect(p: *mut c_void) -> Option<crate::user32::RECT> {
-    let o = Obj::<Output>::from_iface(p)?;
-    Some(monitor(Obj::get(o)).rect)
+    output_monitor(p).map(|m| m.rect)
+}
+
+/// Return the monitor currently containing `hwnd` (or the primary monitor when `hwnd == 0`).
+pub(crate) fn monitor_for_hwnd(hwnd: usize) -> crate::macos::display::Monitor {
+    let ms = crate::macos::display::monitors();
+    if hwnd != 0 {
+        let r = crate::user32::monitor::monitor_rect_for_window(hwnd);
+        if let Some(m) = ms.iter().find(|m| m.rect == r) {
+            return m.clone();
+        }
+    }
+    ms.iter().find(|m| m.primary).cloned().unwrap_or_else(|| ms[0].clone())
 }
 
 // ---------------------------------------------------------------------------
@@ -592,66 +571,41 @@ unsafe extern "win64" fn output_get_desc1(this: PO, out: *mut c_void) -> HRESULT
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug)]
-struct ModeDesc {
-    width: u32,
-    height: u32,
-    refresh_num: u32,
-    refresh_den: u32,
-    format: u32,
-    scanline_ordering: u32,
-    scaling: u32,
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct ModeDesc {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) refresh_num: u32,
+    pub(crate) refresh_den: u32,
+    pub(crate) format: u32,
+    pub(crate) scanline_ordering: u32,
+    pub(crate) scaling: u32,
 }
+const _: () = assert!(std::mem::size_of::<ModeDesc>() == 28);
 
 /// Formats we can scan out (CAMetalLayer pixel formats).
-fn mode_format_supported(f: u32) -> bool {
+pub(crate) fn mode_format_supported(f: u32) -> bool {
     // R8G8B8A8_UNORM(_SRGB), B8G8R8A8_UNORM(_SRGB), R10G10B10A2_UNORM, R16G16B16A16_FLOAT
     matches!(f, 28 | 29 | 87 | 91 | 24 | 10)
 }
 
-/// The modes of a monitor:
-/// - In single-surface locked mode (always on iOS, or when `PORT_LOCK_DISPLAY_MODE` is set),
-///   exposes only the locked display resolution `(w, h)` at the display's refresh rates (`[60, hz]`)
-///   so Fullscreen, Borderless, and Windowed all lock to the exact same display resolution.
-/// - On desktop macOS, exposes the native size plus common smaller 16:9/16:10 sizes across
-///   60, 120, and 240 Hz refresh rates.
+/// The modes of a monitor, sourced from `Monitor::effective_modes` (real
+/// CoreGraphics modes + fitting desktop/ultrawide sizes at real refresh rates,
+/// or locked single-surface resolution on iOS / `PORT_LOCK_DISPLAY_MODE=1`).
 fn modes(o: &Output, format: u32) -> Vec<ModeDesc> {
     let m = monitor(o);
-    let (w, h) = (m.rect.width() as u32, m.rect.height() as u32);
-    let hz = m.refresh_hz.max(1);
-    let (sizes, rates) = if crate::macos::single_surface_mode() {
-        let mut r = vec![60u32, hz];
-        r.sort();
-        r.dedup();
-        (vec![(w, h)], r)
-    } else {
-        let mut sizes: Vec<(u32, u32)> = vec![
-            (1280, 720),
-            (1600, 900),
-            (1920, 1080),
-            (2560, 1440),
-            (3840, 2160),
-            (1280, 800),
-            (1680, 1050),
-            (1920, 1200),
-            (2560, 1600),
-        ];
-        sizes.retain(|&(a, b)| a <= w && b <= h);
-        sizes.push((w, h));
-        sizes.sort();
-        sizes.dedup();
-        let mut rates = vec![60u32, 120, 240, hz];
-        rates.sort();
-        rates.dedup();
-        (sizes, rates)
-    };
-    let mut out = Vec::with_capacity(sizes.len() * rates.len());
-    for (width, height) in sizes {
-        for &refresh_num in &rates {
-            out.push(ModeDesc { width, height, refresh_num, refresh_den: 1, format, scanline_ordering: 1, scaling: 0 });
-        }
-    }
-    out
+    m.effective_modes(crate::macos::single_surface_mode())
+        .into_iter()
+        .map(|dm| ModeDesc {
+            width: dm.width,
+            height: dm.height,
+            refresh_num: dm.refresh_num,
+            refresh_den: dm.refresh_den,
+            format,
+            scanline_ordering: 1, // DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE
+            scaling: 0,           // DXGI_MODE_SCALING_UNSPECIFIED
+        })
+        .collect()
 }
 
 unsafe fn mode_list(this: PO, format: u32, count: *mut u32, out: *mut u8, stride: usize) -> HRESULT {
@@ -689,6 +643,80 @@ unsafe extern "win64" fn get_display_mode_list1(this: PO, format: u32, _flags: u
     mode_list(this, format, count, out, 32)
 }
 
+/// Pure DXGI closest-mode matching per Microsoft Learn `IDXGIOutput::FindClosestMatchingMode`:
+/// 1. Resolution distance (exact `(width, height)` wins; 0/0 selects native; single-zero preserves native aspect).
+/// 2. Refresh rate (unspecified `0/x` or `x/0` picks the **highest** real refresh rate; specified picks closest Hz).
+/// 3. Scanline ordering & scaling when specified (non-zero).
+pub(crate) fn find_closest_mode(
+    candidates: &[ModeDesc],
+    want: ModeDesc,
+    native_w: u32,
+    native_h: u32,
+) -> Option<ModeDesc> {
+    if candidates.is_empty() {
+        return None;
+    }
+    let want_hz = if want.refresh_num > 0 && want.refresh_den > 0 {
+        Some(want.refresh_num as f64 / want.refresh_den as f64)
+    } else {
+        None
+    };
+    let res_key = |m: &ModeDesc| -> (i64, i64) {
+        match (want.width, want.height) {
+            (0, 0) => {
+                let is_native = i64::from(!(m.width == native_w && m.height == native_h));
+                let dist = (m.width as i64 - native_w as i64).abs()
+                    + (m.height as i64 - native_h as i64).abs();
+                (is_native, dist)
+            }
+            (0, h) => {
+                let target_w = (h as f64 * native_w.max(1) as f64 / native_h.max(1) as f64).round() as i64;
+                ((m.height as i64 - h as i64).abs(), (m.width as i64 - target_w).abs())
+            }
+            (w, 0) => {
+                let target_h = (w as f64 * native_h.max(1) as f64 / native_w.max(1) as f64).round() as i64;
+                ((m.width as i64 - w as i64).abs(), (m.height as i64 - target_h).abs())
+            }
+            (w, h) => {
+                let dist = (m.width as i64 - w as i64).abs() + (m.height as i64 - h as i64).abs();
+                let aspect_err = ((m.width as i64 * h as i64) - (w as i64 * m.height as i64)).abs();
+                (dist, aspect_err)
+            }
+        }
+    };
+    let mode_hz = |m: &ModeDesc| -> f64 {
+        if m.refresh_den == 0 {
+            m.refresh_num as f64
+        } else {
+            m.refresh_num as f64 / m.refresh_den as f64
+        }
+    };
+    candidates
+        .iter()
+        .min_by(|a, b| {
+            res_key(a)
+                .cmp(&res_key(b))
+                .then_with(|| match want_hz {
+                    Some(target) => (mode_hz(a) - target)
+                        .abs()
+                        .total_cmp(&(mode_hz(b) - target).abs()),
+                    // Unspecified refresh rate: DXGI selects the highest refresh rate for the chosen resolution.
+                    None => mode_hz(b).total_cmp(&mode_hz(a)),
+                })
+                .then_with(|| {
+                    let sa = u8::from(want.scanline_ordering != 0 && a.scanline_ordering != want.scanline_ordering);
+                    let sb = u8::from(want.scanline_ordering != 0 && b.scanline_ordering != want.scanline_ordering);
+                    sa.cmp(&sb)
+                })
+                .then_with(|| {
+                    let ca = u8::from(want.scaling != 0 && a.scaling != want.scaling);
+                    let cb = u8::from(want.scaling != 0 && b.scaling != want.scaling);
+                    ca.cmp(&cb)
+                })
+        })
+        .copied()
+}
+
 unsafe fn closest(
     this: PO,
     want: *const ModeDesc,
@@ -706,31 +734,17 @@ unsafe fn closest(
     if (w.width == 0) != (w.height == 0) {
         return DXGI_ERROR_INVALID_CALL;
     }
-    let fmt = if w.format == 0 { 28 } else { w.format };
-    let v = modes(Obj::get(this), fmt);
-    let want_hz = if w.refresh_num != 0 && w.refresh_den != 0 {
-        Some(w.refresh_num as f64 / w.refresh_den as f64)
-    } else {
-        None
-    };
-    let best = v
-        .iter()
-        .min_by_key(|m| {
-            let res_key = if w.width == 0 && w.height == 0 {
-                -((m.width as i64) * (m.height as i64))
-            } else {
-                (m.width as i64 - w.width as i64).abs() + (m.height as i64 - w.height as i64).abs()
-            };
-            let hz = m.refresh_num as f64 / m.refresh_den.max(1) as f64;
-            let hz_key = match want_hz {
-                Some(target) => (hz - target).abs().to_bits(),
-                None => u64::MAX - hz.to_bits(),
-            };
-            (res_key, hz_key)
-        })
-        .copied()
-        .unwrap_or_default();
     std::ptr::write_bytes(out, 0, stride);
+    let fmt = if w.format == 0 { 28 } else { w.format };
+    if !mode_format_supported(fmt) {
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    let o = Obj::get(this);
+    let mon = monitor(o);
+    let v = modes(o, fmt);
+    let Some(best) = find_closest_mode(&v, w, mon.rect.width().max(1) as u32, mon.rect.height().max(1) as u32) else {
+        return DXGI_ERROR_NOT_FOUND;
+    };
     std::ptr::copy_nonoverlapping(&best as *const ModeDesc as *const u8, out, 28);
     S_OK
 }
@@ -1040,8 +1054,8 @@ fn current_vblank_count() -> (u32, i64) {
     let qpc = crate::kernel32::time::interrupt_time_100ns();
     let hz = crate::macos::display::monitors()
         .first()
-        .map(|m| m.refresh_hz.max(60) as u64)
-        .unwrap_or(120);
+        .map(|m| m.refresh_hz.max(1) as u64)
+        .unwrap_or(60);
     // Monotonic refresh ticks scaled to the active display refresh rate in the QPC (10 MHz) timebase.
     let vblanks = (qpc * hz / 10_000_000) as u32;
     (vblanks, qpc as i64)
@@ -1387,5 +1401,111 @@ mod tests {
             com_release(o_ptr);
             com_release(f_ptr);
         }
+    }
+
+    #[test]
+    fn ultrawide_mode_list_and_find_closest_matching_mode_refresh_rates() {
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let d = crate::macos::display::build_displays_with_modes(
+            &[crate::macos::display::ScreenDesc {
+                id: 888,
+                frame_pt: (0.0, 0.0, 3440.0, 1440.0),
+                visible_pt: (0.0, 0.0, 3440.0, 1400.0),
+                backing_scale: 1.0,
+                refresh_hz: 175,
+                name: "Ultrawide OLED".into(),
+            }],
+            &[crate::macos::display::ScreenModes {
+                refresh_rational: Some((175, 1)),
+                native_modes: vec![
+                    crate::macos::display::DisplayMode { width: 3440, height: 1440, refresh_num: 60_000, refresh_den: 1001 },
+                    crate::macos::display::DisplayMode { width: 3440, height: 1440, refresh_num: 60, refresh_den: 1 },
+                    crate::macos::display::DisplayMode { width: 3440, height: 1440, refresh_num: 120, refresh_den: 1 },
+                    crate::macos::display::DisplayMode { width: 3440, height: 1440, refresh_num: 175, refresh_den: 1 },
+                ],
+            }],
+            28.0,
+            true,
+        );
+        crate::macos::display::with_test_displays(d, || {
+            crate::macos::with_single_surface_mode(false, || unsafe {
+                let mut f_ptr: *mut c_void = std::ptr::null_mut();
+                let mut o_ptr: *mut c_void = std::ptr::null_mut();
+                assert_eq!(crate::dxgi::CreateDXGIFactory1(&crate::dxgi::IID_IDXGIFactory1, &mut f_ptr), S_OK);
+                assert_eq!(primary_output(f_ptr as *mut Obj<Factory>, &mut o_ptr), S_OK);
+                let out_obj = o_ptr as PO;
+
+                // Query count into an unaligned buffer.
+                let mut count_raw = [0u8; 8];
+                let unaligned_count = count_raw.as_mut_ptr().add(1) as *mut u32;
+                assert_eq!(get_display_mode_list(out_obj, 28, 0, unaligned_count, std::ptr::null_mut()), S_OK);
+                let n = std::ptr::read_unaligned(unaligned_count) as usize;
+                assert!(n >= 8);
+
+                // Short buffer returns DXGI_ERROR_MORE_DATA.
+                let mut short_cnt = 2u32;
+                let mut short_buf = vec![0u8; 2 * 28];
+                assert_eq!(
+                    get_display_mode_list(out_obj, 28, 0, &mut short_cnt, short_buf.as_mut_ptr()),
+                    DXGI_ERROR_MORE_DATA
+                );
+                assert_eq!(short_cnt, 2);
+
+                // Full list contains native 3440x1440 @ 175 Hz, 59.94 Hz, 2560x1080 @ 175 Hz, and NO fake 240 Hz.
+                let mut cnt = n as u32;
+                let mut buf = vec![0u8; n * 32];
+                assert_eq!(get_display_mode_list1(out_obj, 28, 0, &mut cnt, buf.as_mut_ptr()), S_OK);
+                assert_eq!(cnt as usize, n);
+                let got: Vec<ModeDesc> = (0..n)
+                    .map(|i| std::ptr::read_unaligned(buf.as_ptr().add(i * 32) as *const ModeDesc))
+                    .collect();
+                assert!(got.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (3440, 1440, 175, 1)));
+                assert!(got.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (3440, 1440, 60_000, 1001)));
+                assert!(got.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (2560, 1080, 175, 1)));
+                assert!(!got.iter().any(|m| m.refresh_num / m.refresh_den.max(1) == 240));
+
+                // FindClosestMatchingMode with unspecified refresh (0/0) selects HIGHEST real refresh (175 Hz).
+                let want_unspec = ModeDesc { width: 3440, height: 1440, format: 28, ..Default::default() };
+                let mut raw_want = [0u8; 36];
+                let unaligned_want = raw_want.as_mut_ptr().add(1) as *mut ModeDesc;
+                std::ptr::write_unaligned(unaligned_want, want_unspec);
+                let mut matched_buf = [0u8; 32];
+                assert_eq!(
+                    find_closest_matching_mode1(out_obj, unaligned_want, matched_buf.as_mut_ptr(), std::ptr::null_mut()),
+                    S_OK
+                );
+                let matched = std::ptr::read_unaligned(matched_buf.as_ptr() as *const ModeDesc);
+                assert_eq!((matched.width, matched.height, matched.refresh_num, matched.refresh_den), (3440, 1440, 175, 1));
+
+                // Explicit 120 Hz selects 120/1; explicit 59.94 Hz selects 60000/1001.
+                let want_120 = ModeDesc { width: 3440, height: 1440, refresh_num: 120, refresh_den: 1, format: 28, ..Default::default() };
+                assert_eq!(find_closest_matching_mode(out_obj, &want_120, matched_buf.as_mut_ptr(), std::ptr::null_mut()), S_OK);
+                let m120 = std::ptr::read_unaligned(matched_buf.as_ptr() as *const ModeDesc);
+                assert_eq!((m120.refresh_num, m120.refresh_den), (120, 1));
+
+                let want_ntsc = ModeDesc { width: 3440, height: 1440, refresh_num: 60_000, refresh_den: 1001, format: 28, ..Default::default() };
+                assert_eq!(find_closest_matching_mode(out_obj, &want_ntsc, matched_buf.as_mut_ptr(), std::ptr::null_mut()), S_OK);
+                let mntsc = std::ptr::read_unaligned(matched_buf.as_ptr() as *const ModeDesc);
+                assert_eq!((mntsc.refresh_num, mntsc.refresh_den), (60_000, 1001));
+
+                // (0, 0) selects native 3440x1440 @ highest real refresh rate.
+                let want_zero = ModeDesc::default();
+                assert_eq!(find_closest_matching_mode(out_obj, &want_zero, matched_buf.as_mut_ptr(), std::ptr::null_mut()), S_OK);
+                let mzero = std::ptr::read_unaligned(matched_buf.as_ptr() as *const ModeDesc);
+                assert_eq!((mzero.width, mzero.height, mzero.refresh_num, mzero.refresh_den), (3440, 1440, 175, 1));
+
+                // Unsupported format returns DXGI_ERROR_NOT_FOUND and zeroes output.
+                let want_bad = ModeDesc { width: 3440, height: 1440, format: 999, ..Default::default() };
+                matched_buf.fill(0xAA);
+                assert_eq!(
+                    find_closest_matching_mode(out_obj, &want_bad, matched_buf.as_mut_ptr(), std::ptr::null_mut()),
+                    DXGI_ERROR_NOT_FOUND
+                );
+                assert!(matched_buf[..28].iter().all(|&b| b == 0));
+
+                com_release(o_ptr);
+                com_release(f_ptr);
+            });
+        });
     }
 }

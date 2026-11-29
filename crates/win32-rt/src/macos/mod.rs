@@ -58,6 +58,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub use d3d12_metal::viewport::{backing_drawable_size, PresentViewport};
 pub use display::titlebar_height_pt;
 pub use uikit::{
     attach_host_surface, detach_host_surface, dispatch_host_rumble, has_rumble_callback,
@@ -86,6 +87,7 @@ extern "C" {
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_IN_CLIENT: AtomicBool = AtomicBool::new(true);
 static DXGI_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BORDERLESS_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// True once [`init_main_thread`] (or [`attach_host_surface`] on iOS) ran:
 /// the platform main thread is active and services the main queue.
@@ -233,6 +235,16 @@ pub fn set_dxgi_fullscreen_active(active: bool) -> bool {
     DXGI_FULLSCREEN_ACTIVE.swap(active, Ordering::AcqRel) != active
 }
 
+/// True while a key window is a borderless window covering an entire display.
+pub fn borderless_fullscreen_active() -> bool {
+    BORDERLESS_FULLSCREEN_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Update key borderless-fullscreen state; returns `true` if the state changed.
+pub fn set_borderless_fullscreen_active(active: bool) -> bool {
+    BORDERLESS_FULLSCREEN_ACTIVE.swap(active, Ordering::AcqRel) != active
+}
+
 /// True when cursor locking/capture has been explicitly disabled via `PORT_LOCK_CURSOR=0`
 /// or `AW2_LOCK_CURSOR=0`.
 pub fn cursor_capture_disallowed() -> bool {
@@ -258,11 +270,13 @@ pub fn set_mouse_in_client(inside: bool) {
     MOUSE_IN_CLIENT.store(inside, Ordering::Release);
 }
 
-/// Optional `AW2_WINDOW_SIZE=WxH` client size override in Win32 pixels.
+/// Optional `PORT_WINDOW_SIZE=WxH` (legacy alias `AW2_WINDOW_SIZE`) client size override in Win32 pixels.
 pub fn configured_window_size() -> Option<(i32, i32)> {
     static SZ: OnceLock<Option<(i32, i32)>> = OnceLock::new();
     *SZ.get_or_init(|| {
-        let s = std::env::var("AW2_WINDOW_SIZE").ok()?;
+        let s = std::env::var("PORT_WINDOW_SIZE")
+            .or_else(|_| std::env::var("AW2_WINDOW_SIZE"))
+            .ok()?;
         let (w, h) = s.trim().split_once(['x', 'X'])?;
         let w = w.trim().parse::<i32>().ok()?.max(320);
         let h = h.trim().parse::<i32>().ok()?.max(200);
@@ -392,13 +406,15 @@ pub struct NativeDesc {
     pub dblclks: bool,
 }
 
-/// State shared between the main thread and any other thread (dxgi).
+/// State shared between the main thread and any other thread (dxgi, input).
 pub struct WindowShared {
     /// `CAMetalLayer*` backing the content view (retained by the view,
     /// valid until the window is destroyed).
     pub layer: usize,
-    /// Client size in pixels (`w | h << 32`), updated on every resize.
+    /// Native surface / client size in backing pixels (`w | h << 32`), updated on every resize.
     pub client_px: AtomicU64,
+    /// Active DXGI swapchain back-buffer size in pixels (`w | h << 32`, `0` when none).
+    pub swapchain_px: AtomicU64,
     /// Backing scale of the window's screen (bits of an f64).
     pub scale: AtomicU64,
     pub occluded: AtomicBool,
@@ -412,6 +428,25 @@ impl WindowShared {
     pub fn set_client_size(&self, w: i32, h: i32) {
         self.client_px.store((w.max(0) as u32 as u64) | ((h.max(0) as u32 as u64) << 32), Ordering::Release);
     }
+    pub fn swapchain_size(&self) -> Option<(u32, u32)> {
+        let v = self.swapchain_px.load(Ordering::Acquire);
+        let (w, h) = (v as u32, (v >> 32) as u32);
+        (w > 0 && h > 0).then_some((w, h))
+    }
+    pub fn set_swapchain_size(&self, w: u32, h: u32) {
+        self.swapchain_px.store((w as u64) | ((h as u64) << 32), Ordering::Release);
+    }
+    pub fn clear_swapchain_size(&self) {
+        self.swapchain_px.store(0, Ordering::Release);
+    }
+    /// Aspect-preserving present viewport mapping the active swapchain backbuffer
+    /// into this window's backing client surface (identity when sizes match or
+    /// before a swapchain is bound).
+    pub fn present_viewport(&self) -> PresentViewport {
+        let (cw, ch) = self.client_size();
+        let (sw, sh) = self.swapchain_size().unwrap_or((cw, ch));
+        PresentViewport::aspect_fit(sw, sh, cw, ch)
+    }
 }
 
 fn shared_map() -> &'static Mutex<HashMap<usize, Arc<WindowShared>>> {
@@ -424,26 +459,88 @@ pub fn window_shared(hwnd: usize) -> Option<Arc<WindowShared>> {
     shared_map().lock().unwrap().get(&hwnd).cloned()
 }
 
+/// Record the active DXGI swapchain backbuffer size for `hwnd` (and update
+/// the UIKit host surface fallback on iOS).
+pub fn set_window_swapchain_size(hwnd: usize, w: u32, h: u32) {
+    if w > 0 && h > 0 {
+        if hwnd != 0 {
+            if let Some(shared) = window_shared(hwnd) {
+                shared.set_swapchain_size(w, h);
+            }
+        }
+        set_active_swapchain_size(w, h);
+    }
+}
+
+/// Clear the recorded DXGI swapchain backbuffer size for `hwnd` on release.
+pub fn clear_window_swapchain_size(hwnd: usize) {
+    if hwnd != 0 {
+        if let Some(shared) = window_shared(hwnd) {
+            shared.clear_swapchain_size();
+        }
+    }
+}
+
+/// Authoritative Win32 client pixel size for `hwnd`.
+///
+/// Prefers `user32::window::client_size(hwnd)` (updated synchronously by
+/// `CreateWindowEx`, `SetWindowPos`, `ResizeTarget`, and `SetFullscreenState`,
+/// and valid in headless mode) and falls back to `WindowShared::client_size`.
+pub fn hwnd_client_size_px(hwnd: usize) -> Option<(u32, u32)> {
+    if hwnd == 0 {
+        return None;
+    }
+    if let Some((cw, ch)) = crate::user32::window::client_size(hwnd) {
+        if cw > 0 && ch > 0 {
+            return Some((cw as u32, ch as u32));
+        }
+    }
+    window_shared(hwnd)
+        .map(|s| s.client_size())
+        .filter(|&(cw, ch)| cw > 0 && ch > 0)
+}
+
+/// Shared present viewport for `hwnd`: maps the active swapchain backbuffer
+/// into the host window's backing surface without stretching.
+///
+/// Used by both rendering (`d3d12-metal`) and pointer/clip mapping so every
+/// subsystem agrees on the exact active viewport rectangle.
+pub fn present_viewport_for_hwnd(hwnd: usize) -> Option<PresentViewport> {
+    if hwnd == 0 {
+        return None;
+    }
+    if let Some(shared) = window_shared(hwnd) {
+        let (cw, ch) = shared.client_size();
+        if cw > 0 && ch > 0 {
+            return Some(shared.present_viewport());
+        }
+    }
+    let (cw, ch) = hwnd_client_size_px(hwnd)?;
+    Some(PresentViewport::aspect_fit(cw, ch, cw, ch))
+}
+
 /// The `CAMetalLayer*` of a top-level window, for the swap chain.
 pub fn metal_layer_for_hwnd(hwnd: usize) -> Option<*mut c_void> {
     window_shared(hwnd).map(|s| s.layer as *mut c_void).filter(|p| !p.is_null())
 }
 
 /// Create the NSWindow (macOS) or bind to the attached host surface (iOS).
-/// Synchronous; false when headless.
-pub fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
+/// Synchronous; returns `Some(actual_client_rect)` when a native window was
+/// created, or `None` when headless.
+pub fn window_create(hwnd: usize, desc: NativeDesc) -> Option<RECT> {
     #[cfg(target_os = "macos")]
     {
-        run_sync(move || appkit::window_create(hwnd, desc)).unwrap_or(false)
+        run_sync(move || appkit::window_create(hwnd, desc)).flatten()
     }
     #[cfg(target_os = "ios")]
     {
-        uikit::window_create(hwnd, desc)
+        let client = desc.client;
+        uikit::window_create(hwnd, desc).then_some(client)
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         let _ = (hwnd, desc);
-        false
+        None
     }
 }
 
@@ -463,6 +560,7 @@ macro_rules! async_op {
 async_op!(window_destroy() => window_destroy);
 async_op!(window_set_frame(client: RECT) => window_set_frame);
 async_op!(window_set_style(desc: NativeDesc) => window_set_style);
+async_op!(window_set_dxgi_fullscreen(fullscreen: bool, target_rect: Option<RECT>) => window_set_dxgi_fullscreen);
 async_op!(window_show(show: bool, activate: bool) => window_show);
 async_op!(window_minimize(minimize: bool) => window_minimize);
 async_op!(window_set_title(title: String) => window_set_title);

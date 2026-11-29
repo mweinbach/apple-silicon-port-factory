@@ -31,9 +31,16 @@ pub mod swapchain;
 
 use crate::d3d12::com::*;
 use crate::types::*;
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+pub const DXGI_MWA_NO_WINDOW_CHANGES: u32 = 1 << 0;
+pub const DXGI_MWA_NO_ALT_ENTER: u32 = 1 << 1;
+pub const DXGI_MWA_NO_PRINT_SCREEN: u32 = 1 << 2;
+pub const DXGI_MWA_VALID: u32 =
+    DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_PRINT_SCREEN;
 
 pub static EXPORTS: &[crate::Export] =
     exports![CreateDXGIFactory, CreateDXGIFactory1, CreateDXGIFactory2, DXGIGetDebugInterface1, DXGIDeclareAdapterRemovalSupport];
@@ -99,7 +106,11 @@ pub unsafe extern "win64" fn CreateDXGIFactory2(flags: u32, riid: *const Guid, o
     if flags & DXGI_CREATE_FACTORY_DEBUG != 0 {
         log::info!(target: "d3d", "CreateDXGIFactory2: DXGI_CREATE_FACTORY_DEBUG ignored (no debug layer)");
     }
-    let f = Obj::new(Factory { flags, window: AtomicUsize::new(0) });
+    let f = Obj::new(Factory {
+        flags,
+        window: AtomicUsize::new(0),
+        mwa_flags: AtomicU32::new(0),
+    });
     let hr = query_out_obj(f, riid, out);
     Obj::release(f);
     log::info!(target: "d3d", "CreateDXGIFactory2(flags {flags:#x}, {:?}) -> {hr:#x}", Guid::read(riid).unwrap_or_default());
@@ -141,6 +152,7 @@ pub unsafe extern "win64" fn DXGIDeclareAdapterRemovalSupport() -> HRESULT {
 pub struct Factory {
     pub flags: u32,
     window: AtomicUsize,
+    mwa_flags: AtomicU32,
 }
 
 static FACTORY_CLASS: OnceLock<Class> = OnceLock::new();
@@ -286,14 +298,135 @@ unsafe extern "win64" fn create_software_adapter(
     DXGI_ERROR_UNSUPPORTED
 }
 
-const DXGI_MWA_VALID: u32 = 0x7;
+fn mwa_registry() -> &'static Mutex<HashMap<usize, u32>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, u32>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Active `DXGI_MWA_*` flags associated with `hwnd` via `IDXGIFactory::MakeWindowAssociation`.
+pub fn window_mwa_flags(hwnd: usize) -> u32 {
+    if hwnd == 0 {
+        return 0;
+    }
+    mwa_registry().lock().unwrap().get(&hwnd).copied().unwrap_or(0)
+}
+
+/// True when DXGI is permitted to toggle fullscreen on Alt+Enter for `hwnd`.
+pub fn alt_enter_allowed(hwnd: usize) -> bool {
+    (window_mwa_flags(hwnd) & (DXGI_MWA_NO_WINDOW_CHANGES | DXGI_MWA_NO_ALT_ENTER)) == 0
+}
+
+struct AltEnterEntry {
+    id: u64,
+    sc_ptr: usize,
+    try_add_ref: unsafe fn(usize) -> bool,
+    toggle: unsafe fn(usize) -> HRESULT,
+    release: unsafe fn(usize),
+}
+
+fn alt_enter_registry() -> &'static Mutex<HashMap<usize, AltEnterEntry>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, AltEnterEntry>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn next_swapchain_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+pub(crate) fn register_swapchain_alt_enter(
+    hwnd: usize,
+    id: u64,
+    sc_ptr: usize,
+    try_add_ref: unsafe fn(usize) -> bool,
+    toggle: unsafe fn(usize) -> HRESULT,
+    release: unsafe fn(usize),
+) {
+    if hwnd == 0 {
+        return;
+    }
+    alt_enter_registry().lock().unwrap().insert(
+        hwnd,
+        AltEnterEntry {
+            id,
+            sc_ptr,
+            try_add_ref,
+            toggle,
+            release,
+        },
+    );
+}
+
+pub(crate) fn unregister_swapchain_alt_enter(hwnd: usize, id: u64) {
+    if hwnd == 0 {
+        return;
+    }
+    let mut map = alt_enter_registry().lock().unwrap();
+    if map.get(&hwnd).is_some_and(|e| e.id == id) {
+        map.remove(&hwnd);
+    }
+}
+
+/// Lock-free weak upgrade helper for COM `Obj<T>` refcounts: increments `refs`
+/// iff `refs > 0`, returning `true` when the object is still alive and retained.
+pub(crate) fn try_inc_refcount(refs: &AtomicU32) -> bool {
+    let mut cur = refs.load(Ordering::Acquire);
+    while cur != 0 {
+        match refs.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
+/// Handle `Alt+Enter` on `hwnd` (invoked by `DefWindowProc` on `WM_SYSKEYDOWN`).
+/// Returns `true` if a swapchain fullscreen transition was triggered.
+pub fn handle_alt_enter(hwnd: usize) -> bool {
+    if hwnd == 0 || !alt_enter_allowed(hwnd) {
+        return false;
+    }
+    let target = {
+        let map = alt_enter_registry().lock().unwrap();
+        map.get(&hwnd).and_then(|e| {
+            if unsafe { (e.try_add_ref)(e.sc_ptr) } {
+                Some((e.sc_ptr, e.toggle, e.release))
+            } else {
+                None
+            }
+        })
+    };
+    let Some((sc_ptr, toggle, release)) = target else {
+        return false;
+    };
+    let hr = unsafe { toggle(sc_ptr) };
+    unsafe { release(sc_ptr) };
+    hr == S_OK
+}
 
 unsafe extern "win64" fn make_window_association(this: PF, hwnd: HWND, flags: u32) -> HRESULT {
     if (flags & !DXGI_MWA_VALID) != 0 {
+        log::warn!(target: "d3d", "MakeWindowAssociation(hwnd {:#x}, flags {flags:#x}) -> DXGI_ERROR_INVALID_CALL (unknown flags)", hwnd as usize);
         return DXGI_ERROR_INVALID_CALL;
     }
-    log::debug!(target: "d3d", "MakeWindowAssociation(hwnd {:#x}, flags {flags:#x})", hwnd as usize);
-    Obj::get(this).window.store(hwnd as usize, Ordering::Relaxed);
+    if hwnd.is_null() && flags != 0 {
+        log::warn!(target: "d3d", "MakeWindowAssociation(NULL, flags {flags:#x}) -> DXGI_ERROR_INVALID_CALL");
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    let f = Obj::get(this);
+    let prev = f.window.swap(hwnd as usize, Ordering::AcqRel);
+    f.mwa_flags.store(flags, Ordering::Release);
+    {
+        let mut reg = mwa_registry().lock().unwrap();
+        if hwnd.is_null() {
+            if prev != 0 {
+                reg.remove(&prev);
+            }
+        } else {
+            reg.insert(hwnd as usize, flags);
+        }
+    }
+    log::debug!(target: "d3d", "MakeWindowAssociation(hwnd {:#x}, flags {flags:#x}) -> S_OK", hwnd as usize);
     S_OK
 }
 
@@ -301,7 +434,7 @@ unsafe extern "win64" fn get_window_association(this: PF, out: *mut HWND) -> HRE
     if out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    std::ptr::write_unaligned(out, Obj::get(this).window.load(Ordering::Relaxed) as HWND);
+    std::ptr::write_unaligned(out, Obj::get(this).window.load(Ordering::Acquire) as HWND);
     S_OK
 }
 
@@ -833,6 +966,7 @@ mod tests {
 
     #[test]
     fn factory_make_window_association_and_check_feature_support_validation() {
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             let mut fac_ptr: *mut c_void = std::ptr::null_mut();
             assert_eq!(CreateDXGIFactory2(0, &IID_IDXGIFactory5, &mut fac_ptr), S_OK);
@@ -887,7 +1021,52 @@ mod tests {
                 DXGI_ERROR_INVALID_CALL
             );
 
+            assert_eq!(make_window_association(fac, std::ptr::null_mut(), 0), S_OK);
             com_release(fac_ptr);
+        }
+    }
+
+    #[test]
+    fn make_window_association_validates_mwa_flags_and_controls_alt_enter() {
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut fac: *mut c_void = std::ptr::null_mut();
+            assert_eq!(CreateDXGIFactory2(0, &IID_IDXGIFactory7, &mut fac), S_OK);
+            let mwa: unsafe extern "win64" fn(*mut c_void, HWND, u32) -> HRESULT =
+                std::mem::transmute(vtbl_slot(fac, 8));
+            let gwa: unsafe extern "win64" fn(*mut c_void, *mut HWND) -> HRESULT =
+                std::mem::transmute(vtbl_slot(fac, 9));
+
+            let hwnd = 0x1234_5678usize as HWND;
+            // Unknown bits and NULL hwnd with non-zero flags are rejected.
+            assert_eq!(mwa(fac, hwnd, 0x8), DXGI_ERROR_INVALID_CALL);
+            assert_eq!(mwa(fac, std::ptr::null_mut(), DXGI_MWA_NO_ALT_ENTER), DXGI_ERROR_INVALID_CALL);
+
+            // Default allows Alt+Enter; NO_ALT_ENTER and NO_WINDOW_CHANGES block it.
+            assert!(alt_enter_allowed(hwnd as usize));
+            assert_eq!(mwa(fac, hwnd, DXGI_MWA_NO_ALT_ENTER), S_OK);
+            assert_eq!(window_mwa_flags(hwnd as usize), DXGI_MWA_NO_ALT_ENTER);
+            assert!(!alt_enter_allowed(hwnd as usize));
+
+            let mut got_hwnd: HWND = std::ptr::null_mut();
+            assert_eq!(gwa(fac, &mut got_hwnd), S_OK);
+            assert_eq!(got_hwnd, hwnd);
+
+            assert_eq!(mwa(fac, hwnd, DXGI_MWA_NO_WINDOW_CHANGES), S_OK);
+            assert!(!alt_enter_allowed(hwnd as usize));
+
+            // NO_PRINT_SCREEN alone does NOT disable Alt+Enter.
+            assert_eq!(mwa(fac, hwnd, DXGI_MWA_NO_PRINT_SCREEN), S_OK);
+            assert!(alt_enter_allowed(hwnd as usize));
+
+            // NULL hwnd + 0 flags disassociates and clears flags.
+            assert_eq!(mwa(fac, std::ptr::null_mut(), 0), S_OK);
+            assert_eq!(gwa(fac, &mut got_hwnd), S_OK);
+            assert!(got_hwnd.is_null());
+            assert_eq!(window_mwa_flags(hwnd as usize), 0);
+            assert!(alt_enter_allowed(hwnd as usize));
+
+            com_release(fac);
         }
     }
 }

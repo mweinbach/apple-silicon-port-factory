@@ -9,7 +9,11 @@ use super::com::*;
 use super::tr::{self, tr};
 use super::failed;
 use super::resource::{Resource, PR};
-use crate::dxgi::swapchain::{FullscreenDesc, SwapChainDesc, SwapChainDesc1};
+use crate::dxgi::adapter::ModeDesc;
+use crate::dxgi::swapchain::{
+    FullscreenDesc, FullscreenModeState, SwapChainDesc, SwapChainDesc1,
+    DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH,
+};
 use crate::dxgi::{Factory, IID_IDXGIObject};
 use crate::types::*;
 use d3d12_metal::metal::swapchain::Swapchain as MtlSwapchain;
@@ -32,8 +36,8 @@ struct State {
     fs: FullscreenDesc,
     /// Optional `IDXGIOutput*` target supplied to `SetFullscreenState(TRUE, target)` (1 ref held).
     fs_target: usize,
-    /// Saved Win32 `(rect, client)` while in macOS borderless fullscreen.
-    saved_win_rects: Option<(crate::user32::RECT, crate::user32::RECT)>,
+    /// Shared fullscreen / `ResizeTarget` window-coordination state.
+    fs_mode: FullscreenModeState,
     color_space: u32,
     max_latency: u32,
     present_refresh: u32,
@@ -51,6 +55,7 @@ struct State {
 unsafe impl Send for State {}
 
 pub struct SwapChain {
+    id: u64,
     factory: usize,
     queue: usize,
     hwnd: usize,
@@ -120,8 +125,10 @@ impl ComClass for SwapChain {
     }
 
     fn final_release(&self) {
+        crate::dxgi::unregister_swapchain_alt_enter(self.hwnd, self.id);
+        crate::macos::clear_window_swapchain_size(self.hwnd);
         super::cs::flush();
-        let (was_fs, fs_target, saved_rects) = {
+        let (was_fs, fs_target, saved_rects, fs_logical_rect, was_non_native) = {
             let mut st = self.st.lock().unwrap();
             st.sc.queue.wait_idle();
             for b in std::mem::take(&mut st.buffers) {
@@ -130,22 +137,22 @@ impl ComClass for SwapChain {
             (
                 st.fs.windowed == FALSE,
                 std::mem::replace(&mut st.fs_target, 0),
-                st.saved_win_rects.take(),
+                st.fs_mode.saved_win_rects.take(),
+                st.fs_mode.fs_logical_rect.take(),
+                std::mem::replace(&mut st.fs_mode.non_native_mode, false),
             )
         };
         if fs_target != 0 {
             unsafe { com_release(fs_target as *mut c_void) };
         }
         if was_fs && self.hwnd != 0 {
-            let restored = crate::dxgi::adapter::set_native_fullscreen(self.hwnd, false, None);
-            if let Some(w) = crate::user32::window::get(self.hwnd) {
-                let mut d = w.data();
-                if let Some((rect, client)) = saved_rects {
-                    d.rect = rect;
-                    d.client = client;
-                } else if let Some(client) = restored {
-                    d.client = client;
-                }
+            unsafe {
+                crate::dxgi::swapchain::exit_fullscreen_window(
+                    self.hwnd,
+                    saved_rects,
+                    fs_logical_rect,
+                    was_non_native,
+                );
             }
         }
         unsafe {
@@ -325,7 +332,7 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
     };
     let (mut w, mut h) = (desc.width, desc.height);
     if w == 0 || h == 0 {
-        let (cw, ch) = crate::macos::window_shared(hwnd).map(|s| s.client_size()).unwrap_or((0, 0));
+        let (cw, ch) = crate::macos::hwnd_client_size_px(hwnd).unwrap_or((0, 0));
         w = if w == 0 { cw.max(8) } else { w };
         h = if h == 0 { ch.max(8) } else { h };
     }
@@ -341,16 +348,20 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
     d.height = h;
     d.buffer_count = count;
     let fs = fs.unwrap_or(FullscreenDesc { windowed: TRUE, ..Default::default() });
-    let mut saved_win_rects = None;
+    let mut fs_mode = FullscreenModeState {
+        target_mode_size: Some((w, h)),
+        non_native_mode: false,
+        saved_win_rects: None,
+        fs_logical_rect: None,
+    };
     if fs.windowed == FALSE && hwnd != 0 && !crate::macos::single_surface_mode() {
-        if let Some(fs_client) = crate::dxgi::adapter::set_native_fullscreen(hwnd, true, None) {
-            if let Some(w_obj) = crate::user32::window::get(hwnd) {
-                let mut wd = w_obj.data();
-                saved_win_rects = Some((wd.rect, wd.client));
-                wd.rect = fs_client;
-                wd.client = fs_client;
-            }
-        }
+        let mon = crate::dxgi::adapter::monitor_for_hwnd(hwnd);
+        let allow_switch = (d.flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) != 0;
+        let (saved, logical_rect, non_native) =
+            crate::dxgi::swapchain::enter_fullscreen_window(hwnd, &mon, allow_switch, Some((w, h)));
+        fs_mode.saved_win_rects = saved;
+        fs_mode.fs_logical_rect = Some(logical_rect);
+        fs_mode.non_native_mode = non_native;
     }
     let waitable = desc.flags & FLAG_FRAME_LATENCY_WAITABLE_OBJECT != 0;
     // DXGI's default maximum latency is 1 for waitable swap chains, 3 otherwise
@@ -373,7 +384,9 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
     com_add_ref(factory as *mut c_void);
     com_add_ref(queue);
     let initial_cs = sc.color_space;
+    let id = crate::dxgi::next_swapchain_id();
     let o = Obj::new(SwapChain {
+        id,
         factory: factory as usize,
         queue: queue as usize,
         hwnd,
@@ -384,7 +397,7 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
             desc: d,
             fs,
             fs_target: 0,
-            saved_win_rects,
+            fs_mode,
             color_space: initial_cs,
             max_latency,
             present_refresh: 0,
@@ -397,7 +410,15 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
             pending_latency_drain,
         }),
     });
-    crate::macos::set_active_swapchain_size(w, h);
+    crate::macos::set_window_swapchain_size(hwnd, w, h);
+    crate::dxgi::register_swapchain_alt_enter(
+        hwnd,
+        id,
+        o as usize,
+        alt_enter_try_add_ref,
+        alt_enter_toggle,
+        alt_enter_release,
+    );
     std::ptr::write_unaligned(out, o as *mut c_void);
     tr!(Call::CreateSwapChain { queue: queue as u64, swapchain: o as u64, desc: tr::raw(&d) });
     log::info!(target: "d3d", "CreateSwapChain(hwnd {hwnd:#x}, {w}x{h}, {}, {count} buffers, flags {:#x}) -> {o:?}", d3d12_metal::format::name(desc.format), desc.flags);
@@ -624,19 +645,41 @@ unsafe extern "win64" fn get_buffer(this: PS, i: u32, riid: *const Guid, out: *m
     hr
 }
 
+unsafe fn alt_enter_try_add_ref(sc_ptr: usize) -> bool {
+    crate::dxgi::try_inc_refcount(&(*(sc_ptr as PS)).refs)
+}
+
+unsafe fn alt_enter_toggle(sc_ptr: usize) -> HRESULT {
+    let this = sc_ptr as PS;
+    let is_fs = Obj::get(this).st.lock().unwrap().fs.windowed == FALSE;
+    set_fullscreen_state(this, if is_fs { FALSE } else { TRUE }, std::ptr::null_mut())
+}
+
+unsafe fn alt_enter_release(sc_ptr: usize) {
+    Obj::release(sc_ptr as PS);
+}
+
 unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target: *mut c_void) -> HRESULT {
     let want_fs = fullscreen != 0;
+    // Microsoft Learn: `pTarget` MUST be NULL when `Fullscreen` is FALSE.
     if !want_fs && !target.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
     let s = Obj::get(this);
-    let target_rect = if want_fs && !target.is_null() {
-        crate::dxgi::adapter::output_monitor_rect(target)
+    let target_mon = if want_fs {
+        if !target.is_null() {
+            let Some(m) = crate::dxgi::adapter::output_monitor(target) else {
+                return DXGI_ERROR_INVALID_CALL;
+            };
+            Some(m)
+        } else {
+            Some(crate::dxgi::adapter::monitor_for_hwnd(s.hwnd))
+        }
     } else {
         None
     };
 
-    let (prev_fs, old_target, saved_rects_to_restore) = {
+    let (prev_fs, old_target, allow_switch, desired_mode, saved_rects_to_restore, fs_logical_rect, was_non_native) = {
         let mut st = s.st.lock().unwrap();
         let prev_fs = st.fs.windowed == FALSE;
         st.fs.windowed = if want_fs { FALSE } else { TRUE };
@@ -648,17 +691,28 @@ unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target
         } else {
             std::mem::replace(&mut st.fs_target, 0)
         };
-        let restore = if !want_fs { st.saved_win_rects.take() } else { None };
-        (prev_fs, old_target, restore)
+        let allow_switch = (st.desc.flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) != 0;
+        let desired = st
+            .fs_mode
+            .target_mode_size
+            .or_else(|| (st.desc.width > 0 && st.desc.height > 0).then_some((st.desc.width, st.desc.height)));
+        let restore = if !want_fs { st.fs_mode.saved_win_rects.take() } else { None };
+        let fs_rect = if !want_fs { st.fs_mode.fs_logical_rect.take() } else { None };
+        let was_non_native = if !want_fs {
+            std::mem::replace(&mut st.fs_mode.non_native_mode, false)
+        } else {
+            false
+        };
+        if let Some(ref mon) = target_mon {
+            st.sc.set_refresh_hz(mon.refresh_hz.max(1));
+        }
+        (prev_fs, old_target, allow_switch, desired, restore, fs_rect, was_non_native)
     };
     if old_target != 0 {
         com_release(old_target as *mut c_void);
     }
 
     if crate::macos::single_surface_mode() {
-        // In locked single-surface mode (iOS or PORT_LOCK_DISPLAY_MODE), Windowed,
-        // Borderless, and Fullscreen all present identically on the single fullscreen
-        // CAMetalLayer. Accept both states so games do not enter a retry loop.
         if prev_fs != want_fs {
             log::info!(
                 target: "d3d",
@@ -670,32 +724,24 @@ unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target
     }
 
     if want_fs {
-        if let Some(fs_client) = crate::dxgi::adapter::set_native_fullscreen(s.hwnd, true, target_rect) {
-            if let Some(w) = crate::user32::window::get(s.hwnd) {
-                let prev = {
-                    let mut d = w.data();
-                    let prev = (d.rect, d.client);
-                    d.rect = fs_client;
-                    d.client = fs_client;
-                    prev
-                };
-                let mut st = s.st.lock().unwrap();
-                if st.saved_win_rects.is_none() {
-                    st.saved_win_rects = Some(prev);
-                }
+        if let Some(mon) = target_mon {
+            let (prev_rects, logical_rect, non_native) =
+                crate::dxgi::swapchain::enter_fullscreen_window(s.hwnd, &mon, allow_switch, desired_mode);
+            let mut st = s.st.lock().unwrap();
+            if st.fs_mode.saved_win_rects.is_none() {
+                st.fs_mode.saved_win_rects = prev_rects;
             }
+            st.fs_mode.fs_logical_rect = Some(logical_rect);
+            st.fs_mode.non_native_mode = non_native;
         }
     } else if prev_fs {
-        let restored = crate::dxgi::adapter::set_native_fullscreen(s.hwnd, false, None);
-        if let Some(w) = crate::user32::window::get(s.hwnd) {
-            let mut d = w.data();
-            if let Some((rect, client)) = saved_rects_to_restore {
-                d.rect = rect;
-                d.client = client;
-            } else if let Some(client) = restored {
-                d.client = client;
-            }
-        }
+        crate::dxgi::swapchain::exit_fullscreen_window(
+            s.hwnd,
+            saved_rects_to_restore,
+            fs_logical_rect,
+            was_non_native,
+        );
+        s.st.lock().unwrap().sc.set_refresh_hz(refresh_hz_for_hwnd(s.hwnd));
     }
 
     if prev_fs != want_fs {
@@ -781,7 +827,7 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     }
     let (mut w, mut h) = (w, h);
     if w == 0 || h == 0 {
-        let (cw, ch) = crate::macos::window_shared(s.hwnd).map(|x| x.client_size()).unwrap_or((st.desc.width, st.desc.height));
+        let (cw, ch) = crate::macos::hwnd_client_size_px(s.hwnd).unwrap_or((st.desc.width, st.desc.height));
         if w == 0 {
             w = cw.max(8);
         }
@@ -805,7 +851,7 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     st.desc.buffer_count = count;
     st.desc.flags = flags;
     st.source_size = (w, h);
-    crate::macos::set_active_swapchain_size(w, h);
+    crate::macos::set_window_swapchain_size(s.hwnd, w, h);
     log::info!(target: "d3d", "ResizeBuffers -> {w}x{h} {} x{count}", d3d12_metal::format::name(fmt));
     S_OK
 }
@@ -820,9 +866,63 @@ unsafe extern "win64" fn resize_buffers1(this: PS, count: u32, w: u32, h: u32, f
     do_resize(this, count, w, h, fmt, flags)
 }
 
-unsafe extern "win64" fn resize_target(_this: PS, target: *const c_void) -> HRESULT {
+unsafe extern "win64" fn resize_target(this: PS, target: *const c_void) -> HRESULT {
     if target.is_null() {
         return DXGI_ERROR_INVALID_CALL;
+    }
+    let mode = std::ptr::read_unaligned(target as *const ModeDesc);
+    let s = Obj::get(this);
+    let (is_fs, fs_target, allow_switch, tw, th) = {
+        let mut st = s.st.lock().unwrap();
+        if mode.refresh_num > 0 && mode.refresh_den > 0 {
+            st.fs.refresh_num = mode.refresh_num;
+            st.fs.refresh_den = mode.refresh_den;
+        }
+        if mode.scanline_ordering != 0 {
+            st.fs.scanline_ordering = mode.scanline_ordering;
+        }
+        if mode.scaling != 0 {
+            st.fs.scaling = mode.scaling;
+        }
+        let tw = if mode.width > 0 { mode.width } else { st.desc.width };
+        let th = if mode.height > 0 { mode.height } else { st.desc.height };
+        if tw > 0 && th > 0 {
+            st.fs_mode.target_mode_size = Some((tw, th));
+        }
+        let fs_target = st.fs_target;
+        if fs_target != 0 {
+            com_add_ref(fs_target as *mut c_void);
+        }
+        (
+            st.fs.windowed == FALSE,
+            fs_target,
+            (st.desc.flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) != 0,
+            tw,
+            th,
+        )
+    };
+    log::info!(
+        target: "d3d",
+        "IDXGISwapChain::ResizeTarget(hwnd {:#x}, {tw}x{th}, {}/{} Hz, fs={is_fs})",
+        s.hwnd,
+        mode.refresh_num,
+        mode.refresh_den,
+    );
+    let fs_update = crate::dxgi::swapchain::apply_resize_target_window(
+        s.hwnd,
+        is_fs,
+        fs_target as *mut c_void,
+        allow_switch,
+        tw,
+        th,
+    );
+    if fs_target != 0 {
+        com_release(fs_target as *mut c_void);
+    }
+    if let Some((logical_rect, nn)) = fs_update {
+        let mut st = s.st.lock().unwrap();
+        st.fs_mode.fs_logical_rect = Some(logical_rect);
+        st.fs_mode.non_native_mode = nn;
     }
     S_OK
 }
@@ -1449,6 +1549,230 @@ mod tests {
             com_release(device);
             com_release(factory);
         }
+        match prev_headless {
+            Some(v) => std::env::set_var("PORT_HEADLESS", v),
+            None => std::env::remove_var("PORT_HEADLESS"),
+        }
+    }
+
+    #[test]
+    fn resize_target_fullscreen_message_ordering_and_alt_enter_mwa() {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_headless = std::env::var_os("PORT_HEADLESS");
+        std::env::set_var("PORT_HEADLESS", "1");
+
+        static MSG_LOG: Mutex<Vec<(u32, usize, isize)>> = Mutex::new(Vec::new());
+        unsafe extern "win64" fn sc_wndproc(
+            h: HWND,
+            msg: u32,
+            wp: crate::user32::WPARAM,
+            lp: crate::user32::LPARAM,
+        ) -> crate::user32::LRESULT {
+            if matches!(
+                msg,
+                crate::user32::wm::DISPLAYCHANGE
+                    | crate::user32::wm::WINDOWPOSCHANGING
+                    | crate::user32::wm::WINDOWPOSCHANGED
+                    | crate::user32::wm::MOVE
+                    | crate::user32::wm::SIZE
+            ) {
+                MSG_LOG.lock().unwrap().push((msg, wp, lp));
+            }
+            crate::user32::defproc::DefWindowProcW(h, msg, wp, lp)
+        }
+
+        let d = crate::macos::display::build_displays(
+            &[crate::macos::display::ScreenDesc {
+                id: 985,
+                frame_pt: (0.0, 0.0, 3440.0, 1440.0),
+                visible_pt: (0.0, 0.0, 3440.0, 1400.0),
+                backing_scale: 1.0,
+                refresh_hz: 175,
+                name: "Ultrawide".into(),
+            }],
+            28.0,
+            true,
+        );
+
+        crate::macos::display::with_test_displays(d, || {
+            crate::macos::with_single_surface_mode(false, || {
+                std::thread::spawn(|| unsafe {
+                    use crate::user32::{class, defproc, window, wm, ws, RECT};
+                    MSG_LOG.lock().unwrap().clear();
+                    let cls = crate::strings::to_wide_z("DxgiResizeTargetOrderCls");
+                    let wc = class::WNDCLASSEX {
+                        cb_size: std::mem::size_of::<class::WNDCLASSEX>() as u32,
+                        style: 0,
+                        wndproc: crate::user32::register_typed_host_wndproc(sc_wndproc),
+                        cls_extra: 0,
+                        wnd_extra: 0,
+                        instance: 0,
+                        icon: 0,
+                        cursor: 0,
+                        background: 0,
+                        menu_name: 0,
+                        class_name: cls.as_ptr() as usize,
+                        icon_sm: 0,
+                    };
+                    let _ = class::RegisterClassExW(&wc);
+                    let hwnd = window::CreateWindowExW(
+                        0,
+                        cls.as_ptr(),
+                        std::ptr::null(),
+                        ws::CAPTION | ws::SYSMENU | ws::THICKFRAME | ws::VISIBLE,
+                        100,
+                        100,
+                        1280,
+                        720 + 28,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    );
+                    assert!(!hwnd.is_null());
+
+                    let mut factory: *mut c_void = std::ptr::null_mut();
+                    let mut device: *mut c_void = std::ptr::null_mut();
+                    let mut queue: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(crate::dxgi::CreateDXGIFactory1(&crate::dxgi::IID_IDXGIFactory1, &mut factory), S_OK);
+                    assert_eq!(
+                        crate::d3d12::D3D12CreateDevice(std::ptr::null_mut(), 0xb000, &crate::d3d12::vtables::IID_ID3D12Device, &mut device),
+                        S_OK
+                    );
+                    let qd = d3d12_metal::types::CommandQueueDesc { Type: 0, Priority: 0, Flags: 0, NodeMask: 0 };
+                    let create_q: unsafe extern "win64" fn(*mut c_void, *const d3d12_metal::types::CommandQueueDesc, *const Guid, *mut *mut c_void) -> HRESULT =
+                        std::mem::transmute((*(device as *const *const usize)).add(8).read());
+                    assert_eq!(create_q(device, &qd, &crate::d3d12::vtables::IID_ID3D12CommandQueue, &mut queue), S_OK);
+
+                    // Width/Height 0 inherits synchronous HWND client size (1280x720).
+                    let desc = SwapChainDesc1 {
+                        width: 0,
+                        height: 0,
+                        format: 28,
+                        sample_count: 1,
+                        buffer_usage: 0x20,
+                        buffer_count: 2,
+                        swap_effect: 4,
+                        flags: DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH,
+                        ..Default::default()
+                    };
+                    let mut sc: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(create(factory as *mut Obj<Factory>, queue, hwnd as usize, desc, None, &mut sc), S_OK);
+                    let sc_obj = sc as PS;
+                    let mut got = SwapChainDesc1::default();
+                    assert_eq!(get_desc1(sc_obj, &mut got), S_OK);
+                    assert_eq!((got.width, got.height), (1280, 720));
+
+                    // 1. SetFullscreenState(FALSE, non_null) must fail with DXGI_ERROR_INVALID_CALL.
+                    let mut out_ptr: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(get_containing_output(sc_obj, &mut out_ptr), S_OK);
+                    assert_eq!(set_fullscreen_state(sc_obj, FALSE, out_ptr), DXGI_ERROR_INVALID_CALL);
+
+                    // 2. Windowed ResizeTarget(2560x1080) resizes HWND client & delivers WINDOWPOSCHANGED -> SIZE,
+                    //    and ResizeBuffers(0, 0) adopts 2560x1080 automatically.
+                    MSG_LOG.lock().unwrap().clear();
+                    let uw_mode = ModeDesc { width: 2560, height: 1080, refresh_num: 175, refresh_den: 1, format: 28, ..Default::default() };
+                    assert_eq!(resize_target(sc_obj, &uw_mode as *const ModeDesc as *const c_void), S_OK);
+                    let mut cr = RECT::default();
+                    window::GetClientRect(hwnd, &mut cr);
+                    assert_eq!((cr.width(), cr.height()), (2560, 1080));
+                    {
+                        let msgs: Vec<u32> = MSG_LOG.lock().unwrap().iter().map(|m| m.0).collect();
+                        let p_chg = msgs.iter().position(|&m| m == wm::WINDOWPOSCHANGED).expect("WM_WINDOWPOSCHANGED");
+                        let p_sz = msgs.iter().position(|&m| m == wm::SIZE).expect("WM_SIZE");
+                        assert!(p_chg < p_sz, "WM_WINDOWPOSCHANGED must precede WM_SIZE: {msgs:?}");
+                    }
+                    assert_eq!(resize_buffers(sc_obj, 0, 0, 0, 0, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH), S_OK);
+                    assert_eq!(get_desc1(sc_obj, &mut got), S_OK);
+                    assert_eq!((got.width, got.height), (2560, 1080));
+
+                    // 3. Entering fullscreen with ALLOW_MODE_SWITCH at non-native 2560x1080 on 3440x1440 monitor
+                    //    delivers WM_DISPLAYCHANGE(32, 2560, 1080) -> WM_WINDOWPOSCHANGING -> WM_WINDOWPOSCHANGED -> WM_SIZE.
+                    MSG_LOG.lock().unwrap().clear();
+                    assert_eq!(set_fullscreen_state(sc_obj, TRUE, out_ptr), S_OK);
+                    {
+                        let log = MSG_LOG.lock().unwrap().clone();
+                        let msgs: Vec<u32> = log.iter().map(|m| m.0).collect();
+                        let p_dc = msgs.iter().position(|&m| m == wm::DISPLAYCHANGE).expect("WM_DISPLAYCHANGE");
+                        let p_wpc = msgs.iter().position(|&m| m == wm::WINDOWPOSCHANGED).expect("WM_WINDOWPOSCHANGED");
+                        let p_sz = msgs.iter().position(|&m| m == wm::SIZE).expect("WM_SIZE");
+                        assert!(p_dc < p_wpc && p_wpc < p_sz, "bad fullscreen order: {msgs:?}");
+                        assert_eq!(log[p_dc].1, 32);
+                        assert_eq!((log[p_dc].2 as u32 & 0xFFFF, (log[p_dc].2 as u32) >> 16), (2560, 1080));
+                    }
+
+                    // 4. Fullscreen ResizeTarget(3440x1440) switches logical mode to native 3440x1440 cleanly.
+                    MSG_LOG.lock().unwrap().clear();
+                    let native_mode = ModeDesc { width: 3440, height: 1440, refresh_num: 0, refresh_den: 0, format: 28, ..Default::default() };
+                    assert_eq!(resize_target(sc_obj, &native_mode as *const ModeDesc as *const c_void), S_OK);
+                    window::GetClientRect(hwnd, &mut cr);
+                    assert_eq!((cr.width(), cr.height()), (3440, 1440));
+                    assert_eq!(resize_buffers(sc_obj, 0, 0, 0, 0, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH), S_OK);
+                    assert_eq!(get_desc1(sc_obj, &mut got), S_OK);
+                    assert_eq!((got.width, got.height), (3440, 1440));
+
+                    // 5. Leaving fullscreen restores saved windowed client size (2560x1080).
+                    assert_eq!(set_fullscreen_state(sc_obj, FALSE, std::ptr::null_mut()), S_OK);
+                    window::GetClientRect(hwnd, &mut cr);
+                    assert_eq!((cr.width(), cr.height()), (2560, 1080));
+
+                    // 6. Alt+Enter toggles fullscreen unless DXGI_MWA_NO_ALT_ENTER is set on the HWND.
+                    let alt_lparam: crate::user32::LPARAM = 1isize << 29;
+                    defproc::DefWindowProcW(hwnd, wm::SYSKEYDOWN, 0x0D, alt_lparam);
+                    let mut is_fs: BOOL = FALSE;
+                    assert_eq!(get_fullscreen_state(sc_obj, &mut is_fs, std::ptr::null_mut()), S_OK);
+                    assert_eq!(is_fs, TRUE);
+
+                    // Suppress Alt+Enter with DXGI_MWA_NO_ALT_ENTER -> stays fullscreen.
+                    let mwa: unsafe extern "win64" fn(*mut c_void, HWND, u32) -> HRESULT =
+                        std::mem::transmute((*(factory as *const *const usize)).add(8).read());
+                    assert_eq!(mwa(factory, hwnd, crate::dxgi::DXGI_MWA_NO_ALT_ENTER), S_OK);
+                    defproc::DefWindowProcW(hwnd, wm::SYSKEYDOWN, 0x0D, alt_lparam);
+                    assert_eq!(get_fullscreen_state(sc_obj, &mut is_fs, std::ptr::null_mut()), S_OK);
+                    assert_eq!(is_fs, TRUE);
+
+                    // Clear association -> Alt+Enter returns to windowed.
+                    assert_eq!(mwa(factory, std::ptr::null_mut(), 0), S_OK);
+                    defproc::DefWindowProcW(hwnd, wm::SYSKEYDOWN, 0x0D, alt_lparam);
+                    assert_eq!(get_fullscreen_state(sc_obj, &mut is_fs, std::ptr::null_mut()), S_OK);
+                    assert_eq!(is_fs, FALSE);
+
+                    // 7. If a game explicitly positions/resizes its windowed frame BEFORE
+                    //    calling SetFullscreenState(FALSE), exiting fullscreen preserves
+                    //    that geometry instead of clobbering it back to saved_win_rects.
+                    assert_eq!(set_fullscreen_state(sc_obj, TRUE, std::ptr::null_mut()), S_OK);
+                    window::SetWindowPos(
+                        hwnd,
+                        std::ptr::null_mut(),
+                        120,
+                        80,
+                        1600,
+                        900 + window::nc_insets(ws::CAPTION | ws::THICKFRAME, 0).1,
+                        window::SWP_NOZORDER | window::SWP_NOACTIVATE | window::SWP_FRAMECHANGED,
+                    );
+                    assert_eq!(set_fullscreen_state(sc_obj, FALSE, std::ptr::null_mut()), S_OK);
+                    let mut wr = RECT::default();
+                    window::GetWindowRect(hwnd, &mut wr);
+                    window::GetClientRect(hwnd, &mut cr);
+                    assert_eq!((wr.left, wr.top), (120, 80));
+                    assert_eq!((cr.width(), cr.height()), (1600, 900));
+
+                    com_release(out_ptr);
+                    com_release(sc);
+                    com_release(queue);
+                    com_release(device);
+                    com_release(factory);
+                    window::DestroyWindow(hwnd);
+                    class::UnregisterClassW(cls.as_ptr(), std::ptr::null_mut());
+                })
+                .join()
+                .unwrap();
+            });
+        });
+
         match prev_headless {
             Some(v) => std::env::set_var("PORT_HEADLESS", v),
             None => std::env::remove_var("PORT_HEADLESS"),

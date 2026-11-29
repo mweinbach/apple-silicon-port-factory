@@ -124,21 +124,9 @@ pub fn map_surface_point(
     if raw_w == 0 || raw_h == 0 || dst_w == 0 || dst_h == 0 || (raw_w == dst_w && raw_h == dst_h) {
         return (x_px, y_px);
     }
-    let vw = raw_w as f32;
-    let vh = raw_h as f32;
-    let cw = dst_w as f32;
-    let ch = dst_h as f32;
-    let scale = (vw / cw).min(vh / ch);
-    if !scale.is_finite() || scale <= 0.0 {
-        return (x_px, y_px);
-    }
-    let rendered_w = cw * scale;
-    let rendered_h = ch * scale;
-    let off_x = (vw - rendered_w) * 0.5;
-    let off_y = (vh - rendered_h) * 0.5;
-    let mx = ((x_px - off_x) / scale).clamp(0.0, (cw - 1.0).max(0.0));
-    let my = ((y_px - off_y) / scale).clamp(0.0, (ch - 1.0).max(0.0));
-    (mx, my)
+    let vp = d3d12_metal::viewport::PresentViewport::aspect_fit(dst_w, dst_h, raw_w, raw_h);
+    let (mx, my) = vp.dst_to_src(x_px as f64, y_px as f64);
+    (mx as f32, my as f32)
 }
 
 /// Register the host `UIView`'s `CAMetalLayer*` and initial drawable size in
@@ -182,6 +170,7 @@ pub fn attach_host_surface(layer: *mut c_void, width_px: u32, height_px: u32, sc
         let shared = Arc::new(WindowShared {
             layer: layer as usize,
             client_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
+            swapchain_px: AtomicU64::new(0),
             scale: AtomicU64::new(s.to_bits()),
             occluded: AtomicBool::new(false),
         });
@@ -443,6 +432,7 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
     let shared = Arc::new(WindowShared {
         layer,
         client_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
+        swapchain_px: AtomicU64::new(0),
         scale: AtomicU64::new(scale.to_bits()),
         occluded: AtomicBool::new(layer == 0),
     });
@@ -490,6 +480,9 @@ pub(super) fn window_set_frame(_hwnd: usize, _client: RECT) {
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(super) fn window_set_style(_hwnd: usize, _desc: NativeDesc) {}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(super) fn window_set_dxgi_fullscreen(_hwnd: usize, _fullscreen: bool, _target_rect: Option<RECT>) {}
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(super) fn window_minimize(_hwnd: usize, _minimize: bool) {}
