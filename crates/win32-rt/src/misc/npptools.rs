@@ -756,8 +756,11 @@ pub unsafe extern "win64" fn GetMacAddressFromBlob(
 // 4. NPP NetworkInfo, Filters, Triggers & Blob Discovery
 // ---------------------------------------------------------------------------
 
-/// `NETWORKINFO` is 88 bytes on x86/x64 (`npptypes.h`).
-const NETWORKINFO_SIZE: usize = 88;
+/// `NETWORKINFO` is 114 bytes under `#include <pshpack1.h>` (`netmon.h`):
+/// `PermanentAddr[6]` (6) + `CurrentAddr[6]` (6) + `Reserved[14]` (14) +
+/// 5 `DWORD`s (20) + `NodeName[32]` (32) + `BOOL PModeSupported` (4) +
+/// `Comment[32]` (32) = 114 bytes.
+const NETWORKINFO_SIZE: usize = 114;
 
 pub unsafe extern "win64" fn SetNetworkInfoInBlob(
     h_blob: HBLOB,
@@ -842,17 +845,14 @@ pub unsafe extern "win64" fn SetNPPAddressFilterInBlob(
     if p_addr_table.is_null() {
         return NMERR_INVALID_PARAMETER;
     }
-    let mut map = blobs().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(b) = map.get_mut(&(h_blob as usize)) else {
+    let map = blobs().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = map.get(&(h_blob as usize)) else {
         return NMERR_INVALID_HBLOB;
     };
     if b.locked {
         return NMERR_BLOB_LOCKED;
     }
-    let count = ptr::read_unaligned(p_addr_table as *const DWORD);
-    b.binary_sections
-        .insert("AddressFilter".to_string(), count.to_le_bytes().to_vec());
-    NMERR_SUCCESS
+    NMERR_NOT_IMPLEMENTED
 }
 
 pub unsafe extern "win64" fn GetNPPAddressFilterFromBlob(
@@ -864,25 +864,24 @@ pub unsafe extern "win64" fn GetNPPAddressFilterFromBlob(
         return NMERR_INVALID_PARAMETER;
     }
     let map = blobs().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(b) = map.get(&(h_blob as usize)) else {
+    if !map.contains_key(&(h_blob as usize)) {
         return NMERR_INVALID_HBLOB;
-    };
-    if b.binary_sections.contains_key("AddressFilter") {
-        NMERR_SUCCESS
-    } else {
-        NMERR_BLOB_ENTRY_DOES_NOT_EXIST
     }
+    NMERR_NOT_IMPLEMENTED
 }
 
 pub unsafe extern "win64" fn SetNPPEtypeSapFilter(
     h_blob: HBLOB,
-    n_saps: DWORD,
-    n_etypes: DWORD,
+    n_saps: WORD,
+    n_etypes: WORD,
     lp_sap_table: *const BYTE,
     lp_etype_table: *const WORD,
     filter_flags: DWORD,
     _h_err_blob: HBLOB,
 ) -> DWORD {
+    if (n_saps > 0 && lp_sap_table.is_null()) || (n_etypes > 0 && lp_etype_table.is_null()) {
+        return NMERR_INVALID_PARAMETER;
+    }
     let mut map = blobs().lock().unwrap_or_else(|e| e.into_inner());
     let Some(b) = map.get_mut(&(h_blob as usize)) else {
         return NMERR_INVALID_HBLOB;
@@ -890,20 +889,20 @@ pub unsafe extern "win64" fn SetNPPEtypeSapFilter(
     if b.locked {
         return NMERR_BLOB_LOCKED;
     }
-    let mut payload = Vec::new();
+    let sap_bytes = n_saps as usize;
+    let etype_bytes = (n_etypes as usize) * 2;
+    let mut payload = Vec::with_capacity(8 + sap_bytes + etype_bytes);
     payload.extend_from_slice(&n_saps.to_le_bytes());
     payload.extend_from_slice(&n_etypes.to_le_bytes());
     payload.extend_from_slice(&filter_flags.to_le_bytes());
-    if n_saps > 0 && !lp_sap_table.is_null() {
-        let len = (n_saps as usize).min(256);
-        let mut saps = vec![0u8; len];
-        ptr::copy_nonoverlapping(lp_sap_table, saps.as_mut_ptr(), len);
+    if sap_bytes > 0 {
+        let mut saps = vec![0u8; sap_bytes];
+        ptr::copy_nonoverlapping(lp_sap_table, saps.as_mut_ptr(), sap_bytes);
         payload.extend_from_slice(&saps);
     }
-    if n_etypes > 0 && !lp_etype_table.is_null() {
-        let len = (n_etypes as usize).min(256) * 2;
-        let mut etypes = vec![0u8; len];
-        ptr::copy_nonoverlapping(lp_etype_table as *const u8, etypes.as_mut_ptr(), len);
+    if etype_bytes > 0 {
+        let mut etypes = vec![0u8; etype_bytes];
+        ptr::copy_nonoverlapping(lp_etype_table as *const u8, etypes.as_mut_ptr(), etype_bytes);
         payload.extend_from_slice(&etypes);
     }
     b.binary_sections.insert("EtypeSapFilter".to_string(), payload);
@@ -912,26 +911,77 @@ pub unsafe extern "win64" fn SetNPPEtypeSapFilter(
 
 pub unsafe extern "win64" fn GetNPPEtypeSapFilter(
     h_blob: HBLOB,
-    pn_saps: *mut DWORD,
-    pn_etypes: *mut DWORD,
+    pn_saps: *mut WORD,
+    pn_etypes: *mut WORD,
     pp_sap_table: *mut *mut BYTE,
     pp_etype_table: *mut *mut WORD,
     p_filter_flags: *mut DWORD,
     _h_err_blob: HBLOB,
 ) -> DWORD {
-    let map = blobs().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(b) = map.get(&(h_blob as usize)) else {
-        return NMERR_INVALID_HBLOB;
+    if !pn_saps.is_null() {
+        ptr::write_unaligned(pn_saps, 0);
+    }
+    if !pn_etypes.is_null() {
+        ptr::write_unaligned(pn_etypes, 0);
+    }
+    if !pp_sap_table.is_null() {
+        ptr::write_unaligned(pp_sap_table, ptr::null_mut());
+    }
+    if !pp_etype_table.is_null() {
+        ptr::write_unaligned(pp_etype_table, ptr::null_mut());
+    }
+    if !p_filter_flags.is_null() {
+        ptr::write_unaligned(p_filter_flags, 0);
+    }
+
+    let payload = {
+        let map = blobs().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = map.get(&(h_blob as usize)) else {
+            return NMERR_INVALID_HBLOB;
+        };
+        let Some(data) = b.binary_sections.get("EtypeSapFilter") else {
+            return NMERR_BLOB_ENTRY_DOES_NOT_EXIST;
+        };
+        data.clone()
     };
-    let Some(payload) = b.binary_sections.get("EtypeSapFilter") else {
-        return NMERR_BLOB_ENTRY_DOES_NOT_EXIST;
-    };
-    if payload.len() < 12 {
+
+    if payload.len() < 8 {
         return NMERR_BLOB_ENTRY_DOES_NOT_EXIST;
     }
-    let n_saps = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-    let n_etypes = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
-    let flags = u32::from_le_bytes([payload[8], payload[9], payload[10], payload[11]]);
+    let n_saps = u16::from_le_bytes([payload[0], payload[1]]);
+    let n_etypes = u16::from_le_bytes([payload[2], payload[3]]);
+    let flags = u32::from_le_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    let sap_bytes = n_saps as usize;
+    let etype_bytes = (n_etypes as usize) * 2;
+    if payload.len() != 8 + sap_bytes + etype_bytes {
+        return NMERR_BLOB_ENTRY_DOES_NOT_EXIST;
+    }
+
+    let sap_out: *mut BYTE = if sap_bytes > 0 && !pp_sap_table.is_null() {
+        let mem = NmHeapAllocate(sap_bytes as DWORD) as *mut BYTE;
+        if mem.is_null() {
+            return NMERR_OUT_OF_MEMORY;
+        }
+        ptr::copy_nonoverlapping(payload.as_ptr().add(8), mem, sap_bytes);
+        mem
+    } else {
+        ptr::null_mut()
+    };
+
+    let etype_out: *mut WORD = if etype_bytes > 0 && !pp_etype_table.is_null() {
+        let mem = NmHeapAllocate(etype_bytes as DWORD) as *mut WORD;
+        if mem.is_null() {
+            if !sap_out.is_null() {
+                NmHeapFree(sap_out as LPVOID);
+            }
+            return NMERR_OUT_OF_MEMORY;
+        }
+        ptr::copy_nonoverlapping(payload.as_ptr().add(8 + sap_bytes), mem as *mut u8, etype_bytes);
+        mem
+    } else {
+        ptr::null_mut()
+    };
+
     if !pn_saps.is_null() {
         ptr::write_unaligned(pn_saps, n_saps);
     }
@@ -942,10 +992,10 @@ pub unsafe extern "win64" fn GetNPPEtypeSapFilter(
         ptr::write_unaligned(p_filter_flags, flags);
     }
     if !pp_sap_table.is_null() {
-        ptr::write_unaligned(pp_sap_table, ptr::null_mut());
+        ptr::write_unaligned(pp_sap_table, sap_out);
     }
     if !pp_etype_table.is_null() {
-        ptr::write_unaligned(pp_etype_table, ptr::null_mut());
+        ptr::write_unaligned(pp_etype_table, etype_out);
     }
     NMERR_SUCCESS
 }
@@ -958,15 +1008,14 @@ pub unsafe extern "win64" fn SetNPPPatternFilterInBlob(
     if p_expr.is_null() {
         return NMERR_INVALID_PARAMETER;
     }
-    let mut map = blobs().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(b) = map.get_mut(&(h_blob as usize)) else {
+    let map = blobs().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = map.get(&(h_blob as usize)) else {
         return NMERR_INVALID_HBLOB;
     };
     if b.locked {
         return NMERR_BLOB_LOCKED;
     }
-    b.binary_sections.insert("PatternFilter".to_string(), vec![1]);
-    NMERR_SUCCESS
+    NMERR_NOT_IMPLEMENTED
 }
 
 pub unsafe extern "win64" fn GetNPPPatternFilterFromBlob(
@@ -978,14 +1027,10 @@ pub unsafe extern "win64" fn GetNPPPatternFilterFromBlob(
         return NMERR_INVALID_PARAMETER;
     }
     let map = blobs().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(b) = map.get(&(h_blob as usize)) else {
+    if !map.contains_key(&(h_blob as usize)) {
         return NMERR_INVALID_HBLOB;
-    };
-    if b.binary_sections.contains_key("PatternFilter") {
-        NMERR_SUCCESS
-    } else {
-        NMERR_BLOB_ENTRY_DOES_NOT_EXIST
     }
+    NMERR_NOT_IMPLEMENTED
 }
 
 pub unsafe extern "win64" fn SetNPPTriggerInBlob(
@@ -996,15 +1041,14 @@ pub unsafe extern "win64" fn SetNPPTriggerInBlob(
     if p_trigger.is_null() {
         return NMERR_INVALID_PARAMETER;
     }
-    let mut map = blobs().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(b) = map.get_mut(&(h_blob as usize)) else {
+    let map = blobs().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = map.get(&(h_blob as usize)) else {
         return NMERR_INVALID_HBLOB;
     };
     if b.locked {
         return NMERR_BLOB_LOCKED;
     }
-    b.binary_sections.insert("Trigger".to_string(), vec![1]);
-    NMERR_SUCCESS
+    NMERR_NOT_IMPLEMENTED
 }
 
 pub unsafe extern "win64" fn GetNPPTriggerFromBlob(
@@ -1016,14 +1060,10 @@ pub unsafe extern "win64" fn GetNPPTriggerFromBlob(
         return NMERR_INVALID_PARAMETER;
     }
     let map = blobs().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(b) = map.get(&(h_blob as usize)) else {
+    if !map.contains_key(&(h_blob as usize)) {
         return NMERR_INVALID_HBLOB;
-    };
-    if b.binary_sections.contains_key("Trigger") {
-        NMERR_SUCCESS
-    } else {
-        NMERR_BLOB_ENTRY_DOES_NOT_EXIST
     }
+    NMERR_NOT_IMPLEMENTED
 }
 
 pub unsafe extern "win64" fn GetNPPBlobTable(
@@ -1054,15 +1094,11 @@ pub unsafe extern "win64" fn FilterNPPBlob(h_blob: HBLOB, h_filter_blob: HBLOB) 
 
 pub unsafe extern "win64" fn SelectNPPBlobFromTable(
     _hwnd: HWND,
-    _p_title: LPCSTR,
-    _p_comment: LPCSTR,
     _p_blob_table: LPVOID,
-    _dw_flags: DWORD,
-    _dw_context: DWORD,
-    ph_selected: *mut HBLOB,
+    ph_blob: *mut HBLOB,
 ) -> DWORD {
-    if !ph_selected.is_null() {
-        ptr::write_unaligned(ph_selected, ptr::null_mut());
+    if !ph_blob.is_null() {
+        ptr::write_unaligned(ph_blob, ptr::null_mut());
     }
     NMERR_NO_NPPS
 }
@@ -1719,6 +1755,98 @@ mod tests {
                 assert_eq!(DestroyBlob(blob), NMERR_SUCCESS);
             }
             assert_eq!(DestroyBlob(h), NMERR_INVALID_HBLOB);
+        }
+    }
+
+    #[test]
+    fn network_info_114_bytes_etype_sap_words_and_honest_filter_errors() {
+        unsafe {
+            let mut h: HBLOB = ptr::null_mut();
+            assert_eq!(CreateBlob(&mut h), NMERR_SUCCESS);
+
+            // 1. NETWORKINFO full 114-byte roundtrip (including 32-byte Comment at [82..114]).
+            let mut ni_in = [0u8; 114];
+            for (i, b) in ni_in.iter_mut().enumerate() {
+                *b = ((i * 7 + 13) & 0xFF) as u8;
+            }
+            ni_in[113] = 0x5A;
+            assert_eq!(
+                SetNetworkInfoInBlob(h, ni_in.as_ptr() as *const c_void),
+                NMERR_SUCCESS
+            );
+            let mut ni_out = [0u8; 114];
+            assert_eq!(
+                GetNetworkInfoFromBlob(h, ni_out.as_mut_ptr() as *mut c_void),
+                NMERR_SUCCESS
+            );
+            assert_eq!(ni_out, ni_in);
+
+            // 2. SetNPPEtypeSapFilter / GetNPPEtypeSapFilter: exact WORD counts (no 2-byte overflow)
+            //    and real allocated SAP & Etype tables.
+            let saps_in: [BYTE; 3] = [0xAA, 0xF0, 0x06];
+            let etypes_in: [WORD; 2] = [0x0800, 0x86DD];
+            assert_eq!(
+                SetNPPEtypeSapFilter(
+                    h,
+                    saps_in.len() as WORD,
+                    etypes_in.len() as WORD,
+                    saps_in.as_ptr(),
+                    etypes_in.as_ptr(),
+                    0x0000_0003,
+                    ptr::null_mut(),
+                ),
+                NMERR_SUCCESS
+            );
+
+            // Surround each WORD out-parameter with 0xBEEF canaries to verify no 4-byte write overflow.
+            let mut saps_slot: [WORD; 3] = [0xBEEF, 0xFFFF, 0xBEEF];
+            let mut etypes_slot: [WORD; 3] = [0xBEEF, 0xFFFF, 0xBEEF];
+            let mut sap_tbl: *mut BYTE = ptr::null_mut();
+            let mut etype_tbl: *mut WORD = ptr::null_mut();
+            let mut flags_out: DWORD = 0;
+
+            assert_eq!(
+                GetNPPEtypeSapFilter(
+                    h,
+                    &mut saps_slot[1],
+                    &mut etypes_slot[1],
+                    &mut sap_tbl,
+                    &mut etype_tbl,
+                    &mut flags_out,
+                    ptr::null_mut(),
+                ),
+                NMERR_SUCCESS
+            );
+            assert_eq!(saps_slot, [0xBEEF, 3, 0xBEEF]);
+            assert_eq!(etypes_slot, [0xBEEF, 2, 0xBEEF]);
+            assert_eq!(flags_out, 0x0000_0003);
+            assert!(!sap_tbl.is_null());
+            assert!(!etype_tbl.is_null());
+            assert_eq!(std::slice::from_raw_parts(sap_tbl, 3), &saps_in);
+            assert_eq!(ptr::read_unaligned(etype_tbl), 0x0800);
+            assert_eq!(ptr::read_unaligned(etype_tbl.add(1)), 0x86DD);
+            NmHeapFree(sap_tbl as LPVOID);
+            NmHeapFree(etype_tbl as LPVOID);
+
+            // 3. Address / Pattern / Trigger filter APIs honestly return NMERR_NOT_IMPLEMENTED.
+            let mut dummy = [0u8; 32];
+            let dp = dummy.as_mut_ptr() as *mut c_void;
+            assert_eq!(SetNPPAddressFilterInBlob(h, dp), NMERR_NOT_IMPLEMENTED);
+            assert_eq!(GetNPPAddressFilterFromBlob(h, dp, ptr::null_mut()), NMERR_NOT_IMPLEMENTED);
+            assert_eq!(SetNPPPatternFilterInBlob(h, dp, ptr::null_mut()), NMERR_NOT_IMPLEMENTED);
+            assert_eq!(GetNPPPatternFilterFromBlob(h, dp, ptr::null_mut()), NMERR_NOT_IMPLEMENTED);
+            assert_eq!(SetNPPTriggerInBlob(h, dp, ptr::null_mut()), NMERR_NOT_IMPLEMENTED);
+            assert_eq!(GetNPPTriggerFromBlob(h, dp, ptr::null_mut()), NMERR_NOT_IMPLEMENTED);
+
+            // 4. SelectNPPBlobFromTable 3-parameter ABI clears *ph_blob and returns NMERR_NO_NPPS.
+            let mut selected: HBLOB = 0x1234usize as HBLOB;
+            assert_eq!(
+                SelectNPPBlobFromTable(ptr::null_mut(), ptr::null_mut(), &mut selected),
+                NMERR_NO_NPPS
+            );
+            assert!(selected.is_null());
+
+            assert_eq!(DestroyBlob(h), NMERR_SUCCESS);
         }
     }
 }

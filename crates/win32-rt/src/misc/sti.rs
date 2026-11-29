@@ -116,7 +116,12 @@ unsafe extern "win64" fn inner_unk_qi(
     let this = StillImageObj::from_inner_unk(iface);
     if iid == IID_IUnknown {
         (*this).refs.fetch_add(1, Ordering::AcqRel);
-        ptr::write_unaligned(ppv, StillImageObj::inner_unk_ptr(this));
+        let unk_out = if (*this).outer_unk.is_null() {
+            StillImageObj::sti_ptr(this)
+        } else {
+            StillImageObj::inner_unk_ptr(this)
+        };
+        ptr::write_unaligned(ppv, unk_out);
         S_OK
     } else if iid == IID_IStillImageW {
         let sti = StillImageObj::sti_ptr(this);
@@ -800,6 +805,33 @@ mod tests {
             assert!(AGG_ADDREF_CALLED.load(Ordering::SeqCst));
             com_call_release(sti_w);
             com_call_release(sti_w);
+
+            // Standalone (non-aggregated) COM identity: CreateInstance(NULL, IID_IUnknown)
+            // must return the same IUnknown pointer as subsequent QI(IID_IUnknown).
+            let mut unk1: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                com_call_slot(
+                    cf,
+                    3,
+                    0,
+                    &IID_IUnknown as *const Guid as u64,
+                    &mut unk1 as *mut *mut c_void as u64,
+                ),
+                S_OK
+            );
+            assert!(!unk1.is_null());
+            let mut unk2: *mut c_void = ptr::null_mut();
+            assert_eq!(com_call_qi(unk1, &IID_IUnknown, &mut unk2), S_OK);
+            assert_eq!(unk1, unk2);
+            let mut sti1: *mut c_void = ptr::null_mut();
+            assert_eq!(com_call_qi(unk1, &IID_IStillImageW, &mut sti1), S_OK);
+            let mut unk3: *mut c_void = ptr::null_mut();
+            assert_eq!(com_call_qi(sti1, &IID_IUnknown, &mut unk3), S_OK);
+            assert_eq!(unk1, unk3);
+            assert_eq!(com_call_release(unk3), 3);
+            assert_eq!(com_call_release(sti1), 2);
+            assert_eq!(com_call_release(unk2), 1);
+            assert_eq!(com_call_release(unk1), 0);
 
             // Release inner IUnknown destroys StillImageObj
             assert_eq!(com_call_release(obj), 0);
