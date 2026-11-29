@@ -76,6 +76,7 @@ const ERROR_CTX_WINSTATION_NOT_FOUND: u32 = 7022;
 pub struct SESSIONIDW {
     pub SessionId: ULONG,
     pub WinStationName: [u16; WINSTATIONNAME_LENGTH + 1],
+    pub _pad0: [u8; 2],
     pub State: u32,
 }
 const _: () = assert!(std::mem::size_of::<SESSIONIDW>() == 76);
@@ -85,17 +86,21 @@ const _: () = assert!(std::mem::size_of::<SESSIONIDW>() == 76);
 pub struct SESSIONIDA {
     pub SessionId: ULONG,
     pub WinStationName: [u8; WINSTATIONNAME_LENGTH + 1],
+    pub _pad0: [u8; 3],
     pub State: u32,
 }
 const _: () = assert!(std::mem::size_of::<SESSIONIDA>() == 44);
 
 /// `WINSTATIONINFORMATIONW` layout matching `winternl.h` (`70 + 2 pad + 4 LogonId + 1140 = 1216` bytes).
+/// Explicit `_pad*` fields eliminate implicit uninitialized padding before byte-slice serialization.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WINSTATIONINFORMATIONW {
     pub ConnectState: u32,
     pub WinStationName: [u16; WINSTATIONNAME_LENGTH + 1],
+    pub _pad0: [u8; 2],
     pub LogonId: ULONG,
+    pub _pad1: [u8; 4],
     pub ConnectTime: i64,
     pub DisconnectTime: i64,
     pub LastInputTime: i64,
@@ -103,16 +108,23 @@ pub struct WINSTATIONINFORMATIONW {
     pub Status: [u8; 1016],
     pub Domain: [u16; DOMAIN_LENGTH + 1],
     pub UserName: [u16; USERNAME_LENGTH + 1],
+    pub _pad2: [u8; 2],
     pub CurrentTime: i64,
 }
 const _: () = assert!(std::mem::size_of::<WINSTATIONINFORMATIONW>() == 1216);
+const _: () = assert!(std::mem::offset_of!(WINSTATIONINFORMATIONW, LogonId) == 72);
+const _: () = assert!(std::mem::offset_of!(WINSTATIONINFORMATIONW, ConnectTime) == 80);
+const _: () = assert!(std::mem::offset_of!(WINSTATIONINFORMATIONW, CurrentTime) == 1208);
 
+/// `WINSTATIONINFORMATIONA` layout with explicit zero-initialized `_pad*` fields (1144 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct WINSTATIONINFORMATIONA {
     pub ConnectState: u32,
     pub WinStationName: [u8; WINSTATIONNAME_LENGTH + 1],
+    pub _pad0: [u8; 3],
     pub LogonId: ULONG,
+    pub _pad1: [u8; 4],
     pub ConnectTime: i64,
     pub DisconnectTime: i64,
     pub LastInputTime: i64,
@@ -120,9 +132,13 @@ pub struct WINSTATIONINFORMATIONA {
     pub Status: [u8; 1016],
     pub Domain: [u8; DOMAIN_LENGTH + 1],
     pub UserName: [u8; USERNAME_LENGTH + 1],
+    pub _pad2: [u8; 1],
     pub CurrentTime: i64,
 }
 const _: () = assert!(std::mem::size_of::<WINSTATIONINFORMATIONA>() == 1144);
+const _: () = assert!(std::mem::offset_of!(WINSTATIONINFORMATIONA, LogonId) == 40);
+const _: () = assert!(std::mem::offset_of!(WINSTATIONINFORMATIONA, ConnectTime) == 48);
+const _: () = assert!(std::mem::offset_of!(WINSTATIONINFORMATIONA, CurrentTime) == 1136);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -480,6 +496,7 @@ pub unsafe extern "win64" fn WinStationEnumerateW(
         vec![SESSIONIDW {
             SessionId: 0,
             WinStationName: copy_wide_fixed("Console"),
+            _pad0: [0; 2],
             State: STATE_ACTIVE,
         }]
     } else {
@@ -487,11 +504,13 @@ pub unsafe extern "win64" fn WinStationEnumerateW(
             SESSIONIDW {
                 SessionId: 0,
                 WinStationName: copy_wide_fixed("Services"),
+                _pad0: [0; 2],
                 State: STATE_DISCONNECTED,
             },
             SESSIONIDW {
                 SessionId: console_id,
                 WinStationName: copy_wide_fixed("Console"),
+                _pad0: [0; 2],
                 State: STATE_ACTIVE,
             },
         ]
@@ -534,6 +553,7 @@ pub unsafe extern "win64" fn WinStationEnumerateA(
         vec![SESSIONIDA {
             SessionId: 0,
             WinStationName: copy_ansi_fixed("Console"),
+            _pad0: [0; 3],
             State: STATE_ACTIVE,
         }]
     } else {
@@ -541,11 +561,13 @@ pub unsafe extern "win64" fn WinStationEnumerateA(
             SESSIONIDA {
                 SessionId: 0,
                 WinStationName: copy_ansi_fixed("Services"),
+                _pad0: [0; 3],
                 State: STATE_DISCONNECTED,
             },
             SESSIONIDA {
                 SessionId: console_id,
                 WinStationName: copy_ansi_fixed("Console"),
+                _pad0: [0; 3],
                 State: STATE_ACTIVE,
             },
         ]
@@ -708,7 +730,9 @@ pub unsafe extern "win64" fn WinStationQueryInformationW(
             let info = WINSTATIONINFORMATIONW {
                 ConnectState: state,
                 WinStationName: copy_wide_fixed(winstation),
+                _pad0: [0; 2],
                 LogonId: sid,
+                _pad1: [0; 4],
                 ConnectTime: boot_ft,
                 DisconnectTime: 0,
                 LastInputTime: now_ft,
@@ -716,6 +740,7 @@ pub unsafe extern "win64" fn WinStationQueryInformationW(
                 Status: [0u8; 1016],
                 Domain: copy_wide_fixed(&domain),
                 UserName: copy_wide_fixed(&user),
+                _pad2: [0; 2],
                 CurrentTime: now_ft,
             };
             let bytes = std::slice::from_raw_parts(
@@ -835,7 +860,9 @@ pub unsafe extern "win64" fn WinStationQueryInformationA(
             let info = WINSTATIONINFORMATIONA {
                 ConnectState: state,
                 WinStationName: copy_ansi_fixed(winstation),
+                _pad0: [0; 3],
                 LogonId: sid,
+                _pad1: [0; 4],
                 ConnectTime: boot_ft,
                 DisconnectTime: 0,
                 LastInputTime: now_ft,
@@ -843,6 +870,7 @@ pub unsafe extern "win64" fn WinStationQueryInformationA(
                 Status: [0u8; 1016],
                 Domain: copy_ansi_fixed(&domain),
                 UserName: copy_ansi_fixed(&user),
+                _pad2: [0; 1],
                 CurrentTime: now_ft,
             };
             let bytes = std::slice::from_raw_parts(
@@ -1458,6 +1486,47 @@ mod tests {
             assert_eq!(WinStationUnRegisterConsoleNotification(SERVERNAME_CURRENT, hwnd), TRUE);
             assert_eq!(WinStationUnRegisterConsoleNotification(SERVERNAME_CURRENT, hwnd), FALSE);
             assert_eq!(get_last_error(), ERROR_NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn query_information_zeroes_explicit_padding_bytes() {
+        unsafe {
+            let mut raw_w = [0xAAu8; std::mem::size_of::<WINSTATIONINFORMATIONW>()];
+            let mut ret_w = 0u32;
+            assert_eq!(
+                WinStationQueryInformationW(
+                    SERVERNAME_CURRENT,
+                    LOGONID_CURRENT,
+                    WINSTATION_INFORMATION,
+                    raw_w.as_mut_ptr() as LPVOID,
+                    raw_w.len() as ULONG,
+                    &mut ret_w,
+                ),
+                TRUE
+            );
+            assert_eq!(ret_w as usize, raw_w.len());
+            assert_eq!(&raw_w[70..72], &[0u8; 2]);
+            assert_eq!(&raw_w[76..80], &[0u8; 4]);
+            assert_eq!(&raw_w[1206..1208], &[0u8; 2]);
+
+            let mut raw_a = [0xAAu8; std::mem::size_of::<WINSTATIONINFORMATIONA>()];
+            let mut ret_a = 0u32;
+            assert_eq!(
+                WinStationQueryInformationA(
+                    SERVERNAME_CURRENT,
+                    LOGONID_CURRENT,
+                    WINSTATION_INFORMATION,
+                    raw_a.as_mut_ptr() as LPVOID,
+                    raw_a.len() as ULONG,
+                    &mut ret_a,
+                ),
+                TRUE
+            );
+            assert_eq!(ret_a as usize, raw_a.len());
+            assert_eq!(&raw_a[37..40], &[0u8; 3]);
+            assert_eq!(&raw_a[44..48], &[0u8; 4]);
+            assert_eq!(&raw_a[1135..1136], &[0u8; 1]);
         }
     }
 }

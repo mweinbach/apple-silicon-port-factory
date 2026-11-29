@@ -21,11 +21,11 @@ use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
-    com_add_ref, com_call_add_ref, com_call_release, com_release, guid, qi_helper,
-    register_vtable_once, write_null_out, ComObj, Guid,
+    com_add_ref, com_call_add_ref, com_release, guid, qi_helper, register_vtable_once,
+    write_null_out, ComObj, ComPtr, Guid,
 };
 use crate::strings::{from_wide, to_wide_z, wcslen};
 use crate::types::*;
@@ -1862,8 +1862,8 @@ pub unsafe extern "win64" fn WSDCreateHttpAddress(pp_address: *mut *mut c_void) 
 // ---------------------------------------------------------------------------
 
 struct UdpMsgParamsState {
-    local_address: Option<usize>,
-    remote_address: Option<usize>,
+    local_address: Option<Arc<ComPtr>>,
+    remote_address: Option<Arc<ComPtr>>,
     retransmit: WSDUdpRetransmitParams,
 }
 
@@ -1877,14 +1877,8 @@ impl Drop for UdpMsgParamsInner {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.local_address.take(), st.remote_address.take())
         };
-        unsafe {
-            if let Some(p) = local {
-                com_call_release(p as *mut c_void);
-            }
-            if let Some(p) = remote {
-                com_call_release(p as *mut c_void);
-            }
-        }
+        drop(local);
+        drop(remote);
     }
 }
 
@@ -1911,15 +1905,17 @@ unsafe extern "win64" fn udp_mp_get_local_address(
     if pp_address.is_null() {
         return E_POINTER;
     }
-    let addr = {
+    let guard = {
         let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.local_address
+        st.local_address.clone()
     };
-    let Some(ptr) = addr else {
+    let Some(guard) = guard else {
         return E_ABORT;
     };
-    com_call_add_ref(ptr as *mut c_void);
-    std::ptr::write_unaligned(pp_address, ptr as *mut c_void);
+    let ptr = guard.as_ptr();
+    com_call_add_ref(ptr);
+    drop(guard);
+    std::ptr::write_unaligned(pp_address, ptr);
     S_OK
 }
 
@@ -1930,17 +1926,14 @@ unsafe extern "win64" fn udp_mp_set_local_address(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    if p_address.is_null() {
+    let Some(retained) = ComPtr::retain(p_address).map(Arc::new) else {
         return E_POINTER;
-    }
-    com_call_add_ref(p_address);
+    };
     let old = {
         let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.local_address.replace(p_address as usize)
+        st.local_address.replace(retained)
     };
-    if let Some(old_ptr) = old {
-        com_call_release(old_ptr as *mut c_void);
-    }
+    drop(old);
     S_OK
 }
 
@@ -1954,15 +1947,17 @@ unsafe extern "win64" fn udp_mp_get_remote_address(
     if pp_address.is_null() {
         return E_POINTER;
     }
-    let addr = {
+    let guard = {
         let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.remote_address
+        st.remote_address.clone()
     };
-    let Some(ptr) = addr else {
+    let Some(guard) = guard else {
         return E_ABORT;
     };
-    com_call_add_ref(ptr as *mut c_void);
-    std::ptr::write_unaligned(pp_address, ptr as *mut c_void);
+    let ptr = guard.as_ptr();
+    com_call_add_ref(ptr);
+    drop(guard);
+    std::ptr::write_unaligned(pp_address, ptr);
     S_OK
 }
 
@@ -1973,17 +1968,14 @@ unsafe extern "win64" fn udp_mp_set_remote_address(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    if p_address.is_null() {
+    let Some(retained) = ComPtr::retain(p_address).map(Arc::new) else {
         return E_POINTER;
-    }
-    com_call_add_ref(p_address);
+    };
     let old = {
         let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.remote_address.replace(p_address as usize)
+        st.remote_address.replace(retained)
     };
-    if let Some(old_ptr) = old {
-        com_call_release(old_ptr as *mut c_void);
-    }
+    drop(old);
     S_OK
 }
 
@@ -2073,12 +2065,12 @@ pub unsafe extern "win64" fn WSDCreateUdpMessageParameters(pp_tx_params: *mut *m
 
 #[derive(Default)]
 struct HttpMsgParamsState {
-    local_address: Option<usize>,
-    remote_address: Option<usize>,
+    local_address: Option<Arc<ComPtr>>,
+    remote_address: Option<Arc<ComPtr>>,
     inbound_headers: Option<Box<[u16]>>,
     outbound_headers: Option<Box<[u16]>>,
     id: Option<Box<[u16]>>,
-    context: usize,
+    context: Option<Arc<ComPtr>>,
 }
 
 struct HttpMsgParamsInner {
@@ -2087,18 +2079,17 @@ struct HttpMsgParamsInner {
 
 impl Drop for HttpMsgParamsInner {
     fn drop(&mut self) {
-        let (local, remote) = {
+        let (local, remote, context) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.local_address.take(), st.remote_address.take())
+            (
+                st.local_address.take(),
+                st.remote_address.take(),
+                st.context.take(),
+            )
         };
-        unsafe {
-            if let Some(p) = local {
-                com_call_release(p as *mut c_void);
-            }
-            if let Some(p) = remote {
-                com_call_release(p as *mut c_void);
-            }
-        }
+        drop(local);
+        drop(remote);
+        drop(context);
     }
 }
 
@@ -2125,10 +2116,17 @@ unsafe extern "win64" fn http_mp_get_local(
     if pp.is_null() {
         return E_POINTER;
     }
-    let addr = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).local_address;
-    let Some(p) = addr else { return E_ABORT; };
-    com_call_add_ref(p as *mut c_void);
-    std::ptr::write_unaligned(pp, p as *mut c_void);
+    let guard = {
+        let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.local_address.clone()
+    };
+    let Some(guard) = guard else {
+        return E_ABORT;
+    };
+    let ptr = guard.as_ptr();
+    com_call_add_ref(ptr);
+    drop(guard);
+    std::ptr::write_unaligned(pp, ptr);
     S_OK
 }
 
@@ -2139,20 +2137,14 @@ unsafe extern "win64" fn http_mp_set_local(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    if p.is_null() {
+    let Some(retained) = ComPtr::retain(p).map(Arc::new) else {
         return E_POINTER;
-    }
-    com_call_add_ref(p);
-    let old = (*this)
-        .inner
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .local_address
-        .replace(p as usize);
-    if let Some(o) = old {
-        com_call_release(o as *mut c_void);
-    }
+    };
+    let old = {
+        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.local_address.replace(retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -2166,10 +2158,17 @@ unsafe extern "win64" fn http_mp_get_remote(
     if pp.is_null() {
         return E_POINTER;
     }
-    let addr = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).remote_address;
-    let Some(p) = addr else { return E_ABORT; };
-    com_call_add_ref(p as *mut c_void);
-    std::ptr::write_unaligned(pp, p as *mut c_void);
+    let guard = {
+        let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.remote_address.clone()
+    };
+    let Some(guard) = guard else {
+        return E_ABORT;
+    };
+    let ptr = guard.as_ptr();
+    com_call_add_ref(ptr);
+    drop(guard);
+    std::ptr::write_unaligned(pp, ptr);
     S_OK
 }
 
@@ -2180,20 +2179,14 @@ unsafe extern "win64" fn http_mp_set_remote(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    if p.is_null() {
+    let Some(retained) = ComPtr::retain(p).map(Arc::new) else {
         return E_POINTER;
-    }
-    com_call_add_ref(p);
-    let old = (*this)
-        .inner
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remote_address
-        .replace(p as usize);
-    if let Some(o) = old {
-        com_call_release(o as *mut c_void);
-    }
+    };
+    let old = {
+        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.remote_address.replace(retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -2314,7 +2307,12 @@ unsafe extern "win64" fn http_mp_set_context(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).context = p_context as usize;
+    let retained = ComPtr::retain(p_context).map(Arc::new);
+    let old = {
+        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut st.context, retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -2328,8 +2326,18 @@ unsafe extern "win64" fn http_mp_get_context(
     if pp_context.is_null() {
         return E_POINTER;
     }
-    let ctx = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).context;
-    std::ptr::write_unaligned(pp_context, ctx as *mut c_void);
+    let guard = {
+        let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.context.clone()
+    };
+    if let Some(guard) = guard {
+        let ptr = guard.as_ptr();
+        com_call_add_ref(ptr);
+        drop(guard);
+        std::ptr::write_unaligned(pp_context, ptr);
+    } else {
+        write_null_out(pp_context);
+    }
     S_OK
 }
 
@@ -2337,11 +2345,14 @@ unsafe extern "win64" fn http_mp_clear(this: *mut ComObj<HttpMsgParamsInner>) ->
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.inbound_headers = None;
-    st.outbound_headers = None;
-    st.id = None;
-    st.context = 0;
+    let old_ctx = {
+        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.inbound_headers = None;
+        st.outbound_headers = None;
+        st.id = None;
+        st.context.take()
+    };
+    drop(old_ctx);
     S_OK
 }
 
@@ -2396,11 +2407,11 @@ struct PublishedRecord {
 }
 
 struct DiscoveryPublisherState {
-    xml_context: Option<usize>,
+    xml_context: Option<Arc<ComPtr>>,
     address_family: DWORD,
     started: bool,
-    sinks: Vec<usize>,
-    scope_rules: Vec<usize>,
+    sinks: Vec<Arc<ComPtr>>,
+    scope_rules: Vec<Arc<ComPtr>>,
     published: HashMap<String, PublishedRecord>,
 }
 
@@ -2418,17 +2429,9 @@ impl Drop for DiscoveryPublisherInner {
                 std::mem::take(&mut st.scope_rules),
             )
         };
-        unsafe {
-            for s in sinks {
-                com_call_release(s as *mut c_void);
-            }
-            for r in rules {
-                com_call_release(r as *mut c_void);
-            }
-            if let Some(c) = ctx {
-                com_call_release(c as *mut c_void);
-            }
-        }
+        drop(sinks);
+        drop(rules);
+        drop(ctx);
     }
 }
 
@@ -2504,12 +2507,14 @@ unsafe extern "win64" fn pub_register_sink(
     this: *mut ComObj<DiscoveryPublisherInner>,
     p_sink: *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || p_sink.is_null() {
+    if this.is_null() {
         return E_INVALIDARG;
     }
-    com_call_add_ref(p_sink);
+    let Some(retained) = ComPtr::retain(p_sink).map(Arc::new) else {
+        return E_INVALIDARG;
+    };
     let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.sinks.push(p_sink as usize);
+    st.sinks.push(retained);
     st.started = true;
     S_OK
 }
@@ -2523,15 +2528,14 @@ unsafe extern "win64" fn pub_unregister_sink(
     }
     let removed = {
         let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = st.sinks.iter().position(|&s| s == p_sink as usize) {
-            st.sinks.remove(pos);
-            true
+        if let Some(pos) = st.sinks.iter().position(|s| s.as_ptr() == p_sink) {
+            Some(st.sinks.remove(pos))
         } else {
-            false
+            None
         }
     };
-    if removed {
-        com_call_release(p_sink);
+    if removed.is_some() {
+        drop(removed);
         S_OK
     } else {
         E_FAIL
@@ -2788,12 +2792,14 @@ unsafe extern "win64" fn pub_register_scope_rule(
     this: *mut ComObj<DiscoveryPublisherInner>,
     p_rule: *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || p_rule.is_null() {
+    if this.is_null() {
         return E_INVALIDARG;
     }
-    com_call_add_ref(p_rule);
+    let Some(retained) = ComPtr::retain(p_rule).map(Arc::new) else {
+        return E_INVALIDARG;
+    };
     let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.scope_rules.push(p_rule as usize);
+    st.scope_rules.push(retained);
     S_OK
 }
 
@@ -2806,15 +2812,14 @@ unsafe extern "win64" fn pub_unregister_scope_rule(
     }
     let removed = {
         let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = st.scope_rules.iter().position(|&r| r == p_rule as usize) {
-            st.scope_rules.remove(pos);
-            true
+        if let Some(pos) = st.scope_rules.iter().position(|r| r.as_ptr() == p_rule) {
+            Some(st.scope_rules.remove(pos))
         } else {
-            false
+            None
         }
     };
-    if removed {
-        com_call_release(p_rule);
+    if removed.is_some() {
+        drop(removed);
         S_OK
     } else {
         E_FAIL
@@ -2828,10 +2833,15 @@ unsafe extern "win64" fn pub_get_xml_context(
     if this.is_null() || pp_context.is_null() {
         return E_INVALIDARG;
     }
-    let ctx = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).xml_context;
-    if let Some(p) = ctx {
-        com_call_add_ref(p as *mut c_void);
-        std::ptr::write_unaligned(pp_context, p as *mut c_void);
+    let guard = {
+        let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.xml_context.clone()
+    };
+    if let Some(guard) = guard {
+        let ptr = guard.as_ptr();
+        com_call_add_ref(ptr);
+        drop(guard);
+        std::ptr::write_unaligned(pp_context, ptr);
     } else {
         write_null_out(pp_context);
     }
@@ -2876,17 +2886,18 @@ pub unsafe extern "win64" fn WSDCreateDiscoveryPublisher(
         if hr < 0 {
             return hr;
         }
-        created
+        ComPtr::from_raw(created).map(Arc::new)
     } else {
-        com_call_add_ref(p_context);
-        p_context
+        ComPtr::retain(p_context).map(Arc::new)
     };
-    register_default_wsd_namespaces(ctx);
+    if let Some(ref c) = ctx {
+        register_default_wsd_namespaces(c.as_ptr());
+    }
     let obj = ComObj::new(
         publisher_vtbl(),
         DiscoveryPublisherInner {
             state: Mutex::new(DiscoveryPublisherState {
-                xml_context: Some(ctx as usize),
+                xml_context: ctx,
                 address_family: 0,
                 started: false,
                 sinks: Vec::new(),
@@ -2914,9 +2925,9 @@ pub unsafe extern "win64" fn WSDCreateDiscoveryPublisher2(
 // --- IWSDiscoveryProvider COM object ---
 
 struct DiscoveryProviderState {
-    xml_context: Option<usize>,
+    xml_context: Option<Arc<ComPtr>>,
     address_family: DWORD,
-    sink: Option<usize>,
+    sink: Option<Arc<ComPtr>>,
 }
 
 struct DiscoveryProviderInner {
@@ -2929,14 +2940,8 @@ impl Drop for DiscoveryProviderInner {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (st.xml_context.take(), st.sink.take())
         };
-        unsafe {
-            if let Some(s) = sink {
-                com_call_release(s as *mut c_void);
-            }
-            if let Some(c) = ctx {
-                com_call_release(c as *mut c_void);
-            }
-        }
+        drop(sink);
+        drop(ctx);
     }
 }
 
@@ -2974,17 +2979,17 @@ unsafe extern "win64" fn prov_attach(
     this: *mut ComObj<DiscoveryProviderInner>,
     p_sink: *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || p_sink.is_null() {
+    if this.is_null() {
         return E_INVALIDARG;
     }
-    com_call_add_ref(p_sink);
+    let Some(retained) = ComPtr::retain(p_sink).map(Arc::new) else {
+        return E_INVALIDARG;
+    };
     let old = {
         let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.sink.replace(p_sink as usize)
+        st.sink.replace(retained)
     };
-    if let Some(o) = old {
-        com_call_release(o as *mut c_void);
-    }
+    drop(old);
     S_OK
 }
 
@@ -2996,9 +3001,7 @@ unsafe extern "win64" fn prov_detach(this: *mut ComObj<DiscoveryProviderInner>) 
         let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.sink.take()
     };
-    if let Some(o) = old {
-        com_call_release(o as *mut c_void);
-    }
+    drop(old);
     S_OK
 }
 
@@ -3055,10 +3058,15 @@ unsafe extern "win64" fn prov_get_xml_context(
     if this.is_null() || pp_context.is_null() {
         return E_INVALIDARG;
     }
-    let ctx = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).xml_context;
-    if let Some(p) = ctx {
-        com_call_add_ref(p as *mut c_void);
-        std::ptr::write_unaligned(pp_context, p as *mut c_void);
+    let guard = {
+        let st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.xml_context.clone()
+    };
+    if let Some(guard) = guard {
+        let ptr = guard.as_ptr();
+        com_call_add_ref(ptr);
+        drop(guard);
+        std::ptr::write_unaligned(pp_context, ptr);
     } else {
         write_null_out(pp_context);
     }
@@ -3097,17 +3105,18 @@ pub unsafe extern "win64" fn WSDCreateDiscoveryProvider(
         if hr < 0 {
             return hr;
         }
-        created
+        ComPtr::from_raw(created).map(Arc::new)
     } else {
-        com_call_add_ref(p_context);
-        p_context
+        ComPtr::retain(p_context).map(Arc::new)
     };
-    register_default_wsd_namespaces(ctx);
+    if let Some(ref c) = ctx {
+        register_default_wsd_namespaces(c.as_ptr());
+    }
     let obj = ComObj::new(
         provider_vtbl(),
         DiscoveryProviderInner {
             state: Mutex::new(DiscoveryProviderState {
-                xml_context: Some(ctx as usize),
+                xml_context: ctx,
                 address_family: 0,
                 sink: None,
             }),
@@ -3136,7 +3145,7 @@ pub unsafe extern "win64" fn WSDCreateDiscoveryProvider2(
 struct DeviceProxyState {
     device_id: String,
     local_id: String,
-    xml_context: Option<usize>,
+    xml_context: Option<Arc<ComPtr>>,
 }
 
 struct DeviceProxyInner {
@@ -3151,9 +3160,7 @@ impl Drop for DeviceProxyInner {
             .unwrap_or_else(|e| e.into_inner())
             .xml_context
             .take();
-        if let Some(c) = ctx {
-            unsafe { com_call_release(c as *mut c_void) };
-        }
+        drop(ctx);
     }
 }
 
@@ -3176,22 +3183,18 @@ unsafe extern "win64" fn dproxy_init(
     if this.is_null() || psz_device_id.is_null() || psz_local_id.is_null() {
         return E_INVALIDARG;
     }
-    if !p_context.is_null() {
-        com_call_add_ref(p_context);
-    }
+    let retained_ctx = ComPtr::retain(p_context).map(Arc::new);
     let old_ctx = {
         let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.device_id = from_wide(psz_device_id);
         st.local_id = from_wide(psz_local_id);
-        if !p_context.is_null() {
-            st.xml_context.replace(p_context as usize)
+        if let Some(new_ctx) = retained_ctx {
+            st.xml_context.replace(new_ctx)
         } else {
             None
         }
     };
-    if let Some(old) = old_ctx {
-        com_call_release(old as *mut c_void);
-    }
+    drop(old_ctx);
     S_OK
 }
 
@@ -3313,10 +3316,9 @@ pub unsafe extern "win64" fn WSDCreateDeviceProxy(
         if hr < 0 {
             return hr;
         }
-        created
+        ComPtr::from_raw(created).map(Arc::new)
     } else {
-        com_call_add_ref(p_context);
-        p_context
+        ComPtr::retain(p_context).map(Arc::new)
     };
     let obj = ComObj::new(
         device_proxy_vtbl(),
@@ -3324,7 +3326,7 @@ pub unsafe extern "win64" fn WSDCreateDeviceProxy(
             state: Mutex::new(DeviceProxyState {
                 device_id: dev_id,
                 local_id: loc_id,
-                xml_context: Some(ctx as usize),
+                xml_context: ctx,
             }),
         },
     );
@@ -3360,9 +3362,10 @@ pub unsafe extern "win64" fn WSDCreateDeviceProxyAdvanced(
 
 struct DeviceHostState {
     local_id: String,
-    xml_context: Option<usize>,
+    xml_context: Option<Arc<ComPtr>>,
+    host_addresses: Vec<Arc<ComPtr>>,
     started: bool,
-    services: HashMap<String, usize>,
+    services: HashMap<String, Arc<ComPtr>>,
 }
 
 struct DeviceHostInner {
@@ -3371,18 +3374,17 @@ struct DeviceHostInner {
 
 impl Drop for DeviceHostInner {
     fn drop(&mut self) {
-        let (ctx, svcs) = {
+        let (ctx, addrs, svcs) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.xml_context.take(), std::mem::take(&mut st.services))
+            (
+                st.xml_context.take(),
+                std::mem::take(&mut st.host_addresses),
+                std::mem::take(&mut st.services),
+            )
         };
-        unsafe {
-            for (_, p) in svcs {
-                com_call_release(p as *mut c_void);
-            }
-            if let Some(c) = ctx {
-                com_call_release(c as *mut c_void);
-            }
-        }
+        drop(svcs);
+        drop(addrs);
+        drop(ctx);
     }
 }
 
@@ -3394,15 +3396,50 @@ unsafe extern "win64" fn dhost_qi(
     qi_helper(this, riid, ppv, &[IID_IWSDDeviceHost])
 }
 
+/// `IWSDDeviceHost::Init(LPCWSTR pszLocalId, IWSDXMLContext *pContext, IWSDAddress **ppHostAddresses, DWORD dwHostAddressCount)` (wsdhost.idl).
 unsafe extern "win64" fn dhost_init(
     this: *mut ComObj<DeviceHostInner>,
     psz_local_id: LPCWSTR,
-    _dw_host_address_count: DWORD,
+    p_context: *mut c_void,
+    pp_host_addresses: *const *mut c_void,
+    dw_host_address_count: DWORD,
 ) -> HRESULT {
     if this.is_null() || psz_local_id.is_null() {
         return E_INVALIDARG;
     }
-    (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).local_id = from_wide(psz_local_id);
+    let loc_id = from_wide(psz_local_id);
+    if loc_id.is_empty() {
+        return E_INVALIDARG;
+    }
+    if dw_host_address_count > 0 && pp_host_addresses.is_null() {
+        return E_INVALIDARG;
+    }
+    if dw_host_address_count > 1024 {
+        return E_INVALIDARG;
+    }
+    let mut new_addrs = Vec::with_capacity(dw_host_address_count as usize);
+    for i in 0..dw_host_address_count as usize {
+        let addr_ptr = std::ptr::read_unaligned(pp_host_addresses.add(i));
+        let Some(retained) = ComPtr::retain(addr_ptr).map(Arc::new) else {
+            drop(new_addrs);
+            return E_INVALIDARG;
+        };
+        new_addrs.push(retained);
+    }
+    let retained_ctx = ComPtr::retain(p_context).map(Arc::new);
+    let (old_ctx, old_addrs) = {
+        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.local_id = loc_id;
+        let prev_addrs = std::mem::replace(&mut st.host_addresses, new_addrs);
+        let prev_ctx = if let Some(new_ctx) = retained_ctx {
+            st.xml_context.replace(new_ctx)
+        } else {
+            None
+        };
+        (prev_ctx, prev_addrs)
+    };
+    drop(old_addrs);
+    drop(old_ctx);
     S_OK
 }
 
@@ -3436,9 +3473,7 @@ unsafe extern "win64" fn dhost_terminate(this: *mut ComObj<DeviceHostInner>) -> 
         st.started = false;
         std::mem::take(&mut st.services)
     };
-    for (_, p) in svcs {
-        com_call_release(p as *mut c_void);
-    }
+    drop(svcs);
     S_OK
 }
 
@@ -3470,21 +3505,18 @@ unsafe extern "win64" fn dhost_register_service(
     psz_service_id: LPCWSTR,
     p_service: *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || psz_service_id.is_null() || p_service.is_null() {
+    if this.is_null() || psz_service_id.is_null() {
         return E_INVALIDARG;
     }
+    let Some(retained) = ComPtr::retain(p_service).map(Arc::new) else {
+        return E_INVALIDARG;
+    };
     let id = from_wide(psz_service_id);
-    com_call_add_ref(p_service);
-    let old = (*this)
-        .inner
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .services
-        .insert(id, p_service as usize);
-    if let Some(o) = old {
-        com_call_release(o as *mut c_void);
-    }
+    let old = {
+        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.services.insert(id, retained)
+    };
+    drop(old);
     S_OK
 }
 
@@ -3496,15 +3528,12 @@ unsafe extern "win64" fn dhost_retire_service(
         return E_INVALIDARG;
     }
     let id = from_wide(psz_service_id);
-    let old = (*this)
-        .inner
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .services
-        .remove(&id);
-    if let Some(o) = old {
-        com_call_release(o as *mut c_void);
+    let old = {
+        let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.services.remove(&id)
+    };
+    if old.is_some() {
+        drop(old);
         S_OK
     } else {
         E_FAIL
@@ -3604,17 +3633,17 @@ pub unsafe extern "win64" fn WSDCreateDeviceHost(
         if hr < 0 {
             return hr;
         }
-        created
+        ComPtr::from_raw(created).map(Arc::new)
     } else {
-        com_call_add_ref(p_context);
-        p_context
+        ComPtr::retain(p_context).map(Arc::new)
     };
     let obj = ComObj::new(
         device_host_vtbl(),
         DeviceHostInner {
             state: Mutex::new(DeviceHostState {
                 local_id: loc_id,
-                xml_context: Some(ctx as usize),
+                xml_context: ctx,
+                host_addresses: Vec::new(),
                 started: false,
                 services: HashMap::new(),
             }),
@@ -3640,11 +3669,37 @@ pub unsafe extern "win64" fn WSDCreateDeviceHost2(
 pub unsafe extern "win64" fn WSDCreateDeviceHostAdvanced(
     psz_local_id: LPCWSTR,
     p_context: *mut c_void,
-    _pp_host_addresses: *const *mut c_void,
-    _dw_host_address_count: DWORD,
+    pp_host_addresses: *const *mut c_void,
+    dw_host_address_count: DWORD,
     pp_device_host: *mut *mut c_void,
 ) -> HRESULT {
-    WSDCreateDeviceHost(psz_local_id, p_context, pp_device_host)
+    if pp_device_host.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(pp_device_host);
+    if (dw_host_address_count > 0 && pp_host_addresses.is_null()) || dw_host_address_count > 1024 {
+        return E_INVALIDARG;
+    }
+    let mut host: *mut c_void = std::ptr::null_mut();
+    let hr = WSDCreateDeviceHost(psz_local_id, p_context, &mut host);
+    if hr < 0 {
+        return hr;
+    }
+    if dw_host_address_count > 0 {
+        let init_hr = dhost_init(
+            host as *mut ComObj<DeviceHostInner>,
+            psz_local_id,
+            p_context,
+            pp_host_addresses,
+            dw_host_address_count,
+        );
+        if init_hr < 0 {
+            ComObj::release(host as *mut ComObj<DeviceHostInner>);
+            return init_hr;
+        }
+    }
+    std::ptr::write_unaligned(pp_device_host, host);
+    S_OK
 }
 
 // ---------------------------------------------------------------------------
@@ -3985,10 +4040,20 @@ pub unsafe extern "win64" fn WSDSetConfigurationOption(
             S_OK
         }
         WSDAPI_OPTION_TRACE_XML_TO_FILE => {
-            if cb_in_buffer < 2 {
+            if cb_in_buffer < 2 || (cb_in_buffer as usize) > (WSD_MAX_TEXT_LENGTH + 1) * 2 {
                 return E_INVALIDARG;
             }
-            cfg.trace_xml_to_file = from_wide(p_void as LPCWSTR);
+            let max_units = (cb_in_buffer as usize) / 2;
+            let src = p_void as *const u16;
+            let mut units = Vec::with_capacity(max_units);
+            for i in 0..max_units {
+                let u = std::ptr::read_unaligned(src.add(i));
+                if u == 0 {
+                    break;
+                }
+                units.push(u);
+            }
+            cfg.trace_xml_to_file = String::from_utf16_lossy(&units);
             S_OK
         }
         _ => E_INVALIDARG,
@@ -4008,8 +4073,11 @@ pub unsafe extern "win64" fn WSDUriEncode(
     if !cch_dest_out.is_null() {
         std::ptr::write_unaligned(cch_dest_out, 0);
     }
-    if source.is_null() {
+    if source.is_null() || cch_source == 0 {
         return E_INVALIDARG;
+    }
+    if (cch_source as usize) > WSD_MAX_TEXT_LENGTH {
+        return E_FAIL;
     }
     let mut units = Vec::with_capacity(cch_source as usize);
     for i in 0..cch_source as usize {
@@ -4053,8 +4121,11 @@ pub unsafe extern "win64" fn WSDUriDecode(
     if !cch_dest_out.is_null() {
         std::ptr::write_unaligned(cch_dest_out, 0);
     }
-    if source.is_null() {
+    if source.is_null() || cch_source == 0 {
         return E_INVALIDARG;
+    }
+    if (cch_source as usize) > WSD_MAX_TEXT_LENGTH {
+        return E_FAIL;
     }
     let mut units = Vec::with_capacity(cch_source as usize);
     for i in 0..cch_source as usize {
@@ -4069,7 +4140,10 @@ pub unsafe extern "win64" fn WSDUriDecode(
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return E_INVALIDARG;
+            }
             let h1 = (bytes[i + 1] as char).to_digit(16);
             let h2 = (bytes[i + 2] as char).to_digit(16);
             if let (Some(a), Some(b)) = (h1, h2) {
@@ -4277,7 +4351,7 @@ pub unsafe extern "win64" fn WSDCancelNetworkChangeNotify(_h_handle: HANDLE) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::com::{com_call_qi, com_call_slot};
+    use crate::com::{com_call_qi, com_call_release, com_call_slot};
 
     #[test]
     fn exports_present_in_wsdapi_table() {
@@ -4593,6 +4667,196 @@ mod tests {
                 S_OK
             );
             assert_eq!(max_sz, 65_536);
+        }
+    }
+
+    #[test]
+    fn http_message_parameters_context_refcounting_and_clear() {
+        unsafe {
+            let mut mp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WSDCreateHttpMessageParameters(&mut mp), S_OK);
+            let mut ctx: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WSDXMLCreateContext(&mut ctx), S_OK);
+            let ctx_obj = ctx as *mut ComObj<XmlContextInner>;
+            assert_eq!(ComObj::ref_count(ctx_obj), 1);
+
+            // SetContext retains IUnknown* (+1 -> 2)
+            assert_eq!(com_call_slot(mp, 14, ctx as u64, 0, 0), S_OK);
+            assert_eq!(ComObj::ref_count(ctx_obj), 2);
+
+            // GetContext AddRefs for caller (+1 -> 3)
+            let mut got: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(mp, 15, (&mut got as *mut _) as u64, 0, 0), S_OK);
+            assert_eq!(got, ctx);
+            assert_eq!(ComObj::ref_count(ctx_obj), 3);
+            assert_eq!(com_call_release(got), 2);
+
+            // Clear releases stored context (-1 -> 1) and resets GetContext to NULL
+            assert_eq!(com_call_slot(mp, 16, 0, 0, 0), S_OK);
+            assert_eq!(ComObj::ref_count(ctx_obj), 1);
+            got = 0x1234usize as *mut c_void;
+            assert_eq!(com_call_slot(mp, 15, (&mut got as *mut _) as u64, 0, 0), S_OK);
+            assert!(got.is_null());
+
+            // SetContext again and Drop mp -> releases stored context back to 1
+            assert_eq!(com_call_slot(mp, 14, ctx as u64, 0, 0), S_OK);
+            assert_eq!(ComObj::ref_count(ctx_obj), 2);
+            assert_eq!(com_call_release(mp), 0);
+            assert_eq!(ComObj::ref_count(ctx_obj), 1);
+            assert_eq!(com_call_release(ctx), 0);
+        }
+    }
+
+    #[test]
+    fn concurrent_message_parameters_get_set_safe() {
+        unsafe {
+            let mut mp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WSDCreateUdpMessageParameters(&mut mp), S_OK);
+            let mut a1: *mut c_void = std::ptr::null_mut();
+            let mut a2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WSDCreateUdpAddress(&mut a1), S_OK);
+            assert_eq!(WSDCreateUdpAddress(&mut a2), S_OK);
+            assert_eq!(com_call_slot(mp, 4, a1 as u64, 0, 0), S_OK);
+
+            let mp_addr = mp as usize;
+            let a1_addr = a1 as usize;
+            let a2_addr = a2 as usize;
+
+            let setter = std::thread::spawn(move || {
+                for i in 0..500 {
+                    let target = if i % 2 == 0 { a1_addr } else { a2_addr };
+                    assert_eq!(com_call_slot(mp_addr as *mut c_void, 4, target as u64, 0, 0), S_OK);
+                }
+            });
+            let getter = std::thread::spawn(move || {
+                for _ in 0..500 {
+                    let mut out: *mut c_void = std::ptr::null_mut();
+                    let hr = com_call_slot(
+                        mp_addr as *mut c_void,
+                        3,
+                        (&mut out as *mut _) as u64,
+                        0,
+                        0,
+                    );
+                    assert_eq!(hr, S_OK);
+                    assert!(!out.is_null());
+                    com_call_release(out);
+                }
+            });
+            setter.join().unwrap();
+            getter.join().unwrap();
+
+            assert_eq!(com_call_release(mp), 0);
+            assert_eq!(com_call_release(a1), 0);
+            assert_eq!(com_call_release(a2), 0);
+        }
+    }
+
+    #[test]
+    fn device_host_init_abi_retains_context_and_addresses() {
+        unsafe {
+            let local_w = to_wide_z("urn:uuid:host-init-test");
+            let mut host: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WSDCreateDeviceHost(local_w.as_ptr(), std::ptr::null_mut(), &mut host), S_OK);
+
+            let mut ctx: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WSDXMLCreateContext(&mut ctx), S_OK);
+            let ctx_obj = ctx as *mut ComObj<XmlContextInner>;
+
+            let mut addr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WSDCreateHttpAddress(&mut addr), S_OK);
+            let addr_obj = addr as *mut ComObj<HttpAddrInner>;
+
+            // Invalid: nonzero count with null ppHostAddresses
+            let hr_bad = crate::com::com_call_slot_raw(
+                host,
+                3,
+                &[local_w.as_ptr() as u64, ctx as u64, 0, 1],
+            )
+            .unwrap() as HRESULT;
+            assert_eq!(hr_bad, E_INVALIDARG);
+            assert_eq!(ComObj::ref_count(ctx_obj), 1);
+
+            // Valid 5-arg IWSDDeviceHost::Init(this, localId, pContext, ppHostAddresses, count)
+            let addrs = [addr];
+            let hr_ok = crate::com::com_call_slot_raw(
+                host,
+                3,
+                &[
+                    local_w.as_ptr() as u64,
+                    ctx as u64,
+                    addrs.as_ptr() as u64,
+                    1,
+                ],
+            )
+            .unwrap() as HRESULT;
+            assert_eq!(hr_ok, S_OK);
+            assert_eq!(ComObj::ref_count(ctx_obj), 2);
+            assert_eq!(ComObj::ref_count(addr_obj), 2);
+
+            assert_eq!(com_call_release(host), 0);
+            assert_eq!(ComObj::ref_count(ctx_obj), 1);
+            assert_eq!(ComObj::ref_count(addr_obj), 1);
+            assert_eq!(com_call_release(ctx), 0);
+            assert_eq!(com_call_release(addr), 0);
+        }
+    }
+
+    #[test]
+    fn uri_codec_bounds_truncated_escapes_and_trace_file_option() {
+        unsafe {
+            let src = to_wide_z("abc");
+            let mut out: LPWSTR = std::ptr::null_mut();
+            let mut out_len = 0u32;
+
+            // Zero length -> E_INVALIDARG; huge length -> E_FAIL (no OOM abort!)
+            assert_eq!(WSDUriEncode(src.as_ptr(), 0, &mut out, &mut out_len), E_INVALIDARG);
+            assert_eq!(WSDUriEncode(src.as_ptr(), u32::MAX, &mut out, &mut out_len), E_FAIL);
+            assert_eq!(WSDUriDecode(src.as_ptr(), 0, &mut out, &mut out_len), E_INVALIDARG);
+            assert_eq!(WSDUriDecode(src.as_ptr(), u32::MAX, &mut out, &mut out_len), E_FAIL);
+
+            // Truncated trailing '%' and '%A' must return E_INVALIDARG
+            let trunc1 = to_wide_z("foo%");
+            assert_eq!(
+                WSDUriDecode(trunc1.as_ptr(), (trunc1.len() - 1) as u32, &mut out, &mut out_len),
+                E_INVALIDARG
+            );
+            let trunc2 = to_wide_z("foo%2");
+            assert_eq!(
+                WSDUriDecode(trunc2.as_ptr(), (trunc2.len() - 1) as u32, &mut out, &mut out_len),
+                E_INVALIDARG
+            );
+
+            // WSDAPI_OPTION_TRACE_XML_TO_FILE must strictly honor cb_in_buffer without overreading
+            let non_nul: [u16; 4] = [b'A' as u16, b'B' as u16, b'C' as u16, b'D' as u16];
+            assert_eq!(
+                WSDSetConfigurationOption(
+                    WSDAPI_OPTION_TRACE_XML_TO_FILE,
+                    non_nul.as_ptr() as *const c_void,
+                    4, // only 2 UTF-16 chars ("AB")
+                ),
+                S_OK
+            );
+            let mut read_back = [0u16; 16];
+            assert_eq!(
+                WSDGetConfigurationOption(
+                    WSDAPI_OPTION_TRACE_XML_TO_FILE,
+                    read_back.as_mut_ptr() as *mut c_void,
+                    32,
+                ),
+                S_OK
+            );
+            assert_eq!(from_wide(read_back.as_ptr()), "AB");
+
+            // Oversized cb_in_buffer rejected
+            assert_eq!(
+                WSDSetConfigurationOption(
+                    WSDAPI_OPTION_TRACE_XML_TO_FILE,
+                    non_nul.as_ptr() as *const c_void,
+                    u32::MAX,
+                ),
+                E_INVALIDARG
+            );
         }
     }
 }

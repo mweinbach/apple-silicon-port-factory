@@ -218,14 +218,14 @@ impl PerfRegistry {
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
                 continue;
             }
-            if line == "[Counters]" {
-                section = "counters";
-                continue;
-            } else if line == "[Help]" {
-                section = "help";
-                continue;
-            } else if line == "[Trusted]" {
-                section = "trusted";
+            if let Some(hdr) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                section = match hdr.trim() {
+                    "Counters" => "counters",
+                    "Help" => "help",
+                    "Trusted" => "trusted",
+                    "Services" => "services",
+                    _ => "",
+                };
                 continue;
             }
             match section {
@@ -248,14 +248,14 @@ impl PerfRegistry {
                 "trusted" => {
                     new_trusted.insert(line.to_ascii_lowercase());
                 }
-                _ => {}
+                "services" | _ => {}
             }
         }
 
         if !new_counters.is_empty() {
             self.counter_text = new_counters;
             self.help_text = new_help;
-            self.next_index = max_idx + (max_idx % 2);
+            self.next_index = max_idx.saturating_add(max_idx % 2);
         }
         for t in new_trusted {
             self.trusted_services.insert(t);
@@ -677,5 +677,32 @@ mod tests {
 
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
+    }
+
+    #[test]
+    fn restore_backup_does_not_corrupt_trusted_services_or_overflow() {
+        let mut reg = PerfRegistry::new();
+        reg.trusted_services.insert("legitsvc".to_string());
+        reg.install_from_ini_or_name("SampleDriver.ini");
+
+        let backup = reg.serialize_backup(Some("roundtrip check"));
+        assert!(backup.contains("[Trusted]"));
+        assert!(backup.contains("[Services]"));
+
+        let mut restored = PerfRegistry::new();
+        restored.restore_backup(&backup);
+        assert_eq!(restored.trusted_services.len(), 1);
+        assert!(restored.trusted_services.contains("legitsvc"));
+        assert!(!restored.trusted_services.contains("[services]"));
+        assert!(restored
+            .trusted_services
+            .iter()
+            .all(|s| !s.contains('=')));
+
+        // Boundary check: u32::MAX counter index must saturate instead of panicking
+        let edge_backup = "[Counters]\n4294967295=MaxCounter\n[UnknownSection]\nShouldIgnore\n";
+        restored.restore_backup(edge_backup);
+        assert_eq!(restored.next_index, u32::MAX);
+        assert!(!restored.trusted_services.contains("shouldignore"));
     }
 }
