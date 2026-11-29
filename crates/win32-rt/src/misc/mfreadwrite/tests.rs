@@ -1873,3 +1873,213 @@ fn avi_videotoolbox_h264_and_hevc_emit_annex_b_with_inline_param_sets() {
         );
     }
 }
+
+#[test]
+fn mp4_aac_audiotoolbox_preserves_timestamp_discontinuity() {
+    unsafe {
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("aac_gap.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let a_out = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        let mut a_idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, a_out as u64, (&mut a_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(a_out);
+
+        let a_in = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        assert_eq!(com_call_slot(sw, 4, a_idx as u64, a_in as u64, 0), S_OK);
+        com_call_release(a_in);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        // Segment 1: 2048 stereo PCM frames (~42.67ms) at t = 0.
+        let seg1 = fill_pcm16_sine(48_000, 2, 2048);
+        let s1 = make_sample_1d(&seg1, 0, 426_666, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s1 as u64, 0), S_OK);
+        com_call_release(s1);
+
+        // Segment 2: 2048 stereo PCM frames resuming after a 1-second pause (t = 1.042666s).
+        let seg2 = fill_pcm16_sine(48_000, 2, 2048);
+        let s2 = make_sample_1d(&seg2, 10_426_666, 426_666, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s2 as u64, 0), S_OK);
+        com_call_release(s2);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        let top = parse_mp4_boxes(&st.data);
+        let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+        let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+        let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+        let mdhd = find_box(&mdia, b"mdhd").unwrap();
+        let mdhd_dur = u32::from_be_bytes(mdhd.payload[16..20].try_into().unwrap());
+        assert!(
+            mdhd_dur >= 48_000,
+            "AAC track mdhd duration ({mdhd_dur} ticks @ 48kHz) must include the 1s discontinuity"
+        );
+        let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+        let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+        let stts = find_box(&stbl, b"stts").unwrap();
+        let entry_cnt = u32::from_be_bytes(stts.payload[4..8].try_into().unwrap()) as usize;
+        let max_delta = (0..entry_cnt)
+            .map(|i| u32::from_be_bytes(stts.payload[12 + i * 8..16 + i * 8].try_into().unwrap()))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_delta >= 35_000,
+            "stts max delta ({max_delta}) must reflect the 1-second audio pause"
+        );
+    }
+}
+
+#[test]
+fn avi_raw_rgb32_restores_bottom_up_row_order_from_2d_and_1d_buffers() {
+    use super::MF_MT_DEFAULT_STRIDE;
+    use crate::types::FALSE;
+
+    const TOP_PIXEL: [u8; 4] = [0x00, 0x00, 0xFF, 0xFF]; // Red (BGRA)
+    const BOT_PIXEL: [u8; 4] = [0xFF, 0x00, 0x00, 0xFF]; // Blue (BGRA)
+    let top_row: Vec<u8> = [TOP_PIXEL, TOP_PIXEL].concat();
+    let bot_row: Vec<u8> = [BOT_PIXEL, BOT_PIXEL].concat();
+    // Positive biHeight BI_RGB expects bottom row first, top row second.
+    let expected_bottom_up: Vec<u8> = [bot_row.as_slice(), top_row.as_slice()].concat();
+
+    fn extract_all_00dc_chunks(avi: &[u8]) -> Vec<&[u8]> {
+        let movi_pos = avi.windows(4).position(|w| w == b"movi").unwrap();
+        let movi_size =
+            u32::from_le_bytes(avi[movi_pos - 4..movi_pos].try_into().unwrap()) as usize;
+        let end = (movi_pos + movi_size).min(avi.len());
+        let mut pos = movi_pos + 4;
+        let mut out = Vec::new();
+        while pos + 8 <= end {
+            let tag = &avi[pos..pos + 4];
+            let sz = u32::from_le_bytes(avi[pos + 4..pos + 8].try_into().unwrap()) as usize;
+            if tag == b"00dc" {
+                out.push(&avi[pos + 8..pos + 8 + sz]);
+            }
+            pos += 8 + sz + (sz & 1);
+        }
+        out
+    }
+
+    unsafe {
+        let make_2d_sample = |bottom_up: i32, pts: i64| -> *mut c_void {
+            let mut sample: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateSample(&mut sample), S_OK);
+            let mut buf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreate2DMediaBuffer(2, 2, 21, bottom_up, &mut buf), S_OK);
+            let mut buf2d: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_qi(buf, &crate::misc::mfplat::IID_IMF2DBuffer, &mut buf2d),
+                S_OK
+            );
+            let mut scan0: *mut u8 = std::ptr::null_mut();
+            let mut pitch: i32 = 0;
+            assert_eq!(
+                com_call_slot(
+                    buf2d,
+                    3,
+                    (&mut scan0 as *mut *mut u8) as u64,
+                    (&mut pitch as *mut i32) as u64,
+                    0,
+                ),
+                S_OK
+            );
+            // Lock2D always points scan0 at logical top row (row 0) and scan0 + pitch at row 1.
+            std::ptr::copy_nonoverlapping(top_row.as_ptr(), scan0, 8);
+            std::ptr::copy_nonoverlapping(bot_row.as_ptr(), scan0.offset(pitch as isize), 8);
+            assert_eq!(com_call_slot(buf2d, 4, 0, 0, 0), S_OK);
+            com_call_release(buf2d);
+            assert_eq!(com_call_slot(sample, 42, buf as u64, 0, 0), S_OK);
+            com_call_release(buf);
+            assert_eq!(com_call_slot(sample, 36, pts as u64, 0, 0), S_OK);
+            sample
+        };
+
+        // Writer 1: default top-down 1D + bottom-up 2D + top-down 2D.
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("raw_rgb_order.avi");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let v_mt = make_video_mt(&MFVideoFormat_RGB32, 2, 2, 30, 0);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, v_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(v_mt);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        // Frame 0: bottom-up IMF2DBuffer (negative pitch -8)
+        let f0 = make_2d_sample(TRUE, 0);
+        assert_eq!(com_call_slot(sw, 6, 0, f0 as u64, 0), S_OK);
+        com_call_release(f0);
+        // Frame 1: top-down IMF2DBuffer (positive pitch +8)
+        let f1 = make_2d_sample(FALSE, 333_333);
+        assert_eq!(com_call_slot(sw, 6, 0, f1 as u64, 0), S_OK);
+        com_call_release(f1);
+        // Frame 2: top-down 1D buffer (top row first in memory)
+        let top_down_1d: Vec<u8> = [top_row.as_slice(), bot_row.as_slice()].concat();
+        let f2 = make_sample_1d(&top_down_1d, 666_666, 333_333, true);
+        assert_eq!(com_call_slot(sw, 6, 0, f2 as u64, 0), S_OK);
+        com_call_release(f2);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        let strf_pos = st.data.windows(4).position(|w| w == b"strf").unwrap();
+        let bi_height =
+            i32::from_le_bytes(st.data[strf_pos + 16..strf_pos + 20].try_into().unwrap());
+        assert_eq!(bi_height, 2, "AVI BI_RGB declares positive biHeight (bottom-up)");
+        let chunks = extract_all_00dc_chunks(&st.data);
+        assert_eq!(chunks.len(), 3);
+        for (i, ch) in chunks.iter().enumerate() {
+            assert_eq!(
+                *ch,
+                expected_bottom_up.as_slice(),
+                "AVI RGB32 frame {i} must be bottom-up to match positive biHeight"
+            );
+        }
+
+        // Writer 2: bottom-up 1D buffer with explicit negative MF_MT_DEFAULT_STRIDE (-8).
+        let (bs2, bs2_state, _live2) = MockByteStream::new(0x2 | 0x4, &[]);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs2, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs2);
+        let v_mt2 = make_video_mt(&MFVideoFormat_RGB32, 2, 2, 30, 0);
+        set_u32(v_mt2, &MF_MT_DEFAULT_STRIDE, (-8i32) as u32);
+        assert_eq!(
+            com_call_slot(sw, 3, v_mt2 as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(v_mt2);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let f_bu1d = make_sample_1d(&expected_bottom_up, 0, 333_333, true);
+        assert_eq!(com_call_slot(sw, 6, 0, f_bu1d as u64, 0), S_OK);
+        com_call_release(f_bu1d);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st2 = bs2_state.lock().unwrap();
+        let chunks2 = extract_all_00dc_chunks(&st2.data);
+        assert_eq!(chunks2.len(), 1);
+        assert_eq!(chunks2[0], expected_bottom_up.as_slice());
+    }
+}

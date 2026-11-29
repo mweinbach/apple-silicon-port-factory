@@ -371,6 +371,7 @@ mod apple {
             out_audio_converter: *mut AudioConverterRef,
         ) -> OSStatus;
         fn AudioConverterDispose(in_audio_converter: AudioConverterRef) -> OSStatus;
+        fn AudioConverterReset(in_audio_converter: AudioConverterRef) -> OSStatus;
         fn AudioConverterSetProperty(
             in_audio_converter: AudioConverterRef,
             in_property_id: u32,
@@ -988,7 +989,8 @@ mod apple {
         frame_bytes: usize,
         max_out_packet_bytes: usize,
         pcm_queue: Vec<u8>,
-        next_pts_100ns: Option<i64>,
+        segment_pts_100ns: Option<i64>,
+        bytes_fed_in_segment: u64,
         samples_emitted: u64,
         audio_specific_config: Vec<u8>,
     }
@@ -1196,7 +1198,8 @@ mod apple {
                 frame_bytes: frame_bytes as usize,
                 max_out_packet_bytes,
                 pcm_queue: Vec::new(),
-                next_pts_100ns: None,
+                segment_pts_100ns: None,
+                bytes_fed_in_segment: 0,
                 samples_emitted: 0,
                 audio_specific_config: asc,
             })
@@ -1207,11 +1210,41 @@ mod apple {
             pcm: &[u8],
             pts_100ns: i64,
         ) -> Result<Vec<EncodedPacket>, HRESULT> {
-            if self.next_pts_100ns.is_none() {
-                self.next_pts_100ns = Some(pts_100ns);
+            if pcm.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            match self.segment_pts_100ns {
+                None => {
+                    self.segment_pts_100ns = Some(pts_100ns);
+                    self.bytes_fed_in_segment = 0;
+                    self.samples_emitted = 0;
+                }
+                Some(seg_pts) => {
+                    let frames_fed = self.bytes_fed_in_segment / (self.frame_bytes as u64);
+                    let expected_pts = seg_pts.saturating_add(
+                        ((frames_fed as i128 * 10_000_000i128) / (self.sample_rate as i128)) as i64,
+                    );
+                    // Detect forward timestamp discontinuities (> 1ms) so pauses in audio input
+                    // flush the pre-gap segment cleanly and preserve A/V sync in the container.
+                    let gap_100ns = pts_100ns.saturating_sub(expected_pts);
+                    if gap_100ns > 10_000 {
+                        out = self.encode_available_chunks(true)?;
+                        let reset_st = unsafe { AudioConverterReset(self.converter) };
+                        if reset_st != NO_ERR {
+                            return Err(E_FAIL);
+                        }
+                        self.segment_pts_100ns = Some(pts_100ns);
+                        self.bytes_fed_in_segment = 0;
+                        self.samples_emitted = 0;
+                    }
+                }
             }
             self.pcm_queue.extend_from_slice(pcm);
-            self.encode_available_chunks(false)
+            self.bytes_fed_in_segment = self.bytes_fed_in_segment.saturating_add(pcm.len() as u64);
+            let mut more = self.encode_available_chunks(false)?;
+            out.append(&mut more);
+            Ok(out)
         }
 
         pub(crate) fn flush(&mut self, final_eof: bool) -> Result<Vec<EncodedPacket>, HRESULT> {
@@ -1263,7 +1296,7 @@ mod apple {
                     let start = pkt_desc.start_offset.max(0) as usize;
                     let len = pkt_desc.data_byte_size as usize;
                     if start + len <= out_buf.len() {
-                        let base_pts = self.next_pts_100ns.unwrap_or(0);
+                        let base_pts = self.segment_pts_100ns.unwrap_or(0);
                         let pts = base_pts
                             + ((self.samples_emitted as i128 * 10_000_000i128)
                                 / (self.sample_rate as i128)) as i64;

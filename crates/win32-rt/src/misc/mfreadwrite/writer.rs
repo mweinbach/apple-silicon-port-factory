@@ -1366,6 +1366,46 @@ unsafe extern "win64" fn sw_begin_writing(this: usize) -> HRESULT {
     S_OK
 }
 
+/// Normalize a raw 32-bit RGB/ARGB frame to tight bottom-up scanline order matching AVI
+/// `BI_RGB` headers (`biHeight > 0`), honoring top-down (`stride > 0`) and bottom-up (`stride < 0`)
+/// inputs as well as padded strides.
+fn normalize_bgra32_to_avi_bottom_up(
+    src: Vec<u8>,
+    w: usize,
+    h: usize,
+    stride_override: Option<i32>,
+) -> Result<Vec<u8>, HRESULT> {
+    if w == 0 || h == 0 {
+        return Err(E_INVALIDARG);
+    }
+    let row_bytes = w.checked_mul(4).ok_or(E_INVALIDARG)?;
+    let signed_stride = stride_override.unwrap_or(row_bytes as i32);
+    let src_stride = signed_stride.unsigned_abs() as usize;
+    if src_stride < row_bytes {
+        return Err(E_INVALIDARG);
+    }
+    let min_len = src_stride
+        .checked_mul(h - 1)
+        .and_then(|v| v.checked_add(row_bytes))
+        .ok_or(E_INVALIDARG)?;
+    if src.len() < min_len {
+        return Err(E_INVALIDARG);
+    }
+    let tight_len = row_bytes.checked_mul(h).ok_or(E_INVALIDARG)?;
+    if signed_stride < 0 && src_stride == row_bytes && src.len() == tight_len {
+        return Ok(src);
+    }
+    let bottom_up_src = signed_stride < 0;
+    let mut out = vec![0u8; tight_len];
+    for dst_y in 0..h {
+        let src_y = if bottom_up_src { dst_y } else { h - 1 - dst_y };
+        let s_off = src_y * src_stride;
+        let d_off = dst_y * row_bytes;
+        out[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    }
+    Ok(out)
+}
+
 unsafe extern "win64" fn sw_write_sample(
     this: usize,
     dw_stream_index: u32,
@@ -1377,7 +1417,7 @@ unsafe extern "win64" fn sw_write_sample(
     let Some(obj) = writer_ref(this) else {
         return E_INVALIDARG;
     };
-    let (expected_video_dims, default_stride) = {
+    let (container_kind, expected_video_dims, default_stride) = {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.started {
             return MF_E_NOT_INITIALIZED;
@@ -1395,7 +1435,7 @@ unsafe extern "win64" fn sw_write_sample(
         } else {
             None
         };
-        (dims, in_mt.default_stride)
+        (st.kind, dims, in_mt.default_stride)
     };
 
     // Read sample metadata & payload bytes OUTSIDE all locks so guest COM methods never deadlock.
@@ -1426,13 +1466,29 @@ unsafe extern "win64" fn sw_write_sample(
         }
         let pkts = match io.encoders.get_mut(idx) {
             None => return MF_E_INVALIDSTREAMNUMBER,
-            Some(StreamEncoder::Passthrough) => vec![EncodedPacket {
-                data: payload.bytes,
-                pts_100ns: payload.pts_100ns,
-                dur_100ns: payload.dur_100ns,
-                is_keyframe: payload.is_keyframe,
-                framing: PacketFraming::Passthrough,
-            }],
+            Some(StreamEncoder::Passthrough) => {
+                let data = match (container_kind, expected_video_dims) {
+                    (ContainerKind::Avi, Some((w, h, VideoInputFormat::Bgra32))) => {
+                        match normalize_bgra32_to_avi_bottom_up(
+                            payload.bytes,
+                            w as usize,
+                            h as usize,
+                            payload.stride_override,
+                        ) {
+                            Ok(b) => b,
+                            Err(hr) => return hr,
+                        }
+                    }
+                    _ => payload.bytes,
+                };
+                vec![EncodedPacket {
+                    data,
+                    pts_100ns: payload.pts_100ns,
+                    dur_100ns: payload.dur_100ns,
+                    is_keyframe: payload.is_keyframe,
+                    framing: PacketFraming::Passthrough,
+                }]
+            }
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Some(StreamEncoder::Video(enc)) => match enc.encode_frame(
                 &payload.bytes,
