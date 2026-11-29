@@ -16,7 +16,7 @@ use crate::user32::input::{self, MouseButton, NativeKey, NativeMouse};
 use crate::user32::window::{self, NativeEvent};
 use crate::user32::{POINT, RECT};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Touch event phases passed from the iOS host (`UITouch.Phase`).
@@ -124,21 +124,10 @@ pub fn map_surface_point(
     if raw_w == 0 || raw_h == 0 || dst_w == 0 || dst_h == 0 || (raw_w == dst_w && raw_h == dst_h) {
         return (x_px, y_px);
     }
-    let vw = raw_w as f32;
-    let vh = raw_h as f32;
-    let cw = dst_w as f32;
-    let ch = dst_h as f32;
-    let scale = (vw / cw).min(vh / ch);
-    if !scale.is_finite() || scale <= 0.0 {
+    let Some(vp) = display::ContentViewport::fit(raw_w, raw_h, Some((dst_w, dst_h))) else {
         return (x_px, y_px);
-    }
-    let rendered_w = cw * scale;
-    let rendered_h = ch * scale;
-    let off_x = (vw - rendered_w) * 0.5;
-    let off_y = (vh - rendered_h) * 0.5;
-    let mx = ((x_px - off_x) / scale).clamp(0.0, (cw - 1.0).max(0.0));
-    let my = ((y_px - off_y) / scale).clamp(0.0, (ch - 1.0).max(0.0));
-    (mx, my)
+    };
+    vp.map_surface_px_clamped_f32(x_px, y_px, dst_w, dst_h)
 }
 
 /// Register the host `UIView`'s `CAMetalLayer*` and initial drawable size in
@@ -179,12 +168,7 @@ pub fn attach_host_surface(layer: *mut c_void, width_px: u32, height_px: u32, sc
 
     let client = RECT::new(0, 0, w as i32, h as i32);
     for hwnd in to_notify {
-        let shared = Arc::new(WindowShared {
-            layer: layer as usize,
-            client_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
-            scale: AtomicU64::new(s.to_bits()),
-            occluded: AtomicBool::new(false),
-        });
+        let shared = Arc::new(WindowShared::new(layer as usize, client, s, false));
         super::register_shared(hwnd, shared);
         window::native_event(hwnd, NativeEvent::Frame { client });
         window::native_event(hwnd, NativeEvent::Activated(true));
@@ -440,15 +424,10 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
         let scale = if st.scale > 0.0 { st.scale } else { 1.0 };
         (st.layer, w, h, scale)
     };
-    let shared = Arc::new(WindowShared {
-        layer,
-        client_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
-        scale: AtomicU64::new(scale.to_bits()),
-        occluded: AtomicBool::new(layer == 0),
-    });
+    let client = RECT::new(0, 0, w as i32, h as i32);
+    let shared = Arc::new(WindowShared::new(layer, client, scale, layer == 0));
     super::register_shared(hwnd, shared);
     if layer != 0 {
-        let client = RECT::new(0, 0, w as i32, h as i32);
         window::native_event(hwnd, NativeEvent::Frame { client });
     }
     true

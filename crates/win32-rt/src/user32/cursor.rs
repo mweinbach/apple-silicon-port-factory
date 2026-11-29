@@ -2332,6 +2332,14 @@ pub fn relative_mode() -> bool {
     RELATIVE.load(Ordering::Acquire)
 }
 
+/// Immediately clear relative mode on the AppKit main thread upon focus loss / Cmd-Tab /
+/// live resize so `events.rs` stops treating pointer events as captured with zero queue latency.
+pub fn on_native_focus_lost() {
+    if RELATIVE.swap(false, Ordering::AcqRel) {
+        log::info!("cursor relative mode off (native focus lost)");
+    }
+}
+
 pub fn cursor_pos() -> POINT {
     POINT { x: POS_X.load(Ordering::Relaxed), y: POS_Y.load(Ordering::Relaxed) }
 }
@@ -2343,11 +2351,39 @@ pub fn set_cached_pos(p: POINT) {
     POS_Y.store(p.y, Ordering::Relaxed);
 }
 
+/// Advance the virtual cursor position by `(dx, dy)` Win32 pixels while in relative mode
+/// (used for games that hide/capture the cursor and still read `GetCursorPos`/`WM_MOUSEMOVE`).
+/// Clamps to the active `ClipCursor` rect, or to `fallback_bounds` (the target window's client
+/// rect) when no explicit clip rect is set.
+pub fn advance_virtual_pos(dx: i32, dy: i32, fallback_bounds: Option<RECT>) -> POINT {
+    let cur = cursor_pos();
+    let mut next = POINT {
+        x: cur.x.saturating_add(dx),
+        y: cur.y.saturating_add(dy),
+    };
+    if has_clip_rect() {
+        next = clip_point(next);
+    } else if let Some(r) = fallback_bounds {
+        if r.right > r.left && r.bottom > r.top {
+            next.x = next.x.clamp(r.left, r.right - 1);
+            next.y = next.y.clamp(r.top, r.bottom - 1);
+        }
+    }
+    POS_X.store(next.x, Ordering::Relaxed);
+    POS_Y.store(next.y, Ordering::Relaxed);
+    next
+}
+
+pub fn clip_rect() -> Option<RECT> {
+    *CLIP.lock().unwrap()
+}
+
 fn clip_point(p: POINT) -> POINT {
     match *CLIP.lock().unwrap() {
-        Some(r) if r.right > r.left && r.bottom > r.top => {
-            POINT { x: p.x.clamp(r.left, r.right - 1), y: p.y.clamp(r.top, r.bottom - 1) }
-        }
+        Some(r) if r.right >= r.left && r.bottom >= r.top => POINT {
+            x: p.x.clamp(r.left, (r.right - 1).max(r.left)),
+            y: p.y.clamp(r.top, (r.bottom - 1).max(r.top)),
+        },
         _ => p,
     }
 }
@@ -2371,25 +2407,72 @@ fn current_shape() -> Option<Shape> {
 pub fn has_clip_rect() -> bool {
     CLIP.lock()
         .unwrap()
-        .is_some_and(|r| r.right > r.left && r.bottom > r.top)
+        .is_some_and(|r| r.right >= r.left && r.bottom >= r.top)
+}
+
+/// Inputs to [`should_use_relative_mode`] (kept pure for deterministic unit testing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RelativeModeInputs {
+    pub hidden: bool,
+    pub app_active: bool,
+    pub active_window: bool,
+    pub raw_mouse_registered: bool,
+    pub has_clip_rect: bool,
+    pub lock_cursor_allowed: bool,
+    pub capture_disallowed: bool,
+    pub live_resizing: bool,
+    pub on_nonclient: bool,
+    pub already_relative: bool,
+}
+
+/// Decide whether hidden-cursor relative FPS mouse mode (`CGAssociateMouseAndMouseCursorPosition(0)`)
+/// should be engaged.
+///
+/// Engages whenever the game is active in the foreground, hides the cursor (`ShowCursor < 0` or
+/// `SetCursor(NULL/blank)`), and either clips the cursor (`ClipCursor`), registers raw mouse input
+/// for camera (`RegisterRawInputDevices((1, 2))`), or runs in fullscreen / `PORT_LOCK_CURSOR=1`.
+/// Releases immediately on focus loss, live resize, `PORT_LOCK_CURSOR=0`, or while hovering the
+/// macOS title bar prior to capture acquisition.
+pub(crate) fn should_use_relative_mode(i: RelativeModeInputs) -> bool {
+    if i.capture_disallowed || !i.hidden || !i.app_active || !i.active_window || i.live_resizing {
+        return false;
+    }
+    let wants_capture = i.raw_mouse_registered || i.has_clip_rect || i.lock_cursor_allowed;
+    if !wants_capture {
+        return false;
+    }
+    i.already_relative || !i.on_nonclient
 }
 
 /// Recompute the native cursor state (visibility, shape, relative mode).
 pub fn update_state() {
     let shape = current_shape();
     let hidden = SHOW_COUNT.load(Ordering::Acquire) < 0 || matches!(shape, None | Some(Shape::Blank));
-    let ours = super::input::app_active() && super::input::active_window() != 0;
-    let in_client = crate::macos::fullscreen_takeover()
-        || crate::macos::dxgi_fullscreen_active()
-        || crate::macos::mouse_in_client();
-    let can_capture = !crate::macos::cursor_capture_disallowed()
-        && (crate::macos::lock_cursor_allowed() || (has_clip_rect() && in_client));
-    let relative = hidden && ours && super::input::raw_mouse_registered() && can_capture;
+    let app_active = super::input::app_active();
+    let active_window = super::input::active_window() != 0;
+    let already_relative = RELATIVE.load(Ordering::Acquire);
+    let relative = should_use_relative_mode(RelativeModeInputs {
+        hidden,
+        app_active,
+        active_window,
+        raw_mouse_registered: super::input::raw_mouse_registered(),
+        has_clip_rect: has_clip_rect(),
+        lock_cursor_allowed: crate::macos::lock_cursor_allowed(),
+        capture_disallowed: crate::macos::cursor_capture_disallowed(),
+        live_resizing: crate::macos::live_resizing(),
+        on_nonclient: crate::macos::mouse_on_nonclient(),
+        already_relative,
+    });
     let was = RELATIVE.swap(relative, Ordering::AcqRel);
     if was != relative {
         log::info!("cursor relative mode {}", if relative { "ON" } else { "off" });
     }
-    crate::macos::cursor_update(crate::macos::CursorState { hidden: hidden && ours, shape: shape.unwrap_or(Shape::Arrow), relative });
+    let ours = app_active && active_window;
+    crate::macos::cursor_update(crate::macos::CursorState {
+        hidden: hidden && ours,
+        shape: shape.unwrap_or(Shape::Arrow),
+        relative,
+    });
 }
 
 pub fn set_cursor(h: usize) -> usize {
@@ -2435,12 +2518,19 @@ pub unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> BOOL {
     let p = clip_point(POINT { x, y });
     let old_x = POS_X.swap(p.x, Ordering::Relaxed);
     let old_y = POS_Y.swap(p.y, Ordering::Relaxed);
-    if relative_mode() || !crate::macos::lock_cursor_allowed() {
-        // Virtual move only; Windows generates a WM_MOUSEMOVE for it, but only when the
-        // cursor actually moves (the game re-centers every frame, many times).
-        if old_x == p.x && old_y == p.y {
-            return TRUE;
-        }
+    let moved = old_x != p.x || old_y != p.y;
+    if !relative_mode()
+        && moved
+        && super::input::app_active()
+        && !crate::macos::cursor_capture_disallowed()
+        && !crate::macos::live_resizing()
+        && !crate::macos::mouse_on_nonclient()
+    {
+        crate::macos::cursor_warp(p);
+    }
+    // Windows generates a WM_MOUSEMOVE when SetCursorPos actually moves the cursor
+    // (avoid spamming when a game re-centers to the same point every frame).
+    if moved {
         let target = {
             let cap = super::input::GetCapture() as usize;
             if cap != 0 {
@@ -2469,8 +2559,6 @@ pub unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> BOOL {
                 }
             }
         }
-    } else {
-        crate::macos::cursor_warp(p);
     }
     TRUE
 }
@@ -2480,20 +2568,28 @@ pub unsafe extern "win64" fn SetPhysicalCursorPos(x: i32, y: i32) -> BOOL {
 }
 
 /// Confines the cursor (Windows clips the real pointer):
-/// * the reported position is always clamped;
-/// * when physical cursor locking is allowed (`AW2_FULLSCREEN=1` or
-///   `AW2_LOCK_CURSOR=1`), while the app is active and not in relative mode,
-///   the macOS pointer is warped back inside on every move that leaves the
-///   rectangle (see [`clip_violation`]);
-/// * in framed window mode (default), only the virtual Win32 cursor position
-///   is clamped so the macOS cursor can freely reach the title bar, Dock,
-///   menu bar, or other windows.
+/// * rejects inverted rectangles (`right < left || bottom < top`) with `ERROR_INVALID_PARAMETER`;
+/// * the reported Win32 cursor position is always clamped to the clip rect;
+/// * when the cursor is hidden while active, engages relative mode (`CGAssociateMouseAndMouseCursorPosition(0)`)
+///   so the OS cursor can never escape the window;
+/// * when the cursor is visible while active (and `PORT_LOCK_CURSOR=0` is not set), warps the
+///   pointer back inside the clip rectangle whenever motion crosses outside (see [`clip_violation`]);
+/// * automatically suspends on focus loss / Cmd-Tab / live resize and re-acquires on refocus.
 pub unsafe extern "win64" fn ClipCursor(r: *const RECT) -> BOOL {
-    let v = if r.is_null() { None } else { Some(*r) };
-    let now_active = v.is_some_and(|rc| rc.right > rc.left && rc.bottom > rc.top);
+    let v = if r.is_null() {
+        None
+    } else {
+        let rc = std::ptr::read_unaligned(r);
+        if rc.right < rc.left || rc.bottom < rc.top {
+            set_error(e::INVALID_PARAMETER);
+            return FALSE;
+        }
+        Some(rc)
+    };
+    let now_active = v.is_some();
     let prev_active = {
         let mut guard = CLIP.lock().unwrap();
-        let prev = guard.is_some_and(|rc| rc.right > rc.left && rc.bottom > rc.top);
+        let prev = guard.is_some();
         *guard = v;
         prev
     };
@@ -2506,7 +2602,10 @@ pub unsafe extern "win64" fn ClipCursor(r: *const RECT) -> BOOL {
         let c = clip_point(p);
         if c != p {
             set_cached_pos(c);
-            if crate::macos::lock_cursor_allowed() {
+            if !crate::macos::cursor_capture_disallowed()
+                && !crate::macos::live_resizing()
+                && !crate::macos::mouse_on_nonclient()
+            {
                 crate::macos::cursor_warp(c);
             }
         }
@@ -2514,11 +2613,16 @@ pub unsafe extern "win64" fn ClipCursor(r: *const RECT) -> BOOL {
     TRUE
 }
 
-/// Main thread, on native pointer motion: if a clip rectangle is set, the
-/// app is active and physical cursor locking is enabled, return the clamped
-/// point the real pointer must be warped to.
+/// Main thread, on native pointer motion: if a clip rectangle is set, the app is active,
+/// cursor capture is not explicitly disabled, and we are not in relative mode or dragging
+/// the title bar / live-resizing, return the clamped Win32 screen point to warp back to.
 pub fn clip_violation(screen: POINT) -> Option<POINT> {
-    if !crate::macos::lock_cursor_allowed() || relative_mode() || !super::input::app_active() {
+    if crate::macos::cursor_capture_disallowed()
+        || relative_mode()
+        || !super::input::app_active()
+        || crate::macos::live_resizing()
+        || crate::macos::mouse_on_nonclient()
+    {
         return None;
     }
     let c = clip_point(screen);
@@ -2583,6 +2687,8 @@ mod tests {
             let prev_win = super::super::input::active_window();
             let prev_dxgi = crate::macos::dxgi_fullscreen_active();
             let prev_in_client = crate::macos::mouse_in_client();
+            let prev_on_nc = crate::macos::mouse_on_nonclient();
+            let prev_resizing = crate::macos::live_resizing();
 
             let dev_add = super::super::input::RAWINPUTDEVICE {
                 usage_page: 1,
@@ -2601,54 +2707,146 @@ mod tests {
             SHOW_COUNT.store(-1, Ordering::Release);
             crate::macos::set_dxgi_fullscreen_active(false);
             crate::macos::set_mouse_in_client(true);
+            crate::macos::set_mouse_on_nonclient(false);
+            crate::macos::set_live_resizing(false);
             ClipCursor(std::ptr::null());
             update_state();
 
-            // 1. Framed windowed mode without ClipCursor: relative mode stays off.
-            assert!(!relative_mode());
+            // 1. Framed windowed mode with hidden cursor + raw mouse (no ClipCursor, e.g. AW2):
+            //    relative mode engages so the cursor cannot escape the window.
+            assert!(relative_mode());
             assert!(!crate::macos::lock_cursor_allowed());
 
-            // 2. Clipped windowed gameplay with pointer inside client area: relative mode ON.
-            let rect = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
-            assert_eq!(ClipCursor(&rect), TRUE);
-            assert!(relative_mode());
-
-            // 3. Pointer moves outside client area (e.g. title bar): relative mode turns off.
-            crate::macos::set_mouse_in_client(false);
+            // 2. Visible cursor in menu disables relative mode even with raw mouse registered.
+            SHOW_COUNT.store(0, Ordering::Release);
             update_state();
             assert!(!relative_mode());
 
-            // 4. Unclipping in windowed mode keeps relative mode off even inside client.
-            crate::macos::set_mouse_in_client(true);
+            // 3. Re-hiding while hovering the macOS title bar (non-client) defers acquisition
+            //    until the pointer enters the client area.
+            crate::macos::set_mouse_on_nonclient(true);
+            SHOW_COUNT.store(-1, Ordering::Release);
+            update_state();
+            assert!(!relative_mode());
+            crate::macos::set_mouse_on_nonclient(false);
+            update_state();
+            assert!(relative_mode());
+
+            // 4. Once relative mode is active, stale mouse_in_client=false does NOT drop capture,
+            //    but live resize and focus loss immediately release it.
+            crate::macos::set_mouse_in_client(false);
+            update_state();
+            assert!(relative_mode());
+            crate::macos::set_live_resizing(true);
+            update_state();
+            assert!(!relative_mode());
+            crate::macos::set_live_resizing(false);
+            update_state();
+            assert!(relative_mode());
+
+            // 5. Hidden + ClipCursor engages relative mode even WITHOUT raw mouse registration.
+            assert_eq!(super::super::input::RegisterRawInputDevices(&dev_rem, 1, 16), TRUE);
+            update_state();
+            assert!(!relative_mode());
+            let rect = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+            assert_eq!(ClipCursor(&rect), TRUE);
+            assert!(relative_mode());
             assert_eq!(ClipCursor(std::ptr::null()), TRUE);
             assert!(!relative_mode());
 
-            // 5. Runtime DXGI borderless fullscreen enables lock_cursor_allowed + relative mode.
+            // 6. Runtime DXGI borderless fullscreen enables lock_cursor_allowed + relative mode.
             crate::macos::set_dxgi_fullscreen_active(true);
             update_state();
             assert!(crate::macos::lock_cursor_allowed());
             assert!(relative_mode());
 
-            // 6. Explicit disable override (PORT_LOCK_CURSOR=0 / AW2_LOCK_CURSOR=0) suppresses both.
+            // 7. Explicit disable override (PORT_LOCK_CURSOR=0 / AW2_LOCK_CURSOR=0) suppresses both.
             crate::macos::with_lock_cursor_override(Some(false), || {
                 update_state();
                 assert!(!crate::macos::lock_cursor_allowed());
                 assert!(!relative_mode());
             });
 
-            // 7. Deactivating the window (e.g. Cmd+Tab) immediately releases relative mode.
+            // 8. Immediate native focus loss + Win32 deactivation release relative mode,
+            //    and refocusing re-acquires it cleanly.
+            on_native_focus_lost();
+            assert!(!relative_mode());
+            update_state();
+            assert!(relative_mode());
             super::super::input::native_deactivated(0x1000);
             assert!(!relative_mode());
+            super::super::input::set_active_window(0x1000, true);
+            assert!(relative_mode());
 
             // Restore baseline state.
+            super::super::input::native_deactivated(0x1000);
             crate::macos::set_dxgi_fullscreen_active(prev_dxgi);
             crate::macos::set_mouse_in_client(prev_in_client);
+            crate::macos::set_mouse_on_nonclient(prev_on_nc);
+            crate::macos::set_live_resizing(prev_resizing);
             ClipCursor(std::ptr::null());
             SHOW_COUNT.store(prev_show, Ordering::Release);
             if prev_active && prev_win != 0 {
                 super::super::input::set_active_window(prev_win, true);
             }
             let _ = super::super::input::RegisterRawInputDevices(&dev_rem, 1, 16);
+            update_state();
+        });
+    }
+
+    #[test]
+    fn clip_cursor_validation_and_windowed_confinement() {
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::macos::with_lock_cursor_override(None, || unsafe {
+            let prev_show = SHOW_COUNT.load(Ordering::Acquire);
+            let prev_dxgi = crate::macos::dxgi_fullscreen_active();
+            let prev_nc = crate::macos::mouse_on_nonclient();
+            let prev_resizing = crate::macos::live_resizing();
+
+            super::super::input::set_active_window(0x1001, true);
+            SHOW_COUNT.store(0, Ordering::Release);
+            crate::macos::set_dxgi_fullscreen_active(false);
+            crate::macos::set_mouse_on_nonclient(false);
+            crate::macos::set_live_resizing(false);
+            update_state();
+
+            // Valid clip rect confines visible cursor even in framed windowed mode.
+            let r = RECT { left: 100, top: 200, right: 900, bottom: 700 };
+            assert_eq!(ClipCursor(&r), TRUE);
+            assert!(has_clip_rect());
+            assert_eq!(clip_violation(POINT { x: 500, y: 400 }), None);
+            assert_eq!(clip_violation(POINT { x: 20, y: 400 }), Some(POINT { x: 100, y: 400 }));
+            assert_eq!(clip_violation(POINT { x: 950, y: 750 }), Some(POINT { x: 899, y: 699 }));
+
+            // Inverted rect fails with ERROR_INVALID_PARAMETER and preserves existing clip rect.
+            let bad = RECT { left: 500, top: 200, right: 400, bottom: 700 };
+            assert_eq!(ClipCursor(&bad), FALSE);
+            assert_eq!(clip_rect(), Some(r));
+
+            // Zero-size point clip is valid on Windows and pins to (left, top).
+            let pt_clip = RECT { left: 320, top: 240, right: 320, bottom: 240 };
+            assert_eq!(ClipCursor(&pt_clip), TRUE);
+            assert!(has_clip_rect());
+            assert_eq!(clip_violation(POINT { x: 325, y: 245 }), Some(POINT { x: 320, y: 240 }));
+
+            // Title bar hover, live resize, PORT_LOCK_CURSOR=0, and deactivation suppress warps.
+            crate::macos::set_mouse_on_nonclient(true);
+            assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
+            crate::macos::set_mouse_on_nonclient(false);
+            crate::macos::set_live_resizing(true);
+            assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
+            crate::macos::set_live_resizing(false);
+            crate::macos::with_lock_cursor_override(Some(false), || {
+                assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
+            });
+            super::super::input::native_deactivated(0x1001);
+            assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
+
+            ClipCursor(std::ptr::null());
+            crate::macos::set_dxgi_fullscreen_active(prev_dxgi);
+            crate::macos::set_mouse_on_nonclient(prev_nc);
+            crate::macos::set_live_resizing(prev_resizing);
+            SHOW_COUNT.store(prev_show, Ordering::Release);
             update_state();
         });
     }

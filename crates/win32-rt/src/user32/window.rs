@@ -1071,6 +1071,11 @@ pub unsafe fn set_window_pos_impl(w: &Arc<Window>, after: usize, x: i32, y: i32,
         }
         (d.native, d.native_control, d.minimized)
     };
+    if native && (new_client != old_client || flags & SWP_FRAMECHANGED != 0) && !minimized {
+        if let Some(sh) = crate::macos::window_shared(hwnd) {
+            sh.set_client_rect(new_client);
+        }
+    }
     let _ = (style, exstyle);
     if flags & SWP_NOZORDER == 0 && (after == HWND_TOP || after == HWND_TOPMOST) {
         bring_to_front(hwnd);

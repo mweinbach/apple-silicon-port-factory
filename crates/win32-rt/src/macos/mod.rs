@@ -55,7 +55,7 @@ use crate::user32::cursor::Shape;
 use crate::user32::{POINT, RECT};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use display::titlebar_height_pt;
@@ -85,6 +85,9 @@ extern "C" {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_IN_CLIENT: AtomicBool = AtomicBool::new(true);
+static MOUSE_ON_NONCLIENT: AtomicBool = AtomicBool::new(false);
+static LIVE_RESIZING: AtomicBool = AtomicBool::new(false);
+static NATIVE_KEY_HWND: AtomicUsize = AtomicUsize::new(0);
 static DXGI_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// True once [`init_main_thread`] (or [`attach_host_surface`] on iOS) ran:
@@ -258,11 +261,41 @@ pub fn set_mouse_in_client(inside: bool) {
     MOUSE_IN_CLIENT.store(inside, Ordering::Release);
 }
 
-/// Optional `AW2_WINDOW_SIZE=WxH` client size override in Win32 pixels.
+/// True while the pointer is over a native window's non-client frame (e.g. macOS title bar).
+pub fn mouse_on_nonclient() -> bool {
+    MOUSE_ON_NONCLIENT.load(Ordering::Acquire)
+}
+
+pub fn set_mouse_on_nonclient(on_nc: bool) {
+    MOUSE_ON_NONCLIENT.store(on_nc, Ordering::Release);
+}
+
+/// True while the user is actively live-resizing an `NSWindow`.
+pub fn live_resizing() -> bool {
+    LIVE_RESIZING.load(Ordering::Acquire)
+}
+
+pub fn set_live_resizing(resizing: bool) {
+    LIVE_RESIZING.store(resizing, Ordering::Release);
+}
+
+/// HWND of the currently key `NSWindow` (updated synchronously on the AppKit main thread
+/// before `NativeEvent::Activated` is pumped on the Win32 thread).
+pub fn native_key_hwnd() -> usize {
+    NATIVE_KEY_HWND.load(Ordering::Acquire)
+}
+
+pub fn set_native_key_hwnd(hwnd: usize) {
+    NATIVE_KEY_HWND.store(hwnd, Ordering::Release);
+}
+
+/// Optional `PORT_WINDOW_SIZE=WxH` / `AW2_WINDOW_SIZE=WxH` client size override in Win32 pixels.
 pub fn configured_window_size() -> Option<(i32, i32)> {
     static SZ: OnceLock<Option<(i32, i32)>> = OnceLock::new();
     *SZ.get_or_init(|| {
-        let s = std::env::var("AW2_WINDOW_SIZE").ok()?;
+        let s = std::env::var("PORT_WINDOW_SIZE")
+            .or_else(|_| std::env::var("AW2_WINDOW_SIZE"))
+            .ok()?;
         let (w, h) = s.trim().split_once(['x', 'X'])?;
         let w = w.trim().parse::<i32>().ok()?.max(320);
         let h = h.trim().parse::<i32>().ok()?.max(200);
@@ -399,18 +432,70 @@ pub struct WindowShared {
     pub layer: usize,
     /// Client size in pixels (`w | h << 32`), updated on every resize.
     pub client_px: AtomicU64,
+    /// Client screen origin in pixels (`left as u32 | (top as u32) << 32`), updated on move/resize.
+    pub client_origin_px: AtomicU64,
+    /// Active swapchain backbuffer size in pixels (`w | h << 32`), `0` until attached.
+    pub swapchain_px: AtomicU64,
     /// Backing scale of the window's screen (bits of an f64).
     pub scale: AtomicU64,
     pub occluded: AtomicBool,
 }
 
 impl WindowShared {
+    pub fn new(layer: usize, client: RECT, scale: f64, occluded: bool) -> Self {
+        let s = Self {
+            layer,
+            client_px: AtomicU64::new(0),
+            client_origin_px: AtomicU64::new(0),
+            swapchain_px: AtomicU64::new(0),
+            scale: AtomicU64::new(scale.to_bits()),
+            occluded: AtomicBool::new(occluded),
+        };
+        s.set_client_rect(client);
+        s
+    }
     pub fn client_size(&self) -> (u32, u32) {
         let v = self.client_px.load(Ordering::Acquire);
         (v as u32, (v >> 32) as u32)
     }
     pub fn set_client_size(&self, w: i32, h: i32) {
         self.client_px.store((w.max(0) as u32 as u64) | ((h.max(0) as u32 as u64) << 32), Ordering::Release);
+    }
+    pub fn client_origin(&self) -> POINT {
+        let v = self.client_origin_px.load(Ordering::Acquire);
+        POINT { x: v as u32 as i32, y: (v >> 32) as u32 as i32 }
+    }
+    pub fn set_client_origin(&self, left: i32, top: i32) {
+        self.client_origin_px.store((left as u32 as u64) | ((top as u32 as u64) << 32), Ordering::Release);
+    }
+    pub fn set_client_rect(&self, client: RECT) {
+        self.set_client_origin(client.left, client.top);
+        self.set_client_size(client.width(), client.height());
+    }
+    pub fn swapchain_size(&self) -> Option<(u32, u32)> {
+        let v = self.swapchain_px.load(Ordering::Acquire);
+        let w = v as u32;
+        let h = (v >> 32) as u32;
+        (w > 0 && h > 0).then_some((w, h))
+    }
+    pub fn set_swapchain_size(&self, w: u32, h: u32) {
+        self.swapchain_px.store((w as u64) | ((h as u64) << 32), Ordering::Release);
+    }
+    /// Aspect-fit viewport of the window's active swapchain inside its content area.
+    pub fn content_viewport(&self) -> Option<display::ContentViewport> {
+        let (cw, ch) = self.client_size();
+        display::ContentViewport::fit(cw, ch, self.swapchain_size())
+    }
+}
+
+/// Record the active swapchain dimensions for `hwnd` (D3D12, D3D11, Vulkan) so input
+/// coordinate mapping and display/resize helpers share the exact pillarbox/letterbox viewport.
+pub fn set_window_swapchain_size(hwnd: usize, w: u32, h: u32) {
+    if w > 0 && h > 0 {
+        if let Some(shared) = window_shared(hwnd) {
+            shared.set_swapchain_size(w, h);
+        }
+        uikit::set_active_swapchain_size(w, h);
     }
 }
 

@@ -30,6 +30,46 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static FOCUS: AtomicUsize = AtomicUsize::new(0);
 static CAPTURE: AtomicUsize = AtomicUsize::new(0);
 static APP_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Last target HWND that received a legacy button-down for each mouse button
+/// (Left, Right, Middle, X1, X2), ensuring paired `WM_*BUTTONUP` delivery even
+/// when the pointer leaves the viewport or window without `SetCapture`.
+static PRESSED_TARGET: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+
+fn button_index(b: MouseButton) -> usize {
+    match b {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+        MouseButton::X1 => 3,
+        MouseButton::X2 => 4,
+    }
+}
+
+pub fn capture_window() -> usize {
+    CAPTURE.load(Ordering::Acquire)
+}
+
+pub fn button_has_active_press(b: MouseButton) -> bool {
+    PRESSED_TARGET[button_index(b)].load(Ordering::Acquire) != 0
+}
+
+pub fn button_press_target(b: MouseButton) -> usize {
+    PRESSED_TARGET[button_index(b)].load(Ordering::Acquire)
+}
+
+pub fn any_button_pressed() -> bool {
+    PRESSED_TARGET.iter().any(|p| p.load(Ordering::Acquire) != 0)
+}
+
+fn clear_pressed_targets_for(hwnd: usize) {
+    for p in &PRESSED_TARGET {
+        if hwnd == 0 {
+            p.store(0, Ordering::Release);
+        } else {
+            let _ = p.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+}
 
 const WA_INACTIVE: usize = 0;
 const WA_ACTIVE: usize = 1;
@@ -96,6 +136,12 @@ pub fn native_deactivated(hwnd: usize) {
     }
     ACTIVE.store(0, Ordering::Release);
     log::debug!("deactivate {hwnd:#x}");
+    let old_cap = CAPTURE.swap(0, Ordering::AcqRel);
+    if old_cap != 0 && window::exists(old_cap) {
+        message::send_message(old_cap, wm::CAPTURECHANGED, 0, 0);
+    }
+    clear_pressed_targets_for(0);
+    *VIRT_ACC.lock().unwrap() = (0.0, 0.0);
     message::send_message(hwnd, wm::NCACTIVATE, 0, 0);
     message::send_message(hwnd, wm::ACTIVATE, WA_INACTIVE, 0);
     if APP_ACTIVE.swap(false, Ordering::AcqRel) {
@@ -170,6 +216,7 @@ pub fn force_focus_for_autoplay(hwnd: usize) {
 
 /// A window is being destroyed.
 pub fn window_going_away(hwnd: usize) {
+    clear_pressed_targets_for(hwnd);
     if CAPTURE.load(Ordering::Acquire) == hwnd {
         CAPTURE.store(0, Ordering::Release);
     }
@@ -202,6 +249,14 @@ pub fn clear_focus_if_in_subtree(hwnd: usize) {
 
 /// A window was hidden or minimized: it loses activation.
 pub fn window_hidden(hwnd: usize) {
+    clear_pressed_targets_for(hwnd);
+    let cap = CAPTURE.load(Ordering::Acquire);
+    if cap != 0 && (cap == hwnd || window::is_child_of(cap, hwnd)) {
+        CAPTURE.store(0, Ordering::Release);
+        if window::exists(cap) {
+            message::send_message(cap, wm::CAPTURECHANGED, 0, 0);
+        }
+    }
     if ACTIVE.load(Ordering::Acquire) == hwnd {
         ACTIVE.store(0, Ordering::Release);
         message::send_message(hwnd, wm::NCACTIVATE, 0, 0);
@@ -213,6 +268,7 @@ pub fn window_hidden(hwnd: usize) {
 
 /// Forget a freed window everywhere.
 pub fn forget_window(hwnd: usize) {
+    clear_pressed_targets_for(hwnd);
     for a in [&ACTIVE, &FOCUS, &CAPTURE] {
         let _ = a.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
     }
@@ -315,9 +371,20 @@ pub unsafe extern "win64" fn GetCapture() -> HWND {
 }
 
 pub unsafe extern "win64" fn SetCapture(hwnd: HWND) -> HWND {
-    let old = CAPTURE.swap(hwnd as usize, Ordering::AcqRel);
-    if old != 0 && old != hwnd as usize && window::exists(old) {
-        message::send_message(old, wm::CAPTURECHANGED, 0, hwnd as LPARAM);
+    let h = hwnd as usize;
+    if h != 0 {
+        let Some(w) = window::get(h) else {
+            set_error(e::INVALID_WINDOW_HANDLE);
+            return std::ptr::null_mut();
+        };
+        if w.tid != crate::teb::thread_id() {
+            set_error(e::INVALID_WINDOW_HANDLE);
+            return std::ptr::null_mut();
+        }
+    }
+    let old = CAPTURE.swap(h, Ordering::AcqRel);
+    if old != 0 && old != h && window::exists(old) {
+        message::send_message(old, wm::CAPTURECHANGED, 0, h as LPARAM);
     }
     old as HWND
 }
@@ -1370,6 +1437,7 @@ fn client_of(hwnd: usize, screen: POINT) -> Option<POINT> {
 
 static RAW_ACC: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 static RAW_ACC_GC: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+static VIRT_ACC: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 /// `tick_ms()` of the last GCMouse delta (0 = never).
 static GC_RAW_LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -1457,15 +1525,57 @@ pub fn native_mouse(ev: NativeMouse) {
                     raw_mouse(x, y, 0, 0);
                 }
             }
-            if relative || raw_nolegacy_active(1, 2) {
+            if raw_nolegacy_active(1, 2) {
                 if !ll_checked {
                     defer_mouse_ll_hook(hwnd, wm::MOUSEMOVE, screen, 0, time);
                 }
                 return;
             }
+            if relative {
+                let cap = CAPTURE.load(Ordering::Acquire);
+                let target = if cap != 0 {
+                    cap
+                } else if hwnd != 0 {
+                    hwnd
+                } else {
+                    active_window()
+                };
+                let scale = crate::macos::window_shared(target)
+                    .map(|s| f64::from_bits(s.scale.load(Ordering::Acquire)))
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .unwrap_or(1.0);
+                let Some((ix, iy)) = accumulate(&VIRT_ACC, dx * scale, dy * scale) else {
+                    if !ll_checked {
+                        defer_mouse_ll_hook(target, wm::MOUSEMOVE, super::cursor::cursor_pos(), 0, time);
+                    }
+                    return;
+                };
+                let bounds = (target != 0)
+                    .then(|| window::get(target).map(|w| w.data().client))
+                    .flatten();
+                let virt_screen = super::cursor::advance_virtual_pos(ix, iy, bounds);
+                crate::misc::gameinput::on_mouse_changed();
+                let posted = if target != 0 {
+                    if let Some(p) = client_of(target, virt_screen) {
+                        post_input_to_checked(target, wm::MOUSEMOVE, mk_state(), make_long(p.x, p.y), Vec::new(), ll_checked)
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !posted && !ll_checked {
+                    defer_mouse_ll_hook(target, wm::MOUSEMOVE, virt_screen, 0, time);
+                }
+                return;
+            }
             let cap = CAPTURE.load(Ordering::Acquire);
             let (target, pos) = if cap != 0 {
-                (cap, client_of(cap, screen))
+                if cap == hwnd {
+                    (cap, client.or_else(|| client_of(cap, screen)))
+                } else {
+                    (cap, client_of(cap, screen))
+                }
             } else {
                 (hwnd, client)
             };
@@ -1508,23 +1618,40 @@ pub fn native_mouse(ev: NativeMouse) {
             } else {
                 false
             };
+            let relative = super::cursor::relative_mode();
             set_async(vk, down);
             raw_mouse(0, 0, if down { raw_down } else { raw_up }, 0);
-            if !super::cursor::relative_mode() {
+            if !relative {
                 super::cursor::set_cached_pos(screen);
             }
             crate::misc::gameinput::on_mouse_changed();
             if raw_nolegacy_active(1, 2) {
+                if !down {
+                    PRESSED_TARGET[button_index(button)].store(0, Ordering::Release);
+                }
                 if !ll_checked {
                     defer_mouse_ll_hook(hwnd, ll_msg, screen, ll_mouse_data, time);
                 }
                 return;
             }
             let cap = CAPTURE.load(Ordering::Acquire);
+            let bidx = button_index(button);
+            let prev_press = if down { 0 } else { PRESSED_TARGET[bidx].swap(0, Ordering::AcqRel) };
             let (target, pos) = if cap != 0 {
-                (cap, client_of(cap, screen))
-            } else {
+                if cap == hwnd {
+                    (cap, client.or_else(|| client_of(cap, screen)))
+                } else {
+                    (cap, client_of(cap, screen))
+                }
+            } else if hwnd != 0 {
                 (hwnd, client)
+            } else if relative {
+                let act = active_window();
+                (act, client_of(act, super::cursor::cursor_pos()))
+            } else if !down && prev_press != 0 && window::exists(prev_press) {
+                (prev_press, client_of(prev_press, screen))
+            } else {
+                (0, None)
             };
             if target == 0 {
                 if !ll_checked {
@@ -1532,13 +1659,20 @@ pub fn native_mouse(ev: NativeMouse) {
                 }
                 return;
             }
-            let pos = if super::cursor::relative_mode() { client_of(target, super::cursor::cursor_pos()) } else { pos };
+            let pos = if relative {
+                client_of(target, super::cursor::cursor_pos())
+            } else {
+                pos
+            };
             let Some(p) = pos else {
                 if !ll_checked {
                     defer_mouse_ll_hook(target, ll_msg, screen, ll_mouse_data, time);
                 }
                 return;
             };
+            if down {
+                PRESSED_TARGET[bidx].store(target, Ordering::Release);
+            }
             let dbl = down && clicks >= 2 && clicks % 2 == 0 && window::get(target).is_some_and(|w| w.class.style.load(Ordering::Relaxed) & super::class::CS_DBLCLKS != 0);
             let (msg, xbtn) = match (button, down, dbl) {
                 (MouseButton::Left, true, false) => (wm::LBUTTONDOWN, 0),
@@ -1725,11 +1859,17 @@ pub fn raw_mouse_registered() -> bool {
 /// `hwndTarget` receives `WM_INPUT` even when another window of the same
 /// application is active, while `hwndTarget == NULL` follows keyboard focus.
 fn raw_active_target(reg: RawReg) -> Option<(usize, bool)> {
-    let fg = APP_ACTIVE.load(Ordering::Acquire);
+    let native_key = crate::macos::native_key_hwnd();
+    let fg = APP_ACTIVE.load(Ordering::Acquire) || native_key != 0;
     if !fg && reg.flags & RIDEV_INPUTSINK == 0 {
         return None;
     }
-    let target = if reg.target != 0 { reg.target } else { FOCUS.load(Ordering::Acquire) };
+    let target = if reg.target != 0 {
+        reg.target
+    } else {
+        let f = FOCUS.load(Ordering::Acquire);
+        if f != 0 { f } else { native_key }
+    };
     if target == 0 || !window::exists(target) {
         return None;
     }
@@ -3633,6 +3773,163 @@ mod tests {
             ];
             assert_eq!(RegisterRawInputDevices(rem.as_ptr(), 2, 16), TRUE);
             let _ = window::DestroyWindow(hwnd);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn capture_focus_release_button_pairing_and_first_click_raw_input() {
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(|| unsafe {
+            use std::sync::atomic::AtomicU32;
+            static CAPTURE_CHANGED_COUNT: AtomicU32 = AtomicU32::new(0);
+            CAPTURE_CHANGED_COUNT.store(0, Ordering::SeqCst);
+
+            unsafe extern "win64" fn cap_proc(h: HWND, m: u32, w: usize, l: isize) -> isize {
+                if m == wm::CAPTURECHANGED {
+                    CAPTURE_CHANGED_COUNT.fetch_add(1, Ordering::SeqCst);
+                }
+                super::defproc::DefWindowProcW(h, m, w, l)
+            }
+
+            let cls = crate::strings::to_wide_z("TestCaptureAndClicks");
+            let wc = super::class::WNDCLASS {
+                style: 0,
+                wndproc: super::register_typed_host_wndproc(cap_proc),
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance: 0,
+                icon: 0,
+                cursor: 0,
+                background: 0,
+                menu_name: 0,
+                class_name: cls.as_ptr() as usize,
+            };
+            let _ = super::class::RegisterClassW(&wc);
+            let hwnd = window::CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                std::ptr::null(),
+                ws::POPUP | ws::VISIBLE,
+                100,
+                200,
+                1280,
+                720,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let h = hwnd as usize;
+            set_active_window(h, true);
+            let mut m = MSG::default();
+            let drain = |m: &mut MSG| {
+                while message::PeekMessageW(m, hwnd, 0, 0, message::PM_REMOVE) != 0 {
+                    message::DispatchMessageW(m);
+                }
+            };
+            drain(&mut m);
+
+            // 1. SetCapture + mapped viewport client coordinates are preserved (not overwritten by unmapped screen).
+            assert_eq!(SetCapture(hwnd), std::ptr::null_mut());
+            assert_eq!(capture_window(), h);
+            native_mouse(NativeMouse::Button {
+                hwnd: h,
+                client: Some(POINT { x: 950, y: 360 }),
+                screen: POINT { x: 1050, y: 560 },
+                button: MouseButton::Left,
+                down: true,
+                clicks: 1,
+            });
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::LBUTTONDOWN, wm::LBUTTONDOWN, message::PM_REMOVE), TRUE);
+            assert_eq!((m.lparam as i16 as i32, (m.lparam >> 16) as i16 as i32), (950, 360));
+
+            // 2. Focus loss (native_deactivated) immediately releases capture, sends WM_CAPTURECHANGED, and clears pressed target.
+            native_deactivated(h);
+            assert_eq!(capture_window(), 0);
+            assert!(!button_has_active_press(MouseButton::Left));
+            assert_eq!(CAPTURE_CHANGED_COUNT.load(Ordering::SeqCst), 1);
+
+            // 3. Button-down without SetCapture still delivers paired WM_LBUTTONUP even if release occurs outside (hwnd=0).
+            set_active_window(h, true);
+            native_mouse(NativeMouse::Button {
+                hwnd: h,
+                client: Some(POINT { x: 400, y: 300 }),
+                screen: POINT { x: 500, y: 500 },
+                button: MouseButton::Left,
+                down: true,
+                clicks: 1,
+            });
+            assert!(button_has_active_press(MouseButton::Left));
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::LBUTTONDOWN, wm::LBUTTONDOWN, message::PM_REMOVE), TRUE);
+            native_mouse(NativeMouse::Button {
+                hwnd: 0,
+                client: None,
+                screen: POINT { x: 50, y: 50 },
+                button: MouseButton::Left,
+                down: false,
+                clicks: 1,
+            });
+            assert!(!button_has_active_press(MouseButton::Left));
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::LBUTTONUP, wm::LBUTTONUP, message::PM_REMOVE), TRUE);
+            assert_eq!((m.lparam as i16 as i32, (m.lparam >> 16) as i16 as i32), (-50, -150));
+
+            // 4. First-click-to-focus: native_key_hwnd() set on AppKit main thread allows WM_INPUT
+            //    delivery even before Win32 pumps Activated(true).
+            let dev_add = RAWINPUTDEVICE { usage_page: 1, usage: 2, flags: 0, target: h };
+            let dev_rem = RAWINPUTDEVICE { usage_page: 1, usage: 2, flags: RIDEV_REMOVE, target: 0 };
+            assert_eq!(RegisterRawInputDevices(&dev_add, 1, 16), TRUE);
+            native_deactivated(h);
+            assert!(!app_active());
+            crate::macos::set_native_key_hwnd(h);
+            native_mouse(NativeMouse::Button {
+                hwnd: h,
+                client: Some(POINT { x: 300, y: 200 }),
+                screen: POINT { x: 400, y: 400 },
+                button: MouseButton::Left,
+                down: true,
+                clicks: 1,
+            });
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::INPUT, wm::INPUT, message::PM_REMOVE), TRUE);
+            assert_eq!(m.wparam, 0, "RIM_INPUT foreground delivery on first-click activation");
+            crate::macos::set_native_key_hwnd(0);
+            drain(&mut m);
+
+            // 5. Relative mode delivers virtual WM_MOUSEMOVE + paired clicks at clamped virtual cursor position.
+            set_active_window(h, true);
+            let prev_nc = crate::macos::mouse_on_nonclient();
+            let prev_resizing = crate::macos::live_resizing();
+            crate::macos::set_mouse_on_nonclient(false);
+            crate::macos::set_live_resizing(false);
+            let mut hides = 0;
+            while super::cursor::ShowCursor(FALSE) >= 0 {
+                hides += 1;
+            }
+            hides += 1;
+            assert!(super::cursor::relative_mode());
+            super::cursor::SetCursorPos(740, 560);
+            drain(&mut m);
+            native_mouse(NativeMouse::Move {
+                hwnd: h,
+                client: None,
+                screen: POINT { x: 740, y: 560 },
+                dx: 15.0,
+                dy: -10.0,
+            });
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::MOUSEMOVE, wm::MOUSEMOVE, message::PM_REMOVE), TRUE);
+            assert_eq!((m.lparam as i16 as i32, (m.lparam >> 16) as i16 as i32), (655, 350));
+
+            // Restore state.
+            for _ in 0..hides {
+                super::cursor::ShowCursor(TRUE);
+            }
+            crate::macos::set_mouse_on_nonclient(prev_nc);
+            crate::macos::set_live_resizing(prev_resizing);
+            assert_eq!(RegisterRawInputDevices(&dev_rem, 1, 16), TRUE);
+            let _ = window::DestroyWindow(hwnd);
+            let _ = super::class::UnregisterClassW(cls.as_ptr(), std::ptr::null_mut());
         })
         .join()
         .unwrap();

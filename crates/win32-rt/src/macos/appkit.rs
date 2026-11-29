@@ -30,7 +30,7 @@ use objc2_quartz_core::CAMetalLayer;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 
 #[repr(C)]
@@ -252,6 +252,27 @@ define_class!(
 );
 
 define_class!(
+    /// Full-bleed background subview hosting the `CAMetalLayer`.
+    /// Accepts first mouse clicks so clicking an inactive window registers
+    /// immediately without stealing first responder from [`AW2View`].
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "AW2MetalView"]
+    pub struct AW2MetalView;
+
+    impl AW2MetalView {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _e: Option<&AnyObject>) -> bool {
+            true
+        }
+        #[unsafe(method(isOpaque))]
+        fn is_opaque(&self) -> bool {
+            true
+        }
+    }
+);
+
+define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "AW2WindowDelegate"]
@@ -277,17 +298,31 @@ define_class!(
         }
         #[unsafe(method(windowDidBecomeKey:))]
         fn did_become_key(&self, _n: &NSNotification) {
-            native_event(self.hwnd(), NativeEvent::Activated(true));
+            let hwnd = self.hwnd();
+            super::set_native_key_hwnd(hwnd);
+            sync_pointer_location_for_hwnd(hwnd);
+            native_event(hwnd, NativeEvent::Activated(true));
             update_presentation();
+            crate::user32::cursor::update_state();
         }
         #[unsafe(method(windowDidResignKey:))]
         fn did_resign_key(&self, _n: &NSNotification) {
-            native_event(self.hwnd(), NativeEvent::Activated(false));
+            let hwnd = self.hwnd();
+            if super::native_key_hwnd() == hwnd {
+                super::set_native_key_hwnd(0);
+            }
+            release_cursor_capture_now();
+            native_event(hwnd, NativeEvent::Activated(false));
             update_presentation();
         }
         #[unsafe(method(windowDidMiniaturize:))]
         fn did_miniaturize(&self, _n: &NSNotification) {
-            native_event(self.hwnd(), NativeEvent::Minimized(true));
+            let hwnd = self.hwnd();
+            if super::native_key_hwnd() == hwnd {
+                super::set_native_key_hwnd(0);
+            }
+            release_cursor_capture_now();
+            native_event(hwnd, NativeEvent::Minimized(true));
         }
         #[unsafe(method(windowDidDeminiaturize:))]
         fn did_deminiaturize(&self, _n: &NSNotification) {
@@ -295,11 +330,18 @@ define_class!(
         }
         #[unsafe(method(windowWillStartLiveResize:))]
         fn will_start_live_resize(&self, _n: &NSNotification) {
+            super::set_live_resizing(true);
+            release_cursor_capture_now();
             native_event(self.hwnd(), NativeEvent::EnterSizeMove);
         }
         #[unsafe(method(windowDidEndLiveResize:))]
         fn did_end_live_resize(&self, _n: &NSNotification) {
+            super::set_live_resizing(false);
             native_event(self.hwnd(), NativeEvent::ExitSizeMove);
+            if let Some(hwnd) = key_hwnd() {
+                sync_pointer_location_for_hwnd(hwnd);
+            }
+            crate::user32::cursor::update_state();
         }
         #[unsafe(method(windowDidChangeBackingProperties:))]
         fn did_change_backing(&self, _n: &NSNotification) {
@@ -314,7 +356,7 @@ define_class!(
                 w.shared.scale.store(s.to_bits(), Ordering::Release);
                 let cr = w.window.contentRectForFrameRect(w.window.frame());
                 let client = display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height);
-                w.shared.set_client_size(client.width(), client.height());
+                w.shared.set_client_rect(client);
                 let dpi = (s * 96.0).round().max(48.0) as u32;
                 log::info!("hwnd {hwnd:#x}: backing scale now {s} ({dpi} DPI)");
                 (dpi, client, w.programmatic.get() || w.window.isMiniaturized())
@@ -383,6 +425,26 @@ define_class!(
             update_presentation();
             crate::dxgi::notify_adapters_changed();
         }
+        #[unsafe(method(applicationDidResignActive:))]
+        fn did_resign_active(&self, _n: &NSNotification) {
+            let prev = super::native_key_hwnd();
+            super::set_native_key_hwnd(0);
+            release_cursor_capture_now();
+            if prev != 0 {
+                native_event(prev, NativeEvent::Activated(false));
+            }
+            update_presentation();
+        }
+        #[unsafe(method(applicationDidBecomeActive:))]
+        fn did_become_active(&self, _n: &NSNotification) {
+            if let Some(hwnd) = key_hwnd() {
+                super::set_native_key_hwnd(hwnd);
+                sync_pointer_location_for_hwnd(hwnd);
+                native_event(hwnd, NativeEvent::Activated(true));
+            }
+            update_presentation();
+            crate::user32::cursor::update_state();
+        }
     }
 );
 
@@ -408,7 +470,7 @@ struct SavedWindowed {
 struct NativeWin {
     window: Retained<AW2Window>,
     view: Retained<AW2View>,
-    _metal_view: Retained<NSView>,
+    _metal_view: Retained<AW2MetalView>,
     _delegate: Retained<AW2WindowDelegate>,
     layer: Retained<CAMetalLayer>,
     shared: Arc<WindowShared>,
@@ -438,16 +500,48 @@ pub(super) fn hwnd_for_window(w: &NSWindow) -> Option<usize> {
     WINDOWS.with(|m| m.borrow().iter().find(|(_, n)| Retained::as_ptr(&n.window) as usize == p).map(|(h, _)| *h))
 }
 
-/// Content rect of a window in Cocoa global points.
-pub(super) fn content_rect(hwnd: usize) -> Option<NSRect> {
-    with_win(hwnd, |w| w.window.contentRectForFrameRect(w.window.frame()))
+/// HWND of our currently key `NSWindow`, if any.
+pub(super) fn key_hwnd() -> Option<usize> {
+    WINDOWS.with(|m| m.borrow().iter().find(|(_, w)| w.window.isKeyWindow()).map(|(h, _)| *h))
+}
+
+/// Pure snapshot of a window's Cocoa frame/content rect, Retina scale, Win32 client
+/// rect, and active swapchain size for shared coordinate mapping. Main thread only,
+/// zero `user32` locks.
+pub(super) fn window_viewport_geometry(hwnd: usize) -> Option<display::WindowViewportGeometry> {
+    with_win(hwnd, |w| {
+        let frame = w.window.frame();
+        let cr = w.window.contentRectForFrameRect(frame);
+        let scale = f64::from_bits(w.shared.scale.load(Ordering::Acquire));
+        display::WindowViewportGeometry {
+            window_frame_pt: (frame.origin.x, frame.origin.y, frame.size.width, frame.size.height),
+            content_rect_pt: (cr.origin.x, cr.origin.y, cr.size.width, cr.size.height),
+            scale: if scale.is_finite() && scale > 0.0 { scale } else { 1.0 },
+            client_origin_px: w.shared.client_origin(),
+            client_size_px: w.shared.client_size(),
+            swapchain_px: w.shared.swapchain_size(),
+        }
+    })
+}
+
+fn sync_pointer_location_for_hwnd(hwnd: usize) {
+    let loc = NSEvent::mouseLocation();
+    if let Some(geom) = window_viewport_geometry(hwnd) {
+        let on_nc = geom.is_on_nonclient_frame(loc.x, loc.y);
+        let in_vp = matches!(
+            geom.map_cocoa_global_point(loc.x, loc.y),
+            display::WindowPointHit::InsideViewport { .. }
+        );
+        super::set_mouse_on_nonclient(on_nc);
+        super::set_mouse_in_client(in_vp);
+    }
 }
 
 fn frame_changed(hwnd: usize) {
     let Some((client, programmatic)) = with_win(hwnd, |w| {
         let cr = w.window.contentRectForFrameRect(w.window.frame());
         let client = display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height);
-        w.shared.set_client_size(client.width(), client.height());
+        w.shared.set_client_rect(client);
         (client, w.programmatic.get() || w.window.isMiniaturized())
     }) else {
         return;
@@ -654,10 +748,17 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
 
     // Host CAMetalLayer on a dedicated full-bleed background subview so native
     // AppKit child controls added to `view` composite cleanly above it.
-    let metal_view = NSView::initWithFrame(NSView::alloc(mtm), bounds);
+    let metal_view: Retained<AW2MetalView> = unsafe {
+        let this = AW2MetalView::alloc(mtm).set_ivars(());
+        msg_send![super(this), initWithFrame: bounds]
+    };
     let _: () = unsafe { msg_send![&*metal_view, setAutoresizingMask: 18usize] };
     let layer = CAMetalLayer::new();
-    let win_scale = display::scale_for_rect(&desc.client);
+    let win_scale = if display::retina_enabled() {
+        window.backingScaleFactor().max(1.0)
+    } else {
+        1.0
+    };
     layer.setContentsScale(win_scale);
     layer.setOpaque(true);
     let _: () = unsafe { msg_send![&*layer, setContentsGravity: &*NSString::from_str("resizeAspect")] };
@@ -671,13 +772,12 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
     let delegate = AW2WindowDelegate::new(mtm, hwnd);
     window.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
 
-    let shared = Arc::new(WindowShared {
-        layer: Retained::as_ptr(&layer) as usize,
-        client_px: AtomicU64::new(0),
-        scale: AtomicU64::new(window.backingScaleFactor().to_bits()),
-        occluded: AtomicBool::new(false),
-    });
-    shared.set_client_size(desc.client.width(), desc.client.height());
+    let shared = Arc::new(WindowShared::new(
+        Retained::as_ptr(&layer) as usize,
+        desc.client,
+        win_scale,
+        false,
+    ));
     super::register_shared(hwnd, shared.clone());
     log::info!(
         "NSWindow for hwnd {hwnd:#x}: {:?} content {}x{} px ({}x{} pt) at ({},{}) style {:?}",
@@ -724,6 +824,10 @@ pub(super) fn window_destroy(hwnd: usize) {
     }
     let w = WINDOWS.with(|m| m.borrow_mut().remove(&hwnd));
     super::unregister_shared(hwnd);
+    if super::native_key_hwnd() == hwnd {
+        super::set_native_key_hwnd(0);
+        release_cursor_capture_now();
+    }
     if let Some(w) = w {
         w.window.setDelegate(None);
         w.window.orderOut(None);
@@ -745,7 +849,7 @@ pub(super) fn window_set_frame(hwnd: usize, client: RECT) {
         w.window.setFrame_display(frame, true);
         w.programmatic.set(false);
         w.desc.borrow_mut().client = client;
-        w.shared.set_client_size(client.width(), client.height());
+        w.shared.set_client_rect(client);
     });
     reposition_child_controls(hwnd);
     update_presentation();
@@ -824,7 +928,7 @@ fn window_set_dxgi_fullscreen(hwnd: usize, fullscreen: bool, target_rect: Option
             let cr = w.window.contentRectForFrameRect(w.window.frame());
             let client = display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height);
             w.desc.borrow_mut().client = client;
-            w.shared.set_client_size(client.width(), client.height());
+            w.shared.set_client_rect(client);
             log::info!(
                 "NSWindow for hwnd {hwnd:#x}: entered DXGI borderless fullscreen ({}x{} px)",
                 client.width(),
@@ -847,7 +951,7 @@ fn window_set_dxgi_fullscreen(hwnd: usize, fullscreen: bool, target_rect: Option
             let cr = w.window.contentRectForFrameRect(w.window.frame());
             let client = display::cocoa_to_px(cr.origin.x, cr.origin.y, cr.size.width, cr.size.height);
             w.desc.borrow_mut().client = client;
-            w.shared.set_client_size(client.width(), client.height());
+            w.shared.set_client_rect(client);
             log::info!(
                 "NSWindow for hwnd {hwnd:#x}: restored windowed frame ({}x{} px)",
                 client.width(),
@@ -899,6 +1003,10 @@ pub(super) fn window_show(hwnd: usize, show: bool, activate: bool) {
                 schedule_screenshot(hwnd);
             }
         } else {
+            if super::native_key_hwnd() == hwnd {
+                super::set_native_key_hwnd(0);
+                release_cursor_capture_now();
+            }
             w.window.orderOut(None);
         }
     });
@@ -1036,15 +1144,32 @@ pub(super) fn cursor_update(s: CursorState) {
     apply_cursor(s, active_cursor_scale());
 }
 
-/// Called from `events::locate` when the pointer moves so moving onto the macOS
-/// title bar or outside the window immediately restores the visible arrow cursor,
-/// and moving a custom cursor across mixed-DPI screens updates its point size.
-pub(super) fn refresh_cursor_for_client(inside: bool, scale: f64) {
-    let prev = super::mouse_in_client();
+/// Immediately release macOS cursor disassociation and hidden state on the AppKit
+/// main thread (called on focus loss, Cmd-Tab, live resize, minimize, hide, destroy).
+fn release_cursor_capture_now() {
+    if CURSOR_RELATIVE.with(|c| c.replace(false)) {
+        unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
+        log::debug!("native cursor relative=false (immediate release)");
+    }
+    if CURSOR_HIDDEN.with(|c| c.replace(false)) {
+        NSCursor::unhide();
+        log::debug!("native cursor hidden=false (immediate release)");
+    }
+    NSCursor::arrowCursor().set();
+    crate::user32::cursor::on_native_focus_lost();
+}
+
+/// Called from `events::locate` when the pointer moves (outside relative mode) so
+/// moving onto the macOS title bar, black bars, or outside the window immediately
+/// restores the visible arrow cursor, and moving back in re-evaluates capture state.
+pub(super) fn refresh_cursor_for_client(inside: bool, on_nonclient: bool, scale: f64) {
+    let prev_in = super::mouse_in_client();
+    let prev_nc = super::mouse_on_nonclient();
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let scale_changed = LAST_CURSOR_SCALE.with(|c| (c.get() - scale).abs() > 1e-6);
-    if prev != inside {
+    if prev_in != inside || prev_nc != on_nonclient {
         super::set_mouse_in_client(inside);
+        super::set_mouse_on_nonclient(on_nonclient);
         let s = LAST_CURSOR.with(|last| last.borrow().clone());
         apply_cursor(s, scale);
         crate::user32::cursor::update_state();
@@ -1117,24 +1242,54 @@ fn custom_ns_cursor(img: &CustomCursorImage, scale: f64) -> Option<Retained<NSCu
 
 fn apply_cursor(s: CursorState, scale: f64) {
     let mtm = mtm();
+    let app = NSApplication::sharedApplication(mtm);
+    let key = key_hwnd();
+    let app_has_key = app.isActive() && key.is_some();
+    let already_rel = CURSOR_RELATIVE.with(|c| c.get());
+    let relative = s.relative
+        && app_has_key
+        && !super::cursor_capture_disallowed()
+        && !super::live_resizing()
+        && (already_rel || !super::mouse_on_nonclient());
+    if s.relative && !relative {
+        crate::user32::cursor::on_native_focus_lost();
+    }
     let in_client = super::fullscreen_takeover()
         || super::dxgi_fullscreen_active()
         || super::mouse_in_client();
-    let relative = s.relative && !super::cursor_capture_disallowed() && in_client;
-    let hidden = s.hidden && in_client;
+    let hidden = relative || (s.hidden && app_has_key && in_client);
     LAST_CURSOR_SCALE.with(|c| c.set(scale));
 
     if CURSOR_RELATIVE.with(|c| c.replace(relative)) != relative {
-        unsafe { CGAssociateMouseAndMouseCursorPosition(!relative as i32) };
         if relative {
-            // Park the (frozen, hidden) pointer over our window so clicks
-            // can't land in another app.
-            let key = WINDOWS.with(|m| m.borrow().iter().find(|(_, w)| w.window.isKeyWindow()).map(|(h, _)| *h));
-            if let Some(cr) = key.and_then(content_rect) {
-                let ph = display::primary_height_pt();
-                let c = CGPoint { x: cr.origin.x + cr.size.width / 2.0, y: ph - (cr.origin.y + cr.size.height / 2.0) };
-                unsafe { CGWarpMouseCursorPosition(c) };
+            // Park the pointer inside the active window's rendered viewport BEFORE
+            // disassociating mouse motion so clicks can never land in another app
+            // or on the title bar.
+            if let Some(geom) = key.and_then(window_viewport_geometry) {
+                let (cx, cy) = geom
+                    .viewport()
+                    .map(|vp| {
+                        let sc = if geom.scale.is_finite() && geom.scale > 0.0 {
+                            geom.scale
+                        } else {
+                            1.0
+                        };
+                        let mid_x_pt = geom.content_rect_pt.0 + (vp.origin_x + vp.width * 0.5) / sc;
+                        let mid_y_pt = geom.content_rect_pt.1 + geom.content_rect_pt.3
+                            - (vp.origin_y + vp.height * 0.5) / sc;
+                        (mid_x_pt, display::primary_height_pt() - mid_y_pt)
+                    })
+                    .unwrap_or_else(|| {
+                        let (x, y, w, h) = geom.content_rect_pt;
+                        (x + w * 0.5, display::primary_height_pt() - (y + h * 0.5))
+                    });
+                unsafe { CGWarpMouseCursorPosition(CGPoint { x: cx, y: cy }) };
             }
+            super::set_mouse_in_client(true);
+            super::set_mouse_on_nonclient(false);
+            unsafe { CGAssociateMouseAndMouseCursorPosition(0) };
+        } else {
+            unsafe { CGAssociateMouseAndMouseCursorPosition(1) };
         }
         log::debug!("native cursor relative={relative}");
     }
@@ -1161,11 +1316,13 @@ fn apply_cursor(s: CursorState, scale: f64) {
         };
         c.set();
     }
-    let _ = mtm;
 }
 
 pub(super) fn cursor_warp(p: POINT) {
-    let (cx, cy) = display::px_point_to_cg(p);
+    let (cx, cy) = key_hwnd()
+        .and_then(window_viewport_geometry)
+        .and_then(|g| g.map_win32_screen_to_cg(p, display::primary_height_pt()))
+        .unwrap_or_else(|| display::px_point_to_cg(p));
     unsafe { CGWarpMouseCursorPosition(CGPoint { x: cx, y: cy }) };
 }
 
@@ -3972,6 +4129,7 @@ pub(super) fn notify_static_click_if_hit(ev: &NSEvent, mtm: MainThreadMarker) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {

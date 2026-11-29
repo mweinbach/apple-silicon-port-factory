@@ -306,7 +306,7 @@ pub unsafe fn create_for_d3d11(
             latency,
         }),
     });
-    crate::macos::set_active_swapchain_size(w, h);
+    crate::macos::set_window_swapchain_size(hwnd, w, h);
     std::ptr::write_unaligned(out, o as *mut c_void);
     log::info!(
         target: "d3d",
@@ -596,7 +596,7 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     st.desc.buffer_count = count;
     st.desc.flags = flags;
     st.source_size = (w, h);
-    crate::macos::set_active_swapchain_size(w, h);
+    crate::macos::set_window_swapchain_size(s.hwnd, w, h);
     S_OK
 }
 

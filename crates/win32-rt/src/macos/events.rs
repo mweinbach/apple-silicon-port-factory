@@ -4,8 +4,8 @@
 //! Cmd+Q / Cmd+H reach the menu); mouse events are forwarded too so window
 //! dragging, resizing and activation clicks keep working.
 
-use super::appkit::{content_rect, hwnd_for_window};
-use super::display;
+use super::appkit::{hwnd_for_window, key_hwnd, window_viewport_geometry};
+use super::display::{self, WindowPointHit};
 use crate::user32::input::{self, MouseButton, NativeKey, NativeMouse};
 use crate::user32::POINT;
 use objc2_app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
@@ -62,10 +62,54 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
         | NSEventType::LeftMouseDragged
         | NSEventType::RightMouseDragged
         | NSEventType::OtherMouseDragged => {
-            let (hwnd, client, screen) = locate(ev, mtm);
             let (dx, dy) = move_delta(ev);
-            input::native_mouse(NativeMouse::Move { hwnd, client, screen, dx, dy });
-            app.sendEvent(ev);
+            let located = locate(ev, mtm);
+            let mut forward_to_appkit = true;
+            match located {
+                LocatedMouse::Relative { hwnd, screen } => {
+                    input::native_mouse(NativeMouse::Move { hwnd, client: None, screen, dx, dy });
+                    if hwnd != 0 && ty != NSEventType::MouseMoved {
+                        // Don't let AppKit start a titlebar/window drag from frozen-pointer drags.
+                        forward_to_appkit = false;
+                    }
+                }
+                LocatedMouse::InsideViewport { hwnd, client, screen } => {
+                    input::native_mouse(NativeMouse::Move { hwnd, client: Some(client), screen, dx, dy });
+                }
+                LocatedMouse::BlackBar { hwnd, clamped_client, clamped_screen, cocoa: (sx, sy) } => {
+                    let cap = input::capture_window();
+                    if cap != 0 || input::any_button_pressed() {
+                        let (target, client, screen) = if cap != 0 && cap != hwnd {
+                            window_viewport_geometry(cap)
+                                .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                                .map(|(c, s)| (cap, Some(c), s))
+                                .unwrap_or((cap, None, clamped_screen))
+                        } else {
+                            (hwnd, Some(clamped_client), clamped_screen)
+                        };
+                        input::native_mouse(NativeMouse::Move { hwnd: target, client, screen, dx, dy });
+                    } else if let Some(c) = crate::user32::cursor::clip_violation(clamped_screen)
+                        .or_else(|| crate::user32::cursor::clip_violation(display::cocoa_point_to_px(sx, sy)))
+                    {
+                        super::appkit::cursor_warp(c);
+                    }
+                }
+                LocatedMouse::Outside { screen, cocoa: (sx, sy) } => {
+                    let cap = input::capture_window();
+                    if cap != 0 {
+                        let (client, mapped_screen) = window_viewport_geometry(cap)
+                            .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                            .map(|(c, s)| (Some(c), s))
+                            .unwrap_or((None, screen));
+                        input::native_mouse(NativeMouse::Move { hwnd: cap, client, screen: mapped_screen, dx, dy });
+                    } else {
+                        input::native_mouse(NativeMouse::Move { hwnd: 0, client: None, screen, dx, dy });
+                    }
+                }
+            }
+            if forward_to_appkit {
+                app.sendEvent(ev);
+            }
         }
         NSEventType::LeftMouseDown
         | NSEventType::LeftMouseUp
@@ -73,30 +117,146 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
         | NSEventType::RightMouseUp
         | NSEventType::OtherMouseDown
         | NSEventType::OtherMouseUp => {
-            let (hwnd, client, screen) = locate(ev, mtm);
-            let down = matches!(ty, NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown);
-            let button = match ev.buttonNumber() {
-                0 => MouseButton::Left,
-                1 => MouseButton::Right,
-                2 => MouseButton::Middle,
-                3 => MouseButton::X1,
-                4 => MouseButton::X2,
-                _ => {
-                    app.sendEvent(ev);
+            let down = matches!(
+                ty,
+                NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
+            );
+            let button = match ty {
+                NSEventType::LeftMouseDown | NSEventType::LeftMouseUp => MouseButton::Left,
+                NSEventType::RightMouseDown | NSEventType::RightMouseUp => MouseButton::Right,
+                _ => match ev.buttonNumber() {
+                    0 => MouseButton::Left,
+                    1 => MouseButton::Right,
+                    2 => MouseButton::Middle,
+                    3 => MouseButton::X1,
+                    4 => MouseButton::X2,
+                    _ => {
+                        app.sendEvent(ev);
+                        return;
+                    }
+                },
+            };
+            let located = locate(ev, mtm);
+            let clicks = ev.clickCount() as i64;
+            let mut forwarded_before = false;
+            if down && matches!(located, LocatedMouse::InsideViewport { .. }) {
+                if let Some(win) = ev.window(mtm) {
+                    if hwnd_for_window(&win).is_some() && (!app.isActive() || !win.isKeyWindow()) {
+                        // Activate and make key FIRST so windowDidBecomeKey updates
+                        // NATIVE_KEY_HWND and queues Activated(true) ahead of the click.
+                        app.sendEvent(ev);
+                        forwarded_before = true;
+                    }
+                }
+            }
+            match located {
+                LocatedMouse::Relative { hwnd, screen } => {
+                    input::native_mouse(NativeMouse::Button {
+                        hwnd,
+                        client: None,
+                        screen,
+                        button,
+                        down,
+                        clicks,
+                    });
+                    // In relative mode the frozen pointer may sit on a title bar;
+                    // never let AppKit start a window drag from game clicks.
+                    if hwnd == 0 {
+                        app.sendEvent(ev);
+                    }
                     return;
                 }
-            };
-            input::native_mouse(NativeMouse::Button { hwnd, client, screen, button, down, clicks: ev.clickCount() as i64 });
-            if down && matches!(button, MouseButton::Left) {
-                super::appkit::notify_static_click_if_hit(ev, mtm);
-            }
-            // In relative mode the frozen pointer may sit on a title bar;
-            // don't let AppKit start a window drag from game clicks.
-            if !crate::user32::cursor::relative_mode() || hwnd == 0 {
-                app.sendEvent(ev);
-                if matches!(button, MouseButton::Left) {
-                    super::appkit::sync_focused_edit_selection(ev, mtm);
+                LocatedMouse::InsideViewport { hwnd, client, screen } => {
+                    if forwarded_before {
+                        // Sync hover position and GetCursorPos before WM_*BUTTONDOWN on
+                        // first-click-to-focus.
+                        input::native_mouse(NativeMouse::Move {
+                            hwnd,
+                            client: Some(client),
+                            screen,
+                            dx: 0.0,
+                            dy: 0.0,
+                        });
+                    }
+                    input::native_mouse(NativeMouse::Button {
+                        hwnd,
+                        client: Some(client),
+                        screen,
+                        button,
+                        down,
+                        clicks,
+                    });
+                    if down && matches!(button, MouseButton::Left) {
+                        super::appkit::notify_static_click_if_hit(ev, mtm);
+                    }
                 }
+                LocatedMouse::BlackBar { hwnd, clamped_client, clamped_screen, cocoa: (sx, sy) } => {
+                    let cap = input::capture_window();
+                    if down {
+                        // Clicks in pillarbox/letterbox black bars must not map to wrong UI positions.
+                        if cap != 0 {
+                            let (client, screen) = if cap == hwnd {
+                                (Some(clamped_client), clamped_screen)
+                            } else {
+                                window_viewport_geometry(cap)
+                                    .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                                    .map(|(c, s)| (Some(c), s))
+                                    .unwrap_or((None, clamped_screen))
+                            };
+                            input::native_mouse(NativeMouse::Button {
+                                hwnd: cap,
+                                client,
+                                screen,
+                                button,
+                                down,
+                                clicks,
+                            });
+                        }
+                    } else if cap != 0 || input::button_has_active_press(button) {
+                        // Always pair WM_*BUTTONUP when a press started inside the viewport.
+                        let target = if cap != 0 { cap } else { input::button_press_target(button) };
+                        let (client, screen) = if target == hwnd {
+                            (Some(clamped_client), clamped_screen)
+                        } else {
+                            window_viewport_geometry(target)
+                                .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                                .map(|(c, s)| (Some(c), s))
+                                .unwrap_or((None, clamped_screen))
+                        };
+                        input::native_mouse(NativeMouse::Button {
+                            hwnd: target,
+                            client,
+                            screen,
+                            button,
+                            down,
+                            clicks,
+                        });
+                    }
+                }
+                LocatedMouse::Outside { screen, cocoa: (sx, sy) } => {
+                    let cap = input::capture_window();
+                    if cap != 0 || (!down && input::button_has_active_press(button)) {
+                        let target = if cap != 0 { cap } else { input::button_press_target(button) };
+                        let (client, mapped_screen) = window_viewport_geometry(target)
+                            .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                            .map(|(c, s)| (Some(c), s))
+                            .unwrap_or((None, screen));
+                        input::native_mouse(NativeMouse::Button {
+                            hwnd: target,
+                            client,
+                            screen: mapped_screen,
+                            button,
+                            down,
+                            clicks,
+                        });
+                    }
+                }
+            }
+            if !forwarded_before {
+                app.sendEvent(ev);
+            }
+            if matches!(button, MouseButton::Left) {
+                super::appkit::sync_focused_edit_selection(ev, mtm);
             }
         }
         NSEventType::ScrollWheel => {
@@ -104,7 +264,13 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                 app.sendEvent(ev);
                 return;
             }
-            let (_, _, screen) = locate(ev, mtm);
+            let screen = match locate(ev, mtm) {
+                LocatedMouse::Relative { screen, .. } | LocatedMouse::InsideViewport { screen, .. } => screen,
+                LocatedMouse::BlackBar { .. } | LocatedMouse::Outside { .. } => {
+                    app.sendEvent(ev);
+                    return;
+                }
+            };
             let (dy, dx) = wheel_notches(ev);
             let (ay, ax) = WHEEL_ACC.with(|a| {
                 let (mut ay, mut ax) = a.get();
@@ -125,9 +291,16 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
     }
 }
 
-/// Window under the event (if it is ours and the point is in its content
-/// area), client position, and Win32 screen position.
-fn locate(ev: &NSEvent, mtm: MainThreadMarker) -> (usize, Option<POINT>, POINT) {
+enum LocatedMouse {
+    Relative { hwnd: usize, screen: POINT },
+    InsideViewport { hwnd: usize, client: POINT, screen: POINT },
+    BlackBar { hwnd: usize, clamped_client: POINT, clamped_screen: POINT, cocoa: (f64, f64) },
+    Outside { screen: POINT, cocoa: (f64, f64) },
+}
+
+/// Locate a mouse NSEvent against our windows, Retina backing scale, title bar,
+/// and aspect-fit swapchain viewport.
+fn locate(ev: &NSEvent, mtm: MainThreadMarker) -> LocatedMouse {
     let loc = ev.locationInWindow();
     let win = ev.window(mtm);
     let (sx, sy) = match &win {
@@ -137,23 +310,47 @@ fn locate(ev: &NSEvent, mtm: MainThreadMarker) -> (usize, Option<POINT>, POINT) 
         }
         None => (loc.x, loc.y),
     };
-    let screen = display::cocoa_point_to_px(sx, sy);
+    if crate::user32::cursor::relative_mode() {
+        let hwnd = win
+            .as_deref()
+            .and_then(hwnd_for_window)
+            .or_else(key_hwnd)
+            .unwrap_or_else(input::active_window);
+        return LocatedMouse::Relative {
+            hwnd,
+            screen: crate::user32::cursor::cursor_pos(),
+        };
+    }
+    let raw_screen = display::cocoa_point_to_px(sx, sy);
     let s = display::scale_for_cocoa_point(sx, sy);
     let Some(hwnd) = win.as_deref().and_then(hwnd_for_window) else {
-        super::appkit::refresh_cursor_for_client(false, s);
-        return (0, None, screen);
+        super::appkit::refresh_cursor_for_client(false, false, s);
+        return LocatedMouse::Outside { screen: raw_screen, cocoa: (sx, sy) };
     };
-    let Some(cr) = content_rect(hwnd) else {
-        super::appkit::refresh_cursor_for_client(false, s);
-        return (0, None, screen);
+    let Some(geom) = window_viewport_geometry(hwnd) else {
+        super::appkit::refresh_cursor_for_client(false, false, s);
+        return LocatedMouse::Outside { screen: raw_screen, cocoa: (sx, sy) };
     };
-    let inside = sx >= cr.origin.x && sx < cr.origin.x + cr.size.width && sy > cr.origin.y && sy <= cr.origin.y + cr.size.height;
-    super::appkit::refresh_cursor_for_client(inside, s);
-    if !inside {
-        return (0, None, screen);
+    match geom.map_cocoa_global_point(sx, sy) {
+        WindowPointHit::InsideViewport { client, screen } => {
+            super::appkit::refresh_cursor_for_client(true, false, geom.scale);
+            LocatedMouse::InsideViewport { hwnd, client, screen }
+        }
+        WindowPointHit::BlackBar { clamped_client, clamped_screen } => {
+            super::appkit::refresh_cursor_for_client(false, false, geom.scale);
+            LocatedMouse::BlackBar {
+                hwnd,
+                clamped_client,
+                clamped_screen,
+                cocoa: (sx, sy),
+            }
+        }
+        WindowPointHit::OutsideContent => {
+            let on_nc = geom.is_on_nonclient_frame(sx, sy);
+            super::appkit::refresh_cursor_for_client(false, on_nc, geom.scale);
+            LocatedMouse::Outside { screen: raw_screen, cocoa: (sx, sy) }
+        }
     }
-    let client = POINT { x: ((sx - cr.origin.x) * s).floor() as i32, y: ((cr.origin.y + cr.size.height - sy) * s).floor() as i32 };
-    (hwnd, Some(client), screen)
 }
 
 /// Device-dependent modifier bits (IOKit NX_DEVICE*KEYMASK) by mac key code.

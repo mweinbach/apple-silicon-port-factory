@@ -388,7 +388,7 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
             pending_latency_drain,
         }),
     });
-    crate::macos::set_active_swapchain_size(w, h);
+    crate::macos::set_window_swapchain_size(hwnd, w, h);
     *out = o as *mut c_void;
     tr!(Call::CreateSwapChain { queue: queue as u64, swapchain: o as u64, desc: tr::raw(&d) });
     log::info!(target: "d3d", "CreateSwapChain(hwnd {hwnd:#x}, {w}x{h}, {}, {count} buffers, flags {:#x}) -> {o:?}", d3d12_metal::format::name(desc.format), desc.flags);
@@ -783,7 +783,7 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     st.desc.buffer_count = count;
     st.desc.flags = flags;
     st.source_size = (w, h);
-    crate::macos::set_active_swapchain_size(w, h);
+    crate::macos::set_window_swapchain_size(s.hwnd, w, h);
     log::info!(target: "d3d", "ResizeBuffers -> {w}x{h} {} x{count}", d3d12_metal::format::name(fmt));
     S_OK
 }

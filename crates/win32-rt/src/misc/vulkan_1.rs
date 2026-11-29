@@ -2873,6 +2873,7 @@ pub unsafe extern "win64" fn vkCreateSwapchainKHR(
             .get(&info.surface)
             .map(|s| s.hwnd)
             .unwrap_or(0);
+        crate::macos::set_window_swapchain_size(hwnd, info.image_extent_width, info.image_extent_height);
         live_swapchains().lock().unwrap().insert(
             out,
             SwapchainRecord {
@@ -5432,16 +5433,15 @@ mod tests {
             const TEST_HWND: usize = 0x0000_7F00_0001_4B56;
             #[cfg(target_os = "macos")]
             let _hwnd_guard = {
-                use std::sync::atomic::{AtomicBool, AtomicU64};
                 use std::sync::Arc;
                 let layer = objc2_quartz_core::CAMetalLayer::new();
                 let layer_ptr = objc2::rc::Retained::as_ptr(&layer) as usize;
-                let shared = Arc::new(crate::macos::WindowShared {
-                    layer: layer_ptr,
-                    client_px: AtomicU64::new(640u64 | (480u64 << 32)),
-                    scale: AtomicU64::new(1.0f64.to_bits()),
-                    occluded: AtomicBool::new(false),
-                });
+                let shared = Arc::new(crate::macos::WindowShared::new(
+                    layer_ptr,
+                    crate::user32::RECT::new(0, 0, 640, 480),
+                    1.0,
+                    false,
+                ));
                 crate::macos::register_shared(TEST_HWND, shared);
                 TestHwndGuard {
                     hwnd: TEST_HWND,
