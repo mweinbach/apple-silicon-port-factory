@@ -429,7 +429,7 @@ unsafe fn handle_open_dsm(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u1
     }
 }
 
-unsafe fn handle_close_dsm(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u16 {
+unsafe fn handle_close_dsm(p_origin: *mut TW_IDENTITY, _p_data: *mut c_void) -> u16 {
     let open_sources = {
         let mut st = state().lock().unwrap();
         if !st.initialized {
@@ -442,8 +442,15 @@ unsafe fn handle_close_dsm(p_origin: *mut TW_IDENTITY, p_data: *mut c_void) -> u
         std::mem::take(&mut st.active_sources)
     };
     // Close any lingering open data sources and release their loaded modules outside the mutex.
-    for src in open_sources {
-        let _ = invoke_ds_entry(src.ds_entry, p_origin, DG_CONTROL, DAT_IDENTITY, MSG_CLOSEDS, p_data);
+    for mut src in open_sources {
+        let _ = invoke_ds_entry(
+            src.ds_entry,
+            p_origin,
+            DG_CONTROL,
+            DAT_IDENTITY,
+            MSG_CLOSEDS,
+            (&mut src.identity as *mut TW_IDENTITY).cast(),
+        );
         if src.hmod != 0 {
             FreeLibrary(src.hmod as HMODULE);
         }
