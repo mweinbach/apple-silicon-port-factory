@@ -93,11 +93,9 @@ pub struct PICTDESC {
     pub cbSizeofstruct: u32,
     pub picType: u32,
     pub h_primary: usize,
-    pub arg1: usize,
-    pub arg2: i32,
-    pub _pad0: i32,
+    pub arg1: usize, // bmp.hpal: HPALETTE, or (wmf.xExt: i32, wmf.yExt: i32)
 }
-const _: () = assert!(std::mem::size_of::<PICTDESC>() == 32);
+const _: () = assert!(std::mem::size_of::<PICTDESC>() == 24);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -119,7 +117,57 @@ pub struct OCPFIPARAMS {
 }
 
 // ---------------------------------------------------------------------------
-// IFont COM Object (27 slots: IUnknown + 24 IFont methods)
+// Generic IDispatch stub methods for IFontDisp / IPictureDisp tear-off faces
+// ---------------------------------------------------------------------------
+
+unsafe extern "win64" fn olepro_disp_get_type_info_count<T>(
+    _this: *mut ComObj<T>,
+    pctinfo: *mut u32,
+) -> HRESULT {
+    if pctinfo.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(pctinfo, 0);
+    S_OK
+}
+
+unsafe extern "win64" fn olepro_disp_get_type_info<T>(
+    _this: *mut ComObj<T>,
+    _itinfo: u32,
+    _lcid: LCID,
+    pptinfo: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(pptinfo);
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn olepro_disp_get_ids_of_names<T>(
+    _this: *mut ComObj<T>,
+    _riid: *const Guid,
+    _names: *const *const u16,
+    _cnames: u32,
+    _lcid: LCID,
+    _rgdispid: *mut i32,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn olepro_disp_invoke<T>(
+    _this: *mut ComObj<T>,
+    _dispid: i32,
+    _riid: *const Guid,
+    _lcid: LCID,
+    _wflags: u16,
+    _params: *mut c_void,
+    _result: *mut c_void,
+    _excep: *mut c_void,
+    _argerr: *mut u32,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+// ---------------------------------------------------------------------------
+// IFont + IFontDisp COM Object (IFont: 27 slots; IFontDisp: 7 IDispatch slots)
 // ---------------------------------------------------------------------------
 
 struct OleFontState {
@@ -147,12 +195,86 @@ impl Drop for OleFontInner {
 
 type POleFont = *mut ComObj<OleFontInner>;
 
+struct FontDispFace {
+    font: POleFont,
+}
+
+impl Drop for FontDispFace {
+    fn drop(&mut self) {
+        unsafe {
+            ComObj::release(self.font);
+        }
+    }
+}
+
+type PFontDisp = *mut ComObj<FontDispFace>;
+
+unsafe extern "win64" fn font_disp_qi(
+    this: PFontDisp,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IDispatch || iid == IID_IFontDisp {
+        ComObj::add_ref(this);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        return S_OK;
+    }
+    font_qi(ComObj::inner(this).font, &iid, ppv)
+}
+
+fn ole_font_disp_vtbl() -> *const usize {
+    static VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+    register_vtable_once(&VTBL, || {
+        [
+            font_disp_qi as *const () as usize,
+            com_add_ref::<FontDispFace> as *const () as usize,
+            com_release::<FontDispFace> as *const () as usize,
+            olepro_disp_get_type_info_count::<FontDispFace> as *const () as usize,
+            olepro_disp_get_type_info::<FontDispFace> as *const () as usize,
+            olepro_disp_get_ids_of_names::<FontDispFace> as *const () as usize,
+            olepro_disp_invoke::<FontDispFace> as *const () as usize,
+        ]
+    })
+}
+
 unsafe extern "win64" fn font_qi(
     this: POleFont,
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_IFont, IID_IFontDisp, IID_IDispatch])
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IUnknown || iid == IID_IFont {
+        ComObj::add_ref(this);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        return S_OK;
+    }
+    if iid == IID_IDispatch || iid == IID_IFontDisp {
+        ComObj::add_ref(this);
+        let disp = ComObj::new(ole_font_disp_vtbl(), FontDispFace { font: this });
+        std::ptr::write_unaligned(ppv, disp as *mut c_void);
+        return S_OK;
+    }
+    crate::com::warn_qi_failed_once("olepro32::IFont", &iid);
+    E_NOINTERFACE
 }
 
 unsafe extern "win64" fn font_get_name(this: POleFont, pname: *mut *mut u16) -> HRESULT {
@@ -521,15 +643,75 @@ impl Drop for PicturePersistStream {
 
 type PPicPersist = *mut ComObj<PicturePersistStream>;
 
+struct PictureDispFace {
+    pic: POlePicture,
+}
+
+impl Drop for PictureDispFace {
+    fn drop(&mut self) {
+        unsafe {
+            ComObj::release(self.pic);
+        }
+    }
+}
+
+type PPicDisp = *mut ComObj<PictureDispFace>;
+
+unsafe extern "win64" fn pic_disp_qi(
+    this: PPicDisp,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IDispatch || iid == IID_IPictureDisp {
+        ComObj::add_ref(this);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        return S_OK;
+    }
+    pic_qi(ComObj::inner(this).pic, &iid, ppv)
+}
+
+fn ole_picture_disp_vtbl() -> *const usize {
+    static VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+    register_vtable_once(&VTBL, || {
+        [
+            pic_disp_qi as *const () as usize,
+            com_add_ref::<PictureDispFace> as *const () as usize,
+            com_release::<PictureDispFace> as *const () as usize,
+            olepro_disp_get_type_info_count::<PictureDispFace> as *const () as usize,
+            olepro_disp_get_type_info::<PictureDispFace> as *const () as usize,
+            olepro_disp_get_ids_of_names::<PictureDispFace> as *const () as usize,
+            olepro_disp_invoke::<PictureDispFace> as *const () as usize,
+        ]
+    })
+}
+
 fn pixels_to_himetric(px: i32) -> i32 {
     ((px as i64) * 2540 / 96) as i32
 }
 
 fn parse_image_header(data: &[u8]) -> Option<(i16, i32, i32)> {
+    // Strip optional OLE Picture stream header: "lt\0\0" (0x0000746C) + 4-byte length (at most once).
+    let data = if data.len() >= 12 && u32::from_le_bytes(data[0..4].try_into().ok()?) == 0x0000_746C
+    {
+        &data[8..]
+    } else {
+        data
+    };
     // BMP: 'B','M' + BITMAPINFOHEADER at offset 14
     if data.len() >= 26 && &data[0..2] == b"BM" {
         let w = i32::from_le_bytes(data[18..22].try_into().ok()?);
-        let h = i32::from_le_bytes(data[22..26].try_into().ok()?).abs();
+        let h_raw = i32::from_le_bytes(data[22..26].try_into().ok()?);
+        let h = h_raw.checked_abs()?;
         if w > 0 && h > 0 {
             return Some((PICTYPE_BITMAP, pixels_to_himetric(w), pixels_to_himetric(h)));
         }
@@ -580,10 +762,6 @@ fn parse_image_header(data: &[u8]) -> Option<(i16, i32, i32)> {
         let h = if data[7] == 0 { 256 } else { data[7] as i32 };
         return Some((PICTYPE_ICON, pixels_to_himetric(w), pixels_to_himetric(h)));
     }
-    // OLE Picture stream header: "lt\0\0" (0x0000746C) + 4-byte length + image data
-    if data.len() >= 12 && u32::from_le_bytes(data[0..4].try_into().ok()?) == 0x0000_746C {
-        return parse_image_header(&data[8..]);
-    }
     None
 }
 
@@ -602,7 +780,7 @@ unsafe extern "win64" fn pic_ps_qi(
     let Some(iid) = read_guid(riid) else {
         return E_POINTER;
     };
-    if iid == IID_IUnknown || iid == IID_IPersist || iid == IID_IPersistStream {
+    if iid == IID_IPersist || iid == IID_IPersistStream {
         ComObj::add_ref(this);
         std::ptr::write_unaligned(ppv, this as *mut c_void);
         return S_OK;
@@ -645,10 +823,11 @@ unsafe extern "win64" fn pic_ps_load(this: PPicPersist, pstm: *mut c_void) -> HR
         if hr < 0 {
             return hr;
         }
-        if nread == 0 {
+        let got = (nread as usize).min(chunk.len());
+        if got == 0 {
             break;
         }
-        data.extend_from_slice(&chunk[..nread as usize]);
+        data.extend_from_slice(&chunk[..got]);
         if data.len() > 64 * 1024 * 1024 {
             return E_OUTOFMEMORY;
         }
@@ -736,9 +915,15 @@ unsafe extern "win64" fn pic_qi(
     let Some(iid) = read_guid(riid) else {
         return E_POINTER;
     };
-    if iid == IID_IUnknown || iid == IID_IPicture || iid == IID_IPictureDisp || iid == IID_IDispatch {
+    if iid == IID_IUnknown || iid == IID_IPicture {
         ComObj::add_ref(this);
         std::ptr::write_unaligned(ppv, this as *mut c_void);
+        return S_OK;
+    }
+    if iid == IID_IDispatch || iid == IID_IPictureDisp {
+        ComObj::add_ref(this);
+        let disp = ComObj::new(ole_picture_disp_vtbl(), PictureDispFace { pic: this });
+        std::ptr::write_unaligned(ppv, disp as *mut c_void);
         return S_OK;
     }
     if iid == IID_IPersist || iid == IID_IPersistStream {
@@ -1157,22 +1342,55 @@ pub unsafe extern "win64" fn OleCreatePictureIndirect(
             raw_data: Vec::new(),
         }
     } else {
-        let desc = std::ptr::read_unaligned(lp_pict_desc);
-        let ptype = desc.picType as i16;
-        if !matches!(
-            ptype,
-            PICTYPE_UNINITIALIZED | PICTYPE_NONE | PICTYPE_BITMAP | PICTYPE_METAFILE | PICTYPE_ICON | PICTYPE_ENHMETAFILE
-        ) {
-            return E_UNEXPECTED_HR;
+        // Read PICTDESC header first and validate cbSizeofstruct before reading variant fields.
+        // Win64 layout (olectl.h): cbSizeofstruct @0 (4), picType @4 (4), handle @8 (8),
+        // bmp.hpal @16 (8) OR wmf.xExt @16 (4) + wmf.yExt @20 (4). Total size = 24 bytes;
+        // PICTYPE_ICON/ENHMETAFILE callers may pass 16 bytes; NONE/UNINITIALIZED may pass 8 bytes.
+        let base = lp_pict_desc as *const u8;
+        let cb = std::ptr::read_unaligned(base as *const u32) as usize;
+        if cb < 8 {
+            return E_INVALIDARG;
         }
-        let (hpal, w, h) = match ptype {
-            PICTYPE_BITMAP => (desc.arg1, 0, 0),
-            PICTYPE_METAFILE => (0, desc.arg1 as i32, desc.arg2),
-            _ => (0, 0, 0),
+        let pic_type_i32 = std::ptr::read_unaligned(base.add(4) as *const i32);
+        let (ptype, handle, hpal, w, h) = match pic_type_i32 {
+            x if x == PICTYPE_UNINITIALIZED as i32 => (PICTYPE_UNINITIALIZED, 0, 0, 0, 0),
+            x if x == PICTYPE_NONE as i32 => (PICTYPE_NONE, 0, 0, 0, 0),
+            x if x == PICTYPE_BITMAP as i32 => {
+                if cb < 24 {
+                    return E_INVALIDARG;
+                }
+                let hbmp = std::ptr::read_unaligned(base.add(8) as *const usize);
+                let pal = std::ptr::read_unaligned(base.add(16) as *const usize);
+                (PICTYPE_BITMAP, hbmp, pal, 0, 0)
+            }
+            x if x == PICTYPE_METAFILE as i32 => {
+                if cb < 24 {
+                    return E_INVALIDARG;
+                }
+                let hmeta = std::ptr::read_unaligned(base.add(8) as *const usize);
+                let x_ext = std::ptr::read_unaligned(base.add(16) as *const i32);
+                let y_ext = std::ptr::read_unaligned(base.add(20) as *const i32);
+                (PICTYPE_METAFILE, hmeta, 0, x_ext, y_ext)
+            }
+            x if x == PICTYPE_ICON as i32 => {
+                if cb < 16 {
+                    return E_INVALIDARG;
+                }
+                let hicon = std::ptr::read_unaligned(base.add(8) as *const usize);
+                (PICTYPE_ICON, hicon, 0, 0, 0)
+            }
+            x if x == PICTYPE_ENHMETAFILE as i32 => {
+                if cb < 16 {
+                    return E_INVALIDARG;
+                }
+                let hemf = std::ptr::read_unaligned(base.add(8) as *const usize);
+                (PICTYPE_ENHMETAFILE, hemf, 0, 0, 0)
+            }
+            _ => return E_UNEXPECTED_HR,
         };
         OlePictureState {
             pic_type: ptype,
-            handle: desc.h_primary,
+            handle,
             hpal,
             width_himetric: w,
             height_himetric: h,
@@ -1221,10 +1439,11 @@ pub unsafe extern "win64" fn OleLoadPicture(
         if hr < 0 {
             return hr;
         }
-        if nread == 0 {
+        let got = (nread as usize).min(want as usize);
+        if got == 0 {
             break;
         }
-        data.extend_from_slice(&chunk[..nread as usize]);
+        data.extend_from_slice(&chunk[..got]);
     }
     let Some((pic_type, w, h)) = parse_image_header(&data) else {
         return CTL_E_INVALIDPICTURE;
@@ -1411,6 +1630,112 @@ mod tests {
             assert!(ORDINALS.iter().any(|&(o, n)| o == 248 && n == "OleIconToCursor"));
             assert!(ORDINALS.iter().any(|&(o, n)| o == 254 && n == "OleTranslateColor"));
             assert!(ORDINALS.iter().any(|&(o, n)| o == 255 && n == "DllCanUnloadNow"));
+        }
+    }
+
+    #[test]
+    fn idispatch_faces_pictdesc_layout_and_header_panics() {
+        unsafe {
+            // 1. Dedicated IDispatch faces for IFontDisp and IPictureDisp (no vtable type confusion)
+            let mut font: *mut c_void = std::ptr::null_mut();
+            assert_eq!(OleCreateFontIndirect(std::ptr::null(), &IID_IFont, &mut font), S_OK);
+            let mut fdisp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(font, 0, &IID_IFontDisp as *const Guid as u64, &mut fdisp as *mut _ as u64, 0),
+                S_OK
+            );
+            assert_ne!(font, fdisp);
+            let mut ctinfo: u32 = 99;
+            assert_eq!(com_call_slot(fdisp, 3, &mut ctinfo as *mut _ as u64, 0, 0), S_OK);
+            assert_eq!(ctinfo, 0);
+            let mut ptinfo: *mut c_void = 1usize as *mut c_void;
+            assert_eq!(com_call_slot(fdisp, 4, 0, 0, &mut ptinfo as *mut _ as u64), E_NOTIMPL);
+            assert!(ptinfo.is_null());
+            // Round-trip QI back to IFont
+            let mut font2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(fdisp, 0, &IID_IFont as *const Guid as u64, &mut font2 as *mut _ as u64, 0),
+                S_OK
+            );
+            assert_eq!(font2, font);
+            com_call_release(font2);
+            com_call_release(fdisp);
+            com_call_release(font);
+
+            // 2. Win64 16-byte PICTYPE_ICON PICTDESC (must not read past 16 bytes)
+            let mut icon_desc = [0u8; 16];
+            icon_desc[0..4].copy_from_slice(&16u32.to_le_bytes());
+            icon_desc[4..8].copy_from_slice(&(PICTYPE_ICON as u32).to_le_bytes());
+            icon_desc[8..16].copy_from_slice(&0x1234u64.to_le_bytes());
+            let mut ipic: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                OleCreatePictureIndirect(icon_desc.as_ptr() as *const PICTDESC, &IID_IPicture, FALSE, &mut ipic),
+                S_OK
+            );
+            let mut pdisp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(ipic, 0, &IID_IPictureDisp as *const Guid as u64, &mut pdisp as *mut _ as u64, 0),
+                S_OK
+            );
+            assert_ne!(ipic, pdisp);
+            ctinfo = 77;
+            assert_eq!(com_call_slot(pdisp, 3, &mut ctinfo as *mut _ as u64, 0, 0), S_OK);
+            assert_eq!(ctinfo, 0);
+            com_call_release(pdisp);
+            com_call_release(ipic);
+
+            // 3. Win64 24-byte PICTYPE_METAFILE PICTDESC: xExt @16, yExt @20
+            let mut wmf_desc = [0u8; 24];
+            wmf_desc[0..4].copy_from_slice(&24u32.to_le_bytes());
+            wmf_desc[4..8].copy_from_slice(&(PICTYPE_METAFILE as u32).to_le_bytes());
+            wmf_desc[8..16].copy_from_slice(&0x5678u64.to_le_bytes());
+            wmf_desc[16..20].copy_from_slice(&320i32.to_le_bytes());
+            wmf_desc[20..24].copy_from_slice(&240i32.to_le_bytes());
+            let mut wpic: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                OleCreatePictureIndirect(wmf_desc.as_ptr() as *const PICTDESC, &IID_IPicture, FALSE, &mut wpic),
+                S_OK
+            );
+            let mut w: i32 = 0;
+            let mut h: i32 = 0;
+            assert_eq!(com_call_slot(wpic, 6, &mut w as *mut _ as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(wpic, 7, &mut h as *mut _ as u64, 0, 0), S_OK);
+            assert_eq!(w, 320);
+            assert_eq!(h, 240);
+            com_call_release(wpic);
+
+            // Too-small cbSizeofstruct rejected
+            let mut bad_desc = [0u8; 16];
+            bad_desc[0..4].copy_from_slice(&12u32.to_le_bytes());
+            bad_desc[4..8].copy_from_slice(&(PICTYPE_ICON as u32).to_le_bytes());
+            assert_eq!(
+                OleCreatePictureIndirect(bad_desc.as_ptr() as *const PICTDESC, &IID_IPicture, FALSE, &mut wpic),
+                E_INVALIDARG
+            );
+
+            // 4. BMP height == i32::MIN & repeating 0x0000_746C header must not panic/overflow
+            let mut bad_bmp = vec![0u8; 32];
+            bad_bmp[0..2].copy_from_slice(b"BM");
+            bad_bmp[18..22].copy_from_slice(&16i32.to_le_bytes());
+            bad_bmp[22..26].copy_from_slice(&i32::MIN.to_le_bytes());
+            assert!(parse_image_header(&bad_bmp).is_none());
+
+            let mut rep_lt = Vec::with_capacity(8192);
+            for _ in 0..1024 {
+                rep_lt.extend_from_slice(&0x0000_746Cu32.to_le_bytes());
+                rep_lt.extend_from_slice(&0u32.to_le_bytes());
+            }
+            assert!(parse_image_header(&rep_lt).is_none());
+
+            // Single 0x0000_746C header + valid GIF still succeeds
+            let mut wrapped_gif = Vec::new();
+            wrapped_gif.extend_from_slice(&0x0000_746Cu32.to_le_bytes());
+            wrapped_gif.extend_from_slice(&14u32.to_le_bytes());
+            wrapped_gif.extend_from_slice(b"GIF89a\x04\x00\x05\x00\x00\x00\x00;");
+            assert_eq!(
+                parse_image_header(&wrapped_gif),
+                Some((PICTYPE_BITMAP, pixels_to_himetric(4), pixels_to_himetric(5)))
+            );
         }
     }
 }

@@ -11,7 +11,7 @@ use crate::types::*;
 use crate::user32::misc::{IsClipboardFormatAvailable, RegisterClipboardFormatA};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
@@ -90,21 +90,26 @@ pub const OLE_ERROR_ADDRESS: i32 = 16;
 pub const OLE_ERROR_NOT_EQUAL: i32 = 17;
 pub const OLE_ERROR_HANDLE: i32 = 18;
 pub const OLE_ERROR_GENERIC: i32 = 19;
+pub const OLE_ERROR_SIZE: i32 = 26;
 pub const OLE_ERROR_NAME: i32 = 29;
 pub const OLE_ERROR_NOT_OPEN: i32 = 34;
 
 const OT_STATIC: i32 = 3;
 const OBJ_METADC: u32 = 4;
 
+/// OLE 1.0 handle types (`LONG_PTR` on Win64).
+pub type LHCLIENTDOC = isize;
+pub type LHSERVER = isize;
+
 struct ClientDocEntry {
     doc_name: String,
     saved: bool,
 }
 
-static NEXT_CLIENT_DOC: AtomicI32 = AtomicI32::new(1);
+static NEXT_CLIENT_DOC: AtomicIsize = AtomicIsize::new(1);
 
-fn client_docs() -> &'static Mutex<BTreeMap<i32, ClientDocEntry>> {
-    static DOCS: OnceLock<Mutex<BTreeMap<i32, ClientDocEntry>>> = OnceLock::new();
+fn client_docs() -> &'static Mutex<BTreeMap<LHCLIENTDOC, ClientDocEntry>> {
+    static DOCS: OnceLock<Mutex<BTreeMap<LHCLIENTDOC, ClientDocEntry>>> = OnceLock::new();
     DOCS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -120,7 +125,7 @@ pub unsafe extern "win64" fn OleRegisterClientDoc(
     classname: LPCSTR,
     docname: LPCSTR,
     _reserved: i32,
-    lplhclientdoc: *mut i32,
+    lplhclientdoc: *mut LHCLIENTDOC,
 ) -> i32 {
     if lplhclientdoc.is_null() {
         return OLE_ERROR_ADDRESS;
@@ -144,7 +149,7 @@ pub unsafe extern "win64" fn OleRegisterClientDoc(
     OLE_OK
 }
 
-pub unsafe extern "win64" fn OleRevokeClientDoc(lhclientdoc: i32) -> i32 {
+pub unsafe extern "win64" fn OleRevokeClientDoc(lhclientdoc: LHCLIENTDOC) -> i32 {
     let mut map = client_docs().lock().unwrap_or_else(|e| e.into_inner());
     if map.remove(&lhclientdoc).is_some() {
         OLE_OK
@@ -153,7 +158,7 @@ pub unsafe extern "win64" fn OleRevokeClientDoc(lhclientdoc: i32) -> i32 {
     }
 }
 
-pub unsafe extern "win64" fn OleRenameClientDoc(lhclientdoc: i32, new_name: LPCSTR) -> i32 {
+pub unsafe extern "win64" fn OleRenameClientDoc(lhclientdoc: LHCLIENTDOC, new_name: LPCSTR) -> i32 {
     let Some(name) = read_ansi_z_opt(new_name, DEFAULT_MAX_STR_LEN) else {
         return OLE_ERROR_NAME;
     };
@@ -166,7 +171,7 @@ pub unsafe extern "win64" fn OleRenameClientDoc(lhclientdoc: i32, new_name: LPCS
     }
 }
 
-pub unsafe extern "win64" fn OleRevertClientDoc(lhclientdoc: i32) -> i32 {
+pub unsafe extern "win64" fn OleRevertClientDoc(lhclientdoc: LHCLIENTDOC) -> i32 {
     let map = client_docs().lock().unwrap_or_else(|e| e.into_inner());
     if map.contains_key(&lhclientdoc) {
         OLE_OK
@@ -175,7 +180,7 @@ pub unsafe extern "win64" fn OleRevertClientDoc(lhclientdoc: i32) -> i32 {
     }
 }
 
-pub unsafe extern "win64" fn OleSavedClientDoc(lhclientdoc: i32) -> i32 {
+pub unsafe extern "win64" fn OleSavedClientDoc(lhclientdoc: LHCLIENTDOC) -> i32 {
     let mut map = client_docs().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get_mut(&lhclientdoc) {
         entry.saved = true;
@@ -222,7 +227,7 @@ pub unsafe extern "win64" fn OleQueryCreateFromClip(
 pub unsafe extern "win64" fn OleCreateLinkFromClip(
     _protocol: LPCSTR,
     _client: *mut c_void,
-    _lhclientdoc: i32,
+    _lhclientdoc: LHCLIENTDOC,
     _objname: LPCSTR,
     pp_obj: *mut *mut c_void,
     _renderopt: i32,
@@ -235,7 +240,7 @@ pub unsafe extern "win64" fn OleCreateLinkFromClip(
 pub unsafe extern "win64" fn OleCreateFromClip(
     _protocol: LPCSTR,
     _client: *mut c_void,
-    _lhclientdoc: i32,
+    _lhclientdoc: LHCLIENTDOC,
     _objname: LPCSTR,
     pp_obj: *mut *mut c_void,
     _renderopt: i32,
@@ -319,50 +324,67 @@ pub unsafe extern "win64" fn OleQueryClientVersion() -> u32 {
     0x0100 // OLE 1.0
 }
 
-pub unsafe extern "win64" fn OleSaveToStream(_p_pstm: *mut c_void, _p_stm: *mut c_void) -> HRESULT {
-    E_NOTIMPL
+pub unsafe extern "win64" fn OleSaveToStream(
+    lp_obj: *mut c_void,
+    lp_stream: *mut c_void,
+) -> i32 {
+    if lp_obj.is_null() {
+        return OLE_ERROR_OBJECT;
+    }
+    if lp_stream.is_null() {
+        return OLE_ERROR_STREAM;
+    }
+    OLE_ERROR_STREAM
 }
 
 pub unsafe extern "win64" fn OleLoadFromStream(
-    _p_stm: *mut c_void,
-    _riid: *const crate::com::Guid,
-    ppv_obj: *mut *mut c_void,
-) -> HRESULT {
-    write_null_out(ppv_obj);
-    E_NOTIMPL
+    lp_stream: *mut c_void,
+    _lpsz_protocol: LPCSTR,
+    _lp_client: *mut c_void,
+    _lh_client_doc: LHCLIENTDOC,
+    _lpsz_objname: LPCSTR,
+    lplp_object: *mut *mut c_void,
+) -> i32 {
+    write_null_out(lplp_object);
+    if lp_stream.is_null() {
+        return OLE_ERROR_STREAM;
+    }
+    OLE_ERROR_STREAM
 }
 
 pub unsafe extern "win64" fn OleCreate(
-    _rclsid: *const crate::com::Guid,
-    _riid: *const crate::com::Guid,
-    _renderopt: u32,
-    _p_format_etc: *mut c_void,
-    _p_client_site: *mut c_void,
-    _p_stg: *mut c_void,
-    ppv_obj: *mut *mut c_void,
-) -> HRESULT {
-    write_null_out(ppv_obj);
-    E_NOTIMPL
+    _lpsz_protocol: LPCSTR,
+    _lp_client: *mut c_void,
+    _lpsz_class: LPCSTR,
+    _lh_client_doc: LHCLIENTDOC,
+    _lpsz_objname: LPCSTR,
+    lplp_object: *mut *mut c_void,
+    _renderopt: i32,
+    _cf_format: i32,
+) -> i32 {
+    write_null_out(lplp_object);
+    OLE_ERROR_GENERIC
 }
 
 pub unsafe extern "win64" fn OleCreateFromFile(
-    _rclsid: *const crate::com::Guid,
-    _lpsz_file_name: LPCWSTR,
-    _riid: *const crate::com::Guid,
-    _renderopt: u32,
-    _lp_format_etc: *mut c_void,
-    _p_client_site: *mut c_void,
-    _p_stg: *mut c_void,
-    ppv_obj: *mut *mut c_void,
-) -> HRESULT {
-    write_null_out(ppv_obj);
-    E_NOTIMPL
+    _lpsz_protocol: LPCSTR,
+    _lp_client: *mut c_void,
+    _lpsz_class: LPCSTR,
+    _lpsz_file: LPCSTR,
+    _lh_client_doc: LHCLIENTDOC,
+    _lpsz_objname: LPCSTR,
+    lplp_object: *mut *mut c_void,
+    _renderopt: i32,
+    _cf_format: i32,
+) -> i32 {
+    write_null_out(lplp_object);
+    OLE_ERROR_GENERIC
 }
 
 pub unsafe extern "win64" fn OleClone(
     _obj: *mut c_void,
     _client: *mut c_void,
-    _lhdoc: i32,
+    _lhdoc: LHCLIENTDOC,
     _name: LPCSTR,
     pp_obj: *mut *mut c_void,
 ) -> i32 {
@@ -374,7 +396,7 @@ pub unsafe extern "win64" fn OleCopyFromLink(
     _obj: *mut c_void,
     _proto: LPCSTR,
     _client: *mut c_void,
-    _lhdoc: i32,
+    _lhdoc: LHCLIENTDOC,
     _name: LPCSTR,
     pp_obj: *mut *mut c_void,
 ) -> i32 {
@@ -475,7 +497,7 @@ pub unsafe extern "win64" fn OleObjectConvert(
     _obj: *mut c_void,
     _proto: LPCSTR,
     _client: *mut c_void,
-    _lhdoc: i32,
+    _lhdoc: LHCLIENTDOC,
     _name: LPCSTR,
     pp_obj: *mut *mut c_void,
 ) -> i32 {
@@ -487,7 +509,7 @@ pub unsafe extern "win64" fn OleCreateFromTemplate(
     _proto: LPCSTR,
     _client: *mut c_void,
     _template: LPCSTR,
-    _lhdoc: i32,
+    _lhdoc: LHCLIENTDOC,
     _name: LPCSTR,
     pp_obj: *mut *mut c_void,
     _renderopt: i32,
@@ -515,7 +537,7 @@ pub unsafe extern "win64" fn OleCreateLinkFromFile(
     _cls: LPCSTR,
     _file: LPCSTR,
     _item: LPCSTR,
-    _lhdoc: i32,
+    _lhdoc: LHCLIENTDOC,
     _name: LPCSTR,
     pp_obj: *mut *mut c_void,
     _renderopt: i32,
@@ -530,7 +552,7 @@ pub unsafe extern "win64" fn OleRename(obj: *mut c_void, _new_name: LPCSTR) -> i
 }
 
 pub unsafe extern "win64" fn OleEnumObjects(
-    lhclientdoc: i32,
+    lhclientdoc: LHCLIENTDOC,
     pp_obj: *mut *mut c_void,
 ) -> i32 {
     if pp_obj.is_null() {
@@ -552,10 +574,15 @@ pub unsafe extern "win64" fn OleQueryName(
     if obj.is_null() {
         return OLE_ERROR_OBJECT;
     }
-    if !pcbuf.is_null() {
-        std::ptr::write_unaligned(pcbuf, 0);
+    if pcbuf.is_null() {
+        return OLE_ERROR_ADDRESS;
     }
+    let cap = std::ptr::read_unaligned(pcbuf);
+    std::ptr::write_unaligned(pcbuf, 0);
     if !buf.is_null() {
+        if cap == 0 {
+            return OLE_ERROR_SIZE;
+        }
         std::ptr::write_unaligned(buf, 0);
     }
     OLE_OK
@@ -569,14 +596,14 @@ pub unsafe extern "win64" fn OleRequestData(obj: *mut c_void, _fmt: u32) -> i32 
     if obj.is_null() { OLE_ERROR_OBJECT } else { OLE_ERROR_FORMAT }
 }
 
-pub unsafe extern "win64" fn OleLockServer(_obj: *mut c_void, phsrv: *mut i32) -> i32 {
+pub unsafe extern "win64" fn OleLockServer(_obj: *mut c_void, phsrv: *mut LHSERVER) -> i32 {
     if !phsrv.is_null() {
         std::ptr::write_unaligned(phsrv, 0);
     }
     OLE_ERROR_OBJECT
 }
 
-pub unsafe extern "win64" fn OleUnlockServer(_hsrv: i32) -> i32 {
+pub unsafe extern "win64" fn OleUnlockServer(_hsrv: LHSERVER) -> i32 {
     OLE_ERROR_HANDLE
 }
 
@@ -598,7 +625,7 @@ pub unsafe extern "win64" fn OleCreateInvisible(
     _proto: LPCSTR,
     _client: *mut c_void,
     _cls: LPCSTR,
-    _lhdoc: i32,
+    _lhdoc: LHCLIENTDOC,
     _name: LPCSTR,
     pp_obj: *mut *mut c_void,
     _renderopt: i32,
@@ -616,12 +643,13 @@ mod tests {
     #[test]
     fn client_doc_lifecycle_and_object_queries() {
         unsafe {
-            let mut hdoc: i32 = 0;
+            // Initialize all 8 bytes to sentinel to verify full 64-bit LHCLIENTDOC write
+            let mut hdoc: LHCLIENTDOC = -1;
             assert_eq!(
                 OleRegisterClientDoc(b"TestApp\0".as_ptr(), b"Doc1\0".as_ptr(), 0, &mut hdoc),
                 OLE_OK
             );
-            assert!(hdoc > 0);
+            assert!(hdoc > 0 && (hdoc as u64 >> 32) == 0);
             assert_eq!(OleRenameClientDoc(hdoc, b"Doc2\0".as_ptr()), OLE_OK);
             assert_eq!(OleSavedClientDoc(hdoc), OLE_OK);
             assert_eq!(OleRevertClientDoc(hdoc), OLE_OK);
@@ -630,12 +658,79 @@ mod tests {
             assert_eq!(OleEnumObjects(hdoc, &mut next_obj), OLE_OK);
             assert!(next_obj.is_null());
 
+            // OLE 1.0 ABI check: lplpObject is arg 6/7, renderopt integer is NOT dereferenced
+            let mut client_sentinel: usize = 0xDEAD_BEEF;
+            let client_ptr = &mut client_sentinel as *mut usize as *mut c_void;
+            let mut out_obj: *mut c_void = 1usize as *mut c_void;
+            assert_eq!(
+                OleLoadFromStream(
+                    std::ptr::null_mut(),
+                    b"StdFileEditing\0".as_ptr(),
+                    client_ptr,
+                    hdoc,
+                    b"Obj1\0".as_ptr(),
+                    &mut out_obj,
+                ),
+                OLE_ERROR_STREAM
+            );
+            assert!(out_obj.is_null());
+            assert_eq!(client_sentinel, 0xDEAD_BEEF);
+
+            out_obj = 1usize as *mut c_void;
+            assert_eq!(
+                OleCreate(
+                    b"StdFileEditing\0".as_ptr(),
+                    client_ptr,
+                    b"PBrush\0".as_ptr(),
+                    hdoc,
+                    b"Obj2\0".as_ptr(),
+                    &mut out_obj,
+                    1, // OLERENDER_DRAW integer
+                    0,
+                ),
+                OLE_ERROR_GENERIC
+            );
+            assert!(out_obj.is_null());
+
+            out_obj = 1usize as *mut c_void;
+            assert_eq!(
+                OleCreateFromFile(
+                    b"StdFileEditing\0".as_ptr(),
+                    client_ptr,
+                    b"PBrush\0".as_ptr(),
+                    b"a.bmp\0".as_ptr(),
+                    hdoc,
+                    b"Obj3\0".as_ptr(),
+                    &mut out_obj,
+                    1, // OLERENDER_DRAW integer
+                    0,
+                ),
+                OLE_ERROR_GENERIC
+            );
+            assert!(out_obj.is_null());
+
             assert_eq!(OleRevokeClientDoc(hdoc), OLE_OK);
             assert_eq!(OleRevokeClientDoc(hdoc), OLE_ERROR_HANDLE);
 
-            // Object metadata & null safety
+            // Object metadata, OleSaveToStream OLESTATUS, OleQueryName bounds & null safety
             let mut dummy: usize = 0;
             let obj = &mut dummy as *mut usize as *mut c_void;
+            assert_eq!(OleSaveToStream(std::ptr::null_mut(), std::ptr::null_mut()), OLE_ERROR_OBJECT);
+            assert_eq!(OleSaveToStream(obj, std::ptr::null_mut()), OLE_ERROR_STREAM);
+
+            let mut name_buf = [0x5Au8; 4];
+            let mut cb = 0u32;
+            assert_eq!(OleQueryName(obj, name_buf.as_mut_ptr(), &mut cb), OLE_ERROR_SIZE);
+            assert_eq!(name_buf[0], 0x5A); // must not write when *pcbuf == 0
+            cb = 4;
+            assert_eq!(OleQueryName(obj, name_buf.as_mut_ptr(), &mut cb), OLE_OK);
+            assert_eq!(name_buf[0], 0);
+            assert_eq!(cb, 0);
+
+            let mut hsrv: LHSERVER = -1;
+            assert_eq!(OleLockServer(obj, &mut hsrv), OLE_ERROR_OBJECT);
+            assert_eq!(hsrv, 0);
+
             let mut ty = 0i32;
             assert_eq!(OleQueryType(obj, &mut ty), OLE_OK);
             assert_eq!(ty, OT_STATIC);

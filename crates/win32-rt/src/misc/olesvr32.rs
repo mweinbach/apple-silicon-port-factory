@@ -8,7 +8,7 @@ use crate::strings::{read_ansi_z_opt, DEFAULT_MAX_STR_LEN};
 use crate::types::*;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
@@ -33,25 +33,29 @@ pub const OLE_ERROR_ADDRESS: i32 = 16;
 pub const OLE_ERROR_HANDLE: i32 = 18;
 pub const OLE_ERROR_NAME: i32 = 29;
 
+/// OLE 1.0 server handle types (`LONG_PTR` on Win64).
+pub type LHSERVER = isize;
+pub type LHSERVERDOC = isize;
+
 struct ServerEntry {
     blocked: bool,
 }
 
 struct ServerDocEntry {
-    server_handle: i32,
+    server_handle: LHSERVER,
     doc_name: String,
     saved: bool,
 }
 
-static NEXT_HANDLE: AtomicI32 = AtomicI32::new(1);
+static NEXT_HANDLE: AtomicIsize = AtomicIsize::new(1);
 
-fn servers() -> &'static Mutex<BTreeMap<i32, ServerEntry>> {
-    static MAP: OnceLock<Mutex<BTreeMap<i32, ServerEntry>>> = OnceLock::new();
+fn servers() -> &'static Mutex<BTreeMap<LHSERVER, ServerEntry>> {
+    static MAP: OnceLock<Mutex<BTreeMap<LHSERVER, ServerEntry>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn server_docs() -> &'static Mutex<BTreeMap<i32, ServerDocEntry>> {
-    static MAP: OnceLock<Mutex<BTreeMap<i32, ServerDocEntry>>> = OnceLock::new();
+fn server_docs() -> &'static Mutex<BTreeMap<LHSERVERDOC, ServerDocEntry>> {
+    static MAP: OnceLock<Mutex<BTreeMap<LHSERVERDOC, ServerDocEntry>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -66,7 +70,7 @@ pub unsafe extern "win64" fn WEP(_n_exit_type: i32) -> i32 {
 pub unsafe extern "win64" fn OleRegisterServer(
     svrname: LPCSTR,
     _olesvr: *mut c_void,
-    lhserver: *mut i32,
+    lhserver: *mut LHSERVER,
     _hinst: HINSTANCE,
     _osu: i32,
 ) -> i32 {
@@ -83,7 +87,7 @@ pub unsafe extern "win64" fn OleRegisterServer(
     OLE_OK
 }
 
-pub unsafe extern "win64" fn OleRevokeServer(h_server: i32) -> i32 {
+pub unsafe extern "win64" fn OleRevokeServer(h_server: LHSERVER) -> i32 {
     let mut map = servers().lock().unwrap_or_else(|e| e.into_inner());
     if map.remove(&h_server).is_none() {
         return OLE_ERROR_HANDLE;
@@ -94,7 +98,7 @@ pub unsafe extern "win64" fn OleRevokeServer(h_server: i32) -> i32 {
     OLE_OK
 }
 
-pub unsafe extern "win64" fn OleBlockServer(h_server: i32) -> i32 {
+pub unsafe extern "win64" fn OleBlockServer(h_server: LHSERVER) -> i32 {
     let mut map = servers().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = map.get_mut(&h_server) {
         entry.blocked = true;
@@ -104,7 +108,7 @@ pub unsafe extern "win64" fn OleBlockServer(h_server: i32) -> i32 {
     }
 }
 
-pub unsafe extern "win64" fn OleUnblockServer(h_server: i32, block: *mut BOOL) -> i32 {
+pub unsafe extern "win64" fn OleUnblockServer(h_server: LHSERVER, block: *mut BOOL) -> i32 {
     let mut map = servers().lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = map.get_mut(&h_server) else {
         return OLE_ERROR_HANDLE;
@@ -117,10 +121,10 @@ pub unsafe extern "win64" fn OleUnblockServer(h_server: i32, block: *mut BOOL) -
 }
 
 pub unsafe extern "win64" fn OleRegisterServerDoc(
-    h_server: i32,
+    h_server: LHSERVER,
     docname: LPCSTR,
     _document: *mut c_void,
-    h_ret: *mut i32,
+    h_ret: *mut LHSERVERDOC,
 ) -> i32 {
     if h_ret.is_null() {
         return OLE_ERROR_ADDRESS;
@@ -146,7 +150,7 @@ pub unsafe extern "win64" fn OleRegisterServerDoc(
     OLE_OK
 }
 
-pub unsafe extern "win64" fn OleRevokeServerDoc(h_server_doc: i32) -> i32 {
+pub unsafe extern "win64" fn OleRevokeServerDoc(h_server_doc: LHSERVERDOC) -> i32 {
     let mut docs = server_docs().lock().unwrap_or_else(|e| e.into_inner());
     if docs.remove(&h_server_doc).is_some() {
         OLE_OK
@@ -155,7 +159,7 @@ pub unsafe extern "win64" fn OleRevokeServerDoc(h_server_doc: i32) -> i32 {
     }
 }
 
-pub unsafe extern "win64" fn OleRenameServerDoc(h_doc: i32, new_name: LPCSTR) -> i32 {
+pub unsafe extern "win64" fn OleRenameServerDoc(h_doc: LHSERVERDOC, new_name: LPCSTR) -> i32 {
     let Some(name) = read_ansi_z_opt(new_name, DEFAULT_MAX_STR_LEN) else {
         return OLE_ERROR_NAME;
     };
@@ -168,7 +172,7 @@ pub unsafe extern "win64" fn OleRenameServerDoc(h_doc: i32, new_name: LPCSTR) ->
     }
 }
 
-pub unsafe extern "win64" fn OleRevertServerDoc(h_doc: i32) -> i32 {
+pub unsafe extern "win64" fn OleRevertServerDoc(h_doc: LHSERVERDOC) -> i32 {
     let docs = server_docs().lock().unwrap_or_else(|e| e.into_inner());
     if docs.contains_key(&h_doc) {
         OLE_OK
@@ -177,7 +181,7 @@ pub unsafe extern "win64" fn OleRevertServerDoc(h_doc: i32) -> i32 {
     }
 }
 
-pub unsafe extern "win64" fn OleSavedServerDoc(h_doc: i32) -> i32 {
+pub unsafe extern "win64" fn OleSavedServerDoc(h_doc: LHSERVERDOC) -> i32 {
     let mut docs = server_docs().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = docs.get_mut(&h_doc) {
         entry.saved = true;
@@ -206,7 +210,8 @@ mod tests {
     #[test]
     fn server_and_doc_lifecycle() {
         unsafe {
-            let mut hsrv: i32 = 0;
+            // Initialize to -1 to confirm full 64-bit LHSERVER / LHSERVERDOC write
+            let mut hsrv: LHSERVER = -1;
             assert_eq!(
                 OleRegisterServer(
                     b"Paintbrush\0".as_ptr(),
@@ -217,17 +222,18 @@ mod tests {
                 ),
                 OLE_OK
             );
-            assert!(hsrv > 0);
+            assert!(hsrv > 0 && (hsrv as u64 >> 32) == 0);
             assert_eq!(OleBlockServer(hsrv), OLE_OK);
             let mut still_blocked: BOOL = TRUE;
             assert_eq!(OleUnblockServer(hsrv, &mut still_blocked), OLE_OK);
             assert_eq!(still_blocked, FALSE);
 
-            let mut hdoc: i32 = 0;
+            let mut hdoc: LHSERVERDOC = -1;
             assert_eq!(
                 OleRegisterServerDoc(hsrv, b"Canvas1\0".as_ptr(), std::ptr::null_mut(), &mut hdoc),
                 OLE_OK
             );
+            assert!(hdoc > 0 && (hdoc as u64 >> 32) == 0);
             assert_eq!(OleRenameServerDoc(hdoc, b"Canvas2\0".as_ptr()), OLE_OK);
             assert_eq!(OleSavedServerDoc(hdoc), OLE_OK);
             assert_eq!(OleRevertServerDoc(hdoc), OLE_OK);

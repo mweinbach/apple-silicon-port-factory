@@ -744,12 +744,13 @@ fn parse_cfb(data: &[u8]) -> Result<StorageNode, HRESULT> {
     } else {
         CFB_MINI_SECTOR_SIZE
     };
-    let num_fat_secs = read_u32(0x2C) as usize;
+    let max_sectors = data.len() / sector_size;
+    let num_fat_secs = (read_u32(0x2C) as usize).min(max_sectors);
     let first_dir_sec = read_u32(0x30);
     let mini_cutoff = read_u32(0x38) as usize;
     let first_minifat_sec = read_u32(0x3C);
     let first_difat_sec = read_u32(0x44);
-    let num_difat_secs = read_u32(0x48) as usize;
+    let num_difat_secs = (read_u32(0x48) as usize).min(max_sectors);
 
     let sector_slice = |sid: u32| -> Option<&[u8]> {
         let start = (sid as usize).checked_add(1)?.checked_mul(sector_size)?;
@@ -758,7 +759,7 @@ fn parse_cfb(data: &[u8]) -> Result<StorageNode, HRESULT> {
     };
 
     // Gather FAT sector IDs from header DIFAT + chained DIFAT sectors.
-    let mut fat_sids: Vec<u32> = Vec::with_capacity(num_fat_secs);
+    let mut fat_sids: Vec<u32> = Vec::with_capacity(num_fat_secs.min(4096));
     for i in 0..109 {
         let sid = read_u32(0x4C + i * 4);
         if sid < CFB_DIFSECT && fat_sids.len() < num_fat_secs {
@@ -767,7 +768,8 @@ fn parse_cfb(data: &[u8]) -> Result<StorageNode, HRESULT> {
     }
     let mut cur_difat = first_difat_sec;
     let mut difat_hops = 0usize;
-    while cur_difat < CFB_DIFSECT && difat_hops < num_difat_secs.max(1024) && fat_sids.len() < num_fat_secs {
+    let max_difat_hops = num_difat_secs.min(1024);
+    while cur_difat < CFB_DIFSECT && difat_hops < max_difat_hops && fat_sids.len() < num_fat_secs {
         let Some(sec) = sector_slice(cur_difat) else {
             break;
         };
@@ -783,7 +785,7 @@ fn parse_cfb(data: &[u8]) -> Result<StorageNode, HRESULT> {
     }
 
     // Build FAT table.
-    let mut fat: Vec<u32> = Vec::with_capacity(fat_sids.len() * (sector_size / 4));
+    let mut fat: Vec<u32> = Vec::with_capacity(fat_sids.len().saturating_mul(sector_size / 4).min(65536));
     for sid in fat_sids {
         let Some(sec) = sector_slice(sid) else {
             return Err(STG_E_INVALIDHEADER);
@@ -879,20 +881,26 @@ fn parse_cfb(data: &[u8]) -> Result<StorageNode, HRESULT> {
     }
 
     let read_mini_chain = |start_sid: u32, size: usize| -> Vec<u8> {
-        let mut out = Vec::with_capacity(size);
+        let capped_size = size.min(mini_stream.len());
+        let mut out = Vec::with_capacity(capped_size.min(65536));
         let mut sid = start_sid;
         let mut visited = 0usize;
         let max_hops = mini_fat.len().min(65536);
-        while sid < CFB_DIFSECT && visited <= max_hops && out.len() < size {
-            let off = sid as usize * mini_sector_size;
-            let Some(chunk) = mini_stream.get(off..off + mini_sector_size) else {
+        while sid < CFB_DIFSECT && visited <= max_hops && out.len() < capped_size {
+            let Some(off) = (sid as usize).checked_mul(mini_sector_size) else {
+                break;
+            };
+            let Some(end) = off.checked_add(mini_sector_size) else {
+                break;
+            };
+            let Some(chunk) = mini_stream.get(off..end) else {
                 break;
             };
             out.extend_from_slice(chunk);
             sid = mini_fat.get(sid as usize).copied().unwrap_or(CFB_ENDOFCHAIN);
             visited += 1;
         }
-        out.truncate(size);
+        out.truncate(capped_size);
         out
     };
 
@@ -1535,6 +1543,19 @@ fn enum_stat_vtbl() -> *const usize {
 // IPropertyStorage (15 slots) + IPropertySetStorage (7 slots)
 // ---------------------------------------------------------------------------
 
+struct OwnedPropVariant([u8; 24]);
+
+unsafe impl Send for OwnedPropVariant {}
+unsafe impl Sync for OwnedPropVariant {}
+
+impl Drop for OwnedPropVariant {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ole32::PropVariantClear(self.0.as_mut_ptr());
+        }
+    }
+}
+
 struct PropertyStorageState {
     fmtid: Guid,
     clsid: Guid,
@@ -1542,19 +1563,8 @@ struct PropertyStorageState {
     ctime: u64,
     mtime: u64,
     atime: u64,
-    // propid -> 24-byte raw PROPVARIANT clone (or serialized bytes)
-    props: BTreeMap<u32, [u8; 24]>,
+    props: BTreeMap<u32, Arc<OwnedPropVariant>>,
     names: BTreeMap<u32, String>,
-}
-
-impl Drop for PropertyStorageState {
-    fn drop(&mut self) {
-        for (_, mut raw) in std::mem::take(&mut self.props) {
-            unsafe {
-                let _ = ole32::PropVariantClear(raw.as_mut_ptr());
-            }
-        }
-    }
 }
 
 struct PropertyStorageInner {
@@ -1562,6 +1572,33 @@ struct PropertyStorageInner {
 }
 
 type PPropStg = *mut ComObj<PropertyStorageInner>;
+
+enum ResolvedPropSpec {
+    PropId(u32),
+    Name(String),
+    Unknown,
+}
+
+unsafe fn read_prop_specs(cpspec: u32, rgpspec: *const PROPSPEC) -> Vec<ResolvedPropSpec> {
+    let mut specs = Vec::with_capacity((cpspec as usize).min(4096));
+    for i in 0..cpspec as usize {
+        let spec = std::ptr::read_unaligned(rgpspec.add(i));
+        let resolved = match spec.ul_kind {
+            PRSPEC_PROPID => ResolvedPropSpec::PropId(spec.union_val as u32),
+            PRSPEC_LPWSTR => {
+                let p = spec.union_val as *const u16;
+                if p.is_null() {
+                    ResolvedPropSpec::Unknown
+                } else {
+                    ResolvedPropSpec::Name(read_wide_z(p, DEFAULT_MAX_STR_LEN))
+                }
+            }
+            _ => ResolvedPropSpec::Unknown,
+        };
+        specs.push(resolved);
+    }
+    specs
+}
 
 unsafe extern "win64" fn propstg_qi(
     this: PPropStg,
@@ -1586,31 +1623,39 @@ unsafe extern "win64" fn propstg_read_multiple(
     if rgpspec.is_null() || rgpropvar.is_null() {
         return E_INVALIDARG;
     }
-    let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+    let specs = read_prop_specs(cpspec, rgpspec);
+    let snapshot: Vec<Option<Arc<OwnedPropVariant>>> = {
+        let st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        specs
+            .iter()
+            .map(|spec| {
+                let pid = match spec {
+                    ResolvedPropSpec::PropId(id) => Some(*id),
+                    ResolvedPropSpec::Name(name) => st
+                        .names
+                        .iter()
+                        .find(|(_, v)| v.eq_ignore_ascii_case(name))
+                        .map(|(&k, _)| k),
+                    ResolvedPropSpec::Unknown => None,
+                };
+                pid.and_then(|id| st.props.get(&id).map(Arc::clone))
+            })
+            .collect()
+    };
     let mut found_any = false;
-    for i in 0..cpspec as usize {
-        let spec = std::ptr::read_unaligned(rgpspec.add(i));
+    for (i, item) in snapshot.iter().enumerate() {
         let dst = rgpropvar.add(i * 24);
         std::ptr::write_bytes(dst, 0, 24);
-        let pid = match spec.ul_kind {
-            PRSPEC_PROPID => Some(spec.union_val as u32),
-            PRSPEC_LPWSTR => {
-                let name = read_wide_z(spec.union_val as *const u16, DEFAULT_MAX_STR_LEN);
-                st.names
-                    .iter()
-                    .find(|(_, v)| v.eq_ignore_ascii_case(&name))
-                    .map(|(&k, _)| k)
-            }
-            _ => None,
-        };
-        if let Some(id) = pid {
-            if let Some(src) = st.props.get(&id) {
-                let hr = ole32::PropVariantCopy(dst, src.as_ptr());
-                if hr < 0 {
-                    return hr;
+        if let Some(src) = item {
+            let hr = ole32::PropVariantCopy(dst, src.0.as_ptr());
+            if hr < 0 {
+                // Clean up already-populated outputs on error.
+                for j in 0..i {
+                    let _ = ole32::PropVariantClear(rgpropvar.add(j * 24));
                 }
-                found_any = true;
+                return hr;
             }
+            found_any = true;
         }
     }
     if found_any { S_OK } else { S_FALSE }
@@ -1632,40 +1677,76 @@ unsafe extern "win64" fn propstg_write_multiple(
     if rgpspec.is_null() || rgpropvar.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    let mut next_id = propid_name_first.max(2);
-    for i in 0..cpspec as usize {
-        let spec = std::ptr::read_unaligned(rgpspec.add(i));
-        let src = rgpropvar.add(i * 24);
-        let pid = match spec.ul_kind {
-            PRSPEC_PROPID => spec.union_val as u32,
-            PRSPEC_LPWSTR => {
-                let name = read_wide_z(spec.union_val as *const u16, DEFAULT_MAX_STR_LEN);
-                if let Some((&k, _)) = st.names.iter().find(|(_, v)| v.eq_ignore_ascii_case(&name)) {
-                    k
-                } else {
-                    while st.names.contains_key(&next_id) || st.props.contains_key(&next_id) {
-                        next_id = next_id.saturating_add(1);
-                    }
-                    st.names.insert(next_id, name);
-                    let id = next_id;
-                    next_id = next_id.saturating_add(1);
-                    id
-                }
-            }
-            _ => return STG_E_INVALIDPARAMETER,
-        };
-        let mut copy = [0u8; 24];
-        let hr = ole32::PropVariantCopy(copy.as_mut_ptr(), src);
+    let specs = read_prop_specs(cpspec, rgpspec);
+    for spec in &specs {
+        if matches!(spec, ResolvedPropSpec::Unknown) {
+            return STG_E_INVALIDPARAMETER;
+        }
+    }
+    // Copy all incoming PROPVARIANTs outside the mutex so guest AddRef/Release never run under lock.
+    let mut copies: Vec<Option<Arc<OwnedPropVariant>>> = Vec::with_capacity(specs.len());
+    for i in 0..specs.len() {
+        let mut raw = [0u8; 24];
+        let hr = ole32::PropVariantCopy(raw.as_mut_ptr(), rgpropvar.add(i * 24));
         if hr < 0 {
             return hr;
         }
-        if let Some(mut old) = st.props.insert(pid, copy) {
-            let _ = ole32::PropVariantClear(old.as_mut_ptr());
-        }
+        copies.push(Some(Arc::new(OwnedPropVariant(raw))));
     }
-    st.mtime = now_filetime();
-    S_OK
+
+    let mut displaced: Vec<Arc<OwnedPropVariant>> = Vec::new();
+    let res = {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next_id = propid_name_first.max(2);
+        let mut status = S_OK;
+        for (spec, slot) in specs.into_iter().zip(copies.iter_mut()) {
+            let pid = match spec {
+                ResolvedPropSpec::PropId(id) => id,
+                ResolvedPropSpec::Name(name) => {
+                    if let Some((&k, _)) = st.names.iter().find(|(_, v)| v.eq_ignore_ascii_case(&name)) {
+                        k
+                    } else {
+                        let mut found = None;
+                        let mut cand = next_id;
+                        loop {
+                            if !st.names.contains_key(&cand) && !st.props.contains_key(&cand) {
+                                found = Some(cand);
+                                break;
+                            }
+                            let Some(next) = cand.checked_add(1) else {
+                                break;
+                            };
+                            cand = next;
+                        }
+                        let Some(id) = found else {
+                            status = STG_E_MEDIUMFULL;
+                            break;
+                        };
+                        st.names.insert(id, name);
+                        next_id = id.checked_add(1).unwrap_or(u32::MAX);
+                        id
+                    }
+                }
+                ResolvedPropSpec::Unknown => {
+                    status = STG_E_INVALIDPARAMETER;
+                    break;
+                }
+            };
+            if let Some(val) = slot.take() {
+                if let Some(old) = st.props.insert(pid, val) {
+                    displaced.push(old);
+                }
+            }
+        }
+        if status == S_OK {
+            st.mtime = now_filetime();
+        }
+        status
+    };
+    // Drop displaced and any unconsumed copies strictly outside mutex.
+    drop(displaced);
+    drop(copies);
+    res
 }
 
 unsafe extern "win64" fn propstg_delete_multiple(
@@ -1682,27 +1763,29 @@ unsafe extern "win64" fn propstg_delete_multiple(
     if rgpspec.is_null() {
         return E_INVALIDARG;
     }
-    let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
-    for i in 0..cpspec as usize {
-        let spec = std::ptr::read_unaligned(rgpspec.add(i));
-        let pid = match spec.ul_kind {
-            PRSPEC_PROPID => Some(spec.union_val as u32),
-            PRSPEC_LPWSTR => {
-                let name = read_wide_z(spec.union_val as *const u16, DEFAULT_MAX_STR_LEN);
-                st.names
+    let specs = read_prop_specs(cpspec, rgpspec);
+    let mut removed: Vec<Arc<OwnedPropVariant>> = Vec::new();
+    {
+        let mut st = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        for spec in &specs {
+            let pid = match spec {
+                ResolvedPropSpec::PropId(id) => Some(*id),
+                ResolvedPropSpec::Name(name) => st
+                    .names
                     .iter()
-                    .find(|(_, v)| v.eq_ignore_ascii_case(&name))
-                    .map(|(&k, _)| k)
-            }
-            _ => None,
-        };
-        if let Some(id) = pid {
-            if let Some(mut old) = st.props.remove(&id) {
-                let _ = ole32::PropVariantClear(old.as_mut_ptr());
+                    .find(|(_, v)| v.eq_ignore_ascii_case(name))
+                    .map(|(&k, _)| k),
+                ResolvedPropSpec::Unknown => None,
+            };
+            if let Some(id) = pid {
+                if let Some(old) = st.props.remove(&id) {
+                    removed.push(old);
+                }
             }
         }
+        st.mtime = now_filetime();
     }
-    st.mtime = now_filetime();
+    drop(removed);
     S_OK
 }
 
@@ -1974,10 +2057,15 @@ unsafe extern "win64" fn propset_open(
     let key = fmtid.to_bytes();
     let found = {
         let sets = inner.sets.lock().unwrap_or_else(|e| e.into_inner());
-        sets.get(&key).copied()
+        let ptr = sets.get(&key).copied();
+        if let Some(obj) = ptr {
+            // Atomic refcount bump on our native ComObj while holding the lock prevents
+            // a concurrent propset_delete/propset_create from freeing `obj` before add_ref.
+            ComObj::add_ref(obj);
+        }
+        ptr
     };
     if let Some(obj) = found {
-        ComObj::add_ref(obj);
         std::ptr::write_unaligned(ppprstg, obj as *mut c_void);
         S_OK
     } else {
@@ -3651,6 +3739,101 @@ mod tests {
             assert_eq!(PropVariantClear(dst.as_mut_ptr()), S_OK);
 
             let _ = std::fs::remove_file(&tmp);
+        }
+    }
+
+    #[test]
+    fn cfb_malformed_headers_and_propstg_edge_cases() {
+        // 1. Corrupt CFB with huge num_fat_secs and DIFAT cycle must not OOM or hang.
+        let mut corrupt = vec![0u8; 512];
+        corrupt[0..8].copy_from_slice(&STORAGE_MAGIC);
+        corrupt[26..28].copy_from_slice(&3u16.to_le_bytes()); // v3
+        corrupt[28..30].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        corrupt[30..32].copy_from_slice(&9u16.to_le_bytes()); // sector_shift = 512
+        corrupt[32..34].copy_from_slice(&6u16.to_le_bytes()); // mini_shift = 64
+        corrupt[44..48].copy_from_slice(&u32::MAX.to_le_bytes()); // untrusted num_fat_secs
+        corrupt[68..72].copy_from_slice(&0u32.to_le_bytes()); // DIFAT sector 0
+        corrupt[72..76].copy_from_slice(&u32::MAX.to_le_bytes()); // untrusted num_difat_secs
+        assert!(parse_cfb(&corrupt).is_err());
+
+        // 2. Corrupt CFB with huge mini_cutoff and untrusted huge stream size in read_mini_chain.
+        let mut node = StorageNode::new();
+        node.streams.insert(
+            "Tiny".to_string(),
+            StreamEntry {
+                data: b"hi".to_vec(),
+                ctime: 0,
+                mtime: 0,
+                atime: 0,
+            },
+        );
+        let mut blob = serialize_cfb(&node);
+        // Set mini_cutoff to u32::MAX and patch "Tiny" dir entry size to 0xFFFF_FFFE
+        blob[0x38..0x3C].copy_from_slice(&u32::MAX.to_le_bytes());
+        let first_dir_sec = u32::from_le_bytes(blob[0x30..0x34].try_into().unwrap()) as usize;
+        let tiny_dir_off = (first_dir_sec + 1) * CFB_SECTOR_SIZE + 128; // entry 1
+        blob[tiny_dir_off + 120..tiny_dir_off + 128].copy_from_slice(&0xFFFF_FFFEu64.to_le_bytes());
+        let parsed = parse_cfb(&blob).expect("capped mini-stream parse should not OOM");
+        assert!(parsed.streams.get("Tiny").unwrap().data.len() <= CFB_SECTOR_SIZE);
+
+        // 3. PropertyStorage write/read/delete + propid_name_first == u32::MAX saturation
+        unsafe {
+            let mut lb: *mut c_void = std::ptr::null_mut();
+            assert_eq!(CreateILockBytesOnHGlobal(std::ptr::null_mut(), TRUE, &mut lb), S_OK);
+            let mut stg: *mut c_void = std::ptr::null_mut();
+            assert_eq!(StgCreateDocfileOnILockBytes(lb, STGM_READWRITE | STGM_CREATE, 0, &mut stg), S_OK);
+            let mut pss: *mut c_void = std::ptr::null_mut();
+            assert_eq!(StgCreatePropSetStg(stg, 0, &mut pss), S_OK);
+            let mut ps: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot_raw(
+                    pss,
+                    3,
+                    &[&FMTID_SummaryInformation as *const Guid as u64, 0, 0, STGM_READWRITE as u64, &mut ps as *mut _ as u64]
+                ),
+                Some(S_OK as u64)
+            );
+            // Open same property set via propset_open (refcount bumped under lock)
+            let mut ps2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(pss, 4, &FMTID_SummaryInformation as *const Guid as u64, STGM_READWRITE as u64, &mut ps2 as *mut _ as u64),
+                S_OK
+            );
+            assert_eq!(ps, ps2);
+
+            // Occupy u32::MAX, then request a named property starting at u32::MAX -> STG_E_MEDIUMFULL (no hang!)
+            let spec_max = PROPSPEC { ul_kind: PRSPEC_PROPID, _pad0: 0, union_val: u32::MAX as usize };
+            let mut pv_in = [0u8; 24];
+            pv_in[0..2].copy_from_slice(&3u16.to_le_bytes()); // VT_I4
+            pv_in[8..12].copy_from_slice(&123i32.to_le_bytes());
+            assert_eq!(
+                com_call_slot_raw(ps, 4, &[1, &spec_max as *const _ as u64, pv_in.as_ptr() as u64, 2]),
+                Some(S_OK as u64)
+            );
+            let wname = to_wide_z("OverflowName");
+            let spec_name = PROPSPEC { ul_kind: PRSPEC_LPWSTR, _pad0: 0, union_val: wname.as_ptr() as usize };
+            assert_eq!(
+                com_call_slot_raw(ps, 4, &[1, &spec_name as *const _ as u64, pv_in.as_ptr() as u64, u32::MAX as u64]),
+                Some(STG_E_MEDIUMFULL as u32 as u64)
+            );
+            // Read back u32::MAX and delete it
+            let mut pv_out = [0u8; 24];
+            assert_eq!(
+                com_call_slot(ps, 3, 1, &spec_max as *const _ as u64, pv_out.as_mut_ptr() as u64),
+                S_OK
+            );
+            assert_eq!(i32::from_le_bytes(pv_out[8..12].try_into().unwrap()), 123);
+            assert_eq!(com_call_slot(ps, 5, 1, &spec_max as *const _ as u64, 0), S_OK);
+            assert_eq!(
+                com_call_slot(ps, 3, 1, &spec_max as *const _ as u64, pv_out.as_mut_ptr() as u64),
+                S_FALSE
+            );
+
+            com_call_release(ps2);
+            com_call_release(ps);
+            com_call_release(pss);
+            com_call_release(stg);
+            com_call_release(lb);
         }
     }
 }

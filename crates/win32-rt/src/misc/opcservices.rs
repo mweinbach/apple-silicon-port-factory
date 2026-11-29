@@ -2053,7 +2053,13 @@ fn raw_deflate(input: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+const MAX_INFLATE_SIZE: usize = 256 * 1024 * 1024;
+const MAX_INITIAL_INFLATE_ALLOC: usize = 4 * 1024 * 1024;
+
 fn raw_inflate(input: &[u8], expected_size: usize) -> Option<Vec<u8>> {
+    if expected_size > MAX_INFLATE_SIZE || input.len() > u32::MAX as usize {
+        return None;
+    }
     unsafe {
         let mut strm: MacZStream = std::mem::zeroed();
         let rc = host_inflateInit2_(
@@ -2065,18 +2071,28 @@ fn raw_inflate(input: &[u8], expected_size: usize) -> Option<Vec<u8>> {
         if rc != Z_OK {
             return None;
         }
-        let mut out = vec![0u8; expected_size.max(64)];
+        let init_cap = expected_size.clamp(64, MAX_INITIAL_INFLATE_ALLOC);
+        let mut out = vec![0u8; init_cap];
         strm.next_in = input.as_ptr();
         strm.avail_in = input.len() as u32;
         let mut total = 0usize;
         loop {
             if total == out.len() {
-                out.resize(out.len().saturating_mul(2).max(64), 0);
+                if out.len() >= MAX_INFLATE_SIZE {
+                    host_inflateEnd(&mut strm);
+                    return None;
+                }
+                let next_len = out.len().saturating_mul(2).clamp(64, MAX_INFLATE_SIZE);
+                out.resize(next_len, 0);
             }
             strm.next_out = out.as_mut_ptr().add(total);
-            strm.avail_out = (out.len() - total) as u32;
+            strm.avail_out = (out.len() - total).min(u32::MAX as usize) as u32;
             let rc = host_inflate(&mut strm, Z_FINISH);
             total = strm.total_out;
+            if total > out.len() {
+                host_inflateEnd(&mut strm);
+                return None;
+            }
             if rc == Z_STREAM_END {
                 host_inflateEnd(&mut strm);
                 out.truncate(total);
@@ -2536,10 +2552,11 @@ unsafe extern "win64" fn fac_read_package_from_stream(
         if hr < 0 {
             return hr;
         }
-        if nread == 0 {
+        let got = (nread as usize).min(chunk.len());
+        if got == 0 {
             break;
         }
-        data.extend_from_slice(&chunk[..nread as usize]);
+        data.extend_from_slice(&chunk[..got]);
         if data.len() > 256 * 1024 * 1024 {
             return E_OUTOFMEMORY;
         }
@@ -2817,6 +2834,9 @@ mod tests {
             assert_eq!(DllCanUnloadNow(), S_OK);
             assert_eq!(DllRegisterServer(), S_OK);
             assert_eq!(DllUnregisterServer(), S_OK);
+
+            // Untrusted expected_size exceeding MAX_INFLATE_SIZE rejected without OOM
+            assert!(raw_inflate(b"abc", u32::MAX as usize).is_none());
         }
     }
 }

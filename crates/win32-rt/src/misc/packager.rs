@@ -435,21 +435,23 @@ fn ole_object_vtbl() -> *const usize {
 unsafe fn stream_read_exact(stream: *mut c_void, buf: &mut [u8]) -> HRESULT {
     let mut off = 0usize;
     while off < buf.len() {
+        let want = buf.len() - off;
         let mut nread = 0u32;
         let hr = com_call_slot(
             stream,
             3,
             buf.as_mut_ptr().add(off) as u64,
-            (buf.len() - off) as u64,
+            want as u64,
             &mut nread as *mut u32 as u64,
         );
         if hr < 0 {
             return hr;
         }
-        if nread == 0 {
+        let got = (nread as usize).min(want);
+        if got == 0 {
             return E_FAIL;
         }
-        off += nread as usize;
+        off += got;
     }
     S_OK
 }

@@ -399,17 +399,21 @@ pub(crate) unsafe fn create_dispenser_manager(
 // SharedProperty / SharedPropertyGroup / SharedPropertyGroupManager
 // ---------------------------------------------------------------------------
 
-struct SharedPropertyData {
-    value: Mutex<[u8; 24]>,
-}
+struct OwnedVariant([u8; 24]);
 
-impl Drop for SharedPropertyData {
+unsafe impl Send for OwnedVariant {}
+unsafe impl Sync for OwnedVariant {}
+
+impl Drop for OwnedVariant {
     fn drop(&mut self) {
-        let mut raw = *self.value.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            let _ = VariantClear(raw.as_mut_ptr());
+            let _ = VariantClear(self.0.as_mut_ptr());
         }
     }
+}
+
+struct SharedPropertyData {
+    value: Mutex<Arc<OwnedVariant>>,
 }
 
 struct SharedPropertyInner {
@@ -481,8 +485,11 @@ unsafe extern "win64" fn sp_get_value(this: PSharedProp, pval: *mut u8) -> HRESU
     if this.is_null() || pval.is_null() {
         return E_POINTER;
     }
-    let raw = *ComObj::inner(this).data.value.lock().unwrap_or_else(|e| e.into_inner());
-    VariantCopy(pval, raw.as_ptr())
+    let val_arc = {
+        let guard = ComObj::inner(this).data.value.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&*guard)
+    };
+    VariantCopy(pval, val_arc.0.as_ptr())
 }
 
 unsafe extern "win64" fn sp_put_value(this: PSharedProp, val: *const u8) -> HRESULT {
@@ -494,11 +501,12 @@ unsafe extern "win64" fn sp_put_value(this: PSharedProp, val: *const u8) -> HRES
     if hr < 0 {
         return hr;
     }
-    let mut old = {
+    let new_arc = Arc::new(OwnedVariant(copy));
+    let old_arc = {
         let mut guard = ComObj::inner(this).data.value.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *guard, copy)
+        std::mem::replace(&mut *guard, new_arc)
     };
-    let _ = VariantClear(old.as_mut_ptr());
+    drop(old_arc);
     S_OK
 }
 
@@ -563,7 +571,7 @@ unsafe extern "win64" fn sg_create_property_by_pos(
             (Arc::clone(existing), true)
         } else {
             let d = Arc::new(SharedPropertyData {
-                value: Mutex::new([0u8; 24]),
+                value: Mutex::new(Arc::new(OwnedVariant([0u8; 24]))),
             });
             map.insert(index, Arc::clone(&d));
             (d, false)
@@ -625,7 +633,7 @@ unsafe extern "win64" fn sg_create_property(
             (Arc::clone(existing), true)
         } else {
             let d = Arc::new(SharedPropertyData {
-                value: Mutex::new([0u8; 24]),
+                value: Mutex::new(Arc::new(OwnedVariant([0u8; 24]))),
             });
             map.insert(key, Arc::clone(&d));
             (d, false)
@@ -1349,6 +1357,20 @@ mod tests {
             let mut v_out = [0u8; 24];
             assert_eq!(com_call_slot(prop, 7, v_out.as_mut_ptr() as u64, 0, 0), S_OK);
             assert_eq!(i32::from_le_bytes(v_out[8..12].try_into().unwrap()), 777);
+
+            // Roundtrip VT_BSTR through Arc<OwnedVariant> put/get/overwrite
+            let bstr1 = crate::misc::oleaut32::SysAllocString(to_wide_z("First").as_ptr());
+            let mut vb1 = [0u8; 24];
+            vb1[0..2].copy_from_slice(&8u16.to_le_bytes()); // VT_BSTR
+            vb1[8..16].copy_from_slice(&(bstr1 as usize as u64).to_le_bytes());
+            assert_eq!(com_call_slot(prop, 8, vb1.as_ptr() as u64, 0, 0), S_OK);
+            let _ = VariantClear(vb1.as_mut_ptr());
+
+            let mut vb_out = [0u8; 24];
+            assert_eq!(com_call_slot(prop, 7, vb_out.as_mut_ptr() as u64, 0, 0), S_OK);
+            let out_ptr = u64::from_le_bytes(vb_out[8..16].try_into().unwrap()) as *const u16;
+            assert_eq!(read_wide_z(out_ptr, 32), "First");
+            let _ = VariantClear(vb_out.as_mut_ptr());
 
             com_call_release(prop);
             com_call_release(grp);

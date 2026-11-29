@@ -125,12 +125,18 @@ impl ChmArchive {
         if version < 2 || version > 3 {
             return Err(STG_E_INVALIDHEADER);
         }
-        let dir_offset = u64::from_le_bytes(raw[72..80].try_into().unwrap()) as usize;
-        let dir_len = u64::from_le_bytes(raw[80..88].try_into().unwrap()) as usize;
+        let dir_offset_u64 = u64::from_le_bytes(raw[72..80].try_into().unwrap());
+        let dir_len_u64 = u64::from_le_bytes(raw[80..88].try_into().unwrap());
+        let Ok(dir_offset) = usize::try_from(dir_offset_u64) else {
+            return Err(STG_E_INVALIDHEADER);
+        };
         let data_offset = if version >= 3 && raw.len() >= 96 {
             u64::from_le_bytes(raw[88..96].try_into().unwrap())
         } else {
-            (dir_offset + dir_len) as u64
+            let Some(off) = dir_offset_u64.checked_add(dir_len_u64) else {
+                return Err(STG_E_INVALIDHEADER);
+            };
+            off
         };
 
         // ITSP Directory Header (84 bytes)
@@ -174,12 +180,17 @@ impl ChmArchive {
                 let Some(name_len) = read_encint(chunk, &mut pos) else {
                     break;
                 };
-                let nlen = name_len as usize;
-                if pos + nlen > end {
+                let Ok(nlen) = usize::try_from(name_len) else {
+                    break;
+                };
+                let Some(name_end) = pos.checked_add(nlen) else {
+                    break;
+                };
+                if name_end > end {
                     break;
                 }
-                let path = String::from_utf8_lossy(&chunk[pos..pos + nlen]).into_owned();
-                pos += nlen;
+                let path = String::from_utf8_lossy(&chunk[pos..name_end]).into_owned();
+                pos = name_end;
                 let Some(space) = read_encint(chunk, &mut pos) else {
                     break;
                 };
@@ -1491,5 +1502,41 @@ mod tests {
             assert_eq!(DllInstall(TRUE, std::ptr::null()), S_OK);
             assert_eq!(DllCanUnloadNow(), S_OK);
         }
+    }
+
+    #[test]
+    fn chm_malformed_header_and_pmgl_overflow_do_not_panic() {
+        // 1. v2 header where dir_offset + dir_len overflows u64
+        let mut v2 = vec![0u8; 88];
+        v2[0..4].copy_from_slice(b"ITSF");
+        v2[4..8].copy_from_slice(&2u32.to_le_bytes());
+        v2[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
+        v2[80..88].copy_from_slice(&16u64.to_le_bytes());
+        assert_eq!(ChmArchive::parse(v2).err(), Some(STG_E_INVALIDHEADER));
+
+        // 2. Valid header + ITSP + PMGL chunk whose encint name_len is u64::MAX
+        let dir_off = 96usize;
+        let dir_hdr_len = 84usize;
+        let chunk_size = 64usize;
+        let mut raw = vec![0u8; dir_off + dir_hdr_len + chunk_size];
+        raw[0..4].copy_from_slice(b"ITSF");
+        raw[4..8].copy_from_slice(&3u32.to_le_bytes());
+        raw[72..80].copy_from_slice(&(dir_off as u64).to_le_bytes());
+        raw[80..88].copy_from_slice(&((dir_hdr_len + chunk_size) as u64).to_le_bytes());
+        let raw_len = raw.len() as u64;
+        raw[88..96].copy_from_slice(&raw_len.to_le_bytes());
+        raw[dir_off..dir_off + 4].copy_from_slice(b"ITSP");
+        raw[dir_off + 8..dir_off + 12].copy_from_slice(&(dir_hdr_len as u32).to_le_bytes());
+        raw[dir_off + 16..dir_off + 20].copy_from_slice(&(chunk_size as u32).to_le_bytes());
+        raw[dir_off + 44..dir_off + 48].copy_from_slice(&1u32.to_le_bytes());
+        let pmgl = dir_off + dir_hdr_len;
+        raw[pmgl..pmgl + 4].copy_from_slice(b"PMGL");
+        // Encode u64::MAX as 10-byte encint at offset +20: 9 bytes of 0xFF + 0x7F
+        for i in 0..9 {
+            raw[pmgl + 20 + i] = 0xFF;
+        }
+        raw[pmgl + 29] = 0x7F;
+        let arch = ChmArchive::parse(raw).expect("malformed PMGL entry should terminate cleanly");
+        assert!(arch.entries.is_empty());
     }
 }
