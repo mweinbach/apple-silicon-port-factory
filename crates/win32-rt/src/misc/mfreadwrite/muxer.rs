@@ -429,6 +429,64 @@ fn convert_length_prefixed_to_annex_b(data: &[u8], param_sets: &[Vec<u8>]) -> Op
     Some(out)
 }
 
+/// Prepend any missing parameter sets as Annex-B (`00 00 00 01`) NAL units before an existing
+/// Annex-B access unit. Returns `None` if every parameter set is already present in `existing_nals`.
+fn prepend_missing_param_sets_annex_b(
+    data: &[u8],
+    existing_nals: &[&[u8]],
+    param_sets: &[Vec<u8>],
+) -> Option<Vec<u8>> {
+    let missing: Vec<&[u8]> = param_sets
+        .iter()
+        .map(Vec::as_slice)
+        .filter(|ps| !ps.is_empty() && !existing_nals.iter().any(|n| n == ps))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let prefix_len: usize = missing.iter().map(|ps| 4 + ps.len()).sum();
+    let mut out = Vec::with_capacity(prefix_len + data.len());
+    for ps in missing {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(ps);
+    }
+    out.extend_from_slice(data);
+    Some(out)
+}
+
+fn h264_param_sets(
+    avcc: Option<&[u8]>,
+    sps_list: &[Vec<u8>],
+    pps_list: &[Vec<u8>],
+) -> Vec<Vec<u8>> {
+    let mut params = avcc.map(extract_param_sets_from_avcc).unwrap_or_default();
+    for ps in sps_list.iter().chain(pps_list.iter()) {
+        if !ps.is_empty() && !params.iter().any(|existing| existing == ps) {
+            params.push(ps.clone());
+        }
+    }
+    params
+}
+
+fn hevc_param_sets(
+    hvcc: Option<&[u8]>,
+    vps_list: &[Vec<u8>],
+    sps_list: &[Vec<u8>],
+    pps_list: &[Vec<u8>],
+) -> Vec<Vec<u8>> {
+    let mut params = hvcc.map(extract_param_sets_from_hvcc).unwrap_or_default();
+    for ps in vps_list
+        .iter()
+        .chain(sps_list.iter())
+        .chain(pps_list.iter())
+    {
+        if !ps.is_empty() && !params.iter().any(|existing| existing == ps) {
+            params.push(ps.clone());
+        }
+    }
+    params
+}
+
 /// Split an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NAL slices.
 pub(crate) fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut starts: Vec<(usize, usize)> = Vec::new(); // (start_code_pos, nal_payload_pos)
@@ -981,15 +1039,7 @@ impl ContainerMuxer {
                                     );
                                 }
                                 let params = if is_keyframe || is_first {
-                                    let mut p = avcc
-                                        .as_deref()
-                                        .map(extract_param_sets_from_avcc)
-                                        .unwrap_or_default();
-                                    if p.is_empty() {
-                                        p.extend(sps_list.iter().cloned());
-                                        p.extend(pps_list.iter().cloned());
-                                    }
-                                    p
+                                    h264_param_sets(avcc.as_deref(), sps_list, pps_list)
                                 } else {
                                     Vec::new()
                                 };
@@ -1012,16 +1062,7 @@ impl ContainerMuxer {
                                     );
                                 }
                                 let params = if is_keyframe || is_first {
-                                    let mut p = hvcc
-                                        .as_deref()
-                                        .map(extract_param_sets_from_hvcc)
-                                        .unwrap_or_default();
-                                    if p.is_empty() {
-                                        p.extend(vps_list.iter().cloned());
-                                        p.extend(sps_list.iter().cloned());
-                                        p.extend(pps_list.iter().cloned());
-                                    }
-                                    p
+                                    hevc_param_sets(hvcc.as_deref(), vps_list, sps_list, pps_list)
                                 } else {
                                     Vec::new()
                                 };
@@ -1032,7 +1073,10 @@ impl ContainerMuxer {
                     } else {
                         match &mut tr.format {
                             TrackFormat::VideoH264 {
-                                sps_list, pps_list, ..
+                                avcc,
+                                sps_list,
+                                pps_list,
+                                ..
                             } if has_annex_b_start_code(data) => {
                                 let nals = split_annex_b_nals(data);
                                 collect_h264_param_sets_from_nals(
@@ -1041,8 +1085,16 @@ impl ContainerMuxer {
                                     pps_list,
                                     &mut is_keyframe,
                                 );
+                                if is_keyframe || is_first {
+                                    let params =
+                                        h264_param_sets(avcc.as_deref(), sps_list, pps_list);
+                                    prepend_missing_param_sets_annex_b(data, &nals, &params)
+                                } else {
+                                    None
+                                }
                             }
                             TrackFormat::VideoHevc {
+                                hvcc,
                                 vps_list,
                                 sps_list,
                                 pps_list,
@@ -1056,10 +1108,20 @@ impl ContainerMuxer {
                                     pps_list,
                                     &mut is_keyframe,
                                 );
+                                if is_keyframe || is_first {
+                                    let params = hevc_param_sets(
+                                        hvcc.as_deref(),
+                                        vps_list,
+                                        sps_list,
+                                        pps_list,
+                                    );
+                                    prepend_missing_param_sets_annex_b(data, &nals, &params)
+                                } else {
+                                    None
+                                }
                             }
-                            _ => {}
+                            _ => None,
                         }
-                        None
                     }
                 };
                 let bytes = owned_avi_payload.as_deref().unwrap_or(data);

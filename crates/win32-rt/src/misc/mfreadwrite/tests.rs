@@ -3210,3 +3210,165 @@ fn mp4_passthrough_preserves_decoder_config_from_input_media_type() {
         );
     }
 }
+
+#[test]
+fn avi_annex_b_passthrough_prepends_out_of_band_param_sets_on_keyframes() {
+    fn find_avi_chunks(avi: &[u8], tag: &[u8; 4]) -> Vec<Vec<u8>> {
+        let movi_pos = avi
+            .windows(4)
+            .position(|w| w == b"movi")
+            .expect("missing movi");
+        let movi_size =
+            u32::from_le_bytes(avi[movi_pos - 4..movi_pos].try_into().unwrap()) as usize;
+        let movi_end = movi_pos + movi_size;
+        let mut off = movi_pos + 4;
+        let mut chunks = Vec::new();
+        while off + 8 <= movi_end {
+            let id = &avi[off..off + 4];
+            let sz = u32::from_le_bytes(avi[off + 4..off + 8].try_into().unwrap()) as usize;
+            let payload_start = off + 8;
+            let payload_end = (payload_start + sz).min(movi_end);
+            if id == tag {
+                chunks.push(avi[payload_start..payload_end].to_vec());
+            }
+            off = payload_start + sz + (sz & 1);
+        }
+        chunks
+    }
+
+    unsafe {
+        // 1. H.264 AVI with raw `avcC` sequence header on target media type and Annex-B slice samples.
+        let sps: [u8; 7] = [0x67, 0x42, 0xE0, 0x1E, 0xDA, 0x05, 0x82];
+        let pps: [u8; 4] = [0x68, 0xCE, 0x38, 0x80];
+        let avcc = super::codecs::build_avcc_from_sps_pps(&[sps.to_vec()], &[pps.to_vec()])
+            .expect("valid avcC");
+
+        let idr_annex_b = vec![0u8, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0];
+        let p_annex_b = vec![0u8, 0, 0, 1, 0x41, 0x9A, 0x11, 0x22, 0x33];
+        let mut idr_with_inline = Vec::new();
+        idr_with_inline.extend_from_slice(&[0, 0, 0, 1]);
+        idr_with_inline.extend_from_slice(&sps);
+        idr_with_inline.extend_from_slice(&[0, 0, 0, 1]);
+        idr_with_inline.extend_from_slice(&pps);
+        idr_with_inline.extend_from_slice(&idr_annex_b);
+
+        let (bs, st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("h264_annex_b_oob.avi");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let mt = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 500_000);
+        set_blob(mt, &super::MF_MT_MPEG_SEQUENCE_HEADER, &avcc);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(mt);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        let dur = 333_333i64;
+        for (i, (bytes, clean)) in [
+            (&idr_annex_b, true),
+            (&p_annex_b, false),
+            (&idr_annex_b, false), // IDR auto-detected even when CleanPoint=false
+            (&idr_with_inline, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let s = make_sample_1d(bytes, (i as i64) * dur, dur, clean);
+            assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+            com_call_release(s);
+        }
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let avi = st.lock().unwrap().data.clone();
+        let chunks = find_avi_chunks(&avi, b"00dc");
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(
+            chunks[0], idr_with_inline,
+            "first Annex-B H.264 AVI keyframe must prepend out-of-band SPS/PPS"
+        );
+        assert_eq!(
+            chunks[1], p_annex_b,
+            "non-keyframe Annex-B H.264 AVI sample must not repeat SPS/PPS"
+        );
+        assert_eq!(
+            chunks[2], idr_with_inline,
+            "subsequent Annex-B H.264 IDR frame must prepend out-of-band SPS/PPS"
+        );
+        assert_eq!(
+            chunks[3], idr_with_inline,
+            "Annex-B H.264 keyframe already containing SPS/PPS must not duplicate them"
+        );
+
+        // 2. HEVC AVI with raw `hvcC` supplied via SetInputMediaType and Annex-B slice samples.
+        let vps: [u8; 6] = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
+        let hsps: [u8; 6] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00];
+        let hpps: [u8; 4] = [0x44, 0x01, 0xC1, 0x73];
+        let hvcc = super::muxer::build_hvcc_from_param_sets(
+            &[vps.to_vec()],
+            &[hsps.to_vec()],
+            &[hpps.to_vec()],
+        )
+        .expect("valid hvcC");
+        let hidr = vec![0u8, 0, 0, 1, 0x26, 0x01, 0xAF, 0x01, 0x02, 0x03];
+        let htrail = vec![0u8, 0, 0, 1, 0x02, 0x01, 0xD0, 0x01, 0x02];
+        let mut expected_hevc_kf = Vec::new();
+        for ps in [&vps[..], &hsps[..], &hpps[..]] {
+            expected_hevc_kf.extend_from_slice(&[0, 0, 0, 1]);
+            expected_hevc_kf.extend_from_slice(ps);
+        }
+        expected_hevc_kf.extend_from_slice(&hidr);
+
+        let (bs2, st2, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url2 = wide("hevc_annex_b_oob.avi");
+        let mut sw2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url2.as_ptr(), bs2, std::ptr::null_mut(), &mut sw2),
+            S_OK
+        );
+        com_call_release(bs2);
+
+        let out_mt = make_video_mt(&MFVideoFormat_HEVC, 128, 96, 30, 500_000);
+        let mut idx2 = 0u32;
+        assert_eq!(
+            com_call_slot(sw2, 3, out_mt as u64, (&mut idx2 as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(out_mt);
+
+        let in_mt = make_video_mt(&MFVideoFormat_HEVC, 128, 96, 30, 500_000);
+        set_blob(in_mt, &super::MF_MT_MPEG_SEQUENCE_HEADER, &hvcc);
+        assert_eq!(com_call_slot(sw2, 4, 0, in_mt as u64, 0), S_OK);
+        com_call_release(in_mt);
+
+        assert_eq!(com_call_slot(sw2, 5, 0, 0, 0), S_OK);
+        let hs0 = make_sample_1d(&hidr, 0, dur, false);
+        let hs1 = make_sample_1d(&htrail, dur, dur, false);
+        assert_eq!(com_call_slot(sw2, 6, 0, hs0 as u64, 0), S_OK);
+        assert_eq!(com_call_slot(sw2, 6, 0, hs1 as u64, 0), S_OK);
+        com_call_release(hs0);
+        com_call_release(hs1);
+        assert_eq!(com_call_slot(sw2, 11, 0, 0, 0), S_OK);
+        com_call_release(sw2);
+
+        let avi2 = st2.lock().unwrap().data.clone();
+        let chunks2 = find_avi_chunks(&avi2, b"00dc");
+        assert_eq!(chunks2.len(), 2);
+        assert_eq!(
+            chunks2[0], expected_hevc_kf,
+            "first Annex-B HEVC AVI keyframe must prepend out-of-band VPS/SPS/PPS"
+        );
+        assert_eq!(
+            chunks2[1], htrail,
+            "non-keyframe Annex-B HEVC AVI sample must stay unchanged"
+        );
+    }
+}
