@@ -2070,6 +2070,7 @@ fn iocs_prop_ptr() -> LPCWSTR {
 struct IocsState {
     hwnd: HWND,
     control: *mut c_void,
+    control_is_ole_object: bool,
     orig_wndproc: usize,
 }
 
@@ -2118,15 +2119,17 @@ impl IocsObject {
 }
 
 unsafe fn iocs_detach_object(obj: &IocsObject) {
-    let (hwnd, orig_wp, ctrl) = {
+    let (hwnd, orig_wp, ctrl, is_ole_object) = {
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         let h = st.hwnd;
         let wp = st.orig_wndproc;
         let c = st.control;
+        let is_ole = st.control_is_ole_object;
         st.hwnd = std::ptr::null_mut();
         st.orig_wndproc = 0;
         st.control = std::ptr::null_mut();
-        (h, wp, c)
+        st.control_is_ole_object = false;
+        (h, wp, c, is_ole)
     };
     if !hwnd.is_null() {
         if orig_wp != 0 {
@@ -2135,9 +2138,11 @@ unsafe fn iocs_detach_object(obj: &IocsObject) {
         let _ = RemovePropW(hwnd, iocs_prop_ptr());
     }
     if !ctrl.is_null() {
-        // IOleObject::Close (slot 6), SetClientSite(NULL) (slot 3), Release
-        let _ = com_call_slot(ctrl, 6, OLECLOSE_NOSAVE as u64, 0, 0, 0, 0, 0, 0);
-        let _ = com_call_slot(ctrl, 3, 0, 0, 0, 0, 0, 0, 0);
+        if is_ole_object {
+            // IOleObject::Close (slot 6), SetClientSite(NULL) (slot 3)
+            let _ = com_call_slot(ctrl, 6, OLECLOSE_NOSAVE as u64, 0, 0, 0, 0, 0, 0);
+            let _ = com_call_slot(ctrl, 3, 0, 0, 0, 0, 0, 0, 0);
+        }
         com_call_release(ctrl);
     }
 }
@@ -2897,7 +2902,8 @@ pub unsafe extern "win64" fn AtlAxAttachControl(
     }
     let mut ole_obj: *mut c_void = std::ptr::null_mut();
     let hr_ole = com_call_qi(control, &IID_IOleObject, &mut ole_obj);
-    let stored_ctrl = if hr_ole >= 0 && !ole_obj.is_null() {
+    let control_is_ole_object = hr_ole >= 0 && !ole_obj.is_null();
+    let stored_ctrl = if control_is_ole_object {
         ole_obj
     } else {
         com_call_add_ref(control);
@@ -2914,11 +2920,12 @@ pub unsafe extern "win64" fn AtlAxAttachControl(
         state: Mutex::new(IocsState {
             hwnd,
             control: stored_ctrl,
+            control_is_ole_object,
             orig_wndproc: 0,
         }),
     }));
 
-    if hr_ole >= 0 && !ole_obj.is_null() {
+    if control_is_ole_object {
         let _ = com_call_slot(ole_obj, 3, obj as u64, 0, 0, 0, 0, 0, 0);
     }
 
@@ -4201,6 +4208,107 @@ mod tests {
             );
             com_call_release(reg);
             com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn atl_iocs_detach_respects_ole_object_interface() {
+        #[repr(C)]
+        struct MockOleObj {
+            vtbl: *const usize,
+            refs: AtomicU32,
+            set_client_site_non_null: AtomicU32,
+            set_client_site_null: AtomicU32,
+            close_calls: AtomicU32,
+            last_close_flag: AtomicU32,
+        }
+
+        unsafe extern "win64" fn ole_qi(
+            this: *mut MockOleObj,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            write_null_out(ppv);
+            let Some(iid) = read_guid(riid) else {
+                return E_INVALIDARG;
+            };
+            if iid == IID_IUnknown || iid == IID_IOleObject {
+                (*this).refs.fetch_add(1, Ordering::Relaxed);
+                std::ptr::write_unaligned(ppv, this as *mut c_void);
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        unsafe extern "win64" fn ole_add_ref(this: *mut MockOleObj) -> u32 {
+            (*this).refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "win64" fn ole_release(this: *mut MockOleObj) -> u32 {
+            (*this).refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1)
+        }
+        unsafe extern "win64" fn ole_set_client_site(
+            this: *mut MockOleObj,
+            site: *mut c_void,
+        ) -> HRESULT {
+            if site.is_null() {
+                (*this).set_client_site_null.fetch_add(1, Ordering::Relaxed);
+            } else {
+                (*this).set_client_site_non_null.fetch_add(1, Ordering::Relaxed);
+            }
+            S_OK
+        }
+        unsafe extern "win64" fn ole_stub(_this: *mut MockOleObj) -> HRESULT {
+            E_NOTIMPL
+        }
+        unsafe extern "win64" fn ole_close(this: *mut MockOleObj, save_opt: u32) -> HRESULT {
+            (*this).close_calls.fetch_add(1, Ordering::Relaxed);
+            (*this).last_close_flag.store(save_opt, Ordering::Relaxed);
+            S_OK
+        }
+
+        static OLE_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+        let vtbl = register_vtable_once(&OLE_VTBL, || {
+            [
+                ole_qi as *const () as usize,
+                ole_add_ref as *const () as usize,
+                ole_release as *const () as usize,
+                ole_set_client_site as *const () as usize,
+                ole_stub as *const () as usize,
+                ole_stub as *const () as usize,
+                ole_close as *const () as usize,
+            ]
+        });
+
+        unsafe {
+            let mut mock = MockOleObj {
+                vtbl,
+                refs: AtomicU32::new(1),
+                set_client_site_non_null: AtomicU32::new(0),
+                set_client_site_null: AtomicU32::new(0),
+                close_calls: AtomicU32::new(0),
+                last_close_flag: AtomicU32::new(u32::MAX),
+            };
+            let mut site: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                AtlAxAttachControl(
+                    &mut mock as *mut MockOleObj as *mut c_void,
+                    std::ptr::null_mut(),
+                    &mut site,
+                ),
+                S_FALSE
+            );
+            assert!(!site.is_null());
+            assert_eq!(mock.set_client_site_non_null.load(Ordering::Acquire), 1);
+            assert_eq!(mock.refs.load(Ordering::Acquire), 2);
+
+            com_call_release(site);
+            assert_eq!(mock.close_calls.load(Ordering::Acquire), 1);
+            assert_eq!(mock.last_close_flag.load(Ordering::Acquire), OLECLOSE_NOSAVE);
+            assert_eq!(mock.set_client_site_null.load(Ordering::Acquire), 1);
+            assert_eq!(mock.refs.load(Ordering::Acquire), 1);
         }
     }
 }
