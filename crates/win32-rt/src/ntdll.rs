@@ -1876,7 +1876,7 @@ pub unsafe extern "win64" fn RtlAddVectoredExceptionHandler(
     first: u32,
     handler: Option<crate::unwind::VectoredHandler>,
 ) -> *mut c_void {
-    crate::unwind::AddVectoredExceptionHandler(first, handler)
+    crate::unwind::add_vectored_exception_handler(first, handler)
 }
 
 pub unsafe extern "win64" fn RtlRemoveVectoredExceptionHandler(handle: *mut c_void) -> u32 {

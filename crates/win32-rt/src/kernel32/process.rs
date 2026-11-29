@@ -4306,6 +4306,14 @@ pub unsafe extern "win64" fn GetProcessShutdownParameters(
     TRUE
 }
 
+/// `kernel32!AddVectoredExceptionHandler` Win64 export accepting nullable guest handler pointers.
+pub unsafe extern "win64" fn AddVectoredExceptionHandler(
+    first: u32,
+    h: Option<crate::unwind::VectoredHandler>,
+) -> *mut c_void {
+    crate::unwind::add_vectored_exception_handler(first, h)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

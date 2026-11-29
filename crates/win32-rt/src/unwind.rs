@@ -2210,8 +2210,16 @@ fn remove_vectored(list: &Mutex<Vec<VehEntry>>, h: *mut c_void) -> u32 {
     (v.len() != n) as u32
 }
 
-pub unsafe extern "win64" fn AddVectoredExceptionHandler(first: u32, h: Option<VectoredHandler>) -> *mut c_void {
+pub(crate) unsafe fn add_vectored_exception_handler(first: u32, h: Option<VectoredHandler>) -> *mut c_void {
     insert_vectored(&VEH, first, h)
+}
+
+/// Rust-callable VEH registration helper preserving the non-null `VectoredHandler`
+/// signature for downstream crates; the `kernel32!AddVectoredExceptionHandler`
+/// Win64 export lives in `kernel32::process` and accepts nullable `Option<VectoredHandler>`.
+#[allow(non_snake_case)]
+pub unsafe fn AddVectoredExceptionHandler(first: u32, h: VectoredHandler) -> *mut c_void {
+    insert_vectored(&VEH, first, Some(h))
 }
 
 pub unsafe extern "win64" fn RemoveVectoredExceptionHandler(h: *mut c_void) -> u32 {
@@ -4121,11 +4129,12 @@ mod tests {
         }
 
         unsafe {
-            // NULL handler rejected by both VEH and VCH.
-            assert!(AddVectoredExceptionHandler(1, None).is_null());
-            assert!(add_vectored_continue_handler(1, None).is_null());
+            // NULL handler rejected by kernel32 VEH, ntdll VEH, and ntdll VCH exports.
+            assert!(crate::kernel32::process::AddVectoredExceptionHandler(1, None).is_null());
+            assert!(crate::ntdll::RtlAddVectoredExceptionHandler(1, None).is_null());
+            assert!(crate::ntdll::RtlAddVectoredContinueHandler(1, None).is_null());
 
-            let vh = AddVectoredExceptionHandler(1, Some(test_veh));
+            let vh = AddVectoredExceptionHandler(1, test_veh);
             let ch = add_vectored_continue_handler(1, Some(test_vch));
             assert!(!vh.is_null() && !ch.is_null() && vh != ch);
 
