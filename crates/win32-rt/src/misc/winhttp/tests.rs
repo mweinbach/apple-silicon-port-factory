@@ -586,6 +586,186 @@ fn crack_and_create_url_modes() {
 }
 
 #[test]
+fn crack_and_create_url_conformance_edge_cases() {
+    use super::state::{ERROR_INVALID_PARAMETER, ERROR_WINHTTP_INVALID_URL, ICU_DECODE, ICU_ESCAPE};
+
+    let empty_comp = || URL_COMPONENTSW {
+        dw_struct_size: std::mem::size_of::<URL_COMPONENTSW>() as u32,
+        lpsz_scheme: std::ptr::null_mut(),
+        dw_scheme_length: u32::MAX,
+        n_scheme: 0,
+        lpsz_host_name: std::ptr::null_mut(),
+        dw_host_name_length: u32::MAX,
+        n_port: 0,
+        lpsz_user_name: std::ptr::null_mut(),
+        dw_user_name_length: u32::MAX,
+        lpsz_password: std::ptr::null_mut(),
+        dw_password_length: u32::MAX,
+        lpsz_url_path: std::ptr::null_mut(),
+        dw_url_path_length: u32::MAX,
+        lpsz_extra_info: std::ptr::null_mut(),
+        dw_extra_info_length: u32::MAX,
+    };
+
+    unsafe {
+        // 1. Missing ':' yields UNRECOGNIZED_SCHEME; recognized scheme with bad separator yields INVALID_URL.
+        for bad in ["", "http", "example.com"] {
+            let mut uc = empty_comp();
+            let w = wide_z(bad);
+            assert_eq!(WinHttpCrackUrl(w.as_ptr(), 0, 0, &mut uc), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_WINHTTP_UNRECOGNIZED_SCHEME, "url={bad:?}");
+        }
+        for bad in ["http:example.com", "http:/example.com", "http://"] {
+            let mut uc = empty_comp();
+            let w = wide_z(bad);
+            assert_eq!(WinHttpCrackUrl(w.as_ptr(), 0, 0, &mut uc), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_WINHTTP_INVALID_URL, "url={bad:?}");
+        }
+
+        // 2. In-place mode keeps lpszUrlPath / lpszExtraInfo non-NULL (pointing at NUL) when empty,
+        //    while user/password remain NULL when absent.
+        let bare = wide_z("http://example.com");
+        let mut uc = empty_comp();
+        crate::teb::set_last_error(999);
+        assert_eq!(WinHttpCrackUrl(bare.as_ptr(), 0, 0, &mut uc), TRUE);
+        assert_eq!(crate::teb::last_error(), 0);
+        assert!(uc.lpsz_user_name.is_null() && uc.dw_user_name_length == 0);
+        assert!(uc.lpsz_password.is_null() && uc.dw_password_length == 0);
+        assert_eq!(uc.lpsz_url_path, bare.as_ptr().add(18) as *mut u16);
+        assert_eq!(uc.dw_url_path_length, 0);
+        assert_eq!(*uc.lpsz_url_path, 0);
+        assert_eq!(uc.lpsz_extra_info, bare.as_ptr().add(18) as *mut u16);
+        assert_eq!(uc.dw_extra_info_length, 0);
+        assert_eq!(*uc.lpsz_extra_info, 0);
+
+        // 3. ICU_DECODE with in-place pointers fails with ERROR_INVALID_PARAMETER.
+        let mut uc_dec = empty_comp();
+        assert_eq!(WinHttpCrackUrl(bare.as_ptr(), 0, ICU_DECODE, &mut uc_dec), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+
+        // 4. Non-NULL buffer with 0 length fails with ERROR_INVALID_PARAMETER without mutating struct.
+        let mut scheme_buf = [0u16; 16];
+        let mut uc_zero = URL_COMPONENTSW {
+            dw_struct_size: std::mem::size_of::<URL_COMPONENTSW>() as u32,
+            lpsz_scheme: scheme_buf.as_mut_ptr(),
+            dw_scheme_length: 0,
+            n_scheme: 0,
+            lpsz_host_name: std::ptr::null_mut(),
+            dw_host_name_length: 0,
+            n_port: 0,
+            lpsz_user_name: std::ptr::null_mut(),
+            dw_user_name_length: u32::MAX,
+            lpsz_password: std::ptr::null_mut(),
+            dw_password_length: u32::MAX,
+            lpsz_url_path: std::ptr::null_mut(),
+            dw_url_path_length: 0,
+            lpsz_extra_info: std::ptr::null_mut(),
+            dw_extra_info_length: 0,
+        };
+        assert_eq!(WinHttpCrackUrl(bare.as_ptr(), 0, 0, &mut uc_zero), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(uc_zero.n_scheme, 0);
+        assert_eq!(uc_zero.dw_user_name_length, u32::MAX);
+
+        // 5. ICU_ESCAPE|ICU_DECODE escapes spaces in path while leaving host untouched.
+        let spaced = wide_z("http://my host/a path");
+        let mut host_buf = [0u16; 32];
+        let mut path_buf = [0u16; 64];
+        let mut uc_esc = URL_COMPONENTSW {
+            dw_struct_size: std::mem::size_of::<URL_COMPONENTSW>() as u32,
+            lpsz_scheme: std::ptr::null_mut(),
+            dw_scheme_length: 0,
+            n_scheme: 0,
+            lpsz_host_name: host_buf.as_mut_ptr(),
+            dw_host_name_length: host_buf.len() as u32,
+            n_port: 0,
+            lpsz_user_name: std::ptr::null_mut(),
+            dw_user_name_length: 0,
+            lpsz_password: std::ptr::null_mut(),
+            dw_password_length: 0,
+            lpsz_url_path: path_buf.as_mut_ptr(),
+            dw_url_path_length: path_buf.len() as u32,
+            lpsz_extra_info: std::ptr::null_mut(),
+            dw_extra_info_length: 0,
+        };
+        assert_eq!(WinHttpCrackUrl(spaced.as_ptr(), 0, ICU_DECODE | ICU_ESCAPE, &mut uc_esc), TRUE);
+        assert_eq!(String::from_utf16_lossy(&host_buf[..uc_esc.dw_host_name_length as usize]), "my host");
+        assert_eq!(String::from_utf16_lossy(&path_buf[..uc_esc.dw_url_path_length as usize]), "/a%20path");
+
+        // 6. WinHttpCreateUrl edge cases:
+        //    (a) NULL buffer with sufficient length -> ERROR_INVALID_PARAMETER, length unchanged.
+        let mut host_w = wide_z("example.org");
+        let mut path_w = wide_z("/items");
+        let mut cr = URL_COMPONENTSW {
+            dw_struct_size: std::mem::size_of::<URL_COMPONENTSW>() as u32,
+            lpsz_scheme: std::ptr::null_mut(),
+            dw_scheme_length: 0,
+            n_scheme: WINHTTP_SCHEME_HTTP,
+            lpsz_host_name: host_w.as_mut_ptr(),
+            dw_host_name_length: 11,
+            n_port: 80,
+            lpsz_user_name: std::ptr::null_mut(),
+            dw_user_name_length: 0,
+            lpsz_password: std::ptr::null_mut(),
+            dw_password_length: 0,
+            lpsz_url_path: path_w.as_mut_ptr(),
+            dw_url_path_length: 6,
+            lpsz_extra_info: std::ptr::null_mut(),
+            dw_extra_info_length: 0,
+        };
+        let mut len = 256u32;
+        assert_eq!(WinHttpCreateUrl(&cr, 0, std::ptr::null_mut(), &mut len), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+        assert_eq!(len, 256);
+
+        //    (b) Password without username -> ERROR_INVALID_PARAMETER.
+        let mut pass_w = wide_z("secret");
+        cr.lpsz_password = pass_w.as_mut_ptr();
+        cr.dw_password_length = 6;
+        let mut out = [0u16; 128];
+        len = out.len() as u32;
+        assert_eq!(WinHttpCreateUrl(&cr, 0, out.as_mut_ptr(), &mut len), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+
+        //    (c) Empty non-NULL user & password emit ":@".
+        let mut empty_w = [0u16];
+        cr.lpsz_user_name = empty_w.as_mut_ptr();
+        cr.dw_user_name_length = 0;
+        cr.lpsz_password = empty_w.as_mut_ptr();
+        cr.dw_password_length = 0;
+        len = out.len() as u32;
+        assert_eq!(WinHttpCreateUrl(&cr, 0, out.as_mut_ptr(), &mut len), TRUE);
+        assert_eq!(String::from_utf16_lossy(&out[..len as usize]), "http://:@example.org/items");
+
+        //    (d) NULL scheme with nScheme == 0 defaults to http, and ICU_ESCAPE escapes #, %, [, ], ~.
+        let mut extra_w = wide_z("?q=a#b%[1]~");
+        let cr_esc = URL_COMPONENTSW {
+            dw_struct_size: std::mem::size_of::<URL_COMPONENTSW>() as u32,
+            lpsz_scheme: std::ptr::null_mut(),
+            dw_scheme_length: 0,
+            n_scheme: 0,
+            lpsz_host_name: host_w.as_mut_ptr(),
+            dw_host_name_length: 11,
+            n_port: 80,
+            lpsz_user_name: std::ptr::null_mut(),
+            dw_user_name_length: 0,
+            lpsz_password: std::ptr::null_mut(),
+            dw_password_length: 0,
+            lpsz_url_path: path_w.as_mut_ptr(),
+            dw_url_path_length: 6,
+            lpsz_extra_info: extra_w.as_mut_ptr(),
+            dw_extra_info_length: 11,
+        };
+        len = out.len() as u32;
+        assert_eq!(WinHttpCreateUrl(&cr_esc, ICU_ESCAPE, out.as_mut_ptr(), &mut len), TRUE);
+        assert_eq!(
+            String::from_utf16_lossy(&out[..len as usize]),
+            "http://example.org/items?q=a%23b%25%5B1%5D%7E"
+        );
+    }
+}
+
+#[test]
 fn offline_mode_and_connection_refused_errors() {
     // 1) Connection refused on closed loopback port
     {

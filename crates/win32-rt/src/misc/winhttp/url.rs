@@ -28,10 +28,10 @@ pub(super) struct ParsedUrl {
 }
 
 pub(super) fn parse_url_parts(url: &str) -> Result<ParsedUrl, u32> {
-    let Some(scheme_sep) = url.find("://") else {
-        return Err(ERROR_WINHTTP_INVALID_URL);
+    let Some(colon_pos) = url.find(':') else {
+        return Err(ERROR_WINHTTP_UNRECOGNIZED_SCHEME);
     };
-    let scheme = &url[..scheme_sep];
+    let scheme = &url[..colon_pos];
     let is_https = if scheme.eq_ignore_ascii_case("http") {
         false
     } else if scheme.eq_ignore_ascii_case("https") {
@@ -39,6 +39,10 @@ pub(super) fn parse_url_parts(url: &str) -> Result<ParsedUrl, u32> {
     } else {
         return Err(ERROR_WINHTTP_UNRECOGNIZED_SCHEME);
     };
+    if !url[colon_pos..].starts_with("://") {
+        return Err(ERROR_WINHTTP_INVALID_URL);
+    }
+    let scheme_sep = colon_pos;
 
     let after_scheme = scheme_sep + 3;
     let rest = &url[after_scheme..];
@@ -183,7 +187,19 @@ fn percent_escape_url(s: &str) -> String {
             || b >= 0x7F
             || matches!(
                 b,
-                b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`'
+                b'<' | b'>'
+                    | b'"'
+                    | b'#'
+                    | b'%'
+                    | b'{'
+                    | b'}'
+                    | b'|'
+                    | b'\\'
+                    | b'^'
+                    | b'`'
+                    | b'['
+                    | b']'
+                    | b'~'
             )
         {
             out.push('%');
@@ -206,12 +222,56 @@ fn percent_escape_url(s: &str) -> String {
     out
 }
 
+fn validate_crack_components_w(comp: &URL_COMPONENTSW, flags: u32) -> bool {
+    let fields: [(*mut u16, u32); 6] = [
+        (comp.lpsz_scheme, comp.dw_scheme_length),
+        (comp.lpsz_host_name, comp.dw_host_name_length),
+        (comp.lpsz_user_name, comp.dw_user_name_length),
+        (comp.lpsz_password, comp.dw_password_length),
+        (comp.lpsz_url_path, comp.dw_url_path_length),
+        (comp.lpsz_extra_info, comp.dw_extra_info_length),
+    ];
+    let transforms = (flags & (ICU_DECODE | ICU_ESCAPE)) != 0;
+    for &(ptr, len) in &fields {
+        if !ptr.is_null() && len == 0 {
+            return false;
+        }
+        if transforms && ptr.is_null() && len != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_crack_components_a(comp: &URL_COMPONENTSA, flags: u32) -> bool {
+    let fields: [(*mut u8, u32); 6] = [
+        (comp.lpsz_scheme, comp.dw_scheme_length),
+        (comp.lpsz_host_name, comp.dw_host_name_length),
+        (comp.lpsz_user_name, comp.dw_user_name_length),
+        (comp.lpsz_password, comp.dw_password_length),
+        (comp.lpsz_url_path, comp.dw_url_path_length),
+        (comp.lpsz_extra_info, comp.dw_extra_info_length),
+    ];
+    let transforms = (flags & (ICU_DECODE | ICU_ESCAPE)) != 0;
+    for &(ptr, len) in &fields {
+        if !ptr.is_null() && len == 0 {
+            return false;
+        }
+        if transforms && ptr.is_null() && len != 0 {
+            return false;
+        }
+    }
+    true
+}
+
 unsafe fn fill_url_component_w(
     url_ptr: LPCWSTR,
     url_str: &str,
     byte_start: usize,
     byte_end: usize,
     decode: bool,
+    escape: bool,
+    empty_in_place_ptr: bool,
     out_ptr: &mut LPWSTR,
     out_len: &mut u32,
 ) -> Result<(), u32> {
@@ -223,7 +283,7 @@ unsafe fn fill_url_component_w(
         // In-place pointer mode into caller's UTF-16 URL buffer.
         let utf16_off = url_str[..byte_start].encode_utf16().count();
         let utf16_len = slice.encode_utf16().count();
-        *out_ptr = if utf16_len == 0 {
+        *out_ptr = if utf16_len == 0 && !empty_in_place_ptr {
             std::ptr::null_mut()
         } else {
             url_ptr.add(utf16_off) as LPWSTR
@@ -231,11 +291,14 @@ unsafe fn fill_url_component_w(
         *out_len = utf16_len as u32;
         return Ok(());
     }
-    let val = if decode {
+    let mut val = if decode {
         percent_decode(slice)
     } else {
         slice.to_string()
     };
+    if escape {
+        val = percent_escape_url(&val);
+    }
     let needed_units = val.encode_utf16().count();
     let cap = *out_len as usize;
     if cap <= needed_units {
@@ -253,6 +316,8 @@ unsafe fn fill_url_component_a(
     byte_start: usize,
     byte_end: usize,
     decode: bool,
+    escape: bool,
+    empty_in_place_ptr: bool,
     out_ptr: &mut LPSTR,
     out_len: &mut u32,
 ) -> Result<(), u32> {
@@ -262,7 +327,7 @@ unsafe fn fill_url_component_a(
     let slice = &url_str[byte_start..byte_end];
     if out_ptr.is_null() {
         let len = byte_end - byte_start;
-        *out_ptr = if len == 0 {
+        *out_ptr = if len == 0 && !empty_in_place_ptr {
             std::ptr::null_mut()
         } else {
             url_ptr.add(byte_start) as LPSTR
@@ -270,11 +335,14 @@ unsafe fn fill_url_component_a(
         *out_len = len as u32;
         return Ok(());
     }
-    let val = if decode {
+    let mut val = if decode {
         percent_decode(slice)
     } else {
         slice.to_string()
     };
+    if escape {
+        val = percent_escape_url(&val);
+    }
     let cap = *out_len as usize;
     if cap <= val.len() {
         *out_len = (val.len() + 1) as u32;
@@ -297,7 +365,11 @@ pub(super) unsafe fn crack_url_w_impl(
         return FALSE;
     }
     let mut comp = strings::rd(components);
-    if (comp.dw_struct_size as usize) < std::mem::size_of::<URL_COMPONENTSW>() {
+    if (comp.dw_struct_size as usize) != std::mem::size_of::<URL_COMPONENTSW>() {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !validate_crack_components_w(&comp, flags) {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -314,6 +386,7 @@ pub(super) unsafe fn crack_url_w_impl(
     };
 
     let decode = (flags & ICU_DECODE) != 0;
+    let escape = (flags & ICU_ESCAPE) != 0;
     let extra_requested = !comp.lpsz_extra_info.is_null() || comp.dw_extra_info_length != 0;
     let path_end = if extra_requested {
         parsed.path_end
@@ -344,6 +417,8 @@ pub(super) unsafe fn crack_url_w_impl(
         parsed.scheme_start,
         parsed.scheme_end,
         false,
+        false,
+        false,
         &mut comp.lpsz_scheme,
         &mut comp.dw_scheme_length,
     ));
@@ -352,6 +427,8 @@ pub(super) unsafe fn crack_url_w_impl(
         &url_str,
         parsed.host_start,
         parsed.host_end,
+        false,
+        false,
         false,
         &mut comp.lpsz_host_name,
         &mut comp.dw_host_name_length,
@@ -362,6 +439,8 @@ pub(super) unsafe fn crack_url_w_impl(
         parsed.user_start,
         parsed.user_end,
         decode,
+        false,
+        false,
         &mut comp.lpsz_user_name,
         &mut comp.dw_user_name_length,
     ));
@@ -371,6 +450,8 @@ pub(super) unsafe fn crack_url_w_impl(
         parsed.pass_start,
         parsed.pass_end,
         decode,
+        false,
+        false,
         &mut comp.lpsz_password,
         &mut comp.dw_password_length,
     ));
@@ -380,6 +461,8 @@ pub(super) unsafe fn crack_url_w_impl(
         parsed.path_start,
         path_end,
         decode,
+        escape,
+        true,
         &mut comp.lpsz_url_path,
         &mut comp.dw_url_path_length,
     ));
@@ -389,6 +472,8 @@ pub(super) unsafe fn crack_url_w_impl(
         parsed.extra_start,
         parsed.extra_end,
         decode,
+        escape,
+        true,
         &mut comp.lpsz_extra_info,
         &mut comp.dw_extra_info_length,
     ));
@@ -398,6 +483,7 @@ pub(super) unsafe fn crack_url_w_impl(
         crate::teb::set_last_error(e);
         return FALSE;
     }
+    crate::teb::set_last_error(0);
     TRUE
 }
 
@@ -412,7 +498,11 @@ pub(super) unsafe fn crack_url_a_impl(
         return FALSE;
     }
     let mut comp = strings::rd(components);
-    if (comp.dw_struct_size as usize) < std::mem::size_of::<URL_COMPONENTSA>() {
+    if (comp.dw_struct_size as usize) != std::mem::size_of::<URL_COMPONENTSA>() {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !validate_crack_components_a(&comp, flags) {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -429,6 +519,7 @@ pub(super) unsafe fn crack_url_a_impl(
     };
 
     let decode = (flags & ICU_DECODE) != 0;
+    let escape = (flags & ICU_ESCAPE) != 0;
     let extra_requested = !comp.lpsz_extra_info.is_null() || comp.dw_extra_info_length != 0;
     let path_end = if extra_requested {
         parsed.path_end
@@ -458,6 +549,8 @@ pub(super) unsafe fn crack_url_a_impl(
         parsed.scheme_start,
         parsed.scheme_end,
         false,
+        false,
+        false,
         &mut comp.lpsz_scheme,
         &mut comp.dw_scheme_length,
     ));
@@ -466,6 +559,8 @@ pub(super) unsafe fn crack_url_a_impl(
         &url_str,
         parsed.host_start,
         parsed.host_end,
+        false,
+        false,
         false,
         &mut comp.lpsz_host_name,
         &mut comp.dw_host_name_length,
@@ -476,6 +571,8 @@ pub(super) unsafe fn crack_url_a_impl(
         parsed.user_start,
         parsed.user_end,
         decode,
+        false,
+        false,
         &mut comp.lpsz_user_name,
         &mut comp.dw_user_name_length,
     ));
@@ -485,6 +582,8 @@ pub(super) unsafe fn crack_url_a_impl(
         parsed.pass_start,
         parsed.pass_end,
         decode,
+        false,
+        false,
         &mut comp.lpsz_password,
         &mut comp.dw_password_length,
     ));
@@ -494,6 +593,8 @@ pub(super) unsafe fn crack_url_a_impl(
         parsed.path_start,
         path_end,
         decode,
+        escape,
+        true,
         &mut comp.lpsz_url_path,
         &mut comp.dw_url_path_length,
     ));
@@ -503,6 +604,8 @@ pub(super) unsafe fn crack_url_a_impl(
         parsed.extra_start,
         parsed.extra_end,
         decode,
+        escape,
+        true,
         &mut comp.lpsz_extra_info,
         &mut comp.dw_extra_info_length,
     ));
@@ -512,6 +615,7 @@ pub(super) unsafe fn crack_url_a_impl(
         crate::teb::set_last_error(e);
         return FALSE;
     }
+    crate::teb::set_last_error(0);
     TRUE
 }
 
@@ -526,17 +630,23 @@ pub(super) unsafe fn create_url_w_impl(
         return FALSE;
     }
     let comp = strings::rd(components);
-    if (comp.dw_struct_size as usize) < std::mem::size_of::<URL_COMPONENTSW>() {
+    if (comp.dw_struct_size as usize) != std::mem::size_of::<URL_COMPONENTSW>() {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // Windows rejects a password without a username pointer.
+    if !comp.lpsz_password.is_null() && comp.lpsz_user_name.is_null() {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
+    let scheme_from_str = !comp.lpsz_scheme.is_null();
     let scheme = match strings::read_wide_zero_term(comp.lpsz_scheme, comp.dw_scheme_length as usize)
         .filter(|s| !s.is_empty())
     {
         Some(s) => s,
         None => match comp.n_scheme {
-            WINHTTP_SCHEME_HTTP => "http".to_string(),
+            0 | WINHTTP_SCHEME_HTTP => "http".to_string(),
             WINHTTP_SCHEME_HTTPS => "https".to_string(),
             _ => {
                 crate::teb::set_last_error(ERROR_WINHTTP_UNRECOGNIZED_SCHEME);
@@ -544,25 +654,28 @@ pub(super) unsafe fn create_url_w_impl(
             }
         },
     };
-    let is_https = scheme.eq_ignore_ascii_case("https");
     let user = strings::read_wide_zero_term(comp.lpsz_user_name, comp.dw_user_name_length as usize)
         .unwrap_or_default();
     let pass = strings::read_wide_zero_term(comp.lpsz_password, comp.dw_password_length as usize)
         .unwrap_or_default();
     let host = strings::read_wide_zero_term(comp.lpsz_host_name, comp.dw_host_name_length as usize)
         .unwrap_or_default();
-    let path = strings::read_wide_zero_term(comp.lpsz_url_path, comp.dw_url_path_length as usize)
+    let mut path = strings::read_wide_zero_term(comp.lpsz_url_path, comp.dw_url_path_length as usize)
         .unwrap_or_default();
-    let extra =
+    let mut extra =
         strings::read_wide_zero_term(comp.lpsz_extra_info, comp.dw_extra_info_length as usize)
             .unwrap_or_default();
+    if (flags & ICU_ESCAPE) != 0 {
+        path = percent_escape_url(&path);
+        extra = percent_escape_url(&extra);
+    }
 
     let mut built = String::new();
     built.push_str(&scheme);
     built.push_str("://");
-    if !user.is_empty() {
+    if !comp.lpsz_user_name.is_null() {
         built.push_str(&user);
-        if !pass.is_empty() {
+        if !comp.lpsz_password.is_null() {
             built.push(':');
             built.push_str(&pass);
         }
@@ -575,12 +688,16 @@ pub(super) unsafe fn create_url_w_impl(
     } else {
         built.push_str(&host);
     }
-    let default_port = if is_https {
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        INTERNET_DEFAULT_HTTP_PORT
+    } else if scheme.eq_ignore_ascii_case("https") {
         INTERNET_DEFAULT_HTTPS_PORT
     } else {
-        INTERNET_DEFAULT_HTTP_PORT
+        0
     };
-    if comp.n_port != 0 && comp.n_port != default_port {
+    let emit_zero_port =
+        !scheme_from_str && comp.n_scheme == 0 && comp.n_port == 0 && !host.is_empty();
+    if emit_zero_port || (comp.n_port != 0 && comp.n_port != default_port) {
         built.push(':');
         built.push_str(&comp.n_port.to_string());
     }
@@ -593,19 +710,26 @@ pub(super) unsafe fn create_url_w_impl(
     if !extra.is_empty() {
         built.push_str(&extra);
     }
-    if (flags & ICU_ESCAPE) != 0 {
-        built = percent_escape_url(&built);
-    }
 
     let needed_units = built.encode_utf16().count();
     let needed = needed_units + 1;
     let cap = strings::rd(url_len) as usize;
-    if url.is_null() || cap < needed {
+    if url.is_null() {
+        if cap < needed {
+            strings::wr(url_len, needed as u32);
+            crate::teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        } else {
+            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        }
+        return FALSE;
+    }
+    if cap < needed {
         strings::wr(url_len, needed as u32);
         crate::teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     let written = strings::write_wide_z(url, cap, &built);
     strings::wr(url_len, written as u32);
+    crate::teb::set_last_error(0);
     TRUE
 }

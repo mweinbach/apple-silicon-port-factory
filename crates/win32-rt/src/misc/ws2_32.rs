@@ -58,6 +58,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (1142, "getsockopt"),
 ];
 
+const WSA_NOT_ENOUGH_MEMORY: u32 = 8;
 const WSA_OPERATION_ABORTED: u32 = 995;
 const WSA_IO_INCOMPLETE: u32 = 996;
 const WSA_IO_PENDING: u32 = 997;
@@ -76,6 +77,7 @@ const WSAEMSGSIZE: u32 = 10040;
 const WSAEPROTOTYPE: u32 = 10041;
 const WSAENOPROTOOPT: u32 = 10042;
 const WSAEPROTONOSUPPORT: u32 = 10043;
+const WSAESOCKTNOSUPPORT: u32 = 10044;
 const WSAEOPNOTSUPP: u32 = 10045;
 const WSAEAFNOSUPPORT: u32 = 10047;
 const WSAEADDRINUSE: u32 = 10048;
@@ -94,7 +96,10 @@ const WSAEHOSTDOWN: u32 = 10064;
 const WSAEHOSTUNREACH: u32 = 10065;
 const WSAVERNOTSUPPORTED: u32 = 10092;
 const WSANOTINITIALISED: u32 = 10093;
+const WSATYPE_NOT_FOUND: u32 = 10109;
 const WSAHOST_NOT_FOUND: u32 = 11001;
+const WSATRY_AGAIN: u32 = 11002;
+const WSANO_RECOVERY: u32 = 11003;
 const WSANO_DATA: u32 = 11004;
 
 const AF_UNSPEC: u16 = 0;
@@ -480,14 +485,31 @@ pub unsafe extern "win64" fn WSAStartup(ver: u16, data: *mut u8) -> i32 {
     }
     std::ptr::write_bytes(data, 0, 408);
     let (major, minor) = (ver & 0xFF, ver >> 8);
-    let negotiated: u16 = if major > 2 || (major == 2 && minor >= 2) { 0x0202 } else { ver };
+    let negotiated: u16 = match major {
+        0 => 0x0202,
+        1 => {
+            if minor == 0 {
+                0x0001
+            } else {
+                0x0101
+            }
+        }
+        2 => {
+            if minor >= 2 {
+                0x0202
+            } else {
+                ver
+            }
+        }
+        _ => 0x0202,
+    };
     (data as *mut u16).write_unaligned(negotiated);
     (data.add(2) as *mut u16).write_unaligned(0x0202);
     let desc = b"WinSock 2.0";
     std::ptr::copy_nonoverlapping(desc.as_ptr(), data.add(16), desc.len());
     let status = b"Running";
     std::ptr::copy_nonoverlapping(status.as_ptr(), data.add(273), status.len());
-    if major < 1 || (major == 1 && minor < 1) {
+    if major == 0 {
         return WSAVERNOTSUPPORTED as i32;
     }
     STARTUPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -756,9 +778,25 @@ unsafe fn build_win_addrinfo(
     hints: *const c_void,
     wide: bool,
 ) -> Result<*mut WinAddrInfo, u32> {
+    let empty_node = matches!(node.as_deref(), Some(""));
     let c_node = match node {
         Some(s) if !s.is_empty() => Some(CString::new(s).map_err(|_| WSAEINVAL)?),
-        _ => None,
+        Some(_) => {
+            // On Windows, a non-NULL empty node name ("") resolves the local host's
+            // registered addresses rather than failing with WSAHOST_NOT_FOUND.
+            let mut host_buf = [0u8; 256];
+            if libc::gethostname(host_buf.as_mut_ptr() as *mut libc::c_char, host_buf.len()) == 0 {
+                let n = host_buf.iter().position(|&b| b == 0).unwrap_or(host_buf.len());
+                if n > 0 {
+                    CString::new(&host_buf[..n]).ok()
+                } else {
+                    Some(CString::new("localhost").unwrap())
+                }
+            } else {
+                Some(CString::new("localhost").unwrap())
+            }
+        }
+        None => None,
     };
     let c_svc = match service {
         Some(s) if !s.is_empty() => Some(CString::new(s).map_err(|_| WSAEINVAL)?),
@@ -796,12 +834,22 @@ unsafe fn build_win_addrinfo(
         c_svc.as_deref().and_then(|c| c.to_str().ok()),
     );
     let mut raw: *mut libc::addrinfo = std::ptr::null_mut();
-    let rc = libc::getaddrinfo(
+    let mut rc = libc::getaddrinfo(
         c_node.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         c_svc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         hints_ptr,
         &mut raw,
     );
+    if rc != 0 && empty_node {
+        // Fallback to loopback if local hostname is not resolvable in DNS/mDNS.
+        let fallback = CString::new("localhost").unwrap();
+        rc = libc::getaddrinfo(
+            fallback.as_ptr(),
+            c_svc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            hints_ptr,
+            &mut raw,
+        );
+    }
     let elapsed_ms = t0.elapsed().as_millis();
     if elapsed_ms >= 1000 {
         log::warn!(
@@ -819,8 +867,12 @@ unsafe fn build_win_addrinfo(
     if rc != 0 {
         return Err(match rc {
             libc::EAI_FAMILY => WSAEAFNOSUPPORT,
-            libc::EAI_SOCKTYPE => WSAEPROTOTYPE,
+            libc::EAI_SOCKTYPE => WSAESOCKTNOSUPPORT,
+            libc::EAI_SERVICE => WSATYPE_NOT_FOUND,
             libc::EAI_BADFLAGS => WSAEINVAL,
+            libc::EAI_AGAIN => WSATRY_AGAIN,
+            libc::EAI_FAIL => WSANO_RECOVERY,
+            libc::EAI_MEMORY => WSA_NOT_ENOUGH_MEMORY,
             _ => WSAHOST_NOT_FOUND,
         });
     }
@@ -857,7 +909,7 @@ unsafe fn build_win_addrinfo(
                 std::ptr::write_unaligned(
                     node_mem,
                     WinAddrInfo {
-                        ai_flags: ai.ai_flags,
+                        ai_flags: 0,
                         ai_family: win_af as i32,
                         ai_socktype: ai.ai_socktype,
                         ai_protocol: ai.ai_protocol,
@@ -900,12 +952,13 @@ pub unsafe extern "win64" fn getaddrinfo(node: *const u8, service: *const u8, hi
     if res.is_null() {
         return err(WSAEFAULT, WSAEFAULT as i32);
     }
-    *res = std::ptr::null_mut();
+    std::ptr::write_unaligned(res, std::ptr::null_mut());
     let n = crate::strings::from_ansi_opt(node);
     let s = crate::strings::from_ansi_opt(service);
     match build_win_addrinfo(n, s, hints, false) {
         Ok(list) => {
-            *res = list as *mut c_void;
+            std::ptr::write_unaligned(res, list as *mut c_void);
+            crate::teb::set_last_error(0);
             0
         }
         Err(e) => err(e, e as i32),
@@ -916,12 +969,13 @@ pub unsafe extern "win64" fn GetAddrInfoW(node: *const u16, service: *const u16,
     if res.is_null() {
         return err(WSAEFAULT, WSAEFAULT as i32);
     }
-    *res = std::ptr::null_mut();
+    std::ptr::write_unaligned(res, std::ptr::null_mut());
     let n = (!node.is_null()).then(|| crate::strings::from_wide(node));
     let s = (!service.is_null()).then(|| crate::strings::from_wide(service));
     match build_win_addrinfo(n, s, hints, true) {
         Ok(list) => {
-            *res = list as *mut c_void;
+            std::ptr::write_unaligned(res, list as *mut c_void);
+            crate::teb::set_last_error(0);
             0
         }
         Err(e) => err(e, e as i32),
@@ -950,8 +1004,14 @@ pub unsafe extern "win64" fn getnameinfo(
         Err(e) => return err(e, e as i32),
     };
     let mut pflags = 0i32;
+    if (flags & 0x01) != 0 {
+        pflags |= libc::NI_NOFQDN;
+    }
     if (flags & 0x02) != 0 {
         pflags |= libc::NI_NUMERICHOST;
+    }
+    if (flags & 0x04) != 0 {
+        pflags |= libc::NI_NAMEREQD;
     }
     if (flags & 0x08) != 0 {
         pflags |= libc::NI_NUMERICSERV;
@@ -969,9 +1029,19 @@ pub unsafe extern "win64" fn getnameinfo(
         pflags,
     );
     if rc == 0 {
+        crate::teb::set_last_error(0);
         0
     } else {
-        err(WSAHOST_NOT_FOUND, WSAHOST_NOT_FOUND as i32)
+        let wsa = match rc {
+            libc::EAI_OVERFLOW => WSAEFAULT,
+            libc::EAI_FAMILY => WSAEAFNOSUPPORT,
+            libc::EAI_BADFLAGS => WSAEINVAL,
+            libc::EAI_AGAIN => WSATRY_AGAIN,
+            libc::EAI_FAIL => WSANO_RECOVERY,
+            libc::EAI_MEMORY => WSA_NOT_ENOUGH_MEMORY,
+            _ => WSAHOST_NOT_FOUND,
+        };
+        err(wsa, wsa as i32)
     }
 }
 
@@ -998,20 +1068,23 @@ pub unsafe extern "win64" fn GetNameInfoW(
     if rc != 0 {
         return rc;
     }
-    if !host.is_null() && hostlen > 0 {
+    if !host.is_null() {
         let s = crate::strings::from_ansi(hbuf.as_ptr());
         let w = crate::strings::to_wide_z(&s);
-        let n = w.len().min(hostlen as usize);
-        std::ptr::copy_nonoverlapping(w.as_ptr(), host, n);
-        *host.add(n - 1) = 0;
+        if (hostlen as usize) < w.len() {
+            return err(WSAEFAULT, WSAEFAULT as i32);
+        }
+        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, host as *mut u8, w.len() * 2);
     }
-    if !serv.is_null() && servlen > 0 {
+    if !serv.is_null() {
         let s = crate::strings::from_ansi(sbuf.as_ptr());
         let w = crate::strings::to_wide_z(&s);
-        let n = w.len().min(servlen as usize);
-        std::ptr::copy_nonoverlapping(w.as_ptr(), serv, n);
-        *serv.add(n - 1) = 0;
+        if (servlen as usize) < w.len() {
+            return err(WSAEFAULT, WSAEFAULT as i32);
+        }
+        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, serv as *mut u8, w.len() * 2);
     }
+    crate::teb::set_last_error(0);
     0
 }
 
@@ -1629,6 +1702,35 @@ pub unsafe extern "win64" fn setsockopt(s: usize, level: i32, optname: i32, optv
     if optval.is_null() || optlen <= 0 {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
+    // Windows SO_DONTLINGER (~SO_LINGER = -129): logical inverse of SO_LINGER.l_onoff.
+    if level == 0xFFFF && (optname == !0x0080i32 || optname == 0xFF7F) {
+        let dont = if optlen >= 4 {
+            std::ptr::read_unaligned(optval as *const u32) != 0
+        } else {
+            std::ptr::read_unaligned(optval) != 0
+        };
+        let mut l = libc::linger { l_onoff: 0, l_linger: 0 };
+        let mut llen = std::mem::size_of::<libc::linger>() as libc::socklen_t;
+        let _ = libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &mut l as *mut libc::linger as *mut c_void,
+            &mut llen,
+        );
+        l.l_onoff = if dont { 0 } else { 1 };
+        if libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &l as *const libc::linger as *const c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        ) != 0
+        {
+            return err(last_errno_wsa(), SOCKET_ERROR);
+        }
+        return 0;
+    }
     // Windows SO_EXCLUSIVEADDRUSE (-5) / IP_DONTFRAGMENT (14) / IPV6_DONTFRAG (14)
     if (level == 0xFFFF && optname == -5) || (level == 0 && optname == 14) || (level == 41 && optname == 14) {
         return 0;
@@ -1636,7 +1738,10 @@ pub unsafe extern "win64" fn setsockopt(s: usize, level: i32, optname: i32, optv
     let Some((plevel, popt)) = map_sockopt(level, optname) else {
         return err(WSAENOPROTOOPT, SOCKET_ERROR);
     };
-    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) && optlen >= 4 {
+    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) {
+        if optlen < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
         let ms = std::ptr::read_unaligned(optval as *const u32);
         let tv = libc::timeval { tv_sec: (ms / 1000) as libc::time_t, tv_usec: ((ms % 1000) * 1000) as libc::suseconds_t };
         if libc::setsockopt(fd, plevel, popt, &tv as *const libc::timeval as *const c_void, std::mem::size_of::<libc::timeval>() as libc::socklen_t) != 0 {
@@ -1644,7 +1749,10 @@ pub unsafe extern "win64" fn setsockopt(s: usize, level: i32, optname: i32, optv
         }
         return 0;
     }
-    if plevel == libc::SOL_SOCKET && popt == libc::SO_LINGER && optlen >= 4 {
+    if plevel == libc::SOL_SOCKET && popt == libc::SO_LINGER {
+        if optlen < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
         let onoff = std::ptr::read_unaligned(optval as *const u16) as i32;
         let linger = std::ptr::read_unaligned(optval.add(2) as *const u16) as i32;
         let l = libc::linger { l_onoff: onoff, l_linger: linger };
@@ -1655,9 +1763,12 @@ pub unsafe extern "win64" fn setsockopt(s: usize, level: i32, optname: i32, optv
     }
     if plevel == libc::IPPROTO_IP
         && (popt == libc::IP_MULTICAST_TTL || popt == libc::IP_MULTICAST_LOOP)
-        && optlen >= 4
     {
-        let v = std::ptr::read_unaligned(optval as *const u32).min(u8::MAX as u32) as u8;
+        let v = if optlen >= 4 {
+            std::ptr::read_unaligned(optval as *const u32).min(u8::MAX as u32) as u8
+        } else {
+            std::ptr::read_unaligned(optval)
+        };
         if libc::setsockopt(fd, plevel, popt, &v as *const u8 as *const c_void, 1) != 0 {
             return err(last_errno_wsa(), SOCKET_ERROR);
         }
@@ -1676,11 +1787,62 @@ pub unsafe extern "win64" fn getsockopt(s: usize, level: i32, optname: i32, optv
     if optval.is_null() || optlen.is_null() {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
+    let avail = std::ptr::read_unaligned(optlen);
+    if avail <= 0 {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    }
+    // Windows SO_DONTLINGER (~SO_LINGER = -129): logical inverse of SO_LINGER.l_onoff.
+    if level == 0xFFFF && (optname == !0x0080i32 || optname == 0xFF7F) {
+        let mut l: libc::linger = std::mem::zeroed();
+        let mut llen = std::mem::size_of::<libc::linger>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &mut l as *mut libc::linger as *mut c_void,
+            &mut llen,
+        ) != 0
+        {
+            return err(last_errno_wsa(), SOCKET_ERROR);
+        }
+        let dont = u32::from(l.l_onoff == 0);
+        if avail >= 4 {
+            std::ptr::write_unaligned(optval as *mut u32, dont);
+            std::ptr::write_unaligned(optlen, 4);
+        } else {
+            std::ptr::write_unaligned(optval, dont as u8);
+            std::ptr::write_unaligned(optlen, 1);
+        }
+        return 0;
+    }
     let Some((plevel, popt)) = map_sockopt(level, optname) else {
         return err(WSAENOPROTOOPT, SOCKET_ERROR);
     };
-    let avail = std::ptr::read_unaligned(optlen);
-    if plevel == libc::SOL_SOCKET && popt == libc::SO_ERROR && avail >= 4 {
+    if plevel == libc::SOL_SOCKET && popt == libc::SO_LINGER {
+        if avail < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
+        let mut l: libc::linger = std::mem::zeroed();
+        let mut llen = std::mem::size_of::<libc::linger>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            plevel,
+            popt,
+            &mut l as *mut libc::linger as *mut c_void,
+            &mut llen,
+        ) != 0
+        {
+            return err(last_errno_wsa(), SOCKET_ERROR);
+        }
+        std::ptr::write_unaligned(optval as *mut u16, l.l_onoff as u16);
+        std::ptr::write_unaligned(optval.add(2) as *mut u16, l.l_linger as u16);
+        std::ptr::write_unaligned(optlen, 4);
+        return 0;
+    }
+    if plevel == libc::SOL_SOCKET && popt == libc::SO_ERROR {
+        if avail < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
         let mut e: i32 = 0;
         let mut l = std::mem::size_of::<i32>() as libc::socklen_t;
         if libc::getsockopt(fd, plevel, popt, &mut e as *mut i32 as *mut c_void, &mut l) != 0 {
@@ -1691,7 +1853,10 @@ pub unsafe extern "win64" fn getsockopt(s: usize, level: i32, optname: i32, optv
         std::ptr::write_unaligned(optlen, 4);
         return 0;
     }
-    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) && avail >= 4 {
+    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) {
+        if avail < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
         let mut tv: libc::timeval = std::mem::zeroed();
         let mut l = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
         if libc::getsockopt(fd, plevel, popt, &mut tv as *mut libc::timeval as *mut c_void, &mut l) != 0 {
@@ -1700,6 +1865,23 @@ pub unsafe extern "win64" fn getsockopt(s: usize, level: i32, optname: i32, optv
         let ms = (tv.tv_sec as u64 * 1000 + tv.tv_usec as u64 / 1000) as u32;
         std::ptr::write_unaligned(optval as *mut u32, ms);
         std::ptr::write_unaligned(optlen, 4);
+        return 0;
+    }
+    if plevel == libc::IPPROTO_IP
+        && (popt == libc::IP_MULTICAST_TTL || popt == libc::IP_MULTICAST_LOOP)
+    {
+        let mut v: u8 = 0;
+        let mut l = 1 as libc::socklen_t;
+        if libc::getsockopt(fd, plevel, popt, &mut v as *mut u8 as *mut c_void, &mut l) != 0 {
+            return err(last_errno_wsa(), SOCKET_ERROR);
+        }
+        if avail >= 4 {
+            std::ptr::write_unaligned(optval as *mut u32, v as u32);
+            std::ptr::write_unaligned(optlen, 4);
+        } else {
+            std::ptr::write_unaligned(optval, v);
+            std::ptr::write_unaligned(optlen, 1);
+        }
         return 0;
     }
     let mut l = avail as libc::socklen_t;
@@ -3488,30 +3670,31 @@ pub struct WinTimeVal {
     pub tv_usec: i32,
 }
 
-unsafe fn read_fd_set(set: *const u8) -> Vec<(usize, i32)> {
+unsafe fn read_fd_set(set: *const u8) -> Result<Vec<(usize, i32)>, u32> {
     if set.is_null() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let n = std::ptr::read_unaligned(set as *const u32).min(64) as usize;
+    let n = std::ptr::read_unaligned(set as *const u32) as usize;
     let arr = set.add(8) as *const usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(1024));
     for i in 0..n {
         let s = std::ptr::read_unaligned(arr.add(i));
-        if let Some(fd) = lookup_fd(s) {
-            out.push((s, fd));
-        }
+        let Some(fd) = lookup_fd(s) else {
+            return Err(WSAENOTSOCK);
+        };
+        out.push((s, fd));
     }
-    out
+    Ok(out)
 }
 
 unsafe fn write_fd_set(set: *mut u8, socks: &[usize]) {
     if set.is_null() {
         return;
     }
-    let n = socks.len().min(64);
+    let n = socks.len();
     std::ptr::write_unaligned(set as *mut u32, n as u32);
     let arr = set.add(8) as *mut usize;
-    for (i, &s) in socks[..n].iter().enumerate() {
+    for (i, &s) in socks.iter().enumerate() {
         std::ptr::write_unaligned(arr.add(i), s);
     }
 }
@@ -3523,9 +3706,37 @@ pub unsafe extern "win64" fn select(
     exceptfds: *mut u8,
     timeout: *const WinTimeVal,
 ) -> i32 {
-    let rlist = read_fd_set(readfds);
-    let wlist = read_fd_set(writefds);
-    let elist = read_fd_set(exceptfds);
+    let rlist = match read_fd_set(readfds) {
+        Ok(v) => v,
+        Err(e) => return err(e, SOCKET_ERROR),
+    };
+    let wlist = match read_fd_set(writefds) {
+        Ok(v) => v,
+        Err(e) => return err(e, SOCKET_ERROR),
+    };
+    let elist = match read_fd_set(exceptfds) {
+        Ok(v) => v,
+        Err(e) => return err(e, SOCKET_ERROR),
+    };
+    if rlist.is_empty() && wlist.is_empty() && elist.is_empty() {
+        return err(WSAEINVAL, SOCKET_ERROR);
+    }
+    let ms = if timeout.is_null() {
+        -1
+    } else {
+        let tv = std::ptr::read_unaligned(timeout);
+        if tv.tv_sec < 0 || tv.tv_usec < 0 {
+            return err(WSAEINVAL, SOCKET_ERROR);
+        }
+        if tv.tv_sec == 0 && tv.tv_usec > 0 && tv.tv_usec < 1000 {
+            1
+        } else {
+            (tv.tv_sec as i64)
+                .saturating_mul(1000)
+                .saturating_add(tv.tv_usec as i64 / 1000)
+                .clamp(0, i32::MAX as i64) as i32
+        }
+    };
     let mut pfds: Vec<libc::pollfd> = Vec::new();
     let mut add = |fd: i32, ev: i16| {
         if let Some(p) = pfds.iter_mut().find(|p| p.fd == fd) {
@@ -3542,18 +3753,6 @@ pub unsafe extern "win64" fn select(
     }
     for &(_, fd) in &elist {
         add(fd, libc::POLLPRI);
-    }
-    let ms = if timeout.is_null() {
-        -1
-    } else {
-        let tv = std::ptr::read_unaligned(timeout);
-        (tv.tv_sec as i64 * 1000 + tv.tv_usec as i64 / 1000).clamp(0, i32::MAX as i64) as i32
-    };
-    if pfds.is_empty() {
-        if ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
-        }
-        return 0;
     }
     let rc = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms);
     if rc < 0 {
@@ -3584,6 +3783,7 @@ pub unsafe extern "win64" fn select(
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct WinPollFd {
     pub fd: usize,
     pub events: i16,
@@ -3591,49 +3791,104 @@ pub struct WinPollFd {
 }
 
 pub unsafe extern "win64" fn WSAPoll(fd_array: *mut WinPollFd, fds: u32, timeout: i32) -> i32 {
+    const WIN_POLLERR: i16 = 0x0001;
+    const WIN_POLLHUP: i16 = 0x0002;
+    const WIN_POLLNVAL: i16 = 0x0004;
+    const WIN_POLLWRNORM: i16 = 0x0010;
+    const WIN_POLLRDNORM: i16 = 0x0100;
+    const WIN_POLLRDBAND: i16 = 0x0200;
+    const WIN_POLL_VALID_EVENTS: i16 = WIN_POLLRDNORM | WIN_POLLRDBAND | WIN_POLLWRNORM;
+
+    if fds == 0 {
+        return err(WSAEINVAL, SOCKET_ERROR);
+    }
     if fd_array.is_null() {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
     let n = fds as usize;
     let mut pfds = Vec::with_capacity(n);
+    let mut entries = Vec::with_capacity(n);
+    let mut valid_count = 0usize;
     for i in 0..n {
         let w = std::ptr::read_unaligned(fd_array.add(i));
-        let pfd = lookup_fd(w.fd).unwrap_or(-1);
+        let fd_opt = lookup_fd(w.fd);
+        if fd_opt.is_some() {
+            valid_count += 1;
+        }
+        entries.push((w, fd_opt));
+    }
+    if valid_count == 0 {
+        for (i, &(mut w, _)) in entries.iter().enumerate() {
+            w.revents = WIN_POLLNVAL;
+            std::ptr::write_unaligned(fd_array.add(i), w);
+        }
+        return err(WSAENOTSOCK, SOCKET_ERROR);
+    }
+    for (i, &(mut w, fd_opt)) in entries.iter().enumerate() {
+        if w.fd != INVALID_SOCKET && (w.events & !WIN_POLL_VALID_EVENTS) != 0 {
+            for j in 0..n {
+                let mut z = std::ptr::read_unaligned(fd_array.add(j));
+                z.revents = 0;
+                std::ptr::write_unaligned(fd_array.add(j), z);
+            }
+            return err(WSAEINVAL, SOCKET_ERROR);
+        }
+        let pfd = fd_opt.unwrap_or(-1);
         let mut pev = 0i16;
-        if (w.events & 0x0300) != 0 {
-            pev |= libc::POLLIN;
+        if pfd >= 0 {
+            if (w.events & WIN_POLLRDNORM) != 0 {
+                pev |= libc::POLLIN;
+            }
+            if (w.events & WIN_POLLRDBAND) != 0 {
+                pev |= libc::POLLPRI;
+            }
+            if (w.events & WIN_POLLWRNORM) != 0 {
+                pev |= libc::POLLOUT;
+            }
         }
-        if (w.events & 0x0010) != 0 {
-            pev |= libc::POLLOUT;
-        }
+        w.revents = 0;
+        std::ptr::write_unaligned(fd_array.add(i), w);
         pfds.push(libc::pollfd { fd: pfd, events: pev, revents: 0 });
     }
     let rc = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
     if rc < 0 {
         return err(last_errno_wsa(), SOCKET_ERROR);
     }
+    let mut ready = 0i32;
     for (i, p) in pfds.iter().enumerate() {
-        let mut rev = 0i16;
-        if (p.revents & libc::POLLIN) != 0 {
-            rev |= 0x0100; // POLLRDNORM
-        }
-        if (p.revents & libc::POLLOUT) != 0 {
-            rev |= 0x0010; // POLLWRNORM
-        }
-        if (p.revents & libc::POLLERR) != 0 {
-            rev |= 0x0001; // POLLERR
-        }
-        if (p.revents & libc::POLLHUP) != 0 {
-            rev |= 0x0002; // POLLHUP
-        }
-        if (p.revents & libc::POLLNVAL) != 0 {
-            rev |= 0x0004; // POLLNVAL
-        }
-        let mut w = std::ptr::read_unaligned(fd_array.add(i));
+        let (mut w, fd_opt) = entries[i];
+        let rev = if fd_opt.is_none() {
+            WIN_POLLNVAL
+        } else {
+            let mut r = 0i16;
+            if (p.revents & libc::POLLIN) != 0 && (w.events & WIN_POLLRDNORM) != 0 {
+                r |= WIN_POLLRDNORM;
+            }
+            if (p.revents & libc::POLLPRI) != 0 && (w.events & WIN_POLLRDBAND) != 0 {
+                r |= WIN_POLLRDBAND;
+            }
+            if (p.revents & libc::POLLOUT) != 0 && (w.events & WIN_POLLWRNORM) != 0 {
+                r |= WIN_POLLWRNORM;
+            }
+            if (p.revents & libc::POLLERR) != 0 {
+                r |= WIN_POLLERR;
+            }
+            if (p.revents & libc::POLLHUP) != 0 {
+                r |= WIN_POLLHUP;
+            }
+            if (p.revents & libc::POLLNVAL) != 0 {
+                r |= WIN_POLLNVAL;
+            }
+            if r != 0 {
+                ready += 1;
+            }
+            r
+        };
         w.revents = rev;
         std::ptr::write_unaligned(fd_array.add(i), w);
     }
-    rc
+    crate::teb::set_last_error(0);
+    ready
 }
 
 pub unsafe extern "win64" fn WSAAddressToStringA(sa: *const u8, len: u32, _proto: *mut c_void, out: *mut u8, out_len: *mut u32) -> i32 {
@@ -12355,6 +12610,180 @@ mod tests {
 
             assert_eq!(closesocket(sender), 0);
             assert_eq!(closesocket(mcast), 0);
+        }
+    }
+
+    #[test]
+    fn sockopt_linger_dontlinger_multicast_and_validation() {
+        unsafe {
+            let mut wd = [0u8; 408];
+            assert_eq!(WSAStartup(0x0001, wd.as_mut_ptr()), 0);
+            assert_eq!((wd.as_ptr() as *const u16).read_unaligned(), 0x0001);
+            assert_eq!(WSAStartup(0x0301, wd.as_mut_ptr()), 0);
+            assert_eq!((wd.as_ptr() as *const u16).read_unaligned(), 0x0101);
+            assert_eq!(WSAStartup(0x0000, wd.as_mut_ptr()), WSAVERNOTSUPPORTED as i32);
+
+            let s = socket(AF_INET as i32, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+            assert_ne!(s, INVALID_SOCKET);
+
+            // Windows SO_LINGER is 4 bytes (u16 l_onoff, u16 l_linger), not Darwin's 8-byte struct.
+            let win_linger: [u16; 2] = [1, 15];
+            assert_eq!(setsockopt(s, 0xFFFF, 0x0080, win_linger.as_ptr() as *const u8, 4), 0);
+            let mut got_linger: [u16; 2] = [0xAAAA, 0xBBBB];
+            let mut llen = 4i32;
+            assert_eq!(getsockopt(s, 0xFFFF, 0x0080, got_linger.as_mut_ptr() as *mut u8, &mut llen), 0);
+            assert_eq!(llen, 4);
+            assert_ne!(got_linger[0], 0);
+            assert_eq!(got_linger[1], 15);
+
+            // Short buffer for SO_LINGER / SO_ERROR / SO_RCVTIMEO must return WSAEFAULT.
+            let mut tiny = [0u8; 2];
+            let mut tlen = 2i32;
+            assert_eq!(getsockopt(s, 0xFFFF, 0x0080, tiny.as_mut_ptr(), &mut tlen), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+            assert_eq!(getsockopt(s, 0xFFFF, 0x1007, tiny.as_mut_ptr(), &mut tlen), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+            assert_eq!(setsockopt(s, 0xFFFF, 0x1006, tiny.as_ptr(), 2), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+
+            // SO_DONTLINGER (~SO_LINGER = -129) inverts SO_LINGER.l_onoff.
+            let mut dont = 0xDEAD_BEEFu32;
+            let mut dlen = 4i32;
+            assert_eq!(getsockopt(s, 0xFFFF, !0x0080i32, &mut dont as *mut u32 as *mut u8, &mut dlen), 0);
+            assert_eq!((dont, dlen), (0, 4));
+            let enable_dont = 1u32;
+            assert_eq!(setsockopt(s, 0xFFFF, !0x0080i32, &enable_dont as *const u32 as *const u8, 4), 0);
+            assert_eq!(getsockopt(s, 0xFFFF, !0x0080i32, &mut dont as *mut u32 as *mut u8, &mut dlen), 0);
+            assert_eq!(dont, 1);
+            llen = 4;
+            assert_eq!(getsockopt(s, 0xFFFF, 0x0080, got_linger.as_mut_ptr() as *mut u8, &mut llen), 0);
+            assert_eq!(got_linger[0], 0);
+
+            assert_eq!(closesocket(s), 0);
+
+            // IP_MULTICAST_TTL / IP_MULTICAST_LOOP return 4-byte DWORD on Windows.
+            let udp = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(udp, INVALID_SOCKET);
+            let ttl = 7u32;
+            assert_eq!(setsockopt(udp, 0, 10, &ttl as *const u32 as *const u8, 4), 0);
+            let mut got_ttl = 0xFFFF_FFFFu32;
+            let mut ttl_len = 4i32;
+            assert_eq!(getsockopt(udp, 0, 10, &mut got_ttl as *mut u32 as *mut u8, &mut ttl_len), 0);
+            assert_eq!((got_ttl, ttl_len), (7, 4));
+            assert_eq!(closesocket(udp), 0);
+        }
+    }
+
+    #[test]
+    fn select_wsapoll_and_addrinfo_conformance() {
+        unsafe {
+            let tv = WinTimeVal { tv_sec: 0, tv_usec: 0 };
+            // select with no sockets -> WSAEINVAL
+            assert_eq!(select(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &tv), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+
+            let mut empty_set = [0u8; 520];
+            assert_eq!(
+                select(0, empty_set.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &tv),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+
+            // select with INVALID_SOCKET -> WSAENOTSOCK
+            let mut bad_set = [0u8; 520];
+            (bad_set.as_mut_ptr() as *mut u32).write_unaligned(1);
+            (bad_set.as_mut_ptr().add(8) as *mut usize).write_unaligned(INVALID_SOCKET);
+            assert_eq!(
+                select(0, bad_set.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &tv),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAENOTSOCK as i32);
+
+            // select with negative timeval -> WSAEINVAL
+            let s = socket(AF_INET as i32, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+            assert_ne!(s, INVALID_SOCKET);
+            let mut valid_set = [0u8; 520];
+            (valid_set.as_mut_ptr() as *mut u32).write_unaligned(1);
+            (valid_set.as_mut_ptr().add(8) as *mut usize).write_unaligned(s);
+            let neg_tv = WinTimeVal { tv_sec: -1, tv_usec: 0 };
+            assert_eq!(
+                select(0, valid_set.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &neg_tv),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+
+            // WSAPoll parameter, invalid-socket POLLNVAL, and event-flag validation
+            assert_eq!(WSAPoll(std::ptr::null_mut(), 0, 0), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+            assert_eq!(WSAPoll(std::ptr::null_mut(), 1, 0), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+
+            let mut all_bad = [
+                WinPollFd { fd: INVALID_SOCKET, events: 0x0100, revents: 0 },
+                WinPollFd { fd: 0xDEAD, events: 0x0100, revents: 0 },
+            ];
+            assert_eq!(WSAPoll(all_bad.as_mut_ptr(), 2, 0), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAENOTSOCK as i32);
+            assert_eq!(all_bad[0].revents, 0x0004);
+            assert_eq!(all_bad[1].revents, 0x0004);
+
+            // Mixed invalid + valid socket: invalid gets POLLNVAL without inflating ready count.
+            let mut mixed = [
+                WinPollFd { fd: INVALID_SOCKET, events: 0x0001, revents: 0x7777 },
+                WinPollFd { fd: s, events: 0x0100, revents: 0x7777 },
+            ];
+            WSASetLastError(0x1234);
+            assert_eq!(WSAPoll(mixed.as_mut_ptr(), 2, 0), 0);
+            assert_eq!(WSAGetLastError(), 0);
+            assert_eq!(mixed[0].revents, 0x0004);
+            assert_eq!(mixed[1].revents, 0);
+
+            // Invalid event bit on valid socket -> WSAEINVAL
+            let mut bad_ev = WinPollFd { fd: s, events: 0x0001 /* POLLERR */, revents: 0x7777 };
+            assert_eq!(WSAPoll(&mut bad_ev, 1, 0), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+
+            // POLLRDBAND alone must not report POLLRDNORM on a readable listener
+            let bind_sa = loopback_sa(0);
+            assert_eq!(bind(s, bind_sa.as_ptr(), 16), 0);
+            assert_eq!(listen(s, 4), 0);
+            let mut bound_sa = [0u8; 16];
+            let mut blen = 16i32;
+            assert_eq!(getsockname(s, bound_sa.as_mut_ptr(), &mut blen), 0);
+            let cli = socket(AF_INET as i32, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+            assert_eq!(connect(cli, bound_sa.as_ptr(), 16), 0);
+            let mut rdband_only = WinPollFd { fd: s, events: 0x0200 /* POLLRDBAND */, revents: 0 };
+            assert_eq!(WSAPoll(&mut rdband_only, 1, 0), 0);
+            assert_eq!(rdband_only.revents, 0);
+            assert_eq!(closesocket(cli), 0);
+            assert_eq!(closesocket(s), 0);
+
+            // GetAddrInfoW(L"", NULL, ...) resolves local addresses with ai_flags == 0 and last error cleared.
+            let empty_w = [0u16];
+            let mut ai: *mut c_void = std::ptr::null_mut();
+            WSASetLastError(999);
+            assert_eq!(GetAddrInfoW(empty_w.as_ptr(), std::ptr::null(), std::ptr::null(), &mut ai), 0);
+            assert!(!ai.is_null());
+            assert_eq!(WSAGetLastError(), 0);
+            let first = std::ptr::read_unaligned(ai as *const WinAddrInfo);
+            assert_eq!(first.ai_flags, 0);
+            FreeAddrInfoW(ai);
+
+            // GetNameInfoW buffer too small -> WSAEFAULT
+            let sa_v4 = loopback_sa(8080);
+            let mut small_host = [0u16; 3];
+            assert_eq!(
+                GetNameInfoW(
+                    sa_v4.as_ptr(),
+                    16,
+                    small_host.as_mut_ptr(),
+                    small_host.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    0x02, /* NI_NUMERICHOST */
+                ),
+                WSAEFAULT as i32
+            );
         }
     }
 }
