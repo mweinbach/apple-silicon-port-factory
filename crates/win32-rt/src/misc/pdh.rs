@@ -71,13 +71,18 @@ impl CounterKind {
     }
 }
 
+enum PrevCpuTicks {
+    Total(Vec<[u32; 4]>),
+    Core([u32; 4]),
+}
+
 struct CounterState {
     query: usize,
     kind: CounterKind,
     last_value: Option<f64>,
     prev_sample_time: Option<Instant>,
     prev_cpu_sec: f64,
-    prev_host_ticks: Option<[u32; 4]>,
+    prev_host_ticks: Option<PrevCpuTicks>,
 }
 
 struct QueryState {
@@ -287,20 +292,39 @@ fn parse_counter_path(path: &str) -> Result<CounterKind, i32> {
     }
 }
 
-/// Samples real host-wide (or per-core) CPU load ticks `[user, system, idle, nice]` from Mach.
+#[derive(Clone, Debug)]
+struct CpuTickSnapshot {
+    cores: Vec<[u32; 4]>,
+}
+
+/// Computes `[user, system, idle, nice]` tick deltas from two per-core snapshots using
+/// per-core wrapping `u32` subtraction accumulated in `u64`, avoiding both `u32` sum
+/// overflow across high core counts and single-core `u32` wraparound corruption.
+fn delta_total_ticks(cur: &[[u32; 4]], prev: &[[u32; 4]]) -> Option<[u64; 4]> {
+    if cur.is_empty() || cur.len() != prev.len() {
+        return None;
+    }
+    let mut delta = [0u64; 4];
+    for (c, p) in cur.iter().zip(prev.iter()) {
+        for i in 0..4 {
+            delta[i] += c[i].wrapping_sub(p[i]) as u64;
+        }
+    }
+    Some(delta)
+}
+
+/// Samples per-core CPU load ticks `[user, system, idle, nice]` from Mach
+/// `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` in a single call.
+///
+/// Unlike `host_statistics(HOST_CPU_LOAD_INFO)`, which macOS XNU rate-limits/caches
+/// for ~1 second, `PROCESSOR_CPU_LOAD_INFO` updates every scheduler tick (~10ms) and
+/// provides both coherent per-core counters and a 64-bit host-wide sum.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn host_cpu_ticks(target: ProcessorTarget) -> Option<[u32; 4]> {
-    const HOST_CPU_LOAD_INFO: i32 = 3;
+fn sample_host_cpu_snapshot() -> Option<CpuTickSnapshot> {
     const PROCESSOR_CPU_LOAD_INFO: i32 = 2;
     extern "C" {
         fn mach_host_self() -> u32;
         static mach_task_self_: u32;
-        fn host_statistics(
-            host_priv: u32,
-            flavor: i32,
-            host_info_out: *mut i32,
-            host_info_out_cnt: *mut u32,
-        ) -> i32;
         fn host_processor_info(
             host: u32,
             flavor: i32,
@@ -311,57 +335,44 @@ fn host_cpu_ticks(target: ProcessorTarget) -> Option<[u32; 4]> {
         fn mach_vm_deallocate(task: u32, addr: u64, size: u64) -> i32;
     }
     unsafe {
-        match target {
-            ProcessorTarget::Total => {
-                let mut ticks = [0u32; 4];
-                let mut count: u32 = 4;
-                let kr = host_statistics(
-                    mach_host_self(),
-                    HOST_CPU_LOAD_INFO,
-                    ticks.as_mut_ptr() as *mut i32,
-                    &mut count,
-                );
-                if kr == 0 && count >= 4 {
-                    Some(ticks)
-                } else {
-                    None
-                }
-            }
-            ProcessorTarget::Core(idx) => {
-                let mut proc_cnt: u32 = 0;
-                let mut info_ptr: *mut i32 = std::ptr::null_mut();
-                let mut info_cnt: u32 = 0;
-                let kr = host_processor_info(
-                    mach_host_self(),
-                    PROCESSOR_CPU_LOAD_INFO,
-                    &mut proc_cnt,
-                    &mut info_ptr,
-                    &mut info_cnt,
-                );
-                if kr != 0 || info_ptr.is_null() {
-                    return None;
-                }
-                let result = if idx < proc_cnt as usize && (idx + 1) * 4 <= info_cnt as usize {
-                    let base = info_ptr.add(idx * 4);
-                    Some([
-                        std::ptr::read_unaligned(base) as u32,
-                        std::ptr::read_unaligned(base.add(1)) as u32,
-                        std::ptr::read_unaligned(base.add(2)) as u32,
-                        std::ptr::read_unaligned(base.add(3)) as u32,
-                    ])
-                } else {
-                    None
-                };
-                let bytes = (info_cnt as u64) * 4;
-                let _ = mach_vm_deallocate(mach_task_self_, info_ptr as u64, bytes);
-                result
-            }
+        let mut proc_cnt: u32 = 0;
+        let mut info_ptr: *mut i32 = std::ptr::null_mut();
+        let mut info_cnt: u32 = 0;
+        let kr = host_processor_info(
+            mach_host_self(),
+            PROCESSOR_CPU_LOAD_INFO,
+            &mut proc_cnt,
+            &mut info_ptr,
+            &mut info_cnt,
+        );
+        if kr != 0 || info_ptr.is_null() {
+            return None;
         }
+        let n_cores = proc_cnt as usize;
+        let available = info_cnt as usize;
+        let result = if n_cores > 0 && n_cores.checked_mul(4).is_some_and(|need| need <= available) {
+            let mut cores = Vec::with_capacity(n_cores);
+            for idx in 0..n_cores {
+                let base = info_ptr.add(idx * 4);
+                cores.push([
+                    std::ptr::read_unaligned(base) as u32,
+                    std::ptr::read_unaligned(base.add(1)) as u32,
+                    std::ptr::read_unaligned(base.add(2)) as u32,
+                    std::ptr::read_unaligned(base.add(3)) as u32,
+                ]);
+            }
+            Some(CpuTickSnapshot { cores })
+        } else {
+            None
+        };
+        let bytes = (info_cnt as u64) * (std::mem::size_of::<i32>() as u64);
+        let _ = mach_vm_deallocate(mach_task_self_, info_ptr as u64, bytes);
+        result
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn host_cpu_ticks(_target: ProcessorTarget) -> Option<[u32; 4]> {
+fn sample_host_cpu_snapshot() -> Option<CpuTickSnapshot> {
     None
 }
 
@@ -459,7 +470,7 @@ fn process_vm_memory_metrics() -> Option<ProcessVmMetrics> {
 fn sample_counter(
     c: &mut CounterState,
     now: Instant,
-    cached_total_ticks: &mut Option<Option<[u32; 4]>>,
+    cached_cpu_snapshot: &mut Option<Option<CpuTickSnapshot>>,
     cached_vm_metrics: &mut Option<Option<ProcessVmMetrics>>,
 ) {
     let val = match c.kind {
@@ -467,25 +478,51 @@ fn sample_counter(
         | CounterKind::ProcessorUserPct(target)
         | CounterKind::ProcessorKernelPct(target)
         | CounterKind::ProcessorIdlePct(target) => {
-            let cur_opt = match target {
-                ProcessorTarget::Total => *cached_total_ticks.get_or_insert_with(|| host_cpu_ticks(ProcessorTarget::Total)),
-                ProcessorTarget::Core(idx) => host_cpu_ticks(ProcessorTarget::Core(idx)),
-            };
-            let Some(cur) = cur_opt else {
+            let Some(snap) = cached_cpu_snapshot
+                .get_or_insert_with(sample_host_cpu_snapshot)
+                .as_ref()
+            else {
                 c.last_value = None;
                 return;
             };
-            let Some(prev) = c.prev_host_ticks else {
-                // First sample only captures baseline ticks; rate counters stay unavailable
-                // (PDH_NO_DATA) until a subsequent collect provides a non-zero tick interval.
-                c.prev_host_ticks = Some(cur);
-                c.prev_sample_time = Some(now);
-                return;
+            let delta = match target {
+                ProcessorTarget::Total => {
+                    let Some(PrevCpuTicks::Total(ref prev)) = c.prev_host_ticks else {
+                        // First sample only captures baseline ticks; rate counters stay unavailable
+                        // (PDH_NO_DATA) until a subsequent collect provides a non-zero tick interval.
+                        c.prev_host_ticks = Some(PrevCpuTicks::Total(snap.cores.clone()));
+                        c.prev_sample_time = Some(now);
+                        return;
+                    };
+                    let Some(d) = delta_total_ticks(&snap.cores, prev) else {
+                        c.prev_host_ticks = Some(PrevCpuTicks::Total(snap.cores.clone()));
+                        c.prev_sample_time = Some(now);
+                        return;
+                    };
+                    d
+                }
+                ProcessorTarget::Core(idx) => {
+                    let Some(&cur) = snap.cores.get(idx) else {
+                        c.last_value = None;
+                        return;
+                    };
+                    let Some(PrevCpuTicks::Core(prev)) = c.prev_host_ticks else {
+                        c.prev_host_ticks = Some(PrevCpuTicks::Core(cur));
+                        c.prev_sample_time = Some(now);
+                        return;
+                    };
+                    [
+                        cur[0].wrapping_sub(prev[0]) as u64,
+                        cur[1].wrapping_sub(prev[1]) as u64,
+                        cur[2].wrapping_sub(prev[2]) as u64,
+                        cur[3].wrapping_sub(prev[3]) as u64,
+                    ]
+                }
             };
-            let du = cur[0].wrapping_sub(prev[0]) as f64;
-            let ds = cur[1].wrapping_sub(prev[1]) as f64;
-            let di = cur[2].wrapping_sub(prev[2]) as f64;
-            let dn = cur[3].wrapping_sub(prev[3]) as f64;
+            let du = delta[0] as f64;
+            let ds = delta[1] as f64;
+            let di = delta[2] as f64;
+            let dn = delta[3] as f64;
             let total = du + ds + di + dn;
             if total <= 0.0 {
                 // Keep baseline and prior last_value (None if not yet measured) until ticks advance.
@@ -498,7 +535,10 @@ fn sample_counter(
                 CounterKind::ProcessorIdlePct(_) => (di / total) * 100.0,
                 _ => 0.0,
             };
-            c.prev_host_ticks = Some(cur);
+            c.prev_host_ticks = Some(match target {
+                ProcessorTarget::Total => PrevCpuTicks::Total(snap.cores.clone()),
+                ProcessorTarget::Core(idx) => PrevCpuTicks::Core(snap.cores[idx]),
+            });
             c.prev_sample_time = Some(now);
             raw.clamp(0.0, 100.0)
         }
@@ -630,11 +670,11 @@ pub unsafe extern "win64" fn PdhCollectQueryData(h_query: usize) -> i32 {
         return PDH_INVALID_HANDLE;
     };
     let now = Instant::now();
-    let mut cached_total_ticks: Option<Option<[u32; 4]>> = None;
+    let mut cached_cpu_snapshot: Option<Option<CpuTickSnapshot>> = None;
     let mut cached_vm_metrics: Option<Option<ProcessVmMetrics>> = None;
     for cid in counter_ids {
         if let Some(c) = st.counters.get_mut(&cid) {
-            sample_counter(c, now, &mut cached_total_ticks, &mut cached_vm_metrics);
+            sample_counter(c, now, &mut cached_cpu_snapshot, &mut cached_vm_metrics);
         }
     }
     ERROR_SUCCESS
@@ -721,6 +761,43 @@ pub unsafe extern "win64" fn PdhCloseQuery(h_query: usize) -> i32 {
 mod tests {
     use super::*;
     use crate::strings::to_wide_z;
+
+    fn host_cpu_ticks(target: ProcessorTarget) -> Option<[u64; 4]> {
+        let snap = sample_host_cpu_snapshot()?;
+        match target {
+            ProcessorTarget::Total => {
+                let mut total = [0u64; 4];
+                for c in &snap.cores {
+                    for i in 0..4 {
+                        total[i] += c[i] as u64;
+                    }
+                }
+                Some(total)
+            }
+            ProcessorTarget::Core(idx) => snap
+                .cores
+                .get(idx)
+                .map(|c| [c[0] as u64, c[1] as u64, c[2] as u64, c[3] as u64]),
+        }
+    }
+
+    #[test]
+    fn total_cpu_ticks_u64_sum_and_per_core_wraparound() {
+        // 32 cores whose combined idle ticks exceed u32::MAX, with core 0 wrapping across u32::MAX.
+        let mut prev = vec![[100u32, 50, 200_000_000, 10]; 32];
+        prev[0] = [u32::MAX - 5, u32::MAX - 2, u32::MAX - 10, 0];
+        let mut cur = prev.clone();
+        cur[0] = [10, 3, 20, 1];
+        for c in cur.iter_mut().skip(1) {
+            c[0] += 2;
+            c[1] += 1;
+            c[2] += 5;
+        }
+        let delta = delta_total_ticks(&cur, &prev).expect("delta must succeed");
+        // Core 0 deltas: user=16, sys=6, idle=31, nice=1; cores 1..32: user=62, sys=31, idle=155, nice=0.
+        assert_eq!(delta, [78, 37, 186, 1]);
+        assert!(delta_total_ticks(&cur, &prev[..31]).is_none());
+    }
 
     #[test]
     fn pdh_query_lifecycle_real_metrics_and_honest_unknown_counter() {
