@@ -19,6 +19,9 @@ pub fn canonical_dll(dll: &str) -> String {
     if n.starts_with("api-ms-win-crt-") {
         return "ucrtbase.dll".into();
     }
+    if n.starts_with("api-ms-win-security-dpapi-") || n.starts_with("api-ms-win-core-dpapi-") {
+        return "dpapi.dll".into();
+    }
     if n.starts_with("api-ms-win-core-registry-")
         || n.starts_with("api-ms-win-service-")
         || n.starts_with("api-ms-win-eventing-")
@@ -41,6 +44,12 @@ pub fn canonical_dll(dll: &str) -> String {
         || n == "psapi.dll"
     {
         return "kernel32.dll".into();
+    }
+    if n.starts_with("ext-ms-win-security-credui-") {
+        return "credui.dll".into();
+    }
+    if n.starts_with("ext-ms-win-security-cryptui-") {
+        return "cryptui.dll".into();
     }
     if n.starts_with("ext-ms-win-") {
         return n;
@@ -138,6 +147,29 @@ pub fn canonical_dll(dll: &str) -> String {
     }
     if n == "binkw64.dll" {
         return "bink2w64.dll".into();
+    }
+    if n == "ncryptsslp.dll" {
+        return "ncrypt.dll".into();
+    }
+    if n == "x3daudio1_6.dll"
+        || n == "x3daudio1_5.dll"
+        || n == "x3daudio1_4.dll"
+        || n == "x3daudio1_3.dll"
+        || n == "x3daudio1_2.dll"
+        || n == "x3daudio1_1.dll"
+        || n == "x3daudio1_0.dll"
+    {
+        return "x3daudio1_7.dll".into();
+    }
+    if n == "xapofx1_4.dll"
+        || n == "xapofx1_3.dll"
+        || n == "xapofx1_2.dll"
+        || n == "xapofx1_1.dll"
+    {
+        return "xapofx1_5.dll".into();
+    }
+    if n == "sppc.dll" || n == "slwga.dll" {
+        return "slc.dll".into();
     }
     n
 }
@@ -583,6 +615,19 @@ mod tests {
         assert_eq!(canonical_dll("sspicli.dll"), "secur32.dll");
         assert_eq!(canonical_dll("security.dll"), "secur32.dll");
         assert_eq!(canonical_dll("binkw64.dll"), "bink2w64.dll");
+        assert_eq!(canonical_dll("api-ms-win-security-dpapi-l1-1-0.dll"), "dpapi.dll");
+        assert_eq!(canonical_dll("api-ms-win-core-dpapi-l1-1-0.dll"), "dpapi.dll");
+        assert_eq!(canonical_dll("ext-ms-win-security-credui-l1-1-0.dll"), "credui.dll");
+        assert_eq!(canonical_dll("ext-ms-win-security-cryptui-l1-1-0.dll"), "cryptui.dll");
+        assert_eq!(canonical_dll("ncryptsslp.dll"), "ncrypt.dll");
+        for ver in 0..=6 {
+            assert_eq!(canonical_dll(&format!("x3daudio1_{ver}.dll")), "x3daudio1_7.dll");
+        }
+        for ver in 1..=4 {
+            assert_eq!(canonical_dll(&format!("xapofx1_{ver}.dll")), "xapofx1_5.dll");
+        }
+        assert_eq!(canonical_dll("sppc.dll"), "slc.dll");
+        assert_eq!(canonical_dll("slwga.dll"), "slc.dll");
 
         // DLLs that MUST keep their own names
         for own in [
@@ -600,6 +645,29 @@ mod tests {
             "physxcommon_64.dll",
             "physxcooking_64.dll",
             "physxfoundation_64.dll",
+            "windowscodecs.dll",
+            "ncrypt.dll",
+            "dpapi.dll",
+            "cryptnet.dll",
+            "cryptui.dll",
+            "credui.dll",
+            "x3daudio1_7.dll",
+            "xapofx1_5.dll",
+            "msacm32.dll",
+            "ksuser.dll",
+            "rtworkq.dll",
+            "wtsapi32.dll",
+            "wer.dll",
+            "wevtapi.dll",
+            "cabinet.dll",
+            "rstrtmgr.dll",
+            "ktmw32.dll",
+            "slc.dll",
+            "dxcore.dll",
+            "dcomp.dll",
+            "dxva2.dll",
+            "mscms.dll",
+            "usp10.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }

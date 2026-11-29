@@ -3230,6 +3230,36 @@ unsafe extern "win64" fn clf_qi(
     qi_helper(this, riid, ppv, &[IID_IClassFactory])
 }
 
+pub unsafe fn create_instance_for_kind(
+    kind: WicClassKind,
+    iid: &Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    match kind {
+        WicClassKind::ImagingFactory => create_imaging_factory_guid(iid, ppv),
+        WicClassKind::Decoder(container) => {
+            let dec = new_wic_decoder(Some(container));
+            let hr = com_call_qi(dec, iid, ppv);
+            com_call_release(dec);
+            hr
+        }
+        WicClassKind::Encoder(container) => match new_wic_encoder(container) {
+            Ok(enc) => {
+                let hr = com_call_qi(enc, iid, ppv);
+                com_call_release(enc);
+                hr
+            }
+            Err(hr) => hr,
+        },
+        WicClassKind::FormatConverter => {
+            let conv = new_wic_format_converter();
+            let hr = com_call_qi(conv, iid, ppv);
+            com_call_release(conv);
+            hr
+        }
+    }
+}
+
 unsafe extern "win64" fn clf_create_instance(
     this: PClassFac,
     p_outer: *mut c_void,
@@ -3246,29 +3276,7 @@ unsafe extern "win64" fn clf_create_instance(
     let Some(iid) = read_guid(riid) else {
         return E_POINTER;
     };
-    match ComObj::inner(this).kind {
-        WicClassKind::ImagingFactory => create_imaging_factory_guid(&iid, ppv),
-        WicClassKind::Decoder(container) => {
-            let dec = new_wic_decoder(Some(container));
-            let hr = com_call_qi(dec, &iid, ppv);
-            com_call_release(dec);
-            hr
-        }
-        WicClassKind::Encoder(container) => match new_wic_encoder(container) {
-            Ok(enc) => {
-                let hr = com_call_qi(enc, &iid, ppv);
-                com_call_release(enc);
-                hr
-            }
-            Err(hr) => hr,
-        },
-        WicClassKind::FormatConverter => {
-            let conv = new_wic_format_converter();
-            let hr = com_call_qi(conv, &iid, ppv);
-            com_call_release(conv);
-            hr
-        }
-    }
+    create_instance_for_kind(ComObj::inner(this).kind, &iid, ppv)
 }
 
 unsafe extern "win64" fn clf_lock_server(_this: PClassFac, _lock: BOOL) -> HRESULT {

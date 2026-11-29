@@ -108,9 +108,33 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 /// Create a WIC `IWICImagingFactory` / `IWICImagingFactory2` / `IWICComponentFactory`
 /// instance for `CLSID_WICImagingFactory` (`{CACAF262-9370-4615-A13B-9F5539DA4C0A}`) or
 /// `CLSID_WICImagingFactory2` (`{317D06E8-5F24-433D-BDF7-79CE68D8ABC2}`).
-#[allow(dead_code)]
 pub(crate) fn create_imaging_factory(riid: *const [u8; 16], ppv: *mut *mut c_void) -> i32 {
     unsafe { create_imaging_factory_guid(riid as *const Guid, ppv) }
+}
+
+/// True if `clsid` is a built-in WIC COM class (imaging factory, codec, or format converter).
+pub(crate) fn is_wic_clsid(clsid: &Guid) -> bool {
+    class_kind_for_clsid(clsid).is_some()
+}
+
+/// COM class factory entrypoint wired into `ole32!CoCreateInstance` for all built-in WIC classes.
+pub(crate) unsafe fn create_instance(
+    clsid: &Guid,
+    iid: &Guid,
+    outer: *mut c_void,
+    out: *mut *mut c_void,
+) -> Option<HRESULT> {
+    let kind = class_kind_for_clsid(clsid)?;
+    if !outer.is_null() {
+        return Some(CLASS_E_NOAGGREGATION);
+    }
+    match kind {
+        factory::WicClassKind::ImagingFactory => {
+            let iid_bytes = iid.to_bytes();
+            Some(create_imaging_factory(&iid_bytes, out))
+        }
+        other => Some(factory::create_instance_for_kind(other, iid, out)),
+    }
 }
 
 // ============================================================================

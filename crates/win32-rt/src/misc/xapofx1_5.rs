@@ -832,6 +832,27 @@ pub(crate) fn is_xapofx_clsid(guid: &GUID) -> bool {
         || *guid == CLSID_FX_ECHO_27
 }
 
+/// True if `clsid` is a built-in XAPOFX COM effect class.
+pub(crate) fn is_xapofx_com_clsid(clsid: &Guid) -> bool {
+    is_xapofx_clsid(&clsid.to_win_guid())
+}
+
+/// COM class factory entrypoint wired into `ole32!CoCreateInstance` for XAPOFX CLSIDs.
+pub(crate) unsafe fn create_instance(
+    clsid: &Guid,
+    iid: &Guid,
+    outer: *mut c_void,
+    out: *mut *mut c_void,
+) -> Option<HRESULT> {
+    if !is_xapofx_com_clsid(clsid) {
+        return None;
+    }
+    if !outer.is_null() {
+        return Some(0x8004_0110u32 as HRESULT); // CLASS_E_NOAGGREGATION
+    }
+    Some(create_fx_com_instance(clsid, iid, out))
+}
+
 /// COM class factory helper for wiring XAPOFX CLSIDs into `ole32::CoCreateInstance`.
 pub(crate) unsafe fn create_fx_com_instance(
     clsid: &Guid,

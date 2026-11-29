@@ -91,9 +91,11 @@ pub const ERROR_ARITHMETIC_OVERFLOW: u32 = 534;
 // WIC Factory & Interface GUIDs
 // ============================================================================
 
-pub const CLSID_WICImagingFactory: Guid = guid("cacaf262-9370-4615-a13b-9f5539da4c0a");
+pub use crate::com::{
+    CLSID_WICImagingFactory, CLSID_WICImagingFactory2, IID_IWICImagingFactory,
+    IID_IWICImagingFactory2,
+};
 pub const CLSID_WICImagingFactory1: Guid = CLSID_WICImagingFactory;
-pub const CLSID_WICImagingFactory2: Guid = guid("317d06e8-5f24-433d-bdf7-79ce68d8abc2");
 
 pub const IID_IEnumUnknown: Guid = guid("00000100-0000-0000-c000-000000000046");
 pub const IID_IEnumString: Guid = guid("00000101-0000-0000-c000-000000000046");
@@ -125,8 +127,6 @@ pub const IID_IWICBitmapClipper: Guid = guid("e4fbcf03-223d-4e81-9333-d635556dd1
 pub const IID_IWICColorTransform: Guid = guid("b66f034f-d0e2-40ab-b436-6de39e321a94");
 pub const IID_IWICFastMetadataEncoder: Guid = guid("b84e2c09-78c9-4ac4-8bd3-524ae1663a2f");
 pub const IID_IWICImageEncoder: Guid = guid("04c75bf8-3ce1-473b-acc5-3cc4f5e94999");
-pub const IID_IWICImagingFactory: Guid = guid("ec5ec8a9-c395-4314-9c77-54d7a935ff70");
-pub const IID_IWICImagingFactory2: Guid = guid("7b816b45-1996-4476-b132-de9e247c8af0");
 pub const IID_IWICComponentFactory: Guid = guid("412d0c3a-9650-44fa-af5b-dd2a06c8e8fb");
 pub const IID_IWICDdsDecoder: Guid = guid("409cd537-8532-40cb-9774-e2feb2df4e9c");
 pub const IID_IWICDdsEncoder: Guid = guid("5cacdb4c-407e-41b3-b936-d0f010cd6732");

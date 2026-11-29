@@ -289,6 +289,10 @@ pub const IID_IPersistIDList: Guid = guid("1079acfc-29bd-11d3-8e0d-00c04f6837d5"
 pub const IID_IShellItem: Guid = guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
 pub const IID_IShellItem2: Guid = guid("7e9fb0d3-919f-4307-ab2e-9b1860310c93");
 pub const CLSID_ShellItem: Guid = guid("9ac9fbe1-e0a2-4ad6-b4ee-e212013ea917");
+pub const CLSID_WICImagingFactory: Guid = guid("cacaf262-9370-4615-a13b-9f5539da4c0a");
+pub const CLSID_WICImagingFactory2: Guid = guid("317d06e8-5f24-433d-bdf7-79ce68d8abc2");
+pub const IID_IWICImagingFactory: Guid = guid("ec5ec8a9-c395-4314-9c77-54d7a935ff70");
+pub const IID_IWICImagingFactory2: Guid = guid("7b816b45-1996-4476-b132-de9e247c8af0");
 
 /// Standard `IShellItem::BindToHandler` BHID GUIDs (from Wine 11.23 `include/shlguid.h`, LGPL-2.1-or-later).
 #[allow(dead_code)]

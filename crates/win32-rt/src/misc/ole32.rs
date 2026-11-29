@@ -488,6 +488,12 @@ pub unsafe extern "win64" fn CoCreateInstance(
         if let Some(hr) = super::shell32::create_instance(&c, &i, outer, out) {
             return hr;
         }
+        if let Some(hr) = super::windowscodecs::create_instance(&c, &i, outer, out) {
+            return hr;
+        }
+        if let Some(hr) = super::xapofx1_5::create_instance(&c, &i, outer, out) {
+            return hr;
+        }
     }
     if let Some(clsid_bytes) = read_guid_bytes(clsid) {
         if clsid_bytes == CLSID_INPROCFREEMARSHALER_BYTES {
@@ -1090,7 +1096,11 @@ unsafe fn is_registered_com_class(clsid: &[u8; 16]) -> bool {
             return true;
         }
     }
-    if crate::com::Guid::from_bytes(*clsid) == crate::com::CLSID_ShellItem {
+    let clsid_g = crate::com::Guid::from_bytes(*clsid);
+    if clsid_g == crate::com::CLSID_ShellItem
+        || super::windowscodecs::is_wic_clsid(&clsid_g)
+        || super::xapofx1_5::is_xapofx_com_clsid(&clsid_g)
+    {
         return true;
     }
     if let Ok(factories) = EXTRA_COM_FACTORIES.read() {
@@ -6676,6 +6686,141 @@ mod tests {
                 CoCreateInstanceEx(clsid_si.as_ptr(), std::ptr::null_mut(), CLSCTX_INPROC_SERVER, std::ptr::null_mut(), 1, mqi_none.as_mut_ptr()),
                 E_NOINTERFACE
             );
+        }
+    }
+
+    #[test]
+    fn wic_and_xapofx_clsids_wired_into_ole32() {
+        unsafe {
+            // 1. CLSID_WICImagingFactory & CLSID_WICImagingFactory2 via CoCreateInstance and CoGetClassObject.
+            let iid_wic = crate::com::IID_IWICImagingFactory.to_bytes();
+            let iid_wic2 = crate::com::IID_IWICImagingFactory2.to_bytes();
+            for clsid in [
+                crate::com::CLSID_WICImagingFactory.to_bytes(),
+                crate::com::CLSID_WICImagingFactory2.to_bytes(),
+            ] {
+                let mut fac: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    CoCreateInstance(
+                        clsid.as_ptr(),
+                        std::ptr::null_mut(),
+                        CLSCTX_INPROC_SERVER,
+                        iid_wic.as_ptr(),
+                        &mut fac,
+                    ),
+                    S_OK
+                );
+                assert!(!fac.is_null());
+                let mut fac2: *mut c_void = std::ptr::null_mut();
+                assert_eq!(com_call_qi(fac, iid_wic2.as_ptr(), &mut fac2), S_OK);
+                assert!(!fac2.is_null());
+                com_call_release(fac2);
+                com_call_release(fac);
+
+                // Aggregation rejected with CLASS_E_NOAGGREGATION.
+                let mut agg: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    CoCreateInstance(
+                        clsid.as_ptr(),
+                        0x1000 as *mut c_void,
+                        CLSCTX_INPROC_SERVER,
+                        iid_wic.as_ptr(),
+                        &mut agg,
+                    ),
+                    CLASS_E_NOAGGREGATION
+                );
+                assert!(agg.is_null());
+
+                // CoGetClassObject -> IClassFactory::CreateInstance.
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    CoGetClassObject(
+                        clsid.as_ptr(),
+                        CLSCTX_INPROC_SERVER,
+                        std::ptr::null_mut(),
+                        IID_ICLASSFACTORY_BYTES.as_ptr(),
+                        &mut cf,
+                    ),
+                    S_OK
+                );
+                assert!(!cf.is_null());
+                let mut inst: *mut c_void = std::ptr::null_mut();
+                let hr = crate::com::com_invoke_hresult(
+                    cf,
+                    &crate::com::IID_IClassFactory,
+                    3,
+                    &[0, iid_wic2.as_ptr() as u64, (&mut inst as *mut *mut c_void) as u64],
+                );
+                assert_eq!(hr, S_OK);
+                assert!(!inst.is_null());
+                com_call_release(inst);
+                com_call_release(cf);
+            }
+
+            // 2. WIC codec CLSIDs (e.g. CLSID_WICPngDecoder) via CoCreateInstance.
+            let clsid_png = crate::com::guid("389ea17b-5078-4cde-b6ef-25c15175c751").to_bytes();
+            let iid_dec = crate::com::guid("9edde9e7-8dee-47ea-99df-e6faf2ed44bf").to_bytes();
+            let mut png_dec: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                CoCreateInstance(
+                    clsid_png.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_dec.as_ptr(),
+                    &mut png_dec,
+                ),
+                S_OK
+            );
+            assert!(!png_dec.is_null());
+            com_call_release(png_dec);
+
+            // 3. XAPOFX CLSIDs via CoCreateInstance and CoGetClassObject.
+            let iid_xapo = crate::com::Guid::from_win_guid(crate::misc::xapofx1_5::IID_IXAPO).to_bytes();
+            for clsid in [
+                crate::com::Guid::from_win_guid(crate::misc::xapofx1_5::CLSID_FX_ECHO).to_bytes(),
+                crate::com::Guid::from_win_guid(crate::misc::xapofx1_5::CLSID_FX_EQ).to_bytes(),
+                crate::com::Guid::from_win_guid(crate::misc::xapofx1_5::CLSID_FX_REVERB_27).to_bytes(),
+            ] {
+                let mut fx: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    CoCreateInstance(
+                        clsid.as_ptr(),
+                        std::ptr::null_mut(),
+                        CLSCTX_INPROC_SERVER,
+                        iid_xapo.as_ptr(),
+                        &mut fx,
+                    ),
+                    S_OK
+                );
+                assert!(!fx.is_null());
+                com_call_release(fx);
+
+                let mut agg: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    CoCreateInstance(
+                        clsid.as_ptr(),
+                        0x1000 as *mut c_void,
+                        CLSCTX_INPROC_SERVER,
+                        iid_xapo.as_ptr(),
+                        &mut agg,
+                    ),
+                    CLASS_E_NOAGGREGATION
+                );
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    CoGetClassObject(
+                        clsid.as_ptr(),
+                        CLSCTX_INPROC_SERVER,
+                        std::ptr::null_mut(),
+                        IID_ICLASSFACTORY_BYTES.as_ptr(),
+                        &mut cf,
+                    ),
+                    S_OK
+                );
+                assert!(!cf.is_null());
+                com_call_release(cf);
+            }
         }
     }
 }
