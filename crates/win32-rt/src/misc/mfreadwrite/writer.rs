@@ -1257,8 +1257,12 @@ unsafe extern "win64" fn sw_set_input_media_type(
     }
 
     // Build the matching encoder or passthrough pipeline outside `state` lock.
-    let (new_encoder, updated_asc): (StreamEncoder, Option<Vec<u8>>) =
-        if input_mt.subtype == target_mt.subtype {
+    type VideoConfigUpdate = (Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>);
+    let (new_encoder, updated_asc, updated_video_cfg): (
+        StreamEncoder,
+        Option<Vec<u8>>,
+        Option<VideoConfigUpdate>,
+    ) = if input_mt.subtype == target_mt.subtype {
             // Passthrough: verify dimensions / audio parameters match if specified.
             if input_mt.major == MFMediaType_Video
                 && input_mt.width != 0
@@ -1278,7 +1282,24 @@ unsafe extern "win64" fn sw_set_input_media_type(
             {
                 return MF_E_INVALIDMEDIATYPE;
             }
-            (StreamEncoder::Passthrough, None)
+            let passthrough_video_cfg = if input_mt.subtype == MFVideoFormat_H264 {
+                input_mt.seq_header.as_deref().map(|hdr| {
+                    let (avcc, sps, pps) = parse_h264_seq_header(hdr);
+                    (avcc, Vec::new(), sps, pps)
+                })
+            } else if input_mt.subtype == MFVideoFormat_HEVC {
+                input_mt.seq_header.as_deref().map(parse_hevc_seq_header)
+            } else {
+                None
+            };
+            let passthrough_asc = if input_mt.subtype == MFAudioFormat_AAC
+                && target_mt.user_data.is_none()
+            {
+                input_mt.user_data.as_deref().and_then(parse_mf_aac_user_data)
+            } else {
+                None
+            };
+            (StreamEncoder::Passthrough, passthrough_asc, passthrough_video_cfg)
         } else if target_mt.major == MFMediaType_Video
             && (target_mt.subtype == MFVideoFormat_H264 || target_mt.subtype == MFVideoFormat_HEVC)
         {
@@ -1309,7 +1330,7 @@ unsafe extern "win64" fn sw_set_input_media_type(
                     Ok(e) => e,
                     Err(hr) => return hr,
                 };
-                (StreamEncoder::Video(enc), None)
+                (StreamEncoder::Video(enc), None, None)
             }
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             {
@@ -1354,7 +1375,7 @@ unsafe extern "win64" fn sw_set_input_media_type(
                     Err(hr) => return hr,
                 };
                 let asc = enc.audio_specific_config().to_vec();
-                (StreamEncoder::Audio(enc), Some(asc))
+                (StreamEncoder::Audio(enc), Some(asc), None)
             }
             #[cfg(not(any(target_os = "macos", target_os = "ios")))]
             {
@@ -1408,6 +1429,10 @@ unsafe extern "win64" fn sw_set_input_media_type(
         io.encoders[idx] = new_encoder;
         if let Some(asc) = updated_asc {
             io.muxer.set_audio_specific_config(idx, asc);
+        }
+        if let Some((raw_cfg, vps, sps, pps)) = updated_video_cfg {
+            io.muxer
+                .merge_video_decoder_config(idx, raw_cfg, vps, sps, pps);
         }
         st.streams[idx].input_mt = Some(input_mt);
     }

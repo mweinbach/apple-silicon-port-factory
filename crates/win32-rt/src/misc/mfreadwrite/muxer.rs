@@ -694,6 +694,76 @@ impl ContainerMuxer {
         }
     }
 
+    pub(crate) fn merge_video_decoder_config(
+        &mut self,
+        track_idx: usize,
+        raw_cfg: Option<Vec<u8>>,
+        vps: Vec<Vec<u8>>,
+        sps: Vec<Vec<u8>>,
+        pps: Vec<Vec<u8>>,
+    ) {
+        let Some(t) = self.tracks.get_mut(track_idx) else {
+            return;
+        };
+        match &mut t.format {
+            TrackFormat::VideoH264 {
+                avcc,
+                sps_list,
+                pps_list,
+                ..
+            } => {
+                if avcc.is_none() && sps_list.is_empty() && pps_list.is_empty() {
+                    if let Some(cfg) = raw_cfg {
+                        *avcc = Some(cfg);
+                    }
+                }
+                for n in sps {
+                    if !n.is_empty() && !sps_list.iter().any(|x| x == &n) {
+                        sps_list.push(n);
+                    }
+                }
+                for n in pps {
+                    if !n.is_empty() && !pps_list.iter().any(|x| x == &n) {
+                        pps_list.push(n);
+                    }
+                }
+            }
+            TrackFormat::VideoHevc {
+                hvcc,
+                vps_list,
+                sps_list,
+                pps_list,
+                ..
+            } => {
+                if hvcc.is_none()
+                    && vps_list.is_empty()
+                    && sps_list.is_empty()
+                    && pps_list.is_empty()
+                {
+                    if let Some(cfg) = raw_cfg {
+                        *hvcc = Some(cfg);
+                    }
+                }
+                for n in vps {
+                    if !n.is_empty() && !vps_list.iter().any(|x| x == &n) {
+                        vps_list.push(n);
+                    }
+                }
+                for n in sps {
+                    if !n.is_empty() && !sps_list.iter().any(|x| x == &n) {
+                        sps_list.push(n);
+                    }
+                }
+                for n in pps {
+                    if !n.is_empty() && !pps_list.iter().any(|x| x == &n) {
+                        pps_list.push(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn set_audio_specific_config(&mut self, track_idx: usize, asc: Vec<u8>) {
         if let Some(TrackMuxState {
             format: TrackFormat::AudioAac {

@@ -74,6 +74,18 @@ unsafe fn set_unknown(attrs: *mut c_void, key: &Guid, unk: *mut c_void) {
     assert_eq!(hr, S_OK);
 }
 
+unsafe fn set_blob(attrs: *mut c_void, key: &Guid, blob: &[u8]) {
+    // IMFAttributes::SetBlob is slot 26.
+    let hr = com_call_slot(
+        attrs,
+        26,
+        (key as *const Guid) as u64,
+        blob.as_ptr() as u64,
+        blob.len() as u64,
+    );
+    assert_eq!(hr, S_OK);
+}
+
 unsafe fn make_video_mt(subtype: &Guid, w: u32, h: u32, fps: u32, bitrate: u32) -> *mut c_void {
     let mut mt: *mut c_void = std::ptr::null_mut();
     assert_eq!(MFCreateMediaType(&mut mt), S_OK);
@@ -3042,5 +3054,159 @@ fn mp4_length_prefixed_passthrough_extracts_avcc_and_hvcc() {
         assert_eq!(hlp_mdat, hab_mdat, "length-prefixed HEVC mdat bytes must stay intact");
         assert_eq!(hlp_syncs, vec![1]);
         assert_eq!(hab_syncs, vec![1]);
+    }
+}
+
+#[test]
+fn mp4_passthrough_preserves_decoder_config_from_input_media_type() {
+    unsafe {
+        let sps: [u8; 7] = [0x67, 0x42, 0xE0, 0x1E, 0xDA, 0x05, 0x82];
+        let pps: [u8; 4] = [0x68, 0xCE, 0x38, 0x80];
+        let mut h264_seq = Vec::new();
+        h264_seq.extend_from_slice(&[0, 0, 0, 1]);
+        h264_seq.extend_from_slice(&sps);
+        h264_seq.extend_from_slice(&[0, 0, 0, 1]);
+        h264_seq.extend_from_slice(&pps);
+
+        let vps: [u8; 6] = [0x40, 0x01, 0x0C, 0x01, 0xFF, 0xFF];
+        let hsps: [u8; 6] = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00];
+        let hpps: [u8; 4] = [0x44, 0x01, 0xC1, 0x73];
+        let mut hevc_seq = Vec::new();
+        for nal in [&vps[..], &hsps[..], &hpps[..]] {
+            hevc_seq.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            hevc_seq.extend_from_slice(nal);
+        }
+
+        // Custom 4-byte HE-AAC AudioSpecificConfig inside a 16-byte HEAACWAVEINFO blob.
+        let custom_asc: [u8; 4] = [0x11, 0x90, 0x56, 0xE5];
+        let mut heaac_user_data = vec![0u8; 12];
+        heaac_user_data.extend_from_slice(&custom_asc);
+
+        let (bs, st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("input_cfg_passthrough.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        // Add H.264, HEVC, and AAC target streams WITHOUT sequence headers / user data.
+        let mut h264_idx = 0u32;
+        let h264_out = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 500_000);
+        assert_eq!(
+            com_call_slot(sw, 3, h264_out as u64, (&mut h264_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(h264_out);
+
+        let mut hevc_idx = 0u32;
+        let hevc_out = make_video_mt(&MFVideoFormat_HEVC, 128, 96, 30, 500_000);
+        assert_eq!(
+            com_call_slot(sw, 3, hevc_out as u64, (&mut hevc_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(hevc_out);
+
+        let mut aac_idx = 0u32;
+        let aac_out = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        assert_eq!(
+            com_call_slot(sw, 3, aac_out as u64, (&mut aac_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(aac_out);
+
+        // Supply out-of-band decoder configs solely on SetInputMediaType.
+        let h264_in = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 500_000);
+        set_blob(h264_in, &super::MF_MT_MPEG_SEQUENCE_HEADER, &h264_seq);
+        assert_eq!(com_call_slot(sw, 4, h264_idx as u64, h264_in as u64, 0), S_OK);
+        com_call_release(h264_in);
+
+        let hevc_in = make_video_mt(&MFVideoFormat_HEVC, 128, 96, 30, 500_000);
+        set_blob(hevc_in, &super::MF_MT_MPEG_SEQUENCE_HEADER, &hevc_seq);
+        assert_eq!(com_call_slot(sw, 4, hevc_idx as u64, hevc_in as u64, 0), S_OK);
+        com_call_release(hevc_in);
+
+        let aac_in = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        set_blob(aac_in, &crate::misc::mfplat::MF_MT_USER_DATA, &heaac_user_data);
+        assert_eq!(com_call_slot(sw, 4, aac_idx as u64, aac_in as u64, 0), S_OK);
+        com_call_release(aac_in);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        // Write slice-only video samples (no inline SPS/PPS/VPS) and a raw AAC access unit.
+        let h264_slice = [0u8, 0, 0, 5, 0x65, 0x88, 0x84, 0x21, 0xA0];
+        let s_h264 = make_sample_1d(&h264_slice, 0, 333_333, true);
+        assert_eq!(com_call_slot(sw, 6, h264_idx as u64, s_h264 as u64, 0), S_OK);
+        com_call_release(s_h264);
+
+        let hevc_slice = [0u8, 0, 0, 6, 0x26, 0x01, 0xAF, 0x01, 0x02, 0x03];
+        let s_hevc = make_sample_1d(&hevc_slice, 0, 333_333, true);
+        assert_eq!(com_call_slot(sw, 6, hevc_idx as u64, s_hevc as u64, 0), S_OK);
+        com_call_release(s_hevc);
+
+        let aac_au = [0x21u8, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+        let s_aac = make_sample_1d(&aac_au, 0, 213_333, true);
+        assert_eq!(com_call_slot(sw, 6, aac_idx as u64, s_aac as u64, 0), S_OK);
+        com_call_release(s_aac);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let guard = st.lock().unwrap();
+        let top = parse_mp4_boxes(&guard.data);
+        let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+        let traks: Vec<_> = moov.iter().filter(|b| &b.fourcc == b"trak").collect();
+        assert_eq!(traks.len(), 3);
+
+        // Track 0 (H.264): must contain `avcC` built from SetInputMediaType's SPS/PPS.
+        let t0_stsd = {
+            let trak = parse_mp4_boxes(traks[0].payload);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            find_box(&stbl, b"stsd").unwrap().payload.to_vec()
+        };
+        let t0_entries = parse_mp4_boxes(&t0_stsd[8..]);
+        let avc1 = find_box(&t0_entries, b"avc1").expect("missing avc1");
+        let avc1_sub = parse_mp4_boxes(&avc1.payload[78..]);
+        let avcc = find_box(&avc1_sub, b"avcC")
+            .expect("SetInputMediaType H.264 seq header must produce avcC");
+        assert!(avcc.payload.windows(sps.len()).any(|w| w == sps));
+        assert!(avcc.payload.windows(pps.len()).any(|w| w == pps));
+
+        // Track 1 (HEVC): must contain `hvcC` built from SetInputMediaType's VPS/SPS/PPS.
+        let t1_stsd = {
+            let trak = parse_mp4_boxes(traks[1].payload);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            find_box(&stbl, b"stsd").unwrap().payload.to_vec()
+        };
+        let t1_entries = parse_mp4_boxes(&t1_stsd[8..]);
+        let hvc1 = find_box(&t1_entries, b"hvc1").expect("missing hvc1");
+        let hvc1_sub = parse_mp4_boxes(&hvc1.payload[78..]);
+        let hvcc = find_box(&hvc1_sub, b"hvcC")
+            .expect("SetInputMediaType HEVC seq header must produce hvcC");
+        assert!(hvcc.payload.windows(vps.len()).any(|w| w == vps));
+        assert!(hvcc.payload.windows(hsps.len()).any(|w| w == hsps));
+        assert!(hvcc.payload.windows(hpps.len()).any(|w| w == hpps));
+
+        // Track 2 (AAC): `esds` must contain SetInputMediaType's custom 4-byte AudioSpecificConfig.
+        let t2_stsd = {
+            let trak = parse_mp4_boxes(traks[2].payload);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            find_box(&stbl, b"stsd").unwrap().payload.to_vec()
+        };
+        let t2_entries = parse_mp4_boxes(&t2_stsd[8..]);
+        let mp4a = find_box(&t2_entries, b"mp4a").expect("missing mp4a");
+        let mp4a_sub = parse_mp4_boxes(&mp4a.payload[28..]);
+        let esds = find_box(&mp4a_sub, b"esds").expect("missing esds");
+        assert!(
+            esds.payload.windows(custom_asc.len()).any(|w| w == custom_asc),
+            "SetInputMediaType AAC MF_MT_USER_DATA must populate esds AudioSpecificConfig"
+        );
     }
 }
