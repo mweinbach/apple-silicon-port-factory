@@ -57,7 +57,7 @@ pub const IID_IMFASFProfile: Guid = guid("d267bf6a-028b-4e0d-903d-43f0ef82d0d4")
 pub const IID_IMFASFStreamConfig: Guid = guid("9e8ae8d2-dbbd-4200-9aca-06e6df484913");
 pub const IID_IMFASFSplitter: Guid = guid("12558295-e399-11d5-bc2a-00b0d0f3f4ab");
 pub const IID_IMFASFMultiplexer: Guid = guid("57bdd80a-9b38-4838-b737-c58f670d7d4f");
-pub const IID_IMFASFIndexer: Guid = guid("53590f48-dc3b-4297-813f-787761adbb54");
+pub const IID_IMFASFIndexer: Guid = guid("53590f48-dc3b-4297-813f-787761ad7b3e");
 
 const MF_OBJECT_MEDIASOURCE: u32 = 0;
 const MFBYTESTREAM_IS_WRITABLE: u32 = 0x0000_0002;
@@ -3686,8 +3686,8 @@ fn asf_media_source_vtable() -> &'static [usize; 13] {
             src_get_characteristics as *const () as usize,
             src_create_pd as *const () as usize,
             src_start as *const () as usize,
-            src_pause as *const () as usize,
-            src_stop as *const () as usize,
+            src_stop as *const () as usize,  // slot 10: Stop
+            src_pause as *const () as usize, // slot 11: Pause
             src_shutdown as *const () as usize,
         ])
     })
@@ -4552,7 +4552,24 @@ mod tests {
             );
             assert_eq!(sd_cnt, 1);
             com_call_release(cloned_pd);
+
+            // 3. Verify IMFMediaSource vtable order: slot 10 = Stop, slot 11 = Pause
+            let vt = asf_media_source_vtable();
+            assert_eq!(vt[10], src_stop as *const () as usize);
+            assert_eq!(vt[11], src_pause as *const () as usize);
+            assert_eq!(com_call_slot(src_ptr, 10, 0, 0, 0), S_OK);
+            assert_eq!(com_call_slot(src_ptr, 11, 0, 0, 0), S_OK);
             com_call_release(src_ptr);
+
+            // 4. Verify IID_IMFASFIndexer matches Windows SDK wmcontainer.h GUID
+            let mut idx: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateASFIndexer(&mut idx), S_OK);
+            let sdk_iid = guid("53590f48-dc3b-4297-813f-787761ad7b3e");
+            let mut idx_qi: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(idx, &sdk_iid, &mut idx_qi), S_OK);
+            assert!(!idx_qi.is_null());
+            com_call_release(idx_qi);
+            com_call_release(idx);
         }
     }
 }

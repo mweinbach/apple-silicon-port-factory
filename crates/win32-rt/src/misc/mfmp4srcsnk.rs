@@ -20,10 +20,13 @@ use crate::misc::mferror::{
     MF_E_NO_CLOCK, MF_E_NO_MORE_TYPES, MF_E_SHUTDOWN, MF_E_STREAMSINKS_FIXED,
     MF_E_STREAMSINK_REMOVED, MF_E_UNSUPPORTED_BYTESTREAM_TYPE,
 };
-use crate::misc::mfplat::format_helpers::{MF_MEDIA_TYPE_AUDIO, MF_MEDIA_TYPE_VIDEO};
+use crate::misc::mfplat::format_helpers::{
+    mediatype_guid, MF_MEDIA_TYPE_AUDIO, MF_MEDIA_TYPE_VIDEO,
+};
 use crate::misc::mfplat::{
     IID_IMFMediaEventGenerator, IID_IMFMediaTypeHandler, MFCreateAsyncResult, MFCreateEventQueue,
     MFCreateMediaType, MFPutWorkItemEx, MFASYNC_CALLBACK_QUEUE_STANDARD, MF_MT_MAJOR_TYPE,
+    MF_MT_SUBTYPE,
 };
 use crate::types::{
     BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HRESULT,
@@ -1666,9 +1669,13 @@ unsafe extern "win64" fn scf_create_media_sink(
         return E_INVALIDARG;
     };
     match obj.target {
-        FactoryTarget::Sink(ContainerKind::Mp3) => {
-            MFCreateMP3MediaSink(p_bs, p_audio_mt, pp_sink)
-        }
+        FactoryTarget::Sink(ContainerKind::Mp3) => create_container_sink(
+            ContainerKind::Mp3,
+            p_bs,
+            std::ptr::null_mut(),
+            p_audio_mt,
+            pp_sink,
+        ),
         FactoryTarget::Sink(ContainerKind::Mpeg4) => {
             MFCreateMPEG4MediaSink(p_bs, p_video_mt, p_audio_mt, pp_sink)
         }
@@ -1753,22 +1760,44 @@ pub unsafe extern "win64" fn DllUnregisterServer() -> HRESULT {
 
 pub unsafe extern "win64" fn MFCreateMP3MediaSink(
     p_target_byte_stream: *mut c_void,
-    p_audio_media_type: *mut c_void,
     pp_media_sink: *mut *mut c_void,
 ) -> HRESULT {
-    if p_audio_media_type.is_null() {
-        if !pp_media_sink.is_null() {
-            write_null_out(pp_media_sink);
-        }
+    if pp_media_sink.is_null() {
         return E_POINTER;
     }
-    create_container_sink(
+    write_null_out(pp_media_sink);
+    if p_target_byte_stream.is_null() {
+        return E_POINTER;
+    }
+    let mut default_mt: *mut c_void = std::ptr::null_mut();
+    let mhr = MFCreateMediaType(&mut default_mt);
+    if mhr < 0 || default_mt.is_null() {
+        return if mhr < 0 { mhr } else { E_OUTOFMEMORY };
+    }
+    let mp3_subtype = mediatype_guid(0x0055); // WAVE_FORMAT_MPEGLAYER3 / MFAudioFormat_MP3
+    let _ = com_call_slot(
+        default_mt,
+        24,
+        &MF_MT_MAJOR_TYPE as *const Guid as u64,
+        &MF_MEDIA_TYPE_AUDIO as *const Guid as u64,
+        0,
+    );
+    let _ = com_call_slot(
+        default_mt,
+        24,
+        &MF_MT_SUBTYPE as *const Guid as u64,
+        &mp3_subtype as *const Guid as u64,
+        0,
+    );
+    let hr = create_container_sink(
         ContainerKind::Mp3,
         p_target_byte_stream,
         std::ptr::null_mut(),
-        p_audio_media_type,
+        default_mt,
         pp_media_sink,
-    )
+    );
+    com_call_release(default_mt);
+    hr
 }
 
 pub unsafe extern "win64" fn MFCreateMPEG4MediaSink(
@@ -2076,8 +2105,30 @@ mod tests {
             );
 
             let mut s1: *mut c_void = std::ptr::null_mut();
-            assert_eq!(MFCreateMP3MediaSink(bs, amt, &mut s1), S_OK);
+            assert_eq!(MFCreateMP3MediaSink(bs, &mut s1), S_OK);
+            let mut mp3_streams = 0u32;
+            assert_eq!(com_call_slot(s1, 6, (&mut mp3_streams as *mut u32) as u64, 0, 0), S_OK);
+            assert_eq!(mp3_streams, 1);
             com_call_release(s1);
+
+            // Also verify IMFSinkClassFactory::CreateMediaSink for MP3 sink passes caller audio MT
+            let mut mp3_scf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&CLSID_MFMP3SinkClassFactory, &IID_IMFSinkClassFactory, &mut mp3_scf),
+                S_OK
+            );
+            let mut s1_scf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot_raw(
+                    mp3_scf,
+                    3,
+                    &[bs as u64, 0, amt as u64, (&mut s1_scf as *mut *mut c_void) as u64],
+                ),
+                Some(S_OK as u64)
+            );
+            assert!(!s1_scf.is_null());
+            com_call_release(s1_scf);
+            com_call_release(mp3_scf);
 
             let mut s2: *mut c_void = std::ptr::null_mut();
             assert_eq!(MFCreateFMPEG4MediaSink(bs, std::ptr::null_mut(), amt, &mut s2), S_OK);

@@ -1071,9 +1071,9 @@ fn net_sink_vtable() -> *const usize {
             ns_get_max_clients as *const () as usize,
             ns_set_proto as *const () as usize,
             ns_get_proto as *const () as usize,
-            ns_open as *const () as usize,
-            ns_get_host_url as *const () as usize,
-            ns_ok as *const () as usize, // Disconnect
+            ns_get_host_url as *const () as usize, // slot 12: GetHostURL
+            ns_open as *const () as usize,         // slot 13: Open
+            ns_ok as *const () as usize,           // Disconnect
             ns_ok as *const () as usize, // Close
         ]
     })

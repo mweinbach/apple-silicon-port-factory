@@ -1636,10 +1636,9 @@ pub unsafe extern "win64" fn MFCreateWAVEMediaSink(
 
 pub unsafe extern "win64" fn MFCreateMP3MediaSink(
     p_target_byte_stream: *mut c_void,
-    p_audio_media_type: *mut c_void,
     pp_media_sink: *mut *mut c_void,
 ) -> HRESULT {
-    mfmp4srcsnk::MFCreateMP3MediaSink(p_target_byte_stream, p_audio_media_type, pp_media_sink)
+    mfmp4srcsnk::MFCreateMP3MediaSink(p_target_byte_stream, pp_media_sink)
 }
 
 pub unsafe extern "win64" fn MFCreateMPEG4MediaSink(

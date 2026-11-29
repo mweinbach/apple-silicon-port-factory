@@ -123,7 +123,7 @@ pub const IID_IWMHeaderInfo: Guid = guid("96406bda-2b2b-11d3-b36b-00c04f6108ff")
 pub const IID_IWMHeaderInfo2: Guid = guid("15cf9781-454e-482e-b393-85fae487a810");
 pub const IID_IWMHeaderInfo3: Guid = guid("15cc68e3-27cc-4ecd-b222-3f5d02d80bd5");
 pub const IID_IWMWriterFileSink: Guid = guid("96406be5-2b2b-11d3-b36b-00c04f6108ff");
-pub const IID_IWMWriterFileSink2: Guid = guid("14282ba7-4aef-4205-8ce5-c2290d8ed0ed");
+pub const IID_IWMWriterFileSink2: Guid = guid("14282ba7-4aef-4205-8ce5-c229035a05bc");
 pub const IID_IWMWriterFileSink3: Guid = guid("3fea4feb-2945-47a7-a1dd-c53a8fc4c45c");
 pub const IID_IWMWriterNetworkSink: Guid = guid("96406be7-2b2b-11d3-b36b-00c04f6108ff");
 pub const IID_IWMWriterPushSink: Guid = guid("dc10e6a5-072c-467d-bf57-6330a9dde12a");
@@ -3180,8 +3180,38 @@ mod tests {
             // CompleteOperations (slot 23)
             assert_eq!(com_call_slot(fs3, 23, 0, 0, 0), S_OK);
 
+            // Verify IID_IWMWriterFileSink2 matches Windows SDK wmsdkidl.h GUID
+            let sdk_fs2 = guid("14282ba7-4aef-4205-8ce5-c229035a05bc");
+            let mut fs2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(fsink, &sdk_fs2, &mut fs2), S_OK);
+            assert!(!fs2.is_null());
+            com_call_release(fs2);
+
             com_call_release(fs3);
             com_call_release(fsink);
+
+            // Verify IWMWriterNetworkSink slot 12 = GetHostURL, slot 13 = Open
+            let mut nsink: *mut c_void = std::ptr::null_mut();
+            assert_eq!(WMCreateWriterNetworkSink(&mut nsink), S_OK);
+            let mut port = 9090u32;
+            assert_eq!(com_call_slot(nsink, 13, (&mut port as *mut u32) as u64, 0, 0), S_OK);
+            assert_eq!(port, 9090);
+            let mut cch = 0u32;
+            assert_eq!(com_call_slot(nsink, 12, 0, (&mut cch as *mut u32) as u64, 0), S_OK);
+            assert!(cch > 0);
+            let mut url_buf = vec![0u16; cch as usize];
+            assert_eq!(
+                com_call_slot(
+                    nsink,
+                    12,
+                    url_buf.as_mut_ptr() as u64,
+                    (&mut cch as *mut u32) as u64,
+                    0,
+                ),
+                S_OK
+            );
+            assert_eq!(from_wide(url_buf.as_ptr()), "http://localhost:9090/");
+            com_call_release(nsink);
 
             // Verify write_wide_out_u16 clamps oversized strings safely with NUL terminator
             let huge = "A".repeat((u16::MAX as usize) + 100);
