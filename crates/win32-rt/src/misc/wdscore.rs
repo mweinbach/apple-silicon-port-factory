@@ -492,28 +492,118 @@ pub unsafe extern "win64" fn ConstructPartialMsgVW(
     h as LPVOID
 }
 
-pub unsafe extern "win64" fn ConstructPartialMsgIfA(
-    f_condition: BOOL,
-    dw_severity: DWORD,
-    psz_format: LPCSTR,
-    va: *const u64,
-) -> LPVOID {
+unsafe extern "win64" fn construct_partial_msg_if_a_impl(args: *const u64) -> LPVOID {
+    if args.is_null() {
+        return std::ptr::null_mut();
+    }
+    let f_condition = std::ptr::read_unaligned(args) as BOOL;
     if f_condition == FALSE {
         return std::ptr::null_mut();
     }
-    ConstructPartialMsgVA(dw_severity, psz_format, va)
+    let dw_severity = std::ptr::read_unaligned(args.add(1)) as DWORD;
+    let psz_format = std::ptr::read_unaligned(args.add(2)) as usize as LPCSTR;
+    ConstructPartialMsgVA(dw_severity, psz_format, args.add(3))
 }
 
-pub unsafe extern "win64" fn ConstructPartialMsgIfW(
-    f_condition: BOOL,
-    dw_severity: DWORD,
-    psz_format: LPCWSTR,
-    va: *const u64,
-) -> LPVOID {
+unsafe extern "win64" fn construct_partial_msg_if_w_impl(args: *const u64) -> LPVOID {
+    if args.is_null() {
+        return std::ptr::null_mut();
+    }
+    let f_condition = std::ptr::read_unaligned(args) as BOOL;
     if f_condition == FALSE {
         return std::ptr::null_mut();
     }
-    ConstructPartialMsgVW(dw_severity, psz_format, va)
+    let dw_severity = std::ptr::read_unaligned(args.add(1)) as DWORD;
+    let psz_format = std::ptr::read_unaligned(args.add(2)) as usize as LPCWSTR;
+    ConstructPartialMsgVW(dw_severity, psz_format, args.add(3))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn ConstructPartialMsgIfA() -> LPVOID {
+    ::std::arch::naked_asm!(
+        "mov [rsp+8], rcx",
+        "mov [rsp+16], rdx",
+        "mov [rsp+24], r8",
+        "mov [rsp+32], r9",
+        "sub rsp, 40",
+        "lea rcx, [rsp+48]",
+        "call {imp}",
+        "add rsp, 40",
+        "ret",
+        imp = sym construct_partial_msg_if_a_impl,
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "win64" fn ConstructPartialMsgIfA(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+    a10: u64,
+    a11: u64,
+) -> LPVOID {
+    let (rsp_lo, rsp_hi) = crate::incoming_rsp();
+    if rsp_lo != 0 && rsp_hi.saturating_sub(rsp_lo) >= 0x20 {
+        std::ptr::write_unaligned(rsp_lo as *mut u64, a0);
+        std::ptr::write_unaligned((rsp_lo + 8) as *mut u64, a1);
+        std::ptr::write_unaligned((rsp_lo + 16) as *mut u64, a2);
+        std::ptr::write_unaligned((rsp_lo + 24) as *mut u64, a3);
+        return construct_partial_msg_if_a_impl(rsp_lo as *const u64);
+    }
+    let args = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11];
+    construct_partial_msg_if_a_impl(args.as_ptr())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+pub unsafe extern "win64" fn ConstructPartialMsgIfW() -> LPVOID {
+    ::std::arch::naked_asm!(
+        "mov [rsp+8], rcx",
+        "mov [rsp+16], rdx",
+        "mov [rsp+24], r8",
+        "mov [rsp+32], r9",
+        "sub rsp, 40",
+        "lea rcx, [rsp+48]",
+        "call {imp}",
+        "add rsp, 40",
+        "ret",
+        imp = sym construct_partial_msg_if_w_impl,
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "win64" fn ConstructPartialMsgIfW(
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+    a8: u64,
+    a9: u64,
+    a10: u64,
+    a11: u64,
+) -> LPVOID {
+    let (rsp_lo, rsp_hi) = crate::incoming_rsp();
+    if rsp_lo != 0 && rsp_hi.saturating_sub(rsp_lo) >= 0x20 {
+        std::ptr::write_unaligned(rsp_lo as *mut u64, a0);
+        std::ptr::write_unaligned((rsp_lo + 8) as *mut u64, a1);
+        std::ptr::write_unaligned((rsp_lo + 16) as *mut u64, a2);
+        std::ptr::write_unaligned((rsp_lo + 24) as *mut u64, a3);
+        return construct_partial_msg_if_w_impl(rsp_lo as *const u64);
+    }
+    let args = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11];
+    construct_partial_msg_if_w_impl(args.as_ptr())
 }
 
 pub unsafe extern "win64" fn WdsSetupLogMessageA(
@@ -1705,6 +1795,205 @@ mod tests {
             crate::heap::free(packed_ptr as *mut c_void);
             WdsFreeCollection(c);
             WdsFreeCollection(c2);
+        }
+    }
+
+    #[test]
+    fn construct_partial_msg_if_variadic_abi_inline_and_guest_stack() {
+        unsafe {
+            let fmt_a = b"Err %d in %s\0";
+            let arg_a = b"loader\0";
+
+            // Unconditional test of the shared Win64 slot-based impl (works on both x86_64 and ARM64).
+            let raw_slots: [u64; 5] = [
+                TRUE as u64,
+                WDS_LOG_SEVERITY_ERROR as u64,
+                fmt_a.as_ptr() as u64,
+                42,
+                arg_a.as_ptr() as u64,
+            ];
+            let pm_impl = construct_partial_msg_if_a_impl(raw_slots.as_ptr());
+            assert!(!pm_impl.is_null());
+            assert_eq!(
+                WdsSetupLogMessageA(
+                    pm_impl,
+                    WDS_LOG_SEVERITY_ERROR,
+                    b"IfImpl\0".as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CurrentIP(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                ),
+                ERROR_SUCCESS
+            );
+            assert!(state()
+                .lock()
+                .unwrap()
+                .log_lines
+                .iter()
+                .any(|l| l.contains("Err 42 in loader")));
+
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                // Condition == FALSE returns NULL without touching variadic args.
+                assert!(ConstructPartialMsgIfA(
+                    FALSE as u64,
+                    WDS_LOG_SEVERITY_ERROR as u64,
+                    fmt_a.as_ptr() as u64,
+                    0x1337,
+                    arg_a.as_ptr() as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .is_null());
+
+                // Inline Win64 varargs: slot 3 holds integer 42 (must NOT be dereferenced as pointer!).
+                let pma = ConstructPartialMsgIfA(
+                    TRUE as u64,
+                    WDS_LOG_SEVERITY_ERROR as u64,
+                    fmt_a.as_ptr() as u64,
+                    42,
+                    arg_a.as_ptr() as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+                assert!(!pma.is_null());
+                assert_eq!(
+                    WdsSetupLogMessageA(
+                        pma,
+                        WDS_LOG_SEVERITY_ERROR,
+                        b"IfTest\0".as_ptr(),
+                        std::ptr::null(),
+                        1,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CurrentIP(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    ),
+                    ERROR_SUCCESS
+                );
+
+                // Wide variadic variant with integer + wide string inline arguments.
+                let fmt_w = to_wide_z("Code %u item %s");
+                let arg_w = to_wide_z("kernel");
+                let pmw = ConstructPartialMsgIfW(
+                    TRUE as u64,
+                    WDS_LOG_SEVERITY_WARNING as u64,
+                    fmt_w.as_ptr() as u64,
+                    9001,
+                    arg_w.as_ptr() as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+                assert!(!pmw.is_null());
+                let mod_w = to_wide_z("IfTestW");
+                assert_eq!(
+                    WdsSetupLogMessageW(
+                        pmw,
+                        WDS_LOG_SEVERITY_WARNING,
+                        mod_w.as_ptr(),
+                        std::ptr::null(),
+                        2,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CurrentIP(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    ),
+                    ERROR_SUCCESS
+                );
+
+                let lines = state().lock().unwrap().log_lines.clone();
+                assert!(lines.iter().any(|l| l.contains("Err 42 in loader")));
+                assert!(lines.iter().any(|l| l.contains("Code 9001 item kernel")));
+            }
+
+            // Verify ARM64 guest stack incoming_rsp() shadow-space spill path (>12 total Win64 args).
+            #[cfg(target_arch = "aarch64")]
+            {
+                use std::sync::atomic::AtomicU64;
+                static TEST_WDS_RSP_LO: AtomicU64 = AtomicU64::new(0);
+                static TEST_WDS_RSP_HI: AtomicU64 = AtomicU64::new(0);
+                fn test_wds_rsp() -> (u64, u64) {
+                    (
+                        TEST_WDS_RSP_LO.load(Ordering::Acquire),
+                        TEST_WDS_RSP_HI.load(Ordering::Acquire),
+                    )
+                }
+                let fmt_many = b"%u-%u-%u-%u-%u-%u-%u-%u-%u-%u-%s\0";
+                let tail_str = b"tail14\0";
+                // Win64 stack frame: [0..4] shadow space, [4..14] args 4..13 (14 total args).
+                let mut stack = [0u64; 32];
+                for k in 4..13usize {
+                    stack[k] = (k - 2) as u64; // values 2..=10
+                }
+                stack[13] = tail_str.as_ptr() as u64;
+                let lo = stack.as_ptr() as u64;
+                TEST_WDS_RSP_LO.store(lo, Ordering::Release);
+                TEST_WDS_RSP_HI.store(lo + 256, Ordering::Release);
+                crate::set_incoming_rsp_reader(test_wds_rsp);
+                let pm_big = ConstructPartialMsgIfA(
+                    TRUE as u64,
+                    WDS_LOG_SEVERITY_INFO as u64,
+                    fmt_many.as_ptr() as u64,
+                    1, // slot 3 (first vararg, homed into stack[3])
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+                TEST_WDS_RSP_LO.store(0, Ordering::Release);
+                TEST_WDS_RSP_HI.store(0, Ordering::Release);
+                assert!(!pm_big.is_null());
+                assert_eq!(
+                    WdsSetupLogMessageA(
+                        pm_big,
+                        WDS_LOG_SEVERITY_INFO,
+                        b"BigVarargs\0".as_ptr(),
+                        std::ptr::null(),
+                        3,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CurrentIP(),
+                        0,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                    ),
+                    ERROR_SUCCESS
+                );
+                let lines2 = state().lock().unwrap().log_lines.clone();
+                assert!(
+                    lines2
+                        .iter()
+                        .any(|l| l.contains("1-2-3-4-5-6-7-8-9-10-tail14"))
+                );
+            }
         }
     }
 }

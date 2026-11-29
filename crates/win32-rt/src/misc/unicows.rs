@@ -1044,21 +1044,33 @@ unsafe fn write_multi_sz_wide(dst: LPWSTR, cap: usize, items: &[String]) -> u32 
         std::ptr::write_unaligned(dst, 0u16);
         return 0;
     }
-    let mut out = Vec::<u16>::new();
+    let mut out = Vec::<u16>::with_capacity(cap);
     let max_body = cap - 1;
     for item in items {
+        if out.len() >= max_body {
+            break;
+        }
         let u: Vec<u16> = item.encode_utf16().collect();
         if out.len() + u.len() + 1 > max_body {
-            let avail = max_body.saturating_sub(out.len() + 1);
-            out.extend_from_slice(&u[..avail.min(u.len())]);
-            out.push(0);
+            let avail = max_body - out.len() - 1;
+            if avail > 0 {
+                out.extend_from_slice(&u[..avail.min(u.len())]);
+                out.push(0);
+            }
             break;
         }
         out.extend_from_slice(&u);
         out.push(0);
     }
+    if out.is_empty() {
+        std::ptr::write_unaligned(dst, 0u16);
+        std::ptr::write_unaligned(dst.add(1), 0u16);
+        return 0;
+    }
+    debug_assert!(out.len() <= max_body);
     let written = out.len();
     out.push(0);
+    debug_assert!(out.len() <= cap);
     std::ptr::copy_nonoverlapping(out.as_ptr() as *const u8, dst as *mut u8, out.len() * 2);
     written as u32
 }
@@ -2300,6 +2312,10 @@ pub unsafe extern "win64" fn PolyTextOutW(_hdc: usize, _ppt: *const u8, _nstring
 }
 
 pub unsafe extern "win64" fn GetTextFaceW(_hdc: usize, c: i32, lp_name: LPWSTR) -> i32 {
+    if c < 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     let face = "Segoe UI";
     let needed = (face.len() + 1) as i32;
     if lp_name.is_null() || c == 0 {
@@ -3382,5 +3398,55 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&ini_path);
+    }
+
+    #[test]
+    fn write_multi_sz_wide_never_overflows_and_get_text_face_rejects_negative_len() {
+        let items = vec!["AB".to_string(), "CD".to_string()];
+        unsafe {
+            // Test every boundary capacity 0..=8 with canary guards right past dst[cap].
+            const CANARY: u16 = 0xDEAD;
+            for cap in 0..=8usize {
+                let mut buf = vec![CANARY; cap + 4];
+                let written = write_multi_sz_wide(buf.as_mut_ptr(), cap, &items);
+                for (i, &w) in buf[cap..].iter().enumerate() {
+                    assert_eq!(
+                        w, CANARY,
+                        "write_multi_sz_wide overflowed dst at cap={cap}, offset={i}"
+                    );
+                }
+                if cap == 4 {
+                    // Exact boundary case: "AB\0\0" fits in 4 WCHARs without overflowing.
+                    assert_eq!(written, 3);
+                    assert_eq!(&buf[..4], &[b'A' as u16, b'B' as u16, 0, 0]);
+                } else if cap == 2 {
+                    assert_eq!(written, 0);
+                    assert_eq!(&buf[..2], &[0, 0]);
+                } else if cap == 7 {
+                    assert_eq!(written, 6);
+                    assert_eq!(
+                        &buf[..7],
+                        &[b'A' as u16, b'B' as u16, 0, b'C' as u16, b'D' as u16, 0, 0]
+                    );
+                }
+            }
+
+            // GetTextFaceW must reject negative c without writing into lp_name.
+            let mut sentinel = [0xBEEFu16; 16];
+            crate::teb::set_last_error(0);
+            assert_eq!(GetTextFaceW(0, -1, sentinel.as_mut_ptr()), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+            assert!(sentinel.iter().all(|&u| u == 0xBEEF));
+
+            assert_eq!(GetTextFaceW(0, -5, std::ptr::null_mut()), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+
+            // Size probe and positive bounded write still work cleanly.
+            assert_eq!(GetTextFaceW(0, 0, std::ptr::null_mut()), 9);
+            let mut face_buf = [0xBEEFu16; 8];
+            assert_eq!(GetTextFaceW(0, 5, face_buf.as_mut_ptr()), 5);
+            assert_eq!(from_wide(face_buf.as_ptr()), "Sego");
+            assert_eq!(face_buf[5], 0xBEEF);
+        }
     }
 }
