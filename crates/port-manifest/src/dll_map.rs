@@ -399,6 +399,16 @@ pub fn canonical_dll(dll: &str) -> String {
         return "twaindsm.dll".into();
     }
     match n.as_str() {
+        "imaadp32.acm" => return "imaadp32_acm.dll".into(),
+        "msadp32.acm" => return "msadp32_acm.dll".into(),
+        "msg711.acm" => return "msg711_acm.dll".into(),
+        "msgsm32.acm" => return "msgsm32_acm.dll".into(),
+        "l3codeca.acm" => return "l3codeca_acm.dll".into(),
+        "l3codecx.ax" => return "l3codecx_ax.dll".into(),
+        "ksproxy.ax" => return "ksproxy_ax.dll".into(),
+        _ => {}
+    }
+    match n.as_str() {
         "windows.applicationmodel.dll" => return "windows_applicationmodel.dll".into(),
         "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
         "windows.devices.enumeration.dll" => return "windows_devices_enumeration.dll".into(),
@@ -1058,6 +1068,18 @@ mod tests {
         );
         assert_eq!(canonical_dll("tzres.dll.mui"), "tzres.dll");
         assert_eq!(canonical_dll("twain_32.dll"), "twaindsm.dll");
+        for (alias, canonical) in [
+            ("imaadp32.acm", "imaadp32_acm.dll"),
+            ("msadp32.acm", "msadp32_acm.dll"),
+            ("msg711.acm", "msg711_acm.dll"),
+            ("msgsm32.acm", "msgsm32_acm.dll"),
+            ("l3codeca.acm", "l3codeca_acm.dll"),
+            ("l3codecx.ax", "l3codecx_ax.dll"),
+            ("ksproxy.ax", "ksproxy_ax.dll"),
+        ] {
+            assert_eq!(canonical_dll(alias), canonical);
+            assert_eq!(canonical_dll(canonical), canonical);
+        }
 
         // DLLs that MUST keep their own names
         for own in [

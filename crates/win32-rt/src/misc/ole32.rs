@@ -480,6 +480,13 @@ unsafe fn try_builtin_dll_get_class_object(
         super::wiaservc::DllGetClassObject,
         super::pstorec::DllGetClassObject,
         super::dx8vb::DllGetClassObject,
+        super::l3codecx_ax::DllGetClassObject,
+        super::ksproxy_ax::DllGetClassObject,
+        super::mfh264enc::DllGetClassObject,
+        super::mfwmaaec::DllGetClassObject,
+        super::msvdsp::DllGetClassObject,
+        super::msvproc::DllGetClassObject,
+        super::msttsengine::DllGetClassObject,
         super::shdocvw::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
@@ -8135,6 +8142,50 @@ mod tests {
                     std::ptr::null_mut(),
                     CLSCTX_INPROC_SERVER,
                     iid.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+        }
+    }
+
+    #[test]
+    fn wave5_final_acm_ax_media_codecs_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_MPEGLayer3Decoder", crate::com::guid("38be3000-dbf4-11d0-860e-00a024cfef6d").to_bytes()),
+                ("CLSID_Proxy", crate::com::guid("17cca71b-ecd7-11d0-b908-00a0c9223196").to_bytes()),
+                ("CLSID_KsClockForwarder", crate::com::guid("877e4351-6fea-11d0-b863-00aa00a216a1").to_bytes()),
+                ("CLSID_KsQualityForwarder", crate::com::guid("e05592e4-c0b5-11d0-a439-00a0c9223196").to_bytes()),
+                ("CLSID_MSH264EncoderMFT", crate::com::guid("6ca50344-051a-4ded-9779-a43305165e35").to_bytes()),
+                ("CLSID_CWMAudioAEC", crate::com::guid("745057c7-f353-4f2d-a7ee-58434477730e").to_bytes()),
+                ("CLSID_CFrameRateConvertDmo", crate::com::guid("01f36ce2-0907-4d8b-979d-f151be91c883").to_bytes()),
+                ("CLSID_CColorControlDmo", crate::com::guid("798059f0-89ca-4160-b325-aeb48efe4f9a").to_bytes()),
+                ("CLSID_VideoProcessorMFT", crate::com::guid("88753b26-5b24-49bd-b2e7-0c445c78c982").to_bytes()),
+                ("CLSID_TTSEngineCom", crate::com::guid("c64501f6-e6e6-451f-a150-25d0839bc510").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
                     &mut obj,
                 );
                 assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
