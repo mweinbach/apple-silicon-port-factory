@@ -328,6 +328,44 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "icmp.dll" {
         return "iphlpapi.dll".into();
     }
+    if matches!(n.as_str(), "atl80.dll" | "atl90.dll" | "atl100.dll") {
+        return "atl110.dll".into();
+    }
+    if n == "vccorlib140d.dll" || n == "vccorlib140_app.dll" {
+        return "vccorlib140.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "msvcp60.dll"
+            | "msvcp70.dll"
+            | "msvcp71.dll"
+            | "msvcp80.dll"
+            | "msvcp90.dll"
+            | "msvcp100.dll"
+            | "msvcp110.dll"
+            | "msvcp120.dll"
+            | "msvcp120_app.dll"
+    ) {
+        return "msvcp_win.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "msvcr70.dll"
+            | "msvcr71.dll"
+            | "msvcr80.dll"
+            | "msvcr90.dll"
+            | "msvcr100.dll"
+            | "msvcr110.dll"
+            | "msvcr120_app.dll"
+            | "msvcr120_clr0400.dll"
+            | "msvcrt40.dll"
+            | "msvcrtd.dll"
+    ) {
+        return "msvcr120.dll".into();
+    }
+    if n == "msvcrt20.dll" {
+        return "crtdll.dll".into();
+    }
     match n.as_str() {
         "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
         "windows.devices.enumeration.dll" => return "windows_devices_enumeration.dll".into(),
@@ -867,6 +905,39 @@ mod tests {
         assert_eq!(canonical_dll("wmi.dll"), "advapi32.dll");
         assert_eq!(canonical_dll("wbemcore.dll"), "wbemprox.dll");
         assert_eq!(canonical_dll("icmp.dll"), "iphlpapi.dll");
+        for atl in ["atl80.dll", "atl90.dll", "atl100.dll"] {
+            assert_eq!(canonical_dll(atl), "atl110.dll");
+        }
+        assert_eq!(canonical_dll("vccorlib140d.dll"), "vccorlib140.dll");
+        assert_eq!(canonical_dll("vccorlib140_app.dll"), "vccorlib140.dll");
+        for msvcp in [
+            "msvcp60.dll",
+            "msvcp70.dll",
+            "msvcp71.dll",
+            "msvcp80.dll",
+            "msvcp90.dll",
+            "msvcp100.dll",
+            "msvcp110.dll",
+            "msvcp120.dll",
+            "msvcp120_app.dll",
+        ] {
+            assert_eq!(canonical_dll(msvcp), "msvcp_win.dll");
+        }
+        for msvcr in [
+            "msvcr70.dll",
+            "msvcr71.dll",
+            "msvcr80.dll",
+            "msvcr90.dll",
+            "msvcr100.dll",
+            "msvcr110.dll",
+            "msvcr120_app.dll",
+            "msvcr120_clr0400.dll",
+            "msvcrt40.dll",
+            "msvcrtd.dll",
+        ] {
+            assert_eq!(canonical_dll(msvcr), "msvcr120.dll");
+        }
+        assert_eq!(canonical_dll("msvcrt20.dll"), "crtdll.dll");
         for (dotted, canonical) in [
             ("windows.devices.bluetooth.dll", "windows_devices_bluetooth.dll"),
             ("windows.devices.enumeration.dll", "windows_devices_enumeration.dll"),
@@ -1111,6 +1182,16 @@ mod tests {
             "ndfapi.dll",
             "qwave.dll",
             "traffic.dll",
+            "vccorlib140.dll",
+            "atl110.dll",
+            "atl.dll",
+            "atlthunk.dll",
+            "msvcm80.dll",
+            "msvcm90.dll",
+            "msvcirt.dll",
+            "msvcp_win.dll",
+            "crtdll.dll",
+            "msvcr120.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }

@@ -439,6 +439,7 @@ unsafe fn try_builtin_dll_get_class_object(
         super::hnetcfg::DllGetClassObject,
         super::netprofm::DllGetClassObject,
         super::netcfgx::DllGetClassObject,
+        super::atl::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -7530,6 +7531,37 @@ mod tests {
                 assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
                 com_call_release(cf);
             }
+        }
+    }
+
+    #[test]
+    fn wave3_msvc_atl_registrar_com_clsid() {
+        unsafe {
+            let clsid = crate::com::guid("44ec053a-400f-11d0-9dcd-00a0c90391d3").to_bytes();
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let mut obj: *mut c_void = std::ptr::null_mut();
+            let hr = CoCreateInstance(
+                clsid.as_ptr(),
+                std::ptr::null_mut(),
+                CLSCTX_INPROC_SERVER,
+                iid_unk.as_ptr(),
+                &mut obj,
+            );
+            assert_eq!(hr, S_OK, "CoCreateInstance(CLSID_Registrar) failed: 0x{:08x}", hr as u32);
+            assert!(!obj.is_null());
+            com_call_release(obj);
+
+            let mut cf: *mut c_void = std::ptr::null_mut();
+            let hr_cf = CoGetClassObject(
+                clsid.as_ptr(),
+                CLSCTX_INPROC_SERVER,
+                std::ptr::null_mut(),
+                IID_ICLASSFACTORY_BYTES.as_ptr(),
+                &mut cf,
+            );
+            assert_eq!(hr_cf, S_OK, "CoGetClassObject(CLSID_Registrar) failed: 0x{:08x}", hr_cf as u32);
+            assert!(!cf.is_null());
+            com_call_release(cf);
         }
     }
 }
