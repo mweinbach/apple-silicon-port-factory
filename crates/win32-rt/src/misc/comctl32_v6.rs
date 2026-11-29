@@ -168,7 +168,7 @@ const SIF_TRACKPOS: u32 = 0x0010;
 
 const IID_IImageList: Guid = guid("46eb5926-582e-4017-9fdf-e8998daa0950");
 const IID_IImageList2: Guid = guid("192b9d83-50fc-457b-90a0-2b82a8b5dae1");
-const CLSID_ImageList: Guid = guid("7c476ba2-02b1-48f4-8048-b24619ddc058");
+pub(crate) const CLSID_ImageList: Guid = guid("7c476ba2-02b1-48f4-8048-b24619ddc058");
 
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as i32;

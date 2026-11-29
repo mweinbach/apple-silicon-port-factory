@@ -444,6 +444,9 @@ unsafe fn try_builtin_dll_get_class_object(
         super::wuapi::DllGetClassObject,
         super::qmgr::DllGetClassObject,
         super::qmgrprxy::DllGetClassObject,
+        super::comcat::DllGetClassObject,
+        super::uianimation::DllGetClassObject,
+        super::uiribbon::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -607,6 +610,9 @@ pub unsafe extern "win64" fn CoCreateInstance(
                 return CLASS_E_NOAGGREGATION;
             }
             return super::wintypes::MetaDataGetDispenser(clsid, iid, out);
+        }
+        if c == super::comctl32_v6::CLSID_ImageList {
+            return super::comctl32_v6::ImageList_CoCreateInstance(&c, outer, &i, out);
         }
     }
     // 3b. Built-in in-process COM server DLLs exposing DllGetClassObject.
@@ -1237,6 +1243,7 @@ unsafe fn is_registered_com_class(clsid: &[u8; 16]) -> bool {
         || super::xapofx1_5::is_xapofx_com_clsid(&clsid_g)
         || clsid_g == super::wintypes::CLSID_CorMetaDataDispenser
         || clsid_g == super::wintypes::CLSID_CorMetaDataDispenserRuntime
+        || clsid_g == super::comctl32_v6::CLSID_ImageList
     {
         return true;
     }
@@ -7698,6 +7705,48 @@ mod tests {
             assert_eq!(hr_psfb, S_OK, "CoGetClassObject(CLSID_PSFactoryBuffer, IPSFactoryBuffer) failed: 0x{:08x}", hr_psfb as u32);
             assert!(!psfb.is_null());
             com_call_release(psfb);
+        }
+    }
+
+    #[test]
+    fn wave4_ui_win32u_controls_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_ImageList", crate::com::guid("7c476ba2-02b1-48f4-8048-b24619ddc058").to_bytes()),
+                ("CLSID_StdComponentCategoriesMgr", crate::com::guid("0002e005-0000-0000-c000-000000000046").to_bytes()),
+                ("CLSID_UIAnimationManager", crate::com::guid("4c1fc63a-695c-47e8-a339-1a194be3d0b8").to_bytes()),
+                ("CLSID_UIAnimationTimer", crate::com::guid("bfcd4a0c-06b6-4384-b768-0daa792c380e").to_bytes()),
+                ("CLSID_UIAnimationTransitionLibrary", crate::com::guid("1d6322ad-aa85-4ef5-a828-86d71067d145").to_bytes()),
+                ("CLSID_UIAnimationTransitionFactory", crate::com::guid("8a9b1cdd-fcd7-419c-8b44-42fd17db1887").to_bytes()),
+                ("CLSID_UIRibbonFramework", crate::com::guid("926749fa-2615-4987-8845-c33e65f2b957").to_bytes()),
+                ("CLSID_UIRibbonImageFromBitmapFactory", crate::com::guid("0f7434b6-59b6-4250-999e-d168d6ae4293").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
         }
     }
 }

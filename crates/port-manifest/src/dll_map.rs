@@ -61,6 +61,11 @@ pub fn canonical_dll(dll: &str) -> String {
     if n.starts_with("ext-ms-win-profapi-") {
         return "profapi.dll".into();
     }
+    if n.starts_with("ext-ms-win-ntuser-uicontext-ext-")
+        || n.starts_with("ext-ms-win-gdi-dc-")
+    {
+        return "win32u.dll".into();
+    }
     if n.starts_with("ext-ms-win-") {
         return n;
     }
@@ -1006,6 +1011,11 @@ mod tests {
             assert_eq!(canonical_dll(canonical), canonical);
         }
         assert_eq!(canonical_dll("threadpoolwinrt.dll"), "threadpoolwinrt.dll");
+        assert_eq!(
+            canonical_dll("ext-ms-win-ntuser-uicontext-ext-l1-1-0.dll"),
+            "win32u.dll"
+        );
+        assert_eq!(canonical_dll("ext-ms-win-gdi-dc-l1-2-0.dll"), "win32u.dll");
 
         // DLLs that MUST keep their own names
         for own in [
