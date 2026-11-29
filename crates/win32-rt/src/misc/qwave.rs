@@ -348,18 +348,14 @@ pub unsafe extern "win64" fn QOSQueryFlow(
             TRUE
         }
         QOS_QUERY_OUTGOING_RATE => {
-            let needed = std::mem::size_of::<QosFlowrateOutgoing>() as ULONG;
+            // Per `qos2.h` / Microsoft Docs, `QOSQueryFlow(QOSQueryOutgoingRate)` outputs a `UINT64` rate in bps.
+            let needed = std::mem::size_of::<u64>() as ULONG;
             unsafe { std::ptr::write_unaligned(size, needed) };
             if buffer.is_null() || avail < needed {
                 crate::teb::set_last_error(ERROR_INSUFFICIENT_BUFFER);
                 return FALSE;
             }
-            let out = QosFlowrateOutgoing {
-                bandwidth: flow.outgoing_bandwidth,
-                shaping_behavior: flow.shaping_behavior,
-                reason: 0,
-            };
-            unsafe { std::ptr::write_unaligned(buffer as *mut QosFlowrateOutgoing, out) };
+            unsafe { std::ptr::write_unaligned(buffer as *mut u64, flow.outgoing_bandwidth) };
             TRUE
         }
         _ => {
@@ -475,24 +471,44 @@ pub unsafe extern "win64" fn QOSCancel(qos_handle: HANDLE, _overlapped: LPVOID) 
     TRUE
 }
 
+unsafe fn extract_client_ip_key(dest_addr: *const u8) -> Option<Vec<u8>> {
+    if dest_addr.is_null() {
+        return None;
+    }
+    let family = unsafe { std::ptr::read_unaligned(dest_addr as *const u16) };
+    match family {
+        2 => {
+            // AF_INET: 4-byte IPv4 address at offset 4..8 (ignore port & sin_zero padding)
+            let mut key = vec![2u8; 5];
+            unsafe { std::ptr::copy_nonoverlapping(dest_addr.add(4), key.as_mut_ptr().add(1), 4) };
+            Some(key)
+        }
+        23 => {
+            // AF_INET6: 16-byte IPv6 address at offset 8..24 (ignore port, flowinfo, scope_id)
+            let mut key = vec![23u8; 17];
+            unsafe { std::ptr::copy_nonoverlapping(dest_addr.add(8), key.as_mut_ptr().add(1), 16) };
+            Some(key)
+        }
+        _ => None,
+    }
+}
+
 pub unsafe extern "win64" fn QOSStartTrackingClient(
     qos_handle: HANDLE,
     dest_addr: *const u8,
     _flags: DWORD,
 ) -> BOOL {
-    if dest_addr.is_null() {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let mut addr_bytes = vec![0u8; 16];
-    unsafe { std::ptr::copy_nonoverlapping(dest_addr, addr_bytes.as_mut_ptr(), 16) };
     let mut map = qos_handles().lock().unwrap();
     let Some(state) = map.get_mut(&(qos_handle as usize)) else {
         crate::teb::set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    if !state.tracked_clients.contains(&addr_bytes) {
-        state.tracked_clients.push(addr_bytes);
+    let Some(addr_key) = (unsafe { extract_client_ip_key(dest_addr) }) else {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    if !state.tracked_clients.contains(&addr_key) {
+        state.tracked_clients.push(addr_key);
     }
     TRUE
 }
@@ -502,18 +518,16 @@ pub unsafe extern "win64" fn QOSStopTrackingClient(
     dest_addr: *const u8,
     _flags: DWORD,
 ) -> BOOL {
-    if dest_addr.is_null() {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let mut addr_bytes = vec![0u8; 16];
-    unsafe { std::ptr::copy_nonoverlapping(dest_addr, addr_bytes.as_mut_ptr(), 16) };
     let mut map = qos_handles().lock().unwrap();
     let Some(state) = map.get_mut(&(qos_handle as usize)) else {
         crate::teb::set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    state.tracked_clients.retain(|x| x != &addr_bytes);
+    let Some(addr_key) = (unsafe { extract_client_ip_key(dest_addr) }) else {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    state.tracked_clients.retain(|x| x != &addr_key);
     TRUE
 }
 
@@ -636,6 +650,35 @@ mod tests {
         );
         assert_eq!(enum_sz, 4);
         assert_eq!(enum_buf[0], flow_id);
+
+        let mut rate_bps: u64 = 0;
+        let mut rate_sz: ULONG = 8;
+        assert_eq!(
+            unsafe {
+                QOSQueryFlow(
+                    h,
+                    flow_id,
+                    QOS_QUERY_OUTGOING_RATE,
+                    &mut rate_sz,
+                    &mut rate_bps as *mut u64 as *mut u8,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            },
+            TRUE
+        );
+        assert_eq!(rate_sz, 8);
+        assert_eq!(rate_bps, 100_000_000);
+
+        // IPv6 tracking ignores port/flowinfo and preserves all 16 IPv6 address bytes.
+        let mut sa6_a = [0u8; 28];
+        sa6_a[0..2].copy_from_slice(&23u16.to_le_bytes());
+        sa6_a[2..4].copy_from_slice(&80u16.to_be_bytes());
+        sa6_a[8..24].copy_from_slice(&[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let mut sa6_b = sa6_a;
+        sa6_b[2..4].copy_from_slice(&443u16.to_be_bytes());
+        assert_eq!(unsafe { QOSStartTrackingClient(h, sa6_a.as_ptr(), 0) }, TRUE);
+        assert_eq!(unsafe { QOSStopTrackingClient(h, sa6_b.as_ptr(), 0) }, TRUE);
 
         assert_eq!(unsafe { QOSRemoveSocketFromFlow(h, 0, flow_id, 0) }, TRUE);
         assert_eq!(unsafe { QOSCloseHandle(h) }, TRUE);

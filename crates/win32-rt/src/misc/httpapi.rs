@@ -411,14 +411,18 @@ impl RequestQueueInner {
     }
 
     fn stop_all(&self) {
-        self.shutdown.store(true, Ordering::Release);
         {
-            let listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
-            for l in listeners.iter() {
-                l.stop.store(true, Ordering::Release);
-            }
+            // Hold `pending_new` while setting `shutdown` and notifying `cond` so
+            // `HttpReceiveHttpRequest` cannot observe `shutdown == false` and miss
+            // the wakeup before entering `cond.wait()`.
+            let _guard = self.pending_new.lock().unwrap_or_else(|e| e.into_inner());
+            self.shutdown.store(true, Ordering::Release);
+            self.cond.notify_all();
         }
-        self.cond.notify_all();
+        let listeners = self.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        for l in listeners.iter() {
+            l.stop.store(true, Ordering::Release);
+        }
     }
 
     fn add_prefix(self: &Arc<Self>, prefix: ParsedUrlPrefix) -> DWORD {
@@ -707,9 +711,13 @@ unsafe fn pack_request_into_buffer(
     let copy_body = (flags & HTTP_RECEIVE_REQUEST_FLAG_COPY_BODY) != 0 && !req.body.is_empty();
 
     let full_w = to_wide_z(&req.full_url);
-    let host_offset = req.full_url.find(&req.host).unwrap_or(0);
+    // `full_url` is always constructed as `{scheme}://{host}{abs_path}{query_string}`.
+    // Compute UTF-16 offsets directly from that layout rather than `find(&req.abs_path)`,
+    // which would match the first `/` in `http://` when `abs_path == "/"`.
+    let scheme_prefix_len = req.full_url.find("://").map(|i| i + 3).unwrap_or(0);
+    let host_u16_off = req.full_url[..scheme_prefix_len].encode_utf16().count();
     let host_w_len = req.host.encode_utf16().count();
-    let abs_w_off = req.full_url.find(&req.abs_path).unwrap_or(0);
+    let abs_u16_off = host_u16_off + host_w_len;
     let abs_w_len = req.abs_path.encode_utf16().count();
     let q_w_len = req.query_string.encode_utf16().count();
 
@@ -779,8 +787,6 @@ unsafe fn pack_request_into_buffer(
     }
     off += full_w.len() * 2;
 
-    let host_u16_off = req.full_url[..host_offset].encode_utf16().count();
-    let abs_u16_off = req.full_url[..abs_w_off].encode_utf16().count();
     let q_ptr = if q_w_len > 0 {
         p_full_w.add(abs_u16_off + abs_w_len) as *const u16
     } else {
@@ -942,6 +948,7 @@ unsafe fn collect_data_chunks(
     chunks: *const HttpDataChunk,
 ) -> Result<Vec<u8>, DWORD> {
     let mut out = Vec::new();
+    const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
     if count == 0 {
         return Ok(out);
     }
@@ -959,7 +966,11 @@ unsafe fn collect_data_chunks(
                         return Err(ERROR_INVALID_PARAMETER);
                     }
                     let start = out.len();
-                    out.resize(start + len, 0);
+                    let new_len = start
+                        .checked_add(len)
+                        .filter(|&n| n <= MAX_HTTP_BODY_BYTES)
+                        .ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+                    out.resize(new_len, 0);
                     std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr().add(start), len);
                 }
             }
@@ -970,6 +981,12 @@ unsafe fn collect_data_chunks(
                     let key = crate::strings::read_wide_len(name_ptr, name_len_bytes / 2);
                     let frags = queue.fragments.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(data) = frags.get(&key) {
+                        let new_len = out
+                            .len()
+                            .checked_add(data.len())
+                            .filter(|&n| n <= MAX_HTTP_BODY_BYTES)
+                            .ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+                        let _ = new_len;
                         out.extend_from_slice(data);
                     } else {
                         return Err(ERROR_FILE_NOT_FOUND);
@@ -977,25 +994,39 @@ unsafe fn collect_data_chunks(
                 }
             }
             HTTP_DATA_CHUNK_FROM_FILE_HANDLE => {
-                let offset = ch.field0;
-                let len = ch.field1;
+                use std::os::unix::fs::FileExt;
+                let mut cur_offset = ch.field0;
+                let req_len = ch.field1;
                 let file_handle = ch.field2 as HANDLE;
                 let Some(f) = crate::handles::get_as::<crate::kernel32::file::FileObj>(file_handle) else {
                     return Err(ERROR_INVALID_HANDLE);
                 };
-                let mut fclone = f.file();
-                use std::io::Seek;
-                if fclone.seek(std::io::SeekFrom::Start(offset)).is_err() {
-                    return Err(ERROR_INVALID_PARAMETER);
-                }
-                if len == u64::MAX {
-                    let _ = fclone.read_to_end(&mut out);
+                let file = f.file();
+                let mut remaining: usize = if req_len == u64::MAX {
+                    MAX_HTTP_BODY_BYTES.saturating_sub(out.len())
                 } else {
-                    let to_read = (len as usize).min(64 * 1024 * 1024);
-                    let start = out.len();
-                    out.resize(start + to_read, 0);
-                    let n = fclone.read(&mut out[start..]).unwrap_or(0);
-                    out.truncate(start + n);
+                    let cap_left = MAX_HTTP_BODY_BYTES.saturating_sub(out.len());
+                    if req_len > cap_left as u64 {
+                        return Err(ERROR_NOT_ENOUGH_MEMORY);
+                    }
+                    req_len as usize
+                };
+                let mut tmp = [0u8; 16384];
+                while remaining > 0 {
+                    let want = remaining.min(tmp.len());
+                    match file.read_at(&mut tmp[..want], cur_offset) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            out.extend_from_slice(&tmp[..n]);
+                            remaining -= n;
+                            cur_offset = match cur_offset.checked_add(n as u64) {
+                                Some(o) => o,
+                                None => break,
+                            };
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => return Err(ERROR_INVALID_PARAMETER),
+                    }
                 }
             }
             _ => return Err(ERROR_CALL_NOT_IMPLEMENTED),
@@ -1536,6 +1567,9 @@ pub unsafe extern "win64" fn HttpReceiveHttpRequest(
     p_bytes_received: *mut DWORD,
     p_overlapped: *mut OVERLAPPED,
 ) -> DWORD {
+    if p_request_buffer.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
     if (request_buffer_length as usize) < std::mem::size_of::<HttpRequestV1>() {
         return ERROR_INSUFFICIENT_BUFFER;
     }
@@ -1672,7 +1706,7 @@ pub unsafe extern "win64" fn HttpSendHttpResponse(
     req_queue_handle: HANDLE,
     request_id: ULONGLONG,
     flags: DWORD,
-    p_http_response: *const HttpResponseV2,
+    p_http_response: *const HttpResponseV1,
     _p_cache_policy: LPVOID,
     p_bytes_sent: *mut DWORD,
     reserved1: LPVOID,
@@ -1696,27 +1730,28 @@ pub unsafe extern "win64" fn HttpSendHttpResponse(
         return ERROR_INVALID_HANDLE;
     };
 
+    // Read only the 552-byte V1 prefix so V1 callers are never over-read by 16 bytes.
     let resp = std::ptr::read_unaligned(p_http_response);
-    let body = match collect_data_chunks(&q, resp.s.entity_chunk_count, resp.s.p_entity_chunks) {
+    let body = match collect_data_chunks(&q, resp.entity_chunk_count, resp.p_entity_chunks) {
         Ok(b) => b,
         Err(e) => return e,
     };
 
-    let reason = if resp.s.reason_length > 0 && !resp.s.p_reason.is_null() {
-        let mut v = vec![0u8; resp.s.reason_length as usize];
-        std::ptr::copy_nonoverlapping(resp.s.p_reason, v.as_mut_ptr(), v.len());
+    let reason = if resp.reason_length > 0 && !resp.p_reason.is_null() {
+        let mut v = vec![0u8; resp.reason_length as usize];
+        std::ptr::copy_nonoverlapping(resp.p_reason, v.as_mut_ptr(), v.len());
         String::from_utf8_lossy(&v).into_owned()
     } else {
         String::new()
     };
 
     let mut wire = Vec::<u8>::with_capacity(512 + body.len());
-    let status_line = format!("HTTP/1.1 {} {}\r\n", resp.s.status_code, reason);
+    let status_line = format!("HTTP/1.1 {} {}\r\n", resp.status_code, reason);
     wire.extend_from_slice(status_line.as_bytes());
 
     let more_data = (flags & HTTP_SEND_RESPONSE_FLAG_MORE_DATA) != 0;
     for (idx, hname) in RESPONSE_HEADER_NAMES.iter().enumerate() {
-        let kh = resp.s.headers.known_headers[idx];
+        let kh = resp.headers.known_headers[idx];
         if idx == HTTP_HEADER_DATE {
             let date_hdr = format!("Date: {}\r\n", format_http_date());
             wire.extend_from_slice(date_hdr.as_bytes());
@@ -1733,9 +1768,9 @@ pub unsafe extern "win64" fn HttpSendHttpResponse(
         }
     }
 
-    if resp.s.headers.unknown_header_count > 0 && !resp.s.headers.p_unknown_headers.is_null() {
-        for i in 0..resp.s.headers.unknown_header_count as usize {
-            let uh = std::ptr::read_unaligned(resp.s.headers.p_unknown_headers.add(i));
+    if resp.headers.unknown_header_count > 0 && !resp.headers.p_unknown_headers.is_null() {
+        for i in 0..resp.headers.unknown_header_count as usize {
+            let uh = std::ptr::read_unaligned(resp.headers.p_unknown_headers.add(i));
             if uh.name_length > 0 && !uh.p_name.is_null() {
                 let mut n = vec![0u8; uh.name_length as usize];
                 std::ptr::copy_nonoverlapping(uh.p_name, n.as_mut_ptr(), n.len());
@@ -1754,9 +1789,13 @@ pub unsafe extern "win64" fn HttpSendHttpResponse(
     wire.extend_from_slice(b"\r\n");
     wire.extend_from_slice(&body);
 
-    let mut active = q.active_responses.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut conn) = active.remove(&request_id) else {
-        return ERROR_CONNECTION_INVALID;
+    // Take ownership of the stream and drop `active_responses` mutex BEFORE blocking socket I/O.
+    let mut conn = {
+        let mut active = q.active_responses.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = active.remove(&request_id) else {
+            return ERROR_CONNECTION_INVALID;
+        };
+        c
     };
     if conn.stream.write_all(&wire).is_err() {
         return ERROR_CONNECTION_INVALID;
@@ -1764,7 +1803,10 @@ pub unsafe extern "win64" fn HttpSendHttpResponse(
     let _ = conn.stream.flush();
     conn.disconnect_after = (flags & HTTP_SEND_RESPONSE_FLAG_DISCONNECT) != 0;
     if more_data {
-        active.insert(request_id, conn);
+        q.active_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id, conn);
     }
     if !p_bytes_sent.is_null() {
         std::ptr::write_unaligned(p_bytes_sent, wire.len() as DWORD);
@@ -1806,16 +1848,22 @@ pub unsafe extern "win64" fn HttpSendResponseEntityBody(
         Ok(b) => b,
         Err(e) => return e,
     };
-    let mut active = q.active_responses.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut conn) = active.remove(&request_id) else {
-        return ERROR_CONNECTION_INVALID;
+    let mut conn = {
+        let mut active = q.active_responses.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(c) = active.remove(&request_id) else {
+            return ERROR_CONNECTION_INVALID;
+        };
+        c
     };
     if !body.is_empty() && conn.stream.write_all(&body).is_err() {
         return ERROR_CONNECTION_INVALID;
     }
     let _ = conn.stream.flush();
     if (flags & HTTP_SEND_RESPONSE_FLAG_MORE_DATA) != 0 {
-        active.insert(request_id, conn);
+        q.active_responses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id, conn);
     }
     if !p_bytes_sent.is_null() {
         std::ptr::write_unaligned(p_bytes_sent, body.len() as DWORD);
@@ -2101,7 +2149,7 @@ pub unsafe extern "win64" fn HttpWaitForDisconnectEx(
     req_queue_handle: HANDLE,
     connection_id: ULONGLONG,
     _reserved: DWORD,
-    overlapped: *mut OVERLAPPED,
+    _overlapped: *mut OVERLAPPED,
 ) -> DWORD {
     if connection_id == 0 {
         return ERROR_CONNECTION_INVALID;
@@ -2115,11 +2163,9 @@ pub unsafe extern "win64" fn HttpWaitForDisconnectEx(
     if q.is_none() {
         return ERROR_INVALID_HANDLE;
     }
-    if !overlapped.is_null() {
-        signal_overlapped_complete(overlapped, 0, 0);
-        return ERROR_SUCCESS;
-    }
-    ERROR_SUCCESS
+    // Async peer-disconnect notification is not yet tracked; fail honestly rather than
+    // spuriously completing and causing callers to tear down active connections.
+    ERROR_CALL_NOT_IMPLEMENTED
 }
 
 #[cfg(test)]
@@ -2212,12 +2258,12 @@ mod tests {
                 field1: payload.len() as u64,
                 field2: 0,
             };
-            let mut resp: HttpResponseV2 = std::mem::zeroed();
-            resp.s.status_code = 200;
-            resp.s.reason_length = reason.len() as u16;
-            resp.s.p_reason = reason.as_ptr();
-            resp.s.entity_chunk_count = 1;
-            resp.s.p_entity_chunks = &mut chunk;
+            let mut resp: HttpResponseV1 = std::mem::zeroed();
+            resp.status_code = 200;
+            resp.reason_length = reason.len() as u16;
+            resp.p_reason = reason.as_ptr();
+            resp.entity_chunk_count = 1;
+            resp.p_entity_chunks = &mut chunk;
 
             let mut sent = 0u32;
             assert_eq!(
@@ -2326,6 +2372,64 @@ mod tests {
             );
             assert_eq!(&rbuf[..rlen as usize], data);
             assert_eq!(HttpFlushResponseCache(q, frag_name.as_ptr(), 0, std::ptr::null_mut()), ERROR_SUCCESS);
+
+            // Null request buffer must fail up front without blocking/dequeuing.
+            let mut rcv = 0u32;
+            assert_eq!(
+                HttpReceiveHttpRequest(
+                    q,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    4096,
+                    &mut rcv,
+                    std::ptr::null_mut(),
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            // HttpWaitForDisconnect must not fake ERROR_SUCCESS.
+            assert_eq!(
+                HttpWaitForDisconnect(q, 1, std::ptr::null_mut()),
+                ERROR_CALL_NOT_IMPLEMENTED
+            );
+
+            // CookedUrl for `GET /?k=v` must locate abs_path after `http://{host}`, not inside `http://`.
+            let mut root_req = PendingHttpRequest {
+                request_id: 77,
+                connection_id: 88,
+                url_context: 0,
+                version: HttpVersion { major: 1, minor: 1 },
+                verb_id: 4,
+                verb_str: "GET".to_string(),
+                raw_url: "/?k=v".to_string(),
+                full_url: "http://127.0.0.1:8080/?k=v".to_string(),
+                host: "127.0.0.1:8080".to_string(),
+                abs_path: "/".to_string(),
+                query_string: "?k=v".to_string(),
+                known_headers: std::array::from_fn(|_| None),
+                unknown_headers: Vec::new(),
+                body: Vec::new(),
+                body_offset: 0,
+                total_bytes_received: 32,
+                local_addr: None,
+                remote_addr: None,
+                stream: None,
+            };
+            let mut packed = vec![0u8; 4096];
+            let written = pack_request_into_buffer(&mut root_req, 0, packed.as_mut_ptr(), packed.len()).unwrap();
+            assert!(written >= std::mem::size_of::<HttpRequestV2>());
+            let r2 = std::ptr::read_unaligned(packed.as_ptr() as *const HttpRequestV2);
+            let abs_s = crate::strings::read_wide_len(
+                r2.s.cooked_url.p_abs_path,
+                (r2.s.cooked_url.abs_path_length / 2) as usize,
+            );
+            let q_s = crate::strings::read_wide_len(
+                r2.s.cooked_url.p_query_string,
+                (r2.s.cooked_url.query_string_length / 2) as usize,
+            );
+            assert_eq!(abs_s, "/");
+            assert_eq!(q_s, "?k=v");
+
             assert_eq!(HttpCloseRequestQueue(q), ERROR_SUCCESS);
         }
     }

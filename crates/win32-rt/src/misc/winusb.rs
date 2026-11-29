@@ -42,7 +42,7 @@ struct UsbCommonDescriptor {
     b_descriptor_type: u8,
 }
 
-#[repr(C)]
+#[repr(C, packed)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UsbConfigurationDescriptor {
     b_length: u8,
@@ -54,6 +54,7 @@ struct UsbConfigurationDescriptor {
     bm_attributes: u8,
     max_power: u8,
 }
+const _: () = assert!(std::mem::size_of::<UsbConfigurationDescriptor>() == 9);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,7 +430,7 @@ pub unsafe extern "win64" fn WinUsb_GetDescriptor(
     buffer_length: ULONG,
     length_transferred: *mut ULONG,
 ) -> BOOL {
-    if length_transferred.is_null() {
+    if length_transferred.is_null() || (buffer.is_null() && buffer_length > 0) {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -444,7 +445,7 @@ pub unsafe extern "win64" fn WinUsb_GetDescriptor(
         return FALSE;
     };
     let copy_len = desc.len().min(buffer_length as usize);
-    if copy_len > 0 && !buffer.is_null() {
+    if copy_len > 0 {
         unsafe { std::ptr::copy_nonoverlapping(desc.as_ptr(), buffer, copy_len) };
     }
     unsafe { std::ptr::write_unaligned(length_transferred, copy_len as ULONG) };
@@ -833,6 +834,23 @@ mod tests {
         );
         assert_eq!(transferred, 4);
         assert_eq!(&desc_buf[..4], &[18, 1, 0x00, 0x02]);
+
+        // Null buffer with buffer_length > 0 must fail cleanly with ERROR_INVALID_PARAMETER.
+        assert_eq!(
+            unsafe {
+                WinUsb_GetDescriptor(
+                    handle,
+                    USB_DEVICE_DESCRIPTOR_TYPE,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    8,
+                    &mut transferred,
+                )
+            },
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
 
         assert_eq!(unsafe { WinUsb_Free(handle) }, TRUE);
     }

@@ -17,10 +17,11 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 const ERROR_SUCCESS: DWORD = 0;
 const ERROR_NOT_SUPPORTED: DWORD = 50;
 const ERROR_INVALID_PARAMETER: DWORD = 87;
+const ERROR_INVALID_SIZE: DWORD = 632;
 
 const RAS_MAX_ENTRY_NAME: usize = 256;
 
-// RASENTRYDLGW layout (`rasdlg.h`, `#pragma pack(push, 4)` from `ras.h`).
+// `rasdlg.h` structs under `#pragma pack(push, 4)` on Win64.
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
 struct RasEntryDlgW {
@@ -34,6 +35,8 @@ struct RasEntryDlgW {
     reserved: usize,
     reserved2: usize,
 }
+const _: () = assert!(std::mem::size_of::<RasEntryDlgW>() == 560);
+const _: () = assert!(std::mem::offset_of!(RasEntryDlgW, dw_error) == 540);
 
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
@@ -47,6 +50,81 @@ struct RasEntryDlgA {
     dw_error: DWORD,
     reserved: usize,
     reserved2: usize,
+}
+const _: () = assert!(std::mem::size_of::<RasEntryDlgA>() == 304);
+const _: () = assert!(std::mem::offset_of!(RasEntryDlgA, dw_error) == 284);
+
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct RasDialDlg {
+    dw_size: DWORD,
+    hwnd_owner: HWND,
+    dw_flags: DWORD,
+    x_dlg: i32,
+    y_dlg: i32,
+    dw_sub_entry: DWORD,
+    dw_error: DWORD,
+    reserved: usize,
+    reserved2: usize,
+}
+const _: () = assert!(std::mem::size_of::<RasDialDlg>() == 48);
+const _: () = assert!(std::mem::offset_of!(RasDialDlg, dw_error) == 28);
+
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct RasPbDlg {
+    dw_size: DWORD,
+    hwnd_owner: HWND,
+    dw_flags: DWORD,
+    x_dlg: i32,
+    y_dlg: i32,
+    dw_callback_id: usize,
+    p_callback: LPVOID,
+    dw_error: DWORD,
+    reserved: usize,
+    reserved2: usize,
+}
+const _: () = assert!(std::mem::size_of::<RasPbDlg>() == 60);
+const _: () = assert!(std::mem::offset_of!(RasPbDlg, dw_error) == 40);
+
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct RasMonitorDlg {
+    dw_size: DWORD,
+    hwnd_owner: HWND,
+    dw_flags: DWORD,
+    dw_start_page: DWORD,
+    x_dlg: i32,
+    y_dlg: i32,
+    dw_error: DWORD,
+    reserved: usize,
+    reserved2: usize,
+}
+const _: () = assert!(std::mem::size_of::<RasMonitorDlg>() == 48);
+const _: () = assert!(std::mem::offset_of!(RasMonitorDlg, dw_error) == 28);
+
+unsafe fn fail_dlg_with_dw_error(
+    lp_info: *mut c_void,
+    expected_size: usize,
+    dw_error_offset: usize,
+) -> BOOL {
+    if lp_info.is_null() {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let dw_size = unsafe { std::ptr::read_unaligned(lp_info as *const DWORD) } as usize;
+    if dw_size != expected_size {
+        crate::teb::set_last_error(ERROR_INVALID_SIZE);
+        return FALSE;
+    }
+    unsafe {
+        std::ptr::write_unaligned(
+            (lp_info as *mut u8).add(dw_error_offset) as *mut DWORD,
+            ERROR_NOT_SUPPORTED,
+        );
+    }
+    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
+    FALSE
 }
 
 #[derive(Default)]
@@ -70,15 +148,13 @@ pub unsafe extern "win64" fn RasEntryDlgW(
     _entry: *const u16,
     lp_info: *mut c_void,
 ) -> BOOL {
-    if lp_info.is_null() {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasEntryDlgW>(),
+            std::mem::offset_of!(RasEntryDlgW, dw_error),
+        )
     }
-    let mut info = unsafe { std::ptr::read_unaligned(lp_info as *const RasEntryDlgW) };
-    info.dw_error = ERROR_NOT_SUPPORTED;
-    unsafe { std::ptr::write_unaligned(lp_info as *mut RasEntryDlgW, info) };
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
 }
 
 pub unsafe extern "win64" fn RasEntryDlgA(
@@ -86,69 +162,97 @@ pub unsafe extern "win64" fn RasEntryDlgA(
     _entry: *const u8,
     lp_info: *mut c_void,
 ) -> BOOL {
-    if lp_info.is_null() {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasEntryDlgA>(),
+            std::mem::offset_of!(RasEntryDlgA, dw_error),
+        )
     }
-    let mut info = unsafe { std::ptr::read_unaligned(lp_info as *const RasEntryDlgA) };
-    info.dw_error = ERROR_NOT_SUPPORTED;
-    unsafe { std::ptr::write_unaligned(lp_info as *mut RasEntryDlgA, info) };
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
 }
 
 pub unsafe extern "win64" fn RasDialDlgA(
     _phonebook: *const u8,
     _entry: *const u8,
     _phone_number: *const u8,
-    _lp_info: *mut c_void,
+    lp_info: *mut c_void,
 ) -> BOOL {
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasDialDlg>(),
+            std::mem::offset_of!(RasDialDlg, dw_error),
+        )
+    }
 }
 
 pub unsafe extern "win64" fn RasDialDlgW(
     _phonebook: *const u16,
     _entry: *const u16,
     _phone_number: *const u16,
-    _lp_info: *mut c_void,
+    lp_info: *mut c_void,
 ) -> BOOL {
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasDialDlg>(),
+            std::mem::offset_of!(RasDialDlg, dw_error),
+        )
+    }
 }
 
 pub unsafe extern "win64" fn RasPhonebookDlgA(
     _phonebook: *const u8,
     _entry: *const u8,
-    _lp_info: *mut c_void,
+    lp_info: *mut c_void,
 ) -> BOOL {
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasPbDlg>(),
+            std::mem::offset_of!(RasPbDlg, dw_error),
+        )
+    }
 }
 
 pub unsafe extern "win64" fn RasPhonebookDlgW(
     _phonebook: *const u16,
     _entry: *const u16,
-    _lp_info: *mut c_void,
+    lp_info: *mut c_void,
 ) -> BOOL {
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasPbDlg>(),
+            std::mem::offset_of!(RasPbDlg, dw_error),
+        )
+    }
 }
 
 pub unsafe extern "win64" fn RasMonitorDlgA(
     _device_name: *const u8,
-    _lp_info: *mut c_void,
+    lp_info: *mut c_void,
 ) -> BOOL {
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasMonitorDlg>(),
+            std::mem::offset_of!(RasMonitorDlg, dw_error),
+        )
+    }
 }
 
 pub unsafe extern "win64" fn RasMonitorDlgW(
     _device_name: *const u16,
-    _lp_info: *mut c_void,
+    lp_info: *mut c_void,
 ) -> BOOL {
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasMonitorDlg>(),
+            std::mem::offset_of!(RasMonitorDlg, dw_error),
+        )
+    }
 }
 
 pub unsafe extern "win64" fn RasAutodialDisableDlgA(_hwnd: HWND) -> BOOL {
@@ -187,20 +291,30 @@ pub unsafe extern "win64" fn RouterEntryDlgA(
     _router: *const u8,
     _phonebook: *const u8,
     _entry: *const u8,
-    _lp_info: *mut c_void,
+    lp_info: *mut c_void,
 ) -> BOOL {
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasEntryDlgA>(),
+            std::mem::offset_of!(RasEntryDlgA, dw_error),
+        )
+    }
 }
 
 pub unsafe extern "win64" fn RouterEntryDlgW(
     _router: *const u16,
     _phonebook: *const u16,
     _entry: *const u16,
-    _lp_info: *mut c_void,
+    lp_info: *mut c_void,
 ) -> BOOL {
-    crate::teb::set_last_error(ERROR_NOT_SUPPORTED);
-    FALSE
+    unsafe {
+        fail_dlg_with_dw_error(
+            lp_info,
+            std::mem::size_of::<RasEntryDlgW>(),
+            std::mem::offset_of!(RasEntryDlgW, dw_error),
+        )
+    }
 }
 
 pub unsafe extern "win64" fn DwTerminalDlg(
@@ -432,6 +546,67 @@ mod tests {
         assert_eq!(ok, FALSE);
         let err = info.dw_error;
         assert_eq!(err, ERROR_NOT_SUPPORTED);
+
+        // Malformed dwSize must fail with ERROR_INVALID_SIZE without writing dw_error.
+        let mut bad_sz: DWORD = 8;
+        assert_eq!(
+            unsafe { RasEntryDlgW(std::ptr::null(), std::ptr::null(), &mut bad_sz as *mut DWORD as *mut c_void) },
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_SIZE);
+
+        // RasDialDlgW, RasPhonebookDlgW, RasMonitorDlgW must set dwError = ERROR_NOT_SUPPORTED.
+        let mut dial = RasDialDlg {
+            dw_size: std::mem::size_of::<RasDialDlg>() as DWORD,
+            hwnd_owner: std::ptr::null_mut(),
+            dw_flags: 0,
+            x_dlg: 0,
+            y_dlg: 0,
+            dw_sub_entry: 0,
+            dw_error: 0,
+            reserved: 0,
+            reserved2: 0,
+        };
+        assert_eq!(
+            unsafe { RasDialDlgW(std::ptr::null(), std::ptr::null(), std::ptr::null(), &mut dial as *mut _ as *mut c_void) },
+            FALSE
+        );
+        assert_eq!({ dial.dw_error }, ERROR_NOT_SUPPORTED);
+
+        let mut pb = RasPbDlg {
+            dw_size: std::mem::size_of::<RasPbDlg>() as DWORD,
+            hwnd_owner: std::ptr::null_mut(),
+            dw_flags: 0,
+            x_dlg: 0,
+            y_dlg: 0,
+            dw_callback_id: 0,
+            p_callback: std::ptr::null_mut(),
+            dw_error: 0,
+            reserved: 0,
+            reserved2: 0,
+        };
+        assert_eq!(
+            unsafe { RasPhonebookDlgW(std::ptr::null(), std::ptr::null(), &mut pb as *mut _ as *mut c_void) },
+            FALSE
+        );
+        assert_eq!({ pb.dw_error }, ERROR_NOT_SUPPORTED);
+
+        let mut mon = RasMonitorDlg {
+            dw_size: std::mem::size_of::<RasMonitorDlg>() as DWORD,
+            hwnd_owner: std::ptr::null_mut(),
+            dw_flags: 0,
+            dw_start_page: 0,
+            x_dlg: 0,
+            y_dlg: 0,
+            dw_error: 0,
+            reserved: 0,
+            reserved2: 0,
+        };
+        assert_eq!(
+            unsafe { RasMonitorDlgW(std::ptr::null(), &mut mon as *mut _ as *mut c_void) },
+            FALSE
+        );
+        assert_eq!({ mon.dw_error }, ERROR_NOT_SUPPORTED);
     }
 
     #[test]

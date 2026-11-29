@@ -168,6 +168,8 @@ fn pac_is_in_net(host: &str, pattern: &str, mask: &str) -> bool {
 // Lightweight PAC FindProxyForURL(url, host) evaluator
 // ---------------------------------------------------------------------------
 
+const MAX_PAC_DEPTH: usize = 64;
+
 fn strip_js_comments(src: &str) -> String {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -176,16 +178,25 @@ fn strip_js_comments(src: &str) -> String {
     while i < bytes.len() {
         let b = bytes[i];
         if let Some(q) = in_quote {
-            out.push(b as char);
             if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
-                i += 2;
+                out.push('\\');
+                if let Some(next_ch) = src.get(i + 1..).and_then(|s| s.chars().next()) {
+                    out.push(next_ch);
+                    i += 1 + next_ch.len_utf8();
+                } else {
+                    i += 1;
+                }
                 continue;
             }
-            if b == q {
-                in_quote = None;
+            if let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) {
+                out.push(ch);
+                if b == q {
+                    in_quote = None;
+                }
+                i += ch.len_utf8();
+            } else {
+                break;
             }
-            i += 1;
             continue;
         }
         if b == b'"' || b == b'\'' {
@@ -208,7 +219,7 @@ fn strip_js_comments(src: &str) -> String {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        if let Some(ch) = src[i..].chars().next() {
+        if let Some(ch) = src.get(i..).and_then(|s| s.chars().next()) {
             out.push(ch);
             i += ch.len_utf8();
         } else {
@@ -229,7 +240,10 @@ fn unquote_js_string(s: &str) -> Option<String> {
     }
 }
 
-fn eval_str_expr(expr: &str, url: &str, host: &str) -> Option<String> {
+fn eval_str_expr(expr: &str, url: &str, host: &str, depth: usize) -> Option<String> {
+    if depth >= MAX_PAC_DEPTH {
+        return None;
+    }
     let t = expr.trim();
     if let Some(s) = unquote_js_string(t) {
         return Some(s);
@@ -244,7 +258,7 @@ fn eval_str_expr(expr: &str, url: &str, host: &str) -> Option<String> {
         return Some(pac_my_ip_address());
     }
     if let Some(inner) = t.strip_prefix("dnsResolve(").and_then(|r| r.strip_suffix(')')) {
-        let h = eval_str_expr(inner, url, host)?;
+        let h = eval_str_expr(inner, url, host, depth + 1)?;
         return pac_dns_resolve(&h);
     }
     None
@@ -321,21 +335,24 @@ fn split_top_level_op<'a>(expr: &'a str, op: &str) -> Option<(&'a str, &'a str)>
     None
 }
 
-fn eval_bool_expr(expr: &str, url: &str, host: &str) -> bool {
+fn eval_bool_expr(expr: &str, url: &str, host: &str, depth: usize) -> bool {
+    if depth >= MAX_PAC_DEPTH {
+        return false;
+    }
     let t = expr.trim();
     if t.is_empty() {
         return false;
     }
     if t.starts_with('(') && t.ends_with(')') {
         // Check matching outer parens.
-        let mut depth = 0i32;
+        let mut paren_depth = 0i32;
         let mut wraps_all = true;
         for (idx, ch) in t.char_indices() {
             match ch {
-                '(' => depth += 1,
+                '(' => paren_depth += 1,
                 ')' => {
-                    depth -= 1;
-                    if depth == 0 && idx + 1 < t.len() {
+                    paren_depth -= 1;
+                    if paren_depth == 0 && idx + 1 < t.len() {
                         wraps_all = false;
                         break;
                     }
@@ -344,29 +361,55 @@ fn eval_bool_expr(expr: &str, url: &str, host: &str) -> bool {
             }
         }
         if wraps_all {
-            return eval_bool_expr(&t[1..t.len() - 1], url, host);
+            return eval_bool_expr(&t[1..t.len() - 1], url, host, depth + 1);
         }
     }
     if let Some((lhs, rhs)) = split_top_level_op(t, "||") {
-        return eval_bool_expr(lhs, url, host) || eval_bool_expr(rhs, url, host);
+        return eval_bool_expr(lhs, url, host, depth + 1)
+            || eval_bool_expr(rhs, url, host, depth + 1);
     }
     if let Some((lhs, rhs)) = split_top_level_op(t, "&&") {
-        return eval_bool_expr(lhs, url, host) && eval_bool_expr(rhs, url, host);
+        return eval_bool_expr(lhs, url, host, depth + 1)
+            && eval_bool_expr(rhs, url, host, depth + 1);
     }
     if let Some(rest) = t.strip_prefix('!') {
-        return !eval_bool_expr(rest, url, host);
+        return !eval_bool_expr(rest, url, host, depth + 1);
     }
     if let Some((lhs, rhs)) = split_top_level_op(t, "===") {
-        return eval_str_expr(lhs, url, host) == eval_str_expr(rhs, url, host);
+        return matches!(
+            (
+                eval_str_expr(lhs, url, host, depth + 1),
+                eval_str_expr(rhs, url, host, depth + 1),
+            ),
+            (Some(a), Some(b)) if a == b
+        );
     }
     if let Some((lhs, rhs)) = split_top_level_op(t, "!==") {
-        return eval_str_expr(lhs, url, host) != eval_str_expr(rhs, url, host);
+        return matches!(
+            (
+                eval_str_expr(lhs, url, host, depth + 1),
+                eval_str_expr(rhs, url, host, depth + 1),
+            ),
+            (Some(a), Some(b)) if a != b
+        );
     }
     if let Some((lhs, rhs)) = split_top_level_op(t, "==") {
-        return eval_str_expr(lhs, url, host) == eval_str_expr(rhs, url, host);
+        return matches!(
+            (
+                eval_str_expr(lhs, url, host, depth + 1),
+                eval_str_expr(rhs, url, host, depth + 1),
+            ),
+            (Some(a), Some(b)) if a == b
+        );
     }
     if let Some((lhs, rhs)) = split_top_level_op(t, "!=") {
-        return eval_str_expr(lhs, url, host) != eval_str_expr(rhs, url, host);
+        return matches!(
+            (
+                eval_str_expr(lhs, url, host, depth + 1),
+                eval_str_expr(rhs, url, host, depth + 1),
+            ),
+            (Some(a), Some(b)) if a != b
+        );
     }
     if t == "true" {
         return true;
@@ -380,49 +423,49 @@ fn eval_bool_expr(expr: &str, url: &str, host: &str) -> bool {
             let args = split_top_level_args(&t[paren + 1..t.len() - 1]);
             match fname {
                 "isPlainHostName" if args.len() == 1 => {
-                    return eval_str_expr(&args[0], url, host)
+                    return eval_str_expr(&args[0], url, host, depth + 1)
                         .is_some_and(|h| pac_is_plain_host_name(&h));
                 }
                 "dnsDomainIs" if args.len() == 2 => {
                     if let (Some(h), Some(d)) = (
-                        eval_str_expr(&args[0], url, host),
-                        eval_str_expr(&args[1], url, host),
+                        eval_str_expr(&args[0], url, host, depth + 1),
+                        eval_str_expr(&args[1], url, host, depth + 1),
                     ) {
                         return pac_dns_domain_is(&h, &d);
                     }
                 }
                 "localHostOrDomainIs" if args.len() == 2 => {
                     if let (Some(h), Some(hd)) = (
-                        eval_str_expr(&args[0], url, host),
-                        eval_str_expr(&args[1], url, host),
+                        eval_str_expr(&args[0], url, host, depth + 1),
+                        eval_str_expr(&args[1], url, host, depth + 1),
                     ) {
                         return pac_local_host_or_domain_is(&h, &hd);
                     }
                 }
                 "shExpMatch" if args.len() == 2 => {
                     if let (Some(s), Some(p)) = (
-                        eval_str_expr(&args[0], url, host),
-                        eval_str_expr(&args[1], url, host),
+                        eval_str_expr(&args[0], url, host, depth + 1),
+                        eval_str_expr(&args[1], url, host, depth + 1),
                     ) {
                         return pac_sh_exp_match(&s, &p);
                     }
                 }
                 "isInNet" if args.len() == 3 => {
                     if let (Some(h), Some(p), Some(m)) = (
-                        eval_str_expr(&args[0], url, host),
-                        eval_str_expr(&args[1], url, host),
-                        eval_str_expr(&args[2], url, host),
+                        eval_str_expr(&args[0], url, host, depth + 1),
+                        eval_str_expr(&args[1], url, host, depth + 1),
+                        eval_str_expr(&args[2], url, host, depth + 1),
                     ) {
                         return pac_is_in_net(&h, &p, &m);
                     }
                 }
                 "isResolvable" if args.len() == 1 => {
-                    return eval_str_expr(&args[0], url, host)
+                    return eval_str_expr(&args[0], url, host, depth + 1)
                         .and_then(|h| pac_dns_resolve(&h))
                         .is_some();
                 }
                 "dnsDomainLevels" if args.len() == 1 => {
-                    return eval_str_expr(&args[0], url, host)
+                    return eval_str_expr(&args[0], url, host, depth + 1)
                         .is_some_and(|h| pac_dns_domain_levels(&h) > 0);
                 }
                 _ => {}
@@ -495,7 +538,59 @@ fn find_top_level_semi(s: &str) -> Option<usize> {
     None
 }
 
-fn eval_pac_block(block: &str, url: &str, host: &str) -> Option<String> {
+/// Scan a single statement (`{ ... }`, `if (...) <stmt> [else <stmt>]`, or `;`-terminated)
+/// returning `(body_slice_to_eval, next_pos_in_block)`.
+fn scan_pac_stmt(block: &str, start: usize, depth: usize) -> Option<(&str, usize)> {
+    if depth >= MAX_PAC_DEPTH {
+        return None;
+    }
+    let bytes = block.as_bytes();
+    let mut p = start;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+    }
+    if p >= bytes.len() {
+        return None;
+    }
+    if bytes[p] == b'{' {
+        let end = find_matching_delim(block, p, b'{', b'}')?;
+        return Some((block.get(p + 1..end)?, end + 1));
+    }
+    let rest = block.get(p..)?;
+    if rest.starts_with("if")
+        && rest
+            .as_bytes()
+            .get(2)
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+    {
+        let cond_rel = rest.find('(')?;
+        let cond_end = find_matching_delim(block, p + cond_rel, b'(', b')')?;
+        let (_, mut end) = scan_pac_stmt(block, cond_end + 1, depth + 1)?;
+        let mut probe = end;
+        while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
+            probe += 1;
+        }
+        if block.get(probe..).is_some_and(|r| {
+            r.starts_with("else")
+                && r.as_bytes()
+                    .get(4)
+                    .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+        }) {
+            let (_, else_end) = scan_pac_stmt(block, probe + 4, depth + 1)?;
+            end = else_end;
+        }
+        return Some((block.get(p..end)?, end));
+    }
+    let semi = find_top_level_semi(rest)
+        .map(|r| p + r)
+        .unwrap_or(bytes.len());
+    Some((block.get(p..semi)?, (semi + 1).min(bytes.len())))
+}
+
+fn eval_pac_block(block: &str, url: &str, host: &str, depth: usize) -> Option<String> {
+    if depth >= MAX_PAC_DEPTH {
+        return None;
+    }
     let mut pos = 0usize;
     let bytes = block.as_bytes();
     while pos < bytes.len() {
@@ -516,20 +611,8 @@ fn eval_pac_block(block: &str, url: &str, host: &str) -> Option<String> {
             let cond_start = pos + cond_rel;
             let cond_end = find_matching_delim(block, cond_start, b'(', b')')?;
             let cond_str = block.get(cond_start + 1..cond_end)?;
-            let cond_val = eval_bool_expr(cond_str, url, host);
-            let mut body_pos = cond_end + 1;
-            while body_pos < bytes.len() && bytes[body_pos].is_ascii_whitespace() {
-                body_pos += 1;
-            }
-            let (then_block, after_then) = if bytes.get(body_pos) == Some(&b'{') {
-                let b_end = find_matching_delim(block, body_pos, b'{', b'}')?;
-                (block.get(body_pos + 1..b_end)?, b_end + 1)
-            } else {
-                let semi = find_top_level_semi(block.get(body_pos..)?)
-                    .map(|r| body_pos + r)
-                    .unwrap_or(bytes.len());
-                (block.get(body_pos..semi)?, (semi + 1).min(bytes.len()))
-            };
+            let cond_val = eval_bool_expr(cond_str, url, host, depth + 1);
+            let (then_block, after_then) = scan_pac_stmt(block, cond_end + 1, depth + 1)?;
 
             let mut next_pos = after_then;
             let mut else_block: Option<&str> = None;
@@ -537,38 +620,23 @@ fn eval_pac_block(block: &str, url: &str, host: &str) -> Option<String> {
             while probe < bytes.len() && bytes[probe].is_ascii_whitespace() {
                 probe += 1;
             }
-            if block
-                .get(probe..)
-                .is_some_and(|r| {
-                    r.starts_with("else")
-                        && r.as_bytes()
-                            .get(4)
-                            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
-                })
-            {
-                let mut epos = probe + 4;
-                while epos < bytes.len() && bytes[epos].is_ascii_whitespace() {
-                    epos += 1;
-                }
-                if bytes.get(epos) == Some(&b'{') {
-                    let e_end = find_matching_delim(block, epos, b'{', b'}')?;
-                    else_block = block.get(epos + 1..e_end);
-                    next_pos = e_end + 1;
-                } else {
-                    let semi = find_top_level_semi(block.get(epos..)?)
-                        .map(|r| epos + r)
-                        .unwrap_or(bytes.len());
-                    else_block = block.get(epos..semi);
-                    next_pos = (semi + 1).min(bytes.len());
-                }
+            if block.get(probe..).is_some_and(|r| {
+                r.starts_with("else")
+                    && r.as_bytes()
+                        .get(4)
+                        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+            }) {
+                let (eb, e_end) = scan_pac_stmt(block, probe + 4, depth + 1)?;
+                else_block = Some(eb);
+                next_pos = e_end;
             }
 
             if cond_val {
-                if let Some(res) = eval_pac_block(then_block, url, host) {
+                if let Some(res) = eval_pac_block(then_block, url, host, depth + 1) {
                     return Some(res);
                 }
             } else if let Some(eb) = else_block {
-                if let Some(res) = eval_pac_block(eb, url, host) {
+                if let Some(res) = eval_pac_block(eb, url, host, depth + 1) {
                     return Some(res);
                 }
             }
@@ -583,7 +651,7 @@ fn eval_pac_block(block: &str, url: &str, host: &str) -> Option<String> {
         {
             let semi = find_top_level_semi(rest).unwrap_or(rest.len());
             let expr = rest.get(6..semi)?.trim();
-            if let Some(val) = eval_str_expr(expr, url, host) {
+            if let Some(val) = eval_str_expr(expr, url, host, depth + 1) {
                 return Some(val);
             }
             pos += (semi + 1).min(rest.len());
@@ -606,7 +674,7 @@ fn evaluate_pac(script: &str, url: &str, host: &str) -> Option<String> {
     let body_open = fn_pos + brace_rel;
     let body_close = find_matching_delim(&clean, body_open, b'{', b'}')?;
     let body = clean.get(body_open + 1..body_close)?;
-    eval_pac_block(body, url, host)
+    eval_pac_block(body, url, host, 0)
 }
 
 fn load_pac_from_path(raw_path: &str) -> Option<String> {
@@ -907,5 +975,45 @@ mod tests {
             let mut buf = [0u8; 256];
             assert_eq!(DetectAutoProxyUrl(buf.as_mut_ptr(), 256, 0), FALSE);
         }
+    }
+
+    #[test]
+    fn pac_else_if_utf8_unknown_eq_and_recursion_depth() {
+        let pac = concat!(
+            "function FindProxyForURL(url, host) {\n",
+            "  if (unknownFn(host) == otherUnknown(host)) {\n",
+            "    return \"PROXY wrong:1\";\n",
+            "  } else if (host == \"café.local\") {\n",
+            "    return \"PROXY utf8.proxy:8080\";\n",
+            "  } else if (shExpMatch(host, \"*.mid\")) {\n",
+            "    return \"PROXY mid.proxy:8080\";\n",
+            "  } else {\n",
+            "    return \"DIRECT\";\n",
+            "  }\n",
+            "}\n"
+        );
+        assert_eq!(
+            evaluate_pac(pac, "http://café.local/", "café.local").as_deref(),
+            Some("PROXY utf8.proxy:8080")
+        );
+        assert_eq!(
+            evaluate_pac(pac, "http://a.mid/", "a.mid").as_deref(),
+            Some("PROXY mid.proxy:8080")
+        );
+        assert_eq!(
+            evaluate_pac(pac, "http://other.test/", "other.test").as_deref(),
+            Some("DIRECT")
+        );
+
+        // Deeply nested expression must not overflow the host stack.
+        let deep = format!(
+            "function FindProxyForURL(url, host) {{ if ({}true{}) return \"DIRECT\"; return \"PROXY safe:80\"; }}",
+            "(".repeat(256),
+            ")".repeat(256),
+        );
+        assert_eq!(
+            evaluate_pac(&deep, "http://x/", "x").as_deref(),
+            Some("PROXY safe:80")
+        );
     }
 }

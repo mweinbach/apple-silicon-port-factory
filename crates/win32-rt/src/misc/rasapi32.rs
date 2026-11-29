@@ -110,19 +110,43 @@ struct RasDevInfoW {
     sz_device_name: [u16; RAS_MAX_DEVICE_NAME + 1],
 }
 
-#[repr(C, packed(4))]
-#[derive(Clone, Copy)]
-struct RasEntryNameA {
-    dw_size: DWORD,
-    sz_entry_name: [u8; RAS_MAX_ENTRY_NAME + 1],
-}
+const MAX_PATH: usize = 260;
 
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
-struct RasEntryNameW {
+struct RasEntryNameV1A {
+    dw_size: DWORD,
+    sz_entry_name: [u8; RAS_MAX_ENTRY_NAME + 1],
+}
+const _: () = assert!(std::mem::size_of::<RasEntryNameV1A>() == 264);
+
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct RasEntryNameV2A {
+    dw_size: DWORD,
+    sz_entry_name: [u8; RAS_MAX_ENTRY_NAME + 1],
+    dw_flags: DWORD,
+    sz_phonebook_path: [u8; MAX_PATH + 1],
+}
+const _: () = assert!(std::mem::size_of::<RasEntryNameV2A>() == 532);
+
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct RasEntryNameV1W {
     dw_size: DWORD,
     sz_entry_name: [u16; RAS_MAX_ENTRY_NAME + 1],
 }
+const _: () = assert!(std::mem::size_of::<RasEntryNameV1W>() == 520);
+
+#[repr(C, packed(4))]
+#[derive(Clone, Copy)]
+struct RasEntryNameV2W {
+    dw_size: DWORD,
+    sz_entry_name: [u16; RAS_MAX_ENTRY_NAME + 1],
+    dw_flags: DWORD,
+    sz_phonebook_path: [u16; MAX_PATH + 1],
+}
+const _: () = assert!(std::mem::size_of::<RasEntryNameV2W>() == 1048);
 
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
@@ -144,9 +168,13 @@ struct RasConnStatusW {
     sz_device_name: [u16; RAS_MAX_DEVICE_NAME + 1],
 }
 
+// RASDIALPARAMSA versions under `#pragma pack(push, 4)` on Win64:
+// - V1 (NT4):   1052 bytes (through szDomain)
+// - V2 (Win2k): 1064 bytes (+ dwSubEntry: DWORD + dwCallbackId: ULONG_PTR)
+// - V3 (Vista): 1068 bytes (+ dwIfIndex: DWORD)
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
-struct RasDialParamsA {
+struct RasDialParamsV1A {
     dw_size: DWORD,
     sz_entry_name: [u8; RAS_MAX_ENTRY_NAME + 1],
     sz_phone_number: [u8; RAS_MAX_PHONE_NUMBER + 1],
@@ -154,13 +182,19 @@ struct RasDialParamsA {
     sz_user_name: [u8; UNLEN + 1],
     sz_password: [u8; PWLEN + 1],
     sz_domain: [u8; DNLEN + 1],
-    dw_sub_entry: DWORD,
-    dw_callback_id: DWORD,
 }
+const _: () = assert!(std::mem::size_of::<RasDialParamsV1A>() == 1052);
+const RAS_DIAL_PARAMS_A_V1: DWORD = std::mem::size_of::<RasDialParamsV1A>() as DWORD;
+const RAS_DIAL_PARAMS_A_V2: DWORD = 1064;
+const RAS_DIAL_PARAMS_A_V3: DWORD = 1068;
 
+// RASDIALPARAMSW versions under `#pragma pack(push, 4)` on Win64:
+// - V1 (NT4):   2096 bytes
+// - V2 (Win2k): 2108 bytes (+ dwSubEntry: DWORD + dwCallbackId: ULONG_PTR)
+// - V3 (Vista): 2112 bytes (+ dwIfIndex: DWORD)
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
-struct RasDialParamsW {
+struct RasDialParamsV1W {
     dw_size: DWORD,
     sz_entry_name: [u16; RAS_MAX_ENTRY_NAME + 1],
     sz_phone_number: [u16; RAS_MAX_PHONE_NUMBER + 1],
@@ -168,9 +202,11 @@ struct RasDialParamsW {
     sz_user_name: [u16; UNLEN + 1],
     sz_password: [u16; PWLEN + 1],
     sz_domain: [u16; DNLEN + 1],
-    dw_sub_entry: DWORD,
-    dw_callback_id: DWORD,
 }
+const _: () = assert!(std::mem::size_of::<RasDialParamsV1W>() == 2096);
+const RAS_DIAL_PARAMS_W_V1: DWORD = std::mem::size_of::<RasDialParamsV1W>() as DWORD;
+const RAS_DIAL_PARAMS_W_V2: DWORD = 2108;
+const RAS_DIAL_PARAMS_W_V3: DWORD = 2112;
 
 #[repr(C, packed(4))]
 #[derive(Clone, Copy)]
@@ -673,7 +709,22 @@ pub unsafe extern "win64" fn RasEnumEntriesA(
     if lpcb.is_null() || lpc_entries.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let pbk = unsafe { read_ansi_opt(phonebook) }.unwrap_or_default().to_ascii_lowercase();
+    let v1_sz = std::mem::size_of::<RasEntryNameV1A>() as DWORD;
+    let v2_sz = std::mem::size_of::<RasEntryNameV2A>() as DWORD;
+    let avail = unsafe { std::ptr::read_unaligned(lpcb) };
+    let elem_size = if !entries_out.is_null() && avail >= 4 {
+        let caller_sz = unsafe { std::ptr::read_unaligned(entries_out as *const DWORD) };
+        if caller_sz == v1_sz || caller_sz == v2_sz {
+            caller_sz
+        } else {
+            return ERROR_INVALID_SIZE;
+        }
+    } else {
+        v2_sz
+    };
+
+    let pbk_raw = unsafe { read_ansi_opt(phonebook) }.unwrap_or_default();
+    let pbk = pbk_raw.to_ascii_lowercase();
     let names: Vec<String> = {
         let st = ras_state().lock().unwrap();
         st.entries
@@ -690,23 +741,35 @@ pub unsafe extern "win64" fn RasEnumEntriesA(
         }
         return ERROR_SUCCESS;
     }
-    let elem_size = std::mem::size_of::<RasEntryNameA>() as DWORD;
-    let needed = elem_size * count;
-    let avail = unsafe { std::ptr::read_unaligned(lpcb) };
+    let Some(needed) = elem_size.checked_mul(count) else {
+        return ERROR_INVALID_PARAMETER;
+    };
     unsafe { std::ptr::write_unaligned(lpc_entries, count) };
     if entries_out.is_null() || avail < needed {
         unsafe { std::ptr::write_unaligned(lpcb, needed) };
         return ERROR_BUFFER_TOO_SMALL;
     }
     for (idx, name) in names.iter().enumerate() {
-        let mut rec = RasEntryNameA {
-            dw_size: elem_size,
-            sz_entry_name: [0; RAS_MAX_ENTRY_NAME + 1],
-        };
-        write_fixed_ansi(&mut rec.sz_entry_name, name);
         unsafe {
-            let dst = (entries_out as *mut u8).add(idx * elem_size as usize) as *mut RasEntryNameA;
-            std::ptr::write_unaligned(dst, rec);
+            let dst = (entries_out as *mut u8).add(idx * elem_size as usize);
+            if elem_size == v2_sz {
+                let mut rec = RasEntryNameV2A {
+                    dw_size: v2_sz,
+                    sz_entry_name: [0; RAS_MAX_ENTRY_NAME + 1],
+                    dw_flags: 0,
+                    sz_phonebook_path: [0; MAX_PATH + 1],
+                };
+                write_fixed_ansi(&mut rec.sz_entry_name, name);
+                write_fixed_ansi(&mut rec.sz_phonebook_path, &pbk_raw);
+                std::ptr::write_unaligned(dst as *mut RasEntryNameV2A, rec);
+            } else {
+                let mut rec = RasEntryNameV1A {
+                    dw_size: v1_sz,
+                    sz_entry_name: [0; RAS_MAX_ENTRY_NAME + 1],
+                };
+                write_fixed_ansi(&mut rec.sz_entry_name, name);
+                std::ptr::write_unaligned(dst as *mut RasEntryNameV1A, rec);
+            }
         }
     }
     unsafe { std::ptr::write_unaligned(lpcb, needed) };
@@ -723,7 +786,22 @@ pub unsafe extern "win64" fn RasEnumEntriesW(
     if lpcb.is_null() || lpc_entries.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let pbk = unsafe { read_wide_opt(phonebook) }.unwrap_or_default().to_ascii_lowercase();
+    let v1_sz = std::mem::size_of::<RasEntryNameV1W>() as DWORD;
+    let v2_sz = std::mem::size_of::<RasEntryNameV2W>() as DWORD;
+    let avail = unsafe { std::ptr::read_unaligned(lpcb) };
+    let elem_size = if !entries_out.is_null() && avail >= 4 {
+        let caller_sz = unsafe { std::ptr::read_unaligned(entries_out as *const DWORD) };
+        if caller_sz == v1_sz || caller_sz == v2_sz {
+            caller_sz
+        } else {
+            return ERROR_INVALID_SIZE;
+        }
+    } else {
+        v2_sz
+    };
+
+    let pbk_raw = unsafe { read_wide_opt(phonebook) }.unwrap_or_default();
+    let pbk = pbk_raw.to_ascii_lowercase();
     let names: Vec<String> = {
         let st = ras_state().lock().unwrap();
         st.entries
@@ -740,23 +818,35 @@ pub unsafe extern "win64" fn RasEnumEntriesW(
         }
         return ERROR_SUCCESS;
     }
-    let elem_size = std::mem::size_of::<RasEntryNameW>() as DWORD;
-    let needed = elem_size * count;
-    let avail = unsafe { std::ptr::read_unaligned(lpcb) };
+    let Some(needed) = elem_size.checked_mul(count) else {
+        return ERROR_INVALID_PARAMETER;
+    };
     unsafe { std::ptr::write_unaligned(lpc_entries, count) };
     if entries_out.is_null() || avail < needed {
         unsafe { std::ptr::write_unaligned(lpcb, needed) };
         return ERROR_BUFFER_TOO_SMALL;
     }
     for (idx, name) in names.iter().enumerate() {
-        let mut rec = RasEntryNameW {
-            dw_size: elem_size,
-            sz_entry_name: [0; RAS_MAX_ENTRY_NAME + 1],
-        };
-        write_fixed_wide(&mut rec.sz_entry_name, name);
         unsafe {
-            let dst = (entries_out as *mut u8).add(idx * elem_size as usize) as *mut RasEntryNameW;
-            std::ptr::write_unaligned(dst, rec);
+            let dst = (entries_out as *mut u8).add(idx * elem_size as usize);
+            if elem_size == v2_sz {
+                let mut rec = RasEntryNameV2W {
+                    dw_size: v2_sz,
+                    sz_entry_name: [0; RAS_MAX_ENTRY_NAME + 1],
+                    dw_flags: 0,
+                    sz_phonebook_path: [0; MAX_PATH + 1],
+                };
+                write_fixed_wide(&mut rec.sz_entry_name, name);
+                write_fixed_wide(&mut rec.sz_phonebook_path, &pbk_raw);
+                std::ptr::write_unaligned(dst as *mut RasEntryNameV2W, rec);
+            } else {
+                let mut rec = RasEntryNameV1W {
+                    dw_size: v1_sz,
+                    sz_entry_name: [0; RAS_MAX_ENTRY_NAME + 1],
+                };
+                write_fixed_wide(&mut rec.sz_entry_name, name);
+                std::ptr::write_unaligned(dst as *mut RasEntryNameV1W, rec);
+            }
         }
     }
     unsafe { std::ptr::write_unaligned(lpcb, needed) };
@@ -1057,7 +1147,14 @@ pub unsafe extern "win64" fn RasSetEntryDialParamsA(
     if params.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let rec_in = unsafe { std::ptr::read_unaligned(params as *const RasDialParamsA) };
+    let dw_size = unsafe { std::ptr::read_unaligned(params as *const DWORD) };
+    if dw_size != RAS_DIAL_PARAMS_A_V1
+        && dw_size != RAS_DIAL_PARAMS_A_V2
+        && dw_size != RAS_DIAL_PARAMS_A_V3
+    {
+        return ERROR_INVALID_SIZE;
+    }
+    let rec_in = unsafe { std::ptr::read_unaligned(params as *const RasDialParamsV1A) };
     let name = read_fixed_ansi(&rec_in.sz_entry_name);
     let key = pbk_key(unsafe { read_ansi_opt(phonebook) }, &name);
     let mut st = ras_state().lock().unwrap();
@@ -1087,7 +1184,14 @@ pub unsafe extern "win64" fn RasSetEntryDialParamsW(
     if params.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let rec_in = unsafe { std::ptr::read_unaligned(params as *const RasDialParamsW) };
+    let dw_size = unsafe { std::ptr::read_unaligned(params as *const DWORD) };
+    if dw_size != RAS_DIAL_PARAMS_W_V1
+        && dw_size != RAS_DIAL_PARAMS_W_V2
+        && dw_size != RAS_DIAL_PARAMS_W_V3
+    {
+        return ERROR_INVALID_SIZE;
+    }
+    let rec_in = unsafe { std::ptr::read_unaligned(params as *const RasDialParamsV1W) };
     let name = read_fixed_wide(&rec_in.sz_entry_name);
     let key = pbk_key(unsafe { read_wide_opt(phonebook) }, &name);
     let mut st = ras_state().lock().unwrap();
@@ -1117,7 +1221,14 @@ pub unsafe extern "win64" fn RasGetEntryDialParamsA(
     if params.is_null() || lpf_password.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let mut rec_io = unsafe { std::ptr::read_unaligned(params as *const RasDialParamsA) };
+    let dw_size = unsafe { std::ptr::read_unaligned(params as *const DWORD) };
+    if dw_size != RAS_DIAL_PARAMS_A_V1
+        && dw_size != RAS_DIAL_PARAMS_A_V2
+        && dw_size != RAS_DIAL_PARAMS_A_V3
+    {
+        return ERROR_INVALID_SIZE;
+    }
+    let mut rec_io = unsafe { std::ptr::read_unaligned(params as *const RasDialParamsV1A) };
     let name = read_fixed_ansi(&rec_io.sz_entry_name);
     let key = pbk_key(unsafe { read_ansi_opt(phonebook) }, &name);
     let st = ras_state().lock().unwrap();
@@ -1130,7 +1241,7 @@ pub unsafe extern "win64" fn RasGetEntryDialParamsA(
     write_fixed_ansi(&mut rec_io.sz_password, &e.password);
     write_fixed_ansi(&mut rec_io.sz_domain, &e.domain);
     unsafe {
-        std::ptr::write_unaligned(params as *mut RasDialParamsA, rec_io);
+        std::ptr::write_unaligned(params as *mut RasDialParamsV1A, rec_io);
         std::ptr::write_unaligned(lpf_password, if e.has_password { TRUE } else { FALSE });
     }
     ERROR_SUCCESS
@@ -1144,7 +1255,14 @@ pub unsafe extern "win64" fn RasGetEntryDialParamsW(
     if params.is_null() || lpf_password.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let mut rec_io = unsafe { std::ptr::read_unaligned(params as *const RasDialParamsW) };
+    let dw_size = unsafe { std::ptr::read_unaligned(params as *const DWORD) };
+    if dw_size != RAS_DIAL_PARAMS_W_V1
+        && dw_size != RAS_DIAL_PARAMS_W_V2
+        && dw_size != RAS_DIAL_PARAMS_W_V3
+    {
+        return ERROR_INVALID_SIZE;
+    }
+    let mut rec_io = unsafe { std::ptr::read_unaligned(params as *const RasDialParamsV1W) };
     let name = read_fixed_wide(&rec_io.sz_entry_name);
     let key = pbk_key(unsafe { read_wide_opt(phonebook) }, &name);
     let st = ras_state().lock().unwrap();
@@ -1157,7 +1275,7 @@ pub unsafe extern "win64" fn RasGetEntryDialParamsW(
     write_fixed_wide(&mut rec_io.sz_password, &e.password);
     write_fixed_wide(&mut rec_io.sz_domain, &e.domain);
     unsafe {
-        std::ptr::write_unaligned(params as *mut RasDialParamsW, rec_io);
+        std::ptr::write_unaligned(params as *mut RasDialParamsV1W, rec_io);
         std::ptr::write_unaligned(lpf_password, if e.has_password { TRUE } else { FALSE });
     }
     ERROR_SUCCESS
@@ -2014,5 +2132,71 @@ mod tests {
             ERROR_SUCCESS
         );
         assert_eq!(out, 0x1234);
+
+        // Verify RasEnumEntriesW honors Win2k+ V2 (1048 B) vs V1 (520 B) dwSize and rejects bad dwSize.
+        let pbk: Vec<u16> = "enum_v2_test.pbk\0".encode_utf16().collect();
+        let entry: Vec<u16> = "V2Entry\0".encode_utf16().collect();
+        assert_eq!(
+            unsafe { RasSetEntryPropertiesW(pbk.as_ptr(), entry.as_ptr(), std::ptr::null(), 0, std::ptr::null(), 0) },
+            ERROR_SUCCESS
+        );
+        let mut need_cb: DWORD = 0;
+        let mut cnt: DWORD = 0;
+        assert_eq!(
+            unsafe { RasEnumEntriesW(std::ptr::null(), pbk.as_ptr(), std::ptr::null_mut(), &mut need_cb, &mut cnt) },
+            ERROR_BUFFER_TOO_SMALL
+        );
+        assert_eq!(cnt, 1);
+        assert_eq!(need_cb, std::mem::size_of::<RasEntryNameV2W>() as DWORD);
+
+        let mut v2_rec = RasEntryNameV2W {
+            dw_size: std::mem::size_of::<RasEntryNameV2W>() as DWORD,
+            sz_entry_name: [0; RAS_MAX_ENTRY_NAME + 1],
+            dw_flags: 0,
+            sz_phonebook_path: [0; MAX_PATH + 1],
+        };
+        assert_eq!(
+            unsafe {
+                RasEnumEntriesW(
+                    std::ptr::null(),
+                    pbk.as_ptr(),
+                    &mut v2_rec as *mut _ as *mut c_void,
+                    &mut need_cb,
+                    &mut cnt,
+                )
+            },
+            ERROR_SUCCESS
+        );
+        assert_eq!(read_fixed_wide(&v2_rec.sz_entry_name), "V2Entry");
+
+        // Verify RasSetEntryDialParamsW / RasGetEntryDialParamsW validate dwSize cleanly on V1 (2096 B).
+        let mut dp = RasDialParamsV1W {
+            dw_size: 16,
+            sz_entry_name: [0; RAS_MAX_ENTRY_NAME + 1],
+            sz_phone_number: [0; RAS_MAX_PHONE_NUMBER + 1],
+            sz_callback_number: [0; RAS_MAX_PHONE_NUMBER + 1],
+            sz_user_name: [0; UNLEN + 1],
+            sz_password: [0; PWLEN + 1],
+            sz_domain: [0; DNLEN + 1],
+        };
+        assert_eq!(
+            unsafe { RasSetEntryDialParamsW(pbk.as_ptr(), &dp as *const _ as *const c_void, FALSE) },
+            ERROR_INVALID_SIZE
+        );
+        dp.dw_size = RAS_DIAL_PARAMS_W_V1;
+        write_fixed_wide(&mut dp.sz_entry_name, "V2Entry");
+        write_fixed_wide(&mut dp.sz_user_name, "alice");
+        assert_eq!(
+            unsafe { RasSetEntryDialParamsW(pbk.as_ptr(), &dp as *const _ as *const c_void, FALSE) },
+            ERROR_SUCCESS
+        );
+        let mut got_pw: BOOL = TRUE;
+        write_fixed_wide(&mut dp.sz_user_name, "");
+        assert_eq!(
+            unsafe { RasGetEntryDialParamsW(pbk.as_ptr(), &mut dp as *mut _ as *mut c_void, &mut got_pw) },
+            ERROR_SUCCESS
+        );
+        assert_eq!(read_fixed_wide(&dp.sz_user_name), "alice");
+        assert_eq!(unsafe { RasDeleteEntryW(pbk.as_ptr(), entry.as_ptr()) }, ERROR_SUCCESS);
     }
 }

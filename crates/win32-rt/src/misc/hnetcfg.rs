@@ -975,91 +975,190 @@ fn fw_svcs_vtbl() -> *const usize {
     ])
 }
 
-struct FwSimpleSettingsInner {
-    iid: Guid,
-    flags: Mutex<[bool; 10]>,
+struct FwRemoteAdminState {
+    ip_version: i32,
+    scope: i32,
+    remote_addresses: String,
+    enabled: bool,
 }
-impl Drop for FwSimpleSettingsInner {
+
+struct FwRemoteAdminInner {
+    state: Mutex<FwRemoteAdminState>,
+}
+impl Drop for FwRemoteAdminInner {
     fn drop(&mut self) { ACTIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel); }
 }
-unsafe extern "win64" fn fw_settings_qi(this: *mut ComObj<FwSimpleSettingsInner>, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    let iid = ComObj::inner(this).iid;
-    qi_helper(this, riid, ppv, &[iid, IID_IDispatch])
+
+unsafe extern "win64" fn fw_radmin_qi(
+    this: *mut ComObj<FwRemoteAdminInner>,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    qi_helper(this, riid, ppv, &[IID_INET_FW_REMOTE_ADMIN_SETTINGS, IID_IDispatch])
 }
-unsafe extern "win64" fn fw_settings_get_bool(this: *mut ComObj<FwSimpleSettingsInner>, out: *mut i16) -> HRESULT {
+unsafe extern "win64" fn fw_radmin_get_ip_version(
+    this: *mut ComObj<FwRemoteAdminInner>,
+    out: *mut i32,
+) -> HRESULT {
     if out.is_null() { return E_POINTER; }
-    let v = ComObj::inner(this).flags.lock().unwrap_or_else(|e| e.into_inner())[0];
+    let v = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).ip_version;
+    std::ptr::write_unaligned(out, v);
+    S_OK
+}
+unsafe extern "win64" fn fw_radmin_put_ip_version(
+    this: *mut ComObj<FwRemoteAdminInner>,
+    v: i32,
+) -> HRESULT {
+    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).ip_version = v;
+    S_OK
+}
+unsafe extern "win64" fn fw_radmin_get_scope(
+    this: *mut ComObj<FwRemoteAdminInner>,
+    out: *mut i32,
+) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let v = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).scope;
+    std::ptr::write_unaligned(out, v);
+    S_OK
+}
+unsafe extern "win64" fn fw_radmin_put_scope(
+    this: *mut ComObj<FwRemoteAdminInner>,
+    v: i32,
+) -> HRESULT {
+    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).scope = v;
+    S_OK
+}
+unsafe extern "win64" fn fw_radmin_get_remote_addrs(
+    this: *mut ComObj<FwRemoteAdminInner>,
+    out: *mut *mut u16,
+) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let s = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).remote_addresses.clone();
+    std::ptr::write_unaligned(out, alloc_bstr(&s));
+    S_OK
+}
+unsafe extern "win64" fn fw_radmin_put_remote_addrs(
+    this: *mut ComObj<FwRemoteAdminInner>,
+    v: *const u16,
+) -> HRESULT {
+    let s = if v.is_null() { String::new() } else { read_wide_z(v, DEFAULT_MAX_STR_LEN) };
+    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).remote_addresses = s;
+    S_OK
+}
+unsafe extern "win64" fn fw_radmin_get_enabled(
+    this: *mut ComObj<FwRemoteAdminInner>,
+    out: *mut i16,
+) -> HRESULT {
+    if out.is_null() { return E_POINTER; }
+    let v = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).enabled;
     std::ptr::write_unaligned(out, if v { VARIANT_TRUE } else { VARIANT_FALSE });
     S_OK
 }
-unsafe extern "win64" fn fw_settings_put_bool(this: *mut ComObj<FwSimpleSettingsInner>, v: i16) -> HRESULT {
-    ComObj::inner(this).flags.lock().unwrap_or_else(|e| e.into_inner())[0] = v != 0;
+unsafe extern "win64" fn fw_radmin_put_enabled(
+    this: *mut ComObj<FwRemoteAdminInner>,
+    v: i16,
+) -> HRESULT {
+    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).enabled = v != 0;
     S_OK
 }
-unsafe extern "win64" fn fw_radmin_get_i32(_this: *mut ComObj<FwSimpleSettingsInner>, out: *mut i32) -> HRESULT {
-    if out.is_null() { return E_POINTER; }
-    std::ptr::write_unaligned(out, NET_FW_IP_VERSION_ANY);
-    S_OK
-}
-unsafe extern "win64" fn fw_radmin_put_i32(_this: *mut ComObj<FwSimpleSettingsInner>, _v: i32) -> HRESULT { S_OK }
-unsafe extern "win64" fn fw_radmin_get_bstr(_this: *mut ComObj<FwSimpleSettingsInner>, out: *mut *mut u16) -> HRESULT {
-    if out.is_null() { return E_POINTER; }
-    std::ptr::write_unaligned(out, alloc_bstr("*"));
-    S_OK
-}
-unsafe extern "win64" fn fw_radmin_put_bstr(_this: *mut ComObj<FwSimpleSettingsInner>, _v: *const u16) -> HRESULT { S_OK }
 
 fn fw_radmin_vtbl() -> *const usize {
     static VTBL: OnceLock<[usize; 15]> = OnceLock::new();
     register_vtable_once(&VTBL, || [
-        fw_settings_qi as *const () as usize,
-        com_add_ref::<FwSimpleSettingsInner> as *const () as usize,
-        com_release::<FwSimpleSettingsInner> as *const () as usize,
+        fw_radmin_qi as *const () as usize,
+        com_add_ref::<FwRemoteAdminInner> as *const () as usize,
+        com_release::<FwRemoteAdminInner> as *const () as usize,
         disp_get_type_info_count as *const () as usize,
         disp_get_type_info as *const () as usize,
         disp_get_ids_of_names as *const () as usize,
         disp_invoke as *const () as usize,
-        fw_radmin_get_i32 as *const () as usize,
-        fw_radmin_put_i32 as *const () as usize,
-        fw_radmin_get_i32 as *const () as usize,
-        fw_radmin_put_i32 as *const () as usize,
-        fw_radmin_get_bstr as *const () as usize,
-        fw_radmin_put_bstr as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
+        fw_radmin_get_ip_version as *const () as usize,
+        fw_radmin_put_ip_version as *const () as usize,
+        fw_radmin_get_scope as *const () as usize,
+        fw_radmin_put_scope as *const () as usize,
+        fw_radmin_get_remote_addrs as *const () as usize,
+        fw_radmin_put_remote_addrs as *const () as usize,
+        fw_radmin_get_enabled as *const () as usize,
+        fw_radmin_put_enabled as *const () as usize,
     ])
 }
+
+struct FwIcmpSettingsInner {
+    flags: Mutex<[bool; 10]>,
+}
+impl Drop for FwIcmpSettingsInner {
+    fn drop(&mut self) { ACTIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel); }
+}
+unsafe extern "win64" fn fw_icmp_qi(
+    this: *mut ComObj<FwIcmpSettingsInner>,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    qi_helper(this, riid, ppv, &[IID_INET_FW_ICMP_SETTINGS, IID_IDispatch])
+}
+
+macro_rules! icmp_flag_accessors {
+    ($get_fn:ident, $put_fn:ident, $idx:expr) => {
+        unsafe extern "win64" fn $get_fn(
+            this: *mut ComObj<FwIcmpSettingsInner>,
+            out: *mut i16,
+        ) -> HRESULT {
+            if out.is_null() { return E_POINTER; }
+            let v = ComObj::inner(this).flags.lock().unwrap_or_else(|e| e.into_inner())[$idx];
+            std::ptr::write_unaligned(out, if v { VARIANT_TRUE } else { VARIANT_FALSE });
+            S_OK
+        }
+        unsafe extern "win64" fn $put_fn(
+            this: *mut ComObj<FwIcmpSettingsInner>,
+            v: i16,
+        ) -> HRESULT {
+            ComObj::inner(this).flags.lock().unwrap_or_else(|e| e.into_inner())[$idx] = v != 0;
+            S_OK
+        }
+    };
+}
+
+icmp_flag_accessors!(fw_icmp_get_0, fw_icmp_put_0, 0);
+icmp_flag_accessors!(fw_icmp_get_1, fw_icmp_put_1, 1);
+icmp_flag_accessors!(fw_icmp_get_2, fw_icmp_put_2, 2);
+icmp_flag_accessors!(fw_icmp_get_3, fw_icmp_put_3, 3);
+icmp_flag_accessors!(fw_icmp_get_4, fw_icmp_put_4, 4);
+icmp_flag_accessors!(fw_icmp_get_5, fw_icmp_put_5, 5);
+icmp_flag_accessors!(fw_icmp_get_6, fw_icmp_put_6, 6);
+icmp_flag_accessors!(fw_icmp_get_7, fw_icmp_put_7, 7);
+icmp_flag_accessors!(fw_icmp_get_8, fw_icmp_put_8, 8);
+icmp_flag_accessors!(fw_icmp_get_9, fw_icmp_put_9, 9);
 
 fn fw_icmp_vtbl() -> *const usize {
     static VTBL: OnceLock<[usize; 27]> = OnceLock::new();
     register_vtable_once(&VTBL, || [
-        fw_settings_qi as *const () as usize,
-        com_add_ref::<FwSimpleSettingsInner> as *const () as usize,
-        com_release::<FwSimpleSettingsInner> as *const () as usize,
+        fw_icmp_qi as *const () as usize,
+        com_add_ref::<FwIcmpSettingsInner> as *const () as usize,
+        com_release::<FwIcmpSettingsInner> as *const () as usize,
         disp_get_type_info_count as *const () as usize,
         disp_get_type_info as *const () as usize,
         disp_get_ids_of_names as *const () as usize,
         disp_invoke as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
-        fw_settings_get_bool as *const () as usize,
-        fw_settings_put_bool as *const () as usize,
+        fw_icmp_get_0 as *const () as usize,
+        fw_icmp_put_0 as *const () as usize,
+        fw_icmp_get_1 as *const () as usize,
+        fw_icmp_put_1 as *const () as usize,
+        fw_icmp_get_2 as *const () as usize,
+        fw_icmp_put_2 as *const () as usize,
+        fw_icmp_get_3 as *const () as usize,
+        fw_icmp_put_3 as *const () as usize,
+        fw_icmp_get_4 as *const () as usize,
+        fw_icmp_put_4 as *const () as usize,
+        fw_icmp_get_5 as *const () as usize,
+        fw_icmp_put_5 as *const () as usize,
+        fw_icmp_get_6 as *const () as usize,
+        fw_icmp_put_6 as *const () as usize,
+        fw_icmp_get_7 as *const () as usize,
+        fw_icmp_put_7 as *const () as usize,
+        fw_icmp_get_8 as *const () as usize,
+        fw_icmp_put_8 as *const () as usize,
+        fw_icmp_get_9 as *const () as usize,
+        fw_icmp_put_9 as *const () as usize,
     ])
 }
 
@@ -1129,7 +1228,17 @@ unsafe extern "win64" fn fw_profile_get_remote_admin(_this: *mut ComObj<FwProfil
     ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     std::ptr::write_unaligned(
         out,
-        ComObj::new(fw_radmin_vtbl(), FwSimpleSettingsInner { iid: IID_INET_FW_REMOTE_ADMIN_SETTINGS, flags: Mutex::new([false; 10]) }) as *mut c_void,
+        ComObj::new(
+            fw_radmin_vtbl(),
+            FwRemoteAdminInner {
+                state: Mutex::new(FwRemoteAdminState {
+                    ip_version: NET_FW_IP_VERSION_ANY,
+                    scope: NET_FW_SCOPE_ALL,
+                    remote_addresses: "*".to_string(),
+                    enabled: false,
+                }),
+            },
+        ) as *mut c_void,
     );
     S_OK
 }
@@ -1138,7 +1247,7 @@ unsafe extern "win64" fn fw_profile_get_icmp(_this: *mut ComObj<FwProfileInner>,
     ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     std::ptr::write_unaligned(
         out,
-        ComObj::new(fw_icmp_vtbl(), FwSimpleSettingsInner { iid: IID_INET_FW_ICMP_SETTINGS, flags: Mutex::new([true; 10]) }) as *mut c_void,
+        ComObj::new(fw_icmp_vtbl(), FwIcmpSettingsInner { flags: Mutex::new([true; 10]) }) as *mut c_void,
     );
     S_OK
 }
@@ -2179,6 +2288,39 @@ mod tests {
             com_call_release(rule);
             com_call_release(rules);
             com_call_release(p2);
+
+            // INetFwIcmpSettings: independent flags (no aliasing across slots 0..9)
+            let mgr = co_create(&CLSID_NET_FW_MGR, &IID_INET_FW_MGR);
+            let mut policy: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(mgr, 7, (&mut policy as *mut *mut c_void) as u64, 0, 0), S_OK);
+            let mut prof: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(policy, 7, (&mut prof as *mut *mut c_void) as u64, 0, 0), S_OK);
+
+            let mut icmp: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(prof, 17, (&mut icmp as *mut *mut c_void) as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(icmp, 8, VARIANT_FALSE as u64, 0, 0), S_OK); // put flag 0 = false
+            let mut f0: i16 = 0;
+            let mut f1: i16 = 0;
+            assert_eq!(com_call_slot(icmp, 7, (&mut f0 as *mut i16) as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(icmp, 9, (&mut f1 as *mut i16) as u64, 0, 0), S_OK);
+            assert_eq!(f0, VARIANT_FALSE);
+            assert_eq!(f1, VARIANT_TRUE);
+            com_call_release(icmp);
+
+            // INetFwRemoteAdminSettings: default Scope is NET_FW_SCOPE_ALL (0) and put_Scope persists
+            let mut radmin: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(prof, 16, (&mut radmin as *mut *mut c_void) as u64, 0, 0), S_OK);
+            let mut scope: i32 = -1;
+            assert_eq!(com_call_slot(radmin, 9, (&mut scope as *mut i32) as u64, 0, 0), S_OK);
+            assert_eq!(scope, NET_FW_SCOPE_ALL);
+            assert_eq!(com_call_slot(radmin, 10, 1u64, 0, 0), S_OK); // NET_FW_SCOPE_LOCAL_SUBNET
+            assert_eq!(com_call_slot(radmin, 9, (&mut scope as *mut i32) as u64, 0, 0), S_OK);
+            assert_eq!(scope, 1);
+            com_call_release(radmin);
+
+            com_call_release(prof);
+            com_call_release(policy);
+            com_call_release(mgr);
 
             // UPnPNAT smoke test
             let nat = co_create(&CLSID_UPNP_NAT, &IID_IUPNP_NAT);

@@ -358,91 +358,126 @@ struct WsErrorObj {
 }
 
 struct WsXmlBufferObj {
-    #[allow(dead_code)]
     heap_handle: usize,
     bytes: Vec<u8>,
 }
 
-/// Stable backing memory for the node returned by `WsGetReaderNode`.
+/// Stable heap-backed memory for the node returned by `WsGetReaderNode`.
+///
+/// All allocations are converted via `Box::into_raw` before handing out pointers
+/// and reclaimed via `Box::from_raw` in `Drop` so no `Box<T>` is ever moved after
+/// deriving a raw pointer (avoiding Stacked Borrows / `noalias` UB).
 struct MaterializedNode {
-    _bufs: Vec<Vec<u8>>,
-    _xml_strings: Vec<Box<WsXmlString>>,
-    _utf8_texts: Vec<Box<WsXmlUtf8Text>>,
-    _attrs: Vec<Box<WsXmlAttribute>>,
-    _attr_ptrs: Vec<*mut WsXmlAttribute>,
-    elem_node: Option<Box<WsXmlElementNode>>,
-    text_node: Option<Box<WsXmlTextNode>>,
-    comment_node: Option<Box<WsXmlCommentNode>>,
-    simple_node: Box<WsXmlNode>,
+    bufs: Vec<*mut [u8]>,
+    xml_strings: Vec<*mut WsXmlString>,
+    utf8_texts: Vec<*mut WsXmlUtf8Text>,
+    attrs: Vec<*mut WsXmlAttribute>,
+    attr_ptrs: Option<*mut [*mut WsXmlAttribute]>,
+    elem_node: *mut WsXmlElementNode,
+    text_node: *mut WsXmlTextNode,
+    comment_node: *mut WsXmlCommentNode,
+    simple_node: *mut WsXmlNode,
     raw_ptr: *const WsXmlNode,
 }
 unsafe impl Send for MaterializedNode {}
 
+impl Drop for MaterializedNode {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.elem_node.is_null() {
+                drop(Box::from_raw(self.elem_node));
+            }
+            if !self.text_node.is_null() {
+                drop(Box::from_raw(self.text_node));
+            }
+            if !self.comment_node.is_null() {
+                drop(Box::from_raw(self.comment_node));
+            }
+            if !self.simple_node.is_null() {
+                drop(Box::from_raw(self.simple_node));
+            }
+            if let Some(p) = self.attr_ptrs.take() {
+                drop(Box::from_raw(p));
+            }
+            for p in self.attrs.drain(..) {
+                drop(Box::from_raw(p));
+            }
+            for p in self.utf8_texts.drain(..) {
+                drop(Box::from_raw(p));
+            }
+            for p in self.xml_strings.drain(..) {
+                drop(Box::from_raw(p));
+            }
+            for p in self.bufs.drain(..) {
+                drop(Box::from_raw(p));
+            }
+        }
+    }
+}
+
 impl MaterializedNode {
+    fn alloc_bytes(bufs: &mut Vec<*mut [u8]>, s: &str) -> (*mut u8, ULONG) {
+        if s.is_empty() {
+            return (std::ptr::null_mut(), 0);
+        }
+        let raw = Box::into_raw(s.as_bytes().to_vec().into_boxed_slice());
+        bufs.push(raw);
+        (raw as *mut u8, s.len() as ULONG)
+    }
+
+    fn push_xml_str(
+        bufs: &mut Vec<*mut [u8]>,
+        strs: &mut Vec<*mut WsXmlString>,
+        s: &str,
+    ) -> *mut WsXmlString {
+        let (ptr, len) = Self::alloc_bytes(bufs, s);
+        let p = Box::into_raw(Box::new(WsXmlString {
+            length: len,
+            _pad0: 0,
+            bytes: ptr,
+            dictionary: std::ptr::null_mut(),
+            id: 0,
+            _pad1: 0,
+        }));
+        strs.push(p);
+        p
+    }
+
     fn from_event(ev: &XmlEvent) -> Self {
         let mut mat = Self {
-            _bufs: Vec::new(),
-            _xml_strings: Vec::new(),
-            _utf8_texts: Vec::new(),
-            _attrs: Vec::new(),
-            _attr_ptrs: Vec::new(),
-            elem_node: None,
-            text_node: None,
-            comment_node: None,
-            simple_node: Box::new(WsXmlNode {
-                node_type: WS_XML_NODE_TYPE_BOF,
-            }),
+            bufs: Vec::new(),
+            xml_strings: Vec::new(),
+            utf8_texts: Vec::new(),
+            attrs: Vec::new(),
+            attr_ptrs: None,
+            elem_node: std::ptr::null_mut(),
+            text_node: std::ptr::null_mut(),
+            comment_node: std::ptr::null_mut(),
+            simple_node: std::ptr::null_mut(),
             raw_ptr: std::ptr::null(),
-        };
-        let push_xml_str = |bufs: &mut Vec<Vec<u8>>, strs: &mut Vec<Box<WsXmlString>>, s: &str| -> *mut WsXmlString {
-            let mut b = s.as_bytes().to_vec();
-            let ptr = if b.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                b.as_mut_ptr()
-            };
-            let len = b.len() as ULONG;
-            bufs.push(b);
-            let mut boxed = Box::new(WsXmlString {
-                length: len,
-                _pad0: 0,
-                bytes: ptr,
-                dictionary: std::ptr::null_mut(),
-                id: 0,
-                _pad1: 0,
-            });
-            let p = &mut *boxed as *mut WsXmlString;
-            strs.push(boxed);
-            p
         };
 
         match ev {
-            XmlEvent::Bof => {
-                mat.simple_node.node_type = WS_XML_NODE_TYPE_BOF;
-                mat.raw_ptr = &*mat.simple_node as *const WsXmlNode;
-            }
-            XmlEvent::Eof => {
-                mat.simple_node.node_type = WS_XML_NODE_TYPE_EOF;
-                mat.raw_ptr = &*mat.simple_node as *const WsXmlNode;
-            }
-            XmlEvent::EndElement => {
-                mat.simple_node.node_type = WS_XML_NODE_TYPE_END_ELEMENT;
-                mat.raw_ptr = &*mat.simple_node as *const WsXmlNode;
-            }
-            XmlEvent::CDataStart => {
-                mat.simple_node.node_type = WS_XML_NODE_TYPE_CDATA;
-                mat.raw_ptr = &*mat.simple_node as *const WsXmlNode;
-            }
-            XmlEvent::CDataEnd => {
-                mat.simple_node.node_type = WS_XML_NODE_TYPE_END_CDATA;
-                mat.raw_ptr = &*mat.simple_node as *const WsXmlNode;
+            XmlEvent::Bof
+            | XmlEvent::Eof
+            | XmlEvent::EndElement
+            | XmlEvent::CDataStart
+            | XmlEvent::CDataEnd => {
+                let node_type = match ev {
+                    XmlEvent::Bof => WS_XML_NODE_TYPE_BOF,
+                    XmlEvent::Eof => WS_XML_NODE_TYPE_EOF,
+                    XmlEvent::EndElement => WS_XML_NODE_TYPE_END_ELEMENT,
+                    XmlEvent::CDataStart => WS_XML_NODE_TYPE_CDATA,
+                    XmlEvent::CDataEnd => WS_XML_NODE_TYPE_END_CDATA,
+                    _ => unreachable!(),
+                };
+                let p = Box::into_raw(Box::new(WsXmlNode { node_type }));
+                mat.simple_node = p;
+                mat.raw_ptr = p as *const WsXmlNode;
             }
             XmlEvent::Text(t) => {
-                let mut b = t.as_bytes().to_vec();
-                let ptr = if b.is_empty() { std::ptr::null_mut() } else { b.as_mut_ptr() };
-                let len = b.len() as ULONG;
-                mat._bufs.push(b);
-                let mut ut = Box::new(WsXmlUtf8Text {
+                let (ptr, len) = Self::alloc_bytes(&mut mat.bufs, t);
+                let ut_ptr = Box::into_raw(Box::new(WsXmlUtf8Text {
                     text_type: WS_XML_TEXT_TYPE_UTF8,
                     _pad: 0,
                     value: WsXmlString {
@@ -453,23 +488,19 @@ impl MaterializedNode {
                         id: 0,
                         _pad1: 0,
                     },
-                });
-                let ut_ptr = &mut *ut as *mut WsXmlUtf8Text;
-                mat._utf8_texts.push(ut);
-                let tn = Box::new(WsXmlTextNode {
+                }));
+                mat.utf8_texts.push(ut_ptr);
+                let tn = Box::into_raw(Box::new(WsXmlTextNode {
                     node_type: WS_XML_NODE_TYPE_TEXT,
                     _pad: 0,
                     text: ut_ptr,
-                });
-                mat.raw_ptr = &*tn as *const WsXmlTextNode as *const WsXmlNode;
-                mat.text_node = Some(tn);
+                }));
+                mat.text_node = tn;
+                mat.raw_ptr = tn as *const WsXmlNode;
             }
             XmlEvent::Comment(c) => {
-                let mut b = c.as_bytes().to_vec();
-                let ptr = if b.is_empty() { std::ptr::null_mut() } else { b.as_mut_ptr() };
-                let len = b.len() as ULONG;
-                mat._bufs.push(b);
-                let cn = Box::new(WsXmlCommentNode {
+                let (ptr, len) = Self::alloc_bytes(&mut mat.bufs, c);
+                let cn = Box::into_raw(Box::new(WsXmlCommentNode {
                     node_type: WS_XML_NODE_TYPE_COMMENT,
                     _pad: 0,
                     value: WsXmlString {
@@ -480,9 +511,9 @@ impl MaterializedNode {
                         id: 0,
                         _pad1: 0,
                     },
-                });
-                mat.raw_ptr = &*cn as *const WsXmlCommentNode as *const WsXmlNode;
-                mat.comment_node = Some(cn);
+                }));
+                mat.comment_node = cn;
+                mat.raw_ptr = cn as *const WsXmlNode;
             }
             XmlEvent::StartElement {
                 prefix,
@@ -491,19 +522,17 @@ impl MaterializedNode {
                 attrs,
                 is_empty,
             } => {
-                let pfx_p = push_xml_str(&mut mat._bufs, &mut mat._xml_strings, prefix);
-                let loc_p = push_xml_str(&mut mat._bufs, &mut mat._xml_strings, local_name);
-                let ns_p = push_xml_str(&mut mat._bufs, &mut mat._xml_strings, ns);
+                let pfx_p = Self::push_xml_str(&mut mat.bufs, &mut mat.xml_strings, prefix);
+                let loc_p = Self::push_xml_str(&mut mat.bufs, &mut mat.xml_strings, local_name);
+                let ns_p = Self::push_xml_str(&mut mat.bufs, &mut mat.xml_strings, ns);
 
+                let mut attr_ptr_vec = Vec::with_capacity(attrs.len());
                 for a in attrs {
-                    let apfx = push_xml_str(&mut mat._bufs, &mut mat._xml_strings, &a.prefix);
-                    let aloc = push_xml_str(&mut mat._bufs, &mut mat._xml_strings, &a.local_name);
-                    let ans = push_xml_str(&mut mat._bufs, &mut mat._xml_strings, &a.ns);
-                    let mut vb = a.value.as_bytes().to_vec();
-                    let vptr = if vb.is_empty() { std::ptr::null_mut() } else { vb.as_mut_ptr() };
-                    let vlen = vb.len() as ULONG;
-                    mat._bufs.push(vb);
-                    let mut ut = Box::new(WsXmlUtf8Text {
+                    let apfx = Self::push_xml_str(&mut mat.bufs, &mut mat.xml_strings, &a.prefix);
+                    let aloc = Self::push_xml_str(&mut mat.bufs, &mut mat.xml_strings, &a.local_name);
+                    let ans = Self::push_xml_str(&mut mat.bufs, &mut mat.xml_strings, &a.ns);
+                    let (vptr, vlen) = Self::alloc_bytes(&mut mat.bufs, &a.value);
+                    let ut_ptr = Box::into_raw(Box::new(WsXmlUtf8Text {
                         text_type: WS_XML_TEXT_TYPE_UTF8,
                         _pad: 0,
                         value: WsXmlString {
@@ -514,10 +543,9 @@ impl MaterializedNode {
                             id: 0,
                             _pad1: 0,
                         },
-                    });
-                    let ut_ptr = &mut *ut as *mut WsXmlUtf8Text;
-                    mat._utf8_texts.push(ut);
-                    let mut attr_box = Box::new(WsXmlAttribute {
+                    }));
+                    mat.utf8_texts.push(ut_ptr);
+                    let aptr = Box::into_raw(Box::new(WsXmlAttribute {
                         single_quote: if a.single_quote { 1 } else { 0 },
                         is_xmlns: if a.is_xmlns { 1 } else { 0 },
                         _pad: [0; 6],
@@ -525,31 +553,33 @@ impl MaterializedNode {
                         local_name: aloc,
                         ns: ans,
                         value: ut_ptr,
-                    });
-                    let aptr = &mut *attr_box as *mut WsXmlAttribute;
-                    mat._attrs.push(attr_box);
-                    mat._attr_ptrs.push(aptr);
+                    }));
+                    mat.attrs.push(aptr);
+                    attr_ptr_vec.push(aptr);
                 }
 
-                let attrs_ptr = if mat._attr_ptrs.is_empty() {
+                let attr_count = attr_ptr_vec.len() as ULONG;
+                let attrs_ptr = if attr_ptr_vec.is_empty() {
                     std::ptr::null_mut()
                 } else {
-                    mat._attr_ptrs.as_mut_ptr()
+                    let raw_slice = Box::into_raw(attr_ptr_vec.into_boxed_slice());
+                    mat.attr_ptrs = Some(raw_slice);
+                    raw_slice as *mut *mut WsXmlAttribute
                 };
-                let en = Box::new(WsXmlElementNode {
+                let en = Box::into_raw(Box::new(WsXmlElementNode {
                     node_type: WS_XML_NODE_TYPE_ELEMENT,
                     _pad0: 0,
                     prefix: pfx_p,
                     local_name: loc_p,
                     ns: ns_p,
-                    attribute_count: mat._attr_ptrs.len() as ULONG,
+                    attribute_count: attr_count,
                     _pad1: 0,
                     attributes: attrs_ptr,
                     is_empty: if *is_empty { TRUE } else { FALSE },
                     _pad2: 0,
-                });
-                mat.raw_ptr = &*en as *const WsXmlElementNode as *const WsXmlNode;
-                mat.elem_node = Some(en);
+                }));
+                mat.elem_node = en;
+                mat.raw_ptr = en as *const WsXmlNode;
             }
         }
         mat
@@ -600,7 +630,10 @@ impl WsReaderObj {
         }
     }
 
-    fn refresh_materialized(&mut self) -> *const WsXmlNode {
+    fn get_or_materialize(&mut self) -> *const WsXmlNode {
+        if let Some(ref mat) = self.materialized {
+            return mat.raw_ptr;
+        }
         let ev = self.current_event().clone();
         let mat = MaterializedNode::from_event(&ev);
         let ptr = mat.raw_ptr;
@@ -621,13 +654,21 @@ struct WsWriterObj {
     allow_fragment: BOOL,
     write_declaration: BOOL,
     output: Vec<u8>,
-    out_bytes_view: Box<WsBytes>,
+    out_bytes_view: *mut WsBytes,
     bound_buffer: Option<usize>,
     elem_stack: Vec<OpenElemState>,
     in_attribute: Option<(String, bool, String)>, // (name, single_quote, accumulated_value)
     in_cdata: bool,
 }
 unsafe impl Send for WsWriterObj {}
+
+impl Drop for WsWriterObj {
+    fn drop(&mut self) {
+        if !self.out_bytes_view.is_null() {
+            unsafe { drop(Box::from_raw(self.out_bytes_view)) };
+        }
+    }
+}
 
 impl WsWriterObj {
     fn new() -> Self {
@@ -637,11 +678,11 @@ impl WsWriterObj {
             allow_fragment: FALSE,
             write_declaration: FALSE,
             output: Vec::new(),
-            out_bytes_view: Box::new(WsBytes {
+            out_bytes_view: Box::into_raw(Box::new(WsBytes {
                 length: 0,
                 _pad: 0,
                 bytes: std::ptr::null_mut(),
-            }),
+            })),
             bound_buffer: None,
             elem_stack: Vec::new(),
             in_attribute: None,
@@ -786,22 +827,23 @@ pub unsafe extern "win64" fn WsFreeHeap(heap: LPVOID) {
     if heap.is_null() {
         return;
     }
-    reg()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .heaps
-        .remove(&(heap as usize));
+    let heap_id = heap as usize;
+    let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    r.heaps.remove(&heap_id);
+    r.xml_buffers.retain(|_, b| b.heap_handle != heap_id);
 }
 
 pub unsafe extern "win64" fn WsResetHeap(heap: LPVOID, _error: LPVOID) -> HRESULT {
     if heap.is_null() {
         return E_INVALIDARG;
     }
+    let heap_id = heap as usize;
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(h) = r.heaps.get_mut(&(heap as usize)) else {
+    let Some(h) = r.heaps.get_mut(&heap_id) else {
         return E_INVALIDARG;
     };
     h.reset();
+    r.xml_buffers.retain(|_, b| b.heap_handle != heap_id);
     S_OK
 }
 
@@ -1664,7 +1706,7 @@ pub unsafe extern "win64" fn WsGetReaderNode(
     let Some(rdr) = r.readers.get_mut(&(reader as usize)) else {
         return E_INVALIDARG;
     };
-    let ptr = rdr.refresh_materialized();
+    let ptr = rdr.get_or_materialize();
     std::ptr::write_unaligned(node, ptr);
     S_OK
 }
@@ -1681,8 +1723,8 @@ pub unsafe extern "win64" fn WsReadNode(reader: LPVOID, _error: LPVOID) -> HRESU
     rdr.read_char_offset = 0;
     if rdr.cursor + 1 < rdr.events.len() {
         rdr.cursor += 1;
+        rdr.materialized = None;
     }
-    rdr.materialized = None;
     S_OK
 }
 
@@ -1696,6 +1738,7 @@ pub unsafe extern "win64" fn WsReadStartElement(reader: LPVOID, _error: LPVOID) 
     };
     if matches!(rdr.current_event(), XmlEvent::Bof) && rdr.cursor + 1 < rdr.events.len() {
         rdr.cursor += 1;
+        rdr.materialized = None;
     }
     if !matches!(rdr.current_event(), XmlEvent::StartElement { .. }) {
         return WS_E_INVALID_FORMAT;
@@ -1721,6 +1764,7 @@ pub unsafe extern "win64" fn WsReadEndElement(reader: LPVOID, _error: LPVOID) ->
     while let XmlEvent::Text(s) = rdr.current_event() {
         if s.trim().is_empty() && rdr.cursor + 1 < rdr.events.len() {
             rdr.cursor += 1;
+            rdr.materialized = None;
         } else {
             break;
         }
@@ -1755,10 +1799,12 @@ pub unsafe extern "win64" fn WsReadToStartElement(
     };
     if matches!(rdr.current_event(), XmlEvent::Bof) && rdr.cursor + 1 < rdr.events.len() {
         rdr.cursor += 1;
+        rdr.materialized = None;
     }
     while let XmlEvent::Text(s) = rdr.current_event() {
         if s.trim().is_empty() && rdr.cursor + 1 < rdr.events.len() {
             rdr.cursor += 1;
+            rdr.materialized = None;
         } else {
             break;
         }
@@ -2373,19 +2419,25 @@ pub unsafe extern "win64" fn WsGetWriterProperty(
             S_OK
         }
         WS_XML_WRITER_PROPERTY_BUFFERS if (value_size as usize) == std::mem::size_of::<WsBuffers>() => {
-            w.out_bytes_view.length = w.output.len() as ULONG;
-            w.out_bytes_view.bytes = if w.output.is_empty() {
-                std::ptr::null_mut()
-            } else {
-                w.output.as_mut_ptr()
-            };
+            std::ptr::write_unaligned(
+                w.out_bytes_view,
+                WsBytes {
+                    length: w.output.len() as ULONG,
+                    _pad: 0,
+                    bytes: if w.output.is_empty() {
+                        std::ptr::null_mut()
+                    } else {
+                        w.output.as_mut_ptr()
+                    },
+                },
+            );
             let out = WsBuffers {
                 buffer_count: if w.output.is_empty() { 0 } else { 1 },
                 _pad: 0,
                 buffers: if w.output.is_empty() {
                     std::ptr::null_mut()
                 } else {
-                    &mut *w.out_bytes_view as *mut WsBytes
+                    w.out_bytes_view
                 },
             };
             std::ptr::write_unaligned(value as *mut WsBuffers, out);
@@ -3640,10 +3692,10 @@ pub unsafe extern "win64" fn WsAddMappedHeader(msg: LPVOID, name: *const WsXmlSt
     m.mapped_headers.insert(nm, b);
     S_OK
 }
-pub unsafe extern "win64" fn WsAddressMessage(_a: LPVOID, _b: LPVOID, _c: LPVOID) -> HRESULT { S_OK }
+pub unsafe extern "win64" fn WsAddressMessage(_a: LPVOID, _b: LPVOID, _c: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsAsyncExecute(_a: LPVOID, _b: LPVOID, _c: u32, _d: LPVOID, _e: LPVOID, _f: LPVOID) -> HRESULT { WS_E_NOT_SUPPORTED }
 pub unsafe extern "win64" fn WsCall(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID, _e: LPVOID, _f: ULONG, _g: LPVOID, _h: LPVOID) -> HRESULT { WS_E_NOT_SUPPORTED }
-pub unsafe extern "win64" fn WsCheckMustUnderstandHeaders(_a: LPVOID, _b: LPVOID) -> HRESULT { S_OK }
+pub unsafe extern "win64" fn WsCheckMustUnderstandHeaders(_a: LPVOID, _b: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsCloseServiceHost(_a: LPVOID, _b: LPVOID, _c: LPVOID) -> HRESULT { WS_E_NOT_SUPPORTED }
 pub unsafe extern "win64" fn WsCreateMetadata(_a: LPVOID, _b: ULONG, _c: *mut LPVOID, _d: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsCreateServiceEndpointFromTemplate(_a: u32, _b: LPVOID, _c: ULONG, _d: LPVOID, _e: LPVOID, _f: LPVOID, _g: ULONG, _h: LPVOID, _i: ULONG, _j: LPVOID, _k: LPVOID, _l: LPVOID) -> HRESULT { E_NOTIMPL }
@@ -3651,9 +3703,19 @@ pub unsafe extern "win64" fn WsCreateServiceHost(_a: LPVOID, _b: u16, _c: LPVOID
 pub unsafe extern "win64" fn WsCreateXmlSecurityToken(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: ULONG, _e: *mut LPVOID, _f: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsEndReaderCanonicalization(_a: LPVOID, _b: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsEndWriterCanonicalization(_a: LPVOID, _b: LPVOID) -> HRESULT { E_NOTIMPL }
-pub unsafe extern "win64" fn WsFillBody(_a: LPVOID, _b: ULONG, _c: LPVOID, _d: LPVOID) -> HRESULT { S_OK }
-pub unsafe extern "win64" fn WsFillReader(_a: LPVOID, _b: ULONG, _c: LPVOID, _d: LPVOID) -> HRESULT { S_OK }
-pub unsafe extern "win64" fn WsFlushBody(_a: LPVOID, _b: ULONG, _c: LPVOID, _d: LPVOID) -> HRESULT { S_OK }
+pub unsafe extern "win64" fn WsFillBody(_a: LPVOID, _b: ULONG, _c: LPVOID, _d: LPVOID) -> HRESULT { E_NOTIMPL }
+pub unsafe extern "win64" fn WsFillReader(reader: LPVOID, _min_size: ULONG, _async_ctx: LPVOID, _error: LPVOID) -> HRESULT {
+    if reader.is_null() {
+        return E_INVALIDARG;
+    }
+    let r = reg().lock().unwrap_or_else(|e| e.into_inner());
+    if !r.readers.contains_key(&(reader as usize)) {
+        return E_INVALIDARG;
+    }
+    // Buffer-backed readers already hold the entire document in memory.
+    S_OK
+}
+pub unsafe extern "win64" fn WsFlushBody(_a: LPVOID, _b: ULONG, _c: LPVOID, _d: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsFreeMetadata(_a: LPVOID) {}
 pub unsafe extern "win64" fn WsFreeSecurityToken(_a: LPVOID) {}
 pub unsafe extern "win64" fn WsFreeServiceHost(_a: LPVOID) {}
@@ -3712,7 +3774,7 @@ pub unsafe extern "win64" fn WsSetWriterPosition(writer: LPVOID, pos: *const WsX
     E_INVALIDARG
 }
 pub unsafe extern "win64" fn WsGetXmlAttribute(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: *mut LPVOID, _e: *mut ULONG, _f: LPVOID) -> HRESULT { E_NOTIMPL }
-pub unsafe extern "win64" fn WsMarkHeaderAsUnderstood(_a: LPVOID, _b: LPVOID, _c: LPVOID) -> HRESULT { S_OK }
+pub unsafe extern "win64" fn WsMarkHeaderAsUnderstood(_a: LPVOID, _b: LPVOID, _c: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsMatchPolicyAlternative(_a: LPVOID, _b: ULONG, _c: LPVOID, _d: BOOL, _e: LPVOID, _f: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsMoveWriter(_a: LPVOID, _b: u32, found: *mut BOOL, _d: LPVOID) -> HRESULT {
     if !found.is_null() { std::ptr::write_unaligned(found, FALSE); }
@@ -3726,8 +3788,8 @@ pub unsafe extern "win64" fn WsReadAttribute(_a: LPVOID, _b: LPVOID, _c: u32, _d
 pub unsafe extern "win64" fn WsReadBody(_a: LPVOID, _b: LPVOID, _c: u32, _d: LPVOID, _e: LPVOID, _f: ULONG, _g: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsReadElement(_a: LPVOID, _b: LPVOID, _c: u32, _d: LPVOID, _e: LPVOID, _f: ULONG, _g: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsReadEndpointAddressExtension(_a: LPVOID, _b: LPVOID, _c: u32, _d: u32, _e: LPVOID, _f: LPVOID, _g: ULONG, _h: LPVOID) -> HRESULT { E_NOTIMPL }
-pub unsafe extern "win64" fn WsReadEnvelopeEnd(_a: LPVOID, _b: LPVOID) -> HRESULT { S_OK }
-pub unsafe extern "win64" fn WsReadEnvelopeStart(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID, _e: LPVOID) -> HRESULT { S_OK }
+pub unsafe extern "win64" fn WsReadEnvelopeEnd(_a: LPVOID, _b: LPVOID) -> HRESULT { E_NOTIMPL }
+pub unsafe extern "win64" fn WsReadEnvelopeStart(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID, _e: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsReadMessageEnd(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID) -> HRESULT { WS_E_NOT_SUPPORTED }
 pub unsafe extern "win64" fn WsReadMessageStart(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID) -> HRESULT { WS_E_NOT_SUPPORTED }
 pub unsafe extern "win64" fn WsReadMetadata(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID) -> HRESULT { E_NOTIMPL }
@@ -3735,7 +3797,7 @@ pub unsafe extern "win64" fn WsReadQualifiedName(_a: LPVOID, _b: LPVOID, _c: LPV
 pub unsafe extern "win64" fn WsReadType(_a: LPVOID, _b: u32, _c: u32, _d: LPVOID, _e: u32, _f: LPVOID, _g: LPVOID, _h: ULONG, _i: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsReceiveMessage(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: ULONG, _e: u32, _f: u32, _g: LPVOID, _h: LPVOID, _i: ULONG, _j: *mut ULONG, _k: LPVOID, _l: LPVOID) -> HRESULT { WS_E_NOT_SUPPORTED }
 pub unsafe extern "win64" fn WsRegisterOperationForCancel(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID, _e: LPVOID) -> HRESULT { E_NOTIMPL }
-pub unsafe extern "win64" fn WsRemoveCustomHeader(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID) -> HRESULT { S_OK }
+pub unsafe extern "win64" fn WsRemoveCustomHeader(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsRemoveHeader(msg: LPVOID, hdr_type: u32, _err: LPVOID) -> HRESULT {
     if msg.is_null() { return E_INVALIDARG; }
     let mut r = reg().lock().unwrap_or_else(|e| e.into_inner());
@@ -3780,8 +3842,8 @@ pub unsafe extern "win64" fn WsWriteArray(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d
 pub unsafe extern "win64" fn WsWriteAttribute(_a: LPVOID, _b: LPVOID, _c: u32, _d: LPVOID, _e: ULONG, _f: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsWriteBody(_a: LPVOID, _b: LPVOID, _c: u32, _d: LPVOID, _e: ULONG, _f: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsWriteElement(_a: LPVOID, _b: LPVOID, _c: u32, _d: LPVOID, _e: ULONG, _f: LPVOID) -> HRESULT { E_NOTIMPL }
-pub unsafe extern "win64" fn WsWriteEnvelopeEnd(_a: LPVOID, _b: LPVOID) -> HRESULT { S_OK }
-pub unsafe extern "win64" fn WsWriteEnvelopeStart(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID, _e: LPVOID) -> HRESULT { S_OK }
+pub unsafe extern "win64" fn WsWriteEnvelopeEnd(_a: LPVOID, _b: LPVOID) -> HRESULT { E_NOTIMPL }
+pub unsafe extern "win64" fn WsWriteEnvelopeStart(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID, _e: LPVOID) -> HRESULT { E_NOTIMPL }
 pub unsafe extern "win64" fn WsWriteMessageEnd(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID) -> HRESULT { WS_E_NOT_SUPPORTED }
 pub unsafe extern "win64" fn WsWriteMessageStart(_a: LPVOID, _b: LPVOID, _c: LPVOID, _d: LPVOID) -> HRESULT { WS_E_NOT_SUPPORTED }
 pub unsafe extern "win64" fn WsWriteNode(writer: LPVOID, node: *const WsXmlNode, error: LPVOID) -> HRESULT {
@@ -3974,6 +4036,56 @@ mod tests {
 
             WsFreeReader(reader);
             WsFreeWriter(writer);
+        }
+    }
+
+    #[test]
+    fn malformed_xml_stable_node_and_heap_buffer_cleanup() {
+        unsafe {
+            // Malformed short comments/PIs must never panic.
+            assert!(parse_xml_events("<!-->").is_err());
+            assert!(parse_xml_events("<!--->").is_err());
+            assert!(parse_xml_events("<?>").is_err());
+
+            // Repeated WsGetReaderNode on the same node returns the same stable pointer.
+            let xml = b"<A/>".to_vec();
+            let mut reader: LPVOID = std::ptr::null_mut();
+            assert_eq!(WsCreateReader(std::ptr::null(), 0, &mut reader, std::ptr::null_mut()), S_OK);
+            let enc = WsXmlReaderTextEncoding { encoding_type: 1, char_set: 1 };
+            let buf_in = WsXmlReaderBufferInput {
+                input_type: 1,
+                _pad0: 0,
+                encoded_data: xml.as_ptr() as LPVOID,
+                encoded_data_size: xml.len() as ULONG,
+                _pad1: 0,
+            };
+            assert_eq!(WsSetInput(reader, &enc, &buf_in, std::ptr::null(), 0, std::ptr::null_mut()), S_OK);
+            assert_eq!(WsReadToStartElement(reader, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()), S_OK);
+            let mut p1: *const WsXmlNode = std::ptr::null();
+            let mut p2: *const WsXmlNode = std::ptr::null();
+            assert_eq!(WsGetReaderNode(reader, &mut p1, std::ptr::null_mut()), S_OK);
+            assert_eq!(WsGetReaderNode(reader, &mut p2, std::ptr::null_mut()), S_OK);
+            assert_eq!(p1, p2);
+            assert_eq!(WsFillReader(reader, 1, std::ptr::null_mut(), std::ptr::null_mut()), S_OK);
+            assert_eq!(WsFillReader(std::ptr::null_mut(), 1, std::ptr::null_mut(), std::ptr::null_mut()), E_INVALIDARG);
+            WsFreeReader(reader);
+
+            // WsResetHeap / WsFreeHeap must purge xml_buffers owned by that heap.
+            let mut heap: LPVOID = std::ptr::null_mut();
+            assert_eq!(WsCreateHeap(4096, 0, std::ptr::null(), 0, &mut heap, std::ptr::null_mut()), S_OK);
+            let mut xbuf: LPVOID = std::ptr::null_mut();
+            assert_eq!(WsCreateXmlBuffer(heap, std::ptr::null(), 0, &mut xbuf, std::ptr::null_mut()), S_OK);
+            assert_eq!(WsResetHeap(heap, std::ptr::null_mut()), S_OK);
+            let mut rdr2: LPVOID = std::ptr::null_mut();
+            assert_eq!(WsCreateReader(std::ptr::null(), 0, &mut rdr2, std::ptr::null_mut()), S_OK);
+            assert_eq!(WsSetInputToBuffer(rdr2, xbuf, std::ptr::null(), 0, std::ptr::null_mut()), E_INVALIDARG);
+            WsFreeReader(rdr2);
+            WsFreeHeap(heap);
+
+            // Unimplemented SOAP/envelope exports must return E_NOTIMPL, not fake S_OK.
+            assert_eq!(WsAddressMessage(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), E_NOTIMPL);
+            assert_eq!(WsReadEnvelopeStart(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), E_NOTIMPL);
+            assert_eq!(WsWriteEnvelopeEnd(std::ptr::null_mut(), std::ptr::null_mut()), E_NOTIMPL);
         }
     }
 }

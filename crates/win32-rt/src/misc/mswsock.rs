@@ -412,12 +412,153 @@ pub unsafe extern "win64" fn TransmitFile(
     )
 }
 
+// Winsock 1.1 PROTOCOL_INFOA/W (40 bytes on Win64; `lpProtocol` at offset +32).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProtocolInfoA {
+    dw_service_flags: DWORD,
+    i_address_family: INT,
+    i_max_sock_addr: INT,
+    i_min_sock_addr: INT,
+    i_socket_type: INT,
+    i_protocol: INT,
+    dw_message_size: DWORD,
+    lp_protocol: LPSTR,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProtocolInfoW {
+    dw_service_flags: DWORD,
+    i_address_family: INT,
+    i_max_sock_addr: INT,
+    i_min_sock_addr: INT,
+    i_socket_type: INT,
+    i_protocol: INT,
+    dw_message_size: DWORD,
+    lp_protocol: LPWSTR,
+}
+
+const WSAENOBUFS: i32 = 10055;
+const XP_CONNECTIONLESS: DWORD = 0x0000_0001;
+const XP_GUARANTEED_DELIVERY: DWORD = 0x0000_0002;
+const XP_GUARANTEED_ORDER: DWORD = 0x0000_0004;
+const XP_MESSAGE_ORIENTED: DWORD = 0x0000_0008;
+const XP_GRACEFUL_CLOSE: DWORD = 0x0000_0020;
+const XP_EXPEDITED_DATA: DWORD = 0x0000_0040;
+const XP_SUPPORTS_BROADCAST: DWORD = 0x0000_0200;
+const XP_SUPPORTS_MULTICAST: DWORD = 0x0000_0400;
+
+struct ProtoSpec {
+    flags: DWORD,
+    af: INT,
+    sockaddr_len: INT,
+    sock_type: INT,
+    protocol: INT,
+    msg_size: DWORD,
+    name: &'static str,
+}
+
+const STANDARD_PROTOCOLS: &[ProtoSpec] = &[
+    ProtoSpec {
+        flags: XP_GUARANTEED_DELIVERY | XP_GUARANTEED_ORDER | XP_GRACEFUL_CLOSE | XP_EXPEDITED_DATA,
+        af: AF_INET as INT,
+        sockaddr_len: 16,
+        sock_type: SOCK_STREAM,
+        protocol: IPPROTO_TCP,
+        msg_size: 0,
+        name: "TCP/IP",
+    },
+    ProtoSpec {
+        flags: XP_CONNECTIONLESS | XP_MESSAGE_ORIENTED | XP_SUPPORTS_BROADCAST | XP_SUPPORTS_MULTICAST,
+        af: AF_INET as INT,
+        sockaddr_len: 16,
+        sock_type: SOCK_DGRAM,
+        protocol: IPPROTO_UDP,
+        msg_size: 65467,
+        name: "UDP/IP",
+    },
+    ProtoSpec {
+        flags: XP_GUARANTEED_DELIVERY | XP_GUARANTEED_ORDER | XP_GRACEFUL_CLOSE | XP_EXPEDITED_DATA,
+        af: AF_INET6 as INT,
+        sockaddr_len: 28,
+        sock_type: SOCK_STREAM,
+        protocol: IPPROTO_TCP,
+        msg_size: 0,
+        name: "TCP/IPv6",
+    },
+    ProtoSpec {
+        flags: XP_CONNECTIONLESS | XP_MESSAGE_ORIENTED | XP_SUPPORTS_MULTICAST,
+        af: AF_INET6 as INT,
+        sockaddr_len: 28,
+        sock_type: SOCK_DGRAM,
+        protocol: IPPROTO_UDP,
+        msg_size: 65527,
+        name: "UDP/IPv6",
+    },
+];
+
+unsafe fn filter_protocols(lpi_protocols: *const INT) -> Vec<&'static ProtoSpec> {
+    if lpi_protocols.is_null() {
+        return STANDARD_PROTOCOLS.iter().collect();
+    }
+    let mut filter = Vec::new();
+    for i in 0..64usize {
+        let p = std::ptr::read_unaligned(lpi_protocols.add(i));
+        if p == 0 {
+            break;
+        }
+        filter.push(p);
+    }
+    STANDARD_PROTOCOLS
+        .iter()
+        .filter(|spec| filter.contains(&spec.protocol))
+        .collect()
+}
+
 pub unsafe extern "win64" fn EnumProtocolsA(
     lpi_protocols: *const INT,
     lp_protocol_buffer: *mut u8,
     lpdw_buffer_length: *mut DWORD,
 ) -> INT {
-    ws2_32::WSAEnumProtocolsA(lpi_protocols, lp_protocol_buffer, lpdw_buffer_length)
+    if lpdw_buffer_length.is_null() {
+        WSASetLastError(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    let protos = filter_protocols(lpi_protocols);
+    let rec_size = std::mem::size_of::<ProtocolInfoA>();
+    let mut needed = protos.len() * rec_size;
+    for p in &protos {
+        needed += p.name.len() + 1;
+    }
+    let avail = std::ptr::read_unaligned(lpdw_buffer_length) as usize;
+    if lp_protocol_buffer.is_null() || avail < needed {
+        std::ptr::write_unaligned(lpdw_buffer_length, needed as DWORD);
+        WSASetLastError(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+    let mut str_off = protos.len() * rec_size;
+    for (idx, p) in protos.iter().enumerate() {
+        let name_ptr = lp_protocol_buffer.add(str_off);
+        write_ansi_z(name_ptr, p.name.len() + 1, p.name);
+        str_off += p.name.len() + 1;
+        let rec = ProtocolInfoA {
+            dw_service_flags: p.flags,
+            i_address_family: p.af,
+            i_max_sock_addr: p.sockaddr_len,
+            i_min_sock_addr: p.sockaddr_len,
+            i_socket_type: p.sock_type,
+            i_protocol: p.protocol,
+            dw_message_size: p.msg_size,
+            lp_protocol: name_ptr,
+        };
+        std::ptr::write_unaligned(
+            lp_protocol_buffer.add(idx * rec_size) as *mut ProtocolInfoA,
+            rec,
+        );
+    }
+    std::ptr::write_unaligned(lpdw_buffer_length, needed as DWORD);
+    protos.len() as INT
 }
 
 pub unsafe extern "win64" fn EnumProtocolsW(
@@ -425,7 +566,45 @@ pub unsafe extern "win64" fn EnumProtocolsW(
     lp_protocol_buffer: *mut u8,
     lpdw_buffer_length: *mut DWORD,
 ) -> INT {
-    ws2_32::WSAEnumProtocolsW(lpi_protocols, lp_protocol_buffer, lpdw_buffer_length)
+    if lpdw_buffer_length.is_null() {
+        WSASetLastError(WSAEFAULT);
+        return SOCKET_ERROR;
+    }
+    let protos = filter_protocols(lpi_protocols);
+    let rec_size = std::mem::size_of::<ProtocolInfoW>();
+    let mut needed = protos.len() * rec_size;
+    for p in &protos {
+        needed += (p.name.encode_utf16().count() + 1) * 2;
+    }
+    let avail = std::ptr::read_unaligned(lpdw_buffer_length) as usize;
+    if lp_protocol_buffer.is_null() || avail < needed {
+        std::ptr::write_unaligned(lpdw_buffer_length, needed as DWORD);
+        WSASetLastError(WSAENOBUFS);
+        return SOCKET_ERROR;
+    }
+    let mut str_off = protos.len() * rec_size;
+    for (idx, p) in protos.iter().enumerate() {
+        let units = p.name.encode_utf16().count() + 1;
+        let name_ptr = lp_protocol_buffer.add(str_off) as *mut u16;
+        write_wide_z(name_ptr, units, p.name);
+        str_off += units * 2;
+        let rec = ProtocolInfoW {
+            dw_service_flags: p.flags,
+            i_address_family: p.af,
+            i_max_sock_addr: p.sockaddr_len,
+            i_min_sock_addr: p.sockaddr_len,
+            i_socket_type: p.sock_type,
+            i_protocol: p.protocol,
+            dw_message_size: p.msg_size,
+            lp_protocol: name_ptr,
+        };
+        std::ptr::write_unaligned(
+            lp_protocol_buffer.add(idx * rec_size) as *mut ProtocolInfoW,
+            rec,
+        );
+    }
+    std::ptr::write_unaligned(lpdw_buffer_length, needed as DWORD);
+    protos.len() as INT
 }
 
 pub unsafe extern "win64" fn WSARecvEx(
@@ -1636,11 +1815,34 @@ mod tests {
             ]);
             assert_eq!(port, 8080);
 
-            // EnumProtocolsA delegates cleanly to ws2_32.
+            // EnumProtocolsA/W pack 40-byte Winsock 1.1 PROTOCOL_INFOA/W structs + trailing names.
+            assert_eq!(std::mem::size_of::<ProtocolInfoA>(), 40);
+            assert_eq!(std::mem::offset_of!(ProtocolInfoA, lp_protocol), 32);
+            assert_eq!(std::mem::size_of::<ProtocolInfoW>(), 40);
+            assert_eq!(std::mem::offset_of!(ProtocolInfoW, lp_protocol), 32);
+
             let mut pbuf_len = 0u32;
             let rc = EnumProtocolsA(std::ptr::null(), std::ptr::null_mut(), &mut pbuf_len);
             assert_eq!(rc, SOCKET_ERROR);
-            assert!(pbuf_len > 0);
+            assert_eq!(WSAGetLastError(), WSAENOBUFS);
+            assert!(pbuf_len >= 4 * 40);
+
+            let mut pbuf = vec![0u8; pbuf_len as usize];
+            let count = EnumProtocolsA(std::ptr::null(), pbuf.as_mut_ptr(), &mut pbuf_len);
+            assert_eq!(count, 4);
+            let pi0 = std::ptr::read_unaligned(pbuf.as_ptr() as *const ProtocolInfoA);
+            assert_eq!(pi0.i_address_family, AF_INET as INT);
+            assert_eq!(pi0.i_protocol, IPPROTO_TCP);
+            assert_eq!(read_ansi_z(pi0.lp_protocol, 32), "TCP/IP");
+
+            let filter = [IPPROTO_UDP, 0];
+            let mut wlen = 0u32;
+            assert_eq!(EnumProtocolsW(filter.as_ptr(), std::ptr::null_mut(), &mut wlen), SOCKET_ERROR);
+            let mut wbuf = vec![0u8; wlen as usize];
+            assert_eq!(EnumProtocolsW(filter.as_ptr(), wbuf.as_mut_ptr(), &mut wlen), 2);
+            let piw0 = std::ptr::read_unaligned(wbuf.as_ptr() as *const ProtocolInfoW);
+            assert_eq!(piw0.i_protocol, IPPROTO_UDP);
+            assert_eq!(read_wide_z(piw0.lp_protocol, 32), "UDP/IP");
         }
     }
 

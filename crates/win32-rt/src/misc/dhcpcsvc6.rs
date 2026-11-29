@@ -189,14 +189,27 @@ fn enumerate_ipv6_interfaces() -> Vec<Ipv6InterfaceInfo> {
             let ifa = &*cur;
             if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
                 let sa = &*ifa.ifa_addr;
-                if sa.sa_family as i32 == libc::AF_INET6 {
+                if sa.sa_family as i32 == libc::AF_INET6 && (sa.sa_len as usize) >= 24 {
                     let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
                     let index = libc::if_nametoindex(ifa.ifa_name);
-                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                    let addr = sin6.sin6_addr.s6_addr;
+                    let mut addr = [0u8; 16];
+                    std::ptr::copy_nonoverlapping(
+                        (ifa.ifa_addr as *const u8).add(8),
+                        addr.as_mut_ptr(),
+                        16,
+                    );
                     let netmask = if !ifa.ifa_netmask.is_null() {
-                        let m = &*(ifa.ifa_netmask as *const libc::sockaddr_in6);
-                        m.sin6_addr.s6_addr
+                        let mlen = (*ifa.ifa_netmask).sa_len as usize;
+                        let avail = mlen.saturating_sub(8).min(16);
+                        let mut mask = [0u8; 16];
+                        if avail > 0 {
+                            std::ptr::copy_nonoverlapping(
+                                (ifa.ifa_netmask as *const u8).add(8),
+                                mask.as_mut_ptr(),
+                                avail,
+                            );
+                        }
+                        mask
                     } else {
                         [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0]
                     };
@@ -316,7 +329,8 @@ pub unsafe extern "win64" fn Dhcpv6RequestParams(
         return ERROR_INVALID_PARAMETER;
     }
     let arr = std::ptr::read_unaligned(recd_params);
-    if arr.n_params > 0 && arr.params.is_null() {
+    const MAX_DHCPV6_PARAMS: usize = 256;
+    if (arr.n_params > 0 && arr.params.is_null()) || (arr.n_params as usize) > MAX_DHCPV6_PARAMS {
         return ERROR_INVALID_PARAMETER;
     }
     let adapter_str = read_wide_z(adapter_name, DEFAULT_MAX_STR_LEN);
@@ -357,7 +371,10 @@ pub unsafe extern "win64" fn Dhcpv6RequestParams(
             _ => None,
         };
         if let Some(ref v) = data {
-            total_needed += v.len();
+            total_needed = match total_needed.checked_add(v.len()) {
+                Some(n) if n <= u32::MAX as usize => n,
+                _ => return ERROR_INVALID_PARAMETER,
+            };
         }
         payloads.push(data);
     }
@@ -662,16 +679,42 @@ pub unsafe extern "win64" fn Dhcpv6GetUserClasses(
         return ERROR_INVALID_PARAMETER;
     }
     let name = read_wide_z(adapter_name, DEFAULT_MAX_STR_LEN).to_ascii_lowercase();
-    let has_class = state()
+    let stored = state()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .user_classes
         .get(&name)
-        .is_some_and(|v| !v.is_empty());
-    std::ptr::write_unaligned(count, if has_class { 1 } else { 0 });
-    if !classes.is_null() {
-        std::ptr::write_unaligned(classes, std::ptr::null_mut());
+        .filter(|v| !v.is_empty())
+        .cloned();
+    let Some(bytes) = stored else {
+        std::ptr::write_unaligned(count, 0);
+        if !classes.is_null() {
+            std::ptr::write_unaligned(classes, std::ptr::null_mut());
+        }
+        return ERROR_SUCCESS;
+    };
+    if classes.is_null() {
+        std::ptr::write_unaligned(count, 1);
+        return ERROR_MORE_DATA;
     }
+    let hdr_sz = std::mem::size_of::<Dhcpv6CapiClassId>();
+    let Some(total) = hdr_sz.checked_add(bytes.len()) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    let mem = crate::heap::alloc(total, true) as *mut u8;
+    if mem.is_null() {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    let data_ptr = mem.add(hdr_sz);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data_ptr, bytes.len());
+    let rec = Dhcpv6CapiClassId {
+        flags: 0,
+        data: data_ptr,
+        n_bytes_data: bytes.len() as DWORD,
+    };
+    std::ptr::write_unaligned(mem as *mut Dhcpv6CapiClassId, rec);
+    std::ptr::write_unaligned(count, 1);
+    std::ptr::write_unaligned(classes, mem as LPVOID);
     ERROR_SUCCESS
 }
 
@@ -741,9 +784,23 @@ mod tests {
             let mut n_cls = 0u32;
             assert_eq!(
                 Dhcpv6GetUserClasses(adapter.as_ptr(), &mut n_cls, std::ptr::null_mut()),
+                ERROR_MORE_DATA
+            );
+            assert_eq!(n_cls, 1);
+            let mut cls_ptr: LPVOID = std::ptr::null_mut();
+            assert_eq!(
+                Dhcpv6GetUserClasses(adapter.as_ptr(), &mut n_cls, &mut cls_ptr),
                 ERROR_SUCCESS
             );
             assert_eq!(n_cls, 1);
+            assert!(!cls_ptr.is_null());
+            let out_cid = std::ptr::read_unaligned(cls_ptr as *const Dhcpv6CapiClassId);
+            assert_eq!(out_cid.n_bytes_data, class_data.len() as DWORD);
+            assert_eq!(
+                std::slice::from_raw_parts(out_cid.data, out_cid.n_bytes_data as usize),
+                b"TestClass"
+            );
+            crate::heap::free(cls_ptr);
 
             assert_eq!(Dhcpv6EnableDhcp(adapter.as_ptr(), TRUE), ERROR_SUCCESS);
             let mut enabled = FALSE;

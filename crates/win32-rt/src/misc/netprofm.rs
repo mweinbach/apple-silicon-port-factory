@@ -925,8 +925,24 @@ unsafe extern "win64" fn cpc_find_cp(this: *mut c_void, riid: *const Guid, out: 
     }
 }
 
+unsafe extern "win64" fn nlm_set_simulated_profile_info(
+    _this: *mut ListManagerObj,
+    p_simulated_info: *const c_void,
+) -> HRESULT {
+    if p_simulated_info.is_null() {
+        return E_POINTER;
+    }
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn nlm_clear_simulated_profile_info(
+    _this: *mut ListManagerObj,
+) -> HRESULT {
+    S_OK
+}
+
 fn nlm_vtbl() -> *const usize {
-    static VTBL: OnceLock<[usize; 14]> = OnceLock::new();
+    static VTBL: OnceLock<[usize; 16]> = OnceLock::new();
     register_vtable_once(&VTBL, || [
         nlm_qi as *const () as usize,
         nlm_add_ref as *const () as usize,
@@ -942,6 +958,8 @@ fn nlm_vtbl() -> *const usize {
         nlm_is_connected_to_internet as *const () as usize,
         nlm_is_connected as *const () as usize,
         nlm_get_connectivity as *const () as usize,
+        nlm_set_simulated_profile_info as *const () as usize,
+        nlm_clear_simulated_profile_info as *const () as usize,
     ])
 }
 
@@ -1121,6 +1139,12 @@ mod tests {
             assert!(!cp.is_null());
             com_call_release(cp);
             com_call_release(cpc);
+
+            // Windows 8.1+ INetworkListManager slots 14 (SetSimulatedProfileInfo) & 15 (ClearSimulatedProfileInfo).
+            assert_eq!(com_call_slot(nlm, 14, 0, 0, 0), E_POINTER);
+            let dummy_sim = [0u8; 64];
+            assert_eq!(com_call_slot(nlm, 14, dummy_sim.as_ptr() as u64, 0, 0), E_NOTIMPL);
+            assert_eq!(com_call_slot(nlm, 15, 0, 0, 0), S_OK);
 
             com_call_release(nlm);
         }

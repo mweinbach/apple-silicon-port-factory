@@ -201,35 +201,35 @@ pub fn parse_xml_events(input: &str) -> Result<Vec<XmlEvent>, ()> {
         if bytes[pos] == b'<' {
             let rem = input.get(pos..).ok_or(())?;
             if rem.starts_with("<!--") {
-                let end = rem.find("-->").ok_or(())?;
-                let comment = rem[4..end].to_string();
+                let end = rem[4..].find("-->").ok_or(())?;
+                let comment = rem[4..4 + end].to_string();
                 events.push(XmlEvent::Comment(comment));
-                pos += end + 3;
+                pos += 4 + end + 3;
             } else if rem.starts_with("<![CDATA[") {
-                let end = rem.find("]]>").ok_or(())?;
-                let data = rem[9..end].to_string();
+                let end = rem[9..].find("]]>").ok_or(())?;
+                let data = rem[9..9 + end].to_string();
                 events.push(XmlEvent::CDataStart);
                 if !data.is_empty() {
                     events.push(XmlEvent::Text(data));
                 }
                 events.push(XmlEvent::CDataEnd);
-                pos += end + 3;
+                pos += 9 + end + 3;
             } else if rem.starts_with("<?") {
-                let end = rem.find("?>").ok_or(())?;
-                pos += end + 2;
+                let end = rem[2..].find("?>").ok_or(())?;
+                pos += 2 + end + 2;
             } else if rem.starts_with("<!") {
-                let end = rem.find('>').ok_or(())?;
-                pos += end + 1;
+                let end = rem[2..].find('>').ok_or(())?;
+                pos += 2 + end + 1;
             } else if rem.starts_with("</") {
-                let end = rem.find('>').ok_or(())?;
-                let tag = rem[2..end].trim();
+                let end = rem[2..].find('>').ok_or(())?;
+                let tag = rem[2..2 + end].trim();
                 let expected = open_tags.pop().ok_or(())?;
                 if expected != tag {
                     return Err(());
                 }
                 ns_stack.pop();
                 events.push(XmlEvent::EndElement);
-                pos += end + 1;
+                pos += 2 + end + 1;
             } else {
                 // Start tag (or self-closing tag)
                 let (tag_str, consumed) = scan_start_tag(rem).ok_or(())?;

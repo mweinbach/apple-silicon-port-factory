@@ -34,12 +34,21 @@ const FWP_E_PROVIDER_CONTEXT_NOT_FOUND: DWORD = 0x8032_0006;
 const FWP_E_SUBLAYER_NOT_FOUND: DWORD = 0x8032_0007;
 const FWP_E_NOT_FOUND: DWORD = 0x8032_0008;
 const FWP_E_ALREADY_EXISTS: DWORD = 0x8032_0009;
-const FWP_E_IN_PROGRESS: DWORD = 0x8032_000B;
-const FWP_E_TXN_IN_PROGRESS: DWORD = 0x8032_000F;
-const FWP_E_NO_TXN_IN_PROGRESS: DWORD = 0x8032_0010;
-const FWP_E_NULL_POINTER: DWORD = 0x8032_001D;
-const FWP_E_INVALID_ENUMERATOR: DWORD = 0x8032_0014;
-const FWP_E_SESSION_ABORTED: DWORD = 0x8032_0012;
+const FWP_E_NO_TXN_IN_PROGRESS: DWORD = 0x8032_000D;
+const FWP_E_TXN_IN_PROGRESS: DWORD = 0x8032_000E;
+const FWP_E_SESSION_ABORTED: DWORD = 0x8032_0010;
+const FWP_E_NULL_POINTER: DWORD = 0x8032_001C;
+const FWP_E_INVALID_ENUMERATOR: DWORD = 0x8032_001D;
+
+const FWP_EMPTY: u32 = 0;
+const FWP_UINT8: u32 = 1;
+const FWP_UINT16: u32 = 2;
+const FWP_UINT32: u32 = 3;
+const FWP_UINT64: u32 = 4;
+const FWP_INT8: u32 = 5;
+const FWP_INT16: u32 = 6;
+const FWP_INT32: u32 = 7;
+const FWP_INT64: u32 = 8;
 
 const WSAEFAULT: i32 = 10014;
 const WSAEOPNOTSUPP: i32 = 10045;
@@ -112,12 +121,17 @@ pub struct FwpmFilter0Header {
     pub filter_condition: LPVOID,
     pub action_type: u32,
     pub action_key: Guid,
+    // 16-byte `union { UINT64 rawContext; GUID providerContextKey; }` at offset 152..168
     pub raw_context: u64,
+    pub raw_context_hi: u64,
     pub reserved: *mut Guid,
     pub filter_id: u64,
     pub effective_weight_type: u32,
     pub effective_weight_val: u64,
 }
+const _: () = assert!(std::mem::size_of::<FwpmFilter0Header>() == 200);
+const _: () = assert!(std::mem::offset_of!(FwpmFilter0Header, filter_id) == 176);
+const _: () = assert!(std::mem::offset_of!(FwpmFilter0Header, effective_weight_type) == 184);
 
 // ---------------------------------------------------------------------------
 // In-memory WFP engine state
@@ -153,9 +167,7 @@ struct StoredProvider {
 struct StoredCallout {
     key: Guid,
     id: u32,
-    #[allow(dead_code)]
     name: String,
-    #[allow(dead_code)]
     description: String,
     flags: u32,
     applicable_layer: Guid,
@@ -183,7 +195,7 @@ struct EnumCursor<T> {
 #[derive(Default)]
 struct EngineSession {
     in_txn: bool,
-    options: BTreeMap<u32, u64>,
+    options: BTreeMap<u32, (u32, u64)>,
 }
 
 #[derive(Default)]
@@ -285,6 +297,7 @@ unsafe fn alloc_filter_block(f: &StoredFilter) -> *mut FwpmFilter0Header {
         action_type: f.action_type,
         action_key: Guid::ZERO,
         raw_context: f.raw_context,
+        raw_context_hi: 0,
         reserved: std::ptr::null_mut(),
         filter_id: f.id,
         effective_weight_type: 0,
@@ -295,14 +308,15 @@ unsafe fn alloc_filter_block(f: &StoredFilter) -> *mut FwpmFilter0Header {
 }
 
 unsafe fn alloc_filter_array_block(items: &[StoredFilter]) -> *mut *mut FwpmFilter0Header {
+    let align8 = |n: usize| (n + 7) & !7;
     let ptrs_sz = items.len() * std::mem::size_of::<*mut FwpmFilter0Header>();
     let hdr_sz = std::mem::size_of::<FwpmFilter0Header>();
-    let mut total = ptrs_sz;
+    let mut total = align8(ptrs_sz);
     let mut wide_pairs = Vec::with_capacity(items.len());
     for f in items {
         let nw = to_wide_z(&f.name);
         let dw = to_wide_z(&f.description);
-        total += hdr_sz + (nw.len() + dw.len()) * 2;
+        total += align8(hdr_sz + (nw.len() + dw.len()) * 2);
         wide_pairs.push((nw, dw));
     }
     let base = crate::heap::alloc(total.max(8), true) as *mut u8;
@@ -310,7 +324,7 @@ unsafe fn alloc_filter_array_block(items: &[StoredFilter]) -> *mut *mut FwpmFilt
         return std::ptr::null_mut();
     }
     let arr = base as *mut *mut FwpmFilter0Header;
-    let mut off = ptrs_sz;
+    let mut off = align8(ptrs_sz);
     for (idx, (f, (nw, dw))) in items.iter().zip(wide_pairs.iter()).enumerate() {
         let item_ptr = base.add(off) as *mut FwpmFilter0Header;
         let name_ptr = base.add(off + hdr_sz) as *mut u16;
@@ -342,6 +356,7 @@ unsafe fn alloc_filter_array_block(items: &[StoredFilter]) -> *mut *mut FwpmFilt
             action_type: f.action_type,
             action_key: Guid::ZERO,
             raw_context: f.raw_context,
+            raw_context_hi: 0,
             reserved: std::ptr::null_mut(),
             filter_id: f.id,
             effective_weight_type: 0,
@@ -349,7 +364,7 @@ unsafe fn alloc_filter_array_block(items: &[StoredFilter]) -> *mut *mut FwpmFilt
         };
         std::ptr::write_unaligned(item_ptr, out);
         std::ptr::write_unaligned(arr.add(idx), item_ptr);
-        off += hdr_sz + (nw.len() + dw.len()) * 2;
+        off += align8(hdr_sz + (nw.len() + dw.len()) * 2);
     }
     arr
 }
@@ -423,14 +438,25 @@ pub unsafe extern "win64" fn FwpmEngineGetOption0(
     let Some(eng) = st.engines.get(&(engine_handle as usize)) else {
         return FWP_E_SESSION_ABORTED;
     };
-    let v = eng.options.get(&option).copied().unwrap_or(0);
-    // FWP_VALUE0: { type: u32 (FWP_UINT32 = 3), value: u64 }
-    let mem = crate::heap::alloc(16, true) as *mut u8;
+    let (ty, v) = eng.options.get(&option).copied().unwrap_or((FWP_UINT32, 0));
+    let alloc_sz = if ty == FWP_UINT64 || ty == FWP_INT64 { 24 } else { 16 };
+    let mem = crate::heap::alloc(alloc_sz, true) as *mut u8;
     if mem.is_null() {
         return ERROR_NOT_ENOUGH_MEMORY;
     }
-    std::ptr::write_unaligned(mem as *mut u32, 3u32);
-    std::ptr::write_unaligned(mem.add(8) as *mut u64, v);
+    std::ptr::write_unaligned(mem as *mut u32, ty);
+    match ty {
+        FWP_EMPTY => {}
+        FWP_UINT8 | FWP_INT8 => std::ptr::write_unaligned(mem.add(8), v as u8),
+        FWP_UINT16 | FWP_INT16 => std::ptr::write_unaligned(mem.add(8) as *mut u16, v as u16),
+        FWP_UINT32 | FWP_INT32 => std::ptr::write_unaligned(mem.add(8) as *mut u32, v as u32),
+        FWP_UINT64 | FWP_INT64 => {
+            let val_ptr = mem.add(16) as *mut u64;
+            std::ptr::write_unaligned(val_ptr, v);
+            std::ptr::write_unaligned(mem.add(8) as *mut *mut u64, val_ptr);
+        }
+        _ => std::ptr::write_unaligned(mem.add(8) as *mut u32, v as u32),
+    }
     std::ptr::write_unaligned(value, mem as LPVOID);
     ERROR_SUCCESS
 }
@@ -443,12 +469,26 @@ pub unsafe extern "win64" fn FwpmEngineSetOption0(
     if new_value.is_null() {
         return FWP_E_NULL_POINTER;
     }
+    let ty = std::ptr::read_unaligned(new_value as *const u32);
+    let val = match ty {
+        FWP_EMPTY => 0u64,
+        FWP_UINT8 | FWP_INT8 => std::ptr::read_unaligned(new_value.add(8)) as u64,
+        FWP_UINT16 | FWP_INT16 => std::ptr::read_unaligned(new_value.add(8) as *const u16) as u64,
+        FWP_UINT32 | FWP_INT32 => std::ptr::read_unaligned(new_value.add(8) as *const u32) as u64,
+        FWP_UINT64 | FWP_INT64 => {
+            let ptr = std::ptr::read_unaligned(new_value.add(8) as *const *const u64);
+            if ptr.is_null() {
+                return FWP_E_NULL_POINTER;
+            }
+            std::ptr::read_unaligned(ptr)
+        }
+        _ => return ERROR_INVALID_PARAMETER,
+    };
     let mut st = wfp().lock().unwrap_or_else(|e| e.into_inner());
     let Some(eng) = st.engines.get_mut(&(engine_handle as usize)) else {
         return FWP_E_SESSION_ABORTED;
     };
-    let val = std::ptr::read_unaligned(new_value.add(8) as *const u64);
-    eng.options.insert(option, val);
+    eng.options.insert(option, (ty, val));
     ERROR_SUCCESS
 }
 
@@ -698,23 +738,40 @@ pub unsafe extern "win64" fn FwpmSubLayerEnum0(
     if slice.is_empty() {
         return ERROR_SUCCESS;
     }
+    let align8 = |n: usize| (n + 7) & !7;
     let ptrs_sz = slice.len() * std::mem::size_of::<*mut FwpmSubLayer0>();
     let hdr_sz = std::mem::size_of::<FwpmSubLayer0>();
-    let total = ptrs_sz + slice.len() * hdr_sz;
+    let mut total = align8(ptrs_sz);
+    let mut wide_pairs = Vec::with_capacity(slice.len());
+    for sl in &slice {
+        let nw = to_wide_z(&sl.name);
+        let dw = to_wide_z(&sl.description);
+        total += align8(hdr_sz + (nw.len() + dw.len()) * 2);
+        wide_pairs.push((nw, dw));
+    }
     let base = crate::heap::alloc(total, true) as *mut u8;
     if base.is_null() {
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     let arr = base as *mut *mut FwpmSubLayer0;
-    for (i, sl) in slice.iter().enumerate() {
-        let slot = base.add(ptrs_sz + i * hdr_sz) as *mut FwpmSubLayer0;
+    let mut off = align8(ptrs_sz);
+    for (i, (sl, (nw, dw))) in slice.iter().zip(wide_pairs.iter()).enumerate() {
+        let slot = base.add(off) as *mut FwpmSubLayer0;
+        let name_ptr = base.add(off + hdr_sz) as *mut u16;
+        for (j, &u) in nw.iter().enumerate() {
+            std::ptr::write_unaligned(name_ptr.add(j), u);
+        }
+        let desc_ptr = base.add(off + hdr_sz + nw.len() * 2) as *mut u16;
+        for (j, &u) in dw.iter().enumerate() {
+            std::ptr::write_unaligned(desc_ptr.add(j), u);
+        }
         std::ptr::write_unaligned(
             slot,
             FwpmSubLayer0 {
                 sub_layer_key: sl.key,
                 display_data: FwpmDisplayData0 {
-                    name: std::ptr::null_mut(),
-                    description: std::ptr::null_mut(),
+                    name: name_ptr,
+                    description: desc_ptr,
                 },
                 flags: sl.flags,
                 provider_key: std::ptr::null_mut(),
@@ -726,6 +783,7 @@ pub unsafe extern "win64" fn FwpmSubLayerEnum0(
             },
         );
         std::ptr::write_unaligned(arr.add(i), slot);
+        off += align8(hdr_sz + (nw.len() + dw.len()) * 2);
     }
     std::ptr::write_unaligned(entries, arr);
     std::ptr::write_unaligned(num_entries_returned, slice.len() as u32);
@@ -1136,32 +1194,62 @@ pub unsafe extern "win64" fn FwpmProviderEnum0(
     if slice.is_empty() {
         return ERROR_SUCCESS;
     }
+    let align8 = |n: usize| (n + 7) & !7;
     let ptrs_sz = slice.len() * std::mem::size_of::<*mut FwpmProvider0>();
     let hdr_sz = std::mem::size_of::<FwpmProvider0>();
-    let base = crate::heap::alloc(ptrs_sz + slice.len() * hdr_sz, true) as *mut u8;
+    let mut total = align8(ptrs_sz);
+    let mut wide_triples = Vec::with_capacity(slice.len());
+    for p in &slice {
+        let nw = to_wide_z(&p.name);
+        let dw = to_wide_z(&p.description);
+        let sw = if p.service_name.is_empty() { None } else { Some(to_wide_z(&p.service_name)) };
+        let sw_len = sw.as_ref().map_or(0, Vec::len);
+        total += align8(hdr_sz + (nw.len() + dw.len() + sw_len) * 2);
+        wide_triples.push((nw, dw, sw));
+    }
+    let base = crate::heap::alloc(total, true) as *mut u8;
     if base.is_null() {
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     let arr = base as *mut *mut FwpmProvider0;
-    for (i, p) in slice.iter().enumerate() {
-        let slot = base.add(ptrs_sz + i * hdr_sz) as *mut FwpmProvider0;
+    let mut off = align8(ptrs_sz);
+    for (i, (p, (nw, dw, sw))) in slice.iter().zip(wide_triples.iter()).enumerate() {
+        let slot = base.add(off) as *mut FwpmProvider0;
+        let name_ptr = base.add(off + hdr_sz) as *mut u16;
+        for (j, &u) in nw.iter().enumerate() {
+            std::ptr::write_unaligned(name_ptr.add(j), u);
+        }
+        let desc_ptr = base.add(off + hdr_sz + nw.len() * 2) as *mut u16;
+        for (j, &u) in dw.iter().enumerate() {
+            std::ptr::write_unaligned(desc_ptr.add(j), u);
+        }
+        let (svc_ptr, sw_len) = if let Some(sv) = sw {
+            let sp = base.add(off + hdr_sz + (nw.len() + dw.len()) * 2) as *mut u16;
+            for (j, &u) in sv.iter().enumerate() {
+                std::ptr::write_unaligned(sp.add(j), u);
+            }
+            (sp, sv.len())
+        } else {
+            (std::ptr::null_mut(), 0)
+        };
         std::ptr::write_unaligned(
             slot,
             FwpmProvider0 {
                 provider_key: p.key,
                 display_data: FwpmDisplayData0 {
-                    name: std::ptr::null_mut(),
-                    description: std::ptr::null_mut(),
+                    name: name_ptr,
+                    description: desc_ptr,
                 },
                 flags: p.flags,
                 provider_data: FwpByteBlob {
                     size: 0,
                     data: std::ptr::null_mut(),
                 },
-                service_name: std::ptr::null_mut(),
+                service_name: svc_ptr,
             },
         );
         std::ptr::write_unaligned(arr.add(i), slot);
+        off += align8(hdr_sz + (nw.len() + dw.len() + sw_len) * 2);
     }
     std::ptr::write_unaligned(entries, arr);
     std::ptr::write_unaligned(num_entries_returned, slice.len() as u32);
@@ -1276,17 +1364,30 @@ pub unsafe extern "win64" fn FwpmCalloutGetById0(
     let Some(c) = found else {
         return FWP_E_CALLOUT_NOT_FOUND;
     };
-    let ptr = crate::heap::alloc(std::mem::size_of::<FwpmCallout0>(), true) as *mut FwpmCallout0;
-    if ptr.is_null() {
+    let nw = to_wide_z(&c.name);
+    let dw = to_wide_z(&c.description);
+    let hdr_sz = std::mem::size_of::<FwpmCallout0>();
+    let total = hdr_sz + (nw.len() + dw.len()) * 2;
+    let base = crate::heap::alloc(total, true) as *mut u8;
+    if base.is_null() {
         return ERROR_NOT_ENOUGH_MEMORY;
     }
+    let name_ptr = base.add(hdr_sz) as *mut u16;
+    for (j, &u) in nw.iter().enumerate() {
+        std::ptr::write_unaligned(name_ptr.add(j), u);
+    }
+    let desc_ptr = base.add(hdr_sz + nw.len() * 2) as *mut u16;
+    for (j, &u) in dw.iter().enumerate() {
+        std::ptr::write_unaligned(desc_ptr.add(j), u);
+    }
+    let ptr = base as *mut FwpmCallout0;
     std::ptr::write_unaligned(
         ptr,
         FwpmCallout0 {
             callout_key: c.key,
             display_data: FwpmDisplayData0 {
-                name: std::ptr::null_mut(),
-                description: std::ptr::null_mut(),
+                name: name_ptr,
+                description: desc_ptr,
             },
             flags: c.flags,
             provider_key: std::ptr::null_mut(),
@@ -1382,22 +1483,40 @@ pub unsafe extern "win64" fn FwpmCalloutEnum0(
     if slice.is_empty() {
         return ERROR_SUCCESS;
     }
+    let align8 = |n: usize| (n + 7) & !7;
     let ptrs_sz = slice.len() * std::mem::size_of::<*mut FwpmCallout0>();
     let hdr_sz = std::mem::size_of::<FwpmCallout0>();
-    let base = crate::heap::alloc(ptrs_sz + slice.len() * hdr_sz, true) as *mut u8;
+    let mut total = align8(ptrs_sz);
+    let mut wide_pairs = Vec::with_capacity(slice.len());
+    for c in &slice {
+        let nw = to_wide_z(&c.name);
+        let dw = to_wide_z(&c.description);
+        total += align8(hdr_sz + (nw.len() + dw.len()) * 2);
+        wide_pairs.push((nw, dw));
+    }
+    let base = crate::heap::alloc(total, true) as *mut u8;
     if base.is_null() {
         return ERROR_NOT_ENOUGH_MEMORY;
     }
     let arr = base as *mut *mut FwpmCallout0;
-    for (i, c) in slice.iter().enumerate() {
-        let slot = base.add(ptrs_sz + i * hdr_sz) as *mut FwpmCallout0;
+    let mut off = align8(ptrs_sz);
+    for (i, (c, (nw, dw))) in slice.iter().zip(wide_pairs.iter()).enumerate() {
+        let slot = base.add(off) as *mut FwpmCallout0;
+        let name_ptr = base.add(off + hdr_sz) as *mut u16;
+        for (j, &u) in nw.iter().enumerate() {
+            std::ptr::write_unaligned(name_ptr.add(j), u);
+        }
+        let desc_ptr = base.add(off + hdr_sz + nw.len() * 2) as *mut u16;
+        for (j, &u) in dw.iter().enumerate() {
+            std::ptr::write_unaligned(desc_ptr.add(j), u);
+        }
         std::ptr::write_unaligned(
             slot,
             FwpmCallout0 {
                 callout_key: c.key,
                 display_data: FwpmDisplayData0 {
-                    name: std::ptr::null_mut(),
-                    description: std::ptr::null_mut(),
+                    name: name_ptr,
+                    description: desc_ptr,
                 },
                 flags: c.flags,
                 provider_key: std::ptr::null_mut(),
@@ -1410,6 +1529,7 @@ pub unsafe extern "win64" fn FwpmCalloutEnum0(
             },
         );
         std::ptr::write_unaligned(arr.add(i), slot);
+        off += align8(hdr_sz + (nw.len() + dw.len()) * 2);
     }
     std::ptr::write_unaligned(entries, arr);
     std::ptr::write_unaligned(num_entries_returned, slice.len() as u32);
@@ -1730,7 +1850,10 @@ pub unsafe extern "win64" fn IPsecSaDbGetSecurityInfo0(_h: HANDLE, _si: DWORD, _
 pub unsafe extern "win64" fn IPsecSaDbSetSecurityInfo0(_h: HANDLE, _si: DWORD, _o: LPVOID, _g: LPVOID, _d: LPVOID, _s: LPVOID) -> DWORD { ERROR_NOT_SUPPORTED }
 pub unsafe extern "win64" fn IPsecSaDestroyEnumHandle0(h: HANDLE, eh: HANDLE) -> DWORD { destroy_empty_enum(h, eh) }
 pub unsafe extern "win64" fn IPsecSaEnum0(h: HANDLE, eh: HANDLE, _n: u32, e: *mut LPVOID, r: *mut u32) -> DWORD { next_empty_enum(h, eh, e, r) }
-pub unsafe extern "win64" fn IPsecSaInitiateAsync0(_h: HANDLE, _t: LPVOID, _cb: LPVOID, _ctx: LPVOID, _ah: *mut HANDLE) -> DWORD { FWP_E_IN_PROGRESS }
+pub unsafe extern "win64" fn IPsecSaInitiateAsync0(_h: HANDLE, _t: LPVOID, _cb: LPVOID, _ctx: LPVOID, ah: *mut HANDLE) -> DWORD {
+    if !ah.is_null() { std::ptr::write_unaligned(ah, std::ptr::null_mut()); }
+    ERROR_NOT_SUPPORTED
+}
 
 pub unsafe extern "win64" fn IkeextGetConfigParameters0(_h: HANDLE, _p: *mut LPVOID) -> DWORD { RPC_S_CANNOT_SUPPORT }
 pub unsafe extern "win64" fn IkeextGetStatistics0(_h: HANDLE, _s: LPVOID) -> DWORD { RPC_S_CANNOT_SUPPORT }
@@ -1863,6 +1986,7 @@ mod tests {
                 action_type: 0x1002,
                 action_key: Guid::ZERO,
                 raw_context: 42,
+                raw_context_hi: 0,
                 reserved: std::ptr::null_mut(),
                 filter_id: 0,
                 effective_weight_type: 0,
@@ -1893,6 +2017,38 @@ mod tests {
             assert!((*app_blob).size > 0);
             let mut raw_blob = app_blob as LPVOID;
             FwpmFreeMemory0(&mut raw_blob);
+
+            // FwpmEngineSetOption0 / GetOption0 with FWP_UINT32 and FWP_UINT64 (pointed-to u64).
+            let mut opt32 = [0u8; 16];
+            std::ptr::write_unaligned(opt32.as_mut_ptr() as *mut u32, FWP_UINT32);
+            std::ptr::write_unaligned(opt32.as_mut_ptr().add(8) as *mut u32, 0x1234_5678);
+            assert_eq!(FwpmEngineSetOption0(eng, 1, opt32.as_ptr()), ERROR_SUCCESS);
+            let mut got32: LPVOID = std::ptr::null_mut();
+            assert_eq!(FwpmEngineGetOption0(eng, 1, &mut got32), ERROR_SUCCESS);
+            assert_eq!(std::ptr::read_unaligned(got32 as *const u32), FWP_UINT32);
+            assert_eq!(std::ptr::read_unaligned((got32 as *const u8).add(8) as *const u32), 0x1234_5678);
+            FwpmFreeMemory0(&mut got32);
+
+            let val64: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+            let mut opt64 = [0u8; 16];
+            std::ptr::write_unaligned(opt64.as_mut_ptr() as *mut u32, FWP_UINT64);
+            std::ptr::write_unaligned(opt64.as_mut_ptr().add(8) as *mut *const u64, &val64 as *const u64);
+            assert_eq!(FwpmEngineSetOption0(eng, 2, opt64.as_ptr()), ERROR_SUCCESS);
+            let mut got64: LPVOID = std::ptr::null_mut();
+            assert_eq!(FwpmEngineGetOption0(eng, 2, &mut got64), ERROR_SUCCESS);
+            assert_eq!(std::ptr::read_unaligned(got64 as *const u32), FWP_UINT64);
+            let got64_ptr = std::ptr::read_unaligned((got64 as *const u8).add(8) as *const *const u64);
+            assert!(!got64_ptr.is_null());
+            assert_eq!(std::ptr::read_unaligned(got64_ptr), val64);
+            FwpmFreeMemory0(&mut got64);
+
+            // IPsecSaInitiateAsync0 must null *ah and return ERROR_NOT_SUPPORTED.
+            let mut ah: HANDLE = 0x1234 as HANDLE;
+            assert_eq!(
+                IPsecSaInitiateAsync0(eng, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut ah),
+                ERROR_NOT_SUPPORTED
+            );
+            assert!(ah.is_null());
 
             assert_eq!(FwpmEngineClose0(eng), ERROR_SUCCESS);
         }

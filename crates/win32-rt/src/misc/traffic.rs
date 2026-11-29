@@ -29,19 +29,37 @@ const MAX_STRING_LENGTH: usize = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct TcIfcDescriptorHeader {
-    length: ULONG,
-    p_interface_name: *mut u16,
-    p_interface_id: *mut u16,
-    address_list_desc: AddressListDescriptor,
+struct NetworkAddress {
+    address_length: u16,
+    address_type: u16,
+    address: [u8; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NetworkAddressList {
+    address_count: i32,
+    address_type: u16,
+    address: [NetworkAddress; 1],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct AddressListDescriptor {
     media_type: ULONG,
-    address_list_count: i32,
+    address_list: NetworkAddressList,
 }
+const _: () = assert!(std::mem::size_of::<AddressListDescriptor>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TcIfcDescriptorHeader {
+    length: ULONG,
+    p_interface_name: *mut u16,
+    p_interface_id: *mut u16,
+    address_list_desc: AddressListDescriptor,
+}
+const _: () = assert!(std::mem::size_of::<TcIfcDescriptorHeader>() == 40);
 
 struct TcClient {
     #[allow(dead_code)]
@@ -217,7 +235,15 @@ pub unsafe extern "win64" fn TcEnumerateInterfaces(
                 p_interface_id: id_ptr,
                 address_list_desc: AddressListDescriptor {
                     media_type: 0, // NdisMedium802_3
-                    address_list_count: 0,
+                    address_list: NetworkAddressList {
+                        address_count: 0,
+                        address_type: 0,
+                        address: [NetworkAddress {
+                            address_length: 0,
+                            address_type: 0,
+                            address: [0],
+                        }],
+                    },
                 },
             };
             std::ptr::write_unaligned(base as *mut TcIfcDescriptorHeader, hdr);

@@ -225,12 +225,17 @@ enum HandshakeState {
     Aborted,
 }
 
+const MAX_WS_HEADERS: usize = 256;
+const MAX_WS_HEADER_LEN: usize = 64 * 1024;
+const MAX_WS_PAYLOAD_LEN: usize = 64 * 1024 * 1024;
+
 struct PendingSend {
     wire_bytes: Vec<u8>,
     sent_offset: usize,
     in_flight: bool,
     app_context: usize,
     buffer_type: u32,
+    internal: bool,
 }
 
 struct PendingRecv {
@@ -260,9 +265,11 @@ struct WebSocketSession {
     offered_subprotocols: Vec<String>,
     handshake_headers: Option<OwnedHeaderList>,
 
-    // Send queue
+    // Send queue & RFC 6455 §5.4 outbound fragmentation state
     send_queue: VecDeque<PendingSend>,
     active_send_action: Option<usize>,
+    send_frag_kind: Option<u8>,
+    send_utf8_tail: Vec<u8>,
 
     // Receive queue & wire parser
     recv_queue: VecDeque<PendingRecv>,
@@ -293,6 +300,8 @@ impl WebSocketSession {
             handshake_headers: None,
             send_queue: VecDeque::new(),
             active_send_action: None,
+            send_frag_kind: None,
+            send_utf8_tail: Vec::new(),
             recv_queue: VecDeque::new(),
             recv_staging: vec![0u8; 4096],
             recv_wire_in_flight: false,
@@ -304,22 +313,85 @@ impl WebSocketSession {
         }
     }
 
+    fn validate_utf8_stream(tail: &mut Vec<u8>, chunk: &[u8], fin: bool) -> Result<(), HRESULT> {
+        let mut combined;
+        let slice: &[u8] = if tail.is_empty() {
+            chunk
+        } else {
+            combined = Vec::with_capacity(tail.len() + chunk.len());
+            combined.extend_from_slice(tail);
+            combined.extend_from_slice(chunk);
+            &combined
+        };
+        match std::str::from_utf8(slice) {
+            Ok(_) => {
+                tail.clear();
+                Ok(())
+            }
+            Err(e) => {
+                if e.error_len().is_some() || fin {
+                    Err(E_WEB_SOCKET_PROTOCOL_ERROR)
+                } else {
+                    let rem = &slice[e.valid_up_to()..];
+                    tail.clear();
+                    tail.extend_from_slice(rem);
+                    Ok(())
+                }
+            }
+        }
+    }
+
     fn encode_frame(
-        &self,
+        &mut self,
         buffer_type: u32,
         payload: &[u8],
         close_status: u16,
     ) -> Result<Vec<u8>, HRESULT> {
         let (fin, opcode, full_payload): (bool, u8, Vec<u8>) = match buffer_type {
             WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE => {
-                if !self.disable_utf8_check && std::str::from_utf8(payload).is_err() {
-                    return Err(E_WEB_SOCKET_PROTOCOL_ERROR);
+                if self.send_frag_kind == Some(0x2) {
+                    return Err(E_INVALIDARG);
                 }
-                (true, 0x1, payload.to_vec())
+                let mut next_tail = self.send_utf8_tail.clone();
+                if !self.disable_utf8_check {
+                    Self::validate_utf8_stream(&mut next_tail, payload, true)?;
+                } else {
+                    next_tail.clear();
+                }
+                let op = if self.send_frag_kind == Some(0x1) { 0x0 } else { 0x1 };
+                self.send_frag_kind = None;
+                self.send_utf8_tail = next_tail;
+                (true, op, payload.to_vec())
             }
-            WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE => (false, 0x1, payload.to_vec()),
-            WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE => (true, 0x2, payload.to_vec()),
-            WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE => (false, 0x2, payload.to_vec()),
+            WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE => {
+                if self.send_frag_kind == Some(0x2) {
+                    return Err(E_INVALIDARG);
+                }
+                let mut next_tail = self.send_utf8_tail.clone();
+                if !self.disable_utf8_check {
+                    Self::validate_utf8_stream(&mut next_tail, payload, false)?;
+                }
+                let op = if self.send_frag_kind == Some(0x1) { 0x0 } else { 0x1 };
+                self.send_frag_kind = Some(0x1);
+                self.send_utf8_tail = next_tail;
+                (false, op, payload.to_vec())
+            }
+            WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE => {
+                if self.send_frag_kind == Some(0x1) {
+                    return Err(E_INVALIDARG);
+                }
+                let op = if self.send_frag_kind == Some(0x2) { 0x0 } else { 0x2 };
+                self.send_frag_kind = None;
+                (true, op, payload.to_vec())
+            }
+            WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE => {
+                if self.send_frag_kind == Some(0x1) {
+                    return Err(E_INVALIDARG);
+                }
+                let op = if self.send_frag_kind == Some(0x2) { 0x0 } else { 0x2 };
+                self.send_frag_kind = Some(0x2);
+                (false, op, payload.to_vec())
+            }
             WEB_SOCKET_CLOSE_BUFFER_TYPE => {
                 let mut v = Vec::with_capacity(2 + payload.len());
                 if close_status != 0 || !payload.is_empty() {
@@ -518,7 +590,8 @@ impl WebSocketSession {
                     });
                 }
                 0x9 => {
-                    // RFC 6455: automatically queue Pong response for incoming Ping.
+                    // RFC 6455: automatically queue internal Pong response for incoming Ping
+                    // without emitting a spurious application SEND_COMPLETE callback.
                     if let Ok(pong_wire) =
                         self.encode_frame(WEB_SOCKET_UNSOLICITED_PONG_BUFFER_TYPE, &payload, 0)
                     {
@@ -528,6 +601,7 @@ impl WebSocketSession {
                             in_flight: false,
                             app_context: 0,
                             buffer_type: WEB_SOCKET_UNSOLICITED_PONG_BUFFER_TYPE,
+                            internal: true,
                         });
                     }
                 }
@@ -627,10 +701,18 @@ unsafe fn read_headers(
     if count > 0 && headers.is_null() {
         return Err(E_INVALIDARG);
     }
+    if (count as usize) > MAX_WS_HEADERS {
+        return Err(E_INVALIDARG);
+    }
     let mut out = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
         let h = std::ptr::read_unaligned(headers.add(i));
         if h.pc_name.is_null() || h.pc_value.is_null() {
+            return Err(E_INVALIDARG);
+        }
+        if (h.ul_name_length as usize) > MAX_WS_HEADER_LEN
+            || (h.ul_value_length as usize) > MAX_WS_HEADER_LEN
+        {
             return Err(E_INVALIDARG);
         }
         let mut k = vec![0u8; h.ul_name_length as usize];
@@ -763,28 +845,38 @@ pub unsafe extern "win64" fn WebSocketBeginClientHandshake(
     if h_web_socket.is_null() || p_additional_headers.is_null() || pul_additional_header_count.is_null() {
         return E_INVALIDARG;
     }
-    let init_headers = match read_headers(p_initial_headers, ul_initial_header_count) {
+    // Validate caller's initial headers, but do not duplicate them into `pAdditionalHeaders`.
+    let _init_headers = match read_headers(p_initial_headers, ul_initial_header_count) {
         Ok(h) => h,
         Err(hr) => return hr,
     };
 
-    let mut subprotos = Vec::new();
-    if ul_subprotocol_count > 0 && !psz_subprotocols.is_null() {
-        for i in 0..ul_subprotocol_count as usize {
-            let p = std::ptr::read_unaligned(psz_subprotocols.add(i));
-            if !p.is_null() {
-                subprotos.push(crate::strings::read_ansi_z(p, 256));
-            }
-        }
+    if (ul_subprotocol_count > 0 && psz_subprotocols.is_null())
+        || (ul_subprotocol_count as usize) > MAX_WS_HEADERS
+    {
+        return E_INVALIDARG;
     }
-    let mut exts = Vec::new();
-    if ul_extension_count > 0 && !psz_extensions.is_null() {
-        for i in 0..ul_extension_count as usize {
-            let p = std::ptr::read_unaligned(psz_extensions.add(i));
-            if !p.is_null() {
-                exts.push(crate::strings::read_ansi_z(p, 256));
-            }
+    let mut subprotos = Vec::with_capacity(ul_subprotocol_count as usize);
+    for i in 0..ul_subprotocol_count as usize {
+        let p = std::ptr::read_unaligned(psz_subprotocols.add(i));
+        if p.is_null() {
+            return E_INVALIDARG;
         }
+        subprotos.push(crate::strings::read_ansi_z(p, 256));
+    }
+
+    if (ul_extension_count > 0 && psz_extensions.is_null())
+        || (ul_extension_count as usize) > MAX_WS_HEADERS
+    {
+        return E_INVALIDARG;
+    }
+    let mut exts = Vec::with_capacity(ul_extension_count as usize);
+    for i in 0..ul_extension_count as usize {
+        let p = std::ptr::read_unaligned(psz_extensions.add(i));
+        if p.is_null() {
+            return E_INVALIDARG;
+        }
+        exts.push(crate::strings::read_ansi_z(p, 256));
     }
 
     let mut map = sessions().lock().unwrap_or_else(|e| e.into_inner());
@@ -800,7 +892,7 @@ pub unsafe extern "win64" fn WebSocketBeginClientHandshake(
     sess.client_key = Some(key.clone());
     sess.offered_subprotocols = subprotos.clone();
 
-    let mut out_pairs: Vec<(String, String)> = init_headers;
+    let mut out_pairs: Vec<(String, String)> = Vec::with_capacity(6);
     out_pairs.push(("Connection".to_string(), "Upgrade".to_string()));
     out_pairs.push(("Upgrade".to_string(), "websocket".to_string()));
     out_pairs.push(("Sec-WebSocket-Key".to_string(), key));
@@ -1000,6 +1092,9 @@ pub unsafe extern "win64" fn WebSocketSend(
     let (payload, close_status) = if !p_buffer.is_null() {
         let b = std::ptr::read_unaligned(p_buffer);
         let len = b.ul_buffer_length as usize;
+        if len > MAX_WS_PAYLOAD_LEN {
+            return E_OUTOFMEMORY;
+        }
         let mut data = Vec::new();
         if len > 0 {
             if b.pb_buffer.is_null() {
@@ -1034,6 +1129,7 @@ pub unsafe extern "win64" fn WebSocketSend(
         in_flight: false,
         app_context: context as usize,
         buffer_type,
+        internal: false,
     });
     S_OK
 }
@@ -1110,6 +1206,13 @@ pub unsafe extern "win64" fn WebSocketGetAction(
     let check_recv = (e_action_queue & WEB_SOCKET_RECEIVE_ACTION_QUEUE) != 0;
 
     if check_send && sess.active_send_action.is_none() {
+        while sess
+            .send_queue
+            .front()
+            .is_some_and(|f| f.internal && f.sent_offset >= f.wire_bytes.len())
+        {
+            sess.send_queue.pop_front();
+        }
         if let Some(front) = sess.send_queue.front_mut() {
             let act_ctx = NEXT_ACTION_CTX.fetch_add(2, Ordering::Relaxed) | 1; // odd = send
             if front.sent_offset < front.wire_bytes.len() {
@@ -1140,7 +1243,7 @@ pub unsafe extern "win64" fn WebSocketGetAction(
                 sess.active_send_action = Some(act_ctx);
                 return S_OK;
             } else {
-                // Wire bytes fully sent -> indicate send complete!
+                // Wire bytes fully sent -> indicate send complete (user-initiated sends only).
                 std::ptr::write_unaligned(p_action, WEB_SOCKET_INDICATE_SEND_COMPLETE_ACTION);
                 if !p_buffer_type.is_null() {
                     std::ptr::write_unaligned(p_buffer_type, front.buffer_type);
@@ -1157,14 +1260,34 @@ pub unsafe extern "win64" fn WebSocketGetAction(
 
     if check_recv && sess.active_recv_action.is_none() && !sess.recv_queue.is_empty() {
         let act_ctx = NEXT_ACTION_CTX.fetch_add(2, Ordering::Relaxed) & !1usize; // even = recv
-        if let Some(frame) = sess.decoded_frames.pop_front() {
+        if let Some(mut frame) = sess.decoded_frames.pop_front() {
             let req = sess.recv_queue.pop_front().unwrap();
+            let mut delivered_type = frame.buffer_type;
             let (out_ptr, out_len) = if let Some((dst, cap)) = req.caller_buf {
-                let n = frame.payload.len().min(cap);
-                if n > 0 {
-                    std::ptr::copy_nonoverlapping(frame.payload.as_ptr(), dst, n);
+                if frame.payload.len() > cap {
+                    if cap > 0 {
+                        std::ptr::copy_nonoverlapping(frame.payload.as_ptr(), dst, cap);
+                    }
+                    let remainder = frame.payload.split_off(cap);
+                    let orig_type = frame.buffer_type;
+                    delivered_type = match orig_type {
+                        WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE => WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE,
+                        WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE => WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE,
+                        other => other,
+                    };
+                    sess.decoded_frames.push_front(DecodedFrame {
+                        buffer_type: orig_type,
+                        payload: remainder,
+                        close_status: frame.close_status,
+                    });
+                    (dst, cap)
+                } else {
+                    let n = frame.payload.len();
+                    if n > 0 {
+                        std::ptr::copy_nonoverlapping(frame.payload.as_ptr(), dst, n);
+                    }
+                    (dst, n)
                 }
-                (dst, n)
             } else {
                 sess.delivered_buf = frame.payload;
                 (sess.delivered_buf.as_mut_ptr(), sess.delivered_buf.len())
@@ -1183,7 +1306,7 @@ pub unsafe extern "win64" fn WebSocketGetAction(
             }
             std::ptr::write_unaligned(p_action, WEB_SOCKET_INDICATE_RECEIVE_COMPLETE_ACTION);
             if !p_buffer_type.is_null() {
-                std::ptr::write_unaligned(p_buffer_type, frame.buffer_type);
+                std::ptr::write_unaligned(p_buffer_type, delivered_type);
             }
             if !pv_application_context.is_null() {
                 std::ptr::write_unaligned(pv_application_context, req.app_context as LPVOID);
@@ -1236,15 +1359,21 @@ pub unsafe extern "win64" fn WebSocketCompleteAction(
 
     if sess.active_send_action == Some(ctx) {
         sess.active_send_action = None;
-        if let Some(front) = sess.send_queue.front_mut() {
+        let pop_internal = if let Some(front) = sess.send_queue.front_mut() {
             if front.in_flight {
                 front.sent_offset = (front.sent_offset + ul_bytes_transferred as usize)
                     .min(front.wire_bytes.len());
                 front.in_flight = false;
+                front.internal && front.sent_offset >= front.wire_bytes.len()
             } else {
                 // Completed INDICATE_SEND_COMPLETE
-                sess.send_queue.pop_front();
+                true
             }
+        } else {
+            false
+        };
+        if pop_internal {
+            sess.send_queue.pop_front();
         }
         return;
     }
@@ -1466,6 +1595,175 @@ mod tests {
             assert_eq!(app_ctx as usize, 0xBEEF);
             assert_eq!(&rx_dst[..out_buf.ul_buffer_length as usize], b"Hello RFC 6455!");
             WebSocketCompleteAction(srv, act_ctx, 0);
+
+            WebSocketDeleteHandle(cli);
+            WebSocketDeleteHandle(srv);
+        }
+    }
+
+    #[test]
+    fn fragmented_utf8_partial_recv_and_auto_pong_regressions() {
+        unsafe {
+            let mut cli: LPVOID = std::ptr::null_mut();
+            let mut srv: LPVOID = std::ptr::null_mut();
+            assert_eq!(WebSocketCreateClientHandle(std::ptr::null(), 0, &mut cli), S_OK);
+            assert_eq!(WebSocketCreateServerHandle(std::ptr::null(), 0, &mut srv), S_OK);
+
+            // Null subprotocol array with count > 0 must fail with E_INVALIDARG.
+            let mut req_hdrs: *mut WebSocketHttpHeader = std::ptr::null_mut();
+            let mut req_cnt: ULONG = 0;
+            assert_eq!(
+                WebSocketBeginClientHandshake(
+                    cli,
+                    std::ptr::null(),
+                    1,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    &mut req_hdrs,
+                    &mut req_cnt,
+                ),
+                E_INVALIDARG
+            );
+
+            // Initial headers (e.g. Host) must NOT be duplicated in pAdditionalHeaders.
+            let mut host_k = b"Host".to_vec();
+            let mut host_v = b"example.com".to_vec();
+            let init_hdr = WebSocketHttpHeader {
+                pc_name: host_k.as_mut_ptr(),
+                ul_name_length: host_k.len() as ULONG,
+                _pad0: 0,
+                pc_value: host_v.as_mut_ptr(),
+                ul_value_length: host_v.len() as ULONG,
+                _pad1: 0,
+            };
+            assert_eq!(
+                WebSocketBeginClientHandshake(
+                    cli,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    &init_hdr,
+                    1,
+                    &mut req_hdrs,
+                    &mut req_cnt,
+                ),
+                S_OK
+            );
+            let added = read_headers(req_hdrs, req_cnt).unwrap();
+            assert!(!added.iter().any(|(k, _)| k.eq_ignore_ascii_case("host")));
+
+            let mut resp_hdrs: *mut WebSocketHttpHeader = std::ptr::null_mut();
+            let mut resp_cnt: ULONG = 0;
+            assert_eq!(
+                WebSocketBeginServerHandshake(
+                    srv,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    req_hdrs,
+                    req_cnt,
+                    &mut resp_hdrs,
+                    &mut resp_cnt,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                WebSocketEndClientHandshake(
+                    cli,
+                    resp_hdrs,
+                    resp_cnt,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+            assert_eq!(WebSocketEndServerHandshake(srv), S_OK);
+
+            // Split a 4-byte UTF-8 emoji `😀` (F0 9F 98 80) across two fragments.
+            let mut part1 = vec![0xF0u8, 0x9F];
+            let mut part2 = vec![0x98u8, 0x80];
+            let b1 = WebSocketBuffer { pb_buffer: part1.as_mut_ptr(), ul_buffer_length: 2, us_status: 0, _pad: 0 };
+            let b2 = WebSocketBuffer { pb_buffer: part2.as_mut_ptr(), ul_buffer_length: 2, us_status: 0, _pad: 0 };
+            assert_eq!(WebSocketSend(cli, WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE, &b1, 1 as LPVOID), S_OK);
+            assert_eq!(WebSocketSend(cli, WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE, &b2, 2 as LPVOID), S_OK);
+
+            // Verify wire opcodes: frame 1 has FIN=0 opcode=0x1; frame 2 has FIN=1 opcode=0x0.
+            let mut wire_bytes = Vec::new();
+            for expected_first_byte in [0x01u8, 0x80u8] {
+                let mut ob = WebSocketBuffer { pb_buffer: std::ptr::null_mut(), ul_buffer_length: 0, us_status: 0, _pad: 0 };
+                let mut bc = 1u32;
+                let mut act = 0u32;
+                let mut bt = 0u32;
+                let mut app: LPVOID = std::ptr::null_mut();
+                let mut actx: LPVOID = std::ptr::null_mut();
+                assert_eq!(WebSocketGetAction(cli, WEB_SOCKET_SEND_ACTION_QUEUE, &mut ob, &mut bc, &mut act, &mut bt, &mut app, &mut actx), S_OK);
+                assert_eq!(act, WEB_SOCKET_SEND_TO_NETWORK_ACTION);
+                let sl = std::slice::from_raw_parts(ob.pb_buffer, ob.ul_buffer_length as usize);
+                assert_eq!(sl[0], expected_first_byte);
+                wire_bytes.extend_from_slice(sl);
+                WebSocketCompleteAction(cli, actx, ob.ul_buffer_length);
+                bc = 1;
+                assert_eq!(WebSocketGetAction(cli, WEB_SOCKET_SEND_ACTION_QUEUE, &mut ob, &mut bc, &mut act, &mut bt, &mut app, &mut actx), S_OK);
+                assert_eq!(act, WEB_SOCKET_INDICATE_SEND_COMPLETE_ACTION);
+                WebSocketCompleteAction(cli, actx, 0);
+            }
+
+            // Deliver to server with a tiny 1-byte buffer so partial-buffer fragmentation is exercised.
+            let mut tiny = [0u8; 1];
+            let rx_b = WebSocketBuffer { pb_buffer: tiny.as_mut_ptr(), ul_buffer_length: 1, us_status: 0, _pad: 0 };
+            assert_eq!(WebSocketReceive(srv, &rx_b, 0x10 as LPVOID), S_OK);
+            let mut ob = WebSocketBuffer { pb_buffer: std::ptr::null_mut(), ul_buffer_length: 0, us_status: 0, _pad: 0 };
+            let mut bc = 1u32;
+            let mut act = 0u32;
+            let mut bt = 0u32;
+            let mut app: LPVOID = std::ptr::null_mut();
+            let mut actx: LPVOID = std::ptr::null_mut();
+            assert_eq!(WebSocketGetAction(srv, WEB_SOCKET_RECEIVE_ACTION_QUEUE, &mut ob, &mut bc, &mut act, &mut bt, &mut app, &mut actx), S_OK);
+            assert_eq!(act, WEB_SOCKET_RECEIVE_FROM_NETWORK_ACTION);
+            std::ptr::copy_nonoverlapping(wire_bytes.as_ptr(), ob.pb_buffer, wire_bytes.len());
+            WebSocketCompleteAction(srv, actx, wire_bytes.len() as ULONG);
+
+            // First recv yields 1 byte as UTF8_FRAGMENT (not truncated/discarded!).
+            let mut reassembled = Vec::new();
+            for step in 0..4 {
+                if step > 0 {
+                    assert_eq!(WebSocketReceive(srv, &rx_b, (0x10 + step) as LPVOID), S_OK);
+                }
+                bc = 1;
+                assert_eq!(WebSocketGetAction(srv, WEB_SOCKET_RECEIVE_ACTION_QUEUE, &mut ob, &mut bc, &mut act, &mut bt, &mut app, &mut actx), S_OK);
+                assert_eq!(act, WEB_SOCKET_INDICATE_RECEIVE_COMPLETE_ACTION);
+                assert_eq!(ob.ul_buffer_length, 1);
+                reassembled.push(tiny[0]);
+                if step < 3 {
+                    assert_eq!(bt, WEB_SOCKET_UTF8_FRAGMENT_BUFFER_TYPE);
+                } else {
+                    assert_eq!(bt, WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE);
+                }
+                WebSocketCompleteAction(srv, actx, 0);
+            }
+            assert_eq!(std::str::from_utf8(&reassembled).unwrap(), "😀");
+
+            // Feed an incoming masked Ping from client into server -> verify auto-Pong emits
+            // SEND_TO_NETWORK_ACTION and then NO_ACTION (never INDICATE_SEND_COMPLETE with NULL ctx).
+            let ping_wire = [0x89u8, 0x82, 0x00, 0x00, 0x00, 0x00, b'h', b'i'];
+            assert_eq!(WebSocketReceive(srv, &rx_b, 0x99 as LPVOID), S_OK);
+            bc = 1;
+            assert_eq!(WebSocketGetAction(srv, WEB_SOCKET_RECEIVE_ACTION_QUEUE, &mut ob, &mut bc, &mut act, &mut bt, &mut app, &mut actx), S_OK);
+            assert_eq!(act, WEB_SOCKET_RECEIVE_FROM_NETWORK_ACTION);
+            std::ptr::copy_nonoverlapping(ping_wire.as_ptr(), ob.pb_buffer, ping_wire.len());
+            WebSocketCompleteAction(srv, actx, ping_wire.len() as ULONG);
+
+            bc = 1;
+            assert_eq!(WebSocketGetAction(srv, WEB_SOCKET_SEND_ACTION_QUEUE, &mut ob, &mut bc, &mut act, &mut bt, &mut app, &mut actx), S_OK);
+            assert_eq!(act, WEB_SOCKET_SEND_TO_NETWORK_ACTION);
+            WebSocketCompleteAction(srv, actx, ob.ul_buffer_length);
+            bc = 1;
+            assert_eq!(WebSocketGetAction(srv, WEB_SOCKET_SEND_ACTION_QUEUE, &mut ob, &mut bc, &mut act, &mut bt, &mut app, &mut actx), S_OK);
+            assert_eq!(act, WEB_SOCKET_NO_ACTION);
 
             WebSocketDeleteHandle(cli);
             WebSocketDeleteHandle(srv);
