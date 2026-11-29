@@ -998,6 +998,41 @@ pub(crate) mod tests {
         }
     }
 
+    pub(crate) struct ScopedMountGuard {
+        key: String,
+        prev: Option<(String, PathBuf)>,
+    }
+
+    impl Drop for ScopedMountGuard {
+        fn drop(&mut self) {
+            let mut m = MOUNTS.write().unwrap_or_else(|e| e.into_inner());
+            m.retain(|x| x.key != self.key);
+            if let Some((display, host)) = self.prev.take() {
+                m.push(Mount {
+                    key: self.key.clone(),
+                    display,
+                    host,
+                });
+                m.sort_by(|a, b| b.key.len().cmp(&a.key.len()));
+            }
+            drop(m);
+            path_cache().write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    pub(crate) fn scoped_mount_for_test(win_prefix: &str, host: &Path) -> ScopedMountGuard {
+        let display = normalize(win_prefix).trim_end_matches('\\').to_string();
+        let key = display.to_ascii_uppercase();
+        let prev = {
+            let m = MOUNTS.read().unwrap_or_else(|e| e.into_inner());
+            m.iter()
+                .find(|x| x.key == key)
+                .map(|x| (x.display.clone(), x.host.clone()))
+        };
+        add_mount(win_prefix, host);
+        ScopedMountGuard { key, prev }
+    }
+
     #[test]
     fn normalize_paths() {
         assert_eq!(normalize("c:/a/./b/../c"), "C:\\a\\c");
@@ -1009,7 +1044,7 @@ pub(crate) mod tests {
     fn mount_mapping() {
         let tmp = std::env::temp_dir().join("aw2_path_test");
         std::fs::create_dir_all(tmp.join("Data")).unwrap();
-        add_mount("Q:\\Game", &tmp);
+        let _mount = scoped_mount_for_test("Q:\\Game", &tmp);
         assert_eq!(to_host("q:\\game\\Data").unwrap(), tmp.join("Data"));
         let h = to_host("Q:\\GAME\\data").unwrap();
         assert!(h.file_name().unwrap().to_str().unwrap().eq_ignore_ascii_case("Data") && h.exists());

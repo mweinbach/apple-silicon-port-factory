@@ -1778,8 +1778,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("Windows.UI.Xaml.winmd"), b"dummy").unwrap();
         std::fs::write(dir.join("Windows.UI.Input.winmd"), b"dummy").unwrap();
-        crate::path::add_mount("Z:\\", std::path::Path::new("/"));
-        let win_dir = crate::path::to_win(&dir).expect("Z: mount resolves temp dir");
+        let _mount = crate::path::tests::scoped_mount_for_test("Y:\\WintypesNsTest", &dir);
+        let win_dir = crate::path::to_win(&dir).expect("scoped mount resolves temp dir");
 
         unsafe {
             let ns = rust_to_hstring("Windows.UI").unwrap();
@@ -2050,7 +2050,7 @@ mod tests {
         blob.extend_from_slice(&tilde);
 
         std::fs::write(dir.join("Acme.Tools.winmd"), &blob).unwrap();
-        crate::path::add_mount("C:\\Windows\\System32\\WinMetadata", &dir);
+        let _mount = crate::path::tests::scoped_mount_for_test("C:\\Windows\\System32\\WinMetadata", &dir);
 
         unsafe {
             let type_h = rust_to_hstring("Acme.Tools.Gadget").unwrap();

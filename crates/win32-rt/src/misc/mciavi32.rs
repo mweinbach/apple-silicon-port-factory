@@ -876,7 +876,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let host_avi = dir.join("movie.avi");
         std::fs::write(&host_avi, &avi).unwrap();
-        crate::path::add_mount("M:\\", &dir);
+        let _mount = crate::path::tests::scoped_mount_for_test("M:\\MciAviTest", &dir);
 
         unsafe {
             let mut drv_open = MciOpenDriverParmsW {
@@ -893,7 +893,7 @@ mod tests {
                 (&mut drv_open as *mut MciOpenDriverParmsW) as isize,
             ) as usize;
             assert!(dev_id > 0);
-            let wfile: Vec<u16> = "M:\\movie.avi\0".encode_utf16().collect();
+            let wfile: Vec<u16> = "M:\\MciAviTest\\movie.avi\0".encode_utf16().collect();
             let open_parms = MciDgvOpenParmsW {
                 dw_callback: 0,
                 w_device_id: 77,

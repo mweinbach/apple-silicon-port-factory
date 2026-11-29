@@ -793,12 +793,12 @@ mod tests {
             let host_file = dir.join("sample.bin");
             let payload = b"DIRECTSHOW_ASYNC_READER_OK_1234567890";
             std::fs::write(&host_file, payload).unwrap();
-            crate::path::add_mount("Q:\\", &dir);
+            let _mount = crate::path::tests::scoped_mount_for_test("Q:\\QuartzAsyncTest", &dir);
 
             let ar_flt = co_create_via_factory(&CLSID_AsyncReader, &IID_IBaseFilter);
             let mut fs: *mut c_void = std::ptr::null_mut();
             assert_eq!(com_call_qi(ar_flt, &IID_IFileSourceFilter, &mut fs), S_OK);
-            let win_file: Vec<u16> = "Q:\\sample.bin\0".encode_utf16().collect();
+            let win_file: Vec<u16> = "Q:\\QuartzAsyncTest\\sample.bin\0".encode_utf16().collect();
             assert_eq!(com_call_slot(fs, 3, win_file.as_ptr() as u64, 0, 0), S_OK);
 
             // Find output pin and QI IAsyncReader

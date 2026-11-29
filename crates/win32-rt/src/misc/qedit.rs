@@ -2134,12 +2134,12 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let host_avi = dir.join("clip.avi");
         std::fs::write(&host_avi, &avi).unwrap();
-        crate::path::add_mount("R:\\", &dir);
+        let _mount = crate::path::tests::scoped_mount_for_test("R:\\QeditAviTest", &dir);
 
         unsafe {
             let mut md: *mut c_void = std::ptr::null_mut();
             assert_eq!(create_instance(&CLSID_MediaDet, &IID_IMediaDet, std::ptr::null_mut(), &mut md), Some(S_OK));
-            let wpath: Vec<u16> = "R:\\clip.avi\0".encode_utf16().collect();
+            let wpath: Vec<u16> = "R:\\QeditAviTest\\clip.avi\0".encode_utf16().collect();
             assert_eq!(com_call_slot(md, 12, wpath.as_ptr() as u64, 0, 0), S_OK); // put_Filename
 
             let mut streams = 0i32;

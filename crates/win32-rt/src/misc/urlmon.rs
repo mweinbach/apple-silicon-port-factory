@@ -3109,9 +3109,9 @@ mod tests {
             let src = dir.join("src.bin");
             let dst = dir.join("dst.bin");
             std::fs::write(&src, b"hello urlmon").unwrap();
-            crate::path::add_mount("Z:\\", std::path::Path::new("/"));
-            let src_win = crate::path::to_win(&src).expect("Z: mount resolves src");
-            let dst_win = crate::path::to_win(&dst).expect("Z: mount resolves dst");
+            let _mount = crate::path::tests::scoped_mount_for_test("Y:\\UrlmonDlTest", &dir);
+            let src_win = crate::path::to_win(&src).expect("scoped mount resolves src");
+            let dst_win = crate::path::to_win(&dst).expect("scoped mount resolves dst");
             let src_url = format!("file:///{}", src_win.replace('\\', "/"));
             let url_c = format!("{src_url}\0");
             let dst_c = format!("{dst_win}\0");
