@@ -998,6 +998,189 @@ mod lean_tests {
         assert_eq!(unregistered_host_refusal_count(), after_reg);
         crate::exe::unregister_native_va(addr as u64);
     }
+
+    #[test]
+    fn int_0x2e_dispatches_nt_syscall_and_preserves_abi() {
+        // Guest stub:
+        //   mov r10, rcx
+        //   mov eax, NT_QUERY_PERFORMANCE_COUNTER (0x0031)
+        //   int 0x2e
+        //   mov [r8], rcx      ; record post-syscall RCX (next RIP)
+        //   ret
+        let ssn = win32_rt::ntsyscall::ssn::NT_QUERY_PERFORMANCE_COUNTER.to_le_bytes();
+        let code = super::alloc_guest_code(&[
+            0x49, 0x89, 0xCA, // mov r10, rcx
+            0xB8, ssn[0], ssn[1], ssn[2], ssn[3], // mov eax, ssn
+            0xCD, 0x2E, // int 0x2e  (at offset +8..+10; next RIP = code + 10)
+            0x49, 0x89, 0x08, // mov [r8], rcx
+            0xC3, // ret
+        ]);
+        let mut qpc: i64 = 0;
+        let mut freq: i64 = 0;
+        let mut saved_rcx: u64 = 0;
+        let (status, _) = unsafe {
+            emu_run_full(
+                code,
+                [
+                    &mut qpc as *mut i64 as u64,
+                    &mut freq as *mut i64 as u64,
+                    &mut saved_rcx as *mut u64 as u64,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                [0; 4],
+                [0; 8],
+            )
+        };
+        assert_eq!(status as u32, 0, "int 0x2e NtQueryPerformanceCounter must return STATUS_SUCCESS");
+        assert!(qpc > 0, "QPC counter must be populated");
+        assert_eq!(freq, 10_000_000, "QPC frequency must be 10 MHz");
+        assert_eq!(saved_rcx, code + 10, "int 0x2e must report next RIP in RCX");
+
+        // Unhandled SSN via int 0x2e must return STATUS_NOT_IMPLEMENTED (0xC0000002).
+        let bad_code = super::alloc_guest_code(&[
+            0xB8, 0xFE, 0xFF, 0x00, 0x00, // mov eax, 0xFFFE
+            0xCD, 0x2E, // int 0x2e
+            0xC3, // ret
+        ]);
+        let (bad_status, _) = unsafe { emu_run_full(bad_code, [0; 8], [0; 4], [0; 8]) };
+        assert_eq!(bad_status as u32, 0xC000_0002);
+    }
+
+    #[test]
+    fn int_0x2d_int1_int3_int_0x2c_and_fastfail_semantics() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        use win32_rt::unwind::{Context, ExceptionRecord};
+
+        static HIT_COUNT: AtomicU32 = AtomicU32::new(0);
+        static LAST_CODE: AtomicU32 = AtomicU32::new(0);
+        static LAST_PARAMS: AtomicU32 = AtomicU32::new(0);
+        static LAST_INFO0: AtomicU64 = AtomicU64::new(0);
+        static LAST_RIP: AtomicU64 = AtomicU64::new(0);
+        static LAST_ADDR: AtomicU64 = AtomicU64::new(0);
+        static ADVANCE_RIP: AtomicU64 = AtomicU64::new(0);
+
+        unsafe extern "win64" fn test_veh(ptrs: *mut [*mut core::ffi::c_void; 2]) -> i32 {
+            let rec = &*((*ptrs)[0] as *const ExceptionRecord);
+            let ctx = &mut *((*ptrs)[1] as *mut Context);
+            HIT_COUNT.fetch_add(1, Ordering::SeqCst);
+            LAST_CODE.store(rec.code, Ordering::SeqCst);
+            LAST_PARAMS.store(rec.number_parameters, Ordering::SeqCst);
+            LAST_INFO0.store(rec.information[0], Ordering::SeqCst);
+            LAST_RIP.store(ctx.rip, Ordering::SeqCst);
+            LAST_ADDR.store(rec.address as usize as u64, Ordering::SeqCst);
+            let adv = ADVANCE_RIP.load(Ordering::SeqCst);
+            if adv != 0 {
+                ctx.rip = ctx.rip.wrapping_add(adv);
+            }
+            -1 // EXCEPTION_CONTINUE_EXECUTION
+        }
+
+        struct VehGuard(*mut core::ffi::c_void);
+        impl Drop for VehGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        win32_rt::unwind::RemoveVectoredExceptionHandler(self.0);
+                    }
+                }
+            }
+        }
+
+        let veh_handle = unsafe { win32_rt::unwind::AddVectoredExceptionHandler(1, test_veh) };
+        assert!(!veh_handle.is_null());
+        let _veh_guard = VehGuard(veh_handle);
+
+        // 1. `int 0x2d` (`KiDebugServiceTrap`):
+        //    mov rax, rcx; clc; int 0x2d; stc; setc al; movzx eax, al; ret
+        //    - Silent services (1, 3, 4, 5): no exception, skips 1 trailing byte (`stc`), returns 0.
+        //    - Non-silent services (0, 2, 0xB8B8_B8B8): raises STATUS_BREAKPOINT at cur_ip+2
+        //      with NumberParameters=1, Info[0]=RAX; continuing without RIP change runs `stc` -> returns 1.
+        let dbg_code = super::alloc_guest_code(&[
+            0x48, 0x89, 0xC8, // mov rax, rcx   (+0..+3)
+            0xF8, // clc            (+3)
+            0xCD, 0x2D, // int 0x2d       (+4..+6)
+            0xF9, // stc            (+6)
+            0x0F, 0x92, 0xC0, // setc al        (+7..+10)
+            0x0F, 0xB6, 0xC0, // movzx eax, al  (+10..+13)
+            0xC3, // ret            (+13)
+        ]);
+        ADVANCE_RIP.store(0, Ordering::SeqCst);
+        for svc in [1u64, 3, 4, 5] {
+            HIT_COUNT.store(0, Ordering::SeqCst);
+            let (ret, _) = unsafe { emu_run_full(dbg_code, [svc, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]) };
+            assert_eq!(HIT_COUNT.load(Ordering::SeqCst), 0, "int 0x2d service {svc} must be silent");
+            assert_eq!(ret, 0, "int 0x2d service {svc} must skip trailing byte (stc)");
+        }
+        for svc in [0u64, 2, 0xB8B8_B8B8] {
+            HIT_COUNT.store(0, Ordering::SeqCst);
+            let (ret, _) = unsafe { emu_run_full(dbg_code, [svc, 0, 0, 0, 0, 0, 0, 0], [0; 4], [0; 8]) };
+            assert_eq!(HIT_COUNT.load(Ordering::SeqCst), 1, "int 0x2d service {svc:#x} must raise VEH");
+            assert_eq!(LAST_CODE.load(Ordering::SeqCst), win32_rt::unwind::STATUS_BREAKPOINT);
+            assert_eq!(LAST_PARAMS.load(Ordering::SeqCst), 1);
+            assert_eq!(LAST_INFO0.load(Ordering::SeqCst), svc);
+            assert_eq!(LAST_RIP.load(Ordering::SeqCst), dbg_code + 6);
+            assert_eq!(LAST_ADDR.load(Ordering::SeqCst), dbg_code + 6);
+            assert_eq!(ret, 1, "resuming int 0x2d at cur_ip+2 must execute trailing stc");
+        }
+
+        // 2. `int1` / `icebp` (`0xF1`): STATUS_SINGLE_STEP with RIP = cur_ip + 1, 0 params.
+        let int1_code = super::alloc_guest_code(&[
+            0xF1, // icebp (+0)
+            0xB8, 0x77, 0x00, 0x00, 0x00, // mov eax, 0x77 (+1..+6)
+            0xC3, // ret
+        ]);
+        HIT_COUNT.store(0, Ordering::SeqCst);
+        ADVANCE_RIP.store(0, Ordering::SeqCst);
+        let (r_int1, _) = unsafe { emu_run_full(int1_code, [0; 8], [0; 4], [0; 8]) };
+        assert_eq!(HIT_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_CODE.load(Ordering::SeqCst), 0x8000_0004);
+        assert_eq!(LAST_PARAMS.load(Ordering::SeqCst), 0);
+        assert_eq!(LAST_RIP.load(Ordering::SeqCst), int1_code + 1);
+        assert_eq!(r_int1, 0x77);
+
+        // 3. `int3` (`0xCC`): STATUS_BREAKPOINT, 1 param (0), RIP = cur_ip.
+        let int3_code = super::alloc_guest_code(&[
+            0xCC, // int3 (+0)
+            0xB8, 0x88, 0x00, 0x00, 0x00, // mov eax, 0x88 (+1)
+            0xC3,
+        ]);
+        HIT_COUNT.store(0, Ordering::SeqCst);
+        ADVANCE_RIP.store(1, Ordering::SeqCst);
+        let (r_int3, _) = unsafe { emu_run_full(int3_code, [0; 8], [0; 4], [0; 8]) };
+        assert_eq!(HIT_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_CODE.load(Ordering::SeqCst), win32_rt::unwind::STATUS_BREAKPOINT);
+        assert_eq!(LAST_PARAMS.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_INFO0.load(Ordering::SeqCst), 0);
+        assert_eq!(LAST_RIP.load(Ordering::SeqCst), int3_code);
+        assert_eq!(r_int3, 0x88);
+
+        // 4. `int 0x2c` (`CD 2C`): STATUS_ASSERTION_FAILURE, 0 params, RIP = cur_ip.
+        let int2c_code = super::alloc_guest_code(&[
+            0xCD, 0x2C, // int 0x2c (+0..+2)
+            0xB8, 0x99, 0x00, 0x00, 0x00, // mov eax, 0x99 (+2)
+            0xC3,
+        ]);
+        HIT_COUNT.store(0, Ordering::SeqCst);
+        ADVANCE_RIP.store(2, Ordering::SeqCst);
+        let (r_int2c, _) = unsafe { emu_run_full(int2c_code, [0; 8], [0; 4], [0; 8]) };
+        assert_eq!(HIT_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(LAST_CODE.load(Ordering::SeqCst), 0xC000_0420);
+        assert_eq!(LAST_PARAMS.load(Ordering::SeqCst), 0);
+        assert_eq!(LAST_RIP.load(Ordering::SeqCst), int2c_code);
+        assert_eq!(r_int2c, 0x99);
+
+        // 5. `int 0x29` (`__fastfail`): EXCEPTION_NONCONTINUABLE + STATUS_STACK_BUFFER_OVERRUN.
+        let ff = super::interp::fastfail_exception_record(0x1_4000_1234, 2);
+        assert_eq!(ff.code, win32_rt::unwind::STATUS_STACK_BUFFER_OVERRUN);
+        assert_eq!(ff.flags, win32_rt::unwind::EXCEPTION_NONCONTINUABLE);
+        assert_eq!(ff.address as usize as u64, 0x1_4000_1234);
+        assert_eq!(ff.number_parameters, 1);
+        assert_eq!(ff.information[0], 2);
+    }
 }
 
 #[test]
