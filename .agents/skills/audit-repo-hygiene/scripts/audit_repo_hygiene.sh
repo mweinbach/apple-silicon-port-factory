@@ -61,6 +61,9 @@ while IFS= read -r f; do
         fi
         continue
     fi
+    if [[ "$PLAIN_CATALOGS" == *" $f "* ]]; then
+        continue
+    fi
     SIZE="$(git cat-file -s ":$f" 2>/dev/null || echo 0)"
     if (( SIZE > LFS_LIMIT )); then
         fail "$f is $SIZE bytes of plain text; add tables over 1 MiB to Git LFS in .gitattributes"
