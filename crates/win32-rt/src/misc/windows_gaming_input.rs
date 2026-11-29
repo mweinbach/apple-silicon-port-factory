@@ -14,7 +14,7 @@ use crate::misc::xinput1_4;
 use crate::types::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
@@ -55,7 +55,9 @@ const IID_IForceFeedbackEffect: Guid = guid("a17fba0c-2ae4-48c2-8063-eabd0777cb8
 const IID_IConstantForceEffect: Guid = guid("9bfa0140-f3c7-415c-b068-0f068734bce0");
 const IID_IRampForceEffect: Guid = guid("f1f81259-1ca6-4080-b56d-b43f3354d052");
 const IID_IPeriodicForceEffect: Guid = guid("5c5138d7-fc75-4d52-9a0a-efe4cab5fe64");
+const IID_IPeriodicForceEffectFactory: Guid = guid("6f62eb1a-9851-477b-b318-35ecaa15070f");
 const IID_IConditionForceEffect: Guid = guid("32d1ea68-3695-4e69-85c0-cd1944189140");
+const IID_IConditionForceEffectFactory: Guid = guid("91a99264-1810-4eb6-a773-bfd3b8cddbab");
 
 // Parameterized WinRT collection IIDs (UUIDv5 over WinRT type signatures)
 const IID_IVectorView_Gamepad: Guid = guid("eb97bb69-09c9-5a99-86b2-3e36085284d4");
@@ -70,15 +72,15 @@ const IID_IVectorView_RacingWheel: Guid = guid("153993b2-6052-5959-91ec-900c53fe
 const IID_IIterable_RacingWheel: Guid = guid("9a7c3830-9a87-5287-a1e2-8a2af29cf68c");
 const IID_IIterator_RacingWheel: Guid = guid("23d735b8-4d36-5377-a245-69df97c9fcd9");
 
-// IVectorView<ForceFeedbackMotor*> / IIterable / IIterator (empty list)
-const IID_IVectorView_ForceFeedbackMotor: Guid = guid("57b39837-5040-523b-9904-289a0c890b6d");
-const IID_IIterable_ForceFeedbackMotor: Guid = guid("0457913d-8725-545a-992c-51822a2a0b85");
-const IID_IIterator_ForceFeedbackMotor: Guid = guid("9400e093-678a-5725-8306-b6796333d991");
+// IVectorView<ForceFeedbackMotor*> / IIterable / IIterator (RFC 4122 WinRT UUIDv5 PIIDs)
+const IID_IVectorView_ForceFeedbackMotor: Guid = guid("5bfc5070-101d-5fbb-8d5f-ce5c23becdd9");
+const IID_IIterable_ForceFeedbackMotor: Guid = guid("c14440d1-fea0-5147-aed8-9b85239da882");
+const IID_IIterator_ForceFeedbackMotor: Guid = guid("64cf69e0-5464-5b72-bd4b-82f7c3d0386d");
 
-// IVectorView<SimpleHapticsController*> / IIterable / IIterator (empty list)
-const IID_IVectorView_SimpleHapticsController: Guid = guid("e4789268-3776-5e27-8828-69507f4f4338");
-const IID_IIterable_SimpleHapticsController: Guid = guid("64833036-b6a0-500a-920a-a2a5e0954587");
-const IID_IIterator_SimpleHapticsController: Guid = guid("e98591e0-1d4e-57f2-8c5f-b4f5b4a7c8b9");
+// IVectorView<SimpleHapticsController*> / IIterable / IIterator (RFC 4122 WinRT UUIDv5 PIIDs)
+const IID_IVectorView_SimpleHapticsController: Guid = guid("5390f01e-c701-5382-97cc-94eaac4b6cbf");
+const IID_IIterable_SimpleHapticsController: Guid = guid("b50da692-4a2b-5c8a-8e14-0439c0b1dba4");
+const IID_IIterator_SimpleHapticsController: Guid = guid("3c501ba4-eda4-5238-bdb7-d10ba350cd83");
 
 // ---------------------------------------------------------------------------
 // ABI structures (verified against windows.gaming.input.idl)
@@ -253,15 +255,51 @@ fn button_label_for_gamepad(button: u32) -> i32 {
 // Thread-safe event handler list (never invokes COM while holding mutex)
 // ---------------------------------------------------------------------------
 
+/// Reference-counted ownership guard for a single COM reference held by a container.
+///
+/// Cloning the surrounding `Arc<RetainedCom>` under a mutex keeps the underlying COM
+/// pointer alive after unlocking without calling `AddRef`/`Release` while holding the
+/// mutex. Only when the last `Arc` drops (always outside any mutex) is `Release` called.
+struct RetainedCom(usize);
+
+impl RetainedCom {
+    unsafe fn retain(ptr: *mut c_void) -> Arc<Self> {
+        com_call_add_ref(ptr);
+        Arc::new(Self(ptr as usize))
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
+impl Drop for RetainedCom {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { com_call_release(self.0 as *mut c_void) };
+        }
+    }
+}
+
 struct EventEntry {
     token: i64,
-    handler: usize,
+    handler: Arc<RetainedCom>,
 }
 
 static NEXT_EVENT_TOKEN: AtomicI64 = AtomicI64::new(1);
 
 struct EventList {
     entries: Mutex<Vec<EventEntry>>,
+}
+
+impl Drop for EventList {
+    fn drop(&mut self) {
+        let drained: Vec<EventEntry> = {
+            let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut *g)
+        };
+        drop(drained);
+    }
 }
 
 impl EventList {
@@ -278,13 +316,13 @@ impl EventList {
         if handler.is_null() {
             return E_INVALIDARG;
         }
-        com_call_add_ref(handler);
+        let retained = RetainedCom::retain(handler);
         let tok = NEXT_EVENT_TOKEN.fetch_add(1, Ordering::Relaxed);
         {
             let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             g.push(EventEntry {
                 token: tok,
-                handler: handler as usize,
+                handler: retained,
             });
         }
         std::ptr::write_unaligned(token_out, tok);
@@ -292,30 +330,25 @@ impl EventList {
     }
 
     unsafe fn remove(&self, token: i64) -> HRESULT {
-        let removed = {
+        let removed: Option<Arc<RetainedCom>> = {
             let mut g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             g.iter()
                 .position(|e| e.token == token)
-                .map(|idx| g.remove(idx).handler as *mut c_void)
+                .map(|idx| g.remove(idx).handler)
         };
-        if let Some(h) = removed {
-            com_call_release(h);
-        }
+        drop(removed);
         S_OK
     }
 
     /// Notify every registered `EventHandler<T>` (`Invoke(this, sender=NULL, args=item)` at slot 3).
     unsafe fn notify(&self, item: *mut c_void) {
-        let handlers: Vec<*mut c_void> = {
+        let handlers: Vec<Arc<RetainedCom>> = {
             let g = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            g.iter().map(|e| e.handler as *mut c_void).collect()
+            g.iter().map(|e| Arc::clone(&e.handler)).collect()
         };
-        for h in &handlers {
-            com_call_add_ref(*h);
-        }
         for h in handlers {
-            let _ = com_call_slot(h, 3, 0, item as u64, 0);
-            com_call_release(h);
+            let _ = com_call_slot(h.as_ptr(), 3, 0, item as u64, 0);
+            drop(h);
         }
     }
 }
@@ -2673,39 +2706,159 @@ fn mgr_statics2_vtbl() -> *const usize {
     })
 }
 
-// ForceFeedback effect object (`IForceFeedbackEffect` + specific effect IID)
-struct FfbEffectInner {
-    class_name: &'static str,
-    specific_iid: Guid,
+// ForceFeedback effect object (`IForceFeedbackEffect` + distinct specific-effect sub-vtable)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FfbEffectKind {
+    Constant,
+    Ramp,
+    Periodic,
+    Condition,
+}
+
+impl FfbEffectKind {
+    fn class_name(self) -> &'static str {
+        match self {
+            Self::Constant => RC_CONSTANT_FORCE,
+            Self::Ramp => RC_RAMP_FORCE,
+            Self::Periodic => RC_PERIODIC_FORCE,
+            Self::Condition => RC_CONDITION_FORCE,
+        }
+    }
+
+    fn specific_iid(self) -> Guid {
+        match self {
+            Self::Constant => IID_IConstantForceEffect,
+            Self::Ramp => IID_IRampForceEffect,
+            Self::Periodic => IID_IPeriodicForceEffect,
+            Self::Condition => IID_IConditionForceEffect,
+        }
+    }
+
+    fn factory_iid(self) -> Option<Guid> {
+        match self {
+            Self::Periodic => Some(IID_IPeriodicForceEffectFactory),
+            Self::Condition => Some(IID_IConditionForceEffectFactory),
+            Self::Constant | Self::Ramp => None,
+        }
+    }
+
+    fn specific_vtbl(self) -> *const usize {
+        match self {
+            Self::Constant => ffb_constant_vtbl(),
+            Self::Ramp => ffb_ramp_vtbl(),
+            Self::Periodic => ffb_periodic_vtbl(),
+            Self::Condition => ffb_condition_vtbl(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default)]
+struct FfbEnvelope {
+    attack_gain: f32,
+    sustain_gain: f32,
+    release_gain: f32,
+    start_delay: i64,
+    attack_duration: i64,
+    sustain_duration: i64,
+    release_duration: i64,
+    repeat_count: u32,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default)]
+struct FfbParams {
+    vector: Vector3,
+    end_vector: Vector3,
+    duration: i64,
+    frequency: f32,
+    phase: f32,
+    bias: f32,
+    positive_coeff: f32,
+    negative_coeff: f32,
+    max_positive_magnitude: f32,
+    max_negative_magnitude: f32,
+    deadzone: f32,
+    envelope: Option<FfbEnvelope>,
+}
+
+#[repr(C)]
+struct FfbEffectObj {
+    vtbl_effect: *const usize,
+    vtbl_specific: *const usize,
+    refs: AtomicU32,
+    kind: FfbEffectKind,
+    sub_kind: i32,
     gain: Mutex<f64>,
-    state: AtomicU32, // 0=Stopped, 1=Running, 2=Faulted
+    state: AtomicU32, // 0=Stopped, 1=Running, 2=Paused, 3=Faulted
+    params: Mutex<FfbParams>,
 }
 
 static FFB_EFFECT_VTBL: OnceLock<[usize; 11]> = OnceLock::new();
+static FFB_CONSTANT_VTBL: OnceLock<[usize; 8]> = OnceLock::new();
+static FFB_RAMP_VTBL: OnceLock<[usize; 8]> = OnceLock::new();
+static FFB_PERIODIC_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+static FFB_CONDITION_VTBL: OnceLock<[usize; 8]> = OnceLock::new();
 static FFB_EFFECT_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+static FFB_EFFECT_SPEC_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+
+fn vec3_finite(v: Vector3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+unsafe fn ffb_from_specific(p: *mut c_void) -> *mut FfbEffectObj {
+    let off = std::mem::offset_of!(FfbEffectObj, vtbl_specific);
+    (p as *mut u8).sub(off) as *mut FfbEffectObj
+}
 
 unsafe extern "win64" fn ffb_qi(
-    this: *mut ComObj<FfbEffectInner>,
+    this: *mut FfbEffectObj,
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    let spec = ComObj::inner(this).specific_iid;
-    qi_helper(
-        this,
-        riid,
-        ppv,
-        &[IID_IInspectable, IID_IAgileObject, IID_IForceFeedbackEffect, spec],
-    )
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    let target = if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == IID_IForceFeedbackEffect
+    {
+        this as *mut c_void
+    } else if iid == (*this).kind.specific_iid() {
+        std::ptr::addr_of_mut!((*this).vtbl_specific) as *mut c_void
+    } else {
+        return E_NOINTERFACE;
+    };
+    ffb_add_ref(this);
+    std::ptr::write_unaligned(ppv, target);
+    S_OK
+}
+unsafe extern "win64" fn ffb_add_ref(this: *mut FfbEffectObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+unsafe extern "win64" fn ffb_release(this: *mut FfbEffectObj) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
 }
 unsafe extern "win64" fn ffb_get_iids(
-    this: *mut ComObj<FfbEffectInner>,
+    this: *mut FfbEffectObj,
     c: *mut u32,
     i: *mut *mut Guid,
 ) -> HRESULT {
     if c.is_null() || i.is_null() {
         return E_POINTER;
     }
-    let list = [IID_IForceFeedbackEffect, ComObj::inner(this).specific_iid];
+    let list = [IID_IForceFeedbackEffect, (*this).kind.specific_iid()];
     let mem = CoTaskMemAlloc(std::mem::size_of_val(&list)) as *mut Guid;
     if mem.is_null() {
         return E_OUTOFMEMORY;
@@ -2717,14 +2870,11 @@ unsafe extern "win64" fn ffb_get_iids(
     std::ptr::write_unaligned(i, mem);
     S_OK
 }
-unsafe extern "win64" fn ffb_get_rcn(
-    this: *mut ComObj<FfbEffectInner>,
-    o: *mut usize,
-) -> HRESULT {
+unsafe extern "win64" fn ffb_get_rcn(this: *mut FfbEffectObj, o: *mut usize) -> HRESULT {
     if o.is_null() {
         return E_POINTER;
     }
-    match rust_to_hstring(ComObj::inner(this).class_name) {
+    match rust_to_hstring((*this).kind.class_name()) {
         Ok(h) => {
             std::ptr::write_unaligned(o, h);
             S_OK
@@ -2732,58 +2882,405 @@ unsafe extern "win64" fn ffb_get_rcn(
         Err(hr) => hr,
     }
 }
-unsafe extern "win64" fn ffb_get_trust(_this: *mut ComObj<FfbEffectInner>, o: *mut i32) -> HRESULT {
+unsafe extern "win64" fn ffb_get_trust(_this: *mut FfbEffectObj, o: *mut i32) -> HRESULT {
     if o.is_null() {
         return E_POINTER;
     }
     std::ptr::write_unaligned(o, 0);
     S_OK
 }
-unsafe extern "win64" fn ffb_get_gain(
-    this: *mut ComObj<FfbEffectInner>,
-    out: *mut f64,
-) -> HRESULT {
+unsafe extern "win64" fn ffb_get_gain(this: *mut FfbEffectObj, out: *mut f64) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    let g = *ComObj::inner(this).gain.lock().unwrap_or_else(|e| e.into_inner());
+    let g = *(*this).gain.lock().unwrap_or_else(|e| e.into_inner());
     std::ptr::write_unaligned(out, g);
     S_OK
 }
-unsafe extern "win64" fn ffb_put_gain(this: *mut ComObj<FfbEffectInner>, gain: f64) -> HRESULT {
+unsafe extern "win64" fn ffb_put_gain(this: *mut FfbEffectObj, gain: f64) -> HRESULT {
     if !gain.is_finite() || !(0.0..=1.0).contains(&gain) {
         return E_INVALIDARG;
     }
-    *ComObj::inner(this).gain.lock().unwrap_or_else(|e| e.into_inner()) = gain;
+    *(*this).gain.lock().unwrap_or_else(|e| e.into_inner()) = gain;
     S_OK
 }
-crate::win64_bridge!(fn ffb_put_gain(*mut ComObj<FfbEffectInner>, f64) -> HRESULT);
+crate::win64_bridge!(fn ffb_put_gain(*mut FfbEffectObj, f64) -> HRESULT);
 
-unsafe extern "win64" fn ffb_get_state(
-    this: *mut ComObj<FfbEffectInner>,
-    out: *mut i32,
-) -> HRESULT {
+unsafe extern "win64" fn ffb_get_state(this: *mut FfbEffectObj, out: *mut i32) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    std::ptr::write_unaligned(out, ComObj::inner(this).state.load(Ordering::Acquire) as i32);
+    std::ptr::write_unaligned(out, (*this).state.load(Ordering::Acquire) as i32);
     S_OK
 }
-unsafe extern "win64" fn ffb_start(this: *mut ComObj<FfbEffectInner>) -> HRESULT {
-    ComObj::inner(this).state.store(1, Ordering::Release);
+unsafe extern "win64" fn ffb_start(this: *mut FfbEffectObj) -> HRESULT {
+    (*this).state.store(1, Ordering::Release);
     S_OK
 }
-unsafe extern "win64" fn ffb_stop(this: *mut ComObj<FfbEffectInner>) -> HRESULT {
-    ComObj::inner(this).state.store(0, Ordering::Release);
+unsafe extern "win64" fn ffb_stop(this: *mut FfbEffectObj) -> HRESULT {
+    (*this).state.store(0, Ordering::Release);
     S_OK
 }
+
+// Specific-effect sub-vtable IInspectable thunks
+unsafe extern "win64" fn ffbs_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    ffb_qi(ffb_from_specific(p), r, o)
+}
+unsafe extern "win64" fn ffbs_add_ref(p: *mut c_void) -> u32 {
+    ffb_add_ref(ffb_from_specific(p))
+}
+unsafe extern "win64" fn ffbs_release(p: *mut c_void) -> u32 {
+    ffb_release(ffb_from_specific(p))
+}
+unsafe extern "win64" fn ffbs_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    ffb_get_iids(ffb_from_specific(p), c, i)
+}
+unsafe extern "win64" fn ffbs_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    ffb_get_rcn(ffb_from_specific(p), o)
+}
+unsafe extern "win64" fn ffbs_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    ffb_get_trust(ffb_from_specific(p), o)
+}
+
+// IConstantForceEffect methods (slots 6..7)
+unsafe extern "win64" fn ffb_const_set_params(
+    p: *mut c_void,
+    vector: *const Vector3,
+    duration: i64,
+) -> HRESULT {
+    if vector.is_null() {
+        return E_POINTER;
+    }
+    let v = std::ptr::read_unaligned(vector);
+    if !vec3_finite(v) || duration < 0 {
+        return E_INVALIDARG;
+    }
+    let obj = ffb_from_specific(p);
+    let mut prm = (*obj).params.lock().unwrap_or_else(|e| e.into_inner());
+    prm.vector = v;
+    prm.duration = duration;
+    prm.envelope = None;
+    S_OK
+}
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn ffb_const_set_params_env(
+    p: *mut c_void,
+    vector: *const Vector3,
+    attack_gain: f32,
+    sustain_gain: f32,
+    release_gain: f32,
+    start_delay: i64,
+    attack_duration: i64,
+    sustain_duration: i64,
+    release_duration: i64,
+    repeat_count: u32,
+) -> HRESULT {
+    if vector.is_null() {
+        return E_POINTER;
+    }
+    let v = std::ptr::read_unaligned(vector);
+    if !vec3_finite(v)
+        || !attack_gain.is_finite()
+        || !sustain_gain.is_finite()
+        || !release_gain.is_finite()
+        || start_delay < 0
+        || attack_duration < 0
+        || sustain_duration < 0
+        || release_duration < 0
+    {
+        return E_INVALIDARG;
+    }
+    let obj = ffb_from_specific(p);
+    let mut prm = (*obj).params.lock().unwrap_or_else(|e| e.into_inner());
+    prm.vector = v;
+    prm.duration = attack_duration
+        .saturating_add(sustain_duration)
+        .saturating_add(release_duration);
+    prm.envelope = Some(FfbEnvelope {
+        attack_gain,
+        sustain_gain,
+        release_gain,
+        start_delay,
+        attack_duration,
+        sustain_duration,
+        release_duration,
+        repeat_count,
+    });
+    S_OK
+}
+crate::win64_bridge!(
+    fn ffb_const_set_params_env(
+        *mut c_void,
+        *const Vector3,
+        f32,
+        f32,
+        f32,
+        i64,
+        i64,
+        i64,
+        i64,
+        u32,
+    ) -> HRESULT
+);
+
+// IRampForceEffect methods (slots 6..7)
+unsafe extern "win64" fn ffb_ramp_set_params(
+    p: *mut c_void,
+    start_vector: *const Vector3,
+    end_vector: *const Vector3,
+    duration: i64,
+) -> HRESULT {
+    if start_vector.is_null() || end_vector.is_null() {
+        return E_POINTER;
+    }
+    let sv = std::ptr::read_unaligned(start_vector);
+    let ev = std::ptr::read_unaligned(end_vector);
+    if !vec3_finite(sv) || !vec3_finite(ev) || duration < 0 {
+        return E_INVALIDARG;
+    }
+    let obj = ffb_from_specific(p);
+    let mut prm = (*obj).params.lock().unwrap_or_else(|e| e.into_inner());
+    prm.vector = sv;
+    prm.end_vector = ev;
+    prm.duration = duration;
+    prm.envelope = None;
+    S_OK
+}
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn ffb_ramp_set_params_env(
+    p: *mut c_void,
+    start_vector: *const Vector3,
+    end_vector: *const Vector3,
+    attack_gain: f32,
+    sustain_gain: f32,
+    release_gain: f32,
+    start_delay: i64,
+    attack_duration: i64,
+    sustain_duration: i64,
+    release_duration: i64,
+    repeat_count: u32,
+) -> HRESULT {
+    if start_vector.is_null() || end_vector.is_null() {
+        return E_POINTER;
+    }
+    let sv = std::ptr::read_unaligned(start_vector);
+    let ev = std::ptr::read_unaligned(end_vector);
+    if !vec3_finite(sv)
+        || !vec3_finite(ev)
+        || !attack_gain.is_finite()
+        || !sustain_gain.is_finite()
+        || !release_gain.is_finite()
+        || start_delay < 0
+        || attack_duration < 0
+        || sustain_duration < 0
+        || release_duration < 0
+    {
+        return E_INVALIDARG;
+    }
+    let obj = ffb_from_specific(p);
+    let mut prm = (*obj).params.lock().unwrap_or_else(|e| e.into_inner());
+    prm.vector = sv;
+    prm.end_vector = ev;
+    prm.duration = attack_duration
+        .saturating_add(sustain_duration)
+        .saturating_add(release_duration);
+    prm.envelope = Some(FfbEnvelope {
+        attack_gain,
+        sustain_gain,
+        release_gain,
+        start_delay,
+        attack_duration,
+        sustain_duration,
+        release_duration,
+        repeat_count,
+    });
+    S_OK
+}
+crate::win64_bridge!(
+    fn ffb_ramp_set_params_env(
+        *mut c_void,
+        *const Vector3,
+        *const Vector3,
+        f32,
+        f32,
+        f32,
+        i64,
+        i64,
+        i64,
+        i64,
+        u32,
+    ) -> HRESULT
+);
+
+// IPeriodicForceEffect methods (slots 6..8)
+unsafe extern "win64" fn ffb_periodic_get_kind(p: *mut c_void, out: *mut i32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, (*ffb_from_specific(p)).sub_kind);
+    S_OK
+}
+unsafe extern "win64" fn ffb_periodic_set_params(
+    p: *mut c_void,
+    vector: *const Vector3,
+    frequency: f32,
+    phase: f32,
+    bias: f32,
+    duration: i64,
+) -> HRESULT {
+    if vector.is_null() {
+        return E_POINTER;
+    }
+    let v = std::ptr::read_unaligned(vector);
+    if !vec3_finite(v)
+        || !frequency.is_finite()
+        || !phase.is_finite()
+        || !bias.is_finite()
+        || duration < 0
+    {
+        return E_INVALIDARG;
+    }
+    let obj = ffb_from_specific(p);
+    let mut prm = (*obj).params.lock().unwrap_or_else(|e| e.into_inner());
+    prm.vector = v;
+    prm.frequency = frequency;
+    prm.phase = phase;
+    prm.bias = bias;
+    prm.duration = duration;
+    prm.envelope = None;
+    S_OK
+}
+crate::win64_bridge!(
+    fn ffb_periodic_set_params(*mut c_void, *const Vector3, f32, f32, f32, i64) -> HRESULT
+);
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn ffb_periodic_set_params_env(
+    p: *mut c_void,
+    vector: *const Vector3,
+    frequency: f32,
+    phase: f32,
+    bias: f32,
+    attack_gain: f32,
+    sustain_gain: f32,
+    release_gain: f32,
+    start_delay: i64,
+    attack_duration: i64,
+    sustain_duration: i64,
+    release_duration: i64,
+    repeat_count: u32,
+) -> HRESULT {
+    if vector.is_null() {
+        return E_POINTER;
+    }
+    let v = std::ptr::read_unaligned(vector);
+    if !vec3_finite(v)
+        || !frequency.is_finite()
+        || !phase.is_finite()
+        || !bias.is_finite()
+        || !attack_gain.is_finite()
+        || !sustain_gain.is_finite()
+        || !release_gain.is_finite()
+        || start_delay < 0
+        || attack_duration < 0
+        || sustain_duration < 0
+        || release_duration < 0
+    {
+        return E_INVALIDARG;
+    }
+    let obj = ffb_from_specific(p);
+    let mut prm = (*obj).params.lock().unwrap_or_else(|e| e.into_inner());
+    prm.vector = v;
+    prm.frequency = frequency;
+    prm.phase = phase;
+    prm.bias = bias;
+    prm.duration = attack_duration
+        .saturating_add(sustain_duration)
+        .saturating_add(release_duration);
+    prm.envelope = Some(FfbEnvelope {
+        attack_gain,
+        sustain_gain,
+        release_gain,
+        start_delay,
+        attack_duration,
+        sustain_duration,
+        release_duration,
+        repeat_count,
+    });
+    S_OK
+}
+crate::win64_bridge!(
+    fn ffb_periodic_set_params_env(
+        *mut c_void,
+        *const Vector3,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        f32,
+        i64,
+        i64,
+        i64,
+        i64,
+        u32,
+    ) -> HRESULT
+);
+
+// IConditionForceEffect methods (slots 6..7)
+unsafe extern "win64" fn ffb_cond_get_kind(p: *mut c_void, out: *mut i32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, (*ffb_from_specific(p)).sub_kind);
+    S_OK
+}
+#[allow(clippy::too_many_arguments)]
+unsafe extern "win64" fn ffb_cond_set_params(
+    p: *mut c_void,
+    direction: *const Vector3,
+    positive_coeff: f32,
+    negative_coeff: f32,
+    max_positive_magnitude: f32,
+    max_negative_magnitude: f32,
+    deadzone: f32,
+    bias: f32,
+) -> HRESULT {
+    if direction.is_null() {
+        return E_POINTER;
+    }
+    let v = std::ptr::read_unaligned(direction);
+    if !vec3_finite(v)
+        || !positive_coeff.is_finite()
+        || !negative_coeff.is_finite()
+        || !max_positive_magnitude.is_finite()
+        || !max_negative_magnitude.is_finite()
+        || !deadzone.is_finite()
+        || !bias.is_finite()
+    {
+        return E_INVALIDARG;
+    }
+    let obj = ffb_from_specific(p);
+    let mut prm = (*obj).params.lock().unwrap_or_else(|e| e.into_inner());
+    prm.vector = v;
+    prm.positive_coeff = positive_coeff;
+    prm.negative_coeff = negative_coeff;
+    prm.max_positive_magnitude = max_positive_magnitude;
+    prm.max_negative_magnitude = max_negative_magnitude;
+    prm.deadzone = deadzone;
+    prm.bias = bias;
+    S_OK
+}
+crate::win64_bridge!(
+    fn ffb_cond_set_params(*mut c_void, *const Vector3, f32, f32, f32, f32, f32, f32) -> HRESULT
+);
 
 fn ffb_effect_vtbl() -> *const usize {
     register_vtable_once(&FFB_EFFECT_VTBL, || {
         [
             ffb_qi as *const () as usize,
-            com_add_ref::<FfbEffectInner> as *const () as usize,
-            com_release::<FfbEffectInner> as *const () as usize,
+            ffb_add_ref as *const () as usize,
+            ffb_release as *const () as usize,
             ffb_get_iids as *const () as usize,
             ffb_get_rcn as *const () as usize,
             ffb_get_trust as *const () as usize,
@@ -2795,49 +3292,158 @@ fn ffb_effect_vtbl() -> *const usize {
         ]
     })
 }
+fn ffb_constant_vtbl() -> *const usize {
+    register_vtable_once(&FFB_CONSTANT_VTBL, || {
+        [
+            ffbs_qi as *const () as usize,
+            ffbs_add_ref as *const () as usize,
+            ffbs_release as *const () as usize,
+            ffbs_get_iids as *const () as usize,
+            ffbs_get_rcn as *const () as usize,
+            ffbs_get_trust as *const () as usize,
+            ffb_const_set_params as *const () as usize,
+            crate::bridge_entry!(ffb_const_set_params_env) as usize,
+        ]
+    })
+}
+fn ffb_ramp_vtbl() -> *const usize {
+    register_vtable_once(&FFB_RAMP_VTBL, || {
+        [
+            ffbs_qi as *const () as usize,
+            ffbs_add_ref as *const () as usize,
+            ffbs_release as *const () as usize,
+            ffbs_get_iids as *const () as usize,
+            ffbs_get_rcn as *const () as usize,
+            ffbs_get_trust as *const () as usize,
+            ffb_ramp_set_params as *const () as usize,
+            crate::bridge_entry!(ffb_ramp_set_params_env) as usize,
+        ]
+    })
+}
+fn ffb_periodic_vtbl() -> *const usize {
+    register_vtable_once(&FFB_PERIODIC_VTBL, || {
+        [
+            ffbs_qi as *const () as usize,
+            ffbs_add_ref as *const () as usize,
+            ffbs_release as *const () as usize,
+            ffbs_get_iids as *const () as usize,
+            ffbs_get_rcn as *const () as usize,
+            ffbs_get_trust as *const () as usize,
+            ffb_periodic_get_kind as *const () as usize,
+            crate::bridge_entry!(ffb_periodic_set_params) as usize,
+            crate::bridge_entry!(ffb_periodic_set_params_env) as usize,
+        ]
+    })
+}
+fn ffb_condition_vtbl() -> *const usize {
+    register_vtable_once(&FFB_CONDITION_VTBL, || {
+        [
+            ffbs_qi as *const () as usize,
+            ffbs_add_ref as *const () as usize,
+            ffbs_release as *const () as usize,
+            ffbs_get_iids as *const () as usize,
+            ffbs_get_rcn as *const () as usize,
+            ffbs_get_trust as *const () as usize,
+            ffb_cond_get_kind as *const () as usize,
+            crate::bridge_entry!(ffb_cond_set_params) as usize,
+        ]
+    })
+}
 
-struct FfbFactoryInner {
-    class_name: &'static str,
-    specific_iid: Guid,
+fn create_ffb_effect(kind: FfbEffectKind, sub_kind: i32) -> *mut c_void {
+    Box::into_raw(Box::new(FfbEffectObj {
+        vtbl_effect: ffb_effect_vtbl(),
+        vtbl_specific: kind.specific_vtbl(),
+        refs: AtomicU32::new(1),
+        kind,
+        sub_kind,
+        gain: Mutex::new(1.0),
+        state: AtomicU32::new(0),
+        params: Mutex::new(FfbParams::default()),
+    })) as *mut c_void
+}
+
+#[repr(C)]
+struct FfbFactoryObj {
+    vtbl_activation: *const usize,
+    vtbl_specific_factory: *const usize,
+    refs: AtomicU32,
+    kind: FfbEffectKind,
+}
+
+unsafe fn ffbf_from_specific(p: *mut c_void) -> *mut FfbFactoryObj {
+    let off = std::mem::offset_of!(FfbFactoryObj, vtbl_specific_factory);
+    (p as *mut u8).sub(off) as *mut FfbFactoryObj
 }
 
 unsafe extern "win64" fn ffbf_qi(
-    this: *mut ComObj<FfbFactoryInner>,
+    this: *mut FfbFactoryObj,
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    qi_helper(
-        this,
-        riid,
-        ppv,
-        &[IID_IInspectable, IID_IAgileObject, IID_IActivationFactory],
-    )
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    let target = if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == IID_IActivationFactory
+    {
+        this as *mut c_void
+    } else if (*this).kind.factory_iid() == Some(iid) {
+        std::ptr::addr_of_mut!((*this).vtbl_specific_factory) as *mut c_void
+    } else {
+        return E_NOINTERFACE;
+    };
+    ffbf_add_ref(this);
+    std::ptr::write_unaligned(ppv, target);
+    S_OK
+}
+unsafe extern "win64" fn ffbf_add_ref(this: *mut FfbFactoryObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+unsafe extern "win64" fn ffbf_release(this: *mut FfbFactoryObj) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
 }
 unsafe extern "win64" fn ffbf_get_iids(
-    _this: *mut ComObj<FfbFactoryInner>,
+    this: *mut FfbFactoryObj,
     c: *mut u32,
     i: *mut *mut Guid,
 ) -> HRESULT {
     if c.is_null() || i.is_null() {
         return E_POINTER;
     }
-    let mem = CoTaskMemAlloc(std::mem::size_of::<Guid>()) as *mut Guid;
+    let mut list = vec![IID_IActivationFactory];
+    if let Some(fiid) = (*this).kind.factory_iid() {
+        list.push(fiid);
+    }
+    let bytes = list.len() * std::mem::size_of::<Guid>();
+    let mem = CoTaskMemAlloc(bytes) as *mut Guid;
     if mem.is_null() {
         return E_OUTOFMEMORY;
     }
-    std::ptr::write_unaligned(mem, IID_IActivationFactory);
-    std::ptr::write_unaligned(c, 1);
+    for (idx, g) in list.iter().enumerate() {
+        std::ptr::write_unaligned(mem.add(idx), *g);
+    }
+    std::ptr::write_unaligned(c, list.len() as u32);
     std::ptr::write_unaligned(i, mem);
     S_OK
 }
-unsafe extern "win64" fn ffbf_get_rcn(
-    this: *mut ComObj<FfbFactoryInner>,
-    o: *mut usize,
-) -> HRESULT {
+unsafe extern "win64" fn ffbf_get_rcn(this: *mut FfbFactoryObj, o: *mut usize) -> HRESULT {
     if o.is_null() {
         return E_POINTER;
     }
-    match rust_to_hstring(ComObj::inner(this).class_name) {
+    match rust_to_hstring((*this).kind.class_name()) {
         Ok(h) => {
             std::ptr::write_unaligned(o, h);
             S_OK
@@ -2845,34 +3451,68 @@ unsafe extern "win64" fn ffbf_get_rcn(
         Err(hr) => hr,
     }
 }
-unsafe extern "win64" fn ffbf_get_trust(
-    _this: *mut ComObj<FfbFactoryInner>,
-    o: *mut i32,
-) -> HRESULT {
+unsafe extern "win64" fn ffbf_get_trust(_this: *mut FfbFactoryObj, o: *mut i32) -> HRESULT {
     if o.is_null() {
         return E_POINTER;
     }
     std::ptr::write_unaligned(o, 0);
     S_OK
 }
-unsafe extern "win64" fn ffbf_activate(
-    this: *mut ComObj<FfbFactoryInner>,
+unsafe extern "win64" fn ffbf_activate(this: *mut FfbFactoryObj, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    match (*this).kind {
+        FfbEffectKind::Constant | FfbEffectKind::Ramp => {
+            let obj = create_ffb_effect((*this).kind, 0);
+            std::ptr::write_unaligned(out, obj);
+            S_OK
+        }
+        // PeriodicForceEffect / ConditionForceEffect require CreateInstance(kind) on their typed factory.
+        FfbEffectKind::Periodic | FfbEffectKind::Condition => E_NOTIMPL,
+    }
+}
+
+// IPeriodicForceEffectFactory / IConditionForceEffectFactory thunks (slot 6: CreateInstance(kind, out))
+unsafe extern "win64" fn ffbfs_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    ffbf_qi(ffbf_from_specific(p), r, o)
+}
+unsafe extern "win64" fn ffbfs_add_ref(p: *mut c_void) -> u32 {
+    ffbf_add_ref(ffbf_from_specific(p))
+}
+unsafe extern "win64" fn ffbfs_release(p: *mut c_void) -> u32 {
+    ffbf_release(ffbf_from_specific(p))
+}
+unsafe extern "win64" fn ffbfs_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    ffbf_get_iids(ffbf_from_specific(p), c, i)
+}
+unsafe extern "win64" fn ffbfs_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    ffbf_get_rcn(ffbf_from_specific(p), o)
+}
+unsafe extern "win64" fn ffbfs_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    ffbf_get_trust(ffbf_from_specific(p), o)
+}
+unsafe extern "win64" fn ffbfs_create_instance(
+    p: *mut c_void,
+    sub_kind: i32,
     out: *mut *mut c_void,
 ) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    let inner = ComObj::inner(this);
-    let obj = ComObj::new(
-        ffb_effect_vtbl(),
-        FfbEffectInner {
-            class_name: inner.class_name,
-            specific_iid: inner.specific_iid,
-            gain: Mutex::new(1.0),
-            state: AtomicU32::new(0),
-        },
-    );
-    std::ptr::write_unaligned(out, obj as *mut c_void);
+    write_null_out(out);
+    let fac = ffbf_from_specific(p);
+    let valid = match (*fac).kind {
+        FfbEffectKind::Periodic => (0..=4).contains(&sub_kind),
+        FfbEffectKind::Condition => (0..=3).contains(&sub_kind),
+        _ => false,
+    };
+    if !valid {
+        return E_INVALIDARG;
+    }
+    let obj = create_ffb_effect((*fac).kind, sub_kind);
+    std::ptr::write_unaligned(out, obj);
     S_OK
 }
 
@@ -2880,12 +3520,25 @@ fn ffb_factory_vtbl() -> *const usize {
     register_vtable_once(&FFB_EFFECT_FACTORY_VTBL, || {
         [
             ffbf_qi as *const () as usize,
-            com_add_ref::<FfbFactoryInner> as *const () as usize,
-            com_release::<FfbFactoryInner> as *const () as usize,
+            ffbf_add_ref as *const () as usize,
+            ffbf_release as *const () as usize,
             ffbf_get_iids as *const () as usize,
             ffbf_get_rcn as *const () as usize,
             ffbf_get_trust as *const () as usize,
             ffbf_activate as *const () as usize,
+        ]
+    })
+}
+fn ffb_spec_factory_vtbl() -> *const usize {
+    register_vtable_once(&FFB_EFFECT_SPEC_FACTORY_VTBL, || {
+        [
+            ffbfs_qi as *const () as usize,
+            ffbfs_add_ref as *const () as usize,
+            ffbfs_release as *const () as usize,
+            ffbfs_get_iids as *const () as usize,
+            ffbfs_get_rcn as *const () as usize,
+            ffbfs_get_trust as *const () as usize,
+            ffbfs_create_instance as *const () as usize,
         ]
     })
 }
@@ -2945,21 +3598,20 @@ pub(crate) unsafe fn try_get_activation_factory(
             Some(hr)
         }
         RC_CONSTANT_FORCE | RC_RAMP_FORCE | RC_PERIODIC_FORCE | RC_CONDITION_FORCE => {
-            let (rc, spec) = match class_name {
-                RC_CONSTANT_FORCE => (RC_CONSTANT_FORCE, IID_IConstantForceEffect),
-                RC_RAMP_FORCE => (RC_RAMP_FORCE, IID_IRampForceEffect),
-                RC_PERIODIC_FORCE => (RC_PERIODIC_FORCE, IID_IPeriodicForceEffect),
-                _ => (RC_CONDITION_FORCE, IID_IConditionForceEffect),
+            let kind = match class_name {
+                RC_CONSTANT_FORCE => FfbEffectKind::Constant,
+                RC_RAMP_FORCE => FfbEffectKind::Ramp,
+                RC_PERIODIC_FORCE => FfbEffectKind::Periodic,
+                _ => FfbEffectKind::Condition,
             };
-            let obj = ComObj::new(
-                ffb_factory_vtbl(),
-                FfbFactoryInner {
-                    class_name: rc,
-                    specific_iid: spec,
-                },
-            );
+            let obj = Box::into_raw(Box::new(FfbFactoryObj {
+                vtbl_activation: ffb_factory_vtbl(),
+                vtbl_specific_factory: ffb_spec_factory_vtbl(),
+                refs: AtomicU32::new(1),
+                kind,
+            }));
             let hr = ffbf_qi(obj, iid, out);
-            ComObj::release(obj);
+            ffbf_release(obj);
             Some(hr)
         }
         _ => None,
@@ -3163,6 +3815,321 @@ mod tests {
             com_call_release(factory);
 
             xinput1_4::backend_disconnect(2);
+        }
+    }
+
+    #[test]
+    fn ffb_effects_have_distinct_specific_vtables_and_factories() {
+        unsafe {
+            // 1. ConstantForceEffect: ActivateInstance -> IForceFeedbackEffect, QI -> distinct IConstantForceEffect
+            let cls = rust_to_hstring(RC_CONSTANT_FORCE).unwrap();
+            let mut fac: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DllGetActivationFactory(cls, &mut fac), S_OK);
+            let _ = WindowsDeleteString(cls);
+
+            let mut eff: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(fac, 6, &mut eff as *mut _ as u64, 0, 0), S_OK);
+            assert!(!eff.is_null());
+
+            let mut spec: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(eff, &IID_IConstantForceEffect, &mut spec), S_OK);
+            assert_ne!(spec, eff, "IConstantForceEffect must not alias IForceFeedbackEffect");
+
+            // Wrong specific interface must fail with E_NOINTERFACE
+            let mut wrong: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(eff, &IID_IRampForceEffect, &mut wrong), E_NOINTERFACE);
+            assert!(wrong.is_null());
+
+            // COM identity: QI(IUnknown) from specific returns same canonical pointer as eff
+            let mut unk: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(spec, &IID_IUnknown, &mut unk), S_OK);
+            assert_eq!(unk, eff);
+            com_call_release(unk);
+
+            // Slot 6 on IConstantForceEffect is SetParameters(Vector3*, TimeSpan), NOT get_Gain(*mut f64)
+            let dir = Vector3 { x: 0.5, y: 0.0, z: 0.0 };
+            assert_eq!(
+                com_call_slot(spec, 6, &dir as *const Vector3 as u64, 1_000_000, 0),
+                S_OK
+            );
+            // Slot 7 is bridge_entry!(ffb_const_set_params_env)
+            let vtbl = *(spec as *const *const usize);
+            assert_eq!(*vtbl.add(7), crate::bridge_entry!(ffb_const_set_params_env) as usize);
+            assert_eq!(
+                ffb_const_set_params_env(spec, &dir, 0.2, 0.8, 0.1, 0, 10, 20, 30, 1),
+                S_OK
+            );
+
+            // IForceFeedbackEffect::get_Gain (slot 6 on eff) still works cleanly
+            let mut gain = 0.0f64;
+            assert_eq!(com_call_slot(eff, 6, &mut gain as *mut f64 as u64, 0, 0), S_OK);
+            assert!((gain - 1.0).abs() < 1e-9);
+            assert_eq!(ffb_put_gain(eff as *mut FfbEffectObj, 0.5), S_OK);
+            assert_eq!(com_call_slot(eff, 6, &mut gain as *mut f64 as u64, 0, 0), S_OK);
+            assert!((gain - 0.5).abs() < 1e-9);
+
+            com_call_release(spec);
+            com_call_release(eff);
+            com_call_release(fac);
+
+            // 2. RampForceEffect
+            let cls = rust_to_hstring(RC_RAMP_FORCE).unwrap();
+            let mut rfac: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DllGetActivationFactory(cls, &mut rfac), S_OK);
+            let _ = WindowsDeleteString(cls);
+            let mut reff: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(rfac, 6, &mut reff as *mut _ as u64, 0, 0), S_OK);
+            let mut rspec: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(reff, &IID_IRampForceEffect, &mut rspec), S_OK);
+            assert_ne!(rspec, reff);
+            let start_v = Vector3 { x: 0.1, y: 0.0, z: 0.0 };
+            let end_v = Vector3 { x: 1.0, y: 0.0, z: 0.0 };
+            assert_eq!(
+                com_call_slot(
+                    rspec,
+                    6,
+                    &start_v as *const Vector3 as u64,
+                    &end_v as *const Vector3 as u64,
+                    500_000,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                ffb_ramp_set_params_env(rspec, &start_v, &end_v, 0.2, 0.7, 0.1, 0, 10, 20, 30, 2),
+                S_OK
+            );
+            com_call_release(rspec);
+            com_call_release(reff);
+            com_call_release(rfac);
+
+            // 3. PeriodicForceEffect: created via IPeriodicForceEffectFactory::CreateInstance(SineWave=1)
+            let cls = rust_to_hstring(RC_PERIODIC_FORCE).unwrap();
+            let mut pfac: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DllGetActivationFactory(cls, &mut pfac), S_OK);
+            let _ = WindowsDeleteString(cls);
+            let mut p_typed: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(pfac, &IID_IPeriodicForceEffectFactory, &mut p_typed), S_OK);
+            let mut peff: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(p_typed, 6, 1, &mut peff as *mut _ as u64, 0), S_OK);
+            let mut pspec: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(peff, &IID_IPeriodicForceEffect, &mut pspec), S_OK);
+            assert_ne!(pspec, peff);
+            let mut pkind = -1i32;
+            assert_eq!(com_call_slot(pspec, 6, &mut pkind as *mut i32 as u64, 0, 0), S_OK);
+            assert_eq!(pkind, 1); // SineWave
+            assert_eq!(ffb_periodic_set_params(pspec, &dir, 10.0, 0.0, 0.0, 500_000), S_OK);
+            assert_eq!(
+                ffb_periodic_set_params_env(
+                    pspec, &dir, 10.0, 0.0, 0.0, 0.2, 0.8, 0.1, 0, 10, 20, 30, 1
+                ),
+                S_OK
+            );
+            com_call_release(pspec);
+            com_call_release(peff);
+            com_call_release(p_typed);
+            com_call_release(pfac);
+
+            // 4. ConditionForceEffect: created via IConditionForceEffectFactory::CreateInstance(Inertia=2)
+            let cls = rust_to_hstring(RC_CONDITION_FORCE).unwrap();
+            let mut cfac: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DllGetActivationFactory(cls, &mut cfac), S_OK);
+            let _ = WindowsDeleteString(cls);
+            let mut c_typed: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(cfac, &IID_IConditionForceEffectFactory, &mut c_typed), S_OK);
+            let mut ceff: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(c_typed, 6, 2, &mut ceff as *mut _ as u64, 0), S_OK);
+            let mut cspec: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(ceff, &IID_IConditionForceEffect, &mut cspec), S_OK);
+            assert_ne!(cspec, ceff);
+            let mut ckind = -1i32;
+            assert_eq!(com_call_slot(cspec, 6, &mut ckind as *mut i32 as u64, 0, 0), S_OK);
+            assert_eq!(ckind, 2); // Inertia
+            assert_eq!(ffb_cond_set_params(cspec, &dir, 0.5, 0.5, 1.0, 1.0, 0.05, 0.0), S_OK);
+            com_call_release(cspec);
+            com_call_release(ceff);
+            com_call_release(c_typed);
+            com_call_release(cfac);
+        }
+    }
+
+    #[test]
+    fn ffb_and_haptics_collection_piids_match_rfc4122() {
+        unsafe {
+            let gp = create_gamepad_obj(0) as *mut c_void;
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            let mut raw2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(gp, &IID_IRawGameController, &mut raw), S_OK);
+            assert_eq!(com_call_qi(gp, &IID_IRawGameController2, &mut raw2), S_OK);
+
+            // ForceFeedbackMotors collection PIIDs
+            let mut ffb_view: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(raw, 8, &mut ffb_view as *mut _ as u64, 0, 0), S_OK);
+            let mut qv: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_qi(ffb_view, &guid("5bfc5070-101d-5fbb-8d5f-ce5c23becdd9"), &mut qv),
+                S_OK
+            );
+            let mut qit: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_qi(ffb_view, &guid("c14440d1-fea0-5147-aed8-9b85239da882"), &mut qit),
+                S_OK
+            );
+            let mut iter: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(qit, 6, &mut iter as *mut _ as u64, 0, 0), S_OK);
+            let mut qiter: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_qi(iter, &guid("64cf69e0-5464-5b72-bd4b-82f7c3d0386d"), &mut qiter),
+                S_OK
+            );
+            com_call_release(qiter);
+            com_call_release(iter);
+            com_call_release(qit);
+            com_call_release(qv);
+            com_call_release(ffb_view);
+
+            // SimpleHapticsControllers collection PIIDs
+            let mut hap_view: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(raw2, 6, &mut hap_view as *mut _ as u64, 0, 0), S_OK);
+            let mut hv: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_qi(hap_view, &guid("5390f01e-c701-5382-97cc-94eaac4b6cbf"), &mut hv),
+                S_OK
+            );
+            let mut hit: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_qi(hap_view, &guid("b50da692-4a2b-5c8a-8e14-0439c0b1dba4"), &mut hit),
+                S_OK
+            );
+            let mut hiter: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(hit, 6, &mut hiter as *mut _ as u64, 0, 0), S_OK);
+            let mut hqiter: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_qi(hiter, &guid("3c501ba4-eda4-5238-bdb7-d10ba350cd83"), &mut hqiter),
+                S_OK
+            );
+            com_call_release(hqiter);
+            com_call_release(hiter);
+            com_call_release(hit);
+            com_call_release(hv);
+            com_call_release(hap_view);
+
+            com_call_release(raw2);
+            com_call_release(raw);
+            com_call_release(gp);
+        }
+    }
+
+    #[test]
+    fn event_list_drops_handlers_and_is_safe_under_concurrent_notify_remove() {
+        struct MockHandler {
+            invokes: Arc<AtomicU32>,
+            drops: Arc<AtomicU32>,
+        }
+        impl Drop for MockHandler {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        static MOCK_EVT_VTBL: OnceLock<[usize; 4]> = OnceLock::new();
+        unsafe extern "win64" fn mock_qi(
+            this: *mut ComObj<MockHandler>,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            qi_helper(this, riid, ppv, &[IID_IAgileObject])
+        }
+        unsafe extern "win64" fn mock_invoke(
+            this: *mut ComObj<MockHandler>,
+            _sender: *mut c_void,
+            _args: *mut c_void,
+        ) -> HRESULT {
+            ComObj::inner(this).invokes.fetch_add(1, Ordering::SeqCst);
+            S_OK
+        }
+        let vtbl = register_vtable_once(&MOCK_EVT_VTBL, || {
+            [
+                mock_qi as *const () as usize,
+                com_add_ref::<MockHandler> as *const () as usize,
+                com_release::<MockHandler> as *const () as usize,
+                mock_invoke as *const () as usize,
+            ]
+        });
+
+        unsafe {
+            // 1. Verify GamepadObj Drop releases all EventList handlers (no leak)
+            let drops = Arc::new(AtomicU32::new(0));
+            let invokes = Arc::new(AtomicU32::new(0));
+            let h1 = ComObj::new(
+                vtbl,
+                MockHandler { invokes: Arc::clone(&invokes), drops: Arc::clone(&drops) },
+            ) as *mut c_void;
+            let h2 = ComObj::new(
+                vtbl,
+                MockHandler { invokes: Arc::clone(&invokes), drops: Arc::clone(&drops) },
+            ) as *mut c_void;
+
+            let gp = create_gamepad_obj(0) as *mut c_void;
+            let mut gc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(gp, &IID_IGameController, &mut gc), S_OK);
+            let mut tok1: i64 = 0;
+            let mut tok2: i64 = 0;
+            assert_eq!(
+                com_call_slot(gc, 6, h1 as u64, &mut tok1 as *mut i64 as u64, 0),
+                S_OK
+            );
+            assert_eq!(
+                com_call_slot(gc, 10, h2 as u64, &mut tok2 as *mut i64 as u64, 0),
+                S_OK
+            );
+            // Release caller's own refs — GamepadObj's EventLists now hold the sole refs.
+            com_call_release(h1);
+            com_call_release(h2);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+            com_call_release(gc);
+            com_call_release(gp);
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                2,
+                "GamepadObj drop must release all EventList handlers"
+            );
+
+            // 2. Concurrent notify + remove stress test (zero UAF, zero leaks)
+            let list = Arc::new(EventList::new());
+            let stress_drops = Arc::new(AtomicU32::new(0));
+            let stress_invokes = Arc::new(AtomicU32::new(0));
+            let mut tokens = Vec::new();
+            const COUNT: u32 = 64;
+            for _ in 0..COUNT {
+                let h = ComObj::new(
+                    vtbl,
+                    MockHandler {
+                        invokes: Arc::clone(&stress_invokes),
+                        drops: Arc::clone(&stress_drops),
+                    },
+                ) as *mut c_void;
+                let mut tok = 0i64;
+                assert_eq!(list.add(h, &mut tok), S_OK);
+                com_call_release(h);
+                tokens.push(tok);
+            }
+
+            let list_n = Arc::clone(&list);
+            let notifier = std::thread::spawn(move || {
+                for _ in 0..40 {
+                    list_n.notify(std::ptr::null_mut());
+                }
+            });
+            let list_r = Arc::clone(&list);
+            let remover = std::thread::spawn(move || {
+                for tok in tokens {
+                    assert_eq!(list_r.remove(tok), S_OK);
+                }
+            });
+            notifier.join().unwrap();
+            remover.join().unwrap();
+            drop(list);
+            assert_eq!(stress_drops.load(Ordering::SeqCst), COUNT);
         }
     }
 

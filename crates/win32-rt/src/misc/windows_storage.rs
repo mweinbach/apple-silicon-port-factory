@@ -16,7 +16,7 @@ use crate::strings;
 use crate::types::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "DragQueryFileW", ptr: crate::Ptr(shell32::DragQueryFileW as *const ()) },
@@ -499,6 +499,27 @@ enum AsyncResultVal {
     ComPtr(usize),
 }
 
+struct RetainedCom(usize);
+
+impl RetainedCom {
+    unsafe fn retain(ptr: *mut c_void) -> Arc<Self> {
+        com_call_add_ref(ptr);
+        Arc::new(Self(ptr as usize))
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
+impl Drop for RetainedCom {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { com_call_release(self.0 as *mut c_void) };
+        }
+    }
+}
+
 #[repr(C)]
 struct CompletedAsyncOp {
     vtbl_op: *const usize,
@@ -509,8 +530,8 @@ struct CompletedAsyncOp {
     hr: HRESULT,
     has_progress: bool,
     result: AsyncResultVal,
-    completed_handler: Mutex<usize>,
-    progress_handler: Mutex<usize>,
+    completed_handler: Mutex<Option<Arc<RetainedCom>>>,
+    progress_handler: Mutex<Option<Arc<RetainedCom>>>,
     closed: AtomicBool,
 }
 
@@ -521,14 +542,10 @@ impl Drop for CompletedAsyncOp {
                 unsafe { com_call_release(p as *mut c_void) };
             }
         }
-        let ch = *self.completed_handler.lock().unwrap_or_else(|e| e.into_inner());
-        if ch != 0 {
-            unsafe { com_call_release(ch as *mut c_void) };
-        }
-        let ph = *self.progress_handler.lock().unwrap_or_else(|e| e.into_inner());
-        if ph != 0 {
-            unsafe { com_call_release(ph as *mut c_void) };
-        }
+        let ch = self.completed_handler.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(ch);
+        let ph = self.progress_handler.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(ph);
     }
 }
 
@@ -618,18 +635,16 @@ unsafe extern "win64" fn ao_put_progress(
     this: *mut CompletedAsyncOp,
     handler: *mut c_void,
 ) -> HRESULT {
-    if !handler.is_null() {
-        com_call_add_ref(handler);
-    }
+    let retained = if handler.is_null() {
+        None
+    } else {
+        Some(RetainedCom::retain(handler))
+    };
     let prev = {
         let mut g = (*this).progress_handler.lock().unwrap_or_else(|e| e.into_inner());
-        let old = *g;
-        *g = handler as usize;
-        old
+        std::mem::replace(&mut *g, retained)
     };
-    if prev != 0 {
-        com_call_release(prev as *mut c_void);
-    }
+    drop(prev);
     S_OK
 }
 unsafe extern "win64" fn ao_get_progress(
@@ -639,33 +654,39 @@ unsafe extern "win64" fn ao_get_progress(
     if out.is_null() {
         return E_POINTER;
     }
-    let h = *(*this).progress_handler.lock().unwrap_or_else(|e| e.into_inner()) as *mut c_void;
-    if !h.is_null() {
-        com_call_add_ref(h);
+    write_null_out(out);
+    let guard = {
+        let g = (*this).progress_handler.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(Arc::clone)
+    };
+    if let Some(h) = guard {
+        let p = h.as_ptr();
+        com_call_add_ref(p);
+        std::ptr::write_unaligned(out, p);
+        drop(h);
     }
-    std::ptr::write_unaligned(out, h);
     S_OK
 }
 unsafe extern "win64" fn ao_put_completed(
     this: *mut CompletedAsyncOp,
     handler: *mut c_void,
 ) -> HRESULT {
-    if !handler.is_null() {
-        com_call_add_ref(handler);
-    }
+    let retained = if handler.is_null() {
+        None
+    } else {
+        Some(RetainedCom::retain(handler))
+    };
+    let invoke_guard = retained.as_ref().map(Arc::clone);
     let prev = {
         let mut g = (*this).completed_handler.lock().unwrap_or_else(|e| e.into_inner());
-        let old = *g;
-        *g = handler as usize;
-        old
+        std::mem::replace(&mut *g, retained)
     };
-    if prev != 0 {
-        com_call_release(prev as *mut c_void);
-    }
-    // Already completed: invoke completion delegate outside any lock.
-    if !handler.is_null() {
+    drop(prev);
+    // Already completed: invoke completion delegate outside any lock while keeping ref alive.
+    if let Some(h) = invoke_guard {
         let status: u64 = if (*this).hr >= 0 { 1 } else { 3 }; // Completed / Error
-        let _ = com_call_slot(handler, 3, this as u64, status, 0);
+        let _ = com_call_slot(h.as_ptr(), 3, this as u64, status, 0);
+        drop(h);
     }
     S_OK
 }
@@ -676,11 +697,17 @@ unsafe extern "win64" fn ao_get_completed(
     if out.is_null() {
         return E_POINTER;
     }
-    let h = *(*this).completed_handler.lock().unwrap_or_else(|e| e.into_inner()) as *mut c_void;
-    if !h.is_null() {
-        com_call_add_ref(h);
+    write_null_out(out);
+    let guard = {
+        let g = (*this).completed_handler.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref().map(Arc::clone)
+    };
+    if let Some(h) = guard {
+        let p = h.as_ptr();
+        com_call_add_ref(p);
+        std::ptr::write_unaligned(out, p);
+        drop(h);
     }
-    std::ptr::write_unaligned(out, h);
     S_OK
 }
 unsafe extern "win64" fn ao_get_results(
@@ -823,8 +850,8 @@ fn create_completed_async_op(
         hr,
         has_progress,
         result,
-        completed_handler: Mutex::new(0),
-        progress_handler: Mutex::new(0),
+        completed_handler: Mutex::new(None),
+        progress_handler: Mutex::new(None),
         closed: AtomicBool::new(false),
     }));
     obj as *mut c_void
@@ -1148,6 +1175,14 @@ unsafe extern "win64" fn sf_unimpl_out(
     E_NOTIMPL
 }
 
+fn windows_file_type(win_path: &str) -> &str {
+    let leaf = win_path.rsplit(['\\', '/']).next().unwrap_or("");
+    match leaf.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < leaf.len() => leaf.get(dot..).unwrap_or(""),
+        _ => "",
+    }
+}
+
 // IStorageFile methods (12 methods after IInspectable)
 unsafe extern "win64" fn sfile_get_file_type(
     this: *mut StorageFolderObj,
@@ -1156,11 +1191,8 @@ unsafe extern "win64" fn sfile_get_file_type(
     if out.is_null() {
         return E_POINTER;
     }
-    let ext = std::path::Path::new(&(*this).win_path)
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    match rust_to_hstring(&ext) {
+    let ext = windows_file_type(&(*this).win_path);
+    match rust_to_hstring(ext) {
         Ok(h) => {
             std::ptr::write_unaligned(out, h);
             S_OK
@@ -1741,6 +1773,12 @@ unsafe extern "win64" fn ms_put_size(this: *mut MemStreamObj, size: u64) -> HRES
     let Ok(new_len) = usize::try_from(size) else {
         return E_OUTOFMEMORY;
     };
+    if new_len > st.buf.len() {
+        let add = new_len - st.buf.len();
+        if st.buf.try_reserve(add).is_err() {
+            return E_OUTOFMEMORY;
+        }
+    }
     st.buf.resize(new_len, 0);
     S_OK
 }
@@ -1891,8 +1929,12 @@ unsafe extern "win64" fn msi_read_async(
         }
         let avail = st.buf.len().saturating_sub(st.pos);
         let n = (count as usize).min(avail);
-        let slice = st.buf[st.pos..st.pos + n].to_vec();
-        st.pos += n;
+        let slice = if n == 0 {
+            Vec::new()
+        } else {
+            st.buf[st.pos..st.pos + n].to_vec()
+        };
+        st.pos = st.pos.saturating_add(n);
         slice
     };
     if !chunk.is_empty() && !dst_ptr.is_null() {
@@ -1961,6 +2003,9 @@ unsafe extern "win64" fn mso_write_async(
             return hr_buf;
         }
         if !src_ptr.is_null() {
+            if src_bytes.try_reserve_exact(len as usize).is_err() {
+                return E_OUTOFMEMORY;
+            }
             src_bytes.resize(len as usize, 0);
             std::ptr::copy_nonoverlapping(src_ptr, src_bytes.as_mut_ptr(), len as usize);
         }
@@ -1970,13 +2015,21 @@ unsafe extern "win64" fn mso_write_async(
         if st.closed {
             return RO_E_CLOSED;
         }
-        let end = st.pos.saturating_add(src_bytes.len());
-        if end > st.buf.len() {
-            st.buf.resize(end, 0);
+        if !src_bytes.is_empty() {
+            let Some(end) = st.pos.checked_add(src_bytes.len()) else {
+                return E_OUTOFMEMORY;
+            };
+            if end > st.buf.len() {
+                let add = end - st.buf.len();
+                if st.buf.try_reserve(add).is_err() {
+                    return E_OUTOFMEMORY;
+                }
+                st.buf.resize(end, 0);
+            }
+            let pos = st.pos;
+            st.buf[pos..end].copy_from_slice(&src_bytes);
+            st.pos = end;
         }
-        let pos = st.pos;
-        st.buf[pos..pos + src_bytes.len()].copy_from_slice(&src_bytes);
-        st.pos = end;
     }
     let op = create_completed_async_op(
         IID_IAsyncOperationWithProgress_UINT32_UINT32,
@@ -2982,6 +3035,120 @@ mod tests {
             com_call_release(docs_folder);
             com_call_release(kf_s);
             com_call_release(kf_f);
+        }
+    }
+
+    #[test]
+    fn mem_stream_seek_past_eof_and_overflow_bounds() {
+        unsafe {
+            let ras = create_mem_stream_with(b"abcd".to_vec());
+            let mut in_s: *mut c_void = std::ptr::null_mut();
+            let mut out_s: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(ras, &IID_IInputStream, &mut in_s), S_OK);
+            assert_eq!(com_call_qi(ras, &IID_IOutputStream, &mut out_s), S_OK);
+
+            // 1. Seek past EOF (100 > 4) and read: must succeed with 0 bytes, never panic.
+            assert_eq!(com_call_slot(ras, 11, 100, 0, 0), S_OK);
+            let rbuf = create_buffer(16, &[]).unwrap();
+            let mut rop: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                crate::com::com_call_slot_raw(
+                    in_s,
+                    6,
+                    &[rbuf as u64, 16, 0, &mut rop as *mut *mut c_void as u64],
+                )
+                .unwrap() as HRESULT,
+                S_OK
+            );
+            let mut rlen = 99u32;
+            assert_eq!(com_call_slot(rbuf, 7, &mut rlen as *mut u32 as u64, 0, 0), S_OK);
+            assert_eq!(rlen, 0);
+            com_call_release(rop);
+
+            // 2. Seek to u64::MAX and read: must succeed with 0 bytes, never panic.
+            assert_eq!(com_call_slot(ras, 11, u64::MAX, 0, 0), S_OK);
+            let mut rop2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                crate::com::com_call_slot_raw(
+                    in_s,
+                    6,
+                    &[rbuf as u64, 8, 0, &mut rop2 as *mut *mut c_void as u64],
+                )
+                .unwrap() as HRESULT,
+                S_OK
+            );
+            let mut rlen2 = 99u32;
+            assert_eq!(com_call_slot(rbuf, 7, &mut rlen2 as *mut u32 as u64, 0, 0), S_OK);
+            assert_eq!(rlen2, 0);
+            com_call_release(rop2);
+
+            // 3. At pos = u64::MAX, empty WriteAsync succeeds with 0 bytes and does NOT resize.
+            let empty_buf = create_buffer(16, &[]).unwrap();
+            let mut wop_empty: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(out_s, 6, empty_buf as u64, &mut wop_empty as *mut _ as u64, 0),
+                S_OK
+            );
+            let mut written_empty = 99u32;
+            assert_eq!(
+                com_call_slot(wop_empty, 10, &mut written_empty as *mut u32 as u64, 0, 0),
+                S_OK
+            );
+            assert_eq!(written_empty, 0);
+            let mut cur_sz = 0u64;
+            assert_eq!(com_call_slot(ras, 6, &mut cur_sz as *mut u64 as u64, 0, 0), S_OK);
+            assert_eq!(cur_sz, 4);
+            com_call_release(wop_empty);
+            com_call_release(empty_buf);
+
+            // 4. At pos = u64::MAX (overflow) and pos = u64::MAX - 8 (OOM), non-empty WriteAsync returns E_OUTOFMEMORY.
+            let non_empty = create_buffer(16, b"xyz").unwrap();
+            let mut wop_ovf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(out_s, 6, non_empty as u64, &mut wop_ovf as *mut _ as u64, 0),
+                E_OUTOFMEMORY
+            );
+            assert!(wop_ovf.is_null());
+
+            assert_eq!(com_call_slot(ras, 11, 1u64 << 60, 0, 0), S_OK);
+            let mut wop_oom: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(out_s, 6, non_empty as u64, &mut wop_oom as *mut _ as u64, 0),
+                E_OUTOFMEMORY
+            );
+            assert!(wop_oom.is_null());
+            com_call_release(non_empty);
+
+            // 5. put_Size with an impossibly large value returns E_OUTOFMEMORY without aborting.
+            assert_eq!(com_call_slot(ras, 7, u64::MAX, 0, 0), E_OUTOFMEMORY);
+            assert_eq!(com_call_slot(ras, 7, 1u64 << 60, 0, 0), E_OUTOFMEMORY);
+
+            com_call_release(rbuf);
+            com_call_release(out_s);
+            com_call_release(in_s);
+            com_call_release(ras);
+        }
+    }
+
+    #[test]
+    fn storage_file_get_file_type_handles_windows_backslash_paths() {
+        unsafe {
+            let cases = [
+                (r"C:\dir.v1\README", ""),
+                (r"C:\dir.v1\save.dat", ".dat"),
+                (r"C:\dir.v1\archive.tar.gz", ".gz"),
+                ("C:/dir.v1/README", ""),
+                (r"C:\dir\.hidden", ""),
+                (r"C:\dir\trailing.", ""),
+            ];
+            for (win_path, expected) in cases {
+                let sf = create_storage_file(win_path.to_string());
+                let mut h: usize = 0;
+                assert_eq!(com_call_slot(sf, 6, &mut h as *mut usize as u64, 0, 0), S_OK);
+                assert_eq!(hstring_to_rust(h), expected, "for path {win_path}");
+                let _ = WindowsDeleteString(h);
+                com_call_release(sf);
+            }
         }
     }
 
