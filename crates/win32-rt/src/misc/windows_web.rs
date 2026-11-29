@@ -12,8 +12,9 @@
 //! `E_BOUNDS`, and `E_ILLEGAL_METHOD_CALL` error codes.
 
 use crate::com::{
-    com_call_add_ref, com_call_release, guid, name_iid, read_guid, register_vtable_once,
-    write_null_out, Guid, IID_IActivationFactory, IID_IAgileObject, IID_IInspectable, IID_IUnknown,
+    com_call_add_ref, com_call_qi, com_call_release, com_call_slot_raw, guid, name_iid, read_guid,
+    register_vtable_once, write_null_out, Guid, IID_IActivationFactory, IID_IAgileObject,
+    IID_IInspectable, IID_IUnknown,
 };
 use crate::misc::combase::{hstring_to_rust, WindowsDeleteString};
 use crate::misc::windows_devices_enumeration::rt::{
@@ -92,15 +93,38 @@ fn register_iid_names() {
 // COM helper calls on arbitrary IJsonValue* (always invoked OUTSIDE locks)
 // ---------------------------------------------------------------------------
 
+/// RAII guard that retains a snapshot of COM interface pointers via `AddRef`
+/// outside any `Mutex` and unconditionally calls `Release` on every retained
+/// pointer on drop (both `Ok` and `Err` paths).
+struct ComPtrGuard(Vec<*mut c_void>);
+
+impl ComPtrGuard {
+    unsafe fn retain(ptrs: Vec<*mut c_void>) -> Self {
+        for &p in &ptrs {
+            if !p.is_null() {
+                com_call_add_ref(p);
+            }
+        }
+        Self(ptrs)
+    }
+}
+
+impl Drop for ComPtrGuard {
+    fn drop(&mut self) {
+        for &p in &self.0 {
+            if !p.is_null() {
+                unsafe { com_call_release(p) };
+            }
+        }
+    }
+}
+
 unsafe fn com_qi(obj: *mut c_void, riid: &Guid) -> Result<*mut c_void, HRESULT> {
     if obj.is_null() {
         return Err(E_INVALIDARG);
     }
-    let vtbl = std::ptr::read_unaligned(obj as *const *const usize);
-    let qi: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vtbl));
     let mut out: *mut c_void = std::ptr::null_mut();
-    let hr = qi(obj, riid, &mut out);
+    let hr = com_call_qi(obj, riid, &mut out);
     if hr < 0 || out.is_null() {
         Err(if hr < 0 { hr } else { E_NOINTERFACE })
     } else {
@@ -108,21 +132,22 @@ unsafe fn com_qi(obj: *mut c_void, riid: &Guid) -> Result<*mut c_void, HRESULT> 
     }
 }
 
+unsafe fn ijson_call_slot1(val: *mut c_void, slot: usize, arg0: u64) -> HRESULT {
+    match com_call_slot_raw(val, slot, &[arg0]) {
+        Some(ret) => ret as HRESULT,
+        None => E_POINTER,
+    }
+}
+
 unsafe fn ijson_value_type(val: *mut c_void) -> Result<i32, HRESULT> {
-    let vtbl = std::ptr::read_unaligned(val as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void, *mut i32) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vtbl.add(6)));
     let mut ty = 0i32;
-    let hr = f(val, &mut ty);
+    let hr = ijson_call_slot1(val, 6, &mut ty as *mut i32 as u64);
     if hr < 0 { Err(hr) } else { Ok(ty) }
 }
 
 unsafe fn ijson_stringify(val: *mut c_void) -> Result<String, HRESULT> {
-    let vtbl = std::ptr::read_unaligned(val as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void, *mut usize) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vtbl.add(7)));
     let mut h = 0usize;
-    let hr = f(val, &mut h);
+    let hr = ijson_call_slot1(val, 7, &mut h as *mut usize as u64);
     if hr < 0 {
         return Err(hr);
     }
@@ -132,38 +157,23 @@ unsafe fn ijson_stringify(val: *mut c_void) -> Result<String, HRESULT> {
 }
 
 unsafe fn ijson_get_string(val: *mut c_void, out: *mut usize) -> HRESULT {
-    let vtbl = std::ptr::read_unaligned(val as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void, *mut usize) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vtbl.add(8)));
-    f(val, out)
+    ijson_call_slot1(val, 8, out as u64)
 }
 
 unsafe fn ijson_get_number(val: *mut c_void, out: *mut f64) -> HRESULT {
-    let vtbl = std::ptr::read_unaligned(val as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void, *mut f64) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vtbl.add(9)));
-    f(val, out)
+    ijson_call_slot1(val, 9, out as u64)
 }
 
 unsafe fn ijson_get_boolean(val: *mut c_void, out: *mut u8) -> HRESULT {
-    let vtbl = std::ptr::read_unaligned(val as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void, *mut u8) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vtbl.add(10)));
-    f(val, out)
+    ijson_call_slot1(val, 10, out as u64)
 }
 
 unsafe fn ijson_get_array(val: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    let vtbl = std::ptr::read_unaligned(val as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vtbl.add(11)));
-    f(val, out)
+    ijson_call_slot1(val, 11, out as u64)
 }
 
 unsafe fn ijson_get_object(val: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    let vtbl = std::ptr::read_unaligned(val as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vtbl.add(12)));
-    f(val, out)
+    ijson_call_slot1(val, 12, out as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -211,6 +221,7 @@ enum ParsedJson {
 }
 
 struct JsonParser<'a> {
+    src: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -218,6 +229,7 @@ struct JsonParser<'a> {
 impl<'a> JsonParser<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            src: input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -360,15 +372,18 @@ impl<'a> JsonParser<'a> {
                     }
                     _ => return Err(WEB_E_INVALID_JSON_STRING),
                 }
+            } else if b < 0x80 {
+                // Fast-path ASCII byte in O(1).
+                out.push(b as char);
+                self.pos += 1;
             } else {
-                // Copy full UTF-8 character safely from valid UTF-8 source.
-                let tail = std::str::from_utf8(
-                    self.bytes
-                        .get(self.pos..)
-                        .ok_or(WEB_E_INVALID_JSON_STRING)?,
-                )
-                .map_err(|_| WEB_E_INVALID_JSON_STRING)?;
-                let ch = tail.chars().next().ok_or(WEB_E_INVALID_JSON_STRING)?;
+                // `self.src` is already valid UTF-8 and `self.pos` is on a char boundary;
+                // `str::get` + `chars().next()` decodes only this character in O(1).
+                let ch = self
+                    .src
+                    .get(self.pos..)
+                    .and_then(|s| s.chars().next())
+                    .ok_or(WEB_E_INVALID_JSON_STRING)?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
             }
@@ -800,18 +815,13 @@ unsafe fn array_clone_item(this: *mut JsonArrayObj, index: u32) -> Result<*mut c
 }
 
 unsafe fn array_stringify_inner(this: *mut JsonArrayObj) -> Result<String, HRESULT> {
-    // Snapshot and AddRef outside lock? We must AddRef before releasing lock only if someone
-    // could remove concurrently — instead, clone pointers while holding lock? NO! NEVER invoke
-    // AddRef while holding a Mutex. Clone the snapshot of raw pointers; in single-owner or
-    // well-synchronized WinRT usage or by keeping a brief snapshot, stringify each. Better:
-    // keep items alive by incrementing `ref_count`? No, each element has its own refcount.
-    // Safely snapshot raw pointers while locking, then immediately drop lock before COM calls.
-    let snapshot: Vec<*mut c_void> = {
+    let raw: Vec<*mut c_void> = {
         let items = (*this).items.lock().unwrap_or_else(|e| e.into_inner());
         items.iter().map(|&p| p as *mut c_void).collect()
     };
+    let snapshot = ComPtrGuard::retain(raw);
     let mut out = String::from("[");
-    for (i, item) in snapshot.into_iter().enumerate() {
+    for (i, &item) in snapshot.0.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -1399,10 +1409,9 @@ unsafe extern "win64" fn jarr_it_first(p: *mut c_void, out: *mut *mut c_void) ->
             return hr;
         }
     };
-    let vtbl = std::ptr::read_unaligned(iterable as *const *const usize);
-    let first: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vtbl.add(6)));
-    let hr = first(iterable, out);
+    let hr = com_call_slot_raw(iterable, 6, &[out as u64])
+        .map(|r| r as HRESULT)
+        .unwrap_or(E_POINTER);
     com_call_release(iterable);
     com_call_release(view);
     hr
@@ -2050,18 +2059,19 @@ unsafe fn object_clone_named(this: *mut JsonObjectObj, name: usize) -> Result<*m
 }
 
 unsafe fn object_stringify_inner(this: *mut JsonObjectObj) -> Result<String, HRESULT> {
-    let snapshot: Vec<(String, *mut c_void)> = {
+    let (keys, raw_vals): (Vec<String>, Vec<*mut c_void>) = {
         let map = (*this).entries.lock().unwrap_or_else(|e| e.into_inner());
         map.iter()
             .map(|(k, &v)| (k.clone(), v as *mut c_void))
-            .collect()
+            .unzip()
     };
+    let vals = ComPtrGuard::retain(raw_vals);
     let mut out = String::from("{");
-    for (i, (k, val)) in snapshot.into_iter().enumerate() {
+    for (i, (k, &val)) in keys.iter().zip(vals.0.iter()).enumerate() {
         if i > 0 {
             out.push(',');
         }
-        escape_json_string(&k, &mut out);
+        escape_json_string(k, &mut out);
         out.push(':');
         if val.is_null() {
             out.push_str("null");
@@ -3376,11 +3386,7 @@ pub(crate) unsafe fn try_get_activation_factory(
         CLASS_JSON_OBJECT => create_json_object_factory(),
         _ => return None,
     };
-    let qi_fn: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(
-            std::ptr::read_unaligned(factory as *const *const usize),
-        ));
-    let hr = qi_fn(factory, iid, out);
+    let hr = com_call_qi(factory, iid, out);
     com_call_release(factory);
     Some(hr)
 }
@@ -3695,6 +3701,224 @@ mod tests {
                 CLASS_E_CLASSNOTAVAILABLE
             );
             assert!(DllCanUnloadNow() == S_OK || DllCanUnloadNow() == S_FALSE);
+        }
+    }
+
+    #[test]
+    fn stringify_reentrant_clear_and_error_releases_snapshot_refs() {
+        #[repr(C)]
+        struct MockJsonVal {
+            vtbl: *const usize,
+            refs: AtomicU32,
+            alive: *const AtomicU32,
+            clear_vec: usize,
+            clear_map: usize,
+            fail_hr: HRESULT,
+            text: &'static str,
+        }
+
+        unsafe extern "win64" fn mock_qi(
+            this: *mut MockJsonVal,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            if ppv.is_null() {
+                return E_POINTER;
+            }
+            write_null_out(ppv);
+            let Some(iid) = read_guid(riid) else {
+                return E_INVALIDARG;
+            };
+            if iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IJsonValue {
+                (*this).refs.fetch_add(1, Ordering::Relaxed);
+                std::ptr::write_unaligned(ppv, this as *mut c_void);
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+        unsafe extern "win64" fn mock_add_ref(this: *mut MockJsonVal) -> u32 {
+            (*this).refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "win64" fn mock_release(this: *mut MockJsonVal) -> u32 {
+            let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                let alive = (*this).alive;
+                drop(Box::from_raw(this));
+                (*alive).fetch_sub(1, Ordering::AcqRel);
+            }
+            prev - 1
+        }
+        unsafe extern "win64" fn mock_get_iids(
+            _this: *mut MockJsonVal,
+            c: *mut u32,
+            i: *mut *mut Guid,
+        ) -> HRESULT {
+            write_iids_out(&[IID_IJsonValue], c, i)
+        }
+        unsafe extern "win64" fn mock_get_rcn(_this: *mut MockJsonVal, out: *mut usize) -> HRESULT {
+            write_hstring_out(CLASS_JSON_VALUE, out)
+        }
+        unsafe extern "win64" fn mock_get_trust(_this: *mut MockJsonVal, out: *mut i32) -> HRESULT {
+            write_trust_level(out)
+        }
+        unsafe extern "win64" fn mock_get_type(_this: *mut MockJsonVal, out: *mut i32) -> HRESULT {
+            if out.is_null() {
+                return E_POINTER;
+            }
+            std::ptr::write_unaligned(out, JSON_VALUE_STRING);
+            S_OK
+        }
+        unsafe extern "win64" fn mock_stringify(this: *mut MockJsonVal, out: *mut usize) -> HRESULT {
+            let clear_vec = (*this).clear_vec as *mut c_void;
+            if !clear_vec.is_null() {
+                let _ = com_call_slot_raw(clear_vec, 15, &[]); // IVector::Clear
+            }
+            let clear_map = (*this).clear_map as *mut c_void;
+            if !clear_map.is_null() {
+                let _ = com_call_slot_raw(clear_map, 12, &[]); // IMap::Clear
+            }
+            if (*this).fail_hr < 0 {
+                return (*this).fail_hr;
+            }
+            write_hstring_out((*this).text, out)
+        }
+        unsafe extern "win64" fn mock_unimpl_ptr(_this: *mut MockJsonVal, _out: *mut c_void) -> HRESULT {
+            E_ILLEGAL_METHOD_CALL
+        }
+
+        fn mock_vtbl() -> *const usize {
+            static VTBL: OnceLock<[usize; 13]> = OnceLock::new();
+            register_vtable_once(&VTBL, || {
+                [
+                    mock_qi as *const () as usize,
+                    mock_add_ref as *const () as usize,
+                    mock_release as *const () as usize,
+                    mock_get_iids as *const () as usize,
+                    mock_get_rcn as *const () as usize,
+                    mock_get_trust as *const () as usize,
+                    mock_get_type as *const () as usize,
+                    mock_stringify as *const () as usize,
+                    mock_unimpl_ptr as *const () as usize,
+                    mock_unimpl_ptr as *const () as usize,
+                    mock_unimpl_ptr as *const () as usize,
+                    mock_unimpl_ptr as *const () as usize,
+                    mock_unimpl_ptr as *const () as usize,
+                ]
+            })
+        }
+
+        unsafe {
+            let alive = AtomicU32::new(0);
+            let make_mock = |clear_vec: usize, clear_map: usize, fail_hr: HRESULT, text: &'static str| {
+                alive.fetch_add(1, Ordering::AcqRel);
+                Box::into_raw(Box::new(MockJsonVal {
+                    vtbl: mock_vtbl(),
+                    refs: AtomicU32::new(1),
+                    alive: &alive as *const AtomicU32,
+                    clear_vec,
+                    clear_map,
+                    fail_hr,
+                    text,
+                })) as *mut c_void
+            };
+
+            // 1. JsonArray re-entrant Clear mid-Stringify: second item stays alive via ComPtrGuard
+            let arr = create_json_array_with(Vec::new());
+            let vec = com_qi(arr, &IID_IVector_IJsonValue).unwrap();
+            let m1 = make_mock(vec as usize, 0, S_OK, "\"first\"");
+            let m2 = make_mock(0, 0, S_OK, "\"second\"");
+            assert_eq!(com_call_slot_raw(vec, 13, &[m1 as u64]).unwrap() as HRESULT, S_OK);
+            assert_eq!(com_call_slot_raw(vec, 13, &[m2 as u64]).unwrap() as HRESULT, S_OK);
+            com_call_release(m1);
+            com_call_release(m2);
+            assert_eq!(alive.load(Ordering::Acquire), 2);
+
+            let arr_jv = com_qi(arr, &IID_IJsonValue).unwrap();
+            assert_eq!(ijson_stringify(arr_jv).unwrap(), "[\"first\",\"second\"]");
+            // Re-entrant Clear dropped array's refs, ComPtrGuard released snapshot refs -> 0 alive!
+            assert_eq!(alive.load(Ordering::Acquire), 0);
+
+            // 2. JsonArray Err path mid-Stringify still releases every snapshot ref
+            let m_err = make_mock(0, 0, E_FAIL, "\"unused\"");
+            let m_ok = make_mock(0, 0, S_OK, "\"tail\"");
+            assert_eq!(com_call_slot_raw(vec, 13, &[m_err as u64]).unwrap() as HRESULT, S_OK);
+            assert_eq!(com_call_slot_raw(vec, 13, &[m_ok as u64]).unwrap() as HRESULT, S_OK);
+            com_call_release(m_err);
+            com_call_release(m_ok);
+            assert_eq!(ijson_stringify(arr_jv), Err(E_FAIL));
+            com_call_release(arr_jv);
+            com_call_release(vec);
+            com_call_release(arr);
+            assert_eq!(alive.load(Ordering::Acquire), 0);
+
+            // 3. JsonObject re-entrant Clear + Err path
+            let obj = create_json_object_with(BTreeMap::new());
+            let map = com_qi(obj, &IID_IMap_HSTRING_IJsonValue).unwrap();
+            let o1 = make_mock(0, map as usize, S_OK, "\"a_val\"");
+            let o2 = make_mock(0, 0, S_OK, "\"b_val\"");
+            let ka = rust_to_hstring("a").unwrap();
+            let kb = rust_to_hstring("b").unwrap();
+            assert_eq!(
+                com_call_slot_raw(obj, 7, &[ka as u64, o1 as u64]).unwrap() as HRESULT,
+                S_OK
+            );
+            assert_eq!(
+                com_call_slot_raw(obj, 7, &[kb as u64, o2 as u64]).unwrap() as HRESULT,
+                S_OK
+            );
+            com_call_release(o1);
+            com_call_release(o2);
+            assert_eq!(alive.load(Ordering::Acquire), 2);
+
+            let obj_jv = com_qi(obj, &IID_IJsonValue).unwrap();
+            assert_eq!(ijson_stringify(obj_jv).unwrap(), "{\"a\":\"a_val\",\"b\":\"b_val\"}");
+            assert_eq!(alive.load(Ordering::Acquire), 0);
+
+            let o_err = make_mock(0, 0, E_FAIL, "\"unused\"");
+            let o_ok = make_mock(0, 0, S_OK, "\"tail\"");
+            assert_eq!(
+                com_call_slot_raw(obj, 7, &[ka as u64, o_err as u64]).unwrap() as HRESULT,
+                S_OK
+            );
+            assert_eq!(
+                com_call_slot_raw(obj, 7, &[kb as u64, o_ok as u64]).unwrap() as HRESULT,
+                S_OK
+            );
+            com_call_release(o_err);
+            com_call_release(o_ok);
+            assert_eq!(ijson_stringify(obj_jv), Err(E_FAIL));
+
+            WindowsDeleteString(ka);
+            WindowsDeleteString(kb);
+            com_call_release(obj_jv);
+            com_call_release(map);
+            com_call_release(obj);
+            assert_eq!(alive.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn null_vtable_com_dispatch_and_large_utf8_json() {
+        unsafe {
+            // Null-vtable COM object must safely return E_POINTER instead of crashing.
+            let mut null_vtbl_obj: *const usize = std::ptr::null();
+            let bad_ptr = &mut null_vtbl_obj as *mut *const usize as *mut c_void;
+            assert_eq!(com_qi(bad_ptr, &IID_IJsonValue), Err(E_POINTER));
+            assert_eq!(ijson_value_type(bad_ptr), Err(E_POINTER));
+            assert_eq!(ijson_stringify(bad_ptr), Err(E_POINTER));
+            let mut out_num = 0.0f64;
+            assert_eq!(ijson_get_number(bad_ptr, &mut out_num), E_POINTER);
+
+            // Large mixed ASCII + multi-byte UTF-8 JSON string parses linearly in O(N).
+            let chunk = "Port Factory 🚀 café — αβγ ";
+            let expected: String = chunk.repeat(2000);
+            let json_text = format!("\"{expected}\"");
+            let parsed = JsonParser::new(&json_text).parse_root().unwrap();
+            match parsed {
+                ParsedJson::String(s) => assert_eq!(s, expected),
+                _ => panic!("expected parsed JSON string"),
+            }
         }
     }
 }

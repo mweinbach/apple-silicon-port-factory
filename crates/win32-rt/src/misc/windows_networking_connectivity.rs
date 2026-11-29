@@ -115,12 +115,36 @@ fn deterministic_adapter_guid(name: &str) -> Guid {
     )
 }
 
-fn mask_prefix_len_v4(mask: u32) -> u8 {
-    mask.count_ones() as u8
-}
+const IPV4_ADDR_OFFSET: usize = std::mem::offset_of!(libc::sockaddr_in, sin_addr);
+const IPV4_ADDR_LEN: usize = 4;
+const IPV6_ADDR_OFFSET: usize = std::mem::offset_of!(libc::sockaddr_in6, sin6_addr);
+const IPV6_ADDR_LEN: usize = 16;
 
-fn mask_prefix_len_v6(mask: &[u8; 16]) -> u8 {
-    mask.iter().map(|b| b.count_ones() as u8).sum()
+/// Count set mask bits from a Darwin BSD `sockaddr` netmask without reading past `sa_len`.
+///
+/// On Darwin (macOS/iOS), `getifaddrs()` truncates `ifa_netmask` to `sa_len` bytes (e.g., 5..=7
+/// bytes for IPv4 or < 24 bytes for IPv6) with trailing zero bytes omitted, and adjacent sockaddrs
+/// may immediately follow. Reading a full `sockaddr_in` / `sockaddr_in6` struct is UB.
+unsafe fn darwin_netmask_prefix_len(
+    netmask: *const libc::sockaddr,
+    addr_offset: usize,
+    addr_len: usize,
+    default_prefix: u8,
+) -> u8 {
+    if netmask.is_null() {
+        return default_prefix;
+    }
+    let raw = netmask as *const u8;
+    let sa_len = std::ptr::read_unaligned(raw) as usize;
+    let end = sa_len.min(addr_offset + addr_len);
+    if end <= addr_offset {
+        return 0;
+    }
+    let mut bits = 0u8;
+    for offset in addr_offset..end {
+        bits = bits.saturating_add(std::ptr::read_unaligned(raw.add(offset)).count_ones() as u8);
+    }
+    bits
 }
 
 fn enumerate_host_interfaces() -> Vec<HostIfAddr> {
@@ -137,43 +161,56 @@ fn enumerate_host_interfaces() -> Vec<HostIfAddr> {
             let is_up = (flags & libc::IFF_UP) != 0;
             let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
             if is_up && !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
-                let if_name = CStr::from_ptr(ifa.ifa_name)
-                    .to_string_lossy()
-                    .into_owned();
-                let family = (*ifa.ifa_addr).sa_family as i32;
-                let iana_type = if if_name.starts_with("en0") { IANA_WIFI } else { IANA_ETHERNET };
-                if family == libc::AF_INET {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    let prefix_len = if !ifa.ifa_netmask.is_null() {
-                        let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                        mask_prefix_len_v4(nm.sin_addr.s_addr)
+                let addr_raw = ifa.ifa_addr as *const u8;
+                let addr_sa_len = std::ptr::read_unaligned(addr_raw) as usize;
+                if addr_sa_len >= 2 {
+                    let if_name = CStr::from_ptr(ifa.ifa_name)
+                        .to_string_lossy()
+                        .into_owned();
+                    let family = std::ptr::read_unaligned(addr_raw.add(1)) as i32;
+                    let iana_type = if if_name.starts_with("en0") {
+                        IANA_WIFI
                     } else {
-                        24
+                        IANA_ETHERNET
                     };
-                    out.push(HostIfAddr {
-                        if_name,
-                        addr_str: ip.to_string(),
-                        prefix_len,
-                        is_loopback,
-                        iana_type,
-                    });
-                } else if family == libc::AF_INET6 {
-                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
-                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    let prefix_len = if !ifa.ifa_netmask.is_null() {
-                        let nm = &*(ifa.ifa_netmask as *const libc::sockaddr_in6);
-                        mask_prefix_len_v6(&nm.sin6_addr.s6_addr)
-                    } else {
-                        64
-                    };
-                    out.push(HostIfAddr {
-                        if_name,
-                        addr_str: ip.to_string(),
-                        prefix_len,
-                        is_loopback,
-                        iana_type,
-                    });
+                    if family == libc::AF_INET && addr_sa_len >= IPV4_ADDR_OFFSET + IPV4_ADDR_LEN {
+                        let octets =
+                            std::ptr::read_unaligned(addr_raw.add(IPV4_ADDR_OFFSET) as *const [u8; 4]);
+                        let ip = Ipv4Addr::from(octets);
+                        let prefix_len = darwin_netmask_prefix_len(
+                            ifa.ifa_netmask,
+                            IPV4_ADDR_OFFSET,
+                            IPV4_ADDR_LEN,
+                            24,
+                        );
+                        out.push(HostIfAddr {
+                            if_name,
+                            addr_str: ip.to_string(),
+                            prefix_len,
+                            is_loopback,
+                            iana_type,
+                        });
+                    } else if family == libc::AF_INET6
+                        && addr_sa_len >= IPV6_ADDR_OFFSET + IPV6_ADDR_LEN
+                    {
+                        let octets = std::ptr::read_unaligned(
+                            addr_raw.add(IPV6_ADDR_OFFSET) as *const [u8; 16],
+                        );
+                        let ip = Ipv6Addr::from(octets);
+                        let prefix_len = darwin_netmask_prefix_len(
+                            ifa.ifa_netmask,
+                            IPV6_ADDR_OFFSET,
+                            IPV6_ADDR_LEN,
+                            64,
+                        );
+                        out.push(HostIfAddr {
+                            if_name,
+                            addr_str: ip.to_string(),
+                            prefix_len,
+                            is_loopback,
+                            iana_type,
+                        });
+                    }
                 }
             }
             cur = ifa.ifa_next;
@@ -1188,6 +1225,125 @@ mod tests {
             com_call_release(st);
             com_call_release(fac);
             let _ = WindowsDeleteString(cls);
+        }
+    }
+
+    #[test]
+    fn truncated_darwin_netmask_prefix_lengths() {
+        unsafe {
+            assert_eq!(
+                darwin_netmask_prefix_len(std::ptr::null(), IPV4_ADDR_OFFSET, IPV4_ADDR_LEN, 24),
+                24
+            );
+            assert_eq!(
+                darwin_netmask_prefix_len(std::ptr::null(), IPV6_ADDR_OFFSET, IPV6_ADDR_LEN, 64),
+                64
+            );
+
+            // Poison trailing bytes past `sa_len` with 0xFF to catch any out-of-bounds reads.
+            let mut v4_zero = [0xFFu8; 16];
+            v4_zero[0] = 0; // sa_len = 0 -> /0
+            assert_eq!(
+                darwin_netmask_prefix_len(
+                    v4_zero.as_ptr() as *const libc::sockaddr,
+                    IPV4_ADDR_OFFSET,
+                    IPV4_ADDR_LEN,
+                    24,
+                ),
+                0
+            );
+
+            let mut v4_len4 = [0xFFu8; 16];
+            v4_len4[0] = 4; // sa_len = 4 -> /0 (must not read bytes 4..8!)
+            assert_eq!(
+                darwin_netmask_prefix_len(
+                    v4_len4.as_ptr() as *const libc::sockaddr,
+                    IPV4_ADDR_OFFSET,
+                    IPV4_ADDR_LEN,
+                    24,
+                ),
+                0
+            );
+
+            // Truncated Darwin /8 mask (sa_len = 5: [5, AF_INET, 0, 0, 0xFF] + poisoned 0xFF tail)
+            let mut v4_8 = [0xFFu8; 16];
+            v4_8[0] = 5;
+            v4_8[1] = libc::AF_INET as u8;
+            v4_8[2] = 0;
+            v4_8[3] = 0;
+            v4_8[4] = 0xFF;
+            assert_eq!(
+                darwin_netmask_prefix_len(
+                    v4_8.as_ptr() as *const libc::sockaddr,
+                    IPV4_ADDR_OFFSET,
+                    IPV4_ADDR_LEN,
+                    24,
+                ),
+                8
+            );
+
+            // Truncated Darwin /24 mask (sa_len = 7: bytes 4..7 = 0xFF, byte 7 poisoned 0xFF)
+            let mut v4_24 = [0xFFu8; 16];
+            v4_24[0] = 7;
+            v4_24[1] = libc::AF_INET as u8;
+            v4_24[2] = 0;
+            v4_24[3] = 0;
+            v4_24[4] = 0xFF;
+            v4_24[5] = 0xFF;
+            v4_24[6] = 0xFF;
+            assert_eq!(
+                darwin_netmask_prefix_len(
+                    v4_24.as_ptr() as *const libc::sockaddr,
+                    IPV4_ADDR_OFFSET,
+                    IPV4_ADDR_LEN,
+                    24,
+                ),
+                24
+            );
+
+            // Full /32 mask (sa_len = 16)
+            let mut v4_32 = [0u8; 16];
+            v4_32[0] = 16;
+            v4_32[1] = libc::AF_INET as u8;
+            v4_32[4..8].fill(0xFF);
+            assert_eq!(
+                darwin_netmask_prefix_len(
+                    v4_32.as_ptr() as *const libc::sockaddr,
+                    IPV4_ADDR_OFFSET,
+                    IPV4_ADDR_LEN,
+                    24,
+                ),
+                32
+            );
+
+            // Truncated Darwin IPv6 /64 mask (sa_len = 16, bytes 16..28 poisoned 0xFF)
+            let mut v6_64 = [0xFFu8; 28];
+            v6_64[0] = 16;
+            v6_64[1] = libc::AF_INET6 as u8;
+            v6_64[2..8].fill(0);
+            v6_64[8..16].fill(0xFF);
+            assert_eq!(
+                darwin_netmask_prefix_len(
+                    v6_64.as_ptr() as *const libc::sockaddr,
+                    IPV6_ADDR_OFFSET,
+                    IPV6_ADDR_LEN,
+                    64,
+                ),
+                64
+            );
+
+            // Truncated Darwin IPv6 /0 mask (sa_len = 8, bytes 8..28 poisoned 0xFF)
+            let mut v6_0 = [0xFFu8; 28];
+            v6_0[0] = 8;
+            assert_eq!(
+                darwin_netmask_prefix_len(
+                    v6_0.as_ptr() as *const libc::sockaddr,
+                    IPV6_ADDR_OFFSET,
+                    IPV6_ADDR_LEN,
+                    64,
+                ),
+                0
+            );
         }
     }
 }

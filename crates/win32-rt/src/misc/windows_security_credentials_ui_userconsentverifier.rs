@@ -7,8 +7,8 @@
 //! returning completed async operations reporting `DeviceNotPresent` (1).
 
 use crate::com::{
-    com_call_release, guid, name_iid, read_guid, register_vtable_once, write_null_out, Guid,
-    IID_IActivationFactory, IID_IAgileObject, IID_IInspectable, IID_IUnknown,
+    com_call_qi, com_call_release, guid, name_iid, read_guid, register_vtable_once, write_null_out,
+    Guid, IID_IActivationFactory, IID_IAgileObject, IID_IInspectable, IID_IUnknown,
 };
 use crate::misc::combase::hstring_to_rust;
 use crate::misc::windows_devices_enumeration::rt::{
@@ -263,11 +263,7 @@ pub(crate) unsafe fn try_get_activation_factory(
         return None;
     }
     let factory = create_verifier_factory();
-    let qi_fn: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(
-            std::ptr::read_unaligned(factory as *const *const usize),
-        ));
-    let hr = qi_fn(factory, iid, out);
+    let hr = com_call_qi(factory, iid, out);
     com_call_release(factory);
     Some(hr)
 }

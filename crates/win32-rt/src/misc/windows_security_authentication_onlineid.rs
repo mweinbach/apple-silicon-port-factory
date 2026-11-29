@@ -10,8 +10,9 @@
 //!   (`IOnlineIdServiceTicketRequestFactory`, `IOnlineIdServiceTicketRequest`)
 
 use crate::com::{
-    com_call_add_ref, com_call_release, guid, name_iid, read_guid, register_vtable_once,
-    write_null_out, Guid, IID_IActivationFactory, IID_IAgileObject, IID_IInspectable, IID_IUnknown,
+    com_call_add_ref, com_call_qi, com_call_release, guid, name_iid, read_guid,
+    register_vtable_once, write_null_out, Guid, IID_IActivationFactory, IID_IAgileObject,
+    IID_IInspectable, IID_IUnknown,
 };
 use crate::misc::combase::hstring_to_rust;
 use crate::misc::windows_devices_enumeration::rt::{
@@ -910,11 +911,7 @@ pub(crate) unsafe fn try_get_activation_factory(
         CLASS_TICKET_REQUEST => create_ticket_request_factory(),
         _ => return None,
     };
-    let qi_fn: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(
-            std::ptr::read_unaligned(factory as *const *const usize),
-        ));
-    let hr = qi_fn(factory, iid, out);
+    let hr = com_call_qi(factory, iid, out);
     com_call_release(factory);
     Some(hr)
 }
