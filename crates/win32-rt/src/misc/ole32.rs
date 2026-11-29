@@ -487,6 +487,14 @@ unsafe fn try_builtin_dll_get_class_object(
         super::msvdsp::DllGetClassObject,
         super::msvproc::DllGetClassObject,
         super::msttsengine::DllGetClassObject,
+        super::comsvcs::DllGetClassObject,
+        super::olepro32::DllGetClassObject,
+        super::oledb32::DllGetClassObject,
+        super::opcservices::DllGetClassObject,
+        super::packager::DllGetClassObject,
+        super::itss::DllGetClassObject,
+        super::actxprxy::DllGetClassObject,
+        super::ia2comproxy::DllGetClassObject,
         super::shdocvw::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
@@ -8178,6 +8186,58 @@ mod tests {
                 ("CLSID_CColorControlDmo", crate::com::guid("798059f0-89ca-4160-b325-aeb48efe4f9a").to_bytes()),
                 ("CLSID_VideoProcessorMFT", crate::com::guid("88753b26-5b24-49bd-b2e7-0c445c78c982").to_bytes()),
                 ("CLSID_TTSEngineCom", crate::com::guid("c64501f6-e6e6-451f-a150-25d0839bc510").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+        }
+    }
+
+    #[test]
+    fn wave5_final_ole_com_db_doc_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_DispenserManager", crate::com::guid("ecabb0c0-7f19-11d2-978e-0000f8757e2a").to_bytes()),
+                ("CLSID_SharedPropertyGroupManager", crate::com::guid("2a005c11-a5de-11cf-9e66-00aa00a3f464").to_bytes()),
+                ("CLSID_NewMoniker", crate::com::guid("ecabafc6-7f19-11d2-978e-0000f8757e2a").to_bytes()),
+                ("CLSID_StdFont", crate::com::guid("0be35203-8f91-11ce-9de3-00aa004bb851").to_bytes()),
+                ("CLSID_StdPicture", crate::com::guid("0be35204-8f91-11ce-9de3-00aa004bb851").to_bytes()),
+                ("CLSID_MSDAINITIALIZE", crate::com::guid("2206cdb0-19c1-11d1-89e0-00c04fd7a829").to_bytes()),
+                ("CLSID_DataLinks", crate::com::guid("2206cdb2-19c1-11d1-89e0-00c04fd7a829").to_bytes()),
+                ("CLSID_OLEDB_CONVERSIONLIBRARY", crate::com::guid("c8b522d1-5cf3-11ce-ade5-00aa0044773d").to_bytes()),
+                ("CLSID_EXTENDEDERRORINFO", crate::com::guid("c8b522cf-5cf3-11ce-ade5-00aa0044773d").to_bytes()),
+                ("CLSID_OLEDB_ROWPOSITIONLIBRARY", crate::com::guid("2048eee6-7fa2-11d0-9e6a-00a0c9138c29").to_bytes()),
+                ("CLSID_OpcFactory", crate::com::guid("6b2d6ba0-9f3e-4f27-920b-313cc426a39e").to_bytes()),
+                ("CLSID_Package", crate::com::guid("f20da720-c02f-11ce-927b-0800095ae340").to_bytes()),
+                ("CLSID_MSITStore", crate::com::guid("9d148290-b9c8-11d0-a4cc-0000f80149f6").to_bytes()),
+                ("CLSID_ITSProtocol", crate::com::guid("9d148291-b9c8-11d0-a4cc-0000f80149f6").to_bytes()),
+                ("CLSID_MSFSStore", crate::com::guid("d54eee56-aaab-11d0-9e1d-00a0c922e6ec").to_bytes()),
+                ("CLSID_ITStorage", crate::com::guid("5d02926a-212e-11d0-9df9-00a0c922e6ec").to_bytes()),
+                ("CLSID_ActxPrxyPSFactoryBuffer", crate::com::guid("b8da6310-e19b-11d0-933c-00a0c90dcaa9").to_bytes()),
+                ("CLSID_IA2ProxyStub", crate::com::guid("01c20f2b-3dd2-400f-949f-ad00bdab1d41").to_bytes()),
             ];
             for (name, clsid) in clsids {
                 let mut obj: *mut c_void = std::ptr::null_mut();
