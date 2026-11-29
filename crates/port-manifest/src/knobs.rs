@@ -2069,6 +2069,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["port-factory", "x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_ENABLE_CUPS",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Opt-in macOS CUPS printer discovery in winspool.drv (default off to avoid lpstat subprocesses in headless/test runs).",
+        affects_aot_key: false,
+        crates: &["win32-rt"],
+    },
+    KnobSpec {
         name: "PORT_ENABLE_NVAPI",
         aliases: &["AW2_ENABLE_NVAPI"],
         kind: KnobType::Bool,
