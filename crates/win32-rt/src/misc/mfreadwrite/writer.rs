@@ -962,6 +962,18 @@ fn flush_stream_encoder(
     write_encoded_packets(io, stream_idx, pkts)
 }
 
+/// Discard all pending unemitted encoder samples for `IMFSinkWriter::Flush` without writing them
+/// to the container (matching Windows MF's documented drop-pending-samples contract).
+fn discard_stream_encoder(io: &mut WriterIo, stream_idx: usize) -> Result<(), HRESULT> {
+    match io.encoders.get_mut(stream_idx) {
+        Some(StreamEncoder::Passthrough) | None => Ok(()),
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        Some(StreamEncoder::Video(enc)) => enc.discard_pending(),
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        Some(StreamEncoder::Audio(enc)) => enc.discard_pending(),
+    }
+}
+
 fn update_stream_processed_stats(
     obj: &SinkWriterObj,
     stream_idx: usize,
@@ -1758,34 +1770,27 @@ unsafe extern "win64" fn sw_flush(this: usize, dw_stream_index: u32) -> HRESULT 
     let Some(obj) = writer_ref(this) else {
         return E_INVALIDARG;
     };
-    let mut flushed = Vec::new();
-    {
-        let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
-        let indices: Vec<usize> = {
-            let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.started {
-                return MF_E_NOT_INITIALIZED;
-            }
-            if st.finalized || io.muxer.is_finalized() {
-                return MF_E_INVALIDREQUEST;
-            }
-            if dw_stream_index == MF_SINK_WRITER_ALL_STREAMS {
-                (0..st.streams.len()).collect()
-            } else if (dw_stream_index as usize) < st.streams.len() {
-                vec![dw_stream_index as usize]
-            } else {
-                return MF_E_INVALIDSTREAMNUMBER;
-            }
-        };
-        for idx in indices {
-            match flush_stream_encoder(&mut io, idx, false) {
-                Ok((pkts, bytes, last_ts)) => flushed.push((idx, pkts, bytes, last_ts)),
-                Err(hr) => return hr,
-            }
+    let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
+    let indices: Vec<usize> = {
+        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.started {
+            return MF_E_NOT_INITIALIZED;
         }
-    }
-    for (idx, pkts, bytes, last_ts) in flushed {
-        update_stream_processed_stats(obj, idx, pkts, bytes, last_ts);
+        if st.finalized || io.muxer.is_finalized() {
+            return MF_E_INVALIDREQUEST;
+        }
+        if dw_stream_index == MF_SINK_WRITER_ALL_STREAMS {
+            (0..st.streams.len()).collect()
+        } else if (dw_stream_index as usize) < st.streams.len() {
+            vec![dw_stream_index as usize]
+        } else {
+            return MF_E_INVALIDSTREAMNUMBER;
+        }
+    };
+    for idx in indices {
+        if let Err(hr) = discard_stream_encoder(&mut io, idx) {
+            return hr;
+        }
     }
     S_OK
 }

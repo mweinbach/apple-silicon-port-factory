@@ -940,7 +940,7 @@ fn mp4_h264_videotoolbox_from_rgb32_1d_and_bottom_up_2d_buffer() {
         }
 
         assert_eq!(com_call_slot(sw, 7, 0, (4 * frame_dur) as u64, 0), S_OK); // SendStreamTick
-        assert_eq!(com_call_slot(sw, 10, 0, 0, 0), S_OK); // Flush
+        assert_eq!(com_call_slot(sw, 9, 0, 0, 0), S_OK); // NotifyEndOfSegment (drains)
         assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK); // Finalize
 
         let mut stats = MfSinkWriterStatistics {
@@ -1127,8 +1127,8 @@ fn mp4_h264_plus_aac_audiotoolbox_two_track_and_non_seekable_stream() {
         let a_s0 = make_sample_1d(&pcm_all[..mid], 0, 426_666, true);
         assert_eq!(com_call_slot(sw, 6, a_idx as u64, a_s0 as u64, 0), S_OK);
         com_call_release(a_s0);
-        // Mid-stream Flush must NOT break subsequent AAC encoding!
-        assert_eq!(com_call_slot(sw, 10, MF_SINK_WRITER_ALL_STREAMS as u64, 0, 0), S_OK);
+        // Mid-stream NotifyEndOfSegment must NOT break subsequent AAC encoding!
+        assert_eq!(com_call_slot(sw, 9, a_idx as u64, 0, 0), S_OK);
         let a_s1 = make_sample_1d(&pcm_all[mid..], 426_666, 426_666, true);
         assert_eq!(com_call_slot(sw, 6, a_idx as u64, a_s1 as u64, 0), S_OK);
         com_call_release(a_s1);
@@ -2283,5 +2283,251 @@ fn avi_raw_yuv_strips_padded_default_stride_for_yuy2_nv12_and_i420() {
             first_00dc(&st3.lock().unwrap().data),
             &[1, 2, 3, 4, 5, 6, 7, 8, 90, 91, 92, 93]
         );
+    }
+}
+
+#[test]
+fn mp4_float_pcm_and_high_sample_rate_use_v2_lpcm_and_mp4a() {
+    unsafe {
+        let url = wide("hi_res_audio.mp4");
+
+        // 1. 32-bit little-endian IEEE Float PCM @ 48 kHz -> Sound Sample Description v2 `lpcm`
+        //    with explicit little-endian float flags (IsFloat | IsPacked, IsBigEndian = 0).
+        let (bs1, st1, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs1, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs1);
+        let flt_mt = make_audio_mt(&MFAudioFormat_Float, 48_000, 2, 32, 0);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, flt_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(flt_mt);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let flt_bytes: Vec<u8> = [0.5f32, -0.5f32]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let s1 = make_sample_1d(&flt_bytes, 0, 208, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s1 as u64, 0), S_OK);
+        com_call_release(s1);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        {
+            let guard = st1.lock().unwrap();
+            let top = parse_mp4_boxes(&guard.data);
+            let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+            let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            let stsd = find_box(&stbl, b"stsd").unwrap();
+            let entries = parse_mp4_boxes(&stsd.payload[8..]);
+            let lpcm = find_box(&entries, b"lpcm").expect("float PCM must use v2 lpcm");
+            assert_eq!(lpcm.payload.len(), 64);
+            assert_eq!(u16::from_be_bytes(lpcm.payload[8..10].try_into().unwrap()), 2); // version=2
+            assert_eq!(u32::from_be_bytes(lpcm.payload[28..32].try_into().unwrap()), 72); // sizeOfStructOnly
+            let sr = f64::from_be_bytes(lpcm.payload[32..40].try_into().unwrap());
+            assert_eq!(sr, 48_000.0);
+            assert_eq!(u32::from_be_bytes(lpcm.payload[40..44].try_into().unwrap()), 2); // channels
+            assert_eq!(u32::from_be_bytes(lpcm.payload[48..52].try_into().unwrap()), 32); // bits
+            assert_eq!(u32::from_be_bytes(lpcm.payload[52..56].try_into().unwrap()), 0x09); // float|packed, LE
+            assert_eq!(u32::from_be_bytes(lpcm.payload[56..60].try_into().unwrap()), 8); // block_align
+            assert_eq!(u32::from_be_bytes(lpcm.payload[60..64].try_into().unwrap()), 1); // frames/pkt
+        }
+
+        // 2. 16-bit PCM @ 96 kHz (> 65535 Hz) -> Sound Sample Description v2 `lpcm` preserving 96000.0 Hz.
+        let (bs2, st2, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs2, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs2);
+        let hi_pcm = make_audio_mt(&MFAudioFormat_PCM, 96_000, 2, 16, 0);
+        assert_eq!(
+            com_call_slot(sw, 3, hi_pcm as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(hi_pcm);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let pcm96 = fill_pcm16_sine(96_000, 2, 128);
+        let s2 = make_sample_1d(&pcm96, 0, 13_333, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s2 as u64, 0), S_OK);
+        com_call_release(s2);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        {
+            let guard = st2.lock().unwrap();
+            let top = parse_mp4_boxes(&guard.data);
+            let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+            let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            let stsd = find_box(&stbl, b"stsd").unwrap();
+            let entries = parse_mp4_boxes(&stsd.payload[8..]);
+            let lpcm = find_box(&entries, b"lpcm").expect("96kHz PCM must use v2 lpcm");
+            let sr = f64::from_be_bytes(lpcm.payload[32..40].try_into().unwrap());
+            assert_eq!(sr, 96_000.0, "96kHz sample rate must not be clamped to 65535");
+            assert_eq!(u32::from_be_bytes(lpcm.payload[52..56].try_into().unwrap()), 0x0C); // signed|packed, LE
+        }
+
+        // 3. AAC @ 96 kHz (> 65535 Hz) -> Sound Sample Description v2 `mp4a` + `esds`.
+        let (bs3, st3, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs3, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs3);
+        let hi_aac = make_audio_mt(&MFAudioFormat_AAC, 96_000, 2, 16, 256_000);
+        assert_eq!(
+            com_call_slot(sw, 3, hi_aac as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(hi_aac);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let dummy_aac = make_sample_1d(&[0x21, 0x10, 0x04, 0x60], 0, 106_666, true);
+        assert_eq!(com_call_slot(sw, 6, 0, dummy_aac as u64, 0), S_OK);
+        com_call_release(dummy_aac);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        {
+            let guard = st3.lock().unwrap();
+            let top = parse_mp4_boxes(&guard.data);
+            let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+            let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            let stsd = find_box(&stbl, b"stsd").unwrap();
+            let entries = parse_mp4_boxes(&stsd.payload[8..]);
+            let mp4a = find_box(&entries, b"mp4a").expect("missing mp4a");
+            assert_eq!(u16::from_be_bytes(mp4a.payload[8..10].try_into().unwrap()), 2);
+            let sr = f64::from_be_bytes(mp4a.payload[32..40].try_into().unwrap());
+            assert_eq!(sr, 96_000.0);
+            let mp4a_sub = parse_mp4_boxes(&mp4a.payload[64..]);
+            assert!(find_box(&mp4a_sub, b"esds").is_some());
+        }
+    }
+}
+
+#[test]
+fn flush_discards_pending_aac_pcm_and_resets_encoder() {
+    unsafe {
+        // Part A: Queue < 1024 PCM frames (512 frames -> 0 packets emitted), call Flush(0),
+        // then Finalize() -> 0 AAC packets must be written (pending PCM was discarded).
+        let (bs1, st1, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("flush_discard.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs1, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs1);
+
+        let a_out = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, a_out as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(a_out);
+        let a_in = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, a_in as u64, 0), S_OK);
+        com_call_release(a_in);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let short_pcm = fill_pcm16_sine(48_000, 2, 512);
+        let s0 = make_sample_1d(&short_pcm, 0, 106_666, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s0 as u64, 0), S_OK);
+        com_call_release(s0);
+
+        // IMFSinkWriter::Flush (slot 10) must drop those 512 queued PCM frames!
+        assert_eq!(com_call_slot(sw, 10, 0, 0, 0), S_OK);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+
+        let mut stats = MfSinkWriterStatistics {
+            cb: std::mem::size_of::<MfSinkWriterStatistics>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            com_call_slot(sw, 13, 0, (&mut stats as *mut MfSinkWriterStatistics) as u64, 0),
+            S_OK
+        );
+        assert_eq!(stats.qw_num_samples_received, 1);
+        assert_eq!(
+            stats.qw_num_samples_encoded, 0,
+            "Flush must discard queued <1024-frame PCM instead of draining it on Finalize"
+        );
+        com_call_release(sw);
+
+        {
+            let guard = st1.lock().unwrap();
+            let top = parse_mp4_boxes(&guard.data);
+            let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+            let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            let stsz = find_box(&stbl, b"stsz").unwrap();
+            assert_eq!(u32::from_be_bytes(stsz.payload[8..12].try_into().unwrap()), 0);
+        }
+
+        // Part B: After Flush discards pending PCM, subsequent fresh samples at a new timestamp
+        // encode cleanly starting at the post-flush PTS.
+        let (bs2, st2, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs2, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs2);
+        let a_out2 = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        assert_eq!(
+            com_call_slot(sw, 3, a_out2 as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(a_out2);
+        let a_in2 = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, a_in2 as u64, 0), S_OK);
+        com_call_release(a_in2);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        let canceled = make_sample_1d(&short_pcm, 0, 106_666, true);
+        assert_eq!(com_call_slot(sw, 6, 0, canceled as u64, 0), S_OK);
+        com_call_release(canceled);
+        assert_eq!(
+            com_call_slot(sw, 10, MF_SINK_WRITER_ALL_STREAMS as u64, 0, 0),
+            S_OK
+        );
+
+        let fresh_pcm = fill_pcm16_sine(48_000, 2, 2048);
+        let fresh = make_sample_1d(&fresh_pcm, 5_000_000, 426_666, true);
+        assert_eq!(com_call_slot(sw, 6, 0, fresh as u64, 0), S_OK);
+        com_call_release(fresh);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        {
+            let guard = st2.lock().unwrap();
+            let top = parse_mp4_boxes(&guard.data);
+            let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+            let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+            // Post-flush segment started at 500ms -> edts must carry a 500ms empty dwell edit.
+            let edts = parse_mp4_boxes(find_box(&trak, b"edts").expect("missing edts").payload);
+            let elst = find_box(&edts, b"elst").unwrap();
+            assert_eq!(u64::from_be_bytes(elst.payload[8..16].try_into().unwrap()), 500);
+            let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+            let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+            let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+            let stsz = find_box(&stbl, b"stsz").unwrap();
+            assert!(u32::from_be_bytes(stsz.payload[8..12].try_into().unwrap()) >= 2);
+        }
     }
 }

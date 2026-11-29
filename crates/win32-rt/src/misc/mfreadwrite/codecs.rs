@@ -915,6 +915,19 @@ mod apple {
             self.drain_packets()
         }
 
+        /// Synchronize and discard all pending unemitted frames for `IMFSinkWriter::Flush`.
+        pub(crate) fn discard_pending(&mut self) -> Result<(), HRESULT> {
+            let st = unsafe { VTCompressionSessionCompleteFrames(self.session, CM_TIME_INVALID) };
+            let shared = unsafe { &*self.shared_ptr };
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard.packets.clear();
+            guard.last_error = None;
+            if st != NO_ERR {
+                return Err(E_FAIL);
+            }
+            Ok(())
+        }
+
         fn drain_packets(&self) -> Result<Vec<EncodedPacket>, HRESULT> {
             let shared = unsafe { &*self.shared_ptr };
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1248,7 +1261,25 @@ mod apple {
         }
 
         pub(crate) fn flush(&mut self, final_eof: bool) -> Result<Vec<EncodedPacket>, HRESULT> {
+            // Do not call AudioConverterFillComplexBuffer(eof=true) when no PCM has been fed
+            // since construction or Flush/discard, otherwise AudioToolbox emits silent priming frames.
+            if self.segment_pts_100ns.is_none() {
+                return Ok(Vec::new());
+            }
             self.encode_available_chunks(final_eof)
+        }
+
+        /// Discard all queued unencoded PCM frames and reset converter state for `IMFSinkWriter::Flush`.
+        pub(crate) fn discard_pending(&mut self) -> Result<(), HRESULT> {
+            self.pcm_queue.clear();
+            self.segment_pts_100ns = None;
+            self.bytes_fed_in_segment = 0;
+            self.samples_emitted = 0;
+            let st = unsafe { AudioConverterReset(self.converter) };
+            if st != NO_ERR {
+                return Err(E_FAIL);
+            }
+            Ok(())
         }
 
         fn encode_available_chunks(&mut self, eof: bool) -> Result<Vec<EncodedPacket>, HRESULT> {

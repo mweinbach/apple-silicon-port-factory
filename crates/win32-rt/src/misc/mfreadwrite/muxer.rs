@@ -1856,7 +1856,11 @@ fn build_mp4_sample_entry(fmt: &TrackFormat) -> Vec<u8> {
             avg_bitrate,
             audio_specific_config,
         } => {
-            let mut body = build_audio_sample_entry_header(*channels, 16, *sample_rate);
+            let mut body = if *sample_rate > u16::MAX as u32 {
+                build_audio_sample_entry_v2(*sample_rate, *channels, 0, 0, 0, 1024)
+            } else {
+                build_audio_sample_entry_v0(*channels, 16, *sample_rate)
+            };
             let asc = if audio_specific_config.is_empty() {
                 build_aac_lc_audio_specific_config(*sample_rate, *channels)
             } else {
@@ -1872,15 +1876,34 @@ fn build_mp4_sample_entry(fmt: &TrackFormat) -> Vec<u8> {
             bits_per_sample,
             is_float,
         } => {
-            let body = build_audio_sample_entry_header(*channels, *bits_per_sample, *sample_rate);
-            let tag = if *is_float {
-                *b"fl32"
-            } else if *bits_per_sample == 8 {
-                *b"raw "
+            // Use QuickTime Sound Sample Description v2 (`lpcm`) whenever exact float/LE flags,
+            // >16-bit integer depth, or >65535 Hz sample rates are needed; otherwise compact v0
+            // `raw ` (8-bit unsigned) or `sowt` (16-bit little-endian signed).
+            if *is_float || *bits_per_sample > 16 || *sample_rate > u16::MAX as u32 {
+                let block_align = (*channels as u32) * ((*bits_per_sample as u32) / 8);
+                // CoreAudio / QTFF lpcm formatSpecificFlags (bit 1 = BigEndian stays 0 for LE):
+                // bit 0 = IsFloat, bit 2 = IsSignedInteger, bit 3 = IsPacked.
+                let flags: u32 = if *is_float {
+                    0x01 | 0x08
+                } else if *bits_per_sample == 8 {
+                    0x08
+                } else {
+                    0x04 | 0x08
+                };
+                let body = build_audio_sample_entry_v2(
+                    *sample_rate,
+                    *channels,
+                    *bits_per_sample as u32,
+                    flags,
+                    block_align,
+                    1,
+                );
+                write_mp4_box(&mut box_out, *b"lpcm", &body);
             } else {
-                *b"sowt"
-            };
-            write_mp4_box(&mut box_out, tag, &body);
+                let body = build_audio_sample_entry_v0(*channels, *bits_per_sample, *sample_rate);
+                let tag = if *bits_per_sample == 8 { *b"raw " } else { *b"sowt" };
+                write_mp4_box(&mut box_out, tag, &body);
+            }
         }
     }
     box_out
@@ -1903,17 +1926,51 @@ fn build_visual_sample_entry_header(width: u32, height: u32) -> Vec<u8> {
     body
 }
 
-fn build_audio_sample_entry_header(channels: u16, sample_size: u16, sample_rate: u32) -> Vec<u8> {
+fn build_audio_sample_entry_v0(channels: u16, sample_size: u16, sample_rate: u32) -> Vec<u8> {
+    debug_assert!(sample_rate <= u16::MAX as u32);
     let mut body = Vec::with_capacity(64);
     body.extend_from_slice(&[0u8; 6]); // reserved
     body.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
-    body.extend_from_slice(&[0u8; 8]); // reserved[2]
+    body.extend_from_slice(&[0u8; 8]); // version=0, revision=0, vendor=0
     body.extend_from_slice(&channels.to_be_bytes());
     body.extend_from_slice(&sample_size.to_be_bytes());
     body.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
     body.extend_from_slice(&0u16.to_be_bytes()); // reserved
-    let sr_fixed = (sample_rate.min(u16::MAX as u32)) << 16;
+    let sr_fixed = sample_rate << 16;
     body.extend_from_slice(&sr_fixed.to_be_bytes());
+    body
+}
+
+/// QuickTime / ISO BMFF Sound Sample Description Version 2 (64-byte payload, `sizeOfStructOnly = 72`),
+/// supporting full IEEE-754 `f64` sample rates (>65535 Hz) and explicit CoreAudio LPCM format flags.
+fn build_audio_sample_entry_v2(
+    sample_rate: u32,
+    channels: u16,
+    bits_per_channel: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(64);
+    body.extend_from_slice(&[0u8; 6]); // reserved
+    body.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    body.extend_from_slice(&2u16.to_be_bytes()); // version = 2
+    body.extend_from_slice(&0u16.to_be_bytes()); // revision_level
+    body.extend_from_slice(&0u32.to_be_bytes()); // vendor
+    body.extend_from_slice(&3u16.to_be_bytes()); // always3
+    body.extend_from_slice(&16u16.to_be_bytes()); // always16
+    body.extend_from_slice(&(-2i16).to_be_bytes()); // alwaysMinus2
+    body.extend_from_slice(&0u16.to_be_bytes()); // always0
+    body.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // always65536
+    body.extend_from_slice(&72u32.to_be_bytes()); // sizeOfStructOnly (8B hdr + 64B payload)
+    body.extend_from_slice(&(sample_rate as f64).to_be_bytes()); // audioSampleRate (IEEE f64)
+    body.extend_from_slice(&(channels as u32).to_be_bytes()); // numAudioChannels
+    body.extend_from_slice(&0x7F00_0000u32.to_be_bytes()); // always7F000000
+    body.extend_from_slice(&bits_per_channel.to_be_bytes()); // constBitsPerChannel
+    body.extend_from_slice(&format_flags.to_be_bytes()); // formatSpecificFlags
+    body.extend_from_slice(&bytes_per_packet.to_be_bytes()); // constBytesPerAudioPacket
+    body.extend_from_slice(&frames_per_packet.to_be_bytes()); // constLPCMFramesPerAudioPacket
+    debug_assert_eq!(body.len(), 64);
     body
 }
 
