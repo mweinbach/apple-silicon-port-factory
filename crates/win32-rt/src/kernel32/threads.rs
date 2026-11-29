@@ -859,19 +859,36 @@ pub unsafe extern "win64" fn SwitchToFiber(fiber: *mut c_void) {
 // Events, mutexes, semaphores, waitable timers
 // ---------------------------------------------------------------------------
 
-fn named_create<T: KObject>(name: Option<String>, make: impl FnOnce(Option<String>) -> Arc<T>) -> HANDLE {
+unsafe fn sec_attr_inherit_flags(sec: *mut c_void) -> u32 {
+    if sec.is_null() {
+        return 0;
+    }
+    // SECURITY_ATTRIBUTES on x64: { nLength: u32, pad: u32, lpSecurityDescriptor: *mut c_void, bInheritHandle: BOOL }
+    let inherit = std::ptr::read_unaligned((sec as *const u8).add(16) as *const BOOL);
+    if inherit != 0 {
+        handles::HANDLE_FLAG_INHERIT
+    } else {
+        0
+    }
+}
+
+fn named_create_with_flags<T: KObject>(
+    name: Option<String>,
+    handle_flags: u32,
+    make: impl FnOnce(Option<String>) -> Arc<T>,
+) -> HANDLE {
     // On Windows, a non-NULL pointer to an empty string (`""` / `L""`) creates an
     // unnamed kernel object (identical to passing NULL) rather than sharing a
     // single global `""` entry across callers.
     let Some(n) = name.filter(|s| !s.is_empty()) else {
         set_err(0);
-        return handles::insert(make(None));
+        return handles::insert_with_flags(make(None), handle_flags);
     };
     let mut names = thread::defer_lock(handles::named_objects());
     if let Some(existing) = names.get(&n) {
         if existing.has_open_handles() {
             if existing.as_any().is::<T>() {
-                let h = handles::insert(existing.clone());
+                let h = handles::insert_with_flags(existing.clone(), handle_flags);
                 drop(names);
                 set_err(err::ERROR_ALREADY_EXISTS);
                 return h;
@@ -883,23 +900,24 @@ fn named_create<T: KObject>(name: Option<String>, make: impl FnOnce(Option<Strin
         names.remove(&n);
     }
     let o = make(Some(n.clone()));
-    let h = handles::insert(o.clone());
+    let h = handles::insert_with_flags(o.clone(), handle_flags);
     names.insert(n, o);
     drop(names);
     set_err(0);
     h
 }
 
-fn named_open<T: KObject>(name: Option<String>) -> HANDLE {
+fn named_open_with_flags<T: KObject>(name: Option<String>, inherit: BOOL) -> HANDLE {
     let Some(n) = name.filter(|s| !s.is_empty()) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     };
+    let handle_flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
     let mut names = thread::defer_lock(handles::named_objects());
     if let Some(o) = names.get(&n) {
         if o.has_open_handles() {
             if o.as_any().is::<T>() {
-                return handles::insert(o.clone());
+                return handles::insert_with_flags(o.clone(), handle_flags);
             }
             drop(names);
             set_err(err::ERROR_INVALID_HANDLE);
@@ -912,29 +930,41 @@ fn named_open<T: KObject>(name: Option<String>) -> HANDLE {
     std::ptr::null_mut()
 }
 
-pub unsafe extern "win64" fn CreateEventW(_s: *mut c_void, manual: BOOL, initial: BOOL, name: LPCWSTR) -> HANDLE {
-    named_create(from_wide_opt(name), |n| Arc::new(Event::new(manual != 0, initial != 0, n)))
+pub unsafe extern "win64" fn CreateEventW(sec: *mut c_void, manual: BOOL, initial: BOOL, name: LPCWSTR) -> HANDLE {
+    named_create_with_flags(from_wide_opt(name), sec_attr_inherit_flags(sec), |n| {
+        Arc::new(Event::new(manual != 0, initial != 0, n))
+    })
 }
-pub unsafe extern "win64" fn CreateEventA(_s: *mut c_void, manual: BOOL, initial: BOOL, name: LPCSTR) -> HANDLE {
-    named_create(from_ansi_opt(name), |n| Arc::new(Event::new(manual != 0, initial != 0, n)))
+pub unsafe extern "win64" fn CreateEventA(sec: *mut c_void, manual: BOOL, initial: BOOL, name: LPCSTR) -> HANDLE {
+    named_create_with_flags(from_ansi_opt(name), sec_attr_inherit_flags(sec), |n| {
+        Arc::new(Event::new(manual != 0, initial != 0, n))
+    })
 }
 const CREATE_EVENT_MANUAL_RESET: u32 = 1;
 const CREATE_EVENT_INITIAL_SET: u32 = 2;
-pub unsafe extern "win64" fn CreateEventExW(_s: *mut c_void, name: LPCWSTR, flags: u32, _access: u32) -> HANDLE {
-    named_create(from_wide_opt(name), |n| {
+pub unsafe extern "win64" fn CreateEventExW(sec: *mut c_void, name: LPCWSTR, flags: u32, _access: u32) -> HANDLE {
+    if (flags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET)) != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    named_create_with_flags(from_wide_opt(name), sec_attr_inherit_flags(sec), |n| {
         Arc::new(Event::new(flags & CREATE_EVENT_MANUAL_RESET != 0, flags & CREATE_EVENT_INITIAL_SET != 0, n))
     })
 }
-pub unsafe extern "win64" fn CreateEventExA(_s: *mut c_void, name: LPCSTR, flags: u32, _access: u32) -> HANDLE {
-    named_create(from_ansi_opt(name), |n| {
+pub unsafe extern "win64" fn CreateEventExA(sec: *mut c_void, name: LPCSTR, flags: u32, _access: u32) -> HANDLE {
+    if (flags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET)) != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    named_create_with_flags(from_ansi_opt(name), sec_attr_inherit_flags(sec), |n| {
         Arc::new(Event::new(flags & CREATE_EVENT_MANUAL_RESET != 0, flags & CREATE_EVENT_INITIAL_SET != 0, n))
     })
 }
-pub unsafe extern "win64" fn OpenEventW(_a: u32, _i: BOOL, name: LPCWSTR) -> HANDLE {
-    named_open::<Event>(from_wide_opt(name))
+pub unsafe extern "win64" fn OpenEventW(_a: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
+    named_open_with_flags::<Event>(from_wide_opt(name), inherit)
 }
-pub unsafe extern "win64" fn OpenEventA(_a: u32, _i: BOOL, name: LPCSTR) -> HANDLE {
-    named_open::<Event>(from_ansi_opt(name))
+pub unsafe extern "win64" fn OpenEventA(_a: u32, inherit: BOOL, name: LPCSTR) -> HANDLE {
+    named_open_with_flags::<Event>(from_ansi_opt(name), inherit)
 }
 
 fn with_event(h: HANDLE, f: impl FnOnce(&Event)) -> BOOL {
@@ -962,17 +992,24 @@ fn new_mutex(owned: bool, name: Option<String>) -> Arc<MutexObj> {
     Arc::new(if owned { MutexObj::new(tid, 1, name) } else { MutexObj::new(0, 0, name) })
 }
 
-pub unsafe extern "win64" fn CreateMutexW(_s: *mut c_void, owned: BOOL, name: LPCWSTR) -> HANDLE {
-    named_create(from_wide_opt(name), |n| new_mutex(owned != 0, n))
+const CREATE_MUTEX_INITIAL_OWNER: u32 = 1;
+pub unsafe extern "win64" fn CreateMutexW(sec: *mut c_void, owned: BOOL, name: LPCWSTR) -> HANDLE {
+    named_create_with_flags(from_wide_opt(name), sec_attr_inherit_flags(sec), |n| new_mutex(owned != 0, n))
 }
-pub unsafe extern "win64" fn CreateMutexA(_s: *mut c_void, owned: BOOL, name: LPCSTR) -> HANDLE {
-    named_create(from_ansi_opt(name), |n| new_mutex(owned != 0, n))
+pub unsafe extern "win64" fn CreateMutexA(sec: *mut c_void, owned: BOOL, name: LPCSTR) -> HANDLE {
+    named_create_with_flags(from_ansi_opt(name), sec_attr_inherit_flags(sec), |n| new_mutex(owned != 0, n))
 }
-pub unsafe extern "win64" fn CreateMutexExW(_s: *mut c_void, name: LPCWSTR, flags: u32, _a: u32) -> HANDLE {
-    named_create(from_wide_opt(name), |n| new_mutex(flags & 1 != 0, n))
+pub unsafe extern "win64" fn CreateMutexExW(sec: *mut c_void, name: LPCWSTR, flags: u32, _a: u32) -> HANDLE {
+    if (flags & !CREATE_MUTEX_INITIAL_OWNER) != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    named_create_with_flags(from_wide_opt(name), sec_attr_inherit_flags(sec), |n| {
+        new_mutex(flags & CREATE_MUTEX_INITIAL_OWNER != 0, n)
+    })
 }
-pub unsafe extern "win64" fn OpenMutexW(_a: u32, _i: BOOL, name: LPCWSTR) -> HANDLE {
-    named_open::<MutexObj>(from_wide_opt(name))
+pub unsafe extern "win64" fn OpenMutexW(_a: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
+    named_open_with_flags::<MutexObj>(from_wide_opt(name), inherit)
 }
 pub unsafe extern "win64" fn ReleaseMutex(h: HANDLE) -> BOOL {
     match handles::get_as::<MutexObj>(h) {
@@ -992,33 +1029,43 @@ fn new_sem(initial: i32, max: i32, name: Option<String>) -> Arc<Semaphore> {
     Arc::new(Semaphore::new(initial, max, name))
 }
 
-pub unsafe extern "win64" fn CreateSemaphoreW(_s: *mut c_void, initial: i32, max: i32, name: LPCWSTR) -> HANDLE {
+pub unsafe extern "win64" fn CreateSemaphoreW(sec: *mut c_void, initial: i32, max: i32, name: LPCWSTR) -> HANDLE {
     if max <= 0 || initial < 0 || initial > max {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
-    named_create(from_wide_opt(name), |n| new_sem(initial, max, n))
+    named_create_with_flags(from_wide_opt(name), sec_attr_inherit_flags(sec), |n| new_sem(initial, max, n))
 }
 pub unsafe extern "win64" fn CreateSemaphoreA(s: *mut c_void, initial: i32, max: i32, name: LPCSTR) -> HANDLE {
     let w = from_ansi_opt(name).map(|n| to_wide_z(&n));
     CreateSemaphoreW(s, initial, max, w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()))
 }
-pub unsafe extern "win64" fn CreateSemaphoreExW(s: *mut c_void, initial: i32, max: i32, name: LPCWSTR, _f: u32, _a: u32) -> HANDLE {
+pub unsafe extern "win64" fn CreateSemaphoreExW(s: *mut c_void, initial: i32, max: i32, name: LPCWSTR, flags: u32, _a: u32) -> HANDLE {
+    if flags != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
     CreateSemaphoreW(s, initial, max, name)
 }
-pub unsafe extern "win64" fn OpenSemaphoreW(_a: u32, _i: BOOL, name: LPCWSTR) -> HANDLE {
-    named_open::<Semaphore>(from_wide_opt(name))
+pub unsafe extern "win64" fn OpenSemaphoreW(_a: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
+    named_open_with_flags::<Semaphore>(from_wide_opt(name), inherit)
 }
 pub unsafe extern "win64" fn ReleaseSemaphore(h: HANDLE, n: i32, prev: *mut i32) -> BOOL {
-    match handles::with_semaphore(h, |s| s.release(n)) {
-        Some(Some(p)) => {
+    match handles::with_semaphore(h, |s| {
+        if n <= 0 {
+            Err(err::ERROR_INVALID_PARAMETER)
+        } else {
+            s.release(n).ok_or(err::ERROR_TOO_MANY_POSTS)
+        }
+    }) {
+        Some(Ok(p)) => {
             if !prev.is_null() {
                 std::ptr::write_unaligned(prev, p);
             }
             TRUE
         }
-        Some(None) => {
-            set_err(err::ERROR_TOO_MANY_POSTS);
+        Some(Err(e)) => {
+            set_err(e);
             FALSE
         }
         None => {
@@ -1029,15 +1076,24 @@ pub unsafe extern "win64" fn ReleaseSemaphore(h: HANDLE, n: i32, prev: *mut i32)
 }
 
 const CREATE_WAITABLE_TIMER_MANUAL_RESET: u32 = 1;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 2;
 
-pub unsafe extern "win64" fn CreateWaitableTimerExW(_s: *mut c_void, name: LPCWSTR, flags: u32, _access: u32) -> HANDLE {
-    named_create(from_wide_opt(name), |n| {
+pub unsafe extern "win64" fn CreateWaitableTimerExW(sec: *mut c_void, name: LPCWSTR, flags: u32, _access: u32) -> HANDLE {
+    if (flags & !(CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)) != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    named_create_with_flags(from_wide_opt(name), sec_attr_inherit_flags(sec), |n| {
         Arc::new(handles::WaitableTimer::new(flags & CREATE_WAITABLE_TIMER_MANUAL_RESET != 0, n))
     })
 }
 
-pub unsafe extern "win64" fn CreateWaitableTimerExA(_s: *mut c_void, name: LPCSTR, flags: u32, _access: u32) -> HANDLE {
-    named_create(from_ansi_opt(name), |n| {
+pub unsafe extern "win64" fn CreateWaitableTimerExA(sec: *mut c_void, name: LPCSTR, flags: u32, _access: u32) -> HANDLE {
+    if (flags & !(CREATE_WAITABLE_TIMER_MANUAL_RESET | CREATE_WAITABLE_TIMER_HIGH_RESOLUTION)) != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    named_create_with_flags(from_ansi_opt(name), sec_attr_inherit_flags(sec), |n| {
         Arc::new(handles::WaitableTimer::new(flags & CREATE_WAITABLE_TIMER_MANUAL_RESET != 0, n))
     })
 }
@@ -1050,8 +1106,8 @@ pub unsafe extern "win64" fn CreateWaitableTimerA(s: *mut c_void, manual: BOOL, 
     CreateWaitableTimerExA(s, name, if manual != 0 { CREATE_WAITABLE_TIMER_MANUAL_RESET } else { 0 }, 0)
 }
 
-pub unsafe extern "win64" fn OpenWaitableTimerW(_access: u32, _inherit: BOOL, name: LPCWSTR) -> HANDLE {
-    named_open::<handles::WaitableTimer>(from_wide_opt(name))
+pub unsafe extern "win64" fn OpenWaitableTimerW(_access: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
+    named_open_with_flags::<handles::WaitableTimer>(from_wide_opt(name), inherit)
 }
 
 struct TimerApcData {
@@ -1198,20 +1254,29 @@ pub unsafe extern "win64" fn SetWaitableTimer(
         Some((data, target))
     });
     let timer_ptr = Arc::as_ptr(&timer) as usize;
-    if delay.is_zero() && period == 0 {
+    let period_dur = (period > 0).then(|| std::time::Duration::from_millis(period as u64));
+    if delay.is_zero() {
         if let Some((ref data, ref target)) = apc {
             let raw = Arc::into_raw(Arc::clone(data)) as usize;
             thread::queue_apc(target, timer_apc_adapter, raw);
         }
         timer.notify();
-        return TRUE;
+        if period_dur.is_none() {
+            let s = waitable_timer_sched();
+            thread::defer_lock(&s.heap).retain(|e| e.timer_ptr != timer_ptr);
+            return TRUE;
+        }
     }
-    let period_dur = (period > 0).then(|| std::time::Duration::from_millis(period as u64));
+    let first_due = if delay.is_zero() {
+        std::time::Instant::now() + period_dur.unwrap()
+    } else {
+        std::time::Instant::now() + delay
+    };
     let s = waitable_timer_sched();
     let mut heap = thread::defer_lock(&s.heap);
     heap.retain(|e| e.timer_ptr != timer_ptr);
     heap.push(ScheduledWaitableTimer {
-        due: std::time::Instant::now() + delay,
+        due: first_due,
         timer: Arc::downgrade(&timer),
         timer_ptr,
         generation: gen,
@@ -1340,7 +1405,8 @@ fn resolve_waitables(hs: &[HANDLE]) -> Result<handles::WaitableList, u32> {
     let mut out = handles::WaitableList::with_capacity(hs.len());
     for &h in hs {
         if h == handles::CURRENT_PROCESS {
-            return Err(err::ERROR_INVALID_HANDLE);
+            out.push(crate::kernel32::process::current_process_object() as Arc<dyn KObject>);
+            continue;
         }
         out.push(handles::get(h).ok_or(err::ERROR_INVALID_HANDLE)?);
     }
@@ -1363,7 +1429,14 @@ fn wait_result_code(r: WaitResult) -> u32 {
 pub unsafe extern "win64" fn WaitForSingleObjectEx(h: HANDLE, ms: u32, alertable: BOOL) -> u32 {
     thread::sched::flush_pending_qos();
     if h == handles::CURRENT_PROCESS {
-        // Waiting on our own process never completes.
+        // Waiting on our own process never completes, except via APC interruption or timeout.
+        let timeout = (ms != INFINITE).then(|| std::time::Duration::from_millis(ms as u64));
+        if alertable != 0 {
+            if handles::alertable_sleep_duration(timeout) {
+                return WAIT_IO_COMPLETION;
+            }
+            return WAIT_TIMEOUT;
+        }
         if ms == INFINITE {
             loop {
                 std::thread::park();
@@ -1432,12 +1505,26 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(n: u32, hs: *const HANDLE, a
 }
 
 pub unsafe extern "win64" fn SignalObjectAndWait(sig: HANDLE, wait: HANDLE, ms: u32, alertable: BOOL) -> u32 {
+    // Validate the wait target BEFORE mutating `sig`, so an invalid wait handle never
+    // leaves `sig` signaled or released as a side effect.
+    let wait_valid = wait == handles::CURRENT_PROCESS
+        || handles::get(wait).is_some_and(|o| o.waitable().is_some());
+    if !wait_valid {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return WAIT_FAILED;
+    }
     if let Some(e) = handles::get_as::<Event>(sig) {
         e.set();
     } else if let Some(m) = handles::get_as::<MutexObj>(sig) {
-        m.release(teb::thread_id());
+        if !m.release(teb::thread_id()) {
+            set_err(err::ERROR_NOT_OWNER);
+            return WAIT_FAILED;
+        }
     } else if let Some(s) = handles::get_as::<Semaphore>(sig) {
-        s.release(1);
+        if s.release(1).is_none() {
+            set_err(err::ERROR_TOO_MANY_POSTS);
+            return WAIT_FAILED;
+        }
     } else {
         set_err(err::ERROR_INVALID_HANDLE);
         return WAIT_FAILED;
@@ -2479,6 +2566,102 @@ mod tests {
             assert_eq!(WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
             assert_eq!(CloseHandle(dup), TRUE);
             assert_eq!(CloseHandle(ev), TRUE);
+        }
+    }
+
+    #[test]
+    fn release_semaphore_and_signal_object_and_wait_error_semantics() {
+        unsafe {
+            let sem = CreateSemaphoreW(std::ptr::null_mut(), 0, 1, std::ptr::null());
+            let ev_ready = CreateEventW(std::ptr::null_mut(), TRUE, TRUE, std::ptr::null());
+            let ev_clear = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+            let mtx = CreateMutexW(std::ptr::null_mut(), FALSE, std::ptr::null());
+            assert!(!sem.is_null() && !ev_ready.is_null() && !ev_clear.is_null() && !mtx.is_null());
+
+            // ReleaseSemaphore with count <= 0 fails with ERROR_INVALID_PARAMETER without touching prev.
+            let mut prev = 777i32;
+            assert_eq!(ReleaseSemaphore(sem, 0, &mut prev), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(prev, 777);
+            assert_eq!(ReleaseSemaphore(sem, -3, &mut prev), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(prev, 777);
+
+            // SignalObjectAndWait validates wait handle BEFORE signaling sig.
+            assert_eq!(SignalObjectAndWait(ev_clear, std::ptr::null_mut(), 0, FALSE), WAIT_FAILED);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(WaitForSingleObject(ev_clear, 0), WAIT_TIMEOUT);
+
+            // SignalObjectAndWait on unowned mutex fails with ERROR_NOT_OWNER (does not wait).
+            assert_eq!(SignalObjectAndWait(mtx, ev_ready, 0, FALSE), WAIT_FAILED);
+            assert_eq!(teb::last_error(), err::ERROR_NOT_OWNER);
+
+            // SignalObjectAndWait on semaphore succeeds once (0 -> 1), then fails with ERROR_TOO_MANY_POSTS.
+            assert_eq!(SignalObjectAndWait(sem, ev_ready, 0, FALSE), WAIT_OBJECT_0);
+            assert_eq!(SignalObjectAndWait(sem, ev_ready, 0, FALSE), WAIT_FAILED);
+            assert_eq!(teb::last_error(), err::ERROR_TOO_MANY_POSTS);
+
+            // ReleaseSemaphore above max returns ERROR_TOO_MANY_POSTS without modifying prev.
+            prev = 555;
+            assert_eq!(ReleaseSemaphore(sem, 1, &mut prev), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_TOO_MANY_POSTS);
+            assert_eq!(prev, 555);
+
+            // Create*Ex rejects unknown flag bits.
+            assert!(CreateEventExW(std::ptr::null_mut(), std::ptr::null(), 0x8000, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert!(CreateMutexExW(std::ptr::null_mut(), std::ptr::null(), 0x8000, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert!(CreateSemaphoreExW(std::ptr::null_mut(), 0, 1, std::ptr::null(), 1, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert!(CreateWaitableTimerExW(std::ptr::null_mut(), std::ptr::null(), 0x8000, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            // WaitForSingleObjectEx(CURRENT_PROCESS, ..., TRUE) delivers queued APC and returns WAIT_IO_COMPLETION.
+            use std::sync::atomic::AtomicBool;
+            unsafe extern "win64" fn self_proc_apc(param: usize) {
+                (*(param as *const AtomicBool)).store(true, Ordering::Release);
+            }
+            let apc_hit = Arc::new(AtomicBool::new(false));
+            let apc_flag = Arc::clone(&apc_hit);
+            let thr = thread::spawn(
+                Box::new(move || {
+                    let cur = thread::current_thread_object().unwrap();
+                    thread::queue_apc(&cur, self_proc_apc, Arc::as_ptr(&apc_flag) as usize);
+                    WaitForSingleObjectEx(handles::CURRENT_PROCESS, 50, TRUE)
+                }),
+                64 * 1024,
+                false,
+                false,
+            )
+            .expect("spawn alertable CURRENT_PROCESS wait test thread");
+            let th = handles::insert(thr);
+            assert_eq!(WaitForSingleObject(th, 5_000), WAIT_OBJECT_0);
+            let mut exit_code = 0u32;
+            assert_eq!(GetExitCodeThread(th, &mut exit_code), TRUE);
+            assert_eq!(exit_code, WAIT_IO_COMPLETION);
+            assert!(apc_hit.load(Ordering::Acquire));
+
+            // WaitForMultipleObjects with CURRENT_PROCESS + signaled event succeeds with WAIT_OBJECT_0 + 1.
+            let mix = [handles::CURRENT_PROCESS, ev_ready];
+            assert_eq!(WaitForMultipleObjects(2, mix.as_ptr(), FALSE, 0), WAIT_OBJECT_0 + 1);
+
+            // Zero-due periodic waitable timer fires once immediately (not twice at t=0) and then after period.
+            let tmr = CreateWaitableTimerW(std::ptr::null_mut(), FALSE, std::ptr::null());
+            assert!(!tmr.is_null());
+            let zero_due: i64 = 0;
+            assert_eq!(SetWaitableTimer(tmr, &zero_due, 80, None, std::ptr::null_mut(), FALSE), TRUE);
+            assert_eq!(WaitForSingleObject(tmr, 50), WAIT_OBJECT_0);
+            // Second immediate poll must time out rather than observing a duplicate t=0 firing.
+            assert_eq!(WaitForSingleObject(tmr, 15), WAIT_TIMEOUT);
+            assert_eq!(CancelWaitableTimer(tmr), TRUE);
+
+            assert_eq!(CloseHandle(tmr), TRUE);
+            assert_eq!(CloseHandle(th), TRUE);
+            assert_eq!(CloseHandle(mtx), TRUE);
+            assert_eq!(CloseHandle(ev_clear), TRUE);
+            assert_eq!(CloseHandle(ev_ready), TRUE);
+            assert_eq!(CloseHandle(sem), TRUE);
         }
     }
 }

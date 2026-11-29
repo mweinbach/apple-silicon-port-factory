@@ -15,23 +15,39 @@ pub const STATUS_WAIT_0: NTSTATUS = 0;
 pub const STATUS_ABANDONED_WAIT_0: NTSTATUS = 0x0000_0080;
 pub const STATUS_USER_APC: NTSTATUS = 0x0000_00C0;
 pub const STATUS_TIMEOUT: NTSTATUS = 0x0000_0102;
+pub const STATUS_OBJECT_NAME_EXISTS: NTSTATUS = 0x4000_0000;
 pub const STATUS_BUFFER_OVERFLOW: NTSTATUS = 0x8000_0005u32 as i32;
+pub const STATUS_NO_MORE_ENTRIES: NTSTATUS = 0x8000_001Au32 as i32;
+pub const STATUS_UNSUCCESSFUL: NTSTATUS = 0xC000_0001u32 as i32;
 pub const STATUS_NOT_IMPLEMENTED: NTSTATUS = 0xC000_0002u32 as i32;
 pub const STATUS_INVALID_INFO_CLASS: NTSTATUS = 0xC000_0003u32 as i32;
 pub const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC000_0004u32 as i32;
+pub const STATUS_ACCESS_VIOLATION: NTSTATUS = 0xC000_0005u32 as i32;
 pub const STATUS_INVALID_HANDLE: NTSTATUS = 0xC000_0008u32 as i32;
+pub const STATUS_INVALID_CID: NTSTATUS = 0xC000_000Bu32 as i32;
 pub const STATUS_INVALID_PARAMETER: NTSTATUS = 0xC000_000Du32 as i32;
+pub const STATUS_END_OF_FILE: NTSTATUS = 0xC000_0011u32 as i32;
 pub const STATUS_NO_MEMORY: NTSTATUS = 0xC000_0017u32 as i32;
 pub const STATUS_CONFLICTING_ADDRESSES: NTSTATUS = 0xC000_0018u32 as i32;
 pub const STATUS_NOT_MAPPED_VIEW: NTSTATUS = 0xC000_0019u32 as i32;
+pub const STATUS_UNABLE_TO_FREE_VM: NTSTATUS = 0xC000_001Au32 as i32;
 pub const STATUS_ACCESS_DENIED: NTSTATUS = 0xC000_0022u32 as i32;
 pub const STATUS_BUFFER_TOO_SMALL: NTSTATUS = 0xC000_0023u32 as i32;
 pub const STATUS_OBJECT_TYPE_MISMATCH: NTSTATUS = 0xC000_0024u32 as i32;
+pub const STATUS_NOT_COMMITTED: NTSTATUS = 0xC000_002Du32 as i32;
+pub const STATUS_OBJECT_NAME_INVALID: NTSTATUS = 0xC000_0033u32 as i32;
+pub const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = 0xC000_0034u32 as i32;
+pub const STATUS_OBJECT_NAME_COLLISION: NTSTATUS = 0xC000_0035u32 as i32;
+pub const STATUS_OBJECT_PATH_NOT_FOUND: NTSTATUS = 0xC000_003Au32 as i32;
+pub const STATUS_INVALID_PAGE_PROTECTION: NTSTATUS = 0xC000_0045u32 as i32;
 pub const STATUS_SEMAPHORE_LIMIT_EXCEEDED: NTSTATUS = 0xC000_0047u32 as i32;
 pub const STATUS_FILE_INVALID: NTSTATUS = 0xC000_0098u32 as i32;
+pub const STATUS_FREE_VM_NOT_AT_BASE: NTSTATUS = 0xC000_009Fu32 as i32;
+pub const STATUS_MEMORY_NOT_ALLOCATED: NTSTATUS = 0xC000_00A0u32 as i32;
+pub const STATUS_FILE_IS_A_DIRECTORY: NTSTATUS = 0xC000_00BAu32 as i32;
 pub const STATUS_NOT_SUPPORTED: NTSTATUS = 0xC000_00BBu32 as i32;
+pub const STATUS_NOT_A_DIRECTORY: NTSTATUS = 0xC000_0103u32 as i32;
 pub const STATUS_INVALID_ADDRESS: NTSTATUS = 0xC000_0141u32 as i32;
-pub const STATUS_NO_MORE_ENTRIES: NTSTATUS = 0x8000_001Au32 as i32;
 pub const STATUS_PORT_NOT_SET: NTSTATUS = 0xC000_0353u32 as i32;
 
 /// RTL_OSVERSIONINFOW / RTL_OSVERSIONINFOEXW.
@@ -2473,8 +2489,6 @@ pub unsafe extern "win64" fn ZwOpenFile(
     NtOpenFile(file_handle, desired_access, object_attributes, io_status_block, share_access, open_options)
 }
 
-const STATUS_OBJECT_NAME_NOT_FOUND: NTSTATUS = 0xC000_0034u32 as i32;
-
 pub unsafe extern "win64" fn NtQueryAttributesFile(
     object_attributes: *const c_void,
     file_info: *mut u8,
@@ -2772,6 +2786,17 @@ pub unsafe extern "win64" fn ZwClearEvent(event_handle: HANDLE) -> NTSTATUS {
     NtClearEvent(event_handle)
 }
 
+const OBJ_INHERIT: u32 = 0x0000_0002;
+const OBJ_OPENIF: u32 = 0x0000_0080;
+
+/// Read `OBJECT_ATTRIBUTES.Attributes` (byte offset 24 on x64).
+unsafe fn object_attributes_flags(obj_attr: *const c_void) -> u32 {
+    if obj_attr.is_null() {
+        return 0;
+    }
+    std::ptr::read_unaligned((obj_attr as *const u8).add(24) as *const u32)
+}
+
 pub unsafe extern "win64" fn NtCreateEvent(
     event_handle: *mut HANDLE,
     _desired_access: u32,
@@ -2783,19 +2808,47 @@ pub unsafe extern "win64" fn NtCreateEvent(
     if event_handle.is_null() || event_type > 1 {
         return STATUS_INVALID_PARAMETER;
     }
-    let name_w = object_attributes_name(object_attributes).map(|s| to_wide_z(&s));
-    let manual_reset = if event_type == 0 { TRUE } else { FALSE };
-    let initial = if initial_state != 0 { TRUE } else { FALSE };
-    let h = crate::kernel32::threads::CreateEventW(
-        std::ptr::null_mut(),
-        manual_reset,
-        initial,
-        name_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-    );
-    if h.is_null() {
-        std::ptr::write_unaligned(event_handle, std::ptr::null_mut());
-        return STATUS_INVALID_PARAMETER;
+    let attrs = object_attributes_flags(object_attributes);
+    let handle_flags = if (attrs & OBJ_INHERIT) != 0 {
+        crate::handles::HANDLE_FLAG_INHERIT
+    } else {
+        0
+    };
+    let manual_reset = event_type == 0;
+    let initial = initial_state != 0;
+    let name = object_attributes_name(object_attributes).filter(|s| !s.is_empty());
+
+    let Some(n) = name else {
+        let ev = std::sync::Arc::new(crate::handles::Event::new(manual_reset, initial, None));
+        std::ptr::write_unaligned(event_handle, crate::handles::insert_with_flags(ev, handle_flags));
+        return STATUS_SUCCESS;
+    };
+
+    let mut names = crate::thread::defer_lock(crate::handles::named_objects());
+    if let Some(existing) = names.get(&n) {
+        if existing.has_open_handles() {
+            if !existing.as_any().is::<crate::handles::Event>() {
+                drop(names);
+                std::ptr::write_unaligned(event_handle, std::ptr::null_mut());
+                return STATUS_OBJECT_TYPE_MISMATCH;
+            }
+            if (attrs & OBJ_OPENIF) != 0 {
+                let h = crate::handles::insert_with_flags(existing.clone(), handle_flags);
+                drop(names);
+                std::ptr::write_unaligned(event_handle, h);
+                return STATUS_OBJECT_NAME_EXISTS;
+            }
+            drop(names);
+            std::ptr::write_unaligned(event_handle, std::ptr::null_mut());
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+        names.remove(&n);
     }
+    let ev: std::sync::Arc<dyn crate::handles::KObject> =
+        std::sync::Arc::new(crate::handles::Event::new(manual_reset, initial, Some(n.clone())));
+    let h = crate::handles::insert_with_flags(ev.clone(), handle_flags);
+    names.insert(n, ev);
+    drop(names);
     std::ptr::write_unaligned(event_handle, h);
     STATUS_SUCCESS
 }
@@ -3961,6 +4014,90 @@ mod tests {
             // NULL dest/src returns STATUS_INVALID_PARAMETER.
             assert_eq!(RtlAnsiStringToUnicodeString(std::ptr::null_mut(), unaligned_as, 1), STATUS_INVALID_PARAMETER);
             assert_eq!(RtlAnsiStringToUnicodeString(unaligned_us, std::ptr::null(), 1), STATUS_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn nt_create_event_name_collision_openif_and_inherit() {
+        #[repr(C)]
+        struct ObjAttr {
+            length: u32,
+            _pad0: u32,
+            root_dir: HANDLE,
+            object_name: *const UNICODE_STRING,
+            attributes: u32,
+            _pad1: u32,
+            sec_desc: *mut c_void,
+            sec_qos: *mut c_void,
+        }
+
+        unsafe {
+            let wide = to_wide_z("\\BaseNamedObjects\\PortFactory_NtCreateEventCollision");
+            let us = UNICODE_STRING {
+                len: ((wide.len() - 1) * 2) as u16,
+                max: (wide.len() * 2) as u16,
+                buf: wide.as_ptr() as *mut u16,
+            };
+            let mut oa = ObjAttr {
+                length: std::mem::size_of::<ObjAttr>() as u32,
+                _pad0: 0,
+                root_dir: std::ptr::null_mut(),
+                object_name: &us,
+                attributes: OBJ_INHERIT,
+                _pad1: 0,
+                sec_desc: std::ptr::null_mut(),
+                sec_qos: std::ptr::null_mut(),
+            };
+
+            let mut h1: HANDLE = std::ptr::null_mut();
+            assert_eq!(NtCreateEvent(&mut h1, 0x1F0003, &oa as *const _ as *const c_void, 0, 1), STATUS_SUCCESS);
+            assert!(!h1.is_null());
+            assert_eq!(crate::handles::get_flags(h1), Some(crate::handles::HANDLE_FLAG_INHERIT));
+
+            // Without OBJ_OPENIF, duplicate name fails with STATUS_OBJECT_NAME_COLLISION and NULL handle.
+            let mut h_dup: HANDLE = 0xDEADusize as HANDLE;
+            assert_eq!(
+                NtCreateEvent(&mut h_dup, 0x1F0003, &oa as *const _ as *const c_void, 0, 0),
+                STATUS_OBJECT_NAME_COLLISION
+            );
+            assert!(h_dup.is_null());
+
+            // With OBJ_OPENIF, returns STATUS_OBJECT_NAME_EXISTS and a handle to the existing event.
+            oa.attributes = OBJ_OPENIF;
+            let mut h2: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                NtCreateEvent(&mut h2, 0x1F0003, &oa as *const _ as *const c_void, 1, 0),
+                STATUS_OBJECT_NAME_EXISTS
+            );
+            assert!(!h2.is_null());
+            assert_eq!(crate::handles::get_flags(h2), Some(0));
+            assert!(std::sync::Arc::ptr_eq(
+                &crate::handles::get(h1).unwrap(),
+                &crate::handles::get(h2).unwrap()
+            ));
+
+            assert_eq!(NtClose(h1), STATUS_SUCCESS);
+            assert_eq!(NtClose(h2), STATUS_SUCCESS);
+
+            // Cross-type collision (existing named Mutex) fails with STATUS_OBJECT_TYPE_MISMATCH.
+            let mtx_name = to_wide_z("PortFactory_NtCreateEventTypeMismatch");
+            let hm = crate::kernel32::threads::CreateMutexW(std::ptr::null_mut(), FALSE, mtx_name.as_ptr());
+            assert!(!hm.is_null());
+            let nt_mtx_w = to_wide_z("\\BaseNamedObjects\\PortFactory_NtCreateEventTypeMismatch");
+            let us_m = UNICODE_STRING {
+                len: ((nt_mtx_w.len() - 1) * 2) as u16,
+                max: (nt_mtx_w.len() * 2) as u16,
+                buf: nt_mtx_w.as_ptr() as *mut u16,
+            };
+            oa.object_name = &us_m;
+            oa.attributes = OBJ_OPENIF;
+            let mut h_bad: HANDLE = 0xBEEFusize as HANDLE;
+            assert_eq!(
+                NtCreateEvent(&mut h_bad, 0x1F0003, &oa as *const _ as *const c_void, 0, 0),
+                STATUS_OBJECT_TYPE_MISMATCH
+            );
+            assert!(h_bad.is_null());
+            assert_eq!(NtClose(hm), STATUS_SUCCESS);
         }
     }
 }

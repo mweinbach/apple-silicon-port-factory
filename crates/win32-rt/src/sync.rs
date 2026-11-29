@@ -1906,6 +1906,10 @@ unsafe fn mem_equal(a: *const c_void, b: *const c_void, size: usize) -> bool {
 }
 
 pub unsafe extern "win64" fn WaitOnAddress(addr: *mut c_void, cmp: *const c_void, size: usize, ms: u32) -> BOOL {
+    if !matches!(size, 1 | 2 | 4 | 8) || addr.is_null() || cmp.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if !mem_equal(addr, cmp, size) {
         return TRUE;
     }
@@ -3727,6 +3731,72 @@ mod tests {
             assert_eq!(lock2.load(SeqCst), 0);
             assert_eq!(b2.srw_waking_key.load(SeqCst), 0);
             assert_eq!(b2.waiters.load(SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn wait_on_address_validates_size_and_pointers() {
+        unsafe {
+            let mut val: u64 = 0x0000_0000_0000_0000;
+            let mut cmp: u64 = 0x0000_0000_0000_0000;
+
+            for bad_size in [0usize, 3, 5, 7, 16, usize::MAX] {
+                crate::teb::set_last_error(0xDEAD_BEEF);
+                assert_eq!(
+                    WaitOnAddress(
+                        &mut val as *mut u64 as *mut c_void,
+                        &cmp as *const u64 as *const c_void,
+                        bad_size,
+                        0,
+                    ),
+                    FALSE,
+                    "WaitOnAddress must reject AddressSize={bad_size}"
+                );
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            }
+
+            // Null address or compare pointers fail with ERROR_INVALID_PARAMETER instead of crashing or succeeding.
+            crate::teb::set_last_error(0xDEAD_BEEF);
+            assert_eq!(WaitOnAddress(std::ptr::null_mut(), std::ptr::null(), 0, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            crate::teb::set_last_error(0xDEAD_BEEF);
+            assert_eq!(
+                WaitOnAddress(std::ptr::null_mut(), &cmp as *const u64 as *const c_void, 4, 0),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            // Non-matching value returns TRUE without clobbering last error; matching width with 0ms times out.
+            cmp = 0xFF00;
+            crate::teb::set_last_error(0xDEAD_BEEF);
+            assert_eq!(
+                WaitOnAddress(
+                    &mut val as *mut u64 as *mut c_void,
+                    &cmp as *const u64 as *const c_void,
+                    2,
+                    0,
+                ),
+                TRUE
+            );
+            assert_eq!(crate::teb::last_error(), 0xDEAD_BEEF);
+
+            assert_eq!(
+                WaitOnAddress(
+                    &mut val as *mut u64 as *mut c_void,
+                    &cmp as *const u64 as *const c_void,
+                    1,
+                    0,
+                ),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_TIMEOUT);
+
+            // WakeByAddressSingle/All with NULL address are safe no-ops preserving last error.
+            crate::teb::set_last_error(0x1234_5678);
+            WakeByAddressSingle(std::ptr::null_mut());
+            WakeByAddressAll(std::ptr::null_mut());
+            assert_eq!(crate::teb::last_error(), 0x1234_5678);
         }
     }
 }
