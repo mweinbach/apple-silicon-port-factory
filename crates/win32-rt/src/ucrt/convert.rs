@@ -97,7 +97,7 @@ fn nget(s: *const u8) -> impl Fn(usize) -> u32 {
     move |i| unsafe { *s.add(i) as u32 }
 }
 fn wget(s: *const u16) -> impl Fn(usize) -> u32 {
-    move |i| unsafe { *s.add(i) as u32 }
+    move |i| unsafe { std::ptr::read_unaligned(s.add(i)) as u32 }
 }
 
 macro_rules! strto_signed {
@@ -108,9 +108,17 @@ macro_rules! strto_signed {
                 invalid_parameter(stringify!($name));
                 return 0;
             }
+            if base != 0 && !(2..=36).contains(&base) {
+                if !end.is_null() {
+                    std::ptr::write_unaligned(end, s);
+                }
+                errno::set(EINVAL);
+                invalid_parameter(stringify!($name));
+                return 0;
+            }
             let (v, n) = to_signed(&nget(s), base as u32, <$ty>::MIN as i64, <$ty>::MAX as i64);
             if !end.is_null() {
-                *end = s.add(n);
+                std::ptr::write_unaligned(end, s.add(n));
             }
             v as $ty
         }
@@ -120,9 +128,17 @@ macro_rules! strto_signed {
                 invalid_parameter(stringify!($wname));
                 return 0;
             }
+            if base != 0 && !(2..=36).contains(&base) {
+                if !end.is_null() {
+                    std::ptr::write_unaligned(end, s);
+                }
+                errno::set(EINVAL);
+                invalid_parameter(stringify!($wname));
+                return 0;
+            }
             let (v, n) = to_signed(&wget(s), base as u32, <$ty>::MIN as i64, <$ty>::MAX as i64);
             if !end.is_null() {
-                *end = s.add(n);
+                std::ptr::write_unaligned(end, s.add(n));
             }
             v as $ty
         }
@@ -136,9 +152,17 @@ macro_rules! strto_unsigned {
                 invalid_parameter(stringify!($name));
                 return 0;
             }
+            if base != 0 && !(2..=36).contains(&base) {
+                if !end.is_null() {
+                    std::ptr::write_unaligned(end, s);
+                }
+                errno::set(EINVAL);
+                invalid_parameter(stringify!($name));
+                return 0;
+            }
             let (v, n) = to_unsigned(&nget(s), base as u32, <$ty>::MAX as u64);
             if !end.is_null() {
-                *end = s.add(n);
+                std::ptr::write_unaligned(end, s.add(n));
             }
             v as $ty
         }
@@ -148,9 +172,17 @@ macro_rules! strto_unsigned {
                 invalid_parameter(stringify!($wname));
                 return 0;
             }
+            if base != 0 && !(2..=36).contains(&base) {
+                if !end.is_null() {
+                    std::ptr::write_unaligned(end, s);
+                }
+                errno::set(EINVAL);
+                invalid_parameter(stringify!($wname));
+                return 0;
+            }
             let (v, n) = to_unsigned(&wget(s), base as u32, <$ty>::MAX as u64);
             if !end.is_null() {
-                *end = s.add(n);
+                std::ptr::write_unaligned(end, s.add(n));
             }
             v as $ty
         }
@@ -216,6 +248,59 @@ pub fn scan_float(get: &dyn Fn(usize) -> u32) -> (f64, usize, bool) {
     scan_float_with_dec(get, &[b'.' as u32])
 }
 
+/// Construct an exact IEEE-754 binary64 from `(-1)^neg * (mant + sticky_eps) * 2^exp2`
+/// using round-to-nearest-even. Returns `(value, range_err)`.
+fn build_hex_f64(neg: bool, mant: u64, sticky: bool, exp2: i64) -> (f64, bool) {
+    let sign_bit = if neg { 1u64 << 63 } else { 0 };
+    if mant == 0 {
+        return (f64::from_bits(sign_bit), false);
+    }
+    let lz = mant.leading_zeros() as i64;
+    let norm = mant << lz; // bit 63 is 1
+    let mut exp = exp2.saturating_add(63 - lz);
+    if exp > 1023 {
+        return (f64::from_bits(sign_bit | (0x7FFu64 << 52)), true);
+    }
+    if exp >= -1022 {
+        let mut sig = norm >> 11;
+        let rem = norm & 0x7FF;
+        let round_up = rem > 0x400 || (rem == 0x400 && (sticky || (sig & 1) != 0));
+        sig += u64::from(round_up);
+        if sig == (1u64 << 53) {
+            sig >>= 1;
+            exp += 1;
+            if exp > 1023 {
+                return (f64::from_bits(sign_bit | (0x7FFu64 << 52)), true);
+            }
+        }
+        let bits = sign_bit | (((exp + 1023) as u64) << 52) | (sig & ((1u64 << 52) - 1));
+        return (f64::from_bits(bits), false);
+    }
+    let shift = 11u64.saturating_add((-1022 - exp) as u64);
+    if shift > 64 {
+        return (f64::from_bits(sign_bit), true);
+    }
+    let sig = if shift == 64 {
+        let round_up = (norm & !(1u64 << 63)) != 0 || sticky;
+        u64::from(round_up)
+    } else {
+        let s = shift as u32;
+        let mut q = norm >> s;
+        let half = 1u64 << (s - 1);
+        let rem = norm & ((1u64 << s) - 1);
+        let round_up = rem > half || (rem == half && (sticky || (q & 1) != 0));
+        q += u64::from(round_up);
+        q
+    };
+    if sig == 0 {
+        (f64::from_bits(sign_bit), true)
+    } else if sig == (1u64 << 52) {
+        (f64::from_bits(sign_bit | (1u64 << 52)), false)
+    } else {
+        (f64::from_bits(sign_bit | sig), false)
+    }
+}
+
 /// Parse the longest valid floating-point prefix recognizing `dec` as the `LC_NUMERIC`
 /// radix separator (for both decimal and hexadecimal floats). Returns `(value, consumed, range_err)`.
 pub fn scan_float_with_dec(get: &dyn Fn(usize) -> u32, dec: &[u32]) -> (f64, usize, bool) {
@@ -264,6 +349,7 @@ pub fn scan_float_with_dec(get: &dyn Fn(usize) -> u32, dec: &[u32]) -> (f64, usi
         let mut j = i + 2;
         let hexd = |c: u32| (c as u8 as char).to_digit(16).filter(|_| c < 0x80);
         let mut mant: u64 = 0;
+        let mut sticky = false;
         let mut exp: i64 = 0;
         let mut any = false;
         let mut seen_dot = false;
@@ -274,10 +360,15 @@ pub fn scan_float_with_dec(get: &dyn Fn(usize) -> u32, dec: &[u32]) -> (f64, usi
                 if mant < (1u64 << 60) {
                     mant = mant * 16 + d as u64;
                     if seen_dot {
-                        exp -= 4;
+                        exp = exp.saturating_sub(4);
                     }
-                } else if !seen_dot {
-                    exp += 4;
+                } else {
+                    if d != 0 {
+                        sticky = true;
+                    }
+                    if !seen_dot {
+                        exp = exp.saturating_add(4);
+                    }
                 }
                 j += 1;
             } else if !seen_dot && matches_dec(j) {
@@ -301,15 +392,14 @@ pub fn scan_float_with_dec(get: &dyn Fn(usize) -> u32, dec: &[u32]) -> (f64, usi
             if (get(k) as u8).is_ascii_digit() && get(k) < 0x80 {
                 let mut e: i64 = 0;
                 while (get(k) as u8).is_ascii_digit() && get(k) < 0x80 {
-                    e = (e * 10 + (get(k) - 0x30) as i64).min(100_000);
+                    e = (e * 10 + (get(k) - 0x30) as i64).min(1_000_000_000);
                     k += 1;
                 }
-                exp += if eneg { -e } else { e };
+                exp = exp.saturating_add(if eneg { -e } else { e });
                 j = k;
             }
         }
-        let v = sign * (mant as f64) * 2f64.powi(exp.clamp(-2000, 2000) as i32);
-        let range = v.is_infinite() || (v == 0.0 && mant != 0);
+        let (v, range) = build_hex_f64(neg, mant, sticky, exp);
         return (v, j, range);
     }
     // Decimal
@@ -359,7 +449,7 @@ pub fn scan_float_with_dec(get: &dyn Fn(usize) -> u32, dec: &[u32]) -> (f64, usi
     }
     let v: f64 = s.parse().unwrap_or(0.0);
     let nonzero_digits = s.bytes().take_while(|&b| b != b'e').any(|b| (b'1'..=b'9').contains(&b));
-    let range = v.is_infinite() || (v == 0.0 && nonzero_digits) || (v != 0.0 && v.abs() < f64::MIN_POSITIVE);
+    let range = v.is_infinite() || (v == 0.0 && nonzero_digits);
     (v, j, range)
 }
 
@@ -380,7 +470,7 @@ unsafe fn strtod_impl(s: *const u8, end: *mut *const u8, loc: *mut c_void) -> f6
         errno::set(ERANGE);
     }
     if !end.is_null() {
-        *end = s.add(n);
+        std::ptr::write_unaligned(end, s.add(n));
     }
     v
 }
@@ -402,7 +492,7 @@ unsafe fn wcstod_impl(s: *const u16, end: *mut *const u16, loc: *mut c_void) -> 
         errno::set(ERANGE);
     }
     if !end.is_null() {
-        *end = s.add(n);
+        std::ptr::write_unaligned(end, s.add(n));
     }
     v
 }
@@ -1427,6 +1517,111 @@ mod tests {
             assert_eq!(errno::get(), EILSEQ);
 
             assert!(!crate::ucrt::locale::setlocale(2, b"C\0".as_ptr()).is_null());
+        }
+    }
+
+    #[test]
+    fn strto_invalid_base_unaligned_and_hex_float_rounding() {
+        unsafe extern "win64" fn noop_invalid_param(
+            _e: *const u16,
+            _f: *const u16,
+            _file: *const u16,
+            _line: u32,
+            _r: usize,
+        ) {
+        }
+        unsafe {
+            let prev = crate::ucrt::runtime::_set_invalid_parameter_handler(
+                noop_invalid_param as *const () as usize,
+            );
+            // Invalid bases (1, -1, 37) must set *end = s, errno = EINVAL, and return 0.
+            let num = b"123\0";
+            for bad_base in [1, -1, 37] {
+                let mut end: *const u8 = std::ptr::null();
+                errno::set(0);
+                assert_eq!(strtol(num.as_ptr(), &mut end, bad_base), 0);
+                assert_eq!(end, num.as_ptr());
+                assert_eq!(errno::get(), EINVAL);
+
+                let mut uend: *const u8 = std::ptr::null();
+                errno::set(0);
+                assert_eq!(strtoul(num.as_ptr(), &mut uend, bad_base), 0);
+                assert_eq!(uend, num.as_ptr());
+                assert_eq!(errno::get(), EINVAL);
+            }
+            let _ = crate::ucrt::runtime::_set_invalid_parameter_handler(prev);
+
+            // Unaligned wide input & endptr must not panic on ARM64 / debug alignment checks.
+            let units: Vec<u16> = "  -0x2aZ\0".encode_utf16().collect();
+            let mut raw_w = vec![0xAAu8; units.len() * 2 + 3];
+            let odd_w = raw_w.as_mut_ptr().add(1) as *mut u16;
+            assert!(!odd_w.is_aligned());
+            for (i, &u) in units.iter().enumerate() {
+                odd_w.add(i).write_unaligned(u);
+            }
+            let mut raw_end = [0u8; 16];
+            let odd_end = raw_end.as_mut_ptr().add(3) as *mut *const u16;
+            assert!(!odd_end.is_aligned());
+            assert_eq!(wcstol(odd_w, odd_end, 0), -42);
+            assert_eq!(std::ptr::read_unaligned(odd_end), odd_w.add(7));
+
+            // Hex float zero with huge exponent must be +0.0/-0.0 (never NaN, no ERANGE).
+            errno::set(0);
+            let z = strtod(b"0x0p2000\0".as_ptr(), std::ptr::null_mut());
+            assert_eq!(z.to_bits(), 0.0f64.to_bits());
+            assert_eq!(errno::get(), 0);
+
+            errno::set(0);
+            let nz = strtod(b"-0x0.000p9999\0".as_ptr(), std::ptr::null_mut());
+            assert_eq!(nz.to_bits(), (-0.0f64).to_bits());
+            assert_eq!(errno::get(), 0);
+
+            // Leading fractional zeros in hex float must shift exponent accurately.
+            assert_eq!(strtod(b"0x0.001p0\0".as_ptr(), std::ptr::null_mut()), 1.0 / 4096.0);
+
+            // Trailing fractional zeros must not overflow mantissa or underflow to 0.
+            errno::set(0);
+            let min_norm = strtod(b"0x1.000000000000000000p-1022\0".as_ptr(), std::ptr::null_mut());
+            assert_eq!(min_norm.to_bits(), f64::MIN_POSITIVE.to_bits());
+            assert_eq!(errno::get(), 0);
+
+            // Exact IEEE-754 round-to-nearest-even with sticky bits beyond 60-bit mantissa.
+            let even_tie = strtod(
+                b"0x1.0000000000000800000000000p0\0".as_ptr(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(even_tie, 1.0);
+            let even_sticky = strtod(
+                b"0x1.0000000000000800000000001p0\0".as_ptr(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(even_sticky, 1.0 + f64::EPSILON);
+            let odd_tie = strtod(
+                b"0x1.0000000000001800000000000p0\0".as_ptr(),
+                std::ptr::null_mut(),
+            );
+            assert_eq!(odd_tie, 1.0 + 2.0 * f64::EPSILON);
+
+            // Non-zero subnormals must NOT set ERANGE; true underflow to 0.0 must set ERANGE.
+            errno::set(0);
+            let sub = strtod(b"0x1p-1074\0".as_ptr(), std::ptr::null_mut());
+            assert_eq!(sub.to_bits(), 1u64);
+            assert_eq!(errno::get(), 0);
+
+            errno::set(0);
+            let sub_dec = strtod(b"4.9406564584124654e-324\0".as_ptr(), std::ptr::null_mut());
+            assert_eq!(sub_dec.to_bits(), 1u64);
+            assert_eq!(errno::get(), 0);
+
+            errno::set(0);
+            let uf_hex = strtod(b"0x1p-1075\0".as_ptr(), std::ptr::null_mut());
+            assert_eq!(uf_hex, 0.0);
+            assert_eq!(errno::get(), ERANGE);
+
+            errno::set(0);
+            let uf_dec = strtod(b"1e-400\0".as_ptr(), std::ptr::null_mut());
+            assert_eq!(uf_dec, 0.0);
+            assert_eq!(errno::get(), ERANGE);
         }
     }
 }
