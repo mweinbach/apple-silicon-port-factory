@@ -3398,22 +3398,27 @@ mod tests {
     fn adjust_window_rect_styles_and_flash_window_ex_cross_thread() {
         let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
-            // AdjustWindowRectExForDpi: dpi=0 fails cleanly; menu & extended edges scale by DPI.
-            let mut r0 = RECT::new(0, 0, 400, 300);
-            assert_eq!(AdjustWindowRectExForDpi(&mut r0, ws::CAPTION, FALSE, 0, 0), FALSE);
-            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            crate::macos::display::with_test_displays(
+                crate::macos::display::build_displays(&[], 28.0, false),
+                || {
+                    // AdjustWindowRectExForDpi: dpi=0 fails cleanly; menu & extended edges scale by DPI.
+                    let mut r0 = RECT::new(0, 0, 400, 300);
+                    assert_eq!(AdjustWindowRectExForDpi(&mut r0, ws::CAPTION, FALSE, 0, 0), FALSE);
+                    assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
 
-            let mut r_menu = RECT::new(0, 0, 400, 300);
-            assert_eq!(AdjustWindowRectExForDpi(&mut r_menu, ws::CAPTION, TRUE, 0, 96), TRUE);
-            assert_eq!(r_menu, RECT::new(0, -(28 + 20), 400, 300));
+                    let mut r_menu = RECT::new(0, 0, 400, 300);
+                    assert_eq!(AdjustWindowRectExForDpi(&mut r_menu, ws::CAPTION, TRUE, 0, 96), TRUE);
+                    assert_eq!(r_menu, RECT::new(0, -(28 + 20), 400, 300));
 
-            let mut r_tool = RECT::new(0, 0, 400, 300);
-            assert_eq!(AdjustWindowRectExForDpi(&mut r_tool, ws::CAPTION, FALSE, ws::EX_TOOLWINDOW | ws::EX_CLIENTEDGE, 96), TRUE);
-            assert_eq!(r_tool, RECT::new(-2, -(22 + 2), 402, 302));
+                    let mut r_tool = RECT::new(0, 0, 400, 300);
+                    assert_eq!(AdjustWindowRectExForDpi(&mut r_tool, ws::CAPTION, FALSE, ws::EX_TOOLWINDOW | ws::EX_CLIENTEDGE, 96), TRUE);
+                    assert_eq!(r_tool, RECT::new(-2, -(22 + 2), 402, 302));
 
-            let mut r_border = RECT::new(10, 20, 110, 120);
-            assert_eq!(AdjustWindowRectExForDpi(&mut r_border, ws::BORDER, FALSE, ws::EX_STATICEDGE, 192), TRUE);
-            assert_eq!(r_border, RECT::new(10 - 4, 20 - 4, 110 + 4, 120 + 4));
+                    let mut r_border = RECT::new(10, 20, 110, 120);
+                    assert_eq!(AdjustWindowRectExForDpi(&mut r_border, ws::BORDER, FALSE, ws::EX_STATICEDGE, 192), TRUE);
+                    assert_eq!(r_border, RECT::new(10 - 4, 20 - 4, 110 + 4, 120 + 4));
+                },
+            );
 
             // FlashWindowEx validation + cross-thread non-blocking behavior (owner thread NOT pumping).
             assert_eq!(FlashWindowEx(std::ptr::null()), FALSE);

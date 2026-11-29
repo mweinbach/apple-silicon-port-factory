@@ -1357,8 +1357,34 @@ mod tests {
             );
             assert_eq!(NtClose(hsub), STATUS_SUCCESS);
 
-            // 3. \Registry\User\<SID>\... maps to HKCU seeded keys.
-            let user_w = to_wide_z("\\Registry\\User\\S-1-5-21-1000\\Software\\Valve\\Steam");
+            // 3. \Registry\User\<SID>\... maps to HKCU keys.
+            // Create a dedicated temporary key so this test does not rely on a pre-seeded
+            // HKCU\Software subtree (which earlier registry tests may wipe via RegDeleteTreeW).
+            let hkcu = 0xFFFF_FFFF_8000_0001usize as HANDLE;
+            let tmp_sub = format!("Software\\NtSyscallOpenKeyTest_{}", std::process::id());
+            let tmp_sub_w = to_wide_z(&tmp_sub);
+            let mut hcreated: HANDLE = std::ptr::null_mut();
+            let mut disp: u32 = 0;
+            assert_eq!(
+                crate::advapi32::RegCreateKeyExW(
+                    hkcu,
+                    tmp_sub_w.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    0x20006,
+                    std::ptr::null_mut(),
+                    &mut hcreated,
+                    &mut disp,
+                ),
+                crate::types::err::ERROR_SUCCESS
+            );
+            assert_eq!(
+                crate::advapi32::RegCloseKey(hcreated),
+                crate::types::err::ERROR_SUCCESS
+            );
+
+            let user_w = to_wide_z(&format!("\\Registry\\User\\S-1-5-21-1000\\{tmp_sub}"));
             let user_us = make_unicode(&user_w);
             let oa_user = make_oa(std::ptr::null_mut(), &user_us, 0);
             let mut huser: HANDLE = std::ptr::null_mut();
@@ -1374,6 +1400,10 @@ mod tests {
                 STATUS_SUCCESS
             );
             assert_eq!(NtClose(huser), STATUS_SUCCESS);
+            assert_eq!(
+                crate::advapi32::RegDeleteTreeW(hkcu, tmp_sub_w.as_ptr()),
+                crate::types::err::ERROR_SUCCESS
+            );
 
             // 4. Nonexistent key -> STATUS_OBJECT_NAME_NOT_FOUND.
             let miss_w = to_wide_z("\\Registry\\Machine\\Software\\NoSuchKey_987654");
