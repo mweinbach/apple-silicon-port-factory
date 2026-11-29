@@ -97,7 +97,7 @@ impl Drop for IeProxyClassFactory {
 type PClassFac = *mut ComObj<IeProxyClassFactory>;
 
 unsafe extern "win64" fn cf_qi(this: PClassFac, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_IClassFactory, IID_IPSFactoryBuffer])
+    qi_helper(this, riid, ppv, &[IID_IClassFactory])
 }
 
 unsafe extern "win64" fn cf_create_instance(
@@ -266,6 +266,29 @@ mod tests {
             assert!(proxy.is_null() && pv.is_null());
 
             com_call_release(psf);
+            assert_eq!(DllCanUnloadNow(), S_OK);
+        }
+    }
+
+    #[test]
+    fn class_factory_does_not_advertise_psfactory_buffer() {
+        unsafe {
+            let mut cf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&CLSID_PSFactoryBuffer, &IID_IClassFactory, &mut cf),
+                S_OK
+            );
+            let mut bad: *mut c_void = 0x1 as *mut c_void;
+            assert_eq!(
+                com_call_slot_raw(
+                    cf,
+                    0,
+                    &[&IID_IPSFactoryBuffer as *const Guid as u64, &mut bad as *mut _ as u64]
+                ),
+                Some(E_NOINTERFACE as u32 as u64)
+            );
+            assert!(bad.is_null());
+            com_call_release(cf);
             assert_eq!(DllCanUnloadNow(), S_OK);
         }
     }

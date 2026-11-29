@@ -7,7 +7,7 @@
 
 use crate::com::{
     com_add_ref, com_call_add_ref, com_release, guid, qi_helper, read_guid, register_vtable_once,
-    write_null_out, ComObj, Guid, IID_IClassFactory, IID_IDispatch,
+    write_null_out, ComObj, Guid, IID_IClassFactory, IID_IDispatch, IID_IUnknown,
 };
 use crate::misc::dispex::{DispatchExStore, ScriptVal};
 use crate::misc::jscript::{create_active_script_engine, ActiveScriptConfig};
@@ -504,20 +504,22 @@ impl<'a> VbsEval<'a> {
                 Some(VbsTok::Backslash) => {
                     self.bump();
                     let rhs = self.eval_unary()?;
+                    let a = lhs.as_f64() as i64;
                     let b = rhs.as_f64() as i64;
-                    if b == 0 {
-                        return Err("division by zero".to_string());
-                    }
-                    lhs = vbs_num(((lhs.as_f64() as i64) / b) as f64);
+                    let q = a
+                        .checked_div(b)
+                        .ok_or_else(|| "division overflow or by zero".to_string())?;
+                    lhs = vbs_num(q as f64);
                 }
                 Some(VbsTok::Ident(ref s)) if s.eq_ignore_ascii_case("mod") => {
                     self.bump();
                     let rhs = self.eval_unary()?;
+                    let a = lhs.as_f64() as i64;
                     let b = rhs.as_f64() as i64;
-                    if b == 0 {
-                        return Err("division by zero".to_string());
-                    }
-                    lhs = vbs_num(((lhs.as_f64() as i64) % b) as f64);
+                    let r = a
+                        .checked_rem(b)
+                        .ok_or_else(|| "modulo overflow or by zero".to_string())?;
+                    lhs = vbs_num(r as f64);
                 }
                 _ => break,
             }
@@ -594,9 +596,9 @@ impl<'a> VbsEval<'a> {
                             let s = args.first().map(vbs_str).unwrap_or_default();
                             let chars: Vec<char> = s.chars().collect();
                             let start1 = args.get(1).map(|v| v.as_f64().max(1.0) as usize).unwrap_or(1);
-                            let start = (start1 - 1).min(chars.len());
+                            let start = start1.saturating_sub(1).min(chars.len());
                             let len = args.get(2).map(|v| v.as_f64().max(0.0) as usize).unwrap_or(chars.len() - start);
-                            let end = (start + len).min(chars.len());
+                            let end = start.saturating_add(len).min(chars.len());
                             ScriptVal::Str(chars[start..end].iter().collect())
                         }
                         "cstr" => ScriptVal::Str(args.first().map(vbs_str).unwrap_or_default()),
@@ -1017,41 +1019,161 @@ struct RegExpState {
     multiline: bool,
 }
 
-struct RegExpInner {
+#[repr(C)]
+struct RegExpComObj {
+    regexp2_vtbl: *const usize,
+    regexp1_vtbl: *const usize,
+    refs: AtomicU32,
     state: Mutex<RegExpState>,
 }
 
-impl Drop for RegExpInner {
-    fn drop(&mut self) {
-        ACTIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+impl RegExpComObj {
+    unsafe fn from_regexp1(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
+        (p as *mut u8).sub(std::mem::size_of::<usize>()) as *mut Self
+    }
+    unsafe fn add_ref(this: *mut Self) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    unsafe fn release(this: *mut Self) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
+            drop(Box::from_raw(this));
+            ACTIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
+            0
+        } else {
+            prev - 1
+        }
+    }
+    unsafe fn query_interface(this: *mut Self, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        write_null_out(ppv);
+        if this.is_null() {
+            return E_INVALIDARG;
+        }
+        let Some(iid) = read_guid(riid) else {
+            return E_POINTER;
+        };
+        if iid == IID_IUnknown || iid == IID_IDispatch || iid == IID_IRegExp2 {
+            Self::add_ref(this);
+            std::ptr::write_unaligned(ppv, this as *mut c_void);
+            S_OK
+        } else if iid == IID_IRegExp {
+            Self::add_ref(this);
+            std::ptr::write_unaligned(
+                ppv,
+                std::ptr::addr_of_mut!((*this).regexp1_vtbl) as *mut c_void,
+            );
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
     }
 }
 
-type PRegExp = *mut ComObj<RegExpInner>;
+type PRegExp = *mut RegExpComObj;
 
 unsafe extern "win64" fn re_qi(this: PRegExp, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_IDispatch, IID_IRegExp, IID_IRegExp2])
+    RegExpComObj::query_interface(this, riid, ppv)
 }
-unsafe extern "win64" fn re_get_pattern(this: PRegExp, out: *mut *mut u16) -> HRESULT {
-    if this.is_null() || out.is_null() {
+unsafe extern "win64" fn re_add_ref(this: PRegExp) -> u32 {
+    RegExpComObj::add_ref(this)
+}
+unsafe extern "win64" fn re_release(this: PRegExp) -> u32 {
+    RegExpComObj::release(this)
+}
+unsafe extern "win64" fn re_get_type_info_count(this: PRegExp, pctinfo: *mut u32) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if pctinfo.is_null() {
         return E_POINTER;
     }
-    let s = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).pattern.clone();
+    std::ptr::write_unaligned(pctinfo, 0);
+    S_OK
+}
+unsafe extern "win64" fn re_get_type_info(
+    this: PRegExp,
+    _itinfo: u32,
+    _lcid: u32,
+    pptinfo: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(pptinfo);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    E_NOTIMPL
+}
+unsafe extern "win64" fn re_get_ids_of_names(
+    this: PRegExp,
+    _riid: *const Guid,
+    _names: *mut *mut u16,
+    cnames: u32,
+    _lcid: u32,
+    rgdispid: *mut i32,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if !rgdispid.is_null() {
+        for i in 0..cnames as usize {
+            std::ptr::write_unaligned(rgdispid.add(i), -1);
+        }
+    }
+    DISP_E_UNKNOWNNAME
+}
+unsafe extern "win64" fn re_invoke(
+    this: PRegExp,
+    _dispid: i32,
+    _riid: *const Guid,
+    _lcid: u32,
+    _flags: u16,
+    _dp: *mut c_void,
+    _res: *mut u8,
+    _ex: *mut c_void,
+    _ae: *mut u32,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    DISP_E_MEMBERNOTFOUND
+}
+unsafe extern "win64" fn re_get_pattern(this: PRegExp, out: *mut *mut u16) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let s = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).pattern.clone();
     write_bstr_out(out, &s)
 }
 unsafe extern "win64" fn re_put_pattern(this: PRegExp, pat: *const u16) -> HRESULT {
     if this.is_null() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).pattern =
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).pattern =
         if pat.is_null() { String::new() } else { from_wide(pat) };
     S_OK
 }
 unsafe extern "win64" fn re_get_icase(this: PRegExp, out: *mut i16) -> HRESULT {
-    if this.is_null() || out.is_null() {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
         return E_POINTER;
     }
-    let v = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).ignore_case;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).ignore_case;
     std::ptr::write_unaligned(out, if v { VARIANT_TRUE } else { VARIANT_FALSE });
     S_OK
 }
@@ -1059,14 +1181,17 @@ unsafe extern "win64" fn re_put_icase(this: PRegExp, v: i16) -> HRESULT {
     if this.is_null() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).ignore_case = v != 0;
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).ignore_case = v != 0;
     S_OK
 }
 unsafe extern "win64" fn re_get_global(this: PRegExp, out: *mut i16) -> HRESULT {
-    if this.is_null() || out.is_null() {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
         return E_POINTER;
     }
-    let v = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).global;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).global;
     std::ptr::write_unaligned(out, if v { VARIANT_TRUE } else { VARIANT_FALSE });
     S_OK
 }
@@ -1074,14 +1199,17 @@ unsafe extern "win64" fn re_put_global(this: PRegExp, v: i16) -> HRESULT {
     if this.is_null() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).global = v != 0;
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).global = v != 0;
     S_OK
 }
 unsafe extern "win64" fn re_get_multiline(this: PRegExp, out: *mut i16) -> HRESULT {
-    if this.is_null() || out.is_null() {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if out.is_null() {
         return E_POINTER;
     }
-    let v = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).multiline;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).multiline;
     std::ptr::write_unaligned(out, if v { VARIANT_TRUE } else { VARIANT_FALSE });
     S_OK
 }
@@ -1089,7 +1217,7 @@ unsafe extern "win64" fn re_put_multiline(this: PRegExp, v: i16) -> HRESULT {
     if this.is_null() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner()).multiline = v != 0;
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).multiline = v != 0;
     S_OK
 }
 unsafe extern "win64" fn re_execute(
@@ -1097,11 +1225,14 @@ unsafe extern "win64" fn re_execute(
     src: *const u16,
     pp_matches: *mut *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || pp_matches.is_null() {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if pp_matches.is_null() {
         return E_POINTER;
     }
     let (pat, icase, global) = {
-        let g = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        let g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
         (g.pattern.clone(), g.ignore_case, g.global)
     };
     let s = if src.is_null() { String::new() } else { from_wide(src) };
@@ -1112,11 +1243,14 @@ unsafe extern "win64" fn re_execute(
     S_OK
 }
 unsafe extern "win64" fn re_test(this: PRegExp, src: *const u16, pmatch: *mut i16) -> HRESULT {
-    if this.is_null() || pmatch.is_null() {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if pmatch.is_null() {
         return E_POINTER;
     }
     let (pat, icase) = {
-        let g = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        let g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
         (g.pattern.clone(), g.ignore_case)
     };
     let s = if src.is_null() { String::new() } else { from_wide(src) };
@@ -1124,19 +1258,20 @@ unsafe extern "win64" fn re_test(this: PRegExp, src: *const u16, pmatch: *mut i1
     std::ptr::write_unaligned(pmatch, if matched { VARIANT_TRUE } else { VARIANT_FALSE });
     S_OK
 }
-unsafe extern "win64" fn re_replace(
+unsafe fn re_replace_with_str(
     this: PRegExp,
     src: *const u16,
-    replace_var: *const u8,
+    rep: &str,
     pdest: *mut *mut u16,
 ) -> HRESULT {
-    if this.is_null() || pdest.is_null() {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if pdest.is_null() {
         return E_POINTER;
     }
-    let rep_val = ScriptVal::from_variant(replace_var);
-    let rep = vbs_str(&rep_val);
     let (pat, icase, global) = {
-        let g = ComObj::inner(this).state.lock().unwrap_or_else(|e| e.into_inner());
+        let g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
         (g.pattern.clone(), g.ignore_case, g.global)
     };
     let s = if src.is_null() { String::new() } else { from_wide(src) };
@@ -1151,7 +1286,7 @@ unsafe extern "win64" fn re_replace(
             for &ch in &chars[cursor..start] {
                 out.push(ch);
             }
-            out.push_str(&rep);
+            out.push_str(rep);
             cursor = end;
         }
     }
@@ -1160,29 +1295,158 @@ unsafe extern "win64" fn re_replace(
     }
     write_bstr_out(pdest, &out)
 }
+unsafe extern "win64" fn re_replace(
+    this: PRegExp,
+    src: *const u16,
+    replace_var: *const u8,
+    pdest: *mut *mut u16,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if pdest.is_null() {
+        return E_POINTER;
+    }
+    let rep_val = ScriptVal::from_variant(replace_var);
+    let rep = vbs_str(&rep_val);
+    re_replace_with_str(this, src, &rep, pdest)
+}
 
 fn regexp2_vtbl() -> *const usize {
     static VTBL: OnceLock<[usize; 18]> = OnceLock::new();
     register_vtable_once(&VTBL, || {
         [
-            re_qi as *const () as usize,                                      // 0
-            com_add_ref::<RegExpInner> as *const () as usize,                 // 1
-            com_release::<RegExpInner> as *const () as usize,                 // 2
-            disp_get_type_info_count::<RegExpInner> as *const () as usize,    // 3
-            disp_get_type_info::<RegExpInner> as *const () as usize,          // 4
-            disp_get_ids_of_names_none::<RegExpInner> as *const () as usize,  // 5
-            disp_invoke_none::<RegExpInner> as *const () as usize,            // 6
-            re_get_pattern as *const () as usize,                             // 7
-            re_put_pattern as *const () as usize,                             // 8
-            re_get_icase as *const () as usize,                               // 9
-            re_put_icase as *const () as usize,                               // 10
-            re_get_global as *const () as usize,                              // 11
-            re_put_global as *const () as usize,                              // 12
-            re_get_multiline as *const () as usize,                           // 13
-            re_put_multiline as *const () as usize,                           // 14
-            re_execute as *const () as usize,                                 // 15
-            re_test as *const () as usize,                                    // 16
-            re_replace as *const () as usize,                                 // 17
+            re_qi as *const () as usize,                  // 0
+            re_add_ref as *const () as usize,             // 1
+            re_release as *const () as usize,             // 2
+            re_get_type_info_count as *const () as usize, // 3
+            re_get_type_info as *const () as usize,       // 4
+            re_get_ids_of_names as *const () as usize,    // 5
+            re_invoke as *const () as usize,              // 6
+            re_get_pattern as *const () as usize,         // 7
+            re_put_pattern as *const () as usize,         // 8
+            re_get_icase as *const () as usize,           // 9
+            re_put_icase as *const () as usize,           // 10
+            re_get_global as *const () as usize,          // 11
+            re_put_global as *const () as usize,          // 12
+            re_get_multiline as *const () as usize,       // 13
+            re_put_multiline as *const () as usize,       // 14
+            re_execute as *const () as usize,             // 15
+            re_test as *const () as usize,                // 16
+            re_replace as *const () as usize,             // 17
+        ]
+    })
+}
+
+// Secondary IRegExp (1.0) vtable (16 slots, Wine 11.23 vbsregexp10.idl: no Multiline, Replace takes BSTR)
+unsafe extern "win64" fn re1_qi(p: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    RegExpComObj::query_interface(RegExpComObj::from_regexp1(p), riid, ppv)
+}
+unsafe extern "win64" fn re1_add_ref(p: *mut c_void) -> u32 {
+    RegExpComObj::add_ref(RegExpComObj::from_regexp1(p))
+}
+unsafe extern "win64" fn re1_release(p: *mut c_void) -> u32 {
+    RegExpComObj::release(RegExpComObj::from_regexp1(p))
+}
+unsafe extern "win64" fn re1_get_type_info_count(p: *mut c_void, pctinfo: *mut u32) -> HRESULT {
+    re_get_type_info_count(RegExpComObj::from_regexp1(p), pctinfo)
+}
+unsafe extern "win64" fn re1_get_type_info(
+    p: *mut c_void,
+    itinfo: u32,
+    lcid: u32,
+    pptinfo: *mut *mut c_void,
+) -> HRESULT {
+    re_get_type_info(RegExpComObj::from_regexp1(p), itinfo, lcid, pptinfo)
+}
+unsafe extern "win64" fn re1_get_ids_of_names(
+    p: *mut c_void,
+    riid: *const Guid,
+    names: *mut *mut u16,
+    cnames: u32,
+    lcid: u32,
+    rgdispid: *mut i32,
+) -> HRESULT {
+    re_get_ids_of_names(RegExpComObj::from_regexp1(p), riid, names, cnames, lcid, rgdispid)
+}
+unsafe extern "win64" fn re1_invoke(
+    p: *mut c_void,
+    dispid: i32,
+    riid: *const Guid,
+    lcid: u32,
+    flags: u16,
+    dp: *mut c_void,
+    res: *mut u8,
+    ex: *mut c_void,
+    ae: *mut u32,
+) -> HRESULT {
+    re_invoke(RegExpComObj::from_regexp1(p), dispid, riid, lcid, flags, dp, res, ex, ae)
+}
+unsafe extern "win64" fn re1_get_pattern(p: *mut c_void, out: *mut *mut u16) -> HRESULT {
+    re_get_pattern(RegExpComObj::from_regexp1(p), out)
+}
+unsafe extern "win64" fn re1_put_pattern(p: *mut c_void, pat: *const u16) -> HRESULT {
+    re_put_pattern(RegExpComObj::from_regexp1(p), pat)
+}
+unsafe extern "win64" fn re1_get_icase(p: *mut c_void, out: *mut i16) -> HRESULT {
+    re_get_icase(RegExpComObj::from_regexp1(p), out)
+}
+unsafe extern "win64" fn re1_put_icase(p: *mut c_void, v: i16) -> HRESULT {
+    re_put_icase(RegExpComObj::from_regexp1(p), v)
+}
+unsafe extern "win64" fn re1_get_global(p: *mut c_void, out: *mut i16) -> HRESULT {
+    re_get_global(RegExpComObj::from_regexp1(p), out)
+}
+unsafe extern "win64" fn re1_put_global(p: *mut c_void, v: i16) -> HRESULT {
+    re_put_global(RegExpComObj::from_regexp1(p), v)
+}
+unsafe extern "win64" fn re1_execute(
+    p: *mut c_void,
+    src: *const u16,
+    pp_matches: *mut *mut c_void,
+) -> HRESULT {
+    re_execute(RegExpComObj::from_regexp1(p), src, pp_matches)
+}
+unsafe extern "win64" fn re1_test(p: *mut c_void, src: *const u16, pmatch: *mut i16) -> HRESULT {
+    re_test(RegExpComObj::from_regexp1(p), src, pmatch)
+}
+unsafe extern "win64" fn re1_replace(
+    p: *mut c_void,
+    src: *const u16,
+    replace_bstr: *const u16,
+    pdest: *mut *mut u16,
+) -> HRESULT {
+    let this = RegExpComObj::from_regexp1(p);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if pdest.is_null() {
+        return E_POINTER;
+    }
+    let rep = if replace_bstr.is_null() { String::new() } else { from_wide(replace_bstr) };
+    re_replace_with_str(this, src, &rep, pdest)
+}
+
+fn regexp1_vtbl() -> *const usize {
+    static VTBL: OnceLock<[usize; 16]> = OnceLock::new();
+    register_vtable_once(&VTBL, || {
+        [
+            re1_qi as *const () as usize,                  // 0
+            re1_add_ref as *const () as usize,             // 1
+            re1_release as *const () as usize,             // 2
+            re1_get_type_info_count as *const () as usize, // 3
+            re1_get_type_info as *const () as usize,       // 4
+            re1_get_ids_of_names as *const () as usize,    // 5
+            re1_invoke as *const () as usize,              // 6
+            re1_get_pattern as *const () as usize,         // 7
+            re1_put_pattern as *const () as usize,         // 8
+            re1_get_icase as *const () as usize,           // 9
+            re1_put_icase as *const () as usize,           // 10
+            re1_get_global as *const () as usize,          // 11
+            re1_put_global as *const () as usize,          // 12
+            re1_execute as *const () as usize,             // 13
+            re1_test as *const () as usize,                // 14
+            re1_replace as *const () as usize,             // 15 (BSTR, BSTR, BSTR*)
         ]
     })
 }
@@ -1245,19 +1509,19 @@ unsafe extern "win64" fn cf_create_instance(
         ),
         VbsClass::RegExp => {
             ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
-            let obj = ComObj::new(
-                regexp2_vtbl(),
-                RegExpInner {
-                    state: Mutex::new(RegExpState {
-                        pattern: String::new(),
-                        ignore_case: false,
-                        global: false,
-                        multiline: false,
-                    }),
-                },
-            );
-            let hr = re_qi(obj, riid, ppv);
-            ComObj::release(obj);
+            let obj = Box::into_raw(Box::new(RegExpComObj {
+                regexp2_vtbl: regexp2_vtbl(),
+                regexp1_vtbl: regexp1_vtbl(),
+                refs: AtomicU32::new(1),
+                state: Mutex::new(RegExpState {
+                    pattern: String::new(),
+                    ignore_case: false,
+                    global: false,
+                    multiline: false,
+                }),
+            }));
+            let hr = RegExpComObj::query_interface(obj, riid, ppv);
+            RegExpComObj::release(obj);
             hr
         }
     }
@@ -1467,5 +1731,74 @@ mod tests {
             com_call_release(re);
             com_call_release(rcf);
         }
+    }
+
+    #[test]
+    fn regexp1_vtable_and_vbs_overflow_guards() {
+        unsafe {
+            // IRegExp (1.0) secondary vtable: slots 13=Execute, 14=Test, 15=Replace(BSTR, BSTR, BSTR*)
+            let mut rcf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DllGetClassObject(&CLSID_VBScriptRegExp, &IID_IClassFactory, &mut rcf), S_OK);
+            let mut re1: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(rcf, 3, 0, &IID_IRegExp as *const Guid as u64, &mut re1 as *mut _ as u64),
+                S_OK
+            );
+            let pat = alloc_bstr("[0-9]+");
+            assert_eq!(com_call_slot(re1, 8, pat as u64, 0, 0), S_OK); // put_Pattern
+            SysFreeString(pat);
+            assert_eq!(com_call_slot(re1, 12, VARIANT_TRUE as u16 as u64, 0, 0), S_OK); // put_Global
+
+            let sample = alloc_bstr("x10y20z");
+            let mut matched = 0i16;
+            assert_eq!(com_call_slot(re1, 14, sample as u64, &mut matched as *mut _ as u64, 0), S_OK); // Test
+            assert_eq!(matched, VARIANT_TRUE);
+
+            let mut mcol: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(re1, 13, sample as u64, &mut mcol as *mut _ as u64, 0), S_OK); // Execute
+            let mut cnt = 0i32;
+            assert_eq!(com_call_slot(mcol, 8, &mut cnt as *mut _ as u64, 0, 0), S_OK);
+            assert_eq!(cnt, 2);
+
+            let rep = alloc_bstr("#");
+            let mut replaced: *mut u16 = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(re1, 15, sample as u64, rep as u64, &mut replaced as *mut _ as u64),
+                S_OK
+            ); // Replace(BSTR, BSTR, BSTR*)
+            assert_eq!(from_wide(replaced), "x#y#z");
+            SysFreeString(replaced);
+            SysFreeString(rep);
+            SysFreeString(sample);
+
+            // QI from IRegExp to IRegExp2 sees the same pattern state
+            let mut re2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(re1, &IID_IRegExp2, &mut re2), S_OK);
+            let mut pat_out: *mut u16 = std::ptr::null_mut();
+            assert_eq!(com_call_slot(re2, 7, &mut pat_out as *mut _ as u64, 0, 0), S_OK);
+            assert_eq!(from_wide(pat_out), "[0-9]+");
+            SysFreeString(pat_out);
+
+            // Null `this` on secondary vtable returns E_INVALIDARG / 0
+            assert_eq!(re1_test(std::ptr::null_mut(), std::ptr::null(), &mut matched), E_INVALIDARG);
+            assert_eq!(re1_add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(re1_release(std::ptr::null_mut()), 0);
+
+            com_call_release(re2);
+            com_call_release(mcol);
+            com_call_release(re1);
+            com_call_release(rcf);
+        }
+
+        // Arithmetic overflow guards in VBScript evaluator (must not panic)
+        let store = Arc::new(Mutex::new(DispatchExStore::new(true)));
+        let mid_res =
+            eval_vbs_source("Mid(\"abc\", 2, 99999999999999999999999)", &store).expect("Mid saturates");
+        assert_eq!(vbs_str(&mid_res), "bc");
+        let mid_past =
+            eval_vbs_source("Mid(\"abc\", 99999999999999999999999, 10)", &store).expect("Mid past end");
+        assert_eq!(vbs_str(&mid_past), "");
+        assert!(eval_vbs_source("-9223372036854775808 \\ -1", &store).is_err());
+        assert!(eval_vbs_source("-9223372036854775808 Mod -1", &store).is_err());
     }
 }

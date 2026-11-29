@@ -121,6 +121,9 @@ struct PhotoHandlerObj {
 
 impl PhotoHandlerObj {
     unsafe fn from_init(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn add_ref(this: *mut Self) -> u32 {
@@ -239,6 +242,9 @@ unsafe extern "win64" fn init_with_stream(
         return E_INVALIDARG;
     }
     let this = PhotoHandlerObj::from_init(p);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     // Read header bytes from IStream outside Mutex!
     let mut new_pos = 0u64;
     let _ = com_call_slot(
@@ -260,7 +266,7 @@ unsafe extern "win64" fn init_with_stream(
     if hr < 0 {
         return hr;
     }
-    buf.truncate(got as usize);
+    buf.truncate((got as usize).min(buf.len()));
     let mut parsed = Vec::new();
     if let Some((w, h)) = probe_image_dimensions(&buf) {
         parsed.push((PROPERTYKEY { fmtid: FMTID_ImageProperties, pid: PID_IMAGE_HORIZONTAL_SIZE }, w));
@@ -443,6 +449,18 @@ mod tests {
             com_call_release(store);
             com_call_release(cf);
             assert_eq!(DllCanUnloadNow(), S_OK);
+        }
+    }
+
+    #[test]
+    fn init_with_stream_rejects_null_this() {
+        unsafe {
+            let mut out: *mut c_void = 0x1 as *mut c_void;
+            assert_eq!(init_qi(std::ptr::null_mut(), &IID_IUnknown, &mut out), E_INVALIDARG);
+            assert!(out.is_null());
+            assert_eq!(init_add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(init_release(std::ptr::null_mut()), 0);
+            assert_eq!(init_with_stream(std::ptr::null_mut(), std::ptr::null_mut(), 0), E_INVALIDARG);
         }
     }
 }

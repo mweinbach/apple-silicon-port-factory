@@ -161,6 +161,7 @@ enum JsValData {
     Function {
         native_cb: usize,
         cb_state: usize,
+        parsed_source: Option<String>,
         props: HashMap<usize, usize>,
     },
     ArrayBuffer {
@@ -954,7 +955,14 @@ pub unsafe extern "win64" fn JsPointerToString(
     let Some(cid) = current_ctx_id() else {
         return JsErrorNoCurrentContext;
     };
-    let mut utf16 = Vec::with_capacity(string_length + 1);
+    const MAX_JS_STRING_LEN: usize = 64 * 1024 * 1024;
+    let Some(cap) = string_length.checked_add(1) else {
+        return JsErrorInvalidArgument;
+    };
+    if string_length > MAX_JS_STRING_LEN {
+        return JsErrorInvalidArgument;
+    }
+    let mut utf16 = Vec::with_capacity(cap);
     for i in 0..string_length {
         utf16.push(std::ptr::read_unaligned(string_value.add(i)));
     }
@@ -1393,9 +1401,12 @@ pub unsafe extern "win64" fn JsCreateTypedArray(
     let Some(cid) = current_ctx_id() else {
         return JsErrorNoCurrentContext;
     };
+    let Some(total_bytes) = element_length.checked_mul(typed_array_elem_size(array_type)) else {
+        return JsErrorInvalidArgument;
+    };
     let mut rt = jsrt_state().lock().unwrap_or_else(|e| e.into_inner());
     let buffer_id = if base_array.is_null() {
-        let bytes = (element_length as usize) * (typed_array_elem_size(array_type) as usize);
+        let bytes = total_bytes as usize;
         let Some(bid) = rt.alloc_value(
             cid,
             JsValData::ArrayBuffer {
@@ -1442,6 +1453,9 @@ pub unsafe extern "win64" fn JsGetTypedArrayInfo(
             byte_offset: off,
             element_length,
         } => {
+            let Some(blen) = element_length.checked_mul(typed_array_elem_size(t)) else {
+                return JsErrorInvalidArgument;
+            };
             if !array_type.is_null() {
                 std::ptr::write_unaligned(array_type, t);
             }
@@ -1452,7 +1466,7 @@ pub unsafe extern "win64" fn JsGetTypedArrayInfo(
                 std::ptr::write_unaligned(byte_offset, off);
             }
             if !byte_length.is_null() {
-                std::ptr::write_unaligned(byte_length, element_length * typed_array_elem_size(t));
+                std::ptr::write_unaligned(byte_length, blen);
             }
             JsNoError
         }
@@ -1481,18 +1495,36 @@ pub unsafe extern "win64" fn JsGetTypedArrayStorage(
         _ => return JsErrorInvalidArgument,
     };
     let esz = typed_array_elem_size(t);
+    let Some(byte_len) = elen.checked_mul(esz) else {
+        return JsErrorInvalidArgument;
+    };
     let Some(buf_rec) = rt.values.get_mut(&bid) else {
         return JsErrorInvalidArgument;
     };
     match &mut buf_rec.data {
         JsValData::ArrayBuffer { data, external_ptr } => {
-            let ptr = if let Some((p, _)) = *external_ptr {
+            let ptr = if let Some((p, ext_len)) = *external_ptr {
+                if p == 0 {
+                    return JsErrorInvalidArgument;
+                }
+                let Some(end) = (off as u64).checked_add(byte_len as u64) else {
+                    return JsErrorInvalidArgument;
+                };
+                if end > ext_len as u64 {
+                    return JsErrorInvalidArgument;
+                }
                 (p as *mut u8).add(off as usize)
             } else {
-                data.as_mut_ptr().add((off as usize).min(data.len()))
+                let Some(end) = (off as usize).checked_add(byte_len as usize) else {
+                    return JsErrorInvalidArgument;
+                };
+                if end > data.len() {
+                    return JsErrorInvalidArgument;
+                }
+                data.as_mut_ptr().add(off as usize)
             };
             std::ptr::write_unaligned(buffer, ptr);
-            std::ptr::write_unaligned(buffer_length, elen * esz);
+            std::ptr::write_unaligned(buffer_length, byte_len);
             if !array_type.is_null() {
                 std::ptr::write_unaligned(array_type, t);
             }
@@ -1554,10 +1586,25 @@ pub unsafe extern "win64" fn JsGetDataViewStorage(
     };
     match &mut buf_rec.data {
         JsValData::ArrayBuffer { data, external_ptr } => {
-            let ptr = if let Some((p, _)) = *external_ptr {
+            let ptr = if let Some((p, ext_len)) = *external_ptr {
+                if p == 0 {
+                    return JsErrorInvalidArgument;
+                }
+                let Some(end) = (off as u64).checked_add(blen as u64) else {
+                    return JsErrorInvalidArgument;
+                };
+                if end > ext_len as u64 {
+                    return JsErrorInvalidArgument;
+                }
                 (p as *mut u8).add(off as usize)
             } else {
-                data.as_mut_ptr().add((off as usize).min(data.len()))
+                let Some(end) = (off as usize).checked_add(blen as usize) else {
+                    return JsErrorInvalidArgument;
+                };
+                if end > data.len() {
+                    return JsErrorInvalidArgument;
+                }
+                data.as_mut_ptr().add(off as usize)
             };
             std::ptr::write_unaligned(buffer, ptr);
             std::ptr::write_unaligned(buffer_length, blen);
@@ -2131,6 +2178,7 @@ pub unsafe extern "win64" fn JsCreateFunction(
         JsValData::Function {
             native_cb: native_fn as usize,
             cb_state: cb_state as usize,
+            parsed_source: None,
             props: HashMap::new(),
         },
     ) else {
@@ -2158,16 +2206,28 @@ pub unsafe extern "win64" fn JsCallFunction(
     let Some(cid) = current_ctx_id() else {
         return JsErrorNoCurrentContext;
     };
-    let (cb, state, undef) = {
+    let (cb, state, parsed_src, undef) = {
         let rt = jsrt_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(undef) = rt.contexts.get(&cid).map(|c| c.undefined_val) else {
             return JsErrorNoCurrentContext;
         };
         match rt.values.get(&(function as usize)).map(|r| &r.data) {
-            Some(JsValData::Function { native_cb, cb_state, .. }) => (*native_cb, *cb_state, undef),
+            Some(JsValData::Function {
+                native_cb,
+                cb_state,
+                parsed_source,
+                ..
+            }) => (*native_cb, *cb_state, parsed_source.clone(), undef),
             _ => return JsErrorInvalidArgument,
         }
     };
+    if cb == 0 {
+        return if let Some(src) = parsed_src {
+            eval_js_in_ctx(cid, &src, result)
+        } else {
+            JsErrorInvalidArgument
+        };
+    }
     // Call guest native callback outside the Mutex!
     let ret = crate::call_guest8(
         cb,
@@ -2196,6 +2256,9 @@ pub unsafe extern "win64" fn JsConstructObject(
     if result.is_null() {
         return JsErrorNullArgument;
     }
+    let Some(_cid) = current_ctx_id() else {
+        return JsErrorNoCurrentContext;
+    };
     let (cb, state) = {
         let rt = jsrt_state().lock().unwrap_or_else(|e| e.into_inner());
         match rt.values.get(&(function as usize)).map(|r| &r.data) {
@@ -2203,6 +2266,9 @@ pub unsafe extern "win64" fn JsConstructObject(
             _ => return JsErrorInvalidArgument,
         }
     };
+    if cb == 0 {
+        return JsErrorInvalidArgument;
+    }
     let ret = crate::call_guest8(
         cb,
         function as u64,
@@ -2316,18 +2382,7 @@ pub unsafe extern "win64" fn JsSetException(exception: JsValueRef) -> JsErrorCod
     JsNoError
 }
 
-pub unsafe extern "win64" fn JsRunScript(
-    script: LPCWSTR,
-    _source_context: usize,
-    _source_url: LPCWSTR,
-    result: *mut JsValueRef,
-) -> JsErrorCode {
-    if script.is_null() {
-        return JsErrorNullArgument;
-    }
-    let Some(cid) = current_ctx_id() else {
-        return JsErrorNoCurrentContext;
-    };
+unsafe fn eval_js_in_ctx(cid: usize, src: &str, result: *mut JsValueRef) -> JsErrorCode {
     let (store, disabled) = {
         let rt = jsrt_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(ctx) = rt.contexts.get(&cid) else {
@@ -2339,8 +2394,7 @@ pub unsafe extern "win64" fn JsRunScript(
     if disabled {
         return JsErrorInDisabledState;
     }
-    let src = from_wide(script);
-    match eval_js_source(&src, &store) {
+    match eval_js_source(src, &store) {
         Ok(sv) => {
             if !result.is_null() {
                 let mut rt = jsrt_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -2378,6 +2432,22 @@ pub unsafe extern "win64" fn JsRunScript(
     }
 }
 
+pub unsafe extern "win64" fn JsRunScript(
+    script: LPCWSTR,
+    _source_context: usize,
+    _source_url: LPCWSTR,
+    result: *mut JsValueRef,
+) -> JsErrorCode {
+    if script.is_null() {
+        return JsErrorNullArgument;
+    }
+    let Some(cid) = current_ctx_id() else {
+        return JsErrorNoCurrentContext;
+    };
+    let src = from_wide(script);
+    eval_js_in_ctx(cid, &src, result)
+}
+
 pub unsafe extern "win64" fn JsParseScript(
     script: LPCWSTR,
     _source_context: usize,
@@ -2390,12 +2460,14 @@ pub unsafe extern "win64" fn JsParseScript(
     let Some(cid) = current_ctx_id() else {
         return JsErrorNoCurrentContext;
     };
+    let src = from_wide(script);
     let mut rt = jsrt_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(id) = rt.alloc_value(
         cid,
         JsValData::Function {
             native_cb: 0,
             cb_state: 0,
+            parsed_source: Some(src),
             props: HashMap::new(),
         },
     ) else {
@@ -2726,6 +2798,95 @@ mod tests {
             com_call_release(parse);
             com_call_release(eng);
             com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn chakra_parsed_script_call_and_bounds_guards() {
+        unsafe {
+            let mut rt: JsRuntimeHandle = std::ptr::null_mut();
+            assert_eq!(JsCreateRuntime(0, std::ptr::null_mut(), &mut rt), JsNoError);
+            let mut ctx: JsContextRef = std::ptr::null_mut();
+            assert_eq!(JsCreateContext(rt, &mut ctx), JsNoError);
+            assert_eq!(JsSetCurrentContext(ctx), JsNoError);
+
+            // JsParseScript -> JsCallFunction evaluates parsed source safely (no null jump!)
+            let src = to_wide_z("6 * 7");
+            let mut fn_ref: JsValueRef = std::ptr::null_mut();
+            assert_eq!(JsParseScript(src.as_ptr(), 0, std::ptr::null(), &mut fn_ref), JsNoError);
+            let mut res: JsValueRef = std::ptr::null_mut();
+            assert_eq!(JsCallFunction(fn_ref, std::ptr::null_mut(), 0, &mut res), JsNoError);
+            let mut iv = 0i32;
+            assert_eq!(JsNumberToInt(res, &mut iv), JsNoError);
+            assert_eq!(iv, 42);
+
+            // JsConstructObject rejects parsed/null-callback functions instead of jumping to 0
+            let mut constructed: JsValueRef = std::ptr::null_mut();
+            assert_eq!(
+                JsConstructObject(fn_ref, std::ptr::null_mut(), 0, &mut constructed),
+                JsErrorInvalidArgument
+            );
+
+            // JsPointerToString rejects usize::MAX overflow without panicking
+            let dummy = [b'a' as u16, 0];
+            let mut sref: JsValueRef = std::ptr::null_mut();
+            assert_eq!(JsPointerToString(dummy.as_ptr(), usize::MAX, &mut sref), JsErrorInvalidArgument);
+
+            // External ArrayBuffer with null ptr or out-of-bounds TypedArray / DataView rejected
+            let mut null_ext: JsValueRef = std::ptr::null_mut();
+            assert_eq!(
+                JsCreateExternalArrayBuffer(
+                    std::ptr::null_mut(),
+                    16,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut null_ext,
+                ),
+                JsNoError
+            );
+            let mut ta_null: JsValueRef = std::ptr::null_mut();
+            assert_eq!(JsCreateTypedArray(5, null_ext, 0, 2, &mut ta_null), JsNoError);
+            let mut ptr_out: *mut u8 = std::ptr::null_mut();
+            let mut len_out = 0u32;
+            assert_eq!(
+                JsGetTypedArrayStorage(ta_null, &mut ptr_out, &mut len_out, std::ptr::null_mut(), std::ptr::null_mut()),
+                JsErrorInvalidArgument
+            );
+
+            let mut backing = [1u8, 2, 3, 4, 5, 6, 7, 8];
+            let mut ext: JsValueRef = std::ptr::null_mut();
+            assert_eq!(
+                JsCreateExternalArrayBuffer(
+                    backing.as_mut_ptr() as *mut c_void,
+                    backing.len() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut ext,
+                ),
+                JsNoError
+            );
+            // Overflow element_length * elem_size (Float64 = 8 bytes) rejected
+            let mut ta_ovf: JsValueRef = std::ptr::null_mut();
+            assert_eq!(JsCreateTypedArray(8, ext, 0, u32::MAX, &mut ta_ovf), JsErrorInvalidArgument);
+            // Out-of-bounds offset + byte_len rejected in TypedArray & DataView
+            let mut ta_oob: JsValueRef = std::ptr::null_mut();
+            assert_eq!(JsCreateTypedArray(5, ext, 4, 2, &mut ta_oob), JsNoError); // 4 + 8 > 8
+            assert_eq!(
+                JsGetTypedArrayStorage(ta_oob, &mut ptr_out, &mut len_out, std::ptr::null_mut(), std::ptr::null_mut()),
+                JsErrorInvalidArgument
+            );
+            let mut dv_oob: JsValueRef = std::ptr::null_mut();
+            assert_eq!(JsCreateDataView(ext, 4, 8, &mut dv_oob), JsNoError);
+            assert_eq!(JsGetDataViewStorage(dv_oob, &mut ptr_out, &mut len_out), JsErrorInvalidArgument);
+            // Valid in-bounds DataView succeeds
+            let mut dv_ok: JsValueRef = std::ptr::null_mut();
+            assert_eq!(JsCreateDataView(ext, 2, 4, &mut dv_ok), JsNoError);
+            assert_eq!(JsGetDataViewStorage(dv_ok, &mut ptr_out, &mut len_out), JsNoError);
+            assert_eq!(ptr_out, backing.as_mut_ptr().add(2));
+            assert_eq!(len_out, 4);
+
+            assert_eq!(JsSetCurrentContext(std::ptr::null_mut()), JsNoError);
+            assert_eq!(JsDisposeRuntime(rt), JsNoError);
         }
     }
 }

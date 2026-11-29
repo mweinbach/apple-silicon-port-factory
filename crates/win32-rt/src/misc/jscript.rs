@@ -747,12 +747,21 @@ pub(crate) struct ActiveScriptComObj {
 
 impl ActiveScriptComObj {
     unsafe fn from_parse(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn from_prop(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(2 * std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn from_safety(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(3 * std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn add_ref(this: *mut Self) -> u32 {
@@ -1091,6 +1100,9 @@ unsafe extern "win64" fn asp_release(p: *mut c_void) -> u32 {
 
 unsafe extern "win64" fn asp_init_new(p: *mut c_void) -> HRESULT {
     let this = ActiveScriptComObj::from_parse(p);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let (site, changed) = {
         let mut g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
         if g.script_state == SCRIPTSTATE_CLOSED {
@@ -1111,7 +1123,7 @@ unsafe extern "win64" fn asp_init_new(p: *mut c_void) -> HRESULT {
 }
 
 unsafe extern "win64" fn asp_add_scriptlet(
-    _p: *mut c_void,
+    p: *mut c_void,
     default_name: LPCWSTR,
     _code: LPCWSTR,
     _item_name: LPCWSTR,
@@ -1124,6 +1136,9 @@ unsafe extern "win64" fn asp_add_scriptlet(
     pbstr_name: *mut *mut u16,
     _excep: *mut c_void,
 ) -> HRESULT {
+    if p.is_null() {
+        return E_INVALIDARG;
+    }
     if !pbstr_name.is_null() {
         let name = if default_name.is_null() {
             "scriptlet".to_string()
@@ -1148,9 +1163,12 @@ unsafe extern "win64" fn asp_parse_script_text(
     pvar_result: *mut u8,
     _excep: *mut c_void,
 ) -> HRESULT {
-    let this = ActiveScriptComObj::from_parse(p);
     if !pvar_result.is_null() {
         VariantInit(pvar_result);
+    }
+    let this = ActiveScriptComObj::from_parse(p);
+    if this.is_null() {
+        return E_INVALIDARG;
     }
     if code.is_null() {
         return E_POINTER;
@@ -1224,10 +1242,13 @@ unsafe extern "win64" fn prop_get(
     _var_idx: *const u8,
     var_val: *mut u8,
 ) -> HRESULT {
+    let this = ActiveScriptComObj::from_prop(p);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     if var_val.is_null() {
         return E_POINTER;
     }
-    let this = ActiveScriptComObj::from_prop(p);
     let custom = (*this)
         .state
         .lock()
@@ -1258,6 +1279,9 @@ unsafe extern "win64" fn prop_set(
     var_val: *const u8,
 ) -> HRESULT {
     let this = ActiveScriptComObj::from_prop(p);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let val = ScriptVal::from_variant(var_val);
     let old = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).props.insert(dw_prop, val);
     drop(old);
@@ -1289,11 +1313,14 @@ unsafe extern "win64" fn safe_release(p: *mut c_void) -> u32 {
     ActiveScriptComObj::release(ActiveScriptComObj::from_safety(p))
 }
 unsafe extern "win64" fn safe_get(
-    _p: *mut c_void,
+    p: *mut c_void,
     _riid: *const Guid,
     psup: *mut u32,
     pen: *mut u32,
 ) -> HRESULT {
+    if p.is_null() {
+        return E_INVALIDARG;
+    }
     if !psup.is_null() {
         std::ptr::write_unaligned(psup, 0x3);
     }
@@ -1303,11 +1330,14 @@ unsafe extern "win64" fn safe_get(
     S_OK
 }
 unsafe extern "win64" fn safe_set(
-    _p: *mut c_void,
+    p: *mut c_void,
     _riid: *const Guid,
     _mask: u32,
     _en: u32,
 ) -> HRESULT {
+    if p.is_null() {
+        return E_INVALIDARG;
+    }
     S_OK
 }
 
@@ -1605,6 +1635,51 @@ mod tests {
             com_call_release(parse);
             com_call_release(script);
             com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn secondary_vtables_reject_null_this() {
+        unsafe {
+            let mut out: *mut c_void = 0x1 as *mut c_void;
+            assert_eq!(asp_qi(std::ptr::null_mut(), &IID_IUnknown, &mut out), E_INVALIDARG);
+            assert!(out.is_null());
+            assert_eq!(asp_add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(asp_release(std::ptr::null_mut()), 0);
+            assert_eq!(asp_init_new(std::ptr::null_mut()), E_INVALIDARG);
+            let code = to_wide_z("1 + 1");
+            assert_eq!(
+                asp_parse_script_text(
+                    std::ptr::null_mut(),
+                    code.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                E_INVALIDARG
+            );
+
+            let mut var = [0u8; 24];
+            assert_eq!(
+                prop_get(std::ptr::null_mut(), SCRIPTPROP_NAME, std::ptr::null(), var.as_mut_ptr()),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                prop_set(std::ptr::null_mut(), SCRIPTPROP_NAME, std::ptr::null(), var.as_ptr()),
+                E_INVALIDARG
+            );
+            out = 0x1 as *mut c_void;
+            assert_eq!(safe_qi(std::ptr::null_mut(), &IID_IUnknown, &mut out), E_INVALIDARG);
+            assert!(out.is_null());
+            assert_eq!(
+                safe_get(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
+                E_INVALIDARG
+            );
         }
     }
 }

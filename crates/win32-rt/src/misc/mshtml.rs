@@ -1516,9 +1516,15 @@ struct HtmlDocComObj {
 
 impl HtmlDocComObj {
     unsafe fn from_persist(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn from_safety(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(2 * std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn add_ref(this: *mut Self) -> u32 {
@@ -2255,37 +2261,55 @@ unsafe extern "win64" fn doc_ps_release(p: *mut c_void) -> u32 {
     HtmlDocComObj::release(HtmlDocComObj::from_persist(p))
 }
 unsafe extern "win64" fn doc_ps_get_class_id(p: *mut c_void, pclsid: *mut Guid) -> HRESULT {
+    let this = HtmlDocComObj::from_persist(p);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     if pclsid.is_null() {
         return E_POINTER;
     }
-    let this = HtmlDocComObj::from_persist(p);
     write_guid(pclsid, (*this).inner.clsid);
     S_OK
 }
-unsafe extern "win64" fn doc_ps_is_dirty(_p: *mut c_void) -> HRESULT {
+unsafe extern "win64" fn doc_ps_is_dirty(p: *mut c_void) -> HRESULT {
+    if p.is_null() {
+        return E_INVALIDARG;
+    }
     S_FALSE
 }
-unsafe extern "win64" fn doc_ps_load(_p: *mut c_void, _pstm: *mut c_void) -> HRESULT {
+unsafe extern "win64" fn doc_ps_load(p: *mut c_void, _pstm: *mut c_void) -> HRESULT {
+    if p.is_null() {
+        return E_INVALIDARG;
+    }
     S_OK
 }
 unsafe extern "win64" fn doc_ps_save(
-    _p: *mut c_void,
+    p: *mut c_void,
     _pstm: *mut c_void,
     _clear_dirty: BOOL,
 ) -> HRESULT {
+    if p.is_null() {
+        return E_INVALIDARG;
+    }
     S_OK
 }
 unsafe extern "win64" fn doc_ps_get_size_max(p: *mut c_void, pcb: *mut u64) -> HRESULT {
+    let this = HtmlDocComObj::from_persist(p);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     if pcb.is_null() {
         return E_POINTER;
     }
-    let this = HtmlDocComObj::from_persist(p);
     let len = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner()).html_content.len() as u64;
     std::ptr::write_unaligned(pcb, len);
     S_OK
 }
 unsafe extern "win64" fn doc_ps_init_new(p: *mut c_void) -> HRESULT {
     let this = HtmlDocComObj::from_persist(p);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let mut g = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
     g.html_content.clear();
     g.ready_state = "complete".to_string();
@@ -2320,11 +2344,14 @@ unsafe extern "win64" fn doc_os_release(p: *mut c_void) -> u32 {
     HtmlDocComObj::release(HtmlDocComObj::from_safety(p))
 }
 unsafe extern "win64" fn doc_os_get_safety(
-    _p: *mut c_void,
+    p: *mut c_void,
     _riid: *const Guid,
     pdw_supported: *mut u32,
     pdw_enabled: *mut u32,
 ) -> HRESULT {
+    if p.is_null() {
+        return E_INVALIDARG;
+    }
     if !pdw_supported.is_null() {
         std::ptr::write_unaligned(pdw_supported, 0x3);
     }
@@ -2334,11 +2361,14 @@ unsafe extern "win64" fn doc_os_get_safety(
     S_OK
 }
 unsafe extern "win64" fn doc_os_set_safety(
-    _p: *mut c_void,
+    p: *mut c_void,
     _riid: *const Guid,
     _mask: u32,
     _enabled: u32,
 ) -> HRESULT {
+    if p.is_null() {
+        return E_INVALIDARG;
+    }
     S_OK
 }
 
@@ -3039,6 +3069,32 @@ mod tests {
             com_call_release(win);
             com_call_release(doc);
             com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn secondary_vtables_reject_null_this() {
+        unsafe {
+            let mut out: *mut c_void = 0x1 as *mut c_void;
+            assert_eq!(doc_ps_qi(std::ptr::null_mut(), &IID_IUnknown, &mut out), E_INVALIDARG);
+            assert!(out.is_null());
+            assert_eq!(doc_ps_add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(doc_ps_release(std::ptr::null_mut()), 0);
+            let mut clsid = Guid::ZERO;
+            assert_eq!(doc_ps_get_class_id(std::ptr::null_mut(), &mut clsid), E_INVALIDARG);
+            let mut sz = 0u64;
+            assert_eq!(doc_ps_get_size_max(std::ptr::null_mut(), &mut sz), E_INVALIDARG);
+            assert_eq!(doc_ps_init_new(std::ptr::null_mut()), E_INVALIDARG);
+
+            out = 0x1 as *mut c_void;
+            assert_eq!(doc_os_qi(std::ptr::null_mut(), &IID_IUnknown, &mut out), E_INVALIDARG);
+            assert!(out.is_null());
+            assert_eq!(doc_os_add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(doc_os_release(std::ptr::null_mut()), 0);
+            assert_eq!(
+                doc_os_get_safety(std::ptr::null_mut(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut()),
+                E_INVALIDARG
+            );
         }
     }
 }

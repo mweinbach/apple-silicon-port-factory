@@ -94,8 +94,9 @@ unsafe fn read_all_from_istream(stream: *mut c_void, max_bytes: usize) -> Result
         if got == 0 {
             break;
         }
-        out.extend_from_slice(&chunk[..got as usize]);
-        if (got as usize) < (want as usize) {
+        let n = (got as usize).min(want as usize);
+        out.extend_from_slice(&chunk[..n]);
+        if n < (want as usize) {
             break;
         }
     }
@@ -449,6 +450,9 @@ unsafe extern "win64" fn enc_unsup_1(_this: PEnc, out: *mut *mut c_void) -> HRES
     write_null_out(out);
     WINCODEC_ERR_UNSUPPORTEDOPERATION
 }
+unsafe extern "win64" fn enc_unsup_in_ptr(_this: PEnc, _in_ptr: *mut c_void) -> HRESULT {
+    WINCODEC_ERR_UNSUPPORTEDOPERATION
+}
 unsafe extern "win64" fn enc_unsup_0(_this: PEnc) -> HRESULT {
     WINCODEC_ERR_UNSUPPORTEDOPERATION
 }
@@ -476,9 +480,9 @@ fn wmp_encoder_vtbl() -> *const usize {
             enc_get_container_format as *const () as usize,
             enc_unsup_1 as *const () as usize,        // GetEncoderInfo
             enc_unsup_2 as *const () as usize,        // SetColorContexts
-            enc_unsup_1 as *const () as usize,        // SetPalette
-            enc_unsup_1 as *const () as usize,        // SetThumbnail
-            enc_unsup_1 as *const () as usize,        // SetPreview
+            enc_unsup_in_ptr as *const () as usize,   // SetPalette
+            enc_unsup_in_ptr as *const () as usize,   // SetThumbnail
+            enc_unsup_in_ptr as *const () as usize,   // SetPreview
             enc_create_new_frame as *const () as usize,
             enc_unsup_0 as *const () as usize,        // Commit
             enc_unsup_1 as *const () as usize,        // GetMetadataQueryWriter
@@ -694,6 +698,34 @@ mod tests {
             com_call_release(stream);
             com_call_release(wic_fac);
             com_call_release(dec);
+            com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn wmp_encoder_set_input_ptrs_do_not_corrupt_caller_objects() {
+        unsafe {
+            let mut cf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DllGetClassObject(&CLSID_WICWmpEncoder, &IID_IClassFactory, &mut cf), S_OK);
+            let mut enc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(cf, 3, 0, &IID_IWICBitmapEncoder as *const Guid as u64, &mut enc as *mut _ as u64),
+                S_OK
+            );
+            // Sentinel object with non-zero "vtable pointer" in its first word.
+            let mut fake_com_obj: [usize; 2] = [0xDEAD_BEEF_CAFE_BABE, 1];
+            let obj_ptr = fake_com_obj.as_mut_ptr() as *mut c_void;
+            for slot in [7usize, 8, 9] {
+                assert_eq!(
+                    com_call_slot(enc, slot, obj_ptr as u64, 0, 0),
+                    WINCODEC_ERR_UNSUPPORTEDOPERATION
+                );
+                assert_eq!(
+                    fake_com_obj[0], 0xDEAD_BEEF_CAFE_BABE,
+                    "encoder slot {slot} must not overwrite input COM object vtable"
+                );
+            }
+            com_call_release(enc);
             com_call_release(cf);
         }
     }

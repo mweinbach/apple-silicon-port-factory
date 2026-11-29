@@ -354,11 +354,11 @@ impl DispatchExStore {
             .map(|m| m.value.clone())
     }
 
-    pub(crate) fn set_by_id(&mut self, dispid: i32, val: ScriptVal) -> Result<ScriptVal, ()> {
+    pub(crate) fn set_by_id(&mut self, dispid: i32, val: ScriptVal) -> Result<ScriptVal, ScriptVal> {
         if let Some(m) = self.members.iter_mut().find(|m| !m.deleted && m.dispid == dispid) {
             Ok(std::mem::replace(&mut m.value, val))
         } else {
-            Err(())
+            Err(val)
         }
     }
 
@@ -564,7 +564,10 @@ unsafe extern "win64" fn dex_invoke_ex(
                 drop(prev); // Release previous COM ref outside Mutex!
                 S_OK
             }
-            Err(()) => DISP_E_MEMBERNOTFOUND,
+            Err(unused) => {
+                drop(unused); // Release unused COM ref outside Mutex!
+                DISP_E_MEMBERNOTFOUND
+            }
         }
     } else if (flags & (DISPATCH_PROPERTYGET | DISPATCH_METHOD)) != 0 {
         let val = {
@@ -804,7 +807,7 @@ impl Drop for DispExClassFactory {
 type PCF = *mut ComObj<DispExClassFactory>;
 
 unsafe extern "win64" fn cf_qi(this: PCF, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_IClassFactory, IID_IPSFactoryBuffer])
+    qi_helper(this, riid, ppv, &[IID_IClassFactory])
 }
 
 unsafe extern "win64" fn cf_create_instance(
@@ -1029,6 +1032,43 @@ mod tests {
 
             com_call_release(dex);
             com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn class_factory_rejects_psfactory_qi_and_unknown_dispid_put_returns_err_val() {
+        unsafe {
+            // IClassFactory must not advertise IID_IPSFactoryBuffer directly.
+            let mut cf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&CLSID_PSFactoryBuffer, &IID_IClassFactory, &mut cf),
+                S_OK
+            );
+            let mut bad: *mut c_void = 0x1 as *mut c_void;
+            assert_eq!(
+                com_call_slot_raw(
+                    cf,
+                    0,
+                    &[&IID_IPSFactoryBuffer as *const Guid as u64, &mut bad as *mut _ as u64]
+                ),
+                Some(E_NOINTERFACE as u32 as u64)
+            );
+            assert!(bad.is_null());
+            com_call_release(cf);
+
+            // Direct DllGetClassObject for IID_IPSFactoryBuffer still succeeds.
+            let mut psf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&CLSID_PSFactoryBuffer, &IID_IPSFactoryBuffer, &mut psf),
+                S_OK
+            );
+            assert!(!psf.is_null());
+            com_call_release(psf);
+
+            // set_by_id returns Err(val) so callers drop COM refs outside the Mutex.
+            let mut store = DispatchExStore::new(false);
+            let res = store.set_by_id(9999, ScriptVal::Int(7));
+            assert!(matches!(res, Err(ScriptVal::Int(7))));
         }
     }
 }

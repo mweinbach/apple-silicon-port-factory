@@ -603,15 +603,27 @@ struct WmpComObj {
 
 impl WmpComObj {
     unsafe fn from_player(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn from_controls(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(2 * std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn from_settings(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(3 * std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn from_persist(p: *mut c_void) -> *mut Self {
+        if p.is_null() {
+            return std::ptr::null_mut();
+        }
         (p as *mut u8).sub(4 * std::mem::size_of::<usize>()) as *mut Self
     }
     unsafe fn add_ref(this: *mut Self) -> u32 {
@@ -807,12 +819,18 @@ unsafe extern "win64" fn p4_get_current_playlist(this: PWmp, out: *mut *mut c_vo
     }
     let fresh = new_wmp_playlist("");
     com_call_add_ref(fresh);
-    if let Some(cp) = ComPtr::from_raw(fresh).map(Arc::new) {
+    let unused = if let Some(cp) = ComPtr::from_raw(fresh).map(Arc::new) {
         let mut g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
         if g.current_playlist.is_none() {
             g.current_playlist = Some(cp);
+            None
+        } else {
+            Some(cp)
         }
-    }
+    } else {
+        None
+    };
+    drop(unused); // Release unused COM ref outside Mutex!
     std::ptr::write_unaligned(out, fresh);
     S_OK
 }
@@ -824,10 +842,10 @@ unsafe extern "win64" fn p4_put_current_playlist(this: PWmp, pl: *mut c_void) ->
         com_call_add_ref(pl);
         ComPtr::from_raw(pl).map(Arc::new)
     };
-    let old = std::mem::replace(
-        &mut (*this).state.lock().unwrap_or_else(|e| e.into_inner()).current_playlist,
-        new_pl,
-    );
+    let old = {
+        let mut g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut g.current_playlist, new_pl)
+    };
     drop(old);
     S_OK
 }
@@ -962,13 +980,19 @@ fn wmp_player4_vtbl() -> *const usize {
 macro_rules! p1_del {
     ($name:ident => $target:ident ($($a:ident : $t:ty),*)) => {
         unsafe extern "win64" fn $name(p: *mut c_void, $($a : $t),*) -> HRESULT {
-            $target(WmpComObj::from_player(p), $($a),*)
+            let this = WmpComObj::from_player(p);
+            if this.is_null() {
+                return E_INVALIDARG;
+            }
+            $target(this, $($a),*)
         }
     };
 }
+unsafe extern "win64" fn p1_qi(p: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    WmpComObj::query_interface(WmpComObj::from_player(p), riid, ppv)
+}
 unsafe extern "win64" fn p1_add_ref(p: *mut c_void) -> u32 { WmpComObj::add_ref(WmpComObj::from_player(p)) }
 unsafe extern "win64" fn p1_release(p: *mut c_void) -> u32 { WmpComObj::release(WmpComObj::from_player(p)) }
-p1_del!(p1_qi => p4_qi(r: *const Guid, ppv: *mut *mut c_void));
 p1_del!(p1_ti_cnt => p4_get_ti_count(pct: *mut u32));
 p1_del!(p1_ti => p4_get_ti(i: u32, l: u32, pp: *mut *mut c_void));
 p1_del!(p1_ids => p4_get_ids(r: *const Guid, n: *mut *mut u16, c: u32, l: u32, g: *mut i32));
@@ -1048,27 +1072,32 @@ unsafe extern "win64" fn ctrl_qi(p: *mut c_void, riid: *const Guid, ppv: *mut *m
 }
 unsafe extern "win64" fn ctrl_add_ref(p: *mut c_void) -> u32 { WmpComObj::add_ref(WmpComObj::from_controls(p)) }
 unsafe extern "win64" fn ctrl_release(p: *mut c_void) -> u32 { WmpComObj::release(WmpComObj::from_controls(p)) }
-unsafe extern "win64" fn ctrl_ti_cnt(_p: *mut c_void, pct: *mut u32) -> HRESULT {
+unsafe extern "win64" fn ctrl_ti_cnt(p: *mut c_void, pct: *mut u32) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
     if pct.is_null() { return E_POINTER; }
     std::ptr::write_unaligned(pct, 0);
     S_OK
 }
-unsafe extern "win64" fn ctrl_ti(_p: *mut c_void, _i: u32, _l: u32, pp: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn ctrl_ti(p: *mut c_void, _i: u32, _l: u32, pp: *mut *mut c_void) -> HRESULT {
     write_null_out(pp);
+    if p.is_null() { return E_INVALIDARG; }
     E_NOTIMPL
 }
-unsafe extern "win64" fn ctrl_ids(_p: *mut c_void, _r: *const Guid, _n: *mut *mut u16, c: u32, _l: u32, rg: *mut i32) -> HRESULT {
+unsafe extern "win64" fn ctrl_ids(p: *mut c_void, _r: *const Guid, _n: *mut *mut u16, c: u32, _l: u32, rg: *mut i32) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
     if !rg.is_null() {
         for i in 0..c as usize { std::ptr::write_unaligned(rg.add(i), -1); }
     }
     DISP_E_UNKNOWNNAME
 }
-unsafe extern "win64" fn ctrl_inv(_p: *mut c_void, _id: i32, _r: *const Guid, _l: u32, _f: u16, _dp: *mut c_void, _res: *mut u8, _ex: *mut c_void, _ae: *mut u32) -> HRESULT {
+unsafe extern "win64" fn ctrl_inv(p: *mut c_void, _id: i32, _r: *const Guid, _l: u32, _f: u16, _dp: *mut c_void, _res: *mut u8, _ex: *mut c_void, _ae: *mut u32) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
     DISP_E_MEMBERNOTFOUND
 }
 unsafe extern "win64" fn ctrl_is_available(p: *mut c_void, item: *const u16, out: *mut i16) -> HRESULT {
-    if out.is_null() { return E_POINTER; }
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
+    if out.is_null() { return E_POINTER; }
     let g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     let s = read_bstr_opt(item);
     let avail = match s.to_ascii_lowercase().as_str() {
@@ -1083,6 +1112,7 @@ unsafe extern "win64" fn ctrl_is_available(p: *mut c_void, item: *const u16, out
 }
 unsafe extern "win64" fn ctrl_play(p: *mut c_void) -> HRESULT {
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
     let mut g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     if g.open_state == WMPOS_MEDIA_OPEN {
         g.play_state = WMPPS_PLAYING;
@@ -1091,6 +1121,7 @@ unsafe extern "win64" fn ctrl_play(p: *mut c_void) -> HRESULT {
 }
 unsafe extern "win64" fn ctrl_stop(p: *mut c_void) -> HRESULT {
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
     let mut g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     g.play_state = WMPPS_STOPPED;
     g.current_position = 0.0;
@@ -1098,6 +1129,7 @@ unsafe extern "win64" fn ctrl_stop(p: *mut c_void) -> HRESULT {
 }
 unsafe extern "win64" fn ctrl_pause(p: *mut c_void) -> HRESULT {
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
     let mut g = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
     if g.play_state == WMPPS_PLAYING {
         g.play_state = WMPPS_PAUSED;
@@ -1106,26 +1138,29 @@ unsafe extern "win64" fn ctrl_pause(p: *mut c_void) -> HRESULT {
 }
 unsafe extern "win64" fn ctrl_ff(p: *mut c_void) -> HRESULT {
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
     (*this).state.lock().unwrap_or_else(|e| e.into_inner()).play_state = WMPPS_SCAN_FORWARD;
     S_OK
 }
 unsafe extern "win64" fn ctrl_fr(p: *mut c_void) -> HRESULT {
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
     (*this).state.lock().unwrap_or_else(|e| e.into_inner()).play_state = WMPPS_SCAN_REVERSE;
     S_OK
 }
 unsafe extern "win64" fn ctrl_get_pos(p: *mut c_void, out: *mut f64) -> HRESULT {
-    if out.is_null() { return E_POINTER; }
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
+    if out.is_null() { return E_POINTER; }
     let pos = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).current_position;
     std::ptr::write_unaligned(out, pos);
     S_OK
 }
 unsafe extern "win64" fn ctrl_put_pos_impl(p: *mut c_void, pos: f64) -> HRESULT {
-    if p.is_null() || pos < 0.0 || !pos.is_finite() {
+    let this = WmpComObj::from_controls(p);
+    if this.is_null() || pos < 0.0 || !pos.is_finite() {
         return E_INVALIDARG;
     }
-    let this = WmpComObj::from_controls(p);
     (*this).state.lock().unwrap_or_else(|e| e.into_inner()).current_position = pos;
     S_OK
 }
@@ -1133,30 +1168,41 @@ crate::win64_bridge!(fn ctrl_put_pos_impl(*mut c_void, f64) -> HRESULT);
 
 unsafe extern "win64" fn ctrl_get_pos_str(p: *mut c_void, out: *mut *mut u16) -> HRESULT {
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
     let pos = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).current_position;
     write_bstr_out(out, &format_mmss(pos))
 }
-unsafe extern "win64" fn ctrl_noop(_p: *mut c_void) -> HRESULT { S_OK }
+unsafe extern "win64" fn ctrl_noop(p: *mut c_void) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
+    S_OK
+}
 unsafe extern "win64" fn ctrl_get_item(p: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-    p4_get_current_media(WmpComObj::from_controls(p), out)
+    let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
+    p4_get_current_media(this, out)
 }
 unsafe extern "win64" fn ctrl_put_item(p: *mut c_void, med: *mut c_void) -> HRESULT {
-    p4_put_current_media(WmpComObj::from_controls(p), med)
+    let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
+    p4_put_current_media(this, med)
 }
 unsafe extern "win64" fn ctrl_get_marker(p: *mut c_void, out: *mut i32) -> HRESULT {
-    if out.is_null() { return E_POINTER; }
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
+    if out.is_null() { return E_POINTER; }
     let m = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).current_marker;
     std::ptr::write_unaligned(out, m);
     S_OK
 }
 unsafe extern "win64" fn ctrl_put_marker(p: *mut c_void, marker: i32) -> HRESULT {
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
     (*this).state.lock().unwrap_or_else(|e| e.into_inner()).current_marker = marker;
     S_OK
 }
 unsafe extern "win64" fn ctrl_play_item(p: *mut c_void, med: *mut c_void) -> HRESULT {
     let this = WmpComObj::from_controls(p);
+    if this.is_null() { return E_INVALIDARG; }
     let hr = p4_put_current_media(this, med);
     if hr == S_OK && !med.is_null() {
         (*this).state.lock().unwrap_or_else(|e| e.into_inner()).play_state = WMPPS_PLAYING;
@@ -1202,107 +1248,144 @@ unsafe extern "win64" fn set_qi(p: *mut c_void, riid: *const Guid, ppv: *mut *mu
 unsafe extern "win64" fn set_add_ref(p: *mut c_void) -> u32 { WmpComObj::add_ref(WmpComObj::from_settings(p)) }
 unsafe extern "win64" fn set_release(p: *mut c_void) -> u32 { WmpComObj::release(WmpComObj::from_settings(p)) }
 
-unsafe extern "win64" fn set_is_available(_p: *mut c_void, _item: *const u16, out: *mut i16) -> HRESULT {
+unsafe extern "win64" fn set_is_available(p: *mut c_void, _item: *const u16, out: *mut i16) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
     std::ptr::write_unaligned(out, VARIANT_TRUE);
     S_OK
 }
 unsafe extern "win64" fn set_get_auto_start(p: *mut c_void, out: *mut i16) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
-    let v = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).auto_start;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).auto_start;
     std::ptr::write_unaligned(out, if v { VARIANT_TRUE } else { VARIANT_FALSE });
     S_OK
 }
 unsafe extern "win64" fn set_put_auto_start(p: *mut c_void, v: i16) -> HRESULT {
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).auto_start = v != 0;
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).auto_start = v != 0;
     S_OK
 }
 unsafe extern "win64" fn set_get_base_url(p: *mut c_void, out: *mut *mut u16) -> HRESULT {
-    let s = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).base_url.clone();
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    let s = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).base_url.clone();
     write_bstr_out(out, &s)
 }
 unsafe extern "win64" fn set_put_base_url(p: *mut c_void, v: *const u16) -> HRESULT {
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).base_url = read_bstr_opt(v);
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).base_url = read_bstr_opt(v);
     S_OK
 }
 unsafe extern "win64" fn set_get_default_frame(p: *mut c_void, out: *mut *mut u16) -> HRESULT {
-    let s = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).default_frame.clone();
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    let s = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).default_frame.clone();
     write_bstr_out(out, &s)
 }
 unsafe extern "win64" fn set_put_default_frame(p: *mut c_void, v: *const u16) -> HRESULT {
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).default_frame = read_bstr_opt(v);
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).default_frame = read_bstr_opt(v);
     S_OK
 }
 unsafe extern "win64" fn set_get_invoke_urls(p: *mut c_void, out: *mut i16) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
-    let v = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).invoke_urls;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).invoke_urls;
     std::ptr::write_unaligned(out, if v { VARIANT_TRUE } else { VARIANT_FALSE });
     S_OK
 }
 unsafe extern "win64" fn set_put_invoke_urls(p: *mut c_void, v: i16) -> HRESULT {
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).invoke_urls = v != 0;
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).invoke_urls = v != 0;
     S_OK
 }
 unsafe extern "win64" fn set_get_mute(p: *mut c_void, out: *mut i16) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
-    let v = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).mute;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).mute;
     std::ptr::write_unaligned(out, if v { VARIANT_TRUE } else { VARIANT_FALSE });
     S_OK
 }
 unsafe extern "win64" fn set_put_mute(p: *mut c_void, v: i16) -> HRESULT {
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).mute = v != 0;
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).mute = v != 0;
     S_OK
 }
 unsafe extern "win64" fn set_get_play_count(p: *mut c_void, out: *mut i32) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
-    let v = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).play_count;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).play_count;
     std::ptr::write_unaligned(out, v);
     S_OK
 }
 unsafe extern "win64" fn set_put_play_count(p: *mut c_void, v: i32) -> HRESULT {
-    if v <= 0 { return E_INVALIDARG; }
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).play_count = v;
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() || v <= 0 { return E_INVALIDARG; }
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).play_count = v;
     S_OK
 }
 unsafe extern "win64" fn set_get_rate(p: *mut c_void, out: *mut f64) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
-    let v = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).rate;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).rate;
     std::ptr::write_unaligned(out, v);
     S_OK
 }
 unsafe extern "win64" fn set_put_rate_impl(p: *mut c_void, rate: f64) -> HRESULT {
-    if p.is_null() || rate <= 0.0 || !rate.is_finite() {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() || rate <= 0.0 || !rate.is_finite() {
         return E_INVALIDARG;
     }
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).rate = rate;
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).rate = rate;
     S_OK
 }
 crate::win64_bridge!(fn set_put_rate_impl(*mut c_void, f64) -> HRESULT);
 
 unsafe extern "win64" fn set_get_balance(p: *mut c_void, out: *mut i32) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
-    let v = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).balance;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).balance;
     std::ptr::write_unaligned(out, v);
     S_OK
 }
 unsafe extern "win64" fn set_put_balance(p: *mut c_void, v: i32) -> HRESULT {
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).balance = v.clamp(-100, 100);
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).balance = v.clamp(-100, 100);
     S_OK
 }
 unsafe extern "win64" fn set_get_volume(p: *mut c_void, out: *mut i32) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
-    let v = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).volume;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).volume;
     std::ptr::write_unaligned(out, v);
     S_OK
 }
 unsafe extern "win64" fn set_put_volume(p: *mut c_void, v: i32) -> HRESULT {
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).volume = v.clamp(0, 100);
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).volume = v.clamp(0, 100);
     S_OK
 }
 unsafe extern "win64" fn set_get_mode(p: *mut c_void, mode: *const u16, out: *mut i16) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
     let k = read_bstr_opt(mode);
-    let v = (*WmpComObj::from_settings(p))
+    let v = (*this)
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1314,8 +1397,10 @@ unsafe extern "win64" fn set_get_mode(p: *mut c_void, mode: *const u16, out: *mu
     S_OK
 }
 unsafe extern "win64" fn set_set_mode(p: *mut c_void, mode: *const u16, v: i16) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     let k = read_bstr_opt(mode);
-    (*WmpComObj::from_settings(p))
+    (*this)
         .state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1324,13 +1409,17 @@ unsafe extern "win64" fn set_set_mode(p: *mut c_void, mode: *const u16, v: i16) 
     S_OK
 }
 unsafe extern "win64" fn set_get_err_dialogs(p: *mut c_void, out: *mut i16) -> HRESULT {
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
-    let v = (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).enable_error_dialogs;
+    let v = (*this).state.lock().unwrap_or_else(|e| e.into_inner()).enable_error_dialogs;
     std::ptr::write_unaligned(out, if v { VARIANT_TRUE } else { VARIANT_FALSE });
     S_OK
 }
 unsafe extern "win64" fn set_put_err_dialogs(p: *mut c_void, v: i16) -> HRESULT {
-    (*WmpComObj::from_settings(p)).state.lock().unwrap_or_else(|e| e.into_inner()).enable_error_dialogs = v != 0;
+    let this = WmpComObj::from_settings(p);
+    if this.is_null() { return E_INVALIDARG; }
+    (*this).state.lock().unwrap_or_else(|e| e.into_inner()).enable_error_dialogs = v != 0;
     S_OK
 }
 
@@ -1378,20 +1467,34 @@ unsafe extern "win64" fn ps_qi(p: *mut c_void, riid: *const Guid, ppv: *mut *mut
 }
 unsafe extern "win64" fn ps_add_ref(p: *mut c_void) -> u32 { WmpComObj::add_ref(WmpComObj::from_persist(p)) }
 unsafe extern "win64" fn ps_release(p: *mut c_void) -> u32 { WmpComObj::release(WmpComObj::from_persist(p)) }
-unsafe extern "win64" fn ps_get_clsid(_p: *mut c_void, out: *mut Guid) -> HRESULT {
+unsafe extern "win64" fn ps_get_clsid(p: *mut c_void, out: *mut Guid) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
     if out.is_null() { return E_POINTER; }
     write_guid(out, CLSID_WindowsMediaPlayer);
     S_OK
 }
-unsafe extern "win64" fn ps_is_dirty(_p: *mut c_void) -> HRESULT { S_FALSE }
-unsafe extern "win64" fn ps_load(_p: *mut c_void, _s: *mut c_void) -> HRESULT { S_OK }
-unsafe extern "win64" fn ps_save(_p: *mut c_void, _s: *mut c_void, _c: BOOL) -> HRESULT { S_OK }
-unsafe extern "win64" fn ps_get_size_max(_p: *mut c_void, pcb: *mut u64) -> HRESULT {
+unsafe extern "win64" fn ps_is_dirty(p: *mut c_void) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
+    S_FALSE
+}
+unsafe extern "win64" fn ps_load(p: *mut c_void, _s: *mut c_void) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
+    S_OK
+}
+unsafe extern "win64" fn ps_save(p: *mut c_void, _s: *mut c_void, _c: BOOL) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
+    S_OK
+}
+unsafe extern "win64" fn ps_get_size_max(p: *mut c_void, pcb: *mut u64) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
     if pcb.is_null() { return E_POINTER; }
     std::ptr::write_unaligned(pcb, 0);
     S_OK
 }
-unsafe extern "win64" fn ps_init_new(_p: *mut c_void) -> HRESULT { S_OK }
+unsafe extern "win64" fn ps_init_new(p: *mut c_void) -> HRESULT {
+    if p.is_null() { return E_INVALIDARG; }
+    S_OK
+}
 
 fn wmp_persist_vtbl() -> *const usize {
     static VTBL: OnceLock<[usize; 9]> = OnceLock::new();
@@ -1614,6 +1717,50 @@ mod tests {
             com_call_release(settings);
             com_call_release(ctrl);
             com_call_release(p1);
+            com_call_release(p4);
+            com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn secondary_vtables_reject_null_this_and_playlist_creation() {
+        unsafe {
+            let mut out: *mut c_void = 0x1 as *mut c_void;
+            assert_eq!(p1_qi(std::ptr::null_mut(), &IID_IUnknown, &mut out), E_INVALIDARG);
+            assert!(out.is_null());
+            assert_eq!(p1_add_ref(std::ptr::null_mut()), 0);
+            assert_eq!(p1_release(std::ptr::null_mut()), 0);
+            assert_eq!(p1_close(std::ptr::null_mut()), E_INVALIDARG);
+
+            assert_eq!(ctrl_play(std::ptr::null_mut()), E_INVALIDARG);
+            let mut pos = 0.0f64;
+            assert_eq!(ctrl_get_pos(std::ptr::null_mut(), &mut pos), E_INVALIDARG);
+            assert_eq!(ctrl_put_pos_impl(std::ptr::null_mut(), 1.0), E_INVALIDARG);
+
+            let mut vol = 0i32;
+            assert_eq!(set_get_volume(std::ptr::null_mut(), &mut vol), E_INVALIDARG);
+            assert_eq!(set_put_volume(std::ptr::null_mut(), 50), E_INVALIDARG);
+            assert_eq!(set_put_rate_impl(std::ptr::null_mut(), 1.0), E_INVALIDARG);
+
+            let mut clsid = Guid::ZERO;
+            assert_eq!(ps_get_clsid(std::ptr::null_mut(), &mut clsid), E_INVALIDARG);
+            assert_eq!(ps_init_new(std::ptr::null_mut()), E_INVALIDARG);
+
+            // Verify get_currentPlaylist allocates and caches cleanly
+            let mut cf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DllGetClassObject(&CLSID_WindowsMediaPlayer, &IID_IClassFactory, &mut cf), S_OK);
+            let mut p4: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(cf, 3, 0, &IID_IWMPPlayer4 as *const Guid as u64, &mut p4 as *mut _ as u64),
+                S_OK
+            );
+            let mut pl1: *mut c_void = std::ptr::null_mut();
+            let mut pl2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(p4, 21, &mut pl1 as *mut _ as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(p4, 21, &mut pl2 as *mut _ as u64, 0, 0), S_OK);
+            assert_eq!(pl1, pl2);
+            com_call_release(pl2);
+            com_call_release(pl1);
             com_call_release(p4);
             com_call_release(cf);
         }
