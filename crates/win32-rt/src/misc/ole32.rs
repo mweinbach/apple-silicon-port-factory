@@ -348,6 +348,89 @@ fn find_registered_class_object(clsid: &[u8; 16], ctx: u32) -> Option<Arc<crate:
         .map(|e| Arc::clone(&e.punk))
 }
 
+unsafe fn try_builtin_dll_get_class_object(
+    rclsid: *const u8,
+    riid: *const u8,
+    out: *mut *mut c_void,
+) -> Option<HRESULT> {
+    if rclsid.is_null() || riid.is_null() || out.is_null() {
+        return None;
+    }
+    type ByteServer = unsafe extern "win64" fn(*const u8, *const u8, *mut *mut c_void) -> HRESULT;
+    const BYTE_SERVERS: &[ByteServer] = &[
+        super::propsys::DllGetClassObject,
+        super::urlmon::DllGetClassObject,
+        super::quartz::DllGetClassObject,
+        super::devenum::DllGetClassObject,
+        super::qcap::DllGetClassObject,
+        super::qedit::DllGetClassObject,
+        super::qasf::DllGetClassObject,
+        super::qdvd::DllGetClassObject,
+        super::amstream::DllGetClassObject,
+    ];
+    for &get_co in BYTE_SERVERS {
+        let hr = get_co(rclsid, riid, out);
+        if hr != CLASS_E_CLASSNOTAVAILABLE {
+            return Some(hr);
+        }
+    }
+
+    let clsid_g = crate::com::read_guid_from_bytes(rclsid)?;
+    let iid_g = crate::com::read_guid_from_bytes(riid)?;
+    type GuidServer = unsafe extern "win64" fn(
+        *const crate::com::Guid,
+        *const crate::com::Guid,
+        *mut *mut c_void,
+    ) -> HRESULT;
+    const GUID_SERVERS: &[GuidServer] = &[
+        super::oleacc::DllGetClassObject,
+        super::uiautomationcore::DllGetClassObject,
+        super::ddraw::DllGetClassObject,
+        super::ddrawex::DllGetClassObject,
+        super::d3drm::DllGetClassObject,
+        super::d3dxof::DllGetClassObject,
+        super::dxdiagn::DllGetClassObject,
+        super::dinput::DllGetClassObject,
+        super::directmanipulation::DllGetClassObject,
+        super::mfmediaengine::DllGetClassObject,
+        super::mfasfsrcsnk::DllGetClassObject,
+        super::mfmp4srcsnk::DllGetClassObject,
+        super::mfsrcsnk::DllGetClassObject,
+        super::msauddecmft::DllGetClassObject,
+        super::msmpeg2vdec::DllGetClassObject,
+        super::wmvdecod::DllGetClassObject,
+        super::dsdmo::DllGetClassObject,
+        super::resampledmo::DllGetClassObject,
+        super::xactengine3_7::DllGetClassObject,
+        super::sapi::DllGetClassObject,
+        super::dmusic::DllGetClassObject,
+        super::dmsynth::DllGetClassObject,
+        super::dmime::DllGetClassObject,
+        super::dmloader::DllGetClassObject,
+        super::dmband::DllGetClassObject,
+        super::dmcompos::DllGetClassObject,
+        super::dmscript::DllGetClassObject,
+        super::dmstyle::DllGetClassObject,
+        super::dswave::DllGetClassObject,
+        super::dplayx::DllGetClassObject,
+        super::dpnet::DllGetClassObject,
+        super::dpnhpast::DllGetClassObject,
+        super::dpnhupnp::DllGetClassObject,
+        super::dpvoice::DllGetClassObject,
+        super::mp3dmod::DllGetClassObject,
+        super::wmadmod::DllGetClassObject,
+        super::colorcnv::DllGetClassObject,
+        super::vidreszr::DllGetClassObject,
+    ];
+    for &get_co in GUID_SERVERS {
+        let hr = get_co(&clsid_g, &iid_g, out);
+        if hr != CLASS_E_CLASSNOTAVAILABLE {
+            return Some(hr);
+        }
+    }
+    None
+}
+
 unsafe fn try_inproc_dll_get_class_object(
     clsid: &[u8; 16],
     ctx: u32,
@@ -492,6 +575,35 @@ pub unsafe extern "win64" fn CoCreateInstance(
             return hr;
         }
         if let Some(hr) = super::xapofx1_5::create_instance(&c, &i, outer, out) {
+            return hr;
+        }
+        if c == super::wintypes::CLSID_CorMetaDataDispenser
+            || c == super::wintypes::CLSID_CorMetaDataDispenserRuntime
+        {
+            if !outer.is_null() {
+                return CLASS_E_NOAGGREGATION;
+            }
+            return super::wintypes::MetaDataGetDispenser(clsid, iid, out);
+        }
+    }
+    // 3b. Built-in in-process COM server DLLs exposing DllGetClassObject.
+    {
+        let mut cf_ptr: *mut c_void = std::ptr::null_mut();
+        if let Some(ghr) = try_builtin_dll_get_class_object(
+            clsid,
+            IID_ICLASSFACTORY_BYTES.as_ptr(),
+            &mut cf_ptr,
+        ) {
+            if ghr < 0 || cf_ptr.is_null() {
+                return if ghr < 0 { ghr } else { CLASS_E_CLASSNOTAVAILABLE };
+            }
+            let hr = crate::com::com_invoke_hresult(
+                cf_ptr,
+                &crate::com::IID_IClassFactory,
+                3,
+                &[outer as u64, iid as u64, out as u64],
+            );
+            com_call_release(cf_ptr);
             return hr;
         }
     }
@@ -1100,6 +1212,8 @@ unsafe fn is_registered_com_class(clsid: &[u8; 16]) -> bool {
     if clsid_g == crate::com::CLSID_ShellItem
         || super::windowscodecs::is_wic_clsid(&clsid_g)
         || super::xapofx1_5::is_xapofx_com_clsid(&clsid_g)
+        || clsid_g == super::wintypes::CLSID_CorMetaDataDispenser
+        || clsid_g == super::wintypes::CLSID_CorMetaDataDispenserRuntime
     {
         return true;
     }
@@ -1150,6 +1264,10 @@ pub unsafe extern "win64" fn CoGetClassObject(
         }));
         std::ptr::write_unaligned(out, factory as *mut c_void);
         return S_OK;
+    }
+    // 2b. Built-in in-process COM server DLLs exposing DllGetClassObject.
+    if let Some(hr) = try_builtin_dll_get_class_object(rclsid, riid, out) {
+        return hr;
     }
     // 3. Registered in-proc server DLL exporting DllGetClassObject.
     if let Some(hr) = try_inproc_dll_get_class_object(&clsid, ctx, riid, out) {
@@ -4404,7 +4522,29 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
         return com_call_qi(f.as_ptr(), iid, factory);
     }
 
-    // 2. Real built-in Rust WinRT Foundation classes.
+    // 2. Real built-in Rust WinRT Foundation & Graphics Capture classes.
+    if let Some(hr) = super::wintypes::try_get_activation_factory(
+        &class_name,
+        iid as *const crate::com::Guid,
+        factory,
+    ) {
+        return hr;
+    }
+    if class_name.starts_with("Windows.Graphics.Capture.") {
+        let mut act_factory: *mut c_void = std::ptr::null_mut();
+        let hr = super::graphicscapture::DllGetActivationFactory(
+            activatable_class_id,
+            &mut act_factory,
+        );
+        if hr != CLASS_E_CLASSNOTAVAILABLE {
+            if hr < 0 || act_factory.is_null() {
+                return if hr < 0 { hr } else { REGDB_E_CLASSNOTREG };
+            }
+            let qhr = com_call_qi(act_factory, iid, factory);
+            com_call_release(act_factory);
+            return qhr;
+        }
+    }
     match class_name.as_str() {
         "Windows.Foundation.PropertyValue" => {
             create_property_value_factory(iid as *const crate::com::Guid, factory)
@@ -6821,6 +6961,149 @@ mod tests {
                 assert!(!cf.is_null());
                 com_call_release(cf);
             }
+        }
+    }
+
+    #[test]
+    fn wave2_com_clsids_winrt_and_d3d12_get_interface() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            // Representative CLSIDs from every Wave 2 COM server batch.
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_CorMetaDataDispenser", crate::misc::wintypes::CLSID_CorMetaDataDispenser.to_bytes()),
+                ("CLSID_InMemoryPropertyStore", crate::com::guid("9a02e012-6303-4e1e-b9a1-630f802592c5").to_bytes()),
+                ("CLSID_PropertySystem", crate::com::guid("b8967f85-58ae-4f46-9fb2-5d7904798f4b").to_bytes()),
+                ("CLSID_StdURLMoniker", crate::com::guid("79eac9e0-baf9-11ce-8c82-00aa004ba90b").to_bytes()),
+                ("CLSID_CAccPropServices", crate::com::guid("b5f8350b-0548-48b1-a6ee-88bd00b4a5e7").to_bytes()),
+                ("CLSID_CUIAutomation", crate::com::guid("ff48dba4-60ef-4201-aa87-54103eef594e").to_bytes()),
+                ("CLSID_DirectDraw7", crate::com::guid("3c305196-50db-11d3-9cfe-00c04fd930c5").to_bytes()),
+                ("CLSID_DirectDrawFactory", crate::com::guid("4fd2a832-86c8-11d0-8fca-00c04fd9189d").to_bytes()),
+                ("CLSID_CDirect3DRM", crate::misc::d3drm::CLSID_CDirect3DRM.to_bytes()),
+                ("CLSID_CDirectXFile", crate::com::guid("4516ec43-8f20-11d0-9b6d-0000c0781bc3").to_bytes()),
+                ("CLSID_DxDiagProvider", crate::com::guid("a65b8071-3bfe-4213-9a5b-491da4461ca7").to_bytes()),
+                ("CLSID_DirectInput", crate::com::guid("25e609e0-b259-11cf-bfc7-444553540000").to_bytes()),
+                ("CLSID_DirectManipulationManager", crate::com::guid("54e211b6-3650-4f75-8334-fa359598e1c5").to_bytes()),
+                ("CLSID_FilterGraph", crate::com::guid("e436ebb3-524f-11ce-9f53-0020af0ba770").to_bytes()),
+                ("CLSID_SystemDeviceEnum", crate::com::guid("62be5d10-60eb-11d0-bd3b-00a0c911ce86").to_bytes()),
+                ("CLSID_CaptureGraphBuilder2", crate::com::guid("bf87b6e1-8c27-11d0-b3f0-00aa003761c5").to_bytes()),
+                ("CLSID_SampleGrabber", crate::com::guid("c1f400a0-3f08-11d3-9f0b-006008039e37").to_bytes()),
+                ("CLSID_DMOWrapperFilter", crate::com::guid("94297043-bd82-4dfd-b0de-8177739c6d20").to_bytes()),
+                ("CLSID_DvdGraphBuilder", crate::com::guid("fcc152b7-f372-11d0-8e00-00c04fd7c08b").to_bytes()),
+                ("CLSID_AMMultiMediaStream", crate::com::guid("49c47ce5-9ba4-11d0-8212-00c04fc32c45").to_bytes()),
+                ("CLSID_MFMediaEngineClassFactory", crate::com::guid("b44392da-499b-446b-a4cb-005fead0e6d5").to_bytes()),
+                ("CLSID_AsfByteStreamPlugin", crate::com::guid("41457294-644c-4298-a28a-bd69f2c0cf3b").to_bytes()),
+                ("CLSID_MPEG4ByteStreamHandlerPlugin", crate::com::guid("271c3902-6095-4c45-a22f-20091816ee9e").to_bytes()),
+                ("CLSID_AVIByteStreamPlugin", crate::misc::mfsrcsnk::CLSID_AVIByteStreamPlugin.to_bytes()),
+                ("CLSID_MSAACDecMFT", crate::com::guid("32d186a7-218f-4c75-8876-dd77273a8999").to_bytes()),
+                ("CLSID_MSH264DecoderMFT", crate::com::guid("62ce7e72-4c71-4d20-b15d-452831a87d9d").to_bytes()),
+                ("CLSID_WMVDecoderMFT", crate::com::guid("82d353df-90bd-4382-8bc2-3f6192b76e34").to_bytes()),
+                ("GUID_DSFX_STANDARD_CHORUS", crate::com::guid("efe6629c-81f7-4281-bd91-c9d604a95af6").to_bytes()),
+                ("CLSID_CResamplerMediaObject", crate::com::guid("f447b69e-1884-4a7e-8055-346f74d6edb3").to_bytes()),
+                ("CLSID_XACTEngine37", crate::com::guid("bcc782bc-6492-4c22-8c35-f5d72fe73c6e").to_bytes()),
+                ("CLSID_SpVoice", crate::com::guid("96749377-3391-11d2-9ee3-00c04f797396").to_bytes()),
+                ("CLSID_DirectMusic", crate::com::guid("636b9f10-0c7d-11d1-95b2-0020afdc7421").to_bytes()),
+                ("CLSID_DirectMusicSynth", crate::com::guid("58c2b4d0-46e7-11d1-89ac-00a0c9054129").to_bytes()),
+                ("CLSID_DirectMusicPerformance", crate::com::guid("d2ac2881-b39b-11d1-8704-00600893b1bd").to_bytes()),
+                ("CLSID_DirectMusicLoader", crate::com::guid("d2ac2892-b39b-11d1-8704-00600893b1bd").to_bytes()),
+                ("CLSID_DirectMusicBand", crate::com::guid("79ba9e00-b6ee-11d1-86be-00c04fbf8fef").to_bytes()),
+                ("CLSID_DirectMusicComposer", crate::com::guid("d2ac2890-b39b-11d1-8704-00600893b1bd").to_bytes()),
+                ("CLSID_DirectMusicScript", crate::com::guid("810b5013-e88d-11d2-8bc1-00600893b1b6").to_bytes()),
+                ("CLSID_DirectMusicStyle", crate::com::guid("d2ac288a-b39b-11d1-8704-00600893b1bd").to_bytes()),
+                ("CLSID_DirectSoundWave", crate::com::guid("8a667154-f9cb-11d2-ad8a-0060b0575abc").to_bytes()),
+                ("CLSID_DirectPlay", crate::com::guid("d1eb6d20-8923-11d0-9d97-00a0c90a43cb").to_bytes()),
+                ("CLSID_DirectPlay8Peer", crate::com::guid("286f484d-375e-4458-a272-b138e2f80a6a").to_bytes()),
+                ("CLSID_DirectPlayNATHelpPAST", crate::com::guid("963ab779-16a1-477c-a36d-cb5e711938f7").to_bytes()),
+                ("CLSID_DirectPlayNATHelpUPnP", crate::com::guid("b9c2e9c4-68c1-4d42-a7a1-e76a26982ad6").to_bytes()),
+                ("CLSID_DirectPlayVoiceClient", crate::com::guid("b9f3eb85-b781-4ac1-8d90-93a05ee37d7d").to_bytes()),
+                ("CLSID_CMP3DecMediaObject", crate::com::guid("bbeea841-0a63-4f52-a7ab-a9b3a84ed38a").to_bytes()),
+                ("CLSID_CWMADecMediaObject", crate::com::guid("2eeb4adf-4578-4d10-bca7-bb955f56320a").to_bytes()),
+                ("CLSID_CColorConvertDMO", crate::com::guid("98230571-0087-4204-b020-3282538e57d3").to_bytes()),
+                ("CLSID_CResizerDMO", crate::com::guid("1ea1ea14-48f4-4054-ad1a-e8aee10ac805").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+
+            // Unknown CLSID still returns REGDB_E_CLASSNOTREG cleanly.
+            let bogus = crate::com::guid("deadbeef-0000-0000-0000-000000000001").to_bytes();
+            let mut out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                CoCreateInstance(bogus.as_ptr(), std::ptr::null_mut(), CLSCTX_INPROC_SERVER, iid_unk.as_ptr(), &mut out),
+                REGDB_E_CLASSNOTREG
+            );
+            assert_eq!(
+                CoGetClassObject(bogus.as_ptr(), CLSCTX_INPROC_SERVER, std::ptr::null_mut(), IID_ICLASSFACTORY_BYTES.as_ptr(), &mut out),
+                REGDB_E_CLASSNOTREG
+            );
+
+            // WinRT activation factories wired into ole32::RoGetActivationFactory (and combase).
+            let iid_af = crate::com::IID_IActivationFactory.to_bytes();
+            for class_name in [
+                "Windows.Foundation.Metadata.ApiInformation",
+                "Windows.Graphics.Capture.GraphicsCaptureSession",
+                "Windows.Graphics.Capture.Direct3D11CaptureFramePool",
+                "Windows.Graphics.Capture.GraphicsCaptureItem",
+            ] {
+                let units: Vec<u16> = class_name.encode_utf16().collect();
+                let mut hstr: usize = 0;
+                assert_eq!(WindowsCreateString(units.as_ptr(), units.len() as u32, &mut hstr), S_OK);
+                let mut fac: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    RoGetActivationFactory(hstr, iid_af.as_ptr(), &mut fac),
+                    S_OK,
+                    "ole32::RoGetActivationFactory({class_name}) failed"
+                );
+                assert!(!fac.is_null());
+                com_call_release(fac);
+                let _ = WindowsDeleteString(hstr);
+
+                let mut chstr: usize = 0;
+                assert_eq!(
+                    crate::misc::combase::WindowsCreateString(units.as_ptr(), units.len() as u32, &mut chstr),
+                    S_OK
+                );
+                let mut cfac: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    crate::misc::combase::RoGetActivationFactory(chstr, iid_af.as_ptr(), &mut cfac),
+                    S_OK,
+                    "combase::RoGetActivationFactory({class_name}) failed"
+                );
+                assert!(!cfac.is_null());
+                com_call_release(cfac);
+                let _ = crate::misc::combase::WindowsDeleteString(chstr);
+            }
+
+            // d3d12::D3D12GetInterface routes to d3d12core::D3D12GetInterface.
+            let clsid_sdk = crate::com::guid("7cda6aca-a03e-49c8-9458-0334d20e07ce");
+            let mut sdk_cfg: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                crate::d3d12::D3D12GetInterface(&clsid_sdk, &crate::com::IID_IUnknown, &mut sdk_cfg),
+                S_OK
+            );
+            assert!(!sdk_cfg.is_null());
+            com_call_release(sdk_cfg);
         }
     }
 }

@@ -4394,6 +4394,7 @@ mod tests {
         "DXIL_METALD_TEST_ROLE",
         "HOME",
         "HOST_ONLY_GUEST_PROC_MARKER",
+        "LOGNAME",
         "MTL_CAPTURE_ENABLED",
         "OUT_DIR",
         "PATH",

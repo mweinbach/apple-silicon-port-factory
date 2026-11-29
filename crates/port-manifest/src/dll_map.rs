@@ -32,6 +32,9 @@ pub fn canonical_dll(dll: &str) -> String {
     if n.starts_with("api-ms-win-core-com-") || n.starts_with("api-ms-win-core-winrt-") {
         return "ole32.dll".into();
     }
+    if n.starts_with("api-ms-win-ro-typeresolution-") {
+        return "wintypes.dll".into();
+    }
     if n.starts_with("api-ms-win-core-version-") {
         return "version.dll".into();
     }
@@ -58,10 +61,23 @@ pub fn canonical_dll(dll: &str) -> String {
         || n == "xinput9_1_0.dll"
         || n == "xinput1_2.dll"
         || n == "xinput1_1.dll"
+        || n == "xinputuap.dll"
     {
         return "xinput1_4.dll".into();
     }
-    if n == "xaudio2_9.dll" || n == "xaudio2_8.dll" || n == "xaudio2_7.dll" {
+    if matches!(
+        n.as_str(),
+        "xaudio2_0.dll"
+            | "xaudio2_1.dll"
+            | "xaudio2_2.dll"
+            | "xaudio2_3.dll"
+            | "xaudio2_4.dll"
+            | "xaudio2_5.dll"
+            | "xaudio2_6.dll"
+            | "xaudio2_7.dll"
+            | "xaudio2_8.dll"
+            | "xaudio2_9.dll"
+    ) {
         return "xaudio2_9redist.dll".into();
     }
     if n == "mediadecoders.windowsdesktop.dll" {
@@ -73,7 +89,21 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "vulkan-1.dll" {
         return "vulkan_1.dll".into();
     }
-    if n == "d3dcompiler_43.dll" || n == "d3dcompiler_46.dll" {
+    if matches!(
+        n.as_str(),
+        "d3dcompiler_33.dll"
+            | "d3dcompiler_34.dll"
+            | "d3dcompiler_35.dll"
+            | "d3dcompiler_36.dll"
+            | "d3dcompiler_37.dll"
+            | "d3dcompiler_38.dll"
+            | "d3dcompiler_39.dll"
+            | "d3dcompiler_40.dll"
+            | "d3dcompiler_41.dll"
+            | "d3dcompiler_42.dll"
+            | "d3dcompiler_43.dll"
+            | "d3dcompiler_46.dll"
+    ) {
         return "d3dcompiler_47.dll".into();
     }
     if n == "mono-2.0-bdwgc.dll" || n == "mono.dll" || n == "mono-2.0-sgen.dll" {
@@ -170,6 +200,97 @@ pub fn canonical_dll(dll: &str) -> String {
     }
     if n == "sppc.dll" || n == "slwga.dll" {
         return "slc.dll".into();
+    }
+    if let Some(ver) = n.strip_prefix("d3dx9_").and_then(|s| s.strip_suffix(".dll")) {
+        if ver.len() == 2 && matches!(ver.parse::<u32>(), Ok(24..=42)) {
+            return "d3dx9_43.dll".into();
+        }
+    }
+    if let Some(ver) = n.strip_prefix("d3dx10_").and_then(|s| s.strip_suffix(".dll")) {
+        if ver.len() == 2 && matches!(ver.parse::<u32>(), Ok(33..=42)) {
+            return "d3dx10_43.dll".into();
+        }
+    }
+    if n == "d3dx11_42.dll" {
+        return "d3dx11_43.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "xactengine2_0.dll"
+            | "xactengine2_1.dll"
+            | "xactengine2_2.dll"
+            | "xactengine2_3.dll"
+            | "xactengine2_4.dll"
+            | "xactengine2_5.dll"
+            | "xactengine2_6.dll"
+            | "xactengine2_7.dll"
+            | "xactengine2_8.dll"
+            | "xactengine2_9.dll"
+            | "xactengine2_10.dll"
+            | "xactengine3_0.dll"
+            | "xactengine3_1.dll"
+            | "xactengine3_2.dll"
+            | "xactengine3_3.dll"
+            | "xactengine3_4.dll"
+            | "xactengine3_5.dll"
+            | "xactengine3_6.dll"
+    ) {
+        return "xactengine3_7.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "vcomp.dll"
+            | "vcomp90.dll"
+            | "vcomp100.dll"
+            | "vcomp110.dll"
+            | "vcomp120.dll"
+            | "vcomp140d.dll"
+    ) {
+        return "vcomp140.dll".into();
+    }
+    if n == "msvcp140_1d.dll" {
+        return "msvcp140_1.dll".into();
+    }
+    if n == "msvcp140_2d.dll" {
+        return "msvcp140_2.dll".into();
+    }
+    if n == "msvcp140_atomic_waitd.dll" {
+        return "msvcp140_atomic_wait.dll".into();
+    }
+    if n == "concrt140d.dll" {
+        return "concrt140.dll".into();
+    }
+    if n == "dplay.dll" {
+        return "dplayx.dll".into();
+    }
+    if n == "dpnaddr.dll" || n == "dpnlobby.dll" {
+        return "dpnet.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "netutils.dll"
+            | "wkscli.dll"
+            | "srvcli.dll"
+            | "samcli.dll"
+            | "logoncli.dll"
+            | "davclnt.dll"
+    ) {
+        return "netapi32.dll".into();
+    }
+    if n == "iertutil.dll" {
+        return "urlmon.dll".into();
+    }
+    if n == "bthprops.cpl" {
+        return "bluetoothapis.dll".into();
+    }
+    if n == "d3d9on12.dll" {
+        return "d3d9.dll".into();
+    }
+    if n == "msvideo.dll" {
+        return "msvfw32.dll".into();
+    }
+    if n == "wmvcore2.dll" {
+        return "wmvcore.dll".into();
     }
     n
 }
@@ -628,6 +749,41 @@ mod tests {
         }
         assert_eq!(canonical_dll("sppc.dll"), "slc.dll");
         assert_eq!(canonical_dll("slwga.dll"), "slc.dll");
+        for ver in 24..=42 {
+            assert_eq!(canonical_dll(&format!("d3dx9_{ver}.dll")), "d3dx9_43.dll");
+        }
+        for ver in 33..=42 {
+            assert_eq!(canonical_dll(&format!("d3dx10_{ver}.dll")), "d3dx10_43.dll");
+            assert_eq!(canonical_dll(&format!("d3dcompiler_{ver}.dll")), "d3dcompiler_47.dll");
+        }
+        assert_eq!(canonical_dll("d3dx11_42.dll"), "d3dx11_43.dll");
+        for ver in 0..=10 {
+            assert_eq!(canonical_dll(&format!("xactengine2_{ver}.dll")), "xactengine3_7.dll");
+        }
+        for ver in 0..=6 {
+            assert_eq!(canonical_dll(&format!("xactengine3_{ver}.dll")), "xactengine3_7.dll");
+            assert_eq!(canonical_dll(&format!("xaudio2_{ver}.dll")), "xaudio2_9redist.dll");
+        }
+        assert_eq!(canonical_dll("xinputuap.dll"), "xinput1_4.dll");
+        for v in ["vcomp.dll", "vcomp90.dll", "vcomp100.dll", "vcomp110.dll", "vcomp120.dll", "vcomp140d.dll"] {
+            assert_eq!(canonical_dll(v), "vcomp140.dll");
+        }
+        assert_eq!(canonical_dll("msvcp140_1d.dll"), "msvcp140_1.dll");
+        assert_eq!(canonical_dll("msvcp140_2d.dll"), "msvcp140_2.dll");
+        assert_eq!(canonical_dll("msvcp140_atomic_waitd.dll"), "msvcp140_atomic_wait.dll");
+        assert_eq!(canonical_dll("concrt140d.dll"), "concrt140.dll");
+        assert_eq!(canonical_dll("dplay.dll"), "dplayx.dll");
+        assert_eq!(canonical_dll("dpnaddr.dll"), "dpnet.dll");
+        assert_eq!(canonical_dll("dpnlobby.dll"), "dpnet.dll");
+        for net in ["netutils.dll", "wkscli.dll", "srvcli.dll", "samcli.dll", "logoncli.dll", "davclnt.dll"] {
+            assert_eq!(canonical_dll(net), "netapi32.dll");
+        }
+        assert_eq!(canonical_dll("api-ms-win-ro-typeresolution-l1-1-0.dll"), "wintypes.dll");
+        assert_eq!(canonical_dll("iertutil.dll"), "urlmon.dll");
+        assert_eq!(canonical_dll("bthprops.cpl"), "bluetoothapis.dll");
+        assert_eq!(canonical_dll("d3d9on12.dll"), "d3d9.dll");
+        assert_eq!(canonical_dll("msvideo.dll"), "msvfw32.dll");
+        assert_eq!(canonical_dll("wmvcore2.dll"), "wmvcore.dll");
 
         // DLLs that MUST keep their own names
         for own in [
@@ -668,6 +824,101 @@ mod tests {
             "dxva2.dll",
             "mscms.dll",
             "usp10.dll",
+            "dnsapi.dll",
+            "netapi32.dll",
+            "mpr.dll",
+            "nsi.dll",
+            "dhcpcsvc.dll",
+            "combase.dll",
+            "wintypes.dll",
+            "propsys.dll",
+            "xmllite.dll",
+            "urlmon.dll",
+            "msvcp140_1.dll",
+            "msvcp140_2.dll",
+            "msvcp140_atomic_wait.dll",
+            "concrt140.dll",
+            "vcomp140.dll",
+            "oleacc.dll",
+            "uiautomationcore.dll",
+            "bluetoothapis.dll",
+            "wlanapi.dll",
+            "d3d12core.dll",
+            "d3d10core.dll",
+            "d3d10.dll",
+            "d3d10_1.dll",
+            "d3d9.dll",
+            "d3d8.dll",
+            "ddraw.dll",
+            "ddrawex.dll",
+            "d3dx9_43.dll",
+            "d3dx10_43.dll",
+            "d3dx11_43.dll",
+            "d3drm.dll",
+            "d3dxof.dll",
+            "dxdiagn.dll",
+            "opengl32.dll",
+            "glu32.dll",
+            "dinput.dll",
+            "graphicscapture.dll",
+            "directmanipulation.dll",
+            "ninput.dll",
+            "quartz.dll",
+            "devenum.dll",
+            "qcap.dll",
+            "qedit.dll",
+            "qasf.dll",
+            "qdvd.dll",
+            "msvfw32.dll",
+            "avicap32.dll",
+            "amstream.dll",
+            "mciavi32.dll",
+            "mciqtz32.dll",
+            "wmvcore.dll",
+            "wmasf.dll",
+            "mfmediaengine.dll",
+            "mferror.dll",
+            "mfplay.dll",
+            "mfsrcsnk.dll",
+            "mfasfsrcsnk.dll",
+            "mfmp4srcsnk.dll",
+            "msauddecmft.dll",
+            "msmpeg2vdec.dll",
+            "wmvdecod.dll",
+            "msdmo.dll",
+            "dsdmo.dll",
+            "resampledmo.dll",
+            "hrtfapo.dll",
+            "xactengine3_7.dll",
+            "midimap.dll",
+            "sapi.dll",
+            "dmusic.dll",
+            "dmsynth.dll",
+            "dmime.dll",
+            "dmloader.dll",
+            "dmband.dll",
+            "dmcompos.dll",
+            "dmscript.dll",
+            "dmstyle.dll",
+            "dswave.dll",
+            "dplayx.dll",
+            "dpnet.dll",
+            "dpnhpast.dll",
+            "dpnhupnp.dll",
+            "dpvoice.dll",
+            "dpwsockx.dll",
+            "mcicda.dll",
+            "mciseq.dll",
+            "mciwave.dll",
+            "iccvid.dll",
+            "ir50_32.dll",
+            "iyuv_32.dll",
+            "msrle32.dll",
+            "msvidc32.dll",
+            "mp3dmod.dll",
+            "wmadmod.dll",
+            "colorcnv.dll",
+            "vidreszr.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }

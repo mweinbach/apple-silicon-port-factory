@@ -99,10 +99,7 @@ pub unsafe extern "win64" fn D3D12GetDebugInterface(riid: *const Guid, out: *mut
 
 pub unsafe extern "win64" fn D3D12GetInterface(clsid: *const Guid, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     register_names();
-    if !out.is_null() {
-        *out = std::ptr::null_mut();
-    }
-    failed!(E_NOINTERFACE, "D3D12GetInterface({:?}, {:?}) (no SDK configuration / device factory)", Guid::read(clsid).unwrap_or_default(), Guid::read(riid).unwrap_or_default())
+    crate::misc::d3d12core::D3D12GetInterface(clsid, riid, out)
 }
 
 pub unsafe extern "win64" fn D3D12EnableExperimentalFeatures(n: u32, iids: *const Guid, _cfg: *mut c_void, _sizes: *mut u32) -> HRESULT {
