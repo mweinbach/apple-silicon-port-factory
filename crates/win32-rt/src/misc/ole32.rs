@@ -478,6 +478,7 @@ unsafe fn try_builtin_dll_get_class_object(
         super::infosoft::DllGetClassObject,
         super::sti::DllGetClassObject,
         super::wiaservc::DllGetClassObject,
+        super::pstorec::DllGetClassObject,
         super::shdocvw::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
@@ -8053,6 +8054,43 @@ mod tests {
                     std::ptr::null_mut(),
                     CLSCTX_INPROC_SERVER,
                     iid.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+        }
+    }
+
+    #[test]
+    fn wave5_final_security_drm_csp_com_clsids() {
+        unsafe {
+            let iid_ipstore = crate::com::guid("5a6f1ec0-2db1-11d0-8c39-00c04fd9126b").to_bytes();
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_CPStore", crate::com::guid("5a6f1ec3-2db1-11d0-8c39-00c04fd9126b").to_bytes()),
+                ("CLSID_PSTORE_ALT", crate::com::guid("5a6f1ebe-2db1-11d0-8c39-00c04fd9126b").to_bytes()),
+                ("MS_BASE_PSTPROVIDER_ID", crate::com::guid("df9d8cd0-1501-11d1-8c7a-00c04fc297eb").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_ipstore.as_ptr(),
                     &mut obj,
                 );
                 assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
