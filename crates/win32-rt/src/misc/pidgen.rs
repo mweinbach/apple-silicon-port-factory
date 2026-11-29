@@ -108,7 +108,7 @@ pub unsafe extern "win64" fn PIDGenA(
     _lpb_public_key: *const u8,
     _dwcb_public_key: DWORD,
     _dw_key_idx: DWORD,
-    f_oem: BOOL,
+    f_oem: usize,
     lpstr_pid2: LPSTR,
     lpb_dig_pid: *mut u8,
     lpdw_seq: *mut DWORD,
@@ -125,7 +125,7 @@ pub unsafe extern "win64" fn PIDGenA(
         return FALSE;
     };
     let mpc = from_ansi_opt(lpstr_mpc).unwrap_or_default();
-    let (pid2, seq) = compute_pid2(&clean, &mpc, f_oem != FALSE);
+    let (pid2, seq) = compute_pid2(&clean, &mpc, (f_oem as BOOL) != FALSE);
     if !lpstr_pid2.is_null() {
         write_ansi_z(lpstr_pid2, 24, &pid2);
     }
@@ -151,7 +151,7 @@ pub unsafe extern "win64" fn PIDGenW(
     _lpb_public_key: *const u8,
     _dwcb_public_key: DWORD,
     _dw_key_idx: DWORD,
-    f_oem: BOOL,
+    f_oem: usize,
     lpstr_pid2: LPWSTR,
     lpb_dig_pid: *mut u8,
     lpdw_seq: *mut DWORD,
@@ -168,7 +168,7 @@ pub unsafe extern "win64" fn PIDGenW(
         return FALSE;
     };
     let mpc = from_wide_opt(lpstr_mpc).unwrap_or_default();
-    let (pid2, seq) = compute_pid2(&clean, &mpc, f_oem != FALSE);
+    let (pid2, seq) = compute_pid2(&clean, &mpc, (f_oem as BOOL) != FALSE);
     if !lpstr_pid2.is_null() {
         write_wide_z(lpstr_pid2, 24, &pid2);
     }
@@ -235,7 +235,7 @@ pub unsafe extern "win64" fn SetupPIDGenA(
         std::ptr::null(),
         0,
         0,
-        f_oem,
+        f_oem as usize,
         lpstr_pid2,
         lpb_dig_pid,
         std::ptr::null_mut(),
@@ -262,7 +262,7 @@ pub unsafe extern "win64" fn SetupPIDGenW(
         std::ptr::null(),
         0,
         0,
-        f_oem,
+        f_oem as usize,
         lpstr_pid2,
         lpb_dig_pid,
         std::ptr::null_mut(),
@@ -322,7 +322,7 @@ mod tests {
                     std::ptr::null(),
                     0,
                     0,
-                    TRUE,
+                    TRUE as usize,
                     pid2_w.as_mut_ptr(),
                     dig_pid.as_mut_ptr(),
                     &mut seq,

@@ -78,24 +78,48 @@ pub unsafe extern "win64" fn CPAcquireContextW(
         .map_or(std::ptr::null(), |b| b.as_ptr());
 
     let (vt_ansi, _prov_name_cstr) = if !p_vtable.is_null() {
-        let w = std::ptr::read_unaligned(p_vtable);
-        let pn_buf = if w.version >= 3 && !w.psz_prov_name.is_null() {
-            let mut b = crate::strings::from_wide(w.psz_prov_name).into_bytes();
-            b.push(0);
-            Some(b)
+        // Read `version` first and gate v1/v2/v3 fields via `addr_of!` so smaller
+        // caller-allocated v1 (24-byte) or v2 (48-byte) structs are never read OOB.
+        let version = std::ptr::read_unaligned(std::ptr::addr_of!((*p_vtable).version));
+        let (func_verify_image, func_return_hwnd) = if version >= 1 {
+            (
+                std::ptr::read_unaligned(std::ptr::addr_of!((*p_vtable).func_verify_image)),
+                std::ptr::read_unaligned(std::ptr::addr_of!((*p_vtable).func_return_hwnd)),
+            )
+        } else {
+            (0, 0)
+        };
+        let (dw_prov_type, pb_context_info, cb_context_info) = if version >= 2 {
+            (
+                std::ptr::read_unaligned(std::ptr::addr_of!((*p_vtable).dw_prov_type)),
+                std::ptr::read_unaligned(std::ptr::addr_of!((*p_vtable).pb_context_info)),
+                std::ptr::read_unaligned(std::ptr::addr_of!((*p_vtable).cb_context_info)),
+            )
+        } else {
+            (0, std::ptr::null_mut(), 0)
+        };
+        let pn_buf = if version >= 3 {
+            let pn_w = std::ptr::read_unaligned(std::ptr::addr_of!((*p_vtable).psz_prov_name));
+            if !pn_w.is_null() {
+                let mut b = crate::strings::from_wide(pn_w).into_bytes();
+                b.push(0);
+                Some(b)
+            } else {
+                None
+            }
         } else {
             None
         };
         let pn_ptr = pn_buf.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
         let vt = VTableProvStruc {
-            version: w.version,
+            version,
             _pad0: 0,
-            func_verify_image: w.func_verify_image,
-            func_return_hwnd: w.func_return_hwnd,
-            dw_prov_type: w.dw_prov_type,
+            func_verify_image,
+            func_return_hwnd,
+            dw_prov_type,
             _pad1: 0,
-            pb_context_info: w.pb_context_info,
-            cb_context_info: w.cb_context_info,
+            pb_context_info,
+            cb_context_info,
             _pad2: 0,
             psz_prov_name: pn_ptr,
         };
@@ -463,6 +487,69 @@ mod tests {
             );
             assert_eq!(ver, SCCBASE_VERSION);
             assert_eq!(CPReleaseContext(h_prov, 0), TRUE);
+
+            // Tightly-sized v1 (24-byte) and v2 (48-byte) structs must not be read past bounds.
+            #[repr(C)]
+            struct VTableV1 {
+                version: u32,
+                _pad0: u32,
+                func_verify_image: usize,
+                func_return_hwnd: usize,
+            }
+            assert_eq!(std::mem::size_of::<VTableV1>(), 24);
+            let vt1 = Box::new(VTableV1 {
+                version: 1,
+                _pad0: 0,
+                func_verify_image: 0,
+                func_return_hwnd: 0,
+            });
+            let mut h1 = 0usize;
+            assert_eq!(
+                CPAcquireContextW(
+                    &mut h1,
+                    std::ptr::null(),
+                    CRYPT_VERIFYCONTEXT,
+                    (&*vt1 as *const VTableV1).cast::<VTableProvStrucW>(),
+                ),
+                TRUE
+            );
+            assert_eq!(CPReleaseContext(h1, 0), TRUE);
+
+            #[repr(C)]
+            struct VTableV2 {
+                version: u32,
+                _pad0: u32,
+                func_verify_image: usize,
+                func_return_hwnd: usize,
+                dw_prov_type: u32,
+                _pad1: u32,
+                pb_context_info: *mut u8,
+                cb_context_info: u32,
+                _pad2: u32,
+            }
+            assert_eq!(std::mem::size_of::<VTableV2>(), 48);
+            let vt2 = Box::new(VTableV2 {
+                version: 2,
+                _pad0: 0,
+                func_verify_image: 0,
+                func_return_hwnd: 0,
+                dw_prov_type: 1,
+                _pad1: 0,
+                pb_context_info: std::ptr::null_mut(),
+                cb_context_info: 0,
+                _pad2: 0,
+            });
+            let mut h2 = 0usize;
+            assert_eq!(
+                CPAcquireContextW(
+                    &mut h2,
+                    std::ptr::null(),
+                    CRYPT_VERIFYCONTEXT,
+                    (&*vt2 as *const VTableV2).cast::<VTableProvStrucW>(),
+                ),
+                TRUE
+            );
+            assert_eq!(CPReleaseContext(h2, 0), TRUE);
         }
     }
 }

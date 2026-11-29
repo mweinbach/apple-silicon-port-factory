@@ -126,6 +126,21 @@ struct UsagePolicy {
     digest: Vec<u8>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct PubUserRecord {
+    name: String,
+    id_type: String,
+    id: String,
+}
+
+#[derive(Clone)]
+struct PubRightRecord {
+    name: String,
+    valid_from: Option<SYSTEMTIME>,
+    valid_until: Option<SYSTEMTIME>,
+    extended_info: BTreeMap<String, String>,
+}
+
 #[derive(Clone)]
 struct IssuanceLicenseState {
     valid_from: Option<SYSTEMTIME>,
@@ -141,7 +156,7 @@ struct IssuanceLicenseState {
     has_metadata: bool,
     app_data: Vec<(String, String)>,
     names_descs: Vec<(u32, String, String)>,
-    user_rights: Vec<(DRMHANDLE, DRMHANDLE)>,
+    user_rights: Vec<(PubUserRecord, PubRightRecord)>,
     interval_days: Option<u32>,
     revocation_point: Option<RevocationPoint>,
     usage_policy: Option<UsagePolicy>,
@@ -167,17 +182,8 @@ enum HandleKind {
     LicenseStorageSession {
         licenses: Vec<String>,
     },
-    PubUser {
-        name: String,
-        id_type: String,
-        id: String,
-    },
-    PubRight {
-        name: String,
-        valid_from: Option<SYSTEMTIME>,
-        valid_until: Option<SYSTEMTIME>,
-        extended_info: BTreeMap<String, String>,
-    },
+    PubUser(PubUserRecord),
+    PubRight(PubRightRecord),
     PubIssuanceLicense(Box<IssuanceLicenseState>),
     UnboundLicense {
         xml: String,
@@ -344,8 +350,11 @@ pub unsafe extern "win64" fn DRMGetClientVersion(
     if p_drm_client_version_info.is_null() {
         return E_INVALIDARG;
     }
-    let existing = std::ptr::read_unaligned(p_drm_client_version_info);
-    if existing.u_struct_version != 0 && existing.u_struct_version != DRMCLIENTSTRUCTVERSION {
+    // Only read `u_struct_version`; callers legitimately leave the remaining `[out]` fields uninit.
+    let ver = std::ptr::read_unaligned(std::ptr::addr_of!(
+        (*p_drm_client_version_info).u_struct_version
+    ));
+    if ver != 0 && ver != DRMCLIENTSTRUCTVERSION {
         return E_DRM_INVALID_VERSION;
     }
     let mut info = DrmClientVersionInfo {
@@ -435,8 +444,8 @@ pub unsafe extern "win64" fn DRMClosePubHandle(h_pub: DRMPUBHANDLE) -> HRESULT {
         Some(HandleEntry {
             kind:
                 HandleKind::PubIssuanceLicense(_)
-                | HandleKind::PubUser { .. }
-                | HandleKind::PubRight { .. },
+                | HandleKind::PubUser(_)
+                | HandleKind::PubRight(_),
         }) => {
             st.handles.remove(&h_pub);
             S_OK
@@ -520,8 +529,8 @@ pub unsafe extern "win64" fn DRMDuplicatePubHandle(
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(cloned) = st.handles.get(&h_pub_in).and_then(|e| match &e.kind {
         HandleKind::PubIssuanceLicense(_)
-        | HandleKind::PubUser { .. }
-        | HandleKind::PubRight { .. } => Some(e.kind.clone()),
+        | HandleKind::PubUser(_)
+        | HandleKind::PubRight(_) => Some(e.kind.clone()),
         _ => None,
     }) else {
         return E_DRM_INVALID_HANDLE;
@@ -1041,11 +1050,11 @@ pub unsafe extern "win64" fn DRMCreateUser(
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let h = alloc_handle(
         &mut st,
-        HandleKind::PubUser {
+        HandleKind::PubUser(PubUserRecord {
             name: from_wide(wsz_user_name),
             id: from_wide_opt(wsz_user_id).unwrap_or_default(),
             id_type: from_wide_opt(wsz_user_id_type).unwrap_or_else(|| "Windows".to_string()),
-        },
+        }),
     );
     std::ptr::write_unaligned(ph_user, h);
     S_OK
@@ -1062,7 +1071,7 @@ pub unsafe extern "win64" fn DRMGetUserInfo(
 ) -> HRESULT {
     let st = state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(HandleEntry {
-        kind: HandleKind::PubUser { name, id_type, id },
+        kind: HandleKind::PubUser(PubUserRecord { name, id_type, id }),
     }) = st.handles.get(&h_user)
     else {
         return E_DRM_INVALID_HANDLE;
@@ -1119,12 +1128,12 @@ pub unsafe extern "win64" fn DRMCreateRight(
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
     let h = alloc_handle(
         &mut st,
-        HandleKind::PubRight {
+        HandleKind::PubRight(PubRightRecord {
             name: from_wide(wsz_right_name),
             valid_from,
             valid_until,
             extended_info,
-        },
+        }),
     );
     std::ptr::write_unaligned(ph_right, h);
     S_OK
@@ -1140,12 +1149,12 @@ pub unsafe extern "win64" fn DRMGetRightInfo(
     let st = state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(HandleEntry {
         kind:
-            HandleKind::PubRight {
+            HandleKind::PubRight(PubRightRecord {
                 name,
                 valid_from,
                 valid_until,
                 ..
-            },
+            }),
     }) = st.handles.get(&h_right)
     else {
         return E_DRM_INVALID_HANDLE;
@@ -1173,7 +1182,7 @@ pub unsafe extern "win64" fn DRMGetRightExtendedInfo(
 ) -> HRESULT {
     let st = state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(HandleEntry {
-        kind: HandleKind::PubRight { extended_info, .. },
+        kind: HandleKind::PubRight(PubRightRecord { extended_info, .. }),
     }) = st.handles.get(&h_right)
     else {
         return E_DRM_INVALID_HANDLE;
@@ -1238,22 +1247,25 @@ pub unsafe extern "win64" fn DRMAddRightWithUser(
     h_user: DRMPUBHANDLE,
 ) -> HRESULT {
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    if !matches!(
-        st.handles.get(&h_right),
-        Some(HandleEntry { kind: HandleKind::PubRight { .. } })
-    ) || !matches!(
-        st.handles.get(&h_user),
-        Some(HandleEntry { kind: HandleKind::PubUser { .. } })
-    ) {
+    let Some(right_rec) = st.handles.get(&h_right).and_then(|e| match &e.kind {
+        HandleKind::PubRight(r) => Some(r.clone()),
+        _ => None,
+    }) else {
         return E_DRM_INVALID_HANDLE;
-    }
+    };
+    let Some(user_rec) = st.handles.get(&h_user).and_then(|e| match &e.kind {
+        HandleKind::PubUser(u) => Some(u.clone()),
+        _ => None,
+    }) else {
+        return E_DRM_INVALID_HANDLE;
+    };
     let Some(HandleEntry {
         kind: HandleKind::PubIssuanceLicense(il),
     }) = st.handles.get_mut(&h_issuance_license)
     else {
         return E_DRM_INVALID_HANDLE;
     };
-    il.user_rights.push((h_user, h_right));
+    il.user_rights.push((user_rec, right_rec));
     S_OK
 }
 
@@ -1278,28 +1290,25 @@ pub unsafe extern "win64" fn DRMGetUsers(
         return E_INVALIDARG;
     }
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let unique_users: Vec<DRMHANDLE> = {
+    let unique_users: Vec<PubUserRecord> = {
         let Some(HandleEntry {
             kind: HandleKind::PubIssuanceLicense(il),
         }) = st.handles.get(&h_issuance_license)
         else {
             return E_DRM_INVALID_HANDLE;
         };
-        let mut seen = Vec::new();
-        for &(u, _) in &il.user_rights {
-            if !seen.contains(&u) {
-                seen.push(u);
+        let mut seen: Vec<PubUserRecord> = Vec::new();
+        for (u, _) in &il.user_rights {
+            if !seen.contains(u) {
+                seen.push(u.clone());
             }
         }
         seen
     };
-    let Some(&u) = unique_users.get(u_index as usize) else {
+    let Some(user_rec) = unique_users.into_iter().nth(u_index as usize) else {
         return E_DRM_NO_MORE_DATA;
     };
-    let Some(cloned) = st.handles.get(&u).map(|e| e.kind.clone()) else {
-        return E_DRM_INVALID_HANDLE;
-    };
-    let h_dup = alloc_handle(&mut st, cloned);
+    let h_dup = alloc_handle(&mut st, HandleKind::PubUser(user_rec));
     std::ptr::write_unaligned(ph_user, h_dup);
     S_OK
 }
@@ -1314,7 +1323,13 @@ pub unsafe extern "win64" fn DRMGetUserRights(
         return E_INVALIDARG;
     }
     let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
-    let rights: Vec<DRMHANDLE> = {
+    let Some(target_user) = st.handles.get(&h_user).and_then(|e| match &e.kind {
+        HandleKind::PubUser(u) => Some(u.clone()),
+        _ => None,
+    }) else {
+        return E_DRM_INVALID_HANDLE;
+    };
+    let right_rec: Option<PubRightRecord> = {
         let Some(HandleEntry {
             kind: HandleKind::PubIssuanceLicense(il),
         }) = st.handles.get(&h_issuance_license)
@@ -1323,17 +1338,14 @@ pub unsafe extern "win64" fn DRMGetUserRights(
         };
         il.user_rights
             .iter()
-            .filter(|&&(u, _)| u == h_user)
-            .map(|&(_, r)| r)
-            .collect()
+            .filter(|(u, _)| u == &target_user)
+            .nth(u_index as usize)
+            .map(|(_, r)| r.clone())
     };
-    let Some(&r) = rights.get(u_index as usize) else {
+    let Some(r) = right_rec else {
         return E_DRM_NO_MORE_DATA;
     };
-    let Some(cloned) = st.handles.get(&r).map(|e| e.kind.clone()) else {
-        return E_DRM_INVALID_HANDLE;
-    };
-    let h_dup = alloc_handle(&mut st, cloned);
+    let h_dup = alloc_handle(&mut st, HandleKind::PubRight(r));
     std::ptr::write_unaligned(ph_right, h_dup);
     S_OK
 }
@@ -1712,8 +1724,9 @@ pub unsafe extern "win64" fn DRMSetUsagePolicy(
     wsz_public_key: LPCWSTR,
     wsz_digest_algorithm: LPCWSTR,
     pb_digest: *const u8,
-    cb_digest: u32,
+    cb_digest: usize,
 ) -> HRESULT {
+    let cb_digest = cb_digest as u32;
     if cb_digest > 0 && pb_digest.is_null() {
         return E_INVALIDARG;
     }
@@ -2138,7 +2151,7 @@ pub unsafe extern "win64" fn DRMGetSignedIssuanceLicenseEx(
     _wsz_sym_key_type: LPCWSTR,
     _pv_reserved: LPVOID,
     _h_enabling_principal: DRMHANDLE,
-    _h_bound_license_clc: DRMHANDLE,
+    _h_bound_license_clc: usize,
     _pfn_callback: LPVOID,
     _pv_context: LPVOID,
 ) -> HRESULT {
@@ -2659,6 +2672,151 @@ mod tests {
             assert_eq!(DRMGetClientVersion(unaligned), S_OK);
             let info = std::ptr::read_unaligned(unaligned);
             assert_eq!(info.u_struct_version, DRMCLIENTSTRUCTVERSION);
+
+            // MaybeUninit DrmClientVersionInfo where only u_struct_version is initialized
+            let mut uninit = std::mem::MaybeUninit::<DrmClientVersionInfo>::uninit();
+            let ptr = uninit.as_mut_ptr();
+            std::ptr::addr_of_mut!((*ptr).u_struct_version).write(DRMCLIENTSTRUCTVERSION);
+            assert_eq!(DRMGetClientVersion(ptr), S_OK);
+            let init_info = uninit.assume_init();
+            assert_eq!(init_info.u_struct_version, DRMCLIENTSTRUCTVERSION);
+            assert_eq!(from_wide(init_info.wsz_hierarchy.as_ptr()), "Production");
+        }
+    }
+
+    #[test]
+    fn msdrm_enum_users_and_rights_after_closing_source_handles() {
+        unsafe {
+            let mut h_il = 0;
+            let mut h_user = 0;
+            let mut h_r1 = 0;
+            let mut h_r2 = 0;
+            let uname = to_wide_z("bob@example.com");
+            let r1_name = to_wide_z("VIEW");
+            let r2_name = to_wide_z("EDIT");
+
+            assert_eq!(
+                DRMCreateIssuanceLicense(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    &mut h_il,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                DRMCreateUser(uname.as_ptr(), std::ptr::null(), std::ptr::null(), &mut h_user),
+                S_OK
+            );
+            assert_eq!(
+                DRMCreateRight(
+                    r1_name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut h_r1,
+                ),
+                S_OK
+            );
+            assert_eq!(
+                DRMCreateRight(
+                    r2_name.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    &mut h_r2,
+                ),
+                S_OK
+            );
+
+            assert_eq!(DRMAddRightWithUser(h_il, h_r1, h_user), S_OK);
+            assert_eq!(DRMAddRightWithUser(h_il, h_r2, h_user), S_OK);
+
+            // Close original handles immediately; IssuanceLicense must retain snapshotted records.
+            assert_eq!(DRMClosePubHandle(h_user), S_OK);
+            assert_eq!(DRMClosePubHandle(h_r1), S_OK);
+            assert_eq!(DRMClosePubHandle(h_r2), S_OK);
+
+            // Enumerate user handle via DRMGetUsers
+            let mut h_enum_user = 0;
+            assert_eq!(DRMGetUsers(h_il, 0, &mut h_enum_user), S_OK);
+            assert_eq!(DRMGetUsers(h_il, 1, &mut h_enum_user), E_DRM_NO_MORE_DATA);
+
+            let mut ulen = 0u32;
+            assert_eq!(
+                DRMGetUserInfo(
+                    h_enum_user,
+                    &mut ulen,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+            let mut ubuf = vec![0u16; ulen as usize];
+            assert_eq!(
+                DRMGetUserInfo(
+                    h_enum_user,
+                    &mut ulen,
+                    ubuf.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+            assert_eq!(from_wide(ubuf.as_ptr()), "bob@example.com");
+
+            // Enumerate rights using the fresh handle returned by DRMGetUsers
+            let mut out_r0 = 0;
+            let mut out_r1 = 0;
+            let mut out_r2 = 0;
+            assert_eq!(DRMGetUserRights(h_il, h_enum_user, 0, &mut out_r0), S_OK);
+            assert_eq!(DRMGetUserRights(h_il, h_enum_user, 1, &mut out_r1), S_OK);
+            assert_eq!(DRMGetUserRights(h_il, h_enum_user, 2, &mut out_r2), E_DRM_NO_MORE_DATA);
+
+            let mut names = Vec::new();
+            for hr_handle in [out_r0, out_r1] {
+                let mut rlen = 0u32;
+                assert_eq!(
+                    DRMGetRightInfo(
+                        hr_handle,
+                        &mut rlen,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    ),
+                    S_OK
+                );
+                let mut rbuf = vec![0u16; rlen as usize];
+                assert_eq!(
+                    DRMGetRightInfo(
+                        hr_handle,
+                        &mut rlen,
+                        rbuf.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    ),
+                    S_OK
+                );
+                names.push(from_wide(rbuf.as_ptr()));
+                assert_eq!(DRMClosePubHandle(hr_handle), S_OK);
+            }
+            assert_eq!(names, vec!["VIEW".to_string(), "EDIT".to_string()]);
+
+            assert_eq!(DRMClosePubHandle(h_enum_user), S_OK);
+            assert_eq!(DRMClosePubHandle(h_il), S_OK);
         }
     }
 }

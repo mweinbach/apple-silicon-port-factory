@@ -539,10 +539,10 @@ pub unsafe extern "win64" fn WinBioAsyncOpenSession(
     database_id: *const Guid,
     _notification_method: u32,
     _target_window: HANDLE,
-    _message_code: u32,
+    _message_code: usize,
     _callback_routine: LPVOID,
     _user_data: LPVOID,
-    _asynchronous_open: BOOL,
+    _asynchronous_open: usize,
     session_handle: *mut WINBIO_SESSION_HANDLE,
 ) -> HRESULT {
     WinBioOpenSession(

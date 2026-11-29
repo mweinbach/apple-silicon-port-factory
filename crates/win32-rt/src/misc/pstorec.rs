@@ -242,7 +242,7 @@ fn enum_types_vtbl() -> *const usize {
 }
 
 fn new_enum_types(items: Vec<Guid>, pos: usize) -> *mut c_void {
-    LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+    LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     ComObj::new(
         enum_types_vtbl(),
         EnumTypesState {
@@ -261,9 +261,12 @@ unsafe extern "win64" fn et_qi(
 }
 
 unsafe extern "win64" fn et_release(this: *mut ComObj<EnumTypesState>) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
     let rem = com_release(this);
     if rem == 0 {
-        LIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
     }
     rem
 }
@@ -359,7 +362,7 @@ fn enum_items_vtbl() -> *const usize {
 }
 
 fn new_enum_items(items: Vec<String>, pos: usize) -> *mut c_void {
-    LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+    LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     ComObj::new(
         enum_items_vtbl(),
         EnumItemsState {
@@ -378,9 +381,12 @@ unsafe extern "win64" fn ei_qi(
 }
 
 unsafe extern "win64" fn ei_release(this: *mut ComObj<EnumItemsState>) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
     let rem = com_release(this);
     if rem == 0 {
-        LIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
     }
     rem
 }
@@ -484,7 +490,7 @@ fn enum_providers_vtbl() -> *const usize {
 }
 
 fn new_enum_providers(providers: Vec<(Guid, String)>, pos: usize) -> *mut c_void {
-    LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+    LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     ComObj::new(
         enum_providers_vtbl(),
         EnumProvidersState {
@@ -503,9 +509,12 @@ unsafe extern "win64" fn ep_qi(
 }
 
 unsafe extern "win64" fn ep_release(this: *mut ComObj<EnumProvidersState>) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
     let rem = com_release(this);
     if rem == 0 {
-        LIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
     }
     rem
 }
@@ -624,7 +633,7 @@ fn pstore_vtbl() -> *const usize {
 }
 
 fn new_pstore(provider_id: Guid) -> *mut ComObj<PStoreState> {
-    LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+    LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     ComObj::new(pstore_vtbl(), PStoreState { provider_id })
 }
 
@@ -642,9 +651,12 @@ unsafe extern "win64" fn ps_qi(
 }
 
 unsafe extern "win64" fn ps_release(this: *mut ComObj<PStoreState>) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
     let rem = com_release(this);
     if rem == 0 {
-        LIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
     }
     rem
 }
@@ -1099,7 +1111,7 @@ unsafe extern "win64" fn ps_read_item(
     pcb_data: *mut DWORD,
     ppb_data: *mut *mut u8,
     _p_prompt_info: *const PstPromptInfo,
-    _dw_flags: DWORD,
+    _dw_flags: usize,
 ) -> HRESULT {
     if this.is_null()
         || !is_valid_key(key)
@@ -1142,6 +1154,8 @@ unsafe extern "win64" fn ps_read_item(
     PST_E_OK
 }
 
+// Args 9+ use `usize` so Darwin ARM64 stack arguments occupy full 8-byte Win64
+// qword slots (matching `host_call_asm`) instead of packing 4-byte DWORDs.
 unsafe extern "win64" fn ps_write_item(
     this: *mut ComObj<PStoreState>,
     key: u32,
@@ -1151,9 +1165,10 @@ unsafe extern "win64" fn ps_write_item(
     cb_data: DWORD,
     pb_data: *const u8,
     _p_prompt_info: *const PstPromptInfo,
-    _dw_default_confirmation_style: DWORD,
-    dw_flags: DWORD,
+    _dw_default_confirmation_style: usize,
+    dw_flags: usize,
 ) -> HRESULT {
+    let dw_flags = dw_flags as DWORD;
     if this.is_null()
         || !is_valid_key(key)
         || sz_item_name.is_null()
@@ -1310,9 +1325,12 @@ unsafe extern "win64" fn cf_qi(
 }
 
 unsafe extern "win64" fn cf_release(this: *mut ComObj<PStoreClassFactory>) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
     let rem = com_release(this);
     if rem == 0 {
-        LIVE_OBJECTS.fetch_sub(1, Ordering::Relaxed);
+        LIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
     }
     rem
 }
@@ -1413,7 +1431,7 @@ pub unsafe extern "win64" fn DllGetClassObject(
     {
         return CLASS_E_CLASSNOTAVAILABLE;
     }
-    LIVE_OBJECTS.fetch_add(1, Ordering::Relaxed);
+    LIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     let cf = ComObj::new(
         cf_vtbl(),
         PStoreClassFactory {
@@ -1542,7 +1560,7 @@ mod tests {
                     secret.len() as u32,
                     secret.as_ptr(),
                     std::ptr::null(),
-                    PST_CF_NONE,
+                    PST_CF_NONE as usize,
                     0
                 ),
                 PST_E_OK
@@ -1557,8 +1575,8 @@ mod tests {
                     secret.len() as u32,
                     secret.as_ptr(),
                     std::ptr::null(),
-                    PST_CF_NONE,
-                    PST_NO_OVERWRITE
+                    PST_CF_NONE as usize,
+                    PST_NO_OVERWRITE as usize
                 ),
                 PST_E_ITEM_EXISTS
             );
@@ -1637,6 +1655,140 @@ mod tests {
             assert_eq!(std::ptr::read_unaligned(prov_info).id, MS_BASE_PSTPROVIDER_ID);
             crate::heap::free(prov_info as *mut c_void);
             com_call_release(enum_prov);
+        }
+    }
+
+    #[test]
+    fn pstore_write_item_raw_10_arg_qword_stack_abi() {
+        unsafe {
+            let mut store: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                PStoreCreateInstance(&mut store, std::ptr::null(), std::ptr::null_mut(), 0),
+                S_OK
+            );
+            let ps = store as *mut ComObj<PStoreState>;
+            let ty_guid = guid("22222222-3333-4444-5555-666666666666");
+            let sub_guid = guid("bbbbbbbb-cccc-dddd-eeee-ffffffffffff");
+            assert_eq!(ps_create_type(ps, PST_KEY_CURRENT_USER, &ty_guid, std::ptr::null(), 0), PST_E_OK);
+            assert_eq!(
+                ps_create_subtype(
+                    ps,
+                    PST_KEY_CURRENT_USER,
+                    &ty_guid,
+                    &sub_guid,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0
+                ),
+                PST_E_OK
+            );
+
+            // Invoke vtable slot 18 (IPStore::WriteItem) using 10 raw 64-bit qword slots,
+            // matching host_call_asm / Win64 stack layout on aarch64-apple-darwin.
+            type RawWriteItemFn = unsafe extern "win64" fn(
+                u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            ) -> HRESULT;
+            let vtbl = std::ptr::read_unaligned(store as *const *const usize);
+            let write_fn: RawWriteItemFn = std::mem::transmute(std::ptr::read_unaligned(vtbl.add(18)));
+
+            let item_name = to_wide_z("AbiKey10");
+            let v1 = b"first";
+            let v2 = b"second";
+
+            // Initial write
+            assert_eq!(
+                write_fn(
+                    store as u64,
+                    PST_KEY_CURRENT_USER as u64,
+                    &ty_guid as *const Guid as u64,
+                    &sub_guid as *const Guid as u64,
+                    item_name.as_ptr() as u64,
+                    v1.len() as u64,
+                    v1.as_ptr() as u64,
+                    0,
+                    PST_CF_NONE as u64,
+                    0,
+                ),
+                PST_E_OK
+            );
+
+            // Case 1: arg 9 has zero upper 32 bits, arg 10 has PST_NO_OVERWRITE at [sp+8] -> must reject
+            assert_eq!(
+                write_fn(
+                    store as u64,
+                    PST_KEY_CURRENT_USER as u64,
+                    &ty_guid as *const Guid as u64,
+                    &sub_guid as *const Guid as u64,
+                    item_name.as_ptr() as u64,
+                    v2.len() as u64,
+                    v2.as_ptr() as u64,
+                    0,
+                    PST_CF_NONE as u64,
+                    PST_NO_OVERWRITE as u64,
+                ),
+                PST_E_ITEM_EXISTS
+            );
+
+            // Case 2: arg 9 has poisoned upper 32 bits (all 1s, including PST_NO_OVERWRITE bit),
+            // arg 10 is 0 at [sp+8] -> must overwrite cleanly
+            assert_eq!(
+                write_fn(
+                    store as u64,
+                    PST_KEY_CURRENT_USER as u64,
+                    &ty_guid as *const Guid as u64,
+                    &sub_guid as *const Guid as u64,
+                    item_name.as_ptr() as u64,
+                    v2.len() as u64,
+                    v2.as_ptr() as u64,
+                    0,
+                    0xFFFF_FFFF_0000_0000u64 | (PST_CF_NONE as u64),
+                    0,
+                ),
+                PST_E_OK
+            );
+
+            let mut out_len = 0u32;
+            let mut out_ptr: *mut u8 = std::ptr::null_mut();
+            assert_eq!(
+                ps_read_item(
+                    ps,
+                    PST_KEY_CURRENT_USER,
+                    &ty_guid,
+                    &sub_guid,
+                    item_name.as_ptr(),
+                    &mut out_len,
+                    &mut out_ptr,
+                    std::ptr::null(),
+                    0
+                ),
+                PST_E_OK
+            );
+            assert_eq!(std::slice::from_raw_parts(out_ptr, out_len as usize), v2);
+            crate::heap::free(out_ptr as *mut c_void);
+
+            assert_eq!(
+                ps_delete_item(ps, PST_KEY_CURRENT_USER, &ty_guid, &sub_guid, item_name.as_ptr(), std::ptr::null(), 0),
+                PST_E_OK
+            );
+            assert_eq!(ps_delete_subtype(ps, PST_KEY_CURRENT_USER, &ty_guid, &sub_guid, 0), PST_E_OK);
+            assert_eq!(ps_delete_type(ps, PST_KEY_CURRENT_USER, &ty_guid, 0), PST_E_OK);
+            com_call_release(store);
+        }
+    }
+
+    #[test]
+    fn pstore_null_release_does_not_underflow_live_objects() {
+        unsafe {
+            let before = LIVE_OBJECTS.load(Ordering::Acquire);
+            assert_eq!(et_release(std::ptr::null_mut()), 0);
+            assert_eq!(ei_release(std::ptr::null_mut()), 0);
+            assert_eq!(ep_release(std::ptr::null_mut()), 0);
+            assert_eq!(ps_release(std::ptr::null_mut()), 0);
+            assert_eq!(cf_release(std::ptr::null_mut()), 0);
+            assert_eq!(LIVE_OBJECTS.load(Ordering::Acquire), before);
+            if before == 0 && SERVER_LOCKS.load(Ordering::Acquire) == 0 {
+                assert_eq!(DllCanUnloadNow(), S_OK);
+            }
         }
     }
 }
