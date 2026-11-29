@@ -4532,13 +4532,33 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
         return com_call_qi(f.as_ptr(), iid, factory);
     }
 
-    // 2. Real built-in Rust WinRT Foundation & Graphics Capture classes.
-    if let Some(hr) = super::wintypes::try_get_activation_factory(
-        &class_name,
-        iid as *const crate::com::Guid,
-        factory,
-    ) {
-        return hr;
+    // 2. Real built-in Rust WinRT Foundation, Devices, Media, Networking, Security & Capture classes.
+    let Some(iid_g) = crate::com::read_guid_from_bytes(iid) else {
+        return E_INVALIDARG;
+    };
+    type TryGetAf = unsafe fn(&str, *const crate::com::Guid, *mut *mut c_void) -> Option<HRESULT>;
+    const BUILTIN_WINRT_PROVIDERS: &[TryGetAf] = &[
+        super::wintypes::try_get_activation_factory,
+        super::windows_devices_bluetooth::try_get_activation_factory,
+        super::windows_devices_enumeration::try_get_activation_factory,
+        super::windows_devices_radios::try_get_activation_factory,
+        super::windows_devices_usb::try_get_activation_factory,
+        super::windows_media::try_get_activation_factory,
+        super::windows_media_devices::try_get_activation_factory,
+        super::windows_media_mediacontrol::try_get_activation_factory,
+        super::windows_media_playback_backgroundmediaplayer::try_get_activation_factory,
+        super::windows_media_playback_mediaplayer::try_get_activation_factory,
+        super::windows_media_speech::try_get_activation_factory,
+        super::windows_networking_connectivity::try_get_activation_factory,
+        super::windows_networking_hostname::try_get_activation_factory,
+        super::windows_security_authentication_onlineid::try_get_activation_factory,
+        super::windows_security_credentials_ui_userconsentverifier::try_get_activation_factory,
+        super::windows_web::try_get_activation_factory,
+    ];
+    for &provider in BUILTIN_WINRT_PROVIDERS {
+        if let Some(hr) = provider(&class_name, &iid_g, factory) {
+            return hr;
+        }
     }
     if class_name.starts_with("Windows.Graphics.Capture.") {
         let mut act_factory: *mut c_void = std::ptr::null_mut();
@@ -7347,6 +7367,69 @@ mod tests {
             assert_eq!(hr_psf, S_OK, "CoGetClassObject(CLSID_PSFactoryBuffer) failed: 0x{:08x}", hr_psf as u32);
             assert!(!psf.is_null());
             com_call_release(psf);
+        }
+    }
+
+    #[test]
+    fn wave3_winrt_devices_media_net_factories() {
+        unsafe {
+            let iid_af = crate::com::IID_IActivationFactory.to_bytes();
+            for class_name in [
+                "Windows.Devices.Bluetooth.BluetoothAdapter",
+                "Windows.Devices.Bluetooth.BluetoothDevice",
+                "Windows.Devices.Bluetooth.BluetoothLEDevice",
+                "Windows.Devices.Bluetooth.Advertisement.BluetoothLEAdvertisementWatcher",
+                "Windows.Devices.Enumeration.DeviceInformation",
+                "Windows.Devices.Enumeration.DeviceAccessInformation",
+                "Windows.Devices.Radios.Radio",
+                "Windows.Devices.Usb.UsbDevice",
+                "Windows.Media.ClosedCaptioning.ClosedCaptionProperties",
+                "Windows.Media.Transcoding.MediaTranscoder",
+                "Windows.Media.Devices.MediaDevice",
+                "Windows.Media.SystemMediaTransportControls",
+                "Windows.Media.Playback.BackgroundMediaPlayer",
+                "Windows.Media.Playback.MediaPlayer",
+                "Windows.Media.SpeechSynthesis.SpeechSynthesizer",
+                "Windows.Media.SpeechRecognition.SpeechRecognizer",
+                "Windows.Media.SpeechRecognition.SpeechRecognitionListConstraint",
+                "Windows.Networking.Connectivity.NetworkInformation",
+                "Windows.Networking.HostName",
+                "Windows.Networking.EndpointPair",
+                "Windows.Security.Authentication.OnlineId.OnlineIdSystemAuthenticator",
+                "Windows.Security.Authentication.OnlineId.OnlineIdServiceTicketRequest",
+                "Windows.Security.Credentials.UI.UserConsentVerifier",
+                "Windows.Data.Json.JsonValue",
+                "Windows.Data.Json.JsonArray",
+                "Windows.Data.Json.JsonObject",
+            ] {
+                let units: Vec<u16> = class_name.encode_utf16().collect();
+                let mut hstr: usize = 0;
+                assert_eq!(WindowsCreateString(units.as_ptr(), units.len() as u32, &mut hstr), S_OK);
+                let mut fac: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    RoGetActivationFactory(hstr, iid_af.as_ptr(), &mut fac),
+                    S_OK,
+                    "ole32::RoGetActivationFactory({class_name}) failed"
+                );
+                assert!(!fac.is_null());
+                com_call_release(fac);
+                let _ = WindowsDeleteString(hstr);
+
+                let mut chstr: usize = 0;
+                assert_eq!(
+                    crate::misc::combase::WindowsCreateString(units.as_ptr(), units.len() as u32, &mut chstr),
+                    S_OK
+                );
+                let mut cfac: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    crate::misc::combase::RoGetActivationFactory(chstr, iid_af.as_ptr(), &mut cfac),
+                    S_OK,
+                    "combase::RoGetActivationFactory({class_name}) failed"
+                );
+                assert!(!cfac.is_null());
+                com_call_release(cfac);
+                let _ = crate::misc::combase::WindowsDeleteString(chstr);
+            }
         }
     }
 }

@@ -322,6 +322,33 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "msado28.dll" || n == "msado60.dll" {
         return "msado15.dll".into();
     }
+    match n.as_str() {
+        "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
+        "windows.devices.enumeration.dll" => return "windows_devices_enumeration.dll".into(),
+        "windows.devices.radios.dll" => return "windows_devices_radios.dll".into(),
+        "windows.devices.usb.dll" => return "windows_devices_usb.dll".into(),
+        "windows.media.dll" => return "windows_media.dll".into(),
+        "windows.media.devices.dll" => return "windows_media_devices.dll".into(),
+        "windows.media.mediacontrol.dll" => return "windows_media_mediacontrol.dll".into(),
+        "windows.media.playback.backgroundmediaplayer.dll" => {
+            return "windows_media_playback_backgroundmediaplayer.dll".into()
+        }
+        "windows.media.playback.mediaplayer.dll" => {
+            return "windows_media_playback_mediaplayer.dll".into()
+        }
+        "windows.media.speech.dll" => return "windows_media_speech.dll".into(),
+        "windows.networking.dll" => return "windows_networking.dll".into(),
+        "windows.networking.connectivity.dll" => return "windows_networking_connectivity.dll".into(),
+        "windows.networking.hostname.dll" => return "windows_networking_hostname.dll".into(),
+        "windows.security.authentication.onlineid.dll" => {
+            return "windows_security_authentication_onlineid.dll".into()
+        }
+        "windows.security.credentials.ui.userconsentverifier.dll" => {
+            return "windows_security_credentials_ui_userconsentverifier.dll".into()
+        }
+        "windows.web.dll" => return "windows_web.dll".into(),
+        _ => {}
+    }
     n
 }
 
@@ -831,6 +858,36 @@ mod tests {
         assert_eq!(canonical_dll("sqlite3.dll"), "winsqlite3.dll");
         assert_eq!(canonical_dll("msado28.dll"), "msado15.dll");
         assert_eq!(canonical_dll("msado60.dll"), "msado15.dll");
+        for (dotted, canonical) in [
+            ("windows.devices.bluetooth.dll", "windows_devices_bluetooth.dll"),
+            ("windows.devices.enumeration.dll", "windows_devices_enumeration.dll"),
+            ("windows.devices.radios.dll", "windows_devices_radios.dll"),
+            ("windows.devices.usb.dll", "windows_devices_usb.dll"),
+            ("windows.media.dll", "windows_media.dll"),
+            ("windows.media.devices.dll", "windows_media_devices.dll"),
+            ("windows.media.mediacontrol.dll", "windows_media_mediacontrol.dll"),
+            (
+                "windows.media.playback.backgroundmediaplayer.dll",
+                "windows_media_playback_backgroundmediaplayer.dll",
+            ),
+            ("windows.media.playback.mediaplayer.dll", "windows_media_playback_mediaplayer.dll"),
+            ("windows.media.speech.dll", "windows_media_speech.dll"),
+            ("windows.networking.dll", "windows_networking.dll"),
+            ("windows.networking.connectivity.dll", "windows_networking_connectivity.dll"),
+            ("windows.networking.hostname.dll", "windows_networking_hostname.dll"),
+            (
+                "windows.security.authentication.onlineid.dll",
+                "windows_security_authentication_onlineid.dll",
+            ),
+            (
+                "windows.security.credentials.ui.userconsentverifier.dll",
+                "windows_security_credentials_ui_userconsentverifier.dll",
+            ),
+            ("windows.web.dll", "windows_web.dll"),
+        ] {
+            assert_eq!(canonical_dll(dotted), canonical);
+            assert_eq!(canonical_dll(canonical), canonical);
+        }
 
         // DLLs that MUST keep their own names
         for own in [
