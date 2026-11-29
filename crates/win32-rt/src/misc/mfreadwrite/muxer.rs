@@ -81,6 +81,7 @@ struct TrackMuxState {
     format: TrackFormat,
     samples: Vec<SampleRecord>,
     total_bytes: u64,
+    avi_chunk_count: u64,
 }
 
 /// Low-level output sink backed either by a host `File`, a seekable COM `IMFByteStream`,
@@ -646,6 +647,7 @@ impl ContainerMuxer {
             format,
             samples: Vec::new(),
             total_bytes: 0,
+            avi_chunk_count: 0,
         });
         idx
     }
@@ -862,6 +864,146 @@ impl ContainerMuxer {
                 } else {
                     [d0, d1, b'w', b'b']
                 };
+
+                // Preserve forward timestamp gaps in AVI by inserting zero-byte drop frames
+                // (for video / VBR AAC) or silent PCM padding (for uncompressed audio).
+                if let Some(first_pts) = self.tracks[track_idx].samples.first().map(|s| s.pts_100ns)
+                {
+                    if pts_100ns > first_pts {
+                        let rel_100ns = (pts_100ns as i128 - first_pts as i128) as u128;
+                        enum AviGap {
+                            None,
+                            ZeroChunks(u64),
+                            SilentPcm { bytes: u64, fill: u8 },
+                        }
+                        let gap = match &self.tracks[track_idx].format {
+                            TrackFormat::VideoH264 {
+                                fps_num, fps_den, ..
+                            }
+                            | TrackFormat::VideoHevc {
+                                fps_num, fps_den, ..
+                            }
+                            | TrackFormat::VideoRaw {
+                                fps_num, fps_den, ..
+                            } => {
+                                let num = (*fps_num).max(1) as u128;
+                                let den = (*fps_den).max(1) as u128;
+                                let target_slot = ((rel_100ns * num + 5_000_000 * den)
+                                    / (10_000_000 * den))
+                                    as u64;
+                                let cur = self.tracks[track_idx].avi_chunk_count;
+                                if target_slot > cur {
+                                    AviGap::ZeroChunks(target_slot - cur)
+                                } else {
+                                    AviGap::None
+                                }
+                            }
+                            TrackFormat::AudioPcm {
+                                sample_rate,
+                                channels,
+                                bits_per_sample,
+                                is_float,
+                            } => {
+                                let sr = (*sample_rate).max(1) as u128;
+                                let block_align =
+                                    ((*channels as u64) * ((*bits_per_sample as u64) / 8)).max(1);
+                                let cur_frames = self.tracks[track_idx].total_bytes / block_align;
+                                let target_frames =
+                                    ((rel_100ns * sr + 5_000_000) / 10_000_000) as u64;
+                                let min_gap_frames = ((*sample_rate as u64) / 1000).max(1);
+                                if target_frames > cur_frames + min_gap_frames {
+                                    let pad_frames = target_frames - cur_frames;
+                                    let pad_bytes = pad_frames
+                                        .checked_mul(block_align)
+                                        .ok_or(E_INVALIDARG)?;
+                                    let fill = if !*is_float && *bits_per_sample == 8 {
+                                        0x80
+                                    } else {
+                                        0x00
+                                    };
+                                    AviGap::SilentPcm {
+                                        bytes: pad_bytes,
+                                        fill,
+                                    }
+                                } else {
+                                    AviGap::None
+                                }
+                            }
+                            TrackFormat::AudioAac { sample_rate, .. } => {
+                                let sr = (*sample_rate).max(1) as u128;
+                                let target_pkt = ((rel_100ns * sr + 5_000_000 * 1024)
+                                    / (10_000_000 * 1024))
+                                    as u64;
+                                let cur = self.tracks[track_idx].avi_chunk_count;
+                                if target_pkt > cur {
+                                    AviGap::ZeroChunks(target_pkt - cur)
+                                } else {
+                                    AviGap::None
+                                }
+                            }
+                        };
+
+                        match gap {
+                            AviGap::None => {}
+                            AviGap::ZeroChunks(n) => {
+                                if n > 1_000_000 {
+                                    return Err(E_INVALIDARG);
+                                }
+                                for _ in 0..n {
+                                    let zpos = self.target.position()?;
+                                    let zrel = u32::try_from(
+                                        zpos.saturating_sub(self.avi_movi_list_start + 8),
+                                    )
+                                    .map_err(|_| E_FAIL)?;
+                                    self.target.write_all(&chunk_id)?;
+                                    self.target.write_all(&0u32.to_le_bytes())?;
+                                    self.avi_idx_entries.push(AviIdxEntry {
+                                        chunk_id,
+                                        flags: 0,
+                                        offset_from_movi: zrel,
+                                        size: 0,
+                                    });
+                                }
+                                self.tracks[track_idx].avi_chunk_count =
+                                    self.tracks[track_idx].avi_chunk_count.saturating_add(n);
+                            }
+                            AviGap::SilentPcm { bytes: mut rem, fill } => {
+                                if rem > 256 * 1024 * 1024 {
+                                    return Err(E_INVALIDARG);
+                                }
+                                let silence = vec![fill; (rem as usize).min(65536)];
+                                while rem > 0 {
+                                    let take = (rem as usize).min(silence.len());
+                                    let spos = self.target.position()?;
+                                    let srel = u32::try_from(
+                                        spos.saturating_sub(self.avi_movi_list_start + 8),
+                                    )
+                                    .map_err(|_| E_FAIL)?;
+                                    self.target.write_all(&chunk_id)?;
+                                    self.target.write_all(&(take as u32).to_le_bytes())?;
+                                    self.target.write_all(&silence[..take])?;
+                                    if (take & 1) != 0 {
+                                        self.target.write_all(&[0u8])?;
+                                    }
+                                    self.avi_idx_entries.push(AviIdxEntry {
+                                        chunk_id,
+                                        flags: 0x10,
+                                        offset_from_movi: srel,
+                                        size: take as u32,
+                                    });
+                                    self.tracks[track_idx].total_bytes = self.tracks[track_idx]
+                                        .total_bytes
+                                        .saturating_add(take as u64);
+                                    self.tracks[track_idx].avi_chunk_count = self.tracks[track_idx]
+                                        .avi_chunk_count
+                                        .saturating_add(1);
+                                    rem -= take as u64;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let chunk_pos = self.target.position()?;
                 let rel_off = u32::try_from(
                     chunk_pos
@@ -889,6 +1031,7 @@ impl ContainerMuxer {
                     is_keyframe,
                 });
                 tr.total_bytes = tr.total_bytes.saturating_add(bytes.len() as u64);
+                tr.avi_chunk_count = tr.avi_chunk_count.saturating_add(1);
                 Ok(bytes.len() as u64)
             }
         }
@@ -984,6 +1127,14 @@ impl ContainerMuxer {
         let mut total_frames = 0u32;
         let mut max_bps = 0u32;
 
+        // Common AVI timeline origin across all tracks (0 for non-negative timestamps, or earliest
+        // negative PTS) so per-stream start delays are encoded in `strh.dwStart`.
+        let avi_origin_100ns: i64 = self
+            .tracks
+            .iter()
+            .filter_map(|tr| tr.samples.first().map(|s| s.pts_100ns))
+            .fold(0i64, |acc, p| acc.min(p));
+
         for tr in &self.tracks {
             match &tr.format {
                 TrackFormat::VideoH264 {
@@ -1009,7 +1160,7 @@ impl ContainerMuxer {
                             microsec_per_frame =
                                 ((*fps_den as u64 * 1_000_000) / (*fps_num as u64)).max(1) as u32;
                         }
-                        total_frames = tr.samples.len() as u32;
+                        total_frames = tr.avi_chunk_count.min(u32::MAX as u64) as u32;
                     }
                     max_bps = max_bps.saturating_add(*avg_bitrate / 8);
                 }
@@ -1028,7 +1179,7 @@ impl ContainerMuxer {
                             microsec_per_frame =
                                 ((*fps_den as u64 * 1_000_000) / (*fps_num as u64)).max(1) as u32;
                         }
-                        total_frames = tr.samples.len() as u32;
+                        total_frames = tr.avi_chunk_count.min(u32::MAX as u64) as u32;
                     }
                     let frame_sz = ((*w as u64) * (*h as u64) * (*bit_count as u64)) / 8;
                     max_bps = max_bps.saturating_add(frame_sz.min(u32::MAX as u64) as u32);
@@ -1073,6 +1224,19 @@ impl ContainerMuxer {
         for tr in &self.tracks {
             let mut strl_body = Vec::new();
             strl_body.extend_from_slice(b"strl");
+            let delay_100ns = tr
+                .samples
+                .first()
+                .map(|s| (s.pts_100ns as i128 - avi_origin_100ns as i128).max(0) as u128)
+                .unwrap_or(0);
+            let calc_dw_start = |scale: u32, rate: u32| -> u32 {
+                if delay_100ns == 0 || scale == 0 || rate == 0 {
+                    return 0;
+                }
+                ((delay_100ns * (rate as u128) + 5_000_000 * (scale as u128))
+                    / (10_000_000 * (scale as u128)))
+                    .min(u32::MAX as u128) as u32
+            };
             match &tr.format {
                 TrackFormat::VideoH264 {
                     width: w,
@@ -1095,6 +1259,7 @@ impl ContainerMuxer {
                     };
                     let scale = (*fps_den).max(1);
                     let rate = (*fps_num).max(1);
+                    let dw_start = calc_dw_start(scale, rate);
                     let max_sz = tr.samples.iter().map(|s| s.size).max().unwrap_or(0);
                     write_avi_strh(
                         &mut strl_body,
@@ -1102,7 +1267,8 @@ impl ContainerMuxer {
                         fourcc,
                         scale,
                         rate,
-                        tr.samples.len() as u32,
+                        dw_start,
+                        tr.avi_chunk_count.min(u32::MAX as u64) as u32,
                         max_sz,
                         0,
                         *w as u16,
@@ -1120,6 +1286,7 @@ impl ContainerMuxer {
                 } => {
                     let scale = (*fps_den).max(1);
                     let rate = (*fps_num).max(1);
+                    let dw_start = calc_dw_start(scale, rate);
                     let max_sz = tr.samples.iter().map(|s| s.size).max().unwrap_or(0);
                     let bi_comp = if *fourcc == [0, 0, 0, 0] {
                         [0, 0, 0, 0]
@@ -1132,7 +1299,8 @@ impl ContainerMuxer {
                         *fourcc,
                         scale,
                         rate,
-                        tr.samples.len() as u32,
+                        dw_start,
+                        tr.avi_chunk_count.min(u32::MAX as u64) as u32,
                         max_sz,
                         0,
                         *w as u16,
@@ -1150,6 +1318,7 @@ impl ContainerMuxer {
                 } => {
                     let block_align = (*channels).saturating_mul((*bits_per_sample) / 8).max(1);
                     let avg_bps = sample_rate.saturating_mul(block_align as u32);
+                    let dw_start = calc_dw_start(block_align as u32, avg_bps);
                     let total_samples = (tr.total_bytes / (block_align as u64)).min(u32::MAX as u64) as u32;
                     let max_sz = tr.samples.iter().map(|s| s.size).max().unwrap_or(0);
                     write_avi_strh(
@@ -1158,6 +1327,7 @@ impl ContainerMuxer {
                         [0, 0, 0, 0],
                         block_align as u32,
                         avg_bps,
+                        dw_start,
                         total_samples,
                         max_sz,
                         block_align as u32,
@@ -1184,6 +1354,7 @@ impl ContainerMuxer {
                     audio_specific_config,
                 } => {
                     let avg_bps = (*avg_bitrate / 8).max(16_000);
+                    let dw_start = calc_dw_start(1024, *sample_rate);
                     let max_sz = tr.samples.iter().map(|s| s.size).max().unwrap_or(0);
                     write_avi_strh(
                         &mut strl_body,
@@ -1191,7 +1362,8 @@ impl ContainerMuxer {
                         [0, 0, 0, 0],
                         1024,
                         *sample_rate,
-                        tr.samples.len() as u32,
+                        dw_start,
+                        tr.avi_chunk_count.min(u32::MAX as u64) as u32,
                         max_sz,
                         0,
                         0,
@@ -1389,6 +1561,7 @@ fn write_avi_strh(
     fcc_handler: [u8; 4],
     scale: u32,
     rate: u32,
+    start: u32,
     length: u32,
     suggested_buf: u32,
     sample_size: u32,
@@ -1405,7 +1578,7 @@ fn write_avi_strh(
     out.extend_from_slice(&0u32.to_le_bytes()); // dwInitialFrames
     out.extend_from_slice(&scale.to_le_bytes());
     out.extend_from_slice(&rate.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // dwStart
+    out.extend_from_slice(&start.to_le_bytes()); // dwStart
     out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(&suggested_buf.to_le_bytes());
     out.extend_from_slice(&u32::MAX.to_le_bytes()); // dwQuality (-1 = default)

@@ -30,8 +30,8 @@ use super::{
     MFTranscodeContainerType_WAVE, MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_I420, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2,
     MF_E_NOT_INITIALIZED, MF_E_SINK_NO_STREAMS, MF_E_TOPO_CODEC_NOT_FOUND,
-    MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_MPEG_SEQUENCE_HEADER, MF_READWRITE_ENABLE_AUTOFINALIZE,
     MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_ASYNC_CALLBACK, MF_SINK_WRITER_D3D_MANAGER,
     MF_SINK_WRITER_MEDIASINK, MF_TRANSCODE_CONTAINERTYPE, MfSinkWriterStatistics,
@@ -285,7 +285,15 @@ unsafe fn parse_media_type(mt: *mut c_void) -> Result<ParsedMediaType, HRESULT> 
         .map(unpack_u32_pair)
         .filter(|&(n, d)| n > 0 && d > 0)
         .unwrap_or((30, 1));
-    let avg_bitrate = attr_get_u32(mt, &MF_MT_AVG_BITRATE).unwrap_or(0);
+    let avg_bitrate = if major == MFMediaType_Audio {
+        attr_get_u32(mt, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND)
+            .filter(|&b| b > 0)
+            .map(|b| b.saturating_mul(8))
+            .or_else(|| attr_get_u32(mt, &MF_MT_AVG_BITRATE))
+            .unwrap_or(0)
+    } else {
+        attr_get_u32(mt, &MF_MT_AVG_BITRATE).unwrap_or(0)
+    };
     let default_stride = attr_get_u32(mt, &MF_MT_DEFAULT_STRIDE).map(|v| v as i32);
     let channels = attr_get_u32(mt, &MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0) as u16;
     let sample_rate = attr_get_u32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(0);

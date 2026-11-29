@@ -2531,3 +2531,145 @@ fn flush_discards_pending_aac_pcm_and_resets_encoder() {
         }
     }
 }
+
+#[test]
+fn aac_reads_mf_mt_audio_avg_bytes_per_second_bitrate() {
+    use super::MF_MT_AUDIO_AVG_BYTES_PER_SECOND;
+
+    unsafe {
+        let (bs, st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("aac_avg_bps.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        // Configure AAC using MF_MT_AUDIO_AVG_BYTES_PER_SECOND (24,000 B/s = 192,000 bps)
+        // WITHOUT setting MF_MT_AVG_BITRATE.
+        let a_out = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 0);
+        set_u32(a_out, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 24_000);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, a_out as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(a_out);
+
+        let a_in = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, a_in as u64, 0), S_OK);
+        com_call_release(a_in);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let pcm = fill_pcm16_sine(48_000, 2, 2048);
+        let s = make_sample_1d(&pcm, 0, 426_666, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+        com_call_release(s);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let guard = st.lock().unwrap();
+        let top = parse_mp4_boxes(&guard.data);
+        let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+        let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+        let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+        let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+        let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+        let stsd = find_box(&stbl, b"stsd").unwrap();
+        let entries = parse_mp4_boxes(&stsd.payload[8..]);
+        let mp4a = find_box(&entries, b"mp4a").unwrap();
+        let mp4a_sub = parse_mp4_boxes(&mp4a.payload[28..]);
+        let esds = find_box(&mp4a_sub, b"esds").unwrap();
+        // DecoderConfigDescriptor starts after version/flags(4) + ES_Descr hdr(5) = offset 9;
+        // inside DecoderConfigDescriptor: tag(1)+len(1)+oti(1)+streamType(1)+bufSize(3) = 7 -> maxBitrate at +16, avgBitrate at +20.
+        let avg_bps = u32::from_be_bytes(esds.payload[20..24].try_into().unwrap());
+        assert_eq!(
+            avg_bps, 192_000,
+            "MF_MT_AUDIO_AVG_BYTES_PER_SECOND (24000 B/s) must configure 192000 bps"
+        );
+    }
+}
+
+#[test]
+fn avi_preserves_video_gaps_audio_silence_and_stream_start_offsets() {
+    unsafe {
+        let (bs, st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("avi_timeline.avi");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let v_mt = make_video_mt(&MFVideoFormat_RGB32, 4, 4, 30, 0);
+        let mut v_idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, v_mt as u64, (&mut v_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(v_mt);
+
+        let a_mt = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        let mut a_idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, a_mt as u64, (&mut a_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(a_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        // Video: frame 0 at t=0, frame 1 after a 1-second gap at t=1.0333s (30 drop frames).
+        let frame = fill_bgra_frame(4, 4, 5);
+        let vf0 = make_sample_1d(&frame, 0, 333_333, true);
+        let vf1 = make_sample_1d(&frame, 10_333_333, 333_333, true);
+        assert_eq!(com_call_slot(sw, 6, v_idx as u64, vf0 as u64, 0), S_OK);
+        assert_eq!(com_call_slot(sw, 6, v_idx as u64, vf1 as u64, 0), S_OK);
+        com_call_release(vf0);
+        com_call_release(vf1);
+
+        // Audio PCM: starts 500ms late (dwStart = 24,000 samples @ 48kHz), 100ms chunk at t=500ms,
+        // then another 100ms chunk after a 400ms gap at t=1.000s (total audio length = 28,800 samples).
+        let pcm_100ms = fill_pcm16_sine(48_000, 2, 4800);
+        let af0 = make_sample_1d(&pcm_100ms, 5_000_000, 1_000_000, true);
+        let af1 = make_sample_1d(&pcm_100ms, 10_000_000, 1_000_000, true);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, af0 as u64, 0), S_OK);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, af1 as u64, 0), S_OK);
+        com_call_release(af0);
+        com_call_release(af1);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let guard = st.lock().unwrap();
+        let avi = &guard.data;
+        let avih_pos = avi.windows(4).position(|w| w == b"avih").unwrap();
+        let avih_total_frames =
+            u32::from_le_bytes(avi[avih_pos + 24..avih_pos + 28].try_into().unwrap());
+        assert_eq!(avih_total_frames, 32, "2 real frames + 30 drop frames = 32");
+
+        // Locate both `strh` headers inside `hdrl`.
+        let strh_positions: Vec<usize> = avi
+            .windows(4)
+            .enumerate()
+            .filter_map(|(i, w)| (w == b"strh").then_some(i))
+            .collect();
+        assert_eq!(strh_positions.len(), 2);
+
+        // Video strh: dwStart = 0, dwLength = 32
+        let v_strh = strh_positions[0];
+        let v_dw_start = u32::from_le_bytes(avi[v_strh + 36..v_strh + 40].try_into().unwrap());
+        let v_dw_len = u32::from_le_bytes(avi[v_strh + 40..v_strh + 44].try_into().unwrap());
+        assert_eq!(v_dw_start, 0);
+        assert_eq!(v_dw_len, 32);
+
+        // Audio PCM strh: dwStart = 24_000 (500ms @ 48kHz), dwLength = 28_800 (600ms incl. 400ms silence pad)
+        let a_strh = strh_positions[1];
+        let a_dw_start = u32::from_le_bytes(avi[a_strh + 36..a_strh + 40].try_into().unwrap());
+        let a_dw_len = u32::from_le_bytes(avi[a_strh + 40..a_strh + 44].try_into().unwrap());
+        assert_eq!(a_dw_start, 24_000);
+        assert_eq!(a_dw_len, 28_800);
+    }
+}
