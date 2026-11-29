@@ -161,7 +161,12 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "comctl32.dll" {
         return "uxtheme.dll".into();
     }
-    if n == "sfc.dll" || n == "sfc_os.dll" || n == "tbs.dll" {
+    if n == "sfc.dll"
+        || n == "sfc_os.dll"
+        || n == "tbs.dll"
+        || n == "softpub.dll"
+        || n == "mscat32.dll"
+    {
         return "wintrust.dll".into();
     }
     if n == "cfgmgr32.dll" || n.starts_with("api-ms-win-devices-config-") {
@@ -173,8 +178,11 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "sensapi.dll" || n == "wininet.dll" {
         return "winhttp.dll".into();
     }
-    if n == "userenv.dll" || n == "sechost.dll" {
+    if n == "userenv.dll" || n == "sechost.dll" || n == "cryptdll.dll" {
         return "advapi32.dll".into();
+    }
+    if n == "rsabase.dll" {
+        return "rsaenh.dll".into();
     }
     if n == "bcryptprimitives.dll" {
         return "bcrypt.dll".into();
@@ -801,6 +809,10 @@ mod tests {
         assert_eq!(canonical_dll("ext-ms-win-profapi-basicprofile-l1-1-0.dll"), "profapi.dll");
         assert_eq!(canonical_dll("ext-ms-win-profapi-appcontainer-l1-1-0.dll"), "profapi.dll");
         assert_eq!(canonical_dll("bcp47mrm.dll"), "bcp47langs.dll");
+        assert_eq!(canonical_dll("cryptdll.dll"), "advapi32.dll");
+        assert_eq!(canonical_dll("rsabase.dll"), "rsaenh.dll");
+        assert_eq!(canonical_dll("softpub.dll"), "wintrust.dll");
+        assert_eq!(canonical_dll("mscat32.dll"), "wintrust.dll");
 
         // DLLs that MUST keep their own names
         for own in [
@@ -959,6 +971,24 @@ mod tests {
             "hvsimanagementapi.dll",
             "wpnapps.dll",
             "wpc.dll",
+            "cryptbase.dll",
+            "cryptsp.dll",
+            "rsaenh.dll",
+            "dssenh.dll",
+            "schannel.dll",
+            "kerberos.dll",
+            "msv1_0.dll",
+            "authz.dll",
+            "msasn1.dll",
+            "mssip32.dll",
+            "mssign32.dll",
+            "cryptxml.dll",
+            "wldp.dll",
+            "amsi.dll",
+            "cryptdlg.dll",
+            "cryptext.dll",
+            "msisip.dll",
+            "initpki.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }
