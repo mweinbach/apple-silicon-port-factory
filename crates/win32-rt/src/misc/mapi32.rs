@@ -11,7 +11,7 @@ use crate::com::{
 };
 use crate::heap::process_heap;
 use crate::kernel32::memory::{HeapAlloc, HeapFree, LocalAlloc, LocalFree, LocalReAlloc, LocalSize};
-use crate::kernel32::string::{MultiByteToWideChar, WideCharToMultiByte};
+use crate::kernel32::string::{CompareStringW, MultiByteToWideChar, WideCharToMultiByte};
 use crate::misc::ole32::CreateStreamOnHGlobal;
 use crate::strings;
 use crate::types::{
@@ -61,10 +61,6 @@ const MAPI_UNICODE: ULONG = 0x8000_0000;
 const SOF_UNIQUEFILENAME: ULONG = 0x8000_0000;
 const LMEM_FIXED: DWORD = 0x0000;
 const LMEM_MOVEABLE: DWORD = 0x0002;
-
-const CSTR_LESS_THAN: INT = 1;
-const CSTR_EQUAL: INT = 2;
-const CSTR_GREATER_THAN: INT = 3;
 
 const MNID_ID: ULONG = 0;
 const MNID_STRING: ULONG = 1;
@@ -1622,18 +1618,14 @@ pub unsafe extern "win64" fn MNLS_lstrcpyW(lpsz_dest: LPWSTR, lpsz_src: LPCWSTR)
 }
 
 pub unsafe extern "win64" fn MNLS_CompareStringW(
-    _dw_cp: DWORD,
-    lpsz_left: LPCWSTR,
-    lpsz_right: LPCWSTR,
+    lcid: DWORD,
+    dw_flags: DWORD,
+    pstr1: LPCWSTR,
+    cch1: INT,
+    pstr2: LPCWSTR,
+    cch2: INT,
 ) -> INT {
-    let cmp = cmp_wide(lpsz_left, lpsz_right);
-    if cmp < 0 {
-        CSTR_LESS_THAN
-    } else if cmp > 0 {
-        CSTR_GREATER_THAN
-    } else {
-        CSTR_EQUAL
-    }
+    CompareStringW(lcid, dw_flags, pstr1, cch1, pstr2, cch2)
 }
 
 pub unsafe extern "win64" fn MNLS_MultiByteToWideChar(
@@ -1685,7 +1677,7 @@ pub unsafe extern "win64" fn SzFindCh(lpsz: LPCSTR, ch: WORD) -> LPSTR {
     }
 }
 
-pub unsafe extern "win64" fn SzFindLastCh(lpsz: LPCSTR, _lpsz_end: LPCSTR, ch: WORD) -> LPSTR {
+pub unsafe extern "win64" fn SzFindLastCh(lpsz: LPCSTR, ch: WORD) -> LPSTR {
     if lpsz.is_null() {
         return ptr::null_mut();
     }
@@ -1747,17 +1739,12 @@ pub unsafe extern "win64" fn UlFromSzHex(lpsz_hex: LPCWSTR) -> ULONG {
     let mut src = lpsz_hex as *const u8;
     let mut ret: ULONG = 0;
     loop {
-        let b0 = ptr::read_unaligned(src);
-        if b0 == 0 {
-            break;
-        }
-        let b1 = ptr::read_unaligned(src.add(1));
-        let (Some(hi), Some(lo)) = (hex_nibble(b0), hex_nibble(b1)) else {
+        let b = ptr::read_unaligned(src);
+        let Some(nibble) = hex_nibble(b) else {
             break;
         };
-        let byte_val = ((hi << 4) | lo) as ULONG;
-        ret = ret.wrapping_mul(16).wrapping_add(byte_val);
-        src = src.add(2);
+        ret = ret.wrapping_mul(16).wrapping_add(nibble as ULONG);
+        src = src.add(1);
     }
     ret
 }
@@ -1843,11 +1830,11 @@ pub unsafe extern "win64" fn OpenStreamOnFile(
         .or_else(|| std::fs::read(&win_path).ok())
         .unwrap_or_default();
     let hr = CreateStreamOnHGlobal(ptr::null_mut(), TRUE, lpp_stream);
-    if hr != S_OK || (*lpp_stream).is_null() {
+    let stream = ptr::read_unaligned(lpp_stream);
+    if hr != S_OK || stream.is_null() {
         return hr;
     }
     if !data.is_empty() {
-        let stream = ptr::read_unaligned(lpp_stream);
         let mut written: ULONG = 0;
         let _ = com_call_slot(
             stream,
@@ -3033,18 +3020,19 @@ unsafe extern "win64" fn iprop_get_props(
     if count == 0 {
         return S_OK;
     }
+    let inner = &(*this).inner;
+    let lp_more = inner.lp_more;
     let mut out_buf: LPVOID = ptr::null_mut();
-    let sc = MAPIAllocateBuffer(
+    let sc = call_allocate_buffer(
+        inner.lp_alloc,
         (count as usize * std::mem::size_of::<SPropValue>()) as ULONG,
         &mut out_buf,
     );
-    if sc < 0 {
-        return sc;
+    if sc < 0 || out_buf.is_null() {
+        return if sc < 0 { sc } else { MAPI_E_NOT_ENOUGH_MEMORY };
     }
     let out_arr = out_buf as *mut SPropValue;
     let tags = (lp_tags as *const u8).add(4) as *const ULONG;
-    let inner = &(*this).inner;
-    let lp_more = inner.lp_more;
 
     // Snapshot matching source pointers under the lock, then copy outside lock (Rule 9).
     let matches: Vec<(ULONG, Option<*const SPropValue>)> = {
@@ -3098,9 +3086,9 @@ unsafe extern "win64" fn iprop_get_prop_list(
     };
     let bytes = 4 + tags.len() * 4;
     let mut buf: LPVOID = ptr::null_mut();
-    let sc = MAPIAllocateBuffer(bytes as ULONG, &mut buf);
-    if sc < 0 {
-        return sc;
+    let sc = call_allocate_buffer((*this).inner.lp_alloc, bytes as ULONG, &mut buf);
+    if sc < 0 || buf.is_null() {
+        return if sc < 0 { sc } else { MAPI_E_NOT_ENOUGH_MEMORY };
     }
     ptr::write_unaligned(buf as *mut ULONG, tags.len() as ULONG);
     let dst = (buf as *mut u8).add(4) as *mut ULONG;
@@ -3245,9 +3233,9 @@ unsafe extern "win64" fn iprop_delete_props(
     if !lpp_probs.is_null() && !probs.is_empty() {
         let bytes = 4 + probs.len() * std::mem::size_of::<SPropProblem>();
         let mut buf: LPVOID = ptr::null_mut();
-        let sc = MAPIAllocateBuffer(bytes as ULONG, &mut buf);
-        if sc < 0 {
-            return sc;
+        let sc = call_allocate_buffer(inner.lp_alloc, bytes as ULONG, &mut buf);
+        if sc < 0 || buf.is_null() {
+            return if sc < 0 { sc } else { MAPI_E_NOT_ENOUGH_MEMORY };
         }
         ptr::write_unaligned(buf as *mut ULONG, probs.len() as ULONG);
         let dst = (buf as *mut u8).add(4) as *mut SPropProblem;
@@ -3608,8 +3596,44 @@ mod tests {
             assert_eq!(UFromSz(b"105679abc\0".as_ptr()), 105679);
             assert_eq!(UFromSz(b" 4\0".as_ptr()), 0);
             assert_eq!(UlFromSzHex(b"fF\0".as_ptr() as LPCWSTR), 0xFF);
+            assert_eq!(UlFromSzHex(b"0102\0".as_ptr() as LPCWSTR), 0x0102);
+            assert_eq!(UlFromSzHex(b"1234\0".as_ptr() as LPCWSTR), 0x1234);
+            assert_eq!(UlFromSzHex(b"F\0".as_ptr() as LPCWSTR), 0xF);
+            assert_eq!(UlFromSzHex(b"1a2Bz\0".as_ptr() as LPCWSTR), 0x1A2B);
             assert_eq!(IsBadBoundedStringPtr(b"TEST\0".as_ptr(), 4), TRUE);
             assert_eq!(IsBadBoundedStringPtr(b"TEST\0".as_ptr(), 5), FALSE);
+
+            // MNLS_CompareStringW 6-param Win64 ABI (matching CompareStringW)
+            let w_abc = strings::to_wide_z("Abc");
+            let w_abc_lo = strings::to_wide_z("abc");
+            let w_def = strings::to_wide_z("def");
+            assert_eq!(MNLS_CompareStringW(0, 0, w_abc.as_ptr(), -1, w_abc.as_ptr(), -1), 2);
+            assert_eq!(MNLS_CompareStringW(0, 1, w_abc.as_ptr(), -1, w_abc_lo.as_ptr(), -1), 2);
+            assert_eq!(MNLS_CompareStringW(0, 0, w_abc_lo.as_ptr(), -1, w_def.as_ptr(), -1), 1);
+            assert_eq!(MNLS_CompareStringW(0, 0, w_def.as_ptr(), -1, w_abc_lo.as_ptr(), -1), 3);
+
+            // SzFindLastCh 2-param Win64 ABI (SzFindLastCh@8)
+            let hay = b"ab/cd/ef\0";
+            let last_slash = SzFindLastCh(hay.as_ptr(), b'/' as WORD);
+            assert_eq!(last_slash as usize - hay.as_ptr() as usize, 5);
+            assert!(SzFindLastCh(hay.as_ptr(), b'z' as WORD).is_null());
+
+            // OpenStreamOnFile unaligned out pointer safety
+            let mut unaligned_buf = [0u8; std::mem::size_of::<LPVOID>() + 4];
+            let unaligned_out = unaligned_buf.as_mut_ptr().add(1) as *mut LPVOID;
+            let nonexistent = b"C:\\nonexistent_mapi_stream_test.bin\0";
+            let hr_stream = OpenStreamOnFile(
+                MAPIAllocateBuffer as *const () as LPVOID,
+                MAPIFreeBuffer as *const () as LPVOID,
+                0,
+                nonexistent.as_ptr() as LPWSTR,
+                ptr::null_mut(),
+                unaligned_out,
+            );
+            assert_eq!(hr_stream, S_OK);
+            let stream = ptr::read_unaligned(unaligned_out);
+            assert!(!stream.is_null());
+            assert_eq!(UlRelease(stream), 0);
         }
     }
 

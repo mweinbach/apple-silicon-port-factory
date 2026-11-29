@@ -15,8 +15,10 @@ use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ptr;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::Export;
 
@@ -685,7 +687,7 @@ pub fn run_bpf_program(insns: &[BpfInsn], pkt: &[u8], wirelen: u32) -> u32 {
                     BPF_XOR => a ^= rhs,
                     BPF_LSH => a = if rhs >= 32 { 0 } else { a << rhs },
                     BPF_RSH => a = if rhs >= 32 { 0 } else { a >> rhs },
-                    BPF_NEG => a = (-(a as i32)) as u32,
+                    BPF_NEG => a = a.wrapping_neg(),
                     _ => return 0,
                 }
             }
@@ -1005,7 +1007,6 @@ struct PcapHandle {
     nonblock: i32,
     tstamp_type: i32,
     tstamp_precision: i32,
-    break_loop: AtomicBool,
     filter: Option<Vec<BpfInsn>>,
     stats: PcapStatWin32,
     last_hdr: Box<PcapPkthdrWin32>,
@@ -1027,7 +1028,6 @@ impl PcapHandle {
             nonblock: 0,
             tstamp_type: PCAP_TSTAMP_HOST,
             tstamp_precision: precision,
-            break_loop: AtomicBool::new(false),
             filter: None,
             stats: PcapStatWin32::default(),
             last_hdr: Box::new(PcapPkthdrWin32::default()),
@@ -1048,17 +1048,42 @@ impl PcapHandle {
     }
 }
 
+struct PcapHandleEntry {
+    break_loop: AtomicBool,
+    #[cfg(target_os = "macos")]
+    live_raw: AtomicUsize,
+    #[cfg(target_os = "macos")]
+    live_io_lock: Mutex<()>,
+    inner: Mutex<PcapHandle>,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for PcapHandleEntry {
+    fn drop(&mut self) {
+        let raw = self.live_raw.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            if let Some(lp) = macos_libpcap::get() {
+                unsafe { (lp.close)(raw as *mut std::ffi::c_void) };
+            }
+        }
+    }
+}
+
 struct PcapDumper {
     file: File,
 }
 
-static PCAP_HANDLES: OnceLock<Mutex<HashMap<usize, Box<PcapHandle>>>> = OnceLock::new();
+static PCAP_HANDLES: OnceLock<Mutex<HashMap<usize, Arc<PcapHandleEntry>>>> = OnceLock::new();
 static PCAP_DUMPERS: OnceLock<Mutex<HashMap<usize, Box<PcapDumper>>>> = OnceLock::new();
 static NEXT_ID: OnceLock<Mutex<usize>> = OnceLock::new();
 static LOOKUPDEV_NAME: OnceLock<Mutex<Option<CString>>> = OnceLock::new();
 
-fn handles() -> &'static Mutex<HashMap<usize, Box<PcapHandle>>> {
+fn handles() -> &'static Mutex<HashMap<usize, Arc<PcapHandleEntry>>> {
     PCAP_HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_handle(pcap: usize) -> Option<Arc<PcapHandleEntry>> {
+    handles().lock().unwrap().get(&pcap).cloned()
 }
 
 fn dumpers() -> &'static Mutex<HashMap<usize, Box<PcapDumper>>> {
@@ -1066,12 +1091,25 @@ fn dumpers() -> &'static Mutex<HashMap<usize, Box<PcapDumper>>> {
 }
 
 fn alloc_handle(h: PcapHandle) -> usize {
+    #[cfg(target_os = "macos")]
+    let initial_raw = match h.kind {
+        PcapKind::LiveMacos { raw } => raw,
+        _ => 0,
+    };
+    let entry = Arc::new(PcapHandleEntry {
+        break_loop: AtomicBool::new(false),
+        #[cfg(target_os = "macos")]
+        live_raw: AtomicUsize::new(initial_raw),
+        #[cfg(target_os = "macos")]
+        live_io_lock: Mutex::new(()),
+        inner: Mutex::new(h),
+    });
     let id = {
         let mut g = NEXT_ID.get_or_init(|| Mutex::new(0x5043_0000)).lock().unwrap();
         *g = g.wrapping_add(0x10);
         *g
     };
-    handles().lock().unwrap().insert(id, Box::new(h));
+    handles().lock().unwrap().insert(id, entry);
     id
 }
 
@@ -1771,10 +1809,10 @@ pub unsafe extern "win64" fn pcap_create(source: *const u8, errbuf: *mut u8) -> 
 }
 
 pub unsafe extern "win64" fn pcap_activate(pcap: usize) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     let source = match &h.kind {
         PcapKind::Unactivated { source } => source.clone(),
         _ => return PCAP_ERROR_ACTIVATED,
@@ -1801,6 +1839,7 @@ pub unsafe extern "win64" fn pcap_activate(pcap: usize) -> i32 {
                     h.linktype = (lp.datalink)(raw);
                     h.snaplen = (lp.snapshot)(raw);
                     h.kind = PcapKind::LiveMacos { raw: raw as usize };
+                    entry.live_raw.store(raw as usize, Ordering::Release);
                     return 0;
                 }
                 let msg = CStr::from_ptr(local_err.as_ptr() as *const libc::c_char)
@@ -1865,24 +1904,31 @@ pub unsafe extern "win64" fn pcap_hopen_offline_with_tstamp_precision(
 
 pub unsafe extern "win64" fn pcap_close(pcap: usize) {
     let removed = handles().lock().unwrap().remove(&pcap);
-    #[cfg(target_os = "macos")]
-    if let Some(h) = removed {
-        if let PcapKind::LiveMacos { raw } = h.kind {
-            if let Some(lp) = macos_libpcap::get() {
-                (lp.close)(raw as *mut std::ffi::c_void);
+    if let Some(entry) = removed {
+        entry.break_loop.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "macos")]
+        {
+            let raw = entry.live_raw.load(Ordering::Acquire);
+            if raw != 0 {
+                if let Some(lp) = macos_libpcap::get() {
+                    (lp.breakloop)(raw as *mut std::ffi::c_void);
+                }
             }
         }
+        // Final Drop of Arc<PcapHandleEntry> invokes (lp.close) once any in-flight call finishes.
+        drop(entry);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = removed;
 }
 
 pub unsafe extern "win64" fn pcap_breakloop(pcap: usize) {
-    let guard = handles().lock().unwrap();
-    if let Some(h) = guard.get(&pcap) {
-        h.break_loop.store(true, Ordering::SeqCst);
-        #[cfg(target_os = "macos")]
-        if let PcapKind::LiveMacos { raw } = h.kind {
+    let Some(entry) = get_handle(pcap) else {
+        return;
+    };
+    entry.break_loop.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    {
+        let raw = entry.live_raw.load(Ordering::Acquire);
+        if raw != 0 {
             if let Some(lp) = macos_libpcap::get() {
                 (lp.breakloop)(raw as *mut std::ffi::c_void);
             }
@@ -1901,11 +1947,11 @@ pub unsafe extern "win64" fn pcap_compile(
         return PCAP_ERROR;
     }
     let expr = read_cstr(str_ptr).unwrap_or_default();
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
     let (linktype, snaplen) = {
-        let guard = handles().lock().unwrap();
-        let Some(h) = guard.get(&pcap) else {
-            return PCAP_ERROR;
-        };
+        let h = entry.inner.lock().unwrap();
         (h.linktype, h.snaplen)
     };
 
@@ -1935,9 +1981,7 @@ pub unsafe extern "win64" fn pcap_compile(
             0
         }
         Err(msg) => {
-            if let Some(h) = handles().lock().unwrap().get_mut(&pcap) {
-                h.set_err(&msg);
-            }
+            entry.inner.lock().unwrap().set_err(&msg);
             PCAP_ERROR
         }
     }
@@ -1982,6 +2026,9 @@ pub unsafe extern "win64" fn pcap_setfilter(pcap: usize, fp: *mut BpfProgram) ->
     if fp.is_null() {
         return PCAP_ERROR;
     }
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
     let prog = ptr::read_unaligned(fp);
     let mut insns = Vec::with_capacity(prog.bf_len as usize);
     if prog.bf_len > 0 {
@@ -1992,17 +2039,12 @@ pub unsafe extern "win64" fn pcap_setfilter(pcap: usize, fp: *mut BpfProgram) ->
             insns.push(ptr::read_unaligned(prog.bf_insns.add(i)));
         }
         if !validate_bpf_program(&insns) {
-            if let Some(h) = handles().lock().unwrap().get_mut(&pcap) {
-                h.set_err("Invalid BPF program");
-            }
+            entry.inner.lock().unwrap().set_err("Invalid BPF program");
             return PCAP_ERROR;
         }
     }
 
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
-        return PCAP_ERROR;
-    };
+    let mut h = entry.inner.lock().unwrap();
     if !h.is_activated() {
         return PCAP_ERROR_NOT_ACTIVATED;
     }
@@ -2010,8 +2052,16 @@ pub unsafe extern "win64" fn pcap_setfilter(pcap: usize, fp: *mut BpfProgram) ->
     #[cfg(target_os = "macos")]
     if let PcapKind::LiveMacos { raw } = h.kind {
         if let Some(lp) = macos_libpcap::get() {
-            let mut copy = prog;
-            let rc = (lp.setfilter)(raw as *mut std::ffi::c_void, &mut copy);
+            let mut aligned_prog = BpfProgram {
+                bf_len: insns.len() as u32,
+                _pad: 0,
+                bf_insns: if insns.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    insns.as_mut_ptr()
+                },
+            };
+            let rc = (lp.setfilter)(raw as *mut std::ffi::c_void, &mut aligned_prog);
             if rc != 0 {
                 return rc;
             }
@@ -2124,11 +2174,14 @@ pub unsafe extern "win64" fn bpf_image(p: *const BpfInsn, n: i32) -> *const u8 {
 pub unsafe extern "win64" fn bpf_dump(_p: *const BpfProgram, _option: i32) {}
 
 pub unsafe extern "win64" fn pcap_datalink(pcap: usize) -> i32 {
-    let guard = handles().lock().unwrap();
-    match guard.get(&pcap) {
-        Some(h) if h.is_activated() => h.linktype,
-        Some(_) => PCAP_ERROR_NOT_ACTIVATED,
-        None => PCAP_ERROR,
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
+    let h = entry.inner.lock().unwrap();
+    if h.is_activated() {
+        h.linktype
+    } else {
+        PCAP_ERROR_NOT_ACTIVATED
     }
 }
 
@@ -2137,10 +2190,10 @@ pub unsafe extern "win64" fn pcap_datalink_ext(pcap: usize) -> i32 {
 }
 
 pub unsafe extern "win64" fn pcap_set_datalink(pcap: usize, dlt: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if !h.is_activated() {
         return PCAP_ERROR_NOT_ACTIVATED;
     }
@@ -2152,12 +2205,15 @@ pub unsafe extern "win64" fn pcap_list_datalinks(pcap: usize, dlt_buf: *mut *mut
     if dlt_buf.is_null() {
         return PCAP_ERROR;
     }
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
     let link = {
-        let guard = handles().lock().unwrap();
-        match guard.get(&pcap) {
-            Some(h) if h.is_activated() => h.linktype,
-            Some(_) => return PCAP_ERROR_NOT_ACTIVATED,
-            None => return PCAP_ERROR,
+        let h = entry.inner.lock().unwrap();
+        if h.is_activated() {
+            h.linktype
+        } else {
+            return PCAP_ERROR_NOT_ACTIVATED;
         }
     };
     let arr = libc::malloc(std::mem::size_of::<i32>()) as *mut i32;
@@ -2225,14 +2281,8 @@ pub unsafe extern "win64" fn pcap_datalink_val_to_description_or_dlt(dlt: i32) -
 }
 
 pub unsafe extern "win64" fn pcap_list_tstamp_types(pcap: usize, typesp: *mut *mut i32) -> i32 {
-    if typesp.is_null() {
+    if typesp.is_null() || get_handle(pcap).is_none() {
         return PCAP_ERROR;
-    }
-    {
-        let guard = handles().lock().unwrap();
-        if !guard.contains_key(&pcap) {
-            return PCAP_ERROR;
-        }
     }
     let arr = libc::malloc(std::mem::size_of::<i32>()) as *mut i32;
     if arr.is_null() {
@@ -2281,11 +2331,11 @@ pub unsafe extern "win64" fn pcap_tstamp_type_val_to_description(tstamp_type: i3
 }
 
 pub unsafe extern "win64" fn pcap_geterr(pcap: usize) -> *const u8 {
-    let guard = handles().lock().unwrap();
-    match guard.get(&pcap) {
-        Some(h) => h.errbuf.as_ptr(),
-        None => ptr::null(),
-    }
+    let Some(entry) = get_handle(pcap) else {
+        return ptr::null();
+    };
+    let h = entry.inner.lock().unwrap();
+    h.errbuf.as_ptr()
 }
 
 pub unsafe extern "win64" fn pcap_perror(_pcap: usize, _prefix: *const u8) {}
@@ -2332,28 +2382,34 @@ pub unsafe extern "win64" fn pcap_strerror(error: i32) -> *const u8 {
 }
 
 pub unsafe extern "win64" fn pcap_snapshot(pcap: usize) -> i32 {
-    let guard = handles().lock().unwrap();
-    match guard.get(&pcap) {
-        Some(h) if h.is_activated() => h.snaplen,
-        Some(_) => PCAP_ERROR_NOT_ACTIVATED,
-        None => PCAP_ERROR,
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
+    let h = entry.inner.lock().unwrap();
+    if h.is_activated() {
+        h.snaplen
+    } else {
+        PCAP_ERROR_NOT_ACTIVATED
     }
 }
 
 pub unsafe extern "win64" fn pcap_bufsize(pcap: usize) -> i32 {
-    let guard = handles().lock().unwrap();
-    match guard.get(&pcap) {
-        Some(h) => h.bufsize,
-        None => PCAP_ERROR,
-    }
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
+    let sz = entry.inner.lock().unwrap().bufsize;
+    sz
 }
 
 pub unsafe extern "win64" fn pcap_can_set_rfmon(pcap: usize) -> i32 {
-    let guard = handles().lock().unwrap();
-    match guard.get(&pcap) {
-        Some(h) if !h.is_activated() => 0,
-        Some(_) => PCAP_ERROR_ACTIVATED,
-        None => PCAP_ERROR,
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
+    let h = entry.inner.lock().unwrap();
+    if !h.is_activated() {
+        0
+    } else {
+        PCAP_ERROR_ACTIVATED
     }
 }
 
@@ -2362,43 +2418,43 @@ pub unsafe extern "win64" fn pcap_get_airpcap_handle(_pcap: usize) -> usize {
 }
 
 pub unsafe extern "win64" fn pcap_get_tstamp_precision(pcap: usize) -> i32 {
-    let guard = handles().lock().unwrap();
-    match guard.get(&pcap) {
-        Some(h) => h.tstamp_precision,
-        None => PCAP_ERROR,
-    }
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
+    let prec = entry.inner.lock().unwrap().tstamp_precision;
+    prec
 }
 
 pub unsafe extern "win64" fn pcap_major_version(pcap: usize) -> i32 {
-    let guard = handles().lock().unwrap();
-    match guard.get(&pcap) {
-        Some(h) => match h.kind {
-            PcapKind::Offline { version_major, .. } => version_major as i32,
-            _ => 2,
-        },
-        None => PCAP_ERROR,
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
+    let h = entry.inner.lock().unwrap();
+    match h.kind {
+        PcapKind::Offline { version_major, .. } => version_major as i32,
+        _ => 2,
     }
 }
 
 pub unsafe extern "win64" fn pcap_minor_version(pcap: usize) -> i32 {
-    let guard = handles().lock().unwrap();
-    match guard.get(&pcap) {
-        Some(h) => match h.kind {
-            PcapKind::Offline { version_minor, .. } => version_minor as i32,
-            _ => 4,
-        },
-        None => PCAP_ERROR,
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
+    let h = entry.inner.lock().unwrap();
+    match h.kind {
+        PcapKind::Offline { version_minor, .. } => version_minor as i32,
+        _ => 4,
     }
 }
 
 pub unsafe extern "win64" fn pcap_is_swapped(pcap: usize) -> i32 {
-    let guard = handles().lock().unwrap();
-    match guard.get(&pcap) {
-        Some(h) => match h.kind {
-            PcapKind::Offline { swapped, .. } => i32::from(swapped),
-            _ => 0,
-        },
-        None => PCAP_ERROR,
+    let Some(entry) = get_handle(pcap) else {
+        return PCAP_ERROR;
+    };
+    let h = entry.inner.lock().unwrap();
+    match h.kind {
+        PcapKind::Offline { swapped, .. } => i32::from(swapped),
+        _ => 0,
     }
 }
 
@@ -2406,10 +2462,10 @@ pub unsafe extern "win64" fn pcap_stats(pcap: usize, ps: *mut PcapStatWin32) -> 
     if ps.is_null() {
         return PCAP_ERROR;
     }
-    let guard = handles().lock().unwrap();
-    let Some(h) = guard.get(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let h = entry.inner.lock().unwrap();
     if !h.is_activated() {
         return PCAP_ERROR_NOT_ACTIVATED;
     }
@@ -2421,22 +2477,22 @@ pub unsafe extern "win64" fn pcap_stats_ex(pcap: usize, pcap_stat_size: *mut i32
     if !pcap_stat_size.is_null() {
         ptr::write_unaligned(pcap_stat_size, std::mem::size_of::<PcapStatWin32>() as i32);
     }
-    let guard = handles().lock().unwrap();
-    let Some(h) = guard.get(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return ptr::null_mut();
     };
+    let stats = entry.inner.lock().unwrap().stats;
     let out = libc::malloc(std::mem::size_of::<PcapStatWin32>()) as *mut PcapStatWin32;
     if !out.is_null() {
-        ptr::write_unaligned(out, h.stats);
+        ptr::write_unaligned(out, stats);
     }
     out
 }
 
 pub unsafe extern "win64" fn pcap_set_buffer_size(pcap: usize, size: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if h.is_activated() {
         return PCAP_ERROR_ACTIVATED;
     }
@@ -2447,10 +2503,10 @@ pub unsafe extern "win64" fn pcap_set_buffer_size(pcap: usize, size: i32) -> i32
 }
 
 pub unsafe extern "win64" fn pcap_setbuff(pcap: usize, dim: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if dim > 0 {
         h.bufsize = dim;
     }
@@ -2458,10 +2514,10 @@ pub unsafe extern "win64" fn pcap_setbuff(pcap: usize, dim: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn pcap_set_immediate_mode(pcap: usize, mode: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if h.is_activated() {
         return PCAP_ERROR_ACTIVATED;
     }
@@ -2470,10 +2526,10 @@ pub unsafe extern "win64" fn pcap_set_immediate_mode(pcap: usize, mode: i32) -> 
 }
 
 pub unsafe extern "win64" fn pcap_set_promisc(pcap: usize, promisc: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if h.is_activated() {
         return PCAP_ERROR_ACTIVATED;
     }
@@ -2482,10 +2538,10 @@ pub unsafe extern "win64" fn pcap_set_promisc(pcap: usize, promisc: i32) -> i32 
 }
 
 pub unsafe extern "win64" fn pcap_set_rfmon(pcap: usize, rfmon: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if h.is_activated() {
         return PCAP_ERROR_ACTIVATED;
     }
@@ -2494,10 +2550,10 @@ pub unsafe extern "win64" fn pcap_set_rfmon(pcap: usize, rfmon: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn pcap_set_snaplen(pcap: usize, snaplen: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if h.is_activated() {
         return PCAP_ERROR_ACTIVATED;
     }
@@ -2508,10 +2564,10 @@ pub unsafe extern "win64" fn pcap_set_snaplen(pcap: usize, snaplen: i32) -> i32 
 }
 
 pub unsafe extern "win64" fn pcap_set_timeout(pcap: usize, to_ms: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if h.is_activated() {
         return PCAP_ERROR_ACTIVATED;
     }
@@ -2520,10 +2576,10 @@ pub unsafe extern "win64" fn pcap_set_timeout(pcap: usize, to_ms: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn pcap_set_tstamp_precision(pcap: usize, precision: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if h.is_activated() {
         return PCAP_ERROR_ACTIVATED;
     }
@@ -2535,10 +2591,10 @@ pub unsafe extern "win64" fn pcap_set_tstamp_precision(pcap: usize, precision: i
 }
 
 pub unsafe extern "win64" fn pcap_set_tstamp_type(pcap: usize, tstamp_type: i32) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     if h.is_activated() {
         return PCAP_ERROR_ACTIVATED;
     }
@@ -2550,11 +2606,11 @@ pub unsafe extern "win64" fn pcap_set_tstamp_type(pcap: usize, tstamp_type: i32)
 }
 
 pub unsafe extern "win64" fn pcap_setnonblock(pcap: usize, nonblock: i32, errbuf: *mut u8) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         write_errbuf(errbuf, "Invalid pcap handle");
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     #[cfg(target_os = "macos")]
     if let PcapKind::LiveMacos { raw } = h.kind {
         if let Some(lp) = macos_libpcap::get() {
@@ -2570,11 +2626,11 @@ pub unsafe extern "win64" fn pcap_setnonblock(pcap: usize, nonblock: i32, errbuf
 }
 
 pub unsafe extern "win64" fn pcap_getnonblock(pcap: usize, errbuf: *mut u8) -> i32 {
-    let guard = handles().lock().unwrap();
-    let Some(h) = guard.get(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         write_errbuf(errbuf, "Invalid pcap handle");
         return PCAP_ERROR;
     };
+    let h = entry.inner.lock().unwrap();
     #[cfg(target_os = "macos")]
     if let PcapKind::LiveMacos { raw } = h.kind {
         if let Some(lp) = macos_libpcap::get() {
@@ -2585,39 +2641,19 @@ pub unsafe extern "win64" fn pcap_getnonblock(pcap: usize, errbuf: *mut u8) -> i
 }
 
 pub unsafe extern "win64" fn pcap_setdirection(pcap: usize, _d: i32) -> i32 {
-    let guard = handles().lock().unwrap();
-    if guard.contains_key(&pcap) {
-        0
-    } else {
-        PCAP_ERROR
-    }
+    if get_handle(pcap).is_some() { 0 } else { PCAP_ERROR }
 }
 
 pub unsafe extern "win64" fn pcap_setmintocopy(pcap: usize, _size: i32) -> i32 {
-    let guard = handles().lock().unwrap();
-    if guard.contains_key(&pcap) {
-        0
-    } else {
-        PCAP_ERROR
-    }
+    if get_handle(pcap).is_some() { 0 } else { PCAP_ERROR }
 }
 
 pub unsafe extern "win64" fn pcap_setmode(pcap: usize, _mode: i32) -> i32 {
-    let guard = handles().lock().unwrap();
-    if guard.contains_key(&pcap) {
-        0
-    } else {
-        PCAP_ERROR
-    }
+    if get_handle(pcap).is_some() { 0 } else { PCAP_ERROR }
 }
 
 pub unsafe extern "win64" fn pcap_setuserbuffer(pcap: usize, _size: i32) -> i32 {
-    let guard = handles().lock().unwrap();
-    if guard.contains_key(&pcap) {
-        0
-    } else {
-        PCAP_ERROR
-    }
+    if get_handle(pcap).is_some() { 0 } else { PCAP_ERROR }
 }
 
 pub unsafe extern "win64" fn pcap_setsampling(_pcap: usize) -> *mut u8 {
@@ -2629,14 +2665,58 @@ pub unsafe extern "win64" fn pcap_next_ex(
     pkt_header: *mut *const PcapPkthdrWin32,
     pkt_data: *mut *const u8,
 ) -> i32 {
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
-    if h.break_loop.swap(false, Ordering::SeqCst) {
+    if entry.break_loop.swap(false, Ordering::SeqCst) {
         return PCAP_ERROR_BREAK;
     }
 
+    // For live macOS capture, release both the global handle table lock and the
+    // per-handle state mutex before invoking blocking libpcap `next_ex`, so
+    // `pcap_breakloop` and all other handles never stall or deadlock.
+    #[cfg(target_os = "macos")]
+    {
+        let raw = entry.live_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            let Some(lp) = macos_libpcap::get() else {
+                return PCAP_ERROR;
+            };
+            let _io_guard = entry.live_io_lock.lock().unwrap();
+            if entry.break_loop.swap(false, Ordering::SeqCst) {
+                return PCAP_ERROR_BREAK;
+            }
+            let mut dhdr: *mut macos_libpcap::DarwinPcapPkthdr = ptr::null_mut();
+            let mut ddata: *const u8 = ptr::null();
+            let rc = (lp.next_ex)(raw as *mut std::ffi::c_void, &mut dhdr, &mut ddata);
+            if rc == 1 && !dhdr.is_null() && !ddata.is_null() {
+                let kh = ptr::read_unaligned(dhdr);
+                let mut h = entry.inner.lock().unwrap();
+                h.last_pkt.clear();
+                h.last_pkt.extend_from_slice(std::slice::from_raw_parts(ddata, kh.caplen as usize));
+                *h.last_hdr = PcapPkthdrWin32 {
+                    ts: PcapTimevalWin32 {
+                        tv_sec: kh.ts.tv_sec as i32,
+                        tv_usec: kh.ts.tv_usec,
+                    },
+                    caplen: kh.caplen,
+                    len: kh.len,
+                };
+                h.stats.ps_recv = h.stats.ps_recv.wrapping_add(1);
+                h.stats.ps_capt = h.stats.ps_capt.wrapping_add(1);
+                if !pkt_header.is_null() {
+                    ptr::write_unaligned(pkt_header, &*h.last_hdr as *const PcapPkthdrWin32);
+                }
+                if !pkt_data.is_null() {
+                    ptr::write_unaligned(pkt_data, h.last_pkt.as_ptr());
+                }
+            }
+            return rc;
+        }
+    }
+
+    let mut guard = entry.inner.lock().unwrap();
+    let h = &mut *guard;
     match &mut h.kind {
         PcapKind::Unactivated { .. } => PCAP_ERROR_NOT_ACTIVATED,
         PcapKind::Dead => {
@@ -2712,37 +2792,7 @@ pub unsafe extern "win64" fn pcap_next_ex(
             }
         }
         #[cfg(target_os = "macos")]
-        PcapKind::LiveMacos { raw } => {
-            let raw_ptr = *raw as *mut std::ffi::c_void;
-            let Some(lp) = macos_libpcap::get() else {
-                return PCAP_ERROR;
-            };
-            let mut dhdr: *mut macos_libpcap::DarwinPcapPkthdr = ptr::null_mut();
-            let mut ddata: *const u8 = ptr::null();
-            let rc = (lp.next_ex)(raw_ptr, &mut dhdr, &mut ddata);
-            if rc == 1 && !dhdr.is_null() && !ddata.is_null() {
-                let kh = ptr::read_unaligned(dhdr);
-                h.last_pkt.clear();
-                h.last_pkt.extend_from_slice(std::slice::from_raw_parts(ddata, kh.caplen as usize));
-                *h.last_hdr = PcapPkthdrWin32 {
-                    ts: PcapTimevalWin32 {
-                        tv_sec: kh.ts.tv_sec as i32,
-                        tv_usec: kh.ts.tv_usec,
-                    },
-                    caplen: kh.caplen,
-                    len: kh.len,
-                };
-                h.stats.ps_recv = h.stats.ps_recv.wrapping_add(1);
-                h.stats.ps_capt = h.stats.ps_capt.wrapping_add(1);
-                if !pkt_header.is_null() {
-                    ptr::write_unaligned(pkt_header, &*h.last_hdr as *const PcapPkthdrWin32);
-                }
-                if !pkt_data.is_null() {
-                    ptr::write_unaligned(pkt_data, h.last_pkt.as_ptr());
-                }
-            }
-            rc
-        }
+        PcapKind::LiveMacos { .. } => PCAP_ERROR,
     }
 }
 
@@ -2825,10 +2875,10 @@ pub unsafe extern "win64" fn pcap_sendpacket(pcap: usize, buf: *const u8, size: 
     if buf.is_null() || size < 0 {
         return PCAP_ERROR;
     }
-    let mut guard = handles().lock().unwrap();
-    let Some(h) = guard.get_mut(&pcap) else {
+    let Some(entry) = get_handle(pcap) else {
         return PCAP_ERROR;
     };
+    let mut h = entry.inner.lock().unwrap();
     #[cfg(target_os = "macos")]
     if let PcapKind::LiveMacos { raw } = h.kind {
         if let Some(lp) = macos_libpcap::get() {
@@ -2855,11 +2905,11 @@ pub unsafe extern "win64" fn pcap_dump_open(pcap: usize, fname: *const u8) -> us
     let Some(win_path) = read_cstr(fname) else {
         return 0;
     };
+    let Some(entry) = get_handle(pcap) else {
+        return 0;
+    };
     let (linktype, snaplen, nano) = {
-        let guard = handles().lock().unwrap();
-        let Some(h) = guard.get(&pcap) else {
-            return 0;
-        };
+        let h = entry.inner.lock().unwrap();
         (h.linktype, h.snaplen, h.tstamp_precision == PCAP_TSTAMP_PRECISION_NANO)
     };
 
@@ -2867,9 +2917,7 @@ pub unsafe extern "win64" fn pcap_dump_open(pcap: usize, fname: *const u8) -> us
     let mut file = match File::create(&host_path).or_else(|_| File::create(&win_path)) {
         Ok(f) => f,
         Err(e) => {
-            if let Some(h) = handles().lock().unwrap().get_mut(&pcap) {
-                h.set_err(&format!("Cannot create dump file: {e}"));
-            }
+            entry.inner.lock().unwrap().set_err(&format!("Cannot create dump file: {e}"));
             return 0;
         }
     };
@@ -3041,14 +3089,20 @@ pub unsafe extern "win64" fn pcap_sendqueue_queue(
     }
     let mut q = ptr::read_unaligned(queue);
     let hdr = ptr::read_unaligned(pkt_header);
-    let needed = std::mem::size_of::<PcapPkthdrWin32>() as u32 + hdr.caplen;
-    if q.len.saturating_add(needed) > q.maxlen || q.buffer.is_null() {
+    let hdr_sz = std::mem::size_of::<PcapPkthdrWin32>() as u32;
+    let Some(needed) = hdr_sz.checked_add(hdr.caplen) else {
+        return -1;
+    };
+    let Some(new_len) = q.len.checked_add(needed) else {
+        return -1;
+    };
+    if new_len > q.maxlen || q.buffer.is_null() {
         return -1;
     }
     let dst = q.buffer.add(q.len as usize);
     ptr::write_unaligned(dst as *mut PcapPkthdrWin32, hdr);
-    ptr::copy_nonoverlapping(pkt_data, dst.add(std::mem::size_of::<PcapPkthdrWin32>()), hdr.caplen as usize);
-    q.len += needed;
+    ptr::copy_nonoverlapping(pkt_data, dst.add(hdr_sz as usize), hdr.caplen as usize);
+    q.len = new_len;
     ptr::write_unaligned(queue, q);
     0
 }
@@ -3067,16 +3121,21 @@ pub unsafe extern "win64" fn pcap_sendqueue_transmit(
     }
     let mut off = 0u32;
     let hdr_sz = std::mem::size_of::<PcapPkthdrWin32>() as u32;
-    while off + hdr_sz <= q.len {
+    while let Some(pkt_start) = off.checked_add(hdr_sz) {
+        if pkt_start > q.len {
+            break;
+        }
         let hdr = ptr::read_unaligned(q.buffer.add(off as usize) as *const PcapPkthdrWin32);
-        let pkt_start = off + hdr_sz;
-        if pkt_start + hdr.caplen > q.len {
+        let Some(pkt_end) = pkt_start.checked_add(hdr.caplen) else {
+            break;
+        };
+        if pkt_end > q.len || hdr.caplen > i32::MAX as u32 {
             break;
         }
         if pcap_sendpacket(pcap, q.buffer.add(pkt_start as usize), hdr.caplen as i32) != 0 {
             break;
         }
-        off = pkt_start + hdr.caplen;
+        off = pkt_end;
     }
     off
 }
@@ -3469,6 +3528,60 @@ mod tests {
             assert!(!mac.is_null());
             assert_eq!(std::slice::from_raw_parts(mac, 6), &[0x01, 0x23, 0x45, 0xab, 0xcd, 0xef]);
             assert!(pcap_ether_aton(b"not-a-mac\0".as_ptr()).is_null());
+        }
+    }
+
+    #[test]
+    fn test_bpf_neg_min_sendqueue_overflow_and_breakloop() {
+        unsafe {
+            // BPF_NEG on 0x8000_0000 (i32::MIN) must wrap cleanly without panicking.
+            let neg_prog = [
+                insn(BPF_LD | BPF_W | BPF_IMM, 0, 0, 0x8000_0000),
+                insn(BPF_ALU | BPF_NEG, 0, 0, 0),
+                insn(BPF_RET | BPF_A, 0, 0, 0),
+            ];
+            assert!(validate_bpf_program(&neg_prog));
+            assert_eq!(run_bpf_program(&neg_prog, &[0u8; 4], 4), 0x8000_0000);
+
+            // pcap_sendqueue_queue must reject overflowing caplen cleanly without panic or OOB.
+            let q = pcap_sendqueue_alloc(64);
+            assert!(!q.is_null());
+            let bad_hdr = PcapPkthdrWin32 {
+                ts: PcapTimevalWin32 { tv_sec: 0, tv_usec: 0 },
+                caplen: u32::MAX - 4,
+                len: u32::MAX - 4,
+            };
+            let dummy = [0u8; 4];
+            assert_eq!(pcap_sendqueue_queue(q, &bad_hdr, dummy.as_ptr()), -1);
+            assert_eq!(ptr::read_unaligned(q).len, 0);
+
+            // Crafted overflowing caplen inside queue buffer must terminate transmit cleanly.
+            let mut crafted = ptr::read_unaligned(q);
+            ptr::write_unaligned(crafted.buffer as *mut PcapPkthdrWin32, bad_hdr);
+            crafted.len = std::mem::size_of::<PcapPkthdrWin32>() as u32;
+            ptr::write_unaligned(q, crafted);
+            let dead = pcap_open_dead(DLT_EN10MB, 65535);
+            assert_eq!(pcap_sendqueue_transmit(dead, q, 0), 0);
+            pcap_sendqueue_destroy(q);
+
+            // pcap_setfilter with unaligned guest BpfInsn buffer + pcap_breakloop.
+            let mut raw_bytes = [0u8; std::mem::size_of::<BpfInsn>() * 3 + 4];
+            let unaligned_insns = raw_bytes.as_mut_ptr().add(1) as *mut BpfInsn;
+            for (i, ins) in neg_prog.iter().enumerate() {
+                ptr::write_unaligned(unaligned_insns.add(i), *ins);
+            }
+            let mut prog = BpfProgram {
+                bf_len: neg_prog.len() as u32,
+                _pad: 0,
+                bf_insns: unaligned_insns,
+            };
+            assert_eq!(pcap_setfilter(dead, &mut prog), 0);
+
+            pcap_breakloop(dead);
+            let mut hdr_out: *const PcapPkthdrWin32 = ptr::null();
+            let mut data_out: *const u8 = ptr::null();
+            assert_eq!(pcap_next_ex(dead, &mut hdr_out, &mut data_out), PCAP_ERROR_BREAK);
+            pcap_close(dead);
         }
     }
 }

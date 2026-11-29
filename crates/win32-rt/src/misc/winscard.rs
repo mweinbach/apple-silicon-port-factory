@@ -209,7 +209,7 @@ unsafe fn parse_multisz_a(p: LPCSTR) -> Vec<String> {
             break;
         }
         let s = strings::from_ansi(cur);
-        let step = s.len() + 1;
+        let step = strings::strlen(cur) + 1;
         out.push(s);
         cur = cur.add(step);
     }
@@ -227,7 +227,7 @@ unsafe fn parse_multisz_w(p: LPCWSTR) -> Vec<String> {
             break;
         }
         let s = strings::from_wide(cur);
-        let units: usize = s.encode_utf16().count() + 1;
+        let units = strings::wcslen(cur) + 1;
         out.push(s);
         cur = cur.add(units);
     }
@@ -1390,6 +1390,24 @@ mod tests {
 
             assert_eq!(SCardReleaseContext(ctx), SCARD_S_SUCCESS);
             assert_eq!(SCardIsValidContext(ctx), ERROR_INVALID_HANDLE);
+        }
+    }
+
+    #[test]
+    fn parse_multisz_non_utf8_and_surrogates() {
+        unsafe {
+            // Non-UTF-8 CP1252 byte 0xE9 expands to 3 UTF-8 bytes (U+FFFD) under from_utf8_lossy;
+            // advancing by raw guest byte strlen+1 must land cleanly on "Second\0\0".
+            let multi_a: &[u8] = b"Caf\xe9\0Second\0\0";
+            let parsed_a = parse_multisz_a(multi_a.as_ptr());
+            assert_eq!(parsed_a.len(), 2);
+            assert_eq!(parsed_a[1], "Second");
+
+            // Lone UTF-16 surrogate 0xD800 + second entry must advance by raw wcslen+1.
+            let multi_w: &[u16] = &[b'A' as u16, 0xD800, 0, b'B' as u16, 0, 0];
+            let parsed_w = parse_multisz_w(multi_w.as_ptr());
+            assert_eq!(parsed_w.len(), 2);
+            assert_eq!(parsed_w[1], "B");
         }
     }
 }
