@@ -5066,6 +5066,11 @@ pub unsafe extern "win64" fn ubidi_openSized(
     h
 }
 
+fn ubidi_registry() -> &'static Mutex<HashMap<usize, Box<[u16]>>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, Box<[u16]>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub unsafe extern "win64" fn ubidi_close(bidi: *mut c_void) {
     if bidi.is_null() {
         return;
@@ -5073,6 +5078,11 @@ pub unsafe extern "win64" fn ubidi_close(bidi: *mut c_void) {
     if let Some(f) = icu_sym!("ubidi_close", unsafe extern "C" fn(*mut c_void)) {
         f(bidi);
     }
+    let old = ubidi_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(bidi as usize));
+    drop(old);
 }
 
 pub unsafe extern "win64" fn ubidi_setPara(
@@ -5094,15 +5104,32 @@ pub unsafe extern "win64" fn ubidi_setPara(
         write_err(status, U_UNSUPPORTED_ERROR);
         return;
     };
-    let aligned = read_u16_aligned(text, length);
-    f(
-        bidi,
-        aligned.as_ptr(),
-        aligned.len() as i32,
-        para_level,
-        embedding_levels,
-        &mut err,
-    );
+    // Per ICU's ubidi_setPara contract, UBiDi retains the text pointer without copying
+    // until the next ubidi_setPara or ubidi_close. Pin an owned boxed slice (stable address)
+    // in ubidi_registry() and drop any previous buffer only after ubidi_setPara returns.
+    let pinned: Option<Box<[u16]>> = if text.is_null() {
+        None
+    } else {
+        Some(read_u16_aligned(text, length).into_boxed_slice())
+    };
+    let (ptr, len) = match &pinned {
+        Some(buf) => (buf.as_ptr(), buf.len() as i32),
+        None => (std::ptr::null(), 0),
+    };
+    f(bidi, ptr, len, para_level, embedding_levels, &mut err);
+    if !bidi.is_null() {
+        let old = {
+            let mut map = ubidi_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(buf) = pinned {
+                map.insert(bidi as usize, buf)
+            } else {
+                map.remove(&(bidi as usize))
+            }
+        };
+        drop(old);
+    }
     write_err(status, err);
 }
 
@@ -5594,6 +5621,89 @@ mod tests {
             assert!(
                 crate::lookup("icu.dll", sym).is_some(),
                 "missing icu.dll!{sym}"
+            );
+        }
+    }
+
+    #[test]
+    fn ubidi_set_para_pins_text_until_next_call_and_close() {
+        unsafe {
+            let bidi = ubidi_open();
+            assert!(!bidi.is_null());
+
+            // Mixed LTR ("abc ") + RTL Hebrew ("\u{05D0}\u{05D1}\u{05D2}")
+            let mut guest_buf = to_wide_z("abc \u{05D0}\u{05D1}\u{05D2}");
+            let mut err = U_ZERO_ERROR;
+            ubidi_setPara(
+                bidi,
+                guest_buf.as_ptr(),
+                (guest_buf.len() - 1) as i32,
+                0xFE, // UBIDI_DEFAULT_LTR
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert!(!u_failure(err), "ubidi_setPara failed with {err}");
+            // Overwrite guest buffer to confirm UBiDi reads the pinned copy, not guest stack memory.
+            guest_buf.fill(0);
+            assert!(
+                ubidi_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(bidi as usize))
+            );
+            let dir = ubidi_getDirection(bidi);
+            assert_eq!(dir, 2); // UBIDI_MIXED
+            let runs = ubidi_countRuns(bidi, &mut err);
+            assert!(!u_failure(err));
+            assert_eq!(runs, 2);
+
+            // Replace paragraph with pure LTR text
+            let ltr = to_wide_z("hello");
+            err = U_ZERO_ERROR;
+            ubidi_setPara(
+                bidi,
+                ltr.as_ptr(),
+                (ltr.len() - 1) as i32,
+                0xFE,
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert!(!u_failure(err));
+            assert_eq!(ubidi_getDirection(bidi), 0); // UBIDI_LTR
+
+            // Null text passes null through safely and releases the pinned buffer
+            err = U_ZERO_ERROR;
+            ubidi_setPara(bidi, std::ptr::null(), 0, 0, std::ptr::null_mut(), &mut err);
+            assert!(
+                !ubidi_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(bidi as usize))
+            );
+
+            // Re-pin and verify ubidi_close releases registry entry
+            err = U_ZERO_ERROR;
+            ubidi_setPara(
+                bidi,
+                ltr.as_ptr(),
+                (ltr.len() - 1) as i32,
+                0,
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert!(!u_failure(err));
+            assert!(
+                ubidi_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(bidi as usize))
+            );
+            ubidi_close(bidi);
+            assert!(
+                !ubidi_registry()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains_key(&(bidi as usize))
             );
         }
     }

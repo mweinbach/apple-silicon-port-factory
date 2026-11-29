@@ -958,6 +958,9 @@ fn parse_msi_sql(sql: &str) -> Result<ParsedQuery, u32> {
                 .iter()
                 .position(|t| t.eq_ignore_ascii_case("VALUES"))
                 .ok_or(ERROR_BAD_QUERY_SYNTAX)?;
+            if vals_pos < 3 {
+                return Err(ERROR_BAD_QUERY_SYNTAX);
+            }
             let mut cols = Vec::new();
             for tok in &tokens[3..vals_pos] {
                 if tok != "(" && tok != ")" && tok != "," {
@@ -1012,7 +1015,12 @@ fn parse_msi_sql(sql: &str) -> Result<ParsedQuery, u32> {
                 .map(|p| p + from_pos + 2);
             let where_conds = match where_pos {
                 Some(wp) => {
-                    let end = order_pos.unwrap_or(tokens.len());
+                    if let Some(op) = order_pos {
+                        if op <= wp {
+                            return Err(ERROR_BAD_QUERY_SYNTAX);
+                        }
+                    }
+                    let end = order_pos.filter(|&op| op > wp).unwrap_or(tokens.len());
                     parse_where_clause(&tokens[wp + 1..end])
                 }
                 None => Vec::new(),
@@ -1041,6 +1049,9 @@ fn parse_msi_sql(sql: &str) -> Result<ParsedQuery, u32> {
                 .iter()
                 .position(|t| t.eq_ignore_ascii_case("SET"))
                 .ok_or(ERROR_BAD_QUERY_SYNTAX)?;
+            if set_pos < 2 {
+                return Err(ERROR_BAD_QUERY_SYNTAX);
+            }
             let where_pos = tokens[set_pos + 1..]
                 .iter()
                 .position(|t| t.eq_ignore_ascii_case("WHERE"))
@@ -4004,7 +4015,7 @@ unsafe extern "win64" fn installer_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_IDispatch, IID_IMsiServer])
+    qi_helper(this, riid, ppv, &[IID_IDispatch])
 }
 
 unsafe extern "win64" fn installer_get_type_info_count(
@@ -4368,9 +4379,33 @@ mod tests {
                 S_OK
             );
             assert!(!disp.is_null());
+            // IMsiServer is a distinct non-IDispatch interface; must return E_NOINTERFACE
+            // rather than exposing the 7-slot IDispatch vtable.
+            let mut srv: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                installer_qi(disp as *mut ComObj<MsiInstallerObj>, &IID_IMsiServer, &mut srv),
+                E_NOINTERFACE
+            );
+            assert!(srv.is_null());
             com_call_release(disp);
             com_call_release(cf);
         }
+    }
+
+    #[test]
+    fn parse_msi_sql_rejects_malformed_clause_order_without_panicking() {
+        assert!(matches!(
+            parse_msi_sql("INSERT INTO VALUES (1, 2)"),
+            Err(ERROR_BAD_QUERY_SYNTAX)
+        ));
+        assert!(matches!(
+            parse_msi_sql("SELECT * FROM T ORDER BY a WHERE b = 1"),
+            Err(ERROR_BAD_QUERY_SYNTAX)
+        ));
+        assert!(matches!(
+            parse_msi_sql("UPDATE SET a = 1 WHERE b = 2"),
+            Err(ERROR_BAD_QUERY_SYNTAX)
+        ));
     }
 
     #[test]

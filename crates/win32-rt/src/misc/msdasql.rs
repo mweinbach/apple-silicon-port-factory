@@ -87,15 +87,20 @@ fn sql_ok(rc: i16) -> bool {
     rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO
 }
 
-/// Minimal Win64 `DBPROPSET` header layout (24 bytes on x86-64).
+/// Win64 `DBPROPSET` layout (32 bytes on x86-64: `rgProperties` @ 0, `cProperties` @ 8,
+/// `guidPropertySet` (align 4) @ 12, 4 bytes trailing padding).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DbPropSet {
     rg_properties: *mut DbProp,
     c_properties: u32,
-    _pad: u32,
     guid_property_set: Guid,
 }
+
+const _: () = assert!(std::mem::size_of::<DbPropSet>() == 32);
+const _: () = assert!(std::mem::offset_of!(DbPropSet, rg_properties) == 0);
+const _: () = assert!(std::mem::offset_of!(DbPropSet, c_properties) == 8);
+const _: () = assert!(std::mem::offset_of!(DbPropSet, guid_property_set) == 12);
 
 /// Minimal Win64 `DBPROP` layout:
 /// dwPropertyID (4) + dwOptions (4) + dwStatus (4) + pad (4) +
@@ -1989,7 +1994,6 @@ mod tests {
             let mut pset = DbPropSet {
                 rg_properties: &mut prop,
                 c_properties: 1,
-                _pad: 0,
                 guid_property_set: DBPROPSET_DBINIT,
             };
             assert_eq!(dbprops_set_properties(dbprops, 1, &mut pset), S_OK);
