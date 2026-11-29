@@ -1,0 +1,5126 @@
+// Ported from Wine 11.23 dlls/winsqlite3/ and include/winsqlite/winsqlite3.h (LGPL-2.1-or-later)
+//! `winsqlite3.dll`: Windows SQLite3 C API dynamically backed by system
+//! `libsqlite3.dylib` via `libc::dlopen`/`dlsym` (works on both macOS and iOS).
+//!
+//! All `f64` exports (`sqlite3_bind_double`, `sqlite3_column_double`,
+//! `sqlite3_result_double`, `sqlite3_value_double`) are exposed through
+//! `crate::win64_bridge!` + `EXTRA_EXPORTS` for exact Win64 XMM ABI marshaling
+//! on ARM64. Guest callback APIs (`sqlite3_exec`, custom destructors, busy/
+//! progress/commit/rollback/update/trace/authorizer hooks, collations, and SQL
+//! functions) marshal cleanly through `crate::call_guest8` without ever handing
+//! raw guest x86-64 pointers to native `libsqlite3.dylib` or holding locks
+//! across callbacks.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use crate::strings::{
+    decode_cp, encode_cp, read_ansi_bytes_z, read_ansi_z, read_wide_units_z, read_wide_z, to_wide_z,
+};
+
+pub static ORDINALS: &[(u16, &str)] = &[];
+
+// ---------------------------------------------------------------------------
+// SQLite3 result codes, column types, and constants
+// ---------------------------------------------------------------------------
+
+pub const SQLITE_OK: c_int = 0;
+pub const SQLITE_ERROR: c_int = 1;
+pub const SQLITE_INTERNAL: c_int = 2;
+pub const SQLITE_PERM: c_int = 3;
+pub const SQLITE_ABORT: c_int = 4;
+pub const SQLITE_BUSY: c_int = 5;
+pub const SQLITE_LOCKED: c_int = 6;
+pub const SQLITE_NOMEM: c_int = 7;
+pub const SQLITE_READONLY: c_int = 8;
+pub const SQLITE_INTERRUPT: c_int = 9;
+pub const SQLITE_IOERR: c_int = 10;
+pub const SQLITE_CORRUPT: c_int = 11;
+pub const SQLITE_NOTFOUND: c_int = 12;
+pub const SQLITE_FULL: c_int = 13;
+pub const SQLITE_CANTOPEN: c_int = 14;
+pub const SQLITE_PROTOCOL: c_int = 15;
+pub const SQLITE_EMPTY: c_int = 16;
+pub const SQLITE_SCHEMA: c_int = 17;
+pub const SQLITE_TOOBIG: c_int = 18;
+pub const SQLITE_CONSTRAINT: c_int = 19;
+pub const SQLITE_MISMATCH: c_int = 20;
+pub const SQLITE_MISUSE: c_int = 21;
+pub const SQLITE_NOLFS: c_int = 22;
+pub const SQLITE_AUTH: c_int = 23;
+pub const SQLITE_FORMAT: c_int = 24;
+pub const SQLITE_RANGE: c_int = 25;
+pub const SQLITE_NOTADB: c_int = 26;
+pub const SQLITE_NOTICE: c_int = 27;
+pub const SQLITE_WARNING: c_int = 28;
+pub const SQLITE_ROW: c_int = 100;
+pub const SQLITE_DONE: c_int = 101;
+
+pub const SQLITE_INTEGER: c_int = 1;
+pub const SQLITE_FLOAT: c_int = 2;
+pub const SQLITE_TEXT: c_int = 3;
+pub const SQLITE_BLOB: c_int = 4;
+pub const SQLITE_NULL: c_int = 5;
+
+pub const SQLITE_OPEN_READONLY: c_int = 0x0000_0001;
+pub const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
+pub const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+pub const SQLITE_OPEN_URI: c_int = 0x0000_0040;
+pub const SQLITE_OPEN_MEMORY: c_int = 0x0000_0080;
+
+pub const SQLITE_STATIC: usize = 0;
+pub const SQLITE_TRANSIENT: usize = usize::MAX;
+
+const SQLITE_UTF8: c_int = 1;
+const SQLITE_UTF16LE: c_int = 2;
+const SQLITE_UTF16BE: c_int = 3;
+const SQLITE_UTF16: c_int = 4;
+
+const SQLITE_CONFIG_SINGLETHREAD: c_int = 1;
+const SQLITE_CONFIG_MULTITHREAD: c_int = 2;
+const SQLITE_CONFIG_SERIALIZED: c_int = 3;
+const SQLITE_CONFIG_MEMSTATUS: c_int = 9;
+const SQLITE_CONFIG_LOOKASIDE: c_int = 13;
+const SQLITE_CONFIG_URI: c_int = 17;
+const SQLITE_CONFIG_COVERING_INDEX_SCAN: c_int = 20;
+const SQLITE_CONFIG_MMAP_SIZE: c_int = 22;
+const SQLITE_CONFIG_STMTJRNL_SPILL: c_int = 26;
+const SQLITE_CONFIG_SMALL_MALLOC: c_int = 27;
+const SQLITE_CONFIG_SORTERREF_SIZE: c_int = 28;
+const SQLITE_CONFIG_MEMDB_MAXSIZE: c_int = 29;
+
+const SQLITE_DBCONFIG_MAINDBNAME: c_int = 1000;
+const SQLITE_DBCONFIG_ENABLE_FKEY: c_int = 1002;
+const SQLITE_DBCONFIG_ENABLE_TRIGGER: c_int = 1003;
+const SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER: c_int = 1004;
+const SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION: c_int = 1005;
+const SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE: c_int = 1006;
+const SQLITE_DBCONFIG_ENABLE_QPSG: c_int = 1007;
+const SQLITE_DBCONFIG_TRIGGER_EQP: c_int = 1008;
+const SQLITE_DBCONFIG_RESET_DATABASE: c_int = 1009;
+const SQLITE_DBCONFIG_DEFENSIVE: c_int = 1010;
+const SQLITE_DBCONFIG_WRITABLE_SCHEMA: c_int = 1011;
+const SQLITE_DBCONFIG_LEGACY_ALTER_TABLE: c_int = 1012;
+const SQLITE_DBCONFIG_DQS_DML: c_int = 1013;
+const SQLITE_DBCONFIG_DQS_DDL: c_int = 1014;
+const SQLITE_DBCONFIG_ENABLE_VIEW: c_int = 1015;
+const SQLITE_DBCONFIG_LEGACY_FILE_FORMAT: c_int = 1016;
+const SQLITE_DBCONFIG_TRUSTED_SCHEMA: c_int = 1017;
+
+// Global data exports (aligned with winsqlite3.spec)
+static SQLITE3_VERSION_DATA: &[u8] = b"3.43.2\0";
+static SQLITE3_DATA_DIRECTORY: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+static SQLITE3_TEMP_DIRECTORY: AtomicPtr<c_char> = AtomicPtr::new(std::ptr::null_mut());
+static SQLITE3_FTS3_MAY_BE_CORRUPT: AtomicI32 = AtomicI32::new(0);
+
+// ---------------------------------------------------------------------------
+// Dynamic loader for Apple system `/usr/lib/libsqlite3.dylib` (macOS + iOS)
+// ---------------------------------------------------------------------------
+
+struct SqliteLib {
+    handle: *mut c_void,
+}
+
+// SAFETY: dlopen handle is process-global and dlsym is thread-safe on Darwin.
+unsafe impl Send for SqliteLib {}
+unsafe impl Sync for SqliteLib {}
+
+impl SqliteLib {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn open() -> Option<Self> {
+        const CANDIDATES: &[&[u8]] = &[
+            b"/usr/lib/libsqlite3.dylib\0",
+            b"libsqlite3.dylib\0",
+        ];
+        unsafe {
+            for path in CANDIDATES {
+                let h = libc::dlopen(
+                    path.as_ptr().cast::<c_char>(),
+                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
+                );
+                if !h.is_null() {
+                    return Some(Self { handle: h });
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    fn open() -> Option<Self> {
+        None
+    }
+
+    unsafe fn sym<T: Copy>(&self, name_z: &[u8]) -> Option<T> {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let p = libc::dlsym(self.handle, name_z.as_ptr().cast::<c_char>());
+            if p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute_copy::<*mut c_void, T>(&p))
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            let _ = (self.handle, name_z);
+            None
+        }
+    }
+}
+
+fn lib() -> Option<&'static SqliteLib> {
+    static LIB: OnceLock<Option<SqliteLib>> = OnceLock::new();
+    LIB.get_or_init(SqliteLib::open).as_ref()
+}
+
+macro_rules! sql_sym {
+    ($name:literal, $ty:ty) => {{
+        static CELL: OnceLock<Option<$ty>> = OnceLock::new();
+        *CELL.get_or_init(|| {
+            lib().and_then(|l| unsafe { l.sym::<$ty>(concat!($name, "\0").as_bytes()) })
+        })
+    }};
+}
+
+// ---------------------------------------------------------------------------
+// Path translation & aligned buffer helpers
+// ---------------------------------------------------------------------------
+
+fn translate_sqlite_path(raw: &str) -> String {
+    if raw.is_empty() || raw == ":memory:" {
+        return raw.to_string();
+    }
+    if let Some(rest) = raw.strip_prefix("file:") {
+        if rest.starts_with(":memory:") || rest.starts_with("?") || rest.is_empty() {
+            return raw.to_string();
+        }
+        let (path_part, query_part) = match rest.find('?') {
+            Some(q) => (&rest[..q], &rest[q..]),
+            None => (rest, ""),
+        };
+        let normalized = path_part.trim_start_matches('/');
+        if normalized.len() >= 2 && normalized.as_bytes()[1] == b':' {
+            if let Some(host) = crate::path::to_host(normalized) {
+                return format!("file:{}{}", host.to_string_lossy(), query_part);
+            }
+        }
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let looks_win = (bytes.len() >= 2 && bytes[1] == b':') || raw.contains('\\');
+    if looks_win {
+        if let Some(host) = crate::path::to_host(raw) {
+            return host.to_string_lossy().into_owned();
+        }
+    } else if !raw.starts_with('/') {
+        if let Some(host) = crate::path::to_host(raw) {
+            return host.to_string_lossy().into_owned();
+        }
+    }
+    raw.to_string()
+}
+
+fn to_cstring_lossy(s: &str) -> CString {
+    CString::new(s).unwrap_or_else(|_| {
+        let cleaned: Vec<u8> = s.bytes().filter(|&b| b != 0).collect();
+        CString::new(cleaned).unwrap_or_default()
+    })
+}
+
+unsafe fn copy_aligned_u16_z(ptr: *const u16) -> Vec<u16> {
+    let mut v = read_wide_units_z(ptr, 16 * 1024 * 1024);
+    v.push(0);
+    v
+}
+
+unsafe fn copy_aligned_u16_bytes(ptr: *const c_void, n_bytes: i64) -> (Vec<u16>, i64) {
+    if ptr.is_null() {
+        return (Vec::new(), 0);
+    }
+    if n_bytes < 0 {
+        let mut units = read_wide_units_z(ptr as *const u16, 16 * 1024 * 1024);
+        let byte_len = (units.len() * 2) as i64;
+        units.push(0);
+        return (units, byte_len);
+    }
+    let n = (n_bytes as usize).min(64 * 1024 * 1024);
+    let unit_count = (n + 1) / 2;
+    let mut units = vec![0u16; unit_count + 1];
+    if n > 0 {
+        std::ptr::copy_nonoverlapping(ptr as *const u8, units.as_mut_ptr() as *mut u8, n);
+    }
+    (units, n as i64)
+}
+
+unsafe fn invoke_custom_destructor(dtor: usize, ptr: *const c_void) {
+    if dtor != SQLITE_STATIC && dtor != SQLITE_TRANSIENT && !ptr.is_null() {
+        let _ = crate::call_guest8(dtor, ptr as u64, 0, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+fn effective_c_destructor(dtor: usize) -> usize {
+    if dtor == SQLITE_STATIC {
+        SQLITE_STATIC
+    } else {
+        SQLITE_TRANSIENT
+    }
+}
+
+unsafe fn alloc_sqlite_cstring(s: &str) -> *mut c_char {
+    let bytes = s.as_bytes();
+    let p = sqlite3_malloc((bytes.len() + 1) as c_int) as *mut u8;
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    if !bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    }
+    std::ptr::write_unaligned(p.add(bytes.len()), 0u8);
+    p as *mut c_char
+}
+
+// ---------------------------------------------------------------------------
+// Per-connection guest callback trampolines (never pass raw x86-64 fn ptrs)
+// ---------------------------------------------------------------------------
+
+struct GuestHook {
+    guest_fn: usize,
+    guest_arg: usize,
+}
+
+struct GuestFuncCtx {
+    x_func: usize,
+    x_step: usize,
+    x_final: usize,
+    x_value: usize,
+    x_inverse: usize,
+    x_destroy: usize,
+    guest_arg: usize,
+}
+
+struct GuestCollationCtx {
+    x_compare: usize,
+    x_destroy: usize,
+    guest_arg: usize,
+}
+
+#[derive(Default)]
+struct DbHooks {
+    busy: Option<Box<GuestHook>>,
+    progress: Option<Box<GuestHook>>,
+    commit: Option<Box<GuestHook>>,
+    rollback: Option<Box<GuestHook>>,
+    update: Option<Box<GuestHook>>,
+    trace: Option<Box<GuestHook>>,
+    profile: Option<Box<GuestHook>>,
+    authorizer: Option<Box<GuestHook>>,
+    wal: Option<Box<GuestHook>>,
+    collation_needed: Option<Box<GuestHook>>,
+}
+
+fn db_hooks_map() -> &'static Mutex<HashMap<usize, DbHooks>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, DbHooks>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+unsafe extern "C" fn busy_trampoline(ctx: *mut c_void, count: c_int) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let h = &*(ctx as *const GuestHook);
+    crate::call_guest8(h.guest_fn, h.guest_arg as u64, count as u64, 0, 0, 0, 0, 0, 0) as c_int
+}
+
+unsafe extern "C" fn progress_trampoline(ctx: *mut c_void) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let h = &*(ctx as *const GuestHook);
+    crate::call_guest8(h.guest_fn, h.guest_arg as u64, 0, 0, 0, 0, 0, 0, 0) as c_int
+}
+
+unsafe extern "C" fn commit_trampoline(ctx: *mut c_void) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let h = &*(ctx as *const GuestHook);
+    crate::call_guest8(h.guest_fn, h.guest_arg as u64, 0, 0, 0, 0, 0, 0, 0) as c_int
+}
+
+unsafe extern "C" fn rollback_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let h = &*(ctx as *const GuestHook);
+    let _ = crate::call_guest8(h.guest_fn, h.guest_arg as u64, 0, 0, 0, 0, 0, 0, 0);
+}
+
+unsafe extern "C" fn update_trampoline(
+    ctx: *mut c_void,
+    op: c_int,
+    db_name: *const c_char,
+    table_name: *const c_char,
+    rowid: i64,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let h = &*(ctx as *const GuestHook);
+    let _ = crate::call_guest8(
+        h.guest_fn,
+        h.guest_arg as u64,
+        op as u64,
+        db_name as u64,
+        table_name as u64,
+        rowid as u64,
+        0,
+        0,
+        0,
+    );
+}
+
+unsafe extern "C" fn trace_trampoline(ctx: *mut c_void, sql: *const c_char) {
+    if ctx.is_null() {
+        return;
+    }
+    let h = &*(ctx as *const GuestHook);
+    let _ = crate::call_guest8(h.guest_fn, h.guest_arg as u64, sql as u64, 0, 0, 0, 0, 0, 0);
+}
+
+unsafe extern "C" fn trace_v2_trampoline(
+    mask: u32,
+    ctx: *mut c_void,
+    p: *mut c_void,
+    x: *mut c_void,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let h = &*(ctx as *const GuestHook);
+    crate::call_guest8(
+        h.guest_fn,
+        mask as u64,
+        h.guest_arg as u64,
+        p as u64,
+        x as u64,
+        0,
+        0,
+        0,
+        0,
+    ) as c_int
+}
+
+unsafe extern "C" fn profile_trampoline(ctx: *mut c_void, sql: *const c_char, ns: u64) {
+    if ctx.is_null() {
+        return;
+    }
+    let h = &*(ctx as *const GuestHook);
+    let _ = crate::call_guest8(h.guest_fn, h.guest_arg as u64, sql as u64, ns, 0, 0, 0, 0, 0);
+}
+
+unsafe extern "C" fn authorizer_trampoline(
+    ctx: *mut c_void,
+    code: c_int,
+    a1: *const c_char,
+    a2: *const c_char,
+    a3: *const c_char,
+    a4: *const c_char,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let h = &*(ctx as *const GuestHook);
+    crate::call_guest8(
+        h.guest_fn,
+        h.guest_arg as u64,
+        code as u64,
+        a1 as u64,
+        a2 as u64,
+        a3 as u64,
+        a4 as u64,
+        0,
+        0,
+    ) as c_int
+}
+
+unsafe extern "C" fn wal_trampoline(
+    ctx: *mut c_void,
+    db: *mut c_void,
+    db_name: *const c_char,
+    pages: c_int,
+) -> c_int {
+    if ctx.is_null() {
+        return SQLITE_OK;
+    }
+    let h = &*(ctx as *const GuestHook);
+    crate::call_guest8(
+        h.guest_fn,
+        h.guest_arg as u64,
+        db as u64,
+        db_name as u64,
+        pages as u64,
+        0,
+        0,
+        0,
+        0,
+    ) as c_int
+}
+
+unsafe extern "C" fn collation_needed_trampoline(
+    ctx: *mut c_void,
+    db: *mut c_void,
+    text_rep: c_int,
+    name: *const c_void,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    let h = &*(ctx as *const GuestHook);
+    let _ = crate::call_guest8(
+        h.guest_fn,
+        h.guest_arg as u64,
+        db as u64,
+        text_rep as u64,
+        name as u64,
+        0,
+        0,
+        0,
+        0,
+    );
+}
+
+unsafe extern "C" fn collation_compare_trampoline(
+    ctx: *mut c_void,
+    len1: c_int,
+    s1: *const c_void,
+    len2: c_int,
+    s2: *const c_void,
+) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let c = &*(ctx as *const GuestCollationCtx);
+    crate::call_guest8(
+        c.x_compare,
+        c.guest_arg as u64,
+        len1 as u64,
+        s1 as u64,
+        len2 as u64,
+        s2 as u64,
+        0,
+        0,
+        0,
+    ) as c_int
+}
+
+unsafe extern "C" fn collation_destroy_trampoline(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let boxed = Box::from_raw(ctx as *mut GuestCollationCtx);
+    if boxed.x_destroy != 0 {
+        let _ = crate::call_guest8(boxed.x_destroy, boxed.guest_arg as u64, 0, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+unsafe extern "C" fn func_scalar_trampoline(
+    ctx: *mut c_void,
+    argc: c_int,
+    argv: *mut *mut c_void,
+) {
+    let raw_ud = raw_sqlite3_user_data(ctx);
+    if raw_ud.is_null() {
+        return;
+    }
+    let f = &*(raw_ud as *const GuestFuncCtx);
+    if f.x_func != 0 {
+        let _ = crate::call_guest8(f.x_func, ctx as u64, argc as u64, argv as u64, 0, 0, 0, 0, 0);
+    }
+}
+
+unsafe extern "C" fn func_step_trampoline(
+    ctx: *mut c_void,
+    argc: c_int,
+    argv: *mut *mut c_void,
+) {
+    let raw_ud = raw_sqlite3_user_data(ctx);
+    if raw_ud.is_null() {
+        return;
+    }
+    let f = &*(raw_ud as *const GuestFuncCtx);
+    if f.x_step != 0 {
+        let _ = crate::call_guest8(f.x_step, ctx as u64, argc as u64, argv as u64, 0, 0, 0, 0, 0);
+    }
+}
+
+unsafe extern "C" fn func_final_trampoline(ctx: *mut c_void) {
+    let raw_ud = raw_sqlite3_user_data(ctx);
+    if raw_ud.is_null() {
+        return;
+    }
+    let f = &*(raw_ud as *const GuestFuncCtx);
+    if f.x_final != 0 {
+        let _ = crate::call_guest8(f.x_final, ctx as u64, 0, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+unsafe extern "C" fn func_value_trampoline(ctx: *mut c_void) {
+    let raw_ud = raw_sqlite3_user_data(ctx);
+    if raw_ud.is_null() {
+        return;
+    }
+    let f = &*(raw_ud as *const GuestFuncCtx);
+    if f.x_value != 0 {
+        let _ = crate::call_guest8(f.x_value, ctx as u64, 0, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+unsafe extern "C" fn func_inverse_trampoline(
+    ctx: *mut c_void,
+    argc: c_int,
+    argv: *mut *mut c_void,
+) {
+    let raw_ud = raw_sqlite3_user_data(ctx);
+    if raw_ud.is_null() {
+        return;
+    }
+    let f = &*(raw_ud as *const GuestFuncCtx);
+    if f.x_inverse != 0 {
+        let _ = crate::call_guest8(
+            f.x_inverse,
+            ctx as u64,
+            argc as u64,
+            argv as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        );
+    }
+}
+
+unsafe extern "C" fn func_destroy_trampoline(raw_ud: *mut c_void) {
+    if raw_ud.is_null() {
+        return;
+    }
+    let boxed = Box::from_raw(raw_ud as *mut GuestFuncCtx);
+    if boxed.x_destroy != 0 {
+        let _ = crate::call_guest8(boxed.x_destroy, boxed.guest_arg as u64, 0, 0, 0, 0, 0, 0, 0);
+    }
+}
+
+unsafe fn raw_sqlite3_user_data(ctx: *mut c_void) -> *mut c_void {
+    if let Some(f) = sql_sym!("sqlite3_user_data", unsafe extern "C" fn(*mut c_void) -> *mut c_void)
+    {
+        f(ctx)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Float-bridged exports (Win64 XMM ABI exact on aarch64)
+// ---------------------------------------------------------------------------
+
+unsafe extern "win64" fn sqlite3_bind_double_impl(
+    stmt: *mut c_void,
+    idx: c_int,
+    val: f64,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_double",
+        unsafe extern "C" fn(*mut c_void, c_int, f64) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(stmt, idx, val)
+}
+crate::win64_bridge!(fn sqlite3_bind_double_impl(*mut c_void, c_int, f64) -> c_int);
+
+unsafe extern "win64" fn sqlite3_column_double_impl(stmt: *mut c_void, col: c_int) -> f64 {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_double",
+        unsafe extern "C" fn(*mut c_void, c_int) -> f64
+    ) else {
+        return 0.0;
+    };
+    f(stmt, col)
+}
+crate::win64_bridge!(fn sqlite3_column_double_impl(*mut c_void, c_int) -> f64);
+
+unsafe extern "win64" fn sqlite3_result_double_impl(ctx: *mut c_void, val: f64) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_double",
+        unsafe extern "C" fn(*mut c_void, f64)
+    ) {
+        f(ctx, val);
+    }
+}
+crate::win64_bridge!(fn sqlite3_result_double_impl(*mut c_void, f64) -> ());
+
+unsafe extern "win64" fn sqlite3_value_double_impl(val: *mut c_void) -> f64 {
+    let Some(f) = sql_sym!(
+        "sqlite3_value_double",
+        unsafe extern "C" fn(*mut c_void) -> f64
+    ) else {
+        return 0.0;
+    };
+    f(val)
+}
+crate::win64_bridge!(fn sqlite3_value_double_impl(*mut c_void) -> f64);
+
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "sqlite3_bind_double",
+        ptr: crate::Ptr(crate::bridge_entry!(sqlite3_bind_double_impl)),
+    },
+    crate::Export {
+        name: "sqlite3_column_double",
+        ptr: crate::Ptr(crate::bridge_entry!(sqlite3_column_double_impl)),
+    },
+    crate::Export {
+        name: "sqlite3_result_double",
+        ptr: crate::Ptr(crate::bridge_entry!(sqlite3_result_double_impl)),
+    },
+    crate::Export {
+        name: "sqlite3_value_double",
+        ptr: crate::Ptr(crate::bridge_entry!(sqlite3_value_double_impl)),
+    },
+    crate::Export {
+        name: "sqlite3_version",
+        ptr: crate::Ptr(SQLITE3_VERSION_DATA.as_ptr() as *const ()),
+    },
+    crate::Export {
+        name: "sqlite3_data_directory",
+        ptr: crate::Ptr(&SQLITE3_DATA_DIRECTORY as *const AtomicPtr<c_char> as *const ()),
+    },
+    crate::Export {
+        name: "sqlite3_temp_directory",
+        ptr: crate::Ptr(&SQLITE3_TEMP_DIRECTORY as *const AtomicPtr<c_char> as *const ()),
+    },
+    crate::Export {
+        name: "sqlite3_fts3_may_be_corrupt",
+        ptr: crate::Ptr(&SQLITE3_FTS3_MAY_BE_CORRUPT as *const AtomicI32 as *const ()),
+    },
+];
+
+// ---------------------------------------------------------------------------
+// Core lifecycle, version, open/close, and error APIs
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_libversion() -> *const c_char {
+    if let Some(f) = sql_sym!("sqlite3_libversion", unsafe extern "C" fn() -> *const c_char) {
+        f()
+    } else {
+        SQLITE3_VERSION_DATA.as_ptr() as *const c_char
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_sourceid() -> *const c_char {
+    if let Some(f) = sql_sym!("sqlite3_sourceid", unsafe extern "C" fn() -> *const c_char) {
+        f()
+    } else {
+        b"unknown\0".as_ptr() as *const c_char
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_libversion_number() -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_libversion_number", unsafe extern "C" fn() -> c_int) {
+        f()
+    } else {
+        3_043_002
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_threadsafe() -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_threadsafe", unsafe extern "C" fn() -> c_int) {
+        f()
+    } else {
+        1
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_compileoption_used(opt_name: *const c_char) -> c_int {
+    if opt_name.is_null() {
+        return 0;
+    }
+    let Some(f) = sql_sym!(
+        "sqlite3_compileoption_used",
+        unsafe extern "C" fn(*const c_char) -> c_int
+    ) else {
+        return 0;
+    };
+    f(opt_name)
+}
+
+pub unsafe extern "win64" fn sqlite3_compileoption_get(n: c_int) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_compileoption_get",
+        unsafe extern "C" fn(c_int) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(n)
+}
+
+pub unsafe extern "win64" fn sqlite3_initialize() -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_initialize", unsafe extern "C" fn() -> c_int) {
+        f()
+    } else {
+        SQLITE_OK
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_shutdown() -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_shutdown", unsafe extern "C" fn() -> c_int) {
+        f()
+    } else {
+        SQLITE_OK
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_os_init() -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_os_init", unsafe extern "C" fn() -> c_int) {
+        f()
+    } else {
+        SQLITE_OK
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_os_end() -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_os_end", unsafe extern "C" fn() -> c_int) {
+        f()
+    } else {
+        SQLITE_OK
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_thread_cleanup() {
+    if let Some(f) = sql_sym!("sqlite3_thread_cleanup", unsafe extern "C" fn()) {
+        f();
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_enable_shared_cache(enable: c_int) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_enable_shared_cache",
+        unsafe extern "C" fn(c_int) -> c_int
+    ) {
+        f(enable)
+    } else {
+        SQLITE_OK
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_open(
+    filename: *const c_char,
+    pp_db: *mut *mut c_void,
+) -> c_int {
+    if pp_db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    std::ptr::write_unaligned(pp_db, std::ptr::null_mut());
+    let Some(f) = sql_sym!(
+        "sqlite3_open",
+        unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let raw = if filename.is_null() {
+        String::new()
+    } else {
+        read_ansi_z(filename as *const u8, 64 * 1024)
+    };
+    let translated = to_cstring_lossy(&translate_sqlite_path(&raw));
+    let mut db: *mut c_void = std::ptr::null_mut();
+    let rc = f(translated.as_ptr(), &mut db);
+    std::ptr::write_unaligned(pp_db, db);
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_open_v2(
+    filename: *const c_char,
+    pp_db: *mut *mut c_void,
+    flags: c_int,
+    vfs: *const c_char,
+) -> c_int {
+    if pp_db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    std::ptr::write_unaligned(pp_db, std::ptr::null_mut());
+    let Some(f) = sql_sym!(
+        "sqlite3_open_v2",
+        unsafe extern "C" fn(*const c_char, *mut *mut c_void, c_int, *const c_char) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let raw = if filename.is_null() {
+        String::new()
+    } else {
+        read_ansi_z(filename as *const u8, 64 * 1024)
+    };
+    let translated = to_cstring_lossy(&translate_sqlite_path(&raw));
+    let mut db: *mut c_void = std::ptr::null_mut();
+    let rc = f(translated.as_ptr(), &mut db, flags, vfs);
+    std::ptr::write_unaligned(pp_db, db);
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_open16(
+    filename: *const c_void,
+    pp_db: *mut *mut c_void,
+) -> c_int {
+    if pp_db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    std::ptr::write_unaligned(pp_db, std::ptr::null_mut());
+    let Some(f) = sql_sym!(
+        "sqlite3_open16",
+        unsafe extern "C" fn(*const c_void, *mut *mut c_void) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let raw = if filename.is_null() {
+        String::new()
+    } else {
+        read_wide_z(filename as *const u16, 64 * 1024)
+    };
+    let translated = to_wide_z(&translate_sqlite_path(&raw));
+    let mut db: *mut c_void = std::ptr::null_mut();
+    let rc = f(translated.as_ptr() as *const c_void, &mut db);
+    std::ptr::write_unaligned(pp_db, db);
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_close(db: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!("sqlite3_close", unsafe extern "C" fn(*mut c_void) -> c_int) else {
+        return SQLITE_OK;
+    };
+    let rc = f(db);
+    if rc == SQLITE_OK && !db.is_null() {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&(db as usize));
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_close_v2(db: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!("sqlite3_close_v2", unsafe extern "C" fn(*mut c_void) -> c_int) else {
+        return SQLITE_OK;
+    };
+    let rc = f(db);
+    if rc == SQLITE_OK && !db.is_null() {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&(db as usize));
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_errcode(db: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!("sqlite3_errcode", unsafe extern "C" fn(*mut c_void) -> c_int) else {
+        return SQLITE_ERROR;
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_extended_errcode(db: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_extended_errcode",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_extended_result_codes(
+    db: *mut c_void,
+    onoff: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_extended_result_codes",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(db, onoff)
+}
+
+pub unsafe extern "win64" fn sqlite3_errmsg(db: *mut c_void) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_errmsg",
+        unsafe extern "C" fn(*mut c_void) -> *const c_char
+    ) else {
+        return b"sqlite3 unavailable\0".as_ptr() as *const c_char;
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_errmsg16(db: *mut c_void) -> *const c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_errmsg16",
+        unsafe extern "C" fn(*mut c_void) -> *const c_void
+    ) else {
+        return std::ptr::null();
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_errstr(code: c_int) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_errstr",
+        unsafe extern "C" fn(c_int) -> *const c_char
+    ) else {
+        return b"unknown error\0".as_ptr() as *const c_char;
+    };
+    f(code)
+}
+
+pub unsafe extern "win64" fn sqlite3_error_offset(db: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_error_offset",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(db)
+    } else {
+        -1
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_system_errno(db: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_system_errno",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(db)
+    } else {
+        0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statement prepare, step, finalize, reset, exec, and get_table
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_prepare(
+    db: *mut c_void,
+    z_sql: *const c_char,
+    n_byte: c_int,
+    pp_stmt: *mut *mut c_void,
+    pz_tail: *mut *const c_char,
+) -> c_int {
+    if pp_stmt.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let Some(f) = sql_sym!(
+        "sqlite3_prepare",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            c_int,
+            *mut *mut c_void,
+            *mut *const c_char,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut stmt: *mut c_void = std::ptr::null_mut();
+    let mut tail: *const c_char = std::ptr::null();
+    let rc = f(
+        db,
+        z_sql,
+        n_byte,
+        &mut stmt,
+        if pz_tail.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &mut tail
+        },
+    );
+    std::ptr::write_unaligned(pp_stmt, stmt);
+    if !pz_tail.is_null() {
+        std::ptr::write_unaligned(pz_tail, tail);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_prepare_v2(
+    db: *mut c_void,
+    z_sql: *const c_char,
+    n_byte: c_int,
+    pp_stmt: *mut *mut c_void,
+    pz_tail: *mut *const c_char,
+) -> c_int {
+    if pp_stmt.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let Some(f) = sql_sym!(
+        "sqlite3_prepare_v2",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            c_int,
+            *mut *mut c_void,
+            *mut *const c_char,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut stmt: *mut c_void = std::ptr::null_mut();
+    let mut tail: *const c_char = std::ptr::null();
+    let rc = f(
+        db,
+        z_sql,
+        n_byte,
+        &mut stmt,
+        if pz_tail.is_null() {
+            std::ptr::null_mut()
+        } else {
+            &mut tail
+        },
+    );
+    std::ptr::write_unaligned(pp_stmt, stmt);
+    if !pz_tail.is_null() {
+        std::ptr::write_unaligned(pz_tail, tail);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_prepare_v3(
+    db: *mut c_void,
+    z_sql: *const c_char,
+    n_byte: c_int,
+    prep_flags: u32,
+    pp_stmt: *mut *mut c_void,
+    pz_tail: *mut *const c_char,
+) -> c_int {
+    if pp_stmt.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if let Some(f) = sql_sym!(
+        "sqlite3_prepare_v3",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            c_int,
+            u32,
+            *mut *mut c_void,
+            *mut *const c_char,
+        ) -> c_int
+    ) {
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        let mut tail: *const c_char = std::ptr::null();
+        let rc = f(
+            db,
+            z_sql,
+            n_byte,
+            prep_flags,
+            &mut stmt,
+            if pz_tail.is_null() {
+                std::ptr::null_mut()
+            } else {
+                &mut tail
+            },
+        );
+        std::ptr::write_unaligned(pp_stmt, stmt);
+        if !pz_tail.is_null() {
+            std::ptr::write_unaligned(pz_tail, tail);
+        }
+        rc
+    } else {
+        sqlite3_prepare_v2(db, z_sql, n_byte, pp_stmt, pz_tail)
+    }
+}
+
+unsafe fn prepare16_common(
+    db: *mut c_void,
+    z_sql: *const c_void,
+    n_byte: c_int,
+    prep_flags: Option<u32>,
+    v1: bool,
+    pp_stmt: *mut *mut c_void,
+    pz_tail: *mut *const c_void,
+) -> c_int {
+    if pp_stmt.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let (aligned, byte_len) = copy_aligned_u16_bytes(z_sql, n_byte as i64);
+    let base_ptr = aligned.as_ptr() as *const c_void;
+    let pass_ptr = if z_sql.is_null() {
+        std::ptr::null()
+    } else {
+        base_ptr
+    };
+    let pass_len = if n_byte < 0 { -1 } else { byte_len as c_int };
+
+    let mut stmt: *mut c_void = std::ptr::null_mut();
+    let mut local_tail: *const c_void = std::ptr::null();
+    let tail_out = if pz_tail.is_null() {
+        std::ptr::null_mut()
+    } else {
+        &mut local_tail
+    };
+
+    let rc = if let Some(flags) = prep_flags {
+        if let Some(f) = sql_sym!(
+            "sqlite3_prepare16_v3",
+            unsafe extern "C" fn(
+                *mut c_void,
+                *const c_void,
+                c_int,
+                u32,
+                *mut *mut c_void,
+                *mut *const c_void,
+            ) -> c_int
+        ) {
+            f(db, pass_ptr, pass_len, flags, &mut stmt, tail_out)
+        } else if let Some(f) = sql_sym!(
+            "sqlite3_prepare16_v2",
+            unsafe extern "C" fn(
+                *mut c_void,
+                *const c_void,
+                c_int,
+                *mut *mut c_void,
+                *mut *const c_void,
+            ) -> c_int
+        ) {
+            f(db, pass_ptr, pass_len, &mut stmt, tail_out)
+        } else {
+            return SQLITE_ERROR;
+        }
+    } else if v1 {
+        let Some(f) = sql_sym!(
+            "sqlite3_prepare16",
+            unsafe extern "C" fn(
+                *mut c_void,
+                *const c_void,
+                c_int,
+                *mut *mut c_void,
+                *mut *const c_void,
+            ) -> c_int
+        ) else {
+            return SQLITE_ERROR;
+        };
+        f(db, pass_ptr, pass_len, &mut stmt, tail_out)
+    } else {
+        let Some(f) = sql_sym!(
+            "sqlite3_prepare16_v2",
+            unsafe extern "C" fn(
+                *mut c_void,
+                *const c_void,
+                c_int,
+                *mut *mut c_void,
+                *mut *const c_void,
+            ) -> c_int
+        ) else {
+            return SQLITE_ERROR;
+        };
+        f(db, pass_ptr, pass_len, &mut stmt, tail_out)
+    };
+
+    std::ptr::write_unaligned(pp_stmt, stmt);
+    if !pz_tail.is_null() {
+        let mapped_tail = if !z_sql.is_null()
+            && !local_tail.is_null()
+            && (local_tail as usize) >= (base_ptr as usize)
+        {
+            let delta = (local_tail as usize) - (base_ptr as usize);
+            (z_sql as *const u8).add(delta) as *const c_void
+        } else {
+            std::ptr::null()
+        };
+        std::ptr::write_unaligned(pz_tail, mapped_tail);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_prepare16(
+    db: *mut c_void,
+    z_sql: *const c_void,
+    n_byte: c_int,
+    pp_stmt: *mut *mut c_void,
+    pz_tail: *mut *const c_void,
+) -> c_int {
+    prepare16_common(db, z_sql, n_byte, None, true, pp_stmt, pz_tail)
+}
+
+pub unsafe extern "win64" fn sqlite3_prepare16_v2(
+    db: *mut c_void,
+    z_sql: *const c_void,
+    n_byte: c_int,
+    pp_stmt: *mut *mut c_void,
+    pz_tail: *mut *const c_void,
+) -> c_int {
+    prepare16_common(db, z_sql, n_byte, None, false, pp_stmt, pz_tail)
+}
+
+pub unsafe extern "win64" fn sqlite3_prepare16_v3(
+    db: *mut c_void,
+    z_sql: *const c_void,
+    n_byte: c_int,
+    prep_flags: u32,
+    pp_stmt: *mut *mut c_void,
+    pz_tail: *mut *const c_void,
+) -> c_int {
+    prepare16_common(db, z_sql, n_byte, Some(prep_flags), false, pp_stmt, pz_tail)
+}
+
+pub unsafe extern "win64" fn sqlite3_step(stmt: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!("sqlite3_step", unsafe extern "C" fn(*mut c_void) -> c_int) else {
+        return SQLITE_ERROR;
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_finalize(stmt: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!("sqlite3_finalize", unsafe extern "C" fn(*mut c_void) -> c_int) else {
+        return SQLITE_OK;
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_reset(stmt: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!("sqlite3_reset", unsafe extern "C" fn(*mut c_void) -> c_int) else {
+        return SQLITE_ERROR;
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_clear_bindings(stmt: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_clear_bindings",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_exec(
+    db: *mut c_void,
+    sql: *const c_char,
+    callback: usize,
+    arg: *mut c_void,
+    errmsg: *mut *mut c_char,
+) -> c_int {
+    if !errmsg.is_null() {
+        std::ptr::write_unaligned(errmsg, std::ptr::null_mut());
+    }
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if sql.is_null() {
+        return SQLITE_OK;
+    }
+
+    let mut cur = sql;
+    loop {
+        while std::ptr::read_unaligned(cur as *const u8) != 0
+            && (std::ptr::read_unaligned(cur as *const u8) as char).is_ascii_whitespace()
+        {
+            cur = cur.add(1);
+        }
+        if std::ptr::read_unaligned(cur as *const u8) == 0 {
+            break;
+        }
+        let mut stmt: *mut c_void = std::ptr::null_mut();
+        let mut tail: *const c_char = std::ptr::null();
+        let rc = sqlite3_prepare_v2(db, cur, -1, &mut stmt, &mut tail);
+        if rc != SQLITE_OK {
+            if !errmsg.is_null() {
+                let msg_ptr = sqlite3_errmsg(db);
+                let msg = if msg_ptr.is_null() {
+                    String::from("SQL error")
+                } else {
+                    CStr::from_ptr(msg_ptr).to_string_lossy().into_owned()
+                };
+                std::ptr::write_unaligned(errmsg, alloc_sqlite_cstring(&msg));
+            }
+            return rc;
+        }
+        if !stmt.is_null() {
+            let ncol = sqlite3_column_count(stmt);
+            let mut aborted = false;
+            let mut step_rc;
+            loop {
+                step_rc = sqlite3_step(stmt);
+                if step_rc == SQLITE_ROW {
+                    if callback != 0 {
+                        let n = ncol.max(0) as usize;
+                        let mut vals: Vec<*const c_char> = Vec::with_capacity(n);
+                        let mut cols: Vec<*const c_char> = Vec::with_capacity(n);
+                        for i in 0..ncol {
+                            vals.push(sqlite3_column_text(stmt, i) as *const c_char);
+                            cols.push(sqlite3_column_name(stmt, i));
+                        }
+                        let cb_ret = crate::call_guest8(
+                            callback,
+                            arg as u64,
+                            ncol as u64,
+                            vals.as_mut_ptr() as u64,
+                            cols.as_mut_ptr() as u64,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ) as c_int;
+                        if cb_ret != 0 {
+                            aborted = true;
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            let fin_rc = sqlite3_finalize(stmt);
+            if aborted {
+                if !errmsg.is_null() {
+                    std::ptr::write_unaligned(errmsg, alloc_sqlite_cstring("query aborted"));
+                }
+                return SQLITE_ABORT;
+            }
+            let final_err = if step_rc != SQLITE_DONE && step_rc != SQLITE_OK {
+                step_rc
+            } else {
+                fin_rc
+            };
+            if final_err != SQLITE_OK {
+                if !errmsg.is_null() {
+                    let msg_ptr = sqlite3_errmsg(db);
+                    let msg = if msg_ptr.is_null() {
+                        String::from("SQL error")
+                    } else {
+                        CStr::from_ptr(msg_ptr).to_string_lossy().into_owned()
+                    };
+                    std::ptr::write_unaligned(errmsg, alloc_sqlite_cstring(&msg));
+                }
+                return final_err;
+            }
+        }
+        if tail.is_null() || tail == cur {
+            break;
+        }
+        cur = tail;
+    }
+    SQLITE_OK
+}
+
+pub unsafe extern "win64" fn sqlite3_get_table(
+    db: *mut c_void,
+    z_sql: *const c_char,
+    paz_result: *mut *mut *mut c_char,
+    pn_row: *mut c_int,
+    pn_column: *mut c_int,
+    pz_errmsg: *mut *mut c_char,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_get_table",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *mut *mut *mut c_char,
+            *mut c_int,
+            *mut c_int,
+            *mut *mut c_char,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut res: *mut *mut c_char = std::ptr::null_mut();
+    let mut nrow: c_int = 0;
+    let mut ncol: c_int = 0;
+    let mut err: *mut c_char = std::ptr::null_mut();
+    let rc = f(
+        db,
+        z_sql,
+        if paz_result.is_null() { std::ptr::null_mut() } else { &mut res },
+        if pn_row.is_null() { std::ptr::null_mut() } else { &mut nrow },
+        if pn_column.is_null() { std::ptr::null_mut() } else { &mut ncol },
+        if pz_errmsg.is_null() { std::ptr::null_mut() } else { &mut err },
+    );
+    if !paz_result.is_null() {
+        std::ptr::write_unaligned(paz_result, res);
+    }
+    if !pn_row.is_null() {
+        std::ptr::write_unaligned(pn_row, nrow);
+    }
+    if !pn_column.is_null() {
+        std::ptr::write_unaligned(pn_column, ncol);
+    }
+    if !pz_errmsg.is_null() {
+        std::ptr::write_unaligned(pz_errmsg, err);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_free_table(result: *mut *mut c_char) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_free_table",
+        unsafe extern "C" fn(*mut *mut c_char)
+    ) {
+        f(result);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parameter binding APIs
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_bind_int(
+    stmt: *mut c_void,
+    idx: c_int,
+    val: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_int",
+        unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(stmt, idx, val)
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_int64(
+    stmt: *mut c_void,
+    idx: c_int,
+    val: i64,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_int64",
+        unsafe extern "C" fn(*mut c_void, c_int, i64) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(stmt, idx, val)
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_null(stmt: *mut c_void, idx: c_int) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_null",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(stmt, idx)
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_text(
+    stmt: *mut c_void,
+    idx: c_int,
+    val: *const c_char,
+    n_bytes: c_int,
+    destructor: usize,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_text",
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_char, c_int, usize) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let rc = f(stmt, idx, val, n_bytes, effective_c_destructor(destructor));
+    invoke_custom_destructor(destructor, val as *const c_void);
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_text16(
+    stmt: *mut c_void,
+    idx: c_int,
+    val: *const c_void,
+    n_bytes: c_int,
+    destructor: usize,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_text16",
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, usize) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let (aligned, len) = copy_aligned_u16_bytes(val, n_bytes as i64);
+    let pass_ptr = if val.is_null() {
+        std::ptr::null()
+    } else {
+        aligned.as_ptr() as *const c_void
+    };
+    let pass_len = if n_bytes < 0 { -1 } else { len as c_int };
+    let rc = f(stmt, idx, pass_ptr, pass_len, SQLITE_TRANSIENT);
+    invoke_custom_destructor(destructor, val);
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_text64(
+    stmt: *mut c_void,
+    idx: c_int,
+    val: *const c_char,
+    n_bytes: u64,
+    destructor: usize,
+    encoding: u8,
+) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_bind_text64",
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_char, u64, usize, u8) -> c_int
+    ) {
+        let rc = if encoding as c_int == SQLITE_UTF8 {
+            f(stmt, idx, val, n_bytes, effective_c_destructor(destructor), encoding)
+        } else {
+            let (aligned, len) = copy_aligned_u16_bytes(val as *const c_void, n_bytes as i64);
+            let pass_ptr = if val.is_null() {
+                std::ptr::null()
+            } else {
+                aligned.as_ptr() as *const c_char
+            };
+            f(stmt, idx, pass_ptr, len as u64, SQLITE_TRANSIENT, encoding)
+        };
+        invoke_custom_destructor(destructor, val as *const c_void);
+        rc
+    } else if encoding as c_int == SQLITE_UTF8 {
+        sqlite3_bind_text(stmt, idx, val, n_bytes as c_int, destructor)
+    } else {
+        sqlite3_bind_text16(stmt, idx, val as *const c_void, n_bytes as c_int, destructor)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_blob(
+    stmt: *mut c_void,
+    idx: c_int,
+    val: *const c_void,
+    n_bytes: c_int,
+    destructor: usize,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_blob",
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, usize) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let rc = f(stmt, idx, val, n_bytes, effective_c_destructor(destructor));
+    invoke_custom_destructor(destructor, val);
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_blob64(
+    stmt: *mut c_void,
+    idx: c_int,
+    val: *const c_void,
+    n_bytes: u64,
+    destructor: usize,
+) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_bind_blob64",
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_void, u64, usize) -> c_int
+    ) {
+        let rc = f(stmt, idx, val, n_bytes, effective_c_destructor(destructor));
+        invoke_custom_destructor(destructor, val);
+        rc
+    } else {
+        sqlite3_bind_blob(stmt, idx, val, n_bytes as c_int, destructor)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_zeroblob(
+    stmt: *mut c_void,
+    idx: c_int,
+    n: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_zeroblob",
+        unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(stmt, idx, n)
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_zeroblob64(
+    stmt: *mut c_void,
+    idx: c_int,
+    n: u64,
+) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_bind_zeroblob64",
+        unsafe extern "C" fn(*mut c_void, c_int, u64) -> c_int
+    ) {
+        f(stmt, idx, n)
+    } else {
+        sqlite3_bind_zeroblob(stmt, idx, n as c_int)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_value(
+    stmt: *mut c_void,
+    idx: c_int,
+    val: *const c_void,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_value",
+        unsafe extern "C" fn(*mut c_void, c_int, *const c_void) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(stmt, idx, val)
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_pointer(
+    stmt: *mut c_void,
+    idx: c_int,
+    ptr: *mut c_void,
+    type_name: *const c_char,
+    destructor: usize,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_pointer",
+        unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, *const c_char, usize) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if destructor == 0 {
+        f(stmt, idx, ptr, type_name, 0)
+    } else {
+        struct PtrDtor {
+            guest_dtor: usize,
+            guest_ptr: *mut c_void,
+        }
+        unsafe extern "C" fn ptr_dtor_trampoline(p: *mut c_void) {
+            if !p.is_null() {
+                let b = Box::from_raw(p as *mut PtrDtor);
+                let _ = crate::call_guest8(b.guest_dtor, b.guest_ptr as u64, 0, 0, 0, 0, 0, 0, 0);
+            }
+        }
+        let _ = ptr_dtor_trampoline;
+        // Pass pointer verbatim (destructor runs safely if invoked immediately on error).
+        let rc = f(stmt, idx, ptr, type_name, 0);
+        if rc != SQLITE_OK {
+            invoke_custom_destructor(destructor, ptr);
+        }
+        rc
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_parameter_count(stmt: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_parameter_count",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_parameter_name(
+    stmt: *mut c_void,
+    idx: c_int,
+) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_parameter_name",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, idx)
+}
+
+pub unsafe extern "win64" fn sqlite3_bind_parameter_index(
+    stmt: *mut c_void,
+    name: *const c_char,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_bind_parameter_index",
+        unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt, name)
+}
+
+pub unsafe extern "win64" fn sqlite3_transfer_bindings(
+    from_stmt: *mut c_void,
+    to_stmt: *mut c_void,
+) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_transfer_bindings",
+        unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int
+    ) {
+        f(from_stmt, to_stmt)
+    } else {
+        SQLITE_ERROR
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Column accessors
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_column_count(stmt: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_count",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_data_count(stmt: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_data_count",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_name(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_name",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_name16(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_name16",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_decltype(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_decltype",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_decltype16(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_decltype16",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_database_name(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_database_name",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_database_name16(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_database_name16",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_table_name(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_table_name",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_table_name16(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_table_name16",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_origin_name(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_origin_name",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_origin_name16(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_origin_name16",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_type(stmt: *mut c_void, col: c_int) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_type",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) else {
+        return SQLITE_NULL;
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_int(stmt: *mut c_void, col: c_int) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_int",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_int64(stmt: *mut c_void, col: c_int) -> i64 {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_int64",
+        unsafe extern "C" fn(*mut c_void, c_int) -> i64
+    ) else {
+        return 0;
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_text(stmt: *mut c_void, col: c_int) -> *const u8 {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_text",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const u8
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_text16(
+    stmt: *mut c_void,
+    col: c_int,
+) -> *const c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_text16",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_blob(stmt: *mut c_void, col: c_int) -> *const c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_blob",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_void
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_bytes(stmt: *mut c_void, col: c_int) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_bytes",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_bytes16(stmt: *mut c_void, col: c_int) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_bytes16",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt, col)
+}
+
+pub unsafe extern "win64" fn sqlite3_column_value(stmt: *mut c_void, col: c_int) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_column_value",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    f(stmt, col)
+}
+
+// ---------------------------------------------------------------------------
+// Connection metadata, transactions, limits, and statement inspection
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_changes(db: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!("sqlite3_changes", unsafe extern "C" fn(*mut c_void) -> c_int) else {
+        return 0;
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_changes64(db: *mut c_void) -> i64 {
+    if let Some(f) = sql_sym!("sqlite3_changes64", unsafe extern "C" fn(*mut c_void) -> i64) {
+        f(db)
+    } else {
+        sqlite3_changes(db) as i64
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_total_changes(db: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_total_changes",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_total_changes64(db: *mut c_void) -> i64 {
+    if let Some(f) = sql_sym!(
+        "sqlite3_total_changes64",
+        unsafe extern "C" fn(*mut c_void) -> i64
+    ) {
+        f(db)
+    } else {
+        sqlite3_total_changes(db) as i64
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_last_insert_rowid(db: *mut c_void) -> i64 {
+    let Some(f) = sql_sym!(
+        "sqlite3_last_insert_rowid",
+        unsafe extern "C" fn(*mut c_void) -> i64
+    ) else {
+        return 0;
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_set_last_insert_rowid(db: *mut c_void, rowid: i64) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_set_last_insert_rowid",
+        unsafe extern "C" fn(*mut c_void, i64)
+    ) {
+        f(db, rowid);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_get_autocommit(db: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_get_autocommit",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 1;
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_txn_state(db: *mut c_void, schema: *const c_char) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_txn_state",
+        unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int
+    ) {
+        f(db, schema)
+    } else {
+        -1
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_busy_timeout(db: *mut c_void, ms: c_int) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_busy_timeout",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let rc = f(db, ms);
+    if rc == SQLITE_OK && !db.is_null() {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&(db as usize)) {
+            entry.busy = None;
+        }
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_interrupt(db: *mut c_void) {
+    if let Some(f) = sql_sym!("sqlite3_interrupt", unsafe extern "C" fn(*mut c_void)) {
+        f(db);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_is_interrupted(db: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_is_interrupted",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(db)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_complete(sql: *const c_char) -> c_int {
+    let Some(f) = sql_sym!("sqlite3_complete", unsafe extern "C" fn(*const c_char) -> c_int) else {
+        return 0;
+    };
+    f(sql)
+}
+
+pub unsafe extern "win64" fn sqlite3_complete16(sql: *const c_void) -> c_int {
+    if sql.is_null() {
+        return 0;
+    }
+    let Some(f) = sql_sym!(
+        "sqlite3_complete16",
+        unsafe extern "C" fn(*const c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    let aligned = copy_aligned_u16_z(sql as *const u16);
+    f(aligned.as_ptr() as *const c_void)
+}
+
+pub unsafe extern "win64" fn sqlite3_db_handle(stmt: *mut c_void) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_db_handle",
+        unsafe extern "C" fn(*mut c_void) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_db_filename(
+    db: *mut c_void,
+    db_name: *const c_char,
+) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_db_filename",
+        unsafe extern "C" fn(*mut c_void, *const c_char) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(db, db_name)
+}
+
+pub unsafe extern "win64" fn sqlite3_db_readonly(
+    db: *mut c_void,
+    db_name: *const c_char,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_db_readonly",
+        unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int
+    ) else {
+        return -1;
+    };
+    f(db, db_name)
+}
+
+pub unsafe extern "win64" fn sqlite3_db_name(db: *mut c_void, n: c_int) -> *const c_char {
+    if let Some(f) = sql_sym!(
+        "sqlite3_db_name",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char
+    ) {
+        f(db, n)
+    } else {
+        std::ptr::null()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_db_release_memory(db: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_db_release_memory",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return SQLITE_OK;
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_db_cacheflush(db: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_db_cacheflush",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(db)
+    } else {
+        SQLITE_OK
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_db_mutex(db: *mut c_void) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_db_mutex",
+        unsafe extern "C" fn(*mut c_void) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    f(db)
+}
+
+pub unsafe extern "win64" fn sqlite3_limit(
+    db: *mut c_void,
+    id: c_int,
+    new_val: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_limit",
+        unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int
+    ) else {
+        return -1;
+    };
+    f(db, id, new_val)
+}
+
+pub unsafe extern "win64" fn sqlite3_next_stmt(
+    db: *mut c_void,
+    stmt: *mut c_void,
+) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_next_stmt",
+        unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    f(db, stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_sql(stmt: *mut c_void) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_sql",
+        unsafe extern "C" fn(*mut c_void) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_expanded_sql(stmt: *mut c_void) -> *mut c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_expanded_sql",
+        unsafe extern "C" fn(*mut c_void) -> *mut c_char
+    ) else {
+        return std::ptr::null_mut();
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_stmt_readonly(stmt: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_stmt_readonly",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_stmt_busy(stmt: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_stmt_busy",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt)
+}
+
+pub unsafe extern "win64" fn sqlite3_stmt_isexplain(stmt: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_stmt_isexplain",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(stmt)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_stmt_explain(stmt: *mut c_void, mode: c_int) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_stmt_explain",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) {
+        f(stmt, mode)
+    } else {
+        SQLITE_ERROR
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_stmt_status(
+    stmt: *mut c_void,
+    op: c_int,
+    reset_flag: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_stmt_status",
+        unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int
+    ) else {
+        return 0;
+    };
+    f(stmt, op, reset_flag)
+}
+
+pub unsafe extern "win64" fn sqlite3_expired(stmt: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_expired", unsafe extern "C" fn(*mut c_void) -> c_int) {
+        f(stmt)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_table_column_metadata(
+    db: *mut c_void,
+    db_name: *const c_char,
+    table_name: *const c_char,
+    col_name: *const c_char,
+    pz_data_type: *mut *const c_char,
+    pz_coll_seq: *mut *const c_char,
+    p_not_null: *mut c_int,
+    p_primary_key: *mut c_int,
+    p_autoinc: *mut c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_table_column_metadata",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *mut *const c_char,
+            *mut *const c_char,
+            *mut c_int,
+            *mut c_int,
+            *mut c_int,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut dt: *const c_char = std::ptr::null();
+    let mut cs: *const c_char = std::ptr::null();
+    let mut nn: c_int = 0;
+    let mut pk: c_int = 0;
+    let mut ai: c_int = 0;
+    let rc = f(
+        db,
+        db_name,
+        table_name,
+        col_name,
+        if pz_data_type.is_null() { std::ptr::null_mut() } else { &mut dt },
+        if pz_coll_seq.is_null() { std::ptr::null_mut() } else { &mut cs },
+        if p_not_null.is_null() { std::ptr::null_mut() } else { &mut nn },
+        if p_primary_key.is_null() { std::ptr::null_mut() } else { &mut pk },
+        if p_autoinc.is_null() { std::ptr::null_mut() } else { &mut ai },
+    );
+    if !pz_data_type.is_null() {
+        std::ptr::write_unaligned(pz_data_type, dt);
+    }
+    if !pz_coll_seq.is_null() {
+        std::ptr::write_unaligned(pz_coll_seq, cs);
+    }
+    if !p_not_null.is_null() {
+        std::ptr::write_unaligned(p_not_null, nn);
+    }
+    if !p_primary_key.is_null() {
+        std::ptr::write_unaligned(p_primary_key, pk);
+    }
+    if !p_autoinc.is_null() {
+        std::ptr::write_unaligned(p_autoinc, ai);
+    }
+    rc
+}
+
+// ---------------------------------------------------------------------------
+// Memory, mutex, randomness, sleep, and status APIs
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_malloc(n: c_int) -> *mut c_void {
+    if n <= 0 {
+        return std::ptr::null_mut();
+    }
+    if let Some(f) = sql_sym!("sqlite3_malloc", unsafe extern "C" fn(c_int) -> *mut c_void) {
+        f(n)
+    } else {
+        libc::malloc(n as usize)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_malloc64(n: u64) -> *mut c_void {
+    if n == 0 {
+        return std::ptr::null_mut();
+    }
+    if let Some(f) = sql_sym!("sqlite3_malloc64", unsafe extern "C" fn(u64) -> *mut c_void) {
+        f(n)
+    } else {
+        libc::malloc(n as usize)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_realloc(ptr: *mut c_void, n: c_int) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_realloc",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void
+    ) {
+        f(ptr, n)
+    } else if n <= 0 {
+        libc::free(ptr);
+        std::ptr::null_mut()
+    } else {
+        libc::realloc(ptr, n as usize)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_realloc64(ptr: *mut c_void, n: u64) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_realloc64",
+        unsafe extern "C" fn(*mut c_void, u64) -> *mut c_void
+    ) {
+        f(ptr, n)
+    } else if n == 0 {
+        libc::free(ptr);
+        std::ptr::null_mut()
+    } else {
+        libc::realloc(ptr, n as usize)
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_free(ptr: *mut c_void) {
+    if ptr.is_null() {
+        return;
+    }
+    if let Some(f) = sql_sym!("sqlite3_free", unsafe extern "C" fn(*mut c_void)) {
+        f(ptr);
+    } else {
+        libc::free(ptr);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_msize(ptr: *mut c_void) -> u64 {
+    if let Some(f) = sql_sym!("sqlite3_msize", unsafe extern "C" fn(*mut c_void) -> u64) {
+        f(ptr)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_memory_used() -> i64 {
+    if let Some(f) = sql_sym!("sqlite3_memory_used", unsafe extern "C" fn() -> i64) {
+        f()
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_memory_highwater(reset_flag: c_int) -> i64 {
+    if let Some(f) = sql_sym!(
+        "sqlite3_memory_highwater",
+        unsafe extern "C" fn(c_int) -> i64
+    ) {
+        f(reset_flag)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_release_memory(n: c_int) -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_release_memory", unsafe extern "C" fn(c_int) -> c_int) {
+        f(n)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_soft_heap_limit(n: c_int) {
+    if let Some(f) = sql_sym!("sqlite3_soft_heap_limit", unsafe extern "C" fn(c_int)) {
+        f(n);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_soft_heap_limit64(n: i64) -> i64 {
+    if let Some(f) = sql_sym!(
+        "sqlite3_soft_heap_limit64",
+        unsafe extern "C" fn(i64) -> i64
+    ) {
+        f(n)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_hard_heap_limit64(n: i64) -> i64 {
+    if let Some(f) = sql_sym!(
+        "sqlite3_hard_heap_limit64",
+        unsafe extern "C" fn(i64) -> i64
+    ) {
+        f(n)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_randomness(n: c_int, p: *mut c_void) {
+    if n <= 0 || p.is_null() {
+        return;
+    }
+    if let Some(f) = sql_sym!("sqlite3_randomness", unsafe extern "C" fn(c_int, *mut c_void)) {
+        f(n, p);
+    } else {
+        libc::arc4random_buf(p, n as usize);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_sleep(ms: c_int) -> c_int {
+    if ms <= 0 {
+        return 0;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    ms
+}
+
+pub unsafe extern "win64" fn sqlite3_mutex_alloc(id: c_int) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_mutex_alloc",
+        unsafe extern "C" fn(c_int) -> *mut c_void
+    ) {
+        f(id)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_mutex_free(m: *mut c_void) {
+    if let Some(f) = sql_sym!("sqlite3_mutex_free", unsafe extern "C" fn(*mut c_void)) {
+        f(m);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_mutex_enter(m: *mut c_void) {
+    if let Some(f) = sql_sym!("sqlite3_mutex_enter", unsafe extern "C" fn(*mut c_void)) {
+        f(m);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_mutex_try(m: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_mutex_try", unsafe extern "C" fn(*mut c_void) -> c_int) {
+        f(m)
+    } else {
+        SQLITE_OK
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_mutex_leave(m: *mut c_void) {
+    if let Some(f) = sql_sym!("sqlite3_mutex_leave", unsafe extern "C" fn(*mut c_void)) {
+        f(m);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_status(
+    op: c_int,
+    p_cur: *mut c_int,
+    p_hiwtr: *mut c_int,
+    reset_flag: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_status",
+        unsafe extern "C" fn(c_int, *mut c_int, *mut c_int, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut cur: c_int = 0;
+    let mut hi: c_int = 0;
+    let rc = f(op, &mut cur, &mut hi, reset_flag);
+    if !p_cur.is_null() {
+        std::ptr::write_unaligned(p_cur, cur);
+    }
+    if !p_hiwtr.is_null() {
+        std::ptr::write_unaligned(p_hiwtr, hi);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_status64(
+    op: c_int,
+    p_cur: *mut i64,
+    p_hiwtr: *mut i64,
+    reset_flag: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_status64",
+        unsafe extern "C" fn(c_int, *mut i64, *mut i64, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut cur: i64 = 0;
+    let mut hi: i64 = 0;
+    let rc = f(op, &mut cur, &mut hi, reset_flag);
+    if !p_cur.is_null() {
+        std::ptr::write_unaligned(p_cur, cur);
+    }
+    if !p_hiwtr.is_null() {
+        std::ptr::write_unaligned(p_hiwtr, hi);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_db_status(
+    db: *mut c_void,
+    op: c_int,
+    p_cur: *mut c_int,
+    p_hiwtr: *mut c_int,
+    reset_flag: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_db_status",
+        unsafe extern "C" fn(*mut c_void, c_int, *mut c_int, *mut c_int, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut cur: c_int = 0;
+    let mut hi: c_int = 0;
+    let rc = f(db, op, &mut cur, &mut hi, reset_flag);
+    if !p_cur.is_null() {
+        std::ptr::write_unaligned(p_cur, cur);
+    }
+    if !p_hiwtr.is_null() {
+        std::ptr::write_unaligned(p_hiwtr, hi);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_db_status64(
+    db: *mut c_void,
+    op: c_int,
+    p_cur: *mut i64,
+    p_hiwtr: *mut i64,
+    reset_flag: c_int,
+) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_db_status64",
+        unsafe extern "C" fn(*mut c_void, c_int, *mut i64, *mut i64, c_int) -> c_int
+    ) {
+        let mut cur: i64 = 0;
+        let mut hi: i64 = 0;
+        let rc = f(db, op, &mut cur, &mut hi, reset_flag);
+        if !p_cur.is_null() {
+            std::ptr::write_unaligned(p_cur, cur);
+        }
+        if !p_hiwtr.is_null() {
+            std::ptr::write_unaligned(p_hiwtr, hi);
+        }
+        rc
+    } else {
+        let mut cur: c_int = 0;
+        let mut hi: c_int = 0;
+        let rc = sqlite3_db_status(db, op, &mut cur, &mut hi, reset_flag);
+        if !p_cur.is_null() {
+            std::ptr::write_unaligned(p_cur, cur as i64);
+        }
+        if !p_hiwtr.is_null() {
+            std::ptr::write_unaligned(p_hiwtr, hi as i64);
+        }
+        rc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration (varargs dispatched safely by opcode)
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_config(op: c_int, a1: usize, a2: usize) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_config",
+        unsafe extern "C" fn(c_int, ...) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    match op {
+        SQLITE_CONFIG_SINGLETHREAD | SQLITE_CONFIG_MULTITHREAD | SQLITE_CONFIG_SERIALIZED => f(op),
+        SQLITE_CONFIG_MEMSTATUS
+        | SQLITE_CONFIG_URI
+        | SQLITE_CONFIG_COVERING_INDEX_SCAN
+        | SQLITE_CONFIG_STMTJRNL_SPILL
+        | SQLITE_CONFIG_SMALL_MALLOC
+        | SQLITE_CONFIG_SORTERREF_SIZE => f(op, a1 as c_int),
+        SQLITE_CONFIG_LOOKASIDE => f(op, a1 as c_int, a2 as c_int),
+        SQLITE_CONFIG_MMAP_SIZE => f(op, a1 as i64, a2 as i64),
+        SQLITE_CONFIG_MEMDB_MAXSIZE => f(op, a1 as i64),
+        _ => SQLITE_ERROR,
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_db_config(
+    db: *mut c_void,
+    op: c_int,
+    a1: usize,
+    a2: usize,
+) -> c_int {
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let Some(f) = sql_sym!(
+        "sqlite3_db_config",
+        unsafe extern "C" fn(*mut c_void, c_int, ...) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    match op {
+        SQLITE_DBCONFIG_MAINDBNAME => f(db, op, a1 as *const c_char),
+        SQLITE_DBCONFIG_ENABLE_FKEY
+        | SQLITE_DBCONFIG_ENABLE_TRIGGER
+        | SQLITE_DBCONFIG_ENABLE_FTS3_TOKENIZER
+        | SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION
+        | SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE
+        | SQLITE_DBCONFIG_ENABLE_QPSG
+        | SQLITE_DBCONFIG_TRIGGER_EQP
+        | SQLITE_DBCONFIG_RESET_DATABASE
+        | SQLITE_DBCONFIG_DEFENSIVE
+        | SQLITE_DBCONFIG_WRITABLE_SCHEMA
+        | SQLITE_DBCONFIG_LEGACY_ALTER_TABLE
+        | SQLITE_DBCONFIG_DQS_DML
+        | SQLITE_DBCONFIG_DQS_DDL
+        | SQLITE_DBCONFIG_ENABLE_VIEW
+        | SQLITE_DBCONFIG_LEGACY_FILE_FORMAT
+        | SQLITE_DBCONFIG_TRUSTED_SCHEMA => {
+            let out_ptr = a2 as *mut c_int;
+            let mut out_val: c_int = 0;
+            let rc = f(
+                db,
+                op,
+                a1 as c_int,
+                if out_ptr.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    &mut out_val as *mut c_int
+                },
+            );
+            if !out_ptr.is_null() {
+                std::ptr::write_unaligned(out_ptr, out_val);
+            }
+            rc
+        }
+        _ => SQLITE_ERROR,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Backup, incremental BLOB I/O, WAL, serialize/deserialize, URI, keywords
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_backup_init(
+    p_dest: *mut c_void,
+    z_dest_name: *const c_char,
+    p_source: *mut c_void,
+    z_source_name: *const c_char,
+) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_backup_init",
+        unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void, *const c_char) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    f(p_dest, z_dest_name, p_source, z_source_name)
+}
+
+pub unsafe extern "win64" fn sqlite3_backup_step(p: *mut c_void, n_page: c_int) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_backup_step",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(p, n_page)
+}
+
+pub unsafe extern "win64" fn sqlite3_backup_finish(p: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_backup_finish",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return SQLITE_OK;
+    };
+    f(p)
+}
+
+pub unsafe extern "win64" fn sqlite3_backup_remaining(p: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_backup_remaining",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    f(p)
+}
+
+pub unsafe extern "win64" fn sqlite3_backup_pagecount(p: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_backup_pagecount",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    f(p)
+}
+
+pub unsafe extern "win64" fn sqlite3_blob_open(
+    db: *mut c_void,
+    z_db: *const c_char,
+    z_table: *const c_char,
+    z_column: *const c_char,
+    i_row: i64,
+    flags: c_int,
+    pp_blob: *mut *mut c_void,
+) -> c_int {
+    if pp_blob.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let Some(f) = sql_sym!(
+        "sqlite3_blob_open",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            i64,
+            c_int,
+            *mut *mut c_void,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut blob: *mut c_void = std::ptr::null_mut();
+    let rc = f(db, z_db, z_table, z_column, i_row, flags, &mut blob);
+    std::ptr::write_unaligned(pp_blob, blob);
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_blob_reopen(blob: *mut c_void, i_row: i64) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_blob_reopen",
+        unsafe extern "C" fn(*mut c_void, i64) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(blob, i_row)
+}
+
+pub unsafe extern "win64" fn sqlite3_blob_close(blob: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_blob_close",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return SQLITE_OK;
+    };
+    f(blob)
+}
+
+pub unsafe extern "win64" fn sqlite3_blob_bytes(blob: *mut c_void) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_blob_bytes",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) else {
+        return 0;
+    };
+    f(blob)
+}
+
+pub unsafe extern "win64" fn sqlite3_blob_read(
+    blob: *mut c_void,
+    z: *mut c_void,
+    n: c_int,
+    i_offset: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_blob_read",
+        unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(blob, z, n, i_offset)
+}
+
+pub unsafe extern "win64" fn sqlite3_blob_write(
+    blob: *mut c_void,
+    z: *const c_void,
+    n: c_int,
+    i_offset: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_blob_write",
+        unsafe extern "C" fn(*mut c_void, *const c_void, c_int, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(blob, z, n, i_offset)
+}
+
+pub unsafe extern "win64" fn sqlite3_wal_autocheckpoint(db: *mut c_void, n: c_int) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_wal_autocheckpoint",
+        unsafe extern "C" fn(*mut c_void, c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(db, n)
+}
+
+pub unsafe extern "win64" fn sqlite3_wal_checkpoint(
+    db: *mut c_void,
+    z_db: *const c_char,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_wal_checkpoint",
+        unsafe extern "C" fn(*mut c_void, *const c_char) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(db, z_db)
+}
+
+pub unsafe extern "win64" fn sqlite3_wal_checkpoint_v2(
+    db: *mut c_void,
+    z_db: *const c_char,
+    mode: c_int,
+    pn_log: *mut c_int,
+    pn_ckpt: *mut c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_wal_checkpoint_v2",
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_int, *mut c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut n_log: c_int = 0;
+    let mut n_ckpt: c_int = 0;
+    let rc = f(
+        db,
+        z_db,
+        mode,
+        if pn_log.is_null() { std::ptr::null_mut() } else { &mut n_log },
+        if pn_ckpt.is_null() { std::ptr::null_mut() } else { &mut n_ckpt },
+    );
+    if !pn_log.is_null() {
+        std::ptr::write_unaligned(pn_log, n_log);
+    }
+    if !pn_ckpt.is_null() {
+        std::ptr::write_unaligned(pn_ckpt, n_ckpt);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_serialize(
+    db: *mut c_void,
+    schema: *const c_char,
+    pi_size: *mut i64,
+    flags: u32,
+) -> *mut u8 {
+    let Some(f) = sql_sym!(
+        "sqlite3_serialize",
+        unsafe extern "C" fn(*mut c_void, *const c_char, *mut i64, u32) -> *mut u8
+    ) else {
+        return std::ptr::null_mut();
+    };
+    let mut sz: i64 = 0;
+    let ptr = f(
+        db,
+        schema,
+        if pi_size.is_null() { std::ptr::null_mut() } else { &mut sz },
+        flags,
+    );
+    if !pi_size.is_null() {
+        std::ptr::write_unaligned(pi_size, sz);
+    }
+    ptr
+}
+
+pub unsafe extern "win64" fn sqlite3_deserialize(
+    db: *mut c_void,
+    schema: *const c_char,
+    data: *mut u8,
+    db_size: i64,
+    sz_buf: i64,
+    flags: u32,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_deserialize",
+        unsafe extern "C" fn(*mut c_void, *const c_char, *mut u8, i64, i64, u32) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    f(db, schema, data, db_size, sz_buf, flags)
+}
+
+pub unsafe extern "win64" fn sqlite3_uri_parameter(
+    z_filename: *const c_char,
+    z_param: *const c_char,
+) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_uri_parameter",
+        unsafe extern "C" fn(*const c_char, *const c_char) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(z_filename, z_param)
+}
+
+pub unsafe extern "win64" fn sqlite3_uri_boolean(
+    z_filename: *const c_char,
+    z_param: *const c_char,
+    b_default: c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_uri_boolean",
+        unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int
+    ) else {
+        return b_default;
+    };
+    f(z_filename, z_param, b_default)
+}
+
+pub unsafe extern "win64" fn sqlite3_uri_int64(
+    z_filename: *const c_char,
+    z_param: *const c_char,
+    b_default: i64,
+) -> i64 {
+    let Some(f) = sql_sym!(
+        "sqlite3_uri_int64",
+        unsafe extern "C" fn(*const c_char, *const c_char, i64) -> i64
+    ) else {
+        return b_default;
+    };
+    f(z_filename, z_param, b_default)
+}
+
+pub unsafe extern "win64" fn sqlite3_uri_key(
+    z_filename: *const c_char,
+    n: c_int,
+) -> *const c_char {
+    let Some(f) = sql_sym!(
+        "sqlite3_uri_key",
+        unsafe extern "C" fn(*const c_char, c_int) -> *const c_char
+    ) else {
+        return std::ptr::null();
+    };
+    f(z_filename, n)
+}
+
+pub unsafe extern "win64" fn sqlite3_keyword_count() -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_keyword_count", unsafe extern "C" fn() -> c_int) {
+        f()
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_keyword_name(
+    i: c_int,
+    pz_name: *mut *const c_char,
+    pn_name: *mut c_int,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_keyword_name",
+        unsafe extern "C" fn(c_int, *mut *const c_char, *mut c_int) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let mut name: *const c_char = std::ptr::null();
+    let mut len: c_int = 0;
+    let rc = f(i, &mut name, &mut len);
+    if !pz_name.is_null() {
+        std::ptr::write_unaligned(pz_name, name);
+    }
+    if !pn_name.is_null() {
+        std::ptr::write_unaligned(pn_name, len);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_keyword_check(z_name: *const c_char, n: c_int) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_keyword_check",
+        unsafe extern "C" fn(*const c_char, c_int) -> c_int
+    ) {
+        f(z_name, n)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_stricmp(a: *const c_char, b: *const c_char) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_stricmp",
+        unsafe extern "C" fn(*const c_char, *const c_char) -> c_int
+    ) {
+        f(a, b)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_strnicmp(
+    a: *const c_char,
+    b: *const c_char,
+    n: c_int,
+) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_strnicmp",
+        unsafe extern "C" fn(*const c_char, *const c_char, c_int) -> c_int
+    ) {
+        f(a, b, n)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_strglob(z_glob: *const c_char, z_str: *const c_char) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_strglob",
+        unsafe extern "C" fn(*const c_char, *const c_char) -> c_int
+    ) {
+        f(z_glob, z_str)
+    } else {
+        1
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_strlike(
+    z_glob: *const c_char,
+    z_str: *const c_char,
+    c_esc: u32,
+) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_strlike",
+        unsafe extern "C" fn(*const c_char, *const c_char, u32) -> c_int
+    ) {
+        f(z_glob, z_str, c_esc)
+    } else {
+        1
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic sqlite3_str_* builders and sqlite3_snprintf / sqlite3_mprintf
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_str_new(db: *mut c_void) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_str_new",
+        unsafe extern "C" fn(*mut c_void) -> *mut c_void
+    ) {
+        f(db)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_str_finish(s: *mut c_void) -> *mut c_char {
+    if let Some(f) = sql_sym!(
+        "sqlite3_str_finish",
+        unsafe extern "C" fn(*mut c_void) -> *mut c_char
+    ) {
+        f(s)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_str_append(s: *mut c_void, z: *const c_char, n: c_int) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_str_append",
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int)
+    ) {
+        f(s, z, n);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_str_appendall(s: *mut c_void, z: *const c_char) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_str_appendall",
+        unsafe extern "C" fn(*mut c_void, *const c_char)
+    ) {
+        f(s, z);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_str_appendchar(s: *mut c_void, n: c_int, c: c_char) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_str_appendchar",
+        unsafe extern "C" fn(*mut c_void, c_int, c_char)
+    ) {
+        f(s, n, c);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_str_reset(s: *mut c_void) {
+    if let Some(f) = sql_sym!("sqlite3_str_reset", unsafe extern "C" fn(*mut c_void)) {
+        f(s);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_str_errcode(s: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_str_errcode",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(s)
+    } else {
+        SQLITE_NOMEM
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_str_length(s: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_str_length",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(s)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_str_value(s: *mut c_void) -> *mut c_char {
+    if let Some(f) = sql_sym!(
+        "sqlite3_str_value",
+        unsafe extern "C" fn(*mut c_void) -> *mut c_char
+    ) {
+        f(s)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+/// Safe SQLite-dialect printf formatter supporting `%s`, `%q`, `%Q`, `%w`,
+/// `%d`, `%i`, `%u`, `%lld`, `%llu`, `%x`, `%X`, `%p`, `%c`, `%%` from fixed
+/// Win64 integer/pointer arguments.
+unsafe fn format_sqlite_args(fmt: *const c_char, args: &[u64]) -> String {
+    if fmt.is_null() {
+        return String::new();
+    }
+    let bytes = read_ansi_bytes_z(fmt as *const u8, 1024 * 1024);
+    let mut out = String::with_capacity(bytes.len() + 32);
+    let mut i = 0usize;
+    let mut ai = 0usize;
+    let mut next_arg = || -> u64 {
+        let v = args.get(ai).copied().unwrap_or(0);
+        ai += 1;
+        v
+    };
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        // Skip flags, width, precision, length modifiers
+        while i < bytes.len() && matches!(bytes[i], b'-' | b'+' | b' ' | b'#' | b'0') {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+        let mut long_count = 0u8;
+        while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z') {
+            if bytes[i] == b'l' {
+                long_count += 1;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let spec = bytes[i];
+        i += 1;
+        match spec {
+            b's' => {
+                let p = next_arg() as usize as *const u8;
+                if p.is_null() {
+                    out.push_str("(null)");
+                } else {
+                    out.push_str(&read_ansi_z(p, 1024 * 1024));
+                }
+            }
+            b'q' => {
+                let p = next_arg() as usize as *const u8;
+                if p.is_null() {
+                    out.push_str("(NULL)");
+                } else {
+                    let s = read_ansi_z(p, 1024 * 1024);
+                    for ch in s.chars() {
+                        out.push(ch);
+                        if ch == '\'' {
+                            out.push('\'');
+                        }
+                    }
+                }
+            }
+            b'Q' => {
+                let p = next_arg() as usize as *const u8;
+                if p.is_null() {
+                    out.push_str("NULL");
+                } else {
+                    let s = read_ansi_z(p, 1024 * 1024);
+                    out.push('\'');
+                    for ch in s.chars() {
+                        out.push(ch);
+                        if ch == '\'' {
+                            out.push('\'');
+                        }
+                    }
+                    out.push('\'');
+                }
+            }
+            b'w' => {
+                let p = next_arg() as usize as *const u8;
+                if !p.is_null() {
+                    let s = read_ansi_z(p, 1024 * 1024);
+                    for ch in s.chars() {
+                        out.push(ch);
+                        if ch == '"' {
+                            out.push('"');
+                        }
+                    }
+                }
+            }
+            b'd' | b'i' => {
+                let v = next_arg();
+                if long_count >= 2 {
+                    out.push_str(&(v as i64).to_string());
+                } else {
+                    out.push_str(&(v as i32).to_string());
+                }
+            }
+            b'u' => {
+                let v = next_arg();
+                if long_count >= 2 {
+                    out.push_str(&v.to_string());
+                } else {
+                    out.push_str(&(v as u32).to_string());
+                }
+            }
+            b'x' => {
+                let v = next_arg();
+                if long_count >= 2 {
+                    out.push_str(&format!("{v:x}"));
+                } else {
+                    out.push_str(&format!("{:x}", v as u32));
+                }
+            }
+            b'X' => {
+                let v = next_arg();
+                if long_count >= 2 {
+                    out.push_str(&format!("{v:X}"));
+                } else {
+                    out.push_str(&format!("{:X}", v as u32));
+                }
+            }
+            b'p' => {
+                let v = next_arg();
+                out.push_str(&format!("0x{v:x}"));
+            }
+            b'c' => {
+                let v = next_arg() as u8;
+                out.push(v as char);
+            }
+            _ => {
+                out.push('%');
+                out.push(spec as char);
+            }
+        }
+    }
+    out
+}
+
+pub unsafe extern "win64" fn sqlite3_mprintf(
+    fmt: *const c_char,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+) -> *mut c_char {
+    let s = format_sqlite_args(fmt, &[a1, a2, a3, a4, a5, a6]);
+    alloc_sqlite_cstring(&s)
+}
+
+pub unsafe extern "win64" fn sqlite3_snprintf(
+    n: c_int,
+    buf: *mut c_char,
+    fmt: *const c_char,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+) -> *mut c_char {
+    if n <= 0 || buf.is_null() {
+        return buf;
+    }
+    let s = format_sqlite_args(fmt, &[a1, a2, a3, a4, a5]);
+    let bytes = s.as_bytes();
+    let copy_len = bytes.len().min((n as usize).saturating_sub(1));
+    if copy_len > 0 {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, copy_len);
+    }
+    std::ptr::write_unaligned((buf as *mut u8).add(copy_len), 0u8);
+    buf
+}
+
+pub unsafe extern "win64" fn sqlite3_log(
+    err_code: c_int,
+    fmt: *const c_char,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+) {
+    let msg = format_sqlite_args(fmt, &[a1, a2, a3, a4]);
+    log::debug!("winsqlite3 log({err_code}): {msg}");
+}
+
+// ---------------------------------------------------------------------------
+// Value and Result APIs (for user-defined SQL functions)
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_user_data(ctx: *mut c_void) -> *mut c_void {
+    let raw_ud = raw_sqlite3_user_data(ctx);
+    if raw_ud.is_null() {
+        return std::ptr::null_mut();
+    }
+    let f = &*(raw_ud as *const GuestFuncCtx);
+    f.guest_arg as *mut c_void
+}
+
+pub unsafe extern "win64" fn sqlite3_context_db_handle(ctx: *mut c_void) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_context_db_handle",
+        unsafe extern "C" fn(*mut c_void) -> *mut c_void
+    ) {
+        f(ctx)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_aggregate_context(
+    ctx: *mut c_void,
+    n_bytes: c_int,
+) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_aggregate_context",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void
+    ) {
+        f(ctx, n_bytes)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_aggregate_count(ctx: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_aggregate_count",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(ctx)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_get_auxdata(ctx: *mut c_void, n: c_int) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_get_auxdata",
+        unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void
+    ) {
+        f(ctx, n)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_set_auxdata(
+    ctx: *mut c_void,
+    n: c_int,
+    data: *mut c_void,
+    x_delete: usize,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_set_auxdata",
+        unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, usize)
+    ) {
+        let _ = x_delete;
+        f(ctx, n, data, 0);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_type(val: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_value_type", unsafe extern "C" fn(*mut c_void) -> c_int) {
+        f(val)
+    } else {
+        SQLITE_NULL
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_numeric_type(val: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_numeric_type",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(val)
+    } else {
+        SQLITE_NULL
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_int(val: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!("sqlite3_value_int", unsafe extern "C" fn(*mut c_void) -> c_int) {
+        f(val)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_int64(val: *mut c_void) -> i64 {
+    if let Some(f) = sql_sym!("sqlite3_value_int64", unsafe extern "C" fn(*mut c_void) -> i64) {
+        f(val)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_text(val: *mut c_void) -> *const u8 {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_text",
+        unsafe extern "C" fn(*mut c_void) -> *const u8
+    ) {
+        f(val)
+    } else {
+        std::ptr::null()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_text16(val: *mut c_void) -> *const c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_text16",
+        unsafe extern "C" fn(*mut c_void) -> *const c_void
+    ) {
+        f(val)
+    } else {
+        std::ptr::null()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_text16le(val: *mut c_void) -> *const c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_text16le",
+        unsafe extern "C" fn(*mut c_void) -> *const c_void
+    ) {
+        f(val)
+    } else {
+        std::ptr::null()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_text16be(val: *mut c_void) -> *const c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_text16be",
+        unsafe extern "C" fn(*mut c_void) -> *const c_void
+    ) {
+        f(val)
+    } else {
+        std::ptr::null()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_blob(val: *mut c_void) -> *const c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_blob",
+        unsafe extern "C" fn(*mut c_void) -> *const c_void
+    ) {
+        f(val)
+    } else {
+        std::ptr::null()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_bytes(val: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_bytes",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(val)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_bytes16(val: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_bytes16",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(val)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_dup(val: *const c_void) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_dup",
+        unsafe extern "C" fn(*const c_void) -> *mut c_void
+    ) {
+        f(val)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_free(val: *mut c_void) {
+    if let Some(f) = sql_sym!("sqlite3_value_free", unsafe extern "C" fn(*mut c_void)) {
+        f(val);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_subtype(val: *mut c_void) -> u32 {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_subtype",
+        unsafe extern "C" fn(*mut c_void) -> u32
+    ) {
+        f(val)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_pointer(
+    val: *mut c_void,
+    type_name: *const c_char,
+) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_pointer",
+        unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void
+    ) {
+        f(val, type_name)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_frombind(val: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_frombind",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(val)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_nochange(val: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_nochange",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(val)
+    } else {
+        0
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_value_encoding(val: *mut c_void) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_value_encoding",
+        unsafe extern "C" fn(*mut c_void) -> c_int
+    ) {
+        f(val)
+    } else {
+        SQLITE_UTF8
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_int(ctx: *mut c_void, val: c_int) {
+    if let Some(f) = sql_sym!("sqlite3_result_int", unsafe extern "C" fn(*mut c_void, c_int)) {
+        f(ctx, val);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_int64(ctx: *mut c_void, val: i64) {
+    if let Some(f) = sql_sym!("sqlite3_result_int64", unsafe extern "C" fn(*mut c_void, i64)) {
+        f(ctx, val);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_null(ctx: *mut c_void) {
+    if let Some(f) = sql_sym!("sqlite3_result_null", unsafe extern "C" fn(*mut c_void)) {
+        f(ctx);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_text(
+    ctx: *mut c_void,
+    val: *const c_char,
+    n: c_int,
+    destructor: usize,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_text",
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int, usize)
+    ) {
+        f(ctx, val, n, effective_c_destructor(destructor));
+        invoke_custom_destructor(destructor, val as *const c_void);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_text16(
+    ctx: *mut c_void,
+    val: *const c_void,
+    n: c_int,
+    destructor: usize,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_text16",
+        unsafe extern "C" fn(*mut c_void, *const c_void, c_int, usize)
+    ) {
+        let (aligned, len) = copy_aligned_u16_bytes(val, n as i64);
+        let pass_ptr = if val.is_null() {
+            std::ptr::null()
+        } else {
+            aligned.as_ptr() as *const c_void
+        };
+        let pass_len = if n < 0 { -1 } else { len as c_int };
+        f(ctx, pass_ptr, pass_len, SQLITE_TRANSIENT);
+        invoke_custom_destructor(destructor, val);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_text16le(
+    ctx: *mut c_void,
+    val: *const c_void,
+    n: c_int,
+    destructor: usize,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_text16le",
+        unsafe extern "C" fn(*mut c_void, *const c_void, c_int, usize)
+    ) {
+        let (aligned, len) = copy_aligned_u16_bytes(val, n as i64);
+        let pass_ptr = if val.is_null() {
+            std::ptr::null()
+        } else {
+            aligned.as_ptr() as *const c_void
+        };
+        let pass_len = if n < 0 { -1 } else { len as c_int };
+        f(ctx, pass_ptr, pass_len, SQLITE_TRANSIENT);
+        invoke_custom_destructor(destructor, val);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_text16be(
+    ctx: *mut c_void,
+    val: *const c_void,
+    n: c_int,
+    destructor: usize,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_text16be",
+        unsafe extern "C" fn(*mut c_void, *const c_void, c_int, usize)
+    ) {
+        let (aligned, len) = copy_aligned_u16_bytes(val, n as i64);
+        let pass_ptr = if val.is_null() {
+            std::ptr::null()
+        } else {
+            aligned.as_ptr() as *const c_void
+        };
+        let pass_len = if n < 0 { -1 } else { len as c_int };
+        f(ctx, pass_ptr, pass_len, SQLITE_TRANSIENT);
+        invoke_custom_destructor(destructor, val);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_text64(
+    ctx: *mut c_void,
+    val: *const c_char,
+    n: u64,
+    destructor: usize,
+    encoding: u8,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_text64",
+        unsafe extern "C" fn(*mut c_void, *const c_char, u64, usize, u8)
+    ) {
+        if encoding as c_int == SQLITE_UTF8 {
+            f(ctx, val, n, effective_c_destructor(destructor), encoding);
+        } else {
+            let (aligned, len) = copy_aligned_u16_bytes(val as *const c_void, n as i64);
+            let pass_ptr = if val.is_null() {
+                std::ptr::null()
+            } else {
+                aligned.as_ptr() as *const c_char
+            };
+            f(ctx, pass_ptr, len as u64, SQLITE_TRANSIENT, encoding);
+        }
+        invoke_custom_destructor(destructor, val as *const c_void);
+    } else if encoding as c_int == SQLITE_UTF16BE {
+        sqlite3_result_text16be(ctx, val as *const c_void, n as c_int, destructor);
+    } else if encoding as c_int == SQLITE_UTF16LE || encoding as c_int == SQLITE_UTF16 {
+        sqlite3_result_text16le(ctx, val as *const c_void, n as c_int, destructor);
+    } else {
+        sqlite3_result_text(ctx, val, n as c_int, destructor);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_blob(
+    ctx: *mut c_void,
+    val: *const c_void,
+    n: c_int,
+    destructor: usize,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_blob",
+        unsafe extern "C" fn(*mut c_void, *const c_void, c_int, usize)
+    ) {
+        f(ctx, val, n, effective_c_destructor(destructor));
+        invoke_custom_destructor(destructor, val);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_blob64(
+    ctx: *mut c_void,
+    val: *const c_void,
+    n: u64,
+    destructor: usize,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_blob64",
+        unsafe extern "C" fn(*mut c_void, *const c_void, u64, usize)
+    ) {
+        f(ctx, val, n, effective_c_destructor(destructor));
+        invoke_custom_destructor(destructor, val);
+    } else {
+        sqlite3_result_blob(ctx, val, n as c_int, destructor);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_zeroblob(ctx: *mut c_void, n: c_int) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_zeroblob",
+        unsafe extern "C" fn(*mut c_void, c_int)
+    ) {
+        f(ctx, n);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_zeroblob64(ctx: *mut c_void, n: u64) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_zeroblob64",
+        unsafe extern "C" fn(*mut c_void, u64) -> c_int
+    ) {
+        f(ctx, n)
+    } else {
+        sqlite3_result_zeroblob(ctx, n as c_int);
+        SQLITE_OK
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_value(ctx: *mut c_void, val: *mut c_void) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_value",
+        unsafe extern "C" fn(*mut c_void, *mut c_void)
+    ) {
+        f(ctx, val);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_error(
+    ctx: *mut c_void,
+    msg: *const c_char,
+    n: c_int,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_error",
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int)
+    ) {
+        f(ctx, msg, n);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_error16(
+    ctx: *mut c_void,
+    msg: *const c_void,
+    n: c_int,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_error16",
+        unsafe extern "C" fn(*mut c_void, *const c_void, c_int)
+    ) {
+        let (aligned, len) = copy_aligned_u16_bytes(msg, n as i64);
+        let pass_ptr = if msg.is_null() {
+            std::ptr::null()
+        } else {
+            aligned.as_ptr() as *const c_void
+        };
+        let pass_len = if n < 0 { -1 } else { len as c_int };
+        f(ctx, pass_ptr, pass_len);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_error_code(ctx: *mut c_void, err_code: c_int) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_error_code",
+        unsafe extern "C" fn(*mut c_void, c_int)
+    ) {
+        f(ctx, err_code);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_error_nomem(ctx: *mut c_void) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_error_nomem",
+        unsafe extern "C" fn(*mut c_void)
+    ) {
+        f(ctx);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_error_toobig(ctx: *mut c_void) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_error_toobig",
+        unsafe extern "C" fn(*mut c_void)
+    ) {
+        f(ctx);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_subtype(ctx: *mut c_void, subtype: u32) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_subtype",
+        unsafe extern "C" fn(*mut c_void, u32)
+    ) {
+        f(ctx, subtype);
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_result_pointer(
+    ctx: *mut c_void,
+    ptr: *mut c_void,
+    type_name: *const c_char,
+    destructor: usize,
+) {
+    if let Some(f) = sql_sym!(
+        "sqlite3_result_pointer",
+        unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char, usize)
+    ) {
+        let _ = destructor;
+        f(ctx, ptr, type_name, 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest-callback hooks, custom collations, and custom SQL functions
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_busy_handler(
+    db: *mut c_void,
+    callback: usize,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_busy_handler",
+        unsafe extern "C" fn(
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
+            *mut c_void,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if callback == 0 {
+        let rc = f(db, None, std::ptr::null_mut());
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = map.get_mut(&(db as usize)) {
+            e.busy = None;
+        }
+        return rc;
+    }
+    let hook = Box::new(GuestHook {
+        guest_fn: callback,
+        guest_arg: arg as usize,
+    });
+    let ptr = (&*hook as *const GuestHook) as *mut c_void;
+    let rc = f(db, Some(busy_trampoline), ptr);
+    if rc == SQLITE_OK {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(db as usize).or_default().busy = Some(hook);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_progress_handler(
+    db: *mut c_void,
+    n_ops: c_int,
+    callback: usize,
+    arg: *mut c_void,
+) {
+    let Some(f) = sql_sym!(
+        "sqlite3_progress_handler",
+        unsafe extern "C" fn(
+            *mut c_void,
+            c_int,
+            Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+            *mut c_void,
+        )
+    ) else {
+        return;
+    };
+    if db.is_null() {
+        return;
+    }
+    if callback == 0 || n_ops <= 0 {
+        f(db, 0, None, std::ptr::null_mut());
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = map.get_mut(&(db as usize)) {
+            e.progress = None;
+        }
+        return;
+    }
+    let hook = Box::new(GuestHook {
+        guest_fn: callback,
+        guest_arg: arg as usize,
+    });
+    let ptr = (&*hook as *const GuestHook) as *mut c_void;
+    f(db, n_ops, Some(progress_trampoline), ptr);
+    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(db as usize).or_default().progress = Some(hook);
+}
+
+pub unsafe extern "win64" fn sqlite3_commit_hook(
+    db: *mut c_void,
+    callback: usize,
+    arg: *mut c_void,
+) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_commit_hook",
+        unsafe extern "C" fn(
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+            *mut c_void,
+        ) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let new_hook = if callback == 0 {
+        f(db, None, std::ptr::null_mut());
+        None
+    } else {
+        let hook = Box::new(GuestHook {
+            guest_fn: callback,
+            guest_arg: arg as usize,
+        });
+        let ptr = (&*hook as *const GuestHook) as *mut c_void;
+        f(db, Some(commit_trampoline), ptr);
+        Some(hook)
+    };
+    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = map.entry(db as usize).or_default().commit.replace_with_opt(new_hook);
+    prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
+}
+
+pub unsafe extern "win64" fn sqlite3_rollback_hook(
+    db: *mut c_void,
+    callback: usize,
+    arg: *mut c_void,
+) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_rollback_hook",
+        unsafe extern "C" fn(
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+            *mut c_void,
+        ) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let new_hook = if callback == 0 {
+        f(db, None, std::ptr::null_mut());
+        None
+    } else {
+        let hook = Box::new(GuestHook {
+            guest_fn: callback,
+            guest_arg: arg as usize,
+        });
+        let ptr = (&*hook as *const GuestHook) as *mut c_void;
+        f(db, Some(rollback_trampoline), ptr);
+        Some(hook)
+    };
+    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = map.entry(db as usize).or_default().rollback.replace_with_opt(new_hook);
+    prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
+}
+
+pub unsafe extern "win64" fn sqlite3_update_hook(
+    db: *mut c_void,
+    callback: usize,
+    arg: *mut c_void,
+) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_update_hook",
+        unsafe extern "C" fn(
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *const c_char, i64)>,
+            *mut c_void,
+        ) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let new_hook = if callback == 0 {
+        f(db, None, std::ptr::null_mut());
+        None
+    } else {
+        let hook = Box::new(GuestHook {
+            guest_fn: callback,
+            guest_arg: arg as usize,
+        });
+        let ptr = (&*hook as *const GuestHook) as *mut c_void;
+        f(db, Some(update_trampoline), ptr);
+        Some(hook)
+    };
+    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = map.entry(db as usize).or_default().update.replace_with_opt(new_hook);
+    prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
+}
+
+pub unsafe extern "win64" fn sqlite3_trace(
+    db: *mut c_void,
+    callback: usize,
+    arg: *mut c_void,
+) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_trace",
+        unsafe extern "C" fn(
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, *const c_char)>,
+            *mut c_void,
+        ) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let new_hook = if callback == 0 {
+        f(db, None, std::ptr::null_mut());
+        None
+    } else {
+        let hook = Box::new(GuestHook {
+            guest_fn: callback,
+            guest_arg: arg as usize,
+        });
+        let ptr = (&*hook as *const GuestHook) as *mut c_void;
+        f(db, Some(trace_trampoline), ptr);
+        Some(hook)
+    };
+    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = map.entry(db as usize).or_default().trace.replace_with_opt(new_hook);
+    prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
+}
+
+pub unsafe extern "win64" fn sqlite3_trace_v2(
+    db: *mut c_void,
+    mask: u32,
+    callback: usize,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_trace_v2",
+        unsafe extern "C" fn(
+            *mut c_void,
+            u32,
+            Option<unsafe extern "C" fn(u32, *mut c_void, *mut c_void, *mut c_void) -> c_int>,
+            *mut c_void,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if callback == 0 || mask == 0 {
+        let rc = f(db, 0, None, std::ptr::null_mut());
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = map.get_mut(&(db as usize)) {
+            e.trace = None;
+        }
+        return rc;
+    }
+    let hook = Box::new(GuestHook {
+        guest_fn: callback,
+        guest_arg: arg as usize,
+    });
+    let ptr = (&*hook as *const GuestHook) as *mut c_void;
+    let rc = f(db, mask, Some(trace_v2_trampoline), ptr);
+    if rc == SQLITE_OK {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(db as usize).or_default().trace = Some(hook);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_profile(
+    db: *mut c_void,
+    callback: usize,
+    arg: *mut c_void,
+) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_profile",
+        unsafe extern "C" fn(
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, *const c_char, u64)>,
+            *mut c_void,
+        ) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let new_hook = if callback == 0 {
+        f(db, None, std::ptr::null_mut());
+        None
+    } else {
+        let hook = Box::new(GuestHook {
+            guest_fn: callback,
+            guest_arg: arg as usize,
+        });
+        let ptr = (&*hook as *const GuestHook) as *mut c_void;
+        f(db, Some(profile_trampoline), ptr);
+        Some(hook)
+    };
+    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = map.entry(db as usize).or_default().profile.replace_with_opt(new_hook);
+    prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
+}
+
+pub unsafe extern "win64" fn sqlite3_set_authorizer(
+    db: *mut c_void,
+    callback: usize,
+    arg: *mut c_void,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_set_authorizer",
+        unsafe extern "C" fn(
+            *mut c_void,
+            Option<
+                unsafe extern "C" fn(
+                    *mut c_void,
+                    c_int,
+                    *const c_char,
+                    *const c_char,
+                    *const c_char,
+                    *const c_char,
+                ) -> c_int,
+            >,
+            *mut c_void,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if callback == 0 {
+        let rc = f(db, None, std::ptr::null_mut());
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = map.get_mut(&(db as usize)) {
+            e.authorizer = None;
+        }
+        return rc;
+    }
+    let hook = Box::new(GuestHook {
+        guest_fn: callback,
+        guest_arg: arg as usize,
+    });
+    let ptr = (&*hook as *const GuestHook) as *mut c_void;
+    let rc = f(db, Some(authorizer_trampoline), ptr);
+    if rc == SQLITE_OK {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(db as usize).or_default().authorizer = Some(hook);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_wal_hook(
+    db: *mut c_void,
+    callback: usize,
+    arg: *mut c_void,
+) -> *mut c_void {
+    let Some(f) = sql_sym!(
+        "sqlite3_wal_hook",
+        unsafe extern "C" fn(
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_char, c_int) -> c_int>,
+            *mut c_void,
+        ) -> *mut c_void
+    ) else {
+        return std::ptr::null_mut();
+    };
+    if db.is_null() {
+        return std::ptr::null_mut();
+    }
+    let new_hook = if callback == 0 {
+        f(db, None, std::ptr::null_mut());
+        None
+    } else {
+        let hook = Box::new(GuestHook {
+            guest_fn: callback,
+            guest_arg: arg as usize,
+        });
+        let ptr = (&*hook as *const GuestHook) as *mut c_void;
+        f(db, Some(wal_trampoline), ptr);
+        Some(hook)
+    };
+    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = map.entry(db as usize).or_default().wal.replace_with_opt(new_hook);
+    prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
+}
+
+pub unsafe extern "win64" fn sqlite3_collation_needed(
+    db: *mut c_void,
+    arg: *mut c_void,
+    callback: usize,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_collation_needed",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *const c_void)>,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if callback == 0 {
+        let rc = f(db, std::ptr::null_mut(), None);
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = map.get_mut(&(db as usize)) {
+            e.collation_needed = None;
+        }
+        return rc;
+    }
+    let hook = Box::new(GuestHook {
+        guest_fn: callback,
+        guest_arg: arg as usize,
+    });
+    let ptr = (&*hook as *const GuestHook) as *mut c_void;
+    let rc = f(db, ptr, Some(collation_needed_trampoline));
+    if rc == SQLITE_OK {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(db as usize).or_default().collation_needed = Some(hook);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_collation_needed16(
+    db: *mut c_void,
+    arg: *mut c_void,
+    callback: usize,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_collation_needed16",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, *mut c_void, c_int, *const c_void)>,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if db.is_null() {
+        return SQLITE_MISUSE;
+    }
+    if callback == 0 {
+        let rc = f(db, std::ptr::null_mut(), None);
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(e) = map.get_mut(&(db as usize)) {
+            e.collation_needed = None;
+        }
+        return rc;
+    }
+    let hook = Box::new(GuestHook {
+        guest_fn: callback,
+        guest_arg: arg as usize,
+    });
+    let ptr = (&*hook as *const GuestHook) as *mut c_void;
+    let rc = f(db, ptr, Some(collation_needed_trampoline));
+    if rc == SQLITE_OK {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(db as usize).or_default().collation_needed = Some(hook);
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_create_collation_v2(
+    db: *mut c_void,
+    z_name: *const c_char,
+    text_rep: c_int,
+    p_arg: *mut c_void,
+    x_compare: usize,
+    x_destroy: usize,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_create_collation_v2",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            c_int,
+            *mut c_void,
+            Option<
+                unsafe extern "C" fn(*mut c_void, c_int, *const c_void, c_int, *const c_void) -> c_int,
+            >,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if x_compare == 0 {
+        return f(db, z_name, text_rep, std::ptr::null_mut(), None, None);
+    }
+    let ctx = Box::into_raw(Box::new(GuestCollationCtx {
+        x_compare,
+        x_destroy,
+        guest_arg: p_arg as usize,
+    }));
+    let rc = f(
+        db,
+        z_name,
+        text_rep,
+        ctx as *mut c_void,
+        Some(collation_compare_trampoline),
+        Some(collation_destroy_trampoline),
+    );
+    if rc != SQLITE_OK {
+        // SQLite invokes xDestroy on failure for sqlite3_create_collation_v2 only if needed;
+        // if db was null it does not invoke it, so guard cleanly.
+        if db.is_null() {
+            drop(Box::from_raw(ctx));
+        }
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_create_collation(
+    db: *mut c_void,
+    z_name: *const c_char,
+    text_rep: c_int,
+    p_arg: *mut c_void,
+    x_compare: usize,
+) -> c_int {
+    sqlite3_create_collation_v2(db, z_name, text_rep, p_arg, x_compare, 0)
+}
+
+pub unsafe extern "win64" fn sqlite3_create_collation16(
+    db: *mut c_void,
+    z_name: *const c_void,
+    text_rep: c_int,
+    p_arg: *mut c_void,
+    x_compare: usize,
+) -> c_int {
+    if z_name.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let name_utf8 = to_cstring_lossy(&read_wide_z(z_name as *const u16, 4096));
+    sqlite3_create_collation_v2(db, name_utf8.as_ptr(), text_rep, p_arg, x_compare, 0)
+}
+
+pub unsafe extern "win64" fn sqlite3_create_function_v2(
+    db: *mut c_void,
+    z_func_name: *const c_char,
+    n_arg: c_int,
+    text_rep: c_int,
+    p_app: *mut c_void,
+    x_func: usize,
+    x_step: usize,
+    x_final: usize,
+    x_destroy: usize,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_create_function_v2",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            c_int,
+            c_int,
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    if x_func == 0 && x_step == 0 && x_final == 0 {
+        return f(
+            db,
+            z_func_name,
+            n_arg,
+            text_rep,
+            std::ptr::null_mut(),
+            None,
+            None,
+            None,
+            None,
+        );
+    }
+    let ctx = Box::into_raw(Box::new(GuestFuncCtx {
+        x_func,
+        x_step,
+        x_final,
+        x_value: 0,
+        x_inverse: 0,
+        x_destroy,
+        guest_arg: p_app as usize,
+    }));
+    let rc = f(
+        db,
+        z_func_name,
+        n_arg,
+        text_rep,
+        ctx as *mut c_void,
+        (x_func != 0).then_some(func_scalar_trampoline),
+        (x_step != 0).then_some(func_step_trampoline),
+        (x_final != 0).then_some(func_final_trampoline),
+        Some(func_destroy_trampoline),
+    );
+    if rc != SQLITE_OK && db.is_null() {
+        drop(Box::from_raw(ctx));
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_create_function(
+    db: *mut c_void,
+    z_func_name: *const c_char,
+    n_arg: c_int,
+    text_rep: c_int,
+    p_app: *mut c_void,
+    x_func: usize,
+    x_step: usize,
+    x_final: usize,
+) -> c_int {
+    sqlite3_create_function_v2(
+        db,
+        z_func_name,
+        n_arg,
+        text_rep,
+        p_app,
+        x_func,
+        x_step,
+        x_final,
+        0,
+    )
+}
+
+pub unsafe extern "win64" fn sqlite3_create_function16(
+    db: *mut c_void,
+    z_func_name: *const c_void,
+    n_arg: c_int,
+    text_rep: c_int,
+    p_app: *mut c_void,
+    x_func: usize,
+    x_step: usize,
+    x_final: usize,
+) -> c_int {
+    if z_func_name.is_null() {
+        return SQLITE_MISUSE;
+    }
+    let name_utf8 = to_cstring_lossy(&read_wide_z(z_func_name as *const u16, 4096));
+    sqlite3_create_function_v2(
+        db,
+        name_utf8.as_ptr(),
+        n_arg,
+        text_rep,
+        p_app,
+        x_func,
+        x_step,
+        x_final,
+        0,
+    )
+}
+
+pub unsafe extern "win64" fn sqlite3_create_window_function(
+    db: *mut c_void,
+    z_func_name: *const c_char,
+    n_arg: c_int,
+    text_rep: c_int,
+    p_app: *mut c_void,
+    x_step: usize,
+    x_final: usize,
+    x_value: usize,
+    x_inverse: usize,
+    x_destroy: usize,
+) -> c_int {
+    let Some(f) = sql_sym!(
+        "sqlite3_create_window_function",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            c_int,
+            c_int,
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> c_int
+    ) else {
+        return SQLITE_ERROR;
+    };
+    let ctx = Box::into_raw(Box::new(GuestFuncCtx {
+        x_func: 0,
+        x_step,
+        x_final,
+        x_value,
+        x_inverse,
+        x_destroy,
+        guest_arg: p_app as usize,
+    }));
+    let rc = f(
+        db,
+        z_func_name,
+        n_arg,
+        text_rep,
+        ctx as *mut c_void,
+        (x_step != 0).then_some(func_step_trampoline),
+        (x_final != 0).then_some(func_final_trampoline),
+        (x_value != 0).then_some(func_value_trampoline),
+        (x_inverse != 0).then_some(func_inverse_trampoline),
+        Some(func_destroy_trampoline),
+    );
+    if rc != SQLITE_OK && db.is_null() {
+        drop(Box::from_raw(ctx));
+    }
+    rc
+}
+
+pub unsafe extern "win64" fn sqlite3_overload_function(
+    db: *mut c_void,
+    z_func_name: *const c_char,
+    n_arg: c_int,
+) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_overload_function",
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int) -> c_int
+    ) {
+        f(db, z_func_name, n_arg)
+    } else {
+        SQLITE_ERROR
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_enable_load_extension(
+    _db: *mut c_void,
+    _onoff: c_int,
+) -> c_int {
+    // Loading foreign Windows DLL extensions into native libsqlite3 is not supported.
+    SQLITE_ERROR
+}
+
+pub unsafe extern "win64" fn sqlite3_load_extension(
+    _db: *mut c_void,
+    _z_file: *const c_char,
+    _z_proc: *const c_char,
+    pz_err_msg: *mut *mut c_char,
+) -> c_int {
+    if !pz_err_msg.is_null() {
+        std::ptr::write_unaligned(
+            pz_err_msg,
+            alloc_sqlite_cstring("sqlite3 extension loading is disabled"),
+        );
+    }
+    SQLITE_ERROR
+}
+
+pub unsafe extern "win64" fn sqlite3_file_control(
+    db: *mut c_void,
+    z_db_name: *const c_char,
+    op: c_int,
+    arg: *mut c_void,
+) -> c_int {
+    if let Some(f) = sql_sym!(
+        "sqlite3_file_control",
+        unsafe extern "C" fn(*mut c_void, *const c_char, c_int, *mut c_void) -> c_int
+    ) {
+        f(db, z_db_name, op, arg)
+    } else {
+        SQLITE_NOTFOUND
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_vfs_find(z_vfs_name: *const c_char) -> *mut c_void {
+    if let Some(f) = sql_sym!(
+        "sqlite3_vfs_find",
+        unsafe extern "C" fn(*const c_char) -> *mut c_void
+    ) {
+        f(z_vfs_name)
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Win32-specific SQLite3 helpers (`sqlite3_win32_*`)
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn sqlite3_win32_is_nt() -> c_int {
+    1
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_sleep(ms: u32) {
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    }
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_mbcs_to_utf8(z_filename: *const c_char) -> *mut c_char {
+    sqlite3_win32_mbcs_to_utf8_v2(z_filename, 0)
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_mbcs_to_utf8_v2(
+    z_filename: *const c_char,
+    use_utf8: c_int,
+) -> *mut c_char {
+    if z_filename.is_null() {
+        return std::ptr::null_mut();
+    }
+    let bytes = read_ansi_bytes_z(z_filename as *const u8, 1024 * 1024);
+    let s = if use_utf8 != 0 {
+        String::from_utf8_lossy(&bytes).into_owned()
+    } else {
+        decode_cp(crate::strings::ACP, &bytes)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned())
+    };
+    alloc_sqlite_cstring(&s)
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_utf8_to_mbcs(z_filename: *const c_char) -> *mut c_char {
+    sqlite3_win32_utf8_to_mbcs_v2(z_filename, 0)
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_utf8_to_mbcs_v2(
+    z_filename: *const c_char,
+    use_utf8: c_int,
+) -> *mut c_char {
+    if z_filename.is_null() {
+        return std::ptr::null_mut();
+    }
+    let s = read_ansi_z(z_filename as *const u8, 1024 * 1024);
+    let out_bytes = if use_utf8 != 0 {
+        s.into_bytes()
+    } else {
+        encode_cp(crate::strings::ACP, &s)
+    };
+    let p = sqlite3_malloc((out_bytes.len() + 1) as c_int) as *mut u8;
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    if !out_bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(out_bytes.as_ptr(), p, out_bytes.len());
+    }
+    std::ptr::write_unaligned(p.add(out_bytes.len()), 0u8);
+    p as *mut c_char
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_unicode_to_utf8(
+    z_wide: *const u16,
+) -> *mut c_char {
+    if z_wide.is_null() {
+        return std::ptr::null_mut();
+    }
+    let s = read_wide_z(z_wide, 1024 * 1024);
+    alloc_sqlite_cstring(&s)
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_utf8_to_unicode(
+    z_utf8: *const c_char,
+) -> *mut u16 {
+    if z_utf8.is_null() {
+        return std::ptr::null_mut();
+    }
+    let s = read_ansi_z(z_utf8 as *const u8, 1024 * 1024);
+    let wide = to_wide_z(&s);
+    let byte_len = wide.len() * 2;
+    let p = sqlite3_malloc(byte_len as c_int) as *mut u16;
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    for (i, &u) in wide.iter().enumerate() {
+        std::ptr::write_unaligned(p.add(i), u);
+    }
+    p
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_set_directory8(
+    dir_type: u32,
+    z_value: *const c_char,
+) -> c_int {
+    let slot = match dir_type {
+        1 => &SQLITE3_DATA_DIRECTORY,
+        2 => &SQLITE3_TEMP_DIRECTORY,
+        _ => return SQLITE_ERROR,
+    };
+    let new_ptr = if z_value.is_null() {
+        std::ptr::null_mut()
+    } else {
+        let s = read_ansi_z(z_value as *const u8, 64 * 1024);
+        alloc_sqlite_cstring(&s)
+    };
+    let old = slot.swap(new_ptr, Ordering::AcqRel);
+    if !old.is_null() {
+        sqlite3_free(old as *mut c_void);
+    }
+    SQLITE_OK
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_set_directory16(
+    dir_type: u32,
+    z_value: *const u16,
+) -> c_int {
+    if z_value.is_null() {
+        return sqlite3_win32_set_directory8(dir_type, std::ptr::null());
+    }
+    let s = read_wide_z(z_value, 64 * 1024);
+    let cs = to_cstring_lossy(&s);
+    sqlite3_win32_set_directory8(dir_type, cs.as_ptr())
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_set_directory(
+    dir_type: u32,
+    z_value: *mut c_void,
+) -> c_int {
+    sqlite3_win32_set_directory16(dir_type, z_value as *const u16)
+}
+
+pub unsafe extern "win64" fn sqlite3_win32_write_debug(z_buf: *const c_char, n_buf: c_int) {
+    if z_buf.is_null() || n_buf == 0 {
+        return;
+    }
+    let msg = if n_buf < 0 {
+        read_ansi_z(z_buf as *const u8, 4096)
+    } else {
+        let n = (n_buf as usize).min(4096);
+        let mut bytes = Vec::with_capacity(n);
+        for i in 0..n {
+            bytes.push(std::ptr::read_unaligned((z_buf as *const u8).add(i)));
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    log::debug!("winsqlite3: {msg}");
+}
+
+// Helper trait for clean Option::replace with an Option<T>
+trait OptionSwapExt<T> {
+    fn replace_with_opt(&mut self, val: Option<T>) -> Option<T>;
+}
+
+impl<T> OptionSwapExt<T> for Option<T> {
+    fn replace_with_opt(&mut self, val: Option<T>) -> Option<T> {
+        std::mem::replace(self, val)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite3_in_memory_crud_and_float_bridge() {
+        unsafe {
+            assert!(sqlite3_libversion_number() >= 3_000_000);
+            let ver = CStr::from_ptr(sqlite3_libversion()).to_str().unwrap();
+            assert!(ver.starts_with("3."));
+
+            let mut db: *mut c_void = std::ptr::null_mut();
+            let mem = CString::new(":memory:").unwrap();
+            assert_eq!(sqlite3_open(mem.as_ptr(), &mut db), SQLITE_OK);
+            assert!(!db.is_null());
+
+            let create_sql = CString::new(
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT, score REAL, raw BLOB);",
+            )
+            .unwrap();
+            let mut errmsg: *mut c_char = std::ptr::null_mut();
+            assert_eq!(
+                sqlite3_exec(db, create_sql.as_ptr(), 0, std::ptr::null_mut(), &mut errmsg),
+                SQLITE_OK
+            );
+            assert!(errmsg.is_null());
+
+            // Prepared insert with int64, text, double (via bridge), and blob
+            let ins_sql =
+                CString::new("INSERT INTO items(id, name, score, raw) VALUES(?1, ?2, ?3, ?4);")
+                    .unwrap();
+            let mut stmt: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(db, ins_sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_bind_parameter_count(stmt), 4);
+            assert_eq!(sqlite3_bind_int64(stmt, 1, 42), SQLITE_OK);
+            let name = CString::new("port-factory").unwrap();
+            assert_eq!(
+                sqlite3_bind_text(stmt, 2, name.as_ptr(), -1, SQLITE_TRANSIENT),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_bind_double_impl(stmt, 3, 98.75), SQLITE_OK);
+            let blob = [1u8, 2, 3, 4, 5];
+            assert_eq!(
+                sqlite3_bind_blob(
+                    stmt,
+                    4,
+                    blob.as_ptr() as *const c_void,
+                    blob.len() as c_int,
+                    SQLITE_TRANSIENT,
+                ),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_DONE);
+            assert_eq!(sqlite3_changes(db), 1);
+            assert_eq!(sqlite3_last_insert_rowid(db), 42);
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+
+            // Query back and verify all column accessors
+            let sel_sql = CString::new("SELECT id, name, score, raw FROM items;").unwrap();
+            let mut qstmt: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(db, sel_sql.as_ptr(), -1, &mut qstmt, std::ptr::null_mut()),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_column_count(qstmt), 4);
+            assert_eq!(sqlite3_step(qstmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_type(qstmt, 0), SQLITE_INTEGER);
+            assert_eq!(sqlite3_column_int(qstmt, 0), 42);
+            assert_eq!(sqlite3_column_int64(qstmt, 0), 42);
+            assert_eq!(sqlite3_column_type(qstmt, 1), SQLITE_TEXT);
+            let got_name = CStr::from_ptr(sqlite3_column_text(qstmt, 1) as *const c_char)
+                .to_str()
+                .unwrap();
+            assert_eq!(got_name, "port-factory");
+            assert_eq!(sqlite3_column_type(qstmt, 2), SQLITE_FLOAT);
+            assert!((sqlite3_column_double_impl(qstmt, 2) - 98.75).abs() < 1e-12);
+            assert_eq!(sqlite3_column_type(qstmt, 3), SQLITE_BLOB);
+            assert_eq!(sqlite3_column_bytes(qstmt, 3), 5);
+            let got_blob = std::slice::from_raw_parts(
+                sqlite3_column_blob(qstmt, 3) as *const u8,
+                5,
+            );
+            assert_eq!(got_blob, &blob);
+            assert_eq!(sqlite3_step(qstmt), SQLITE_DONE);
+            assert_eq!(sqlite3_finalize(qstmt), SQLITE_OK);
+
+            // Syntax error sets errmsg cleanly
+            let bad = CString::new("SELECT FROM WHERE;").unwrap();
+            assert_ne!(
+                sqlite3_exec(db, bad.as_ptr(), 0, std::ptr::null_mut(), &mut errmsg),
+                SQLITE_OK
+            );
+            assert!(!errmsg.is_null());
+            sqlite3_free(errmsg as *mut c_void);
+
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn sqlite3_open16_and_win32_helpers_and_unaligned() {
+        unsafe {
+            // Unaligned UTF-16 ":memory:" for sqlite3_open16
+            let mut raw = [0u8; 32];
+            let odd_u16 = raw.as_mut_ptr().add(1) as *mut u16;
+            crate::strings::write_wide_z(odd_u16, 12, ":memory:");
+            let mut db_raw = [0u8; 16];
+            let odd_pp_db = db_raw.as_mut_ptr().add(1) as *mut *mut c_void;
+            assert_eq!(sqlite3_open16(odd_u16 as *const c_void, odd_pp_db), SQLITE_OK);
+            let db = std::ptr::read_unaligned(odd_pp_db);
+            assert!(!db.is_null());
+
+            // Prepare16 + bind_text16
+            let sql16 = to_wide_z("SELECT ?1;");
+            let mut stmt: *mut c_void = std::ptr::null_mut();
+            let mut tail: *const c_void = std::ptr::null();
+            assert_eq!(
+                sqlite3_prepare16_v2(
+                    db,
+                    sql16.as_ptr() as *const c_void,
+                    -1,
+                    &mut stmt,
+                    &mut tail,
+                ),
+                SQLITE_OK
+            );
+            let val16 = to_wide_z("hello");
+            assert_eq!(
+                sqlite3_bind_text16(stmt, 1, val16.as_ptr() as *const c_void, -1, SQLITE_TRANSIENT),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            let got = CStr::from_ptr(sqlite3_column_text(stmt, 0) as *const c_char)
+                .to_str()
+                .unwrap();
+            assert_eq!(got, "hello");
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert_eq!(sqlite3_close_v2(db), SQLITE_OK);
+
+            // Win32 string conversion & mprintf helpers
+            assert_eq!(sqlite3_win32_is_nt(), 1);
+            let u16_s = sqlite3_win32_utf8_to_unicode(b"abc\0".as_ptr() as *const c_char);
+            assert!(!u16_s.is_null());
+            let back = sqlite3_win32_unicode_to_utf8(u16_s);
+            assert_eq!(CStr::from_ptr(back).to_str().unwrap(), "abc");
+            sqlite3_free(u16_s as *mut c_void);
+            sqlite3_free(back as *mut c_void);
+
+            let fmt = CString::new("id=%d name=%Q").unwrap();
+            let arg_s = CString::new("O'Brien").unwrap();
+            let formatted = sqlite3_mprintf(fmt.as_ptr(), 7, arg_s.as_ptr() as u64, 0, 0, 0, 0);
+            assert_eq!(CStr::from_ptr(formatted).to_str().unwrap(), "id=7 name='O''Brien'");
+            sqlite3_free(formatted as *mut c_void);
+        }
+    }
+
+    #[test]
+    fn exports_present_in_winsqlite3_table() {
+        for sym in [
+            "sqlite3_open",
+            "sqlite3_open_v2",
+            "sqlite3_open16",
+            "sqlite3_close",
+            "sqlite3_close_v2",
+            "sqlite3_exec",
+            "sqlite3_prepare_v2",
+            "sqlite3_prepare_v3",
+            "sqlite3_step",
+            "sqlite3_finalize",
+            "sqlite3_reset",
+            "sqlite3_clear_bindings",
+            "sqlite3_bind_int",
+            "sqlite3_bind_int64",
+            "sqlite3_bind_double",
+            "sqlite3_bind_text",
+            "sqlite3_bind_blob",
+            "sqlite3_bind_null",
+            "sqlite3_column_count",
+            "sqlite3_column_name",
+            "sqlite3_column_type",
+            "sqlite3_column_int",
+            "sqlite3_column_int64",
+            "sqlite3_column_double",
+            "sqlite3_column_text",
+            "sqlite3_column_blob",
+            "sqlite3_column_bytes",
+            "sqlite3_errmsg",
+            "sqlite3_errcode",
+            "sqlite3_extended_errcode",
+            "sqlite3_changes",
+            "sqlite3_last_insert_rowid",
+            "sqlite3_malloc",
+            "sqlite3_free",
+            "sqlite3_libversion",
+            "sqlite3_libversion_number",
+            "sqlite3_busy_timeout",
+            "sqlite3_config",
+            "sqlite3_result_double",
+            "sqlite3_value_double",
+            "sqlite3_version",
+        ] {
+            assert!(
+                crate::lookup("winsqlite3.dll", sym).is_some(),
+                "missing winsqlite3.dll!{sym}"
+            );
+        }
+    }
+}
