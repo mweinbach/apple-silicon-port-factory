@@ -367,10 +367,15 @@ pub fn canonical_dll(dll: &str) -> String {
         return "crtdll.dll".into();
     }
     match n.as_str() {
+        "windows.applicationmodel.dll" => return "windows_applicationmodel.dll".into(),
         "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
         "windows.devices.enumeration.dll" => return "windows_devices_enumeration.dll".into(),
         "windows.devices.radios.dll" => return "windows_devices_radios.dll".into(),
         "windows.devices.usb.dll" => return "windows_devices_usb.dll".into(),
+        "windows.gaming.input.dll" => return "windows_gaming_input.dll".into(),
+        "windows.gaming.ui.gamebar.dll" => return "windows_gaming_ui_gamebar.dll".into(),
+        "windows.globalization.dll" => return "windows_globalization.dll".into(),
+        "windows.graphics.dll" => return "windows_graphics.dll".into(),
         "windows.media.dll" => return "windows_media.dll".into(),
         "windows.media.devices.dll" => return "windows_media_devices.dll".into(),
         "windows.media.mediacontrol.dll" => return "windows_media_mediacontrol.dll".into(),
@@ -384,13 +389,28 @@ pub fn canonical_dll(dll: &str) -> String {
         "windows.networking.dll" => return "windows_networking.dll".into(),
         "windows.networking.connectivity.dll" => return "windows_networking_connectivity.dll".into(),
         "windows.networking.hostname.dll" => return "windows_networking_hostname.dll".into(),
+        "windows.perception.stub.dll" => return "windows_perception_stub.dll".into(),
         "windows.security.authentication.onlineid.dll" => {
             return "windows_security_authentication_onlineid.dll".into()
         }
         "windows.security.credentials.ui.userconsentverifier.dll" => {
             return "windows_security_credentials_ui_userconsentverifier.dll".into()
         }
+        "windows.storage.dll" => return "windows_storage.dll".into(),
+        "windows.storage.applicationdata.dll" => {
+            return "windows_storage_applicationdata.dll".into()
+        }
+        "windows.system.profile.systemid.dll" => {
+            return "windows_system_profile_systemid.dll".into()
+        }
+        "windows.system.profile.systemmanufacturers.dll" => {
+            return "windows_system_profile_systemmanufacturers.dll".into()
+        }
+        "windows.ui.dll" => return "windows_ui.dll".into(),
+        "windows.ui.core.textinput.dll" => return "windows_ui_core_textinput.dll".into(),
+        "windows.ui.xaml.dll" => return "windows_ui_xaml.dll".into(),
         "windows.web.dll" => return "windows_web.dll".into(),
+        "twinapi.appcore.dll" => return "twinapi_appcore.dll".into(),
         _ => {}
     }
     n
@@ -964,10 +984,28 @@ mod tests {
                 "windows_security_credentials_ui_userconsentverifier.dll",
             ),
             ("windows.web.dll", "windows_web.dll"),
+            ("windows.applicationmodel.dll", "windows_applicationmodel.dll"),
+            ("windows.gaming.input.dll", "windows_gaming_input.dll"),
+            ("windows.gaming.ui.gamebar.dll", "windows_gaming_ui_gamebar.dll"),
+            ("windows.globalization.dll", "windows_globalization.dll"),
+            ("windows.graphics.dll", "windows_graphics.dll"),
+            ("windows.storage.dll", "windows_storage.dll"),
+            ("windows.storage.applicationdata.dll", "windows_storage_applicationdata.dll"),
+            ("windows.system.profile.systemid.dll", "windows_system_profile_systemid.dll"),
+            (
+                "windows.system.profile.systemmanufacturers.dll",
+                "windows_system_profile_systemmanufacturers.dll",
+            ),
+            ("windows.ui.dll", "windows_ui.dll"),
+            ("windows.ui.core.textinput.dll", "windows_ui_core_textinput.dll"),
+            ("windows.ui.xaml.dll", "windows_ui_xaml.dll"),
+            ("windows.perception.stub.dll", "windows_perception_stub.dll"),
+            ("twinapi.appcore.dll", "twinapi_appcore.dll"),
         ] {
             assert_eq!(canonical_dll(dotted), canonical);
             assert_eq!(canonical_dll(canonical), canonical);
         }
+        assert_eq!(canonical_dll("threadpoolwinrt.dll"), "threadpoolwinrt.dll");
 
         // DLLs that MUST keep their own names
         for own in [

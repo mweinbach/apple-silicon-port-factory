@@ -4548,10 +4548,15 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
     type TryGetAf = unsafe fn(&str, *const crate::com::Guid, *mut *mut c_void) -> Option<HRESULT>;
     const BUILTIN_WINRT_PROVIDERS: &[TryGetAf] = &[
         super::wintypes::try_get_activation_factory,
+        super::windows_applicationmodel::try_get_activation_factory,
         super::windows_devices_bluetooth::try_get_activation_factory,
         super::windows_devices_enumeration::try_get_activation_factory,
         super::windows_devices_radios::try_get_activation_factory,
         super::windows_devices_usb::try_get_activation_factory,
+        super::windows_gaming_input::try_get_activation_factory,
+        super::windows_gaming_ui_gamebar::try_get_activation_factory,
+        super::windows_globalization::try_get_activation_factory,
+        super::windows_graphics::try_get_activation_factory,
         super::windows_media::try_get_activation_factory,
         super::windows_media_devices::try_get_activation_factory,
         super::windows_media_mediacontrol::try_get_activation_factory,
@@ -4560,9 +4565,19 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
         super::windows_media_speech::try_get_activation_factory,
         super::windows_networking_connectivity::try_get_activation_factory,
         super::windows_networking_hostname::try_get_activation_factory,
+        super::windows_perception_stub::try_get_activation_factory,
         super::windows_security_authentication_onlineid::try_get_activation_factory,
         super::windows_security_credentials_ui_userconsentverifier::try_get_activation_factory,
+        super::windows_storage::try_get_activation_factory,
+        super::windows_storage_applicationdata::try_get_activation_factory,
+        super::windows_system_profile_systemid::try_get_activation_factory,
+        super::windows_system_profile_systemmanufacturers::try_get_activation_factory,
+        super::windows_ui::try_get_activation_factory,
+        super::windows_ui_core_textinput::try_get_activation_factory,
+        super::windows_ui_xaml::try_get_activation_factory,
         super::windows_web::try_get_activation_factory,
+        super::threadpoolwinrt::try_get_activation_factory,
+        super::twinapi_appcore::try_get_activation_factory,
     ];
     for &provider in BUILTIN_WINRT_PROVIDERS {
         if let Some(hr) = provider(&class_name, &iid_g, factory) {
@@ -7562,6 +7577,62 @@ mod tests {
             assert_eq!(hr_cf, S_OK, "CoGetClassObject(CLSID_Registrar) failed: 0x{:08x}", hr_cf as u32);
             assert!(!cf.is_null());
             com_call_release(cf);
+        }
+    }
+
+    #[test]
+    fn wave3_winrt_core_gaming_factories() {
+        unsafe {
+            let iid_af = crate::com::IID_IActivationFactory.to_bytes();
+            for class_name in [
+                "Windows.ApplicationModel.Package",
+                "Windows.Gaming.Input.Gamepad",
+                "Windows.Gaming.Input.RawGameController",
+                "Windows.Gaming.UI.GameBar",
+                "Windows.Globalization.Language",
+                "Windows.System.UserProfile.GlobalizationPreferences",
+                "Windows.Graphics.Display.DisplayInformation",
+                "Windows.Storage.KnownFolders",
+                "Windows.Storage.Streams.Buffer",
+                "Windows.Storage.ApplicationData",
+                "Windows.System.Profile.SystemIdentification",
+                "Windows.System.Profile.SystemManufacturers.SmbiosInformation",
+                "Windows.UI.ViewManagement.UISettings",
+                "Windows.UI.ViewManagement.Core.CoreInputView",
+                "Windows.UI.ColorHelper",
+                "Windows.Perception.Spatial.SpatialAnchorExporter",
+                "Windows.System.Threading.ThreadPool",
+                "Windows.ApplicationModel.Core.CoreApplication",
+                "Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation",
+            ] {
+                let units: Vec<u16> = class_name.encode_utf16().collect();
+                let mut hstr: usize = 0;
+                assert_eq!(WindowsCreateString(units.as_ptr(), units.len() as u32, &mut hstr), S_OK);
+                let mut fac: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    RoGetActivationFactory(hstr, iid_af.as_ptr(), &mut fac),
+                    S_OK,
+                    "ole32::RoGetActivationFactory({class_name}) failed"
+                );
+                assert!(!fac.is_null());
+                com_call_release(fac);
+                let _ = WindowsDeleteString(hstr);
+
+                let mut chstr: usize = 0;
+                assert_eq!(
+                    crate::misc::combase::WindowsCreateString(units.as_ptr(), units.len() as u32, &mut chstr),
+                    S_OK
+                );
+                let mut cfac: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    crate::misc::combase::RoGetActivationFactory(chstr, iid_af.as_ptr(), &mut cfac),
+                    S_OK,
+                    "combase::RoGetActivationFactory({class_name}) failed"
+                );
+                assert!(!cfac.is_null());
+                com_call_release(cfac);
+                let _ = crate::misc::combase::WindowsDeleteString(chstr);
+            }
         }
     }
 }
