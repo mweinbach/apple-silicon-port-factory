@@ -306,16 +306,23 @@ fn media_type_handler_vtable() -> &'static [usize; 9] {
     })
 }
 
-unsafe fn create_media_type_handler(media_types: Vec<usize>) -> *mut c_void {
+pub(crate) unsafe fn create_media_type_handler_with_current(
+    media_types: Vec<usize>,
+    current_type: usize,
+) -> *mut c_void {
     let obj = Box::new(MediaTypeHandlerObj {
         vtbl: media_type_handler_vtable().as_ptr(),
         refs: AtomicU32::new(1),
         state: Mutex::new(MediaTypeHandlerState {
             media_types,
-            current_type: 0,
+            current_type,
         }),
     });
     Box::into_raw(obj) as *mut c_void
+}
+
+unsafe fn create_media_type_handler(media_types: Vec<usize>) -> *mut c_void {
+    create_media_type_handler_with_current(media_types, 0)
 }
 
 // ============================================================================

@@ -18,14 +18,14 @@
 //!   wrapping real `IDXGISurface` / D3D11 textures or D3D12 buffers).
 
 mod async_work;
-mod attributes;
+pub(crate) mod attributes;
 mod buffer;
-mod descriptors;
+pub(crate) mod descriptors;
 mod dxgi_buffer;
 mod dxgi_manager;
 mod events;
-mod mft_enum;
-mod sample;
+pub(crate) mod mft_enum;
+pub(crate) mod sample;
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -46,20 +46,27 @@ pub const STRSAFE_E_INSUFFICIENT_BUFFER: HRESULT = 0x8007_007Au32 as HRESULT;
 
 pub const MF_E_BUFFERTOOSMALL: HRESULT = 0xC00D_36B1u32 as HRESULT;
 pub const MF_E_INVALIDREQUEST: HRESULT = 0xC00D_36B2u32 as HRESULT;
+pub const MF_E_INVALIDSTREAMNUMBER: HRESULT = 0xC00D_36B3u32 as HRESULT;
 pub const MF_E_INVALIDMEDIATYPE: HRESULT = 0xC00D_36B4u32 as HRESULT;
+pub const MF_E_NOTACCEPTING: HRESULT = 0xC00D_36B5u32 as HRESULT;
 pub const MF_E_NOT_INITIALIZED: HRESULT = 0xC00D_36B6u32 as HRESULT;
 pub const MF_E_NO_MORE_TYPES: HRESULT = 0xC00D_36B9u32 as HRESULT;
+pub const MF_E_UNSUPPORTED_SERVICE: HRESULT = 0xC00D_36BAu32 as HRESULT;
 pub const MF_E_INVALIDTYPE: HRESULT = 0xC00D_36BDu32 as HRESULT;
 pub const MF_E_INVALIDINDEX: HRESULT = 0xC00D_36BFu32 as HRESULT;
 pub const MF_E_NO_SAMPLE_TIMESTAMP: HRESULT = 0xC00D_36C8u32 as HRESULT;
 pub const MF_E_NO_SAMPLE_DURATION: HRESULT = 0xC00D_36C9u32 as HRESULT;
 pub const MF_E_NOT_FOUND: HRESULT = 0xC00D_36D5u32 as HRESULT;
+pub const MF_E_NO_CLOCK: HRESULT = 0xC00D_36D7u32 as HRESULT;
 pub const MF_E_MULTIPLE_SUBSCRIBERS: HRESULT = 0xC00D_36DAu32 as HRESULT;
 pub const MF_E_BAD_STARTUP_VERSION: HRESULT = 0xC00D_36E3u32 as HRESULT;
 pub const MF_E_ATTRIBUTENOTFOUND: HRESULT = 0xC00D_36E6u32 as HRESULT;
 pub const MF_E_INVALID_WORKQUEUE: HRESULT = 0xC00D_36FFu32 as HRESULT;
 pub const MF_E_NO_EVENTS_AVAILABLE: HRESULT = 0xC00D_3E80u32 as HRESULT;
+pub const MF_E_INVALID_STATE_TRANSITION: HRESULT = 0xC00D_3E82u32 as HRESULT;
 pub const MF_E_SHUTDOWN: HRESULT = 0xC00D_3E85u32 as HRESULT;
+pub const MF_E_STREAMSINKS_FIXED: HRESULT = 0xC00D_4A3Bu32 as HRESULT;
+pub const MF_E_STREAMSINK_EXISTS: HRESULT = 0xC00D_4A3Cu32 as HRESULT;
 
 // Event queue & work queue flags/IDs (mfapi.h / mfobjects.h)
 pub const MF_EVENT_FLAG_NO_WAIT: u32 = 0x0000_0001;
@@ -128,6 +135,10 @@ pub const IID_IMFMediaTypeHandler: Guid = guid("e93dcf6c-4b07-4e1e-8123-aa16ed6e
 pub const IID_IMFStreamDescriptor: Guid = guid("56c03d9c-9dbb-45f5-ab4b-d80f47c05938");
 pub const IID_IMFPresentationDescriptor: Guid = guid("03cb2711-24d7-4db6-a17f-f3a7a479a536");
 pub const IID_IMFActivate: Guid = guid("7fee9e9a-4a89-47a6-899c-b6a53a70fb67");
+pub const IID_IMFGetService: Guid = guid("fa993888-4383-415a-a930-dd472a8cf6f7");
+pub const MR_BUFFER_SERVICE: Guid = guid("a562248c-9ac6-4ffc-9fba-3af8f8ad1a4d");
+pub const IID_IMFShutdown: Guid = guid("97ec2ea4-0dc0-433c-8f1f-b08d4717bc33");
+pub const IID_IMFCollection: Guid = guid("5bc8a76b-869a-46a3-9b03-fa218a66aebe");
 
 // ============================================================================
 // Platform Lifecycle & Win64 Export Facade

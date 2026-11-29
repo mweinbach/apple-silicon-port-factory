@@ -693,6 +693,57 @@ pub unsafe fn com_call_slot(
     crate::call_guest8(method, obj as u64, a1, a2, a3, 0, 0, 0, 0) as HRESULT
 }
 
+/// Invoke a COM vtable `slot` with Win64 signature `(this, i64, f32) -> HRESULT`
+/// (e.g. `IMFClockStateSink::OnClockSetRate`), passing the `f32` argument in Win64 `xmm2`
+/// when dispatching into guest/bridged code on Apple Silicon.
+#[allow(dead_code)]
+pub unsafe fn com_call_slot_i64_f32(
+    obj: *mut c_void,
+    slot: usize,
+    a1: i64,
+    a2: f32,
+) -> HRESULT {
+    if obj.is_null() {
+        return E_POINTER;
+    }
+    let vtbl = std::ptr::read_unaligned(obj as *const *const usize);
+    if vtbl.is_null() {
+        return E_POINTER;
+    }
+    let method = std::ptr::read_unaligned(vtbl.add(slot));
+    if method == 0 {
+        return E_NOTIMPL;
+    }
+    if crate::has_guest_xmm_dispatcher() {
+        let bits = a2.to_bits() as u64;
+        return crate::call_guest8_xmm(
+            method,
+            obj as u64,
+            a1 as u64,
+            bits,
+            0,
+            0,
+            0,
+            0,
+            0,
+            [0, 0, bits as u128, 0],
+        )
+        .0 as HRESULT;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f: unsafe extern "win64" fn(*mut c_void, i64, f32) -> HRESULT =
+            std::mem::transmute(method);
+        f(obj, a1, a2)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let f: unsafe extern "C" fn(*mut c_void, i64, f32) -> HRESULT =
+            std::mem::transmute(method);
+        f(obj, a1, a2)
+    }
+}
+
 /// Invoke an arbitrary COM vtable `slot` with up to 7 arguments beyond `this`, returning raw `u64`.
 #[allow(dead_code)]
 pub unsafe fn com_call_slot_raw(obj: *mut c_void, slot: usize, args: &[u64]) -> Option<u64> {

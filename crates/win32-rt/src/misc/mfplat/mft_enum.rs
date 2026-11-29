@@ -49,6 +49,15 @@ const _: () = assert!(std::mem::size_of::<MftRegisterTypeInfo>() == 32);
 pub type ActivateFactory =
     Arc<dyn Fn(&Guid, *mut *mut c_void) -> HRESULT + Send + Sync + 'static>;
 
+pub type ActivateFactoryWithAttrs =
+    Arc<dyn Fn(*mut c_void, &Guid, *mut *mut c_void) -> HRESULT + Send + Sync + 'static>;
+
+#[derive(Clone)]
+enum ActivateFactoryKind {
+    Simple(ActivateFactory),
+    WithAttrs(ActivateFactoryWithAttrs),
+}
+
 #[derive(Clone)]
 pub(super) struct RegisteredMft {
     pub clsid: Guid,
@@ -86,7 +95,7 @@ pub(super) fn unregister_test_mft(clsid: &Guid) {
 // ============================================================================
 
 struct ActivateState {
-    factory: Option<ActivateFactory>,
+    factory: Option<ActivateFactoryKind>,
     /// Cached AddRef'd active COM instance (released on `ShutdownObject` or `Drop`, cleared on `DetachObject`).
     instance: usize,
 }
@@ -161,7 +170,10 @@ unsafe extern "win64" fn act_activate_object(
         return CLASS_E_CLASSNOTAVAILABLE;
     };
     let mut created: *mut c_void = std::ptr::null_mut();
-    let hr = factory(&iid, &mut created);
+    let hr = match factory {
+        ActivateFactoryKind::Simple(f) => f(&iid, &mut created),
+        ActivateFactoryKind::WithAttrs(f) => f(this as *mut c_void, &iid, &mut created),
+    };
     if hr < 0 || created.is_null() {
         return if hr < 0 { hr } else { CLASS_E_CLASSNOTAVAILABLE };
     }
@@ -243,6 +255,23 @@ pub(super) fn activate_vtable() -> &'static [usize; 36] {
     })
 }
 
+pub(crate) unsafe fn create_activate_with_attrs_factory(
+    factory: ActivateFactoryWithAttrs,
+) -> *mut c_void {
+    let obj = Box::new(ActivateObj {
+        hdr: AttrHeader {
+            vtbl: activate_vtable().as_ptr(),
+            refs: AtomicU32::new(1),
+            attrs: AttrStore::new(8),
+        },
+        state: Mutex::new(ActivateState {
+            factory: Some(ActivateFactoryKind::WithAttrs(factory)),
+            instance: 0,
+        }),
+    });
+    Box::into_raw(obj) as *mut c_void
+}
+
 unsafe fn create_mft_activate(entry: &RegisteredMft) -> *mut c_void {
     let obj = Box::new(ActivateObj {
         hdr: AttrHeader {
@@ -251,7 +280,7 @@ unsafe fn create_mft_activate(entry: &RegisteredMft) -> *mut c_void {
             attrs: AttrStore::new(8),
         },
         state: Mutex::new(ActivateState {
-            factory: entry.factory.clone(),
+            factory: entry.factory.clone().map(ActivateFactoryKind::Simple),
             instance: 0,
         }),
     });

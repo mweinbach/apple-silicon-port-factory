@@ -258,13 +258,13 @@ pub(super) unsafe fn clear_propvariant_local(pv: *mut u8) {
     std::ptr::write_bytes(pv, 0, 24);
 }
 
-pub(super) struct AttrStore {
+pub(crate) struct AttrStore {
     lock: ReentrantLock,
     items: Mutex<Vec<(Guid, AttrValue)>>,
 }
 
 impl AttrStore {
-    pub(super) fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             lock: ReentrantLock::new(),
             items: Mutex::new(Vec::with_capacity(cap.min(256))),
@@ -336,10 +336,10 @@ impl Drop for AttrStore {
 /// Common header for `IMFAttributes`, `IMFMediaType`, and `IMFSample` so all 30
 /// attribute vtable slots share one zero-overhead implementation.
 #[repr(C)]
-pub(super) struct AttrHeader {
-    pub(super) vtbl: *const usize,
-    pub(super) refs: AtomicU32,
-    pub(super) attrs: AttrStore,
+pub(crate) struct AttrHeader {
+    pub(crate) vtbl: *const usize,
+    pub(crate) refs: AtomicU32,
+    pub(crate) attrs: AttrStore,
 }
 
 #[repr(C)]
@@ -362,16 +362,18 @@ unsafe fn hdr_ref<'a>(this: usize) -> Option<&'a AttrHeader> {
 }
 
 fn is_our_attr_vtable(vt: *const usize) -> bool {
-    vt == attr_vtable().as_ptr()
-        || vt == media_type_vtable().as_ptr()
-        || vt == super::sample::sample_vtable().as_ptr()
-        || vt == super::events::media_event_vtable().as_ptr()
-        || vt == super::descriptors::stream_desc_vtable().as_ptr()
-        || vt == super::descriptors::pres_desc_vtable().as_ptr()
-        || vt == super::mft_enum::activate_vtable().as_ptr()
+    if vt.is_null() {
+        return false;
+    }
+    let mut slot3_bytes = [0u8; 8];
+    let slot3_addr = (vt as usize).wrapping_add(3 * std::mem::size_of::<usize>()) as u64;
+    if !crate::crash::safe_read(slot3_addr, &mut slot3_bytes) {
+        return false;
+    }
+    usize::from_ne_bytes(slot3_bytes) == attr_get_item as *const () as usize
 }
 
-pub(super) unsafe fn qi_attr_common(
+pub(crate) unsafe fn qi_attr_common(
     this: usize,
     riid: *const Guid,
     ppv: *mut *mut c_void,
@@ -408,7 +410,7 @@ unsafe extern "win64" fn mediatype_qi(
     qi_attr_common(this, riid, ppv, Some(IID_IMFMediaType))
 }
 
-unsafe extern "win64" fn attr_add_ref(this: usize) -> u32 {
+pub(crate) unsafe extern "win64" fn attr_add_ref(this: usize) -> u32 {
     let Some(h) = hdr_ref(this) else {
         return 0;
     };
@@ -1143,7 +1145,7 @@ unsafe extern "win64" fn attr_copy_all_items(this: usize, dest: *mut c_void) -> 
     final_hr
 }
 
-pub(super) fn fill_attr_slots<T>(qi: usize) -> [usize; 33] {
+pub(crate) fn fill_attr_slots<T>(qi: usize) -> [usize; 33] {
     [
         qi,
         attr_add_ref as *const () as usize,

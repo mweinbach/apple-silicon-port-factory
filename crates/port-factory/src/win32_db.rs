@@ -85,6 +85,9 @@ impl Win32Category {
             | "avrt.dll"
             | "dsound.dll"
             | "mfplat.dll"
+            | "mf.dll"
+            | "mfreadwrite.dll"
+            | "evr.dll"
             | "avifil32.dll"
             | "xaudio2_9redist.dll"
             | "mediadecoders_windowsdesktop.dll" => Self::GraphicsMediaAudio,

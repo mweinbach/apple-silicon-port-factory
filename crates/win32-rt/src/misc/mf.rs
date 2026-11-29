@@ -1,0 +1,149 @@
+//! `mf.dll`: Microsoft Media Foundation pipeline objects (topology, sample grabber sink,
+//! presentation clock, and media session).
+//!
+//! Provides real ref-counted COM implementations building on [`crate::misc::mfplat`]:
+//! - `MFCreateTopologyNode` (`IMFTopologyNode` inheriting `IMFAttributes`)
+//! - `MFCreateTopology` (`IMFTopology` inheriting `IMFAttributes` + `IMFCollection`)
+//! - `MFCreateSampleGrabberSinkActivate` (`IMFActivate` -> `IMFMediaSink` + `IMFStreamSink`
+//!   + `IMFClockStateSink` + `IMFShutdown`, invoking `IMFSampleGrabberSinkCallback[2]`)
+//! - `MFCreateMediaSession` (`IMFMediaSession` inheriting `IMFMediaEventGenerator` +
+//!   `IMFPresentationClock` + `IMFGetService`)
+
+mod sample_grabber;
+mod session;
+mod topology;
+
+use std::ffi::c_void;
+
+use crate::com::{guid, Guid};
+use crate::types::HRESULT;
+
+pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[];
+
+// ============================================================================
+// Media Foundation Pipeline Constants, HRESULTs & IIDs (mfidl.h / mfobjects.h)
+// ============================================================================
+
+pub const MF_E_UNSUPPORTED_TIME_FORMAT: HRESULT = 0xC00D_36F6u32 as HRESULT;
+pub const MF_E_END_OF_STREAM: HRESULT = 0xC00D_3E84u32 as HRESULT;
+pub const MF_E_TOPO_UNSUPPORTED: HRESULT = 0xC00D_5214u32 as HRESULT;
+pub const MF_E_CLOCK_NO_TIME_SOURCE: HRESULT = 0xC00D_9C41u32 as HRESULT;
+pub const MF_E_CLOCK_NOT_SIMPLE: HRESULT = 0xC00D_9C43u32 as HRESULT;
+
+// MF_TOPOLOGY_TYPE
+pub const MF_TOPOLOGY_OUTPUT_NODE: u32 = 0;
+pub const MF_TOPOLOGY_SOURCESTREAM_NODE: u32 = 1;
+pub const MF_TOPOLOGY_TRANSFORM_NODE: u32 = 2;
+pub const MF_TOPOLOGY_TEE_NODE: u32 = 3;
+
+// Media sink characteristics (_MF_MEDIA_SINK_CHARACTERISTICS, mfidl.h)
+pub const MEDIASINK_FIXED_STREAMS: u32 = 0x0000_0001;
+pub const MEDIASINK_RATELESS: u32 = 0x0000_0004;
+
+// Media Session flags & capabilities (mfapi.h)
+pub const MFSESSION_SETTOPOLOGY_IMMEDIATE: u32 = 0x0000_0001;
+pub const MFSESSION_SETTOPOLOGY_NORESOLUTION: u32 = 0x0000_0002;
+pub const MFSESSION_SETTOPOLOGY_CLEAR_CURRENT: u32 = 0x0000_0004;
+pub const MFSESSION_GETFULLTOPOLOGY_CURRENT: u32 = 0x0000_0001;
+pub const MFSESSIONCAP_START: u32 = 0x0000_0001;
+pub const MFSESSIONCAP_PAUSE: u32 = 0x0000_0004;
+pub const PRESENTATION_CURRENT_POSITION: i64 = i64::MAX;
+
+// Media Session & Stream Sink MediaEventType values (mfobjects.h)
+pub const ME_ERROR: u32 = 1;
+pub const ME_SESSION_TOPOLOGY_SET: u32 = 101;
+pub const ME_SESSION_TOPOLOGIES_CLEARED: u32 = 102;
+pub const ME_SESSION_STARTED: u32 = 103;
+pub const ME_SESSION_PAUSED: u32 = 104;
+pub const ME_SESSION_STOPPED: u32 = 105;
+pub const ME_SESSION_CLOSED: u32 = 106;
+pub const ME_SESSION_ENDED: u32 = 107;
+pub const ME_SESSION_TOPOLOGY_STATUS: u32 = 111;
+
+pub const ME_NEW_STREAM: u32 = 205;
+pub const ME_UPDATED_STREAM: u32 = 206;
+pub const ME_SOURCE_STOPPED: u32 = 207;
+pub const ME_STREAM_STOPPED: u32 = 208;
+pub const ME_SOURCE_PAUSED: u32 = 209;
+pub const ME_STREAM_PAUSED: u32 = 210;
+pub const ME_END_OF_PRESENTATION: u32 = 211;
+pub const ME_END_OF_STREAM: u32 = 212;
+pub const ME_MEDIA_SAMPLE: u32 = 213;
+
+pub const ME_STREAM_SINK_STARTED: u32 = 301;
+pub const ME_STREAM_SINK_STOPPED: u32 = 302;
+pub const ME_STREAM_SINK_PAUSED: u32 = 303;
+pub const ME_STREAM_SINK_REQUEST_SAMPLE: u32 = 305;
+pub const ME_STREAM_SINK_MARKER: u32 = 306;
+
+// MF_TOPOSTATUS values (mfapi.h)
+pub const MF_TOPOSTATUS_READY: u32 = 100;
+pub const MF_TOPOSTATUS_STARTED_SOURCE: u32 = 200;
+pub const MF_TOPOSTATUS_ENDED: u32 = 400;
+
+// Attribute GUIDs
+pub const MF_EVENT_TOPOLOGY_STATUS: Guid = guid("30c5018d-9a53-454b-ad9e-6d5f8fa7c43b");
+pub const MF_TOPONODE_SOURCE: Guid = guid("835c58ec-e075-4bc7-bcba-4de000df9ae6");
+pub const MF_TOPONODE_PRESENTATION_DESCRIPTOR: Guid = guid("835c58ed-e075-4bc7-bcba-4de000df9ae6");
+pub const MF_TOPONODE_STREAM_DESCRIPTOR: Guid = guid("835c58ee-e075-4bc7-bcba-4de000df9ae6");
+pub const MF_TOPONODE_STREAMID: Guid = guid("14932f9b-9087-4bb4-8412-5167145cbe04");
+pub const MF_SAMPLEGRABBERSINK_IGNORE_CLOCK: Guid = guid("0efda2c0-2b69-4e2e-ab8d-46dcbff7d25d");
+pub const MF_SAMPLEGRABBERSINK_SAMPLE_TIME_OFFSET: Guid =
+    guid("62e3d776-8100-4e03-a6e8-bd3857ac9c47");
+
+// Interface IDs (verified against mfidl.h)
+pub const IID_IMFTopologyNode: Guid = guid("83cf873a-f6da-4bc8-823f-bacfd55dc430");
+pub const IID_IMFTopology: Guid = guid("83cf873a-f6da-4bc8-823f-bacfd55dc433");
+pub const IID_IMFMediaSession: Guid = guid("90377834-21d0-4dee-8214-ba2e3e6c1127");
+pub const IID_IMFMediaSource: Guid = guid("279a808d-aec7-40c8-9c6b-a6b492c78a66");
+pub const IID_IMFMediaStream: Guid = guid("d182108f-4ec6-443f-aa42-a71106ec825f");
+pub const IID_IMFClock: Guid = guid("2eb1e945-18b8-4139-9b1a-d5d584818530");
+pub const IID_IMFPresentationTimeSource: Guid = guid("7ff12cce-f76f-41c2-863b-1666c8e5e139");
+pub const IID_IMFPresentationClock: Guid = guid("868ce85c-8ea9-4f55-ab82-b009a910a805");
+pub const IID_IMFClockStateSink: Guid = guid("f6696e82-74f7-4f3d-a178-8a5e09c3659f");
+pub const IID_IMFMediaSink: Guid = guid("6ef2a660-47c0-4666-b13d-cbb717f2fa2c");
+pub const IID_IMFStreamSink: Guid = guid("0a97b3cf-8e7c-4a3d-8f8c-0c843dc247fb");
+pub const IID_IMFSampleGrabberSinkCallback: Guid = guid("8c7b80bf-ee42-4b59-b1df-55668e1bdca8");
+pub const IID_IMFSampleGrabberSinkCallback2: Guid = guid("ca86aa50-c46e-429e-ab27-16d6ac6844cb");
+
+// ============================================================================
+// Win64 Export Facade
+// ============================================================================
+
+pub unsafe extern "win64" fn MFCreateTopologyNode(
+    node_type: u32,
+    pp_node: *mut *mut c_void,
+) -> HRESULT {
+    topology::create_topology_node(node_type, pp_node)
+}
+
+pub unsafe extern "win64" fn MFCreateTopology(pp_topo: *mut *mut c_void) -> HRESULT {
+    topology::create_topology(pp_topo)
+}
+
+pub unsafe extern "win64" fn MFCreateSampleGrabberSinkActivate(
+    p_imf_media_type: *mut c_void,
+    p_imf_sample_grabber_sink_callback: *mut c_void,
+    pp_iactivate: *mut *mut c_void,
+) -> HRESULT {
+    sample_grabber::create_sample_grabber_sink_activate(
+        p_imf_media_type,
+        p_imf_sample_grabber_sink_callback,
+        pp_iactivate,
+    )
+}
+
+pub unsafe extern "win64" fn MFCreateMediaSession(
+    p_configuration: *mut c_void,
+    pp_media_session: *mut *mut c_void,
+) -> HRESULT {
+    session::create_media_session(p_configuration, pp_media_session)
+}
+
+// ============================================================================
+// Unit Tests (must remain at the bottom for win32-rt/build.rs export scanner)
+// ============================================================================
+
+#[cfg(test)]
+mod tests;

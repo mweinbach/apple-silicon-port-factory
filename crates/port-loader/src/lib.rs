@@ -1924,6 +1924,7 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         x86_runtime::exe::set_host_text_range(ts, te);
     }
     w::set_guest_dispatcher(x86_runtime::exe::call_va8);
+    w::set_guest_xmm_dispatcher(x86_runtime::simd_ops::call_va8_xmm);
     w::set_native_va_registrar(x86_runtime::exe::register_native_va);
     w::set_incoming_rsp_reader(x86_runtime::emu::peek_incoming_rsp);
     w::set_unregistered_host_text_checker(x86_runtime::exe::is_unregistered_host_text);

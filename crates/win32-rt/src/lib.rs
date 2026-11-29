@@ -245,12 +245,15 @@ pub fn register_export_override(dll: impl AsRef<str>, name: impl Into<String>, p
 }
 
 type GuestDispatcherFn = unsafe fn(u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+type GuestXmmDispatcherFn =
+    unsafe fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, [u128; 4]) -> (u64, u128);
 type NativeVaRegistrarFn = fn(u64, usize);
 type IncomingRspReaderFn = fn() -> (u64, u64);
 type UnregisteredHostTextCheckerFn = fn(usize) -> bool;
 type BoundaryNanHookFn = fn(&str, usize, usize, &str);
 
 static GUEST_DISPATCHER: AtomicUsize = AtomicUsize::new(0);
+static GUEST_XMM_DISPATCHER: AtomicUsize = AtomicUsize::new(0);
 static NATIVE_VA_REGISTRAR: AtomicUsize = AtomicUsize::new(0);
 static INCOMING_RSP_READER: AtomicUsize = AtomicUsize::new(0);
 static UNREGISTERED_HOST_TEXT_CHECKER: AtomicUsize = AtomicUsize::new(0);
@@ -286,6 +289,20 @@ pub fn set_guest_dispatcher(f: GuestDispatcherFn) {
 #[inline]
 pub fn has_guest_dispatcher() -> bool {
     GUEST_DISPATCHER.load(Ordering::Acquire) != 0
+}
+
+/// Register the XMM-aware guest callback dispatcher (`x86_runtime::simd_ops::call_va8_xmm`)
+/// so `win32-rt` can invoke guest callbacks that take floating-point arguments in `xmm0..3`
+/// (e.g. `IMFClockStateSink::OnClockSetRate`) on Apple Silicon.
+pub fn set_guest_xmm_dispatcher(f: GuestXmmDispatcherFn) {
+    GUEST_XMM_DISPATCHER.store(f as usize, Ordering::Release);
+}
+
+/// Returns `true` when an XMM-aware guest dispatcher has been installed via
+/// [`set_guest_xmm_dispatcher`].
+#[inline]
+pub fn has_guest_xmm_dispatcher() -> bool {
+    GUEST_XMM_DISPATCHER.load(Ordering::Acquire) != 0
 }
 
 /// Register the `VA_DISPATCH` registrar (`x86_runtime::exe::register_native_va`) so COM
@@ -453,6 +470,82 @@ pub unsafe fn call_guest8_seh(
         let f: unsafe extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
             std::mem::transmute(addr);
         f(rcx, rdx, r8, r9, arg5, arg6, arg7, arg8)
+    }
+}
+
+/// Call a guest or bridged host function pointer `addr` with up to 8 Win64 integer/stack
+/// arguments plus `xmm0..3` (for callbacks taking floating-point parameters in Win64 XMM slots).
+#[inline]
+pub unsafe fn call_guest8_xmm(
+    addr: usize,
+    rcx: u64,
+    rdx: u64,
+    r8: u64,
+    r9: u64,
+    arg5: u64,
+    arg6: u64,
+    arg7: u64,
+    arg8: u64,
+    xmm: [u128; 4],
+) -> (u64, u128) {
+    let mut b = crate::unwind::EhBarrier::new(addr);
+    let _g = b.push();
+    let d = GUEST_XMM_DISPATCHER.load(Ordering::Acquire);
+    if d != 0 {
+        let f: GuestXmmDispatcherFn = std::mem::transmute(d);
+        return f(addr as u64, rcx, rdx, r8, r9, arg5, arg6, arg7, arg8, xmm);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let f: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+            std::mem::transmute(addr);
+        let mut out_x0 = 0u128;
+        std::arch::asm!(
+            "movups xmm0, [{xin} + 0x00]",
+            "movups xmm1, [{xin} + 0x10]",
+            "movups xmm2, [{xin} + 0x20]",
+            "movups xmm3, [{xin} + 0x30]",
+            xin = in(reg) xmm.as_ptr(),
+            options(nostack, preserves_flags),
+        );
+        let r = f(rcx, rdx, r8, r9, arg5, arg6, arg7, arg8);
+        std::arch::asm!(
+            "movups [{xout}], xmm0",
+            xout = in(reg) &mut out_x0,
+            options(nostack, preserves_flags),
+        );
+        (r, out_x0)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let f: unsafe extern "C" fn(
+            u64, u64, u64, u64, u64, u64, u64, u64,
+            u64, u64, u64, u64, u64, u64, u64, u64,
+            f64, f64, f64, f64,
+        ) -> u64 = std::mem::transmute(addr);
+        let r = f(
+            rcx,
+            rdx,
+            r8,
+            r9,
+            arg5,
+            arg6,
+            arg7,
+            arg8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            f64::from_bits(xmm[0] as u64),
+            f64::from_bits(xmm[1] as u64),
+            f64::from_bits(xmm[2] as u64),
+            f64::from_bits(xmm[3] as u64),
+        );
+        (r, 0)
     }
 }
 
@@ -1606,6 +1699,26 @@ mod tests {
         let next = f.map_or(0, |func| func as usize);
         let prev = GUEST_DISPATCHER.swap(next, Ordering::AcqRel);
         ScopedGuestDispatcherGuard { prev }
+    }
+
+    pub(crate) struct ScopedGuestXmmDispatcherGuard {
+        prev: usize,
+    }
+
+    impl Drop for ScopedGuestXmmDispatcherGuard {
+        fn drop(&mut self) {
+            GUEST_XMM_DISPATCHER.store(self.prev, Ordering::Release);
+        }
+    }
+
+    /// Test-only harness to install a scoped XMM-aware guest callback dispatcher and restore
+    /// the prior value on drop. Never available in production builds.
+    pub(crate) fn install_test_guest_xmm_dispatcher(
+        f: Option<GuestXmmDispatcherFn>,
+    ) -> ScopedGuestXmmDispatcherGuard {
+        let next = f.map_or(0, |func| func as usize);
+        let prev = GUEST_XMM_DISPATCHER.swap(next, Ordering::AcqRel);
+        ScopedGuestXmmDispatcherGuard { prev }
     }
 
     pub(crate) const TEST_WSA_EXT_THUNK_BASE: usize = 0x7FFF_E000;
