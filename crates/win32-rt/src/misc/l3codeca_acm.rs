@@ -609,6 +609,17 @@ unsafe fn stream_convert(
     adsi: *const AcmDrvStreamInstance,
     adsh: *mut AcmStreamHeader,
 ) -> MMRESULT {
+    stream_convert_with_decoder(adsi, adsh, decode_mp3_packet_pcm16)
+}
+
+unsafe fn stream_convert_with_decoder<F>(
+    adsi: *const AcmDrvStreamInstance,
+    adsh: *mut AcmStreamHeader,
+    mut decode_packet: F,
+) -> MMRESULT
+where
+    F: FnMut(&[u8], usize) -> Option<Vec<u8>>,
+{
     if adsi.is_null() || adsh.is_null() {
         return MMSYSERR_INVALPARAM;
     }
@@ -621,16 +632,18 @@ unsafe fn stream_convert(
     hdr.cb_src_length_used = 0;
     hdr.cb_dst_length_used = 0;
 
+    let src_len = hdr.cb_src_length as usize;
+    let dst_len = hdr.cb_dst_length as usize;
+    if (src_len > 0 && hdr.pb_src.is_null()) || (dst_len > 0 && hdr.pb_dst.is_null()) {
+        return MMSYSERR_INVALPARAM;
+    }
+
     if (hdr.fdw_convert & ACM_STREAMCONVERTF_START) != 0 {
         state.reset();
     }
 
-    let src_len = hdr.cb_src_length as usize;
-    let dst_len = hdr.cb_dst_length as usize;
+    let prev_pending_in = state.pending_in.len();
     if src_len > 0 {
-        if hdr.pb_src.is_null() {
-            return MMSYSERR_INVALPARAM;
-        }
         let mut incoming = vec![0u8; src_len];
         ptr::copy_nonoverlapping(hdr.pb_src, incoming.as_mut_ptr(), src_len);
         state.pending_in.extend_from_slice(&incoming);
@@ -648,19 +661,22 @@ unsafe fn stream_convert(
                     break;
                 }
                 let pkt = &slice[..frame_hdr.frame_bytes];
-                if let Some(pcm) = decode_mp3_packet_pcm16(pkt, state.channels) {
+                if let Some(pcm) = decode_packet(pkt, state.channels) {
                     state.pending_out.extend(pcm);
                     consumed += frame_hdr.frame_bytes;
                     decoded_any = true;
+                } else if decoded_any {
+                    // Already decoded at least one frame: break so `consumed` is
+                    // drained and `state.pending_out` is copied into `hdr.pb_dst`.
+                    break;
                 } else {
-                    // No host MP3 decoder available or invalid payload: report honestly.
-                    state.pending_in.drain(..consumed);
+                    // No host MP3 decoder available or invalid first payload:
+                    // restore unconsumed input and report nothing consumed/produced.
+                    state.pending_in.truncate(prev_pending_in);
+                    hdr.cb_src_length_used = 0;
+                    hdr.cb_dst_length_used = 0;
                     ptr::write_unaligned(adsh, hdr);
-                    return if decoded_any {
-                        MMSYSERR_NOERROR
-                    } else {
-                        ACMERR_NOTPOSSIBLE
-                    };
+                    return ACMERR_NOTPOSSIBLE;
                 }
             } else {
                 consumed += 1;
@@ -672,9 +688,6 @@ unsafe fn stream_convert(
     }
 
     if dst_len > 0 && !state.pending_out.is_empty() {
-        if hdr.pb_dst.is_null() {
-            return MMSYSERR_INVALPARAM;
-        }
         let n = dst_len.min(state.pending_out.len());
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -909,6 +922,99 @@ mod tests {
             assert_eq!(
                 DriverProc(0, ptr::null_mut(), ACMDM_STREAM_OPEN, (&mut inst as *mut _) as LONG_PTR, 0),
                 ACMERR_NOTPOSSIBLE as LONG_PTR
+            );
+        }
+    }
+
+    #[test]
+    fn stream_convert_flushes_decoded_pcm_and_resets_used_on_failure() {
+        unsafe {
+            let mut mp3_wfx = MpegLayer3WaveFormat {
+                wfx: WaveFormatExPacked {
+                    w_format_tag: WAVE_FORMAT_MPEGLAYER3,
+                    n_channels: 2,
+                    n_samples_per_sec: 44100,
+                    n_avg_bytes_per_sec: 16000,
+                    n_block_align: 1,
+                    w_bits_per_sample: 0,
+                    cb_size: 12,
+                },
+                w_id: MPEGLAYER3_ID_MPEG,
+                fdw_flags: 0,
+                n_block_size: 417,
+                n_frames_per_block: 1,
+                n_codec_delay: 0,
+            };
+            let mut pcm_wfx = WaveFormatExPacked {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: 2,
+                n_samples_per_sec: 44100,
+                n_avg_bytes_per_sec: 176400,
+                n_block_align: 4,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+            let mut inst = AcmDrvStreamInstance {
+                cb_struct: std::mem::size_of::<AcmDrvStreamInstance>() as u32,
+                pwfx_src: &mut mp3_wfx.wfx,
+                pwfx_dst: &mut pcm_wfx,
+                pwfltr: ptr::null_mut(),
+                dw_callback: 0,
+                dw_instance: 0,
+                fdw_open: 0,
+                fdw_driver: 0,
+                dw_driver: 0,
+                has: ptr::null_mut(),
+            };
+            assert_eq!(
+                DriverProc(0, ptr::null_mut(), ACMDM_STREAM_OPEN, (&mut inst as *mut _) as LONG_PTR, 0),
+                MMSYSERR_NOERROR as LONG_PTR
+            );
+
+            // Build two valid 417-byte MPEG1 Layer-3 128 kbps 44.1 kHz stereo frames.
+            let mut two_frames = vec![0u8; 417 * 2];
+            two_frames[0..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            two_frames[417..421].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            let mut dst = vec![0u8; 64];
+
+            // Case 1: First frame decodes, second frame fails -> must return NOERROR and copy PCM.
+            let mut hdr: AcmStreamHeader = std::mem::zeroed();
+            hdr.cb_struct = std::mem::size_of::<AcmStreamHeader>() as u32;
+            hdr.pb_src = two_frames.as_mut_ptr();
+            hdr.cb_src_length = two_frames.len() as u32;
+            hdr.pb_dst = dst.as_mut_ptr();
+            hdr.cb_dst_length = dst.len() as u32;
+            let mut calls = 0usize;
+            let res = stream_convert_with_decoder(&inst, &mut hdr, |_pkt, _ch| {
+                calls += 1;
+                if calls == 1 {
+                    Some(vec![0x11, 0x22, 0x33, 0x44])
+                } else {
+                    None
+                }
+            });
+            assert_eq!(res, MMSYSERR_NOERROR);
+            assert_eq!({ hdr.cb_dst_length_used }, 4);
+            assert_eq!(&dst[..4], &[0x11, 0x22, 0x33, 0x44]);
+
+            // Case 2: Immediate failure (decoded_any == false) -> ACMERR_NOTPOSSIBLE with 0 used.
+            let mut single_frame = vec![0u8; 417];
+            single_frame[0..4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+            let mut hdr2: AcmStreamHeader = std::mem::zeroed();
+            hdr2.cb_struct = std::mem::size_of::<AcmStreamHeader>() as u32;
+            hdr2.fdw_convert = ACM_STREAMCONVERTF_START;
+            hdr2.pb_src = single_frame.as_mut_ptr();
+            hdr2.cb_src_length = single_frame.len() as u32;
+            hdr2.pb_dst = dst.as_mut_ptr();
+            hdr2.cb_dst_length = dst.len() as u32;
+            let res2 = stream_convert_with_decoder(&inst, &mut hdr2, |_pkt, _ch| None);
+            assert_eq!(res2, ACMERR_NOTPOSSIBLE);
+            assert_eq!({ hdr2.cb_src_length_used }, 0);
+            assert_eq!({ hdr2.cb_dst_length_used }, 0);
+
+            assert_eq!(
+                DriverProc(0, ptr::null_mut(), ACMDM_STREAM_CLOSE, (&mut inst as *mut _) as LONG_PTR, 0),
+                MMSYSERR_NOERROR as LONG_PTR
             );
         }
     }

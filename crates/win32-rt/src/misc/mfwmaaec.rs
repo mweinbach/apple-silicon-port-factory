@@ -30,7 +30,8 @@ use crate::misc::colorcnv::{
     DMO_INPUT_DATA_BUFFERF_TIME, DMO_INPUT_DATA_BUFFERF_TIMELENGTH, DMO_INPUT_STATUSF_ACCEPT_DATA,
     DMO_INPUT_STREAMF_WHOLE_SAMPLES, DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE,
     DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT, DMO_OUTPUT_DATA_BUFFERF_TIME,
-    DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH, DMO_OUTPUT_STREAMF_WHOLE_SAMPLES, DMO_SET_TYPEF_CLEAR,
+    DMO_OUTPUT_DATA_BUFFERF_TIMELENGTH, DMO_OUTPUT_STREAMF_WHOLE_SAMPLES,
+    DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER, DMO_SET_TYPEF_CLEAR,
     DMO_SET_TYPEF_TEST_ONLY, FORMAT_WAVE_FORMAT_EX, IID_IMediaObject, IID_IPropertyStore,
     MFT_INPUT_STATUS_ACCEPT_DATA, MFT_INPUT_STREAM_WHOLE_SAMPLES, MFT_OUTPUT_STATUS_SAMPLE_READY,
     MFT_OUTPUT_STREAM_WHOLE_SAMPLES, MFT_SET_TYPE_TEST_ONLY,
@@ -481,7 +482,7 @@ unsafe fn validate_dmo_pcm(pmt: *const DmoMediaType) -> Result<AecAudioFmt, HRES
     if wfx.w_bits_per_sample == 0 || wfx.n_avg_bytes_per_sec == 0 || wfx.n_block_align == 0 {
         return Err(DMO_E_INVALIDTYPE);
     }
-    if wfx.n_channels != 1 || wfx.w_format_tag != WAVE_FORMAT_PCM {
+    if wfx.n_channels != 1 || wfx.w_format_tag != WAVE_FORMAT_PCM || wfx.w_bits_per_sample > 32 {
         return Err(DMO_E_TYPE_NOT_ACCEPTED);
     }
     let rate = wfx.n_samples_per_sec;
@@ -495,6 +496,14 @@ unsafe fn validate_dmo_pcm(pmt: *const DmoMediaType) -> Result<AecAudioFmt, HRES
         block_align: wfx.n_block_align,
         avg_bytes_per_sec: wfx.n_avg_bytes_per_sec,
     })
+}
+
+fn compute_output_cb_size(fmt: AecAudioFmt) -> u32 {
+    let bytes = (MAX_FRAME_SIZE_MS as u64)
+        .saturating_mul(fmt.sample_rate as u64)
+        .saturating_mul(fmt.bits_per_sample as u64)
+        / 8000;
+    bytes.min(u32::MAX as u64) as u32
 }
 
 unsafe fn write_dmo_pcm(pmt: *mut DmoMediaType, fmt: AecAudioFmt) -> HRESULT {
@@ -563,13 +572,20 @@ unsafe fn parse_mf_pcm(mt: *mut c_void) -> Result<AecAudioFmt, HRESULT> {
     let ch = mf_attr_get_u32(mt, &MF_MT_AUDIO_NUM_CHANNELS).ok_or(MF_E_INVALIDMEDIATYPE)?;
     let sr = mf_attr_get_u32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND).ok_or(MF_E_INVALIDMEDIATYPE)?;
     let bits = mf_attr_get_u32(mt, &MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(16);
-    if ch != 1 || !SUPPORTED_RATES.contains(&sr) || bits == 0 {
+    if ch != 1 || !SUPPORTED_RATES.contains(&sr) || bits == 0 || bits > 32 {
         return Err(MF_E_INVALIDMEDIATYPE);
     }
-    let ba = mf_attr_get_u32(mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT)
-        .unwrap_or((ch * (bits / 8)).max(1)) as u16;
+    let ba_u32 = mf_attr_get_u32(mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT)
+        .unwrap_or_else(|| ch.saturating_mul(bits / 8).max(1));
+    if ba_u32 == 0 || ba_u32 > u16::MAX as u32 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
+    let ba = ba_u32 as u16;
     let avg = mf_attr_get_u32(mt, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND)
-        .unwrap_or(sr.saturating_mul(ba as u32));
+        .unwrap_or_else(|| sr.saturating_mul(ba as u32));
+    if avg == 0 {
+        return Err(MF_E_INVALIDMEDIATYPE);
+    }
     Ok(AecAudioFmt {
         channels: ch as u16,
         sample_rate: sr,
@@ -877,7 +893,7 @@ unsafe extern "win64" fn mft_set_output_type(
     }
     let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
     st.output_fmt = Some(fmt);
-    st.output_cb_size = MAX_FRAME_SIZE_MS * fmt.sample_rate * (fmt.bits_per_sample as u32) / 8000;
+    st.output_cb_size = compute_output_cb_size(fmt);
     st.output_cb_align = fmt.block_align as u32;
     S_OK
 }
@@ -1073,7 +1089,8 @@ unsafe extern "win64" fn mft_process_output(
         return E_POINTER;
     }
 
-    let (mut data, ts, dur) = {
+    let mut out_buf = ptr::read_unaligned(p_output);
+    let (data, ts, dur) = {
         let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
         let hr = st.start_streaming();
         if hr != S_OK {
@@ -1083,7 +1100,7 @@ unsafe extern "win64" fn mft_process_output(
                 hr
             };
         }
-        if st.queued_pcm.is_empty() {
+        if st.queued_pcm.is_empty() || out_buf.p_sample.is_null() {
             return MF_E_TRANSFORM_NEED_MORE_INPUT;
         }
         let mut v: Vec<u8> = st.queued_pcm.drain(..).collect();
@@ -1091,13 +1108,6 @@ unsafe extern "win64" fn mft_process_output(
         (v, st.last_ts, st.last_dur)
     };
 
-    let mut out_buf = ptr::read_unaligned(p_output);
-    if out_buf.p_sample.is_null() {
-        // Re-queue if caller didn't supply sample buffer
-        let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
-        st.queued_pcm.extend(data.drain(..));
-        return MF_E_TRANSFORM_NEED_MORE_INPUT;
-    }
     out_buf.dw_status = 0;
     let hr = write_mf_sample(&mut out_buf.p_sample, &data, ts, dur);
     if hr != S_OK {
@@ -1274,7 +1284,7 @@ unsafe extern "win64" fn dmo_set_output_type(
     }
     let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
     st.output_fmt = Some(fmt);
-    st.output_cb_size = MAX_FRAME_SIZE_MS * fmt.sample_rate * (fmt.bits_per_sample as u32) / 8000;
+    st.output_cb_size = compute_output_cb_size(fmt);
     st.output_cb_align = fmt.block_align as u32;
     S_OK
 }
@@ -1464,7 +1474,7 @@ unsafe extern "win64" fn dmo_process_input(
 
 unsafe extern "win64" fn dmo_process_output(
     this: usize,
-    _flags: DWORD,
+    flags: DWORD,
     count: DWORD,
     p_output: *mut DmoOutputDataBuffer,
     p_status: *mut DWORD,
@@ -1480,6 +1490,9 @@ unsafe extern "win64" fn dmo_process_output(
         return E_POINTER;
     }
 
+    let mut out_buf = ptr::read_unaligned(p_output);
+    out_buf.dw_status = 0;
+
     let (data, ts, dur, more) = {
         let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
         let hr = st.start_streaming();
@@ -1487,6 +1500,16 @@ unsafe extern "win64" fn dmo_process_output(
             return hr;
         }
         if st.queued_pcm.is_empty() {
+            ptr::write_unaligned(p_output, out_buf);
+            return S_FALSE;
+        }
+        if out_buf.p_buffer.is_null() {
+            if (flags & DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER) != 0 {
+                st.queued_pcm.clear();
+                ptr::write_unaligned(p_output, out_buf);
+                return S_OK;
+            }
+            ptr::write_unaligned(p_output, out_buf);
             return S_FALSE;
         }
         let mut v: Vec<u8> = st.queued_pcm.drain(..).collect();
@@ -1494,13 +1517,12 @@ unsafe extern "win64" fn dmo_process_output(
         (v, st.last_ts, st.last_dur, !st.queued_pcm.is_empty())
     };
 
-    let mut out_buf = ptr::read_unaligned(p_output);
-    out_buf.dw_status = 0;
-    if out_buf.p_buffer.is_null() {
-        return S_FALSE;
-    }
     let hr = write_dmo_buffer(out_buf.p_buffer, &data);
     if hr != S_OK {
+        let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+        for &b in data.iter().rev() {
+            st.queued_pcm.push_front(b);
+        }
         return hr;
     }
     out_buf.dw_status |= DMO_OUTPUT_DATA_BUFFERF_SYNCPOINT;
@@ -1991,6 +2013,185 @@ mod tests {
 
             com_call_release(odb.p_sample);
             com_call_release(ps);
+            com_call_release(mft);
+            com_call_release(cf);
+            assert_eq!(DllCanUnloadNow(), S_OK);
+        }
+    }
+
+    #[test]
+    fn rejects_overflowing_bits_and_preserves_dmo_pcm_on_null_buffer() {
+        unsafe {
+            // compute_output_cb_size never overflows even for extreme values
+            let extreme = AecAudioFmt {
+                channels: 1,
+                sample_rate: u32::MAX,
+                bits_per_sample: u16::MAX,
+                block_align: 2,
+                avg_bytes_per_sec: 44100,
+            };
+            assert!(compute_output_cb_size(extreme) > 0);
+
+            let mut cf: *mut c_void = ptr::null_mut();
+            assert_eq!(DllGetClassObject(&CLSID_CWMAudioAEC, &IID_IClassFactory, &mut cf), S_OK);
+            let mut mft: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                com_call_slot(cf, 3, 0, (&IID_IMFTransform as *const Guid) as u64, (&mut mft as *mut _) as u64),
+                S_OK
+            );
+            let mut dmo: *mut c_void = ptr::null_mut();
+            assert_eq!(com_call_qi(mft, &IID_IMediaObject, &mut dmo), S_OK);
+            let mut ps: *mut c_void = ptr::null_mut();
+            assert_eq!(com_call_qi(mft, &IID_IPropertyStore, &mut ps), S_OK);
+
+            // Switch to filter mode (1 in, 1 out)
+            let false_pv = PropVariantRaw { vt: VT_BOOL, val1: 0, ..Default::default() };
+            assert_eq!(
+                com_call_slot(
+                    ps,
+                    6,
+                    (&MFPKEY_WMAAECMA_DMO_SOURCE_MODE as *const PropertyKey) as u64,
+                    (&false_pv as *const PropVariantRaw) as u64,
+                    0,
+                ),
+                S_OK
+            );
+
+            // MF SetOutputType must reject bits_per_sample = 65536 (no u16 truncation to 0)
+            // and bits_per_sample = 5000 (no u32 multiply overflow)
+            for bad_bits in [0u32, 64, 5000, 65536] {
+                let mut bad_mt: *mut c_void = ptr::null_mut();
+                assert_eq!(MFCreateMediaType(&mut bad_mt), S_OK);
+                let _ = mf_attr_set_guid(bad_mt, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_AUDIO);
+                let _ = mf_attr_set_guid(bad_mt, &MF_MT_SUBTYPE, &MF_AUDIO_FORMAT_PCM);
+                let _ = mf_attr_set_u32(bad_mt, &MF_MT_AUDIO_NUM_CHANNELS, 1);
+                let _ = mf_attr_set_u32(bad_mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 22050);
+                let _ = mf_attr_set_u32(bad_mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, bad_bits);
+                assert_eq!(com_call_slot(mft, 16, 0, bad_mt as u64, 0), MF_E_INVALIDMEDIATYPE);
+                com_call_release(bad_mt);
+            }
+
+            // DMO SetOutputType must reject w_bits_per_sample = 5000 without overflowing
+            let mut bad_wfx = WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: 1,
+                n_samples_per_sec: 22050,
+                n_avg_bytes_per_sec: 44100,
+                n_block_align: 2,
+                w_bits_per_sample: 5000,
+                cb_size: 0,
+            };
+            let bad_dmo_mt = DmoMediaType {
+                majortype: MF_MEDIA_TYPE_AUDIO,
+                subtype: MF_AUDIO_FORMAT_PCM,
+                b_fixed_size_samples: TRUE,
+                b_temporal_compression: 0,
+                l_sample_size: 2,
+                formattype: FORMAT_WAVE_FORMAT_EX,
+                p_unk: ptr::null_mut(),
+                cb_format: std::mem::size_of::<WaveFormatEx>() as u32,
+                pb_format: (&mut bad_wfx as *mut WaveFormatEx) as *mut u8,
+            };
+            assert_eq!(
+                com_call_slot(dmo, 9, 0, (&bad_dmo_mt as *const DmoMediaType) as u64, 0),
+                DMO_E_TYPE_NOT_ACCEPTED
+            );
+
+            // Configure valid 8 kHz mono 16-bit PCM on input & output and queue PCM via MFT
+            let mut ok_mt: *mut c_void = ptr::null_mut();
+            assert_eq!(com_call_slot(mft, 14, 0, 0, (&mut ok_mt as *mut *mut c_void) as u64), S_OK);
+            assert_eq!(com_call_slot(mft, 15, 0, ok_mt as u64, 0), S_OK);
+            assert_eq!(com_call_slot(mft, 16, 0, ok_mt as u64, 0), S_OK);
+            com_call_release(ok_mt);
+
+            let in_pcm = [0x12u8, 0x34, 0x56, 0x78];
+            let mut in_samp: *mut c_void = ptr::null_mut();
+            assert_eq!(write_mf_sample(&mut in_samp, &in_pcm, Some(2000), Some(500)), S_OK);
+            assert_eq!(com_call_slot(mft, 24, 0, in_samp as u64, 0), S_OK);
+            com_call_release(in_samp);
+
+            // DMO ProcessOutput with null p_buffer and flags=0 must return S_FALSE and NOT discard PCM
+            let mut dmo_odb = DmoOutputDataBuffer {
+                p_buffer: ptr::null_mut(),
+                dw_status: 0xDEAD,
+                rt_timestamp: 0,
+                rt_timelength: 0,
+            };
+            let mut status = 0u32;
+            let hr = crate::com::com_call_slot_raw(
+                dmo,
+                22,
+                &[
+                    0,
+                    1,
+                    (&mut dmo_odb as *mut DmoOutputDataBuffer) as u64,
+                    (&mut status as *mut u32) as u64,
+                ],
+            )
+            .unwrap_or(0) as HRESULT;
+            assert_eq!(hr, S_FALSE);
+            assert_eq!(dmo_odb.dw_status, 0);
+
+            // Queued PCM must still be intact and readable via MFT ProcessOutput
+            let mut out_samp: *mut c_void = ptr::null_mut();
+            assert_eq!(write_mf_sample(&mut out_samp, &[0u8; 4], None, None), S_OK);
+            let mut mft_odb = MftOutputDataBuffer {
+                dw_stream_id: 0,
+                _pad0: 0,
+                p_sample: out_samp,
+                dw_status: 0,
+                _pad1: 0,
+                p_events: ptr::null_mut(),
+            };
+            let hr = crate::com::com_call_slot_raw(
+                mft,
+                25,
+                &[
+                    0,
+                    1,
+                    (&mut mft_odb as *mut MftOutputDataBuffer) as u64,
+                    (&mut status as *mut u32) as u64,
+                ],
+            )
+            .unwrap_or(0) as HRESULT;
+            assert_eq!(hr, S_OK);
+            let (out_pcm, _, _) = read_mf_sample(mft_odb.p_sample).unwrap();
+            assert_eq!(out_pcm, in_pcm);
+            com_call_release(mft_odb.p_sample);
+
+            // Queue again and verify DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER explicitly discards
+            let mut in_samp2: *mut c_void = ptr::null_mut();
+            assert_eq!(write_mf_sample(&mut in_samp2, &in_pcm, Some(3000), Some(500)), S_OK);
+            assert_eq!(com_call_slot(mft, 24, 0, in_samp2 as u64, 0), S_OK);
+            com_call_release(in_samp2);
+
+            let hr = crate::com::com_call_slot_raw(
+                dmo,
+                22,
+                &[
+                    DMO_PROCESS_OUTPUT_DISCARD_WHEN_NO_BUFFER as u64,
+                    1,
+                    (&mut dmo_odb as *mut DmoOutputDataBuffer) as u64,
+                    (&mut status as *mut u32) as u64,
+                ],
+            )
+            .unwrap_or(0) as HRESULT;
+            assert_eq!(hr, S_OK);
+            let hr = crate::com::com_call_slot_raw(
+                dmo,
+                22,
+                &[
+                    0,
+                    1,
+                    (&mut dmo_odb as *mut DmoOutputDataBuffer) as u64,
+                    (&mut status as *mut u32) as u64,
+                ],
+            )
+            .unwrap_or(0) as HRESULT;
+            assert_eq!(hr, S_FALSE);
+
+            com_call_release(ps);
+            com_call_release(dmo);
             com_call_release(mft);
             com_call_release(cf);
             assert_eq!(DllCanUnloadNow(), S_OK);
