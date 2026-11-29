@@ -1061,13 +1061,162 @@ pub unsafe extern "win64" fn IsUserAnAdmin() -> BOOL {
     TRUE
 }
 
+fn path_root_prefix_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b.get(2) == Some(&b'\\') {
+            3
+        } else {
+            2
+        }
+    } else if b.starts_with(b"\\\\") {
+        2
+    } else if b.starts_with(b"\\") {
+        1
+    } else {
+        0
+    }
+}
+
+fn path_remove_file_spec_str(s: &str) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let root_len = path_root_prefix_len(s);
+    if s.len() <= root_len {
+        return None;
+    }
+    let rest = &s[root_len..];
+    let new_len = if let Some(rel_bs) = rest.rfind('\\') {
+        let mut cut = root_len + rel_bs;
+        // If the character right before a trailing/mid backslash is also a backslash
+        // (e.g. `C:\a\\b` -> `C:\a`), collapse one doubled separator without crossing root.
+        if cut > root_len && cut < s.len() - 1 && s.as_bytes()[cut - 1] == b'\\' {
+            cut -= 1;
+        }
+        cut.max(root_len)
+    } else {
+        root_len
+    };
+    (new_len < s.len()).then_some(new_len)
+}
+
+fn canonicalize_win_path(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let (prefix, rest) = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b.get(2) == Some(&b'\\') {
+            (&raw[..3], &raw[3..])
+        } else {
+            (&raw[..2], &raw[2..])
+        }
+    } else if b.starts_with(b"\\\\") {
+        ("\\\\", &raw[2..])
+    } else if b.starts_with(b"\\") {
+        ("\\", &raw[1..])
+    } else {
+        ("", raw)
+    };
+    let trailing_bs = rest.ends_with('\\');
+    let has_root = !prefix.is_empty();
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in rest.split('\\') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = parts.last() {
+                if last != ".." {
+                    parts.pop();
+                    continue;
+                }
+            }
+            if !has_root {
+                parts.push("..");
+            }
+        } else {
+            parts.push(seg);
+        }
+    }
+    let mut out = String::from(prefix);
+    for (i, seg) in parts.iter().enumerate() {
+        if i > 0 {
+            out.push('\\');
+        }
+        out.push_str(seg);
+    }
+    if trailing_bs && !parts.is_empty() && !out.ends_with('\\') {
+        out.push('\\');
+    }
+    if out.is_empty() {
+        out.push('\\');
+    }
+    out
+}
+
+fn combine_win_path(dir: Option<&str>, file: Option<&str>) -> Option<String> {
+    const MAX_PATH_CHARS: usize = 260;
+    if dir.is_none() && file.is_none() {
+        return None;
+    }
+    let d = dir.unwrap_or("");
+    let f = file.unwrap_or("");
+    if d.encode_utf16().count() >= MAX_PATH_CHARS || f.encode_utf16().count() >= MAX_PATH_CHARS {
+        return None;
+    }
+    if d.is_empty() && f.is_empty() {
+        return Some("\\".to_string());
+    }
+    let combined = if f.is_empty() {
+        d.to_string()
+    } else if d.is_empty() {
+        f.to_string()
+    } else {
+        let fb = f.as_bytes();
+        let f_has_drive = fb.len() >= 2 && fb[0].is_ascii_alphabetic() && fb[1] == b':';
+        let f_is_unc = fb.starts_with(b"\\\\");
+        if f_has_drive || f_is_unc {
+            f.to_string()
+        } else if fb.starts_with(b"\\") {
+            let db = d.as_bytes();
+            if db.len() >= 2 && db[0].is_ascii_alphabetic() && db[1] == b':' {
+                format!("{}{}", &d[..2], f)
+            } else if db.starts_with(b"\\\\") {
+                // Keep \\server\share prefix if present.
+                let after = &d[2..];
+                if let Some(s1) = after.find('\\') {
+                    let after_srv = &after[s1 + 1..];
+                    let share_len = after_srv.find('\\').unwrap_or(after_srv.len());
+                    let unc_root = &d[..2 + s1 + 1 + share_len];
+                    format!("{unc_root}{f}")
+                } else {
+                    format!("{d}{f}")
+                }
+            } else {
+                f.trim_start_matches('\\').to_string()
+            }
+        } else if d.ends_with('\\') {
+            format!("{d}{f}")
+        } else {
+            format!("{d}\\{f}")
+        }
+    };
+    let canon = canonicalize_win_path(&combined);
+    if canon.encode_utf16().count() >= MAX_PATH_CHARS {
+        return None;
+    }
+    Some(canon)
+}
+
 pub unsafe extern "win64" fn PathStripPathW(path: LPWSTR) {
     if path.is_null() {
         return;
     }
-    let s = from_wide(path);
-    let base = s.rsplit(['\\', '/']).next().unwrap_or(&s);
-    write_wide_trunc(base, path, s.encode_utf16().count() + 1);
+    let fname = PathFindFileNameW(path);
+    if fname.is_null() || fname == path {
+        return;
+    }
+    let len = crate::strings::wcslen(fname) + 1;
+    std::ptr::copy(fname as *const u8, path as *mut u8, len * 2);
 }
 
 pub unsafe extern "win64" fn PathRemoveFileSpecW(path: LPWSTR) -> BOOL {
@@ -1075,9 +1224,9 @@ pub unsafe extern "win64" fn PathRemoveFileSpecW(path: LPWSTR) -> BOOL {
         return FALSE;
     }
     let s = from_wide(path);
-    if let Some(pos) = s.rfind(['\\', '/']) {
-        let dir = &s[..pos];
-        write_wide_trunc(dir, path, s.encode_utf16().count() + 1);
+    if let Some(new_byte_len) = path_remove_file_spec_str(&s) {
+        let new_units = s[..new_byte_len].encode_utf16().count();
+        std::ptr::write_unaligned(path.add(new_units), 0);
         TRUE
     } else {
         FALSE
@@ -1088,27 +1237,23 @@ pub unsafe extern "win64" fn PathStripPathA(path: LPSTR) {
     if path.is_null() {
         return;
     }
-    let s = crate::strings::from_ansi(path);
-    let base = s.rsplit(['\\', '/']).next().unwrap_or(&s);
-    crate::strings::write_ansi_trunc(base, path, s.len() + 1);
+    let fname = PathFindFileNameA(path);
+    if fname.is_null() || fname == path {
+        return;
+    }
+    let len = crate::strings::strlen(fname) + 1;
+    std::ptr::copy(fname, path, len);
 }
 
 pub unsafe extern "win64" fn PathCombineA(dest: LPSTR, dir: LPCSTR, file: LPCSTR) -> LPSTR {
     if dest.is_null() {
         return std::ptr::null_mut();
     }
-    let d = crate::strings::from_ansi_opt(dir).unwrap_or_default();
-    let f = crate::strings::from_ansi_opt(file).unwrap_or_default();
-    let combined = if d.is_empty() {
-        f
-    } else if f.is_empty() {
-        d
-    } else {
-        format!(
-            "{}\\{}",
-            d.trim_end_matches(['\\', '/']),
-            f.trim_start_matches(['\\', '/'])
-        )
+    let d = crate::strings::from_ansi_opt(dir);
+    let f = crate::strings::from_ansi_opt(file);
+    let Some(combined) = combine_win_path(d.as_deref(), f.as_deref()) else {
+        std::ptr::write_unaligned(dest, 0);
+        return std::ptr::null_mut();
     };
     crate::strings::write_ansi_trunc(&combined, dest, 260);
     dest
@@ -1118,18 +1263,11 @@ pub unsafe extern "win64" fn PathCombineW(dest: LPWSTR, dir: LPCWSTR, file: LPCW
     if dest.is_null() {
         return std::ptr::null_mut();
     }
-    let d = crate::strings::from_wide_opt(dir).unwrap_or_default();
-    let f = crate::strings::from_wide_opt(file).unwrap_or_default();
-    let combined = if d.is_empty() {
-        f
-    } else if f.is_empty() {
-        d
-    } else {
-        format!(
-            "{}\\{}",
-            d.trim_end_matches(['\\', '/']),
-            f.trim_start_matches(['\\', '/'])
-        )
+    let d = crate::strings::from_wide_opt(dir);
+    let f = crate::strings::from_wide_opt(file);
+    let Some(combined) = combine_win_path(d.as_deref(), f.as_deref()) else {
+        std::ptr::write_unaligned(dest, 0);
+        return std::ptr::null_mut();
     };
     write_wide_trunc(&combined, dest, 260);
     dest
@@ -1146,8 +1284,11 @@ pub unsafe extern "win64" fn PathFindFileNameW(path: LPCWSTR) -> LPWSTR {
         if ch == 0 {
             break;
         }
+        let next = std::ptr::read_unaligned(p.add(1));
         if (ch == b'\\' as u16 || ch == b'/' as u16 || ch == b':' as u16)
-            && std::ptr::read_unaligned(p.add(1)) != 0
+            && next != 0
+            && next != b'\\' as u16
+            && next != b'/' as u16
         {
             last = p.add(1);
         }
@@ -1167,7 +1308,12 @@ pub unsafe extern "win64" fn PathFindFileNameA(path: LPCSTR) -> LPSTR {
         if ch == 0 {
             break;
         }
-        if (ch == b'\\' || ch == b'/' || ch == b':') && std::ptr::read_unaligned(p.add(1)) != 0 {
+        let next = std::ptr::read_unaligned(p.add(1));
+        if (ch == b'\\' || ch == b'/' || ch == b':')
+            && next != 0
+            && next != b'\\'
+            && next != b'/'
+        {
             last = p.add(1);
         }
         p = p.add(1);
@@ -1242,8 +1388,8 @@ pub unsafe extern "win64" fn PathRemoveFileSpecA(path: LPSTR) -> BOOL {
         return FALSE;
     }
     let s = crate::strings::from_ansi(path);
-    if let Some(pos) = s.rfind(['\\', '/']) {
-        crate::strings::write_ansi_trunc(&s[..pos], path, s.len() + 1);
+    if let Some(new_len) = path_remove_file_spec_str(&s) {
+        std::ptr::write_unaligned(path.add(new_len), 0);
         TRUE
     } else {
         FALSE
@@ -1256,11 +1402,14 @@ pub unsafe extern "win64" fn PathAppendW(path: LPWSTR, more: LPCWSTR) -> BOOL {
     }
     let cur = from_wide(path);
     let add = from_wide(more);
-    let combined = format!(
-        "{}\\{}",
-        cur.trim_end_matches(['\\', '/']),
-        add.trim_start_matches(['\\', '/'])
-    );
+    let trimmed = if add.starts_with("\\\\") {
+        add.as_str()
+    } else {
+        add.trim_start_matches('\\')
+    };
+    let Some(combined) = combine_win_path(Some(&cur), Some(trimmed)) else {
+        return FALSE;
+    };
     write_wide_trunc(&combined, path, 260);
     TRUE
 }
@@ -1271,11 +1420,14 @@ pub unsafe extern "win64" fn PathAppendA(path: LPSTR, more: LPCSTR) -> BOOL {
     }
     let cur = crate::strings::from_ansi(path);
     let add = crate::strings::from_ansi(more);
-    let combined = format!(
-        "{}\\{}",
-        cur.trim_end_matches(['\\', '/']),
-        add.trim_start_matches(['\\', '/'])
-    );
+    let trimmed = if add.starts_with("\\\\") {
+        add.as_str()
+    } else {
+        add.trim_start_matches('\\')
+    };
+    let Some(combined) = combine_win_path(Some(&cur), Some(trimmed)) else {
+        return FALSE;
+    };
     crate::strings::write_ansi_trunc(&combined, path, 260);
     TRUE
 }
@@ -1377,30 +1529,47 @@ pub unsafe extern "win64" fn PathRemoveBackslashW(path: LPWSTR) -> LPWSTR {
     if path.is_null() {
         return std::ptr::null_mut();
     }
-    let mut p = path;
-    while std::ptr::read_unaligned(p) != 0 {
-        p = p.add(1);
+    let mut len = 0usize;
+    while std::ptr::read_unaligned(path.add(len)) != 0 {
+        len += 1;
     }
-    if p > path && std::ptr::read_unaligned(p.sub(1)) == b'\\' as u16 {
-        p = p.sub(1);
-        std::ptr::write_unaligned(p, 0);
+    if len == 0 {
+        return path;
     }
-    p
+    let last = path.add(len - 1);
+    let is_root = (len == 1 && std::ptr::read_unaligned(path) == b'\\' as u16)
+        || (len == 3
+            && (std::ptr::read_unaligned(path) as u8).is_ascii_alphabetic()
+            && std::ptr::read_unaligned(path) < 0x80
+            && std::ptr::read_unaligned(path.add(1)) == b':' as u16
+            && std::ptr::read_unaligned(path.add(2)) == b'\\' as u16);
+    if !is_root && std::ptr::read_unaligned(last) == b'\\' as u16 {
+        std::ptr::write_unaligned(last, 0);
+    }
+    last
 }
 
 pub unsafe extern "win64" fn PathRemoveBackslashA(path: LPSTR) -> LPSTR {
     if path.is_null() {
         return std::ptr::null_mut();
     }
-    let mut p = path;
-    while std::ptr::read_unaligned(p) != 0 {
-        p = p.add(1);
+    let mut len = 0usize;
+    while std::ptr::read_unaligned(path.add(len)) != 0 {
+        len += 1;
     }
-    if p > path && std::ptr::read_unaligned(p.sub(1)) == b'\\' {
-        p = p.sub(1);
-        std::ptr::write_unaligned(p, 0);
+    if len == 0 {
+        return path;
     }
-    p
+    let last = path.add(len - 1);
+    let is_root = (len == 1 && std::ptr::read_unaligned(path) == b'\\')
+        || (len == 3
+            && std::ptr::read_unaligned(path).is_ascii_alphabetic()
+            && std::ptr::read_unaligned(path.add(1)) == b':'
+            && std::ptr::read_unaligned(path.add(2)) == b'\\');
+    if !is_root && std::ptr::read_unaligned(last) == b'\\' {
+        std::ptr::write_unaligned(last, 0);
+    }
+    last
 }
 
 pub unsafe extern "win64" fn PathMatchSpecW(file: LPCWSTR, spec: LPCWSTR) -> BOOL {
@@ -1430,7 +1599,7 @@ pub unsafe extern "win64" fn StrStrIW(first: LPCWSTR, srch: LPCWSTR) -> LPWSTR {
     let hay = from_wide(first);
     let ndl = from_wide(srch);
     if ndl.is_empty() {
-        return first as LPWSTR;
+        return std::ptr::null_mut();
     }
     let h_lo = hay.to_ascii_lowercase();
     let n_lo = ndl.to_ascii_lowercase();
@@ -1449,7 +1618,7 @@ pub unsafe extern "win64" fn StrStrIA(first: LPCSTR, srch: LPCSTR) -> LPSTR {
     let hay = crate::strings::from_ansi(first);
     let ndl = crate::strings::from_ansi(srch);
     if ndl.is_empty() {
-        return first as LPSTR;
+        return std::ptr::null_mut();
     }
     let h_lo = hay.to_ascii_lowercase();
     let n_lo = ndl.to_ascii_lowercase();
@@ -2542,5 +2711,120 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shlwapi_path_and_strstri_conformance() {
+        unsafe {
+            // 1. PathRemoveFileSpecA/W preserves drive/root backslashes and strips bare filenames.
+            let cases: &[(&str, BOOL, &str)] = &[
+                ("C:\\", FALSE, "C:\\"),
+                ("C:", FALSE, "C:"),
+                ("\\", FALSE, "\\"),
+                ("\\\\", FALSE, "\\\\"),
+                ("", FALSE, ""),
+                ("C:\\file.exe", TRUE, "C:\\"),
+                ("C:\\dir\\file.exe", TRUE, "C:\\dir"),
+                ("C:\\dir\\sub\\", TRUE, "C:\\dir\\sub"),
+                ("\\a", TRUE, "\\"),
+                ("\\a\\b", TRUE, "\\a"),
+                ("\\\\server\\share\\file", TRUE, "\\\\server\\share"),
+                ("bare", TRUE, ""),
+            ];
+            for &(inp, expect_ret, expect_out) in cases {
+                let mut a = inp.as_bytes().to_vec();
+                a.push(0);
+                assert_eq!(PathRemoveFileSpecA(a.as_mut_ptr()), expect_ret, "A inp={inp:?}");
+                assert_eq!(crate::strings::from_ansi(a.as_ptr()), expect_out, "A inp={inp:?}");
+
+                let mut w = crate::strings::to_wide_z(inp);
+                assert_eq!(PathRemoveFileSpecW(w.as_mut_ptr()), expect_ret, "W inp={inp:?}");
+                assert_eq!(from_wide(w.as_ptr()), expect_out, "W inp={inp:?}");
+            }
+
+            // 2. PathRemoveBackslashA/W preserves root backslashes and returns last-char / NUL pointer.
+            let mut root_a = b"C:\\\0".to_vec();
+            let p_root = PathRemoveBackslashA(root_a.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(root_a.as_ptr()), "C:\\");
+            assert_eq!(p_root, root_a.as_mut_ptr().add(2));
+
+            let mut dir_a = b"C:\\foo\\\0".to_vec();
+            let p_dir = PathRemoveBackslashA(dir_a.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(dir_a.as_ptr()), "C:\\foo");
+            assert_eq!(p_dir, dir_a.as_mut_ptr().add(6));
+            assert_eq!(*p_dir, 0);
+
+            let mut no_bs = b"C:\\foo\0".to_vec();
+            let p_nobs = PathRemoveBackslashA(no_bs.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(no_bs.as_ptr()), "C:\\foo");
+            assert_eq!(p_nobs, no_bs.as_mut_ptr().add(5));
+            assert_eq!(*p_nobs, b'o');
+
+            let mut root_w = crate::strings::to_wide_z("C:\\");
+            let pw_root = PathRemoveBackslashW(root_w.as_mut_ptr());
+            assert_eq!(from_wide(root_w.as_ptr()), "C:\\");
+            assert_eq!(pw_root, root_w.as_mut_ptr().add(2));
+
+            // 3. PathStripPath preserves trailing-backslash directory name and skips writes on bare names.
+            let mut sp = b"C:\\dir\\\0".to_vec();
+            PathStripPathA(sp.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(sp.as_ptr()), "dir\\");
+            let mut sp_root = b"C:\\\0".to_vec();
+            PathStripPathA(sp_root.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(sp_root.as_ptr()), "C:\\");
+
+            // 4. PathCombineA/W & PathAppendA/W handle NULL/empty, absolute file, root-relative, and "..".
+            let mut dst = [b'X'; 260];
+            assert!(PathCombineA(dst.as_mut_ptr(), std::ptr::null(), std::ptr::null()).is_null());
+            assert_eq!(dst[0], 0);
+
+            assert_eq!(PathCombineA(dst.as_mut_ptr(), b"\0".as_ptr(), b"\0".as_ptr()), dst.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "\\");
+
+            assert_eq!(
+                PathCombineA(dst.as_mut_ptr(), b"C:\\a\\b\0".as_ptr(), b"..\\c\\.\\d\0".as_ptr()),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "C:\\a\\c\\d");
+
+            assert_eq!(
+                PathCombineA(dst.as_mut_ptr(), b"C:\\\0".as_ptr(), b"..\0".as_ptr()),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "C:\\");
+
+            assert_eq!(
+                PathCombineA(dst.as_mut_ptr(), b"C:\\a\\b\0".as_ptr(), b"\\rootrel\0".as_ptr()),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "C:\\rootrel");
+
+            assert_eq!(
+                PathCombineA(dst.as_mut_ptr(), b"C:\\a\\b\0".as_ptr(), b"D:\\abs\\x\0".as_ptr()),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "D:\\abs\\x");
+
+            let too_long = vec![b'a'; 265];
+            let mut too_long_z = too_long;
+            too_long_z.push(0);
+            assert!(PathCombineA(dst.as_mut_ptr(), b"C:\\\0".as_ptr(), too_long_z.as_ptr()).is_null());
+            assert_eq!(dst[0], 0);
+
+            let mut app = [0u8; 260];
+            assert_eq!(PathAppendA(app.as_mut_ptr(), b"foo\0".as_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(app.as_ptr()), "foo");
+            assert_eq!(PathAppendA(app.as_mut_ptr(), b"bar\\..\\baz\0".as_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(app.as_ptr()), "foo\\baz");
+
+            // 5. StrStrIA/W returns NULL for empty search string (Windows shlwapi contract).
+            assert!(StrStrIA(b"Hello\0".as_ptr(), b"\0".as_ptr()).is_null());
+            assert!(StrStrIA(b"\0".as_ptr(), b"\0".as_ptr()).is_null());
+            let hay_w = crate::strings::to_wide_z("HelloWorld");
+            let empty_w = [0u16];
+            let ndl_w = crate::strings::to_wide_z("world");
+            assert!(StrStrIW(hay_w.as_ptr(), empty_w.as_ptr()).is_null());
+            assert_eq!(StrStrIW(hay_w.as_ptr(), ndl_w.as_ptr()), hay_w.as_ptr().add(5) as LPWSTR);
+        }
     }
 }

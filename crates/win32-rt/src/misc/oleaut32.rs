@@ -2,7 +2,10 @@
 
 use std::ffi::c_void;
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+pub static EXTRA_EXPORTS: &[crate::Export] = &[crate::Export {
+    name: "VariantTimeToSystemTime",
+    ptr: crate::Ptr(crate::bridge_entry!(variant_time_to_system_time_impl)),
+}];
 pub static ORDINALS: &[(u16, &str)] = &[
     (2, "SysAllocString"),
     (3, "SysReAllocString"),
@@ -45,13 +48,13 @@ unsafe fn alloc_bstr(src: *const u8, bytes: usize) -> *mut u16 {
     if p.is_null() {
         return std::ptr::null_mut();
     }
-    *(p as *mut u32) = bytes as u32;
+    std::ptr::write_unaligned(p as *mut u32, bytes as u32);
     if !src.is_null() {
         std::ptr::copy_nonoverlapping(src, p.add(4), bytes);
     } else {
         std::ptr::write_bytes(p.add(4), 0, bytes);
     }
-    *(p.add(4 + bytes) as *mut u16) = 0;
+    std::ptr::write_unaligned(p.add(4 + bytes) as *mut u16, 0);
     p.add(4) as *mut u16
 }
 
@@ -76,14 +79,14 @@ pub unsafe extern "win64" fn SysStringLen(b: *const u16) -> u32 {
     if b.is_null() {
         0
     } else {
-        *((b as *const u8).sub(4) as *const u32) / 2
+        std::ptr::read_unaligned((b as *const u8).sub(4) as *const u32) / 2
     }
 }
 pub unsafe extern "win64" fn SysStringByteLen(b: *const u16) -> u32 {
     if b.is_null() {
         0
     } else {
-        *((b as *const u8).sub(4) as *const u32)
+        std::ptr::read_unaligned((b as *const u8).sub(4) as *const u32)
     }
 }
 
@@ -157,6 +160,7 @@ const DISP_E_BADVARTYPE: i32 = 0x8002_0008u32 as i32;
 const DISP_E_OVERFLOW: i32 = 0x8002_000Au32 as i32;
 const DISP_E_ARRAYISLOCKED: i32 = 0x8002_000Du32 as i32;
 const E_OUTOFMEMORY: i32 = 0x8007_000Eu32 as i32;
+const E_UNEXPECTED: i32 = 0x8000_FFFFu32 as i32;
 
 const VT_EMPTY: u16 = 0;
 const VT_NULL: u16 = 1;
@@ -768,14 +772,15 @@ pub unsafe extern "win64" fn VariantChangeTypeEx(
     VariantChangeType(dst, src, flags, vt)
 }
 
-fn vt_elem_size(vt: u16) -> u32 {
+fn vt_elem_size(vt: u16) -> Option<u32> {
     match vt {
-        16 | 17 => 1,
-        2 | 11 | 18 => 2,
-        3 | 4 | 10 | 19 | 22 | 23 => 4,
-        5 | 6 | 7 | 8 | 9 | 13 | 20 | 21 => 8,
-        12 => 24,
-        _ => 8,
+        VT_I1 | VT_UI1 => Some(1),
+        VT_I2 | VT_BOOL | VT_UI2 => Some(2),
+        VT_I4 | VT_R4 | VT_ERROR | VT_UI4 | VT_INT | VT_UINT => Some(4),
+        VT_R8 | VT_CY | VT_DATE | VT_BSTR | VT_DISPATCH | VT_UNKNOWN | VT_I8 | VT_UI8 => Some(8),
+        VT_DECIMAL => Some(16),
+        VT_VARIANT => Some(24),
+        _ => None,
     }
 }
 
@@ -806,7 +811,9 @@ pub unsafe extern "win64" fn SafeArrayCreate(vt: u16, dims: u32, bounds: *const 
     if dims == 0 || dims > 64 || bounds.is_null() {
         return std::ptr::null_mut();
     }
-    let elem_sz = vt_elem_size(vt);
+    let Some(elem_sz) = vt_elem_size(vt) else {
+        return std::ptr::null_mut();
+    };
     let mut total: usize = 1;
     for i in 0..dims as usize {
         let cnt = std::ptr::read_unaligned(bounds.add(i * 8) as *const u32) as usize;
@@ -938,7 +945,10 @@ pub unsafe extern "win64" fn SafeArrayUnlock(psa: *mut u8) -> i32 {
         return crate::types::E_INVALIDARG;
     }
     let locks = std::ptr::read_unaligned(psa.add(8) as *const u32);
-    std::ptr::write_unaligned(psa.add(8) as *mut u32, locks.saturating_sub(1));
+    if locks == 0 {
+        return E_UNEXPECTED;
+    }
+    std::ptr::write_unaligned(psa.add(8) as *mut u32, locks - 1);
     crate::types::S_OK
 }
 
@@ -1171,18 +1181,142 @@ pub unsafe extern "win64" fn SafeArrayCopy(psa: *const u8, out: *mut *mut u8) ->
     crate::types::S_OK
 }
 
-pub unsafe extern "win64" fn SystemTimeToVariantTime(_st: *const u16, out: *mut f64) -> i32 {
-    if !out.is_null() {
-        std::ptr::write_unaligned(out, 0.0);
-    }
-    0
+const OLE_EPOCH_CIVIL_DAYS: i64 = -25_569; // 1899-12-30 relative to 1970-01-01
+const OLE_MIN_DAY: i64 = -657_434; // 0100-01-01
+const OLE_MAX_DAY: i64 = 2_958_465; // 9999-12-31
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
-pub unsafe extern "win64" fn VariantTimeToSystemTime(_vt: f64, st: *mut u16) -> i32 {
-    if !st.is_null() {
-        std::ptr::write_bytes(st, 0, 8);
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
     }
-    0
+}
+
+/// Proleptic Gregorian civil date -> days since 1970-01-01.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Days since 1970-01-01 -> proleptic Gregorian `(year, month, day)`.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    (y, m as u32, d as u32)
+}
+
+pub unsafe extern "win64" fn SystemTimeToVariantTime(st: *const u16, out: *mut f64) -> i32 {
+    if st.is_null() || out.is_null() {
+        return 0;
+    }
+    let raw_year = std::ptr::read_unaligned(st.add(0)) as i64;
+    let month = std::ptr::read_unaligned(st.add(1)) as u32;
+    let day = std::ptr::read_unaligned(st.add(3)) as u32;
+    let hour = std::ptr::read_unaligned(st.add(4)) as u32;
+    let minute = std::ptr::read_unaligned(st.add(5)) as u32;
+    let second = std::ptr::read_unaligned(st.add(6)) as u32;
+
+    if raw_year > 9999 || !(1..=12).contains(&month) || hour >= 24 || minute >= 60 || second >= 60 {
+        return 0;
+    }
+    // Windows 10 1903+ Y2K two-digit year window: 0..=49 -> 2000..=2049, 50..=99 -> 1950..=1999.
+    let year = if raw_year <= 49 {
+        2000 + raw_year
+    } else if raw_year < 100 {
+        1900 + raw_year
+    } else {
+        raw_year
+    };
+    let max_day = days_in_month(year, month);
+    if day > max_day {
+        return 0;
+    }
+    // Day == 0 rolls back one calendar day from the 1st of the month.
+    let civil_days = if day == 0 {
+        days_from_civil(year, month, 1) - 1
+    } else {
+        days_from_civil(year, month, day)
+    };
+    let day_offset = civil_days - OLE_EPOCH_CIVIL_DAYS;
+    if !(OLE_MIN_DAY..=OLE_MAX_DAY).contains(&day_offset) {
+        return 0;
+    }
+    let frac = (hour * 3600 + minute * 60 + second) as f64 / 86_400.0;
+    let vt = if day_offset >= 0 {
+        day_offset as f64 + frac
+    } else {
+        day_offset as f64 - frac
+    };
+    std::ptr::write_unaligned(out, vt);
+    1
+}
+
+crate::win64_bridge!(fn variant_time_to_system_time_impl(f64, *mut u16) -> i32);
+
+/// Bridged via `EXTRA_EXPORTS` + `win64_bridge!` so ARM64 reads `vt` from Win64 XMM0
+/// and `st` from Win64 RDX.
+unsafe extern "win64" fn variant_time_to_system_time_impl(vt: f64, st: *mut u16) -> i32 {
+    if st.is_null() || !vt.is_finite() {
+        return 0;
+    }
+    let mut day_offset = vt.trunc() as i64;
+    if !(OLE_MIN_DAY..=OLE_MAX_DAY).contains(&day_offset) {
+        return 0;
+    }
+    let frac = (vt - vt.trunc()).abs();
+    // Round at millisecond precision so IEEE-754 noise does not under-count exact seconds
+    // while sub-second fractions like .999999 stay on 23:59:59.
+    let total_ms = (frac * 86_400_000.0 + 0.5).floor() as i64;
+    let mut total_secs = total_ms / 1000;
+    if total_secs >= 86_400 {
+        total_secs -= 86_400;
+        day_offset += 1;
+        if day_offset > OLE_MAX_DAY {
+            return 0;
+        }
+    }
+    let civil_days = day_offset + OLE_EPOCH_CIVIL_DAYS;
+    let (year, month, day) = civil_from_days(civil_days);
+    let dow = (civil_days + 4).rem_euclid(7) as u16;
+    let hour = (total_secs / 3600) as u16;
+    let minute = ((total_secs % 3600) / 60) as u16;
+    let second = (total_secs % 60) as u16;
+
+    std::ptr::write_unaligned(st.add(0), year as u16);
+    std::ptr::write_unaligned(st.add(1), month as u16);
+    std::ptr::write_unaligned(st.add(2), dow);
+    std::ptr::write_unaligned(st.add(3), day as u16);
+    std::ptr::write_unaligned(st.add(4), hour);
+    std::ptr::write_unaligned(st.add(5), minute);
+    std::ptr::write_unaligned(st.add(6), second);
+    std::ptr::write_unaligned(st.add(7), 0u16);
+    1
 }
 
 #[cfg(test)]
@@ -1800,6 +1934,84 @@ mod tests {
             crate::misc::ole32::CoUninitialize();
             assert_eq!(obj1.refs.load(Ordering::Acquire), 1);
             assert_eq!(GetErrorInfo(0, odd_out), crate::types::S_FALSE);
+        }
+    }
+
+    #[test]
+    fn bstr_odd_byte_len_safearray_validation_and_variant_time() {
+        unsafe {
+            // 1. Odd-byte-length BSTR must not trigger unaligned write UB and reports exact byte/char lens.
+            let b = SysAllocStringByteLen(b"abc".as_ptr(), 3);
+            assert!(!b.is_null());
+            assert_eq!(SysStringByteLen(b), 3);
+            assert_eq!(SysStringLen(b), 1);
+            assert_eq!(std::slice::from_raw_parts(b as *const u8, 5), &[b'a', b'b', b'c', 0, 0]);
+            SysFreeString(b);
+
+            // 2. SafeArrayCreate rejects invalid VARTYPEs, sizes VT_DECIMAL as 16 bytes,
+            //    and SafeArrayUnlock on unlocked array returns E_UNEXPECTED.
+            let mut bound = [0u8; 8];
+            (bound.as_mut_ptr() as *mut u32).write_unaligned(2);
+            (bound.as_mut_ptr().add(4) as *mut i32).write_unaligned(0);
+            assert!(SafeArrayCreate(u16::MAX, 1, bound.as_ptr()).is_null());
+            assert!(SafeArrayCreate(VT_EMPTY, 1, bound.as_ptr()).is_null());
+            assert!(SafeArrayCreate(VT_NULL, 1, bound.as_ptr()).is_null());
+
+            let dec_sa = SafeArrayCreate(VT_DECIMAL, 1, bound.as_ptr());
+            assert!(!dec_sa.is_null());
+            assert_eq!(SafeArrayGetElemsize(dec_sa), 16);
+            assert_eq!(SafeArrayUnlock(dec_sa), E_UNEXPECTED);
+            assert_eq!(SafeArrayLock(dec_sa), crate::types::S_OK);
+            assert_eq!(SafeArrayDestroy(dec_sa), DISP_E_ARRAYISLOCKED);
+            assert_eq!(SafeArrayUnlock(dec_sa), crate::types::S_OK);
+            assert_eq!(SafeArrayUnlock(dec_sa), E_UNEXPECTED);
+            assert_eq!(SafeArrayDestroy(dec_sa), crate::types::S_OK);
+
+            // 3. SystemTimeToVariantTime & VariantTimeToSystemTime (positive, negative, Y2K, bounds).
+            let mut dt = 0.0f64;
+            // 1980-01-01 00:00:00 -> 29221.0
+            let st_1980: [u16; 8] = [1980, 1, 0, 1, 0, 0, 0, 0];
+            assert_eq!(SystemTimeToVariantTime(st_1980.as_ptr(), &mut dt), 1);
+            assert_eq!(dt, 29_221.0);
+
+            // 1899-12-29 06:00:00 -> -1.25 (negative OLE DATE fractional sign convention)
+            let st_neg: [u16; 8] = [1899, 12, 0, 29, 6, 0, 0, 0];
+            assert_eq!(SystemTimeToVariantTime(st_neg.as_ptr(), &mut dt), 1);
+            assert!((dt - (-1.25)).abs() < 1e-12);
+
+            let mut out_st = [0u16; 8];
+            assert_eq!(variant_time_to_system_time_impl(-1.25, out_st.as_mut_ptr()), 1);
+            assert_eq!(out_st, [1899, 12, 5, 29, 6, 0, 0, 0]); // Friday
+
+            // 9999-12-31 23:59:59 from 2958465.999999
+            assert_eq!(variant_time_to_system_time_impl(2_958_465.999_999, out_st.as_mut_ptr()), 1);
+            assert_eq!(out_st, [9999, 12, 5, 31, 23, 59, 59, 0]);
+
+            // Two-digit Y2K window (1903+): 0 -> 2000-01-01 (36526.0), 50 -> 1950-01-01 (18264.0)
+            let st_y0: [u16; 8] = [0, 1, 0, 1, 0, 0, 0, 0];
+            assert_eq!(SystemTimeToVariantTime(st_y0.as_ptr(), &mut dt), 1);
+            assert_eq!(dt, 36_526.0);
+            let st_y50: [u16; 8] = [50, 1, 0, 1, 0, 0, 0, 0];
+            assert_eq!(SystemTimeToVariantTime(st_y50.as_ptr(), &mut dt), 1);
+            assert_eq!(dt, 18_264.0);
+
+            // Invalid month/day/year and out-of-range dates fail cleanly.
+            let bad_month: [u16; 8] = [2024, 13, 0, 1, 0, 0, 0, 0];
+            assert_eq!(SystemTimeToVariantTime(bad_month.as_ptr(), &mut dt), 0);
+            let bad_leap: [u16; 8] = [1900, 2, 0, 29, 0, 0, 0, 0];
+            assert_eq!(SystemTimeToVariantTime(bad_leap.as_ptr(), &mut dt), 0);
+            assert_eq!(variant_time_to_system_time_impl(f64::NAN, out_st.as_mut_ptr()), 0);
+            assert_eq!(variant_time_to_system_time_impl(3_000_000.0, out_st.as_mut_ptr()), 0);
+
+            // Export lookup + ordinal #185 resolve to the bridged entry.
+            assert_eq!(
+                crate::lookup("oleaut32.dll", "VariantTimeToSystemTime"),
+                Some(crate::bridge_entry!(variant_time_to_system_time_impl))
+            );
+            assert_eq!(
+                crate::lookup_ordinal("oleaut32.dll", 185),
+                Some(crate::bridge_entry!(variant_time_to_system_time_impl))
+            );
         }
     }
 }

@@ -18,6 +18,8 @@ const REGDB_E_CLASSNOTREG: HRESULT = 0x8004_0154u32 as i32;
 const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as i32;
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 const CO_E_CLASSSTRING: HRESULT = 0x8004_01F3u32 as i32;
+const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const CLSCTX_INPROC_SERVER: u32 = 0x1;
 const STG_E_INVALIDFUNCTION: HRESULT = 0x8003_0001u32 as i32;
 const STG_E_INVALIDPOINTER: HRESULT = 0x8003_0009u32 as i32;
@@ -77,8 +79,21 @@ const CLSID_MMDEVICEENUMERATOR_BYTES: [u8; 16] = [
     0x95, 0x03, 0xDE, 0xBC, 0x2F, 0xE5, 0x7C, 0x46, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E,
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ComApartment {
+    Sta,
+    Mta,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ComThreadState {
+    com_refs: u32,
+    ole_refs: u32,
+    apartment: Option<ComApartment>,
+}
+
 thread_local! {
-    static COM_INIT: Cell<u32> = const { Cell::new(0) };
+    static COM_INIT: Cell<ComThreadState> = const { Cell::new(ComThreadState { com_refs: 0, ole_refs: 0, apartment: None }) };
 }
 
 fn register_vtable_ptrs(ptrs: &[usize]) {
@@ -181,27 +196,40 @@ pub unsafe extern "win64" fn CoCreateGuid(g: *mut u8) -> HRESULT {
     S_OK
 }
 
-fn com_init() -> HRESULT {
+fn com_init_apartment(want: ComApartment) -> HRESULT {
     COM_INIT.with(|c| {
-        let n = c.get();
-        c.set(n + 1);
-        if n == 0 {
+        let mut st = c.get();
+        if st.com_refs == 0 {
+            st.com_refs = 1;
+            st.apartment = Some(want);
+            c.set(st);
             S_OK
-        } else {
+        } else if st.apartment == Some(want) {
+            st.com_refs = st.com_refs.saturating_add(1);
+            c.set(st);
             S_FALSE
+        } else {
+            RPC_E_CHANGED_MODE
         }
     })
 }
 
 fn com_uninit() {
     let reached_zero = COM_INIT.with(|c| {
-        let cur = c.get();
-        if cur == 0 {
+        let mut st = c.get();
+        if st.com_refs == 0 {
             false
         } else {
-            let next = cur - 1;
-            c.set(next);
-            next == 0
+            st.com_refs -= 1;
+            if st.com_refs == 0 {
+                st.apartment = None;
+                st.ole_refs = 0;
+                c.set(st);
+                true
+            } else {
+                c.set(st);
+                false
+            }
         }
     });
     if reached_zero {
@@ -209,24 +237,61 @@ fn com_uninit() {
     }
 }
 
-pub unsafe extern "win64" fn CoInitialize(_r: *mut c_void) -> HRESULT {
-    com_init()
+pub unsafe extern "win64" fn CoInitialize(r: *mut c_void) -> HRESULT {
+    CoInitializeEx(r, COINIT_APARTMENTTHREADED)
 }
 
-pub unsafe extern "win64" fn CoInitializeEx(_r: *mut c_void, _model: u32) -> HRESULT {
-    com_init()
+pub unsafe extern "win64" fn CoInitializeEx(r: *mut c_void, model: u32) -> HRESULT {
+    if !r.is_null() {
+        return E_INVALIDARG;
+    }
+    let want = if (model & COINIT_APARTMENTTHREADED) != 0 {
+        ComApartment::Sta
+    } else {
+        ComApartment::Mta
+    };
+    com_init_apartment(want)
 }
 
 pub unsafe extern "win64" fn CoUninitialize() {
     com_uninit()
 }
 
-pub unsafe extern "win64" fn OleInitialize(_r: *mut c_void) -> HRESULT {
-    com_init()
+pub unsafe extern "win64" fn OleInitialize(r: *mut c_void) -> HRESULT {
+    if !r.is_null() {
+        return E_INVALIDARG;
+    }
+    let hr = com_init_apartment(ComApartment::Sta);
+    if hr < 0 {
+        return hr;
+    }
+    COM_INIT.with(|c| {
+        let mut st = c.get();
+        let prev_ole = st.ole_refs;
+        st.ole_refs = prev_ole.saturating_add(1);
+        c.set(st);
+        if prev_ole == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    })
 }
 
 pub unsafe extern "win64" fn OleUninitialize() {
-    com_uninit()
+    let should_uninit = COM_INIT.with(|c| {
+        let mut st = c.get();
+        if st.ole_refs == 0 {
+            false
+        } else {
+            st.ole_refs -= 1;
+            c.set(st);
+            true
+        }
+    });
+    if should_uninit {
+        com_uninit();
+    }
 }
 
 /// Dynamic COM class factory registered by middleware or game targets.
@@ -1008,6 +1073,10 @@ pub unsafe extern "win64" fn CoTaskMemAlloc(n: usize) -> *mut c_void {
 pub unsafe extern "win64" fn CoTaskMemRealloc(p: *mut c_void, n: usize) -> *mut c_void {
     if p.is_null() {
         return crate::heap::alloc(n, false);
+    }
+    if n == 0 {
+        crate::heap::free(p);
+        return std::ptr::null_mut();
     }
     crate::heap::realloc(p, n, false, false)
 }
@@ -4160,8 +4229,12 @@ unsafe fn create_uri_factory(riid: *const crate::com::Guid, out: *mut *mut c_voi
     hr
 }
 
-pub unsafe extern "win64" fn RoInitialize(_init_type: u32) -> HRESULT {
-    com_init()
+pub unsafe extern "win64" fn RoInitialize(init_type: u32) -> HRESULT {
+    match init_type {
+        0 => com_init_apartment(ComApartment::Sta), // RO_INIT_SINGLETHREADED
+        1 => com_init_apartment(ComApartment::Mta), // RO_INIT_MULTITHREADED
+        _ => E_INVALIDARG,
+    }
 }
 
 pub unsafe extern "win64" fn RoUninitialize() {
@@ -6181,6 +6254,58 @@ mod tests {
             std::ptr::write_unaligned(bad.as_mut_ptr() as *mut u16, 0x0555);
             assert_eq!(PropVariantCopy(dst, bad.as_ptr()), STG_E_INVALIDPARAMETER);
             assert_eq!(std::ptr::read_unaligned(dst as *const u16), 0);
+        }
+    }
+
+    #[test]
+    fn com_apartment_mode_ole_refcount_and_cotaskmem_realloc_zero() {
+        // Run apartment checks on a dedicated thread so TLS state starts clean.
+        std::thread::spawn(|| unsafe {
+            // Non-NULL pvReserved fails with E_INVALIDARG.
+            assert_eq!(CoInitializeEx(1usize as *mut c_void, 0), E_INVALIDARG);
+            assert_eq!(OleInitialize(1usize as *mut c_void), E_INVALIDARG);
+
+            // Init as MTA -> repeat MTA returns S_FALSE, STA / OleInitialize returns RPC_E_CHANGED_MODE.
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), 0), S_OK);
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), 0), S_FALSE);
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED), RPC_E_CHANGED_MODE);
+            assert_eq!(CoInitialize(std::ptr::null_mut()), RPC_E_CHANGED_MODE);
+            assert_eq!(OleInitialize(std::ptr::null_mut()), RPC_E_CHANGED_MODE);
+
+            // Unmatched OleUninitialize must not tear down COM refcount.
+            OleUninitialize();
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED), RPC_E_CHANGED_MODE);
+
+            // Balance the two MTA inits -> apartment clears, allowing STA next.
+            CoUninitialize();
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED), RPC_E_CHANGED_MODE);
+            CoUninitialize();
+
+            // Now initialize as STA, then OleInitialize -> first OleInitialize returns S_OK, second S_FALSE.
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED), S_OK);
+            assert_eq!(OleInitialize(std::ptr::null_mut()), S_OK);
+            assert_eq!(OleInitialize(std::ptr::null_mut()), S_FALSE);
+            // Extra OleUninitialize calls stop at ole_refs==0 and leave CoInitialize STA intact.
+            OleUninitialize();
+            OleUninitialize();
+            OleUninitialize();
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), 0), RPC_E_CHANGED_MODE);
+            CoUninitialize();
+            // After final CoUninitialize, switching back to MTA succeeds with S_OK.
+            assert_eq!(CoInitializeEx(std::ptr::null_mut(), 0), S_OK);
+            CoUninitialize();
+        })
+        .join()
+        .unwrap();
+
+        unsafe {
+            // CoTaskMemRealloc(p, 0) frees p and returns NULL; CoTaskMemRealloc(NULL, 0) allocates.
+            let p = CoTaskMemAlloc(64);
+            assert!(!p.is_null());
+            assert!(CoTaskMemRealloc(p, 0).is_null());
+            let z = CoTaskMemRealloc(std::ptr::null_mut(), 0);
+            assert!(!z.is_null());
+            CoTaskMemFree(z);
         }
     }
 }
