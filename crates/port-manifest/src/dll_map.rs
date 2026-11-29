@@ -299,6 +299,9 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "wmvcore2.dll" {
         return "wmvcore.dll".into();
     }
+    if n == "bcp47mrm.dll" {
+        return "bcp47langs.dll".into();
+    }
     n
 }
 
@@ -797,6 +800,7 @@ mod tests {
         assert_eq!(canonical_dll("iprop.dll"), "ole32.dll");
         assert_eq!(canonical_dll("ext-ms-win-profapi-basicprofile-l1-1-0.dll"), "profapi.dll");
         assert_eq!(canonical_dll("ext-ms-win-profapi-appcontainer-l1-1-0.dll"), "profapi.dll");
+        assert_eq!(canonical_dll("bcp47mrm.dll"), "bcp47langs.dll");
 
         // DLLs that MUST keep their own names
         for own in [
@@ -943,6 +947,18 @@ mod tests {
             "ntdsapi.dll",
             "mprapi.dll",
             "srvsvc.dll",
+            "coremessaging.dll",
+            "bcp47langs.dll",
+            "gamingtcui.dll",
+            "gameux.dll",
+            "cryptowinrt.dll",
+            "appxdeploymentclient.dll",
+            "capabilityaccessmanagerclient.dll",
+            "dataexchange.dll",
+            "geolocation.dll",
+            "hvsimanagementapi.dll",
+            "wpnapps.dll",
+            "wpc.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }

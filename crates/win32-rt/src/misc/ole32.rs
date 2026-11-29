@@ -425,6 +425,8 @@ unsafe fn try_builtin_dll_get_class_object(
         super::adsldp::DllGetClassObject,
         super::dsquery::DllGetClassObject,
         super::dsuiext::DllGetClassObject,
+        super::gameux::DllGetClassObject,
+        super::wpc::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -4549,6 +4551,55 @@ pub unsafe extern "win64" fn RoGetActivationFactory(
             return qhr;
         }
     }
+    type WinRtFactoryServer = unsafe extern "win64" fn(usize, *mut *mut c_void) -> HRESULT;
+    let combase_server: Option<WinRtFactoryServer> = match class_name.as_str() {
+        "Windows.System.DispatcherQueueController" | "Windows.System.DispatcherQueue" => {
+            Some(super::coremessaging::DllGetActivationFactory)
+        }
+        "Windows.Security.Cryptography.CryptographicBuffer"
+        | "Windows.Security.Cryptography.Core.HashAlgorithmProvider"
+        | "Windows.Security.Cryptography.Core.HashAlgorithmNames"
+        | "Windows.Security.Credentials.KeyCredentialManager" => {
+            Some(super::cryptowinrt::DllGetActivationFactory)
+        }
+        "Windows.Management.Deployment.PackageManager" => {
+            Some(super::appxdeploymentclient::DllGetActivationFactory)
+        }
+        "Windows.Security.Authorization.AppCapabilityAccess.AppCapability" => {
+            Some(super::capabilityaccessmanagerclient::DllGetActivationFactory)
+        }
+        "Windows.ApplicationModel.DataTransfer.DragDrop.Core.CoreDragDropManager" => {
+            Some(super::dataexchange::DllGetActivationFactory)
+        }
+        "Windows.Devices.Geolocation.Geolocator" => {
+            Some(super::geolocation::DllGetActivationFactory)
+        }
+        "Windows.Security.Isolation.IsolatedWindowsEnvironmentHost" => {
+            Some(super::hvsimanagementapi::DllGetActivationFactory)
+        }
+        "Windows.UI.Notifications.ToastNotificationManager"
+        | "Windows.UI.Notifications.ToastNotification" => {
+            Some(super::wpnapps::DllGetActivationFactory)
+        }
+        _ => None,
+    };
+    if let Some(get_af) = combase_server {
+        let cb_hstr = match super::combase::rust_to_hstring(&class_name) {
+            Ok(h) => h,
+            Err(hr) => return hr,
+        };
+        let mut act_factory: *mut c_void = std::ptr::null_mut();
+        let hr = get_af(cb_hstr, &mut act_factory);
+        let _ = super::combase::WindowsDeleteString(cb_hstr);
+        if hr != CLASS_E_CLASSNOTAVAILABLE {
+            if hr < 0 || act_factory.is_null() {
+                return if hr < 0 { hr } else { REGDB_E_CLASSNOTREG };
+            }
+            let qhr = com_call_qi(act_factory, iid, factory);
+            com_call_release(act_factory);
+            return qhr;
+        }
+    }
     match class_name.as_str() {
         "Windows.Foundation.PropertyValue" => {
             create_property_value_factory(iid as *const crate::com::Guid, factory)
@@ -7149,6 +7200,88 @@ mod tests {
                 assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
                 assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
                 com_call_release(cf);
+            }
+        }
+    }
+
+    #[test]
+    fn wave3_win10_modern_shell_com_and_winrt() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_GameExplorer", crate::com::guid("9a5ea990-3034-4d6f-9128-01f3c61022bc").to_bytes()),
+                ("CLSID_GameStatistics", crate::com::guid("dbc85a2c-c0dc-4961-b6e2-d28b62c11ad4").to_bytes()),
+                ("CLSID_WindowsParentalControls", crate::com::guid("e77cc89b-7401-4c04-8ced-149db35add04").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+
+            let iid_af = crate::com::IID_IActivationFactory.to_bytes();
+            for class_name in [
+                "Windows.System.DispatcherQueueController",
+                "Windows.System.DispatcherQueue",
+                "Windows.Security.Cryptography.CryptographicBuffer",
+                "Windows.Security.Cryptography.Core.HashAlgorithmProvider",
+                "Windows.Security.Cryptography.Core.HashAlgorithmNames",
+                "Windows.Security.Credentials.KeyCredentialManager",
+                "Windows.Management.Deployment.PackageManager",
+                "Windows.Security.Authorization.AppCapabilityAccess.AppCapability",
+                "Windows.ApplicationModel.DataTransfer.DragDrop.Core.CoreDragDropManager",
+                "Windows.Devices.Geolocation.Geolocator",
+                "Windows.Security.Isolation.IsolatedWindowsEnvironmentHost",
+                "Windows.UI.Notifications.ToastNotificationManager",
+                "Windows.UI.Notifications.ToastNotification",
+            ] {
+                let units: Vec<u16> = class_name.encode_utf16().collect();
+                let mut hstr: usize = 0;
+                assert_eq!(WindowsCreateString(units.as_ptr(), units.len() as u32, &mut hstr), S_OK);
+                let mut fac: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    RoGetActivationFactory(hstr, iid_af.as_ptr(), &mut fac),
+                    S_OK,
+                    "ole32::RoGetActivationFactory({class_name}) failed"
+                );
+                assert!(!fac.is_null());
+                com_call_release(fac);
+                let _ = WindowsDeleteString(hstr);
+
+                let mut chstr: usize = 0;
+                assert_eq!(
+                    crate::misc::combase::WindowsCreateString(units.as_ptr(), units.len() as u32, &mut chstr),
+                    S_OK
+                );
+                let mut cfac: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    crate::misc::combase::RoGetActivationFactory(chstr, iid_af.as_ptr(), &mut cfac),
+                    S_OK,
+                    "combase::RoGetActivationFactory({class_name}) failed"
+                );
+                assert!(!cfac.is_null());
+                com_call_release(cfac);
+                let _ = crate::misc::combase::WindowsDeleteString(chstr);
             }
         }
     }
