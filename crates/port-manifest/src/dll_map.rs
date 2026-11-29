@@ -310,6 +310,18 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "bcp47mrm.dll" {
         return "bcp47langs.dll".into();
     }
+    if n == "icuin.dll" || n == "icuuc.dll" {
+        return "icu.dll".into();
+    }
+    if n == "odbccu32.dll" {
+        return "odbc32.dll".into();
+    }
+    if n == "sqlite3.dll" {
+        return "winsqlite3.dll".into();
+    }
+    if n == "msado28.dll" || n == "msado60.dll" {
+        return "msado15.dll".into();
+    }
     n
 }
 
@@ -813,6 +825,12 @@ mod tests {
         assert_eq!(canonical_dll("rsabase.dll"), "rsaenh.dll");
         assert_eq!(canonical_dll("softpub.dll"), "wintrust.dll");
         assert_eq!(canonical_dll("mscat32.dll"), "wintrust.dll");
+        assert_eq!(canonical_dll("icuin.dll"), "icu.dll");
+        assert_eq!(canonical_dll("icuuc.dll"), "icu.dll");
+        assert_eq!(canonical_dll("odbccu32.dll"), "odbc32.dll");
+        assert_eq!(canonical_dll("sqlite3.dll"), "winsqlite3.dll");
+        assert_eq!(canonical_dll("msado28.dll"), "msado15.dll");
+        assert_eq!(canonical_dll("msado60.dll"), "msado15.dll");
 
         // DLLs that MUST keep their own names
         for own in [
@@ -989,6 +1007,16 @@ mod tests {
             "cryptext.dll",
             "msisip.dll",
             "initpki.dll",
+            "icu.dll",
+            "winsqlite3.dll",
+            "msi.dll",
+            "odbc32.dll",
+            "odbccp32.dll",
+            "odbcbcp.dll",
+            "esent.dll",
+            "msado15.dll",
+            "msdaps.dll",
+            "msdasql.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }

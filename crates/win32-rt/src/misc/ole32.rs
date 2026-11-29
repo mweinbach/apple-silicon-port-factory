@@ -427,6 +427,10 @@ unsafe fn try_builtin_dll_get_class_object(
         super::dsuiext::DllGetClassObject,
         super::gameux::DllGetClassObject,
         super::wpc::DllGetClassObject,
+        super::msi::DllGetClassObject,
+        super::msado15::DllGetClassObject,
+        super::msdaps::DllGetClassObject,
+        super::msdasql::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
         let hr = get_co(&clsid_g, &iid_g, out);
@@ -7283,6 +7287,66 @@ mod tests {
                 com_call_release(cfac);
                 let _ = crate::misc::combase::WindowsDeleteString(chstr);
             }
+        }
+    }
+
+    #[test]
+    fn wave3_icu_sqlite_msi_odbc_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_MsiInstaller", crate::com::guid("000C1090-0000-0000-C000-000000000046").to_bytes()),
+                ("CLSID_Command", crate::com::guid("00000507-0000-0010-8000-00AA006D2EA4").to_bytes()),
+                ("CLSID_Connection", crate::com::guid("00000514-0000-0010-8000-00AA006D2EA4").to_bytes()),
+                ("CLSID_Recordset", crate::com::guid("00000535-0000-0010-8000-00AA006D2EA4").to_bytes()),
+                ("CLSID_Stream", crate::com::guid("00000566-0000-0010-8000-00AA006D2EA4").to_bytes()),
+                ("CLSID_wine_row_server", crate::com::guid("38248178-CF6D-11DE-ABE5-000C2916D865").to_bytes()),
+                ("CLSID_wine_row_proxy", crate::com::guid("38248179-CF6D-11DE-ABE5-000C2916D865").to_bytes()),
+                ("CLSID_wine_rowset_server", crate::com::guid("3824817A-CF6D-11DE-ABE5-000C2916D865").to_bytes()),
+                ("CLSID_wine_rowset_proxy", crate::com::guid("3824817B-CF6D-11DE-ABE5-000C2916D865").to_bytes()),
+                ("CLSID_MSDASQL", crate::com::guid("C8B522CB-5CF3-11CE-ADE5-00AA0044773D").to_bytes()),
+                ("CLSID_MSDASQL_ENUMERATOR", crate::com::guid("C8B522CD-5CF3-11CE-ADE5-00AA0044773D").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+
+            // CLSID_PSFactoryBuffer exposes IPSFactoryBuffer via CoGetClassObject.
+            let clsid_psf = crate::com::guid("06210E88-01F5-11D1-B512-0080C781C384").to_bytes();
+            let iid_psf = crate::com::guid("D5F569D0-593B-101A-B569-08002B2DBF7A").to_bytes();
+            let mut psf: *mut c_void = std::ptr::null_mut();
+            let hr_psf = CoGetClassObject(
+                clsid_psf.as_ptr(),
+                CLSCTX_INPROC_SERVER,
+                std::ptr::null_mut(),
+                iid_psf.as_ptr(),
+                &mut psf,
+            );
+            assert_eq!(hr_psf, S_OK, "CoGetClassObject(CLSID_PSFactoryBuffer) failed: 0x{:08x}", hr_psf as u32);
+            assert!(!psf.is_null());
+            com_call_release(psf);
         }
     }
 }
