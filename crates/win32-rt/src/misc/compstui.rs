@@ -78,9 +78,18 @@ pub struct PSPINFO {
     pub pfnComPropSheet: *const c_void,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CPSUIDATABLOCK {
+    pub cbData: u32,
+    pub pbData: *mut u8,
+}
+
 const _: () = assert!(std::mem::size_of::<PROPSHEETUI_INFO>() == 48);
 const _: () = assert!(std::mem::size_of::<PROPSHEETUI_INFO_HEADER>() == 40);
 const _: () = assert!(std::mem::size_of::<PSPINFO>() == 32);
+const _: () = assert!(std::mem::size_of::<CPSUIDATABLOCK>() == 16);
+const _: () = assert!(std::mem::offset_of!(CPSUIDATABLOCK, pbData) == 8);
 
 #[derive(Clone)]
 struct ChildFunc {
@@ -341,39 +350,48 @@ unsafe extern "win64" fn cps_callback(
             cap as isize
         }
         CPSFUNC_LOAD_CPSUI_STRINGW => {
-            if lparam1 == 0 || lparam2 <= 0 {
+            if lparam1 == 0 {
                 return 0;
             }
-            let str_id = (lparam2 as u64 >> 32) as u32;
-            let cap = (lparam2 as u32) as usize;
-            let id = if str_id != 0 { str_id } else { lparam2 as u32 };
-            let Some(s) = cpsui_string(id) else {
+            // lParam2 is MAKELONG(cchBuf, StringID); HIWORD >= 0x8000 (64700..64766)
+            // may arrive sign-extended in 64-bit LPARAM, so mask as u32 first.
+            let packed = lparam2 as u32;
+            let cap = (packed & 0xFFFF) as usize;
+            let str_id = (packed >> 16) & 0xFFFF;
+            if cap == 0 || str_id == 0 {
+                return 0;
+            }
+            let Some(s) = cpsui_string(str_id) else {
                 return 0;
             };
-            write_wide_z(lparam1 as LPWSTR, cap.max(1), s) as isize
+            write_wide_z(lparam1 as LPWSTR, cap, s) as isize
         }
         CPSFUNC_LOAD_CPSUI_STRINGA => {
-            if lparam1 == 0 || lparam2 <= 0 {
+            if lparam1 == 0 {
                 return 0;
             }
-            let str_id = (lparam2 as u64 >> 32) as u32;
-            let cap = (lparam2 as u32) as usize;
-            let id = if str_id != 0 { str_id } else { lparam2 as u32 };
-            let Some(s) = cpsui_string(id) else {
+            let packed = lparam2 as u32;
+            let cap = (packed & 0xFFFF) as usize;
+            let str_id = (packed >> 16) & 0xFFFF;
+            if cap == 0 || str_id == 0 {
+                return 0;
+            }
+            let Some(s) = cpsui_string(str_id) else {
                 return 0;
             };
-            write_ansi_z(lparam1 as LPSTR, cap.max(1), s) as isize
+            write_ansi_z(lparam1 as LPSTR, cap, s) as isize
         }
         CPSFUNC_SET_DATABLOCK => {
             if lparam1 == 0 || lparam2 == 0 {
                 return 0;
             }
-            let cb = std::ptr::read_unaligned((lparam1 as *const u8).add(0) as *const u32) as usize;
+            let block = std::ptr::read_unaligned(lparam1 as *const CPSUIDATABLOCK);
+            let cb = block.cbData as usize;
             let id = lparam2 as u32;
-            if cb == 0 {
+            if cb == 0 || block.pbData.is_null() {
                 return 0;
             }
-            let data = std::slice::from_raw_parts(lparam1 as *const u8, cb).to_vec();
+            let data = std::slice::from_raw_parts(block.pbData as *const u8, cb).to_vec();
             let mut g = global().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(CpsHandleEntry::PropSheet(ps)) = g.handles.get_mut(&sheet_id) {
                 ps.datablocks.insert(id, data);
@@ -385,14 +403,18 @@ unsafe extern "win64" fn cps_callback(
             if lparam1 == 0 || lparam2 == 0 {
                 return 0;
             }
+            let block = std::ptr::read_unaligned(lparam1 as *const CPSUIDATABLOCK);
+            if block.pbData.is_null() {
+                return 0;
+            }
             let id = lparam2 as u32;
             let g = global().lock().unwrap_or_else(|e| e.into_inner());
             if let Some(CpsHandleEntry::PropSheet(ps)) = g.handles.get(&sheet_id) {
                 if let Some(data) = ps.datablocks.get(&id) {
-                    let cap = std::ptr::read_unaligned(lparam1 as *const u32) as usize;
+                    let cap = block.cbData as usize;
                     let n = cap.min(data.len());
                     if n > 0 {
-                        std::ptr::copy_nonoverlapping(data.as_ptr(), lparam1 as *mut u8, n);
+                        std::ptr::copy_nonoverlapping(data.as_ptr(), block.pbData, n);
                     }
                     return n as isize;
                 }
@@ -611,6 +633,98 @@ mod tests {
             assert_eq!(out_pages[0] as usize, 0x7777);
             assert_eq!(cps_callback(sheet, CPSFUNC_DELETE_HCOMPROPSHEET, p1, 0), 1);
             assert_eq!(cps_callback(sheet, CPSFUNC_GET_PAGECOUNT, 0, 0), 0);
+            free_handle(sheet as usize);
+        }
+    }
+
+    #[test]
+    fn compstui_load_string_makelong_and_datablock_struct() {
+        unsafe {
+            let sheet = alloc_handle(CpsHandleEntry::PropSheet(PropSheetState {
+                pages: Vec::new(),
+                funcs: Vec::new(),
+                start_page: 0,
+                result: 0,
+                datablocks: HashMap::new(),
+            })) as HANDLE;
+
+            // MAKELONG(cchBuf, StringID) where HIWORD >= 0x8000 (64700 = "Setup")
+            // arrives sign-extended as a negative LPARAM on Win64.
+            let lparam_w = ((64700u32 << 16) | 32u32) as i32 as isize;
+            assert!(lparam_w < 0);
+            let mut wbuf = [0u16; 32];
+            let nw = cps_callback(sheet, CPSFUNC_LOAD_CPSUI_STRINGW, wbuf.as_mut_ptr() as isize, lparam_w);
+            assert_eq!(nw, 5);
+            assert_eq!(crate::strings::read_wide_z(wbuf.as_ptr(), wbuf.len()), "Setup");
+
+            let lparam_a = ((64764u32 << 16) | 16u32) as i32 as isize;
+            let mut abuf = [0u8; 16];
+            let na = cps_callback(sheet, CPSFUNC_LOAD_CPSUI_STRINGA, abuf.as_mut_ptr() as isize, lparam_a);
+            assert_eq!(na, 5);
+            assert_eq!(&abuf[..6], b"Color\0");
+
+            // Zero-capacity buffer must return 0 and MUST NOT write a NUL terminator.
+            let mut sentinel_w = [0xBEEFu16; 2];
+            let zero_cap = ((64700u32 << 16) | 0u32) as i32 as isize;
+            assert_eq!(
+                cps_callback(sheet, CPSFUNC_LOAD_CPSUI_STRINGW, sentinel_w.as_mut_ptr() as isize, zero_cap),
+                0
+            );
+            assert_eq!(sentinel_w, [0xBEEF, 0xBEEF]);
+
+            let mut sentinel_a = [0xCCu8; 2];
+            assert_eq!(
+                cps_callback(sheet, CPSFUNC_LOAD_CPSUI_STRINGA, sentinel_a.as_mut_ptr() as isize, zero_cap),
+                0
+            );
+            assert_eq!(sentinel_a, [0xCC, 0xCC]);
+
+            // str_id == 0 must return 0 (never treat LOWORD as string ID).
+            assert_eq!(
+                cps_callback(sheet, CPSFUNC_LOAD_CPSUI_STRINGW, sentinel_w.as_mut_ptr() as isize, 64700),
+                0
+            );
+            assert_eq!(sentinel_w, [0xBEEF, 0xBEEF]);
+
+            // CPSFUNC_SET_DATABLOCK / CPSFUNC_QUERY_DATABLOCK via CPSUIDATABLOCK { cbData, pbData }.
+            let mut payload: Vec<u8> = (0u8..40u8).collect();
+            let set_blk = CPSUIDATABLOCK {
+                cbData: payload.len() as u32,
+                pbData: payload.as_mut_ptr(),
+            };
+            assert_eq!(
+                cps_callback(sheet, CPSFUNC_SET_DATABLOCK, (&set_blk as *const CPSUIDATABLOCK) as isize, 0x42),
+                1
+            );
+
+            // Null pbData must fail safely without reading/writing.
+            let null_blk = CPSUIDATABLOCK { cbData: 40, pbData: std::ptr::null_mut() };
+            assert_eq!(
+                cps_callback(sheet, CPSFUNC_SET_DATABLOCK, (&null_blk as *const CPSUIDATABLOCK) as isize, 0x43),
+                0
+            );
+            assert_eq!(
+                cps_callback(sheet, CPSFUNC_QUERY_DATABLOCK, (&null_blk as *const CPSUIDATABLOCK) as isize, 0x42),
+                0
+            );
+
+            let mut out_payload = vec![0xEEu8; 40];
+            let qry_blk = CPSUIDATABLOCK {
+                cbData: out_payload.len() as u32,
+                pbData: out_payload.as_mut_ptr(),
+            };
+            let copied = cps_callback(
+                sheet,
+                CPSFUNC_QUERY_DATABLOCK,
+                (&qry_blk as *const CPSUIDATABLOCK) as isize,
+                0x42,
+            );
+            assert_eq!(copied, 40);
+            assert_eq!(out_payload, payload);
+            // Header must remain completely intact.
+            assert_eq!(qry_blk.cbData, 40);
+            assert_eq!(qry_blk.pbData, out_payload.as_mut_ptr());
+
             free_handle(sheet as usize);
         }
     }

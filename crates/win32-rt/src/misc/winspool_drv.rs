@@ -5024,7 +5024,7 @@ pub unsafe extern "win64" fn ConvertAnsiDevModeToUnicodeDevMode(
     write_devmode_w_unaligned(dm_out, &w);
     if a.dmDriverExtra > 0 {
         let extra = a.dmDriverExtra as usize;
-        let src_off = (a.dmSize as usize).max(std::mem::size_of::<DEVMODEA>());
+        let src_off = a.dmSize as usize;
         std::ptr::copy_nonoverlapping(
             (dm_in as *const u8).add(src_off),
             (dm_out as *mut u8).add(std::mem::size_of::<DEVMODEW>()),
@@ -5051,7 +5051,7 @@ pub unsafe extern "win64" fn ConvertUnicodeDevModeToAnsiDevMode(
     write_devmode_a_unaligned(dm_out, &a);
     if w.dmDriverExtra > 0 {
         let extra = w.dmDriverExtra as usize;
-        let src_off = (w.dmSize as usize).max(std::mem::size_of::<DEVMODEW>());
+        let src_off = w.dmSize as usize;
         std::ptr::copy_nonoverlapping(
             (dm_in as *const u8).add(src_off),
             (dm_out as *mut u8).add(std::mem::size_of::<DEVMODEA>()),
@@ -5118,7 +5118,9 @@ pub unsafe extern "win64" fn DocumentPropertiesA(
     mode: u32,
 ) -> LONG {
     let mut dev_w = read_ansi_z_opt(device_name, MAX_STR).map(|s| crate::strings::to_wide_z(&s));
-    if mode == 0 {
+    let is_size_query = mode == 0
+        || (devmode_output.is_null() && (mode & (DM_IN_BUFFER | DM_OUT_DEFAULT | DM_IN_PROMPT)) == 0);
+    if is_size_query {
         let sz = DocumentPropertiesW(
             hwnd,
             printer,
@@ -5137,12 +5139,13 @@ pub unsafe extern "win64" fn DocumentPropertiesA(
     } else {
         None
     };
+    let write_out = !devmode_output.is_null() && (mode & DM_OUT_BUFFER) != 0;
     let mut out_w = DEVMODEW::default();
     let ret = DocumentPropertiesW(
         hwnd,
         printer,
         dev_w.as_mut().map_or(std::ptr::null_mut(), |v| v.as_mut_ptr()),
-        if !devmode_output.is_null() && (mode & (DM_OUT_BUFFER | DM_OUT_DEFAULT)) != 0 {
+        if write_out {
             &mut out_w
         } else {
             std::ptr::null_mut()
@@ -5150,7 +5153,7 @@ pub unsafe extern "win64" fn DocumentPropertiesA(
         in_w.as_mut().map_or(std::ptr::null_mut(), |m| m as *mut DEVMODEW),
         mode,
     );
-    if ret >= 0 && !devmode_output.is_null() && (mode & (DM_OUT_BUFFER | DM_OUT_DEFAULT)) != 0 {
+    if ret >= 0 && write_out {
         let out_a = devmode_w_to_a(&out_w);
         write_devmode_a_unaligned(devmode_output, &out_a);
     }
@@ -5632,8 +5635,12 @@ pub unsafe extern "win64" fn FindNextPrinterChangeNotification(
                         Field: 0,
                         Reserved: 0,
                         Id: 0,
-                        NotifyData_cbBuf: 0,
-                        NotifyData_pBuf: std::ptr::null_mut(),
+                        NotifyData: PRINTER_NOTIFY_INFO_DATA_UNION {
+                            Data: PRINTER_NOTIFY_INFO_DATA_DATA {
+                                cbBuf: 0,
+                                pBuf: std::ptr::null_mut(),
+                            },
+                        },
                     }],
                 },
             );
@@ -6651,6 +6658,87 @@ mod tests {
             assert_eq!(status, err::ERROR_SUCCESS);
             assert_eq!(read_wide_z(out.as_ptr(), out.len()), "localui.dll");
             assert_eq!(ClosePrinter(hxcv), TRUE);
+        }
+    }
+
+    #[test]
+    fn convert_devmode_legacy_dmsize_and_document_properties_a_modes() {
+        unsafe {
+            // Legacy smaller DEVMODEA (dmSize = 124) with 8 private extra bytes right at offset 124.
+            let extra_tag: [u8; 8] = [0xDE, 0xAD, 0xBE, 0xEF, 0x11, 0x22, 0x33, 0x44];
+            let mut legacy_a = vec![0u8; 124 + 8];
+            legacy_a[..4].copy_from_slice(b"Old\0");
+            std::ptr::write_unaligned(legacy_a.as_mut_ptr().add(36) as *mut u16, 124u16); // dmSize
+            std::ptr::write_unaligned(legacy_a.as_mut_ptr().add(38) as *mut u16, 8u16); // dmDriverExtra
+            legacy_a[124..132].copy_from_slice(&extra_tag);
+
+            let mut out_w_buf = vec![0u8; std::mem::size_of::<DEVMODEW>() + 8];
+            assert_eq!(
+                ConvertAnsiDevModeToUnicodeDevMode(
+                    std::ptr::null_mut(),
+                    legacy_a.as_ptr() as *const DEVMODEA,
+                    out_w_buf.as_mut_ptr() as *mut DEVMODEW,
+                ),
+                TRUE
+            );
+            assert_eq!(
+                &out_w_buf[std::mem::size_of::<DEVMODEW>()..std::mem::size_of::<DEVMODEW>() + 8],
+                &extra_tag
+            );
+
+            // Legacy smaller DEVMODEW (dmSize = 188) with 8 private extra bytes right at offset 188.
+            let extra_tag_w: [u8; 8] = [0xCA, 0xFE, 0xBA, 0xBE, 0x55, 0x66, 0x77, 0x88];
+            let mut legacy_w = vec![0u8; 188 + 8];
+            std::ptr::write_unaligned(legacy_w.as_mut_ptr().add(68) as *mut u16, 188u16); // dmSize
+            std::ptr::write_unaligned(legacy_w.as_mut_ptr().add(70) as *mut u16, 8u16); // dmDriverExtra
+            legacy_w[188..196].copy_from_slice(&extra_tag_w);
+
+            let mut out_a_buf = vec![0u8; std::mem::size_of::<DEVMODEA>() + 8];
+            assert_eq!(
+                ConvertUnicodeDevModeToAnsiDevMode(
+                    std::ptr::null_mut(),
+                    legacy_w.as_ptr() as *const DEVMODEW,
+                    out_a_buf.as_mut_ptr() as *mut DEVMODEA,
+                ),
+                TRUE
+            );
+            assert_eq!(
+                &out_a_buf[std::mem::size_of::<DEVMODEA>()..std::mem::size_of::<DEVMODEA>() + 8],
+                &extra_tag_w
+            );
+
+            // DocumentPropertiesA with devmode_output == NULL and mode == DM_OUT_BUFFER returns DEVMODEA size (156).
+            let mut pname = to_wide_z(DEFAULT_PRINTER_NAME);
+            let mut h: HANDLE = std::ptr::null_mut();
+            assert_eq!(OpenPrinterW(pname.as_mut_ptr(), &mut h, std::ptr::null_mut()), TRUE);
+
+            let sz_out_buf = DocumentPropertiesA(
+                std::ptr::null_mut(),
+                h,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                DM_OUT_BUFFER,
+            );
+            assert_eq!(sz_out_buf, std::mem::size_of::<DEVMODEA>() as LONG);
+
+            // DocumentPropertiesA with DM_OUT_DEFAULT only (without DM_OUT_BUFFER) must NOT clobber devmode_output.
+            let mut sentinel_out = DEVMODEA::default();
+            sentinel_out.dmCopies = 77;
+            sentinel_out.dmOrientation = DMORIENT_LANDSCAPE;
+            let ret_def = DocumentPropertiesA(
+                std::ptr::null_mut(),
+                h,
+                std::ptr::null_mut(),
+                &mut sentinel_out,
+                std::ptr::null_mut(),
+                DM_OUT_DEFAULT,
+            );
+            assert_eq!(ret_def, 1);
+            assert_eq!(sentinel_out.dmCopies, 77);
+            assert_eq!(sentinel_out.dmOrientation, DMORIENT_LANDSCAPE);
+
+            assert_eq!(ClosePrinter(h), TRUE);
         }
     }
 }

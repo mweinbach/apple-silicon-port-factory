@@ -324,9 +324,21 @@ pub unsafe extern "win64" fn FormatRegistryKeyForPrinter(
 pub unsafe extern "win64" fn RouterAllocPrinterNotifyInfo(
     count: u32,
 ) -> *mut PRINTER_NOTIFY_INFO {
-    let extra = count.saturating_sub(1) as usize * std::mem::size_of::<PRINTER_NOTIFY_INFO_DATA>();
-    let total = std::mem::size_of::<PRINTER_NOTIFY_INFO>() + extra;
-    let p = DllAllocSplMem(total as u32) as *mut PRINTER_NOTIFY_INFO;
+    let extra_elems = count.saturating_sub(1) as usize;
+    let Some(extra) = extra_elems.checked_mul(std::mem::size_of::<PRINTER_NOTIFY_INFO_DATA>())
+    else {
+        set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
+    };
+    let Some(total) = std::mem::size_of::<PRINTER_NOTIFY_INFO>().checked_add(extra) else {
+        set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
+    };
+    let Ok(total_u32) = u32::try_from(total) else {
+        set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
+    };
+    let p = DllAllocSplMem(total_u32) as *mut PRINTER_NOTIFY_INFO;
     if !p.is_null() {
         std::ptr::write_unaligned(p as *mut u32, 2); // Version = 2
     }
@@ -354,10 +366,15 @@ pub unsafe extern "win64" fn AppendPrinterNotifyInfoData(
         return FALSE;
     }
     let count = std::ptr::read_unaligned((dest as *const u8).add(8) as *const u32);
+    let Some(next_count) = count.checked_add(1) else {
+        set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    };
     let data = std::ptr::read_unaligned(src);
-    let base = (dest as *mut u8).add(16) as *mut PRINTER_NOTIFY_INFO_DATA;
+    let base = (dest as *mut u8).add(std::mem::offset_of!(PRINTER_NOTIFY_INFO, aData))
+        as *mut PRINTER_NOTIFY_INFO_DATA;
     std::ptr::write_unaligned(base.add(count as usize), data);
-    std::ptr::write_unaligned((dest as *mut u8).add(8) as *mut u32, count + 1);
+    std::ptr::write_unaligned((dest as *mut u8).add(8) as *mut u32, next_count);
     TRUE
 }
 
@@ -1441,6 +1458,63 @@ mod tests {
             let mut back = [0u16; 64];
             assert_eq!(FormatRegistryKeyForPrinter(reg_key.as_ptr(), back.as_mut_ptr(), 64), TRUE);
             assert_eq!(read_wide_z(back.as_ptr(), 64), r"\\server\MyPrinter");
+        }
+    }
+
+    #[test]
+    fn spoolss_notify_info_win64_layout_and_overflow_guard() {
+        unsafe {
+            assert_eq!(std::mem::size_of::<PRINTER_NOTIFY_INFO_DATA>(), 32);
+            assert_eq!(std::mem::size_of::<PRINTER_NOTIFY_INFO>(), 48);
+
+            // Overflowing count must fail cleanly instead of wrapping allocation size.
+            assert!(RouterAllocPrinterNotifyInfo(u32::MAX).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
+            assert!(RouterAllocPrinterNotifyInfo(0x1000_0000).is_null());
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
+
+            let info = RouterAllocPrinterNotifyInfo(2);
+            assert!(!info.is_null());
+            assert_eq!(std::ptr::read_unaligned(info as *const u32), 2); // Version
+
+            let sentinel_ptr = 0x1234_5678_9ABC_DEF0usize as *mut c_void;
+            let item0 = PRINTER_NOTIFY_INFO_DATA {
+                Type: 0,
+                Field: 1,
+                Reserved: 0,
+                Id: 10,
+                NotifyData: PRINTER_NOTIFY_INFO_DATA_UNION {
+                    Data: PRINTER_NOTIFY_INFO_DATA_DATA {
+                        cbBuf: 0x44,
+                        pBuf: sentinel_ptr,
+                    },
+                },
+            };
+            let item1 = PRINTER_NOTIFY_INFO_DATA {
+                Type: 1,
+                Field: 2,
+                Reserved: 0,
+                Id: 20,
+                NotifyData: PRINTER_NOTIFY_INFO_DATA_UNION { adwData: [0xAABB_CCDD, 0x1122_3344] },
+            };
+
+            assert_eq!(AppendPrinterNotifyInfoData(info, &item0, 0), TRUE);
+            assert_eq!(AppendPrinterNotifyInfoData(info, &item1, 0), TRUE);
+            assert_eq!(std::ptr::read_unaligned((info as *const u8).add(8) as *const u32), 2);
+
+            // Verify raw Win64 offsets: aData[0] at +16 (cbBuf at +32, pBuf at +40), aData[1] at +48.
+            let raw = info as *const u8;
+            assert_eq!(std::ptr::read_unaligned(raw.add(16 + 8) as *const u32), 10);
+            assert_eq!(std::ptr::read_unaligned(raw.add(16 + 16) as *const u32), 0x44);
+            assert_eq!(
+                std::ptr::read_unaligned(raw.add(16 + 24) as *const *mut c_void),
+                sentinel_ptr
+            );
+            assert_eq!(std::ptr::read_unaligned(raw.add(48 + 8) as *const u32), 20);
+            assert_eq!(std::ptr::read_unaligned(raw.add(48 + 16) as *const u32), 0xAABB_CCDD);
+            assert_eq!(std::ptr::read_unaligned(raw.add(48 + 20) as *const u32), 0x1122_3344);
+
+            assert_eq!(RouterFreePrinterNotifyInfo(info), TRUE);
         }
     }
 }

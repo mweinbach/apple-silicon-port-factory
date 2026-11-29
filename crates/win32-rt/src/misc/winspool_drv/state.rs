@@ -840,13 +840,26 @@ pub struct PROVIDOR_INFO_1W {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct PRINTER_NOTIFY_INFO_DATA_DATA {
+    pub cbBuf: u32,
+    pub pBuf: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union PRINTER_NOTIFY_INFO_DATA_UNION {
+    pub adwData: [u32; 2],
+    pub Data: PRINTER_NOTIFY_INFO_DATA_DATA,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PRINTER_NOTIFY_INFO_DATA {
     pub Type: u16,
     pub Field: u16,
     pub Reserved: u32,
     pub Id: u32,
-    pub NotifyData_cbBuf: u32,
-    pub NotifyData_pBuf: *mut c_void,
+    pub NotifyData: PRINTER_NOTIFY_INFO_DATA_UNION,
 }
 
 #[repr(C)]
@@ -857,6 +870,15 @@ pub struct PRINTER_NOTIFY_INFO {
     pub Count: u32,
     pub aData: [PRINTER_NOTIFY_INFO_DATA; 1],
 }
+
+const _: () = assert!(std::mem::size_of::<PRINTER_NOTIFY_INFO_DATA_DATA>() == 16);
+const _: () = assert!(std::mem::offset_of!(PRINTER_NOTIFY_INFO_DATA_DATA, cbBuf) == 0);
+const _: () = assert!(std::mem::offset_of!(PRINTER_NOTIFY_INFO_DATA_DATA, pBuf) == 8);
+const _: () = assert!(std::mem::size_of::<PRINTER_NOTIFY_INFO_DATA>() == 32);
+const _: () = assert!(std::mem::offset_of!(PRINTER_NOTIFY_INFO_DATA, Id) == 8);
+const _: () = assert!(std::mem::offset_of!(PRINTER_NOTIFY_INFO_DATA, NotifyData) == 16);
+const _: () = assert!(std::mem::size_of::<PRINTER_NOTIFY_INFO>() == 48);
+const _: () = assert!(std::mem::offset_of!(PRINTER_NOTIFY_INFO, aData) == 16);
 
 const _: () = assert!(std::mem::size_of::<PRINTER_INFO_1W>() == 32);
 const _: () = assert!(std::mem::size_of::<PRINTER_INFO_2W>() == 136);
