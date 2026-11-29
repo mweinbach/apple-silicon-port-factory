@@ -371,6 +371,9 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "msvcrt20.dll" {
         return "crtdll.dll".into();
     }
+    if n == "npcap.dll" {
+        return "wpcap.dll".into();
+    }
     match n.as_str() {
         "windows.applicationmodel.dll" => return "windows_applicationmodel.dll".into(),
         "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
@@ -1016,6 +1019,7 @@ mod tests {
             "win32u.dll"
         );
         assert_eq!(canonical_dll("ext-ms-win-gdi-dc-l1-2-0.dll"), "win32u.dll");
+        assert_eq!(canonical_dll("npcap.dll"), "wpcap.dll");
 
         // DLLs that MUST keep their own names
         for own in [
