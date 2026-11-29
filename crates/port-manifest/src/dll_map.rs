@@ -72,6 +72,9 @@ pub fn canonical_dll(dll: &str) -> String {
     {
         return "win32u.dll".into();
     }
+    if n.starts_with("ext-ms-win-cluster-resutils-") {
+        return "resutils.dll".into();
+    }
     if n.starts_with("ext-ms-win-") {
         return n;
     }
@@ -1043,6 +1046,10 @@ mod tests {
         assert_eq!(canonical_dll("api-ms-win-eventing-tdh-l1-1-0.dll"), "tdh.dll");
         assert_eq!(canonical_dll("api-ms-win-eventing-tdh-l1-1-1.dll"), "tdh.dll");
         assert_eq!(canonical_dll("api-ms-win-ro-metadata-l1-1-0.dll"), "rometadata.dll");
+        assert_eq!(
+            canonical_dll("ext-ms-win-cluster-resutils-l1-1-3.dll"),
+            "resutils.dll"
+        );
 
         // DLLs that MUST keep their own names
         for own in [
