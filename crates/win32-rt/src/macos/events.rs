@@ -4,7 +4,7 @@
 //! Cmd+Q / Cmd+H reach the menu); mouse events are forwarded too so window
 //! dragging, resizing and activation clicks keep working.
 
-use super::appkit::{content_rect, hwnd_for_window};
+use super::appkit::{content_rect, hwnd_for_window, window_backing_scale};
 use super::display;
 use crate::user32::input::{self, MouseButton, NativeKey, NativeMouse};
 use crate::user32::POINT;
@@ -62,9 +62,10 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
         | NSEventType::LeftMouseDragged
         | NSEventType::RightMouseDragged
         | NSEventType::OtherMouseDragged => {
-            let (hwnd, client, screen) = locate(ev, mtm);
+            let (hwnd, in_vp, client, screen) = locate(ev, mtm);
             let (dx, dy) = move_delta(ev);
-            input::native_mouse(NativeMouse::Move { hwnd, client, screen, dx, dy });
+            let (target, pos) = if in_vp { (hwnd, client) } else { (0, None) };
+            input::native_mouse(NativeMouse::Move { hwnd: target, client: pos, screen, dx, dy });
             app.sendEvent(ev);
         }
         NSEventType::LeftMouseDown
@@ -73,7 +74,7 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
         | NSEventType::RightMouseUp
         | NSEventType::OtherMouseDown
         | NSEventType::OtherMouseUp => {
-            let (hwnd, client, screen) = locate(ev, mtm);
+            let (hwnd, in_vp, client, screen) = locate(ev, mtm);
             let down = matches!(ty, NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown);
             let button = match ev.buttonNumber() {
                 0 => MouseButton::Left,
@@ -86,8 +87,12 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                     return;
                 }
             };
-            input::native_mouse(NativeMouse::Button { hwnd, client, screen, button, down, clicks: ev.clickCount() as i64 });
-            if down && matches!(button, MouseButton::Left) {
+            // Drop new button-downs that land in pillarbox/letterbox black bars so
+            // they cannot misclick UI edges, while still delivering button-up
+            // releases so drags started inside the viewport always terminate cleanly.
+            let (target, pos) = if in_vp || !down { (hwnd, client) } else { (0, None) };
+            input::native_mouse(NativeMouse::Button { hwnd: target, client: pos, screen, button, down, clicks: ev.clickCount() as i64 });
+            if down && in_vp && matches!(button, MouseButton::Left) {
                 super::appkit::notify_static_click_if_hit(ev, mtm);
             }
             // In relative mode the frozen pointer may sit on a title bar;
@@ -104,7 +109,7 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                 app.sendEvent(ev);
                 return;
             }
-            let (_, _, screen) = locate(ev, mtm);
+            let (_, _, _, screen) = locate(ev, mtm);
             let (dy, dx) = wheel_notches(ev);
             let (ay, ax) = WHEEL_ACC.with(|a| {
                 let (mut ay, mut ax) = a.get();
@@ -126,8 +131,10 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
 }
 
 /// Window under the event (if it is ours and the point is in its content
-/// area), client position, and Win32 screen position.
-fn locate(ev: &NSEvent, mtm: MainThreadMarker) -> (usize, Option<POINT>, POINT) {
+/// area), whether it falls inside the active rendered viewport (outside any
+/// pillarbox/letterbox bars), mapped Win32 client position, and Win32 screen
+/// position.
+fn locate(ev: &NSEvent, mtm: MainThreadMarker) -> (usize, bool, Option<POINT>, POINT) {
     let loc = ev.locationInWindow();
     let win = ev.window(mtm);
     let (sx, sy) = match &win {
@@ -141,19 +148,27 @@ fn locate(ev: &NSEvent, mtm: MainThreadMarker) -> (usize, Option<POINT>, POINT) 
     let s = display::scale_for_cocoa_point(sx, sy);
     let Some(hwnd) = win.as_deref().and_then(hwnd_for_window) else {
         super::appkit::refresh_cursor_for_client(false, s);
-        return (0, None, screen);
+        return (0, false, None, screen);
     };
     let Some(cr) = content_rect(hwnd) else {
         super::appkit::refresh_cursor_for_client(false, s);
-        return (0, None, screen);
+        return (0, false, None, screen);
     };
     let inside = sx >= cr.origin.x && sx < cr.origin.x + cr.size.width && sy > cr.origin.y && sy <= cr.origin.y + cr.size.height;
-    super::appkit::refresh_cursor_for_client(inside, s);
     if !inside {
-        return (0, None, screen);
+        super::appkit::refresh_cursor_for_client(false, s);
+        return (0, false, None, screen);
     }
-    let client = POINT { x: ((sx - cr.origin.x) * s).floor() as i32, y: ((cr.origin.y + cr.size.height - sy) * s).floor() as i32 };
-    (hwnd, Some(client), screen)
+    let win_scale = window_backing_scale(hwnd).unwrap_or(s);
+    let cx_px = (sx - cr.origin.x) * win_scale;
+    let cy_px = (cr.origin.y + cr.size.height - sy) * win_scale;
+    if let Some((in_viewport, client, mapped_screen)) = super::map_window_content_px(hwnd, cx_px, cy_px) {
+        super::appkit::refresh_cursor_for_client(in_viewport, win_scale);
+        return (hwnd, in_viewport, Some(client), mapped_screen);
+    }
+    super::appkit::refresh_cursor_for_client(true, win_scale);
+    let client = POINT { x: cx_px.floor() as i32, y: cy_px.floor() as i32 };
+    (hwnd, true, Some(client), screen)
 }
 
 /// Device-dependent modifier bits (IOKit NX_DEVICE*KEYMASK) by mac key code.

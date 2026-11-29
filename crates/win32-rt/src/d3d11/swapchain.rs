@@ -270,7 +270,10 @@ pub unsafe fn create_for_d3d11(
     d.buffer_count = count;
     let fs = fs.unwrap_or(FullscreenDesc { windowed: TRUE, ..Default::default() });
     let mut fs_mode = FullscreenModeState {
-        target_mode_size: Some((w, h)),
+        // Leave `target_mode_size` unset until the app explicitly calls `ResizeTarget`,
+        // so entering fullscreen after a windowed `ResizeBuffers` uses the current
+        // backbuffer dimensions instead of the creation-time dimensions.
+        target_mode_size: None,
         non_native_mode: false,
         saved_win_rects: None,
         fs_logical_rect: None,
@@ -656,6 +659,7 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     st.desc.buffer_count = count;
     st.desc.flags = flags;
     st.source_size = (w, h);
+    st.fs_mode.target_mode_size = None;
     crate::macos::set_window_swapchain_size(s.hwnd, w, h);
     S_OK
 }
@@ -1010,6 +1014,25 @@ mod tests {
                 assert!(target.is_null());
                 assert_eq!(get_desc(sc_obj, &mut got_desc), S_OK);
                 assert_eq!(got_desc.windowed, TRUE);
+
+                // After ResizeBuffers(1280x720) without a subsequent ResizeTarget,
+                // target_mode_size must be cleared so SetFullscreenState(TRUE) uses the
+                // current backbuffer size (1280x720) instead of creation-time 640x360.
+                assert_eq!(
+                    resize_buffers(sc_obj, 0, 1280, 720, 0, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH),
+                    S_OK
+                );
+                assert_eq!(Obj::get(sc_obj).st.lock().unwrap().fs_mode.target_mode_size, None);
+                assert_eq!(set_fullscreen_state(sc_obj, TRUE, std::ptr::null_mut()), S_OK);
+                if !locked {
+                    assert_eq!(
+                        Obj::get(sc_obj).st.lock().unwrap().fs_mode.fs_logical_rect,
+                        Some(crate::user32::RECT::new(0, 0, 1280, 720))
+                    );
+                } else {
+                    assert_eq!(Obj::get(sc_obj).st.lock().unwrap().fs_mode.fs_logical_rect, None);
+                }
+                assert_eq!(set_fullscreen_state(sc_obj, FALSE, std::ptr::null_mut()), S_OK);
 
                 com_release(sc);
                 com_release(ctx);

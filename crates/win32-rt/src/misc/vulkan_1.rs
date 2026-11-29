@@ -5439,6 +5439,8 @@ mod tests {
                 let shared = Arc::new(crate::macos::WindowShared {
                     layer: layer_ptr,
                     client_px: AtomicU64::new(640u64 | (480u64 << 32)),
+                    logical_origin_px: AtomicU64::new(0),
+                    logical_size_px: AtomicU64::new(640u64 | (480u64 << 32)),
                     swapchain_px: AtomicU64::new(0),
                     scale: AtomicU64::new(1.0f64.to_bits()),
                     occluded: AtomicBool::new(false),

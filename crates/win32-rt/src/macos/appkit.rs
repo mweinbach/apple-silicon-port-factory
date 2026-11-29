@@ -463,6 +463,14 @@ pub(super) fn content_rect(hwnd: usize) -> Option<NSRect> {
     with_win(hwnd, |w| w.window.contentRectForFrameRect(w.window.frame()))
 }
 
+/// Live backing scale factor of `hwnd` (matching `CAMetalLayer.contentsScale`).
+pub(super) fn window_backing_scale(hwnd: usize) -> Option<f64> {
+    with_win(hwnd, |w| {
+        let s = f64::from_bits(w.shared.scale.load(Ordering::Acquire));
+        if s.is_finite() && s > 0.0 { s } else { 1.0 }
+    })
+}
+
 /// Keep `CAMetalLayer.contentsScale` and `drawableSize` locked to the window's
 /// live backing pixel size (`contentRect * backingScaleFactor`) inside a
 /// non-animated `CATransaction`, and update `WindowShared`.
@@ -748,11 +756,14 @@ pub(super) fn window_create(hwnd: usize, mut desc: NativeDesc) -> Option<RECT> {
     let shared = Arc::new(WindowShared {
         layer: Retained::as_ptr(&layer) as usize,
         client_px: AtomicU64::new(0),
+        logical_origin_px: AtomicU64::new(0),
+        logical_size_px: AtomicU64::new(0),
         swapchain_px: AtomicU64::new(0),
         scale: AtomicU64::new(win_scale.to_bits()),
         occluded: AtomicBool::new(false),
     });
     shared.set_client_size(dw as i32, dh as i32);
+    shared.set_logical_client(actual_client);
     super::register_shared(hwnd, shared.clone());
     log::info!(
         "NSWindow for hwnd {hwnd:#x}: {:?} content {}x{} px ({}x{} pt, drawable {}x{} @ {}x) at ({},{}) style {:?}",
@@ -1291,7 +1302,22 @@ fn apply_cursor(s: CursorState, scale: f64) {
 }
 
 pub(super) fn cursor_warp(p: POINT) {
-    let (cx, cy) = display::px_point_to_cg(p);
+    let mapped = WINDOWS.with(|m| {
+        let map = m.borrow();
+        let target = map
+            .iter()
+            .find(|(_, w)| w.window.isKeyWindow())
+            .or_else(|| map.iter().find(|(_, w)| w.dxgi_fullscreen_saved.borrow().is_some()));
+        let (&hwnd, w) = target?;
+        let (dx_px, dy_px) = super::map_window_logical_screen_to_content_px(hwnd, p)?;
+        let cr = w.window.contentRectForFrameRect(w.window.frame());
+        let s = f64::from_bits(w.shared.scale.load(Ordering::Acquire));
+        let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+        let cocoa_x = cr.origin.x + dx_px / s;
+        let cocoa_y = (cr.origin.y + cr.size.height) - dy_px / s;
+        Some((cocoa_x, display::primary_height_pt() - cocoa_y))
+    });
+    let (cx, cy) = mapped.unwrap_or_else(|| display::px_point_to_cg(p));
     unsafe { CGWarpMouseCursorPosition(CGPoint { x: cx, y: cy }) };
 }
 

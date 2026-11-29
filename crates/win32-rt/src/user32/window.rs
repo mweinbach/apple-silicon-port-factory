@@ -749,6 +749,7 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
                     d.normal = actual_rect;
                 }
             }
+            crate::macos::set_window_logical_client(hwnd, d.client);
         }
     } else if let Some(kind) = super::controls::control_kind_for_class(&cls.name) {
         if let Some((root_hwnd, root_rect)) = root_top_level_and_rect(hwnd) {
@@ -1222,6 +1223,7 @@ unsafe fn set_window_pos_core(
         bring_to_front(hwnd);
     }
     if native {
+        crate::macos::set_window_logical_client(hwnd, new_client);
         let d = w.data();
         if style_dirty || flags & SWP_FRAMECHANGED != 0 || flags & SWP_NOZORDER == 0 {
             crate::macos::window_set_style(hwnd, native_desc(w, &d));
@@ -1311,6 +1313,7 @@ pub unsafe fn apply_dxgi_geometry(
         d.client = new_client;
         old
     };
+    crate::macos::set_window_logical_client(hwnd, new_client);
     let mut wp_flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
     if new_client.left == old_client.left && new_client.top == old_client.top && new_rect.left == old_rect.left && new_rect.top == old_rect.top {
         wp_flags |= SWP_NOMOVE;
@@ -1369,6 +1372,7 @@ pub unsafe fn resize_window_client(hwnd: usize, client_w: i32, client_h: i32) ->
         d.rect = updated_rect;
         d.client = updated_client;
     }
+    crate::macos::set_window_logical_client(hwnd, updated_client);
     if native && !minimized {
         crate::macos::window_set_frame(hwnd, updated_client);
     }

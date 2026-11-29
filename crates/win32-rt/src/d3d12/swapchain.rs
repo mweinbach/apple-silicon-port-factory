@@ -349,7 +349,10 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
     d.buffer_count = count;
     let fs = fs.unwrap_or(FullscreenDesc { windowed: TRUE, ..Default::default() });
     let mut fs_mode = FullscreenModeState {
-        target_mode_size: Some((w, h)),
+        // Leave `target_mode_size` unset until the app explicitly calls `ResizeTarget`,
+        // so entering fullscreen after a windowed `ResizeBuffers` uses the current
+        // backbuffer dimensions instead of the creation-time dimensions.
+        target_mode_size: None,
         non_native_mode: false,
         saved_win_rects: None,
         fs_logical_rect: None,
@@ -851,6 +854,7 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     st.desc.buffer_count = count;
     st.desc.flags = flags;
     st.source_size = (w, h);
+    st.fs_mode.target_mode_size = None;
     crate::macos::set_window_swapchain_size(s.hwnd, w, h);
     log::info!(target: "d3d", "ResizeBuffers -> {w}x{h} {} x{count}", d3d12_metal::format::name(fmt));
     S_OK
@@ -1671,12 +1675,22 @@ mod tests {
                     assert_eq!(get_containing_output(sc_obj, &mut out_ptr), S_OK);
                     assert_eq!(set_fullscreen_state(sc_obj, FALSE, out_ptr), DXGI_ERROR_INVALID_CALL);
 
+                    // 1b. Without ResizeTarget, resizing the windowed backbuffers via ResizeBuffers
+                    //     must be respected when entering fullscreen with ALLOW_MODE_SWITCH (not
+                    //     reverted to creation-time 1280x720).
+                    assert_eq!(resize_buffers(sc_obj, 0, 2560, 1440, 0, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH), S_OK);
+                    assert_eq!(set_fullscreen_state(sc_obj, TRUE, out_ptr), S_OK);
+                    let mut cr = RECT::default();
+                    window::GetClientRect(hwnd, &mut cr);
+                    assert_eq!((cr.width(), cr.height()), (2560, 1440));
+                    assert_eq!(set_fullscreen_state(sc_obj, FALSE, std::ptr::null_mut()), S_OK);
+                    assert_eq!(resize_buffers(sc_obj, 0, 1280, 720, 0, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH), S_OK);
+
                     // 2. Windowed ResizeTarget(2560x1080) resizes HWND client & delivers WINDOWPOSCHANGED -> SIZE,
                     //    and ResizeBuffers(0, 0) adopts 2560x1080 automatically.
                     MSG_LOG.lock().unwrap().clear();
                     let uw_mode = ModeDesc { width: 2560, height: 1080, refresh_num: 175, refresh_den: 1, format: 28, ..Default::default() };
                     assert_eq!(resize_target(sc_obj, &uw_mode as *const ModeDesc as *const c_void), S_OK);
-                    let mut cr = RECT::default();
                     window::GetClientRect(hwnd, &mut cr);
                     assert_eq!((cr.width(), cr.height()), (2560, 1080));
                     {

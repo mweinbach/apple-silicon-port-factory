@@ -170,6 +170,8 @@ pub fn attach_host_surface(layer: *mut c_void, width_px: u32, height_px: u32, sc
         let shared = Arc::new(WindowShared {
             layer: layer as usize,
             client_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
+            logical_origin_px: AtomicU64::new(0),
+            logical_size_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
             swapchain_px: AtomicU64::new(0),
             scale: AtomicU64::new(s.to_bits()),
             occluded: AtomicBool::new(false),
@@ -432,6 +434,8 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
     let shared = Arc::new(WindowShared {
         layer,
         client_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
+        logical_origin_px: AtomicU64::new(0),
+        logical_size_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
         swapchain_px: AtomicU64::new(0),
         scale: AtomicU64::new(scale.to_bits()),
         occluded: AtomicBool::new(layer == 0),
