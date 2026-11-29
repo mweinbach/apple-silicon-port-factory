@@ -6042,17 +6042,19 @@ pub unsafe extern "win64" fn CryptImportKey(
     dw_flags: u32,
     ph_key: *mut usize,
 ) -> BOOL {
-    if pb_data.is_null() || ph_key.is_null() || dw_data_len < 8 {
+    if pb_data.is_null() || ph_key.is_null() || dw_data_len == 0 {
         return err(ERROR_INVALID_PARAMETER, FALSE);
     }
-    std::ptr::write_unaligned(ph_key, 0);
     let prov_name = {
         let provs = capi_providers().lock().unwrap();
         let Some(p) = provs.get(&h_prov) else {
-            return err(NTE_BAD_UID, FALSE);
+            return err(ERROR_INVALID_PARAMETER, FALSE);
         };
         p.prov_name.clone()
     };
+    if dw_data_len < 8 {
+        return err(NTE_BAD_DATA, FALSE);
+    }
     let blob = std::slice::from_raw_parts(pb_data, dw_data_len as usize);
     let b_type = blob[0] as u32;
     let b_ver = blob[1];
@@ -6087,7 +6089,12 @@ pub unsafe extern "win64" fn CryptImportKey(
             let Some((rsa, blob_alg, is_priv)) = RsaKey::from_capi_blob(parse_slice) else {
                 return err(NTE_BAD_DATA, FALSE);
             };
-            let key_spec = if blob_alg == CALG_RSA_SIGN { AT_SIGNATURE } else { AT_KEYEXCHANGE };
+            let resolved_alg = match blob_alg {
+                0 | CALG_RSA_KEYX | AT_KEYEXCHANGE => CALG_RSA_KEYX,
+                CALG_RSA_SIGN | AT_SIGNATURE => CALG_RSA_SIGN,
+                _ => return err(NTE_BAD_ALGID, FALSE),
+            };
+            let key_spec = if resolved_alg == CALG_RSA_SIGN { AT_SIGNATURE } else { AT_KEYEXCHANGE };
             if is_priv {
                 if let Err(e) = store_container_user_key(h_prov, key_spec, rsa.clone(), exportable) {
                     return err(e, FALSE);
@@ -6095,7 +6102,7 @@ pub unsafe extern "win64" fn CryptImportKey(
             }
             let key_exportable = exportable || !is_priv;
             CapiKey {
-                alg_id: if blob_alg != 0 { blob_alg } else { CALG_RSA_KEYX },
+                alg_id: resolved_alg,
                 exportable: key_exportable,
                 permissions: capi_default_permissions(key_exportable),
                 material: CapiKeyMaterial::Rsa { key: rsa },

@@ -9402,3 +9402,900 @@ fn cert_collection_store_and_enhanced_key_usage() {
         CertCloseStore(coll, 0);
     }
 }
+
+#[test]
+fn crypt_import_public_key_info_end_to_end_capi_and_cng() {
+    use super::asn1::{RSA_CSP_PUBLICKEYBLOB, X509_CERT};
+    use test_vectors::{RSA1024_LEAF_SHA256_DER, RSA2048_CA_DER, RSA2048_LEAF_SHA1_DER};
+    use crate::advapi32::{
+        CryptAcquireContextW, CryptCreateHash, CryptDecrypt, CryptDestroyHash, CryptDestroyKey,
+        CryptEncrypt, CryptExportKey, CryptGenKey, CryptGetKeyParam, CryptHashData,
+        CryptReleaseContext, CryptSignHashW, CryptVerifySignatureA, CryptVerifySignatureW,
+    };
+    use crate::misc::bcrypt::{
+        BCryptDestroyKey, BCryptDestroySecret, BCryptExportKey, BCryptFinalizeKeyPair,
+        BCryptGenerateKeyPair, BCryptSecretAgreement, BCryptSignHash, BCryptVerifySignature,
+    };
+    use crate::misc::wintrust::{CertPublicKeyInfo, CryptAlgId, CryptBitBlob};
+
+    const PROV_RSA_AES: u32 = 24;
+    const CRYPT_VERIFYCONTEXT: u32 = 0xF000_0000;
+    const CRYPT_EXPORTABLE: u32 = 0x0000_0001;
+    const CRYPT_ENCODE_ALLOC_FLAG: u32 = 0x0000_8000;
+    const CRYPT_DECODE_ALLOC_FLAG: u32 = 0x0000_8000;
+    const AT_KEYEXCHANGE: u32 = 1;
+    const AT_SIGNATURE: u32 = 2;
+    const PUBLICKEYBLOB: u32 = 6;
+    const KP_ALGID: u32 = 7;
+    const KP_KEYLEN: u32 = 9;
+    const CALG_SHA1: u32 = 0x0000_8004;
+    const CALG_SHA_256: u32 = 0x0000_800C;
+    const CALG_RSA_SIGN: u32 = 0x0000_2400;
+    const CALG_RSA_KEYX: u32 = 0x0000_A400;
+    const CALG_DES: u32 = 0x0000_6601;
+    const NTE_BAD_DATA: u32 = 0x8009_0005;
+    const NTE_BAD_SIGNATURE: u32 = 0x8009_0006;
+    const NTE_BAD_ALGID: u32 = 0x8009_0008;
+    const CRYPT_E_ASN1_EOD: u32 = 0x8009_3102;
+    const CRYPT_E_ASN1_LARGE: u32 = 0x8009_3105;
+    const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310B;
+    const CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG: u32 = 0x4000_0000;
+    const CRYPT_OID_INFO_PUBKEY_SIGN_KEY_FLAG: u32 = 0x8000_0000;
+    const BCRYPT_PAD_PKCS1: u32 = 0x0000_0002;
+    const BCRYPT_ECDSA_P256_ALG_HANDLE: *mut c_void = 0x0000_02E1usize as *mut c_void;
+    const BCRYPT_ECDH_P256_ALG_HANDLE: *mut c_void = 0x0000_02A1usize as *mut c_void;
+    const SENTINEL_HKEY: usize = 0xDEAD_BEEF_CAFE_0001;
+    const SENTINEL_BKEY: *mut c_void = 0xDEAD_BEEF_CAFE_0002usize as *mut c_void;
+
+    #[repr(C)]
+    struct CertSignedContentInfo {
+        to_be_signed: CryptDataBlob,
+        signature_algorithm: CryptAlgId,
+        signature: CryptBitBlob,
+    }
+    #[repr(C)]
+    struct BcryptPkcs1PaddingInfo {
+        psz_alg_id: *const u16,
+    }
+
+    unsafe {
+        let mut hprov: usize = 0;
+        assert_eq!(
+            CryptAcquireContextW(
+                &mut hprov,
+                std::ptr::null(),
+                std::ptr::null(),
+                PROV_RSA_AES,
+                CRYPT_VERIFYCONTEXT,
+            ),
+            TRUE
+        );
+
+        // 1. Real X.509 RSA-2048 CA cert -> CryptImportPublicKeyInfo -> verify CA self-signature,
+        //    RSA-1024 SHA-256 leaf signature, and RSA-2048 SHA-1 leaf signature via CAPI, plus
+        //    CryptExportKey(PUBLICKEYBLOB) -> CryptEncodeObjectEx(RSA_CSP_PUBLICKEYBLOB) round-trip.
+        let ca_ctx = CertCreateCertificateContext(
+            X509_ASN_ENCODING,
+            RSA2048_CA_DER.as_ptr(),
+            RSA2048_CA_DER.len() as u32,
+        );
+        assert!(!ca_ctx.is_null());
+        let ca_cert = std::ptr::read_unaligned(ca_ctx as *const CertContext);
+        let ca_spki_ptr = std::ptr::addr_of!((*ca_cert.p_cert_info).subject_public_key_info)
+            as *const c_void;
+
+        let mut h_ca_key: usize = 0;
+        assert_eq!(
+            CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, ca_spki_ptr, &mut h_ca_key),
+            TRUE
+        );
+        assert_ne!(h_ca_key, 0);
+
+        // Default aiKeyAlg is CALG_RSA_KEYX and key length is 2048 bits.
+        let mut alg_id = 0u32;
+        let mut param_len = 4u32;
+        assert_eq!(
+            CryptGetKeyParam(
+                h_ca_key,
+                KP_ALGID,
+                &mut alg_id as *mut u32 as *mut u8,
+                &mut param_len,
+                0,
+            ),
+            TRUE
+        );
+        assert_eq!(alg_id, CALG_RSA_KEYX);
+        let mut key_bits = 0u32;
+        param_len = 4;
+        assert_eq!(
+            CryptGetKeyParam(
+                h_ca_key,
+                KP_KEYLEN,
+                &mut key_bits as *mut u32 as *mut u8,
+                &mut param_len,
+                0,
+            ),
+            TRUE
+        );
+        assert_eq!(key_bits, 2048);
+
+        // Export PUBLICKEYBLOB -> re-encode as DER RSAPublicKey -> byte-for-byte match with cert SPKI.
+        let mut pub_blob_len = 0u32;
+        assert_eq!(
+            CryptExportKey(
+                h_ca_key,
+                0,
+                PUBLICKEYBLOB,
+                0,
+                std::ptr::null_mut(),
+                &mut pub_blob_len,
+            ),
+            TRUE
+        );
+        let mut pub_blob = vec![0u8; pub_blob_len as usize];
+        assert_eq!(
+            CryptExportKey(
+                h_ca_key,
+                0,
+                PUBLICKEYBLOB,
+                0,
+                pub_blob.as_mut_ptr(),
+                &mut pub_blob_len,
+            ),
+            TRUE
+        );
+        let mut reencoded_ptr: *mut u8 = std::ptr::null_mut();
+        let mut reencoded_len = 0u32;
+        assert_eq!(
+            CryptEncodeObjectEx(
+                X509_ASN_ENCODING,
+                RSA_CSP_PUBLICKEYBLOB as *const u8,
+                pub_blob.as_ptr() as *const c_void,
+                CRYPT_ENCODE_ALLOC_FLAG,
+                std::ptr::null(),
+                &mut reencoded_ptr as *mut *mut u8 as *mut c_void,
+                &mut reencoded_len,
+            ),
+            TRUE
+        );
+        let copy_ca_spki = || std::ptr::read_unaligned(ca_spki_ptr as *const CertPublicKeyInfo);
+        let ca_spki = copy_ca_spki();
+        assert_eq!(
+            std::slice::from_raw_parts(reencoded_ptr, reencoded_len as usize),
+            std::slice::from_raw_parts(ca_spki.public_key.pb_data, ca_spki.public_key.cb_data as usize)
+        );
+        crate::kernel32::memory::LocalFree(reencoded_ptr as *mut c_void);
+
+        // Verify all three certificates signed by RSA2048_CA_DER (CA self-signed SHA-256,
+        // RSA1024 leaf SHA-256, RSA2048 leaf SHA-1) with CryptVerifySignatureW/A.
+        for &(cert_der, hash_alg) in &[
+            (RSA2048_CA_DER, CALG_SHA_256),
+            (RSA1024_LEAF_SHA256_DER, CALG_SHA_256),
+            (RSA2048_LEAF_SHA1_DER, CALG_SHA1),
+        ] {
+            let mut signed_ptr: *mut CertSignedContentInfo = std::ptr::null_mut();
+            let mut signed_len = 0u32;
+            assert_eq!(
+                CryptDecodeObjectEx(
+                    X509_ASN_ENCODING,
+                    X509_CERT as *const u8,
+                    cert_der.as_ptr(),
+                    cert_der.len() as u32,
+                    CRYPT_DECODE_ALLOC_FLAG,
+                    std::ptr::null(),
+                    &mut signed_ptr as *mut _ as *mut c_void,
+                    &mut signed_len,
+                ),
+                TRUE
+            );
+            let sci = std::ptr::read_unaligned(signed_ptr);
+            let mut h_hash: usize = 0;
+            assert_eq!(CryptCreateHash(hprov, hash_alg, 0, 0, &mut h_hash), TRUE);
+            assert_eq!(
+                CryptHashData(h_hash, sci.to_be_signed.pb_data, sci.to_be_signed.cb_data, 0),
+                TRUE
+            );
+            assert_eq!(
+                CryptVerifySignatureW(
+                    h_hash,
+                    sci.signature.pb_data,
+                    sci.signature.cb_data,
+                    h_ca_key,
+                    std::ptr::null(),
+                    0,
+                ),
+                TRUE
+            );
+            assert_eq!(
+                CryptVerifySignatureA(
+                    h_hash,
+                    sci.signature.pb_data,
+                    sci.signature.cb_data,
+                    h_ca_key,
+                    std::ptr::null(),
+                    0,
+                ),
+                TRUE
+            );
+            // Flipping a single signature bit MUST fail with NTE_BAD_SIGNATURE.
+            let mut bad_sig = std::slice::from_raw_parts(
+                sci.signature.pb_data,
+                sci.signature.cb_data as usize,
+            )
+            .to_vec();
+            bad_sig[0] ^= 0x01;
+            assert_eq!(
+                CryptVerifySignatureW(
+                    h_hash,
+                    bad_sig.as_ptr(),
+                    bad_sig.len() as u32,
+                    h_ca_key,
+                    std::ptr::null(),
+                    0,
+                ),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), NTE_BAD_SIGNATURE);
+            assert_eq!(CryptDestroyHash(h_hash), TRUE);
+            crate::kernel32::memory::LocalFree(signed_ptr as *mut c_void);
+        }
+        assert_eq!(CryptDestroyKey(h_ca_key), TRUE);
+
+        // 2. CryptImportPublicKeyInfoEx with forced aiKeyAlg = CALG_RSA_SIGN + PKCS_7_ASN_ENCODING
+        let mut h_sign_key: usize = 0;
+        assert_eq!(
+            CryptImportPublicKeyInfoEx(
+                hprov,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                ca_spki_ptr,
+                CALG_RSA_SIGN,
+                0,
+                std::ptr::null_mut(),
+                &mut h_sign_key,
+            ),
+            TRUE
+        );
+        alg_id = 0;
+        param_len = 4;
+        assert_eq!(
+            CryptGetKeyParam(
+                h_sign_key,
+                KP_ALGID,
+                &mut alg_id as *mut u32 as *mut u8,
+                &mut param_len,
+                0,
+            ),
+            TRUE
+        );
+        assert_eq!(alg_id, CALG_RSA_SIGN);
+        let mut sign_blob_len = 0u32;
+        assert_eq!(
+            CryptExportKey(h_sign_key, 0, PUBLICKEYBLOB, 0, std::ptr::null_mut(), &mut sign_blob_len),
+            TRUE
+        );
+        let mut sign_blob = vec![0u8; sign_blob_len as usize];
+        assert_eq!(
+            CryptExportKey(h_sign_key, 0, PUBLICKEYBLOB, 0, sign_blob.as_mut_ptr(), &mut sign_blob_len),
+            TRUE
+        );
+        assert_eq!(u32::from_le_bytes(sign_blob[4..8].try_into().unwrap()), CALG_RSA_SIGN);
+        assert_eq!(CryptDestroyKey(h_sign_key), TRUE);
+
+        // PKCS_7_ASN_ENCODING alone is also accepted.
+        let mut h_pkcs7_key: usize = 0;
+        assert_eq!(
+            CryptImportPublicKeyInfo(hprov, PKCS_7_ASN_ENCODING, ca_spki_ptr, &mut h_pkcs7_key),
+            TRUE
+        );
+        assert_eq!(CryptDestroyKey(h_pkcs7_key), TRUE);
+
+        // Non-RSA aiKeyAlg override (CALG_DES) must fail with NTE_BAD_ALGID and preserve *phKey.
+        let mut h_bad_alg = SENTINEL_HKEY;
+        assert_eq!(
+            CryptImportPublicKeyInfoEx(
+                hprov,
+                X509_ASN_ENCODING,
+                ca_spki_ptr,
+                CALG_DES,
+                0,
+                std::ptr::null_mut(),
+                &mut h_bad_alg,
+            ),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), NTE_BAD_ALGID);
+        assert_eq!(h_bad_alg, SENTINEL_HKEY);
+
+        // 3. Generated 2048-bit CAPI RSA keypair -> PUBLICKEYBLOB -> DER SPKI ->
+        //    CryptImportPublicKeyInfo -> CryptVerifySignature + CryptEncrypt/CryptDecrypt round-trip.
+        let mut h_gen_sign: usize = 0;
+        assert_eq!(
+            CryptGenKey(hprov, AT_SIGNATURE, (2048 << 16) | CRYPT_EXPORTABLE, &mut h_gen_sign),
+            TRUE
+        );
+        let mut h_gen_xchg: usize = 0;
+        assert_eq!(
+            CryptGenKey(hprov, AT_KEYEXCHANGE, (2048 << 16) | CRYPT_EXPORTABLE, &mut h_gen_xchg),
+            TRUE
+        );
+        for &(h_priv, oid_z) in &[
+            (h_gen_sign, b"1.2.840.113549.1.1.10\0".as_slice()), // RSASSA-PSS OID
+            (h_gen_xchg, b"1.2.840.113549.1.1.7\0".as_slice()),  // RSAES-OAEP OID
+        ] {
+            let mut blen = 0u32;
+            assert_eq!(CryptExportKey(h_priv, 0, PUBLICKEYBLOB, 0, std::ptr::null_mut(), &mut blen), TRUE);
+            let mut blob = vec![0u8; blen as usize];
+            assert_eq!(CryptExportKey(h_priv, 0, PUBLICKEYBLOB, 0, blob.as_mut_ptr(), &mut blen), TRUE);
+            let mut der_ptr: *mut u8 = std::ptr::null_mut();
+            let mut der_len = 0u32;
+            assert_eq!(
+                CryptEncodeObjectEx(
+                    X509_ASN_ENCODING,
+                    RSA_CSP_PUBLICKEYBLOB as *const u8,
+                    blob.as_ptr() as *const c_void,
+                    CRYPT_ENCODE_ALLOC_FLAG,
+                    std::ptr::null(),
+                    &mut der_ptr as *mut *mut u8 as *mut c_void,
+                    &mut der_len,
+                ),
+                TRUE
+            );
+            let spki = CertPublicKeyInfo {
+                algorithm: CryptAlgId {
+                    psz_obj_id: oid_z.as_ptr(),
+                    parameters: CryptDataBlob { cb_data: 0, pb_data: std::ptr::null() },
+                },
+                public_key: CryptBitBlob {
+                    cb_data: der_len,
+                    pb_data: der_ptr,
+                    c_unused_bits: 0,
+                },
+            };
+            let mut h_imp: usize = 0;
+            assert_eq!(
+                CryptImportPublicKeyInfo(
+                    hprov,
+                    X509_ASN_ENCODING,
+                    &spki as *const _ as *const c_void,
+                    &mut h_imp,
+                ),
+                TRUE
+            );
+            if h_priv == h_gen_sign {
+                let mut h_h: usize = 0;
+                assert_eq!(CryptCreateHash(hprov, CALG_SHA_256, 0, 0, &mut h_h), TRUE);
+                assert_eq!(CryptHashData(h_h, b"spki capi verify".as_ptr(), 16, 0), TRUE);
+                let mut slen = 0u32;
+                assert_eq!(CryptSignHashW(h_h, AT_SIGNATURE, std::ptr::null(), 0, std::ptr::null_mut(), &mut slen), TRUE);
+                let mut sig = vec![0u8; slen as usize];
+                assert_eq!(CryptSignHashW(h_h, AT_SIGNATURE, std::ptr::null(), 0, sig.as_mut_ptr(), &mut slen), TRUE);
+                assert_eq!(CryptVerifySignatureW(h_h, sig.as_ptr(), slen, h_imp, std::ptr::null(), 0), TRUE);
+                assert_eq!(CryptDestroyHash(h_h), TRUE);
+            } else {
+                let mut buf = vec![0u8; 256];
+                let msg = b"encrypt with imported SPKI";
+                buf[..msg.len()].copy_from_slice(msg);
+                let mut dlen = msg.len() as u32;
+                assert_eq!(CryptEncrypt(h_imp, 0, TRUE, 0, buf.as_mut_ptr(), &mut dlen, 256), TRUE);
+                assert_eq!(dlen, 256);
+                assert_eq!(CryptDecrypt(h_gen_xchg, 0, TRUE, 0, buf.as_mut_ptr(), &mut dlen), TRUE);
+                assert_eq!(&buf[..dlen as usize], msg);
+            }
+            assert_eq!(CryptDestroyKey(h_imp), TRUE);
+            crate::kernel32::memory::LocalFree(der_ptr as *mut c_void);
+        }
+        assert_eq!(CryptDestroyKey(h_gen_sign), TRUE);
+        assert_eq!(CryptDestroyKey(h_gen_xchg), TRUE);
+
+        // 4. Unaligned CERT_PUBLIC_KEY_INFO struct (+1 byte offset) and unaligned *phKey (+1 offset).
+        let spki_sz = std::mem::size_of::<CertPublicKeyInfo>();
+        let mut unaligned_spki = vec![0u8; spki_sz + 3];
+        std::ptr::write_unaligned(unaligned_spki.as_mut_ptr().add(1) as *mut CertPublicKeyInfo, copy_ca_spki());
+        let mut unaligned_key_buf = [0u8; std::mem::size_of::<usize>() + 3];
+        assert_eq!(
+            CryptImportPublicKeyInfo(
+                hprov,
+                X509_ASN_ENCODING,
+                unaligned_spki.as_ptr().add(1) as *const c_void,
+                unaligned_key_buf.as_mut_ptr().add(1) as *mut usize,
+            ),
+            TRUE
+        );
+        let h_unaligned = std::ptr::read_unaligned(unaligned_key_buf.as_ptr().add(1) as *const usize);
+        assert_ne!(h_unaligned, 0);
+        assert_eq!(CryptDestroyKey(h_unaligned), TRUE);
+
+        // 5. Error & edge cases (every failure must preserve *phKey and set exact GetLastError).
+        let mut h_out = SENTINEL_HKEY;
+        assert_eq!(CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, std::ptr::null(), &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        assert_eq!(CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, ca_spki_ptr, std::ptr::null_mut()), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+        // Encoding check runs BEFORE provider check (matches Windows / Wine encode.c tests).
+        assert_eq!(CryptImportPublicKeyInfo(0, 0, ca_spki_ptr, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        assert_eq!(CryptImportPublicKeyInfo(hprov, 0, ca_spki_ptr, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        assert_eq!(CryptImportPublicKeyInfo(hprov, 2 /* X509_NDR_ENCODING */, ca_spki_ptr, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        // Zero or invalid HCRYPTPROV with valid encoding -> ERROR_INVALID_PARAMETER.
+        assert_eq!(CryptImportPublicKeyInfo(0, X509_ASN_ENCODING, ca_spki_ptr, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        assert_eq!(CryptImportPublicKeyInfo(0x1234_5678, X509_ASN_ENCODING, ca_spki_ptr, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        // Released HCRYPTPROV handle -> ERROR_INVALID_PARAMETER and preserve *phKey.
+        let mut h_released: usize = 0;
+        assert_eq!(
+            CryptAcquireContextW(
+                &mut h_released,
+                std::ptr::null(),
+                std::ptr::null(),
+                PROV_RSA_AES,
+                CRYPT_VERIFYCONTEXT,
+            ),
+            TRUE
+        );
+        assert_eq!(CryptReleaseContext(h_released, 0), TRUE);
+        assert_eq!(CryptImportPublicKeyInfo(h_released, X509_ASN_ENCODING, ca_spki_ptr, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        // Unknown algorithm OID -> ERROR_FILE_NOT_FOUND.
+        let mut bad_oid_spki = copy_ca_spki();
+        bad_oid_spki.algorithm.psz_obj_id = b"1.2.3.4.5.99\0".as_ptr();
+        assert_eq!(
+            CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &bad_oid_spki as *const _ as *const c_void, &mut h_out),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        // Known non-RSA CAPI OIDs (DSA / DH) -> NTE_BAD_ALGID.
+        for oid_z in [b"1.2.840.10040.4.1\0".as_slice(), b"1.2.840.113549.1.3.1\0".as_slice()] {
+            let mut non_rsa = copy_ca_spki();
+            non_rsa.algorithm.psz_obj_id = oid_z.as_ptr();
+            assert_eq!(
+                CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &non_rsa as *const _ as *const c_void, &mut h_out),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), NTE_BAD_ALGID);
+            assert_eq!(h_out, SENTINEL_HKEY);
+        }
+
+        // ECC OID with uncompressed EC point (0x04 || X || Y) -> CRYPT_E_ASN1_BADTAG (even with hProv=0).
+        let fake_ec_pt = [0x04u8; 65];
+        let p256_param_der = encode_der_tlv(0x06, &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]);
+        let ecc_spki_dummy = CertPublicKeyInfo {
+            algorithm: CryptAlgId {
+                psz_obj_id: b"1.2.840.10045.2.1\0".as_ptr(),
+                parameters: CryptDataBlob {
+                    cb_data: p256_param_der.len() as u32,
+                    pb_data: p256_param_der.as_ptr(),
+                },
+            },
+            public_key: CryptBitBlob {
+                cb_data: fake_ec_pt.len() as u32,
+                pb_data: fake_ec_pt.as_ptr(),
+                c_unused_bits: 0,
+            },
+        };
+        assert_eq!(
+            CryptImportPublicKeyInfo(0, X509_ASN_ENCODING, &ecc_spki_dummy as *const _ as *const c_void, &mut h_out),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), CRYPT_E_ASN1_BADTAG);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        // Empty PublicKey (cbData = 0) -> CRYPT_E_ASN1_EOD.
+        let mut empty_spki = copy_ca_spki();
+        empty_spki.public_key.cb_data = 0;
+        empty_spki.public_key.pb_data = std::ptr::null();
+        assert_eq!(
+            CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &empty_spki as *const _ as *const c_void, &mut h_out),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), CRYPT_E_ASN1_EOD);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        // Non-zero cbData with null pbData -> ERROR_INVALID_PARAMETER.
+        let mut null_pk_spki = copy_ca_spki();
+        null_pk_spki.public_key.pb_data = std::ptr::null();
+        assert_eq!(
+            CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &null_pk_spki as *const _ as *const c_void, &mut h_out),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+        // Null pszObjId with non-empty PublicKey -> ERROR_INVALID_PARAMETER.
+        let mut null_oid_spki = copy_ca_spki();
+        null_oid_spki.algorithm.psz_obj_id = std::ptr::null();
+        assert_eq!(
+            CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &null_oid_spki as *const _ as *const c_void, &mut h_out),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+        // Malformed DER public key variants
+        let rsa_oid = b"1.2.840.113549.1.1.1\0";
+        let mk_rsa_spki = |bytes: &[u8]| CertPublicKeyInfo {
+            algorithm: CryptAlgId {
+                psz_obj_id: rsa_oid.as_ptr(),
+                parameters: CryptDataBlob { cb_data: 0, pb_data: std::ptr::null() },
+            },
+            public_key: CryptBitBlob {
+                cb_data: bytes.len() as u32,
+                pb_data: bytes.as_ptr(),
+                c_unused_bits: 0,
+            },
+        };
+        // Wrong outer tag -> CRYPT_E_ASN1_BADTAG
+        let bad_tag_der = [0x04u8, 0x04, 1, 2, 3, 4];
+        let s = mk_rsa_spki(&bad_tag_der);
+        assert_eq!(CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &s as *const _ as *const c_void, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), CRYPT_E_ASN1_BADTAG);
+        // Truncated SEQUENCE -> CRYPT_E_ASN1_EOD
+        let trunc_der = [0x30u8, 0x20, 0x02, 0x08, 0x01, 0x02];
+        let s = mk_rsa_spki(&trunc_der);
+        assert_eq!(CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &s as *const _ as *const c_void, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), CRYPT_E_ASN1_EOD);
+        // Missing exponent INTEGER -> CRYPT_E_ASN1_EOD
+        let one_int = encode_der_tlv(0x30, &encode_der_tlv(0x02, &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08]));
+        let s = mk_rsa_spki(&one_int);
+        assert_eq!(CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &s as *const _ as *const c_void, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), CRYPT_E_ASN1_EOD);
+        // Wrong child tag -> CRYPT_E_ASN1_BADTAG
+        let bad_child = encode_der_tlv(
+            0x30,
+            &[encode_der_tlv(0x04, &[1, 2, 3, 4, 5, 6, 7, 8]), encode_der_tlv(0x02, &[0x03])].concat(),
+        );
+        let s = mk_rsa_spki(&bad_child);
+        assert_eq!(CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &s as *const _ as *const c_void, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), CRYPT_E_ASN1_BADTAG);
+        // Oversized (>32-bit) public exponent -> CRYPT_E_ASN1_LARGE
+        let big_exp = encode_der_tlv(
+            0x30,
+            &[
+                encode_der_tlv(0x02, &[0x00, 0xC1, 2, 3, 4, 5, 6, 7, 8]),
+                encode_der_tlv(0x02, &[0x01, 0x00, 0x00, 0x00, 0x01]),
+            ]
+            .concat(),
+        );
+        let s = mk_rsa_spki(&big_exp);
+        assert_eq!(CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &s as *const _ as *const c_void, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), CRYPT_E_ASN1_LARGE);
+        // Tiny 32-bit modulus (<64-bit minimum in CAPI) -> NTE_BAD_DATA
+        let tiny_mod = encode_der_tlv(
+            0x30,
+            &[encode_der_tlv(0x02, &[0x01, 0x02, 0x03, 0x04]), encode_der_tlv(0x02, &[0x01, 0x00, 0x01])].concat(),
+        );
+        let s = mk_rsa_spki(&tiny_mod);
+        assert_eq!(CryptImportPublicKeyInfo(hprov, X509_ASN_ENCODING, &s as *const _ as *const c_void, &mut h_out), FALSE);
+        assert_eq!(crate::teb::last_error(), NTE_BAD_DATA);
+        assert_eq!(h_out, SENTINEL_HKEY);
+
+        // 6. CryptImportPublicKeyInfoEx2 (CNG): RSA cert verification + ECDSA P-256 + ECDH P-256 + errors.
+        let mut bkey_rsa: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            CryptImportPublicKeyInfoEx2(
+                X509_ASN_ENCODING,
+                ca_spki_ptr,
+                CRYPT_OID_INFO_PUBKEY_SIGN_KEY_FLAG,
+                std::ptr::null_mut(),
+                &mut bkey_rsa,
+            ),
+            TRUE
+        );
+        assert!(!bkey_rsa.is_null());
+        // Verify RSA2048_CA_DER self-signature using BCryptVerifySignature!
+        let mut ca_sci_ptr: *mut CertSignedContentInfo = std::ptr::null_mut();
+        let mut ca_sci_len = 0u32;
+        assert_eq!(
+            CryptDecodeObjectEx(
+                X509_ASN_ENCODING,
+                X509_CERT as *const u8,
+                RSA2048_CA_DER.as_ptr(),
+                RSA2048_CA_DER.len() as u32,
+                CRYPT_DECODE_ALLOC_FLAG,
+                std::ptr::null(),
+                &mut ca_sci_ptr as *mut _ as *mut c_void,
+                &mut ca_sci_len,
+            ),
+            TRUE
+        );
+        let ca_sci = std::ptr::read_unaligned(ca_sci_ptr);
+        let mut tbs_sha256 = crate::misc::bcrypt::Digest::Sha256.hash(std::slice::from_raw_parts(
+            ca_sci.to_be_signed.pb_data,
+            ca_sci.to_be_signed.cb_data as usize,
+        ));
+        // CryptDecodeObjectEx(X509_CERT) reversed signature to LE for CAPI; CNG expects BE.
+        let mut sig_be = std::slice::from_raw_parts(
+            ca_sci.signature.pb_data,
+            ca_sci.signature.cb_data as usize,
+        )
+        .to_vec();
+        sig_be.reverse();
+        let sha256_w = crate::strings::to_wide_z("SHA256");
+        let mut pad = BcryptPkcs1PaddingInfo { psz_alg_id: sha256_w.as_ptr() };
+        assert_eq!(
+            BCryptVerifySignature(
+                bkey_rsa,
+                &mut pad as *mut _ as *mut c_void,
+                tbs_sha256.as_mut_ptr(),
+                tbs_sha256.len() as u32,
+                sig_be.as_mut_ptr(),
+                sig_be.len() as u32,
+                BCRYPT_PAD_PKCS1,
+            ),
+            0
+        );
+        assert_eq!(BCryptDestroyKey(bkey_rsa), 0);
+        crate::kernel32::memory::LocalFree(ca_sci_ptr as *mut c_void);
+
+        // ECDSA P-256 keypair -> X.509 ECC SPKI -> CryptImportPublicKeyInfoEx2 -> BCryptVerifySignature.
+        let mut h_ec_priv: *mut c_void = std::ptr::null_mut();
+        assert_eq!(BCryptGenerateKeyPair(BCRYPT_ECDSA_P256_ALG_HANDLE, &mut h_ec_priv, 256, 0), 0);
+        assert_eq!(BCryptFinalizeKeyPair(h_ec_priv, 0), 0);
+        let ecc_pub_w = crate::strings::to_wide_z("ECCPUBLICBLOB");
+        let mut ecc_blob_len = 0u32;
+        assert_eq!(
+            BCryptExportKey(
+                h_ec_priv,
+                std::ptr::null_mut(),
+                ecc_pub_w.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                &mut ecc_blob_len,
+                0,
+            ),
+            0
+        );
+        let mut ecc_blob = vec![0u8; ecc_blob_len as usize];
+        assert_eq!(
+            BCryptExportKey(
+                h_ec_priv,
+                std::ptr::null_mut(),
+                ecc_pub_w.as_ptr(),
+                ecc_blob.as_mut_ptr(),
+                ecc_blob_len,
+                &mut ecc_blob_len,
+                0,
+            ),
+            0
+        );
+        assert_eq!(ecc_blob.len(), 8 + 64);
+        let mut sec1_pt = Vec::with_capacity(65);
+        sec1_pt.push(0x04);
+        sec1_pt.extend_from_slice(&ecc_blob[8..]);
+        let ec_spki = CertPublicKeyInfo {
+            algorithm: CryptAlgId {
+                psz_obj_id: b"1.2.840.10045.2.1\0".as_ptr(),
+                parameters: CryptDataBlob {
+                    cb_data: p256_param_der.len() as u32,
+                    pb_data: p256_param_der.as_ptr(),
+                },
+            },
+            public_key: CryptBitBlob {
+                cb_data: sec1_pt.len() as u32,
+                pb_data: sec1_pt.as_ptr(),
+                c_unused_bits: 0,
+            },
+        };
+        let mut bkey_ecdsa: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            CryptImportPublicKeyInfoEx2(
+                X509_ASN_ENCODING,
+                &ec_spki as *const _ as *const c_void,
+                0,
+                std::ptr::null_mut(),
+                &mut bkey_ecdsa,
+            ),
+            TRUE
+        );
+        let mut msg_hash = crate::misc::bcrypt::Digest::Sha256.hash(b"cng ecdsa spki import");
+        let mut ec_sig_len = 0u32;
+        assert_eq!(
+            BCryptSignHash(
+                h_ec_priv,
+                std::ptr::null_mut(),
+                msg_hash.as_mut_ptr(),
+                msg_hash.len() as u32,
+                std::ptr::null_mut(),
+                0,
+                &mut ec_sig_len,
+                0,
+            ),
+            0
+        );
+        let mut ec_sig = vec![0u8; ec_sig_len as usize];
+        assert_eq!(
+            BCryptSignHash(
+                h_ec_priv,
+                std::ptr::null_mut(),
+                msg_hash.as_mut_ptr(),
+                msg_hash.len() as u32,
+                ec_sig.as_mut_ptr(),
+                ec_sig_len,
+                &mut ec_sig_len,
+                0,
+            ),
+            0
+        );
+        assert_eq!(
+            BCryptVerifySignature(
+                bkey_ecdsa,
+                std::ptr::null_mut(),
+                msg_hash.as_mut_ptr(),
+                msg_hash.len() as u32,
+                ec_sig.as_mut_ptr(),
+                ec_sig_len,
+                0,
+            ),
+            0
+        );
+        assert_eq!(BCryptDestroyKey(bkey_ecdsa), 0);
+        assert_eq!(BCryptDestroyKey(h_ec_priv), 0);
+
+        // ECC P-256 with CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG -> usable ECDH public key!
+        let mut bkey_ecdh_pub: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            CryptImportPublicKeyInfoEx2(
+                X509_ASN_ENCODING,
+                &ec_spki as *const _ as *const c_void,
+                CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG,
+                std::ptr::null_mut(),
+                &mut bkey_ecdh_pub,
+            ),
+            TRUE
+        );
+        let mut h_ecdh_priv: *mut c_void = std::ptr::null_mut();
+        assert_eq!(BCryptGenerateKeyPair(BCRYPT_ECDH_P256_ALG_HANDLE, &mut h_ecdh_priv, 256, 0), 0);
+        assert_eq!(BCryptFinalizeKeyPair(h_ecdh_priv, 0), 0);
+        let mut h_secret: *mut c_void = std::ptr::null_mut();
+        assert_eq!(BCryptSecretAgreement(h_ecdh_priv, bkey_ecdh_pub, &mut h_secret, 0), 0);
+        assert_eq!(BCryptDestroySecret(h_secret), 0);
+        assert_eq!(BCryptDestroyKey(h_ecdh_priv), 0);
+        assert_eq!(BCryptDestroyKey(bkey_ecdh_pub), 0);
+
+        // ECDSA P-384 and P-521 end-to-end SPKI -> CryptImportPublicKeyInfoEx2 -> BCryptVerifySignature.
+        for &(alg_h, bits, oid_val) in &[
+            (0x0000_02F1usize as *mut c_void, 384u32, &[0x2B, 0x81, 0x04, 0x00, 0x22][..]),
+            (0x0000_0301usize as *mut c_void, 521u32, &[0x2B, 0x81, 0x04, 0x00, 0x23][..]),
+        ] {
+            let mut h_p: *mut c_void = std::ptr::null_mut();
+            assert_eq!(BCryptGenerateKeyPair(alg_h, &mut h_p, bits, 0), 0);
+            assert_eq!(BCryptFinalizeKeyPair(h_p, 0), 0);
+            let mut bl = 0u32;
+            assert_eq!(BCryptExportKey(h_p, std::ptr::null_mut(), ecc_pub_w.as_ptr(), std::ptr::null_mut(), 0, &mut bl, 0), 0);
+            let mut eb = vec![0u8; bl as usize];
+            assert_eq!(BCryptExportKey(h_p, std::ptr::null_mut(), ecc_pub_w.as_ptr(), eb.as_mut_ptr(), bl, &mut bl, 0), 0);
+            let mut pt = Vec::with_capacity(1 + eb.len() - 8);
+            pt.push(0x04);
+            pt.extend_from_slice(&eb[8..]);
+            let param_der = encode_der_tlv(0x06, oid_val);
+            let spki_n = CertPublicKeyInfo {
+                algorithm: CryptAlgId {
+                    psz_obj_id: b"1.2.840.10045.2.1\0".as_ptr(),
+                    parameters: CryptDataBlob { cb_data: param_der.len() as u32, pb_data: param_der.as_ptr() },
+                },
+                public_key: CryptBitBlob { cb_data: pt.len() as u32, pb_data: pt.as_ptr(), c_unused_bits: 0 },
+            };
+            let mut h_pub_n: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, &spki_n as *const _ as *const c_void, 0, std::ptr::null_mut(), &mut h_pub_n),
+                TRUE
+            );
+            let mut digest_n = crate::misc::bcrypt::Digest::Sha384.hash(b"cng p384/p521 verify");
+            let mut sl = 0u32;
+            assert_eq!(BCryptSignHash(h_p, std::ptr::null_mut(), digest_n.as_mut_ptr(), digest_n.len() as u32, std::ptr::null_mut(), 0, &mut sl, 0), 0);
+            let mut sbuf = vec![0u8; sl as usize];
+            assert_eq!(BCryptSignHash(h_p, std::ptr::null_mut(), digest_n.as_mut_ptr(), digest_n.len() as u32, sbuf.as_mut_ptr(), sl, &mut sl, 0), 0);
+            assert_eq!(BCryptVerifySignature(h_pub_n, std::ptr::null_mut(), digest_n.as_mut_ptr(), digest_n.len() as u32, sbuf.as_mut_ptr(), sl, 0), 0);
+            assert_eq!(BCryptDestroyKey(h_pub_n), 0);
+            assert_eq!(BCryptDestroyKey(h_p), 0);
+        }
+
+        // CryptImportPublicKeyInfoEx2 error cases (preserve *phKey)
+        let mut bkey_out = SENTINEL_BKEY;
+        assert_eq!(CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, std::ptr::null(), 0, std::ptr::null_mut(), &mut bkey_out), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        assert_eq!(bkey_out, SENTINEL_BKEY);
+
+        assert_eq!(CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, ca_spki_ptr, 0, std::ptr::null_mut(), std::ptr::null_mut()), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+        assert_eq!(
+            CryptImportPublicKeyInfoEx2(0, ca_spki_ptr, 0, std::ptr::null_mut(), &mut bkey_out),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+        assert_eq!(bkey_out, SENTINEL_BKEY);
+
+        assert_eq!(
+            CryptImportPublicKeyInfoEx2(
+                X509_ASN_ENCODING,
+                &empty_spki as *const _ as *const c_void,
+                0,
+                std::ptr::null_mut(),
+                &mut bkey_out,
+            ),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), CRYPT_E_ASN1_EOD);
+        assert_eq!(bkey_out, SENTINEL_BKEY);
+
+        assert_eq!(
+            CryptImportPublicKeyInfoEx2(
+                X509_ASN_ENCODING,
+                &bad_oid_spki as *const _ as *const c_void,
+                0,
+                std::ptr::null_mut(),
+                &mut bkey_out,
+            ),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), NTE_BAD_ALGID);
+        assert_eq!(bkey_out, SENTINEL_BKEY);
+
+        // Truncated uncompressed ECC point -> NTE_BAD_DATA
+        let short_ec_pt = [0x04u8; 33];
+        let short_ec_spki = CertPublicKeyInfo {
+            algorithm: CryptAlgId {
+                psz_obj_id: b"1.2.840.10045.2.1\0".as_ptr(),
+                parameters: CryptDataBlob { cb_data: p256_param_der.len() as u32, pb_data: p256_param_der.as_ptr() },
+            },
+            public_key: CryptBitBlob { cb_data: short_ec_pt.len() as u32, pb_data: short_ec_pt.as_ptr(), c_unused_bits: 0 },
+        };
+        assert_eq!(
+            CryptImportPublicKeyInfoEx2(X509_ASN_ENCODING, &short_ec_spki as *const _ as *const c_void, 0, std::ptr::null_mut(), &mut bkey_out),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), NTE_BAD_DATA);
+        assert_eq!(bkey_out, SENTINEL_BKEY);
+
+        // Compressed ECC point (0x02 ...) -> NTE_BAD_ALGID
+        let mut comp_pt = [0x02u8; 33];
+        comp_pt[1] = 0x11;
+        let comp_ec_spki = CertPublicKeyInfo {
+            algorithm: CryptAlgId {
+                psz_obj_id: b"1.2.840.10045.2.1\0".as_ptr(),
+                parameters: CryptDataBlob {
+                    cb_data: p256_param_der.len() as u32,
+                    pb_data: p256_param_der.as_ptr(),
+                },
+            },
+            public_key: CryptBitBlob {
+                cb_data: comp_pt.len() as u32,
+                pb_data: comp_pt.as_ptr(),
+                c_unused_bits: 0,
+            },
+        };
+        assert_eq!(
+            CryptImportPublicKeyInfoEx2(
+                X509_ASN_ENCODING,
+                &comp_ec_spki as *const _ as *const c_void,
+                0,
+                std::ptr::null_mut(),
+                &mut bkey_out,
+            ),
+            FALSE
+        );
+        assert_eq!(crate::teb::last_error(), NTE_BAD_ALGID);
+        assert_eq!(bkey_out, SENTINEL_BKEY);
+
+        CertFreeCertificateContext(ca_ctx);
+        assert_eq!(CryptReleaseContext(hprov, 0), TRUE);
+    }
+}
