@@ -86,7 +86,7 @@ pub(super) unsafe extern "win64" fn factory_create_swap_chain(
     if desc.is_null() || out.is_null() {
         return DXGI_ERROR_INVALID_CALL;
     }
-    let d = *desc;
+    let d = std::ptr::read_unaligned(desc);
     let d1 = SwapChainDesc1 {
         width: d.width,
         height: d.height,

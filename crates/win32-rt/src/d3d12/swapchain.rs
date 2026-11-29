@@ -21,6 +21,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 const DXGI_STATUS_OCCLUDED: HRESULT = 0x087A_0001;
 const DXGI_PRESENT_TEST: u32 = 0x1;
 const FLAG_FRAME_LATENCY_WAITABLE_OBJECT: u32 = 0x40;
+const FLAG_ALLOW_TEARING: u32 = 0x800;
+const IMMUTABLE_RESIZE_FLAGS: u32 = FLAG_FRAME_LATENCY_WAITABLE_OBJECT | FLAG_ALLOW_TEARING;
 
 struct State {
     sc: MtlSwapchain,
@@ -297,10 +299,17 @@ fn frame_csv_logger() -> Option<&'static Mutex<FrameCsvLogger>> {
 }
 
 pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize, desc: SwapChainDesc1, fs: Option<FullscreenDesc>, out: *mut *mut c_void) -> HRESULT {
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     let Some(q) = super::queue::from_ptr(queue) else {
         return failed!(DXGI_ERROR_INVALID_CALL, "CreateSwapChain: 'device' {queue:?} is not one of our D3D12 command queues");
     };
+    if q.q.kind != d3d12_metal::metal::queue::ListType::Direct {
+        return failed!(
+            DXGI_ERROR_INVALID_CALL,
+            "CreateSwapChain: D3D12 requires a DIRECT command queue (got {:?})",
+            q.q.kind
+        );
+    }
     if !matches!(desc.swap_effect, 3 | 4) {
         return failed!(DXGI_ERROR_INVALID_CALL, "CreateSwapChain: swap effect {} (D3D12 needs FLIP_SEQUENTIAL/FLIP_DISCARD)", desc.swap_effect);
     }
@@ -389,7 +398,7 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
         }),
     });
     crate::macos::set_active_swapchain_size(w, h);
-    *out = o as *mut c_void;
+    std::ptr::write_unaligned(out, o as *mut c_void);
     tr!(Call::CreateSwapChain { queue: queue as u64, swapchain: o as u64, desc: tr::raw(&d) });
     log::info!(target: "d3d", "CreateSwapChain(hwnd {hwnd:#x}, {w}x{h}, {}, {count} buffers, flags {:#x}) -> {o:?}", d3d12_metal::format::name(desc.format), desc.flags);
     S_OK
@@ -421,6 +430,9 @@ unsafe fn do_present_traced(this: PS, sync: u32, flags: u32) -> HRESULT {
 }
 
 unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
+    if sync > 4 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
     let s = Obj::get(this);
     if flags & DXGI_PRESENT_TEST != 0 {
         return S_OK;
@@ -613,8 +625,11 @@ unsafe extern "win64" fn get_buffer(this: PS, i: u32, riid: *const Guid, out: *m
 }
 
 unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target: *mut c_void) -> HRESULT {
-    let s = Obj::get(this);
     let want_fs = fullscreen != 0;
+    if !want_fs && !target.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    let s = Obj::get(this);
     let target_rect = if want_fs && !target.is_null() {
         crate::dxgi::adapter::output_monitor_rect(target)
     } else {
@@ -751,6 +766,13 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     super::cs::flush();
     let s = Obj::get(this);
     let mut st = s.st.lock().unwrap();
+    if (flags ^ st.desc.flags) & IMMUTABLE_RESIZE_FLAGS != 0 {
+        return failed!(
+            E_INVALIDARG,
+            "ResizeBuffers: cannot change immutable swapchain flags (old {:#x}, new {flags:#x})",
+            st.desc.flags
+        );
+    }
     for (i, b) in st.buffers.iter().enumerate() {
         let refs = (**b).refs.load(Ordering::Acquire);
         if refs > 1 {
@@ -861,7 +883,7 @@ unsafe extern "win64" fn set_background_color(this: PS, color: *const [f32; 4]) 
     if color.is_null() {
         return E_INVALIDARG;
     }
-    Obj::get(this).st.lock().unwrap().bg_color = *color;
+    Obj::get(this).st.lock().unwrap().bg_color = std::ptr::read_unaligned(color);
     S_OK
 }
 
@@ -869,7 +891,7 @@ unsafe extern "win64" fn get_background_color(this: PS, out: *mut [f32; 4]) -> H
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = Obj::get(this).st.lock().unwrap().bg_color;
+    std::ptr::write_unaligned(out, Obj::get(this).st.lock().unwrap().bg_color);
     S_OK
 }
 
@@ -912,7 +934,7 @@ unsafe extern "win64" fn set_matrix_transform(this: PS, m: *const [f32; 6]) -> H
     if m.is_null() {
         return E_INVALIDARG;
     }
-    Obj::get(this).st.lock().unwrap().matrix = *m;
+    Obj::get(this).st.lock().unwrap().matrix = std::ptr::read_unaligned(m);
     S_OK
 }
 
@@ -920,15 +942,18 @@ unsafe extern "win64" fn get_matrix_transform(this: PS, out: *mut [f32; 6]) -> H
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = Obj::get(this).st.lock().unwrap().matrix;
+    std::ptr::write_unaligned(out, Obj::get(this).st.lock().unwrap().matrix);
     S_OK
 }
 
 unsafe extern "win64" fn set_maximum_frame_latency(this: PS, n: u32) -> HRESULT {
+    let mut st = Obj::get(this).st.lock().unwrap();
+    if st.desc.flags & FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
     if n == 0 || n > 16 {
         return failed!(DXGI_ERROR_INVALID_CALL, "SetMaximumFrameLatency({n})");
     }
-    let mut st = Obj::get(this).st.lock().unwrap();
     let prev = st.max_latency;
     if n > prev {
         let delta = n - prev;
@@ -952,9 +977,13 @@ unsafe extern "win64" fn set_maximum_frame_latency(this: PS, n: u32) -> HRESULT 
     S_OK
 }
 
-/// A new handle to the latency semaphore (the caller closes it).
+/// A new handle to the latency semaphore (the caller closes it), or `NULL`
+/// if the swap chain was not created with `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT`.
 unsafe extern "win64" fn get_frame_latency_waitable_object(this: PS) -> HANDLE {
     let st = Obj::get(this).st.lock().unwrap();
+    if st.desc.flags & FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0 {
+        return std::ptr::null_mut();
+    }
     crate::handles::insert(st.latency.clone())
 }
 
@@ -962,7 +991,11 @@ unsafe extern "win64" fn get_maximum_frame_latency(this: PS, out: *mut u32) -> H
     if out.is_null() {
         return E_INVALIDARG;
     }
-    std::ptr::write_unaligned(out, Obj::get(this).st.lock().unwrap().max_latency);
+    let st = Obj::get(this).st.lock().unwrap();
+    if st.desc.flags & FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    std::ptr::write_unaligned(out, st.max_latency);
     S_OK
 }
 
@@ -1328,6 +1361,91 @@ mod tests {
             crate::handles::close(waitable);
             com_release(sc);
             com_release(queue);
+            com_release(device);
+            com_release(factory);
+        }
+        match prev_headless {
+            Some(v) => std::env::set_var("PORT_HEADLESS", v),
+            None => std::env::remove_var("PORT_HEADLESS"),
+        }
+    }
+
+    #[test]
+    fn d3d12_swapchain_queue_type_latency_flags_present_and_resize_conformance() {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_headless = std::env::var_os("PORT_HEADLESS");
+        std::env::set_var("PORT_HEADLESS", "1");
+        unsafe {
+            let mut factory: *mut c_void = std::ptr::null_mut();
+            let mut device: *mut c_void = std::ptr::null_mut();
+            let mut direct_q: *mut c_void = std::ptr::null_mut();
+            let mut compute_q: *mut c_void = std::ptr::null_mut();
+            let mut copy_q: *mut c_void = std::ptr::null_mut();
+            assert_eq!(crate::dxgi::CreateDXGIFactory1(&crate::dxgi::IID_IDXGIFactory1, &mut factory), S_OK);
+            assert_eq!(
+                crate::d3d12::D3D12CreateDevice(std::ptr::null_mut(), 0xb000, &crate::d3d12::vtables::IID_ID3D12Device, &mut device),
+                S_OK
+            );
+            let create_q: unsafe extern "win64" fn(*mut c_void, *const d3d12_metal::types::CommandQueueDesc, *const Guid, *mut *mut c_void) -> HRESULT =
+                std::mem::transmute((*(device as *const *const usize)).add(8).read());
+            let qd_direct = d3d12_metal::types::CommandQueueDesc { Type: 0, Priority: 0, Flags: 0, NodeMask: 0 };
+            let qd_compute = d3d12_metal::types::CommandQueueDesc { Type: 2, Priority: 0, Flags: 0, NodeMask: 0 };
+            let qd_copy = d3d12_metal::types::CommandQueueDesc { Type: 3, Priority: 0, Flags: 0, NodeMask: 0 };
+            assert_eq!(create_q(device, &qd_direct, &crate::d3d12::vtables::IID_ID3D12CommandQueue, &mut direct_q), S_OK);
+            assert_eq!(create_q(device, &qd_compute, &crate::d3d12::vtables::IID_ID3D12CommandQueue, &mut compute_q), S_OK);
+            assert_eq!(create_q(device, &qd_copy, &crate::d3d12::vtables::IID_ID3D12CommandQueue, &mut copy_q), S_OK);
+
+            let base_desc = SwapChainDesc1 {
+                width: 64,
+                height: 64,
+                format: 28,
+                sample_count: 1,
+                buffer_usage: 0x20,
+                buffer_count: 2,
+                swap_effect: 4,
+                flags: 0,
+                ..Default::default()
+            };
+            // Compute and copy queues must be rejected with DXGI_ERROR_INVALID_CALL.
+            let mut bad_sc: *mut c_void = 0x1usize as *mut c_void;
+            assert_eq!(create(factory as *mut Obj<Factory>, compute_q, 0, base_desc, None, &mut bad_sc), DXGI_ERROR_INVALID_CALL);
+            assert!(bad_sc.is_null());
+            bad_sc = 0x1usize as *mut c_void;
+            assert_eq!(create(factory as *mut Obj<Factory>, copy_q, 0, base_desc, None, &mut bad_sc), DXGI_ERROR_INVALID_CALL);
+            assert!(bad_sc.is_null());
+
+            // Non-waitable swapchain: waitable handle is NULL, latency getters/setters fail with DXGI_ERROR_INVALID_CALL.
+            let mut sc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(create(factory as *mut Obj<Factory>, direct_q, 0, base_desc, None, &mut sc), S_OK);
+            let sc_obj = sc as PS;
+            assert!(get_frame_latency_waitable_object(sc_obj).is_null());
+            assert_eq!(set_maximum_frame_latency(sc_obj, 2), DXGI_ERROR_INVALID_CALL);
+            let mut max_lat = 0xDEADu32;
+            assert_eq!(get_maximum_frame_latency(sc_obj, &mut max_lat), DXGI_ERROR_INVALID_CALL);
+            assert_eq!(max_lat, 0xDEAD);
+
+            // Present rejects SyncInterval > 4 (even with DXGI_PRESENT_TEST).
+            assert_eq!(do_present(sc_obj, 5, DXGI_PRESENT_TEST), DXGI_ERROR_INVALID_CALL);
+            assert_eq!(do_present(sc_obj, 4, DXGI_PRESENT_TEST), S_OK);
+
+            // SetFullscreenState(FALSE, non-null target) returns DXGI_ERROR_INVALID_CALL.
+            let mut out_mon: *mut c_void = std::ptr::null_mut();
+            assert_eq!(crate::dxgi::adapter::primary_output(factory as *mut Obj<Factory>, &mut out_mon), S_OK);
+            assert_eq!(set_fullscreen_state(sc_obj, FALSE, out_mon), DXGI_ERROR_INVALID_CALL);
+
+            // ResizeBuffers rejects toggling immutable flags (WAITABLE / ALLOW_TEARING) with E_INVALIDARG.
+            assert_eq!(do_resize(sc_obj, 2, 64, 64, 28, FLAG_FRAME_LATENCY_WAITABLE_OBJECT), E_INVALIDARG);
+            assert_eq!(do_resize(sc_obj, 2, 64, 64, 28, FLAG_ALLOW_TEARING), E_INVALIDARG);
+            assert_eq!(do_resize(sc_obj, 2, 64, 64, 28, 0), S_OK);
+
+            com_release(out_mon);
+            com_release(sc);
+            com_release(copy_q);
+            com_release(compute_q);
+            com_release(direct_q);
             com_release(device);
             com_release(factory);
         }
