@@ -9,8 +9,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+const ERROR_INVALID_HANDLE: u32 = 6;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const CLR_INVALID: u32 = 0xFFFF_FFFF;
+const BI_RGB: u32 = 0;
+const BI_BITFIELDS: u32 = 3;
 
 // Stock object indices
 const WHITE_BRUSH: u32 = 0;
@@ -407,7 +410,7 @@ fn is_stock(h: usize) -> bool {
 }
 
 fn stock_index(h: usize) -> Option<u32> {
-    is_stock(h).then_some(((h - STOCK_BASE) / 4) as u32)
+    is_stock(h).then(|| ((h - STOCK_BASE) / 4) as u32)
 }
 
 fn stock_brush(idx: u32) -> Option<BrushData> {
@@ -738,11 +741,11 @@ pub unsafe extern "win64" fn CreatePen(style: i32, width: i32, color: u32) -> us
     h
 }
 
-/// BITMAPINFOHEADER: biSize @0, biWidth @4 (i32), biHeight @8 (i32), biPlanes @12 (u16), biBitCount @14 (u16).
+/// Supports both `BITMAPINFOHEADER` (`biSize >= 40`) and `BITMAPCOREHEADER` (`bcSize == 12`).
 pub unsafe extern "win64" fn CreateDIBSection(
     _hdc: usize,
     pbmi: *const u8,
-    _usage: u32,
+    usage: u32,
     ppv_bits: *mut *mut std::ffi::c_void,
     _section: HANDLE,
     _offset: u32,
@@ -750,22 +753,45 @@ pub unsafe extern "win64" fn CreateDIBSection(
     if !ppv_bits.is_null() {
         ppv_bits.write_unaligned(std::ptr::null_mut());
     }
-    if pbmi.is_null() {
+    if pbmi.is_null() || usage > 2 {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let raw_w = (pbmi.add(4) as *const i32).read_unaligned();
-    let raw_h = (pbmi.add(8) as *const i32).read_unaligned();
-    let width = raw_w.unsigned_abs() as usize;
-    let height = raw_h.unsigned_abs() as usize;
-    if width == 0 || height == 0 {
+    let bi_size = (pbmi as *const u32).read_unaligned();
+    let (width, height, planes, raw_bpp, top_down) = if bi_size == 12 {
+        // BITMAPCOREHEADER: u32 bcSize, u16 bcWidth, u16 bcHeight, u16 bcPlanes, u16 bcBitCount
+        let w = (pbmi.add(4) as *const u16).read_unaligned() as usize;
+        let h = (pbmi.add(6) as *const u16).read_unaligned() as usize;
+        let p = (pbmi.add(8) as *const u16).read_unaligned().max(1);
+        let b = (pbmi.add(10) as *const u16).read_unaligned();
+        if w == 0 || h == 0 {
+            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        (w, h, p, b, false)
+    } else if bi_size >= 40 {
+        let raw_w = (pbmi.add(4) as *const i32).read_unaligned();
+        let raw_h = (pbmi.add(8) as *const i32).read_unaligned();
+        if raw_w <= 0 || raw_h == 0 || raw_h == i32::MIN {
+            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        let compression = (pbmi.add(16) as *const u32).read_unaligned();
+        if compression != BI_RGB && compression != BI_BITFIELDS {
+            return 0;
+        }
+        let p = (pbmi.add(12) as *const u16).read_unaligned().max(1);
+        let b = (pbmi.add(14) as *const u16).read_unaligned();
+        (raw_w as usize, raw_h.unsigned_abs() as usize, p, b, raw_h < 0)
+    } else {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    };
+    if !matches!(raw_bpp, 0 | 1 | 4 | 8 | 16 | 24 | 32) {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    let planes = (pbmi.add(12) as *const u16).read_unaligned().max(1);
-    let raw_bpp = (pbmi.add(14) as *const u16).read_unaligned();
     let bpp = if raw_bpp == 0 { 32 } else { raw_bpp };
-    let top_down = raw_h < 0;
     let stride = dib_stride(width, bpp);
     let total = stride.saturating_mul(height).max(4);
     let bits = crate::heap::alloc(total, true);
@@ -872,6 +898,14 @@ pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
 
 pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
     let mut m = objs().lock().unwrap();
+    let dc_window = match m.get(&hdc) {
+        Some(Obj::Dc(dc)) => dc.window,
+        _ => {
+            drop(m);
+            crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+    };
     let kind = if let Some(idx) = stock_index(obj) {
         match idx {
             WHITE_BRUSH..=NULL_BRUSH | DC_BRUSH => OBJ_BRUSH,
@@ -893,6 +927,19 @@ pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
     if kind == 0 {
         return 0;
     }
+    if kind == OBJ_BITMAP {
+        // Bitmaps may only be selected into memory DCs (never display/window DCs),
+        // and a non-stock bitmap may only be selected into one memory DC at a time.
+        if dc_window != 0 {
+            return 0;
+        }
+        if !is_stock(obj)
+            && m.iter()
+                .any(|(&other_hdc, o)| other_hdc != hdc && matches!(o, Obj::Dc(odc) if odc.bitmap == obj))
+        {
+            return 0;
+        }
+    }
     match m.get_mut(&hdc) {
         Some(Obj::Dc(dc)) => match kind {
             OBJ_FONT => std::mem::replace(&mut dc.font, obj),
@@ -908,7 +955,7 @@ pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
 
 pub unsafe extern "win64" fn GetObjectType(h: usize) -> u32 {
     if let Some(idx) = stock_index(h) {
-        return match idx {
+        let ty = match idx {
             WHITE_BRUSH..=NULL_BRUSH | DC_BRUSH => OBJ_BRUSH,
             WHITE_PEN..=NULL_PEN | DC_PEN => OBJ_PEN,
             OEM_FIXED_FONT..=DEVICE_DEFAULT_FONT | SYSTEM_FIXED_FONT | DEFAULT_GUI_FONT => OBJ_FONT,
@@ -916,8 +963,12 @@ pub unsafe extern "win64" fn GetObjectType(h: usize) -> u32 {
             DEFAULT_STOCK_BITMAP => OBJ_BITMAP,
             _ => 0,
         };
+        if ty == 0 {
+            crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+        }
+        return ty;
     }
-    match objs().lock().unwrap().get(&h) {
+    let ty = match objs().lock().unwrap().get(&h) {
         Some(Obj::Dc(dc)) if dc.window == 0 => OBJ_MEMDC,
         Some(Obj::Dc(_)) => OBJ_DC,
         Some(Obj::Font(_)) => OBJ_FONT,
@@ -926,7 +977,11 @@ pub unsafe extern "win64" fn GetObjectType(h: usize) -> u32 {
         Some(Obj::Bitmap(_)) => OBJ_BITMAP,
         Some(Obj::Region) => OBJ_REGION,
         None => 0,
+    };
+    if ty == 0 {
+        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
     }
+    ty
 }
 
 #[repr(C)]
@@ -2705,11 +2760,15 @@ pub unsafe extern "win64" fn GetDIBits(
         return 0;
     };
 
+    let req_w = (bmi.add(4) as *const i32).read_unaligned();
+    let req_h = (bmi.add(8) as *const i32).read_unaligned();
+    let req_bpp = (bmi.add(14) as *const u16).read_unaligned();
+
     if bits.is_null() {
-        let out_bpp = {
-            let req = (bmi.add(14) as *const u16).read_unaligned();
-            if req == 0 { bm.bpp } else { req }
-        };
+        if req_bpp != 0 && (req_w <= 0 || req_h == 0) {
+            return 0;
+        }
+        let out_bpp = if req_bpp == 0 { bm.bpp } else { req_bpp };
         let stride = dib_stride(bm.width, out_bpp);
         (bmi.add(4) as *mut i32).write_unaligned(bm.width as i32);
         (bmi.add(8) as *mut i32).write_unaligned(bm.height as i32);
@@ -2720,15 +2779,11 @@ pub unsafe extern "win64" fn GetDIBits(
         return 1;
     }
 
-    let req_w = (bmi.add(4) as *const i32).read_unaligned();
-    let req_h = (bmi.add(8) as *const i32).read_unaligned();
-    let req_bpp = (bmi.add(14) as *const u16).read_unaligned();
+    if req_w <= 0 || req_h == 0 {
+        return 0;
+    }
     let dst_bpp = if req_bpp == 0 { bm.bpp } else { req_bpp };
-    let dst_w = if req_w != 0 {
-        bm.width.min(req_w.unsigned_abs() as usize)
-    } else {
-        bm.width
-    };
+    let dst_w = bm.width.min(req_w as usize);
     let dst_top_down = req_h < 0;
     let dst_stride = dib_stride(dst_w, dst_bpp);
 
@@ -2775,14 +2830,15 @@ pub unsafe extern "win64" fn SetDIBits(
         return 0;
     };
 
-    let src_w = (bmi.add(4) as *const i32).read_unaligned().unsigned_abs() as usize;
+    let raw_w = (bmi.add(4) as *const i32).read_unaligned();
     let raw_h = (bmi.add(8) as *const i32).read_unaligned();
-    let src_h = raw_h.unsigned_abs() as usize;
-    let src_top_down = raw_h < 0;
     let src_bpp = (bmi.add(14) as *const u16).read_unaligned();
-    if src_w == 0 || src_h == 0 || src_bpp == 0 {
+    if raw_w <= 0 || raw_h == 0 || raw_h == i32::MIN || src_bpp == 0 {
         return 0;
     }
+    let src_w = raw_w as usize;
+    let src_h = raw_h.unsigned_abs() as usize;
+    let src_top_down = raw_h < 0;
     let src_stride = dib_stride(src_w, src_bpp);
     let copy_w = src_w.min(bm.width);
     let start_u = start as usize;
@@ -2862,11 +2918,10 @@ fn serialize_bitmap(bm: &BitmapData, want_dibsection: bool) -> Vec<u8> {
     let exposed_bits: usize = if bm.is_dib { bm.bits_ptr() } else { 0 };
     out[24..32].copy_from_slice(&exposed_bits.to_le_bytes()); // bmBits
     if len == 104 {
-        // DIBSECTION.dsBmih (BITMAPINFOHEADER @0x20, 40 bytes)
-        let h_signed = if bm.top_down { -(bm.height as i32) } else { bm.height as i32 };
+        // DIBSECTION.dsBmih (BITMAPINFOHEADER @0x20, 40 bytes): Windows always reports positive biHeight.
         out[0x20..0x24].copy_from_slice(&40u32.to_le_bytes()); // biSize
         out[0x24..0x28].copy_from_slice(&(bm.width as i32).to_le_bytes()); // biWidth
-        out[0x28..0x2C].copy_from_slice(&h_signed.to_le_bytes()); // biHeight
+        out[0x28..0x2C].copy_from_slice(&(bm.height as i32).to_le_bytes()); // biHeight
         out[0x2C..0x2E].copy_from_slice(&bm.planes.to_le_bytes()); // biPlanes
         out[0x2E..0x30].copy_from_slice(&bm.bpp.to_le_bytes()); // biBitCount
         out[0x30..0x34].copy_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
@@ -3555,6 +3610,89 @@ mod tests {
             DeleteObject(hb);
             DeleteObject(hbm);
             DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn gdi_object_validation_bitmap_selection_and_dib_rules() {
+        unsafe {
+            // SelectObject(invalid DC) sets ERROR_INVALID_HANDLE; SelectObject(valid DC, NULL) preserves last error.
+            crate::teb::set_last_error(0);
+            assert_eq!(SelectObject(0, GetStockObject(BLACK_PEN as i32)), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+
+            let dc1 = CreateCompatibleDC(0);
+            let dc2 = CreateCompatibleDC(0);
+            let win_dc = window_dc(0x77770);
+            crate::teb::set_last_error(0);
+            assert_eq!(SelectObject(dc1, 0), 0);
+            assert_eq!(crate::teb::last_error(), 0);
+
+            // GetObjectType sets ERROR_INVALID_HANDLE for NULL and invalid handles.
+            crate::teb::set_last_error(0);
+            assert_eq!(GetObjectType(0), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+            crate::teb::set_last_error(0);
+            assert_eq!(GetObjectType(0xBAD0), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+
+            // CreateDIBSection: invalid params zero *ppv_bits and fail.
+            let mut bits: *mut std::ffi::c_void = 0xDEAD_BEEFusize as *mut std::ffi::c_void;
+            assert_eq!(CreateDIBSection(dc1, std::ptr::null(), 0, &mut bits, std::ptr::null_mut(), 0), 0);
+            assert!(bits.is_null());
+
+            let neg_w = make_bmi_header(-4, 4, 32);
+            assert_eq!(CreateDIBSection(dc1, neg_w.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0), 0);
+
+            let mut rle = make_bmi_header(4, 4, 8);
+            rle[16..20].copy_from_slice(&1u32.to_le_bytes()); // BI_RLE8
+            assert_eq!(CreateDIBSection(dc1, rle.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0), 0);
+
+            let bad_bpp = make_bmi_header(4, 4, 7);
+            assert_eq!(CreateDIBSection(dc1, bad_bpp.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0), 0);
+
+            // BITMAPCOREHEADER (bcSize == 12) is accepted.
+            let mut core_hdr = [0u8; 12];
+            core_hdr[0..4].copy_from_slice(&12u32.to_le_bytes());
+            core_hdr[4..6].copy_from_slice(&4u16.to_le_bytes());
+            core_hdr[6..8].copy_from_slice(&6u16.to_le_bytes());
+            core_hdr[8..10].copy_from_slice(&1u16.to_le_bytes());
+            core_hdr[10..12].copy_from_slice(&24u16.to_le_bytes());
+            let core_bm = CreateDIBSection(dc1, core_hdr.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            assert_ne!(core_bm, 0);
+            assert!(!bits.is_null());
+            assert_eq!(DeleteObject(core_bm), TRUE);
+
+            // Top-down DIB reports positive dsBmih.biHeight in DIBSECTION.
+            let top_down = make_bmi_header(4, -6, 32);
+            let hbm = CreateDIBSection(dc1, top_down.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+            assert_ne!(hbm, 0);
+            let mut ds_buf = [0u8; 104];
+            assert_eq!(GetObjectW(hbm, 104, ds_buf.as_mut_ptr()), 104);
+            assert_eq!(i32::from_le_bytes(ds_buf[0x28..0x2C].try_into().unwrap()), 6);
+
+            // Bitmap cannot be selected into a window DC or two memory DCs simultaneously.
+            assert_eq!(SelectObject(win_dc, hbm), 0, "window DC must reject HBITMAP selection");
+            let old1 = SelectObject(dc1, hbm);
+            assert_eq!(old1, stock_handle(DEFAULT_STOCK_BITMAP));
+            assert_eq!(SelectObject(dc1, hbm), hbm, "re-selecting same bitmap into same DC succeeds");
+            assert_eq!(SelectObject(dc2, hbm), 0, "bitmap already selected in dc1 must fail in dc2");
+            assert_eq!(SelectObject(dc1, old1), hbm);
+            let old2 = SelectObject(dc2, hbm);
+            assert_eq!(old2, stock_handle(DEFAULT_STOCK_BITMAP));
+            assert_eq!(SelectObject(dc2, old2), hbm);
+
+            // GetDIBits / SetDIBits reject negative biWidth.
+            let mut px = [0u8; 64];
+            let mut bad_w = make_bmi_header(-4, 4, 32);
+            assert_eq!(SetDIBits(dc1, hbm, 0, 4, px.as_ptr(), bad_w.as_ptr(), 0), 0);
+            assert_eq!(GetDIBits(dc1, hbm, 0, 4, px.as_mut_ptr(), bad_w.as_mut_ptr(), 0), 0);
+            assert_eq!(GetDIBits(dc1, hbm, 0, 4, std::ptr::null_mut(), bad_w.as_mut_ptr(), 0), 0);
+
+            assert_eq!(DeleteObject(hbm), TRUE);
+            objs().lock().unwrap().remove(&win_dc);
+            DeleteDC(dc1);
+            DeleteDC(dc2);
         }
     }
 }

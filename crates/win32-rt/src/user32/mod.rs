@@ -401,6 +401,7 @@ pub mod ws {
 /// Errors used by user32.
 pub mod e {
     pub const INVALID_DATA: u32 = 13;
+    pub const INVALID_FLAGS: u32 = 1004;
     pub const INVALID_WINDOW_HANDLE: u32 = 1400;
     pub const CANNOT_FIND_WND_CLASS: u32 = 1407;
     pub const CLASS_ALREADY_EXISTS: u32 = 1410;

@@ -87,6 +87,7 @@ pub struct WinData {
     pub topmost: bool,
     pub native: bool,
     pub native_control: bool,
+    pub message_only: bool,
     pub destroying: bool,
     pub erase_pending: bool,
 }
@@ -163,7 +164,19 @@ pub fn is_child_of(h: usize, parent: usize) -> bool {
 }
 
 fn is_top_level(d: &WinData) -> bool {
-    d.style & ws::CHILD == 0
+    d.style & ws::CHILD == 0 && !d.message_only
+}
+
+fn message_only_windows() -> Vec<usize> {
+    let t = table().read().unwrap();
+    let mut v: Vec<usize> = t
+        .map
+        .values()
+        .filter(|w| w.data().message_only)
+        .map(|w| w.hwnd)
+        .collect();
+    v.sort();
+    v
 }
 
 fn require(hwnd: usize) -> Option<Arc<Window>> {
@@ -522,28 +535,33 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
     };
     let mut style = a.style;
     let mut exstyle = a.exstyle;
-    let parent = if a.parent == HWND_MESSAGE { 0 } else { a.parent };
+    let message_only = a.parent == HWND_MESSAGE;
+    let parent = if message_only { 0 } else { a.parent };
     if style & ws::CHILD != 0 && (parent == 0 || !exists(parent)) {
         set_error(e::INVALID_WINDOW_HANDLE);
         return 0;
     }
     // Overlapped windows always get a caption (Windows forces WS_CLIPSIBLINGS|WS_CAPTION).
-    if style & (ws::CHILD | ws::POPUP) == 0 {
+    if style & (ws::CHILD | ws::POPUP) == 0 && !message_only {
         style |= ws::CAPTION;
     }
-    (style, exstyle) = framed_top_level_style(style, exstyle);
+    if !message_only {
+        (style, exstyle) = framed_top_level_style(style, exstyle);
+    }
     let (x, y, w, h) = default_rect(style, &a);
     let tid = crate::teb::thread_id();
     let _ = message::current_queue();
     let hwnd = NEXT_HWND.fetch_add(4, Ordering::Relaxed);
     let mut rect = RECT::new(x, y, x + w, y + h);
-    if let Some(locked) = single_surface_top_level_rect(style) {
-        rect = locked;
-    } else if style & ws::CHILD != 0 {
-        // Child coordinates are relative to the parent's client area.
-        rect = RECT::new(x, y, x + w, y + h);
-    } else {
-        rect = fit_framed_window_rect(rect, style, exstyle);
+    if !message_only {
+        if let Some(locked) = single_surface_top_level_rect(style) {
+            rect = locked;
+        } else if style & ws::CHILD != 0 {
+            // Child coordinates are relative to the parent's client area.
+            rect = RECT::new(x, y, x + w, y + h);
+        } else {
+            rect = fit_framed_window_rect(rect, style, exstyle);
+        }
     }
     let (x, y, w, h) = (rect.left, rect.top, rect.width(), rect.height());
     let client = client_from_window(&rect, style, exstyle);
@@ -573,6 +591,7 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
             topmost,
             native: false,
             native_control: false,
+            message_only,
             destroying: false,
             erase_pending: true,
         }),
@@ -580,7 +599,7 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
     {
         let mut t = table().write().unwrap();
         t.map.insert(hwnd, win.clone());
-        if style & ws::CHILD == 0 {
+        if style & ws::CHILD == 0 && !message_only {
             t.zorder.insert(0, hwnd);
         }
     }
@@ -625,9 +644,11 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
     win.data().client = r;
 
     if style & ws::CHILD == 0 {
-        let desc = native_desc(&win, &win.data());
-        if crate::macos::window_create(hwnd, desc) {
-            win.data().native = true;
+        if !message_only {
+            let desc = native_desc(&win, &win.data());
+            if crate::macos::window_create(hwnd, desc) {
+                win.data().native = true;
+            }
         }
     } else if let Some(kind) = super::controls::control_kind_for_class(&cls.name) {
         if let Some((root_hwnd, root_rect)) = root_top_level_and_rect(hwnd) {
@@ -957,7 +978,7 @@ pub unsafe extern "win64" fn IsWindowVisible(hwnd: HWND) -> BOOL {
     for _ in 0..64 {
         let Some(w) = get(cur) else { return FALSE };
         let d = w.data();
-        if !d.visible {
+        if d.message_only || !d.visible {
             return FALSE;
         }
         if d.style & ws::CHILD == 0 {
@@ -1508,7 +1529,7 @@ pub unsafe extern "win64" fn GetWindowRect(hwnd: HWND, out: *mut RECT) -> BOOL {
     }
     match window_rect_screen(hwnd as usize) {
         Some(r) => {
-            *out = r;
+            std::ptr::write_unaligned(out, r);
             TRUE
         }
         None => {
@@ -1525,7 +1546,7 @@ pub unsafe extern "win64" fn GetClientRect(hwnd: HWND, out: *mut RECT) -> BOOL {
     }
     match client_size(hwnd as usize) {
         Some((w, h)) => {
-            *out = RECT::new(0, 0, w, h);
+            std::ptr::write_unaligned(out, RECT::new(0, 0, w, h));
             TRUE
         }
         None => {
@@ -1541,8 +1562,10 @@ pub unsafe extern "win64" fn ClientToScreen(hwnd: HWND, p: *mut POINT) -> BOOL {
     }
     match client_origin_screen(hwnd as usize) {
         Some(o) => {
-            (*p).x += o.x;
-            (*p).y += o.y;
+            let mut pt = std::ptr::read_unaligned(p);
+            pt.x += o.x;
+            pt.y += o.y;
+            std::ptr::write_unaligned(p, pt);
             TRUE
         }
         None => {
@@ -1558,8 +1581,10 @@ pub unsafe extern "win64" fn ScreenToClient(hwnd: HWND, p: *mut POINT) -> BOOL {
     }
     match client_origin_screen(hwnd as usize) {
         Some(o) => {
-            (*p).x -= o.x;
-            (*p).y -= o.y;
+            let mut pt = std::ptr::read_unaligned(p);
+            pt.x -= o.x;
+            pt.y -= o.y;
+            std::ptr::write_unaligned(p, pt);
             TRUE
         }
         None => {
@@ -1570,6 +1595,10 @@ pub unsafe extern "win64" fn ScreenToClient(hwnd: HWND, p: *mut POINT) -> BOOL {
 }
 
 pub unsafe extern "win64" fn MapWindowPoints(from: HWND, to: HWND, pts: *mut POINT, n: u32) -> i32 {
+    if n > 0 && pts.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
     let o1 = if from.is_null() { Some(POINT::default()) } else { client_origin_screen(from as usize) };
     let o2 = if to.is_null() { Some(POINT::default()) } else { client_origin_screen(to as usize) };
     let (Some(a), Some(b)) = (o1, o2) else {
@@ -1578,9 +1607,11 @@ pub unsafe extern "win64" fn MapWindowPoints(from: HWND, to: HWND, pts: *mut POI
     };
     let (dx, dy) = (a.x - b.x, a.y - b.y);
     for i in 0..n as usize {
-        let p = &mut *pts.add(i);
-        p.x += dx;
-        p.y += dy;
+        let ptr = pts.add(i);
+        let mut pt = std::ptr::read_unaligned(ptr);
+        pt.x += dx;
+        pt.y += dy;
+        std::ptr::write_unaligned(ptr, pt);
     }
     set_error(0);
     make_long(dx, dy) as i32
@@ -1605,21 +1636,24 @@ pub unsafe extern "win64" fn GetWindowPlacement(hwnd: HWND, out: *mut WINDOWPLAC
     let d = w.data();
     let work = super::monitor::primary_work_area();
     let normal = if d.minimized || d.maximized { d.normal } else { d.rect };
-    *out = WINDOWPLACEMENT {
-        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-        flags: 0,
-        show_cmd: if d.minimized {
-            SW_SHOWMINIMIZED as u32
-        } else if d.maximized {
-            SW_MAXIMIZE as u32
-        } else {
-            SW_SHOWNORMAL as u32
+    std::ptr::write_unaligned(
+        out,
+        WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            flags: 0,
+            show_cmd: if d.minimized {
+                SW_SHOWMINIMIZED as u32
+            } else if d.maximized {
+                SW_MAXIMIZE as u32
+            } else {
+                SW_SHOWNORMAL as u32
+            },
+            min_pos: POINT { x: -1, y: -1 },
+            max_pos: POINT { x: -1, y: -1 },
+            // Workspace coordinates: relative to the work area origin.
+            normal: normal.offset(-work.left, -work.top),
         },
-        min_pos: POINT { x: -1, y: -1 },
-        max_pos: POINT { x: -1, y: -1 },
-        // Workspace coordinates: relative to the work area origin.
-        normal: normal.offset(-work.left, -work.top),
-    };
+    );
     TRUE
 }
 
@@ -1629,12 +1663,17 @@ pub unsafe extern "win64" fn SetWindowPlacement(hwnd: HWND, p: *const WINDOWPLAC
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
+    let wp = std::ptr::read_unaligned(p);
+    if wp.length as usize != std::mem::size_of::<WINDOWPLACEMENT>() {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
     let work = super::monitor::primary_work_area();
     let style = w.data().style;
     let n = single_surface_top_level_rect(style)
-        .unwrap_or_else(|| (*p).normal.offset(work.left, work.top));
+        .unwrap_or_else(|| wp.normal.offset(work.left, work.top));
     w.data().normal = n;
-    let cmd = (*p).show_cmd as i32;
+    let cmd = wp.show_cmd as i32;
     if !w.data().minimized && !w.data().maximized {
         set_window_pos_impl(&w, 0, n.left, n.top, n.width(), n.height(), SWP_NOZORDER | SWP_NOACTIVATE, true);
     }
@@ -1723,7 +1762,7 @@ pub unsafe extern "win64" fn GetShellWindow() -> HWND {
 pub unsafe extern "win64" fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32 {
     let Some(w) = require(hwnd as usize) else { return 0 };
     if !pid.is_null() {
-        *pid = libc::getpid() as u32;
+        std::ptr::write_unaligned(pid, libc::getpid() as u32);
     }
     w.tid
 }
@@ -1744,7 +1783,14 @@ pub unsafe extern "win64" fn GetAncestor(hwnd: HWND, flags: u32) -> HWND {
         1 => {
             // GA_PARENT
             let d = w.data();
-            (if d.style & ws::CHILD != 0 { d.parent } else { DESKTOP_HWND }) as HWND
+            let parent = if d.message_only {
+                HWND_MESSAGE
+            } else if d.style & ws::CHILD != 0 {
+                d.parent
+            } else {
+                DESKTOP_HWND
+            };
+            parent as HWND
         }
         _ => {
             // GA_ROOT / GA_ROOTOWNER
@@ -1848,7 +1894,7 @@ pub unsafe extern "win64" fn EnumWindows(cb: usize, lparam: LPARAM) -> BOOL {
     }
     for h in top_level_windows() {
         if crate::call_guest8(cb, h as u64, lparam as u64, 0, 0, 0, 0, 0, 0) as BOOL == 0 {
-            break;
+            return FALSE;
         }
     }
     TRUE
@@ -1862,7 +1908,7 @@ pub unsafe extern "win64" fn EnumThreadWindows(tid: u32, cb: usize, lparam: LPAR
         if get(h).map(|w| w.tid) == Some(tid)
             && crate::call_guest8(cb, h as u64, lparam as u64, 0, 0, 0, 0, 0, 0) as BOOL == 0
         {
-            break;
+            return FALSE;
         }
     }
     TRUE
@@ -1872,7 +1918,7 @@ unsafe fn find_window_ex(parent: usize, child_after: usize, class: Option<ClassN
     let list = if parent == 0 || parent == DESKTOP_HWND {
         top_level_windows()
     } else if parent == HWND_MESSAGE {
-        Vec::new()
+        message_only_windows()
     } else if exists(parent) {
         children_of(parent)
     } else {
@@ -1938,7 +1984,7 @@ fn get_long(hwnd: usize, idx: i32, size: usize) -> isize {
     match idx {
         GWLP_WNDPROC => d.wndproc as isize,
         GWLP_HINSTANCE => d.instance as isize,
-        GWLP_HWNDPARENT => (if d.style & ws::CHILD != 0 { d.parent } else { d.owner }) as isize,
+        GWLP_HWNDPARENT => (if d.style & ws::CHILD != 0 && d.parent != 0 { d.parent } else { d.owner }) as isize,
         GWLP_ID => d.id as isize,
         GWL_STYLE => d.style as i32 as isize,
         GWL_EXSTYLE => d.exstyle as i32 as isize,
@@ -2025,6 +2071,14 @@ fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
             old as i32 as isize
         }
         _ => {
+            // Check target window validity before locking `w.data()` to preserve lock order
+            // (table RwLock -> Window Mutex).
+            let new_h = val as usize;
+            let new_parent_valid = idx == GWLP_HWNDPARENT
+                && new_h != 0
+                && new_h != DESKTOP_HWND
+                && new_h != hwnd
+                && exists(new_h);
             let mut d = w.data();
             let old;
             match idx {
@@ -2037,8 +2091,19 @@ fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize {
                     d.instance = val as usize;
                 }
                 GWLP_HWNDPARENT => {
-                    old = d.owner as isize;
-                    d.owner = val as usize;
+                    if d.style & ws::CHILD != 0 && d.parent != 0 {
+                        old = d.parent as isize;
+                        if new_h == DESKTOP_HWND || new_h == 0 {
+                            d.parent = 0;
+                        } else if new_parent_valid {
+                            d.parent = new_h;
+                        }
+                    } else {
+                        old = d.owner as isize;
+                        if new_h != hwnd {
+                            d.owner = new_h;
+                        }
+                    }
                 }
                 GWLP_ID => {
                     old = d.id as isize;
@@ -2397,8 +2462,10 @@ pub(crate) fn create_virtual_dialog_hwnd(
                 wnd_extra: 0,
                 instance: 0,
                 icon: 0,
+                icon_sm: 0,
                 cursor: 0,
                 background: 0,
+                menu_name: 0,
                 unicode: true,
             });
             class::find(&cls_key).expect("virtual dialog class registration failed")
@@ -2434,6 +2501,7 @@ pub(crate) fn create_virtual_dialog_hwnd(
             topmost: false,
             native: false,
             native_control: false,
+            message_only: false,
             destroying: false,
             erase_pending: false,
         }),
@@ -3015,6 +3083,184 @@ mod tests {
             let hu = h as usize;
             DestroyWindow(h);
             assert!(!window_props().lock().unwrap().contains_key(&hu));
+            class::UnregisterClassW(cls.as_ptr(), std::ptr::null_mut());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn message_only_windows_enum_stop_placement_and_child_hwndparent() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        static ENUM_SEEN: AtomicU32 = AtomicU32::new(0);
+        unsafe fn enum_stop_dispatcher(
+            _va: u64,
+            _rcx: u64,
+            rdx: u64,
+            _r8: u64,
+            _r9: u64,
+            _a5: u64,
+            _a6: u64,
+            _a7: u64,
+            _a8: u64,
+        ) -> u64 {
+            ENUM_SEEN.fetch_add(1, Ordering::SeqCst);
+            // Return lparam (0 = stop immediately, 1 = continue).
+            rdx
+        }
+
+        std::thread::spawn(|| unsafe {
+            let cls = register("TestWinConformanceEdge");
+            let title_msg1 = crate::strings::to_wide_z("MsgOnly1");
+            let title_msg2 = crate::strings::to_wide_z("MsgOnly2");
+
+            // 1. HWND_MESSAGE windows: invisible even with WS_VISIBLE, not in top-level zorder,
+            //    no native window, GA_PARENT == HWND_MESSAGE, discoverable via FindWindowEx(HWND_MESSAGE).
+            let m1 = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                title_msg1.as_ptr(),
+                ws::POPUP | ws::VISIBLE,
+                10,
+                10,
+                100,
+                100,
+                HWND_MESSAGE as HWND,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let m2 = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                title_msg2.as_ptr(),
+                ws::POPUP,
+                10,
+                10,
+                100,
+                100,
+                HWND_MESSAGE as HWND,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!m1.is_null() && !m2.is_null());
+            assert!(GetParent(m1).is_null());
+            assert_eq!(GetAncestor(m1, 1 /* GA_PARENT */) as usize, HWND_MESSAGE);
+            assert_eq!(IsChild(HWND_MESSAGE as HWND, m1), FALSE);
+            assert_eq!(IsWindowVisible(m1), FALSE);
+            assert!(!get(m1 as usize).unwrap().data().native);
+            assert!(!top_level_windows().contains(&(m1 as usize)));
+            assert!(FindWindowW(cls.as_ptr(), title_msg1.as_ptr()).is_null());
+            assert_eq!(FindWindowExW(HWND_MESSAGE as HWND, std::ptr::null_mut(), cls.as_ptr(), std::ptr::null()), m1);
+            assert_eq!(FindWindowExW(HWND_MESSAGE as HWND, m1, cls.as_ptr(), std::ptr::null()), m2);
+
+            // 2. Top-level windows + EnumWindows/EnumThreadWindows returning FALSE when callback returns FALSE.
+            let p1 = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                std::ptr::null(),
+                ws::POPUP,
+                20,
+                30,
+                200,
+                150,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            let p2 = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                std::ptr::null(),
+                ws::POPUP,
+                40,
+                50,
+                200,
+                150,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!p1.is_null() && !p2.is_null());
+            {
+                let _disp = crate::tests::install_test_guest_dispatcher(Some(enum_stop_dispatcher));
+                let tid = crate::teb::thread_id();
+                ENUM_SEEN.store(0, Ordering::SeqCst);
+                assert_eq!(EnumWindows(0x1000, 0), FALSE);
+                assert_eq!(ENUM_SEEN.load(Ordering::SeqCst), 1);
+
+                ENUM_SEEN.store(0, Ordering::SeqCst);
+                assert_eq!(EnumThreadWindows(tid, 0x1000, 0), FALSE);
+                assert_eq!(ENUM_SEEN.load(Ordering::SeqCst), 1);
+
+                ENUM_SEEN.store(0, Ordering::SeqCst);
+                assert_eq!(EnumThreadWindows(tid, 0x1000, 1), TRUE);
+                assert_eq!(ENUM_SEEN.load(Ordering::SeqCst), 2, "message-only windows must be excluded from EnumThreadWindows");
+            }
+
+            // 3. SetWindowPlacement length validation + unaligned geometry/placement I/O + MapWindowPoints null guard.
+            let bad_wp = WINDOWPLACEMENT {
+                length: 0,
+                flags: 0,
+                show_cmd: SW_SHOWNORMAL as u32,
+                min_pos: POINT::default(),
+                max_pos: POINT::default(),
+                normal: RECT::new(0, 0, 100, 100),
+            };
+            crate::teb::set_last_error(0);
+            assert_eq!(SetWindowPlacement(p1, &bad_wp), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+
+            let mut wp_buf = vec![0u8; std::mem::size_of::<WINDOWPLACEMENT>() + 1];
+            let unaligned_wp = wp_buf.as_mut_ptr().add(1) as *mut WINDOWPLACEMENT;
+            assert_eq!(GetWindowPlacement(p1, unaligned_wp), TRUE);
+            let mut got_wp = std::ptr::read_unaligned(unaligned_wp);
+            assert_eq!(got_wp.length as usize, std::mem::size_of::<WINDOWPLACEMENT>());
+            got_wp.normal = RECT::new(10, 15, 210, 165);
+            std::ptr::write_unaligned(unaligned_wp, got_wp);
+            assert_eq!(SetWindowPlacement(p1, unaligned_wp), TRUE);
+
+            crate::teb::set_last_error(0);
+            assert_eq!(MapWindowPoints(p1, p2, std::ptr::null_mut(), 1), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+
+            let mut pt_buf = [0u8; std::mem::size_of::<POINT>() + 1];
+            let unaligned_pt = pt_buf.as_mut_ptr().add(1) as *mut POINT;
+            std::ptr::write_unaligned(unaligned_pt, POINT { x: 5, y: 7 });
+            assert_eq!(ClientToScreen(p2, unaligned_pt), TRUE);
+            assert_eq!(std::ptr::read_unaligned(unaligned_pt), POINT { x: 45, y: 57 });
+            assert_eq!(ScreenToClient(p2, unaligned_pt), TRUE);
+            assert_eq!(std::ptr::read_unaligned(unaligned_pt), POINT { x: 5, y: 7 });
+
+            // 4. SetWindowLongPtrW(GWLP_HWNDPARENT) reparents child windows and returns old parent.
+            let child = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                std::ptr::null(),
+                ws::CHILD,
+                0,
+                0,
+                50,
+                50,
+                p1,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!child.is_null());
+            assert_eq!(GetWindowLongPtrW(child, GWLP_HWNDPARENT) as usize, p1 as usize);
+            assert_eq!(SetWindowLongPtrW(child, GWLP_HWNDPARENT, p2 as isize) as usize, p1 as usize);
+            assert_eq!(GetWindowLongPtrW(child, GWLP_HWNDPARENT) as usize, p2 as usize);
+            assert_eq!(GetParent(child), p2);
+
+            DestroyWindow(child);
+            DestroyWindow(p2);
+            DestroyWindow(p1);
+            DestroyWindow(m2);
+            DestroyWindow(m1);
             class::UnregisterClassW(cls.as_ptr(), std::ptr::null_mut());
         })
         .join()
