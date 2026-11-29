@@ -22,6 +22,9 @@ pub fn canonical_dll(dll: &str) -> String {
     if n.starts_with("api-ms-win-security-dpapi-") || n.starts_with("api-ms-win-core-dpapi-") {
         return "dpapi.dll".into();
     }
+    if n.starts_with("api-ms-win-eventing-tdh-") {
+        return "tdh.dll".into();
+    }
     if n.starts_with("api-ms-win-core-registry-")
         || n.starts_with("api-ms-win-service-")
         || n.starts_with("api-ms-win-eventing-")
@@ -37,6 +40,9 @@ pub fn canonical_dll(dll: &str) -> String {
     }
     if n.starts_with("api-ms-win-ro-typeresolution-") {
         return "wintypes.dll".into();
+    }
+    if n.starts_with("api-ms-win-ro-metadata-") {
+        return "rometadata.dll".into();
     }
     if n.starts_with("api-ms-win-core-version-") {
         return "version.dll".into();
@@ -1034,6 +1040,9 @@ mod tests {
         assert_eq!(canonical_dll("mshtml.tlb"), "mshtml.dll");
         assert_eq!(canonical_dll("shdocvw.dll"), "shdocvw.dll");
         assert_eq!(canonical_dll("winspool.drv"), "winspool_drv.dll");
+        assert_eq!(canonical_dll("api-ms-win-eventing-tdh-l1-1-0.dll"), "tdh.dll");
+        assert_eq!(canonical_dll("api-ms-win-eventing-tdh-l1-1-1.dll"), "tdh.dll");
+        assert_eq!(canonical_dll("api-ms-win-ro-metadata-l1-1-0.dll"), "rometadata.dll");
 
         // DLLs that MUST keep their own names
         for own in [

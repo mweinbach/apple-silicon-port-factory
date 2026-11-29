@@ -466,6 +466,9 @@ unsafe fn try_builtin_dll_get_class_object(
         super::hlink::DllGetClassObject,
         super::inkobj::DllGetClassObject,
         super::rtscom::DllGetClassObject,
+        super::diasymreader::DllGetClassObject,
+        super::taskschd::DllGetClassObject,
+        super::mstask::DllGetClassObject,
         super::shdocvw::DllGetClassObject,
     ];
     for &get_co in GUID_SERVERS {
@@ -7904,6 +7907,44 @@ mod tests {
                 ("CLSID_InkRecognizers", crate::com::guid("9fd4e808-f6e6-4e65-98d3-aa39054c1255").to_bytes()),
                 ("CLSID_InkRectangle", crate::com::guid("43b07326-aae0-4b62-a83d-5fd768b7353c").to_bytes()),
                 ("CLSID_RealTimeStylus", crate::com::guid("e26b366d-f998-43ce-836f-cb6d904432b0").to_bytes()),
+            ];
+            for (name, clsid) in clsids {
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    clsid.as_ptr(),
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    iid_unk.as_ptr(),
+                    &mut obj,
+                );
+                assert_eq!(hr, S_OK, "CoCreateInstance({name}) failed: 0x{:08x}", hr as u32);
+                assert!(!obj.is_null(), "CoCreateInstance({name}) returned null");
+                com_call_release(obj);
+
+                let mut cf: *mut c_void = std::ptr::null_mut();
+                let hr_cf = CoGetClassObject(
+                    clsid.as_ptr(),
+                    CLSCTX_INPROC_SERVER,
+                    std::ptr::null_mut(),
+                    IID_ICLASSFACTORY_BYTES.as_ptr(),
+                    &mut cf,
+                );
+                assert_eq!(hr_cf, S_OK, "CoGetClassObject({name}) failed: 0x{:08x}", hr_cf as u32);
+                assert!(!cf.is_null(), "CoGetClassObject({name}) returned null");
+                com_call_release(cf);
+            }
+        }
+    }
+
+    #[test]
+    fn wave4_sys_diag_storage_sched_com_clsids() {
+        unsafe {
+            let iid_unk = IID_IUNKNOWN_BYTES;
+            let clsids: &[(&str, [u8; 16])] = &[
+                ("CLSID_CorSymWriter_SxS", crate::com::guid("0ae2deb0-f901-478b-bb9f-881ee8066788").to_bytes()),
+                ("CLSID_CorMetaDataDispenser", crate::com::guid("e5cb7a31-7512-11d2-89ce-0080c792e5d8").to_bytes()),
+                ("CLSID_TaskScheduler", crate::com::guid("0f87369f-a4e5-4cfc-bd3e-73e6154572dd").to_bytes()),
+                ("CLSID_CTaskScheduler", crate::com::guid("148bd52a-a2ab-11ce-b11f-00aa00530503").to_bytes()),
             ];
             for (name, clsid) in clsids {
                 let mut obj: *mut c_void = std::ptr::null_mut();
