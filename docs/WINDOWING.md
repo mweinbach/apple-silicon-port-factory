@@ -48,26 +48,56 @@ the main thread.
 
 ---
 
-## 2. Coordinates, Retina & Swapchain Attachment
+## 2. Coordinates, Display Modes, Three-Mode Mapping & Swapchain Attachment
 
-- One Win32 pixel equals one backing pixel of the main display (`S = backingScaleFactor`, `2.0` on
+- One Win32 pixel equals one backing pixel of the display (`S = backingScaleFactor`, `2.0` on
   Retina). Set `AW2_RETINA=0` to force `S = 1`.
-- Screen coordinates use top-left of `NSScreen.screens[0]` as `(0, 0)`, with `+y` pointing down.
-- Reported DPI is **96** everywhere (`AW2_DPI=<n>` overrides it), so a Retina panel looks like a
-  100% display at its native pixel resolution.
-- **Known limitation:** secondary displays with a different scale factor currently inherit the main
-  display's `S`.
-- Each `NSWindow` hosts a `CAMetalLayer` with `contentsScale = S` and drawable size matching the
-  Win32 client pixel size. D3D12, D3D11, and Vulkan (`VK_KHR_win32_surface`) all attach to the
-  window through `macos::metal_layer_for_hwnd(hwnd)`.
+- Screen coordinates use top-left of `NSScreen.screens[0]` as `(0, 0)`, with `+y` pointing down,
+  with per-monitor DPI / scale factors tracked across multi-display topologies.
+- `macos/display.rs` queries CoreGraphics (`CGDisplayCopyDisplayMode` and
+  `CGDisplayCopyAllDisplayModes` with `kCGDisplayShowDuplicateLowResolutionModes`) to capture each
+  monitor's real native modes (including ultrawide 21:9 / 32:9 panels and 1x HiDPI logical modes)
+  and exact rational refresh rates (integers, NTSC `1000/1001` family, or millihertz). Refresh
+  rates not supported by the host display are never fabricated.
+- `IDXGIOutput::GetDisplayModeList[1]` / `FindClosestMatchingMode[1]` / `GetDesc[1]`,
+  `EnumDisplaySettings[Ex][W/A]`, `ChangeDisplaySettings[Ex][W/A]`, `MonitorFromWindow` /
+  `GetMonitorInfo[W/A]`, and CCD `QueryDisplayConfig` / `DisplayConfigGetDeviceInfo` all read from
+  this single display-mode cache.
+- Each `NSWindow` hosts a `CAMetalLayer` whose `contentsScale` and `drawableSize` are kept locked
+  to the window's live backing pixel size (`backing_drawable_size(contentRect * backingScaleFactor)`)
+  inside a non-animated `CATransaction` on creation, resize, style change, fullscreen toggle, and
+  backing-property change. D3D12, D3D11, and Vulkan (`VK_KHR_win32_surface`) all attach via
+  `macos::metal_layer_for_hwnd(hwnd)`.
 
-### Window styles & closing
+### Consistent three-mode mapping on macOS
 
-- `WS_POPUP` and frameless styles create borderless `NSWindow`s; overlapped styles get standard
-  title bars (title-bar height comes from `frameRectForContentRect:styleMask:`). `WS_THICKFRAME`
-  enables resize; `WS_MINIMIZEBOX` enables minimize.
-- When a key borderless window covers an entire monitor, the menu bar and Dock auto-hide via
-  `NSApplicationPresentationOptions`.
+We **never** alter the physical macOS display mode (`CGDisplaySetDisplayMode`) and **never** use
+macOS native fullscreen Spaces (`NSWindowCollectionBehavior::FullScreenNone`). All three Windows
+presentation modes map cleanly onto `NSWindow`:
+
+| Windows / DXGI Mode | macOS `NSWindow` Mapping | Menu bar & Dock | Scaling & Aspect |
+|---|---|---|---|
+| **Exclusive Fullscreen** (`IDXGISwapChain::SetFullscreenState(TRUE, target)`) | Borderless `NSWindow` (`NSWindowStyleMask::Borderless`, `NORMAL_LEVEL`) covering the target monitor's full `NSScreen.frame`. Pre-fullscreen frame/style are saved and restored on exit (preserving any newer style/rect the game applied via `SetWindowLong`/`SetWindowPos` prior to `SetFullscreenState(FALSE)`). | `AutoHideMenuBar \| AutoHideDock` while key | Physical window stays at monitor native pixels; with `DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH`, Win32 reports the requested logical mode and `PresentViewport::aspect_fit` centers non-native backbuffers with opaque black bars (never stretched). |
+| **Borderless Windowed** (`WS_POPUP`, no `WS_CAPTION`, covering display) | Borderless `NSWindow` (`NSWindowStyleMask::Borderless`) covering `mon.rect` (`constrainFrameRect:toScreen:` allows borderless windows to sit behind the menu bar; full-display borderless origins offset by `±(work.top - rect.top)` snap to `mon.rect.top_left`). | `AutoHideMenuBar \| AutoHideDock` while key | 1:1 native display pixels; zero letterboxing/pillarboxing when swapchain matches display size. |
+| **Windowed** (`WS_CAPTION`) | Framed `NSWindow` (`Titled \| Closable`, plus `Miniaturizable` for `WS_MINIMIZEBOX` and `Resizable` whenever `WS_THICKFRAME` or `WS_MAXIMIZEBOX` is set) with the exact requested client size and aspect ratio. | `Default` (visible) | Live drag-resize updates `CAMetalLayer.drawableSize` and dispatches `WM_WINDOWPOSCHANGED` → `WM_SIZE` so games resize their swapchain to the window's true aspect ratio; mismatched backbuffers aspect-fit without stretching. |
+
+### DXGI MWA, `ResizeTarget`, and Win32 message ordering
+
+- `IDXGIFactory::MakeWindowAssociation` / `GetWindowAssociation` validate `DXGI_MWA_*` bits per
+  HWND and gate `DefWindowProc`'s `WM_SYSKEYDOWN(Alt+Enter)` swapchain fullscreen toggle (via a
+  lock-free weak refcount upgrade so no swapchain lock is held across `DefWindowProc`).
+- `IDXGISwapChain::ResizeTarget` resizes the windowed client rect (updating `NSWindow`,
+  `CAMetalLayer.drawableSize`, and sending `WM_WINDOWPOSCHANGING` → `WM_WINDOWPOSCHANGED` →
+  `WM_MOVE` → `WM_SIZE`), or updates the logical fullscreen mode in fullscreen (`WM_DISPLAYCHANGE` →
+  `WM_WINDOWPOSCHANGING` → `WM_WINDOWPOSCHANGED` → `WM_SIZE`).
+- `ChangeDisplaySettings[Ex][W/A]` validates requested modes against the monitor's mode list
+  (honoring `CDS_TEST`) and broadcasts `WM_DISPLAYCHANGE` without mutating the macOS hardware mode.
+- `applicationDidChangeScreenParameters:` updates `rcWork` on menu-bar/Dock animations, but only
+  emits `WM_DISPLAYCHANGE` and invalidates DXGI factories (`notify_adapters_changed`) when physical
+  display topology, resolution, DPI scale, refresh rate, or native modes actually change.
+- Shared client-rect / present-viewport math lives in `d3d12_metal::viewport::PresentViewport` and
+  is re-exported through `win32_rt::macos::{PresentViewport, present_viewport_for_hwnd, hwnd_client_size_px}`
+  so presentation, cursor clipping, and pointer coordinate mapping share one source of truth.
 - The red close button and `Cmd-Q` translate into `WM_CLOSE` (`windowShouldClose` returns `NO` and
   `applicationShouldTerminate` returns Cancel), letting the game save state and exit cleanly.
 
