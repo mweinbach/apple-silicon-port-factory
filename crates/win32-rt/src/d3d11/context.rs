@@ -3521,6 +3521,26 @@ unsafe extern "win64" fn get_predication(this: PCtx, out: *mut *mut c_void, val:
 // Map / Unmap / UpdateSubresource / CopyResource / CopySubresourceRegion
 // ---------------------------------------------------------------------------
 
+#[inline]
+unsafe fn clear_mapped_pdata(out: *mut D3D11_MAPPED_SUBRESOURCE) {
+    if !out.is_null() {
+        std::ptr::write_unaligned(std::ptr::addr_of_mut!((*out).pData), std::ptr::null_mut());
+    }
+}
+
+fn validate_map_type(res: &ResourceCore, mtype: u32) -> bool {
+    let u = res.kind.usage();
+    let cpu = res.kind.cpu_access();
+    match mtype {
+        map_type::READ => (cpu & cpu_access::READ) != 0,
+        map_type::WRITE => u != usage::DYNAMIC && (cpu & cpu_access::WRITE) != 0,
+        map_type::READ_WRITE => (cpu & (cpu_access::READ | cpu_access::WRITE)) == (cpu_access::READ | cpu_access::WRITE),
+        map_type::WRITE_DISCARD => u == usage::DYNAMIC && (cpu & cpu_access::WRITE) != 0,
+        map_type::WRITE_NO_OVERWRITE => u == usage::DYNAMIC && (cpu & cpu_access::WRITE) != 0 && res.is_buffer(),
+        _ => false,
+    }
+}
+
 unsafe extern "win64" fn map(
     this: PCtx,
     res_ptr: *mut c_void,
@@ -3530,13 +3550,28 @@ unsafe extern "win64" fn map(
     out: *mut D3D11_MAPPED_SUBRESOURCE,
 ) -> HRESULT {
     let Some(res) = resource_from_ptr(res_ptr) else {
+        clear_mapped_pdata(out);
         return d11_failed!(E_INVALIDARG, "ID3D11DeviceContext::Map: null/foreign resource {res_ptr:?}");
     };
+    if res.is_buffer() && sub != 0 {
+        clear_mapped_pdata(out);
+        return d11_failed!(E_INVALIDARG, "ID3D11DeviceContext::Map: buffer subresource {sub} != 0");
+    }
+    if !validate_map_type(&res, mtype) {
+        clear_mapped_pdata(out);
+        return d11_failed!(
+            E_INVALIDARG,
+            "ID3D11DeviceContext::Map: incompatible map_type {mtype} for usage {} cpu_access {:#x}",
+            res.kind.usage(),
+            res.kind.cpu_access()
+        );
+    }
     let ctx = Obj::get(this);
     let writable = mtype != map_type::READ;
 
     if ctx.deferred {
         if !matches!(mtype, map_type::WRITE_DISCARD | map_type::WRITE_NO_OVERWRITE) {
+            clear_mapped_pdata(out);
             return d11_failed!(E_INVALIDARG, "DeferredContext::Map: only WRITE_DISCARD / WRITE_NO_OVERWRITE allowed");
         }
         let (size, row_pitch, depth_pitch) = if res.is_buffer() {
@@ -3545,6 +3580,7 @@ unsafe extern "win64" fn map(
         } else {
             let mtl = res.current_mtl();
             let Some((lays, _)) = d3d12_metal::layout::copyable_footprints(&mtl.desc, sub, 1, 0) else {
+                clear_mapped_pdata(out);
                 return d11_failed!(E_INVALIDARG, "DeferredContext::Map: invalid subresource {sub}");
             };
             let lay = lays[0];
@@ -3652,6 +3688,7 @@ unsafe extern "win64" fn map(
         Err(e) => return d11_failed!(E_FAIL, "Map texture staging: {e}"),
     };
     let Some(lay) = layouts.get(sub as usize).copied() else {
+        clear_mapped_pdata(out);
         return d11_failed!(E_INVALIDARG, "Map texture: subresource {sub} out of range ({})", layouts.len());
     };
     if matches!(mtype, map_type::READ | map_type::READ_WRITE) {

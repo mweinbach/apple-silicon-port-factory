@@ -1100,6 +1100,14 @@ unsafe fn create_query_inner(
         return d11_failed!(E_INVALIDARG, "CreateQuery: null desc");
     }
     let d = std::ptr::read_unaligned(desc);
+    if d.Query > query_kind::SO_OVERFLOW_PREDICATE_STREAM3 {
+        return d11_failed!(E_INVALIDARG, "CreateQuery: invalid query type {}", d.Query);
+    }
+    if is_predicate
+        && !matches!(d.Query, query_kind::OCCLUSION_PREDICATE | query_kind::SO_OVERFLOW_PREDICATE)
+    {
+        return d11_failed!(E_INVALIDARG, "CreatePredicate: unsupported predicate query type {}", d.Query);
+    }
     if out.is_null() { return S_FALSE; }
     let (heap, slot, readback) = match d.Query {
         query_kind::TIMESTAMP => {
@@ -1187,11 +1195,23 @@ unsafe extern "win64" fn create_counter(
 }
 
 unsafe extern "win64" fn create_deferred_context(this: PDev, flags: u32, out: *mut *mut c_void) -> HRESULT {
-    if out.is_null() {
-        return E_INVALIDARG;
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
-    std::ptr::write_unaligned(out, std::ptr::null_mut());
-    let ctx = D3d11Context::new_deferred(Obj::get(this).core.clone(), flags);
+    let core = &Obj::get(this).core;
+    if (core.creation_flags & create_device_flag::SINGLETHREADED) != 0 {
+        return d11_failed!(
+            DXGI_ERROR_INVALID_CALL,
+            "ID3D11Device::CreateDeferredContext on SINGLETHREADED device"
+        );
+    }
+    if flags != 0 {
+        return d11_failed!(E_INVALIDARG, "ID3D11Device::CreateDeferredContext(flags={flags:#x}): must be 0");
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let ctx = D3d11Context::new_deferred(core.clone(), flags);
     std::ptr::write_unaligned(out, ctx as *mut c_void);
     S_OK
 }

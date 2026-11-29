@@ -780,9 +780,27 @@ impl ComClass for D3d11Query {
             Class {
                 name: "ID3D11Query",
                 vtbl: build_vtable("ID3D11Query", &s),
-                iids: &[IID_ID3D11DeviceChild, IID_ID3D11Asynchronous, IID_ID3D11Query, IID_ID3D11Predicate],
+                iids: &[IID_ID3D11DeviceChild, IID_ID3D11Asynchronous, IID_ID3D11Query],
             }
         })
+    }
+
+    unsafe fn query_extra(this: *mut Obj<Self>, iid: &Guid) -> Option<*mut c_void> {
+        if *iid == IID_ID3D11Predicate
+            && matches!(
+                Obj::get(this).inner.desc.Query,
+                query_kind::OCCLUSION_PREDICATE
+                    | query_kind::SO_OVERFLOW_PREDICATE
+                    | query_kind::SO_OVERFLOW_PREDICATE_STREAM0
+                    | query_kind::SO_OVERFLOW_PREDICATE_STREAM1
+                    | query_kind::SO_OVERFLOW_PREDICATE_STREAM2
+                    | query_kind::SO_OVERFLOW_PREDICATE_STREAM3
+            )
+        {
+            Obj::add_ref(this);
+            return Some(this as *mut c_void);
+        }
+        None
     }
 }
 

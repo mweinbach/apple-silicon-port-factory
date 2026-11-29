@@ -27,6 +27,8 @@ use super::types::*;
 const DXGI_STATUS_OCCLUDED: HRESULT = 0x087A_0001;
 const DXGI_PRESENT_TEST: u32 = 0x1;
 const FLAG_FRAME_LATENCY_WAITABLE_OBJECT: u32 = 0x40;
+const FLAG_ALLOW_TEARING: u32 = 0x800;
+const IMMUTABLE_RESIZE_FLAGS: u32 = FLAG_FRAME_LATENCY_WAITABLE_OBJECT | FLAG_ALLOW_TEARING;
 
 struct State {
     sc: MtlSwapchain,
@@ -234,6 +236,16 @@ pub unsafe fn create_for_d3d11(
         return DXGI_ERROR_INVALID_CALL;
     }
     std::ptr::write_unaligned(out, std::ptr::null_mut());
+    if (desc.flags & (FLAG_FRAME_LATENCY_WAITABLE_OBJECT | FLAG_ALLOW_TEARING)) != 0
+        && !matches!(desc.swap_effect, 3 | 4)
+    {
+        return d11_failed!(
+            DXGI_ERROR_INVALID_CALL,
+            "D3D11 CreateSwapChain: flags {:#x} require FLIP_SEQUENTIAL/FLIP_DISCARD (got swap_effect {})",
+            desc.flags,
+            desc.swap_effect
+        );
+    }
 
     let headless = is_headless_env();
     let layer = match crate::macos::metal_layer_for_hwnd(hwnd) {
@@ -344,6 +356,9 @@ unsafe fn do_present(this: PS, sync: u32, flags: u32) -> HRESULT {
 }
 
 unsafe fn do_present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
+    if sync > 4 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
     let s = Obj::get(this);
     if flags & DXGI_PRESENT_TEST != 0 {
         return S_OK;
@@ -434,8 +449,11 @@ unsafe extern "win64" fn get_buffer(this: PS, i: u32, riid: *const Guid, out: *m
 }
 
 unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target: *mut c_void) -> HRESULT {
-    let s = Obj::get(this);
     let want_fs = fullscreen != 0;
+    if !want_fs && !target.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    let s = Obj::get(this);
     let target_rect = if want_fs && !target.is_null() {
         crate::dxgi::adapter::output_monitor_rect(target)
     } else {
@@ -569,6 +587,13 @@ unsafe fn do_resize(this: PS, count: u32, w: u32, h: u32, fmt: u32, flags: u32) 
     let s = Obj::get(this);
     s.device.flush_immediate();
     let mut st = s.st.lock().unwrap();
+    if (flags ^ st.desc.flags) & IMMUTABLE_RESIZE_FLAGS != 0 {
+        return d11_failed!(
+            E_INVALIDARG,
+            "D3D11 ResizeBuffers: cannot change immutable swapchain flags (old {:#x}, new {flags:#x})",
+            st.desc.flags
+        );
+    }
     for (i, &b) in st.buffers.iter().enumerate() {
         let refs = (*b).refs.load(Ordering::Acquire);
         if refs > 1 {
@@ -715,8 +740,11 @@ unsafe extern "win64" fn get_matrix_transform(this: PS, out: *mut [f32; 6]) -> H
 }
 
 unsafe extern "win64" fn set_maximum_frame_latency(this: PS, n: u32) -> HRESULT {
-    if n == 0 || n > 16 { return DXGI_ERROR_INVALID_CALL; }
     let mut st = Obj::get(this).st.lock().unwrap();
+    if st.desc.flags & FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    if n == 0 || n > 16 { return DXGI_ERROR_INVALID_CALL; }
     if n > st.max_latency {
         st.latency.release((n - st.max_latency) as i32);
     }
@@ -726,12 +754,19 @@ unsafe extern "win64" fn set_maximum_frame_latency(this: PS, n: u32) -> HRESULT 
 
 unsafe extern "win64" fn get_frame_latency_waitable_object(this: PS) -> HANDLE {
     let st = Obj::get(this).st.lock().unwrap();
+    if st.desc.flags & FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0 {
+        return std::ptr::null_mut();
+    }
     crate::handles::insert(st.latency.clone())
 }
 
 unsafe extern "win64" fn get_maximum_frame_latency(this: PS, out: *mut u32) -> HRESULT {
     if out.is_null() { return E_INVALIDARG; }
-    std::ptr::write_unaligned(out, Obj::get(this).st.lock().unwrap().max_latency);
+    let st = Obj::get(this).st.lock().unwrap();
+    if st.desc.flags & FLAG_FRAME_LATENCY_WAITABLE_OBJECT == 0 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    std::ptr::write_unaligned(out, st.max_latency);
     S_OK
 }
 
@@ -872,6 +907,109 @@ mod tests {
                 com_release(ctx);
                 com_release(dev);
             });
+        }
+    }
+
+    #[test]
+    fn d3d11_swapchain_waitable_flags_present_fullscreen_and_resize_conformance() {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (mut dev, mut ctx) = (std::ptr::null_mut(), std::ptr::null_mut());
+            assert_eq!(
+                crate::d3d11::D3D11CreateDevice(
+                    std::ptr::null_mut(),
+                    driver_type::HARDWARE,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    D3D11_SDK_VERSION,
+                    &mut dev,
+                    std::ptr::null_mut(),
+                    &mut ctx,
+                ),
+                S_OK
+            );
+            let dev_core = Obj::get(dev as *mut Obj<D3d11Device>).core.clone();
+
+            // Non-flip swap effect + WAITABLE or ALLOW_TEARING -> DXGI_ERROR_INVALID_CALL.
+            let mut bad_sc: *mut c_void = std::ptr::null_mut();
+            let non_flip_waitable = SwapChainDesc1 {
+                width: 64,
+                height: 64,
+                format: 28,
+                sample_count: 1,
+                buffer_usage: 0x20,
+                buffer_count: 2,
+                swap_effect: 0, // DISCARD
+                flags: FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                ..Default::default()
+            };
+            assert_eq!(
+                create_for_d3d11(dev_core.clone(), std::ptr::null_mut(), 0, non_flip_waitable, None, &mut bad_sc),
+                DXGI_ERROR_INVALID_CALL
+            );
+            assert!(bad_sc.is_null());
+
+            // Non-waitable flip swapchain rejects waitable latency APIs and invalid sync/fullscreen/resize.
+            let non_waitable_flip = SwapChainDesc1 {
+                swap_effect: 4, // FLIP_DISCARD
+                flags: 0,
+                ..non_flip_waitable
+            };
+            let mut sc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                create_for_d3d11(dev_core.clone(), std::ptr::null_mut(), 0, non_waitable_flip, None, &mut sc),
+                S_OK
+            );
+            let sc_obj = sc as PS;
+            assert!(get_frame_latency_waitable_object(sc_obj).is_null());
+            assert_eq!(set_maximum_frame_latency(sc_obj, 2), DXGI_ERROR_INVALID_CALL);
+            let mut max_lat = 0xBEEFu32;
+            assert_eq!(get_maximum_frame_latency(sc_obj, &mut max_lat), DXGI_ERROR_INVALID_CALL);
+            assert_eq!(max_lat, 0xBEEF);
+
+            assert_eq!(do_present(sc_obj, 5, DXGI_PRESENT_TEST), DXGI_ERROR_INVALID_CALL);
+            assert_eq!(do_present(sc_obj, 4, DXGI_PRESENT_TEST), S_OK);
+
+            // SetFullscreenState(FALSE, non-null) -> DXGI_ERROR_INVALID_CALL.
+            let dummy_target = 0x1000usize as *mut c_void;
+            assert_eq!(set_fullscreen_state(sc_obj, FALSE, dummy_target), DXGI_ERROR_INVALID_CALL);
+
+            // ResizeBuffers cannot toggle WAITABLE or ALLOW_TEARING.
+            assert_eq!(do_resize(sc_obj, 2, 64, 64, 28, FLAG_FRAME_LATENCY_WAITABLE_OBJECT), E_INVALIDARG);
+            assert_eq!(do_resize(sc_obj, 2, 64, 64, 28, FLAG_ALLOW_TEARING), E_INVALIDARG);
+            assert_eq!(do_resize(sc_obj, 2, 64, 64, 28, 0), S_OK);
+            com_release(sc);
+
+            // Waitable flip swapchain returns a valid handle, supports latency get/set, and cannot drop WAITABLE on resize.
+            let waitable_flip = SwapChainDesc1 {
+                swap_effect: 4,
+                flags: FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+                ..non_flip_waitable
+            };
+            assert_eq!(
+                create_for_d3d11(dev_core, std::ptr::null_mut(), 0, waitable_flip, None, &mut sc),
+                S_OK
+            );
+            let sc_obj = sc as PS;
+            let h = get_frame_latency_waitable_object(sc_obj);
+            assert!(!h.is_null());
+            assert_eq!(get_maximum_frame_latency(sc_obj, &mut max_lat), S_OK);
+            assert_eq!(max_lat, 1);
+            assert_eq!(set_maximum_frame_latency(sc_obj, 2), S_OK);
+            assert_eq!(get_maximum_frame_latency(sc_obj, &mut max_lat), S_OK);
+            assert_eq!(max_lat, 2);
+            assert_eq!(do_resize(sc_obj, 2, 64, 64, 28, 0), E_INVALIDARG);
+            assert_eq!(do_resize(sc_obj, 2, 64, 64, 28, FLAG_FRAME_LATENCY_WAITABLE_OBJECT), S_OK);
+
+            crate::handles::close(h);
+            com_release(sc);
+            com_release(ctx);
+            com_release(dev);
         }
     }
 }

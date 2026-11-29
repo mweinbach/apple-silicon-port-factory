@@ -5315,3 +5315,270 @@ fn shared_resource_min_lod_invalidates_importing_device_desc_version() {
         com_release(dev_a);
     }
 }
+
+#[test]
+fn d3d11_device_probe_deferred_ctx_query_predicate_buffer_and_map_conformance() {
+    if d3d12_metal::metal::device().is_none() {
+        return;
+    }
+    unsafe {
+        // 1. D3D11CreateDevice / D3D11CreateDeviceAndSwapChain capability probe returns S_FALSE.
+        let mut fl = 0u32;
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(),
+                driver_type::HARDWARE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                std::ptr::null_mut(),
+                &mut fl,
+                std::ptr::null_mut(),
+            ),
+            S_FALSE
+        );
+        assert!(fl >= D3D_FEATURE_LEVEL_11_0);
+
+        // Null adapter with D3D_DRIVER_TYPE_UNKNOWN returns E_INVALIDARG.
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(),
+                driver_type::UNKNOWN,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                std::ptr::null_mut(),
+                &mut fl,
+                std::ptr::null_mut(),
+            ),
+            E_INVALIDARG
+        );
+
+        // D3D11CreateDeviceAndSwapChain ignores non-null pSwapChainDesc when ppSwapChain is NULL.
+        let dummy_sc_desc = crate::dxgi::swapchain::SwapChainDesc::default();
+        fl = 0;
+        assert_eq!(
+            D3D11CreateDeviceAndSwapChain(
+                std::ptr::null_mut(),
+                driver_type::HARDWARE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &dummy_sc_desc as *const _ as *const c_void,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut fl,
+                std::ptr::null_mut(),
+            ),
+            S_FALSE
+        );
+        assert!(fl >= D3D_FEATURE_LEVEL_11_0);
+
+        // 2. SINGLETHREADED device rejects CreateDeferredContext with DXGI_ERROR_INVALID_CALL.
+        let mut st_dev = std::ptr::null_mut();
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(),
+                driver_type::HARDWARE,
+                std::ptr::null_mut(),
+                create_device_flag::SINGLETHREADED,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut st_dev,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            S_OK
+        );
+        let create_def_st: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(st_dev, 27));
+        let mut dctx = 0x1usize as *mut c_void;
+        assert_eq!(create_def_st(st_dev, 0, &mut dctx), DXGI_ERROR_INVALID_CALL);
+        assert!(dctx.is_null());
+        com_release(st_dev);
+
+        // Normal multi-threaded device: CreateDeferredContext rejects flags != 0, returns S_FALSE for null out.
+        let mut dev = std::ptr::null_mut();
+        let mut ctx = std::ptr::null_mut();
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(),
+                driver_type::HARDWARE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut dev,
+                std::ptr::null_mut(),
+                &mut ctx,
+            ),
+            S_OK
+        );
+        let create_def: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 27));
+        assert_eq!(create_def(dev, 1, &mut dctx), E_INVALIDARG);
+        assert_eq!(create_def(dev, 0, std::ptr::null_mut()), S_FALSE);
+
+        // 3. CreateQuery / CreatePredicate validation and ID3D11Predicate QI conformance.
+        let create_query: unsafe extern "win64" fn(*mut c_void, *const D3D11_QUERY_DESC, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 24));
+        let create_pred: unsafe extern "win64" fn(*mut c_void, *const D3D11_QUERY_DESC, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 25));
+
+        let invalid_q = D3D11_QUERY_DESC { Query: 99, MiscFlags: 0 };
+        let mut q = std::ptr::null_mut();
+        assert_eq!(create_query(dev, &invalid_q, &mut q), E_INVALIDARG);
+        assert_eq!(create_query(dev, &invalid_q, std::ptr::null_mut()), E_INVALIDARG);
+
+        // Non-predicate query cannot be created via CreatePredicate and fails QI(IID_ID3D11Predicate).
+        let ev_q = D3D11_QUERY_DESC { Query: query_kind::EVENT, MiscFlags: 0 };
+        assert_eq!(create_pred(dev, &ev_q, &mut q), E_INVALIDARG);
+        assert_eq!(create_query(dev, &ev_q, &mut q), S_OK);
+        let mut pred_iface = std::ptr::null_mut();
+        assert_eq!(com_query(q, &IID_ID3D11Predicate, &mut pred_iface), E_NOINTERFACE);
+        assert!(pred_iface.is_null());
+        com_release(q);
+
+        // Stream-specific overflow predicate can be queried for IID_ID3D11Predicate, but rejected by CreatePredicate.
+        let s0_pred = D3D11_QUERY_DESC { Query: query_kind::SO_OVERFLOW_PREDICATE_STREAM0, MiscFlags: 0 };
+        assert_eq!(create_pred(dev, &s0_pred, &mut q), E_INVALIDARG);
+        assert_eq!(create_query(dev, &s0_pred, &mut q), S_OK);
+        assert_eq!(com_query(q, &IID_ID3D11Predicate, &mut pred_iface), S_OK);
+        assert!(!pred_iface.is_null());
+        com_release(pred_iface);
+        com_release(q);
+
+        // OCCLUSION_PREDICATE succeeds via both CreatePredicate and QI(IID_ID3D11Predicate).
+        let occ_pred = D3D11_QUERY_DESC { Query: query_kind::OCCLUSION_PREDICATE, MiscFlags: 0 };
+        assert_eq!(create_pred(dev, &occ_pred, std::ptr::null_mut()), S_FALSE);
+        assert_eq!(create_pred(dev, &occ_pred, &mut q), S_OK);
+        assert_eq!(com_query(q, &IID_ID3D11Predicate, &mut pred_iface), S_OK);
+        com_release(pred_iface);
+        com_release(q);
+
+        // 4. CreateBuffer validation + StructureByteStride normalization.
+        let create_buf: unsafe extern "win64" fn(
+            *mut c_void, *const D3D11_BUFFER_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 3));
+        let mut buf = std::ptr::null_mut();
+
+        // Constant buffer must have ByteWidth % 16 == 0.
+        let bad_cb = D3D11_BUFFER_DESC {
+            ByteWidth: 20,
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::CONSTANT_BUFFER,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        assert_eq!(create_buf(dev, &bad_cb, std::ptr::null(), &mut buf), E_INVALIDARG);
+
+        // Raw + Structured together is invalid; Structured with non-multiple-of-4 stride is invalid.
+        let raw_and_struct = D3D11_BUFFER_DESC {
+            ByteWidth: 64,
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::SHADER_RESOURCE,
+            CPUAccessFlags: 0,
+            MiscFlags: misc_flag::BUFFER_ALLOW_RAW_VIEWS | misc_flag::BUFFER_STRUCTURED,
+            StructureByteStride: 16,
+        };
+        assert_eq!(create_buf(dev, &raw_and_struct, std::ptr::null(), &mut buf), E_INVALIDARG);
+
+        let bad_stride = D3D11_BUFFER_DESC {
+            MiscFlags: misc_flag::BUFFER_STRUCTURED,
+            StructureByteStride: 6,
+            ..raw_and_struct
+        };
+        assert_eq!(create_buf(dev, &bad_stride, std::ptr::null(), &mut buf), E_INVALIDARG);
+
+        // STAGING with non-zero BindFlags, DYNAMIC without WRITE, and IMMUTABLE with CPUAccessFlags -> E_INVALIDARG.
+        let bad_staging = D3D11_BUFFER_DESC {
+            ByteWidth: 64,
+            Usage: usage::STAGING,
+            BindFlags: bind_flag::VERTEX_BUFFER,
+            CPUAccessFlags: cpu_access::READ,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        assert_eq!(create_buf(dev, &bad_staging, std::ptr::null(), &mut buf), E_INVALIDARG);
+        let bad_dyn = D3D11_BUFFER_DESC {
+            ByteWidth: 64,
+            Usage: usage::DYNAMIC,
+            BindFlags: bind_flag::VERTEX_BUFFER,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        assert_eq!(create_buf(dev, &bad_dyn, std::ptr::null(), &mut buf), E_INVALIDARG);
+
+        // Non-structured buffer clears StructureByteStride in GetDesc().
+        let plain_vb = D3D11_BUFFER_DESC {
+            ByteWidth: 64,
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::VERTEX_BUFFER,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 32,
+        };
+        assert_eq!(create_buf(dev, &plain_vb, std::ptr::null(), &mut buf), S_OK);
+        let buf_get_desc: unsafe extern "win64" fn(*mut c_void, *mut D3D11_BUFFER_DESC) =
+            std::mem::transmute(vtbl_slot(buf, 10));
+        let mut got_bd = D3D11_BUFFER_DESC::default();
+        buf_get_desc(buf, &mut got_bd);
+        assert_eq!(got_bd.StructureByteStride, 0);
+
+        // 5. ID3D11DeviceContext::Map validation and pData-only zeroing on error.
+        let map_fn: unsafe extern "win64" fn(
+            *mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(ctx, 14));
+        let unmap_fn: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 15));
+
+        // Mapping a DEFAULT (non-CPU-accessible) buffer fails, zeroes pData, and preserves RowPitch/DepthPitch.
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE {
+            pData: 0xDEAD_BEEFusize as *mut c_void,
+            RowPitch: 0x1111,
+            DepthPitch: 0x2222,
+        };
+        assert_eq!(map_fn(ctx, buf, 0, map_type::WRITE_DISCARD, 0, &mut mapped), E_INVALIDARG);
+        assert!(mapped.pData.is_null());
+        assert_eq!(mapped.RowPitch, 0x1111);
+        assert_eq!(mapped.DepthPitch, 0x2222);
+        com_release(buf);
+
+        // DYNAMIC buffer rejects Map(WRITE) and subresource != 0, accepts WRITE_DISCARD and WRITE_NO_OVERWRITE.
+        let dyn_vb = D3D11_BUFFER_DESC {
+            ByteWidth: 64,
+            Usage: usage::DYNAMIC,
+            BindFlags: bind_flag::VERTEX_BUFFER,
+            CPUAccessFlags: cpu_access::WRITE,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        assert_eq!(create_buf(dev, &dyn_vb, std::ptr::null(), &mut buf), S_OK);
+        mapped.pData = 0xCAFEusize as *mut c_void;
+        assert_eq!(map_fn(ctx, buf, 0, map_type::WRITE, 0, &mut mapped), E_INVALIDARG);
+        assert!(mapped.pData.is_null());
+        mapped.pData = 0xCAFEusize as *mut c_void;
+        assert_eq!(map_fn(ctx, buf, 1, map_type::WRITE_DISCARD, 0, &mut mapped), E_INVALIDARG);
+        assert!(mapped.pData.is_null());
+        assert_eq!(map_fn(ctx, buf, 0, map_type::WRITE_DISCARD, 0, &mut mapped), S_OK);
+        assert!(!mapped.pData.is_null());
+        unmap_fn(ctx, buf, 0);
+        assert_eq!(map_fn(ctx, buf, 0, map_type::WRITE_NO_OVERWRITE, 0, &mut mapped), S_OK);
+        assert!(!mapped.pData.is_null());
+        unmap_fn(ctx, buf, 0);
+
+        com_release(buf);
+        com_release(ctx);
+        com_release(dev);
+    }
+}
