@@ -1595,6 +1595,12 @@ pub unsafe extern "win64" fn CPSetKeyParam(
     if k.h_prov != h_prov {
         return set_err(NTE_BAD_UID);
     }
+    if !matches!(
+        (&k.material, dw_param),
+        (DssKeyMaterial::Dsa { .. }, KP_P | KP_G | KP_Q)
+    ) {
+        return set_err(NTE_BAD_TYPE);
+    }
     // CRYPTOAPI_BLOB { cbData: u32, _pad: u32, pbData: *const u8 }
     let cb = std::ptr::read_unaligned(pb_data as *const u32) as usize;
     let pb = std::ptr::read_unaligned(pb_data.add(8) as *const *const u8);
@@ -1770,6 +1776,34 @@ mod tests {
             assert_eq!(CPSetKeyParam(h_prov, h_key, KP_Q, &b_two as *const _ as *const u8, 0), FALSE);
             assert_eq!(crate::teb::last_error(), NTE_BAD_DATA);
 
+            // Unsupported params (4-byte DWORD like KP_MODE=4) on both DSA and RC4 keys
+            // must return NTE_BAD_TYPE without reading pb_data as a 16-byte CRYPTOAPI_BLOB.
+            const KP_MODE: u32 = 4;
+            let mode_dword: u32 = 1; // CRYPT_MODE_CBC
+            assert_eq!(
+                CPSetKeyParam(h_prov, h_key, KP_MODE, &mode_dword as *const u32 as *const u8, 0),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), NTE_BAD_TYPE);
+
+            let mut h_hash = 0usize;
+            assert_eq!(CPCreateHash(h_prov, CALG_SHA1, 0, 0, &mut h_hash), TRUE);
+            assert_eq!(CPHashData(h_prov, h_hash, b"rc4-key-seed".as_ptr(), 12, 0), TRUE);
+            let mut h_rc4 = 0usize;
+            assert_eq!(CPDeriveKey(h_prov, CALG_RC4, h_hash, 0, &mut h_rc4), TRUE);
+            assert_eq!(
+                CPSetKeyParam(h_prov, h_rc4, KP_MODE, &mode_dword as *const u32 as *const u8, 0),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), NTE_BAD_TYPE);
+            assert_eq!(
+                CPSetKeyParam(h_prov, h_rc4, KP_P, &mode_dword as *const u32 as *const u8, 0),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), NTE_BAD_TYPE);
+
+            assert_eq!(CPDestroyKey(h_prov, h_rc4), TRUE);
+            assert_eq!(CPDestroyHash(h_prov, h_hash), TRUE);
             assert_eq!(CPDestroyKey(h_prov, h_key), TRUE);
             assert_eq!(CPReleaseContext(h_prov, 0), TRUE);
         }
