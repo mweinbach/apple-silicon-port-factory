@@ -87,6 +87,7 @@ pub mod vcruntime140;
 pub mod vcruntime140_1;
 pub mod version;
 pub mod vulkan_1;
+pub mod windowscodecs;
 pub mod winhttp;
 pub mod winmm;
 pub mod wintrust;
