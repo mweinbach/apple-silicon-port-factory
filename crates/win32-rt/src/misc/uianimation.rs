@@ -300,8 +300,17 @@ struct VariableState {
 }
 
 impl VariableState {
-    fn clamp(&self, v: f64) -> f64 {
-        v.clamp(self.lower_bound, self.upper_bound)
+    fn clamp(&self, mut v: f64) -> f64 {
+        if v.is_nan() {
+            return v;
+        }
+        if !self.lower_bound.is_nan() && v < self.lower_bound {
+            v = self.lower_bound;
+        }
+        if !self.upper_bound.is_nan() && v > self.upper_bound {
+            v = self.upper_bound;
+        }
+        v
     }
 
     fn round_i32(&self, v: f64) -> i32 {
@@ -511,7 +520,7 @@ unsafe extern "win64" fn var_set_lower_bound(
     this: *mut ComObj<VariableObj>,
     bound: f64,
 ) -> HRESULT {
-    if this.is_null() {
+    if this.is_null() || bound.is_nan() {
         return E_INVALIDARG;
     }
     let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -526,7 +535,7 @@ unsafe extern "win64" fn var_set_upper_bound(
     this: *mut ComObj<VariableObj>,
     bound: f64,
 ) -> HRESULT {
-    if this.is_null() {
+    if this.is_null() || bound.is_nan() {
         return E_INVALIDARG;
     }
     let mut st = (*this).inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2178,6 +2187,38 @@ mod tests {
             assert_eq!(com::com_call_release(var_ptr), 0);
             assert_eq!(com::com_call_release(mgr_ptr), 0);
             assert_eq!(com::com_call_release(cf_mgr), 0);
+        }
+    }
+
+    #[test]
+    fn uianimation_variable_bounds_handle_inverted_range_and_reject_nan() {
+        unsafe {
+            let (var, _) = new_variable(5.0);
+            let mut val = 0.0f64;
+
+            // Reject NaN bounds with E_INVALIDARG
+            assert_eq!(var_set_lower_bound(var, f64::NAN), E_INVALIDARG);
+            assert_eq!(var_set_upper_bound(var, f64::NAN), E_INVALIDARG);
+
+            // Set initial range [0.0, 10.0]
+            assert_eq!(var_set_lower_bound(var, 0.0), S_OK);
+            assert_eq!(var_set_upper_bound(var, 10.0), S_OK);
+            assert_eq!(var_get_value(var, &mut val), S_OK);
+            assert!((val - 5.0).abs() < 1e-9);
+
+            // Shift range up to [20.0, 30.0] by raising lower bound BEFORE upper bound (no panic!)
+            assert_eq!(var_set_lower_bound(var, 20.0), S_OK);
+            assert_eq!(var_set_upper_bound(var, 30.0), S_OK);
+            assert_eq!(var_get_value(var, &mut val), S_OK);
+            assert!((val - 20.0).abs() < 1e-9);
+
+            // Shift range back down to [0.0, 10.0] by lowering upper bound BEFORE lower bound (no panic!)
+            assert_eq!(var_set_upper_bound(var, 10.0), S_OK);
+            assert_eq!(var_set_lower_bound(var, 0.0), S_OK);
+            assert_eq!(var_get_value(var, &mut val), S_OK);
+            assert!((val - 10.0).abs() < 1e-9);
+
+            assert_eq!(com::com_call_release(var as *mut c_void), 0);
         }
     }
 }
