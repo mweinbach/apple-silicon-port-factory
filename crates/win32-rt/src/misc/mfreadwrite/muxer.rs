@@ -1,0 +1,1623 @@
+//! Pure-Rust standards-compliant media container muxers (ISO BMFF MP4, RIFF WAVE, RIFF AVI)
+//! and output target abstraction (host `File` or COM `IMFByteStream`) for `mfreadwrite.dll`.
+
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::{Seek, SeekFrom, Write};
+
+use crate::com::{com_call_release, com_call_slot, com_call_slot_raw};
+use crate::types::{E_FAIL, E_INVALIDARG, HRESULT};
+
+use super::codecs::{build_aac_lc_audio_specific_config, build_avcc_from_sps_pps};
+use super::E_ACCESSDENIED;
+
+/// Supported output container types for `MFCreateSinkWriterFromURL`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContainerKind {
+    Mp4,
+    Wave,
+    Avi,
+}
+
+/// Output stream codec metadata needed by the container muxer.
+#[derive(Clone, Debug)]
+pub(crate) enum TrackFormat {
+    VideoH264 {
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        avg_bitrate: u32,
+        avcc: Option<Vec<u8>>,
+        sps_list: Vec<Vec<u8>>,
+        pps_list: Vec<Vec<u8>>,
+    },
+    VideoHevc {
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        avg_bitrate: u32,
+        hvcc: Option<Vec<u8>>,
+        vps_list: Vec<Vec<u8>>,
+        sps_list: Vec<Vec<u8>>,
+        pps_list: Vec<Vec<u8>>,
+    },
+    VideoRaw {
+        fourcc: [u8; 4],
+        width: u32,
+        height: u32,
+        bit_count: u16,
+        fps_num: u32,
+        fps_den: u32,
+    },
+    AudioAac {
+        sample_rate: u32,
+        channels: u16,
+        avg_bitrate: u32,
+        audio_specific_config: Vec<u8>,
+    },
+    AudioPcm {
+        sample_rate: u32,
+        channels: u16,
+        bits_per_sample: u16,
+        is_float: bool,
+    },
+}
+
+/// Per-sample index entry recorded during streaming write.
+#[derive(Clone, Debug)]
+struct SampleRecord {
+    offset: u64,
+    size: u32,
+    pts_100ns: i64,
+    dur_100ns: i64,
+    is_keyframe: bool,
+}
+
+struct TrackMuxState {
+    format: TrackFormat,
+    samples: Vec<SampleRecord>,
+    total_bytes: u64,
+}
+
+/// Low-level output sink backed either by a host `File`, a seekable COM `IMFByteStream`,
+/// or an in-memory buffer flushed sequentially to a non-seekable `IMFByteStream` on finalize.
+pub(crate) enum OutputTarget {
+    File(File),
+    SeekableByteStream {
+        ptr: usize, // AddRef'd IMFByteStream*
+        base_pos: u64,
+        pos: u64,   // relative to base_pos
+    },
+    BufferedByteStream {
+        ptr: usize, // AddRef'd IMFByteStream*
+        buf: Vec<u8>,
+        pos: usize,
+    },
+}
+
+unsafe impl Send for OutputTarget {}
+
+impl Drop for OutputTarget {
+    fn drop(&mut self) {
+        match self {
+            OutputTarget::File(_) => {}
+            OutputTarget::SeekableByteStream { ptr, .. }
+            | OutputTarget::BufferedByteStream { ptr, .. } => {
+                if *ptr != 0 {
+                    let p = std::mem::replace(ptr, 0);
+                    unsafe { com_call_release(p as *mut c_void) };
+                }
+            }
+        }
+    }
+}
+
+/// `MFBYTESTREAM_IS_WRITABLE` (`mfobjects.h`).
+const MFBYTESTREAM_IS_WRITABLE: u32 = 0x0000_0002;
+/// `MFBYTESTREAM_IS_SEEKABLE` (`mfobjects.h`).
+const MFBYTESTREAM_IS_SEEKABLE: u32 = 0x0000_0004;
+/// `msoBegin` (`MFBYTESTREAM_SEEK_ORIGIN`).
+const MSO_BEGIN: u32 = 0;
+
+impl OutputTarget {
+    /// Wrap an already-AddRef'd `IMFByteStream*`. Takes ownership of the reference
+    /// (releasing it automatically if validation fails).
+    pub(crate) unsafe fn from_byte_stream(ptr: *mut c_void) -> Result<Self, HRESULT> {
+        let mut caps = 0u32;
+        // IMFByteStream::GetCapabilities is slot 3.
+        let hr = com_call_slot(ptr, 3, (&mut caps as *mut u32) as u64, 0, 0);
+        if hr >= 0 && caps != 0 && (caps & MFBYTESTREAM_IS_WRITABLE) == 0 {
+            com_call_release(ptr);
+            return Err(E_ACCESSDENIED);
+        }
+        if hr >= 0 && (caps & MFBYTESTREAM_IS_SEEKABLE) != 0 {
+            let mut cur_pos = 0u64;
+            // IMFByteStream::GetCurrentPosition is slot 6.
+            let base_pos = if com_call_slot(ptr, 6, (&mut cur_pos as *mut u64) as u64, 0, 0) >= 0 {
+                cur_pos
+            } else {
+                0
+            };
+            Ok(OutputTarget::SeekableByteStream {
+                ptr: ptr as usize,
+                base_pos,
+                pos: 0,
+            })
+        } else {
+            Ok(OutputTarget::BufferedByteStream {
+                ptr: ptr as usize,
+                buf: Vec::new(),
+                pos: 0,
+            })
+        }
+    }
+
+    pub(crate) fn position(&mut self) -> Result<u64, HRESULT> {
+        match self {
+            OutputTarget::File(f) => f.stream_position().map_err(|_| E_FAIL),
+            OutputTarget::SeekableByteStream { pos, .. } => Ok(*pos),
+            OutputTarget::BufferedByteStream { pos, .. } => Ok(*pos as u64),
+        }
+    }
+
+    pub(crate) fn write_all(&mut self, mut data: &[u8]) -> Result<(), HRESULT> {
+        match self {
+            OutputTarget::File(f) => f.write_all(data).map_err(|_| E_FAIL),
+            OutputTarget::SeekableByteStream { ptr, pos, .. } => {
+                while !data.is_empty() {
+                    let chunk = data.len().min(u32::MAX as usize) as u32;
+                    let mut written = 0u32;
+                    // IMFByteStream::Write is slot 12.
+                    let hr = unsafe {
+                        com_call_slot(
+                            *ptr as *mut c_void,
+                            12,
+                            data.as_ptr() as u64,
+                            chunk as u64,
+                            (&mut written as *mut u32) as u64,
+                        )
+                    };
+                    if hr < 0 {
+                        return Err(hr);
+                    }
+                    if written == 0 {
+                        return Err(E_FAIL);
+                    }
+                    let n = (written as usize).min(data.len());
+                    *pos = pos.saturating_add(n as u64);
+                    data = &data[n..];
+                }
+                Ok(())
+            }
+            OutputTarget::BufferedByteStream { buf, pos, .. } => {
+                let end = pos.checked_add(data.len()).ok_or(E_FAIL)?;
+                if end > buf.len() {
+                    buf.resize(end, 0);
+                }
+                buf[*pos..end].copy_from_slice(data);
+                *pos = end;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn seek_start(&mut self, offset: u64) -> Result<(), HRESULT> {
+        match self {
+            OutputTarget::File(f) => f.seek(SeekFrom::Start(offset)).map(|_| ()).map_err(|_| E_FAIL),
+            OutputTarget::SeekableByteStream { ptr, base_pos, pos } => {
+                let target_abs = base_pos.checked_add(offset).ok_or(E_FAIL)?;
+                let mut new_pos = 0u64;
+                // IMFByteStream::Seek(SeekOrigin, llSeekOffset, dwSeekFlags, pqwCurrentPosition) is slot 15.
+                let hr = unsafe {
+                    com_call_slot_raw(
+                        *ptr as *mut c_void,
+                        15,
+                        &[
+                            MSO_BEGIN as u64,
+                            target_abs,
+                            0,
+                            (&mut new_pos as *mut u64) as u64,
+                        ],
+                    )
+                    .map(|r| r as HRESULT)
+                    .unwrap_or(E_FAIL)
+                };
+                if hr < 0 {
+                    return Err(hr);
+                }
+                *pos = new_pos.saturating_sub(*base_pos);
+                Ok(())
+            }
+            OutputTarget::BufferedByteStream { pos, .. } => {
+                *pos = usize::try_from(offset).map_err(|_| E_FAIL)?;
+                Ok(())
+            }
+        }
+    }
+
+    pub(crate) fn flush_final(&mut self) -> Result<(), HRESULT> {
+        match self {
+            OutputTarget::File(f) => f.flush().map_err(|_| E_FAIL),
+            OutputTarget::SeekableByteStream { ptr, .. } => {
+                // IMFByteStream::Flush is slot 16.
+                let hr = unsafe { com_call_slot(*ptr as *mut c_void, 16, 0, 0, 0) };
+                if hr < 0 { Err(hr) } else { Ok(()) }
+            }
+            OutputTarget::BufferedByteStream { ptr, buf, .. } => {
+                let mut rem = buf.as_slice();
+                while !rem.is_empty() {
+                    let chunk = rem.len().min(u32::MAX as usize) as u32;
+                    let mut written = 0u32;
+                    let hr = unsafe {
+                        com_call_slot(
+                            *ptr as *mut c_void,
+                            12,
+                            rem.as_ptr() as u64,
+                            chunk as u64,
+                            (&mut written as *mut u32) as u64,
+                        )
+                    };
+                    if hr < 0 {
+                        return Err(hr);
+                    }
+                    if written == 0 {
+                        return Err(E_FAIL);
+                    }
+                    let n = (written as usize).min(rem.len());
+                    rem = &rem[n..];
+                }
+                let hr = unsafe { com_call_slot(*ptr as *mut c_void, 16, 0, 0, 0) };
+                if hr < 0 { Err(hr) } else { Ok(()) }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Annex-B <-> AVCC/HVCC helpers for H.264 / HEVC passthrough streams
+// ============================================================================
+
+fn has_annex_b_start_code(data: &[u8]) -> bool {
+    (data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
+        || (data.len() >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
+}
+
+/// Split an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NAL slices.
+pub(crate) fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
+    let mut starts: Vec<(usize, usize)> = Vec::new(); // (start_code_pos, nal_payload_pos)
+    let mut i = 0usize;
+    while i + 2 < data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if data[i + 2] == 1 {
+                starts.push((i, i + 3));
+                i += 3;
+                continue;
+            } else if i + 3 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                starts.push((i, i + 4));
+                i += 4;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    let mut nals = Vec::with_capacity(starts.len());
+    for idx in 0..starts.len() {
+        let payload_start = starts[idx].1;
+        let payload_end = if idx + 1 < starts.len() {
+            starts[idx + 1].0
+        } else {
+            data.len()
+        };
+        if payload_start < payload_end {
+            nals.push(&data[payload_start..payload_end]);
+        }
+    }
+    nals
+}
+
+/// Build an ISO 14496-15 `hvcC` configuration record from raw HEVC VPS/SPS/PPS NAL units.
+pub(crate) fn build_hvcc_from_param_sets(
+    vps_list: &[Vec<u8>],
+    sps_list: &[Vec<u8>],
+    pps_list: &[Vec<u8>],
+) -> Option<Vec<u8>> {
+    if sps_list.is_empty() && pps_list.is_empty() && vps_list.is_empty() {
+        return None;
+    }
+    let mut arrays: Vec<(u8, &[Vec<u8>])> = Vec::new();
+    if !vps_list.is_empty() {
+        arrays.push((32, vps_list));
+    }
+    if !sps_list.is_empty() {
+        arrays.push((33, sps_list));
+    }
+    if !pps_list.is_empty() {
+        arrays.push((34, pps_list));
+    }
+    let mut out = Vec::with_capacity(64);
+    out.push(1); // configurationVersion
+    out.push(0x01); // general_profile_space=0, tier=0, profile_idc=1 (Main)
+    out.extend_from_slice(&0x6000_0000u32.to_be_bytes()); // general_profile_compatibility_flags
+    out.extend_from_slice(&[0x90, 0x00, 0x00, 0x00, 0x00, 0x00]); // constraint indicator flags
+    out.push(120); // general_level_idc (4.0)
+    out.extend_from_slice(&0xF000u16.to_be_bytes()); // min_spatial_segmentation_idc
+    out.push(0xFC); // parallelismType
+    out.push(0xFD); // chromaFormat = 1 (4:2:0)
+    out.push(0xF8); // bitDepthLumaMinus8 = 0
+    out.push(0xF8); // bitDepthChromaMinus8 = 0
+    out.extend_from_slice(&0u16.to_be_bytes()); // avgFrameRate
+    out.push(0x0F); // constantFrameRate=0, numTemporalLayers=1, temporalIdNested=1, lengthSizeMinusOne=3 (4B)
+    out.push(arrays.len() as u8);
+    for (nal_type, list) in arrays {
+        out.push(0x80 | (nal_type & 0x3F)); // array_completeness = 1
+        let cnt = list.len().min(u16::MAX as usize) as u16;
+        out.extend_from_slice(&cnt.to_be_bytes());
+        for nal in list.iter().take(cnt as usize) {
+            let len = nal.len().min(u16::MAX as usize) as u16;
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&nal[..len as usize]);
+        }
+    }
+    Some(out)
+}
+
+/// Convert H.264 Annex-B sample bytes to 4-byte length-prefixed AVCC format, updating SPS/PPS.
+fn normalize_h264_for_mp4(
+    data: &[u8],
+    sps_list: &mut Vec<Vec<u8>>,
+    pps_list: &mut Vec<Vec<u8>>,
+    is_keyframe: &mut bool,
+) -> Vec<u8> {
+    if !has_annex_b_start_code(data) {
+        return data.to_vec();
+    }
+    let nals = split_annex_b_nals(data);
+    let mut out = Vec::with_capacity(data.len() + nals.len() * 4);
+    for nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        let nal_type = nal[0] & 0x1F;
+        match nal_type {
+            7 => {
+                if !sps_list.iter().any(|x| x.as_slice() == nal) {
+                    sps_list.push(nal.to_vec());
+                }
+            }
+            8 => {
+                if !pps_list.iter().any(|x| x.as_slice() == nal) {
+                    pps_list.push(nal.to_vec());
+                }
+            }
+            5 => {
+                *is_keyframe = true;
+            }
+            _ => {}
+        }
+        if let Ok(len32) = u32::try_from(nal.len()) {
+            out.extend_from_slice(&len32.to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+    }
+    out
+}
+
+/// Convert HEVC Annex-B sample bytes to 4-byte length-prefixed HVCC format, updating VPS/SPS/PPS.
+fn normalize_hevc_for_mp4(
+    data: &[u8],
+    vps_list: &mut Vec<Vec<u8>>,
+    sps_list: &mut Vec<Vec<u8>>,
+    pps_list: &mut Vec<Vec<u8>>,
+    is_keyframe: &mut bool,
+) -> Vec<u8> {
+    if !has_annex_b_start_code(data) {
+        return data.to_vec();
+    }
+    let nals = split_annex_b_nals(data);
+    let mut out = Vec::with_capacity(data.len() + nals.len() * 4);
+    for nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        let nal_type = (nal[0] >> 1) & 0x3F;
+        match nal_type {
+            32 => {
+                if !vps_list.iter().any(|x| x.as_slice() == nal) {
+                    vps_list.push(nal.to_vec());
+                }
+            }
+            33 => {
+                if !sps_list.iter().any(|x| x.as_slice() == nal) {
+                    sps_list.push(nal.to_vec());
+                }
+            }
+            34 => {
+                if !pps_list.iter().any(|x| x.as_slice() == nal) {
+                    pps_list.push(nal.to_vec());
+                }
+            }
+            16..=21 => {
+                *is_keyframe = true;
+            }
+            _ => {}
+        }
+        if let Ok(len32) = u32::try_from(nal.len()) {
+            out.extend_from_slice(&len32.to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+    }
+    out
+}
+
+// ============================================================================
+// ContainerMuxer (MP4 / WAVE / AVI)
+// ============================================================================
+
+pub(crate) struct ContainerMuxer {
+    kind: ContainerKind,
+    target: OutputTarget,
+    tracks: Vec<TrackMuxState>,
+    started: bool,
+    finalized: bool,
+    // Container-specific stream bookmarks
+    mp4_mdat_start: u64,
+    wave_data_start: u64,
+    wave_data_bytes: u64,
+    avi_movi_list_start: u64,
+    avi_idx_entries: Vec<AviIdxEntry>,
+}
+
+struct AviIdxEntry {
+    chunk_id: [u8; 4],
+    flags: u32,
+    offset_from_movi: u32,
+    size: u32,
+}
+
+impl ContainerMuxer {
+    pub(crate) fn new(kind: ContainerKind, target: OutputTarget) -> Self {
+        Self {
+            kind,
+            target,
+            tracks: Vec::new(),
+            started: false,
+            finalized: false,
+            mp4_mdat_start: 0,
+            wave_data_start: 0,
+            wave_data_bytes: 0,
+            avi_movi_list_start: 0,
+            avi_idx_entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_finalized(&self) -> bool {
+        self.finalized
+    }
+
+    pub(crate) fn add_track(&mut self, format: TrackFormat) -> usize {
+        let idx = self.tracks.len();
+        self.tracks.push(TrackMuxState {
+            format,
+            samples: Vec::new(),
+            total_bytes: 0,
+        });
+        idx
+    }
+
+    pub(crate) fn set_video_codec_config(&mut self, track_idx: usize, config: Vec<u8>) {
+        let Some(t) = self.tracks.get_mut(track_idx) else {
+            return;
+        };
+        match &mut t.format {
+            TrackFormat::VideoH264 { avcc, .. } if avcc.is_none() => *avcc = Some(config),
+            TrackFormat::VideoHevc { hvcc, .. } if hvcc.is_none() => *hvcc = Some(config),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn set_audio_specific_config(&mut self, track_idx: usize, asc: Vec<u8>) {
+        if let Some(TrackMuxState {
+            format: TrackFormat::AudioAac {
+                audio_specific_config,
+                ..
+            },
+            ..
+        }) = self.tracks.get_mut(track_idx)
+        {
+            if !asc.is_empty() {
+                *audio_specific_config = asc;
+            }
+        }
+    }
+
+    pub(crate) fn begin(&mut self) -> Result<(), HRESULT> {
+        if self.started {
+            return Ok(());
+        }
+        match self.kind {
+            ContainerKind::Mp4 => self.begin_mp4()?,
+            ContainerKind::Wave => self.begin_wave()?,
+            ContainerKind::Avi => self.begin_avi()?,
+        }
+        self.started = true;
+        Ok(())
+    }
+
+    pub(crate) fn write_sample(
+        &mut self,
+        track_idx: usize,
+        data: &[u8],
+        pts_100ns: i64,
+        dur_100ns: i64,
+        mut is_keyframe: bool,
+    ) -> Result<u64, HRESULT> {
+        if !self.started || self.finalized {
+            return Err(E_FAIL);
+        }
+        if track_idx >= self.tracks.len() {
+            return Err(E_INVALIDARG);
+        }
+
+        match self.kind {
+            ContainerKind::Mp4 => {
+                let owned_payload: Option<Vec<u8>> = match &mut self.tracks[track_idx].format {
+                    TrackFormat::VideoH264 {
+                        sps_list, pps_list, ..
+                    } => {
+                        if has_annex_b_start_code(data) {
+                            Some(normalize_h264_for_mp4(
+                                data,
+                                sps_list,
+                                pps_list,
+                                &mut is_keyframe,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    TrackFormat::VideoHevc {
+                        vps_list,
+                        sps_list,
+                        pps_list,
+                        ..
+                    } => {
+                        if has_annex_b_start_code(data) {
+                            Some(normalize_hevc_for_mp4(
+                                data,
+                                vps_list,
+                                sps_list,
+                                pps_list,
+                                &mut is_keyframe,
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let bytes = owned_payload.as_deref().unwrap_or(data);
+                let size32 = u32::try_from(bytes.len()).map_err(|_| E_INVALIDARG)?;
+                let offset = self.target.position()?;
+                self.target.write_all(bytes)?;
+                let tr = &mut self.tracks[track_idx];
+                tr.samples.push(SampleRecord {
+                    offset,
+                    size: size32,
+                    pts_100ns,
+                    dur_100ns,
+                    is_keyframe,
+                });
+                tr.total_bytes = tr.total_bytes.saturating_add(bytes.len() as u64);
+                Ok(bytes.len() as u64)
+            }
+            ContainerKind::Wave => {
+                let next_total = self
+                    .wave_data_bytes
+                    .checked_add(data.len() as u64)
+                    .ok_or(E_FAIL)?;
+                if next_total > (u32::MAX as u64) - 64 {
+                    return Err(E_FAIL);
+                }
+                let offset = self.target.position()?;
+                self.target.write_all(data)?;
+                self.wave_data_bytes = next_total;
+                let tr = &mut self.tracks[track_idx];
+                tr.samples.push(SampleRecord {
+                    offset,
+                    size: data.len() as u32,
+                    pts_100ns,
+                    dur_100ns,
+                    is_keyframe: true,
+                });
+                tr.total_bytes = tr.total_bytes.saturating_add(data.len() as u64);
+                Ok(data.len() as u64)
+            }
+            ContainerKind::Avi => {
+                let size32 = u32::try_from(data.len()).map_err(|_| E_INVALIDARG)?;
+                let is_video = matches!(
+                    self.tracks[track_idx].format,
+                    TrackFormat::VideoH264 { .. }
+                        | TrackFormat::VideoHevc { .. }
+                        | TrackFormat::VideoRaw { .. }
+                );
+                let d0 = b'0' + ((track_idx / 10) % 10) as u8;
+                let d1 = b'0' + (track_idx % 10) as u8;
+                let chunk_id = if is_video {
+                    [d0, d1, b'd', b'c']
+                } else {
+                    [d0, d1, b'w', b'b']
+                };
+                let chunk_pos = self.target.position()?;
+                let rel_off = u32::try_from(
+                    chunk_pos
+                        .saturating_sub(self.avi_movi_list_start + 8),
+                )
+                .map_err(|_| E_FAIL)?;
+                self.target.write_all(&chunk_id)?;
+                self.target.write_all(&size32.to_le_bytes())?;
+                self.target.write_all(data)?;
+                if (data.len() & 1) != 0 {
+                    self.target.write_all(&[0u8])?;
+                }
+                self.avi_idx_entries.push(AviIdxEntry {
+                    chunk_id,
+                    flags: if is_keyframe || !is_video { 0x10 } else { 0 }, // AVIIF_KEYFRAME
+                    offset_from_movi: rel_off,
+                    size: size32,
+                });
+                let tr = &mut self.tracks[track_idx];
+                tr.samples.push(SampleRecord {
+                    offset: chunk_pos + 8,
+                    size: size32,
+                    pts_100ns,
+                    dur_100ns,
+                    is_keyframe,
+                });
+                tr.total_bytes = tr.total_bytes.saturating_add(data.len() as u64);
+                Ok(data.len() as u64)
+            }
+        }
+    }
+
+    pub(crate) fn finalize(&mut self) -> Result<(), HRESULT> {
+        if self.finalized {
+            return Ok(());
+        }
+        if !self.started {
+            return Err(E_FAIL);
+        }
+        match self.kind {
+            ContainerKind::Mp4 => self.finalize_mp4()?,
+            ContainerKind::Wave => self.finalize_wave()?,
+            ContainerKind::Avi => self.finalize_avi()?,
+        }
+        self.target.flush_final()?;
+        self.finalized = true;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // WAVE container implementation
+    // ------------------------------------------------------------------------
+
+    fn begin_wave(&mut self) -> Result<(), HRESULT> {
+        let Some(TrackMuxState {
+            format:
+                TrackFormat::AudioPcm {
+                    sample_rate,
+                    channels,
+                    bits_per_sample,
+                    is_float,
+                },
+            ..
+        }) = self.tracks.first()
+        else {
+            return Err(E_INVALIDARG);
+        };
+        let fmt_tag: u16 = if *is_float { 3 } else { 1 };
+        let block_align: u16 = (*channels).saturating_mul((*bits_per_sample) / 8);
+        let avg_bps: u32 = (*sample_rate).saturating_mul(block_align as u32);
+        let fmt_chunk_size: u32 = if *is_float { 18 } else { 16 };
+
+        let mut hdr = Vec::with_capacity(48);
+        hdr.extend_from_slice(b"RIFF");
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // patched on finalize
+        hdr.extend_from_slice(b"WAVE");
+        hdr.extend_from_slice(b"fmt ");
+        hdr.extend_from_slice(&fmt_chunk_size.to_le_bytes());
+        hdr.extend_from_slice(&fmt_tag.to_le_bytes());
+        hdr.extend_from_slice(&channels.to_le_bytes());
+        hdr.extend_from_slice(&sample_rate.to_le_bytes());
+        hdr.extend_from_slice(&avg_bps.to_le_bytes());
+        hdr.extend_from_slice(&block_align.to_le_bytes());
+        hdr.extend_from_slice(&bits_per_sample.to_le_bytes());
+        if *is_float {
+            hdr.extend_from_slice(&0u16.to_le_bytes()); // cbSize = 0
+        }
+        hdr.extend_from_slice(b"data");
+        hdr.extend_from_slice(&0u32.to_le_bytes()); // patched on finalize
+        self.target.write_all(&hdr)?;
+        self.wave_data_start = hdr.len() as u64;
+        self.wave_data_bytes = 0;
+        Ok(())
+    }
+
+    fn finalize_wave(&mut self) -> Result<(), HRESULT> {
+        if (self.wave_data_bytes & 1) != 0 {
+            self.target.write_all(&[0u8])?;
+        }
+        let end_pos = self.target.position()?;
+        let riff_size = u32::try_from(end_pos.saturating_sub(8)).map_err(|_| E_FAIL)?;
+        let data_size = u32::try_from(self.wave_data_bytes).map_err(|_| E_FAIL)?;
+        self.target.seek_start(4)?;
+        self.target.write_all(&riff_size.to_le_bytes())?;
+        self.target.seek_start(self.wave_data_start - 4)?;
+        self.target.write_all(&data_size.to_le_bytes())?;
+        self.target.seek_start(end_pos)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // AVI container implementation
+    // ------------------------------------------------------------------------
+
+    fn build_avi_hdrl(&self) -> Vec<u8> {
+        // Determine primary video metrics for `avih`.
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut microsec_per_frame = 33_333u32;
+        let mut total_frames = 0u32;
+        let mut max_bps = 0u32;
+
+        for tr in &self.tracks {
+            match &tr.format {
+                TrackFormat::VideoH264 {
+                    width: w,
+                    height: h,
+                    fps_num,
+                    fps_den,
+                    avg_bitrate,
+                    ..
+                }
+                | TrackFormat::VideoHevc {
+                    width: w,
+                    height: h,
+                    fps_num,
+                    fps_den,
+                    avg_bitrate,
+                    ..
+                } => {
+                    if width == 0 {
+                        width = *w;
+                        height = *h;
+                        if *fps_num > 0 && *fps_den > 0 {
+                            microsec_per_frame =
+                                ((*fps_den as u64 * 1_000_000) / (*fps_num as u64)).max(1) as u32;
+                        }
+                        total_frames = tr.samples.len() as u32;
+                    }
+                    max_bps = max_bps.saturating_add(*avg_bitrate / 8);
+                }
+                TrackFormat::VideoRaw {
+                    width: w,
+                    height: h,
+                    fps_num,
+                    fps_den,
+                    bit_count,
+                    ..
+                } => {
+                    if width == 0 {
+                        width = *w;
+                        height = *h;
+                        if *fps_num > 0 && *fps_den > 0 {
+                            microsec_per_frame =
+                                ((*fps_den as u64 * 1_000_000) / (*fps_num as u64)).max(1) as u32;
+                        }
+                        total_frames = tr.samples.len() as u32;
+                    }
+                    let frame_sz = (*w as u64) * (*h as u64) * ((*bit_count as u64).max(8) / 8);
+                    max_bps = max_bps.saturating_add(frame_sz.min(u32::MAX as u64) as u32);
+                }
+                TrackFormat::AudioPcm {
+                    sample_rate,
+                    channels,
+                    bits_per_sample,
+                    ..
+                } => {
+                    let bps = sample_rate
+                        .saturating_mul(*channels as u32)
+                        .saturating_mul((*bits_per_sample / 8) as u32);
+                    max_bps = max_bps.saturating_add(bps);
+                }
+                TrackFormat::AudioAac { avg_bitrate, .. } => {
+                    max_bps = max_bps.saturating_add(*avg_bitrate / 8);
+                }
+            }
+        }
+
+        // `avih` chunk (56 bytes payload)
+        let mut avih = Vec::with_capacity(64);
+        avih.extend_from_slice(b"avih");
+        avih.extend_from_slice(&56u32.to_le_bytes());
+        avih.extend_from_slice(&microsec_per_frame.to_le_bytes());
+        avih.extend_from_slice(&max_bps.to_le_bytes());
+        avih.extend_from_slice(&0u32.to_le_bytes()); // dwPaddingGranularity
+        avih.extend_from_slice(&0x10u32.to_le_bytes()); // AVIF_HASINDEX
+        avih.extend_from_slice(&total_frames.to_le_bytes());
+        avih.extend_from_slice(&0u32.to_le_bytes()); // dwInitialFrames
+        avih.extend_from_slice(&(self.tracks.len() as u32).to_le_bytes());
+        avih.extend_from_slice(&0u32.to_le_bytes()); // dwSuggestedBufferSize
+        avih.extend_from_slice(&width.to_le_bytes());
+        avih.extend_from_slice(&height.to_le_bytes());
+        avih.extend_from_slice(&[0u8; 16]); // dwReserved[4]
+
+        let mut hdrl_body = Vec::new();
+        hdrl_body.extend_from_slice(b"hdrl");
+        hdrl_body.extend_from_slice(&avih);
+
+        for tr in &self.tracks {
+            let mut strl_body = Vec::new();
+            strl_body.extend_from_slice(b"strl");
+            match &tr.format {
+                TrackFormat::VideoH264 {
+                    width: w,
+                    height: h,
+                    fps_num,
+                    fps_den,
+                    ..
+                }
+                | TrackFormat::VideoHevc {
+                    width: w,
+                    height: h,
+                    fps_num,
+                    fps_den,
+                    ..
+                } => {
+                    let fourcc = if matches!(tr.format, TrackFormat::VideoH264 { .. }) {
+                        *b"H264"
+                    } else {
+                        *b"HEVC"
+                    };
+                    let scale = (*fps_den).max(1);
+                    let rate = (*fps_num).max(1);
+                    let max_sz = tr.samples.iter().map(|s| s.size).max().unwrap_or(0);
+                    write_avi_strh(
+                        &mut strl_body,
+                        *b"vids",
+                        fourcc,
+                        scale,
+                        rate,
+                        tr.samples.len() as u32,
+                        max_sz,
+                        0,
+                        *w as u16,
+                        *h as u16,
+                    );
+                    write_avi_video_strf(&mut strl_body, *w, *h, 24, fourcc, (*w) * (*h) * 3);
+                }
+                TrackFormat::VideoRaw {
+                    fourcc,
+                    width: w,
+                    height: h,
+                    bit_count,
+                    fps_num,
+                    fps_den,
+                } => {
+                    let scale = (*fps_den).max(1);
+                    let rate = (*fps_num).max(1);
+                    let max_sz = tr.samples.iter().map(|s| s.size).max().unwrap_or(0);
+                    let bi_comp = if *fourcc == [0, 0, 0, 0] {
+                        [0, 0, 0, 0]
+                    } else {
+                        *fourcc
+                    };
+                    write_avi_strh(
+                        &mut strl_body,
+                        *b"vids",
+                        *fourcc,
+                        scale,
+                        rate,
+                        tr.samples.len() as u32,
+                        max_sz,
+                        0,
+                        *w as u16,
+                        *h as u16,
+                    );
+                    let img_sz = (*w).saturating_mul(*h).saturating_mul((*bit_count as u32) / 8);
+                    write_avi_video_strf(&mut strl_body, *w, *h, *bit_count, bi_comp, img_sz);
+                }
+                TrackFormat::AudioPcm {
+                    sample_rate,
+                    channels,
+                    bits_per_sample,
+                    is_float,
+                } => {
+                    let block_align = (*channels).saturating_mul((*bits_per_sample) / 8).max(1);
+                    let avg_bps = sample_rate.saturating_mul(block_align as u32);
+                    let total_samples = (tr.total_bytes / (block_align as u64)).min(u32::MAX as u64) as u32;
+                    let max_sz = tr.samples.iter().map(|s| s.size).max().unwrap_or(0);
+                    write_avi_strh(
+                        &mut strl_body,
+                        *b"auds",
+                        [0, 0, 0, 0],
+                        block_align as u32,
+                        avg_bps,
+                        total_samples,
+                        max_sz,
+                        block_align as u32,
+                        0,
+                        0,
+                    );
+                    let fmt_tag: u16 = if *is_float { 3 } else { 1 };
+                    let mut strf = Vec::with_capacity(26);
+                    strf.extend_from_slice(b"strf");
+                    strf.extend_from_slice(&18u32.to_le_bytes());
+                    strf.extend_from_slice(&fmt_tag.to_le_bytes());
+                    strf.extend_from_slice(&channels.to_le_bytes());
+                    strf.extend_from_slice(&sample_rate.to_le_bytes());
+                    strf.extend_from_slice(&avg_bps.to_le_bytes());
+                    strf.extend_from_slice(&block_align.to_le_bytes());
+                    strf.extend_from_slice(&bits_per_sample.to_le_bytes());
+                    strf.extend_from_slice(&0u16.to_le_bytes());
+                    strl_body.extend_from_slice(&strf);
+                }
+                TrackFormat::AudioAac {
+                    sample_rate,
+                    channels,
+                    avg_bitrate,
+                    ..
+                } => {
+                    let avg_bps = (*avg_bitrate / 8).max(16_000);
+                    let max_sz = tr.samples.iter().map(|s| s.size).max().unwrap_or(0);
+                    write_avi_strh(
+                        &mut strl_body,
+                        *b"auds",
+                        [0, 0, 0, 0],
+                        1024,
+                        *sample_rate,
+                        tr.samples.len() as u32,
+                        max_sz,
+                        0,
+                        0,
+                        0,
+                    );
+                    let mut strf = Vec::with_capacity(26);
+                    strf.extend_from_slice(b"strf");
+                    strf.extend_from_slice(&18u32.to_le_bytes());
+                    strf.extend_from_slice(&0x00FFu16.to_le_bytes()); // WAVE_FORMAT_RAW_AAC1
+                    strf.extend_from_slice(&channels.to_le_bytes());
+                    strf.extend_from_slice(&sample_rate.to_le_bytes());
+                    strf.extend_from_slice(&avg_bps.to_le_bytes());
+                    strf.extend_from_slice(&1u16.to_le_bytes());
+                    strf.extend_from_slice(&0u16.to_le_bytes());
+                    strf.extend_from_slice(&0u16.to_le_bytes());
+                    strl_body.extend_from_slice(&strf);
+                }
+            }
+            hdrl_body.extend_from_slice(b"LIST");
+            hdrl_body.extend_from_slice(&(strl_body.len() as u32).to_le_bytes());
+            hdrl_body.extend_from_slice(&strl_body);
+        }
+
+        let mut list = Vec::with_capacity(8 + hdrl_body.len());
+        list.extend_from_slice(b"LIST");
+        list.extend_from_slice(&(hdrl_body.len() as u32).to_le_bytes());
+        list.extend_from_slice(&hdrl_body);
+        list
+    }
+
+    fn begin_avi(&mut self) -> Result<(), HRESULT> {
+        let hdrl = self.build_avi_hdrl();
+        let mut prefix = Vec::with_capacity(12 + hdrl.len() + 12);
+        prefix.extend_from_slice(b"RIFF");
+        prefix.extend_from_slice(&0u32.to_le_bytes()); // patched on finalize
+        prefix.extend_from_slice(b"AVI ");
+        prefix.extend_from_slice(&hdrl);
+        self.avi_movi_list_start = prefix.len() as u64;
+        prefix.extend_from_slice(b"LIST");
+        prefix.extend_from_slice(&0u32.to_le_bytes()); // movi size patched on finalize
+        prefix.extend_from_slice(b"movi");
+        self.target.write_all(&prefix)?;
+        Ok(())
+    }
+
+    fn finalize_avi(&mut self) -> Result<(), HRESULT> {
+        let movi_end = self.target.position()?;
+        let movi_size =
+            u32::try_from(movi_end.saturating_sub(self.avi_movi_list_start + 8)).map_err(|_| E_FAIL)?;
+
+        // Write `idx1` index chunk right after `movi`.
+        let idx_payload_bytes = self
+            .avi_idx_entries
+            .len()
+            .checked_mul(16)
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or(E_FAIL)?;
+        let mut idx1 = Vec::with_capacity(8 + idx_payload_bytes as usize);
+        idx1.extend_from_slice(b"idx1");
+        idx1.extend_from_slice(&idx_payload_bytes.to_le_bytes());
+        for e in &self.avi_idx_entries {
+            idx1.extend_from_slice(&e.chunk_id);
+            idx1.extend_from_slice(&e.flags.to_le_bytes());
+            idx1.extend_from_slice(&e.offset_from_movi.to_le_bytes());
+            idx1.extend_from_slice(&e.size.to_le_bytes());
+        }
+        self.target.write_all(&idx1)?;
+        let end_pos = self.target.position()?;
+
+        // Rewrite updated `hdrl` (exact frame counts / suggested buffer sizes) in-place (identical length!),
+        // patch `RIFF` size and `movi` LIST size, and restore end position.
+        let hdrl = self.build_avi_hdrl();
+        debug_assert_eq!(12 + hdrl.len() as u64, self.avi_movi_list_start);
+        let riff_size = u32::try_from(end_pos.saturating_sub(8)).map_err(|_| E_FAIL)?;
+        self.target.seek_start(4)?;
+        self.target.write_all(&riff_size.to_le_bytes())?;
+        self.target.seek_start(12)?;
+        self.target.write_all(&hdrl)?;
+        self.target.seek_start(self.avi_movi_list_start + 4)?;
+        self.target.write_all(&movi_size.to_le_bytes())?;
+        self.target.seek_start(end_pos)?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------------
+    // ISO BMFF / MP4 container implementation
+    // ------------------------------------------------------------------------
+
+    fn begin_mp4(&mut self) -> Result<(), HRESULT> {
+        let has_hevc = self
+            .tracks
+            .iter()
+            .any(|t| matches!(t.format, TrackFormat::VideoHevc { .. }));
+        let mut ftyp = Vec::with_capacity(32);
+        let mut body = Vec::with_capacity(24);
+        body.extend_from_slice(b"isom");
+        body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+        body.extend_from_slice(b"isom");
+        body.extend_from_slice(b"iso2");
+        body.extend_from_slice(if has_hevc { b"hvc1" } else { b"avc1" });
+        body.extend_from_slice(b"mp41");
+        write_mp4_box(&mut ftyp, *b"ftyp", &body);
+        self.target.write_all(&ftyp)?;
+
+        // Write 16-byte extended-size `mdat` header so >4 GiB recordings work without moving data.
+        self.mp4_mdat_start = ftyp.len() as u64;
+        let mut mdat_hdr = [0u8; 16];
+        mdat_hdr[0..4].copy_from_slice(&1u32.to_be_bytes()); // size == 1 => 64-bit largesize follows
+        mdat_hdr[4..8].copy_from_slice(b"mdat");
+        mdat_hdr[8..16].copy_from_slice(&16u64.to_be_bytes()); // patched on finalize
+        self.target.write_all(&mdat_hdr)?;
+        Ok(())
+    }
+
+    fn finalize_mp4(&mut self) -> Result<(), HRESULT> {
+        let mdat_end = self.target.position()?;
+        let mdat_size = mdat_end.saturating_sub(self.mp4_mdat_start);
+
+        let moov = self.build_mp4_moov();
+        self.target.write_all(&moov)?;
+        let end_pos = self.target.position()?;
+
+        // Patch 64-bit `mdat` largesize in-place.
+        self.target.seek_start(self.mp4_mdat_start + 8)?;
+        self.target.write_all(&mdat_size.to_be_bytes())?;
+        self.target.seek_start(end_pos)?;
+        Ok(())
+    }
+
+    fn build_mp4_moov(&self) -> Vec<u8> {
+        const MOVIE_TIMESCALE: u32 = 1000; // milliseconds
+        let mut movie_dur_100ns = 0u64;
+        let mut trak_boxes: Vec<Vec<u8>> = Vec::with_capacity(self.tracks.len());
+
+        for (idx, tr) in self.tracks.iter().enumerate() {
+            let track_id = (idx + 1) as u32;
+            let (trak, dur_100ns) = build_mp4_trak(track_id, MOVIE_TIMESCALE, tr);
+            movie_dur_100ns = movie_dur_100ns.max(dur_100ns);
+            trak_boxes.push(trak);
+        }
+
+        let movie_dur_ms = (movie_dur_100ns / 10_000).min(u32::MAX as u64) as u32;
+        let mut mvhd_body = Vec::with_capacity(100);
+        mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // version=0, flags=0
+        mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+        mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // modification_time
+        mvhd_body.extend_from_slice(&MOVIE_TIMESCALE.to_be_bytes());
+        mvhd_body.extend_from_slice(&movie_dur_ms.to_be_bytes());
+        mvhd_body.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
+        mvhd_body.extend_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
+        mvhd_body.extend_from_slice(&[0u8; 10]); // reserved
+        // Identity unity matrix (9 x u32)
+        for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+            mvhd_body.extend_from_slice(&v.to_be_bytes());
+        }
+        mvhd_body.extend_from_slice(&[0u8; 24]); // pre_defined[6]
+        mvhd_body.extend_from_slice(&((self.tracks.len() + 1) as u32).to_be_bytes()); // next_track_ID
+
+        let mut moov_body = Vec::new();
+        write_mp4_box(&mut moov_body, *b"mvhd", &mvhd_body);
+        for t in trak_boxes {
+            moov_body.extend_from_slice(&t);
+        }
+        let mut moov = Vec::new();
+        write_mp4_box(&mut moov, *b"moov", &moov_body);
+        moov
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_avi_strh(
+    out: &mut Vec<u8>,
+    fcc_type: [u8; 4],
+    fcc_handler: [u8; 4],
+    scale: u32,
+    rate: u32,
+    length: u32,
+    suggested_buf: u32,
+    sample_size: u32,
+    right: u16,
+    bottom: u16,
+) {
+    out.extend_from_slice(b"strh");
+    out.extend_from_slice(&56u32.to_le_bytes());
+    out.extend_from_slice(&fcc_type);
+    out.extend_from_slice(&fcc_handler);
+    out.extend_from_slice(&0u32.to_le_bytes()); // dwFlags
+    out.extend_from_slice(&0u16.to_le_bytes()); // wPriority
+    out.extend_from_slice(&0u16.to_le_bytes()); // wLanguage
+    out.extend_from_slice(&0u32.to_le_bytes()); // dwInitialFrames
+    out.extend_from_slice(&scale.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // dwStart
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(&suggested_buf.to_le_bytes());
+    out.extend_from_slice(&u32::MAX.to_le_bytes()); // dwQuality (-1 = default)
+    out.extend_from_slice(&sample_size.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // rcFrame.left
+    out.extend_from_slice(&0u16.to_le_bytes()); // rcFrame.top
+    out.extend_from_slice(&right.to_le_bytes());
+    out.extend_from_slice(&bottom.to_le_bytes());
+}
+
+fn write_avi_video_strf(
+    out: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    bit_count: u16,
+    compression: [u8; 4],
+    size_image: u32,
+) {
+    out.extend_from_slice(b"strf");
+    out.extend_from_slice(&40u32.to_le_bytes()); // BITMAPINFOHEADER
+    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&bit_count.to_le_bytes());
+    out.extend_from_slice(&compression);
+    out.extend_from_slice(&size_image.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+}
+
+fn write_mp4_box(out: &mut Vec<u8>, fourcc: [u8; 4], payload: &[u8]) {
+    let total = (8usize + payload.len()) as u32;
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(&fourcc);
+    out.extend_from_slice(payload);
+}
+
+fn build_mp4_trak(track_id: u32, movie_timescale: u32, tr: &TrackMuxState) -> (Vec<u8>, u64) {
+    let (is_video, media_timescale, default_sample_ticks, width, height) = match &tr.format {
+        TrackFormat::VideoH264 {
+            width,
+            height,
+            fps_num,
+            fps_den,
+            ..
+        }
+        | TrackFormat::VideoHevc {
+            width,
+            height,
+            fps_num,
+            fps_den,
+            ..
+        }
+        | TrackFormat::VideoRaw {
+            width,
+            height,
+            fps_num,
+            fps_den,
+            ..
+        } => {
+            let ts = 90_000u32;
+            let def = if *fps_num > 0 && *fps_den > 0 {
+                ((ts as u64 * *fps_den as u64) / (*fps_num as u64)).max(1) as u32
+            } else {
+                3_000
+            };
+            (true, ts, def, *width, *height)
+        }
+        TrackFormat::AudioAac { sample_rate, .. } => (false, (*sample_rate).max(1), 1024, 0, 0),
+        TrackFormat::AudioPcm { sample_rate, .. } => (false, (*sample_rate).max(1), 1024, 0, 0),
+    };
+
+    // Compute per-sample duration in media timescale ticks.
+    let pcm_block_align: Option<u32> = match &tr.format {
+        TrackFormat::AudioPcm {
+            channels,
+            bits_per_sample,
+            ..
+        } => Some(((*channels as u32) * ((*bits_per_sample as u32) / 8)).max(1)),
+        _ => None,
+    };
+    let mut sample_durations: Vec<u32> = Vec::with_capacity(tr.samples.len());
+    for i in 0..tr.samples.len() {
+        let s = &tr.samples[i];
+        let dur_100ns = if s.dur_100ns > 0 {
+            s.dur_100ns as u64
+        } else if i + 1 < tr.samples.len() && tr.samples[i + 1].pts_100ns > s.pts_100ns {
+            (tr.samples[i + 1].pts_100ns - s.pts_100ns) as u64
+        } else {
+            0
+        };
+        let ticks = if dur_100ns > 0 {
+            ((dur_100ns as u128 * media_timescale as u128 + 5_000_000) / 10_000_000)
+                .clamp(1, u32::MAX as u128) as u32
+        } else if let Some(ba) = pcm_block_align {
+            (s.size / ba).max(1)
+        } else {
+            default_sample_ticks
+        };
+        sample_durations.push(ticks);
+    }
+    let total_media_ticks: u64 = sample_durations.iter().map(|&d| d as u64).sum();
+    let total_dur_100ns = (total_media_ticks as u128 * 10_000_000 / media_timescale as u128) as u64;
+    let track_dur_movie =
+        ((total_media_ticks as u128 * movie_timescale as u128) / media_timescale as u128)
+            .min(u32::MAX as u128) as u32;
+
+    // `tkhd` (version 0, flags = 3 = enabled | in_movie)
+    let mut tkhd_body = Vec::with_capacity(84);
+    tkhd_body.extend_from_slice(&0x0000_0003u32.to_be_bytes());
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes()); // modification_time
+    tkhd_body.extend_from_slice(&track_id.to_be_bytes());
+    tkhd_body.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    tkhd_body.extend_from_slice(&track_dur_movie.to_be_bytes());
+    tkhd_body.extend_from_slice(&[0u8; 8]); // reserved[2]
+    tkhd_body.extend_from_slice(&0u16.to_be_bytes()); // layer
+    tkhd_body.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
+    let vol: u16 = if is_video { 0 } else { 0x0100 };
+    tkhd_body.extend_from_slice(&vol.to_be_bytes());
+    tkhd_body.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    for v in [0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        tkhd_body.extend_from_slice(&v.to_be_bytes());
+    }
+    tkhd_body.extend_from_slice(&(width << 16).to_be_bytes()); // 16.16 fixed-point width
+    tkhd_body.extend_from_slice(&(height << 16).to_be_bytes()); // 16.16 fixed-point height
+
+    // `mdhd`
+    let mut mdhd_body = Vec::with_capacity(24);
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes()); // version=0, flags=0
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation_time
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes()); // modification_time
+    mdhd_body.extend_from_slice(&media_timescale.to_be_bytes());
+    mdhd_body.extend_from_slice(&(total_media_ticks.min(u32::MAX as u64) as u32).to_be_bytes());
+    mdhd_body.extend_from_slice(&0x55C4u16.to_be_bytes()); // language "und"
+    mdhd_body.extend_from_slice(&0u16.to_be_bytes());
+
+    // `hdlr`
+    let mut hdlr_body = Vec::with_capacity(36);
+    hdlr_body.extend_from_slice(&0u32.to_be_bytes()); // version=0, flags=0
+    hdlr_body.extend_from_slice(&0u32.to_be_bytes()); // pre_defined
+    hdlr_body.extend_from_slice(if is_video { b"vide" } else { b"soun" });
+    hdlr_body.extend_from_slice(&[0u8; 12]); // reserved
+    hdlr_body.extend_from_slice(if is_video {
+        b"VideoHandler\0"
+    } else {
+        b"SoundHandler\0"
+    });
+
+    // `minf` -> (`vmhd` or `smhd`) + `dinf` + `stbl`
+    let mut minf_body = Vec::new();
+    if is_video {
+        let mut vmhd = Vec::with_capacity(12);
+        vmhd.extend_from_slice(&0x0000_0001u32.to_be_bytes()); // version=0, flags=1
+        vmhd.extend_from_slice(&[0u8; 8]);
+        write_mp4_box(&mut minf_body, *b"vmhd", &vmhd);
+    } else {
+        let smhd = [0u8; 8];
+        write_mp4_box(&mut minf_body, *b"smhd", &smhd);
+    }
+
+    // `dinf` -> `dref` -> `url ` (self-contained flag = 1)
+    let mut url_box = Vec::new();
+    write_mp4_box(&mut url_box, *b"url ", &0x0000_0001u32.to_be_bytes());
+    let mut dref_body = Vec::with_capacity(8 + url_box.len());
+    dref_body.extend_from_slice(&0u32.to_be_bytes());
+    dref_body.extend_from_slice(&1u32.to_be_bytes());
+    dref_body.extend_from_slice(&url_box);
+    let mut dinf_body = Vec::new();
+    write_mp4_box(&mut dinf_body, *b"dref", &dref_body);
+    write_mp4_box(&mut minf_body, *b"dinf", &dinf_body);
+
+    // `stbl`: `stsd`, `stts`, optional `stss`, `stsc`, `stsz`, `stco`/`co64`
+    let mut stbl_body = Vec::new();
+    let sample_entry = build_mp4_sample_entry(&tr.format);
+    let mut stsd_body = Vec::with_capacity(8 + sample_entry.len());
+    stsd_body.extend_from_slice(&0u32.to_be_bytes()); // version/flags
+    stsd_body.extend_from_slice(&1u32.to_be_bytes()); // entry_count = 1
+    stsd_body.extend_from_slice(&sample_entry);
+    write_mp4_box(&mut stbl_body, *b"stsd", &stsd_body);
+
+    // `stts` (run-length encoded sample durations)
+    let mut stts_runs: Vec<(u32, u32)> = Vec::new();
+    for &dur in &sample_durations {
+        if let Some(last) = stts_runs.last_mut() {
+            if last.1 == dur {
+                last.0 += 1;
+                continue;
+            }
+        }
+        stts_runs.push((1, dur));
+    }
+    let mut stts_body = Vec::with_capacity(8 + stts_runs.len() * 8);
+    stts_body.extend_from_slice(&0u32.to_be_bytes());
+    stts_body.extend_from_slice(&(stts_runs.len() as u32).to_be_bytes());
+    for (cnt, delta) in stts_runs {
+        stts_body.extend_from_slice(&cnt.to_be_bytes());
+        stts_body.extend_from_slice(&delta.to_be_bytes());
+    }
+    write_mp4_box(&mut stbl_body, *b"stts", &stts_body);
+
+    // `stss` (sync sample table for video tracks)
+    if is_video && !tr.samples.is_empty() {
+        let syncs: Vec<u32> = tr
+            .samples
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_keyframe.then_some((i + 1) as u32))
+            .collect();
+        if !syncs.is_empty() && syncs.len() < tr.samples.len() {
+            let mut stss_body = Vec::with_capacity(8 + syncs.len() * 4);
+            stss_body.extend_from_slice(&0u32.to_be_bytes());
+            stss_body.extend_from_slice(&(syncs.len() as u32).to_be_bytes());
+            for idx1 in syncs {
+                stss_body.extend_from_slice(&idx1.to_be_bytes());
+            }
+            write_mp4_box(&mut stbl_body, *b"stss", &stss_body);
+        }
+    }
+
+    // `stsc` (1 sample per chunk -> 1 compact entry covering all chunks!)
+    let mut stsc_body = Vec::with_capacity(20);
+    stsc_body.extend_from_slice(&0u32.to_be_bytes());
+    if tr.samples.is_empty() {
+        stsc_body.extend_from_slice(&0u32.to_be_bytes());
+    } else {
+        stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        stsc_body.extend_from_slice(&1u32.to_be_bytes()); // first_chunk
+        stsc_body.extend_from_slice(&1u32.to_be_bytes()); // samples_per_chunk
+        stsc_body.extend_from_slice(&1u32.to_be_bytes()); // sample_description_index
+    }
+    write_mp4_box(&mut stbl_body, *b"stsc", &stsc_body);
+
+    // `stsz`
+    let mut stsz_body = Vec::with_capacity(12 + tr.samples.len() * 4);
+    stsz_body.extend_from_slice(&0u32.to_be_bytes()); // version/flags
+    stsz_body.extend_from_slice(&0u32.to_be_bytes()); // sample_size = 0 (variable)
+    stsz_body.extend_from_slice(&(tr.samples.len() as u32).to_be_bytes());
+    for s in &tr.samples {
+        stsz_body.extend_from_slice(&s.size.to_be_bytes());
+    }
+    write_mp4_box(&mut stbl_body, *b"stsz", &stsz_body);
+
+    // `stco` (32-bit offsets) or `co64` (64-bit offsets when >4 GiB)
+    let needs_co64 = tr.samples.iter().any(|s| s.offset > u32::MAX as u64);
+    if needs_co64 {
+        let mut co64_body = Vec::with_capacity(8 + tr.samples.len() * 8);
+        co64_body.extend_from_slice(&0u32.to_be_bytes());
+        co64_body.extend_from_slice(&(tr.samples.len() as u32).to_be_bytes());
+        for s in &tr.samples {
+            co64_body.extend_from_slice(&s.offset.to_be_bytes());
+        }
+        write_mp4_box(&mut stbl_body, *b"co64", &co64_body);
+    } else {
+        let mut stco_body = Vec::with_capacity(8 + tr.samples.len() * 4);
+        stco_body.extend_from_slice(&0u32.to_be_bytes());
+        stco_body.extend_from_slice(&(tr.samples.len() as u32).to_be_bytes());
+        for s in &tr.samples {
+            stco_body.extend_from_slice(&(s.offset as u32).to_be_bytes());
+        }
+        write_mp4_box(&mut stbl_body, *b"stco", &stco_body);
+    }
+
+    write_mp4_box(&mut minf_body, *b"stbl", &stbl_body);
+
+    let mut mdia_body = Vec::new();
+    write_mp4_box(&mut mdia_body, *b"mdhd", &mdhd_body);
+    write_mp4_box(&mut mdia_body, *b"hdlr", &hdlr_body);
+    write_mp4_box(&mut mdia_body, *b"minf", &minf_body);
+
+    let mut trak_body = Vec::new();
+    write_mp4_box(&mut trak_body, *b"tkhd", &tkhd_body);
+    write_mp4_box(&mut trak_body, *b"mdia", &mdia_body);
+    let mut trak = Vec::new();
+    write_mp4_box(&mut trak, *b"trak", &trak_body);
+    (trak, total_dur_100ns)
+}
+
+fn build_mp4_sample_entry(fmt: &TrackFormat) -> Vec<u8> {
+    let mut box_out = Vec::new();
+    match fmt {
+        TrackFormat::VideoH264 {
+            width,
+            height,
+            avcc,
+            sps_list,
+            pps_list,
+            ..
+        } => {
+            let mut body = build_visual_sample_entry_header(*width, *height);
+            let cfg = avcc
+                .clone()
+                .or_else(|| build_avcc_from_sps_pps(sps_list, pps_list));
+            if let Some(cfg_bytes) = cfg {
+                write_mp4_box(&mut body, *b"avcC", &cfg_bytes);
+            }
+            write_mp4_box(&mut box_out, *b"avc1", &body);
+        }
+        TrackFormat::VideoHevc {
+            width,
+            height,
+            hvcc,
+            vps_list,
+            sps_list,
+            pps_list,
+            ..
+        } => {
+            let mut body = build_visual_sample_entry_header(*width, *height);
+            let cfg = hvcc
+                .clone()
+                .or_else(|| build_hvcc_from_param_sets(vps_list, sps_list, pps_list));
+            if let Some(cfg_bytes) = cfg {
+                write_mp4_box(&mut body, *b"hvcC", &cfg_bytes);
+            }
+            write_mp4_box(&mut box_out, *b"hvc1", &body);
+        }
+        TrackFormat::VideoRaw {
+            fourcc,
+            width,
+            height,
+            ..
+        } => {
+            let body = build_visual_sample_entry_header(*width, *height);
+            let tag = if *fourcc == [0, 0, 0, 0] { *b"raw " } else { *fourcc };
+            write_mp4_box(&mut box_out, tag, &body);
+        }
+        TrackFormat::AudioAac {
+            sample_rate,
+            channels,
+            avg_bitrate,
+            audio_specific_config,
+        } => {
+            let mut body = build_audio_sample_entry_header(*channels, 16, *sample_rate);
+            let asc = if audio_specific_config.is_empty() {
+                build_aac_lc_audio_specific_config(*sample_rate, *channels)
+            } else {
+                audio_specific_config.clone()
+            };
+            let esds = build_mp4_esds(&asc, (*avg_bitrate).max(128_000));
+            write_mp4_box(&mut body, *b"esds", &esds);
+            write_mp4_box(&mut box_out, *b"mp4a", &body);
+        }
+        TrackFormat::AudioPcm {
+            sample_rate,
+            channels,
+            bits_per_sample,
+            is_float,
+        } => {
+            let body = build_audio_sample_entry_header(*channels, *bits_per_sample, *sample_rate);
+            let tag = if *is_float {
+                *b"fl32"
+            } else if *bits_per_sample == 8 {
+                *b"raw "
+            } else {
+                *b"sowt"
+            };
+            write_mp4_box(&mut box_out, tag, &body);
+        }
+    }
+    box_out
+}
+
+fn build_visual_sample_entry_header(width: u32, height: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(96);
+    body.extend_from_slice(&[0u8; 6]); // reserved
+    body.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    body.extend_from_slice(&[0u8; 16]); // pre_defined + reserved
+    body.extend_from_slice(&(width.min(u16::MAX as u32) as u16).to_be_bytes());
+    body.extend_from_slice(&(height.min(u16::MAX as u32) as u16).to_be_bytes());
+    body.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // horizresolution 72 dpi
+    body.extend_from_slice(&0x0048_0000u32.to_be_bytes()); // vertresolution 72 dpi
+    body.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    body.extend_from_slice(&1u16.to_be_bytes()); // frame_count
+    body.extend_from_slice(&[0u8; 32]); // compressorname
+    body.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
+    body.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined = -1
+    body
+}
+
+fn build_audio_sample_entry_header(channels: u16, sample_size: u16, sample_rate: u32) -> Vec<u8> {
+    let mut body = Vec::with_capacity(64);
+    body.extend_from_slice(&[0u8; 6]); // reserved
+    body.extend_from_slice(&1u16.to_be_bytes()); // data_reference_index
+    body.extend_from_slice(&[0u8; 8]); // reserved[2]
+    body.extend_from_slice(&channels.to_be_bytes());
+    body.extend_from_slice(&sample_size.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes()); // pre_defined
+    body.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    let sr_fixed = (sample_rate.min(u16::MAX as u32)) << 16;
+    body.extend_from_slice(&sr_fixed.to_be_bytes());
+    body
+}
+
+fn push_esds_vlq_len(out: &mut Vec<u8>, len: usize) {
+    let mut bytes = [0u8; 4];
+    let mut n = 0usize;
+    let mut v = len;
+    loop {
+        bytes[n] = (v & 0x7F) as u8;
+        v >>= 7;
+        n += 1;
+        if v == 0 || n == 4 {
+            break;
+        }
+    }
+    for i in (0..n).rev() {
+        let b = if i == 0 { bytes[i] } else { bytes[i] | 0x80 };
+        out.push(b);
+    }
+}
+
+fn build_mp4_esds(asc: &[u8], avg_bitrate: u32) -> Vec<u8> {
+    // FullBox version=0, flags=0 + ES_Descriptor(0x03) -> DecoderConfigDescriptor(0x04)
+    // -> DecoderSpecificInfo(0x05) + SLConfigDescriptor(0x06).
+    let mut dsi = Vec::with_capacity(2 + asc.len());
+    dsi.push(0x05); // DecSpecificInfoTag
+    push_esds_vlq_len(&mut dsi, asc.len());
+    dsi.extend_from_slice(asc);
+
+    let mut dec_cfg_body = Vec::with_capacity(13 + dsi.len());
+    dec_cfg_body.push(0x40); // objectTypeIndication = Audio ISO/IEC 14496-3 (AAC)
+    dec_cfg_body.push(0x15); // streamType=5 (audio) << 2 | 1
+    dec_cfg_body.extend_from_slice(&[0x00, 0x18, 0x00]); // bufferSizeDB
+    dec_cfg_body.extend_from_slice(&avg_bitrate.to_be_bytes()); // maxBitrate
+    dec_cfg_body.extend_from_slice(&avg_bitrate.to_be_bytes()); // avgBitrate
+    dec_cfg_body.extend_from_slice(&dsi);
+
+    let mut dec_cfg = Vec::with_capacity(2 + dec_cfg_body.len());
+    dec_cfg.push(0x04); // DecoderConfigDescrTag
+    push_esds_vlq_len(&mut dec_cfg, dec_cfg_body.len());
+    dec_cfg.extend_from_slice(&dec_cfg_body);
+
+    let sl_cfg = [0x06u8, 0x01, 0x02]; // SLConfigDescrTag, len=1, predefined=MP4
+
+    let mut es_body = Vec::with_capacity(3 + dec_cfg.len() + sl_cfg.len());
+    es_body.extend_from_slice(&1u16.to_be_bytes()); // ES_ID
+    es_body.push(0x00); // flags
+    es_body.extend_from_slice(&dec_cfg);
+    es_body.extend_from_slice(&sl_cfg);
+
+    let mut out = Vec::with_capacity(4 + 2 + es_body.len());
+    out.extend_from_slice(&0u32.to_be_bytes()); // version + flags
+    out.push(0x03); // ES_DescrTag
+    push_esds_vlq_len(&mut out, es_body.len());
+    out.extend_from_slice(&es_body);
+    out
+}

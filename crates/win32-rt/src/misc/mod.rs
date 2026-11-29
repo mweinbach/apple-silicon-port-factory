@@ -49,6 +49,7 @@ pub mod mediadecoders_windowsdesktop;
 pub mod mf;
 pub mod mfc140u;
 pub mod mfplat;
+pub mod mfreadwrite;
 pub mod mmdevapi;
 pub mod mono_2_0_bdwgc;
 pub mod mscoree;

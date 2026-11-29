@@ -362,6 +362,10 @@ pub fn register_names() {
             (IID_IDXGISurface, "IDXGISurface"),
             (IID_IDXGISurface1, "IDXGISurface1"),
             (IID_IDXGISurface2, "IDXGISurface2"),
+            (super::interop::IID_IDirect3DDevice, "IDirect3DDevice"),
+            (super::interop::IID_IClosable, "IClosable"),
+            (super::interop::IID_IDirect3DDxgiInterfaceAccess, "IDirect3DDxgiInterfaceAccess"),
+            (super::interop::IID_IAgileObject, "IAgileObject"),
         ] {
             name_iid(g, n);
         }

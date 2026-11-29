@@ -1,0 +1,1532 @@
+//! Comprehensive unit tests for `mfreadwrite.dll!MFCreateSinkWriterFromURL`
+//! (`IMFSinkWriter` / `IMFSinkWriterEx`), Apple VideoToolbox H.264/HEVC encoding,
+//! Apple AudioToolbox AAC-LC encoding, and ISO BMFF MP4 / RIFF WAVE / RIFF AVI muxing.
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use crate::com::{
+    com_call_qi, com_call_release, com_call_slot, com_call_slot_raw, guid, read_guid,
+    register_vtable, write_null_out, Guid, IID_IUnknown,
+};
+use crate::misc::mfplat::{
+    IID_IMFDXGIDeviceManager, MFCreate2DMediaBuffer, MFCreateAttributes, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MF_E_INVALIDINDEX, MF_E_INVALIDREQUEST,
+    MF_E_INVALIDSTREAMNUMBER, MF_E_UNSUPPORTED_SERVICE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+};
+use crate::types::{E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HRESULT, S_OK, TRUE};
+
+use super::{
+    E_ACCESSDENIED, IID_IMFByteStream, IID_IMFSinkWriter, IID_IMFSinkWriterCallback,
+    IID_IMFSinkWriterEx,
+    MFAudioFormat_AAC, MFAudioFormat_Float, MFAudioFormat_PCM, MFCreateSinkWriterFromURL,
+    MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
+    MFTranscodeContainerType_AVI, MFTranscodeContainerType_MPEG4, MFTranscodeContainerType_WAVE,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_RGB32,
+    MF_E_NOT_INITIALIZED, MF_E_SINK_NO_STREAMS, MF_E_TOPO_CODEC_NOT_FOUND,
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_READWRITE_ENABLE_AUTOFINALIZE, MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_ASYNC_CALLBACK,
+    MF_SINK_WRITER_D3D_MANAGER, MF_SINK_WRITER_MEDIASINK, MF_TRANSCODE_CONTAINERTYPE,
+    MfSinkWriterStatistics,
+};
+
+// ============================================================================
+// Helper: UTF-16 & IMFAttributes / IMFSample builders
+// ============================================================================
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn pack_u32_pair(hi: u32, lo: u32) -> u64 {
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+unsafe fn set_guid(attrs: *mut c_void, key: &Guid, val: &Guid) {
+    // IMFAttributes::SetGUID is slot 24.
+    let hr = com_call_slot(
+        attrs,
+        24,
+        (key as *const Guid) as u64,
+        (val as *const Guid) as u64,
+        0,
+    );
+    assert_eq!(hr, S_OK);
+}
+
+unsafe fn set_u32(attrs: *mut c_void, key: &Guid, val: u32) {
+    // IMFAttributes::SetUINT32 is slot 21.
+    let hr = com_call_slot(attrs, 21, (key as *const Guid) as u64, val as u64, 0);
+    assert_eq!(hr, S_OK);
+}
+
+unsafe fn set_u64(attrs: *mut c_void, key: &Guid, val: u64) {
+    // IMFAttributes::SetUINT64 is slot 22.
+    let hr = com_call_slot(attrs, 22, (key as *const Guid) as u64, val, 0);
+    assert_eq!(hr, S_OK);
+}
+
+unsafe fn set_unknown(attrs: *mut c_void, key: &Guid, unk: *mut c_void) {
+    // IMFAttributes::SetUnknown is slot 27.
+    let hr = com_call_slot(attrs, 27, (key as *const Guid) as u64, unk as u64, 0);
+    assert_eq!(hr, S_OK);
+}
+
+unsafe fn make_video_mt(subtype: &Guid, w: u32, h: u32, fps: u32, bitrate: u32) -> *mut c_void {
+    let mut mt: *mut c_void = std::ptr::null_mut();
+    assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+    set_guid(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+    set_guid(mt, &MF_MT_SUBTYPE, subtype);
+    set_u64(mt, &MF_MT_FRAME_SIZE, pack_u32_pair(w, h));
+    set_u64(mt, &MF_MT_FRAME_RATE, pack_u32_pair(fps, 1));
+    if bitrate > 0 {
+        set_u32(mt, &MF_MT_AVG_BITRATE, bitrate);
+    }
+    mt
+}
+
+unsafe fn make_audio_mt(
+    subtype: &Guid,
+    sample_rate: u32,
+    channels: u32,
+    bits_per_sample: u32,
+    bitrate: u32,
+) -> *mut c_void {
+    let mut mt: *mut c_void = std::ptr::null_mut();
+    assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+    set_guid(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    set_guid(mt, &MF_MT_SUBTYPE, subtype);
+    set_u32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate);
+    set_u32(mt, &MF_MT_AUDIO_NUM_CHANNELS, channels);
+    if bits_per_sample > 0 {
+        set_u32(mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, bits_per_sample);
+    }
+    if bitrate > 0 {
+        set_u32(mt, &MF_MT_AVG_BITRATE, bitrate);
+    }
+    mt
+}
+
+unsafe fn make_sample_1d(
+    data: &[u8],
+    pts_100ns: i64,
+    dur_100ns: i64,
+    clean_point: bool,
+) -> *mut c_void {
+    let mut sample: *mut c_void = std::ptr::null_mut();
+    assert_eq!(MFCreateSample(&mut sample), S_OK);
+    let mut buf: *mut c_void = std::ptr::null_mut();
+    assert_eq!(MFCreateMemoryBuffer(data.len().max(1) as u32, &mut buf), S_OK);
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    let mut max_len = 0u32;
+    let mut cur_len = 0u32;
+    assert_eq!(
+        com_call_slot(
+            buf,
+            3,
+            (&mut ptr as *mut *mut u8) as u64,
+            (&mut max_len as *mut u32) as u64,
+            (&mut cur_len as *mut u32) as u64,
+        ),
+        S_OK
+    );
+    if !data.is_empty() {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+    }
+    assert_eq!(com_call_slot(buf, 4, 0, 0, 0), S_OK); // Unlock
+    assert_eq!(com_call_slot(buf, 6, data.len() as u64, 0, 0), S_OK); // SetCurrentLength
+    assert_eq!(com_call_slot(sample, 42, buf as u64, 0, 0), S_OK); // AddBuffer
+    com_call_release(buf);
+    assert_eq!(com_call_slot(sample, 36, pts_100ns as u64, 0, 0), S_OK); // SetSampleTime
+    assert_eq!(com_call_slot(sample, 38, dur_100ns as u64, 0, 0), S_OK); // SetSampleDuration
+    if clean_point {
+        set_u32(sample, &MFSampleExtension_CleanPoint, 1);
+    }
+    sample
+}
+
+unsafe fn make_sample_2d_bottom_up_bgra(
+    w: u32,
+    h: u32,
+    seed: u8,
+    pts_100ns: i64,
+    dur_100ns: i64,
+) -> *mut c_void {
+    let mut sample: *mut c_void = std::ptr::null_mut();
+    assert_eq!(MFCreateSample(&mut sample), S_OK);
+    let mut buf: *mut c_void = std::ptr::null_mut();
+    // 21 == D3DFMT_A8R8G8B8 (32-bit BGRA), bottom_up = TRUE.
+    assert_eq!(MFCreate2DMediaBuffer(w, h, 21, TRUE, &mut buf), S_OK);
+    let mut buf2d: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        com_call_qi(buf, &crate::misc::mfplat::IID_IMF2DBuffer, &mut buf2d),
+        S_OK
+    );
+    let mut scan0: *mut u8 = std::ptr::null_mut();
+    let mut pitch: i32 = 0;
+    assert_eq!(
+        com_call_slot(
+            buf2d,
+            3,
+            (&mut scan0 as *mut *mut u8) as u64,
+            (&mut pitch as *mut i32) as u64,
+            0,
+        ),
+        S_OK
+    );
+    assert_eq!(pitch, -((w * 4) as i32));
+    for y in 0..h as isize {
+        let row = scan0.offset(y * pitch as isize);
+        for x in 0..w as usize {
+            *row.add(x * 4) = ((x as u8).wrapping_add(seed)) ^ 0x40;
+            *row.add(x * 4 + 1) = ((y as u8).wrapping_mul(3)).wrapping_add(seed);
+            *row.add(x * 4 + 2) = seed.wrapping_mul(17);
+            *row.add(x * 4 + 3) = 255;
+        }
+    }
+    assert_eq!(com_call_slot(buf2d, 4, 0, 0, 0), S_OK); // Unlock2D
+    com_call_release(buf2d);
+    assert_eq!(com_call_slot(sample, 42, buf as u64, 0, 0), S_OK);
+    com_call_release(buf);
+    assert_eq!(com_call_slot(sample, 36, pts_100ns as u64, 0, 0), S_OK);
+    assert_eq!(com_call_slot(sample, 38, dur_100ns as u64, 0, 0), S_OK);
+    sample
+}
+
+fn fill_bgra_frame(w: usize, h: usize, seed: u8) -> Vec<u8> {
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4;
+            out[i] = (x as u8).wrapping_add(seed);
+            out[i + 1] = (y as u8).wrapping_add(seed.wrapping_mul(2));
+            out[i + 2] = seed.wrapping_mul(7).wrapping_add(32);
+            out[i + 3] = 255;
+        }
+    }
+    out
+}
+
+fn fill_nv12_frame(w: usize, h: usize, seed: u8) -> Vec<u8> {
+    let uv_h = h / 2;
+    let mut out = vec![0u8; w * h + w * uv_h];
+    for y in 0..h {
+        for x in 0..w {
+            out[y * w + x] = 32u8.wrapping_add(((x + y) as u8).wrapping_add(seed) & 0x7F);
+        }
+    }
+    for i in 0..(w * uv_h) {
+        out[w * h + i] = if (i & 1) == 0 {
+            110u8.wrapping_add(seed & 0x1F)
+        } else {
+            145u8.wrapping_sub(seed & 0x1F)
+        };
+    }
+    out
+}
+
+fn fill_pcm16_sine(sample_rate: u32, channels: usize, frames: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frames * channels * 2);
+    for n in 0..frames {
+        let t = (n as f64) / (sample_rate as f64);
+        let s = (2.0 * std::f64::consts::PI * 440.0 * t).sin();
+        let v = (s * 16000.0) as i16;
+        for _ in 0..channels {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Mock COM objects: IMFByteStream, IMFSinkWriterCallback, IMFDXGIDeviceManager
+// ============================================================================
+
+struct MockByteStreamState {
+    caps: u32,
+    data: Vec<u8>,
+    pos: usize,
+    flushed: bool,
+    seek_calls: u32,
+}
+
+#[repr(C)]
+struct MockByteStream {
+    vtbl: *const usize,
+    refs: AtomicU32,
+    live_counter: Arc<AtomicU32>,
+    state: Arc<Mutex<MockByteStreamState>>,
+}
+
+impl Drop for MockByteStream {
+    fn drop(&mut self) {
+        self.live_counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl MockByteStream {
+    fn new(
+        caps: u32,
+        initial_prefix: &[u8],
+    ) -> (*mut c_void, Arc<Mutex<MockByteStreamState>>, Arc<AtomicU32>) {
+        let state = Arc::new(Mutex::new(MockByteStreamState {
+            caps,
+            data: initial_prefix.to_vec(),
+            pos: initial_prefix.len(),
+            flushed: false,
+            seek_calls: 0,
+        }));
+        let live = Arc::new(AtomicU32::new(1));
+        let obj = Box::into_raw(Box::new(MockByteStream {
+            vtbl: mock_bs_vtable().as_ptr(),
+            refs: AtomicU32::new(1),
+            live_counter: live.clone(),
+            state: state.clone(),
+        }));
+        (obj as *mut c_void, state, live)
+    }
+}
+
+unsafe extern "win64" fn mbs_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    write_null_out(ppv);
+    let obj = &*(this as *const MockByteStream);
+    let Some(iid) = read_guid(riid) else {
+        return E_INVALIDARG;
+    };
+    if iid == IID_IUnknown || iid == IID_IMFByteStream {
+        obj.refs.fetch_add(1, Ordering::AcqRel);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "win64" fn mbs_add_ref(this: usize) -> u32 {
+    let obj = &*(this as *const MockByteStream);
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn mbs_release(this: usize) -> u32 {
+    let obj = &*(this as *const MockByteStream);
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut MockByteStream));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "win64" fn mbs_get_caps(this: usize, out: *mut u32) -> HRESULT {
+    let obj = &*(this as *const MockByteStream);
+    let st = obj.state.lock().unwrap();
+    std::ptr::write_unaligned(out, st.caps);
+    S_OK
+}
+
+unsafe extern "win64" fn mbs_get_current_pos(this: usize, out: *mut u64) -> HRESULT {
+    let obj = &*(this as *const MockByteStream);
+    let st = obj.state.lock().unwrap();
+    std::ptr::write_unaligned(out, st.pos as u64);
+    S_OK
+}
+
+unsafe extern "win64" fn mbs_write(
+    this: usize,
+    pb: *const u8,
+    cb: u32,
+    pcb_written: *mut u32,
+) -> HRESULT {
+    let obj = &*(this as *const MockByteStream);
+    let mut st = obj.state.lock().unwrap();
+    let src = if cb == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(pb, cb as usize)
+    };
+    let end = st.pos + src.len();
+    if end > st.data.len() {
+        st.data.resize(end, 0);
+    }
+    let pos = st.pos;
+    st.data[pos..end].copy_from_slice(src);
+    st.pos = end;
+    if !pcb_written.is_null() {
+        std::ptr::write_unaligned(pcb_written, cb);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn mbs_seek(
+    this: usize,
+    origin: u32,
+    offset: i64,
+    _flags: u32,
+    out_pos: *mut u64,
+) -> HRESULT {
+    let obj = &*(this as *const MockByteStream);
+    let mut st = obj.state.lock().unwrap();
+    st.seek_calls += 1;
+    if (st.caps & 0x4) == 0 {
+        return E_NOTIMPL;
+    }
+    let next = match origin {
+        0 => offset as isize,
+        1 => (st.pos as isize) + (offset as isize),
+        _ => return E_INVALIDARG,
+    };
+    if next < 0 {
+        return E_INVALIDARG;
+    }
+    st.pos = next as usize;
+    if !out_pos.is_null() {
+        std::ptr::write_unaligned(out_pos, st.pos as u64);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn mbs_flush(this: usize) -> HRESULT {
+    let obj = &*(this as *const MockByteStream);
+    obj.state.lock().unwrap().flushed = true;
+    S_OK
+}
+
+unsafe extern "win64" fn mbs_not_impl(_this: usize) -> HRESULT {
+    E_NOTIMPL
+}
+
+fn mock_bs_vtable() -> &'static [usize; 18] {
+    static VTBL: OnceLock<[usize; 18]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            mbs_qi as *const () as usize,              // 0 QueryInterface
+            mbs_add_ref as *const () as usize,         // 1 AddRef
+            mbs_release as *const () as usize,         // 2 Release
+            mbs_get_caps as *const () as usize,        // 3 GetCapabilities
+            mbs_not_impl as *const () as usize,        // 4 GetLength
+            mbs_not_impl as *const () as usize,        // 5 SetLength
+            mbs_get_current_pos as *const () as usize, // 6 GetCurrentPosition
+            mbs_not_impl as *const () as usize,        // 7 SetCurrentPosition
+            mbs_not_impl as *const () as usize,        // 8 IsEndOfStream
+            mbs_not_impl as *const () as usize,        // 9 Read
+            mbs_not_impl as *const () as usize,        // 10 BeginRead
+            mbs_not_impl as *const () as usize,        // 11 EndRead
+            mbs_write as *const () as usize,           // 12 Write
+            mbs_not_impl as *const () as usize,        // 13 BeginWrite
+            mbs_not_impl as *const () as usize,        // 14 EndWrite
+            mbs_seek as *const () as usize,            // 15 Seek
+            mbs_flush as *const () as usize,           // 16 Flush
+            mbs_not_impl as *const () as usize,        // 17 Close
+        ])
+    })
+}
+
+struct MockCallbackLog {
+    markers: Vec<(u32, usize)>,
+    finalized_hr: Option<HRESULT>,
+    reentrant_stats_hr: Option<HRESULT>,
+    writer_ptr: usize,
+}
+
+#[repr(C)]
+struct MockCallback {
+    vtbl: *const usize,
+    refs: AtomicU32,
+    live_counter: Arc<AtomicU32>,
+    log: Arc<Mutex<MockCallbackLog>>,
+}
+
+impl Drop for MockCallback {
+    fn drop(&mut self) {
+        self.live_counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl MockCallback {
+    fn new() -> (*mut c_void, Arc<Mutex<MockCallbackLog>>, Arc<AtomicU32>) {
+        let log = Arc::new(Mutex::new(MockCallbackLog {
+            markers: Vec::new(),
+            finalized_hr: None,
+            reentrant_stats_hr: None,
+            writer_ptr: 0,
+        }));
+        let live = Arc::new(AtomicU32::new(1));
+        let obj = Box::into_raw(Box::new(MockCallback {
+            vtbl: mock_cb_vtable().as_ptr(),
+            refs: AtomicU32::new(1),
+            live_counter: live.clone(),
+            log: log.clone(),
+        }));
+        (obj as *mut c_void, log, live)
+    }
+}
+
+unsafe extern "win64" fn mcb_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    write_null_out(ppv);
+    let obj = &*(this as *const MockCallback);
+    let Some(iid) = read_guid(riid) else {
+        return E_INVALIDARG;
+    };
+    if iid == IID_IUnknown || iid == IID_IMFSinkWriterCallback {
+        obj.refs.fetch_add(1, Ordering::AcqRel);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "win64" fn mcb_add_ref(this: usize) -> u32 {
+    let obj = &*(this as *const MockCallback);
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn mcb_release(this: usize) -> u32 {
+    let obj = &*(this as *const MockCallback);
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut MockCallback));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "win64" fn mcb_on_finalize(this: usize, hr_status: HRESULT) -> HRESULT {
+    let obj = &*(this as *const MockCallback);
+    obj.log.lock().unwrap().finalized_hr = Some(hr_status);
+    S_OK
+}
+
+unsafe extern "win64" fn mcb_on_marker(
+    this: usize,
+    stream_idx: u32,
+    pv_context: *const c_void,
+) -> HRESULT {
+    let obj = &*(this as *const MockCallback);
+    let writer_ptr = {
+        let mut g = obj.log.lock().unwrap();
+        g.markers.push((stream_idx, pv_context as usize));
+        g.writer_ptr
+    };
+    // Prove re-entrant GetStatistics inside OnMarker does not deadlock.
+    if writer_ptr != 0 {
+        let mut stats = MfSinkWriterStatistics {
+            cb: std::mem::size_of::<MfSinkWriterStatistics>() as u32,
+            ..Default::default()
+        };
+        let hr = com_call_slot(
+            writer_ptr as *mut c_void,
+            13,
+            stream_idx as u64,
+            (&mut stats as *mut MfSinkWriterStatistics) as u64,
+            0,
+        );
+        obj.log.lock().unwrap().reentrant_stats_hr = Some(hr);
+    }
+    S_OK
+}
+
+fn mock_cb_vtable() -> &'static [usize; 5] {
+    static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            mcb_qi as *const () as usize,
+            mcb_add_ref as *const () as usize,
+            mcb_release as *const () as usize,
+            mcb_on_finalize as *const () as usize,
+            mcb_on_marker as *const () as usize,
+        ])
+    })
+}
+
+#[repr(C)]
+struct MockD3dManager {
+    vtbl: *const usize,
+    refs: AtomicU32,
+    live_counter: Arc<AtomicU32>,
+}
+
+impl Drop for MockD3dManager {
+    fn drop(&mut self) {
+        self.live_counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl MockD3dManager {
+    fn new() -> (*mut c_void, Arc<AtomicU32>) {
+        let live = Arc::new(AtomicU32::new(1));
+        let obj = Box::into_raw(Box::new(MockD3dManager {
+            vtbl: mock_d3dmgr_vtable().as_ptr(),
+            refs: AtomicU32::new(1),
+            live_counter: live.clone(),
+        }));
+        (obj as *mut c_void, live)
+    }
+}
+
+unsafe extern "win64" fn md3d_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    write_null_out(ppv);
+    let obj = &*(this as *const MockD3dManager);
+    let Some(iid) = read_guid(riid) else {
+        return E_INVALIDARG;
+    };
+    if iid == IID_IUnknown || iid == IID_IMFDXGIDeviceManager {
+        obj.refs.fetch_add(1, Ordering::AcqRel);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "win64" fn md3d_add_ref(this: usize) -> u32 {
+    (&*(this as *const MockD3dManager))
+        .refs
+        .fetch_add(1, Ordering::AcqRel)
+        + 1
+}
+
+unsafe extern "win64" fn md3d_release(this: usize) -> u32 {
+    let obj = &*(this as *const MockD3dManager);
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(this as *mut MockD3dManager));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+fn mock_d3dmgr_vtable() -> &'static [usize; 3] {
+    static VTBL: OnceLock<[usize; 3]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            md3d_qi as *const () as usize,
+            md3d_add_ref as *const () as usize,
+            md3d_release as *const () as usize,
+        ])
+    })
+}
+
+// ============================================================================
+// ISO BMFF MP4 box inspection helpers for tests
+// ============================================================================
+
+#[derive(Debug)]
+struct Mp4Box<'a> {
+    fourcc: [u8; 4],
+    offset: usize,
+    total_size: usize,
+    payload: &'a [u8],
+}
+
+fn parse_mp4_boxes(data: &[u8]) -> Vec<Mp4Box<'_>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 8 <= data.len() {
+        let size32 = u32::from_be_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+        let fourcc: [u8; 4] = data[off + 4..off + 8].try_into().unwrap();
+        let (hdr, total) = if size32 == 1 {
+            assert!(off + 16 <= data.len(), "truncated extended MP4 box");
+            let sz64 = u64::from_be_bytes(data[off + 8..off + 16].try_into().unwrap()) as usize;
+            (16usize, sz64)
+        } else if size32 == 0 {
+            (8usize, data.len() - off)
+        } else {
+            (8usize, size32)
+        };
+        assert!(total >= hdr && off + total <= data.len(), "invalid MP4 box size for {:?}", fourcc);
+        out.push(Mp4Box {
+            fourcc,
+            offset: off,
+            total_size: total,
+            payload: &data[off + hdr..off + total],
+        });
+        off += total;
+    }
+    assert_eq!(off, data.len(), "trailing unparsed bytes in MP4 container");
+    out
+}
+
+fn find_box<'a>(boxes: &'a [Mp4Box<'a>], fourcc: &[u8; 4]) -> Option<&'a Mp4Box<'a>> {
+    boxes.iter().find(|b| &b.fourcc == fourcc)
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[test]
+fn mfreadwrite_export_registered_and_validation_errors() {
+    assert!(crate::lookup("mfreadwrite.dll", "MFCreateSinkWriterFromURL").is_some());
+
+    unsafe {
+        // Null out pointer -> E_POINTER
+        assert_eq!(
+            MFCreateSinkWriterFromURL(
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            E_POINTER
+        );
+
+        // Both URL and byte stream missing -> E_INVALIDARG
+        let mut sw: *mut c_void = 0x1234 as *mut c_void;
+        assert_eq!(
+            MFCreateSinkWriterFromURL(std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sw),
+            E_INVALIDARG
+        );
+        assert!(sw.is_null());
+
+        // Blank URL with no byte stream -> E_INVALIDARG
+        let blank = wide("   ");
+        assert_eq!(
+            MFCreateSinkWriterFromURL(blank.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sw),
+            E_INVALIDARG
+        );
+
+        // Unsupported file extension -> MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        let bad_ext = wide("Z:\\tmp\\clip.unknownext");
+        assert_eq!(
+            MFCreateSinkWriterFromURL(bad_ext.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sw),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+
+        // Unsupported explicit container GUID -> MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        let (bs, _st, bs_live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let mut attrs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 2), S_OK);
+        let bogus_container = guid("11111111-2222-3333-4444-555555555555");
+        set_guid(attrs, &MF_TRANSCODE_CONTAINERTYPE, &bogus_container);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(std::ptr::null(), bs, attrs, &mut sw),
+            MF_E_UNSUPPORTED_BYTESTREAM_TYPE
+        );
+        com_call_release(attrs);
+        com_call_release(bs);
+        assert_eq!(bs_live.load(Ordering::Acquire), 0);
+
+        // Read-only byte stream (IS_READABLE=0x1, no IS_WRITABLE=0x2) -> E_ACCESSDENIED
+        let (ro_bs, _ro_st, ro_live) = MockByteStream::new(0x1 | 0x4, &[]);
+        let mp4_url = wide("out.mp4");
+        assert_eq!(
+            MFCreateSinkWriterFromURL(mp4_url.as_ptr(), ro_bs, std::ptr::null_mut(), &mut sw),
+            E_ACCESSDENIED
+        );
+        com_call_release(ro_bs);
+        assert_eq!(ro_live.load(Ordering::Acquire), 0);
+
+        // Protected native file path -> E_ACCESSDENIED (must not create file)
+        let tmp_dir = std::env::temp_dir();
+        crate::path::add_mount("W:\\", &tmp_dir);
+        let protected_name = format!("mfreadwrite_protected_{}.mp4", std::process::id());
+        let protected_host = tmp_dir.join(&protected_name);
+        let _ = std::fs::remove_file(&protected_host);
+        crate::path::protect_native_file(&protected_host);
+        let protected_win = wide(&format!("W:\\{protected_name}"));
+        assert_eq!(
+            MFCreateSinkWriterFromURL(
+                protected_win.as_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sw
+            ),
+            E_ACCESSDENIED
+        );
+        assert!(!protected_host.exists());
+
+        // Create valid MP4 writer and test lifecycle & state-machine error codes.
+        let (bs2, _st2, bs2_live) = MockByteStream::new(0x2 | 0x4, &[]);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(mp4_url.as_ptr(), bs2, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs2);
+
+        // QI for IMFSinkWriter, IMFSinkWriterEx, IUnknown, and bogus IID.
+        let mut sw_base: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_qi(sw, &IID_IMFSinkWriter, &mut sw_base), S_OK);
+        assert_eq!(sw_base, sw);
+        com_call_release(sw_base);
+        let mut sw_ex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_qi(sw, &IID_IMFSinkWriterEx, &mut sw_ex), S_OK);
+        assert_eq!(sw_ex, sw);
+        com_call_release(sw_ex);
+        let mut nope: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_qi(sw, &bogus_container, &mut nope), E_NOINTERFACE);
+        assert!(nope.is_null());
+
+        // BeginWriting with 0 streams -> MF_E_SINK_NO_STREAMS
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), MF_E_SINK_NO_STREAMS);
+        // Finalize before BeginWriting -> MF_E_INVALIDREQUEST
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), MF_E_INVALIDREQUEST);
+        // Flush / SendStreamTick / NotifyEndOfSegment / PlaceMarker before BeginWriting -> MF_E_NOT_INITIALIZED
+        assert_eq!(com_call_slot(sw, 7, 0, 100, 0), MF_E_NOT_INITIALIZED);
+        assert_eq!(com_call_slot(sw, 8, 0, 0, 0), MF_E_NOT_INITIALIZED);
+        assert_eq!(com_call_slot(sw, 9, 0, 0, 0), MF_E_NOT_INITIALIZED);
+        assert_eq!(com_call_slot(sw, 10, 0, 0, 0), MF_E_NOT_INITIALIZED);
+
+        // Unsupported codec -> MF_E_TOPO_CODEC_NOT_FOUND
+        let bad_vid = make_video_mt(&bogus_container, 64, 64, 30, 0);
+        let mut idx = 99u32;
+        assert_eq!(
+            com_call_slot(sw, 3, bad_vid as u64, (&mut idx as *mut u32) as u64, 0),
+            MF_E_TOPO_CODEC_NOT_FOUND
+        );
+        com_call_release(bad_vid);
+
+        // Add valid H.264 stream, test GetTransformForStream & GetServiceForStream & BeginWriting.
+        let h264_mt = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 500_000);
+        assert_eq!(
+            com_call_slot(sw, 3, h264_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        assert_eq!(idx, 0);
+
+        let mut cat = Guid::ZERO;
+        let mut xform: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            com_call_slot_raw(
+                sw,
+                14,
+                &[
+                    0,
+                    0,
+                    (&mut cat as *mut Guid) as u64,
+                    (&mut xform as *mut *mut c_void) as u64,
+                ],
+            )
+            .unwrap() as HRESULT,
+            MF_E_INVALIDINDEX
+        );
+        assert_eq!(
+            com_call_slot_raw(
+                sw,
+                14,
+                &[
+                    5,
+                    0,
+                    (&mut cat as *mut Guid) as u64,
+                    (&mut xform as *mut *mut c_void) as u64,
+                ],
+            )
+            .unwrap() as HRESULT,
+            MF_E_INVALIDSTREAMNUMBER
+        );
+
+        let mut svc_out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            com_call_slot_raw(
+                sw,
+                12,
+                &[
+                    MF_SINK_WRITER_MEDIASINK as u64,
+                    (&Guid::ZERO as *const Guid) as u64,
+                    (&IID_IMFDXGIDeviceManager as *const Guid) as u64,
+                    (&mut svc_out as *mut *mut c_void) as u64,
+                ],
+            )
+            .unwrap() as HRESULT,
+            MF_E_UNSUPPORTED_SERVICE
+        );
+
+        // WriteSample before BeginWriting -> MF_E_NOT_INITIALIZED
+        let dummy_sample = make_sample_1d(&[1, 2, 3, 4], 0, 333_333, true);
+        assert_eq!(
+            com_call_slot(sw, 6, 0, dummy_sample as u64, 0),
+            MF_E_NOT_INITIALIZED
+        );
+        com_call_release(dummy_sample);
+
+        // BeginWriting succeeds, AddStream after BeginWriting fails, PlaceMarker without callback fails.
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        assert_eq!(
+            com_call_slot(sw, 3, h264_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            MF_E_INVALIDREQUEST
+        );
+        com_call_release(h264_mt);
+        assert_eq!(com_call_slot(sw, 8, 0, 0x100, 0), MF_E_INVALIDREQUEST);
+
+        // GetStatistics with cb too small -> E_INVALIDARG
+        let mut small_stats = MfSinkWriterStatistics {
+            cb: 16,
+            ..Default::default()
+        };
+        assert_eq!(
+            com_call_slot(
+                sw,
+                13,
+                0,
+                (&mut small_stats as *mut MfSinkWriterStatistics) as u64,
+                0,
+            ),
+            E_INVALIDARG
+        );
+
+        // Unaligned MfSinkWriterStatistics pointer -> S_OK
+        let mut raw_unaligned = [0u8; std::mem::size_of::<MfSinkWriterStatistics>() + 8];
+        let unaligned_ptr = raw_unaligned.as_mut_ptr().add(1) as *mut MfSinkWriterStatistics;
+        std::ptr::write_unaligned(
+            unaligned_ptr as *mut u32,
+            std::mem::size_of::<MfSinkWriterStatistics>() as u32,
+        );
+        assert_eq!(
+            com_call_slot(sw, 13, 0, unaligned_ptr as u64, 0),
+            S_OK
+        );
+        let read_back = std::ptr::read_unaligned(unaligned_ptr);
+        assert_eq!(read_back.cb, 112);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        // Double Finalize -> MF_E_INVALIDREQUEST
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), MF_E_INVALIDREQUEST);
+        com_call_release(sw);
+        assert_eq!(bs2_live.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+fn mp4_h264_videotoolbox_from_rgb32_1d_and_bottom_up_2d_buffer() {
+    unsafe {
+        let (bs, bs_state, bs_live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("capture.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let w = 128u32;
+        let h = 96u32;
+        let out_mt = make_video_mt(&MFVideoFormat_H264, w, h, 30, 800_000);
+        let mut stream_idx = u32::MAX;
+        assert_eq!(
+            com_call_slot(sw, 3, out_mt as u64, (&mut stream_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        assert_eq!(stream_idx, 0);
+        com_call_release(out_mt);
+
+        let in_mt = make_video_mt(&MFVideoFormat_RGB32, w, h, 30, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, in_mt as u64, 0), S_OK);
+        com_call_release(in_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        let frame_dur = 333_333i64;
+        // 2 frames via 1D MFCreateMemoryBuffer (must NOT over-read via Lock2D!)
+        for i in 0..2 {
+            let pixels = fill_bgra_frame(w as usize, h as usize, (i * 31) as u8);
+            let sample = make_sample_1d(&pixels, i * frame_dur, frame_dur, i == 0);
+            assert_eq!(com_call_slot(sw, 6, 0, sample as u64, 0), S_OK);
+            com_call_release(sample);
+        }
+        // 2 frames via bottom-up 2D MFCreate2DMediaBuffer (negative pitch Lock2D path)
+        for i in 2..4 {
+            let sample =
+                make_sample_2d_bottom_up_bgra(w, h, (i * 47) as u8, i * frame_dur, frame_dur);
+            assert_eq!(com_call_slot(sw, 6, 0, sample as u64, 0), S_OK);
+            com_call_release(sample);
+        }
+
+        assert_eq!(com_call_slot(sw, 7, 0, (4 * frame_dur) as u64, 0), S_OK); // SendStreamTick
+        assert_eq!(com_call_slot(sw, 10, 0, 0, 0), S_OK); // Flush
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK); // Finalize
+
+        let mut stats = MfSinkWriterStatistics {
+            cb: std::mem::size_of::<MfSinkWriterStatistics>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            com_call_slot(sw, 13, 0, (&mut stats as *mut MfSinkWriterStatistics) as u64, 0),
+            S_OK
+        );
+        assert_eq!(stats.qw_num_samples_received, 4);
+        assert_eq!(stats.qw_num_samples_encoded, 4);
+        assert_eq!(stats.qw_num_samples_processed, 4);
+        assert_eq!(stats.qw_num_stream_ticks_received, 1);
+        assert_eq!(stats.ll_last_stream_tick_received, 4 * frame_dur);
+        assert!(stats.qw_byte_count_processed > 64);
+
+        // Post-finalize WriteSample must fail with MF_E_INVALIDREQUEST.
+        let late = make_sample_1d(&[0u8; 4], 5 * frame_dur, frame_dur, false);
+        assert_eq!(com_call_slot(sw, 6, 0, late as u64, 0), MF_E_INVALIDREQUEST);
+        com_call_release(late);
+
+        com_call_release(sw);
+        assert_eq!(bs_live.load(Ordering::Acquire), 0);
+
+        let st = bs_state.lock().unwrap();
+        assert!(st.flushed);
+        let top = parse_mp4_boxes(&st.data);
+        let ftyp = find_box(&top, b"ftyp").expect("missing ftyp");
+        assert_eq!(&ftyp.payload[0..4], b"isom");
+        let mdat = find_box(&top, b"mdat").expect("missing mdat");
+        assert!(mdat.payload.len() >= stats.qw_byte_count_processed as usize);
+        let moov = find_box(&top, b"moov").expect("missing moov");
+        let moov_children = parse_mp4_boxes(moov.payload);
+        assert!(find_box(&moov_children, b"mvhd").is_some());
+        let trak = find_box(&moov_children, b"trak").expect("missing trak");
+        let trak_children = parse_mp4_boxes(trak.payload);
+        let mdia = find_box(&trak_children, b"mdia").expect("missing mdia");
+        let mdia_children = parse_mp4_boxes(mdia.payload);
+        let hdlr = find_box(&mdia_children, b"hdlr").expect("missing hdlr");
+        assert_eq!(&hdlr.payload[8..12], b"vide");
+        let minf = find_box(&mdia_children, b"minf").expect("missing minf");
+        let minf_children = parse_mp4_boxes(minf.payload);
+        let stbl = find_box(&minf_children, b"stbl").expect("missing stbl");
+        let stbl_children = parse_mp4_boxes(stbl.payload);
+
+        let stsd = find_box(&stbl_children, b"stsd").expect("missing stsd");
+        let entries = parse_mp4_boxes(&stsd.payload[8..]);
+        let avc1 = find_box(&entries, b"avc1").expect("missing avc1");
+        let avc1_sub = parse_mp4_boxes(&avc1.payload[78..]);
+        let avcc = find_box(&avc1_sub, b"avcC").expect("missing avcC from VideoToolbox");
+        assert!(avcc.payload.len() >= 10);
+        assert_eq!(avcc.payload[0], 1); // configurationVersion = 1
+
+        let stsz = find_box(&stbl_children, b"stsz").expect("missing stsz");
+        let sample_count = u32::from_be_bytes(stsz.payload[8..12].try_into().unwrap());
+        assert_eq!(sample_count, 4);
+        let stco = find_box(&stbl_children, b"stco").expect("missing stco");
+        let chunk_count = u32::from_be_bytes(stco.payload[4..8].try_into().unwrap());
+        assert_eq!(chunk_count, 4);
+        for i in 0..4usize {
+            let sz = u32::from_be_bytes(stsz.payload[12 + i * 4..16 + i * 4].try_into().unwrap());
+            let off = u32::from_be_bytes(stco.payload[8 + i * 4..12 + i * 4].try_into().unwrap()) as usize;
+            assert!(sz > 0, "encoded H.264 sample {i} must be non-empty");
+            assert!(off >= mdat.offset + 16 && off + (sz as usize) <= mdat.offset + mdat.total_size);
+        }
+    }
+}
+
+#[test]
+fn mp4_hevc_videotoolbox_from_nv12() {
+    unsafe {
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let mut attrs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 1), S_OK);
+        set_guid(attrs, &MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(std::ptr::null(), bs, attrs, &mut sw),
+            S_OK
+        );
+        com_call_release(attrs);
+        com_call_release(bs);
+
+        let w = 128u32;
+        let h = 96u32;
+        let out_mt = make_video_mt(&MFVideoFormat_HEVC, w, h, 30, 800_000);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, out_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(out_mt);
+
+        let in_mt = make_video_mt(&MFVideoFormat_NV12, w, h, 30, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, in_mt as u64, 0), S_OK);
+        com_call_release(in_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        for i in 0..3i64 {
+            let nv12 = fill_nv12_frame(w as usize, h as usize, (i * 25) as u8);
+            let sample = make_sample_1d(&nv12, i * 333_333, 333_333, i == 0);
+            assert_eq!(com_call_slot(sw, 6, 0, sample as u64, 0), S_OK);
+            com_call_release(sample);
+        }
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        let top = parse_mp4_boxes(&st.data);
+        let ftyp = find_box(&top, b"ftyp").unwrap();
+        assert!(ftyp.payload.windows(4).any(|w| w == b"hvc1"));
+        let moov = find_box(&top, b"moov").unwrap();
+        let moov_ch = parse_mp4_boxes(moov.payload);
+        let trak = find_box(&moov_ch, b"trak").unwrap();
+        let trak_ch = parse_mp4_boxes(trak.payload);
+        let mdia = find_box(&trak_ch, b"mdia").unwrap();
+        let mdia_ch = parse_mp4_boxes(mdia.payload);
+        let minf = find_box(&mdia_ch, b"minf").unwrap();
+        let minf_ch = parse_mp4_boxes(minf.payload);
+        let stbl = find_box(&minf_ch, b"stbl").unwrap();
+        let stbl_ch = parse_mp4_boxes(stbl.payload);
+        let stsd = find_box(&stbl_ch, b"stsd").unwrap();
+        let entries = parse_mp4_boxes(&stsd.payload[8..]);
+        let hvc1 = find_box(&entries, b"hvc1").expect("missing hvc1");
+        let hvc1_sub = parse_mp4_boxes(&hvc1.payload[78..]);
+        let hvcc = find_box(&hvc1_sub, b"hvcC").expect("missing hvcC from VideoToolbox HEVC");
+        assert!(hvcc.payload.len() >= 23);
+        let stsz = find_box(&stbl_ch, b"stsz").unwrap();
+        assert_eq!(u32::from_be_bytes(stsz.payload[8..12].try_into().unwrap()), 3);
+    }
+}
+
+#[test]
+fn mp4_h264_plus_aac_audiotoolbox_two_track_and_non_seekable_stream() {
+    unsafe {
+        // Non-seekable writable IMFByteStream (caps = IS_WRITABLE only; Seek returns E_NOTIMPL!).
+        let (bs, bs_state, bs_live) = MockByteStream::new(0x2, &[]);
+        let url = wide("av_recording.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let v_out = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 600_000);
+        let mut v_idx = 99u32;
+        assert_eq!(
+            com_call_slot(sw, 3, v_out as u64, (&mut v_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        assert_eq!(v_idx, 0);
+        com_call_release(v_out);
+
+        let a_out = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        let mut a_idx = 99u32;
+        assert_eq!(
+            com_call_slot(sw, 3, a_out as u64, (&mut a_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        assert_eq!(a_idx, 1);
+        com_call_release(a_out);
+
+        let v_in = make_video_mt(&MFVideoFormat_RGB32, 128, 96, 30, 0);
+        assert_eq!(com_call_slot(sw, 4, v_idx as u64, v_in as u64, 0), S_OK);
+        com_call_release(v_in);
+
+        let a_in = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        assert_eq!(com_call_slot(sw, 4, a_idx as u64, a_in as u64, 0), S_OK);
+        com_call_release(a_in);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        // Submit 3 video frames + 4096 stereo PCM frames (4 AAC packets) in two chunks.
+        for i in 0..3i64 {
+            let px = fill_bgra_frame(128, 96, (i * 40) as u8);
+            let s = make_sample_1d(&px, i * 333_333, 333_333, i == 0);
+            assert_eq!(com_call_slot(sw, 6, v_idx as u64, s as u64, 0), S_OK);
+            com_call_release(s);
+        }
+        let pcm_all = fill_pcm16_sine(48_000, 2, 4096);
+        let mid = pcm_all.len() / 2;
+        let a_s0 = make_sample_1d(&pcm_all[..mid], 0, 426_666, true);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, a_s0 as u64, 0), S_OK);
+        com_call_release(a_s0);
+        // Mid-stream Flush must NOT break subsequent AAC encoding!
+        assert_eq!(com_call_slot(sw, 10, MF_SINK_WRITER_ALL_STREAMS as u64, 0, 0), S_OK);
+        let a_s1 = make_sample_1d(&pcm_all[mid..], 426_666, 426_666, true);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, a_s1 as u64, 0), S_OK);
+        com_call_release(a_s1);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+
+        let mut all_stats = MfSinkWriterStatistics {
+            cb: std::mem::size_of::<MfSinkWriterStatistics>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            com_call_slot(
+                sw,
+                13,
+                MF_SINK_WRITER_ALL_STREAMS as u64,
+                (&mut all_stats as *mut MfSinkWriterStatistics) as u64,
+                0,
+            ),
+            S_OK
+        );
+        assert_eq!(all_stats.qw_num_samples_received, 5); // 3 video + 2 audio buffers
+        assert!(all_stats.qw_num_samples_encoded >= 6); // 3 H.264 + >=3 AAC packets
+        assert!(all_stats.qw_byte_count_processed > 100);
+
+        com_call_release(sw);
+        assert_eq!(bs_live.load(Ordering::Acquire), 0);
+
+        let st = bs_state.lock().unwrap();
+        assert!(st.flushed);
+        assert_eq!(st.seek_calls, 0, "non-seekable stream must never invoke Seek");
+        let top = parse_mp4_boxes(&st.data);
+        let moov = find_box(&top, b"moov").unwrap();
+        let moov_ch = parse_mp4_boxes(moov.payload);
+        let traks: Vec<&Mp4Box<'_>> = moov_ch.iter().filter(|b| &b.fourcc == b"trak").collect();
+        assert_eq!(traks.len(), 2, "expected both video and audio tracks in MP4");
+
+        // Verify track 2 is `soun` with `mp4a` + `esds` and non-zero AAC packets.
+        let t2_ch = parse_mp4_boxes(traks[1].payload);
+        let mdia = find_box(&t2_ch, b"mdia").unwrap();
+        let mdia_ch = parse_mp4_boxes(mdia.payload);
+        let hdlr = find_box(&mdia_ch, b"hdlr").unwrap();
+        assert_eq!(&hdlr.payload[8..12], b"soun");
+        let minf = find_box(&mdia_ch, b"minf").unwrap();
+        let minf_ch = parse_mp4_boxes(minf.payload);
+        let stbl = find_box(&minf_ch, b"stbl").unwrap();
+        let stbl_ch = parse_mp4_boxes(stbl.payload);
+        let stsd = find_box(&stbl_ch, b"stsd").unwrap();
+        let entries = parse_mp4_boxes(&stsd.payload[8..]);
+        let mp4a = find_box(&entries, b"mp4a").expect("missing mp4a");
+        let mp4a_sub = parse_mp4_boxes(&mp4a.payload[28..]);
+        let esds = find_box(&mp4a_sub, b"esds").expect("missing esds");
+        assert!(esds.payload.len() >= 25);
+        let stsz = find_box(&stbl_ch, b"stsz").unwrap();
+        let aac_pkts = u32::from_be_bytes(stsz.payload[8..12].try_into().unwrap());
+        assert!(aac_pkts >= 3, "expected >=3 AAC packets, got {aac_pkts}");
+    }
+}
+
+#[test]
+fn mp4_h264_annex_b_passthrough_extracts_avcc_and_converts_nals() {
+    unsafe {
+        // Non-zero initial stream prefix (16 bytes) exercises base_pos offset tracking.
+        let prefix = [0xAAu8; 16];
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &prefix);
+        let url = wide("passthrough.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let mt = make_video_mt(&MFVideoFormat_H264, 640, 360, 30, 1_000_000);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        // SetInputMediaType with matching subtype -> Passthrough
+        assert_eq!(com_call_slot(sw, 4, 0, mt as u64, 0), S_OK);
+        com_call_release(mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        // Sample 0: Annex-B SPS (type 7) + PPS (type 8) + IDR slice (type 5)
+        let annex_b_idr: Vec<u8> = [
+            &[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1E, 0x96, 0x54][..],
+            &[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80][..],
+            &[0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xA0][..],
+        ]
+        .concat();
+        let s0 = make_sample_1d(&annex_b_idr, 0, 333_333, false);
+        assert_eq!(com_call_slot(sw, 6, 0, s0 as u64, 0), S_OK);
+        com_call_release(s0);
+
+        // Sample 1: Annex-B non-IDR slice (type 1)
+        let annex_b_p = [0u8, 0, 0, 1, 0x41, 0x9A, 0x22, 0x11];
+        let s1 = make_sample_1d(&annex_b_p, 333_333, 333_333, false);
+        assert_eq!(com_call_slot(sw, 6, 0, s1 as u64, 0), S_OK);
+        com_call_release(s1);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        assert_eq!(&st.data[..16], &prefix);
+        let mp4 = &st.data[16..];
+        let top = parse_mp4_boxes(mp4);
+        let mdat = find_box(&top, b"mdat").unwrap();
+        // Verify first NAL in mdat starts with 4-byte length prefix = 6 (SPS length).
+        assert_eq!(&mdat.payload[0..4], &6u32.to_be_bytes());
+        assert_eq!(mdat.payload[4], 0x67);
+
+        let moov = find_box(&top, b"moov").unwrap();
+        let moov_ch = parse_mp4_boxes(moov.payload);
+        let trak = find_box(&moov_ch, b"trak").unwrap();
+        let trak_ch = parse_mp4_boxes(trak.payload);
+        let mdia = find_box(&trak_ch, b"mdia").unwrap();
+        let mdia_ch = parse_mp4_boxes(mdia.payload);
+        let minf = find_box(&mdia_ch, b"minf").unwrap();
+        let minf_ch = parse_mp4_boxes(minf.payload);
+        let stbl = find_box(&minf_ch, b"stbl").unwrap();
+        let stbl_ch = parse_mp4_boxes(stbl.payload);
+        let stsd = find_box(&stbl_ch, b"stsd").unwrap();
+        let entries = parse_mp4_boxes(&stsd.payload[8..]);
+        let avc1 = find_box(&entries, b"avc1").unwrap();
+        let avc1_sub = parse_mp4_boxes(&avc1.payload[78..]);
+        let avcc = find_box(&avc1_sub, b"avcC").expect("missing extracted avcC");
+        assert_eq!(avcc.payload[1], 0x42); // Baseline profile from SPS
+        assert_eq!(avcc.payload[3], 0x1E); // Level 3.0 from SPS
+        // Sync sample box should list only sample #1 (the IDR frame).
+        let stss = find_box(&stbl_ch, b"stss").expect("missing stss");
+        assert_eq!(u32::from_be_bytes(stss.payload[4..8].try_into().unwrap()), 1);
+        assert_eq!(u32::from_be_bytes(stss.payload[8..12].try_into().unwrap()), 1);
+    }
+}
+
+#[test]
+fn wave_container_file_url_and_float_pcm_bytestream() {
+    unsafe {
+        // Part A: real host file write via mounted Windows W:\ path (cleaned up immediately).
+        let tmp_dir = std::env::temp_dir();
+        crate::path::add_mount("W:\\", &tmp_dir);
+        let unique = format!(
+            "mfreadwrite_test_{}_{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let host_path = tmp_dir.join(&unique);
+        let win_url = format!("W:\\{unique}");
+        let win_w = wide(&win_url);
+
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(win_w.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+
+        let pcm_mt = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, pcm_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        // Second stream on WAVE must fail with MF_E_INVALIDREQUEST.
+        assert_eq!(
+            com_call_slot(sw, 3, pcm_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            MF_E_INVALIDREQUEST
+        );
+        com_call_release(pcm_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let payload = fill_pcm16_sine(48_000, 2, 256);
+        let sample = make_sample_1d(&payload, 0, 53_333, true);
+        assert_eq!(com_call_slot(sw, 6, 0, sample as u64, 0), S_OK);
+        com_call_release(sample);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let wav_bytes = std::fs::read(&host_path).expect("WAVE file should exist on host");
+        let _ = std::fs::remove_file(&host_path);
+        assert_eq!(&wav_bytes[0..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(wav_bytes[4..8].try_into().unwrap()) as usize,
+            wav_bytes.len() - 8
+        );
+        assert_eq!(&wav_bytes[8..12], b"WAVE");
+        assert_eq!(&wav_bytes[12..16], b"fmt ");
+        assert_eq!(u32::from_le_bytes(wav_bytes[16..20].try_into().unwrap()), 16);
+        assert_eq!(u16::from_le_bytes(wav_bytes[20..22].try_into().unwrap()), 1); // PCM
+        assert_eq!(u16::from_le_bytes(wav_bytes[22..24].try_into().unwrap()), 2); // stereo
+        assert_eq!(u32::from_le_bytes(wav_bytes[24..28].try_into().unwrap()), 48_000);
+        assert_eq!(&wav_bytes[36..40], b"data");
+        assert_eq!(
+            u32::from_le_bytes(wav_bytes[40..44].try_into().unwrap()) as usize,
+            payload.len()
+        );
+        assert_eq!(&wav_bytes[44..], payload.as_slice());
+
+        // Part B: IEEE 32-bit Float WAVE via MFTranscodeContainerType_WAVE on IMFByteStream.
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let mut attrs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 1), S_OK);
+        set_guid(attrs, &MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_WAVE);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(std::ptr::null(), bs, attrs, &mut sw),
+            S_OK
+        );
+        com_call_release(attrs);
+        com_call_release(bs);
+
+        let flt_mt = make_audio_mt(&MFAudioFormat_Float, 44_100, 1, 32, 0);
+        assert_eq!(
+            com_call_slot(sw, 3, flt_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(flt_mt);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let float_payload: Vec<u8> = [0.25f32, -0.5, 0.75, -1.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let fsamp = make_sample_1d(&float_payload, 0, 1000, true);
+        assert_eq!(com_call_slot(sw, 6, 0, fsamp as u64, 0), S_OK);
+        com_call_release(fsamp);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        assert_eq!(u32::from_le_bytes(st.data[16..20].try_into().unwrap()), 18);
+        assert_eq!(u16::from_le_bytes(st.data[20..22].try_into().unwrap()), 3); // IEEE_FLOAT
+        assert_eq!(&st.data[38..42], b"data");
+        assert_eq!(&st.data[46..], float_payload.as_slice());
+    }
+}
+
+#[test]
+fn avi_container_video_raw_and_pcm_audio() {
+    unsafe {
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let mut attrs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 1), S_OK);
+        set_guid(attrs, &MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_AVI);
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(std::ptr::null(), bs, attrs, &mut sw),
+            S_OK
+        );
+        com_call_release(attrs);
+        com_call_release(bs);
+
+        let v_mt = make_video_mt(&MFVideoFormat_RGB32, 16, 16, 30, 0);
+        let mut v_idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, v_mt as u64, (&mut v_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(v_mt);
+
+        let a_mt = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        let mut a_idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, a_mt as u64, (&mut a_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(a_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let frame = fill_bgra_frame(16, 16, 9);
+        let vs = make_sample_1d(&frame, 0, 333_333, true);
+        assert_eq!(com_call_slot(sw, 6, v_idx as u64, vs as u64, 0), S_OK);
+        com_call_release(vs);
+
+        let audio = fill_pcm16_sine(48_000, 2, 128);
+        let asamp = make_sample_1d(&audio, 0, 26_666, true);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, asamp as u64, 0), S_OK);
+        com_call_release(asamp);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        let avi = &st.data;
+        assert_eq!(&avi[0..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(avi[4..8].try_into().unwrap()) as usize,
+            avi.len() - 8
+        );
+        assert_eq!(&avi[8..12], b"AVI ");
+        assert_eq!(&avi[12..16], b"LIST");
+        assert_eq!(&avi[20..24], b"hdrl");
+        assert!(avi.windows(4).any(|w| w == b"avih"));
+        assert!(avi.windows(4).any(|w| w == b"movi"));
+        assert!(avi.windows(4).any(|w| w == b"00dc"));
+        assert!(avi.windows(4).any(|w| w == b"01wb"));
+        // Trailing idx1 must have 2 * 16 = 32 bytes payload.
+        let idx1_pos = avi
+            .windows(4)
+            .rposition(|w| w == b"idx1")
+            .expect("missing idx1");
+        assert_eq!(
+            u32::from_le_bytes(avi[idx1_pos + 4..idx1_pos + 8].try_into().unwrap()),
+            32
+        );
+        assert_eq!(&avi[idx1_pos + 8..idx1_pos + 12], b"00dc");
+        assert_eq!(&avi[idx1_pos + 24..idx1_pos + 28], b"01wb");
+    }
+}
+
+#[test]
+fn async_callback_markers_d3d_manager_and_autofinalize() {
+    unsafe {
+        let (bs, bs_state, bs_live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let (cb, cb_log, cb_live) = MockCallback::new();
+        let (d3d_mgr, d3d_live) = MockD3dManager::new();
+
+        let mut attrs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 4), S_OK);
+        set_guid(attrs, &MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_WAVE);
+        set_u32(attrs, &MF_READWRITE_ENABLE_AUTOFINALIZE, 1);
+        set_unknown(attrs, &MF_SINK_WRITER_ASYNC_CALLBACK, cb);
+        set_unknown(attrs, &MF_SINK_WRITER_D3D_MANAGER, d3d_mgr);
+
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(std::ptr::null(), bs, attrs, &mut sw),
+            S_OK
+        );
+        com_call_release(attrs);
+        com_call_release(bs);
+        com_call_release(cb);
+        com_call_release(d3d_mgr);
+
+        // Give the callback a raw pointer so OnMarker can test re-entrant GetStatistics.
+        cb_log.lock().unwrap().writer_ptr = sw as usize;
+
+        // Verify GetServiceForStream returns our attached IMFDXGIDeviceManager.
+        let mut queried_mgr: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            com_call_slot_raw(
+                sw,
+                12,
+                &[
+                    MF_SINK_WRITER_MEDIASINK as u64,
+                    (&Guid::ZERO as *const Guid) as u64,
+                    (&IID_IMFDXGIDeviceManager as *const Guid) as u64,
+                    (&mut queried_mgr as *mut *mut c_void) as u64,
+                ],
+            )
+            .unwrap() as HRESULT,
+            S_OK
+        );
+        assert!(!queried_mgr.is_null());
+        com_call_release(queried_mgr);
+
+        let pcm_mt = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, pcm_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(pcm_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        let pcm = fill_pcm16_sine(48_000, 2, 64);
+        let s = make_sample_1d(&pcm, 0, 13_333, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+        com_call_release(s);
+
+        // PlaceMarker must invoke OnMarker(0, 0xCAFE_BABE) and allow re-entrant GetStatistics.
+        assert_eq!(com_call_slot(sw, 8, 0, 0xCAFE_BABE, 0), S_OK);
+        assert_eq!(com_call_slot(sw, 9, 0, 0, 0), S_OK); // NotifyEndOfSegment
+        {
+            let log = cb_log.lock().unwrap();
+            assert_eq!(log.markers, vec![(0, 0xCAFE_BABE)]);
+            assert_eq!(log.reentrant_stats_hr, Some(S_OK));
+            assert_eq!(log.finalized_hr, None);
+        }
+
+        // Release last ref WITHOUT explicit Finalize(): MF_READWRITE_ENABLE_AUTOFINALIZE must
+        // finalize the WAVE headers, flush the stream, fire OnFinalize(S_OK), and release all refs.
+        cb_log.lock().unwrap().writer_ptr = 0;
+        com_call_release(sw);
+
+        assert_eq!(cb_log.lock().unwrap().finalized_hr, Some(S_OK));
+        assert_eq!(bs_live.load(Ordering::Acquire), 0);
+        assert_eq!(cb_live.load(Ordering::Acquire), 0);
+        assert_eq!(d3d_live.load(Ordering::Acquire), 0);
+
+        let st = bs_state.lock().unwrap();
+        assert!(st.flushed);
+        assert_eq!(&st.data[0..4], b"RIFF");
+        assert_eq!(
+            u32::from_le_bytes(st.data[40..44].try_into().unwrap()) as usize,
+            pcm.len()
+        );
+    }
+}
