@@ -6480,3 +6480,1667 @@ fn media_session_reentrant_stop_from_on_clock_start_suppresses_started_event() {
         }
     }
 }
+
+// ============================================================================
+// Wine 11.23 Port Tests: IMFSourceReader/Ex, IMFTopoLoader, EVR Sink & GetService
+// ============================================================================
+
+/// Helper mock MFT that buffers `delay_frames` frames before emitting, records every
+/// `ProcessMessage` received, and optionally signals `MF_E_TRANSFORM_STREAM_CHANGE` once.
+#[repr(C)]
+struct DelayMockMft {
+    vtbl: *const usize,
+    refs: AtomicU32,
+    state: Mutex<DelayMockMftState>,
+}
+
+struct DelayMockMftState {
+    in_mt: usize,
+    out_mt: usize,
+    avail_out_mt: usize,
+    delay_frames: usize,
+    draining: bool,
+    trigger_stream_change_once: bool,
+    queue: VecDeque<usize>, // AddRef'd IMFSample*
+    messages: Vec<u32>,
+}
+
+impl Drop for DelayMockMftState {
+    fn drop(&mut self) {
+        unsafe {
+            for s in self.queue.drain(..) {
+                if s != 0 {
+                    com_call_release(s as *mut c_void);
+                }
+            }
+            for p in [
+                std::mem::replace(&mut self.in_mt, 0),
+                std::mem::replace(&mut self.out_mt, 0),
+                std::mem::replace(&mut self.avail_out_mt, 0),
+            ] {
+                if p != 0 {
+                    com_call_release(p as *mut c_void);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn create_delay_mock_mft(
+    avail_out_mt: *mut c_void,
+    delay_frames: usize,
+    trigger_stream_change_once: bool,
+) -> *mut DelayMockMft {
+    use super::source_reader::{
+        IID_IMFTransform, MftOutputDataBuffer, MftOutputStreamInfo,
+        MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_E_TRANSFORM_TYPE_NOT_SET,
+    };
+    use crate::misc::mfplat::MF_E_NO_MORE_TYPES;
+
+    unsafe extern "win64" fn mft_qi(
+        this: usize,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        write_null_out(ppv);
+        let g = read_guid(riid).unwrap();
+        if g == IID_IUnknown || g == IID_IMFTransform {
+            (&*(this as *const DelayMockMft))
+                .refs
+                .fetch_add(1, Ordering::AcqRel);
+            std::ptr::write_unaligned(ppv, this as *mut c_void);
+            return S_OK;
+        }
+        E_NOINTERFACE
+    }
+    unsafe extern "win64" fn mft_add_ref(this: usize) -> u32 {
+        (&*(this as *const DelayMockMft))
+            .refs
+            .fetch_add(1, Ordering::AcqRel)
+            + 1
+    }
+    unsafe extern "win64" fn mft_release(this: usize) -> u32 {
+        let m = &*(this as *const DelayMockMft);
+        let prev = m.refs.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            drop(Box::from_raw(this as *mut DelayMockMft));
+            0
+        } else {
+            prev.saturating_sub(1)
+        }
+    }
+    unsafe extern "win64" fn mft_limits(
+        _this: usize,
+        a: *mut u32,
+        b: *mut u32,
+        c: *mut u32,
+        d: *mut u32,
+    ) -> HRESULT {
+        *a = 1;
+        *b = 1;
+        *c = 1;
+        *d = 1;
+        S_OK
+    }
+    unsafe extern "win64" fn mft_count(_this: usize, i: *mut u32, o: *mut u32) -> HRESULT {
+        *i = 1;
+        *o = 1;
+        S_OK
+    }
+    unsafe extern "win64" fn mft_ids(
+        _this: usize,
+        _is: u32,
+        i: *mut u32,
+        _os: u32,
+        o: *mut u32,
+    ) -> HRESULT {
+        *i = 0;
+        *o = 0;
+        S_OK
+    }
+    unsafe extern "win64" fn mft_in_info(_this: usize, _id: u32, p: *mut u8) -> HRESULT {
+        std::ptr::write_bytes(p, 0, 24);
+        S_OK
+    }
+    unsafe extern "win64" fn mft_out_info(
+        _this: usize,
+        _id: u32,
+        info: *mut MftOutputStreamInfo,
+    ) -> HRESULT {
+        std::ptr::write_unaligned(
+            info,
+            MftOutputStreamInfo {
+                dw_flags: MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+                cb_size: 0,
+                cb_alignment: 0,
+            },
+        );
+        S_OK
+    }
+    unsafe extern "win64" fn mft_no_attrs(_this: usize, pp: *mut *mut c_void) -> HRESULT {
+        write_null_out(pp);
+        crate::types::E_NOTIMPL
+    }
+    unsafe extern "win64" fn mft_no_sattrs(
+        _this: usize,
+        _id: u32,
+        pp: *mut *mut c_void,
+    ) -> HRESULT {
+        write_null_out(pp);
+        crate::types::E_NOTIMPL
+    }
+    unsafe extern "win64" fn mft_notimpl1(_this: usize, _a: u32) -> HRESULT {
+        crate::types::E_NOTIMPL
+    }
+    unsafe extern "win64" fn mft_notimpl2(_this: usize, _a: u32, _b: *mut u32) -> HRESULT {
+        crate::types::E_NOTIMPL
+    }
+    unsafe extern "win64" fn mft_in_avail(
+        _this: usize,
+        _id: u32,
+        _idx: u32,
+        pp: *mut *mut c_void,
+    ) -> HRESULT {
+        write_null_out(pp);
+        MF_E_NO_MORE_TYPES
+    }
+    unsafe extern "win64" fn mft_out_avail(
+        this: usize,
+        _id: u32,
+        idx: u32,
+        pp: *mut *mut c_void,
+    ) -> HRESULT {
+        write_null_out(pp);
+        if idx > 0 {
+            return MF_E_NO_MORE_TYPES;
+        }
+        let m = &*(this as *const DelayMockMft);
+        let st = m.state.lock().unwrap();
+        let src = if st.avail_out_mt != 0 {
+            st.avail_out_mt
+        } else if st.out_mt != 0 {
+            st.out_mt
+        } else {
+            st.in_mt
+        };
+        if src == 0 {
+            return MF_E_NO_MORE_TYPES;
+        }
+        let mut cloned: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut cloned), S_OK);
+        let _ = com_call_slot(src as *mut c_void, 32, cloned as usize as u64, 0, 0);
+        *pp = cloned;
+        S_OK
+    }
+    unsafe extern "win64" fn mft_set_in(
+        this: usize,
+        _id: u32,
+        mt: *mut c_void,
+        flags: u32,
+    ) -> HRESULT {
+        if (flags & 1) != 0 {
+            return S_OK;
+        }
+        let m = &*(this as *const DelayMockMft);
+        let old = {
+            let mut st = m.state.lock().unwrap();
+            if !mt.is_null() {
+                com_call_add_ref(mt);
+            }
+            std::mem::replace(&mut st.in_mt, mt as usize)
+        };
+        if old != 0 {
+            com_call_release(old as *mut c_void);
+        }
+        S_OK
+    }
+    unsafe extern "win64" fn mft_set_out(
+        this: usize,
+        _id: u32,
+        mt: *mut c_void,
+        flags: u32,
+    ) -> HRESULT {
+        if (flags & 1) != 0 {
+            return S_OK;
+        }
+        let m = &*(this as *const DelayMockMft);
+        let old = {
+            let mut st = m.state.lock().unwrap();
+            if !mt.is_null() {
+                com_call_add_ref(mt);
+            }
+            std::mem::replace(&mut st.out_mt, mt as usize)
+        };
+        if old != 0 {
+            com_call_release(old as *mut c_void);
+        }
+        S_OK
+    }
+    unsafe extern "win64" fn mft_get_in(
+        this: usize,
+        _id: u32,
+        pp: *mut *mut c_void,
+    ) -> HRESULT {
+        write_null_out(pp);
+        let m = &*(this as *const DelayMockMft);
+        let st = m.state.lock().unwrap();
+        if st.in_mt == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        com_call_add_ref(st.in_mt as *mut c_void);
+        *pp = st.in_mt as *mut c_void;
+        S_OK
+    }
+    unsafe extern "win64" fn mft_get_out(
+        this: usize,
+        _id: u32,
+        pp: *mut *mut c_void,
+    ) -> HRESULT {
+        write_null_out(pp);
+        let m = &*(this as *const DelayMockMft);
+        let st = m.state.lock().unwrap();
+        if st.out_mt == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        com_call_add_ref(st.out_mt as *mut c_void);
+        *pp = st.out_mt as *mut c_void;
+        S_OK
+    }
+    unsafe extern "win64" fn mft_status(_this: usize, _id: u32, f: *mut u32) -> HRESULT {
+        *f = 1;
+        S_OK
+    }
+    unsafe extern "win64" fn mft_out_status(_this: usize, f: *mut u32) -> HRESULT {
+        *f = 1;
+        S_OK
+    }
+    unsafe extern "win64" fn mft_bounds(_this: usize, _a: i64, _b: i64) -> HRESULT {
+        crate::types::E_NOTIMPL
+    }
+    unsafe extern "win64" fn mft_proc_ev(_this: usize, _id: u32, _ev: *mut c_void) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "win64" fn mft_proc_msg(this: usize, msg: u32, _param: usize) -> HRESULT {
+        let m = &*(this as *const DelayMockMft);
+        let mut st = m.state.lock().unwrap();
+        st.messages.push(msg);
+        if msg == MFT_MESSAGE_COMMAND_DRAIN {
+            st.draining = true;
+        } else if msg == MFT_MESSAGE_COMMAND_FLUSH {
+            st.draining = false;
+            for s in st.queue.drain(..) {
+                com_call_release(s as *mut c_void);
+            }
+        }
+        S_OK
+    }
+    unsafe extern "win64" fn mft_proc_in(
+        this: usize,
+        _id: u32,
+        sample: *mut c_void,
+        _flags: u32,
+    ) -> HRESULT {
+        let m = &*(this as *const DelayMockMft);
+        com_call_add_ref(sample);
+        let mut st = m.state.lock().unwrap();
+        st.draining = false;
+        st.queue.push_back(sample as usize);
+        S_OK
+    }
+    unsafe extern "win64" fn mft_proc_out(
+        this: usize,
+        _flags: u32,
+        _count: u32,
+        bufs: *mut MftOutputDataBuffer,
+        status: *mut u32,
+    ) -> HRESULT {
+        *status = 0;
+        let m = &*(this as *const DelayMockMft);
+        let mut st = m.state.lock().unwrap();
+        let ready = if st.draining {
+            !st.queue.is_empty()
+        } else {
+            st.queue.len() > st.delay_frames
+        };
+        if !ready {
+            return MF_E_TRANSFORM_NEED_MORE_INPUT;
+        }
+        if st.trigger_stream_change_once {
+            st.trigger_stream_change_once = false;
+            return MF_E_TRANSFORM_STREAM_CHANGE;
+        }
+        let sample = st.queue.pop_front().unwrap();
+        let mut b = std::ptr::read_unaligned(bufs);
+        b.p_sample = sample as *mut c_void;
+        b.dw_status = 0;
+        b.p_events = std::ptr::null_mut();
+        std::ptr::write_unaligned(bufs, b);
+        S_OK
+    }
+
+    static MFT_VTBL: OnceLock<[usize; 26]> = OnceLock::new();
+    let vtbl = MFT_VTBL.get_or_init(|| {
+        register_vtable([
+            mft_qi as *const () as usize,
+            mft_add_ref as *const () as usize,
+            mft_release as *const () as usize,
+            mft_limits as *const () as usize,
+            mft_count as *const () as usize,
+            mft_ids as *const () as usize,
+            mft_in_info as *const () as usize,
+            mft_out_info as *const () as usize,
+            mft_no_attrs as *const () as usize,
+            mft_no_sattrs as *const () as usize,
+            mft_no_sattrs as *const () as usize,
+            mft_notimpl1 as *const () as usize,
+            mft_notimpl2 as *const () as usize,
+            mft_in_avail as *const () as usize,
+            mft_out_avail as *const () as usize,
+            mft_set_in as *const () as usize,
+            mft_set_out as *const () as usize,
+            mft_get_in as *const () as usize,
+            mft_get_out as *const () as usize,
+            mft_status as *const () as usize,
+            mft_out_status as *const () as usize,
+            mft_bounds as *const () as usize,
+            mft_proc_ev as *const () as usize,
+            mft_proc_msg as *const () as usize,
+            mft_proc_in as *const () as usize,
+            mft_proc_out as *const () as usize,
+        ])
+    });
+
+    if !avail_out_mt.is_null() {
+        com_call_add_ref(avail_out_mt);
+    }
+    Box::into_raw(Box::new(DelayMockMft {
+        vtbl: vtbl.as_ptr(),
+        refs: AtomicU32::new(1),
+        state: Mutex::new(DelayMockMftState {
+            in_mt: 0,
+            out_mt: 0,
+            avail_out_mt: avail_out_mt as usize,
+            delay_frames,
+            draining: false,
+            trigger_stream_change_once,
+            queue: VecDeque::new(),
+            messages: Vec::new(),
+        }),
+    }))
+}
+
+/// Multi-stream mock `IMFMediaSource` + `IMFMediaStream` supporting `Start`, seek (`MFMEDIASOURCE_CAN_SEEK`),
+/// `MEStreamTick`, `MEStreamFormatChanged`, `MEBufferingStarted`, and re-seeding post-seek samples.
+enum MockStreamEvent {
+    Sample(usize),      // AddRef'd IMFSample*
+    Tick(i64),          // MEStreamTick with VT_I8 timestamp
+    FormatChange(usize), // AddRef'd IMFMediaType*
+}
+
+struct MockReaderStreamState {
+    sd: usize,
+    eq: usize,
+    source: usize,
+    events: VecDeque<MockStreamEvent>,
+    post_seek_events: VecDeque<MockStreamEvent>,
+}
+
+impl Drop for MockReaderStreamState {
+    fn drop(&mut self) {
+        unsafe {
+            for ev in self.events.drain(..).chain(self.post_seek_events.drain(..)) {
+                match ev {
+                    MockStreamEvent::Sample(p) | MockStreamEvent::FormatChange(p) if p != 0 => {
+                        com_call_release(p as *mut c_void);
+                    }
+                    _ => {}
+                }
+            }
+            if self.eq != 0 {
+                let _ = com_call_slot(self.eq as *mut c_void, 9, 0, 0, 0);
+                com_call_release(self.eq as *mut c_void);
+            }
+            if self.sd != 0 {
+                com_call_release(self.sd as *mut c_void);
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct MockReaderStream {
+    vtbl: *const usize,
+    refs: AtomicU32,
+    state: Mutex<MockReaderStreamState>,
+}
+
+struct MockReaderSourceState {
+    pd: usize,
+    eq: usize,
+    started_once: bool,
+    caps: u32,
+    streams: Vec<usize>, // AddRef'd MockReaderStream*
+}
+
+impl Drop for MockReaderSourceState {
+    fn drop(&mut self) {
+        unsafe {
+            for s in self.streams.drain(..) {
+                if s != 0 {
+                    com_call_release(s as *mut c_void);
+                }
+            }
+            if self.eq != 0 {
+                let _ = com_call_slot(self.eq as *mut c_void, 9, 0, 0, 0);
+                com_call_release(self.eq as *mut c_void);
+            }
+            if self.pd != 0 {
+                com_call_release(self.pd as *mut c_void);
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct MockReaderSource {
+    vtbl: *const usize,
+    refs: AtomicU32,
+    state: Mutex<MockReaderSourceState>,
+}
+
+unsafe fn queue_eq_var(eq: usize, met: u32, pv: *const u8) {
+    let g = Guid::ZERO;
+    // IMFMediaEventQueue::QueueEventParamVar = slot 7
+    let _ = com_call_slot_raw(
+        eq as *mut c_void,
+        7,
+        &[met as u64, (&g as *const Guid) as u64, S_OK as u32 as u64, pv as u64],
+    );
+}
+
+unsafe fn queue_eq_unk(eq: usize, met: u32, unk: *mut c_void) {
+    let g = Guid::ZERO;
+    // IMFMediaEventQueue::QueueEventParamUnk = slot 8
+    let _ = com_call_slot_raw(
+        eq as *mut c_void,
+        8,
+        &[met as u64, (&g as *const Guid) as u64, S_OK as u32 as u64, unk as usize as u64],
+    );
+}
+
+unsafe fn create_mock_reader_source(
+    stream_defs: Vec<(u32, *mut c_void, Vec<MockStreamEvent>, Vec<MockStreamEvent>)>,
+    caps: u32,
+) -> *mut MockReaderSource {
+    use super::source_reader::{
+        ME_SOURCE_SEEKED, ME_SOURCE_STARTED, ME_STREAM_FORMAT_CHANGED, ME_STREAM_SEEKED,
+        ME_STREAM_STARTED, ME_STREAM_TICK,
+    };
+
+    unsafe extern "win64" fn ms_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+        write_null_out(ppv);
+        let g = read_guid(riid).unwrap();
+        if g == IID_IUnknown || g == IID_IMFMediaEventGenerator || g == IID_IMFMediaStream {
+            (&*(this as *const MockReaderStream)).refs.fetch_add(1, Ordering::AcqRel);
+            *ppv = this as *mut c_void;
+            return S_OK;
+        }
+        E_NOINTERFACE
+    }
+    unsafe extern "win64" fn ms_add(this: usize) -> u32 {
+        (&*(this as *const MockReaderStream)).refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    unsafe extern "win64" fn ms_rel(this: usize) -> u32 {
+        let s = &*(this as *const MockReaderStream);
+        let p = s.refs.fetch_sub(1, Ordering::Release);
+        if p == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            drop(Box::from_raw(this as *mut MockReaderStream));
+            0
+        } else {
+            p.saturating_sub(1)
+        }
+    }
+    unsafe extern "win64" fn ms_get_ev(this: usize, f: u32, pp: *mut *mut c_void) -> HRESULT {
+        let eq = (&*(this as *const MockReaderStream)).state.lock().unwrap().eq;
+        com_call_slot(eq as *mut c_void, 3, f as u64, pp as u64, 0)
+    }
+    unsafe extern "win64" fn ms_begin(this: usize, cb: *mut c_void, st: *mut c_void) -> HRESULT {
+        let eq = (&*(this as *const MockReaderStream)).state.lock().unwrap().eq;
+        com_call_slot(eq as *mut c_void, 4, cb as u64, st as u64, 0)
+    }
+    unsafe extern "win64" fn ms_end(this: usize, ar: *mut c_void, pp: *mut *mut c_void) -> HRESULT {
+        let eq = (&*(this as *const MockReaderStream)).state.lock().unwrap().eq;
+        com_call_slot(eq as *mut c_void, 5, ar as u64, pp as u64, 0)
+    }
+    unsafe extern "win64" fn ms_queue(this: usize, met: u32, ext: *const Guid, hr: HRESULT, pv: *const u8) -> HRESULT {
+        let eq = (&*(this as *const MockReaderStream)).state.lock().unwrap().eq;
+        com_call_slot_raw(eq as *mut c_void, 7, &[met as u64, ext as u64, hr as u32 as u64, pv as u64]).unwrap() as u32 as HRESULT
+    }
+    unsafe extern "win64" fn ms_get_src(this: usize, pp: *mut *mut c_void) -> HRESULT {
+        let src = (&*(this as *const MockReaderStream)).state.lock().unwrap().source;
+        com_call_add_ref(src as *mut c_void);
+        *pp = src as *mut c_void;
+        S_OK
+    }
+    unsafe extern "win64" fn ms_get_sd(this: usize, pp: *mut *mut c_void) -> HRESULT {
+        let sd = (&*(this as *const MockReaderStream)).state.lock().unwrap().sd;
+        com_call_add_ref(sd as *mut c_void);
+        *pp = sd as *mut c_void;
+        S_OK
+    }
+    unsafe extern "win64" fn ms_req_sample(this: usize, _tok: *mut c_void) -> HRESULT {
+        let (eq, next) = {
+            let mut st = (&*(this as *const MockReaderStream)).state.lock().unwrap();
+            (st.eq, st.events.pop_front())
+        };
+        match next {
+            Some(MockStreamEvent::Sample(sample)) => {
+                queue_eq_unk(eq, ME_MEDIA_SAMPLE, sample as *mut c_void);
+                com_call_release(sample as *mut c_void);
+            }
+            Some(MockStreamEvent::Tick(ts)) => {
+                let mut pv = [0u8; 24];
+                pv[0..2].copy_from_slice(&20u16.to_le_bytes()); // VT_I8
+                pv[8..16].copy_from_slice(&ts.to_le_bytes());
+                queue_eq_var(eq, ME_STREAM_TICK, pv.as_ptr());
+            }
+            Some(MockStreamEvent::FormatChange(mt)) => {
+                queue_eq_unk(eq, ME_STREAM_FORMAT_CHANGED, mt as *mut c_void);
+                com_call_release(mt as *mut c_void);
+                // Immediately deliver next sample or EOS right after format change event!
+                return ms_req_sample(this, std::ptr::null_mut());
+            }
+            None => {
+                queue_eq_var(eq, ME_END_OF_STREAM, std::ptr::null());
+            }
+        }
+        S_OK
+    }
+    static MS_VTBL: OnceLock<[usize; 10]> = OnceLock::new();
+    let ms_vtbl = MS_VTBL.get_or_init(|| {
+        register_vtable([
+            ms_qi as *const () as usize,
+            ms_add as *const () as usize,
+            ms_rel as *const () as usize,
+            ms_get_ev as *const () as usize,
+            ms_begin as *const () as usize,
+            ms_end as *const () as usize,
+            ms_queue as *const () as usize,
+            ms_get_src as *const () as usize,
+            ms_get_sd as *const () as usize,
+            ms_req_sample as *const () as usize,
+        ])
+    });
+
+    unsafe extern "win64" fn src_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+        write_null_out(ppv);
+        let g = read_guid(riid).unwrap();
+        if g == IID_IUnknown || g == IID_IMFMediaEventGenerator || g == IID_IMFMediaSource {
+            (&*(this as *const MockReaderSource)).refs.fetch_add(1, Ordering::AcqRel);
+            *ppv = this as *mut c_void;
+            return S_OK;
+        }
+        E_NOINTERFACE
+    }
+    unsafe extern "win64" fn src_add(this: usize) -> u32 {
+        (&*(this as *const MockReaderSource)).refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    unsafe extern "win64" fn src_rel(this: usize) -> u32 {
+        let s = &*(this as *const MockReaderSource);
+        let p = s.refs.fetch_sub(1, Ordering::Release);
+        if p == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            drop(Box::from_raw(this as *mut MockReaderSource));
+            0
+        } else {
+            p.saturating_sub(1)
+        }
+    }
+    unsafe extern "win64" fn src_get_ev(this: usize, f: u32, pp: *mut *mut c_void) -> HRESULT {
+        let eq = (&*(this as *const MockReaderSource)).state.lock().unwrap().eq;
+        com_call_slot(eq as *mut c_void, 3, f as u64, pp as u64, 0)
+    }
+    unsafe extern "win64" fn src_begin(this: usize, cb: *mut c_void, st: *mut c_void) -> HRESULT {
+        let eq = (&*(this as *const MockReaderSource)).state.lock().unwrap().eq;
+        com_call_slot(eq as *mut c_void, 4, cb as u64, st as u64, 0)
+    }
+    unsafe extern "win64" fn src_end(this: usize, ar: *mut c_void, pp: *mut *mut c_void) -> HRESULT {
+        let eq = (&*(this as *const MockReaderSource)).state.lock().unwrap().eq;
+        com_call_slot(eq as *mut c_void, 5, ar as u64, pp as u64, 0)
+    }
+    unsafe extern "win64" fn src_queue(this: usize, met: u32, ext: *const Guid, hr: HRESULT, pv: *const u8) -> HRESULT {
+        let eq = (&*(this as *const MockReaderSource)).state.lock().unwrap().eq;
+        com_call_slot_raw(eq as *mut c_void, 7, &[met as u64, ext as u64, hr as u32 as u64, pv as u64]).unwrap() as u32 as HRESULT
+    }
+    unsafe extern "win64" fn src_caps(this: usize, out: *mut u32) -> HRESULT {
+        *out = (&*(this as *const MockReaderSource)).state.lock().unwrap().caps;
+        S_OK
+    }
+    unsafe extern "win64" fn src_create_pd(this: usize, pp: *mut *mut c_void) -> HRESULT {
+        let pd = (&*(this as *const MockReaderSource)).state.lock().unwrap().pd;
+        // Clone PD so reader owns an independent copy
+        com_call_slot(pd as *mut c_void, 37, pp as u64, 0, 0)
+    }
+    unsafe extern "win64" fn src_start(
+        this: usize,
+        _pd: *mut c_void,
+        _fmt: *const Guid,
+        pos: *const u8,
+    ) -> HRESULT {
+        let (eq, streams, is_seek) = {
+            let mut st = (&*(this as *const MockReaderSource)).state.lock().unwrap();
+            let vt = if pos.is_null() { 0 } else { u16::from_le_bytes([*pos, *pos.add(1)]) };
+            let is_seek = st.started_once && vt != 0;
+            st.started_once = true;
+            (st.eq, st.streams.clone(), is_seek)
+        };
+
+        if !is_seek {
+            for &s in &streams {
+                queue_eq_unk(eq, ME_NEW_STREAM, s as *mut c_void);
+            }
+            queue_eq_var(eq, ME_SOURCE_STARTED, std::ptr::null());
+            for &s in &streams {
+                let seq = (&*(s as *const MockReaderStream)).state.lock().unwrap().eq;
+                queue_eq_var(seq, ME_STREAM_STARTED, std::ptr::null());
+            }
+        } else {
+            // Re-seed stream events with post-seek events!
+            for &s in &streams {
+                let seq = {
+                    let mut sst = (&*(s as *const MockReaderStream)).state.lock().unwrap();
+                    let next_evs = std::mem::take(&mut sst.post_seek_events);
+                    sst.events = next_evs;
+                    sst.eq
+                };
+                queue_eq_var(seq, ME_STREAM_SEEKED, std::ptr::null());
+            }
+            queue_eq_var(eq, ME_SOURCE_SEEKED, std::ptr::null());
+        }
+        S_OK
+    }
+    unsafe extern "win64" fn src_stop(this: usize) -> HRESULT {
+        let (eq, streams) = {
+            let st = (&*(this as *const MockReaderSource)).state.lock().unwrap();
+            (st.eq, st.streams.clone())
+        };
+        queue_eq_var(eq, ME_SOURCE_STOPPED, std::ptr::null());
+        for s in streams {
+            let seq = (&*(s as *const MockReaderStream)).state.lock().unwrap().eq;
+            queue_eq_var(seq, ME_STREAM_STOPPED, std::ptr::null());
+        }
+        S_OK
+    }
+    unsafe extern "win64" fn src_pause(_this: usize) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "win64" fn src_shutdown(_this: usize) -> HRESULT {
+        S_OK
+    }
+    static SRC_VTBL: OnceLock<[usize; 13]> = OnceLock::new();
+    let src_vtbl = SRC_VTBL.get_or_init(|| {
+        register_vtable([
+            src_qi as *const () as usize,
+            src_add as *const () as usize,
+            src_rel as *const () as usize,
+            src_get_ev as *const () as usize,
+            src_begin as *const () as usize,
+            src_end as *const () as usize,
+            src_queue as *const () as usize,
+            src_caps as *const () as usize,
+            src_create_pd as *const () as usize,
+            src_start as *const () as usize,
+            src_stop as *const () as usize,
+            src_pause as *const () as usize,
+            src_shutdown as *const () as usize,
+        ])
+    });
+
+    let mut sds = Vec::new();
+    let mut stream_objs = Vec::new();
+    for (id, mt, evs, seek_evs) in stream_defs {
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateStreamDescriptor(id, 1, &mt, &mut sd), S_OK);
+        // Set current type on handler
+        let mut handler: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sd, 34, (&mut handler as *mut *mut c_void) as u64, 0, 0), S_OK);
+        assert_eq!(com_call_slot(handler, 6, mt as usize as u64, 0, 0), S_OK);
+        com_call_release(handler);
+
+        let mut seq: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateEventQueue(&mut seq), S_OK);
+        com_call_add_ref(sd);
+        let stream = Box::into_raw(Box::new(MockReaderStream {
+            vtbl: ms_vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
+            state: Mutex::new(MockReaderStreamState {
+                sd: sd as usize,
+                eq: seq as usize,
+                source: 0,
+                events: evs.into(),
+                post_seek_events: seek_evs.into(),
+            }),
+        }));
+        sds.push(sd);
+        stream_objs.push(stream as usize);
+    }
+
+    let mut pd: *mut c_void = std::ptr::null_mut();
+    assert_eq!(
+        MFCreatePresentationDescriptor(sds.len() as u32, sds.as_mut_ptr(), &mut pd),
+        S_OK
+    );
+    for (i, sd) in sds.into_iter().enumerate() {
+        assert_eq!(com_call_slot(pd, 35, i as u64, 0, 0), S_OK); // SelectStream
+        com_call_release(sd);
+    }
+
+    let mut src_eq: *mut c_void = std::ptr::null_mut();
+    assert_eq!(MFCreateEventQueue(&mut src_eq), S_OK);
+    let src = Box::into_raw(Box::new(MockReaderSource {
+        vtbl: src_vtbl.as_ptr(),
+        refs: AtomicU32::new(1),
+        state: Mutex::new(MockReaderSourceState {
+            pd: pd as usize,
+            eq: src_eq as usize,
+            started_once: false,
+            caps,
+            streams: stream_objs.clone(),
+        }),
+    }));
+    for s in stream_objs {
+        (&*(s as *const MockReaderStream)).state.lock().unwrap().source = src as usize;
+    }
+    src
+}
+
+#[test]
+fn source_reader_stream_selection_eos_mft_drain_flush_seek_and_events() {
+    use super::source_reader::*;
+    use crate::misc::mfplat::format_helpers::{
+        MF_AUDIO_FORMAT_PCM, MF_MEDIA_TYPE_AUDIO, MF_MEDIA_TYPE_VIDEO, MF_VIDEO_FORMAT_NV12,
+        MF_VIDEO_FORMAT_RGB32,
+    };
+    use crate::types::{BOOL, FALSE, TRUE};
+
+    unsafe {
+        // Build video + audio media types
+        let make_mt = |major: &Guid, sub: &Guid| -> *mut c_void {
+            let mut mt: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+            assert_eq!(com_call_slot(mt, 24, (&MF_MT_MAJOR_TYPE as *const Guid) as u64, (major as *const Guid) as u64, 0), S_OK);
+            assert_eq!(com_call_slot(mt, 24, (&MF_MT_SUBTYPE as *const Guid) as u64, (sub as *const Guid) as u64, 0), S_OK);
+            mt
+        };
+        let vid_mt = make_mt(&MF_MEDIA_TYPE_VIDEO, &MF_VIDEO_FORMAT_NV12);
+        let vid_rgb_mt = make_mt(&MF_MEDIA_TYPE_VIDEO, &MF_VIDEO_FORMAT_RGB32);
+        let aud_mt = make_mt(&MF_MEDIA_TYPE_AUDIO, &MF_AUDIO_FORMAT_PCM);
+
+        // Video stream: 3 frames + format change + 2 post-seek frames
+        // Audio stream: tick at 25 + 2 samples
+        let vid_events = vec![
+            MockStreamEvent::Sample(make_sample_with_bytes(&[1], 0, 100, 10) as usize),
+            MockStreamEvent::Sample(make_sample_with_bytes(&[2], 0, 200, 10) as usize),
+            MockStreamEvent::Sample(make_sample_with_bytes(&[3], 0, 300, 10) as usize),
+        ];
+        let vid_seek_events = vec![
+            MockStreamEvent::FormatChange({
+                com_call_add_ref(vid_mt);
+                vid_mt as usize
+            }),
+            MockStreamEvent::Sample(make_sample_with_bytes(&[9], 0, 500, 10) as usize),
+        ];
+        let aud_events = vec![
+            MockStreamEvent::Tick(25),
+            MockStreamEvent::Sample(make_sample_with_bytes(&[0xA1], 0, 50, 10) as usize),
+            MockStreamEvent::Sample(make_sample_with_bytes(&[0xA2], 0, 250, 10) as usize),
+        ];
+
+        let src = create_mock_reader_source(
+            vec![
+                (10, vid_mt, vid_events, vid_seek_events),
+                (20, aud_mt, aud_events, vec![]),
+            ],
+            MFMEDIASOURCE_CAN_SEEK,
+        );
+
+        let mut reader: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_source_reader_from_media_source(
+                src as *mut c_void,
+                std::ptr::null_mut(),
+                &mut reader,
+            ),
+            S_OK
+        );
+        let mut reader_ex: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_qi(reader, &IID_IMFSourceReaderEx, &mut reader_ex), S_OK);
+
+        let get_sel: unsafe extern "win64" fn(*mut c_void, u32, *mut BOOL) -> HRESULT = vslot(reader_ex, 3);
+        let set_sel: unsafe extern "win64" fn(*mut c_void, u32, BOOL) -> HRESULT = vslot(reader_ex, 4);
+        let get_native: unsafe extern "win64" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HRESULT = vslot(reader_ex, 5);
+        let get_cur: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT = vslot(reader_ex, 6);
+        let set_pos: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT = vslot(reader_ex, 8);
+        let read_sample: unsafe extern "win64" fn(*mut c_void, u32, u32, *mut u32, *mut u32, *mut i64, *mut *mut c_void) -> HRESULT =
+            vslot(reader_ex, 9);
+        let flush: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(reader_ex, 10);
+        let get_pres_attr: unsafe extern "win64" fn(*mut c_void, u32, *const Guid, *mut u8) -> HRESULT = vslot(reader_ex, 12);
+        let add_xform: unsafe extern "win64" fn(*mut c_void, u32, *mut c_void) -> HRESULT = vslot(reader_ex, 14);
+        let remove_xforms: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(reader_ex, 15);
+        let get_xform: unsafe extern "win64" fn(*mut c_void, u32, u32, *mut Guid, *mut *mut c_void) -> HRESULT =
+            vslot(reader_ex, 16);
+
+        // 1. Stream selection & invalid index checks
+        let mut sel = FALSE;
+        assert_eq!(get_sel(reader_ex, MF_SOURCE_READER_FIRST_VIDEO_STREAM, &mut sel), S_OK);
+        assert_eq!(sel, TRUE);
+        assert_eq!(get_sel(reader_ex, MF_SOURCE_READER_FIRST_AUDIO_STREAM, &mut sel), S_OK);
+        assert_eq!(sel, TRUE);
+        assert_eq!(get_sel(reader_ex, 99, &mut sel), MF_E_INVALIDSTREAMNUMBER);
+
+        // Deselect all -> ANY_STREAM returns MF_E_MEDIA_SOURCE_NO_STREAMS_SELECTED,
+        // and specific deselected stream returns MF_E_INVALIDREQUEST!
+        assert_eq!(set_sel(reader_ex, MF_SOURCE_READER_ALL_STREAMS, FALSE), S_OK);
+        let (mut actual, mut sflags, mut ts) = (0u32, 0u32, 0i64);
+        let mut samp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            read_sample(reader_ex, MF_SOURCE_READER_ANY_STREAM, 0, &mut actual, &mut sflags, &mut ts, &mut samp),
+            MF_E_MEDIA_SOURCE_NO_STREAMS_SELECTED
+        );
+        assert_eq!(
+            read_sample(reader_ex, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &mut actual, &mut sflags, &mut ts, &mut samp),
+            MF_E_INVALIDREQUEST
+        );
+        assert_eq!(set_sel(reader_ex, MF_SOURCE_READER_ALL_STREAMS, TRUE), S_OK);
+
+        // Verify GetPresentationAttribute(MEDIASOURCE, CHARACTERISTICS) returns VT_UI4 == CAN_SEEK
+        let mut pv_caps = [0u8; 24];
+        assert_eq!(
+            get_pres_attr(
+                reader_ex,
+                MF_SOURCE_READER_MEDIASOURCE,
+                &MF_SOURCE_READER_MEDIASOURCE_CHARACTERISTICS,
+                pv_caps.as_mut_ptr(),
+            ),
+            S_OK
+        );
+        assert_eq!(u16::from_le_bytes([pv_caps[0], pv_caps[1]]), 19); // VT_UI4
+        assert_eq!(u32::from_le_bytes(pv_caps[8..12].try_into().unwrap()), MFMEDIASOURCE_CAN_SEEK);
+
+        // Verify GetNativeMediaType(CURRENT_TYPE_INDEX)
+        let mut nat_mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            get_native(reader_ex, MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_CURRENT_TYPE_INDEX, &mut nat_mt),
+            S_OK
+        );
+        com_call_release(nat_mt);
+
+        // 2. Attach 2-frame buffering MFT (with stream-change trigger) on video stream!
+        let mft = create_delay_mock_mft(vid_rgb_mt, 2, true);
+        assert_eq!(add_xform(reader_ex, MF_SOURCE_READER_FIRST_VIDEO_STREAM, mft as *mut c_void), S_OK);
+
+        let mut got_mft: *mut c_void = std::ptr::null_mut();
+        let mut got_cat = Guid::ZERO;
+        assert_eq!(
+            get_xform(reader_ex, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &mut got_cat, &mut got_mft),
+            S_OK
+        );
+        assert_eq!(got_mft, mft as *mut c_void);
+        com_call_release(got_mft);
+
+        // Read all 3 video frames: frame 0 arrives after 3 inputs (with CURRENTMEDIATYPECHANGED!),
+        // then source hits EOS, MFT receives NOTIFY_END_OF_STREAM + COMMAND_DRAIN, and buffered
+        // tail frames 1 & 2 MUST be delivered before ENDOFSTREAM!
+        let mut got_vid_ts = Vec::new();
+        let mut saw_mt_changed = false;
+        loop {
+            let mut s: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                read_sample(
+                    reader_ex,
+                    MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                    0,
+                    &mut actual,
+                    &mut sflags,
+                    &mut ts,
+                    &mut s,
+                ),
+                S_OK
+            );
+            assert_eq!(actual, 0);
+            if (sflags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0 {
+                saw_mt_changed = true;
+            }
+            if (sflags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
+                assert!(s.is_null());
+                break;
+            }
+            assert!(!s.is_null());
+            got_vid_ts.push(ts);
+            com_call_release(s);
+        }
+        assert_eq!(
+            got_vid_ts,
+            vec![100, 200, 300],
+            "all 3 frames (including 2 buffered MFT tail frames) must drain before EOS"
+        );
+        assert!(saw_mt_changed, "MF_E_TRANSFORM_STREAM_CHANGE must flag CURRENTMEDIATYPECHANGED");
+        {
+            let msgs = &(*mft).state.lock().unwrap().messages;
+            let eos_pos = msgs.iter().position(|&m| m == MFT_MESSAGE_NOTIFY_END_OF_STREAM);
+            let drain_pos = msgs.iter().position(|&m| m == MFT_MESSAGE_COMMAND_DRAIN);
+            assert!(
+                matches!((eos_pos, drain_pos), (Some(e), Some(d)) if e < d),
+                "expected NOTIFY_END_OF_STREAM before COMMAND_DRAIN, got {:?}",
+                msgs
+            );
+        }
+
+        // Verify current media type reflects MFT output type (RGB32)
+        let mut cur_mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(get_cur(reader_ex, MF_SOURCE_READER_FIRST_VIDEO_STREAM, &mut cur_mt), S_OK);
+        let mut cur_sub = Guid::ZERO;
+        assert_eq!(com_call_slot(cur_mt, 10, (&MF_MT_SUBTYPE as *const Guid) as u64, (&mut cur_sub as *mut Guid) as u64, 0), S_OK);
+        assert_eq!(cur_sub, MF_VIDEO_FORMAT_RGB32);
+        com_call_release(cur_mt);
+
+        // 3. Read audio stream via ANY_STREAM (video is already EOS-drained, so audio wins!):
+        //    First MEStreamTick(25), then samples 50 & 250, then EOS.
+        assert_eq!(
+            read_sample(reader_ex, MF_SOURCE_READER_ANY_STREAM, 0, &mut actual, &mut sflags, &mut ts, &mut samp),
+            S_OK
+        );
+        assert_eq!(actual, 1);
+        assert_eq!(sflags, MF_SOURCE_READERF_STREAMTICK);
+        assert_eq!(ts, 25);
+        assert!(samp.is_null());
+
+        let mut aud_ts = Vec::new();
+        loop {
+            let mut s: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                read_sample(reader_ex, MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, &mut actual, &mut sflags, &mut ts, &mut s),
+                S_OK
+            );
+            if (sflags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
+                break;
+            }
+            aud_ts.push(ts);
+            com_call_release(s);
+        }
+        assert_eq!(aud_ts, vec![50, 250]);
+
+        // 4. Flush + RemoveAllTransformsForStream + SetCurrentPosition -> clears EOS, flushes MFT,
+        //    delivers post-seek sample with NATIVEMEDIATYPECHANGED!
+        assert_eq!(flush(reader_ex, 99), MF_E_INVALIDSTREAMNUMBER);
+        assert_eq!(flush(reader_ex, MF_SOURCE_READER_FIRST_VIDEO_STREAM), S_OK);
+        assert!(
+            (*mft).state.lock().unwrap().messages.contains(&MFT_MESSAGE_COMMAND_FLUSH),
+            "Flush must send MFT_MESSAGE_COMMAND_FLUSH"
+        );
+        assert_eq!(remove_xforms(reader_ex, MF_SOURCE_READER_FIRST_VIDEO_STREAM), S_OK);
+
+        let mut pv_seek = [0u8; 24];
+        pv_seek[0..2].copy_from_slice(&20u16.to_le_bytes()); // VT_I8
+        pv_seek[8..16].copy_from_slice(&500i64.to_le_bytes());
+        assert_eq!(set_pos(reader_ex, &Guid::ZERO, pv_seek.as_ptr()), S_OK);
+
+        let mut post_samp: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            read_sample(
+                reader_ex,
+                MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+                0,
+                &mut actual,
+                &mut sflags,
+                &mut ts,
+                &mut post_samp,
+            ),
+            S_OK
+        );
+        assert_eq!(ts, 500);
+        assert_ne!(
+            sflags & MF_SOURCE_READERF_NATIVEMEDIATYPECHANGED,
+            0,
+            "MEStreamFormatChanged must flag NATIVEMEDIATYPECHANGED"
+        );
+        assert!(!post_samp.is_null());
+        com_call_release(post_samp);
+
+        com_call_release(mft as *mut c_void);
+        com_call_release(reader_ex);
+        com_call_release(reader);
+        com_call_release(src as *mut c_void);
+        com_call_release(vid_mt);
+        com_call_release(vid_rgb_mt);
+        com_call_release(aud_mt);
+    }
+}
+
+#[test]
+fn source_reader_async_callback_eos_drain_flush_and_events() {
+    use super::source_reader::*;
+    use crate::misc::mfplat::format_helpers::{
+        MF_MEDIA_TYPE_VIDEO, MF_VIDEO_FORMAT_NV12, MF_VIDEO_FORMAT_RGB32,
+    };
+    use crate::misc::mfplat::{MFShutdown, MFStartup, MF_VERSION};
+
+    unsafe {
+        assert_eq!(MFStartup(MF_VERSION, 0), S_OK);
+
+        #[derive(Default)]
+        struct AsyncLog {
+            samples: Vec<(HRESULT, u32, u32, i64, bool)>,
+            flushes: Vec<u32>,
+            events: Vec<(u32, u32)>,
+        }
+
+        #[repr(C)]
+        struct TestReaderCb {
+            vtbl: *const usize,
+            refs: AtomicU32,
+            log: Arc<(Mutex<AsyncLog>, Condvar)>,
+        }
+        unsafe extern "win64" fn rcb_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            write_null_out(ppv);
+            let g = read_guid(riid).unwrap();
+            if g == IID_IUnknown || g == IID_IMFSourceReaderCallback {
+                (&*(this as *const TestReaderCb)).refs.fetch_add(1, Ordering::AcqRel);
+                *ppv = this as *mut c_void;
+                return S_OK;
+            }
+            E_NOINTERFACE
+        }
+        unsafe extern "win64" fn rcb_add(this: usize) -> u32 {
+            (&*(this as *const TestReaderCb)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn rcb_rel(this: usize) -> u32 {
+            let c = &*(this as *const TestReaderCb);
+            let p = c.refs.fetch_sub(1, Ordering::Release);
+            if p == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(this as *mut TestReaderCb));
+                0
+            } else {
+                p.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn rcb_on_read(
+            this: usize,
+            hr: HRESULT,
+            idx: u32,
+            flags: u32,
+            ts: i64,
+            sample: *mut c_void,
+        ) -> HRESULT {
+            let c = &*(this as *const TestReaderCb);
+            let (m, cv) = &*c.log;
+            m.lock().unwrap().samples.push((hr, idx, flags, ts, !sample.is_null()));
+            cv.notify_all();
+            S_OK
+        }
+        unsafe extern "win64" fn rcb_on_flush(this: usize, idx: u32) -> HRESULT {
+            let c = &*(this as *const TestReaderCb);
+            let (m, cv) = &*c.log;
+            m.lock().unwrap().flushes.push(idx);
+            cv.notify_all();
+            S_OK
+        }
+        unsafe extern "win64" fn rcb_on_event(this: usize, idx: u32, ev: *mut c_void) -> HRESULT {
+            let mut met = 0u32;
+            let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
+            let c = &*(this as *const TestReaderCb);
+            let (m, cv) = &*c.log;
+            m.lock().unwrap().events.push((idx, met));
+            cv.notify_all();
+            S_OK
+        }
+        static RCB_VTBL: OnceLock<[usize; 6]> = OnceLock::new();
+        let rcb_vtbl = RCB_VTBL.get_or_init(|| {
+            register_vtable([
+                rcb_qi as *const () as usize,
+                rcb_add as *const () as usize,
+                rcb_rel as *const () as usize,
+                rcb_on_read as *const () as usize,
+                rcb_on_flush as *const () as usize,
+                rcb_on_event as *const () as usize,
+            ])
+        });
+
+        let log = Arc::new((Mutex::new(AsyncLog::default()), Condvar::new()));
+        let cb = Box::into_raw(Box::new(TestReaderCb {
+            vtbl: rcb_vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
+            log: Arc::clone(&log),
+        })) as *mut c_void;
+
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        assert_eq!(com_call_slot(mt, 24, (&MF_MT_MAJOR_TYPE as *const Guid) as u64, (&MF_MEDIA_TYPE_VIDEO as *const Guid) as u64, 0), S_OK);
+        assert_eq!(com_call_slot(mt, 24, (&MF_MT_SUBTYPE as *const Guid) as u64, (&MF_VIDEO_FORMAT_NV12 as *const Guid) as u64, 0), S_OK);
+
+        let mut out_mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut out_mt), S_OK);
+        assert_eq!(com_call_slot(out_mt, 24, (&MF_MT_MAJOR_TYPE as *const Guid) as u64, (&MF_MEDIA_TYPE_VIDEO as *const Guid) as u64, 0), S_OK);
+        assert_eq!(com_call_slot(out_mt, 24, (&MF_MT_SUBTYPE as *const Guid) as u64, (&MF_VIDEO_FORMAT_RGB32 as *const Guid) as u64, 0), S_OK);
+
+        let src = create_mock_reader_source(
+            vec![(
+                0,
+                mt,
+                vec![
+                    MockStreamEvent::Sample(make_sample_with_bytes(&[1], 0, 10, 5) as usize),
+                    MockStreamEvent::Sample(make_sample_with_bytes(&[2], 0, 20, 5) as usize),
+                ],
+                vec![],
+            )],
+            MFMEDIASOURCE_CAN_SEEK,
+        );
+
+        let mut attrs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 2), S_OK);
+        assert_eq!(
+            com_call_slot(attrs, 27, (&MF_SOURCE_READER_ASYNC_CALLBACK as *const Guid) as u64, cb as usize as u64, 0),
+            S_OK
+        );
+
+        let mut reader: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_source_reader_from_media_source_ex(
+                src as *mut c_void,
+                attrs,
+                &IID_IMFSourceReaderEx,
+                &mut reader,
+            ),
+            S_OK
+        );
+
+        // Attach a 1-frame delay MFT so async EOS draining is also exercised!
+        let mft = create_delay_mock_mft(out_mt, 1, false);
+        assert_eq!(
+            com_call_slot(reader, 14, MF_SOURCE_READER_FIRST_VIDEO_STREAM as u64, mft as usize as u64, 0),
+            S_OK
+        );
+
+        let read_sample: unsafe extern "win64" fn(*mut c_void, u32, u32, *mut u32, *mut u32, *mut i64, *mut *mut c_void) -> HRESULT =
+            vslot(reader, 9);
+        let flush: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(reader, 10);
+
+        // Async ReadSample rejects non-null output pointers with E_INVALIDARG
+        let mut dummy = 0u32;
+        assert_eq!(
+            read_sample(reader, 0, 0, &mut dummy, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()),
+            E_INVALIDARG
+        );
+
+        // Issue 3 sequential async reads: sample 10, drained tail sample 20, then EOS!
+        for expected_count in 1..=3usize {
+            assert_eq!(
+                read_sample(
+                    reader,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+            let (m, cv) = &*log;
+            let mut g = m.lock().unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.samples.len() < expected_count {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for async OnReadSample #{expected_count}");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+        }
+        {
+            let g = log.0.lock().unwrap();
+            assert_eq!(g.samples.len(), 3);
+            assert_eq!(g.samples[0], (S_OK, 0, 0, 10, true));
+            assert_eq!(g.samples[1], (S_OK, 0, 0, 20, true));
+            assert_eq!(g.samples[2], (S_OK, 0, MF_SOURCE_READERF_ENDOFSTREAM, 0, false));
+        }
+
+        // Source notification event forwards to OnEvent(MF_SOURCE_READER_MEDIASOURCE, event)
+        let src_eq = (*src).state.lock().unwrap().eq;
+        queue_eq_var(src_eq, ME_BUFFERING_STARTED, std::ptr::null());
+        {
+            let (m, cv) = &*log;
+            let mut g = m.lock().unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.events.is_empty() {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for async OnEvent");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            assert_eq!(g.events[0], (MF_SOURCE_READER_MEDIASOURCE, ME_BUFFERING_STARTED));
+        }
+
+        // Invalid stream index Flush(999) MUST fail with MF_E_INVALIDSTREAMNUMBER WITHOUT
+        // wedging SOURCE_READER_FLUSHING, so subsequent valid Flush(ALL_STREAMS) succeeds!
+        assert_eq!(flush(reader, 999), MF_E_INVALIDSTREAMNUMBER);
+        assert_eq!(flush(reader, MF_SOURCE_READER_ALL_STREAMS), S_OK);
+        {
+            let (m, cv) = &*log;
+            let mut g = m.lock().unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.flushes.is_empty() {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for async OnFlush");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            assert_eq!(g.flushes, vec![MF_SOURCE_READER_ALL_STREAMS]);
+        }
+
+        // Async SetCurrentPosition with heap-backed VT_LPWSTR PROPVARIANT must deep-copy via
+        // PropVariantCopy so caller's PropVariantClear + AsyncOp::drop never double-free!
+        {
+            let set_pos: unsafe extern "win64" fn(*mut c_void, *const Guid, *const u8) -> HRESULT =
+                vslot(reader, 8);
+            let wide = crate::strings::to_wide_z("seek-marker");
+            let buf_bytes = wide.len() * 2;
+            let raw_str = crate::misc::ole32::CoTaskMemAlloc(buf_bytes) as *mut u16;
+            assert!(!raw_str.is_null());
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), raw_str, wide.len());
+            let mut pv_str = [0u8; 24];
+            pv_str[0..2].copy_from_slice(&31u16.to_le_bytes()); // VT_LPWSTR
+            pv_str[8..16].copy_from_slice(&(raw_str as usize).to_le_bytes());
+            assert_eq!(set_pos(reader, &Guid::ZERO, pv_str.as_ptr()), S_OK);
+            // Immediately free caller's copy while async seek runs on serial work queue!
+            assert_eq!(crate::misc::ole32::PropVariantClear(pv_str.as_mut_ptr()), S_OK);
+        }
+
+        com_call_release(mft as *mut c_void);
+        com_call_release(reader);
+        com_call_release(attrs);
+        com_call_release(src as *mut c_void);
+        com_call_release(cb);
+        com_call_release(mt);
+        com_call_release(out_mt);
+        assert_eq!(MFShutdown(), S_OK);
+    }
+}
+
+#[test]
+fn mf_topo_loader_evr_video_renderer_and_session_get_service_routing() {
+    use super::source_reader::MFT_CATEGORY_VIDEO_DECODER;
+    use super::topo_loader::{
+        MF_CONNECT_AS_OPTIONAL, MF_E_TOPO_INVALID_OPTIONAL_NODE, MF_TOPONODE_CONNECT_METHOD,
+        MF_TOPONODE_MEDIASTART,
+    };
+    use crate::misc::evr::{
+        EvrSize, IID_IMFVideoDisplayControl, IID_IMFVideoMixerControl2, IID_IMFVideoRenderer,
+        MR_VIDEO_ACCELERATION_SERVICE, MR_VIDEO_MIXER_SERVICE, MR_VIDEO_RENDER_SERVICE,
+    };
+    use crate::misc::mfplat::format_helpers::{
+        MF_MEDIA_TYPE_VIDEO, MF_MT_FRAME_SIZE, MF_VIDEO_FORMAT_RGB32,
+    };
+    use crate::misc::mfplat::mft_enum::MftRegisterTypeInfo;
+    use crate::misc::mfplat::{
+        IID_IMFDXGIDeviceManager, MFTRegisterLocal, MFTUnregisterLocal,
+    };
+    use crate::types::{BOOL, FALSE, TRUE};
+
+    unsafe {
+        // 1. Export resolution checks
+        for name in [
+            "MFCreatePresentationClock",
+            "MFCreateTopoLoader",
+            "MFGetService",
+            "MFShutdownObject",
+            "MFGetTopoNodeCurrentType",
+            "MFCreateVideoRenderer",
+            "MFCreateVideoRendererActivate",
+        ] {
+            assert!(crate::lookup("mf.dll", name).is_some(), "missing mf.dll!{name}");
+        }
+
+        // 2. MFCreatePresentationClock & MFCreateVideoRenderer & MFGetService & MFShutdownObject
+        let mut pclk: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreatePresentationClock(&mut pclk), S_OK);
+        assert!(!pclk.is_null());
+
+        let mut vr_sink: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateVideoRenderer(&IID_IMFMediaSink, &mut vr_sink), S_OK);
+        assert!(!vr_sink.is_null());
+
+        // Verify MFGetService routes all 3 EVR services cleanly
+        let mut vdc: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFGetService(vr_sink, &MR_VIDEO_RENDER_SERVICE, &IID_IMFVideoDisplayControl, &mut vdc),
+            S_OK
+        );
+        let mut mix_ctrl: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFGetService(vr_sink, &MR_VIDEO_MIXER_SERVICE, &IID_IMFVideoMixerControl2, &mut mix_ctrl),
+            S_OK
+        );
+        let mut dxgi_dm: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFGetService(
+                vr_sink,
+                &MR_VIDEO_ACCELERATION_SERVICE,
+                &IID_IMFDXGIDeviceManager,
+                &mut dxgi_dm,
+            ),
+            S_OK
+        );
+        com_call_release(dxgi_dm);
+        com_call_release(mix_ctrl);
+
+        // Stream sink media type + PlaceMarker invalid arg + Flush aborts paused marker with E_ABORT
+        let mut ss: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(vr_sink, 7, 0, (&mut ss as *mut *mut c_void) as u64, 0), S_OK);
+        assert_eq!(com_call_slot(vr_sink, 9, pclk as usize as u64, 0, 0), S_OK); // SetPresentationClock
+        // Invalid marker type > 3 -> E_INVALIDARG
+        assert_eq!(com_call_slot(ss, 11, 99, 0, 0), E_INVALIDARG);
+        // Pause clock so PlaceMarker queues, then Flush aborts it with E_ABORT!
+        let mut cs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_qi(vr_sink, &IID_IMFClockStateSink, &mut cs), S_OK);
+        assert_eq!(com_call_slot(cs, 5, 0, 0, 0), S_OK); // OnClockPause
+        assert_eq!(com_call_slot(ss, 11, 0, 0, 0), S_OK); // PlaceMarker(DEFAULT)
+        assert_eq!(com_call_slot(ss, 12, 0, 0, 0), S_OK); // Flush
+        // Drain ME_STREAM_SINK_PAUSED then verify ME_STREAM_SINK_MARKER has status E_ABORT
+        let mut saw_aborted_marker = false;
+        for _ in 0..4 {
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            if com_call_slot(ss, 3, MF_EVENT_FLAG_NO_WAIT as u64, (&mut ev as *mut *mut c_void) as u64, 0) < 0 {
+                break;
+            }
+            let mut met = 0u32;
+            let mut status = S_OK;
+            let _ = com_call_slot(ev, 33, (&mut met as *mut u32) as u64, 0, 0);
+            let _ = com_call_slot(ev, 35, (&mut status as *mut HRESULT) as u64, 0, 0);
+            com_call_release(ev);
+            if met == ME_STREAM_SINK_MARKER && status == (0x8000_4004u32 as HRESULT) {
+                saw_aborted_marker = true;
+            }
+        }
+        assert!(saw_aborted_marker, "Flush must abort queued EVR marker with E_ABORT");
+        com_call_release(cs);
+        com_call_release(ss);
+        com_call_release(vdc);
+        assert_eq!(MFShutdownObject(vr_sink), S_OK);
+        com_call_release(vr_sink);
+        com_call_release(pclk);
+
+        // 3. MFCreateTopoLoader: validation, attribute propagation, activate resolution & MFT insertion!
+        let mut loader: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateTopoLoader(&mut loader), S_OK);
+        let load_fn: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut *mut c_void, *mut c_void) -> HRESULT =
+            vslot(loader, 3);
+
+        // Empty topology -> MF_E_TOPO_UNSUPPORTED
+        let mut empty_topo: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateTopology(&mut empty_topo), S_OK);
+        let mut out_topo: *mut c_void = std::ptr::null_mut();
+        assert_eq!(load_fn(loader, empty_topo, &mut out_topo, std::ptr::null_mut()), MF_E_TOPO_UNSUPPORTED);
+        com_call_release(empty_topo);
+
+        // Build custom compressed video subtype rejected by EVR mixer -> register local decoder MFT
+        // producing RGB32 so IMFTopoLoader automatically splices a transform node!
+        let custom_sub = guid("34363248-0000-0010-8000-00aa00389b71"); // H264 FourCC
+        let mut h264_mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut h264_mt), S_OK);
+        assert_eq!(com_call_slot(h264_mt, 24, (&MF_MT_MAJOR_TYPE as *const Guid) as u64, (&MF_MEDIA_TYPE_VIDEO as *const Guid) as u64, 0), S_OK);
+        assert_eq!(com_call_slot(h264_mt, 24, (&MF_MT_SUBTYPE as *const Guid) as u64, (&custom_sub as *const Guid) as u64, 0), S_OK);
+        assert_eq!(com_call_slot(h264_mt, 22, (&MF_MT_FRAME_SIZE as *const Guid) as u64, (1920u64 << 32) | 1080u64, 0), S_OK);
+
+        let mut rgb32_mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut rgb32_mt), S_OK);
+        assert_eq!(com_call_slot(rgb32_mt, 24, (&MF_MT_MAJOR_TYPE as *const Guid) as u64, (&MF_MEDIA_TYPE_VIDEO as *const Guid) as u64, 0), S_OK);
+        assert_eq!(com_call_slot(rgb32_mt, 24, (&MF_MT_SUBTYPE as *const Guid) as u64, (&MF_VIDEO_FORMAT_RGB32 as *const Guid) as u64, 0), S_OK);
+
+        // Register a local class factory creating DelayMockMft -> RGB32
+        #[repr(C)]
+        struct MftCf {
+            vtbl: *const usize,
+            refs: AtomicU32,
+            out_mt: usize,
+        }
+        unsafe extern "win64" fn mcf_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            write_null_out(ppv);
+            if read_guid(riid).unwrap() == IID_IUnknown {
+                (&*(this as *const MftCf)).refs.fetch_add(1, Ordering::AcqRel);
+                *ppv = this as *mut c_void;
+                return S_OK;
+            }
+            E_NOINTERFACE
+        }
+        unsafe extern "win64" fn mcf_add(this: usize) -> u32 {
+            (&*(this as *const MftCf)).refs.fetch_add(1, Ordering::AcqRel) + 1
+        }
+        unsafe extern "win64" fn mcf_rel(this: usize) -> u32 {
+            let c = &*(this as *const MftCf);
+            let p = c.refs.fetch_sub(1, Ordering::Release);
+            if p == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                let boxed = Box::from_raw(this as *mut MftCf);
+                com_call_release(boxed.out_mt as *mut c_void);
+                0
+            } else {
+                p.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn mcf_create(this: usize, _outer: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            let c = &*(this as *const MftCf);
+            let mft = create_delay_mock_mft(c.out_mt as *mut c_void, 0, false) as *mut c_void;
+            let qhr = com_call_qi(mft, &read_guid(riid).unwrap(), ppv);
+            com_call_release(mft);
+            qhr
+        }
+        unsafe extern "win64" fn mcf_lock(_this: usize, _lock: BOOL) -> HRESULT {
+            S_OK
+        }
+        static MCF_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let mcf_vtbl = MCF_VTBL.get_or_init(|| {
+            register_vtable([
+                mcf_qi as *const () as usize,
+                mcf_add as *const () as usize,
+                mcf_rel as *const () as usize,
+                mcf_create as *const () as usize,
+                mcf_lock as *const () as usize,
+            ])
+        });
+        com_call_add_ref(rgb32_mt);
+        let cf = Box::into_raw(Box::new(MftCf {
+            vtbl: mcf_vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
+            out_mt: rgb32_mt as usize,
+        })) as *mut c_void;
+
+        let in_ti = MftRegisterTypeInfo {
+            guid_major_type: MF_MEDIA_TYPE_VIDEO,
+            guid_subtype: custom_sub,
+        };
+        let out_ti = MftRegisterTypeInfo {
+            guid_major_type: MF_MEDIA_TYPE_VIDEO,
+            guid_subtype: MF_VIDEO_FORMAT_RGB32,
+        };
+        let dec_name = crate::strings::to_wide_z("Test H264->RGB32 MFT");
+        assert_eq!(
+            MFTRegisterLocal(cf, &MFT_CATEGORY_VIDEO_DECODER, dec_name.as_ptr(), 0, 1, &in_ti, 1, &out_ti),
+            S_OK
+        );
+
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateStreamDescriptor(0, 1, &h264_mt, &mut sd), S_OK);
+        let mut h_sd: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sd, 34, (&mut h_sd as *mut *mut c_void) as u64, 0, 0), S_OK);
+        assert_eq!(com_call_slot(h_sd, 6, h264_mt as usize as u64, 0, 0), S_OK);
+        com_call_release(h_sd);
+
+        let mut vr_act: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateVideoRendererActivate(0x7777, &mut vr_act), S_OK);
+
+        let mut in_topo: *mut c_void = std::ptr::null_mut();
+        let mut n_src: *mut c_void = std::ptr::null_mut();
+        let mut n_out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateTopology(&mut in_topo), S_OK);
+        assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &mut n_src), S_OK);
+        assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &mut n_out), S_OK);
+        assert_eq!(com_call_slot(n_src, 27, (&MF_TOPONODE_STREAM_DESCRIPTOR as *const Guid) as u64, sd as usize as u64, 0), S_OK);
+        assert_eq!(com_call_slot(n_out, 33, vr_act as usize as u64, 0, 0), S_OK);
+        assert_eq!(com_call_slot(n_src, 40, 0, n_out as usize as u64, 0), S_OK);
+        assert_eq!(com_call_slot(in_topo, 34, n_src as usize as u64, 0, 0), S_OK);
+        assert_eq!(com_call_slot(in_topo, 34, n_out as usize as u64, 0, 0), S_OK);
+
+        // Optional flag on output node must fail with MF_E_TOPO_INVALID_OPTIONAL_NODE
+        assert_eq!(com_call_slot(n_out, 21, (&MF_TOPONODE_CONNECT_METHOD as *const Guid) as u64, MF_CONNECT_AS_OPTIONAL as u64, 0), S_OK);
+        assert_eq!(load_fn(loader, in_topo, &mut out_topo, std::ptr::null_mut()), MF_E_TOPO_INVALID_OPTIONAL_NODE);
+        assert_eq!(com_call_slot(n_out, 19, (&MF_TOPONODE_CONNECT_METHOD as *const Guid) as u64, 0, 0), S_OK); // DeleteItem
+
+        // Full Load: activates EVR, defaults MEDIASTART=0 & STREAMID=0, splices decoder MFT -> 3 nodes!
+        assert_eq!(load_fn(loader, in_topo, &mut out_topo, std::ptr::null_mut()), S_OK);
+        let mut node_cnt = 0u16;
+        assert_eq!(com_call_slot(out_topo, 36, (&mut node_cnt as *mut u16) as u64, 0, 0), S_OK);
+        assert_eq!(node_cnt, 3, "IMFTopoLoader must insert transform node between H264 source and EVR sink");
+
+        // Verify source node defaulted MEDIASTART=0 and output node resolved IMFStreamSink + 1920x1080 propagated!
+        for i in 0..node_cnt {
+            let mut n: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(out_topo, 37, i as u64, (&mut n as *mut *mut c_void) as u64, 0), S_OK);
+            let mut ntype = 0u32;
+            assert_eq!(com_call_slot(n, 35, (&mut ntype as *mut u32) as u64, 0, 0), S_OK);
+            if ntype == MF_TOPOLOGY_SOURCESTREAM_NODE {
+                let mut mstart = 99u64;
+                assert_eq!(com_call_slot(n, 8, (&MF_TOPONODE_MEDIASTART as *const Guid) as u64, (&mut mstart as *mut u64) as u64, 0), S_OK);
+                assert_eq!(mstart, 0);
+                let mut cur_t: *mut c_void = std::ptr::null_mut();
+                assert_eq!(MFGetTopoNodeCurrentType(n, 0, TRUE, &mut cur_t), S_OK);
+                com_call_release(cur_t);
+            } else if ntype == MF_TOPOLOGY_OUTPUT_NODE {
+                let mut sid = 99u32;
+                assert_eq!(com_call_slot(n, 7, (&MF_TOPONODE_STREAMID as *const Guid) as u64, (&mut sid as *mut u32) as u64, 0), S_OK);
+                assert_eq!(sid, 0);
+                let mut cur_t: *mut c_void = std::ptr::null_mut();
+                assert_eq!(MFGetTopoNodeCurrentType(n, 0, FALSE, &mut cur_t), S_OK);
+                let mut fsize = 0u64;
+                assert_eq!(com_call_slot(cur_t, 8, (&MF_MT_FRAME_SIZE as *const Guid) as u64, (&mut fsize as *mut u64) as u64, 0), S_OK);
+                assert_eq!((fsize >> 32, fsize & 0xFFFF_FFFF), (1920, 1080));
+                com_call_release(cur_t);
+                // Check EVR native video size updated to 1920x1080 (16:9)!
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                assert_eq!(com_call_slot(n, 34, (&mut obj as *mut *mut c_void) as u64, 0, 0), S_OK);
+                let mut vdc2: *mut c_void = std::ptr::null_mut();
+                assert_eq!(MFGetService(obj, &MR_VIDEO_RENDER_SERVICE, &IID_IMFVideoDisplayControl, &mut vdc2), S_OK);
+                let (mut nsz, mut nar) = (EvrSize::default(), EvrSize::default());
+                assert_eq!(com_call_slot(vdc2, 3, (&mut nsz as *mut EvrSize) as u64, (&mut nar as *mut EvrSize) as u64, 0), S_OK);
+                assert_eq!(nsz, EvrSize { cx: 1920, cy: 1080 });
+                assert_eq!(nar, EvrSize { cx: 16, cy: 9 });
+                let mut hwnd = 0usize;
+                assert_eq!(com_call_slot(vdc2, 10, (&mut hwnd as *mut usize) as u64, 0, 0), S_OK);
+                assert_eq!(hwnd, 0x7777);
+                com_call_release(vdc2);
+                com_call_release(obj);
+            }
+            com_call_release(n);
+        }
+        com_call_release(out_topo);
+        com_call_release(in_topo);
+        com_call_release(n_src);
+        com_call_release(n_out);
+        com_call_release(vr_act);
+        com_call_release(sd);
+        assert_eq!(MFTUnregisterLocal(cf), S_OK);
+        com_call_release(cf);
+        com_call_release(loader);
+
+        // 4. End-to-end IMFMediaSession::GetService routing to EVR sink!
+        let mut sess_src_sd: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateStreamDescriptor(0, 1, &rgb32_mt, &mut sess_src_sd), S_OK);
+        let mut h_s: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sess_src_sd, 34, (&mut h_s as *mut *mut c_void) as u64, 0, 0), S_OK);
+        assert_eq!(com_call_slot(h_s, 6, rgb32_mt as usize as u64, 0, 0), S_OK);
+        com_call_release(h_s);
+
+        let src_sess = create_mock_reader_source(vec![(0, rgb32_mt, vec![], vec![])], 0);
+        let mut pd_sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(src_sess as *mut c_void, 8, (&mut pd_sess as *mut *mut c_void) as u64, 0, 0), S_OK);
+
+        let mut vr_act2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateVideoRendererActivate(0x8888, &mut vr_act2), S_OK);
+        let mut topo2: *mut c_void = std::ptr::null_mut();
+        let mut s_node: *mut c_void = std::ptr::null_mut();
+        let mut o_node: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateTopology(&mut topo2), S_OK);
+        assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_SOURCESTREAM_NODE, &mut s_node), S_OK);
+        assert_eq!(MFCreateTopologyNode(MF_TOPOLOGY_OUTPUT_NODE, &mut o_node), S_OK);
+        assert_eq!(com_call_slot(s_node, 27, (&MF_TOPONODE_SOURCE as *const Guid) as u64, src_sess as usize as u64, 0), S_OK);
+        assert_eq!(com_call_slot(s_node, 27, (&MF_TOPONODE_PRESENTATION_DESCRIPTOR as *const Guid) as u64, pd_sess as usize as u64, 0), S_OK);
+        assert_eq!(com_call_slot(s_node, 27, (&MF_TOPONODE_STREAM_DESCRIPTOR as *const Guid) as u64, sess_src_sd as usize as u64, 0), S_OK);
+        assert_eq!(com_call_slot(o_node, 33, vr_act2 as usize as u64, 0, 0), S_OK);
+        assert_eq!(com_call_slot(s_node, 40, 0, o_node as usize as u64, 0), S_OK);
+        assert_eq!(com_call_slot(topo2, 34, s_node as usize as u64, 0, 0), S_OK);
+        assert_eq!(com_call_slot(topo2, 34, o_node as usize as u64, 0, 0), S_OK);
+
+        let mut sess: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaSession(std::ptr::null_mut(), &mut sess), S_OK);
+        assert_eq!(com_call_slot(sess, 7, 0, topo2 as usize as u64, 0), S_OK); // SetTopology
+
+        // Wait for MESessionTopologySet so current_topology is installed
+        let mut ev_set: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_call_slot(sess, 3, 0, (&mut ev_set as *mut *mut c_void) as u64, 0), S_OK);
+        com_call_release(ev_set);
+
+        let mut sess_vdc: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFGetService(sess, &MR_VIDEO_RENDER_SERVICE, &IID_IMFVideoDisplayControl, &mut sess_vdc),
+            S_OK
+        );
+        let mut got_w = 0usize;
+        assert_eq!(com_call_slot(sess_vdc, 10, (&mut got_w as *mut usize) as u64, 0, 0), S_OK);
+        assert_eq!(got_w, 0x8888);
+        com_call_release(sess_vdc);
+
+        let mut sess_mix: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFGetService(sess, &MR_VIDEO_MIXER_SERVICE, &IID_IMFVideoMixerControl2, &mut sess_mix),
+            S_OK
+        );
+        com_call_release(sess_mix);
+
+        // Unknown service still returns MF_E_UNSUPPORTED_SERVICE
+        let mut bad_svc: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFGetService(sess, &Guid::ZERO, &IID_IUnknown, &mut bad_svc),
+            MF_E_UNSUPPORTED_SERVICE
+        );
+        let _ = IID_IMFVideoRenderer;
+
+        // Deep tee node chain (> 32 hops) must fail cleanly with MF_E_INVALIDREQUEST (no stack overflow)
+        let mut tees = Vec::new();
+        for _ in 0..35 {
+            let mut t: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateTopologyNode(super::MF_TOPOLOGY_TEE_NODE, &mut t), S_OK);
+            if let Some(&prev) = tees.last() {
+                assert_eq!(com_call_slot(prev, 40, 0, t as usize as u64, 0), S_OK);
+            }
+            tees.push(t);
+        }
+        let mut tee_mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFGetTopoNodeCurrentType(*tees.last().unwrap(), 0, TRUE, &mut tee_mt),
+            crate::misc::mfplat::MF_E_INVALIDREQUEST
+        );
+        for t in tees {
+            com_call_release(t);
+        }
+
+        assert_eq!(com_call_slot(sess, 13, 0, 0, 0), S_OK); // Shutdown
+        com_call_release(sess);
+        for p in [topo2, s_node, o_node, vr_act2, pd_sess, sess_src_sd, src_sess as *mut c_void, h264_mt, rgb32_mt] {
+            com_call_release(p);
+        }
+    }
+}

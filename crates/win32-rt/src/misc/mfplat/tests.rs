@@ -1896,3 +1896,815 @@ fn mf_attributes_type_mismatch_optional_len_mediatype_equal_and_sample_conforman
         com_call_release(sample);
     }
 }
+
+#[test]
+fn mfplat_wave_format_ex_extensible_aac_and_roundtrip() {
+    use super::format_helpers::*;
+    unsafe {
+        // 1. Standard 16-bit stereo 48kHz PCM round-trip
+        let pcm_in = WaveFormatEx {
+            w_format_tag: WAVE_FORMAT_PCM,
+            n_channels: 2,
+            n_samples_per_sec: 48_000,
+            n_avg_bytes_per_sec: 192_000,
+            n_block_align: 4,
+            w_bits_per_sample: 16,
+            cb_size: 0,
+        };
+        let mut mt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+        assert_eq!(
+            MFInitMediaTypeFromWaveFormatEx(
+                mt,
+                &pcm_in as *const _ as *const u8,
+                std::mem::size_of::<WaveFormatEx>() as u32,
+            ),
+            S_OK
+        );
+
+        let get_u32: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u32) -> HRESULT =
+            vslot(mt, 7);
+        let get_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut Guid) -> HRESULT =
+            vslot(mt, 10);
+        let mut sub = Guid::ZERO;
+        assert_eq!(get_guid(mt, &MF_MT_SUBTYPE, &mut sub), S_OK);
+        assert_eq!(sub, MF_AUDIO_FORMAT_PCM);
+        let mut ch = 0u32;
+        assert_eq!(get_u32(mt, &MF_MT_AUDIO_NUM_CHANNELS, &mut ch), S_OK);
+        assert_eq!(ch, 2);
+
+        let mut out_wf: *mut u8 = std::ptr::null_mut();
+        let mut out_sz: u32 = 0;
+        assert_eq!(
+            MFCreateWaveFormatExFromMFMediaType(mt, &mut out_wf, &mut out_sz, 0),
+            S_OK
+        );
+        assert_eq!(out_sz as usize, std::mem::size_of::<WaveFormatEx>());
+        let wf_got = std::ptr::read_unaligned(out_wf as *const WaveFormatEx);
+        assert_eq!({ wf_got.w_format_tag }, WAVE_FORMAT_PCM);
+        assert_eq!({ wf_got.n_channels }, 2);
+        assert_eq!({ wf_got.n_samples_per_sec }, 48_000);
+        assert_eq!({ wf_got.w_bits_per_sample }, 16);
+        assert_eq!({ wf_got.n_block_align }, 4);
+        assert_eq!({ wf_got.n_avg_bytes_per_sec }, 192_000);
+        CoTaskMemFree(out_wf as *mut c_void);
+
+        // Force extensible flag produces 40-byte WAVEFORMATEXTENSIBLE
+        assert_eq!(
+            MFCreateWaveFormatExFromMFMediaType(
+                mt,
+                &mut out_wf,
+                &mut out_sz,
+                MF_WAVE_FORMAT_EX_CONVERT_FLAG_FORCE_EXTENSIBLE,
+            ),
+            S_OK
+        );
+        assert_eq!(out_sz as usize, std::mem::size_of::<WaveFormatExtensible>());
+        let wfe_got = std::ptr::read_unaligned(out_wf as *const WaveFormatExtensible);
+        assert_eq!({ wfe_got.format.w_format_tag }, WAVE_FORMAT_EXTENSIBLE);
+        assert_eq!({ wfe_got.format.cb_size }, 22);
+        assert_eq!({ wfe_got.sub_format }, MF_AUDIO_FORMAT_PCM);
+        CoTaskMemFree(out_wf as *mut c_void);
+        com_call_release(mt);
+
+        // 2. 5.1 WAVEFORMATEXTENSIBLE (20 valid bits in 24-bit container + extra user data)
+        let mut ext_buf = Vec::new();
+        let wfe = WaveFormatExtensible {
+            format: WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_EXTENSIBLE,
+                n_channels: 6,
+                n_samples_per_sec: 48_000,
+                n_avg_bytes_per_sec: 864_000,
+                n_block_align: 18,
+                w_bits_per_sample: 24,
+                cb_size: 22 + 4,
+            },
+            samples: 20,
+            dw_channel_mask: 0x3F,
+            sub_format: MF_AUDIO_FORMAT_PCM,
+        };
+        ext_buf.extend_from_slice(std::slice::from_raw_parts(
+            &wfe as *const _ as *const u8,
+            std::mem::size_of::<WaveFormatExtensible>(),
+        ));
+        ext_buf.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+
+        let mut mt_ext: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt_ext), S_OK);
+        assert_eq!(
+            MFInitMediaTypeFromWaveFormatEx(mt_ext, ext_buf.as_ptr(), ext_buf.len() as u32),
+            S_OK
+        );
+        let mut mask = 0u32;
+        let mut valid_bits = 0u32;
+        assert_eq!(get_u32(mt_ext, &MF_MT_AUDIO_CHANNEL_MASK, &mut mask), S_OK);
+        assert_eq!(mask, 0x3F);
+        assert_eq!(
+            get_u32(mt_ext, &MF_MT_AUDIO_VALID_BITS_PER_SAMPLE, &mut valid_bits),
+            S_OK
+        );
+        assert_eq!(valid_bits, 20);
+
+        assert_eq!(
+            MFCreateWaveFormatExFromMFMediaType(mt_ext, &mut out_wf, &mut out_sz, 0),
+            S_OK
+        );
+        assert_eq!(out_sz as usize, std::mem::size_of::<WaveFormatExtensible>() + 4);
+        let wfe_out = std::ptr::read_unaligned(out_wf as *const WaveFormatExtensible);
+        assert_eq!({ wfe_out.dw_channel_mask }, 0x3F);
+        assert_eq!({ wfe_out.samples }, 20);
+        assert_eq!(
+            std::slice::from_raw_parts(out_wf.add(std::mem::size_of::<WaveFormatExtensible>()), 4),
+            &[0xDE, 0xAD, 0xBE, 0xEF]
+        );
+        CoTaskMemFree(out_wf as *mut c_void);
+        com_call_release(mt_ext);
+
+        // 3. HE-AAC (HEAACWAVEINFO + 2-byte AudioSpecificConfig)
+        let mut aac_buf = Vec::new();
+        let aac = HeAacWaveInfo {
+            wfx: WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_MPEG_HEAAC,
+                n_channels: 2,
+                n_samples_per_sec: 44_100,
+                n_avg_bytes_per_sec: 16_000,
+                n_block_align: 1,
+                w_bits_per_sample: 0,
+                cb_size: 12 + 2,
+            },
+            w_payload_type: 0,
+            w_audio_profile_level_indication: 0x29,
+            w_struct_type: 0,
+            w_reserved1: 0,
+            dw_reserved2: 0,
+        };
+        aac_buf.extend_from_slice(std::slice::from_raw_parts(
+            &aac as *const _ as *const u8,
+            std::mem::size_of::<HeAacWaveInfo>(),
+        ));
+        aac_buf.extend_from_slice(&[0x12, 0x10]);
+
+        let mut mt_aac: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt_aac), S_OK);
+        assert_eq!(
+            MFInitMediaTypeFromWaveFormatEx(mt_aac, aac_buf.as_ptr(), aac_buf.len() as u32),
+            S_OK
+        );
+        let mut aac_sub = Guid::ZERO;
+        assert_eq!(get_guid(mt_aac, &MF_MT_SUBTYPE, &mut aac_sub), S_OK);
+        assert_eq!(aac_sub, MF_AUDIO_FORMAT_AAC);
+        let mut prof = 0u32;
+        assert_eq!(
+            get_u32(mt_aac, &MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, &mut prof),
+            S_OK
+        );
+        assert_eq!(prof, 0x29);
+        com_call_release(mt_aac);
+    }
+}
+
+#[test]
+fn mfplat_video_info_headers_image_size_stride_plane_and_compare() {
+    use super::format_helpers::*;
+    unsafe {
+        // 1. MFCalculateImageSize, MFGetStrideForBitmapInfoHeader, MFGetPlaneSize
+        let mut sz = 0u32;
+        let mut stride = 0i32;
+
+        // NV12 1920x1080 -> 1920 * 1080 * 3 / 2 = 3_110_400
+        assert_eq!(MFCalculateImageSize(&MF_VIDEO_FORMAT_NV12, 1920, 1080, &mut sz), S_OK);
+        assert_eq!(sz, 3_110_400);
+        assert_eq!(
+            MFGetStrideForBitmapInfoHeader(make_fourcc(b'N', b'V', b'1', b'2'), 1920, &mut stride),
+            S_OK
+        );
+        assert_eq!(stride, 1920);
+        let mut plane = 0u32;
+        assert_eq!(
+            MFGetPlaneSize(make_fourcc(b'N', b'V', b'1', b'2'), 1920, 1080, &mut plane),
+            S_OK
+        );
+        assert_eq!(plane, 3_110_400);
+
+        // YV12 & I420 640x480 -> 640*480*3/2 = 460_800
+        assert_eq!(MFCalculateImageSize(&MF_VIDEO_FORMAT_YV12, 640, 480, &mut sz), S_OK);
+        assert_eq!(sz, 460_800);
+        assert_eq!(MFCalculateImageSize(&MF_VIDEO_FORMAT_I420, 640, 480, &mut sz), S_OK);
+        assert_eq!(sz, 460_800);
+
+        // YUY2 320x240 -> 320*2*240 = 153_600
+        assert_eq!(MFCalculateImageSize(&MF_VIDEO_FORMAT_YUY2, 320, 240, &mut sz), S_OK);
+        assert_eq!(sz, 153_600);
+
+        // P010 1280x720 -> 1280*2*720 * 3 / 2 = 2_764_800
+        assert_eq!(MFCalculateImageSize(&MF_VIDEO_FORMAT_P010, 1280, 720, &mut sz), S_OK);
+        assert_eq!(sz, 2_764_800);
+
+        // RGB24 5x4 -> DWORD-aligned stride = -16 (bottom-up), image size = 64
+        assert_eq!(MFGetStrideForBitmapInfoHeader(D3DFMT_R8G8B8, 5, &mut stride), S_OK);
+        assert_eq!(stride, -16);
+        assert_eq!(MFCalculateImageSize(&MF_VIDEO_FORMAT_RGB24, 5, 4, &mut sz), S_OK);
+        assert_eq!(sz, 64);
+
+        // RGB32 / ARGB32 100x50 -> stride = -400, image size = 20_000
+        assert_eq!(MFGetStrideForBitmapInfoHeader(D3DFMT_X8R8G8B8, 100, &mut stride), S_OK);
+        assert_eq!(stride, -400);
+        assert_eq!(MFCalculateImageSize(&MF_VIDEO_FORMAT_ARGB32, 100, 50, &mut sz), S_OK);
+        assert_eq!(sz, 20_000);
+
+        // Unknown format returns E_INVALIDARG (matching Wine 11.23 MFCalculateImageSize)
+        let bogus = guid("deadbeef-0000-0000-0000-000000000000");
+        assert_eq!(MFCalculateImageSize(&bogus, 16, 16, &mut sz), E_INVALIDARG);
+
+        // 2. MFInitMediaTypeFromVideoInfoHeader (RGB24 bottom-up vs top-down negative height + aperture)
+        let vih = VideoInfoHeaderRaw {
+            rc_source: RectRaw { left: 0, top: 0, right: 320, bottom: 240 },
+            rc_target: RectRaw { left: 0, top: 0, right: 320, bottom: 240 },
+            dw_bit_rate: 1_500_000,
+            dw_bit_error_rate: 0,
+            avg_time_per_frame: 333_333, // ~30 fps (30000/1001 or 30/1)
+            bmi_header: BitmapInfoHeaderRaw {
+                bi_size: 40,
+                bi_width: 320,
+                bi_height: 240, // positive -> bottom-up -> negative default stride
+                bi_planes: 1,
+                bi_bit_count: 24,
+                bi_compression: 0,
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+        };
+        let mut mt_v1: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt_v1), S_OK);
+        // NULL subtype -> inferred from biBitCount == 24 as MFVideoFormat_RGB24
+        assert_eq!(
+            MFInitMediaTypeFromVideoInfoHeader(
+                mt_v1,
+                &vih as *const _ as *const u8,
+                std::mem::size_of::<VideoInfoHeaderRaw>() as u32,
+                std::ptr::null(),
+            ),
+            S_OK
+        );
+        let get_u32: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u32) -> HRESULT =
+            vslot(mt_v1, 7);
+        let get_u64: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u64) -> HRESULT =
+            vslot(mt_v1, 8);
+        let get_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut Guid) -> HRESULT =
+            vslot(mt_v1, 10);
+        let mut got_sub = Guid::ZERO;
+        assert_eq!(get_guid(mt_v1, &MF_MT_SUBTYPE, &mut got_sub), S_OK);
+        assert_eq!(got_sub, MF_VIDEO_FORMAT_RGB24);
+        let mut fsize = 0u64;
+        assert_eq!(get_u64(mt_v1, &MF_MT_FRAME_SIZE, &mut fsize), S_OK);
+        assert_eq!((fsize >> 32, fsize & 0xFFFF_FFFF), (320, 240));
+        let mut def_stride = 0u32;
+        assert_eq!(get_u32(mt_v1, &MF_MT_DEFAULT_STRIDE, &mut def_stride), S_OK);
+        assert_eq!(def_stride as i32, -960);
+
+        // Negative height -> top-down positive stride with explicit MFVideoFormat_RGB24 subtype
+        let mut vih_td = vih;
+        vih_td.bmi_header.bi_height = -240;
+        let mut mt_td: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt_td), S_OK);
+        assert_eq!(
+            MFInitMediaTypeFromVideoInfoHeader(
+                mt_td,
+                &vih_td as *const _ as *const u8,
+                std::mem::size_of::<VideoInfoHeaderRaw>() as u32,
+                &MF_VIDEO_FORMAT_RGB24,
+            ),
+            S_OK
+        );
+        assert_eq!(get_u32(mt_td, &MF_MT_DEFAULT_STRIDE, &mut def_stride), S_OK);
+        assert_eq!(def_stride as i32, 960);
+
+        // 3. MFInitMediaTypeFromVideoInfoHeader2 with DXVA_ExtendedFormat colorinfo + NV12
+        // DXVA_ExtendedFormat: bit 7=COLORINFO_PRESENT, 12..15=NominalRange(2),
+        // 15..18=TransferMatrix(2), 22..27=Primaries(2), 27..32=TransferFunction(5)
+        let vih2 = VideoInfoHeader2Raw {
+            rc_source: RectRaw { left: 0, top: 0, right: 1280, bottom: 720 },
+            rc_target: RectRaw { left: 0, top: 0, right: 1280, bottom: 720 },
+            dw_bit_rate: 4_000_000,
+            dw_bit_error_rate: 0,
+            avg_time_per_frame: 166_667, // 60 fps
+            dw_interlace_flags: 0,
+            dw_copy_protect_flags: 0,
+            dw_pict_aspect_ratio_x: 16,
+            dw_pict_aspect_ratio_y: 9,
+            dw_control_flags: 0x0000_0080 | (2 << 12) | (2 << 15) | (2 << 22) | (5 << 27),
+            dw_reserved2: 0,
+            bmi_header: BitmapInfoHeaderRaw {
+                bi_size: 40,
+                bi_width: 1280,
+                bi_height: 720,
+                bi_planes: 1,
+                bi_bit_count: 12,
+                bi_compression: make_fourcc(b'N', b'V', b'1', b'2'),
+                bi_size_image: 0,
+                bi_x_pels_per_meter: 0,
+                bi_y_pels_per_meter: 0,
+                bi_clr_used: 0,
+                bi_clr_important: 0,
+            },
+        };
+        let mut mt_v2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut mt_v2), S_OK);
+        assert_eq!(
+            MFInitMediaTypeFromVideoInfoHeader2(
+                mt_v2,
+                &vih2 as *const _ as *const u8,
+                std::mem::size_of::<VideoInfoHeader2Raw>() as u32,
+                &MF_VIDEO_FORMAT_NV12,
+            ),
+            S_OK
+        );
+        let mut yuv_mat = 0u32;
+        assert_eq!(get_u32(mt_v2, &MF_MT_YUV_MATRIX, &mut yuv_mat), S_OK);
+        assert_eq!(yuv_mat, 2);
+        let mut nom_rng = 0u32;
+        assert_eq!(get_u32(mt_v2, &MF_MT_VIDEO_NOMINAL_RANGE, &mut nom_rng), S_OK);
+        assert_eq!(nom_rng, 2);
+        let mut primaries = 0u32;
+        assert_eq!(get_u32(mt_v2, &MF_MT_VIDEO_PRIMARIES, &mut primaries), S_OK);
+        assert_eq!(primaries, 2);
+        let mut xfer = 0u32;
+        assert_eq!(get_u32(mt_v2, &MF_MT_TRANSFER_FUNCTION, &mut xfer), S_OK);
+        assert_eq!(xfer, 5);
+
+        // 4. MFCompareFullToPartialMediaType
+        let mut partial: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateMediaType(&mut partial), S_OK);
+        let set_guid: unsafe extern "win64" fn(*mut c_void, *const Guid, *const Guid) -> HRESULT =
+            vslot(partial, 24);
+        assert_eq!(set_guid(partial, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO), S_OK);
+        assert_eq!(set_guid(partial, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12), S_OK);
+        assert_eq!(MFCompareFullToPartialMediaType(mt_v2, partial), TRUE);
+        assert_eq!(MFCompareFullToPartialMediaType(mt_v1, partial), FALSE);
+
+        // 5. Frame rate helpers & MFllMulDiv
+        let mut atpf = 0u64;
+        assert_eq!(MFFrameRateToAverageTimePerFrame(30, 1, &mut atpf), S_OK);
+        assert_eq!(atpf, 333_333);
+        let (mut num, mut den) = (0u32, 0u32);
+        assert_eq!(MFAverageTimePerFrameToFrameRate(333_333, &mut num, &mut den), S_OK);
+        assert_eq!((num, den), (30, 1));
+        assert_eq!(MFllMulDiv(1_000_000_000_000, 3, 2, 0), 1_500_000_000_000);
+        assert_eq!(MFllMulDiv(10, 5, 0, 0), i64::MAX);
+
+        com_call_release(partial);
+        com_call_release(mt_v2);
+        com_call_release(mt_td);
+        com_call_release(mt_v1);
+    }
+}
+
+#[test]
+fn mfplat_2d_planar_buffers_and_1d_2d_lock_exclusion() {
+    use super::format_helpers::make_fourcc;
+    unsafe {
+        // Test NV12, YV12, I420, P010 planar 2D buffers with ContiguousCopyFrom/To + 1D lock shadow!
+        let cases = [
+            (make_fourcc(b'N', b'V', b'1', b'2'), 10u32, 4u32, 60u32),  // 10*4 + 10*2 = 60
+            (make_fourcc(b'Y', b'V', b'1', b'2'), 10u32, 4u32, 60u32),  // 10*4 + 5*2 + 5*2 = 60
+            (make_fourcc(b'I', b'4', b'2', b'0'), 10u32, 4u32, 60u32),  // 60
+            (make_fourcc(b'P', b'0', b'1', b'0'), 10u32, 4u32, 120u32), // 20*4 + 20*2 = 120
+        ];
+
+        for (fcc, w, h, expected_contig) in cases {
+            let mut buf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreate2DMediaBuffer(w, h, fcc, FALSE, &mut buf), S_OK);
+
+            let mut b2d: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(buf, &IID_IMF2DBuffer, &mut b2d), S_OK);
+
+            let lock_1d: unsafe extern "win64" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HRESULT =
+                vslot(buf, 3);
+            let unlock_1d: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(buf, 4);
+            let lock_2d: unsafe extern "win64" fn(*mut c_void, *mut *mut u8, *mut i32) -> HRESULT =
+                vslot(b2d, 3);
+            let unlock_2d: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(b2d, 4);
+            let get_contig_len: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT =
+                vslot(b2d, 7);
+            let copy_to: unsafe extern "win64" fn(*mut c_void, *mut u8, u32) -> HRESULT =
+                vslot(b2d, 8);
+            let copy_from: unsafe extern "win64" fn(*mut c_void, *const u8, u32) -> HRESULT =
+                vslot(b2d, 9);
+
+            let mut clen = 0u32;
+            assert_eq!(get_contig_len(b2d, &mut clen), S_OK);
+            assert_eq!(clen, expected_contig);
+
+            // Round-trip via ContiguousCopyFrom -> ContiguousCopyTo
+            let src_pattern: Vec<u8> = (0..clen).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+            assert_eq!(copy_from(b2d, src_pattern.as_ptr(), clen), S_OK);
+            let mut dst_buf = vec![0u8; clen as usize];
+            assert_eq!(copy_to(b2d, dst_buf.as_mut_ptr(), clen), S_OK);
+            assert_eq!(dst_buf, src_pattern);
+
+            // Mutual exclusion: Lock2D blocks Lock1D (and nested Lock2D increments lock count),
+            // Lock1D blocks Lock2D.
+            let mut p2d: *mut u8 = std::ptr::null_mut();
+            let mut pitch = 0i32;
+            assert_eq!(lock_2d(b2d, &mut p2d, &mut pitch), S_OK);
+            assert!(pitch >= (w as i32));
+            let mut p1d: *mut u8 = std::ptr::null_mut();
+            assert_eq!(
+                lock_1d(buf, &mut p1d, std::ptr::null_mut(), std::ptr::null_mut()),
+                MF_E_INVALIDREQUEST
+            );
+            // Nested Lock2D is allowed and still blocks 1D Lock until balanced Unlock2D
+            assert_eq!(lock_2d(b2d, &mut p2d, &mut pitch), S_OK);
+            assert_eq!(unlock_2d(b2d), S_OK);
+            assert_eq!(
+                lock_1d(buf, &mut p1d, std::ptr::null_mut(), std::ptr::null_mut()),
+                MF_E_INVALIDREQUEST
+            );
+            assert_eq!(unlock_2d(b2d), S_OK);
+
+            // 1D Lock shadow reads contiguous layout, modifies a byte, and Unlock writes it back!
+            let mut cur_len = 0u32;
+            assert_eq!(lock_1d(buf, &mut p1d, std::ptr::null_mut(), &mut cur_len), S_OK);
+            assert_eq!(cur_len, clen);
+            assert_eq!(std::slice::from_raw_parts(p1d, clen as usize), src_pattern.as_slice());
+            // Lock2D must fail while 1D lock is held
+            assert_eq!(lock_2d(b2d, &mut p2d, &mut pitch), MF_E_INVALIDREQUEST);
+            *p1d.add((clen - 1) as usize) ^= 0x5A;
+            assert_eq!(unlock_1d(buf), S_OK);
+
+            let mut dst_after = vec![0u8; clen as usize];
+            assert_eq!(copy_to(b2d, dst_after.as_mut_ptr(), clen), S_OK);
+            assert_eq!(dst_after[(clen - 1) as usize], src_pattern[(clen - 1) as usize] ^ 0x5A);
+
+            com_call_release(b2d);
+            com_call_release(buf);
+        }
+
+        // Test IMC1 / IMC3 full-stride chroma layout (contiguous_bytes == 2 * row_bytes * height)
+        // Regression test ensuring ContiguousCopyFrom/To and 1D shadow Lock/Unlock never overflow!
+        for fcc in [make_fourcc(b'I', b'M', b'C', b'1'), make_fourcc(b'I', b'M', b'C', b'3')] {
+            let (w, h) = (10u32, 4u32);
+            let mut buf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreate2DMediaBuffer(w, h, fcc, FALSE, &mut buf), S_OK);
+            let mut b2d: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(buf, &IID_IMF2DBuffer, &mut b2d), S_OK);
+
+            let lock_1d: unsafe extern "win64" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HRESULT =
+                vslot(buf, 3);
+            let unlock_1d: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(buf, 4);
+            let get_contig_len: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT =
+                vslot(b2d, 7);
+            let copy_to: unsafe extern "win64" fn(*mut c_void, *mut u8, u32) -> HRESULT =
+                vslot(b2d, 8);
+            let copy_from: unsafe extern "win64" fn(*mut c_void, *const u8, u32) -> HRESULT =
+                vslot(b2d, 9);
+
+            let mut clen = 0u32;
+            assert_eq!(get_contig_len(b2d, &mut clen), S_OK);
+            // IMC1/IMC3 has bpp=16, alignment=3 -> row_bytes = (10 * 2 + 3) & !3 = 20,
+            // plane_size = row_bytes * height * 2 = 20 * 4 * 2 = 160 (matching Wine 11.23 buffer.c).
+            let row_bytes = 20usize;
+            assert_eq!(clen, (row_bytes * (h as usize) * 2) as u32);
+
+            // Fill luma + active half-width chroma rows (zeros in chroma row right-half padding)
+            let mut src_imc = vec![0u8; clen as usize];
+            for r in 0..(h as usize) {
+                for c in 0..row_bytes {
+                    src_imc[r * row_bytes + c] = ((r * 17 + c + 1) & 0xFF) as u8;
+                }
+                for c in 0..(row_bytes / 2) {
+                    src_imc[(h as usize + r) * row_bytes + c] = ((r * 29 + c + 0x80) & 0xFF) as u8;
+                }
+            }
+            assert_eq!(copy_from(b2d, src_imc.as_ptr(), clen), S_OK);
+            let mut dst_imc = vec![0u8; clen as usize];
+            assert_eq!(copy_to(b2d, dst_imc.as_mut_ptr(), clen), S_OK);
+            assert_eq!(dst_imc, src_imc);
+
+            // 1D Lock shadow must allocate full 160 bytes and write back modified active chroma byte
+            let mut p1d: *mut u8 = std::ptr::null_mut();
+            let mut cur_len = 0u32;
+            assert_eq!(lock_1d(buf, &mut p1d, std::ptr::null_mut(), &mut cur_len), S_OK);
+            assert_eq!(cur_len, clen);
+            let target_off = (h as usize + 3) * row_bytes + (row_bytes / 2 - 1);
+            assert_eq!(*p1d.add(target_off), src_imc[target_off]);
+            *p1d.add(target_off) ^= 0x3C;
+            assert_eq!(unlock_1d(buf), S_OK);
+
+            let mut after_imc = vec![0u8; clen as usize];
+            assert_eq!(copy_to(b2d, after_imc.as_mut_ptr(), clen), S_OK);
+            assert_eq!(after_imc[target_off], src_imc[target_off] ^ 0x3C);
+
+            com_call_release(b2d);
+            com_call_release(buf);
+        }
+    }
+}
+
+#[test]
+fn mfplat_serial_work_queues_timers_cancel_local_mft_and_event_shutdown() {
+    use crate::com::{com_call_add_ref, com_call_slot, read_guid, register_vtable, write_null_out};
+    use crate::types::{E_NOINTERFACE, E_NOTIMPL};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    unsafe {
+        assert_eq!(MFStartup(MF_VERSION, 0), S_OK);
+
+        // Helper COM callback recording execution order and checking zero concurrent overlap.
+        #[repr(C)]
+        struct SerialCb {
+            vtbl: *const usize,
+            refs: AtomicU32,
+            active: Arc<AtomicUsize>,
+            overlap_seen: Arc<AtomicBool>,
+            order: Arc<(Mutex<Vec<u32>>, Condvar)>,
+        }
+        unsafe extern "win64" fn scb_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            write_null_out(ppv);
+            let g = read_guid(riid).unwrap();
+            if g == IID_IUnknown || g == IID_IMFAsyncCallback {
+                (&*(this as *const SerialCb)).refs.fetch_add(1, Ordering::Relaxed);
+                std::ptr::write_unaligned(ppv, this as *mut c_void);
+                return S_OK;
+            }
+            E_NOINTERFACE
+        }
+        unsafe extern "win64" fn scb_add_ref(this: usize) -> u32 {
+            (&*(this as *const SerialCb)).refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "win64" fn scb_release(this: usize) -> u32 {
+            let c = &*(this as *const SerialCb);
+            let prev = c.refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(this as *mut SerialCb));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn scb_get_params(_this: usize, _f: *mut u32, _q: *mut u32) -> HRESULT {
+            E_NOTIMPL
+        }
+        unsafe extern "win64" fn scb_invoke(this: usize, ar: *mut c_void) -> HRESULT {
+            let c = &*(this as *const SerialCb);
+            if c.active.fetch_add(1, Ordering::SeqCst) != 0 {
+                c.overlap_seen.store(true, Ordering::SeqCst);
+            }
+            // Read item index from state IMFAttributes
+            let mut st: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(ar, 3, (&mut st as *mut *mut c_void) as u64, 0, 0), S_OK);
+            let k = guid("aaaaaaaa-0000-0000-0000-000000000001");
+            let mut idx = 0u32;
+            assert_eq!(com_call_slot(st, 7, (&k as *const Guid) as u64, (&mut idx as *mut u32) as u64, 0), S_OK);
+            com_call_release(st);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            {
+                let (m, cv) = &*c.order;
+                m.lock().unwrap().push(idx);
+                cv.notify_all();
+            }
+            c.active.fetch_sub(1, Ordering::SeqCst);
+            S_OK
+        }
+        static SCB_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let scb_vtbl = SCB_VTBL.get_or_init(|| {
+            register_vtable([
+                scb_qi as *const () as usize,
+                scb_add_ref as *const () as usize,
+                scb_release as *const () as usize,
+                scb_get_params as *const () as usize,
+                scb_invoke as *const () as usize,
+            ])
+        });
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let overlap = Arc::new(AtomicBool::new(false));
+        let order = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let cb = Box::into_raw(Box::new(SerialCb {
+            vtbl: scb_vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
+            active: Arc::clone(&active),
+            overlap_seen: Arc::clone(&overlap),
+            order: Arc::clone(&order),
+        })) as *mut c_void;
+
+        // 1. Serial work queue over MULTITHREADED enforces strict FIFO & non-overlapping execution
+        let mut sq1 = 0u32;
+        assert_eq!(
+            MFAllocateSerialWorkQueue(MFASYNC_CALLBACK_QUEUE_MULTITHREADED, &mut sq1),
+            S_OK
+        );
+        // Chained serial queue targeting sq1
+        let mut sq2 = 0u32;
+        assert_eq!(MFAllocateSerialWorkQueue(sq1, &mut sq2), S_OK);
+        assert_eq!(MFLockWorkQueue(sq2), S_OK);
+
+        let k = guid("aaaaaaaa-0000-0000-0000-000000000001");
+        const N: u32 = 16;
+        for i in 0..N {
+            let mut st: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateAttributes(&mut st, 1), S_OK);
+            assert_eq!(com_call_slot(st, 21, (&k as *const Guid) as u64, i as u64, 0), S_OK);
+            assert_eq!(MFPutWorkItem2(sq2, 0, cb, st), S_OK);
+            com_call_release(st);
+        }
+
+        {
+            let (m, cv) = &*order;
+            let mut g = m.lock().unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while g.len() < N as usize {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "serial work queue timed out");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            assert_eq!(*g, (0..N).collect::<Vec<u32>>());
+        }
+        assert!(!overlap.load(Ordering::SeqCst), "serial queue ran items concurrently!");
+        assert_eq!(MFUnlockWorkQueue(sq2), S_OK);
+        assert_eq!(MFUnlockWorkQueue(sq2), S_OK);
+        assert_eq!(MFUnlockWorkQueue(sq1), S_OK);
+
+        // 2. MFScheduleWorkItem / MFCancelWorkItem / MFGetTimerPeriodicity
+        let mut period = 0u32;
+        assert_eq!(MFGetTimerPeriodicity(&mut period), S_OK);
+        assert!(period > 0);
+
+        let mut cancel_key = 0u64;
+        let mut st_cancel: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut st_cancel, 1), S_OK);
+        assert_eq!(com_call_slot(st_cancel, 21, (&k as *const Guid) as u64, 999, 0), S_OK);
+        // Schedule 5 seconds in the future and immediately cancel -> must never fire
+        assert_eq!(MFScheduleWorkItem(cb, st_cancel, -5000, &mut cancel_key), S_OK);
+        assert_ne!(cancel_key, 0);
+        assert_eq!(MFCancelWorkItem(cancel_key), S_OK);
+        assert_eq!(MFCancelWorkItem(cancel_key), MF_E_NOT_FOUND);
+        com_call_release(st_cancel);
+
+        // Schedule 20ms in the future -> fires cleanly
+        let mut fire_key = 0u64;
+        let mut st_fire: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut st_fire, 1), S_OK);
+        assert_eq!(com_call_slot(st_fire, 21, (&k as *const Guid) as u64, 777, 0), S_OK);
+        assert_eq!(MFScheduleWorkItem(cb, st_fire, -20, &mut fire_key), S_OK);
+        com_call_release(st_fire);
+        {
+            let (m, cv) = &*order;
+            let mut g = m.lock().unwrap();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !g.contains(&777) {
+                let rem = dl.saturating_duration_since(std::time::Instant::now());
+                assert!(!rem.is_zero(), "scheduled work item timed out");
+                let (ng, _) = cv.wait_timeout(g, rem).unwrap();
+                g = ng;
+            }
+            assert!(!g.contains(&999), "cancelled work item must not fire");
+        }
+        // Extreme negative timeout (i64::MIN) must NOT panic on Instant arithmetic and must cancel cleanly.
+        let mut min_key = 0u64;
+        assert_eq!(MFScheduleWorkItem(cb, std::ptr::null_mut(), i64::MIN, &mut min_key), S_OK);
+        assert_ne!(min_key, 0);
+        assert_eq!(MFCancelWorkItem(min_key), S_OK);
+
+        com_call_release(cb);
+
+        // 3. IMFMediaEventQueue blocking GetEvent(0) woken by Shutdown() returns MF_E_SHUTDOWN
+        let mut eq: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateEventQueue(&mut eq), S_OK);
+        com_call_add_ref(eq);
+        let eq_addr = eq as usize;
+        let waiter = std::thread::spawn(move || {
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            let hr = com_call_slot(
+                eq_addr as *mut c_void,
+                3,
+                0,
+                (&mut ev as *mut *mut c_void) as u64,
+                0,
+            );
+            if !ev.is_null() {
+                com_call_release(ev);
+            }
+            com_call_release(eq_addr as *mut c_void);
+            hr
+        });
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // IMFMediaEventQueue::Shutdown = slot 9
+        assert_eq!(com_call_slot(eq, 9, 0, 0, 0), S_OK);
+        assert_eq!(waiter.join().unwrap(), MF_E_SHUTDOWN);
+        com_call_release(eq);
+
+        // 4. MFTRegisterLocal + MFTEnumEx + MFTUnregisterLocal
+        #[repr(C)]
+        struct LocalCf {
+            vtbl: *const usize,
+            refs: AtomicU32,
+        }
+        unsafe extern "win64" fn cf_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            write_null_out(ppv);
+            let g = read_guid(riid).unwrap();
+            if g == IID_IUnknown {
+                (&*(this as *const LocalCf)).refs.fetch_add(1, Ordering::Relaxed);
+                std::ptr::write_unaligned(ppv, this as *mut c_void);
+                return S_OK;
+            }
+            E_NOINTERFACE
+        }
+        unsafe extern "win64" fn cf_add_ref(this: usize) -> u32 {
+            (&*(this as *const LocalCf)).refs.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "win64" fn cf_release(this: usize) -> u32 {
+            let c = &*(this as *const LocalCf);
+            let prev = c.refs.fetch_sub(1, Ordering::Release);
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(this as *mut LocalCf));
+                0
+            } else {
+                prev.saturating_sub(1)
+            }
+        }
+        unsafe extern "win64" fn cf_create(_this: usize, _outer: *mut c_void, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+            let mut a: *mut c_void = std::ptr::null_mut();
+            let hr = MFCreateAttributes(&mut a, 1);
+            if hr < 0 {
+                return hr;
+            }
+            let qhr = com_call_qi(a, &read_guid(riid).unwrap(), ppv);
+            com_call_release(a);
+            qhr
+        }
+        unsafe extern "win64" fn cf_lock(_this: usize, _lock: BOOL) -> HRESULT {
+            S_OK
+        }
+        static CF_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let cf_vtbl = CF_VTBL.get_or_init(|| {
+            register_vtable([
+                cf_qi as *const () as usize,
+                cf_add_ref as *const () as usize,
+                cf_release as *const () as usize,
+                cf_create as *const () as usize,
+                cf_lock as *const () as usize,
+            ])
+        });
+        let cf = Box::into_raw(Box::new(LocalCf {
+            vtbl: cf_vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
+        })) as *mut c_void;
+
+        let local_cat = guid("99999999-1111-2222-3333-444444444444");
+        let name_w = crate::strings::to_wide_z("Local Test MFT");
+        let in_t = mft_enum::MftRegisterTypeInfo {
+            guid_major_type: format_helpers::MF_MEDIA_TYPE_VIDEO,
+            guid_subtype: format_helpers::MF_VIDEO_FORMAT_YUY2,
+        };
+        let out_t = mft_enum::MftRegisterTypeInfo {
+            guid_major_type: format_helpers::MF_MEDIA_TYPE_VIDEO,
+            guid_subtype: format_helpers::MF_VIDEO_FORMAT_RGB32,
+        };
+        assert_eq!(
+            MFTRegisterLocal(cf, &local_cat, name_w.as_ptr(), 0, 1, &in_t, 1, &out_t),
+            S_OK
+        );
+        let mut acts: *mut *mut c_void = std::ptr::null_mut();
+        let mut cnt = 0u32;
+        assert_eq!(
+            MFTEnumEx(
+                &local_cat,
+                mft_enum::MFT_ENUM_FLAG_LOCALMFT,
+                &in_t,
+                &out_t,
+                &mut acts,
+                &mut cnt
+            ),
+            S_OK
+        );
+        assert_eq!(cnt, 1);
+        let act = std::ptr::read_unaligned(acts);
+        let mut inst: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            com_call_slot(
+                act,
+                33,
+                (&IID_IMFAttributes as *const Guid) as u64,
+                (&mut inst as *mut *mut c_void) as u64,
+                0,
+            ),
+            S_OK
+        );
+        assert!(!inst.is_null());
+        com_call_release(inst);
+        com_call_release(act);
+        CoTaskMemFree(acts as *mut c_void);
+
+        assert_eq!(MFTUnregisterLocal(cf), S_OK);
+        assert_eq!(com_call_release(cf), 0);
+        assert_eq!(MFShutdown(), S_OK);
+    }
+}

@@ -24,6 +24,7 @@ pub(crate) mod descriptors;
 mod dxgi_buffer;
 mod dxgi_manager;
 mod events;
+pub(crate) mod format_helpers;
 pub(crate) mod mft_enum;
 pub(crate) mod sample;
 
@@ -262,6 +263,17 @@ pub unsafe extern "win64" fn MFAllocateWorkQueue(pdw_work_queue: *mut u32) -> HR
     async_work::allocate_work_queue(pdw_work_queue)
 }
 
+pub unsafe extern "win64" fn MFAllocateSerialWorkQueue(
+    dw_work_queue: u32,
+    pdw_work_queue: *mut u32,
+) -> HRESULT {
+    async_work::allocate_serial_work_queue(dw_work_queue, pdw_work_queue)
+}
+
+pub unsafe extern "win64" fn MFLockWorkQueue(dw_work_queue: u32) -> HRESULT {
+    async_work::lock_work_queue(dw_work_queue)
+}
+
 pub unsafe extern "win64" fn MFUnlockWorkQueue(dw_work_queue: u32) -> HRESULT {
     async_work::unlock_work_queue(dw_work_queue)
 }
@@ -274,11 +286,154 @@ pub unsafe extern "win64" fn MFPutWorkItem(
     async_work::put_work_item(dw_queue, p_callback, p_state)
 }
 
+pub unsafe extern "win64" fn MFPutWorkItem2(
+    dw_queue: u32,
+    l_priority: i32,
+    p_callback: *mut c_void,
+    p_state: *mut c_void,
+) -> HRESULT {
+    async_work::put_work_item2(dw_queue, l_priority, p_callback, p_state)
+}
+
 pub unsafe extern "win64" fn MFPutWorkItemEx(
     dw_queue: u32,
     p_result: *mut c_void,
 ) -> HRESULT {
     async_work::put_work_item_ex(dw_queue, p_result)
+}
+
+pub unsafe extern "win64" fn MFPutWorkItemEx2(
+    dw_queue: u32,
+    l_priority: i32,
+    p_result: *mut c_void,
+) -> HRESULT {
+    async_work::put_work_item_ex2(dw_queue, l_priority, p_result)
+}
+
+pub unsafe extern "win64" fn MFScheduleWorkItem(
+    p_callback: *mut c_void,
+    p_state: *mut c_void,
+    timeout: i64,
+    p_key: *mut u64,
+) -> HRESULT {
+    async_work::schedule_work_item(p_callback, p_state, timeout, p_key)
+}
+
+pub unsafe extern "win64" fn MFScheduleWorkItemEx(
+    p_result: *mut c_void,
+    timeout: i64,
+    p_key: *mut u64,
+) -> HRESULT {
+    async_work::schedule_work_item_ex(p_result, timeout, p_key)
+}
+
+pub unsafe extern "win64" fn MFCancelWorkItem(key: u64) -> HRESULT {
+    async_work::cancel_work_item(key)
+}
+
+pub unsafe extern "win64" fn MFGetTimerPeriodicity(pdw_periodicity: *mut u32) -> HRESULT {
+    async_work::get_timer_periodicity(pdw_periodicity)
+}
+
+pub unsafe extern "win64" fn MFGetStrideForBitmapInfoHeader(
+    dw_format: u32,
+    dw_width: u32,
+    pl_stride: *mut i32,
+) -> HRESULT {
+    format_helpers::get_stride_for_bitmap_info_header(dw_format, dw_width, pl_stride)
+}
+
+pub unsafe extern "win64" fn MFCalculateImageSize(
+    guid_subtype: *const Guid,
+    un_width: u32,
+    un_height: u32,
+    pcb_image_size: *mut u32,
+) -> HRESULT {
+    format_helpers::calculate_image_size(guid_subtype, un_width, un_height, pcb_image_size)
+}
+
+pub unsafe extern "win64" fn MFGetPlaneSize(
+    dw_format: u32,
+    dw_width: u32,
+    dw_height: u32,
+    pdw_size: *mut u32,
+) -> HRESULT {
+    format_helpers::get_plane_size(dw_format, dw_width, dw_height, pdw_size)
+}
+
+pub unsafe extern "win64" fn MFCompareFullToPartialMediaType(
+    p_mf_type_full: *mut c_void,
+    p_mf_type_partial: *mut c_void,
+) -> BOOL {
+    format_helpers::compare_full_to_partial_media_type(p_mf_type_full, p_mf_type_partial)
+}
+
+pub unsafe extern "win64" fn MFInitMediaTypeFromWaveFormatEx(
+    p_mf_type: *mut c_void,
+    p_wave_format: *const u8,
+    cb_buf_size: u32,
+) -> HRESULT {
+    format_helpers::init_media_type_from_wave_format_ex(p_mf_type, p_wave_format, cb_buf_size)
+}
+
+pub unsafe extern "win64" fn MFCreateWaveFormatExFromMFMediaType(
+    p_mf_type: *mut c_void,
+    pp_wf: *mut *mut u8,
+    pcb_size: *mut u32,
+    flags: u32,
+) -> HRESULT {
+    format_helpers::create_wave_format_ex_from_media_type(p_mf_type, pp_wf, pcb_size, flags)
+}
+
+pub unsafe extern "win64" fn MFInitMediaTypeFromVideoInfoHeader(
+    p_mf_type: *mut c_void,
+    p_vih: *const u8,
+    cb_buf_size: u32,
+    p_subtype: *const Guid,
+) -> HRESULT {
+    format_helpers::init_media_type_from_video_info_header(p_mf_type, p_vih, cb_buf_size, p_subtype)
+}
+
+pub unsafe extern "win64" fn MFInitMediaTypeFromVideoInfoHeader2(
+    p_mf_type: *mut c_void,
+    p_vih2: *const u8,
+    cb_buf_size: u32,
+    p_subtype: *const Guid,
+) -> HRESULT {
+    format_helpers::init_media_type_from_video_info_header2(
+        p_mf_type,
+        p_vih2,
+        cb_buf_size,
+        p_subtype,
+    )
+}
+
+pub unsafe extern "win64" fn MFFrameRateToAverageTimePerFrame(
+    un_numerator: u32,
+    un_denominator: u32,
+    pun_average_time_per_frame: *mut u64,
+) -> HRESULT {
+    format_helpers::frame_rate_to_avg_time_per_frame(
+        un_numerator,
+        un_denominator,
+        pun_average_time_per_frame,
+    )
+}
+
+pub unsafe extern "win64" fn MFAverageTimePerFrameToFrameRate(
+    un_average_time_per_frame: u64,
+    pun_numerator: *mut u32,
+    pun_denominator: *mut u32,
+) -> HRESULT {
+    format_helpers::avg_time_per_frame_to_frame_rate(
+        un_average_time_per_frame,
+        pun_numerator,
+        pun_denominator,
+    )
+}
+
+pub unsafe extern "win64" fn MFllMulDiv(a: i64, b: i64, c: i64, d: i64) -> i64 {
+    format_helpers::ll_mul_div(a, b, c, d)
 }
 
 pub unsafe extern "win64" fn MFCreateMediaEvent(
@@ -343,6 +498,32 @@ pub unsafe extern "win64" fn MFTEnumEx(
         ppp_mft_activate,
         pnum_mft_activate,
     )
+}
+
+pub unsafe extern "win64" fn MFTRegisterLocal(
+    p_class_factory: *mut c_void,
+    guid_category: *const Guid,
+    psz_name: *const u16,
+    flags: u32,
+    c_input_types: u32,
+    p_input_types: *const mft_enum::MftRegisterTypeInfo,
+    c_output_types: u32,
+    p_output_types: *const mft_enum::MftRegisterTypeInfo,
+) -> HRESULT {
+    mft_enum::mft_register_local(
+        p_class_factory,
+        guid_category,
+        psz_name,
+        flags,
+        c_input_types,
+        p_input_types,
+        c_output_types,
+        p_output_types,
+    )
+}
+
+pub unsafe extern "win64" fn MFTUnregisterLocal(p_class_factory: *mut c_void) -> HRESULT {
+    mft_enum::mft_unregister_local(p_class_factory)
 }
 
 // ============================================================================
