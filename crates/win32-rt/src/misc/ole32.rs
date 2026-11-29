@@ -18,14 +18,18 @@ const REGDB_E_CLASSNOTREG: HRESULT = 0x8004_0154u32 as i32;
 const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as i32;
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 const CO_E_CLASSSTRING: HRESULT = 0x8004_01F3u32 as i32;
+const CO_E_IIDSTRING: HRESULT = 0x8004_01F4u32 as i32;
+const CO_S_NOTALLINTERFACES: HRESULT = 0x0008_0012;
 const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106u32 as i32;
 const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const CLSCTX_INPROC_SERVER: u32 = 0x1;
 const STG_E_INVALIDFUNCTION: HRESULT = 0x8003_0001u32 as i32;
 const STG_E_INVALIDPOINTER: HRESULT = 0x8003_0009u32 as i32;
+const STG_E_SEEKERROR: HRESULT = 0x8003_0019u32 as i32;
 const STG_E_INVALIDPARAMETER: HRESULT = 0x8003_0057u32 as i32;
 const STG_E_MEDIUMFULL: HRESULT = 0x8003_0070u32 as i32;
 const STG_E_INVALIDFLAG: HRESULT = 0x8003_00FFu32 as i32;
+const HKEY_CLASSES_ROOT_RAW: usize = 0x8000_0000;
 const DRAGDROP_E_NOTREGISTERED: HRESULT = 0x8004_0100u32 as i32;
 const DRAGDROP_E_ALREADYREGISTERED: HRESULT = 0x8004_0101u32 as i32;
 const DRAGDROP_E_INVALIDHWND: HRESULT = 0x8004_0102u32 as i32;
@@ -477,6 +481,14 @@ pub unsafe extern "win64" fn CoCreateInstance(
     if let Some(hr) = super::msctf::create_instance(clsid, iid, outer, out) {
         return hr;
     }
+    if let (Some(c), Some(i)) = (
+        crate::com::read_guid_from_bytes(clsid),
+        crate::com::read_guid_from_bytes(iid),
+    ) {
+        if let Some(hr) = super::shell32::create_instance(&c, &i, outer, out) {
+            return hr;
+        }
+    }
     if let Some(clsid_bytes) = read_guid_bytes(clsid) {
         if clsid_bytes == CLSID_INPROCFREEMARSHALER_BYTES {
             let mut ftm_unk: *mut c_void = std::ptr::null_mut();
@@ -535,6 +547,76 @@ pub unsafe extern "win64" fn CoCreateInstance(
     let iid_g = read_guid_bytes(iid).map(crate::com::Guid::from_bytes);
     crate::com::warn_unknown_clsid_once("CoCreateInstance", clsid_g.as_ref(), iid_g.as_ref());
     REGDB_E_CLASSNOTREG
+}
+
+/// Based on Wine 11.23 `dlls/combase/combase.c` (`CoCreateInstanceEx`, LGPL-2.1-or-later).
+/// `MULTI_QI` layout (24 bytes on x86-64): `{ pIID: *const u8 @+0, pItf: *mut c_void @+8, hr: HRESULT @+16 }`.
+pub unsafe extern "win64" fn CoCreateInstanceEx(
+    clsid: *const u8,
+    outer: *mut c_void,
+    ctx: u32,
+    _server_info: *mut c_void,
+    count: u32,
+    results: *mut u8,
+) -> HRESULT {
+    if count == 0 || results.is_null() {
+        return E_INVALIDARG;
+    }
+    let n = count as usize;
+    // Initialize every MULTI_QI entry and validate IID pointers before creating the instance.
+    for i in 0..n {
+        let entry = results.add(i * 24);
+        let piid = std::ptr::read_unaligned(entry as *const *const u8);
+        std::ptr::write_unaligned(entry.add(8) as *mut *mut c_void, std::ptr::null_mut());
+        std::ptr::write_unaligned(entry.add(16) as *mut HRESULT, E_NOINTERFACE);
+        if piid.is_null() {
+            return E_INVALIDARG;
+        }
+    }
+
+    let mut punk: *mut c_void = std::ptr::null_mut();
+    let hr_create = CoCreateInstance(clsid, outer, ctx, IID_IUNKNOWN_BYTES.as_ptr(), &mut punk);
+    if hr_create < 0 || punk.is_null() {
+        let err_hr = if hr_create < 0 { hr_create } else { E_NOINTERFACE };
+        for i in 0..n {
+            std::ptr::write_unaligned(results.add(i * 24 + 16) as *mut HRESULT, err_hr);
+        }
+        return err_hr;
+    }
+
+    let mut succeeded = 0usize;
+    for i in 0..n {
+        let entry = results.add(i * 24);
+        let piid = std::ptr::read_unaligned(entry as *const *const u8);
+        let mut iface: *mut c_void = std::ptr::null_mut();
+        let qhr = com_call_qi(punk, piid, &mut iface);
+        std::ptr::write_unaligned(entry.add(8) as *mut *mut c_void, iface);
+        std::ptr::write_unaligned(entry.add(16) as *mut HRESULT, qhr);
+        if qhr >= 0 {
+            succeeded += 1;
+        }
+    }
+    com_call_release(punk);
+
+    if succeeded == n {
+        S_OK
+    } else if succeeded > 0 {
+        CO_S_NOTALLINTERFACES
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+/// Based on Wine 11.23 `dlls/combase/combase.c` (`CoCreateInstanceFromApp`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn CoCreateInstanceFromApp(
+    clsid: *const u8,
+    outer: *mut c_void,
+    ctx: u32,
+    reserved: *mut c_void,
+    count: u32,
+    results: *mut u8,
+) -> HRESULT {
+    CoCreateInstanceEx(clsid, outer, ctx, reserved, count, results)
 }
 
 pub unsafe extern "win64" fn CoSetProxyBlanket(
@@ -1008,6 +1090,9 @@ unsafe fn is_registered_com_class(clsid: &[u8; 16]) -> bool {
             return true;
         }
     }
+    if crate::com::Guid::from_bytes(*clsid) == crate::com::CLSID_ShellItem {
+        return true;
+    }
     if let Ok(factories) = EXTRA_COM_FACTORIES.read() {
         let probe_iid = [0u8; 16];
         for factory in factories.iter().rev() {
@@ -1118,6 +1203,11 @@ pub unsafe extern "win64" fn StringFromCLSID(rclsid: *const u8, lplpsz: *mut LPW
     S_OK
 }
 
+/// Based on Wine 11.23 `dlls/combase/combase.c` (`StringFromIID`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn StringFromIID(riid: *const u8, lplpsz: *mut LPWSTR) -> HRESULT {
+    StringFromCLSID(riid, lplpsz)
+}
+
 // ---------------------------------------------------------------------------
 // 14-slot Win64 COM `IStream` backed by `GlobalAlloc` / `GlobalReAlloc` / `GlobalFree`
 // ---------------------------------------------------------------------------
@@ -1182,6 +1272,10 @@ impl Drop for HGlobalBacking {
 impl HGlobalBacking {
     unsafe fn resize(&mut self, new_size: usize) -> Result<(), HRESULT> {
         let old_size = self.size;
+        if new_size == old_size && self.hglobal != 0 {
+            self.mtime = now_filetime();
+            return Ok(());
+        }
         let alloc_bytes = new_size.max(1);
         let new_h = if self.hglobal == 0 {
             crate::kernel32::memory::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, alloc_bytes)
@@ -1363,6 +1457,7 @@ unsafe extern "win64" fn stream_write(
     S_OK
 }
 
+/// Based on Wine 11.23 `dlls/combase/hglobalstream.c` (`stream_Seek`, LGPL-2.1-or-later).
 unsafe extern "win64" fn stream_seek(
     this: *mut HGlobalStreamObj,
     dlib_move: i64,
@@ -1370,15 +1465,24 @@ unsafe extern "win64" fn stream_seek(
     plib_new_position: *mut u64,
 ) -> HRESULT {
     let obj = &*this;
+    let cur = obj.pos.load(Ordering::Acquire);
     let base: i128 = match dw_origin {
         STREAM_SEEK_SET => 0,
-        STREAM_SEEK_CUR => obj.pos.load(Ordering::Acquire) as i128,
+        STREAM_SEEK_CUR => cur as i128,
         STREAM_SEEK_END => obj.backing.lock().unwrap().size as i128,
-        _ => return STG_E_INVALIDFUNCTION,
+        _ => {
+            if !plib_new_position.is_null() {
+                std::ptr::write_unaligned(plib_new_position, cur);
+            }
+            return STG_E_SEEKERROR;
+        }
     };
     let target = base + (dlib_move as i128);
     if target < 0 || target > i64::MAX as i128 {
-        return STG_E_INVALIDFUNCTION;
+        if !plib_new_position.is_null() {
+            std::ptr::write_unaligned(plib_new_position, cur);
+        }
+        return STG_E_SEEKERROR;
     }
     let new_pos = target as u64;
     obj.pos.store(new_pos, Ordering::Release);
@@ -1416,6 +1520,9 @@ unsafe extern "win64" fn stream_copy_to(
     if pstm.is_null() {
         return STG_E_INVALIDPOINTER;
     }
+    if cb == 0 {
+        return S_OK;
+    }
     let snapshot: Vec<u8> = {
         let obj = &*this;
         let backing = obj.backing.lock().unwrap();
@@ -1452,6 +1559,9 @@ unsafe extern "win64" fn stream_copy_to(
         offset += chunk as usize;
         if hr < 0 {
             final_hr = hr;
+            break;
+        }
+        if written < chunk {
             break;
         }
     }
@@ -1710,7 +1820,8 @@ pub unsafe extern "win64" fn PropVariantClear(pv: *mut u8) -> HRESULT {
                     }
                 }
                 VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_I4 | VT_UI4 | VT_I8 | VT_UI8 | VT_R4 | VT_R8
-                | VT_BOOL | VT_ERROR | VT_CY | VT_DATE | VT_FILETIME | VT_CLSID | VT_INT | VT_UINT => {}
+                | VT_BOOL | VT_ERROR | VT_CY | VT_DATE | VT_DECIMAL | VT_FILETIME | VT_CLSID
+                | VT_INT | VT_UINT => {}
                 _ => {
                     hr = STG_E_INVALIDPARAMETER;
                 }
@@ -1889,14 +2000,14 @@ unsafe fn propvariant_copy_depth(dst: *mut u8, src: *const u8, depth: u8) -> HRE
         } else {
             match base {
                 VT_I1 | VT_UI1 | VT_I2 | VT_UI2 | VT_BOOL | VT_I4 | VT_UI4 | VT_R4 | VT_ERROR
-                | VT_INT | VT_UINT | VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_FILETIME
-                | VT_CLSID => {
+                | VT_INT | VT_UINT | VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_DECIMAL
+                | VT_FILETIME | VT_CLSID => {
                     let elem_sz: usize = match base {
                         VT_I1 | VT_UI1 => 1,
                         VT_I2 | VT_UI2 | VT_BOOL => 2,
                         VT_I4 | VT_UI4 | VT_R4 | VT_ERROR | VT_INT | VT_UINT => 4,
                         VT_I8 | VT_UI8 | VT_R8 | VT_CY | VT_DATE | VT_FILETIME => 8,
-                        VT_CLSID => 16,
+                        VT_DECIMAL | VT_CLSID => 16,
                         _ => unreachable!(),
                     };
                     match c_elems.checked_mul(elem_sz) {
@@ -2241,6 +2352,21 @@ unsafe fn propvariant_copy_depth(dst: *mut u8, src: *const u8, depth: u8) -> HRE
 /// Deep-copies a `PROPVARIANT` into an uninitialized destination `PROPVARIANT`.
 pub unsafe extern "win64" fn PropVariantCopy(pvar_dest: *mut u8, pvar_src: *const u8) -> HRESULT {
     propvariant_copy_depth(pvar_dest, pvar_src, 0)
+}
+
+/// Based on Wine 11.23 `dlls/combase/combase.c` (`FreePropVariantArray`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn FreePropVariantArray(c_variants: u32, rgvars: *mut u8) -> HRESULT {
+    if rgvars.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut first_err = S_OK;
+    for i in 0..c_variants as usize {
+        let hr = PropVariantClear(rgvars.add(i * 24));
+        if hr < 0 && first_err == S_OK {
+            first_err = hr;
+        }
+    }
+    first_err
 }
 
 // ---------------------------------------------------------------------------
@@ -4422,6 +4548,87 @@ fn parse_guid_str(s: &str) -> Option<[u8; 16]> {
     Some(g)
 }
 
+/// Strict braced `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` GUID parser matching
+/// Wine 11.23 `dlls/combase/combase.c` (`guid_from_string`, LGPL-2.1-or-later).
+fn parse_guid_str_braced(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 38 || !s.starts_with('{') || !s.ends_with('}') {
+        return None;
+    }
+    parse_guid_str(&s[1..37])
+}
+
+unsafe fn lookup_progid_clsid(progid: &str) -> Option<[u8; 16]> {
+    if progid.is_empty() {
+        return None;
+    }
+    let subkey = crate::strings::to_wide_z(&format!("{progid}\\CLSID"));
+    let mut hkey: HANDLE = std::ptr::null_mut();
+    let status = crate::advapi32::RegOpenKeyExW(
+        HKEY_CLASSES_ROOT_RAW as HANDLE,
+        subkey.as_ptr(),
+        0,
+        0x0002_0019, // KEY_READ
+        &mut hkey,
+    );
+    if status != 0 || hkey.is_null() {
+        return None;
+    }
+    let mut ty: u32 = 0;
+    let mut buf = [0u8; 256];
+    let mut cb: u32 = buf.len() as u32;
+    let q = crate::advapi32::RegQueryValueExW(
+        hkey,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        &mut ty,
+        buf.as_mut_ptr(),
+        &mut cb,
+    );
+    crate::advapi32::RegCloseKey(hkey);
+    if q != 0 || (ty != 1 && ty != 2) || cb < 2 {
+        return None;
+    }
+    let u16_count = (cb as usize) / 2;
+    let mut units = Vec::with_capacity(u16_count);
+    for i in 0..u16_count {
+        let u = u16::from_le_bytes([buf[i * 2], buf[i * 2 + 1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    let val = String::from_utf16_lossy(&units);
+    parse_guid_str_braced(val.trim()).or_else(|| parse_guid_str(val.trim()))
+}
+
+/// Based on Wine 11.23 `dlls/combase/combase.c` (`CLSIDFromProgID`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn CLSIDFromProgID(lpsz_progid: LPCWSTR, lpclsid: *mut u8) -> HRESULT {
+    if lpclsid.is_null() {
+        return E_INVALIDARG;
+    }
+    std::ptr::write_bytes(lpclsid, 0, 16);
+    if lpsz_progid.is_null() {
+        return E_INVALIDARG;
+    }
+    let s = crate::strings::from_wide(lpsz_progid);
+    if s.is_empty() {
+        return CO_E_CLASSSTRING;
+    }
+    match lookup_progid_clsid(&s) {
+        Some(g) => {
+            std::ptr::copy_nonoverlapping(g.as_ptr(), lpclsid, 16);
+            S_OK
+        }
+        None => CO_E_CLASSSTRING,
+    }
+}
+
+/// Based on Wine 11.23 `dlls/combase/combase.c` (`CLSIDFromProgIDEx`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn CLSIDFromProgIDEx(lpsz_progid: LPCWSTR, lpclsid: *mut u8) -> HRESULT {
+    CLSIDFromProgID(lpsz_progid, lpclsid)
+}
+
+/// Based on Wine 11.23 `dlls/combase/combase.c` (`CLSIDFromString`, LGPL-2.1-or-later).
 pub unsafe extern "win64" fn CLSIDFromString(lpsz: LPCWSTR, pclsid: *mut u8) -> HRESULT {
     if pclsid.is_null() {
         return E_INVALIDARG;
@@ -4431,35 +4638,40 @@ pub unsafe extern "win64" fn CLSIDFromString(lpsz: LPCWSTR, pclsid: *mut u8) -> 
         return S_OK;
     }
     let s = crate::strings::from_wide(lpsz);
-    match parse_guid_str(&s) {
-        Some(g) => {
-            std::ptr::copy_nonoverlapping(g.as_ptr(), pclsid, 16);
-            S_OK
-        }
-        None => {
-            std::ptr::write_bytes(pclsid, 0, 16);
-            CO_E_CLASSSTRING
-        }
+    if let Some(g) = parse_guid_str_braced(&s) {
+        std::ptr::copy_nonoverlapping(g.as_ptr(), pclsid, 16);
+        return S_OK;
     }
+    if let Some(g) = lookup_progid_clsid(&s) {
+        std::ptr::copy_nonoverlapping(g.as_ptr(), pclsid, 16);
+        return S_OK;
+    }
+    std::ptr::write_bytes(pclsid, 0, 16);
+    CO_E_CLASSSTRING
 }
 
+/// Based on Wine 11.23 `dlls/combase/combase.c` (`IIDFromString`, LGPL-2.1-or-later).
 pub unsafe extern "win64" fn IIDFromString(lpsz: LPCWSTR, lpiid: *mut u8) -> HRESULT {
     if lpiid.is_null() {
         return E_INVALIDARG;
     }
     if lpsz.is_null() {
         std::ptr::write_bytes(lpiid, 0, 16);
-        return E_INVALIDARG;
+        return S_OK;
     }
     let s = crate::strings::from_wide(lpsz);
-    match parse_guid_str(&s) {
+    if s.encode_utf16().count() != 38 {
+        std::ptr::write_bytes(lpiid, 0, 16);
+        return E_INVALIDARG;
+    }
+    match parse_guid_str_braced(&s) {
         Some(g) => {
             std::ptr::copy_nonoverlapping(g.as_ptr(), lpiid, 16);
             S_OK
         }
         None => {
             std::ptr::write_bytes(lpiid, 0, 16);
-            E_INVALIDARG
+            CO_E_IIDSTRING
         }
     }
 }
@@ -6306,6 +6518,164 @@ mod tests {
             let z = CoTaskMemRealloc(std::ptr::null_mut(), 0);
             assert!(!z.is_null());
             CoTaskMemFree(z);
+        }
+    }
+
+    #[test]
+    fn wine_11_23_stream_seek_error_propvariant_guid_and_co_create_ex() {
+        unsafe {
+            // 1. IStream::Seek returns STG_E_SEEKERROR on bad origin or negative seek and writes unchanged pos.
+            let mut pstm: *mut c_void = std::ptr::null_mut();
+            assert_eq!(CreateStreamOnHGlobal(std::ptr::null_mut(), TRUE, &mut pstm), S_OK);
+            let stm = pstm as *mut HGlobalStreamObj;
+            let vt = &*(*stm).vtbl;
+            assert_eq!((vt.write)(stm, b"abcdef".as_ptr() as *const c_void, 6, std::ptr::null_mut()), S_OK);
+            let mut pos = 999u64;
+            assert_eq!((vt.seek)(stm, 2, STREAM_SEEK_SET, &mut pos), S_OK);
+            assert_eq!(pos, 2);
+            // Negative seek past start -> STG_E_SEEKERROR, pos unchanged (2) written to out.
+            pos = 999;
+            assert_eq!((vt.seek)(stm, -10, STREAM_SEEK_CUR, &mut pos), STG_E_SEEKERROR);
+            assert_eq!(pos, 2);
+            // Bad origin -> STG_E_SEEKERROR, pos unchanged (2) written to out.
+            pos = 999;
+            assert_eq!((vt.seek)(stm, 0, 99, &mut pos), STG_E_SEEKERROR);
+            assert_eq!(pos, 2);
+            // SetSize(0) and CopyTo(0) succeed cleanly.
+            let (mut cr, mut cw) = (99u64, 99u64);
+            assert_eq!((vt.copy_to)(stm, pstm, 0, &mut cr, &mut cw), S_OK);
+            assert_eq!((cr, cw), (0, 0));
+            assert_eq!((vt.set_size)(stm, 0), S_OK);
+            let mut st_buf = [0u8; 80];
+            assert_eq!((vt.stat)(stm, st_buf.as_mut_ptr(), STATFLAG_NONAME), S_OK);
+            assert_eq!(std::ptr::read_unaligned(st_buf.as_ptr() as *const STATSTG).cb_size, 0);
+            assert_eq!((vt.release)(stm), 0);
+
+            // 2. FreePropVariantArray & VT_VECTOR | VT_DECIMAL deep copy.
+            let mut arr = [[0u8; 24]; 2];
+            let s0 = crate::strings::to_wide_z("item0");
+            let p0 = copy_cotask_bytes(s0.as_ptr() as *const u8, s0.len() * 2).unwrap();
+            std::ptr::write_unaligned(arr[0].as_mut_ptr() as *mut u16, 31); // VT_LPWSTR
+            std::ptr::write_unaligned(arr[0].as_mut_ptr().add(8) as *mut *mut u8, p0);
+
+            let dec_elem = [0x11u8; 16];
+            let dvec = copy_cotask_bytes(dec_elem.as_ptr(), 16).unwrap();
+            std::ptr::write_unaligned(arr[1].as_mut_ptr() as *mut u16, 0x1000 | 14); // VT_VECTOR | VT_DECIMAL
+            std::ptr::write_unaligned(arr[1].as_mut_ptr().add(8) as *mut u32, 1);
+            std::ptr::write_unaligned(arr[1].as_mut_ptr().add(16) as *mut *mut u8, dvec);
+            let mut dec_copy = [0u8; 24];
+            assert_eq!(PropVariantCopy(dec_copy.as_mut_ptr(), arr[1].as_ptr()), S_OK);
+            assert_eq!(FreePropVariantArray(2, arr.as_mut_ptr() as *mut u8), S_OK);
+            assert_eq!(std::ptr::read_unaligned(arr[0].as_ptr() as *const u16), 0);
+            assert_eq!(std::ptr::read_unaligned(arr[1].as_ptr() as *const u16), 0);
+            let copied_ptr = std::ptr::read_unaligned(dec_copy.as_ptr().add(16) as *const *const u8);
+            assert_eq!(std::slice::from_raw_parts(copied_ptr, 16), &dec_elem);
+            assert_eq!(PropVariantClear(dec_copy.as_mut_ptr()), S_OK);
+
+            // 3. StringFromIID, IIDFromString (NULL -> S_OK, bad len -> E_INVALIDARG, bad 38-char -> CO_E_IIDSTRING),
+            //    CLSIDFromProgID / CLSIDFromString registry ProgID lookup.
+            let target_iid = crate::com::IID_IShellItem2.to_bytes();
+            let mut iid_str: LPWSTR = std::ptr::null_mut();
+            assert_eq!(StringFromIID(target_iid.as_ptr(), &mut iid_str), S_OK);
+            let mut parsed = [0xFFu8; 16];
+            assert_eq!(IIDFromString(iid_str, parsed.as_mut_ptr()), S_OK);
+            assert_eq!(parsed, target_iid);
+            CoTaskMemFree(iid_str as *mut c_void);
+
+            assert_eq!(IIDFromString(std::ptr::null(), parsed.as_mut_ptr()), S_OK);
+            assert_eq!(parsed, [0u8; 16]);
+            let short_w = crate::strings::to_wide_z("too-short");
+            assert_eq!(IIDFromString(short_w.as_ptr(), parsed.as_mut_ptr()), E_INVALIDARG);
+            let bad38_w = crate::strings::to_wide_z("{ZZZZZZZZ-0000-0000-0000-000000000000}");
+            assert_eq!(IIDFromString(bad38_w.as_ptr(), parsed.as_mut_ptr()), CO_E_IIDSTRING);
+
+            // Register a temporary ProgID under HKCR\WinePortTest.ShellItem\CLSID and resolve via CLSIDFromProgID & CLSIDFromString.
+            let progid = format!("WinePortTest{}.ShellItem", std::process::id());
+            let subkey_w = crate::strings::to_wide_z(&format!("{progid}\\CLSID"));
+            let mut hkey: HANDLE = std::ptr::null_mut();
+            let mut disp: u32 = 0;
+            let rc = crate::advapi32::RegCreateKeyExW(
+                HKEY_CLASSES_ROOT_RAW as HANDLE,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                0,
+                0x000F_003F,
+                std::ptr::null_mut(),
+                &mut hkey,
+                &mut disp,
+            );
+            assert_eq!(rc, 0);
+            let clsid_txt = crate::strings::to_wide_z("{9AC9FBE1-E0A2-4AD6-B4EE-E212013EA917}");
+            assert_eq!(
+                crate::advapi32::RegSetValueExW(
+                    hkey,
+                    std::ptr::null(),
+                    0,
+                    1, // REG_SZ
+                    clsid_txt.as_ptr() as *const u8,
+                    (clsid_txt.len() * 2) as u32,
+                ),
+                0
+            );
+            crate::advapi32::RegCloseKey(hkey);
+
+            let progid_w = crate::strings::to_wide_z(&progid);
+            let mut resolved = [0u8; 16];
+            assert_eq!(CLSIDFromProgID(progid_w.as_ptr(), resolved.as_mut_ptr()), S_OK);
+            assert_eq!(resolved, crate::com::CLSID_ShellItem.to_bytes());
+            resolved = [0u8; 16];
+            assert_eq!(CLSIDFromString(progid_w.as_ptr(), resolved.as_mut_ptr()), S_OK);
+            assert_eq!(resolved, crate::com::CLSID_ShellItem.to_bytes());
+            let missing_w = crate::strings::to_wide_z("NoSuchProgId.Anywhere");
+            assert_eq!(CLSIDFromProgIDEx(missing_w.as_ptr(), resolved.as_mut_ptr()), CO_E_CLASSSTRING);
+
+            // 4. CoCreateInstanceEx & CoCreateInstanceFromApp with MULTI_QI on CLSID_ShellItem.
+            let clsid_si = crate::com::CLSID_ShellItem.to_bytes();
+            let iid_si = crate::com::IID_IShellItem.to_bytes();
+            let iid_si2 = crate::com::IID_IShellItem2.to_bytes();
+            let iid_pil = crate::com::IID_IPersistIDList.to_bytes();
+            let iid_bogus = [0xDEu8; 16];
+
+            // All 3 supported -> S_OK
+            let mut mqi_all = [0u8; 24 * 3];
+            std::ptr::write_unaligned(mqi_all.as_mut_ptr().add(0) as *mut *const u8, iid_si.as_ptr());
+            std::ptr::write_unaligned(mqi_all.as_mut_ptr().add(24) as *mut *const u8, iid_si2.as_ptr());
+            std::ptr::write_unaligned(mqi_all.as_mut_ptr().add(48) as *mut *const u8, iid_pil.as_ptr());
+            assert_eq!(
+                CoCreateInstanceEx(clsid_si.as_ptr(), std::ptr::null_mut(), CLSCTX_INPROC_SERVER, std::ptr::null_mut(), 3, mqi_all.as_mut_ptr()),
+                S_OK
+            );
+            for i in 0..3 {
+                assert_eq!(std::ptr::read_unaligned(mqi_all.as_ptr().add(i * 24 + 16) as *const HRESULT), S_OK);
+                let iface = std::ptr::read_unaligned(mqi_all.as_ptr().add(i * 24 + 8) as *const *mut c_void);
+                assert!(!iface.is_null());
+                com_call_release(iface);
+            }
+
+            // Mixed supported + unsupported -> CO_S_NOTALLINTERFACES
+            let mut mqi_mix = [0u8; 24 * 2];
+            std::ptr::write_unaligned(mqi_mix.as_mut_ptr().add(0) as *mut *const u8, iid_si.as_ptr());
+            std::ptr::write_unaligned(mqi_mix.as_mut_ptr().add(24) as *mut *const u8, iid_bogus.as_ptr());
+            assert_eq!(
+                CoCreateInstanceFromApp(clsid_si.as_ptr(), std::ptr::null_mut(), CLSCTX_INPROC_SERVER, std::ptr::null_mut(), 2, mqi_mix.as_mut_ptr()),
+                CO_S_NOTALLINTERFACES
+            );
+            let iface0 = std::ptr::read_unaligned(mqi_mix.as_ptr().add(8) as *const *mut c_void);
+            let iface1 = std::ptr::read_unaligned(mqi_mix.as_ptr().add(32) as *const *mut c_void);
+            assert!(!iface0.is_null());
+            assert!(iface1.is_null());
+            assert_eq!(std::ptr::read_unaligned(mqi_mix.as_ptr().add(16) as *const HRESULT), S_OK);
+            assert_eq!(std::ptr::read_unaligned(mqi_mix.as_ptr().add(40) as *const HRESULT), E_NOINTERFACE);
+            com_call_release(iface0);
+
+            // All unsupported -> E_NOINTERFACE
+            let mut mqi_none = [0u8; 24];
+            std::ptr::write_unaligned(mqi_none.as_mut_ptr() as *mut *const u8, iid_bogus.as_ptr());
+            assert_eq!(
+                CoCreateInstanceEx(clsid_si.as_ptr(), std::ptr::null_mut(), CLSCTX_INPROC_SERVER, std::ptr::null_mut(), 1, mqi_none.as_mut_ptr()),
+                E_NOINTERFACE
+            );
         }
     }
 }

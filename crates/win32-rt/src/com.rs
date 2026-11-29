@@ -284,7 +284,25 @@ pub const IID_IPropertyValue: Guid = guid("4bd682dd-7554-40e9-9a9b-82654ede7e62"
 pub const IID_IPropertyValueStatics: Guid = guid("629bdbc8-d932-4ff4-96b9-8d96c5c1e858");
 pub const IID_IUriRuntimeClass: Guid = guid("9e365e57-48b2-4160-956f-c7385120bbfc");
 pub const IID_IUriRuntimeClassFactory: Guid = guid("44a9796f-723e-4fdf-a218-033e75b0c084");
+pub const IID_IPersist: Guid = guid("0000010c-0000-0000-c000-000000000046");
+pub const IID_IPersistIDList: Guid = guid("1079acfc-29bd-11d3-8e0d-00c04f6837d5");
 pub const IID_IShellItem: Guid = guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+pub const IID_IShellItem2: Guid = guid("7e9fb0d3-919f-4307-ab2e-9b1860310c93");
+pub const CLSID_ShellItem: Guid = guid("9ac9fbe1-e0a2-4ad6-b4ee-e212013ea917");
+
+/// Standard `IShellItem::BindToHandler` BHID GUIDs (from Wine 11.23 `include/shlguid.h`, LGPL-2.1-or-later).
+#[allow(dead_code)]
+pub const BHID_SFObject: Guid = guid("3981e224-f559-11d3-8e3a-00c04f6837d5");
+#[allow(dead_code)]
+pub const BHID_SFUIObject: Guid = guid("3981e225-f559-11d3-8e3a-00c04f6837d5");
+#[allow(dead_code)]
+pub const BHID_Storage: Guid = guid("3981e227-f559-11d3-8e3a-00c04f6837d5");
+#[allow(dead_code)]
+pub const BHID_Stream: Guid = guid("1cebb3ab-7c10-499a-a417-92ca16c4cb83");
+#[allow(dead_code)]
+pub const BHID_DataObject: Guid = guid("b8c0bd9f-ed24-455c-83e6-d5390c4fe8c4");
+#[allow(dead_code)]
+pub const BHID_PropertyStore: Guid = guid("0384e1a4-1523-439c-a4c8-ab911052f586");
 
 pub const CONNECT_E_NOCONNECTION: HRESULT = 0x8004_0200u32 as i32;
 #[allow(dead_code)]
@@ -1614,6 +1632,48 @@ const SLOTS_ISHELLITEM: &[ComSlotDesc] = &[
     },
 ];
 
+// Based on Wine 11.23 include/shobjidl.idl & include/objidl.idl (LGPL-2.1-or-later).
+const SLOTS_IPERSIST: &[ComSlotDesc] = &[ComSlotDesc {
+    slot: 3,
+    name: "GetClassID",
+    arity: 1,
+    args: &[ComArgKind::OutPtr],
+    ret: ComReturnKind::HResult,
+}];
+
+const SLOTS_IPERSISTIDLIST: &[ComSlotDesc] = &[
+    ComSlotDesc {
+        slot: 4,
+        name: "SetIDList",
+        arity: 1,
+        args: &[ComArgKind::Ptr],
+        ret: ComReturnKind::HResult,
+    },
+    ComSlotDesc {
+        slot: 5,
+        name: "GetIDList",
+        arity: 1,
+        args: &[ComArgKind::OutPtr],
+        ret: ComReturnKind::HResult,
+    },
+];
+
+const SLOTS_ISHELLITEM2: &[ComSlotDesc] = &[
+    ComSlotDesc { slot: 8, name: "GetPropertyStore", arity: 3, args: &[ComArgKind::U32, ComArgKind::GuidPtr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 9, name: "GetPropertyStoreWithCreateObject", arity: 4, args: &[ComArgKind::U32, ComArgKind::Ptr, ComArgKind::GuidPtr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 10, name: "GetPropertyStoreForKeys", arity: 5, args: &[ComArgKind::Ptr, ComArgKind::U32, ComArgKind::U32, ComArgKind::GuidPtr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 11, name: "GetPropertyDescriptionList", arity: 3, args: &[ComArgKind::Ptr, ComArgKind::GuidPtr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 12, name: "Update", arity: 1, args: &[ComArgKind::Ptr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 13, name: "GetProperty", arity: 2, args: &[ComArgKind::Ptr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 14, name: "GetCLSID", arity: 2, args: &[ComArgKind::Ptr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 15, name: "GetFileTime", arity: 2, args: &[ComArgKind::Ptr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 16, name: "GetInt32", arity: 2, args: &[ComArgKind::Ptr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 17, name: "GetString", arity: 2, args: &[ComArgKind::Ptr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 18, name: "GetUInt32", arity: 2, args: &[ComArgKind::Ptr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 19, name: "GetUInt64", arity: 2, args: &[ComArgKind::Ptr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+    ComSlotDesc { slot: 20, name: "GetBool", arity: 2, args: &[ComArgKind::Ptr, ComArgKind::OutPtr], ret: ComReturnKind::HResult },
+];
+
 fn builtin_interface_descs() -> Vec<ComInterfaceDesc> {
     vec![
         ComInterfaceDesc { iid: IID_IUnknown, name: "IUnknown", base_iid: None, slots: SLOTS_IUNKNOWN, host_vtbl: None },
@@ -1635,7 +1695,10 @@ fn builtin_interface_descs() -> Vec<ComInterfaceDesc> {
         ComInterfaceDesc { iid: IID_IPropertyValueStatics, name: "IPropertyValueStatics", base_iid: Some(IID_IInspectable), slots: SLOTS_IPROPERTYVALUESTATICS, host_vtbl: None },
         ComInterfaceDesc { iid: IID_IUriRuntimeClass, name: "IUriRuntimeClass", base_iid: Some(IID_IInspectable), slots: SLOTS_IURI, host_vtbl: None },
         ComInterfaceDesc { iid: IID_IUriRuntimeClassFactory, name: "IUriRuntimeClassFactory", base_iid: Some(IID_IInspectable), slots: SLOTS_IURI_FACTORY, host_vtbl: None },
+        ComInterfaceDesc { iid: IID_IPersist, name: "IPersist", base_iid: Some(IID_IUnknown), slots: SLOTS_IPERSIST, host_vtbl: None },
+        ComInterfaceDesc { iid: IID_IPersistIDList, name: "IPersistIDList", base_iid: Some(IID_IPersist), slots: SLOTS_IPERSISTIDLIST, host_vtbl: None },
         ComInterfaceDesc { iid: IID_IShellItem, name: "IShellItem", base_iid: Some(IID_IUnknown), slots: SLOTS_ISHELLITEM, host_vtbl: None },
+        ComInterfaceDesc { iid: IID_IShellItem2, name: "IShellItem2", base_iid: Some(IID_IShellItem), slots: SLOTS_ISHELLITEM2, host_vtbl: None },
     ]
 }
 
