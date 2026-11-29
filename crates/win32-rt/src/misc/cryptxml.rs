@@ -412,11 +412,12 @@ pub unsafe extern "win64" fn CryptXmlFindAlgorithmInfo(
     dw_group_id: u32,
     _dw_flags: u32,
 ) -> *const CryptXmlAlgorithmInfo {
-    if pv_find_by.is_null() {
+    if pv_find_by.is_null() || !matches!(dw_find_by_type, 1..=3) {
         return std::ptr::null();
     }
     let cat = alg_catalog();
     // CRYPT_XML_ALGORITHM_INFO_FIND_BY_URI = 1, FIND_BY_NAME = 2, FIND_BY_CNG_ALGID = 3
+    // (Type 4 passes a 2-pointer struct rather than a wide string and is rejected above.)
     let needle = crate::strings::from_wide(pv_find_by as LPCWSTR);
     for (uri, info) in &cat.entries {
         if dw_group_id != 0 && info.dw_group_id != dw_group_id {
@@ -548,6 +549,10 @@ mod tests {
             let info = CryptXmlFindAlgorithmInfo(1, uri.as_ptr() as *const c_void, 0, 0);
             assert!(!info.is_null());
             assert_eq!(crate::strings::from_wide((*info).wsz_name), "SHA256");
+
+            // Type 4 (FIND_BY_CNG_SIGN_ALG_ID) passes a 2-pointer struct, not a LPCWSTR; must not dereference as wide string
+            let non_string_struct: [usize; 2] = [0x1111_2222, 0x3333_4444];
+            assert!(CryptXmlFindAlgorithmInfo(4, non_string_struct.as_ptr() as *const c_void, 0, 0).is_null());
         }
     }
 }

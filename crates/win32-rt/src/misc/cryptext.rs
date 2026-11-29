@@ -16,34 +16,6 @@ const CERT_QUERY_OBJECT_FILE: u32 = 1;
 const CERT_QUERY_CONTENT_FLAG_CERT: u32 = 1 << 1;
 const CERT_QUERY_FORMAT_FLAG_ALL: u32 = 0x0E;
 
-#[repr(C)]
-struct CryptUiViewCertW {
-    dw_size: u32,
-    _pad0: u32,
-    hwnd_parent: HWND,
-    dw_flags: u32,
-    _pad1: u32,
-    sz_title: LPCWSTR,
-    p_cert_context: *const c_void,
-    rgsz_purposes: *const LPCSTR,
-    c_purposes: u32,
-    _pad2: u32,
-    p_crypt_provider_data: *mut c_void,
-    fp_trusted_usage: i32,
-    idx_signer: u32,
-    idx_cert: u32,
-    f_counter_signer: i32,
-    idx_counter_signer: u32,
-    c_stores: u32,
-    _pad3: u32,
-    rgh_stores: *mut *mut c_void,
-    c_prop_sheet_pages: u32,
-    _pad4: u32,
-    rg_prop_sheet_pages: *mut c_void,
-    n_start_page: u32,
-    _pad5: u32,
-}
-
 // ============================================================================
 // Exported Win64 APIs (cryptext.spec)
 // ============================================================================
@@ -74,8 +46,8 @@ pub unsafe extern "win64" fn CryptExtOpenCERW(
     if ok == FALSE || ctx.is_null() {
         return S_OK;
     }
-    let mut info: CryptUiViewCertW = std::mem::zeroed();
-    info.dw_size = std::mem::size_of::<CryptUiViewCertW>() as u32;
+    let mut info: cryptui::CryptUiViewCertificateStructW = std::mem::zeroed();
+    info.dw_size = std::mem::size_of::<cryptui::CryptUiViewCertificateStructW>() as u32;
     info.hwnd_parent = hwnd;
     info.p_cert_context = ctx as *const c_void;
     cryptui::CryptUIDlgViewCertificateW(&info as *const _ as *const c_void, std::ptr::null_mut());
@@ -151,6 +123,7 @@ mod tests {
             let mut out: *mut c_void = 1 as *mut c_void;
             assert_eq!(DllGetClassObject(std::ptr::null(), std::ptr::null(), &mut out), CLASS_E_CLASSNOTAVAILABLE);
             assert!(out.is_null());
+            assert_eq!(std::mem::size_of::<cryptui::CryptUiViewCertificateStructW>(), 120);
         }
     }
 }

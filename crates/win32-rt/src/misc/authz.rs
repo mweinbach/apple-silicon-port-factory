@@ -155,8 +155,8 @@ fn default_groups() -> Vec<SidEntry> {
     ]
 }
 
-unsafe fn read_sid_bytes(sid: *const u8) -> Option<Vec<u8>> {
-    if sid.is_null() {
+unsafe fn read_sid_bytes_bounded(sid: *const u8, max_bytes: usize) -> Option<Vec<u8>> {
+    if sid.is_null() || max_bytes < 8 {
         return None;
     }
     let rev = std::ptr::read_unaligned(sid);
@@ -165,9 +165,16 @@ unsafe fn read_sid_bytes(sid: *const u8) -> Option<Vec<u8>> {
         return None;
     }
     let len = 8 + 4 * (sub_count as usize);
+    if len > max_bytes {
+        return None;
+    }
     let mut out = vec![0u8; len];
     std::ptr::copy_nonoverlapping(sid, out.as_mut_ptr(), len);
     Some(out)
+}
+
+unsafe fn read_sid_bytes(sid: *const u8) -> Option<Vec<u8>> {
+    read_sid_bytes_bounded(sid, usize::MAX)
 }
 
 fn context_has_sid(ctx: &ClientContext, sid: &[u8]) -> bool {
@@ -240,7 +247,8 @@ unsafe fn evaluate_security_descriptor(
         let ace_type = std::ptr::read_unaligned(ace);
         let ace_flags = std::ptr::read_unaligned(ace.add(1));
         let ace_size = std::ptr::read_unaligned(ace.add(2) as *const u16) as usize;
-        if ace_size < 12 || off + ace_size > acl_size {
+        // Minimum ACCESS_ALLOWED/DENIED ACE is 4-byte header + 4-byte mask + 8-byte SID header = 16 bytes.
+        if ace_size < 16 || off + ace_size > acl_size {
             break;
         }
         off += ace_size;
@@ -248,7 +256,7 @@ unsafe fn evaluate_security_descriptor(
             continue;
         }
         let mask = std::ptr::read_unaligned(ace.add(4) as *const u32);
-        let Some(ace_sid) = read_sid_bytes(ace.add(8)) else {
+        let Some(ace_sid) = read_sid_bytes_bounded(ace.add(8), ace_size - 8) else {
             continue;
         };
         if !context_has_sid(ctx, &ace_sid) {
@@ -958,6 +966,35 @@ mod tests {
             let req_write = AuthzAccessRequest { desired_access: 0x0002, ..req_read };
             assert_eq!(
                 AuthzAccessCheck(0, h_ctx2, &req_write, std::ptr::null_mut(), sd.as_ptr(), std::ptr::null(), 0, &mut reply, std::ptr::null_mut()),
+                TRUE
+            );
+            assert_eq!(err_out, err::ERROR_ACCESS_DENIED);
+            assert_eq!(granted, 0);
+
+            // Truncated ACEs (ace_size = 12, or ace_size = 16 with sub_count = 5) must be skipped safely
+            let mut trunc_sd = vec![0u8; 20];
+            trunc_sd[0] = 1;
+            trunc_sd[2..4].copy_from_slice(&(SE_DACL_PRESENT | SE_SELF_RELATIVE).to_le_bytes());
+            trunc_sd[16..20].copy_from_slice(&20u32.to_le_bytes());
+            // ACL header (8) + 16-byte ACE whose SID claims sub_count = 5 (needs 28 bytes) + 12-byte truncated ACE
+            let acl_total = (8 + 16 + 12) as u16;
+            trunc_sd.extend_from_slice(&[2, 0]);
+            trunc_sd.extend_from_slice(&acl_total.to_le_bytes());
+            trunc_sd.extend_from_slice(&2u16.to_le_bytes());
+            trunc_sd.extend_from_slice(&[0, 0]);
+            // ACE 1: size 16, valid rev=1 but sub_count=5 exceeds remaining 8 bytes
+            trunc_sd.extend_from_slice(&[ACCESS_ALLOWED_ACE_TYPE, 0]);
+            trunc_sd.extend_from_slice(&16u16.to_le_bytes());
+            trunc_sd.extend_from_slice(&0xFFFFu32.to_le_bytes());
+            trunc_sd.extend_from_slice(&[1, 5, 0, 0, 0, 0, 0, 5]);
+            // ACE 2: truncated size 12 (< 16)
+            trunc_sd.extend_from_slice(&[ACCESS_ALLOWED_ACE_TYPE, 0]);
+            trunc_sd.extend_from_slice(&12u16.to_le_bytes());
+            trunc_sd.extend_from_slice(&0xFFFFu32.to_le_bytes());
+            trunc_sd.extend_from_slice(&[1, 0, 0, 0]);
+
+            assert_eq!(
+                AuthzAccessCheck(0, h_ctx2, &req_read, std::ptr::null_mut(), trunc_sd.as_ptr(), std::ptr::null(), 0, &mut reply, std::ptr::null_mut()),
                 TRUE
             );
             assert_eq!(err_out, err::ERROR_ACCESS_DENIED);

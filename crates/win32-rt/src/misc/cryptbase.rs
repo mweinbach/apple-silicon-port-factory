@@ -451,10 +451,11 @@ pub unsafe extern "win64" fn SystemFunction004(
         return STATUS_INVALID_PARAMETER;
     }
 
-    let crypt_len = (inp.length + 7) & !7;
-    let total_len = match crypt_len.checked_add(8) {
-        Some(v) => v,
-        None => return STATUS_BUFFER_TOO_SMALL,
+    let Some(crypt_len) = inp.length.checked_add(7).map(|v| v & !7) else {
+        return STATUS_BUFFER_TOO_SMALL;
+    };
+    let Some(total_len) = crypt_len.checked_add(8) else {
+        return STATUS_BUFFER_TOO_SMALL;
     };
     if out.maximum_length < total_len {
         out.length = total_len;
@@ -1104,6 +1105,15 @@ mod tests {
                 SystemFunction040(ok8.as_mut_ptr() as *mut c_void, 8, 99),
                 STATUS_INVALID_PARAMETER
             );
+
+            // SystemFunction004 rejects overflowing inp.length cleanly
+            let mut dummy_in = [0u8; 8];
+            let mut dummy_key = *b"1234567";
+            let mut dummy_out = [0u8; 16];
+            let inp_u = Ustring { length: u32::MAX, maximum_length: u32::MAX, buffer: dummy_in.as_mut_ptr() };
+            let key_u = Ustring { length: 7, maximum_length: 7, buffer: dummy_key.as_mut_ptr() };
+            let mut out_u = Ustring { length: 0, maximum_length: 16, buffer: dummy_out.as_mut_ptr() };
+            assert_eq!(SystemFunction004(&inp_u, &key_u, &mut out_u), STATUS_BUFFER_TOO_SMALL);
         }
     }
 }

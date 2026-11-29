@@ -321,17 +321,26 @@ impl BigUint {
 
     /// Modular inverse for prime modulus `q` using Fermat's little theorem: `a^(q - 2) mod q`.
     fn mod_inv_prime(&self, q: &Self) -> Option<Self> {
-        let a = self.rem(q);
-        if a.is_zero() {
-            return None;
-        }
         let two = Self { limbs: vec![2] };
         if q.cmp_mag(&two) != std::cmp::Ordering::Greater {
+            return None;
+        }
+        let a = self.rem(q);
+        if a.is_zero() {
             return None;
         }
         let exp = q.sub(&two);
         Some(a.mod_pow(&exp, q))
     }
+}
+
+fn is_valid_dsa_q(q: &BigUint) -> bool {
+    let two = BigUint { limbs: vec![2] };
+    q.cmp_mag(&two) == std::cmp::Ordering::Greater
+}
+
+fn is_valid_dsa_pq(p: &BigUint, q: &BigUint) -> bool {
+    !p.is_zero() && is_valid_dsa_q(q)
 }
 
 // ============================================================================
@@ -957,6 +966,9 @@ pub unsafe extern "win64" fn CPImportKey(
     off += q_len;
     let g = BigUint::from_le_bytes(&blob[off..off + p_len]);
     off += p_len;
+    if !is_valid_dsa_pq(&p, &q) {
+        return set_err(NTE_BAD_DATA);
+    }
     let (y, x) = if b_type == PUBLICKEYBLOB {
         let yv = BigUint::from_le_bytes(&blob[off..off + p_len]);
         off += p_len;
@@ -1281,6 +1293,10 @@ pub unsafe extern "win64" fn CPSignHash(
         }
     };
 
+    if !is_valid_dsa_pq(&p, &q) {
+        return set_err(NTE_BAD_KEY);
+    }
+
     const SIG_LEN: u32 = 40;
     if pb_signature.is_null() {
         std::ptr::write_unaligned(pdw_sig_len, SIG_LEN);
@@ -1355,6 +1371,10 @@ pub unsafe extern "win64" fn CPVerifySignature(
             _ => return set_err(NTE_BAD_KEY),
         }
     };
+
+    if !is_valid_dsa_pq(&p, &q) {
+        return set_err(NTE_BAD_KEY);
+    }
 
     let sig = std::slice::from_raw_parts(pb_signature, 40);
     let r = BigUint::from_le_bytes(&sig[0..20]);
@@ -1584,6 +1604,9 @@ pub unsafe extern "win64" fn CPSetKeyParam(
     let val = BigUint::from_le_bytes(std::slice::from_raw_parts(pb, cb));
     match (&mut k.material, dw_param) {
         (DssKeyMaterial::Dsa { p, .. }, KP_P) => {
+            if val.is_zero() {
+                return set_err(NTE_BAD_DATA);
+            }
             *p = val;
             TRUE
         }
@@ -1592,6 +1615,9 @@ pub unsafe extern "win64" fn CPSetKeyParam(
             TRUE
         }
         (DssKeyMaterial::Dsa { q, .. }, KP_Q) => {
+            if !is_valid_dsa_q(&val) {
+                return set_err(NTE_BAD_DATA);
+            }
             *q = val;
             TRUE
         }
@@ -1684,6 +1710,67 @@ mod tests {
             assert_eq!(CPDestroyKey(h_prov, h_pub), TRUE);
             assert_eq!(CPDestroyKey(h_prov, h_key), TRUE);
             assert_eq!(CPDestroyHash(h_prov, h_hash), TRUE);
+            assert_eq!(CPReleaseContext(h_prov, 0), TRUE);
+        }
+    }
+
+    #[test]
+    fn dssenh_rejects_zero_p_or_small_q_in_import_and_set_param() {
+        unsafe {
+            let mut h_prov = 0usize;
+            assert_eq!(CPAcquireContext(&mut h_prov, std::ptr::null(), 0, std::ptr::null()), TRUE);
+
+            let mut h_key = 0usize;
+            assert_eq!(CPGenKey(h_prov, AT_SIGNATURE, CRYPT_EXPORTABLE, &mut h_key), TRUE);
+
+            // Export valid DSS2 private blob, zero out p -> must fail with NTE_BAD_DATA without panic
+            let mut priv_len = 0u32;
+            assert_eq!(CPExportKey(h_prov, h_key, 0, PRIVATEKEYBLOB, 0, std::ptr::null_mut(), &mut priv_len), TRUE);
+            let mut priv_blob = vec![0u8; priv_len as usize];
+            assert_eq!(CPExportKey(h_prov, h_key, 0, PRIVATEKEYBLOB, 0, priv_blob.as_mut_ptr(), &mut priv_len), TRUE);
+            let bit_len = u32::from_le_bytes(priv_blob[12..16].try_into().unwrap());
+            let p_len = (bit_len / 8) as usize;
+
+            let mut bad_p_priv = priv_blob.clone();
+            bad_p_priv[16..16 + p_len].fill(0);
+            let mut h_bad = 0usize;
+            assert_eq!(CPImportKey(h_prov, bad_p_priv.as_ptr(), priv_len, 0, 0, &mut h_bad), FALSE);
+            assert_eq!(crate::teb::last_error(), NTE_BAD_DATA);
+
+            // Export valid DSS1 public blob, set q = 0 and q = 2 -> must fail with NTE_BAD_DATA
+            let mut pub_len = 0u32;
+            assert_eq!(CPExportKey(h_prov, h_key, 0, PUBLICKEYBLOB, 0, std::ptr::null_mut(), &mut pub_len), TRUE);
+            let mut pub_blob = vec![0u8; pub_len as usize];
+            assert_eq!(CPExportKey(h_prov, h_key, 0, PUBLICKEYBLOB, 0, pub_blob.as_mut_ptr(), &mut pub_len), TRUE);
+
+            let mut bad_q_pub = pub_blob.clone();
+            bad_q_pub[16 + p_len..16 + p_len + 20].fill(0);
+            assert_eq!(CPImportKey(h_prov, bad_q_pub.as_ptr(), pub_len, 0, 0, &mut h_bad), FALSE);
+            assert_eq!(crate::teb::last_error(), NTE_BAD_DATA);
+
+            bad_q_pub[16 + p_len] = 2;
+            assert_eq!(CPImportKey(h_prov, bad_q_pub.as_ptr(), pub_len, 0, 0, &mut h_bad), FALSE);
+            assert_eq!(crate::teb::last_error(), NTE_BAD_DATA);
+
+            // CPSetKeyParam rejects p = 0 and q <= 2
+            #[repr(C)]
+            struct Blob {
+                cb: u32,
+                _pad: u32,
+                pb: *const u8,
+            }
+            let zero_bytes = [0u8; 20];
+            let two_bytes = [2u8, 0, 0, 0];
+            let b_zero = Blob { cb: zero_bytes.len() as u32, _pad: 0, pb: zero_bytes.as_ptr() };
+            let b_two = Blob { cb: two_bytes.len() as u32, _pad: 0, pb: two_bytes.as_ptr() };
+            assert_eq!(CPSetKeyParam(h_prov, h_key, KP_P, &b_zero as *const _ as *const u8, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), NTE_BAD_DATA);
+            assert_eq!(CPSetKeyParam(h_prov, h_key, KP_Q, &b_zero as *const _ as *const u8, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), NTE_BAD_DATA);
+            assert_eq!(CPSetKeyParam(h_prov, h_key, KP_Q, &b_two as *const _ as *const u8, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), NTE_BAD_DATA);
+
+            assert_eq!(CPDestroyKey(h_prov, h_key), TRUE);
             assert_eq!(CPReleaseContext(h_prov, 0), TRUE);
         }
     }

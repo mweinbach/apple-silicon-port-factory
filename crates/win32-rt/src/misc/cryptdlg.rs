@@ -66,35 +66,6 @@ pub struct CertViewPropertiesA {
     pub p_cert_context: *const c_void,
 }
 
-/// Win64 `CRYPTUI_VIEWCERTIFICATE_STRUCTW` (matches `crate::misc::cryptui`).
-#[repr(C)]
-struct CryptUiViewCertW {
-    dw_size: u32,
-    _pad0: u32,
-    hwnd_parent: HWND,
-    dw_flags: u32,
-    _pad1: u32,
-    sz_title: LPCWSTR,
-    p_cert_context: *const c_void,
-    rgsz_purposes: *const LPCSTR,
-    c_purposes: u32,
-    _pad2: u32,
-    p_crypt_provider_data: *mut c_void,
-    fp_trusted_usage: BOOL,
-    idx_signer: u32,
-    idx_cert: u32,
-    f_counter_signer: BOOL,
-    idx_counter_signer: u32,
-    c_stores: u32,
-    _pad3: u32,
-    rgh_stores: *mut *mut c_void,
-    c_prop_sheet_pages: u32,
-    _pad4: u32,
-    rg_prop_sheet_pages: *mut c_void,
-    n_start_page: u32,
-    _pad5: u32,
-}
-
 unsafe fn set_err(code: u32) -> BOOL {
     crate::teb::set_last_error(code);
     FALSE
@@ -256,8 +227,13 @@ pub unsafe extern "win64" fn CertTrustInit(p_prov_data: *const u8) -> HRESULT {
     if p_prov_data.is_null() {
         return S_FALSE;
     }
-    // CRYPT_PROVIDER_DATA.padwTrustStepErrors sits at offset 72 on Win64.
-    let p_step_errs = std::ptr::read_unaligned(p_prov_data.add(72) as *const *const u32);
+    // Win64 CRYPT_PROVIDER_DATA: cdwTrustStepErrors (u32) at offset 72,
+    // 4 bytes padding, padwTrustStepErrors (*mut u32) at offset 80.
+    let cdw_step_errs = std::ptr::read_unaligned(p_prov_data.add(72) as *const u32);
+    if cdw_step_errs == 0 {
+        return S_FALSE;
+    }
+    let p_step_errs = std::ptr::read_unaligned(p_prov_data.add(80) as *const *const u32);
     if !p_step_errs.is_null() && std::ptr::read_unaligned(p_step_errs) == 0 {
         S_OK
     } else {
@@ -293,31 +269,25 @@ pub unsafe extern "win64" fn CertViewPropertiesW(info: *const CertViewProperties
     if v.p_cert_context.is_null() {
         return set_err(err::ERROR_INVALID_PARAMETER);
     }
-    let ui = CryptUiViewCertW {
-        dw_size: std::mem::size_of::<CryptUiViewCertW>() as u32,
-        _pad0: 0,
+    let ui = cryptui::CryptUiViewCertificateStructW {
+        dw_size: std::mem::size_of::<cryptui::CryptUiViewCertificateStructW>() as u32,
         hwnd_parent: v.hwnd_parent,
         dw_flags: 0x0000_0008, // CRYPTUI_DISABLE_ADDTOSTORE
-        _pad1: 0,
         sz_title: v.sz_title,
         p_cert_context: v.p_cert_context,
         rgsz_purposes: std::ptr::null(),
         c_purposes: 0,
-        _pad2: 0,
-        p_crypt_provider_data: std::ptr::null_mut(),
-        fp_trusted_usage: TRUE,
+        h_wvt_state_data: std::ptr::null(),
+        fp_crypt_provider_data_trusted_usage: TRUE,
         idx_signer: 0,
         idx_cert: 0,
         f_counter_signer: FALSE,
         idx_counter_signer: 0,
         c_stores: 0,
-        _pad3: 0,
-        rgh_stores: std::ptr::null_mut(),
+        rgh_stores: std::ptr::null(),
         c_prop_sheet_pages: 0,
-        _pad4: 0,
-        rg_prop_sheet_pages: std::ptr::null_mut(),
+        rg_prop_sheet_pages: std::ptr::null(),
         n_start_page: 0,
-        _pad5: 0,
     };
     let mut changed = FALSE;
     cryptui::CryptUIDlgViewCertificateW(&ui as *const _ as *const c_void, &mut changed)
@@ -412,14 +382,34 @@ mod tests {
             let formatted = crate::strings::from_wide(buf.as_ptr());
             assert!(formatted.contains("1.2.3.4"));
 
-            // CertTrustInit checks padwTrustStepErrors[0]
+            // CertTrustInit checks cdwTrustStepErrors at offset 72 and padwTrustStepErrors at offset 80.
             let mut prov_data = [0u8; 96];
             let mut step_errs = [0u32; 4];
             let step_ptr = step_errs.as_mut_ptr();
-            std::ptr::write_unaligned(prov_data.as_mut_ptr().add(72) as *mut *const u32, step_ptr);
+            std::ptr::write_unaligned(prov_data.as_mut_ptr().add(80) as *mut *const u32, step_ptr);
+            // cdwTrustStepErrors == 0 => S_FALSE
+            assert_eq!(CertTrustInit(prov_data.as_ptr()), S_FALSE);
+            std::ptr::write_unaligned(prov_data.as_mut_ptr().add(72) as *mut u32, 4u32);
             assert_eq!(CertTrustInit(prov_data.as_ptr()), S_OK);
             std::ptr::write_unaligned(step_ptr, 1);
             assert_eq!(CertTrustInit(prov_data.as_ptr()), S_FALSE);
+
+            // CertViewPropertiesW / A pass valid 120-byte CryptUiViewCertificateStructW
+            assert_eq!(std::mem::size_of::<cryptui::CryptUiViewCertificateStructW>(), 120);
+            let dummy_cert = 1usize as *const c_void;
+            let info_a = CertViewPropertiesA {
+                dw_size: std::mem::size_of::<CertViewPropertiesA>() as u32,
+                _pad0: 0,
+                hwnd_parent: std::ptr::null_mut(),
+                h_instance: std::ptr::null_mut(),
+                dw_flags: 0,
+                _pad1: 0,
+                sz_title: b"Test Cert\0".as_ptr(),
+                p_cert_context: dummy_cert,
+            };
+            assert_eq!(CertViewPropertiesA(&info_a), FALSE);
+            // Must reach CryptUIDlgViewCertificateW's headless ERROR_CANCELLED (1223), not ERROR_INVALID_PARAMETER (87).
+            assert_eq!(crate::teb::last_error(), 1223);
 
             assert_eq!(ORDINALS.len(), 21);
         }

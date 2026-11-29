@@ -617,9 +617,10 @@ fn decode_real_double(bytes: &[u8]) -> Option<f64> {
         if exp_off + exp_len > bytes.len() {
             return None;
         }
-        let exp = decode_signed_i64(&bytes[exp_off..exp_off + exp_len])? as i32;
+        let exp = decode_signed_i64(&bytes[exp_off..exp_off + exp_len])?
+            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let mant = decode_unsigned_u64(&bytes[exp_off + exp_len..])? as f64;
-        let mut v = mant * (1u64 << scale) as f64 * (2.0f64).powi(exp * base_shift);
+        let mut v = mant * (1u64 << scale) as f64 * (2.0f64).powi(exp.saturating_mul(base_shift));
         if neg {
             v = -v;
         }
@@ -1653,15 +1654,27 @@ pub unsafe extern "win64" fn ASN1BERDecExplicitTag(
     dd_out: *mut *mut Asn1Decoding,
     p_di: *mut *mut u8,
 ) -> i32 {
-    let Some(len) = dec_expect_tag_and_len(dec, tag) else {
+    let Some(found) = decode_ber_tag_inner(dec, false) else {
         return 0;
     };
+    if tag != 0 && found != tag && (found & 0xDF) != (tag & 0xDF) {
+        ASN1DecSetError(dec, ASN1_ERR_BADTAG);
+        return 0;
+    }
+    let Some((len, indef)) = decode_ber_length_inner(dec) else {
+        return 0;
+    };
+    if !indef && dec_remaining(dec) < len as usize {
+        ASN1DecSetError(dec, ASN1_ERR_EOD);
+        return 0;
+    }
     let d = std::ptr::read_unaligned(dec);
     if !dd_out.is_null() {
         std::ptr::write_unaligned(dd_out, dec);
     }
     if !p_di.is_null() {
-        std::ptr::write_unaligned(p_di, d.pos.add(len as usize));
+        let di = if indef { std::ptr::null_mut() } else { d.pos.add(len as usize) };
+        std::ptr::write_unaligned(p_di, di);
     }
     1
 }
@@ -1904,7 +1917,13 @@ pub unsafe extern "win64" fn ASN1BERDecBitString(
         return 0;
     }
     let body = &bytes[1..];
-    let bit_len = (body.len() as u32) * 8 - (unused as u32);
+    let Some(bit_len) = (body.len() as u32)
+        .checked_mul(8)
+        .and_then(|bits| bits.checked_sub(unused as u32))
+    else {
+        ASN1DecSetError(dec, ASN1_ERR_LARGE);
+        return 0;
+    };
     let p = if body.is_empty() {
         std::ptr::null_mut()
     } else {
@@ -1930,13 +1949,19 @@ pub unsafe extern "win64" fn ASN1BERDecBitString2(
     }
     let mut d = std::ptr::read_unaligned(dec);
     let unused = std::ptr::read_unaligned(d.pos);
-    if unused > 7 {
+    if unused > 7 || (len == 1 && unused != 0) {
         ASN1DecSetError(dec, ASN1_ERR_CORRUPT);
         return 0;
     }
     let body_ptr = d.pos.add(1);
-    let body_len = (len - 1) as u32;
-    let bit_len = body_len * 8 - (unused as u32);
+    let body_len = len - 1;
+    let Some(bit_len) = body_len
+        .checked_mul(8)
+        .and_then(|bits| bits.checked_sub(unused as u32))
+    else {
+        ASN1DecSetError(dec, ASN1_ERR_LARGE);
+        return 0;
+    };
     d.pos = d.pos.add(len as usize);
     d.len = (d.pos as usize).saturating_sub(d.buf as usize) as u32;
     std::ptr::write_unaligned(dec, d);
@@ -2298,6 +2323,9 @@ pub unsafe extern "win64" fn ASN1bitstring_cmp(a: *const Asn1LenVal, b: *const A
     }
     if la != lb { return if la < lb { -1 } else { 1 }; }
     if la == 0 { return 0; }
+    if va.value.is_null() || vb.value.is_null() {
+        return if va.value == vb.value { 0 } else if va.value.is_null() { -1 } else { 1 };
+    }
     let sa = std::slice::from_raw_parts(va.value, ((la as usize) + 7) / 8);
     let sb = std::slice::from_raw_parts(vb.value, ((lb as usize) + 7) / 8);
     match sa.cmp(sb) {
@@ -2323,6 +2351,9 @@ pub unsafe extern "win64" fn ASN1octetstring_cmp(a: *const Asn1LenVal, b: *const
     let vb = std::ptr::read_unaligned(b);
     if va.length != vb.length { return if va.length < vb.length { -1 } else { 1 }; }
     if va.length == 0 { return 0; }
+    if va.value.is_null() || vb.value.is_null() {
+        return if va.value == vb.value { 0 } else if va.value.is_null() { -1 } else { 1 };
+    }
     let sa = std::slice::from_raw_parts(va.value, va.length as usize);
     let sb = std::slice::from_raw_parts(vb.value, vb.length as usize);
     match sa.cmp(sb) {
@@ -2344,6 +2375,10 @@ pub unsafe extern "win64" fn ASN1char16string_cmp(a: *const Asn1LenVal, b: *cons
     let va = std::ptr::read_unaligned(a);
     let vb = std::ptr::read_unaligned(b);
     if va.length != vb.length { return if va.length < vb.length { -1 } else { 1 }; }
+    if va.length == 0 { return 0; }
+    if va.value.is_null() || vb.value.is_null() {
+        return if va.value == vb.value { 0 } else if va.value.is_null() { -1 } else { 1 };
+    }
     for i in 0..(va.length as usize) {
         let ca = std::ptr::read_unaligned((va.value as *const u16).add(i));
         let cb = std::ptr::read_unaligned((vb.value as *const u16).add(i));
@@ -2358,6 +2393,10 @@ pub unsafe extern "win64" fn ASN1char32string_cmp(a: *const Asn1LenVal, b: *cons
     let va = std::ptr::read_unaligned(a);
     let vb = std::ptr::read_unaligned(b);
     if va.length != vb.length { return if va.length < vb.length { -1 } else { 1 }; }
+    if va.length == 0 { return 0; }
+    if va.value.is_null() || vb.value.is_null() {
+        return if va.value == vb.value { 0 } else if va.value.is_null() { -1 } else { 1 };
+    }
     for i in 0..(va.length as usize) {
         let ca = std::ptr::read_unaligned((va.value as *const u32).add(i));
         let cb = std::ptr::read_unaligned((vb.value as *const u32).add(i));
@@ -2663,6 +2702,10 @@ pub unsafe extern "win64" fn ASN1PERDecBits(dec: *mut Asn1Decoding, nbits: u32, 
 }
 
 pub unsafe extern "win64" fn ASN1PEREncBitVal(enc: *mut Asn1Encoding, nbits: u32, val: u32) -> i32 {
+    if nbits > 32 {
+        ASN1EncSetError(enc, ASN1_ERR_BADARGS);
+        return 0;
+    }
     for i in (0..nbits).rev() {
         if ASN1PEREncBit(enc, (val >> i) & 1) == 0 { return 0; }
     }
@@ -3014,6 +3057,114 @@ mod tests {
             assert_eq!(ASN1intx2uint32(&ix), 0x0102_0304);
             assert_eq!(ASN1intx_uoctets(&ix), 4);
             ASN1intx_free(&mut ix);
+
+            // nbits > 32 must fail cleanly without shift overflow
+            assert_eq!(ASN1PEREncBitVal(&mut enc, 33, 0xFF), 0);
+            assert_eq!(enc.err, ASN1_ERR_BADARGS);
+        }
+    }
+
+    #[test]
+    fn ber_edge_cases_bitstring2_explicit_tag_indef_and_null_cmp() {
+        unsafe {
+            // 1) ASN1BERDecBitString2 rejects len == 1 with non-zero unused bits (no underflow)
+            let mut bad_bs = [0x03u8, 0x01, 0x03];
+            let mut dec = Asn1Decoding {
+                magic: ASN1_DEC_MAGIC,
+                version: 0,
+                module: std::ptr::null_mut(),
+                buf: bad_bs.as_mut_ptr(),
+                size: bad_bs.len() as u32,
+                len: 0,
+                err: ASN1_SUCCESS,
+                bit: 0,
+                pos: bad_bs.as_mut_ptr(),
+                e_rule: ASN1_BER_RULE,
+                dw_flags: ASN1DECODE_SETBUFFER,
+            };
+            let mut out = Asn1LenVal { length: 0, _pad: 0, value: std::ptr::null_mut() };
+            assert_eq!(ASN1BERDecBitString2(&mut dec, 0x03, &mut out), 0);
+            assert_eq!(dec.err, ASN1_ERR_CORRUPT);
+
+            // 2) Indefinite-length explicit tag (>= 128 byte body) roundtrips via NotEndOfContents / EndOfContents
+            let enc_fn: [usize; 1] = [0];
+            let dec_fn: [usize; 1] = [0];
+            let free_fn: [usize; 1] = [0];
+            let sizes: [u32; 1] = [16];
+            let module = ASN1_CreateModule(
+                0x0001_0000,
+                ASN1_BER_RULE,
+                0,
+                1,
+                enc_fn.as_ptr(),
+                dec_fn.as_ptr(),
+                free_fn.as_ptr(),
+                sizes.as_ptr(),
+                0x6173_6E31,
+            );
+            let mut enc: *mut Asn1Encoding = std::ptr::null_mut();
+            assert_eq!(ASN1_CreateEncoder(module, &mut enc, std::ptr::null_mut(), 0, std::ptr::null_mut()), ASN1_SUCCESS);
+            let mut len_off = 0u32;
+            assert_eq!(ASN1BEREncExplicitTag(enc, 0x30, &mut len_off), 1);
+            let payload = [0xABu8; 160];
+            assert_eq!(ASN1BEREncOctetString(enc, 0x04, payload.len() as u32, payload.as_ptr()), 1);
+            assert_eq!(ASN1BEREncEndOfContents(enc, len_off), 1);
+            // Verify indefinite-length marker 0x80 was preserved for >=128-byte payload
+            assert_eq!(std::ptr::read_unaligned((*enc).buf.add(len_off as usize)), 0x80);
+
+            let mut dec2: *mut Asn1Decoding = std::ptr::null_mut();
+            assert_eq!(ASN1_CreateDecoder(module, &mut dec2, (*enc).buf, (*enc).len, std::ptr::null_mut()), ASN1_SUCCESS);
+            let mut dd: *mut Asn1Decoding = std::ptr::null_mut();
+            let mut di: *mut u8 = 1usize as *mut u8;
+            assert_eq!(ASN1BERDecExplicitTag(dec2, 0x30, &mut dd, &mut di), 1);
+            assert!(di.is_null(), "indefinite-length explicit tag must produce null di");
+            assert_eq!(ASN1BERDecNotEndOfContents(dd, di), 1);
+            let mut os = Asn1LenVal { length: 0, _pad: 0, value: std::ptr::null_mut() };
+            assert_eq!(ASN1BERDecOctetString(dd, 0x04, &mut os), 1);
+            assert_eq!(os.length, 160);
+            assert_eq!(std::slice::from_raw_parts(os.value, 160), &payload);
+            ASN1octetstring_free(&mut os);
+            assert_eq!(ASN1BERDecNotEndOfContents(dd, di), 0);
+            assert_eq!(ASN1BERDecEndOfContents(dec2, dd, di), 1);
+            ASN1_CloseDecoder(dec2);
+            ASN1_CloseEncoder2(enc);
+            ASN1_CloseModule(module);
+
+            // 3) Definite-length explicit tag whose length exceeds remaining input fails cleanly
+            let mut trunc = [0x30u8, 0x10, 0x05, 0x00];
+            let mut dec3 = Asn1Decoding {
+                magic: ASN1_DEC_MAGIC,
+                version: 0,
+                module: std::ptr::null_mut(),
+                buf: trunc.as_mut_ptr(),
+                size: trunc.len() as u32,
+                len: 0,
+                err: ASN1_SUCCESS,
+                bit: 0,
+                pos: trunc.as_mut_ptr(),
+                e_rule: ASN1_BER_RULE,
+                dw_flags: ASN1DECODE_SETBUFFER,
+            };
+            let mut di3: *mut u8 = std::ptr::null_mut();
+            assert_eq!(ASN1BERDecExplicitTag(&mut dec3, 0x30, std::ptr::null_mut(), &mut di3), 0);
+            assert_eq!(dec3.err, ASN1_ERR_EOD);
+
+            // 4) *_cmp handle null value with non-zero length without UB/panic
+            let mut raw = [1u8, 2, 3, 4];
+            let null_lv = Asn1LenVal { length: 1, _pad: 0, value: std::ptr::null_mut() };
+            let real_lv = Asn1LenVal { length: 1, _pad: 0, value: raw.as_mut_ptr() };
+            assert_eq!(ASN1bitstring_cmp(&null_lv, &null_lv, 0), 0);
+            assert_eq!(ASN1bitstring_cmp(&null_lv, &real_lv, 0), -1);
+            assert_eq!(ASN1bitstring_cmp(&real_lv, &null_lv, 0), 1);
+            assert_eq!(ASN1octetstring_cmp(&null_lv, &real_lv), -1);
+            assert_eq!(ASN1char16string_cmp(&null_lv, &real_lv), -1);
+            assert_eq!(ASN1char32string_cmp(&null_lv, &real_lv), -1);
+
+            // 5) Extreme REAL exponent with base 16 (base_shift = 4) saturates without overflow panic
+            // Header: binary (0x80) | base 16 (0x20) | 3+ byte exp length (0x03), exp_len=4, exp=i32::MIN, mant=1
+            let extreme_real = [0xA3u8, 0x04, 0x80, 0x00, 0x00, 0x00, 0x01];
+            let decoded = decode_real_double(&extreme_real).unwrap();
+            assert_eq!(decoded, 0.0);
         }
     }
 }
