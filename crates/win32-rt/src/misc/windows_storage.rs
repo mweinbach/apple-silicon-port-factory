@@ -1,0 +1,3010 @@
+// Ported from Wine 11.23 dlls/windows.storage/ (LGPL-2.1-or-later)
+//! windows.storage.dll: WinRT `Windows.Storage` (`KnownFolders`, `StorageFolder`,
+//! `StorageFile`), `Windows.Storage.Streams` (`Buffer`, `InMemoryRandomAccessStream`,
+//! `RandomAccessStreamReference`), plus Wine 11.23 `windows.storage.spec` shell
+//! storage exports backed by `crate::misc::shell32` and the VFS (`crate::path`).
+
+use crate::com::{
+    com_add_ref, com_call_add_ref, com_call_qi, com_call_release, com_call_slot, com_release, guid,
+    qi_helper, read_guid, register_vtable_once, write_null_out, ComObj, Guid,
+    IID_IActivationFactory, IID_IAgileObject, IID_IInspectable, IID_IUnknown,
+};
+use crate::misc::combase::{hstring_to_rust, rust_to_hstring};
+use crate::misc::ole32::CoTaskMemAlloc;
+use crate::misc::shell32;
+use crate::strings;
+use crate::types::*;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "DragQueryFileW", ptr: crate::Ptr(shell32::DragQueryFileW as *const ()) },
+    crate::Export { name: "ILClone", ptr: crate::Ptr(shell32::ILClone as *const ()) },
+    crate::Export { name: "ILCloneFirst", ptr: crate::Ptr(shell32::ILCloneFirst as *const ()) },
+    crate::Export { name: "ILCombine", ptr: crate::Ptr(shell32::ILCombine as *const ()) },
+    crate::Export { name: "ILFindLastID", ptr: crate::Ptr(shell32::ILFindLastID as *const ()) },
+    crate::Export { name: "ILFree", ptr: crate::Ptr(shell32::ILFree as *const ()) },
+    crate::Export { name: "ILGetNext", ptr: crate::Ptr(shell32::ILGetNext as *const ()) },
+    crate::Export { name: "ILGetSize", ptr: crate::Ptr(shell32::ILGetSize as *const ()) },
+    crate::Export { name: "ILIsEqual", ptr: crate::Ptr(shell32::ILIsEqual as *const ()) },
+    crate::Export { name: "ILRemoveLastID", ptr: crate::Ptr(shell32::ILRemoveLastID as *const ()) },
+    crate::Export { name: "IsUserAnAdmin", ptr: crate::Ptr(shell32::IsUserAnAdmin as *const ()) },
+    crate::Export { name: "SHChangeNotify", ptr: crate::Ptr(shell32::SHChangeNotify as *const ()) },
+    crate::Export { name: "SHCreateDirectory", ptr: crate::Ptr(shell32::SHCreateDirectory as *const ()) },
+    crate::Export { name: "SHCreateDirectoryExA", ptr: crate::Ptr(shell32::SHCreateDirectoryExA as *const ()) },
+    crate::Export { name: "SHCreateDirectoryExW", ptr: crate::Ptr(shell32::SHCreateDirectoryExW as *const ()) },
+    crate::Export { name: "SHCreateItemFromIDList", ptr: crate::Ptr(shell32::SHCreateItemFromIDList as *const ()) },
+    crate::Export { name: "SHCreateItemFromParsingName", ptr: crate::Ptr(shell32::SHCreateItemFromParsingName as *const ()) },
+    crate::Export { name: "SHCreateItemFromRelativeName", ptr: crate::Ptr(shell32::SHCreateItemFromRelativeName as *const ()) },
+    crate::Export { name: "SHCreateItemInKnownFolder", ptr: crate::Ptr(shell32::SHCreateItemInKnownFolder as *const ()) },
+    crate::Export { name: "SHGetFileInfoW", ptr: crate::Ptr(shell32::SHGetFileInfoW as *const ()) },
+    crate::Export { name: "SHGetFolderLocation", ptr: crate::Ptr(shell32::SHGetFolderLocation as *const ()) },
+    crate::Export { name: "SHGetFolderPathA", ptr: crate::Ptr(shell32::SHGetFolderPathA as *const ()) },
+    crate::Export { name: "SHGetFolderPathAndSubDirA", ptr: crate::Ptr(shell32::SHGetFolderPathAndSubDirA as *const ()) },
+    crate::Export { name: "SHGetFolderPathAndSubDirW", ptr: crate::Ptr(shell32::SHGetFolderPathAndSubDirW as *const ()) },
+    crate::Export { name: "SHGetFolderPathW", ptr: crate::Ptr(shell32::SHGetFolderPathW as *const ()) },
+    crate::Export { name: "SHGetIDListFromObject", ptr: crate::Ptr(shell32::SHGetIDListFromObject as *const ()) },
+    crate::Export { name: "SHGetKnownFolderIDList", ptr: crate::Ptr(shell32::SHGetKnownFolderIDList as *const ()) },
+    crate::Export { name: "SHGetKnownFolderPath", ptr: crate::Ptr(shell32::SHGetKnownFolderPath as *const ()) },
+    crate::Export { name: "SHGetNameFromIDList", ptr: crate::Ptr(shell32::SHGetNameFromIDList as *const ()) },
+    crate::Export { name: "SHGetPathFromIDListEx", ptr: crate::Ptr(shell32::SHGetPathFromIDListEx as *const ()) },
+    crate::Export { name: "SHGetPathFromIDListW", ptr: crate::Ptr(shell32::SHGetPathFromIDListW as *const ()) },
+    crate::Export { name: "SHGetSpecialFolderPathA", ptr: crate::Ptr(shell32::SHGetSpecialFolderPathA as *const ()) },
+    crate::Export { name: "SHGetSpecialFolderPathW", ptr: crate::Ptr(shell32::SHGetSpecialFolderPathW as *const ()) },
+    crate::Export { name: "SHParseDisplayName", ptr: crate::Ptr(shell32::SHParseDisplayName as *const ()) },
+    crate::Export { name: "ShellExecuteA", ptr: crate::Ptr(shell32::ShellExecuteA as *const ()) },
+    crate::Export { name: "ShellExecuteExW", ptr: crate::Ptr(shell32::ShellExecuteExW as *const ()) },
+    crate::Export { name: "ShellExecuteW", ptr: crate::Ptr(shell32::ShellExecuteW as *const ()) },
+];
+
+pub static ORDINALS: &[(u16, &str)] = &[
+    (2, "SHChangeNotifyRegister"),
+    (4, "SHChangeNotifyDeregister"),
+    (27, "ILSaveToStream"),
+    (28, "SHILCreateFromPath"),
+    (42, "IsLFNDriveW"),
+    (68, "SHGetSetSettings"),
+    (74, "SHCreateStdEnumFmtEtc"),
+    (75, "PathYetAnotherMakeUniqueName"),
+    (90, "SHFindFiles"),
+    (100, "SHRestricted"),
+    (147, "SHCLSIDFromString"),
+    (644, "SHChangeNotification_Lock"),
+    (645, "SHChangeNotification_Unlock"),
+    (680, "IsUserAnAdmin"),
+];
+
+const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
+const RO_E_CLOSED: HRESULT = 0x8000_0013u32 as i32;
+const HRESULT_ERROR_FILE_NOT_FOUND: HRESULT = 0x8007_0002u32 as i32;
+const HRESULT_ERROR_ALREADY_EXISTS: HRESULT = 0x8007_00B7u32 as i32;
+
+const RC_KNOWN_FOLDERS: &str = "Windows.Storage.KnownFolders";
+const RC_STORAGE_FOLDER: &str = "Windows.Storage.StorageFolder";
+const RC_STORAGE_FILE: &str = "Windows.Storage.StorageFile";
+const RC_BUFFER: &str = "Windows.Storage.Streams.Buffer";
+const RC_IN_MEMORY_STREAM: &str = "Windows.Storage.Streams.InMemoryRandomAccessStream";
+const RC_STREAM_REF: &str = "Windows.Storage.Streams.RandomAccessStreamReference";
+
+// Exact WinRT IIDs from Wine 11.23 IDLs
+pub(crate) const IID_IStorageItem: Guid = guid("4207a996-ca2f-42f7-bde8-8b10457a7f30");
+pub(crate) const IID_IStorageFolder: Guid = guid("72d1cb78-b3ef-4f75-a80b-6fd9dae2944b");
+pub(crate) const IID_IStorageFile: Guid = guid("fa3f6186-4214-428c-a64c-14c9ac7315ea");
+pub(crate) const IID_IKnownFoldersStatics: Guid = guid("5a2a7520-4802-452d-9ad9-4351ada7ec35");
+pub(crate) const IID_IBuffer: Guid = guid("905a0fe0-bc53-11df-8c49-001e4fc686da");
+pub(crate) const IID_IBufferFactory: Guid = guid("71af914d-c10f-484b-bc50-14bc623b3a27");
+pub(crate) const IID_IBufferByteAccess: Guid = guid("905a0fef-bc53-11df-8c49-001e4fc686da");
+pub(crate) const IID_IRandomAccessStream: Guid = guid("905a0fe1-bc53-11df-8c49-001e4fc686da");
+#[allow(dead_code)]
+pub(crate) const IID_IRandomAccessStreamReference: Guid =
+    guid("33ee3134-1dd6-4e3a-8067-d1c162e8642b");
+pub(crate) const IID_IRandomAccessStreamReferenceStatics: Guid =
+    guid("857309dc-3fbf-4e7d-986f-ef3b1a07a964");
+pub(crate) const IID_IInputStream: Guid = guid("905a0fe2-bc53-11df-8c49-001e4fc686da");
+pub(crate) const IID_IOutputStream: Guid = guid("905a0fe6-bc53-11df-8c49-001e4fc686da");
+pub(crate) const IID_IClosable: Guid = guid("30d5a829-7fa4-4026-83bb-d75bae4ea99e");
+const IID_IAsyncInfo: Guid = guid("00000036-0000-0000-c000-000000000046");
+
+// Parameterized IAsyncOperation* IIDs (UUIDv5)
+const IID_IAsyncOperation_boolean: Guid = guid("cdb5efb3-5788-509d-9be1-71ccb8a3362a");
+const IID_IAsyncOperation_StorageFolder: Guid = guid("6be9e7d7-e83a-5cbc-802c-1768960b52c3");
+const IID_IAsyncOperation_StorageFile: Guid = guid("5e52f8ce-aced-5a42-95b4-f674dd84885e");
+const IID_IAsyncOperation_IStorageItem: Guid = guid("5fc9c137-ebb7-5e6c-9cba-686f2ec2b0bb");
+const IID_IAsyncOperationWithProgress_IBuffer_UINT32: Guid =
+    guid("d26b2819-897f-5c7d-84d6-56d796561431");
+const IID_IAsyncOperationWithProgress_UINT32_UINT32: Guid =
+    guid("eccb574a-c684-5572-a679-6b0842cfb57f");
+
+// FileAttributes / StorageItemTypes
+const FILE_ATTRIBUTE_DIRECTORY_WINRT: u32 = 0x10;
+const FILE_ATTRIBUTE_NORMAL_WINRT: u32 = 0x0;
+const STORAGE_ITEM_TYPE_FILE: i32 = 1;
+const STORAGE_ITEM_TYPE_FOLDER: i32 = 2;
+
+// CreationCollisionOption
+const COLLISION_GENERATE_UNIQUE: i32 = 0;
+const COLLISION_REPLACE_EXISTING: i32 = 1;
+const COLLISION_FAIL_IF_EXISTS: i32 = 2;
+const COLLISION_OPEN_IF_EXISTS: i32 = 3;
+
+/// Return the VFS Windows profile base directory (`C:\users\<user>`).
+pub(crate) fn user_vfs_base() -> String {
+    let user = std::env::var("USER").unwrap_or_else(|_| "player".into());
+    format!("C:\\users\\{user}")
+}
+
+fn ensure_vfs_dir(win_path: &str) {
+    if let Some(host) = crate::path::to_host(win_path) {
+        let _ = std::fs::create_dir_all(&host);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IBuffer + IBufferByteAccess (`Windows.Storage.Streams.Buffer`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct BufferObj {
+    vtbl_buf: *const usize,
+    vtbl_access: *const usize,
+    refs: AtomicU32,
+    capacity: u32,
+    length: AtomicU32,
+    data: Box<[u8]>,
+}
+
+static BUFFER_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+static BUFFER_ACCESS_VTBL: OnceLock<[usize; 4]> = OnceLock::new();
+static BUFFER_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+static BUFFER_IFACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+
+unsafe fn buf_from_access(p: *mut c_void) -> *mut BufferObj {
+    (p as *mut u8).sub(std::mem::offset_of!(BufferObj, vtbl_access)) as *mut BufferObj
+}
+
+unsafe extern "win64" fn buf_qi(
+    this: *mut BufferObj,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == IID_IBuffer
+    {
+        buf_add_ref(this);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        S_OK
+    } else if iid == IID_IBufferByteAccess {
+        buf_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_access) as *mut c_void);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+unsafe extern "win64" fn buf_add_ref(this: *mut BufferObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+unsafe extern "win64" fn buf_release(this: *mut BufferObj) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "win64" fn buf_get_iids(
+    _this: *mut BufferObj,
+    count: *mut u32,
+    iids: *mut *mut Guid,
+) -> HRESULT {
+    if count.is_null() || iids.is_null() {
+        return E_POINTER;
+    }
+    let list = [IID_IBuffer, IID_IBufferByteAccess];
+    let mem = CoTaskMemAlloc(std::mem::size_of_val(&list)) as *mut Guid;
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    for (i, g) in list.iter().enumerate() {
+        std::ptr::write_unaligned(mem.add(i), *g);
+    }
+    std::ptr::write_unaligned(count, list.len() as u32);
+    std::ptr::write_unaligned(iids, mem);
+    S_OK
+}
+unsafe extern "win64" fn buf_get_rcn(_this: *mut BufferObj, out: *mut usize) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    match rust_to_hstring(RC_BUFFER) {
+        Ok(h) => {
+            std::ptr::write_unaligned(out, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn buf_get_trust(_this: *mut BufferObj, out: *mut i32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, 0);
+    S_OK
+}
+unsafe extern "win64" fn buf_get_capacity(this: *mut BufferObj, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, (*this).capacity);
+    S_OK
+}
+unsafe extern "win64" fn buf_get_length(this: *mut BufferObj, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, (*this).length.load(Ordering::Acquire));
+    S_OK
+}
+unsafe extern "win64" fn buf_put_length(this: *mut BufferObj, value: u32) -> HRESULT {
+    if value > (*this).capacity {
+        return E_INVALIDARG;
+    }
+    (*this).length.store(value, Ordering::Release);
+    S_OK
+}
+
+unsafe extern "win64" fn bba_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    buf_qi(buf_from_access(p), r, o)
+}
+unsafe extern "win64" fn bba_add_ref(p: *mut c_void) -> u32 {
+    buf_add_ref(buf_from_access(p))
+}
+unsafe extern "win64" fn bba_release(p: *mut c_void) -> u32 {
+    buf_release(buf_from_access(p))
+}
+unsafe extern "win64" fn bba_buffer(p: *mut c_void, value: *mut *mut u8) -> HRESULT {
+    if value.is_null() {
+        return E_POINTER;
+    }
+    let obj = buf_from_access(p);
+    std::ptr::write_unaligned(value, (*obj).data.as_mut_ptr());
+    S_OK
+}
+
+fn buffer_vtbl() -> *const usize {
+    register_vtable_once(&BUFFER_VTBL, || {
+        [
+            buf_qi as *const () as usize,
+            buf_add_ref as *const () as usize,
+            buf_release as *const () as usize,
+            buf_get_iids as *const () as usize,
+            buf_get_rcn as *const () as usize,
+            buf_get_trust as *const () as usize,
+            buf_get_capacity as *const () as usize,
+            buf_get_length as *const () as usize,
+            buf_put_length as *const () as usize,
+        ]
+    })
+}
+fn buffer_access_vtbl() -> *const usize {
+    register_vtable_once(&BUFFER_ACCESS_VTBL, || {
+        [
+            bba_qi as *const () as usize,
+            bba_add_ref as *const () as usize,
+            bba_release as *const () as usize,
+            bba_buffer as *const () as usize,
+        ]
+    })
+}
+
+/// Create a WinRT `IBuffer` (+ `IBufferByteAccess`) with `capacity` bytes, pre-populated with `initial`.
+pub(crate) unsafe fn create_buffer(capacity: u32, initial: &[u8]) -> Result<*mut c_void, HRESULT> {
+    if capacity > 0x7FFF_FFFF {
+        return Err(E_INVALIDARG);
+    }
+    let cap = (capacity as usize).max(initial.len());
+    let mut vec = vec![0u8; cap];
+    if !initial.is_empty() {
+        vec[..initial.len()].copy_from_slice(initial);
+    }
+    let obj = Box::into_raw(Box::new(BufferObj {
+        vtbl_buf: buffer_vtbl(),
+        vtbl_access: buffer_access_vtbl(),
+        refs: AtomicU32::new(1),
+        capacity: cap as u32,
+        length: AtomicU32::new(initial.len() as u32),
+        data: vec.into_boxed_slice(),
+    }));
+    Ok(obj as *mut c_void)
+}
+
+#[repr(C)]
+struct BufferFactoryObj {
+    vtbl_act: *const usize,
+    vtbl_bf: *const usize,
+    refs: AtomicU32,
+}
+
+unsafe fn bf_from_bf(p: *mut c_void) -> *mut BufferFactoryObj {
+    (p as *mut u8).sub(std::mem::offset_of!(BufferFactoryObj, vtbl_bf)) as *mut BufferFactoryObj
+}
+
+unsafe extern "win64" fn bfa_qi(
+    this: *mut BufferFactoryObj,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == IID_IActivationFactory
+    {
+        bfa_add_ref(this);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        S_OK
+    } else if iid == IID_IBufferFactory {
+        bfa_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_bf) as *mut c_void);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+unsafe extern "win64" fn bfa_add_ref(this: *mut BufferFactoryObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+unsafe extern "win64" fn bfa_release(this: *mut BufferFactoryObj) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "win64" fn bfa_get_iids(
+    _this: *mut BufferFactoryObj,
+    c: *mut u32,
+    i: *mut *mut Guid,
+) -> HRESULT {
+    if c.is_null() || i.is_null() {
+        return E_POINTER;
+    }
+    let list = [IID_IActivationFactory, IID_IBufferFactory];
+    let mem = CoTaskMemAlloc(std::mem::size_of_val(&list)) as *mut Guid;
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    for (idx, g) in list.iter().enumerate() {
+        std::ptr::write_unaligned(mem.add(idx), *g);
+    }
+    std::ptr::write_unaligned(c, list.len() as u32);
+    std::ptr::write_unaligned(i, mem);
+    S_OK
+}
+unsafe extern "win64" fn bfa_get_rcn(_this: *mut BufferFactoryObj, o: *mut usize) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    match rust_to_hstring(RC_BUFFER) {
+        Ok(h) => {
+            std::ptr::write_unaligned(o, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn bfa_get_trust(_this: *mut BufferFactoryObj, o: *mut i32) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(o, 0);
+    S_OK
+}
+unsafe extern "win64" fn bfa_activate(_this: *mut BufferFactoryObj, o: *mut *mut c_void) -> HRESULT {
+    write_null_out(o);
+    E_NOTIMPL
+}
+unsafe extern "win64" fn bfi_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    bfa_qi(bf_from_bf(p), r, o)
+}
+unsafe extern "win64" fn bfi_add_ref(p: *mut c_void) -> u32 {
+    bfa_add_ref(bf_from_bf(p))
+}
+unsafe extern "win64" fn bfi_release(p: *mut c_void) -> u32 {
+    bfa_release(bf_from_bf(p))
+}
+unsafe extern "win64" fn bfi_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    bfa_get_iids(bf_from_bf(p), c, i)
+}
+unsafe extern "win64" fn bfi_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    bfa_get_rcn(bf_from_bf(p), o)
+}
+unsafe extern "win64" fn bfi_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    bfa_get_trust(bf_from_bf(p), o)
+}
+unsafe extern "win64" fn bfi_create(
+    _p: *mut c_void,
+    capacity: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    match create_buffer(capacity, &[]) {
+        Ok(b) => {
+            std::ptr::write_unaligned(out, b);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+
+fn buffer_factory_vtbl() -> *const usize {
+    register_vtable_once(&BUFFER_FACTORY_VTBL, || {
+        [
+            bfa_qi as *const () as usize,
+            bfa_add_ref as *const () as usize,
+            bfa_release as *const () as usize,
+            bfa_get_iids as *const () as usize,
+            bfa_get_rcn as *const () as usize,
+            bfa_get_trust as *const () as usize,
+            bfa_activate as *const () as usize,
+        ]
+    })
+}
+fn buffer_ifactory_vtbl() -> *const usize {
+    register_vtable_once(&BUFFER_IFACTORY_VTBL, || {
+        [
+            bfi_qi as *const () as usize,
+            bfi_add_ref as *const () as usize,
+            bfi_release as *const () as usize,
+            bfi_get_iids as *const () as usize,
+            bfi_get_rcn as *const () as usize,
+            bfi_get_trust as *const () as usize,
+            bfi_create as *const () as usize,
+        ]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Completed IAsyncOperation<T> / IAsyncOperationWithProgress<T, P> helper
+// ---------------------------------------------------------------------------
+
+static NEXT_ASYNC_ID: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Clone, Copy)]
+enum AsyncResultVal {
+    Bool(u8),
+    U32(u32),
+    ComPtr(usize),
+}
+
+#[repr(C)]
+struct CompletedAsyncOp {
+    vtbl_op: *const usize,
+    vtbl_info: *const usize,
+    refs: AtomicU32,
+    op_iid: Guid,
+    id: u32,
+    hr: HRESULT,
+    has_progress: bool,
+    result: AsyncResultVal,
+    completed_handler: Mutex<usize>,
+    progress_handler: Mutex<usize>,
+    closed: AtomicBool,
+}
+
+impl Drop for CompletedAsyncOp {
+    fn drop(&mut self) {
+        if let AsyncResultVal::ComPtr(p) = self.result {
+            if p != 0 {
+                unsafe { com_call_release(p as *mut c_void) };
+            }
+        }
+        let ch = *self.completed_handler.lock().unwrap_or_else(|e| e.into_inner());
+        if ch != 0 {
+            unsafe { com_call_release(ch as *mut c_void) };
+        }
+        let ph = *self.progress_handler.lock().unwrap_or_else(|e| e.into_inner());
+        if ph != 0 {
+            unsafe { com_call_release(ph as *mut c_void) };
+        }
+    }
+}
+
+static ASYNC_OP_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+static ASYNC_OP_PROG_VTBL: OnceLock<[usize; 11]> = OnceLock::new();
+static ASYNC_INFO_VTBL: OnceLock<[usize; 11]> = OnceLock::new();
+
+unsafe fn async_from_info(p: *mut c_void) -> *mut CompletedAsyncOp {
+    (p as *mut u8).sub(std::mem::offset_of!(CompletedAsyncOp, vtbl_info)) as *mut CompletedAsyncOp
+}
+
+unsafe extern "win64" fn ao_qi(
+    this: *mut CompletedAsyncOp,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == (*this).op_iid
+    {
+        ao_add_ref(this);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        S_OK
+    } else if iid == IID_IAsyncInfo {
+        ao_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_info) as *mut c_void);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+unsafe extern "win64" fn ao_add_ref(this: *mut CompletedAsyncOp) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+unsafe extern "win64" fn ao_release(this: *mut CompletedAsyncOp) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "win64" fn ao_get_iids(
+    this: *mut CompletedAsyncOp,
+    c: *mut u32,
+    i: *mut *mut Guid,
+) -> HRESULT {
+    if c.is_null() || i.is_null() {
+        return E_POINTER;
+    }
+    let list = [(*this).op_iid, IID_IAsyncInfo];
+    let mem = CoTaskMemAlloc(std::mem::size_of_val(&list)) as *mut Guid;
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    for (idx, g) in list.iter().enumerate() {
+        std::ptr::write_unaligned(mem.add(idx), *g);
+    }
+    std::ptr::write_unaligned(c, list.len() as u32);
+    std::ptr::write_unaligned(i, mem);
+    S_OK
+}
+unsafe extern "win64" fn ao_get_rcn(_this: *mut CompletedAsyncOp, o: *mut usize) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(o, 0);
+    E_NOTIMPL
+}
+unsafe extern "win64" fn ao_get_trust(_this: *mut CompletedAsyncOp, o: *mut i32) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(o, 0);
+    S_OK
+}
+unsafe extern "win64" fn ao_put_progress(
+    this: *mut CompletedAsyncOp,
+    handler: *mut c_void,
+) -> HRESULT {
+    if !handler.is_null() {
+        com_call_add_ref(handler);
+    }
+    let prev = {
+        let mut g = (*this).progress_handler.lock().unwrap_or_else(|e| e.into_inner());
+        let old = *g;
+        *g = handler as usize;
+        old
+    };
+    if prev != 0 {
+        com_call_release(prev as *mut c_void);
+    }
+    S_OK
+}
+unsafe extern "win64" fn ao_get_progress(
+    this: *mut CompletedAsyncOp,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let h = *(*this).progress_handler.lock().unwrap_or_else(|e| e.into_inner()) as *mut c_void;
+    if !h.is_null() {
+        com_call_add_ref(h);
+    }
+    std::ptr::write_unaligned(out, h);
+    S_OK
+}
+unsafe extern "win64" fn ao_put_completed(
+    this: *mut CompletedAsyncOp,
+    handler: *mut c_void,
+) -> HRESULT {
+    if !handler.is_null() {
+        com_call_add_ref(handler);
+    }
+    let prev = {
+        let mut g = (*this).completed_handler.lock().unwrap_or_else(|e| e.into_inner());
+        let old = *g;
+        *g = handler as usize;
+        old
+    };
+    if prev != 0 {
+        com_call_release(prev as *mut c_void);
+    }
+    // Already completed: invoke completion delegate outside any lock.
+    if !handler.is_null() {
+        let status: u64 = if (*this).hr >= 0 { 1 } else { 3 }; // Completed / Error
+        let _ = com_call_slot(handler, 3, this as u64, status, 0);
+    }
+    S_OK
+}
+unsafe extern "win64" fn ao_get_completed(
+    this: *mut CompletedAsyncOp,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let h = *(*this).completed_handler.lock().unwrap_or_else(|e| e.into_inner()) as *mut c_void;
+    if !h.is_null() {
+        com_call_add_ref(h);
+    }
+    std::ptr::write_unaligned(out, h);
+    S_OK
+}
+unsafe extern "win64" fn ao_get_results(
+    this: *mut CompletedAsyncOp,
+    out: *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    if (*this).closed.load(Ordering::Acquire) {
+        return RO_E_CLOSED;
+    }
+    if (*this).hr < 0 {
+        return (*this).hr;
+    }
+    match (*this).result {
+        AsyncResultVal::Bool(b) => std::ptr::write_unaligned(out as *mut u8, b),
+        AsyncResultVal::U32(v) => std::ptr::write_unaligned(out as *mut u32, v),
+        AsyncResultVal::ComPtr(p) => {
+            if p != 0 {
+                com_call_add_ref(p as *mut c_void);
+            }
+            std::ptr::write_unaligned(out as *mut *mut c_void, p as *mut c_void);
+        }
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn ai_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    ao_qi(async_from_info(p), r, o)
+}
+unsafe extern "win64" fn ai_add_ref(p: *mut c_void) -> u32 {
+    ao_add_ref(async_from_info(p))
+}
+unsafe extern "win64" fn ai_release(p: *mut c_void) -> u32 {
+    ao_release(async_from_info(p))
+}
+unsafe extern "win64" fn ai_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    ao_get_iids(async_from_info(p), c, i)
+}
+unsafe extern "win64" fn ai_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    ao_get_rcn(async_from_info(p), o)
+}
+unsafe extern "win64" fn ai_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    ao_get_trust(async_from_info(p), o)
+}
+unsafe extern "win64" fn ai_get_id(p: *mut c_void, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, (*async_from_info(p)).id);
+    S_OK
+}
+unsafe extern "win64" fn ai_get_status(p: *mut c_void, out: *mut i32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let hr = (*async_from_info(p)).hr;
+    std::ptr::write_unaligned(out, if hr >= 0 { 1 } else { 3 }); // Completed / Error
+    S_OK
+}
+unsafe extern "win64" fn ai_get_error_code(p: *mut c_void, out: *mut HRESULT) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let hr = (*async_from_info(p)).hr;
+    std::ptr::write_unaligned(out, if hr >= 0 { S_OK } else { hr });
+    S_OK
+}
+unsafe extern "win64" fn ai_cancel(_p: *mut c_void) -> HRESULT {
+    S_OK
+}
+unsafe extern "win64" fn ai_close(p: *mut c_void) -> HRESULT {
+    (*async_from_info(p)).closed.store(true, Ordering::Release);
+    S_OK
+}
+
+fn async_op_vtbl() -> *const usize {
+    register_vtable_once(&ASYNC_OP_VTBL, || {
+        [
+            ao_qi as *const () as usize,
+            ao_add_ref as *const () as usize,
+            ao_release as *const () as usize,
+            ao_get_iids as *const () as usize,
+            ao_get_rcn as *const () as usize,
+            ao_get_trust as *const () as usize,
+            ao_put_completed as *const () as usize,
+            ao_get_completed as *const () as usize,
+            ao_get_results as *const () as usize,
+        ]
+    })
+}
+fn async_op_prog_vtbl() -> *const usize {
+    register_vtable_once(&ASYNC_OP_PROG_VTBL, || {
+        [
+            ao_qi as *const () as usize,
+            ao_add_ref as *const () as usize,
+            ao_release as *const () as usize,
+            ao_get_iids as *const () as usize,
+            ao_get_rcn as *const () as usize,
+            ao_get_trust as *const () as usize,
+            ao_put_progress as *const () as usize,
+            ao_get_progress as *const () as usize,
+            ao_put_completed as *const () as usize,
+            ao_get_completed as *const () as usize,
+            ao_get_results as *const () as usize,
+        ]
+    })
+}
+fn async_info_vtbl() -> *const usize {
+    register_vtable_once(&ASYNC_INFO_VTBL, || {
+        [
+            ai_qi as *const () as usize,
+            ai_add_ref as *const () as usize,
+            ai_release as *const () as usize,
+            ai_get_iids as *const () as usize,
+            ai_get_rcn as *const () as usize,
+            ai_get_trust as *const () as usize,
+            ai_get_id as *const () as usize,
+            ai_get_status as *const () as usize,
+            ai_get_error_code as *const () as usize,
+            ai_cancel as *const () as usize,
+            ai_close as *const () as usize,
+        ]
+    })
+}
+
+fn create_completed_async_op(
+    op_iid: Guid,
+    has_progress: bool,
+    hr: HRESULT,
+    result: AsyncResultVal,
+) -> *mut c_void {
+    let obj = Box::into_raw(Box::new(CompletedAsyncOp {
+        vtbl_op: if has_progress { async_op_prog_vtbl() } else { async_op_vtbl() },
+        vtbl_info: async_info_vtbl(),
+        refs: AtomicU32::new(1),
+        op_iid,
+        id: NEXT_ASYNC_ID.fetch_add(1, Ordering::Relaxed),
+        hr,
+        has_progress,
+        result,
+        completed_handler: Mutex::new(0),
+        progress_handler: Mutex::new(0),
+        closed: AtomicBool::new(false),
+    }));
+    obj as *mut c_void
+}
+
+// ---------------------------------------------------------------------------
+// IStorageFolder + IStorageFile + IStorageItem backed by our VFS
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct StorageFolderObj {
+    vtbl_folder: *const usize,
+    vtbl_item: *const usize,
+    refs: AtomicU32,
+    win_path: String,
+    is_file: bool,
+}
+
+static STORAGE_FOLDER_VTBL: OnceLock<[usize; 16]> = OnceLock::new();
+static STORAGE_FILE_VTBL: OnceLock<[usize; 18]> = OnceLock::new();
+static STORAGE_ITEM_VTBL: OnceLock<[usize; 16]> = OnceLock::new();
+
+unsafe fn sf_from_item(p: *mut c_void) -> *mut StorageFolderObj {
+    (p as *mut u8).sub(std::mem::offset_of!(StorageFolderObj, vtbl_item)) as *mut StorageFolderObj
+}
+
+unsafe extern "win64" fn sf_qi(
+    this: *mut StorageFolderObj,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    let primary_iid = if (*this).is_file { IID_IStorageFile } else { IID_IStorageFolder };
+    if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == primary_iid
+    {
+        sf_add_ref(this);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        S_OK
+    } else if iid == IID_IStorageItem {
+        sf_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_item) as *mut c_void);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+unsafe extern "win64" fn sf_add_ref(this: *mut StorageFolderObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+unsafe extern "win64" fn sf_release(this: *mut StorageFolderObj) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "win64" fn sf_get_iids(
+    this: *mut StorageFolderObj,
+    c: *mut u32,
+    i: *mut *mut Guid,
+) -> HRESULT {
+    if c.is_null() || i.is_null() {
+        return E_POINTER;
+    }
+    let primary = if (*this).is_file { IID_IStorageFile } else { IID_IStorageFolder };
+    let list = [primary, IID_IStorageItem];
+    let mem = CoTaskMemAlloc(std::mem::size_of_val(&list)) as *mut Guid;
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    for (idx, g) in list.iter().enumerate() {
+        std::ptr::write_unaligned(mem.add(idx), *g);
+    }
+    std::ptr::write_unaligned(c, list.len() as u32);
+    std::ptr::write_unaligned(i, mem);
+    S_OK
+}
+unsafe extern "win64" fn sf_get_rcn(this: *mut StorageFolderObj, o: *mut usize) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    let rc = if (*this).is_file { RC_STORAGE_FILE } else { RC_STORAGE_FOLDER };
+    match rust_to_hstring(rc) {
+        Ok(h) => {
+            std::ptr::write_unaligned(o, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn sf_get_trust(_this: *mut StorageFolderObj, o: *mut i32) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(o, 0);
+    S_OK
+}
+
+fn join_win_child(base: &str, name: &str) -> String {
+    let trimmed = base.trim_end_matches(['\\', '/']);
+    let child = name.trim_start_matches(['\\', '/']);
+    format!("{trimmed}\\{child}")
+}
+
+unsafe extern "win64" fn sf_create_file_default(
+    this: *mut StorageFolderObj,
+    name: usize,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    sf_create_file(this, name, COLLISION_FAIL_IF_EXISTS, op_out)
+}
+
+unsafe extern "win64" fn sf_create_file(
+    this: *mut StorageFolderObj,
+    name: usize,
+    options: i32,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    if op_out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(op_out);
+    let child_name = hstring_to_rust(name);
+    if child_name.is_empty() {
+        return E_INVALIDARG;
+    }
+    let child_win = join_win_child(&(*this).win_path, &child_name);
+    let Some(host_path) = crate::path::to_host(&child_win) else {
+        let op = create_completed_async_op(
+            IID_IAsyncOperation_StorageFile,
+            false,
+            E_FAIL,
+            AsyncResultVal::ComPtr(0),
+        );
+        std::ptr::write_unaligned(op_out, op);
+        return S_OK;
+    };
+    if let Some(parent) = host_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let hr = if host_path.exists() {
+        match options {
+            COLLISION_FAIL_IF_EXISTS => HRESULT_ERROR_ALREADY_EXISTS,
+            COLLISION_OPEN_IF_EXISTS => S_OK,
+            COLLISION_REPLACE_EXISTING | COLLISION_GENERATE_UNIQUE => {
+                std::fs::File::create(&host_path).map(|_| S_OK).unwrap_or(E_FAIL)
+            }
+            _ => E_INVALIDARG,
+        }
+    } else {
+        std::fs::File::create(&host_path).map(|_| S_OK).unwrap_or(E_FAIL)
+    };
+    let item_ptr = if hr >= 0 { create_storage_file(child_win) as usize } else { 0 };
+    let op = create_completed_async_op(
+        IID_IAsyncOperation_StorageFile,
+        false,
+        hr,
+        AsyncResultVal::ComPtr(item_ptr),
+    );
+    std::ptr::write_unaligned(op_out, op);
+    S_OK
+}
+
+unsafe extern "win64" fn sf_create_folder_default(
+    this: *mut StorageFolderObj,
+    name: usize,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    sf_create_folder(this, name, COLLISION_FAIL_IF_EXISTS, op_out)
+}
+
+unsafe extern "win64" fn sf_create_folder(
+    this: *mut StorageFolderObj,
+    name: usize,
+    options: i32,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    if op_out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(op_out);
+    let child_name = hstring_to_rust(name);
+    if child_name.is_empty() {
+        return E_INVALIDARG;
+    }
+    let child_win = join_win_child(&(*this).win_path, &child_name);
+    let Some(host_path) = crate::path::to_host(&child_win) else {
+        let op = create_completed_async_op(
+            IID_IAsyncOperation_StorageFolder,
+            false,
+            E_FAIL,
+            AsyncResultVal::ComPtr(0),
+        );
+        std::ptr::write_unaligned(op_out, op);
+        return S_OK;
+    };
+    let hr = if host_path.exists() {
+        match options {
+            COLLISION_FAIL_IF_EXISTS => HRESULT_ERROR_ALREADY_EXISTS,
+            COLLISION_OPEN_IF_EXISTS | COLLISION_REPLACE_EXISTING | COLLISION_GENERATE_UNIQUE => {
+                S_OK
+            }
+            _ => E_INVALIDARG,
+        }
+    } else {
+        std::fs::create_dir_all(&host_path).map(|_| S_OK).unwrap_or(E_FAIL)
+    };
+    let folder_ptr = if hr >= 0 { create_storage_folder(child_win) as usize } else { 0 };
+    let op = create_completed_async_op(
+        IID_IAsyncOperation_StorageFolder,
+        false,
+        hr,
+        AsyncResultVal::ComPtr(folder_ptr),
+    );
+    std::ptr::write_unaligned(op_out, op);
+    S_OK
+}
+
+unsafe extern "win64" fn sf_get_file_async(
+    this: *mut StorageFolderObj,
+    name: usize,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    if op_out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(op_out);
+    let child_name = hstring_to_rust(name);
+    let child_win = join_win_child(&(*this).win_path, &child_name);
+    let exists = crate::path::to_host(&child_win).is_some_and(|p| p.is_file());
+    let (hr, ptr) = if exists {
+        (S_OK, create_storage_file(child_win) as usize)
+    } else {
+        (HRESULT_ERROR_FILE_NOT_FOUND, 0)
+    };
+    let op = create_completed_async_op(
+        IID_IAsyncOperation_StorageFile,
+        false,
+        hr,
+        AsyncResultVal::ComPtr(ptr),
+    );
+    std::ptr::write_unaligned(op_out, op);
+    S_OK
+}
+
+unsafe extern "win64" fn sf_get_folder_async(
+    this: *mut StorageFolderObj,
+    name: usize,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    if op_out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(op_out);
+    let child_name = hstring_to_rust(name);
+    let child_win = join_win_child(&(*this).win_path, &child_name);
+    let exists = crate::path::to_host(&child_win).is_some_and(|p| p.is_dir());
+    let (hr, ptr) = if exists {
+        (S_OK, create_storage_folder(child_win) as usize)
+    } else {
+        (HRESULT_ERROR_FILE_NOT_FOUND, 0)
+    };
+    let op = create_completed_async_op(
+        IID_IAsyncOperation_StorageFolder,
+        false,
+        hr,
+        AsyncResultVal::ComPtr(ptr),
+    );
+    std::ptr::write_unaligned(op_out, op);
+    S_OK
+}
+
+unsafe extern "win64" fn sf_get_item_async(
+    this: *mut StorageFolderObj,
+    name: usize,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    if op_out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(op_out);
+    let child_name = hstring_to_rust(name);
+    let child_win = join_win_child(&(*this).win_path, &child_name);
+    let (hr, ptr) = match crate::path::to_host(&child_win) {
+        Some(p) if p.is_dir() => {
+            let f = create_storage_folder(child_win) as *mut StorageFolderObj;
+            (S_OK, std::ptr::addr_of_mut!((*f).vtbl_item) as usize)
+        }
+        Some(p) if p.is_file() => {
+            let f = create_storage_file(child_win) as *mut StorageFolderObj;
+            (S_OK, std::ptr::addr_of_mut!((*f).vtbl_item) as usize)
+        }
+        _ => (HRESULT_ERROR_FILE_NOT_FOUND, 0),
+    };
+    let op = create_completed_async_op(
+        IID_IAsyncOperation_IStorageItem,
+        false,
+        hr,
+        AsyncResultVal::ComPtr(ptr),
+    );
+    std::ptr::write_unaligned(op_out, op);
+    S_OK
+}
+
+unsafe extern "win64" fn sf_unimpl_out(
+    _this: *mut StorageFolderObj,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(op_out);
+    E_NOTIMPL
+}
+
+// IStorageFile methods (12 methods after IInspectable)
+unsafe extern "win64" fn sfile_get_file_type(
+    this: *mut StorageFolderObj,
+    out: *mut usize,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let ext = std::path::Path::new(&(*this).win_path)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    match rust_to_hstring(&ext) {
+        Ok(h) => {
+            std::ptr::write_unaligned(out, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn sfile_get_content_type(
+    _this: *mut StorageFolderObj,
+    out: *mut usize,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    match rust_to_hstring("application/octet-stream") {
+        Ok(h) => {
+            std::ptr::write_unaligned(out, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn sfile_notimpl_1(_this: *mut StorageFolderObj, _a: usize) -> HRESULT {
+    E_NOTIMPL
+}
+unsafe extern "win64" fn sfile_notimpl_2(
+    _this: *mut StorageFolderObj,
+    _a: usize,
+    _b: usize,
+) -> HRESULT {
+    E_NOTIMPL
+}
+unsafe extern "win64" fn sfile_notimpl_3(
+    _this: *mut StorageFolderObj,
+    _a: usize,
+    _b: usize,
+    _c: usize,
+) -> HRESULT {
+    E_NOTIMPL
+}
+unsafe extern "win64" fn sfile_notimpl_4(
+    _this: *mut StorageFolderObj,
+    _a: usize,
+    _b: usize,
+    _c: usize,
+    _d: usize,
+) -> HRESULT {
+    E_NOTIMPL
+}
+
+// IStorageItem
+unsafe extern "win64" fn si_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    sf_qi(sf_from_item(p), r, o)
+}
+unsafe extern "win64" fn si_add_ref(p: *mut c_void) -> u32 {
+    sf_add_ref(sf_from_item(p))
+}
+unsafe extern "win64" fn si_release(p: *mut c_void) -> u32 {
+    sf_release(sf_from_item(p))
+}
+unsafe extern "win64" fn si_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    sf_get_iids(sf_from_item(p), c, i)
+}
+unsafe extern "win64" fn si_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    sf_get_rcn(sf_from_item(p), o)
+}
+unsafe extern "win64" fn si_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    sf_get_trust(sf_from_item(p), o)
+}
+unsafe extern "win64" fn si_notimpl_2(_p: *mut c_void, _a: usize, o: *mut *mut c_void) -> HRESULT {
+    write_null_out(o);
+    E_NOTIMPL
+}
+unsafe extern "win64" fn si_notimpl_3(
+    _p: *mut c_void,
+    _a: usize,
+    _b: usize,
+    o: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(o);
+    E_NOTIMPL
+}
+unsafe extern "win64" fn si_notimpl_1(_p: *mut c_void, o: *mut *mut c_void) -> HRESULT {
+    write_null_out(o);
+    E_NOTIMPL
+}
+unsafe extern "win64" fn si_get_name(p: *mut c_void, out: *mut usize) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let path = &(*sf_from_item(p)).win_path;
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let name = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+    match rust_to_hstring(name) {
+        Ok(h) => {
+            std::ptr::write_unaligned(out, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn si_get_path(p: *mut c_void, out: *mut usize) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let path = &(*sf_from_item(p)).win_path;
+    match rust_to_hstring(path) {
+        Ok(h) => {
+            std::ptr::write_unaligned(out, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn si_get_attributes(p: *mut c_void, out: *mut u32) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let obj = sf_from_item(p);
+    let attrs = if (*obj).is_file {
+        FILE_ATTRIBUTE_NORMAL_WINRT
+    } else {
+        FILE_ATTRIBUTE_DIRECTORY_WINRT
+    };
+    std::ptr::write_unaligned(out, attrs);
+    S_OK
+}
+unsafe extern "win64" fn si_get_date_created(_p: *mut c_void, out: *mut i64) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, crate::types::now_filetime() as i64);
+    S_OK
+}
+unsafe extern "win64" fn si_is_of_type(p: *mut c_void, ty: i32, out: *mut u8) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let expected = if (*sf_from_item(p)).is_file {
+        STORAGE_ITEM_TYPE_FILE
+    } else {
+        STORAGE_ITEM_TYPE_FOLDER
+    };
+    std::ptr::write_unaligned(out, (ty == expected) as u8);
+    S_OK
+}
+
+fn storage_folder_vtbl() -> *const usize {
+    register_vtable_once(&STORAGE_FOLDER_VTBL, || {
+        [
+            sf_qi as *const () as usize,
+            sf_add_ref as *const () as usize,
+            sf_release as *const () as usize,
+            sf_get_iids as *const () as usize,
+            sf_get_rcn as *const () as usize,
+            sf_get_trust as *const () as usize,
+            sf_create_file_default as *const () as usize,
+            sf_create_file as *const () as usize,
+            sf_create_folder_default as *const () as usize,
+            sf_create_folder as *const () as usize,
+            sf_get_file_async as *const () as usize,
+            sf_get_folder_async as *const () as usize,
+            sf_get_item_async as *const () as usize,
+            sf_unimpl_out as *const () as usize,
+            sf_unimpl_out as *const () as usize,
+            sf_unimpl_out as *const () as usize,
+        ]
+    })
+}
+
+fn storage_file_vtbl() -> *const usize {
+    register_vtable_once(&STORAGE_FILE_VTBL, || {
+        [
+            sf_qi as *const () as usize,
+            sf_add_ref as *const () as usize,
+            sf_release as *const () as usize,
+            sf_get_iids as *const () as usize,
+            sf_get_rcn as *const () as usize,
+            sf_get_trust as *const () as usize,
+            sfile_get_file_type as *const () as usize,
+            sfile_get_content_type as *const () as usize,
+            sfile_notimpl_2 as *const () as usize,
+            sfile_notimpl_1 as *const () as usize,
+            sfile_notimpl_2 as *const () as usize,
+            sfile_notimpl_3 as *const () as usize,
+            sfile_notimpl_4 as *const () as usize,
+            sfile_notimpl_2 as *const () as usize,
+            sfile_notimpl_2 as *const () as usize,
+            sfile_notimpl_3 as *const () as usize,
+            sfile_notimpl_4 as *const () as usize,
+            sfile_notimpl_2 as *const () as usize,
+        ]
+    })
+}
+
+fn storage_item_vtbl() -> *const usize {
+    register_vtable_once(&STORAGE_ITEM_VTBL, || {
+        [
+            si_qi as *const () as usize,
+            si_add_ref as *const () as usize,
+            si_release as *const () as usize,
+            si_get_iids as *const () as usize,
+            si_get_rcn as *const () as usize,
+            si_get_trust as *const () as usize,
+            si_notimpl_2 as *const () as usize,
+            si_notimpl_3 as *const () as usize,
+            si_notimpl_1 as *const () as usize,
+            si_notimpl_2 as *const () as usize,
+            si_notimpl_1 as *const () as usize,
+            si_get_name as *const () as usize,
+            si_get_path as *const () as usize,
+            si_get_attributes as *const () as usize,
+            si_get_date_created as *const () as usize,
+            si_is_of_type as *const () as usize,
+        ]
+    })
+}
+
+/// Create a WinRT `StorageFolder` (`IStorageFolder` + `IStorageItem`) for `win_path`.
+pub(crate) unsafe fn create_storage_folder(win_path: String) -> *mut c_void {
+    ensure_vfs_dir(&win_path);
+    let obj = Box::into_raw(Box::new(StorageFolderObj {
+        vtbl_folder: storage_folder_vtbl(),
+        vtbl_item: storage_item_vtbl(),
+        refs: AtomicU32::new(1),
+        win_path,
+        is_file: false,
+    }));
+    obj as *mut c_void
+}
+
+/// Create a WinRT `StorageFile` (`IStorageFile` + `IStorageItem`) for `win_path`.
+pub(crate) unsafe fn create_storage_file(win_path: String) -> *mut c_void {
+    let obj = Box::into_raw(Box::new(StorageFolderObj {
+        vtbl_folder: storage_file_vtbl(),
+        vtbl_item: storage_item_vtbl(),
+        refs: AtomicU32::new(1),
+        win_path,
+        is_file: true,
+    }));
+    obj as *mut c_void
+}
+
+// ---------------------------------------------------------------------------
+// KnownFolders (`IKnownFoldersStatics`)
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct KnownFoldersFactoryObj {
+    vtbl_factory: *const usize,
+    vtbl_statics: *const usize,
+    refs: AtomicU32,
+}
+
+static KF_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+static KF_STATICS_VTBL: OnceLock<[usize; 13]> = OnceLock::new();
+
+unsafe fn kf_from_statics(p: *mut c_void) -> *mut KnownFoldersFactoryObj {
+    (p as *mut u8).sub(std::mem::offset_of!(KnownFoldersFactoryObj, vtbl_statics))
+        as *mut KnownFoldersFactoryObj
+}
+
+unsafe extern "win64" fn kff_qi(
+    this: *mut KnownFoldersFactoryObj,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == IID_IActivationFactory
+    {
+        kff_add_ref(this);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        S_OK
+    } else if iid == IID_IKnownFoldersStatics {
+        kff_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_statics) as *mut c_void);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+unsafe extern "win64" fn kff_add_ref(this: *mut KnownFoldersFactoryObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+unsafe extern "win64" fn kff_release(this: *mut KnownFoldersFactoryObj) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "win64" fn kff_get_iids(
+    _this: *mut KnownFoldersFactoryObj,
+    c: *mut u32,
+    i: *mut *mut Guid,
+) -> HRESULT {
+    if c.is_null() || i.is_null() {
+        return E_POINTER;
+    }
+    let list = [IID_IActivationFactory, IID_IKnownFoldersStatics];
+    let mem = CoTaskMemAlloc(std::mem::size_of_val(&list)) as *mut Guid;
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    for (idx, g) in list.iter().enumerate() {
+        std::ptr::write_unaligned(mem.add(idx), *g);
+    }
+    std::ptr::write_unaligned(c, list.len() as u32);
+    std::ptr::write_unaligned(i, mem);
+    S_OK
+}
+unsafe extern "win64" fn kff_get_rcn(_this: *mut KnownFoldersFactoryObj, o: *mut usize) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    match rust_to_hstring(RC_KNOWN_FOLDERS) {
+        Ok(h) => {
+            std::ptr::write_unaligned(o, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn kff_get_trust(_this: *mut KnownFoldersFactoryObj, o: *mut i32) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(o, 0);
+    S_OK
+}
+unsafe extern "win64" fn kff_activate(
+    _this: *mut KnownFoldersFactoryObj,
+    o: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(o);
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn kfs_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    kff_qi(kf_from_statics(p), r, o)
+}
+unsafe extern "win64" fn kfs_add_ref(p: *mut c_void) -> u32 {
+    kff_add_ref(kf_from_statics(p))
+}
+unsafe extern "win64" fn kfs_release(p: *mut c_void) -> u32 {
+    kff_release(kf_from_statics(p))
+}
+unsafe extern "win64" fn kfs_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    kff_get_iids(kf_from_statics(p), c, i)
+}
+unsafe extern "win64" fn kfs_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    kff_get_rcn(kf_from_statics(p), o)
+}
+unsafe extern "win64" fn kfs_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    kff_get_trust(kf_from_statics(p), o)
+}
+unsafe fn kf_return_sub(sub: &str, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let path = format!("{}\\{sub}", user_vfs_base());
+    std::ptr::write_unaligned(out, create_storage_folder(path));
+    S_OK
+}
+unsafe extern "win64" fn kfs_music(_p: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    kf_return_sub("Music", out)
+}
+unsafe extern "win64" fn kfs_pictures(_p: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    kf_return_sub("Pictures", out)
+}
+unsafe extern "win64" fn kfs_videos(_p: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    kf_return_sub("Videos", out)
+}
+unsafe extern "win64" fn kfs_documents(_p: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    kf_return_sub("Documents", out)
+}
+unsafe extern "win64" fn kfs_homegroup(_p: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, create_storage_folder(user_vfs_base()));
+    S_OK
+}
+unsafe extern "win64" fn kfs_removable(_p: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, create_storage_folder("C:\\".into()));
+    S_OK
+}
+unsafe extern "win64" fn kfs_media_servers(_p: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, create_storage_folder("C:\\".into()));
+    S_OK
+}
+
+fn kf_factory_vtbl() -> *const usize {
+    register_vtable_once(&KF_FACTORY_VTBL, || {
+        [
+            kff_qi as *const () as usize,
+            kff_add_ref as *const () as usize,
+            kff_release as *const () as usize,
+            kff_get_iids as *const () as usize,
+            kff_get_rcn as *const () as usize,
+            kff_get_trust as *const () as usize,
+            kff_activate as *const () as usize,
+        ]
+    })
+}
+fn kf_statics_vtbl() -> *const usize {
+    register_vtable_once(&KF_STATICS_VTBL, || {
+        [
+            kfs_qi as *const () as usize,
+            kfs_add_ref as *const () as usize,
+            kfs_release as *const () as usize,
+            kfs_get_iids as *const () as usize,
+            kfs_get_rcn as *const () as usize,
+            kfs_get_trust as *const () as usize,
+            kfs_music as *const () as usize,
+            kfs_pictures as *const () as usize,
+            kfs_videos as *const () as usize,
+            kfs_documents as *const () as usize,
+            kfs_homegroup as *const () as usize,
+            kfs_removable as *const () as usize,
+            kfs_media_servers as *const () as usize,
+        ]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// InMemoryRandomAccessStream & RandomAccessStreamReference (streams.c)
+// ---------------------------------------------------------------------------
+
+struct MemStreamState {
+    buf: Vec<u8>,
+    pos: usize,
+    closed: bool,
+}
+
+#[repr(C)]
+struct MemStreamObj {
+    vtbl_ras: *const usize,
+    vtbl_in: *const usize,
+    vtbl_out: *const usize,
+    vtbl_close: *const usize,
+    refs: AtomicU32,
+    state: Mutex<MemStreamState>,
+}
+
+static MEM_RAS_VTBL: OnceLock<[usize; 15]> = OnceLock::new();
+static MEM_IN_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+static MEM_OUT_VTBL: OnceLock<[usize; 8]> = OnceLock::new();
+static MEM_CLOSE_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+static MEM_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+
+unsafe fn ms_from_in(p: *mut c_void) -> *mut MemStreamObj {
+    (p as *mut u8).sub(std::mem::offset_of!(MemStreamObj, vtbl_in)) as *mut MemStreamObj
+}
+unsafe fn ms_from_out(p: *mut c_void) -> *mut MemStreamObj {
+    (p as *mut u8).sub(std::mem::offset_of!(MemStreamObj, vtbl_out)) as *mut MemStreamObj
+}
+unsafe fn ms_from_close(p: *mut c_void) -> *mut MemStreamObj {
+    (p as *mut u8).sub(std::mem::offset_of!(MemStreamObj, vtbl_close)) as *mut MemStreamObj
+}
+
+unsafe extern "win64" fn ms_qi(
+    this: *mut MemStreamObj,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    let target = if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == IID_IRandomAccessStream
+    {
+        this as *mut c_void
+    } else if iid == IID_IInputStream {
+        std::ptr::addr_of_mut!((*this).vtbl_in) as *mut c_void
+    } else if iid == IID_IOutputStream {
+        std::ptr::addr_of_mut!((*this).vtbl_out) as *mut c_void
+    } else if iid == IID_IClosable {
+        std::ptr::addr_of_mut!((*this).vtbl_close) as *mut c_void
+    } else {
+        return E_NOINTERFACE;
+    };
+    ms_add_ref(this);
+    std::ptr::write_unaligned(ppv, target);
+    S_OK
+}
+unsafe extern "win64" fn ms_add_ref(this: *mut MemStreamObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+unsafe extern "win64" fn ms_release(this: *mut MemStreamObj) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "win64" fn ms_get_iids(
+    _this: *mut MemStreamObj,
+    c: *mut u32,
+    i: *mut *mut Guid,
+) -> HRESULT {
+    if c.is_null() || i.is_null() {
+        return E_POINTER;
+    }
+    let list = [IID_IRandomAccessStream, IID_IInputStream, IID_IOutputStream, IID_IClosable];
+    let mem = CoTaskMemAlloc(std::mem::size_of_val(&list)) as *mut Guid;
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    for (idx, g) in list.iter().enumerate() {
+        std::ptr::write_unaligned(mem.add(idx), *g);
+    }
+    std::ptr::write_unaligned(c, list.len() as u32);
+    std::ptr::write_unaligned(i, mem);
+    S_OK
+}
+unsafe extern "win64" fn ms_get_rcn(_this: *mut MemStreamObj, o: *mut usize) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    match rust_to_hstring(RC_IN_MEMORY_STREAM) {
+        Ok(h) => {
+            std::ptr::write_unaligned(o, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn ms_get_trust(_this: *mut MemStreamObj, o: *mut i32) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(o, 0);
+    S_OK
+}
+unsafe extern "win64" fn ms_get_size(this: *mut MemStreamObj, out: *mut u64) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.closed {
+        std::ptr::write_unaligned(out, 0);
+        return RO_E_CLOSED;
+    }
+    std::ptr::write_unaligned(out, st.buf.len() as u64);
+    S_OK
+}
+unsafe extern "win64" fn ms_put_size(this: *mut MemStreamObj, size: u64) -> HRESULT {
+    let mut st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.closed {
+        return RO_E_CLOSED;
+    }
+    let Ok(new_len) = usize::try_from(size) else {
+        return E_OUTOFMEMORY;
+    };
+    st.buf.resize(new_len, 0);
+    S_OK
+}
+unsafe extern "win64" fn ms_get_input_at(
+    this: *mut MemStreamObj,
+    pos: u64,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    let mut st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.closed {
+        return RO_E_CLOSED;
+    }
+    st.pos = pos as usize;
+    drop(st);
+    ms_add_ref(this);
+    std::ptr::write_unaligned(out, std::ptr::addr_of_mut!((*this).vtbl_in) as *mut c_void);
+    S_OK
+}
+unsafe extern "win64" fn ms_get_output_at(
+    this: *mut MemStreamObj,
+    pos: u64,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    let mut st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.closed {
+        return RO_E_CLOSED;
+    }
+    st.pos = pos as usize;
+    drop(st);
+    ms_add_ref(this);
+    std::ptr::write_unaligned(out, std::ptr::addr_of_mut!((*this).vtbl_out) as *mut c_void);
+    S_OK
+}
+unsafe extern "win64" fn ms_get_pos(this: *mut MemStreamObj, out: *mut u64) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
+    std::ptr::write_unaligned(out, st.pos as u64);
+    if st.closed { RO_E_CLOSED } else { S_OK }
+}
+unsafe extern "win64" fn ms_seek(this: *mut MemStreamObj, pos: u64) -> HRESULT {
+    let mut st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.closed {
+        return RO_E_CLOSED;
+    }
+    st.pos = pos as usize;
+    S_OK
+}
+unsafe extern "win64" fn ms_clone(this: *mut MemStreamObj, out: *mut *mut c_void) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    let snapshot = {
+        let st = (*this).state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return RO_E_CLOSED;
+        }
+        st.buf.clone()
+    };
+    let cloned = create_mem_stream_with(snapshot);
+    std::ptr::write_unaligned(out, cloned);
+    S_OK
+}
+unsafe extern "win64" fn ms_can_read(_this: *mut MemStreamObj, out: *mut u8) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, 1);
+    S_OK
+}
+unsafe extern "win64" fn ms_can_write(_this: *mut MemStreamObj, out: *mut u8) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, 1);
+    S_OK
+}
+
+// IInputStream
+unsafe extern "win64" fn msi_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    ms_qi(ms_from_in(p), r, o)
+}
+unsafe extern "win64" fn msi_add_ref(p: *mut c_void) -> u32 {
+    ms_add_ref(ms_from_in(p))
+}
+unsafe extern "win64" fn msi_release(p: *mut c_void) -> u32 {
+    ms_release(ms_from_in(p))
+}
+unsafe extern "win64" fn msi_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    ms_get_iids(ms_from_in(p), c, i)
+}
+unsafe extern "win64" fn msi_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    ms_get_rcn(ms_from_in(p), o)
+}
+unsafe extern "win64" fn msi_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    ms_get_trust(ms_from_in(p), o)
+}
+unsafe extern "win64" fn msi_read_async(
+    p: *mut c_void,
+    buffer: *mut c_void,
+    count: u32,
+    _options: u32,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    if op_out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(op_out);
+    if buffer.is_null() {
+        return E_POINTER;
+    }
+    let obj = ms_from_in(p);
+    // Read capacity & byte access OUTSIDE the stream mutex!
+    let mut cap: u32 = 0;
+    let hr_cap = com_call_slot(buffer, 6, &mut cap as *mut u32 as u64, 0, 0);
+    if hr_cap < 0 {
+        return hr_cap;
+    }
+    if cap < count {
+        return E_INVALIDARG;
+    }
+    let mut bba: *mut c_void = std::ptr::null_mut();
+    let hr_qi = com_call_qi(buffer, &IID_IBufferByteAccess, &mut bba);
+    if hr_qi < 0 || bba.is_null() {
+        return if hr_qi < 0 { hr_qi } else { E_NOINTERFACE };
+    }
+    let mut dst_ptr: *mut u8 = std::ptr::null_mut();
+    let hr_buf = com_call_slot(bba, 3, &mut dst_ptr as *mut *mut u8 as u64, 0, 0);
+    com_call_release(bba);
+    if hr_buf < 0 {
+        return hr_buf;
+    }
+
+    let chunk = {
+        let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return RO_E_CLOSED;
+        }
+        let avail = st.buf.len().saturating_sub(st.pos);
+        let n = (count as usize).min(avail);
+        let slice = st.buf[st.pos..st.pos + n].to_vec();
+        st.pos += n;
+        slice
+    };
+    if !chunk.is_empty() && !dst_ptr.is_null() {
+        std::ptr::copy_nonoverlapping(chunk.as_ptr(), dst_ptr, chunk.len());
+    }
+    let _ = com_call_slot(buffer, 8, chunk.len() as u64, 0, 0); // IBuffer::put_Length
+    com_call_add_ref(buffer);
+    let op = create_completed_async_op(
+        IID_IAsyncOperationWithProgress_IBuffer_UINT32,
+        true,
+        S_OK,
+        AsyncResultVal::ComPtr(buffer as usize),
+    );
+    std::ptr::write_unaligned(op_out, op);
+    S_OK
+}
+
+// IOutputStream
+unsafe extern "win64" fn mso_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    ms_qi(ms_from_out(p), r, o)
+}
+unsafe extern "win64" fn mso_add_ref(p: *mut c_void) -> u32 {
+    ms_add_ref(ms_from_out(p))
+}
+unsafe extern "win64" fn mso_release(p: *mut c_void) -> u32 {
+    ms_release(ms_from_out(p))
+}
+unsafe extern "win64" fn mso_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    ms_get_iids(ms_from_out(p), c, i)
+}
+unsafe extern "win64" fn mso_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    ms_get_rcn(ms_from_out(p), o)
+}
+unsafe extern "win64" fn mso_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    ms_get_trust(ms_from_out(p), o)
+}
+unsafe extern "win64" fn mso_write_async(
+    p: *mut c_void,
+    buffer: *mut c_void,
+    op_out: *mut *mut c_void,
+) -> HRESULT {
+    if op_out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(op_out);
+    if buffer.is_null() {
+        return E_POINTER;
+    }
+    let obj = ms_from_out(p);
+    let mut len: u32 = 0;
+    let hr_len = com_call_slot(buffer, 7, &mut len as *mut u32 as u64, 0, 0);
+    if hr_len < 0 {
+        return hr_len;
+    }
+    let mut src_bytes = Vec::new();
+    if len > 0 {
+        let mut bba: *mut c_void = std::ptr::null_mut();
+        let hr_qi = com_call_qi(buffer, &IID_IBufferByteAccess, &mut bba);
+        if hr_qi < 0 || bba.is_null() {
+            return if hr_qi < 0 { hr_qi } else { E_NOINTERFACE };
+        }
+        let mut src_ptr: *mut u8 = std::ptr::null_mut();
+        let hr_buf = com_call_slot(bba, 3, &mut src_ptr as *mut *mut u8 as u64, 0, 0);
+        com_call_release(bba);
+        if hr_buf < 0 {
+            return hr_buf;
+        }
+        if !src_ptr.is_null() {
+            src_bytes.resize(len as usize, 0);
+            std::ptr::copy_nonoverlapping(src_ptr, src_bytes.as_mut_ptr(), len as usize);
+        }
+    }
+    {
+        let mut st = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closed {
+            return RO_E_CLOSED;
+        }
+        let end = st.pos.saturating_add(src_bytes.len());
+        if end > st.buf.len() {
+            st.buf.resize(end, 0);
+        }
+        let pos = st.pos;
+        st.buf[pos..pos + src_bytes.len()].copy_from_slice(&src_bytes);
+        st.pos = end;
+    }
+    let op = create_completed_async_op(
+        IID_IAsyncOperationWithProgress_UINT32_UINT32,
+        true,
+        S_OK,
+        AsyncResultVal::U32(src_bytes.len() as u32),
+    );
+    std::ptr::write_unaligned(op_out, op);
+    S_OK
+}
+unsafe extern "win64" fn mso_flush_async(p: *mut c_void, op_out: *mut *mut c_void) -> HRESULT {
+    if op_out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(op_out);
+    let closed = (*ms_from_out(p)).state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+    if closed {
+        return RO_E_CLOSED;
+    }
+    let op = create_completed_async_op(
+        IID_IAsyncOperation_boolean,
+        false,
+        S_OK,
+        AsyncResultVal::Bool(1),
+    );
+    std::ptr::write_unaligned(op_out, op);
+    S_OK
+}
+
+// IClosable
+unsafe extern "win64" fn msc_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    ms_qi(ms_from_close(p), r, o)
+}
+unsafe extern "win64" fn msc_add_ref(p: *mut c_void) -> u32 {
+    ms_add_ref(ms_from_close(p))
+}
+unsafe extern "win64" fn msc_release(p: *mut c_void) -> u32 {
+    ms_release(ms_from_close(p))
+}
+unsafe extern "win64" fn msc_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    ms_get_iids(ms_from_close(p), c, i)
+}
+unsafe extern "win64" fn msc_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    ms_get_rcn(ms_from_close(p), o)
+}
+unsafe extern "win64" fn msc_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    ms_get_trust(ms_from_close(p), o)
+}
+unsafe extern "win64" fn msc_close(p: *mut c_void) -> HRESULT {
+    let mut st = (*ms_from_close(p)).state.lock().unwrap_or_else(|e| e.into_inner());
+    st.closed = true;
+    S_OK
+}
+
+fn mem_ras_vtbl() -> *const usize {
+    register_vtable_once(&MEM_RAS_VTBL, || {
+        [
+            ms_qi as *const () as usize,
+            ms_add_ref as *const () as usize,
+            ms_release as *const () as usize,
+            ms_get_iids as *const () as usize,
+            ms_get_rcn as *const () as usize,
+            ms_get_trust as *const () as usize,
+            ms_get_size as *const () as usize,
+            ms_put_size as *const () as usize,
+            ms_get_input_at as *const () as usize,
+            ms_get_output_at as *const () as usize,
+            ms_get_pos as *const () as usize,
+            ms_seek as *const () as usize,
+            ms_clone as *const () as usize,
+            ms_can_read as *const () as usize,
+            ms_can_write as *const () as usize,
+        ]
+    })
+}
+fn mem_in_vtbl() -> *const usize {
+    register_vtable_once(&MEM_IN_VTBL, || {
+        [
+            msi_qi as *const () as usize,
+            msi_add_ref as *const () as usize,
+            msi_release as *const () as usize,
+            msi_get_iids as *const () as usize,
+            msi_get_rcn as *const () as usize,
+            msi_get_trust as *const () as usize,
+            msi_read_async as *const () as usize,
+        ]
+    })
+}
+fn mem_out_vtbl() -> *const usize {
+    register_vtable_once(&MEM_OUT_VTBL, || {
+        [
+            mso_qi as *const () as usize,
+            mso_add_ref as *const () as usize,
+            mso_release as *const () as usize,
+            mso_get_iids as *const () as usize,
+            mso_get_rcn as *const () as usize,
+            mso_get_trust as *const () as usize,
+            mso_write_async as *const () as usize,
+            mso_flush_async as *const () as usize,
+        ]
+    })
+}
+fn mem_close_vtbl() -> *const usize {
+    register_vtable_once(&MEM_CLOSE_VTBL, || {
+        [
+            msc_qi as *const () as usize,
+            msc_add_ref as *const () as usize,
+            msc_release as *const () as usize,
+            msc_get_iids as *const () as usize,
+            msc_get_rcn as *const () as usize,
+            msc_get_trust as *const () as usize,
+            msc_close as *const () as usize,
+        ]
+    })
+}
+
+fn create_mem_stream_with(buf: Vec<u8>) -> *mut c_void {
+    let obj = Box::into_raw(Box::new(MemStreamObj {
+        vtbl_ras: mem_ras_vtbl(),
+        vtbl_in: mem_in_vtbl(),
+        vtbl_out: mem_out_vtbl(),
+        vtbl_close: mem_close_vtbl(),
+        refs: AtomicU32::new(1),
+        state: Mutex::new(MemStreamState {
+            buf,
+            pos: 0,
+            closed: false,
+        }),
+    }));
+    obj as *mut c_void
+}
+
+struct MemFactoryInner;
+
+unsafe extern "win64" fn mf_qi(
+    this: *mut ComObj<MemFactoryInner>,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    qi_helper(
+        this,
+        riid,
+        ppv,
+        &[IID_IInspectable, IID_IAgileObject, IID_IActivationFactory],
+    )
+}
+unsafe extern "win64" fn mf_get_iids(
+    _this: *mut ComObj<MemFactoryInner>,
+    c: *mut u32,
+    i: *mut *mut Guid,
+) -> HRESULT {
+    if c.is_null() || i.is_null() {
+        return E_POINTER;
+    }
+    let mem = CoTaskMemAlloc(std::mem::size_of::<Guid>()) as *mut Guid;
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::write_unaligned(mem, IID_IActivationFactory);
+    std::ptr::write_unaligned(c, 1);
+    std::ptr::write_unaligned(i, mem);
+    S_OK
+}
+unsafe extern "win64" fn mf_get_rcn(
+    _this: *mut ComObj<MemFactoryInner>,
+    o: *mut usize,
+) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    match rust_to_hstring(RC_IN_MEMORY_STREAM) {
+        Ok(h) => {
+            std::ptr::write_unaligned(o, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn mf_get_trust(
+    _this: *mut ComObj<MemFactoryInner>,
+    o: *mut i32,
+) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(o, 0);
+    S_OK
+}
+unsafe extern "win64" fn mf_activate(
+    _this: *mut ComObj<MemFactoryInner>,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, create_mem_stream_with(Vec::new()));
+    S_OK
+}
+fn mem_factory_vtbl() -> *const usize {
+    register_vtable_once(&MEM_FACTORY_VTBL, || {
+        [
+            mf_qi as *const () as usize,
+            com_add_ref::<MemFactoryInner> as *const () as usize,
+            com_release::<MemFactoryInner> as *const () as usize,
+            mf_get_iids as *const () as usize,
+            mf_get_rcn as *const () as usize,
+            mf_get_trust as *const () as usize,
+            mf_activate as *const () as usize,
+        ]
+    })
+}
+
+// RandomAccessStreamReference statics
+#[repr(C)]
+struct RasRefFactoryObj {
+    vtbl_factory: *const usize,
+    vtbl_statics: *const usize,
+    refs: AtomicU32,
+}
+static RASREF_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+static RASREF_STATICS_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+
+unsafe fn rrf_from_s(p: *mut c_void) -> *mut RasRefFactoryObj {
+    (p as *mut u8).sub(std::mem::offset_of!(RasRefFactoryObj, vtbl_statics))
+        as *mut RasRefFactoryObj
+}
+unsafe extern "win64" fn rrf_qi(
+    this: *mut RasRefFactoryObj,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == IID_IActivationFactory
+    {
+        rrf_add_ref(this);
+        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        S_OK
+    } else if iid == IID_IRandomAccessStreamReferenceStatics {
+        rrf_add_ref(this);
+        std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_statics) as *mut c_void);
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+unsafe extern "win64" fn rrf_add_ref(this: *mut RasRefFactoryObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+unsafe extern "win64" fn rrf_release(this: *mut RasRefFactoryObj) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
+}
+unsafe extern "win64" fn rrf_get_iids(
+    _this: *mut RasRefFactoryObj,
+    c: *mut u32,
+    i: *mut *mut Guid,
+) -> HRESULT {
+    if c.is_null() || i.is_null() {
+        return E_POINTER;
+    }
+    let list = [IID_IActivationFactory, IID_IRandomAccessStreamReferenceStatics];
+    let mem = CoTaskMemAlloc(std::mem::size_of_val(&list)) as *mut Guid;
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    for (idx, g) in list.iter().enumerate() {
+        std::ptr::write_unaligned(mem.add(idx), *g);
+    }
+    std::ptr::write_unaligned(c, list.len() as u32);
+    std::ptr::write_unaligned(i, mem);
+    S_OK
+}
+unsafe extern "win64" fn rrf_get_rcn(_this: *mut RasRefFactoryObj, o: *mut usize) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    match rust_to_hstring(RC_STREAM_REF) {
+        Ok(h) => {
+            std::ptr::write_unaligned(o, h);
+            S_OK
+        }
+        Err(hr) => hr,
+    }
+}
+unsafe extern "win64" fn rrf_get_trust(_this: *mut RasRefFactoryObj, o: *mut i32) -> HRESULT {
+    if o.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(o, 0);
+    S_OK
+}
+unsafe extern "win64" fn rrf_activate(
+    _this: *mut RasRefFactoryObj,
+    o: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(o);
+    E_NOTIMPL
+}
+unsafe extern "win64" fn rrs_qi(p: *mut c_void, r: *const Guid, o: *mut *mut c_void) -> HRESULT {
+    rrf_qi(rrf_from_s(p), r, o)
+}
+unsafe extern "win64" fn rrs_add_ref(p: *mut c_void) -> u32 {
+    rrf_add_ref(rrf_from_s(p))
+}
+unsafe extern "win64" fn rrs_release(p: *mut c_void) -> u32 {
+    rrf_release(rrf_from_s(p))
+}
+unsafe extern "win64" fn rrs_get_iids(p: *mut c_void, c: *mut u32, i: *mut *mut Guid) -> HRESULT {
+    rrf_get_iids(rrf_from_s(p), c, i)
+}
+unsafe extern "win64" fn rrs_get_rcn(p: *mut c_void, o: *mut usize) -> HRESULT {
+    rrf_get_rcn(rrf_from_s(p), o)
+}
+unsafe extern "win64" fn rrs_get_trust(p: *mut c_void, o: *mut i32) -> HRESULT {
+    rrf_get_trust(rrf_from_s(p), o)
+}
+unsafe extern "win64" fn rrs_create_notimpl(
+    _p: *mut c_void,
+    arg: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(out);
+    if arg.is_null() { E_POINTER } else { E_NOTIMPL }
+}
+
+fn rasref_factory_vtbl() -> *const usize {
+    register_vtable_once(&RASREF_FACTORY_VTBL, || {
+        [
+            rrf_qi as *const () as usize,
+            rrf_add_ref as *const () as usize,
+            rrf_release as *const () as usize,
+            rrf_get_iids as *const () as usize,
+            rrf_get_rcn as *const () as usize,
+            rrf_get_trust as *const () as usize,
+            rrf_activate as *const () as usize,
+        ]
+    })
+}
+fn rasref_statics_vtbl() -> *const usize {
+    register_vtable_once(&RASREF_STATICS_VTBL, || {
+        [
+            rrs_qi as *const () as usize,
+            rrs_add_ref as *const () as usize,
+            rrs_release as *const () as usize,
+            rrs_get_iids as *const () as usize,
+            rrs_get_rcn as *const () as usize,
+            rrs_get_trust as *const () as usize,
+            rrs_create_notimpl as *const () as usize,
+            rrs_create_notimpl as *const () as usize,
+            rrs_create_notimpl as *const () as usize,
+        ]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// WinRT activation & DLL exports + additional windows.storage.spec Win32 exports
+// ---------------------------------------------------------------------------
+
+pub(crate) unsafe fn try_get_activation_factory(
+    class_name: &str,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> Option<HRESULT> {
+    match class_name {
+        RC_KNOWN_FOLDERS => {
+            let obj = Box::into_raw(Box::new(KnownFoldersFactoryObj {
+                vtbl_factory: kf_factory_vtbl(),
+                vtbl_statics: kf_statics_vtbl(),
+                refs: AtomicU32::new(1),
+            }));
+            let hr = kff_qi(obj, iid, out);
+            kff_release(obj);
+            Some(hr)
+        }
+        RC_BUFFER => {
+            let obj = Box::into_raw(Box::new(BufferFactoryObj {
+                vtbl_act: buffer_factory_vtbl(),
+                vtbl_bf: buffer_ifactory_vtbl(),
+                refs: AtomicU32::new(1),
+            }));
+            let hr = bfa_qi(obj, iid, out);
+            bfa_release(obj);
+            Some(hr)
+        }
+        RC_IN_MEMORY_STREAM => {
+            let obj = ComObj::new(mem_factory_vtbl(), MemFactoryInner);
+            let hr = mf_qi(obj, iid, out);
+            ComObj::release(obj);
+            Some(hr)
+        }
+        RC_STREAM_REF => {
+            let obj = Box::into_raw(Box::new(RasRefFactoryObj {
+                vtbl_factory: rasref_factory_vtbl(),
+                vtbl_statics: rasref_statics_vtbl(),
+                refs: AtomicU32::new(1),
+            }));
+            let hr = rrf_qi(obj, iid, out);
+            rrf_release(obj);
+            Some(hr)
+        }
+        _ => None,
+    }
+}
+
+pub unsafe extern "win64" fn DllMain(_inst: HINSTANCE, _reason: DWORD, _res: *mut c_void) -> BOOL {
+    TRUE
+}
+
+pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {
+    S_FALSE
+}
+
+pub unsafe extern "win64" fn DllGetActivationFactory(
+    activatable_class_id: usize,
+    factory: *mut *mut c_void,
+) -> HRESULT {
+    if factory.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(factory);
+    let name = hstring_to_rust(activatable_class_id);
+    try_get_activation_factory(&name, &IID_IActivationFactory, factory)
+        .unwrap_or(CLASS_E_CLASSNOTAVAILABLE)
+}
+
+pub unsafe extern "win64" fn DllGetClassObject(
+    _rclsid: *const u8,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppv);
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+pub unsafe extern "win64" fn DllRegisterServer() -> HRESULT {
+    S_OK
+}
+
+pub unsafe extern "win64" fn DllUnregisterServer() -> HRESULT {
+    S_OK
+}
+
+// Remaining windows.storage.spec Win32 exports not already in shell32.rs
+static NEXT_SHCN_ID: AtomicU32 = AtomicU32::new(1);
+
+pub unsafe extern "win64" fn SHChangeNotifyRegister(
+    _hwnd: HWND,
+    _sources: i32,
+    _events: i32,
+    _msg: u32,
+    _c_entries: i32,
+    _entries: *const c_void,
+) -> u32 {
+    NEXT_SHCN_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+pub unsafe extern "win64" fn SHChangeNotifyDeregister(id: u32) -> BOOL {
+    (id != 0) as BOOL
+}
+
+pub unsafe extern "win64" fn SHChangeNotification_Lock(
+    _h_change: HANDLE,
+    _proc_id: u32,
+    pppidl: *mut *mut *mut u8,
+    pl_event: *mut i32,
+) -> HANDLE {
+    if !pppidl.is_null() {
+        std::ptr::write_unaligned(pppidl, std::ptr::null_mut());
+    }
+    if !pl_event.is_null() {
+        std::ptr::write_unaligned(pl_event, 0);
+    }
+    std::ptr::null_mut()
+}
+
+pub unsafe extern "win64" fn SHChangeNotification_Unlock(_h_lock: HANDLE) -> BOOL {
+    TRUE
+}
+
+pub unsafe extern "win64" fn IsLFNDriveW(_path: LPCWSTR) -> BOOL {
+    TRUE
+}
+
+pub unsafe extern "win64" fn SHRestricted(_rest: u32) -> u32 {
+    0
+}
+
+pub unsafe extern "win64" fn SHFlushSFCache() {}
+
+pub unsafe extern "win64" fn SHCLSIDFromString(str_w: LPCWSTR, clsid: *mut u8) -> HRESULT {
+    crate::misc::ole32::CLSIDFromString(str_w, clsid)
+}
+
+pub unsafe extern "win64" fn SHILCreateFromPath(
+    path: LPCWSTR,
+    ppidl: *mut *mut u8,
+    attrs: *mut u32,
+) -> HRESULT {
+    shell32::SHParseDisplayName(path, std::ptr::null_mut(), ppidl, 0, attrs)
+}
+
+pub unsafe extern "win64" fn SHGetSpecialFolderLocation(
+    hwnd: HWND,
+    csidl: i32,
+    ppidl: *mut *mut u8,
+) -> HRESULT {
+    shell32::SHGetFolderLocation(hwnd, csidl, std::ptr::null_mut(), 0, ppidl)
+}
+
+pub unsafe extern "win64" fn SHGetFolderPathEx(
+    rfid: *const u8,
+    dw_flags: u32,
+    h_token: HANDLE,
+    psz_path: LPWSTR,
+    cch_path: u32,
+) -> HRESULT {
+    if psz_path.is_null() || cch_path == 0 {
+        return E_INVALIDARG;
+    }
+    let mut raw: LPWSTR = std::ptr::null_mut();
+    let hr = shell32::SHGetKnownFolderPath(rfid, dw_flags, h_token, &mut raw);
+    if hr < 0 || raw.is_null() {
+        return hr;
+    }
+    let units = strings::wide_vec_unaligned(raw);
+    crate::misc::ole32::CoTaskMemFree(raw as *mut c_void);
+    if units.len() + 1 > cch_path as usize {
+        return 0x8007_007Au32 as i32; // HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
+    }
+    for (i, &u) in units.iter().enumerate() {
+        std::ptr::write_unaligned(psz_path.add(i), u);
+    }
+    std::ptr::write_unaligned(psz_path.add(units.len()), 0u16);
+    S_OK
+}
+
+pub unsafe extern "win64" fn SHGetKnownFolderItem(
+    rfid: *const u8,
+    flags: u32,
+    token: HANDLE,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppv);
+    let mut raw: LPWSTR = std::ptr::null_mut();
+    let hr = shell32::SHGetKnownFolderPath(rfid, flags, token, &mut raw);
+    if hr < 0 || raw.is_null() {
+        return hr;
+    }
+    let res = shell32::SHCreateItemFromParsingName(raw, std::ptr::null_mut(), riid, ppv);
+    crate::misc::ole32::CoTaskMemFree(raw as *mut c_void);
+    res
+}
+
+pub unsafe extern "win64" fn PathIsExe(path: LPCWSTR) -> BOOL {
+    if path.is_null() {
+        return FALSE;
+    }
+    let s = strings::from_wide(path).to_ascii_lowercase();
+    let is_exe = s.ends_with(".exe")
+        || s.ends_with(".com")
+        || s.ends_with(".bat")
+        || s.ends_with(".cmd")
+        || s.ends_with(".pif")
+        || s.ends_with(".scr");
+    is_exe as BOOL
+}
+
+pub unsafe extern "win64" fn PathCleanupSpec(_psz_dir: LPCWSTR, psz_spec: LPWSTR) -> i32 {
+    if psz_spec.is_null() {
+        return 0;
+    }
+    let mut units = strings::wide_vec_unaligned(psz_spec);
+    let mut flags: i32 = 0;
+    for u in &mut units {
+        if matches!(*u as u8 as char, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            && *u < 128
+        {
+            *u = b'-' as u16;
+            flags |= 1; // PCS_REPLACEDCHAR
+        }
+    }
+    for (i, &u) in units.iter().enumerate() {
+        std::ptr::write_unaligned(psz_spec.add(i), u);
+    }
+    std::ptr::write_unaligned(psz_spec.add(units.len()), 0u16);
+    flags
+}
+
+pub unsafe extern "win64" fn PathMakeUniqueName(
+    psz_unique_name: LPWSTR,
+    cch_max: u32,
+    psz_template: LPCWSTR,
+    psz_long_plate: LPCWSTR,
+    psz_dir: LPCWSTR,
+) -> BOOL {
+    if psz_unique_name.is_null() || cch_max == 0 {
+        return FALSE;
+    }
+    let dir = if psz_dir.is_null() {
+        String::new()
+    } else {
+        strings::from_wide(psz_dir)
+    };
+    let tmpl = if !psz_long_plate.is_null() {
+        strings::from_wide(psz_long_plate)
+    } else if !psz_template.is_null() {
+        strings::from_wide(psz_template)
+    } else {
+        "NewFile".into()
+    };
+    let candidate = if dir.is_empty() {
+        tmpl
+    } else {
+        join_win_child(&dir, &tmpl)
+    };
+    let units: Vec<u16> = candidate.encode_utf16().collect();
+    if units.len() + 1 > cch_max as usize {
+        return FALSE;
+    }
+    for (i, &u) in units.iter().enumerate() {
+        std::ptr::write_unaligned(psz_unique_name.add(i), u);
+    }
+    std::ptr::write_unaligned(psz_unique_name.add(units.len()), 0u16);
+    TRUE
+}
+
+pub unsafe extern "win64" fn PathYetAnotherMakeUniqueName(
+    psz_unique_name: LPWSTR,
+    psz_path: LPCWSTR,
+    psz_short: LPCWSTR,
+    psz_long: LPCWSTR,
+) -> BOOL {
+    PathMakeUniqueName(psz_unique_name, 260, psz_short, psz_long, psz_path)
+}
+
+pub unsafe extern "win64" fn ILAppendID(
+    pidl: *mut u8,
+    pmkid: *const u8,
+    f_append: BOOL,
+) -> *mut u8 {
+    if pmkid.is_null() {
+        return shell32::ILClone(pidl);
+    }
+    let cb = std::ptr::read_unaligned(pmkid as *const u16) as usize;
+    if cb < 2 {
+        return shell32::ILClone(pidl);
+    }
+    let mut single = vec![0u8; cb + 2];
+    std::ptr::copy_nonoverlapping(pmkid, single.as_mut_ptr(), cb);
+    let combined = if f_append != FALSE {
+        shell32::ILCombine(pidl, single.as_ptr())
+    } else {
+        shell32::ILCombine(single.as_ptr(), pidl)
+    };
+    shell32::ILFree(pidl);
+    combined
+}
+
+pub unsafe extern "win64" fn ILFindChild(pidl_parent: *const u8, pidl_child: *const u8) -> *mut u8 {
+    if pidl_parent.is_null() || pidl_child.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut p = pidl_parent;
+    let mut c = pidl_child;
+    loop {
+        let cb_p = std::ptr::read_unaligned(p as *const u16) as usize;
+        if cb_p == 0 {
+            return c as *mut u8;
+        }
+        let cb_c = std::ptr::read_unaligned(c as *const u16) as usize;
+        if cb_p != cb_c {
+            return std::ptr::null_mut();
+        }
+        let mut eq = true;
+        for i in 0..cb_p {
+            if std::ptr::read_unaligned(p.add(i)) != std::ptr::read_unaligned(c.add(i)) {
+                eq = false;
+                break;
+            }
+        }
+        if !eq {
+            return std::ptr::null_mut();
+        }
+        p = p.add(cb_p);
+        c = c.add(cb_c);
+    }
+}
+
+pub unsafe extern "win64" fn ILIsParent(
+    pidl1: *const u8,
+    pidl2: *const u8,
+    f_immediate: BOOL,
+) -> BOOL {
+    let rem = ILFindChild(pidl1, pidl2);
+    if rem.is_null() {
+        return FALSE;
+    }
+    let cb = std::ptr::read_unaligned(rem as *const u16) as usize;
+    if cb == 0 {
+        return FALSE;
+    }
+    if f_immediate != FALSE {
+        let next_cb = std::ptr::read_unaligned(rem.add(cb) as *const u16);
+        (next_cb == 0) as BOOL
+    } else {
+        TRUE
+    }
+}
+
+pub unsafe extern "win64" fn ILSaveToStream(_pstm: *mut c_void, _pidl: *const u8) -> HRESULT {
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHGetSetSettings(_lpss: *mut c_void, _dw_mask: u32, _b_set: BOOL) {}
+pub unsafe extern "win64" fn SHCreateStdEnumFmtEtc(
+    _cfmt: u32,
+    _afmt: *const c_void,
+    ppenum: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppenum);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHFindFiles(_pidl_root: *const u8, _pidl_saved: *const u8) -> BOOL {
+    FALSE
+}
+pub unsafe extern "win64" fn SHAssocEnumHandlers(
+    _ext: LPCWSTR,
+    _filter: u32,
+    ppenum: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppenum);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHAssocEnumHandlersForProtocolByApplication(
+    _proto: LPCWSTR,
+    _riid: *const u8,
+    ppenum: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppenum);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHBindToFolderIDListParent(
+    _psf_root: *mut c_void,
+    _pidl: *const u8,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+    ppidl_last: *mut *const u8,
+) -> HRESULT {
+    write_null_out(ppv);
+    if !ppidl_last.is_null() {
+        std::ptr::write_unaligned(ppidl_last, std::ptr::null());
+    }
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHBindToObject(
+    _psf: *mut c_void,
+    _pidl: *const u8,
+    _pbc: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppv);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHBindToParent(
+    _pidl: *const u8,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+    ppidl_last: *mut *const u8,
+) -> HRESULT {
+    write_null_out(ppv);
+    if !ppidl_last.is_null() {
+        std::ptr::write_unaligned(ppidl_last, std::ptr::null());
+    }
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHCreateAssociationRegistration(
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppv);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHCreateDataObject(
+    _pidl_folder: *const u8,
+    _cidl: u32,
+    _apidl: *const *const u8,
+    _pdt_inner: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppv);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHCreateItemWithParent(
+    _pidl_parent: *const u8,
+    _psf_parent: *mut c_void,
+    _pidl: *const u8,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppv);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHCreateShellItemArray(
+    _pidl_parent: *const u8,
+    _psf: *mut c_void,
+    _cidl: u32,
+    _ppidl: *const *const u8,
+    ppsi_arr: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppsi_arr);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHCreateShellItemArrayFromDataObject(
+    _pdo: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppv);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHCreateShellItemArrayFromIDLists(
+    _cidl: u32,
+    _rgpidl: *const *const u8,
+    ppsi_arr: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppsi_arr);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHCreateShellItemArrayFromShellItem(
+    _psi: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppv);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHGetDesktopFolder(ppshf: *mut *mut c_void) -> HRESULT {
+    write_null_out(ppshf);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHGetInstanceExplorer(ppunk: *mut *mut c_void) -> HRESULT {
+    write_null_out(ppunk);
+    E_FAIL
+}
+pub unsafe extern "win64" fn SHGetItemFromObject(
+    _punk: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(ppv);
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHGetStockIconInfo(
+    _siid: u32,
+    _uflags: u32,
+    _psii: *mut c_void,
+) -> HRESULT {
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHHandleUpdateImage(_pidl_extra: *const u8) -> i32 {
+    -1
+}
+pub unsafe extern "win64" fn SHOpenFolderAndSelectItems(
+    _pidl_folder: *const u8,
+    _cidl: u32,
+    _apidl: *const *const u8,
+    _flags: u32,
+) -> HRESULT {
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHSetLocalizedName(
+    _psz_path: LPCWSTR,
+    _psz_res_module: LPCWSTR,
+    _ids_res: i32,
+) -> HRESULT {
+    S_OK
+}
+pub unsafe extern "win64" fn SHSetTemporaryPropertyForItem(
+    _psi: *mut c_void,
+    _propkey: *const u8,
+    _propvar: *const c_void,
+) -> HRESULT {
+    E_NOTIMPL
+}
+pub unsafe extern "win64" fn SHUpdateImageA(_hash: LPCSTR, _idx: i32, _flags: u32, _img: i32) {}
+pub unsafe extern "win64" fn SHUpdateImageW(_hash: LPCWSTR, _idx: i32, _flags: u32, _img: i32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::misc::combase::WindowsDeleteString;
+
+    #[test]
+    fn known_folders_storage_folder_and_in_memory_stream() {
+        unsafe {
+            assert_eq!(DllCanUnloadNow(), S_FALSE);
+
+            // KnownFolders.DocumentsLibrary -> IStorageFolder -> IStorageItem::get_Path
+            let kf_cls = rust_to_hstring(RC_KNOWN_FOLDERS).unwrap();
+            let mut kf_f: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DllGetActivationFactory(kf_cls, &mut kf_f), S_OK);
+            let _ = WindowsDeleteString(kf_cls);
+
+            let mut kf_s: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(kf_f, &IID_IKnownFoldersStatics, &mut kf_s), S_OK);
+
+            let mut docs_folder: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(kf_s, 9, &mut docs_folder as *mut *mut c_void as u64, 0, 0),
+                S_OK
+            );
+            assert!(!docs_folder.is_null());
+
+            let mut item: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(docs_folder, &IID_IStorageItem, &mut item), S_OK);
+
+            let mut path_h: usize = 0;
+            let mut name_h: usize = 0;
+            assert_eq!(com_call_slot(item, 12, &mut path_h as *mut usize as u64, 0, 0), S_OK);
+            assert_eq!(com_call_slot(item, 11, &mut name_h as *mut usize as u64, 0, 0), S_OK);
+            assert!(hstring_to_rust(path_h).ends_with("\\Documents"));
+            assert_eq!(hstring_to_rust(name_h), "Documents");
+            let _ = WindowsDeleteString(path_h);
+            let _ = WindowsDeleteString(name_h);
+
+            // InMemoryRandomAccessStream write -> seek(0) -> read round-trip using Buffer
+            let ms_cls = rust_to_hstring(RC_IN_MEMORY_STREAM).unwrap();
+            let mut ms_f: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DllGetActivationFactory(ms_cls, &mut ms_f), S_OK);
+            let _ = WindowsDeleteString(ms_cls);
+
+            let mut ras: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_slot(ms_f, 6, &mut ras as *mut *mut c_void as u64, 0, 0), S_OK);
+
+            let mut out_s: *mut c_void = std::ptr::null_mut();
+            let mut in_s: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(ras, &IID_IOutputStream, &mut out_s), S_OK);
+            assert_eq!(com_call_qi(ras, &IID_IInputStream, &mut in_s), S_OK);
+
+            let payload = b"Hello WinRT Stream!";
+            let wbuf = create_buffer(32, payload).unwrap();
+            let mut wop: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(out_s, 6, wbuf as u64, &mut wop as *mut *mut c_void as u64, 0),
+                S_OK
+            );
+            let mut written: u32 = 0;
+            assert_eq!(com_call_slot(wop, 10, &mut written as *mut u32 as u64, 0, 0), S_OK);
+            assert_eq!(written, payload.len() as u32);
+
+            // Seek back to 0 and read
+            assert_eq!(com_call_slot(ras, 11, 0, 0, 0), S_OK);
+            let rbuf = create_buffer(32, &[]).unwrap();
+            let mut rop: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                crate::com::com_call_slot_raw(
+                    in_s,
+                    6,
+                    &[rbuf as u64, payload.len() as u64, 0, &mut rop as *mut *mut c_void as u64]
+                )
+                .unwrap() as HRESULT,
+                S_OK
+            );
+            let mut res_buf: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(rop, 10, &mut res_buf as *mut *mut c_void as u64, 0, 0),
+                S_OK
+            );
+            let mut bba: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(res_buf, &IID_IBufferByteAccess, &mut bba), S_OK);
+            let mut raw_ptr: *mut u8 = std::ptr::null_mut();
+            assert_eq!(com_call_slot(bba, 3, &mut raw_ptr as *mut *mut u8 as u64, 0, 0), S_OK);
+            let got = std::slice::from_raw_parts(raw_ptr, payload.len());
+            assert_eq!(got, payload);
+
+            com_call_release(bba);
+            com_call_release(res_buf);
+            com_call_release(rop);
+            com_call_release(rbuf);
+            com_call_release(wop);
+            com_call_release(wbuf);
+            com_call_release(in_s);
+            com_call_release(out_s);
+            com_call_release(ras);
+            com_call_release(ms_f);
+            com_call_release(item);
+            com_call_release(docs_folder);
+            com_call_release(kf_s);
+            com_call_release(kf_f);
+        }
+    }
+
+    #[test]
+    fn exports_present_in_windows_storage_table() {
+        for sym in [
+            "DllCanUnloadNow",
+            "DllGetActivationFactory",
+            "DllGetClassObject",
+            "SHGetKnownFolderPath",
+            "SHGetFolderPathW",
+            "SHGetFolderPathEx",
+            "SHCreateItemFromParsingName",
+            "ILClone",
+            "IsLFNDriveW",
+            "PathIsExe",
+        ] {
+            assert!(
+                crate::lookup("windows_storage.dll", sym).is_some(),
+                "missing windows_storage.dll!{sym}"
+            );
+        }
+        assert!(crate::lookup_ordinal("windows_storage.dll", 42).is_some());
+        assert!(crate::lookup_ordinal("windows_storage.dll", 680).is_some());
+    }
+}
