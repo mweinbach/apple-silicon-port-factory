@@ -53,31 +53,35 @@ pub const STATUS_PORT_NOT_SET: NTSTATUS = 0xC000_0353u32 as i32;
 
 /// RTL_OSVERSIONINFOW / RTL_OSVERSIONINFOEXW.
 pub unsafe extern "win64" fn RtlGetVersion(v: *mut u32) -> NTSTATUS {
-    let size = *v;
-    *v.add(1) = teb::OS_MAJOR;
-    *v.add(2) = teb::OS_MINOR;
-    *v.add(3) = teb::OS_BUILD;
-    *v.add(4) = 2; // VER_PLATFORM_WIN32_NT
-    std::ptr::write_bytes(v.add(5) as *mut u16, 0, 128);
+    if v.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let size = std::ptr::read_unaligned(v);
+    std::ptr::write_unaligned(v.add(1), teb::OS_MAJOR);
+    std::ptr::write_unaligned(v.add(2), teb::OS_MINOR);
+    std::ptr::write_unaligned(v.add(3), teb::OS_BUILD);
+    std::ptr::write_unaligned(v.add(4), 2u32); // VER_PLATFORM_WIN32_NT
+    std::ptr::write_bytes(v.add(5) as *mut u8, 0, 128 * 2);
     if size >= 284 {
         let p = v as *mut u8;
-        *(p.add(276) as *mut u16) = 0; // SP major
-        *(p.add(278) as *mut u16) = 0;
-        *(p.add(280) as *mut u16) = 0x100; // VER_SUITE_SINGLEUSERTS
+        std::ptr::write_unaligned(p.add(276) as *mut u16, 0u16); // wServicePackMajor
+        std::ptr::write_unaligned(p.add(278) as *mut u16, 0u16); // wServicePackMinor
+        std::ptr::write_unaligned(p.add(280) as *mut u16, 0x100u16); // VER_SUITE_SINGLEUSERTS
         *p.add(282) = 1; // VER_NT_WORKSTATION
+        *p.add(283) = 0; // wReserved
     }
     STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn RtlGetNtVersionNumbers(major: *mut u32, minor: *mut u32, build: *mut u32) {
     if !major.is_null() {
-        *major = teb::OS_MAJOR;
+        std::ptr::write_unaligned(major, teb::OS_MAJOR);
     }
     if !minor.is_null() {
-        *minor = teb::OS_MINOR;
+        std::ptr::write_unaligned(minor, teb::OS_MINOR);
     }
     if !build.is_null() {
-        *build = 0xF000_0000 | teb::OS_BUILD;
+        std::ptr::write_unaligned(build, 0xF000_0000 | teb::OS_BUILD);
     }
 }
 
@@ -87,32 +91,49 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0x0000_00C0 => WAIT_IO_COMPLETION,
         0x0000_0102 => err::ERROR_TIMEOUT,
         0x0000_0103 => err::ERROR_IO_PENDING,
+        0x4000_0000 => 698, // STATUS_OBJECT_NAME_EXISTS -> ERROR_OBJECT_NAME_EXISTS
+        0x8000_0005 => err::ERROR_MORE_DATA,
+        0x8000_001A => err::ERROR_NO_MORE_ITEMS,
+        0xC000_0001 => 31,  // STATUS_UNSUCCESSFUL -> ERROR_GEN_FAILURE
+        0xC000_0002 => err::ERROR_CALL_NOT_IMPLEMENTED,
+        0xC000_0003 => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_INFO_CLASS
+        0xC000_0004 => 24,  // STATUS_INFO_LENGTH_MISMATCH -> ERROR_BAD_LENGTH
         0xC000_0005 => err::ERROR_NOACCESS,
-        0xC000_0120 => 995,  // STATUS_CANCELLED -> ERROR_OPERATION_ABORTED
-        0xC000_009D => 1167, // STATUS_DEVICE_NOT_CONNECTED -> ERROR_DEVICE_NOT_CONNECTED
-        0xC000_0185 => 1117, // STATUS_IO_DEVICE_ERROR -> ERROR_IO_DEVICE
         0xC000_0008 => err::ERROR_INVALID_HANDLE,
+        0xC000_000B => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_CID
         0xC000_000D => err::ERROR_INVALID_PARAMETER,
         0xC000_0011 => err::ERROR_HANDLE_EOF,
         0xC000_0017 => err::ERROR_NOT_ENOUGH_MEMORY,
-        0xC000_0022 => err::ERROR_ACCESS_DENIED,
+        0xC000_0018 | 0xC000_0019 | 0xC000_002D | 0xC000_009F | 0xC000_00A0 | 0xC000_0141 => {
+            err::ERROR_INVALID_ADDRESS
+        }
+        0xC000_001A => err::ERROR_INVALID_PARAMETER, // STATUS_UNABLE_TO_FREE_VM
+        0xC000_0022 | 0xC000_00BA => err::ERROR_ACCESS_DENIED, // STATUS_ACCESS_DENIED | STATUS_FILE_IS_A_DIRECTORY
         0xC000_0023 => err::ERROR_INSUFFICIENT_BUFFER,
         0xC000_0024 => err::ERROR_INVALID_HANDLE,
+        0xC000_0033 => err::ERROR_INVALID_NAME,
         0xC000_0034 => err::ERROR_FILE_NOT_FOUND,
         0xC000_0035 => err::ERROR_ALREADY_EXISTS,
         0xC000_003A => err::ERROR_PATH_NOT_FOUND,
+        0xC000_0045 => err::ERROR_INVALID_PARAMETER, // STATUS_INVALID_PAGE_PROTECTION
         0xC000_0047 => err::ERROR_TOO_MANY_POSTS,
-        0xC000_0002 => err::ERROR_CALL_NOT_IMPLEMENTED,
+        0xC000_0061 => err::ERROR_PRIVILEGE_NOT_HELD,
+        0xC000_0098 => 1006, // STATUS_FILE_INVALID -> ERROR_FILE_INVALID
+        0xC000_009D => 1167, // STATUS_DEVICE_NOT_CONNECTED -> ERROR_DEVICE_NOT_CONNECTED
         0xC000_00BB => err::ERROR_NOT_SUPPORTED,
+        0xC000_0103 => 267, // STATUS_NOT_A_DIRECTORY -> ERROR_DIRECTORY
+        0xC000_0120 => 995,  // STATUS_CANCELLED -> ERROR_OPERATION_ABORTED
         0xC000_0135 => err::ERROR_MOD_NOT_FOUND,
         0xC000_0139 => err::ERROR_PROC_NOT_FOUND,
-        0x8000_0005 => err::ERROR_MORE_DATA,
+        0xC000_014B => err::ERROR_BROKEN_PIPE, // STATUS_PIPE_BROKEN
+        0xC000_0185 => 1117, // STATUS_IO_DEVICE_ERROR -> ERROR_IO_DEVICE
         s if s & 0xFFFF_0000 == 0x8007_0000 => s & 0xFFFF,
         _ => 317, // ERROR_MR_MID_NOT_FOUND
     }
 }
 
 pub unsafe extern "win64" fn RtlNtStatusToDosError(s: NTSTATUS) -> u32 {
+    teb::set_last_status(s as u32);
     ntstatus_to_win32(s as u32)
 }
 pub unsafe extern "win64" fn RtlNtStatusToDosErrorNoTeb(s: NTSTATUS) -> u32 {
@@ -1853,7 +1874,7 @@ pub unsafe extern "win64" fn ZwDuplicateObject(
 
 pub unsafe extern "win64" fn RtlAddVectoredExceptionHandler(
     first: u32,
-    handler: crate::unwind::VectoredHandler,
+    handler: Option<crate::unwind::VectoredHandler>,
 ) -> *mut c_void {
     crate::unwind::AddVectoredExceptionHandler(first, handler)
 }
@@ -1864,13 +1885,13 @@ pub unsafe extern "win64" fn RtlRemoveVectoredExceptionHandler(handle: *mut c_vo
 
 pub unsafe extern "win64" fn RtlAddVectoredContinueHandler(
     first: u32,
-    handler: crate::unwind::VectoredHandler,
+    handler: Option<crate::unwind::VectoredHandler>,
 ) -> *mut c_void {
-    crate::unwind::AddVectoredExceptionHandler(first, handler)
+    crate::unwind::add_vectored_continue_handler(first, handler)
 }
 
 pub unsafe extern "win64" fn RtlRemoveVectoredContinueHandler(handle: *mut c_void) -> u32 {
-    crate::unwind::RemoveVectoredExceptionHandler(handle)
+    crate::unwind::remove_vectored_continue_handler(handle)
 }
 
 pub unsafe extern "win64" fn LdrGetDllHandle(
@@ -4716,5 +4737,34 @@ mod tests {
             assert_eq!(NtClose(hdir), STATUS_SUCCESS);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rtl_ntstatus_to_dos_error_teb_and_get_version_unaligned() {
+        unsafe {
+            // RtlNtStatusToDosError updates TEB->LastStatusValue, whereas RtlNtStatusToDosErrorNoTeb does not.
+            teb::set_last_status(0);
+            assert_eq!(RtlNtStatusToDosErrorNoTeb(STATUS_FILE_IS_A_DIRECTORY), err::ERROR_ACCESS_DENIED);
+            assert_eq!(teb::last_status(), 0);
+
+            assert_eq!(RtlNtStatusToDosError(STATUS_NOT_A_DIRECTORY), 267);
+            assert_eq!(teb::last_status(), STATUS_NOT_A_DIRECTORY as u32);
+            assert_eq!(RtlNtStatusToDosError(STATUS_OBJECT_NAME_EXISTS), 698);
+            assert_eq!(teb::last_status(), STATUS_OBJECT_NAME_EXISTS as u32);
+            assert_eq!(RtlNtStatusToDosError(STATUS_FREE_VM_NOT_AT_BASE), err::ERROR_INVALID_ADDRESS);
+            assert_eq!(RtlNtStatusToDosError(STATUS_UNABLE_TO_FREE_VM), err::ERROR_INVALID_PARAMETER);
+
+            // RtlGetVersion validates NULL and handles unaligned buffers + zeroes wReserved (offset 283).
+            assert_eq!(RtlGetVersion(std::ptr::null_mut()), STATUS_INVALID_PARAMETER);
+            let mut raw = [0xAAu8; 285];
+            let unaligned = raw.as_mut_ptr().add(1) as *mut u32;
+            std::ptr::write_unaligned(unaligned, 284u32);
+            assert_eq!(RtlGetVersion(unaligned), STATUS_SUCCESS);
+            assert_eq!(std::ptr::read_unaligned(unaligned.add(1)), teb::OS_MAJOR);
+            assert_eq!(std::ptr::read_unaligned(unaligned.add(2)), teb::OS_MINOR);
+            assert_eq!(std::ptr::read_unaligned(unaligned.add(3)), teb::OS_BUILD);
+            assert_eq!(raw[1 + 282], 1); // VER_NT_WORKSTATION
+            assert_eq!(raw[1 + 283], 0); // wReserved cleared
+        }
     }
 }
