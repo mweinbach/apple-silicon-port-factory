@@ -82,6 +82,10 @@ struct TrackMuxState {
     samples: Vec<SampleRecord>,
     total_bytes: u64,
     avi_chunk_count: u64,
+    /// Leading encoder priming delay in media timescale ticks (e.g. 2112 samples for Apple AAC-LC).
+    encoder_delay_samples: u32,
+    /// Trimmed valid presentation span in media timescale ticks (excluding priming & trailing padding).
+    valid_media_ticks: Option<u64>,
 }
 
 /// Low-level output sink backed either by a host `File`, a seekable COM `IMFByteStream`,
@@ -648,6 +652,8 @@ impl ContainerMuxer {
             samples: Vec::new(),
             total_bytes: 0,
             avi_chunk_count: 0,
+            encoder_delay_samples: 0,
+            valid_media_ticks: None,
         });
         idx
     }
@@ -677,6 +683,18 @@ impl ContainerMuxer {
             if !asc.is_empty() && (!avi_len_locked || asc.len() == audio_specific_config.len()) {
                 *audio_specific_config = asc;
             }
+        }
+    }
+
+    pub(crate) fn set_audio_trim(
+        &mut self,
+        track_idx: usize,
+        encoder_delay_samples: u32,
+        valid_media_ticks: Option<u64>,
+    ) {
+        if let Some(tr) = self.tracks.get_mut(track_idx) {
+            tr.encoder_delay_samples = encoder_delay_samples;
+            tr.valid_media_ticks = valid_media_ticks;
         }
     }
 
@@ -1753,11 +1771,20 @@ fn build_mp4_trak(
     }
 
     let total_media_ticks: u64 = sample_durations.iter().map(|&d| d as u64).sum();
-    let media_dur_movie: u64 =
-        ((total_media_ticks as u128 * movie_timescale as u128 + (media_timescale as u128 / 2))
+    let trim_start_ticks = (tr.encoder_delay_samples as u64).min(total_media_ticks);
+    let available_media_ticks = total_media_ticks.saturating_sub(trim_start_ticks);
+    let play_media_ticks = tr
+        .valid_media_ticks
+        .map(|v| v.min(available_media_ticks))
+        .unwrap_or(available_media_ticks);
+    let mut play_dur_movie: u64 =
+        ((play_media_ticks as u128 * movie_timescale as u128 + (media_timescale as u128 / 2))
             / media_timescale as u128) as u64;
+    if play_media_ticks > 0 && play_dur_movie == 0 {
+        play_dur_movie = 1;
+    }
     let track_dur_movie = track_delay_movie
-        .saturating_add(media_dur_movie)
+        .saturating_add(play_dur_movie)
         .min(u32::MAX as u64) as u32;
 
     // `tkhd` (version 0, flags = 3 = enabled | in_movie)
@@ -1947,27 +1974,32 @@ fn build_mp4_trak(
 
     let mut trak_body = Vec::new();
     write_mp4_box(&mut trak_body, *b"tkhd", &tkhd_body);
-    // Emit `edts` -> `elst` (version 1) when track starts after the movie timeline origin.
-    if track_delay_movie > 0 && !tr.samples.is_empty() {
-        let entry_count: u32 = if media_dur_movie > 0 { 2 } else { 1 };
-        let mut elst_body = Vec::with_capacity(8 + (entry_count as usize) * 20);
-        elst_body.extend_from_slice(&0x0100_0000u32.to_be_bytes()); // version=1, flags=0
-        elst_body.extend_from_slice(&entry_count.to_be_bytes());
-        // Entry 0: empty dwell edit delaying playback until `track_delay_movie`.
-        elst_body.extend_from_slice(&track_delay_movie.to_be_bytes());
-        elst_body.extend_from_slice(&(-1i64).to_be_bytes());
-        elst_body.extend_from_slice(&1i16.to_be_bytes()); // media_rate_integer = 1
-        elst_body.extend_from_slice(&0i16.to_be_bytes()); // media_rate_fraction = 0
-        if media_dur_movie > 0 {
-            // Entry 1: play track media starting at media_time = 0.
-            elst_body.extend_from_slice(&media_dur_movie.to_be_bytes());
-            elst_body.extend_from_slice(&0i64.to_be_bytes());
-            elst_body.extend_from_slice(&1i16.to_be_bytes());
-            elst_body.extend_from_slice(&0i16.to_be_bytes());
+    // Emit `edts` -> `elst` (version 1) when track starts after the movie timeline origin OR has
+    // explicit encoder priming delay / trailing trim (e.g. Apple AAC-LC 2112-sample priming).
+    let needs_edit_list = !tr.samples.is_empty()
+        && (track_delay_movie > 0 || trim_start_ticks > 0 || tr.valid_media_ticks.is_some());
+    if needs_edit_list {
+        let mut entries: Vec<(u64, i64)> = Vec::with_capacity(2);
+        if track_delay_movie > 0 {
+            entries.push((track_delay_movie, -1));
         }
-        let mut edts_body = Vec::new();
-        write_mp4_box(&mut edts_body, *b"elst", &elst_body);
-        write_mp4_box(&mut trak_body, *b"edts", &edts_body);
+        if play_dur_movie > 0 {
+            entries.push((play_dur_movie, trim_start_ticks as i64));
+        }
+        if !entries.is_empty() {
+            let mut elst_body = Vec::with_capacity(8 + entries.len() * 20);
+            elst_body.extend_from_slice(&0x0100_0000u32.to_be_bytes()); // version=1, flags=0
+            elst_body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            for (seg_dur, media_time) in entries {
+                elst_body.extend_from_slice(&seg_dur.to_be_bytes());
+                elst_body.extend_from_slice(&media_time.to_be_bytes());
+                elst_body.extend_from_slice(&1i16.to_be_bytes()); // media_rate_integer = 1
+                elst_body.extend_from_slice(&0i16.to_be_bytes()); // media_rate_fraction = 0
+            }
+            let mut edts_body = Vec::new();
+            write_mp4_box(&mut edts_body, *b"elst", &elst_body);
+            write_mp4_box(&mut trak_body, *b"edts", &edts_body);
+        }
     }
     write_mp4_box(&mut trak_body, *b"mdia", &mdia_body);
     let mut trak = Vec::new();

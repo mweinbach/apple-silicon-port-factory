@@ -2673,3 +2673,193 @@ fn avi_preserves_video_gaps_audio_silence_and_stream_start_offsets() {
         assert_eq!(a_dw_len, 28_800);
     }
 }
+
+#[test]
+fn mp4_aac_priming_and_trailing_padding_encoded_in_elst() {
+    unsafe {
+        let (bs, st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("aac_priming.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let a_out = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, a_out as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(a_out);
+
+        let a_in = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, a_in as u64, 0), S_OK);
+        com_call_release(a_in);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        // 4096 PCM frames @ 48 kHz = 85.33 ms of valid audio.
+        let pcm = fill_pcm16_sine(48_000, 2, 4096);
+        let s = make_sample_1d(&pcm, 0, 853_333, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+        com_call_release(s);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let guard = st.lock().unwrap();
+        let top = parse_mp4_boxes(&guard.data);
+        let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+        let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+        let tkhd = find_box(&trak, b"tkhd").unwrap();
+        let tkhd_dur_ms = u32::from_be_bytes(tkhd.payload[20..24].try_into().unwrap());
+        assert_eq!(
+            tkhd_dur_ms, 85,
+            "tkhd duration must reflect trimmed valid audio (85ms), not inflated coded duration"
+        );
+        let edts = parse_mp4_boxes(find_box(&trak, b"edts").expect("missing priming edts").payload);
+        let elst = find_box(&edts, b"elst").expect("missing elst");
+        assert_eq!(elst.payload[0], 1);
+        assert_eq!(u32::from_be_bytes(elst.payload[4..8].try_into().unwrap()), 1);
+        let seg_dur = u64::from_be_bytes(elst.payload[8..16].try_into().unwrap());
+        let media_time = i64::from_be_bytes(elst.payload[16..24].try_into().unwrap());
+        assert_eq!(seg_dur, 85);
+        assert!(
+            media_time >= 1024,
+            "elst media_time ({media_time}) must skip Apple AAC-LC leading priming samples (typically 2112)"
+        );
+    }
+}
+
+#[test]
+fn aac_rejects_non_raw_payload_type_in_add_stream_and_passthrough() {
+    use super::MF_MT_AAC_PAYLOAD_TYPE;
+    use crate::misc::mfplat::MF_E_INVALIDMEDIATYPE;
+
+    unsafe {
+        let (bs, _st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("aac_payload_check.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        // ADTS target (payload_type = 1) must be rejected for MP4 `mp4a`.
+        let adts_mt = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        set_u32(adts_mt, &MF_MT_AAC_PAYLOAD_TYPE, 1);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, adts_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            MF_E_INVALIDMEDIATYPE
+        );
+
+        // Raw AAC target (payload_type omitted -> 0) succeeds.
+        let raw_mt = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        assert_eq!(
+            com_call_slot(sw, 3, raw_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        // ADTS input (payload_type = 1) must be rejected before selecting passthrough!
+        assert_eq!(
+            com_call_slot(sw, 4, 0, adts_mt as u64, 0),
+            MF_E_INVALIDMEDIATYPE
+        );
+        // Raw AAC input (payload_type = 0) succeeds.
+        set_u32(raw_mt, &MF_MT_AAC_PAYLOAD_TYPE, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, raw_mt as u64, 0), S_OK);
+
+        com_call_release(adts_mt);
+        com_call_release(raw_mt);
+        com_call_release(sw);
+    }
+}
+
+#[test]
+fn video_flush_forces_keyframe_on_next_encoded_frame() {
+    unsafe {
+        let (bs, st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("video_flush_idr.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let out_mt = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 800_000);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, out_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(out_mt);
+        let in_mt = make_video_mt(&MFVideoFormat_RGB32, 128, 96, 30, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, in_mt as u64, 0), S_OK);
+        com_call_release(in_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        // Encode two pre-flush frames, then drain segment and submit a 3rd frame to discard on Flush.
+        for i in 0..2i64 {
+            let px = fill_bgra_frame(128, 96, (i * 19) as u8);
+            let s = make_sample_1d(&px, i * 333_333, 333_333, i == 0);
+            assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+            com_call_release(s);
+        }
+        assert_eq!(com_call_slot(sw, 9, 0, 0, 0), S_OK); // NotifyEndOfSegment -> drains frames 0..1
+
+        let mut pre_stats = MfSinkWriterStatistics {
+            cb: std::mem::size_of::<MfSinkWriterStatistics>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            com_call_slot(
+                sw,
+                13,
+                0,
+                (&mut pre_stats as *mut MfSinkWriterStatistics) as u64,
+                0,
+            ),
+            S_OK
+        );
+        let pre_count = pre_stats.qw_num_samples_encoded as u32;
+        assert_eq!(pre_count, 2);
+
+        // Flush resets prediction chain so the next encoded frame MUST be an IDR keyframe!
+        assert_eq!(com_call_slot(sw, 10, 0, 0, 0), S_OK);
+        for i in 2..4i64 {
+            let px = fill_bgra_frame(128, 96, (i * 23) as u8);
+            let s = make_sample_1d(&px, i * 333_333, 333_333, false);
+            assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+            com_call_release(s);
+        }
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let guard = st.lock().unwrap();
+        let top = parse_mp4_boxes(&guard.data);
+        let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+        let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+        let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+        let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+        let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+        let stsz = find_box(&stbl, b"stsz").unwrap();
+        assert_eq!(u32::from_be_bytes(stsz.payload[8..12].try_into().unwrap()), 4);
+        // If stss is present (i.e. not all frames are keyframes), sample #(pre_count + 1) = #3
+        // MUST be listed as a sync/keyframe! (If stss is omitted, all 4 frames are sync frames.)
+        if let Some(stss) = find_box(&stbl, b"stss") {
+            let cnt = u32::from_be_bytes(stss.payload[4..8].try_into().unwrap()) as usize;
+            let sync_samples: Vec<u32> = (0..cnt)
+                .map(|i| {
+                    u32::from_be_bytes(stss.payload[8 + i * 4..12 + i * 4].try_into().unwrap())
+                })
+                .collect();
+            assert!(
+                sync_samples.contains(&(pre_count + 1)),
+                "first post-Flush video frame (#{}) must be a forced keyframe; sync_samples={sync_samples:?}",
+                pre_count + 1
+            );
+        }
+    }
+}

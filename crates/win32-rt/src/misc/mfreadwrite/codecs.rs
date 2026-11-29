@@ -146,6 +146,7 @@ mod apple {
     const K_AUDIO_CONVERTER_ENCODE_BIT_RATE: u32 = u32::from_be_bytes(*b"brat");
     const K_AUDIO_CONVERTER_COMPRESSION_MAGIC_COOKIE: u32 = u32::from_be_bytes(*b"cmgc");
     const K_AUDIO_CONVERTER_MAX_OUTPUT_PACKET_SIZE: u32 = u32::from_be_bytes(*b"xops");
+    const K_AUDIO_CONVERTER_PRIME_INFO: u32 = u32::from_be_bytes(*b"prim");
     /// Custom non-zero sentinel returned by `audio_input_proc` when buffered PCM is temporarily
     /// exhausted (unlike `noErr` + 0 packets, which signals permanent EOF to `AudioConverter`).
     const K_AUDIO_NO_MORE_DATA: OSStatus = 0x6E6D_6461; // 'nmda'
@@ -238,16 +239,33 @@ mod apple {
         in_user_data: *mut c_void,
     ) -> OSStatus;
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct AudioConverterPrimeInfo {
+        leading_frames: u32,
+        trailing_frames: u32,
+    }
+
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
         static kCFBooleanFalse: CFTypeRef;
         static kCFBooleanTrue: CFTypeRef;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
         fn CFRelease(cf: CFTypeRef);
         fn CFNumberCreate(
             allocator: CFAllocatorRef,
             the_type: isize,
             value_ptr: *const c_void,
         ) -> CFNumberRef;
+        fn CFDictionaryCreate(
+            allocator: CFAllocatorRef,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const u8,
+            value_callbacks: *const u8,
+        ) -> CFDictionaryRef;
         fn CFStringCreateWithBytes(
             alloc: CFAllocatorRef,
             bytes: *const u8,
@@ -329,6 +347,7 @@ mod apple {
         static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
         static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
         static kVTCompressionPropertyKey_RealTime: CFStringRef;
+        static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
         fn VTCompressionSessionCreate(
             allocator: CFAllocatorRef,
             width: i32,
@@ -559,6 +578,7 @@ mod apple {
         width: u32,
         height: u32,
         input_fmt: VideoInputFormat,
+        force_next_keyframe: bool,
     }
 
     // `VTCompressionSessionRef` is thread-safe for serialized calls protected by the writer Mutex.
@@ -692,6 +712,7 @@ mod apple {
                 width,
                 height,
                 input_fmt,
+                force_next_keyframe: false,
             })
         }
 
@@ -747,6 +768,22 @@ mod apple {
             } else {
                 CM_TIME_INVALID
             };
+            let frame_props: CFDictionaryRef = if self.force_next_keyframe {
+                unsafe {
+                    let keys = [kVTEncodeFrameOptionKey_ForceKeyFrame as *const c_void];
+                    let vals = [kCFBooleanTrue];
+                    CFDictionaryCreate(
+                        std::ptr::null(),
+                        keys.as_ptr(),
+                        vals.as_ptr(),
+                        1,
+                        std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+                        std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
+                    )
+                }
+            } else {
+                std::ptr::null()
+            };
             let mut flags_out = 0u32;
             let enc_st = unsafe {
                 VTCompressionSessionEncodeFrame(
@@ -754,15 +791,21 @@ mod apple {
                     pb,
                     pts,
                     dur,
-                    std::ptr::null(),
+                    frame_props,
                     std::ptr::null_mut(),
                     &mut flags_out,
                 )
             };
-            unsafe { CVPixelBufferRelease(pb) };
+            unsafe {
+                if !frame_props.is_null() {
+                    CFRelease(frame_props);
+                }
+                CVPixelBufferRelease(pb);
+            }
             if enc_st != NO_ERR {
                 return Err(E_FAIL);
             }
+            self.force_next_keyframe = false;
             self.drain_packets()
         }
 
@@ -915,13 +958,15 @@ mod apple {
             self.drain_packets()
         }
 
-        /// Synchronize and discard all pending unemitted frames for `IMFSinkWriter::Flush`.
+        /// Synchronize and discard all pending unemitted frames for `IMFSinkWriter::Flush`,
+        /// forcing the next encoded frame to be an independently decodable keyframe (IDR).
         pub(crate) fn discard_pending(&mut self) -> Result<(), HRESULT> {
             let st = unsafe { VTCompressionSessionCompleteFrames(self.session, CM_TIME_INVALID) };
             let shared = unsafe { &*self.shared_ptr };
             let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.packets.clear();
             guard.last_error = None;
+            self.force_next_keyframe = true;
             if st != NO_ERR {
                 return Err(E_FAIL);
             }
@@ -1001,10 +1046,14 @@ mod apple {
         channels: u16,
         frame_bytes: usize,
         max_out_packet_bytes: usize,
+        leading_prime_frames: u32,
         pcm_queue: Vec<u8>,
         segment_pts_100ns: Option<i64>,
         bytes_fed_in_segment: u64,
         samples_emitted: u64,
+        first_valid_pts_100ns: Option<i64>,
+        last_valid_end_100ns: Option<i64>,
+        has_emitted_packets: bool,
         audio_specific_config: Vec<u8>,
     }
 
@@ -1204,16 +1253,37 @@ mod apple {
             }
             let max_out_packet_bytes = (max_pkt as usize).max(8192);
 
+            // Query exact leading encoder priming delay (typically 2112 samples for Apple AAC-LC).
+            let mut prime_info = AudioConverterPrimeInfo::default();
+            let mut prime_sz = std::mem::size_of::<AudioConverterPrimeInfo>() as u32;
+            let leading_prime_frames = unsafe {
+                if AudioConverterGetProperty(
+                    converter,
+                    K_AUDIO_CONVERTER_PRIME_INFO,
+                    &mut prime_sz,
+                    (&mut prime_info as *mut AudioConverterPrimeInfo) as *mut c_void,
+                ) == NO_ERR
+                {
+                    prime_info.leading_frames
+                } else {
+                    0
+                }
+            };
+
             Ok(Self {
                 converter,
                 sample_rate,
                 channels,
                 frame_bytes: frame_bytes as usize,
                 max_out_packet_bytes,
+                leading_prime_frames,
                 pcm_queue: Vec::new(),
                 segment_pts_100ns: None,
                 bytes_fed_in_segment: 0,
                 samples_emitted: 0,
+                first_valid_pts_100ns: None,
+                last_valid_end_100ns: None,
+                has_emitted_packets: false,
                 audio_specific_config: asc,
             })
         }
@@ -1255,8 +1325,24 @@ mod apple {
             }
             self.pcm_queue.extend_from_slice(pcm);
             self.bytes_fed_in_segment = self.bytes_fed_in_segment.saturating_add(pcm.len() as u64);
+            if let Some(seg_pts) = self.segment_pts_100ns {
+                let frames_fed = self.bytes_fed_in_segment / (self.frame_bytes as u64);
+                let seg_end_100ns = seg_pts.saturating_add(
+                    ((frames_fed as i128 * 10_000_000i128) / (self.sample_rate as i128)) as i64,
+                );
+                if self.first_valid_pts_100ns.is_none() {
+                    self.first_valid_pts_100ns = Some(seg_pts);
+                }
+                self.last_valid_end_100ns = Some(
+                    self.last_valid_end_100ns
+                        .map_or(seg_end_100ns, |prev| prev.max(seg_end_100ns)),
+                );
+            }
             let mut more = self.encode_available_chunks(false)?;
             out.append(&mut more);
+            if !out.is_empty() {
+                self.has_emitted_packets = true;
+            }
             Ok(out)
         }
 
@@ -1266,7 +1352,11 @@ mod apple {
             if self.segment_pts_100ns.is_none() {
                 return Ok(Vec::new());
             }
-            self.encode_available_chunks(final_eof)
+            let pkts = self.encode_available_chunks(final_eof)?;
+            if !pkts.is_empty() {
+                self.has_emitted_packets = true;
+            }
+            Ok(pkts)
         }
 
         /// Discard all queued unencoded PCM frames and reset converter state for `IMFSinkWriter::Flush`.
@@ -1275,11 +1365,30 @@ mod apple {
             self.segment_pts_100ns = None;
             self.bytes_fed_in_segment = 0;
             self.samples_emitted = 0;
+            if !self.has_emitted_packets {
+                self.first_valid_pts_100ns = None;
+                self.last_valid_end_100ns = None;
+            }
             let st = unsafe { AudioConverterReset(self.converter) };
             if st != NO_ERR {
                 return Err(E_FAIL);
             }
             Ok(())
+        }
+
+        /// Returns `(leading_prime_frames, valid_presentation_ticks)` in `sample_rate` units so
+        /// the MP4 muxer can encode explicit priming/trailing trim in `edts`/`elst`.
+        pub(crate) fn trim_info(&self) -> (u32, Option<u64>) {
+            let valid_ticks = match (self.first_valid_pts_100ns, self.last_valid_end_100ns) {
+                (Some(start), Some(end)) if end > start => {
+                    let span_100ns = (end as i128 - start as i128) as u128;
+                    let ticks =
+                        ((span_100ns * (self.sample_rate as u128) + 5_000_000) / 10_000_000) as u64;
+                    Some(ticks)
+                }
+                _ => None,
+            };
+            (self.leading_prime_frames, valid_ticks)
         }
 
         fn encode_available_chunks(&mut self, eof: bool) -> Result<Vec<EncodedPacket>, HRESULT> {

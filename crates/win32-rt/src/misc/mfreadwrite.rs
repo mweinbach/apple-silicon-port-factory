@@ -61,6 +61,7 @@ pub const MF_MT_AUDIO_NUM_CHANNELS: Guid = guid("37e48bf5-645e-4c5b-89de-ada9e29
 pub const MF_MT_AUDIO_SAMPLES_PER_SECOND: Guid = guid("5faeeae7-0290-4c31-9e8a-c534f68d9dba");
 pub const MF_MT_AUDIO_AVG_BYTES_PER_SECOND: Guid = guid("1aab75c8-cfef-451c-ab95-ac034b8e1731");
 pub const MF_MT_AUDIO_BITS_PER_SAMPLE: Guid = guid("f2deb57f-40fa-4764-aa33-ed4f2d1ff669");
+pub const MF_MT_AAC_PAYLOAD_TYPE: Guid = guid("bfbabe79-7434-4d1c-94f0-72a3b9e17188");
 
 pub const MFSampleExtension_CleanPoint: Guid = guid("9cdf01d8-a0f0-43ba-b077-eaa06cbd728a");
 

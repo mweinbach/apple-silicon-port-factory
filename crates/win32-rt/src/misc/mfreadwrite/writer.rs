@@ -30,8 +30,9 @@ use super::{
     MFTranscodeContainerType_WAVE, MFVideoFormat_ARGB32, MFVideoFormat_H264, MFVideoFormat_HEVC,
     MFVideoFormat_I420, MFVideoFormat_NV12, MFVideoFormat_RGB32, MFVideoFormat_YUY2,
     MF_E_NOT_INITIALIZED, MF_E_SINK_NO_STREAMS, MF_E_TOPO_CODEC_NOT_FOUND,
-    MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
-    MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
+    MF_E_UNSUPPORTED_BYTESTREAM_TYPE, MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_MPEG_SEQUENCE_HEADER, MF_READWRITE_ENABLE_AUTOFINALIZE,
     MF_SINK_WRITER_ALL_STREAMS, MF_SINK_WRITER_ASYNC_CALLBACK, MF_SINK_WRITER_D3D_MANAGER,
     MF_SINK_WRITER_MEDIASINK, MF_TRANSCODE_CONTAINERTYPE, MfSinkWriterStatistics,
@@ -267,6 +268,7 @@ struct ParsedMediaType {
     channels: u16,
     sample_rate: u32,
     bits_per_sample: u16,
+    aac_payload_type: Option<u32>,
     user_data: Option<Vec<u8>>,
     seq_header: Option<Vec<u8>>,
 }
@@ -298,6 +300,7 @@ unsafe fn parse_media_type(mt: *mut c_void) -> Result<ParsedMediaType, HRESULT> 
     let channels = attr_get_u32(mt, &MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(0) as u16;
     let sample_rate = attr_get_u32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(0);
     let bits_per_sample = attr_get_u32(mt, &MF_MT_AUDIO_BITS_PER_SAMPLE).unwrap_or(0) as u16;
+    let aac_payload_type = attr_get_u32(mt, &MF_MT_AAC_PAYLOAD_TYPE);
     let user_data = attr_get_blob(mt, &MF_MT_USER_DATA);
     let seq_header = attr_get_blob(mt, &MF_MT_MPEG_SEQUENCE_HEADER);
 
@@ -313,6 +316,7 @@ unsafe fn parse_media_type(mt: *mut c_void) -> Result<ParsedMediaType, HRESULT> 
         channels,
         sample_rate,
         bits_per_sample,
+        aac_payload_type,
         user_data,
         seq_header,
     })
@@ -422,6 +426,10 @@ fn validate_target_for_container(
                     return Err(MF_E_INVALIDMEDIATYPE);
                 }
                 if mt.subtype == MFAudioFormat_AAC {
+                    // MP4 `mp4a` expects raw AAC access units (MF_MT_AAC_PAYLOAD_TYPE == 0 / omitted).
+                    if mt.aac_payload_type.unwrap_or(0) != 0 {
+                        return Err(MF_E_INVALIDMEDIATYPE);
+                    }
                     let asc = mt
                         .user_data
                         .as_deref()
@@ -559,6 +567,10 @@ fn validate_target_for_container(
                         is_float,
                     })
                 } else if mt.subtype == MFAudioFormat_AAC {
+                    // AVI `WAVE_FORMAT_RAW_AAC1` expects raw AAC access units (MF_MT_AAC_PAYLOAD_TYPE == 0 / omitted).
+                    if mt.aac_payload_type.unwrap_or(0) != 0 {
+                        return Err(MF_E_INVALIDMEDIATYPE);
+                    }
                     let asc = mt
                         .user_data
                         .as_deref()
@@ -931,12 +943,19 @@ fn write_encoded_packets(
     let mut written_bytes = 0u64;
     let mut last_ts: Option<i64> = None;
 
-    // Sync any newly discovered VideoToolbox `avcC`/`hvcC` atom into the muxer.
+    // Sync any newly discovered VideoToolbox `avcC`/`hvcC` atom or AudioToolbox priming/trim info.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    if let Some(StreamEncoder::Video(enc)) = io.encoders.get(stream_idx) {
-        if let Some(cfg) = enc.codec_config() {
-            io.muxer.set_video_codec_config(stream_idx, cfg);
+    match io.encoders.get(stream_idx) {
+        Some(StreamEncoder::Video(enc)) => {
+            if let Some(cfg) = enc.codec_config() {
+                io.muxer.set_video_codec_config(stream_idx, cfg);
+            }
         }
+        Some(StreamEncoder::Audio(enc)) => {
+            let (delay, valid_ticks) = enc.trim_info();
+            io.muxer.set_audio_trim(stream_idx, delay, valid_ticks);
+        }
+        _ => {}
     }
 
     for pkt in packets {
@@ -1229,7 +1248,9 @@ unsafe extern "win64" fn sw_set_input_media_type(
                     || (input_mt.channels != 0 && input_mt.channels != target_mt.channels)
                     || (input_mt.bits_per_sample != 0
                         && target_mt.bits_per_sample != 0
-                        && input_mt.bits_per_sample != target_mt.bits_per_sample))
+                        && input_mt.bits_per_sample != target_mt.bits_per_sample)
+                    || (input_mt.subtype == MFAudioFormat_AAC
+                        && input_mt.aac_payload_type.unwrap_or(0) != 0))
             {
                 return MF_E_INVALIDMEDIATYPE;
             }
