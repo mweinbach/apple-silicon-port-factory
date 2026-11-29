@@ -28,6 +28,15 @@ pub(crate) enum VideoCodec {
     Hevc,
 }
 
+/// Bitstream framing of an [`EncodedPacket`] payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PacketFraming {
+    /// 4-byte big-endian length-prefixed NAL units (ISO 14496-15 AVCC/HVCC from VideoToolbox).
+    LengthPrefixed,
+    /// Caller-supplied passthrough bytes (may be Annex-B, AVCC/HVCC, raw PCM, or AAC).
+    Passthrough,
+}
+
 /// One encoded compressed video or audio access unit.
 #[derive(Clone, Debug)]
 pub(crate) struct EncodedPacket {
@@ -35,6 +44,7 @@ pub(crate) struct EncodedPacket {
     pub pts_100ns: i64,
     pub dur_100ns: i64,
     pub is_keyframe: bool,
+    pub framing: PacketFraming,
 }
 
 /// Build an ISO 14496-3 2-byte AAC-LC `AudioSpecificConfig` from `(sample_rate, channels)`.
@@ -538,6 +548,7 @@ mod apple {
             pts_100ns,
             dur_100ns,
             is_keyframe,
+            framing: PacketFraming::LengthPrefixed,
         });
     }
 
@@ -1263,6 +1274,7 @@ mod apple {
                             pts_100ns: pts,
                             dur_100ns: dur,
                             is_keyframe: true,
+                            framing: PacketFraming::Passthrough,
                         });
                     }
                 }

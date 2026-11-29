@@ -1530,3 +1530,346 @@ fn async_callback_markers_d3d_manager_and_autofinalize() {
         );
     }
 }
+
+#[test]
+fn mp4_preserves_256_to_511_byte_length_prefixed_nals_verbatim() {
+    use super::codecs::PacketFraming;
+    use super::muxer::{ContainerKind, ContainerMuxer, OutputTarget, TrackFormat};
+
+    // Build 4-byte length-prefixed AVCC packets whose first NAL lengths are 256 (`00 00 01 00`)
+    // and 511 (`00 00 01 FF`) so their leading bytes match a 3-byte Annex-B `00 00 01` prefix.
+    let mut pkt_256 = Vec::with_capacity(4 + 256);
+    pkt_256.extend_from_slice(&256u32.to_be_bytes());
+    pkt_256.push(0x65); // IDR NAL header
+    pkt_256.resize(4 + 256, 0xAB);
+
+    let mut pkt_511 = Vec::with_capacity(4 + 511);
+    pkt_511.extend_from_slice(&511u32.to_be_bytes());
+    pkt_511.push(0x41); // non-IDR slice header
+    pkt_511.resize(4 + 511, 0xCD);
+
+    // 1. Direct muxer check with explicit `PacketFraming::LengthPrefixed` (native VideoToolbox path).
+    unsafe {
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let target = OutputTarget::from_byte_stream(bs).unwrap();
+        let mut muxer = ContainerMuxer::new(ContainerKind::Mp4, target);
+        let idx = muxer.add_track(TrackFormat::VideoH264 {
+            width: 128,
+            height: 96,
+            fps_num: 30,
+            fps_den: 1,
+            avg_bitrate: 500_000,
+            avcc: None,
+            sps_list: Vec::new(),
+            pps_list: Vec::new(),
+        });
+        muxer.begin().unwrap();
+        muxer
+            .write_sample(idx, &pkt_256, 0, 333_333, true, PacketFraming::LengthPrefixed)
+            .unwrap();
+        muxer
+            .write_sample(
+                idx,
+                &pkt_511,
+                333_333,
+                333_333,
+                false,
+                PacketFraming::LengthPrefixed,
+            )
+            .unwrap();
+        muxer.finalize().unwrap();
+        drop(muxer);
+
+        let st = bs_state.lock().unwrap();
+        let top = parse_mp4_boxes(&st.data);
+        let mdat = find_box(&top, b"mdat").unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&pkt_256);
+        expected.extend_from_slice(&pkt_511);
+        assert_eq!(
+            mdat.payload,
+            expected.as_slice(),
+            "LengthPrefixed 256/511-byte AVCC packets must never be mangled as Annex-B"
+        );
+    }
+
+    // 2. Full COM IMFSinkWriter passthrough (`PacketFraming::Passthrough`) with the exact same
+    //    256-byte and 511-byte length-prefixed AVCC packets.
+    unsafe {
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("avcc_passthrough.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let mt = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 500_000);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(mt);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        let s0 = make_sample_1d(&pkt_256, 0, 333_333, true);
+        let s1 = make_sample_1d(&pkt_511, 333_333, 333_333, false);
+        assert_eq!(com_call_slot(sw, 6, 0, s0 as u64, 0), S_OK);
+        assert_eq!(com_call_slot(sw, 6, 0, s1 as u64, 0), S_OK);
+        com_call_release(s0);
+        com_call_release(s1);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        let top = parse_mp4_boxes(&st.data);
+        let mdat = find_box(&top, b"mdat").unwrap();
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&pkt_256);
+        expected.extend_from_slice(&pkt_511);
+        assert_eq!(
+            mdat.payload,
+            expected.as_slice(),
+            "Passthrough length-prefixed 256/511-byte AVCC packets must stay intact"
+        );
+    }
+}
+
+#[test]
+fn mp4_preserves_timestamp_gaps_track_start_offsets_and_bframe_ctts() {
+    unsafe {
+        // Part A: Explicit durations + 1-second timestamp gap + track 1 delayed by 500ms.
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("timeline.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let v_mt = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 500_000);
+        let mut v_idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, v_mt as u64, (&mut v_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(v_mt);
+
+        let a_mt = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        let mut a_idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, a_mt as u64, (&mut a_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(a_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        // Video: frame 0 at t=0 (dur=33.3ms), frame 1 at t=1.0333s (1-second gap!, dur=33.3ms).
+        let nal = [0u8, 0, 0, 4, 0x65, 1, 2, 3];
+        let v0 = make_sample_1d(&nal, 0, 333_333, true);
+        let v1 = make_sample_1d(&nal, 10_333_333, 333_333, false);
+        assert_eq!(com_call_slot(sw, 6, v_idx as u64, v0 as u64, 0), S_OK);
+        assert_eq!(com_call_slot(sw, 6, v_idx as u64, v1 as u64, 0), S_OK);
+        com_call_release(v0);
+        com_call_release(v1);
+
+        // Audio: starts 500ms after movie origin (pts = 5_000_000, dur = 1_000_000 = 100ms).
+        let pcm = vec![0u8; 19200]; // 4800 stereo frames = 100ms
+        let a0 = make_sample_1d(&pcm, 5_000_000, 1_000_000, true);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, a0 as u64, 0), S_OK);
+        com_call_release(a0);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        let top = parse_mp4_boxes(&st.data);
+        let moov = find_box(&top, b"moov").unwrap();
+        let moov_ch = parse_mp4_boxes(moov.payload);
+        let traks: Vec<&Mp4Box<'_>> = moov_ch.iter().filter(|b| &b.fourcc == b"trak").collect();
+        assert_eq!(traks.len(), 2);
+
+        // Track 0 (video): starts at 0 (no edts), stts must encode [93_000, 3_000] (preserving 1s gap).
+        let t0_ch = parse_mp4_boxes(traks[0].payload);
+        assert!(find_box(&t0_ch, b"edts").is_none());
+        let t0_mdia = parse_mp4_boxes(find_box(&t0_ch, b"mdia").unwrap().payload);
+        let t0_minf = parse_mp4_boxes(find_box(&t0_mdia, b"minf").unwrap().payload);
+        let t0_stbl = parse_mp4_boxes(find_box(&t0_minf, b"stbl").unwrap().payload);
+        let t0_stts = find_box(&t0_stbl, b"stts").unwrap();
+        assert_eq!(u32::from_be_bytes(t0_stts.payload[4..8].try_into().unwrap()), 2);
+        let delta0 = u32::from_be_bytes(t0_stts.payload[12..16].try_into().unwrap());
+        let delta1 = u32::from_be_bytes(t0_stts.payload[20..24].try_into().unwrap());
+        assert_eq!(delta0, 93_000, "1s timestamp gap must be preserved in stts");
+        assert_eq!(delta1, 3_000);
+
+        // Track 1 (audio): starts at 500ms -> must have `edts`/`elst` with 500ms empty dwell edit.
+        let t1_ch = parse_mp4_boxes(traks[1].payload);
+        let t1_tkhd = find_box(&t1_ch, b"tkhd").unwrap();
+        let t1_tkhd_dur = u32::from_be_bytes(t1_tkhd.payload[20..24].try_into().unwrap());
+        assert_eq!(t1_tkhd_dur, 600, "tkhd duration = 500ms offset + 100ms media");
+        let t1_edts = find_box(&t1_ch, b"edts").expect("delayed track must emit edts");
+        let t1_edts_ch = parse_mp4_boxes(t1_edts.payload);
+        let elst = find_box(&t1_edts_ch, b"elst").expect("missing elst");
+        assert_eq!(elst.payload[0], 1, "elst version 1");
+        assert_eq!(u32::from_be_bytes(elst.payload[4..8].try_into().unwrap()), 2);
+        let empty_dur = u64::from_be_bytes(elst.payload[8..16].try_into().unwrap());
+        let empty_media_time = i64::from_be_bytes(elst.payload[16..24].try_into().unwrap());
+        assert_eq!(empty_dur, 500);
+        assert_eq!(empty_media_time, -1);
+        let play_dur = u64::from_be_bytes(elst.payload[28..36].try_into().unwrap());
+        let play_media_time = i64::from_be_bytes(elst.payload[36..44].try_into().unwrap());
+        assert_eq!(play_dur, 100);
+        assert_eq!(play_media_time, 0);
+
+        // Part B: Out-of-order B-frame PTS emits `ctts` version 1 with exact signed offsets.
+        let (bs2, bs2_state, _live2) = MockByteStream::new(0x2 | 0x4, &[]);
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs2, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs2);
+        let v_mt2 = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 500_000);
+        assert_eq!(
+            com_call_slot(sw, 3, v_mt2 as u64, (&mut v_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(v_mt2);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        for &(pts, key) in &[
+            (0i64, true),
+            (666_667i64, false),
+            (333_333i64, false),
+            (1_000_000i64, false),
+        ] {
+            let s = make_sample_1d(&nal, pts, 333_333, key);
+            assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+            com_call_release(s);
+        }
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st2 = bs2_state.lock().unwrap();
+        let top2 = parse_mp4_boxes(&st2.data);
+        let moov2 = parse_mp4_boxes(find_box(&top2, b"moov").unwrap().payload);
+        let trak2 = parse_mp4_boxes(find_box(&moov2, b"trak").unwrap().payload);
+        let mdia2 = parse_mp4_boxes(find_box(&trak2, b"mdia").unwrap().payload);
+        let minf2 = parse_mp4_boxes(find_box(&mdia2, b"minf").unwrap().payload);
+        let stbl2 = parse_mp4_boxes(find_box(&minf2, b"stbl").unwrap().payload);
+        let ctts = find_box(&stbl2, b"ctts").expect("out-of-order PTS must emit ctts");
+        assert_eq!(ctts.payload[0], 1, "ctts version 1 (signed offsets)");
+        let entry_cnt = u32::from_be_bytes(ctts.payload[4..8].try_into().unwrap()) as usize;
+        let mut expanded = Vec::new();
+        for e in 0..entry_cnt {
+            let cnt = u32::from_be_bytes(ctts.payload[8 + e * 8..12 + e * 8].try_into().unwrap());
+            let off = i32::from_be_bytes(ctts.payload[12 + e * 8..16 + e * 8].try_into().unwrap());
+            for _ in 0..cnt {
+                expanded.push(off);
+            }
+        }
+        assert_eq!(expanded, vec![0, 3_000, -3_000, 0]);
+    }
+}
+
+#[test]
+fn avi_videotoolbox_h264_and_hevc_emit_annex_b_with_inline_param_sets() {
+    use super::muxer::split_annex_b_nals;
+
+    fn extract_first_00dc_chunk(avi: &[u8]) -> &[u8] {
+        let movi_pos = avi
+            .windows(4)
+            .position(|w| w == b"movi")
+            .expect("missing movi");
+        let chunk_pos = movi_pos + 4;
+        assert_eq!(&avi[chunk_pos..chunk_pos + 4], b"00dc");
+        let sz = u32::from_le_bytes(avi[chunk_pos + 4..chunk_pos + 8].try_into().unwrap()) as usize;
+        &avi[chunk_pos + 8..chunk_pos + 8 + sz]
+    }
+
+    unsafe {
+        // 1. AVI + VideoToolbox H.264 from raw RGB32 frames.
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("encoded_h264.avi");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let out_mt = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 600_000);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, out_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(out_mt);
+        let in_mt = make_video_mt(&MFVideoFormat_RGB32, 128, 96, 30, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, in_mt as u64, 0), S_OK);
+        com_call_release(in_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        for i in 0..2i64 {
+            let px = fill_bgra_frame(128, 96, (i * 53) as u8);
+            let s = make_sample_1d(&px, i * 333_333, 333_333, i == 0);
+            assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+            com_call_release(s);
+        }
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st = bs_state.lock().unwrap();
+        let dc0 = extract_first_00dc_chunk(&st.data);
+        assert_eq!(&dc0[0..4], &[0, 0, 0, 1], "AVI H.264 chunk must use Annex-B framing");
+        let nals = split_annex_b_nals(dc0);
+        assert!(nals.iter().any(|n| !n.is_empty() && (n[0] & 0x1F) == 7), "missing inline SPS");
+        assert!(nals.iter().any(|n| !n.is_empty() && (n[0] & 0x1F) == 8), "missing inline PPS");
+        assert!(nals.iter().any(|n| !n.is_empty() && (n[0] & 0x1F) == 5), "missing IDR slice");
+
+        // 2. AVI + VideoToolbox HEVC from raw NV12 frames.
+        let (bs2, bs2_state, _live2) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url2 = wide("encoded_hevc.avi");
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url2.as_ptr(), bs2, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs2);
+
+        let out_mt2 = make_video_mt(&MFVideoFormat_HEVC, 128, 96, 30, 600_000);
+        assert_eq!(
+            com_call_slot(sw, 3, out_mt2 as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(out_mt2);
+        let in_mt2 = make_video_mt(&MFVideoFormat_NV12, 128, 96, 30, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, in_mt2 as u64, 0), S_OK);
+        com_call_release(in_mt2);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        for i in 0..2i64 {
+            let nv12 = fill_nv12_frame(128, 96, (i * 41) as u8);
+            let s = make_sample_1d(&nv12, i * 333_333, 333_333, i == 0);
+            assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+            com_call_release(s);
+        }
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let st2 = bs2_state.lock().unwrap();
+        let hevc_dc0 = extract_first_00dc_chunk(&st2.data);
+        assert_eq!(&hevc_dc0[0..4], &[0, 0, 0, 1], "AVI HEVC chunk must use Annex-B framing");
+        let hevc_nals = split_annex_b_nals(hevc_dc0);
+        assert!(hevc_nals.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 32), "missing inline VPS");
+        assert!(hevc_nals.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 33), "missing inline SPS");
+        assert!(hevc_nals.iter().any(|n| !n.is_empty() && ((n[0] >> 1) & 0x3F) == 34), "missing inline PPS");
+        assert!(
+            hevc_nals
+                .iter()
+                .any(|n| !n.is_empty() && (16..=21).contains(&((n[0] >> 1) & 0x3F))),
+            "missing HEVC IRAP slice"
+        );
+    }
+}

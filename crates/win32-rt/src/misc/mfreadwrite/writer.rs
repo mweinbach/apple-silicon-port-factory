@@ -18,7 +18,7 @@ use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HRESULT, S_OK
 
 use super::codecs::{
     build_aac_lc_audio_specific_config, AppleAudioEncoder, AppleVideoEncoder, EncodedPacket,
-    VideoCodec, VideoInputFormat,
+    PacketFraming, VideoCodec, VideoInputFormat,
 };
 use super::muxer::{ContainerKind, ContainerMuxer, OutputTarget, TrackFormat};
 use super::{
@@ -461,6 +461,20 @@ fn validate_target_for_container(
                     return Err(MF_E_INVALIDMEDIATYPE);
                 }
                 if mt.subtype == MFVideoFormat_H264 {
+                    let mut sps_list = Vec::new();
+                    let mut pps_list = Vec::new();
+                    if let Some(hdr) = &mt.seq_header {
+                        for nal in super::muxer::split_annex_b_nals(hdr) {
+                            if nal.is_empty() {
+                                continue;
+                            }
+                            match nal[0] & 0x1F {
+                                7 => sps_list.push(nal.to_vec()),
+                                8 => pps_list.push(nal.to_vec()),
+                                _ => {}
+                            }
+                        }
+                    }
                     Ok(TrackFormat::VideoH264 {
                         width: mt.width,
                         height: mt.height,
@@ -468,10 +482,26 @@ fn validate_target_for_container(
                         fps_den: mt.fps_den,
                         avg_bitrate: mt.avg_bitrate,
                         avcc: None,
-                        sps_list: Vec::new(),
-                        pps_list: Vec::new(),
+                        sps_list,
+                        pps_list,
                     })
                 } else if mt.subtype == MFVideoFormat_HEVC {
+                    let mut vps_list = Vec::new();
+                    let mut sps_list = Vec::new();
+                    let mut pps_list = Vec::new();
+                    if let Some(hdr) = &mt.seq_header {
+                        for nal in super::muxer::split_annex_b_nals(hdr) {
+                            if nal.is_empty() {
+                                continue;
+                            }
+                            match (nal[0] >> 1) & 0x3F {
+                                32 => vps_list.push(nal.to_vec()),
+                                33 => sps_list.push(nal.to_vec()),
+                                34 => pps_list.push(nal.to_vec()),
+                                _ => {}
+                            }
+                        }
+                    }
                     Ok(TrackFormat::VideoHevc {
                         width: mt.width,
                         height: mt.height,
@@ -479,9 +509,9 @@ fn validate_target_for_container(
                         fps_den: mt.fps_den,
                         avg_bitrate: mt.avg_bitrate,
                         hvcc: None,
-                        vps_list: Vec::new(),
-                        sps_list: Vec::new(),
-                        pps_list: Vec::new(),
+                        vps_list,
+                        sps_list,
+                        pps_list,
                     })
                 } else if let Some((fourcc, bit_count)) = video_raw_fourcc_and_bpp(mt.subtype) {
                     Ok(TrackFormat::VideoRaw {
@@ -908,6 +938,7 @@ fn write_encoded_packets(
             pkt.pts_100ns,
             pkt.dur_100ns,
             pkt.is_keyframe,
+            pkt.framing,
         )?;
         written_pkts += 1;
         written_bytes = written_bytes.saturating_add(n);
@@ -1400,6 +1431,7 @@ unsafe extern "win64" fn sw_write_sample(
                 pts_100ns: payload.pts_100ns,
                 dur_100ns: payload.dur_100ns,
                 is_keyframe: payload.is_keyframe,
+                framing: PacketFraming::Passthrough,
             }],
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Some(StreamEncoder::Video(enc)) => match enc.encode_frame(

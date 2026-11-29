@@ -8,7 +8,9 @@ use std::io::{Seek, SeekFrom, Write};
 use crate::com::{com_call_release, com_call_slot, com_call_slot_raw};
 use crate::types::{E_FAIL, E_INVALIDARG, HRESULT};
 
-use super::codecs::{build_aac_lc_audio_specific_config, build_avcc_from_sps_pps};
+use super::codecs::{
+    build_aac_lc_audio_specific_config, build_avcc_from_sps_pps, PacketFraming,
+};
 use super::E_ACCESSDENIED;
 
 /// Supported output container types for `MFCreateSinkWriterFromURL`.
@@ -276,12 +278,154 @@ impl OutputTarget {
 }
 
 // ============================================================================
-// Annex-B <-> AVCC/HVCC helpers for H.264 / HEVC passthrough streams
+// Annex-B <-> AVCC/HVCC helpers for H.264 / HEVC streams
 // ============================================================================
 
+/// Returns true iff `data` is an exact, non-empty sequence of 4-byte big-endian length-prefixed
+/// NAL units (ISO 14496-15 AVCC/HVCC framing) with no trailing or truncated bytes.
+fn is_valid_length_prefixed_nals(data: &[u8]) -> bool {
+    if data.len() < 5 {
+        return false;
+    }
+    let mut off = 0usize;
+    let mut count = 0usize;
+    while off < data.len() {
+        if off + 4 > data.len() {
+            return false;
+        }
+        let nal_len = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+            as usize;
+        if nal_len == 0 {
+            return false;
+        }
+        off += 4;
+        if nal_len > data.len() - off {
+            return false;
+        }
+        off += nal_len;
+        count += 1;
+    }
+    count > 0 && off == data.len()
+}
+
 fn has_annex_b_start_code(data: &[u8]) -> bool {
-    (data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1)
-        || (data.len() >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1)
+    if data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0 && data[3] == 1 {
+        return true;
+    }
+    if data.len() >= 3 && data[0] == 0 && data[1] == 0 && data[2] == 1 {
+        // Guard against 4-byte length-prefixed NALs of length 256..=511 (`00 00 01 XX`).
+        return !is_valid_length_prefixed_nals(data);
+    }
+    false
+}
+
+/// Extract raw SPS and PPS NAL units from an ISO 14496-15 `avcC` configuration record.
+fn extract_param_sets_from_avcc(avcc: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if avcc.len() < 7 {
+        return out;
+    }
+    let mut off = 5usize;
+    let num_sps = (avcc[off] & 0x1F) as usize;
+    off += 1;
+    for _ in 0..num_sps {
+        if off + 2 > avcc.len() {
+            return out;
+        }
+        let len = u16::from_be_bytes([avcc[off], avcc[off + 1]]) as usize;
+        off += 2;
+        if off + len > avcc.len() {
+            return out;
+        }
+        if len > 0 {
+            out.push(avcc[off..off + len].to_vec());
+        }
+        off += len;
+    }
+    if off >= avcc.len() {
+        return out;
+    }
+    let num_pps = avcc[off] as usize;
+    off += 1;
+    for _ in 0..num_pps {
+        if off + 2 > avcc.len() {
+            return out;
+        }
+        let len = u16::from_be_bytes([avcc[off], avcc[off + 1]]) as usize;
+        off += 2;
+        if off + len > avcc.len() {
+            return out;
+        }
+        if len > 0 {
+            out.push(avcc[off..off + len].to_vec());
+        }
+        off += len;
+    }
+    out
+}
+
+/// Extract raw VPS/SPS/PPS NAL units from an ISO 14496-15 `hvcC` configuration record.
+fn extract_param_sets_from_hvcc(hvcc: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    if hvcc.len() < 23 {
+        return out;
+    }
+    let num_arrays = hvcc[22] as usize;
+    let mut off = 23usize;
+    for _ in 0..num_arrays {
+        if off + 3 > hvcc.len() {
+            return out;
+        }
+        let nal_type = hvcc[off] & 0x3F;
+        let num_nalus = u16::from_be_bytes([hvcc[off + 1], hvcc[off + 2]]) as usize;
+        off += 3;
+        for _ in 0..num_nalus {
+            if off + 2 > hvcc.len() {
+                return out;
+            }
+            let len = u16::from_be_bytes([hvcc[off], hvcc[off + 1]]) as usize;
+            off += 2;
+            if off + len > hvcc.len() {
+                return out;
+            }
+            if len > 0 && matches!(nal_type, 32..=34) {
+                out.push(hvcc[off..off + len].to_vec());
+            }
+            off += len;
+        }
+    }
+    out
+}
+
+/// Convert 4-byte big-endian length-prefixed AVCC/HVCC NAL units into Annex-B (`00 00 00 01`)
+/// framing, prepending any missing parameter sets (e.g. SPS/PPS or VPS/SPS/PPS on keyframes).
+fn convert_length_prefixed_to_annex_b(data: &[u8], param_sets: &[Vec<u8>]) -> Option<Vec<u8>> {
+    if !is_valid_length_prefixed_nals(data) {
+        return None;
+    }
+    let mut nals: Vec<&[u8]> = Vec::new();
+    let mut off = 0usize;
+    while off + 4 <= data.len() {
+        let len = u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+            as usize;
+        off += 4;
+        nals.push(&data[off..off + len]);
+        off += len;
+    }
+
+    let extra: usize = param_sets.iter().map(|p| 4 + p.len()).sum();
+    let mut out = Vec::with_capacity(data.len() + extra);
+    for ps in param_sets {
+        if !ps.is_empty() && !nals.iter().any(|n| *n == ps.as_slice()) {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(ps);
+        }
+    }
+    for nal in nals {
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(nal);
+    }
+    Some(out)
 }
 
 /// Split an Annex-B bitstream (`00 00 01` or `00 00 00 01` start codes) into raw NAL slices.
@@ -552,6 +696,7 @@ impl ContainerMuxer {
         pts_100ns: i64,
         dur_100ns: i64,
         mut is_keyframe: bool,
+        framing: PacketFraming,
     ) -> Result<u64, HRESULT> {
         if !self.started || self.finalized {
             return Err(E_FAIL);
@@ -562,40 +707,46 @@ impl ContainerMuxer {
 
         match self.kind {
             ContainerKind::Mp4 => {
-                let owned_payload: Option<Vec<u8>> = match &mut self.tracks[track_idx].format {
-                    TrackFormat::VideoH264 {
-                        sps_list, pps_list, ..
-                    } => {
-                        if has_annex_b_start_code(data) {
-                            Some(normalize_h264_for_mp4(
-                                data,
-                                sps_list,
-                                pps_list,
-                                &mut is_keyframe,
-                            ))
-                        } else {
-                            None
+                // Native VideoToolbox packets are already 4-byte length-prefixed AVCC/HVCC;
+                // bypass Annex-B detection so 256..=511-byte NALs (`00 00 01 XX`) are never mangled.
+                let owned_payload: Option<Vec<u8>> = if framing == PacketFraming::LengthPrefixed {
+                    None
+                } else {
+                    match &mut self.tracks[track_idx].format {
+                        TrackFormat::VideoH264 {
+                            sps_list, pps_list, ..
+                        } => {
+                            if has_annex_b_start_code(data) {
+                                Some(normalize_h264_for_mp4(
+                                    data,
+                                    sps_list,
+                                    pps_list,
+                                    &mut is_keyframe,
+                                ))
+                            } else {
+                                None
+                            }
                         }
-                    }
-                    TrackFormat::VideoHevc {
-                        vps_list,
-                        sps_list,
-                        pps_list,
-                        ..
-                    } => {
-                        if has_annex_b_start_code(data) {
-                            Some(normalize_hevc_for_mp4(
-                                data,
-                                vps_list,
-                                sps_list,
-                                pps_list,
-                                &mut is_keyframe,
-                            ))
-                        } else {
-                            None
+                        TrackFormat::VideoHevc {
+                            vps_list,
+                            sps_list,
+                            pps_list,
+                            ..
+                        } => {
+                            if has_annex_b_start_code(data) {
+                                Some(normalize_hevc_for_mp4(
+                                    data,
+                                    vps_list,
+                                    sps_list,
+                                    pps_list,
+                                    &mut is_keyframe,
+                                ))
+                            } else {
+                                None
+                            }
                         }
+                        _ => None,
                     }
-                    _ => None,
                 };
                 let bytes = owned_payload.as_deref().unwrap_or(data);
                 let size32 = u32::try_from(bytes.len()).map_err(|_| E_INVALIDARG)?;
@@ -635,7 +786,67 @@ impl ContainerMuxer {
                 Ok(data.len() as u64)
             }
             ContainerKind::Avi => {
-                let size32 = u32::try_from(data.len()).map_err(|_| E_INVALIDARG)?;
+                // AVI H.264 / HEVC streams expect Annex-B start-code framing with inline
+                // parameter sets on keyframes rather than length-prefixed AVCC/HVCC.
+                let owned_avi_payload: Option<Vec<u8>> = {
+                    let tr = &self.tracks[track_idx];
+                    let is_first = tr.samples.is_empty();
+                    let need_annex_b = framing == PacketFraming::LengthPrefixed
+                        || is_valid_length_prefixed_nals(data);
+                    if need_annex_b {
+                        match &tr.format {
+                            TrackFormat::VideoH264 {
+                                avcc,
+                                sps_list,
+                                pps_list,
+                                ..
+                            } => {
+                                let params = if is_keyframe || is_first {
+                                    let mut p = avcc
+                                        .as_deref()
+                                        .map(extract_param_sets_from_avcc)
+                                        .unwrap_or_default();
+                                    if p.is_empty() {
+                                        p.extend(sps_list.iter().cloned());
+                                        p.extend(pps_list.iter().cloned());
+                                    }
+                                    p
+                                } else {
+                                    Vec::new()
+                                };
+                                convert_length_prefixed_to_annex_b(data, &params)
+                            }
+                            TrackFormat::VideoHevc {
+                                hvcc,
+                                vps_list,
+                                sps_list,
+                                pps_list,
+                                ..
+                            } => {
+                                let params = if is_keyframe || is_first {
+                                    let mut p = hvcc
+                                        .as_deref()
+                                        .map(extract_param_sets_from_hvcc)
+                                        .unwrap_or_default();
+                                    if p.is_empty() {
+                                        p.extend(vps_list.iter().cloned());
+                                        p.extend(sps_list.iter().cloned());
+                                        p.extend(pps_list.iter().cloned());
+                                    }
+                                    p
+                                } else {
+                                    Vec::new()
+                                };
+                                convert_length_prefixed_to_annex_b(data, &params)
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
+                let bytes = owned_avi_payload.as_deref().unwrap_or(data);
+                let size32 = u32::try_from(bytes.len()).map_err(|_| E_INVALIDARG)?;
                 let is_video = matches!(
                     self.tracks[track_idx].format,
                     TrackFormat::VideoH264 { .. }
@@ -657,8 +868,8 @@ impl ContainerMuxer {
                 .map_err(|_| E_FAIL)?;
                 self.target.write_all(&chunk_id)?;
                 self.target.write_all(&size32.to_le_bytes())?;
-                self.target.write_all(data)?;
-                if (data.len() & 1) != 0 {
+                self.target.write_all(bytes)?;
+                if (bytes.len() & 1) != 0 {
                     self.target.write_all(&[0u8])?;
                 }
                 self.avi_idx_entries.push(AviIdxEntry {
@@ -675,8 +886,8 @@ impl ContainerMuxer {
                     dur_100ns,
                     is_keyframe,
                 });
-                tr.total_bytes = tr.total_bytes.saturating_add(data.len() as u64);
-                Ok(data.len() as u64)
+                tr.total_bytes = tr.total_bytes.saturating_add(bytes.len() as u64);
+                Ok(bytes.len() as u64)
             }
         }
     }
@@ -1109,17 +1320,25 @@ impl ContainerMuxer {
 
     fn build_mp4_moov(&self) -> Vec<u8> {
         const MOVIE_TIMESCALE: u32 = 1000; // milliseconds
-        let mut movie_dur_100ns = 0u64;
+        // Common movie origin: 0 for non-negative timelines (preserving explicit non-zero track
+        // start offsets via `edts`/`elst`), or the earliest negative PTS if any track starts < 0.
+        let movie_origin_100ns: i64 = self
+            .tracks
+            .iter()
+            .filter_map(|tr| tr.samples.iter().map(|s| s.pts_100ns).min())
+            .fold(0i64, |acc, p| acc.min(p));
+
+        let mut movie_dur_ms = 0u32;
         let mut trak_boxes: Vec<Vec<u8>> = Vec::with_capacity(self.tracks.len());
 
         for (idx, tr) in self.tracks.iter().enumerate() {
             let track_id = (idx + 1) as u32;
-            let (trak, dur_100ns) = build_mp4_trak(track_id, MOVIE_TIMESCALE, tr);
-            movie_dur_100ns = movie_dur_100ns.max(dur_100ns);
+            let (trak, track_dur_movie) =
+                build_mp4_trak(track_id, MOVIE_TIMESCALE, movie_origin_100ns, tr);
+            movie_dur_ms = movie_dur_ms.max(track_dur_movie);
             trak_boxes.push(trak);
         }
 
-        let movie_dur_ms = (movie_dur_100ns / 10_000).min(u32::MAX as u64) as u32;
         let mut mvhd_body = Vec::with_capacity(100);
         mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // version=0, flags=0
         mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation_time
@@ -1211,7 +1430,12 @@ fn write_mp4_box(out: &mut Vec<u8>, fourcc: [u8; 4], payload: &[u8]) {
     out.extend_from_slice(payload);
 }
 
-fn build_mp4_trak(track_id: u32, movie_timescale: u32, tr: &TrackMuxState) -> (Vec<u8>, u64) {
+fn build_mp4_trak(
+    track_id: u32,
+    movie_timescale: u32,
+    movie_origin_100ns: i64,
+    tr: &TrackMuxState,
+) -> (Vec<u8>, u32) {
     let (is_video, media_timescale, default_sample_ticks, width, height) = match &tr.format {
         TrackFormat::VideoH264 {
             width,
@@ -1246,7 +1470,8 @@ fn build_mp4_trak(track_id: u32, movie_timescale: u32, tr: &TrackMuxState) -> (V
         TrackFormat::AudioPcm { sample_rate, .. } => (false, (*sample_rate).max(1), 1024, 0, 0),
     };
 
-    // Compute per-sample duration in media timescale ticks.
+    // Compute per-sample durations (`stts`) and optional composition offsets (`ctts`), preserving
+    // presentation timestamp gaps and track start offsets (`edts`/`elst`) relative to movie origin.
     let pcm_block_align: Option<u32> = match &tr.format {
         TrackFormat::AudioPcm {
             channels,
@@ -1255,31 +1480,96 @@ fn build_mp4_trak(track_id: u32, movie_timescale: u32, tr: &TrackMuxState) -> (V
         } => Some(((*channels as u32) * ((*bits_per_sample as u32) / 8)).max(1)),
         _ => None,
     };
-    let mut sample_durations: Vec<u32> = Vec::with_capacity(tr.samples.len());
-    for i in 0..tr.samples.len() {
-        let s = &tr.samples[i];
-        let dur_100ns = if s.dur_100ns > 0 {
-            s.dur_100ns as u64
-        } else if i + 1 < tr.samples.len() && tr.samples[i + 1].pts_100ns > s.pts_100ns {
-            (tr.samples[i + 1].pts_100ns - s.pts_100ns) as u64
-        } else {
-            0
-        };
-        let ticks = if dur_100ns > 0 {
-            ((dur_100ns as u128 * media_timescale as u128 + 5_000_000) / 10_000_000)
+    let dur_to_ticks = |s: &SampleRecord| -> u32 {
+        if s.dur_100ns > 0 {
+            (((s.dur_100ns as u128) * (media_timescale as u128) + 5_000_000) / 10_000_000)
                 .clamp(1, u32::MAX as u128) as u32
         } else if let Some(ba) = pcm_block_align {
             (s.size / ba).max(1)
         } else {
             default_sample_ticks
-        };
-        sample_durations.push(ticks);
+        }
+    };
+
+    let track_min_pts_100ns = tr.samples.iter().map(|s| s.pts_100ns).min().unwrap_or(movie_origin_100ns);
+    let track_delay_100ns = (track_min_pts_100ns as i128 - movie_origin_100ns as i128).max(0) as u128;
+    let track_delay_movie: u64 = ((track_delay_100ns * movie_timescale as u128 + 5_000_000)
+        / 10_000_000) as u64;
+
+    let pts_ticks: Vec<i64> = tr
+        .samples
+        .iter()
+        .map(|s| {
+            let rel_100ns = (s.pts_100ns as i128 - track_min_pts_100ns as i128).max(0);
+            ((rel_100ns * media_timescale as i128 + 5_000_000) / 10_000_000) as i64
+        })
+        .collect();
+
+    let all_same_pts = tr
+        .samples
+        .first()
+        .map(|first| tr.samples.iter().all(|s| s.pts_100ns == first.pts_100ns))
+        .unwrap_or(true);
+    let is_monotonic_pts = tr.samples.windows(2).all(|w| w[1].pts_100ns >= w[0].pts_100ns);
+
+    let mut sample_durations: Vec<u32> = Vec::with_capacity(tr.samples.len());
+    let mut ctts_offsets: Vec<i32> = Vec::new();
+
+    if tr.samples.is_empty() {
+        // Empty track
+    } else if all_same_pts {
+        // Untimestamped samples (e.g. all PTS == 0): rely on explicit durations / defaults.
+        for s in &tr.samples {
+            sample_durations.push(dur_to_ticks(s));
+        }
+    } else if is_monotonic_pts {
+        // Monotonic presentation timestamps: honor exact inter-sample PTS spacing (including gaps).
+        let mut cur_dts_ticks = 0i64;
+        for i in 0..tr.samples.len() {
+            let delta = if i + 1 < tr.samples.len() {
+                if tr.samples[i + 1].pts_100ns > tr.samples[i].pts_100ns {
+                    let target_next = pts_ticks[i + 1];
+                    if target_next > cur_dts_ticks {
+                        (target_next - cur_dts_ticks).clamp(1, u32::MAX as i64) as u32
+                    } else {
+                        dur_to_ticks(&tr.samples[i])
+                    }
+                } else {
+                    dur_to_ticks(&tr.samples[i])
+                }
+            } else {
+                dur_to_ticks(&tr.samples[i])
+            };
+            sample_durations.push(delta);
+            cur_dts_ticks = cur_dts_ticks.saturating_add(delta as i64);
+        }
+    } else {
+        // Out-of-order PTS (e.g. B-frame passthrough): build monotonic DTS from sorted PTS
+        // timeline and record exact signed `ctts` version-1 composition offsets (PTS - DTS).
+        let mut sorted_pts = pts_ticks.clone();
+        sorted_pts.sort_unstable();
+        let mut cur_dts_ticks = 0i64;
+        ctts_offsets.reserve(tr.samples.len());
+        for i in 0..tr.samples.len() {
+            let ctts = (pts_ticks[i] - cur_dts_ticks).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+            ctts_offsets.push(ctts);
+            let delta = if i + 1 < sorted_pts.len() && sorted_pts[i + 1] > cur_dts_ticks {
+                (sorted_pts[i + 1] - cur_dts_ticks).clamp(1, u32::MAX as i64) as u32
+            } else {
+                dur_to_ticks(&tr.samples[i])
+            };
+            sample_durations.push(delta);
+            cur_dts_ticks = cur_dts_ticks.saturating_add(delta as i64);
+        }
     }
+
     let total_media_ticks: u64 = sample_durations.iter().map(|&d| d as u64).sum();
-    let total_dur_100ns = (total_media_ticks as u128 * 10_000_000 / media_timescale as u128) as u64;
-    let track_dur_movie =
-        ((total_media_ticks as u128 * movie_timescale as u128) / media_timescale as u128)
-            .min(u32::MAX as u128) as u32;
+    let media_dur_movie: u64 =
+        ((total_media_ticks as u128 * movie_timescale as u128 + (media_timescale as u128 / 2))
+            / media_timescale as u128) as u64;
+    let track_dur_movie = track_delay_movie
+        .saturating_add(media_dur_movie)
+        .min(u32::MAX as u64) as u32;
 
     // `tkhd` (version 0, flags = 3 = enabled | in_movie)
     let mut tkhd_body = Vec::with_capacity(84);
@@ -1375,6 +1665,28 @@ fn build_mp4_trak(track_id: u32, movie_timescale: u32, tr: &TrackMuxState) -> (V
     }
     write_mp4_box(&mut stbl_body, *b"stts", &stts_body);
 
+    // Optional `ctts` (version 1 signed composition time offsets for out-of-order PTS)
+    if ctts_offsets.iter().any(|&o| o != 0) {
+        let mut ctts_runs: Vec<(u32, i32)> = Vec::new();
+        for &off in &ctts_offsets {
+            if let Some(last) = ctts_runs.last_mut() {
+                if last.1 == off {
+                    last.0 += 1;
+                    continue;
+                }
+            }
+            ctts_runs.push((1, off));
+        }
+        let mut ctts_body = Vec::with_capacity(8 + ctts_runs.len() * 8);
+        ctts_body.extend_from_slice(&0x0100_0000u32.to_be_bytes()); // version=1, flags=0
+        ctts_body.extend_from_slice(&(ctts_runs.len() as u32).to_be_bytes());
+        for (cnt, off) in ctts_runs {
+            ctts_body.extend_from_slice(&cnt.to_be_bytes());
+            ctts_body.extend_from_slice(&off.to_be_bytes());
+        }
+        write_mp4_box(&mut stbl_body, *b"ctts", &ctts_body);
+    }
+
     // `stss` (sync sample table for video tracks)
     if is_video && !tr.samples.is_empty() {
         let syncs: Vec<u32> = tr
@@ -1446,10 +1758,32 @@ fn build_mp4_trak(track_id: u32, movie_timescale: u32, tr: &TrackMuxState) -> (V
 
     let mut trak_body = Vec::new();
     write_mp4_box(&mut trak_body, *b"tkhd", &tkhd_body);
+    // Emit `edts` -> `elst` (version 1) when track starts after the movie timeline origin.
+    if track_delay_movie > 0 && !tr.samples.is_empty() {
+        let entry_count: u32 = if media_dur_movie > 0 { 2 } else { 1 };
+        let mut elst_body = Vec::with_capacity(8 + (entry_count as usize) * 20);
+        elst_body.extend_from_slice(&0x0100_0000u32.to_be_bytes()); // version=1, flags=0
+        elst_body.extend_from_slice(&entry_count.to_be_bytes());
+        // Entry 0: empty dwell edit delaying playback until `track_delay_movie`.
+        elst_body.extend_from_slice(&track_delay_movie.to_be_bytes());
+        elst_body.extend_from_slice(&(-1i64).to_be_bytes());
+        elst_body.extend_from_slice(&1i16.to_be_bytes()); // media_rate_integer = 1
+        elst_body.extend_from_slice(&0i16.to_be_bytes()); // media_rate_fraction = 0
+        if media_dur_movie > 0 {
+            // Entry 1: play track media starting at media_time = 0.
+            elst_body.extend_from_slice(&media_dur_movie.to_be_bytes());
+            elst_body.extend_from_slice(&0i64.to_be_bytes());
+            elst_body.extend_from_slice(&1i16.to_be_bytes());
+            elst_body.extend_from_slice(&0i16.to_be_bytes());
+        }
+        let mut edts_body = Vec::new();
+        write_mp4_box(&mut edts_body, *b"elst", &elst_body);
+        write_mp4_box(&mut trak_body, *b"edts", &edts_body);
+    }
     write_mp4_box(&mut trak_body, *b"mdia", &mdia_body);
     let mut trak = Vec::new();
     write_mp4_box(&mut trak, *b"trak", &trak_body);
-    (trak, total_dur_100ns)
+    (trak, track_dur_movie)
 }
 
 fn build_mp4_sample_entry(fmt: &TrackFormat) -> Vec<u8> {
