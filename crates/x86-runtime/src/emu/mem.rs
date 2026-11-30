@@ -568,23 +568,48 @@ pub(super) unsafe fn jit_unchanged(ip: u64, p: usize, len: usize) -> bool {
 
 /// Test-only: allocate an isolated 16 KiB RW anonymous page at a high hint address for tests that
 /// call `mem::note_code_region`, so `SLACK = 16 MiB` region merging can never swallow ordinary
-/// heap or `jit_tests::ARENA` code buffers. Callers use distinct 256 MiB-spaced hints in
-/// `0x6_9000_0000..=0x6_C000_0000`.
+/// heap or `jit_tests::ARENA` code buffers.
+///
+/// On macOS arm64, XNU silently ignores `mmap` hints below `0x70_0000_0000` (such as
+/// `0x6_9000_0000`) and falls back to the ordinary anonymous VM frontier at `0x70_0000_0000`,
+/// where `libmalloc` large allocations (`jit_tests::ARENA`) can also land and get swallowed when
+/// two SMC pages merge across `SLACK = 16 MiB`. Hints at `>= 0x100_0000_0000` (e.g.
+/// `0x300_0000_0000..=0x360_0000_0000`, 16 GiB-spaced, well below `1 << 47`) are honored verbatim
+/// by XNU and verified below.
 #[cfg(test)]
 pub(in crate::emu) fn alloc_isolated_smc_page(hint: usize) -> *mut u8 {
     use win32_rt::libc;
-    let p = unsafe {
-        libc::mmap(
-            hint as *mut libc::c_void,
-            0x4000,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANON,
-            -1,
-            0,
-        )
-    };
-    assert!(!p.is_null() && p != libc::MAP_FAILED, "isolated smc mmap({hint:#x}) failed");
-    p as *mut u8
+    const MIN_ISOLATED_VA: usize = 0x100_0000_0000;
+    const STEP: usize = 0x1_0000_0000; // 4 GiB
+    const SLACK: usize = 16 << 20;
+    let base = hint.max(0x300_0000_0000) & !0x3FFF;
+    for i in 0..64usize {
+        let cand = base.wrapping_add(i.wrapping_mul(STEP));
+        let p = unsafe {
+            libc::mmap(
+                cand as *mut libc::c_void,
+                0x4000,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if p.is_null() || p == libc::MAP_FAILED {
+            continue;
+        }
+        let addr = p as usize;
+        if addr >= MIN_ISOLATED_VA
+            && addr < (1usize << 47)
+            && !jit_overlaps(addr.saturating_sub(SLACK), addr.saturating_add(0x4000 + SLACK))
+        {
+            return p as *mut u8;
+        }
+        unsafe {
+            libc::munmap(p, 0x4000);
+        }
+    }
+    panic!("isolated smc mmap(hint={hint:#x}, base={base:#x}) could not secure an isolated high VA");
 }
 
 #[cfg(test)]
@@ -659,5 +684,27 @@ mod tests {
         assert!(!jit_overlaps(hi, hi + 0x1000));
         assert!(!jit_overlaps(lo + 0x100, lo + 0x100)); // empty interval
         assert!(!jit_overlaps(hi, lo)); // inverted interval
+    }
+
+    #[test]
+    fn isolated_smc_pages_land_at_distinct_high_vas_away_from_heap() {
+        let heap = vec![0u8; 4 << 20];
+        let heap_addr = heap.as_ptr() as usize;
+        let p1 = alloc_isolated_smc_page(0x350_0000_0000) as usize;
+        let p2 = alloc_isolated_smc_page(0x360_0000_0000) as usize;
+        assert!(p1 >= 0x100_0000_0000, "p1 landed too low: {p1:#x}");
+        assert!(p2 >= 0x100_0000_0000, "p2 landed too low: {p2:#x}");
+        assert!(
+            p1.abs_diff(p2) > (32 << 20),
+            "isolated SMC pages must be > SLACK apart (p1={p1:#x}, p2={p2:#x})"
+        );
+        assert!(
+            p1.abs_diff(heap_addr) > (32 << 20) && p2.abs_diff(heap_addr) > (32 << 20),
+            "isolated SMC pages must be far from 4 MiB heap alloc (heap={heap_addr:#x}, p1={p1:#x}, p2={p2:#x})"
+        );
+        unsafe {
+            win32_rt::libc::munmap(p1 as *mut win32_rt::libc::c_void, 0x4000);
+            win32_rt::libc::munmap(p2 as *mut win32_rt::libc::c_void, 0x4000);
+        }
     }
 }

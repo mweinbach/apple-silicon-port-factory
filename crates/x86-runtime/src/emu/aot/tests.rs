@@ -1841,7 +1841,7 @@ fn aot_multi_module_prewarm_reload_verify_and_execute() {
 #[test]
 fn bg_job_and_load_skip_runtime_modified_code_regions() {
     // Use an isolated high VA far from any other test's mapped code buffers (SLACK = 16 MiB).
-    let base: usize = 0x6_8000_0000;
+    let base: usize = 0x300_0000_0000;
     let size: usize = 0x10000;
     crate::emu::mem::note_code_region(base, base + size);
     assert!(crate::emu::mem::jit_overlaps(base, base + size));
@@ -4032,8 +4032,9 @@ fn volatile_metadata_elides_non_volatile_and_preserves_volatile_and_atomics() {
     // in live JIT translations (uses an isolated high-VA mapping so `note_code_region` never
     // merges with `pe` or other tests' code arenas under `SLACK = 16 MiB`).
     {
-        let mut smc_pe = TestMappedBuf::alloc(0x2000, 0x6_B000_0000);
+        let mut smc_pe = TestMappedBuf::alloc(0x2000, 0x330_0000_0000);
         let smc_base = smc_pe.base() as u64;
+        assert!(smc_base >= 0x100_0000_0000, "isolated SMC PE landed too low: {smc_base:#x}");
         let smc_buf = smc_pe.as_slice_mut();
         let mut a = CodeAssembler::new(64).unwrap();
         a.mov(rax, qword_ptr(rcx)).unwrap();

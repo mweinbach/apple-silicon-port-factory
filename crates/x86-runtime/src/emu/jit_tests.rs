@@ -612,9 +612,10 @@ static ARENA: Mutex<(usize, usize)> = Mutex::new((0, 0));
 const ARENA_SIZE: usize = 4 << 20;
 
 pub(super) fn arena_alloc(len: usize, align: usize) -> *mut u8 {
+    const JIT_GUARD_SLACK: usize = 16 << 20;
     let mut a = ARENA.lock().unwrap();
     loop {
-        if a.0 != 0 {
+        if a.0 != 0 && !super::mem::jit_overlaps(a.0, a.0 + ARENA_SIZE) {
             let start = (a.0 + a.1 + align - 1) & !(align - 1);
             if start + len <= a.0 + ARENA_SIZE {
                 a.1 = start + len - a.0;
@@ -624,7 +625,10 @@ pub(super) fn arena_alloc(len: usize, align: usize) -> *mut u8 {
         let m: &'static mut [u8] = Box::leak(vec![0u8; ARENA_SIZE].into_boxed_slice());
         let p = m.as_mut_ptr() as u64;
         if (p + ARENA_SIZE as u64 > 0x1_4000_0000 && p < 0x1_4500_0000)
-            || super::mem::jit_overlaps(p as usize, p as usize + ARENA_SIZE)
+            || super::mem::jit_overlaps(
+                (p as usize).saturating_sub(JIT_GUARD_SLACK),
+                (p as usize).saturating_add(ARENA_SIZE + JIT_GUARD_SLACK),
+            )
         {
             continue;
         }
@@ -9049,7 +9053,7 @@ fn indirect_branch_ic_difftest_mono_poly_mega_and_invalidation() {
     // SMC invalidation: place an indirect target inside a tracked guest JIT/SMC region,
     // call it through `call rax`, rewrite its immediate in-place + bump `note_code_region`,
     // and verify IC never serves the stale version.
-    let smc_page = super::mem::alloc_isolated_smc_page(0x6_A000_0000);
+    let smc_page = super::mem::alloc_isolated_smc_page(0x320_0000_0000);
     let smc_target = smc_page as u64;
     let smc_caller = smc_page as u64 + 0x100;
     unsafe {

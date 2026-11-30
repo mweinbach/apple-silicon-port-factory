@@ -178,7 +178,7 @@ fn interp_burst_code_gen_invalidation() {
     //    code_gen), execute it (must NOT be stamped since `e.gen != 0`), rewrite it, bump
     //    code_gen again, and verify the rewritten code runs. Using an isolated high-VA page
     //    keeps `SLACK = 16 MiB` region merging away from ordinary heap allocations.
-    let dyn_ptr = mem::alloc_isolated_smc_page(0x6_C000_0000);
+    let dyn_ptr = mem::alloc_isolated_smc_page(0x340_0000_0000);
     let dyn_buf: &mut [u8] = unsafe {
         core::ptr::write_bytes(dyn_ptr, 0xCC, 64);
         core::slice::from_raw_parts_mut(dyn_ptr, 64)
