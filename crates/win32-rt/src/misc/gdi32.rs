@@ -1257,6 +1257,102 @@ pub fn window_dc(hwnd: usize) -> usize {
     h
 }
 
+/// Backing presentation surface for a GDI `HDC`, used by `opengl32!wglSwapBuffers`
+/// and `gdi32!SwapBuffers`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DcPresentTarget {
+    /// Window DC associated with `hwnd` and its current Win32 client pixel dimensions.
+    Window { hwnd: usize, width: u32, height: u32 },
+    /// Memory DC with a selected non-stock `HBITMAP` of dimensions `(width, height)`.
+    MemoryBitmap { width: u32, height: u32 },
+}
+
+pub(crate) fn dc_present_target(hdc: usize) -> Option<DcPresentTarget> {
+    let m = objs().lock().unwrap();
+    let Obj::Dc(dc) = m.get(&hdc)? else {
+        return None;
+    };
+    if dc.window != 0 {
+        let hwnd = dc.window;
+        drop(m);
+        let (width, height) = crate::macos::window_shared(hwnd)
+            .map(|s| s.client_size())
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .or_else(|| {
+                crate::user32::window::get(hwnd).map(|win| {
+                    let wd = win.data();
+                    (
+                        (wd.client.right - wd.client.left).max(0) as u32,
+                        (wd.client.bottom - wd.client.top).max(0) as u32,
+                    )
+                })
+            })
+            .unwrap_or((0, 0));
+        return Some(DcPresentTarget::Window { hwnd, width, height });
+    }
+    let Obj::Bitmap(bm) = m.get(&dc.bitmap)? else {
+        return None;
+    };
+    if bm.width == 0 || bm.height == 0 || bm.bits_ptr() == 0 {
+        return None;
+    }
+    Some(DcPresentTarget::MemoryBitmap {
+        width: bm.width as u32,
+        height: bm.height as u32,
+    })
+}
+
+/// Blit a top-down `RGBA8` framebuffer (`width * height * 4` bytes) into the
+/// `HBITMAP` currently selected in `hdc`.
+pub(crate) fn blit_rgba_top_down_to_dc_bitmap(
+    hdc: usize,
+    width: u32,
+    height: u32,
+    rgba_top_down: &[u8],
+) -> bool {
+    let sw = width as usize;
+    let sh = height as usize;
+    if sw == 0 || sh == 0 {
+        return false;
+    }
+    let Some(needed) = sw.checked_mul(sh).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    if rgba_top_down.len() < needed {
+        return false;
+    }
+    let m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
+        return false;
+    };
+    let Some(Obj::Bitmap(bm)) = m.get(&dc.bitmap) else {
+        return false;
+    };
+    if bm.width == 0 || bm.height == 0 || bm.bits_ptr() == 0 {
+        return false;
+    }
+    let dw = bm.width;
+    let dh = bm.height;
+    for dy in 0..dh {
+        let sy = if dh == sh { dy } else { dy * sh / dh };
+        let src_row = sy * sw * 4;
+        for dx in 0..dw {
+            let sx = if dw == sw { dx } else { dx * sw / dw };
+            let off = src_row + sx * 4;
+            let rgba = [
+                rgba_top_down[off],
+                rgba_top_down[off + 1],
+                rgba_top_down[off + 2],
+                rgba_top_down[off + 3],
+            ];
+            unsafe {
+                bm.set_rgba(dx as i32, dy as i32, rgba);
+            }
+        }
+    }
+    true
+}
+
 /// Snapshot a GDI `HBITMAP` into a top-down 32bpp opaque BGRA pixel buffer
 /// (`(width, height, source_bpp, bgra_bytes)`) for `gdiplus::GdipCreateBitmapFromHBITMAP`.
 pub(crate) fn copy_bitmap_bgra_opaque(hbm: usize) -> Option<(u32, u32, u16, Vec<u8>)> {
@@ -2777,8 +2873,8 @@ pub unsafe extern "win64" fn SetPixelFormat(_hdc: usize, _fmt: i32, _ppfd: *cons
     TRUE
 }
 
-pub unsafe extern "win64" fn SwapBuffers(_hdc: usize) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SwapBuffers(hdc: usize) -> BOOL {
+    crate::misc::opengl32::wglSwapBuffers(hdc)
 }
 
 pub unsafe extern "win64" fn SetPixel(hdc: usize, x: i32, y: i32, color: u32) -> u32 {

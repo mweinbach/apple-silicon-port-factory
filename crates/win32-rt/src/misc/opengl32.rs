@@ -509,15 +509,102 @@ pub unsafe extern "win64" fn wglCopyContext(src_hglrc: usize, dst_hglrc: usize, 
     TRUE
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn gl_main_sync(f: Box<dyn FnOnce() + Send + '_>) {
+    if crate::macos::run_sync(f).is_none() {
+        log::warn!(
+            target: "opengl32",
+            "wglSwapBuffers: main thread inactive; cannot configure CAMetalLayer"
+        );
+    }
+}
+
 pub unsafe extern "win64" fn wglSwapBuffers(hdc: usize) -> BOOL {
     if hdc == 0 {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    with_current_ctx(|ctx| {
-        ctx.swap_count = ctx.swap_count.wrapping_add(1);
-    });
-    TRUE
+    let Some(ctx) = context_for_hdc(hdc) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    let Some(target) = crate::misc::gdi32::dc_present_target(hdc) else {
+        log::warn!(
+            target: "opengl32",
+            "wglSwapBuffers: hdc {hdc:#x} has no backing HBITMAP or window surface"
+        );
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+
+    let (fb_w, fb_h, top_down, vsync) = {
+        let g = ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let (w, h, pixels) = g.snapshot_top_down_rgba();
+        (w, h, pixels, g.swap_interval != 0)
+    };
+
+    match target {
+        crate::misc::gdi32::DcPresentTarget::MemoryBitmap { width, height } => {
+            if !crate::misc::gdi32::blit_rgba_top_down_to_dc_bitmap(
+                hdc,
+                fb_w as u32,
+                fb_h as u32,
+                &top_down,
+            ) {
+                crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+                return FALSE;
+            }
+            let mut g = ctx.lock().unwrap_or_else(|e| e.into_inner());
+            g.swap_count = g.swap_count.wrapping_add(1);
+            if width > 0 && height > 0 && (width as usize != fb_w || height as usize != fb_h) {
+                g.resize_fb_exact(width as usize, height as usize);
+            }
+            TRUE
+        }
+        crate::misc::gdi32::DcPresentTarget::Window { hwnd, width, height } => {
+            let Some(layer) = crate::macos::metal_layer_for_hwnd(hwnd) else {
+                log::warn!(
+                    target: "opengl32",
+                    "wglSwapBuffers(hwnd={hwnd:#x}): window has no native CAMetalLayer presentation surface"
+                );
+                crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+                return FALSE;
+            };
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let present_res = d3d12_metal::metal::swapchain::present_rgba_to_layer(
+                layer,
+                fb_w as u32,
+                fb_h as u32,
+                &top_down,
+                vsync,
+                &gl_main_sync,
+            );
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let present_res: Result<(), String> = {
+                let _ = (layer, vsync);
+                Err("platform Metal layer presentation unavailable".into())
+            };
+            match present_res {
+                Ok(()) => {
+                    let mut g = ctx.lock().unwrap_or_else(|e| e.into_inner());
+                    g.swap_count = g.swap_count.wrapping_add(1);
+                    if width > 0 && height > 0 && (width as usize != fb_w || height as usize != fb_h)
+                    {
+                        g.resize_fb_exact(width as usize, height as usize);
+                    }
+                    TRUE
+                }
+                Err(e) => {
+                    log::warn!(
+                        target: "opengl32",
+                        "wglSwapBuffers(hwnd={hwnd:#x}): Metal present failed: {e}"
+                    );
+                    crate::teb::set_last_error(err::ERROR_GEN_FAILURE);
+                    FALSE
+                }
+            }
+        }
+    }
 }
 
 pub unsafe extern "win64" fn wglSwapLayerBuffers(hdc: usize, planes: u32) -> BOOL {
@@ -525,10 +612,14 @@ pub unsafe extern "win64" fn wglSwapLayerBuffers(hdc: usize, planes: u32) -> BOO
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    if planes == 0 {
+        return TRUE;
+    }
     if (planes & 1) != 0 {
         return wglSwapBuffers(hdc);
     }
-    TRUE
+    crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+    FALSE
 }
 
 pub unsafe extern "win64" fn wglGetProcAddress(name: *const u8) -> *const c_void {
@@ -3220,7 +3311,11 @@ mod tests {
     #[test]
     fn wgl_pixel_format_context_and_share_lists() {
         unsafe {
-            let hdc = 0x5001usize;
+            let hdc = crate::misc::gdi32::CreateCompatibleDC(0);
+            assert_ne!(hdc, 0);
+            let hbm = crate::misc::gdi32::CreateBitmap(16, 16, 1, 32, std::ptr::null());
+            assert_ne!(hbm, 0);
+            let prev_bm = crate::misc::gdi32::SelectObject(hdc, hbm);
             let mut want = PIXELFORMATDESCRIPTOR {
                 n_size: 40,
                 n_version: 1,
@@ -3291,6 +3386,90 @@ mod tests {
             assert_eq!(wglGetCurrentContext(), 0);
             assert_eq!(wglDeleteContext(ctx1), TRUE);
             assert_eq!(wglDeleteContext(ctx2), TRUE);
+            crate::misc::gdi32::SelectObject(hdc, prev_bm);
+            assert_eq!(crate::misc::gdi32::DeleteObject(hbm), TRUE);
+            assert_eq!(crate::misc::gdi32::DeleteDC(hdc), TRUE);
+        }
+    }
+
+    #[test]
+    fn wgl_swap_buffers_presents_to_dib_and_rejects_unbacked_dcs() {
+        unsafe {
+            // 1. Memory DC backed by a real 16x16 32bpp HBITMAP receives flipped OpenGL pixels.
+            let hdc = crate::misc::gdi32::CreateCompatibleDC(0);
+            let hbm = crate::misc::gdi32::CreateBitmap(16, 16, 1, 32, std::ptr::null());
+            let prev_bm = crate::misc::gdi32::SelectObject(hdc, hbm);
+            let ctx = wglCreateContext(hdc);
+            assert_eq!(wglMakeCurrent(hdc, ctx), TRUE);
+
+            glViewport(0, 0, 16, 16);
+            glMatrixMode(GL_PROJECTION);
+            glLoadIdentity();
+            glOrtho(0.0, 16.0, 0.0, 16.0, -1.0, 1.0);
+            glMatrixMode(GL_MODELVIEW);
+            glLoadIdentity();
+
+            // Clear to blue, draw red quad in OpenGL top-left (x=0..8, y=8..16 => GDI y=0..8).
+            glClearColor(0.0, 0.0, 1.0, 1.0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glBegin(GL_QUADS);
+            glColor4f(1.0, 0.0, 0.0, 1.0);
+            glVertex2f(0.0, 8.0);
+            glVertex2f(8.0, 8.0);
+            glVertex2f(8.0, 16.0);
+            glVertex2f(0.0, 16.0);
+            glEnd();
+
+            assert_eq!(wglSwapBuffers(hdc), TRUE);
+            // GDI (3, 3) is top-left => red (0x000000FF); GDI (3, 12) is bottom-left => blue (0x00FF0000).
+            assert_eq!(crate::misc::gdi32::GetPixel(hdc, 3, 3), 0x0000_00FF);
+            assert_eq!(crate::misc::gdi32::GetPixel(hdc, 3, 12), 0x00FF_0000);
+            assert_eq!(crate::misc::gdi32::GetPixel(hdc, 12, 3), 0x00FF_0000);
+
+            // gdi32::SwapBuffers forwards to the same presentation path.
+            glClearColor(0.0, 1.0, 0.0, 1.0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            assert_eq!(crate::misc::gdi32::SwapBuffers(hdc), TRUE);
+            assert_eq!(crate::misc::gdi32::GetPixel(hdc, 3, 3), 0x0000_FF00);
+
+            // Overlay planes are unsupported and must fail honestly.
+            assert_eq!(wglSwapLayerBuffers(hdc, 2), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(wglSwapLayerBuffers(hdc, 1), TRUE);
+
+            assert_eq!(wglMakeCurrent(0, 0), TRUE);
+            assert_eq!(wglDeleteContext(ctx), TRUE);
+            crate::misc::gdi32::SelectObject(hdc, prev_bm);
+            assert_eq!(crate::misc::gdi32::DeleteObject(hbm), TRUE);
+            assert_eq!(crate::misc::gdi32::DeleteDC(hdc), TRUE);
+
+            // 2. Unbacked/fake HDC must fail with ERROR_INVALID_HANDLE (no fake success).
+            let fake_hdc = 0xDEAD_5001usize;
+            let fake_ctx = wglCreateContext(fake_hdc);
+            assert_eq!(wglMakeCurrent(fake_hdc, fake_ctx), TRUE);
+            assert_eq!(wglSwapBuffers(fake_hdc), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(wglMakeCurrent(0, 0), TRUE);
+            assert_eq!(wglDeleteContext(fake_ctx), TRUE);
+
+            // 3. Memory DC without a selected bitmap must fail with ERROR_INVALID_HANDLE.
+            let empty_dc = crate::misc::gdi32::CreateCompatibleDC(0);
+            let empty_ctx = wglCreateContext(empty_dc);
+            assert_eq!(wglMakeCurrent(empty_dc, empty_ctx), TRUE);
+            assert_eq!(wglSwapBuffers(empty_dc), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(wglMakeCurrent(0, 0), TRUE);
+            assert_eq!(wglDeleteContext(empty_ctx), TRUE);
+            assert_eq!(crate::misc::gdi32::DeleteDC(empty_dc), TRUE);
+
+            // 4. Headless window DC without a native CAMetalLayer must fail with ERROR_NOT_SUPPORTED.
+            let win_dc = crate::misc::gdi32::window_dc(0x0009_9100);
+            let win_ctx = wglCreateContext(win_dc);
+            assert_eq!(wglMakeCurrent(win_dc, win_ctx), TRUE);
+            assert_eq!(wglSwapBuffers(win_dc), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            assert_eq!(wglMakeCurrent(0, 0), TRUE);
+            assert_eq!(wglDeleteContext(win_ctx), TRUE);
         }
     }
 

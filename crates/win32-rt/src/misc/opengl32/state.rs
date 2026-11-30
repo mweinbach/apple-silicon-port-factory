@@ -827,10 +827,24 @@ pub struct GlContext {
     pub client_attrib_stack: Vec<(HashSet<u32>, PixelStoreState, PixelStoreState)>,
 }
 
+fn dc_target_dims(hdc: usize) -> Option<(usize, usize)> {
+    match crate::misc::gdi32::dc_present_target(hdc) {
+        Some(crate::misc::gdi32::DcPresentTarget::MemoryBitmap { width, height })
+        | Some(crate::misc::gdi32::DcPresentTarget::Window { width, height, .. })
+            if width > 0 && height > 0 =>
+        {
+            Some((
+                (width as usize).clamp(1, MAX_FB_DIM),
+                (height as usize).clamp(1, MAX_FB_DIM),
+            ))
+        }
+        _ => None,
+    }
+}
+
 impl GlContext {
     pub fn new(hdc: usize, layer_plane: i32, pixel_format: i32) -> Self {
-        let fb_w = 640usize;
-        let fb_h = 480usize;
+        let (fb_w, fb_h) = dc_target_dims(hdc).unwrap_or((640usize, 480usize));
         Self {
             hdc,
             _layer_plane: layer_plane,
@@ -963,6 +977,36 @@ impl GlContext {
             self.color_buffer.resize(nw * nh * 4, 0);
             self.depth_buffer.resize(nw * nh, 1.0);
         }
+    }
+
+    pub fn resize_fb_exact(&mut self, req_w: usize, req_h: usize) {
+        let nw = req_w.clamp(1, MAX_FB_DIM);
+        let nh = req_h.clamp(1, MAX_FB_DIM);
+        if nw == self.fb_width && nh == self.fb_height {
+            return;
+        }
+        self.fb_width = nw;
+        self.fb_height = nh;
+        self.color_buffer.clear();
+        self.color_buffer.resize(nw * nh * 4, 0);
+        self.depth_buffer.clear();
+        self.depth_buffer.resize(nw * nh, 1.0);
+    }
+
+    /// Flip OpenGL's bottom-up `color_buffer` into a top-down `RGBA8` buffer
+    /// suitable for GDI bitmap blits and Metal `CAMetalLayer` presentation.
+    pub fn snapshot_top_down_rgba(&self) -> (usize, usize, Vec<u8>) {
+        let w = self.fb_width;
+        let h = self.fb_height;
+        let row_bytes = w * 4;
+        let mut top_down = vec![0u8; row_bytes * h];
+        for y in 0..h {
+            let src_row = (h - 1 - y) * row_bytes;
+            let dst_row = y * row_bytes;
+            top_down[dst_row..dst_row + row_bytes]
+                .copy_from_slice(&self.color_buffer[src_row..src_row + row_bytes]);
+        }
+        (w, h, top_down)
     }
 
     pub fn clear_buffers(&mut self, mask: u32) {
@@ -1314,10 +1358,43 @@ pub fn make_current(hdc: usize, read_hdc: usize, hglrc: usize) -> bool {
     let Some(ctx) = ctx else {
         return false;
     };
-    ctx.lock().unwrap_or_else(|e| e.into_inner()).hdc = hdc;
+    {
+        let mut g = ctx.lock().unwrap_or_else(|e| e.into_inner());
+        let hdc_changed = g.hdc != hdc;
+        g.hdc = hdc;
+        if let Some((tw, th)) = dc_target_dims(hdc) {
+            if (hdc_changed || g.swap_count == 0) && (g.fb_width != tw || g.fb_height != th) {
+                g.resize_fb_exact(tw, th);
+                if g.swap_count == 0 {
+                    g.viewport = [0, 0, tw as i32, th as i32];
+                    g.scissor = [0, 0, tw as i32, th as i32];
+                }
+            }
+        }
+    }
     CURRENT_BINDING.with(|b| *b.borrow_mut() = (hdc, hglrc));
     CURRENT_READ_DC.with(|r| *r.borrow_mut() = if read_hdc != 0 { read_hdc } else { hdc });
     true
+}
+
+pub fn context_for_hdc(hdc: usize) -> Option<Arc<Mutex<GlContext>>> {
+    if hdc == 0 {
+        return None;
+    }
+    let cur_hglrc = current_hglrc();
+    let cur_hdc = current_hdc();
+    let map = contexts().lock().unwrap_or_else(|e| e.into_inner());
+    if cur_hglrc != 0 && cur_hdc == hdc {
+        if let Some(ctx) = map.get(&cur_hglrc) {
+            return Some(Arc::clone(ctx));
+        }
+    }
+    for ctx in map.values() {
+        if ctx.lock().unwrap_or_else(|e| e.into_inner()).hdc == hdc {
+            return Some(Arc::clone(ctx));
+        }
+    }
+    None
 }
 
 pub fn current_hglrc() -> usize {
