@@ -9,7 +9,7 @@ use super::vtables::*;
 use crate::types::*;
 use d3d12_metal::metal::cmdlist::TargetView;
 use d3d12_metal::metal::descriptor::{
-    bump_desc_heap_gen, heap_kind, DescriptorHeap as MtlHeap, RESOURCE_DESCRIPTOR_SIZE,
+    bump_desc_heap_range, heap_kind, DescriptorHeap as MtlHeap, RESOURCE_DESCRIPTOR_SIZE,
     TARGET_DESCRIPTOR_SIZE,
 };
 use d3d12_metal::types::DescriptorHeapDesc;
@@ -182,7 +182,7 @@ pub unsafe extern "win64" fn create_constant_buffer_view(_dev: *mut c_void, desc
         views::cbv_entry(va, size)
     };
     write_entry(handle, e);
-    bump_desc_heap_gen();
+    bump_desc_heap_range(handle, RESOURCE_DESCRIPTOR_SIZE as usize);
 }
 
 pub unsafe extern "win64" fn create_shader_resource_view(_dev: *mut c_void, res: *mut c_void, desc: *const [u8; 40], handle: usize) {
@@ -196,7 +196,7 @@ pub unsafe extern "win64" fn create_shader_resource_view(_dev: *mut c_void, res:
     }
     let d = if desc.is_null() { None } else { Some(std::ptr::read_unaligned(desc)) };
     write_or_null("CreateShaderResourceView", handle, views::srv_entry(r.map(|r| &*r.r), d.as_ref()));
-    bump_desc_heap_gen();
+    bump_desc_heap_range(handle, RESOURCE_DESCRIPTOR_SIZE as usize);
 }
 
 pub unsafe extern "win64" fn create_unordered_access_view(_dev: *mut c_void, res: *mut c_void, counter: *mut c_void, desc: *const [u8; 40], handle: usize) {
@@ -209,7 +209,7 @@ pub unsafe extern "win64" fn create_unordered_access_view(_dev: *mut c_void, res
         log::error!(target: "d3d", "CreateUnorderedAccessView: foreign resource {res:?}");
         d3d12_metal::metal::descriptor::record_uav(handle, None, None);
         write_entry(handle, [0; 24]);
-        bump_desc_heap_gen();
+        bump_desc_heap_range(handle, RESOURCE_DESCRIPTOR_SIZE as usize);
         return;
     }
     let c = resource::from_ptr(counter);
@@ -217,7 +217,7 @@ pub unsafe extern "win64" fn create_unordered_access_view(_dev: *mut c_void, res
         log::error!(target: "d3d", "CreateUnorderedAccessView: foreign counter resource {counter:?}");
         d3d12_metal::metal::descriptor::record_uav(handle, None, None);
         write_entry(handle, [0; 24]);
-        bump_desc_heap_gen();
+        bump_desc_heap_range(handle, RESOURCE_DESCRIPTOR_SIZE as usize);
         return;
     }
     let d = if desc.is_null() { None } else { Some(std::ptr::read_unaligned(desc)) };
@@ -234,7 +234,7 @@ pub unsafe extern "win64" fn create_unordered_access_view(_dev: *mut c_void, res
             write_entry(handle, [0; 24]);
         }
     }
-    bump_desc_heap_gen();
+    bump_desc_heap_range(handle, RESOURCE_DESCRIPTOR_SIZE as usize);
 }
 
 pub unsafe extern "win64" fn create_sampler(_dev: *mut c_void, desc: *const views::SamplerDesc, handle: usize) {
@@ -267,7 +267,7 @@ pub unsafe extern "win64" fn copy_descriptors_simple(_dev: *mut c_void, n: u32, 
         std::ptr::copy(src as *const u8, dst as *mut u8, n as usize * sz);
     }
     if ty == heap_kind::CBV_SRV_UAV {
-        bump_desc_heap_gen();
+        bump_desc_heap_range(dst, n as usize * sz);
     }
 }
 
@@ -283,7 +283,7 @@ unsafe fn copy_one_entry(dst: usize, src: usize) {
 #[inline(always)]
 pub unsafe fn copy_one_resource_descriptor(dst: usize, src: usize) {
     copy_one_entry(dst, src);
-    bump_desc_heap_gen();
+    bump_desc_heap_range(dst, RESOURCE_DESCRIPTOR_SIZE as usize);
 }
 
 /// Inline `CopyDescriptorsSimple(1, dst, src, CBV_SRV_UAV)` for hot native callers that
@@ -327,7 +327,6 @@ pub unsafe extern "win64" fn copy_descriptors(
     let mut doff = 0usize;
     let mut dlen = range(dst_sizes, 0);
     let mut dst_base = std::ptr::read_unaligned(dst_starts);
-    let mut copied = false;
     'sources: for si in 0..n_src as usize {
         let mut src_rem = range(src_sizes, si);
         if src_rem == 0 {
@@ -356,14 +355,13 @@ pub unsafe extern "win64" fn copy_descriptors(
             } else {
                 std::ptr::copy(s_addr as *const u8, d_addr as *mut u8, chunk * sz);
             }
-            copied = true;
+            if ty == heap_kind::CBV_SRV_UAV {
+                bump_desc_heap_range(d_addr, chunk * sz);
+            }
             soff += chunk;
             doff += chunk;
             src_rem -= chunk;
         }
-    }
-    if copied && ty == heap_kind::CBV_SRV_UAV {
-        bump_desc_heap_gen();
     }
 }
 

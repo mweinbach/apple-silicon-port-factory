@@ -250,6 +250,8 @@ impl CommandList {
             stage.tokens.clear();
             stage.slot_keys.clear();
             stage.slot_keys_valid = false;
+            stage.fast_gen_valid = false;
+            stage.run_snaps_valid = false;
             return;
         }
 
@@ -284,6 +286,8 @@ impl CommandList {
             stage.tokens.clear();
             stage.slot_keys.clear();
             stage.slot_keys_valid = false;
+            stage.fast_gen_valid = false;
+            stage.run_snaps_valid = false;
             return;
         }
 
@@ -329,21 +333,58 @@ impl CommandList {
             stage.tokens.clear();
             stage.slot_keys.clear();
             stage.slot_keys_valid = false;
+            stage.fast_gen_valid = false;
+            stage.run_snaps_valid = false;
             return;
         }
 
-        // Single-pass fused compact match + incremental lock-free resolution:
-        // reads `heap0` ONCE, skips `va_cache`/`tex_cache` on unchanged tokens, and
-        // skips `stage.exact` rebuilds when a changed VA resolves to the same mega-buffer.
+        // O(1) stage-level generation fast path: skip reading `heap0` entirely when the
+        // pipeline header, this stage's referenced root parameters, and every touched
+        // 64 KiB shader-visible descriptor-heap stripe are unchanged.
+        let header_ok = stage.matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base);
+        let tracked = plans.gfx_tracked_params(need_uav, need_read);
+        let cur_layout_gen = if tracked.has_table_ops {
+            crate::metal::descriptor::desc_layout_gen()
+        } else {
+            0
+        };
+        if header_ok && stage.fast_gen_valid {
+            let root_ok = stage.root_bind_gen == root.bind_gen
+                || (stage.params_tracked && tracked.matches_u64s(root, &stage.param_vals));
+            if root_ok {
+                let desc_ok = !tracked.has_table_ops
+                    || (stage.desc_layout_gen == cur_layout_gen
+                        && stage.run_snaps.iter().all(|s| {
+                            s.stripe_mask == 0
+                                || crate::metal::descriptor::desc_stripe_sum(s.stripe_mask)
+                                    == s.stripe_sum
+                        }));
+                if desc_ok {
+                    stage.root_bind_gen = root.bind_gen;
+                    return;
+                }
+            }
+        }
+
+        // Single-pass fused compact match + incremental lock-free resolution with
+        // per-`TableRun` O(1) skipping for unchanged descriptor tables when only a
+        // sibling `RootVa` or another table changed.
         let uav_len = if need_uav { plans.uav.total_tokens_compact } else { 0 };
         let read_len = if need_read { plans.bounded_read.total_tokens_compact } else { 0 };
         let total_len = uav_len + read_len;
-        let header_ok = stage.matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base);
+        let uav_runs = if need_uav { plans.uav.table_run_count } else { 0 };
+        let read_runs = if need_read { plans.bounded_read.table_run_count } else { 0 };
+        let total_runs = uav_runs + read_runs;
         let can_reuse_keys = header_ok
             && stage.slot_keys_valid
             && stage.uav_tok_end == uav_len
             && stage.tokens.len() == total_len
             && stage.slot_keys.len() == total_len;
+        let can_skip_runs = can_reuse_keys
+            && stage.run_snaps_valid
+            && stage.uav_run_end == uav_runs
+            && stage.run_snaps.len() == total_runs
+            && (!tracked.has_table_ops || stage.desc_layout_gen == cur_layout_gen);
         if !can_reuse_keys {
             if stage.tokens.len() != total_len {
                 stage.tokens.resize(total_len, 0);
@@ -351,6 +392,11 @@ impl CommandList {
             if stage.slot_keys.len() != total_len {
                 stage.slot_keys.resize(total_len, 0);
             }
+        }
+        if !can_skip_runs && stage.run_snaps.len() != total_runs {
+            stage
+                .run_snaps
+                .resize(total_runs, crate::metal::pipeline::TableRunSnap::ZERO);
         }
         let u_out = if need_uav {
             plans.uav.extract_and_resolve_compact_incremental(
@@ -362,7 +408,9 @@ impl CommandList {
                 tex_cache,
                 &mut stage.tokens[..uav_len],
                 &mut stage.slot_keys[..uav_len],
+                &mut stage.run_snaps[..uav_runs],
                 can_reuse_keys,
+                can_skip_runs,
             )
         } else {
             Some(crate::metal::pipeline::CompactIncrementalOutcome {
@@ -383,7 +431,9 @@ impl CommandList {
                     tex_cache,
                     &mut stage.tokens[uav_len..],
                     &mut stage.slot_keys[uav_len..],
+                    &mut stage.run_snaps[uav_runs..],
                     can_reuse_keys,
+                    can_skip_runs,
                 )
             } else {
                 Some(crate::metal::pipeline::CompactIncrementalOutcome {
@@ -406,6 +456,12 @@ impl CommandList {
                     stage.tex_gen = tex_gen;
                     stage.used_buf = used_buf;
                     stage.used_tex = used_tex;
+                    stage.root_bind_gen = root.bind_gen;
+                    stage.params_tracked = tracked.capture_u64s(root, &mut stage.param_vals);
+                    stage.desc_layout_gen = cur_layout_gen;
+                    stage.uav_run_end = uav_runs;
+                    stage.run_snaps_valid = true;
+                    stage.fast_gen_valid = true;
                     return;
                 }
 
@@ -468,6 +524,12 @@ impl CommandList {
                 stage.tex_gen = tex_gen;
                 stage.used_buf = used_buf;
                 stage.used_tex = used_tex;
+                stage.root_bind_gen = root.bind_gen;
+                stage.params_tracked = tracked.capture_u64s(root, &mut stage.param_vals);
+                stage.desc_layout_gen = cur_layout_gen;
+                stage.uav_run_end = uav_runs;
+                stage.run_snaps_valid = true;
+                stage.fast_gen_valid = true;
                 stage.bump_exact_gen_if_changed(prev_exact);
                 stage.bump_uav_gen_if_changed(prev_uav);
                 return;
@@ -646,6 +708,17 @@ impl CommandList {
             stage.tex_gen = r_tg;
             stage.used_buf = reg_used_buf;
             stage.used_tex = reg_used_tex;
+            if stage.valid {
+                stage.root_bind_gen = root.bind_gen;
+                stage.params_tracked = tracked.capture_u64s(root, &mut stage.param_vals);
+                stage.desc_layout_gen = cur_layout_gen;
+                stage.uav_run_end = uav_runs;
+                stage.run_snaps_valid = true;
+                stage.fast_gen_valid = true;
+            } else {
+                stage.run_snaps_valid = false;
+                stage.fast_gen_valid = false;
+            }
         }
 
         stage.bump_exact_gen_if_changed(prev_exact);
@@ -974,6 +1047,8 @@ impl CommandList {
                     cache.ps.tokens.clear();
                     cache.ps.slot_keys.clear();
                     cache.ps.slot_keys_valid = false;
+                    cache.ps.fast_gen_valid = false;
+                    cache.ps.run_snaps_valid = false;
                 }
             }
         }
@@ -2142,6 +2217,8 @@ mod tests {
         // leaves `keys_changed == false` -> switching resource sets `keys_changed == true`.
         let mut inc_toks = vec![0u64; plan_ctr.total_tokens_compact];
         let mut inc_keys = vec![0usize; plan_ctr.total_tokens_compact];
+        let mut inc_runs =
+            vec![crate::metal::pipeline::TableRunSnap::ZERO; plan_ctr.table_run_count];
         let r0 = plan_ctr
             .extract_and_resolve_compact_incremental(
                 &root,
@@ -2152,6 +2229,8 @@ mod tests {
                 &mut tex_a,
                 &mut inc_toks,
                 &mut inc_keys,
+                &mut inc_runs,
+                false,
                 false,
             )
             .expect("cold incremental resolve must succeed");
@@ -2173,7 +2252,9 @@ mod tests {
                 &mut tex_a,
                 &mut inc_toks,
                 &mut inc_keys,
+                &mut inc_runs,
                 true,
+                false,
             )
             .expect("warm incremental resolve must succeed");
         assert!(r1.all_lockfree && !r1.keys_changed && r1.used_buf && r1.used_tex);
@@ -2193,7 +2274,9 @@ mod tests {
                 &mut tex_a,
                 &mut inc_toks,
                 &mut inc_keys,
+                &mut inc_runs,
                 true,
+                false,
             )
             .expect("changed-resource incremental resolve must succeed");
         assert!(r2.all_lockfree && r2.keys_changed && r2.used_buf && r2.used_tex);
@@ -2387,5 +2470,215 @@ mod tests {
         assert_ne!(cache.vs.exact_gen, vs_g1, "different resolved resource must bump vs.exact_gen");
         assert_eq!(cache.ia.exact_gen, ia_g1);
         assert_eq!(cache.ps.exact_gen, ps_g1);
+    }
+
+    #[test]
+    fn gfx_stage_fast_gen_path_skips_heap_reads_and_invalidates_on_stripe_or_param_change() {
+        use crate::metal::cmdlist::state::GfxBindCache;
+        use crate::metal::descriptor::{
+            bump_desc_heap_gen, bump_desc_heap_range, heap_kind, DescriptorHeap,
+            RESOURCE_DESCRIPTOR_SIZE,
+        };
+        use crate::metal::pipeline::StageSlotPlans;
+        use crate::metal::resource::{res_buf_gen, res_tex_gen, Resource};
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        if crate::metal::device().is_none() {
+            return;
+        }
+        let mk_buf = |size: u64| {
+            let mut hp = HeapProperties::default();
+            hp.Type = heap_type::UPLOAD;
+            Resource::new_committed(
+                &ResourceDesc {
+                    Dimension: dim::BUFFER,
+                    Width: size,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleCount: 1,
+                    Layout: 1,
+                    ..Default::default()
+                },
+                &hp,
+                objc2_metal::MTLTextureUsage::empty(),
+                "fast_gen_test_buf",
+            )
+            .unwrap()
+        };
+        let buf_a = mk_buf(4096);
+        let buf_b = mk_buf(4096);
+        let vs_cbv = mk_buf(4096);
+        buf_a.register_ptr();
+        buf_b.register_ptr();
+        vs_cbv.register_ptr();
+        let key_a = &buf_a as *const Resource as usize;
+        let key_b = &buf_b as *const Resource as usize;
+
+        let cpu_only = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 16, false, "fg_cpu_only").unwrap();
+        let sv = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 8192, true, "fg_sv_heap").unwrap();
+        let sv_bytes = (sv.count as u64) * (RESOURCE_DESCRIPTOR_SIZE as u64);
+        let heap0 = Some((sv.gpu_base, sv_bytes, sv.cpu_base));
+
+        // Slot 0 = buf_a, Slot 1 = buf_b.
+        unsafe {
+            let p0 = sv.cpu_base as *mut u64;
+            p0.write_unaligned(buf_a.gpu_va);
+            p0.add(1).write_unaligned(0);
+            p0.add(2).write_unaligned(4096);
+            let p1 = (sv.cpu_base + RESOURCE_DESCRIPTOR_SIZE as usize) as *mut u64;
+            p1.write_unaligned(buf_b.gpu_va);
+            p1.add(1).write_unaligned(0);
+            p1.add(2).write_unaligned(4096);
+        }
+        bump_desc_heap_range(sv.cpu_base, 2 * RESOURCE_DESCRIPTOR_SIZE as usize);
+
+        let rs = make_rs_a();
+        let mut root = RootState::default();
+        root.set_root_signature(rs).unwrap();
+        root.set_descriptor(0, vs_cbv.gpu_va).unwrap();
+        root.set_table(1, sv.gpu_base).unwrap();
+
+        let ps_acc = ComputeAccess {
+            uav_slots: Some(Vec::new()),
+            read_slots: Some(vec![ComputeBind::TableEntry { param: 1, byte_offset: 0 }]),
+            bounded_read_slots: vec![ComputeBind::TableEntry { param: 1, byte_offset: 0 }],
+            unbounded_srv_classes: 0,
+            uav_classes: 0,
+            read_classes: READS_BUF,
+            uav_srv_classes: 0,
+            heap_indexed_or_unknown: false,
+            touches_textures: false,
+            msc_refined: true,
+            msc_exact_classes: READS_BUF,
+        };
+        let ps_plans = StageSlotPlans::from_access(&ps_acc);
+        let mut cache = GfxBindCache::default();
+        let mut va_cache = BufVaCache::new();
+        let mut tex_cache = TexIdCache::new();
+        let mut scratch = Vec::new();
+        let bg = res_buf_gen();
+        let tg = res_tex_gen();
+
+        // 1) Cold populate PS stage -> caches `buf_a` and arms `fast_gen_valid`.
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            7, &ps_acc, &ps_plans, false, &root, heap0, sv.gpu_base, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.ps.exact, vec![key_a]);
+        assert!(cache.ps.fast_gen_valid);
+        assert!(cache.ps.run_snaps_valid);
+        assert_eq!(cache.ps.run_snaps.len(), 1);
+        assert_ne!(cache.ps.run_snaps[0].stripe_mask, 0);
+        let g1 = cache.ps.exact_gen;
+
+        // 2) Unrelated VS param change + CPU-only heap write + distant (+128 KiB) shader-visible
+        //    stripe write must ALL hit the O(1) fast path WITHOUT reading `heap0` (proven by
+        //    passing `heap0 = None`, which would fail extraction if the slow path ran).
+        root.set_descriptor(0, vs_cbv.gpu_va + 256).unwrap();
+        bump_desc_heap_range(cpu_only.cpu_base, RESOURCE_DESCRIPTOR_SIZE as usize);
+        bump_desc_heap_range(sv.cpu_base + 128 * 1024, RESOURCE_DESCRIPTOR_SIZE as usize);
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            7, &ps_acc, &ps_plans, false, &root, None, sv.gpu_base, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.ps.exact, vec![key_a]);
+        assert_eq!(cache.ps.exact_gen, g1);
+        assert!(!cache.ps.slot_failed);
+        assert_eq!(cache.ps.root_bind_gen, root.bind_gen);
+
+        // 3) Overwriting slot 0 in `sv` and calling `bump_desc_heap_range` MUST invalidate
+        //    the fast path and resolve `buf_b`.
+        unsafe {
+            (sv.cpu_base as *mut u64).write_unaligned(buf_b.gpu_va);
+        }
+        bump_desc_heap_range(sv.cpu_base, RESOURCE_DESCRIPTOR_SIZE as usize);
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            7, &ps_acc, &ps_plans, false, &root, heap0, sv.gpu_base, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.ps.exact, vec![key_b]);
+        assert_ne!(cache.ps.exact_gen, g1);
+        let g2 = cache.ps.exact_gen;
+
+        // 4) Global `bump_desc_heap_gen()` (layout gen) MUST invalidate the fast path.
+        unsafe {
+            (sv.cpu_base as *mut u64).write_unaligned(buf_a.gpu_va);
+        }
+        bump_desc_heap_gen();
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            7, &ps_acc, &ps_plans, false, &root, heap0, sv.gpu_base, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.ps.exact, vec![key_a]);
+        assert_ne!(cache.ps.exact_gen, g2);
+        let g3 = cache.ps.exact_gen;
+
+        // 5) Changing the stage's referenced root table (param 1 -> slot 1 = buf_b) MUST invalidate.
+        root.set_table(1, sv.gpu_base + RESOURCE_DESCRIPTOR_SIZE as u64).unwrap();
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            7, &ps_acc, &ps_plans, false, &root, heap0, sv.gpu_base, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.ps.exact, vec![key_b]);
+        assert_ne!(cache.ps.exact_gen, g3);
+
+        // 6) Mixed stage (RootVa param 0 + TableRun param 1): changing ONLY RootVa param 0
+        //    forces `extract_and_resolve_compact_incremental`, which must still skip reading
+        //    `heap0` for the unchanged `TableRun` (proven by passing `heap0 = None`).
+        let vs_cbv_key = &vs_cbv as *const Resource as usize;
+        let mixed_acc = ComputeAccess {
+            uav_slots: Some(Vec::new()),
+            read_slots: Some(vec![
+                ComputeBind::RootVa { param: 0 },
+                ComputeBind::TableEntry { param: 1, byte_offset: 0 },
+            ]),
+            bounded_read_slots: vec![
+                ComputeBind::RootVa { param: 0 },
+                ComputeBind::TableEntry { param: 1, byte_offset: 0 },
+            ],
+            unbounded_srv_classes: 0,
+            uav_classes: 0,
+            read_classes: READS_BUF,
+            uav_srv_classes: 0,
+            heap_indexed_or_unknown: false,
+            touches_textures: false,
+            msc_refined: true,
+            msc_exact_classes: READS_BUF,
+        };
+        let mixed_plans = StageSlotPlans::from_access(&mixed_acc);
+        root.set_descriptor(0, vs_cbv.gpu_va).unwrap();
+        root.set_table(1, sv.gpu_base).unwrap();
+        // Cold populate (slot_keys populated via lock-free path on second pass or warm va_cache).
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.vs, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            9, &mixed_acc, &mixed_plans, false, &root, heap0, sv.gpu_base, bg, tg, true, false, false,
+        );
+        // Trigger one warm lock-free resolve so `slot_keys_valid == true` and `va_cache` is warm.
+        root.set_descriptor(0, vs_cbv.gpu_va + 64).unwrap();
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.vs, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            9, &mixed_acc, &mixed_plans, false, &root, heap0, sv.gpu_base, bg, tg, true, false, false,
+        );
+        assert!(cache.vs.slot_keys_valid && cache.vs.run_snaps_valid);
+        assert_eq!(cache.vs.exact, vec![vs_cbv_key, key_a]);
+
+        // Now switch RootVa param 0 to `buf_b` (already warm in `va_cache`) with `heap0 = None`:
+        // RootVa resolves `key_b`, while unchanged TableRun param 1 skips `heap0` in O(1)!
+        root.set_descriptor(0, buf_b.gpu_va).unwrap();
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.vs, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            9, &mixed_acc, &mixed_plans, false, &root, None, sv.gpu_base, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.vs.exact, vec![key_b, key_a]);
+        assert!(!cache.vs.slot_failed);
     }
 }

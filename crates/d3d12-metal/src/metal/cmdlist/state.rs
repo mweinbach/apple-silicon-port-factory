@@ -1009,6 +1009,18 @@ pub(super) struct StageBindCache {
     /// Unchanged tokens reuse their resolved key with zero `BufVaCache`/`TexIdCache` lookups.
     pub(super) slot_keys: Vec<usize>,
     pub(super) slot_keys_valid: bool,
+    /// True when `root_bind_gen` / `param_vals` / `run_snaps` snapshot is valid for O(1)
+    /// short-circuiting `resolve_gfx_stage_cached` without re-reading `heap0`.
+    pub(super) fast_gen_valid: bool,
+    pub(super) root_bind_gen: u64,
+    pub(super) params_tracked: bool,
+    pub(super) param_vals: [u64; crate::metal::pipeline::MAX_STAGE_TRACKED_PARAMS],
+    pub(super) desc_layout_gen: u64,
+    /// Per-`TableRun` GPU base + 64 KiB stripe snapshot (`uav` runs followed by
+    /// `bounded_read` runs) enabling both stage-level and per-run O(1) skips.
+    pub(super) run_snaps: Vec<crate::metal::pipeline::TableRunSnap>,
+    pub(super) run_snaps_valid: bool,
+    pub(super) uav_run_end: usize,
     pub(super) unb: u8,
     pub(super) slot_failed: bool,
     pub(super) uav_unb: bool,
@@ -1096,8 +1108,12 @@ impl GfxBindCache {
     pub(super) fn invalidate(&mut self) {
         self.vs.valid = false;
         self.vs.slot_keys_valid = false;
+        self.vs.fast_gen_valid = false;
+        self.vs.run_snaps_valid = false;
         self.ps.valid = false;
         self.ps.slot_keys_valid = false;
+        self.ps.fast_gen_valid = false;
+        self.ps.run_snaps_valid = false;
         self.ia.valid = false;
     }
 

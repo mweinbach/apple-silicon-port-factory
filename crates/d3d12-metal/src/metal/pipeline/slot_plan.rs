@@ -106,11 +106,124 @@ pub(crate) enum SlotOp {
     },
 }
 
+/// Maximum deduplicated root parameters snapshotted inline per graphics stage
+/// for O(1) bind-cache validation without re-reading write-combined `heap0`.
+pub(crate) const MAX_STAGE_TRACKED_PARAMS: usize = 8;
+
+/// Precompiled set of unique root parameters referenced by a stage's active
+/// [`SlotPlan`]s (`uav`, `bounded_read`, or both).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TrackedRootParams {
+    pub(crate) params: [u16; MAX_STAGE_TRACKED_PARAMS],
+    pub(crate) len: u8,
+    pub(crate) overflow: bool,
+    pub(crate) has_table_ops: bool,
+}
+
+impl TrackedRootParams {
+    fn from_plans(a: Option<&SlotPlan>, b: Option<&SlotPlan>) -> Self {
+        let mut out = Self::default();
+        for plan in [a, b].into_iter().flatten() {
+            if !plan.valid {
+                out.overflow = true;
+            }
+            if plan.has_table_ops {
+                out.has_table_ops = true;
+            }
+            for &op in &plan.ops {
+                let p = match op {
+                    SlotOp::RootVa { param } | SlotOp::TableRun { param, .. } => param,
+                };
+                if out.overflow {
+                    continue;
+                }
+                let n = out.len as usize;
+                if out.params[..n].contains(&p) {
+                    continue;
+                }
+                if n < MAX_STAGE_TRACKED_PARAMS {
+                    out.params[n] = p;
+                    out.len += 1;
+                } else {
+                    out.overflow = true;
+                }
+            }
+        }
+        out
+    }
+
+    /// Snapshot current `root.param_u64(p)` values into `dst`. Returns `false` if
+    /// more than [`MAX_STAGE_TRACKED_PARAMS`] parameters are referenced or any
+    /// referenced parameter is unavailable in `root`.
+    #[inline]
+    pub(crate) fn capture_u64s(
+        &self,
+        root: &RootState,
+        dst: &mut [u64; MAX_STAGE_TRACKED_PARAMS],
+    ) -> bool {
+        if self.overflow {
+            return false;
+        }
+        let n = self.len as usize;
+        for k in 0..n {
+            let Some(v) = root.param_u64(self.params[k] as usize) else {
+                return false;
+            };
+            dst[k] = v;
+        }
+        true
+    }
+
+    /// Check whether every root parameter referenced by this stage still holds the
+    /// exact same 64-bit value as `expected`.
+    #[inline]
+    pub(crate) fn matches_u64s(
+        &self,
+        root: &RootState,
+        expected: &[u64; MAX_STAGE_TRACKED_PARAMS],
+    ) -> bool {
+        if self.overflow {
+            return false;
+        }
+        let n = self.len as usize;
+        for k in 0..n {
+            if root.param_u64(self.params[k] as usize) != Some(expected[k]) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Per-`TableRun` cached GPU base + descriptor-heap stripe snapshot for O(1)
+/// skipping of unchanged descriptor tables inside [`SlotPlan::extract_and_resolve_compact_incremental`]
+/// and stage-level fast-path validation.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct TableRunSnap {
+    pub(crate) base_gpu: u64,
+    pub(crate) stripe_mask: u64,
+    pub(crate) stripe_sum: u64,
+    pub(crate) used_buf: bool,
+    pub(crate) used_tex: bool,
+}
+
+impl TableRunSnap {
+    pub(crate) const ZERO: Self = Self {
+        base_gpu: 0,
+        stripe_mask: 0,
+        stripe_sum: 0,
+        used_buf: false,
+        used_tex: false,
+    };
+}
+
 /// Precompiled slot-lookup plan for one stage slot list (`uav_slots`, `read_slots`,
 /// or `bounded_read_slots`).
 #[derive(Clone)]
 pub(crate) struct SlotPlan {
     pub(crate) valid: bool,
+    pub(crate) has_table_ops: bool,
+    pub(crate) table_run_count: usize,
     /// Full token count (1 `u64` per `RootVa`, 3 `u64`s per `TableEntry`, including
     /// byte-length metadata needed for buffer sub-range spans).
     pub(crate) total_tokens: usize,
@@ -133,6 +246,8 @@ impl SlotPlan {
     pub(crate) const fn empty() -> Self {
         Self {
             valid: true,
+            has_table_ops: false,
+            table_run_count: 0,
             total_tokens: 0,
             total_tokens_compact: 0,
             ops: Vec::new(),
@@ -154,6 +269,8 @@ impl SlotPlan {
         self.total_tokens = 0;
         self.total_tokens_compact = 0;
         self.valid = true;
+        self.has_table_ops = false;
+        self.table_run_count = 0;
         for &slot in slots {
             match slot {
                 ComputeBind::RootVa { param } => {
@@ -162,6 +279,7 @@ impl SlotPlan {
                     self.total_tokens_compact += 1;
                 }
                 ComputeBind::TableEntry { param, byte_offset } => {
+                    self.has_table_ops = true;
                     let Some(end_off) = byte_offset.checked_add(24) else {
                         self.valid = false;
                         return;
@@ -193,6 +311,7 @@ impl SlotPlan {
                         off_start,
                         off_len: 1,
                     });
+                    self.table_run_count += 1;
                     self.total_tokens += 3;
                     self.total_tokens_compact += 2;
                 }
@@ -201,10 +320,14 @@ impl SlotPlan {
     }
 
     /// Single-pass fused compact match + incremental lock-free resolution for
-    /// `spans == None` (graphics VS/PS).
+    /// `spans == None` (graphics VS/PS), with per-`TableRun` O(1) skipping when
+    /// `can_skip_runs` is true and a run's root handle + 64 KiB descriptor stripes
+    /// are unchanged.
     ///
-    /// `tokens` and `slot_keys` must both have length `self.total_tokens_compact`.
+    /// `tokens` and `slot_keys` must both have length `self.total_tokens_compact`,
+    /// and `run_snaps` must have length `self.table_run_count`.
     /// When `can_reuse_keys == true`:
+    /// - unchanged `TableRun`s skip ALL descriptor-heap reads via `run_snaps`;
     /// - unchanged descriptor tokens skip `va_cache` / `tex_cache` lookups entirely;
     /// - changed buffer VAs that resolve to the SAME mega-buffer key leave
     ///   `keys_changed == false`, skipping `stage.exact` rebuilds and encoder re-commits.
@@ -225,10 +348,16 @@ impl SlotPlan {
         tex_cache: &mut TexIdCache,
         tokens: &mut [u64],
         slot_keys: &mut [usize],
+        run_snaps: &mut [TableRunSnap],
         can_reuse_keys: bool,
+        can_skip_runs: bool,
     ) -> Option<CompactIncrementalOutcome> {
         let len = self.total_tokens_compact;
-        if !self.valid || tokens.len() != len || slot_keys.len() != len {
+        if !self.valid
+            || tokens.len() != len
+            || slot_keys.len() != len
+            || run_snaps.len() != self.table_run_count
+        {
             return None;
         }
         let mut all_lockfree = true;
@@ -236,6 +365,7 @@ impl SlotPlan {
         let mut any_buf_or = 0u64;
         let mut any_tex_or = 0u64;
         let mut pos = 0usize;
+        let mut run_idx = 0usize;
         for &op in &self.ops {
             match op {
                 SlotOp::RootVa { param } => {
@@ -270,18 +400,38 @@ impl SlotPlan {
                     off_start,
                     off_len,
                 } => {
+                    let run_slot = &mut run_snaps[run_idx];
+                    run_idx += 1;
                     let base_gpu = root.param_u64(param as usize)?;
                     let n = off_len as usize;
                     let words = n * 2;
                     if base_gpu == 0 {
-                        for i in pos..pos + words {
-                            if !can_reuse_keys || tokens[i] != 0 {
-                                tokens[i] = 0;
-                                if slot_keys[i] != 0 {
-                                    slot_keys[i] = 0;
-                                    keys_changed = true;
+                        if !(can_skip_runs && run_slot.base_gpu == 0 && run_slot.stripe_mask == 0) {
+                            for i in pos..pos + words {
+                                if !can_reuse_keys || tokens[i] != 0 {
+                                    tokens[i] = 0;
+                                    if slot_keys[i] != 0 {
+                                        slot_keys[i] = 0;
+                                        keys_changed = true;
+                                    }
                                 }
                             }
+                        }
+                        *run_slot = TableRunSnap::ZERO;
+                        pos += words;
+                        continue;
+                    }
+                    if can_skip_runs
+                        && run_slot.base_gpu == base_gpu
+                        && run_slot.stripe_mask != 0
+                        && crate::metal::descriptor::desc_stripe_sum(run_slot.stripe_mask)
+                            == run_slot.stripe_sum
+                    {
+                        if run_slot.used_buf {
+                            any_buf_or |= 1;
+                        }
+                        if run_slot.used_tex {
+                            any_tex_or |= 1;
                         }
                         pos += words;
                         continue;
@@ -294,6 +444,14 @@ impl SlotPlan {
                         return None;
                     }
                     let base_lo_cpu = hcpu + (lo_gpu - hbase) as usize;
+                    // Acquire-load stripe generations BEFORE reading `heap0` descriptors.
+                    let run_mask = crate::metal::descriptor::cpu_range_stripe_mask(
+                        base_lo_cpu,
+                        (hi_gpu - lo_gpu) as usize,
+                    );
+                    let run_sum = crate::metal::descriptor::desc_stripe_sum(run_mask);
+                    let mut run_buf_or = 0u64;
+                    let mut run_tex_or = 0u64;
                     let offs = &self.offsets[off_start as usize..off_start as usize + n];
                     // SAFETY: `tokens.len() == slot_keys.len() == self.total_tokens_compact`
                     // guarantees `pos + words <= len`, and `lo_gpu >= hbase && hi_gpu <= h_end`
@@ -309,8 +467,8 @@ impl SlotPlan {
                                 if gpu_va != 0 && tex_id != 0 && (p.add(2).read_unaligned() >> 63) != 0 {
                                     tex_id = 0;
                                 }
-                                any_buf_or |= gpu_va;
-                                any_tex_or |= tex_id;
+                                run_buf_or |= gpu_va;
+                                run_tex_or |= tex_id;
                                 // Fast single-branch skip for unchanged descriptor slots (zero
                                 // cache lookups, zero writes).
                                 let old_va = *tok_ptr;
@@ -364,8 +522,8 @@ impl SlotPlan {
                                 if gpu_va != 0 && tex_id != 0 && (p.add(2).read_unaligned() >> 63) != 0 {
                                     tex_id = 0;
                                 }
-                                any_buf_or |= gpu_va;
-                                any_tex_or |= tex_id;
+                                run_buf_or |= gpu_va;
+                                run_tex_or |= tex_id;
                                 *tok_ptr = gpu_va;
                                 *tok_ptr.add(1) = tex_id;
                                 if all_lockfree {
@@ -393,6 +551,15 @@ impl SlotPlan {
                             }
                         }
                     }
+                    any_buf_or |= run_buf_or;
+                    any_tex_or |= run_tex_or;
+                    *run_slot = TableRunSnap {
+                        base_gpu,
+                        stripe_mask: run_mask,
+                        stripe_sum: run_sum,
+                        used_buf: run_buf_or != 0,
+                        used_tex: run_tex_or != 0,
+                    };
                     pos += words;
                 }
             }
@@ -1072,6 +1239,9 @@ pub(crate) struct StageSlotPlans {
     pub(crate) uav: SlotPlan,
     pub(crate) read: SlotPlan,
     pub(crate) bounded_read: SlotPlan,
+    gfx_uav_params: TrackedRootParams,
+    gfx_read_params: TrackedRootParams,
+    gfx_both_params: TrackedRootParams,
     #[cfg(test)]
     src_uav: Option<Vec<ComputeBind>>,
     #[cfg(test)]
@@ -1099,16 +1269,35 @@ impl StageSlotPlans {
         } else {
             SlotPlan::compile(&acc.bounded_read_slots)
         };
+        let gfx_uav_params = TrackedRootParams::from_plans(Some(&uav), None);
+        let gfx_read_params = TrackedRootParams::from_plans(Some(&bounded_read), None);
+        let gfx_both_params = TrackedRootParams::from_plans(Some(&uav), Some(&bounded_read));
         Self {
             uav,
             read,
             bounded_read,
+            gfx_uav_params,
+            gfx_read_params,
+            gfx_both_params,
             #[cfg(test)]
             src_uav: acc.uav_slots.clone(),
             #[cfg(test)]
             src_read: acc.read_slots.clone(),
             #[cfg(test)]
             src_bounded: acc.bounded_read_slots.clone(),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn gfx_tracked_params(
+        &self,
+        need_uav: bool,
+        need_read: bool,
+    ) -> &TrackedRootParams {
+        match (need_uav, need_read) {
+            (true, true) => &self.gfx_both_params,
+            (true, false) => &self.gfx_uav_params,
+            _ => &self.gfx_read_params,
         }
     }
 

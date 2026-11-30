@@ -51,7 +51,7 @@ pub use opts::{
 pub(crate) use reflection::ShaderStageSummary;
 pub(crate) use slot_plan::{
     dedup_keys_into, next_pso_uid, slot_bloom_bit, CompactIncrementalOutcome, PlansRef, SlotPlan,
-    StageSlotPlans,
+    StageSlotPlans, TableRunSnap, MAX_STAGE_TRACKED_PARAMS,
 };
 pub use reflection::{
     metallib_res_desc_heap_unused, msc_resource_usages, msc_stage_may_read_cbv_from_reflection,

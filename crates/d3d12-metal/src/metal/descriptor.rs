@@ -33,17 +33,19 @@ pub fn descriptor_size(kind: u32) -> Option<u32> {
     }
 }
 
-/// `PORT_DESC_HEAP_CACHED=1` / `AW2_DESC_HEAP_CACHED=1`: shader-visible heaps use
-/// the default (cached) CPU mode instead of write-combined (A/B knob; shared storage
-/// is CPU/GPU coherent on Apple silicon either way, and CPU reads of write-combined
-/// memory are uncached).
+/// `PORT_DESC_HEAP_CACHED` (legacy alias `AW2_DESC_HEAP_CACHED`, default **on**, `=0` disables):
+/// allocate shader-visible descriptor heaps with `CPUCacheModeDefaultCache` instead of
+/// `CPUCacheModeWriteCombined`. Shared storage is hardware CPU/GPU coherent on Apple silicon
+/// either way, and `CPUCacheModeWriteCombined` forces uncached DRAM loads on every CPU
+/// descriptor-table read during draw/dispatch exact-barrier resolution.
+fn heap_cpu_cached_from_env() -> bool {
+    super::env_canonical_or_alias("PORT_DESC_HEAP_CACHED", "AW2_DESC_HEAP_CACHED")
+        .is_none_or(|v| super::parse_bool_knob(&v))
+}
+
 fn heap_cpu_cached() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("PORT_DESC_HEAP_CACHED")
-            .or_else(|_| std::env::var("AW2_DESC_HEAP_CACHED"))
-            .is_ok_and(|v| v == "1")
-    })
+    *ON.get_or_init(heap_cpu_cached_from_env)
 }
 
 enum Storage {
@@ -66,22 +68,173 @@ pub struct DescriptorHeap {
 unsafe impl Send for DescriptorHeap {}
 unsafe impl Sync for DescriptorHeap {}
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 static DESC_HEAP_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// 64 KiB stripe granularity (~2,730 descriptors/stripe) for lock-free per-region
+/// shader-visible CBV/SRV/UAV descriptor-heap generation tracking.
+const DESC_STRIPE_SHIFT: u32 = 16;
+const DESC_NUM_STRIPES: usize = 64;
+const FAST_SHADERVIS_SLOTS: usize = 4;
+
+/// 128-byte aligned atomic generation counter (one per Apple Silicon cache line)
+/// so concurrent worker writes to distinct 64 KiB slices of a shader-visible heap
+/// never false-share or invalidate unrelated draws on `d3d12-metal-cs`.
+#[repr(align(128))]
+struct AlignedAtomicU64(AtomicU64);
+
+static DESC_STRIPES: [AlignedAtomicU64; DESC_NUM_STRIPES] =
+    [const { AlignedAtomicU64(AtomicU64::new(1)) }; DESC_NUM_STRIPES];
+static DESC_LAYOUT_GEN: AlignedAtomicU64 = AlignedAtomicU64(AtomicU64::new(1));
+
+/// Lock-free seqlock snapshot of live shader-visible `CBV_SRV_UAV` heap CPU ranges
+/// (updated only on heap creation/drop under `live_heaps().write()`).
+struct ShaderVisRanges {
+    seq: AtomicU64,
+    count: AtomicUsize,
+    lo: [AtomicUsize; FAST_SHADERVIS_SLOTS],
+    hi: [AtomicUsize; FAST_SHADERVIS_SLOTS],
+}
+
+static SHADERVIS_RANGES: ShaderVisRanges = ShaderVisRanges {
+    seq: AtomicU64::new(0),
+    count: AtomicUsize::new(0),
+    lo: [const { AtomicUsize::new(0) }; FAST_SHADERVIS_SLOTS],
+    hi: [const { AtomicUsize::new(0) }; FAST_SHADERVIS_SLOTS],
+};
+
+fn sync_shader_vis_ranges(hs: &[LiveHeap]) {
+    let s = SHADERVIS_RANGES.seq.load(Ordering::Relaxed);
+    SHADERVIS_RANGES.seq.store(s.wrapping_add(1), Ordering::Release);
+    let n = hs.len();
+    for (k, h) in hs.iter().take(FAST_SHADERVIS_SLOTS).enumerate() {
+        SHADERVIS_RANGES.lo[k].store(h.cpu_base, Ordering::Relaxed);
+        SHADERVIS_RANGES.hi[k]
+            .store(h.cpu_base.saturating_add(h.byte_len as usize), Ordering::Relaxed);
+    }
+    SHADERVIS_RANGES.count.store(n, Ordering::Relaxed);
+    SHADERVIS_RANGES.seq.store(s.wrapping_add(2), Ordering::Release);
+}
+
+/// Lock-free check whether `[cpu_addr, cpu_addr + byte_len)` overlaps any live
+/// shader-visible `CBV_SRV_UAV` descriptor heap. Returns `true` conservatively if
+/// a heap create/drop is concurrently updating the range snapshot.
+#[inline]
+fn overlaps_shader_visible_cbv_srv_uav(cpu_addr: usize, byte_len: usize) -> bool {
+    let end = cpu_addr.saturating_add(byte_len);
+    let s1 = SHADERVIS_RANGES.seq.load(Ordering::Acquire);
+    if (s1 & 1) != 0 {
+        return true;
+    }
+    let n = SHADERVIS_RANGES.count.load(Ordering::Relaxed);
+    if n == 0 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        return SHADERVIS_RANGES.seq.load(Ordering::Relaxed) != s1;
+    }
+    if n > FAST_SHADERVIS_SLOTS {
+        let hs = live_heaps().read().unwrap();
+        return hs.iter().any(|h| {
+            let h_end = h.cpu_base.saturating_add(h.byte_len as usize);
+            end > h.cpu_base && cpu_addr < h_end
+        });
+    }
+    for k in 0..n {
+        let lo = SHADERVIS_RANGES.lo[k].load(Ordering::Relaxed);
+        let hi = SHADERVIS_RANGES.hi[k].load(Ordering::Relaxed);
+        if end > lo && cpu_addr < hi {
+            return true;
+        }
+    }
+    std::sync::atomic::fence(Ordering::Acquire);
+    SHADERVIS_RANGES.seq.load(Ordering::Relaxed) != s1
+}
 
 #[inline]
 pub(crate) fn desc_heap_gen() -> u64 {
     DESC_HEAP_GEN.load(Ordering::Acquire)
 }
 
-/// Publish completed descriptor writes to the compute binding cache. Unit tests
-/// enable the cache per command list independently of the process-wide switch.
+#[inline(always)]
+pub(crate) fn desc_layout_gen() -> u64 {
+    DESC_LAYOUT_GEN.0.load(Ordering::Acquire)
+}
+
+/// 64-bit bitmask of 64 KiB stripes covered by `[cpu_addr, cpu_addr + byte_len)`.
+#[inline(always)]
+pub(crate) fn cpu_range_stripe_mask(cpu_addr: usize, byte_len: usize) -> u64 {
+    if byte_len == 0 {
+        return 0;
+    }
+    let s0 = cpu_addr >> DESC_STRIPE_SHIFT;
+    let s1 = cpu_addr.saturating_add(byte_len - 1) >> DESC_STRIPE_SHIFT;
+    if s0 == s1 {
+        return 1u64 << (s0 & (DESC_NUM_STRIPES - 1));
+    }
+    if s1.saturating_sub(s0) >= DESC_NUM_STRIPES {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    for s in s0..=s1 {
+        mask |= 1u64 << (s & (DESC_NUM_STRIPES - 1));
+    }
+    mask
+}
+
+/// Sum of monotonic stripe generation counters for every bit set in `mask` (`Acquire`).
+/// Because every stripe counter only increments, the sum matches an earlier snapshot
+/// iff every stripe in `mask` is unchanged.
+#[inline(always)]
+pub(crate) fn desc_stripe_sum(mut mask: u64) -> u64 {
+    let mut sum = 0u64;
+    while mask != 0 {
+        let bit = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        sum = sum.wrapping_add(DESC_STRIPES[bit].0.load(Ordering::Acquire));
+    }
+    sum
+}
+
+/// Publish completed descriptor writes globally (invalidating all cached descriptor
+/// table stripes, used by heap create/drop, D3D11/replay callers, and unit tests).
 #[inline]
 pub fn bump_desc_heap_gen() {
+    DESC_LAYOUT_GEN.0.fetch_add(1, Ordering::Release);
     if cfg!(test) || super::cmdlist::opt_cs_bind_intra_safe_env() {
         DESC_HEAP_GEN.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Publish completed CBV/SRV/UAV descriptor writes to `[cpu_addr, cpu_addr + byte_len)`.
+///
+/// CPU-only staging heaps skip atomic writes completely via [`overlaps_shader_visible_cbv_srv_uav`];
+/// writes into a shader-visible `CBV_SRV_UAV` heap bump only the 128-byte-aligned 64 KiB
+/// stripe(s) covering the written range.
+#[inline]
+pub fn bump_desc_heap_range(cpu_addr: usize, byte_len: usize) {
+    if cfg!(test) || super::cmdlist::opt_cs_bind_intra_safe_env() {
+        DESC_HEAP_GEN.fetch_add(1, Ordering::Release);
+    }
+    if cpu_addr == 0 || byte_len == 0 || !overlaps_shader_visible_cbv_srv_uav(cpu_addr, byte_len) {
+        return;
+    }
+    let s0 = cpu_addr >> DESC_STRIPE_SHIFT;
+    let s1 = cpu_addr.saturating_add(byte_len - 1) >> DESC_STRIPE_SHIFT;
+    if s0 == s1 {
+        DESC_STRIPES[s0 & (DESC_NUM_STRIPES - 1)]
+            .0
+            .fetch_add(1, Ordering::Release);
+        return;
+    }
+    if s1.saturating_sub(s0) >= DESC_NUM_STRIPES {
+        DESC_LAYOUT_GEN.0.fetch_add(1, Ordering::Release);
+        return;
+    }
+    for s in s0..=s1 {
+        DESC_STRIPES[s & (DESC_NUM_STRIPES - 1)]
+            .0
+            .fetch_add(1, Ordering::Release);
     }
 }
 
@@ -130,7 +283,10 @@ impl DescriptorHeap {
             let cpu = b.contents().as_ptr() as usize;
             let gpu = b.gpuAddress();
             if kind == heap_kind::CBV_SRV_UAV {
-                live_heaps().write().unwrap().push(LiveHeap { gpu_base: gpu, byte_len: bytes as u64, cpu_base: cpu });
+                let mut hs = live_heaps().write().unwrap();
+                hs.push(LiveHeap { gpu_base: gpu, byte_len: bytes as u64, cpu_base: cpu });
+                sync_shader_vis_ranges(&hs);
+                drop(hs);
                 bump_desc_heap_gen();
             }
             (Storage::Gpu(b), cpu, gpu, alloc)
@@ -159,6 +315,8 @@ impl Drop for DescriptorHeap {
         if self.shader_visible && self.kind == heap_kind::CBV_SRV_UAV {
             let mut hs = live_heaps().write().unwrap();
             hs.retain(|h| !(h.gpu_base == self.gpu_base && h.cpu_base == self.cpu_base));
+            sync_shader_vis_ranges(&hs);
+            drop(hs);
             bump_desc_heap_gen();
         }
         if self.gpu_bytes != 0 {
@@ -332,5 +490,84 @@ mod tests {
         let buf_a_key = &buf_a as *const Resource as usize;
         drop(buf_a);
         assert!(!uav_descs().lock().unwrap().by_res.contains_key(&buf_a_key));
+    }
+
+    #[test]
+    fn striped_desc_heap_gen_filters_cpu_only_heaps_and_isolates_64k_stripes() {
+        if super::super::device().is_none() {
+            return;
+        }
+        // CPU-only staging heap + shader-visible heap spanning >= 3 distinct 64 KiB stripes.
+        let cpu_only = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 64, false, "cpu_only_test").unwrap();
+        let sv = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 8192, true, "sv_stripe_test").unwrap();
+
+        let mask0 = cpu_range_stripe_mask(sv.cpu_base, RESOURCE_DESCRIPTOR_SIZE as usize);
+        let addr_far = sv.cpu_base + 2 * (1usize << DESC_STRIPE_SHIFT);
+        let mask_far = cpu_range_stripe_mask(addr_far, RESOURCE_DESCRIPTOR_SIZE as usize);
+        assert_ne!(mask0, 0);
+        assert_ne!(mask_far, 0);
+        assert_eq!(mask0 & mask_far, 0, "offsets 128 KiB apart must map to distinct 64 KiB stripes");
+
+        let layout0 = desc_layout_gen();
+        let sum0 = desc_stripe_sum(mask0);
+        let sum_far = desc_stripe_sum(mask_far);
+
+        // Writes into a CPU-only staging heap must NOT bump layout gen or any shader-visible stripe.
+        bump_desc_heap_range(cpu_only.cpu_base, RESOURCE_DESCRIPTOR_SIZE as usize);
+        assert_eq!(desc_layout_gen(), layout0);
+        assert_eq!(desc_stripe_sum(mask0), sum0);
+        assert_eq!(desc_stripe_sum(mask_far), sum_far);
+
+        // Write into far stripe (+128 KiB) must bump ONLY `mask_far`, leaving `mask0` untouched.
+        bump_desc_heap_range(addr_far, RESOURCE_DESCRIPTOR_SIZE as usize);
+        assert_eq!(desc_layout_gen(), layout0);
+        assert_eq!(desc_stripe_sum(mask0), sum0);
+        assert_ne!(desc_stripe_sum(mask_far), sum_far);
+
+        // Write into stripe 0 must bump `mask0`.
+        bump_desc_heap_range(sv.cpu_base, RESOURCE_DESCRIPTOR_SIZE as usize);
+        assert_ne!(desc_stripe_sum(mask0), sum0);
+
+        // Global bump and shader-visible heap drop must bump `desc_layout_gen`.
+        bump_desc_heap_gen();
+        let layout1 = desc_layout_gen();
+        assert!(layout1 > layout0);
+        drop(sv);
+        assert!(desc_layout_gen() > layout1);
+    }
+
+    #[test]
+    fn desc_heap_cached_defaults_on_and_respects_canonical_over_alias() {
+        let _lock = super::super::env_test_lock();
+        let prev_p = std::env::var_os("PORT_DESC_HEAP_CACHED");
+        let prev_a = std::env::var_os("AW2_DESC_HEAP_CACHED");
+        struct Restore(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("PORT_DESC_HEAP_CACHED", v),
+                    None => std::env::remove_var("PORT_DESC_HEAP_CACHED"),
+                }
+                match &self.1 {
+                    Some(v) => std::env::set_var("AW2_DESC_HEAP_CACHED", v),
+                    None => std::env::remove_var("AW2_DESC_HEAP_CACHED"),
+                }
+            }
+        }
+        let _restore = Restore(prev_p, prev_a);
+
+        std::env::remove_var("PORT_DESC_HEAP_CACHED");
+        std::env::remove_var("AW2_DESC_HEAP_CACHED");
+        assert!(heap_cpu_cached_from_env(), "PORT_DESC_HEAP_CACHED must default ON");
+
+        std::env::set_var("AW2_DESC_HEAP_CACHED", "0");
+        assert!(!heap_cpu_cached_from_env());
+
+        std::env::set_var("PORT_DESC_HEAP_CACHED", "1");
+        assert!(heap_cpu_cached_from_env(), "canonical PORT_DESC_HEAP_CACHED must override alias");
+
+        std::env::set_var("PORT_DESC_HEAP_CACHED", "0");
+        std::env::set_var("AW2_DESC_HEAP_CACHED", "1");
+        assert!(!heap_cpu_cached_from_env(), "canonical =0 must override alias =1");
     }
 }
