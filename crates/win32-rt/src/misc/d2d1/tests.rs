@@ -1163,3 +1163,551 @@ fn geometry_tessellate_rect_concave_l_shape_and_ellipse() {
         release_com(fac);
     }
 }
+
+#[test]
+fn stroke_style_validation_builtin_patterns_and_get_dashes_zero_padding() {
+    unsafe {
+        let mut fac: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                &IID_ID2D1_FACTORY1 as *const GUID as *const u8,
+                std::ptr::null(),
+                &mut fac,
+            ),
+            S_OK
+        );
+
+        let sample_dashes = [3.0f32, 1.0f32];
+        let mut style: *mut c_void = 0x1usize as *mut c_void;
+
+        // CUSTOM style without dashes -> E_INVALIDARG and out zeroed.
+        let custom_props = D2D1_STROKE_STYLE_PROPERTIES {
+            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+            ..D2D1_STROKE_STYLE_PROPERTIES::default()
+        };
+        assert_eq!(
+            fac_create_stroke_style(fac as PFactory, &custom_props, std::ptr::null(), 0, &mut style),
+            E_INVALIDARG
+        );
+        assert!(style.is_null());
+        assert_eq!(
+            fac_create_stroke_style(fac as PFactory, &custom_props, sample_dashes.as_ptr(), 0, &mut style),
+            E_INVALIDARG
+        );
+        assert!(style.is_null());
+
+        // Builtin style with custom dashes -> E_INVALIDARG.
+        let dot_props = D2D1_STROKE_STYLE_PROPERTIES {
+            dashStyle: D2D1_DASH_STYLE_DOT,
+            ..D2D1_STROKE_STYLE_PROPERTIES::default()
+        };
+        assert_eq!(
+            fac_create_stroke_style(fac as PFactory, &dot_props, sample_dashes.as_ptr(), 2, &mut style),
+            E_INVALIDARG
+        );
+
+        // Out-of-range dashStyle -> E_INVALIDARG (also on CreateStrokeStyle1).
+        let bad_props1 = D2D1_STROKE_STYLE_PROPERTIES1 {
+            base: D2D1_STROKE_STYLE_PROPERTIES {
+                dashStyle: 99,
+                ..D2D1_STROKE_STYLE_PROPERTIES::default()
+            },
+            transformType: 0,
+        };
+        assert_eq!(
+            fac_create_stroke_style1(fac as PFactory, &bad_props1, std::ptr::null(), 0, &mut style),
+            E_INVALIDARG
+        );
+
+        // Builtin styles report canonical dash counts/patterns and GetDashes zero-fills trailing slots.
+        let expected: &[(u32, &[f32])] = &[
+            (D2D1_DASH_STYLE_SOLID, &[]),
+            (D2D1_DASH_STYLE_DASH, &[2.0, 2.0]),
+            (D2D1_DASH_STYLE_DOT, &[0.0, 2.0]),
+            (D2D1_DASH_STYLE_DASH_DOT, &[2.0, 2.0, 0.0, 2.0]),
+            (D2D1_DASH_STYLE_DASH_DOT_DOT, &[2.0, 2.0, 0.0, 2.0, 0.0, 2.0]),
+        ];
+        for &(dash_style, want) in expected {
+            let props = D2D1_STROKE_STYLE_PROPERTIES {
+                dashStyle: dash_style,
+                ..D2D1_STROKE_STYLE_PROPERTIES::default()
+            };
+            assert_eq!(
+                fac_create_stroke_style(fac as PFactory, &props, std::ptr::null(), 0, &mut style),
+                S_OK
+            );
+            let get_count: unsafe extern "win64" fn(*mut c_void) -> u32 =
+                std::mem::transmute(vtbl_of(style).add(11).read_unaligned());
+            let get_dashes: unsafe extern "win64" fn(*mut c_void, *mut f32, u32) =
+                std::mem::transmute(vtbl_of(style).add(12).read_unaligned());
+
+            assert_eq!(get_count(style), want.len() as u32);
+            let mut buf = [-1.0f32; 8];
+            get_dashes(style, buf.as_mut_ptr(), 8);
+            assert_eq!(&buf[..want.len()], want);
+            assert!(buf[want.len()..].iter().all(|&v| v == 0.0));
+            release_com(style);
+        }
+
+        release_com(fac);
+    }
+}
+
+#[test]
+fn d2d1_wine1123_math_and_color_space_exports() {
+    unsafe {
+        // Verify all new exports are registered in the d2d1.dll export table.
+        for name in [
+            "D2D1MakeRotateMatrix",
+            "D2D1MakeSkewMatrix",
+            "D2D1InvertMatrix",
+            "D2D1IsMatrixInvertible",
+            "D2D1ComputeMaximumScaleFactor",
+            "D2D1SinCos",
+            "D2D1Tan",
+            "D2D1Vec3Length",
+            "D2D1ConvertColorSpace",
+        ] {
+            assert!(crate::lookup("d2d1.dll", name).is_some(), "missing d2d1.dll!{name}");
+        }
+
+        // D2D1SinCos / D2D1Tan / D2D1Vec3Length
+        let mut s = 0.0f32;
+        let mut c = 0.0f32;
+        let a = std::f32::consts::FRAC_PI_6;
+        D2D1SinCos(a, &mut s, &mut c);
+        assert!((s - 0.5).abs() < 1e-5);
+        assert!((c - (3.0f32.sqrt() * 0.5)).abs() < 1e-5);
+        assert!((D2D1Tan(std::f32::consts::FRAC_PI_4) - 1.0).abs() < 1e-5);
+        assert!((D2D1Vec3Length(3.0, 4.0, 12.0) - 13.0).abs() < 1e-5);
+
+        // D2D1ComputeMaximumScaleFactor: spectral norm of 2x2 linear part
+        let id = D2D1_MATRIX_3X2_F::identity();
+        assert!((D2D1ComputeMaximumScaleFactor(&id) - 1.0).abs() < 1e-5);
+        let scale = D2D1_MATRIX_3X2_F { m11: 2.0, m12: 0.0, m21: 0.0, m22: -5.0, dx: 99.0, dy: -42.0 };
+        assert!((D2D1ComputeMaximumScaleFactor(&scale) - 5.0).abs() < 1e-5);
+        let mut rot = D2D1_MATRIX_3X2_F::identity();
+        D2D1MakeRotateMatrix(37.0, D2D1_POINT_2F { x: 10.0, y: 20.0 }.to_u64(), &mut rot);
+        assert!((D2D1ComputeMaximumScaleFactor(&rot) - 1.0).abs() < 1e-5);
+        let shear = D2D1_MATRIX_3X2_F { m11: 1.0, m12: 0.0, m21: 2.0, m22: 1.0, dx: 0.0, dy: 0.0 };
+        let expected_sv = (3.0f32 + 8.0f32.sqrt()).sqrt();
+        assert!((D2D1ComputeMaximumScaleFactor(&shear) - expected_sv).abs() < 1e-4);
+
+        // D2D1ConvertColorSpace (Win64 sret ABI): sRGB <-> scRGB roundtrip + clamping + CUSTOM
+        let srgb = D2D1_COLOR_F { r: 0.5, g: 0.02, b: 1.0, a: 0.75 };
+        let mut lin = D2D1_COLOR_F::default();
+        let ret_ptr = D2D1ConvertColorSpace(&mut lin, D2D1_COLOR_SPACE_SRGB, D2D1_COLOR_SPACE_SCRGB, &srgb);
+        assert_eq!(ret_ptr, &mut lin as *mut D2D1_COLOR_F);
+        assert!((lin.r - 0.214_041_14).abs() < 1e-4, "lin.r={}", lin.r);
+        assert!((lin.g - (0.02 / 12.92)).abs() < 1e-5, "lin.g={}", lin.g);
+        assert!((lin.b - 1.0).abs() < 1e-5);
+        assert!((lin.a - 0.75).abs() < 1e-5);
+
+        let mut back = D2D1_COLOR_F::default();
+        D2D1ConvertColorSpace(&mut back, D2D1_COLOR_SPACE_SCRGB, D2D1_COLOR_SPACE_SRGB, &lin);
+        assert!((back.r - srgb.r).abs() < 1e-4);
+        assert!((back.g - srgb.g).abs() < 1e-4);
+        assert!((back.b - srgb.b).abs() < 1e-4);
+        assert!((back.a - srgb.a).abs() < 1e-5);
+
+        let mut custom = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+        D2D1ConvertColorSpace(&mut custom, D2D1_COLOR_SPACE_CUSTOM, D2D1_COLOR_SPACE_SRGB, &srgb);
+        assert_eq!(custom, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 });
+    }
+}
+
+#[test]
+fn d2d1_arcs_quads_rounded_rect_ellipse_simplify_and_exact_bounds() {
+    use super::geometry::{
+        geom_get_bounds, geom_simplify, gsink_add_quad_bezier, gsink_add_quad_beziers,
+    };
+
+    #[repr(C)]
+    struct RecordingSink {
+        vtbl: *const usize,
+        fill_mode: u32,
+        figures: u32,
+        lines: u32,
+        beziers: u32,
+        last_bezier: D2D1_BEZIER_SEGMENT,
+    }
+    unsafe extern "win64" fn rs_qi(_: *mut c_void, _: *const u8, ppv: *mut *mut c_void) -> HRESULT {
+        if !ppv.is_null() { ppv.write_unaligned(std::ptr::null_mut()); }
+        E_NOINTERFACE
+    }
+    unsafe extern "win64" fn rs_ar(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "win64" fn rs_rel(_: *mut c_void) -> u32 { 1 }
+    unsafe extern "win64" fn rs_fm(this: *mut c_void, mode: u32) {
+        (*(this as *mut RecordingSink)).fill_mode = mode;
+    }
+    unsafe extern "win64" fn rs_sf(_: *mut c_void, _: u32) {}
+    unsafe extern "win64" fn rs_begin(this: *mut c_void, _: u64, _: u32) {
+        (*(this as *mut RecordingSink)).figures += 1;
+    }
+    unsafe extern "win64" fn rs_lines(this: *mut c_void, _: *const D2D1_POINT_2F, cnt: u32) {
+        (*(this as *mut RecordingSink)).lines += cnt;
+    }
+    unsafe extern "win64" fn rs_beziers(this: *mut c_void, b: *const D2D1_BEZIER_SEGMENT, cnt: u32) {
+        let s = &mut *(this as *mut RecordingSink);
+        s.beziers += cnt;
+        if cnt > 0 && !b.is_null() {
+            s.last_bezier = b.add((cnt - 1) as usize).read_unaligned();
+        }
+    }
+    unsafe extern "win64" fn rs_end(_: *mut c_void, _: u32) {}
+    unsafe extern "win64" fn rs_close(_: *mut c_void) -> HRESULT { S_OK }
+
+    unsafe {
+        let vtbl: [usize; 10] = [
+            rs_qi as *const () as usize, rs_ar as *const () as usize, rs_rel as *const () as usize,
+            rs_fm as *const () as usize, rs_sf as *const () as usize, rs_begin as *const () as usize,
+            rs_lines as *const () as usize, rs_beziers as *const () as usize, rs_end as *const () as usize,
+            rs_close as *const () as usize,
+        ];
+        crate::com::register_vtable_ptrs(&vtbl);
+
+        let mut fac: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                &IID_ID2D1_FACTORY as *const GUID as *const u8,
+                std::ptr::null(),
+                &mut fac,
+            ),
+            S_OK
+        );
+
+        // 1. Quadratic Bezier (0,0) -> ctrl(5,10) -> (10,0): exact cubic elevation & analytic peak y=5.0.
+        let mut qgeom: *mut c_void = std::ptr::null_mut();
+        let mut qsink: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_path_geom(fac as PFactory, &mut qgeom), S_OK);
+        assert_eq!(path_geom_open(qgeom as PGeom, &mut qsink), S_OK);
+        gsink_begin_figure(qsink as PGeomSink, D2D1_POINT_2F { x: 0.0, y: 0.0 }.to_u64(), D2D1_FIGURE_BEGIN_FILLED);
+        let q1 = D2D1_QUADRATIC_BEZIER_SEGMENT {
+            point1: D2D1_POINT_2F { x: 5.0, y: 10.0 },
+            point2: D2D1_POINT_2F { x: 10.0, y: 0.0 },
+        };
+        gsink_add_quad_bezier(qsink as PGeomSink, &q1);
+        let q2 = [D2D1_QUADRATIC_BEZIER_SEGMENT {
+            point1: D2D1_POINT_2F { x: 15.0, y: -6.0 },
+            point2: D2D1_POINT_2F { x: 20.0, y: 0.0 },
+        }];
+        gsink_add_quad_beziers(qsink as PGeomSink, q2.as_ptr(), 1);
+        gsink_end_figure(qsink as PGeomSink, D2D1_FIGURE_END_OPEN);
+        assert_eq!(gsink_close(qsink as PGeomSink), S_OK);
+
+        let mut qb = D2D1_RECT_F::default();
+        assert_eq!(geom_get_bounds(qgeom as PGeom, std::ptr::null(), &mut qb), S_OK);
+        assert!((qb.left - 0.0).abs() < 1e-4);
+        assert!((qb.right - 20.0).abs() < 1e-4);
+        assert!((qb.top - (-3.0)).abs() < 1e-4, "quad trough must be -3.0, got {}", qb.top);
+        assert!((qb.bottom - 5.0).abs() < 1e-4, "quad peak must be 5.0, got {}", qb.bottom);
+
+        let mut rec = RecordingSink {
+            vtbl: vtbl.as_ptr(), fill_mode: 99, figures: 0, lines: 0, beziers: 0,
+            last_bezier: D2D1_BEZIER_SEGMENT::default(),
+        };
+        assert_eq!(
+            geom_simplify(qgeom as PGeom, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES, std::ptr::null(), 0.25, &mut rec as *mut _ as *mut c_void),
+            S_OK
+        );
+        assert_eq!(rec.beziers, 2);
+        assert_eq!(rec.lines, 0);
+        assert!((rec.last_bezier.point1.x - (10.0 + 10.0 / 3.0)).abs() < 1e-3);
+        assert!((rec.last_bezier.point1.y - (-4.0)).abs() < 1e-3);
+
+        // 2. Large CCW arc from (10, 0) to (0, 10) on circle r=10 sweeps 270° -> bounds [-10,-10,10,10].
+        let mut ageom: *mut c_void = std::ptr::null_mut();
+        let mut asink: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_path_geom(fac as PFactory, &mut ageom), S_OK);
+        assert_eq!(path_geom_open(ageom as PGeom, &mut asink), S_OK);
+        gsink_begin_figure(asink as PGeomSink, D2D1_POINT_2F { x: 10.0, y: 0.0 }.to_u64(), D2D1_FIGURE_BEGIN_FILLED);
+        let arc = D2D1_ARC_SEGMENT {
+            point: D2D1_POINT_2F { x: 0.0, y: 10.0 },
+            size: D2D1_SIZE_F { width: 10.0, height: 10.0 },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+            arcSize: D2D1_ARC_SIZE_LARGE,
+        };
+        gsink_add_arc(asink as PGeomSink, &arc);
+        gsink_end_figure(asink as PGeomSink, D2D1_FIGURE_END_CLOSED);
+        assert_eq!(gsink_close(asink as PGeomSink), S_OK);
+
+        let mut ab = D2D1_RECT_F::default();
+        assert_eq!(geom_get_bounds(ageom as PGeom, std::ptr::null(), &mut ab), S_OK);
+        assert!((ab.left - (-10.0)).abs() < 0.05, "arc left={}", ab.left);
+        assert!((ab.top - (-10.0)).abs() < 0.05, "arc top={}", ab.top);
+        assert!((ab.right - 10.0).abs() < 0.05, "arc right={}", ab.right);
+        assert!((ab.bottom - 10.0).abs() < 0.05, "arc bottom={}", ab.bottom);
+
+        let mut arc_rec = RecordingSink {
+            vtbl: vtbl.as_ptr(), fill_mode: 99, figures: 0, lines: 0, beziers: 0,
+            last_bezier: D2D1_BEZIER_SEGMENT::default(),
+        };
+        assert_eq!(
+            geom_simplify(ageom as PGeom, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES, std::ptr::null(), 0.25, &mut arc_rec as *mut _ as *mut c_void),
+            S_OK
+        );
+        assert_eq!(arc_rec.beziers, 4, "270° large arc splits into 4 cubic Bezier pieces");
+
+        // 3. Ellipse & RoundedRectangle Simplify(CUBICS_AND_LINES vs LINES) & Transformed bounds.
+        let el = D2D1_ELLIPSE { point: D2D1_POINT_2F { x: 20.0, y: 30.0 }, radiusX: 10.0, radiusY: 5.0 };
+        let mut egeom: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_ellipse_geom(fac as PFactory, &el, &mut egeom), S_OK);
+        let mut eb = D2D1_RECT_F::default();
+        let xform = D2D1_MATRIX_3X2_F { m11: 2.0, m12: 0.0, m21: 0.0, m22: 2.0, dx: 5.0, dy: -10.0 };
+        assert_eq!(geom_get_bounds(egeom as PGeom, &xform, &mut eb), S_OK);
+        assert!((eb.left - 25.0).abs() < 1e-3);
+        assert!((eb.top - 40.0).abs() < 1e-3);
+        assert!((eb.right - 65.0).abs() < 1e-3);
+        assert!((eb.bottom - 60.0).abs() < 1e-3);
+
+        let mut el_cubic = RecordingSink {
+            vtbl: vtbl.as_ptr(), fill_mode: 0, figures: 0, lines: 0, beziers: 0,
+            last_bezier: D2D1_BEZIER_SEGMENT::default(),
+        };
+        assert_eq!(
+            geom_simplify(egeom as PGeom, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES, std::ptr::null(), 0.25, &mut el_cubic as *mut _ as *mut c_void),
+            S_OK
+        );
+        assert_eq!(el_cubic.beziers, 4);
+        assert_eq!(el_cubic.lines, 0);
+
+        let mut el_lines = RecordingSink {
+            vtbl: vtbl.as_ptr(), fill_mode: 0, figures: 0, lines: 0, beziers: 0,
+            last_bezier: D2D1_BEZIER_SEGMENT::default(),
+        };
+        assert_eq!(
+            geom_simplify(egeom as PGeom, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES, std::ptr::null(), 0.25, &mut el_lines as *mut _ as *mut c_void),
+            S_OK
+        );
+        assert_eq!(el_lines.beziers, 0);
+        assert!(el_lines.lines >= 16);
+
+        let rrect = D2D1_ROUNDED_RECT {
+            rect: D2D1_RECT_F { left: 0.0, top: 0.0, right: 20.0, bottom: 10.0 },
+            radiusX: 4.0,
+            radiusY: 4.0,
+        };
+        let mut rrgeom: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_rrect_geom(fac as PFactory, &rrect, &mut rrgeom), S_OK);
+        let mut rr_rec = RecordingSink {
+            vtbl: vtbl.as_ptr(), fill_mode: 0, figures: 0, lines: 0, beziers: 0,
+            last_bezier: D2D1_BEZIER_SEGMENT::default(),
+        };
+        assert_eq!(
+            geom_simplify(rrgeom as PGeom, D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES, std::ptr::null(), 0.25, &mut rr_rec as *mut _ as *mut c_void),
+            S_OK
+        );
+        assert_eq!(rr_rec.beziers, 4);
+        assert_eq!(rr_rec.lines, 3);
+        let mut hit = TRUE;
+        assert_eq!(geom_fill_contains_pt(rrgeom as PGeom, D2D1_POINT_2F { x: 0.2, y: 0.2 }.to_u64(), std::ptr::null(), 0.25, &mut hit), S_OK);
+        assert_eq!(hit, FALSE);
+        assert_eq!(geom_fill_contains_pt(rrgeom as PGeom, D2D1_POINT_2F { x: 10.0, y: 5.0 }.to_u64(), std::ptr::null(), 0.25, &mut hit), S_OK);
+        assert_eq!(hit, TRUE);
+
+        release_com(rrgeom);
+        release_com(egeom);
+        release_com(asink);
+        release_com(ageom);
+        release_com(qsink);
+        release_com(qgeom);
+        release_com(fac);
+    }
+}
+
+#[test]
+fn d2d1_combine_outline_compare_area_with_holes_and_mesh_fill() {
+    use super::geometry::{geom_combine, geom_compare, geom_outline, mesh_open, PMesh};
+    use super::render_target::{rt_create_mesh, rt_fill_mesh};
+    unsafe {
+        let mut fac: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D2D1CreateFactory(
+                D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                &IID_ID2D1_FACTORY as *const GUID as *const u8,
+                std::ptr::null(),
+                &mut fac,
+            ),
+            S_OK
+        );
+
+        let r1 = D2D1_RECT_F { left: 0.0, top: 0.0, right: 10.0, bottom: 10.0 };
+        let r2 = D2D1_RECT_F { left: 5.0, top: 0.0, right: 15.0, bottom: 10.0 };
+        let mut g1: *mut c_void = std::ptr::null_mut();
+        let mut g2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_rect_geom(fac as PFactory, &r1, &mut g1), S_OK);
+        assert_eq!(fac_create_rect_geom(fac as PFactory, &r2, &mut g2), S_OK);
+
+        // CombineWithGeometry: UNION=150, INTERSECT=50, XOR=100, EXCLUDE=50.
+        for &(mode, want_area, p_left, p_mid, p_right) in &[
+            (D2D1_COMBINE_MODE_UNION, 150.0f32, TRUE, TRUE, TRUE),
+            (D2D1_COMBINE_MODE_INTERSECT, 50.0, FALSE, TRUE, FALSE),
+            (D2D1_COMBINE_MODE_XOR, 100.0, TRUE, FALSE, TRUE),
+            (D2D1_COMBINE_MODE_EXCLUDE, 50.0, TRUE, FALSE, FALSE),
+        ] {
+            let mut out_g: *mut c_void = std::ptr::null_mut();
+            let mut out_s: *mut c_void = std::ptr::null_mut();
+            assert_eq!(fac_create_path_geom(fac as PFactory, &mut out_g), S_OK);
+            assert_eq!(path_geom_open(out_g as PGeom, &mut out_s), S_OK);
+            assert_eq!(geom_combine(g1 as PGeom, g2, mode, std::ptr::null(), 0.25, out_s), S_OK);
+            assert_eq!(gsink_close(out_s as PGeomSink), S_OK);
+
+            let mut area = 0.0f32;
+            assert_eq!(geom_compute_area(out_g as PGeom, std::ptr::null(), 0.25, &mut area), S_OK);
+            assert!((area - want_area).abs() < 0.25, "combine mode {mode} area={area}, want {want_area}");
+
+            let mut hit = 0;
+            assert_eq!(geom_fill_contains_pt(out_g as PGeom, D2D1_POINT_2F { x: 2.5, y: 5.0 }.to_u64(), std::ptr::null(), 0.25, &mut hit), S_OK);
+            assert_eq!(hit, p_left, "mode {mode} left probe");
+            assert_eq!(geom_fill_contains_pt(out_g as PGeom, D2D1_POINT_2F { x: 7.5, y: 5.0 }.to_u64(), std::ptr::null(), 0.25, &mut hit), S_OK);
+            assert_eq!(hit, p_mid, "mode {mode} mid probe");
+            assert_eq!(geom_fill_contains_pt(out_g as PGeom, D2D1_POINT_2F { x: 12.5, y: 5.0 }.to_u64(), std::ptr::null(), 0.25, &mut hit), S_OK);
+            assert_eq!(hit, p_right, "mode {mode} right probe");
+
+            release_com(out_s);
+            release_com(out_g);
+        }
+
+        // Donut (20x20 outer minus 10x10 inner hole) -> ComputeArea = 300, and rect inside hole is DISJOINT!
+        let mut donut: *mut c_void = std::ptr::null_mut();
+        let mut dsink: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_path_geom(fac as PFactory, &mut donut), S_OK);
+        assert_eq!(path_geom_open(donut as PGeom, &mut dsink), S_OK);
+        for ring in [
+            [(0.0f32, 0.0f32), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)],
+            [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)],
+        ] {
+            gsink_begin_figure(dsink as PGeomSink, D2D1_POINT_2F { x: ring[0].0, y: ring[0].1 }.to_u64(), D2D1_FIGURE_BEGIN_FILLED);
+            for &(x, y) in &ring[1..] {
+                gsink_add_line(dsink as PGeomSink, D2D1_POINT_2F { x, y }.to_u64());
+            }
+            gsink_end_figure(dsink as PGeomSink, D2D1_FIGURE_END_CLOSED);
+        }
+        assert_eq!(gsink_close(dsink as PGeomSink), S_OK);
+
+        let mut d_area = 0.0f32;
+        assert_eq!(geom_compute_area(donut as PGeom, std::ptr::null(), 0.25, &mut d_area), S_OK);
+        assert!((d_area - 300.0).abs() < 0.25, "donut area must subtract hole: got {d_area}");
+
+        let hole_probe_rect = D2D1_RECT_F { left: 7.0, top: 7.0, right: 13.0, bottom: 13.0 };
+        let mut g_hole_probe: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_rect_geom(fac as PFactory, &hole_probe_rect, &mut g_hole_probe), S_OK);
+        let mut rel = 0u32;
+        assert_eq!(geom_compare(donut as PGeom, g_hole_probe, std::ptr::null(), 0.25, &mut rel), S_OK);
+        assert_eq!(rel, D2D1_GEOMETRY_RELATION_DISJOINT, "rect inside donut hole must be DISJOINT");
+
+        let rim_rect = D2D1_RECT_F { left: 1.0, top: 1.0, right: 4.0, bottom: 4.0 };
+        let mut g_rim: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_rect_geom(fac as PFactory, &rim_rect, &mut g_rim), S_OK);
+        assert_eq!(geom_compare(donut as PGeom, g_rim, std::ptr::null(), 0.25, &mut rel), S_OK);
+        assert_eq!(rel, D2D1_GEOMETRY_RELATION_CONTAINS);
+        assert_eq!(geom_compare(g_rim as PGeom, donut, std::ptr::null(), 0.25, &mut rel), S_OK);
+        assert_eq!(rel, D2D1_GEOMETRY_RELATION_IS_CONTAINED);
+        assert_eq!(geom_compare(g1 as PGeom, g2, std::ptr::null(), 0.25, &mut rel), S_OK);
+        assert_eq!(rel, D2D1_GEOMETRY_RELATION_OVERLAP);
+
+        // Outline on self-intersecting bowtie resolves to non-overlapping lobes with area 50.
+        let mut bowtie: *mut c_void = std::ptr::null_mut();
+        let mut bts: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_path_geom(fac as PFactory, &mut bowtie), S_OK);
+        assert_eq!(path_geom_open(bowtie as PGeom, &mut bts), S_OK);
+        gsink_begin_figure(bts as PGeomSink, D2D1_POINT_2F { x: 0.0, y: 0.0 }.to_u64(), D2D1_FIGURE_BEGIN_FILLED);
+        for &(x, y) in &[(10.0, 10.0), (0.0, 10.0), (10.0, 0.0)] {
+            gsink_add_line(bts as PGeomSink, D2D1_POINT_2F { x, y }.to_u64());
+        }
+        gsink_end_figure(bts as PGeomSink, D2D1_FIGURE_END_CLOSED);
+        assert_eq!(gsink_close(bts as PGeomSink), S_OK);
+
+        let mut outlined: *mut c_void = std::ptr::null_mut();
+        let mut outs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_path_geom(fac as PFactory, &mut outlined), S_OK);
+        assert_eq!(path_geom_open(outlined as PGeom, &mut outs), S_OK);
+        assert_eq!(geom_outline(bowtie as PGeom, std::ptr::null(), 0.25, outs), S_OK);
+        assert_eq!(gsink_close(outs as PGeomSink), S_OK);
+        let mut out_area = 0.0f32;
+        assert_eq!(geom_compute_area(outlined as PGeom, std::ptr::null(), 0.25, &mut out_area), S_OK);
+        assert!((out_area - 50.0).abs() < 0.25, "outlined bowtie area={out_area}");
+
+        // ID2D1Mesh::Open + TessellationSink + FillMesh rasterization into a DC render target.
+        let dc = crate::misc::gdi32::CreateCompatibleDC(0);
+        let mut bmi = [0u8; 40];
+        bmi[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bmi[4..8].copy_from_slice(&16i32.to_le_bytes());
+        bmi[8..12].copy_from_slice(&(-16i32).to_le_bytes());
+        bmi[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bmi[14..16].copy_from_slice(&32u16.to_le_bytes());
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let hbm = crate::misc::gdi32::CreateDIBSection(dc, bmi.as_ptr(), 0, &mut bits, std::ptr::null_mut(), 0);
+        let old = crate::misc::gdi32::SelectObject(dc, hbm);
+
+        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+            rt_type: 0,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            usage: 0,
+            minLevel: 0,
+        };
+        let mut rt: *mut c_void = std::ptr::null_mut();
+        assert_eq!(fac_create_dc_rt(fac as PFactory, &rt_props, &mut rt), S_OK);
+        let bind_rect = crate::user32::RECT { left: 0, top: 0, right: 16, bottom: 16 };
+        let bind_dc: unsafe extern "win64" fn(*mut c_void, usize, *const crate::user32::RECT) -> HRESULT =
+            std::mem::transmute(vtbl_of(rt).add(57).read_unaligned());
+        assert_eq!(bind_dc(rt, dc, &bind_rect), S_OK);
+
+        let mut mesh: *mut c_void = std::ptr::null_mut();
+        assert_eq!(rt_create_mesh(rt as PRT, &mut mesh), S_OK);
+        let mut tsink: *mut c_void = std::ptr::null_mut();
+        assert_eq!(mesh_open(mesh as PMesh, &mut tsink), S_OK);
+        let add_tris: unsafe extern "win64" fn(*mut c_void, *const D2D1_TRIANGLE, u32) =
+            std::mem::transmute(vtbl_of(tsink).add(3).read_unaligned());
+        let close_ts: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_of(tsink).add(4).read_unaligned());
+        let tri = D2D1_TRIANGLE {
+            point1: D2D1_POINT_2F { x: 1.0, y: 1.0 },
+            point2: D2D1_POINT_2F { x: 15.0, y: 1.0 },
+            point3: D2D1_POINT_2F { x: 1.0, y: 15.0 },
+        };
+        add_tris(tsink, &tri, 1);
+        assert_eq!(close_ts(tsink), S_OK);
+
+        let green = D2D1_COLOR_F { r: 0.0, g: 1.0, b: 0.0, a: 1.0 };
+        let mut brush: *mut c_void = std::ptr::null_mut();
+        assert_eq!(rt_create_solid_brush(rt as PRT, &green, std::ptr::null(), &mut brush), S_OK);
+        let clear_c = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 };
+        rt_begin_draw(rt as PRT);
+        rt_clear(rt as PRT, &clear_c);
+        rt_fill_mesh(rt as PRT, mesh, brush);
+        assert_eq!(rt_end_draw(rt as PRT, std::ptr::null_mut(), std::ptr::null_mut()), S_OK);
+
+        // Inside triangle (3, 3) is green (COLORREF 0x0000FF00); outside (13, 13) is black (0).
+        assert_eq!(crate::misc::gdi32::GetPixel(dc, 3, 3), 0x0000_FF00);
+        assert_eq!(crate::misc::gdi32::GetPixel(dc, 13, 13), 0x0000_0000);
+
+        release_com(brush);
+        release_com(tsink);
+        release_com(mesh);
+        release_com(rt);
+        crate::misc::gdi32::SelectObject(dc, old);
+        crate::misc::gdi32::DeleteObject(hbm);
+        crate::misc::gdi32::DeleteDC(dc);
+
+        release_com(outs);
+        release_com(outlined);
+        release_com(bts);
+        release_com(bowtie);
+        release_com(g_rim);
+        release_com(g_hole_probe);
+        release_com(dsink);
+        release_com(donut);
+        release_com(g2);
+        release_com(g1);
+        release_com(fac);
+    }
+}

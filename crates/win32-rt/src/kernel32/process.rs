@@ -191,7 +191,7 @@ pub unsafe extern "win64" fn GetProcessId(h: HANDLE) -> u32 {
     }
 }
 
-/// Handle to our own process obtained through OpenProcess.
+/// Handle to our own process obtained through OpenProcess / NtOpenProcess / DuplicateHandle.
 pub struct ProcessObj;
 impl KObject for ProcessObj {
     fn type_name(&self) -> &'static str {
@@ -200,6 +200,26 @@ impl KObject for ProcessObj {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn waitable(&self) -> Option<&dyn handles::Waitable> {
+        Some(self)
+    }
+}
+
+impl handles::Waitable for ProcessObj {
+    fn is_signaled(&self, _g: &handles::WaitGuard, _tid: u32) -> bool {
+        // The current process is never signaled while still executing.
+        false
+    }
+    fn acquire(&self, _g: &handles::WaitGuard, _tid: u32) -> bool {
+        false
+    }
+}
+
+/// Shared singleton `ProcessObj` representing the current process so multiple real handles
+/// to self (`OpenProcess`, `NtOpenProcess`, `DuplicateHandle(CURRENT_PROCESS)`) share object identity.
+pub(crate) fn current_process_object() -> Arc<ProcessObj> {
+    static SELF_PROC: OnceLock<Arc<ProcessObj>> = OnceLock::new();
+    Arc::clone(SELF_PROC.get_or_init(|| Arc::new(ProcessObj)))
 }
 
 /// Handle to a real child guest process launched by `CreateProcessW` on macOS.
@@ -300,24 +320,25 @@ fn child_processes() -> &'static std::sync::Mutex<std::collections::HashMap<u32,
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+pub(crate) fn find_child_process(pid: u32) -> Option<Arc<ChildProcessObj>> {
+    let mut m = crate::thread::defer_lock(child_processes());
+    let obj = m.get(&pid).and_then(|w| w.upgrade());
+    if obj.is_none() {
+        m.remove(&pid);
+    }
+    obj
+}
+
 pub unsafe extern "win64" fn OpenProcess(_access: u32, inherit: BOOL, pid: u32) -> HANDLE {
     let flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
     if pid == std::process::id() {
-        return handles::insert_with_flags(Arc::new(ProcessObj), flags);
+        return handles::insert_with_flags(current_process_object(), flags);
     }
     if pid == 0 {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
-    let found = {
-        let mut m = crate::thread::defer_lock(child_processes());
-        let obj = m.get(&pid).and_then(|w| w.upgrade());
-        if obj.is_none() {
-            m.remove(&pid);
-        }
-        obj
-    };
-    if let Some(child) = found {
+    if let Some(child) = find_child_process(pid) {
         return handles::insert_with_flags(child, flags);
     }
     log::debug!("OpenProcess({pid}): not our process or known child");
@@ -4283,6 +4304,14 @@ pub unsafe extern "win64" fn GetProcessShutdownParameters(
     std::ptr::write_unaligned(level, (packed & 0xFFFF_FFFF) as u32);
     std::ptr::write_unaligned(flags, (packed >> 32) as u32);
     TRUE
+}
+
+/// `kernel32!AddVectoredExceptionHandler` Win64 export accepting nullable guest handler pointers.
+pub unsafe extern "win64" fn AddVectoredExceptionHandler(
+    first: u32,
+    h: Option<crate::unwind::VectoredHandler>,
+) -> *mut c_void {
+    crate::unwind::add_vectored_exception_handler(first, h)
 }
 
 #[cfg(test)]

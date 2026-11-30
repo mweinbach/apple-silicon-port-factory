@@ -9,7 +9,8 @@ use super::mixer::{
     XAudio2PerformanceData, XAudio2VoiceDetails, XAudio2VoiceSends, XAudio2VoiceState,
     E_INVALIDARG, E_NOINTERFACE, E_POINTER, IID_IXAUDIO2, IID_IXAUDIO2_7, S_OK,
     XAUDIO2_DEFAULT_FREQ_RATIO, XAUDIO2_END_OF_STREAM, XAUDIO2_E_INVALID_CALL,
-    XAUDIO2_MAX_AUDIO_CHANNELS, XAUDIO2_MAX_FREQ_RATIO, XAUDIO2_MAX_QUEUED_BUFFERS,
+    XAUDIO2_LOOP_INFINITE, XAUDIO2_MAX_AUDIO_CHANNELS, XAUDIO2_MAX_FREQ_RATIO,
+    XAUDIO2_MAX_QUEUED_BUFFERS,
     XAUDIO2_MAX_SAMPLE_RATE, XAUDIO2_MAX_VOLUME_LEVEL, XAUDIO2_MIN_FREQ_RATIO,
     XAUDIO2_MIN_SAMPLE_RATE, XAUDIO2_PLAY_TAILS, XAUDIO2_VOICE_NOPITCH,
     XAUDIO2_VOICE_NOSAMPLESPLAYED,
@@ -1624,6 +1625,10 @@ pub(super) unsafe extern "win64" fn sv_submit_source_buffer(
         src.format
     };
 
+    if b.loop_count > XAUDIO2_LOOP_INFINITE {
+        return XAUDIO2_E_INVALID_CALL;
+    }
+
     let (samples, total_frames) = if b.audio_bytes == 0 {
         (Vec::new(), 0usize)
     } else {
@@ -1631,26 +1636,46 @@ pub(super) unsafe extern "win64" fn sv_submit_source_buffer(
         decode_pcm_to_f32(&fmt, raw)
     };
 
-    let play_begin = (b.play_begin as usize).min(total_frames);
-    let play_end = if b.play_length == 0 {
-        total_frames
+    let play_begin = b.play_begin as usize;
+    let play_length = b.play_length as usize;
+    let play_end = if total_frames == 0 {
+        if play_begin != 0 || play_length != 0 || b.loop_count != 0 {
+            return XAUDIO2_E_INVALID_CALL;
+        }
+        0
     } else {
-        play_begin
-            .saturating_add(b.play_length as usize)
-            .min(total_frames)
+        if play_begin >= total_frames {
+            return XAUDIO2_E_INVALID_CALL;
+        }
+        let Some(pe) = (if play_length == 0 {
+            Some(total_frames)
+        } else {
+            play_begin.checked_add(play_length)
+        }) else {
+            return XAUDIO2_E_INVALID_CALL;
+        };
+        if pe > total_frames {
+            return XAUDIO2_E_INVALID_CALL;
+        }
+        pe
     };
 
-    let (loop_begin, loop_end, loops_remaining) = if b.loop_count > 0 && total_frames > 0 {
-        let lb = (b.loop_begin as usize).min(total_frames);
-        let le = if b.loop_length == 0 {
-            play_end
+    let (loop_begin, loop_end, loops_remaining) = if b.loop_count > 0 {
+        let lb = b.loop_begin as usize;
+        let ll = b.loop_length as usize;
+        if ll == 0 {
+            if lb != 0 {
+                return XAUDIO2_E_INVALID_CALL;
+            }
+            (0, play_end, b.loop_count)
         } else {
-            lb.saturating_add(b.loop_length as usize).min(total_frames)
-        };
-        if le > lb {
+            let Some(le) = lb.checked_add(ll) else {
+                return XAUDIO2_E_INVALID_CALL;
+            };
+            if lb >= play_end || le > play_end || le <= play_begin {
+                return XAUDIO2_E_INVALID_CALL;
+            }
             (lb, le, b.loop_count)
-        } else {
-            (0, 0, 0)
         }
     } else {
         (0, 0, 0)

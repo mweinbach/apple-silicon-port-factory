@@ -53,5 +53,6 @@ Run the bundled read-only audit script:
 5. **Catalog sync & experimental/BYOG framing.**
    - Run `cargo opsdb -- doctor` (exits non-zero on drift across `db/ops_x86_to_arm64.tsv`,
      `db/win32_apis.tsv`, `db/shader_formats.tsv`, `db/game_profiles.tsv`; `--fix` to sync).
-   - Keep dual licensing (`LICENSE-MIT`, `LICENSE-APACHE`), `THIRD_PARTY_NOTICES.md`, and
-     experimental / legally-owned-games-only / no-anticheat-bypass framing intact.
+   - Keep workspace licensing (`LICENSE-MIT`, `LICENSE-APACHE`, `LICENSE-LGPL-2.1`),
+     `THIRD_PARTY_NOTICES.md` (including Wine / `LGPL-2.1-or-later` attributions where applicable),
+     and experimental / legally-owned-games-only / no-anticheat-bypass framing intact.

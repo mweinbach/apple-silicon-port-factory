@@ -1888,3 +1888,79 @@ fn dsound8_echo_pan_delay_and_remaining_fx_parameters() {
     assert!(at_95999.abs() < 1e-6, "echo at 96 kHz must not truncate at frame 95,999 (got {at_95999})");
     assert!((at_192000 - 0.5).abs() < 1e-4, "2000 ms echo at 96 kHz must emerge at frame 192,000 (got {at_192000})");
 }
+
+#[test]
+fn uninitialized_devices_return_uninitialized_before_null_param_checks() {
+    let _guard = crate::audio::audio_test_lock();
+    crate::audio::backend::force_backend(Some(crate::audio::backend::Backend::Null));
+
+    unsafe {
+        // Uninitialized IDirectSound8 via IClassFactory.
+        let mut cf_raw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            DllGetClassObject(
+                &CLSID_DIRECTSOUND8 as *const GUID as *const u8,
+                &IID_ICLASSFACTORY as *const GUID as *const u8,
+                &mut cf_raw,
+            ),
+            DS_OK
+        );
+        let cf = cf_raw as *mut ClassFactoryCom;
+        let mut ds_raw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            cf_create_instance(cf, std::ptr::null_mut(), &IID_IDIRECTSOUND8, &mut ds_raw),
+            DS_OK
+        );
+        let ds = ds_raw as *mut DsDeviceCom;
+
+        assert_eq!(ds_get_caps(ds, std::ptr::null_mut()), DSERR_UNINITIALIZED);
+        assert_eq!(ds_get_speaker_config(ds, std::ptr::null_mut()), DSERR_UNINITIALIZED);
+        assert_eq!(ds_verify_certification(ds, std::ptr::null_mut()), DSERR_UNINITIALIZED);
+
+        let mut sentinel_buf: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        assert_eq!(
+            ds_create_sound_buffer(ds, std::ptr::null(), &mut sentinel_buf, std::ptr::null_mut()),
+            DSERR_UNINITIALIZED
+        );
+        assert!(sentinel_buf.is_null(), "CreateSoundBuffer must clear pp_buf even when uninitialized");
+
+        let mut sentinel_dup: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        assert_eq!(
+            ds_duplicate_sound_buffer(ds, std::ptr::null_mut(), &mut sentinel_dup),
+            DSERR_UNINITIALIZED
+        );
+        assert!(sentinel_dup.is_null());
+
+        assert_eq!(ds_release(ds), 0);
+        assert_eq!(cf_release(cf), 0);
+
+        // Uninitialized IDirectSoundCapture8 via IClassFactory.
+        let mut cfc_raw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            DllGetClassObject(
+                &CLSID_DIRECTSOUNDCAPTURE8 as *const GUID as *const u8,
+                &IID_ICLASSFACTORY as *const GUID as *const u8,
+                &mut cfc_raw,
+            ),
+            DS_OK
+        );
+        let cfc = cfc_raw as *mut ClassFactoryCom;
+        let mut dsc_raw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            cf_create_instance(cfc, std::ptr::null_mut(), &IID_IDIRECTSOUNDCAPTURE8, &mut dsc_raw),
+            DS_OK
+        );
+        let dsc = dsc_raw as *mut DsCaptureCom;
+
+        assert_eq!(dsc_get_caps(dsc, std::ptr::null_mut()), DSERR_UNINITIALIZED);
+        let mut sentinel_cap: *mut c_void = 0xDEAD_BEEFusize as *mut c_void;
+        assert_eq!(
+            dsc_create_capture_buffer(dsc, std::ptr::null(), &mut sentinel_cap, std::ptr::null_mut()),
+            DSERR_UNINITIALIZED
+        );
+        assert!(sentinel_cap.is_null());
+
+        assert_eq!(dsc_release(dsc), 0);
+        assert_eq!(cf_release(cfc), 0);
+    }
+}

@@ -45,10 +45,18 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 const HIDP_STATUS_SUCCESS: NTSTATUS = 0x0011_0000;
-const HIDP_STATUS_INVALID_REPORT_TYPE: NTSTATUS = 0xC011_0002u32 as i32;
 const HIDP_STATUS_INVALID_PREPARSED_DATA: NTSTATUS = 0xC011_0001u32 as i32;
-const HIDP_STATUS_BUFFER_TOO_SMALL: NTSTATUS = 0xC011_0007u32 as i32;
+const HIDP_STATUS_INVALID_REPORT_TYPE: NTSTATUS = 0xC011_0002u32 as i32;
+const HIDP_STATUS_INVALID_REPORT_LENGTH: NTSTATUS = 0xC011_0003u32 as i32;
 const HIDP_STATUS_USAGE_NOT_FOUND: NTSTATUS = 0xC011_0004u32 as i32;
+const HIDP_STATUS_VALUE_OUT_OF_RANGE: NTSTATUS = 0xC011_0005u32 as i32;
+const HIDP_STATUS_BAD_LOG_PHY_VALUES: NTSTATUS = 0xC011_0006u32 as i32;
+const HIDP_STATUS_BUFFER_TOO_SMALL: NTSTATUS = 0xC011_0007u32 as i32;
+const HIDP_STATUS_INCOMPATIBLE_REPORT_ID: NTSTATUS = 0xC011_000Au32 as i32;
+const HIDP_STATUS_NOT_VALUE_ARRAY: NTSTATUS = 0xC011_000Bu32 as i32;
+const HIDP_STATUS_IS_VALUE_ARRAY: NTSTATUS = 0xC011_000Cu32 as i32;
+const HIDP_STATUS_BUTTON_NOT_PRESSED: NTSTATUS = 0xC011_000Fu32 as i32;
+const HIDP_STATUS_REPORT_DOES_NOT_EXIST: NTSTATUS = 0xC011_0010u32 as i32;
 
 pub const STATUS_SUCCESS: usize = 0;
 pub const STATUS_PENDING: usize = 0x103;
@@ -548,7 +556,7 @@ pub fn create_file(name: &str, access: u32, flags: u32) -> Option<HANDLE> {
 pub unsafe fn read_file(h: HANDLE, buf: *mut std::ffi::c_void, n: u32, read: *mut u32, ov: *mut OVERLAPPED) -> Option<BOOL> {
     let hh = hid_handle(h)?;
     if !read.is_null() {
-        *read = 0;
+        std::ptr::write_unaligned(read, 0);
     }
     if !hh.can_read() {
         set_err(err::ERROR_ACCESS_DENIED);
@@ -574,7 +582,7 @@ pub unsafe fn read_file(h: HANDLE, buf: *mut std::ffi::c_void, n: u32, read: *mu
             if let Some(rep) = st.queue.pop_front() {
                 std::ptr::copy_nonoverlapping(rep.as_ptr(), buf as *mut u8, rep.len());
                 if !read.is_null() {
-                    *read = rep.len() as u32;
+                    std::ptr::write_unaligned(read, rep.len() as u32);
                 }
                 return Some(TRUE);
             }
@@ -589,7 +597,7 @@ pub unsafe fn read_file(h: HANDLE, buf: *mut std::ffi::c_void, n: u32, read: *mu
         drop(st);
         std::ptr::copy_nonoverlapping(rep.as_ptr(), buf as *mut u8, rep.len());
         if !read.is_null() {
-            *read = rep.len() as u32;
+            std::ptr::write_unaligned(read, rep.len() as u32);
         }
         let event = start_overlapped(ov, &hh);
         finish(ov as usize, STATUS_SUCCESS, rep.len(), event.as_ref(), Some(&hh));
@@ -609,7 +617,7 @@ pub unsafe fn read_file(h: HANDLE, buf: *mut std::ffi::c_void, n: u32, read: *mu
 pub unsafe fn write_file(h: HANDLE, buf: *const std::ffi::c_void, n: u32, written: *mut u32, ov: *mut OVERLAPPED) -> Option<BOOL> {
     let hh = hid_handle(h)?;
     if !written.is_null() {
-        *written = 0;
+        std::ptr::write_unaligned(written, 0);
     }
     if !hh.can_write() {
         set_err(err::ERROR_ACCESS_DENIED);
@@ -638,7 +646,7 @@ pub unsafe fn write_file(h: HANDLE, buf: *const std::ffi::c_void, n: u32, writte
         return Some(match r {
             Some(Ok(k)) => {
                 if !written.is_null() {
-                    *written = k as u32;
+                    std::ptr::write_unaligned(written, k as u32);
                 }
                 TRUE
             }
@@ -802,7 +810,7 @@ pub unsafe extern "win64" fn HidD_GetPreparsedData(h: HANDLE, out: *mut *mut u8)
     }
     let p = Box::into_raw(Box::new(Preparsed { _magic: *b"HidP KDR", caps: hh.dev.caps.clone() })) as *mut u8;
     preparsed().lock().unwrap().insert(p as usize);
-    *out = p;
+    std::ptr::write_unaligned(out, p);
     1
 }
 
@@ -916,7 +924,7 @@ unsafe fn put_string(h: HANDLE, buf: *mut u16, bytes: u32, pick: impl FnOnce(&De
     }
     let cap = (bytes / 2) as usize;
     let w: Vec<u16> = s.encode_utf16().take(cap - 1).chain(std::iter::once(0)).collect();
-    std::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len());
+    std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, buf as *mut u8, w.len() * 2);
     1
 }
 
@@ -971,8 +979,138 @@ pub unsafe extern "win64" fn HidD_SetNumInputBuffers(h: HANDLE, n: u32) -> BOOLE
 }
 
 // ---------------------------------------------------------------------------
-// HidP_*
+// HidP_* (Based on Wine 11.23 dlls/hid/hidp.c, LGPL-2.1-or-later)
 // ---------------------------------------------------------------------------
+
+const HIDP_STATUS_DATA_INDEX_NOT_FOUND: NTSTATUS = 0xC011_000Du32 as i32;
+
+/// Extract `bit_count` LSB-first bits starting at `start_bit` in `report` into `dst`.
+/// `dst` is zeroed first; out-of-range bits read as 0.
+fn extract_bits(report: &[u8], start_bit: usize, bit_count: usize, dst: &mut [u8]) {
+    dst.fill(0);
+    let max_bits = dst.len().saturating_mul(8);
+    let count = bit_count.min(max_bits);
+    for i in 0..count {
+        let src_bit = start_bit + i;
+        let sb = src_bit / 8;
+        if sb < report.len() && (report[sb] & (1u8 << (src_bit & 7))) != 0 {
+            dst[i / 8] |= 1u8 << (i & 7);
+        }
+    }
+}
+
+/// Insert `bit_count` LSB-first bits from `src` into `report` starting at `start_bit`.
+fn insert_bits(report: &mut [u8], start_bit: usize, bit_count: usize, src: &[u8]) {
+    let max_bits = src.len().saturating_mul(8);
+    let count = bit_count.min(max_bits);
+    for i in 0..count {
+        let dst_bit = start_bit + i;
+        let db = dst_bit / 8;
+        if db >= report.len() {
+            break;
+        }
+        let bit_val = (src[i / 8] >> (i & 7)) & 1;
+        let mask = 1u8 << (dst_bit & 7);
+        if bit_val != 0 {
+            report[db] |= mask;
+        } else {
+            report[db] &= !mask;
+        }
+    }
+}
+
+fn extract_u32(report: &[u8], start_bit: usize, bit_count: usize) -> u32 {
+    let mut tmp = [0u8; 4];
+    extract_bits(report, start_bit, bit_count.min(32), &mut tmp);
+    u32::from_le_bytes(tmp)
+}
+
+fn insert_u32(report: &mut [u8], start_bit: usize, bit_count: usize, val: u32) {
+    insert_bits(report, start_bit, bit_count.min(32), &val.to_le_bytes());
+}
+
+fn sign_extend_hid(value: u32, bit_size: u16, logical_min: i32) -> i64 {
+    if bit_size == 0 {
+        return 0;
+    }
+    if bit_size == 1 || logical_min >= 0 {
+        return value as i64;
+    }
+    if bit_size >= 32 {
+        return value as i32 as i64;
+    }
+    let shift = 32 - bit_size as u32;
+    (((value << shift) as i32) >> shift) as i64
+}
+
+fn cap_has_usage(cap: &parse::ValueCap) -> bool {
+    cap.usage_min != 0 || cap.usage_max != 0
+}
+
+fn cap_bit_origin(cap: &parse::ValueCap) -> usize {
+    (cap.start_byte as usize) * 8 + cap.start_bit as usize
+}
+
+fn cap_matches(cap: &parse::ValueCap, usage_page: Option<u16>, link_collection: u16, usage: Option<u16>) -> bool {
+    if !cap_has_usage(cap) {
+        return false;
+    }
+    if let Some(up) = usage_page {
+        if cap.usage_page != up {
+            return false;
+        }
+    }
+    if link_collection != 0 && cap.link_collection != link_collection {
+        return false;
+    }
+    if let Some(u) = usage {
+        if u < cap.usage_min || u > cap.usage_max {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_report(caps: &Caps, ty: u32, report_len: u32) -> Result<usize, NTSTATUS> {
+    let t = ty as usize;
+    if t > HIDP_FEATURE {
+        return Err(HIDP_STATUS_INVALID_REPORT_TYPE);
+    }
+    if report_len == 0 || report_len as usize != caps.report_len[t] as usize {
+        return Err(HIDP_STATUS_INVALID_REPORT_LENGTH);
+    }
+    Ok(t)
+}
+
+fn find_value_cap<'a>(
+    caps: &'a Caps,
+    t: usize,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    report_id: u8,
+    require_array: bool,
+) -> Result<&'a parse::ValueCap, NTSTATUS> {
+    let mut incompatible = false;
+    for cap in &caps.values[t] {
+        if !cap_matches(cap, Some(usage_page), link_collection, Some(usage)) {
+            continue;
+        }
+        if cap.report_id != report_id {
+            incompatible = true;
+            continue;
+        }
+        if require_array && (cap.is_range || cap.report_count <= 1) {
+            return Err(HIDP_STATUS_NOT_VALUE_ARRAY);
+        }
+        return Ok(cap);
+    }
+    if incompatible {
+        Err(HIDP_STATUS_INCOMPATIBLE_REPORT_ID)
+    } else {
+        Err(HIDP_STATUS_USAGE_NOT_FOUND)
+    }
+}
 
 pub unsafe extern "win64" fn HidP_GetCaps(pp: *const u8, caps: *mut u8) -> NTSTATUS {
     if caps.is_null() {
@@ -987,7 +1125,16 @@ pub unsafe extern "win64" fn HidP_GetCaps(pp: *const u8, caps: *mut u8) -> NTSTA
     }
 }
 
-unsafe fn get_caps_list(ty: u32, out: *mut u8, count: *mut u16, pp: *const u8, buttons: bool) -> NTSTATUS {
+unsafe fn get_specific_caps_list(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    out: *mut u8,
+    count: *mut u16,
+    pp: *const u8,
+    buttons: bool,
+) -> NTSTATUS {
     let t = ty as usize;
     if t > HIDP_FEATURE {
         return HIDP_STATUS_INVALID_REPORT_TYPE;
@@ -995,20 +1142,23 @@ unsafe fn get_caps_list(ty: u32, out: *mut u8, count: *mut u16, pp: *const u8, b
     if count.is_null() {
         return HIDP_STATUS_INVALID_PREPARSED_DATA;
     }
+    let up_filter = if usage_page == 0 { None } else { Some(usage_page) };
+    let u_filter = if usage == 0 { None } else { Some(usage) };
     let r = with_preparsed(pp, |c| {
         let list = if buttons { &c.buttons[t] } else { &c.values[t] };
-        if list.is_empty() {
-            *count = 0;
+        let matching: Vec<&parse::ValueCap> = list.iter().filter(|cap| cap_matches(cap, up_filter, link_collection, u_filter)).collect();
+        if matching.is_empty() {
+            std::ptr::write_unaligned(count, 0);
             return HIDP_STATUS_USAGE_NOT_FOUND;
         }
-        let room = *count as usize;
-        let n = list.len().min(room);
-        for (i, cap) in list.iter().take(n).enumerate() {
+        let room = std::ptr::read_unaligned(count) as usize;
+        let to_copy = if out.is_null() { 0 } else { matching.len().min(room) };
+        for (i, cap) in matching.iter().take(to_copy).enumerate() {
             let raw = if buttons { cap.to_hidp_button_caps() } else { cap.to_hidp_value_caps() };
             std::ptr::copy_nonoverlapping(raw.as_ptr(), out.add(i * 72), 72);
         }
-        *count = n as u16;
-        if n < list.len() {
+        std::ptr::write_unaligned(count, matching.len() as u16);
+        if matching.len() > room || out.is_null() {
             HIDP_STATUS_BUFFER_TOO_SMALL
         } else {
             HIDP_STATUS_SUCCESS
@@ -1017,12 +1167,889 @@ unsafe fn get_caps_list(ty: u32, out: *mut u8, count: *mut u16, pp: *const u8, b
     r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
 }
 
+pub unsafe extern "win64" fn HidP_GetSpecificValueCaps(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    out: *mut u8,
+    count: *mut u16,
+    pp: *const u8,
+) -> NTSTATUS {
+    get_specific_caps_list(ty, usage_page, link_collection, usage, out, count, pp, false)
+}
+
+pub unsafe extern "win64" fn HidP_GetSpecificButtonCaps(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    out: *mut u8,
+    count: *mut u16,
+    pp: *const u8,
+) -> NTSTATUS {
+    get_specific_caps_list(ty, usage_page, link_collection, usage, out, count, pp, true)
+}
+
 pub unsafe extern "win64" fn HidP_GetValueCaps(ty: u32, out: *mut u8, count: *mut u16, pp: *const u8) -> NTSTATUS {
-    get_caps_list(ty, out, count, pp, false)
+    HidP_GetSpecificValueCaps(ty, 0, 0, 0, out, count, pp)
 }
 
 pub unsafe extern "win64" fn HidP_GetButtonCaps(ty: u32, out: *mut u8, count: *mut u16, pp: *const u8) -> NTSTATUS {
-    get_caps_list(ty, out, count, pp, true)
+    HidP_GetSpecificButtonCaps(ty, 0, 0, 0, out, count, pp)
+}
+
+pub unsafe extern "win64" fn HidP_GetLinkCollectionNodes(nodes: *mut u8, nodes_len: *mut u32, pp: *const u8) -> NTSTATUS {
+    if nodes_len.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    let r = with_preparsed(pp, |c| {
+        let cap = std::ptr::read_unaligned(nodes_len) as usize;
+        let count = c.link_nodes.len();
+        std::ptr::write_unaligned(nodes_len, count as u32);
+        if cap < count || nodes.is_null() {
+            return HIDP_STATUS_BUFFER_TOO_SMALL;
+        }
+        for (i, node) in c.link_nodes.iter().enumerate() {
+            let raw = node.to_hidp_link_collection_node();
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), nodes.add(i * 24), 24);
+        }
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_InitializeReportForID(
+    ty: u32,
+    report_id: u8,
+    pp: *const u8,
+    report: *mut u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let exists = c.buttons[t]
+            .iter()
+            .chain(c.values[t].iter())
+            .any(|cap| cap.report_id == report_id && cap_has_usage(cap));
+        if !exists {
+            return HIDP_STATUS_REPORT_DOES_NOT_EXIST;
+        }
+        std::ptr::write_bytes(report, 0, report_len as usize);
+        *report = report_id;
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_MaxUsageListLength(ty: u32, usage_page: u16, pp: *const u8) -> u32 {
+    let t = ty as usize;
+    if t > HIDP_FEATURE {
+        return 0;
+    }
+    let up_filter = if usage_page == 0 { None } else { Some(usage_page) };
+    with_preparsed(pp, |c| {
+        c.buttons[t]
+            .iter()
+            .filter(|cap| cap_matches(cap, up_filter, 0, None))
+            .map(|cap| cap.report_count as u32)
+            .sum()
+    })
+    .unwrap_or(0)
+}
+
+pub unsafe extern "win64" fn HidP_MaxDataListLength(ty: u32, pp: *const u8) -> u32 {
+    let t = ty as usize;
+    if t > HIDP_FEATURE {
+        return 0;
+    }
+    with_preparsed(pp, |c| {
+        let btn: u32 = c.buttons[t].iter().filter(|cap| cap_has_usage(cap)).map(|cap| cap.report_count as u32).sum();
+        let val: u32 = c.values[t]
+            .iter()
+            .filter(|cap| cap_has_usage(cap))
+            .map(|cap| if cap.is_range { (cap.usage_max - cap.usage_min) as u32 + 1 } else { 1 })
+            .sum();
+        btn + val
+    })
+    .unwrap_or(0)
+}
+
+fn collect_active_buttons(cap: &parse::ValueCap, report: &[u8], out: &mut Vec<(u16, u16, u16)>) {
+    let origin = cap_bit_origin(cap);
+    if cap.is_array {
+        let elem_bits = cap.bit_size as usize;
+        if elem_bits == 0 {
+            return;
+        }
+        for slot in 0..cap.report_count as usize {
+            let idx = extract_u32(report, origin + slot * elem_bits, elem_bits);
+            if idx != 0 && idx >= cap.array_index_min && idx <= cap.array_index_max {
+                let delta = (idx - cap.array_index_min) as u16;
+                let usage = cap.usage_min.wrapping_add(delta);
+                let data_idx = cap.data_index_min.wrapping_add(delta);
+                out.push((cap.usage_page, usage, data_idx));
+            }
+        }
+    } else {
+        let count = (cap.usage_max - cap.usage_min) as usize + 1;
+        for k in 0..count {
+            let bit = origin + k;
+            let byte = bit / 8;
+            if byte < report.len() && (report[byte] & (1u8 << (bit & 7))) != 0 {
+                let usage = cap.usage_min + k as u16;
+                let data_idx = cap.data_index_min + k as u16;
+                out.push((cap.usage_page, usage, data_idx));
+            }
+        }
+    }
+}
+
+unsafe fn get_usages_common(
+    ty: u32,
+    usage_page: Option<u16>,
+    link_collection: u16,
+    usage_length: *mut u32,
+    pp: *const u8,
+    report: *const u8,
+    report_len: u32,
+) -> Result<(Vec<(u16, u16)>, usize), NTSTATUS> {
+    if usage_length.is_null() {
+        return Err(HIDP_STATUS_INVALID_PREPARSED_DATA);
+    }
+    if report.is_null() || report_len == 0 {
+        return Err(HIDP_STATUS_INVALID_REPORT_LENGTH);
+    }
+    let cap_len = std::ptr::read_unaligned(usage_length) as usize;
+    let rep = std::slice::from_raw_parts(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = validate_report(c, ty, report_len)?;
+        let report_id = rep[0];
+        let mut matched_any = false;
+        let mut incompatible = false;
+        let mut found: Vec<(u16, u16, u16)> = Vec::new();
+        for cap in &c.buttons[t] {
+            if !cap_matches(cap, usage_page, link_collection, None) {
+                continue;
+            }
+            if cap.report_id != report_id {
+                incompatible = true;
+                continue;
+            }
+            matched_any = true;
+            collect_active_buttons(cap, rep, &mut found);
+        }
+        if !matched_any {
+            std::ptr::write_unaligned(usage_length, 0);
+            return Err(if incompatible { HIDP_STATUS_INCOMPATIBLE_REPORT_ID } else { HIDP_STATUS_USAGE_NOT_FOUND });
+        }
+        let pairs: Vec<(u16, u16)> = found.into_iter().map(|(up, u, _)| (up, u)).collect();
+        std::ptr::write_unaligned(usage_length, pairs.len() as u32);
+        Ok((pairs, cap_len))
+    });
+    match r {
+        Some(res) => res,
+        None => Err(HIDP_STATUS_INVALID_PREPARSED_DATA),
+    }
+}
+
+pub unsafe extern "win64" fn HidP_GetUsages(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage_list: *mut u16,
+    usage_length: *mut u32,
+    pp: *const u8,
+    report: *const u8,
+    report_len: u32,
+) -> NTSTATUS {
+    let (pairs, room) = match get_usages_common(ty, Some(usage_page), link_collection, usage_length, pp, report, report_len) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let n = if usage_list.is_null() { 0 } else { pairs.len().min(room) };
+    for (i, &(_, u)) in pairs.iter().take(n).enumerate() {
+        std::ptr::write_unaligned(usage_list.add(i), u);
+    }
+    if pairs.len() > room || (usage_list.is_null() && !pairs.is_empty()) {
+        HIDP_STATUS_BUFFER_TOO_SMALL
+    } else {
+        HIDP_STATUS_SUCCESS
+    }
+}
+
+pub unsafe extern "win64" fn HidP_GetUsagesEx(
+    ty: u32,
+    link_collection: u16,
+    button_list: *mut u8,
+    usage_length: *mut u32,
+    pp: *const u8,
+    report: *const u8,
+    report_len: u32,
+) -> NTSTATUS {
+    let (pairs, room) = match get_usages_common(ty, None, link_collection, usage_length, pp, report, report_len) {
+        Ok(v) => v,
+        Err(st) => return st,
+    };
+    let n = if button_list.is_null() { 0 } else { pairs.len().min(room) };
+    for (i, &(up, u)) in pairs.iter().take(n).enumerate() {
+        let mut entry = [0u8; 4];
+        entry[0..2].copy_from_slice(&u.to_le_bytes());
+        entry[2..4].copy_from_slice(&up.to_le_bytes());
+        std::ptr::copy_nonoverlapping(entry.as_ptr(), button_list.add(i * 4), 4);
+    }
+    if pairs.len() > room || (button_list.is_null() && !pairs.is_empty()) {
+        HIDP_STATUS_BUFFER_TOO_SMALL
+    } else {
+        HIDP_STATUS_SUCCESS
+    }
+}
+
+pub unsafe extern "win64" fn HidP_SetUsages(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage_list: *const u16,
+    usage_length: *mut u32,
+    pp: *const u8,
+    report: *mut u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if usage_length.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let count = std::ptr::read_unaligned(usage_length) as usize;
+    if count > 0 && usage_list.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    let rep = std::slice::from_raw_parts_mut(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let report_id = rep[0];
+        for i in 0..count {
+            let u = std::ptr::read_unaligned(usage_list.add(i));
+            let mut incompatible = false;
+            let mut found_cap: Option<&parse::ValueCap> = None;
+            for cap in &c.buttons[t] {
+                if !cap_matches(cap, Some(usage_page), link_collection, Some(u)) {
+                    continue;
+                }
+                if cap.report_id != report_id {
+                    incompatible = true;
+                    continue;
+                }
+                found_cap = Some(cap);
+                break;
+            }
+            let Some(cap) = found_cap else {
+                std::ptr::write_unaligned(usage_length, i as u32);
+                return if incompatible { HIDP_STATUS_INCOMPATIBLE_REPORT_ID } else { HIDP_STATUS_USAGE_NOT_FOUND };
+            };
+            let origin = cap_bit_origin(cap);
+            if cap.is_array {
+                let elem_bits = cap.bit_size as usize;
+                let selector = cap.array_index_min + (u - cap.usage_min) as u32;
+                let mut placed = false;
+                for slot in 0..cap.report_count as usize {
+                    let cur = extract_u32(rep, origin + slot * elem_bits, elem_bits);
+                    if cur == 0 {
+                        insert_u32(rep, origin + slot * elem_bits, elem_bits, selector);
+                        placed = true;
+                        break;
+                    }
+                }
+                if !placed {
+                    std::ptr::write_unaligned(usage_length, i as u32);
+                    return HIDP_STATUS_BUFFER_TOO_SMALL;
+                }
+            } else {
+                let bit = origin + (u - cap.usage_min) as usize;
+                if bit / 8 < rep.len() {
+                    rep[bit / 8] |= 1u8 << (bit & 7);
+                }
+            }
+        }
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_UnsetUsages(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage_list: *const u16,
+    usage_length: *mut u32,
+    pp: *const u8,
+    report: *mut u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if usage_length.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let count = std::ptr::read_unaligned(usage_length) as usize;
+    if count > 0 && usage_list.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    let rep = std::slice::from_raw_parts_mut(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let report_id = rep[0];
+        let mut any_pressed = false;
+        for i in 0..count {
+            let u = std::ptr::read_unaligned(usage_list.add(i));
+            let mut incompatible = false;
+            let mut found_cap: Option<&parse::ValueCap> = None;
+            for cap in &c.buttons[t] {
+                if !cap_matches(cap, Some(usage_page), link_collection, Some(u)) {
+                    continue;
+                }
+                if cap.report_id != report_id {
+                    incompatible = true;
+                    continue;
+                }
+                found_cap = Some(cap);
+                break;
+            }
+            let Some(cap) = found_cap else {
+                std::ptr::write_unaligned(usage_length, i as u32);
+                return if incompatible { HIDP_STATUS_INCOMPATIBLE_REPORT_ID } else { HIDP_STATUS_USAGE_NOT_FOUND };
+            };
+            let origin = cap_bit_origin(cap);
+            if cap.is_array {
+                let elem_bits = cap.bit_size as usize;
+                let selector = cap.array_index_min + (u - cap.usage_min) as u32;
+                for slot in 0..cap.report_count as usize {
+                    let cur = extract_u32(rep, origin + slot * elem_bits, elem_bits);
+                    if cur == selector {
+                        insert_u32(rep, origin + slot * elem_bits, elem_bits, 0);
+                        any_pressed = true;
+                        break;
+                    }
+                }
+            } else {
+                let bit = origin + (u - cap.usage_min) as usize;
+                if bit / 8 < rep.len() {
+                    let mask = 1u8 << (bit & 7);
+                    if rep[bit / 8] & mask != 0 {
+                        any_pressed = true;
+                        rep[bit / 8] &= !mask;
+                    }
+                }
+            }
+        }
+        if count > 0 && !any_pressed {
+            HIDP_STATUS_BUTTON_NOT_PRESSED
+        } else {
+            HIDP_STATUS_SUCCESS
+        }
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_GetUsageValue(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    usage_value: *mut u32,
+    pp: *const u8,
+    report: *const u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if usage_value.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let rep = std::slice::from_raw_parts(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let cap = match find_value_cap(c, t, usage_page, link_collection, usage, rep[0], false) {
+            Ok(cap) => cap,
+            Err(st) => return st,
+        };
+        let bit_count = cap.bit_size as usize;
+        if bit_count.div_ceil(8) > 4 {
+            return HIDP_STATUS_BUFFER_TOO_SMALL;
+        }
+        let bit_off = cap_bit_origin(cap) + ((usage - cap.usage_min) as usize) * bit_count;
+        let val = extract_u32(rep, bit_off, bit_count);
+        std::ptr::write_unaligned(usage_value, val);
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_GetScaledUsageValue(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    usage_value: *mut i32,
+    pp: *const u8,
+    report: *const u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if usage_value.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    // Windows zeroes *UsageValue upfront so failure paths leave 0.
+    std::ptr::write_unaligned(usage_value, 0);
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let rep = std::slice::from_raw_parts(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let cap = match find_value_cap(c, t, usage_page, link_collection, usage, rep[0], false) {
+            Ok(cap) => cap,
+            Err(st) => return st,
+        };
+        let bit_count = cap.bit_size as usize;
+        if bit_count.div_ceil(8) > 4 {
+            return HIDP_STATUS_BUFFER_TOO_SMALL;
+        }
+        let bit_off = cap_bit_origin(cap) + ((usage - cap.usage_min) as usize) * bit_count;
+        let raw = extract_u32(rep, bit_off, bit_count);
+        let signed = sign_extend_hid(raw, cap.bit_size, cap.logical_min);
+        if cap.logical_min > cap.logical_max || cap.physical_min > cap.physical_max {
+            return HIDP_STATUS_BAD_LOG_PHY_VALUES;
+        }
+        if signed < cap.logical_min as i64 || signed > cap.logical_max as i64 {
+            return HIDP_STATUS_VALUE_OUT_OF_RANGE;
+        }
+        let out_val = if cap.physical_min == 0 && cap.physical_max == 0 {
+            signed as i32
+        } else {
+            let lspan = cap.logical_max as i128 - cap.logical_min as i128;
+            if lspan == 0 {
+                cap.physical_min
+            } else {
+                let pspan = cap.physical_max as i128 - cap.physical_min as i128;
+                let num = (signed as i128 - cap.logical_min as i128) * pspan;
+                let scaled = if num >= 0 { (num + lspan / 2) / lspan } else { (num - lspan / 2) / lspan };
+                (cap.physical_min as i128 + scaled) as i32
+            }
+        };
+        std::ptr::write_unaligned(usage_value, out_val);
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_GetUsageValueArray(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    usage_value: *mut u8,
+    usage_value_byte_len: u16,
+    pp: *const u8,
+    report: *const u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let rep = std::slice::from_raw_parts(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let cap = match find_value_cap(c, t, usage_page, link_collection, usage, rep[0], true) {
+            Ok(cap) => cap,
+            Err(st) => return st,
+        };
+        let bit_count = (cap.bit_size as usize) * (cap.report_count as usize);
+        if bit_count.div_ceil(8) > usage_value_byte_len as usize || usage_value.is_null() {
+            return HIDP_STATUS_BUFFER_TOO_SMALL;
+        }
+        let dst = std::slice::from_raw_parts_mut(usage_value, usage_value_byte_len as usize);
+        extract_bits(rep, cap_bit_origin(cap), bit_count, dst);
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_SetUsageValue(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    usage_value: u32,
+    pp: *const u8,
+    report: *mut u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let rep = std::slice::from_raw_parts_mut(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let cap = match find_value_cap(c, t, usage_page, link_collection, usage, rep[0], false) {
+            Ok(cap) => cap,
+            Err(st) => return st,
+        };
+        let bit_count = cap.bit_size as usize;
+        if bit_count.div_ceil(8) > 4 {
+            return HIDP_STATUS_BUFFER_TOO_SMALL;
+        }
+        let bit_off = cap_bit_origin(cap) + ((usage - cap.usage_min) as usize) * bit_count;
+        insert_u32(rep, bit_off, bit_count, usage_value);
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_SetScaledUsageValue(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    usage_value: i32,
+    pp: *const u8,
+    report: *mut u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let rep = std::slice::from_raw_parts_mut(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let cap = match find_value_cap(c, t, usage_page, link_collection, usage, rep[0], false) {
+            Ok(cap) => cap,
+            Err(st) => return st,
+        };
+        if cap.logical_min > cap.logical_max || cap.physical_min > cap.physical_max {
+            return HIDP_STATUS_BAD_LOG_PHY_VALUES;
+        }
+        let bit_count = cap.bit_size as usize;
+        if bit_count.div_ceil(8) > 4 {
+            return HIDP_STATUS_BUFFER_TOO_SMALL;
+        }
+        let logical = if cap.physical_min == 0 && cap.physical_max == 0 {
+            usage_value
+        } else {
+            let pspan = cap.physical_max as i128 - cap.physical_min as i128;
+            if pspan == 0 {
+                return HIDP_STATUS_BAD_LOG_PHY_VALUES;
+            }
+            let lspan = cap.logical_max as i128 - cap.logical_min as i128;
+            let num = (usage_value as i128 - cap.physical_min as i128) * lspan;
+            let scaled = if num >= 0 { (num + pspan / 2) / pspan } else { (num - pspan / 2) / pspan };
+            (cap.logical_min as i128 + scaled) as i32
+        };
+        let bit_off = cap_bit_origin(cap) + ((usage - cap.usage_min) as usize) * bit_count;
+        insert_u32(rep, bit_off, bit_count, logical as u32);
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_SetUsageValueArray(
+    ty: u32,
+    usage_page: u16,
+    link_collection: u16,
+    usage: u16,
+    usage_value: *const u8,
+    usage_value_byte_len: u16,
+    pp: *const u8,
+    report: *mut u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let rep = std::slice::from_raw_parts_mut(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let cap = match find_value_cap(c, t, usage_page, link_collection, usage, rep[0], true) {
+            Ok(cap) => cap,
+            Err(st) => return st,
+        };
+        let bit_count = (cap.bit_size as usize) * (cap.report_count as usize);
+        if bit_count.div_ceil(8) > usage_value_byte_len as usize || usage_value.is_null() {
+            return HIDP_STATUS_BUFFER_TOO_SMALL;
+        }
+        let src = std::slice::from_raw_parts(usage_value, usage_value_byte_len as usize);
+        insert_bits(rep, cap_bit_origin(cap), bit_count, src);
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_GetData(
+    ty: u32,
+    data_list: *mut u8,
+    data_length: *mut u32,
+    pp: *const u8,
+    report: *const u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if data_length.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let room = std::ptr::read_unaligned(data_length) as usize;
+    let rep = std::slice::from_raw_parts(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        let report_id = rep[0];
+        let mut matched_any = false;
+        let mut incompatible = false;
+        // Collect (data_index, raw_value) pairs in declaration order.
+        let mut items: Vec<(u16, u32)> = Vec::new();
+        for cap in &c.buttons[t] {
+            if !cap_has_usage(cap) {
+                continue;
+            }
+            if cap.report_id != report_id {
+                incompatible = true;
+                continue;
+            }
+            matched_any = true;
+            if cap.bit_size == 0 {
+                continue;
+            }
+            let mut active = Vec::new();
+            collect_active_buttons(cap, rep, &mut active);
+            for (_, _, di) in active {
+                items.push((di, 1));
+            }
+        }
+        for cap in &c.values[t] {
+            if !cap_has_usage(cap) {
+                continue;
+            }
+            if cap.report_id != report_id {
+                incompatible = true;
+                continue;
+            }
+            matched_any = true;
+            if cap.bit_size == 0 {
+                continue;
+            }
+            let bit_count = cap.bit_size as usize;
+            if cap.is_range {
+                if bit_count.div_ceil(8) > 4 {
+                    return HIDP_STATUS_BUFFER_TOO_SMALL;
+                }
+                let origin = cap_bit_origin(cap);
+                for k in 0..=(cap.usage_max - cap.usage_min) {
+                    let val = extract_u32(rep, origin + (k as usize) * bit_count, bit_count);
+                    items.push((cap.data_index_min + k, val));
+                }
+            } else if cap.report_count == 1 {
+                if bit_count.div_ceil(8) > 4 {
+                    return HIDP_STATUS_BUFFER_TOO_SMALL;
+                }
+                let val = extract_u32(rep, cap_bit_origin(cap), bit_count);
+                items.push((cap.data_index_min, val));
+            }
+        }
+        if !matched_any {
+            std::ptr::write_unaligned(data_length, 0);
+            return if incompatible { HIDP_STATUS_INCOMPATIBLE_REPORT_ID } else { HIDP_STATUS_USAGE_NOT_FOUND };
+        }
+        items.sort_by_key(|&(di, _)| di);
+        std::ptr::write_unaligned(data_length, items.len() as u32);
+        let to_write = if data_list.is_null() { 0 } else { items.len().min(room) };
+        for (i, &(di, val)) in items.iter().take(to_write).enumerate() {
+            // HIDP_DATA (8 bytes): USHORT DataIndex, USHORT Reserved, ULONG RawValue / BOOLEAN On.
+            let mut raw = [0u8; 8];
+            raw[0..2].copy_from_slice(&di.to_le_bytes());
+            raw[4..8].copy_from_slice(&val.to_le_bytes());
+            std::ptr::copy_nonoverlapping(raw.as_ptr(), data_list.add(i * 8), 8);
+        }
+        if items.len() > room || (data_list.is_null() && !items.is_empty()) {
+            HIDP_STATUS_BUFFER_TOO_SMALL
+        } else {
+            HIDP_STATUS_SUCCESS
+        }
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
+}
+
+pub unsafe extern "win64" fn HidP_SetData(
+    ty: u32,
+    data_list: *const u8,
+    data_length: *mut u32,
+    pp: *const u8,
+    report: *mut u8,
+    report_len: u32,
+) -> NTSTATUS {
+    if data_length.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    if report.is_null() || report_len == 0 {
+        return HIDP_STATUS_INVALID_REPORT_LENGTH;
+    }
+    let count = std::ptr::read_unaligned(data_length) as usize;
+    if count > 0 && data_list.is_null() {
+        return HIDP_STATUS_INVALID_PREPARSED_DATA;
+    }
+    let rep = std::slice::from_raw_parts_mut(report, report_len as usize);
+    let r = with_preparsed(pp, |c| {
+        let t = match validate_report(c, ty, report_len) {
+            Ok(t) => t,
+            Err(st) => return st,
+        };
+        if count == 0 {
+            std::ptr::write_unaligned(data_length, 0);
+            return HIDP_STATUS_REPORT_DOES_NOT_EXIST;
+        }
+        let report_id = rep[0];
+        for i in 0..count {
+            let mut entry = [0u8; 8];
+            std::ptr::copy_nonoverlapping(data_list.add(i * 8), entry.as_mut_ptr(), 8);
+            let di = u16::from_le_bytes([entry[0], entry[1]]);
+            let raw_val = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+            let on = entry[4] != 0;
+
+            let mut incompatible = false;
+            let mut found_btn: Option<&parse::ValueCap> = None;
+            let mut found_val: Option<&parse::ValueCap> = None;
+            for cap in &c.buttons[t] {
+                if !cap_has_usage(cap) || di < cap.data_index_min || di > cap.data_index_max {
+                    continue;
+                }
+                if cap.report_id != report_id {
+                    incompatible = true;
+                    continue;
+                }
+                found_btn = Some(cap);
+                break;
+            }
+            if found_btn.is_none() {
+                for cap in &c.values[t] {
+                    if !cap_has_usage(cap) || di < cap.data_index_min || di > cap.data_index_max {
+                        continue;
+                    }
+                    if cap.report_id != report_id {
+                        incompatible = true;
+                        continue;
+                    }
+                    found_val = Some(cap);
+                    break;
+                }
+            }
+            if let Some(cap) = found_btn {
+                let origin = cap_bit_origin(cap);
+                if cap.is_array {
+                    let elem_bits = cap.bit_size as usize;
+                    let lookup = cap.array_index_min + (di - cap.data_index_min) as u32;
+                    let slots = cap.report_count as usize;
+                    if raw_val != 0 {
+                        let mut placed = false;
+                        for slot in 0..slots {
+                            let cur = extract_u32(rep, origin + slot * elem_bits, elem_bits);
+                            if cur == 0 {
+                                insert_u32(rep, origin + slot * elem_bits, elem_bits, lookup);
+                                placed = true;
+                                break;
+                            }
+                        }
+                        if !placed {
+                            std::ptr::write_unaligned(data_length, i as u32);
+                            return HIDP_STATUS_BUFFER_TOO_SMALL;
+                        }
+                    } else {
+                        let mut found_slot: Option<usize> = None;
+                        for slot in 0..slots {
+                            let cur = extract_u32(rep, origin + slot * elem_bits, elem_bits);
+                            if cur == lookup {
+                                found_slot = Some(slot);
+                                break;
+                            }
+                        }
+                        let Some(slot) = found_slot else {
+                            std::ptr::write_unaligned(data_length, i as u32);
+                            return HIDP_STATUS_BUTTON_NOT_PRESSED;
+                        };
+                        for s in slot..slots - 1 {
+                            let next = extract_u32(rep, origin + (s + 1) * elem_bits, elem_bits);
+                            insert_u32(rep, origin + s * elem_bits, elem_bits, next);
+                        }
+                        insert_u32(rep, origin + (slots - 1) * elem_bits, elem_bits, 0);
+                    }
+                } else {
+                    let bit = origin + (di - cap.data_index_min) as usize;
+                    if bit / 8 < rep.len() {
+                        let mask = 1u8 << (bit & 7);
+                        if on {
+                            rep[bit / 8] |= mask;
+                        } else if rep[bit / 8] & mask == 0 {
+                            std::ptr::write_unaligned(data_length, i as u32);
+                            return HIDP_STATUS_BUTTON_NOT_PRESSED;
+                        } else {
+                            rep[bit / 8] &= !mask;
+                        }
+                    }
+                }
+            } else if let Some(cap) = found_val {
+                if !cap.is_range && cap.report_count > 1 {
+                    std::ptr::write_unaligned(data_length, i as u32);
+                    return HIDP_STATUS_IS_VALUE_ARRAY;
+                }
+                let bit_count = cap.bit_size as usize;
+                if bit_count.div_ceil(8) > 4 {
+                    std::ptr::write_unaligned(data_length, i as u32);
+                    return HIDP_STATUS_BUFFER_TOO_SMALL;
+                }
+                let bit_off = cap_bit_origin(cap) + ((di - cap.data_index_min) as usize) * bit_count;
+                insert_u32(rep, bit_off, bit_count, raw_val);
+            } else {
+                std::ptr::write_unaligned(data_length, i as u32);
+                return if incompatible { HIDP_STATUS_INCOMPATIBLE_REPORT_ID } else { HIDP_STATUS_DATA_INDEX_NOT_FOUND };
+            }
+        }
+        std::ptr::write_unaligned(data_length, count as u32);
+        HIDP_STATUS_SUCCESS
+    });
+    r.unwrap_or(HIDP_STATUS_INVALID_PREPARSED_DATA)
 }
 
 #[cfg(test)]
@@ -1208,6 +2235,247 @@ pub(crate) mod tests {
             let gone = CreateFileW(path.as_ptr(), GENERIC_READ, 3, std::ptr::null_mut(), 3, 0, std::ptr::null_mut());
             assert_eq!(gone, INVALID_HANDLE_VALUE);
             assert_eq!(crate::teb::last_error(), err::ERROR_FILE_NOT_FOUND);
+        }
+    }
+
+    fn alloc_test_preparsed(desc: &[u8]) -> *mut u8 {
+        let caps = Arc::new(parse::parse(desc).unwrap());
+        let p = Box::into_raw(Box::new(Preparsed { _magic: *b"HidP KDR", caps })) as *mut u8;
+        preparsed().lock().unwrap().insert(p as usize);
+        p
+    }
+
+    #[test]
+    fn hidp_dualsense_usages_values_arrays_and_data_roundtrip() {
+        unsafe {
+            let pp = alloc_test_preparsed(&parse::tests::dualsense_usb());
+            let mut caps = [0u8; 64];
+            assert_eq!(HidP_GetCaps(pp, caps.as_mut_ptr()), HIDP_STATUS_SUCCESS);
+            let in_len = u16::from_le_bytes([caps[4], caps[5]]) as u32;
+            assert_eq!(in_len, 64);
+
+            // Specific caps filtering + BUFFER_TOO_SMALL reporting required count.
+            let mut cnt = 1u16;
+            let mut one_vc = [0u8; 72];
+            assert_eq!(HidP_GetSpecificValueCaps(0, 1, 0, 0, one_vc.as_mut_ptr(), &mut cnt, pp), HIDP_STATUS_BUFFER_TOO_SMALL);
+            assert_eq!(cnt, 7); // X, Y, Z, Rz, Rx, Ry, Hat on Generic Desktop (page 1)
+            let mut hat_cnt = 1u16;
+            assert_eq!(HidP_GetSpecificValueCaps(0, 1, 0, 0x39, one_vc.as_mut_ptr(), &mut hat_cnt, pp), HIDP_STATUS_SUCCESS);
+            assert_eq!(hat_cnt, 1);
+            let mut btn_cnt = 4u16;
+            let mut btn_buf = [0u8; 72 * 4];
+            assert_eq!(HidP_GetSpecificButtonCaps(0, 9, 0, 0, btn_buf.as_mut_ptr(), &mut btn_cnt, pp), HIDP_STATUS_SUCCESS);
+            assert_eq!(btn_cnt, 1);
+
+            // Max lengths.
+            assert_eq!(HidP_MaxUsageListLength(0, 9, pp), 15);
+            assert_eq!(HidP_MaxUsageListLength(0, 0, pp), 15 + 13);
+            assert_eq!(HidP_MaxUsageListLength(99, 0, pp), 0);
+            assert_eq!(HidP_MaxDataListLength(0, pp), 15 + 13 + 9);
+
+            // InitializeReportForID.
+            let mut rep = [0xAAu8; 64];
+            assert_eq!(HidP_InitializeReportForID(0, 0x77, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_REPORT_DOES_NOT_EXIST);
+            assert_eq!(HidP_InitializeReportForID(0, 0x01, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(rep[0], 0x01);
+            assert!(rep[1..].iter().all(|&b| b == 0));
+
+            // Set & get X/Y sticks + 4-bit Hat Switch (byte 8 low nibble) with physical scaling 0..7 -> 0..315 deg.
+            assert_eq!(HidP_SetUsageValue(0, 1, 0, 0x30, 0xAB, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(HidP_SetUsageValue(0, 1, 0, 0x31, 0x34, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(HidP_SetScaledUsageValue(0, 1, 0, 0x39, 135, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(rep[1], 0xAB);
+            assert_eq!(rep[2], 0x34);
+            assert_eq!(rep[8] & 0x0F, 3); // 3 * 45 = 135 deg
+            let mut raw = 0u32;
+            assert_eq!(HidP_GetUsageValue(0, 1, 0, 0x39, &mut raw, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(raw, 3);
+            let mut scaled = -1i32;
+            assert_eq!(HidP_GetScaledUsageValue(0, 1, 0, 0x39, &mut scaled, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(scaled, 135);
+            // Hat value 8 is outside logical 0..=7 -> HIDP_STATUS_VALUE_OUT_OF_RANGE and *value == 0.
+            rep[8] = (rep[8] & 0xF0) | 8;
+            scaled = 999;
+            assert_eq!(HidP_GetScaledUsageValue(0, 1, 0, 0x39, &mut scaled, pp, rep.as_ptr(), in_len), HIDP_STATUS_VALUE_OUT_OF_RANGE);
+            assert_eq!(scaled, 0);
+            rep[8] = (rep[8] & 0xF0) | 3;
+
+            // Unaligned 15-bit button range starting at byte 8 bit 4.
+            let press = [1u16, 4, 5, 15];
+            let mut plen = press.len() as u32;
+            assert_eq!(HidP_SetUsages(0, 9, 0, press.as_ptr(), &mut plen, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(rep[8] & 0xF0, 0x90); // buttons 1 (bit 4) and 4 (bit 7)
+            assert_eq!(rep[9] & 0x01, 0x01); // button 5 (byte 9 bit 0)
+            assert_eq!(rep[10] & 0x04, 0x04); // button 15 (byte 10 bit 2)
+
+            // Buffer too small reports full count; full buffer reads exact buttons.
+            let mut uout = [0u16; 8];
+            let mut ulen = 2u32;
+            assert_eq!(HidP_GetUsages(0, 9, 0, uout.as_mut_ptr(), &mut ulen, pp, rep.as_ptr(), in_len), HIDP_STATUS_BUFFER_TOO_SMALL);
+            assert_eq!(ulen, 4);
+            assert_eq!(HidP_GetUsages(0, 9, 0, uout.as_mut_ptr(), &mut ulen, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(&uout[..4], &[1, 4, 5, 15]);
+
+            // GetUsagesEx returns USAGE_AND_PAGE pairs.
+            let mut ex = [0u8; 32];
+            let mut ex_len = 8u32;
+            assert_eq!(HidP_GetUsagesEx(0, 0, ex.as_mut_ptr(), &mut ex_len, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(ex_len, 4);
+            assert_eq!(u16::from_le_bytes([ex[0], ex[1]]), 1);
+            assert_eq!(u16::from_le_bytes([ex[2], ex[3]]), 9);
+
+            // Unset button 4, verify button 4 cleared and unsetting again gives BUTTON_NOT_PRESSED.
+            let mut unlen = 1u32;
+            assert_eq!(HidP_UnsetUsages(0, 9, 0, &4u16, &mut unlen, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(HidP_UnsetUsages(0, 9, 0, &4u16, &mut unlen, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_BUTTON_NOT_PRESSED);
+
+            // Incompatible report ID detection.
+            let mut wrong_rep = rep;
+            wrong_rep[0] = 0x02;
+            let mut dummy = 8u32;
+            assert_eq!(HidP_GetUsages(0, 9, 0, uout.as_mut_ptr(), &mut dummy, pp, wrong_rep.as_ptr(), in_len), HIDP_STATUS_INCOMPATIBLE_REPORT_ID);
+            assert_eq!(HidP_GetUsageValue(0, 1, 0, 0x30, &mut raw, pp, wrong_rep.as_ptr(), in_len), HIDP_STATUS_INCOMPATIBLE_REPORT_ID);
+
+            // Value array (vendor 0x22, 52 bytes) vs scalar (NOT_VALUE_ARRAY).
+            let mut arr_in = [0u8; 52];
+            for (i, b) in arr_in.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(3).wrapping_add(1);
+            }
+            assert_eq!(HidP_SetUsageValueArray(0, 0xff00, 0, 0x22, arr_in.as_ptr(), 52, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            let mut arr_out = [0u8; 52];
+            assert_eq!(HidP_GetUsageValueArray(0, 0xff00, 0, 0x22, arr_out.as_mut_ptr(), 52, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(arr_out, arr_in);
+            assert_eq!(HidP_GetUsageValueArray(0, 1, 0, 0x30, arr_out.as_mut_ptr(), 52, pp, rep.as_ptr(), in_len), HIDP_STATUS_NOT_VALUE_ARRAY);
+
+            // GetData / SetData roundtrip on DualSense report.
+            let mut dlen = 32u32;
+            let mut dbuf = [0u8; 8 * 32];
+            assert_eq!(HidP_GetData(0, dbuf.as_mut_ptr(), &mut dlen, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            // 8 scalar values (X,Y,Z,Rz,Rx,Ry,vendor 0x20,hat) + 3 active buttons (1,5,15) = 11 items.
+            assert_eq!(dlen, 11);
+            let mut rep2 = [0u8; 64];
+            rep2[0] = 0x01;
+            let mut set_len = dlen;
+            assert_eq!(HidP_SetData(0, dbuf.as_ptr(), &mut set_len, pp, rep2.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(set_len, dlen);
+            assert_eq!(&rep2[..12], &rep[..12]);
+
+            // SetData with 0 length returns REPORT_DOES_NOT_EXIST; value array data index returns IS_VALUE_ARRAY.
+            let mut zero = 0u32;
+            assert_eq!(HidP_SetData(0, dbuf.as_ptr(), &mut zero, pp, rep2.as_mut_ptr(), in_len), HIDP_STATUS_REPORT_DOES_NOT_EXIST);
+            let arr_di = with_preparsed(pp, |c| c.values[0].iter().find(|v| v.usage_min == 0x22).unwrap().data_index_min).unwrap();
+            let mut bad_entry = [0u8; 8];
+            bad_entry[0..2].copy_from_slice(&arr_di.to_le_bytes());
+            let mut one = 1u32;
+            assert_eq!(HidP_SetData(0, bad_entry.as_ptr(), &mut one, pp, rep2.as_mut_ptr(), in_len), HIDP_STATUS_IS_VALUE_ARRAY);
+            assert_eq!(one, 0);
+
+            assert_eq!(HidD_FreePreparsedData(pp), 1);
+        }
+    }
+
+    #[test]
+    fn hidp_signed_scaling_arrays_and_link_collection_tree() {
+        // Synthetic unnumbered descriptor:
+        // TLC (App, Generic Desktop / Gamepad)
+        //   Child 1 (Physical, Pointer):
+        //     X (8-bit signed -128..127, no physical)
+        //     Z (30-bit unsigned 0..0x3fffffff, physical -2147483648..2147483647)
+        //     Ry (8-bit bad logical min 10 > max 5)
+        //   Child 2 (Logical, Usage 0x02):
+        //     Keyboard array (UsageMin 0x08..UsageMax 0x0B, 8-bit x 2 slots, Data/Array)
+        let desc: Vec<u8> = [
+            0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, // TLC Gamepad
+            0x09, 0x01, 0xA1, 0x00, // Child 1: Physical Pointer
+            0x09, 0x30, 0x15, 0x80, 0x25, 0x7F, 0x35, 0x00, 0x45, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // X
+            0x09, 0x32, 0x15, 0x00, 0x27, 0xFF, 0xFF, 0xFF, 0x3F, 0x37, 0x00, 0x00, 0x00, 0x80, 0x47, 0xFF, 0xFF, 0xFF, 0x7F, 0x75, 0x1E, 0x95, 0x01, 0x81, 0x02, // Z (30-bit)
+            0x75, 0x02, 0x95, 0x01, 0x81, 0x01, // 2-bit const pad
+            0x09, 0x34, 0x15, 0x0A, 0x25, 0x05, 0x35, 0x00, 0x45, 0x00, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // Ry bad log
+            0xC0, // End Child 1
+            0x09, 0x02, 0xA1, 0x02, // Child 2: Logical
+            0x05, 0x07, 0x19, 0x08, 0x29, 0x0B, 0x15, 0x00, 0x25, 0x04, 0x75, 0x08, 0x95, 0x02, 0x81, 0x00, // Array 2x8-bit
+            0xC0, // End Child 2
+            0xC0, // End TLC
+        ]
+        .to_vec();
+
+        unsafe {
+            let pp = alloc_test_preparsed(&desc);
+            // Link collection tree: 3 nodes; root has 2 children (first=2, next_sibling of 2 is 1).
+            let mut nlen = 1u32;
+            let mut nodes = [0u8; 24 * 3];
+            assert_eq!(HidP_GetLinkCollectionNodes(nodes.as_mut_ptr(), &mut nlen, pp), HIDP_STATUS_BUFFER_TOO_SMALL);
+            assert_eq!(nlen, 3);
+            assert_eq!(HidP_GetLinkCollectionNodes(nodes.as_mut_ptr(), &mut nlen, pp), HIDP_STATUS_SUCCESS);
+            // Node 0: NumberOfChildren=2, FirstChild=2.
+            assert_eq!(u16::from_le_bytes([nodes[6], nodes[7]]), 2);
+            assert_eq!(u16::from_le_bytes([nodes[10], nodes[11]]), 2);
+            // Node 2: Parent=0, NextSibling=1, CollectionType=2 (Logical).
+            assert_eq!(u16::from_le_bytes([nodes[48 + 4], nodes[48 + 5]]), 0);
+            assert_eq!(u16::from_le_bytes([nodes[48 + 8], nodes[48 + 9]]), 1);
+            assert_eq!(nodes[48 + 12], 2);
+
+            let mut caps = [0u8; 64];
+            assert_eq!(HidP_GetCaps(pp, caps.as_mut_ptr()), HIDP_STATUS_SUCCESS);
+            let in_len = u16::from_le_bytes([caps[4], caps[5]]) as u32;
+            // 1 (report id 0) + 1 (X) + 4 (Z + 2b pad) + 1 (Ry) + 2 (array) = 9 bytes.
+            assert_eq!(in_len, 9);
+            let mut rep = [0u8; 9];
+
+            // Signed 8-bit X (-128 -> 0x80 raw, -128 scaled) in link collection 1 only.
+            assert_eq!(HidP_SetUsageValue(0, 1, 2, 0x30, 0x80, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_USAGE_NOT_FOUND);
+            assert_eq!(HidP_SetUsageValue(0, 1, 1, 0x30, (-128i32) as u32, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            let mut uval = 0u32;
+            let mut sval = 0i32;
+            assert_eq!(HidP_GetUsageValue(0, 1, 1, 0x30, &mut uval, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(uval, 0x80);
+            assert_eq!(HidP_GetScaledUsageValue(0, 1, 1, 0x30, &mut sval, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(sval, -128);
+
+            // Wide 30-bit Z -> full i32 physical range without 32-bit overflow.
+            assert_eq!(HidP_SetUsageValue(0, 1, 0, 0x32, 0x3FFF_FFFF, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(HidP_GetScaledUsageValue(0, 1, 0, 0x32, &mut sval, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(sval, i32::MAX);
+            assert_eq!(HidP_SetUsageValue(0, 1, 0, 0x32, 0, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(HidP_GetScaledUsageValue(0, 1, 0, 0x32, &mut sval, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!(sval, i32::MIN);
+
+            // Bad logical min > max -> HIDP_STATUS_BAD_LOG_PHY_VALUES.
+            assert_eq!(HidP_GetScaledUsageValue(0, 1, 0, 0x34, &mut sval, pp, rep.as_ptr(), in_len), HIDP_STATUS_BAD_LOG_PHY_VALUES);
+            assert_eq!(HidP_SetScaledUsageValue(0, 1, 0, 0x34, 0, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_BAD_LOG_PHY_VALUES);
+
+            // Array button selectors (2 slots): setting 3 usages fills 2 slots and returns BUFFER_TOO_SMALL.
+            let keys = [0x09u16, 0x0B, 0x0A];
+            let mut klen = 3u32;
+            assert_eq!(HidP_SetUsages(0, 7, 2, keys.as_ptr(), &mut klen, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_BUFFER_TOO_SMALL);
+            assert_eq!(klen, 2);
+            assert_eq!(rep[7], 2); // 0x09 is selector 2 (0x08 -> 1, 0x09 -> 2)
+            assert_eq!(rep[8], 4); // 0x0B is selector 4
+            let mut got = [0u16; 4];
+            let mut glen = 4u32;
+            assert_eq!(HidP_GetUsages(0, 7, 2, got.as_mut_ptr(), &mut glen, pp, rep.as_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!((glen, got[0], got[1]), (2, 0x09, 0x0B));
+
+            // SetData unsetting first array button shifts remaining slot left cleanly.
+            let arr_di_min = with_preparsed(pp, |c| c.buttons[0][0].data_index_min).unwrap();
+            let mut unset_entry = [0u8; 8];
+            unset_entry[0..2].copy_from_slice(&(arr_di_min + 1).to_le_bytes()); // usage 0x09
+            let mut one = 1u32;
+            assert_eq!(HidP_SetData(0, unset_entry.as_ptr(), &mut one, pp, rep.as_mut_ptr(), in_len), HIDP_STATUS_SUCCESS);
+            assert_eq!((rep[7], rep[8]), (4, 0));
+
+            assert_eq!(HidD_FreePreparsedData(pp), 1);
+
+            // Full 0..=0xFFFF value range must not overflow u16 in parse() or HidP_MaxDataListLength().
+            let wide_range_desc: [u8; 25] = [
+                0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, // TLC Gamepad
+                0x1A, 0x00, 0x00, 0x2A, 0xFF, 0xFF, // UsageMin 0x0000, UsageMax 0xFFFF
+                0x15, 0x00, 0x25, 0xFF, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // 8-bit value
+                0xC0, 0x00, 0x00,
+            ];
+            let pp_wide = alloc_test_preparsed(&wide_range_desc[..23]);
+            assert_eq!(HidP_MaxDataListLength(0, pp_wide), 65_536);
+            assert_eq!(HidD_FreePreparsedData(pp_wide), 1);
         }
     }
 }

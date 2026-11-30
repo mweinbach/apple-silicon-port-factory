@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::com::{
-    com_call_add_ref, com_call_qi, com_call_release, guid, read_guid, register_vtable,
-    write_null_out, Guid, IID_IUnknown,
+    com_call_add_ref, com_call_qi, com_call_release, read_guid, register_vtable, write_null_out,
+    Guid, IID_IUnknown,
 };
 use crate::misc::ole32::{CoTaskMemAlloc, CoTaskMemFree};
 use crate::strings::{read_wide_units_z, DEFAULT_MAX_STR_LEN};
@@ -26,10 +26,10 @@ use super::{
     MF_ATTRIBUTES_MATCH_INTERSECTION, MF_ATTRIBUTES_MATCH_OUR_ITEMS, MF_ATTRIBUTES_MATCH_SMALLER,
     MF_ATTRIBUTES_MATCH_THEIR_ITEMS, MF_ATTRIBUTE_BLOB, MF_ATTRIBUTE_DOUBLE, MF_ATTRIBUTE_GUID,
     MF_ATTRIBUTE_IUNKNOWN, MF_ATTRIBUTE_STRING, MF_ATTRIBUTE_UINT32, MF_ATTRIBUTE_UINT64,
-    MF_E_ATTRIBUTENOTFOUND, MF_E_BUFFERTOOSMALL, MF_MEDIATYPE_EQUAL_FORMAT_DATA,
+    MF_E_ATTRIBUTENOTFOUND, MF_E_INVALIDTYPE, MF_MEDIATYPE_EQUAL_FORMAT_DATA,
     MF_MEDIATYPE_EQUAL_FORMAT_TYPES, MF_MEDIATYPE_EQUAL_FORMAT_USER_DATA,
-    MF_MEDIATYPE_EQUAL_MAJOR_TYPES, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_FIXED_SIZE_SAMPLES,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_MT_USER_DATA, STRSAFE_E_INSUFFICIENT_BUFFER,
+    MF_MEDIATYPE_EQUAL_MAJOR_TYPES, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_MAJOR_TYPE,
+    MF_MT_SUBTYPE, MF_MT_USER_DATA, STRSAFE_E_INSUFFICIENT_BUFFER,
 };
 
 const VT_EMPTY: u16 = 0;
@@ -41,21 +41,6 @@ const VT_LPWSTR: u16 = 31;
 const VT_BLOB: u16 = 65;
 const VT_CLSID: u16 = 72;
 const VT_VECTOR_UI1: u16 = 0x1011; // 4113
-
-// Common uncompressed media subtype GUIDs (for IMFMediaType::IsCompressedFormat)
-const MF_AUDIO_FORMAT_PCM: Guid = guid("00000001-0000-0010-8000-00aa00389b71");
-const MF_AUDIO_FORMAT_FLOAT: Guid = guid("00000003-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_RGB32: Guid = guid("00000016-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_ARGB32: Guid = guid("00000015-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_RGB24: Guid = guid("00000014-0000-0010-8000-00aa00389b71");
-pub(super) const MF_VIDEO_FORMAT_NV12: Guid = guid("3231564e-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_YUY2: Guid = guid("32595559-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_YV12: Guid = guid("32315659-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_IYUV: Guid = guid("56555949-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_I420: Guid = guid("30323449-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_UYVY: Guid = guid("59565955-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_P010: Guid = guid("30313050-0000-0010-8000-00aa00389b71");
-const MF_VIDEO_FORMAT_AYUV: Guid = guid("56555941-0000-0010-8000-00aa00389b71");
 
 #[derive(Clone)]
 enum AttrValue {
@@ -226,8 +211,8 @@ unsafe fn read_propvariant(pv: *const u8, retain_unknown: bool) -> Result<AttrVa
             }
             Ok(AttrValue::Unknown(p))
         }
-        VT_EMPTY => Err(E_INVALIDARG),
-        _ => Err(E_INVALIDARG),
+        VT_EMPTY => Err(MF_E_INVALIDTYPE),
+        _ => Err(MF_E_INVALIDTYPE),
     }
 }
 
@@ -628,7 +613,7 @@ unsafe extern "win64" fn attr_get_uint32(this: usize, key: *const Guid, out: *mu
         }
         other => {
             other.release_if_unk();
-            MF_E_ATTRIBUTENOTFOUND
+            MF_E_INVALIDTYPE
         }
     }
 }
@@ -650,7 +635,7 @@ unsafe extern "win64" fn attr_get_uint64(this: usize, key: *const Guid, out: *mu
         }
         other => {
             other.release_if_unk();
-            MF_E_ATTRIBUTENOTFOUND
+            MF_E_INVALIDTYPE
         }
     }
 }
@@ -672,7 +657,7 @@ unsafe extern "win64" fn attr_get_double(this: usize, key: *const Guid, out: *mu
         }
         other => {
             other.release_if_unk();
-            MF_E_ATTRIBUTENOTFOUND
+            MF_E_INVALIDTYPE
         }
     }
 }
@@ -694,7 +679,7 @@ unsafe extern "win64" fn attr_get_guid(this: usize, key: *const Guid, out: *mut 
         }
         other => {
             other.release_if_unk();
-            MF_E_ATTRIBUTENOTFOUND
+            MF_E_INVALIDTYPE
         }
     }
 }
@@ -720,7 +705,7 @@ unsafe extern "win64" fn attr_get_string_length(
         }
         other => {
             other.release_if_unk();
-            MF_E_ATTRIBUTENOTFOUND
+            MF_E_INVALIDTYPE
         }
     }
 }
@@ -740,12 +725,15 @@ unsafe extern "win64" fn attr_get_string(
     };
     let AttrValue::String(units) = v else {
         v.release_if_unk();
-        return MF_E_ATTRIBUTENOTFOUND;
+        return MF_E_INVALIDTYPE;
     };
     if !out_len.is_null() {
         std::ptr::write_unaligned(out_len, units.len() as u32);
     }
     if buf.is_null() || (buf_cch as usize) < units.len() + 1 {
+        if !buf.is_null() && buf_cch > 0 {
+            std::ptr::write_unaligned(buf, 0u16);
+        }
         return STRSAFE_E_INSUFFICIENT_BUFFER;
     }
     if !units.is_empty() {
@@ -761,11 +749,13 @@ unsafe extern "win64" fn attr_get_allocated_string(
     out_ptr: *mut *mut u16,
     out_len: *mut u32,
 ) -> HRESULT {
-    if out_ptr.is_null() || out_len.is_null() {
+    if out_ptr.is_null() {
         return E_POINTER;
     }
     std::ptr::write_unaligned(out_ptr, std::ptr::null_mut());
-    std::ptr::write_unaligned(out_len, 0);
+    if !out_len.is_null() {
+        std::ptr::write_unaligned(out_len, 0);
+    }
     let (Some(h), Some(k)) = (hdr_ref(this), read_guid(key)) else {
         return E_INVALIDARG;
     };
@@ -774,7 +764,7 @@ unsafe extern "win64" fn attr_get_allocated_string(
     };
     let AttrValue::String(units) = v else {
         v.release_if_unk();
-        return MF_E_ATTRIBUTENOTFOUND;
+        return MF_E_INVALIDTYPE;
     };
     let mem = CoTaskMemAlloc((units.len() + 1) * 2) as *mut u16;
     if mem.is_null() {
@@ -785,7 +775,9 @@ unsafe extern "win64" fn attr_get_allocated_string(
     }
     std::ptr::write_unaligned(mem.add(units.len()), 0u16);
     std::ptr::write_unaligned(out_ptr, mem);
-    std::ptr::write_unaligned(out_len, units.len() as u32);
+    if !out_len.is_null() {
+        std::ptr::write_unaligned(out_len, units.len() as u32);
+    }
     S_OK
 }
 
@@ -810,7 +802,7 @@ unsafe extern "win64" fn attr_get_blob_size(
         }
         other => {
             other.release_if_unk();
-            MF_E_ATTRIBUTENOTFOUND
+            MF_E_INVALIDTYPE
         }
     }
 }
@@ -830,13 +822,13 @@ unsafe extern "win64" fn attr_get_blob(
     };
     let AttrValue::Blob(bytes) = v else {
         v.release_if_unk();
-        return MF_E_ATTRIBUTENOTFOUND;
+        return MF_E_INVALIDTYPE;
     };
     if !out_size.is_null() {
         std::ptr::write_unaligned(out_size, bytes.len() as u32);
     }
     if (buf_size as usize) < bytes.len() {
-        return MF_E_BUFFERTOOSMALL;
+        return STRSAFE_E_INSUFFICIENT_BUFFER;
     }
     if !bytes.is_empty() {
         if buf.is_null() {
@@ -853,11 +845,13 @@ unsafe extern "win64" fn attr_get_allocated_blob(
     out_buf: *mut *mut u8,
     out_size: *mut u32,
 ) -> HRESULT {
-    if out_buf.is_null() || out_size.is_null() {
+    if out_buf.is_null() {
         return E_POINTER;
     }
     std::ptr::write_unaligned(out_buf, std::ptr::null_mut());
-    std::ptr::write_unaligned(out_size, 0);
+    if !out_size.is_null() {
+        std::ptr::write_unaligned(out_size, 0);
+    }
     let (Some(h), Some(k)) = (hdr_ref(this), read_guid(key)) else {
         return E_INVALIDARG;
     };
@@ -866,7 +860,7 @@ unsafe extern "win64" fn attr_get_allocated_blob(
     };
     let AttrValue::Blob(bytes) = v else {
         v.release_if_unk();
-        return MF_E_ATTRIBUTENOTFOUND;
+        return MF_E_INVALIDTYPE;
     };
     let mem = CoTaskMemAlloc(bytes.len().max(1)) as *mut u8;
     if mem.is_null() {
@@ -876,7 +870,9 @@ unsafe extern "win64" fn attr_get_allocated_blob(
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), mem, bytes.len());
     }
     std::ptr::write_unaligned(out_buf, mem);
-    std::ptr::write_unaligned(out_size, bytes.len() as u32);
+    if !out_size.is_null() {
+        std::ptr::write_unaligned(out_size, bytes.len() as u32);
+    }
     S_OK
 }
 
@@ -898,10 +894,10 @@ unsafe extern "win64" fn attr_get_unknown(
     };
     let AttrValue::Unknown(p) = v else {
         v.release_if_unk();
-        return MF_E_ATTRIBUTENOTFOUND;
+        return MF_E_INVALIDTYPE;
     };
     if p == 0 {
-        return E_NOINTERFACE;
+        return MF_E_INVALIDTYPE;
     }
     let hr = com_call_qi(p as *mut c_void, &iid, ppv);
     com_call_release(p as *mut c_void);
@@ -1210,22 +1206,6 @@ pub(super) unsafe fn create_attributes(
 // IMFMediaType (inherits IMFAttributes, slots 33..37)
 // ============================================================================
 
-fn is_uncompressed_subtype(g: &Guid) -> bool {
-    *g == MF_AUDIO_FORMAT_PCM
-        || *g == MF_AUDIO_FORMAT_FLOAT
-        || *g == MF_VIDEO_FORMAT_RGB32
-        || *g == MF_VIDEO_FORMAT_ARGB32
-        || *g == MF_VIDEO_FORMAT_RGB24
-        || *g == MF_VIDEO_FORMAT_NV12
-        || *g == MF_VIDEO_FORMAT_YUY2
-        || *g == MF_VIDEO_FORMAT_YV12
-        || *g == MF_VIDEO_FORMAT_IYUV
-        || *g == MF_VIDEO_FORMAT_I420
-        || *g == MF_VIDEO_FORMAT_UYVY
-        || *g == MF_VIDEO_FORMAT_P010
-        || *g == MF_VIDEO_FORMAT_AYUV
-}
-
 unsafe extern "win64" fn mediatype_get_major_type(this: usize, out: *mut Guid) -> HRESULT {
     attr_get_guid(this, &MF_MT_MAJOR_TYPE, out)
 }
@@ -1237,25 +1217,15 @@ unsafe extern "win64" fn mediatype_is_compressed_format(this: usize, out: *mut B
     let Some(h) = hdr_ref(this) else {
         return E_INVALIDARG;
     };
-    // Explicit MF_MT_ALL_SAMPLES_INDEPENDENT == 0 or MF_MT_FIXED_SIZE_SAMPLES == 0 => compressed.
-    if let Some(AttrValue::Uint32(v)) = h.attrs.get_clone(&MF_MT_ALL_SAMPLES_INDEPENDENT) {
-        if v == 0 {
-            std::ptr::write_unaligned(out, TRUE);
-            return S_OK;
+    let uncompressed = match h.attrs.get_clone(&MF_MT_ALL_SAMPLES_INDEPENDENT) {
+        Some(AttrValue::Uint32(v)) => v != 0,
+        Some(other) => {
+            other.release_if_unk();
+            false
         }
-    }
-    if let Some(AttrValue::Uint32(v)) = h.attrs.get_clone(&MF_MT_FIXED_SIZE_SAMPLES) {
-        if v == 0 {
-            std::ptr::write_unaligned(out, TRUE);
-            return S_OK;
-        }
-    }
-    if let Some(AttrValue::Guid(sub)) = h.attrs.get_clone(&MF_MT_SUBTYPE) {
-        let compressed = !is_uncompressed_subtype(&sub);
-        std::ptr::write_unaligned(out, if compressed { TRUE } else { FALSE });
-        return S_OK;
-    }
-    std::ptr::write_unaligned(out, FALSE);
+        None => false,
+    };
+    std::ptr::write_unaligned(out, if uncompressed { FALSE } else { TRUE });
     S_OK
 }
 
@@ -1284,25 +1254,31 @@ unsafe extern "win64" fn mediatype_is_equal(
     fn find_attr<'a>(list: &'a [(Guid, AttrValue)], key: &Guid) -> Option<&'a AttrValue> {
         list.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
-    let mut flags = 0u32;
-    let major_eq = match (
+    let (Some(our_major), Some(their_major)) = (
         find_attr(&ours, &MF_MT_MAJOR_TYPE),
         find_attr(&theirs, &MF_MT_MAJOR_TYPE),
-    ) {
-        (Some(a), Some(b)) => a.equals(b),
-        _ => false,
+    ) else {
+        for (_, v) in ours {
+            v.release_if_unk();
+        }
+        for (_, v) in theirs {
+            v.release_if_unk();
+        }
+        return E_INVALIDARG;
     };
-    if major_eq {
+    let mut flags = 0u32;
+    if our_major.equals(their_major) {
         flags |= MF_MEDIATYPE_EQUAL_MAJOR_TYPES;
     }
     let sub_eq = match (
         find_attr(&ours, &MF_MT_SUBTYPE),
         find_attr(&theirs, &MF_MT_SUBTYPE),
     ) {
+        (None, None) => true,
         (Some(a), Some(b)) => a.equals(b),
         _ => false,
     };
-    if major_eq && sub_eq {
+    if sub_eq {
         flags |= MF_MEDIATYPE_EQUAL_FORMAT_TYPES;
     }
     let user_eq = match (
@@ -1316,9 +1292,12 @@ unsafe extern "win64" fn mediatype_is_equal(
     if user_eq {
         flags |= MF_MEDIATYPE_EQUAL_FORMAT_USER_DATA;
     }
-    let all_non_user_match = {
-        let ours_f: Vec<_> = ours.iter().filter(|(k, _)| *k != MF_MT_USER_DATA).collect();
-        let theirs_f: Vec<_> = theirs.iter().filter(|(k, _)| *k != MF_MT_USER_DATA).collect();
+    let is_format_data_key = |k: &Guid| {
+        *k != MF_MT_MAJOR_TYPE && *k != MF_MT_SUBTYPE && *k != MF_MT_USER_DATA
+    };
+    let format_data_eq = {
+        let ours_f: Vec<_> = ours.iter().filter(|(k, _)| is_format_data_key(k)).collect();
+        let theirs_f: Vec<_> = theirs.iter().filter(|(k, _)| is_format_data_key(k)).collect();
         ours_f.len() == theirs_f.len()
             && ours_f.iter().all(|(k, v)| {
                 theirs_f
@@ -1327,7 +1306,7 @@ unsafe extern "win64" fn mediatype_is_equal(
                     .is_some_and(|(_, bv)| v.equals(bv))
             })
     };
-    if major_eq && sub_eq && all_non_user_match {
+    if format_data_eq {
         flags |= MF_MEDIATYPE_EQUAL_FORMAT_DATA;
     }
     for (_, v) in ours {

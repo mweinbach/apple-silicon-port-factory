@@ -546,7 +546,12 @@ pub unsafe extern "win64" fn HttpQueryInfoW(
     index: *mut u32,
 ) -> BOOL {
     let custom_name = if (info_level & 0xFFFF) == WINHTTP_QUERY_CUSTOM && !buffer.is_null() {
-        strings::read_wide_z_opt(buffer as LPCWSTR, DEFAULT_MAX_STR_LEN)
+        let max_chars = if buffer_len.is_null() {
+            DEFAULT_MAX_STR_LEN
+        } else {
+            ((strings::rd(buffer_len) as usize) / 2).clamp(1, DEFAULT_MAX_STR_LEN)
+        };
+        strings::read_wide_z_opt(buffer as LPCWSTR, max_chars)
     } else {
         None
     };
@@ -561,7 +566,12 @@ pub unsafe extern "win64" fn HttpQueryInfoA(
     index: *mut u32,
 ) -> BOOL {
     let custom_name = if (info_level & 0xFFFF) == WINHTTP_QUERY_CUSTOM && !buffer.is_null() {
-        strings::read_ansi_z_opt(buffer as LPCSTR, DEFAULT_MAX_STR_LEN)
+        let max_bytes = if buffer_len.is_null() {
+            DEFAULT_MAX_STR_LEN
+        } else {
+            (strings::rd(buffer_len) as usize).clamp(1, DEFAULT_MAX_STR_LEN)
+        };
+        strings::read_ansi_z_opt(buffer as LPCSTR, max_bytes)
     } else {
         None
     };

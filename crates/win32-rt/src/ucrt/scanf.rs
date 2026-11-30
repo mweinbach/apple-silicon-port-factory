@@ -359,7 +359,53 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                 };
                 let (v, used, _) = super::convert::scan_float_with_dec(&get, &dec_buf[..dec_len]);
                 if used == 0 {
+                    if matches!(get(0), 0x2B | 0x2D) && inp.peek_at(1).is_none() && !converted_any {
+                        return -1;
+                    }
                     break;
+                }
+                // UCRT rejects truncated "infinity" prefixes (e.g. "infi" -> EOF, "infiz" -> 0)
+                // while accepting "inf" followed by any other non-'i' character (e.g. "infa").
+                let start = if matches!(get(0), 0x2B | 0x2D) { 1 } else { 0 };
+                if v.is_infinite()
+                    && used == start + 3
+                    && get(used) < 0x80
+                    && (get(used) as u8).to_ascii_lowercase() == b'i'
+                {
+                    let mut m = 0usize;
+                    while m < 5 {
+                        let c = get(used + m);
+                        if c < 0x80 && (c as u8).to_ascii_lowercase() == b"inity"[m] {
+                            m += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if inp.peek_at(used + m).is_none() && !converted_any {
+                        return -1;
+                    }
+                    break;
+                }
+                // UCRT rejects an exponent prefix terminated by EOF or field width ("1e", "1e+", "a0e").
+                if !v.is_infinite() && !v.is_nan() {
+                    let is_hex = used > start + 2
+                        && get(start) == b'0' as u32
+                        && get(start + 1) < 0x80
+                        && (get(start + 1) as u8).to_ascii_lowercase() == b'x';
+                    let exp_ch = if is_hex { b'p' } else { b'e' };
+                    let next = get(used);
+                    if next < 0x80 && (next as u8).to_ascii_lowercase() == exp_ch {
+                        let mut k = used + 1;
+                        if matches!(get(k), 0x2B | 0x2D) {
+                            k += 1;
+                        }
+                        if get(k) == 0 {
+                            if inp.peek_at(k).is_none() && !converted_any {
+                                return -1;
+                            }
+                            break;
+                        }
+                    }
                 }
                 input.advance(used);
                 converted_any = true;
@@ -1214,6 +1260,89 @@ mod tests {
                 assert_eq!((a, b), (i as i32, (i * 3 + 7) as i32));
             }
             stdio::fclose(fp);
+        }
+    }
+
+    #[test]
+    fn sscanf_float_incomplete_exponent_and_infinity_edge_cases() {
+        unsafe {
+            let mut d: f64 = 99.0;
+            let mut n: i32 = -1;
+            let args: [u64; 2] = [&mut d as *mut f64 as u64, &mut n as *mut i32 as u64];
+
+            // Incomplete exponent at EOF or count boundary returns EOF (-1) before first conversion.
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"1e\0".as_ptr(), usize::MAX, b"%lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                -1
+            );
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"1e \0".as_ptr(), 2, b"%lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                -1
+            );
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"1e+\0".as_ptr(), usize::MAX, b"%lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                -1
+            );
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"0x1p-\0".as_ptr(), usize::MAX, b"%lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                -1
+            );
+            // After an earlier conversion succeeded, EOF in exponent stops and returns prior count.
+            let mut ch: u8 = 0;
+            let args_c: [u64; 3] = [
+                &mut ch as *mut u8 as u64,
+                &mut d as *mut f64 as u64,
+                &mut n as *mut i32 as u64,
+            ];
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"a0e\0".as_ptr(), usize::MAX, b"%c%lf%n\0".as_ptr(), std::ptr::null_mut(), args_c.as_ptr() as *const u8),
+                1
+            );
+            assert_eq!(ch, b'a');
+
+            // Field width cutting off before exponent digits is a matching failure (0), not EOF (-1).
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"1e5\0".as_ptr(), usize::MAX, b"%2lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                0
+            );
+
+            // "inf" and "infa" succeed as +infinity consuming 3 chars; "infi" fails with EOF (-1);
+            // "infiz" fails with matching failure (0).
+            d = 0.0;
+            n = 0;
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"inf\0".as_ptr(), usize::MAX, b"%lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                1
+            );
+            assert!(d.is_infinite() && d.is_sign_positive());
+            assert_eq!(n, 3);
+
+            d = 0.0;
+            n = 0;
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"infa\0".as_ptr(), usize::MAX, b"%lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                1
+            );
+            assert!(d.is_infinite() && d.is_sign_positive());
+            assert_eq!(n, 3);
+
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"infi\0".as_ptr(), usize::MAX, b"%lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                -1
+            );
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"infiz\0".as_ptr(), usize::MAX, b"%lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                0
+            );
+
+            // "0." succeeds with 0.0 and count 2.
+            d = 1.0;
+            n = 0;
+            assert_eq!(
+                __stdio_common_vsscanf(0, b"0.\0".as_ptr(), 2, b"%lf%n\0".as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8),
+                1
+            );
+            assert_eq!((d, n), (0.0, 2));
         }
     }
 }

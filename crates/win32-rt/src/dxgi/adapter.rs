@@ -656,23 +656,24 @@ fn modes(o: &Output, format: u32) -> Vec<ModeDesc> {
 
 unsafe fn mode_list(this: PO, format: u32, count: *mut u32, out: *mut u8, stride: usize) -> HRESULT {
     if count.is_null() {
-        return E_INVALIDARG;
+        return DXGI_ERROR_INVALID_CALL;
     }
     if !mode_format_supported(format) {
-        *count = 0;
+        std::ptr::write_unaligned(count, 0);
         return S_OK;
     }
     let v = modes(Obj::get(this), format);
     if out.is_null() {
-        *count = v.len() as u32;
+        std::ptr::write_unaligned(count, v.len() as u32);
         return S_OK;
     }
-    let n = (*count as usize).min(v.len());
+    let cap = std::ptr::read_unaligned(count) as usize;
+    let n = cap.min(v.len());
     for (i, m) in v.iter().take(n).enumerate() {
         std::ptr::write_bytes(out.add(i * stride), 0, stride);
         std::ptr::copy_nonoverlapping(m as *const ModeDesc as *const u8, out.add(i * stride), 28);
     }
-    *count = n as u32;
+    std::ptr::write_unaligned(count, n as u32);
     if n < v.len() {
         DXGI_ERROR_MORE_DATA
     } else {
@@ -688,23 +689,44 @@ unsafe extern "win64" fn get_display_mode_list1(this: PO, format: u32, _flags: u
     mode_list(this, format, count, out, 32)
 }
 
-unsafe fn closest(this: PO, want: *const ModeDesc, out: *mut u8, stride: usize) -> HRESULT {
+unsafe fn closest(
+    this: PO,
+    want: *const ModeDesc,
+    out: *mut u8,
+    dev: *mut c_void,
+    stride: usize,
+) -> HRESULT {
     if want.is_null() || out.is_null() {
-        return E_INVALIDARG;
+        return DXGI_ERROR_INVALID_CALL;
     }
-    let w = *want;
+    let w = std::ptr::read_unaligned(want);
+    if w.format == 0 && dev.is_null() {
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    if (w.width == 0) != (w.height == 0) {
+        return DXGI_ERROR_INVALID_CALL;
+    }
     let fmt = if w.format == 0 { 28 } else { w.format };
     let v = modes(Obj::get(this), fmt);
+    let want_hz = if w.refresh_num != 0 && w.refresh_den != 0 {
+        Some(w.refresh_num as f64 / w.refresh_den as f64)
+    } else {
+        None
+    };
     let best = v
         .iter()
         .min_by_key(|m| {
-            let dw = (m.width as i64 - w.width as i64).abs();
-            let dh = (m.height as i64 - w.height as i64).abs();
-            if w.width == 0 || w.height == 0 {
-                -((m.width * m.height) as i64)
+            let res_key = if w.width == 0 && w.height == 0 {
+                -((m.width as i64) * (m.height as i64))
             } else {
-                dw + dh
-            }
+                (m.width as i64 - w.width as i64).abs() + (m.height as i64 - w.height as i64).abs()
+            };
+            let hz = m.refresh_num as f64 / m.refresh_den.max(1) as f64;
+            let hz_key = match want_hz {
+                Some(target) => (hz - target).abs().to_bits(),
+                None => u64::MAX - hz.to_bits(),
+            };
+            (res_key, hz_key)
         })
         .copied()
         .unwrap_or_default();
@@ -713,12 +735,12 @@ unsafe fn closest(this: PO, want: *const ModeDesc, out: *mut u8, stride: usize) 
     S_OK
 }
 
-unsafe extern "win64" fn find_closest_matching_mode(this: PO, want: *const ModeDesc, out: *mut u8, _dev: *mut c_void) -> HRESULT {
-    closest(this, want, out, 28)
+unsafe extern "win64" fn find_closest_matching_mode(this: PO, want: *const ModeDesc, out: *mut u8, dev: *mut c_void) -> HRESULT {
+    closest(this, want, out, dev, 28)
 }
 
-unsafe extern "win64" fn find_closest_matching_mode1(this: PO, want: *const ModeDesc, out: *mut u8, _dev: *mut c_void) -> HRESULT {
-    closest(this, want, out, 32)
+unsafe extern "win64" fn find_closest_matching_mode1(this: PO, want: *const ModeDesc, out: *mut u8, dev: *mut c_void) -> HRESULT {
+    closest(this, want, out, dev, 32)
 }
 
 const DXGI_ERROR_NOT_CURRENTLY_AVAILABLE: HRESULT = 0x887A_0022u32 as i32;
@@ -974,21 +996,21 @@ unsafe extern "win64" fn supports_overlays(_this: PO) -> BOOL {
 
 unsafe extern "win64" fn check_overlay_support(_this: PO, _fmt: u32, _dev: *mut c_void, flags: *mut u32) -> HRESULT {
     if !flags.is_null() {
-        *flags = 0;
+        std::ptr::write_unaligned(flags, 0);
     }
     S_OK
 }
 
 unsafe extern "win64" fn check_overlay_color_space_support(_this: PO, _fmt: u32, _cs: u32, _dev: *mut c_void, flags: *mut u32) -> HRESULT {
     if !flags.is_null() {
-        *flags = 0;
+        std::ptr::write_unaligned(flags, 0);
     }
     S_OK
 }
 
 unsafe extern "win64" fn check_hardware_composition_support(_this: PO, flags: *mut u32) -> HRESULT {
     if !flags.is_null() {
-        *flags = 0;
+        std::ptr::write_unaligned(flags, 0);
     }
     S_OK
 }
@@ -1058,7 +1080,10 @@ unsafe extern "win64" fn output_get_frame_statistics(_this: PO, out: *mut FrameS
         return DXGI_ERROR_INVALID_CALL;
     }
     use std::sync::atomic::Ordering;
-    *out = frame_statistics(GLOBAL_PRESENTS.load(Ordering::Acquire), LAST_PRESENT_REFRESH.load(Ordering::Acquire));
+    std::ptr::write_unaligned(
+        out,
+        frame_statistics(GLOBAL_PRESENTS.load(Ordering::Acquire), LAST_PRESENT_REFRESH.load(Ordering::Acquire)),
+    );
     S_OK
 }
 
@@ -1265,6 +1290,101 @@ mod tests {
 
             com_release(o2_ptr);
             com_release(o1_ptr);
+            com_release(f_ptr);
+        }
+    }
+
+    #[test]
+    fn output_display_mode_list_and_closest_matching_mode_conformance() {
+        unsafe {
+            let mut f_ptr: *mut c_void = std::ptr::null_mut();
+            let mut o_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(crate::dxgi::CreateDXGIFactory1(&crate::dxgi::IID_IDXGIFactory1, &mut f_ptr), S_OK);
+            assert_eq!(primary_output(f_ptr as *mut Obj<Factory>, &mut o_ptr), S_OK);
+            let out = o_ptr as PO;
+
+            // GetDisplayModeList(1) returns DXGI_ERROR_INVALID_CALL when count is null.
+            assert_eq!(get_display_mode_list(out, 28, 0, std::ptr::null_mut(), std::ptr::null_mut()), DXGI_ERROR_INVALID_CALL);
+            assert_eq!(get_display_mode_list1(out, 28, 0, std::ptr::null_mut(), std::ptr::null_mut()), DXGI_ERROR_INVALID_CALL);
+
+            // Unaligned count pointer works cleanly.
+            let mut count_buf = [0u8; 8];
+            let unaligned_count = count_buf.as_mut_ptr().add(1) as *mut u32;
+            assert_eq!(get_display_mode_list(out, 28, 0, unaligned_count, std::ptr::null_mut()), S_OK);
+            let mode_count = std::ptr::read_unaligned(unaligned_count);
+            assert!(mode_count >= 2);
+
+            // FindClosestMatchingMode validates null args, unknown format without device, and half-specified size.
+            let mut matched = ModeDesc::default();
+            assert_eq!(
+                find_closest_matching_mode(out, std::ptr::null(), &mut matched as *mut ModeDesc as *mut u8, std::ptr::null_mut()),
+                DXGI_ERROR_INVALID_CALL
+            );
+            assert_eq!(
+                find_closest_matching_mode(out, &matched, std::ptr::null_mut(), std::ptr::null_mut()),
+                DXGI_ERROR_INVALID_CALL
+            );
+            // Format == 0 without concerned device -> DXGI_ERROR_INVALID_CALL.
+            let unknown_fmt = ModeDesc { width: 1280, height: 720, format: 0, ..Default::default() };
+            assert_eq!(
+                find_closest_matching_mode(out, &unknown_fmt, &mut matched as *mut ModeDesc as *mut u8, std::ptr::null_mut()),
+                DXGI_ERROR_INVALID_CALL
+            );
+            // Format == 0 with non-null concerned device succeeds and defaults to RGBA8.
+            let dummy_dev = 0x1000usize as *mut c_void;
+            assert_eq!(
+                find_closest_matching_mode(out, &unknown_fmt, &mut matched as *mut ModeDesc as *mut u8, dummy_dev),
+                S_OK
+            );
+            assert_eq!(matched.format, 28);
+
+            // Width != 0 with Height == 0 (and vice versa) -> DXGI_ERROR_INVALID_CALL.
+            let half_w = ModeDesc { width: 1280, height: 0, format: 28, ..Default::default() };
+            let half_h = ModeDesc { width: 0, height: 720, format: 28, ..Default::default() };
+            assert_eq!(
+                find_closest_matching_mode(out, &half_w, &mut matched as *mut ModeDesc as *mut u8, std::ptr::null_mut()),
+                DXGI_ERROR_INVALID_CALL
+            );
+            assert_eq!(
+                find_closest_matching_mode(out, &half_h, &mut matched as *mut ModeDesc as *mut u8, std::ptr::null_mut()),
+                DXGI_ERROR_INVALID_CALL
+            );
+
+            // Refresh rate must be honored when selecting the closest mode (not always 60 Hz).
+            let list = modes(Obj::get(out), 28);
+            let target_mode = list.iter().copied().max_by_key(|m| m.refresh_num).unwrap();
+            let want_unaligned_src = [0u8; std::mem::size_of::<ModeDesc>() + 1];
+            let mut want_unaligned = want_unaligned_src;
+            let want_ptr = want_unaligned.as_mut_ptr().add(1) as *mut ModeDesc;
+            std::ptr::write_unaligned(
+                want_ptr,
+                ModeDesc {
+                    width: target_mode.width,
+                    height: target_mode.height,
+                    refresh_num: target_mode.refresh_num,
+                    refresh_den: target_mode.refresh_den,
+                    format: 28,
+                    scanline_ordering: 0,
+                    scaling: 0,
+                },
+            );
+            assert_eq!(
+                find_closest_matching_mode(out, want_ptr, &mut matched as *mut ModeDesc as *mut u8, std::ptr::null_mut()),
+                S_OK
+            );
+            assert_eq!((matched.width, matched.height), (target_mode.width, target_mode.height));
+            assert_eq!(matched.refresh_num, target_mode.refresh_num);
+
+            // Both Width == 0 && Height == 0 picks largest resolution while still matching refresh rate.
+            let any_size_60 = ModeDesc { width: 0, height: 0, refresh_num: 60, refresh_den: 1, format: 28, ..Default::default() };
+            assert_eq!(
+                find_closest_matching_mode(out, &any_size_60, &mut matched as *mut ModeDesc as *mut u8, std::ptr::null_mut()),
+                S_OK
+            );
+            assert!(matched.width > 0 && matched.height > 0);
+            assert_eq!(matched.refresh_num, 60);
+
+            com_release(o_ptr);
             com_release(f_ptr);
         }
     }

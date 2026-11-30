@@ -141,12 +141,32 @@ pub unsafe extern "win64" fn ReportEventW(h: HANDLE, ty: u16, cat: u16, id: u32,
 const HKEY_CLASSES_ROOT: usize = 0x8000_0000;
 const HKEY_CURRENT_CONFIG: usize = 0x8000_0005;
 const ERROR_MORE_DATA: u32 = 234;
+const ERROR_DATATYPE_MISMATCH: u32 = 1629;
+const ERROR_UNSUPPORTED_TYPE: u32 = 1630;
 const REG_CREATED_NEW_KEY: u32 = 1;
 const REG_OPENED_EXISTING_KEY: u32 = 2;
+const REG_NONE: u32 = 0;
 const REG_SZ: u32 = 1;
 const REG_EXPAND_SZ: u32 = 2;
+const REG_BINARY: u32 = 3;
 const REG_DWORD: u32 = 4;
+const REG_MULTI_SZ: u32 = 7;
 const REG_QWORD: u32 = 11;
+
+const RRF_RT_REG_NONE: u32 = 0x0000_0001;
+const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
+const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+const RRF_RT_REG_MULTI_SZ: u32 = 0x0000_0020;
+const RRF_RT_REG_QWORD: u32 = 0x0000_0040;
+const RRF_RT_DWORD: u32 = RRF_RT_REG_BINARY | RRF_RT_REG_DWORD;
+const RRF_RT_QWORD: u32 = RRF_RT_REG_BINARY | RRF_RT_REG_QWORD;
+const RRF_RT_ANY: u32 = 0x0000_FFFF;
+const RRF_SUBKEY_WOW6464KEY: u32 = 0x0001_0000;
+const RRF_SUBKEY_WOW6432KEY: u32 = 0x0002_0000;
+const RRF_NOEXPAND: u32 = 0x1000_0000;
+const RRF_ZEROONFAILURE: u32 = 0x2000_0000;
 
 struct RegKey {
     path: String,
@@ -604,26 +624,23 @@ fn key_desc(h: HANDLE) -> String {
 }
 
 pub unsafe extern "win64" fn RegOpenKeyExW(key: HANDLE, sub: LPCWSTR, _opts: u32, _sam: u32, out: *mut HANDLE) -> u32 {
-    if !out.is_null() {
-        *out = std::ptr::null_mut();
+    if out.is_null() {
+        return ERROR_INVALID_PARAMETER;
     }
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     let Some(base) = resolve_key_path(key) else {
         return ERROR_INVALID_HANDLE;
     };
     let sub_str = crate::strings::from_wide_opt(sub).unwrap_or_default();
     if sub_str.is_empty() && predefined_name(key).is_some() {
-        if !out.is_null() {
-            *out = key;
-        }
+        std::ptr::write_unaligned(out, key);
         return ERROR_SUCCESS;
     }
     let full = join_reg_path(&base, &sub_str);
     let reg = registry().lock().unwrap();
     if reg.keys.contains_key(&full) {
         drop(reg);
-        if !out.is_null() {
-            *out = handles::insert(Arc::new(RegKey { path: full }));
-        }
+        std::ptr::write_unaligned(out, handles::insert(Arc::new(RegKey { path: full })));
         return ERROR_SUCCESS;
     }
     log::debug!("RegOpenKeyExW({}\\{sub_str}) -> ERROR_FILE_NOT_FOUND", key_desc(key));
@@ -636,9 +653,10 @@ pub unsafe extern "win64" fn RegOpenKeyExA(key: HANDLE, sub: LPCSTR, opts: u32, 
 }
 
 pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32, _class: LPWSTR, _opts: u32, _sam: u32, _sa: *mut c_void, out: *mut HANDLE, disp: *mut u32) -> u32 {
-    if !out.is_null() {
-        std::ptr::write_unaligned(out, std::ptr::null_mut());
+    if out.is_null() {
+        return ERROR_INVALID_PARAMETER;
     }
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     if !disp.is_null() {
         std::ptr::write_unaligned(disp, 0);
     }
@@ -675,9 +693,7 @@ pub unsafe extern "win64" fn RegCreateKeyExW(key: HANDLE, sub: LPCWSTR, _r: u32,
     if !disp.is_null() {
         std::ptr::write_unaligned(disp, if existed { REG_OPENED_EXISTING_KEY } else { REG_CREATED_NEW_KEY });
     }
-    if !out.is_null() {
-        std::ptr::write_unaligned(out, handles::insert(Arc::new(RegKey { path: cur.clone() })));
-    }
+    std::ptr::write_unaligned(out, handles::insert(Arc::new(RegKey { path: cur.clone() })));
     log::debug!("RegCreateKeyExW({}\\{sub_str}) -> {cur} (existed={existed})", key_desc(key));
     ERROR_SUCCESS
 }
@@ -694,7 +710,92 @@ pub unsafe extern "win64" fn RegCloseKey(key: HANDLE) -> u32 {
     }
 }
 
+/// Convert UTF-16LE registry string bytes (`REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`)
+/// to ANSI/UTF-8 bytes while preserving embedded and trailing NUL terminators.
+fn reg_wide_bytes_to_ansi(ty: u32, raw: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if ty != REG_SZ && ty != REG_EXPAND_SZ && ty != REG_MULTI_SZ {
+        return std::borrow::Cow::Borrowed(raw);
+    }
+    let u16s: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let s = String::from_utf16_lossy(&u16s);
+    std::borrow::Cow::Owned(s.into_bytes())
+}
+
+/// Convert ANSI/UTF-8 registry string bytes to UTF-16LE bytes while respecting `raw.len()`
+/// and preserving embedded/trailing NULs (including `REG_MULTI_SZ` double-NUL lists).
+fn reg_ansi_bytes_to_wide(raw: &[u8]) -> Vec<u8> {
+    let s = String::from_utf8_lossy(raw);
+    let mut out = Vec::with_capacity(raw.len() * 2);
+    for w in s.encode_utf16() {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Format stored registry value bytes for `RegGetValueW`/`RegGetValueA`:
+/// handles `REG_EXPAND_SZ` expansion (unless `RRF_NOEXPAND`) and guaranteed
+/// NUL termination for `REG_SZ`, `REG_EXPAND_SZ`, and `REG_MULTI_SZ`.
+fn format_reg_get_value_bytes(ty: u32, raw: &[u8], flags: u32, as_ansi: bool) -> (u32, Vec<u8>) {
+    let expand = ty == REG_EXPAND_SZ && (flags & RRF_NOEXPAND) == 0;
+    let out_ty = if expand { REG_SZ } else { ty };
+    match out_ty {
+        REG_SZ | REG_EXPAND_SZ => {
+            let u16s: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let first_nul = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
+            let mut text = String::from_utf16_lossy(&u16s[..first_nul]);
+            if expand {
+                text = crate::kernel32::process::expand_env(&text);
+            }
+            if as_ansi {
+                let mut bytes = text.into_bytes();
+                bytes.push(0);
+                (out_ty, bytes)
+            } else {
+                let mut bytes = Vec::with_capacity((text.len() + 1) * 2);
+                for w in text.encode_utf16() {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                bytes.extend_from_slice(&0u16.to_le_bytes());
+                (out_ty, bytes)
+            }
+        }
+        REG_MULTI_SZ => {
+            if as_ansi {
+                let mut bytes = reg_wide_bytes_to_ansi(REG_MULTI_SZ, raw).into_owned();
+                if bytes.is_empty() {
+                    bytes.push(0);
+                } else if !bytes.ends_with(&[0, 0]) {
+                    if !bytes.ends_with(&[0]) {
+                        bytes.push(0);
+                    }
+                    if bytes.len() > 1 {
+                        bytes.push(0);
+                    }
+                }
+                (out_ty, bytes)
+            } else {
+                let mut bytes = raw[..(raw.len() & !1)].to_vec();
+                if bytes.is_empty() {
+                    bytes.extend_from_slice(&[0, 0]);
+                } else if !bytes.ends_with(&[0, 0, 0, 0]) {
+                    if !bytes.ends_with(&[0, 0]) {
+                        bytes.extend_from_slice(&[0, 0]);
+                    }
+                    if bytes.len() > 2 {
+                        bytes.extend_from_slice(&[0, 0]);
+                    }
+                }
+                (out_ty, bytes)
+            }
+        }
+        _ => (out_ty, raw.to_vec()),
+    }
+}
+
 unsafe fn query_value_bytes(path: &str, name: &str, ty: *mut u32, data: *mut u8, len: *mut u32, as_ansi: bool) -> u32 {
+    if !data.is_null() && len.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
     let reg = registry().lock().unwrap();
     let Some(vals) = reg.keys.get(path) else {
         return ERROR_FILE_NOT_FOUND;
@@ -703,33 +804,140 @@ unsafe fn query_value_bytes(path: &str, name: &str, ty: *mut u32, data: *mut u8,
         return ERROR_FILE_NOT_FOUND;
     };
     if !ty.is_null() {
-        *ty = val.ty;
+        std::ptr::write_unaligned(ty, val.ty);
     }
-    let bytes: std::borrow::Cow<'_, [u8]> = if as_ansi && (val.ty == REG_SZ || val.ty == REG_EXPAND_SZ) {
-        let u16s: Vec<u16> = val.data.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        let end = u16s.iter().position(|&c| c == 0).unwrap_or(u16s.len());
-        let mut s = String::from_utf16_lossy(&u16s[..end]).into_bytes();
-        s.push(0);
-        std::borrow::Cow::Owned(s)
+    let bytes = if as_ansi {
+        reg_wide_bytes_to_ansi(val.ty, &val.data)
     } else {
-        std::borrow::Cow::Borrowed(&val.data)
+        std::borrow::Cow::Borrowed(&val.data[..])
     };
     let needed = bytes.len() as u32;
     if data.is_null() {
         if !len.is_null() {
-            *len = needed;
+            std::ptr::write_unaligned(len, needed);
         }
         return ERROR_SUCCESS;
     }
-    if len.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let cap = *len;
-    *len = needed;
+    let cap = std::ptr::read_unaligned(len);
+    std::ptr::write_unaligned(len, needed);
     if cap < needed {
         return ERROR_MORE_DATA;
     }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+    if !bytes.is_empty() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+    }
+    ERROR_SUCCESS
+}
+
+unsafe fn reg_get_value_inner(
+    key: HANDLE,
+    sub_str: &str,
+    name_str: &str,
+    flags: u32,
+    ty: *mut u32,
+    data: *mut u8,
+    len: *mut u32,
+    as_ansi: bool,
+) -> u32 {
+    let Some(base) = resolve_key_path(key) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    if !data.is_null() && len.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if (flags & (RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY))
+        == (RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let type_mask = flags & RRF_RT_ANY;
+    // Per Microsoft Learn (RegGetValue): specifying RRF_RT_REG_EXPAND_SZ without
+    // RRF_NOEXPAND is invalid unless RRF_RT_ANY is requested.
+    if (type_mask & RRF_RT_REG_EXPAND_SZ) != 0
+        && (flags & RRF_NOEXPAND) == 0
+        && type_mask != RRF_RT_ANY
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let orig_cap = if !data.is_null() {
+        std::ptr::read_unaligned(len)
+    } else {
+        0
+    };
+    let zero_buf = || {
+        if (flags & RRF_ZEROONFAILURE) != 0 && !data.is_null() && orig_cap > 0 {
+            std::ptr::write_bytes(data, 0, orig_cap as usize);
+        }
+    };
+
+    let full = join_reg_path(&base, sub_str);
+    let stored = {
+        let reg = registry().lock().unwrap();
+        reg.keys
+            .get(&full)
+            .and_then(|vals| vals.get(&name_str.to_ascii_lowercase()))
+            .cloned()
+    };
+    let Some(val) = stored else {
+        zero_buf();
+        return ERROR_FILE_NOT_FOUND;
+    };
+
+    let (out_ty, formatted) = format_reg_get_value_bytes(val.ty, &val.data, flags, as_ansi);
+    let restrict = if type_mask == 0 { RRF_RT_ANY } else { type_mask };
+    let bit = match out_ty {
+        REG_NONE => RRF_RT_REG_NONE,
+        REG_SZ => RRF_RT_REG_SZ,
+        REG_EXPAND_SZ => RRF_RT_REG_EXPAND_SZ,
+        REG_BINARY => RRF_RT_REG_BINARY,
+        REG_DWORD => RRF_RT_REG_DWORD,
+        REG_MULTI_SZ => RRF_RT_REG_MULTI_SZ,
+        REG_QWORD => RRF_RT_REG_QWORD,
+        _ => 0,
+    };
+    let type_ok = restrict == RRF_RT_ANY || (bit != 0 && (restrict & bit) != 0);
+    let size_mismatch = if type_ok && out_ty == REG_BINARY && restrict != RRF_RT_ANY {
+        let want_dword = (restrict & RRF_RT_DWORD) == RRF_RT_DWORD && (restrict & RRF_RT_REG_QWORD) == 0;
+        let want_qword = (restrict & RRF_RT_QWORD) == RRF_RT_QWORD && (restrict & RRF_RT_REG_DWORD) == 0;
+        (want_dword && formatted.len() != 4) || (want_qword && formatted.len() != 8)
+    } else {
+        false
+    };
+
+    let needed = formatted.len() as u32;
+    if !ty.is_null() {
+        std::ptr::write_unaligned(ty, out_ty);
+    }
+    if !len.is_null() {
+        std::ptr::write_unaligned(len, needed);
+    }
+
+    if !type_ok {
+        if (flags & RRF_ZEROONFAILURE) != 0 {
+            zero_buf();
+        } else if !data.is_null() && orig_cap >= needed && !formatted.is_empty() {
+            std::ptr::copy_nonoverlapping(formatted.as_ptr(), data, formatted.len());
+        }
+        return ERROR_UNSUPPORTED_TYPE;
+    }
+    if size_mismatch {
+        if (flags & RRF_ZEROONFAILURE) != 0 {
+            zero_buf();
+        } else if !data.is_null() && orig_cap >= needed && !formatted.is_empty() {
+            std::ptr::copy_nonoverlapping(formatted.as_ptr(), data, formatted.len());
+        }
+        return ERROR_DATATYPE_MISMATCH;
+    }
+    if data.is_null() {
+        return ERROR_SUCCESS;
+    }
+    if orig_cap < needed {
+        zero_buf();
+        return ERROR_MORE_DATA;
+    }
+    if !formatted.is_empty() {
+        std::ptr::copy_nonoverlapping(formatted.as_ptr(), data, formatted.len());
+    }
     ERROR_SUCCESS
 }
 
@@ -900,22 +1108,12 @@ pub unsafe extern "win64" fn RegDeleteTreeA(key: HANDLE, sub: LPCSTR) -> u32 {
     RegDeleteTreeW(key, w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()))
 }
 
-pub unsafe extern "win64" fn RegGetValueW(key: HANDLE, sub: LPCWSTR, name: LPCWSTR, _flags: u32, ty: *mut u32, data: *mut c_void, len: *mut u32) -> u32 {
-    let Some(base) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
-    };
+pub unsafe extern "win64" fn RegGetValueW(key: HANDLE, sub: LPCWSTR, name: LPCWSTR, flags: u32, ty: *mut u32, data: *mut c_void, len: *mut u32) -> u32 {
     let sub_str = crate::strings::from_wide_opt(sub).unwrap_or_default();
-    let full = join_reg_path(&base, &sub_str);
     let name_str = crate::strings::from_wide_opt(name).unwrap_or_default();
-    let rc = query_value_bytes(&full, &name_str, ty, data as *mut u8, len, false);
+    let rc = reg_get_value_inner(key, &sub_str, &name_str, flags, ty, data as *mut u8, len, false);
     if rc != ERROR_SUCCESS {
-        if !ty.is_null() {
-            *ty = 0;
-        }
-        if !len.is_null() && data.is_null() {
-            *len = 0;
-        }
-        log::debug!("RegGetValueW({full}, {name_str:?}) -> {rc}");
+        log::debug!("RegGetValueW({}, {sub_str:?}, {name_str:?}, flags={flags:#x}) -> {rc}", key_desc(key));
     }
     rc
 }
@@ -1002,25 +1200,35 @@ pub unsafe extern "win64" fn RegDeleteKeyExW(key: HANDLE, sub: LPCWSTR, _sam: u3
     let Some(base) = resolve_key_path(key) else {
         return ERROR_INVALID_HANDLE;
     };
-    let sub_str = crate::strings::from_wide_opt(sub).unwrap_or_default();
-    if sub_str.is_empty() {
+    let Some(sub_str) = crate::strings::from_wide_opt(sub) else {
         return ERROR_INVALID_PARAMETER;
+    };
+    if sub_str.is_empty() && predefined_name(key).is_some() {
+        return ERROR_ACCESS_DENIED;
     }
-    let full = join_reg_path(&base, &sub_str);
-    let mut reg = registry().lock().unwrap();
-    if reg.keys.remove(&full).is_some() {
-        reg.key_names.remove(&full);
-        let fired = if let Some(parent) = parent_reg_path(&full) {
-            reg.take_triggered(&[&full, parent], REG_NOTIFY_CHANGE_NAME)
-        } else {
-            reg.take_triggered(&[&full], REG_NOTIFY_CHANGE_NAME)
-        };
-        drop(reg);
-        signal_reg_events(fired);
-        ERROR_SUCCESS
+    let full = if sub_str.is_empty() {
+        base
     } else {
-        ERROR_FILE_NOT_FOUND
+        join_reg_path(&base, &sub_str)
+    };
+    let mut reg = registry().lock().unwrap();
+    if !reg.keys.contains_key(&full) {
+        return ERROR_FILE_NOT_FOUND;
     }
+    // Windows NT RegDeleteKey/RegDeleteKeyEx refuses to delete a key that still has subkeys.
+    if !direct_subkeys(&reg, &full).is_empty() {
+        return ERROR_ACCESS_DENIED;
+    }
+    reg.keys.remove(&full);
+    reg.key_names.remove(&full);
+    let fired = if let Some(parent) = parent_reg_path(&full) {
+        reg.take_triggered(&[&full, parent], REG_NOTIFY_CHANGE_NAME)
+    } else {
+        reg.take_triggered(&[&full], REG_NOTIFY_CHANGE_NAME)
+    };
+    drop(reg);
+    signal_reg_events(fired);
+    ERROR_SUCCESS
 }
 
 pub unsafe extern "win64" fn RegDeleteTreeW(key: HANDLE, sub: LPCWSTR) -> u32 {
@@ -1082,47 +1290,67 @@ fn direct_subkeys(reg: &Registry, path: &str) -> Vec<String> {
     subkeys
 }
 
-pub unsafe extern "win64" fn RegEnumKeyExW(key: HANDLE, idx: u32, name: LPWSTR, cch: *mut u32, _r: *mut u32, _class: LPWSTR, _ccls: *mut u32, _ft: *mut u64) -> u32 {
+pub unsafe extern "win64" fn RegEnumKeyExW(key: HANDLE, idx: u32, name: LPWSTR, cch: *mut u32, _r: *mut u32, class: LPWSTR, ccls: *mut u32, ft: *mut u64) -> u32 {
     let Some(path) = resolve_key_path(key) else {
         return ERROR_INVALID_HANDLE;
     };
+    if cch.is_null() || name.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
     let reg = registry().lock().unwrap();
     let subkeys = direct_subkeys(&reg, &path);
     let Some(sub) = subkeys.get(idx as usize) else {
         return ERROR_NO_MORE_ITEMS;
     };
-    if cch.is_null() || name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
     let wide: Vec<u16> = sub.encode_utf16().collect();
-    if (*cch as usize) <= wide.len() {
+    let cap = std::ptr::read_unaligned(cch) as usize;
+    if cap <= wide.len() {
         return ERROR_MORE_DATA;
     }
     std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
-    *name.add(wide.len()) = 0;
-    *cch = wide.len() as u32;
+    std::ptr::write_unaligned(name.add(wide.len()), 0);
+    std::ptr::write_unaligned(cch, wide.len() as u32);
+    if !ccls.is_null() {
+        if !class.is_null() && std::ptr::read_unaligned(ccls) > 0 {
+            std::ptr::write_unaligned(class, 0);
+        }
+        std::ptr::write_unaligned(ccls, 0);
+    }
+    if !ft.is_null() {
+        std::ptr::write_unaligned(ft, 0);
+    }
     ERROR_SUCCESS
 }
 
-pub unsafe extern "win64" fn RegEnumKeyExA(key: HANDLE, idx: u32, name: LPSTR, cch: *mut u32, _r: *mut u32, _class: LPSTR, _ccls: *mut u32, _ft: *mut u64) -> u32 {
+pub unsafe extern "win64" fn RegEnumKeyExA(key: HANDLE, idx: u32, name: LPSTR, cch: *mut u32, _r: *mut u32, class: LPSTR, ccls: *mut u32, ft: *mut u64) -> u32 {
     let Some(path) = resolve_key_path(key) else {
         return ERROR_INVALID_HANDLE;
     };
+    if cch.is_null() || name.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
     let reg = registry().lock().unwrap();
     let subkeys = direct_subkeys(&reg, &path);
     let Some(sub) = subkeys.get(idx as usize) else {
         return ERROR_NO_MORE_ITEMS;
     };
-    if cch.is_null() || name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
     let bytes = sub.as_bytes();
-    if (*cch as usize) <= bytes.len() {
+    let cap = std::ptr::read_unaligned(cch) as usize;
+    if cap <= bytes.len() {
         return ERROR_MORE_DATA;
     }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), name, bytes.len());
     *name.add(bytes.len()) = 0;
-    *cch = bytes.len() as u32;
+    std::ptr::write_unaligned(cch, bytes.len() as u32);
+    if !ccls.is_null() {
+        if !class.is_null() && std::ptr::read_unaligned(ccls) > 0 {
+            *class = 0;
+        }
+        std::ptr::write_unaligned(ccls, 0);
+    }
+    if !ft.is_null() {
+        std::ptr::write_unaligned(ft, 0);
+    }
     ERROR_SUCCESS
 }
 
@@ -1139,6 +1367,9 @@ pub unsafe extern "win64" fn RegEnumValueW(
     let Some(path) = resolve_key_path(key) else {
         return ERROR_INVALID_HANDLE;
     };
+    if cch.is_null() || name.is_null() || (!data.is_null() && cb.is_null()) {
+        return ERROR_INVALID_PARAMETER;
+    }
     let reg = registry().lock().unwrap();
     let Some(vals) = reg.keys.get(&path) else {
         return ERROR_NO_MORE_ITEMS;
@@ -1146,29 +1377,29 @@ pub unsafe extern "win64" fn RegEnumValueW(
     let Some((_, val)) = vals.iter().nth(idx as usize) else {
         return ERROR_NO_MORE_ITEMS;
     };
-    if cch.is_null() || name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
     let wide: Vec<u16> = val.name.encode_utf16().collect();
-    if (*cch as usize) <= wide.len() {
+    let cap = std::ptr::read_unaligned(cch) as usize;
+    if cap <= wide.len() {
         return ERROR_MORE_DATA;
     }
     std::ptr::copy_nonoverlapping(wide.as_ptr(), name, wide.len());
-    *name.add(wide.len()) = 0;
-    *cch = wide.len() as u32;
+    std::ptr::write_unaligned(name.add(wide.len()), 0);
+    std::ptr::write_unaligned(cch, wide.len() as u32);
     if !ty.is_null() {
-        *ty = val.ty;
+        std::ptr::write_unaligned(ty, val.ty);
     }
     if !cb.is_null() {
         let needed = val.data.len() as u32;
         if !data.is_null() {
-            if *cb < needed {
-                *cb = needed;
+            if std::ptr::read_unaligned(cb) < needed {
+                std::ptr::write_unaligned(cb, needed);
                 return ERROR_MORE_DATA;
             }
-            std::ptr::copy_nonoverlapping(val.data.as_ptr(), data, val.data.len());
+            if !val.data.is_empty() {
+                std::ptr::copy_nonoverlapping(val.data.as_ptr(), data, val.data.len());
+            }
         }
-        *cb = needed;
+        std::ptr::write_unaligned(cb, needed);
     }
     ERROR_SUCCESS
 }
@@ -1186,6 +1417,9 @@ pub unsafe extern "win64" fn RegEnumValueA(
     let Some(path) = resolve_key_path(key) else {
         return ERROR_INVALID_HANDLE;
     };
+    if cch.is_null() || name.is_null() || (!data.is_null() && cb.is_null()) {
+        return ERROR_INVALID_PARAMETER;
+    }
     let reg = registry().lock().unwrap();
     let Some(vals) = reg.keys.get(&path) else {
         return ERROR_NO_MORE_ITEMS;
@@ -1193,29 +1427,30 @@ pub unsafe extern "win64" fn RegEnumValueA(
     let Some((_, val)) = vals.iter().nth(idx as usize) else {
         return ERROR_NO_MORE_ITEMS;
     };
-    if cch.is_null() || name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let bytes = val.name.as_bytes();
-    if (*cch as usize) <= bytes.len() {
+    let name_bytes = val.name.as_bytes();
+    let cap = std::ptr::read_unaligned(cch) as usize;
+    if cap <= name_bytes.len() {
         return ERROR_MORE_DATA;
     }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), name, bytes.len());
-    *name.add(bytes.len()) = 0;
-    *cch = bytes.len() as u32;
+    std::ptr::copy_nonoverlapping(name_bytes.as_ptr(), name, name_bytes.len());
+    *name.add(name_bytes.len()) = 0;
+    std::ptr::write_unaligned(cch, name_bytes.len() as u32);
     if !ty.is_null() {
-        *ty = val.ty;
+        std::ptr::write_unaligned(ty, val.ty);
     }
     if !cb.is_null() {
-        let needed = val.data.len() as u32;
+        let val_bytes = reg_wide_bytes_to_ansi(val.ty, &val.data);
+        let needed = val_bytes.len() as u32;
         if !data.is_null() {
-            if *cb < needed {
-                *cb = needed;
+            if std::ptr::read_unaligned(cb) < needed {
+                std::ptr::write_unaligned(cb, needed);
                 return ERROR_MORE_DATA;
             }
-            std::ptr::copy_nonoverlapping(val.data.as_ptr(), data, val.data.len());
+            if !val_bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(val_bytes.as_ptr(), data, val_bytes.len());
+            }
         }
-        *cb = needed;
+        std::ptr::write_unaligned(cb, needed);
     }
     ERROR_SUCCESS
 }
@@ -3130,16 +3365,16 @@ pub unsafe extern "win64" fn RegSetValueExA(
     len: u32,
 ) -> u32 {
     let w_name = crate::strings::from_ansi_opt(name).map(|s| crate::strings::to_wide_z(&s));
-    if (ty == REG_SZ || ty == REG_EXPAND_SZ) && !data.is_null() {
-        let s = crate::strings::from_ansi(data);
-        let w_val = crate::strings::to_wide_z(&s);
+    if (ty == REG_SZ || ty == REG_EXPAND_SZ || ty == REG_MULTI_SZ) && !data.is_null() && len > 0 {
+        let raw = std::slice::from_raw_parts(data, len as usize);
+        let w_bytes = reg_ansi_bytes_to_wide(raw);
         return RegSetValueExW(
             key,
             w_name.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
             r,
             ty,
-            w_val.as_ptr() as *const u8,
-            (w_val.len() * 2) as u32,
+            w_bytes.as_ptr(),
+            w_bytes.len() as u32,
         );
     }
     RegSetValueExW(
@@ -3180,27 +3415,14 @@ pub unsafe extern "win64" fn RegGetValueA(
     key: HANDLE,
     sub: LPCSTR,
     name: LPCSTR,
-    _flags: u32,
+    flags: u32,
     ty: *mut u32,
     data: *mut c_void,
     len: *mut u32,
 ) -> u32 {
-    let Some(base) = resolve_key_path(key) else {
-        return ERROR_INVALID_HANDLE;
-    };
     let sub_str = crate::strings::from_ansi_opt(sub).unwrap_or_default();
-    let full = join_reg_path(&base, &sub_str);
     let name_str = crate::strings::from_ansi_opt(name).unwrap_or_default();
-    let rc = query_value_bytes(&full, &name_str, ty, data as *mut u8, len, true);
-    if rc != ERROR_SUCCESS {
-        if !ty.is_null() {
-            *ty = 0;
-        }
-        if !len.is_null() && data.is_null() {
-            *len = 0;
-        }
-    }
-    rc
+    reg_get_value_inner(key, &sub_str, &name_str, flags, ty, data as *mut u8, len, true)
 }
 
 pub unsafe extern "win64" fn RegQueryInfoKeyA(
@@ -5820,17 +6042,19 @@ pub unsafe extern "win64" fn CryptImportKey(
     dw_flags: u32,
     ph_key: *mut usize,
 ) -> BOOL {
-    if pb_data.is_null() || ph_key.is_null() || dw_data_len < 8 {
+    if pb_data.is_null() || ph_key.is_null() || dw_data_len == 0 {
         return err(ERROR_INVALID_PARAMETER, FALSE);
     }
-    std::ptr::write_unaligned(ph_key, 0);
     let prov_name = {
         let provs = capi_providers().lock().unwrap();
         let Some(p) = provs.get(&h_prov) else {
-            return err(NTE_BAD_UID, FALSE);
+            return err(ERROR_INVALID_PARAMETER, FALSE);
         };
         p.prov_name.clone()
     };
+    if dw_data_len < 8 {
+        return err(NTE_BAD_DATA, FALSE);
+    }
     let blob = std::slice::from_raw_parts(pb_data, dw_data_len as usize);
     let b_type = blob[0] as u32;
     let b_ver = blob[1];
@@ -5865,7 +6089,12 @@ pub unsafe extern "win64" fn CryptImportKey(
             let Some((rsa, blob_alg, is_priv)) = RsaKey::from_capi_blob(parse_slice) else {
                 return err(NTE_BAD_DATA, FALSE);
             };
-            let key_spec = if blob_alg == CALG_RSA_SIGN { AT_SIGNATURE } else { AT_KEYEXCHANGE };
+            let resolved_alg = match blob_alg {
+                0 | CALG_RSA_KEYX | AT_KEYEXCHANGE => CALG_RSA_KEYX,
+                CALG_RSA_SIGN | AT_SIGNATURE => CALG_RSA_SIGN,
+                _ => return err(NTE_BAD_ALGID, FALSE),
+            };
+            let key_spec = if resolved_alg == CALG_RSA_SIGN { AT_SIGNATURE } else { AT_KEYEXCHANGE };
             if is_priv {
                 if let Err(e) = store_container_user_key(h_prov, key_spec, rsa.clone(), exportable) {
                     return err(e, FALSE);
@@ -5873,7 +6102,7 @@ pub unsafe extern "win64" fn CryptImportKey(
             }
             let key_exportable = exportable || !is_priv;
             CapiKey {
-                alg_id: if blob_alg != 0 { blob_alg } else { CALG_RSA_KEYX },
+                alg_id: resolved_alg,
                 exportable: key_exportable,
                 permissions: capi_default_permissions(key_exportable),
                 material: CapiKeyMaterial::Rsa { key: rsa },
@@ -9484,6 +9713,147 @@ mod tests {
             assert_eq!(ImpersonateNamedPipeClient(ev), FALSE);
             assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
             assert_eq!(crate::kernel32::threads::CloseHandle(ev), TRUE);
+        }
+    }
+
+    #[test]
+    fn reg_get_value_delete_key_and_ansi_conformance() {
+        let hkcu = 0x8000_0001usize as HANDLE;
+        let sub_path = format!("Software\\PortFactoryRegTest_{}", std::process::id());
+        let sub_w = crate::strings::to_wide_z(&sub_path);
+        let child_w = crate::strings::to_wide_z("Child");
+        unsafe {
+            // RegOpenKeyExW / RegCreateKeyExW reject NULL output handle.
+            assert_eq!(RegOpenKeyExW(hkcu, sub_w.as_ptr(), 0, 0x20019, std::ptr::null_mut()), ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                RegCreateKeyExW(
+                    hkcu,
+                    sub_w.as_ptr(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    0x2001F,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+
+            let mut hroot: HANDLE = std::ptr::null_mut();
+            let mut disp = 0u32;
+            assert_eq!(
+                RegCreateKeyExW(hkcu, sub_w.as_ptr(), 0, std::ptr::null_mut(), 0, 0x2001F, std::ptr::null_mut(), &mut hroot, &mut disp),
+                ERROR_SUCCESS
+            );
+            assert_eq!(disp, REG_CREATED_NEW_KEY);
+
+            // Seed DWORD, 4-byte BINARY, 8-byte BINARY, zero-byte SZ, non-NUL SZ, EXPAND_SZ, MULTI_SZ.
+            let dw_val: u32 = 0x1234_5678;
+            let qw_val: u64 = 0x1122_3344_5566_7788;
+            assert_eq!(RegSetValueExA(hroot, c"DwordVal".as_ptr() as *const u8, 0, REG_DWORD, &dw_val as *const u32 as *const u8, 4), ERROR_SUCCESS);
+            assert_eq!(RegSetValueExA(hroot, c"Bin4".as_ptr() as *const u8, 0, REG_BINARY, &dw_val as *const u32 as *const u8, 4), ERROR_SUCCESS);
+            assert_eq!(RegSetValueExA(hroot, c"Bin8".as_ptr() as *const u8, 0, REG_BINARY, &qw_val as *const u64 as *const u8, 8), ERROR_SUCCESS);
+            assert_eq!(RegSetValueExW(hroot, crate::strings::to_wide_z("ZeroSz").as_ptr(), 0, REG_SZ, std::ptr::null(), 0), ERROR_SUCCESS);
+            // Unterminated ANSI string must respect `len` (must not read past "abc").
+            assert_eq!(RegSetValueExA(hroot, c"NoNulSz".as_ptr() as *const u8, 0, REG_SZ, b"abcdef".as_ptr(), 3), ERROR_SUCCESS);
+            // REG_MULTI_SZ via ANSI.
+            assert_eq!(RegSetValueExA(hroot, c"MultiSz".as_ptr() as *const u8, 0, REG_MULTI_SZ, b"one\0two\0\0".as_ptr(), 9), ERROR_SUCCESS);
+            // REG_EXPAND_SZ with env var.
+            crate::process::set_env("PF_REG_TEST_VAR", Some("ExpandedRoot"));
+            assert_eq!(RegSetValueExA(hroot, c"ExpSz".as_ptr() as *const u8, 0, REG_EXPAND_SZ, b"%PF_REG_TEST_VAR%\\sub\0".as_ptr(), 22), ERROR_SUCCESS);
+
+            // RegGetValue parameter validation: data != NULL with len == NULL, conflicting WOW64 flags, EXPAND_SZ without NOEXPAND.
+            let mut dw_out = 0u32;
+            let mut ty = 0u32;
+            let mut len: u32;
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"DwordVal".as_ptr() as *const u8, RRF_RT_REG_DWORD, &mut ty, &mut dw_out as *mut u32 as *mut c_void, std::ptr::null_mut()), ERROR_INVALID_PARAMETER);
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"DwordVal".as_ptr() as *const u8, RRF_RT_REG_DWORD | RRF_SUBKEY_WOW6464KEY | RRF_SUBKEY_WOW6432KEY, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), ERROR_INVALID_PARAMETER);
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"ExpSz".as_ptr() as *const u8, RRF_RT_REG_EXPAND_SZ, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), ERROR_INVALID_PARAMETER);
+
+            // RRF_RT_REG_BINARY rejects REG_DWORD with ERROR_UNSUPPORTED_TYPE while preserving *ty and *len.
+            dw_out = 0xDEAD_BEEF;
+            ty = 0;
+            len = 4;
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"DwordVal".as_ptr() as *const u8, RRF_RT_REG_BINARY | RRF_ZEROONFAILURE, &mut ty, &mut dw_out as *mut u32 as *mut c_void, &mut len), ERROR_UNSUPPORTED_TYPE);
+            assert_eq!(ty, REG_DWORD);
+            assert_eq!(len, 4);
+            assert_eq!(dw_out, 0, "RRF_ZEROONFAILURE must zero caller buffer");
+
+            // RRF_RT_DWORD accepts 4-byte REG_BINARY and rejects 8-byte REG_BINARY with ERROR_DATATYPE_MISMATCH.
+            len = 4;
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"Bin4".as_ptr() as *const u8, RRF_RT_DWORD, &mut ty, &mut dw_out as *mut u32 as *mut c_void, &mut len), ERROR_SUCCESS);
+            assert_eq!(ty, REG_BINARY);
+            assert_eq!(dw_out, 0x1234_5678);
+
+            let mut qw_out = 0u64;
+            len = 8;
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"Bin8".as_ptr() as *const u8, RRF_RT_DWORD, &mut ty, &mut qw_out as *mut u64 as *mut c_void, &mut len), ERROR_DATATYPE_MISMATCH);
+            assert_eq!(ty, REG_BINARY);
+            assert_eq!(len, 8);
+            len = 8;
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"Bin8".as_ptr() as *const u8, RRF_RT_QWORD, &mut ty, &mut qw_out as *mut u64 as *mut c_void, &mut len), ERROR_SUCCESS);
+            assert_eq!(qw_out, qw_val);
+
+            // Zero-byte REG_SZ and unterminated REG_SZ are always returned NUL-terminated.
+            let mut sbuf = [0xAAu8; 64];
+            len = sbuf.len() as u32;
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"ZeroSz".as_ptr() as *const u8, RRF_RT_REG_SZ, &mut ty, sbuf.as_mut_ptr() as *mut c_void, &mut len), ERROR_SUCCESS);
+            assert_eq!(len, 1);
+            assert_eq!(sbuf[0], 0);
+
+            len = sbuf.len() as u32;
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"NoNulSz".as_ptr() as *const u8, RRF_RT_REG_SZ, &mut ty, sbuf.as_mut_ptr() as *mut c_void, &mut len), ERROR_SUCCESS);
+            assert_eq!(len, 4);
+            assert_eq!(&sbuf[..4], b"abc\0");
+
+            // REG_EXPAND_SZ expands to REG_SZ unless RRF_NOEXPAND is set.
+            len = sbuf.len() as u32;
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"ExpSz".as_ptr() as *const u8, RRF_RT_REG_SZ, &mut ty, sbuf.as_mut_ptr() as *mut c_void, &mut len), ERROR_SUCCESS);
+            assert_eq!(ty, REG_SZ);
+            assert_eq!(&sbuf[..len as usize], b"ExpandedRoot\\sub\0");
+
+            len = sbuf.len() as u32;
+            assert_eq!(RegGetValueA(hroot, std::ptr::null(), c"ExpSz".as_ptr() as *const u8, RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, &mut ty, sbuf.as_mut_ptr() as *mut c_void, &mut len), ERROR_SUCCESS);
+            assert_eq!(ty, REG_EXPAND_SZ);
+            assert_eq!(&sbuf[..len as usize], b"%PF_REG_TEST_VAR%\\sub\0");
+
+            // RegEnumValueA converts string values to ANSI rather than returning UTF-16LE bytes.
+            let mut found_multi = false;
+            let mut idx = 0u32;
+            loop {
+                let mut vname = [0u8; 64];
+                let mut vcch = vname.len() as u32;
+                let mut vty = 0u32;
+                let mut vdata = [0u8; 64];
+                let mut vcb = vdata.len() as u32;
+                let rc = RegEnumValueA(hroot, idx, vname.as_mut_ptr(), &mut vcch, std::ptr::null_mut(), &mut vty, vdata.as_mut_ptr(), &mut vcb);
+                if rc == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                assert_eq!(rc, ERROR_SUCCESS);
+                let n = std::str::from_utf8(&vname[..vcch as usize]).unwrap();
+                if n == "MultiSz" {
+                    assert_eq!(vty, REG_MULTI_SZ);
+                    assert_eq!(&vdata[..vcb as usize], b"one\0two\0\0");
+                    found_multi = true;
+                }
+                idx += 1;
+            }
+            assert!(found_multi);
+
+            // RegDeleteKey rejects NULL subkey, rejects deleting a key with subkeys (ERROR_ACCESS_DENIED),
+            // and allows empty subkey "" to delete the opened leaf key itself.
+            let mut hchild: HANDLE = std::ptr::null_mut();
+            assert_eq!(RegCreateKeyExW(hroot, child_w.as_ptr(), 0, std::ptr::null_mut(), 0, 0x2001F, std::ptr::null_mut(), &mut hchild, std::ptr::null_mut()), ERROR_SUCCESS);
+            assert_eq!(RegDeleteKeyW(hroot, std::ptr::null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(RegDeleteKeyW(hkcu, sub_w.as_ptr()), ERROR_ACCESS_DENIED);
+            let empty_w = [0u16];
+            assert_eq!(RegDeleteKeyW(hchild, empty_w.as_ptr()), ERROR_SUCCESS);
+            assert_eq!(RegCloseKey(hchild), ERROR_SUCCESS);
+            assert_eq!(RegDeleteKeyW(hroot, empty_w.as_ptr()), ERROR_SUCCESS);
+            assert_eq!(RegCloseKey(hroot), ERROR_SUCCESS);
+            crate::process::set_env("PF_REG_TEST_VAR", None);
         }
     }
 }

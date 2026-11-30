@@ -193,6 +193,7 @@ unsafe fn flatten_buffers_into(bufs: &[usize], dest: *mut c_void) -> HRESULT {
         Err(hr) => return hr,
     };
     if max_len < total {
+        let _ = buf_set_current_length(dest, 0);
         return MF_E_BUFFERTOOSMALL;
     }
     let (dst_ptr, _, _) = match buf_lock(dest) {
@@ -229,10 +230,9 @@ unsafe extern "win64" fn sample_convert_to_contiguous_buffer(
     this: usize,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if out.is_null() {
-        return E_POINTER;
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
-    std::ptr::write_unaligned(out, std::ptr::null_mut());
     let Some(s) = sample_ref(this) else {
         return E_INVALIDARG;
     };
@@ -242,9 +242,11 @@ unsafe extern "win64" fn sample_convert_to_contiguous_buffer(
             return E_UNEXPECTED;
         }
         if st.buffers.len() == 1 {
-            let single = st.buffers[0] as *mut c_void;
-            com_call_add_ref(single);
-            std::ptr::write_unaligned(out, single);
+            if !out.is_null() {
+                let single = st.buffers[0] as *mut c_void;
+                com_call_add_ref(single);
+                std::ptr::write_unaligned(out, single);
+            }
             return S_OK;
         }
         for &b in &st.buffers {
@@ -294,8 +296,10 @@ unsafe extern "win64" fn sample_convert_to_contiguous_buffer(
         return fhr;
     }
 
-    // Replace sample's buffer list with [new_buf] (keep 1 ref in sample, 1 ref for caller).
-    com_call_add_ref(new_buf);
+    // Replace sample's buffer list with [new_buf] (1 ref in sample; add 1 ref for caller if requested).
+    if !out.is_null() {
+        com_call_add_ref(new_buf);
+    }
     let old_bufs = {
         let mut st = s.sample.lock().unwrap();
         std::mem::replace(&mut st.buffers, vec![new_buf as usize])
@@ -305,7 +309,9 @@ unsafe extern "win64" fn sample_convert_to_contiguous_buffer(
             com_call_release(old as *mut c_void);
         }
     }
-    std::ptr::write_unaligned(out, new_buf);
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, new_buf);
+    }
     S_OK
 }
 

@@ -544,18 +544,18 @@ unsafe fn create_sound_buffer_core(
     pp_buf: *mut *mut c_void,
     p_unk_outer: *mut c_void,
 ) -> HRESULT {
+    write_null_out(pp_buf);
+    if !core.initialized.load(Ordering::Acquire) {
+        return DSERR_UNINITIALIZED;
+    }
     if pp_buf.is_null() {
         return DSERR_INVALIDPARAM;
     }
-    write_null_out(pp_buf);
     if !p_unk_outer.is_null() {
         return DSERR_NOAGGREGATION;
     }
     if desc_ptr.is_null() {
         return DSERR_INVALIDPARAM;
-    }
-    if !core.initialized.load(Ordering::Acquire) {
-        return DSERR_UNINITIALIZED;
     }
 
     let dw_size = rd(desc_ptr as *const u32);
@@ -627,12 +627,15 @@ pub(super) unsafe extern "win64" fn ds_get_caps(
     this: *mut DsDeviceCom,
     caps: *mut DsCaps,
 ) -> HRESULT {
-    if this.is_null() || caps.is_null() {
+    if this.is_null() {
         return DSERR_INVALIDPARAM;
     }
     let obj = &*this;
     if !obj.core.initialized.load(Ordering::Acquire) {
         return DSERR_UNINITIALIZED;
+    }
+    if caps.is_null() {
+        return DSERR_INVALIDPARAM;
     }
     let sz = rd(caps as *const u32);
     if sz != std::mem::size_of::<DsCaps>() as u32 {
@@ -665,11 +668,8 @@ pub(super) unsafe extern "win64" fn ds_duplicate_sound_buffer(
     orig_ptr: *mut c_void,
     pp_dup: *mut *mut c_void,
 ) -> HRESULT {
-    if pp_dup.is_null() {
-        return DSERR_INVALIDPARAM;
-    }
     write_null_out(pp_dup);
-    if this.is_null() || orig_ptr.is_null() {
+    if this.is_null() {
         return DSERR_INVALIDPARAM;
     }
     let core = {
@@ -679,6 +679,9 @@ pub(super) unsafe extern "win64" fn ds_duplicate_sound_buffer(
         }
         obj.core.clone()
     };
+    if pp_dup.is_null() || orig_ptr.is_null() {
+        return DSERR_INVALIDPARAM;
+    }
 
     // Validate that `orig_ptr` is one of our DirectSound buffers belonging to this device.
     let orig_vtbl = rd(orig_ptr as *const *const crate::Ptr);
@@ -749,16 +752,19 @@ unsafe extern "win64" fn ds_compact(this: *mut DsDeviceCom) -> HRESULT {
     DS_OK
 }
 
-unsafe extern "win64" fn ds_get_speaker_config(
+pub(super) unsafe extern "win64" fn ds_get_speaker_config(
     this: *mut DsDeviceCom,
     out: *mut u32,
 ) -> HRESULT {
-    if this.is_null() || out.is_null() {
+    if this.is_null() {
         return DSERR_INVALIDPARAM;
     }
     let obj = &*this;
     if !obj.core.initialized.load(Ordering::Acquire) {
         return DSERR_UNINITIALIZED;
+    }
+    if out.is_null() {
+        return DSERR_INVALIDPARAM;
     }
     let cfg = obj.core.state.lock().unwrap().speaker_config;
     wr(out, cfg);
@@ -808,12 +814,15 @@ pub(super) unsafe extern "win64" fn ds_verify_certification(
     this: *mut DsDeviceCom,
     certified: *mut u32,
 ) -> HRESULT {
-    if this.is_null() || certified.is_null() {
+    if this.is_null() {
         return DSERR_INVALIDPARAM;
     }
     let obj = &*this;
     if !obj.core.initialized.load(Ordering::Acquire) {
         return DSERR_UNINITIALIZED;
+    }
+    if certified.is_null() {
+        return DSERR_INVALIDPARAM;
     }
     wr(certified, DS_CERTIFIED);
     DS_OK
@@ -2585,18 +2594,18 @@ unsafe fn create_capture_buffer_core(
     pp_buf: *mut *mut c_void,
     p_unk_outer: *mut c_void,
 ) -> HRESULT {
+    write_null_out(pp_buf);
+    if !core.initialized.load(Ordering::Acquire) {
+        return DSERR_UNINITIALIZED;
+    }
     if pp_buf.is_null() {
         return DSERR_INVALIDPARAM;
     }
-    write_null_out(pp_buf);
     if !p_unk_outer.is_null() {
         return DSERR_NOAGGREGATION;
     }
     if desc_ptr.is_null() {
         return DSERR_INVALIDPARAM;
-    }
-    if !core.initialized.load(Ordering::Acquire) {
-        return DSERR_UNINITIALIZED;
     }
 
     let dw_size = rd(desc_ptr as *const u32);
@@ -2648,12 +2657,15 @@ pub(super) unsafe extern "win64" fn dsc_get_caps(
     this: *mut DsCaptureCom,
     caps: *mut DscCaps,
 ) -> HRESULT {
-    if this.is_null() || caps.is_null() {
+    if this.is_null() {
         return DSERR_INVALIDPARAM;
     }
     let obj = &*this;
     if !obj.core.initialized.load(Ordering::Acquire) {
         return DSERR_UNINITIALIZED;
+    }
+    if caps.is_null() {
+        return DSERR_INVALIDPARAM;
     }
     let sz = rd(caps as *const u32);
     if sz != std::mem::size_of::<DscCaps>() as u32 {

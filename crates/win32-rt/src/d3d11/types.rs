@@ -61,6 +61,13 @@ pub const D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT: usize = 8;
 pub const D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT: usize = 32;
 pub const D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE: usize = 16;
 pub const D3D11_SO_BUFFER_SLOT_COUNT: usize = 4;
+pub const D3D11_SO_STREAM_COUNT: u32 = 4;
+pub const D3D11_SO_OUTPUT_COMPONENT_COUNT: u32 = 128;
+pub const D3D11_SO_BUFFER_MAX_STRIDE_IN_BYTES: u32 = 2048;
+pub const D3D11_SO_BUFFER_MAX_WRITE_WINDOW_IN_BYTES: u32 = 512;
+pub const D3D11_SO_NO_RASTERIZED_STREAM: u32 = 0xFFFF_FFFF;
+pub const D3D11_SHADER_MAX_INTERFACES: usize = 253;
+pub const D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT: u32 = 4096;
 
 // ---------------------------------------------------------------------------
 // Usage, Bind, CPU access, Misc, Map, Clear, Query, Feature enums
@@ -718,6 +725,26 @@ pub struct D3D11_CLASS_INSTANCE_DESC {
     pub Created: BOOL,
 }
 const _: () = assert!(std::mem::size_of::<D3D11_CLASS_INSTANCE_DESC>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct D3D11_SO_DECLARATION_ENTRY {
+    pub Stream: u32,
+    pub SemanticName: *const u8,
+    pub SemanticIndex: u32,
+    pub StartComponent: u8,
+    pub ComponentCount: u8,
+    pub OutputSlot: u8,
+}
+const _: () = assert!(std::mem::size_of::<D3D11_SO_DECLARATION_ENTRY>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct D3D11_QUERY_DATA_SO_STATISTICS {
+    pub NumPrimitivesWritten: u64,
+    pub PrimitivesStorageNeeded: u64,
+}
+const _: () = assert!(std::mem::size_of::<D3D11_QUERY_DATA_SO_STATISTICS>() == 16);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

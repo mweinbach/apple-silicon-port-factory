@@ -116,7 +116,19 @@ Use small, focused commits following `<area>: <imperative summary>` (for example
 
 ## Licensing of Contributions
 
-Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
-this project shall be dual-licensed under the MIT License and Apache License 2.0 (see
-[LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE)), without any additional terms or
-conditions.
+- **Original code (`MIT OR Apache-2.0`):** Unless you explicitly state otherwise, any original
+  contribution intentionally submitted for inclusion in this project shall be dual-licensed under
+  the MIT License and Apache License 2.0 (see [LICENSE-MIT](LICENSE-MIT) and
+  [LICENSE-APACHE](LICENSE-APACHE)), without any additional terms or conditions.
+- **Ported / derived `LGPL-2.1-or-later` code (e.g., Wine 11.23):** Contributions that port or
+  adapt reference implementations from [Wine](https://www.winehq.org/) (Wine 11.23) or other
+  `LGPL-2.1-or-later` open-source sources are explicitly permitted under the GNU Lesser General
+  Public License v2.1 or later (see [LICENSE-LGPL-2.1](LICENSE-LGPL-2.1)). Such contributions must:
+  1. Include a clear upstream attribution and `LGPL-2.1-or-later` notice in each ported or derived
+     source file,
+  2. Document or update the upstream attribution in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md),
+     and
+  3. Keep the repository free of stray upstream source trees, GPL-only (non-LGPL) code, or
+     proprietary code.
+
+The combined workspace SPDX expression is `(MIT OR Apache-2.0) AND LGPL-2.1-or-later`.

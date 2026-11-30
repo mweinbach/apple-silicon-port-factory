@@ -286,7 +286,12 @@ unsafe extern "win64" fn create_software_adapter(
     DXGI_ERROR_UNSUPPORTED
 }
 
+const DXGI_MWA_VALID: u32 = 0x7;
+
 unsafe extern "win64" fn make_window_association(this: PF, hwnd: HWND, flags: u32) -> HRESULT {
+    if (flags & !DXGI_MWA_VALID) != 0 {
+        return DXGI_ERROR_INVALID_CALL;
+    }
     log::debug!(target: "d3d", "MakeWindowAssociation(hwnd {:#x}, flags {flags:#x})", hwnd as usize);
     Obj::get(this).window.store(hwnd as usize, Ordering::Relaxed);
     S_OK
@@ -571,8 +576,8 @@ unsafe extern "win64" fn check_feature_support(_this: PF, feature: u32, data: *m
             S_OK
         }
         _ => {
-            log::warn!(target: "d3d", "IDXGIFactory5::CheckFeatureSupport({feature}, size {size}) -> E_INVALIDARG");
-            E_INVALIDARG
+            log::warn!(target: "d3d", "IDXGIFactory5::CheckFeatureSupport({feature}, size {size}) -> DXGI_ERROR_INVALID_CALL");
+            DXGI_ERROR_INVALID_CALL
         }
     }
 }
@@ -823,6 +828,66 @@ mod tests {
             com_release(tex);
             com_release(dev);
             com_release(fac);
+        }
+    }
+
+    #[test]
+    fn factory_make_window_association_and_check_feature_support_validation() {
+        unsafe {
+            let mut fac_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(CreateDXGIFactory2(0, &IID_IDXGIFactory5, &mut fac_ptr), S_OK);
+            let fac = fac_ptr as PF;
+
+            // MakeWindowAssociation accepts valid DXGI_MWA_* flags (0..=0x7) and rejects unknown bits.
+            let hwnd = 0x1234usize as HWND;
+            assert_eq!(make_window_association(fac, hwnd, DXGI_MWA_VALID), S_OK);
+            let mut got_hwnd: HWND = std::ptr::null_mut();
+            assert_eq!(get_window_association(fac, &mut got_hwnd), S_OK);
+            assert_eq!(got_hwnd, hwnd);
+
+            assert_eq!(make_window_association(fac, 0x5678usize as HWND, 0x8), DXGI_ERROR_INVALID_CALL);
+            assert_eq!(make_window_association(fac, 0x5678usize as HWND, 0xFFFF_FFF8), DXGI_ERROR_INVALID_CALL);
+            // Rejected call must not overwrite the previously associated window.
+            got_hwnd = std::ptr::null_mut();
+            assert_eq!(get_window_association(fac, &mut got_hwnd), S_OK);
+            assert_eq!(got_hwnd, hwnd);
+
+            // CheckFeatureSupport returns DXGI_ERROR_INVALID_CALL on null data, wrong size, or unknown feature.
+            let mut allow_tearing: BOOL = FALSE;
+            assert_eq!(
+                check_feature_support(
+                    fac,
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    &mut allow_tearing as *mut BOOL as *mut c_void,
+                    4,
+                ),
+                S_OK
+            );
+            assert_eq!(allow_tearing, TRUE);
+            assert_eq!(
+                check_feature_support(fac, DXGI_FEATURE_PRESENT_ALLOW_TEARING, std::ptr::null_mut(), 4),
+                DXGI_ERROR_INVALID_CALL
+            );
+            assert_eq!(
+                check_feature_support(
+                    fac,
+                    DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                    &mut allow_tearing as *mut BOOL as *mut c_void,
+                    2,
+                ),
+                DXGI_ERROR_INVALID_CALL
+            );
+            assert_eq!(
+                check_feature_support(
+                    fac,
+                    99,
+                    &mut allow_tearing as *mut BOOL as *mut c_void,
+                    4,
+                ),
+                DXGI_ERROR_INVALID_CALL
+            );
+
+            com_release(fac_ptr);
         }
     }
 }

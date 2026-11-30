@@ -9,6 +9,7 @@ pub mod context;
 pub mod device;
 pub mod interop;
 pub mod resources;
+pub mod sm5;
 pub mod state;
 pub mod swapchain;
 pub mod types;
@@ -129,6 +130,30 @@ unsafe fn create_device_internal(
     Ok((core, dev, imm))
 }
 
+unsafe fn probe_device_internal(
+    driver_type: u32,
+    levels: *const u32,
+    n_levels: u32,
+    out_level: *mut u32,
+) -> Result<u32, HRESULT> {
+    register_names();
+    if d3d11_disabled() {
+        log::info!(target: "d3d", "D3D11CreateDevice: disabled by PORT_D3D11=0 -> DXGI_ERROR_UNSUPPORTED");
+        return Err(DXGI_ERROR_UNSUPPORTED);
+    }
+    if driver_type > driver_type::WARP {
+        return Err(d11_failed!(E_INVALIDARG, "D3D11CreateDevice: invalid driver_type {driver_type}"));
+    }
+    let chosen_level = negotiate_feature_level(levels, n_levels)?;
+    if d3d12_metal::metal::device().is_none() {
+        return Err(d11_failed!(DXGI_ERROR_UNSUPPORTED, "D3D11CreateDevice: no Metal 4 device"));
+    }
+    if !out_level.is_null() {
+        std::ptr::write_unaligned(out_level, chosen_level);
+    }
+    Ok(chosen_level)
+}
+
 pub unsafe extern "win64" fn D3D11CreateDevice(
     adapter: *mut c_void,
     driver_type: u32,
@@ -145,6 +170,15 @@ pub unsafe extern "win64" fn D3D11CreateDevice(
     null_out(out_ctx);
     if !out_level.is_null() {
         std::ptr::write_unaligned(out_level, 0);
+    }
+    if adapter.is_null() && driver_type == driver_type::UNKNOWN {
+        return d11_failed!(E_INVALIDARG, "D3D11CreateDevice: null adapter with D3D_DRIVER_TYPE_UNKNOWN");
+    }
+    if out_device.is_null() && out_ctx.is_null() {
+        return match probe_device_internal(driver_type, levels, n_levels, out_level) {
+            Ok(_) => S_FALSE,
+            Err(hr) => hr,
+        };
     }
     match create_device_internal(adapter, driver_type, flags, levels, n_levels, None, out_device, out_level, out_ctx) {
         Ok((_, dev, _)) => {
@@ -177,6 +211,16 @@ pub unsafe extern "win64" fn D3D11CreateDeviceAndSwapChain(
     if !out_level.is_null() {
         std::ptr::write_unaligned(out_level, 0);
     }
+    if adapter.is_null() && driver_type == driver_type::UNKNOWN {
+        return d11_failed!(E_INVALIDARG, "D3D11CreateDeviceAndSwapChain: null adapter with D3D_DRIVER_TYPE_UNKNOWN");
+    }
+    let want_swapchain = !desc.is_null() && !out_swapchain.is_null();
+    if !want_swapchain && out_device.is_null() && out_ctx.is_null() {
+        return match probe_device_internal(driver_type, levels, n_levels, out_level) {
+            Ok(_) => S_FALSE,
+            Err(hr) => hr,
+        };
+    }
     let (core, dev, imm) = match create_device_internal(
         adapter,
         driver_type,
@@ -192,16 +236,7 @@ pub unsafe extern "win64" fn D3D11CreateDeviceAndSwapChain(
         Err(hr) => return hr,
     };
 
-    if !desc.is_null() {
-        if out_swapchain.is_null() {
-            if !out_ctx.is_null() {
-                Obj::release(imm);
-                std::ptr::write_unaligned(out_ctx, std::ptr::null_mut());
-            }
-            Obj::release(dev);
-            null_out(out_device);
-            return d11_failed!(E_INVALIDARG, "D3D11CreateDeviceAndSwapChain: pSwapChainDesc without ppSwapChain");
-        }
+    if want_swapchain {
         let d = std::ptr::read_unaligned(desc as *const SwapChainDesc);
         let d1 = SwapChainDesc1 {
             width: d.width,
@@ -229,6 +264,9 @@ pub unsafe extern "win64" fn D3D11CreateDeviceAndSwapChain(
             if !out_ctx.is_null() {
                 Obj::release(imm);
                 std::ptr::write_unaligned(out_ctx, std::ptr::null_mut());
+            }
+            if !out_level.is_null() {
+                std::ptr::write_unaligned(out_level, 0);
             }
             Obj::release(dev);
             null_out(out_device);

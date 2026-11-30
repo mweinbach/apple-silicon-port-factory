@@ -1,9 +1,28 @@
 # Third-Party Notices
 
-This repository contains original code dual-licensed under MIT and Apache-2.0 (`LICENSE-MIT`,
-`LICENSE-APACHE`), embedded third-party code and data, and optional external tool integrations.
+Original code in this repository is dual-licensed under the MIT License or Apache License,
+Version 2.0 (`LICENSE-MIT`, `LICENSE-APACHE`), at your option. Portions ported from or derived
+from [Wine](https://www.winehq.org/) and other `LGPL-2.1-or-later` references are permitted and
+governed by the GNU Lesser General Public License, Version 2.1 or later (`LICENSE-LGPL-2.1`),
+yielding the combined workspace SPDX expression `(MIT OR Apache-2.0) AND LGPL-2.1-or-later`.
+This file documents embedded/ported third-party code, third-party data, and optional external
+tool integrations.
 
-## Embedded Third-Party Code
+## Embedded and Ported Third-Party Code
+
+### Wine 11.23 (ported and adapted Windows API / NT reference implementations)
+- **Upstream:** https://www.winehq.org/ (source: https://gitlab.winehq.org/wine/wine, reference
+  release Wine 11.23)
+- **Copyright:** Copyright (c) 1993-2026 the Wine project authors
+- **License:** GNU Lesser General Public License, Version 2.1 or later (`LGPL-2.1-or-later`; see
+  `LICENSE-LGPL-2.1` in this repository).
+- **Scope & Modifications:** Selected Windows API, NT syscall/runtime, cryptography/PKI, and
+  Win32 subsystem algorithms, data tables, and compatibility logic may be ported or adapted from
+  Wine into idiomatic Rust (primarily under `crates/win32-rt/` and related runtime crates) to run
+  natively on Apple Silicon (macOS/iOS) primitives without running Wine at runtime. Files
+  containing code ported or derived from Wine carry upstream attribution notices and remain
+  governed by `LGPL-2.1-or-later`; original files written independently remain dual-licensed
+  under `MIT OR Apache-2.0`.
 
 ### `lewton` 0.10.2 (forked under `crates/wwise-audio/src/codec/lewton/`)
 - **Upstream:** https://github.com/RustAudio/lewton

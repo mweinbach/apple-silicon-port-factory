@@ -19,6 +19,12 @@ pub fn canonical_dll(dll: &str) -> String {
     if n.starts_with("api-ms-win-crt-") {
         return "ucrtbase.dll".into();
     }
+    if n.starts_with("api-ms-win-security-dpapi-") || n.starts_with("api-ms-win-core-dpapi-") {
+        return "dpapi.dll".into();
+    }
+    if n.starts_with("api-ms-win-eventing-tdh-") {
+        return "tdh.dll".into();
+    }
     if n.starts_with("api-ms-win-core-registry-")
         || n.starts_with("api-ms-win-service-")
         || n.starts_with("api-ms-win-eventing-")
@@ -26,8 +32,17 @@ pub fn canonical_dll(dll: &str) -> String {
     {
         return "advapi32.dll".into();
     }
-    if n.starts_with("api-ms-win-core-com-") || n.starts_with("api-ms-win-core-winrt-") {
+    if n.starts_with("api-ms-win-core-com-")
+        || n.starts_with("api-ms-win-core-winrt-")
+        || n == "iprop.dll"
+    {
         return "ole32.dll".into();
+    }
+    if n.starts_with("api-ms-win-ro-typeresolution-") {
+        return "wintypes.dll".into();
+    }
+    if n.starts_with("api-ms-win-ro-metadata-") {
+        return "rometadata.dll".into();
     }
     if n.starts_with("api-ms-win-core-version-") {
         return "version.dll".into();
@@ -39,8 +54,26 @@ pub fn canonical_dll(dll: &str) -> String {
         || n.starts_with("api-ms-win-appmodel-")
         || n == "kernelbase.dll"
         || n == "psapi.dll"
+        || n == "lz32.dll"
     {
         return "kernel32.dll".into();
+    }
+    if n.starts_with("ext-ms-win-security-credui-") {
+        return "credui.dll".into();
+    }
+    if n.starts_with("ext-ms-win-security-cryptui-") {
+        return "cryptui.dll".into();
+    }
+    if n.starts_with("ext-ms-win-profapi-") {
+        return "profapi.dll".into();
+    }
+    if n.starts_with("ext-ms-win-ntuser-uicontext-ext-")
+        || n.starts_with("ext-ms-win-gdi-dc-")
+    {
+        return "win32u.dll".into();
+    }
+    if n.starts_with("ext-ms-win-cluster-resutils-") {
+        return "resutils.dll".into();
     }
     if n.starts_with("ext-ms-win-") {
         return n;
@@ -49,10 +82,23 @@ pub fn canonical_dll(dll: &str) -> String {
         || n == "xinput9_1_0.dll"
         || n == "xinput1_2.dll"
         || n == "xinput1_1.dll"
+        || n == "xinputuap.dll"
     {
         return "xinput1_4.dll".into();
     }
-    if n == "xaudio2_9.dll" || n == "xaudio2_8.dll" || n == "xaudio2_7.dll" {
+    if matches!(
+        n.as_str(),
+        "xaudio2_0.dll"
+            | "xaudio2_1.dll"
+            | "xaudio2_2.dll"
+            | "xaudio2_3.dll"
+            | "xaudio2_4.dll"
+            | "xaudio2_5.dll"
+            | "xaudio2_6.dll"
+            | "xaudio2_7.dll"
+            | "xaudio2_8.dll"
+            | "xaudio2_9.dll"
+    ) {
         return "xaudio2_9redist.dll".into();
     }
     if n == "mediadecoders.windowsdesktop.dll" {
@@ -64,7 +110,21 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "vulkan-1.dll" {
         return "vulkan_1.dll".into();
     }
-    if n == "d3dcompiler_43.dll" || n == "d3dcompiler_46.dll" {
+    if matches!(
+        n.as_str(),
+        "d3dcompiler_33.dll"
+            | "d3dcompiler_34.dll"
+            | "d3dcompiler_35.dll"
+            | "d3dcompiler_36.dll"
+            | "d3dcompiler_37.dll"
+            | "d3dcompiler_38.dll"
+            | "d3dcompiler_39.dll"
+            | "d3dcompiler_40.dll"
+            | "d3dcompiler_41.dll"
+            | "d3dcompiler_42.dll"
+            | "d3dcompiler_43.dll"
+            | "d3dcompiler_46.dll"
+    ) {
         return "d3dcompiler_47.dll".into();
     }
     if n == "mono-2.0-bdwgc.dll" || n == "mono.dll" || n == "mono-2.0-sgen.dll" {
@@ -73,7 +133,7 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "mscoreei.dll" {
         return "mscoree.dll".into();
     }
-    if n == "clr.dll" {
+    if n == "clr.dll" || n == "mscorwks.dll" {
         return "coreclr.dll".into();
     }
     if n == "steam_api.dll" {
@@ -109,13 +169,18 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "wsock32.dll" {
         return "ws2_32.dll".into();
     }
-    if n == "shlwapi.dll" {
+    if n == "shlwapi.dll" || n == "shfolder.dll" {
         return "shell32.dll".into();
     }
     if n == "comctl32.dll" {
         return "uxtheme.dll".into();
     }
-    if n == "sfc.dll" || n == "sfc_os.dll" || n == "tbs.dll" {
+    if n == "sfc.dll"
+        || n == "sfc_os.dll"
+        || n == "tbs.dll"
+        || n == "softpub.dll"
+        || n == "mscat32.dll"
+    {
         return "wintrust.dll".into();
     }
     if n == "cfgmgr32.dll" || n.starts_with("api-ms-win-devices-config-") {
@@ -127,8 +192,11 @@ pub fn canonical_dll(dll: &str) -> String {
     if n == "sensapi.dll" || n == "wininet.dll" {
         return "winhttp.dll".into();
     }
-    if n == "userenv.dll" || n == "sechost.dll" {
+    if n == "userenv.dll" || n == "sechost.dll" || n == "cryptdll.dll" || n == "wmi.dll" {
         return "advapi32.dll".into();
+    }
+    if n == "rsabase.dll" {
+        return "rsaenh.dll".into();
     }
     if n == "bcryptprimitives.dll" {
         return "bcrypt.dll".into();
@@ -138,6 +206,254 @@ pub fn canonical_dll(dll: &str) -> String {
     }
     if n == "binkw64.dll" {
         return "bink2w64.dll".into();
+    }
+    if n == "ncryptsslp.dll" {
+        return "ncrypt.dll".into();
+    }
+    if n == "x3daudio1_6.dll"
+        || n == "x3daudio1_5.dll"
+        || n == "x3daudio1_4.dll"
+        || n == "x3daudio1_3.dll"
+        || n == "x3daudio1_2.dll"
+        || n == "x3daudio1_1.dll"
+        || n == "x3daudio1_0.dll"
+    {
+        return "x3daudio1_7.dll".into();
+    }
+    if n == "xapofx1_4.dll"
+        || n == "xapofx1_3.dll"
+        || n == "xapofx1_2.dll"
+        || n == "xapofx1_1.dll"
+    {
+        return "xapofx1_5.dll".into();
+    }
+    if n == "sppc.dll" || n == "slwga.dll" {
+        return "slc.dll".into();
+    }
+    if let Some(ver) = n.strip_prefix("d3dx9_").and_then(|s| s.strip_suffix(".dll")) {
+        if ver.len() == 2 && matches!(ver.parse::<u32>(), Ok(24..=42)) {
+            return "d3dx9_43.dll".into();
+        }
+    }
+    if let Some(ver) = n.strip_prefix("d3dx10_").and_then(|s| s.strip_suffix(".dll")) {
+        if ver.len() == 2 && matches!(ver.parse::<u32>(), Ok(33..=42)) {
+            return "d3dx10_43.dll".into();
+        }
+    }
+    if n == "d3dx11_42.dll" {
+        return "d3dx11_43.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "xactengine2_0.dll"
+            | "xactengine2_1.dll"
+            | "xactengine2_2.dll"
+            | "xactengine2_3.dll"
+            | "xactengine2_4.dll"
+            | "xactengine2_5.dll"
+            | "xactengine2_6.dll"
+            | "xactengine2_7.dll"
+            | "xactengine2_8.dll"
+            | "xactengine2_9.dll"
+            | "xactengine2_10.dll"
+            | "xactengine3_0.dll"
+            | "xactengine3_1.dll"
+            | "xactengine3_2.dll"
+            | "xactengine3_3.dll"
+            | "xactengine3_4.dll"
+            | "xactengine3_5.dll"
+            | "xactengine3_6.dll"
+    ) {
+        return "xactengine3_7.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "vcomp.dll"
+            | "vcomp90.dll"
+            | "vcomp100.dll"
+            | "vcomp110.dll"
+            | "vcomp120.dll"
+            | "vcomp140d.dll"
+    ) {
+        return "vcomp140.dll".into();
+    }
+    if n == "msvcp140_1d.dll" {
+        return "msvcp140_1.dll".into();
+    }
+    if n == "msvcp140_2d.dll" {
+        return "msvcp140_2.dll".into();
+    }
+    if n == "msvcp140_atomic_waitd.dll" {
+        return "msvcp140_atomic_wait.dll".into();
+    }
+    if n == "concrt140d.dll" {
+        return "concrt140.dll".into();
+    }
+    if n == "dplay.dll" {
+        return "dplayx.dll".into();
+    }
+    if n == "dpnaddr.dll" || n == "dpnlobby.dll" {
+        return "dpnet.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "netutils.dll"
+            | "wkscli.dll"
+            | "srvcli.dll"
+            | "samcli.dll"
+            | "logoncli.dll"
+            | "davclnt.dll"
+    ) {
+        return "netapi32.dll".into();
+    }
+    if n == "iertutil.dll" {
+        return "urlmon.dll".into();
+    }
+    if n == "bthprops.cpl" {
+        return "bluetoothapis.dll".into();
+    }
+    if n == "d3d9on12.dll" {
+        return "d3d9.dll".into();
+    }
+    if n == "msvideo.dll" {
+        return "msvfw32.dll".into();
+    }
+    if n == "wmvcore2.dll" {
+        return "wmvcore.dll".into();
+    }
+    if n == "bcp47mrm.dll" {
+        return "bcp47langs.dll".into();
+    }
+    if n == "icuin.dll" || n == "icuuc.dll" {
+        return "icu.dll".into();
+    }
+    if n == "odbccu32.dll" {
+        return "odbc32.dll".into();
+    }
+    if n == "sqlite3.dll" {
+        return "winsqlite3.dll".into();
+    }
+    if n == "msado28.dll" || n == "msado60.dll" {
+        return "msado15.dll".into();
+    }
+    if n == "wbemcore.dll" {
+        return "wbemprox.dll".into();
+    }
+    if n == "icmp.dll" {
+        return "iphlpapi.dll".into();
+    }
+    if matches!(n.as_str(), "atl80.dll" | "atl90.dll" | "atl100.dll") {
+        return "atl110.dll".into();
+    }
+    if n == "vccorlib140d.dll" || n == "vccorlib140_app.dll" {
+        return "vccorlib140.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "msvcp60.dll"
+            | "msvcp70.dll"
+            | "msvcp71.dll"
+            | "msvcp80.dll"
+            | "msvcp90.dll"
+            | "msvcp100.dll"
+            | "msvcp110.dll"
+            | "msvcp120.dll"
+            | "msvcp120_app.dll"
+    ) {
+        return "msvcp_win.dll".into();
+    }
+    if matches!(
+        n.as_str(),
+        "msvcr70.dll"
+            | "msvcr71.dll"
+            | "msvcr80.dll"
+            | "msvcr90.dll"
+            | "msvcr100.dll"
+            | "msvcr110.dll"
+            | "msvcr120_app.dll"
+            | "msvcr120_clr0400.dll"
+            | "msvcrt40.dll"
+            | "msvcrtd.dll"
+    ) {
+        return "msvcr120.dll".into();
+    }
+    if n == "msvcrt20.dll" {
+        return "crtdll.dll".into();
+    }
+    if n == "npcap.dll" {
+        return "wpcap.dll".into();
+    }
+    if n == "jscript9.dll" || n == "chakracore.dll" {
+        return "chakra.dll".into();
+    }
+    if n == "mshtml.tlb" {
+        return "mshtml.dll".into();
+    }
+    if n == "winspool.drv" {
+        return "winspool_drv.dll".into();
+    }
+    if n == "tzres.dll.mui" {
+        return "tzres.dll".into();
+    }
+    if n == "twain_32.dll" {
+        return "twaindsm.dll".into();
+    }
+    match n.as_str() {
+        "imaadp32.acm" => return "imaadp32_acm.dll".into(),
+        "msadp32.acm" => return "msadp32_acm.dll".into(),
+        "msg711.acm" => return "msg711_acm.dll".into(),
+        "msgsm32.acm" => return "msgsm32_acm.dll".into(),
+        "l3codeca.acm" => return "l3codeca_acm.dll".into(),
+        "l3codecx.ax" => return "l3codecx_ax.dll".into(),
+        "ksproxy.ax" => return "ksproxy_ax.dll".into(),
+        _ => {}
+    }
+    match n.as_str() {
+        "windows.applicationmodel.dll" => return "windows_applicationmodel.dll".into(),
+        "windows.devices.bluetooth.dll" => return "windows_devices_bluetooth.dll".into(),
+        "windows.devices.enumeration.dll" => return "windows_devices_enumeration.dll".into(),
+        "windows.devices.radios.dll" => return "windows_devices_radios.dll".into(),
+        "windows.devices.usb.dll" => return "windows_devices_usb.dll".into(),
+        "windows.gaming.input.dll" => return "windows_gaming_input.dll".into(),
+        "windows.gaming.ui.gamebar.dll" => return "windows_gaming_ui_gamebar.dll".into(),
+        "windows.globalization.dll" => return "windows_globalization.dll".into(),
+        "windows.graphics.dll" => return "windows_graphics.dll".into(),
+        "windows.media.dll" => return "windows_media.dll".into(),
+        "windows.media.devices.dll" => return "windows_media_devices.dll".into(),
+        "windows.media.mediacontrol.dll" => return "windows_media_mediacontrol.dll".into(),
+        "windows.media.playback.backgroundmediaplayer.dll" => {
+            return "windows_media_playback_backgroundmediaplayer.dll".into()
+        }
+        "windows.media.playback.mediaplayer.dll" => {
+            return "windows_media_playback_mediaplayer.dll".into()
+        }
+        "windows.media.speech.dll" => return "windows_media_speech.dll".into(),
+        "windows.networking.dll" => return "windows_networking.dll".into(),
+        "windows.networking.connectivity.dll" => return "windows_networking_connectivity.dll".into(),
+        "windows.networking.hostname.dll" => return "windows_networking_hostname.dll".into(),
+        "windows.perception.stub.dll" => return "windows_perception_stub.dll".into(),
+        "windows.security.authentication.onlineid.dll" => {
+            return "windows_security_authentication_onlineid.dll".into()
+        }
+        "windows.security.credentials.ui.userconsentverifier.dll" => {
+            return "windows_security_credentials_ui_userconsentverifier.dll".into()
+        }
+        "windows.storage.dll" => return "windows_storage.dll".into(),
+        "windows.storage.applicationdata.dll" => {
+            return "windows_storage_applicationdata.dll".into()
+        }
+        "windows.system.profile.systemid.dll" => {
+            return "windows_system_profile_systemid.dll".into()
+        }
+        "windows.system.profile.systemmanufacturers.dll" => {
+            return "windows_system_profile_systemmanufacturers.dll".into()
+        }
+        "windows.ui.dll" => return "windows_ui.dll".into(),
+        "windows.ui.core.textinput.dll" => return "windows_ui_core_textinput.dll".into(),
+        "windows.ui.xaml.dll" => return "windows_ui_xaml.dll".into(),
+        "windows.web.dll" => return "windows_web.dll".into(),
+        "twinapi.appcore.dll" => return "twinapi_appcore.dll".into(),
+        _ => {}
     }
     n
 }
@@ -583,6 +899,187 @@ mod tests {
         assert_eq!(canonical_dll("sspicli.dll"), "secur32.dll");
         assert_eq!(canonical_dll("security.dll"), "secur32.dll");
         assert_eq!(canonical_dll("binkw64.dll"), "bink2w64.dll");
+        assert_eq!(canonical_dll("api-ms-win-security-dpapi-l1-1-0.dll"), "dpapi.dll");
+        assert_eq!(canonical_dll("api-ms-win-core-dpapi-l1-1-0.dll"), "dpapi.dll");
+        assert_eq!(canonical_dll("ext-ms-win-security-credui-l1-1-0.dll"), "credui.dll");
+        assert_eq!(canonical_dll("ext-ms-win-security-cryptui-l1-1-0.dll"), "cryptui.dll");
+        assert_eq!(canonical_dll("ncryptsslp.dll"), "ncrypt.dll");
+        for ver in 0..=6 {
+            assert_eq!(canonical_dll(&format!("x3daudio1_{ver}.dll")), "x3daudio1_7.dll");
+        }
+        for ver in 1..=4 {
+            assert_eq!(canonical_dll(&format!("xapofx1_{ver}.dll")), "xapofx1_5.dll");
+        }
+        assert_eq!(canonical_dll("sppc.dll"), "slc.dll");
+        assert_eq!(canonical_dll("slwga.dll"), "slc.dll");
+        for ver in 24..=42 {
+            assert_eq!(canonical_dll(&format!("d3dx9_{ver}.dll")), "d3dx9_43.dll");
+        }
+        for ver in 33..=42 {
+            assert_eq!(canonical_dll(&format!("d3dx10_{ver}.dll")), "d3dx10_43.dll");
+            assert_eq!(canonical_dll(&format!("d3dcompiler_{ver}.dll")), "d3dcompiler_47.dll");
+        }
+        assert_eq!(canonical_dll("d3dx11_42.dll"), "d3dx11_43.dll");
+        for ver in 0..=10 {
+            assert_eq!(canonical_dll(&format!("xactengine2_{ver}.dll")), "xactengine3_7.dll");
+        }
+        for ver in 0..=6 {
+            assert_eq!(canonical_dll(&format!("xactengine3_{ver}.dll")), "xactengine3_7.dll");
+            assert_eq!(canonical_dll(&format!("xaudio2_{ver}.dll")), "xaudio2_9redist.dll");
+        }
+        assert_eq!(canonical_dll("xinputuap.dll"), "xinput1_4.dll");
+        for v in ["vcomp.dll", "vcomp90.dll", "vcomp100.dll", "vcomp110.dll", "vcomp120.dll", "vcomp140d.dll"] {
+            assert_eq!(canonical_dll(v), "vcomp140.dll");
+        }
+        assert_eq!(canonical_dll("msvcp140_1d.dll"), "msvcp140_1.dll");
+        assert_eq!(canonical_dll("msvcp140_2d.dll"), "msvcp140_2.dll");
+        assert_eq!(canonical_dll("msvcp140_atomic_waitd.dll"), "msvcp140_atomic_wait.dll");
+        assert_eq!(canonical_dll("concrt140d.dll"), "concrt140.dll");
+        assert_eq!(canonical_dll("dplay.dll"), "dplayx.dll");
+        assert_eq!(canonical_dll("dpnaddr.dll"), "dpnet.dll");
+        assert_eq!(canonical_dll("dpnlobby.dll"), "dpnet.dll");
+        for net in ["netutils.dll", "wkscli.dll", "srvcli.dll", "samcli.dll", "logoncli.dll", "davclnt.dll"] {
+            assert_eq!(canonical_dll(net), "netapi32.dll");
+        }
+        assert_eq!(canonical_dll("api-ms-win-ro-typeresolution-l1-1-0.dll"), "wintypes.dll");
+        assert_eq!(canonical_dll("iertutil.dll"), "urlmon.dll");
+        assert_eq!(canonical_dll("bthprops.cpl"), "bluetoothapis.dll");
+        assert_eq!(canonical_dll("d3d9on12.dll"), "d3d9.dll");
+        assert_eq!(canonical_dll("msvideo.dll"), "msvfw32.dll");
+        assert_eq!(canonical_dll("wmvcore2.dll"), "wmvcore.dll");
+        assert_eq!(canonical_dll("shfolder.dll"), "shell32.dll");
+        assert_eq!(canonical_dll("lz32.dll"), "kernel32.dll");
+        assert_eq!(canonical_dll("mscorwks.dll"), "coreclr.dll");
+        assert_eq!(canonical_dll("iprop.dll"), "ole32.dll");
+        assert_eq!(canonical_dll("ext-ms-win-profapi-basicprofile-l1-1-0.dll"), "profapi.dll");
+        assert_eq!(canonical_dll("ext-ms-win-profapi-appcontainer-l1-1-0.dll"), "profapi.dll");
+        assert_eq!(canonical_dll("bcp47mrm.dll"), "bcp47langs.dll");
+        assert_eq!(canonical_dll("cryptdll.dll"), "advapi32.dll");
+        assert_eq!(canonical_dll("rsabase.dll"), "rsaenh.dll");
+        assert_eq!(canonical_dll("softpub.dll"), "wintrust.dll");
+        assert_eq!(canonical_dll("mscat32.dll"), "wintrust.dll");
+        assert_eq!(canonical_dll("icuin.dll"), "icu.dll");
+        assert_eq!(canonical_dll("icuuc.dll"), "icu.dll");
+        assert_eq!(canonical_dll("odbccu32.dll"), "odbc32.dll");
+        assert_eq!(canonical_dll("sqlite3.dll"), "winsqlite3.dll");
+        assert_eq!(canonical_dll("msado28.dll"), "msado15.dll");
+        assert_eq!(canonical_dll("msado60.dll"), "msado15.dll");
+        assert_eq!(canonical_dll("wmi.dll"), "advapi32.dll");
+        assert_eq!(canonical_dll("wbemcore.dll"), "wbemprox.dll");
+        assert_eq!(canonical_dll("icmp.dll"), "iphlpapi.dll");
+        for atl in ["atl80.dll", "atl90.dll", "atl100.dll"] {
+            assert_eq!(canonical_dll(atl), "atl110.dll");
+        }
+        assert_eq!(canonical_dll("vccorlib140d.dll"), "vccorlib140.dll");
+        assert_eq!(canonical_dll("vccorlib140_app.dll"), "vccorlib140.dll");
+        for msvcp in [
+            "msvcp60.dll",
+            "msvcp70.dll",
+            "msvcp71.dll",
+            "msvcp80.dll",
+            "msvcp90.dll",
+            "msvcp100.dll",
+            "msvcp110.dll",
+            "msvcp120.dll",
+            "msvcp120_app.dll",
+        ] {
+            assert_eq!(canonical_dll(msvcp), "msvcp_win.dll");
+        }
+        for msvcr in [
+            "msvcr70.dll",
+            "msvcr71.dll",
+            "msvcr80.dll",
+            "msvcr90.dll",
+            "msvcr100.dll",
+            "msvcr110.dll",
+            "msvcr120_app.dll",
+            "msvcr120_clr0400.dll",
+            "msvcrt40.dll",
+            "msvcrtd.dll",
+        ] {
+            assert_eq!(canonical_dll(msvcr), "msvcr120.dll");
+        }
+        assert_eq!(canonical_dll("msvcrt20.dll"), "crtdll.dll");
+        for (dotted, canonical) in [
+            ("windows.devices.bluetooth.dll", "windows_devices_bluetooth.dll"),
+            ("windows.devices.enumeration.dll", "windows_devices_enumeration.dll"),
+            ("windows.devices.radios.dll", "windows_devices_radios.dll"),
+            ("windows.devices.usb.dll", "windows_devices_usb.dll"),
+            ("windows.media.dll", "windows_media.dll"),
+            ("windows.media.devices.dll", "windows_media_devices.dll"),
+            ("windows.media.mediacontrol.dll", "windows_media_mediacontrol.dll"),
+            (
+                "windows.media.playback.backgroundmediaplayer.dll",
+                "windows_media_playback_backgroundmediaplayer.dll",
+            ),
+            ("windows.media.playback.mediaplayer.dll", "windows_media_playback_mediaplayer.dll"),
+            ("windows.media.speech.dll", "windows_media_speech.dll"),
+            ("windows.networking.dll", "windows_networking.dll"),
+            ("windows.networking.connectivity.dll", "windows_networking_connectivity.dll"),
+            ("windows.networking.hostname.dll", "windows_networking_hostname.dll"),
+            (
+                "windows.security.authentication.onlineid.dll",
+                "windows_security_authentication_onlineid.dll",
+            ),
+            (
+                "windows.security.credentials.ui.userconsentverifier.dll",
+                "windows_security_credentials_ui_userconsentverifier.dll",
+            ),
+            ("windows.web.dll", "windows_web.dll"),
+            ("windows.applicationmodel.dll", "windows_applicationmodel.dll"),
+            ("windows.gaming.input.dll", "windows_gaming_input.dll"),
+            ("windows.gaming.ui.gamebar.dll", "windows_gaming_ui_gamebar.dll"),
+            ("windows.globalization.dll", "windows_globalization.dll"),
+            ("windows.graphics.dll", "windows_graphics.dll"),
+            ("windows.storage.dll", "windows_storage.dll"),
+            ("windows.storage.applicationdata.dll", "windows_storage_applicationdata.dll"),
+            ("windows.system.profile.systemid.dll", "windows_system_profile_systemid.dll"),
+            (
+                "windows.system.profile.systemmanufacturers.dll",
+                "windows_system_profile_systemmanufacturers.dll",
+            ),
+            ("windows.ui.dll", "windows_ui.dll"),
+            ("windows.ui.core.textinput.dll", "windows_ui_core_textinput.dll"),
+            ("windows.ui.xaml.dll", "windows_ui_xaml.dll"),
+            ("windows.perception.stub.dll", "windows_perception_stub.dll"),
+            ("twinapi.appcore.dll", "twinapi_appcore.dll"),
+        ] {
+            assert_eq!(canonical_dll(dotted), canonical);
+            assert_eq!(canonical_dll(canonical), canonical);
+        }
+        assert_eq!(canonical_dll("threadpoolwinrt.dll"), "threadpoolwinrt.dll");
+        assert_eq!(
+            canonical_dll("ext-ms-win-ntuser-uicontext-ext-l1-1-0.dll"),
+            "win32u.dll"
+        );
+        assert_eq!(canonical_dll("ext-ms-win-gdi-dc-l1-2-0.dll"), "win32u.dll");
+        assert_eq!(canonical_dll("npcap.dll"), "wpcap.dll");
+        assert_eq!(canonical_dll("jscript9.dll"), "chakra.dll");
+        assert_eq!(canonical_dll("chakracore.dll"), "chakra.dll");
+        assert_eq!(canonical_dll("mshtml.tlb"), "mshtml.dll");
+        assert_eq!(canonical_dll("shdocvw.dll"), "shdocvw.dll");
+        assert_eq!(canonical_dll("winspool.drv"), "winspool_drv.dll");
+        assert_eq!(canonical_dll("api-ms-win-eventing-tdh-l1-1-0.dll"), "tdh.dll");
+        assert_eq!(canonical_dll("api-ms-win-eventing-tdh-l1-1-1.dll"), "tdh.dll");
+        assert_eq!(canonical_dll("api-ms-win-ro-metadata-l1-1-0.dll"), "rometadata.dll");
+        assert_eq!(
+            canonical_dll("ext-ms-win-cluster-resutils-l1-1-3.dll"),
+            "resutils.dll"
+        );
+        assert_eq!(canonical_dll("tzres.dll.mui"), "tzres.dll");
+        assert_eq!(canonical_dll("twain_32.dll"), "twaindsm.dll");
+        for (alias, canonical) in [
+            ("imaadp32.acm", "imaadp32_acm.dll"),
+            ("msadp32.acm", "msadp32_acm.dll"),
+            ("msg711.acm", "msg711_acm.dll"),
+            ("msgsm32.acm", "msgsm32_acm.dll"),
+            ("l3codeca.acm", "l3codeca_acm.dll"),
+            ("l3codecx.ax", "l3codecx_ax.dll"),
+            ("ksproxy.ax", "ksproxy_ax.dll"),
+        ] {
+            assert_eq!(canonical_dll(alias), canonical);
+            assert_eq!(canonical_dll(canonical), canonical);
+        }
 
         // DLLs that MUST keep their own names
         for own in [
@@ -600,6 +1097,213 @@ mod tests {
             "physxcommon_64.dll",
             "physxcooking_64.dll",
             "physxfoundation_64.dll",
+            "windowscodecs.dll",
+            "ncrypt.dll",
+            "dpapi.dll",
+            "cryptnet.dll",
+            "cryptui.dll",
+            "credui.dll",
+            "x3daudio1_7.dll",
+            "xapofx1_5.dll",
+            "msacm32.dll",
+            "ksuser.dll",
+            "rtworkq.dll",
+            "wtsapi32.dll",
+            "wer.dll",
+            "wevtapi.dll",
+            "cabinet.dll",
+            "rstrtmgr.dll",
+            "ktmw32.dll",
+            "slc.dll",
+            "dxcore.dll",
+            "dcomp.dll",
+            "dxva2.dll",
+            "mscms.dll",
+            "usp10.dll",
+            "dnsapi.dll",
+            "netapi32.dll",
+            "mpr.dll",
+            "nsi.dll",
+            "dhcpcsvc.dll",
+            "combase.dll",
+            "wintypes.dll",
+            "propsys.dll",
+            "xmllite.dll",
+            "urlmon.dll",
+            "msvcp140_1.dll",
+            "msvcp140_2.dll",
+            "msvcp140_atomic_wait.dll",
+            "concrt140.dll",
+            "vcomp140.dll",
+            "oleacc.dll",
+            "uiautomationcore.dll",
+            "bluetoothapis.dll",
+            "wlanapi.dll",
+            "d3d12core.dll",
+            "d3d10core.dll",
+            "d3d10.dll",
+            "d3d10_1.dll",
+            "d3d9.dll",
+            "d3d8.dll",
+            "ddraw.dll",
+            "ddrawex.dll",
+            "d3dx9_43.dll",
+            "d3dx10_43.dll",
+            "d3dx11_43.dll",
+            "d3drm.dll",
+            "d3dxof.dll",
+            "dxdiagn.dll",
+            "opengl32.dll",
+            "glu32.dll",
+            "dinput.dll",
+            "graphicscapture.dll",
+            "directmanipulation.dll",
+            "ninput.dll",
+            "quartz.dll",
+            "devenum.dll",
+            "qcap.dll",
+            "qedit.dll",
+            "qasf.dll",
+            "qdvd.dll",
+            "msvfw32.dll",
+            "avicap32.dll",
+            "amstream.dll",
+            "mciavi32.dll",
+            "mciqtz32.dll",
+            "wmvcore.dll",
+            "wmasf.dll",
+            "mfmediaengine.dll",
+            "mferror.dll",
+            "mfplay.dll",
+            "mfsrcsnk.dll",
+            "mfasfsrcsnk.dll",
+            "mfmp4srcsnk.dll",
+            "msauddecmft.dll",
+            "msmpeg2vdec.dll",
+            "wmvdecod.dll",
+            "msdmo.dll",
+            "dsdmo.dll",
+            "resampledmo.dll",
+            "hrtfapo.dll",
+            "xactengine3_7.dll",
+            "midimap.dll",
+            "sapi.dll",
+            "dmusic.dll",
+            "dmsynth.dll",
+            "dmime.dll",
+            "dmloader.dll",
+            "dmband.dll",
+            "dmcompos.dll",
+            "dmscript.dll",
+            "dmstyle.dll",
+            "dswave.dll",
+            "dplayx.dll",
+            "dpnet.dll",
+            "dpnhpast.dll",
+            "dpnhupnp.dll",
+            "dpvoice.dll",
+            "dpwsockx.dll",
+            "mcicda.dll",
+            "mciseq.dll",
+            "mciwave.dll",
+            "iccvid.dll",
+            "ir50_32.dll",
+            "iyuv_32.dll",
+            "msrle32.dll",
+            "msvidc32.dll",
+            "mp3dmod.dll",
+            "wmadmod.dll",
+            "colorcnv.dll",
+            "vidreszr.dll",
+            "profapi.dll",
+            "samlib.dll",
+            "activeds.dll",
+            "adsldp.dll",
+            "adsldpc.dll",
+            "dsrole.dll",
+            "dsquery.dll",
+            "dsuiext.dll",
+            "ntdsapi.dll",
+            "mprapi.dll",
+            "srvsvc.dll",
+            "coremessaging.dll",
+            "bcp47langs.dll",
+            "gamingtcui.dll",
+            "gameux.dll",
+            "cryptowinrt.dll",
+            "appxdeploymentclient.dll",
+            "capabilityaccessmanagerclient.dll",
+            "dataexchange.dll",
+            "geolocation.dll",
+            "hvsimanagementapi.dll",
+            "wpnapps.dll",
+            "wpc.dll",
+            "cryptbase.dll",
+            "cryptsp.dll",
+            "rsaenh.dll",
+            "dssenh.dll",
+            "schannel.dll",
+            "kerberos.dll",
+            "msv1_0.dll",
+            "authz.dll",
+            "msasn1.dll",
+            "mssip32.dll",
+            "mssign32.dll",
+            "cryptxml.dll",
+            "wldp.dll",
+            "amsi.dll",
+            "cryptdlg.dll",
+            "cryptext.dll",
+            "msisip.dll",
+            "initpki.dll",
+            "icu.dll",
+            "winsqlite3.dll",
+            "msi.dll",
+            "odbc32.dll",
+            "odbccp32.dll",
+            "odbcbcp.dll",
+            "esent.dll",
+            "msado15.dll",
+            "msdaps.dll",
+            "msdasql.dll",
+            "wbemprox.dll",
+            "wbemdisp.dll",
+            "wmiutils.dll",
+            "wminet_utils.dll",
+            "msxml6.dll",
+            "msxml3.dll",
+            "msxml.dll",
+            "msxml2.dll",
+            "msxml4.dll",
+            "mlang.dll",
+            "msdelta.dll",
+            "mspatcha.dll",
+            "mswsock.dll",
+            "httpapi.dll",
+            "websocket.dll",
+            "webservices.dll",
+            "dhcpcsvc6.dll",
+            "fwpuclnt.dll",
+            "netprofm.dll",
+            "netcfgx.dll",
+            "rasapi32.dll",
+            "rasdlg.dll",
+            "hnetcfg.dll",
+            "jsproxy.dll",
+            "winusb.dll",
+            "ndfapi.dll",
+            "qwave.dll",
+            "traffic.dll",
+            "vccorlib140.dll",
+            "atl110.dll",
+            "atl.dll",
+            "atlthunk.dll",
+            "msvcm80.dll",
+            "msvcm90.dll",
+            "msvcirt.dll",
+            "msvcp_win.dll",
+            "crtdll.dll",
+            "msvcr120.dll",
         ] {
             assert_eq!(canonical_dll(own), own);
         }

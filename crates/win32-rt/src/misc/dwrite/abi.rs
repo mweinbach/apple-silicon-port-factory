@@ -82,12 +82,17 @@ pub const DWRITE_TRIMMING_GRANULARITY_WORD: u32 = 2;
 
 // Measuring / rendering modes
 pub const DWRITE_MEASURING_MODE_NATURAL: u32 = 0;
+pub const DWRITE_MEASURING_MODE_GDI_CLASSIC: u32 = 1;
+pub const DWRITE_MEASURING_MODE_GDI_NATURAL: u32 = 2;
 pub const DWRITE_RENDERING_MODE_DEFAULT: u32 = 0;
 pub const DWRITE_RENDERING_MODE_ALIASED: u32 = 1;
 pub const DWRITE_RENDERING_MODE_GDI_CLASSIC: u32 = 2;
 pub const DWRITE_RENDERING_MODE_GDI_NATURAL: u32 = 3;
 pub const DWRITE_RENDERING_MODE_NATURAL: u32 = 4;
 pub const DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC: u32 = 5;
+pub const DWRITE_RENDERING_MODE_OUTLINE: u32 = 6;
+pub const DWRITE_OUTLINE_THRESHOLD_ANTIALIASED: u32 = 0;
+pub const DWRITE_OUTLINE_THRESHOLD_ALIASED: u32 = 1;
 pub const DWRITE_PIXEL_GEOMETRY_FLAT: u32 = 0;
 pub const DWRITE_PIXEL_GEOMETRY_RGB: u32 = 1;
 
@@ -111,7 +116,11 @@ pub(super) const G_IDWRITE_FONT_LIST: Guid = guid("1a0d8438-1d97-4ec1-aef9-a2fb8
 pub(super) const G_IDWRITE_FONT_FAMILY: Guid = guid("da20d8ef-812a-4c43-9802-62ec4abd7add");
 pub(super) const G_IDWRITE_FONT: Guid = guid("acd16696-8c14-4f5d-877e-fe3fc1d32737");
 pub(super) const G_IDWRITE_FONT_FACE: Guid = guid("5f49804d-7024-4d43-bfa9-d25984f53849");
+pub(super) const G_IDWRITE_FONT_FACE1: Guid = guid("a71efdb4-9fdb-4838-ad90-cfc3be8c3daf");
 pub(super) const G_IDWRITE_FONT_FILE: Guid = guid("739d886a-cef5-47dc-8769-1a8b41bebbb0");
+pub(super) const G_IDWRITE_FONT_FILE_LOADER: Guid = guid("727cad4e-d6af-4c9e-8a08-d695b11caa49");
+pub(super) const G_IDWRITE_LOCAL_FONT_FILE_LOADER: Guid = guid("b2d9f3ec-c9fe-4a11-a2ec-d86208f7c0a2");
+pub(super) const G_IDWRITE_FONT_FILE_STREAM: Guid = guid("6d4865fe-0ab8-4d91-8f62-5dd6be34a3e0");
 pub(super) const G_IDWRITE_LOCALIZED_STRINGS: Guid = guid("08256209-099a-4b34-b86d-c22b110e7771");
 pub(super) const G_IDWRITE_RENDERING_PARAMS: Guid = guid("2f0da53a-2add-47cd-82ee-d9ec34688e75");
 pub(super) const G_IDWRITE_TEXT_FORMAT: Guid = guid("9c906818-31d7-4fd3-a151-7c5e225db55a");
@@ -134,7 +143,11 @@ pub const IID_IDWRITE_FONT_LIST: GUID = G_IDWRITE_FONT_LIST.to_win_guid();
 pub const IID_IDWRITE_FONT_FAMILY: GUID = G_IDWRITE_FONT_FAMILY.to_win_guid();
 pub const IID_IDWRITE_FONT: GUID = G_IDWRITE_FONT.to_win_guid();
 pub const IID_IDWRITE_FONT_FACE: GUID = G_IDWRITE_FONT_FACE.to_win_guid();
+pub const IID_IDWRITE_FONT_FACE1: GUID = G_IDWRITE_FONT_FACE1.to_win_guid();
 pub const IID_IDWRITE_FONT_FILE: GUID = G_IDWRITE_FONT_FILE.to_win_guid();
+pub const IID_IDWRITE_FONT_FILE_LOADER: GUID = G_IDWRITE_FONT_FILE_LOADER.to_win_guid();
+pub const IID_IDWRITE_LOCAL_FONT_FILE_LOADER: GUID = G_IDWRITE_LOCAL_FONT_FILE_LOADER.to_win_guid();
+pub const IID_IDWRITE_FONT_FILE_STREAM: GUID = G_IDWRITE_FONT_FILE_STREAM.to_win_guid();
 pub const IID_IDWRITE_LOCALIZED_STRINGS: GUID = G_IDWRITE_LOCALIZED_STRINGS.to_win_guid();
 pub const IID_IDWRITE_RENDERING_PARAMS: GUID = G_IDWRITE_RENDERING_PARAMS.to_win_guid();
 pub const IID_IDWRITE_TEXT_FORMAT: GUID = G_IDWRITE_TEXT_FORMAT.to_win_guid();
@@ -194,6 +207,52 @@ pub struct DWRITE_FONT_METRICS {
     pub strikethroughPosition: i16,
     pub strikethroughThickness: u16,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DWRITE_FONT_METRICS1 {
+    pub designUnitsPerEm: u16,
+    pub ascent: u16,
+    pub descent: u16,
+    pub lineGap: i16,
+    pub capHeight: u16,
+    pub xHeight: u16,
+    pub underlinePosition: i16,
+    pub underlineThickness: u16,
+    pub strikethroughPosition: i16,
+    pub strikethroughThickness: u16,
+    pub glyphBoxLeft: i16,
+    pub glyphBoxTop: i16,
+    pub glyphBoxRight: i16,
+    pub glyphBoxBottom: i16,
+    pub subscriptPositionX: i16,
+    pub subscriptPositionY: i16,
+    pub subscriptSizeX: i16,
+    pub subscriptSizeY: i16,
+    pub superscriptPositionX: i16,
+    pub superscriptPositionY: i16,
+    pub superscriptSizeX: i16,
+    pub superscriptSizeY: i16,
+    pub hasTypographicMetrics: BOOL,
+}
+const _: () = assert!(std::mem::size_of::<DWRITE_FONT_METRICS1>() == 48);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DWRITE_CARET_METRICS {
+    pub slopeRise: i16,
+    pub slopeRun: i16,
+    pub offset: i16,
+}
+const _: () = assert!(std::mem::size_of::<DWRITE_CARET_METRICS>() == 6);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DWRITE_UNICODE_RANGE {
+    pub first: u32,
+    pub last: u32,
+}
+const _: () = assert!(std::mem::size_of::<DWRITE_UNICODE_RANGE>() == 8);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

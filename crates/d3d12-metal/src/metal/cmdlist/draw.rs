@@ -25,10 +25,37 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTL4ComputeCommandEncoder, MTL4RenderCommandEncoder, MTL4RenderPassDescriptor, MTLClearColor,
-    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderStages, MTLScissorRect, MTLSize,
-    MTLStages, MTLStoreAction, MTLTexture, MTLTextureType, MTLViewport,
+    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderStages, MTLSamplePosition,
+    MTLScissorRect, MTLSize, MTLStages, MTLStoreAction, MTLTexture, MTLTextureType, MTLViewport,
 };
 use std::sync::Arc;
+
+/// Maximum programmable sample coordinate representable on a 4-bit subpixel grid (`15 / 16`),
+/// strictly inside Metal's `[0.0, 1.0)` range.
+const MAX_METAL_SAMPLE_POS: f32 = 15.0 / 16.0;
+
+/// Convert a D3D12 / NRI signed 4-bit subpixel sample position (`[-8, 7]` in
+/// 1/16th pixel units relative to pixel center) to Metal's `[0.0, 1.0)` space
+/// (`coord / 16.0 + 0.5`).
+#[inline]
+pub fn d3d12_sample_position_to_metal(x: i8, y: i8) -> (f32, f32) {
+    (
+        (x.clamp(-8, 7) as f32) / 16.0 + 0.5,
+        (y.clamp(-8, 7) as f32) / 16.0 + 0.5,
+    )
+}
+
+#[inline]
+fn sanitize_metal_sample_position(x: f32, y: f32) -> MTLSamplePosition {
+    let clamp = |v: f32| {
+        if v.is_finite() {
+            v.clamp(0.0, MAX_METAL_SAMPLE_POS)
+        } else {
+            0.5
+        }
+    };
+    MTLSamplePosition { x: clamp(x), y: clamp(y) }
+}
 
 impl CommandList {
     /// Record per-draw stage read/HK/exact-bind metadata on the open render pass
@@ -235,6 +262,38 @@ impl CommandList {
     pub fn set_depth_bounds(&mut self, min: f32, max: f32) {
         self.gfx.depth_bounds = (min, max);
         self.gfx.dirty |= GFX_DIRTY_DEPTH_BOUNDS;
+    }
+
+    /// `ID3D12GraphicsCommandList1::SetSamplePositions`: configure programmable MSAA
+    /// sample positions in Metal `[0.0, 1.0)` pixel coordinates (empty slice disables
+    /// custom sample positions and restores hardware defaults).
+    ///
+    /// Because Metal binds sample positions on `MTL4RenderPassDescriptor`, changing them
+    /// while a render pass is already open splits the pass so subsequent draws use the
+    /// new positions without losing prior attachment contents (`MTLStoreAction::Store` +
+    /// `MTLLoadAction::Load`).
+    pub fn set_sample_positions(&mut self, samples: &[(f32, f32)]) {
+        let count = samples.len().min(16);
+        let mut next: Vec<MTLSamplePosition> = Vec::with_capacity(count);
+        for &(x, y) in &samples[..count] {
+            next.push(sanitize_metal_sample_position(x, y));
+        }
+        if self.gfx.sample_positions == next {
+            return;
+        }
+        if !self.icb.icb_segs.is_empty() {
+            self.flush_draw_batch(true);
+        }
+        if matches!(self.enc, Encoder::Render(_)) {
+            self.end_encoder();
+        }
+        self.gfx.sample_positions = next;
+    }
+
+    /// Currently configured programmable sample positions in Metal `[0.0, 1.0)` space
+    /// (empty when hardware defaults are active).
+    pub fn sample_positions(&self) -> Vec<(f32, f32)> {
+        self.gfx.sample_positions.iter().map(|p| (p.x, p.y)).collect()
     }
 
     /// `DiscardResource`: the contents become undefined, so the next render
@@ -520,6 +579,7 @@ impl CommandList {
         let rp = MTL4RenderPassDescriptor::new();
         let mut sync_targets: Vec<usize> = Vec::with_capacity(rtvs.len() + 1);
         let mut write_targets: Vec<usize> = Vec::with_capacity(rtvs.len() + 1);
+        let mut pass_sample_count: Option<usize> = None;
         for (i, v) in rtvs.iter().enumerate() {
             if v.resource == 0 {
                 continue;
@@ -527,6 +587,7 @@ impl CommandList {
             let (tex, level, slice) =
                 Self::target_texture(v).ok_or("RTV does not reference a texture")?;
             fit(&tex, level);
+            pass_sample_count.get_or_insert_with(|| tex.sampleCount());
             sync_targets.push(v.resource);
             write_targets.push(v.resource);
             let ca = rp.colorAttachments().objectAtIndexedSubscript(i);
@@ -556,6 +617,7 @@ impl CommandList {
             let (tex, level, slice) =
                 Self::target_texture(&v).ok_or("DSV does not reference a texture")?;
             fit(&tex, level);
+            pass_sample_count.get_or_insert_with(|| tex.sampleCount());
             let (cd, cs) = match self.take_clear(&v, true) {
                 Some(ClearKind::DepthStencil { depth, stencil }) => (depth, stencil),
                 _ => (None, None),
@@ -668,6 +730,31 @@ impl CommandList {
                 .or(self.gfx.mesh.as_ref().map(|m| m.sample_count))
             {
                 rp.setDefaultRasterSampleCount(n as usize);
+                pass_sample_count = Some(n as usize);
+            } else {
+                pass_sample_count = Some(1);
+            }
+        }
+        if !self.gfx.sample_positions.is_empty() {
+            if let Some(dev) = crate::metal::device() {
+                let count = self.gfx.sample_positions.len();
+                // Metal 4 `-[MTL4RenderPassDescriptor setSamplePositions:count:]` only permits
+                // MSAA counts `2`, `4`, or `8` (passing `1` triggers a Metal validation assert).
+                if matches!(count, 2 | 4 | 8)
+                    && dev.supports_programmable_sample_positions()
+                    && pass_sample_count == Some(count)
+                    && dev.supports_sample_count(count as u32)
+                {
+                    unsafe {
+                        rp.setSamplePositions_count(self.gfx.sample_positions.as_ptr(), count);
+                    }
+                } else {
+                    log::debug!(
+                        target: "d3d",
+                        "render pass: skipping custom sample positions (count={count}, pass_samples={pass_sample_count:?}, supported={})",
+                        dev.supports_programmable_sample_positions()
+                    );
+                }
             }
         }
         stats::inc(&stats::c::draw_pass);
@@ -1513,10 +1600,14 @@ impl CommandList {
             },
         };
         if self.gfx.pso.as_ref().is_some_and(|p| p.tess_emu.is_some()) {
-            return self.draw_tessellation_emulated(None, vertices, instances, &args.to_bytes());
+            self.draw_tessellation_emulated(None, vertices, instances, &args.to_bytes())?;
+            self.note_pipeline_stats_draw(vertices, instances);
+            return Ok(());
         }
         if self.gfx.pso.as_ref().is_some_and(|p| p.gs_emu.is_some()) {
-            return self.draw_geometry_emulated(None, vertices, instances, &args.to_bytes());
+            self.draw_geometry_emulated(None, vertices, instances, &args.to_bytes())?;
+            self.note_pipeline_stats_draw(vertices, instances);
+            return Ok(());
         }
         if self.predication.is_some() {
             let ring = self.ring.clone().ok_or("command list is not open")?;
@@ -1529,7 +1620,9 @@ impl CommandList {
                 vb_offsets: Vec::new(),
                 ib_offset: None,
             };
-            return self.execute_indirect(&layout, 1, a, None, None);
+            self.execute_indirect(&layout, 1, a, None, None)?;
+            self.note_pipeline_stats_draw(vertices, instances);
+            return Ok(());
         }
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
@@ -1550,6 +1643,7 @@ impl CommandList {
                     first_instance: first_instance as usize,
                 },
             });
+            self.note_pipeline_stats_draw(vertices, instances);
             return Ok(());
         }
         let (e, _p, prim) = self.begin_draw(None, &args.to_bytes())?;
@@ -1562,6 +1656,7 @@ impl CommandList {
                 first_instance as usize,
             )
         };
+        self.note_pipeline_stats_draw(vertices, instances);
         Ok(())
     }
 
@@ -1596,20 +1691,24 @@ impl CommandList {
             },
         };
         if self.gfx.pso.as_ref().is_some_and(|p| p.tess_emu.is_some()) {
-            return self.draw_tessellation_emulated(
+            self.draw_tessellation_emulated(
                 Some((f.ir, addr)),
                 indices,
                 instances,
                 &args.to_bytes(),
-            );
+            )?;
+            self.note_pipeline_stats_draw(indices, instances);
+            return Ok(());
         }
         if self.gfx.pso.as_ref().is_some_and(|p| p.gs_emu.is_some()) {
-            return self.draw_geometry_emulated(
+            self.draw_geometry_emulated(
                 Some((f.ir, addr)),
                 indices,
                 instances,
                 &args.to_bytes(),
-            );
+            )?;
+            self.note_pipeline_stats_draw(indices, instances);
+            return Ok(());
         }
         if self.predication.is_some() {
             let ring = self.ring.clone().ok_or("command list is not open")?;
@@ -1622,7 +1721,9 @@ impl CommandList {
                 vb_offsets: Vec::new(),
                 ib_offset: None,
             };
-            return self.execute_indirect(&layout, 1, a, None, None);
+            self.execute_indirect(&layout, 1, a, None, None)?;
+            self.note_pipeline_stats_draw(indices, instances);
+            return Ok(());
         }
         if !self.icb.icb_segs.is_empty()
             && self.batch_rtvs_compatible()
@@ -1654,6 +1755,7 @@ impl CommandList {
                     first_instance: first_instance as usize,
                 },
             });
+            self.note_pipeline_stats_draw(indices, instances);
             return Ok(());
         }
         let (e, p, prim) = self.begin_draw(Some(f.ir), &args.to_bytes())?;
@@ -1677,6 +1779,7 @@ impl CommandList {
                 first_instance as usize,
             )
         };
+        self.note_pipeline_stats_draw(indices, instances);
         Ok(())
     }
 
@@ -1701,10 +1804,14 @@ impl CommandList {
                 vb_offsets: Vec::new(),
                 ib_offset: None,
             };
-            return self.execute_indirect(&layout, 1, args, None, None);
+            self.execute_indirect(&layout, 1, args, None, None)?;
+            self.note_pipeline_stats_mesh(x, y, z);
+            return Ok(());
         }
         let (e, p) = self.begin_mesh(false)?;
-        crate::mesh::encode_dispatch(&e, &p, x, y, z)
+        crate::mesh::encode_dispatch(&e, &p, x, y, z)?;
+        self.note_pipeline_stats_mesh(x, y, z);
+        Ok(())
     }
 
     /// Mesh draw setup: render pass, table at the mesh stages, pipeline and

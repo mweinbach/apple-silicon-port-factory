@@ -198,6 +198,29 @@ pub fn strip_cut_matches(strip_cut_value: u32, index_dxgi: u32, t: u32) -> bool 
     }
 }
 
+/// Number of input-assembler primitives assembled from `vertex_count` vertices
+/// for `D3D_PRIMITIVE_TOPOLOGY`.
+#[inline]
+pub fn primitive_count(topo: u32, vertex_count: u32) -> u64 {
+    let v = vertex_count as u64;
+    match topo {
+        d3d::POINTLIST => v,
+        d3d::LINELIST => v / 2,
+        d3d::LINESTRIP => v.saturating_sub(1),
+        d3d::TRIANGLELIST => v / 3,
+        d3d::TRIANGLESTRIP | d3d::TRIANGLEFAN => v.saturating_sub(2),
+        d3d::LINELIST_ADJ => v / 4,
+        d3d::LINESTRIP_ADJ => v.saturating_sub(3),
+        d3d::TRIANGLELIST_ADJ => v / 6,
+        d3d::TRIANGLESTRIP_ADJ => v.saturating_sub(2) / 2,
+        d3d::PATCHLIST_1..=d3d::PATCHLIST_32 => {
+            let cp = (topo - d3d::PATCHLIST_1 + 1) as u64;
+            v / cp
+        }
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +292,24 @@ mod tests {
         assert!(!strip_cut_matches(strip_cut::DISABLED, 57, d3d::TRIANGLESTRIP));
         assert!(!strip_cut_matches(strip_cut::CUT_0XFFFF, 42, d3d::TRIANGLESTRIP));
         assert!(strip_cut_matches(strip_cut::DISABLED, 57, d3d::TRIANGLELIST));
+    }
+
+    #[test]
+    fn primitive_counts_match_d3d12_topology_rules() {
+        assert_eq!(primitive_count(d3d::POINTLIST, 7), 7);
+        assert_eq!(primitive_count(d3d::LINELIST, 7), 3);
+        assert_eq!(primitive_count(d3d::LINESTRIP, 5), 4);
+        assert_eq!(primitive_count(d3d::LINESTRIP, 0), 0);
+        assert_eq!(primitive_count(d3d::TRIANGLELIST, 9), 3);
+        assert_eq!(primitive_count(d3d::TRIANGLELIST, 8), 2);
+        assert_eq!(primitive_count(d3d::TRIANGLESTRIP, 5), 3);
+        assert_eq!(primitive_count(d3d::TRIANGLESTRIP, 2), 0);
+        assert_eq!(primitive_count(d3d::TRIANGLEFAN, 6), 4);
+        assert_eq!(primitive_count(d3d::LINELIST_ADJ, 8), 2);
+        assert_eq!(primitive_count(d3d::LINESTRIP_ADJ, 6), 3);
+        assert_eq!(primitive_count(d3d::TRIANGLELIST_ADJ, 12), 2);
+        assert_eq!(primitive_count(d3d::TRIANGLESTRIP_ADJ, 8), 3);
+        assert_eq!(primitive_count(d3d::PATCHLIST_1 + 3, 12), 3); // 4 control points per patch
+        assert_eq!(primitive_count(d3d::UNDEFINED, 10), 0);
     }
 }

@@ -688,12 +688,21 @@ pub unsafe extern "win64" fn SetupDiGetDeviceRegistryPropertyA(
         return FALSE;
     };
     let mut b: Vec<u8> = Vec::new();
-    for s in &strings {
-        b.extend_from_slice(s.as_bytes());
-        b.push(0);
-    }
-    if ty == REG_MULTI_SZ {
-        b.push(0);
+    if prop == SPDRP_BASE_CONTAINERID {
+        // Windows returns SPDRP_BASE_CONTAINERID as a UTF-16LE string even from the ANSI API.
+        for s in &strings {
+            for u in s.encode_utf16().chain(std::iter::once(0)) {
+                b.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+    } else {
+        for s in &strings {
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        }
+        if ty == REG_MULTI_SZ {
+            b.push(0);
+        }
     }
     let need = b.len() as u32;
     if !required.is_null() {
@@ -1406,7 +1415,7 @@ mod tests {
                     let wide_chars: Vec<u16> = wbuf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
                     setup_cid_w = Some(String::from_utf16(&wide_chars).unwrap());
 
-                    // SPDRP_BASE_CONTAINERID (A): size probe -> ERROR_INSUFFICIENT_BUFFER, then read.
+                    // SPDRP_BASE_CONTAINERID (A): Windows returns UTF-16LE bytes even from the ANSI API.
                     let (mut tya, mut reqa) = (0u32, 0u32);
                     assert_eq!(
                         SetupDiGetDeviceRegistryPropertyA(set, dd.as_ptr(), SPDRP_BASE_CONTAINERID, &mut tya, std::ptr::null_mut(), 0, &mut reqa),
@@ -1414,14 +1423,14 @@ mod tests {
                     );
                     assert_eq!(crate::teb::last_error(), ERROR_INSUFFICIENT_BUFFER);
                     assert_eq!(tya, REG_SZ);
-                    assert_eq!(reqa, 39);
+                    assert_eq!(reqa, 39 * 2);
                     let mut abuf = vec![0u8; reqa as usize];
                     assert_eq!(
                         SetupDiGetDeviceRegistryPropertyA(set, dd.as_ptr(), SPDRP_BASE_CONTAINERID, &mut tya, abuf.as_mut_ptr(), reqa, &mut reqa),
                         TRUE
                     );
-                    let nul = abuf.iter().position(|&b| b == 0).unwrap();
-                    setup_cid_a = Some(String::from_utf8(abuf[..nul].to_vec()).unwrap());
+                    let wide_a: Vec<u16> = abuf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
+                    setup_cid_a = Some(String::from_utf16(&wide_a).unwrap());
 
                     // SetupDiGetDevicePropertyW(DEVPKEY_Device_ContainerId): DEVPROP_TYPE_GUID (13).
                     let mut key_bytes = [0u8; 20];
@@ -1834,6 +1843,55 @@ mod tests {
             );
             assert_eq!(crate::strings::from_wide(sbuf.as_ptr() as *const u16), expected_inst_id);
             assert_eq!(SetupDiDestroyDeviceInfoList(set2), TRUE);
+        }
+    }
+
+    #[test]
+    fn setupdi_registry_property_a_returns_utf16_for_base_container_id() {
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let set = SetupDiGetClassDevsA(std::ptr::null(), b"PCI\0".as_ptr(), std::ptr::null_mut(), DIGCF_ALLCLASSES);
+            assert!(!set.is_null());
+            let mut dd = [0u8; 32];
+            dd[0] = 32;
+            assert_eq!(SetupDiEnumDeviceInfo(set, 0, dd.as_mut_ptr()), TRUE);
+
+            // Regular REG_SZ property (SPDRP_CLASS = 0x07) stays ANSI bytes.
+            let mut ty_cls = 0u32;
+            let mut req_cls = 0u32;
+            let mut cls_buf = [0u8; 64];
+            assert_eq!(
+                SetupDiGetDeviceRegistryPropertyA(set, dd.as_ptr(), 0x07, &mut ty_cls, cls_buf.as_mut_ptr(), cls_buf.len() as u32, &mut req_cls),
+                TRUE
+            );
+            assert_eq!(ty_cls, REG_SZ);
+            assert_eq!(&cls_buf[..req_cls as usize], b"Display\0");
+
+            // SPDRP_BASE_CONTAINERID returns UTF-16LE bytes identically from both A and W APIs.
+            let mut ty_a = 0u32;
+            let mut req_a = 0u32;
+            let mut buf_a = [0u8; 256];
+            assert_eq!(
+                SetupDiGetDeviceRegistryPropertyA(set, dd.as_ptr(), SPDRP_BASE_CONTAINERID, &mut ty_a, buf_a.as_mut_ptr(), buf_a.len() as u32, &mut req_a),
+                TRUE
+            );
+            let mut ty_w = 0u32;
+            let mut req_w = 0u32;
+            let mut buf_w = [0u8; 256];
+            assert_eq!(
+                SetupDiGetDeviceRegistryPropertyW(set, dd.as_ptr(), SPDRP_BASE_CONTAINERID, &mut ty_w, buf_w.as_mut_ptr(), buf_w.len() as u32, &mut req_w),
+                TRUE
+            );
+            assert_eq!(ty_a, REG_SZ);
+            assert_eq!(ty_a, ty_w);
+            assert_eq!(req_a, req_w);
+            assert_eq!(&buf_a[..req_a as usize], &buf_w[..req_w as usize]);
+            assert_eq!(
+                crate::strings::from_wide(buf_a.as_ptr() as *const u16),
+                format_guid(&INTERNAL_CONTAINER_GUID)
+            );
+
+            assert_eq!(SetupDiDestroyDeviceInfoList(set), TRUE);
         }
     }
 }

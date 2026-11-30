@@ -16,7 +16,6 @@ mod store;
 use crate::types::*;
 use std::ffi::c_void;
 use std::sync::Arc;
-use store::ERROR_CALL_NOT_IMPLEMENTED;
 
 pub(crate) use asn1::{cert_eku_oids, dpapi_protect_bytes, dpapi_unprotect_bytes};
 pub(crate) use chain::{
@@ -49,11 +48,58 @@ pub(crate) fn default_root_store() -> Arc<rustls::RootCertStore> {
     crate::net_tls::root_cert_store()
 }
 
-// Blocked on advapi32::CryptImportKey (owned by parallel branch stubs/crypto-cng-capi);
-// SPKI -> Win32 PUBLICKEYBLOB conversion is implemented in `decode::spki_to_capi_public_key_blob`.
-// @exports CryptImportPublicKeyInfo
-failing!(BOOL = FALSE, err ERROR_CALL_NOT_IMPLEMENTED;
-    CryptImportPublicKeyInfo);
+pub unsafe extern "win64" fn CryptImportPublicKeyInfo(
+    h_crypt_prov: usize,
+    dw_cert_encoding_type: u32,
+    p_info: *const c_void,
+    ph_key: *mut usize,
+) -> BOOL {
+    decode::crypt_import_public_key_info_ex_impl(
+        h_crypt_prov,
+        dw_cert_encoding_type,
+        p_info,
+        0,
+        0,
+        std::ptr::null_mut(),
+        ph_key,
+    )
+}
+
+pub unsafe extern "win64" fn CryptImportPublicKeyInfoEx(
+    h_crypt_prov: usize,
+    dw_cert_encoding_type: u32,
+    p_info: *const c_void,
+    ai_key_alg: u32,
+    dw_flags: u32,
+    pv_aux_info: *mut c_void,
+    ph_key: *mut usize,
+) -> BOOL {
+    decode::crypt_import_public_key_info_ex_impl(
+        h_crypt_prov,
+        dw_cert_encoding_type,
+        p_info,
+        ai_key_alg,
+        dw_flags,
+        pv_aux_info,
+        ph_key,
+    )
+}
+
+pub unsafe extern "win64" fn CryptImportPublicKeyInfoEx2(
+    dw_cert_encoding_type: u32,
+    p_info: *const c_void,
+    dw_flags: u32,
+    pv_aux_info: *mut c_void,
+    ph_key: *mut *mut c_void,
+) -> BOOL {
+    decode::crypt_import_public_key_info_ex2_impl(
+        dw_cert_encoding_type,
+        p_info,
+        dw_flags,
+        pv_aux_info,
+        ph_key,
+    )
+}
 
 // ---------------------------------------------------------------------------
 // Certificate Contexts & Stores

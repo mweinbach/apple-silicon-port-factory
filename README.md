@@ -39,7 +39,7 @@ plus a starter template at [`games/_template/game.toml`](games/_template/game.to
   interpreter, block JIT, relocatable `.aot` disk cache (`--prewarm-aot`), and static iOS Mach-O
   `.aot.o` emitter, with MSVC FH4/SEH unwinding. The default `port-runner` builds independently of game-specific crates.
   [Current instruction and export counts](docs/STATUS.md#catalog-totals)
-- **Native Win32 & OS layer (`crates/win32-rt`)** — Clean-room Windows and middleware DLL exports
+- **Native Win32 & OS layer (`crates/win32-rt`)** — Native Rust Windows and middleware DLL exports
   built directly on macOS/iOS primitives: Mach/POSIX threads & sync, `~/Translator` virtual `C:\`
   filesystem, AppKit/UIKit surfaces, raw input, `GameController` XInput + CoreHaptics rumble,
   `IOHIDManager` DualSense/SetupDi, Winsock2, `rustls`-backed Schannel TLS 1.2/1.3, and WASAPI on
@@ -164,5 +164,10 @@ We want this framework to be easy to expand — adding support for a new game us
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. See
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attributions.
+Original code in this repository is dual-licensed under [MIT](LICENSE-MIT) or
+[Apache-2.0](LICENSE-APACHE), at your option. Portions ported from or derived from
+[Wine](https://www.winehq.org/) (Wine 11.23) and other `LGPL-2.1-or-later` references are
+permitted and governed by the GNU Lesser General Public License v2.1 or later
+([LICENSE-LGPL-2.1](LICENSE-LGPL-2.1)), yielding the combined workspace SPDX expression
+`(MIT OR Apache-2.0) AND LGPL-2.1-or-later`. See
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attributions and scope details.

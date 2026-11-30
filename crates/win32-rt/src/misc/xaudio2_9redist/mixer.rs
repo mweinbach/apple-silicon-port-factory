@@ -1391,10 +1391,19 @@ impl EngineCore {
 
                     produced_any = true;
                     let front = src.queue.front_mut().unwrap();
-                    let i0 =
-                        (front.pos.floor() as usize).clamp(front.play_begin, front.play_end - 1);
+                    let total_frames = front.samples.len() / src_ch;
+                    let min_idx = if front.loop_end > front.loop_begin {
+                        front.play_begin.min(front.loop_begin)
+                    } else {
+                        front.play_begin
+                    };
+                    let max_idx = front.play_end.min(total_frames).saturating_sub(1);
+                    let i0 = (front.pos.floor() as usize).clamp(min_idx, max_idx);
                     let frac = (front.pos - i0 as f64).clamp(0.0, 1.0) as f32;
-                    let i1 = if front.loops_remaining > 0 && i0 + 1 >= front.loop_end {
+                    let i1 = if front.loops_remaining > 0
+                        && front.loop_end > front.loop_begin
+                        && i0 + 1 >= front.loop_end
+                    {
                         front.loop_begin
                     } else if i0 + 1 < front.play_end {
                         i0 + 1

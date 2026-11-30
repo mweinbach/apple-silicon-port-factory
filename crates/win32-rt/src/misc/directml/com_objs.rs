@@ -10,7 +10,7 @@ use super::graph::{
     parse_graph_plan, run_graph, run_initialize, run_single_op, BindingSlot, BindingTableState,
     BufferBinding, CompiledOpState, ExecutionPlan,
 };
-use super::ops::{elem_byte_size, OpSpec};
+use super::ops::{elem_bit_size, OpSpec};
 use crate::com::{
     com_add_ref, com_call_qi, com_call_slot, com_from_iface, com_release, qi_helper, read_guid,
     register_vtable_once, write_null_out, ComObj, ComPtr, Guid, PrivateData,
@@ -615,7 +615,7 @@ unsafe extern "win64" fn dev_check_feature_support(
                 return E_INVALIDARG;
             }
             let dt = rd(query_data as *const u32);
-            let supported = elem_byte_size(dt).is_some();
+            let supported = elem_bit_size(dt).is_some();
             wr(feature_data as *mut BOOL, if supported { TRUE } else { FALSE });
             S_OK
         }

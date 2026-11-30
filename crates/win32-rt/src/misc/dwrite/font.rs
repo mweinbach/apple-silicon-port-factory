@@ -3,9 +3,10 @@
 
 use super::abi::*;
 use super::sfnt::{
-    default_fallback_metrics, fallback_char_advance_du, fallback_cp_to_gid, fallback_gid_to_char,
-    flatten_quad_contour, load_cached_file_bytes, parse_font_bytes_metadata,
-    parse_font_file_metadata, rasterize_glyph, CustomFontFileRef, FontMeta, SfntFace,
+    contour_to_cubic_segments, default_fallback_metrics, fallback_char_advance_du,
+    fallback_cp_to_gid, fallback_gid_to_char, load_cached_file_bytes, parse_font_bytes_metadata,
+    parse_font_file_metadata, rasterize_glyph, CustomFontFileRef, FontMeta, OutlineSegment,
+    SfntFace,
 };
 use crate::com::{
     com_add_ref, com_call_add_ref, com_from_iface, com_release, qi_helper_bytes,
@@ -205,25 +206,85 @@ impl FontCollectionData {
     }
 }
 
-fn font_match_score(meta: &FontMeta, weight: u32, stretch: u32, style: u32) -> (u32, u32, u32) {
-    let stretch_d = meta.stretch.abs_diff(stretch);
-    let style_d = if meta.style == style {
-        0
-    } else if style != DWRITE_FONT_STYLE_NORMAL && meta.style != DWRITE_FONT_STYLE_NORMAL {
-        1
-    } else {
-        2
-    };
-    let weight_d = meta.weight.abs_diff(weight);
-    (stretch_d, style_d, weight_d)
+/// Weighted 3D WWS property vector for DirectWrite font matching.
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
+#[derive(Clone, Copy, Debug)]
+struct FontPropVec {
+    stretch: f32,
+    style: f32,
+    weight: f32,
+}
+
+impl FontPropVec {
+    #[inline]
+    fn from_wws(weight: u32, stretch: u32, style: u32) -> Self {
+        Self {
+            stretch: (stretch as i32 - DWRITE_FONT_STRETCH_NORMAL as i32) as f32 * 11.0,
+            style: style as f32 * 7.0,
+            weight: (weight as i32 - DWRITE_FONT_WEIGHT_NORMAL as i32) as f32 / 100.0 * 5.0,
+        }
+    }
+
+    #[inline]
+    fn dist_sq(self, other: Self) -> f32 {
+        let ds = self.stretch - other.stretch;
+        let dy = self.style - other.style;
+        let dw = self.weight - other.weight;
+        ds * ds + dy * dy + dw * dw
+    }
+
+    #[inline]
+    fn dot(self, other: Self) -> f32 {
+        self.stretch * other.stretch + self.style * other.style + self.weight * other.weight
+    }
+}
+
+/// Returns `true` if `next` is a strictly better match than `cur` for `req`.
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
+fn is_better_font_match(next: &FontPropVec, cur: &FontPropVec, req: &FontPropVec) -> bool {
+    let cur_d = cur.dist_sq(*req);
+    let next_d = next.dist_sq(*req);
+    if next_d < cur_d {
+        return true;
+    }
+    if next_d > cur_d {
+        return false;
+    }
+    let cur_dot = cur.dot(*req);
+    let next_dot = next.dot(*req);
+    if next_dot > cur_dot {
+        return true;
+    }
+    if next_dot < cur_dot {
+        return false;
+    }
+    if next.stretch > cur.stretch {
+        return true;
+    }
+    if next.stretch < cur.stretch {
+        return false;
+    }
+    if next.style > cur.style {
+        return true;
+    }
+    if next.style < cur.style {
+        return false;
+    }
+    next.weight > cur.weight
 }
 
 fn pick_best_font(fonts: &[Arc<FontMeta>], weight: u32, stretch: u32, style: u32) -> Arc<FontMeta> {
-    fonts
-        .iter()
-        .min_by_key(|m| font_match_score(m, weight, stretch, style))
-        .cloned()
-        .unwrap_or_else(|| fonts[0].clone())
+    let req = FontPropVec::from_wws(weight, stretch, style);
+    let mut best_idx = 0usize;
+    let mut best_vec = FontPropVec::from_wws(fonts[0].weight, fonts[0].stretch, fonts[0].style);
+    for (i, m) in fonts.iter().enumerate().skip(1) {
+        let cand = FontPropVec::from_wws(m.weight, m.stretch, m.style);
+        if is_better_font_match(&cand, &best_vec, &req) {
+            best_idx = i;
+            best_vec = cand;
+        }
+    }
+    Arc::clone(&fonts[best_idx])
 }
 
 pub(super) fn system_font_collection_data(refresh: bool) -> Arc<FontCollectionData> {
@@ -366,12 +427,79 @@ impl FontFaceInner {
         let upem = self.meta.metrics.designUnitsPerEm.max(1) as f32;
         (gm.advanceHeight as f32) * em_size / upem
     }
+
+    pub(super) fn metrics1(&self) -> DWRITE_FONT_METRICS1 {
+        let base = self.meta.metrics;
+        if let Some(ref sfnt) = self.sfnt {
+            return sfnt.fill_metrics1(base);
+        }
+        let upem = base.designUnitsPerEm as i32;
+        DWRITE_FONT_METRICS1 {
+            designUnitsPerEm: base.designUnitsPerEm,
+            ascent: base.ascent,
+            descent: base.descent,
+            lineGap: base.lineGap,
+            capHeight: base.capHeight,
+            xHeight: base.xHeight,
+            underlinePosition: base.underlinePosition,
+            underlineThickness: base.underlineThickness,
+            strikethroughPosition: base.strikethroughPosition,
+            strikethroughThickness: base.strikethroughThickness,
+            glyphBoxLeft: 0,
+            glyphBoxTop: base.ascent as i16,
+            glyphBoxRight: base.designUnitsPerEm as i16,
+            glyphBoxBottom: -(base.descent as i16),
+            subscriptPositionX: 0,
+            subscriptPositionY: ((upem * 75) / 1000) as i16,
+            subscriptSizeX: ((upem * 65) / 100) as i16,
+            subscriptSizeY: ((upem * 60) / 100) as i16,
+            superscriptPositionX: 0,
+            superscriptPositionY: ((upem * 35) / 100) as i16,
+            superscriptSizeX: ((upem * 65) / 100) as i16,
+            superscriptSizeY: ((upem * 60) / 100) as i16,
+            hasTypographicMetrics: FALSE,
+        }
+    }
+
+    pub(super) fn caret_metrics(&self) -> DWRITE_CARET_METRICS {
+        if let Some(ref sfnt) = self.sfnt {
+            return sfnt.caret_metrics();
+        }
+        DWRITE_CARET_METRICS { slopeRise: 1, slopeRun: 0, offset: 0 }
+    }
+
+    pub(super) fn unicode_ranges(&self) -> Vec<DWRITE_UNICODE_RANGE> {
+        if let Some(ref sfnt) = self.sfnt {
+            let r = sfnt.unicode_ranges();
+            if !r.is_empty() {
+                return r;
+            }
+        }
+        vec![DWRITE_UNICODE_RANGE { first: 0x0020, last: 0x007E }]
+    }
+
+    pub(super) fn has_kerning_pairs(&self) -> bool {
+        self.sfnt.as_ref().is_some_and(|s| s.has_kerning_pairs())
+    }
+
+    pub(super) fn kerning_pair_adjustment(&self, left_gid: u16, right_gid: u16) -> i32 {
+        self.sfnt.as_ref().map_or(0, |s| s.kerning_pair_adjustment(left_gid, right_gid))
+    }
+
+    #[inline]
+    fn bold_horz_adjustment(&self) -> u32 {
+        if (self.simulations & DWRITE_FONT_SIMULATIONS_BOLD) == 0 {
+            0
+        } else {
+            (self.meta.metrics.designUnitsPerEm as u32 + 49) / 50
+        }
+    }
 }
 
 pub(super) enum FontFileSource {
     LocalPath {
         path: PathBuf,
-        path_wide: Vec<u16>,
+        ref_key: Vec<u8>,
     },
     CustomBytes {
         bytes: Arc<Vec<u8>>,
@@ -549,6 +677,231 @@ fn new_localized_strings(value: String) -> *mut c_void {
 }
 
 // ============================================================================
+// IDWriteFontFileStream (7 slots) & IDWriteLocalFontFileLoader (7 slots)
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
+// ============================================================================
+
+struct FontFileStreamInner {
+    bytes: Arc<Vec<u8>>,
+    last_write_time: Option<u64>,
+}
+
+type PFontFileStream = *mut ComObj<FontFileStreamInner>;
+
+unsafe extern "win64" fn ffs_qi(this: PFontFileStream, riid: *const u8, ppv: *mut *mut c_void) -> HRESULT {
+    qi_helper_bytes(this, riid, ppv, &[G_IDWRITE_FONT_FILE_STREAM])
+}
+
+/// Validates fragment offset/size bounds without overflow and returns a pointer into the mapped
+/// font file buffer.
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
+unsafe extern "win64" fn ffs_read_file_fragment(
+    this: PFontFileStream,
+    fragment_start: *mut *const c_void,
+    offset: u64,
+    fragment_size: u64,
+    fragment_context: *mut *mut c_void,
+) -> HRESULT {
+    if this.is_null() || fragment_start.is_null() || fragment_context.is_null() {
+        return E_INVALIDARG;
+    }
+    write_null_out(fragment_context);
+    let data = &ComObj::inner(this).bytes;
+    let size = data.len() as u64;
+    if offset >= size || fragment_size > size - offset {
+        fragment_start.write_unaligned(std::ptr::null());
+        return E_FAIL;
+    }
+    let ptr = data.as_ptr().add(offset as usize) as *const c_void;
+    fragment_start.write_unaligned(ptr);
+    S_OK
+}
+
+unsafe extern "win64" fn ffs_release_file_fragment(_this: PFontFileStream, _fragment_context: *mut c_void) {}
+
+unsafe extern "win64" fn ffs_get_file_size(this: PFontFileStream, file_size: *mut u64) -> HRESULT {
+    if this.is_null() || file_size.is_null() {
+        return E_POINTER;
+    }
+    file_size.write_unaligned(ComObj::inner(this).bytes.len() as u64);
+    S_OK
+}
+
+unsafe extern "win64" fn ffs_get_last_write_time(this: PFontFileStream, last_write_time: *mut u64) -> HRESULT {
+    if this.is_null() || last_write_time.is_null() {
+        return E_POINTER;
+    }
+    match ComObj::inner(this).last_write_time {
+        Some(t) => {
+            last_write_time.write_unaligned(t);
+            S_OK
+        }
+        None => {
+            last_write_time.write_unaligned(0);
+            E_NOTIMPL
+        }
+    }
+}
+
+fn font_file_stream_vtbl() -> *const usize {
+    static V: OnceLock<[usize; 7]> = OnceLock::new();
+    register_vtable_once(&V, || {
+        [
+            ffs_qi as *const () as usize,
+            com_add_ref::<FontFileStreamInner> as *const () as usize,
+            com_release::<FontFileStreamInner> as *const () as usize,
+            ffs_read_file_fragment as *const () as usize,
+            ffs_release_file_fragment as *const () as usize,
+            ffs_get_file_size as *const () as usize,
+            ffs_get_last_write_time as *const () as usize,
+        ]
+    })
+}
+
+pub(super) fn new_font_file_stream(bytes: Arc<Vec<u8>>, last_write_time: Option<u64>) -> *mut c_void {
+    ComObj::new(font_file_stream_vtbl(), FontFileStreamInner { bytes, last_write_time }) as *mut c_void
+}
+
+/// Local reference key wire format matching Wine's `local_refkey`:
+/// `[filetime: u64 LE][path: UTF-16LE with trailing NUL]`.
+fn encode_local_ref_key(path: &PathBuf, write_time: u64) -> Vec<u8> {
+    let wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+    let mut key = Vec::with_capacity(8 + wide.len() * 2);
+    key.extend_from_slice(&write_time.to_le_bytes());
+    for u in wide {
+        key.extend_from_slice(&u.to_le_bytes());
+    }
+    key
+}
+
+unsafe fn decode_local_ref_key(key: *const c_void, key_size: u32) -> Option<(u64, String)> {
+    if key.is_null() || key_size < 10 || ((key_size - 8) & 1) != 0 {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(key as *const u8, key_size as usize);
+    let wt = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    let u16_count = (bytes.len() - 8) / 2;
+    let mut units = Vec::with_capacity(u16_count);
+    for chunk in bytes[8..].chunks_exact(2) {
+        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if u == 0 {
+            break;
+        }
+        units.push(u);
+    }
+    if units.is_empty() {
+        return None;
+    }
+    Some((wt, String::from_utf16_lossy(&units)))
+}
+
+fn file_last_write_filetime(path: &std::path::Path) -> u64 {
+    const WINDOWS_TICK: u64 = 10_000_000;
+    const SEC_TO_UNIX_EPOCH: u64 = 11_644_473_600;
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs() + SEC_TO_UNIX_EPOCH) * WINDOWS_TICK + (d.subsec_nanos() as u64 / 100))
+        .unwrap_or(1)
+}
+
+struct LocalFontFileLoaderInner;
+type PLocalLoader = *mut ComObj<LocalFontFileLoaderInner>;
+
+unsafe extern "win64" fn lfl_qi(this: PLocalLoader, riid: *const u8, ppv: *mut *mut c_void) -> HRESULT {
+    qi_helper_bytes(this, riid, ppv, &[G_IDWRITE_LOCAL_FONT_FILE_LOADER, G_IDWRITE_FONT_FILE_LOADER])
+}
+
+unsafe extern "win64" fn lfl_create_stream_from_key(
+    this: PLocalLoader,
+    ref_key: *const c_void,
+    ref_key_size: u32,
+    out_stream: *mut *mut c_void,
+) -> HRESULT {
+    if this.is_null() || out_stream.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(out_stream);
+    let Some((wt, path_str)) = decode_local_ref_key(ref_key, ref_key_size) else {
+        return E_INVALIDARG;
+    };
+    let path = PathBuf::from(path_str);
+    let Some(bytes) = load_cached_file_bytes(&path) else {
+        return DWRITE_E_FILENOTFOUND;
+    };
+    out_stream.write_unaligned(new_font_file_stream(bytes, Some(wt)));
+    S_OK
+}
+
+unsafe extern "win64" fn lfl_get_file_path_length_from_key(
+    this: PLocalLoader,
+    ref_key: *const c_void,
+    ref_key_size: u32,
+    out_len: *mut u32,
+) -> HRESULT {
+    if this.is_null() || out_len.is_null() {
+        return E_POINTER;
+    }
+    let Some((_, path_str)) = decode_local_ref_key(ref_key, ref_key_size) else {
+        return E_INVALIDARG;
+    };
+    out_len.write_unaligned(path_str.encode_utf16().count() as u32);
+    S_OK
+}
+
+unsafe extern "win64" fn lfl_get_file_path_from_key(
+    this: PLocalLoader,
+    ref_key: *const c_void,
+    ref_key_size: u32,
+    buf: *mut u16,
+    buf_size: u32,
+) -> HRESULT {
+    if this.is_null() || buf.is_null() {
+        return E_POINTER;
+    }
+    let Some((_, path_str)) = decode_local_ref_key(ref_key, ref_key_size) else {
+        return E_INVALIDARG;
+    };
+    write_wide_exact(&path_str, buf, buf_size)
+}
+
+unsafe extern "win64" fn lfl_get_last_write_time_from_key(
+    this: PLocalLoader,
+    ref_key: *const c_void,
+    ref_key_size: u32,
+    out_ft: *mut u64,
+) -> HRESULT {
+    if this.is_null() || out_ft.is_null() {
+        return E_POINTER;
+    }
+    let Some((wt, _)) = decode_local_ref_key(ref_key, ref_key_size) else {
+        return E_INVALIDARG;
+    };
+    out_ft.write_unaligned(wt);
+    S_OK
+}
+
+fn local_font_file_loader_vtbl() -> *const usize {
+    static V: OnceLock<[usize; 7]> = OnceLock::new();
+    register_vtable_once(&V, || {
+        [
+            lfl_qi as *const () as usize,
+            com_add_ref::<LocalFontFileLoaderInner> as *const () as usize,
+            com_release::<LocalFontFileLoaderInner> as *const () as usize,
+            lfl_create_stream_from_key as *const () as usize,
+            lfl_get_file_path_length_from_key as *const () as usize,
+            lfl_get_file_path_from_key as *const () as usize,
+            lfl_get_last_write_time_from_key as *const () as usize,
+        ]
+    })
+}
+
+fn new_local_font_file_loader() -> *mut c_void {
+    ComObj::new(local_font_file_loader_vtbl(), LocalFontFileLoaderInner) as *mut c_void
+}
+
+// ============================================================================
 // IDWriteFontFile Vtable (6 slots)
 // ============================================================================
 
@@ -566,9 +919,9 @@ unsafe extern "win64" fn ff_file_get_ref_key(
         return E_POINTER;
     }
     match &ComObj::inner(this).source {
-        FontFileSource::LocalPath { path_wide, .. } => {
-            key_ptr.write_unaligned(path_wide.as_ptr() as *const c_void);
-            key_size.write_unaligned((path_wide.len() * 2) as u32);
+        FontFileSource::LocalPath { ref_key, .. } => {
+            key_ptr.write_unaligned(ref_key.as_ptr() as *const c_void);
+            key_size.write_unaligned(ref_key.len() as u32);
         }
         FontFileSource::CustomBytes { key, .. } => {
             key_ptr.write_unaligned(key.as_ptr() as *const c_void);
@@ -582,12 +935,18 @@ unsafe extern "win64" fn ff_file_get_loader(this: PFontFile, loader: *mut *mut c
     if this.is_null() || loader.is_null() {
         return E_POINTER;
     }
-    if let FontFileSource::CustomBytes { loader: Some(ref lp), .. } = ComObj::inner(this).source {
-        com_call_add_ref(lp.as_ptr());
-        loader.write_unaligned(lp.as_ptr());
-        return S_OK;
+    match &ComObj::inner(this).source {
+        FontFileSource::LocalPath { .. } => {
+            loader.write_unaligned(new_local_font_file_loader());
+            S_OK
+        }
+        FontFileSource::CustomBytes { loader: Some(lp), .. } => {
+            com_call_add_ref(lp.as_ptr());
+            loader.write_unaligned(lp.as_ptr());
+            S_OK
+        }
+        FontFileSource::CustomBytes { loader: None, .. } => E_NOTIMPL,
     }
-    E_NOTIMPL
 }
 pub(super) unsafe extern "win64" fn ff_file_analyze(
     this: PFontFile,
@@ -642,8 +1001,9 @@ fn font_file_vtbl() -> *const usize {
 }
 
 pub(super) fn new_font_file(path: PathBuf) -> *mut c_void {
-    let path_wide: Vec<u16> = path.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
-    ComObj::new(font_file_vtbl(), FontFileInner { source: FontFileSource::LocalPath { path, path_wide } })
+    let wt = file_last_write_filetime(&path);
+    let ref_key = encode_local_ref_key(&path, wt);
+    ComObj::new(font_file_vtbl(), FontFileInner { source: FontFileSource::LocalPath { path, ref_key } })
         as *mut c_void
 }
 
@@ -678,13 +1038,13 @@ pub(super) unsafe fn font_file_metadata_from_ptr(ptr: *mut c_void) -> Option<Vec
 }
 
 // ============================================================================
-// IDWriteFontFace Vtable (18 slots)
+// IDWriteFontFace / IDWriteFontFace1 Vtable (30 slots)
 // ============================================================================
 
 pub(super) type PFontFace = *mut ComObj<Arc<FontFaceInner>>;
 
 unsafe extern "win64" fn face_qi(this: PFontFace, riid: *const u8, ppv: *mut *mut c_void) -> HRESULT {
-    qi_helper_bytes(this, riid, ppv, &[G_IDWRITE_FONT_FACE])
+    qi_helper_bytes(this, riid, ppv, &[G_IDWRITE_FONT_FACE, G_IDWRITE_FONT_FACE1])
 }
 unsafe extern "win64" fn face_get_type(this: PFontFace) -> u32 {
     if this.is_null() {
@@ -758,16 +1118,18 @@ pub(super) unsafe extern "win64" fn face_get_design_glyph_metrics(
     out_metrics: *mut DWRITE_GLYPH_METRICS,
     _is_sideways: BOOL,
 ) -> HRESULT {
-    if this.is_null() {
+    if this.is_null() || glyph_indices.is_null() || out_metrics.is_null() {
         return E_INVALIDARG;
     }
-    if glyph_count > 0 && (glyph_indices.is_null() || out_metrics.is_null()) {
-        return E_POINTER;
-    }
     let inner = ComObj::inner(this);
+    let bold_adj = inner.bold_horz_adjustment();
     for i in 0..(glyph_count as usize) {
         let gid = glyph_indices.add(i).read_unaligned();
-        out_metrics.add(i).write_unaligned(inner.glyph_metrics(gid));
+        let mut gm = inner.glyph_metrics(gid);
+        if bold_adj != 0 && gm.advanceWidth > 0 {
+            gm.advanceWidth = gm.advanceWidth.saturating_add(bold_adj);
+        }
+        out_metrics.add(i).write_unaligned(gm);
     }
     S_OK
 }
@@ -777,11 +1139,14 @@ pub(super) unsafe extern "win64" fn face_get_glyph_indices(
     count: u32,
     out_indices: *mut u16,
 ) -> HRESULT {
-    if this.is_null() {
+    if this.is_null() || out_indices.is_null() {
         return E_INVALIDARG;
     }
-    if count > 0 && (code_points.is_null() || out_indices.is_null()) {
-        return E_POINTER;
+    if code_points.is_null() {
+        for i in 0..(count as usize) {
+            out_indices.add(i).write_unaligned(0);
+        }
+        return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
     for i in 0..(count as usize) {
@@ -833,15 +1198,36 @@ pub(super) unsafe extern "win64" fn face_release_font_table(_this: PFontFace, ta
         drop(Box::from_raw(table_context as *mut FontTableLease));
     }
 }
-unsafe extern "win64" fn face_get_glyph_run_outline(
+#[inline]
+fn round_metric(v: f32) -> i32 {
+    (v + 0.5).floor() as i32
+}
+
+#[inline]
+fn scale_gdi_metric_i32(val: i32, scale: f32) -> i32 {
+    round_metric(round_metric((val as f32) * scale) as f32 / scale)
+}
+
+#[inline]
+fn scale_gdi_metric_i16(val: i16, scale: f32) -> i16 {
+    scale_gdi_metric_i32(val as i32, scale).clamp(i16::MIN as i32, i16::MAX as i32) as i16
+}
+
+#[inline]
+fn scale_gdi_metric_u16(val: u16, scale: f32) -> u16 {
+    scale_gdi_metric_i32(val as i32, scale).clamp(0, u16::MAX as i32) as u16
+}
+
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
+pub(super) unsafe extern "win64" fn face_get_glyph_run_outline(
     this: PFontFace,
     em_size: f32,
     glyph_indices: *const u16,
     glyph_advances: *const f32,
     glyph_offsets: *const DWRITE_GLYPH_OFFSET,
     glyph_count: u32,
-    _is_sideways: BOOL,
-    _is_rtl: BOOL,
+    is_sideways: BOOL,
+    is_rtl: BOOL,
     geometry_sink: *mut c_void,
 ) -> HRESULT {
     if this.is_null() || geometry_sink.is_null() {
@@ -850,23 +1236,46 @@ unsafe extern "win64" fn face_get_glyph_run_outline(
     if glyph_count > 0 && glyph_indices.is_null() {
         return E_POINTER;
     }
+    if !em_size.is_finite() || em_size < 0.0 {
+        return E_INVALIDARG;
+    }
     let sink_vtbl = (geometry_sink as *const *const usize).read_unaligned();
     if sink_vtbl.is_null() {
         return E_INVALIDARG;
     }
+    let fn_set_fill_mode = sink_vtbl.add(3).read_unaligned();
     let fn_begin_fig = sink_vtbl.add(5).read_unaligned();
     let fn_add_lines = sink_vtbl.add(6).read_unaligned();
+    let fn_add_beziers = sink_vtbl.add(7).read_unaligned();
     let fn_end_fig = sink_vtbl.add(8).read_unaligned();
+
+    if fn_set_fill_mode != 0 {
+        // D2D1_FILL_MODE_WINDING = 1
+        crate::call_guest8(fn_set_fill_mode, geometry_sink as u64, 1, 0, 0, 0, 0, 0, 0);
+    }
 
     let inner = ComObj::inner(this);
     let upem = inner.meta.metrics.designUnitsPerEm.max(1) as f32;
     let scale = em_size / upem;
+    let italic_shear = if (inner.simulations & DWRITE_FONT_SIMULATIONS_OBLIQUE) != 0 { 0.21 } else { 0.0 };
+    let rtl = is_rtl != 0;
+    let sideways = is_sideways != 0;
     let mut pen_x = 0.0f32;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BezierSeg {
+        p1: [f32; 2],
+        p2: [f32; 2],
+        p3: [f32; 2],
+    }
 
     for i in 0..(glyph_count as usize) {
         let gid = glyph_indices.add(i).read_unaligned();
         let adv = if !glyph_advances.is_null() {
             glyph_advances.add(i).read_unaligned()
+        } else if sideways {
+            inner.scaled_vertical_advance(gid, em_size)
         } else {
             inner.scaled_advance(gid, em_size)
         };
@@ -875,36 +1284,110 @@ unsafe extern "win64" fn face_get_glyph_run_outline(
         } else {
             DWRITE_GLYPH_OFFSET::default()
         };
+
+        if rtl {
+            pen_x -= adv;
+        }
+        let ox = pen_x + if rtl { -off.advanceOffset } else { off.advanceOffset };
+        let oy = -off.ascenderOffset;
+
         if let Some(ref sfnt) = inner.sfnt {
             if let Some(contours) = sfnt.glyph_contours(gid, 0) {
                 for c in &contours {
-                    let poly = flatten_quad_contour(c, scale, 0.0);
-                    if poly.len() >= 2 {
-                        let start_x = poly[0].0 + pen_x + off.advanceOffset;
-                        let start_y = poly[0].1 - off.ascenderOffset;
-                        let packed = (start_x.to_bits() as u64) | ((start_y.to_bits() as u64) << 32);
+                    let xform = |x: f32, y: f32| -> (f32, f32) {
+                        let gx = (x + y * italic_shear) * scale;
+                        let gy = -y * scale;
+                        if sideways {
+                            // Rotate 90 degrees clockwise in DIP coordinates.
+                            (-gy + ox, gx + oy)
+                        } else {
+                            (gx + ox, gy + oy)
+                        }
+                    };
+                    if let Some((start, segs)) = contour_to_cubic_segments(c, xform) {
+                        let packed = (start.0.to_bits() as u64) | ((start.1.to_bits() as u64) << 32);
                         crate::call_guest8(fn_begin_fig, geometry_sink as u64, packed, 0, 0, 0, 0, 0, 0);
-                        let pts: Vec<[f32; 2]> = poly[1..]
-                            .iter()
-                            .map(|&(px, py)| [px + pen_x + off.advanceOffset, py - off.ascenderOffset])
-                            .collect();
-                        crate::call_guest8(
-                            fn_add_lines,
-                            geometry_sink as u64,
-                            pts.as_ptr() as u64,
-                            pts.len() as u64,
-                            0,
-                            0,
-                            0,
-                            0,
-                            0,
-                        );
+
+                        let mut lines: Vec<[f32; 2]> = Vec::new();
+                        let mut beziers: Vec<BezierSeg> = Vec::new();
+                        let flush_lines = |ls: &mut Vec<[f32; 2]>| {
+                            if !ls.is_empty() && fn_add_lines != 0 {
+                                crate::call_guest8(
+                                    fn_add_lines,
+                                    geometry_sink as u64,
+                                    ls.as_ptr() as u64,
+                                    ls.len() as u64,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                ls.clear();
+                            }
+                        };
+                        let flush_beziers = |bs: &mut Vec<BezierSeg>| {
+                            if !bs.is_empty() && fn_add_beziers != 0 {
+                                crate::call_guest8(
+                                    fn_add_beziers,
+                                    geometry_sink as u64,
+                                    bs.as_ptr() as u64,
+                                    bs.len() as u64,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                );
+                                bs.clear();
+                            }
+                        };
+
+                        let mut cur = start;
+                        for seg in segs {
+                            match seg {
+                                OutlineSegment::Line(p) => {
+                                    flush_beziers(&mut beziers);
+                                    lines.push([p.0, p.1]);
+                                    cur = p;
+                                }
+                                OutlineSegment::Cubic(c1, c2, p3) => {
+                                    if fn_add_beziers != 0 {
+                                        flush_lines(&mut lines);
+                                        beziers.push(BezierSeg {
+                                            p1: [c1.0, c1.1],
+                                            p2: [c2.0, c2.1],
+                                            p3: [p3.0, p3.1],
+                                        });
+                                    } else {
+                                        for s in 1..=6u32 {
+                                            let t = s as f32 / 6.0;
+                                            let mt = 1.0 - t;
+                                            let px = mt * mt * mt * cur.0
+                                                + 3.0 * mt * mt * t * c1.0
+                                                + 3.0 * mt * t * t * c2.0
+                                                + t * t * t * p3.0;
+                                            let py = mt * mt * mt * cur.1
+                                                + 3.0 * mt * mt * t * c1.1
+                                                + 3.0 * mt * t * t * c2.1
+                                                + t * t * t * p3.1;
+                                            lines.push([px, py]);
+                                        }
+                                    }
+                                    cur = p3;
+                                }
+                            }
+                        }
+                        flush_lines(&mut lines);
+                        flush_beziers(&mut beziers);
                         crate::call_guest8(fn_end_fig, geometry_sink as u64, 1, 0, 0, 0, 0, 0, 0);
                     }
                 }
             }
         }
-        pen_x += adv;
+        if !rtl {
+            pen_x += adv;
+        }
     }
     S_OK
 }
@@ -916,18 +1399,34 @@ unsafe extern "win64" fn face_get_recommended_rendering_mode(
     this: PFontFace,
     em_size: f32,
     pixels_per_dip: f32,
-    _measuring_mode: u32,
-    _rendering_params: *mut c_void,
+    measuring_mode: u32,
+    rendering_params: *mut c_void,
     out_mode: *mut u32,
 ) -> HRESULT {
     if this.is_null() || out_mode.is_null() {
         return E_POINTER;
     }
+    if rendering_params.is_null() {
+        out_mode.write_unaligned(DWRITE_RENDERING_MODE_DEFAULT);
+        return E_INVALIDARG;
+    }
+    if let Some(rp) = com_from_iface::<RenderingParamsInner>(rendering_params, rendering_params_vtbl()) {
+        if rp.inner.rendering_mode != DWRITE_RENDERING_MODE_DEFAULT {
+            out_mode.write_unaligned(rp.inner.rendering_mode);
+            return S_OK;
+        }
+    }
     let px = em_size * pixels_per_dip.max(1.0);
-    let mode = if px < 6.0 {
+    let mode = if px >= 256.0 {
+        DWRITE_RENDERING_MODE_OUTLINE
+    } else if px < 6.0 {
         DWRITE_RENDERING_MODE_ALIASED
     } else {
-        DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC
+        match measuring_mode {
+            DWRITE_MEASURING_MODE_GDI_CLASSIC => DWRITE_RENDERING_MODE_GDI_CLASSIC,
+            DWRITE_MEASURING_MODE_GDI_NATURAL => DWRITE_RENDERING_MODE_GDI_NATURAL,
+            _ => DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+        }
     };
     out_mode.write_unaligned(mode);
     S_OK
@@ -936,62 +1435,417 @@ crate::win64_bridge!(fn face_get_recommended_rendering_mode(
     PFontFace, f32, f32, u32, *mut c_void, *mut u32
 ) -> HRESULT);
 
-unsafe extern "win64" fn face_get_gdi_compatible_metrics(
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
+pub(super) unsafe extern "win64" fn face1_get_gdi_compatible_metrics(
     this: PFontFace,
-    _em_size: f32,
-    _pixels_per_dip: f32,
-    _transform: *const DWRITE_MATRIX,
+    em_size: f32,
+    pixels_per_dip: f32,
+    transform: *const DWRITE_MATRIX,
+    out_metrics: *mut DWRITE_FONT_METRICS1,
+) -> HRESULT {
+    if this.is_null() || out_metrics.is_null() {
+        return E_POINTER;
+    }
+    if !em_size.is_finite() || !pixels_per_dip.is_finite() || em_size <= 0.0 || pixels_per_dip <= 0.0 {
+        out_metrics.write_unaligned(DWRITE_FONT_METRICS1::default());
+        return E_INVALIDARG;
+    }
+    let design = ComObj::inner(this).metrics1();
+    let mut size = em_size * pixels_per_dip;
+    if !transform.is_null() {
+        let m = transform.read_unaligned();
+        if m.m22.is_finite() && m.m22 != 0.0 {
+            size *= m.m22.abs();
+        }
+    }
+    let scale = size / design.designUnitsPerEm.max(1) as f32;
+    let out = DWRITE_FONT_METRICS1 {
+        designUnitsPerEm: design.designUnitsPerEm,
+        ascent: scale_gdi_metric_u16(design.ascent, scale),
+        descent: scale_gdi_metric_u16(design.descent, scale),
+        lineGap: scale_gdi_metric_i16(design.lineGap, scale),
+        capHeight: scale_gdi_metric_u16(design.capHeight, scale),
+        xHeight: scale_gdi_metric_u16(design.xHeight, scale),
+        underlinePosition: scale_gdi_metric_i16(design.underlinePosition, scale),
+        underlineThickness: scale_gdi_metric_u16(design.underlineThickness, scale),
+        strikethroughPosition: scale_gdi_metric_i16(design.strikethroughPosition, scale),
+        strikethroughThickness: scale_gdi_metric_u16(design.strikethroughThickness, scale),
+        glyphBoxLeft: scale_gdi_metric_i16(design.glyphBoxLeft, scale),
+        glyphBoxTop: scale_gdi_metric_i16(design.glyphBoxTop, scale),
+        glyphBoxRight: scale_gdi_metric_i16(design.glyphBoxRight, scale),
+        glyphBoxBottom: scale_gdi_metric_i16(design.glyphBoxBottom, scale),
+        subscriptPositionX: scale_gdi_metric_i16(design.subscriptPositionX, scale),
+        subscriptPositionY: scale_gdi_metric_i16(design.subscriptPositionY, scale),
+        subscriptSizeX: scale_gdi_metric_i16(design.subscriptSizeX, scale),
+        subscriptSizeY: scale_gdi_metric_i16(design.subscriptSizeY, scale),
+        superscriptPositionX: scale_gdi_metric_i16(design.superscriptPositionX, scale),
+        superscriptPositionY: scale_gdi_metric_i16(design.superscriptPositionY, scale),
+        superscriptSizeX: scale_gdi_metric_i16(design.superscriptSizeX, scale),
+        superscriptSizeY: scale_gdi_metric_i16(design.superscriptSizeY, scale),
+        hasTypographicMetrics: design.hasTypographicMetrics,
+    };
+    out_metrics.write_unaligned(out);
+    S_OK
+}
+crate::win64_bridge!(fn face1_get_gdi_compatible_metrics(
+    PFontFace, f32, f32, *const DWRITE_MATRIX, *mut DWRITE_FONT_METRICS1
+) -> HRESULT);
+
+pub(super) unsafe extern "win64" fn face_get_gdi_compatible_metrics(
+    this: PFontFace,
+    em_size: f32,
+    pixels_per_dip: f32,
+    transform: *const DWRITE_MATRIX,
     out_metrics: *mut DWRITE_FONT_METRICS,
 ) -> HRESULT {
     if this.is_null() || out_metrics.is_null() {
         return E_POINTER;
     }
-    out_metrics.write_unaligned(ComObj::inner(this).meta.metrics);
-    S_OK
+    let mut m1 = DWRITE_FONT_METRICS1::default();
+    let hr = face1_get_gdi_compatible_metrics(this, em_size, pixels_per_dip, transform, &mut m1);
+    out_metrics.write_unaligned(DWRITE_FONT_METRICS {
+        designUnitsPerEm: m1.designUnitsPerEm,
+        ascent: m1.ascent,
+        descent: m1.descent,
+        lineGap: m1.lineGap,
+        capHeight: m1.capHeight,
+        xHeight: m1.xHeight,
+        underlinePosition: m1.underlinePosition,
+        underlineThickness: m1.underlineThickness,
+        strikethroughPosition: m1.strikethroughPosition,
+        strikethroughThickness: m1.strikethroughThickness,
+    });
+    hr
 }
 crate::win64_bridge!(fn face_get_gdi_compatible_metrics(
     PFontFace, f32, f32, *const DWRITE_MATRIX, *mut DWRITE_FONT_METRICS
 ) -> HRESULT);
 
-unsafe extern "win64" fn face_get_gdi_compatible_glyph_metrics(
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
+pub(super) unsafe extern "win64" fn face_get_gdi_compatible_glyph_metrics(
     this: PFontFace,
-    _em_size: f32,
-    _pixels_per_dip: f32,
-    _transform: *const DWRITE_MATRIX,
+    em_size: f32,
+    pixels_per_dip: f32,
+    transform: *const DWRITE_MATRIX,
     _use_gdi_natural: BOOL,
     glyph_indices: *const u16,
     glyph_count: u32,
     out_metrics: *mut DWRITE_GLYPH_METRICS,
-    is_sideways: BOOL,
+    _is_sideways: BOOL,
 ) -> HRESULT {
-    face_get_design_glyph_metrics(this, glyph_indices, glyph_count, out_metrics, is_sideways)
+    if this.is_null() || glyph_indices.is_null() || out_metrics.is_null() {
+        return E_INVALIDARG;
+    }
+    if !em_size.is_finite() || !pixels_per_dip.is_finite() || em_size <= 0.0 || pixels_per_dip <= 0.0 {
+        return E_INVALIDARG;
+    }
+    let inner = ComObj::inner(this);
+    let mut size = em_size * pixels_per_dip;
+    if !transform.is_null() {
+        let m = transform.read_unaligned();
+        if m.m11.is_finite() && m.m11 != 0.0 {
+            size *= m.m11.abs();
+        }
+    }
+    let upem = inner.meta.metrics.designUnitsPerEm.max(1) as f32;
+    let scale = size / upem;
+    let bold_adj = inner.bold_horz_adjustment();
+
+    for i in 0..(glyph_count as usize) {
+        let gid = glyph_indices.add(i).read_unaligned();
+        let d = inner.glyph_metrics(gid);
+        let raw_adv = d.advanceWidth.saturating_add(if d.advanceWidth > 0 { bold_adj } else { 0 });
+        let adv_w = scale_gdi_metric_i32(raw_adv as i32, scale).max(0) as u32;
+        let adv_h = scale_gdi_metric_i32(d.advanceHeight as i32, scale).max(0) as u32;
+        out_metrics.add(i).write_unaligned(DWRITE_GLYPH_METRICS {
+            leftSideBearing: scale_gdi_metric_i32(d.leftSideBearing, scale),
+            advanceWidth: adv_w,
+            rightSideBearing: scale_gdi_metric_i32(d.rightSideBearing, scale),
+            topSideBearing: scale_gdi_metric_i32(d.topSideBearing, scale),
+            advanceHeight: adv_h,
+            bottomSideBearing: scale_gdi_metric_i32(d.bottomSideBearing, scale),
+            verticalOriginY: scale_gdi_metric_i32(d.verticalOriginY, scale),
+        });
+    }
+    S_OK
 }
 crate::win64_bridge!(fn face_get_gdi_compatible_glyph_metrics(
     PFontFace, f32, f32, *const DWRITE_MATRIX, BOOL, *const u16, u32, *mut DWRITE_GLYPH_METRICS, BOOL
 ) -> HRESULT);
 
+// IDWriteFontFace1 methods (slots 18..29)
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
+pub(super) unsafe extern "win64" fn face1_get_metrics(this: PFontFace, out: *mut DWRITE_FONT_METRICS1) {
+    if this.is_null() || out.is_null() {
+        return;
+    }
+    out.write_unaligned(ComObj::inner(this).metrics1());
+}
+
+pub(super) unsafe extern "win64" fn face1_get_caret_metrics(this: PFontFace, out: *mut DWRITE_CARET_METRICS) {
+    if this.is_null() || out.is_null() {
+        return;
+    }
+    out.write_unaligned(ComObj::inner(this).caret_metrics());
+}
+
+pub(super) unsafe extern "win64" fn face1_get_unicode_ranges(
+    this: PFontFace,
+    max_count: u32,
+    ranges: *mut DWRITE_UNICODE_RANGE,
+    actual_count: *mut u32,
+) -> HRESULT {
+    if this.is_null() || actual_count.is_null() {
+        return E_POINTER;
+    }
+    let all = ComObj::inner(this).unicode_ranges();
+    actual_count.write_unaligned(all.len() as u32);
+    if max_count < all.len() as u32 || (ranges.is_null() && !all.is_empty()) {
+        return E_NOT_SUFFICIENT_BUFFER;
+    }
+    for (i, r) in all.iter().enumerate() {
+        ranges.add(i).write_unaligned(*r);
+    }
+    S_OK
+}
+
+pub(super) unsafe extern "win64" fn face1_is_monospaced_font(this: PFontFace) -> BOOL {
+    if this.is_null() {
+        return FALSE;
+    }
+    if ComObj::inner(this).meta.is_monospace { TRUE } else { FALSE }
+}
+
+pub(super) unsafe extern "win64" fn face1_get_design_glyph_advances(
+    this: PFontFace,
+    glyph_count: u32,
+    glyph_indices: *const u16,
+    glyph_advances: *mut i32,
+    is_sideways: BOOL,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if glyph_count == 0 {
+        return S_OK;
+    }
+    if glyph_indices.is_null() || glyph_advances.is_null() {
+        return E_INVALIDARG;
+    }
+    let inner = ComObj::inner(this);
+    let bold_adj = inner.bold_horz_adjustment();
+    for i in 0..(glyph_count as usize) {
+        let gid = glyph_indices.add(i).read_unaligned();
+        let gm = inner.glyph_metrics(gid);
+        let adv = if is_sideways != 0 {
+            gm.advanceHeight as i32
+        } else {
+            gm.advanceWidth.saturating_add(if gm.advanceWidth > 0 { bold_adj } else { 0 }) as i32
+        };
+        glyph_advances.add(i).write_unaligned(adv);
+    }
+    S_OK
+}
+
+pub(super) unsafe extern "win64" fn face1_get_gdi_compatible_glyph_advances(
+    this: PFontFace,
+    em_size: f32,
+    pixels_per_dip: f32,
+    transform: *const DWRITE_MATRIX,
+    _use_gdi_natural: BOOL,
+    is_sideways: BOOL,
+    glyph_count: u32,
+    glyph_indices: *const u16,
+    glyph_advances: *mut i32,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if glyph_count == 0 {
+        return S_OK;
+    }
+    if glyph_indices.is_null() || glyph_advances.is_null() {
+        return E_INVALIDARG;
+    }
+    if !em_size.is_finite() || !pixels_per_dip.is_finite() || em_size <= 0.0 || pixels_per_dip <= 0.0 {
+        return E_INVALIDARG;
+    }
+    let inner = ComObj::inner(this);
+    let mut size = em_size * pixels_per_dip;
+    if !transform.is_null() {
+        let m = transform.read_unaligned();
+        if m.m11.is_finite() && m.m11 != 0.0 {
+            size *= m.m11.abs();
+        }
+    }
+    let scale = size / inner.meta.metrics.designUnitsPerEm.max(1) as f32;
+    let bold_adj = inner.bold_horz_adjustment();
+    for i in 0..(glyph_count as usize) {
+        let gid = glyph_indices.add(i).read_unaligned();
+        let gm = inner.glyph_metrics(gid);
+        let raw = if is_sideways != 0 {
+            gm.advanceHeight as i32
+        } else {
+            gm.advanceWidth.saturating_add(if gm.advanceWidth > 0 { bold_adj } else { 0 }) as i32
+        };
+        glyph_advances.add(i).write_unaligned(scale_gdi_metric_i32(raw, scale));
+    }
+    S_OK
+}
+crate::win64_bridge!(fn face1_get_gdi_compatible_glyph_advances(
+    PFontFace, f32, f32, *const DWRITE_MATRIX, BOOL, BOOL, u32, *const u16, *mut i32
+) -> HRESULT);
+
+pub(super) unsafe extern "win64" fn face1_get_kerning_pair_adjustments(
+    this: PFontFace,
+    glyph_count: u32,
+    glyph_indices: *const u16,
+    glyph_adjustments: *mut i32,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if glyph_count == 0 {
+        return S_OK;
+    }
+    if glyph_adjustments.is_null() {
+        return E_INVALIDARG;
+    }
+    if glyph_indices.is_null() {
+        for i in 0..(glyph_count as usize) {
+            glyph_adjustments.add(i).write_unaligned(0);
+        }
+        return E_INVALIDARG;
+    }
+    let inner = ComObj::inner(this);
+    let count = glyph_count as usize;
+    let mut gids = Vec::with_capacity(count);
+    for i in 0..count {
+        gids.push(glyph_indices.add(i).read_unaligned());
+    }
+    let mut adjs = vec![0i32; count];
+    if let Some(ref sfnt) = inner.sfnt {
+        sfnt.get_kerning_pair_adjustments(&gids, &mut adjs);
+    }
+    for (i, &v) in adjs.iter().enumerate() {
+        glyph_adjustments.add(i).write_unaligned(v);
+    }
+    S_OK
+}
+
+pub(super) unsafe extern "win64" fn face1_has_kerning_pairs(this: PFontFace) -> BOOL {
+    if this.is_null() {
+        return FALSE;
+    }
+    if ComObj::inner(this).has_kerning_pairs() { TRUE } else { FALSE }
+}
+
+unsafe extern "win64" fn face1_get_recommended_rendering_mode(
+    this: PFontFace,
+    em_size: f32,
+    dpi_x: f32,
+    dpi_y: f32,
+    transform: *const DWRITE_MATRIX,
+    _is_sideways: BOOL,
+    outline_threshold: u32,
+    measuring_mode: u32,
+    out_mode: *mut u32,
+) -> HRESULT {
+    if this.is_null() || out_mode.is_null() {
+        return E_POINTER;
+    }
+    if !em_size.is_finite() || em_size <= 0.0 || dpi_x <= 0.0 || dpi_y <= 0.0 {
+        out_mode.write_unaligned(DWRITE_RENDERING_MODE_DEFAULT);
+        return E_INVALIDARG;
+    }
+    let mut ppem = em_size * (dpi_y / 96.0);
+    if !transform.is_null() {
+        let m = transform.read_unaligned();
+        let sy = m.m21.hypot(m.m22);
+        if sy.is_finite() && sy > 0.0 {
+            ppem *= sy;
+        }
+    }
+    let threshold = if outline_threshold == DWRITE_OUTLINE_THRESHOLD_ALIASED { 160.0 } else { 256.0 };
+    let mode = if ppem >= threshold {
+        DWRITE_RENDERING_MODE_OUTLINE
+    } else if ppem < 6.0 {
+        DWRITE_RENDERING_MODE_ALIASED
+    } else {
+        match measuring_mode {
+            DWRITE_MEASURING_MODE_GDI_CLASSIC => DWRITE_RENDERING_MODE_GDI_CLASSIC,
+            DWRITE_MEASURING_MODE_GDI_NATURAL => DWRITE_RENDERING_MODE_GDI_NATURAL,
+            _ => DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+        }
+    };
+    out_mode.write_unaligned(mode);
+    S_OK
+}
+crate::win64_bridge!(fn face1_get_recommended_rendering_mode(
+    PFontFace, f32, f32, f32, *const DWRITE_MATRIX, BOOL, u32, u32, *mut u32
+) -> HRESULT);
+
+unsafe extern "win64" fn face1_get_vertical_glyph_variants(
+    this: PFontFace,
+    glyph_count: u32,
+    nominal_glyph_indices: *const u16,
+    vertical_glyph_indices: *mut u16,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    if glyph_count == 0 {
+        return S_OK;
+    }
+    if nominal_glyph_indices.is_null() || vertical_glyph_indices.is_null() {
+        return E_INVALIDARG;
+    }
+    for i in 0..(glyph_count as usize) {
+        let gid = nominal_glyph_indices.add(i).read_unaligned();
+        vertical_glyph_indices.add(i).write_unaligned(gid);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn face1_has_vertical_glyph_variants(_this: PFontFace) -> BOOL {
+    FALSE
+}
+
 fn font_face_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 18]> = OnceLock::new();
+    static V: OnceLock<[usize; 30]> = OnceLock::new();
     register_vtable_once(&V, || {
         [
-            face_qi as *const () as usize,
-            com_add_ref::<Arc<FontFaceInner>> as *const () as usize,
-            com_release::<Arc<FontFaceInner>> as *const () as usize,
-            face_get_type as *const () as usize,
-            face_get_files as *const () as usize,
-            face_get_index as *const () as usize,
-            face_get_simulations as *const () as usize,
-            face_is_symbol as *const () as usize,
-            face_get_metrics as *const () as usize,
-            face_get_glyph_count as *const () as usize,
-            face_get_design_glyph_metrics as *const () as usize,
-            face_get_glyph_indices as *const () as usize,
-            face_try_get_font_table as *const () as usize,
-            face_release_font_table as *const () as usize,
-            crate::bridge_entry!(face_get_glyph_run_outline) as usize,
-            crate::bridge_entry!(face_get_recommended_rendering_mode) as usize,
-            crate::bridge_entry!(face_get_gdi_compatible_metrics) as usize,
-            crate::bridge_entry!(face_get_gdi_compatible_glyph_metrics) as usize,
+            face_qi as *const () as usize,                                              // 0
+            com_add_ref::<Arc<FontFaceInner>> as *const () as usize,                    // 1
+            com_release::<Arc<FontFaceInner>> as *const () as usize,                    // 2
+            face_get_type as *const () as usize,                                        // 3
+            face_get_files as *const () as usize,                                       // 4
+            face_get_index as *const () as usize,                                       // 5
+            face_get_simulations as *const () as usize,                                 // 6
+            face_is_symbol as *const () as usize,                                       // 7
+            face_get_metrics as *const () as usize,                                     // 8
+            face_get_glyph_count as *const () as usize,                                 // 9
+            face_get_design_glyph_metrics as *const () as usize,                        // 10
+            face_get_glyph_indices as *const () as usize,                               // 11
+            face_try_get_font_table as *const () as usize,                              // 12
+            face_release_font_table as *const () as usize,                              // 13
+            crate::bridge_entry!(face_get_glyph_run_outline) as usize,                  // 14
+            crate::bridge_entry!(face_get_recommended_rendering_mode) as usize,         // 15
+            crate::bridge_entry!(face_get_gdi_compatible_metrics) as usize,             // 16
+            crate::bridge_entry!(face_get_gdi_compatible_glyph_metrics) as usize,       // 17
+            // IDWriteFontFace1 (18..29)
+            face1_get_metrics as *const () as usize,                                    // 18
+            crate::bridge_entry!(face1_get_gdi_compatible_metrics) as usize,            // 19
+            face1_get_caret_metrics as *const () as usize,                              // 20
+            face1_get_unicode_ranges as *const () as usize,                             // 21
+            face1_is_monospaced_font as *const () as usize,                             // 22
+            face1_get_design_glyph_advances as *const () as usize,                      // 23
+            crate::bridge_entry!(face1_get_gdi_compatible_glyph_advances) as usize,     // 24
+            face1_get_kerning_pair_adjustments as *const () as usize,                   // 25
+            face1_has_kerning_pairs as *const () as usize,                              // 26
+            crate::bridge_entry!(face1_get_recommended_rendering_mode) as usize,        // 27
+            face1_get_vertical_glyph_variants as *const () as usize,                    // 28
+            face1_has_vertical_glyph_variants as *const () as usize,                    // 29
         ]
     })
 }
@@ -1226,6 +2080,7 @@ unsafe extern "win64" fn ffam_get_first_matching(
     out.write_unaligned(new_font(Arc::clone(&inner.collection), Arc::clone(&inner.family), meta));
     S_OK
 }
+// Based on Wine 11.23 dlls/dwrite/font.c (LGPL-2.1-or-later)
 unsafe extern "win64" fn ffam_get_matching_fonts(
     this: PFontFamily,
     weight: u32,
@@ -1237,11 +2092,52 @@ unsafe extern "win64" fn ffam_get_matching_fonts(
         return E_POINTER;
     }
     let inner = ComObj::inner(this);
-    let mut sorted = inner.family.fonts.clone();
-    sorted.sort_by_key(|m| font_match_score(m, weight, stretch, style));
+    let has_normal = inner.family.fonts.iter().any(|f| f.style == DWRITE_FONT_STYLE_NORMAL);
+    let has_oblique = inner.family.fonts.iter().any(|f| f.style == DWRITE_FONT_STYLE_OBLIQUE);
+    let has_italic = inner.family.fonts.iter().any(|f| f.style == DWRITE_FONT_STYLE_ITALIC);
+
+    // Normal accepts Normal or Italic (when either exists); Oblique/Italic accepts Oblique or Italic.
+    let mut filtered: Vec<Arc<FontMeta>> = inner
+        .family
+        .fonts
+        .iter()
+        .filter(|f| {
+            if style == DWRITE_FONT_STYLE_NORMAL {
+                if has_normal || has_italic {
+                    f.style == DWRITE_FONT_STYLE_NORMAL || f.style == DWRITE_FONT_STYLE_ITALIC
+                } else {
+                    true
+                }
+            } else if has_oblique || has_italic {
+                f.style == DWRITE_FONT_STYLE_OBLIQUE || f.style == DWRITE_FONT_STYLE_ITALIC
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect();
+
+    let req = FontPropVec::from_wws(weight, stretch, style);
+    // Stable bubble-sort matching Wine's `matchingfonts_sort` comparison order.
+    let n = filtered.len();
+    for pass in 0..n {
+        let mut swapped = false;
+        for j in 0..n.saturating_sub(1 + pass) {
+            let cur = FontPropVec::from_wws(filtered[j].weight, filtered[j].stretch, filtered[j].style);
+            let next = FontPropVec::from_wws(filtered[j + 1].weight, filtered[j + 1].stretch, filtered[j + 1].style);
+            if is_better_font_match(&next, &cur, &req) {
+                filtered.swap(j, j + 1);
+                swapped = true;
+            }
+        }
+        if !swapped {
+            break;
+        }
+    }
+
     let list = ComObj::new(
         font_list_vtbl(),
-        FontListInner { collection: Arc::clone(&inner.collection), fonts: sorted },
+        FontListInner { collection: Arc::clone(&inner.collection), fonts: filtered },
     );
     out.write_unaligned(list as *mut c_void);
     S_OK

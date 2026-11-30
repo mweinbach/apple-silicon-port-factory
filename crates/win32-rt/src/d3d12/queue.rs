@@ -107,7 +107,7 @@ unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *
     LAST_SUBMIT_TID.store(crate::teb::current_tid() as u32, std::sync::atomic::Ordering::Relaxed);
     super::tr::sync_uploads();
     tr!(
-        let ids: Vec<u64> = (0..n as usize).map(|i| *lists.add(i) as u64).collect();
+        let ids: Vec<u64> = (0..n as usize).map(|i| std::ptr::read_unaligned(lists.add(i)) as u64).collect();
         Call::ExecuteCommandLists { queue: this as u64, lists: U64s::from_slice(&ids) }
     );
     let q = Obj::get(this).q.clone();
@@ -116,7 +116,7 @@ unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *
         let mut inline: [cmdlist::PL; INLINE_CAP] = [std::ptr::null_mut(); INLINE_CAP];
         let mut len = 0usize;
         for i in 0..n as usize {
-            let p = *lists.add(i);
+            let p = std::ptr::read_unaligned(lists.add(i));
             let Some(l) = Obj::<cmdlist::CommandList>::from_iface(p) else {
                 log::error!(target: "d3d", "ExecuteCommandLists: list {i} ({p:?}) is not one of ours; skipped");
                 continue;
@@ -150,7 +150,7 @@ unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *
     }
     let mut ls: Vec<cmdlist::PL> = Vec::with_capacity(n as usize);
     for i in 0..n as usize {
-        let p = *lists.add(i);
+        let p = std::ptr::read_unaligned(lists.add(i));
         let Some(l) = Obj::<cmdlist::CommandList>::from_iface(p) else {
             log::error!(target: "d3d", "ExecuteCommandLists: list {i} ({p:?}) is not one of ours; skipped");
             continue;
@@ -252,12 +252,12 @@ unsafe extern "win64" fn get_timestamp_frequency(_this: PQ, out: *mut u64) -> HR
     if out.is_null() {
         return E_INVALIDARG;
     }
-    *out = d3d12_metal::metal::query::timestamp_frequency();
+    std::ptr::write_unaligned(out, d3d12_metal::metal::query::timestamp_frequency());
     S_OK
 }
 
 unsafe extern "win64" fn get_desc(this: PQ, ret: *mut CommandQueueDesc) -> *mut CommandQueueDesc {
-    *ret = Obj::get(this).desc;
+    std::ptr::write_unaligned(ret, Obj::get(this).desc);
     ret
 }
 

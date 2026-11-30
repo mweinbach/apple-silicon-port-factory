@@ -161,6 +161,9 @@ pub struct ResourceCore {
     pub mapped: Mutex<HashMap<u32, MapState>>,
     pub eviction_priority: AtomicU32,
     pub min_lod_bits: AtomicU32,
+    /// Current stream-output filled byte offset on this buffer (updated by `SOSetTargets`
+    /// with non-`-1` offsets and by SO draws; consumed by `DrawAuto`).
+    pub so_written_bytes: AtomicU32,
     /// Assigned legacy KMT shared handle from `IDXGIResource::GetSharedHandle` (0 if none).
     legacy_shared_handle: AtomicUsize,
     /// True once this resource has been opened on at least one other `DeviceCore`.
@@ -349,15 +352,86 @@ impl ResourceCore {
             mapped: Mutex::new(HashMap::new()),
             eviction_priority: AtomicU32::new(0x7800_0000), // DXGI_RESOURCE_PRIORITY_NORMAL
             min_lod_bits: AtomicU32::new(0),
+            so_written_bytes: AtomicU32::new(0),
             legacy_shared_handle: AtomicUsize::new(0),
             has_remote_devices: AtomicBool::new(false),
             shared_devices: Mutex::new(Vec::new()),
         })
     }
 
-    pub fn new_buffer(device: Arc<DeviceCore>, desc: D3D11_BUFFER_DESC) -> Result<Arc<Self>, HRESULT> {
+    pub fn new_buffer(device: Arc<DeviceCore>, mut desc: D3D11_BUFFER_DESC) -> Result<Arc<Self>, HRESULT> {
         if desc.ByteWidth == 0 {
             return Err(d11_failed!(E_INVALIDARG, "CreateBuffer: ByteWidth == 0"));
+        }
+        if (desc.BindFlags & bind_flag::CONSTANT_BUFFER) != 0 && (desc.ByteWidth % 16) != 0 {
+            return Err(d11_failed!(
+                E_INVALIDARG,
+                "CreateBuffer: CONSTANT_BUFFER ByteWidth {} is not a multiple of 16",
+                desc.ByteWidth
+            ));
+        }
+        match desc.Usage {
+            usage::DEFAULT => {}
+            usage::IMMUTABLE => {
+                if desc.CPUAccessFlags != 0 {
+                    return Err(d11_failed!(E_INVALIDARG, "CreateBuffer: IMMUTABLE buffer cannot have CPUAccessFlags"));
+                }
+            }
+            usage::DYNAMIC => {
+                if (desc.CPUAccessFlags & cpu_access::WRITE) == 0 || (desc.CPUAccessFlags & cpu_access::READ) != 0 {
+                    return Err(d11_failed!(
+                        E_INVALIDARG,
+                        "CreateBuffer: DYNAMIC buffer requires CPU_ACCESS_WRITE only (got {:#x})",
+                        desc.CPUAccessFlags
+                    ));
+                }
+            }
+            usage::STAGING => {
+                if desc.BindFlags != 0 {
+                    return Err(d11_failed!(E_INVALIDARG, "CreateBuffer: STAGING buffer cannot have BindFlags {:#x}", desc.BindFlags));
+                }
+            }
+            _ => {
+                return Err(d11_failed!(E_INVALIDARG, "CreateBuffer: invalid Usage {}", desc.Usage));
+            }
+        }
+        let raw = (desc.MiscFlags & misc_flag::BUFFER_ALLOW_RAW_VIEWS) != 0;
+        let structured = (desc.MiscFlags & misc_flag::BUFFER_STRUCTURED) != 0;
+        if raw && structured {
+            return Err(d11_failed!(
+                E_INVALIDARG,
+                "CreateBuffer: BUFFER_ALLOW_RAW_VIEWS and BUFFER_STRUCTURED are mutually exclusive"
+            ));
+        }
+        if raw {
+            if (desc.BindFlags & (bind_flag::SHADER_RESOURCE | bind_flag::UNORDERED_ACCESS)) == 0
+                || (desc.BindFlags
+                    & (bind_flag::CONSTANT_BUFFER | bind_flag::RENDER_TARGET | bind_flag::DEPTH_STENCIL))
+                    != 0
+            {
+                return Err(d11_failed!(
+                    E_INVALIDARG,
+                    "CreateBuffer: BUFFER_ALLOW_RAW_VIEWS requires SRV/UAV and forbids CB/RT/DS (BindFlags {:#x})",
+                    desc.BindFlags
+                ));
+            }
+        }
+        if structured {
+            if desc.StructureByteStride == 0
+                || (desc.StructureByteStride % 4) != 0
+                || desc.StructureByteStride > 2048
+                || (desc.BindFlags & bind_flag::CONSTANT_BUFFER) != 0
+            {
+                return Err(d11_failed!(
+                    E_INVALIDARG,
+                    "CreateBuffer: invalid BUFFER_STRUCTURED stride {} / BindFlags {:#x}",
+                    desc.StructureByteStride,
+                    desc.BindFlags
+                ));
+            }
+        } else {
+            // Windows zeroes StructureByteStride on non-structured buffers.
+            desc.StructureByteStride = 0;
         }
         let (rdesc, hp) = buffer_d3d12_desc(&desc);
         let mtl = match new_committed_resource(&rdesc, &hp, "d3d11 buffer") {

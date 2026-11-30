@@ -833,6 +833,7 @@ impl CommandList {
             MTLSize { width: tg[0] as usize, height: tg[1] as usize, depth: tg[2] as usize },
         );
         self.note_stage_ran(MTLStages::Dispatch);
+        self.note_pipeline_stats_compute(x, y, z, tg);
         Ok(())
     }
 }
