@@ -8,6 +8,7 @@ pub mod com;
 pub mod context;
 pub mod device;
 pub mod resources;
+pub mod sm5;
 pub mod state;
 pub mod swapchain;
 pub mod types;

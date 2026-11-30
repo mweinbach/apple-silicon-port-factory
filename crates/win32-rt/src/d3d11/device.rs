@@ -22,6 +22,7 @@ use crate::types::*;
 use super::com::*;
 use super::context::{D3d11Context, FrameStats, ImmediateExec};
 use super::resources::*;
+use super::sm5;
 use super::state::*;
 use super::types::*;
 
@@ -814,6 +815,35 @@ unsafe fn resolve_optional_linkage(linkage: *mut c_void) -> Result<Option<Arc<Cl
         .ok_or_else(|| d11_failed!(E_INVALIDARG, "CreateShader: invalid ID3D11ClassLinkage pointer {linkage:?}"))
 }
 
+fn parse_and_link_ifce(
+    bytes: &[u8],
+    linkage: &Option<Arc<ClassLinkageInner>>,
+    stage: &str,
+) -> Result<Option<sm5::IfceMetadata>, HRESULT> {
+    let ifce = match sm5::parse_ifce(bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            return Err(d11_failed!(
+                E_INVALIDARG,
+                "Create{stage}Shader: malformed DXBC IFCE chunk: {e}"
+            ));
+        }
+    };
+    if let Some(ref meta) = ifce {
+        if meta.interface_slot_count > 0 && linkage.is_none() {
+            return Err(d11_failed!(
+                E_INVALIDARG,
+                "Create{stage}Shader: shader uses {} dynamic linkage interface slot(s) but pClassLinkage is NULL",
+                meta.interface_slot_count
+            ));
+        }
+        if let Some(ref cl) = linkage {
+            cl.register_ifce(meta);
+        }
+    }
+    Ok(ifce)
+}
+
 unsafe extern "win64" fn create_vertex_shader(
     this: PDev,
     bytecode: *const c_void,
@@ -830,6 +860,10 @@ unsafe extern "win64" fn create_vertex_shader(
         Ok(l) => l,
         Err(hr) => return hr,
     };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Vertex") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
@@ -841,6 +875,8 @@ unsafe extern "win64" fn create_vertex_shader(
         hash,
         stream_output: None,
         class_linkage,
+        ifce,
+        gs_meta: sm5::GsMetadata::default(),
     });
     std::ptr::write_unaligned(out, Obj::new(D3d11VertexShader { inner }) as *mut c_void);
     S_OK
@@ -862,6 +898,10 @@ unsafe extern "win64" fn create_pixel_shader(
         Ok(l) => l,
         Err(hr) => return hr,
     };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Pixel") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
@@ -873,6 +913,8 @@ unsafe extern "win64" fn create_pixel_shader(
         hash,
         stream_output: None,
         class_linkage,
+        ifce,
+        gs_meta: sm5::GsMetadata::default(),
     });
     std::ptr::write_unaligned(out, Obj::new(D3d11PixelShader { inner }) as *mut c_void);
     S_OK
@@ -894,8 +936,17 @@ unsafe extern "win64" fn create_compute_shader(
         Ok(l) => l,
         Err(hr) => return hr,
     };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Compute") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
-    let inner = Arc::new(ComputeShaderInner::new(Obj::get(this).core.clone(), bytes, class_linkage));
+    let inner = Arc::new(ComputeShaderInner::new(
+        Obj::get(this).core.clone(),
+        bytes,
+        class_linkage,
+        ifce,
+    ));
     std::ptr::write_unaligned(out, Obj::new(D3d11ComputeShader { inner }) as *mut c_void);
     S_OK
 }
@@ -916,7 +967,12 @@ unsafe extern "win64" fn create_geometry_shader(
         Ok(l) => l,
         Err(hr) => return hr,
     };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Geometry") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
+    let gs_meta = sm5::parse_gs_metadata(&bytes);
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
     let id = core.alloc_state_id();
@@ -927,6 +983,8 @@ unsafe extern "win64" fn create_geometry_shader(
         hash,
         stream_output: None,
         class_linkage,
+        ifce,
+        gs_meta,
     });
     std::ptr::write_unaligned(out, Obj::new(D3d11GeometryShader { inner }) as *mut c_void);
     S_OK
@@ -976,6 +1034,19 @@ unsafe extern "win64" fn create_geometry_shader_so(
     let class_linkage = match resolve_optional_linkage(linkage) {
         Ok(l) => l,
         Err(hr) => return hr,
+    };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "GeometryWithStreamOutput") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
+    let osgn = match sm5::parse_output_signature(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: invalid output signature (OSGN/OSG5): {e}"
+            );
+        }
     };
     let core = Obj::get(this).core.clone();
 
@@ -1074,8 +1145,12 @@ unsafe extern "win64" fn create_geometry_shader_so(
             slot_owner[slot] = Some(e.Stream);
         }
 
-        let semantic_name = if e.SemanticName.is_null() {
-            if e.SemanticIndex != 0 || e.StartComponent != 0 || e.ComponentCount == 0 {
+        let (semantic_name, output_register) = if e.SemanticName.is_null() {
+            if e.SemanticIndex != 0
+                || e.StartComponent != 0
+                || e.ComponentCount == 0
+                || e.ComponentCount > 4
+            {
                 return d11_failed!(
                     E_INVALIDARG,
                     "CreateGeometryShaderWithStreamOutput: entry[{i}] invalid gap (idx={}, start={}, count={})",
@@ -1085,7 +1160,7 @@ unsafe extern "win64" fn create_geometry_shader_so(
                 );
             }
             slot_gaps[slot] += 1;
-            None
+            (None, u32::MAX)
         } else {
             let sem = String::from_utf8_lossy(crate::strings::cstr_slice(e.SemanticName)).into_owned();
             if sem.is_empty() {
@@ -1104,6 +1179,28 @@ unsafe extern "win64" fn create_geometry_shader_so(
                     "CreateGeometryShaderWithStreamOutput: entry[{i}] invalid component range {}..+{}",
                     e.StartComponent,
                     e.ComponentCount
+                );
+            }
+            // Validate semantic, stream, and component mask against the shader's DXBC OSGN/OSG5 output signature.
+            let Some(sig_elem) = osgn.iter().find(|s| {
+                s.stream == e.Stream
+                    && s.semantic_index == e.SemanticIndex
+                    && s.semantic_name.eq_ignore_ascii_case(&sem)
+            }) else {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: entry[{i}] semantic {sem}{} (stream {}) not found in shader output signature",
+                    e.SemanticIndex,
+                    e.Stream
+                );
+            };
+            let req_mask: u8 = (((1u16 << e.ComponentCount) - 1) << e.StartComponent) as u8;
+            if (sig_elem.mask & req_mask) != req_mask {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: entry[{i}] semantic {sem}{} requested mask {req_mask:#x} exceeds shader output mask {:#x}",
+                    e.SemanticIndex,
+                    sig_elem.mask
                 );
             }
             // Reject overlapping semantic component ranges within the same stream.
@@ -1128,7 +1225,7 @@ unsafe extern "win64" fn create_geometry_shader_so(
                     }
                 }
             }
-            Some(sem)
+            (Some(sem), sig_elem.register)
         };
 
         let byte_offset = slot_cursor[slot];
@@ -1144,6 +1241,7 @@ unsafe extern "win64" fn create_geometry_shader_so(
             component_count: e.ComponentCount,
             output_slot: e.OutputSlot,
             byte_offset,
+            output_register,
         });
     }
 
@@ -1207,6 +1305,7 @@ unsafe extern "win64" fn create_geometry_shader_so(
         rasterization_disabled: rasterized_stream == D3D11_SO_NO_RASTERIZED_STREAM,
         is_passthrough,
     };
+    let gs_meta = if is_passthrough { sm5::GsMetadata::default() } else { sm5::parse_gs_metadata(&bytes) };
     let hash = dxil_metal::hash::hash128(&bytes);
     let id = core.alloc_state_id();
     let inner = Arc::new(ShaderBlob {
@@ -1216,6 +1315,8 @@ unsafe extern "win64" fn create_geometry_shader_so(
         hash,
         stream_output: Some(layout),
         class_linkage,
+        ifce,
+        gs_meta,
     });
     std::ptr::write_unaligned(out, Obj::new(D3d11GeometryShader { inner }) as *mut c_void);
     S_OK
@@ -1237,6 +1338,10 @@ unsafe extern "win64" fn create_hull_shader(
         Ok(l) => l,
         Err(hr) => return hr,
     };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Hull") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
@@ -1248,6 +1353,8 @@ unsafe extern "win64" fn create_hull_shader(
         hash,
         stream_output: None,
         class_linkage,
+        ifce,
+        gs_meta: sm5::GsMetadata::default(),
     });
     std::ptr::write_unaligned(out, Obj::new(D3d11HullShader { inner }) as *mut c_void);
     S_OK
@@ -1269,6 +1376,10 @@ unsafe extern "win64" fn create_domain_shader(
         Ok(l) => l,
         Err(hr) => return hr,
     };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Domain") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
@@ -1280,6 +1391,8 @@ unsafe extern "win64" fn create_domain_shader(
         hash,
         stream_output: None,
         class_linkage,
+        ifce,
+        gs_meta: sm5::GsMetadata::default(),
     });
     std::ptr::write_unaligned(out, Obj::new(D3d11DomainShader { inner }) as *mut c_void);
     S_OK
@@ -1496,6 +1609,8 @@ unsafe fn create_query_inner(
             readback,
             pipeline_stats: D3D11_QUERY_DATA_PIPELINE_STATISTICS::default(),
             pending_indirect_stats: Vec::new(),
+            pending_ps_vis: Vec::new(),
+            ps_vis_readback: None,
             so_stats: D3D11_QUERY_DATA_SO_STATISTICS::default(),
             so_overflow: false,
         }),

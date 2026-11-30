@@ -12,6 +12,7 @@ use d3d12_metal::metal::cmdlist::{Barrier, CommandAllocator, CommandList, CopyBo
 use d3d12_metal::metal::descriptor::{bump_desc_heap_gen, heap_kind, DescriptorHeap, RESOURCE_DESCRIPTOR_SIZE};
 use d3d12_metal::metal::indirect::{IndirectLayout, Work};
 use d3d12_metal::metal::pipeline::{GraphicsDesc, GraphicsPipeline, MAX_VERTEX_SLOTS};
+use d3d12_metal::metal::query::{heap_type as query_heap_type, QueryHeap};
 use d3d12_metal::metal::queue::{ListType, Queue};
 use d3d12_metal::metal::resource::Resource as MtlResource;
 use d3d12_metal::metal::views;
@@ -22,6 +23,7 @@ use crate::types::*;
 use super::com::*;
 use super::device::{DeviceCore, DynamicBufPool};
 use super::resources::*;
+use super::sm5;
 use super::state::*;
 use super::types::*;
 
@@ -234,6 +236,9 @@ pub struct ImmediateExec {
     pending_queries: Vec<Arc<QueryInner>>,
     active_pipeline_stats: Vec<Arc<QueryInner>>,
     active_so_queries: Vec<Arc<QueryInner>>,
+    active_user_occlusions: Vec<Arc<QueryInner>>,
+    ps_vis_heap: Option<Arc<QueryHeap>>,
+    ps_vis_next: u32,
     /// Per-frame telemetry counters.
     frame_stats: FrameStats,
 }
@@ -299,6 +304,9 @@ impl ImmediateExec {
             pending_queries: Vec::new(),
             active_pipeline_stats: Vec::new(),
             active_so_queries: Vec::new(),
+            active_user_occlusions: Vec::new(),
+            ps_vis_heap: None,
+            ps_vis_next: 0,
             frame_stats: FrameStats::default(),
         })
     }
@@ -655,6 +663,18 @@ impl ImmediateExec {
         let r_gpu = self.res_heaps[self.res_heap_idx].gpu_base;
         let s_gpu = self.samp_heaps[self.samp_heap_idx].gpu_base;
         self.cl.set_descriptor_heaps(r_gpu, s_gpu);
+    }
+
+    fn alloc_ps_vis_slot(&mut self) -> Option<(Arc<QueryHeap>, u32)> {
+        const PS_VIS_HEAP_CAP: u32 = 4096;
+        if self.ps_vis_heap.is_none() || self.ps_vis_next >= PS_VIS_HEAP_CAP {
+            let heap = QueryHeap::new(query_heap_type::OCCLUSION, PS_VIS_HEAP_CAP).ok()?;
+            self.ps_vis_heap = Some(Arc::new(heap));
+            self.ps_vis_next = 0;
+        }
+        let slot = self.ps_vis_next;
+        self.ps_vis_next += 1;
+        Some((self.ps_vis_heap.as_ref().unwrap().clone(), slot))
     }
 }
 
@@ -1303,6 +1323,10 @@ unsafe fn resolve_stage_samp_table(
     gpu
 }
 
+fn stage_class_instances_inner(slots: &[ClassInstanceSlot]) -> Vec<Option<Arc<ClassInstanceInner>>> {
+    slots.iter().map(|s| s.inner.clone()).collect()
+}
+
 fn get_or_build_gfx_pso(
     device: &DeviceCore,
     exec: &mut ImmediateExec,
@@ -1321,12 +1345,12 @@ fn get_or_build_gfx_pso(
     let gs = st.gs.as_ref().filter(|g| !g.stream_output.as_ref().is_some_and(|so| so.is_passthrough));
     let ps = st.ps.as_ref();
 
-    let mut rtv_formats = [0u16; 8];
+    let mut rtv_formats = [0u8; 8];
     let mut num_rtvs = 0u8;
     let mut sample_count = 1u8;
     for (i, slot) in st.rtvs.iter().enumerate() {
         if let Some(rtv) = &slot.rtv {
-            rtv_formats[i] = rtv.format() as u16;
+            rtv_formats[i] = rtv.format().min(u8::MAX as u32) as u8;
             num_rtvs = (i + 1) as u8;
             sample_count = rtv.resource.kind.sample_count().clamp(1, 255) as u8;
         }
@@ -1336,7 +1360,7 @@ fn get_or_build_gfx_pso(
             if num_rtvs == 0 {
                 sample_count = dsv.resource.kind.sample_count().clamp(1, 255) as u8;
             }
-            dsv.format() as u16
+            dsv.format().min(u8::MAX as u32) as u8
         }
         None => 0,
     };
@@ -1350,6 +1374,28 @@ fn get_or_build_gfx_pso(
         }
     } else {
         0
+    };
+
+    let any_linked = vs.has_dynamic_linkage()
+        || hs.is_some_and(|s| s.has_dynamic_linkage())
+        || ds.is_some_and(|s| s.has_dynamic_linkage())
+        || gs.is_some_and(|s| s.has_dynamic_linkage())
+        || ps.is_some_and(|s| s.has_dynamic_linkage());
+    let (vs_ci, hs_ci, ds_ci, gs_ci, ps_ci, class_linkage_hash) = if any_linked {
+        let vci = stage_class_instances_inner(&st.vs_class_instances);
+        let hci = stage_class_instances_inner(&st.hs_class_instances);
+        let dci = stage_class_instances_inner(&st.ds_class_instances);
+        let gci = stage_class_instances_inner(&st.gs_class_instances);
+        let pci = stage_class_instances_inner(&st.ps_class_instances);
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        if vs.has_dynamic_linkage() { hash_class_instance_slice(&vci, &mut h); }
+        if hs.is_some_and(|s| s.has_dynamic_linkage()) { hash_class_instance_slice(&hci, &mut h); }
+        if ds.is_some_and(|s| s.has_dynamic_linkage()) { hash_class_instance_slice(&dci, &mut h); }
+        if gs.is_some_and(|s| s.has_dynamic_linkage()) { hash_class_instance_slice(&gci, &mut h); }
+        if ps.is_some_and(|s| s.has_dynamic_linkage()) { hash_class_instance_slice(&pci, &mut h); }
+        (vci, hci, dci, gci, pci, h)
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0)
     };
 
     let key = GraphicsPsoKey {
@@ -1369,6 +1415,7 @@ fn get_or_build_gfx_pso(
         strip_cut,
         num_rtvs,
         sample_count,
+        class_linkage_hash,
     };
 
     if let Some(p) = device.gfx_psos.lock().unwrap().get(&key).cloned() {
@@ -1378,6 +1425,24 @@ fn get_or_build_gfx_pso(
         }
         return Ok(p);
     }
+
+    let vs_bc = vs.specialize_for(&vs_ci)?;
+    let ps_bc = match ps {
+        Some(p) => Some(p.specialize_for(&ps_ci)?),
+        None => None,
+    };
+    let hs_bc = match hs {
+        Some(h) => Some(h.specialize_for(&hs_ci)?),
+        None => None,
+    };
+    let ds_bc = match ds {
+        Some(d) => Some(d.specialize_for(&ds_ci)?),
+        None => None,
+    };
+    let gs_bc = match gs {
+        Some(g) => Some(g.specialize_for(&gs_ci)?),
+        None => None,
+    };
 
     let blend_d12 = st
         .blend
@@ -1394,8 +1459,8 @@ fn get_or_build_gfx_pso(
     };
     let rtv_formats_u32: Vec<u32> = rtv_formats[..num_rtvs as usize].iter().map(|&f| f as u32).collect();
     let gdesc = GraphicsDesc {
-        vs: &vs.bytecode,
-        ps: ps.map(|p| p.bytecode.as_slice()),
+        vs: &vs_bc,
+        ps: ps_bc.as_deref(),
         blend: blend_d12,
         sample_mask: st.sample_mask,
         raster: rast_mtl,
@@ -1407,21 +1472,25 @@ fn get_or_build_gfx_pso(
         dsv_format: dsv_format as u32,
         sample_count: sample_count as u32,
     };
-    let label = format!("d3d11_gfx_{:016x}", vs.hash as u64);
-    let pso = Arc::new(match (hs, ds, gs) {
+    let label = if class_linkage_hash != 0 {
+        format!("d3d11_gfx_{:016x}_cl_{:016x}", vs.hash as u64, class_linkage_hash)
+    } else {
+        format!("d3d11_gfx_{:016x}", vs.hash as u64)
+    };
+    let pso = Arc::new(match (hs_bc.as_deref(), ds_bc.as_deref(), gs_bc.as_deref()) {
         (Some(h), Some(d), g) => GraphicsPipeline::new_with_tessellation(
             device.gfx_rs.clone(),
             &gdesc,
-            &h.bytecode,
-            &d.bytecode,
-            g.map(|gs| gs.bytecode.as_slice()),
+            h,
+            d,
+            g,
             &label,
         )?,
         (Some(_), None, _) | (None, Some(_), _) => {
             return Err("D3D11 tessellation requires both Hull and Domain shaders to be bound".into());
         }
         (None, None, Some(g)) => {
-            GraphicsPipeline::new_with_geometry(device.gfx_rs.clone(), &gdesc, &g.bytecode, &label)?
+            GraphicsPipeline::new_with_geometry(device.gfx_rs.clone(), &gdesc, g, &label)?
         }
         (None, None, None) => GraphicsPipeline::new(device.gfx_rs.clone(), &gdesc, &label)?,
     });
@@ -1785,6 +1854,8 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
             if q.desc.Query == query_kind::PIPELINE_STATISTICS {
                 rt.pipeline_stats = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
                 rt.pending_indirect_stats.clear();
+                rt.pending_ps_vis.clear();
+                rt.ps_vis_readback = None;
                 drop(rt);
                 if !exec.active_pipeline_stats.iter().any(|existing| Arc::ptr_eq(existing, q)) {
                     exec.active_pipeline_stats.push(q.clone());
@@ -1804,6 +1875,9 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
                     } else {
                         exec.keep(heap);
                         exec.has_work = true;
+                        if !exec.active_user_occlusions.iter().any(|existing| Arc::ptr_eq(existing, q)) {
+                            exec.active_user_occlusions.push(q.clone());
+                        }
                     }
                 }
             }
@@ -1815,6 +1889,21 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
             match q.desc.Query {
                 query_kind::PIPELINE_STATISTICS => {
                     exec.active_pipeline_stats.retain(|existing| !Arc::ptr_eq(existing, q));
+                    let vis_slots = std::mem::take(&mut rt.pending_ps_vis);
+                    if !vis_slots.is_empty() {
+                        let bytes = (vis_slots.len() as u64).saturating_mul(8);
+                        if let Ok(rb) = new_readback_buffer(bytes, "d3d11 ps_vis rb") {
+                            let mut samples = Vec::with_capacity(vis_slots.len());
+                            for (i, (heap, slot, sample_count)) in vis_slots.into_iter().enumerate() {
+                                let _ = exec.cl.resolve_occlusion(&heap, slot, 1, &rb, (i as u64) * 8);
+                                exec.keep(heap);
+                                samples.push(sample_count.max(1));
+                            }
+                            exec.keep_mtl(&rb);
+                            exec.has_work = true;
+                            rt.ps_vis_readback = Some((rb, samples));
+                        }
+                    }
                 }
                 k if is_so_query_kind(k) => {
                     exec.active_so_queries.retain(|existing| !Arc::ptr_eq(existing, q));
@@ -1829,6 +1918,7 @@ unsafe fn exec_recorded_cmd(device: &DeviceCore, cmd: &RecordedCmd) {
                     }
                 }
                 query_kind::OCCLUSION | query_kind::OCCLUSION_PREDICATE => {
+                    exec.active_user_occlusions.retain(|existing| !Arc::ptr_eq(existing, q));
                     if let (Some(heap), Some(rb)) = (rt.heap.clone(), rt.readback.clone()) {
                         let _ = exec.cl.end_occlusion(&heap, 0);
                         let _ = exec.cl.resolve_occlusion(&heap, 0, 1, &rb, 0);
@@ -2304,31 +2394,6 @@ fn so_query_stream(q: u32) -> usize {
     }
 }
 
-fn f16_to_f32(h: u16) -> f32 {
-    let sign = ((h & 0x8000) as u32) << 16;
-    let exp = ((h >> 10) & 0x1F) as u32;
-    let frac = (h & 0x03FF) as u32;
-    let bits = if exp == 0 {
-        if frac == 0 {
-            sign
-        } else {
-            let mut e = 127u32 - 14;
-            let mut m = frac;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03FF;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        sign | 0x7F80_0000 | (frac << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
-    };
-    f32::from_bits(bits)
-}
-
 fn rd_u32_le(slice: &[u8], off: usize) -> u32 {
     slice
         .get(off..off + 4)
@@ -2341,137 +2406,105 @@ fn rd_u16_le(slice: &[u8], off: usize) -> u16 {
         .map_or(0, |b| u16::from_le_bytes([b[0], b[1]]))
 }
 
-/// Decode one vertex attribute from guest VB bytes into 4 x 32-bit register words.
-fn decode_vertex_attr(slice: &[u8], format: u32) -> [u32; 4] {
-    let one_f = 1.0f32.to_bits();
-    match format {
-        // R32G32B32A32_{TYPELESS,FLOAT,UINT,SINT}
-        1..=4 => [rd_u32_le(slice, 0), rd_u32_le(slice, 4), rd_u32_le(slice, 8), rd_u32_le(slice, 12)],
-        // R32G32B32_{TYPELESS,FLOAT,UINT,SINT}
-        5 | 6 => [rd_u32_le(slice, 0), rd_u32_le(slice, 4), rd_u32_le(slice, 8), one_f],
-        7 | 8 => [rd_u32_le(slice, 0), rd_u32_le(slice, 4), rd_u32_le(slice, 8), 1],
-        // R16G16B16A16_FLOAT
-        10 => [
-            f16_to_f32(rd_u16_le(slice, 0)).to_bits(),
-            f16_to_f32(rd_u16_le(slice, 2)).to_bits(),
-            f16_to_f32(rd_u16_le(slice, 4)).to_bits(),
-            f16_to_f32(rd_u16_le(slice, 6)).to_bits(),
-        ],
-        // R16G16B16A16_UNORM
-        11 => [
-            (rd_u16_le(slice, 0) as f32 / 65535.0).to_bits(),
-            (rd_u16_le(slice, 2) as f32 / 65535.0).to_bits(),
-            (rd_u16_le(slice, 4) as f32 / 65535.0).to_bits(),
-            (rd_u16_le(slice, 6) as f32 / 65535.0).to_bits(),
-        ],
-        // R16G16B16A16_UINT
-        12 => [
-            rd_u16_le(slice, 0) as u32,
-            rd_u16_le(slice, 2) as u32,
-            rd_u16_le(slice, 4) as u32,
-            rd_u16_le(slice, 6) as u32,
-        ],
-        // R16G16B16A16_SNORM
-        13 => [
-            ((rd_u16_le(slice, 0) as i16) as f32 / 32767.0).clamp(-1.0, 1.0).to_bits(),
-            ((rd_u16_le(slice, 2) as i16) as f32 / 32767.0).clamp(-1.0, 1.0).to_bits(),
-            ((rd_u16_le(slice, 4) as i16) as f32 / 32767.0).clamp(-1.0, 1.0).to_bits(),
-            ((rd_u16_le(slice, 6) as i16) as f32 / 32767.0).clamp(-1.0, 1.0).to_bits(),
-        ],
-        // R16G16B16A16_SINT
-        14 => [
-            (rd_u16_le(slice, 0) as i16) as i32 as u32,
-            (rd_u16_le(slice, 2) as i16) as i32 as u32,
-            (rd_u16_le(slice, 4) as i16) as i32 as u32,
-            (rd_u16_le(slice, 6) as i16) as i32 as u32,
-        ],
-        // R32G32_{TYPELESS,FLOAT,UINT,SINT}
-        15 | 16 => [rd_u32_le(slice, 0), rd_u32_le(slice, 4), 0, one_f],
-        17 | 18 => [rd_u32_le(slice, 0), rd_u32_le(slice, 4), 0, 1],
-        // R8G8B8A8_UNORM / SRGB
-        28 | 29 => [
-            (*slice.first().unwrap_or(&0) as f32 / 255.0).to_bits(),
-            (*slice.get(1).unwrap_or(&0) as f32 / 255.0).to_bits(),
-            (*slice.get(2).unwrap_or(&0) as f32 / 255.0).to_bits(),
-            (*slice.get(3).unwrap_or(&255) as f32 / 255.0).to_bits(),
-        ],
-        // R8G8B8A8_UINT
-        30 => [
-            *slice.first().unwrap_or(&0) as u32,
-            *slice.get(1).unwrap_or(&0) as u32,
-            *slice.get(2).unwrap_or(&0) as u32,
-            *slice.get(3).unwrap_or(&0) as u32,
-        ],
-        // R8G8B8A8_SNORM
-        31 => [
-            ((*slice.first().unwrap_or(&0) as i8) as f32 / 127.0).clamp(-1.0, 1.0).to_bits(),
-            ((*slice.get(1).unwrap_or(&0) as i8) as f32 / 127.0).clamp(-1.0, 1.0).to_bits(),
-            ((*slice.get(2).unwrap_or(&0) as i8) as f32 / 127.0).clamp(-1.0, 1.0).to_bits(),
-            ((*slice.get(3).unwrap_or(&0) as i8) as f32 / 127.0).clamp(-1.0, 1.0).to_bits(),
-        ],
-        // R8G8B8A8_SINT
-        32 => [
-            (*slice.first().unwrap_or(&0) as i8) as i32 as u32,
-            (*slice.get(1).unwrap_or(&0) as i8) as i32 as u32,
-            (*slice.get(2).unwrap_or(&0) as i8) as i32 as u32,
-            (*slice.get(3).unwrap_or(&0) as i8) as i32 as u32,
-        ],
-        // R16G16_FLOAT
-        34 => [
-            f16_to_f32(rd_u16_le(slice, 0)).to_bits(),
-            f16_to_f32(rd_u16_le(slice, 2)).to_bits(),
-            0,
-            one_f,
-        ],
-        // R16G16_UNORM
-        35 => [
-            (rd_u16_le(slice, 0) as f32 / 65535.0).to_bits(),
-            (rd_u16_le(slice, 2) as f32 / 65535.0).to_bits(),
-            0,
-            one_f,
-        ],
-        // R16G16_UINT
-        36 => [rd_u16_le(slice, 0) as u32, rd_u16_le(slice, 2) as u32, 0, 1],
-        // R16G16_SNORM
-        37 => [
-            ((rd_u16_le(slice, 0) as i16) as f32 / 32767.0).clamp(-1.0, 1.0).to_bits(),
-            ((rd_u16_le(slice, 2) as i16) as f32 / 32767.0).clamp(-1.0, 1.0).to_bits(),
-            0,
-            one_f,
-        ],
-        // R16G16_SINT
-        38 => [
-            (rd_u16_le(slice, 0) as i16) as i32 as u32,
-            (rd_u16_le(slice, 2) as i16) as i32 as u32,
-            0,
-            1,
-        ],
-        // R32_{TYPELESS,FLOAT,UINT,SINT}
-        39 | 41 => [rd_u32_le(slice, 0), 0, 0, one_f],
-        42 | 43 => [rd_u32_le(slice, 0), 0, 0, 1],
-        // B8G8R8A8_UNORM / SRGB
-        87 | 91 => [
-            (*slice.get(2).unwrap_or(&0) as f32 / 255.0).to_bits(),
-            (*slice.get(1).unwrap_or(&0) as f32 / 255.0).to_bits(),
-            (*slice.first().unwrap_or(&0) as f32 / 255.0).to_bits(),
-            (*slice.get(3).unwrap_or(&255) as f32 / 255.0).to_bits(),
-        ],
-        _ => {
-            let mut raw = [0u8; 16];
-            let n = slice.len().min(16);
-            raw[..n].copy_from_slice(&slice[..n]);
-            [
-                u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
-                u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
-                u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
-                u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
-            ]
-        }
+fn new_readback_buffer(len: u64, label: &str) -> Result<Arc<MtlResource>, String> {
+    let rd = ResourceDesc {
+        Dimension: dim::BUFFER,
+        Width: len.max(16),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleCount: 1,
+        Layout: 1,
+        ..Default::default()
+    };
+    let hp = HeapProperties { Type: heap_type::READBACK, ..Default::default() };
+    let r = Arc::new(new_committed_resource(&rd, &hp, label).map_err(|e| format!("{e:?}"))?);
+    r.register_ptr();
+    Ok(r)
+}
+
+/// Copy `len` bytes from `src_mtl + src_off` into a fresh `READBACK` snapshot buffer
+/// ON THE GPU COMMAND STREAM without stalling, so subsequent overwrites of `src_mtl`
+/// before `GetData` cannot race with the captured values.
+unsafe fn snapshot_gpu_buffer_async(
+    exec: &mut ImmediateExec,
+    src_mtl: &Arc<MtlResource>,
+    src_off: u64,
+    len: u64,
+    label: &str,
+) -> Result<Arc<MtlResource>, String> {
+    let snap = new_readback_buffer(len, label)?;
+    if len > 0 {
+        exec.cl.barrier();
+        exec.cl.copy_buffer(&snap, 0, src_mtl, src_off, len)?;
+        exec.cl.barrier();
+        exec.keep_mtl(src_mtl);
+        exec.keep_mtl(&snap);
+        exec.has_work = true;
     }
+    Ok(snap)
+}
+
+/// Read `[byte_offset .. byte_offset + len]` from any D3D11 buffer — including
+/// `StorageModePrivate` (`D3D11_USAGE_DEFAULT`) GPU-only buffers — by staging through
+/// a transient `READBACK` buffer via `copy_buffer` when `cpu_bytes` is unavailable.
+unsafe fn read_gpu_buffer_slice(
+    device: &DeviceCore,
+    exec: &mut ImmediateExec,
+    res: &ResourceCore,
+    byte_offset: u64,
+    len: usize,
+) -> Result<Vec<u8>, String> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let buf_w = res.kind.buffer_width() as u64;
+    if byte_offset >= buf_w {
+        return Ok(Vec::new());
+    }
+    let avail = (buf_w - byte_offset).min(len as u64) as usize;
+    if exec.has_work {
+        exec.flush();
+    }
+    let last = device.queue.last_submitted();
+    if device.queue.timeline.completed() < last {
+        device.queue.timeline.wait_cpu(last, u64::MAX);
+    }
+    let b = res.current_backing();
+    let src_off = b.offset.saturating_add(byte_offset);
+    if let Some(bytes) = b.mtl.cpu_bytes(src_off, avail) {
+        exec.ensure_open()?;
+        return Ok(bytes);
+    }
+    // StorageModePrivate buffer: copy on GPU into a transient READBACK buffer and wait.
+    exec.ensure_open()?;
+    let snap = snapshot_gpu_buffer_async(exec, &b.mtl, src_off, avail as u64, "d3d11 so/indirect rb")?;
+    let tv = exec.flush();
+    device.queue.timeline.wait_cpu(tv, u64::MAX);
+    let mut out = vec![0u8; avail];
+    if let Some(ptr) = snap.cpu_ptr() {
+        std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), avail);
+    } else {
+        return Err("READBACK staging buffer has no CPU pointer".into());
+    }
+    exec.ensure_open()?;
+    Ok(out)
+}
+
+/// One assembled Input-Assembler vertex carrying both the fixed-function VB fetch index
+/// (`vb_idx`, inclusive of `StartVertexLocation` / `BaseVertexLocation`) and the shader
+/// `SV_VertexID` (`sv_vertex_id`, 0-based for non-indexed and raw IB index for indexed).
+#[derive(Clone, Copy)]
+struct SoInputVert {
+    vb_idx: u32,
+    sv_vertex_id: u32,
 }
 
 /// Assemble flat emitted primitive vertices for a single instance of an IA draw.
-/// Returns `(verts_per_primitive, vertex_indices)`.
+/// Returns `(verts_per_primitive, assembled_vertices)`.
+/// When `keep_adjacency` is true (real Geometry Shader), adjacency topologies retain
+/// all 4 (line_adj) or 6 (triangle_adj) control vertices; when false (pass-through SO),
+/// adjacency vertices are stripped to emit standard 2-vertex lines / 3-vertex triangles.
 fn assemble_so_primitives(
     topology: u32,
     count: u32,
@@ -2480,12 +2513,13 @@ fn assemble_so_primitives(
     base_vertex: i32,
     ib_slice: Option<&[u8]>,
     ib_format: u32,
-) -> (usize, Vec<u32>) {
+    keep_adjacency: bool,
+) -> (usize, Vec<SoInputVert>) {
     use d3d12_metal::topology::d3d;
     let is_32 = ib_format == 42;
     let cut_val = if is_32 { 0xFFFF_FFFFu32 } else { 0xFFFFu32 };
 
-    let mut raw_verts: Vec<Option<u32>> = Vec::with_capacity(count as usize);
+    let mut raw_verts: Vec<Option<SoInputVert>> = Vec::with_capacity(count as usize);
     if indexed {
         let Some(ib) = ib_slice else {
             return (0, Vec::new());
@@ -2500,13 +2534,16 @@ fn assemble_so_primitives(
             if idx == cut_val {
                 raw_verts.push(None);
             } else {
-                let vi = (idx as i64).saturating_add(base_vertex as i64);
-                raw_verts.push(Some(vi.max(0) as u32));
+                let vi = (idx as i64).saturating_add(base_vertex as i64).max(0) as u32;
+                raw_verts.push(Some(SoInputVert { vb_idx: vi, sv_vertex_id: idx }));
             }
         }
     } else {
         for i in 0..count {
-            raw_verts.push(Some(start_vertex.wrapping_add(i)));
+            raw_verts.push(Some(SoInputVert {
+                vb_idx: start_vertex.wrapping_add(i),
+                sv_vertex_id: i,
+            }));
         }
     }
 
@@ -2530,7 +2567,7 @@ fn assemble_so_primitives(
             (2, out)
         }
         d3d::LINESTRIP => {
-            let mut prev: Option<u32> = None;
+            let mut prev: Option<SoInputVert> = None;
             for rv in raw_verts {
                 match rv {
                     None => prev = None,
@@ -2559,8 +2596,8 @@ fn assemble_so_primitives(
         }
         d3d::TRIANGLESTRIP => {
             let mut strip_len = 0usize;
-            let mut v0 = 0u32;
-            let mut v1 = 0u32;
+            let mut v0 = SoInputVert { vb_idx: 0, sv_vertex_id: 0 };
+            let mut v1 = SoInputVert { vb_idx: 0, sv_vertex_id: 0 };
             for rv in raw_verts {
                 match rv {
                     None => strip_len = 0,
@@ -2585,8 +2622,8 @@ fn assemble_so_primitives(
             (3, out)
         }
         6 /* TRIANGLEFAN */ => {
-            let mut first: Option<u32> = None;
-            let mut prev: Option<u32> = None;
+            let mut first: Option<SoInputVert> = None;
+            let mut prev: Option<SoInputVert> = None;
             for rv in raw_verts {
                 match rv {
                     None => {
@@ -2610,13 +2647,18 @@ fn assemble_so_primitives(
         d3d::LINELIST_ADJ => {
             let mut i = 0;
             while i + 3 < raw_verts.len() {
-                if let (Some(b), Some(c)) = (raw_verts[i + 1], raw_verts[i + 2]) {
-                    out.push(b);
-                    out.push(c);
+                if let (Some(a), Some(b), Some(c), Some(d)) =
+                    (raw_verts[i], raw_verts[i + 1], raw_verts[i + 2], raw_verts[i + 3])
+                {
+                    if keep_adjacency {
+                        out.extend_from_slice(&[a, b, c, d]);
+                    } else {
+                        out.extend_from_slice(&[b, c]);
+                    }
                 }
                 i += 4;
             }
-            (2, out)
+            (if keep_adjacency { 4 } else { 2 }, out)
         }
         d3d::LINESTRIP_ADJ => {
             let mut seg = Vec::new();
@@ -2626,27 +2668,39 @@ fn assemble_so_primitives(
                     None => {
                         if seg.len() >= 4 {
                             for i in 0..=seg.len() - 4 {
-                                out.push(seg[i + 1]);
-                                out.push(seg[i + 2]);
+                                if keep_adjacency {
+                                    out.extend_from_slice(&[seg[i], seg[i + 1], seg[i + 2], seg[i + 3]]);
+                                } else {
+                                    out.extend_from_slice(&[seg[i + 1], seg[i + 2]]);
+                                }
                             }
                         }
                         seg.clear();
                     }
                 }
             }
-            (2, out)
+            (if keep_adjacency { 4 } else { 2 }, out)
         }
         d3d::TRIANGLELIST_ADJ => {
             let mut i = 0;
             while i + 5 < raw_verts.len() {
-                if let (Some(a), Some(b), Some(c)) = (raw_verts[i], raw_verts[i + 2], raw_verts[i + 4]) {
-                    out.push(a);
-                    out.push(b);
-                    out.push(c);
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                    raw_verts[i],
+                    raw_verts[i + 1],
+                    raw_verts[i + 2],
+                    raw_verts[i + 3],
+                    raw_verts[i + 4],
+                    raw_verts[i + 5],
+                ) {
+                    if keep_adjacency {
+                        out.extend_from_slice(&[a, b, c, d, e, f]);
+                    } else {
+                        out.extend_from_slice(&[a, c, e]);
+                    }
                 }
                 i += 6;
             }
-            (3, out)
+            (if keep_adjacency { 6 } else { 3 }, out)
         }
         d3d::TRIANGLESTRIP_ADJ => {
             let mut seg = Vec::new();
@@ -2658,14 +2712,30 @@ fn assemble_so_primitives(
                             let n_prims = (seg.len() - 4) / 2;
                             for p in 0..n_prims {
                                 let base = p * 2;
-                                if p & 1 == 0 {
-                                    out.push(seg[base]);
-                                    out.push(seg[base + 2]);
-                                    out.push(seg[base + 4]);
+                                if keep_adjacency {
+                                    if p & 1 == 0 {
+                                        out.extend_from_slice(&[
+                                            seg[base],
+                                            seg[base + 1],
+                                            seg[base + 2],
+                                            seg[base + 3],
+                                            seg[base + 4],
+                                            seg[base + 5],
+                                        ]);
+                                    } else {
+                                        out.extend_from_slice(&[
+                                            seg[base + 2],
+                                            seg[base + 1],
+                                            seg[base],
+                                            seg[base + 5],
+                                            seg[base + 4],
+                                            seg[base + 3],
+                                        ]);
+                                    }
+                                } else if p & 1 == 0 {
+                                    out.extend_from_slice(&[seg[base], seg[base + 2], seg[base + 4]]);
                                 } else {
-                                    out.push(seg[base + 2]);
-                                    out.push(seg[base]);
-                                    out.push(seg[base + 4]);
+                                    out.extend_from_slice(&[seg[base + 2], seg[base], seg[base + 4]]);
                                 }
                             }
                         }
@@ -2673,7 +2743,7 @@ fn assemble_so_primitives(
                     }
                 }
             }
-            (3, out)
+            (if keep_adjacency { 6 } else { 3 }, out)
         }
         d3d::PATCHLIST_1..=d3d::PATCHLIST_32 => {
             let n = (topology - d3d::PATCHLIST_1 + 1) as usize;
@@ -2727,21 +2797,21 @@ fn resolve_input_layout_elements(il: &InputLayoutInner) -> Vec<ResolvedInputElem
     out
 }
 
-fn match_so_semantic<'a>(
+fn match_input_layout_elem<'a>(
     resolved: &'a [ResolvedInputElement],
-    so_sem: &str,
-    so_idx: u32,
+    sem: &str,
+    idx: u32,
 ) -> Option<&'a ResolvedInputElement> {
     if let Some(m) = resolved
         .iter()
-        .find(|e| e.semantic_index == so_idx && e.semantic_name.eq_ignore_ascii_case(so_sem))
+        .find(|e| e.semantic_index == idx && e.semantic_name.eq_ignore_ascii_case(sem))
     {
         return Some(m);
     }
-    if so_idx == 0 {
-        let alias = if so_sem.eq_ignore_ascii_case("SV_POSITION") {
+    if idx == 0 {
+        let alias = if sem.eq_ignore_ascii_case("SV_POSITION") {
             Some("POSITION")
-        } else if so_sem.eq_ignore_ascii_case("POSITION") {
+        } else if sem.eq_ignore_ascii_case("POSITION") {
             Some("SV_POSITION")
         } else {
             None
@@ -2755,13 +2825,120 @@ fn match_so_semantic<'a>(
     None
 }
 
+unsafe fn stage_vm_resources(
+    device: &DeviceCore,
+    exec: &mut ImmediateExec,
+    bind: &StageBindings,
+) -> Result<(Vec<Option<(Vec<u8>, u32)>>, Vec<Option<sm5::VmSrv>>), String> {
+    let mut cbs: Vec<Option<(Vec<u8>, u32)>> = Vec::with_capacity(bind.cbs.len());
+    for slot in &bind.cbs {
+        if let Some(ref buf) = slot.res {
+            let w = buf.kind.buffer_width() as usize;
+            let bytes = read_gpu_buffer_slice(device, exec, buf, 0, w)?;
+            cbs.push(Some((bytes, slot.first_constant)));
+        } else {
+            cbs.push(None);
+        }
+    }
+    let mut srvs: Vec<Option<sm5::VmSrv>> = Vec::with_capacity(bind.srvs.len());
+    for slot in &bind.srvs {
+        let Some(ref srv) = slot.srv else {
+            srvs.push(None);
+            continue;
+        };
+        match srv.desc.ViewDimension {
+            srv_dim::BUFFER | srv_dim::BUFFEREX => {
+                let w = srv.resource.kind.buffer_width() as usize;
+                let bytes = read_gpu_buffer_slice(device, exec, &srv.resource, 0, w)?;
+                let first_element = srv.desc.u[0];
+                let num_elements = srv.desc.u[1];
+                let struct_stride = match srv.resource.kind {
+                    ResourceKind::Buffer(d) => d.StructureByteStride,
+                    _ => 0,
+                };
+                let stride = if struct_stride > 0 {
+                    struct_stride
+                } else if srv.desc.ViewDimension == srv_dim::BUFFEREX && (srv.desc.u[2] & 1) != 0 {
+                    4
+                } else {
+                    d3d12_metal::format::info(srv.desc.Format).bytes.max(4)
+                };
+                srvs.push(Some(sm5::VmSrv::Buffer {
+                    bytes,
+                    first_element,
+                    num_elements,
+                    stride,
+                    format: srv.desc.Format,
+                }));
+            }
+            srv_dim::TEXTURE2D => {
+                let mtl = srv.resource.current_mtl();
+                let mip = srv.desc.u[0];
+                if let Some((layouts, total)) =
+                    d3d12_metal::layout::copyable_footprints(&mtl.desc, mip, 1, 0)
+                {
+                    let lay = layouts[0];
+                    if let Ok(rb) = new_readback_buffer(total, "d3d11 so tex2d rb") {
+                        if exec.has_work {
+                            exec.flush();
+                        }
+                        let last = device.queue.last_submitted();
+                        if device.queue.timeline.completed() < last {
+                            device.queue.timeline.wait_cpu(last, u64::MAX);
+                        }
+                        exec.ensure_open()?;
+                        exec.cl.barrier();
+                        if exec
+                            .cl
+                            .copy_texture_region(
+                                CopyLoc::Footprint(&rb, lay.footprint),
+                                [0, 0, 0],
+                                CopyLoc::Subresource(&mtl, mip),
+                                None,
+                            )
+                            .is_ok()
+                        {
+                            exec.cl.barrier();
+                            exec.keep_mtl(&mtl);
+                            exec.keep_mtl(&rb);
+                            exec.has_work = true;
+                            let tv = exec.flush();
+                            device.queue.timeline.wait_cpu(tv, u64::MAX);
+                            let mut bytes = vec![0u8; total as usize];
+                            if let Some(ptr) = rb.cpu_ptr() {
+                                std::ptr::copy_nonoverlapping(ptr, bytes.as_mut_ptr(), total as usize);
+                            }
+                            exec.ensure_open()?;
+                            srvs.push(Some(sm5::VmSrv::Texture2D {
+                                bytes,
+                                width: lay.footprint.width,
+                                height: lay.footprint.height,
+                                row_pitch: lay.footprint.row_pitch,
+                                format: srv.desc.Format,
+                            }));
+                            continue;
+                        }
+                    }
+                }
+                srvs.push(None);
+            }
+            _ => srvs.push(None),
+        }
+    }
+    Ok((cbs, srvs))
+}
+
 struct SoCaptureSummary {
     prims_written: [u64; D3D11_SO_STREAM_COUNT as usize],
     prims_needed: [u64; D3D11_SO_STREAM_COUNT as usize],
     overflow: [bool; D3D11_SO_STREAM_COUNT as usize],
+    /// When a real (non-passthrough) GS executed: `(total_prims_all_streams, rast_stream_prims)`.
+    real_gs_emitted: Option<(u64, u64)>,
 }
 
-/// Capture Stream Output records from IA vertex/index buffers into bound SO target buffers
+/// Execute the bound Vertex Shader (and Geometry Shader when non-passthrough) on the real
+/// IA vertex/index inputs, constant buffers, and SRVs, write packed Stream Output records
+/// into bound SO target buffers (handling both Shared and StorageModePrivate buffers),
 /// and advance each written buffer's `so_written_bytes`.
 #[allow(clippy::too_many_arguments)]
 unsafe fn exec_stream_output_capture(
@@ -2780,132 +2957,328 @@ unsafe fn exec_stream_output_capture(
         prims_written: [0; D3D11_SO_STREAM_COUNT as usize],
         prims_needed: [0; D3D11_SO_STREAM_COUNT as usize],
         overflow: [false; D3D11_SO_STREAM_COUNT as usize],
+        real_gs_emitted: None,
     };
     if so_layout.entries.is_empty() {
         return Ok(summary);
     }
+    if st.hs.is_some() || st.ds.is_some() {
+        return Err("Stream Output with Hull/Domain tessellation shaders is not supported yet".into());
+    }
+    let vs = st.vs.as_ref().ok_or("Stream Output requires a bound Vertex Shader")?;
+    let gs = st.gs.as_ref().ok_or("Stream Output requires a bound SO Geometry Shader")?;
 
-    // Check whether any SO target buffer slot referenced by `so_layout` is currently bound.
+    // Specialize any dynamically-linked VS/GS before parsing into the SM4/SM5 VM.
+    let vs_ci = stage_class_instances_inner(&st.vs_class_instances);
+    let vs_bc = vs.specialize_for(&vs_ci)?;
+    let vs_parsed = sm5::ParsedShader::parse(&vs_bc)?;
+
+    let gs_parsed = if !so_layout.is_passthrough {
+        let gs_ci = stage_class_instances_inner(&st.gs_class_instances);
+        let gs_bc = gs.specialize_for(&gs_ci)?;
+        Some(sm5::ParsedShader::parse(&gs_bc)?)
+    } else {
+        None
+    };
+
+    // Determine which streams and SO target buffer slots are referenced by `so_layout`.
     let mut active_slots = [false; D3D11_SO_BUFFER_SLOT_COUNT];
     let mut slot_stream = [0usize; D3D11_SO_BUFFER_SLOT_COUNT];
+    let mut stream_used = [false; D3D11_SO_STREAM_COUNT as usize];
     for e in &so_layout.entries {
+        let s = e.stream as usize;
+        if s < D3D11_SO_STREAM_COUNT as usize {
+            stream_used[s] = true;
+        }
         let slot = e.output_slot as usize;
         if slot < D3D11_SO_BUFFER_SLOT_COUNT && so_layout.buffer_strides[slot] > 0 {
-            slot_stream[slot] = e.stream as usize;
-            if st.so_targets.get(slot).and_then(|s| s.res.as_ref()).is_some() {
+            slot_stream[slot] = s;
+            if st.so_targets.get(slot).and_then(|t| t.res.as_ref()).is_some() {
                 active_slots[slot] = true;
             }
         }
     }
-    let any_bound = active_slots.iter().any(|&b| b);
 
-    // Ensure all prior GPU writes (initial uploads, UpdateSubresource, CopyResource, prior SO)
-    // to IA buffers and SO target buffers have completed before CPU readback/packing.
-    if exec.has_work {
-        exec.flush();
-    }
-    let last = device.queue.last_submitted();
-    if device.queue.timeline.completed() < last {
-        device.queue.timeline.wait_cpu(last, u64::MAX);
-    }
-    exec.ensure_open()?;
-
-    // Read optional index buffer slice for indexed draws.
-    let ib_backing = if indexed_start.is_some() {
-        st.ib.as_ref().map(|ib| (ib.current_backing(), ib.kind.buffer_width() as u64))
-    } else {
-        None
-    };
-    let ib_slice: Option<&[u8]> = if let Some(start_index) = indexed_start {
-        if let Some((ref b, buf_w)) = ib_backing {
+    // Read optional index buffer slice (supports StorageModePrivate via GPU staging copy).
+    let ib_bytes: Option<Vec<u8>> = if let Some(start_index) = indexed_start {
+        if let Some(ref ib) = st.ib {
             let step = if st.ib_format == 42 { 4u64 } else { 2u64 };
             let rel_off = (st.ib_offset as u64).saturating_add((start_index as u64).saturating_mul(step));
-            let avail = buf_w.saturating_sub(rel_off) as usize;
-            let want = (count as usize).saturating_mul(step as usize).min(avail);
-            b.mtl.shared_slice(b.offset.saturating_add(rel_off), want)
+            let want = (count as usize).saturating_mul(step as usize);
+            Some(read_gpu_buffer_slice(device, exec, ib, rel_off, want)?)
         } else {
-            None
+            return Err("indexed Stream Output draw with no index buffer bound".into());
         }
     } else {
         None
     };
 
-    let (verts_per_prim, inst_prim_verts) = assemble_so_primitives(
+    let (ia_vpp, inst_prim_verts) = assemble_so_primitives(
         st.topology,
         count,
         indexed_start.is_some(),
         start_vertex,
         base_vertex,
-        ib_slice,
+        ib_bytes.as_deref(),
         st.ib_format,
+        gs_parsed.is_some(),
     );
-    if verts_per_prim == 0 || inst_prim_verts.is_empty() {
-        return Ok(summary);
-    }
-    let prims_per_inst = inst_prim_verts.len() / verts_per_prim;
-    let total_prims = (prims_per_inst as u64).saturating_mul(instances as u64);
-
-    // Determine which streams exist in `so_layout`.
-    let mut stream_used = [false; D3D11_SO_STREAM_COUNT as usize];
-    for e in &so_layout.entries {
-        if (e.stream as usize) < D3D11_SO_STREAM_COUNT as usize {
-            stream_used[e.stream as usize] = true;
+    if ia_vpp == 0 || inst_prim_verts.is_empty() {
+        if gs_parsed.is_some() {
+            summary.real_gs_emitted = Some((0, 0));
         }
-    }
-    for s in 0..D3D11_SO_STREAM_COUNT as usize {
-        if stream_used[s] {
-            summary.prims_needed[s] = total_prims;
-        }
-    }
-    if !any_bound {
         return Ok(summary);
     }
 
-    // Prepare VB backings and resolved InputLayout mapping.
-    let vb_backings: Vec<Option<(ResourceBacking, u32, u32, u32)>> = st
-        .vbs
-        .iter()
-        .map(|vb| {
-            vb.res
-                .as_ref()
-                .map(|r| (r.current_backing(), r.kind.buffer_width(), vb.stride, vb.offset))
-        })
-        .collect();
+    // Stage bound vertex buffers (only slots actually bound) and VS/GS CBs + SRVs from GPU memory.
     let resolved_il: Option<Vec<ResolvedInputElement>> =
         st.input_layout.as_ref().map(|il| resolve_input_layout_elements(il));
+    let mut vb_data: Vec<Option<(Vec<u8>, u32, u32)>> = Vec::with_capacity(st.vbs.len());
+    for vb in &st.vbs {
+        if let Some(ref res) = vb.res {
+            let w = res.kind.buffer_width() as usize;
+            let bytes = read_gpu_buffer_slice(device, exec, res, 0, w)?;
+            vb_data.push(Some((bytes, vb.stride, vb.offset)));
+        } else {
+            vb_data.push(None);
+        }
+    }
+    let (vs_cbs, vs_srvs) = stage_vm_resources(device, exec, &st.vs_bind)?;
+    let vs_res = sm5::VmResources { cbs: &vs_cbs, srvs: &vs_srvs };
+    let gs_res_owned = if gs_parsed.is_some() {
+        Some(stage_vm_resources(device, exec, &st.gs_bind)?)
+    } else {
+        None
+    };
 
-    // Process each stream independently (D3D11 atomic primitive overflow per stream).
+    // Map each VS `ISGN` element to its InputLayout element (or SV_VertexID / SV_InstanceID).
+    enum VsInputSource {
+        VertexId { reg: usize, comp: usize },
+        InstanceId { reg: usize, comp: usize },
+        Attr { reg: usize, elem_idx: usize },
+    }
+    let mut vs_input_map: Vec<VsInputSource> = Vec::with_capacity(vs_parsed.isgn.len());
+    for sig in &vs_parsed.isgn {
+        let reg = sig.register as usize;
+        if sig.sysval == sm5::SV_VERTEX_ID || sig.semantic_name.eq_ignore_ascii_case("SV_VERTEXID") {
+            let comp = sig.mask.trailing_zeros().min(3) as usize;
+            vs_input_map.push(VsInputSource::VertexId { reg, comp });
+        } else if sig.sysval == sm5::SV_INSTANCE_ID || sig.semantic_name.eq_ignore_ascii_case("SV_INSTANCEID") {
+            let comp = sig.mask.trailing_zeros().min(3) as usize;
+            vs_input_map.push(VsInputSource::InstanceId { reg, comp });
+        } else if let Some(ref il_elems) = resolved_il {
+            if let Some(elem) = match_input_layout_elem(il_elems, &sig.semantic_name, sig.semantic_index) {
+                if let Some(pos) = il_elems.iter().position(|e| std::ptr::eq(e, elem)) {
+                    vs_input_map.push(VsInputSource::Attr { reg, elem_idx: pos });
+                }
+            }
+        }
+    }
+
+    // Execute the REAL bound VS for every vertex of every input primitive across all instances.
+    let run_vs_vertex = |v: SoInputVert, inst: u32| -> Result<Vec<[u32; 4]>, String> {
+        let mut vm = sm5::VmState::new(&vs_parsed);
+        for src in &vs_input_map {
+            match *src {
+                VsInputSource::VertexId { reg, comp } => {
+                    if reg >= vm.inputs_1d.len() {
+                        vm.inputs_1d.resize(reg + 1, [0; 4]);
+                    }
+                    vm.inputs_1d[reg][comp] = v.sv_vertex_id;
+                }
+                VsInputSource::InstanceId { reg, comp } => {
+                    if reg >= vm.inputs_1d.len() {
+                        vm.inputs_1d.resize(reg + 1, [0; 4]);
+                    }
+                    vm.inputs_1d[reg][comp] = inst;
+                }
+                VsInputSource::Attr { reg, elem_idx } => {
+                    if let Some(ref il_elems) = resolved_il {
+                        let elem = &il_elems[elem_idx];
+                        if let Some(Some((ref bytes, vb_stride, vb_off))) = vb_data.get(elem.input_slot) {
+                            let idx = if elem.per_instance {
+                                if elem.step_rate == 0 {
+                                    start_instance
+                                } else {
+                                    start_instance.wrapping_add(inst / elem.step_rate)
+                                }
+                            } else {
+                                v.vb_idx
+                            };
+                            let rel = (*vb_off as usize)
+                                .saturating_add((idx as usize).saturating_mul(*vb_stride as usize))
+                                .saturating_add(elem.byte_offset as usize);
+                            if rel < bytes.len() {
+                                let fmt_len = (d3d12_metal::format::info(elem.format).bytes.max(4) as usize)
+                                    .min(bytes.len() - rel);
+                                if reg >= vm.inputs_1d.len() {
+                                    vm.inputs_1d.resize(reg + 1, [0; 4]);
+                                }
+                                vm.inputs_1d[reg] = sm5::decode_format_texel(&bytes[rel..rel + fmt_len], elem.format);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        vm.execute(&vs_parsed, &vs_res)?;
+        Ok(vm.outputs)
+    };
+
+    // Collect final emitted per-stream primitives: `(verts_per_prim, flat_vertices)`.
+    let mut stream_vpp = [0usize; D3D11_SO_STREAM_COUNT as usize];
+    let mut stream_verts: [Vec<Vec<[u32; 4]>>; D3D11_SO_STREAM_COUNT as usize] =
+        std::array::from_fn(|_| Vec::new());
+
+    if let Some(ref gsp) = gs_parsed {
+        let (ref gs_cbs, ref gs_srvs) = gs_res_owned.as_ref().unwrap();
+        let gs_res = sm5::VmResources { cbs: gs_cbs, srvs: gs_srvs };
+
+        // Map VS `OSGN` registers -> GS `ISGN` registers by semantic name+index (or 1:1 if empty).
+        let gs_in_map: Vec<(usize, usize)> = gsp
+            .isgn
+            .iter()
+            .filter_map(|gin| {
+                let vout = vs_parsed.osgn.iter().find(|vo| {
+                    vo.semantic_index == gin.semantic_index
+                        && (vo.semantic_name.eq_ignore_ascii_case(&gin.semantic_name)
+                            || (gin.semantic_index == 0
+                                && ((gin.semantic_name.eq_ignore_ascii_case("SV_POSITION")
+                                    && vo.semantic_name.eq_ignore_ascii_case("POSITION"))
+                                    || (gin.semantic_name.eq_ignore_ascii_case("POSITION")
+                                        && vo.semantic_name.eq_ignore_ascii_case("SV_POSITION")))))
+                })?;
+                Some((gin.register as usize, vout.register as usize))
+            })
+            .collect();
+        let gs_in_regs = gsp
+            .isgn
+            .iter()
+            .map(|e| e.register as usize + 1)
+            .max()
+            .unwrap_or(0);
+
+        let gs_instances = gsp.gs_meta.instance_count.max(1);
+        let prims_per_inst = inst_prim_verts.len() / ia_vpp;
+        let mut prim_id = 0u32;
+        for inst in 0..instances {
+            for p in 0..prims_per_inst {
+                let mut vs_prim_outs: Vec<Vec<[u32; 4]>> = Vec::with_capacity(ia_vpp);
+                for k in 0..ia_vpp {
+                    let vout = run_vs_vertex(inst_prim_verts[p * ia_vpp + k], inst)?;
+                    if gs_in_map.is_empty() {
+                        vs_prim_outs.push(vout);
+                    } else {
+                        let mut mapped = vec![[0u32; 4]; gs_in_regs];
+                        for &(dst_r, src_r) in &gs_in_map {
+                            if let Some(&val) = vout.get(src_r) {
+                                mapped[dst_r] = val;
+                            }
+                        }
+                        vs_prim_outs.push(mapped);
+                    }
+                }
+                for gs_inst in 0..gs_instances {
+                    let mut gvm = sm5::VmState::new(gsp);
+                    gvm.inputs_2d = vs_prim_outs.clone();
+                    gvm.prim_id = prim_id;
+                    gvm.gs_instance_id = gs_inst;
+                    gvm.execute(gsp, &gs_res)?;
+                    for s in 0..D3D11_SO_STREAM_COUNT as usize {
+                        let topo = if gsp.gs_meta.stream_topologies[s] != 0 {
+                            gsp.gs_meta.stream_topologies[s]
+                        } else if s == 0 {
+                            gsp.gs_meta.output_topology
+                        } else {
+                            0
+                        };
+                        if topo == 0 || gvm.gs_out.streams[s].is_empty() {
+                            continue;
+                        }
+                        let (vpp, mut prim_vs) =
+                            sm5::assemble_gs_stream_primitives(topo, &gvm.gs_out.streams[s]);
+                        if vpp > 0 && !prim_vs.is_empty() {
+                            stream_vpp[s] = vpp;
+                            stream_verts[s].append(&mut prim_vs);
+                        }
+                    }
+                }
+                prim_id = prim_id.wrapping_add(1);
+            }
+        }
+        let mut all_prims = 0u64;
+        let mut rast_prims = 0u64;
+        for s in 0..D3D11_SO_STREAM_COUNT as usize {
+            let p_cnt = if stream_vpp[s] == 0 {
+                0
+            } else {
+                (stream_verts[s].len() / stream_vpp[s]) as u64
+            };
+            all_prims = all_prims.saturating_add(p_cnt);
+            if !so_layout.rasterization_disabled && so_layout.rasterized_stream as usize == s {
+                rast_prims = p_cnt;
+            }
+        }
+        summary.real_gs_emitted = Some((all_prims, rast_prims));
+    } else {
+        // Pass-through SO (created from VS bytecode): execute the REAL bound VS on every vertex.
+        let mut vs_flat: Vec<Vec<[u32; 4]>> =
+            Vec::with_capacity(inst_prim_verts.len().saturating_mul(instances as usize));
+        for inst in 0..instances {
+            for &v in &inst_prim_verts {
+                vs_flat.push(run_vs_vertex(v, inst)?);
+            }
+        }
+        for s in 0..D3D11_SO_STREAM_COUNT as usize {
+            if stream_used[s] {
+                stream_vpp[s] = ia_vpp;
+                stream_verts[s] = vs_flat.clone();
+            }
+        }
+    }
+
+    // Write each active stream into its bound SO target buffer slot(s) with D3D11 atomic
+    // whole-primitive overflow semantics and full gap preservation (including Private buffers).
     for stream in 0..D3D11_SO_STREAM_COUNT as usize {
         if !stream_used[stream] {
             continue;
         }
+        let vpp = stream_vpp[stream];
+        let emitted_prims = if vpp == 0 { 0 } else { (stream_verts[stream].len() / vpp) as u64 };
+        summary.prims_needed[stream] = emitted_prims;
+
         let stream_slots: Vec<usize> = (0..D3D11_SO_BUFFER_SLOT_COUNT)
             .filter(|&slot| active_slots[slot] && slot_stream[slot] == stream)
             .collect();
         if stream_slots.is_empty() {
+            if emitted_prims > 0 {
+                summary.overflow[stream] = true;
+            }
+            continue;
+        }
+        if emitted_prims == 0 {
             continue;
         }
 
-        // Compute max complete primitives that fit across ALL bound target slots of this stream.
-        let mut prims_fit = total_prims;
+        let mut prims_fit = emitted_prims;
         for &slot in &stream_slots {
             let buf = st.so_targets[slot].res.as_ref().unwrap();
             let stride = so_layout.buffer_strides[slot] as u64;
             let cursor = buf.so_written_bytes.load(Ordering::Acquire) as u64;
             let cap = buf.kind.buffer_width() as u64;
-            let prim_bytes = (verts_per_prim as u64).saturating_mul(stride);
+            let prim_bytes = (vpp as u64).saturating_mul(stride);
             let fit = if prim_bytes == 0 { 0 } else { cap.saturating_sub(cursor) / prim_bytes };
             prims_fit = prims_fit.min(fit);
         }
 
-        let prims_to_write = prims_fit.min(total_prims) as usize;
+        let prims_to_write = prims_fit.min(emitted_prims) as usize;
         summary.prims_written[stream] = prims_to_write as u64;
-        summary.overflow[stream] = total_prims > prims_fit;
+        summary.overflow[stream] = emitted_prims > prims_fit;
         if prims_to_write == 0 {
             continue;
         }
 
-        let total_verts_to_write = prims_to_write * verts_per_prim;
+        let total_verts_to_write = prims_to_write * vpp;
         for &slot in &stream_slots {
             let buf = st.so_targets[slot].res.as_ref().unwrap();
             let stride = so_layout.buffer_strides[slot] as usize;
@@ -2913,91 +3286,40 @@ unsafe fn exec_stream_output_capture(
             let bytes_to_write = total_verts_to_write * stride;
             let mut staging = vec![0u8; bytes_to_write];
 
-            // If this slot contains gap entries, preserve existing target buffer bytes underneath.
             let slot_entries: Vec<&StreamOutputEntry> = so_layout
                 .entries
                 .iter()
                 .filter(|e| e.stream as usize == stream && e.output_slot as usize == slot)
                 .collect();
             let has_gaps = slot_entries.iter().any(|e| e.semantic_name.is_none());
-            let dst_backing = buf.current_backing();
             if has_gaps {
-                if let Some(existing) = dst_backing
-                    .mtl
-                    .shared_slice(dst_backing.offset.saturating_add(start_cursor as u64), bytes_to_write)
-                {
-                    let copy_n = existing.len().min(staging.len());
-                    staging[..copy_n].copy_from_slice(&existing[..copy_n]);
+                // Preserve existing target buffer bytes underneath gap regions (works for Private buffers too!).
+                let existing = read_gpu_buffer_slice(device, exec, buf, start_cursor as u64, bytes_to_write)?;
+                let copy_n = existing.len().min(staging.len());
+                staging[..copy_n].copy_from_slice(&existing[..copy_n]);
+            }
+
+            for (vi, v_regs) in stream_verts[stream].iter().take(total_verts_to_write).enumerate() {
+                let rec_base = vi * stride;
+                for entry in &slot_entries {
+                    if entry.semantic_name.is_none() || entry.output_register == u32::MAX {
+                        continue; // gap: leave existing bytes untouched
+                    }
+                    let dst_off = rec_base + entry.byte_offset as usize;
+                    let comp_start = entry.start_component as usize;
+                    let comp_count = entry.component_count as usize;
+                    let reg_val = v_regs.get(entry.output_register as usize).copied().unwrap_or([0; 4]);
+                    for c in 0..comp_count {
+                        let off = dst_off + c * 4;
+                        if off + 4 <= staging.len() {
+                            staging[off..off + 4]
+                                .copy_from_slice(&reg_val[comp_start + c].to_le_bytes());
+                        }
+                    }
                 }
             }
 
-            let mut out_vert_idx = 0usize;
-            'inst_loop: for inst in 0..instances {
-                for &vi in &inst_prim_verts {
-                    if out_vert_idx >= total_verts_to_write {
-                        break 'inst_loop;
-                    }
-                    let rec_base = out_vert_idx * stride;
-                    for entry in &slot_entries {
-                        let Some(ref sem_name) = entry.semantic_name else {
-                            continue; // gap: leave existing bytes untouched
-                        };
-                        let dst_off = rec_base + entry.byte_offset as usize;
-                        let comp_start = entry.start_component as usize;
-                        let comp_count = entry.component_count as usize;
-                        let mut comps = [0u32; 4];
-
-                        if let Some(ref il_elems) = resolved_il {
-                            if let Some(elem) = match_so_semantic(il_elems, sem_name, entry.semantic_index) {
-                                if let Some((ref vb_b, vb_w, vb_stride, vb_off)) = vb_backings[elem.input_slot] {
-                                    let idx = if elem.per_instance {
-                                        if elem.step_rate == 0 {
-                                            start_instance
-                                        } else {
-                                            start_instance.wrapping_add(inst / elem.step_rate)
-                                        }
-                                    } else {
-                                        vi
-                                    };
-                                    let rel = (vb_off as u64)
-                                        .saturating_add((idx as u64).saturating_mul(vb_stride as u64))
-                                        .saturating_add(elem.byte_offset as u64);
-                                    let elem_len = (d3d12_metal::format::info(elem.format).bytes.max(4) as usize)
-                                        .min((vb_w as u64).saturating_sub(rel) as usize);
-                                    if elem_len > 0 {
-                                        if let Some(s) = vb_b.mtl.shared_slice(vb_b.offset.saturating_add(rel), elem_len) {
-                                            comps = decode_vertex_attr(s, elem.format);
-                                        }
-                                    }
-                                }
-                            }
-                        } else if let Some((ref vb_b, vb_w, vb_stride, vb_off)) = vb_backings[0] {
-                            // No InputLayout bound: copy raw dwords directly from VB0 at `entry.byte_offset`.
-                            let rel = (vb_off as u64)
-                                .saturating_add((vi as u64).saturating_mul(vb_stride as u64))
-                                .saturating_add(entry.byte_offset as u64);
-                            let need = comp_count * 4;
-                            let avail = (vb_w as u64).saturating_sub(rel) as usize;
-                            if avail >= 4 {
-                                if let Some(s) = vb_b.mtl.shared_slice(vb_b.offset.saturating_add(rel), need.min(avail)) {
-                                    for c in 0..comp_count {
-                                        comps[comp_start + c] = rd_u32_le(s, c * 4);
-                                    }
-                                }
-                            }
-                        }
-
-                        for c in 0..comp_count {
-                            let off = dst_off + c * 4;
-                            if off + 4 <= staging.len() {
-                                staging[off..off + 4].copy_from_slice(&comps[comp_start + c].to_le_bytes());
-                            }
-                        }
-                    }
-                    out_vert_idx += 1;
-                }
-            }
-
+            let dst_backing = buf.current_backing();
             let (up, up_off, up_cpu) = exec.alloc_upload_slice(bytes_to_write, 16)?;
             std::ptr::copy_nonoverlapping(staging.as_ptr(), up_cpu, bytes_to_write);
             exec.cl.barrier();
@@ -3020,238 +3342,251 @@ unsafe fn exec_stream_output_capture(
     Ok(summary)
 }
 
-fn compute_viewport_area(st: &ContextState) -> u64 {
-    let Some(vp) = st.viewports.first() else {
-        return 0;
-    };
-    if vp.Width <= 0.0 || vp.Height <= 0.0 {
-        return 0;
-    }
-    let mut left = vp.TopLeftX;
-    let mut top = vp.TopLeftY;
-    let mut right = vp.TopLeftX + vp.Width;
-    let mut bottom = vp.TopLeftY + vp.Height;
-    if st.rast.as_ref().is_some_and(|r| r.scissor_enable) {
-        let Some(sc) = st.scissors.first() else {
-            return 0;
-        };
-        left = left.max(sc.left as f32);
-        top = top.max(sc.top as f32);
-        right = right.min(sc.right as f32);
-        bottom = bottom.min(sc.bottom as f32);
-    }
-    if right <= left || bottom <= top {
-        return 0;
-    }
-    ((right - left).ceil() as u64).saturating_mul((bottom - top).ceil() as u64)
+fn is_strip_topology(topology: u32) -> bool {
+    use d3d12_metal::topology::d3d;
+    matches!(
+        topology,
+        d3d::LINESTRIP | d3d::TRIANGLESTRIP | d3d::LINESTRIP_ADJ | d3d::TRIANGLESTRIP_ADJ
+    )
 }
 
-/// Scan a CPU-readable index buffer slice to compute `(non_cut_verts, prims_per_inst, unique_verts)`
-/// for one instance of an indexed draw.
-fn scan_index_buffer_stats(
-    ib_mtl: &MtlResource,
-    ib_base_offset: u64,
+/// Scan an already-snapshotted index buffer slice to compute exact `(non_cut_verts, prims_per_inst)`
+/// for an indexed strip draw. Never guesses `VSInvocations` (vertex-cache reuse is GPU-dependent).
+fn scan_indexed_strip_snapshot(
+    bytes: &[u8],
     ib_format: u32,
-    ib_buf_width: u32,
-    start_index: u32,
     count: u32,
     topology: u32,
-) -> Option<(u64, u64, u64)> {
+) -> (u64, u64) {
     let step = if ib_format == 42 { 4usize } else { 2usize };
-    let rel = (start_index as u64).saturating_mul(step as u64);
-    let avail = (ib_buf_width as u64).saturating_sub(rel) as usize;
-    let want = (count as usize).saturating_mul(step).min(avail);
-    let bytes = ib_mtl.cpu_bytes(ib_base_offset.saturating_add(rel), want)?;
     let cut_val = if ib_format == 42 { 0xFFFF_FFFFu32 } else { 0xFFFFu32 };
-
-    let mut non_cut_count = 0u64;
-    let mut unique = Vec::with_capacity((bytes.len() / step).min(4096));
-    for i in 0..(bytes.len() / step) {
+    let n_avail = (bytes.len() / step).min(count as usize);
+    let mut non_cut = 0u64;
+    for i in 0..n_avail {
         let idx = if ib_format == 42 {
-            rd_u32_le(&bytes, i * 4)
+            rd_u32_le(bytes, i * 4)
         } else {
-            rd_u16_le(&bytes, i * 2) as u32
+            rd_u16_le(bytes, i * 2) as u32
         };
         if idx != cut_val {
-            non_cut_count += 1;
-            unique.push(idx);
+            non_cut += 1;
         }
     }
-    unique.sort_unstable();
-    unique.dedup();
-    let (vpp, assembled) = assemble_so_primitives(topology, count, true, 0, 0, Some(&bytes), ib_format);
+    let (vpp, assembled) = assemble_so_primitives(topology, count, true, 0, 0, Some(bytes), ib_format, false);
     let prims = if vpp == 0 { 0 } else { (assembled.len() / vpp) as u64 };
-    Some((non_cut_count, prims, unique.len() as u64))
+    (non_cut, prims)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn accumulate_draw_pipeline_stats_full(
+/// Accumulate honestly-measurable IA/VS/GS/HS pipeline statistics for a draw call.
+///
+/// - Indexed strip topologies return early without guessing cut counts (callers with a
+///   GPU-captured IB snapshot resolve exact non-cut vertices/primitives separately).
+/// - Indexed draws leave `VSInvocations` unincremented because post-transform vertex cache
+///   reuse is GPU-dependent.
+/// - Tessellated draws (`has_hs`) increment `HSInvocations` per patch and leave `DSInvocations`
+///   and `GSInvocations` unincremented because tessellation factors are GPU-side.
+pub(super) fn accumulate_draw_pipeline_stats(
     stats: &mut D3D11_QUERY_DATA_PIPELINE_STATISTICS,
     topology: u32,
     count: u32,
     instances: u32,
     indexed: bool,
-    start_index: u32,
-    ib_info: Option<(&MtlResource, u64, u32, u32)>,
     gs_instances: Option<u32>,
-    so_prims_emitted: Option<u64>,
     has_hs: bool,
-    has_ds: bool,
-    ds_output_primitive: u32,
-    has_ps: bool,
-    rasterization_disabled: bool,
-    viewport_area: u64,
 ) {
-    use d3d12_metal::topology::d3d;
     if count == 0 || instances == 0 {
         return;
     }
-    let is_strip = matches!(
-        topology,
-        d3d::LINESTRIP | d3d::TRIANGLESTRIP | d3d::LINESTRIP_ADJ | d3d::TRIANGLESTRIP_ADJ
-    );
-    let (verts, prims, vs_inv) = if indexed {
-        if let Some((ib_mtl, ib_base, ib_fmt, ib_w)) = ib_info {
-            if let Some((v_per_inst, p_per_inst, unique_per_inst)) =
-                scan_index_buffer_stats(ib_mtl, ib_base, ib_fmt, ib_w, start_index, count, topology)
-            {
-                (
-                    v_per_inst.saturating_mul(instances as u64),
-                    p_per_inst.saturating_mul(instances as u64),
-                    unique_per_inst.saturating_mul(instances as u64),
-                )
-            } else if is_strip {
-                (0, 0, 0)
-            } else {
-                let v = (count as u64).saturating_mul(instances as u64);
-                let p = d3d11_primitives_per_instance(topology, count as u64).saturating_mul(instances as u64);
-                (v, p, v)
-            }
-        } else if is_strip {
-            (0, 0, 0)
-        } else {
-            let v = (count as u64).saturating_mul(instances as u64);
-            let p = d3d11_primitives_per_instance(topology, count as u64).saturating_mul(instances as u64);
-            (v, p, v)
-        }
-    } else {
-        let v = (count as u64).saturating_mul(instances as u64);
-        let p = d3d11_primitives_per_instance(topology, count as u64).saturating_mul(instances as u64);
-        (v, p, v)
-    };
-
+    if indexed && is_strip_topology(topology) {
+        return;
+    }
+    let verts = (count as u64).saturating_mul(instances as u64);
+    let prims = d3d11_primitives_per_instance(topology, count as u64)
+        .saturating_mul(instances as u64);
     stats.IAVertices = stats.IAVertices.saturating_add(verts);
     stats.IAPrimitives = stats.IAPrimitives.saturating_add(prims);
-    stats.VSInvocations = stats.VSInvocations.saturating_add(vs_inv);
-
-    let mut emitted_prims = prims;
+    if !indexed {
+        stats.VSInvocations = stats.VSInvocations.saturating_add(verts);
+    }
+    if let Some(gs_inst) = gs_instances {
+        if !has_hs {
+            stats.GSInvocations = stats
+                .GSInvocations
+                .saturating_add(prims.saturating_mul(gs_inst.max(1) as u64));
+        }
+    }
     if has_hs {
         stats.HSInvocations = stats.HSInvocations.saturating_add(prims);
     }
-    if has_ds {
-        // Minimum tessellated output vertices per patch based on DS output primitive domain.
-        let verts_per_patch: u64 = match ds_output_primitive {
-            1 => 1, // Point
-            2 => 2, // Line
-            _ => 3, // Triangle / Quad
-        };
-        stats.DSInvocations = stats
-            .DSInvocations
-            .saturating_add(prims.saturating_mul(verts_per_patch));
-        emitted_prims = prims;
-    }
-    if let Some(gs_inst) = gs_instances {
-        let gs_inv = emitted_prims.saturating_mul(gs_inst.max(1) as u64);
-        stats.GSInvocations = stats.GSInvocations.saturating_add(gs_inv);
-        let gs_out = so_prims_emitted.unwrap_or(gs_inv);
-        stats.GSPrimitives = stats.GSPrimitives.saturating_add(gs_out);
-        emitted_prims = gs_out;
-    }
+}
 
-    if !rasterization_disabled && emitted_prims > 0 {
-        stats.CInvocations = stats.CInvocations.saturating_add(emitted_prims);
-        if viewport_area > 0 {
-            stats.CPrimitives = stats.CPrimitives.saturating_add(emitted_prims);
-            if has_ps {
-                let ps_inv = match topology {
-                    d3d::POINTLIST => emitted_prims,
-                    d3d::LINELIST | d3d::LINESTRIP | d3d::LINELIST_ADJ | d3d::LINESTRIP_ADJ => {
-                        let edge = (viewport_area as f64).sqrt().ceil() as u64;
-                        emitted_prims.saturating_mul(edge.max(1)).min(viewport_area.saturating_mul(emitted_prims))
-                    }
-                    _ => viewport_area,
-                };
-                stats.PSInvocations = stats.PSInvocations.saturating_add(ps_inv);
-            }
+/// Accumulate additional strictly-exact counters that do not require guesswork:
+/// - `GSPrimitives`: ONLY when a real GS actually ran via Stream Output (`so_gs_emitted`).
+/// - `CInvocations`: exact emitted primitive count entering the clipper when rasterization is
+///   enabled and there is no unmeasured tessellation/non-SO GS amplification in between.
+/// - `CPrimitives` and `DSInvocations` remain honestly `0` (not exposed by Apple Silicon Metal 4).
+fn accumulate_draw_pipeline_stats_exact_post_ia(
+    stats: &mut D3D11_QUERY_DATA_PIPELINE_STATISTICS,
+    ia_prims: u64,
+    gs_instances: Option<u32>,
+    so_gs_emitted: Option<(u64, u64)>,
+    has_hs: bool,
+    rasterization_disabled: bool,
+) {
+    if let Some((all_gs_prims, rast_gs_prims)) = so_gs_emitted {
+        stats.GSPrimitives = stats.GSPrimitives.saturating_add(all_gs_prims);
+        if !rasterization_disabled {
+            stats.CInvocations = stats.CInvocations.saturating_add(rast_gs_prims);
         }
+    } else if !rasterization_disabled && !has_hs && gs_instances.is_none() {
+        stats.CInvocations = stats.CInvocations.saturating_add(ia_prims);
     }
 }
 
-fn resolve_pending_indirect_stats(rt: &mut QueryRuntime) {
+fn current_rt_sample_count(st: &ContextState) -> u32 {
+    for slot in &st.rtvs {
+        if let Some(ref rtv) = slot.rtv {
+            return rtv.resource.kind.sample_count().max(1);
+        }
+    }
+    if let Some(ref dsv) = st.dsv {
+        return dsv.resource.kind.sample_count().max(1);
+    }
+    1
+}
+
+unsafe fn resolve_pending_pipeline_stats(rt: &mut QueryRuntime) {
     let pending = std::mem::take(&mut rt.pending_indirect_stats);
     for item in pending {
         match item {
             PendingIndirectStat::Draw {
-                args,
-                byte_offset,
+                args_snap,
                 indexed,
                 topology,
                 gs_instances,
                 has_hs,
-                has_ds,
-                ds_output_primitive,
-                has_ps,
                 rasterization_disabled,
-                viewport_area,
-                ib,
+                ib_snap,
             } => {
                 let need = if indexed { 20usize } else { 16usize };
-                let Some(bytes) = args.cpu_bytes(byte_offset, need) else {
-                    log::debug!(
-                        target: "d3d",
-                        "d3d11 PIPELINE_STATISTICS: indirect draw args buffer not CPU-readable at +{byte_offset}"
-                    );
-                    continue;
-                };
-                if bytes.len() < need {
+                let Some(ptr) = args_snap.cpu_ptr() else { continue };
+                let bytes = std::slice::from_raw_parts(ptr, need);
+                let count = rd_u32_le(bytes, 0);
+                let instances = rd_u32_le(bytes, 4);
+                let start_index = if indexed { rd_u32_le(bytes, 8) } else { 0 };
+                if count == 0 || instances == 0 {
                     continue;
                 }
-                let count = rd_u32_le(&bytes, 0);
-                let instances = rd_u32_le(&bytes, 4);
-                let start_index = if indexed { rd_u32_le(&bytes, 8) } else { 0 };
-                let ib_ref = ib.as_ref().map(|(m, off, fmt, w)| (m.as_ref(), *off, *fmt, *w));
-                accumulate_draw_pipeline_stats_full(
+                if indexed && is_strip_topology(topology) {
+                    if let Some((ref ib_rb, ib_base_off, ib_fmt, ib_len)) = ib_snap {
+                        if let Some(ib_ptr) = ib_rb.cpu_ptr() {
+                            let step = if ib_fmt == 42 { 4usize } else { 2usize };
+                            let slice_start = (ib_base_off as usize)
+                                .saturating_add((start_index as usize).saturating_mul(step));
+                            if slice_start < ib_len as usize {
+                                let ib_all = std::slice::from_raw_parts(ib_ptr, ib_len as usize);
+                                let (v_per_inst, p_per_inst) = scan_indexed_strip_snapshot(
+                                    &ib_all[slice_start..],
+                                    ib_fmt,
+                                    count,
+                                    topology,
+                                );
+                                let verts = v_per_inst.saturating_mul(instances as u64);
+                                let prims = p_per_inst.saturating_mul(instances as u64);
+                                rt.pipeline_stats.IAVertices = rt.pipeline_stats.IAVertices.saturating_add(verts);
+                                rt.pipeline_stats.IAPrimitives = rt.pipeline_stats.IAPrimitives.saturating_add(prims);
+                                if let Some(gs_inst) = gs_instances {
+                                    if !has_hs {
+                                        rt.pipeline_stats.GSInvocations = rt
+                                            .pipeline_stats
+                                            .GSInvocations
+                                            .saturating_add(prims.saturating_mul(gs_inst.max(1) as u64));
+                                    }
+                                }
+                                if has_hs {
+                                    rt.pipeline_stats.HSInvocations = rt.pipeline_stats.HSInvocations.saturating_add(prims);
+                                }
+                                accumulate_draw_pipeline_stats_exact_post_ia(
+                                    &mut rt.pipeline_stats,
+                                    prims,
+                                    gs_instances,
+                                    None,
+                                    has_hs,
+                                    rasterization_disabled,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    accumulate_draw_pipeline_stats(
+                        &mut rt.pipeline_stats,
+                        topology,
+                        count,
+                        instances,
+                        indexed,
+                        gs_instances,
+                        has_hs,
+                    );
+                    let prims = d3d11_primitives_per_instance(topology, count as u64)
+                        .saturating_mul(instances as u64);
+                    accumulate_draw_pipeline_stats_exact_post_ia(
+                        &mut rt.pipeline_stats,
+                        prims,
+                        gs_instances,
+                        None,
+                        has_hs,
+                        rasterization_disabled,
+                    );
+                }
+            }
+            PendingIndirectStat::IndexedStrip {
+                ib_snap,
+                ib_format,
+                count,
+                instances,
+                topology,
+                gs_instances,
+                has_hs,
+                rasterization_disabled,
+            } => {
+                if count == 0 || instances == 0 {
+                    continue;
+                }
+                let step = if ib_format == 42 { 4usize } else { 2usize };
+                let need = (count as usize).saturating_mul(step);
+                let Some(ptr) = ib_snap.cpu_ptr() else { continue };
+                let bytes = std::slice::from_raw_parts(ptr, need.min(ib_snap.desc.Width as usize));
+                let (v_per_inst, p_per_inst) = scan_indexed_strip_snapshot(bytes, ib_format, count, topology);
+                let verts = v_per_inst.saturating_mul(instances as u64);
+                let prims = p_per_inst.saturating_mul(instances as u64);
+                rt.pipeline_stats.IAVertices = rt.pipeline_stats.IAVertices.saturating_add(verts);
+                rt.pipeline_stats.IAPrimitives = rt.pipeline_stats.IAPrimitives.saturating_add(prims);
+                if let Some(gs_inst) = gs_instances {
+                    if !has_hs {
+                        rt.pipeline_stats.GSInvocations = rt
+                            .pipeline_stats
+                            .GSInvocations
+                            .saturating_add(prims.saturating_mul(gs_inst.max(1) as u64));
+                    }
+                }
+                if has_hs {
+                    rt.pipeline_stats.HSInvocations = rt.pipeline_stats.HSInvocations.saturating_add(prims);
+                }
+                accumulate_draw_pipeline_stats_exact_post_ia(
                     &mut rt.pipeline_stats,
-                    topology,
-                    count,
-                    instances,
-                    indexed,
-                    start_index,
-                    ib_ref,
+                    prims,
                     gs_instances,
                     None,
                     has_hs,
-                    has_ds,
-                    ds_output_primitive,
-                    has_ps,
                     rasterization_disabled,
-                    viewport_area,
                 );
             }
-            PendingIndirectStat::Dispatch { args, byte_offset, threadgroup } => {
-                let Some(bytes) = args.cpu_bytes(byte_offset, 12) else {
-                    log::debug!(
-                        target: "d3d",
-                        "d3d11 PIPELINE_STATISTICS: DispatchIndirect args buffer not CPU-readable at +{byte_offset}"
-                    );
-                    continue;
-                };
-                if bytes.len() < 12 {
-                    continue;
-                }
-                let gx = rd_u32_le(&bytes, 0) as u64;
-                let gy = rd_u32_le(&bytes, 4) as u64;
-                let gz = rd_u32_le(&bytes, 8) as u64;
+            PendingIndirectStat::Dispatch { args_snap, threadgroup } => {
+                let Some(ptr) = args_snap.cpu_ptr() else { continue };
+                let bytes = std::slice::from_raw_parts(ptr, 12);
+                let gx = rd_u32_le(bytes, 0) as u64;
+                let gy = rd_u32_le(bytes, 4) as u64;
+                let gz = rd_u32_le(bytes, 8) as u64;
                 let threads = gx
                     .saturating_mul(gy)
                     .saturating_mul(gz)
@@ -3259,6 +3594,16 @@ fn resolve_pending_indirect_stats(rt: &mut QueryRuntime) {
                     .saturating_mul(threadgroup[1].max(1) as u64)
                     .saturating_mul(threadgroup[2].max(1) as u64);
                 rt.pipeline_stats.CSInvocations = rt.pipeline_stats.CSInvocations.saturating_add(threads);
+            }
+        }
+    }
+
+    if let Some((rb, sample_counts)) = rt.ps_vis_readback.take() {
+        if let Some(ptr) = rb.cpu_ptr() {
+            for (i, sc) in sample_counts.into_iter().enumerate() {
+                let samples = std::ptr::read_unaligned((ptr as *const u64).add(i));
+                rt.pipeline_stats.PSInvocations =
+                    rt.pipeline_stats.PSInvocations.saturating_add(samples / (sc.max(1) as u64));
             }
         }
     }
@@ -3313,80 +3658,123 @@ unsafe fn exec_draw(
         None
     };
 
-    if !rasterization_disabled {
-        prepare_gfx_draw(device, exec, st, live_state, indexed_start.is_some(), None)?;
-        if let Some(start_index) = indexed_start {
-            exec.cl.draw_indexed(count, instances, start_index, base_vertex, start_instance)?;
-        } else {
-            exec.cl.draw(count, instances, start_vertex, start_instance)?;
-        }
-        exec.has_work = true;
-    }
+    // Real GS instance count read directly from the bound GS bytecode metadata (never stale PSO).
+    let gs_instances = st
+        .gs
+        .as_ref()
+        .filter(|g| !g.stream_output.as_ref().is_some_and(|so| so.is_passthrough))
+        .map(|g| g.gs_meta.instance_count.max(1));
 
-    if !exec.active_pipeline_stats.is_empty() {
-        let is_real_gs = st
-            .gs
-            .as_ref()
-            .is_some_and(|g| !g.stream_output.as_ref().is_some_and(|so| so.is_passthrough));
-        let gs_instances = if is_real_gs {
-            exec.cl
-                .gfx
-                .pso
-                .as_ref()
-                .and_then(|p| {
-                    p.gs_emu
-                        .as_ref()
-                        .map(|g| g.instance_count.max(1))
-                        .or_else(|| p.tess_emu.as_ref().filter(|t| t.gs.is_some()).map(|t| t.gs_instance_count.max(1)))
-                })
-                .or(Some(1))
+    // For indexed strip draws inside an active PIPELINE_STATISTICS query, capture the exact IB
+    // slice on the GPU command stream BEFORE the draw so prior unflushed GPU writes are ordered
+    // and subsequent buffer overwrites before GetData cannot race.
+    let strip_ib_snap = if !exec.active_pipeline_stats.is_empty()
+        && indexed_start.is_some()
+        && is_strip_topology(st.topology)
+    {
+        if let Some(ref ib) = st.ib {
+            let step = if st.ib_format == 42 { 4u64 } else { 2u64 };
+            let b = ib.current_backing();
+            let rel_off = (st.ib_offset as u64)
+                .saturating_add((indexed_start.unwrap_or(0) as u64).saturating_mul(step));
+            let avail = (ib.kind.buffer_width() as u64).saturating_sub(rel_off);
+            let want = (count as u64).saturating_mul(step).min(avail);
+            if want > 0 {
+                snapshot_gpu_buffer_async(exec, &b.mtl, b.offset.saturating_add(rel_off), want, "d3d11 strip ib snap")
+                    .ok()
+            } else {
+                None
+            }
         } else {
             None
-        };
-        let ds_output_primitive = exec
-            .cl
-            .gfx
-            .pso
-            .as_ref()
-            .and_then(|p| p.tess_emu.as_ref())
-            .map_or(3, |t| t.output_primitive);
-        let so_prims_emitted = so_summary.as_ref().map(|s| s.prims_needed.iter().sum::<u64>());
-        let viewport_area = compute_viewport_area(st);
-        let ib_backing = if indexed_start.is_some() {
-            st.ib.as_ref().map(|ib| {
-                if (ib.last_gpu_state.load(Ordering::Acquire) & gpu_state::WRITE_MASK) != 0 {
-                    let last = device.queue.last_submitted();
-                    if device.queue.timeline.completed() < last {
-                        device.queue.timeline.wait_cpu(last, u64::MAX);
-                    }
-                }
-                (ib.current_backing(), ib.kind.buffer_width())
+        }
+    } else {
+        None
+    };
+
+    if !rasterization_disabled {
+        prepare_gfx_draw(device, exec, st, live_state, indexed_start.is_some(), None)?;
+        // Measure real hardware PS passing-sample count via Apple Silicon MTLVisibilityResultMode::Counting
+        // whenever a PIPELINE_STATISTICS query is active, PS is bound, and no user occlusion query is active.
+        let ps_vis = if !exec.active_pipeline_stats.is_empty()
+            && st.ps.is_some()
+            && exec.active_user_occlusions.is_empty()
+        {
+            exec.alloc_ps_vis_slot().and_then(|(heap, slot)| {
+                exec.cl.begin_occlusion(&heap, slot, false).ok()?;
+                exec.keep(heap.clone());
+                Some((heap, slot, current_rt_sample_count(st)))
             })
         } else {
             None
         };
-        let ib_info = ib_backing
-            .as_ref()
-            .map(|(b, w)| (b.mtl.as_ref(), b.offset.saturating_add(st.ib_offset as u64), st.ib_format, *w));
-        for q in &exec.active_pipeline_stats {
-            let mut rt = q.rt.lock().unwrap();
-            accumulate_draw_pipeline_stats_full(
-                &mut rt.pipeline_stats,
-                st.topology,
+        let draw_res = if let Some(start_index) = indexed_start {
+            exec.cl.draw_indexed(count, instances, start_index, base_vertex, start_instance)
+        } else {
+            exec.cl.draw(count, instances, start_vertex, start_instance)
+        };
+        if let Some((heap, slot, sample_count)) = ps_vis {
+            let _ = exec.cl.end_occlusion(&heap, slot);
+            if draw_res.is_ok() {
+                for q in &exec.active_pipeline_stats {
+                    q.rt.lock().unwrap().pending_ps_vis.push((heap.clone(), slot, sample_count));
+                }
+            }
+        }
+        draw_res?;
+        exec.has_work = true;
+    }
+
+    if !exec.active_pipeline_stats.is_empty() {
+        let so_gs_emitted = so_summary.as_ref().and_then(|s| s.real_gs_emitted);
+        let indexed = indexed_start.is_some();
+        if let Some(ib_snap) = strip_ib_snap {
+            let pending = PendingIndirectStat::IndexedStrip {
+                ib_snap,
+                ib_format: st.ib_format,
                 count,
                 instances,
-                indexed_start.is_some(),
-                indexed_start.unwrap_or(0),
-                ib_info,
+                topology: st.topology,
                 gs_instances,
-                so_prims_emitted,
-                st.hs.is_some(),
-                st.ds.is_some(),
-                ds_output_primitive,
-                st.ps.is_some(),
+                has_hs: st.hs.is_some(),
                 rasterization_disabled,
-                viewport_area,
-            );
+            };
+            for q in &exec.active_pipeline_stats {
+                let mut rt = q.rt.lock().unwrap();
+                rt.pending_indirect_stats.push(pending.clone());
+                if let Some((all_gs, rast_gs)) = so_gs_emitted {
+                    rt.pipeline_stats.GSPrimitives = rt.pipeline_stats.GSPrimitives.saturating_add(all_gs);
+                    if !rasterization_disabled {
+                        rt.pipeline_stats.CInvocations = rt.pipeline_stats.CInvocations.saturating_add(rast_gs);
+                    }
+                }
+            }
+        } else {
+            let prims = if indexed && is_strip_topology(st.topology) {
+                0
+            } else {
+                d3d11_primitives_per_instance(st.topology, count as u64).saturating_mul(instances as u64)
+            };
+            for q in &exec.active_pipeline_stats {
+                let mut rt = q.rt.lock().unwrap();
+                accumulate_draw_pipeline_stats(
+                    &mut rt.pipeline_stats,
+                    st.topology,
+                    count,
+                    instances,
+                    indexed,
+                    gs_instances,
+                    st.hs.is_some(),
+                );
+                accumulate_draw_pipeline_stats_exact_post_ia(
+                    &mut rt.pipeline_stats,
+                    prims,
+                    gs_instances,
+                    so_gs_emitted,
+                    st.hs.is_some(),
+                    rasterization_disabled,
+                );
+            }
         }
     }
     exec.frame_stats.draws += 1;
@@ -3440,34 +3828,79 @@ unsafe fn exec_draw_indirect(
         ));
     }
 
-    // If an SO-enabled GS is bound, resolve the indirect arguments on CPU after syncing
-    // and route through `exec_draw` so Stream Output capture and rasterizer suppression apply.
+    // If an SO-enabled GS is bound, read indirect arguments (handling StorageModePrivate via
+    // GPU staging copy) and route through `exec_draw`. NEVER fall through to rasterization when
+    // `D3D11_SO_NO_RASTERIZED_STREAM` is active!
     if st.gs.as_ref().is_some_and(|g| g.stream_output.is_some()) {
-        if exec.has_work {
-            exec.flush();
+        let bytes = read_gpu_buffer_slice(device, exec, args, off, arg_size as usize)?;
+        if bytes.len() < arg_size as usize {
+            return Err("indirect draw args readback truncated".into());
         }
-        let last = device.queue.last_submitted();
-        if device.queue.timeline.completed() < last {
-            device.queue.timeline.wait_cpu(last, u64::MAX);
-        }
-        exec.ensure_open()?;
-        if let Some(bytes) = arg_b.mtl.cpu_bytes(arg_b.offset + off, arg_size as usize) {
-            if bytes.len() >= arg_size as usize {
-                let count = rd_u32_le(&bytes, 0);
-                let instances = rd_u32_le(&bytes, 4);
-                return if indexed {
-                    let start_index = rd_u32_le(&bytes, 8);
-                    let base_vertex = rd_u32_le(&bytes, 12) as i32;
-                    let start_instance = rd_u32_le(&bytes, 16);
-                    exec_draw(device, exec, st, live_state, Some(start_index), count, instances, 0, base_vertex, start_instance)
-                } else {
-                    let start_vertex = rd_u32_le(&bytes, 8);
-                    let start_instance = rd_u32_le(&bytes, 12);
-                    exec_draw(device, exec, st, live_state, None, count, instances, start_vertex, 0, start_instance)
-                };
-            }
-        }
+        let count = rd_u32_le(&bytes, 0);
+        let instances = rd_u32_le(&bytes, 4);
+        return if indexed {
+            let start_index = rd_u32_le(&bytes, 8);
+            let base_vertex = rd_u32_le(&bytes, 12) as i32;
+            let start_instance = rd_u32_le(&bytes, 16);
+            exec_draw(device, exec, st, live_state, Some(start_index), count, instances, 0, base_vertex, start_instance)
+        } else {
+            let start_vertex = rd_u32_le(&bytes, 8);
+            let start_instance = rd_u32_le(&bytes, 12);
+            exec_draw(device, exec, st, live_state, None, count, instances, start_vertex, 0, start_instance)
+        };
     }
+
+    // Capture indirect-args (and IB for strip topologies) into immutable per-draw READBACK
+    // snapshot buffers ON THE GPU COMMAND STREAM BEFORE issuing the draw so subsequent overwrites
+    // of the app's buffer before `GetData` cannot race.
+    let pending_stat = if !exec.active_pipeline_stats.is_empty() {
+        let args_snap = snapshot_gpu_buffer_async(
+            exec,
+            &arg_b.mtl,
+            arg_b.offset.saturating_add(off),
+            arg_size,
+            "d3d11 draw_indirect args snap",
+        )?;
+        let ib_snap = if indexed && is_strip_topology(st.topology) {
+            if let Some(ref ib) = st.ib {
+                let ib_b = ib.current_backing();
+                let ib_w = ib.kind.buffer_width();
+                if ib_w > 0 {
+                    snapshot_gpu_buffer_async(
+                        exec,
+                        &ib_b.mtl,
+                        ib_b.offset,
+                        ib_w as u64,
+                        "d3d11 draw_indirect strip ib snap",
+                    )
+                    .ok()
+                    .map(|snap| (snap, st.ib_offset, st.ib_format, ib_w))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let gs_instances = st
+            .gs
+            .as_ref()
+            .filter(|g| !g.stream_output.as_ref().is_some_and(|so| so.is_passthrough))
+            .map(|g| g.gs_meta.instance_count.max(1));
+        Some(PendingIndirectStat::Draw {
+            args_snap,
+            indexed,
+            topology: st.topology,
+            gs_instances,
+            has_hs: st.hs.is_some(),
+            rasterization_disabled: false,
+            ib_snap,
+        })
+    } else {
+        None
+    };
 
     arg_b.mtl.register_ptr();
     prepare_gfx_draw(device, exec, st, live_state, indexed, Some((args, &arg_b.mtl)))?;
@@ -3479,64 +3912,31 @@ unsafe fn exec_draw_indirect(
         vb_offsets: Vec::new(),
         ib_offset: None,
     };
-    exec.cl.execute_indirect(&layout, 1, arg_b.mtl.gpu_va + arg_b.offset + off, None, None)?;
+    let ps_vis = if !exec.active_pipeline_stats.is_empty()
+        && st.ps.is_some()
+        && exec.active_user_occlusions.is_empty()
+    {
+        exec.alloc_ps_vis_slot().and_then(|(heap, slot)| {
+            exec.cl.begin_occlusion(&heap, slot, false).ok()?;
+            exec.keep(heap.clone());
+            Some((heap, slot, current_rt_sample_count(st)))
+        })
+    } else {
+        None
+    };
+    let exec_res = exec.cl.execute_indirect(&layout, 1, arg_b.mtl.gpu_va + arg_b.offset + off, None, None);
+    if let Some((heap, slot, sample_count)) = ps_vis {
+        let _ = exec.cl.end_occlusion(&heap, slot);
+        if exec_res.is_ok() {
+            for q in &exec.active_pipeline_stats {
+                q.rt.lock().unwrap().pending_ps_vis.push((heap.clone(), slot, sample_count));
+            }
+        }
+    }
+    exec_res?;
     exec.keep_mtl(&arg_b.mtl);
 
-    if !exec.active_pipeline_stats.is_empty() {
-        let is_real_gs = st
-            .gs
-            .as_ref()
-            .is_some_and(|g| !g.stream_output.as_ref().is_some_and(|so| so.is_passthrough));
-        let gs_instances = if is_real_gs {
-            exec.cl
-                .gfx
-                .pso
-                .as_ref()
-                .and_then(|p| {
-                    p.gs_emu
-                        .as_ref()
-                        .map(|g| g.instance_count.max(1))
-                        .or_else(|| p.tess_emu.as_ref().filter(|t| t.gs.is_some()).map(|t| t.gs_instance_count.max(1)))
-                })
-                .or(Some(1))
-        } else {
-            None
-        };
-        let ds_output_primitive = exec
-            .cl
-            .gfx
-            .pso
-            .as_ref()
-            .and_then(|p| p.tess_emu.as_ref())
-            .map_or(3, |t| t.output_primitive);
-        let viewport_area = compute_viewport_area(st);
-        let ib = if indexed {
-            st.ib.as_ref().map(|ib_res| {
-                let b = ib_res.current_backing();
-                (
-                    b.mtl,
-                    b.offset.saturating_add(st.ib_offset as u64),
-                    st.ib_format,
-                    ib_res.kind.buffer_width(),
-                )
-            })
-        } else {
-            None
-        };
-        let pending = PendingIndirectStat::Draw {
-            args: arg_b.mtl.clone(),
-            byte_offset: arg_b.offset.saturating_add(off),
-            indexed,
-            topology: st.topology,
-            gs_instances,
-            has_hs: st.hs.is_some(),
-            has_ds: st.ds.is_some(),
-            ds_output_primitive,
-            has_ps: st.ps.is_some(),
-            rasterization_disabled: false,
-            viewport_area,
-            ib,
-        };
+    if let Some(pending) = pending_stat {
         for q in &exec.active_pipeline_stats {
             q.rt.lock().unwrap().pending_indirect_stats.push(pending.clone());
         }
@@ -3556,7 +3956,8 @@ unsafe fn prepare_compute_dispatch(
     let Some(cs) = &st.cs else {
         return Err("no compute shader bound".into());
     };
-    let cached = cs.pipeline()?;
+    let cs_ci = stage_class_instances_inner(&st.cs_class_instances);
+    let cached = cs.pipeline_for_instances(&cs_ci)?;
     let usage = cached.usage;
 
     exec.ensure_res_space(usage.res_table_len)?;
@@ -3655,6 +4056,21 @@ unsafe fn exec_dispatch_indirect(
     }
     arg_b.mtl.register_ptr();
     let cached = prepare_compute_dispatch(device, exec, st, live_state)?;
+    let pending_stat = if !exec.active_pipeline_stats.is_empty() {
+        let args_snap = snapshot_gpu_buffer_async(
+            exec,
+            &arg_b.mtl,
+            arg_b.offset.saturating_add(off),
+            12,
+            "d3d11 dispatch_indirect args snap",
+        )?;
+        Some(PendingIndirectStat::Dispatch {
+            args_snap,
+            threadgroup: cached.pso.threadgroup,
+        })
+    } else {
+        None
+    };
     let layout = IndirectLayout {
         stride: 12,
         work: Work::Dispatch,
@@ -3675,12 +4091,7 @@ unsafe fn exec_dispatch_indirect(
         }
     }
     exec.keep_mtl(&arg_b.mtl);
-    if !exec.active_pipeline_stats.is_empty() {
-        let pending = PendingIndirectStat::Dispatch {
-            args: arg_b.mtl.clone(),
-            byte_offset: arg_b.offset.saturating_add(off),
-            threadgroup: cached.pso.threadgroup,
-        };
+    if let Some(pending) = pending_stat {
         for q in &exec.active_pipeline_stats {
             q.rt.lock().unwrap().pending_indirect_stats.push(pending.clone());
         }
@@ -4277,21 +4688,27 @@ unsafe fn set_class_instances(
     shader_is_null: bool,
     ci: *const *mut c_void,
     nci: u32,
-) {
+) -> bool {
     if shader_is_null || ci.is_null() || nci == 0 {
+        let changed = !slots.is_empty();
         slots.clear();
-        return;
+        return changed;
     }
     let count = (nci as usize).min(D3D11_SHADER_MAX_INTERFACES);
+    let mut changed = slots.len() != count;
     let mut next = Vec::with_capacity(count);
     for i in 0..count {
         let p = std::ptr::read_unaligned(ci.add(i));
+        if !changed && slots[i].com.as_ptr() != p {
+            changed = true;
+        }
         next.push(ClassInstanceSlot {
             com: ComRef::from_borrowed(p),
             inner: class_instance_from_ptr(p),
         });
     }
     *slots = next;
+    changed
 }
 
 unsafe fn get_class_instances(
@@ -4324,7 +4741,9 @@ unsafe extern "win64" fn vs_set_shader(this: PCtx, shader: *mut c_void, ci: *con
         st.vs = vs_from_ptr(shader);
         st.pso_dirty = true;
     }
-    set_class_instances(&mut st.vs_class_instances, shader.is_null(), ci, nci);
+    if set_class_instances(&mut st.vs_class_instances, shader.is_null(), ci, nci) {
+        st.pso_dirty = true;
+    }
 }
 unsafe extern "win64" fn ps_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
@@ -4333,7 +4752,9 @@ unsafe extern "win64" fn ps_set_shader(this: PCtx, shader: *mut c_void, ci: *con
         st.ps = ps_from_ptr(shader);
         st.pso_dirty = true;
     }
-    set_class_instances(&mut st.ps_class_instances, shader.is_null(), ci, nci);
+    if set_class_instances(&mut st.ps_class_instances, shader.is_null(), ci, nci) {
+        st.pso_dirty = true;
+    }
 }
 unsafe extern "win64" fn cs_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
@@ -4341,7 +4762,7 @@ unsafe extern "win64" fn cs_set_shader(this: PCtx, shader: *mut c_void, ci: *con
         st.cs_com = ComRef::from_borrowed(shader);
         st.cs = cs_from_ptr(shader);
     }
-    set_class_instances(&mut st.cs_class_instances, shader.is_null(), ci, nci);
+    let _ = set_class_instances(&mut st.cs_class_instances, shader.is_null(), ci, nci);
 }
 unsafe extern "win64" fn gs_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
@@ -4350,7 +4771,9 @@ unsafe extern "win64" fn gs_set_shader(this: PCtx, shader: *mut c_void, ci: *con
         st.gs = gs_from_ptr(shader);
         st.pso_dirty = true;
     }
-    set_class_instances(&mut st.gs_class_instances, shader.is_null(), ci, nci);
+    if set_class_instances(&mut st.gs_class_instances, shader.is_null(), ci, nci) {
+        st.pso_dirty = true;
+    }
 }
 unsafe extern "win64" fn hs_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
@@ -4359,7 +4782,9 @@ unsafe extern "win64" fn hs_set_shader(this: PCtx, shader: *mut c_void, ci: *con
         st.hs = hs_from_ptr(shader);
         st.pso_dirty = true;
     }
-    set_class_instances(&mut st.hs_class_instances, shader.is_null(), ci, nci);
+    if set_class_instances(&mut st.hs_class_instances, shader.is_null(), ci, nci) {
+        st.pso_dirty = true;
+    }
 }
 unsafe extern "win64" fn ds_set_shader(this: PCtx, shader: *mut c_void, ci: *const *mut c_void, nci: u32) {
     let mut st = Obj::get(this).state.lock().unwrap();
@@ -4368,7 +4793,9 @@ unsafe extern "win64" fn ds_set_shader(this: PCtx, shader: *mut c_void, ci: *con
         st.ds = domain_shader_from_ptr(shader);
         st.pso_dirty = true;
     }
-    set_class_instances(&mut st.ds_class_instances, shader.is_null(), ci, nci);
+    if set_class_instances(&mut st.ds_class_instances, shader.is_null(), ci, nci) {
+        st.pso_dirty = true;
+    }
 }
 
 unsafe extern "win64" fn vs_get_shader(this: PCtx, out: *mut *mut c_void, ci: *mut *mut c_void, nci: *mut u32) {
@@ -5667,12 +6094,12 @@ unsafe extern "win64" fn get_data(
             }
             query_kind::PIPELINE_STATISTICS => {
                 let mut rt = q.rt.lock().unwrap();
-                resolve_pending_indirect_stats(&mut rt);
+                resolve_pending_pipeline_stats(&mut rt);
                 let stats = rt.pipeline_stats;
                 drop(rt);
                 log::debug!(
                     target: "d3d",
-                    "d3d11 GetData(PIPELINE_STATISTICS): IA={}/{} VS={} GS={}/{} C={}/{} PS={} HS={} DS={} CS={} (hardware clipper/PS/DS counters derived from tracked draw/viewport state)",
+                    "d3d11 GetData(PIPELINE_STATISTICS): IA={}/{} VS={} GS={}/{} C={}/{} PS={} HS={} DS={} CS={} (CPrimitives/DS/non-SO GSPrimitives/indexed-VS remain 0: no MTLCommonCounterSetStatistic on Apple Silicon)",
                     stats.IAVertices,
                     stats.IAPrimitives,
                     stats.VSInvocations,
@@ -5932,43 +6359,4 @@ pub(crate) fn plain_fns() -> &'static [usize] {
             discard_view1 as *const () as usize,
         ]
     })
-}
-
-#[cfg(test)]
-pub(super) fn accumulate_draw_pipeline_stats(
-    stats: &mut D3D11_QUERY_DATA_PIPELINE_STATISTICS,
-    topology: u32,
-    count: u32,
-    instances: u32,
-    indexed: bool,
-    gs_instances: Option<u32>,
-    has_hs: bool,
-) {
-    use d3d12_metal::topology::d3d;
-    if indexed
-        && matches!(
-            topology,
-            d3d::LINESTRIP | d3d::TRIANGLESTRIP | d3d::LINESTRIP_ADJ | d3d::TRIANGLESTRIP_ADJ
-        )
-    {
-        return;
-    }
-    let verts = (count as u64).saturating_mul(instances as u64);
-    let prims = d3d11_primitives_per_instance(topology, count as u64)
-        .saturating_mul(instances as u64);
-    stats.IAVertices = stats.IAVertices.saturating_add(verts);
-    stats.IAPrimitives = stats.IAPrimitives.saturating_add(prims);
-    if !indexed {
-        stats.VSInvocations = stats.VSInvocations.saturating_add(verts);
-    }
-    if let Some(gs_inst) = gs_instances {
-        if !has_hs {
-            stats.GSInvocations = stats
-                .GSInvocations
-                .saturating_add(prims.saturating_mul(gs_inst.max(1) as u64));
-        }
-    }
-    if has_hs {
-        stats.HSInvocations = stats.HSInvocations.saturating_add(prims);
-    }
 }
