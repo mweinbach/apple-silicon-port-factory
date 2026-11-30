@@ -686,8 +686,60 @@ struct SinkWriterObj {
     vtbl: *const usize,
     refs: AtomicU32,
     tearing_down: std::sync::atomic::AtomicBool,
+    io_owner: std::sync::atomic::AtomicU64,
     state: Mutex<WriterState>,
     io: Mutex<WriterIo>,
+}
+
+fn current_io_tid() -> u64 {
+    static NEXT_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    thread_local! {
+        static THIS_TID: u64 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+    }
+    THIS_TID.with(|&id| id)
+}
+
+/// Guard over `SinkWriterObj::io` that records the owning thread ID so synchronous reentrant
+/// I/O calls from a guest `IMFByteStream::{Write,Seek,Flush}` callback return
+/// `MF_E_INVALIDREQUEST` immediately instead of deadlocking on the non-reentrant mutex.
+struct IoLockGuard<'a> {
+    guard: std::sync::MutexGuard<'a, WriterIo>,
+    owner: &'a std::sync::atomic::AtomicU64,
+}
+
+impl std::ops::Deref for IoLockGuard<'_> {
+    type Target = WriterIo;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for IoLockGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for IoLockGuard<'_> {
+    fn drop(&mut self) {
+        // Clear `owner` BEFORE Rust drops `self.guard` so no waiting thread observes a stale ID.
+        self.owner.store(0, Ordering::Release);
+    }
+}
+
+impl SinkWriterObj {
+    fn lock_io(&self) -> Result<IoLockGuard<'_>, HRESULT> {
+        let tid = current_io_tid();
+        if self.io_owner.load(Ordering::Acquire) == tid {
+            return Err(MF_E_INVALIDREQUEST);
+        }
+        let guard = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        self.io_owner.store(tid, Ordering::Release);
+        Ok(IoLockGuard {
+            guard,
+            owner: &self.io_owner,
+        })
+    }
 }
 
 impl Drop for SinkWriterObj {
@@ -1112,19 +1164,22 @@ fn update_stream_processed_stats(
 }
 
 fn finalize_inner(obj: &SinkWriterObj) -> HRESULT {
-    let (stream_count, cb_handle) = {
-        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.started || st.finalized {
-            return MF_E_INVALIDREQUEST;
-        }
-        // Mark finalized up front so concurrent/re-entrant calls cannot double-finalize.
-        st.finalized = true;
-        (st.streams.len(), st.async_callback.as_ref().map(Arc::clone))
-    };
-
     let mut per_stream_flushed: Vec<(usize, u64, u64, Option<i64>)> = Vec::new();
-    let final_hr = {
-        let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
+    let (cb_handle, final_hr) = {
+        // Acquire `io` before mutating `state.finalized` so a reentrant `Finalize` from a guest
+        // `IMFByteStream::Write` returns `MF_E_INVALIDREQUEST` without deadlocking or corrupting state.
+        let mut io = match obj.lock_io() {
+            Ok(g) => g,
+            Err(hr) => return hr,
+        };
+        let (stream_count, cb_handle) = {
+            let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.started || st.finalized {
+                return MF_E_INVALIDREQUEST;
+            }
+            st.finalized = true;
+            (st.streams.len(), st.async_callback.as_ref().map(Arc::clone))
+        };
         let mut res = S_OK;
         for idx in 0..stream_count {
             match flush_stream_encoder(&mut io, idx, true) {
@@ -1142,7 +1197,7 @@ fn finalize_inner(obj: &SinkWriterObj) -> HRESULT {
                 res = hr;
             }
         }
-        res
+        (cb_handle, res)
     };
 
     for (idx, pkts, bytes, last_ts) in per_stream_flushed {
@@ -1276,7 +1331,10 @@ unsafe extern "win64" fn sw_add_stream(
 
     // Commit stream atomically across `io` and `state` (serialize through `io` first, then `state`,
     // matching the consistent lock order `io` -> `state` never violated anywhere else).
-    let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
+    let mut io = match obj.lock_io() {
+        Ok(g) => g,
+        Err(hr) => return hr,
+    };
     let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.started || st.finalized {
         return MF_E_INVALIDREQUEST;
@@ -1481,7 +1539,10 @@ unsafe extern "win64" fn sw_set_input_media_type(
 
     let idx = dw_stream_index as usize;
     {
-        let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut io = match obj.lock_io() {
+            Ok(g) => g,
+            Err(hr) => return hr,
+        };
         let was_started = {
             let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.finalized || io.muxer.is_finalized() {
@@ -1538,7 +1599,10 @@ unsafe extern "win64" fn sw_begin_writing(this: usize) -> HRESULT {
         Err(hr) => return hr,
     };
     let obj = pin.obj();
-    let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
+    let mut io = match obj.lock_io() {
+        Ok(g) => g,
+        Err(hr) => return hr,
+    };
     {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.started || st.finalized {
@@ -1754,7 +1818,10 @@ unsafe extern "win64" fn sw_write_sample(
 
     let idx = dw_stream_index as usize;
     let res = {
-        let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut io = match obj.lock_io() {
+            Ok(g) => g,
+            Err(hr) => return hr,
+        };
         // Check finalized & record sample receipt atomically under `io` -> `state` so a
         // concurrent `Finalize()` cannot race between receipt and muxer write.
         {
@@ -1883,15 +1950,19 @@ unsafe extern "win64" fn sw_place_marker(
 
     // Ensure all samples submitted up to this marker are encoded & flushed before notifying.
     let flush_res = {
-        let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
-        let finalized = {
-            let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.finalized || io.muxer.is_finalized()
-        };
-        if finalized {
-            Err(MF_E_INVALIDREQUEST)
-        } else {
-            flush_stream_encoder(&mut io, dw_stream_index as usize, false)
+        match obj.lock_io() {
+            Err(hr) => Err(hr),
+            Ok(mut io) => {
+                let finalized = {
+                    let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.finalized || io.muxer.is_finalized()
+                };
+                if finalized {
+                    Err(MF_E_INVALIDREQUEST)
+                } else {
+                    flush_stream_encoder(&mut io, dw_stream_index as usize, false)
+                }
+            }
         }
     };
     match flush_res {
@@ -1923,7 +1994,10 @@ unsafe extern "win64" fn sw_notify_end_of_segment(this: usize, dw_stream_index: 
     };
     let obj = pin.obj();
     let flush_res = {
-        let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
+        let mut io = match obj.lock_io() {
+            Ok(g) => g,
+            Err(hr) => return hr,
+        };
         {
             let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.started {
@@ -1953,7 +2027,10 @@ unsafe extern "win64" fn sw_flush(this: usize, dw_stream_index: u32) -> HRESULT 
         Err(hr) => return hr,
     };
     let obj = pin.obj();
-    let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
+    let mut io = match obj.lock_io() {
+        Ok(g) => g,
+        Err(hr) => return hr,
+    };
     let indices: Vec<usize> = {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.started {
@@ -2259,6 +2336,7 @@ pub(super) unsafe fn create_sink_writer_from_url(
         vtbl: sink_writer_vtable().as_ptr(),
         refs: AtomicU32::new(1),
         tearing_down: std::sync::atomic::AtomicBool::new(false),
+        io_owner: std::sync::atomic::AtomicU64::new(0),
         state: Mutex::new(WriterState {
             kind: container_kind,
             started: false,

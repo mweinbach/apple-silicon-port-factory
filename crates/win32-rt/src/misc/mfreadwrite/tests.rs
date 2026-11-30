@@ -4137,3 +4137,222 @@ fn avi_pcm24_silence_gap_chunks_align_to_block_align() {
         assert_eq!(total, 24_100 * 6);
     }
 }
+
+#[test]
+fn reentrant_io_calls_from_guest_bytestream_fail_without_deadlock() {
+    #[repr(C)]
+    struct ReentrantByteStream {
+        vtbl: *const usize,
+        refs: AtomicU32,
+        writer_ptr: std::sync::atomic::AtomicUsize,
+        write_calls: AtomicU32,
+        reentrant_results: Arc<Mutex<Vec<HRESULT>>>,
+        stats_hr: Arc<Mutex<Option<HRESULT>>>,
+        data: Arc<Mutex<Vec<u8>>>,
+        pos: Arc<Mutex<usize>>,
+    }
+
+    unsafe extern "win64" fn rbs_qi(
+        this: usize,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        write_null_out(ppv);
+        let Some(iid) = read_guid(riid) else {
+            return E_INVALIDARG;
+        };
+        let obj = &*(this as *const ReentrantByteStream);
+        if iid == IID_IUnknown || iid == IID_IMFByteStream {
+            obj.refs.fetch_add(1, Ordering::AcqRel);
+            std::ptr::write_unaligned(ppv, this as *mut c_void);
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    }
+
+    unsafe extern "win64" fn rbs_add_ref(this: usize) -> u32 {
+        let obj = &*(this as *const ReentrantByteStream);
+        obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    unsafe extern "win64" fn rbs_release(this: usize) -> u32 {
+        let obj = &*(this as *const ReentrantByteStream);
+        let prev = obj.refs.fetch_sub(1, Ordering::Release);
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            drop(Box::from_raw(this as *mut ReentrantByteStream));
+            0
+        } else {
+            prev.saturating_sub(1)
+        }
+    }
+
+    unsafe extern "win64" fn rbs_get_caps(_this: usize, out: *mut u32) -> HRESULT {
+        std::ptr::write_unaligned(out, 0x2 | 0x4); // writable | seekable
+        S_OK
+    }
+
+    unsafe extern "win64" fn rbs_get_pos(this: usize, out: *mut u64) -> HRESULT {
+        let obj = &*(this as *const ReentrantByteStream);
+        std::ptr::write_unaligned(out, *obj.pos.lock().unwrap() as u64);
+        S_OK
+    }
+
+    unsafe extern "win64" fn rbs_write(
+        this: usize,
+        pb: *const u8,
+        cb: u32,
+        pcb_written: *mut u32,
+    ) -> HRESULT {
+        let obj = &*(this as *const ReentrantByteStream);
+        let call_n = obj.write_calls.fetch_add(1, Ordering::AcqRel);
+        let sw = obj.writer_ptr.load(Ordering::Acquire) as *mut c_void;
+        if !sw.is_null() && call_n < 2 {
+            // Reenter I/O-taking sink writer methods synchronously from guest IMFByteStream::Write
+            // during BeginWriting (call 0) and WriteSample (call 1) — must fail cleanly with
+            // MF_E_INVALIDREQUEST instead of deadlocking on the non-reentrant `io` mutex!
+            let hr_flush = com_call_slot(sw, 10, 0, 0, 0); // Flush(0)
+            let hr_eos = com_call_slot(sw, 9, 0, 0, 0); // NotifyEndOfSegment(0)
+            let hr_fin = com_call_slot(sw, 11, 0, 0, 0); // Finalize()
+            let mut res = obj.reentrant_results.lock().unwrap();
+            res.push(hr_flush);
+            res.push(hr_eos);
+            res.push(hr_fin);
+            if call_n == 1 {
+                // Non-I/O GetStatistics must still succeed reentrantly!
+                let mut stats = MfSinkWriterStatistics {
+                    cb: std::mem::size_of::<MfSinkWriterStatistics>() as u32,
+                    ..Default::default()
+                };
+                *obj.stats_hr.lock().unwrap() = Some(com_call_slot(
+                    sw,
+                    13,
+                    0,
+                    (&mut stats as *mut MfSinkWriterStatistics) as u64,
+                    0,
+                ));
+            }
+        }
+        let slice = if cb == 0 || pb.is_null() {
+            &[]
+        } else {
+            std::slice::from_raw_parts(pb, cb as usize)
+        };
+        let mut data = obj.data.lock().unwrap();
+        let mut pos = obj.pos.lock().unwrap();
+        let end = *pos + slice.len();
+        if end > data.len() {
+            data.resize(end, 0);
+        }
+        data[*pos..end].copy_from_slice(slice);
+        *pos = end;
+        if !pcb_written.is_null() {
+            std::ptr::write_unaligned(pcb_written, slice.len() as u32);
+        }
+        S_OK
+    }
+
+    unsafe extern "win64" fn rbs_seek(
+        this: usize,
+        _origin: u32,
+        offset: i64,
+        _flags: u32,
+        out_pos: *mut u64,
+    ) -> HRESULT {
+        let obj = &*(this as *const ReentrantByteStream);
+        let target = offset.max(0) as usize;
+        *obj.pos.lock().unwrap() = target;
+        if !out_pos.is_null() {
+            std::ptr::write_unaligned(out_pos, target as u64);
+        }
+        S_OK
+    }
+
+    unsafe extern "win64" fn rbs_flush(_this: usize) -> HRESULT {
+        S_OK
+    }
+
+    unsafe extern "win64" fn rbs_not_impl() -> HRESULT {
+        E_NOTIMPL
+    }
+
+    static RBS_VTBL: OnceLock<[usize; 18]> = OnceLock::new();
+    let vtbl = RBS_VTBL.get_or_init(|| {
+        register_vtable([
+            rbs_qi as *const () as usize,       // 0 QueryInterface
+            rbs_add_ref as *const () as usize,  // 1 AddRef
+            rbs_release as *const () as usize,  // 2 Release
+            rbs_get_caps as *const () as usize, // 3 GetCapabilities
+            rbs_not_impl as *const () as usize, // 4 GetLength
+            rbs_not_impl as *const () as usize, // 5 SetLength
+            rbs_get_pos as *const () as usize,  // 6 GetCurrentPosition
+            rbs_not_impl as *const () as usize, // 7 SetCurrentPosition
+            rbs_not_impl as *const () as usize, // 8 IsEndOfStream
+            rbs_not_impl as *const () as usize, // 9 Read
+            rbs_not_impl as *const () as usize, // 10 BeginRead
+            rbs_not_impl as *const () as usize, // 11 EndRead
+            rbs_write as *const () as usize,    // 12 Write
+            rbs_not_impl as *const () as usize, // 13 BeginWrite
+            rbs_not_impl as *const () as usize, // 14 EndWrite
+            rbs_seek as *const () as usize,     // 15 Seek
+            rbs_flush as *const () as usize,    // 16 Flush
+            rbs_not_impl as *const () as usize, // 17 Close
+        ])
+    });
+
+    unsafe {
+        let reentrant_results = Arc::new(Mutex::new(Vec::new()));
+        let stats_hr = Arc::new(Mutex::new(None));
+        let data = Arc::new(Mutex::new(Vec::new()));
+        let bs = Box::into_raw(Box::new(ReentrantByteStream {
+            vtbl: vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
+            writer_ptr: std::sync::atomic::AtomicUsize::new(0),
+            write_calls: AtomicU32::new(0),
+            reentrant_results: reentrant_results.clone(),
+            stats_hr: stats_hr.clone(),
+            data: data.clone(),
+            pos: Arc::new(Mutex::new(0)),
+        }));
+
+        let mut attrs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 1), S_OK);
+        set_guid(attrs, &MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_WAVE);
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(std::ptr::null(), bs as *mut c_void, attrs, &mut sw),
+            S_OK
+        );
+        com_call_release(attrs);
+        (*bs).writer_ptr.store(sw as usize, Ordering::Release);
+        com_call_release(bs as *mut c_void);
+
+        let pcm_mt = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, pcm_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(pcm_mt);
+
+        // Triggers Write #0 (WAVE header) with reentrant Flush/NotifyEndOfSegment/Finalize.
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        // Triggers Write #1 (PCM sample) with reentrant Flush/NotifyEndOfSegment/Finalize + GetStatistics.
+        let payload = [0xAAu8, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44];
+        let s = make_sample_1d(&payload, 0, 416, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+        com_call_release(s);
+        // Outer Finalize must still succeed cleanly!
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let results = reentrant_results.lock().unwrap().clone();
+        assert_eq!(results, vec![MF_E_INVALIDREQUEST; 6]);
+        assert_eq!(*stats_hr.lock().unwrap(), Some(S_OK));
+        let wav = data.lock().unwrap().clone();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[44..], &payload);
+    }
+}
