@@ -2057,6 +2057,10 @@ pub struct GfxState {
     pub stencil_ref: u32,
     pub stencil_back_ref: u32,
     pub depth_bounds: (f32, f32),
+    /// Programmable MSAA sample positions (`SetSamplePositions`) applied to the
+    /// `MTL4RenderPassDescriptor` when non-empty and matching the active render
+    /// pass sample count.
+    pub sample_positions: Vec<MTLSamplePosition>,
     /// The open render encoder was opened by a draw for the current targets.
     pub(super) draw_pass: bool,
     /// Fast-path flag: `self.enc` is an open `draw_pass` whose `open_rtvs`/`open_dsv`
@@ -2093,6 +2097,7 @@ impl Default for GfxState {
             stencil_ref: 0,
             stencil_back_ref: 0,
             depth_bounds: (0.0, 1.0),
+            sample_positions: Vec::new(),
             draw_pass: false,
             targets_clean: false,
             pass_uav: false,

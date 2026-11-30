@@ -7,10 +7,10 @@ use std::ptr;
 use super::abi::*;
 use super::descriptor::{NriDescriptorPool, NriDescriptorSet, NriPipelineLayout};
 use super::device::{
-    NriBuffer, NriCommandAllocator, NriCommandQueue, NriDevice, NriFence, NriFrameBuffer,
-    NriPipeline, NriQueryPool, NriTexture,
+    NriAccelerationStructure, NriBuffer, NriCommandAllocator, NriCommandQueue, NriDevice, NriFence,
+    NriFrameBuffer, NriPipeline, NriQueryPool, NriQueryPoolKind, NriTexture,
 };
-use crate::d3d12::cmdlist::{CopyLocation, IndexBufferView, VertexBufferView};
+use crate::d3d12::cmdlist::{CopyLocation, IndexBufferView, SamplePosition, VertexBufferView};
 use crate::d3d12::com::{com_add_ref, com_release};
 use crate::d3d12::cs;
 use crate::strings::{rd, wr};
@@ -391,6 +391,23 @@ unsafe fn d3d12_cmd_resolve_query(
     let f: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut c_void, u64) =
         std::mem::transmute(rd(vt.add(54)));
     f(list, heap, ty, start, num, dst, off);
+}
+
+/// Calls `ID3D12GraphicsCommandList4::EmitRaytracingAccelerationStructurePostbuildInfo`
+/// (vtable slot 73).
+unsafe fn d3d12_cmd_emit_rt_postbuild_info(
+    list: *mut c_void,
+    desc: &d3d12_metal::rt::d3d::PostbuildInfoDesc,
+    sources: &[u64],
+) {
+    let vt = rd(list as *const *const usize);
+    let f: unsafe extern "win64" fn(
+        *mut c_void,
+        *const d3d12_metal::rt::d3d::PostbuildInfoDesc,
+        u32,
+        *const u64,
+    ) = std::mem::transmute(rd(vt.add(73)));
+    f(list, desc, sources.len() as u32, sources.as_ptr());
 }
 
 unsafe fn d3d12_cmd_begin_event(list: *mut c_void, name: *const u8) {
@@ -958,11 +975,32 @@ pub(super) unsafe extern "win64" fn core_cmd_set_stencil_reference(
 }
 
 pub(super) unsafe extern "win64" fn core_cmd_set_sample_positions(
-    _cmd: *mut NriCommandBuffer,
-    _positions: *const u8,
-    _position_num: u32,
+    cmd: *mut NriCommandBuffer,
+    positions: *const NriSamplePosition,
+    position_num: u32,
 ) {
-    crate::stub!("CmdSetSamplePositions: programmable sample positions not supported on Metal");
+    if cmd.is_null() || (*cmd).d3d12_list.is_null() {
+        return;
+    }
+    if position_num == 0 || positions.is_null() {
+        crate::d3d12::cmdlist::cmd_set_sample_positions((*cmd).d3d12_list, 0, 0, ptr::null());
+        return;
+    }
+    let count = (position_num as usize).min(16);
+    let mut inline = [SamplePosition::default(); 16];
+    for i in 0..count {
+        let sp = rd(positions.add(i));
+        inline[i] = SamplePosition {
+            x: sp.x.clamp(-8, 7),
+            y: sp.y.clamp(-8, 7),
+        };
+    }
+    crate::d3d12::cmdlist::cmd_set_sample_positions(
+        (*cmd).d3d12_list,
+        count as u32,
+        1,
+        inline.as_ptr(),
+    );
 }
 
 pub(super) unsafe extern "win64" fn core_cmd_clear_attachments(
@@ -1169,15 +1207,25 @@ pub(super) unsafe extern "win64" fn core_cmd_begin_query(
     pool: *const NriQueryPool,
     offset: u32,
 ) {
-    if cmd.is_null() || pool.is_null() {
+    if cmd.is_null() || pool.is_null() || (*cmd).d3d12_list.is_null() {
         return;
     }
-    d3d12_cmd_begin_query(
-        (*cmd).d3d12_list,
-        (*pool).d3d12_query_heap,
-        (*pool).d3d12_query_type,
-        offset,
-    );
+    let p = &*pool;
+    match p.kind {
+        NriQueryPoolKind::D3d12Heap => {
+            // D3D12 only supports BeginQuery for occlusion and pipeline-statistics
+            // queries (timestamps use EndQuery only).
+            if p.d3d12_query_heap.is_null()
+                || p.d3d12_query_type == d3d12_metal::metal::query::query_type::TIMESTAMP
+            {
+                return;
+            }
+            d3d12_cmd_begin_query((*cmd).d3d12_list, p.d3d12_query_heap, p.d3d12_query_type, offset);
+        }
+        NriQueryPoolKind::AccelCompactedSize => {
+            // Populated by `CmdWriteAccelerationStructuresSizes`, not Begin/EndQuery.
+        }
+    }
 }
 
 pub(super) unsafe extern "win64" fn core_cmd_end_query(
@@ -1185,15 +1233,21 @@ pub(super) unsafe extern "win64" fn core_cmd_end_query(
     pool: *const NriQueryPool,
     offset: u32,
 ) {
-    if cmd.is_null() || pool.is_null() {
+    if cmd.is_null() || pool.is_null() || (*cmd).d3d12_list.is_null() {
         return;
     }
-    d3d12_cmd_end_query(
-        (*cmd).d3d12_list,
-        (*pool).d3d12_query_heap,
-        (*pool).d3d12_query_type,
-        offset,
-    );
+    let p = &*pool;
+    match p.kind {
+        NriQueryPoolKind::D3d12Heap => {
+            if p.d3d12_query_heap.is_null() {
+                return;
+            }
+            d3d12_cmd_end_query((*cmd).d3d12_list, p.d3d12_query_heap, p.d3d12_query_type, offset);
+        }
+        NriQueryPoolKind::AccelCompactedSize => {
+            // Populated by `CmdWriteAccelerationStructuresSizes`, not Begin/EndQuery.
+        }
+    }
 }
 
 pub(super) unsafe extern "win64" fn core_cmd_begin_annotation(
@@ -1551,18 +1605,116 @@ pub(super) unsafe extern "win64" fn core_cmd_copy_queries(
     dst: *mut NriBuffer,
     dst_offset: u64,
 ) {
-    if cmd.is_null() || pool.is_null() || dst.is_null() || (*dst).d3d12_resource.is_null() {
+    if cmd.is_null()
+        || pool.is_null()
+        || dst.is_null()
+        || (*cmd).d3d12_list.is_null()
+        || (*dst).d3d12_resource.is_null()
+        || num == 0
+    {
         return;
     }
-    d3d12_cmd_resolve_query(
-        (*cmd).d3d12_list,
-        (*pool).d3d12_query_heap,
-        (*pool).d3d12_query_type,
-        offset,
-        num,
-        (*dst).d3d12_resource,
-        dst_offset,
-    );
+    let p = &*pool;
+    match p.kind {
+        NriQueryPoolKind::D3d12Heap => {
+            if p.d3d12_query_heap.is_null() {
+                return;
+            }
+            d3d12_cmd_resolve_query(
+                (*cmd).d3d12_list,
+                p.d3d12_query_heap,
+                p.d3d12_query_type,
+                offset,
+                num,
+                (*dst).d3d12_resource,
+                dst_offset,
+            );
+        }
+        NriQueryPoolKind::AccelCompactedSize => {
+            if p.compacted_size_buffer.is_null()
+                || offset.checked_add(num).is_none_or(|end| end > p.capacity)
+            {
+                return;
+            }
+            let src_buf = p.compacted_size_buffer;
+            let src_off = (offset as u64) * 8;
+            let bytes = (num as u64) * 8;
+            let to_copy_src = [ResourceBarrier {
+                Type: 0,
+                Flags: 0,
+                u: [
+                    src_buf as u64,
+                    (D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES as u64) | (0x8u64 << 32),
+                    0x800u64,
+                ],
+            }];
+            let back_to_uav = [ResourceBarrier {
+                Type: 0,
+                Flags: 0,
+                u: [
+                    src_buf as u64,
+                    (D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES as u64) | (0x800u64 << 32),
+                    0x8u64,
+                ],
+            }];
+            d3d12_cmd_resource_barrier((*cmd).d3d12_list, &to_copy_src);
+            d3d12_cmd_copy_buffer_region(
+                (*cmd).d3d12_list,
+                (*dst).d3d12_resource,
+                dst_offset,
+                src_buf,
+                src_off,
+                bytes,
+            );
+            d3d12_cmd_resource_barrier((*cmd).d3d12_list, &back_to_uav);
+        }
+    }
+}
+
+/// `nri::RayTracingInterface::CmdWriteAccelerationStructuresSizes`: emits DXR
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE`
+/// into an `ACCELERATION_STRUCTURE_COMPACTED_SIZE` query pool's GPU backing
+/// buffer starting at `query_pool_offset * 8`.
+pub(super) unsafe extern "win64" fn rt_cmd_write_acceleration_structures_sizes(
+    cmd: *mut NriCommandBuffer,
+    acceleration_structures: *const *const NriAccelerationStructure,
+    acceleration_structure_num: u32,
+    query_pool: *mut NriQueryPool,
+    query_pool_offset: u32,
+) {
+    if cmd.is_null()
+        || acceleration_structures.is_null()
+        || query_pool.is_null()
+        || (*cmd).d3d12_list.is_null()
+        || acceleration_structure_num == 0
+    {
+        return;
+    }
+    let p = &*query_pool;
+    if p.kind != NriQueryPoolKind::AccelCompactedSize
+        || p.compacted_size_buffer.is_null()
+        || query_pool_offset
+            .checked_add(acceleration_structure_num)
+            .is_none_or(|end| end > p.capacity)
+    {
+        return;
+    }
+    let mut source_vas = Vec::with_capacity(acceleration_structure_num as usize);
+    for i in 0..acceleration_structure_num as usize {
+        let as_ptr = rd(acceleration_structures.add(i));
+        if as_ptr.is_null() || (*as_ptr).d3d12_resource.is_null() {
+            return;
+        }
+        source_vas.push(d3d12_res_get_gpu_va((*as_ptr).d3d12_resource));
+    }
+    let dest_va = d3d12_res_get_gpu_va(p.compacted_size_buffer)
+        .wrapping_add((query_pool_offset as u64) * 8);
+    let postbuild = d3d12_metal::rt::d3d::PostbuildInfoDesc {
+        DestBuffer: dest_va,
+        InfoType: d3d12_metal::rt::d3d::postbuild::COMPACTED_SIZE,
+        _pad: 0,
+    };
+    d3d12_cmd_emit_rt_postbuild_info((*cmd).d3d12_list, &postbuild, &source_vas);
 }
 
 pub(super) unsafe extern "win64" fn core_cmd_reset_queries(
