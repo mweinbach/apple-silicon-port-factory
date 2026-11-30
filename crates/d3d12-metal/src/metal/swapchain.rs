@@ -207,6 +207,85 @@ pub fn present_min_duration(sync_interval: u32, refresh_hz: u32) -> Option<f64> 
     Some(clamped / hz)
 }
 
+/// Exact offscreen VSync pacing period in nanoseconds for `sync_interval` (clamped
+/// to `1..=4`) at `refresh_hz` (clamped to `>= 1`).
+#[inline]
+pub(crate) fn offscreen_vsync_period(sync_interval: u32, refresh_hz: u32) -> std::time::Duration {
+    let interval = sync_interval.clamp(1, 4) as u64;
+    let hz = refresh_hz.max(1) as u64;
+    std::time::Duration::from_nanos((1_000_000_000u64 * interval) / hz)
+}
+
+/// Next offscreen VSync phase anchor after waking at `done` for target `deadline`.
+///
+/// Preserves exact phase (`deadline`) when the wake landed within `period / 4` of
+/// the target so small OS jitter cannot accumulate drift across frames; re-anchors
+/// to `done` if preempted far past `deadline` so the next frame does not rush in a
+/// catch-up burst.
+#[inline]
+pub(crate) fn offscreen_vsync_anchor(
+    deadline: std::time::Instant,
+    done: std::time::Instant,
+    period: std::time::Duration,
+) -> std::time::Instant {
+    if done.saturating_duration_since(deadline) <= period / 4 {
+        deadline
+    } else {
+        done
+    }
+}
+
+/// Pace an offscreen VSync present to `sync_interval / refresh_hz` without
+/// `std::thread::sleep` timer-coalescing overshoot or cumulative phase drift.
+///
+/// On macOS, a single `std::thread::sleep(rem)` regularly overshoots by 1–6 ms
+/// (and occasionally >10 ms under load) due to kernel timer coalescing, and
+/// resetting `last_present = Instant::now()` after each overshoot permanently
+/// drifts the cadence slower. Instead, sleep in progressively halved steps while
+/// more than `SPIN_MARGIN` remains, spin-wait over the final margin, and preserve
+/// phase via [`offscreen_vsync_anchor`].
+pub(crate) fn pace_offscreen_present(
+    last_present: Option<std::time::Instant>,
+    sync_interval: u32,
+    refresh_hz: u32,
+) -> std::time::Instant {
+    const SPIN_MARGIN: std::time::Duration = std::time::Duration::from_micros(2500);
+    const MIN_SLEEP: std::time::Duration = std::time::Duration::from_micros(500);
+
+    let now = std::time::Instant::now();
+    if sync_interval == 0 {
+        return now;
+    }
+    let Some(prev) = last_present else {
+        return now;
+    };
+    let period = offscreen_vsync_period(sync_interval, refresh_hz);
+    let deadline = prev + period;
+
+    if now >= deadline {
+        // Frame already missed VSync deadline; re-anchor to avoid burst catch-up.
+        return now;
+    }
+
+    loop {
+        let cur = std::time::Instant::now();
+        let Some(rem) = deadline.checked_duration_since(cur) else {
+            break;
+        };
+        if rem <= SPIN_MARGIN {
+            break;
+        }
+        let budget = rem - SPIN_MARGIN;
+        let step = (budget / 2).max(MIN_SLEEP).min(budget);
+        std::thread::sleep(step);
+    }
+    while std::time::Instant::now() < deadline {
+        std::hint::spin_loop();
+    }
+
+    offscreen_vsync_anchor(deadline, std::time::Instant::now(), period)
+}
+
 fn default_host_refresh_hz() -> u32 {
     #[cfg(target_os = "macos")]
     unsafe {
@@ -924,24 +1003,21 @@ impl Swapchain {
             }
             None => {
                 let v = self.queue.submit(&[&cb]);
-                // Offscreen: no display to wait on; pace vsync'd presents.
-                if want_sync && sync_interval > 0 {
-                    let period_us = (1_000_000u64 / self.refresh_hz.max(1) as u64)
-                        * sync_interval.min(4) as u64;
-                    let period = std::time::Duration::from_micros(period_us);
-                    if let Some(t) = self.last_present {
-                        if let Some(rest) = period.checked_sub(t.elapsed()) {
-                            std::thread::sleep(rest);
-                        }
-                    }
-                }
-                self.last_present = Some(std::time::Instant::now());
                 (v, v, RingOwner::Main)
             }
         };
         st.ring_values[i] = pv;
         st.ring_owner[i] = owner;
         drop(st);
+        if drawable.is_none() {
+            // Offscreen: no display to wait on; pace vsync'd presents with sub-ms
+            // precision so macOS sleep coalescing does not overshoot or drift.
+            self.last_present = Some(if want_sync && sync_interval > 0 {
+                pace_offscreen_present(self.last_present, sync_interval, self.refresh_hz)
+            } else {
+                std::time::Instant::now()
+            });
+        }
         if let Some(c) = capture {
             pres_q.timeline.wait_cpu(pv, u64::MAX);
             capture_write(c, n);
@@ -2210,5 +2286,79 @@ mod tests {
         let px_big = [0x10u8, 0x80, 0xFF, 0xFF].repeat(64);
         unsafe { present_rgba_to_layer(layer_ptr, 8, 8, &px_big, false, &|f| f()) }
             .expect("present_rgba_to_layer resize should succeed");
+    }
+
+    #[test]
+    fn offscreen_vsync_pacer_avoids_sleep_overshoot_and_phase_drift() {
+        use std::time::{Duration, Instant};
+
+        // Exact nanosecond period calculation & clamping (interval 1..=4, refresh_hz >= 1).
+        assert_eq!(offscreen_vsync_period(1, 60), Duration::from_nanos(16_666_666));
+        assert_eq!(offscreen_vsync_period(2, 120), Duration::from_nanos(16_666_666));
+        assert_eq!(offscreen_vsync_period(2, 60), Duration::from_nanos(33_333_333));
+        assert_eq!(offscreen_vsync_period(8, 60), offscreen_vsync_period(4, 60));
+        assert_eq!(offscreen_vsync_period(0, 60), offscreen_vsync_period(1, 60));
+        assert_eq!(offscreen_vsync_period(1, 0), Duration::from_secs(1));
+
+        // Phase anchor preserves deadline within period/4 and re-anchors on stalls.
+        let period = Duration::from_millis(16);
+        let deadline = Instant::now();
+        assert_eq!(offscreen_vsync_anchor(deadline, deadline, period), deadline);
+        assert_eq!(
+            offscreen_vsync_anchor(deadline, deadline + Duration::from_millis(4), period),
+            deadline
+        );
+        let stalled = deadline + Duration::from_millis(4) + Duration::from_nanos(1);
+        assert_eq!(offscreen_vsync_anchor(deadline, stalled, period), stalled);
+
+        // First frame (no prior anchor) and sync_interval == 0 return immediately.
+        let t0 = Instant::now();
+        let first = pace_offscreen_present(None, 1, 60);
+        assert!(first >= t0);
+        assert!(t0.elapsed() < Duration::from_millis(10));
+
+        let t1 = Instant::now();
+        let nosync = pace_offscreen_present(Some(t1), 0, 60);
+        assert!(nosync >= t1);
+        assert!(t1.elapsed() < Duration::from_millis(10));
+
+        // Late frame (already past deadline) returns without sleeping and re-anchors to now
+        // so the following frame does not rush in a catch-up burst.
+        let past = Instant::now() - Duration::from_millis(40);
+        let t_late = Instant::now();
+        let reanchored = pace_offscreen_present(Some(past), 1, 60);
+        assert!(t_late.elapsed() < Duration::from_millis(10));
+        assert!(reanchored >= t_late, "late frame must re-anchor rather than keeping stale deadline");
+
+        // Multi-frame paced cadence (6 frames at 60 Hz = ~100 ms):
+        // never wakes early, and preserves exact phase when wakes land within period/4.
+        let refresh_hz = 60u32;
+        let frame_period = offscreen_vsync_period(1, refresh_hz);
+        let start = Instant::now();
+        let mut anchor = start;
+        let mut phase_locked_frames = 0u32;
+        for _ in 0..6 {
+            let expected_deadline = anchor + frame_period;
+            let next_anchor = pace_offscreen_present(Some(anchor), 1, refresh_hz);
+            let woke = Instant::now();
+            assert!(woke >= expected_deadline, "offscreen pacer woke before deadline");
+            assert!(next_anchor >= expected_deadline);
+            if woke.saturating_duration_since(expected_deadline) <= frame_period / 4 {
+                assert_eq!(
+                    next_anchor, expected_deadline,
+                    "on-time wake must preserve exact phase anchor"
+                );
+                phase_locked_frames += 1;
+            }
+            anchor = next_anchor;
+        }
+        assert!(
+            start.elapsed() >= frame_period * 6,
+            "6 paced 60 Hz frames must span at least 100 ms"
+        );
+        assert!(
+            phase_locked_frames >= 4,
+            "expected at least 4/6 phase-locked frames, got {phase_locked_frames}"
+        );
     }
 }
