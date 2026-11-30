@@ -104,7 +104,10 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
         }
         wm::GETTEXTLENGTH => window::internal_text(hwnd).map(|t| t.len() as LRESULT).unwrap_or(0),
         wm::WINDOWPOSCHANGED => {
-            let wp = &*(lparam as *const WINDOWPOS);
+            if lparam == 0 {
+                return 0;
+            }
+            let wp = std::ptr::read_unaligned(lparam as *const WINDOWPOS);
             let Some(w) = window::get(hwnd) else { return 0 };
             let (c, minimized, maximized) = {
                 let d = w.data();
@@ -204,9 +207,14 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
             0
         }
         wm::SYSKEYDOWN => {
+            let alt_down = (lparam >> 29) & 1 != 0;
+            let prev_down = (lparam >> 30) & 1 != 0;
             // Alt+F4 closes the window.
-            if wparam == 0x73 && (lparam >> 29) & 1 != 0 {
+            if wparam == 0x73 && alt_down {
                 send_message(hwnd, wm::SYSCOMMAND, SC_CLOSE, 0);
+            } else if wparam == 0x0D && alt_down && !prev_down {
+                // Alt+Enter toggles DXGI fullscreen unless suppressed by DXGI_MWA_NO_ALT_ENTER / NO_WINDOW_CHANGES.
+                crate::dxgi::handle_alt_enter(hwnd);
             }
             0
         }

@@ -58,6 +58,7 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub use d3d12_metal::viewport::{backing_drawable_size, PresentViewport};
 pub use display::titlebar_height_pt;
 pub use uikit::{
     attach_host_surface, detach_host_surface, dispatch_host_rumble, has_rumble_callback,
@@ -89,6 +90,7 @@ static MOUSE_ON_NONCLIENT: AtomicBool = AtomicBool::new(false);
 static LIVE_RESIZING: AtomicBool = AtomicBool::new(false);
 static NATIVE_KEY_HWND: AtomicUsize = AtomicUsize::new(0);
 static DXGI_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
+static BORDERLESS_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// True once [`init_main_thread`] (or [`attach_host_surface`] on iOS) ran:
 /// the platform main thread is active and services the main queue.
@@ -236,6 +238,16 @@ pub fn set_dxgi_fullscreen_active(active: bool) -> bool {
     DXGI_FULLSCREEN_ACTIVE.swap(active, Ordering::AcqRel) != active
 }
 
+/// True while a key window is a borderless window covering an entire display.
+pub fn borderless_fullscreen_active() -> bool {
+    BORDERLESS_FULLSCREEN_ACTIVE.load(Ordering::Acquire)
+}
+
+/// Update key borderless-fullscreen state; returns `true` if the state changed.
+pub fn set_borderless_fullscreen_active(active: bool) -> bool {
+    BORDERLESS_FULLSCREEN_ACTIVE.swap(active, Ordering::AcqRel) != active
+}
+
 /// True when cursor locking/capture has been explicitly disabled via `PORT_LOCK_CURSOR=0`
 /// or `AW2_LOCK_CURSOR=0`.
 pub fn cursor_capture_disallowed() -> bool {
@@ -248,7 +260,7 @@ pub fn cursor_capture_disallowed() -> bool {
 pub fn lock_cursor_allowed() -> bool {
     match lock_cursor_override() {
         Some(v) => v,
-        None => fullscreen_takeover() || dxgi_fullscreen_active(),
+        None => fullscreen_takeover() || dxgi_fullscreen_active() || borderless_fullscreen_active(),
     }
 }
 
@@ -289,7 +301,7 @@ pub fn set_native_key_hwnd(hwnd: usize) {
     NATIVE_KEY_HWND.store(hwnd, Ordering::Release);
 }
 
-/// Optional `PORT_WINDOW_SIZE=WxH` / `AW2_WINDOW_SIZE=WxH` client size override in Win32 pixels.
+/// Optional `PORT_WINDOW_SIZE=WxH` (legacy alias `AW2_WINDOW_SIZE`) client size override in Win32 pixels.
 pub fn configured_window_size() -> Option<(i32, i32)> {
     static SZ: OnceLock<Option<(i32, i32)>> = OnceLock::new();
     *SZ.get_or_init(|| {
@@ -425,16 +437,19 @@ pub struct NativeDesc {
     pub dblclks: bool,
 }
 
-/// State shared between the main thread and any other thread (dxgi).
+/// State shared between the main thread and any other thread (dxgi, input).
 pub struct WindowShared {
     /// `CAMetalLayer*` backing the content view (retained by the view,
     /// valid until the window is destroyed).
     pub layer: usize,
-    /// Client size in pixels (`w | h << 32`), updated on every resize.
+    /// Native surface / backing drawable size in pixels (`w | h << 32`), updated on every resize.
     pub client_px: AtomicU64,
-    /// Client screen origin in pixels (`left as u32 | (top as u32) << 32`), updated on move/resize.
-    pub client_origin_px: AtomicU64,
-    /// Active swapchain backbuffer size in pixels (`w | h << 32`), `0` until attached.
+    /// Win32 logical client origin in screen pixels (`left as u32 | (top as u32) << 32`).
+    pub logical_origin_px: AtomicU64,
+    /// Win32 logical client size in pixels (`w | h << 32`), updated synchronously by `user32`.
+    /// Differs from `client_px` during `ALLOW_MODE_SWITCH` non-native fullscreen.
+    pub logical_size_px: AtomicU64,
+    /// Active DXGI swapchain back-buffer size in pixels (`w | h << 32`, `0` when none).
     pub swapchain_px: AtomicU64,
     /// Backing scale of the window's screen (bits of an f64).
     pub scale: AtomicU64,
@@ -442,18 +457,6 @@ pub struct WindowShared {
 }
 
 impl WindowShared {
-    pub fn new(layer: usize, client: RECT, scale: f64, occluded: bool) -> Self {
-        let s = Self {
-            layer,
-            client_px: AtomicU64::new(0),
-            client_origin_px: AtomicU64::new(0),
-            swapchain_px: AtomicU64::new(0),
-            scale: AtomicU64::new(scale.to_bits()),
-            occluded: AtomicBool::new(occluded),
-        };
-        s.set_client_rect(client);
-        s
-    }
     pub fn client_size(&self) -> (u32, u32) {
         let v = self.client_px.load(Ordering::Acquire);
         (v as u32, (v >> 32) as u32)
@@ -461,41 +464,46 @@ impl WindowShared {
     pub fn set_client_size(&self, w: i32, h: i32) {
         self.client_px.store((w.max(0) as u32 as u64) | ((h.max(0) as u32 as u64) << 32), Ordering::Release);
     }
-    pub fn client_origin(&self) -> POINT {
-        let v = self.client_origin_px.load(Ordering::Acquire);
+    pub fn logical_origin(&self) -> POINT {
+        let v = self.logical_origin_px.load(Ordering::Acquire);
         POINT { x: v as u32 as i32, y: (v >> 32) as u32 as i32 }
     }
-    pub fn set_client_origin(&self, left: i32, top: i32) {
-        self.client_origin_px.store((left as u32 as u64) | ((top as u32 as u64) << 32), Ordering::Release);
+    pub fn logical_client_size(&self) -> Option<(u32, u32)> {
+        let v = self.logical_size_px.load(Ordering::Acquire);
+        let (w, h) = (v as u32, (v >> 32) as u32);
+        (w > 0 && h > 0).then_some((w, h))
     }
-    pub fn set_client_rect(&self, client: RECT) {
-        self.set_client_origin(client.left, client.top);
-        self.set_client_size(client.width(), client.height());
+    pub fn set_logical_client(&self, client: RECT) {
+        self.logical_origin_px.store(
+            (client.left as u32 as u64) | ((client.top as u32 as u64) << 32),
+            Ordering::Release,
+        );
+        self.logical_size_px.store(
+            (client.width().max(0) as u32 as u64) | ((client.height().max(0) as u32 as u64) << 32),
+            Ordering::Release,
+        );
     }
     pub fn swapchain_size(&self) -> Option<(u32, u32)> {
         let v = self.swapchain_px.load(Ordering::Acquire);
-        let w = v as u32;
-        let h = (v >> 32) as u32;
+        let (w, h) = (v as u32, (v >> 32) as u32);
         (w > 0 && h > 0).then_some((w, h))
     }
     pub fn set_swapchain_size(&self, w: u32, h: u32) {
         self.swapchain_px.store((w as u64) | ((h as u64) << 32), Ordering::Release);
     }
-    /// Aspect-fit viewport of the window's active swapchain inside its content area.
-    pub fn content_viewport(&self) -> Option<display::ContentViewport> {
-        let (cw, ch) = self.client_size();
-        display::ContentViewport::fit(cw, ch, self.swapchain_size())
+    pub fn clear_swapchain_size(&self) {
+        self.swapchain_px.store(0, Ordering::Release);
     }
-}
-
-/// Record the active swapchain dimensions for `hwnd` (D3D12, D3D11, Vulkan) so input
-/// coordinate mapping and display/resize helpers share the exact pillarbox/letterbox viewport.
-pub fn set_window_swapchain_size(hwnd: usize, w: u32, h: u32) {
-    if w > 0 && h > 0 {
-        if let Some(shared) = window_shared(hwnd) {
-            shared.set_swapchain_size(w, h);
-        }
-        uikit::set_active_swapchain_size(w, h);
+    /// Aspect-preserving present viewport mapping the active swapchain backbuffer
+    /// (or logical client dimensions before a swapchain attaches) into this window's
+    /// native backing surface without stretching.
+    pub fn present_viewport(&self) -> PresentViewport {
+        let (cw, ch) = self.client_size();
+        let (sw, sh) = self
+            .swapchain_size()
+            .or_else(|| self.logical_client_size())
+            .unwrap_or((cw, ch));
+        PresentViewport::aspect_fit(sw, sh, cw, ch)
     }
 }
 
@@ -509,26 +517,223 @@ pub fn window_shared(hwnd: usize) -> Option<Arc<WindowShared>> {
     shared_map().lock().unwrap().get(&hwnd).cloned()
 }
 
+/// Record the active DXGI swapchain backbuffer size for `hwnd` (and update
+/// the UIKit host surface fallback on iOS).
+pub fn set_window_swapchain_size(hwnd: usize, w: u32, h: u32) {
+    if w > 0 && h > 0 {
+        if hwnd != 0 {
+            if let Some(shared) = window_shared(hwnd) {
+                shared.set_swapchain_size(w, h);
+            }
+        }
+        set_active_swapchain_size(w, h);
+    }
+}
+
+/// Synchronously mirror a top-level HWND's Win32 logical client rect into its
+/// lock-free [`WindowShared`] so AppKit pointer mapping and cursor warping stay
+/// in sync with `ALLOW_MODE_SWITCH` logical fullscreen modes without taking any
+/// `user32` window lock on the main thread.
+pub fn set_window_logical_client(hwnd: usize, client: RECT) {
+    if hwnd != 0 {
+        if let Some(shared) = window_shared(hwnd) {
+            shared.set_logical_client(client);
+        }
+    }
+}
+
+/// Clear the recorded DXGI swapchain backbuffer size for `hwnd` on release.
+pub fn clear_window_swapchain_size(hwnd: usize) {
+    if hwnd != 0 {
+        if let Some(shared) = window_shared(hwnd) {
+            shared.clear_swapchain_size();
+        }
+    }
+}
+
+/// Pure forward mapping from a native content-surface backing pixel
+/// `(content_x_px, content_y_px)` through [`PresentViewport`] into Win32 logical
+/// `(in_viewport, client_pt, screen_pt)` coordinates.
+///
+/// Used when native backing geometry and logical Win32/swapchain geometry differ
+/// (e.g., `ALLOW_MODE_SWITCH` 1920x1080 fullscreen on a 3440x1440 display, or a
+/// pillarboxed/letterboxed swapchain inside a resized window).
+pub fn map_content_px_to_logical(
+    vp: PresentViewport,
+    logical_origin: POINT,
+    logical_size: (u32, u32),
+    content_x_px: f64,
+    content_y_px: f64,
+) -> (bool, POINT, POINT) {
+    let lw = logical_size.0.max(1);
+    let lh = logical_size.1.max(1);
+    let in_viewport = if vp.is_boxed() {
+        vp.contains_dst_point(content_x_px, content_y_px)
+    } else {
+        content_x_px >= 0.0
+            && content_x_px < vp.dst_width as f64
+            && content_y_px >= 0.0
+            && content_y_px < vp.dst_height as f64
+    };
+    let (sx, sy) = vp.dst_to_src_unclamped(content_x_px, content_y_px);
+    let (lx, ly) = if lw == vp.src_width && lh == vp.src_height {
+        (sx, sy)
+    } else {
+        (
+            sx * (lw as f64) / (vp.src_width.max(1) as f64),
+            sy * (lh as f64) / (vp.src_height.max(1) as f64),
+        )
+    };
+    let cx = lx.floor().clamp(0.0, (lw - 1) as f64) as i32;
+    let cy = ly.floor().clamp(0.0, (lh - 1) as f64) as i32;
+    let client = POINT { x: cx, y: cy };
+    // Preserve unclamped logical screen coordinates when the physical pointer
+    // leaves the rendered viewport (e.g., enters a pillarbox/letterbox bar) so
+    // `cursor::clip_violation` detects out-of-clip motion and warps back onto
+    // the viewport boundary, while `cursor::set_cached_pos` still clamps the
+    // reported `GetCursorPos` position to any active `ClipCursor` rect.
+    let mut ux = lx.floor() as i32;
+    let mut uy = ly.floor() as i32;
+    if !in_viewport {
+        if content_x_px < vp.origin_x {
+            ux = ux.min(-1);
+        } else if content_x_px >= vp.origin_x + vp.width {
+            ux = ux.max(lw as i32);
+        }
+        if content_y_px < vp.origin_y {
+            uy = uy.min(-1);
+        } else if content_y_px >= vp.origin_y + vp.height {
+            uy = uy.max(lh as i32);
+        }
+    } else {
+        ux = cx;
+        uy = cy;
+    }
+    let screen = POINT { x: logical_origin.x + ux, y: logical_origin.y + uy };
+    (in_viewport, client, screen)
+}
+
+/// Pure inverse mapping from a Win32 logical screen coordinate `screen` into
+/// native content-surface backing pixels `(dst_x_px, dst_y_px)` relative to the
+/// window's content top-left.
+///
+/// Returns `None` when the viewport is 1:1 identity (standard `px_point_to_cg`
+/// applies) or when `screen` lies outside this window's logical client bounds.
+pub fn map_logical_screen_to_content_px(
+    vp: PresentViewport,
+    logical_origin: POINT,
+    logical_size: (u32, u32),
+    screen: POINT,
+) -> Option<(f64, f64)> {
+    let lw = logical_size.0.max(1);
+    let lh = logical_size.1.max(1);
+    if vp.is_identity() && lw == vp.dst_width && lh == vp.dst_height {
+        return None;
+    }
+    let lx = screen.x - logical_origin.x;
+    let ly = screen.y - logical_origin.y;
+    if lx < 0 || ly < 0 || lx > lw as i32 || ly > lh as i32 {
+        return None;
+    }
+    let (sx, sy) = if lw == vp.src_width && lh == vp.src_height {
+        (lx as f64, ly as f64)
+    } else {
+        (
+            (lx as f64) * (vp.src_width.max(1) as f64) / (lw as f64),
+            (ly as f64) * (vp.src_height.max(1) as f64) / (lh as f64),
+        )
+    };
+    Some(vp.src_to_dst(sx, sy))
+}
+
+/// Map a native content backing pixel on `hwnd` into Win32 logical
+/// `(in_viewport, client, screen)` coordinates lock-free using [`WindowShared`].
+pub fn map_window_content_px(hwnd: usize, content_x_px: f64, content_y_px: f64) -> Option<(bool, POINT, POINT)> {
+    let shared = window_shared(hwnd)?;
+    let (dw, dh) = shared.client_size();
+    if dw == 0 || dh == 0 {
+        return None;
+    }
+    let vp = shared.present_viewport();
+    let logical_origin = shared.logical_origin();
+    let logical_size = shared.logical_client_size().unwrap_or((dw, dh));
+    Some(map_content_px_to_logical(vp, logical_origin, logical_size, content_x_px, content_y_px))
+}
+
+/// Inverse-map a Win32 logical screen coordinate on `hwnd` into native content
+/// backing pixels `(dst_x_px, dst_y_px)` lock-free using [`WindowShared`].
+pub fn map_window_logical_screen_to_content_px(hwnd: usize, screen: POINT) -> Option<(f64, f64)> {
+    let shared = window_shared(hwnd)?;
+    let (dw, dh) = shared.client_size();
+    if dw == 0 || dh == 0 {
+        return None;
+    }
+    let vp = shared.present_viewport();
+    let logical_origin = shared.logical_origin();
+    let logical_size = shared.logical_client_size().unwrap_or((dw, dh));
+    map_logical_screen_to_content_px(vp, logical_origin, logical_size, screen)
+}
+
+/// Authoritative Win32 client pixel size for `hwnd`.
+///
+/// Prefers `user32::window::client_size(hwnd)` (updated synchronously by
+/// `CreateWindowEx`, `SetWindowPos`, `ResizeTarget`, and `SetFullscreenState`,
+/// and valid in headless mode) and falls back to `WindowShared::client_size`.
+pub fn hwnd_client_size_px(hwnd: usize) -> Option<(u32, u32)> {
+    if hwnd == 0 {
+        return None;
+    }
+    if let Some((cw, ch)) = crate::user32::window::client_size(hwnd) {
+        if cw > 0 && ch > 0 {
+            return Some((cw as u32, ch as u32));
+        }
+    }
+    window_shared(hwnd)
+        .map(|s| s.client_size())
+        .filter(|&(cw, ch)| cw > 0 && ch > 0)
+}
+
+/// Shared present viewport for `hwnd`: maps the active swapchain backbuffer
+/// into the host window's backing surface without stretching.
+///
+/// Used by both rendering (`d3d12-metal`) and pointer/clip mapping so every
+/// subsystem agrees on the exact active viewport rectangle.
+pub fn present_viewport_for_hwnd(hwnd: usize) -> Option<PresentViewport> {
+    if hwnd == 0 {
+        return None;
+    }
+    if let Some(shared) = window_shared(hwnd) {
+        let (cw, ch) = shared.client_size();
+        if cw > 0 && ch > 0 {
+            return Some(shared.present_viewport());
+        }
+    }
+    let (cw, ch) = hwnd_client_size_px(hwnd)?;
+    Some(PresentViewport::aspect_fit(cw, ch, cw, ch))
+}
+
 /// The `CAMetalLayer*` of a top-level window, for the swap chain.
 pub fn metal_layer_for_hwnd(hwnd: usize) -> Option<*mut c_void> {
     window_shared(hwnd).map(|s| s.layer as *mut c_void).filter(|p| !p.is_null())
 }
 
 /// Create the NSWindow (macOS) or bind to the attached host surface (iOS).
-/// Synchronous; false when headless.
-pub fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
+/// Synchronous; returns `Some(actual_client_rect)` when a native window was
+/// created, or `None` when headless.
+pub fn window_create(hwnd: usize, desc: NativeDesc) -> Option<RECT> {
     #[cfg(target_os = "macos")]
     {
-        run_sync(move || appkit::window_create(hwnd, desc)).unwrap_or(false)
+        run_sync(move || appkit::window_create(hwnd, desc)).flatten()
     }
     #[cfg(target_os = "ios")]
     {
-        uikit::window_create(hwnd, desc)
+        let client = desc.client;
+        uikit::window_create(hwnd, desc).then_some(client)
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         let _ = (hwnd, desc);
-        false
+        None
     }
 }
 
@@ -548,6 +753,7 @@ macro_rules! async_op {
 async_op!(window_destroy() => window_destroy);
 async_op!(window_set_frame(client: RECT) => window_set_frame);
 async_op!(window_set_style(desc: NativeDesc) => window_set_style);
+async_op!(window_set_dxgi_fullscreen(fullscreen: bool, target_rect: Option<RECT>) => window_set_dxgi_fullscreen);
 async_op!(window_show(show: bool, activate: bool) => window_show);
 async_op!(window_minimize(minimize: bool) => window_minimize);
 async_op!(window_set_title(title: String) => window_set_title);
@@ -1348,4 +1554,100 @@ pub(crate) fn capture_control_ops<R>(f: impl FnOnce() -> R) -> (R, Vec<RecordedC
         .take()
         .unwrap_or_default();
     (res, ops)
+}
+
+#[cfg(test)]
+mod viewport_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn non_native_fullscreen_pointer_and_cursor_warp_roundtrip_on_ultrawide() {
+        // 1920x1080 logical ALLOW_MODE_SWITCH fullscreen on a 3440x1440 ultrawide display:
+        // rendered viewport is 2560x1440 centered at x=440 (440px black pillarboxes).
+        let vp = PresentViewport::aspect_fit(1920, 1080, 3440, 1440);
+        let origin = POINT { x: 0, y: 0 };
+        let logical = (1920, 1080);
+
+        // Display center (1720, 720) -> logical center (960, 540).
+        let (in_vp, client, screen) = map_content_px_to_logical(vp, origin, logical, 1720.0, 720.0);
+        assert!(in_vp);
+        assert_eq!(client, POINT { x: 960, y: 540 });
+        assert_eq!(screen, POINT { x: 960, y: 540 });
+
+        // Image edges map cleanly to [0..1919] x [0..1079].
+        let (in_tl, tl_c, _) = map_content_px_to_logical(vp, origin, logical, 440.0, 0.0);
+        assert!(in_tl);
+        assert_eq!(tl_c, POINT { x: 0, y: 0 });
+        let (in_br, br_c, _) = map_content_px_to_logical(vp, origin, logical, 2999.0, 1439.0);
+        assert!(in_br);
+        assert_eq!(br_c, POINT { x: 1919, y: 1079 });
+
+        // Black pillarbox bars are flagged outside viewport with clamped `client` edge
+        // and unclamped `screen` strictly outside `[0, 1920)` so `cursor::clip_violation`
+        // warps clipped cursors back onto the viewport boundary.
+        let (in_bar, bar_c, bar_s) = map_content_px_to_logical(vp, origin, logical, 100.0, 720.0);
+        assert!(!in_bar);
+        assert_eq!(bar_c, POINT { x: 0, y: 540 });
+        assert!(bar_s.x < 0 && bar_s.y == 540, "expected unclamped negative screen.x, got {bar_s:?}");
+
+        let (in_bar_near, _, bar_near_s) = map_content_px_to_logical(vp, origin, logical, 439.5, 720.0);
+        assert!(!in_bar_near);
+        assert!(bar_near_s.x < 0, "0.5px left of viewport must stay < 0 for clipping: {bar_near_s:?}");
+
+        let (in_bar_right, bar_rc, bar_rs) = map_content_px_to_logical(vp, origin, logical, 3000.0, 720.0);
+        assert!(!in_bar_right);
+        assert_eq!(bar_rc, POINT { x: 1919, y: 540 });
+        assert!(bar_rs.x >= 1920, "right pillarbox must stay >= 1920 for clipping: {bar_rs:?}");
+
+        // Inverse warp mapping: logical (960, 540) -> native center (1720, 720).
+        let (dx, dy) = map_logical_screen_to_content_px(vp, origin, logical, POINT { x: 960, y: 540 }).unwrap();
+        assert!((dx - 1720.0).abs() < 1e-6);
+        assert!((dy - 720.0).abs() < 1e-6);
+
+        // Point outside logical bounds returns None so multi-monitor SetCursorPos falls back.
+        assert_eq!(map_logical_screen_to_content_px(vp, origin, logical, POINT { x: 2500, y: 540 }), None);
+    }
+
+    #[test]
+    fn same_aspect_scaled_fullscreen_and_windowed_identity_mapping() {
+        // 1600x900 logical fullscreen on 1920x1080 display (scaled 1.2x, no black bars).
+        let vp_scaled = PresentViewport::aspect_fit(1600, 900, 1920, 1080);
+        assert!(!vp_scaled.is_boxed());
+        let (in_vp, c, s) = map_content_px_to_logical(vp_scaled, POINT { x: 0, y: 0 }, (1600, 900), 960.0, 540.0);
+        assert!(in_vp);
+        assert_eq!(c, POINT { x: 800, y: 450 });
+        assert_eq!(s, POINT { x: 800, y: 450 });
+        let (dx, dy) = map_logical_screen_to_content_px(vp_scaled, POINT { x: 0, y: 0 }, (1600, 900), POINT { x: 800, y: 450 }).unwrap();
+        assert!((dx - 960.0).abs() < 1e-6);
+        assert!((dy - 540.0).abs() < 1e-6);
+
+        // Windowed 1600x900 at (160, 84) with 1600x900 swapchain: 1:1 identity.
+        let vp_id = PresentViewport::aspect_fit(1600, 900, 1600, 900);
+        let (in_id, cid, sid) = map_content_px_to_logical(vp_id, POINT { x: 160, y: 84 }, (1600, 900), 800.0, 450.0);
+        assert!(in_id);
+        assert_eq!(cid, POINT { x: 800, y: 450 });
+        assert_eq!(sid, POINT { x: 960, y: 534 });
+        assert_eq!(map_logical_screen_to_content_px(vp_id, POINT { x: 160, y: 84 }, (1600, 900), POINT { x: 960, y: 534 }), None);
+
+        // WindowShared fallback uses logical_client_size before a swapchain attaches.
+        let shared = Arc::new(WindowShared {
+            layer: 0,
+            client_px: AtomicU64::new(3440u64 | (1440u64 << 32)),
+            logical_origin_px: AtomicU64::new(0),
+            logical_size_px: AtomicU64::new(1920u64 | (1080u64 << 32)),
+            swapchain_px: AtomicU64::new(0),
+            scale: AtomicU64::new(1.0f64.to_bits()),
+            occluded: AtomicBool::new(false),
+        });
+        let hwnd = 0x7F00_0001_9988usize;
+        register_shared(hwnd, shared);
+        let (in_sh, c_sh, s_sh) = map_window_content_px(hwnd, 1720.0, 720.0).unwrap();
+        assert!(in_sh);
+        assert_eq!(c_sh, POINT { x: 960, y: 540 });
+        assert_eq!(s_sh, POINT { x: 960, y: 540 });
+        let (wx, wy) = map_window_logical_screen_to_content_px(hwnd, POINT { x: 960, y: 540 }).unwrap();
+        assert!((wx - 1720.0).abs() < 1e-6);
+        assert!((wy - 720.0).abs() < 1e-6);
+        unregister_shared(hwnd);
+    }
 }

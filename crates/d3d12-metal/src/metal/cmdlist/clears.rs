@@ -3,8 +3,8 @@
 
 use super::opts::{barrier_masks, barrier_tight_stages, legacy_barriers};
 use super::state::{
-    layered, merge_req_for_after, ClearKind, Encoder, FullWhy, OblKind, PendingClear, TargetView,
-    COMPUTE_STAGES, PRE_RASTER, STAGE_DISPATCH,
+    available_slices, layered, merge_req_for_after, ClearKind, Encoder, FullWhy, OblKind,
+    PendingClear, TargetView, COMPUTE_STAGES, PRE_RASTER, STAGE_DISPATCH,
 };
 use super::CommandList;
 use crate::metal::clear::{self, Class, ClearValue, FillParams, RectClearParams, TexParams};
@@ -158,19 +158,6 @@ impl CommandList {
         res
     }
 
-    fn same_clear_kind(a: &ClearKind, b: &ClearKind) -> bool {
-        match (*a, *b) {
-            (ClearKind::Color(x), ClearKind::Color(y)) => {
-                x.iter().zip(&y).all(|(u, v)| u.to_bits() == v.to_bits())
-            }
-            (
-                ClearKind::DepthStencil { depth: d0, stencil: s0 },
-                ClearKind::DepthStencil { depth: d1, stencil: s1 },
-            ) => d0.map(f32::to_bits) == d1.map(f32::to_bits) && s0 == s1,
-            _ => false,
-        }
-    }
-
     /// Coalesce deferred non-compute clears (`AW2_UAV0_CLEAR_OVERLAP=1` / `AW2_CLEAR_PASS_FOLD_V2=1`):
     /// 1. Contiguous slices of the same layered RTV/DSV texture/mip/format with
     ///    identical clear values merge into a single layered `renderTargetArrayLength` pass.
@@ -232,7 +219,7 @@ impl CommandList {
                     && items[j].view.resource == items[i].view.resource
                     && items[j].view.format == items[i].view.format
                     && items[j].view.mip == items[i].view.mip
-                    && Self::same_clear_kind(&items[j].kind, &items[i].kind)
+                    && items[j].kind.same_value(&items[i].kind)
                 {
                     matching.push((items[j].slice, j));
                 }
@@ -249,9 +236,14 @@ impl CommandList {
                     run_end += 1;
                 }
                 let layers = run_end - run_start;
-                if layers >= 2 {
-                    let base_slice = matching[run_start].0;
-                    let idx0 = matching[run_start].1;
+                let base_slice = matching[run_start].0;
+                let idx0 = matching[run_start].1;
+                // Metal forbids `depthPlane != 0` with `renderTargetArrayLength > 1` and
+                // cannot depth-subview `Type3D`, so leave non-zero-offset 3D runs for Pass 2
+                // single-plane packing rather than miscounting them as merged layered passes.
+                let can_layer = layers >= 2
+                    && !(items[idx0].tex.textureType() == MTLTextureType::Type3D && base_slice > 0);
+                if can_layer {
                     let mut cap_a = MTLStages::empty();
                     let mut cap_r = [0u32; 7];
                     for &(_, idx) in &matching[run_start..run_end] {
@@ -946,7 +938,7 @@ impl CommandList {
         self.flush_clears(&stats::c::cf_defer, |p| {
             p.view.resource == view.resource
                 && p.view.mip == view.mip
-                && p.view.first_slice == view.first_slice
+                && p.view.slices_overlap(&view)
                 && !p.same_key(&view, dsv)
         })?;
         let (mut defer_frag_after, mut defer_frag_req) = if self.render_split_sync_active() {
@@ -1033,6 +1025,34 @@ impl CommandList {
         self.rtv_clear_slice(&tex, level, slice, 1, color, v.resource)
     }
 
+    /// Create/fetch a slice-offset texture view `[slice .. slice + layers)` for
+    /// layered render/clear passes where `layers > 1` and `slice > 0`. Metal
+    /// requires `attachment.slice == 0` when `renderTargetArrayLength > 1` and
+    /// maps `[[render_target_array_index]]` relative to the attached view's
+    /// slice 0, so a slice-offset view satisfies both Metal validation and
+    /// D3D12 `FirstArraySlice` semantics.
+    fn layered_slice_view(
+        resource: usize,
+        tex: &MtlTexture,
+        slice: usize,
+        layers: usize,
+    ) -> Option<Retained<MtlTexture>> {
+        if resource == 0 || tex.textureType() == MTLTextureType::Type3D {
+            return None;
+        }
+        let r = unsafe { &*(resource as *const Resource) };
+        let view_ty = match tex.textureType() {
+            MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray => MTLTextureType::Type2DArray,
+            ty => ty,
+        };
+        r.texture_view(
+            tex.pixelFormat(),
+            view_ty,
+            (0, tex.mipmapLevelCount() as u32),
+            (slice as u32, layers as u32),
+        )
+    }
+
     /// Clear `layers` slices starting at `slice` in one (layered) render pass.
     fn rtv_clear_slice(
         &mut self,
@@ -1043,17 +1063,36 @@ impl CommandList {
         color: [f32; 4],
         resource: usize,
     ) -> Result<(), String> {
+        let layers = layers.min(available_slices(tex, level, slice));
+        if layers == 0 {
+            return Ok(());
+        }
+        let (attach_tex_owned, attach_slice): (Option<Retained<MtlTexture>>, usize) =
+            if layers > 1 && slice > 0 {
+                if let Some(view) = Self::layered_slice_view(resource, tex, slice, layers) {
+                    (Some(view), 0)
+                } else {
+                    // 3D depth planes cannot be sub-range viewed; clear one plane per pass.
+                    for s in 0..layers {
+                        self.rtv_clear_slice(tex, level, slice + s, 1, color, resource)?;
+                    }
+                    return Ok(());
+                }
+            } else {
+                (None, slice)
+            };
+        let attach_tex: &MtlTexture = attach_tex_owned.as_deref().unwrap_or(tex);
         let rp = MTL4RenderPassDescriptor::new();
         if layers > 1 {
             rp.setRenderTargetArrayLength(layers);
         }
         let ca = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
-        ca.setTexture(Some(tex));
+        ca.setTexture(Some(attach_tex));
         ca.setLevel(level);
-        if tex.textureType() == MTLTextureType::Type3D {
-            ca.setDepthPlane(slice);
+        if attach_tex.textureType() == MTLTextureType::Type3D {
+            ca.setDepthPlane(attach_slice);
         } else {
-            ca.setSlice(slice);
+            ca.setSlice(attach_slice);
         }
         ca.setLoadAction(MTLLoadAction::Clear);
         ca.setStoreAction(MTLStoreAction::Store);
@@ -1098,7 +1137,25 @@ impl CommandList {
         stencil: Option<u8>,
         resource: usize,
     ) -> Result<(), String> {
-        let pf = tex.pixelFormat();
+        let layers = layers.min(available_slices(tex, level, slice));
+        if layers == 0 {
+            return Ok(());
+        }
+        let (attach_tex_owned, attach_slice): (Option<Retained<MtlTexture>>, usize) =
+            if layers > 1 && slice > 0 {
+                if let Some(view) = Self::layered_slice_view(resource, tex, slice, layers) {
+                    (Some(view), 0)
+                } else {
+                    for s in 0..layers {
+                        self.dsv_clear_slice(tex, level, slice + s, 1, depth, stencil, resource)?;
+                    }
+                    return Ok(());
+                }
+            } else {
+                (None, slice)
+            };
+        let attach_tex: &MtlTexture = attach_tex_owned.as_deref().unwrap_or(tex);
+        let pf = attach_tex.pixelFormat();
         let has_depth = pf != MTLPixelFormat::X32_Stencil8 && pf != MTLPixelFormat::Stencil8;
         let has_stencil = matches!(
             pf,
@@ -1112,9 +1169,9 @@ impl CommandList {
         }
         if has_depth {
             let da = rp.depthAttachment();
-            da.setTexture(Some(tex));
+            da.setTexture(Some(attach_tex));
             da.setLevel(level);
-            da.setSlice(slice);
+            da.setSlice(attach_slice);
             da.setLoadAction(if depth.is_some() {
                 MTLLoadAction::Clear
             } else {
@@ -1125,9 +1182,9 @@ impl CommandList {
         }
         if has_stencil {
             let sa = rp.stencilAttachment();
-            sa.setTexture(Some(tex));
+            sa.setTexture(Some(attach_tex));
             sa.setLevel(level);
-            sa.setSlice(slice);
+            sa.setSlice(attach_slice);
             sa.setLoadAction(if stencil.is_some() {
                 MTLLoadAction::Clear
             } else {
@@ -1158,14 +1215,70 @@ impl CommandList {
         if fmt == r.mtl_format || fmt == MTLPixelFormat::Invalid {
             Some((t.retain(), v.mip as usize, v.first_slice as usize))
         } else {
+            let total_slices = (t.arrayLength() as u32).max(1)
+                * if matches!(
+                    t.textureType(),
+                    MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray
+                ) {
+                    6
+                } else {
+                    1
+                };
             let view = r.texture_view(
                 fmt,
                 t.textureType(),
                 (0, t.mipmapLevelCount() as u32),
-                (0, (t.arrayLength() as u32).max(1)),
+                (0, total_slices),
             )?;
             Some((view, v.mip as usize, v.first_slice as usize))
         }
+    }
+
+    /// Resolve an RTV/DSV record for a render pass with `layers` render target
+    /// array slices. When `layers <= 1`, identical to [`Self::target_texture`].
+    /// When `layers > 1` on a slice-array/cube texture with `v.first_slice > 0`
+    /// (or an aliased view format), returns a cached texture view starting at
+    /// `(v.first_slice, layers)` with `slice == 0` so Metal's layered
+    /// `renderTargetArrayLength` pass indexes relative to `v.first_slice`.
+    ///
+    /// # Safety
+    /// `v.resource` must point at a live [`Resource`].
+    pub(super) unsafe fn target_texture_layered(
+        v: &TargetView,
+        layers: usize,
+    ) -> Option<(Retained<MtlTexture>, usize, usize)> {
+        if layers <= 1 {
+            return Self::target_texture(v);
+        }
+        let r = &*(v.resource as *const Resource);
+        let t = r.texture()?;
+        let fmt = match MTLPixelFormat(v.format as usize) {
+            MTLPixelFormat::Invalid => r.mtl_format,
+            f => f,
+        };
+        let ty = t.textureType();
+        if ty == MTLTextureType::Type3D {
+            let tex = if fmt == r.mtl_format {
+                t.retain()
+            } else {
+                r.texture_view(fmt, ty, (0, t.mipmapLevelCount() as u32), (0, 1))?
+            };
+            return Some((tex, v.mip as usize, v.first_slice as usize));
+        }
+        if v.first_slice == 0 && fmt == r.mtl_format {
+            return Some((t.retain(), v.mip as usize, 0));
+        }
+        let view_ty = match ty {
+            MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray => MTLTextureType::Type2DArray,
+            other => other,
+        };
+        let view = r.texture_view(
+            fmt,
+            view_ty,
+            (0, t.mipmapLevelCount() as u32),
+            (v.first_slice, layers as u32),
+        )?;
+        Some((view, v.mip as usize, 0))
     }
 
     /// `ClearRenderTargetView` (supports multi-slice views and scissor rect clears).

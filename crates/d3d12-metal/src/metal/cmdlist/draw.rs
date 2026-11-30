@@ -3,10 +3,10 @@
 
 use super::opts::rp_discard;
 use super::state::{
-    view_flags, ClearKind, DirectBind, DrawOp, DrawSeg, DrawSegExact, DynSnapshot, Encoder,
-    PendingClear, TargetView, GFX_DIRTY_ALL, GFX_DIRTY_BLEND, GFX_DIRTY_DEPTH_BOUNDS,
-    GFX_DIRTY_PSO, GFX_DIRTY_SCISSORS, GFX_DIRTY_SHARED, GFX_DIRTY_STENCIL, GFX_DIRTY_VIEWPORTS,
-    PRE_RASTER,
+    available_slices, layered, view_flags, ClearKind, DirectBind, DrawOp, DrawSeg, DrawSegExact,
+    DynSnapshot, Encoder, PendingClear, TargetView, GFX_DIRTY_ALL, GFX_DIRTY_BLEND,
+    GFX_DIRTY_DEPTH_BOUNDS, GFX_DIRTY_PSO, GFX_DIRTY_SCISSORS, GFX_DIRTY_SHARED, GFX_DIRTY_STENCIL,
+    GFX_DIRTY_VIEWPORTS, PRE_RASTER,
 };
 use super::CommandList;
 use dxil_metal::runtime::{
@@ -362,11 +362,113 @@ impl CommandList {
         on
     }
 
-    /// Take the pending clear for attachment `v`, if any.
-    fn take_clear(&mut self, v: &TargetView, dsv: bool) -> Option<ClearKind> {
-        let i = self.clears.pending_clears.iter().position(|p| p.same_key(v, dsv))?;
-        stats::inc(&stats::c::clear_folded);
-        Some(self.clears.pending_clears.remove(i).kind)
+    /// Compute the Metal `renderTargetArrayLength` for the attachments of a
+    /// draw pass (`1` = standard single-slice render pass, `> 1` = layered
+    /// render pass enabling `SV_RenderTargetArrayIndex` writes across slices).
+    unsafe fn draw_pass_layers(rtvs: &[TargetView], dsv: Option<TargetView>) -> usize {
+        let any_multi_slice = rtvs.iter().any(|v| v.resource != 0 && v.slices > 1)
+            || dsv.is_some_and(|v| v.resource != 0 && v.slices > 1);
+        if !any_multi_slice {
+            return 1;
+        }
+        let mut layers = usize::MAX;
+        for v in rtvs.iter().chain(dsv.iter()).filter(|v| v.resource != 0) {
+            let r = &*(v.resource as *const Resource);
+            let Some(t) = r.texture() else {
+                return 1;
+            };
+            if !layered(t) {
+                return 1;
+            }
+            // Metal requires `depthPlane == 0` when `renderTargetArrayLength > 1`
+            // and does not support depth-plane sub-views on `Type3D` textures.
+            if t.textureType() == MTLTextureType::Type3D && v.first_slice > 0 {
+                return 1;
+            }
+            let avail = available_slices(t, v.mip as usize, v.first_slice as usize);
+            let req = (v.slices.max(1) as usize).min(avail);
+            layers = layers.min(req);
+        }
+        if layers == usize::MAX || layers < 1 {
+            1
+        } else {
+            layers
+        }
+    }
+
+    /// True if every slice in `[v.first_slice .. v.first_slice + pass_layers)`
+    /// has a pending clear matching `(v, dsv)` with identical clear values, so
+    /// the entire attachment clear can fold into `MTLLoadAction::Clear`.
+    fn can_fold_clear(&self, v: &TargetView, dsv: bool, pass_layers: usize) -> bool {
+        if v.resource == 0 {
+            return false;
+        }
+        if pass_layers <= 1 {
+            return v.slices <= 1
+                && self.clears.pending_clears.iter().any(|p| p.same_key(v, dsv));
+        }
+        if pass_layers != v.slices.max(1) as usize {
+            return false;
+        }
+        let count = pass_layers as u32;
+        let first = v.first_slice;
+        let mut kind: Option<ClearKind> = None;
+        for s in 0..count {
+            let Some(p) = self
+                .clears
+                .pending_clears
+                .iter()
+                .find(|p| p.matches_slice(v, dsv, first + s))
+            else {
+                return false;
+            };
+            match kind {
+                None => kind = Some(p.kind),
+                Some(k) if k.same_value(&p.kind) => {}
+                Some(_) => return false,
+            }
+        }
+        kind.is_some()
+    }
+
+    /// Take the pending clear(s) for attachment `v` across `pass_layers`
+    /// slices, if foldable. For layered passes, removes all `pass_layers`
+    /// per-slice entries so none remain in `pending_clears` to overwrite slices
+    /// after the draw pass closes.
+    fn take_clear(&mut self, v: &TargetView, dsv: bool, pass_layers: usize) -> Option<ClearKind> {
+        if pass_layers <= 1 {
+            if v.slices > 1 {
+                return None;
+            }
+            let i = self.clears.pending_clears.iter().position(|p| p.same_key(v, dsv))?;
+            stats::inc(&stats::c::clear_folded);
+            return Some(self.clears.pending_clears.remove(i).kind);
+        }
+        if !self.can_fold_clear(v, dsv, pass_layers) {
+            return None;
+        }
+        let first = v.first_slice;
+        let end = first.saturating_add(pass_layers as u32);
+        let mut kind: Option<ClearKind> = None;
+        let mut removed = 0u64;
+        self.clears.pending_clears.retain(|p| {
+            let in_range = p.view.first_slice >= first
+                && p.view.first_slice < end
+                && p.matches_slice(v, dsv, p.view.first_slice);
+            if in_range {
+                if kind.is_none() {
+                    kind = Some(p.kind);
+                }
+                removed += 1;
+                false
+            } else {
+                true
+            }
+        });
+        if removed > 0 {
+            stats::add(&stats::c::clear_folded, removed);
+        }
+        kind
     }
 
     #[cfg(test)]
@@ -557,17 +659,40 @@ impl CommandList {
                 return Ok((e.clone(), self.gfx.pass_size));
             }
         }
+        let pass_layers = Self::draw_pass_layers(rtvs, dsv);
         if !self.clears.pending_clears.is_empty() {
-            // A pending clear of an attached subresource through another
-            // view format cannot be folded: it must land first.
+            let mut rtv_foldable = [false; 8];
+            for (i, v) in rtvs.iter().enumerate().take(8) {
+                rtv_foldable[i] = self.can_fold_clear(v, false, pass_layers);
+            }
+            let dsv_foldable = dsv.is_some_and(|v| self.can_fold_clear(&v, true, pass_layers));
+            let covered_by = |p: &PendingClear, v: &TargetView, is_dsv: bool, foldable: bool| {
+                foldable
+                    && p.view.first_slice >= v.first_slice
+                    && p.view.first_slice < v.first_slice.saturating_add(pass_layers as u32)
+                    && p.matches_slice(v, is_dsv, p.view.first_slice)
+            };
+            // Any pending clear overlapping an attached subresource that cannot
+            // be folded uniformly into this pass (e.g. different view format,
+            // partial slice range, or mismatched clear values across slices)
+            // must land before the draw pass opens.
             let conflicts = |p: &PendingClear| {
-                rtvs.iter().chain(dsv.iter()).any(|v| {
+                let overlaps = rtvs.iter().chain(dsv.iter()).any(|v| {
                     v.resource != 0
                         && v.resource == p.view.resource
                         && v.mip == p.view.mip
-                        && v.first_slice == p.view.first_slice
-                }) && !rtvs.iter().any(|v| p.same_key(v, false))
-                    && !dsv.is_some_and(|v| p.same_key(&v, true))
+                        && v.slices_overlap(&p.view)
+                });
+                if !overlaps {
+                    return false;
+                }
+                let folded_rtv = rtvs
+                    .iter()
+                    .enumerate()
+                    .take(8)
+                    .any(|(i, v)| covered_by(p, v, false, rtv_foldable[i]));
+                let folded_dsv = dsv.is_some_and(|v| covered_by(p, &v, true, dsv_foldable));
+                !folded_rtv && !folded_dsv
             };
             self.flush_clears(&stats::c::cf_view, conflicts)?;
         }
@@ -577,6 +702,9 @@ impl CommandList {
             size.1 = size.1.min((t.height() >> level).max(1));
         };
         let rp = MTL4RenderPassDescriptor::new();
+        if pass_layers > 1 {
+            rp.setRenderTargetArrayLength(pass_layers);
+        }
         let mut sync_targets: Vec<usize> = Vec::with_capacity(rtvs.len() + 1);
         let mut write_targets: Vec<usize> = Vec::with_capacity(rtvs.len() + 1);
         let mut pass_sample_count: Option<usize> = None;
@@ -584,8 +712,8 @@ impl CommandList {
             if v.resource == 0 {
                 continue;
             }
-            let (tex, level, slice) =
-                Self::target_texture(v).ok_or("RTV does not reference a texture")?;
+            let (tex, level, slice) = Self::target_texture_layered(v, pass_layers)
+                .ok_or("RTV does not reference a texture")?;
             fit(&tex, level);
             pass_sample_count.get_or_insert_with(|| tex.sampleCount());
             sync_targets.push(v.resource);
@@ -598,7 +726,7 @@ impl CommandList {
             } else {
                 ca.setSlice(slice);
             }
-            match self.take_clear(v, false) {
+            match self.take_clear(v, false, pass_layers) {
                 Some(ClearKind::Color(c)) => {
                     ca.setLoadAction(MTLLoadAction::Clear);
                     ca.setClearColor(MTLClearColor {
@@ -614,11 +742,11 @@ impl CommandList {
             ca.setStoreAction(MTLStoreAction::Store);
         }
         if let Some(v) = dsv {
-            let (tex, level, slice) =
-                Self::target_texture(&v).ok_or("DSV does not reference a texture")?;
+            let (tex, level, slice) = Self::target_texture_layered(&v, pass_layers)
+                .ok_or("DSV does not reference a texture")?;
             fit(&tex, level);
             pass_sample_count.get_or_insert_with(|| tex.sampleCount());
-            let (cd, cs) = match self.take_clear(&v, true) {
+            let (cd, cs) = match self.take_clear(&v, true, pass_layers) {
                 Some(ClearKind::DepthStencil { depth, stencil }) => (depth, stencil),
                 _ => (None, None),
             };

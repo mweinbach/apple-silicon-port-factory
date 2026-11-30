@@ -1,10 +1,14 @@
 //! DXGI flip-model swapchain on a `CAMetalLayer`.
 //!
 //! The swapchain owns private `MTLTexture` back buffers (what
-//! `GetBuffer` returns); `Present` blits the current one into the next
-//! drawable and presents it. The layer's drawable size follows the buffer
-//! size, so a window/buffer size mismatch is scaled by Core Animation
-//! (DXGI_SCALING_STRETCH).
+//! `GetBuffer` returns); `Present` renders the current one into the next
+//! drawable and presents it. On macOS the `CAMetalLayer`'s `drawableSize`
+//! tracks the window's content bounds × Retina `contentsScale`, and when the
+//! back-buffer dimensions differ from the drawable dimensions (live resize or
+//! non-native fullscreen mode), `render_present_pass` scales the image with
+//! centered aspect-preserving fit (`PresentViewport::aspect_fit`, opaque black
+//! margins, never stretched). On iOS the swapchain owns `drawableSize` at the
+//! normalized logical display resolution.
 //!
 //! Sync-interval-0 presents (tearing allowed) copy the back buffer into a
 //! staging texture on the swapchain's queue and hand it to the present
@@ -424,6 +428,35 @@ fn capture_write(c: Capture, n: u64) {
     }
 }
 
+/// Synchronize `CAMetalLayer.drawableSize` on the main thread.
+///
+/// On macOS, a window-attached layer tracks its real `bounds * contentsScale`
+/// Retina backing pixel size so live resizes and non-native fullscreen modes
+/// never stomp `drawableSize` back to a stale or mismatched swapchain size
+/// (while bare offscreen test layers with zero bounds fall back to `(w, h)`).
+/// On iOS, the swapchain owns `drawableSize` at the normalized logical surface size.
+#[inline]
+fn sync_layer_drawable_size(layer: &CAMetalLayer, fallback_w: u32, fallback_h: u32) {
+    #[cfg(target_os = "macos")]
+    let (dw, dh) = {
+        let bounds = layer.bounds();
+        let scale = layer.contentsScale();
+        crate::viewport::backing_drawable_size(
+            bounds.size.width,
+            bounds.size.height,
+            scale,
+            fallback_w,
+            fallback_h,
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (dw, dh) = (fallback_w.max(1), fallback_h.max(1));
+    layer.setDrawableSize(objc2_core_foundation::CGSize {
+        width: dw as f64,
+        height: dh as f64,
+    });
+}
+
 impl Swapchain {
     /// # Safety
     /// `layer` must be a live `CAMetalLayer*`, or null for an offscreen
@@ -447,7 +480,7 @@ impl Swapchain {
                 l.0.setMaximumDrawableCount(3);
                 #[cfg(target_os = "macos")]
                 l.0.setDisplaySyncEnabled(init_sync);
-                l.0.setDrawableSize(objc2_core_foundation::CGSize { width: w as f64, height: h as f64 });
+                sync_layer_drawable_size(&l.0, w, h);
                 if let Err(e) = unsafe { apply_layer_colorspace(&l.0, init_cs) } {
                     log::warn!(target: "d3d", "swapchain: initial colorspace({init_cs}) failed: {e}");
                 }
@@ -594,7 +627,7 @@ impl Swapchain {
             main(Box::new(move || {
                 l.0.setPixelFormat(mtl_format);
                 l.0.setFramebufferOnly(true);
-                l.0.setDrawableSize(objc2_core_foundation::CGSize { width: w as f64, height: h as f64 });
+                sync_layer_drawable_size(&l.0, w, h);
                 let _ = unsafe { apply_layer_colorspace(&l.0, cs) };
             }));
         }
@@ -2120,6 +2153,35 @@ mod tests {
                     assert_eq!(a, 0xFF, "scaled center ({x},{y}) A");
                 } else {
                     assert_eq!((r, g, b, a), (0, 0, 0, 0xFF), "scaled letterbox ({x},{y}) must be opaque black");
+                }
+            }
+        }
+
+        // 5. 16:9 (16x9) -> ultrawide (28x9) aspect-preserving centered scale + black pillarbox bars.
+        //    Exact viewport is x=6..22 (width 16), y=0..9 (height 9); bars x<6 and x>=22 must be black.
+        let green_16x9: Vec<u8> = [0x00u8, 0xFF, 0x00, 0xFF]
+            .iter()
+            .copied()
+            .cycle()
+            .take(16 * 9 * 4)
+            .collect();
+        let pillar = run_render_present(
+            MTLPixelFormat::RGBA8Unorm,
+            16,
+            9,
+            &green_16x9,
+            MTLPixelFormat::BGRA8Unorm,
+            28,
+            9,
+        );
+        for y in 0..9usize {
+            for x in 0..28usize {
+                let off = (y * 28 + x) * 4;
+                let (b, g, r, a) = (pillar[off], pillar[off + 1], pillar[off + 2], pillar[off + 3]);
+                if (6..22).contains(&x) {
+                    assert_eq!((r, g, b, a), (0, 0xFF, 0, 0xFF), "pillarbox active ({x},{y}) must be green");
+                } else {
+                    assert_eq!((r, g, b, a), (0, 0, 0, 0xFF), "pillarbox bar ({x},{y}) must be opaque black");
                 }
             }
         }

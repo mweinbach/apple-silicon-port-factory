@@ -16,7 +16,7 @@ use crate::user32::input::{self, MouseButton, NativeKey, NativeMouse};
 use crate::user32::window::{self, NativeEvent};
 use crate::user32::{POINT, RECT};
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// Touch event phases passed from the iOS host (`UITouch.Phase`).
@@ -124,10 +124,9 @@ pub fn map_surface_point(
     if raw_w == 0 || raw_h == 0 || dst_w == 0 || dst_h == 0 || (raw_w == dst_w && raw_h == dst_h) {
         return (x_px, y_px);
     }
-    let Some(vp) = display::ContentViewport::fit(raw_w, raw_h, Some((dst_w, dst_h))) else {
-        return (x_px, y_px);
-    };
-    vp.map_surface_px_clamped_f32(x_px, y_px, dst_w, dst_h)
+    let vp = d3d12_metal::viewport::PresentViewport::aspect_fit(dst_w, dst_h, raw_w, raw_h);
+    let (mx, my) = vp.dst_to_src(x_px as f64, y_px as f64);
+    (mx as f32, my as f32)
 }
 
 /// Register the host `UIView`'s `CAMetalLayer*` and initial drawable size in
@@ -168,7 +167,15 @@ pub fn attach_host_surface(layer: *mut c_void, width_px: u32, height_px: u32, sc
 
     let client = RECT::new(0, 0, w as i32, h as i32);
     for hwnd in to_notify {
-        let shared = Arc::new(WindowShared::new(layer as usize, client, s, false));
+        let shared = Arc::new(WindowShared {
+            layer: layer as usize,
+            client_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
+            logical_origin_px: AtomicU64::new(0),
+            logical_size_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
+            swapchain_px: AtomicU64::new(0),
+            scale: AtomicU64::new(s.to_bits()),
+            occluded: AtomicBool::new(false),
+        });
         super::register_shared(hwnd, shared);
         window::native_event(hwnd, NativeEvent::Frame { client });
         window::native_event(hwnd, NativeEvent::Activated(true));
@@ -424,10 +431,18 @@ pub(super) fn window_create(hwnd: usize, desc: NativeDesc) -> bool {
         let scale = if st.scale > 0.0 { st.scale } else { 1.0 };
         (st.layer, w, h, scale)
     };
-    let client = RECT::new(0, 0, w as i32, h as i32);
-    let shared = Arc::new(WindowShared::new(layer, client, scale, layer == 0));
+    let shared = Arc::new(WindowShared {
+        layer,
+        client_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
+        logical_origin_px: AtomicU64::new(0),
+        logical_size_px: AtomicU64::new((w as u64) | ((h as u64) << 32)),
+        swapchain_px: AtomicU64::new(0),
+        scale: AtomicU64::new(scale.to_bits()),
+        occluded: AtomicBool::new(layer == 0),
+    });
     super::register_shared(hwnd, shared);
     if layer != 0 {
+        let client = RECT::new(0, 0, w as i32, h as i32);
         window::native_event(hwnd, NativeEvent::Frame { client });
     }
     true
@@ -469,6 +484,9 @@ pub(super) fn window_set_frame(_hwnd: usize, _client: RECT) {
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(super) fn window_set_style(_hwnd: usize, _desc: NativeDesc) {}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(super) fn window_set_dxgi_fullscreen(_hwnd: usize, _fullscreen: bool, _target_rect: Option<RECT>) {}
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(super) fn window_minimize(_hwnd: usize, _minimize: bool) {}

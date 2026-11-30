@@ -787,6 +787,19 @@ pub fn evict_temporal_scaler_context(context_id: u64) {
         .retain(|k, _| k.context_id != context_id);
 }
 
+#[cfg(test)]
+pub(crate) fn temporal_scaler_count_for_context(context_id: u64) -> usize {
+    let Some(rt) = runtime() else {
+        return 0;
+    };
+    rt.temporal_scalers
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(k, v)| k.context_id == context_id && v.is_some())
+        .count()
+}
+
 /// Fetch or create a cached `MTL4FXTemporalScaler` for `key`.
 /// Unsupported format/dimension combinations are logged clearly and negative-cached
 /// so callers fall back cleanly to spatial/bilinear upscaling without re-probing.
@@ -2038,5 +2051,210 @@ mod tests {
 
         evict_temporal_scaler_context(ctx_b);
         assert!(!has_cached_temporal_scaler(key_b));
+    }
+
+    #[test]
+    fn metalfx_temporal_drs_reuses_single_scaler_across_physical_input_resizes() {
+        if crate::metal::device().is_none() || !is_temporal_enabled() {
+            return;
+        }
+        use crate::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc, TargetView};
+        use crate::metal::queue::{ListType, Queue};
+        use crate::metal::resource::Resource;
+        use crate::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
+
+        const RGBA16_FLOAT: u32 = 10;
+        const D32_FLOAT: u32 = 40;
+        const RG16_FLOAT: u32 = 34;
+        const R8_UNORM: u32 = 61;
+
+        let ctx_id = 0x4452_535F_5245_5553u64;
+        let ctx_out_mv = 0x4452_535F_4F55_544Du64;
+        evict_temporal_scaler_context(ctx_id);
+        evict_temporal_scaler_context(ctx_out_mv);
+
+        let make_tex = |w: u64, h: u32, fmt: u32, flags: u32, name: &str| {
+            let desc = ResourceDesc {
+                Dimension: dim::TEXTURE2D,
+                Width: w,
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleCount: 1,
+                Flags: flags,
+                ..Default::default()
+            };
+            let hp = HeapProperties { Type: heap_type::DEFAULT, ..Default::default() };
+            Resource::new_committed_default(&desc, &hp, name).unwrap()
+        };
+        let make_readback = |bytes: u64| {
+            let desc = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let hp = HeapProperties { Type: heap_type::READBACK, ..Default::default() };
+            Resource::new_committed_default(&desc, &hp, "drs rb").unwrap()
+        };
+
+        let q = Queue::new(ListType::Direct, "mfx drs reuse queue").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+
+        let out = make_tex(
+            128,
+            128,
+            RGBA16_FLOAT,
+            resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS,
+            "drs out",
+        );
+        let rb = make_readback(128 * 8 * 128);
+        let fp = PlacedFootprint {
+            offset: 0,
+            format: RGBA16_FLOAT,
+            width: 128,
+            height: 128,
+            depth: 1,
+            row_pitch: 128 * 8,
+            _pad: 0,
+        };
+
+        // Tuple: (tex_w, tex_h, content_w, content_h, rgb, dynamic_resolution)
+        // Covers:
+        // - physical input textures shrinking/growing per DRS step (128 -> 96 -> 64)
+        // - 3-tier sub-content inside a smaller physical texture (64 < 96 < 128)
+        // - non-DRS frame after DRS scaler exists reusing the single cached scaler
+        let steps: &[(u32, u32, u32, u32, [f32; 3], bool)] = &[
+            (128, 128, 128, 128, [0.8, 0.3, 0.2], true),
+            (96, 96, 96, 96, [0.2, 0.7, 0.4], true),
+            (64, 64, 64, 64, [0.3, 0.4, 0.9], true),
+            (96, 96, 64, 64, [0.6, 0.2, 0.8], true),
+            (96, 96, 96, 96, [0.7, 0.6, 0.2], false),
+        ];
+
+        for (step_idx, &(tw, th, cw, ch, rgb, drs_flag)) in steps.iter().enumerate() {
+            let color = make_tex(tw as u64, th, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "drs color");
+            let depth = make_tex(tw as u64, th, D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "drs depth");
+            let motion = make_tex(tw as u64, th, RG16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "drs motion");
+            let reactive = make_tex(tw as u64, th, R8_UNORM, resource_flags::ALLOW_RENDER_TARGET, "drs reactive");
+            let rtv_c = TargetView::rtv(&color, None).unwrap();
+            let dsv_d = TargetView::dsv(&depth, None).unwrap();
+            let rtv_m = TargetView::rtv(&motion, None).unwrap();
+            let rtv_r = TargetView::rtv(&reactive, None).unwrap();
+
+            l.begin(&alloc).unwrap();
+            unsafe {
+                l.clear_rtv(&rtv_c, [rgb[0], rgb[1], rgb[2], 1.0], &[]).unwrap();
+                l.clear_dsv(&dsv_d, true, 0.5, false, 0, &[]).unwrap();
+                l.clear_rtv(&rtv_m, [0.0, 0.0, 0.0, 0.0], &[]).unwrap();
+                l.clear_rtv(&rtv_r, [0.0, 0.0, 0.0, 0.0], &[]).unwrap();
+            }
+            let mut p = TemporalUpscaleParams::new(&out, &color, &depth, &motion, [cw, ch], [128, 128]);
+            p.context_id = ctx_id;
+            p.reactive_mask = Some(&reactive);
+            p.auto_exposure = true;
+            p.dynamic_resolution = drs_flag;
+            p.reset = true;
+            assert_eq!(
+                l.upscale_temporal_with_backend(&p).unwrap(),
+                UpscaleBackend::TemporalMetalFx,
+                "step {step_idx} ({tw}x{th}, content {cw}x{ch}) must use native MTL4FXTemporalScaler"
+            );
+            assert_eq!(
+                temporal_scaler_count_for_context(ctx_id),
+                1,
+                "step {step_idx} ({tw}x{th}, content {cw}x{ch}, drs={drs_flag}) must reuse the single cached DRS scaler"
+            );
+            l.copy_texture_region(
+                CopyLoc::Footprint(&rb, fp),
+                [0, 0, 0],
+                CopyLoc::Subresource(&out, 0),
+                None,
+            )
+            .unwrap();
+            l.close().unwrap();
+            q.execute_command_lists(&mut [&mut l]);
+            q.wait_idle();
+            alloc.reset();
+
+            let px = unsafe { std::slice::from_raw_parts(rb.cpu_ptr().unwrap() as *const u16, 128 * 128 * 4) };
+            for &(sx, sy) in &[(8usize, 8usize), (64, 64), (120, 120)] {
+                let base = (sy * 128 + sx) * 4;
+                let r = f16_to_f32(px[base]);
+                let g = f16_to_f32(px[base + 1]);
+                let b = f16_to_f32(px[base + 2]);
+                assert!(
+                    (r - rgb[0]).abs() < 0.2 && (g - rgb[1]).abs() < 0.2 && (b - rgb[2]).abs() < 0.2,
+                    "step {step_idx} ({tw}x{th}, content {cw}x{ch}) pixel ({sx},{sy}) = ({r},{g},{b}), expected {:?}",
+                    rgb
+                );
+            }
+        }
+
+        // Out-of-range scale (8x > max_scale) must fall back before creating any new temporal scaler.
+        {
+            let color = make_tex(16, 16, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "drs oob color");
+            let depth = make_tex(16, 16, D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "drs oob depth");
+            let motion = make_tex(16, 16, RG16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "drs oob motion");
+            l.begin(&alloc).unwrap();
+            let mut p = TemporalUpscaleParams::new(&out, &color, &depth, &motion, [16, 16], [128, 128]);
+            p.context_id = ctx_id;
+            p.dynamic_resolution = true;
+            p.reset = true;
+            assert_eq!(
+                l.upscale_temporal_with_backend(&p).unwrap(),
+                UpscaleBackend::SpatialMetalFx,
+                "out-of-range DRS scale must fall back cleanly"
+            );
+            assert_eq!(
+                temporal_scaler_count_for_context(ctx_id),
+                1,
+                "out-of-range DRS scale must not compile a second temporal scaler"
+            );
+            l.close().unwrap();
+            q.execute_command_lists(&mut [&mut l]);
+            q.wait_idle();
+            alloc.reset();
+        }
+
+        // Output-resolution motion vectors also reuse 1 DRS scaler across physical input resizes.
+        {
+            let motion_hr = make_tex(128, 128, RG16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "drs out mv");
+            let rtv_mhr = TargetView::rtv(&motion_hr, None).unwrap();
+            for &(tw, th) in &[(128u32, 128u32), (96, 96)] {
+                let color = make_tex(tw as u64, th, RGBA16_FLOAT, resource_flags::ALLOW_RENDER_TARGET, "drs omv color");
+                let depth = make_tex(tw as u64, th, D32_FLOAT, resource_flags::ALLOW_DEPTH_STENCIL, "drs omv depth");
+                let rtv_c = TargetView::rtv(&color, None).unwrap();
+                let dsv_d = TargetView::dsv(&depth, None).unwrap();
+                l.begin(&alloc).unwrap();
+                unsafe {
+                    l.clear_rtv(&rtv_c, [0.4, 0.6, 0.8, 1.0], &[]).unwrap();
+                    l.clear_dsv(&dsv_d, true, 0.5, false, 0, &[]).unwrap();
+                    l.clear_rtv(&rtv_mhr, [0.0, 0.0, 0.0, 0.0], &[]).unwrap();
+                }
+                let mut p = TemporalUpscaleParams::new(&out, &color, &depth, &motion_hr, [tw, th], [128, 128]);
+                p.context_id = ctx_out_mv;
+                p.auto_exposure = true;
+                p.dynamic_resolution = true;
+                p.output_resolution_motion_vectors = true;
+                p.reset = true;
+                let backend = l.upscale_temporal_with_backend(&p).unwrap();
+                assert_eq!(backend, UpscaleBackend::TemporalMetalFx);
+                assert_eq!(temporal_scaler_count_for_context(ctx_out_mv), 1);
+                l.close().unwrap();
+                q.execute_command_lists(&mut [&mut l]);
+                q.wait_idle();
+                alloc.reset();
+            }
+        }
+
+        evict_temporal_scaler_context(ctx_id);
+        evict_temporal_scaler_context(ctx_out_mv);
     }
 }

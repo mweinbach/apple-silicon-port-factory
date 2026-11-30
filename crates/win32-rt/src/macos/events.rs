@@ -122,7 +122,11 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                         input::native_mouse(NativeMouse::Move { hwnd: target, client, screen, dx, dy });
                     } else {
                         let raw_screen = display::cocoa_point_to_px(sx, sy);
-                        if let Some(c) = crate::user32::cursor::clip_violation(clamped_screen)
+                        let unclamped_screen = window_viewport_geometry(hwnd)
+                            .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                            .map(|(_, s)| s)
+                            .unwrap_or(raw_screen);
+                        if let Some(c) = crate::user32::cursor::clip_violation(unclamped_screen)
                             .or_else(|| crate::user32::cursor::clip_violation(raw_screen))
                         {
                             super::appkit::cursor_warp(c);

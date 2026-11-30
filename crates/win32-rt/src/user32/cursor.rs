@@ -2705,6 +2705,7 @@ mod tests {
             let prev_active = super::super::input::app_active();
             let prev_win = super::super::input::active_window();
             let prev_dxgi = crate::macos::dxgi_fullscreen_active();
+            let prev_borderless = crate::macos::borderless_fullscreen_active();
             let prev_in_client = crate::macos::mouse_in_client();
             let prev_on_nc = crate::macos::mouse_on_nonclient();
             let prev_resizing = crate::macos::live_resizing();
@@ -2725,6 +2726,7 @@ mod tests {
             super::super::input::set_active_window(0x1000, true);
             SHOW_COUNT.store(-1, Ordering::Release);
             crate::macos::set_dxgi_fullscreen_active(false);
+            crate::macos::set_borderless_fullscreen_active(false);
             crate::macos::set_mouse_in_client(true);
             crate::macos::set_mouse_on_nonclient(false);
             crate::macos::set_live_resizing(false);
@@ -2773,7 +2775,15 @@ mod tests {
             assert_eq!(ClipCursor(std::ptr::null()), TRUE);
             assert!(!relative_mode());
 
-            // 6. Runtime DXGI borderless fullscreen enables lock_cursor_allowed + relative mode.
+            // 6. Runtime DXGI or borderless fullscreen enables lock_cursor_allowed + relative mode.
+            crate::macos::set_borderless_fullscreen_active(true);
+            update_state();
+            assert!(crate::macos::lock_cursor_allowed());
+            assert!(relative_mode());
+            crate::macos::set_borderless_fullscreen_active(false);
+            update_state();
+            assert!(!crate::macos::lock_cursor_allowed());
+            assert!(!relative_mode());
             crate::macos::set_dxgi_fullscreen_active(true);
             update_state();
             assert!(crate::macos::lock_cursor_allowed());
@@ -2800,6 +2810,7 @@ mod tests {
             // Restore baseline state.
             super::super::input::native_deactivated(0x1000);
             crate::macos::set_dxgi_fullscreen_active(prev_dxgi);
+            crate::macos::set_borderless_fullscreen_active(prev_borderless);
             crate::macos::set_mouse_in_client(prev_in_client);
             crate::macos::set_mouse_on_nonclient(prev_on_nc);
             crate::macos::set_live_resizing(prev_resizing);

@@ -5433,15 +5433,19 @@ mod tests {
             const TEST_HWND: usize = 0x0000_7F00_0001_4B56;
             #[cfg(target_os = "macos")]
             let _hwnd_guard = {
+                use std::sync::atomic::{AtomicBool, AtomicU64};
                 use std::sync::Arc;
                 let layer = objc2_quartz_core::CAMetalLayer::new();
                 let layer_ptr = objc2::rc::Retained::as_ptr(&layer) as usize;
-                let shared = Arc::new(crate::macos::WindowShared::new(
-                    layer_ptr,
-                    crate::user32::RECT::new(0, 0, 640, 480),
-                    1.0,
-                    false,
-                ));
+                let shared = Arc::new(crate::macos::WindowShared {
+                    layer: layer_ptr,
+                    client_px: AtomicU64::new(640u64 | (480u64 << 32)),
+                    logical_origin_px: AtomicU64::new(0),
+                    logical_size_px: AtomicU64::new(640u64 | (480u64 << 32)),
+                    swapchain_px: AtomicU64::new(0),
+                    scale: AtomicU64::new(1.0f64.to_bits()),
+                    occluded: AtomicBool::new(false),
+                });
                 crate::macos::register_shared(TEST_HWND, shared);
                 TestHwndGuard {
                     hwnd: TEST_HWND,
