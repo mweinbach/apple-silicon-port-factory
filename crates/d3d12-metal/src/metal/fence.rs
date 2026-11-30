@@ -289,10 +289,13 @@ impl Fence {
             self.sig_queue.store(0, Ordering::Release);
             return;
         }
+        let sig_q = self.sig_queue.swap(0, Ordering::AcqRel);
+        if sig_q != 0 {
+            super::queue::Queue::drain_commit_worker_by_addr(sig_q);
+        }
         self.pending_sig_queue.store(0, Ordering::Release);
         self.pending_sig_value.store(0, Ordering::Release);
         self.poll_count.store(0, Ordering::Release);
-        self.sig_queue.store(0, Ordering::Release);
         self.ev.setSignaledValue(v);
         self.note_cpu_signal_applied(v);
     }

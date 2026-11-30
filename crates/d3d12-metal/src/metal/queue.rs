@@ -70,6 +70,17 @@ pub fn async_commit() -> bool {
     *ON.get_or_init(|| std::env::var_os("PORT_ASYNC_COMMIT").is_some_and(|v| v != "0"))
 }
 
+/// `PORT_ASYNC_ML_COMMIT`: selectively offload Direct-queue `MTL4CommandQueue::commit:count:`
+/// batches containing MetalFX / ML work (`CommandList::has_ml_work`) onto the queue's
+/// lazy in-order [`CommitWorker`] while keeping ordinary render/compute commits inline.
+/// While an offloaded ML commit is in flight, subsequent commits, signals, and waits on
+/// the same queue serialize behind it on the worker to preserve strict FIFO order.
+/// Default **on** (`PORT_ASYNC_ML_COMMIT=0` disables).
+pub fn async_ml_commit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PORT_ASYNC_ML_COMMIT").is_none_or(|v| v != "0"))
+}
+
 /// `D3D12_COMMAND_LIST_TYPE`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListType {
@@ -129,11 +140,19 @@ pub struct Queue {
     /// `submit_d3d_lists` calls coalesced into a single `MTL4CommandQueue::commit:count:`
     /// batch when ordering, fence, and signal semantics allow.
     has_pending_cbs: AtomicBool,
+    /// True when at least one buffered command buffer in `pending_cbs` recorded
+    /// MetalFX / ML work (`CommandList::has_ml_work`), selecting async commit offload
+    /// when `PORT_ASYNC_ML_COMMIT=1`.
+    pending_has_ml: AtomicBool,
     pending_cbs: Mutex<Vec<(Retained<MtlCommandBuffer>, usize)>>,
     /// True while a thread holding `self.submit` is transferring buffered CBs into a
     /// synchronous `MTL4CommandQueue::commit:count:` call (closes the race window between
     /// draining `pending_cbs` and `commit:count:` returning).
     sync_committing: AtomicBool,
+    /// When true (`PORT_ASYNC_COMMIT=1`), route every commit/signal/wait on this queue
+    /// through `commit_worker`; when false, only route ML batches (and follow-up ops
+    /// queued while an offloaded op is still in flight).
+    async_commit_all: bool,
     /// Optional dedicated in-order commit worker for non-swapchain Direct queues so
     /// slow MetalFX `preCommit` calls never stall `d3d12-metal-cs`.
     commit_worker: Option<Arc<CommitWorker>>,
@@ -149,6 +168,8 @@ const MAX_COALESCED_CBS: usize = 4;
 static GLOBAL_PENDING_CBS: AtomicUsize = AtomicUsize::new(0);
 /// Total command buffers currently queued or executing on async [`CommitWorker`] threads.
 static GLOBAL_INFLIGHT_COMMIT_CBS: AtomicUsize = AtomicUsize::new(0);
+/// Total ops (commits, signals, waits) currently queued or executing on async [`CommitWorker`] threads.
+static GLOBAL_INFLIGHT_COMMIT_OPS: AtomicUsize = AtomicUsize::new(0);
 /// Total live queues currently holding deferred fence signals.
 static GLOBAL_PENDING_SIGS: AtomicUsize = AtomicUsize::new(0);
 
@@ -334,10 +355,17 @@ impl CommitWorker {
                 GLOBAL_INFLIGHT_COMMIT_CBS.fetch_sub(committed_cbs, Ordering::AcqRel);
             }
             self.in_flight_ops.fetch_sub(1, Ordering::AcqRel);
+            GLOBAL_INFLIGHT_COMMIT_OPS.fetch_sub(1, Ordering::AcqRel);
             if g.waiters > 0 {
                 self.done_cv.notify_all();
             }
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
     }
 
     fn enqueue_commit(self: &Arc<Self>, cbs: Vec<(Retained<MtlCommandBuffer>, usize)>) {
@@ -348,6 +376,7 @@ impl CommitWorker {
         let n = cbs.len();
         let mut g = self.inner.lock().unwrap();
         g.queue.push_back(CommitOp::Commit(cbs));
+        GLOBAL_INFLIGHT_COMMIT_OPS.fetch_add(1, Ordering::SeqCst);
         self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
         self.in_flight_cbs.fetch_add(n, Ordering::SeqCst);
         GLOBAL_INFLIGHT_COMMIT_CBS.fetch_add(n, Ordering::SeqCst);
@@ -375,6 +404,7 @@ impl CommitWorker {
         let n = cbs.len();
         let mut g = self.inner.lock().unwrap();
         g.queue.push_back(CommitOp::CommitAndSignals { cbs, signals });
+        GLOBAL_INFLIGHT_COMMIT_OPS.fetch_add(1, Ordering::SeqCst);
         self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
         if n > 0 {
             self.in_flight_cbs.fetch_add(n, Ordering::SeqCst);
@@ -387,6 +417,7 @@ impl CommitWorker {
         self.ensure_started();
         let mut g = self.inner.lock().unwrap();
         g.queue.push_back(CommitOp::Signal(ev, val));
+        GLOBAL_INFLIGHT_COMMIT_OPS.fetch_add(1, Ordering::SeqCst);
         self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
         self.work_cv.notify_one();
     }
@@ -395,6 +426,7 @@ impl CommitWorker {
         self.ensure_started();
         let mut g = self.inner.lock().unwrap();
         g.queue.push_back(CommitOp::Wait(ev, val));
+        GLOBAL_INFLIGHT_COMMIT_OPS.fetch_add(1, Ordering::SeqCst);
         self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
         self.work_cv.notify_one();
     }
@@ -859,12 +891,13 @@ struct TakenPendingCbs<'a> {
     q: &'a Queue,
     cbs: Vec<(Retained<MtlCommandBuffer>, usize)>,
     pending_count: usize,
+    has_ml: bool,
 }
 
 impl<'a> TakenPendingCbs<'a> {
     #[inline]
     fn empty(q: &'a Queue) -> Self {
-        Self { q, cbs: Vec::new(), pending_count: 0 }
+        Self { q, cbs: Vec::new(), pending_count: 0, has_ml: false }
     }
 
     #[inline]
@@ -913,15 +946,30 @@ impl Queue {
     }
 
     pub fn new(kind: ListType, label: &str) -> Option<Queue> {
-        Self::new_inner(kind, label, async_commit())
+        Self::new_inner(kind, label, async_commit(), async_ml_commit())
     }
 
     #[cfg(test)]
     fn new_with_async_commit(kind: ListType, label: &str, use_async_commit: bool) -> Option<Queue> {
-        Self::new_inner(kind, label, use_async_commit)
+        Self::new_inner(kind, label, use_async_commit, false)
     }
 
-    fn new_inner(kind: ListType, label: &str, use_async_commit: bool) -> Option<Queue> {
+    #[cfg(test)]
+    fn new_with_async_modes(
+        kind: ListType,
+        label: &str,
+        use_async_commit: bool,
+        use_async_ml_commit: bool,
+    ) -> Option<Queue> {
+        Self::new_inner(kind, label, use_async_commit, use_async_ml_commit)
+    }
+
+    fn new_inner(
+        kind: ListType,
+        label: &str,
+        use_async_commit: bool,
+        use_async_ml_commit: bool,
+    ) -> Option<Queue> {
         let d = super::device()?;
         let desc = MTL4CommandQueueDescriptor::new();
         desc.setLabel(Some(&objc2_foundation::NSString::from_str(label)));
@@ -930,7 +978,8 @@ impl Queue {
         let lower = label.to_ascii_lowercase();
         let is_swapchain_internal = lower.contains("swapchain") || lower.contains("present");
         let allow_direct_coalesce = kind == ListType::Direct && !is_swapchain_internal;
-        let commit_worker = if allow_direct_coalesce && use_async_commit {
+        let async_commit_all = allow_direct_coalesce && use_async_commit;
+        let commit_worker = if allow_direct_coalesce && (use_async_commit || use_async_ml_commit) {
             Some(CommitWorker::new(q.clone(), kind, is_swapchain_internal))
         } else {
             None
@@ -954,8 +1003,10 @@ impl Queue {
             has_deferred_signals: AtomicBool::new(false),
             deferred_signals: Mutex::new(Vec::new()),
             has_pending_cbs: AtomicBool::new(false),
+            pending_has_ml: AtomicBool::new(false),
             pending_cbs: Mutex::new(Vec::new()),
             sync_committing: AtomicBool::new(false),
+            async_commit_all,
             commit_worker,
         })
     }
@@ -1010,6 +1061,26 @@ impl Queue {
         });
     }
 
+    /// Drain any in-flight async [`CommitWorker`] ops on `q_addr` without holding
+    /// `active_queues` or `q.submit` (used by `Fence::signal_cpu` when no deferred
+    /// signal remains in `deferred_signals` but an earlier flushed `signalEvent`
+    /// may still be queued on `CommitWorker`).
+    pub(crate) fn drain_commit_worker_by_addr(q_addr: usize) {
+        if q_addr == 0 || GLOBAL_INFLIGHT_COMMIT_OPS.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let cw = Self::with_live_queue(q_addr, |q| {
+            q.commit_worker
+                .as_ref()
+                .filter(|cw| cw.in_flight_ops.load(Ordering::Acquire) > 0)
+                .cloned()
+        })
+        .flatten();
+        if let Some(cw) = cw {
+            cw.drain();
+        }
+    }
+
     #[inline]
     fn stamp_pending_pass_logs_locked(&self) {
         if self.pending_log_count.load(Ordering::Relaxed) == 0 {
@@ -1022,6 +1093,25 @@ impl Queue {
         }
     }
 
+    /// Return the queue's [`CommitWorker`] when this operation (holding `self.submit`)
+    /// must be offloaded:
+    /// - always when `PORT_ASYNC_COMMIT=1` (`self.async_commit_all`),
+    /// - when this batch contains MetalFX / ML work (`batch_has_ml`), or
+    /// - while `CommitWorker` still has any in-flight op (`in_flight_ops > 0`), so
+    ///   subsequent commits, signals, and waits serialize in strict FIFO queue order.
+    #[inline]
+    fn use_commit_worker_locked(&self, batch_has_ml: bool) -> Option<&Arc<CommitWorker>> {
+        let cw = self.commit_worker.as_ref()?;
+        if self.async_commit_all
+            || batch_has_ml
+            || cw.in_flight_ops.load(Ordering::Acquire) > 0
+        {
+            Some(cw)
+        } else {
+            None
+        }
+    }
+
     #[inline]
     fn dispatch_commit_locked(&self, mut taken: TakenPendingCbs<'_>) {
         if taken.is_empty() {
@@ -1030,7 +1120,7 @@ impl Queue {
         self.stamp_pending_pass_logs_locked();
         let n = taken.cbs.len();
         record_test_commit(n);
-        if let Some(cw) = &self.commit_worker {
+        if let Some(cw) = self.use_commit_worker_locked(taken.has_ml) {
             let cbs = std::mem::take(&mut taken.cbs);
             cw.enqueue_commit(cbs);
             taken.release_pending_accounting();
@@ -1050,12 +1140,15 @@ impl Queue {
         mut taken: TakenPendingCbs<'_>,
         signals: Vec<(Retained<MtlEvent>, u64)>,
     ) {
+        if taken.is_empty() && signals.is_empty() {
+            return;
+        }
         let n = taken.cbs.len();
         if n > 0 {
             self.stamp_pending_pass_logs_locked();
             record_test_commit(n);
         }
-        if let Some(cw) = &self.commit_worker {
+        if let Some(cw) = self.use_commit_worker_locked(taken.has_ml) {
             let cbs = std::mem::take(&mut taken.cbs);
             cw.enqueue_commit_and_signals(cbs, signals);
             taken.release_pending_accounting();
@@ -1073,7 +1166,7 @@ impl Queue {
 
     #[inline]
     fn dispatch_wait_locked(&self, ev: &MtlEvent, val: u64) {
-        if let Some(cw) = &self.commit_worker {
+        if let Some(cw) = self.use_commit_worker_locked(false) {
             cw.enqueue_wait(ev.retain(), val);
         } else {
             self.q.waitForEvent_value(ProtocolObject::from_ref(ev), val);
@@ -1089,6 +1182,7 @@ impl Queue {
         if !self.has_pending_cbs.load(Ordering::Acquire) {
             return TakenPendingCbs::empty(self);
         }
+        let has_ml = self.pending_has_ml.swap(false, Ordering::AcqRel);
         let cbs = {
             let mut pc = self.pending_cbs.lock().unwrap();
             std::mem::take(&mut *pc)
@@ -1097,7 +1191,7 @@ impl Queue {
         if pending_count == 0 {
             self.has_pending_cbs.store(false, Ordering::Release);
         }
-        TakenPendingCbs { q: self, cbs, pending_count }
+        TakenPendingCbs { q: self, cbs, pending_count, has_ml }
     }
 
     /// Flush any buffered uncommitted command buffers on `self.q` in a single
@@ -1466,7 +1560,16 @@ impl Queue {
 
     /// Commit closed command buffers in order and eagerly signal `self.timeline`,
     /// folding in any previously deferred `unsignaled` command buffers or `PassLog`s.
-    pub fn submit_with_logs(&self, cbs: &[&MtlCommandBuffer], mut logs: Vec<super::passtiming::PassLog>) -> u64 {
+    pub fn submit_with_logs(&self, cbs: &[&MtlCommandBuffer], logs: Vec<super::passtiming::PassLog>) -> u64 {
+        self.submit_with_logs_inner(cbs, logs, false)
+    }
+
+    fn submit_with_logs_inner(
+        &self,
+        cbs: &[&MtlCommandBuffer],
+        mut logs: Vec<super::passtiming::PassLog>,
+        cbs_has_ml: bool,
+    ) -> u64 {
         self.ensure_registered_active();
         let cb_ptrs: Vec<usize> = if crate::mesh::has_active_mesh_icbs() {
             cbs.iter().map(|&cb| cb as *const MtlCommandBuffer as usize).collect()
@@ -1492,7 +1595,8 @@ impl Queue {
             let mut pending = self.take_pending_cbs_locked();
             let mut sigs = self.take_deferred_fence_signals_locked();
             let (v, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
-            if self.commit_worker.is_some() {
+            let batch_has_ml = pending.has_ml || cbs_has_ml;
+            if self.use_commit_worker_locked(batch_has_ml).is_some() {
                 if !cbs.is_empty() {
                     pending.cbs.reserve(cbs.len());
                     for &cb in cbs {
@@ -1501,6 +1605,7 @@ impl Queue {
                     self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                     SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                 }
+                pending.has_ml = batch_has_ml;
                 self.timeline.note_gpu_signal_emitted(v);
                 sigs.push((self.timeline.ev.clone(), v));
                 self.dispatch_commit_and_signals_locked(pending, sigs);
@@ -1721,7 +1826,7 @@ impl Queue {
             let timeline_value = if !batch.overflow.is_empty() {
                 let refs: Vec<&MtlCommandBuffer> =
                     batch.overflow.iter().map(|(c, _)| &**c).collect();
-                self.submit_with_logs(&refs, batch.pass_logs)
+                self.submit_with_logs_inner(&refs, batch.pass_logs, batch.any_ml_work)
             } else {
                 let mut stack: [std::mem::MaybeUninit<&MtlCommandBuffer>; PREPARED_INLINE_CAP] =
                     [const { std::mem::MaybeUninit::uninit() }; PREPARED_INLINE_CAP];
@@ -1734,7 +1839,7 @@ impl Queue {
                         batch.inline_len,
                     )
                 };
-                self.submit_with_logs(refs, batch.pass_logs)
+                self.submit_with_logs_inner(refs, batch.pass_logs, batch.any_ml_work)
             };
             return ExecuteResult { submitted_cbs, timeline_value };
         }
@@ -1792,6 +1897,9 @@ impl Queue {
                                 }
                             }
                         }
+                        if batch.any_ml_work {
+                            self.pending_has_ml.store(true, Ordering::Release);
+                        }
                         self.has_pending_cbs.store(true, Ordering::Release);
                         (had, pc.len())
                     };
@@ -1816,12 +1924,12 @@ impl Queue {
                     } else {
                         self.pending_log_count.load(Ordering::Relaxed)
                     };
-                    if batch.any_ml_work || new_len >= MAX_COALESCED_CBS {
-                        self.flush_pending_cbs_locked();
-                    }
                     if total_logs >= 8 {
                         self.flush_timeline_locked()
                     } else {
+                        if batch.any_ml_work || new_len >= MAX_COALESCED_CBS {
+                            self.flush_pending_cbs_locked();
+                        }
                         super::encstats::inc(&super::encstats::c::submit_nosig);
                         let (next, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
                         next - 1
@@ -3072,10 +3180,26 @@ mod tests {
             assert!(!async_commit(), "PORT_ASYNC_COMMIT must default OFF");
             let default_direct = Queue::new(ListType::Direct, "default direct").unwrap();
             assert!(
-                default_direct.commit_worker.is_none(),
-                "default Direct queue must commit inline when PORT_ASYNC_COMMIT is unset"
+                !default_direct.async_commit_all,
+                "default Direct queue must keep non-ML commits inline when PORT_ASYNC_COMMIT is unset"
             );
+            if std::env::var_os("PORT_ASYNC_ML_COMMIT").is_none() {
+                assert!(async_ml_commit(), "PORT_ASYNC_ML_COMMIT must default ON");
+                let cw = default_direct
+                    .commit_worker
+                    .as_ref()
+                    .expect("default Direct queue must construct lazy CommitWorker for ML offload");
+                assert!(
+                    !cw.is_started(),
+                    "lazy CommitWorker must not spawn a thread before ML work is submitted"
+                );
+            }
         }
+        let inline_only = Queue::new_with_async_modes(ListType::Direct, "inline only", false, false).unwrap();
+        assert!(
+            inline_only.commit_worker.is_none(),
+            "Direct queue with both async modes disabled must not allocate CommitWorker"
+        );
         let direct = Queue::new_with_async_commit(ListType::Direct, "async commit direct", true).unwrap();
         let present =
             Queue::new_with_async_commit(ListType::Direct, "swapchain present queue", true).unwrap();
@@ -3167,6 +3291,150 @@ mod tests {
         f_cpu.signal_cpu(5);
         direct.wait_idle();
         assert_eq!(f_cpu.completed(), 5);
+    }
+
+    #[test]
+    fn selective_async_ml_commit_keeps_non_ml_inline_and_offloads_ml_in_order_on_gpu() {
+        use super::super::cmdlist::{Barrier, CommandAllocator, CommandList};
+        use super::super::resource::Resource;
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        if super::super::device().is_none() {
+            return;
+        }
+        let direct =
+            Queue::new_with_async_modes(ListType::Direct, "selective ml direct", false, true)
+                .unwrap();
+        let copy =
+            Queue::new_with_async_modes(ListType::Copy, "selective ml copy", false, true).unwrap();
+        let present = Queue::new_with_async_modes(
+            ListType::Direct,
+            "swapchain present selective",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!direct.async_commit_all);
+        let cw = direct.commit_worker.as_ref().expect("selective ML Direct queue has lazy worker");
+        assert!(!cw.is_started(), "worker must start lazily only on ML work");
+        assert!(copy.commit_worker.is_none(), "Copy queue must never allocate CommitWorker");
+        assert!(
+            present.commit_worker.is_none(),
+            "swapchain-internal queue must never allocate CommitWorker"
+        );
+
+        let make_buf = |ty: u32, fill: u32| -> Resource {
+            let d = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let hp = HeapProperties { Type: ty, ..Default::default() };
+            let r = Resource::new_committed_default(&d, &hp, "selective ml test buf").unwrap();
+            if let Some(p) = r.cpu_ptr() {
+                unsafe { std::ptr::write_unaligned(p as *mut u32, fill) };
+            }
+            r
+        };
+        let up1 = make_buf(heap_type::UPLOAD, 0xAAAA_1111);
+        let up2 = make_buf(heap_type::UPLOAD, 0xBBBB_2222);
+        let up3 = make_buf(heap_type::UPLOAD, 0xCCCC_3333);
+        let mid = make_buf(heap_type::DEFAULT, 0);
+        let rb = make_buf(heap_type::READBACK, 0);
+
+        let a1 = CommandAllocator::new(ListType::Direct).unwrap();
+        let a2 = CommandAllocator::new(ListType::Direct).unwrap();
+        let a_copy = CommandAllocator::new(ListType::Copy).unwrap();
+        let mut l1 = CommandList::new(ListType::Direct).unwrap();
+        let mut l2 = CommandList::new(ListType::Direct).unwrap();
+        let mut l_copy = CommandList::new(ListType::Copy).unwrap();
+
+        // 1) Non-ML submit + signal + wait + flush must execute 100% inline and NEVER
+        //    spawn CommitWorker's background thread.
+        let f_inline = Fence::new(0).unwrap();
+        l1.begin(&a1).unwrap();
+        l1.copy_buffer(&mid, 0, &up1, 0, 16).unwrap();
+        l1.close().unwrap();
+        let _ = direct.execute_command_lists(&mut [&mut l1]);
+        direct.signal(&f_inline, 1);
+        let v_inline = direct.flush_timeline();
+        copy.wait(&direct.timeline, v_inline);
+        l_copy.begin(&a_copy).unwrap();
+        l_copy.copy_buffer(&rb, 0, &mid, 0, 16).unwrap();
+        l_copy.close().unwrap();
+        let _ = copy.execute_command_lists(&mut [&mut l_copy]);
+        copy.wait_idle();
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+            0xAAAA_1111
+        );
+        assert!(
+            !cw.is_started(),
+            "non-ML commits, signals, and flushes must stay inline without starting CommitWorker"
+        );
+        a1.reset();
+        a_copy.reset();
+
+        // 2) ML-flagged submit starts CommitWorker and serializes immediate follow-up
+        //    non-ML submits, cross-queue waits, and CB reuse in strict FIFO order.
+        l1.begin(&a1).unwrap();
+        l1.copy_buffer(&mid, 0, &up1, 0, 16).unwrap();
+        l1.has_ml_work = true;
+        l1.close().unwrap();
+        let _ = direct.execute_command_lists(&mut [&mut l1]);
+        assert!(cw.is_started(), "ML-flagged submit must dispatch onto CommitWorker");
+
+        l2.begin(&a2).unwrap();
+        l2.barrier_list(&[Barrier::Transition(&mid as *const Resource as usize, 0x400, 0x400)]);
+        l2.copy_buffer(&mid, 0, &up2, 0, 16).unwrap();
+        l2.close().unwrap();
+        let _ = direct.execute_command_lists(&mut [&mut l2]);
+
+        let v_ml = direct.flush_timeline();
+        copy.wait(&direct.timeline, v_ml);
+        l_copy.begin(&a_copy).unwrap();
+        l_copy.copy_buffer(&rb, 0, &mid, 0, 16).unwrap();
+        l_copy.close().unwrap();
+        let _ = copy.execute_command_lists(&mut [&mut l_copy]);
+        copy.wait_idle();
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+            0xBBBB_2222,
+            "selective ML offload must preserve strict FIFO order across ML + follow-up + Copy wait"
+        );
+
+        // 3) Immediate re-begin of ML list while CommitWorker may still be committing it
+        //    plus non-coalesced ML path (`set_submit_coalesce(false)`).
+        direct.set_submit_coalesce(false);
+        a1.reset();
+        a2.reset();
+        l1.begin(&a1).unwrap();
+        l1.copy_buffer(&rb, 0, &up2, 0, 16).unwrap();
+        l1.has_ml_work = true;
+        l1.close().unwrap();
+        let _ = direct.execute_command_lists(&mut [&mut l1]);
+        l1.begin(&a2).unwrap();
+        l1.copy_buffer(&rb, 0, &up3, 0, 16).unwrap();
+        l1.close().unwrap();
+        let _ = direct.execute_command_lists(&mut [&mut l1]);
+        direct.wait_idle();
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+            0xCCCC_3333
+        );
+
+        // 4) `Fence::signal_cpu` after flushed GPU signal drains any in-flight CommitWorker op.
+        let f_cpu = Fence::new(0).unwrap();
+        direct.signal(&f_cpu, 1);
+        let _ = direct.flush_timeline();
+        f_cpu.signal_cpu(9);
+        direct.wait_idle();
+        assert_eq!(f_cpu.completed(), 9);
     }
 
     #[test]
