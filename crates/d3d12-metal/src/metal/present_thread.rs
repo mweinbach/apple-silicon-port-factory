@@ -496,24 +496,30 @@ fn present_render_pso(
 }
 
 #[inline]
-fn aspect_fit_viewport(sw: usize, sh: usize, dw: usize, dh: usize) -> MTLViewport {
-    let fw = dw as f64;
-    let fh = dh as f64;
-    let fsw = sw.max(1) as f64;
-    let fsh = sh.max(1) as f64;
-    let scale = (fw / fsw).min(fh / fsh);
-    let rw = fsw * scale;
-    let rh = fsh * scale;
-    let ox = (fw - rw) * 0.5;
-    let oy = (fh - rh) * 0.5;
-    MTLViewport {
-        originX: ox,
-        originY: oy,
-        width: rw,
-        height: rh,
-        znear: 0.0,
-        zfar: 1.0,
-    }
+fn aspect_fit_viewport(sw: usize, sh: usize, dw: usize, dh: usize) -> (MTLViewport, MTLScissorRect) {
+    let vp = crate::viewport::PresentViewport::aspect_fit(
+        sw.min(u32::MAX as usize) as u32,
+        sh.min(u32::MAX as usize) as u32,
+        dw.min(u32::MAX as usize) as u32,
+        dh.min(u32::MAX as usize) as u32,
+    );
+    let (sx, sy, swidth, sheight) = vp.dst_scissor_u32();
+    (
+        MTLViewport {
+            originX: vp.origin_x,
+            originY: vp.origin_y,
+            width: vp.width,
+            height: vp.height,
+            znear: 0.0,
+            zfar: 1.0,
+        },
+        MTLScissorRect {
+            x: sx as usize,
+            y: sy as usize,
+            width: swidth as usize,
+            height: sheight as usize,
+        },
+    )
 }
 
 /// Present `src` into a `CAMetalLayer.framebufferOnly = true` drawable texture `dst`
@@ -585,7 +591,9 @@ pub(crate) fn render_present_pass(
     );
     re.setRenderPipelineState(&pso);
     if !same_size {
-        re.setViewport(aspect_fit_viewport(sw, sh, dw, dh));
+        let (vp, scissor) = aspect_fit_viewport(sw, sh, dw, dh);
+        re.setViewport(vp);
+        re.setScissorRect(scissor);
     }
     let bind_and_draw = |table: &ProtocolObject<dyn MTL4ArgumentTable>| unsafe {
         table.setTexture_atIndex(s_tex.gpuResourceID(), 0);

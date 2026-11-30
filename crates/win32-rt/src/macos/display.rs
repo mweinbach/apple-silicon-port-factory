@@ -10,6 +10,51 @@
 use crate::user32::{POINT, RECT};
 use std::sync::RwLock;
 
+/// A display mode reported by CoreGraphics or synthesized as a fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DisplayMode {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_num: u32,
+    pub refresh_den: u32,
+}
+
+impl DisplayMode {
+    pub fn refresh_hz_f64(&self) -> f64 {
+        if self.refresh_den == 0 {
+            self.refresh_num.max(1) as f64
+        } else {
+            self.refresh_num as f64 / self.refresh_den as f64
+        }
+    }
+
+    pub fn refresh_hz_rounded(&self) -> u32 {
+        self.refresh_hz_f64().round().max(1.0) as u32
+    }
+}
+
+/// Convert a floating-point refresh rate (Hz) from CoreGraphics into an exact
+/// DXGI rational `(numerator, denominator)`.
+///
+/// Recognizes integer rates (`60.0 -> 60/1`, `144.0 -> 144/1`, `175.0 -> 175/1`)
+/// and NTSC `N * 1000 / 1001` rates (`59.94 -> 60000/1001`, `119.88 -> 120000/1001`,
+/// `23.976 -> 24000/1001`), falling back to millihertz `(round(hz * 1000), 1000)`.
+pub fn refresh_rate_to_rational(hz: f64) -> (u32, u32) {
+    if !hz.is_finite() || hz <= 0.0 {
+        return (60, 1);
+    }
+    let nearest_int = hz.round();
+    if nearest_int >= 1.0 && (hz - nearest_int).abs() < 0.015 {
+        return (nearest_int as u32, 1);
+    }
+    let ntsc_base = (hz * 1001.0 / 1000.0).round();
+    if ntsc_base >= 24.0 && ((ntsc_base * 1000.0 / 1001.0) - hz).abs() < 0.015 {
+        return ((ntsc_base as u32).saturating_mul(1000), 1001);
+    }
+    let milli = (hz * 1000.0).round().max(1000.0) as u32;
+    (milli, 1000)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Monitor {
     /// CGDirectDisplayID (stable key for HMONITOR).
@@ -23,7 +68,14 @@ pub struct Monitor {
     pub scale_factor: f64,
     /// Monitor frame in Cocoa global points `(x, y_bottom, width, height)`.
     pub cocoa_frame: (f64, f64, f64, f64),
+    /// Rounded active refresh rate in Hz (for Win32 `DEVMODE` / VBlank fallback).
     pub refresh_hz: u32,
+    /// Exact active refresh rate numerator (DXGI / CCD rational).
+    pub refresh_num: u32,
+    /// Exact active refresh rate denominator (DXGI / CCD rational).
+    pub refresh_den: u32,
+    /// Native display modes queried from CoreGraphics (empty in headless/synthetic tests).
+    pub native_modes: Vec<DisplayMode>,
     pub name: String,
 }
 
@@ -36,6 +88,150 @@ impl Monitor {
         }
         (self.scale_factor.max(0.5) * 96.0).round().max(48.0) as u32
     }
+
+    /// Exact active refresh rate rational `(numerator, denominator)`.
+    pub fn refresh_rational(&self) -> (u32, u32) {
+        if self.refresh_num > 0 && self.refresh_den > 0 {
+            (self.refresh_num, self.refresh_den)
+        } else {
+            (self.refresh_hz.max(1), 1)
+        }
+    }
+
+    /// Full sorted, deduplicated display mode list for DXGI `GetDisplayModeList`
+    /// and Win32 `EnumDisplaySettings`.
+    pub fn effective_modes(&self, single_surface: bool) -> Vec<DisplayMode> {
+        let nw = self.rect.width().max(1) as u32;
+        let nh = self.rect.height().max(1) as u32;
+        build_display_modes(
+            nw,
+            nh,
+            self.scale_factor,
+            self.refresh_rational(),
+            &self.native_modes,
+            single_surface,
+        )
+    }
+}
+
+fn push_unique_mode(out: &mut Vec<DisplayMode>, mode: DisplayMode) {
+    if mode.width == 0 || mode.height == 0 || mode.refresh_num == 0 || mode.refresh_den == 0 {
+        return;
+    }
+    let hz = mode.refresh_hz_f64();
+    if out.iter().any(|m| {
+        m.width == mode.width && m.height == mode.height && (m.refresh_hz_f64() - hz).abs() < 0.05
+    }) {
+        return;
+    }
+    out.push(mode);
+}
+
+/// Build the full, sorted, deduplicated display mode list for a monitor.
+///
+/// - In `single_surface` mode (iOS or `PORT_LOCK_DISPLAY_MODE=1`), locks strictly
+///   to `(native_w, native_h)` at `[60 Hz, active_refresh]` so all window modes
+///   lock to the exact host surface resolution.
+/// - On desktop macOS, preserves every usable CoreGraphics mode up to
+///   `(native_w, native_h)` with its exact refresh rate, ensures the active
+///   native mode is present, and supplements standard resolutions that fit within
+///   `(native_w, native_h)` (including 21:9 ultrawide sizes when native aspect >= 2.0,
+///   32:9 super-ultrawide sizes when native aspect >= 3.0, and 1x HiDPI logical
+///   size when `scale_factor > 1.0`) using ONLY the display's real refresh rates.
+pub fn build_display_modes(
+    native_w: u32,
+    native_h: u32,
+    scale_factor: f64,
+    active_refresh: (u32, u32),
+    native_modes: &[DisplayMode],
+    single_surface: bool,
+) -> Vec<DisplayMode> {
+    let nw = native_w.max(1);
+    let nh = native_h.max(1);
+    let active_num = active_refresh.0.max(1);
+    let active_den = active_refresh.1.max(1);
+    let active_mode = DisplayMode {
+        width: nw,
+        height: nh,
+        refresh_num: active_num,
+        refresh_den: active_den,
+    };
+
+    if single_surface {
+        let mut out = Vec::with_capacity(2);
+        push_unique_mode(&mut out, DisplayMode { width: nw, height: nh, refresh_num: 60, refresh_den: 1 });
+        push_unique_mode(&mut out, active_mode);
+        out.sort_by(|a, b| a.refresh_hz_f64().total_cmp(&b.refresh_hz_f64()));
+        return out;
+    }
+
+    let mut out = Vec::with_capacity(native_modes.len().max(16));
+    // 1. Preserve all real CoreGraphics modes that fit within the current desktop size.
+    for &m in native_modes {
+        let is_native = m.width == nw && m.height == nh;
+        if is_native || (m.width >= 640 && m.height >= 480 && m.width <= nw && m.height <= nh) {
+            push_unique_mode(&mut out, m);
+        }
+    }
+    // 2. Ensure the active native mode is always present.
+    push_unique_mode(&mut out, active_mode);
+
+    // 3. When CoreGraphics supplied real hardware modes, return ONLY those
+    //    real modes (plus the active mode above) — never fabricate unlisted
+    //    resolutions or refresh rates. Only fall back to standard fitting
+    //    resolutions (at the monitor's exact active refresh rate) when
+    //    `native_modes` is empty (headless / synthetic test displays).
+    if native_modes.is_empty() {
+        let mut fallback_sizes: Vec<(u32, u32)> = vec![
+            (1280, 720),
+            (1600, 900),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (1280, 800),
+            (1440, 900),
+            (1680, 1050),
+            (1920, 1200),
+            (2560, 1600),
+        ];
+        let aspect = nw as f64 / nh as f64;
+        if aspect >= 2.0 {
+            fallback_sizes.extend_from_slice(&[
+                (2560, 1080),
+                (3440, 1440),
+                (3840, 1600),
+                (3840, 1620),
+                (5120, 2160),
+            ]);
+        }
+        if aspect >= 3.0 {
+            fallback_sizes.extend_from_slice(&[(3840, 1080), (5120, 1440), (7680, 2160)]);
+        }
+        if scale_factor.is_finite() && scale_factor > 1.05 {
+            let lw = (nw as f64 / scale_factor).round() as u32;
+            let lh = (nh as f64 / scale_factor).round() as u32;
+            if lw >= 640 && lh >= 480 && lw <= nw && lh <= nh {
+                fallback_sizes.push((lw, lh));
+            }
+        }
+        fallback_sizes.push((nw, nh));
+
+        for (w, h) in fallback_sizes {
+            if w <= nw && h <= nh {
+                push_unique_mode(
+                    &mut out,
+                    DisplayMode { width: w, height: h, refresh_num: active_num, refresh_den: active_den },
+                );
+            }
+        }
+    }
+
+    out.sort_by(|a, b| {
+        (a.width, a.height)
+            .cmp(&(b.width, b.height))
+            .then_with(|| a.refresh_hz_f64().total_cmp(&b.refresh_hz_f64()))
+    });
+    out
 }
 
 fn env_dpi_override() -> Option<u32> {
@@ -88,6 +284,9 @@ impl Displays {
                 scale_factor: 1.0,
                 cocoa_frame: (0.0, 0.0, 1920.0, 1080.0),
                 refresh_hz: 60,
+                refresh_num: 60,
+                refresh_den: 1,
+                native_modes: Vec::new(),
                 name: "Headless".into(),
             }],
             scale: 1.0,
@@ -97,10 +296,29 @@ impl Displays {
     }
 }
 
+/// Optional per-screen CoreGraphics mode list and exact rational refresh rate
+/// paired 1:1 with `ScreenDesc` in [`build_displays_with_modes`].
+#[derive(Clone, Debug, Default)]
+pub struct ScreenModes {
+    pub refresh_rational: Option<(u32, u32)>,
+    pub native_modes: Vec<DisplayMode>,
+}
+
 /// Build a [`Displays`] configuration from Cocoa screen descriptors, giving
 /// each monitor its own `scale_factor` and exact native pixel dimensions while
 /// keeping adjacent mixed-DPI monitors flush without gaps or overlaps.
 pub fn build_displays(screens: &[ScreenDesc], titlebar_pt: f64, retina: bool) -> Displays {
+    build_displays_with_modes(screens, &[], titlebar_pt, retina)
+}
+
+/// Like [`build_displays`], also attaching per-screen CoreGraphics native
+/// modes and exact rational refresh rates when available.
+pub fn build_displays_with_modes(
+    screens: &[ScreenDesc],
+    screen_modes: &[ScreenModes],
+    titlebar_pt: f64,
+    retina: bool,
+) -> Displays {
     if screens.is_empty() {
         return Displays::headless();
     }
@@ -151,6 +369,15 @@ pub fn build_displays(screens: &[ScreenDesc], titlebar_pt: f64, retina: bool) ->
             work_top + (vh * scale_i).round() as i32,
         );
 
+        let extra = screen_modes.get(i);
+        let fallback_hz = if s.refresh_hz == 0 { 60 } else { s.refresh_hz };
+        let (refresh_num, refresh_den) = extra
+            .and_then(|e| e.refresh_rational)
+            .filter(|&(n, d)| n > 0 && d > 0)
+            .unwrap_or((fallback_hz, 1));
+        let refresh_hz = ((refresh_num as f64 / refresh_den as f64).round().max(1.0)) as u32;
+        let native_modes = extra.map(|e| e.native_modes.clone()).unwrap_or_default();
+
         monitors.push(Monitor {
             id: s.id,
             primary: i == 0,
@@ -158,7 +385,10 @@ pub fn build_displays(screens: &[ScreenDesc], titlebar_pt: f64, retina: bool) ->
             work,
             scale_factor: scale_i,
             cocoa_frame: s.frame_pt,
-            refresh_hz: if s.refresh_hz == 0 { 120 } else { s.refresh_hz },
+            refresh_hz,
+            refresh_num,
+            refresh_den,
+            native_modes,
             name: s.name.clone(),
         });
     }
@@ -317,9 +547,157 @@ pub(super) fn refresh_ios() {
     }
 }
 
-/// Re-read NSScreen. Main thread only.
+/// Query CoreGraphics for a display's active refresh rate and full list of
+/// real native modes. Main thread only (called from [`refresh`]).
 #[cfg(target_os = "macos")]
-pub(super) fn refresh(mtm: objc2_foundation::MainThreadMarker) {
+fn query_cg_screen_modes(
+    display_id: u32,
+    retina: bool,
+    fallback_hz: u32,
+    env_hz: Option<u32>,
+) -> ScreenModes {
+    use std::ffi::c_void;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGDisplayCopyDisplayMode(display: u32) -> *mut c_void;
+        fn CGDisplayCopyAllDisplayModes(display: u32, options: *const c_void) -> *mut c_void;
+        fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
+        fn CGDisplayModeIsUsableForDesktopGUI(mode: *const c_void) -> bool;
+        fn CGDisplayModeRelease(mode: *mut c_void);
+        static kCGDisplayShowDuplicateLowResolutionModes: *const c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFArrayGetCount(array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(array: *const c_void, idx: isize) -> *const c_void;
+        fn CFDictionaryCreate(
+            allocator: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const u8,
+            value_callbacks: *const u8,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: u8;
+        static kCFTypeDictionaryValueCallBacks: u8;
+    }
+
+    let active_hz_cg = unsafe {
+        let cur = CGDisplayCopyDisplayMode(display_id);
+        if cur.is_null() {
+            0.0
+        } else {
+            let r = CGDisplayModeGetRefreshRate(cur);
+            CGDisplayModeRelease(cur);
+            r
+        }
+    };
+    let active_rational = if let Some(hz) = env_hz {
+        (hz.max(1), 1)
+    } else if active_hz_cg.is_finite() && active_hz_cg > 0.0 {
+        refresh_rate_to_rational(active_hz_cg)
+    } else if fallback_hz > 0 {
+        (fallback_hz, 1)
+    } else {
+        (60, 1)
+    };
+
+    let mut usable_modes = Vec::new();
+    let mut all_modes = Vec::new();
+    unsafe {
+        let key = kCGDisplayShowDuplicateLowResolutionModes;
+        let val = kCFBooleanTrue;
+        let opts = if !key.is_null() && !val.is_null() {
+            CFDictionaryCreate(
+                std::ptr::null(),
+                &key,
+                &val,
+                1,
+                std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+                std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
+            )
+        } else {
+            std::ptr::null()
+        };
+        let arr = CGDisplayCopyAllDisplayModes(display_id, opts);
+        if !opts.is_null() {
+            CFRelease(opts);
+        }
+        if !arr.is_null() {
+            let count = CFArrayGetCount(arr);
+            for idx in 0..count {
+                let m = CFArrayGetValueAtIndex(arr, idx);
+                if m.is_null() {
+                    continue;
+                }
+                let (w, h) = if retina {
+                    (CGDisplayModeGetPixelWidth(m), CGDisplayModeGetPixelHeight(m))
+                } else {
+                    (CGDisplayModeGetWidth(m), CGDisplayModeGetHeight(m))
+                };
+                if w == 0 || h == 0 || w > u32::MAX as usize || h > u32::MAX as usize {
+                    continue;
+                }
+                let rate = CGDisplayModeGetRefreshRate(m);
+                let (rnum, rden) = if let Some(hz) = env_hz {
+                    (hz.max(1), 1)
+                } else if rate.is_finite() && rate > 0.0 {
+                    refresh_rate_to_rational(rate)
+                } else {
+                    active_rational
+                };
+                let dm = DisplayMode {
+                    width: w as u32,
+                    height: h as u32,
+                    refresh_num: rnum,
+                    refresh_den: rden,
+                };
+                if CGDisplayModeIsUsableForDesktopGUI(m) {
+                    usable_modes.push(dm);
+                }
+                all_modes.push(dm);
+            }
+            CFRelease(arr);
+        }
+    }
+
+    let native_modes = if !usable_modes.is_empty() { usable_modes } else { all_modes };
+    ScreenModes {
+        refresh_rational: Some(active_rational),
+        native_modes,
+    }
+}
+
+/// True when the physical display topology, bounds, DPI scale, refresh rate, or
+/// native mode list changed — ignoring `work` area changes caused solely by
+/// menu bar / Dock auto-hide animations when entering or leaving fullscreen.
+pub fn display_topology_changed(old: &[Monitor], new: &[Monitor]) -> bool {
+    if old.len() != new.len() {
+        return true;
+    }
+    old.iter().zip(new.iter()).any(|(a, b)| {
+        a.id != b.id
+            || a.primary != b.primary
+            || a.rect != b.rect
+            || a.scale_factor.to_bits() != b.scale_factor.to_bits()
+            || a.refresh_num != b.refresh_num
+            || a.refresh_den != b.refresh_den
+            || a.native_modes != b.native_modes
+    })
+}
+
+/// Re-read NSScreen and CoreGraphics modes. Returns `true` when the display
+/// topology, resolution, DPI scale, or mode set changed (ignoring pure
+/// work-area shifts from menu bar / Dock auto-hide). Main thread only.
+#[cfg(target_os = "macos")]
+pub(super) fn refresh(mtm: objc2_foundation::MainThreadMarker) -> bool {
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -330,15 +708,18 @@ pub(super) fn refresh(mtm: objc2_foundation::MainThreadMarker) {
     let n = screens.count();
     if n == 0 {
         log::warn!("display: NSScreen reports no screens; using headless defaults");
-        return;
+        return false;
     }
 
     let env_hz = std::env::var("PORT_REFRESH_HZ")
         .or_else(|_| std::env::var("AW2_REFRESH_HZ"))
         .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok());
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&hz| hz > 0);
+    let retina = retina_enabled();
 
     let mut descs = Vec::with_capacity(n);
+    let mut screen_modes = Vec::with_capacity(n);
     for i in 0..n {
         let s = screens.objectAtIndex(i);
         let id: u32 = unsafe {
@@ -355,7 +736,12 @@ pub(super) fn refresh(mtm: objc2_foundation::MainThreadMarker) {
         };
         let f = s.frame();
         let v = s.visibleFrame();
-        let hz = env_hz.unwrap_or_else(|| s.maximumFramesPerSecond().max(0) as u32);
+        let nss_hz = s.maximumFramesPerSecond().max(0) as u32;
+        let cg = query_cg_screen_modes(id, retina, nss_hz, env_hz);
+        let hz = cg
+            .refresh_rational
+            .map(|(num, den)| ((num as f64 / den.max(1) as f64).round().max(1.0)) as u32)
+            .unwrap_or_else(|| env_hz.unwrap_or(nss_hz));
         descs.push(ScreenDesc {
             id,
             frame_pt: (f.origin.x, f.origin.y, f.size.width, f.size.height),
@@ -364,28 +750,34 @@ pub(super) fn refresh(mtm: objc2_foundation::MainThreadMarker) {
             refresh_hz: hz,
             name: s.localizedName().to_string(),
         });
+        screen_modes.push(cg);
     }
     let probe = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
     let framed = NSWindow::frameRectForContentRect_styleMask(probe, NSWindowStyleMask::Titled, mtm);
     let titlebar_pt = (framed.size.height - probe.size.height).max(0.0);
-    let mut d = build_displays(&descs, titlebar_pt, retina_enabled());
+    let mut d = build_displays_with_modes(&descs, &screen_modes, titlebar_pt, retina);
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" { fn CGDisplayScreenSize(display: u32) -> objc2_core_foundation::CGSize; }
     let mm = unsafe { CGDisplayScreenSize(descs[0].id) };
     if mm.width > 0.0 && mm.height > 0.0 {
         d.primary_mm = Some((mm.width.round() as i32, mm.height.round() as i32));
     }
-    let changed = CACHE
+    let (topology_changed, work_changed) = CACHE
         .read()
         .unwrap()
         .as_ref()
-        .map(|o| o.monitors != d.monitors || o.scale != d.scale)
-        .unwrap_or(true);
-    if changed {
+        .map(|o| {
+            let topo = display_topology_changed(&o.monitors, &d.monitors) || o.scale.to_bits() != d.scale.to_bits();
+            let work = !topo && o.monitors != d.monitors;
+            (topo, work)
+        })
+        .unwrap_or((true, false));
+    if topology_changed {
         log::info!("displays: primary scale {} titlebar {}pt", d.scale, d.titlebar_pt);
         for m in &d.monitors {
+            let eff = m.effective_modes(super::single_surface_mode());
             log::info!(
-                "  display {} {:?}{}: scale={} ({} DPI) rect ({},{})-({},{}) work ({},{})-({},{}) {} Hz",
+                "  display {} {:?}{}: scale={} ({} DPI) rect ({},{})-({},{}) work ({},{})-({},{}) {}/{} Hz ({} CG modes, {} DXGI modes)",
                 m.id,
                 m.name,
                 if m.primary { " [primary]" } else { "" },
@@ -399,11 +791,17 @@ pub(super) fn refresh(mtm: objc2_foundation::MainThreadMarker) {
                 m.work.top,
                 m.work.right,
                 m.work.bottom,
-                m.refresh_hz
+                m.refresh_num,
+                m.refresh_den,
+                m.native_modes.len(),
+                eff.len(),
             );
         }
+    } else if work_changed {
+        log::debug!("displays: work area updated (menu bar / Dock visibility changed)");
     }
     *CACHE.write().unwrap() = Some(d);
+    topology_changed
 }
 
 fn rect_overlap_area(a: &RECT, b: &RECT) -> i64 {
@@ -635,5 +1033,118 @@ mod tests {
         // Uncapped (0) preserves exact physical size
         let (uw, uh, us) = normalize_host_surface_size_with_config(2868, 1320, 3.0, None, 0);
         assert_eq!((uw, uh, us), (2868, 1320, 3.0));
+    }
+
+    #[test]
+    fn refresh_rate_to_rational_handles_integer_ntsc_and_fractional() {
+        assert_eq!(refresh_rate_to_rational(60.0), (60, 1));
+        assert_eq!(refresh_rate_to_rational(120.0), (120, 1));
+        assert_eq!(refresh_rate_to_rational(143.998), (144, 1));
+        assert_eq!(refresh_rate_to_rational(175.0), (175, 1));
+        assert_eq!(refresh_rate_to_rational(240.0), (240, 1));
+        assert_eq!(refresh_rate_to_rational(59.94), (60_000, 1001));
+        assert_eq!(refresh_rate_to_rational(119.88), (120_000, 1001));
+        assert_eq!(refresh_rate_to_rational(23.976), (24_000, 1001));
+        assert_eq!(refresh_rate_to_rational(174.96), (174_960, 1000));
+        assert_eq!(refresh_rate_to_rational(0.0), (60, 1));
+        assert_eq!(refresh_rate_to_rational(f64::NAN), (60, 1));
+    }
+
+    #[test]
+    fn build_display_modes_reports_ultrawide_and_real_refresh_rates_only() {
+        // 1. 1920x1080 @ 60 Hz display must NOT fabricate 120/240 Hz or ultrawide modes.
+        let m1080 = build_display_modes(1920, 1080, 1.0, (60, 1), &[], false);
+        assert!(m1080.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (1920, 1080, 60, 1)));
+        assert!(m1080.iter().any(|m| (m.width, m.height) == (1280, 720)));
+        assert!(m1080.iter().all(|m| m.refresh_hz_rounded() == 60));
+        assert!(!m1080.iter().any(|m| m.width > 1920 || m.height > 1080));
+
+        // 2. 3440x1440 @ 175 Hz ultrawide with real CG modes: must expose ONLY the real
+        //    CG modes (filtered to <= native) and NEVER fabricate unlisted sizes or refresh rates.
+        let cg_uw = vec![
+            DisplayMode { width: 1920, height: 1080, refresh_num: 175, refresh_den: 1 },
+            DisplayMode { width: 2560, height: 1080, refresh_num: 175, refresh_den: 1 },
+            DisplayMode { width: 3440, height: 1440, refresh_num: 60_000, refresh_den: 1001 },
+            DisplayMode { width: 3440, height: 1440, refresh_num: 60, refresh_den: 1 },
+            DisplayMode { width: 3440, height: 1440, refresh_num: 120, refresh_den: 1 },
+            DisplayMode { width: 3440, height: 1440, refresh_num: 175, refresh_den: 1 },
+            DisplayMode { width: 6016, height: 2538, refresh_num: 175, refresh_den: 1 }, // scaled > native -> filtered
+        ];
+        let muw = build_display_modes(3440, 1440, 1.0, (175, 1), &cg_uw, false);
+        assert_eq!(muw.len(), 6, "must not fabricate unlisted modes when real CG modes exist");
+        assert!(muw.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (3440, 1440, 175, 1)));
+        assert!(muw.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (3440, 1440, 60_000, 1001)));
+        assert!(muw.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (2560, 1080, 175, 1)));
+        assert!(muw.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (1920, 1080, 175, 1)));
+        assert!(!muw.iter().any(|m| (m.width, m.height) == (1600, 900)), "must not fabricate unlisted 1600x900");
+        assert!(!muw.iter().any(|m| m.refresh_hz_rounded() == 240), "must not fabricate 240 Hz");
+        assert!(!muw.iter().any(|m| m.width > 3440 || m.height > 1440), "must not exceed native display size");
+
+        // 3. 5120x2160 @ 120 Hz 2x Retina 5K2K includes 5120x2160, 3840x1600, 3440x1440, and 1x HiDPI 2560x1080.
+        let m5k2k = build_display_modes(5120, 2160, 2.0, (120, 1), &[], false);
+        for res in [(5120, 2160), (3840, 1620), (3840, 1600), (3440, 1440), (2560, 1080), (3840, 2160), (1920, 1080)] {
+            assert!(m5k2k.iter().any(|m| (m.width, m.height) == res), "missing 5K2K mode {res:?}");
+        }
+        assert!(!m5k2k.iter().any(|m| (m.width, m.height) == (3840, 1080)), "21:9 panel must not inject 32:9 mode");
+
+        // 4. 5120x1440 @ 240 Hz 32:9 super-ultrawide includes 32:9 and 21:9 modes.
+        let m329 = build_display_modes(5120, 1440, 1.0, (240, 1), &[], false);
+        for res in [(5120, 1440), (3840, 1080), (3440, 1440), (2560, 1080), (2560, 1440)] {
+            assert!(m329.iter().any(|m| (m.width, m.height, m.refresh_num) == (res.0, res.1, 240)));
+        }
+
+        // 5. 3840x2160 @ 60 Hz 16:9 4K does NOT inject bogus 21:9 / 32:9 modes.
+        let m4k = build_display_modes(3840, 2160, 2.0, (60, 1), &[], false);
+        assert!(!m4k.iter().any(|m| (m.width, m.height) == (3840, 1600)));
+        assert!(!m4k.iter().any(|m| (m.width, m.height) == (3840, 1080)));
+        assert!(m4k.iter().any(|m| (m.width, m.height) == (3840, 2160)));
+        assert!(m4k.iter().any(|m| (m.width, m.height) == (1920, 1080)));
+    }
+
+    #[test]
+    fn display_topology_changed_ignores_work_area_only_shifts() {
+        let base = build_displays(
+            &[ScreenDesc {
+                id: 1,
+                frame_pt: (0.0, 0.0, 1920.0, 1080.0),
+                visible_pt: (0.0, 75.0, 1920.0, 975.0),
+                backing_scale: 1.0,
+                refresh_hz: 60,
+                name: "Main".into(),
+            }],
+            32.0,
+            true,
+        );
+        let dock_hidden = build_displays(
+            &[ScreenDesc {
+                id: 1,
+                frame_pt: (0.0, 0.0, 1920.0, 1080.0),
+                visible_pt: (0.0, 0.0, 1920.0, 1080.0),
+                backing_scale: 1.0,
+                refresh_hz: 60,
+                name: "Main".into(),
+            }],
+            32.0,
+            true,
+        );
+        assert_ne!(base.monitors, dock_hidden.monitors);
+        assert!(
+            !display_topology_changed(&base.monitors, &dock_hidden.monitors),
+            "menu bar / Dock auto-hide must not fire spurious WM_DISPLAYCHANGE",
+        );
+
+        let res_changed = build_displays(
+            &[ScreenDesc {
+                id: 1,
+                frame_pt: (0.0, 0.0, 3440.0, 1440.0),
+                visible_pt: (0.0, 0.0, 3440.0, 1410.0),
+                backing_scale: 1.0,
+                refresh_hz: 120,
+                name: "Main".into(),
+            }],
+            32.0,
+            true,
+        );
+        assert!(display_topology_changed(&base.monitors, &res_changed.monitors));
     }
 }
