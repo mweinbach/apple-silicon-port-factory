@@ -826,7 +826,6 @@ unsafe fn presenter_invalidate_media_type(obj: &EvrVideoPresenterObj) -> HRESULT
 
         let _ = com_call_slot(media_type, 20, 0, 0, 0); // DeleteAllItems
         let _ = com_call_slot(cand, 32, media_type as usize as u64, 0, 0);
-        com_call_release(cand);
 
         if aperture.cx > 0 && aperture.cy > 0 {
             let packed = ((aperture.cx as u64) << 32) | (aperture.cy as u32 as u64);
@@ -899,8 +898,10 @@ unsafe fn presenter_invalidate_media_type(obj: &EvrVideoPresenterObj) -> HRESULT
             }
         }
 
-        // IMFTransform::SetOutputType = slot 16 (TEST_ONLY then commit)
-        if com_call_slot(
+        // IMFTransform::SetOutputType = slot 16 (TEST_ONLY then commit).
+        // If the mixer does not support scaling to `dst_rect`, fall back to its unscaled native
+        // candidate `cand` so pass-through mixers negotiate cleanly without silent format corruption.
+        let negotiated = if com_call_slot(
             mixer,
             16,
             0,
@@ -909,17 +910,34 @@ unsafe fn presenter_invalidate_media_type(obj: &EvrVideoPresenterObj) -> HRESULT
         ) >= 0
             && com_call_slot(mixer, 16, 0, media_type as usize as u64, 0) >= 0
         {
-            com_call_add_ref(media_type);
+            Some(media_type)
+        } else if com_call_slot(
+            mixer,
+            16,
+            0,
+            cand as usize as u64,
+            MFT_SET_TYPE_TEST_ONLY as u64,
+        ) >= 0
+            && com_call_slot(mixer, 16, 0, cand as usize as u64, 0) >= 0
+        {
+            Some(cand)
+        } else {
+            None
+        };
+        if let Some(chosen) = negotiated {
+            com_call_add_ref(chosen);
             let old = {
                 let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::replace(&mut st.media_type, media_type as usize)
+                std::mem::replace(&mut st.media_type, chosen as usize)
             };
             if old != 0 {
                 com_call_release(old as *mut c_void);
             }
+            com_call_release(cand);
             last_hr = S_OK;
             break;
         }
+        com_call_release(cand);
     }
 
     com_call_release(media_type);
@@ -2284,6 +2302,97 @@ unsafe extern "win64" fn mix_get_output_available_type(
     res
 }
 
+unsafe fn mixer_media_type_key(
+    mt: *mut c_void,
+) -> (Guid, Option<Guid>, Option<u64>, Option<u32>) {
+    let mut major = Guid::ZERO;
+    let _ = com_call_slot(mt, 33, (&mut major as *mut Guid) as u64, 0, 0);
+
+    let mut sub = Guid::ZERO;
+    let sub_opt = if com_call_slot(
+        mt,
+        10,
+        (&crate::misc::mfplat::MF_MT_SUBTYPE as *const Guid) as u64,
+        (&mut sub as *mut Guid) as u64,
+        0,
+    ) >= 0
+    {
+        Some(sub)
+    } else {
+        None
+    };
+
+    let mut frame_size = 0u64;
+    let frame_size_opt = if com_call_slot(
+        mt,
+        8,
+        (&crate::misc::mfplat::format_helpers::MF_MT_FRAME_SIZE as *const Guid) as u64,
+        (&mut frame_size as *mut u64) as u64,
+        0,
+    ) >= 0
+    {
+        Some(frame_size)
+    } else {
+        None
+    };
+
+    let mut stride = 0u32;
+    let stride_opt = if com_call_slot(
+        mt,
+        7,
+        (&crate::misc::mfplat::format_helpers::MF_MT_DEFAULT_STRIDE as *const Guid) as u64,
+        (&mut stride as *mut u32) as u64,
+        0,
+    ) >= 0
+    {
+        Some(stride)
+    } else {
+        None
+    };
+
+    (major, sub_opt, frame_size_opt, stride_opt)
+}
+
+/// Pass-through mixer compatibility check: because `mix_process_output` forwards samples without
+/// colorspace conversion, scaling, or stride re-packing, reject any output media type whose
+/// major type, subtype, frame size, or stride differs from the configured input media type.
+unsafe fn mixer_output_type_compatible(in_mt: *mut c_void, out_mt: *mut c_void) -> bool {
+    if in_mt.is_null() || out_mt.is_null() {
+        return false;
+    }
+    let (in_major, in_sub, in_size, in_stride) = mixer_media_type_key(in_mt);
+    let (out_major, out_sub, out_size, out_stride) = mixer_media_type_key(out_mt);
+
+    if out_major != Guid::ZERO && out_major != crate::misc::mfplat::format_helpers::MF_MEDIA_TYPE_VIDEO
+    {
+        return false;
+    }
+    if in_major != Guid::ZERO && out_major != Guid::ZERO && in_major != out_major {
+        return false;
+    }
+    if let Some(sub) = out_sub {
+        if crate::misc::mfplat::format_helpers::is_mediatype_base_guid(&sub)
+            && crate::misc::mfplat::format_helpers::lookup_video_format(&sub).is_none()
+        {
+            return false;
+        }
+    }
+    if in_sub != out_sub {
+        return false;
+    }
+    if let (Some(is), Some(os)) = (in_size, out_size) {
+        if is != os {
+            return false;
+        }
+    }
+    if let (Some(ist), Some(ost)) = (in_stride, out_stride) {
+        if ist != ost {
+            return false;
+        }
+    }
+    true
+}
+
 unsafe extern "win64" fn mix_set_input_type(
     this: usize,
     id: u32,
@@ -2298,12 +2407,18 @@ unsafe extern "win64" fn mix_set_input_type(
     };
     if p_type.is_null() {
         if (flags & MFT_SET_TYPE_TEST_ONLY) == 0 {
-            let old = {
+            let (old_in, old_out) = {
                 let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
-                std::mem::replace(&mut st.input_type, 0)
+                (
+                    std::mem::replace(&mut st.input_type, 0),
+                    std::mem::replace(&mut st.output_type, 0),
+                )
             };
-            if old != 0 {
-                com_call_release(old as *mut c_void);
+            if old_in != 0 {
+                com_call_release(old_in as *mut c_void);
+            }
+            if old_out != 0 {
+                com_call_release(old_out as *mut c_void);
             }
         }
         return S_OK;
@@ -2336,12 +2451,34 @@ unsafe extern "win64" fn mix_set_input_type(
         Ok(c) => c,
         Err(hr) => return hr,
     };
-    let old = {
+    let (old_in, cur_out) = {
         let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut st.input_type, cloned as usize)
+        let old_in = std::mem::replace(&mut st.input_type, cloned as usize);
+        let cur_out = st.output_type;
+        if cur_out != 0 {
+            com_call_add_ref(cur_out as *mut c_void);
+        }
+        (old_in, cur_out)
     };
-    if old != 0 {
-        com_call_release(old as *mut c_void);
+    if old_in != 0 {
+        com_call_release(old_in as *mut c_void);
+    }
+    if cur_out != 0 {
+        let still_compat = mixer_output_type_compatible(cloned, cur_out as *mut c_void);
+        com_call_release(cur_out as *mut c_void);
+        if !still_compat {
+            let cleared = {
+                let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if st.output_type == cur_out {
+                    std::mem::replace(&mut st.output_type, 0)
+                } else {
+                    0
+                }
+            };
+            if cleared != 0 {
+                com_call_release(cleared as *mut c_void);
+            }
+        }
     }
     S_OK
 }
@@ -2370,21 +2507,46 @@ unsafe extern "win64" fn mix_set_output_type(
         }
         return S_OK;
     }
+
+    let in_mt = {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.input_type == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        com_call_add_ref(st.input_type as *mut c_void);
+        st.input_type as *mut c_void
+    };
+    let compat = mixer_output_type_compatible(in_mt, p_type);
+    if !compat {
+        com_call_release(in_mt);
+        return crate::misc::mfplat::MF_E_INVALIDMEDIATYPE;
+    }
     if (flags & MFT_SET_TYPE_TEST_ONLY) != 0 {
+        com_call_release(in_mt);
         return S_OK;
     }
     let cloned = match clone_mt_for_mixer(p_type) {
         Ok(c) => c,
-        Err(hr) => return hr,
+        Err(hr) => {
+            com_call_release(in_mt);
+            return hr;
+        }
     };
-    let old = {
+    let (res, old) = {
         let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut st.output_type, cloned as usize)
+        if st.input_type == 0 {
+            (MF_E_TRANSFORM_TYPE_NOT_SET, cloned as usize)
+        } else if st.input_type != in_mt as usize {
+            (crate::misc::mfplat::MF_E_INVALIDMEDIATYPE, cloned as usize)
+        } else {
+            (S_OK, std::mem::replace(&mut st.output_type, cloned as usize))
+        }
     };
+    com_call_release(in_mt);
     if old != 0 {
         com_call_release(old as *mut c_void);
     }
-    S_OK
+    res
 }
 
 unsafe extern "win64" fn mix_get_input_current_type(
@@ -2552,8 +2714,26 @@ unsafe extern "win64" fn mix_process_output(
     let Some(obj) = mixer_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
+    let (in_mt, out_mt) = {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.input_type == 0 || st.output_type == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        com_call_add_ref(st.input_type as *mut c_void);
+        com_call_add_ref(st.output_type as *mut c_void);
+        (st.input_type as *mut c_void, st.output_type as *mut c_void)
+    };
+    let compat = mixer_output_type_compatible(in_mt, out_mt);
+    com_call_release(in_mt);
+    com_call_release(out_mt);
+    if !compat {
+        return crate::misc::mfplat::MF_E_INVALIDMEDIATYPE;
+    }
     let sample = {
         let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.input_type == 0 || st.output_type == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
         std::mem::replace(&mut st.queued_sample, 0)
     };
     if sample == 0 {
@@ -3594,6 +3774,118 @@ mod tests {
             com_call_release(mt);
             com_call_release(vdc);
             com_call_release(presenter);
+            com_call_release(mixer);
+        }
+    }
+
+    #[test]
+    fn evr_mixer_rejects_unconverted_output_types_and_invalidates_on_input_change() {
+        use crate::misc::mf::source_reader::{IID_IMFTransform, MftOutputDataBuffer};
+        use crate::misc::mfplat::format_helpers::{
+            MF_MEDIA_TYPE_VIDEO, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_VIDEO_FORMAT_NV12,
+            MF_VIDEO_FORMAT_RGB32,
+        };
+        use crate::misc::mfplat::{
+            MFCreateMediaType, MFCreateSample, MF_E_INVALIDMEDIATYPE, MF_MT_MAJOR_TYPE,
+            MF_MT_SUBTYPE,
+        };
+
+        unsafe {
+            let make_mt = |sub: &Guid, w: u32, h: u32, stride: u32| -> *mut c_void {
+                let mut mt: *mut c_void = std::ptr::null_mut();
+                assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+                assert_eq!(
+                    com_call_slot(mt, 24, (&MF_MT_MAJOR_TYPE as *const Guid) as u64, (&MF_MEDIA_TYPE_VIDEO as *const Guid) as u64, 0),
+                    S_OK
+                );
+                assert_eq!(
+                    com_call_slot(mt, 24, (&MF_MT_SUBTYPE as *const Guid) as u64, (sub as *const Guid) as u64, 0),
+                    S_OK
+                );
+                let packed = ((w as u64) << 32) | (h as u64);
+                assert_eq!(com_call_slot(mt, 22, (&MF_MT_FRAME_SIZE as *const Guid) as u64, packed, 0), S_OK);
+                assert_eq!(com_call_slot(mt, 21, (&MF_MT_DEFAULT_STRIDE as *const Guid) as u64, stride as u64, 0), S_OK);
+                mt
+            };
+
+            let mut mixer: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                MFCreateVideoMixer(
+                    std::ptr::null_mut(),
+                    &IID_IDIRECT3DDEVICE9,
+                    &IID_IMFTransform,
+                    &mut mixer,
+                ),
+                S_OK
+            );
+            let nv12_640 = make_mt(&MF_VIDEO_FORMAT_NV12, 640, 480, 640);
+            let rgb32_640 = make_mt(&MF_VIDEO_FORMAT_RGB32, 640, 480, 2560);
+            let nv12_320 = make_mt(&MF_VIDEO_FORMAT_NV12, 320, 240, 320);
+            let nv12_640_bad_stride = make_mt(&MF_VIDEO_FORMAT_NV12, 640, 480, 768);
+
+            // SetOutputType before SetInputType must return MF_E_TRANSFORM_TYPE_NOT_SET.
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_640 as usize as u64, 0), MF_E_TRANSFORM_TYPE_NOT_SET);
+
+            // Configure NV12 640x480 input.
+            assert_eq!(com_call_slot(mixer, 15, 0, nv12_640 as usize as u64, 0), S_OK);
+
+            // Mismatched subtype (NV12 -> RGB32), frame size, and stride must all be rejected.
+            assert_eq!(
+                com_call_slot(mixer, 16, 0, rgb32_640 as usize as u64, MFT_SET_TYPE_TEST_ONLY as u64),
+                MF_E_INVALIDMEDIATYPE
+            );
+            assert_eq!(com_call_slot(mixer, 16, 0, rgb32_640 as usize as u64, 0), MF_E_INVALIDMEDIATYPE);
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_320 as usize as u64, 0), MF_E_INVALIDMEDIATYPE);
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_640_bad_stride as usize as u64, 0), MF_E_INVALIDMEDIATYPE);
+
+            // ProcessOutput without an accepted output type must return MF_E_TRANSFORM_TYPE_NOT_SET.
+            let mut sample: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateSample(&mut sample), S_OK);
+            assert_eq!(com_call_slot(mixer, 24, 0, sample as usize as u64, 0), S_OK);
+            let mut out_buf = MftOutputDataBuffer {
+                dw_stream_id: 0,
+                _pad0: 0,
+                p_sample: std::ptr::null_mut(),
+                dw_status: 0,
+                _pad1: 0,
+                p_events: std::ptr::null_mut(),
+            };
+            let mut status = 0u32;
+            let hr_unconfigured = crate::com::com_call_slot_raw(
+                mixer,
+                25,
+                &[0, 1, (&mut out_buf as *mut _ as usize) as u64, (&mut status as *mut u32 as usize) as u64],
+            )
+            .unwrap() as u32 as HRESULT;
+            assert_eq!(hr_unconfigured, MF_E_TRANSFORM_TYPE_NOT_SET);
+
+            // Matching NV12 640x480 output succeeds and produces the queued sample.
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_640 as usize as u64, MFT_SET_TYPE_TEST_ONLY as u64), S_OK);
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_640 as usize as u64, 0), S_OK);
+            let hr_ok = crate::com::com_call_slot_raw(
+                mixer,
+                25,
+                &[0, 1, (&mut out_buf as *mut _ as usize) as u64, (&mut status as *mut u32 as usize) as u64],
+            )
+            .unwrap() as u32 as HRESULT;
+            assert_eq!(hr_ok, S_OK);
+            assert_eq!(out_buf.p_sample, sample);
+            com_call_release(out_buf.p_sample);
+
+            // Switching input to RGB32 invalidates the previous NV12 output type.
+            assert_eq!(com_call_slot(mixer, 15, 0, rgb32_640 as usize as u64, 0), S_OK);
+            let mut cur_out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(mixer, 18, 0, (&mut cur_out as *mut *mut c_void) as u64, 0),
+                MF_E_TRANSFORM_TYPE_NOT_SET
+            );
+            assert_eq!(com_call_slot(mixer, 16, 0, rgb32_640 as usize as u64, 0), S_OK);
+
+            com_call_release(sample);
+            com_call_release(nv12_640_bad_stride);
+            com_call_release(nv12_320);
+            com_call_release(rgb32_640);
+            com_call_release(nv12_640);
             com_call_release(mixer);
         }
     }

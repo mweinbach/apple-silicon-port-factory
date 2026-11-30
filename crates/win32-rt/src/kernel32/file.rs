@@ -3545,7 +3545,7 @@ pub unsafe extern "win64" fn GetFinalPathNameByHandleA(h: HANDLE, buf: *mut u8, 
     let need = bytes.len() as u32;
     if cap == 0 || need + 1 > cap {
         set_err(err::ERROR_NOT_ENOUGH_MEMORY);
-        return need;
+        return need + 1;
     }
     if buf.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
@@ -13760,9 +13760,20 @@ mod tests {
             assert_eq!(String::from_utf16_lossy(&wbuf[..n_none as usize]), expected_none);
 
             let mut abuf = [0x11u8; 512];
-            assert_eq!(GetFinalPathNameByHandleA(h_ov, abuf.as_mut_ptr(), expected_dos.len() as u32, 0), expected_dos.len() as u32);
+            let req_a = GetFinalPathNameByHandleA(h_ov, std::ptr::null_mut(), 0, 0);
+            assert_eq!(req_a, expected_dos.len() as u32 + 1);
+            assert_eq!(teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
+            assert_eq!(
+                GetFinalPathNameByHandleA(h_ov, abuf.as_mut_ptr(), expected_dos.len() as u32, 0),
+                expected_dos.len() as u32 + 1
+            );
             assert_eq!(teb::last_error(), err::ERROR_NOT_ENOUGH_MEMORY);
             assert_eq!(abuf[0], 0x11, "short buffer must remain unmodified");
+            let mut exact_a = vec![0x22u8; req_a as usize];
+            let na_exact = GetFinalPathNameByHandleA(h_ov, exact_a.as_mut_ptr(), req_a, 0);
+            assert_eq!(na_exact, expected_dos.len() as u32);
+            assert_eq!(exact_a[na_exact as usize], 0);
+            assert_eq!(std::str::from_utf8(&exact_a[..na_exact as usize]).unwrap(), expected_dos);
             let na = GetFinalPathNameByHandleA(h_ov, abuf.as_mut_ptr(), abuf.len() as u32, 0);
             assert_eq!(std::str::from_utf8(&abuf[..na as usize]).unwrap(), expected_dos);
 
