@@ -1174,6 +1174,7 @@ pub fn diff_stub_json_files(before_path: &Path, after_path: &Path) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bundle_common::TempDirGuard;
 
     fn workspace_root() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1185,17 +1186,134 @@ mod tests {
 
     #[test]
     fn scanner_finds_stubs_and_expands_failing_macros() {
-        let root = workspace_root();
-        let entries = scan_workspace_stubs(&root).expect("scan stubs");
-        assert!(!entries.is_empty(), "expected non-empty stub inventory");
-        // Middleware stubs classified properly
-        assert!(
-            entries
-                .iter()
-                .any(|e| e.dll == "physx3common_x64.dll" && e.kind == "middleware_stub"),
-            "expected physx3common_x64.dll middleware_stub"
+        let tmp = TempDirGuard::create_unique("stub_inventory_scan").expect("create temp ws");
+        let write_src = |rel: &str, body: &str| {
+            let p = tmp.path().join(rel);
+            fs::create_dir_all(p.parent().unwrap()).expect("create parent dirs");
+            fs::write(p, body).expect("write synthetic source");
+        };
+
+        // `crates/win32-rt/src/macros.rs` defines the macros and must be skipped.
+        write_src(
+            "crates/win32-rt/src/macros.rs",
+            "macro_rules! stub { ($($t:tt)*) => { stub!($($t)*) }; }\n",
         );
-        // TSV round-trip preserves exact entries
+        // Core Win32 `stub!`, commented-out call (ignored), and `#[cfg(test)]` call (ignored).
+        write_src(
+            "crates/win32-rt/src/d3d11/device.rs",
+            r#"
+pub extern "win64" fn create_class_linkage() -> i32 {
+    // stub!("commented out must be ignored");
+    stub!("ID3D11Device::CreateClassLinkage -> E_NOTIMPL");
+    -2147467263
+}
+
+#[cfg(test)]
+mod tests {
+    fn in_test() {
+        stub!("test-only stub must be ignored");
+    }
+}
+"#,
+        );
+        // Third-party middleware DLL `stub!` must be classified as `middleware_stub`.
+        write_src(
+            "crates/win32-rt/src/misc/physx3common_x64.rs",
+            r#"
+pub extern "win64" fn geom_raycast() -> u32 {
+    stub!("PxGeometryQuery::raycast unsupported geometry");
+    0
+}
+"#,
+        );
+        // `failing!` and `win64_stubs!` macro invocations must expand each listed symbol.
+        write_src(
+            "crates/win32-rt/src/advapi32/mod.rs",
+            r#"
+failing!(BOOL = FALSE; SynthFailOne, SynthFailTwo);
+win64_stubs!(usize = 0; SynthWin64Stub);
+"#,
+        );
+
+        let entries = scan_workspace_stubs(tmp.path()).expect("scan synthetic stubs");
+        assert_eq!(
+            entries,
+            vec![
+                StubInventoryEntry {
+                    dll: "advapi32.dll".into(),
+                    api: "SynthFailOne".into(),
+                    kind: "failing".into(),
+                    file: "crates/win32-rt/src/advapi32/mod.rs".into(),
+                    line: 2,
+                    detail: "BOOL = FALSE".into(),
+                },
+                StubInventoryEntry {
+                    dll: "advapi32.dll".into(),
+                    api: "SynthFailTwo".into(),
+                    kind: "failing".into(),
+                    file: "crates/win32-rt/src/advapi32/mod.rs".into(),
+                    line: 2,
+                    detail: "BOOL = FALSE".into(),
+                },
+                StubInventoryEntry {
+                    dll: "advapi32.dll".into(),
+                    api: "SynthWin64Stub".into(),
+                    kind: "failing".into(),
+                    file: "crates/win32-rt/src/advapi32/mod.rs".into(),
+                    line: 3,
+                    detail: "usize = 0".into(),
+                },
+                StubInventoryEntry {
+                    dll: "d3d11.dll".into(),
+                    api: "create_class_linkage".into(),
+                    kind: "stub".into(),
+                    file: "crates/win32-rt/src/d3d11/device.rs".into(),
+                    line: 4,
+                    detail: "\"ID3D11Device::CreateClassLinkage -> E_NOTIMPL\"".into(),
+                },
+                StubInventoryEntry {
+                    dll: "physx3common_x64.dll".into(),
+                    api: "geom_raycast".into(),
+                    kind: "middleware_stub".into(),
+                    file: "crates/win32-rt/src/misc/physx3common_x64.rs".into(),
+                    line: 3,
+                    detail: "\"PxGeometryQuery::raycast unsupported geometry\"".into(),
+                },
+            ]
+        );
+
+        // TSV round-trip preserves exact entries (both non-empty and empty).
+        let tsv = format_inventory_tsv(&entries);
+        let parsed = parse_inventory_tsv(&tsv);
+        assert_eq!(parsed, entries);
+        assert!(parse_inventory_tsv(&format_inventory_tsv(&[])).is_empty());
+    }
+
+    #[test]
+    fn live_workspace_stub_inventory_invariants_hold_independent_of_stub_counts() {
+        let root = workspace_root();
+        let entries = scan_workspace_stubs(&root).expect("scan live workspace stubs");
+        for e in &entries {
+            assert!(!e.dll.is_empty(), "empty dll in {e:?}");
+            assert!(!e.api.is_empty(), "empty api in {e:?}");
+            assert!(!e.file.is_empty(), "empty file in {e:?}");
+            assert!(e.line > 0, "zero line in {e:?}");
+            match e.kind.as_str() {
+                "stub" => assert!(
+                    !is_middleware_stub_dll(&e.dll),
+                    "middleware DLL {} classified as stub",
+                    e.dll
+                ),
+                "middleware_stub" => assert!(
+                    is_middleware_stub_dll(&e.dll),
+                    "non-middleware DLL {} classified as middleware_stub",
+                    e.dll
+                ),
+                "failing" => {}
+                other => panic!("unexpected stub kind {other:?} in {e:?}"),
+            }
+        }
+        // TSV round-trip preserves exact entries even if stub inventory reaches zero.
         let tsv = format_inventory_tsv(&entries);
         let parsed = parse_inventory_tsv(&tsv);
         assert_eq!(parsed, entries);
