@@ -812,9 +812,55 @@ impl CommandList {
                 }
             }
         }
+        let scale_x = w as f32 / x0 as f32;
+        let scale_y = h as f32 / y0 as f32;
+        let scale_limits = crate::metal::metalfx::temporal_scale_limits();
+        if let Some((min_s, max_s)) = scale_limits {
+            if scale_x < min_s - 1e-4
+                || scale_y < min_s - 1e-4
+                || scale_x > max_s + 1e-4
+                || scale_y > max_s + 1e-4
+            {
+                log::warn!(
+                    target: "d3d",
+                    "metalfx: temporal scale ({scale_x:.2}x, {scale_y:.2}x) outside [{min_s:.2}, {max_s:.2}]",
+                );
+                return Ok(false);
+            }
+        }
         let dynamic_resolution = params.dynamic_resolution || x0 != in_w || y0 != in_h;
+        // When dynamic resolution is active and the current input fits within the
+        // device's maximum supported input size for `(w, h)`, key the cached
+        // `MTL4FXTemporalScaler` at `(max_w, max_h)` rather than the current step's
+        // physical texture dimensions `(in_w, in_h)`. Engines that allocate distinct
+        // physical input textures per DRS step then reuse one persistent scaler via
+        // `inputContentWidth`/`inputContentHeight`, preserving temporal history and
+        // avoiding synchronous MetalFX/ANE recompilation hitches.
+        let drs_max_dims = scale_limits.and_then(|(min_s, _)| {
+            if !min_s.is_finite() || min_s <= 0.0 {
+                return None;
+            }
+            let (max_w, max_h) = if min_s <= 1.0 {
+                (w, h)
+            } else {
+                (
+                    ((w as f32 / min_s).floor() as u32).clamp(1, w),
+                    ((h as f32 / min_s).floor() as u32).clamp(1, h),
+                )
+            };
+            if in_w <= max_w && in_h <= max_h {
+                Some((max_w, max_h))
+            } else {
+                None
+            }
+        });
+        let (key_in_w, key_in_h) = if dynamic_resolution {
+            drs_max_dims.unwrap_or((in_w, in_h))
+        } else {
+            (in_w, in_h)
+        };
         let mut key = crate::metal::metalfx::TemporalScalerKey::new(
-            in_w, in_h, w, h, s_fmt, depth_fmt, motion_fmt, d_fmt,
+            key_in_w, key_in_h, w, h, s_fmt, depth_fmt, motion_fmt, d_fmt,
         )
         .with_context_id(params.context_id)
         .with_reactive_format(reactive_fmt)
@@ -826,18 +872,37 @@ impl CommandList {
         // even on frames whose `render_size` reaches full `(in_w, in_h)` so we never flip
         // between DRS and non-DRS scalers and break temporal history.
         if !dynamic_resolution {
-            let drs_key = key.with_dynamic_resolution(true);
-            if crate::metal::metalfx::has_cached_temporal_scaler(drs_key) {
-                key = drs_key;
+            let drs_max_key = drs_max_dims.map(|(mw, mh)| {
+                let mut k = key.with_dynamic_resolution(true);
+                k.input_w = mw;
+                k.input_h = mh;
+                k
+            });
+            let drs_same_key = key.with_dynamic_resolution(true);
+            if let Some(k) =
+                drs_max_key.filter(|&k| crate::metal::metalfx::has_cached_temporal_scaler(k))
+            {
+                key = k;
+            } else if crate::metal::metalfx::has_cached_temporal_scaler(drs_same_key) {
+                key = drs_same_key;
             }
         }
 
-        let Some(scaler_arc) = crate::metal::metalfx::get_or_create_temporal_scaler(key) else {
-            return Ok(false);
+        let scaler_arc = match crate::metal::metalfx::get_or_create_temporal_scaler(key) {
+            Some(s) => s,
+            None if key.input_w != in_w || key.input_h != in_h => {
+                let mut fallback_key = key;
+                fallback_key.input_w = in_w;
+                fallback_key.input_h = in_h;
+                let Some(s) = crate::metal::metalfx::get_or_create_temporal_scaler(fallback_key)
+                else {
+                    return Ok(false);
+                };
+                s
+            }
+            None => return Ok(false),
         };
         let mut scaler = scaler_arc.lock().unwrap();
-        let scale_x = w as f32 / x0 as f32;
-        let scale_y = h as f32 / y0 as f32;
         if scale_x < scaler.min_scale - 1e-4
             || scale_y < scaler.min_scale - 1e-4
             || scale_x > scaler.max_scale + 1e-4
