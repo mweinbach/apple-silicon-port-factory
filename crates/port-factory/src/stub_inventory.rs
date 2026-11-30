@@ -267,6 +267,291 @@ fn extract_balanced_parens(lines: &[&str], start_line_idx: usize, start_col: usi
     buf
 }
 
+fn skip_ws_and_comments(bytes: &[u8], i: &mut usize) {
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b.is_ascii_whitespace() {
+            *i += 1;
+        } else if b == b'/' && *i + 1 < bytes.len() && bytes[*i + 1] == b'/' {
+            *i += 2;
+            while *i < bytes.len() && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+        } else if b == b'/' && *i + 1 < bytes.len() && bytes[*i + 1] == b'*' {
+            *i += 2;
+            let mut depth = 1usize;
+            while *i + 1 < bytes.len() && depth > 0 {
+                if bytes[*i] == b'/' && bytes[*i + 1] == b'*' {
+                    depth += 1;
+                    *i += 2;
+                } else if bytes[*i] == b'*' && bytes[*i + 1] == b'/' {
+                    depth -= 1;
+                    *i += 2;
+                } else {
+                    *i += 1;
+                }
+            }
+            if depth > 0 {
+                *i = bytes.len();
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+fn try_skip_raw_string(bytes: &[u8], i: &mut usize) -> bool {
+    let start = *i;
+    let prev_ident = start > 0 && {
+        let p = bytes[start - 1];
+        p.is_ascii_alphanumeric() || p == b'_'
+    };
+    if prev_ident {
+        return false;
+    }
+    let mut p = start;
+    if p < bytes.len() && bytes[p] == b'b' {
+        p += 1;
+    }
+    if p >= bytes.len() || bytes[p] != b'r' {
+        return false;
+    }
+    p += 1;
+    let mut hashes = 0usize;
+    while p < bytes.len() && bytes[p] == b'#' {
+        hashes += 1;
+        p += 1;
+    }
+    if p >= bytes.len() || bytes[p] != b'"' {
+        return false;
+    }
+    p += 1;
+    while p < bytes.len() {
+        if bytes[p] == b'"' {
+            let mut h = 0usize;
+            while h < hashes && p + 1 + h < bytes.len() && bytes[p + 1 + h] == b'#' {
+                h += 1;
+            }
+            if h == hashes {
+                *i = p + 1 + hashes;
+                return true;
+            }
+        }
+        p += 1;
+    }
+    *i = bytes.len();
+    true
+}
+
+fn try_skip_literal_or_comment(bytes: &[u8], i: &mut usize) -> bool {
+    if *i >= bytes.len() {
+        return false;
+    }
+    let b = bytes[*i];
+    if b == b'/' && *i + 1 < bytes.len() && bytes[*i + 1] == b'/' {
+        *i += 2;
+        while *i < bytes.len() && bytes[*i] != b'\n' {
+            *i += 1;
+        }
+        return true;
+    }
+    if b == b'/' && *i + 1 < bytes.len() && bytes[*i + 1] == b'*' {
+        *i += 2;
+        let mut depth = 1usize;
+        while *i + 1 < bytes.len() && depth > 0 {
+            if bytes[*i] == b'/' && bytes[*i + 1] == b'*' {
+                depth += 1;
+                *i += 2;
+            } else if bytes[*i] == b'*' && bytes[*i + 1] == b'/' {
+                depth -= 1;
+                *i += 2;
+            } else {
+                *i += 1;
+            }
+        }
+        if depth > 0 {
+            *i = bytes.len();
+        }
+        return true;
+    }
+    if (b == b'r' || b == b'b') && try_skip_raw_string(bytes, i) {
+        return true;
+    }
+    if b == b'"' {
+        *i += 1;
+        while *i < bytes.len() {
+            if bytes[*i] == b'\\' {
+                *i = (*i + 2).min(bytes.len());
+            } else if bytes[*i] == b'"' {
+                *i += 1;
+                break;
+            } else {
+                *i += 1;
+            }
+        }
+        return true;
+    }
+    // Char/byte literal vs lifetime `'a`: only consume `'...'` when it closes like a char literal.
+    if b == b'\'' {
+        let mut p = *i + 1;
+        if p < bytes.len() && bytes[p] == b'\\' {
+            p += 2;
+            while p < bytes.len() && bytes[p] != b'\'' && bytes[p] != b'\n' && p - *i <= 12 {
+                p += 1;
+            }
+            if p < bytes.len() && bytes[p] == b'\'' {
+                *i = p + 1;
+                return true;
+            }
+        } else if p < bytes.len() && bytes[p] != b'\n' && bytes[p] != b'\'' {
+            // Advance one UTF-8 scalar and check for immediate closing `'`.
+            let ch_len = if bytes[p] < 0x80 {
+                1
+            } else if (bytes[p] & 0xE0) == 0xC0 {
+                2
+            } else if (bytes[p] & 0xF0) == 0xE0 {
+                3
+            } else {
+                4
+            };
+            if p + ch_len < bytes.len() && bytes[p + ch_len] == b'\'' {
+                *i = p + ch_len + 1;
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn skip_balanced_attr(bytes: &[u8], i: &mut usize) -> bool {
+    if !bytes[*i..].starts_with(b"#[") {
+        return false;
+    }
+    *i += 2;
+    let mut depth = 1usize;
+    while *i < bytes.len() && depth > 0 {
+        if try_skip_literal_or_comment(bytes, i) {
+            continue;
+        }
+        match bytes[*i] {
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => {}
+        }
+        *i += 1;
+    }
+    true
+}
+
+/// Mask out ONLY the Rust items/blocks annotated with `#[cfg(test)]` (replacing non-`\n` bytes
+/// with spaces so reported line numbers stay exact). Unlike naive `split("#[cfg(test)]")`, a
+/// doc comment mentioning `#[cfg(test)]` or a single `#[cfg(test)] const ...;` helper can never
+/// hide production `stub!()` sites later in the same file.
+fn strip_cfg_test_items(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if try_skip_literal_or_comment(bytes, &mut i) {
+            continue;
+        }
+        if bytes[i..].starts_with(b"#[") {
+            let attr_start = i;
+            let mut attr_end = i;
+            skip_balanced_attr(bytes, &mut attr_end);
+            let compact: String = raw[attr_start..attr_end]
+                .chars()
+                .filter(|c| !c.is_ascii_whitespace())
+                .collect();
+            if compact == "#[cfg(test)]" {
+                let mut pos = attr_end;
+                loop {
+                    skip_ws_and_comments(bytes, &mut pos);
+                    if !skip_balanced_attr(bytes, &mut pos) {
+                        break;
+                    }
+                }
+                let mut brace_depth = 0usize;
+                let mut paren_depth = 0usize;
+                let mut bracket_depth = 0usize;
+                let mut saw_brace = false;
+                while pos < bytes.len() {
+                    if try_skip_literal_or_comment(bytes, &mut pos) {
+                        continue;
+                    }
+                    match bytes[pos] {
+                        b'(' => {
+                            paren_depth += 1;
+                            pos += 1;
+                        }
+                        b')' => {
+                            paren_depth = paren_depth.saturating_sub(1);
+                            pos += 1;
+                        }
+                        b'[' => {
+                            bracket_depth += 1;
+                            pos += 1;
+                        }
+                        b']' => {
+                            bracket_depth = bracket_depth.saturating_sub(1);
+                            pos += 1;
+                        }
+                        b'{' => {
+                            if paren_depth == 0 && bracket_depth == 0 {
+                                saw_brace = true;
+                            }
+                            brace_depth += 1;
+                            pos += 1;
+                        }
+                        b'}' => {
+                            brace_depth = brace_depth.saturating_sub(1);
+                            pos += 1;
+                            if saw_brace
+                                && brace_depth == 0
+                                && paren_depth == 0
+                                && bracket_depth == 0
+                            {
+                                let mut peek = pos;
+                                skip_ws_and_comments(bytes, &mut peek);
+                                if bytes[peek..].starts_with(b"else")
+                                    && bytes
+                                        .get(peek + 4)
+                                        .is_some_and(|&c| !c.is_ascii_alphanumeric() && c != b'_')
+                                {
+                                    pos = peek + 4;
+                                    saw_brace = false;
+                                    continue;
+                                }
+                                break;
+                            }
+                        }
+                        b';' if !saw_brace
+                            && brace_depth == 0
+                            && paren_depth == 0
+                            && bracket_depth == 0 =>
+                        {
+                            pos += 1;
+                            break;
+                        }
+                        _ => pos += 1,
+                    }
+                }
+                for b in &mut out[attr_start..pos] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+                i = pos;
+                continue;
+            }
+            i = attr_end;
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
 fn scan_single_file(workspace_root: &Path, abs_path: &Path, out: &mut Vec<StubInventoryEntry>) -> Result<()> {
     let rel = abs_path
         .strip_prefix(workspace_root)
@@ -274,15 +559,17 @@ fn scan_single_file(workspace_root: &Path, abs_path: &Path, out: &mut Vec<StubIn
         .to_string_lossy()
         .replace('\\', "/");
 
-    // Skip macro definitions file itself.
-    if rel == "crates/win32-rt/src/macros.rs" {
+    // Skip macro definitions file itself and standalone `#[cfg(test)] mod tests;` files.
+    if rel == "crates/win32-rt/src/macros.rs"
+        || rel.ends_with("/tests.rs")
+        || rel.contains("/tests/")
+    {
         return Ok(());
     }
 
     let raw = fs::read_to_string(abs_path)
         .with_context(|| format!("reading {}", abs_path.display()))?;
-    // Match win32-rt/build.rs: ignore everything after the first `#[cfg(test)]`.
-    let code = raw.split("#[cfg(test)]").next().unwrap_or(&raw);
+    let code = strip_cfg_test_items(&raw);
     let lines: Vec<&str> = code.lines().collect();
     let dll = source_file_to_dll(&rel);
     let mut cur_fn = String::from("<module>");
@@ -1287,6 +1574,46 @@ win64_stubs!(usize = 0; SynthWin64Stub);
         let parsed = parse_inventory_tsv(&tsv);
         assert_eq!(parsed, entries);
         assert!(parse_inventory_tsv(&format_inventory_tsv(&[])).is_empty());
+    }
+
+    #[test]
+    fn scanner_does_not_blind_after_single_cfg_test_item_or_doc_comment() {
+        let tmp = TempDirGuard::create_unique("stub_inventory_cfg_test").expect("create temp ws");
+        let p = tmp.path().join("crates/win32-rt/src/misc/crypt32/store.rs");
+        fs::create_dir_all(p.parent().unwrap()).expect("create parent dirs");
+        fs::write(
+            &p,
+            concat!(
+                "/// Mentions `#[cfg(test)]` in a doc comment.\n",
+                "#[cfg(test)]\n",
+                "pub(super) const TEST_ONLY: u32 = 1;\n",
+                "\n",
+                "pub(super) fn hidden_stub_fn() {\n",
+                "    stub!(\"must still be caught after cfg(test) const\");\n",
+                "}\n",
+                "\n",
+                "#[cfg(test)]\n",
+                "mod tests {\n",
+                "    fn ignored_in_test_mod() {\n",
+                "        stub!(\"must be ignored inside mod tests\");\n",
+                "    }\n",
+                "}\n",
+            ),
+        )
+        .expect("write synthetic crypt32 store");
+
+        let entries = scan_workspace_stubs(tmp.path()).expect("scan synthetic stubs");
+        assert_eq!(
+            entries,
+            vec![StubInventoryEntry {
+                dll: "crypt32.dll".into(),
+                api: "hidden_stub_fn".into(),
+                kind: "stub".into(),
+                file: "crates/win32-rt/src/misc/crypt32/store.rs".into(),
+                line: 6,
+                detail: "\"must still be caught after cfg(test) const\"".into(),
+            }]
+        );
     }
 
     #[test]

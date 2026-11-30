@@ -204,13 +204,153 @@ with open("db/stub_inventory.tsv", encoding="utf-8") as fh:
         if len(cols) >= 5:
             base[(cols[1], cols[2], cols[3])] += 1
 
+def strip_cfg_test_items(raw):
+    # Mask only the Rust item/block annotated by #[cfg(test)] while preserving line numbers,
+    # so doc comments mentioning #[cfg(test)] or single #[cfg(test)] const items never hide
+    # production stub!() sites later in the same file.
+    n = len(raw)
+    out = list(raw)
+    i = 0
+
+    def skip_lit_or_comment(pos):
+        if pos >= n:
+            return pos, False
+        c = raw[pos]
+        if c == '/' and pos + 1 < n and raw[pos + 1] == '/':
+            pos += 2
+            while pos < n and raw[pos] != '\n':
+                pos += 1
+            return pos, True
+        if c == '/' and pos + 1 < n and raw[pos + 1] == '*':
+            pos += 2
+            depth = 1
+            while pos + 1 < n and depth > 0:
+                if raw[pos] == '/' and raw[pos + 1] == '*':
+                    depth += 1; pos += 2
+                elif raw[pos] == '*' and raw[pos + 1] == '/':
+                    depth -= 1; pos += 2
+                else:
+                    pos += 1
+            return (n if depth > 0 else pos), True
+        if c in ('r', 'b') and (pos == 0 or not (raw[pos - 1].isalnum() or raw[pos - 1] == '_')):
+            p = pos + (1 if c == 'b' else 0)
+            if p < n and raw[p] == 'r':
+                p += 1
+                hashes = 0
+                while p < n and raw[p] == '#':
+                    hashes += 1; p += 1
+                if p < n and raw[p] == '"':
+                    p += 1
+                    end_pat = '"' + ('#' * hashes)
+                    found = raw.find(end_pat, p)
+                    return (found + len(end_pat) if found != -1 else n), True
+        if c == '"':
+            pos += 1
+            while pos < n:
+                if raw[pos] == '\\':
+                    pos = min(pos + 2, n)
+                elif raw[pos] == '"':
+                    return pos + 1, True
+                else:
+                    pos += 1
+            return n, True
+        if c == "'":
+            p = pos + 1
+            if p < n and raw[p] == '\\':
+                p += 2
+                while p < n and raw[p] not in ("'", '\n') and p - pos <= 12:
+                    p += 1
+                if p < n and raw[p] == "'":
+                    return p + 1, True
+            elif p + 1 < n and raw[p] not in ("'", '\n') and raw[p + 1] == "'":
+                return p + 2, True
+        return pos, False
+
+    def skip_ws_comments(pos):
+        while pos < n:
+            if raw[pos].isspace():
+                pos += 1
+            elif raw[pos] == '/' and pos + 1 < n and raw[pos + 1] in ('/', '*'):
+                pos, _ = skip_lit_or_comment(pos)
+            else:
+                break
+        return pos
+
+    def skip_attr(pos):
+        if not raw.startswith("#[", pos):
+            return pos, False
+        pos += 2
+        depth = 1
+        while pos < n and depth > 0:
+            pos, skipped = skip_lit_or_comment(pos)
+            if skipped:
+                continue
+            if raw[pos] == '[': depth += 1
+            elif raw[pos] == ']': depth -= 1
+            pos += 1
+        return pos, True
+
+    while i < n:
+        i, skipped = skip_lit_or_comment(i)
+        if skipped:
+            continue
+        if raw.startswith("#[", i):
+            attr_start = i
+            attr_end, _ = skip_attr(i)
+            compact = "".join(ch for ch in raw[attr_start:attr_end] if not ch.isspace())
+            if compact == "#[cfg(test)]":
+                pos = attr_end
+                while True:
+                    pos = skip_ws_comments(pos)
+                    pos, ok_attr = skip_attr(pos)
+                    if not ok_attr:
+                        break
+                b_d = p_d = k_d = 0
+                saw_brace = False
+                while pos < n:
+                    pos, skipped2 = skip_lit_or_comment(pos)
+                    if skipped2:
+                        continue
+                    ch = raw[pos]
+                    if ch == '(': p_d += 1; pos += 1
+                    elif ch == ')': p_d = max(0, p_d - 1); pos += 1
+                    elif ch == '[': k_d += 1; pos += 1
+                    elif ch == ']': k_d = max(0, k_d - 1); pos += 1
+                    elif ch == '{':
+                        if p_d == 0 and k_d == 0: saw_brace = True
+                        b_d += 1; pos += 1
+                    elif ch == '}':
+                        b_d = max(0, b_d - 1); pos += 1
+                        if saw_brace and b_d == 0 and p_d == 0 and k_d == 0:
+                            pk = skip_ws_comments(pos)
+                            if raw.startswith("else", pk) and (pk + 4 >= n or not (raw[pk + 4].isalnum() or raw[pk + 4] == '_')):
+                                pos = pk + 4; saw_brace = False; continue
+                            break
+                    elif ch == ';' and not saw_brace and b_d == 0 and p_d == 0 and k_d == 0:
+                        pos += 1; break
+                    else:
+                        pos += 1
+                for j in range(attr_start, pos):
+                    if out[j] != '\n':
+                        out[j] = ' '
+                i = pos
+                continue
+            i = attr_end
+            continue
+        i += 1
+    return "".join(out)
+
 cur = Counter()
 violations = []
+quick_stub_re = re.compile(r'\b(?:stub|failing|win64_stubs)!\s*\(')
 for f in sorted(glob.glob("crates/*/src/**/*.rs", recursive=True)):
     rel = f.replace("\\", "/")
-    if rel == "crates/win32-rt/src/macros.rs":
+    if rel == "crates/win32-rt/src/macros.rs" or rel.endswith("/tests.rs") or "/tests/" in rel:
         continue
-    raw = open(f, encoding="utf-8", errors="ignore").read().split("#[cfg(test)]")[0]
+    raw_src = open(f, encoding="utf-8", errors="ignore").read()
+    if not quick_stub_re.search(raw_src):
+        continue
+    raw = strip_cfg_test_items(raw_src)
     lines = raw.splitlines()
     cur_fn = "<module>"
     for i, raw_line in enumerate(lines):
