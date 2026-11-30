@@ -1323,7 +1323,14 @@ pub(super) fn cursor_warp(p: POINT) {
         .and_then(window_viewport_geometry)
         .and_then(|g| g.map_win32_screen_to_cg(p, display::primary_height_pt()))
         .unwrap_or_else(|| display::px_point_to_cg(p));
-    unsafe { CGWarpMouseCursorPosition(CGPoint { x: cx, y: cy }) };
+    unsafe {
+        CGWarpMouseCursorPosition(CGPoint { x: cx, y: cy });
+        if !CURSOR_RELATIVE.with(|c| c.get()) {
+            // Re-associate immediately so macOS does not suppress local mouse
+            // events for the default 0.25s post-warp interval.
+            CGAssociateMouseAndMouseCursorPosition(1);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

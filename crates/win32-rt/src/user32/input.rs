@@ -34,6 +34,11 @@ static APP_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// (Left, Right, Middle, X1, X2), ensuring paired `WM_*BUTTONUP` delivery even
 /// when the pointer leaves the viewport or window without `SetCapture`.
 static PRESSED_TARGET: [AtomicUsize; 5] = [const { AtomicUsize::new(0) }; 5];
+/// Tracks active raw-input-only (`RIDEV_NOLEGACY`) mouse button presses so
+/// releases outside the viewport or in black bars still deliver the raw
+/// button-up packet and clear async button state without synthesizing legacy
+/// `WM_*BUTTONUP`.
+static RAW_BUTTON_PRESSED: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
 
 fn button_index(b: MouseButton) -> usize {
     match b {
@@ -50,7 +55,8 @@ pub fn capture_window() -> usize {
 }
 
 pub fn button_has_active_press(b: MouseButton) -> bool {
-    PRESSED_TARGET[button_index(b)].load(Ordering::Acquire) != 0
+    let i = button_index(b);
+    PRESSED_TARGET[i].load(Ordering::Acquire) != 0 || RAW_BUTTON_PRESSED[i].load(Ordering::Acquire)
 }
 
 pub fn button_press_target(b: MouseButton) -> usize {
@@ -59,6 +65,7 @@ pub fn button_press_target(b: MouseButton) -> usize {
 
 pub fn any_button_pressed() -> bool {
     PRESSED_TARGET.iter().any(|p| p.load(Ordering::Acquire) != 0)
+        || RAW_BUTTON_PRESSED.iter().any(|p| p.load(Ordering::Acquire))
 }
 
 fn clear_pressed_targets_for(hwnd: usize) {
@@ -67,6 +74,11 @@ fn clear_pressed_targets_for(hwnd: usize) {
             p.store(0, Ordering::Release);
         } else {
             let _ = p.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+    }
+    if hwnd == 0 {
+        for p in &RAW_BUTTON_PRESSED {
+            p.store(false, Ordering::Release);
         }
     }
 }
@@ -488,6 +500,7 @@ pub fn caps_on() -> bool {
 }
 
 pub(crate) fn release_all_keys() {
+    clear_pressed_targets_for(0);
     let mut cleared_mouse = false;
     let mut cleared_key = false;
     for (i, a) in ASYNC.iter().enumerate() {
@@ -1635,17 +1648,19 @@ pub fn native_mouse(ev: NativeMouse) {
                 super::cursor::set_cached_pos(screen);
             }
             crate::misc::gameinput::on_mouse_changed();
+            let bidx = button_index(button);
             if raw_nolegacy_active(1, 2) {
-                if !down {
-                    PRESSED_TARGET[button_index(button)].store(0, Ordering::Release);
-                }
+                PRESSED_TARGET[bidx].store(0, Ordering::Release);
+                RAW_BUTTON_PRESSED[bidx].store(down, Ordering::Release);
                 if !ll_checked {
                     defer_mouse_ll_hook(hwnd, ll_msg, screen, ll_mouse_data, time);
                 }
                 return;
             }
+            if !down {
+                RAW_BUTTON_PRESSED[bidx].store(false, Ordering::Release);
+            }
             let cap = CAPTURE.load(Ordering::Acquire);
-            let bidx = button_index(button);
             let prev_press = if down { 0 } else { PRESSED_TARGET[bidx].swap(0, Ordering::AcqRel) };
             let (target, pos) = if cap != 0 {
                 if cap == hwnd {
@@ -3908,6 +3923,14 @@ mod tests {
             });
             assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::INPUT, wm::INPUT, message::PM_REMOVE), TRUE);
             assert_eq!(m.wparam, 0, "RIM_INPUT foreground delivery on first-click activation");
+            native_mouse(NativeMouse::Button {
+                hwnd: h,
+                client: Some(POINT { x: 300, y: 200 }),
+                screen: POINT { x: 400, y: 400 },
+                button: MouseButton::Left,
+                down: false,
+                clicks: 1,
+            });
             crate::macos::set_native_key_hwnd(0);
             drain(&mut m);
 
@@ -3935,12 +3958,65 @@ mod tests {
             assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::MOUSEMOVE, wm::MOUSEMOVE, message::PM_REMOVE), TRUE);
             assert_eq!((m.lparam as i16 as i32, (m.lparam >> 16) as i16 as i32), (655, 350));
 
-            // Restore state.
+            // Restore state before testing RIDEV_NOLEGACY release tracking.
             for _ in 0..hides {
                 super::cursor::ShowCursor(TRUE);
             }
             crate::macos::set_mouse_on_nonclient(prev_nc);
             crate::macos::set_live_resizing(prev_resizing);
+            drain(&mut m);
+
+            // 6. RIDEV_NOLEGACY visible-cursor press without SetCapture must still track the
+            //    active raw press so releasing outside/in a black bar (hwnd=0) delivers the raw
+            //    button-up packet and clears async state without synthesizing legacy WM_LBUTTONUP.
+            let dev_nolegacy = RAWINPUTDEVICE {
+                usage_page: 1,
+                usage: 2,
+                flags: RIDEV_NOLEGACY,
+                target: h,
+            };
+            assert_eq!(RegisterRawInputDevices(&dev_nolegacy, 1, 16), TRUE);
+            assert!(!super::cursor::relative_mode());
+            assert_eq!(capture_window(), 0);
+            native_mouse(NativeMouse::Button {
+                hwnd: h,
+                client: Some(POINT { x: 250, y: 180 }),
+                screen: POINT { x: 350, y: 380 },
+                button: MouseButton::Left,
+                down: true,
+                clicks: 1,
+            });
+            assert!(button_has_active_press(MouseButton::Left));
+            assert!(any_button_pressed());
+            assert_eq!(button_press_target(MouseButton::Left), 0, "no legacy press target under RIDEV_NOLEGACY");
+            assert!(GetAsyncKeyState(VK_LBUTTON as i32) < 0);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::LBUTTONDOWN, wm::LBUTTONDOWN, message::PM_REMOVE), FALSE);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::INPUT, wm::INPUT, message::PM_REMOVE), TRUE);
+            let mut buf = [0u8; 64];
+            let mut sz = buf.len() as u32;
+            let got = GetRawInputData(m.lparam as usize, RID_INPUT, buf.as_mut_ptr(), &mut sz, HEADER_SIZE as u32);
+            assert!(got >= (HEADER_SIZE + 8) as u32);
+            assert_eq!(u16::from_le_bytes([buf[HEADER_SIZE + 4], buf[HEADER_SIZE + 5]]), 0x1, "RI_MOUSE_LEFT_BUTTON_DOWN");
+
+            // Release outside viewport / in black bar (events.rs forwards hwnd=button_press_target=0).
+            native_mouse(NativeMouse::Button {
+                hwnd: button_press_target(MouseButton::Left),
+                client: None,
+                screen: POINT { x: 20, y: 20 },
+                button: MouseButton::Left,
+                down: false,
+                clicks: 1,
+            });
+            assert!(!button_has_active_press(MouseButton::Left));
+            assert!(!any_button_pressed());
+            assert!(GetAsyncKeyState(VK_LBUTTON as i32) >= 0, "VK_LBUTTON must be cleared on outside release");
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::LBUTTONUP, wm::LBUTTONUP, message::PM_REMOVE), FALSE);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::INPUT, wm::INPUT, message::PM_REMOVE), TRUE);
+            sz = buf.len() as u32;
+            let got = GetRawInputData(m.lparam as usize, RID_INPUT, buf.as_mut_ptr(), &mut sz, HEADER_SIZE as u32);
+            assert!(got >= (HEADER_SIZE + 8) as u32);
+            assert_eq!(u16::from_le_bytes([buf[HEADER_SIZE + 4], buf[HEADER_SIZE + 5]]), 0x2, "RI_MOUSE_LEFT_BUTTON_UP");
+
             assert_eq!(RegisterRawInputDevices(&dev_rem, 1, 16), TRUE);
             let _ = window::DestroyWindow(hwnd);
             let _ = super::class::UnregisterClassW(cls.as_ptr(), std::ptr::null_mut());

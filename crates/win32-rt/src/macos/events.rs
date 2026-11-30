@@ -213,9 +213,12 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                             });
                         }
                     } else if cap != 0 || input::button_has_active_press(button) {
-                        // Always pair WM_*BUTTONUP when a press started inside the viewport.
+                        // Always pair WM_*BUTTONUP (or raw-only button-up) when a press
+                        // started inside the viewport.
                         let target = if cap != 0 { cap } else { input::button_press_target(button) };
-                        let (client, screen) = if target == hwnd {
+                        let (client, screen) = if target == 0 {
+                            (None, clamped_screen)
+                        } else if target == hwnd {
                             (Some(clamped_client), clamped_screen)
                         } else {
                             window_viewport_geometry(target)
@@ -237,10 +240,14 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                     let cap = input::capture_window();
                     if cap != 0 || (!down && input::button_has_active_press(button)) {
                         let target = if cap != 0 { cap } else { input::button_press_target(button) };
-                        let (client, mapped_screen) = window_viewport_geometry(target)
-                            .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-                            .map(|(c, s)| (Some(c), s))
-                            .unwrap_or((None, screen));
+                        let (client, mapped_screen) = if target != 0 {
+                            window_viewport_geometry(target)
+                                .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                                .map(|(c, s)| (Some(c), s))
+                                .unwrap_or((None, screen))
+                        } else {
+                            (None, screen)
+                        };
                         input::native_mouse(NativeMouse::Button {
                             hwnd: target,
                             client,
