@@ -590,7 +590,7 @@ pub(super) fn execute_tensor_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: 
                 }
             }
         }
-        OpSpec::GatherNd { input, indices, output, batch_dims } => {
+        OpSpec::GatherNd { input, indices, output, input_dims, indices_dims, batch_dims } => {
             let (Some(in_b), Some(idx_b), Some(out_b)) = (
                 inputs.first().and_then(|x| *x),
                 inputs.get(1).and_then(|x| *x),
@@ -601,14 +601,24 @@ pub(super) fn execute_tensor_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: 
             let r_in = input.sizes.len();
             let r_idx = indices.sizes.len();
             let r_out = output.sizes.len();
+            let in_dims = *input_dims;
+            let idx_dims = *indices_dims;
             let b = *batch_dims;
             let k = indices.sizes[r_idx - 1] as usize;
-            if b + k > r_in {
+            if in_dims == 0
+                || in_dims > r_in
+                || idx_dims == 0
+                || idx_dims > r_idx
+                || b >= idx_dims
+                || b + k > in_dims
+            {
                 return;
             }
-            let prefix_dims = &indices.sizes[..r_idx - 1];
+            let in_pad = r_in - in_dims;
+            let idx_pad = r_idx - idx_dims;
+            let prefix_dims = &indices.sizes[idx_pad..r_idx - 1];
             let prefix_total = prefix_dims.iter().fold(1usize, |a, &v| a * v as usize);
-            let slice_dims = &input.sizes[b + k..r_in];
+            let slice_dims = &input.sizes[in_pad + b + k..r_in];
             let slice_total = slice_dims.iter().fold(1usize, |a, &v| a * v as usize);
 
             let mut idx_coords = vec![0usize; r_idx];
@@ -616,21 +626,23 @@ pub(super) fn execute_tensor_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: 
             let mut out_coords = vec![0usize; r_out];
 
             for pt in 0..prefix_total {
+                idx_coords.fill(0);
                 let mut tmp = pt;
                 for d in (0..prefix_dims.len()).rev() {
                     let sz = prefix_dims[d] as usize;
-                    idx_coords[d] = tmp % sz;
+                    idx_coords[idx_pad + d] = tmp % sz;
                     tmp /= sz;
                 }
+                in_coords.fill(0);
                 let mut ok = true;
                 for d in 0..b {
-                    in_coords[d] = idx_coords[d];
+                    in_coords[in_pad + d] = idx_coords[idx_pad + d];
                 }
                 for j in 0..k {
                     idx_coords[r_idx - 1] = j;
                     let raw = indices.read_i64(idx_b, &idx_coords);
-                    if let Some(ni) = normalize_index(raw, input.sizes[b + j] as usize) {
-                        in_coords[b + j] = ni;
+                    if let Some(ni) = normalize_index(raw, input.sizes[in_pad + b + j] as usize) {
+                        in_coords[in_pad + b + j] = ni;
                     } else {
                         ok = false;
                         break;
@@ -640,7 +652,7 @@ pub(super) fn execute_tensor_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: 
                     let mut stmp = st;
                     for d in (0..slice_dims.len()).rev() {
                         let sz = slice_dims[d] as usize;
-                        in_coords[b + k + d] = stmp % sz;
+                        in_coords[in_pad + b + k + d] = stmp % sz;
                         stmp /= sz;
                     }
                     // Map (prefix_coords, slice_coords) into output coords (right-aligned).
@@ -648,9 +660,9 @@ pub(super) fn execute_tensor_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: 
                     let total_logical = prefix_dims.len() + slice_dims.len();
                     for ld in 0..total_logical {
                         let val = if ld < prefix_dims.len() {
-                            idx_coords[ld]
+                            idx_coords[idx_pad + ld]
                         } else {
-                            in_coords[b + k + (ld - prefix_dims.len())]
+                            in_coords[in_pad + b + k + (ld - prefix_dims.len())]
                         };
                         let from_end = total_logical - ld;
                         if from_end <= r_out {
@@ -691,7 +703,7 @@ pub(super) fn execute_tensor_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: 
                 }
             }
         }
-        OpSpec::ScatterNd { input, indices, updates, output } => {
+        OpSpec::ScatterNd { input, indices, updates, output, input_dims, indices_dims } => {
             let (Some(in_b), Some(idx_b), Some(upd_b), Some(out_b)) = (
                 inputs.first().and_then(|x| *x),
                 inputs.get(1).and_then(|x| *x),
@@ -708,30 +720,36 @@ pub(super) fn execute_tensor_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: 
             }
             let r_idx = indices.sizes.len();
             let r_upd = updates.sizes.len();
+            let in_dims = *input_dims;
+            let idx_dims = *indices_dims;
             let k = indices.sizes[r_idx - 1] as usize;
-            if k > r_out {
+            if in_dims == 0 || in_dims > r_out || idx_dims == 0 || idx_dims > r_idx || k > in_dims {
                 return;
             }
-            let prefix_dims = &indices.sizes[..r_idx - 1];
+            let out_pad = r_out - in_dims;
+            let idx_pad = r_idx - idx_dims;
+            let prefix_dims = &indices.sizes[idx_pad..r_idx - 1];
             let prefix_total = prefix_dims.iter().fold(1usize, |a, &v| a * v as usize);
-            let slice_dims = &output.sizes[k..r_out];
+            let slice_dims = &output.sizes[out_pad + k..r_out];
             let slice_total = slice_dims.iter().fold(1usize, |a, &v| a * v as usize);
             let mut idx_coords = vec![0usize; r_idx];
             let mut upd_coords = vec![0usize; r_upd];
 
             for pt in 0..prefix_total {
+                idx_coords.fill(0);
                 let mut tmp = pt;
                 for d in (0..prefix_dims.len()).rev() {
                     let sz = prefix_dims[d] as usize;
-                    idx_coords[d] = tmp % sz;
+                    idx_coords[idx_pad + d] = tmp % sz;
                     tmp /= sz;
                 }
+                out_coords.fill(0);
                 let mut ok = true;
                 for j in 0..k {
                     idx_coords[r_idx - 1] = j;
                     let raw = indices.read_i64(idx_b, &idx_coords);
-                    if let Some(ni) = normalize_index(raw, output.sizes[j] as usize) {
-                        out_coords[j] = ni;
+                    if let Some(ni) = normalize_index(raw, output.sizes[out_pad + j] as usize) {
+                        out_coords[out_pad + j] = ni;
                     } else {
                         ok = false;
                         break;
@@ -744,16 +762,16 @@ pub(super) fn execute_tensor_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: 
                     let mut stmp = st;
                     for d in (0..slice_dims.len()).rev() {
                         let sz = slice_dims[d] as usize;
-                        out_coords[k + d] = stmp % sz;
+                        out_coords[out_pad + k + d] = stmp % sz;
                         stmp /= sz;
                     }
                     upd_coords.fill(0);
                     let total_logical = prefix_dims.len() + slice_dims.len();
                     for ld in 0..total_logical {
                         let val = if ld < prefix_dims.len() {
-                            idx_coords[ld]
+                            idx_coords[idx_pad + ld]
                         } else {
-                            out_coords[k + (ld - prefix_dims.len())]
+                            out_coords[out_pad + k + (ld - prefix_dims.len())]
                         };
                         let from_end = total_logical - ld;
                         if from_end <= r_upd {

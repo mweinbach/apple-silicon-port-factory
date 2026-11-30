@@ -2163,3 +2163,222 @@ fn review_edge_cases_and_guest_input_validation() {
         }
     }
 }
+
+#[test]
+fn review_round2_nd_clamp_oom_and_mha4d_layouts() {
+    unsafe {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        let (d3d_dev, dml_dev) = make_dml_pair(DML_FEATURE_LEVEL_6_4);
+        let b0 = make_d3d12_buffer(d3d_dev, 512, heap_type::UPLOAD);
+        let b1 = make_d3d12_buffer(d3d_dev, 512, heap_type::UPLOAD);
+        let b2 = make_d3d12_buffer(d3d_dev, 512, heap_type::UPLOAD);
+        let o0 = make_d3d12_buffer(d3d_dev, 512, heap_type::READBACK);
+        let create_op: unsafe extern "win64" fn(*mut c_void, *const DML_OPERATOR_DESC, *const Guid, *mut *mut c_void) -> HRESULT = vslot(dml_dev, 8);
+        let mut bad_op = std::ptr::null_mut();
+
+        // 1) 4D-padded GatherNd, GatherNd1 (with BatchDimensionCount), and ScatterNd
+        let s1134 = [1u32, 1, 3, 4];
+        let s1121 = [1u32, 1, 2, 1];
+        let s1124 = [1u32, 1, 2, 4];
+        let (bd_in4, mut td_in4) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1134); td_in4.Desc = &bd_in4 as *const _ as *const c_void;
+        let (bd_idx4, mut td_idx4) = tensor_typed(DML_TENSOR_DATA_TYPE_INT32, &s1121); td_idx4.Desc = &bd_idx4 as *const _ as *const c_void;
+        let (bd_out4, mut td_out4) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1124); td_out4.Desc = &bd_out4 as *const _ as *const c_void;
+        write_f32_buf(b0, &[1.0, 2.0, 3.0, 4.0,  5.0, 6.0, 7.0, 8.0,  9.0, 10.0, 11.0, 12.0]);
+        write_i32_buf(b1, &[2, 0]);
+        let gnd = DML_GATHER_ND_OPERATOR_DESC {
+            InputTensor: &td_in4, IndicesTensor: &td_idx4, OutputTensor: &td_out4,
+            InputDimensionCount: 2, IndicesDimensionCount: 2,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_GATHER_ND, _pad: 0, Desc: &gnd as *const _ as *const c_void }, &[b0, b1], &[48, 8], &[o0], &[32]);
+        assert_eq!(read_f32_buf(o0, 8), vec![9.0, 10.0, 11.0, 12.0, 1.0, 2.0, 3.0, 4.0]);
+
+        let s1232 = [1u32, 2, 3, 2];
+        let s1221 = [1u32, 2, 2, 1];
+        let s1222 = [1u32, 2, 2, 2];
+        let (bd_g1_in, mut td_g1_in) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1232); td_g1_in.Desc = &bd_g1_in as *const _ as *const c_void;
+        let (bd_g1_idx, mut td_g1_idx) = tensor_typed(DML_TENSOR_DATA_TYPE_INT32, &s1221); td_g1_idx.Desc = &bd_g1_idx as *const _ as *const c_void;
+        let (bd_g1_out, mut td_g1_out) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1222); td_g1_out.Desc = &bd_g1_out as *const _ as *const c_void;
+        write_f32_buf(b0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0,  10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        write_i32_buf(b1, &[2, 0,  1, 2]);
+        let gnd1 = DML_GATHER_ND1_OPERATOR_DESC {
+            InputTensor: &td_g1_in, IndicesTensor: &td_g1_idx, OutputTensor: &td_g1_out,
+            InputDimensionCount: 3, IndicesDimensionCount: 3, BatchDimensionCount: 1, _pad0: 0,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_GATHER_ND1, _pad: 0, Desc: &gnd1 as *const _ as *const c_void }, &[b0, b1], &[48, 16], &[o0], &[32]);
+        assert_eq!(read_f32_buf(o0, 8), vec![5.0, 6.0, 1.0, 2.0, 30.0, 40.0, 50.0, 60.0]);
+
+        // GatherNd1 invalid BatchDimensionCount >= IndicesDimensionCount rejected
+        let s21 = [2u32, 1];
+        let (bd_idx21, mut td_idx21) = tensor_typed(DML_TENSOR_DATA_TYPE_INT32, &s21); td_idx21.Desc = &bd_idx21 as *const _ as *const c_void;
+        let bad_gnd1 = DML_GATHER_ND1_OPERATOR_DESC {
+            InputTensor: &td_in4, IndicesTensor: &td_idx21, OutputTensor: &td_out4,
+            InputDimensionCount: 4, IndicesDimensionCount: 2, BatchDimensionCount: 2, _pad0: 0,
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_GATHER_ND1, _pad: 0, Desc: &bad_gnd1 as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+
+        // 4D-padded ScatterNd
+        write_f32_buf(b0, &[0.0; 12]);
+        write_i32_buf(b1, &[2, 0]);
+        write_f32_buf(b2, &[90.0, 91.0, 92.0, 93.0,  10.0, 11.0, 12.0, 13.0]);
+        let snd = DML_SCATTER_ND_OPERATOR_DESC {
+            InputTensor: &td_in4, IndicesTensor: &td_idx4, UpdatesTensor: &td_out4, OutputTensor: &td_in4,
+            InputDimensionCount: 2, IndicesDimensionCount: 2,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_SCATTER_ND, _pad: 0, Desc: &snd as *const _ as *const c_void }, &[b0, b1, b2], &[48, 8, 32], &[o0], &[48]);
+        assert_eq!(read_f32_buf(o0, 12), vec![10.0, 11.0, 12.0, 13.0,  0.0, 0.0, 0.0, 0.0,  90.0, 91.0, 92.0, 93.0]);
+
+        // 2) Gather output rank < tail rejected
+        let s234 = [2u32, 3, 4]; let s1 = [1u32]; let s4 = [4u32];
+        let (bd234, mut td234) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s234); td234.Desc = &bd234 as *const _ as *const c_void;
+        let (bd_i1, mut td_i1) = tensor_typed(DML_TENSOR_DATA_TYPE_INT32, &s1); td_i1.Desc = &bd_i1 as *const _ as *const c_void;
+        let (bd_f4, mut td_f4) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s4); td_f4.Desc = &bd_f4 as *const _ as *const c_void;
+        let bad_gath = DML_GATHER_OPERATOR_DESC { InputTensor: &td234, IndicesTensor: &td_i1, OutputTensor: &td_f4, Axis: 0, IndexDimensions: 1 };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_GATHER, _pad: 0, Desc: &bad_gath as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+
+        // 3) Invalid clamp bounds (Clip, Clip1, FusedAct::Clip, RoiAlign*, Lstm NaN ClipThreshold)
+        let bad_clip = DML_ELEMENT_WISE_CLIP_OPERATOR_DESC { InputTensor: &td_f4, OutputTensor: &td_f4, ScaleBias: std::ptr::null(), Min: 5.0, Max: 1.0 };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_ELEMENT_WISE_CLIP, _pad: 0, Desc: &bad_clip as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_clip_nan = DML_ELEMENT_WISE_CLIP_OPERATOR_DESC { Min: f32::NAN, Max: 1.0, ..bad_clip };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_ELEMENT_WISE_CLIP, _pad: 0, Desc: &bad_clip_nan as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_clip1 = DML_ELEMENT_WISE_CLIP1_OPERATOR_DESC {
+            InputTensor: &td_f4, OutputTensor: &td_f4, ScaleBias: std::ptr::null(),
+            MinMaxDataType: DML_TENSOR_DATA_TYPE_FLOAT32, _pad: 0,
+            Min: DML_SCALAR_UNION::from_f32(5.0), Max: DML_SCALAR_UNION::from_f32(1.0),
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_ELEMENT_WISE_CLIP1, _pad: 0, Desc: &bad_clip1 as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_fused_clip = DML_OPERATOR_DESC { Type: DML_OPERATOR_ELEMENT_WISE_CLIP, _pad: 0, Desc: &bad_clip as *const _ as *const c_void };
+        let s22 = [2u32, 2];
+        let (bd22, mut td22) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s22); td22.Desc = &bd22 as *const _ as *const c_void;
+        let bad_gemm_fused = DML_GEMM_OPERATOR_DESC {
+            ATensor: &td22, BTensor: &td22, CTensor: std::ptr::null(), OutputTensor: &td22,
+            TransA: DML_MATRIX_TRANSFORM_NONE, TransB: DML_MATRIX_TRANSFORM_NONE, Alpha: 1.0, Beta: 0.0,
+            FusedActivation: &bad_fused_clip,
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_GEMM, _pad: 0, Desc: &bad_gemm_fused as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+
+        let s14 = [1u32, 4]; let s1111 = [1u32, 1, 1, 1];
+        let (bd14, mut td14) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s14); td14.Desc = &bd14 as *const _ as *const c_void;
+        let (bd1111, mut td1111) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1111); td1111.Desc = &bd1111 as *const _ as *const c_void;
+        let (bd_u1, mut td_u1) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT32, &s1); td_u1.Desc = &bd_u1 as *const _ as *const c_void;
+        for (min_s, max_s) in [(0u32, 2u32), (2, 0), (4, 2)] {
+            let bad_ra = DML_ROI_ALIGN_OPERATOR_DESC {
+                InputTensor: &td_in4, ROITensor: &td14, BatchIndicesTensor: &td_u1, OutputTensor: &td1111,
+                ReductionFunction: DML_REDUCE_FUNCTION_AVERAGE, InterpolationMode: DML_INTERPOLATION_MODE_LINEAR,
+                SpatialScaleX: 1.0, SpatialScaleY: 1.0, OutOfBoundsInputValue: 0.0,
+                MinimumSamplesPerOutput: min_s, MaximumSamplesPerOutput: max_s, _pad0: 0,
+            };
+            assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_ROI_ALIGN, _pad: 0, Desc: &bad_ra as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+            let bad_rag = DML_ROI_ALIGN_GRAD_OPERATOR_DESC {
+                InputTensor: &td_in4, InputGradientTensor: &td1111, ROITensor: &td14, BatchIndicesTensor: &td_u1,
+                OutputGradientTensor: &td_in4, OutputROIGradientTensor: std::ptr::null(),
+                ReductionFunction: DML_REDUCE_FUNCTION_AVERAGE, InterpolationMode: DML_INTERPOLATION_MODE_LINEAR,
+                SpatialScaleX: 1.0, SpatialScaleY: 1.0, InputPixelOffset: 0.0, OutputPixelOffset: 0.5,
+                MinimumSamplesPerOutput: min_s, MaximumSamplesPerOutput: max_s, AlignRegionsToCorners: FALSE, _pad0: 0,
+            };
+            assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_ROI_ALIGN_GRAD, _pad: 0, Desc: &bad_rag as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        }
+
+        let s1141 = [1u32, 1, 4, 1];
+        let (bd1141, mut td1141) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1141); td1141.Desc = &bd1141 as *const _ as *const c_void;
+        let bad_lstm_nan = DML_LSTM_OPERATOR_DESC {
+            InputTensor: &td1111, WeightTensor: &td1141, RecurrenceTensor: &td1141,
+            BiasTensor: std::ptr::null(), HiddenInitTensor: std::ptr::null(), CellMemInitTensor: std::ptr::null(),
+            SequenceLengthsTensor: std::ptr::null(), PeepholeTensor: std::ptr::null(),
+            OutputSequenceTensor: &td1111, OutputSingleTensor: std::ptr::null(), OutputCellSingleTensor: std::ptr::null(),
+            ActivationDescCount: 0, _pad0: 0, ActivationDescs: std::ptr::null(),
+            Direction: DML_RECURRENT_NETWORK_DIRECTION_FORWARD, ClipThreshold: f32::NAN, UseClipThreshold: TRUE, CoupleInputForget: FALSE,
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_LSTM, _pad: 0, Desc: &bad_lstm_nan as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+
+        // 4) BatchNormTraining & BatchNormGrad higher-rank stat tensors rejected
+        let bad_bnt = DML_BATCH_NORMALIZATION_TRAINING_OPERATOR_DESC {
+            InputTensor: &td22, ScaleTensor: &td22, BiasTensor: &td22, FusedAddTensor: std::ptr::null(),
+            OutputTensor: &td22, OutputMeanTensor: &td1111, OutputVarianceTensor: &td1111,
+            Epsilon: 1e-4, _pad0: 0, FusedActivation: std::ptr::null(),
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_BATCH_NORMALIZATION_TRAINING, _pad: 0, Desc: &bad_bnt as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_bng = DML_BATCH_NORMALIZATION_GRAD_OPERATOR_DESC {
+            InputTensor: &td22, InputGradientTensor: &td22, MeanTensor: &td22, VarianceTensor: &td22,
+            ScaleTensor: &td22, OutputGradientTensor: &td22, OutputScaleGradientTensor: &td1111, OutputBiasGradientTensor: &td1111,
+            Epsilon: 1e-4, _pad0: 0,
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_BATCH_NORMALIZATION_GRAD, _pad: 0, Desc: &bad_bng as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+
+        // 5) Unbounded guest u32 counts rejected before allocation
+        let ax0 = [0u32];
+        let bad_red = DML_REDUCE_OPERATOR_DESC {
+            Function: DML_REDUCE_FUNCTION_SUM, _pad0: 0, InputTensor: &td22, OutputTensor: &td22,
+            AxisCount: u32::MAX, _pad1: 0, Axes: ax0.as_ptr(),
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_REDUCE, _pad: 0, Desc: &bad_red as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_lstm_acts = DML_LSTM_OPERATOR_DESC { ActivationDescCount: u32::MAX, ActivationDescs: &bad_fused_clip, UseClipThreshold: FALSE, ClipThreshold: 0.0, ..bad_lstm_nan };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_LSTM, _pad: 0, Desc: &bad_lstm_acts as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_q = DML_QUANTIZE_OPERATOR_DESC {
+            InputTensor: &td_f4, QuantizationType: DML_QUANTIZATION_TYPE_SCALE,
+            QuantizationTensorCount: u32::MAX, QuantizationTensors: &td_f4, OutputTensor: &td_f4,
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_QUANTIZE, _pad: 0, Desc: &bad_q as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_vs = DML_VALUE_SCALE_2D_OPERATOR_DESC {
+            InputTensor: &td_in4, OutputTensor: &td_in4, Scale: 1.0, ChannelCount: u32::MAX, Bias: std::ptr::null(),
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_VALUE_SCALE_2D, _pad: 0, Desc: &bad_vs as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_join = DML_JOIN_OPERATOR_DESC {
+            InputCount: u32::MAX, _pad0: 0, InputTensors: &td22, OutputTensor: &td22, Axis: 0, _pad1: 0,
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_JOIN, _pad: 0, Desc: &bad_join as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+
+        // 6) MultiheadAttention 4D-padded {1, B, S, H*D} with B == HeadCount == 2 (no BHSD misclassification!)
+        let s_mha3 = [2u32, 2, 4]; // [B=2, S=2, H*D=4]
+        let s_mha4 = [1u32, 2, 2, 4]; // {1, B=2, S=2, H*D=4}
+        let (bd_m3, mut td_m3) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s_mha3); td_m3.Desc = &bd_m3 as *const _ as *const c_void;
+        let (bd_m4, mut td_m4) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s_mha4); td_m4.Desc = &bd_m4 as *const _ as *const c_void;
+        // Sharp identity Q/K for both batches:
+        //   B0: S0=[h0:(1,0), h1:(0,1)], S1=[h0:(0,1), h1:(1,0)]
+        //   B1: S0=[h0:(1,0), h1:(0,1)], S1=[h0:(0,1), h1:(1,0)]
+        let qk_vals = [
+            1.0f32, 0.0, 0.0, 1.0,   0.0, 1.0, 1.0, 0.0,
+            1.0, 0.0, 0.0, 1.0,      0.0, 1.0, 1.0, 0.0,
+        ];
+        // Distinct V for B0 vs B1 (each S has h0=(v0,v1), h1=(v2,v3)):
+        let v_vals = [
+            10.0f32, 20.0, 30.0, 40.0,    50.0, 60.0, 70.0, 80.0,
+            100.0, 200.0, 300.0, 400.0,   500.0, 600.0, 700.0, 800.0,
+        ];
+        write_f32_buf(b0, &qk_vals);
+        write_f32_buf(b1, &qk_vals);
+        write_f32_buf(b2, &v_vals);
+        let mut mha_ins = [std::ptr::null_mut(); 11];
+        mha_ins[0] = b0; mha_ins[1] = b1; mha_ins[2] = b2;
+
+        // 6a) 3D Q/K/V + 4D-padded Output {1, 2, 2, 4} with HeadCount=2
+        let mha_3_4 = DML_MULTIHEAD_ATTENTION_OPERATOR_DESC {
+            QueryTensor: &td_m3, KeyTensor: &td_m3, ValueTensor: &td_m3,
+            StackedQueryKeyTensor: std::ptr::null(), StackedKeyValueTensor: std::ptr::null(), StackedQueryKeyValueTensor: std::ptr::null(),
+            BiasTensor: std::ptr::null(), MaskTensor: std::ptr::null(), RelativePositionBiasTensor: std::ptr::null(),
+            PastKeyTensor: std::ptr::null(), PastValueTensor: std::ptr::null(),
+            OutputTensor: &td_m4, OutputPresentKeyTensor: std::ptr::null(), OutputPresentValueTensor: std::ptr::null(),
+            Scale: 100.0, MaskFilterValue: -1e9, HeadCount: 2, MaskType: DML_MULTIHEAD_ATTENTION_MASK_TYPE_NONE,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_MULTIHEAD_ATTENTION, _pad: 0, Desc: &mha_3_4 as *const _ as *const c_void }, &mha_ins, &[64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0], &[o0, std::ptr::null_mut(), std::ptr::null_mut()], &[64, 0, 0]);
+        let y_3_4 = read_f32_buf(o0, 16);
+        for (i, (&got, &exp)) in y_3_4.iter().zip(v_vals.iter()).enumerate() {
+            assert!((got - exp).abs() < 1e-2, "mha 3D->4D[{i}]: got={got}, exp={exp}");
+        }
+
+        // 6b) All-4D-padded Q/K/V/Output {1, 2, 2, 4} with HeadCount=2
+        let mha_4_4 = DML_MULTIHEAD_ATTENTION_OPERATOR_DESC {
+            QueryTensor: &td_m4, KeyTensor: &td_m4, ValueTensor: &td_m4, OutputTensor: &td_m4, ..mha_3_4
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_MULTIHEAD_ATTENTION, _pad: 0, Desc: &mha_4_4 as *const _ as *const c_void }, &mha_ins, &[64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0], &[o0, std::ptr::null_mut(), std::ptr::null_mut()], &[64, 0, 0]);
+        let y_4_4 = read_f32_buf(o0, 16);
+        for (i, (&got, &exp)) in y_4_4.iter().zip(v_vals.iter()).enumerate() {
+            assert!((got - exp).abs() < 1e-2, "mha 4D->4D[{i}]: got={got}, exp={exp}");
+        }
+
+        for p in [b0, b1, b2, o0, dml_dev, d3d_dev] {
+            com_release(p);
+        }
+    }
+}

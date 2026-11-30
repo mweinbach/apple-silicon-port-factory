@@ -554,14 +554,21 @@ impl FusedAct {
             }
             DML_OPERATOR_ELEMENT_WISE_CLIP => {
                 let s = rd(d.Desc as *const DML_ELEMENT_WISE_CLIP_OPERATOR_DESC);
-                FusedAct::Clip(s.Min as f64, s.Max as f64)
+                let lo = s.Min as f64;
+                let hi = s.Max as f64;
+                if lo.is_nan() || hi.is_nan() || lo > hi {
+                    return Err(E_INVALIDARG);
+                }
+                FusedAct::Clip(lo, hi)
             }
             DML_OPERATOR_ELEMENT_WISE_CLIP1 => {
                 let s = rd(d.Desc as *const DML_ELEMENT_WISE_CLIP1_OPERATOR_DESC);
-                FusedAct::Clip(
-                    scalar_to_f64(s.MinMaxDataType, s.Min)?,
-                    scalar_to_f64(s.MinMaxDataType, s.Max)?,
-                )
+                let lo = scalar_to_f64(s.MinMaxDataType, s.Min)?;
+                let hi = scalar_to_f64(s.MinMaxDataType, s.Max)?;
+                if lo.is_nan() || hi.is_nan() || lo > hi {
+                    return Err(E_INVALIDARG);
+                }
+                FusedAct::Clip(lo, hi)
             }
             _ => return Err(E_INVALIDARG),
         };
@@ -974,6 +981,8 @@ pub(super) enum OpSpec {
         input: TensorDesc,
         indices: TensorDesc,
         output: TensorDesc,
+        input_dims: usize,
+        indices_dims: usize,
         batch_dims: usize,
     },
     ScatterElements {
@@ -988,6 +997,8 @@ pub(super) enum OpSpec {
         indices: TensorDesc,
         updates: TensorDesc,
         output: TensorDesc,
+        input_dims: usize,
+        indices_dims: usize,
     },
     SpaceToDepth {
         input: TensorDesc,
@@ -1672,7 +1683,7 @@ impl OpSpec {
             Ok(v)
         };
         let read_axes = |p: *const u32, n: u32, rank: usize| -> Result<Vec<usize>, HRESULT> {
-            if n == 0 || p.is_null() {
+            if n == 0 || (n as usize) > rank || p.is_null() {
                 return Err(E_INVALIDARG);
             }
             let mut axes = Vec::with_capacity(n as usize);
@@ -1685,9 +1696,12 @@ impl OpSpec {
             }
             Ok(axes)
         };
-        let read_acts = |p: *const DML_OPERATOR_DESC, n: u32| -> Result<Vec<FusedAct>, HRESULT> {
-            if n == 0 || p.is_null() {
+        let read_acts = |p: *const DML_OPERATOR_DESC, n: u32, max_acts: u32| -> Result<Vec<FusedAct>, HRESULT> {
+            if n == 0 {
                 return Ok(Vec::new());
+            }
+            if n > max_acts || p.is_null() {
+                return Err(E_INVALIDARG);
             }
             let mut acts = Vec::with_capacity(n as usize);
             for i in 0..n as usize {
@@ -1803,8 +1817,13 @@ impl OpSpec {
             }
             DML_OPERATOR_ELEMENT_WISE_CLIP => {
                 let d = rd(od.Desc as *const DML_ELEMENT_WISE_CLIP_OPERATOR_DESC);
+                let lo = d.Min as f64;
+                let hi = d.Max as f64;
+                if lo.is_nan() || hi.is_nan() || lo > hi {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::Unary {
-                    op: UnaryOp::Clip(d.Min as f64, d.Max as f64),
+                    op: UnaryOp::Clip(lo, hi),
                     input: TensorDesc::parse(d.InputTensor)?,
                     output: TensorDesc::parse(d.OutputTensor)?,
                     scale_bias: read_sb(d.ScaleBias),
@@ -1814,6 +1833,9 @@ impl OpSpec {
                 let d = rd(od.Desc as *const DML_ELEMENT_WISE_CLIP1_OPERATOR_DESC);
                 let lo = scalar_to_f64(d.MinMaxDataType, d.Min)?;
                 let hi = scalar_to_f64(d.MinMaxDataType, d.Max)?;
+                if lo.is_nan() || hi.is_nan() || lo > hi {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::Unary {
                     op: UnaryOp::Clip(lo, hi),
                     input: TensorDesc::parse(d.InputTensor)?,
@@ -1978,11 +2000,14 @@ impl OpSpec {
             }
             DML_OPERATOR_QUANTIZE | DML_OPERATOR_DEQUANTIZE => {
                 let d = rd(od.Desc as *const DML_QUANTIZE_OPERATOR_DESC);
-                if d.QuantizationType > DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT {
-                    return Err(E_INVALIDARG);
-                }
+                let expected_qcnt = match d.QuantizationType {
+                    DML_QUANTIZATION_TYPE_NONE => 0usize,
+                    DML_QUANTIZATION_TYPE_SCALE => 1usize,
+                    DML_QUANTIZATION_TYPE_SCALE_ZERO_POINT => 2usize,
+                    _ => return Err(E_INVALIDARG),
+                };
                 let qcnt = d.QuantizationTensorCount as usize;
-                if qcnt > 0 && d.QuantizationTensors.is_null() {
+                if qcnt != expected_qcnt || (qcnt > 0 && d.QuantizationTensors.is_null()) {
                     return Err(E_INVALIDARG);
                 }
                 let mut quant_tensors = Vec::with_capacity(qcnt);
@@ -2454,7 +2479,12 @@ impl OpSpec {
                 let d = rd(od.Desc as *const DML_ROI_ALIGN_OPERATOR_DESC);
                 let input = TensorDesc::parse(d.InputTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
-                if input.sizes.len() != 4 || output.sizes.len() != 4 {
+                if input.sizes.len() != 4
+                    || output.sizes.len() != 4
+                    || d.MinimumSamplesPerOutput == 0
+                    || d.MaximumSamplesPerOutput == 0
+                    || d.MinimumSamplesPerOutput > d.MaximumSamplesPerOutput
+                {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::RoiAlign {
@@ -2469,8 +2499,8 @@ impl OpSpec {
                     input_pixel_offset: 0.0,
                     output_pixel_offset: 0.5,
                     oob_value: d.OutOfBoundsInputValue,
-                    min_samples: d.MinimumSamplesPerOutput.max(1),
-                    max_samples: d.MaximumSamplesPerOutput.max(1),
+                    min_samples: d.MinimumSamplesPerOutput,
+                    max_samples: d.MaximumSamplesPerOutput,
                     align_corners: false,
                 })
             }
@@ -2478,7 +2508,12 @@ impl OpSpec {
                 let d = rd(od.Desc as *const DML_ROI_ALIGN1_OPERATOR_DESC);
                 let input = TensorDesc::parse(d.InputTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
-                if input.sizes.len() != 4 || output.sizes.len() != 4 {
+                if input.sizes.len() != 4
+                    || output.sizes.len() != 4
+                    || d.MinimumSamplesPerOutput == 0
+                    || d.MaximumSamplesPerOutput == 0
+                    || d.MinimumSamplesPerOutput > d.MaximumSamplesPerOutput
+                {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::RoiAlign {
@@ -2493,8 +2528,8 @@ impl OpSpec {
                     input_pixel_offset: d.InputPixelOffset,
                     output_pixel_offset: d.OutputPixelOffset,
                     oob_value: d.OutOfBoundsInputValue,
-                    min_samples: d.MinimumSamplesPerOutput.max(1),
-                    max_samples: d.MaximumSamplesPerOutput.max(1),
+                    min_samples: d.MinimumSamplesPerOutput,
+                    max_samples: d.MaximumSamplesPerOutput,
                     align_corners: d.AlignRegionsToCorners != 0,
                 })
             }
@@ -2513,7 +2548,8 @@ impl OpSpec {
                     return Err(E_INVALIDARG);
                 }
                 let output = TensorDesc::parse(d.OutputTensor)?;
-                if (d.Axis as usize) >= output.sizes.len() {
+                let axis = d.Axis as usize;
+                if axis >= output.sizes.len() || d.InputCount > output.sizes[axis] {
                     return Err(E_INVALIDARG);
                 }
                 let mut inputs = Vec::with_capacity(d.InputCount as usize);
@@ -2524,7 +2560,7 @@ impl OpSpec {
                     }
                     inputs.push(td);
                 }
-                Ok(OpSpec::Join { inputs, output, axis: d.Axis as usize })
+                Ok(OpSpec::Join { inputs, output, axis })
             }
             DML_OPERATOR_SPLIT => {
                 let d = rd(od.Desc as *const DML_SPLIT_OPERATOR_DESC);
@@ -2532,7 +2568,8 @@ impl OpSpec {
                     return Err(E_INVALIDARG);
                 }
                 let input = TensorDesc::parse(d.InputTensor)?;
-                if (d.Axis as usize) >= input.sizes.len() {
+                let axis = d.Axis as usize;
+                if axis >= input.sizes.len() || d.OutputCount > input.sizes[axis] {
                     return Err(E_INVALIDARG);
                 }
                 let mut outputs = Vec::with_capacity(d.OutputCount as usize);
@@ -2543,7 +2580,7 @@ impl OpSpec {
                     }
                     outputs.push(td);
                 }
-                Ok(OpSpec::Split { input, outputs, axis: d.Axis as usize })
+                Ok(OpSpec::Split { input, outputs, axis })
             }
             DML_OPERATOR_SLICE => {
                 let d = rd(od.Desc as *const DML_SLICE_OPERATOR_DESC);
@@ -2625,7 +2662,19 @@ impl OpSpec {
                 if input.sizes.len() != 4 || output.sizes.len() != 4 {
                     return Err(E_INVALIDARG);
                 }
-                let bias = read_f32_vec(d.Bias, d.ChannelCount as usize, 0.0)?;
+                let c_in = input.sizes[1];
+                if d.Bias.is_null() {
+                    if d.ChannelCount != 0 && d.ChannelCount != c_in {
+                        return Err(E_INVALIDARG);
+                    }
+                } else if d.ChannelCount != c_in {
+                    return Err(E_INVALIDARG);
+                }
+                let bias = if d.Bias.is_null() {
+                    Vec::new()
+                } else {
+                    read_f32_vec(d.Bias, d.ChannelCount as usize, 0.0)?
+                };
                 Ok(OpSpec::ValueScale2d { input, output, scale: d.Scale, bias })
             }
             DML_OPERATOR_UPSAMPLE_2D => {
@@ -2739,16 +2788,15 @@ impl OpSpec {
                 let input = TensorDesc::parse(d.InputTensor)?;
                 let indices = TensorDesc::parse(d.IndicesTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
-                if (d.Axis as usize) >= input.sizes.len() || (d.IndexDimensions as usize) > indices.sizes.len() {
+                let axis = d.Axis as usize;
+                let index_dims = d.IndexDimensions as usize;
+                if axis >= input.sizes.len()
+                    || index_dims > indices.sizes.len()
+                    || output.sizes.len() < input.sizes.len() - 1 - axis
+                {
                     return Err(E_INVALIDARG);
                 }
-                Ok(OpSpec::Gather {
-                    input,
-                    indices,
-                    output,
-                    axis: d.Axis as usize,
-                    index_dims: d.IndexDimensions as usize,
-                })
+                Ok(OpSpec::Gather { input, indices, output, axis, index_dims })
             }
             DML_OPERATOR_GATHER_ELEMENTS => {
                 let d = rd(od.Desc as *const DML_GATHER_ELEMENTS_OPERATOR_DESC);
@@ -2765,21 +2813,41 @@ impl OpSpec {
             }
             DML_OPERATOR_GATHER_ND => {
                 let d = rd(od.Desc as *const DML_GATHER_ND_OPERATOR_DESC);
-                Ok(OpSpec::GatherNd {
-                    input: TensorDesc::parse(d.InputTensor)?,
-                    indices: TensorDesc::parse(d.IndicesTensor)?,
-                    output: TensorDesc::parse(d.OutputTensor)?,
-                    batch_dims: 0,
-                })
+                let input = TensorDesc::parse(d.InputTensor)?;
+                let indices = TensorDesc::parse(d.IndicesTensor)?;
+                let output = TensorDesc::parse(d.OutputTensor)?;
+                let input_dims = d.InputDimensionCount as usize;
+                let indices_dims = d.IndicesDimensionCount as usize;
+                let k = indices.sizes[indices.sizes.len() - 1] as usize;
+                if input_dims == 0
+                    || input_dims > input.sizes.len()
+                    || indices_dims == 0
+                    || indices_dims > indices.sizes.len()
+                    || k > input_dims
+                {
+                    return Err(E_INVALIDARG);
+                }
+                Ok(OpSpec::GatherNd { input, indices, output, input_dims, indices_dims, batch_dims: 0 })
             }
             DML_OPERATOR_GATHER_ND1 => {
                 let d = rd(od.Desc as *const DML_GATHER_ND1_OPERATOR_DESC);
-                Ok(OpSpec::GatherNd {
-                    input: TensorDesc::parse(d.InputTensor)?,
-                    indices: TensorDesc::parse(d.IndicesTensor)?,
-                    output: TensorDesc::parse(d.OutputTensor)?,
-                    batch_dims: d.BatchDimensionCount as usize,
-                })
+                let input = TensorDesc::parse(d.InputTensor)?;
+                let indices = TensorDesc::parse(d.IndicesTensor)?;
+                let output = TensorDesc::parse(d.OutputTensor)?;
+                let input_dims = d.InputDimensionCount as usize;
+                let indices_dims = d.IndicesDimensionCount as usize;
+                let batch_dims = d.BatchDimensionCount as usize;
+                let k = indices.sizes[indices.sizes.len() - 1] as usize;
+                if input_dims == 0
+                    || input_dims > input.sizes.len()
+                    || indices_dims == 0
+                    || indices_dims > indices.sizes.len()
+                    || batch_dims >= indices_dims
+                    || batch_dims.checked_add(k).is_none_or(|s| s > input_dims)
+                {
+                    return Err(E_INVALIDARG);
+                }
+                Ok(OpSpec::GatherNd { input, indices, output, input_dims, indices_dims, batch_dims })
             }
             DML_OPERATOR_SCATTER_ELEMENTS => {
                 let d = rd(od.Desc as *const DML_SCATTER_OPERATOR_DESC);
@@ -2798,12 +2866,23 @@ impl OpSpec {
             }
             DML_OPERATOR_SCATTER_ND => {
                 let d = rd(od.Desc as *const DML_SCATTER_ND_OPERATOR_DESC);
-                Ok(OpSpec::ScatterNd {
-                    input: TensorDesc::parse(d.InputTensor)?,
-                    indices: TensorDesc::parse(d.IndicesTensor)?,
-                    updates: TensorDesc::parse(d.UpdatesTensor)?,
-                    output: TensorDesc::parse(d.OutputTensor)?,
-                })
+                let input = TensorDesc::parse(d.InputTensor)?;
+                let indices = TensorDesc::parse(d.IndicesTensor)?;
+                let updates = TensorDesc::parse(d.UpdatesTensor)?;
+                let output = TensorDesc::parse(d.OutputTensor)?;
+                let input_dims = d.InputDimensionCount as usize;
+                let indices_dims = d.IndicesDimensionCount as usize;
+                let k = indices.sizes[indices.sizes.len() - 1] as usize;
+                if input_dims == 0
+                    || input_dims > input.sizes.len()
+                    || input_dims > output.sizes.len()
+                    || indices_dims == 0
+                    || indices_dims > indices.sizes.len()
+                    || k > input_dims
+                {
+                    return Err(E_INVALIDARG);
+                }
+                Ok(OpSpec::ScatterNd { input, indices, updates, output, input_dims, indices_dims })
             }
             DML_OPERATOR_SPACE_TO_DEPTH | DML_OPERATOR_SPACE_TO_DEPTH1 => {
                 let (in_p, out_p, bs, order) = if od.Type == DML_OPERATOR_SPACE_TO_DEPTH {
@@ -3100,14 +3179,24 @@ impl OpSpec {
             }
             DML_OPERATOR_BATCH_NORMALIZATION_TRAINING => {
                 let d = rd(od.Desc as *const DML_BATCH_NORMALIZATION_TRAINING_OPERATOR_DESC);
+                let input = TensorDesc::parse(d.InputTensor)?;
+                let output = TensorDesc::parse(d.OutputTensor)?;
+                let out_mean = TensorDesc::parse(d.OutputMeanTensor)?;
+                let out_var = TensorDesc::parse(d.OutputVarianceTensor)?;
+                if output.sizes.len() != input.sizes.len()
+                    || out_mean.sizes.len() != input.sizes.len()
+                    || out_var.sizes.len() != input.sizes.len()
+                {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::BatchNormTraining {
-                    input: TensorDesc::parse(d.InputTensor)?,
+                    input,
                     scale: TensorDesc::parse(d.ScaleTensor)?,
                     bias: TensorDesc::parse(d.BiasTensor)?,
                     fused_add: TensorDesc::parse_opt(d.FusedAddTensor)?,
-                    output: TensorDesc::parse(d.OutputTensor)?,
-                    out_mean: TensorDesc::parse(d.OutputMeanTensor)?,
-                    out_var: TensorDesc::parse(d.OutputVarianceTensor)?,
+                    output,
+                    out_mean,
+                    out_var,
                     epsilon: d.Epsilon,
                     fused: FusedAct::parse_opt(d.FusedActivation)?,
                 })
@@ -3169,7 +3258,7 @@ impl OpSpec {
                     seq_lengths: TensorDesc::parse_opt(d.SequenceLengthsTensor)?,
                     out_seq,
                     out_single,
-                    activations: read_acts(d.ActivationDescs, d.ActivationDescCount)?,
+                    activations: read_acts(d.ActivationDescs, d.ActivationDescCount, 2)?,
                     direction: d.Direction,
                 })
             }
@@ -3185,6 +3274,7 @@ impl OpSpec {
                     || weight.sizes.len() != 4
                     || recurrence.sizes.len() != 4
                     || (out_seq.is_none() && out_single.is_none() && out_cell.is_none())
+                    || (d.UseClipThreshold != 0 && d.ClipThreshold.is_nan())
                 {
                     return Err(E_INVALIDARG);
                 }
@@ -3200,7 +3290,7 @@ impl OpSpec {
                     out_seq,
                     out_single,
                     out_cell,
-                    activations: read_acts(d.ActivationDescs, d.ActivationDescCount)?,
+                    activations: read_acts(d.ActivationDescs, d.ActivationDescCount, 6)?,
                     direction: d.Direction,
                     clip_threshold: d.ClipThreshold,
                     use_clip: d.UseClipThreshold != 0,
@@ -3230,7 +3320,7 @@ impl OpSpec {
                     seq_lengths: TensorDesc::parse_opt(d.SequenceLengthsTensor)?,
                     out_seq,
                     out_single,
-                    activations: read_acts(d.ActivationDescs, d.ActivationDescCount)?,
+                    activations: read_acts(d.ActivationDescs, d.ActivationDescCount, 4)?,
                     direction: d.Direction,
                     linear_before_reset: d.LinearBeforeReset != 0,
                 })
@@ -3363,22 +3453,32 @@ impl OpSpec {
             }
             DML_OPERATOR_ELEMENT_WISE_CLIP_GRAD => {
                 let d = rd(od.Desc as *const DML_ELEMENT_WISE_CLIP_GRAD_OPERATOR_DESC);
+                let min = d.Min as f64;
+                let max = d.Max as f64;
+                if min.is_nan() || max.is_nan() || min > max {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::ClipGrad {
                     input: TensorDesc::parse(d.InputTensor)?,
                     in_grad: TensorDesc::parse(d.InputGradientTensor)?,
                     out_grad: TensorDesc::parse(d.OutputGradientTensor)?,
-                    min: d.Min as f64,
-                    max: d.Max as f64,
+                    min,
+                    max,
                 })
             }
             DML_OPERATOR_ELEMENT_WISE_CLIP_GRAD1 => {
                 let d = rd(od.Desc as *const DML_ELEMENT_WISE_CLIP_GRAD1_OPERATOR_DESC);
+                let min = scalar_to_f64(d.MinMaxDataType, d.Min)?;
+                let max = scalar_to_f64(d.MinMaxDataType, d.Max)?;
+                if min.is_nan() || max.is_nan() || min > max {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::ClipGrad {
                     input: TensorDesc::parse(d.InputTensor)?,
                     in_grad: TensorDesc::parse(d.InputGradientTensor)?,
                     out_grad: TensorDesc::parse(d.OutputGradientTensor)?,
-                    min: scalar_to_f64(d.MinMaxDataType, d.Min)?,
-                    max: scalar_to_f64(d.MinMaxDataType, d.Max)?,
+                    min,
+                    max,
                 })
             }
             DML_OPERATOR_AVERAGE_POOLING_GRAD => {
@@ -3514,15 +3614,27 @@ impl OpSpec {
             }
             DML_OPERATOR_BATCH_NORMALIZATION_GRAD | DML_OPERATOR_BATCH_NORMALIZATION_TRAINING_GRAD => {
                 let d = rd(od.Desc as *const DML_BATCH_NORMALIZATION_GRAD_OPERATOR_DESC);
+                let input = TensorDesc::parse(d.InputTensor)?;
+                let in_grad = TensorDesc::parse(d.InputGradientTensor)?;
+                let out_grad = TensorDesc::parse(d.OutputGradientTensor)?;
+                let out_scale_grad = TensorDesc::parse(d.OutputScaleGradientTensor)?;
+                let out_bias_grad = TensorDesc::parse(d.OutputBiasGradientTensor)?;
+                if in_grad.sizes.len() != input.sizes.len()
+                    || out_grad.sizes.len() != input.sizes.len()
+                    || out_scale_grad.sizes.len() != input.sizes.len()
+                    || out_bias_grad.sizes.len() != input.sizes.len()
+                {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::BatchNormGrad {
-                    input: TensorDesc::parse(d.InputTensor)?,
-                    in_grad: TensorDesc::parse(d.InputGradientTensor)?,
+                    input,
+                    in_grad,
                     mean: TensorDesc::parse(d.MeanTensor)?,
                     variance: TensorDesc::parse(d.VarianceTensor)?,
                     scale: TensorDesc::parse(d.ScaleTensor)?,
-                    out_grad: TensorDesc::parse(d.OutputGradientTensor)?,
-                    out_scale_grad: TensorDesc::parse(d.OutputScaleGradientTensor)?,
-                    out_bias_grad: TensorDesc::parse(d.OutputBiasGradientTensor)?,
+                    out_grad,
+                    out_scale_grad,
+                    out_bias_grad,
                     epsilon: d.Epsilon,
                     is_training: od.Type == DML_OPERATOR_BATCH_NORMALIZATION_TRAINING_GRAD,
                 })
@@ -3538,6 +3650,9 @@ impl OpSpec {
                     || out_grad.as_ref().is_some_and(|t| t.sizes.len() != 4)
                     || (out_grad.is_none() && out_roi_grad.is_none())
                     || (input.is_none() && out_grad.is_none())
+                    || d.MinimumSamplesPerOutput == 0
+                    || d.MaximumSamplesPerOutput == 0
+                    || d.MinimumSamplesPerOutput > d.MaximumSamplesPerOutput
                 {
                     return Err(E_INVALIDARG);
                 }
@@ -3554,8 +3669,8 @@ impl OpSpec {
                     spatial_scale_y: d.SpatialScaleY,
                     input_pixel_offset: d.InputPixelOffset,
                     output_pixel_offset: d.OutputPixelOffset,
-                    min_samples: d.MinimumSamplesPerOutput.max(1),
-                    max_samples: d.MaximumSamplesPerOutput.max(1),
+                    min_samples: d.MinimumSamplesPerOutput,
+                    max_samples: d.MaximumSamplesPerOutput,
                     align_corners: d.AlignRegionsToCorners != 0,
                 })
             }

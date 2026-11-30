@@ -1601,9 +1601,21 @@ fn extract_mha_3d_or_4d(
     td: &TensorDesc,
     buf: &[u8],
     heads: usize,
+    known_batch: Option<usize>,
+    known_d: Option<usize>,
 ) -> (usize, usize, usize, Vec<f64>) {
     // Returns (B, S, D, data[b][h][s][d]) in canonical [B, H, S, D] layout.
     let r = td.sizes.len();
+    let is_bhsd = if r != 4 {
+        false
+    } else if let Some(b_exp) = known_batch {
+        td.sizes[0] as usize == b_exp
+            && td.sizes[1] as usize == heads
+            && known_d.is_none_or(|d_exp| td.sizes[3] as usize == d_exp)
+    } else {
+        // Without an external batch hint, leading dim == 1 is canonical DirectML 4D-padded {1, B, S, H*D}.
+        td.sizes[0] > 1 && td.sizes[1] as usize == heads && heads > 1
+    };
     if r == 3 {
         let b = td.sizes[0] as usize;
         let s = td.sizes[1] as usize;
@@ -1619,7 +1631,7 @@ fn extract_mha_3d_or_4d(
             }
         }
         (b, s, d, out)
-    } else if r == 4 && td.sizes[1] as usize == heads && (heads > 1 || td.sizes[0] > 1) {
+    } else if is_bhsd {
         // [B, H, S, D]
         let b = td.sizes[0] as usize;
         let s = td.sizes[2] as usize;
@@ -1727,6 +1739,20 @@ fn exec_multihead_attention(
     let mut opk_b = out_it.next().and_then(|x| x.as_deref_mut());
     let mut opv_b = out_it.next().and_then(|x| x.as_deref_mut());
 
+    // Infer unambiguous batch size from any 3D Q/K/V/Output or 4D Past/Present KV tensor.
+    let known_batch: Option<usize> = [query, key, value, Some(output)]
+        .into_iter()
+        .flatten()
+        .find(|td| td.sizes.len() == 3)
+        .map(|td| td.sizes[0] as usize)
+        .or_else(|| {
+            [past_key, past_value, out_present_key, out_present_value]
+                .into_iter()
+                .flatten()
+                .find(|td| td.sizes.len() == 4)
+                .map(|td| td.sizes[0] as usize)
+        });
+
     // Extract canonical [B, H, S, D] arrays for Q, K, V from whichever input combination is bound.
     let (batch, sq, sk_cur, d_qk, d_v, mut q_data, mut k_data, mut v_data) =
         if let (Some(td), Some(buf)) = (stacked_qkv, sqkv_b) {
@@ -1737,20 +1763,20 @@ fn exec_multihead_attention(
         } else if let (Some(qkd), Some(qkb), Some(vd), Some(vb)) = (stacked_qk, sqk_b, value, v_b) {
             let (b, _h, s, d, q) = extract_stacked_5d(qkd, qkb, 0);
             let (_, _, _, _, k) = extract_stacked_5d(qkd, qkb, 1);
-            let (_, _, dv, v) = extract_mha_3d_or_4d(vd, vb, kv_heads);
+            let (_, _, dv, v) = extract_mha_3d_or_4d(vd, vb, kv_heads, Some(b), None);
             (b, s, s, d, dv, q, k, v)
         } else if let (Some(qd), Some(qb), Some(kvd), Some(kvb)) = (query, q_b, stacked_kv, skv_b) {
-            let (b, sq, d, q) = extract_mha_3d_or_4d(qd, qb, q_heads);
-            let (_, _, sk, dk, k) = extract_stacked_5d(kvd, kvb, 0);
+            let (b, _h, sk, dk, k) = extract_stacked_5d(kvd, kvb, 0);
             let (_, _, _, dv, v) = extract_stacked_5d(kvd, kvb, 1);
+            let (_, sq, d, q) = extract_mha_3d_or_4d(qd, qb, q_heads, Some(b), Some(dk));
             (b, sq, sk, d.min(dk), dv, q, k, v)
         } else if let (Some(qd), Some(qb), Some(kd), Some(kb), Some(vd), Some(vb)) =
             (query, q_b, key, k_b, value, v_b)
         {
-            let (b, sq, dq, q) = extract_mha_3d_or_4d(qd, qb, q_heads);
-            let (_, sk, _dk, k) = extract_mha_3d_or_4d(kd, kb, kv_heads);
-            let (_, _, dv, v) = extract_mha_3d_or_4d(vd, vb, kv_heads);
-            (b, sq, sk, dq, dv, q, k, v)
+            let (b, sq, dq, q) = extract_mha_3d_or_4d(qd, qb, q_heads, known_batch, None);
+            let (_, sk, dk, k) = extract_mha_3d_or_4d(kd, kb, kv_heads, Some(b), Some(dq));
+            let (_, _, dv, v) = extract_mha_3d_or_4d(vd, vb, kv_heads, Some(b), None);
+            (b, sq, sk, dq.min(dk), dv, q, k, v)
         } else {
             return;
         };
@@ -1887,7 +1913,10 @@ fn exec_multihead_attention(
     let head_ratio = (q_heads / kv_heads.max(1)).max(1);
     let sc = scale as f64;
     let mfv = mask_filter_value as f64;
-    let out_is_bhsd = output.sizes.len() == 4 && output.sizes[1] as usize == q_heads && (q_heads > 1 || output.sizes[0] > 1);
+    let out_is_bhsd = output.sizes.len() == 4
+        && output.sizes[0] as usize == batch
+        && output.sizes[1] as usize == q_heads
+        && output.sizes[3] as usize == d_v;
 
     for bi in 0..batch {
         let kv_len = valid_kv_lens[bi];
