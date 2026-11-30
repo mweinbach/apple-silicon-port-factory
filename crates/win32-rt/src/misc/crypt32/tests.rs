@@ -10299,3 +10299,201 @@ fn crypt_import_public_key_info_end_to_end_capi_and_cng() {
         assert_eq!(CryptReleaseContext(hprov, 0), TRUE);
     }
 }
+
+#[test]
+fn cert_store_providers_find_types_and_msg_params_zero_stubs() {
+    use super::store::{
+        CERT_FIND_CERT_ID, CERT_FIND_ENHKEY_USAGE, CERT_FIND_HAS_PRIVATE_KEY,
+        CERT_FIND_KEY_IDENTIFIER, CERT_FIND_PROPERTY, CERT_FIND_PUBKEY_MD5_HASH,
+        CERT_FIND_SIGNATURE_HASH, CERT_FRIENDLY_NAME_PROP_ID, CERT_KEY_IDENTIFIER_PROP_ID,
+        CERT_QUERY_CONTENT_PKCS7_SIGNED, CERT_SIGNATURE_HASH_PROP_ID, CERT_STORE_PROV_MEMORY,
+        CERT_STORE_PROV_MSG, CERT_STORE_PROV_SERIALIZED,
+        CERT_SUBJECT_PUBLIC_KEY_MD5_HASH_PROP_ID, CRYPT_E_NOT_FOUND,
+    };
+    use test_vectors::RSA2048_CA_DER;
+
+    #[repr(C)]
+    struct TestCertIdBlob {
+        dw_id_choice: u32,
+        _pad: u32,
+        blob: CryptDataBlob,
+    }
+
+    unsafe {
+        // 1. CERT_STORE_PROV_SERIALIZED: `\0\0\0\0CERT` header + CERT_CERT_PROP_ID (32) + trailer.
+        let mut ser = Vec::new();
+        ser.extend_from_slice(b"\0\0\0\0CERT");
+        ser.extend_from_slice(&32u32.to_le_bytes()); // CERT_CERT_PROP_ID
+        ser.extend_from_slice(&1u32.to_le_bytes());
+        ser.extend_from_slice(&(RSA2048_CA_DER.len() as u32).to_le_bytes());
+        ser.extend_from_slice(RSA2048_CA_DER);
+        ser.extend_from_slice(&[0u8; 12]); // zero trailer
+        let ser_blob = CryptDataBlob {
+            cb_data: ser.len() as u32,
+            pb_data: ser.as_ptr(),
+        };
+        let st = CertOpenStore(
+            CERT_STORE_PROV_SERIALIZED as *const u8,
+            X509_ASN_ENCODING,
+            0,
+            0,
+            &ser_blob as *const _ as *const c_void,
+        );
+        assert!(!st.is_null(), "CERT_STORE_PROV_SERIALIZED must open valid serialized store");
+        let c = CertEnumCertificatesInStore(st, std::ptr::null_mut());
+        assert!(!c.is_null(), "serialized store must contain the embedded certificate");
+
+        // Query SIGNATURE_HASH, KEY_IDENTIFIER, and PUBKEY_MD5_HASH properties and find by each.
+        let mut sig_len = 0u32;
+        assert_eq!(CertGetCertificateContextProperty(c, CERT_SIGNATURE_HASH_PROP_ID, std::ptr::null_mut(), &mut sig_len), TRUE);
+        let mut sig_hash = vec![0u8; sig_len as usize];
+        assert_eq!(CertGetCertificateContextProperty(c, CERT_SIGNATURE_HASH_PROP_ID, sig_hash.as_mut_ptr() as *mut c_void, &mut sig_len), TRUE);
+        let sig_blob = CryptDataBlob { cb_data: sig_len, pb_data: sig_hash.as_ptr() };
+        let f_sig = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_SIGNATURE_HASH, &sig_blob as *const _ as *const c_void, std::ptr::null_mut());
+        assert!(!f_sig.is_null());
+        CertFreeCertificateContext(f_sig);
+
+        let mut ski_len = 0u32;
+        assert_eq!(CertGetCertificateContextProperty(c, CERT_KEY_IDENTIFIER_PROP_ID, std::ptr::null_mut(), &mut ski_len), TRUE);
+        let mut ski = vec![0u8; ski_len as usize];
+        assert_eq!(CertGetCertificateContextProperty(c, CERT_KEY_IDENTIFIER_PROP_ID, ski.as_mut_ptr() as *mut c_void, &mut ski_len), TRUE);
+        let ski_blob = CryptDataBlob { cb_data: ski_len, pb_data: ski.as_ptr() };
+        let f_ski = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_KEY_IDENTIFIER, &ski_blob as *const _ as *const c_void, std::ptr::null_mut());
+        assert!(!f_ski.is_null());
+        CertFreeCertificateContext(f_ski);
+
+        // CERT_FIND_CERT_ID (CERT_ID_KEY_IDENTIFIER = 2 and CERT_ID_SHA1_HASH = 3)
+        let id_ski = TestCertIdBlob {
+            dw_id_choice: 2,
+            _pad: 0,
+            blob: CryptDataBlob { cb_data: ski_len, pb_data: ski.as_ptr() },
+        };
+        let f_id = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_CERT_ID, &id_ski as *const _ as *const c_void, std::ptr::null_mut());
+        assert!(!f_id.is_null());
+        CertFreeCertificateContext(f_id);
+
+        let sha1 = crate::misc::bcrypt::Digest::Sha1.hash(RSA2048_CA_DER);
+        let id_sha1 = TestCertIdBlob {
+            dw_id_choice: 3,
+            _pad: 0,
+            blob: CryptDataBlob { cb_data: sha1.len() as u32, pb_data: sha1.as_ptr() },
+        };
+        let f_id2 = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_CERT_ID, &id_sha1 as *const _ as *const c_void, std::ptr::null_mut());
+        assert!(!f_id2.is_null());
+        CertFreeCertificateContext(f_id2);
+
+        // CERT_FIND_PUBKEY_MD5_HASH
+        let mut pkmd5_len = 0u32;
+        assert_eq!(CertGetCertificateContextProperty(c, CERT_SUBJECT_PUBLIC_KEY_MD5_HASH_PROP_ID, std::ptr::null_mut(), &mut pkmd5_len), TRUE);
+        let mut pkmd5 = vec![0u8; pkmd5_len as usize];
+        assert_eq!(CertGetCertificateContextProperty(c, CERT_SUBJECT_PUBLIC_KEY_MD5_HASH_PROP_ID, pkmd5.as_mut_ptr() as *mut c_void, &mut pkmd5_len), TRUE);
+        let pkmd5_blob = CryptDataBlob { cb_data: pkmd5_len, pb_data: pkmd5.as_ptr() };
+        let f_pkmd5 = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_PUBKEY_MD5_HASH, &pkmd5_blob as *const _ as *const c_void, std::ptr::null_mut());
+        assert!(!f_pkmd5.is_null());
+        CertFreeCertificateContext(f_pkmd5);
+
+        // CERT_FIND_PROPERTY & CERT_FIND_HAS_PRIVATE_KEY & CERT_FIND_ENHKEY_USAGE(NULL)
+        let prop_missing = CERT_FRIENDLY_NAME_PROP_ID;
+        assert!(CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_PROPERTY, &prop_missing as *const _ as *const c_void, std::ptr::null_mut()).is_null());
+        let fname: Vec<u16> = "CA\0".encode_utf16().collect();
+        let fname_blob = CryptDataBlob { cb_data: (fname.len() * 2) as u32, pb_data: fname.as_ptr() as *const u8 };
+        assert_eq!(CertSetCertificateContextProperty(c, CERT_FRIENDLY_NAME_PROP_ID, 0, &fname_blob as *const _ as *const c_void), TRUE);
+        let f_prop = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_PROPERTY, &prop_missing as *const _ as *const c_void, std::ptr::null_mut());
+        assert!(!f_prop.is_null());
+        CertFreeCertificateContext(f_prop);
+
+        assert!(CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_HAS_PRIVATE_KEY, std::ptr::null(), std::ptr::null_mut()).is_null());
+        let f_eku = CertFindCertificateInStore(st, X509_ASN_ENCODING, 0, CERT_FIND_ENHKEY_USAGE, std::ptr::null(), std::ptr::null_mut());
+        assert!(!f_eku.is_null());
+        CertFreeCertificateContext(f_eku);
+
+        CertFreeCertificateContext(c);
+        CertCloseStore(st, 0);
+
+        // 2. Unknown store provider -> NULL + CRYPT_E_NOT_FOUND
+        assert!(CertOpenStore(0x00FFusize as *const u8, X509_ASN_ENCODING, 0, 0, std::ptr::null()).is_null());
+        assert_eq!(crate::teb::last_error(), CRYPT_E_NOT_FOUND);
+
+        // 3. CERT_STORE_PROV_MSG + CryptMsgGetParam extended params on CryptQueryObject handle
+        let sha256_alg = encode_der_tlv(0x30, &[encode_der_tlv(0x06, &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01]), encode_der_tlv(0x05, &[])].concat());
+        let rsa_alg = encode_der_tlv(0x30, &[encode_der_tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01]), encode_der_tlv(0x05, &[])].concat());
+        let dn = encode_der_tlv(0x30, &encode_der_tlv(0x31, &encode_der_tlv(0x30, &[encode_der_tlv(0x06, &[0x55, 0x04, 0x03]), encode_der_tlv(0x0C, b"TestCA")].concat())));
+        let signer_info = encode_der_tlv(
+            0x30,
+            &[
+                encode_der_tlv(0x02, &[0x01]),
+                encode_der_tlv(0x30, &[dn, encode_der_tlv(0x02, &[0x01, 0x02])].concat()),
+                sha256_alg.clone(),
+                rsa_alg,
+                encode_der_tlv(0x04, &[0xDE, 0xAD, 0xBE, 0xEF]),
+            ]
+            .concat(),
+        );
+        let signed_data = encode_der_tlv(
+            0x30,
+            &[
+                encode_der_tlv(0x02, &[0x01]),
+                encode_der_tlv(0x31, &sha256_alg),
+                encode_der_tlv(0x30, &encode_der_tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x01])),
+                encode_der_tlv(0xA0, RSA2048_CA_DER),
+                encode_der_tlv(0x31, &signer_info),
+            ]
+            .concat(),
+        );
+        let pkcs7 = encode_der_tlv(
+            0x30,
+            &[
+                encode_der_tlv(0x06, &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x07, 0x02]),
+                encode_der_tlv(0xA0, &signed_data),
+            ]
+            .concat(),
+        );
+        let p7_blob = CryptDataBlob { cb_data: pkcs7.len() as u32, pb_data: pkcs7.as_ptr() };
+        let mut h_msg: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            CryptQueryObject(
+                CERT_QUERY_OBJECT_BLOB,
+                &p7_blob as *const _ as *const c_void,
+                1 << CERT_QUERY_CONTENT_PKCS7_SIGNED,
+                CERT_QUERY_FORMAT_FLAG_BINARY,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut h_msg,
+                std::ptr::null_mut(),
+            ),
+            TRUE
+        );
+        assert!(!h_msg.is_null());
+
+        let msg_store = CertOpenStore(CERT_STORE_PROV_MSG as *const u8, X509_ASN_ENCODING, 0, 0, h_msg);
+        assert!(!msg_store.is_null());
+        let mc = CertEnumCertificatesInStore(msg_store, std::ptr::null_mut());
+        assert!(!mc.is_null());
+        CertFreeCertificateContext(mc);
+        CertCloseStore(msg_store, 0);
+
+        // CMSG_CRL_COUNT_PARAM (13) == 0, CMSG_ENCODED_SIGNER (28), CMSG_SIGNER_CERT_INFO_PARAM (7)
+        let mut crl_count = 99u32;
+        let mut crl_len = 4u32;
+        assert_eq!(CryptMsgGetParam(h_msg, 13, 0, &mut crl_count as *mut _ as *mut c_void, &mut crl_len), TRUE);
+        assert_eq!(crl_count, 0);
+
+        let mut enc_len = 0u32;
+        assert_eq!(CryptMsgGetParam(h_msg, 28, 0, std::ptr::null_mut(), &mut enc_len), TRUE);
+        assert!(enc_len > 0);
+
+        let mut ci_len = 0u32;
+        assert_eq!(CryptMsgGetParam(h_msg, 7, 0, std::ptr::null_mut(), &mut ci_len), TRUE);
+        assert!(ci_len >= std::mem::size_of::<CertInfo>() as u32);
+
+        let mut bad_len = 0u32;
+        assert_eq!(CryptMsgGetParam(h_msg, 999, 0, std::ptr::null_mut(), &mut bad_len), FALSE);
+        assert_eq!(crate::teb::last_error(), CRYPT_E_NOT_FOUND);
+
+        assert_eq!(CryptMsgClose(h_msg), TRUE);
+        let _ = CERT_STORE_PROV_MEMORY;
+    }
+}
