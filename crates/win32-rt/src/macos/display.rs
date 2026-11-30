@@ -1052,10 +1052,22 @@ mod tests {
             }
         );
 
-        // 7. Unclamped mapping for SetCapture drags outside the window yields negative client coords.
-        let (drag_c, drag_s) = geom.map_cocoa_global_point_unclamped(50.0, 450.0).unwrap();
-        assert!(drag_c.x < 0);
-        assert_eq!(drag_s.x, geom.client_origin_px.x + drag_c.x);
+        // 7. Unclamped mapping for SetCapture/drag moves across black bars and outside the window
+        //    yields continuous negative (left pillarbox/outside) and >= client_w (right pillarbox) coords.
+        let (bar_left_c, bar_left_s) = geom.map_cocoa_global_point_unclamped(200.0, 450.0).unwrap();
+        let (outside_left_c, outside_left_s) = geom.map_cocoa_global_point_unclamped(50.0, 450.0).unwrap();
+        let (bar_right_c, bar_right_s) = geom.map_cocoa_global_point_unclamped(1300.0, 450.0).unwrap();
+        assert!(bar_left_c.x < 0, "left pillarbox drag must be negative, got {}", bar_left_c.x);
+        assert!(
+            outside_left_c.x < bar_left_c.x,
+            "crossing from left pillarbox ({}) outside window ({}) must decrease monotonically",
+            bar_left_c.x,
+            outside_left_c.x
+        );
+        assert!(bar_right_c.x >= 2600, "right pillarbox drag must be >= client_w, got {}", bar_right_c.x);
+        assert_eq!(bar_left_s.x, geom.client_origin_px.x + bar_left_c.x);
+        assert_eq!(outside_left_s.x, geom.client_origin_px.x + outside_left_c.x);
+        assert_eq!(bar_right_s.x, geom.client_origin_px.x + bar_right_c.x);
 
         // 8. Inverse warp (SetCursorPos / ClipCursor) maps Win32 screen point back inside the rendered viewport.
         let (cg_x, cg_y) = geom.map_win32_screen_to_cg(POINT { x: 2670, y: 1064 }, 982.0).unwrap();

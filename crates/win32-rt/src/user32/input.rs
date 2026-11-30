@@ -1699,7 +1699,7 @@ pub fn native_mouse(ev: NativeMouse) {
                     (cap, client_of(cap, screen))
                 }
             } else {
-                (hwnd, client)
+                (hwnd, client.or_else(|| (hwnd != 0).then(|| client_of(hwnd, screen)).flatten()))
             };
             if target == 0 {
                 if !ll_checked {
@@ -1757,7 +1757,7 @@ pub fn native_mouse(ev: NativeMouse) {
                     (cap, client_of(cap, screen))
                 }
             } else if hwnd != 0 {
-                (hwnd, client)
+                (hwnd, client.or_else(|| client_of(hwnd, screen)))
             } else if relative {
                 let act = active_window();
                 (act, client_of(act, super::cursor::cursor_pos()))

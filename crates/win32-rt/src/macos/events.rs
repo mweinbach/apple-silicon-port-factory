@@ -79,14 +79,15 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                 LocatedMouse::BlackBar { hwnd, clamped_client, clamped_screen, cocoa: (sx, sy) } => {
                     let cap = input::capture_window();
                     if cap != 0 || input::any_legacy_button_pressed() {
-                        let (target, client, screen) = if cap != 0 && cap != hwnd {
-                            window_viewport_geometry(cap)
-                                .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-                                .map(|(c, s)| (cap, Some(c), s))
-                                .unwrap_or((cap, None, clamped_screen))
-                        } else {
-                            (hwnd, Some(clamped_client), clamped_screen)
-                        };
+                        let target = if cap != 0 { cap } else { hwnd };
+                        let (client, screen) = map_black_bar_unclamped(
+                            target,
+                            hwnd,
+                            clamped_client,
+                            clamped_screen,
+                            sx,
+                            sy,
+                        );
                         input::native_mouse(NativeMouse::Move { hwnd: target, client, screen, dx, dy });
                     } else {
                         let raw_screen = display::cocoa_point_to_px(sx, sy);
@@ -201,14 +202,14 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                         // Clicks in pillarbox/letterbox black bars must not map to legacy UI positions,
                         // but still preserve raw button input & async state for raw-input consumers.
                         if cap != 0 {
-                            let (client, screen) = if cap == hwnd {
-                                (Some(clamped_client), clamped_screen)
-                            } else {
-                                window_viewport_geometry(cap)
-                                    .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-                                    .map(|(c, s)| (Some(c), s))
-                                    .unwrap_or((None, clamped_screen))
-                            };
+                            let (client, screen) = map_black_bar_unclamped(
+                                cap,
+                                hwnd,
+                                clamped_client,
+                                clamped_screen,
+                                sx,
+                                sy,
+                            );
                             input::native_mouse(NativeMouse::Button {
                                 hwnd: cap,
                                 client,
@@ -224,14 +225,14 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                         let target = if cap != 0 { cap } else { input::button_press_target(button) };
                         if target != 0 {
                             // Pair legacy WM_*BUTTONUP when a press started inside the viewport or captured.
-                            let (client, screen) = if target == hwnd {
-                                (Some(clamped_client), clamped_screen)
-                            } else {
-                                window_viewport_geometry(target)
-                                    .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-                                    .map(|(c, s)| (Some(c), s))
-                                    .unwrap_or((None, clamped_screen))
-                            };
+                            let (client, screen) = map_black_bar_unclamped(
+                                target,
+                                hwnd,
+                                clamped_client,
+                                clamped_screen,
+                                sx,
+                                sy,
+                            );
                             input::native_mouse(NativeMouse::Button {
                                 hwnd: target,
                                 client,
@@ -335,6 +336,29 @@ enum LocatedMouse {
     InsideViewport { hwnd: usize, client: POINT, screen: POINT },
     BlackBar { hwnd: usize, clamped_client: POINT, clamped_screen: POINT, cocoa: (f64, f64) },
     Outside { screen: POINT, cocoa: (f64, f64) },
+}
+
+/// Map a black-bar Cocoa global point `(sx, sy)` into unclamped Win32 client/screen
+/// coordinates for a captured or legacy-button-drag target window so drags across the
+/// viewport edge, black bar, and outside-window boundary remain continuous.
+fn map_black_bar_unclamped(
+    target: usize,
+    hwnd: usize,
+    clamped_client: POINT,
+    clamped_screen: POINT,
+    sx: f64,
+    sy: f64,
+) -> (Option<POINT>, POINT) {
+    window_viewport_geometry(target)
+        .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+        .map(|(c, s)| (Some(c), s))
+        .unwrap_or_else(|| {
+            if target == hwnd {
+                (Some(clamped_client), clamped_screen)
+            } else {
+                (None, display::cocoa_point_to_px(sx, sy))
+            }
+        })
 }
 
 /// Locate a mouse NSEvent against our windows, Retina backing scale, title bar,
