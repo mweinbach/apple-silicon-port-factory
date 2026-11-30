@@ -801,31 +801,58 @@ mod tests {
     #[test]
     fn doctor_rejects_new_stub_sites_even_in_fix_mode() {
         let root = workspace_root();
-        let tmp = make_temp_db_dir("reject_new_stubs");
+        let tmp_db = make_temp_db_dir("reject_new_stubs_db");
 
-        let seeded = check_or_fix_db_tsvs(&root, tmp.path(), true).unwrap();
+        // Seed canonical TSVs cleanly from the real workspace (works even at 0 live stubs).
+        let seeded = check_or_fix_db_tsvs(&root, tmp_db.path(), true).unwrap();
         assert!(seeded.ensure_clean().is_ok());
+        let stub_tsv = tmp_db.path().join("stub_inventory.tsv");
+        let baseline_tsv = fs::read_to_string(&stub_tsv).unwrap();
 
-        // Remove one existing row from stub_inventory.tsv to simulate a newly added stub in source.
-        let stub_tsv = tmp.path().join("stub_inventory.tsv");
-        let lines: Vec<String> = fs::read_to_string(&stub_tsv)
-            .unwrap()
-            .lines()
-            .map(String::from)
-            .collect();
-        assert!(lines.len() > 2);
-        let truncated = format!("{}\n", lines[..lines.len() - 1].join("\n"));
-        fs::write(&stub_tsv, truncated).unwrap();
+        // Build a synthetic overlay workspace sharing the real `crates/*` directories plus one
+        // synthetic crate introducing a brand-new `stub!()` site in source.
+        let synth_ws = make_temp_db_dir("reject_new_stubs_ws");
+        let synth_crates = synth_ws.path().join("crates");
+        fs::create_dir_all(&synth_crates).unwrap();
+        for entry in fs::read_dir(root.join("crates")).unwrap() {
+            let entry = entry.unwrap();
+            let dst = synth_crates.join(entry.file_name());
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(entry.path(), &dst).unwrap();
+            #[cfg(not(unix))]
+            panic!("synthetic workspace symlink overlay requires unix");
+        }
+        let synth_src = synth_crates.join("synth-stub-probe/src/lib.rs");
+        fs::create_dir_all(synth_src.parent().unwrap()).unwrap();
+        fs::write(
+            &synth_src,
+            "pub fn synthetic_new_stub() {\n    stub!(\"synthetic new stub for doctor regression test\");\n}\n",
+        )
+        .unwrap();
 
-        let err_check = check_or_fix_db_tsvs(&root, tmp.path(), false).unwrap_err();
+        let err_check = check_or_fix_db_tsvs(synth_ws.path(), tmp_db.path(), false).unwrap_err();
+        let check_msg = err_check.to_string();
         assert!(
-            err_check.to_string().contains("zero-stub policy violation"),
-            "unexpected error: {err_check}"
+            check_msg.contains("zero-stub policy violation"),
+            "unexpected error: {check_msg}"
         );
-        let err_fix = check_or_fix_db_tsvs(&root, tmp.path(), true).unwrap_err();
         assert!(
-            err_fix.to_string().contains("zero-stub policy violation"),
-            "fix mode must also reject new stubs: {err_fix}"
+            check_msg.contains("synthetic_new_stub"),
+            "expected synthetic stub API in error: {check_msg}"
         );
+
+        let err_fix = check_or_fix_db_tsvs(synth_ws.path(), tmp_db.path(), true).unwrap_err();
+        let fix_msg = err_fix.to_string();
+        assert!(
+            fix_msg.contains("zero-stub policy violation"),
+            "fix mode must also reject new stubs: {fix_msg}"
+        );
+        assert!(
+            fix_msg.contains("synthetic_new_stub"),
+            "fix mode must report the synthetic stub API: {fix_msg}"
+        );
+
+        // Fix mode must leave the baseline stub_inventory.tsv untouched when rejecting a new stub.
+        assert_eq!(fs::read_to_string(&stub_tsv).unwrap(), baseline_tsv);
     }
 }
