@@ -674,11 +674,35 @@ struct WriterState {
     streams: Vec<StreamMeta>,
 }
 
+impl StreamEncoder {
+    fn input_seq(&self) -> u64 {
+        match self {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            StreamEncoder::Audio(enc) => enc.input_seq(),
+            _ => 0,
+        }
+    }
+
+    fn processed_seq(&self) -> u64 {
+        match self {
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            StreamEncoder::Audio(enc) => enc.processed_seq(),
+            _ => 0,
+        }
+    }
+}
+
+struct PendingMarker {
+    target_seq: u64,
+    context: usize,
+}
+
 /// Encoding + container muxing I/O pipeline (separate mutex from `WriterState` so re-entrant
 /// `GetStatistics` / `QueryInterface` during `IMFByteStream::Write` never deadlocks).
 struct WriterIo {
     muxer: ContainerMuxer,
     encoders: Vec<StreamEncoder>,
+    pending_markers: Vec<Vec<PendingMarker>>,
 }
 
 #[repr(C)]
@@ -1163,8 +1187,54 @@ fn update_stream_processed_stats(
     }
 }
 
+/// Pop queued markers on `stream_idx` (in FIFO order) whose pre-marker input has actually
+/// passed through the encoder and been written to the muxer.
+fn take_ready_markers(io: &mut WriterIo, stream_idx: usize) -> Vec<usize> {
+    let processed = io
+        .encoders
+        .get(stream_idx)
+        .map(StreamEncoder::processed_seq)
+        .unwrap_or(0);
+    let Some(queue) = io.pending_markers.get_mut(stream_idx) else {
+        return Vec::new();
+    };
+    let mut split = 0usize;
+    while split < queue.len() && queue[split].target_seq <= processed {
+        split += 1;
+    }
+    if split == 0 {
+        return Vec::new();
+    }
+    queue.drain(..split).map(|m| m.context).collect()
+}
+
+/// Invoke `IMFSinkWriterCallback::OnMarker(dwStreamIndex, pvContext)` for each ready marker
+/// outside all writer locks.
+unsafe fn dispatch_markers(
+    obj: &SinkWriterObj,
+    cb_override: Option<Arc<ComHandle>>,
+    stream_idx: usize,
+    contexts: Vec<usize>,
+) {
+    if contexts.is_empty() {
+        return;
+    }
+    let cb_handle = cb_override.or_else(|| {
+        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.async_callback.as_ref().map(Arc::clone)
+    });
+    if let Some(cb) = cb_handle {
+        for ctx in contexts {
+            // IMFSinkWriterCallback::OnMarker(DWORD dwStreamIndex, LPVOID pvContext) is slot 4.
+            let _ = com_call_slot(cb.0 as *mut c_void, 4, stream_idx as u64, ctx as u64, 0);
+        }
+        drop(cb);
+    }
+}
+
 fn finalize_inner(obj: &SinkWriterObj) -> HRESULT {
     let mut per_stream_flushed: Vec<(usize, u64, u64, Option<i64>)> = Vec::new();
+    let mut per_stream_markers: Vec<(usize, Vec<usize>)> = Vec::new();
     let (cb_handle, final_hr) = {
         // Acquire `io` before mutating `state.finalized` so a reentrant `Finalize` from a guest
         // `IMFByteStream::Write` returns `MF_E_INVALIDREQUEST` without deadlocking or corrupting state.
@@ -1185,6 +1255,10 @@ fn finalize_inner(obj: &SinkWriterObj) -> HRESULT {
             match flush_stream_encoder(&mut io, idx, true) {
                 Ok((pkts, bytes, last_ts)) => {
                     per_stream_flushed.push((idx, pkts, bytes, last_ts));
+                    let ready = take_ready_markers(&mut io, idx);
+                    if !ready.is_empty() {
+                        per_stream_markers.push((idx, ready));
+                    }
                 }
                 Err(hr) => {
                     res = hr;
@@ -1205,6 +1279,14 @@ fn finalize_inner(obj: &SinkWriterObj) -> HRESULT {
     }
 
     if let Some(cb) = cb_handle {
+        for (idx, contexts) in per_stream_markers {
+            for ctx in contexts {
+                // Deliver all pre-finalize pending markers strictly before OnFinalize.
+                unsafe {
+                    let _ = com_call_slot(cb.0 as *mut c_void, 4, idx as u64, ctx as u64, 0);
+                }
+            }
+        }
         // IMFSinkWriterCallback::OnFinalize(HRESULT hrStatus) is slot 3.
         unsafe {
             let _ = com_call_slot(cb.0 as *mut c_void, 3, final_hr as u32 as u64, 0, 0);
@@ -1344,6 +1426,7 @@ unsafe extern "win64" fn sw_add_stream(
     }
     let idx = io.muxer.add_track(track_fmt);
     io.encoders.push(StreamEncoder::Passthrough);
+    io.pending_markers.push(Vec::new());
     st.streams.push(StreamMeta {
         target_mt: parsed,
         input_mt: None,
@@ -1546,7 +1629,7 @@ unsafe extern "win64" fn sw_set_input_media_type(
         };
 
     let idx = dw_stream_index as usize;
-    {
+    let ready_markers = {
         let mut io = match obj.lock_io() {
             Ok(g) => g,
             Err(hr) => return hr,
@@ -1561,13 +1644,13 @@ unsafe extern "win64" fn sw_set_input_media_type(
             }
             st.started
         };
-        let flushed = if was_started {
+        let (flushed, ready_markers) = if was_started {
             match flush_stream_encoder(&mut io, idx, true) {
-                Ok(stats) => Some(stats),
+                Ok(stats) => (Some(stats), take_ready_markers(&mut io, idx)),
                 Err(hr) => return hr,
             }
         } else {
-            None
+            (None, Vec::new())
         };
         let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((pkts, bytes, last_ts)) = flushed {
@@ -1591,6 +1674,9 @@ unsafe extern "win64" fn sw_set_input_media_type(
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         let is_native_video = matches!(new_encoder, StreamEncoder::Video(_));
         io.encoders[idx] = new_encoder;
+        if let Some(q) = io.pending_markers.get_mut(idx) {
+            q.clear();
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if is_native_video && !was_started {
             io.muxer.clear_video_codec_config(idx);
@@ -1603,7 +1689,9 @@ unsafe extern "win64" fn sw_set_input_media_type(
                 .merge_video_decoder_config(idx, raw_cfg, vps, sps, pps);
         }
         st.streams[idx].input_mt = Some(input_mt);
-    }
+        ready_markers
+    };
+    dispatch_markers(obj, None, idx, ready_markers);
     S_OK
 }
 
@@ -1897,12 +1985,13 @@ unsafe extern "win64" fn sw_write_sample(
                 }
             }
         };
-        write_encoded_packets(&mut io, idx, pkts)
+        write_encoded_packets(&mut io, idx, pkts).map(|stats| (stats, take_ready_markers(&mut io, idx)))
     };
 
     match res {
-        Ok((pkts, bytes, last_ts)) => {
+        Ok(((pkts, bytes, last_ts), ready_markers)) => {
             update_stream_processed_stats(obj, idx, pkts, bytes, last_ts);
+            dispatch_markers(obj, None, idx, ready_markers);
             S_OK
         }
         Err(hr) => hr,
@@ -1962,7 +2051,9 @@ unsafe extern "win64" fn sw_place_marker(
         }
     };
 
-    // Ensure all samples submitted up to this marker are encoded & flushed before notifying.
+    // Drain whatever can be encoded now, queue the marker behind the current input watermark,
+    // and only invoke `OnMarker` once all preceding input has actually passed through the encoder.
+    let idx = dw_stream_index as usize;
     let flush_res = {
         match obj.lock_io() {
             Err(hr) => Err(hr),
@@ -1974,30 +2065,37 @@ unsafe extern "win64" fn sw_place_marker(
                 if finalized {
                     Err(MF_E_INVALIDREQUEST)
                 } else {
-                    flush_stream_encoder(&mut io, dw_stream_index as usize, false)
+                    flush_stream_encoder(&mut io, idx, false).map(|stats| {
+                        let target_seq = io
+                            .encoders
+                            .get(idx)
+                            .map(StreamEncoder::input_seq)
+                            .unwrap_or(0);
+                        if let Some(q) = io.pending_markers.get_mut(idx) {
+                            q.push(PendingMarker {
+                                target_seq,
+                                context: pv_context as usize,
+                            });
+                        }
+                        let ready = take_ready_markers(&mut io, idx);
+                        (stats, ready)
+                    })
                 }
             }
         }
     };
-    match flush_res {
-        Ok((pkts, bytes, last_ts)) => {
-            update_stream_processed_stats(obj, dw_stream_index as usize, pkts, bytes, last_ts);
+    let ready_markers = match flush_res {
+        Ok(((pkts, bytes, last_ts), ready)) => {
+            update_stream_processed_stats(obj, idx, pkts, bytes, last_ts);
+            ready
         }
         Err(hr) => {
             drop(cb_handle);
             return hr;
         }
-    }
+    };
 
-    // IMFSinkWriterCallback::OnMarker(DWORD dwStreamIndex, LPVOID pvContext) is slot 4.
-    let _ = com_call_slot(
-        cb_handle.0 as *mut c_void,
-        4,
-        dw_stream_index as u64,
-        pv_context as u64,
-        0,
-    );
-    drop(cb_handle);
+    dispatch_markers(obj, Some(cb_handle), idx, ready_markers);
     S_OK
 }
 
@@ -2007,6 +2105,7 @@ unsafe extern "win64" fn sw_notify_end_of_segment(this: usize, dw_stream_index: 
         Err(hr) => return hr,
     };
     let obj = pin.obj();
+    let idx = dw_stream_index as usize;
     let flush_res = {
         let mut io = match obj.lock_io() {
             Ok(g) => g,
@@ -2020,15 +2119,17 @@ unsafe extern "win64" fn sw_notify_end_of_segment(this: usize, dw_stream_index: 
             if st.finalized || io.muxer.is_finalized() {
                 return MF_E_INVALIDREQUEST;
             }
-            if (dw_stream_index as usize) >= st.streams.len() {
+            if idx >= st.streams.len() {
                 return MF_E_INVALIDSTREAMNUMBER;
             }
         }
-        flush_stream_encoder(&mut io, dw_stream_index as usize, false)
+        flush_stream_encoder(&mut io, idx, false)
+            .map(|stats| (stats, take_ready_markers(&mut io, idx)))
     };
     match flush_res {
-        Ok((pkts, bytes, last_ts)) => {
-            update_stream_processed_stats(obj, dw_stream_index as usize, pkts, bytes, last_ts);
+        Ok(((pkts, bytes, last_ts), ready_markers)) => {
+            update_stream_processed_stats(obj, idx, pkts, bytes, last_ts);
+            dispatch_markers(obj, None, idx, ready_markers);
             S_OK
         }
         Err(hr) => hr,
@@ -2064,6 +2165,9 @@ unsafe extern "win64" fn sw_flush(this: usize, dw_stream_index: u32) -> HRESULT 
     for idx in indices {
         if let Err(hr) = discard_stream_encoder(&mut io, idx) {
             return hr;
+        }
+        if let Some(q) = io.pending_markers.get_mut(idx) {
+            q.clear();
         }
     }
     S_OK
@@ -2363,6 +2467,7 @@ pub(super) unsafe fn create_sink_writer_from_url(
         io: Mutex::new(WriterIo {
             muxer: ContainerMuxer::new(container_kind, target),
             encoders: Vec::new(),
+            pending_markers: Vec::new(),
         }),
     }));
 

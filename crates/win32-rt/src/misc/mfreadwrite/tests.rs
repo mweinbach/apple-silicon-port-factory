@@ -440,6 +440,7 @@ fn mock_bs_vtable() -> &'static [usize; 18] {
 struct MockCallbackLog {
     markers: Vec<(u32, usize)>,
     finalized_hr: Option<HRESULT>,
+    marker_after_finalize: bool,
     reentrant_stats_hr: Option<HRESULT>,
     writer_ptr: usize,
 }
@@ -463,6 +464,7 @@ impl MockCallback {
         let log = Arc::new(Mutex::new(MockCallbackLog {
             markers: Vec::new(),
             finalized_hr: None,
+            marker_after_finalize: false,
             reentrant_stats_hr: None,
             writer_ptr: 0,
         }));
@@ -523,6 +525,9 @@ unsafe extern "win64" fn mcb_on_marker(
     let obj = &*(this as *const MockCallback);
     let writer_ptr = {
         let mut g = obj.log.lock().unwrap();
+        if g.finalized_hr.is_some() {
+            g.marker_after_finalize = true;
+        }
         g.markers.push((stream_idx, pv_context as usize));
         g.writer_ptr
     };
@@ -4569,5 +4574,121 @@ fn native_video_encoder_overrides_target_mpeg_sequence_header() {
             !nals.iter().any(|n| *n == &sentinel_sps[..] || *n == &sentinel_pps[..]),
             "stale target Annex-B SPS/PPS must not leak into AVI VideoToolbox keyframes"
         );
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[test]
+fn aac_marker_defers_until_preceding_pcm_is_processed_and_flush_discards_pending_markers() {
+    unsafe {
+        let (bs, bs_state, _bs_live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let (cb, cb_log, _cb_live) = MockCallback::new();
+
+        let mut attrs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(MFCreateAttributes(&mut attrs, 2), S_OK);
+        set_guid(
+            attrs,
+            &MF_TRANSCODE_CONTAINERTYPE,
+            &MFTranscodeContainerType_MPEG4,
+        );
+        set_unknown(attrs, &MF_SINK_WRITER_ASYNC_CALLBACK, cb);
+
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(std::ptr::null(), bs, attrs, &mut sw),
+            S_OK
+        );
+        com_call_release(attrs);
+        com_call_release(bs);
+        com_call_release(cb);
+
+        let out_mt = make_audio_mt(&MFAudioFormat_AAC, 48_000, 2, 16, 128_000);
+        let mut a_idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, out_mt as u64, (&mut a_idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(out_mt);
+        let in_mt = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 16, 0);
+        assert_eq!(com_call_slot(sw, 4, a_idx as u64, in_mt as u64, 0), S_OK);
+        com_call_release(in_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        // 1. Submit 512 PCM frames (< 1024) and place marker 0x1111: must NOT fire yet!
+        let pcm_512 = fill_pcm16_sine(48_000, 2, 512);
+        let dur_512 = (512i64 * 10_000_000) / 48_000;
+        let s0 = make_sample_1d(&pcm_512, 0, dur_512, true);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, s0 as u64, 0), S_OK);
+        com_call_release(s0);
+
+        assert_eq!(com_call_slot(sw, 8, a_idx as u64, 0x1111, 0), S_OK);
+        assert!(
+            cb_log.lock().unwrap().markers.is_empty(),
+            "marker must remain pending while <1024 pre-marker PCM frames are still buffered"
+        );
+
+        // 2. Feed 3072 more PCM frames (pushing the initial 512 frames past pcm_queue AND
+        // AudioToolbox AAC-LC's ~2112-frame priming delay): marker 0x1111 must now fire.
+        let pcm_3072 = fill_pcm16_sine(48_000, 2, 3072);
+        let dur_3072 = (3072i64 * 10_000_000) / 48_000;
+        let s1 = make_sample_1d(&pcm_3072, dur_512, dur_3072, true);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, s1 as u64, 0), S_OK);
+        com_call_release(s1);
+        assert_eq!(cb_log.lock().unwrap().markers, vec![(a_idx, 0x1111)]);
+
+        // Calling Flush after OnMarker preserves the already-processed AAC packets.
+        assert_eq!(com_call_slot(sw, 10, a_idx as u64, 0, 0), S_OK);
+        let mut stats = MfSinkWriterStatistics {
+            cb: std::mem::size_of::<MfSinkWriterStatistics>() as u32,
+            ..Default::default()
+        };
+        assert_eq!(
+            com_call_slot(
+                sw,
+                13,
+                a_idx as u64,
+                (&mut stats as *mut MfSinkWriterStatistics) as u64,
+                0,
+            ),
+            S_OK
+        );
+        let processed_after_first = stats.qw_num_samples_processed;
+        assert!(
+            processed_after_first >= 3,
+            "pre-marker audio must already be encoded & written before OnMarker fired"
+        );
+
+        // 3. Submit 512 more PCM frames, place marker 0x2222, then Flush BEFORE it processes:
+        // Flush drops the queued PCM and must also drop the un-reached marker 0x2222.
+        let s2 = make_sample_1d(&pcm_512, 2_000_000, dur_512, true);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, s2 as u64, 0), S_OK);
+        com_call_release(s2);
+        assert_eq!(com_call_slot(sw, 8, a_idx as u64, 0x2222, 0), S_OK);
+        assert_eq!(cb_log.lock().unwrap().markers, vec![(a_idx, 0x1111)]);
+        assert_eq!(com_call_slot(sw, 10, a_idx as u64, 0, 0), S_OK);
+        assert_eq!(cb_log.lock().unwrap().markers, vec![(a_idx, 0x1111)]);
+
+        // 4. Submit final 512 PCM frames, place marker 0x3333, then Finalize:
+        // Finalize drains the queued PCM to EOF and fires OnMarker(0x3333) BEFORE OnFinalize.
+        let s3 = make_sample_1d(&pcm_512, 4_000_000, dur_512, true);
+        assert_eq!(com_call_slot(sw, 6, a_idx as u64, s3 as u64, 0), S_OK);
+        com_call_release(s3);
+        assert_eq!(com_call_slot(sw, 8, a_idx as u64, 0x3333, 0), S_OK);
+        assert_eq!(cb_log.lock().unwrap().markers, vec![(a_idx, 0x1111)]);
+
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let log = cb_log.lock().unwrap();
+        assert_eq!(log.markers, vec![(a_idx, 0x1111), (a_idx, 0x3333)]);
+        assert_eq!(log.finalized_hr, Some(S_OK));
+        assert!(
+            !log.marker_after_finalize,
+            "pending markers drained by Finalize must fire before OnFinalize"
+        );
+        let mp4 = bs_state.lock().unwrap().data.clone();
+        let top = parse_mp4_boxes(&mp4);
+        assert!(find_box(&top, b"moov").is_some());
     }
 }

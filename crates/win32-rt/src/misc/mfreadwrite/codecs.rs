@@ -1071,6 +1071,9 @@ mod apple {
         segment_pts_100ns: Option<i64>,
         bytes_fed_in_segment: u64,
         samples_emitted: u64,
+        input_bytes_total: u64,
+        segment_start_input_bytes: u64,
+        processed_bytes_total: u64,
         first_valid_pts_100ns: Option<i64>,
         last_valid_end_100ns: Option<i64>,
         has_emitted_packets: bool,
@@ -1302,6 +1305,9 @@ mod apple {
                 segment_pts_100ns: None,
                 bytes_fed_in_segment: 0,
                 samples_emitted: 0,
+                input_bytes_total: 0,
+                segment_start_input_bytes: 0,
+                processed_bytes_total: 0,
                 first_valid_pts_100ns: None,
                 last_valid_end_100ns: None,
                 has_emitted_packets: false,
@@ -1321,6 +1327,7 @@ mod apple {
             match self.segment_pts_100ns {
                 None => {
                     self.segment_pts_100ns = Some(pts_100ns);
+                    self.segment_start_input_bytes = self.input_bytes_total;
                     self.bytes_fed_in_segment = 0;
                     self.samples_emitted = 0;
                 }
@@ -1340,6 +1347,7 @@ mod apple {
                         }
                         self.active_input_buf.clear();
                         self.segment_pts_100ns = Some(pts_100ns);
+                        self.segment_start_input_bytes = self.input_bytes_total;
                         self.bytes_fed_in_segment = 0;
                         self.samples_emitted = 0;
                     }
@@ -1347,6 +1355,7 @@ mod apple {
             }
             self.pcm_queue.extend_from_slice(pcm);
             self.bytes_fed_in_segment = self.bytes_fed_in_segment.saturating_add(pcm.len() as u64);
+            self.input_bytes_total = self.input_bytes_total.saturating_add(pcm.len() as u64);
             if let Some(seg_pts) = self.segment_pts_100ns {
                 let frames_fed = self.bytes_fed_in_segment / (self.frame_bytes as u64);
                 let seg_end_100ns = seg_pts.saturating_add(
@@ -1387,6 +1396,8 @@ mod apple {
             self.segment_pts_100ns = None;
             self.bytes_fed_in_segment = 0;
             self.samples_emitted = 0;
+            self.segment_start_input_bytes = self.input_bytes_total;
+            self.processed_bytes_total = self.input_bytes_total;
             if !self.has_emitted_packets {
                 self.first_valid_pts_100ns = None;
                 self.last_valid_end_100ns = None;
@@ -1397,6 +1408,17 @@ mod apple {
             }
             self.active_input_buf.clear();
             Ok(())
+        }
+
+        /// Monotonic byte count of all PCM input accepted by this encoder.
+        pub(crate) fn input_seq(&self) -> u64 {
+            self.input_bytes_total
+        }
+
+        /// Monotonic byte watermark of PCM input whose audio has actually been encoded into
+        /// emitted AAC packets (past encoder priming delay or drained at EOF).
+        pub(crate) fn processed_seq(&self) -> u64 {
+            self.processed_bytes_total
         }
 
         /// Returns `(leading_prime_frames, valid_presentation_ticks)` in `sample_rate` units so
@@ -1488,6 +1510,21 @@ mod apple {
             if eof {
                 // Any leftover sub-frame partial trailing bytes cannot form a PCM frame.
                 self.pcm_queue.clear();
+                self.processed_bytes_total = self.input_bytes_total;
+            } else {
+                let bytes_fed_to_converter = self
+                    .bytes_fed_in_segment
+                    .saturating_sub(self.pcm_queue.len() as u64);
+                let emitted_payload_frames = self
+                    .samples_emitted
+                    .saturating_sub(self.leading_prime_frames as u64);
+                let emitted_payload_bytes =
+                    emitted_payload_frames.saturating_mul(self.frame_bytes as u64);
+                let seg_processed = emitted_payload_bytes.min(bytes_fed_to_converter);
+                let new_processed = self
+                    .segment_start_input_bytes
+                    .saturating_add(seg_processed);
+                self.processed_bytes_total = self.processed_bytes_total.max(new_processed);
             }
             Ok(out_packets)
         }
