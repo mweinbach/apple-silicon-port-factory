@@ -1069,6 +1069,24 @@ mod tests {
         assert_eq!(outside_left_s.x, geom.client_origin_px.x + outside_left_c.x);
         assert_eq!(bar_right_s.x, geom.client_origin_px.x + bar_right_c.x);
 
+        // 7b. Cross-window SetCapture: a Cocoa point crossing from a second pillarboxed window B's
+        //     black bar into B's viewport still maps smoothly through capture window A's geometry
+        //     (unlike subtracting A's client origin from B's viewport-mapped screen point).
+        let win_b = WindowViewportGeometry {
+            window_frame_pt: (1450.0, 200.0, 500.0, 528.0),
+            content_rect_pt: (1450.0, 200.0, 500.0, 500.0),
+            scale: 2.0,
+            client_origin_px: POINT { x: 2900, y: 564 },
+            client_size_px: (1000, 1000),
+            swapchain_px: Some((1920, 1080)), // letterboxed inside 1000x1000 -> top/bottom bars
+        };
+        assert!(matches!(win_b.map_cocoa_global_point(1700.0, 680.0), WindowPointHit::BlackBar { .. }));
+        assert!(matches!(win_b.map_cocoa_global_point(1700.0, 500.0), WindowPointHit::InsideViewport { .. }));
+        let (cap_on_b_bar, _) = geom.map_cocoa_global_point_unclamped(1700.0, 680.0).unwrap();
+        let (cap_on_b_vp, _) = geom.map_cocoa_global_point_unclamped(1700.0, 500.0).unwrap();
+        assert_eq!(cap_on_b_bar.x, cap_on_b_vp.x, "vertical motion across B's bar/viewport boundary must not jump X in A");
+        assert!(cap_on_b_vp.y > cap_on_b_bar.y, "downward motion in B must increase Y continuously in A");
+
         // 8. Inverse warp (SetCursorPos / ClipCursor) maps Win32 screen point back inside the rendered viewport.
         let (cg_x, cg_y) = geom.map_win32_screen_to_cg(POINT { x: 2670, y: 1064 }, 982.0).unwrap();
         // loc_x ~ 1050pt => cocoa_x ~ 1150pt; loc_y ~ 250pt => cocoa_y ~ 450pt => cg_y = 982 - 450 = 532pt.

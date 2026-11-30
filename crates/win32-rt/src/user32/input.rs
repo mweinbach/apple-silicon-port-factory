@@ -72,6 +72,10 @@ pub fn any_legacy_button_pressed() -> bool {
     PRESSED_TARGET.iter().any(|p| p.load(Ordering::Acquire) != 0)
 }
 
+pub fn any_legacy_button_pressed_on(hwnd: usize) -> bool {
+    hwnd != 0 && PRESSED_TARGET.iter().any(|p| p.load(Ordering::Acquire) == hwnd)
+}
+
 fn clear_pressed_targets_for(hwnd: usize) {
     for p in &PRESSED_TARGET {
         if hwnd == 0 {

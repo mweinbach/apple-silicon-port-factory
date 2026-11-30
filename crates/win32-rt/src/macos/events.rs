@@ -73,12 +73,35 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                         forward_to_appkit = false;
                     }
                 }
-                LocatedMouse::InsideViewport { hwnd, client, screen } => {
-                    input::native_mouse(NativeMouse::Move { hwnd, client: Some(client), screen, dx, dy });
+                LocatedMouse::InsideViewport { hwnd, client, screen, cocoa: (sx, sy) } => {
+                    let cap = input::capture_window();
+                    if cap != 0 && cap != hwnd {
+                        let (cap_client, cap_screen) = map_unclamped_for_target(
+                            cap,
+                            sx,
+                            sy,
+                            display::cocoa_point_to_px(sx, sy),
+                        );
+                        input::native_mouse(NativeMouse::Move {
+                            hwnd: cap,
+                            client: cap_client,
+                            screen: cap_screen,
+                            dx,
+                            dy,
+                        });
+                    } else {
+                        input::native_mouse(NativeMouse::Move {
+                            hwnd,
+                            client: Some(client),
+                            screen,
+                            dx,
+                            dy,
+                        });
+                    }
                 }
                 LocatedMouse::BlackBar { hwnd, clamped_client, clamped_screen, cocoa: (sx, sy) } => {
                     let cap = input::capture_window();
-                    if cap != 0 || input::any_legacy_button_pressed() {
+                    if cap != 0 || input::any_legacy_button_pressed_on(hwnd) {
                         let target = if cap != 0 { cap } else { hwnd };
                         let (client, screen) = map_black_bar_unclamped(
                             target,
@@ -102,10 +125,7 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                 LocatedMouse::Outside { screen, cocoa: (sx, sy) } => {
                     let cap = input::capture_window();
                     if cap != 0 {
-                        let (client, mapped_screen) = window_viewport_geometry(cap)
-                            .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-                            .map(|(c, s)| (Some(c), s))
-                            .unwrap_or((None, screen));
+                        let (client, mapped_screen) = map_unclamped_for_target(cap, sx, sy, screen);
                         input::native_mouse(NativeMouse::Move { hwnd: cap, client, screen: mapped_screen, dx, dy });
                     } else {
                         input::native_mouse(NativeMouse::Move { hwnd: 0, client: None, screen, dx, dy });
@@ -143,8 +163,9 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
             };
             let located = locate(ev, mtm);
             let clicks = ev.clickCount() as i64;
+            let cap = input::capture_window();
             let mut forwarded_before = false;
-            if down && matches!(located, LocatedMouse::InsideViewport { .. }) {
+            if down && cap == 0 && matches!(located, LocatedMouse::InsideViewport { .. }) {
                 if let Some(win) = ev.window(mtm) {
                     if hwnd_for_window(&win).is_some() && (!app.isActive() || !win.isKeyWindow()) {
                         // Activate and make key FIRST so windowDidBecomeKey updates
@@ -171,32 +192,48 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                     }
                     return;
                 }
-                LocatedMouse::InsideViewport { hwnd, client, screen } => {
-                    if forwarded_before {
-                        // Sync hover position and GetCursorPos before WM_*BUTTONDOWN on
-                        // first-click-to-focus.
-                        input::native_mouse(NativeMouse::Move {
+                LocatedMouse::InsideViewport { hwnd, client, screen, cocoa: (sx, sy) } => {
+                    if cap != 0 && cap != hwnd {
+                        let (cap_client, cap_screen) = map_unclamped_for_target(
+                            cap,
+                            sx,
+                            sy,
+                            display::cocoa_point_to_px(sx, sy),
+                        );
+                        input::native_mouse(NativeMouse::Button {
+                            hwnd: cap,
+                            client: cap_client,
+                            screen: cap_screen,
+                            button,
+                            down,
+                            clicks,
+                        });
+                    } else {
+                        if forwarded_before {
+                            // Sync hover position and GetCursorPos before WM_*BUTTONDOWN on
+                            // first-click-to-focus.
+                            input::native_mouse(NativeMouse::Move {
+                                hwnd,
+                                client: Some(client),
+                                screen,
+                                dx: 0.0,
+                                dy: 0.0,
+                            });
+                        }
+                        input::native_mouse(NativeMouse::Button {
                             hwnd,
                             client: Some(client),
                             screen,
-                            dx: 0.0,
-                            dy: 0.0,
+                            button,
+                            down,
+                            clicks,
                         });
-                    }
-                    input::native_mouse(NativeMouse::Button {
-                        hwnd,
-                        client: Some(client),
-                        screen,
-                        button,
-                        down,
-                        clicks,
-                    });
-                    if down && matches!(button, MouseButton::Left) {
-                        super::appkit::notify_static_click_if_hit(ev, mtm);
+                        if down && matches!(button, MouseButton::Left) {
+                            super::appkit::notify_static_click_if_hit(ev, mtm);
+                        }
                     }
                 }
                 LocatedMouse::BlackBar { hwnd, clamped_client, clamped_screen, cocoa: (sx, sy) } => {
-                    let cap = input::capture_window();
                     let raw_screen = display::cocoa_point_to_px(sx, sy);
                     if down {
                         // Clicks in pillarbox/letterbox black bars must not map to legacy UI positions,
@@ -249,12 +286,8 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                     }
                 }
                 LocatedMouse::Outside { screen, cocoa: (sx, sy) } => {
-                    let cap = input::capture_window();
                     if cap != 0 {
-                        let (client, mapped_screen) = window_viewport_geometry(cap)
-                            .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-                            .map(|(c, s)| (Some(c), s))
-                            .unwrap_or((None, screen));
+                        let (client, mapped_screen) = map_unclamped_for_target(cap, sx, sy, screen);
                         input::native_mouse(NativeMouse::Button {
                             hwnd: cap,
                             client,
@@ -266,10 +299,7 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                     } else if !down {
                         let target = input::button_press_target(button);
                         if target != 0 {
-                            let (client, mapped_screen) = window_viewport_geometry(target)
-                                .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-                                .map(|(c, s)| (Some(c), s))
-                                .unwrap_or((None, screen));
+                            let (client, mapped_screen) = map_unclamped_for_target(target, sx, sy, screen);
                             input::native_mouse(NativeMouse::Button {
                                 hwnd: target,
                                 client,
@@ -333,9 +363,25 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
 
 enum LocatedMouse {
     Relative { hwnd: usize, screen: POINT },
-    InsideViewport { hwnd: usize, client: POINT, screen: POINT },
+    InsideViewport { hwnd: usize, client: POINT, screen: POINT, cocoa: (f64, f64) },
     BlackBar { hwnd: usize, clamped_client: POINT, clamped_screen: POINT, cocoa: (f64, f64) },
     Outside { screen: POINT, cocoa: (f64, f64) },
+}
+
+/// Map a Cocoa global point `(sx, sy)` through `target`'s unclamped viewport geometry
+/// (used for `SetCapture` and unpaired-release routing across viewports, black bars,
+/// and other windows). Falls back to `(None, fallback_screen)` if `target` is a child
+/// window without its own top-level `NSWindow`.
+fn map_unclamped_for_target(
+    target: usize,
+    sx: f64,
+    sy: f64,
+    fallback_screen: POINT,
+) -> (Option<POINT>, POINT) {
+    window_viewport_geometry(target)
+        .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+        .map(|(c, s)| (Some(c), s))
+        .unwrap_or((None, fallback_screen))
 }
 
 /// Map a black-bar Cocoa global point `(sx, sy)` into unclamped Win32 client/screen
@@ -349,16 +395,16 @@ fn map_black_bar_unclamped(
     sx: f64,
     sy: f64,
 ) -> (Option<POINT>, POINT) {
-    window_viewport_geometry(target)
+    if let Some((c, s)) = window_viewport_geometry(target)
         .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-        .map(|(c, s)| (Some(c), s))
-        .unwrap_or_else(|| {
-            if target == hwnd {
-                (Some(clamped_client), clamped_screen)
-            } else {
-                (None, display::cocoa_point_to_px(sx, sy))
-            }
-        })
+    {
+        return (Some(c), s);
+    }
+    if target == hwnd {
+        (Some(clamped_client), clamped_screen)
+    } else {
+        (None, display::cocoa_point_to_px(sx, sy))
+    }
 }
 
 /// Locate a mouse NSEvent against our windows, Retina backing scale, title bar,
@@ -397,7 +443,7 @@ fn locate(ev: &NSEvent, mtm: MainThreadMarker) -> LocatedMouse {
     match geom.map_cocoa_global_point(sx, sy) {
         WindowPointHit::InsideViewport { client, screen } => {
             super::appkit::refresh_cursor_for_client(true, false, geom.scale);
-            LocatedMouse::InsideViewport { hwnd, client, screen }
+            LocatedMouse::InsideViewport { hwnd, client, screen, cocoa: (sx, sy) }
         }
         WindowPointHit::BlackBar { clamped_client, clamped_screen } => {
             super::appkit::refresh_cursor_for_client(false, false, geom.scale);
