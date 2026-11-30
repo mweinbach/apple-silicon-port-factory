@@ -4074,3 +4074,66 @@ fn reentrant_final_release_during_write_sample_and_marker_stays_safe() {
         assert_eq!(&data[44..], &payload);
     }
 }
+
+#[test]
+fn avi_pcm24_silence_gap_chunks_align_to_block_align() {
+    unsafe {
+        // 48 kHz, stereo, 24-bit PCM => block_align = 6 bytes (does not divide 65536).
+        let (bs, st, _) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("pcm24_gap.avi");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let mt = make_audio_mt(&MFAudioFormat_PCM, 48_000, 2, 24, 0);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(mt);
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+
+        // Write 100 frames (600 bytes) at t=0, then another 100 frames after a 0.5s gap (24,000 frames total).
+        let frame_chunk = vec![0x2Au8; 100 * 6];
+        let s0 = make_sample_1d(&frame_chunk, 0, 20_833, true);
+        let s1 = make_sample_1d(&frame_chunk, 5_000_000, 20_833, true);
+        assert_eq!(com_call_slot(sw, 6, 0, s0 as u64, 0), S_OK);
+        assert_eq!(com_call_slot(sw, 6, 0, s1 as u64, 0), S_OK);
+        com_call_release(s0);
+        com_call_release(s1);
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let avi = st.lock().unwrap().data.clone();
+        let movi_pos = avi.windows(4).position(|w| w == b"movi").unwrap();
+        let movi_size =
+            u32::from_le_bytes(avi[movi_pos - 4..movi_pos].try_into().unwrap()) as usize;
+        let movi_end = movi_pos + movi_size;
+        let mut off = movi_pos + 4;
+        let mut chunk_sizes = Vec::new();
+        while off + 8 <= movi_end {
+            let id = &avi[off..off + 4];
+            let sz = u32::from_le_bytes(avi[off + 4..off + 8].try_into().unwrap()) as usize;
+            if id == b"00wb" {
+                chunk_sizes.push(sz);
+            }
+            off += 8 + sz + (sz & 1);
+        }
+        // Expect initial 600B chunk + multiple 6-byte-aligned silence chunks + final 600B chunk.
+        assert!(chunk_sizes.len() >= 4, "chunk_sizes={chunk_sizes:?}");
+        for &sz in &chunk_sizes {
+            assert_eq!(
+                sz % 6,
+                0,
+                "every 24-bit stereo AVI PCM chunk must be divisible by 6-byte block_align; chunk_sizes={chunk_sizes:?}"
+            );
+        }
+        // 24,000 frames gap span + 100 final frames = 24,100 frames * 6 bytes = 144,600 bytes total.
+        let total: usize = chunk_sizes.iter().sum();
+        assert_eq!(total, 24_100 * 6);
+    }
+}

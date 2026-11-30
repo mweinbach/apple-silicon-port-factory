@@ -1556,7 +1556,11 @@ impl ContainerMuxer {
                         enum AviGap {
                             None,
                             ZeroChunks(u64),
-                            SilentPcm { bytes: u64, fill: u8 },
+                            SilentPcm {
+                                bytes: u64,
+                                fill: u8,
+                                block_align: usize,
+                            },
                         }
                         let gap = match &self.tracks[track_idx].format {
                             TrackFormat::VideoH264 {
@@ -1606,6 +1610,7 @@ impl ContainerMuxer {
                                     AviGap::SilentPcm {
                                         bytes: pad_bytes,
                                         fill,
+                                        block_align: block_align as usize,
                                     }
                                 } else {
                                     AviGap::None
@@ -1649,11 +1654,19 @@ impl ContainerMuxer {
                                 self.tracks[track_idx].avi_chunk_count =
                                     self.tracks[track_idx].avi_chunk_count.saturating_add(n);
                             }
-                            AviGap::SilentPcm { bytes: mut rem, fill } => {
+                            AviGap::SilentPcm {
+                                bytes: mut rem,
+                                fill,
+                                block_align,
+                            } => {
                                 if rem > 256 * 1024 * 1024 {
                                     return Err(E_INVALIDARG);
                                 }
-                                let silence = vec![fill; (rem as usize).min(65536)];
+                                // Keep every AVI PCM silence chunk aligned to complete frames
+                                // (`block_align`) so independent chunk decoders never split samples.
+                                let ba = block_align.max(1);
+                                let max_chunk = (65536 / ba).max(1) * ba;
+                                let silence = vec![fill; (rem as usize).min(max_chunk)];
                                 while rem > 0 {
                                     let take = (rem as usize).min(silence.len());
                                     let spos = self.target.position()?;
