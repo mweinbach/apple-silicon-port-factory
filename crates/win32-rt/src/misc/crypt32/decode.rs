@@ -43,8 +43,17 @@ pub(super) const CRYPT_DECODE_TO_BE_SIGNED_FLAG: u32 = 0x0000_0002;
 pub(super) const CRYPT_DECODE_NO_SIGNATURE_BYTE_REVERSAL_FLAG: u32 = 0x0000_0008;
 pub(super) const CRYPT_UNICODE_NAME_DECODE_DISABLE_IE4_UTF8_FLAG: u32 = 0x0100_0000;
 const CRYPT_DECODE_ALLOC_FLAG: u32 = 0x0000_8000;
+const CRYPT_E_ASN1_CORRUPT: u32 = 0x8009_3101;
+const CRYPT_E_ASN1_EOD: u32 = 0x8009_3102;
+const CRYPT_E_ASN1_LARGE: u32 = 0x8009_3105;
 const CRYPT_E_ASN1_BADTAG: u32 = 0x8009_310B;
 const CRYPT_E_INVALID_X500_STRING: u32 = 0x8009_2023;
+const NTE_BAD_DATA: u32 = 0x8009_0005;
+const NTE_BAD_ALGID: u32 = 0x8009_0008;
+const CERT_ENCODING_TYPE_MASK: u32 = 0x0000_FFFF;
+const CMSG_ENCODING_TYPE_MASK: u32 = 0xFFFF_0000;
+const CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG: u32 = 0x4000_0000;
+const CRYPT_OID_INFO_PUBKEY_SIGN_KEY_FLAG: u32 = 0x8000_0000;
 pub(super) const MAX_CRL_ENTRIES: usize = 65_536;
 
 // ---------------------------------------------------------------------------
@@ -564,6 +573,23 @@ fn decode_x509_object(lpsz_struct_type: *const u8, der: &[u8], dw_flags: u32) ->
         }
     };
 
+    if stype == RSA_CSP_PUBLICKEYBLOB {
+        let (mod_be, _exp_be, exp) = parse_rsa_public_key_der(der)?;
+        let blob = build_capi_rsa_public_key_blob(mod_be, exp, 0);
+        let mut arena = DecodeArena::new();
+        let off = arena.alloc_aligned(blob.len(), 4);
+        arena.buf[off..off + blob.len()].copy_from_slice(&blob);
+        return Ok(arena);
+    }
+    if stype == CNG_RSA_PUBLIC_KEY_BLOB {
+        let (mod_be, exp_be, _exp) = parse_rsa_public_key_der(der)?;
+        let blob = build_cng_rsa_public_key_blob(mod_be, exp_be);
+        let mut arena = DecodeArena::new();
+        let off = arena.alloc_aligned(blob.len(), 4);
+        arena.buf[off..off + blob.len()].copy_from_slice(&blob);
+        return Ok(arena);
+    }
+
     let (root, _) = parse_der_item(der).ok_or(CRYPT_E_ASN1_BADTAG)?;
     let mut arena = DecodeArena::new();
 
@@ -851,64 +877,6 @@ fn decode_x509_object(lpsz_struct_type: *const u8, der: &[u8], dw_flags: u32) ->
                     arena.buf[off + idx * 20 + j] = byte;
                 }
             }
-            Ok(arena)
-        }
-        RSA_CSP_PUBLICKEYBLOB => {
-            // DER RSAPublicKey SEQUENCE { modulus INTEGER, publicExponent INTEGER }
-            // -> PUBLICKEYSTRUC (8B) + RSAPUBKEY (12B) + LE modulus
-            if root.tag != 0x30 {
-                return Err(CRYPT_E_ASN1_BADTAG);
-            }
-            let kids = der_item_children(root.val).ok_or(CRYPT_E_ASN1_BADTAG)?;
-            if kids.len() != 2 || kids[0].tag != 0x02 || kids[1].tag != 0x02 {
-                return Err(CRYPT_E_ASN1_BADTAG);
-            }
-            let mut m = kids[0].val;
-            while m.len() > 1 && m[0] == 0 {
-                m = &m[1..];
-            }
-            let exp = decode_der_u32(kids[1].val).ok_or(CRYPT_E_ASN1_BADTAG)?;
-            let mod_len = m.len();
-            let off = arena.alloc_aligned(20 + mod_len, 4);
-            // PUBLICKEYSTRUC: bType=PUBLICKEYBLOB(6), bVersion=2, reserved=0, aiKeyAlg=CALG_RSA_KEYX(0x0000a400)
-            arena.buf[off] = 6;
-            arena.buf[off + 1] = 2;
-            arena.write_u32(off + 4, 0x0000_A400);
-            // RSAPUBKEY: magic="RSA1" (0x31415352), bitlen, pubexp
-            arena.write_u32(off + 8, 0x3141_5352);
-            arena.write_u32(off + 12, (mod_len * 8) as u32);
-            arena.write_u32(off + 16, exp);
-            for (i, &b) in m.iter().rev().enumerate() {
-                arena.buf[off + 20 + i] = b;
-            }
-            Ok(arena)
-        }
-        CNG_RSA_PUBLIC_KEY_BLOB => {
-            // BCRYPT_RSAKEY_BLOB (24B) + BE exponent + BE modulus
-            if root.tag != 0x30 {
-                return Err(CRYPT_E_ASN1_BADTAG);
-            }
-            let kids = der_item_children(root.val).ok_or(CRYPT_E_ASN1_BADTAG)?;
-            if kids.len() != 2 || kids[0].tag != 0x02 || kids[1].tag != 0x02 {
-                return Err(CRYPT_E_ASN1_BADTAG);
-            }
-            let mut m = kids[0].val;
-            while m.len() > 1 && m[0] == 0 {
-                m = &m[1..];
-            }
-            let mut e = kids[1].val;
-            while e.len() > 1 && e[0] == 0 {
-                e = &e[1..];
-            }
-            let off = arena.alloc_aligned(24 + e.len() + m.len(), 4);
-            arena.write_u32(off, 0x3141_5352); // BCRYPT_RSAPUBLIC_MAGIC "RSA1"
-            arena.write_u32(off + 4, (m.len() * 8) as u32);
-            arena.write_u32(off + 8, e.len() as u32);
-            arena.write_u32(off + 12, m.len() as u32);
-            arena.write_u32(off + 16, 0);
-            arena.write_u32(off + 20, 0);
-            arena.buf[off + 24..off + 24 + e.len()].copy_from_slice(e);
-            arena.buf[off + 24 + e.len()..off + 24 + e.len() + m.len()].copy_from_slice(m);
             Ok(arena)
         }
         X509_AUTHORITY_KEY_ID => {
@@ -1671,34 +1639,359 @@ pub(super) unsafe fn decode_ctl_info_alloc(ctl_der: &[u8]) -> Option<*mut c_void
 }
 
 // ---------------------------------------------------------------------------
-// SPKI -> Win32 CAPI PUBLICKEYBLOB helper (ready for CryptImportPublicKeyInfo)
+// SPKI -> Win32 CAPI/CNG public key import (CryptImportPublicKeyInfo[Ex[2]])
 // ---------------------------------------------------------------------------
+
+#[inline]
+fn is_valid_asn_encoding(dw_cert_encoding_type: u32) -> bool {
+    (dw_cert_encoding_type & CERT_ENCODING_TYPE_MASK) == X509_ASN_ENCODING
+        || (dw_cert_encoding_type & CMSG_ENCODING_TYPE_MASK) == PKCS_7_ASN_ENCODING
+}
+
+fn parse_der_item_expected_tag(buf: &[u8], expected_tag: u8) -> Result<(DerItem<'_>, &[u8]), u32> {
+    if buf.is_empty() {
+        return Err(CRYPT_E_ASN1_EOD);
+    }
+    if buf[0] != expected_tag {
+        return Err(CRYPT_E_ASN1_BADTAG);
+    }
+    if buf.len() < 2 {
+        return Err(CRYPT_E_ASN1_EOD);
+    }
+    let lb = buf[1];
+    if lb == 0x80 {
+        return Err(CRYPT_E_ASN1_CORRUPT);
+    }
+    if (lb & 0x80) != 0 {
+        let n = (lb & 0x7F) as usize;
+        if n > 4 {
+            return Err(CRYPT_E_ASN1_LARGE);
+        }
+        if buf.len() < 2 + n {
+            return Err(CRYPT_E_ASN1_EOD);
+        }
+    }
+    parse_der_item(buf).ok_or(CRYPT_E_ASN1_EOD)
+}
+
+/// Parse DER `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`
+/// returning `(modulus_be, exponent_be)` with leading `0x00` sign-padding bytes stripped.
+fn parse_rsa_public_key_der_raw(der: &[u8]) -> Result<(&[u8], &[u8]), u32> {
+    let (root, _) = parse_der_item_expected_tag(der, 0x30)?;
+    let (mod_item, rest) = parse_der_item_expected_tag(root.val, 0x02)?;
+    let (exp_item, trailing) = parse_der_item_expected_tag(rest, 0x02)?;
+    if !trailing.is_empty() {
+        return Err(CRYPT_E_ASN1_BADTAG);
+    }
+    if mod_item.val.is_empty() || exp_item.val.is_empty() {
+        return Err(CRYPT_E_ASN1_EOD);
+    }
+    let mut m = mod_item.val;
+    while m.len() > 1 && m[0] == 0 {
+        m = &m[1..];
+    }
+    let mut e = exp_item.val;
+    while e.len() > 1 && e[0] == 0 {
+        e = &e[1..];
+    }
+    Ok((m, e))
+}
+
+/// Parse DER `RSAPublicKey` and decode the public exponent as a Win32 `DWORD` (`<= 4` bytes).
+fn parse_rsa_public_key_der(der: &[u8]) -> Result<(&[u8], &[u8], u32), u32> {
+    let (m, e) = parse_rsa_public_key_der_raw(der)?;
+    if e.len() > 4 {
+        return Err(CRYPT_E_ASN1_LARGE);
+    }
+    let mut exp = 0u32;
+    for &b in e {
+        exp = (exp << 8) | (b as u32);
+    }
+    Ok((m, e, exp))
+}
+
+fn build_capi_rsa_public_key_blob(mod_be: &[u8], exp: u32, ai_key_alg: u32) -> Vec<u8> {
+    let alg = if ai_key_alg != 0 { ai_key_alg } else { CALG_RSA_KEYX };
+    let mut out = Vec::with_capacity(20 + mod_be.len());
+    // PUBLICKEYSTRUC (BLOBHEADER, 8B): bType=PUBLICKEYBLOB(6), bVersion=2, reserved=0, aiKeyAlg
+    out.push(6);
+    out.push(2);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&alg.to_le_bytes());
+    // RSAPUBKEY (12B): magic="RSA1" (0x31415352), bitlen, pubexp
+    out.extend_from_slice(&0x3141_5352u32.to_le_bytes());
+    out.extend_from_slice(&((mod_be.len() * 8) as u32).to_le_bytes());
+    out.extend_from_slice(&exp.to_le_bytes());
+    // Modulus in little-endian byte order
+    out.extend(mod_be.iter().rev().copied());
+    out
+}
+
+fn build_cng_rsa_public_key_blob(mod_be: &[u8], exp_be: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + exp_be.len() + mod_be.len());
+    out.extend_from_slice(&0x3141_5352u32.to_le_bytes()); // BCRYPT_RSAPUBLIC_MAGIC "RSA1"
+    out.extend_from_slice(&((mod_be.len() * 8) as u32).to_le_bytes());
+    out.extend_from_slice(&(exp_be.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(mod_be.len() as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // cbPrime1
+    out.extend_from_slice(&0u32.to_le_bytes()); // cbPrime2
+    out.extend_from_slice(exp_be);
+    out.extend_from_slice(mod_be);
+    out
+}
+
+fn is_rsa_spki_oid(oid: &str) -> bool {
+    matches!(
+        oid,
+        "1.2.840.113549.1.1.1"
+            | "1.2.840.113549.1.1.7"
+            | "1.2.840.113549.1.1.10"
+            | "1.3.14.3.2.11"
+            | "2.5.8.1.1"
+    )
+}
+
+fn is_known_non_rsa_spki_oid(oid: &str) -> bool {
+    matches!(
+        oid,
+        "1.2.840.10040.4.1"
+            | "1.3.14.3.2.12"
+            | "1.2.840.113549.1.3.1"
+            | "1.2.840.10046.2.1"
+            | "1.3.101.112"
+            | "1.3.101.110"
+    )
+}
 
 /// Decode a Windows `CERT_PUBLIC_KEY_INFO` (RSA) into a CAPI `PUBLICKEYBLOB`
 /// (`PUBLICKEYSTRUC` + `RSAPUBKEY` + little-endian modulus), ready to pass to
 /// `advapi32::CryptImportKey`.
-#[allow(dead_code)]
 pub(crate) unsafe fn spki_to_capi_public_key_blob(p_info: *const c_void) -> Result<Vec<u8>, u32> {
     if p_info.is_null() {
         return Err(err::ERROR_INVALID_PARAMETER);
     }
     let spki = std::ptr::read_unaligned(p_info as *const CertPublicKeyInfo);
-    if spki.algorithm.psz_obj_id.is_null()
-        || spki.public_key.pb_data.is_null()
-        || spki.public_key.cb_data == 0
+    if spki.public_key.cb_data == 0 {
+        return Err(CRYPT_E_ASN1_EOD);
+    }
+    if spki.public_key.pb_data.is_null()
+        || spki.public_key.c_unused_bits >= 8
+        || spki.algorithm.psz_obj_id.is_null()
     {
         return Err(err::ERROR_INVALID_PARAMETER);
     }
     let oid = crate::strings::from_ansi(spki.algorithm.psz_obj_id);
-    if !matches!(
-        oid.as_str(),
-        "1.2.840.113549.1.1.1" | "1.2.840.113549.1.1.7" | "1.2.840.113549.1.1.10"
-    ) {
-        return Err(err::ERROR_NOT_SUPPORTED);
+    let key_der =
+        std::slice::from_raw_parts(spki.public_key.pb_data, spki.public_key.cb_data as usize);
+
+    if is_rsa_spki_oid(oid.as_str()) {
+        let (mod_be, _exp_be, exp) = parse_rsa_public_key_der(key_der)?;
+        Ok(build_capi_rsa_public_key_blob(mod_be, exp, 0))
+    } else if oid == "1.2.840.10045.2.1" {
+        // Legacy CAPI does not support ECC public keys (CNG CryptImportPublicKeyInfoEx2 does).
+        // On Windows, ECC SPKIs fall through to RSA_CSP_PUBLICKEYBLOB decoding, failing with
+        // CRYPT_E_ASN1_BADTAG on the raw uncompressed EC point (0x04 || X || Y).
+        match parse_rsa_public_key_der(key_der) {
+            Err(e) => Err(e),
+            Ok(_) => Err(NTE_BAD_ALGID),
+        }
+    } else if is_known_non_rsa_spki_oid(oid.as_str()) {
+        Err(NTE_BAD_ALGID)
+    } else {
+        Err(err::ERROR_FILE_NOT_FOUND)
     }
-    let key_der = std::slice::from_raw_parts(spki.public_key.pb_data, spki.public_key.cb_data as usize);
-    let arena = decode_x509_object(RSA_CSP_PUBLICKEYBLOB as *const u8, key_der, 0)?;
-    Ok(arena.buf)
+}
+
+pub(super) unsafe fn crypt_import_public_key_info_ex_impl(
+    h_crypt_prov: usize,
+    dw_cert_encoding_type: u32,
+    p_info: *const c_void,
+    ai_key_alg: u32,
+    _dw_flags: u32,
+    _pv_aux_info: *mut c_void,
+    ph_key: *mut usize,
+) -> BOOL {
+    if p_info.is_null() || ph_key.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !is_valid_asn_encoding(dw_cert_encoding_type) {
+        crate::teb::set_last_error(err::ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    let mut blob = match spki_to_capi_public_key_blob(p_info) {
+        Ok(b) => b,
+        Err(code) => {
+            crate::teb::set_last_error(code);
+            return FALSE;
+        }
+    };
+    if ai_key_alg != 0 && blob.len() >= 8 {
+        blob[4..8].copy_from_slice(&ai_key_alg.to_le_bytes());
+    }
+    crate::advapi32::CryptImportKey(
+        h_crypt_prov,
+        blob.as_ptr(),
+        blob.len() as u32,
+        0,
+        0,
+        ph_key,
+    )
+}
+
+pub(super) unsafe fn crypt_import_public_key_info_ex2_impl(
+    dw_cert_encoding_type: u32,
+    p_info: *const c_void,
+    dw_flags: u32,
+    _pv_aux_info: *mut c_void,
+    ph_key: *mut *mut c_void,
+) -> BOOL {
+    const BCRYPT_RSA_ALG_HANDLE: usize = 0x0000_00E1;
+    const BCRYPT_RSA_SIGN_ALG_HANDLE: usize = 0x0000_0311;
+    const BCRYPT_ECDH_P256_ALG_HANDLE: usize = 0x0000_02A1;
+    const BCRYPT_ECDH_P384_ALG_HANDLE: usize = 0x0000_02B1;
+    const BCRYPT_ECDH_P521_ALG_HANDLE: usize = 0x0000_02C1;
+    const BCRYPT_ECDSA_P256_ALG_HANDLE: usize = 0x0000_02E1;
+    const BCRYPT_ECDSA_P384_ALG_HANDLE: usize = 0x0000_02F1;
+    const BCRYPT_ECDSA_P521_ALG_HANDLE: usize = 0x0000_0301;
+
+    const BCRYPT_ECDSA_PUBLIC_P256_MAGIC: u32 = 0x3153_4345;
+    const BCRYPT_ECDSA_PUBLIC_P384_MAGIC: u32 = 0x3353_4345;
+    const BCRYPT_ECDSA_PUBLIC_P521_MAGIC: u32 = 0x3553_4345;
+    const BCRYPT_ECDH_PUBLIC_P256_MAGIC: u32 = 0x314B_4345;
+    const BCRYPT_ECDH_PUBLIC_P384_MAGIC: u32 = 0x334B_4345;
+    const BCRYPT_ECDH_PUBLIC_P521_MAGIC: u32 = 0x354B_4345;
+
+    if p_info.is_null() || ph_key.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !is_valid_asn_encoding(dw_cert_encoding_type) {
+        crate::teb::set_last_error(err::ERROR_FILE_NOT_FOUND);
+        return FALSE;
+    }
+    let spki = std::ptr::read_unaligned(p_info as *const CertPublicKeyInfo);
+    if spki.algorithm.psz_obj_id.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let oid = crate::strings::from_ansi(spki.algorithm.psz_obj_id);
+    if !is_rsa_spki_oid(oid.as_str()) && oid != "1.2.840.10045.2.1" {
+        crate::teb::set_last_error(NTE_BAD_ALGID);
+        return FALSE;
+    }
+    if spki.public_key.cb_data == 0 {
+        crate::teb::set_last_error(CRYPT_E_ASN1_EOD);
+        return FALSE;
+    }
+    if spki.public_key.pb_data.is_null() || spki.public_key.c_unused_bits >= 8 {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let key_bytes =
+        std::slice::from_raw_parts(spki.public_key.pb_data, spki.public_key.cb_data as usize);
+
+    let use_encrypt_only = (dw_flags & CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG) != 0
+        && (dw_flags & CRYPT_OID_INFO_PUBKEY_SIGN_KEY_FLAG) == 0;
+    let use_sign_only = (dw_flags & CRYPT_OID_INFO_PUBKEY_SIGN_KEY_FLAG) != 0
+        && (dw_flags & CRYPT_OID_INFO_PUBKEY_ENCRYPT_KEY_FLAG) == 0;
+
+    let (alg_handle, blob_type_name, mut blob): (usize, &str, Vec<u8>) =
+        if is_rsa_spki_oid(oid.as_str()) {
+            let (mod_be, exp_be) = match parse_rsa_public_key_der_raw(key_bytes) {
+                Ok(v) => v,
+                Err(code) => {
+                    crate::teb::set_last_error(code);
+                    return FALSE;
+                }
+            };
+            let handle = if use_sign_only {
+                BCRYPT_RSA_SIGN_ALG_HANDLE
+            } else {
+                BCRYPT_RSA_ALG_HANDLE
+            };
+            (handle, "RSAPUBLICBLOB", build_cng_rsa_public_key_blob(mod_be, exp_be))
+        } else if oid == "1.2.840.10045.2.1" {
+            if key_bytes[0] != 0x04 {
+                crate::teb::set_last_error(NTE_BAD_ALGID);
+                return FALSE;
+            }
+            if spki.algorithm.parameters.cb_data == 0 {
+                crate::teb::set_last_error(CRYPT_E_ASN1_EOD);
+                return FALSE;
+            }
+            if spki.algorithm.parameters.pb_data.is_null() {
+                crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            let params = std::slice::from_raw_parts(
+                spki.algorithm.parameters.pb_data,
+                spki.algorithm.parameters.cb_data as usize,
+            );
+            let (oid_item, _) = match parse_der_item_expected_tag(params, 0x06) {
+                Ok(v) => v,
+                Err(code) => {
+                    crate::teb::set_last_error(code);
+                    return FALSE;
+                }
+            };
+            let curve_oid = wintrust::decode_oid_str(oid_item.val);
+            let (handle, magic, coord_len) = match (curve_oid.as_str(), use_encrypt_only) {
+                ("1.2.840.10045.3.1.7", false) => {
+                    (BCRYPT_ECDSA_P256_ALG_HANDLE, BCRYPT_ECDSA_PUBLIC_P256_MAGIC, 32usize)
+                }
+                ("1.2.840.10045.3.1.7", true) => {
+                    (BCRYPT_ECDH_P256_ALG_HANDLE, BCRYPT_ECDH_PUBLIC_P256_MAGIC, 32usize)
+                }
+                ("1.3.132.0.34", false) => {
+                    (BCRYPT_ECDSA_P384_ALG_HANDLE, BCRYPT_ECDSA_PUBLIC_P384_MAGIC, 48usize)
+                }
+                ("1.3.132.0.34", true) => {
+                    (BCRYPT_ECDH_P384_ALG_HANDLE, BCRYPT_ECDH_PUBLIC_P384_MAGIC, 48usize)
+                }
+                ("1.3.132.0.35", false) => {
+                    (BCRYPT_ECDSA_P521_ALG_HANDLE, BCRYPT_ECDSA_PUBLIC_P521_MAGIC, 66usize)
+                }
+                ("1.3.132.0.35", true) => {
+                    (BCRYPT_ECDH_P521_ALG_HANDLE, BCRYPT_ECDH_PUBLIC_P521_MAGIC, 66usize)
+                }
+                _ => {
+                    crate::teb::set_last_error(NTE_BAD_ALGID);
+                    return FALSE;
+                }
+            };
+            if key_bytes.len() != 1 + 2 * coord_len {
+                crate::teb::set_last_error(NTE_BAD_DATA);
+                return FALSE;
+            }
+            let mut ecc_blob = Vec::with_capacity(8 + 2 * coord_len);
+            ecc_blob.extend_from_slice(&magic.to_le_bytes());
+            ecc_blob.extend_from_slice(&(coord_len as u32).to_le_bytes());
+            ecc_blob.extend_from_slice(&key_bytes[1..]);
+            (handle, "ECCPUBLICBLOB", ecc_blob)
+        } else {
+            crate::teb::set_last_error(NTE_BAD_ALGID);
+            return FALSE;
+        };
+
+    let blob_type_w = crate::strings::to_wide_z(blob_type_name);
+    let mut tmp_key: *mut c_void = std::ptr::null_mut();
+    let status = crate::misc::bcrypt::BCryptImportKeyPair(
+        alg_handle as *mut c_void,
+        std::ptr::null_mut(),
+        blob_type_w.as_ptr(),
+        &mut tmp_key,
+        blob.as_mut_ptr(),
+        blob.len() as u32,
+        0,
+    );
+    if status != 0 {
+        let win_err = crate::ntdll::RtlNtStatusToDosError(status);
+        crate::teb::set_last_error(win_err);
+        return FALSE;
+    }
+    std::ptr::write_unaligned(ph_key, tmp_key);
+    TRUE
 }
 
 // ---------------------------------------------------------------------------

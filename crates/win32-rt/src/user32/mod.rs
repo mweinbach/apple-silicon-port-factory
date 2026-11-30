@@ -385,6 +385,7 @@ pub mod ws {
     pub const MAXIMIZE: u32 = 0x0100_0000;
     pub const CAPTION: u32 = 0x00C0_0000;
     pub const BORDER: u32 = 0x0080_0000;
+    pub const DLGFRAME: u32 = 0x0040_0000;
     pub const VSCROLL: u32 = 0x0020_0000;
     pub const HSCROLL: u32 = 0x0010_0000;
     pub const SYSMENU: u32 = 0x0008_0000;
@@ -393,14 +394,19 @@ pub mod ws {
     pub const MAXIMIZEBOX: u32 = 0x0001_0000;
     pub const GROUP: u32 = 0x0002_0000;
     pub const TABSTOP: u32 = 0x0001_0000;
+    pub const EX_DLGMODALFRAME: u32 = 0x0000_0001;
     pub const EX_TOPMOST: u32 = 0x0000_0008;
     pub const EX_TOOLWINDOW: u32 = 0x0000_0080;
+    pub const EX_CLIENTEDGE: u32 = 0x0000_0200;
+    pub const EX_STATICEDGE: u32 = 0x0002_0000;
     pub const EX_NOACTIVATE: u32 = 0x0800_0000;
 }
 
 /// Errors used by user32.
 pub mod e {
     pub const INVALID_DATA: u32 = 13;
+    pub const NOACCESS: u32 = 998;
+    pub const INVALID_FLAGS: u32 = 1004;
     pub const INVALID_WINDOW_HANDLE: u32 = 1400;
     pub const CANNOT_FIND_WND_CLASS: u32 = 1407;
     pub const CLASS_ALREADY_EXISTS: u32 = 1410;

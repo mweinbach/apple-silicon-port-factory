@@ -37,10 +37,23 @@ pub struct ValueCap {
     pub link_usage: u16,
     pub link_usage_page: u16,
     pub is_range: bool,
+    pub is_string_range: bool,
+    pub is_designator_range: bool,
     pub is_absolute: bool,
     pub has_null: bool,
+    pub is_array: bool,
     pub bit_size: u16,
     pub report_count: u16,
+    /// Byte offset inside the Windows report buffer (byte 0 is the report ID).
+    pub start_byte: u16,
+    /// Bit offset (0..7) inside `report[start_byte]`.
+    pub start_bit: u8,
+    /// Total bits occupied by this cap in the report (`bit_size * report_count`).
+    pub total_bits: u32,
+    /// For `is_array` button caps: 1-based selector index corresponding to `usage_min`.
+    pub array_index_min: u32,
+    /// For `is_array` button caps: 1-based selector index corresponding to `usage_max`.
+    pub array_index_max: u32,
     pub units_exp: u32,
     pub units: u32,
     pub logical_min: i32,
@@ -66,6 +79,9 @@ pub struct LinkNode {
     pub usage: u16,
     pub usage_page: u16,
     pub parent: u16,
+    pub number_of_children: u16,
+    pub next_sibling: u16,
+    pub first_child: u16,
     pub collection_type: u8,
 }
 
@@ -110,9 +126,11 @@ struct Locals {
     string_index: u16,
     string_min: u16,
     string_max: u16,
+    string_is_range: bool,
     designator_index: u16,
     designator_min: u16,
     designator_max: u16,
+    designator_is_range: bool,
 }
 
 fn sext(v: u32, size: usize) -> i32 {
@@ -185,13 +203,35 @@ pub fn parse(desc: &[u8]) -> Result<Caps, String> {
                                 seen_tlc = true;
                                 caps.usage = usage;
                                 caps.usage_page = page;
-                                caps.link_nodes.push(LinkNode { usage, usage_page: page, parent: 0, collection_type: v as u8 });
+                                caps.link_nodes.push(LinkNode {
+                                    usage,
+                                    usage_page: page,
+                                    parent: 0,
+                                    number_of_children: 0,
+                                    next_sibling: 0,
+                                    first_child: 0,
+                                    collection_type: v as u8,
+                                });
                             }
                             coll.push(0);
                         } else {
+                            // Link parent/child/sibling pointers matching Wine 11.23
+                            // dlls/hidparse.sys/main.c build_preparsed_data (LGPL-2.1-or-later).
                             let parent = *coll.last().unwrap();
-                            caps.link_nodes.push(LinkNode { usage, usage_page: page, parent, collection_type: v as u8 });
-                            coll.push((caps.link_nodes.len() - 1) as u16);
+                            let idx = caps.link_nodes.len() as u16;
+                            let prev_first = caps.link_nodes[parent as usize].first_child;
+                            caps.link_nodes[parent as usize].first_child = idx;
+                            caps.link_nodes[parent as usize].number_of_children += 1;
+                            caps.link_nodes.push(LinkNode {
+                                usage,
+                                usage_page: page,
+                                parent,
+                                number_of_children: 0,
+                                next_sibling: prev_first,
+                                first_child: 0,
+                                collection_type: v as u8,
+                            });
+                            coll.push(idx);
                         }
                         l = Locals::default();
                     }
@@ -242,12 +282,34 @@ pub fn parse(desc: &[u8]) -> Result<Caps, String> {
                     0x0 => l.usages.push(split(v)),
                     0x1 => l.usage_min = Some(split(v)),
                     0x2 => l.usage_max = Some(split(v)),
-                    0x3 => l.designator_index = v as u16,
-                    0x4 => l.designator_min = v as u16,
-                    0x5 => l.designator_max = v as u16,
-                    0x7 => l.string_index = v as u16,
-                    0x8 => l.string_min = v as u16,
-                    0x9 => l.string_max = v as u16,
+                    0x3 => {
+                        l.designator_index = v as u16;
+                        l.designator_min = v as u16;
+                        l.designator_max = v as u16;
+                        l.designator_is_range = false;
+                    }
+                    0x4 => {
+                        l.designator_min = v as u16;
+                        l.designator_is_range = true;
+                    }
+                    0x5 => {
+                        l.designator_max = v as u16;
+                        l.designator_is_range = true;
+                    }
+                    0x7 => {
+                        l.string_index = v as u16;
+                        l.string_min = v as u16;
+                        l.string_max = v as u16;
+                        l.string_is_range = false;
+                    }
+                    0x8 => {
+                        l.string_min = v as u16;
+                        l.string_is_range = true;
+                    }
+                    0x9 => {
+                        l.string_max = v as u16;
+                        l.string_is_range = true;
+                    }
                     _ => {}
                 }
             }
@@ -265,6 +327,8 @@ pub fn parse(desc: &[u8]) -> Result<Caps, String> {
     Ok(caps)
 }
 
+/// Process one HID Main item (Input/Output/Feature) and populate bit offsets + caps.
+/// Based on Wine 11.23 dlls/hidparse.sys/main.c `parse_new_value_caps` (LGPL-2.1-or-later).
 fn main_item(
     caps: &mut Caps,
     g: &Globals,
@@ -275,7 +339,9 @@ fn main_item(
     flags: u32,
 ) {
     let total = g.report_size.saturating_mul(g.report_count);
-    *bits.entry((t, g.report_id)).or_insert(0) += total;
+    let entry = bits.entry((t, g.report_id)).or_insert(0);
+    let start_payload_bit = *entry;
+    *entry = start_payload_bit.saturating_add(total);
     let is_const = flags & 0x01 != 0;
     let is_array = flags & 0x02 == 0;
     let has_usages = !l.usages.is_empty() || (l.usage_min.is_some() && l.usage_max.is_some());
@@ -290,6 +356,8 @@ fn main_item(
     if g.logical_min >= 0 && lmax < 0 {
         lmax = g.logical_max_raw.0 as i32;
     }
+    // Windows reports always begin with a 1-byte report ID (bit 0..7); payload starts at bit 8.
+    let mut cur_bit = 8u32.saturating_add(start_payload_bit);
     let base = ValueCap {
         usage_page: g.usage_page,
         report_id: g.report_id,
@@ -298,20 +366,28 @@ fn main_item(
         link_usage: node.usage,
         link_usage_page: node.usage_page,
         is_range: false,
+        is_string_range: l.string_is_range,
+        is_designator_range: l.designator_is_range,
         is_absolute: flags & 0x04 == 0,
         has_null: flags & 0x40 != 0,
+        is_array,
         bit_size: g.report_size as u16,
         report_count: g.report_count as u16,
+        start_byte: (cur_bit / 8) as u16,
+        start_bit: (cur_bit % 8) as u8,
+        total_bits: total,
+        array_index_min: 0,
+        array_index_max: 0,
         units_exp: g.unit_exp,
         units: g.unit,
         logical_min: g.logical_min,
         logical_max: lmax,
         physical_min: g.physical_min,
         physical_max: g.physical_max,
-        string_min: l.string_index,
-        string_max: l.string_index,
-        designator_min: l.designator_index,
-        designator_max: l.designator_index,
+        string_min: if l.string_is_range { l.string_min } else { l.string_index },
+        string_max: if l.string_is_range { l.string_max } else { l.string_index },
+        designator_min: if l.designator_is_range { l.designator_min } else { l.designator_index },
+        designator_max: if l.designator_is_range { l.designator_max } else { l.designator_index },
         ..Default::default()
     };
     let page_of = |p: u16| if p == 0 { g.usage_page } else { p };
@@ -322,19 +398,21 @@ fn main_item(
         c.usage_page = page_of(min.0);
         c.usage_min = min.1;
         c.usage_max = max.1.max(min.1);
-        c.string_min = l.string_min;
-        c.string_max = l.string_max;
-        c.designator_min = l.designator_min;
-        c.designator_max = l.designator_max;
+        if is_array {
+            c.array_index_min = 1;
+            c.array_index_max = 1 + (c.usage_max - c.usage_min) as u32;
+        }
         out.push(c);
     } else if l.usages.is_empty() {
         out.push(base.clone());
-    } else if is_button {
-        for &(p, u) in &l.usages {
+    } else if is_button && is_array {
+        for (k, &(p, u)) in l.usages.iter().enumerate() {
             let mut c = base.clone();
             c.usage_page = page_of(p);
             c.usage_min = u;
             c.usage_max = u;
+            c.array_index_min = (k + 1) as u32;
+            c.array_index_max = (k + 1) as u32;
             out.push(c);
         }
     } else {
@@ -345,19 +423,41 @@ fn main_item(
             c.usage_min = u;
             c.usage_max = u;
             c.report_count = if k + 1 == n { (g.report_count as usize - (n - 1)) as u16 } else { 1 };
+            c.start_byte = (cur_bit / 8) as u16;
+            c.start_bit = (cur_bit % 8) as u8;
+            c.total_bits = (c.report_count as u32).saturating_mul(g.report_size);
+            cur_bit = cur_bit.saturating_add(c.total_bits);
             out.push(c);
         }
     }
     for mut c in out {
-        let n_idx = if c.is_range { c.usage_max - c.usage_min + 1 } else { 1 };
-        c.data_index_min = caps.data_indices[t];
-        c.data_index_max = caps.data_indices[t] + n_idx - 1;
-        caps.data_indices[t] += n_idx;
+        let span = if c.is_range { (c.usage_max - c.usage_min) as u32 } else { 0 };
+        let start = caps.data_indices[t];
+        c.data_index_min = start;
+        c.data_index_max = (start as u32).saturating_add(span).min(u16::MAX as u32) as u16;
+        caps.data_indices[t] = (start as u32).saturating_add(span + 1).min(u16::MAX as u32) as u16;
         if is_button {
             caps.buttons[t].push(c);
         } else {
             caps.values[t].push(c);
         }
+    }
+}
+
+impl LinkNode {
+    /// Win64 `HIDP_LINK_COLLECTION_NODE` (24 bytes).
+    pub fn to_hidp_link_collection_node(&self) -> [u8; 24] {
+        let mut o = [0u8; 24];
+        o[0..2].copy_from_slice(&self.usage.to_le_bytes());
+        o[2..4].copy_from_slice(&self.usage_page.to_le_bytes());
+        o[4..6].copy_from_slice(&self.parent.to_le_bytes());
+        o[6..8].copy_from_slice(&self.number_of_children.to_le_bytes());
+        o[8..10].copy_from_slice(&self.next_sibling.to_le_bytes());
+        o[10..12].copy_from_slice(&self.first_child.to_le_bytes());
+        let bitfield = self.collection_type as u32;
+        o[12..16].copy_from_slice(&bitfield.to_le_bytes());
+        // Bytes 16..24: PVOID UserContext (0).
+        o
     }
 }
 
@@ -389,7 +489,8 @@ impl ValueCap {
         self.write_common(&mut o);
         o[16] = self.has_null as u8;
         o[18..20].copy_from_slice(&self.bit_size.to_le_bytes());
-        o[20..22].copy_from_slice(&self.report_count.to_le_bytes());
+        let rc = if self.is_range { 1 } else { self.report_count };
+        o[20..22].copy_from_slice(&rc.to_le_bytes());
         o[32..36].copy_from_slice(&self.units_exp.to_le_bytes());
         o[36..40].copy_from_slice(&self.units.to_le_bytes());
         o[40..44].copy_from_slice(&self.logical_min.to_le_bytes());
@@ -417,27 +518,28 @@ impl ValueCap {
         o[8..10].copy_from_slice(&self.link_usage.to_le_bytes());
         o[10..12].copy_from_slice(&self.link_usage_page.to_le_bytes());
         o[12] = self.is_range as u8;
-        o[13] = (self.string_min != self.string_max) as u8;
-        o[14] = (self.designator_min != self.designator_max) as u8;
+        o[13] = self.is_string_range as u8;
+        o[14] = self.is_designator_range as u8;
         o[15] = self.is_absolute as u8;
     }
 
     fn write_union(&self, o: &mut [u8; 72]) {
         let w = |o: &mut [u8; 72], k: usize, v: u16| o[56 + 2 * k..58 + 2 * k].copy_from_slice(&v.to_le_bytes());
+        w(o, 0, self.usage_min);
         if self.is_range {
-            w(o, 0, self.usage_min);
             w(o, 1, self.usage_max);
-            w(o, 2, self.string_min);
-            w(o, 3, self.string_max);
-            w(o, 4, self.designator_min);
-            w(o, 5, self.designator_max);
             w(o, 6, self.data_index_min);
             w(o, 7, self.data_index_max);
         } else {
-            w(o, 0, self.usage_min);
-            w(o, 2, self.string_min);
-            w(o, 4, self.designator_min);
             w(o, 6, self.data_index_min);
+        }
+        w(o, 2, self.string_min);
+        if self.is_string_range {
+            w(o, 3, self.string_max);
+        }
+        w(o, 4, self.designator_min);
+        if self.is_designator_range {
+            w(o, 5, self.designator_max);
         }
     }
 }

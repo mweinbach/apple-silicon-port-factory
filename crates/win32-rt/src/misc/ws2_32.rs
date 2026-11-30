@@ -58,6 +58,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (1142, "getsockopt"),
 ];
 
+const WSA_NOT_ENOUGH_MEMORY: u32 = 8;
 const WSA_OPERATION_ABORTED: u32 = 995;
 const WSA_IO_INCOMPLETE: u32 = 996;
 const WSA_IO_PENDING: u32 = 997;
@@ -76,6 +77,7 @@ const WSAEMSGSIZE: u32 = 10040;
 const WSAEPROTOTYPE: u32 = 10041;
 const WSAENOPROTOOPT: u32 = 10042;
 const WSAEPROTONOSUPPORT: u32 = 10043;
+const WSAESOCKTNOSUPPORT: u32 = 10044;
 const WSAEOPNOTSUPP: u32 = 10045;
 const WSAEAFNOSUPPORT: u32 = 10047;
 const WSAEADDRINUSE: u32 = 10048;
@@ -94,7 +96,10 @@ const WSAEHOSTDOWN: u32 = 10064;
 const WSAEHOSTUNREACH: u32 = 10065;
 const WSAVERNOTSUPPORTED: u32 = 10092;
 const WSANOTINITIALISED: u32 = 10093;
+const WSATYPE_NOT_FOUND: u32 = 10109;
 const WSAHOST_NOT_FOUND: u32 = 11001;
+const WSATRY_AGAIN: u32 = 11002;
+const WSANO_RECOVERY: u32 = 11003;
 const WSANO_DATA: u32 = 11004;
 
 const AF_UNSPEC: u16 = 0;
@@ -128,6 +133,12 @@ struct SocketMeta {
     /// UDP sockets remain unconnected on Darwin and continue receiving multicast datagrams
     /// whose source IP is a sender's unicast address rather than the group address.
     mcast_dest: Option<(libc::sockaddr_storage, libc::socklen_t)>,
+    /// Per-socket control-message reception state (Wine 11.23 server/sock.c, LGPL-2.1-or-later).
+    /// Darwin delivers IPv4 ECN via `IP_RECVTOS` and IPv6 ECN via `IPV6_RECVTCLASS`, so we track
+    /// `IP_RECVTOS` / `IPV6_RECVTCLASS` separately from `IP_RECVECN` / `IPV6_RECVECN`.
+    recv_tos: bool,
+    recv_tclass: bool,
+    recv_ecn: bool,
 }
 
 static STARTUPS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
@@ -363,6 +374,9 @@ fn register_fd_with_mode(
             guest_nonblocking,
             handle_flags: crate::handles::HANDLE_FLAG_INHERIT,
             mcast_dest: None,
+            recv_tos: false,
+            recv_tclass: false,
+            recv_ecn: false,
         },
     );
     register_external_io_handle(h as HANDLE);
@@ -480,14 +494,31 @@ pub unsafe extern "win64" fn WSAStartup(ver: u16, data: *mut u8) -> i32 {
     }
     std::ptr::write_bytes(data, 0, 408);
     let (major, minor) = (ver & 0xFF, ver >> 8);
-    let negotiated: u16 = if major > 2 || (major == 2 && minor >= 2) { 0x0202 } else { ver };
+    let negotiated: u16 = match major {
+        0 => 0x0202,
+        1 => {
+            if minor == 0 {
+                0x0001
+            } else {
+                0x0101
+            }
+        }
+        2 => {
+            if minor >= 2 {
+                0x0202
+            } else {
+                ver
+            }
+        }
+        _ => 0x0202,
+    };
     (data as *mut u16).write_unaligned(negotiated);
     (data.add(2) as *mut u16).write_unaligned(0x0202);
     let desc = b"WinSock 2.0";
     std::ptr::copy_nonoverlapping(desc.as_ptr(), data.add(16), desc.len());
     let status = b"Running";
     std::ptr::copy_nonoverlapping(status.as_ptr(), data.add(273), status.len());
-    if major < 1 || (major == 1 && minor < 1) {
+    if major == 0 {
         return WSAVERNOTSUPPORTED as i32;
     }
     STARTUPS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -588,11 +619,131 @@ pub unsafe extern "win64" fn inet_ntoa(addr: u32) -> *mut u8 {
     })
 }
 
-pub unsafe extern "win64" fn inet_pton(family: i32, s: *const u8, dst: *mut u8) -> i32 {
-    if s.is_null() || dst.is_null() {
-        return err(WSAEFAULT, SOCKET_ERROR);
+/// Parse a Win32 port suffix (decimal or `0x` hex, 0..=65535).
+fn parse_wsa_port(s: &str) -> Option<u16> {
+    if s.is_empty() {
+        return None;
     }
-    let text = crate::strings::from_ansi(s);
+    let val = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()?
+    } else if s.starts_with('0') && s.len() > 1 {
+        if !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        u32::from_str_radix(s, 8).ok()?
+    } else {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok()?
+    };
+    u16::try_from(val).ok()
+}
+
+/// Parse a BSD / Windows IPv4 component (decimal, `0x` hex, or leading-0 octal).
+fn parse_ipv4_part(s: &str) -> Option<u32> {
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()
+    } else if s.starts_with('0') && s.len() > 1 {
+        if !s.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return None;
+        }
+        u32::from_str_radix(s, 8).ok()
+    } else {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u32>().ok()
+    }
+}
+
+/// Parse IPv4 address with optional `:port` (including Windows/BSD shorthand like `127.1`, `0x7f000001`).
+/// Based on Wine 11.23 dlls/ws2_32/protocol.c / ntdll `RtlIpv4StringToAddressExW` (LGPL-2.1-or-later).
+fn parse_wsa_ipv4(text: &str) -> Option<(Ipv4Addr, u16)> {
+    let (addr_str, port) = match text.rsplit_once(':') {
+        Some((a, p)) => (a, parse_wsa_port(p)?),
+        None => (text, 0u16),
+    };
+    if let Ok(ip) = addr_str.parse::<Ipv4Addr>() {
+        return Some((ip, port));
+    }
+    let parts: Vec<&str> = addr_str.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut nums = [0u32; 4];
+    for (i, part) in parts.iter().enumerate() {
+        nums[i] = parse_ipv4_part(part)?;
+    }
+    let addr = match parts.len() {
+        1 => Ipv4Addr::from(nums[0]),
+        2 => {
+            if nums[0] > 0xFF || nums[1] > 0x00FF_FFFF {
+                return None;
+            }
+            Ipv4Addr::from((nums[0] << 24) | nums[1])
+        }
+        3 => {
+            if nums[0] > 0xFF || nums[1] > 0xFF || nums[2] > 0xFFFF {
+                return None;
+            }
+            Ipv4Addr::from((nums[0] << 24) | (nums[1] << 16) | nums[2])
+        }
+        4 => {
+            if nums.iter().any(|&v| v > 0xFF) {
+                return None;
+            }
+            Ipv4Addr::new(nums[0] as u8, nums[1] as u8, nums[2] as u8, nums[3] as u8)
+        }
+        _ => return None,
+    };
+    Some((addr, port))
+}
+
+/// Parse IPv6 address with optional `[...]:port` and `%scope_id`.
+/// Based on Wine 11.23 dlls/ws2_32/protocol.c / ntdll `RtlIpv6StringToAddressExW` (LGPL-2.1-or-later).
+fn parse_wsa_ipv6(text: &str) -> Option<(Ipv6Addr, u16, u32)> {
+    let (host_and_scope, port) = if let Some(rest) = text.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inside = &rest[..end];
+        let after = &rest[end + 1..];
+        let port = if after.is_empty() {
+            0
+        } else if let Some(p) = after.strip_prefix(':') {
+            parse_wsa_port(p)?
+        } else {
+            return None;
+        };
+        (inside, port)
+    } else {
+        (text, 0)
+    };
+    let (ip_str, scope) = match host_and_scope.split_once('%') {
+        Some((a, s)) => {
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (a, s.parse::<u32>().ok()?)
+        }
+        None => (host_and_scope, 0),
+    };
+    let ip = ip_str.parse::<Ipv6Addr>().ok()?;
+    Some((ip, port, scope))
+}
+
+unsafe fn inet_pton_str(family: i32, text: &str, dst: *mut u8) -> i32 {
+    if text.bytes().any(|b| b.is_ascii_whitespace()) {
+        return 0;
+    }
     match family as u16 {
         AF_INET => match text.parse::<Ipv4Addr>() {
             Ok(a) => {
@@ -612,14 +763,46 @@ pub unsafe extern "win64" fn inet_pton(family: i32, s: *const u8, dst: *mut u8) 
     }
 }
 
+pub unsafe extern "win64" fn inet_pton(family: i32, s: *const u8, dst: *mut u8) -> i32 {
+    if s.is_null() || dst.is_null() {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    }
+    let text = crate::strings::from_ansi(s);
+    inet_pton_str(family, &text, dst)
+}
+
+/// Based on Wine 11.23 dlls/ws2_32/protocol.c `InetPtonW` (LGPL-2.1-or-later).
+pub unsafe extern "win64" fn InetPtonW(family: i32, s: *const u16, dst: *mut u8) -> i32 {
+    if s.is_null() || dst.is_null() {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    }
+    let text = crate::strings::from_wide(s);
+    inet_pton_str(family, &text, dst)
+}
+
+unsafe fn inet_ntop_string(family: i32, src: *const u8) -> Result<String, u32> {
+    match family as u16 {
+        AF_INET => {
+            let mut b = [0u8; 4];
+            std::ptr::copy_nonoverlapping(src, b.as_mut_ptr(), 4);
+            Ok(Ipv4Addr::from(b).to_string())
+        }
+        AF_INET6 => {
+            let mut b = [0u8; 16];
+            std::ptr::copy_nonoverlapping(src, b.as_mut_ptr(), 16);
+            Ok(Ipv6Addr::from(b).to_string())
+        }
+        _ => Err(WSAEAFNOSUPPORT),
+    }
+}
+
 pub unsafe extern "win64" fn inet_ntop(family: i32, src: *const u8, dst: *mut u8, size: usize) -> *const u8 {
     if src.is_null() || dst.is_null() {
         return err(WSAEFAULT, std::ptr::null());
     }
-    let s = match family as u16 {
-        AF_INET => Ipv4Addr::from(*(src as *const [u8; 4])).to_string(),
-        AF_INET6 => Ipv6Addr::from(*(src as *const [u8; 16])).to_string(),
-        _ => return err(WSAEAFNOSUPPORT, std::ptr::null()),
+    let s = match inet_ntop_string(family, src) {
+        Ok(s) => s,
+        Err(e) => return err(e, std::ptr::null()),
     };
     if s.len() + 1 > size {
         return err(WSAEINVAL, std::ptr::null());
@@ -629,7 +812,24 @@ pub unsafe extern "win64" fn inet_ntop(family: i32, src: *const u8, dst: *mut u8
     dst
 }
 
-/// sockaddr -> "a.b.c.d[:port]" / "[v6]:port".
+/// Based on Wine 11.23 dlls/ws2_32/protocol.c `InetNtopW` (LGPL-2.1-or-later).
+pub unsafe extern "win64" fn InetNtopW(family: i32, src: *const u8, dst: *mut u16, size: usize) -> *const u16 {
+    if src.is_null() || dst.is_null() {
+        return err(WSAEFAULT, std::ptr::null());
+    }
+    let s = match inet_ntop_string(family, src) {
+        Ok(s) => s,
+        Err(e) => return err(e, std::ptr::null()),
+    };
+    let w = crate::strings::to_wide_z(&s);
+    if w.len() > size {
+        return err(WSAEINVAL, std::ptr::null());
+    }
+    std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, dst as *mut u8, w.len() * 2);
+    dst
+}
+
+/// sockaddr -> "a.b.c.d[:port]" / "[v6[%scope]]:port".
 unsafe fn sockaddr_to_string(sa: *const u8, len: u32) -> Option<String> {
     if sa.is_null() || len < 2 {
         return None;
@@ -679,14 +879,13 @@ pub unsafe extern "win64" fn WSAStringToAddressW(s: *const u16, family: i32, _pr
     let text = crate::strings::from_wide(s);
     match family as u16 {
         AF_INET => {
+            let Some((ip, port)) = parse_wsa_ipv4(&text) else {
+                return err(WSAEINVAL, SOCKET_ERROR);
+            };
             if len.read_unaligned() < 16 {
                 len.write_unaligned(16);
                 return err(WSAEFAULT, SOCKET_ERROR);
             }
-            let parsed = text.parse::<std::net::SocketAddrV4>().ok().map(|a| (*a.ip(), a.port())).or_else(|| text.parse::<Ipv4Addr>().ok().map(|a| (a, 0)));
-            let Some((ip, port)) = parsed else {
-                return err(WSAEINVAL, SOCKET_ERROR);
-            };
             std::ptr::write_bytes(sa, 0, 16);
             (sa as *mut u16).write_unaligned(AF_INET);
             (sa.add(2) as *mut u16).write_unaligned(port.to_be());
@@ -695,18 +894,13 @@ pub unsafe extern "win64" fn WSAStringToAddressW(s: *const u16, family: i32, _pr
             0
         }
         AF_INET6 => {
+            let Some((ip, port, scope)) = parse_wsa_ipv6(&text) else {
+                return err(WSAEINVAL, SOCKET_ERROR);
+            };
             if len.read_unaligned() < 28 {
                 len.write_unaligned(28);
                 return err(WSAEFAULT, SOCKET_ERROR);
             }
-            let parsed = text
-                .parse::<std::net::SocketAddrV6>()
-                .ok()
-                .map(|a| (*a.ip(), a.port(), a.scope_id()))
-                .or_else(|| text.parse::<Ipv6Addr>().ok().map(|a| (a, 0, 0)));
-            let Some((ip, port, scope)) = parsed else {
-                return err(WSAEINVAL, SOCKET_ERROR);
-            };
             std::ptr::write_bytes(sa, 0, 28);
             (sa as *mut u16).write_unaligned(AF_INET6);
             (sa.add(2) as *mut u16).write_unaligned(port.to_be());
@@ -756,9 +950,25 @@ unsafe fn build_win_addrinfo(
     hints: *const c_void,
     wide: bool,
 ) -> Result<*mut WinAddrInfo, u32> {
+    let empty_node = matches!(node.as_deref(), Some(""));
     let c_node = match node {
         Some(s) if !s.is_empty() => Some(CString::new(s).map_err(|_| WSAEINVAL)?),
-        _ => None,
+        Some(_) => {
+            // On Windows, a non-NULL empty node name ("") resolves the local host's
+            // registered addresses rather than failing with WSAHOST_NOT_FOUND.
+            let mut host_buf = [0u8; 256];
+            if libc::gethostname(host_buf.as_mut_ptr() as *mut libc::c_char, host_buf.len()) == 0 {
+                let n = host_buf.iter().position(|&b| b == 0).unwrap_or(host_buf.len());
+                if n > 0 {
+                    CString::new(&host_buf[..n]).ok()
+                } else {
+                    Some(CString::new("localhost").unwrap())
+                }
+            } else {
+                Some(CString::new("localhost").unwrap())
+            }
+        }
+        None => None,
     };
     let c_svc = match service {
         Some(s) if !s.is_empty() => Some(CString::new(s).map_err(|_| WSAEINVAL)?),
@@ -796,12 +1006,22 @@ unsafe fn build_win_addrinfo(
         c_svc.as_deref().and_then(|c| c.to_str().ok()),
     );
     let mut raw: *mut libc::addrinfo = std::ptr::null_mut();
-    let rc = libc::getaddrinfo(
+    let mut rc = libc::getaddrinfo(
         c_node.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         c_svc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
         hints_ptr,
         &mut raw,
     );
+    if rc != 0 && empty_node {
+        // Fallback to loopback if local hostname is not resolvable in DNS/mDNS.
+        let fallback = CString::new("localhost").unwrap();
+        rc = libc::getaddrinfo(
+            fallback.as_ptr(),
+            c_svc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+            hints_ptr,
+            &mut raw,
+        );
+    }
     let elapsed_ms = t0.elapsed().as_millis();
     if elapsed_ms >= 1000 {
         log::warn!(
@@ -819,8 +1039,12 @@ unsafe fn build_win_addrinfo(
     if rc != 0 {
         return Err(match rc {
             libc::EAI_FAMILY => WSAEAFNOSUPPORT,
-            libc::EAI_SOCKTYPE => WSAEPROTOTYPE,
+            libc::EAI_SOCKTYPE => WSAESOCKTNOSUPPORT,
+            libc::EAI_SERVICE => WSATYPE_NOT_FOUND,
             libc::EAI_BADFLAGS => WSAEINVAL,
+            libc::EAI_AGAIN => WSATRY_AGAIN,
+            libc::EAI_FAIL => WSANO_RECOVERY,
+            libc::EAI_MEMORY => WSA_NOT_ENOUGH_MEMORY,
             _ => WSAHOST_NOT_FOUND,
         });
     }
@@ -857,7 +1081,7 @@ unsafe fn build_win_addrinfo(
                 std::ptr::write_unaligned(
                     node_mem,
                     WinAddrInfo {
-                        ai_flags: ai.ai_flags,
+                        ai_flags: 0,
                         ai_family: win_af as i32,
                         ai_socktype: ai.ai_socktype,
                         ai_protocol: ai.ai_protocol,
@@ -900,12 +1124,13 @@ pub unsafe extern "win64" fn getaddrinfo(node: *const u8, service: *const u8, hi
     if res.is_null() {
         return err(WSAEFAULT, WSAEFAULT as i32);
     }
-    *res = std::ptr::null_mut();
+    std::ptr::write_unaligned(res, std::ptr::null_mut());
     let n = crate::strings::from_ansi_opt(node);
     let s = crate::strings::from_ansi_opt(service);
     match build_win_addrinfo(n, s, hints, false) {
         Ok(list) => {
-            *res = list as *mut c_void;
+            std::ptr::write_unaligned(res, list as *mut c_void);
+            crate::teb::set_last_error(0);
             0
         }
         Err(e) => err(e, e as i32),
@@ -916,12 +1141,13 @@ pub unsafe extern "win64" fn GetAddrInfoW(node: *const u16, service: *const u16,
     if res.is_null() {
         return err(WSAEFAULT, WSAEFAULT as i32);
     }
-    *res = std::ptr::null_mut();
+    std::ptr::write_unaligned(res, std::ptr::null_mut());
     let n = (!node.is_null()).then(|| crate::strings::from_wide(node));
     let s = (!service.is_null()).then(|| crate::strings::from_wide(service));
     match build_win_addrinfo(n, s, hints, true) {
         Ok(list) => {
-            *res = list as *mut c_void;
+            std::ptr::write_unaligned(res, list as *mut c_void);
+            crate::teb::set_last_error(0);
             0
         }
         Err(e) => err(e, e as i32),
@@ -950,8 +1176,14 @@ pub unsafe extern "win64" fn getnameinfo(
         Err(e) => return err(e, e as i32),
     };
     let mut pflags = 0i32;
+    if (flags & 0x01) != 0 {
+        pflags |= libc::NI_NOFQDN;
+    }
     if (flags & 0x02) != 0 {
         pflags |= libc::NI_NUMERICHOST;
+    }
+    if (flags & 0x04) != 0 {
+        pflags |= libc::NI_NAMEREQD;
     }
     if (flags & 0x08) != 0 {
         pflags |= libc::NI_NUMERICSERV;
@@ -969,9 +1201,19 @@ pub unsafe extern "win64" fn getnameinfo(
         pflags,
     );
     if rc == 0 {
+        crate::teb::set_last_error(0);
         0
     } else {
-        err(WSAHOST_NOT_FOUND, WSAHOST_NOT_FOUND as i32)
+        let wsa = match rc {
+            libc::EAI_OVERFLOW => WSAEFAULT,
+            libc::EAI_FAMILY => WSAEAFNOSUPPORT,
+            libc::EAI_BADFLAGS => WSAEINVAL,
+            libc::EAI_AGAIN => WSATRY_AGAIN,
+            libc::EAI_FAIL => WSANO_RECOVERY,
+            libc::EAI_MEMORY => WSA_NOT_ENOUGH_MEMORY,
+            _ => WSAHOST_NOT_FOUND,
+        };
+        err(wsa, wsa as i32)
     }
 }
 
@@ -998,20 +1240,23 @@ pub unsafe extern "win64" fn GetNameInfoW(
     if rc != 0 {
         return rc;
     }
-    if !host.is_null() && hostlen > 0 {
+    if !host.is_null() {
         let s = crate::strings::from_ansi(hbuf.as_ptr());
         let w = crate::strings::to_wide_z(&s);
-        let n = w.len().min(hostlen as usize);
-        std::ptr::copy_nonoverlapping(w.as_ptr(), host, n);
-        *host.add(n - 1) = 0;
+        if (hostlen as usize) < w.len() {
+            return err(WSAEFAULT, WSAEFAULT as i32);
+        }
+        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, host as *mut u8, w.len() * 2);
     }
-    if !serv.is_null() && servlen > 0 {
+    if !serv.is_null() {
         let s = crate::strings::from_ansi(sbuf.as_ptr());
         let w = crate::strings::to_wide_z(&s);
-        let n = w.len().min(servlen as usize);
-        std::ptr::copy_nonoverlapping(w.as_ptr(), serv, n);
-        *serv.add(n - 1) = 0;
+        if (servlen as usize) < w.len() {
+            return err(WSAEFAULT, WSAEFAULT as i32);
+        }
+        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, serv as *mut u8, w.len() * 2);
     }
+    crate::teb::set_last_error(0);
     0
 }
 
@@ -1629,14 +1874,87 @@ pub unsafe extern "win64" fn setsockopt(s: usize, level: i32, optname: i32, optv
     if optval.is_null() || optlen <= 0 {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
+    // Windows SO_DONTLINGER (~SO_LINGER = -129): logical inverse of SO_LINGER.l_onoff.
+    if level == 0xFFFF && (optname == !0x0080i32 || optname == 0xFF7F) {
+        let dont = if optlen >= 4 {
+            std::ptr::read_unaligned(optval as *const u32) != 0
+        } else {
+            std::ptr::read_unaligned(optval) != 0
+        };
+        let mut l = libc::linger { l_onoff: 0, l_linger: 0 };
+        let mut llen = std::mem::size_of::<libc::linger>() as libc::socklen_t;
+        let _ = libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &mut l as *mut libc::linger as *mut c_void,
+            &mut llen,
+        );
+        l.l_onoff = if dont { 0 } else { 1 };
+        if libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &l as *const libc::linger as *const c_void,
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        ) != 0
+        {
+            return err(last_errno_wsa(), SOCKET_ERROR);
+        }
+        return 0;
+    }
     // Windows SO_EXCLUSIVEADDRUSE (-5) / IP_DONTFRAGMENT (14) / IPV6_DONTFRAG (14)
     if (level == 0xFFFF && optname == -5) || (level == 0 && optname == 14) || (level == 41 && optname == 14) {
+        return 0;
+    }
+    // Windows IP_RECVTOS (40) / IP_RECVECN (50) and IPV6_RECVTCLASS (39) / IPV6_RECVECN (50).
+    // Based on Wine 11.23 server/sock.c & dlls/ntdll/unix/socket.c (LGPL-2.1-or-later).
+    if (level == 0 && (optname == 40 || optname == 50)) || (level == 41 && (optname == 39 || optname == 50)) {
+        let Some(meta) = lookup_meta(s) else {
+            return err(WSAENOTSOCK, SOCKET_ERROR);
+        };
+        if meta.sock_type != libc::SOCK_DGRAM && meta.sock_type != libc::SOCK_RAW {
+            return err(WSAEINVAL, SOCKET_ERROR);
+        }
+        if level == 41 && meta.family != libc::AF_INET6 {
+            return err(WSAEINVAL, SOCKET_ERROR);
+        }
+        let enable = if optlen >= 4 {
+            std::ptr::read_unaligned(optval as *const u32) != 0
+        } else {
+            std::ptr::read_unaligned(optval) != 0
+        };
+        let next_tos = if (level, optname) == (0, 40) { enable } else { meta.recv_tos };
+        let next_tclass = if (level, optname) == (41, 39) { enable } else { meta.recv_tclass };
+        let next_ecn = if optname == 50 { enable } else { meta.recv_ecn };
+        if level == 0 {
+            let v: libc::c_int = if next_tos || next_ecn { 1 } else { 0 };
+            if libc::setsockopt(fd, libc::IPPROTO_IP, libc::IP_RECVTOS, &v as *const _ as *const c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) != 0 {
+                return err(last_errno_wsa(), SOCKET_ERROR);
+            }
+        } else {
+            let v: libc::c_int = if next_tclass || next_ecn { 1 } else { 0 };
+            if libc::setsockopt(fd, libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, &v as *const _ as *const c_void, std::mem::size_of::<libc::c_int>() as libc::socklen_t) != 0 {
+                return err(last_errno_wsa(), SOCKET_ERROR);
+            }
+        }
+        if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
+            match (level, optname) {
+                (0, 40) => m.recv_tos = enable,
+                (41, 39) => m.recv_tclass = enable,
+                (_, 50) => m.recv_ecn = enable,
+                _ => {}
+            }
+        }
         return 0;
     }
     let Some((plevel, popt)) = map_sockopt(level, optname) else {
         return err(WSAENOPROTOOPT, SOCKET_ERROR);
     };
-    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) && optlen >= 4 {
+    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) {
+        if optlen < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
         let ms = std::ptr::read_unaligned(optval as *const u32);
         let tv = libc::timeval { tv_sec: (ms / 1000) as libc::time_t, tv_usec: ((ms % 1000) * 1000) as libc::suseconds_t };
         if libc::setsockopt(fd, plevel, popt, &tv as *const libc::timeval as *const c_void, std::mem::size_of::<libc::timeval>() as libc::socklen_t) != 0 {
@@ -1644,7 +1962,10 @@ pub unsafe extern "win64" fn setsockopt(s: usize, level: i32, optname: i32, optv
         }
         return 0;
     }
-    if plevel == libc::SOL_SOCKET && popt == libc::SO_LINGER && optlen >= 4 {
+    if plevel == libc::SOL_SOCKET && popt == libc::SO_LINGER {
+        if optlen < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
         let onoff = std::ptr::read_unaligned(optval as *const u16) as i32;
         let linger = std::ptr::read_unaligned(optval.add(2) as *const u16) as i32;
         let l = libc::linger { l_onoff: onoff, l_linger: linger };
@@ -1655,9 +1976,12 @@ pub unsafe extern "win64" fn setsockopt(s: usize, level: i32, optname: i32, optv
     }
     if plevel == libc::IPPROTO_IP
         && (popt == libc::IP_MULTICAST_TTL || popt == libc::IP_MULTICAST_LOOP)
-        && optlen >= 4
     {
-        let v = std::ptr::read_unaligned(optval as *const u32).min(u8::MAX as u32) as u8;
+        let v = if optlen >= 4 {
+            std::ptr::read_unaligned(optval as *const u32).min(u8::MAX as u32) as u8
+        } else {
+            std::ptr::read_unaligned(optval)
+        };
         if libc::setsockopt(fd, plevel, popt, &v as *const u8 as *const c_void, 1) != 0 {
             return err(last_errno_wsa(), SOCKET_ERROR);
         }
@@ -1676,11 +2000,89 @@ pub unsafe extern "win64" fn getsockopt(s: usize, level: i32, optname: i32, optv
     if optval.is_null() || optlen.is_null() {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
+    let avail = std::ptr::read_unaligned(optlen);
+    if avail <= 0 {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    }
+    // Windows SO_DONTLINGER (~SO_LINGER = -129): logical inverse of SO_LINGER.l_onoff.
+    if level == 0xFFFF && (optname == !0x0080i32 || optname == 0xFF7F) {
+        let mut l: libc::linger = std::mem::zeroed();
+        let mut llen = std::mem::size_of::<libc::linger>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            &mut l as *mut libc::linger as *mut c_void,
+            &mut llen,
+        ) != 0
+        {
+            return err(last_errno_wsa(), SOCKET_ERROR);
+        }
+        let dont = u32::from(l.l_onoff == 0);
+        if avail >= 4 {
+            std::ptr::write_unaligned(optval as *mut u32, dont);
+            std::ptr::write_unaligned(optlen, 4);
+        } else {
+            std::ptr::write_unaligned(optval, dont as u8);
+            std::ptr::write_unaligned(optlen, 1);
+        }
+        return 0;
+    }
+    // Windows IP_RECVTOS (40) / IP_RECVECN (50) and IPV6_RECVTCLASS (39) / IPV6_RECVECN (50).
+    // Based on Wine 11.23 server/sock.c (LGPL-2.1-or-later).
+    if (level == 0 && (optname == 40 || optname == 50)) || (level == 41 && (optname == 39 || optname == 50)) {
+        let Some(meta) = lookup_meta(s) else {
+            return err(WSAENOTSOCK, SOCKET_ERROR);
+        };
+        if meta.sock_type != libc::SOCK_DGRAM && meta.sock_type != libc::SOCK_RAW {
+            return err(WSAEINVAL, SOCKET_ERROR);
+        }
+        if level == 41 && meta.family != libc::AF_INET6 {
+            return err(WSAEINVAL, SOCKET_ERROR);
+        }
+        let val: u32 = match (level, optname) {
+            (0, 40) => u32::from(meta.recv_tos),
+            (41, 39) => u32::from(meta.recv_tclass),
+            (_, 50) => u32::from(meta.recv_ecn),
+            _ => 0,
+        };
+        if avail >= 4 {
+            std::ptr::write_unaligned(optval as *mut u32, val);
+            std::ptr::write_unaligned(optlen, 4);
+        } else {
+            std::ptr::write_unaligned(optval, val as u8);
+            std::ptr::write_unaligned(optlen, 1);
+        }
+        return 0;
+    }
     let Some((plevel, popt)) = map_sockopt(level, optname) else {
         return err(WSAENOPROTOOPT, SOCKET_ERROR);
     };
-    let avail = std::ptr::read_unaligned(optlen);
-    if plevel == libc::SOL_SOCKET && popt == libc::SO_ERROR && avail >= 4 {
+    if plevel == libc::SOL_SOCKET && popt == libc::SO_LINGER {
+        if avail < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
+        let mut l: libc::linger = std::mem::zeroed();
+        let mut llen = std::mem::size_of::<libc::linger>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            plevel,
+            popt,
+            &mut l as *mut libc::linger as *mut c_void,
+            &mut llen,
+        ) != 0
+        {
+            return err(last_errno_wsa(), SOCKET_ERROR);
+        }
+        std::ptr::write_unaligned(optval as *mut u16, l.l_onoff as u16);
+        std::ptr::write_unaligned(optval.add(2) as *mut u16, l.l_linger as u16);
+        std::ptr::write_unaligned(optlen, 4);
+        return 0;
+    }
+    if plevel == libc::SOL_SOCKET && popt == libc::SO_ERROR {
+        if avail < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
         let mut e: i32 = 0;
         let mut l = std::mem::size_of::<i32>() as libc::socklen_t;
         if libc::getsockopt(fd, plevel, popt, &mut e as *mut i32 as *mut c_void, &mut l) != 0 {
@@ -1691,7 +2093,10 @@ pub unsafe extern "win64" fn getsockopt(s: usize, level: i32, optname: i32, optv
         std::ptr::write_unaligned(optlen, 4);
         return 0;
     }
-    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) && avail >= 4 {
+    if plevel == libc::SOL_SOCKET && (popt == libc::SO_SNDTIMEO || popt == libc::SO_RCVTIMEO) {
+        if avail < 4 {
+            return err(WSAEFAULT, SOCKET_ERROR);
+        }
         let mut tv: libc::timeval = std::mem::zeroed();
         let mut l = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
         if libc::getsockopt(fd, plevel, popt, &mut tv as *mut libc::timeval as *mut c_void, &mut l) != 0 {
@@ -1700,6 +2105,23 @@ pub unsafe extern "win64" fn getsockopt(s: usize, level: i32, optname: i32, optv
         let ms = (tv.tv_sec as u64 * 1000 + tv.tv_usec as u64 / 1000) as u32;
         std::ptr::write_unaligned(optval as *mut u32, ms);
         std::ptr::write_unaligned(optlen, 4);
+        return 0;
+    }
+    if plevel == libc::IPPROTO_IP
+        && (popt == libc::IP_MULTICAST_TTL || popt == libc::IP_MULTICAST_LOOP)
+    {
+        let mut v: u8 = 0;
+        let mut l = 1 as libc::socklen_t;
+        if libc::getsockopt(fd, plevel, popt, &mut v as *mut u8 as *mut c_void, &mut l) != 0 {
+            return err(last_errno_wsa(), SOCKET_ERROR);
+        }
+        if avail >= 4 {
+            std::ptr::write_unaligned(optval as *mut u32, v as u32);
+            std::ptr::write_unaligned(optlen, 4);
+        } else {
+            std::ptr::write_unaligned(optval, v);
+            std::ptr::write_unaligned(optlen, 1);
+        }
         return 0;
     }
     let mut l = avail as libc::socklen_t;
@@ -2481,12 +2903,16 @@ unsafe fn sendmsg_bufs_from(
         msg.msg_name = storage as *const libc::sockaddr_storage as *mut c_void;
         msg.msg_namelen = *plen;
     }
-    let needs_stage = iovecs
-        .iter()
-        .any(|iv| crate::kernel32::memory::needs_io_read_staging(iv.iov_base as usize, iv.iov_len));
+    let needs_stage = iovecs.len() > 1024
+        || iovecs
+            .iter()
+            .any(|iv| crate::kernel32::memory::needs_io_read_staging(iv.iov_base as usize, iv.iov_len));
     let mut staging = Vec::new();
     let mut stage_iov;
-    if needs_stage {
+    if iovecs.is_empty() {
+        msg.msg_iov = std::ptr::null_mut();
+        msg.msg_iovlen = 0;
+    } else if needs_stage {
         let total: usize = iovecs.iter().map(|iv| iv.iov_len).sum();
         staging.resize(total, 0);
         let mut off = 0usize;
@@ -2631,12 +3057,16 @@ unsafe fn recvmsg_bufs_from(
         msg.msg_name = (*storage) as *mut libc::sockaddr_storage as *mut c_void;
         msg.msg_namelen = **plen;
     }
-    let needs_stage = iovecs
-        .iter()
-        .any(|iv| crate::kernel32::memory::needs_io_write_staging(iv.iov_base as usize, iv.iov_len));
+    let needs_stage = iovecs.len() > 1024
+        || iovecs
+            .iter()
+            .any(|iv| crate::kernel32::memory::needs_io_write_staging(iv.iov_base as usize, iv.iov_len));
     let mut staging = Vec::new();
     let mut stage_iov;
-    if needs_stage {
+    if iovecs.is_empty() {
+        msg.msg_iov = std::ptr::null_mut();
+        msg.msg_iovlen = 0;
+    } else if needs_stage {
         let total_rem: usize = iovecs.iter().map(|iv| iv.iov_len).sum();
         staging.resize(total_rem, 0);
         stage_iov = libc::iovec {
@@ -3160,13 +3590,15 @@ unsafe fn sync_wsa_recv(
         return err(errno_to_wsa(raw_e), SOCKET_ERROR);
     };
     event_select_rearm_read(s, (pflags & libc::MSG_OOB) != 0);
-    if want_from && got_from && !fromlen.is_null() {
-        let _ = posix_to_win_sockaddr(
+    if want_from && got_from && slen > 0 && !fromlen.is_null() {
+        if let Err(wsa) = posix_to_win_sockaddr(
             &storage as *const libc::sockaddr_storage as *const libc::sockaddr,
             slen,
             from,
             fromlen,
-        );
+        ) {
+            return err(wsa, SOCKET_ERROR);
+        }
     }
     if !flags.is_null() {
         let out_fl = if (msg_flags & libc::MSG_OOB) != 0 { WIN_MSG_OOB } else { 0 };
@@ -3383,6 +3815,9 @@ pub unsafe extern "win64" fn WSARecvFrom(
     if from.is_null() {
         return WSARecv(s, buffers, count, recvd, flags, overlapped, completion);
     }
+    if fromlen.is_null() {
+        return err(WSAEFAULT, SOCKET_ERROR);
+    }
     let Some(meta) = lookup_meta(s) else {
         return err(WSAENOTSOCK, SOCKET_ERROR);
     };
@@ -3488,30 +3923,31 @@ pub struct WinTimeVal {
     pub tv_usec: i32,
 }
 
-unsafe fn read_fd_set(set: *const u8) -> Vec<(usize, i32)> {
+unsafe fn read_fd_set(set: *const u8) -> Result<Vec<(usize, i32)>, u32> {
     if set.is_null() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let n = std::ptr::read_unaligned(set as *const u32).min(64) as usize;
+    let n = std::ptr::read_unaligned(set as *const u32) as usize;
     let arr = set.add(8) as *const usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(1024));
     for i in 0..n {
         let s = std::ptr::read_unaligned(arr.add(i));
-        if let Some(fd) = lookup_fd(s) {
-            out.push((s, fd));
-        }
+        let Some(fd) = lookup_fd(s) else {
+            return Err(WSAENOTSOCK);
+        };
+        out.push((s, fd));
     }
-    out
+    Ok(out)
 }
 
 unsafe fn write_fd_set(set: *mut u8, socks: &[usize]) {
     if set.is_null() {
         return;
     }
-    let n = socks.len().min(64);
+    let n = socks.len();
     std::ptr::write_unaligned(set as *mut u32, n as u32);
     let arr = set.add(8) as *mut usize;
-    for (i, &s) in socks[..n].iter().enumerate() {
+    for (i, &s) in socks.iter().enumerate() {
         std::ptr::write_unaligned(arr.add(i), s);
     }
 }
@@ -3523,9 +3959,37 @@ pub unsafe extern "win64" fn select(
     exceptfds: *mut u8,
     timeout: *const WinTimeVal,
 ) -> i32 {
-    let rlist = read_fd_set(readfds);
-    let wlist = read_fd_set(writefds);
-    let elist = read_fd_set(exceptfds);
+    let rlist = match read_fd_set(readfds) {
+        Ok(v) => v,
+        Err(e) => return err(e, SOCKET_ERROR),
+    };
+    let wlist = match read_fd_set(writefds) {
+        Ok(v) => v,
+        Err(e) => return err(e, SOCKET_ERROR),
+    };
+    let elist = match read_fd_set(exceptfds) {
+        Ok(v) => v,
+        Err(e) => return err(e, SOCKET_ERROR),
+    };
+    if rlist.is_empty() && wlist.is_empty() && elist.is_empty() {
+        return err(WSAEINVAL, SOCKET_ERROR);
+    }
+    let ms = if timeout.is_null() {
+        -1
+    } else {
+        let tv = std::ptr::read_unaligned(timeout);
+        if tv.tv_sec < 0 || tv.tv_usec < 0 {
+            return err(WSAEINVAL, SOCKET_ERROR);
+        }
+        if tv.tv_sec == 0 && tv.tv_usec > 0 && tv.tv_usec < 1000 {
+            1
+        } else {
+            (tv.tv_sec as i64)
+                .saturating_mul(1000)
+                .saturating_add(tv.tv_usec as i64 / 1000)
+                .clamp(0, i32::MAX as i64) as i32
+        }
+    };
     let mut pfds: Vec<libc::pollfd> = Vec::new();
     let mut add = |fd: i32, ev: i16| {
         if let Some(p) = pfds.iter_mut().find(|p| p.fd == fd) {
@@ -3542,18 +4006,6 @@ pub unsafe extern "win64" fn select(
     }
     for &(_, fd) in &elist {
         add(fd, libc::POLLPRI);
-    }
-    let ms = if timeout.is_null() {
-        -1
-    } else {
-        let tv = std::ptr::read_unaligned(timeout);
-        (tv.tv_sec as i64 * 1000 + tv.tv_usec as i64 / 1000).clamp(0, i32::MAX as i64) as i32
-    };
-    if pfds.is_empty() {
-        if ms > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
-        }
-        return 0;
     }
     let rc = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, ms);
     if rc < 0 {
@@ -3584,6 +4036,7 @@ pub unsafe extern "win64" fn select(
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct WinPollFd {
     pub fd: usize,
     pub events: i16,
@@ -3591,49 +4044,104 @@ pub struct WinPollFd {
 }
 
 pub unsafe extern "win64" fn WSAPoll(fd_array: *mut WinPollFd, fds: u32, timeout: i32) -> i32 {
+    const WIN_POLLERR: i16 = 0x0001;
+    const WIN_POLLHUP: i16 = 0x0002;
+    const WIN_POLLNVAL: i16 = 0x0004;
+    const WIN_POLLWRNORM: i16 = 0x0010;
+    const WIN_POLLRDNORM: i16 = 0x0100;
+    const WIN_POLLRDBAND: i16 = 0x0200;
+    const WIN_POLL_VALID_EVENTS: i16 = WIN_POLLRDNORM | WIN_POLLRDBAND | WIN_POLLWRNORM;
+
+    if fds == 0 {
+        return err(WSAEINVAL, SOCKET_ERROR);
+    }
     if fd_array.is_null() {
         return err(WSAEFAULT, SOCKET_ERROR);
     }
     let n = fds as usize;
     let mut pfds = Vec::with_capacity(n);
+    let mut entries = Vec::with_capacity(n);
+    let mut valid_count = 0usize;
     for i in 0..n {
         let w = std::ptr::read_unaligned(fd_array.add(i));
-        let pfd = lookup_fd(w.fd).unwrap_or(-1);
+        let fd_opt = lookup_fd(w.fd);
+        if fd_opt.is_some() {
+            valid_count += 1;
+        }
+        entries.push((w, fd_opt));
+    }
+    if valid_count == 0 {
+        for (i, &(mut w, _)) in entries.iter().enumerate() {
+            w.revents = WIN_POLLNVAL;
+            std::ptr::write_unaligned(fd_array.add(i), w);
+        }
+        return err(WSAENOTSOCK, SOCKET_ERROR);
+    }
+    for (i, &(mut w, fd_opt)) in entries.iter().enumerate() {
+        if w.fd != INVALID_SOCKET && (w.events & !WIN_POLL_VALID_EVENTS) != 0 {
+            for j in 0..n {
+                let mut z = std::ptr::read_unaligned(fd_array.add(j));
+                z.revents = 0;
+                std::ptr::write_unaligned(fd_array.add(j), z);
+            }
+            return err(WSAEINVAL, SOCKET_ERROR);
+        }
+        let pfd = fd_opt.unwrap_or(-1);
         let mut pev = 0i16;
-        if (w.events & 0x0300) != 0 {
-            pev |= libc::POLLIN;
+        if pfd >= 0 {
+            if (w.events & WIN_POLLRDNORM) != 0 {
+                pev |= libc::POLLIN;
+            }
+            if (w.events & WIN_POLLRDBAND) != 0 {
+                pev |= libc::POLLPRI;
+            }
+            if (w.events & WIN_POLLWRNORM) != 0 {
+                pev |= libc::POLLOUT;
+            }
         }
-        if (w.events & 0x0010) != 0 {
-            pev |= libc::POLLOUT;
-        }
+        w.revents = 0;
+        std::ptr::write_unaligned(fd_array.add(i), w);
         pfds.push(libc::pollfd { fd: pfd, events: pev, revents: 0 });
     }
     let rc = libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout);
     if rc < 0 {
         return err(last_errno_wsa(), SOCKET_ERROR);
     }
+    let mut ready = 0i32;
     for (i, p) in pfds.iter().enumerate() {
-        let mut rev = 0i16;
-        if (p.revents & libc::POLLIN) != 0 {
-            rev |= 0x0100; // POLLRDNORM
-        }
-        if (p.revents & libc::POLLOUT) != 0 {
-            rev |= 0x0010; // POLLWRNORM
-        }
-        if (p.revents & libc::POLLERR) != 0 {
-            rev |= 0x0001; // POLLERR
-        }
-        if (p.revents & libc::POLLHUP) != 0 {
-            rev |= 0x0002; // POLLHUP
-        }
-        if (p.revents & libc::POLLNVAL) != 0 {
-            rev |= 0x0004; // POLLNVAL
-        }
-        let mut w = std::ptr::read_unaligned(fd_array.add(i));
+        let (mut w, fd_opt) = entries[i];
+        let rev = if fd_opt.is_none() {
+            WIN_POLLNVAL
+        } else {
+            let mut r = 0i16;
+            if (p.revents & libc::POLLIN) != 0 && (w.events & WIN_POLLRDNORM) != 0 {
+                r |= WIN_POLLRDNORM;
+            }
+            if (p.revents & libc::POLLPRI) != 0 && (w.events & WIN_POLLRDBAND) != 0 {
+                r |= WIN_POLLRDBAND;
+            }
+            if (p.revents & libc::POLLOUT) != 0 && (w.events & WIN_POLLWRNORM) != 0 {
+                r |= WIN_POLLWRNORM;
+            }
+            if (p.revents & libc::POLLERR) != 0 {
+                r |= WIN_POLLERR;
+            }
+            if (p.revents & libc::POLLHUP) != 0 {
+                r |= WIN_POLLHUP;
+            }
+            if (p.revents & libc::POLLNVAL) != 0 {
+                r |= WIN_POLLNVAL;
+            }
+            if r != 0 {
+                ready += 1;
+            }
+            r
+        };
         w.revents = rev;
         std::ptr::write_unaligned(fd_array.add(i), w);
     }
-    rc
+    crate::teb::set_last_error(0);
+    ready
 }
 
 pub unsafe extern "win64" fn WSAAddressToStringA(sa: *const u8, len: u32, _proto: *mut c_void, out: *mut u8, out_len: *mut u32) -> i32 {
@@ -3858,9 +4366,11 @@ const WIN_IPPROTO_IPV6_CMSG: i32 = 41;
 const WIN_IP_TOS_CMSG: i32 = 3;
 const WIN_IP_TTL_CMSG: i32 = 4;
 const WIN_IP_PKTINFO_CMSG: i32 = 19;
+const WIN_IP_ECN_CMSG: i32 = 50;
 const WIN_IPV6_PKTINFO_CMSG: i32 = 19;
 const WIN_IPV6_HOPLIMIT_CMSG: i32 = 21;
 const WIN_IPV6_TCLASS_CMSG: i32 = 39;
+const WIN_IPV6_ECN_CMSG: i32 = 50;
 
 #[inline]
 fn win_cmsg_align(n: usize) -> usize {
@@ -3919,6 +4429,10 @@ unsafe fn translate_win_cmsg_to_posix(win_buf: *const u8, win_len: usize) -> Vec
             (WIN_IPPROTO_IP_CMSG, WIN_IP_TOS_CMSG) => {
                 entries.push((libc::IPPROTO_IP, libc::IP_TOS, data.to_vec()));
             }
+            (WIN_IPPROTO_IP_CMSG, WIN_IP_ECN_CMSG) if data_len >= 4 => {
+                let ecn = std::ptr::read_unaligned(data.as_ptr() as *const u32) & 3;
+                entries.push((libc::IPPROTO_IP, libc::IP_TOS, ecn.to_ne_bytes().to_vec()));
+            }
             (WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_PKTINFO_CMSG) if data_len >= 20 => {
                 entries.push((libc::IPPROTO_IPV6, libc::IPV6_PKTINFO, data[..20].to_vec()));
             }
@@ -3927,6 +4441,10 @@ unsafe fn translate_win_cmsg_to_posix(win_buf: *const u8, win_len: usize) -> Vec
             }
             (WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_TCLASS_CMSG) => {
                 entries.push((libc::IPPROTO_IPV6, libc::IPV6_TCLASS, data.to_vec()));
+            }
+            (WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_ECN_CMSG) if data_len >= 4 => {
+                let ecn = std::ptr::read_unaligned(data.as_ptr() as *const u32) & 3;
+                entries.push((libc::IPPROTO_IPV6, libc::IPV6_TCLASS, ecn.to_ne_bytes().to_vec()));
             }
             _ => {}
         }
@@ -3963,11 +4481,16 @@ unsafe fn translate_win_cmsg_to_posix(win_buf: *const u8, win_len: usize) -> Vec
 }
 
 /// Convert Darwin `msghdr.msg_control` back into a Windows `WSAMSG.Control` buffer.
+/// Emits `IP_ECN` / `IPV6_ECN` and/or `IP_TOS` / `IPV6_TCLASS` according to socket options
+/// (based on Wine 11.23 dlls/ntdll/unix/socket.c `sock_recv`, LGPL-2.1-or-later).
 /// Returns `(bytes_written, truncated, extra_win_flags)`.
 unsafe fn translate_posix_cmsg_to_win(
     posix_msg: &libc::msghdr,
     win_buf: *mut u8,
     win_cap: usize,
+    recv_tos: bool,
+    recv_tclass: bool,
+    recv_ecn: bool,
 ) -> (usize, bool, u32) {
     if win_buf.is_null() || win_cap == 0 || posix_msg.msg_control.is_null() || posix_msg.msg_controllen == 0 {
         return (0, false, 0);
@@ -3976,7 +4499,7 @@ unsafe fn translate_posix_cmsg_to_win(
     let mut truncated = (posix_msg.msg_flags & libc::MSG_CTRUNC) != 0;
     let mut extra_flags = 0u32;
     let mut cmsg = libc::CMSG_FIRSTHDR(posix_msg);
-    while !cmsg.is_null() {
+    'outer: while !cmsg.is_null() {
         let level = (*cmsg).cmsg_level;
         let ty = (*cmsg).cmsg_type;
         let data_ptr = libc::CMSG_DATA(cmsg);
@@ -3984,7 +4507,8 @@ unsafe fn translate_posix_cmsg_to_win(
         let data_len = ((*cmsg).cmsg_len as usize).saturating_sub(hdr_offset);
         let data = std::slice::from_raw_parts(data_ptr, data_len);
 
-        let translated: Option<(i32, i32, Vec<u8>)> = match (level, ty) {
+        let mut translated: Vec<(i32, i32, Vec<u8>)> = Vec::new();
+        match (level, ty) {
             (libc::IPPROTO_IP, libc::IP_PKTINFO) if data_len >= std::mem::size_of::<DarwinInPktinfo>() => {
                 let dar_pi = std::ptr::read_unaligned(data.as_ptr() as *const DarwinInPktinfo);
                 let ip = u32::from_be_bytes(dar_pi.ipi_addr);
@@ -4001,7 +4525,7 @@ unsafe fn translate_posix_cmsg_to_win(
                     &win_pi as *const WinInPktinfo as *const u8,
                     std::mem::size_of::<WinInPktinfo>(),
                 );
-                Some((WIN_IPPROTO_IP_CMSG, WIN_IP_PKTINFO_CMSG, bytes.to_vec()))
+                translated.push((WIN_IPPROTO_IP_CMSG, WIN_IP_PKTINFO_CMSG, bytes.to_vec()));
             }
             (libc::IPPROTO_IP, libc::IP_RECVTTL) | (libc::IPPROTO_IP, libc::IP_TTL) => {
                 let ttl: u32 = if data_len >= 4 {
@@ -4011,7 +4535,7 @@ unsafe fn translate_posix_cmsg_to_win(
                 } else {
                     0
                 };
-                Some((WIN_IPPROTO_IP_CMSG, WIN_IP_TTL_CMSG, ttl.to_ne_bytes().to_vec()))
+                translated.push((WIN_IPPROTO_IP_CMSG, WIN_IP_TTL_CMSG, ttl.to_ne_bytes().to_vec()));
             }
             (libc::IPPROTO_IP, libc::IP_RECVTOS) | (libc::IPPROTO_IP, libc::IP_TOS) => {
                 let tos: u32 = if data_len >= 4 {
@@ -4021,29 +4545,48 @@ unsafe fn translate_posix_cmsg_to_win(
                 } else {
                     0
                 };
-                Some((WIN_IPPROTO_IP_CMSG, WIN_IP_TOS_CMSG, tos.to_ne_bytes().to_vec()))
+                if recv_tos || !recv_ecn {
+                    translated.push((WIN_IPPROTO_IP_CMSG, WIN_IP_TOS_CMSG, tos.to_ne_bytes().to_vec()));
+                }
+                if recv_ecn {
+                    let ecn = tos & 3;
+                    translated.push((WIN_IPPROTO_IP_CMSG, WIN_IP_ECN_CMSG, ecn.to_ne_bytes().to_vec()));
+                }
             }
             (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO) if data_len >= 20 => {
                 if data[0] == 0xff {
                     extra_flags |= WIN_MSG_MCAST;
                 }
-                Some((WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_PKTINFO_CMSG, data[..20].to_vec()))
+                translated.push((WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_PKTINFO_CMSG, data[..20].to_vec()));
             }
             (libc::IPPROTO_IPV6, libc::IPV6_HOPLIMIT) => {
-                Some((WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_HOPLIMIT_CMSG, data.to_vec()))
+                translated.push((WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_HOPLIMIT_CMSG, data.to_vec()));
             }
             (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) => {
-                Some((WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_TCLASS_CMSG, data.to_vec()))
+                let tclass: u32 = if data_len >= 4 {
+                    std::ptr::read_unaligned(data.as_ptr() as *const u32)
+                } else if data_len >= 1 {
+                    data[0] as u32
+                } else {
+                    0
+                };
+                if recv_tclass || !recv_ecn {
+                    translated.push((WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_TCLASS_CMSG, tclass.to_ne_bytes().to_vec()));
+                }
+                if recv_ecn {
+                    let ecn = tclass & 3;
+                    translated.push((WIN_IPPROTO_IPV6_CMSG, WIN_IPV6_ECN_CMSG, ecn.to_ne_bytes().to_vec()));
+                }
             }
-            _ => None,
-        };
+            _ => {}
+        }
 
-        if let Some((wlevel, wtype, wdata)) = translated {
+        for (wlevel, wtype, wdata) in translated {
             let entry_len = std::mem::size_of::<WsaCmsgHdr>() + wdata.len();
             let aligned_len = win_cmsg_align(entry_len);
             if off + entry_len > win_cap {
                 truncated = true;
-                break;
+                break 'outer;
             }
             let whdr = WsaCmsgHdr {
                 cmsg_len: entry_len,
@@ -4085,6 +4628,7 @@ fn posix_recvmsg_flags_to_win(pflags: i32, ctrunc: bool, extra_flags: u32) -> u3
 /// translated `control` buffer, and `dw_flags`. Returns `Ok((bytes, nt_status, wsa_flags))`,
 /// `Err(0)` for `EAGAIN`/`EWOULDBLOCK` (pending), or `Err(raw_errno)` for hard errors.
 unsafe fn try_wsa_recvmsg_once(
+    s: usize,
     fd: i32,
     is_stream: bool,
     lp_msg: *mut WsaMsg,
@@ -4119,12 +4663,16 @@ unsafe fn try_wsa_recvmsg_once(
         pmsg.msg_name = &mut storage as *mut _ as *mut c_void;
         pmsg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
     }
-    let needs_stage = iovecs
-        .iter()
-        .any(|iv| crate::kernel32::memory::needs_io_write_staging(iv.iov_base as usize, iv.iov_len));
+    let needs_stage = iovecs.len() > 1024
+        || iovecs
+            .iter()
+            .any(|iv| crate::kernel32::memory::needs_io_write_staging(iv.iov_base as usize, iv.iov_len));
     let mut staging = Vec::new();
     let mut stage_iov;
-    if needs_stage {
+    if iovecs.is_empty() {
+        pmsg.msg_iov = std::ptr::null_mut();
+        pmsg.msg_iovlen = 0;
+    } else if needs_stage {
         let total_rem: usize = iovecs.iter().map(|iv| iv.iov_len).sum();
         staging.resize(total_rem, 0);
         stage_iov = libc::iovec {
@@ -4199,8 +4747,17 @@ unsafe fn try_wsa_recvmsg_once(
         return Ok((0, status, 0));
     }
     let (ctrunc, extra_flags) = if want_ctrl {
-        let (written, trunc, extra) =
-            translate_posix_cmsg_to_win(&pmsg, wmsg.control.buf, wmsg.control.len as usize);
+        let (recv_tos, recv_tclass, recv_ecn) = lookup_meta(s)
+            .map(|m| (m.recv_tos, m.recv_tclass, m.recv_ecn))
+            .unwrap_or((false, false, false));
+        let (written, trunc, extra) = translate_posix_cmsg_to_win(
+            &pmsg,
+            wmsg.control.buf,
+            wmsg.control.len as usize,
+            recv_tos,
+            recv_tclass,
+            recv_ecn,
+        );
         wmsg.control.len = written as u32;
         (trunc, extra)
     } else {
@@ -4318,7 +4875,7 @@ pub unsafe extern "win64" fn WSARecvMsg(
     if lp_overlapped.is_null() {
         let deadline = socket_timeout_duration(meta.fd, libc::SO_RCVTIMEO).map(|d| std::time::Instant::now() + d);
         loop {
-            match try_wsa_recvmsg_once(meta.fd, is_stream, lp_msg, &bufs, pflags) {
+            match try_wsa_recvmsg_once(s, meta.fd, is_stream, lp_msg, &bufs, pflags) {
                 Ok((n, nt_status, _wsa_flags)) => {
                     event_select_rearm_read(s, (pflags & libc::MSG_OOB) != 0);
                     if !lpdw_number_of_bytes_recvd.is_null() {
@@ -4381,7 +4938,7 @@ pub unsafe extern "win64" fn WSARecvMsg(
             wake_fd_write(st.wake_w);
             None
         } else {
-            match try_wsa_recvmsg_once(meta.fd, is_stream, lp_msg, &bufs, pflags) {
+            match try_wsa_recvmsg_once(s, meta.fd, is_stream, lp_msg, &bufs, pflags) {
                 Ok(res) => Some(Ok(res)),
                 Err(0) => {
                     prepare_socket_pending(s, ov, lp_completion_routine as usize);
@@ -6305,40 +6862,42 @@ unsafe fn write_accept_ex_sockaddrs(
 ) {
     let local_dst = out_buf.add(recv_data_len as usize);
     let remote_dst = out_buf.add(recv_data_len as usize + local_addr_len as usize);
-    std::ptr::write_bytes(local_dst, 0, local_addr_len as usize);
-    std::ptr::write_bytes(remote_dst, 0, remote_addr_len as usize);
-
-    let mut local_sa: libc::sockaddr_storage = std::mem::zeroed();
-    let mut local_slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    if libc::getsockname(
-        accept_fd,
-        &mut local_sa as *mut _ as *mut libc::sockaddr,
-        &mut local_slen,
-    ) == 0
-    {
-        let mut avail = local_addr_len as i32;
-        let _ = posix_to_win_sockaddr(
-            &local_sa as *const _ as *const libc::sockaddr,
-            local_slen,
-            local_dst,
-            &mut avail,
-        );
+    if local_addr_len > 0 {
+        std::ptr::write_bytes(local_dst, 0, local_addr_len as usize);
+        let mut local_sa: libc::sockaddr_storage = std::mem::zeroed();
+        let mut local_slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        if libc::getsockname(
+            accept_fd,
+            &mut local_sa as *mut _ as *mut libc::sockaddr,
+            &mut local_slen,
+        ) == 0
+        {
+            let mut avail = local_addr_len as i32;
+            let _ = posix_to_win_sockaddr(
+                &local_sa as *const _ as *const libc::sockaddr,
+                local_slen,
+                local_dst,
+                &mut avail,
+            );
+        }
     }
-
-    let mut remote_sa: libc::sockaddr_storage = std::mem::zeroed();
-    let mut remote_slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-    let got_peer = libc::getpeername(
-        accept_fd,
-        &mut remote_sa as *mut _ as *mut libc::sockaddr,
-        &mut remote_slen,
-    ) == 0;
-    let (peer_ptr, peer_len) = if got_peer {
-        (&remote_sa as *const _ as *const libc::sockaddr, remote_slen)
-    } else {
-        (fallback_peer as *const _ as *const libc::sockaddr, fallback_peer_len)
-    };
-    let mut avail = remote_addr_len as i32;
-    let _ = posix_to_win_sockaddr(peer_ptr, peer_len, remote_dst, &mut avail);
+    if remote_addr_len > 0 {
+        std::ptr::write_bytes(remote_dst, 0, remote_addr_len as usize);
+        let mut remote_sa: libc::sockaddr_storage = std::mem::zeroed();
+        let mut remote_slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+        let got_peer = libc::getpeername(
+            accept_fd,
+            &mut remote_sa as *mut _ as *mut libc::sockaddr,
+            &mut remote_slen,
+        ) == 0;
+        let (peer_ptr, peer_len) = if got_peer {
+            (&remote_sa as *const _ as *const libc::sockaddr, remote_slen)
+        } else {
+            (fallback_peer as *const _ as *const libc::sockaddr, fallback_peer_len)
+        };
+        let mut avail = remote_addr_len as i32;
+        let _ = posix_to_win_sockaddr(peer_ptr, peer_len, remote_dst, &mut avail);
+    }
 }
 
 unsafe fn reuse_socket_fd(s: usize) -> Result<(), u32> {
@@ -6640,7 +7199,7 @@ unsafe fn drive_pending_op(op: &mut PendingSocketOp, revents: i16) -> OpStep {
             bufs,
             pflags,
             is_stream,
-        } => match try_wsa_recvmsg_once(op.poll_fd, *is_stream, *lp_msg as *mut WsaMsg, bufs, *pflags) {
+        } => match try_wsa_recvmsg_once(op.socket_handle, op.poll_fd, *is_stream, *lp_msg as *mut WsaMsg, bufs, *pflags) {
             Ok((bytes, nt_status, wsa_flags)) => OpStep::CompleteWithFlags {
                 nt_status,
                 bytes,
@@ -6953,11 +7512,11 @@ unsafe extern "win64" fn ext_accept_ex(
     if s_listen == s_accept {
         return err(WSAEINVAL, FALSE);
     }
-    if out_buf.is_null() || ov.is_null() || local_addr_len < 16 || remote_addr_len < 16 {
+    if out_buf.is_null() || ov.is_null() {
         return err(WSAEFAULT, FALSE);
     }
     let min_sa = if listen_meta.family == libc::AF_INET6 { 28 } else { 16 };
-    if local_addr_len < min_sa || remote_addr_len < min_sa {
+    if (local_addr_len != 0 && local_addr_len < min_sa) || (remote_addr_len != 0 && remote_addr_len < min_sa) {
         return err(WSAEFAULT, FALSE);
     }
 
@@ -7059,6 +7618,18 @@ unsafe extern "win64" fn ext_get_accept_ex_sockaddrs(
     remote_sa_len: *mut i32,
 ) {
     if out_buf.is_null() {
+        if !local_sa.is_null() {
+            std::ptr::write_unaligned(local_sa, std::ptr::null_mut());
+        }
+        if !local_sa_len.is_null() {
+            std::ptr::write_unaligned(local_sa_len, 0);
+        }
+        if !remote_sa.is_null() {
+            std::ptr::write_unaligned(remote_sa, std::ptr::null_mut());
+        }
+        if !remote_sa_len.is_null() {
+            std::ptr::write_unaligned(remote_sa_len, 0);
+        }
         return;
     }
     let sockaddr_size = |ptr: *const u8, slot_len: u32| -> i32 {
@@ -7072,19 +7643,23 @@ unsafe extern "win64" fn ext_get_accept_ex_sockaddrs(
             _ => 0,
         }
     };
-    let local_ptr = out_buf.add(recv_data_len as usize) as *mut u8;
-    let remote_ptr = out_buf.add(recv_data_len as usize + local_addr_len as usize) as *mut u8;
+    let local_off = recv_data_len as usize;
+    let remote_off = local_off.saturating_add(local_addr_len as usize);
+    let local_ptr = if local_addr_len > 0 { out_buf.add(local_off) as *mut u8 } else { std::ptr::null_mut() };
+    let remote_ptr = if remote_addr_len > 0 { out_buf.add(remote_off) as *mut u8 } else { std::ptr::null_mut() };
     if !local_sa.is_null() {
         std::ptr::write_unaligned(local_sa, local_ptr);
     }
     if !local_sa_len.is_null() {
-        std::ptr::write_unaligned(local_sa_len, sockaddr_size(local_ptr, local_addr_len));
+        let sz = if local_ptr.is_null() { 0 } else { sockaddr_size(local_ptr, local_addr_len) };
+        std::ptr::write_unaligned(local_sa_len, sz);
     }
     if !remote_sa.is_null() {
         std::ptr::write_unaligned(remote_sa, remote_ptr);
     }
     if !remote_sa_len.is_null() {
-        std::ptr::write_unaligned(remote_sa_len, sockaddr_size(remote_ptr, remote_addr_len));
+        let sz = if remote_ptr.is_null() { 0 } else { sockaddr_size(remote_ptr, remote_addr_len) };
+        std::ptr::write_unaligned(remote_sa_len, sz);
     }
 }
 
@@ -12355,6 +12930,360 @@ mod tests {
 
             assert_eq!(closesocket(sender), 0);
             assert_eq!(closesocket(mcast), 0);
+        }
+    }
+
+    #[test]
+    fn sockopt_linger_dontlinger_multicast_and_validation() {
+        unsafe {
+            let mut wd = [0u8; 408];
+            assert_eq!(WSAStartup(0x0001, wd.as_mut_ptr()), 0);
+            assert_eq!((wd.as_ptr() as *const u16).read_unaligned(), 0x0001);
+            assert_eq!(WSAStartup(0x0301, wd.as_mut_ptr()), 0);
+            assert_eq!((wd.as_ptr() as *const u16).read_unaligned(), 0x0101);
+            assert_eq!(WSAStartup(0x0000, wd.as_mut_ptr()), WSAVERNOTSUPPORTED as i32);
+
+            let s = socket(AF_INET as i32, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+            assert_ne!(s, INVALID_SOCKET);
+
+            // Windows SO_LINGER is 4 bytes (u16 l_onoff, u16 l_linger), not Darwin's 8-byte struct.
+            let win_linger: [u16; 2] = [1, 15];
+            assert_eq!(setsockopt(s, 0xFFFF, 0x0080, win_linger.as_ptr() as *const u8, 4), 0);
+            let mut got_linger: [u16; 2] = [0xAAAA, 0xBBBB];
+            let mut llen = 4i32;
+            assert_eq!(getsockopt(s, 0xFFFF, 0x0080, got_linger.as_mut_ptr() as *mut u8, &mut llen), 0);
+            assert_eq!(llen, 4);
+            assert_ne!(got_linger[0], 0);
+            assert_eq!(got_linger[1], 15);
+
+            // Short buffer for SO_LINGER / SO_ERROR / SO_RCVTIMEO must return WSAEFAULT.
+            let mut tiny = [0u8; 2];
+            let mut tlen = 2i32;
+            assert_eq!(getsockopt(s, 0xFFFF, 0x0080, tiny.as_mut_ptr(), &mut tlen), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+            assert_eq!(getsockopt(s, 0xFFFF, 0x1007, tiny.as_mut_ptr(), &mut tlen), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+            assert_eq!(setsockopt(s, 0xFFFF, 0x1006, tiny.as_ptr(), 2), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+
+            // SO_DONTLINGER (~SO_LINGER = -129) inverts SO_LINGER.l_onoff.
+            let mut dont = 0xDEAD_BEEFu32;
+            let mut dlen = 4i32;
+            assert_eq!(getsockopt(s, 0xFFFF, !0x0080i32, &mut dont as *mut u32 as *mut u8, &mut dlen), 0);
+            assert_eq!((dont, dlen), (0, 4));
+            let enable_dont = 1u32;
+            assert_eq!(setsockopt(s, 0xFFFF, !0x0080i32, &enable_dont as *const u32 as *const u8, 4), 0);
+            assert_eq!(getsockopt(s, 0xFFFF, !0x0080i32, &mut dont as *mut u32 as *mut u8, &mut dlen), 0);
+            assert_eq!(dont, 1);
+            llen = 4;
+            assert_eq!(getsockopt(s, 0xFFFF, 0x0080, got_linger.as_mut_ptr() as *mut u8, &mut llen), 0);
+            assert_eq!(got_linger[0], 0);
+
+            assert_eq!(closesocket(s), 0);
+
+            // IP_MULTICAST_TTL / IP_MULTICAST_LOOP return 4-byte DWORD on Windows.
+            let udp = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(udp, INVALID_SOCKET);
+            let ttl = 7u32;
+            assert_eq!(setsockopt(udp, 0, 10, &ttl as *const u32 as *const u8, 4), 0);
+            let mut got_ttl = 0xFFFF_FFFFu32;
+            let mut ttl_len = 4i32;
+            assert_eq!(getsockopt(udp, 0, 10, &mut got_ttl as *mut u32 as *mut u8, &mut ttl_len), 0);
+            assert_eq!((got_ttl, ttl_len), (7, 4));
+            assert_eq!(closesocket(udp), 0);
+        }
+    }
+
+    #[test]
+    fn select_wsapoll_and_addrinfo_conformance() {
+        unsafe {
+            let tv = WinTimeVal { tv_sec: 0, tv_usec: 0 };
+            // select with no sockets -> WSAEINVAL
+            assert_eq!(select(0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &tv), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+
+            let mut empty_set = [0u8; 520];
+            assert_eq!(
+                select(0, empty_set.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &tv),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+
+            // select with INVALID_SOCKET -> WSAENOTSOCK
+            let mut bad_set = [0u8; 520];
+            (bad_set.as_mut_ptr() as *mut u32).write_unaligned(1);
+            (bad_set.as_mut_ptr().add(8) as *mut usize).write_unaligned(INVALID_SOCKET);
+            assert_eq!(
+                select(0, bad_set.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &tv),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAENOTSOCK as i32);
+
+            // select with negative timeval -> WSAEINVAL
+            let s = socket(AF_INET as i32, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+            assert_ne!(s, INVALID_SOCKET);
+            let mut valid_set = [0u8; 520];
+            (valid_set.as_mut_ptr() as *mut u32).write_unaligned(1);
+            (valid_set.as_mut_ptr().add(8) as *mut usize).write_unaligned(s);
+            let neg_tv = WinTimeVal { tv_sec: -1, tv_usec: 0 };
+            assert_eq!(
+                select(0, valid_set.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &neg_tv),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+
+            // WSAPoll parameter, invalid-socket POLLNVAL, and event-flag validation
+            assert_eq!(WSAPoll(std::ptr::null_mut(), 0, 0), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+            assert_eq!(WSAPoll(std::ptr::null_mut(), 1, 0), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+
+            let mut all_bad = [
+                WinPollFd { fd: INVALID_SOCKET, events: 0x0100, revents: 0 },
+                WinPollFd { fd: 0xDEAD, events: 0x0100, revents: 0 },
+            ];
+            assert_eq!(WSAPoll(all_bad.as_mut_ptr(), 2, 0), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAENOTSOCK as i32);
+            assert_eq!(all_bad[0].revents, 0x0004);
+            assert_eq!(all_bad[1].revents, 0x0004);
+
+            // Mixed invalid + valid socket: invalid gets POLLNVAL without inflating ready count.
+            let mut mixed = [
+                WinPollFd { fd: INVALID_SOCKET, events: 0x0001, revents: 0x7777 },
+                WinPollFd { fd: s, events: 0x0100, revents: 0x7777 },
+            ];
+            WSASetLastError(0x1234);
+            assert_eq!(WSAPoll(mixed.as_mut_ptr(), 2, 0), 0);
+            assert_eq!(WSAGetLastError(), 0);
+            assert_eq!(mixed[0].revents, 0x0004);
+            assert_eq!(mixed[1].revents, 0);
+
+            // Invalid event bit on valid socket -> WSAEINVAL
+            let mut bad_ev = WinPollFd { fd: s, events: 0x0001 /* POLLERR */, revents: 0x7777 };
+            assert_eq!(WSAPoll(&mut bad_ev, 1, 0), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+
+            // POLLRDBAND alone must not report POLLRDNORM on a readable listener
+            let bind_sa = loopback_sa(0);
+            assert_eq!(bind(s, bind_sa.as_ptr(), 16), 0);
+            assert_eq!(listen(s, 4), 0);
+            let mut bound_sa = [0u8; 16];
+            let mut blen = 16i32;
+            assert_eq!(getsockname(s, bound_sa.as_mut_ptr(), &mut blen), 0);
+            let cli = socket(AF_INET as i32, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+            assert_eq!(connect(cli, bound_sa.as_ptr(), 16), 0);
+            let mut rdband_only = WinPollFd { fd: s, events: 0x0200 /* POLLRDBAND */, revents: 0 };
+            assert_eq!(WSAPoll(&mut rdband_only, 1, 0), 0);
+            assert_eq!(rdband_only.revents, 0);
+            assert_eq!(closesocket(cli), 0);
+            assert_eq!(closesocket(s), 0);
+
+            // GetAddrInfoW(L"", NULL, ...) resolves local addresses with ai_flags == 0 and last error cleared.
+            let empty_w = [0u16];
+            let mut ai: *mut c_void = std::ptr::null_mut();
+            WSASetLastError(999);
+            assert_eq!(GetAddrInfoW(empty_w.as_ptr(), std::ptr::null(), std::ptr::null(), &mut ai), 0);
+            assert!(!ai.is_null());
+            assert_eq!(WSAGetLastError(), 0);
+            let first = std::ptr::read_unaligned(ai as *const WinAddrInfo);
+            assert_eq!(first.ai_flags, 0);
+            FreeAddrInfoW(ai);
+
+            // GetNameInfoW buffer too small -> WSAEFAULT
+            let sa_v4 = loopback_sa(8080);
+            let mut small_host = [0u16; 3];
+            assert_eq!(
+                GetNameInfoW(
+                    sa_v4.as_ptr(),
+                    16,
+                    small_host.as_mut_ptr(),
+                    small_host.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    0x02, /* NI_NUMERICHOST */
+                ),
+                WSAEFAULT as i32
+            );
+        }
+    }
+
+    #[test]
+    fn wine_11_23_ecn_sockopts_inet_w_string_addr_and_scatter_gather_edges() {
+        unsafe {
+            let mut wd = [0u8; 408];
+            assert_eq!(WSAStartup(0x0202, wd.as_mut_ptr()), 0);
+
+            // 1. InetPtonW / InetNtopW + whitespace / buffer-size / unaligned checks.
+            let mut raw4 = [0u8; 5];
+            let w_v4 = crate::strings::to_wide_z("192.168.10.20");
+            assert_eq!(InetPtonW(AF_INET as i32, w_v4.as_ptr(), raw4.as_mut_ptr().add(1)), 1);
+            assert_eq!(&raw4[1..5], &[192, 168, 10, 20]);
+            let mut out_w = [0u16; 32];
+            assert!(!InetNtopW(AF_INET as i32, raw4.as_ptr().add(1), out_w.as_mut_ptr(), out_w.len()).is_null());
+            assert_eq!(crate::strings::from_wide(out_w.as_ptr()), "192.168.10.20");
+            assert!(InetNtopW(AF_INET as i32, raw4.as_ptr().add(1), out_w.as_mut_ptr(), 4).is_null());
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+            let w_ws = crate::strings::to_wide_z(" 127.0.0.1");
+            assert_eq!(InetPtonW(AF_INET as i32, w_ws.as_ptr(), raw4.as_mut_ptr()), 0);
+            let mut raw6 = [0u8; 16];
+            let w_v6 = crate::strings::to_wide_z("2001:db8::42");
+            assert_eq!(InetPtonW(AF_INET6 as i32, w_v6.as_ptr(), raw6.as_mut_ptr()), 1);
+            assert!(!InetNtopW(AF_INET6 as i32, raw6.as_ptr(), out_w.as_mut_ptr(), out_w.len()).is_null());
+            assert_eq!(crate::strings::from_wide(out_w.as_ptr()), "2001:db8::42");
+            assert_eq!(InetPtonW(99, w_v4.as_ptr(), raw4.as_mut_ptr()), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEAFNOSUPPORT as i32);
+
+            // 2. WSAStringToAddressW/A extended IPv4 shorthand + IPv6 [addr%scope]:port + unbracketed %scope.
+            let mut sa = [0u8; 28];
+            let mut slen = 28i32;
+            let w_short = crate::strings::to_wide_z("127.1:0x50");
+            assert_eq!(WSAStringToAddressW(w_short.as_ptr(), AF_INET as i32, std::ptr::null_mut(), sa.as_mut_ptr(), &mut slen), 0);
+            assert_eq!((slen, u16::from_be_bytes([sa[2], sa[3]]), sa[4], sa[5], sa[6], sa[7]), (16, 80, 127, 0, 0, 1));
+
+            slen = 28;
+            let w_v6_scope = crate::strings::to_wide_z("fe80::1%5");
+            assert_eq!(WSAStringToAddressW(w_v6_scope.as_ptr(), AF_INET6 as i32, std::ptr::null_mut(), sa.as_mut_ptr(), &mut slen), 0);
+            assert_eq!((slen, u16::from_be_bytes([sa[2], sa[3]]), u32::from_le_bytes(sa[24..28].try_into().unwrap())), (28, 0, 5));
+
+            slen = 28;
+            let w_v6_br = crate::strings::to_wide_z("[fe80::1%7]:8443");
+            assert_eq!(WSAStringToAddressW(w_v6_br.as_ptr(), AF_INET6 as i32, std::ptr::null_mut(), sa.as_mut_ptr(), &mut slen), 0);
+            assert_eq!((slen, u16::from_be_bytes([sa[2], sa[3]]), u32::from_le_bytes(sa[24..28].try_into().unwrap())), (28, 8443, 7));
+            let mut astr = [0u8; 64];
+            let mut alen = astr.len() as u32;
+            assert_eq!(WSAAddressToStringA(sa.as_ptr(), 28, std::ptr::null_mut(), astr.as_mut_ptr(), &mut alen), 0);
+            assert_eq!(crate::strings::from_ansi(astr.as_ptr()), "[fe80::1%7]:8443");
+
+            let w_bad = crate::strings::to_wide_z("1.2.3.4:");
+            assert_eq!(WSAStringToAddressW(w_bad.as_ptr(), AF_INET as i32, std::ptr::null_mut(), sa.as_mut_ptr(), &mut slen), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+
+            // 3. IP_RECVECN / IP_RECVTOS / IPV6_RECVECN / IPV6_RECVTCLASS sockopts + WSARecvMsg ECN cmsg.
+            let tcp = socket(AF_INET as i32, libc::SOCK_STREAM, libc::IPPROTO_TCP);
+            assert_ne!(tcp, INVALID_SOCKET);
+            let one = 1u32;
+            assert_eq!(setsockopt(tcp, 0, 50 /* IP_RECVECN */, &one as *const u32 as *const u8, 4), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+            assert_eq!(closesocket(tcp), 0);
+
+            let rx = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            let tx = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(rx, INVALID_SOCKET);
+            assert_ne!(tx, INVALID_SOCKET);
+            // IPV6_RECVECN on AF_INET rejected.
+            assert_eq!(setsockopt(rx, 41, 50, &one as *const u32 as *const u8, 4), SOCKET_ERROR);
+            assert_eq!(WSAGetLastError(), WSAEINVAL as i32);
+            // Enable IP_RECVECN only (NOT IP_RECVTOS) on rx and verify getsockopt roundtrip.
+            assert_eq!(setsockopt(rx, 0, 50, &one as *const u32 as *const u8, 4), 0);
+            let mut q = 0u32;
+            let mut qlen = 4i32;
+            assert_eq!(getsockopt(rx, 0, 50, &mut q as *mut u32 as *mut u8, &mut qlen), 0);
+            assert_eq!((q, qlen), (1, 4));
+            assert_eq!(getsockopt(rx, 0, 40, &mut q as *mut u32 as *mut u8, &mut qlen), 0);
+            assert_eq!(q, 0);
+
+            // Bind rx on loopback, send ECN-marked UDP packet (TOS = 0x02 = ECT(0)), verify WSARecvMsg emits IP_ECN (50) = 2!
+            let sa_bind = loopback_sa(0);
+            assert_eq!(bind(rx, sa_bind.as_ptr(), 16), 0);
+            let mut bound_sa = [0u8; 16];
+            let mut bound_len = 16i32;
+            assert_eq!(getsockname(rx, bound_sa.as_mut_ptr(), &mut bound_len), 0);
+            let tos_val = 0x22u32; // DSCP=8, ECN=2 (ECT0)
+            assert_eq!(setsockopt(tx, 0, 3 /* IP_TOS */, &tos_val as *const u32 as *const u8, 4), 0);
+            let payload = b"ecn-test";
+            assert_eq!(sendto(tx, payload.as_ptr(), payload.len() as i32, 0, bound_sa.as_ptr(), 16), payload.len() as i32);
+
+            let mut rbuf = [0u8; 32];
+            let mut wbuf = WsaBuf { len: rbuf.len() as u32, buf: rbuf.as_mut_ptr() };
+            let mut ctrl = [0u8; 128];
+            let mut wmsg = WsaMsg {
+                name: std::ptr::null_mut(),
+                namelen: 0,
+                _pad0: 0,
+                lp_buffers: &mut wbuf,
+                dw_buffer_count: 1,
+                _pad1: 0,
+                control: WsaBuf { len: ctrl.len() as u32, buf: ctrl.as_mut_ptr() },
+                dw_flags: 0,
+                _pad2: 0,
+            };
+            let mut got_n = 0u32;
+            assert_eq!(WSARecvMsg(rx, &mut wmsg, &mut got_n, std::ptr::null_mut(), std::ptr::null_mut()), 0);
+            assert_eq!(&rbuf[..got_n as usize], payload);
+            // Parse returned WSACMSGHDR: must contain IP_ECN (level 0, type 50) and NOT IP_TOS (type 3).
+            let mut saw_ecn = None;
+            let mut saw_tos = false;
+            let mut off = 0usize;
+            while off + std::mem::size_of::<WsaCmsgHdr>() <= wmsg.control.len as usize {
+                let h = std::ptr::read_unaligned(ctrl.as_ptr().add(off) as *const WsaCmsgHdr);
+                if h.cmsg_len < 16 {
+                    break;
+                }
+                if h.cmsg_level == 0 && h.cmsg_type == 50 && h.cmsg_len >= 20 {
+                    saw_ecn = Some(u32::from_ne_bytes(ctrl[off + 16..off + 20].try_into().unwrap()));
+                }
+                if h.cmsg_level == 0 && h.cmsg_type == 3 {
+                    saw_tos = true;
+                }
+                off += win_cmsg_align(h.cmsg_len);
+            }
+            assert!(!saw_tos, "IP_TOS must not be emitted when only IP_RECVECN is enabled");
+            assert_eq!(saw_ecn, Some(2), "IP_ECN cmsg must deliver ECN bits masked with 0x3");
+
+            // IPv6 IPV6_RECVECN sockopt roundtrip.
+            let rx6 = socket(AF_INET6 as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(rx6, INVALID_SOCKET);
+            assert_eq!(setsockopt(rx6, 41, 50, &one as *const u32 as *const u8, 4), 0);
+            assert_eq!(getsockopt(rx6, 41, 50, &mut q as *mut u32 as *mut u8, &mut qlen), 0);
+            assert_eq!(q, 1);
+            assert_eq!(closesocket(rx6), 0);
+
+            // 4. WSARecvFrom edge cases: null fromlen -> WSAEFAULT, undersized fromlen -> WSAEFAULT, empty-buf scatter-gather.
+            let mut from_sa = [0u8; 16];
+            let mut fl = 0u32;
+            assert_eq!(
+                WSARecvFrom(rx, &wbuf, 1, &mut got_n, &mut fl, from_sa.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+
+            // Scatter-gather WSASendTo with empty middle WSABUF + undersized fromlen on WSARecvFrom.
+            let p1 = b"hel";
+            let p2 = b"lo!";
+            let sbufs = [
+                WsaBuf { len: p1.len() as u32, buf: p1.as_ptr() as *mut u8 },
+                WsaBuf { len: 0, buf: std::ptr::null_mut() },
+                WsaBuf { len: p2.len() as u32, buf: p2.as_ptr() as *mut u8 },
+            ];
+            let mut sent_n = 0u32;
+            assert_eq!(
+                WSASendTo(tx, sbufs.as_ptr(), sbufs.len() as u32, &mut sent_n, 0, bound_sa.as_ptr(), 16, std::ptr::null_mut(), std::ptr::null_mut()),
+                0
+            );
+            assert_eq!(sent_n, 6);
+            let mut tiny_len = 4i32;
+            assert_eq!(
+                WSARecvFrom(rx, &wbuf, 1, &mut got_n, &mut fl, from_sa.as_mut_ptr(), &mut tiny_len, std::ptr::null_mut(), std::ptr::null_mut()),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+
+            // 5. GetAcceptExSockaddrs handles zero local_addr_len and null out_buf cleanly.
+            let mut lsa = 1usize as *mut u8;
+            let mut rsa = 1usize as *mut u8;
+            let mut lsalen = 99i32;
+            let mut rsalen = 99i32;
+            ext_get_accept_ex_sockaddrs(std::ptr::null(), 0, 0, 0, &mut lsa, &mut lsalen, &mut rsa, &mut rsalen);
+            assert!(lsa.is_null() && rsa.is_null() && lsalen == 0 && rsalen == 0);
+            let mut acc_buf = [0u8; 48];
+            acc_buf[8..10].copy_from_slice(&AF_INET.to_le_bytes());
+            ext_get_accept_ex_sockaddrs(acc_buf.as_ptr(), 8, 0, 32, &mut lsa, &mut lsalen, &mut rsa, &mut rsalen);
+            assert!(lsa.is_null() && lsalen == 0);
+            assert_eq!(rsa, acc_buf.as_mut_ptr().add(8));
+            assert_eq!(rsalen, 16);
+
+            assert_eq!(closesocket(tx), 0);
+            assert_eq!(closesocket(rx), 0);
         }
     }
 }

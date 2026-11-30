@@ -4187,3 +4187,447 @@ fn occlusion_query_same_pass_reset_coalescing_and_resolve_on_gpu() {
     let got3 = unsafe { *(dst_rb3.buffer().unwrap().contents().as_ptr() as *const u64) };
     assert_eq!(got3, 16, "cross-list list-start ResolveQueryData must read 16 samples, got {got3}");
 }
+
+#[test]
+fn programmable_sample_positions_conversion_and_metal4_render_pass() {
+    // 1. Exact D3D12/NRI signed 4-bit [-8, 7] -> Metal [0.0, 15/16] conversion + clamping.
+    assert_eq!(d3d12_sample_position_to_metal(-8, -8), (0.0, 0.0));
+    assert_eq!(d3d12_sample_position_to_metal(-4, 4), (0.25, 0.75));
+    assert_eq!(d3d12_sample_position_to_metal(0, 0), (0.5, 0.5));
+    assert_eq!(d3d12_sample_position_to_metal(7, 7), (15.0 / 16.0, 15.0 / 16.0));
+    assert_eq!(d3d12_sample_position_to_metal(-128, 127), (0.0, 15.0 / 16.0));
+
+    let Some(dev) = crate::metal::device() else {
+        return;
+    };
+
+    // Native MSL quad covering ONLY the left half of NDC (x in [-1.0, 0.0], y in [-1.0, 1.0]),
+    // i.e. pixel X in [0.0, 0.5] on a 1x1 render target, outputting solid red (1, 0, 0, 1).
+    const LEFT_HALF_MSL: &str = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 sp_vs(uint vid [[vertex_id]]) {
+            const float2 pos[6] = {
+                float2(-1.0, -1.0), float2(0.0, -1.0), float2(0.0,  1.0),
+                float2(-1.0, -1.0), float2(0.0,  1.0), float2(-1.0, 1.0)
+            };
+            return float4(pos[vid % 6], 0.0, 1.0);
+        }
+        fragment float4 sp_fs() {
+            return float4(1.0, 0.0, 0.0, 1.0);
+        }
+    "#;
+    let pso_1x = Arc::new(
+        GraphicsPipeline::new_test_msl(LEFT_HALF_MSL, "sp_vs", "sp_fs", RGBA8_UNORM, 1, "sp_1x")
+            .unwrap(),
+    );
+    let pso_4x = Arc::new(
+        GraphicsPipeline::new_test_msl(LEFT_HALF_MSL, "sp_vs", "sp_fs", RGBA8_UNORM, 4, "sp_4x")
+            .unwrap(),
+    );
+
+    let rt4_desc = ResourceDesc {
+        Dimension: dim::TEXTURE2D,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: RGBA8_UNORM,
+        SampleCount: 4,
+        Flags: resource_flags::ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let rt4 = Resource::new_committed(
+        &rt4_desc,
+        &test_heap(heap_type::DEFAULT),
+        MTLTextureUsage::empty(),
+        "sample_pos_rt4",
+    )
+    .unwrap();
+    rt4.register_ptr();
+    let rt4_1x1_desc = ResourceDesc { Width: 1, Height: 1, ..rt4_desc };
+    let rt4_hit = Resource::new_committed(
+        &rt4_1x1_desc,
+        &test_heap(heap_type::DEFAULT),
+        MTLTextureUsage::empty(),
+        "sample_pos_rt4_hit",
+    )
+    .unwrap();
+    rt4_hit.register_ptr();
+    let rt4_miss = Resource::new_committed(
+        &rt4_1x1_desc,
+        &test_heap(heap_type::DEFAULT),
+        MTLTextureUsage::empty(),
+        "sample_pos_rt4_miss",
+    )
+    .unwrap();
+    rt4_miss.register_ptr();
+    let rt1_hit = test_texture(1, 1, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
+    rt1_hit.register_ptr();
+    let rt1_miss = test_texture(1, 1, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
+    rt1_miss.register_ptr();
+    let rb = test_buffer(512, heap_type::READBACK, 0);
+    rb.register_ptr();
+
+    let q = Queue::new(ListType::Direct, "sample_pos_test_q").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+
+    // Sanitization: NaN -> 0.5, negative -> 0.0, >= 1.0 -> 15/16.
+    l.set_sample_positions(&[(f32::NAN, -0.5), (1.25, 0.25)]);
+    assert_eq!(l.sample_positions(), vec![(0.5, 0.0), (15.0 / 16.0, 0.25)]);
+
+    // 4x MSAA draw with custom 4-sample positions.
+    let pos_a = [
+        d3d12_sample_position_to_metal(-6, -2),
+        d3d12_sample_position_to_metal(2, -6),
+        d3d12_sample_position_to_metal(-2, 6),
+        d3d12_sample_position_to_metal(6, 2),
+    ];
+    let pos_b = [
+        d3d12_sample_position_to_metal(-4, -4),
+        d3d12_sample_position_to_metal(4, -4),
+        d3d12_sample_position_to_metal(-4, 4),
+        d3d12_sample_position_to_metal(4, 4),
+    ];
+    l.gfx.topology = crate::topology::d3d::TRIANGLELIST;
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    l.set_render_targets(vec![TargetView::rtv(&rt4, None).unwrap()], None);
+    l.set_graphics_pipeline(pso_4x.clone());
+    l.set_sample_positions(&pos_a);
+    assert_eq!(l.sample_positions(), pos_a);
+    l.draw(6, 1, 0, 0).unwrap();
+    let enc_a = match &l.enc {
+        Encoder::Render(e) => &**e as *const _ as usize,
+        _ => panic!("expected open render pass"),
+    };
+
+    // Setting identical sample positions must NOT split the open render pass.
+    l.set_sample_positions(&pos_a);
+    l.draw(6, 1, 0, 0).unwrap();
+    let enc_a2 = match &l.enc {
+        Encoder::Render(e) => &**e as *const _ as usize,
+        _ => panic!("expected open render pass"),
+    };
+    assert_eq!(enc_a, enc_a2, "identical sample positions must not split render pass");
+
+    // Changing sample positions mid-pass MUST end the open encoder so the next draw opens
+    // a new MTL4RenderPassDescriptor with the updated sample positions.
+    l.set_sample_positions(&pos_b);
+    assert!(
+        matches!(l.enc, Encoder::None),
+        "changing sample positions while a render pass is open must close the pass"
+    );
+    l.draw(6, 1, 0, 0).unwrap();
+
+    // Hardware rasterization proof on 1x1 4x-MSAA RTs with custom sample positions:
+    // Left-half quad covers x in [0.0, 0.5]:
+    //   all_left  -> all 4 samples at x in {0.125, 0.375} => 4/4 HIT  -> red (0xFF0000FF)
+    //   all_right -> all 4 samples at x in {0.625, 0.875} => 0/4 HIT  -> black (0x00000000)
+    let all_left = [
+        d3d12_sample_position_to_metal(-6, -4),
+        d3d12_sample_position_to_metal(-6, 4),
+        d3d12_sample_position_to_metal(-2, -4),
+        d3d12_sample_position_to_metal(-2, 4),
+    ];
+    let all_right = [
+        d3d12_sample_position_to_metal(2, -4),
+        d3d12_sample_position_to_metal(2, 4),
+        d3d12_sample_position_to_metal(6, -4),
+        d3d12_sample_position_to_metal(6, 4),
+    ];
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 1.0,
+        height: 1.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    let rtv4_hit = TargetView::rtv(&rt4_hit, None).unwrap();
+    let rtv4_miss = TargetView::rtv(&rt4_miss, None).unwrap();
+    unsafe { l.clear_rtv(&rtv4_hit, [0.0, 0.0, 0.0, 0.0], &[]) }.unwrap();
+    l.set_render_targets(vec![rtv4_hit], None);
+    l.set_sample_positions(&all_left);
+    l.draw(6, 1, 0, 0).unwrap();
+
+    unsafe { l.clear_rtv(&rtv4_miss, [0.0, 0.0, 0.0, 0.0], &[]) }.unwrap();
+    l.set_render_targets(vec![rtv4_miss], None);
+    l.set_sample_positions(&all_right);
+    l.draw(6, 1, 0, 0).unwrap();
+
+    l.barrier_list(&[
+        Barrier::Transition(
+            &rt4_hit as *const Resource as usize,
+            STATE_RENDER_TARGET,
+            0x2000, // RESOLVE_SOURCE
+        ),
+        Barrier::Transition(
+            &rt4_miss as *const Resource as usize,
+            STATE_RENDER_TARGET,
+            0x2000, // RESOLVE_SOURCE
+        ),
+        Barrier::Transition(
+            &rt1_hit as *const Resource as usize,
+            STATE_COMMON,
+            0x1000, // RESOLVE_DEST
+        ),
+        Barrier::Transition(
+            &rt1_miss as *const Resource as usize,
+            STATE_COMMON,
+            0x1000, // RESOLVE_DEST
+        ),
+    ]);
+    l.resolve_subresource(&rt1_hit, 0, &rt4_hit, 0, RGBA8_UNORM).unwrap();
+    l.resolve_subresource(&rt1_miss, 0, &rt4_miss, 0, RGBA8_UNORM).unwrap();
+
+    l.barrier_list(&[
+        Barrier::Transition(
+            &rt1_hit as *const Resource as usize,
+            0x1000,
+            STATE_COPY_SOURCE,
+        ),
+        Barrier::Transition(
+            &rt1_miss as *const Resource as usize,
+            0x1000,
+            STATE_COPY_SOURCE,
+        ),
+    ]);
+    let fp0 = PlacedFootprint {
+        offset: 0,
+        format: RGBA8_UNORM,
+        width: 1,
+        height: 1,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+    let fp1 = PlacedFootprint { offset: 256, ..fp0 };
+    l.copy_texture_region(
+        CopyLoc::Footprint(&rb, fp0),
+        [0, 0, 0],
+        CopyLoc::Subresource(&rt1_hit, 0),
+        None,
+    )
+    .unwrap();
+    l.copy_texture_region(
+        CopyLoc::Footprint(&rb, fp1),
+        [0, 0, 0],
+        CopyLoc::Subresource(&rt1_miss, 0),
+        None,
+    )
+    .unwrap();
+
+    // Switching to a 1x RT while 4 custom positions OR 1 custom position is set must skip
+    // calling `setSamplePositions:count:` cleanly without Metal validation assertions.
+    l.barrier_list(&[Barrier::Transition(
+        &rt1_hit as *const Resource as usize,
+        STATE_COPY_SOURCE,
+        STATE_RENDER_TARGET,
+    )]);
+    l.set_render_targets(vec![TargetView::rtv(&rt1_hit, None).unwrap()], None);
+    l.set_graphics_pipeline(pso_1x);
+    l.draw(6, 1, 0, 0).unwrap();
+    l.set_sample_positions(&[d3d12_sample_position_to_metal(2, -2)]);
+    l.draw(6, 1, 0, 0).unwrap();
+
+    l.set_sample_positions(&[]);
+    assert!(l.sample_positions().is_empty());
+    l.clear_state();
+    assert!(l.sample_positions().is_empty());
+    l.close().unwrap();
+
+    q.submit(&[&l.cb]);
+    q.wait_idle();
+    alloc.reset();
+
+    if dev.supports_programmable_sample_positions() {
+        let hit_px = unsafe { *(rb.buffer().unwrap().contents().as_ptr() as *const u32) };
+        let miss_px = unsafe {
+            *((rb.buffer().unwrap().contents().as_ptr() as *const u8).add(256) as *const u32)
+        };
+        assert_eq!(
+            hit_px, 0xFF00_00FF,
+            "4x MSAA samples on left half must hit left-half quad, got {hit_px:#010x}"
+        );
+        assert_eq!(
+            miss_px, 0x0000_0000,
+            "4x MSAA samples on right half must miss left-half quad, got {miss_px:#010x}"
+        );
+    }
+
+    // Verify D3D12_OPTIONS2 honestly matches Metal programmable sample position capability.
+    let mut opts2 = [0u8; 8];
+    unsafe { crate::caps::check_feature_support(18, &mut opts2) }.unwrap();
+    let tier = u32::from_le_bytes(opts2[4..8].try_into().unwrap());
+    assert_eq!(
+        tier,
+        if dev.supports_programmable_sample_positions() { 1 } else { 0 }
+    );
+}
+
+#[test]
+fn pipeline_statistics_query_gpu_roundtrip_and_slot_reuse() {
+    use crate::metal::pipeline::ComputePipeline;
+    use crate::metal::query::{
+        heap_type as qh_type, PipelineStatisticsData, PipelineStatisticsData1, QueryHeap,
+    };
+
+    if crate::metal::device().is_none() {
+        return;
+    }
+    const TRI_MSL: &str = r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        vertex float4 ps_vs(uint vid [[vertex_id]]) {
+            const float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+            return float4(pos[vid % 3], 0.0, 1.0);
+        }
+        fragment float4 ps_fs() { return float4(0.0, 1.0, 0.0, 1.0); }
+        kernel void ps_cs() {}
+    "#;
+    let pso = Arc::new(
+        GraphicsPipeline::new_test_msl(TRI_MSL, "ps_vs", "ps_fs", RGBA8_UNORM, 1, "ps_gfx")
+            .unwrap(),
+    );
+    let cs_pso = Arc::new(
+        ComputePipeline::new_test_msl(TRI_MSL, "ps_cs", [4, 2, 1], "ps_cs").unwrap(),
+    );
+
+    let qh = QueryHeap::try_new(qh_type::PIPELINE_STATISTICS, 8).unwrap();
+    assert!(qh.pipeline_stats_buffer.is_some());
+    assert_eq!(qh.pipeline_stats_stride, 88);
+
+    let qh1 = QueryHeap::try_new(qh_type::PIPELINE_STATISTICS1, 4).unwrap();
+    assert!(qh1.pipeline_stats_buffer.is_some());
+    assert_eq!(qh1.pipeline_stats_stride, 112);
+
+    let rt = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
+    rt.register_ptr();
+    let dst_rb = test_buffer(
+        (std::mem::size_of::<PipelineStatisticsData>() * 3) as u64,
+        heap_type::READBACK,
+        0,
+    );
+    dst_rb.register_ptr();
+    unsafe {
+        std::ptr::write_bytes(
+            dst_rb.buffer().unwrap().contents().as_ptr() as *mut u8,
+            0xCC,
+            std::mem::size_of::<PipelineStatisticsData>() * 3,
+        );
+    }
+
+    let q = Queue::new(ListType::Direct, "pipeline_stats_q").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+
+    // Mismatched query kind vs heap stride must return an honest error.
+    assert!(l.begin_pipeline_statistics(&qh, 0, true).is_err());
+    assert!(l.begin_pipeline_statistics(&qh1, 0, false).is_err());
+
+    l.gfx.topology = crate::topology::d3d::TRIANGLELIST;
+    l.set_graphics_pipeline(pso);
+    l.set_compute_pipeline(cs_pso);
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    l.set_render_targets(vec![TargetView::rtv(&rt, None).unwrap()], None);
+
+    // Slot 0: 1 triangle (3 verts, 1 inst) + 2 instanced triangles (3 verts, 2 insts) = 9 verts,
+    // 3 prims + compute dispatch (2, 3, 1) * [4, 2, 1] = 48 CS invocations.
+    l.begin_pipeline_statistics(&qh, 0, false).unwrap();
+    l.draw(3, 1, 0, 0).unwrap();
+    l.draw(3, 2, 0, 0).unwrap();
+    l.dispatch(2, 3, 1).unwrap();
+    l.end_pipeline_statistics(&qh, 0, false).unwrap();
+
+    // Slot 1: zero work -> resolves all-zero 88-byte record.
+    l.begin_pipeline_statistics(&qh, 1, false).unwrap();
+    l.end_pipeline_statistics(&qh, 1, false).unwrap();
+
+    // Resolve slots [0, 1] into offsets 0 and 88.
+    l.resolve_pipeline_statistics(&qh, 0, 2, &dst_rb, 0, false).unwrap();
+
+    // Reuse slot 0 with 1 triangle (3 verts, 1 prim, 0 dispatches) and resolve into offset 176.
+    l.begin_pipeline_statistics(&qh, 0, false).unwrap();
+    l.draw(3, 1, 0, 0).unwrap();
+    l.end_pipeline_statistics(&qh, 0, false).unwrap();
+    l.resolve_pipeline_statistics(
+        &qh,
+        0,
+        1,
+        &dst_rb,
+        (std::mem::size_of::<PipelineStatisticsData>() * 2) as u64,
+        false,
+    )
+    .unwrap();
+    l.close().unwrap();
+
+    q.submit(&[&l.cb]);
+    q.wait_idle();
+    alloc.reset();
+
+    let records: [PipelineStatisticsData; 3] = unsafe {
+        let p = dst_rb.buffer().unwrap().contents().as_ptr() as *const PipelineStatisticsData;
+        [
+            std::ptr::read_unaligned(p.add(0)),
+            std::ptr::read_unaligned(p.add(1)),
+            std::ptr::read_unaligned(p.add(2)),
+        ]
+    };
+    assert_eq!(records[0].ia_vertices, 9);
+    assert_eq!(records[0].ia_primitives, 3);
+    assert_eq!(records[0].vs_invocations, 9);
+    assert_eq!(records[0].c_invocations, 3);
+    assert_eq!(records[0].c_primitives, 3);
+    assert_eq!(records[0].cs_invocations, 48);
+    assert_eq!(records[1], PipelineStatisticsData::default());
+    assert_eq!(records[2].ia_vertices, 3);
+    assert_eq!(records[2].ia_primitives, 1);
+    assert_eq!(records[2].vs_invocations, 3);
+    assert_eq!(records[2].cs_invocations, 0);
+
+    // Also verify PIPELINE_STATISTICS1 (112-byte) zero-work end + resolve roundtrip.
+    let dst_rb1 = test_buffer(
+        std::mem::size_of::<PipelineStatisticsData1>() as u64,
+        heap_type::READBACK,
+        0,
+    );
+    dst_rb1.register_ptr();
+    unsafe {
+        std::ptr::write_bytes(
+            dst_rb1.buffer().unwrap().contents().as_ptr() as *mut u8,
+            0xAA,
+            std::mem::size_of::<PipelineStatisticsData1>(),
+        );
+    }
+    l.begin(&alloc).unwrap();
+    l.begin_pipeline_statistics(&qh1, 2, true).unwrap();
+    l.end_pipeline_statistics(&qh1, 2, true).unwrap();
+    l.resolve_pipeline_statistics(&qh1, 2, 1, &dst_rb1, 0, true).unwrap();
+    l.close().unwrap();
+    q.submit(&[&l.cb]);
+    q.wait_idle();
+    alloc.reset();
+    let rec1 = unsafe {
+        std::ptr::read_unaligned(
+            dst_rb1.buffer().unwrap().contents().as_ptr() as *const PipelineStatisticsData1
+        )
+    };
+    assert_eq!(rec1, PipelineStatisticsData1::default());
+}

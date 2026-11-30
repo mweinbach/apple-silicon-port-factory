@@ -161,7 +161,7 @@ mod apple {
             video_format_description: CMFormatDescriptionRef,
             video_decoder_specification: CFDictionaryRef,
             destination_image_buffer_attributes: CFDictionaryRef,
-            output_callback: *const VTDecompressionOutputCallbackRecord,
+            output_callback: *const c_void,
             decompression_session_out: *mut VTDecompressionSessionRef,
         ) -> OSStatus;
 
@@ -451,7 +451,7 @@ mod apple {
                     format_desc,
                     std::ptr::null(),
                     attrs,
-                    &cb,
+                    (&cb as *const VTDecompressionOutputCallbackRecord).cast::<c_void>(),
                     &mut session,
                 );
                 if !attrs.is_null() {

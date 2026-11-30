@@ -1291,11 +1291,11 @@ mod client {
     }
 
     pub unsafe extern "win64" fn is_format_supported(this: *mut C, mode: u32, fmt: *const WAVEFORMATEX, closest: *mut *mut WAVEFORMATEX) -> HRESULT {
-        if fmt.is_null() {
-            return E_POINTER;
-        }
         if !closest.is_null() {
             std::ptr::write_unaligned(closest, std::ptr::null_mut());
+        }
+        if fmt.is_null() {
+            return E_POINTER;
         }
         if mode == AUDCLNT_SHAREMODE_EXCLUSIVE {
             return AUDCLNT_E_UNSUPPORTED_FORMAT; // exclusive mode not offered
@@ -1474,41 +1474,25 @@ mod client {
             }
             match &mut s.io {
                 StreamIo::Render(_) => {
-                    if s.shared.ring.is_empty() {
-                        return S_FALSE;
-                    }
                     s.shared.ring.clear();
                     S_OK
                 }
                 StreamIo::Capture(c) => {
-                    let mut had_data = !c.queued_packets.is_empty()
-                        || c.queued_frames > 0
-                        || c.frame_accum != 0.0;
                     c.queued_packets.clear();
                     if let Some(lb) = &mut c.loopback {
-                        if !lb.packets.is_empty() {
-                            had_data = true;
-                        }
                         lb.packets.clear();
                         match &lb.source {
                             LoopbackSource::CoreAudioTap { ring, .. } => {
-                                if !ring.is_empty() {
-                                    had_data = true;
-                                    ring.clear();
-                                }
+                                ring.clear();
                             }
                             LoopbackSource::InProcessBus(sub) => {
-                                let mut m = sub.mixer.lock().unwrap();
-                                if m.sources.values().any(|q| !q.buf.is_empty()) {
-                                    had_data = true;
-                                }
-                                m.clear();
+                                sub.mixer.lock().unwrap().clear();
                             }
                         }
                     }
                     c.queued_frames = 0;
                     c.frame_accum = 0.0;
-                    if had_data { S_OK } else { S_FALSE }
+                    S_OK
                 }
             }
         })
@@ -1522,6 +1506,9 @@ mod client {
             };
             if is_invalid(s) {
                 return AUDCLNT_E_DEVICE_INVALIDATED;
+            }
+            if h.is_null() {
+                return E_INVALIDARG;
             }
             if s.flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK == 0 {
                 return AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
@@ -1593,7 +1580,11 @@ mod client {
     }
 
     pub unsafe extern "win64" fn is_offload_capable(_this: *mut C, _cat: u32, out: *mut BOOL) -> HRESULT {
-        write_out(out, FALSE)
+        if out.is_null() {
+            return E_INVALIDARG;
+        }
+        std::ptr::write_unaligned(out, FALSE);
+        S_OK
     }
 
     /// `AudioClientProperties { UINT32 cbSize; BOOL bIsOffload; AUDIO_STREAM_CATEGORY eCategory; [AUDCLNT_STREAMOPTIONS Options;] }`
@@ -1602,7 +1593,7 @@ mod client {
             return E_POINTER;
         }
         let cb = std::ptr::read_unaligned(props as *const u32);
-        if cb < 12 {
+        if cb != 12 && cb != 16 {
             return E_INVALIDARG;
         }
         let offload = std::ptr::read_unaligned(props.add(4) as *const i32);
@@ -1612,7 +1603,7 @@ mod client {
             return AUDCLNT_E_ALREADY_INITIALIZED;
         }
         if offload != 0 {
-            return AUDCLNT_E_ENDPOINT_CREATE_FAILED; // offload is not capable (IsOffloadCapable says FALSE)
+            return AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE;
         }
         st.category = cat;
         log::debug!(target: "audio", "IAudioClient2::SetClientProperties(category {cat})");

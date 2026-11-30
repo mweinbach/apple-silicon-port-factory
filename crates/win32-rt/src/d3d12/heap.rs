@@ -119,11 +119,10 @@ pub struct QueryHeapDesc {
     pub node_mask: u32,
 }
 
-/// Timestamp (`TIMESTAMP`, `COPY_QUEUE_TIMESTAMP`) and occlusion (`OCCLUSION`,
-/// supporting both counting and `BINARY_OCCLUSION` queries) heaps are real
-/// (`d3d12_metal::metal::query`); pipeline-statistics queries still trap in
-/// `BeginQuery`/`EndQuery`/`ResolveQueryData` so no fabricated results reach
-/// the game.
+/// Timestamp (`TIMESTAMP`, `COPY_QUEUE_TIMESTAMP`), occlusion (`OCCLUSION`,
+/// supporting both counting and `BINARY_OCCLUSION` queries), and pipeline
+/// statistics (`PIPELINE_STATISTICS`, `PIPELINE_STATISTICS1`) heaps are backed
+/// by `d3d12_metal::metal::query`.
 pub struct QueryHeap {
     pub desc: QueryHeapDesc,
     pub q: Arc<d3d12_metal::metal::query::QueryHeap>,

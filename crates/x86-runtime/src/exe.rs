@@ -205,7 +205,7 @@ static DELAY_IAT_RANGES: std::sync::RwLock<Vec<(usize, usize)>> =
 /// (prevents faults when `set_base`/`set_preferred_base` is called with an unmapped default or
 /// synthetic VA in tests).
 #[cfg(target_vendor = "apple")]
-fn vm_range_readable(addr: usize, len: usize) -> bool {
+pub(crate) fn vm_range_readable(addr: usize, len: usize) -> bool {
     const VM_REGION_BASIC_INFO_64: i32 = 9;
     const VM_REGION_BASIC_INFO_COUNT_64: u32 = 9;
     const VM_PROT_READ: i32 = 1;
@@ -259,7 +259,7 @@ fn vm_range_readable(addr: usize, len: usize) -> bool {
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn vm_range_readable(addr: usize, len: usize) -> bool {
+pub(crate) fn vm_range_readable(addr: usize, len: usize) -> bool {
     addr != 0
         && addr.checked_add(len).is_some()
         && win32_rt::kernel32::memory::is_speculative_read_safe(addr, len)

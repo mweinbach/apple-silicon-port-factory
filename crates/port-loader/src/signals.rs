@@ -454,10 +454,71 @@ unsafe fn try_emulate_unaligned_lse2(fault_addr: u64, esr: u32, ss: *mut u64) ->
 }
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn try_emulate_kuser_read(fault_addr: u64, ss: *mut u64) -> bool {
-    let base = win32_rt::teb::KUSER_SHARED_DATA as u64;
-    let size = win32_rt::teb::KUSER_SHARED_DATA_SIZE as u64;
-    if fault_addr < base || fault_addr >= base + size {
+unsafe fn apply_arm64_load_result(op: Arm64MemOp, buf: &[u8; 32], mc: *mut u8, ss: *mut u64) -> bool {
+    let ns_v = mc.add(MC_NS_ARM64) as *mut u128;
+    match op {
+        Arm64MemOp::GprLoad { rt, bytes, signed_64, signed_32 } => {
+            let val: u64 = match (bytes, signed_64, signed_32) {
+                (1, false, false) => buf[0] as u64,
+                (1, true, false) => (buf[0] as i8) as i64 as u64,
+                (1, false, true) => (buf[0] as i8) as i32 as u32 as u64,
+                (2, false, false) => u16::from_le_bytes([buf[0], buf[1]]) as u64,
+                (2, true, false) => i16::from_le_bytes([buf[0], buf[1]]) as i64 as u64,
+                (2, false, true) => i16::from_le_bytes([buf[0], buf[1]]) as i32 as u32 as u64,
+                (4, false, false) => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
+                (4, true, false) => i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i64 as u64,
+                (8, false, false) => u64::from_le_bytes(buf[..8].try_into().unwrap()),
+                _ => return false,
+            };
+            if rt < 31 {
+                *ss.add(rt) = val;
+            }
+            true
+        }
+        Arm64MemOp::SimdLoad { vt, bytes } => {
+            let mut v128 = [0u8; 16];
+            v128[..bytes].copy_from_slice(&buf[..bytes]);
+            std::ptr::write_unaligned(ns_v.add(vt), u128::from_le_bytes(v128));
+            true
+        }
+        Arm64MemOp::GprPairLoad { rt1, rt2, elem_bytes, signed_64, .. } => {
+            let decode_elem = |slice: &[u8]| -> u64 {
+                match (elem_bytes, signed_64) {
+                    (4, false) => u32::from_le_bytes(slice.try_into().unwrap()) as u64,
+                    (4, true) => i32::from_le_bytes(slice.try_into().unwrap()) as i64 as u64,
+                    (8, false) => u64::from_le_bytes(slice.try_into().unwrap()),
+                    _ => 0,
+                }
+            };
+            let v1 = decode_elem(&buf[..elem_bytes]);
+            let v2 = decode_elem(&buf[elem_bytes..elem_bytes * 2]);
+            if rt1 < 31 {
+                *ss.add(rt1) = v1;
+            }
+            if rt2 < 31 {
+                *ss.add(rt2) = v2;
+            }
+            true
+        }
+        Arm64MemOp::SimdPairLoad { vt1, vt2, elem_bytes, .. } => {
+            let mut v1 = [0u8; 16];
+            let mut v2 = [0u8; 16];
+            v1[..elem_bytes].copy_from_slice(&buf[..elem_bytes]);
+            v2[..elem_bytes].copy_from_slice(&buf[elem_bytes..elem_bytes * 2]);
+            std::ptr::write_unaligned(ns_v.add(vt1), u128::from_le_bytes(v1));
+            std::ptr::write_unaligned(ns_v.add(vt2), u128::from_le_bytes(v2));
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn try_emulate_kuser_read(fault_addr: u64, mc: *mut u8, ss: *mut u64) -> bool {
+    let base = win32_rt::teb::KUSER_SHARED_DATA;
+    let size = win32_rt::teb::KUSER_SHARED_DATA_SIZE;
+    let fault = fault_addr as usize;
+    if fault < base || fault >= base + size {
         return false;
     }
     let shadow = win32_rt::teb::kuser_shadow_page();
@@ -469,28 +530,31 @@ unsafe fn try_emulate_kuser_read(fault_addr: u64, ss: *mut u64) -> bool {
         return false;
     }
     let insn = std::ptr::read_unaligned(pc as *const u32);
-    let Some(ld) = decode_arm64_load(insn) else {
+    let Some(op) = decode_arm64_mem_op(insn) else {
         return false;
     };
-    let off = (fault_addr - base) as usize;
-    if off + ld.bytes > win32_rt::teb::KUSER_SHARED_DATA_SIZE {
+    // KUSER_SHARED_DATA is strictly read-only on Windows: reject stores and RMW atomics.
+    if op.requires_write() || op.is_atomic() {
         return false;
     }
-    let src = shadow.add(off);
-    let val: u64 = match (ld.bytes, ld.signed_64, ld.signed_32) {
-        (1, false, false) => std::ptr::read_unaligned(src) as u64,
-        (1, true, false) => std::ptr::read_unaligned(src as *const i8) as i64 as u64,
-        (1, false, true) => std::ptr::read_unaligned(src as *const i8) as i32 as u32 as u64,
-        (2, false, false) => std::ptr::read_unaligned(src as *const u16) as u64,
-        (2, true, false) => std::ptr::read_unaligned(src as *const i16) as i64 as u64,
-        (2, false, true) => std::ptr::read_unaligned(src as *const i16) as i32 as u32 as u64,
-        (4, false, false) => std::ptr::read_unaligned(src as *const u32) as u64,
-        (4, true, false) => std::ptr::read_unaligned(src as *const i32) as i64 as u64,
-        (8, false, false) => std::ptr::read_unaligned(src as *const u64),
-        _ => return false,
+    let Some((ea, writeback)) = op.effective_addr_and_wb(insn, fault_addr, ss) else {
+        return false;
     };
-    if ld.rt < 31 {
-        *ss.add(ld.rt) = val;
+    let total_bytes = op.total_bytes();
+    if total_bytes == 0 || total_bytes > 32 {
+        return false;
+    }
+    if ea < base || ea.saturating_add(total_bytes) > base + size {
+        return false;
+    }
+    let off = ea - base;
+    let mut buf = [0u8; 32];
+    std::ptr::copy_nonoverlapping(shadow.add(off), buf.as_mut_ptr(), total_bytes);
+    if !apply_arm64_load_result(op, &buf, mc, ss) {
+        return false;
+    }
+    if let Some((rn, new_base)) = writeback {
+        *ss.add(rn) = new_base;
     }
     *ss.add(32) = (*ss.add(32) & !0x0000_FFFF_FFFF_FFFF) | pc.wrapping_add(4);
     true
@@ -1537,56 +1601,8 @@ unsafe fn try_emulate_subpage_access(fault_addr: u64, esr_is_write: bool, mc: *m
         if !isolated_hpage_transfer(start_addr, &mut buf[..total_bytes], false) {
             return false;
         }
-        match op {
-            Arm64MemOp::GprLoad { rt, bytes, signed_64, signed_32 } => {
-                let val: u64 = match (bytes, signed_64, signed_32) {
-                    (1, false, false) => buf[0] as u64,
-                    (1, true, false) => (buf[0] as i8) as i64 as u64,
-                    (1, false, true) => (buf[0] as i8) as i32 as u32 as u64,
-                    (2, false, false) => u16::from_le_bytes([buf[0], buf[1]]) as u64,
-                    (2, true, false) => i16::from_le_bytes([buf[0], buf[1]]) as i64 as u64,
-                    (2, false, true) => i16::from_le_bytes([buf[0], buf[1]]) as i32 as u32 as u64,
-                    (4, false, false) => u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as u64,
-                    (4, true, false) => i32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as i64 as u64,
-                    (8, false, false) => u64::from_le_bytes(buf[..8].try_into().unwrap()),
-                    _ => return false,
-                };
-                if rt < 31 {
-                    *ss.add(rt) = val;
-                }
-            }
-            Arm64MemOp::SimdLoad { vt, bytes } => {
-                let mut v128 = [0u8; 16];
-                v128[..bytes].copy_from_slice(&buf[..bytes]);
-                std::ptr::write_unaligned(ns_v.add(vt), u128::from_le_bytes(v128));
-            }
-            Arm64MemOp::GprPairLoad { rt1, rt2, elem_bytes, signed_64, .. } => {
-                let decode_elem = |slice: &[u8]| -> u64 {
-                    match (elem_bytes, signed_64) {
-                        (4, false) => u32::from_le_bytes(slice.try_into().unwrap()) as u64,
-                        (4, true) => i32::from_le_bytes(slice.try_into().unwrap()) as i64 as u64,
-                        (8, false) => u64::from_le_bytes(slice.try_into().unwrap()),
-                        _ => 0,
-                    }
-                };
-                let v1 = decode_elem(&buf[..elem_bytes]);
-                let v2 = decode_elem(&buf[elem_bytes..elem_bytes * 2]);
-                if rt1 < 31 {
-                    *ss.add(rt1) = v1;
-                }
-                if rt2 < 31 {
-                    *ss.add(rt2) = v2;
-                }
-            }
-            Arm64MemOp::SimdPairLoad { vt1, vt2, elem_bytes, .. } => {
-                let mut v1 = [0u8; 16];
-                let mut v2 = [0u8; 16];
-                v1[..elem_bytes].copy_from_slice(&buf[..elem_bytes]);
-                v2[..elem_bytes].copy_from_slice(&buf[elem_bytes..elem_bytes * 2]);
-                std::ptr::write_unaligned(ns_v.add(vt1), u128::from_le_bytes(v1));
-                std::ptr::write_unaligned(ns_v.add(vt2), u128::from_le_bytes(v2));
-            }
-            _ => return false,
+        if !apply_arm64_load_result(op, &buf, mc, ss) {
+            return false;
         }
     }
     if let Some((rn, new_base)) = writeback {
@@ -1967,7 +1983,9 @@ extern "C" fn handler(sig: libc::c_int, _info: *mut libc::siginfo_t, uc: *mut li
         // Apple Silicon's mandatory 4 GB `__PAGEZERO` prevents mapping that address,
         // so emulate load instructions transparently against the shadow page.
         #[cfg(target_arch = "aarch64")]
-        if (sig == libc::SIGSEGV || sig == libc::SIGBUS) && try_emulate_kuser_read(fault_addr & 0x0000_FFFF_FFFF_FFFF, ss) {
+        if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
+            && try_emulate_kuser_read(fault_addr & 0x0000_FFFF_FFFF_FFFF, mc, ss)
+        {
             return;
         }
         #[cfg(target_arch = "aarch64")]
@@ -2069,6 +2087,88 @@ mod tests {
         assert_eq!(decode_arm64_load(0xb980_0469), Some(Arm64Load { rt: 9, bytes: 4, signed_64: true, signed_32: false }));
         // Stores must NOT match as loads (str w9, [x3, #4] = 0xb9000469)
         assert_eq!(decode_arm64_load(0xb900_0469), None);
+    }
+
+    #[test]
+    fn live_kuser_shared_data_gpr_pair_simd_and_writeback_loads() {
+        win32_rt::teb::map_kuser_shared_data();
+        install_handlers();
+        let shadow = win32_rt::teb::kuser_shadow_page();
+        assert!(!shadow.is_null(), "KUSER_SHARED_DATA shadow page must be active");
+        let kuser = win32_rt::teb::KUSER_SHARED_DATA as u64;
+
+        unsafe {
+            // 1. Scalar 32-bit GPR load (TickCountMultiplier @ +0x004).
+            let expected_mult = std::ptr::read_unaligned(shadow.add(0x004) as *const u32);
+            let got_mult: u32;
+            core::arch::asm!(
+                "ldr {out:w}, [{p}, #4]",
+                p = in(reg) kuser,
+                out = out(reg) got_mult,
+                options(nostack),
+            );
+            assert_eq!(got_mult, expected_mult);
+
+            // 2. Post-indexed GPR load with base-register writeback (`ldr w, [x], #4`).
+            let mut cursor = kuser + 0x26C;
+            let got_major_wb: u32;
+            core::arch::asm!(
+                "ldr {out:w}, [{p}], #4",
+                p = inout(reg) cursor,
+                out = out(reg) got_major_wb,
+                options(nostack),
+            );
+            assert_eq!(got_major_wb, win32_rt::teb::OS_MAJOR);
+            assert_eq!(cursor, kuser + 0x270, "post-index writeback must advance base register");
+
+            // 3. GPR pair load (`ldp w, w, [x, #0x26C]` -> NtMajorVersion, NtMinorVersion).
+            let got_major: u32;
+            let got_minor: u32;
+            let ver_ptr = kuser + 0x26C;
+            core::arch::asm!(
+                "ldp {a:w}, {b:w}, [{p}]",
+                p = in(reg) ver_ptr,
+                a = out(reg) got_major,
+                b = out(reg) got_minor,
+                options(nostack),
+            );
+            assert_eq!(got_major, win32_rt::teb::OS_MAJOR);
+            assert_eq!(got_minor, win32_rt::teb::OS_MINOR);
+
+            // 4. 128-bit SIMD load (`ldr q0, [x, #0x260]` -> bytes 0x260..0x270).
+            let expected_q = std::ptr::read_unaligned(shadow.add(0x260) as *const u128);
+            let mut got_q_buf = [0u8; 16];
+            let q_ptr = kuser + 0x260;
+            core::arch::asm!(
+                "ldr q0, [{p}]",
+                "str q0, [{dst}]",
+                p = in(reg) q_ptr,
+                dst = in(reg) got_q_buf.as_mut_ptr(),
+                out("v0") _,
+                options(nostack),
+            );
+            assert_eq!(u128::from_le_bytes(got_q_buf), expected_q);
+
+            // 5. Reject stores and out-of-page loads on KUSER_SHARED_DATA.
+            let mut fake_mc = [0u8; 0x400];
+            let fake_ss = fake_mc.as_mut_ptr().add(16) as *mut u64;
+            let str_insn: u32 = 0xb900_0469; // str w9, [x3, #4]
+            *fake_ss.add(3) = kuser;
+            *fake_ss.add(32) = &str_insn as *const u32 as u64;
+            assert!(
+                !try_emulate_kuser_read(kuser + 4, fake_mc.as_mut_ptr(), fake_ss),
+                "stores to KUSER_SHARED_DATA must be rejected"
+            );
+
+            // 16-byte SIMD load starting at +0xFF8 straddles past the 4 KiB page end -> must reject.
+            let ldr_q_insn: u32 = 0x3dc0_0060; // ldr q0, [x3]
+            *fake_ss.add(3) = kuser + 0xFF8;
+            *fake_ss.add(32) = &ldr_q_insn as *const u32 as u64;
+            assert!(
+                !try_emulate_kuser_read(kuser + 0xFF8, fake_mc.as_mut_ptr(), fake_ss),
+                "out-of-page KUSER_SHARED_DATA read must be rejected"
+            );
+        }
     }
 
     #[test]

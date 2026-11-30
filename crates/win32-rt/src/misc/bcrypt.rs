@@ -12,6 +12,7 @@
 //! retain a pure-Rust big-integer `modexp` path supporting arbitrary PSS salt
 //! lengths, OAEP labels, and 512/1024-bit keys.
 
+use std::borrow::Cow;
 use std::ffi::c_void;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
@@ -20,6 +21,7 @@ pub static ORDINALS: &[(u16, &str)] = &[];
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000Du32 as i32;
 const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
+const STATUS_ACCESS_DENIED: i32 = 0xC000_0022u32 as i32;
 const STATUS_NOT_SUPPORTED: i32 = 0xC000_00BBu32 as i32;
 const STATUS_NOT_FOUND: i32 = 0xC000_0225u32 as i32;
 const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023u32 as i32;
@@ -28,6 +30,8 @@ const STATUS_DATA_ERROR: i32 = 0xC000_003Eu32 as i32;
 const STATUS_INVALID_SIGNATURE: i32 = 0xC000_A000u32 as i32;
 const STATUS_AUTH_TAG_MISMATCH: i32 = 0xC000_A002u32 as i32;
 
+const BCRYPT_RNG_USE_ENTROPY_IN_BUFFER: u32 = 0x1;
+const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x2;
 const BCRYPT_ALG_HANDLE_HMAC_FLAG: u32 = 0x8;
 const BCRYPT_HASH_REUSABLE_FLAG: u32 = 0x20;
 const BCRYPT_BLOCK_PADDING: u32 = 0x1;
@@ -2991,7 +2995,132 @@ struct Alg {
     msg_block_len: u32,
     effective_key_len: u32,
     ecc_curve: Option<EccCurve>,
-    name: String,
+    name: Cow<'static, str>,
+}
+
+const fn pseudo_alg_entry(
+    kind: AlgKind,
+    hmac: bool,
+    mode: CipherMode,
+    msg_block_len: u32,
+    ecc_curve: Option<EccCurve>,
+    name: &'static str,
+) -> Alg {
+    Alg {
+        magic: ALG_MAGIC,
+        kind,
+        hmac,
+        reusable: false,
+        mode,
+        msg_block_len,
+        effective_key_len: 0,
+        ecc_curve,
+        name: Cow::Borrowed(name),
+    }
+}
+
+/// Windows 10+ immutable CNG algorithm pseudo-handles (`BCRYPT_*_ALG_HANDLE`).
+fn pseudo_alg(h: *mut c_void) -> Option<&'static Alg> {
+    static MD2: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Md2), false, CipherMode::Cbc, 1, None, "MD2");
+    static MD4: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Md4), false, CipherMode::Cbc, 1, None, "MD4");
+    static MD5: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Md5), false, CipherMode::Cbc, 1, None, "MD5");
+    static SHA1: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Sha1), false, CipherMode::Cbc, 1, None, "SHA1");
+    static SHA256: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Sha256), false, CipherMode::Cbc, 1, None, "SHA256");
+    static SHA384: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Sha384), false, CipherMode::Cbc, 1, None, "SHA384");
+    static SHA512: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Sha512), false, CipherMode::Cbc, 1, None, "SHA512");
+    static RC4: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Rc4), false, CipherMode::Cbc, 0, None, "RC4");
+    static RNG: Alg = pseudo_alg_entry(AlgKind::Rng, false, CipherMode::Cbc, 1, None, "RNG");
+    static HMAC_MD5: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Md5), true, CipherMode::Cbc, 1, None, "MD5");
+    static HMAC_SHA1: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Sha1), true, CipherMode::Cbc, 1, None, "SHA1");
+    static HMAC_SHA256: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Sha256), true, CipherMode::Cbc, 1, None, "SHA256");
+    static HMAC_SHA384: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Sha384), true, CipherMode::Cbc, 1, None, "SHA384");
+    static HMAC_SHA512: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Sha512), true, CipherMode::Cbc, 1, None, "SHA512");
+    static RSA: Alg = pseudo_alg_entry(AlgKind::Rsa, false, CipherMode::Cbc, 1, None, "RSA");
+    static ECDSA: Alg = pseudo_alg_entry(AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: None }, false, CipherMode::Cbc, 1, None, "ECDSA");
+    static AES_CMAC: Alg = pseudo_alg_entry(AlgKind::AesCmac, false, CipherMode::Cbc, 1, None, "AES-CMAC");
+    static AES_GMAC: Alg = pseudo_alg_entry(AlgKind::AesGmac, false, CipherMode::Cbc, 1, None, "AES-GMAC");
+    static HMAC_MD2: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Md2), true, CipherMode::Cbc, 1, None, "MD2");
+    static HMAC_MD4: Alg = pseudo_alg_entry(AlgKind::Hash(Digest::Md4), true, CipherMode::Cbc, 1, None, "MD4");
+    static DES3_CBC: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Des3), false, CipherMode::Cbc, 1, None, "3DES");
+    static DES3_ECB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Des3), false, CipherMode::Ecb, 1, None, "3DES");
+    static DES3_CFB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Des3), false, CipherMode::Cfb, 1, None, "3DES");
+    static DES3_112_CBC: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Des3_112), false, CipherMode::Cbc, 1, None, "3DES_112");
+    static DES3_112_ECB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Des3_112), false, CipherMode::Ecb, 1, None, "3DES_112");
+    static DES3_112_CFB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Des3_112), false, CipherMode::Cfb, 1, None, "3DES_112");
+    static AES_CBC: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Aes), false, CipherMode::Cbc, 1, None, "AES");
+    static AES_ECB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Aes), false, CipherMode::Ecb, 1, None, "AES");
+    static AES_CFB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Aes), false, CipherMode::Cfb, 1, None, "AES");
+    static AES_CCM: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Aes), false, CipherMode::Ccm, 1, None, "AES");
+    static AES_GCM: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Aes), false, CipherMode::Gcm, 1, None, "AES");
+    static DES_CBC: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Des), false, CipherMode::Cbc, 1, None, "DES");
+    static DES_ECB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Des), false, CipherMode::Ecb, 1, None, "DES");
+    static DES_CFB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Des), false, CipherMode::Cfb, 1, None, "DES");
+    static RC2_CBC: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Rc2), false, CipherMode::Cbc, 1, None, "RC2");
+    static RC2_ECB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Rc2), false, CipherMode::Ecb, 1, None, "RC2");
+    static RC2_CFB: Alg = pseudo_alg_entry(AlgKind::Symmetric(SymAlg::Rc2), false, CipherMode::Cfb, 1, None, "RC2");
+    static ECDH: Alg = pseudo_alg_entry(AlgKind::Ecc { usage: EccUsage::Ecdh, curve: None }, false, CipherMode::Cbc, 1, None, "ECDH");
+    static ECDH_P256: Alg = pseudo_alg_entry(AlgKind::Ecc { usage: EccUsage::Ecdh, curve: Some(EccCurve::P256) }, false, CipherMode::Cbc, 1, Some(EccCurve::P256), "ECDH_P256");
+    static ECDH_P384: Alg = pseudo_alg_entry(AlgKind::Ecc { usage: EccUsage::Ecdh, curve: Some(EccCurve::P384) }, false, CipherMode::Cbc, 1, Some(EccCurve::P384), "ECDH_P384");
+    static ECDH_P521: Alg = pseudo_alg_entry(AlgKind::Ecc { usage: EccUsage::Ecdh, curve: Some(EccCurve::P521) }, false, CipherMode::Cbc, 1, Some(EccCurve::P521), "ECDH_P521");
+    static ECDSA_P256: Alg = pseudo_alg_entry(AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: Some(EccCurve::P256) }, false, CipherMode::Cbc, 1, Some(EccCurve::P256), "ECDSA_P256");
+    static ECDSA_P384: Alg = pseudo_alg_entry(AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: Some(EccCurve::P384) }, false, CipherMode::Cbc, 1, Some(EccCurve::P384), "ECDSA_P384");
+    static ECDSA_P521: Alg = pseudo_alg_entry(AlgKind::Ecc { usage: EccUsage::Ecdsa, curve: Some(EccCurve::P521) }, false, CipherMode::Cbc, 1, Some(EccCurve::P521), "ECDSA_P521");
+    static RSA_SIGN: Alg = pseudo_alg_entry(AlgKind::Rsa, false, CipherMode::Cbc, 1, None, "RSA_SIGN");
+
+    match h as usize {
+        0x0001 => Some(&MD2),
+        0x0011 => Some(&MD4),
+        0x0021 => Some(&MD5),
+        0x0031 => Some(&SHA1),
+        0x0041 => Some(&SHA256),
+        0x0051 => Some(&SHA384),
+        0x0061 => Some(&SHA512),
+        0x0071 => Some(&RC4),
+        0x0081 => Some(&RNG),
+        0x0091 => Some(&HMAC_MD5),
+        0x00A1 => Some(&HMAC_SHA1),
+        0x00B1 => Some(&HMAC_SHA256),
+        0x00C1 => Some(&HMAC_SHA384),
+        0x00D1 => Some(&HMAC_SHA512),
+        0x00E1 => Some(&RSA),
+        0x00F1 => Some(&ECDSA),
+        0x0101 => Some(&AES_CMAC),
+        0x0111 => Some(&AES_GMAC),
+        0x0121 => Some(&HMAC_MD2),
+        0x0131 => Some(&HMAC_MD4),
+        0x0141 => Some(&DES3_CBC),
+        0x0151 => Some(&DES3_ECB),
+        0x0161 => Some(&DES3_CFB),
+        0x0171 => Some(&DES3_112_CBC),
+        0x0181 => Some(&DES3_112_ECB),
+        0x0191 => Some(&DES3_112_CFB),
+        0x01A1 => Some(&AES_CBC),
+        0x01B1 => Some(&AES_ECB),
+        0x01C1 => Some(&AES_CFB),
+        0x01D1 => Some(&AES_CCM),
+        0x01E1 => Some(&AES_GCM),
+        0x01F1 => Some(&DES_CBC),
+        0x0201 => Some(&DES_ECB),
+        0x0211 => Some(&DES_CFB),
+        0x0251 => Some(&RC2_CBC),
+        0x0261 => Some(&RC2_ECB),
+        0x0271 => Some(&RC2_CFB),
+        0x0291 => Some(&ECDH),
+        0x02A1 => Some(&ECDH_P256),
+        0x02B1 => Some(&ECDH_P384),
+        0x02C1 => Some(&ECDH_P521),
+        0x02E1 => Some(&ECDSA_P256),
+        0x02F1 => Some(&ECDSA_P384),
+        0x0301 => Some(&ECDSA_P521),
+        0x0311 => Some(&RSA_SIGN),
+        _ => None,
+    }
+}
+
+#[inline]
+fn is_low_or_unaligned_handle(h: *mut c_void) -> bool {
+    let addr = h as usize;
+    addr < 0x1000 || (addr & 1) != 0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3030,6 +3159,7 @@ struct Hash {
     key: Option<Vec<u8>>,
     iv: Vec<u8>,
     reusable: bool,
+    finished: bool,
     data: Vec<u8>,
 }
 
@@ -3068,28 +3198,49 @@ struct Secret {
 }
 
 unsafe fn alg<'a>(h: *mut c_void) -> Option<&'a Alg> {
+    if let Some(p) = pseudo_alg(h) {
+        return Some(p);
+    }
+    if is_low_or_unaligned_handle(h) {
+        return None;
+    }
     let a = h as *const Alg;
-    (!a.is_null() && (*a).magic == ALG_MAGIC).then(|| &*a)
+    ((*a).magic == ALG_MAGIC).then(|| &*a)
 }
 unsafe fn alg_mut<'a>(h: *mut c_void) -> Option<&'a mut Alg> {
+    if is_low_or_unaligned_handle(h) {
+        return None;
+    }
     let a = h as *mut Alg;
-    (!a.is_null() && (*a).magic == ALG_MAGIC).then(|| &mut *a)
+    ((*a).magic == ALG_MAGIC).then(|| &mut *a)
 }
 unsafe fn hash_obj<'a>(h: *mut c_void) -> Option<&'a mut Hash> {
+    if is_low_or_unaligned_handle(h) {
+        return None;
+    }
     let a = h as *mut Hash;
-    (!a.is_null() && (*a).magic == HASH_MAGIC).then(|| &mut *a)
+    ((*a).magic == HASH_MAGIC).then(|| &mut *a)
 }
 unsafe fn key<'a>(h: *mut c_void) -> Option<&'a Key> {
+    if is_low_or_unaligned_handle(h) {
+        return None;
+    }
     let a = h as *const Key;
-    (!a.is_null() && (*a).magic == KEY_MAGIC).then(|| &*a)
+    ((*a).magic == KEY_MAGIC).then(|| &*a)
 }
 unsafe fn key_mut<'a>(h: *mut c_void) -> Option<&'a mut Key> {
+    if is_low_or_unaligned_handle(h) {
+        return None;
+    }
     let a = h as *mut Key;
-    (!a.is_null() && (*a).magic == KEY_MAGIC).then(|| &mut *a)
+    ((*a).magic == KEY_MAGIC).then(|| &mut *a)
 }
 unsafe fn secret_obj<'a>(h: *mut c_void) -> Option<&'a Secret> {
+    if is_low_or_unaligned_handle(h) {
+        return None;
+    }
     let s = h as *const Secret;
-    (!s.is_null() && (*s).magic == SECRET_MAGIC).then(|| &*s)
+    ((*s).magic == SECRET_MAGIC).then(|| &*s)
 }
 
 unsafe fn bytes<'a>(p: *const u8, n: u32) -> &'a [u8] {
@@ -3104,11 +3255,26 @@ unsafe fn bytes<'a>(p: *const u8, n: u32) -> &'a [u8] {
 // Exports
 // ---------------------------------------------------------------------------
 
-pub unsafe extern "win64" fn BCryptGenRandom(_alg: *mut c_void, buf: *mut u8, len: u32, _flags: u32) -> i32 {
+pub unsafe extern "win64" fn BCryptGenRandom(h_alg: *mut c_void, buf: *mut u8, len: u32, flags: u32) -> i32 {
+    if (flags & !(BCRYPT_USE_SYSTEM_PREFERRED_RNG | BCRYPT_RNG_USE_ENTROPY_IN_BUFFER)) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (flags & BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0 {
+        if !h_alg.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+    } else {
+        let Some(a) = alg(h_alg) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        if a.kind != AlgKind::Rng {
+            return STATUS_INVALID_HANDLE;
+        }
+    }
     if buf.is_null() && len > 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    if !crate::det_entropy::fill(buf, len as usize) {
+    if len > 0 && !crate::det_entropy::fill(buf, len as usize) {
         libc::arc4random_buf(buf as *mut c_void, len as usize);
     }
     STATUS_SUCCESS
@@ -3200,14 +3366,14 @@ pub unsafe extern "win64" fn BCryptOpenAlgorithmProvider(out: *mut *mut c_void, 
             msg_block_len,
             effective_key_len: 0,
             ecc_curve,
-            name,
+            name: Cow::Owned(name),
         })) as *mut c_void,
     );
     STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn BCryptCloseAlgorithmProvider(h: *mut c_void, _flags: u32) -> i32 {
-    if alg(h).is_none() {
+    if alg_mut(h).is_none() {
         return STATUS_INVALID_HANDLE;
     }
     let mut a = Box::from_raw(h as *mut Alg);
@@ -3420,8 +3586,8 @@ pub unsafe extern "win64" fn BCryptGetProperty(h: *mut c_void, prop: *const u16,
 pub unsafe extern "win64" fn BCryptCreateHash(
     h: *mut c_void,
     out: *mut *mut c_void,
-    _obj: *mut u8,
-    _obj_len: u32,
+    obj: *mut u8,
+    obj_len: u32,
     secret: *mut u8,
     secret_len: u32,
     flags: u32,
@@ -3429,6 +3595,12 @@ pub unsafe extern "win64" fn BCryptCreateHash(
     let Some(a) = alg(h) else { return STATUS_INVALID_HANDLE };
     if out.is_null() {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (flags & !BCRYPT_HASH_REUSABLE_FLAG) != 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if !obj.is_null() && obj_len < OBJECT_LENGTH {
+        return STATUS_BUFFER_TOO_SMALL;
     }
     let reusable = a.reusable || (flags & BCRYPT_HASH_REUSABLE_FLAG != 0);
     let (kind, key) = match a.kind {
@@ -3449,13 +3621,24 @@ pub unsafe extern "win64" fn BCryptCreateHash(
     };
     std::ptr::write_unaligned(
         out,
-        Box::into_raw(Box::new(Hash { magic: HASH_MAGIC, kind, key, iv: vec![0u8; 12], reusable, data: Vec::new() })) as *mut c_void,
+        Box::into_raw(Box::new(Hash {
+            magic: HASH_MAGIC,
+            kind,
+            key,
+            iv: vec![0u8; 12],
+            reusable,
+            finished: false,
+            data: Vec::new(),
+        })) as *mut c_void,
     );
     STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn BCryptHashData(h: *mut c_void, input: *mut u8, input_len: u32, _flags: u32) -> i32 {
     let Some(o) = hash_obj(h) else { return STATUS_INVALID_HANDLE };
+    if o.finished {
+        return STATUS_INVALID_HANDLE;
+    }
     if input.is_null() && input_len != 0 {
         return STATUS_INVALID_PARAMETER;
     }
@@ -3465,6 +3648,9 @@ pub unsafe extern "win64" fn BCryptHashData(h: *mut c_void, input: *mut u8, inpu
 
 pub unsafe extern "win64" fn BCryptFinishHash(h: *mut c_void, out: *mut u8, out_len: u32, _flags: u32) -> i32 {
     let Some(o) = hash_obj(h) else { return STATUS_INVALID_HANDLE };
+    if o.finished {
+        return STATUS_INVALID_HANDLE;
+    }
     if out.is_null() || out_len as usize != o.kind.len() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -3490,6 +3676,9 @@ pub unsafe extern "win64" fn BCryptFinishHash(h: *mut c_void, out: *mut u8, out_
     };
     std::ptr::copy_nonoverlapping(d.as_ptr(), out, d.len());
     o.data.clear();
+    if !o.reusable {
+        o.finished = true;
+    }
     STATUS_SUCCESS
 }
 
@@ -4469,6 +4658,9 @@ pub unsafe extern "win64" fn BCryptSetProperty(
     input_len: u32,
     _flags: u32,
 ) -> i32 {
+    if pseudo_alg(h_obj).is_some() {
+        return STATUS_ACCESS_DENIED;
+    }
     if prop.is_null() || (input_len > 0 && input.is_null()) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -4652,13 +4844,19 @@ pub unsafe extern "win64" fn BCryptSetProperty(
 pub unsafe extern "win64" fn BCryptDuplicateHash(
     h_hash: *mut c_void,
     ph_new: *mut *mut c_void,
-    _obj: *mut u8,
-    _obj_len: u32,
-    _flags: u32,
+    obj: *mut u8,
+    obj_len: u32,
+    flags: u32,
 ) -> i32 {
     let Some(o) = hash_obj(h_hash) else { return STATUS_INVALID_HANDLE };
-    if ph_new.is_null() {
+    if o.finished {
+        return STATUS_INVALID_HANDLE;
+    }
+    if ph_new.is_null() || flags != 0 {
         return STATUS_INVALID_PARAMETER;
+    }
+    if !obj.is_null() && obj_len < OBJECT_LENGTH {
+        return STATUS_BUFFER_TOO_SMALL;
     }
     let dup = Hash {
         magic: HASH_MAGIC,
@@ -4666,6 +4864,7 @@ pub unsafe extern "win64" fn BCryptDuplicateHash(
         key: o.key.clone(),
         iv: o.iv.clone(),
         reusable: o.reusable,
+        finished: false,
         data: o.data.clone(),
     };
     std::ptr::write_unaligned(ph_new, Box::into_raw(Box::new(dup)) as *mut c_void);
@@ -5564,7 +5763,15 @@ mod tests {
             crate::det_entropy::reset(0x1234_5678);
             assert_eq!(ProcessPrng(d1.as_mut_ptr(), d1.len()), crate::types::TRUE);
             crate::det_entropy::reset(0x1234_5678);
-            assert_eq!(BCryptGenRandom(std::ptr::null_mut(), d2.as_mut_ptr(), d2.len() as u32, 0), STATUS_SUCCESS);
+            assert_eq!(
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    d2.as_mut_ptr(),
+                    d2.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG
+                ),
+                STATUS_SUCCESS
+            );
             crate::det_entropy::reset(0);
             assert_eq!(d1, d2);
         }
@@ -6431,6 +6638,113 @@ mod tests {
             assert_eq!(BCryptDestroyKey(ka), STATUS_SUCCESS);
             assert_eq!(BCryptDestroyKey(kb), STATUS_SUCCESS);
             assert_eq!(BCryptCloseAlgorithmProvider(h_p384, 0), STATUS_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn cng_pseudo_handles_gen_random_validation_and_hash_lifecycle() {
+        unsafe {
+            let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+            let pseudo_sha256 = 0x0041usize as *mut c_void;
+            let pseudo_rng = 0x0081usize as *mut c_void;
+            let pseudo_hmac_sha1 = 0x00A1usize as *mut c_void;
+            let pseudo_aes_cbc = 0x01A1usize as *mut c_void;
+
+            // 1. BCryptGenRandom validation: NULL handle without SYSTEM_PREFERRED_RNG fails.
+            let mut rnd = [0u8; 16];
+            assert_eq!(BCryptGenRandom(std::ptr::null_mut(), rnd.as_mut_ptr(), 16, 0), STATUS_INVALID_HANDLE);
+            assert_eq!(BCryptGenRandom(std::ptr::null_mut(), std::ptr::null_mut(), 0, 0), STATUS_INVALID_HANDLE);
+            assert_eq!(
+                BCryptGenRandom(std::ptr::null_mut(), std::ptr::null_mut(), 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                BCryptGenRandom(pseudo_rng, rnd.as_mut_ptr(), 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                BCryptGenRandom(pseudo_sha256, rnd.as_mut_ptr(), 16, 0),
+                STATUS_INVALID_HANDLE
+            );
+            assert_eq!(
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    rnd.as_mut_ptr(),
+                    16,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG | BCRYPT_RNG_USE_ENTROPY_IN_BUFFER
+                ),
+                STATUS_SUCCESS
+            );
+            // Windows 10+ BCRYPT_RNG_ALG_HANDLE pseudo-handle works and cannot be closed.
+            assert_eq!(BCryptGenRandom(pseudo_rng, rnd.as_mut_ptr(), 16, 0), STATUS_SUCCESS);
+            assert_eq!(BCryptCloseAlgorithmProvider(pseudo_rng, 0), STATUS_INVALID_HANDLE);
+
+            // 2. Pseudo-handle property query succeeds; SetProperty is denied with STATUS_ACCESS_DENIED.
+            let mut mode_buf = [0u8; 64];
+            let mut mode_len = 0u32;
+            assert_eq!(
+                BCryptGetProperty(
+                    pseudo_aes_cbc,
+                    w("ChainingMode").as_ptr(),
+                    mode_buf.as_mut_ptr(),
+                    mode_buf.len() as u32,
+                    &mut mode_len,
+                    0
+                ),
+                STATUS_SUCCESS
+            );
+            let mode_units: Vec<u16> = mode_buf[..mode_len as usize]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            assert_eq!(String::from_utf16_lossy(&mode_units).trim_end_matches('\0'), "ChainingModeCBC");
+            assert_eq!(
+                BCryptSetProperty(pseudo_aes_cbc, w("ChainingMode").as_ptr(), std::ptr::null(), 0, 0),
+                STATUS_ACCESS_DENIED
+            );
+
+            // 3. BCRYPT_HMAC_SHA1_ALG_HANDLE works with BCryptDeriveKeyPBKDF2 (RFC 6070 vector 1).
+            let mut dk = [0u8; 20];
+            assert_eq!(
+                BCryptDeriveKeyPBKDF2(
+                    pseudo_hmac_sha1,
+                    b"password".as_ptr(),
+                    8,
+                    b"salt".as_ptr(),
+                    4,
+                    1,
+                    dk.as_mut_ptr(),
+                    20,
+                    0
+                ),
+                STATUS_SUCCESS
+            );
+            assert_eq!(dk.as_slice(), hex("0c60c80f961f0e71f3a9b524af6012062fe037a6").as_slice());
+
+            // 4. BCRYPT_SHA256_ALG_HANDLE hash creation + non-reusable lifecycle enforcement.
+            let mut h_hash = std::ptr::null_mut();
+            let mut tiny_obj = [0u8; 4];
+            assert_eq!(
+                BCryptCreateHash(pseudo_sha256, &mut h_hash, tiny_obj.as_mut_ptr(), 4, std::ptr::null_mut(), 0, 0),
+                STATUS_BUFFER_TOO_SMALL
+            );
+            assert_eq!(
+                BCryptCreateHash(pseudo_sha256, &mut h_hash, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0, 0),
+                STATUS_SUCCESS
+            );
+            assert_eq!(BCryptHashData(h_hash, b"abc".as_ptr() as *mut u8, 3, 0), STATUS_SUCCESS);
+            let mut digest = [0u8; 32];
+            assert_eq!(BCryptFinishHash(h_hash, digest.as_mut_ptr(), 32, 0), STATUS_SUCCESS);
+            assert_eq!(
+                digest.as_slice(),
+                hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").as_slice()
+            );
+            // Non-reusable hash must reject further HashData / FinishHash / DuplicateHash calls.
+            assert_eq!(BCryptHashData(h_hash, b"x".as_ptr() as *mut u8, 1, 0), STATUS_INVALID_HANDLE);
+            assert_eq!(BCryptFinishHash(h_hash, digest.as_mut_ptr(), 32, 0), STATUS_INVALID_HANDLE);
+            let mut dup = std::ptr::null_mut();
+            assert_eq!(BCryptDuplicateHash(h_hash, &mut dup, std::ptr::null_mut(), 0, 0), STATUS_INVALID_HANDLE);
+            assert_eq!(BCryptDestroyHash(h_hash), STATUS_SUCCESS);
         }
     }
 }

@@ -28,6 +28,7 @@ mod state;
 mod tests;
 
 pub use copy::{split_subresource, CopyBox, CopyLoc};
+pub use draw::d3d12_sample_position_to_metal;
 pub use opts::{copy_queue_light, take_ios_icb_pass_splits};
 #[allow(unused_imports)]
 pub(crate) use opts::{
@@ -205,6 +206,8 @@ pub struct CommandList {
     compute_pso_bound: bool,
     rt_pso: Option<Arc<crate::rt::pipeline::StateObject>>,
     occlusion: Option<super::query::ActiveOcclusion>,
+    /// Active `PIPELINE_STATISTICS` / `PIPELINE_STATISTICS1` query recording.
+    pub(super) pipeline_stats: Option<super::query::ActivePipelineStats>,
     /// True once a render pass has opened/enabled the current `occlusion` query slot.
     occl_drew: bool,
     /// `MtlBuffer` pointer attached as `visibilityResultBuffer` on the open render pass.
@@ -288,6 +291,7 @@ impl CommandList {
             compute_pso_bound: false,
             rt_pso: None,
             occlusion: None,
+            pipeline_stats: None,
             occl_drew: false,
             enc_vis_buf: None,
             enc_vis_reset: false,
@@ -420,6 +424,7 @@ impl CommandList {
         self.compute_pso_bound = false;
         self.rt_pso = None;
         self.occlusion = None;
+        self.pipeline_stats = None;
         self.occl_drew = false;
         self.enc_vis_buf = None;
         self.enc_vis_reset = false;

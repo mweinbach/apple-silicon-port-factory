@@ -2886,3 +2886,64 @@ fn spatial_audio_render_stream_writes_tap_wav() {
     assert_eq!(side.lines().count(), 2);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn audioclient_conformance_edge_cases() {
+    let _lock = super::audio_test_lock();
+    backend::force_backend(Some(Backend::Null));
+    unsafe {
+        let e = enumerator();
+        let d = default_device(e);
+        let c = activate_client(d);
+
+        // IsFormatSupported(SHARED, NULL, &closest) returns E_POINTER and must still zero closest.
+        let mut closest: *mut WAVEFORMATEX = 0xDEAD_F00Dusize as *mut WAVEFORMATEX;
+        assert_eq!(
+            call!(c, AC_ISFMT, (u32, *const WAVEFORMATEX, *mut *mut WAVEFORMATEX) -> HRESULT; SHARED, std::ptr::null(), &mut closest),
+            E_POINTER
+        );
+        assert!(closest.is_null(), "IsFormatSupported must null-initialize ppClosestMatch even when pFormat is NULL");
+
+        // IAudioClient2::IsOffloadCapable(cat, NULL) returns E_INVALIDARG.
+        let (hr, c2) = qi(c, &IID_IAudioClient2);
+        assert_eq!(hr, S_OK);
+        assert_eq!(call!(c2, AC2_OFFLOAD, (u32, *mut BOOL) -> HRESULT; 0, std::ptr::null_mut()), E_INVALIDARG);
+
+        // IAudioClient2::SetClientProperties validates cbSize (12 or 16 only) and returns
+        // AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE when bIsOffload is TRUE.
+        let bad_sz0: [u32; 4] = [0, 0, 6, 0];
+        let bad_sz20: [u32; 5] = [20, 0, 6, 0, 0];
+        assert_eq!(call!(c2, AC2_PROPS, (*const u32) -> HRESULT; bad_sz0.as_ptr()), E_INVALIDARG);
+        assert_eq!(call!(c2, AC2_PROPS, (*const u32) -> HRESULT; bad_sz20.as_ptr()), E_INVALIDARG);
+
+        let offload_props: [u32; 3] = [12, 1, 6];
+        assert_eq!(
+            call!(c2, AC2_PROPS, (*const u32) -> HRESULT; offload_props.as_ptr()),
+            AUDCLNT_E_ENDPOINT_OFFLOAD_NOT_CAPABLE
+        );
+        let ok_props16: [u32; 4] = [16, 0, 6, 0];
+        assert_eq!(call!(c2, AC2_PROPS, (*const u32) -> HRESULT; ok_props16.as_ptr()), S_OK);
+        release(c2);
+
+        // Initialize WITHOUT EVENTCALLBACK: SetEventHandle(NULL) must return E_INVALIDARG
+        // before AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED, and Reset on an empty stream returns S_OK.
+        let mut mix: *mut WAVEFORMATEX = std::ptr::null_mut();
+        assert_eq!(call!(c, AC_MIXFMT, (*mut *mut WAVEFORMATEX) -> HRESULT; &mut mix), S_OK);
+        assert_eq!(
+            call!(c, AC_INIT, (u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> HRESULT; SHARED, 0, 100_000, 0, mix, std::ptr::null()),
+            S_OK
+        );
+        assert_eq!(call!(c, AC_SETEVENT, (HANDLE) -> HRESULT; std::ptr::null_mut()), E_INVALIDARG);
+        let ev = crate::kernel32::threads::CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+        assert!(!ev.is_null());
+        assert_eq!(call!(c, AC_SETEVENT, (HANDLE) -> HRESULT; ev), AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED);
+        assert_eq!(call!(c, AC_RESET, () -> HRESULT;), S_OK);
+        assert_eq!(call!(c, AC_RESET, () -> HRESULT;), S_OK);
+
+        crate::kernel32::threads::CloseHandle(ev);
+        CoTaskMemFree(mix as P);
+        assert_eq!(release(c), 0);
+        release(d);
+        release(e);
+    }
+}

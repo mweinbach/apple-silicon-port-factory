@@ -450,43 +450,28 @@ fn cuda_error_info(error: u32) -> Option<(&'static CStr, &'static CStr)> {
     }
 }
 
+fn canonical_cuda_export_name(name: &str) -> &str {
+    match name {
+        "cuCtxCreate" => "cuCtxCreate_v2",
+        "cuCtxDestroy" => "cuCtxDestroy_v2",
+        "cuCtxPopCurrent" => "cuCtxPopCurrent_v2",
+        "cuCtxPushCurrent" => "cuCtxPushCurrent_v2",
+        "cuMemcpy2DAsync" => "cuMemcpy2DAsync_v2",
+        "cuStreamDestroy" => "cuStreamDestroy_v2",
+        other => other,
+    }
+}
+
 fn lookup_cuda_proc(name: &str) -> Option<*mut c_void> {
-    let ptr: *const () = match name {
-        "cuInit" => cuInit as *const (),
-        "cuDriverGetVersion" => cuDriverGetVersion as *const (),
-        "cuDeviceGetCount" => cuDeviceGetCount as *const (),
-        "cuDeviceGet" => cuDeviceGet as *const (),
-        "cuGetProcAddress" => cuGetProcAddress as *const (),
-        "cuGetErrorName" => cuGetErrorName as *const (),
-        "cuGetErrorString" => cuGetErrorString as *const (),
-        "cuCtxCreate_v2" | "cuCtxCreate" => cuCtxCreate_v2 as *const (),
-        "cuCtxDestroy_v2" | "cuCtxDestroy" => cuCtxDestroy_v2 as *const (),
-        "cuCtxGetCurrent" => cuCtxGetCurrent as *const (),
-        "cuCtxPopCurrent_v2" | "cuCtxPopCurrent" => cuCtxPopCurrent_v2 as *const (),
-        "cuCtxPushCurrent_v2" | "cuCtxPushCurrent" => cuCtxPushCurrent_v2 as *const (),
-        "cuDestroyExternalMemory" => cuDestroyExternalMemory as *const (),
-        "cuDestroyExternalSemaphore" => cuDestroyExternalSemaphore as *const (),
-        "cuDeviceGetAttribute" => cuDeviceGetAttribute as *const (),
-        "cuDeviceGetLuid" => cuDeviceGetLuid as *const (),
-        "cuExternalMemoryGetMappedMipmappedArray" => {
-            cuExternalMemoryGetMappedMipmappedArray as *const ()
-        }
-        "cuImportExternalMemory" => cuImportExternalMemory as *const (),
-        "cuImportExternalSemaphore" => cuImportExternalSemaphore as *const (),
-        "cuMemcpy2DAsync_v2" | "cuMemcpy2DAsync" => cuMemcpy2DAsync_v2 as *const (),
-        "cuMipmappedArrayDestroy" => cuMipmappedArrayDestroy as *const (),
-        "cuMipmappedArrayGetLevel" => cuMipmappedArrayGetLevel as *const (),
-        "cuSignalExternalSemaphoresAsync" => cuSignalExternalSemaphoresAsync as *const (),
-        "cuStreamCreate" => cuStreamCreate as *const (),
-        "cuStreamDestroy_v2" | "cuStreamDestroy" => cuStreamDestroy_v2 as *const (),
-        "cuSurfObjectCreate" => cuSurfObjectCreate as *const (),
-        "cuSurfObjectDestroy" => cuSurfObjectDestroy as *const (),
-        "cuWaitExternalSemaphoresAsync" => cuWaitExternalSemaphoresAsync as *const (),
-        _ => return None,
-    };
-    let addr = ptr as usize;
+    let canonical = canonical_cuda_export_name(name);
+    let dll = crate::builtin_dlls().iter().find(|d| d.name == "nvcuda.dll")?;
+    let exp = dll.exports.iter().find(|e| e.name == canonical)?;
+    let addr = exp.ptr.0 as usize;
+    if addr == 0 {
+        return None;
+    }
     crate::register_native_va(addr as u64, addr);
-    Some(ptr as *mut c_void)
+    Some(addr as *mut c_void)
 }
 
 // ---------------------------------------------------------------------------

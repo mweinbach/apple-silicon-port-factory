@@ -26,7 +26,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
 // Float-taking Win64 DLL exports go through EXTRA_EXPORTS + win64_bridge!
-// so ARM64 unpacks Win64 XMM0/XMM1 + GPR slots identically to x86-64.
+// so ARM64 unpacks Win64 XMM0..XMM2 + GPR slots identically to x86-64.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export {
         name: "D2D1MakeRotateMatrix",
@@ -35,6 +35,18 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export {
         name: "D2D1MakeSkewMatrix",
         ptr: crate::Ptr(crate::bridge_entry!(d2d1_make_skew_matrix_impl)),
+    },
+    crate::Export {
+        name: "D2D1SinCos",
+        ptr: crate::Ptr(crate::bridge_entry!(d2d1_sin_cos_impl)),
+    },
+    crate::Export {
+        name: "D2D1Tan",
+        ptr: crate::Ptr(crate::bridge_entry!(d2d1_tan_impl)),
+    },
+    crate::Export {
+        name: "D2D1Vec3Length",
+        ptr: crate::Ptr(crate::bridge_entry!(d2d1_vec3_length_impl)),
     },
 ];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -154,6 +166,34 @@ unsafe extern "win64" fn fac_create_path_geom(this: PFactory, out: *mut *mut c_v
     out.write_unaligned(obj as *mut c_void);
     S_OK
 }
+unsafe fn resolve_stroke_dashes(
+    dash_style: u32,
+    dashes: *const f32,
+    dashes_count: u32,
+) -> Result<Vec<f32>, HRESULT> {
+    if dash_style == D2D1_DASH_STYLE_CUSTOM {
+        if dashes.is_null() || dashes_count == 0 {
+            return Err(E_INVALIDARG);
+        }
+        let mut d = Vec::with_capacity(dashes_count as usize);
+        for i in 0..(dashes_count as usize) {
+            d.push(dashes.add(i).read_unaligned());
+        }
+        return Ok(d);
+    }
+    if !dashes.is_null() && dashes_count > 0 {
+        return Err(E_INVALIDARG);
+    }
+    match dash_style {
+        D2D1_DASH_STYLE_SOLID => Ok(Vec::new()),
+        D2D1_DASH_STYLE_DASH => Ok(vec![2.0, 2.0]),
+        D2D1_DASH_STYLE_DOT => Ok(vec![0.0, 2.0]),
+        D2D1_DASH_STYLE_DASH_DOT => Ok(vec![2.0, 2.0, 0.0, 2.0]),
+        D2D1_DASH_STYLE_DASH_DOT_DOT => Ok(vec![2.0, 2.0, 0.0, 2.0, 0.0, 2.0]),
+        _ => Err(E_INVALIDARG),
+    }
+}
+
 unsafe extern "win64" fn fac_create_stroke_style(
     this: PFactory,
     props: *const D2D1_STROKE_STYLE_PROPERTIES,
@@ -161,15 +201,16 @@ unsafe extern "win64" fn fac_create_stroke_style(
     dashes_count: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || props.is_null() || out.is_null() { return E_POINTER; }
-    let Some(fac) = ComPtr::retain(this as *mut c_void) else { return E_INVALIDARG; };
-    let p = props.read_unaligned();
-    let mut d = Vec::new();
-    if !dashes.is_null() && dashes_count > 0 {
-        for i in 0..(dashes_count as usize) {
-            d.push(dashes.add(i).read_unaligned());
-        }
+    if !out.is_null() {
+        out.write_unaligned(std::ptr::null_mut());
     }
+    if this.is_null() || props.is_null() || out.is_null() { return E_POINTER; }
+    let p = props.read_unaligned();
+    let d = match resolve_stroke_dashes(p.dashStyle, dashes, dashes_count) {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    let Some(fac) = ComPtr::retain(this as *mut c_void) else { return E_INVALIDARG; };
     let obj = ComObj::new(
         stroke_style_vtbl(),
         StrokeStyleInner { factory: fac, data: StrokeStyleData { props: p, transform_type: 0, dashes: d } },
@@ -310,15 +351,16 @@ unsafe extern "win64" fn fac_create_stroke_style1(
     dashes_count: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
-    if this.is_null() || props1.is_null() || out.is_null() { return E_POINTER; }
-    let Some(fac) = ComPtr::retain(this as *mut c_void) else { return E_INVALIDARG; };
-    let p = props1.read_unaligned();
-    let mut d = Vec::new();
-    if !dashes.is_null() && dashes_count > 0 {
-        for i in 0..(dashes_count as usize) {
-            d.push(dashes.add(i).read_unaligned());
-        }
+    if !out.is_null() {
+        out.write_unaligned(std::ptr::null_mut());
     }
+    if this.is_null() || props1.is_null() || out.is_null() { return E_POINTER; }
+    let p = props1.read_unaligned();
+    let d = match resolve_stroke_dashes(p.base.dashStyle, dashes, dashes_count) {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    let Some(fac) = ComPtr::retain(this as *mut c_void) else { return E_INVALIDARG; };
     let obj = ComObj::new(
         stroke_style_vtbl(),
         StrokeStyleInner {
@@ -529,6 +571,123 @@ pub unsafe extern "win64" fn D2D1InvertMatrix(matrix: *mut D2D1_MATRIX_3X2_F) ->
     } else {
         FALSE
     }
+}
+
+/// Spectral norm (maximum singular value) of the upper-left 2x2 submatrix.
+// Based on Wine 11.23 dlls/d2d1/factory.c (LGPL-2.1-or-later)
+pub unsafe extern "win64" fn D2D1ComputeMaximumScaleFactor(matrix: *const D2D1_MATRIX_3X2_F) -> f32 {
+    if matrix.is_null() {
+        return 0.0;
+    }
+    let m = matrix.read_unaligned();
+    let a1 = m.m11 * m.m11 + m.m21 * m.m21;
+    let a2 = m.m12 * m.m12 + m.m22 * m.m22;
+    let c = m.m11 * m.m12 + m.m21 * m.m22;
+    (0.5 * (a1 + a2 + ((a1 - a2) * (a1 - a2) + 4.0 * c * c).sqrt())).sqrt()
+}
+
+// Based on Wine 11.23 dlls/d2d1/factory.c (LGPL-2.1-or-later)
+unsafe extern "win64" fn d2d1_sin_cos_impl(angle: f32, s: *mut f32, c: *mut f32) {
+    let (sv, cv) = angle.sin_cos();
+    if !s.is_null() {
+        s.write_unaligned(sv);
+    }
+    if !c.is_null() {
+        c.write_unaligned(cv);
+    }
+}
+crate::win64_bridge!(fn d2d1_sin_cos_impl(f32, *mut f32, *mut f32) -> ());
+
+pub unsafe fn D2D1SinCos(angle: f32, s: *mut f32, c: *mut f32) {
+    d2d1_sin_cos_impl(angle, s, c);
+}
+
+unsafe extern "win64" fn d2d1_tan_impl(angle: f32) -> f32 {
+    angle.tan()
+}
+crate::win64_bridge!(fn d2d1_tan_impl(f32) -> f32);
+
+pub unsafe fn D2D1Tan(angle: f32) -> f32 {
+    d2d1_tan_impl(angle)
+}
+
+unsafe extern "win64" fn d2d1_vec3_length_impl(x: f32, y: f32, z: f32) -> f32 {
+    (x * x + y * y + z * z).sqrt()
+}
+crate::win64_bridge!(fn d2d1_vec3_length_impl(f32, f32, f32) -> f32);
+
+pub unsafe fn D2D1Vec3Length(x: f32, y: f32, z: f32) -> f32 {
+    d2d1_vec3_length_impl(x, y, z)
+}
+
+/// IEC 61966-2-1 linear -> sRGB transfer function.
+// Based on Wine 11.23 dlls/d2d1/factory.c (LGPL-2.1-or-later)
+#[inline]
+fn srgb_transfer_function(x: f32) -> f32 {
+    if x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else if x <= 0.003_130_8 {
+        12.92 * x
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// IEC 61966-2-1 sRGB -> linear (scRGB) inverse transfer function.
+#[inline]
+fn srgb_inverse_transfer_function(x: f32) -> f32 {
+    if x <= 0.0 {
+        0.0
+    } else if x >= 1.0 {
+        1.0
+    } else if x <= 0.040_45 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Win64 ABI: 16-byte `D2D1_COLOR_F` is returned via hidden `sret` pointer in `rcx`.
+// Based on Wine 11.23 dlls/d2d1/factory.c (LGPL-2.1-or-later)
+pub unsafe extern "win64" fn D2D1ConvertColorSpace(
+    sret: *mut D2D1_COLOR_F,
+    src_color_space: u32,
+    dst_color_space: u32,
+    color: *const D2D1_COLOR_F,
+) -> *mut D2D1_COLOR_F {
+    let out = if color.is_null()
+        || src_color_space == D2D1_COLOR_SPACE_CUSTOM
+        || dst_color_space == D2D1_COLOR_SPACE_CUSTOM
+    {
+        D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+    } else {
+        let c = color.read_unaligned();
+        if src_color_space == dst_color_space {
+            c
+        } else if src_color_space == D2D1_COLOR_SPACE_SRGB && dst_color_space == D2D1_COLOR_SPACE_SCRGB {
+            D2D1_COLOR_F {
+                r: srgb_inverse_transfer_function(c.r),
+                g: srgb_inverse_transfer_function(c.g),
+                b: srgb_inverse_transfer_function(c.b),
+                a: c.a,
+            }
+        } else if src_color_space == D2D1_COLOR_SPACE_SCRGB && dst_color_space == D2D1_COLOR_SPACE_SRGB {
+            D2D1_COLOR_F {
+                r: srgb_transfer_function(c.r),
+                g: srgb_transfer_function(c.g),
+                b: srgb_transfer_function(c.b),
+                a: c.a,
+            }
+        } else {
+            D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }
+        }
+    };
+    if !sret.is_null() {
+        sret.write_unaligned(out);
+    }
+    sret
 }
 
 // ============================================================================

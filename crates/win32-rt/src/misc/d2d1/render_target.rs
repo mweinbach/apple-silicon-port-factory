@@ -4,8 +4,8 @@
 use super::abi::*;
 use super::geometry::{
     drawing_state_block_from_ptr, ellipse_subpath, expand_strokes, geometry_from_ptr, layer_vtbl,
-    mesh_vtbl, point_in_subpaths, rect_subpath, rounded_rect_subpath, stroke_style_from_ptr,
-    subpaths_bounds, transform_subpaths, LayerInner, MeshInner, SubPath,
+    mesh_from_ptr, mesh_vtbl, point_in_subpaths, rect_subpath, rounded_rect_subpath,
+    stroke_style_from_ptr, subpaths_bounds, transform_subpaths, LayerInner, MeshInner, SubPath,
 };
 use super::raster::{
     bitmap_brush_vtbl, bitmap_from_ptr, brush_from_ptr, grad_stops_from_ptr, grad_stops_vtbl,
@@ -720,9 +720,15 @@ unsafe extern "win64" fn rt_create_layer(this: PRT, size: *const D2D1_SIZE_F, ou
 }
 
 // Slot 14: CreateMesh
-unsafe extern "win64" fn rt_create_mesh(this: PRT, out: *mut *mut c_void) -> HRESULT {
+pub(super) unsafe extern "win64" fn rt_create_mesh(this: PRT, out: *mut *mut c_void) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let obj = ComObj::new(mesh_vtbl(), MeshInner { factory: ComObj::inner(this).factory.clone() });
+    let obj = ComObj::new(
+        mesh_vtbl(),
+        MeshInner {
+            factory: ComObj::inner(this).factory.clone(),
+            triangles: Arc::new(Mutex::new(Vec::new())),
+        },
+    );
     out.write_unaligned(obj as *mut c_void);
     S_OK
 }
@@ -866,7 +872,24 @@ pub(super) unsafe extern "win64" fn rt_fill_geometry(
 }
 
 // Slot 24: FillMesh
-unsafe extern "win64" fn rt_fill_mesh(_this: PRT, _mesh: *mut c_void, _brush: *mut c_void) {}
+pub(super) unsafe extern "win64" fn rt_fill_mesh(this: PRT, mesh: *mut c_void, brush: *mut c_void) {
+    if this.is_null() { return; }
+    let (Some(m), Some(b)) = (mesh_from_ptr(mesh), brush_from_ptr(brush)) else { return; };
+    let tris = m.triangles.lock().unwrap();
+    if tris.is_empty() {
+        return;
+    }
+    let polys: Vec<SubPath> = tris
+        .iter()
+        .map(|t| SubPath {
+            points: vec![(t.point1.x, t.point1.y), (t.point2.x, t.point2.y), (t.point3.x, t.point3.y)],
+            closed: true,
+            filled: true,
+        })
+        .collect();
+    let st = ComObj::inner(this).state.lock().unwrap();
+    render_polygons_with_brush(&st, &polys, D2D1_FILL_MODE_WINDING, &b.snapshot(), None);
+}
 
 // Slot 25: FillOpacityMask
 unsafe extern "win64" fn rt_fill_opacity_mask(

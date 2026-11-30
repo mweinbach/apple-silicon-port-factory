@@ -322,15 +322,33 @@ pub struct NriFrameBuffer {
     pub(super) clears: Vec<NriClearDesc>,
 }
 
+/// Backing storage kind for an [`NriQueryPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NriQueryPoolKind {
+    /// Standard D3D12 `ID3D12QueryHeap` (`TIMESTAMP`, `OCCLUSION`, `PIPELINE_STATISTICS`).
+    D3d12Heap,
+    /// GPU-resident D3D12 `ALLOW_UNORDERED_ACCESS` buffer (`capacity * 8` bytes)
+    /// backing `ACCELERATION_STRUCTURE_COMPACTED_SIZE` queries (populated via DXR
+    /// `EmitRaytracingAccelerationStructurePostbuildInfo` and resolved via
+    /// `CopyBufferRegion`).
+    AccelCompactedSize,
+}
+
 pub struct NriQueryPool {
+    pub(super) kind: NriQueryPoolKind,
     pub(super) d3d12_query_heap: *mut c_void,
+    pub(super) compacted_size_buffer: *mut c_void,
     pub(super) d3d12_query_type: u32,
+    pub(super) capacity: u32,
     pub(super) query_size: u32,
 }
 
 impl Drop for NriQueryPool {
     fn drop(&mut self) {
-        unsafe { com_release(self.d3d12_query_heap) };
+        unsafe {
+            com_release(self.d3d12_query_heap);
+            com_release(self.compacted_size_buffer);
+        }
     }
 }
 
@@ -1376,16 +1394,76 @@ pub(super) unsafe extern "win64" fn core_create_query_pool(
         return NRI_RESULT_INVALID_ARGUMENT;
     }
     let qd = rd(desc_ptr);
-    let (heap_ty, query_ty, elem_size) = match qd.query_type {
-        0 => (1u32, 2u32, 8u32), // TIMESTAMP: D3D12_QUERY_HEAP_TYPE_TIMESTAMP=1, D3D12_QUERY_TYPE_TIMESTAMP=2
-        1 => (0u32, 0u32, 8u32), // OCCLUSION: D3D12_QUERY_HEAP_TYPE_OCCLUSION=0, D3D12_QUERY_TYPE_OCCLUSION=0
-        2 | 3 => {
-            crate::stub!(
-                "CreateQueryPool: queryType {} is not supported on Metal",
-                qd.query_type
-            );
-            return NRI_RESULT_UNSUPPORTED;
+    if qd.capacity == 0 {
+        return NRI_RESULT_INVALID_ARGUMENT;
+    }
+    if qd.query_type == 3 {
+        // ACCELERATION_STRUCTURE_COMPACTED_SIZE: backed by a GPU-resident D3D12 UAV buffer
+        // (`capacity * 8` bytes) written by `EmitRaytracingAccelerationStructurePostbuildInfo`
+        // (`CmdWriteAccelerationStructuresSizes`) and resolved into destination buffers via
+        // `CopyBufferRegion` (`CmdCopyQueries`).
+        let Some(byte_size) = (qd.capacity as u64).checked_mul(size_of::<u64>() as u64) else {
+            return NRI_RESULT_INVALID_ARGUMENT;
+        };
+        let props = HeapProperties {
+            Type: heap_type::DEFAULT,
+            CPUPageProperty: 0,
+            MemoryPoolPreference: 0,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+        };
+        let rdesc = ResourceDesc {
+            Dimension: dim::BUFFER,
+            Alignment: 0,
+            Width: byte_size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: 0,
+            SampleCount: 1,
+            SampleQuality: 0,
+            Layout: 1, // ROW_MAJOR
+            Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
+        };
+        let mut buf: *mut c_void = ptr::null_mut();
+        let hr = d3d12_dev_create_committed_resource(
+            (*device).d3d12_device,
+            &props,
+            0,
+            &rdesc,
+            0x8, // D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+            ptr::null(),
+            &mut buf,
+        );
+        if hr < 0 || buf.is_null() {
+            return hresult_to_nri(hr);
         }
+        wr(
+            out,
+            Box::into_raw(Box::new(NriQueryPool {
+                kind: NriQueryPoolKind::AccelCompactedSize,
+                d3d12_query_heap: ptr::null_mut(),
+                compacted_size_buffer: buf,
+                d3d12_query_type: 0,
+                capacity: qd.capacity,
+                query_size: size_of::<u64>() as u32,
+            })),
+        );
+        return NRI_RESULT_SUCCESS;
+    }
+
+    let (heap_ty, query_ty, elem_size) = match qd.query_type {
+        // TIMESTAMP: D3D12_QUERY_HEAP_TYPE_TIMESTAMP=1, D3D12_QUERY_TYPE_TIMESTAMP=2
+        0 => (1u32, 2u32, size_of::<u64>() as u32),
+        // OCCLUSION: D3D12_QUERY_HEAP_TYPE_OCCLUSION=0, D3D12_QUERY_TYPE_OCCLUSION=0
+        1 => (0u32, 0u32, size_of::<u64>() as u32),
+        // PIPELINE_STATISTICS: D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS=2,
+        // D3D12_QUERY_TYPE_PIPELINE_STATISTICS=3, stride = sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) = 88
+        2 => (
+            d3d12_metal::metal::query::heap_type::PIPELINE_STATISTICS,
+            d3d12_metal::metal::query::query_type::PIPELINE_STATISTICS,
+            size_of::<d3d12_metal::metal::query::PipelineStatisticsData>() as u32,
+        ),
         _ => return NRI_RESULT_INVALID_ARGUMENT,
     };
     let d3d_desc = QueryHeapDesc {
@@ -1401,8 +1479,11 @@ pub(super) unsafe extern "win64" fn core_create_query_pool(
     wr(
         out,
         Box::into_raw(Box::new(NriQueryPool {
+            kind: NriQueryPoolKind::D3d12Heap,
             d3d12_query_heap: heap,
+            compacted_size_buffer: ptr::null_mut(),
             d3d12_query_type: query_ty,
+            capacity: qd.capacity,
             query_size: elem_size,
         })),
     );
@@ -1760,7 +1841,12 @@ pub(super) unsafe extern "win64" fn core_set_query_pool_name(
     name: *const u8,
 ) {
     if !obj.is_null() {
-        d3d12_set_name_cstr((*obj).d3d12_query_heap, name);
+        match (*obj).kind {
+            NriQueryPoolKind::D3d12Heap => d3d12_set_name_cstr((*obj).d3d12_query_heap, name),
+            NriQueryPoolKind::AccelCompactedSize => {
+                d3d12_set_name_cstr((*obj).compacted_size_buffer, name);
+            }
+        }
     }
 }
 pub(super) unsafe extern "win64" fn core_set_cmdbuf_name(

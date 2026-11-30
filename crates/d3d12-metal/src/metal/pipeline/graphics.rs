@@ -1502,4 +1502,127 @@ impl GraphicsPipeline {
             .map(|_| ())
             .map_err(|e| format!("render pipeline (icb prewarm): {e}"))
     }
+
+    /// Test-only helper: build a real Metal 4 `GraphicsPipeline` from inline MSL
+    /// without requiring `libmetalirconverter.dylib` on the test host.
+    #[cfg(test)]
+    pub(crate) fn new_test_msl(
+        msl: &str,
+        vs_name: &str,
+        fs_name: &str,
+        rtv_format_dxgi: u32,
+        sample_count: u32,
+        label: &str,
+    ) -> Result<Self, String> {
+        use dxil_metal::root_signature::{RootSignatureDesc, RootSignatureVersion};
+        use dxil_metal::{ShaderReflection, ShaderStage, StageInfo};
+
+        let d = crate::metal::device().ok_or("no Metal 4 device")?;
+        let lib = d
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str(msl), None)
+            .map_err(|e| format!("newLibraryWithSource({label}): {e}"))?;
+        let desc = MTL4RenderPipelineDescriptor::new();
+        desc.setVertexFunctionDescriptor(Some(&super::function_descriptor(&lib, vs_name)));
+        desc.setFragmentFunctionDescriptor(Some(&super::function_descriptor(&lib, fs_name)));
+        unsafe { desc.setRasterSampleCount(sample_count.max(1) as usize) };
+        desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
+        let mtl_fmt = crate::format::info(rtv_format_dxgi).mtl;
+        let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+        ca.setPixelFormat(mtl_fmt);
+        desc.setLabel(Some(&NSString::from_str(label)));
+        let pso = pso_cache()?
+            .render_pipeline(None, &desc)
+            .map_err(|e| format!("render_pipeline({label}): {e}"))?;
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+            flags: 0,
+        });
+        let dummy_vs = Arc::new(CompiledShader {
+            metallib: Vec::new(),
+            function_name: vs_name.to_string(),
+            stage: ShaderStage::Vertex,
+            reflection: ShaderReflection {
+                stage: ShaderStage::Vertex,
+                function_name: vs_name.to_string(),
+                resources: Vec::new(),
+                needs_function_constants: false,
+                function_constants: Vec::new(),
+                info: StageInfo::Vertex {
+                    instance_id_index: -1,
+                    vertex_id_index: -1,
+                    vertex_output_size_in_bytes: 16,
+                    needs_draw_params: false,
+                    inputs: Vec::new(),
+                },
+                json: String::new(),
+            },
+            key: 0,
+        });
+        let dummy_ps = Arc::new(CompiledShader {
+            metallib: Vec::new(),
+            function_name: fs_name.to_string(),
+            stage: ShaderStage::Fragment,
+            reflection: ShaderReflection {
+                stage: ShaderStage::Fragment,
+                function_name: fs_name.to_string(),
+                resources: Vec::new(),
+                needs_function_constants: false,
+                function_constants: Vec::new(),
+                info: StageInfo::Fragment {
+                    num_render_targets: 1,
+                    rt_index_int: 0,
+                    discards: false,
+                },
+                json: String::new(),
+            },
+            key: 0,
+        });
+        let ds = depth_stencil_state(&DepthStencilState::default())?;
+        Ok(GraphicsPipeline {
+            uid: super::next_pso_uid(),
+            pso,
+            rs,
+            raster: RasterState {
+                cull: MTLCullMode::None,
+                ..RasterState::default()
+            },
+            blend: crate::state::blend_state(&BlendDesc::default()),
+            depth_stencil: ds,
+            depth_bounds: false,
+            needs_draw_params: false,
+            topology_type: 3,
+            strip_cut: 0,
+            rtv_formats: vec![rtv_format_dxgi],
+            dsv_format: 0,
+            sample_count: sample_count.max(1),
+            vertex_slots: 0,
+            pre_raster_reads: 0,
+            vs_reads_cbv_or_ia: false,
+            writes_uav: false,
+            sm66_pre_raster_reads: 0,
+            sm66_vs_reads_cbv_or_ia: false,
+            sm66_writes_uav: false,
+            sm66_narrowed: false,
+            vs_writes_uav: false,
+            ps_writes_uav: false,
+            ps_read_classes: 0,
+            ps_srv_uav_classes: 0,
+            uses_uav: false,
+            vs_access: ComputeAccess::opaque(),
+            ps_access: Some(ComputeAccess::opaque()),
+            vs_plans: super::StageSlotPlans::from_access(&ComputeAccess::opaque()),
+            ps_plans: Some(super::StageSlotPlans::from_access(&ComputeAccess::opaque())),
+            vs_hk_profile: HandleKindProfile::OPAQUE,
+            ps_hk_profile: Some(HandleKindProfile::OPAQUE),
+            vs: dummy_vs,
+            ps: Some(dummy_ps),
+            gs_emu: None,
+            tess_emu: None,
+            icb_desc: None,
+            icb_pso: OnceLock::new(),
+        })
+    }
 }

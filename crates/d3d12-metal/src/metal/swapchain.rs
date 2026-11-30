@@ -939,6 +939,208 @@ fn staging_format(buffers: &[Arc<Resource>]) -> Result<MTLPixelFormat, String> {
     Ok(buffers.first().and_then(|b| b.texture()).ok_or("back buffer is not a texture")?.pixelFormat())
 }
 
+struct RgbaLayerPresenter {
+    queue: Queue,
+    alloc: CommandAllocator,
+    cb: Retained<super::queue::MtlCommandBuffer>,
+    upload_tex: Option<(u32, u32, Retained<ProtocolObject<dyn MTLTexture>>)>,
+    /// Last `(layer_ptr, width, height, vsync)` configured on the main thread.
+    configured_layer: Option<(usize, u32, u32, bool)>,
+}
+unsafe impl Send for RgbaLayerPresenter {}
+
+fn rgba_layer_presenter() -> Result<&'static Mutex<RgbaLayerPresenter>, String> {
+    static PRESENTER: std::sync::OnceLock<Result<Mutex<RgbaLayerPresenter>, String>> =
+        std::sync::OnceLock::new();
+    PRESENTER
+        .get_or_init(|| {
+            let d = super::device().ok_or_else(|| "no Metal 4 device".to_string())?;
+            let queue = Queue::new(ListType::Direct, "rgba-present")
+                .ok_or_else(|| "failed to create rgba-present queue".to_string())?;
+            let alloc = CommandAllocator::new(ListType::Direct)
+                .ok_or_else(|| "failed to create rgba-present command allocator".to_string())?;
+            let cb = d
+                .dev
+                .newCommandBuffer()
+                .ok_or_else(|| "failed to create rgba-present command buffer".to_string())?;
+            Ok(Mutex::new(RgbaLayerPresenter {
+                queue,
+                alloc,
+                cb,
+                upload_tex: None,
+                configured_layer: None,
+            }))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+/// Upload a top-down `RGBA8` CPU framebuffer (`width * height * 4` bytes) and
+/// present it onto a live `CAMetalLayer` via Metal 4 (`render_present_pass`).
+///
+/// Used by software-rasterized window surfaces (e.g. `opengl32!wglSwapBuffers`
+/// and `gdi32!SwapBuffers`) so rendered frames reach the platform window
+/// surface without importing `objc2-metal` outside `d3d12-metal`.
+///
+/// # Safety
+/// `layer_ptr` must be a valid, live `CAMetalLayer*`.
+pub unsafe fn present_rgba_to_layer(
+    layer_ptr: *mut std::ffi::c_void,
+    width: u32,
+    height: u32,
+    rgba_top_down: &[u8],
+    vsync: bool,
+    main: MainSync,
+) -> Result<(), String> {
+    if layer_ptr.is_null() {
+        return Err("null CAMetalLayer".into());
+    }
+    if width == 0 || height == 0 {
+        return Err("zero-sized framebuffer".into());
+    }
+    let row_bytes = (width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "framebuffer row overflow".to_string())?;
+    let expected = row_bytes
+        .checked_mul(height as usize)
+        .ok_or_else(|| "framebuffer size overflow".to_string())?;
+    if rgba_top_down.len() < expected {
+        return Err(format!(
+            "framebuffer too small: got {} bytes, need {expected}",
+            rgba_top_down.len()
+        ));
+    }
+
+    let d = super::device().ok_or_else(|| "Metal 4 device unavailable".to_string())?;
+    let layer = Retained::retain(layer_ptr as *mut CAMetalLayer)
+        .map(LayerRef)
+        .ok_or_else(|| "failed to retain CAMetalLayer".to_string())?;
+    let layer_key = layer_ptr as usize;
+
+    let presenter_mtx = rgba_layer_presenter()?;
+    let mut p = presenter_mtx.lock().unwrap_or_else(|e| e.into_inner());
+    p.queue.wait_idle();
+
+    let layer_changed = p.configured_layer.map(|(k, _, _, _)| k) != Some(layer_key);
+    if p.configured_layer != Some((layer_key, width, height, vsync)) {
+        let l = &layer;
+        let dev = &d.dev;
+        let configured = std::sync::atomic::AtomicBool::new(false);
+        let configured_ref = &configured;
+        main(Box::new(move || {
+            l.0.setDevice(Some(dev));
+            l.0.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            l.0.setFramebufferOnly(true);
+            l.0.setMaximumDrawableCount(3);
+            #[cfg(target_os = "macos")]
+            l.0.setDisplaySyncEnabled(vsync);
+            #[cfg(not(target_os = "macos"))]
+            let _ = vsync;
+            l.0.setDrawableSize(objc2_core_foundation::CGSize {
+                width: width as f64,
+                height: height as f64,
+            });
+            if let Err(e) = unsafe { apply_layer_colorspace(&l.0, 0) } {
+                log::warn!(target: "d3d", "rgba present: colorspace setup failed: {e}");
+            }
+            configured_ref.store(true, std::sync::atomic::Ordering::Release);
+        }));
+        if !configured.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("main thread unavailable to configure CAMetalLayer".into());
+        }
+        if layer_changed {
+            p.queue.q.addResidencySet(&layer.0.residencySet());
+        }
+        p.configured_layer = Some((layer_key, width, height, vsync));
+    }
+
+    let need_tex = p
+        .upload_tex
+        .as_ref()
+        .is_none_or(|(tw, th, _)| *tw != width || *th != height);
+    if need_tex {
+        if let Some((_, _, old)) = p.upload_tex.take() {
+            d.remove_resident(ProtocolObject::from_ref(&*old));
+        }
+        let td = MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA8Unorm,
+            width as usize,
+            height as usize,
+            false,
+        );
+        td.setStorageMode(MTLStorageMode::Shared);
+        td.setUsage(MTLTextureUsage::ShaderRead);
+        let tex = d
+            .dev
+            .newTextureWithDescriptor(&td)
+            .ok_or_else(|| "failed to allocate RGBA upload texture".to_string())?;
+        tex.setLabel(Some(&objc2_foundation::NSString::from_str(
+            "rgba present upload",
+        )));
+        d.add_resident(ProtocolObject::from_ref(&*tex));
+        d.commit_residency();
+        p.upload_tex = Some((width, height, tex));
+    }
+
+    let upload_tex = p
+        .upload_tex
+        .as_ref()
+        .map(|(_, _, t)| t.clone())
+        .ok_or_else(|| "upload texture missing".to_string())?;
+    let Some(src_ptr) = std::ptr::NonNull::new(rgba_top_down.as_ptr() as *mut std::ffi::c_void) else {
+        return Err("null pixel buffer".into());
+    };
+    upload_tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+        MTLRegion {
+            origin: MTLOrigin { x: 0, y: 0, z: 0 },
+            size: MTLSize {
+                width: width as usize,
+                height: height as usize,
+                depth: 1,
+            },
+        },
+        0,
+        src_ptr,
+        row_bytes,
+    );
+
+    objc2::rc::autoreleasepool(|_| {
+        let drawable = layer
+            .0
+            .nextDrawable()
+            .ok_or_else(|| "CAMetalLayer nextDrawable returned nil".to_string())?;
+        p.alloc.reset();
+        if super::device::shader_validation_enabled() {
+            if let Some(fresh) = d.dev.newCommandBuffer() {
+                p.cb = fresh;
+            }
+        }
+        let cb = p.cb.clone();
+        cb.beginCommandBufferWithAllocator(&p.alloc.a);
+        let dst_tex = drawable.texture();
+        let keep_views = super::present_thread::render_present_pass(
+            &cb,
+            &upload_tex,
+            None,
+            &dst_tex,
+            MTLStages::All,
+            None,
+        )?;
+        cb.endCommandBuffer();
+
+        let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
+        p.queue.q.waitForDrawable(md);
+        let v = p.queue.submit(&[&cb]);
+        if !keep_views.is_empty() {
+            p.queue.defer_release(Box::new(keep_views));
+        }
+        p.queue.q.signalDrawable(md);
+        md.present();
+        p.queue.timeline.wait_cpu(v, u64::MAX);
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1921,5 +2123,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn present_rgba_to_layer_validates_inputs_and_presents_on_gpu() {
+        let px = [0xFFu8, 0x20, 0x10, 0xFF].repeat(16);
+        assert!(unsafe {
+            present_rgba_to_layer(std::ptr::null_mut(), 4, 4, &px, true, &|f| f())
+        }
+        .is_err());
+        let layer = CAMetalLayer::new();
+        let layer_ptr = Retained::as_ptr(&layer) as *mut std::ffi::c_void;
+        assert!(unsafe { present_rgba_to_layer(layer_ptr, 0, 4, &px, true, &|f| f()) }.is_err());
+        assert!(unsafe { present_rgba_to_layer(layer_ptr, 4, 4, &px[..12], true, &|f| f()) }.is_err());
+        if super::super::device().is_none() {
+            return;
+        }
+        // Main-thread unavailability must fail honestly rather than presenting to an unconfigured layer.
+        assert!(unsafe { present_rgba_to_layer(layer_ptr, 4, 4, &px, true, &|_f| {}) }.is_err());
+        // Full Metal 4 RGBA8 -> BGRA8 CAMetalLayer present.
+        unsafe { present_rgba_to_layer(layer_ptr, 4, 4, &px, true, &|f| f()) }
+            .expect("present_rgba_to_layer should present onto CAMetalLayer");
+        // Second present with resized dimensions reconfigures layer and upload texture cleanly.
+        let px_big = [0x10u8, 0x80, 0xFF, 0xFF].repeat(64);
+        unsafe { present_rgba_to_layer(layer_ptr, 8, 8, &px_big, false, &|f| f()) }
+            .expect("present_rgba_to_layer resize should succeed");
     }
 }

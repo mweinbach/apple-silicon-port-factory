@@ -252,6 +252,14 @@ pub fn set_last_error(e: u32) {
     unsafe { set_field(current(), off::LAST_ERROR, e) }
 }
 
+pub fn last_status() -> u32 {
+    unsafe { field(current(), off::LAST_STATUS) }
+}
+
+pub fn set_last_status(s: u32) {
+    unsafe { set_field(current(), off::LAST_STATUS, s) }
+}
+
 // ---------------------------------------------------------------------------
 // PEB
 // ---------------------------------------------------------------------------
@@ -436,12 +444,28 @@ static KUSER_SHADOW: AtomicUsize = AtomicUsize::new(0);
 /// Initialize a `KUSER_SHARED_DATA` page (either at `0x7FFE0000` directly or
 /// in a shadow page used by the ARM64 signal trap handler).
 unsafe fn init_kuser_page(k: *mut u8) {
+    let ncpus = crate::process::num_cpus().max(1);
     set_field(k, 0x004, 0x0FA0_0000u32); // TickCountMultiplier (15.625 * 2^24)
+    // TimeZoneBias (KSYSTEM_TIME at +0x020) and TimeZoneId (+0x240) from host localtime.
+    let mut now_sec: libc::time_t = 0;
+    libc::time(&mut now_sec);
+    let mut local_tm: libc::tm = std::mem::zeroed();
+    let (tz_bias_100ns, tz_id) = if !libc::localtime_r(&now_sec, &mut local_tm).is_null() {
+        // Windows TimeZoneBias = UTC - LocalTime (in 100ns units).
+        let bias = (-(local_tm.tm_gmtoff as i64)).saturating_mul(10_000_000) as u64;
+        let id = if local_tm.tm_isdst > 0 { 2u32 } else { 1u32 };
+        (bias, id)
+    } else {
+        (0u64, 1u32)
+    };
+    write_ksystem_time(k.add(0x020), tz_bias_100ns);
     set_field(k, 0x02C, 0x8664u16);
     set_field(k, 0x02E, 0x8664u16);
     for (i, c) in "C:\\Windows".encode_utf16().enumerate() {
         set_field(k, 0x030 + i * 2, c);
     }
+    set_field(k, 0x240, tz_id); // TimeZoneId
+    set_field(k, 0x244, 0x0020_0000u32); // LargePageMinimum (2 MiB)
     set_field(k, 0x260, OS_BUILD);
     set_field(k, 0x264, 1u32); // NtProductWinNt
     set_field(k, 0x268, 1u8);
@@ -451,8 +475,36 @@ unsafe fn init_kuser_page(k: *mut u8) {
     for f in 0..64u32 {
         set_field(k, 0x274 + f as usize, crate::kernel32::sysinfo::processor_feature(f) as u8);
     }
+    set_field(k, 0x2D0, 0x0100u32); // SuiteMask (VER_SUITE_SINGLEUSERTS)
+    set_field(k, 0x2D5, 2u8); // NXSupportPolicy (OptIn)
     set_field(k, 0x2E8, (crate::process::physical_memory() / 4096) as u32);
     set_field(k, 0x300, 10_000_000i64); // QpcFrequency
+    let cookie = std::process::id().wrapping_mul(0x9E37_79B1) ^ 0x5A5A_A5A5 | 1;
+    set_field(k, 0x330, cookie); // Cookie (non-zero pointer-encoding cookie)
+    set_field(k, 0x36A, ncpus.min(u16::MAX as u32) as u16); // UnparkedProcessorCount
+    set_field(k, 0x3C0, ncpus); // ActiveProcessorCount
+    set_field(k, 0x3C4, 1u8); // ActiveGroupCount
+
+    // XSTATE_CONFIGURATION at +0x3D8 (matches GetEnabledXStateFeatures and CPUID leaf 0xD):
+    // x87 (bit 0: 0..160), SSE (bit 1: 160..416), AVX (bit 2: 576..832), total 832 bytes.
+    const XSTATE_OFF: usize = 0x3D8;
+    set_field(k, XSTATE_OFF + 0x00, 0x7u64); // EnabledFeatures (x87 | SSE | AVX)
+    set_field(k, XSTATE_OFF + 0x08, 0x7u64); // EnabledVolatileFeatures
+    set_field(k, XSTATE_OFF + 0x10, 832u32); // Size
+    set_field(k, XSTATE_OFF + 0x14, 3u32); // ControlFlags (OptimizedSave | CompactionEnabled)
+    // Features[0..3]: (Offset, Size)
+    set_field(k, XSTATE_OFF + 0x18 + 0 * 8, 0u32);
+    set_field(k, XSTATE_OFF + 0x18 + 0 * 8 + 4, 160u32);
+    set_field(k, XSTATE_OFF + 0x18 + 1 * 8, 160u32);
+    set_field(k, XSTATE_OFF + 0x18 + 1 * 8 + 4, 256u32);
+    set_field(k, XSTATE_OFF + 0x18 + 2 * 8, 576u32);
+    set_field(k, XSTATE_OFF + 0x18 + 2 * 8 + 4, 256u32);
+    // AllFeatureSize (+0x228) and AllFeatures[0..3] (+0x22C)
+    set_field(k, XSTATE_OFF + 0x228, 832u32);
+    set_field(k, XSTATE_OFF + 0x22C + 0 * 4, 160u32);
+    set_field(k, XSTATE_OFF + 0x22C + 1 * 4, 256u32);
+    set_field(k, XSTATE_OFF + 0x22C + 2 * 4, 256u32);
+
     update_kuser_times(k);
 }
 
@@ -587,6 +639,41 @@ mod tests {
             assert_eq!((*ll).owning_thread.load(Ordering::Relaxed), 0);
             assert_eq!((*fpl).lock_count.load(Ordering::Relaxed), -1);
             assert_eq!((*fpl).owning_thread.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn kuser_shared_data_populates_xstate_cookie_and_topology_fields() {
+        let mut page = vec![0u8; KUSER_SHARED_DATA_SIZE];
+        unsafe {
+            let k = page.as_mut_ptr();
+            init_kuser_page(k);
+            assert_eq!(field::<u32>(k, 0x244), 0x0020_0000); // LargePageMinimum
+            assert!(matches!(field::<u32>(k, 0x240), 1 | 2)); // TimeZoneId
+            assert_eq!(field::<u32>(k, 0x2D0), 0x0100); // SuiteMask
+            assert_ne!(field::<u32>(k, 0x330), 0); // Cookie
+            let ncpus = crate::process::num_cpus().max(1);
+            assert_eq!(field::<u16>(k, 0x36A) as u32, ncpus); // UnparkedProcessorCount
+            assert_eq!(field::<u32>(k, 0x3C0), ncpus); // ActiveProcessorCount
+            assert_eq!(field::<u8>(k, 0x3C4), 1); // ActiveGroupCount
+            // PF_SSE_DAZ_MODE_AVAILABLE (11) and PF_ERMS_AVAILABLE (42)
+            assert_eq!(field::<u8>(k, 0x274 + 11), 1);
+            assert_eq!(field::<u8>(k, 0x274 + 42), 1);
+            // XSTATE_CONFIGURATION at +0x3D8
+            assert_eq!(field::<u64>(k, 0x3D8), 0x7);
+            assert_eq!(field::<u64>(k, 0x3E0), 0x7);
+            assert_eq!(field::<u32>(k, 0x3E8), 832);
+            assert_eq!(field::<u32>(k, 0x3EC), 3);
+            assert_eq!(field::<u32>(k, 0x3F0), 0);
+            assert_eq!(field::<u32>(k, 0x3F4), 160);
+            assert_eq!(field::<u32>(k, 0x3F8), 160);
+            assert_eq!(field::<u32>(k, 0x3FC), 256);
+            assert_eq!(field::<u32>(k, 0x400), 576);
+            assert_eq!(field::<u32>(k, 0x404), 256);
+            assert_eq!(field::<u32>(k, 0x600), 832);
+            assert_eq!(field::<u32>(k, 0x604), 160);
+            assert_eq!(field::<u32>(k, 0x608), 256);
+            assert_eq!(field::<u32>(k, 0x60C), 256);
         }
     }
 }

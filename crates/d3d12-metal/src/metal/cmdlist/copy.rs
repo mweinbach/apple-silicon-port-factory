@@ -1396,6 +1396,93 @@ impl CommandList {
         self.copy_query_buffer(src, src_off, dst, dst_off, n, false)
     }
 
+    /// Encode a GPU Blit write of one pipeline-statistics query record (`EndQuery(PIPELINE_STATISTICS*)`)
+    /// from the allocator's upload ring into the query heap's backing buffer on the command buffer timeline.
+    pub(crate) fn write_pipeline_stats_slot(
+        &mut self,
+        dst_buf: &MtlBuffer,
+        dst_off: u64,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let ring = self.ring.clone().ok_or("command list is not open")?;
+        let (src_buf, src_off) = {
+            let mut r = ring.lock().unwrap();
+            let (buf, off) = r.alloc_buffer(bytes.len(), 8)?;
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    (buf.contents().as_ptr() as *mut u8).add(off),
+                    bytes.len(),
+                );
+            }
+            (buf, off)
+        };
+        if !legacy_barriers() && barrier_masks() {
+            if matches!(self.enc, Encoder::Render(_)) {
+                self.end_encoder();
+            }
+            if std::mem::replace(&mut self.bar.ts_buf_blit_read, false) {
+                self.add_pend(MTLStages::Blit, MTLStages::Blit);
+                if matches!(self.enc, Encoder::Compute(_)) {
+                    if self.ib_tight_active() {
+                        self.ib_add_obl_tight(0, MTLStages::Blit, MTLStages::Blit);
+                    } else {
+                        self.ib_note(0);
+                    }
+                }
+            }
+            let e = self.compute_blit_touch(&[0]).ok_or("compute encoder")?;
+            self.pt_note_util(pt::synth::COPY_BLIT, 0);
+            unsafe {
+                e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                    &src_buf,
+                    src_off,
+                    dst_buf,
+                    dst_off as usize,
+                    bytes.len(),
+                )
+            };
+            self.note_stage_ran(MTLStages::Blit);
+            if self.ib_tight_active() {
+                self.ib_add_obl_tight(0, MTLStages::Blit, MTLStages::Blit);
+            } else {
+                self.ib_note(0);
+            }
+            self.add_pend(MTLStages::Blit, MTLStages::Blit);
+            return Ok(());
+        }
+        self.end_encoder();
+        self.need_full(FullWhy::Internal);
+        let e = self.compute().ok_or("compute encoder")?;
+        self.pt_note_util(pt::synth::COPY_BLIT, 0);
+        unsafe {
+            e.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+                &src_buf,
+                src_off,
+                dst_buf,
+                dst_off as usize,
+                bytes.len(),
+            )
+        };
+        self.note_stage_ran(MTLStages::Blit);
+        Ok(())
+    }
+
+    /// Buffer copy from a pipeline-statistics backing buffer (`ResolveQueryData(PIPELINE_STATISTICS*)`).
+    pub(crate) fn copy_pipeline_stats_buffer(
+        &mut self,
+        src: &MtlBuffer,
+        src_off: u64,
+        dst: &Resource,
+        dst_off: u64,
+        n: u64,
+    ) -> Result<(), String> {
+        self.copy_query_buffer(src, src_off, dst, dst_off, n, false)
+    }
+
     /// Resolve binary occlusion slots (`ResolveQueryData(BINARY_OCCLUSION)`), normalizing
     /// each 64-bit visibility slot on the GPU to strictly `0u64` or `1u64`.
     pub(crate) fn resolve_binary_after_render(

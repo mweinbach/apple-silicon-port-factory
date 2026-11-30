@@ -2182,12 +2182,16 @@ struct VehEntry {
     handler: VectoredHandler,
 }
 static VEH: Mutex<Vec<VehEntry>> = Mutex::new(Vec::new());
+static VCH: Mutex<Vec<VehEntry>> = Mutex::new(Vec::new());
 static VEH_NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x1000);
 
-pub unsafe extern "win64" fn AddVectoredExceptionHandler(first: u32, h: VectoredHandler) -> *mut c_void {
+fn insert_vectored(list: &Mutex<Vec<VehEntry>>, first: u32, h: Option<VectoredHandler>) -> *mut c_void {
+    let Some(handler) = h else {
+        return std::ptr::null_mut();
+    };
     let id = VEH_NEXT.fetch_add(16, std::sync::atomic::Ordering::Relaxed);
-    let mut v = VEH.lock().unwrap();
-    let e = VehEntry { id, first: first != 0, handler: h };
+    let mut v = list.lock().unwrap();
+    let e = VehEntry { id, first: first != 0, handler };
     if e.first {
         v.insert(0, e);
     } else {
@@ -2196,11 +2200,47 @@ pub unsafe extern "win64" fn AddVectoredExceptionHandler(first: u32, h: Vectored
     id as *mut c_void
 }
 
-pub unsafe extern "win64" fn RemoveVectoredExceptionHandler(h: *mut c_void) -> u32 {
-    let mut v = VEH.lock().unwrap();
+fn remove_vectored(list: &Mutex<Vec<VehEntry>>, h: *mut c_void) -> u32 {
+    if h.is_null() {
+        return 0;
+    }
+    let mut v = list.lock().unwrap();
     let n = v.len();
     v.retain(|e| e.id != h as usize);
     (v.len() != n) as u32
+}
+
+pub(crate) unsafe fn add_vectored_exception_handler(first: u32, h: Option<VectoredHandler>) -> *mut c_void {
+    insert_vectored(&VEH, first, h)
+}
+
+/// Rust-callable VEH registration helper preserving the non-null `VectoredHandler`
+/// signature for downstream crates; the `kernel32!AddVectoredExceptionHandler`
+/// Win64 export lives in `kernel32::process` and accepts nullable `Option<VectoredHandler>`.
+#[allow(non_snake_case)]
+pub unsafe fn AddVectoredExceptionHandler(first: u32, h: VectoredHandler) -> *mut c_void {
+    insert_vectored(&VEH, first, Some(h))
+}
+
+pub unsafe extern "win64" fn RemoveVectoredExceptionHandler(h: *mut c_void) -> u32 {
+    remove_vectored(&VEH, h)
+}
+
+pub(crate) unsafe fn add_vectored_continue_handler(first: u32, h: Option<VectoredHandler>) -> *mut c_void {
+    insert_vectored(&VCH, first, h)
+}
+
+pub(crate) unsafe fn remove_vectored_continue_handler(h: *mut c_void) -> u32 {
+    remove_vectored(&VCH, h)
+}
+
+/// Invoke registered Vectored Continue Handlers after VEH or SEH decides to continue execution.
+pub(crate) unsafe fn dispatch_vch_guest(rec: &mut ExceptionRecord, ctx: &mut Context) {
+    let vchs: Vec<VectoredHandler> = VCH.lock().unwrap().iter().map(|e| e.handler).collect();
+    for h in vchs {
+        let mut ptrs: [*mut c_void; 2] = [rec as *mut _ as *mut c_void, ctx as *mut _ as *mut c_void];
+        let _ = invoke_veh(h, &mut ptrs);
+    }
 }
 
 pub static UNHANDLED_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2554,6 +2594,7 @@ unsafe fn try_dispatch_guest_seh(rec: &mut ExceptionRecord, ctx: &mut Context) -
             };
             if verdict == -1 {
                 // EXCEPTION_CONTINUE_EXECUTION
+                dispatch_vch_guest(rec, ctx);
                 return true;
             }
             if verdict > 0 {
@@ -2686,6 +2727,7 @@ pub unsafe fn dispatch_veh_guest(rec: &mut ExceptionRecord, ctx: &mut Context) -
     for h in vehs {
         let mut ptrs: [*mut c_void; 2] = [rec as *mut _ as *mut c_void, ctx as *mut _ as *mut c_void];
         if invoke_veh(h, &mut ptrs) == -1 {
+            dispatch_vch_guest(rec, ctx);
             return true;
         }
     }
@@ -2775,6 +2817,7 @@ pub unsafe fn dispatch_exception_at(rec: &mut ExceptionRecord, ctx: &mut Context
         let mut ptrs: [*mut c_void; 2] = [rec as *mut _ as *mut c_void, ctx as *mut _ as *mut c_void];
         if invoke_veh(h, &mut ptrs) == -1 {
             // EXCEPTION_CONTINUE_EXECUTION
+            dispatch_vch_guest(rec, ctx);
             continued(&mut xr, ctx);
             restore_context(ctx);
         }
@@ -2842,6 +2885,7 @@ pub unsafe fn dispatch_exception_at(rec: &mut ExceptionRecord, ctx: &mut Context
                         log::error!("handler tried to continue a non-continuable exception");
                         fatal_unhandled(rec, ctx);
                     }
+                    dispatch_vch_guest(rec, ctx);
                     continued(&mut xr, ctx);
                     return;
                 }
@@ -4063,6 +4107,61 @@ mod tests {
             // Clean up all installed test tables.
             assert_eq!(RtlDeleteFunctionTable(TID_GUEST_VM as *const RuntimeFunction), 1);
             assert_eq!(RtlDeleteFunctionTable(TID_GUEST_IMG as *const RuntimeFunction), 1);
+        }
+    }
+
+    #[test]
+    fn vch_is_separate_from_veh_and_runs_only_on_continue() {
+        use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+        static TRACE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+        static VEH_RETURN: AtomicI32 = AtomicI32::new(0); // 0 = CONTINUE_SEARCH, -1 = CONTINUE_EXECUTION
+        static VCH_HITS: AtomicU32 = AtomicU32::new(0);
+
+        unsafe extern "win64" fn test_veh(_ep: *mut [*mut c_void; 2]) -> i32 {
+            TRACE.lock().unwrap().push(1);
+            VEH_RETURN.load(Ordering::Acquire)
+        }
+        unsafe extern "win64" fn test_vch(_ep: *mut [*mut c_void; 2]) -> i32 {
+            TRACE.lock().unwrap().push(2);
+            VCH_HITS.fetch_add(1, Ordering::AcqRel);
+            -1
+        }
+
+        unsafe {
+            // NULL handler rejected by kernel32 VEH, ntdll VEH, and ntdll VCH exports.
+            assert!(crate::kernel32::process::AddVectoredExceptionHandler(1, None).is_null());
+            assert!(crate::ntdll::RtlAddVectoredExceptionHandler(1, None).is_null());
+            assert!(crate::ntdll::RtlAddVectoredContinueHandler(1, None).is_null());
+
+            let vh = AddVectoredExceptionHandler(1, test_veh);
+            let ch = add_vectored_continue_handler(1, Some(test_vch));
+            assert!(!vh.is_null() && !ch.is_null() && vh != ch);
+
+            // Cross-removal between VEH and VCH must fail.
+            assert_eq!(RemoveVectoredExceptionHandler(ch), 0);
+            assert_eq!(remove_vectored_continue_handler(vh), 0);
+
+            // When VEH returns CONTINUE_SEARCH (0), VCH must NOT run!
+            TRACE.lock().unwrap().clear();
+            VCH_HITS.store(0, Ordering::Release);
+            VEH_RETURN.store(0, Ordering::Release);
+            let mut rec = guest_exception_record(STATUS_BREAKPOINT, 0x1000, &[]);
+            let mut ctx = Context::zeroed();
+            assert!(!dispatch_veh_guest(&mut rec, &mut ctx));
+            assert_eq!(*TRACE.lock().unwrap(), vec![1]);
+            assert_eq!(VCH_HITS.load(Ordering::Acquire), 0);
+
+            // When VEH returns CONTINUE_EXECUTION (-1), VCH runs AFTER VEH!
+            TRACE.lock().unwrap().clear();
+            VEH_RETURN.store(-1, Ordering::Release);
+            assert!(dispatch_veh_guest(&mut rec, &mut ctx));
+            assert_eq!(*TRACE.lock().unwrap(), vec![1, 2]);
+            assert_eq!(VCH_HITS.load(Ordering::Acquire), 1);
+
+            assert_eq!(RemoveVectoredExceptionHandler(vh), 1);
+            assert_eq!(remove_vectored_continue_handler(ch), 1);
+            assert_eq!(remove_vectored_continue_handler(ch), 0);
         }
     }
 }

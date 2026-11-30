@@ -362,6 +362,16 @@ pub struct NriViewport {
 }
 const _: () = assert!(size_of::<NriViewport>() == 24);
 
+/// `nri::SamplePosition`: signed 4-bit `[-8, 7]` subpixel offset in 1/16th pixel increments,
+/// binary-identical to `D3D12_SAMPLE_POSITION`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NriSamplePosition {
+    pub x: i8,
+    pub y: i8,
+}
+const _: () = assert!(size_of::<NriSamplePosition>() == 2);
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct NriClearDesc {

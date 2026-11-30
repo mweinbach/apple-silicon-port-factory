@@ -19,6 +19,7 @@ pub const STANDARD_SNPRINTF_BEHAVIOR: u64 = 2;
 pub const LEGACY_WIDE_SPECIFIERS: u64 = 4;
 pub const LEGACY_MSVCRT_COMPATIBILITY: u64 = 8;
 pub const LEGACY_THREE_DIGIT_EXPONENTS: u64 = 0x10;
+pub const STANDARD_ROUNDING: u64 = 0x20;
 
 /// Source format string as code units.
 #[derive(Clone, Copy)]
@@ -155,35 +156,65 @@ fn strip_trailing_zeros(s: &mut String) {
     }
 }
 
-fn hex_float(v: f64, prec: Option<usize>, upper: bool) -> String {
+fn hex_float(v: f64, prec: Option<usize>, upper: bool, alt: bool, standard_rounding: bool) -> String {
     let bits = v.to_bits();
     let exp_bits = ((bits >> 52) & 0x7FF) as i32;
-    let mut mant = bits & ((1u64 << 52) - 1);
-    let (lead, exp) = if exp_bits == 0 {
+    let mant = bits & ((1u64 << 52) - 1);
+    let (mut lead, exp) = if exp_bits == 0 {
         if mant == 0 {
-            (0, 0)
+            (0u32, 0)
         } else {
-            (0, -1022)
+            (0u32, -1022)
         }
     } else {
-        (1, exp_bits - 1023)
+        (1u32, exp_bits - 1023)
     };
-    let mut digits = 13usize;
-    if let Some(p) = prec {
-        if p < 13 {
-            let shift = (13 - p) * 4;
-            let round = (mant >> (shift - 1)) & 1;
-            mant >>= shift;
-            mant += round;
-            digits = p;
+    let p = prec.unwrap_or(13);
+    let frac = if p == 0 {
+        let half = 1u64 << 51;
+        let round_up = if standard_rounding {
+            mant > half || (mant == half && (lead & 1) != 0)
+        } else {
+            mant >= half
+        };
+        if round_up {
+            lead += 1;
         }
-    }
-    let mut frac = if digits == 0 { String::new() } else { format!("{:0width$x}", mant, width = digits) };
-    if prec.is_none() {
-        frac = frac.trim_end_matches('0').to_string();
-    }
-    let lead = lead + if digits > 0 && mant >> (digits * 4) != 0 { 1 } else { 0 };
-    let s = if frac.is_empty() { format!("0x{lead}p{exp:+}") } else { format!("0x{lead}.{frac}p{exp:+}") };
+        String::new()
+    } else if p < 13 {
+        let shift = (13 - p) * 4;
+        let half = 1u64 << (shift - 1);
+        let rem = mant & ((1u64 << shift) - 1);
+        let mut q = mant >> shift;
+        let round_up = if standard_rounding {
+            rem > half || (rem == half && (q & 1) != 0)
+        } else {
+            rem >= half
+        };
+        if round_up {
+            q += 1;
+            if q >= (1u64 << (p * 4)) {
+                lead += 1;
+                q = 0;
+            }
+        }
+        format!("{:0width$x}", q, width = p)
+    } else if p == 13 {
+        format!("{mant:013x}")
+    } else {
+        let mut s = format!("{mant:013x}");
+        for _ in 13..p {
+            s.push('0');
+        }
+        s
+    };
+    let s = if !frac.is_empty() {
+        format!("0x{lead}.{frac}p{exp:+}")
+    } else if alt {
+        format!("0x{lead}.p{exp:+}")
+    } else {
+        format!("0x{lead}p{exp:+}")
+    };
     if upper {
         s.to_uppercase()
     } else {
@@ -209,7 +240,7 @@ unsafe fn fmt_float(out: &mut Out, sp: &Spec, v: f64, conv: u8, opts: u64, loc: 
         body = match conv.to_ascii_lowercase() {
             b'f' => format!("{:.*}", p, a),
             b'e' => exp_string(a, p, upper, three),
-            b'a' => hex_float(a, sp.prec, upper),
+            b'a' => hex_float(a, sp.prec, upper, sp.alt, opts & STANDARD_ROUNDING != 0),
             _ => {
                 // %g
                 let p = if p == 0 { 1 } else { p };
@@ -393,7 +424,7 @@ unsafe fn format_with_locale(
                         size = 8;
                     }
                 }
-                b'T' => {}
+                b'T' => wide_arg = Some(fw),
                 _ => break,
             }
             i += 1;
@@ -775,6 +806,7 @@ unsafe fn store<T: Copy + From<u8>>(res: &[T], buf: *mut T, count: usize, opts: 
     }
     if count > 0 {
         std::ptr::write_unaligned(buf.add(count - 1), zero);
+        return -2;
     }
     -1
 }
@@ -905,19 +937,19 @@ unsafe fn store_sn<T: Copy + From<u8>>(res: &[T], buf: *mut T, size: usize, coun
     let n = res.len();
     let limit = if count == TRUNCATE { size - 1 } else { count.min(size - 1) };
     if n <= limit {
-        std::ptr::copy_nonoverlapping(res.as_ptr(), buf, n);
-        *buf.add(n) = T::from(0u8);
+        std::ptr::copy_nonoverlapping(res.as_ptr() as *const u8, buf as *mut u8, n * std::mem::size_of::<T>());
+        std::ptr::write_unaligned(buf.add(n), T::from(0u8));
         return n as i32;
     }
     if count == TRUNCATE || count < size {
-        std::ptr::copy_nonoverlapping(res.as_ptr(), buf, limit);
-        *buf.add(limit) = T::from(0u8);
+        std::ptr::copy_nonoverlapping(res.as_ptr() as *const u8, buf as *mut u8, limit * std::mem::size_of::<T>());
+        std::ptr::write_unaligned(buf.add(limit), T::from(0u8));
         if count == TRUNCATE {
             super::errno::set(80); // STRUNCATE
         }
         return -1;
     }
-    *buf = T::from(0u8);
+    std::ptr::write_unaligned(buf, T::from(0u8));
     super::errno::set(super::errno::ERANGE);
     super::runtime::invalid_parameter("_vsnprintf_s: buffer too small");
     -1
@@ -1045,7 +1077,7 @@ mod tests {
             assert_eq!(f("%G", &[b(1e-10)]), "1E-10");
             assert_eq!(f("%08.3f|%+.1f", &[b(-3.5), b(2.0)]), "-003.500|+2.0");
             assert_eq!(f("%f %f", &[b(f64::INFINITY), b(f64::NAN)]), "inf nan");
-            assert_eq!(f("%a", &[b(1.0)]), "0x1p+0");
+            assert_eq!(f("%a", &[b(1.0)]), "0x1.0000000000000p+0");
             assert_eq!(f("%.0f %#.0f", &[b(2.5), b(2.0)]), "2 2.");
 
             // LC_NUMERIC = de-DE formats floats with ',' via both global locale and explicit _locale_t.
@@ -1072,13 +1104,60 @@ mod tests {
         unsafe {
             let fmt = b"abcdef\0";
             let mut buf = [0xAAu8; 4];
-            assert_eq!(__stdio_common_vsprintf(0, buf.as_mut_ptr(), 4, fmt.as_ptr(), std::ptr::null_mut(), std::ptr::null()), -1);
+            // UCRT opts==0 (swprintf style) returns -2 on truncation with non-zero buffer, -1 with count==0.
+            assert_eq!(__stdio_common_vsprintf(0, buf.as_mut_ptr(), 4, fmt.as_ptr(), std::ptr::null_mut(), std::ptr::null()), -2);
             assert_eq!(&buf, b"abc\0");
+            assert_eq!(__stdio_common_vsprintf(0, buf.as_mut_ptr(), 0, fmt.as_ptr(), std::ptr::null_mut(), std::ptr::null()), -1);
             assert_eq!(
                 __stdio_common_vsprintf(STANDARD_SNPRINTF_BEHAVIOR, buf.as_mut_ptr(), 4, fmt.as_ptr(), std::ptr::null_mut(), std::ptr::null()),
                 6
             );
             assert_eq!(__stdio_common_vsprintf(0, std::ptr::null_mut(), 0, fmt.as_ptr(), std::ptr::null_mut(), std::ptr::null()), 6);
+        }
+    }
+
+    #[test]
+    fn natural_string_hex_float_and_unaligned_vsnwprintf_s() {
+        unsafe {
+            // 1. %Ts uses natural character width (wide in vswprintf even when opts==0).
+            let narrow = b"abcd\0";
+            let wide: Vec<u16> = "WXYZ\0".encode_utf16().collect();
+            let wfmt: Vec<u16> = "%s %Ts\0".encode_utf16().collect();
+            let args = [narrow.as_ptr() as u64, wide.as_ptr() as u64];
+            let mut wout = [0u16; 32];
+            let n = __stdio_common_vswprintf(0, wout.as_mut_ptr(), wout.len(), wfmt.as_ptr(), std::ptr::null_mut(), args.as_ptr() as *const u8);
+            assert_eq!(n, 9);
+            assert_eq!(String::from_utf16_lossy(&wout[..9]), "abcd WXYZ");
+
+            // 2. %a / %A rounding, carry into lead digit, prec > 13, and '#' flag.
+            let b = |v: f64| v.to_bits();
+            assert_eq!(f("%a %A", &[b(0.0), b(0.0)]), "0x0.0000000000000p+0 0X0.0000000000000P+0");
+            assert_eq!(f("%.0a %#.0a", &[b(1.5), b(1.5)]), "0x2p+0 0x2.p+0");
+            assert_eq!(f("%.1a", &[b(1.99)]), "0x2.0p+0");
+            assert_eq!(f("%.20a", &[b(0.1)]), "0x1.999999999999a0000000p-4");
+            assert_eq!(f("%#.1a", &[b(1.03125)]), "0x1.1p+0");
+            let mut rbuf = [0u8; 32];
+            let rargs = [b(1.03125)];
+            let rn = __stdio_common_vsprintf(
+                STANDARD_ROUNDING,
+                rbuf.as_mut_ptr(),
+                rbuf.len(),
+                b"%#.1a\0".as_ptr(),
+                std::ptr::null_mut(),
+                rargs.as_ptr() as *const u8,
+            );
+            assert_eq!(rn, 8);
+            assert_eq!(&rbuf[..8], b"0x1.0p+0");
+
+            // 3. __stdio_common_vsnwprintf_s writes safely to odd-aligned UTF-16 output buffers.
+            let mut raw = [0xEEu8; 32];
+            let odd_w = raw.as_mut_ptr().add(1) as *mut u16;
+            let fmt_w: Vec<u16> = "AB%uC\0".encode_utf16().collect();
+            let a_u = [123u64];
+            let written = __stdio_common_vsnwprintf_s(0, odd_w, 8, TRUNCATE, fmt_w.as_ptr(), std::ptr::null_mut(), a_u.as_ptr() as *const u8);
+            assert_eq!(written, 6);
+            let got: Vec<u16> = (0..7).map(|k| odd_w.add(k).read_unaligned()).collect();
+            assert_eq!(got, "AB123C\0".encode_utf16().collect::<Vec<u16>>());
         }
     }
 

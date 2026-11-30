@@ -21,7 +21,17 @@
 //!     `Boolean`; `EndQuery` disarms it (zero-filling 0-draw queries);
 //!     `ResolveQueryData` copies u64 sample counts for `OCCLUSION` or normalizes
 //!     each u64 slot to strictly `0` or `1` for `BINARY_OCCLUSION`.
-//! * Pipeline statistics: not implemented (the callers trap).
+//! * Pipeline statistics (`PIPELINE_STATISTICS` = 88 bytes, `PIPELINE_STATISTICS1` = 112 bytes):
+//!   - Backed by a GPU-resident `MTLBuffer` (`count * stride` bytes).
+//!   - `BeginQuery` arms recording of draw/compute/mesh counters (`IAVertices`,
+//!     `IAPrimitives`, `VSInvocations`, `GSInvocations`, `CInvocations`,
+//!     `CPrimitives`, `HSInvocations`, `DSInvocations`, `CSInvocations`, and for
+//!     `PIPELINE_STATISTICS1`, `ASInvocations` / `MSInvocations`).
+//!   - `EndQuery` uploads the accumulated `D3D12_QUERY_DATA_PIPELINE_STATISTICS[1]`
+//!     record through the command allocator's upload ring and copies it into the
+//!     heap's GPU backing buffer on the command buffer timeline.
+//!   - `ResolveQueryData` copies the requested `[start .. start + n)` records
+//!     from the backing buffer into the destination buffer with Blit synchronization.
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -84,6 +94,73 @@ pub mod query_type {
     pub const OCCLUSION: u32 = 0;
     pub const BINARY_OCCLUSION: u32 = 1;
     pub const TIMESTAMP: u32 = 2;
+    pub const PIPELINE_STATISTICS: u32 = 3;
+    pub const PIPELINE_STATISTICS1: u32 = 10;
+}
+
+/// `D3D12_QUERY_DATA_PIPELINE_STATISTICS` (88 bytes = 11 × `u64`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineStatisticsData {
+    pub ia_vertices: u64,
+    pub ia_primitives: u64,
+    pub vs_invocations: u64,
+    pub gs_invocations: u64,
+    pub gs_primitives: u64,
+    pub c_invocations: u64,
+    pub c_primitives: u64,
+    pub ps_invocations: u64,
+    pub hs_invocations: u64,
+    pub ds_invocations: u64,
+    pub cs_invocations: u64,
+}
+const _: () = assert!(std::mem::size_of::<PipelineStatisticsData>() == 88);
+
+impl PipelineStatisticsData {
+    #[inline]
+    pub fn to_bytes(&self) -> [u8; 88] {
+        let mut out = [0u8; 88];
+        let words = [
+            self.ia_vertices,
+            self.ia_primitives,
+            self.vs_invocations,
+            self.gs_invocations,
+            self.gs_primitives,
+            self.c_invocations,
+            self.c_primitives,
+            self.ps_invocations,
+            self.hs_invocations,
+            self.ds_invocations,
+            self.cs_invocations,
+        ];
+        for (i, w) in words.iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// `D3D12_QUERY_DATA_PIPELINE_STATISTICS1` (112 bytes = 14 × `u64`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PipelineStatisticsData1 {
+    pub base: PipelineStatisticsData,
+    pub as_invocations: u64,
+    pub ms_invocations: u64,
+    pub ms_primitives: u64,
+}
+const _: () = assert!(std::mem::size_of::<PipelineStatisticsData1>() == 112);
+
+impl PipelineStatisticsData1 {
+    #[inline]
+    pub fn to_bytes(&self) -> [u8; 112] {
+        let mut out = [0u8; 112];
+        out[..88].copy_from_slice(&self.base.to_bytes());
+        out[88..96].copy_from_slice(&self.as_invocations.to_le_bytes());
+        out[96..104].copy_from_slice(&self.ms_invocations.to_le_bytes());
+        out[104..112].copy_from_slice(&self.ms_primitives.to_le_bytes());
+        out
+    }
 }
 
 /// Error returned by [`QueryHeap::try_new`], separating argument validation
@@ -299,6 +376,11 @@ pub struct QueryHeap {
     pub timestamp_buffer: Option<Retained<super::resource::MtlBuffer>>,
     /// Chunked 256 KiB visibility-result buffers for `OCCLUSION` heaps (`<= 32,768` entries each).
     pub visibility_chunks: Vec<Retained<super::resource::MtlBuffer>>,
+    /// GPU-resident backing buffer (`count * pipeline_stats_stride` bytes) for
+    /// `PIPELINE_STATISTICS` (88 bytes/slot) or `PIPELINE_STATISTICS1` (112 bytes/slot).
+    pub pipeline_stats_buffer: Option<Retained<super::resource::MtlBuffer>>,
+    /// Byte stride per entry in `pipeline_stats_buffer` (`88`, `112`, or `0`).
+    pub pipeline_stats_stride: u32,
 }
 unsafe impl Send for QueryHeap {}
 unsafe impl Sync for QueryHeap {}
@@ -349,6 +431,8 @@ impl QueryHeap {
         let mut timestamps = None;
         let mut timestamp_buffer = None;
         let mut visibility_chunks = Vec::new();
+        let mut pipeline_stats_buffer = None;
+        let mut pipeline_stats_stride = 0u32;
 
         match ty {
             heap_type::TIMESTAMP | heap_type::COPY_QUEUE_TIMESTAMP => {
@@ -356,11 +440,23 @@ impl QueryHeap {
                     .ok_or_else(|| QueryHeapError::OutOfMemory("no Metal 4 device".into()))?;
                 let mut direct_ok = false;
                 if count <= MAX_DIRECT_COUNTER_HEAP_ENTRIES {
-                    let claimed_direct = LIVE_DIRECT_TIMESTAMP_HEAPS
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            (cur < MAX_DIRECT_TIMESTAMP_HEAPS).then_some(cur + 1)
-                        })
-                        .is_ok();
+                    let claimed_direct = {
+                        let mut cur = LIVE_DIRECT_TIMESTAMP_HEAPS.load(Ordering::Acquire);
+                        loop {
+                            if cur >= MAX_DIRECT_TIMESTAMP_HEAPS {
+                                break false;
+                            }
+                            match LIVE_DIRECT_TIMESTAMP_HEAPS.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break true,
+                                Err(next) => cur = next,
+                            }
+                        }
+                    };
                     if claimed_direct {
                         let desc = MTL4CounterHeapDescriptor::new();
                         desc.setType(MTL4CounterHeapType::Timestamp);
@@ -455,10 +551,60 @@ impl QueryHeap {
                     d.add_resident(ProtocolObject::from_ref(&**b));
                 }
             }
+            heap_type::PIPELINE_STATISTICS | heap_type::PIPELINE_STATISTICS1 => {
+                let d = super::device()
+                    .ok_or_else(|| QueryHeapError::OutOfMemory("no Metal 4 device".into()))?;
+                let stride = if ty == heap_type::PIPELINE_STATISTICS1 {
+                    std::mem::size_of::<PipelineStatisticsData1>() as u32
+                } else {
+                    std::mem::size_of::<PipelineStatisticsData>() as u32
+                };
+                let total_bytes = (count as u64)
+                    .checked_mul(stride as u64)
+                    .ok_or_else(|| {
+                        QueryHeapError::OutOfMemory(format!(
+                            "pipeline statistics heap byte size overflow ({count} * {stride})"
+                        ))
+                    })?;
+                let max_buf = d.dev.maxBufferLength() as u64;
+                if total_bytes > max_buf {
+                    return Err(QueryHeapError::OutOfMemory(format!(
+                        "pipeline statistics query heap ({total_bytes} bytes) exceeds device maxBufferLength ({max_buf})"
+                    )));
+                }
+                let bytes = total_bytes as usize;
+                let b = d
+                    .dev
+                    .newBufferWithLength_options(
+                        bytes,
+                        MTLResourceOptions::StorageModeShared
+                            | MTLResourceOptions::HazardTrackingModeUntracked,
+                    )
+                    .ok_or_else(|| {
+                        QueryHeapError::OutOfMemory(format!(
+                            "newBuffer({bytes}) for a pipeline statistics query heap ({count} entries)"
+                        ))
+                    })?;
+                unsafe { std::ptr::write_bytes(b.contents().as_ptr() as *mut u8, 0, bytes) };
+                b.setLabel(Some(&objc2_foundation::NSString::from_str(
+                    "port pipeline statistics queries",
+                )));
+                d.add_resident(ProtocolObject::from_ref(&*b));
+                pipeline_stats_buffer = Some(b);
+                pipeline_stats_stride = stride;
+            }
             _ => {}
         }
 
-        Ok(QueryHeap { ty, count, timestamps, timestamp_buffer, visibility_chunks })
+        Ok(QueryHeap {
+            ty,
+            count,
+            timestamps,
+            timestamp_buffer,
+            visibility_chunks,
+            pipeline_stats_buffer,
+            pipeline_stats_stride,
+        })
     }
 
     pub fn new(ty: u32, count: u32) -> Result<QueryHeap, String> {
@@ -478,6 +624,9 @@ impl Drop for QueryHeap {
         for b in &self.visibility_chunks {
             d.remove_resident(ProtocolObject::from_ref(&**b));
         }
+        if let Some(b) = &self.pipeline_stats_buffer {
+            d.remove_resident(ProtocolObject::from_ref(&**b));
+        }
     }
 }
 
@@ -487,6 +636,15 @@ pub struct ActiveOcclusion {
     pub buffer: Retained<super::resource::MtlBuffer>,
     pub index: u32,
     pub binary: bool,
+}
+
+/// The pipeline-statistics query a list is currently accumulating into.
+#[derive(Clone)]
+pub struct ActivePipelineStats {
+    pub buffer_ptr: usize,
+    pub index: u32,
+    pub is_v1: bool,
+    pub data: PipelineStatisticsData1,
 }
 
 impl super::cmdlist::CommandList {
@@ -646,6 +804,206 @@ impl super::cmdlist::CommandList {
         let v = heap.timestamp_buffer.as_ref().unwrap().clone();
         self.flush_staged_timestamps();
         self.copy_timestamp_buffer(&v, start as u64 * 8, dst, offset, bytes)
+    }
+
+    /// `BeginQuery(PIPELINE_STATISTICS | PIPELINE_STATISTICS1)`.
+    pub fn begin_pipeline_statistics(
+        &mut self,
+        heap: &QueryHeap,
+        index: u32,
+        is_v1: bool,
+    ) -> Result<(), String> {
+        let buf = heap
+            .pipeline_stats_buffer
+            .as_ref()
+            .ok_or("not a pipeline statistics heap")?;
+        let expected_stride = if is_v1 {
+            std::mem::size_of::<PipelineStatisticsData1>() as u32
+        } else {
+            std::mem::size_of::<PipelineStatisticsData>() as u32
+        };
+        if heap.pipeline_stats_stride != expected_stride {
+            return Err(format!(
+                "pipeline statistics query type mismatch (heap stride {}, query stride {expected_stride})",
+                heap.pipeline_stats_stride
+            ));
+        }
+        if index >= heap.count {
+            return Err(format!("query index {index} out of range ({})", heap.count));
+        }
+        self.pipeline_stats = Some(ActivePipelineStats {
+            buffer_ptr: &**buf as *const super::resource::MtlBuffer as usize,
+            index,
+            is_v1,
+            data: PipelineStatisticsData1::default(),
+        });
+        Ok(())
+    }
+
+    /// `EndQuery(PIPELINE_STATISTICS | PIPELINE_STATISTICS1)`.
+    pub fn end_pipeline_statistics(
+        &mut self,
+        heap: &QueryHeap,
+        index: u32,
+        is_v1: bool,
+    ) -> Result<(), String> {
+        let buf = heap
+            .pipeline_stats_buffer
+            .as_ref()
+            .ok_or("not a pipeline statistics heap")?
+            .clone();
+        let expected_stride = if is_v1 {
+            std::mem::size_of::<PipelineStatisticsData1>() as u32
+        } else {
+            std::mem::size_of::<PipelineStatisticsData>() as u32
+        };
+        if heap.pipeline_stats_stride != expected_stride {
+            return Err(format!(
+                "pipeline statistics query type mismatch (heap stride {}, query stride {expected_stride})",
+                heap.pipeline_stats_stride
+            ));
+        }
+        if index >= heap.count {
+            return Err(format!("query index {index} out of range ({})", heap.count));
+        }
+        let buf_ptr = &*buf as *const super::resource::MtlBuffer as usize;
+        let data = match self.pipeline_stats.take() {
+            Some(active)
+                if active.buffer_ptr == buf_ptr
+                    && active.index == index
+                    && active.is_v1 == is_v1 =>
+            {
+                active.data
+            }
+            Some(other) => {
+                // Keep unrelated active query if a mismatched EndQuery was called.
+                self.pipeline_stats = Some(other);
+                PipelineStatisticsData1::default()
+            }
+            None => PipelineStatisticsData1::default(),
+        };
+        let dst_off = (index as u64) * (expected_stride as u64);
+        if is_v1 {
+            let bytes = data.to_bytes();
+            self.write_pipeline_stats_slot(&buf, dst_off, &bytes)
+        } else {
+            let bytes = data.base.to_bytes();
+            self.write_pipeline_stats_slot(&buf, dst_off, &bytes)
+        }
+    }
+
+    /// `ResolveQueryData(PIPELINE_STATISTICS | PIPELINE_STATISTICS1)`: copies
+    /// `n` records (88 or 112 bytes each) into `dst` at `offset`.
+    pub fn resolve_pipeline_statistics(
+        &mut self,
+        heap: &QueryHeap,
+        start: u32,
+        n: u32,
+        dst: &super::resource::Resource,
+        offset: u64,
+        is_v1: bool,
+    ) -> Result<(), String> {
+        let buf = heap
+            .pipeline_stats_buffer
+            .as_ref()
+            .ok_or("not a pipeline statistics heap")?
+            .clone();
+        let expected_stride = if is_v1 {
+            std::mem::size_of::<PipelineStatisticsData1>() as u32
+        } else {
+            std::mem::size_of::<PipelineStatisticsData>() as u32
+        };
+        if heap.pipeline_stats_stride != expected_stride {
+            return Err(format!(
+                "pipeline statistics query type mismatch (heap stride {}, query stride {expected_stride})",
+                heap.pipeline_stats_stride
+            ));
+        }
+        if start.checked_add(n).is_none_or(|e| e > heap.count) {
+            return Err(format!("queries {start}+{n} out of range ({})", heap.count));
+        }
+        let d = dst.buffer().ok_or("resolve destination is not a buffer")?;
+        let stride = expected_stride as u64;
+        let bytes = (n as u64)
+            .checked_mul(stride)
+            .ok_or("resolve size overflow")?;
+        if offset.checked_add(bytes).is_none_or(|e| e > d.length() as u64) {
+            return Err("resolve destination too small".into());
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        self.copy_pipeline_stats_buffer(&buf, (start as u64) * stride, dst, offset, bytes)
+    }
+
+    #[inline]
+    pub(super) fn note_pipeline_stats_draw(&mut self, vertex_count: u32, instance_count: u32) {
+        let Some(ps) = &mut self.pipeline_stats else {
+            return;
+        };
+        let verts = (vertex_count as u64).saturating_mul(instance_count as u64);
+        let prims = crate::topology::primitive_count(self.gfx.topology, vertex_count)
+            .saturating_mul(instance_count as u64);
+        ps.data.base.ia_vertices = ps.data.base.ia_vertices.saturating_add(verts);
+        ps.data.base.ia_primitives = ps.data.base.ia_primitives.saturating_add(prims);
+        ps.data.base.vs_invocations = ps.data.base.vs_invocations.saturating_add(verts);
+        if self.gfx.pso.as_ref().is_some_and(|p| p.gs_emu.is_some()) {
+            ps.data.base.gs_invocations = ps.data.base.gs_invocations.saturating_add(prims);
+        }
+        if self.gfx.pso.as_ref().is_some_and(|p| p.tess_emu.is_some()) {
+            ps.data.base.hs_invocations = ps.data.base.hs_invocations.saturating_add(prims);
+            ps.data.base.ds_invocations = ps.data.base.ds_invocations.saturating_add(prims);
+        }
+        ps.data.base.c_invocations = ps.data.base.c_invocations.saturating_add(prims);
+        ps.data.base.c_primitives = ps.data.base.c_primitives.saturating_add(prims);
+    }
+
+    #[inline]
+    pub(super) fn note_pipeline_stats_compute(&mut self, x: u32, y: u32, z: u32, tg: [u32; 3]) {
+        let Some(ps) = &mut self.pipeline_stats else {
+            return;
+        };
+        let groups = (x as u64)
+            .saturating_mul(y as u64)
+            .saturating_mul(z as u64);
+        let threads = (tg[0].max(1) as u64)
+            .saturating_mul(tg[1].max(1) as u64)
+            .saturating_mul(tg[2].max(1) as u64);
+        ps.data.base.cs_invocations = ps
+            .data
+            .base
+            .cs_invocations
+            .saturating_add(groups.saturating_mul(threads));
+    }
+
+    #[inline]
+    pub(super) fn note_pipeline_stats_mesh(&mut self, x: u32, y: u32, z: u32) {
+        let Some(ps) = &mut self.pipeline_stats else {
+            return;
+        };
+        let groups = (x as u64)
+            .saturating_mul(y as u64)
+            .saturating_mul(z as u64);
+        if let Some(m) = &self.gfx.mesh {
+            if let Some(ot) = m.object_threads {
+                let threads = (ot[0].max(1) as u64)
+                    .saturating_mul(ot[1].max(1) as u64)
+                    .saturating_mul(ot[2].max(1) as u64);
+                ps.data.as_invocations = ps
+                    .data
+                    .as_invocations
+                    .saturating_add(groups.saturating_mul(threads));
+            } else {
+                let mt = m.mesh_threads;
+                let threads = (mt[0].max(1) as u64)
+                    .saturating_mul(mt[1].max(1) as u64)
+                    .saturating_mul(mt[2].max(1) as u64);
+                ps.data.ms_invocations = ps
+                    .data
+                    .ms_invocations
+                    .saturating_add(groups.saturating_mul(threads));
+            }
+        }
     }
 }
 

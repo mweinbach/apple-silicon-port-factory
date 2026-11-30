@@ -69,6 +69,7 @@ struct LayoutCluster {
     gid: u16,
     width: f32,
     is_whitespace: bool,
+    is_tab: bool,
     is_newline: bool,
     can_wrap_after: bool,
     face: Arc<FontFaceInner>,
@@ -76,6 +77,9 @@ struct LayoutCluster {
     underline: bool,
     strikethrough: bool,
     drawing_effect: Option<ComPtr>,
+    inline_object: Option<ComPtr>,
+    inline_height: f32,
+    inline_baseline: f32,
     locale_name: String,
 }
 
@@ -148,56 +152,62 @@ impl TextLayoutState {
         }
     }
 
-    fn props_at(&self, pos: u32) -> (CharRunProps, DWRITE_TEXT_RANGE) {
-        let len = self.char_props.len();
-        if len == 0 {
-            let base = CharRunProps {
-                family_name: self.fmt.family_name.clone(),
-                collection: Arc::clone(&self.fmt.collection),
-                weight: self.fmt.weight,
-                style: self.fmt.style,
-                stretch: self.fmt.stretch,
-                font_size: self.fmt.font_size,
-                locale_name: self.fmt.locale_name.clone(),
-                underline: false,
-                strikethrough: false,
-                drawing_effect: None,
-                inline_object: None,
-                typography: None,
-            };
-            return (base, DWRITE_TEXT_RANGE { startPosition: pos, length: 0 });
+    fn default_props(&self) -> CharRunProps {
+        CharRunProps {
+            family_name: self.fmt.family_name.clone(),
+            collection: Arc::clone(&self.fmt.collection),
+            weight: self.fmt.weight,
+            style: self.fmt.style,
+            stretch: self.fmt.stretch,
+            font_size: self.fmt.font_size,
+            locale_name: self.fmt.locale_name.clone(),
+            underline: false,
+            strikethrough: false,
+            drawing_effect: None,
+            inline_object: None,
+            typography: None,
         }
-        let idx = (pos as usize).min(len - 1);
-        let p = self.char_props[idx].clone();
+    }
+
+    /// Queries a single formatting attribute at `pos` and computes the contiguous forward range
+    /// where that specific attribute remains equal (independent of unrelated formatting changes).
+    // Based on Wine 11.23 dlls/dwrite/layout.c (LGPL-2.1-or-later)
+    fn attr_at(
+        &self,
+        pos: u32,
+        same: impl Fn(&CharRunProps, &CharRunProps) -> bool,
+    ) -> (CharRunProps, DWRITE_TEXT_RANGE) {
+        let len = self.char_props.len();
+        let idx = pos as usize;
+        if len == 0 || idx >= len {
+            return (self.default_props(), DWRITE_TEXT_RANGE { startPosition: pos, length: 0 });
+        }
+        let p = &self.char_props[idx];
         let mut end = idx + 1;
-        while end < len
-            && self.char_props[end].family_name == p.family_name
-            && self.char_props[end].weight == p.weight
-            && self.char_props[end].style == p.style
-            && self.char_props[end].stretch == p.stretch
-            && (self.char_props[end].font_size - p.font_size).abs() < 1e-4
-            && self.char_props[end].underline == p.underline
-            && self.char_props[end].strikethrough == p.strikethrough
-            && self.char_props[end].locale_name == p.locale_name
-        {
+        while end < len && same(p, &self.char_props[end]) {
             end += 1;
         }
         (
-            p,
+            p.clone(),
             DWRITE_TEXT_RANGE {
-                startPosition: idx as u32,
+                startPosition: pos,
                 length: (end - idx) as u32,
             },
         )
     }
 
     fn apply_range(&mut self, range: DWRITE_TEXT_RANGE, mut f: impl FnMut(&mut CharRunProps)) {
+        if range.length == 0 {
+            return;
+        }
         let start = (range.startPosition as usize).min(self.char_props.len());
         let end = start.saturating_add(range.length as usize).min(self.char_props.len());
-        for p in &mut self.char_props[start..end] {
-            f(p);
+        if start < end {
+            for p in &mut self.char_props[start..end] {
+                f(p);
+            }
+            self.dirty = true;
         }
-        self.dirty = true;
     }
 
     fn ensure_layout(&mut self) -> &ComputedLayout {
@@ -228,8 +238,40 @@ pub(super) fn line_metrics_for_face(face: &FontFaceInner, em_size: f32, fmt: &Te
     }
 }
 
+/// Queries `IDWriteInlineObject::GetMetrics` (vtable slot 4).
+unsafe fn query_inline_object_metrics(obj: *mut c_void) -> Option<DWRITE_INLINE_OBJECT_METRICS> {
+    if obj.is_null() {
+        return None;
+    }
+    let vtbl = (obj as *const *const usize).read_unaligned();
+    if vtbl.is_null() {
+        return None;
+    }
+    let fn_ptr = vtbl.add(4).read_unaligned();
+    if fn_ptr == 0 {
+        return None;
+    }
+    let mut metrics = DWRITE_INLINE_OBJECT_METRICS::default();
+    let hr = crate::call_guest8(fn_ptr, obj as u64, &mut metrics as *mut _ as u64, 0, 0, 0, 0, 0, 0) as HRESULT;
+    if hr >= 0 {
+        Some(metrics)
+    } else {
+        None
+    }
+}
+
+/// Computes advance width to the next multiple of `tab_stop` strictly greater than `cur_x`.
+#[inline]
+fn next_tab_advance(cur_x: f32, tab_stop: f32) -> f32 {
+    if tab_stop <= 0.0 || !tab_stop.is_finite() {
+        return 0.0;
+    }
+    let next_stop = ((cur_x / tab_stop) + 1e-4).floor() * tab_stop + tab_stop;
+    (next_stop - cur_x).max(0.0)
+}
+
 fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
-    // 1. Decode UTF-16 into clusters.
+    // 1. Decode UTF-16 into clusters (collapsing contiguous inline-object ranges).
     let mut clusters: Vec<LayoutCluster> = Vec::new();
     let mut face_cache: HashMap<(String, u32, u32, u32), Arc<FontFaceInner>> = HashMap::new();
     let mut resolve_face = |col: &Arc<FontCollectionData>, fam: &str, w: u32, strch: u32, sty: u32| -> Arc<FontFaceInner> {
@@ -246,6 +288,58 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
     let n = st.text.len();
     while i < n {
         let u0 = st.text[i];
+        let props = &st.char_props[i];
+        let face = resolve_face(&props.collection, &props.family_name, props.weight, props.stretch, props.style);
+
+        // Inline objects replace their assigned character span with a single measured cluster.
+        // Based on Wine 11.23 dlls/dwrite/layout.c (LGPL-2.1-or-later)
+        if let Some(ref inline_obj) = props.inline_object {
+            let obj_ptr = inline_obj.as_ptr();
+            let mut end = i + 1;
+            while end < n {
+                let u = st.text[end];
+                if u == 0x000D || u == 0x000A || u == 0x0085 || u == 0x2028 || u == 0x2029 {
+                    break;
+                }
+                let same_obj = st.char_props[end]
+                    .inline_object
+                    .as_ref()
+                    .is_some_and(|p| p.as_ptr() == obj_ptr);
+                if !same_obj {
+                    break;
+                }
+                end += 1;
+            }
+            let (iw, ih, ibl) = unsafe { query_inline_object_metrics(obj_ptr) }
+                .map(|m| (m.width.max(0.0), m.height.max(0.0), m.baseline.max(0.0)))
+                .unwrap_or_else(|| {
+                    let (lh, bl) = line_metrics_for_face(&face, props.font_size, &st.fmt);
+                    (props.font_size, lh, bl)
+                });
+            let ulen = (end - i).min(u16::MAX as usize) as u16;
+            clusters.push(LayoutCluster {
+                text_pos: i as u32,
+                utf16_len: ulen,
+                gid: 0,
+                width: iw,
+                is_whitespace: false,
+                is_tab: false,
+                is_newline: false,
+                can_wrap_after: true,
+                face,
+                font_size: props.font_size,
+                underline: props.underline,
+                strikethrough: props.strikethrough,
+                drawing_effect: props.drawing_effect.clone(),
+                inline_object: Some(inline_obj.clone()),
+                inline_height: ih,
+                inline_baseline: ibl,
+                locale_name: props.locale_name.clone(),
+            });
+            i += ulen as usize;
+            continue;
+        }
+
         let (cp, ulen, is_nl) = if u0 == 0x000D {
             if i + 1 < n && st.text[i + 1] == 0x000A {
                 (0x000Au32, 2u16, true)
@@ -265,14 +359,13 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
             (u0 as u32, 1u16, false)
         };
 
-        let props = &st.char_props[i];
-        let face = resolve_face(&props.collection, &props.family_name, props.weight, props.stretch, props.style);
         let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
-        let is_ws = !is_nl && (ch == ' ' || ch == '\t' || ch.is_whitespace());
+        let is_tab = ch == '\t';
+        let is_ws = !is_nl && (ch == ' ' || is_tab || ch.is_whitespace());
         let gid = if is_nl { 0 } else { face.codepoint_to_glyph(cp) };
         let width = if is_nl {
             0.0
-        } else if ch == '\t' {
+        } else if is_tab {
             if st.fmt.incremental_tab_stop > 0.0 {
                 st.fmt.incremental_tab_stop
             } else {
@@ -289,6 +382,7 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
             gid,
             width,
             is_whitespace: is_ws,
+            is_tab,
             is_newline: is_nl,
             can_wrap_after,
             face,
@@ -296,9 +390,32 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
             underline: props.underline,
             strikethrough: props.strikethrough,
             drawing_effect: props.drawing_effect.clone(),
+            inline_object: None,
+            inline_height: 0.0,
+            inline_baseline: 0.0,
             locale_name: props.locale_name.clone(),
         });
         i += ulen as usize;
+    }
+
+    // 1b. Apply TrueType `kern` pair kerning adjustments between adjacent same-face glyphs.
+    for idx in 0..clusters.len().saturating_sub(1) {
+        let same_run = !clusters[idx].is_newline
+            && !clusters[idx + 1].is_newline
+            && !clusters[idx].is_whitespace
+            && !clusters[idx + 1].is_whitespace
+            && clusters[idx].inline_object.is_none()
+            && clusters[idx + 1].inline_object.is_none()
+            && Arc::ptr_eq(&clusters[idx].face, &clusters[idx + 1].face)
+            && (clusters[idx].font_size - clusters[idx + 1].font_size).abs() < 1e-4;
+        if same_run && clusters[idx].face.has_kerning_pairs() {
+            let kern_du = clusters[idx].face.kerning_pair_adjustment(clusters[idx].gid, clusters[idx + 1].gid);
+            if kern_du != 0 {
+                let upem = clusters[idx].face.meta.metrics.designUnitsPerEm.max(1) as f32;
+                let delta = (kern_du as f32) * clusters[idx].font_size / upem;
+                clusters[idx].width = (clusters[idx].width + delta).max(0.0);
+            }
+        }
     }
 
     // 2. Compute minimum unbreakable word width.
@@ -310,6 +427,14 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
                 min_width = cur_word_w;
             }
             cur_word_w = 0.0;
+        } else if c.inline_object.is_some() {
+            if cur_word_w > min_width {
+                min_width = cur_word_w;
+            }
+            if c.width > min_width {
+                min_width = c.width;
+            }
+            cur_word_w = 0.0;
         } else {
             cur_word_w += c.width;
         }
@@ -318,7 +443,7 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
         min_width = cur_word_w;
     }
 
-    // 3. Line breaking / word wrapping.
+    // 3. Line breaking / word wrapping (with dynamic incremental tab stops).
     let default_face = resolve_face(
         &st.fmt.collection,
         &st.fmt.family_name,
@@ -348,7 +473,12 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
                     hit_newline = true;
                     break;
                 }
-                let next_w = cur_w + c.width;
+                let step_w = if c.is_tab {
+                    next_tab_advance(cur_w, c.width)
+                } else {
+                    c.width
+                };
+                let next_w = cur_w + step_w;
                 let exceeds = wrap_mode != DWRITE_WORD_WRAPPING_NO_WRAP
                     && !c.is_whitespace
                     && line_end > line_start
@@ -365,7 +495,6 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
                         }
                     }
                     if wrap_mode == DWRITE_WORD_WRAPPING_WHOLE_WORD {
-                        // Continue until next wrap opportunity
                         cur_w = next_w;
                         line_end += 1;
                         if c.can_wrap_after {
@@ -408,19 +537,30 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
         let mut utf16_len = 0u32;
         let mut nl_len = 0u32;
         let mut w_all = 0.0f32;
+        let mut cluster_widths: Vec<f32> = Vec::with_capacity(ce - cs);
 
         if cs < ce {
             h = 0.0;
             bl = 0.0;
             for c in &clusters[cs..ce] {
-                let (ch_h, ch_bl) = line_metrics_for_face(&c.face, c.font_size, &st.fmt);
+                let (ch_h, ch_bl) = if c.inline_object.is_some() {
+                    (c.inline_height.max(default_line_h * 0.5), c.inline_baseline)
+                } else {
+                    line_metrics_for_face(&c.face, c.font_size, &st.fmt)
+                };
                 if ch_h > h { h = ch_h; }
                 if ch_bl > bl { bl = ch_bl; }
                 utf16_len += c.utf16_len as u32;
                 if c.is_newline {
                     nl_len += c.utf16_len as u32;
                 }
-                w_all += c.width;
+                let cw = if c.is_tab {
+                    next_tab_advance(w_all, c.width)
+                } else {
+                    c.width
+                };
+                cluster_widths.push(cw);
+                w_all += cw;
             }
         }
 
@@ -435,12 +575,11 @@ fn compute_text_layout(st: &TextLayoutState) -> ComputedLayout {
             tws_len += clusters[ws_end - 1].utf16_len as u32;
             ws_end -= 1;
         }
-        let w_vis: f32 = clusters[cs..ws_end].iter().map(|c| c.width).sum();
+        let w_vis: f32 = cluster_widths[..(ws_end - cs)].iter().copied().sum();
 
         let is_trimmed = st.fmt.trimming.granularity != DWRITE_TRIMMING_GRANULARITY_NONE
             && w_vis > max_w + 1e-4;
 
-        let mut cluster_widths: Vec<f32> = clusters[cs..ce].iter().map(|c| c.width).collect();
         let mut line_width_vis = w_vis;
 
         // Justify intermediate lines when DWRITE_TEXT_ALIGNMENT_JUSTIFIED is active.
@@ -827,7 +966,7 @@ unsafe extern "win64" fn tl_set_flow_dir(this: PTextLayout, dir: u32) -> HRESULT
     st.dirty = true;
     S_OK
 }
-unsafe extern "win64" fn tl_set_tab_stop(this: PTextLayout, tab: f32) -> HRESULT {
+pub(super) unsafe extern "win64" fn tl_set_tab_stop(this: PTextLayout, tab: f32) -> HRESULT {
     if this.is_null() || !tab.is_finite() || tab <= 0.0 { return E_INVALIDARG; }
     let mut st = ComObj::inner(this).state.lock().unwrap();
     st.fmt.incremental_tab_stop = tab;
@@ -983,27 +1122,27 @@ unsafe extern "win64" fn tl_set_font_family(this: PTextLayout, name: *const u16,
     S_OK
 }
 unsafe extern "win64" fn tl_set_font_weight(this: PTextLayout, weight: u32, range: u64) -> HRESULT {
-    if this.is_null() { return E_INVALIDARG; }
+    if this.is_null() || !(1..=999).contains(&weight) { return E_INVALIDARG; }
     ComObj::inner(this).state.lock().unwrap().apply_range(DWRITE_TEXT_RANGE::from_u64(range), |p| {
         p.weight = weight;
     });
     S_OK
 }
 unsafe extern "win64" fn tl_set_font_style(this: PTextLayout, style: u32, range: u64) -> HRESULT {
-    if this.is_null() { return E_INVALIDARG; }
+    if this.is_null() || style > DWRITE_FONT_STYLE_ITALIC { return E_INVALIDARG; }
     ComObj::inner(this).state.lock().unwrap().apply_range(DWRITE_TEXT_RANGE::from_u64(range), |p| {
         p.style = style;
     });
     S_OK
 }
 unsafe extern "win64" fn tl_set_font_stretch(this: PTextLayout, stretch: u32, range: u64) -> HRESULT {
-    if this.is_null() { return E_INVALIDARG; }
+    if this.is_null() || stretch > 9 { return E_INVALIDARG; }
     ComObj::inner(this).state.lock().unwrap().apply_range(DWRITE_TEXT_RANGE::from_u64(range), |p| {
         p.stretch = stretch;
     });
     S_OK
 }
-unsafe extern "win64" fn tl_set_font_size(this: PTextLayout, size: f32, range: u64) -> HRESULT {
+pub(super) unsafe extern "win64" fn tl_set_font_size(this: PTextLayout, size: f32, range: u64) -> HRESULT {
     if this.is_null() || !size.is_finite() || size <= 0.0 { return E_INVALIDARG; }
     ComObj::inner(this).state.lock().unwrap().apply_range(DWRITE_TEXT_RANGE::from_u64(range), |p| {
         p.font_size = size;
@@ -1020,7 +1159,7 @@ pub(super) unsafe extern "win64" fn tl_set_underline(this: PTextLayout, has: BOO
     });
     S_OK
 }
-unsafe extern "win64" fn tl_set_strikethrough(this: PTextLayout, has: BOOL, range: u64) -> HRESULT {
+pub(super) unsafe extern "win64" fn tl_set_strikethrough(this: PTextLayout, has: BOOL, range: u64) -> HRESULT {
     if this.is_null() { return E_INVALIDARG; }
     let v = has != 0;
     ComObj::inner(this).state.lock().unwrap().apply_range(DWRITE_TEXT_RANGE::from_u64(range), |p| {
@@ -1036,7 +1175,7 @@ unsafe extern "win64" fn tl_set_drawing_effect(this: PTextLayout, effect: *mut c
     });
     S_OK
 }
-unsafe extern "win64" fn tl_set_inline_object(this: PTextLayout, obj: *mut c_void, range: u64) -> HRESULT {
+pub(super) unsafe extern "win64" fn tl_set_inline_object(this: PTextLayout, obj: *mut c_void, range: u64) -> HRESULT {
     if this.is_null() { return E_INVALIDARG; }
     let retained = ComPtr::retain(obj);
     ComObj::inner(this).state.lock().unwrap().apply_range(DWRITE_TEXT_RANGE::from_u64(range), |p| {
@@ -1075,7 +1214,7 @@ unsafe extern "win64" fn tl_get_font_collection(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| Arc::ptr_eq(&a.collection, &b.collection));
     out.write_unaligned(new_font_collection(p.collection));
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
@@ -1087,7 +1226,7 @@ unsafe extern "win64" fn tl_get_family_len(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || len.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| a.family_name == b.family_name);
     len.write_unaligned(p.family_name.encode_utf16().count() as u32);
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
@@ -1100,7 +1239,7 @@ unsafe extern "win64" fn tl_get_family_name(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || buf.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| a.family_name == b.family_name);
     let hr = write_wide_exact(&p.family_name, buf, size);
     if hr == S_OK && !range.is_null() { range.write_unaligned(r); }
     hr
@@ -1112,7 +1251,7 @@ unsafe extern "win64" fn tl_get_weight(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| a.weight == b.weight);
     out.write_unaligned(p.weight);
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
@@ -1124,7 +1263,7 @@ unsafe extern "win64" fn tl_get_style(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| a.style == b.style);
     out.write_unaligned(p.style);
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
@@ -1136,19 +1275,19 @@ unsafe extern "win64" fn tl_get_stretch(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| a.stretch == b.stretch);
     out.write_unaligned(p.stretch);
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
 }
-unsafe extern "win64" fn tl_get_font_size(
+pub(super) unsafe extern "win64" fn tl_get_font_size(
     this: PTextLayout,
     pos: u32,
     out: *mut f32,
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| (a.font_size - b.font_size).abs() < 1e-4);
     out.write_unaligned(p.font_size);
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
@@ -1160,19 +1299,19 @@ pub(super) unsafe extern "win64" fn tl_get_underline(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| a.underline == b.underline);
     out.write_unaligned(if p.underline { TRUE } else { FALSE });
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
 }
-unsafe extern "win64" fn tl_get_strikethrough(
+pub(super) unsafe extern "win64" fn tl_get_strikethrough(
     this: PTextLayout,
     pos: u32,
     out: *mut BOOL,
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| a.strikethrough == b.strikethrough);
     out.write_unaligned(if p.strikethrough { TRUE } else { FALSE });
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
@@ -1184,7 +1323,9 @@ unsafe extern "win64" fn tl_get_drawing_effect(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| {
+        a.drawing_effect.as_ref().map(|x| x.as_ptr()) == b.drawing_effect.as_ref().map(|x| x.as_ptr())
+    });
     if let Some(ref e) = p.drawing_effect {
         com_call_add_ref(e.as_ptr());
         out.write_unaligned(e.as_ptr());
@@ -1194,14 +1335,16 @@ unsafe extern "win64" fn tl_get_drawing_effect(
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
 }
-unsafe extern "win64" fn tl_get_inline_object(
+pub(super) unsafe extern "win64" fn tl_get_inline_object(
     this: PTextLayout,
     pos: u32,
     out: *mut *mut c_void,
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| {
+        a.inline_object.as_ref().map(|x| x.as_ptr()) == b.inline_object.as_ref().map(|x| x.as_ptr())
+    });
     if let Some(ref o) = p.inline_object {
         com_call_add_ref(o.as_ptr());
         out.write_unaligned(o.as_ptr());
@@ -1218,7 +1361,9 @@ unsafe extern "win64" fn tl_get_typography(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| {
+        a.typography.as_ref().map(|x| x.as_ptr()) == b.typography.as_ref().map(|x| x.as_ptr())
+    });
     if let Some(ref t) = p.typography {
         com_call_add_ref(t.as_ptr());
         out.write_unaligned(t.as_ptr());
@@ -1235,7 +1380,7 @@ unsafe extern "win64" fn tl_get_locale_len(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || len.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| a.locale_name == b.locale_name);
     len.write_unaligned(p.locale_name.encode_utf16().count() as u32);
     if !range.is_null() { range.write_unaligned(r); }
     S_OK
@@ -1248,7 +1393,7 @@ unsafe extern "win64" fn tl_get_locale_name(
     range: *mut DWRITE_TEXT_RANGE,
 ) -> HRESULT {
     if this.is_null() || buf.is_null() { return E_POINTER; }
-    let (p, r) = ComObj::inner(this).state.lock().unwrap().props_at(pos);
+    let (p, r) = ComObj::inner(this).state.lock().unwrap().attr_at(pos, |a, b| a.locale_name == b.locale_name);
     let hr = write_wide_exact(&p.locale_name, buf, size);
     if hr == S_OK && !range.is_null() { range.write_unaligned(r); }
     hr
@@ -1273,10 +1418,18 @@ pub(crate) struct DrawableGlyphRun {
     pub strikethrough: Option<(f32, f32, f32)>, // (width, offset, thickness)
 }
 
-fn build_drawable_runs(st: &mut TextLayoutState) -> Vec<DrawableGlyphRun> {
+struct DrawableInlineObj {
+    origin_x: f32,
+    origin_y: f32,
+    inline_object: ComPtr,
+    drawing_effect: *mut c_void,
+}
+
+fn build_drawable_runs_and_inlines(st: &mut TextLayoutState) -> (Vec<DrawableGlyphRun>, Vec<DrawableInlineObj>) {
     st.ensure_layout();
     let layout = st.cached.as_ref().unwrap();
     let mut out = Vec::new();
+    let mut inlines = Vec::new();
 
     for line in &layout.lines {
         let cs = line.cluster_start;
@@ -1288,12 +1441,23 @@ fn build_drawable_runs(st: &mut TextLayoutState) -> Vec<DrawableGlyphRun> {
                 idx += 1;
                 continue;
             }
+            if let Some(ref obj) = c0.inline_object {
+                let eff0 = c0.drawing_effect.as_ref().map_or(std::ptr::null_mut(), |p| p.as_ptr());
+                inlines.push(DrawableInlineObj {
+                    origin_x: line.cluster_lefts[idx - cs],
+                    origin_y: line.top + line.baseline - c0.inline_baseline,
+                    inline_object: obj.clone(),
+                    drawing_effect: eff0,
+                });
+                idx += 1;
+                continue;
+            }
             let run_start = idx;
             let eff0 = c0.drawing_effect.as_ref().map_or(std::ptr::null_mut(), |p| p.as_ptr());
             let mut run_end = idx + 1;
             while run_end < ce {
                 let cn = &layout.clusters[run_end];
-                if cn.is_newline {
+                if cn.is_newline || cn.inline_object.is_some() {
                     break;
                 }
                 let effn = cn.drawing_effect.as_ref().map_or(std::ptr::null_mut(), |p| p.as_ptr());
@@ -1373,7 +1537,11 @@ fn build_drawable_runs(st: &mut TextLayoutState) -> Vec<DrawableGlyphRun> {
             idx = run_end;
         }
     }
-    out
+    (out, inlines)
+}
+
+fn build_drawable_runs(st: &mut TextLayoutState) -> Vec<DrawableGlyphRun> {
+    build_drawable_runs_and_inlines(st).0
 }
 
 pub(crate) unsafe fn extract_layout_runs(layout_ptr: *mut c_void) -> Option<Vec<DrawableGlyphRun>> {
@@ -1411,12 +1579,14 @@ pub(super) unsafe extern "win64" fn tl_draw(
     let fn_draw_glyph_run = vtbl.add(6).read_unaligned();
     let fn_draw_underline = vtbl.add(7).read_unaligned();
     let fn_draw_strikethrough = vtbl.add(8).read_unaligned();
+    let fn_draw_inline_obj = vtbl.add(9).read_unaligned();
 
-    let (runs, reading_dir, flow_dir) = {
+    let (runs, inlines, reading_dir, flow_dir) = {
         let mut st = ComObj::inner(this).state.lock().unwrap();
         let rd = st.fmt.reading_direction;
         let fd = st.fmt.flow_direction;
-        (build_drawable_runs(&mut st), rd, fd)
+        let (r, io) = build_drawable_runs_and_inlines(&mut st);
+        (r, io, rd, fd)
     };
 
     type DrawGlyphRunFn = unsafe extern "win64" fn(
@@ -1443,6 +1613,16 @@ pub(super) unsafe extern "win64" fn tl_draw(
         f32,
         f32,
         *const DWRITE_STRIKETHROUGH,
+        *mut c_void,
+    ) -> HRESULT;
+    type DrawInlineFn = unsafe extern "win64" fn(
+        *mut c_void,
+        *mut c_void,
+        f32,
+        f32,
+        *mut c_void,
+        BOOL,
+        BOOL,
         *mut c_void,
     ) -> HRESULT;
 
@@ -1528,6 +1708,24 @@ pub(super) unsafe extern "win64" fn tl_draw(
                 if hr2 < 0 {
                     return hr2;
                 }
+            }
+        }
+    }
+    if fn_draw_inline_obj != 0 {
+        let f: DrawInlineFn = std::mem::transmute(fn_draw_inline_obj);
+        for io in &inlines {
+            let hr2 = f(
+                renderer,
+                client_ctx,
+                origin_x + io.origin_x,
+                origin_y + io.origin_y,
+                io.inline_object.as_ptr(),
+                FALSE,
+                FALSE,
+                io.drawing_effect,
+            );
+            if hr2 < 0 {
+                return hr2;
             }
         }
     }
@@ -1707,7 +1905,7 @@ pub(super) unsafe extern "win64" fn tl_hit_test_point(
         width: line.cluster_widths[chosen_ci - cs],
         height: line.height,
         bidiLevel: 0,
-        isText: TRUE,
+        isText: if c.inline_object.is_some() { FALSE } else { TRUE },
         isTrimmed: if line.is_trimmed { TRUE } else { FALSE },
     });
     S_OK
@@ -1750,7 +1948,7 @@ pub(super) unsafe extern "win64" fn tl_hit_test_text_position(
                     width: cw,
                     height: line.height,
                     bidiLevel: 0,
-                    isText: TRUE,
+                    isText: if c.inline_object.is_some() { FALSE } else { TRUE },
                     isTrimmed: if line.is_trimmed { TRUE } else { FALSE },
                 });
                 return S_OK;

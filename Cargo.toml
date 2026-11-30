@@ -21,9 +21,8 @@ exclude = ["third_party"]
 [workspace.package]
 edition = "2021"
 version = "0.1.0"
-license = "MIT OR Apache-2.0"
+license = "(MIT OR Apache-2.0) AND LGPL-2.1-or-later"
 repository = "https://github.com/mweinbach/apple-silicon-port-factory"
-description = "Experimental clean-room Windows x86-64 to Apple Silicon / Metal 4 game porting runtime and toolkit"
 publish = false
 
 [workspace.dependencies]
@@ -45,7 +44,9 @@ goblin = "0.9"
 iced-x86 = { version = "1.21", default-features = false, features = ["std", "decoder", "encoder", "block_encoder", "instr_info", "intel"] }
 naga = { version = "30.0.1", default-features = false, features = ["spv-in", "wgsl-in", "msl-out"] }
 libc = "0.2"
-log = "0.4"
+# Unify `log/std` across all crates (port-loader enables it via env_logger) so
+# `port-factory` (`doctor`) and `port-loader` (`runner-build`) share one build of win32-rt.
+log = { version = "0.4", features = ["std"] }
 env_logger = "0.11"
 anyhow = "1"
 # Address-keyed park/unpark: implements CRITICAL_SECTION / SRWLOCK / CONDITION_VARIABLE /
@@ -73,10 +74,23 @@ opt-level = 1
 debug = 0
 codegen-units = 256
 
+[profile.dev.package.win32-rt]
+# win32-rt exports 526 DLLs / ~20k Win64 shims; debug = 0 across 256 CGUs shrinks
+# libwin32_rt.rlib by ~3x, keeps dev/CI builds fast, and avoids sccache/linker OOMs
+# while keeping opt-level = 1 for inline memcpy and runtime test speed.
+opt-level = 1
+debug = 0
+codegen-units = 256
+
 [profile.test]
 incremental = false
 
 [profile.test.package.aw2-game]
+opt-level = 1
+debug = 0
+codegen-units = 256
+
+[profile.test.package.win32-rt]
 opt-level = 1
 debug = 0
 codegen-units = 256

@@ -13,6 +13,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 
 pub const PAGE: usize = 0x1000;
 const ERROR_BAD_EXE_FORMAT: u32 = 193;
+/// Sentinel refcount for pinned modules (main executable, static imports, core builtins)
+/// that cannot be unloaded via `FreeLibrary` (mirrors Windows' `0xFFFF` load count).
+const PINNED_REF: u32 = u32::MAX;
+/// Default MSVC x64 `/GS` security cookie before loader randomization.
+const DEFAULT_SECURITY_COOKIE_64: u64 = 0x0000_2B99_2DDF_A232;
 
 /// Marker error for explicit PE loads that failed image format validation
 /// (corrupt/non-PE file), mapped to Win32 `ERROR_BAD_EXE_FORMAT` (193).
@@ -92,7 +97,8 @@ pub struct Module {
     pub base: usize,
     pub size: usize,
     pub kind: Kind,
-    pub tls_callbacks: Vec<usize>,
+    /// RVA of `IMAGE_TLS_DIRECTORY64` inside this mapped image (for live callback dispatch).
+    pub tls_dir_rva: Option<u32>,
     pub initialized: AtomicBool,
     pub thread_calls: AtomicBool,
     pub refs: AtomicU32,
@@ -129,6 +135,139 @@ impl Module {
             Kind::Pe { is_dll, .. } => *is_dll,
             _ => true,
         }
+    }
+    fn has_static_tls(&self) -> bool {
+        matches!(&self.kind, Kind::Pe { tls: Some(_), .. })
+    }
+    fn inc_ref(&self) {
+        let mut cur = self.refs.load(Ordering::Acquire);
+        while cur != PINNED_REF {
+            let next = cur.saturating_add(1).min(PINNED_REF - 1);
+            match self
+                .refs
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(v) => cur = v,
+            }
+        }
+    }
+    fn dec_ref(&self) -> bool {
+        let mut cur = self.refs.load(Ordering::Acquire);
+        loop {
+            if cur == PINNED_REF {
+                return true;
+            }
+            if cur == 0 {
+                return false;
+            }
+            match self
+                .refs
+                .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(v) => cur = v,
+            }
+        }
+    }
+    fn read_mapped_u64(addr: usize) -> Option<u64> {
+        if addr < 0x10000 {
+            return None;
+        }
+        let mut buf = [0u8; 8];
+        if !w::crash::safe_read(addr as u64, &mut buf) {
+            return None;
+        }
+        Some(u64::from_le_bytes(buf))
+    }
+    /// Dispatch TLS callbacks by reading `IMAGE_TLS_DIRECTORY64.AddressOfCallBacks`
+    /// dynamically from the mapped image (matches Windows `LdrpCallTlsInitializers`).
+    fn call_tls_callbacks(&self, reason: u32) {
+        let Some(tls_rva) = self.tls_dir_rva else { return };
+        let Some(dir_end) = (tls_rva as usize).checked_add(40) else { return };
+        if dir_end > self.size {
+            return;
+        }
+        let Some(dir_addr) = self.base.checked_add(tls_rva as usize) else { return };
+        let Some(cb_table_va) = Self::read_mapped_u64(dir_addr + 24) else { return };
+        if cb_table_va == 0 {
+            return;
+        }
+        for i in 0..1024usize {
+            let Some(slot) = (cb_table_va as usize).checked_add(i * 8) else { break };
+            let Some(cb) = Self::read_mapped_u64(slot) else { break };
+            if cb == 0 {
+                break;
+            }
+            log::debug!("{}: TLS callback {} (reason={reason})", self.name, w::symbolize(cb as usize));
+            unsafe { call_dll_entry(cb as usize, self.base, reason, 0) };
+        }
+    }
+}
+
+/// Unlink a `LIST_ENTRY` node from its doubly-linked `PEB->Ldr` list if linked.
+unsafe fn unlink_list_entry(e: *mut teb::ListEntry) {
+    if e.is_null() {
+        return;
+    }
+    let flink = (*e).flink;
+    let blink = (*e).blink;
+    if !flink.is_null() && !blink.is_null() && flink != e && blink != e {
+        (*blink).flink = flink;
+        (*flink).blink = blink;
+    }
+    (*e).flink = e;
+    (*e).blink = e;
+}
+
+/// Generate a non-zero, non-default 48-bit x64 `/GS` security cookie (top 16 bits zero).
+fn random_security_cookie_64() -> u64 {
+    for _ in 0..8 {
+        let mut bytes = [0u8; 8];
+        let rc = unsafe { libc::getentropy(bytes.as_mut_ptr() as *mut libc::c_void, bytes.len()) };
+        let raw = if rc == 0 {
+            u64::from_le_bytes(bytes)
+        } else {
+            let pid = unsafe { libc::getpid() as u64 };
+            let t = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0x1234_5678, |d| d.as_nanos() as u64);
+            t ^ (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        };
+        let cookie = raw & 0x0000_FFFF_FFFF_FFFF;
+        if cookie != 0 && cookie != DEFAULT_SECURITY_COOKIE_64 {
+            return cookie;
+        }
+    }
+    0x0000_5A3C_7E19_B4D1
+}
+
+/// Initialize the PE `IMAGE_LOAD_CONFIG_DIRECTORY64.SecurityCookie` slot in a mapped image
+/// when it still holds the default MSVC x64 sentinel (`0x00002B992DDFA232`).
+/// Must run after base relocations and before section protections are locked read-only.
+fn init_security_cookie(base: usize, size: usize, pe: &Pe<'_>, norm: &str) {
+    let lc_dir = pe.headers.dir(IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG);
+    if lc_dir.rva == 0 {
+        return;
+    }
+    let lc_rva = lc_dir.rva as usize;
+    if lc_rva.saturating_add(0x60) > size {
+        return;
+    }
+    let lc_addr = base + lc_rva;
+    let lc_size = unsafe { std::ptr::read_unaligned(lc_addr as *const u32) };
+    if lc_size < 0x60 {
+        return;
+    }
+    let cookie_va = unsafe { std::ptr::read_unaligned((lc_addr + 0x58) as *const u64) } as usize;
+    if cookie_va == 0 || cookie_va < base || cookie_va.saturating_add(8) > base.saturating_add(size) {
+        return;
+    }
+    let cur = unsafe { std::ptr::read_unaligned(cookie_va as *const u64) };
+    if cur == DEFAULT_SECURITY_COOKIE_64 {
+        let new_cookie = random_security_cookie_64();
+        unsafe { std::ptr::write_unaligned(cookie_va as *mut u64, new_cookie) };
+        log::debug!("{norm}: initialized LoadConfig SecurityCookie at 0x{cookie_va:x}");
     }
 }
 
@@ -914,14 +1053,14 @@ impl Loader {
         let has_sep = name.contains('\\') || name.contains('/');
         if !has_sep {
             if let Some(m) = self.find_loaded(&norm) {
-                m.refs.fetch_add(1, Ordering::Relaxed);
+                m.inc_ref();
                 return Ok(m);
             }
         }
         match self.classify_with_opts(name, opts, 0) {
             Some(Source::GameDir(p)) => {
                 if let Some(m) = self.find_loaded_by_host_path(&p) {
-                    m.refs.fetch_add(1, Ordering::Relaxed);
+                    m.inc_ref();
                     return Ok(m);
                 }
                 let win = w::path::to_win(&p).unwrap_or_else(|| format!("{}\\{}", self.game_win_dir, norm));
@@ -938,14 +1077,14 @@ impl Loader {
             }
             Some(Source::Builtin(c)) => {
                 if let Some(m) = self.find_loaded(&c) {
-                    m.refs.fetch_add(1, Ordering::Relaxed);
+                    m.inc_ref();
                     return Ok(m);
                 }
-                Ok(self.add_builtin(&c, w::find_builtin(&c)))
+                Ok(self.add_builtin(&c, w::find_builtin(&c), opts.static_import))
             }
             None if opts.static_import => {
                 log::warn!("{norm}: no PE in the search path and no builtin; every import from it will trap");
-                Ok(self.add_builtin(&norm, None))
+                Ok(self.add_builtin(&norm, None, true))
             }
             None => bail!("module {name:?} not found"),
         }
@@ -996,7 +1135,7 @@ impl Loader {
                 let m = if let Some(m) = self.find_loaded(&c) {
                     m
                 } else {
-                    self.add_builtin(&c, w::find_builtin(&c))
+                    self.add_builtin(&c, w::find_builtin(&c), false)
                 };
                 let handle = m.base | tag;
                 let mut dfs = self.datafile_modules.write().unwrap();
@@ -1020,7 +1159,12 @@ impl Loader {
     /// Create the module record for a builtin DLL. Its HMODULE is a fake PE
     /// image with a real export directory whose entries point at jump thunks
     /// to the Rust implementations (see `builtin_image`).
-    fn add_builtin(&self, name: &str, dll: Option<&'static w::BuiltinDll>) -> Arc<Module> {
+    fn add_builtin(
+        &self,
+        name: &str,
+        dll: Option<&'static w::BuiltinDll>,
+        pinned: bool,
+    ) -> Arc<Module> {
         use crate::builtin_image as bi;
         w::hitch::heartbeat_stage(w::hitch::HeartbeatKind::LoaderMap, &format!("builtin {name}"));
         let mut exports: Vec<bi::ImageExport> = Vec::new();
@@ -1087,6 +1231,7 @@ impl Loader {
                 }
             }
         }
+        let is_core = matches!(name, "ntdll.dll" | "kernel32.dll" | "kernelbase.dll");
         let m = Arc::new(Module {
             name: name.to_string(),
             win_path: win_path.clone(),
@@ -1099,10 +1244,10 @@ impl Loader {
                 by_ordinal: img.by_ordinal.into_iter().collect(),
                 thunk_names: img.thunk_names.into_iter().collect(),
             },
-            tls_callbacks: Vec::new(),
+            tls_dir_rva: None,
             initialized: AtomicBool::new(true),
             thread_calls: AtomicBool::new(false),
-            refs: AtomicU32::new(1),
+            refs: AtomicU32::new(if pinned || is_core { PINNED_REF } else { 1 }),
             ldr: AtomicUsize::new(0),
         });
         let e = unsafe { teb::ldr_add_module(base, 0, size as u32, &win_path, 0) };
@@ -1474,31 +1619,57 @@ impl Loader {
             img[e_lfanew + 24 + 24..e_lfanew + 24 + 32].copy_from_slice(&(base as u64).to_le_bytes());
             log::info!("{norm}: relocated 0x{:x} -> 0x{base:x} ({n} fixups)", h.image_base);
         }
+        if !dont_resolve && !opts.prewarm {
+            init_security_cookie(base, size, &pe, norm);
+        }
         let exports = pe.exports().unwrap_or_default();
         let mut pdata = pe.runtime_functions().unwrap_or_default();
         pdata.sort_by_key(|f| f.begin_rva);
-        let tls_dir = if dont_resolve { None } else { pe.tls()? };
-        let tls_callbacks: Vec<usize> = if dont_resolve {
-            Vec::new()
-        } else {
-            pe.tls_callback_rvas()?.into_iter().map(|r| base + r as usize).collect()
-        };
-        let tls = tls_dir.map(|t| {
-            let idx = self.next_tls.fetch_add(1, Ordering::Relaxed);
-            let reloc = |va: u64| (va as i64 + delta) as usize;
-            let align_bits = (t.characteristics >> 20) & 0xF;
-            let align = if align_bits == 0 { 16 } else { (1usize << (align_bits - 1)).max(16) };
-            unsafe { std::ptr::write_unaligned(reloc(t.index_va) as *mut u32, idx) };
-            Tls {
-                index: idx,
-                template_va: reloc(t.start_raw_data_va),
-                template_len: t.template_size(),
-                zero_fill: t.size_of_zero_fill as usize,
-                align,
+        let raw_tls_dir = pe.headers.dir(IMAGE_DIRECTORY_ENTRY_TLS);
+        let tls_dir_rva = (!dont_resolve
+            && raw_tls_dir.rva != 0
+            && (raw_tls_dir.rva as usize).saturating_add(40) <= size)
+            .then_some(raw_tls_dir.rva);
+        let tls = tls_dir_rva.and_then(|rva| {
+            let off = rva as usize;
+            let start_va = u64::from_le_bytes(img[off..off + 8].try_into().unwrap());
+            let end_va = u64::from_le_bytes(img[off + 8..off + 16].try_into().unwrap());
+            let index_va = u64::from_le_bytes(img[off + 16..off + 24].try_into().unwrap()) as usize;
+            let zero_fill = u32::from_le_bytes(img[off + 32..off + 36].try_into().unwrap()) as usize;
+            let characteristics = u32::from_le_bytes(img[off + 36..off + 40].try_into().unwrap());
+            // Callbacks-only TLS directories can leave `AddressOfIndex == 0`: never dereference
+            // address 0 or allocate a static TLS slot in that case.
+            if index_va == 0
+                || index_va < base
+                || index_va.saturating_add(4) > base.saturating_add(size)
+            {
+                return None;
             }
+            let idx = self.next_tls.fetch_add(1, Ordering::Relaxed);
+            let align_bits = (characteristics >> 20) & 0xF;
+            let align = if align_bits == 0 { 16 } else { (1usize << (align_bits - 1)).max(16) };
+            unsafe { std::ptr::write_unaligned(index_va as *mut u32, idx) };
+            let raw_len = end_va.saturating_sub(start_va) as usize;
+            let (template_va, template_len) = if raw_len > 0
+                && start_va != 0
+                && (start_va as usize) >= base
+                && (start_va as usize).saturating_add(raw_len) <= base.saturating_add(size)
+            {
+                (start_va as usize, raw_len)
+            } else {
+                (0, 0)
+            };
+            Some(Tls {
+                index: idx,
+                template_va,
+                template_len,
+                zero_fill,
+                align,
+            })
         });
         let entry = if h.entry_rva != 0 { base + h.entry_rva as usize } else { 0 };
         let host_canon = std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
+        let initial_refs = if !h.is_dll() || opts.static_import { PINNED_REF } else { 1 };
         let m = Arc::new(Module {
             name: norm.to_string(),
             win_path: win_path.clone(),
@@ -1513,10 +1684,10 @@ impl Loader {
                 is_dll: h.is_dll(),
                 exec_ranges,
             },
-            tls_callbacks,
+            tls_dir_rva,
             initialized: AtomicBool::new(dont_resolve),
             thread_calls: AtomicBool::new(!dont_resolve),
-            refs: AtomicU32::new(1),
+            refs: AtomicU32::new(initial_refs),
             ldr: AtomicUsize::new(0),
         });
         let tls_index = match &m.kind {
@@ -1777,12 +1948,31 @@ impl Loader {
         self.pending_seq.load(Ordering::Relaxed)
     }
 
+    /// Remove a module that failed `DllMain(PROCESS_ATTACH)` (and any uninitialized
+    /// dependents mapped with it) from `modules`, `tls_modules`, and `PEB->Ldr`.
+    fn rollback_failed_module(&self, m: &Arc<Module>) {
+        m.initialized.store(false, Ordering::Release);
+        m.refs.store(0, Ordering::Release);
+        self.modules.write().unwrap().retain(|x| !Arc::ptr_eq(x, m));
+        self.tls_modules.write().unwrap().retain(|x| !Arc::ptr_eq(x, m));
+        let e = m.ldr.swap(0, Ordering::AcqRel);
+        if e != 0 {
+            let entry = e as *mut teb::LdrEntry;
+            unsafe {
+                unlink_list_entry(&raw mut (*entry).in_load_order);
+                unlink_list_entry(&raw mut (*entry).in_memory_order);
+                unlink_list_entry(&raw mut (*entry).in_init_order);
+            }
+        }
+    }
+
     /// Initialize pending DLLs queued at or after `mark`.
     pub fn run_init_since(&self, mark: u64, static_load: bool) -> bool {
         let _g = self.lock.lock();
         // AOT translation caches of the images mapped since the last call (before any
         // DllMain runs; the AW2 registry is applied by now).
         x86_runtime::emu::aot_activate();
+        let mut initialized_here: Vec<Arc<Module>> = Vec::new();
         loop {
             let next = {
                 let mut p = self.pending_init.lock().unwrap();
@@ -1798,16 +1988,42 @@ impl Loader {
                 &format!("DllMain({})", m.name),
             );
             let reserved = if static_load { 1usize } else { 0 };
-            for &cb in &m.tls_callbacks {
-                log::debug!("{}: TLS callback {} (PROCESS_ATTACH)", m.name, w::symbolize(cb));
-                unsafe { call_dll_entry(cb, m.base, DLL_PROCESS_ATTACH, reserved) };
-            }
+            m.call_tls_callbacks(DLL_PROCESS_ATTACH);
             let entry = m.entry();
             if entry != 0 {
                 log::info!("{}: DllMain(PROCESS_ATTACH)", m.name);
                 let ok = unsafe { call_dll_entry(entry, m.base, DLL_PROCESS_ATTACH, reserved) };
                 if ok == 0 {
                     log::error!("{}: DllMain(PROCESS_ATTACH) returned FALSE", m.name);
+                    // Drain any remaining uninitialized modules mapped in this load batch.
+                    let remaining: Vec<Arc<Module>> = {
+                        let mut p = self.pending_init.lock().unwrap();
+                        let mut drained = Vec::new();
+                        let mut idx = 0;
+                        while idx < p.len() {
+                            if p[idx].0 >= mark && p[idx].1.is_dll() {
+                                drained.push(p.remove(idx).1);
+                            } else {
+                                idx += 1;
+                            }
+                        }
+                        drained
+                    };
+                    if !static_load {
+                        for prev in initialized_here.iter().rev() {
+                            if prev.entry() != 0 {
+                                unsafe { call_dll_entry(prev.entry(), prev.base, DLL_PROCESS_DETACH, 0) };
+                            }
+                            prev.call_tls_callbacks(DLL_PROCESS_DETACH);
+                        }
+                        for prev in &initialized_here {
+                            self.rollback_failed_module(prev);
+                        }
+                    }
+                    self.rollback_failed_module(&m);
+                    for rem in &remaining {
+                        self.rollback_failed_module(rem);
+                    }
                     return false;
                 }
                 log::debug!("{}: DllMain done", m.name);
@@ -1821,6 +2037,7 @@ impl Loader {
             if e != 0 {
                 unsafe { teb::ldr_mark_initialized(e as *mut teb::LdrEntry) };
             }
+            initialized_here.push(m);
         }
     }
 
@@ -1872,10 +2089,7 @@ impl Loader {
             log::info!("draining pending startup thread APCs (NtTestAlert)");
             w::thread::run_pending_apcs();
         }
-        for &cb in &exe.tls_callbacks {
-            log::info!("exe TLS callback {} (PROCESS_ATTACH)", w::symbolize(cb));
-            unsafe { call_dll_entry(cb, exe.base, DLL_PROCESS_ATTACH, 0) };
-        }
+        exe.call_tls_callbacks(DLL_PROCESS_ATTACH);
         if w::thread::has_pending_apc() {
             log::info!("draining pending post-TLS APCs (NtTestAlert)");
             w::thread::run_pending_apcs();
@@ -1918,9 +2132,15 @@ impl Loader {
         }
         let total = (tls.template_len + tls.zero_fill).max(8);
         let mut p: *mut libc::c_void = std::ptr::null_mut();
-        libc::posix_memalign(&mut p, tls.align, total);
+        let rc = libc::posix_memalign(&mut p, tls.align, total);
+        if rc != 0 || p.is_null() {
+            log::error!("TLS block allocation failed (size={total}, align={})", tls.align);
+            return;
+        }
         let p = p as *mut u8;
-        std::ptr::copy_nonoverlapping(tls.template_va as *const u8, p, tls.template_len);
+        if tls.template_len > 0 && tls.template_va != 0 {
+            std::ptr::copy_nonoverlapping(tls.template_va as *const u8, p, tls.template_len);
+        }
         std::ptr::write_bytes(p.add(tls.template_len), 0, total - tls.template_len);
         *arr.add(tls.index as usize) = p;
     }
@@ -2148,10 +2368,29 @@ impl w::LoaderOps for Loader {
     }
 
     fn free_library(&self, hmod: usize) -> bool {
+        if hmod == 0 {
+            w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);
+            return false;
+        }
         if hmod & 3 != 0 {
             let mut dfs = self.datafile_modules.write().unwrap();
             if let Some(pos) = dfs.iter().position(|d| d.handle == hmod) {
-                let prev = dfs[pos].refs.fetch_sub(1, Ordering::AcqRel);
+                let mut cur = dfs[pos].refs.load(Ordering::Acquire);
+                let prev = loop {
+                    if cur == 0 {
+                        w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);
+                        return false;
+                    }
+                    match dfs[pos].refs.compare_exchange_weak(
+                        cur,
+                        cur - 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(p) => break p,
+                        Err(v) => cur = v,
+                    }
+                };
                 if prev <= 1 {
                     let df = dfs.remove(pos);
                     if df.owned_mmap {
@@ -2162,16 +2401,25 @@ impl w::LoaderOps for Loader {
                 }
                 return true;
             }
+            w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);
             return false;
         }
         match self.module_by_base(hmod) {
             Some(m) => {
-                // Images are never unmapped (DLL_PROCESS_DETACH is not run on
-                // FreeLibrary either): keeps code pointers held elsewhere valid.
-                m.refs.fetch_sub(1, Ordering::Relaxed);
-                true
+                // Images are never unmapped (keeps code pointers held elsewhere valid),
+                // but refcount transitions are checked so extra `FreeLibrary` calls
+                // never underflow `0 -> u32::MAX` and return FALSE as on Windows.
+                if m.dec_ref() {
+                    true
+                } else {
+                    w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);
+                    false
+                }
             }
-            None => false,
+            None => {
+                w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);
+                false
+            }
         }
     }
 
@@ -2277,13 +2525,13 @@ impl w::LoaderOps for Loader {
         }
         let _g = self.lock.lock();
         for m in self.modules() {
-            if m.is_builtin() || !m.initialized.load(Ordering::Acquire) || !m.thread_calls.load(Ordering::Relaxed) {
+            if m.is_builtin() || !m.initialized.load(Ordering::Acquire) {
                 continue;
             }
-            for &cb in &m.tls_callbacks {
-                unsafe { call_dll_entry(cb, m.base, DLL_THREAD_ATTACH, 0) };
-            }
-            if m.is_dll() && m.entry() != 0 {
+            // TLS callbacks always execute on thread attach even when
+            // `DisableThreadLibraryCalls` disabled `DllMain` notifications.
+            m.call_tls_callbacks(DLL_THREAD_ATTACH);
+            if m.is_dll() && m.thread_calls.load(Ordering::Relaxed) && m.entry() != 0 {
                 unsafe { call_dll_entry(m.entry(), m.base, DLL_THREAD_ATTACH, 0) };
             }
         }
@@ -2293,15 +2541,13 @@ impl w::LoaderOps for Loader {
         {
             let _g = self.lock.lock();
             for m in self.modules().iter().rev() {
-                if m.is_builtin() || !m.initialized.load(Ordering::Acquire) || !m.thread_calls.load(Ordering::Relaxed) {
+                if m.is_builtin() || !m.initialized.load(Ordering::Acquire) {
                     continue;
                 }
-                if m.is_dll() && m.entry() != 0 {
+                if m.is_dll() && m.thread_calls.load(Ordering::Relaxed) && m.entry() != 0 {
                     unsafe { call_dll_entry(m.entry(), m.base, DLL_THREAD_DETACH, 0) };
                 }
-                for &cb in &m.tls_callbacks {
-                    unsafe { call_dll_entry(cb, m.base, DLL_THREAD_DETACH, 0) };
-                }
+                m.call_tls_callbacks(DLL_THREAD_DETACH);
             }
         }
         unsafe {
@@ -2328,12 +2574,24 @@ impl w::LoaderOps for Loader {
     }
 
     fn disable_thread_library_calls(&self, hmod: usize) -> bool {
+        if hmod == 0 || (hmod & 3) != 0 {
+            w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);
+            return false;
+        }
         match self.module_by_base(hmod) {
             Some(m) => {
+                // Windows `LdrDisableThreadCalloutsForDll` fails for DLLs with static TLS.
+                if m.has_static_tls() {
+                    w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);
+                    return false;
+                }
                 m.thread_calls.store(false, Ordering::Relaxed);
                 true
             }
-            None => false,
+            None => {
+                w::teb::set_last_error(w::types::err::ERROR_MOD_NOT_FOUND);
+                false
+            }
         }
     }
 
@@ -3543,6 +3801,243 @@ bundled_plugins = ["dbghelp.dll", "arm64_only.dll", "corrupt.dll", "valid_plugin
             l.classify("T:\\TombstoneTest\\child_tombstone_pe.dll").is_none(),
             "explicit-path load of claimed DLL must also fail closed"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn static_tls_callbacks_only_zero_template_and_live_callback_table() {
+        use w::LoaderOps as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "port-loader-tls-conformance-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        // 1. Callbacks-only TLS DLL: AddressOfIndex == 0, Start/End == 0, AddressOfCallBacks != 0.
+        //    - DllMain @ 0x1000 increments [base+0x3000] and returns 1.
+        //    - TLS callback 1 @ 0x1020 adds edx (reason) to [base+0x3004] and returns.
+        //    - TLS callback 2 @ 0x1040 adds edx (reason) to [base+0x300C] and returns.
+        //    Callback array lives in writable `.data` @ 0x3060 so we can patch it live after load!
+        let mut cb_only =
+            build_synthetic_plugin_pe("tls_cb_only.dll", 0x1_7600_0000, true, None, None, true);
+        // DllMain @ file 0x200 (RVA 0x1000): inc dword ptr [rip+0x1FFA]; mov eax, 1; ret
+        // RIP after `FF 05 disp32` (6 bytes) is 0x1006 -> 0x3000 - 0x1006 = 0x1FFA.
+        let dllmain_inc: &[u8] = &[0xFF, 0x05, 0xFA, 0x1F, 0x00, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3];
+        cb_only[0x200..0x200 + dllmain_inc.len()].copy_from_slice(dllmain_inc);
+        // TLS cb1 @ file 0x220 (RVA 0x1020): add dword ptr [rip+0x1FDE], edx; ret
+        // RIP after `01 15 disp32` (6 bytes) is 0x1026 -> 0x3004 - 0x1026 = 0x1FDE.
+        let cb1_add: &[u8] = &[0x01, 0x15, 0xDE, 0x1F, 0x00, 0x00, 0xC3];
+        cb_only[0x220..0x220 + cb1_add.len()].copy_from_slice(cb1_add);
+        // TLS cb2 @ file 0x240 (RVA 0x1040): add dword ptr [rip+0x1FC6], edx; ret
+        // RIP after `01 15 disp32` (6 bytes) is 0x1046 -> 0x300C - 0x1046 = 0x1FC6.
+        let cb2_add: &[u8] = &[0x01, 0x15, 0xC6, 0x1F, 0x00, 0x00, 0xC3];
+        cb_only[0x240..0x240 + cb2_add.len()].copy_from_slice(cb2_add);
+
+        // TLS directory @ file 0x780 (RVA 0x2380): zero Start/End/Index, callbacks @ 0x3060
+        w64(&mut cb_only, 0x780, 0); // StartAddressOfRawData
+        w64(&mut cb_only, 0x788, 0); // EndAddressOfRawData
+        w64(&mut cb_only, 0x790, 0); // AddressOfIndex == 0
+        w64(&mut cb_only, 0x798, 0x1_7600_0000 + 0x3060); // AddressOfCallBacks in .data
+        w32(&mut cb_only, 0x7A0, 0); // SizeOfZeroFill
+        // Callback array in `.data` @ file 0xA60 (RVA 0x3060): initially [cb1, 0]
+        w64(&mut cb_only, 0xA60, 0x1_7600_0000 + 0x1020);
+        w64(&mut cb_only, 0xA68, 0);
+        w32(&mut cb_only, 0xA0C, 0); // cb2 accumulator = 0
+        std::fs::write(root.join("tls_cb_only.dll"), &cb_only).unwrap();
+
+        // 2. Zero-template static TLS DLL: AddressOfIndex != 0, Start/End == 0, SizeOfZeroFill = 32.
+        let mut zero_tpl =
+            build_synthetic_plugin_pe("tls_zero_tpl.dll", 0x1_7700_0000, true, None, None, true);
+        w64(&mut zero_tpl, 0x780, 0); // StartAddressOfRawData == 0
+        w64(&mut zero_tpl, 0x788, 0); // EndAddressOfRawData == 0
+        w64(&mut zero_tpl, 0x790, 0x1_7700_0000 + 0x3010); // AddressOfIndex
+        w64(&mut zero_tpl, 0x798, 0); // No callbacks
+        w32(&mut zero_tpl, 0x7A0, 32); // SizeOfZeroFill = 32
+        w32(&mut zero_tpl, 0xA10, 0xDEAD_BEEF); // Sentinel overwritten by allocated TLS index
+        std::fs::write(root.join("tls_zero_tpl.dll"), &zero_tpl).unwrap();
+
+        let l = Loader::new_instance(
+            root.clone(),
+            "C:\\TlsTest".into(),
+            false,
+            port_manifest::DllRoutingTable::new(),
+            false,
+        );
+
+        let h_cb = l
+            .load_library("tls_cb_only.dll", 0)
+            .expect("callbacks-only TLS DLL must load without writing address 0");
+        let m_cb = l.module_by_base(h_cb).unwrap();
+        assert!(!m_cb.has_static_tls(), "index_va == 0 must not allocate static TLS");
+        unsafe {
+            assert_eq!(std::ptr::read_unaligned((h_cb + 0x3000) as *const u32), 1, "DllMain PROCESS_ATTACH");
+            assert_eq!(std::ptr::read_unaligned((h_cb + 0x3004) as *const u32), 1, "cb1 PROCESS_ATTACH (reason=1)");
+            assert_eq!(std::ptr::read_unaligned((h_cb + 0x300C) as *const u32), 0, "cb2 not yet registered");
+        }
+
+        // DisableThreadLibraryCalls must SUCCEED on callbacks-only DLL (no static TLS),
+        // disabling DllMain thread notifications while preserving live TLS callbacks!
+        assert!(l.disable_thread_library_calls(h_cb));
+
+        // Append cb2 dynamically into the mapped callback table in memory!
+        unsafe {
+            std::ptr::write_unaligned((h_cb + 0x3068) as *mut u64, (h_cb + 0x1040) as u64);
+            std::ptr::write_unaligned((h_cb + 0x3070) as *mut u64, 0u64);
+        }
+
+        // Load zero-template static TLS DLL and verify DisableThreadLibraryCalls FAILS on it.
+        let h_zt = l
+            .load_library("tls_zero_tpl.dll", 0)
+            .expect("zero-template static TLS DLL must load");
+        let m_zt = l.module_by_base(h_zt).unwrap();
+        assert!(m_zt.has_static_tls());
+        let allocated_idx = unsafe { std::ptr::read_unaligned((h_zt + 0x3010) as *const u32) };
+        assert_ne!(allocated_idx, 0xDEAD_BEEF, "TLS index must be written");
+        assert!(
+            !l.disable_thread_library_calls(h_zt),
+            "DisableThreadLibraryCalls must fail for DLLs with static TLS"
+        );
+        assert!(!l.disable_thread_library_calls(0));
+        assert!(!l.disable_thread_library_calls(h_cb | 1));
+
+        // Simulate thread attach & detach on a scratch TEB:
+        // - tls_zero_tpl must allocate a zeroed 32-byte TLS block without UB.
+        // - tls_cb_only must NOT run DllMain (thread_calls == false), MUST run BOTH cb1 and live-patched cb2!
+        let fake_teb = unsafe { libc::calloc(1, teb::TEB_SIZE) as *mut u8 };
+        l.thread_attach(fake_teb, false);
+        unsafe {
+            let arr = teb::field::<usize>(fake_teb, teb::off::TLS_POINTER) as *const *const u8;
+            assert!(!arr.is_null());
+            let blk = *arr.add(allocated_idx as usize);
+            assert!(!blk.is_null(), "zero-template static TLS block must be allocated");
+            assert_eq!(std::slice::from_raw_parts(blk, 32), &[0u8; 32]);
+            // DllMain still ran only once (PROCESS_ATTACH), NOT THREAD_ATTACH!
+            assert_eq!(std::ptr::read_unaligned((h_cb + 0x3000) as *const u32), 1);
+            // cb1 got reason=1 + reason=2 = 3; live-patched cb2 got reason=2!
+            assert_eq!(std::ptr::read_unaligned((h_cb + 0x3004) as *const u32), 3);
+            assert_eq!(std::ptr::read_unaligned((h_cb + 0x300C) as *const u32), 2);
+        }
+        l.thread_detach(fake_teb);
+        unsafe {
+            assert_eq!(std::ptr::read_unaligned((h_cb + 0x3000) as *const u32), 1);
+            // cb1 got +3 (DLL_THREAD_DETACH) -> 6; cb2 got +3 -> 5!
+            assert_eq!(std::ptr::read_unaligned((h_cb + 0x3004) as *const u32), 6);
+            assert_eq!(std::ptr::read_unaligned((h_cb + 0x300C) as *const u32), 5);
+            teb::free_teb(fake_teb);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_config_security_cookie_init_dllmain_rollback_and_free_library_bounds() {
+        use w::LoaderOps as _;
+
+        let root = std::env::temp_dir().join(format!(
+            "port-loader-cookie-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Helper to add a LoadConfig directory @ RVA 0x2520 (file 0x920) pointing SecurityCookie
+        // into read-only `.rdata` @ RVA 0x25E0 (file 0x9E0).
+        let with_cookie = |mut pe: Vec<u8>, base: u64, initial_cookie: u64| -> Vec<u8> {
+            let opt = 0x80 + 24;
+            // DataDirectory[10] (LoadConfig)
+            w32(&mut pe, opt + 112 + 10 * 8, 0x2520);
+            w32(&mut pe, opt + 112 + 10 * 8 + 4, 0x70);
+            w32(&mut pe, 0x920, 0x70); // Size
+            w64(&mut pe, 0x920 + 0x58, base + 0x25E0); // SecurityCookie VA in .rdata
+            w64(&mut pe, 0x9E0, initial_cookie);
+            pe
+        };
+
+        let default_cookie_pe = with_cookie(
+            build_synthetic_plugin_pe("cookie_default.dll", 0x1_7800_0000, true, None, None, false),
+            0x1_7800_0000,
+            DEFAULT_SECURITY_COOKIE_64,
+        );
+        let custom_cookie: u64 = 0x0000_1122_3344_5566;
+        let custom_cookie_pe = with_cookie(
+            build_synthetic_plugin_pe("cookie_custom.dll", 0x1_7900_0000, true, None, None, false),
+            0x1_7900_0000,
+            custom_cookie,
+        );
+
+        // Failing DllMain DLL: returns FALSE (0).
+        let mut fail_dll =
+            build_synthetic_plugin_pe("fail_init.dll", 0x1_7A00_0000, true, None, None, false);
+        // DllMain @ file 0x200: xor eax, eax; ret
+        fail_dll[0x200..0x203].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+
+        std::fs::write(root.join("cookie_default.dll"), &default_cookie_pe).unwrap();
+        std::fs::write(root.join("cookie_custom.dll"), &custom_cookie_pe).unwrap();
+        std::fs::write(root.join("fail_init.dll"), &fail_dll).unwrap();
+
+        let l = Loader::new_instance(
+            root.clone(),
+            "C:\\CookieTest".into(),
+            false,
+            port_manifest::DllRoutingTable::new(),
+            false,
+        );
+
+        // 1. Default x64 cookie in `.rdata` is randomized with upper 16 bits cleared.
+        let h_def = l.load_library("cookie_default.dll", 0).unwrap();
+        let got_def = unsafe { std::ptr::read_unaligned((h_def + 0x25E0) as *const u64) };
+        assert_ne!(got_def, 0);
+        assert_ne!(got_def, DEFAULT_SECURITY_COOKIE_64);
+        assert_eq!(got_def >> 48, 0, "x64 security cookie must keep top 16 bits zero");
+
+        // 2. Custom non-default cookie is left untouched.
+        let h_cust = l.load_library("cookie_custom.dll", 0).unwrap();
+        let got_cust = unsafe { std::ptr::read_unaligned((h_cust + 0x25E0) as *const u64) };
+        assert_eq!(got_cust, custom_cookie);
+
+        // 3. DllMain returning FALSE rolls back module registration & PEB->Ldr entry.
+        assert_eq!(
+            l.load_library("fail_init.dll", 0),
+            Err(w::types::err::ERROR_DLL_INIT_FAILED)
+        );
+        assert!(
+            l.get_module_handle(Some("fail_init.dll")).is_none(),
+            "failed DLL must not remain registered"
+        );
+        assert!(l.find_loaded("fail_init.dll").is_none());
+
+        // 4. FreeLibrary never underflows refs (0 -> u32::MAX) and fails on excess frees.
+        let h_def2 = l.load_library("cookie_default.dll", 0).unwrap();
+        assert_eq!(h_def, h_def2);
+        let m_def = l.module_by_base(h_def).unwrap();
+        assert_eq!(m_def.refs.load(Ordering::Acquire), 2);
+        assert!(l.free_library(h_def));
+        assert_eq!(m_def.refs.load(Ordering::Acquire), 1);
+        assert!(l.free_library(h_def));
+        assert_eq!(m_def.refs.load(Ordering::Acquire), 0);
+        assert!(
+            !l.free_library(h_def),
+            "excess FreeLibrary must return false instead of underflowing"
+        );
+        assert_eq!(m_def.refs.load(Ordering::Acquire), 0);
+        assert!(!l.free_library(0));
+
+        // 5. Pinned core builtin (ntdll.dll) survives repeated FreeLibrary without decrementing.
+        let h_nt = l.get_module_handle(Some("ntdll.dll")).unwrap();
+        let m_nt = l.module_by_base(h_nt).unwrap();
+        assert_eq!(m_nt.refs.load(Ordering::Acquire), PINNED_REF);
+        assert!(l.free_library(h_nt));
+        assert!(l.free_library(h_nt));
+        assert_eq!(m_nt.refs.load(Ordering::Acquire), PINNED_REF);
 
         let _ = std::fs::remove_dir_all(&root);
     }

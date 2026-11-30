@@ -876,6 +876,12 @@ pub(super) fn try_close_decode_msg(h_msg: usize) -> bool {
     DECODE_MSGS.remove(h_msg).is_some()
 }
 
+pub(super) fn decode_msg_certs_der(h_msg: usize) -> Option<Vec<Vec<u8>>> {
+    DECODE_MSGS.with(h_msg, |m| {
+        m.parsed.as_ref().map(|p| p.certs_der.clone()).unwrap_or_default()
+    })
+}
+
 pub(super) unsafe fn try_get_decode_msg_param(
     h_crypt_msg: usize,
     dw_param_type: u32,

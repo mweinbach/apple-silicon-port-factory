@@ -693,6 +693,15 @@ unsafe fn create_presentation_clock() -> *mut c_void {
     Box::into_raw(obj) as *mut c_void
 }
 
+pub(super) unsafe fn create_presentation_clock_out(pp_clock: *mut *mut c_void) -> HRESULT {
+    if pp_clock.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(pp_clock);
+    std::ptr::write_unaligned(pp_clock, create_presentation_clock());
+    S_OK
+}
+
 // ============================================================================
 // Resolved Topology Pipeline & Real Source->Sink Sample Pump
 // ============================================================================
@@ -4300,6 +4309,8 @@ unsafe extern "win64" fn session_svc_release(this: usize) -> u32 {
     session_release_inner((this - SESSION_SERVICE_OFFSET) as *mut MediaSessionObj)
 }
 
+// Based on Wine 11.23 dlls/mf/session.c `session_get_service_GetService` and
+// `session_get_renderer_node_service` (LGPL-2.1-or-later).
 unsafe extern "win64" fn session_get_service(
     this: usize,
     guid_service: *const Guid,
@@ -4310,17 +4321,81 @@ unsafe extern "win64" fn session_get_service(
         return E_POINTER;
     }
     write_null_out(ppv);
-    let (Some(obj), Some(_svc), Some(_iid)) = (
+    let (Some(obj), Some(svc), Some(iid)) = (
         session_from_offset(this, SESSION_SERVICE_OFFSET),
         read_guid(guid_service),
         read_guid(riid),
     ) else {
         return E_INVALIDARG;
     };
-    if obj.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown {
-        return MF_E_SHUTDOWN;
+
+    let is_video_svc = svc == crate::misc::evr::MR_VIDEO_RENDER_SERVICE
+        || svc == crate::misc::evr::MR_VIDEO_MIXER_SERVICE
+        || svc == crate::misc::evr::MR_VIDEO_ACCELERATION_SERVICE;
+
+    // Retain current topology sinks under lock, then invoke IMFGetService outside lock.
+    let sinks: Vec<*mut c_void> = {
+        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            return MF_E_SHUTDOWN;
+        }
+        if !is_video_svc {
+            return MF_E_UNSUPPORTED_SERVICE;
+        }
+        let Some(ref topo) = st.current_topology else {
+            return MF_E_UNSUPPORTED_SERVICE;
+        };
+        topo.sinks
+            .iter()
+            .filter(|&&s| s != 0)
+            .map(|&s| {
+                com_call_add_ref(s as *mut c_void);
+                s as *mut c_void
+            })
+            .collect()
+    };
+
+    // Prefer sinks exposing IID_IMFVideoRenderer (matching Wine session_video_renderer_test_func),
+    // then fall back to any sink whose IMFGetService resolves the requested service.
+    let mut hr = MF_E_UNSUPPORTED_SERVICE;
+    for prefer_vr in [true, false] {
+        for &sink in &sinks {
+            if prefer_vr {
+                let mut vr: *mut c_void = std::ptr::null_mut();
+                if com_call_qi(sink, &crate::misc::evr::IID_IMFVideoRenderer, &mut vr) < 0
+                    || vr.is_null()
+                {
+                    continue;
+                }
+                com_call_release(vr);
+            }
+            let mut gs: *mut c_void = std::ptr::null_mut();
+            if com_call_qi(sink, &IID_IMFGetService, &mut gs) >= 0 && !gs.is_null() {
+                let ghr = com_call_slot(
+                    gs,
+                    3,
+                    (&svc as *const Guid) as u64,
+                    (&iid as *const Guid) as u64,
+                    ppv as u64,
+                );
+                com_call_release(gs);
+                if ghr >= 0 {
+                    hr = ghr;
+                    break;
+                } else if hr == MF_E_UNSUPPORTED_SERVICE {
+                    hr = ghr;
+                }
+            }
+        }
+        if hr >= 0 {
+            break;
+        }
     }
-    MF_E_UNSUPPORTED_SERVICE
+
+    for sink in sinks {
+        com_call_release(sink);
+    }
+    hr
 }
 
 fn session_vtable() -> &'static [usize; 17] {

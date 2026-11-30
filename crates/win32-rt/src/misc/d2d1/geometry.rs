@@ -79,67 +79,386 @@ fn flatten_quad(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), tol: f32, out: &
     }
 }
 
-fn flatten_arc(p0: (f32, f32), arc: &D2D1_ARC_SEGMENT, out: &mut Vec<(f32, f32)>) {
-    let p1 = (arc.point.x, arc.point.y);
-    let mut rx = arc.size.width.abs();
-    let mut ry = arc.size.height.abs();
-    if rx < 1e-5 || ry < 1e-5 || ((p1.0 - p0.0).abs() < 1e-5 && (p1.1 - p0.1).abs() < 1e-5) {
-        out.push(p1);
-        return;
+/// Exact quadratic-to-cubic Bezier degree elevation.
+// Based on Wine 11.23 dlls/d2d1/geometry.c (LGPL-2.1-or-later)
+fn quad_to_cubic(p0: D2D1_POINT_2F, q: &D2D1_QUADRATIC_BEZIER_SEGMENT) -> D2D1_BEZIER_SEGMENT {
+    const TWO_THIRDS: f32 = 2.0 / 3.0;
+    D2D1_BEZIER_SEGMENT {
+        point1: D2D1_POINT_2F {
+            x: p0.x + TWO_THIRDS * (q.point1.x - p0.x),
+            y: p0.y + TWO_THIRDS * (q.point1.y - p0.y),
+        },
+        point2: D2D1_POINT_2F {
+            x: q.point2.x + TWO_THIRDS * (q.point1.x - q.point2.x),
+            y: q.point2.y + TWO_THIRDS * (q.point1.y - q.point2.y),
+        },
+        point3: q.point2,
     }
-    let phi = arc.rotationAngle.to_radians();
-    let (sin_p, cos_p) = phi.sin_cos();
-    let dx2 = (p0.0 - p1.0) * 0.5;
-    let dy2 = (p0.1 - p1.1) * 0.5;
-    let x1p = cos_p * dx2 + sin_p * dy2;
-    let y1p = -sin_p * dx2 + cos_p * dy2;
+}
 
-    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
-    if lambda > 1.0 {
-        let s = lambda.sqrt();
+enum ArcConversion {
+    Skip,
+    Line(D2D1_POINT_2F),
+    Cubics(Vec<D2D1_BEZIER_SEGMENT>),
+}
+
+/// Converts a Direct2D SVG-style arc segment into 1..=4 cubic Bezier segments (or a line / skip on
+/// degenerate inputs), matching Wine 11.23 / WpfGfx `d2d_arc_to_bezier`.
+// Based on Wine 11.23 dlls/d2d1/geometry.c (LGPL-2.1-or-later)
+fn arc_to_beziers(
+    start_point: D2D1_POINT_2F,
+    arc: &D2D1_ARC_SEGMENT,
+    transform: Option<&D2D1_MATRIX_3X2_F>,
+) -> ArcConversion {
+    const FUZZ: f32 = 1.0e-6;
+    const FUZZ2: f32 = FUZZ * FUZZ;
+
+    let mut rx = arc.size.width;
+    let mut ry = arc.size.height;
+    let large_arc = arc.arcSize == D2D1_ARC_SIZE_LARGE;
+    let sweep_up = arc.sweepDirection == D2D1_SWEEP_DIRECTION_CLOCKWISE;
+
+    let mut x = 0.5 * (arc.point.x - start_point.x);
+    let mut y = 0.5 * (arc.point.y - start_point.y);
+    let mut half_chord2 = x * x + y * y;
+    if half_chord2 < FUZZ2 {
+        return ArcConversion::Skip;
+    }
+
+    let check_radius = |r: &mut f32| -> bool {
+        let ok = !((*r) * (*r) <= half_chord2 * FUZZ2);
+        if ok && *r < 0.0 {
+            *r = -*r;
+        }
+        ok
+    };
+    if !check_radius(&mut rx) || !check_radius(&mut ry) {
+        let end = if let Some(m) = transform {
+            let (tx, ty) = m.transform_point(arc.point.x, arc.point.y);
+            D2D1_POINT_2F { x: tx, y: ty }
+        } else {
+            arc.point
+        };
+        return ArcConversion::Line(end);
+    }
+
+    let (r_cos, r_sin) = if arc.rotationAngle.abs() < FUZZ {
+        (1.0f32, 0.0f32)
+    } else {
+        let rot = -arc.rotationAngle.to_radians();
+        let (s, c) = rot.sin_cos();
+        let tmp = x * c - y * s;
+        y = x * s + y * c;
+        x = tmp;
+        (c, s)
+    };
+
+    x /= rx;
+    y /= ry;
+    half_chord2 = x * x + y * y;
+
+    let (cx, cy, zero_center) = if half_chord2 > 1.0 {
+        let s = half_chord2.sqrt();
         rx *= s;
         ry *= s;
-    }
-
-    let rx2 = rx * rx;
-    let ry2 = ry * ry;
-    let x1p2 = x1p * x1p;
-    let y1p2 = y1p * y1p;
-    let num = (rx2 * ry2 - rx2 * y1p2 - ry2 * x1p2).max(0.0);
-    let den = (rx2 * y1p2 + ry2 * x1p2).max(1e-10);
-    let large = arc.arcSize == D2D1_ARC_SIZE_LARGE;
-    let sweep = arc.sweepDirection == D2D1_SWEEP_DIRECTION_CLOCKWISE;
-    let sign = if large == sweep { -1.0 } else { 1.0 };
-    let coef = sign * (num / den).sqrt();
-    let cxp = coef * (rx * y1p / ry);
-    let cyp = coef * -(ry * x1p / rx);
-    let cx = cos_p * cxp - sin_p * cyp + (p0.0 + p1.0) * 0.5;
-    let cy = sin_p * cxp + cos_p * cyp + (p0.1 + p1.1) * 0.5;
-
-    let vec_angle = |ux: f32, uy: f32, vx: f32, vy: f32| -> f32 {
-        let dot = ux * vx + uy * vy;
-        let det = ux * vy - uy * vx;
-        det.atan2(dot)
+        x /= s;
+        y /= s;
+        (0.0f32, 0.0f32, true)
+    } else {
+        let tmp = ((1.0 - half_chord2) / half_chord2).sqrt();
+        if large_arc != sweep_up {
+            (-tmp * y, tmp * x, false)
+        } else {
+            (tmp * y, -tmp * x, false)
+        }
     };
-    let vx0 = (x1p - cxp) / rx;
-    let vy0 = (y1p - cyp) / ry;
-    let vx1 = (-x1p - cxp) / rx;
-    let vy1 = (-y1p - cyp) / ry;
-    let theta1 = vec_angle(1.0, 0.0, vx0, vy0);
-    let mut dtheta = vec_angle(vx0, vy0, vx1, vy1);
-    if !sweep && dtheta > 0.0 {
-        dtheta -= 2.0 * PI;
-    } else if sweep && dtheta < 0.0 {
-        dtheta += 2.0 * PI;
+
+    let mut pt_start = (-x - cx, -y - cy);
+    let pt_end = (x - cx, y - cy);
+
+    let m = D2D1_MATRIX_3X2_F {
+        m11: r_cos * rx,
+        m12: -r_sin * rx,
+        m21: r_sin * ry,
+        m22: r_cos * ry,
+        dx: 0.5 * (arc.point.x + start_point.x) + if zero_center { 0.0 } else { r_cos * rx * cx + r_sin * ry * cy },
+        dy: 0.5 * (arc.point.y + start_point.y) + if zero_center { 0.0 } else { -r_sin * rx * cx + r_cos * ry * cy },
+    };
+
+    let mut cos_angle = pt_start.0 * pt_end.0 + pt_start.1 * pt_end.1;
+    let mut sin_angle = pt_start.0 * pt_end.1 - pt_start.1 * pt_end.0;
+    let pieces: usize = if cos_angle >= 0.0 {
+        if !large_arc { 1 } else { 4 }
+    } else if large_arc {
+        3
+    } else {
+        2
+    };
+    if pieces > 1 {
+        let mut angle = sin_angle.atan2(cos_angle);
+        if sweep_up {
+            if angle < 0.0 {
+                angle += 2.0 * PI;
+            }
+        } else if angle > 0.0 {
+            angle -= 2.0 * PI;
+        }
+        angle /= pieces as f32;
+        cos_angle = angle.cos();
+        sin_angle = angle.sin();
     }
 
-    let steps = ((dtheta.abs() * rx.max(ry) / 3.0).ceil() as usize).clamp(8, 96);
-    for i in 1..=steps {
-        let a = theta1 + dtheta * (i as f32) / (steps as f32);
-        let (sa, ca) = a.sin_cos();
-        let ex = rx * ca;
-        let ey = ry * sa;
-        out.push((cos_p * ex - sin_p * ey + cx, sin_p * ex + cos_p * ey + cy));
+    let bez_dist = {
+        let ra = 0.5 * (1.0 + cos_angle);
+        if ra < 0.0 {
+            0.0
+        } else {
+            let denom2 = 1.0 - ra;
+            if denom2 <= 0.0 {
+                0.0
+            } else {
+                let denom = denom2.sqrt();
+                let numer = (4.0 / 3.0) * (1.0 - ra.sqrt());
+                let d = if numer <= denom * FUZZ { 0.0 } else { numer / denom };
+                if sweep_up { d } else { -d }
+            }
+        }
+    };
+
+    let mut vec1 = (-bez_dist * pt_start.1, bez_dist * pt_start.0);
+    let mut out = Vec::with_capacity(pieces);
+    let xform_pt = |px: f32, py: f32| -> D2D1_POINT_2F {
+        let (mx, my) = m.transform_point(px, py);
+        if let Some(t) = transform {
+            let (tx, ty) = t.transform_point(mx, my);
+            D2D1_POINT_2F { x: tx, y: ty }
+        } else {
+            D2D1_POINT_2F { x: mx, y: my }
+        }
+    };
+
+    for _ in 1..pieces {
+        let piece_end = (
+            pt_start.0 * cos_angle - pt_start.1 * sin_angle,
+            pt_start.0 * sin_angle + pt_start.1 * cos_angle,
+        );
+        let vec2 = (-bez_dist * piece_end.1, bez_dist * piece_end.0);
+        out.push(D2D1_BEZIER_SEGMENT {
+            point1: xform_pt(pt_start.0 + vec1.0, pt_start.1 + vec1.1),
+            point2: xform_pt(piece_end.0 - vec2.0, piece_end.1 - vec2.1),
+            point3: xform_pt(piece_end.0, piece_end.1),
+        });
+        pt_start = piece_end;
+        vec1 = vec2;
+    }
+
+    let vec2 = (-bez_dist * pt_end.1, bez_dist * pt_end.0);
+    let final_end = if let Some(t) = transform {
+        let (tx, ty) = t.transform_point(arc.point.x, arc.point.y);
+        D2D1_POINT_2F { x: tx, y: ty }
+    } else {
+        arc.point
+    };
+    out.push(D2D1_BEZIER_SEGMENT {
+        point1: xform_pt(pt_start.0 + vec1.0, pt_start.1 + vec1.1),
+        point2: xform_pt(pt_end.0 - vec2.0, pt_end.1 - vec2.1),
+        point3: final_end,
+    });
+
+    ArcConversion::Cubics(out)
+}
+
+/// Converts an ellipse into 4 exact tangent-matched cubic Bezier segments.
+// Based on Wine 11.23 dlls/d2d1/geometry.c (LGPL-2.1-or-later)
+fn ellipse_to_cubic_segments(el: &D2D1_ELLIPSE) -> (D2D1_POINT_2F, [D2D1_BEZIER_SEGMENT; 4]) {
+    let kappa = 4.0 * (std::f32::consts::SQRT_2 - 1.0) / 3.0;
+    let rx = el.radiusX.abs();
+    let ry = el.radiusY.abs();
+    let cx = el.point.x;
+    let cy = el.point.y;
+    let pt = |ux: f32, uy: f32| D2D1_POINT_2F { x: cx + ux * rx, y: cy + uy * ry };
+    let start = pt(-1.0, 0.0);
+    let segs = [
+        D2D1_BEZIER_SEGMENT { point1: pt(-1.0, -kappa), point2: pt(-kappa, -1.0), point3: pt(0.0, -1.0) },
+        D2D1_BEZIER_SEGMENT { point1: pt(kappa, -1.0), point2: pt(1.0, -kappa), point3: pt(1.0, 0.0) },
+        D2D1_BEZIER_SEGMENT { point1: pt(1.0, kappa), point2: pt(kappa, 1.0), point3: pt(0.0, 1.0) },
+        D2D1_BEZIER_SEGMENT { point1: pt(-kappa, 1.0), point2: pt(-1.0, kappa), point3: start },
+    ];
+    (start, segs)
+}
+
+#[derive(Clone)]
+enum CubicSeg {
+    Line(D2D1_POINT_2F),
+    Cubic(D2D1_BEZIER_SEGMENT),
+}
+
+#[derive(Clone)]
+struct CubicFigure {
+    start: D2D1_POINT_2F,
+    filled: bool,
+    closed: bool,
+    segments: Vec<CubicSeg>,
+}
+
+/// Converts a rounded rectangle into 4 cubic corner arcs + 4 straight edge segments.
+// Based on Wine 11.23 dlls/d2d1/geometry.c (LGPL-2.1-or-later)
+fn rounded_rect_to_cubic_figure(rr: &D2D1_ROUNDED_RECT) -> CubicFigure {
+    let l = rr.rect.left.min(rr.rect.right);
+    let r = rr.rect.left.max(rr.rect.right);
+    let t = rr.rect.top.min(rr.rect.bottom);
+    let b = rr.rect.top.max(rr.rect.bottom);
+    let rx = rr.radiusX.abs().min((r - l) * 0.5);
+    let ry = rr.radiusY.abs().min((b - t) * 0.5);
+    if rx < 1e-5 || ry < 1e-5 {
+        return CubicFigure {
+            start: D2D1_POINT_2F { x: l, y: t },
+            filled: true,
+            closed: true,
+            segments: vec![
+                CubicSeg::Line(D2D1_POINT_2F { x: r, y: t }),
+                CubicSeg::Line(D2D1_POINT_2F { x: r, y: b }),
+                CubicSeg::Line(D2D1_POINT_2F { x: l, y: b }),
+            ],
+        };
+    }
+    let unit = D2D1_ELLIPSE { point: D2D1_POINT_2F { x: 0.0, y: 0.0 }, radiusX: rx, radiusY: ry };
+    let (s0, mut segs) = ellipse_to_cubic_segments(&unit);
+    let shift_seg = |seg: &mut D2D1_BEZIER_SEGMENT, dx: f32, dy: f32| {
+        seg.point1.x += dx; seg.point1.y += dy;
+        seg.point2.x += dx; seg.point2.y += dy;
+        seg.point3.x += dx; seg.point3.y += dy;
+    };
+    let start = D2D1_POINT_2F { x: s0.x + l + rx, y: s0.y + t + ry };
+    shift_seg(&mut segs[0], l + rx, t + ry);
+    shift_seg(&mut segs[1], r - rx, t + ry);
+    shift_seg(&mut segs[2], r - rx, b - ry);
+    shift_seg(&mut segs[3], l + rx, b - ry);
+    CubicFigure {
+        start,
+        filled: true,
+        closed: true,
+        segments: vec![
+            CubicSeg::Cubic(segs[0]),
+            CubicSeg::Line(D2D1_POINT_2F { x: r - rx, y: t }),
+            CubicSeg::Cubic(segs[1]),
+            CubicSeg::Line(D2D1_POINT_2F { x: r, y: b - ry }),
+            CubicSeg::Cubic(segs[2]),
+            CubicSeg::Line(D2D1_POINT_2F { x: l + rx, y: b }),
+            CubicSeg::Cubic(segs[3]),
+        ],
+    }
+}
+
+fn transform_cubic_figures(figs: &mut [CubicFigure], m: &D2D1_MATRIX_3X2_F) {
+    let tx = |p: &mut D2D1_POINT_2F| {
+        let (x, y) = m.transform_point(p.x, p.y);
+        p.x = x;
+        p.y = y;
+    };
+    for fig in figs {
+        tx(&mut fig.start);
+        for seg in &mut fig.segments {
+            match seg {
+                CubicSeg::Line(p) => tx(p),
+                CubicSeg::Cubic(b) => {
+                    tx(&mut b.point1);
+                    tx(&mut b.point2);
+                    tx(&mut b.point3);
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates a 1D cubic Bezier and expands `[min_v, max_v]` using exact analytic derivative roots.
+fn expand_cubic_1d(p0: f32, p1: f32, p2: f32, p3: f32, min_v: &mut f32, max_v: &mut f32) {
+    let mut include = |v: f32| {
+        if v < *min_v { *min_v = v; }
+        if v > *max_v { *max_v = v; }
+    };
+    include(p0);
+    include(p3);
+    let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3;
+    let b = 2.0 * (p0 - 2.0 * p1 + p2);
+    let c = p1 - p0;
+    let eval = |t: f32| -> f32 {
+        let mt = 1.0 - t;
+        mt * mt * mt * p0 + 3.0 * mt * mt * t * p1 + 3.0 * mt * t * t * p2 + t * t * t * p3
+    };
+    if a.abs() < 1e-7 {
+        if b.abs() > 1e-7 {
+            let t = -c / b;
+            if t > 0.0 && t < 1.0 {
+                include(eval(t));
+            }
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc >= 0.0 {
+            let sd = disc.sqrt();
+            for t in [(-b - sd) / (2.0 * a), (-b + sd) / (2.0 * a)] {
+                if t > 0.0 && t < 1.0 {
+                    include(eval(t));
+                }
+            }
+        }
+    }
+}
+
+fn cubic_figures_bounds(figs: &[CubicFigure]) -> D2D1_RECT_F {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let expand_pt = |p: D2D1_POINT_2F, min_x: &mut f32, min_y: &mut f32, max_x: &mut f32, max_y: &mut f32| {
+        if p.x < *min_x { *min_x = p.x; }
+        if p.y < *min_y { *min_y = p.y; }
+        if p.x > *max_x { *max_x = p.x; }
+        if p.y > *max_y { *max_y = p.y; }
+    };
+    for fig in figs {
+        let mut cur = fig.start;
+        expand_pt(cur, &mut min_x, &mut min_y, &mut max_x, &mut max_y);
+        for seg in &fig.segments {
+            match seg {
+                CubicSeg::Line(p) => {
+                    expand_pt(*p, &mut min_x, &mut min_y, &mut max_x, &mut max_y);
+                    cur = *p;
+                }
+                CubicSeg::Cubic(b) => {
+                    expand_cubic_1d(cur.x, b.point1.x, b.point2.x, b.point3.x, &mut min_x, &mut max_x);
+                    expand_cubic_1d(cur.y, b.point1.y, b.point2.y, b.point3.y, &mut min_y, &mut max_y);
+                    cur = b.point3;
+                }
+            }
+        }
+    }
+    if !min_x.is_finite() {
+        D2D1_RECT_F { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 }
+    } else {
+        D2D1_RECT_F { left: min_x, top: min_y, right: max_x, bottom: max_y }
+    }
+}
+
+fn flatten_arc(p0: (f32, f32), arc: &D2D1_ARC_SEGMENT, tol: f32, out: &mut Vec<(f32, f32)>) {
+    match arc_to_beziers(D2D1_POINT_2F { x: p0.0, y: p0.1 }, arc, None) {
+        ArcConversion::Skip => {}
+        ArcConversion::Line(p) => out.push((p.x, p.y)),
+        ArcConversion::Cubics(cubics) => {
+            let mut cur = p0;
+            for b in cubics {
+                flatten_cubic(
+                    cur,
+                    (b.point1.x, b.point1.y),
+                    (b.point2.x, b.point2.y),
+                    (b.point3.x, b.point3.y),
+                    tol,
+                    out,
+                );
+                cur = (b.point3.x, b.point3.y);
+            }
+        }
     }
 }
 
@@ -521,7 +840,7 @@ impl PathData {
                         cur = (q.point2.x, q.point2.y);
                     }
                     PathSegment::Arc(a) => {
-                        flatten_arc(cur, a, &mut pts);
+                        flatten_arc(cur, a, tol, &mut pts);
                         cur = (a.point.x, a.point.y);
                     }
                 }
@@ -591,6 +910,113 @@ impl GeometryInner {
         }
         fg
     }
+
+    /// Converts any Direct2D geometry into exact cubic Bezier + line figures (elevating quads and
+    /// converting arcs via `arc_to_beziers`) with optional world transform applied.
+    // Based on Wine 11.23 dlls/d2d1/geometry.c (LGPL-2.1-or-later)
+    unsafe fn to_cubic_figures(&self, extra_transform: Option<&D2D1_MATRIX_3X2_F>) -> (u32, Vec<CubicFigure>) {
+        let (fill_mode, mut figs) = match &self.kind {
+            GeometryKind::Rect(r) => {
+                let l = r.left.min(r.right);
+                let rr = r.left.max(r.right);
+                let t = r.top.min(r.bottom);
+                let b = r.top.max(r.bottom);
+                (
+                    D2D1_FILL_MODE_ALTERNATE,
+                    vec![CubicFigure {
+                        start: D2D1_POINT_2F { x: l, y: t },
+                        filled: true,
+                        closed: true,
+                        segments: vec![
+                            CubicSeg::Line(D2D1_POINT_2F { x: rr, y: t }),
+                            CubicSeg::Line(D2D1_POINT_2F { x: rr, y: b }),
+                            CubicSeg::Line(D2D1_POINT_2F { x: l, y: b }),
+                        ],
+                    }],
+                )
+            }
+            GeometryKind::RoundedRect(rr) => {
+                (D2D1_FILL_MODE_ALTERNATE, vec![rounded_rect_to_cubic_figure(rr)])
+            }
+            GeometryKind::Ellipse(el) => {
+                let (start, segs) = ellipse_to_cubic_segments(el);
+                (
+                    D2D1_FILL_MODE_ALTERNATE,
+                    vec![CubicFigure {
+                        start,
+                        filled: true,
+                        closed: true,
+                        segments: segs.into_iter().map(CubicSeg::Cubic).collect(),
+                    }],
+                )
+            }
+            GeometryKind::Path(pd) => {
+                let guard = pd.lock().unwrap();
+                let mut out = Vec::with_capacity(guard.figures.len());
+                for fig in &guard.figures {
+                    let mut cur = fig.start;
+                    let mut segs = Vec::with_capacity(fig.segments.len());
+                    for s in &fig.segments {
+                        match s {
+                            PathSegment::Line(p) => {
+                                segs.push(CubicSeg::Line(*p));
+                                cur = *p;
+                            }
+                            PathSegment::Cubic(b) => {
+                                segs.push(CubicSeg::Cubic(*b));
+                                cur = b.point3;
+                            }
+                            PathSegment::Quad(q) => {
+                                segs.push(CubicSeg::Cubic(quad_to_cubic(cur, q)));
+                                cur = q.point2;
+                            }
+                            PathSegment::Arc(a) => match arc_to_beziers(cur, a, None) {
+                                ArcConversion::Skip => {}
+                                ArcConversion::Line(p) => {
+                                    segs.push(CubicSeg::Line(p));
+                                    cur = p;
+                                }
+                                ArcConversion::Cubics(cs) => {
+                                    for c in cs {
+                                        cur = c.point3;
+                                        segs.push(CubicSeg::Cubic(c));
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    out.push(CubicFigure {
+                        start: fig.start,
+                        filled: fig.filled,
+                        closed: fig.closed,
+                        segments: segs,
+                    });
+                }
+                (guard.fill_mode, out)
+            }
+            GeometryKind::Group { fill_mode, children } => {
+                let mut all = Vec::new();
+                for c in children {
+                    if let Some(g) = geometry_from_ptr(c.as_ptr()) {
+                        let (_, sub) = g.to_cubic_figures(None);
+                        all.extend(sub);
+                    }
+                }
+                (*fill_mode, all)
+            }
+            GeometryKind::Transformed { source, transform } => {
+                if let Some(g) = geometry_from_ptr(source.as_ptr()) {
+                    g.to_cubic_figures(Some(transform))
+                } else {
+                    (D2D1_FILL_MODE_ALTERNATE, Vec::new())
+                }
+            }
+        };
+        if let Some(m) = extra_transform {
+            transform_cubic_figures(&mut figs, m);
+        }
+        (fill_mode, figs)
+    }
 }
 
 struct GeometrySinkState {
@@ -617,6 +1043,11 @@ pub(super) struct DrawingStateBlockInner {
 
 pub(super) struct MeshInner {
     pub(super) factory: ComPtr,
+    pub(super) triangles: Arc<Mutex<Vec<D2D1_TRIANGLE>>>,
+}
+
+pub(super) unsafe fn mesh_from_ptr<'a>(ptr: *mut c_void) -> Option<&'a MeshInner> {
+    com_from_iface::<MeshInner>(ptr, mesh_vtbl()).map(|obj| &obj.inner)
 }
 
 pub(super) unsafe fn geometry_from_ptr<'a>(ptr: *mut c_void) -> Option<&'a GeometryInner> {
@@ -689,8 +1120,12 @@ unsafe extern "win64" fn ss_dashes_count(this: PStrokeStyle) -> u32 {
 unsafe extern "win64" fn ss_get_dashes(this: PStrokeStyle, dashes: *mut f32, count: u32) {
     if this.is_null() || dashes.is_null() { return; }
     let d = &ComObj::inner(this).data.dashes;
-    for i in 0..(count as usize).min(d.len()) {
+    let copy_n = (count as usize).min(d.len());
+    for i in 0..copy_n {
         dashes.add(i).write_unaligned(d[i]);
+    }
+    for i in copy_n..(count as usize) {
+        dashes.add(i).write_unaligned(0.0);
     }
 }
 unsafe extern "win64" fn ss_transform_type(this: PStrokeStyle) -> u32 {
@@ -799,14 +1234,14 @@ pub(super) unsafe extern "win64" fn gsink_add_bezier(this: PGeomSink, bez: *cons
         fig.segments.push(PathSegment::Cubic(bez.read_unaligned()));
     }
 }
-unsafe extern "win64" fn gsink_add_quad_bezier(this: PGeomSink, bez: *const D2D1_QUADRATIC_BEZIER_SEGMENT) {
+pub(super) unsafe extern "win64" fn gsink_add_quad_bezier(this: PGeomSink, bez: *const D2D1_QUADRATIC_BEZIER_SEGMENT) {
     if this.is_null() || bez.is_null() { return; }
     let mut st = ComObj::inner(this).state.lock().unwrap();
     if let Some(ref mut fig) = st.current {
         fig.segments.push(PathSegment::Quad(bez.read_unaligned()));
     }
 }
-unsafe extern "win64" fn gsink_add_quad_beziers(
+pub(super) unsafe extern "win64" fn gsink_add_quad_beziers(
     this: PGeomSink,
     beziers: *const D2D1_QUADRATIC_BEZIER_SEGMENT,
     count: u32,
@@ -890,15 +1325,15 @@ unsafe extern "win64" fn geom_get_factory(this: PGeom, out: *mut *mut c_void) {
     com_call_add_ref(f);
     out.write_unaligned(f);
 }
-unsafe extern "win64" fn geom_get_bounds(
+pub(super) unsafe extern "win64" fn geom_get_bounds(
     this: PGeom,
     world: *const D2D1_MATRIX_3X2_F,
     out: *mut D2D1_RECT_F,
 ) -> HRESULT {
     if this.is_null() || out.is_null() { return E_POINTER; }
     let m = (!world.is_null()).then(|| world.read_unaligned());
-    let fg = ComObj::inner(this).flatten(m.as_ref(), 0.25);
-    out.write_unaligned(subpaths_bounds(&fg.subpaths));
+    let (_, figs) = ComObj::inner(this).to_cubic_figures(m.as_ref());
+    out.write_unaligned(cubic_figures_bounds(&figs));
     S_OK
 }
 unsafe extern "win64" fn geom_get_widened_bounds(
@@ -963,7 +1398,7 @@ crate::win64_bridge!(fn geom_fill_contains_pt(
     PGeom, u64, *const D2D1_MATRIX_3X2_F, f32, *mut BOOL
 ) -> HRESULT);
 
-unsafe extern "win64" fn geom_compare(
+pub(super) unsafe extern "win64" fn geom_compare(
     this: PGeom,
     other: *mut c_void,
     other_xform: *const D2D1_MATRIX_3X2_F,
@@ -977,11 +1412,21 @@ unsafe extern "win64" fn geom_compare(
     let b = og.flatten(om.as_ref(), tol.max(0.25));
     let ba = subpaths_bounds(&a.subpaths);
     let bb = subpaths_bounds(&b.subpaths);
-    let rel = if ba.right < bb.left || bb.right < ba.left || ba.bottom < bb.top || bb.bottom < ba.top {
+    if ba.right < bb.left || bb.right < ba.left || ba.bottom < bb.top || bb.bottom < ba.top {
+        relation.write_unaligned(D2D1_GEOMETRY_RELATION_DISJOINT);
+        return S_OK;
+    }
+
+    let area_a = trapezoids_area(&boolean_slabs(&a, &FlattenedGeometry { subpaths: Vec::new(), fill_mode: 0 }, D2D1_COMBINE_MODE_UNION));
+    let area_b = trapezoids_area(&boolean_slabs(&b, &FlattenedGeometry { subpaths: Vec::new(), fill_mode: 0 }, D2D1_COMBINE_MODE_UNION));
+    let area_inter = trapezoids_area(&boolean_slabs(&a, &b, D2D1_COMBINE_MODE_INTERSECT));
+    let eps = 1e-3 * area_a.max(area_b).max(1.0);
+
+    let rel = if area_inter <= eps {
         D2D1_GEOMETRY_RELATION_DISJOINT
-    } else if ba.left <= bb.left && ba.top <= bb.top && ba.right >= bb.right && ba.bottom >= bb.bottom {
+    } else if area_b > eps && (area_b - area_inter).abs() <= eps {
         D2D1_GEOMETRY_RELATION_CONTAINS
-    } else if bb.left <= ba.left && bb.top <= ba.top && bb.right >= ba.right && bb.bottom >= ba.bottom {
+    } else if area_a > eps && (area_a - area_inter).abs() <= eps {
         D2D1_GEOMETRY_RELATION_IS_CONTAINED
     } else {
         D2D1_GEOMETRY_RELATION_OVERLAP
@@ -993,13 +1438,17 @@ crate::win64_bridge!(fn geom_compare(
     PGeom, *mut c_void, *const D2D1_MATRIX_3X2_F, f32, *mut u32
 ) -> HRESULT);
 
-unsafe fn stream_subpaths_to_sink(subpaths: &[SubPath], sink: *mut c_void) -> HRESULT {
+unsafe fn stream_subpaths_to_sink_with_mode(subpaths: &[SubPath], fill_mode: u32, sink: *mut c_void) -> HRESULT {
     if sink.is_null() { return E_POINTER; }
     let vtbl = (sink as *const *const usize).read_unaligned();
     if vtbl.is_null() { return E_INVALIDARG; }
+    let fn_set_fm = vtbl.add(3).read_unaligned();
     let fn_begin = vtbl.add(5).read_unaligned();
     let fn_lines = vtbl.add(6).read_unaligned();
     let fn_end = vtbl.add(8).read_unaligned();
+    if fn_set_fm != 0 {
+        crate::call_guest8(fn_set_fm, sink as u64, fill_mode as u64, 0, 0, 0, 0, 0, 0);
+    }
     for sp in subpaths {
         if sp.points.is_empty() { continue; }
         let start = D2D1_POINT_2F { x: sp.points[0].0, y: sp.points[0].1 }.to_u64();
@@ -1015,17 +1464,94 @@ unsafe fn stream_subpaths_to_sink(subpaths: &[SubPath], sink: *mut c_void) -> HR
     S_OK
 }
 
-unsafe extern "win64" fn geom_simplify(
+unsafe fn stream_subpaths_to_sink(subpaths: &[SubPath], sink: *mut c_void) -> HRESULT {
+    stream_subpaths_to_sink_with_mode(subpaths, D2D1_FILL_MODE_ALTERNATE, sink)
+}
+
+/// Streams cubic/line figures to an `ID2D1SimplifiedGeometrySink`, honoring `CUBICS_AND_LINES`
+/// vs `LINES` flattening.
+// Based on Wine 11.23 dlls/d2d1/geometry.c (LGPL-2.1-or-later)
+pub(super) unsafe extern "win64" fn geom_simplify(
     this: PGeom,
-    _opt: u32,
+    opt: u32,
     world: *const D2D1_MATRIX_3X2_F,
     tol: f32,
     sink: *mut c_void,
 ) -> HRESULT {
     if this.is_null() || sink.is_null() { return E_POINTER; }
+    if opt > D2D1_GEOMETRY_SIMPLIFICATION_OPTION_LINES {
+        return E_INVALIDARG;
+    }
+    let vtbl = (sink as *const *const usize).read_unaligned();
+    if vtbl.is_null() { return E_INVALIDARG; }
+    let fn_set_fm = vtbl.add(3).read_unaligned();
+    let fn_begin = vtbl.add(5).read_unaligned();
+    let fn_lines = vtbl.add(6).read_unaligned();
+    let fn_beziers = vtbl.add(7).read_unaligned();
+    let fn_end = vtbl.add(8).read_unaligned();
+
     let m = (!world.is_null()).then(|| world.read_unaligned());
-    let fg = ComObj::inner(this).flatten(m.as_ref(), tol.max(0.1));
-    stream_subpaths_to_sink(&fg.subpaths, sink)
+    let (fill_mode, figs) = ComObj::inner(this).to_cubic_figures(m.as_ref());
+    if fn_set_fm != 0 {
+        crate::call_guest8(fn_set_fm, sink as u64, fill_mode as u64, 0, 0, 0, 0, 0, 0);
+    }
+
+    let flat_tol = tol.max(0.1);
+    for fig in &figs {
+        let fig_begin = if fig.filled { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW };
+        crate::call_guest8(fn_begin, sink as u64, fig.start.to_u64(), fig_begin as u64, 0, 0, 0, 0, 0);
+
+        let mut lines: Vec<D2D1_POINT_2F> = Vec::new();
+        let mut beziers: Vec<D2D1_BEZIER_SEGMENT> = Vec::new();
+        let flush_lines = |ls: &mut Vec<D2D1_POINT_2F>| {
+            if !ls.is_empty() && fn_lines != 0 {
+                crate::call_guest8(fn_lines, sink as u64, ls.as_ptr() as u64, ls.len() as u64, 0, 0, 0, 0, 0);
+                ls.clear();
+            }
+        };
+        let flush_beziers = |bs: &mut Vec<D2D1_BEZIER_SEGMENT>| {
+            if !bs.is_empty() && fn_beziers != 0 {
+                crate::call_guest8(fn_beziers, sink as u64, bs.as_ptr() as u64, bs.len() as u64, 0, 0, 0, 0, 0);
+                bs.clear();
+            }
+        };
+
+        let mut cur = (fig.start.x, fig.start.y);
+        for seg in &fig.segments {
+            match seg {
+                CubicSeg::Line(p) => {
+                    flush_beziers(&mut beziers);
+                    lines.push(*p);
+                    cur = (p.x, p.y);
+                }
+                CubicSeg::Cubic(b) => {
+                    if opt == D2D1_GEOMETRY_SIMPLIFICATION_OPTION_CUBICS_AND_LINES && fn_beziers != 0 {
+                        flush_lines(&mut lines);
+                        beziers.push(*b);
+                    } else {
+                        let mut flat = Vec::new();
+                        flatten_cubic(
+                            cur,
+                            (b.point1.x, b.point1.y),
+                            (b.point2.x, b.point2.y),
+                            (b.point3.x, b.point3.y),
+                            flat_tol,
+                            &mut flat,
+                        );
+                        for (px, py) in flat {
+                            lines.push(D2D1_POINT_2F { x: px, y: py });
+                        }
+                    }
+                    cur = (b.point3.x, b.point3.y);
+                }
+            }
+        }
+        flush_lines(&mut lines);
+        flush_beziers(&mut beziers);
+        let fig_end = if fig.closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN };
+        crate::call_guest8(fn_end, sink as u64, fig_end as u64, 0, 0, 0, 0, 0, 0);
+    }
+    S_OK
 }
 crate::win64_bridge!(fn geom_simplify(PGeom, u32, *const D2D1_MATRIX_3X2_F, f32, *mut c_void) -> HRESULT);
 
@@ -1703,31 +2229,318 @@ pub(super) unsafe extern "win64" fn geom_tessellate(
 }
 crate::win64_bridge!(fn geom_tessellate(PGeom, *const D2D1_MATRIX_3X2_F, f32, *mut c_void) -> HRESULT);
 
-unsafe extern "win64" fn geom_combine(
+/// Exact 2D scanline-slab boolean decomposition of two flattened geometries under
+/// `D2D1_COMBINE_MODE_{UNION, INTERSECT, XOR, EXCLUDE}`.
+/// Each emitted trapezoid is `(bl, br, tr, tl)` in CCW order (`y_lo < y_hi`, `xl0 <= xl1`, `xh0 <= xh1`).
+fn boolean_slabs(a: &FlattenedGeometry, b: &FlattenedGeometry, mode: u32) -> Vec<[(f32, f32); 4]> {
+    let extract_rings = |fg: &FlattenedGeometry| -> Vec<Vec<(f32, f32)>> {
+        fg.subpaths
+            .iter()
+            .filter(|sp| sp.filled && sp.points.len() >= 3)
+            .map(|sp| clean_ring(&sp.points))
+            .filter(|pts| pts.len() >= 3)
+            .collect()
+    };
+    let rings_a = extract_rings(a);
+    let rings_b = extract_rings(b);
+    if rings_a.is_empty() && rings_b.is_empty() {
+        return Vec::new();
+    }
+    let mut all_rings = Vec::with_capacity(rings_a.len() + rings_b.len());
+    all_rings.extend(rings_a.iter().cloned());
+    all_rings.extend(rings_b.iter().cloned());
+    let intersections = collect_edge_intersections(&all_rings);
+
+    let mut ys: Vec<f64> = Vec::new();
+    for pts in &all_rings {
+        for &(_, y) in pts {
+            ys.push(y as f64);
+        }
+    }
+    for &(_, y) in &intersections {
+        ys.push(y as f64);
+    }
+    ys.sort_by(|x, y| x.total_cmp(y));
+    let mut unique_ys: Vec<f64> = Vec::with_capacity(ys.len());
+    for y in ys {
+        if unique_ys.last().map_or(true, |&prev| (y - prev).abs() > 1e-5) {
+            unique_ys.push(y);
+        }
+    }
+    if unique_ys.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    // (x_mid, x_lo, x_hi, delta_a, delta_b)
+    let mut crossings: Vec<(f64, f64, f64, i32, i32)> = Vec::new();
+    for pair in unique_ys.windows(2) {
+        let y_lo = pair[0];
+        let y_hi = pair[1];
+        if y_hi - y_lo <= 1e-6 {
+            continue;
+        }
+        let y_mid = 0.5 * (y_lo + y_hi);
+        crossings.clear();
+        let mut push_rings = |rings: &[Vec<(f32, f32)>], is_a: bool| {
+            for pts in rings {
+                let n = pts.len();
+                for i in 0..n {
+                    let (x0, y0) = (pts[i].0 as f64, pts[i].1 as f64);
+                    let (x1, y1) = (pts[(i + 1) % n].0 as f64, pts[(i + 1) % n].1 as f64);
+                    if (y0 <= y_mid && y1 > y_mid) || (y1 <= y_mid && y0 > y_mid) {
+                        let inv_dy = 1.0 / (y1 - y0);
+                        let dx = x1 - x0;
+                        let x_lo = x0 + (y_lo - y0) * inv_dy * dx;
+                        let x_mid = x0 + (y_mid - y0) * inv_dy * dx;
+                        let x_hi = x0 + (y_hi - y0) * inv_dy * dx;
+                        let dir = if y1 > y0 { 1 } else { -1 };
+                        crossings.push((x_mid, x_lo, x_hi, if is_a { dir } else { 0 }, if is_a { 0 } else { dir }));
+                    }
+                }
+            }
+        };
+        push_rings(&rings_a, true);
+        push_rings(&rings_b, false);
+        crossings.sort_by(|u, v| {
+            u.0.total_cmp(&v.0)
+                .then_with(|| u.1.total_cmp(&v.1))
+                .then_with(|| u.2.total_cmp(&v.2))
+        });
+
+        let mut wa = 0i32;
+        let mut wb = 0i32;
+        let mut active: Option<(f64, f64, f64, f64)> = None; // (xl_start, xh_start, xl_end, xh_end)
+        let y_lo_f = y_lo as f32;
+        let y_hi_f = y_hi as f32;
+
+        let flush_active = |act: &mut Option<(f64, f64, f64, f64)>, out: &mut Vec<[(f32, f32); 4]>| {
+            if let Some((xl0, xh0, xl1, xh1)) = act.take() {
+                let w_avg = 0.5 * ((xl1 - xl0) + (xh1 - xh0));
+                if w_avg > 1e-6 {
+                    out.push([
+                        (xl0 as f32, y_lo_f),
+                        (xl1 as f32, y_lo_f),
+                        (xh1 as f32, y_hi_f),
+                        (xh0 as f32, y_hi_f),
+                    ]);
+                }
+            }
+        };
+
+        for idx in 0..crossings.len().saturating_sub(1) {
+            let (_, xl0, xh0, da, db) = crossings[idx];
+            let (_, xl1, xh1, _, _) = crossings[idx + 1];
+            wa += da;
+            wb += db;
+            let in_a = if a.fill_mode == D2D1_FILL_MODE_WINDING { wa != 0 } else { (wa & 1) != 0 };
+            let in_b = if b.fill_mode == D2D1_FILL_MODE_WINDING { wb != 0 } else { (wb & 1) != 0 };
+            let filled = match mode {
+                D2D1_COMBINE_MODE_UNION => in_a || in_b,
+                D2D1_COMBINE_MODE_INTERSECT => in_a && in_b,
+                D2D1_COMBINE_MODE_XOR => in_a ^ in_b,
+                D2D1_COMBINE_MODE_EXCLUDE => in_a && !in_b,
+                _ => in_a || in_b,
+            };
+            if filled {
+                if let Some((_, _, ref mut cur_xl1, ref mut cur_xh1)) = active {
+                    if (xl0 - *cur_xl1).abs() <= 1e-4 && (xh0 - *cur_xh1).abs() <= 1e-4 {
+                        *cur_xl1 = xl1;
+                        *cur_xh1 = xh1;
+                        continue;
+                    }
+                }
+                flush_active(&mut active, &mut out);
+                active = Some((xl0, xh0, xl1, xh1));
+            } else {
+                flush_active(&mut active, &mut out);
+            }
+        }
+        flush_active(&mut active, &mut out);
+    }
+    out
+}
+
+fn trapezoids_area(traps: &[[(f32, f32); 4]]) -> f64 {
+    let mut area = 0.0f64;
+    for t in traps {
+        let h = (t[2].1 as f64 - t[0].1 as f64).abs();
+        let w_bot = (t[1].0 as f64 - t[0].0 as f64).abs();
+        let w_top = (t[2].0 as f64 - t[3].0 as f64).abs();
+        area += 0.5 * (w_bot + w_top) * h;
+    }
+    area
+}
+
+/// Converts a set of non-overlapping horizontal trapezoids into clean closed boundary polygons by
+/// cancelling shared horizontal seam edges across adjacent slabs and walking directed loops.
+fn trapezoids_to_subpaths(traps: &[[(f32, f32); 4]]) -> Vec<SubPath> {
+    if traps.is_empty() {
+        return Vec::new();
+    }
+    const Q: f64 = 10_000.0; // 1e-4 coordinate quantization for exact seam matching
+    let quant = |v: f32| -> i64 { (v as f64 * Q).round() as i64 };
+    let qpt = |p: (f32, f32)| -> (i64, i64) { (quant(p.0), quant(p.1)) };
+
+    // Group horizontal edges by quantized y: (x_min, x_max, dir: +1 for bl->br, -1 for tr->tl).
+    let mut horiz_by_y: std::collections::BTreeMap<i64, Vec<(i64, i64, i32)>> = std::collections::BTreeMap::new();
+    let mut directed_edges: Vec<((i64, i64), (i64, i64))> = Vec::new();
+
+    for t in traps {
+        let bl = qpt(t[0]);
+        let br = qpt(t[1]);
+        let tr = qpt(t[2]);
+        let tl = qpt(t[3]);
+        if bl.0 < br.0 {
+            horiz_by_y.entry(bl.1).or_default().push((bl.0, br.0, 1));
+        }
+        if tl.0 < tr.0 {
+            horiz_by_y.entry(tr.1).or_default().push((tl.0, tr.0, -1));
+        }
+        if br != tr {
+            directed_edges.push((br, tr));
+        }
+        if tl != bl {
+            directed_edges.push((tl, bl));
+        }
+    }
+
+    // Split horizontal edges at every X coordinate on the same Y and cancel opposing pairs.
+    for (y, segs) in horiz_by_y {
+        let mut xs: Vec<i64> = Vec::with_capacity(segs.len() * 2);
+        for &(x0, x1, _) in &segs {
+            xs.push(x0);
+            xs.push(x1);
+        }
+        xs.sort_unstable();
+        xs.dedup();
+        for w in xs.windows(2) {
+            let xa = w[0];
+            let xb = w[1];
+            if xa >= xb {
+                continue;
+            }
+            let mut net = 0i32;
+            for &(x0, x1, dir) in &segs {
+                if x0 <= xa && x1 >= xb {
+                    net += dir;
+                }
+            }
+            if net > 0 {
+                for _ in 0..net {
+                    directed_edges.push(((xa, y), (xb, y)));
+                }
+            } else if net < 0 {
+                for _ in 0..(-net) {
+                    directed_edges.push(((xb, y), (xa, y)));
+                }
+            }
+        }
+    }
+
+    // Build adjacency map and trace closed cycles.
+    let mut adj: std::collections::HashMap<(i64, i64), Vec<(i64, i64)>> = std::collections::HashMap::new();
+    for (u, v) in &directed_edges {
+        adj.entry(*u).or_default().push(*v);
+    }
+
+    let mut loops: Vec<SubPath> = Vec::new();
+    let mut keys: Vec<(i64, i64)> = adj.keys().copied().collect();
+    keys.sort_unstable();
+
+    let mut ok_all_closed = true;
+    for start in keys {
+        loop {
+            let next_opt = adj.get_mut(&start).and_then(|v| v.pop());
+            let Some(mut cur) = next_opt else { break };
+            let mut ring_q = vec![start];
+            let mut guard = 0usize;
+            while cur != start && guard <= directed_edges.len() + 2 {
+                ring_q.push(cur);
+                guard += 1;
+                if let Some(nxt) = adj.get_mut(&cur).and_then(|v| v.pop()) {
+                    cur = nxt;
+                } else {
+                    ok_all_closed = false;
+                    break;
+                }
+            }
+            if cur != start {
+                ok_all_closed = false;
+                break;
+            }
+            // Simplify consecutive collinear vertices on the closed ring.
+            let mut pts: Vec<(f32, f32)> = ring_q.into_iter().map(|(qx, qy)| ((qx as f64 / Q) as f32, (qy as f64 / Q) as f32)).collect();
+            let mut changed = true;
+            while changed && pts.len() >= 3 {
+                changed = false;
+                let mut simp = Vec::with_capacity(pts.len());
+                let m = pts.len();
+                for i in 0..m {
+                    let prev = pts[(i + m - 1) % m];
+                    let curr = pts[i];
+                    let next = pts[(i + 1) % m];
+                    if poly_cross(prev, curr, next).abs() < 1e-4 {
+                        changed = true;
+                    } else {
+                        simp.push(curr);
+                    }
+                }
+                pts = simp;
+            }
+            if pts.len() >= 3 {
+                loops.push(SubPath { points: pts, closed: true, filled: true });
+            }
+        }
+    }
+
+    if ok_all_closed && !loops.is_empty() {
+        loops
+    } else {
+        // Fallback: emit non-overlapping closed trapezoid quads directly (exact area & containment).
+        traps
+            .iter()
+            .filter_map(|t| {
+                let pts = clean_ring(t);
+                (pts.len() >= 3).then_some(SubPath { points: pts, closed: true, filled: true })
+            })
+            .collect()
+    }
+}
+
+pub(super) unsafe extern "win64" fn geom_combine(
     this: PGeom,
     other: *mut c_void,
-    _mode: u32,
+    mode: u32,
     other_xform: *const D2D1_MATRIX_3X2_F,
     tol: f32,
     sink: *mut c_void,
 ) -> HRESULT {
     if this.is_null() || other.is_null() || sink.is_null() { return E_POINTER; }
+    if mode > D2D1_COMBINE_MODE_EXCLUDE { return E_INVALIDARG; }
     let Some(og) = geometry_from_ptr(other) else { return E_INVALIDARG; };
     let om = (!other_xform.is_null()).then(|| other_xform.read_unaligned());
-    let mut a = ComObj::inner(this).flatten(None, tol.max(0.25));
+    let a = ComObj::inner(this).flatten(None, tol.max(0.25));
     let b = og.flatten(om.as_ref(), tol.max(0.25));
-    a.subpaths.extend(b.subpaths);
-    stream_subpaths_to_sink(&a.subpaths, sink)
+    let traps = boolean_slabs(&a, &b, mode);
+    let polys = trapezoids_to_subpaths(&traps);
+    stream_subpaths_to_sink_with_mode(&polys, D2D1_FILL_MODE_ALTERNATE, sink)
 }
 crate::win64_bridge!(fn geom_combine(PGeom, *mut c_void, u32, *const D2D1_MATRIX_3X2_F, f32, *mut c_void) -> HRESULT);
 
-unsafe extern "win64" fn geom_outline(
+pub(super) unsafe extern "win64" fn geom_outline(
     this: PGeom,
     world: *const D2D1_MATRIX_3X2_F,
     tol: f32,
     sink: *mut c_void,
 ) -> HRESULT {
-    geom_simplify(this, 0, world, tol, sink)
+    if this.is_null() || sink.is_null() { return E_POINTER; }
+    let m = (!world.is_null()).then(|| world.read_unaligned());
+    let fg = ComObj::inner(this).flatten(m.as_ref(), tol.max(0.25));
+    let empty = FlattenedGeometry { subpaths: Vec::new(), fill_mode: D2D1_FILL_MODE_ALTERNATE };
+    let traps = boolean_slabs(&fg, &empty, D2D1_COMBINE_MODE_UNION);
+    let polys = trapezoids_to_subpaths(&traps);
+    stream_subpaths_to_sink_with_mode(&polys, D2D1_FILL_MODE_ALTERNATE, sink)
 }
 crate::win64_bridge!(fn geom_outline(PGeom, *const D2D1_MATRIX_3X2_F, f32, *mut c_void) -> HRESULT);
 
@@ -1740,19 +2553,17 @@ pub(super) unsafe extern "win64" fn geom_compute_area(
     if this.is_null() || out_area.is_null() { return E_POINTER; }
     let m = (!world.is_null()).then(|| world.read_unaligned());
     let fg = ComObj::inner(this).flatten(m.as_ref(), tol.max(0.1));
-    let mut area = 0.0f32;
-    for sp in &fg.subpaths {
-        if !sp.filled || sp.points.len() < 3 { continue; }
-        let n = sp.points.len();
-        let mut s = 0.0f32;
-        for i in 0..n {
-            let (x0, y0) = sp.points[i];
-            let (x1, y1) = sp.points[(i + 1) % n];
-            s += x0 * y1 - x1 * y0;
-        }
-        area += (s * 0.5).abs();
+    let mut tris = Vec::new();
+    tessellate_flattened(&fg, &mut tris);
+    let mut area = 0.0f64;
+    for t in &tris {
+        let ax = (t.point2.x - t.point1.x) as f64;
+        let ay = (t.point2.y - t.point1.y) as f64;
+        let bx = (t.point3.x - t.point1.x) as f64;
+        let by = (t.point3.y - t.point1.y) as f64;
+        area += 0.5 * (ax * by - ay * bx).abs();
     }
-    out_area.write_unaligned(area);
+    out_area.write_unaligned(area as f32);
     S_OK
 }
 crate::win64_bridge!(fn geom_compute_area(PGeom, *const D2D1_MATRIX_3X2_F, f32, *mut f32) -> HRESULT);
@@ -1993,8 +2804,52 @@ pub(super) unsafe extern "win64" fn path_geom_open(this: PGeom, out_sink: *mut *
 }
 unsafe extern "win64" fn path_geom_stream(this: PGeom, sink: *mut c_void) -> HRESULT {
     if this.is_null() || sink.is_null() { return E_POINTER; }
-    let fg = ComObj::inner(this).flatten(None, 0.25);
-    stream_subpaths_to_sink(&fg.subpaths, sink)
+    let GeometryKind::Path(ref pd) = ComObj::inner(this).kind else { return E_INVALIDARG; };
+    let vtbl = (sink as *const *const usize).read_unaligned();
+    if vtbl.is_null() { return E_INVALIDARG; }
+    let fn_set_fm = vtbl.add(3).read_unaligned();
+    let fn_begin = vtbl.add(5).read_unaligned();
+    let fn_lines = vtbl.add(6).read_unaligned();
+    let fn_beziers = vtbl.add(7).read_unaligned();
+    let fn_end = vtbl.add(8).read_unaligned();
+    let fn_quad = vtbl.add(12).read_unaligned();
+    let fn_arc = vtbl.add(14).read_unaligned();
+
+    let snapshot = pd.lock().unwrap().clone();
+    if fn_set_fm != 0 {
+        crate::call_guest8(fn_set_fm, sink as u64, snapshot.fill_mode as u64, 0, 0, 0, 0, 0, 0);
+    }
+    for fig in &snapshot.figures {
+        let fig_begin = if fig.filled { D2D1_FIGURE_BEGIN_FILLED } else { D2D1_FIGURE_BEGIN_HOLLOW };
+        crate::call_guest8(fn_begin, sink as u64, fig.start.to_u64(), fig_begin as u64, 0, 0, 0, 0, 0);
+        for seg in &fig.segments {
+            match seg {
+                PathSegment::Line(p) => {
+                    if fn_lines != 0 {
+                        crate::call_guest8(fn_lines, sink as u64, p as *const D2D1_POINT_2F as u64, 1, 0, 0, 0, 0, 0);
+                    }
+                }
+                PathSegment::Cubic(b) => {
+                    if fn_beziers != 0 {
+                        crate::call_guest8(fn_beziers, sink as u64, b as *const D2D1_BEZIER_SEGMENT as u64, 1, 0, 0, 0, 0, 0);
+                    }
+                }
+                PathSegment::Quad(q) => {
+                    if fn_quad != 0 {
+                        crate::call_guest8(fn_quad, sink as u64, q as *const D2D1_QUADRATIC_BEZIER_SEGMENT as u64, 0, 0, 0, 0, 0, 0);
+                    }
+                }
+                PathSegment::Arc(a) => {
+                    if fn_arc != 0 {
+                        crate::call_guest8(fn_arc, sink as u64, a as *const D2D1_ARC_SEGMENT as u64, 0, 0, 0, 0, 0, 0);
+                    }
+                }
+            }
+        }
+        let fig_end = if fig.closed { D2D1_FIGURE_END_CLOSED } else { D2D1_FIGURE_END_OPEN };
+        crate::call_guest8(fn_end, sink as u64, fig_end as u64, 0, 0, 0, 0, 0, 0);
+    }
+    S_OK
 }
 unsafe extern "win64" fn path_geom_seg_count(this: PGeom, count: *mut u32) -> HRESULT {
     if this.is_null() || count.is_null() { return E_POINTER; }
@@ -2103,7 +2958,66 @@ pub(super) fn drawing_state_block_vtbl() -> *const usize {
     })
 }
 
-type PMesh = *mut ComObj<MeshInner>;
+struct TessellationSinkState {
+    target: Arc<Mutex<Vec<D2D1_TRIANGLE>>>,
+    staged: Vec<D2D1_TRIANGLE>,
+    closed: bool,
+}
+
+struct TessellationSinkInner {
+    state: Mutex<TessellationSinkState>,
+}
+
+type PTessSink = *mut ComObj<TessellationSinkInner>;
+
+unsafe extern "win64" fn tsink_qi(this: PTessSink, riid: *const u8, ppv: *mut *mut c_void) -> HRESULT {
+    qi_helper_bytes(this, riid, ppv, &[G_ID2D1_TESSELLATION_SINK])
+}
+unsafe extern "win64" fn tsink_add_triangles(
+    this: PTessSink,
+    triangles: *const D2D1_TRIANGLE,
+    count: u32,
+) {
+    if this.is_null() || triangles.is_null() || count == 0 {
+        return;
+    }
+    let mut st = ComObj::inner(this).state.lock().unwrap();
+    if st.closed {
+        return;
+    }
+    for i in 0..(count as usize) {
+        st.staged.push(triangles.add(i).read_unaligned());
+    }
+}
+unsafe extern "win64" fn tsink_close(this: PTessSink) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut st = ComObj::inner(this).state.lock().unwrap();
+    if st.closed {
+        return S_OK;
+    }
+    st.closed = true;
+    let staged = std::mem::take(&mut st.staged);
+    let mut dst = st.target.lock().unwrap();
+    *dst = staged;
+    S_OK
+}
+
+fn tessellation_sink_vtbl() -> *const usize {
+    static V: OnceLock<[usize; 5]> = OnceLock::new();
+    register_vtable_once(&V, || {
+        [
+            tsink_qi as *const () as usize,
+            com_add_ref::<TessellationSinkInner> as *const () as usize,
+            com_release::<TessellationSinkInner> as *const () as usize,
+            tsink_add_triangles as *const () as usize,
+            tsink_close as *const () as usize,
+        ]
+    })
+}
+
+pub(super) type PMesh = *mut ComObj<MeshInner>;
 unsafe extern "win64" fn mesh_qi(this: PMesh, riid: *const u8, ppv: *mut *mut c_void) -> HRESULT {
     qi_helper_bytes(this, riid, ppv, &[G_ID2D1_RESOURCE, G_ID2D1_MESH])
 }
@@ -2113,9 +3027,22 @@ unsafe extern "win64" fn mesh_get_factory(this: PMesh, out: *mut *mut c_void) {
     com_call_add_ref(f);
     out.write_unaligned(f);
 }
-unsafe extern "win64" fn mesh_open(_this: PMesh, sink: *mut *mut c_void) -> HRESULT {
-    write_null_out(sink);
-    E_NOTIMPL
+pub(super) unsafe extern "win64" fn mesh_open(this: PMesh, sink: *mut *mut c_void) -> HRESULT {
+    if this.is_null() || sink.is_null() {
+        return E_POINTER;
+    }
+    let obj = ComObj::new(
+        tessellation_sink_vtbl(),
+        TessellationSinkInner {
+            state: Mutex::new(TessellationSinkState {
+                target: Arc::clone(&ComObj::inner(this).triangles),
+                staged: Vec::new(),
+                closed: false,
+            }),
+        },
+    );
+    sink.write_unaligned(obj as *mut c_void);
+    S_OK
 }
 pub(super) fn mesh_vtbl() -> *const usize {
     static V: OnceLock<[usize; 5]> = OnceLock::new();
