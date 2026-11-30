@@ -546,12 +546,51 @@ pub fn parse_ifce_chunk(ch: &[u8]) -> Result<IfceMetadata, String> {
     let class_type_offset = rd_u32(ch, 20).ok_or("IFCE class_type_offset")? as usize;
     let interface_slot_offset = rd_u32(ch, 24).ok_or("IFCE interface_slot_offset")? as usize;
 
+    // Validate all table bounds BEFORE calling Vec::with_capacity so malformed guest DXBC
+    // returns an error instead of aborting with OOM.
+    if interface_slot_count > 256 {
+        return Err(format!("IFCE interface_slot_count {interface_slot_count} exceeds SM5 limit"));
+    }
+    let class_types_bytes = class_type_count
+        .checked_mul(12)
+        .ok_or("IFCE class_type_count overflow")?;
+    let class_inst_offset = class_type_offset
+        .checked_add(class_types_bytes)
+        .ok_or("IFCE class_type_offset overflow")?;
+    if class_inst_offset > ch.len() {
+        return Err(format!(
+            "IFCE ClassType table ({class_type_count} entries at +{class_type_offset}) exceeds chunk size {}",
+            ch.len()
+        ));
+    }
+    let class_inst_bytes = class_instance_count
+        .checked_mul(16)
+        .ok_or("IFCE class_instance_count overflow")?;
+    let class_inst_end = class_inst_offset
+        .checked_add(class_inst_bytes)
+        .ok_or("IFCE class_instance_offset overflow")?;
+    if class_inst_end > ch.len() {
+        return Err(format!(
+            "IFCE ClassInstance table ({class_instance_count} entries at +{class_inst_offset}) exceeds chunk size {}",
+            ch.len()
+        ));
+    }
+    let slot_records_bytes = slot_record_count
+        .checked_mul(16)
+        .ok_or("IFCE slot_record_count overflow")?;
+    let slot_records_end = interface_slot_offset
+        .checked_add(slot_records_bytes)
+        .ok_or("IFCE interface_slot_offset overflow")?;
+    if slot_records_end > ch.len() {
+        return Err(format!(
+            "IFCE InterfaceSlot table ({slot_record_count} entries at +{interface_slot_offset}) exceeds chunk size {}",
+            ch.len()
+        ));
+    }
+
     let mut cur = class_type_offset;
     let mut class_types = Vec::with_capacity(class_type_count);
     for i in 0..class_type_count {
-        if cur + 12 > ch.len() {
-            return Err(format!("IFCE ClassType[{i}] out of bounds at +{cur}"));
-        }
         let name_off = rd_u32(ch, cur).ok_or("ClassType name_off")? as usize;
         let id = rd_u16(ch, cur + 4).ok_or("ClassType id")?;
         let cb_stride = rd_u16(ch, cur + 6).ok_or("ClassType cb_stride")?;
@@ -565,9 +604,6 @@ pub fn parse_ifce_chunk(ch: &[u8]) -> Result<IfceMetadata, String> {
 
     let mut class_instances = Vec::with_capacity(class_instance_count);
     for i in 0..class_instance_count {
-        if cur + 16 > ch.len() {
-            return Err(format!("IFCE ClassInstance[{i}] out of bounds at +{cur}"));
-        }
         let name_off = rd_u32(ch, cur).ok_or("ClassInstance name_off")? as usize;
         let type_id = rd_u16(ch, cur + 4).ok_or("ClassInstance type_id")?;
         let _unknown = rd_u16(ch, cur + 6).ok_or("ClassInstance unknown")?;
@@ -598,13 +634,24 @@ pub fn parse_ifce_chunk(ch: &[u8]) -> Result<IfceMetadata, String> {
     let mut start_slot = 0u32;
     let mut scur = interface_slot_offset;
     for i in 0..slot_record_count {
-        if scur + 16 > ch.len() {
-            return Err(format!("IFCE InterfaceSlot[{i}] out of bounds at +{scur}"));
-        }
         let slot_span = rd_u32(ch, scur).ok_or("InterfaceSlot slot_span")?;
         let count = rd_u32(ch, scur + 4).ok_or("InterfaceSlot count")? as usize;
         let type_ids_off = rd_u32(ch, scur + 8).ok_or("InterfaceSlot type_ids_off")? as usize;
         let table_ids_off = rd_u32(ch, scur + 12).ok_or("InterfaceSlot table_ids_off")? as usize;
+        let tid_end = count
+            .checked_mul(2)
+            .and_then(|n| type_ids_off.checked_add(n))
+            .ok_or_else(|| format!("IFCE InterfaceSlot[{i}] type_ids overflow"))?;
+        if tid_end > ch.len() {
+            return Err(format!("IFCE InterfaceSlot[{i}] type_ids ({count} entries at +{type_ids_off}) out of bounds"));
+        }
+        let tbl_end = count
+            .checked_mul(4)
+            .and_then(|n| table_ids_off.checked_add(n))
+            .ok_or_else(|| format!("IFCE InterfaceSlot[{i}] table_ids overflow"))?;
+        if tbl_end > ch.len() {
+            return Err(format!("IFCE InterfaceSlot[{i}] table_ids ({count} entries at +{table_ids_off}) out of bounds"));
+        }
         let mut type_ids = Vec::with_capacity(count);
         for j in 0..count {
             let tid = rd_u16(ch, type_ids_off + j * 2)
@@ -1006,6 +1053,19 @@ pub fn specialize_linked_sm5(
     if ifce.interface_slot_count == 0 {
         return Ok(dxbc.to_vec());
     }
+    if ifce.interface_slot_count > 256 {
+        return Err(format!(
+            "SM5 IFCE interface_slot_count {} exceeds limit",
+            ifce.interface_slot_count
+        ));
+    }
+    if bound.len() < ifce.interface_slot_count as usize {
+        return Err(format!(
+            "dynamic shader linkage requires {} ID3D11ClassInstance slot(s), only {} bound",
+            ifce.interface_slot_count,
+            bound.len()
+        ));
+    }
 
     // 1. Resolve every interface slot `0..interface_slot_count` -> `(table_id, BoundClassInstance)`.
     let mut slot_bindings: Vec<(u32, BoundClassInstance)> =
@@ -1047,6 +1107,7 @@ pub fn specialize_linked_sm5(
     let mut fp_to_start_slot: HashMap<u32, (u32, u32)> = HashMap::new(); // fp_idx -> (start_slot, array_size)
     let mut next_fp_start_slot = 0u32;
     let mut existing_cbs: BTreeMap<u32, CbDeclInfo> = BTreeMap::new();
+    let mut max_temps: u32 = 0;
     let mut decls: Vec<Vec<u32>> = Vec::new();
     let mut main_insns: Vec<DecodedInsn> = Vec::new();
     let mut fn_bodies: HashMap<u32, Vec<DecodedInsn>> = HashMap::new();
@@ -1076,13 +1137,19 @@ pub fn specialize_linked_sm5(
                 }
                 let table_id = insn.raw_words[base];
                 let count = insn.raw_words[base + 1] as usize;
+                let end = base
+                    .checked_add(2)
+                    .and_then(|n| n.checked_add(count))
+                    .ok_or("dcl_function_table count overflow")?;
+                if end > insn.raw_words.len() {
+                    return Err(format!(
+                        "dcl_function_table ft{table_id} declares {count} bodies but only {} dwords remain",
+                        insn.raw_words.len().saturating_sub(base + 2)
+                    ));
+                }
                 let mut bodies = Vec::with_capacity(count);
                 for j in 0..count {
-                    let b = *insn
-                        .raw_words
-                        .get(base + 2 + j)
-                        .ok_or("dcl_function_table body index out of bounds")?;
-                    bodies.push(b);
+                    bodies.push(insn.raw_words[base + 2 + j]);
                 }
                 function_tables.insert(table_id, bodies);
             }
@@ -1096,6 +1163,9 @@ pub fn specialize_linked_sm5(
                 let array_size = (insn.raw_words[base + 2] >> 16).max(1);
                 fp_to_start_slot.insert(fp_id, (next_fp_start_slot, array_size));
                 next_fp_start_slot = next_fp_start_slot.saturating_add(array_size);
+            }
+            OP_DCL_TEMPS if insn.raw_words.len() >= 2 => {
+                max_temps = max_temps.max(insn.raw_words[1]);
             }
             OP_DCL_CONSTANT_BUFFER => {
                 // Track declared CBs so we can ensure specialized `cb<slot>[size]` fits.
@@ -1134,6 +1204,7 @@ pub fn specialize_linked_sm5(
         fp_to_start_slot: &fp_to_start_slot,
         fn_bodies: &fn_bodies,
         needed_cbs: &mut needed_cbs,
+        max_temps: &mut max_temps,
     };
 
     for insn in &main_insns {
@@ -1144,7 +1215,7 @@ pub fn specialize_linked_sm5(
         }
     }
 
-    // 4. Rebuild SHEX token stream: header + CB decls + other decls + specialized body.
+    // 4. Rebuild SHEX token stream: header + global flags + CB decls + other decls + updated dcl_temps + body.
     let mut new_words = Vec::with_capacity(words.len() + 64);
     new_words.push(words[0]); // version token
     new_words.push(0);        // dword length placeholder
@@ -1172,6 +1243,10 @@ pub fn specialize_linked_sm5(
             continue;
         }
         new_words.extend_from_slice(d);
+    }
+    if max_temps > 0 {
+        new_words.push((2u32 << 24) | OP_DCL_TEMPS);
+        new_words.push(max_temps);
     }
     for ins in &specialized_body {
         new_words.extend_from_slice(ins);
@@ -1209,6 +1284,7 @@ struct SpecializeCtx<'a> {
     fp_to_start_slot: &'a HashMap<u32, (u32, u32)>,
     fn_bodies: &'a HashMap<u32, Vec<DecodedInsn>>,
     needed_cbs: &'a mut BTreeMap<u32, CbDeclInfo>,
+    max_temps: &'a mut u32,
 }
 
 fn emit_specialized_fcall(
@@ -1246,15 +1322,21 @@ fn emit_specialized_fcall(
     let array_idx = fp_opnd.indices.get(1).cloned().unwrap_or(RegIndex::Imm(0));
     match array_idx {
         RegIndex::Imm(elem) => {
+            if elem >= array_size {
+                return Err(format!(
+                    "SM5 fcall fp{fp_id}[{elem}] out of bounds (array_size={array_size})"
+                ));
+            }
             let slot = start_slot.saturating_add(elem) as usize;
             inline_slot_method(slot, call_site, ctx, out, depth + 1)
         }
         RegIndex::Rel { offset, addr } => {
             // Dynamic array indexing into an interface array: emit standard SM5 switch/case/break/endswitch.
+            // Clamp upper bound to `array_size - base` so `base + i` never exceeds `fp#[0..array_size)`.
             let base = offset.unwrap_or(0);
             let switch_ins = encode_insn(OP_SWITCH, &[], &[*addr]);
             out.push(switch_ins);
-            for i in 0..array_size {
+            for i in 0..array_size.saturating_sub(base) {
                 let case_ins = encode_insn(OP_CASE, &[], &[Operand::imm_scalar(i)]);
                 out.push(case_ins);
                 let slot = start_slot.saturating_add(base).saturating_add(i) as usize;
@@ -1263,6 +1345,86 @@ fn emit_specialized_fcall(
             }
             out.push(vec![(1u32 << 24) | OP_ENDSWITCH]);
             Ok(())
+        }
+    }
+}
+
+fn temp_scalar_write_opnd(reg: u32) -> Operand {
+    Operand {
+        token: (1u32 << 20) | (RT_TEMP << 12) | (0x1u32 << 4) | 2u32, // r<reg>.x write mask
+        ext_tokens: Vec::new(),
+        reg_type: RT_TEMP,
+        order: 1,
+        indices: vec![RegIndex::Imm(reg)],
+        imm_u32: Vec::new(),
+    }
+}
+
+fn temp_scalar_read_opnd(reg: u32) -> Operand {
+    Operand {
+        token: (1u32 << 20) | (RT_TEMP << 12) | (2u32 << 2) | 2u32, // r<reg>.x select1
+        ext_tokens: Vec::new(),
+        reg_type: RT_TEMP,
+        order: 1,
+        indices: vec![RegIndex::Imm(reg)],
+        imm_u32: Vec::new(),
+    }
+}
+
+fn intersect_const_maps(
+    a: &HashMap<(u32, u8), u32>,
+    b: &HashMap<(u32, u8), u32>,
+) -> HashMap<(u32, u8), u32> {
+    let mut out = HashMap::with_capacity(a.len().min(b.len()));
+    for (&k, &va) in a {
+        if b.get(&k) == Some(&va) {
+            out.insert(k, va);
+        }
+    }
+    out
+}
+
+/// Pre-scan instructions from `loop_idx + 1` to its matching `OP_ENDLOOP` and invalidate ONLY
+/// temp register components written inside the loop body, preserving loop-invariant `this[0]`
+/// constants hoisted into the function prologue.
+fn invalidate_loop_modified_regs(
+    slice: &[DecodedInsn],
+    loop_idx: usize,
+    const_regs: &mut HashMap<(u32, u8), u32>,
+) {
+    let mut depth = 1usize;
+    for ins in &slice[loop_idx + 1..] {
+        match ins.op {
+            OP_LOOP => depth += 1,
+            OP_ENDLOOP => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            OP_FCALL | OP_CALL | OP_CALLC => {
+                // Conservative: nested calls inside a loop may overwrite any temp.
+                const_regs.clear();
+                return;
+            }
+            _ => {
+                let dst_n = opcode_dst_count(ins.op).min(ins.operands.len());
+                for dst in &ins.operands[..dst_n] {
+                    if dst.reg_type == RT_TEMP {
+                        if let Some(RegIndex::Imm(reg)) = dst.indices.first() {
+                            let mask = dst.write_mask();
+                            for c in 0..4u8 {
+                                if (mask & (1 << c)) != 0 {
+                                    const_regs.remove(&(*reg, c));
+                                }
+                            }
+                        } else {
+                            const_regs.clear();
+                            return;
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1290,22 +1452,76 @@ fn inline_slot_method(
         .get(&fb_id)
         .ok_or_else(|| format!("SM5 function body fb{fb_id} not found"))?;
 
-    // Trim trailing `ret` (normal function return) and check whether any interior `ret`/`retc` exists.
+    // Trim trailing `ret` (normal function return) and scan for interior `ret`/`retc`
+    // (including whether any occurs inside a nested `loop` or `switch`).
     let effective_len = if body.last().is_some_and(|i| i.op == OP_RET) {
         body.len() - 1
     } else {
         body.len()
     };
     let slice = &body[..effective_len];
-    let has_interior_ret = slice.iter().any(|i| i.op == OP_RET || i.op == OP_RETC);
-    if has_interior_ret {
-        out.push(vec![(1u32 << 24) | OP_LOOP]);
+    let mut has_interior_ret = false;
+    let mut has_nested_ret = false;
+    {
+        let mut ls_depth = 0usize;
+        for ins in slice {
+            match ins.op {
+                OP_LOOP | OP_SWITCH => ls_depth += 1,
+                OP_ENDLOOP | OP_ENDSWITCH => ls_depth = ls_depth.saturating_sub(1),
+                OP_RET | OP_RETC => {
+                    has_interior_ret = true;
+                    if ls_depth > 0 {
+                        has_nested_ret = true;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
-    // Per-component compile-time constant propagation for temp registers (`r<reg>.<comp>`),
-    // which folds SM5's `mov r1.x, this[0].x; mov r0.w, this[0].y; op ..., cb[r1.x+0][r0.w+0]`
-    // into pure static SM5.0 `cb<slot>[vec_off]` operands.
+    let ret_flag_reg = if has_nested_ret {
+        let reg = *ctx.max_temps;
+        *ctx.max_temps = reg.saturating_add(1);
+        Some(reg)
+    } else {
+        None
+    };
+
+    if has_interior_ret {
+        out.push(vec![(1u32 << 24) | OP_LOOP]);
+        if let Some(flag_reg) = ret_flag_reg {
+            out.push(encode_insn(
+                OP_MOV,
+                &[],
+                &[temp_scalar_write_opnd(flag_reg), Operand::imm_scalar(0)],
+            ));
+        }
+    }
+
+    // Structured control-flow-aware constant propagation for temp registers (`r<reg>.<comp>`),
+    // preserving prologue `this[0]` values across `if/else/endif`, `switch/case/endswitch`,
+    // and `loop/endloop` while still invalidating modified registers at joins and loop headers.
+    enum ConstCfFrame {
+        If {
+            pre: HashMap<(u32, u8), u32>,
+            then_end: Option<HashMap<(u32, u8), u32>>,
+            terminated_then: bool,
+        },
+        Switch {
+            pre: HashMap<(u32, u8), u32>,
+            case_ends: Vec<HashMap<(u32, u8), u32>>,
+            has_default: bool,
+            in_case: bool,
+        },
+        Loop {
+            invariants: HashMap<(u32, u8), u32>,
+        },
+    }
+
     let mut const_regs: HashMap<(u32, u8), u32> = HashMap::new();
+    let mut cf_stack: Vec<ConstCfFrame> = Vec::new();
+    let mut loop_switch_depth = 0usize;
+    let mut prev_terminated = false;
     let this_vals = [
         bound_inst.cb_slot,
         bound_inst.cb_vec_offset,
@@ -1313,50 +1529,216 @@ fn inline_slot_method(
         bound_inst.base_sampler,
     ];
 
-    for ins in slice {
+    for (idx, ins) in slice.iter().enumerate() {
         if ins.op == OP_FCALL {
             const_regs.clear();
             emit_specialized_fcall(ins, ctx, out, depth)?;
+            prev_terminated = false;
             continue;
         }
         if ins.op == OP_RET {
+            if let Some(flag_reg) = ret_flag_reg.filter(|_| loop_switch_depth > 0) {
+                out.push(encode_insn(
+                    OP_MOV,
+                    &[],
+                    &[temp_scalar_write_opnd(flag_reg), Operand::imm_scalar(1)],
+                ));
+            }
             out.push(vec![(1u32 << 24) | OP_BREAK]);
+            prev_terminated = true;
             continue;
         }
         if ins.op == OP_RETC {
-            // Convert `retc_nz/z cond` inside the wrapper `loop` to `breakc_nz/z cond`.
-            let breakc_tok = (ins.opcode_token & !0xff) | OP_BREAKC;
             let mut ops = ins.operands.clone();
             for o in &mut ops {
                 rewrite_operand_this(o, this_vals, &const_regs, ctx.needed_cbs)?;
             }
-            out.push(encode_insn(breakc_tok, &ins.ext_tokens, &ops));
+            if let Some(flag_reg) = ret_flag_reg.filter(|_| loop_switch_depth > 0) {
+                // Lower nested `retc_<nz/z> cond` to `if_<nz/z> cond; mov r<flag>.x, l(1); break; endif`.
+                let if_tok = (ins.opcode_token & COND_NZ_BIT) | OP_IF;
+                out.push(encode_insn(if_tok, &ins.ext_tokens, &ops));
+                out.push(encode_insn(
+                    OP_MOV,
+                    &[],
+                    &[temp_scalar_write_opnd(flag_reg), Operand::imm_scalar(1)],
+                ));
+                out.push(vec![(1u32 << 24) | OP_BREAK]);
+                out.push(vec![(1u32 << 24) | OP_ENDIF]);
+            } else {
+                // Flat early return inside the outer method wrapper loop: `breakc_<nz/z> cond`.
+                let breakc_tok = (ins.opcode_token & !0xff) | OP_BREAKC;
+                out.push(encode_insn(breakc_tok, &ins.ext_tokens, &ops));
+            }
+            prev_terminated = false;
             continue;
         }
 
-        // Control-flow joins invalidate statically tracked constants.
-        if matches!(
-            ins.op,
-            OP_IF | OP_ELSE | OP_ENDIF | OP_LOOP | OP_ENDLOOP | OP_SWITCH | OP_CASE | OP_DEFAULT | OP_ENDSWITCH
-        ) {
-            const_regs.clear();
-        }
-
+        // Rewrite source/destination operands BEFORE updating cf_stack so `if`/`switch`/`breakc`
+        // conditions observe the current pre-branch constants.
         let dst_n = opcode_dst_count(ins.op);
         let mut ops = ins.operands.clone();
         for (i, o) in ops.iter_mut().enumerate() {
             if i >= dst_n {
                 rewrite_operand_this(o, this_vals, &const_regs, ctx.needed_cbs)?;
             } else {
-                // Destination operand may still have relative index referencing a folded temp.
                 rewrite_indices_const(o, &const_regs);
             }
         }
 
-        // Update tracked constant temp values after rewriting source operands.
-        update_const_regs(ins.op, &ops, dst_n, &mut const_regs);
+        // Handle structured control flow transitions for `const_regs` and nested-return unwinding.
+        match ins.op {
+            OP_IF => {
+                cf_stack.push(ConstCfFrame::If {
+                    pre: const_regs.clone(),
+                    then_end: None,
+                    terminated_then: false,
+                });
+                prev_terminated = false;
+            }
+            OP_ELSE => {
+                if let Some(ConstCfFrame::If { pre, then_end, terminated_then }) = cf_stack.last_mut() {
+                    *then_end = Some(const_regs.clone());
+                    *terminated_then = prev_terminated;
+                    const_regs = pre.clone();
+                } else {
+                    const_regs.clear();
+                }
+                prev_terminated = false;
+            }
+            OP_ENDIF => {
+                match cf_stack.pop() {
+                    Some(ConstCfFrame::If { pre, then_end, terminated_then }) => {
+                        const_regs = match then_end {
+                            Some(te) => {
+                                if terminated_then && !prev_terminated {
+                                    const_regs
+                                } else if !terminated_then && prev_terminated {
+                                    te
+                                } else {
+                                    intersect_const_maps(&te, &const_regs)
+                                }
+                            }
+                            None => {
+                                if prev_terminated {
+                                    pre
+                                } else {
+                                    intersect_const_maps(&pre, &const_regs)
+                                }
+                            }
+                        };
+                    }
+                    _ => const_regs.clear(),
+                }
+                prev_terminated = false;
+            }
+            OP_LOOP => {
+                invalidate_loop_modified_regs(slice, idx, &mut const_regs);
+                cf_stack.push(ConstCfFrame::Loop { invariants: const_regs.clone() });
+                loop_switch_depth += 1;
+                prev_terminated = false;
+            }
+            OP_ENDLOOP => {
+                match cf_stack.pop() {
+                    Some(ConstCfFrame::Loop { invariants }) => const_regs = invariants,
+                    _ => const_regs.clear(),
+                }
+                loop_switch_depth = loop_switch_depth.saturating_sub(1);
+                prev_terminated = false;
+            }
+            OP_SWITCH => {
+                cf_stack.push(ConstCfFrame::Switch {
+                    pre: const_regs.clone(),
+                    case_ends: Vec::new(),
+                    has_default: false,
+                    in_case: false,
+                });
+                loop_switch_depth += 1;
+                prev_terminated = false;
+            }
+            OP_CASE | OP_DEFAULT => {
+                if let Some(ConstCfFrame::Switch { pre, has_default, in_case, .. }) = cf_stack.last_mut() {
+                    if ins.op == OP_DEFAULT {
+                        *has_default = true;
+                    }
+                    if *in_case {
+                        if prev_terminated {
+                            const_regs = pre.clone();
+                        } else {
+                            const_regs = intersect_const_maps(pre, &const_regs);
+                        }
+                    } else {
+                        const_regs = pre.clone();
+                        *in_case = true;
+                    }
+                } else {
+                    const_regs.clear();
+                }
+                prev_terminated = false;
+            }
+            OP_ENDSWITCH => {
+                match cf_stack.pop() {
+                    Some(ConstCfFrame::Switch { pre, mut case_ends, has_default, in_case }) => {
+                        if in_case && !prev_terminated {
+                            case_ends.push(const_regs);
+                        }
+                        if !has_default {
+                            case_ends.push(pre.clone());
+                        }
+                        const_regs = if let Some(first) = case_ends.first() {
+                            let mut acc = first.clone();
+                            for m in &case_ends[1..] {
+                                acc = intersect_const_maps(&acc, m);
+                            }
+                            acc
+                        } else {
+                            pre
+                        };
+                    }
+                    _ => const_regs.clear(),
+                }
+                loop_switch_depth = loop_switch_depth.saturating_sub(1);
+                prev_terminated = false;
+            }
+            OP_BREAK | OP_BREAKC => {
+                // If breaking out of a `switch`, record this exit path's constants.
+                for frame in cf_stack.iter_mut().rev() {
+                    match frame {
+                        ConstCfFrame::Switch { case_ends, .. } => {
+                            case_ends.push(const_regs.clone());
+                            break;
+                        }
+                        ConstCfFrame::Loop { .. } => break,
+                        ConstCfFrame::If { .. } => {}
+                    }
+                }
+                prev_terminated = ins.op == OP_BREAK;
+            }
+            OP_CONTINUE => {
+                prev_terminated = true;
+            }
+            OP_CALL | OP_CALLC => {
+                const_regs.clear();
+                prev_terminated = false;
+            }
+            _ => {
+                update_const_regs(ins.op, &ops, dst_n, &mut const_regs);
+                prev_terminated = false;
+            }
+        }
 
         out.push(encode_insn(ins.opcode_token, &ins.ext_tokens, &ops));
+
+        // Propagate nested `ret`/`retc` out of every enclosing `loop`/`switch` all the way to the
+        // outer method wrapper `loop`.
+        if matches!(ins.op, OP_ENDLOOP | OP_ENDSWITCH) {
+            if let Some(flag_reg) = ret_flag_reg {
+                out.push(encode_insn(
+                    COND_NZ_BIT | OP_BREAKC,
+                    &[],
+                    &[temp_scalar_read_opnd(flag_reg)],
+                ));
+            }
+        }
     }
 
     if has_interior_ret {
@@ -1537,6 +1919,16 @@ fn rewrite_operand_this(
         }
     }
 
+    // Reject unresolved dynamic indexing into SM5.0 static resource (`t[]`) / sampler (`s[]`) tables.
+    if (opnd.reg_type == RT_RESOURCE || opnd.reg_type == RT_SAMPLER)
+        && opnd.indices.iter().any(|idx| matches!(idx, RegIndex::Rel { .. }))
+    {
+        let kind = if opnd.reg_type == RT_RESOURCE { "t[]" } else { "s[]" };
+        return Err(format!(
+            "SM5 specialization could not resolve dynamic {kind} index to a static register"
+        ));
+    }
+
     // Track required static CB declarations for any constant buffer access after folding.
     if opnd.reg_type == RT_CONSTBUFFER && opnd.indices.len() >= 2 {
         let slot = match opnd.indices[0] {
@@ -1631,10 +2023,18 @@ impl ParsedShader {
         for insn in decoded {
             match insn.op {
                 OP_DCL_TEMPS if insn.raw_words.len() >= 2 => {
-                    temp_count = temp_count.max(insn.raw_words[1] as usize);
+                    let tc = insn.raw_words[1] as usize;
+                    if tc > 4096 {
+                        return Err(format!("SM5 dcl_temps {tc} exceeds SM5 limit (4096)"));
+                    }
+                    temp_count = temp_count.max(tc);
                 }
                 OP_DCL_INDEXABLE_TEMP if insn.raw_words.len() >= 3 => {
-                    indexable_temps.insert(insn.raw_words[1], insn.raw_words[2] as usize);
+                    let len = insn.raw_words[2] as usize;
+                    if len > 65536 {
+                        return Err(format!("SM5 dcl_indexableTemp length {len} exceeds limit"));
+                    }
+                    indexable_temps.insert(insn.raw_words[1], len);
                 }
                 OP_CUSTOMDATA => {
                     // CustomData class 0 = immediate constant buffer (`dcl_immediateConstantBuffer`)
@@ -1759,9 +2159,13 @@ pub struct VmState {
 
 impl VmState {
     pub fn new(shader: &ParsedShader) -> Self {
+        // Real FXC shaders encode dedicated system-value signature entries (e.g. GS ISGN
+        // SV_PrimitiveID/SV_GSInstanceID, PS OSGN SV_Depth/SV_Coverage) with register = u32::MAX.
+        // Filter those out so they never try to allocate 4 GiB+ register files.
         let max_out_reg = shader
             .osgn
             .iter()
+            .filter(|e| e.register != u32::MAX && e.register < 64)
             .map(|e| e.register as usize + 1)
             .max()
             .unwrap_or(0)
@@ -1769,6 +2173,7 @@ impl VmState {
         let max_in_reg = shader
             .isgn
             .iter()
+            .filter(|e| e.register != u32::MAX && e.register < 64)
             .map(|e| e.register as usize + 1)
             .max()
             .unwrap_or(0)
@@ -1792,7 +2197,9 @@ impl VmState {
 
     pub fn execute(&mut self, shader: &ParsedShader, res: &VmResources<'_>) -> Result<(), String> {
         let mut pc = 0usize;
-        let mut call_stack: Vec<usize> = Vec::new();
+        // Save `(ret_pc, blocks_len)` so an early `ret`/`retc` inside a subroutine loop/switch
+        // cleanly unwinds any open subroutine block frames before resuming the caller.
+        let mut call_stack: Vec<(usize, usize)> = Vec::new();
         // Structured block stack to resolve `break` / `continue` cleanly for loops & switches.
         enum BlockKind {
             Loop { start: usize, end: usize },
@@ -1816,7 +2223,8 @@ impl VmState {
                     pc += 1;
                 }
                 OP_RET => {
-                    if let Some(ret_pc) = call_stack.pop() {
+                    if let Some((ret_pc, saved_blocks)) = call_stack.pop() {
+                        blocks.truncate(saved_blocks);
                         pc = ret_pc;
                     } else {
                         break;
@@ -1825,7 +2233,8 @@ impl VmState {
                 OP_RETC => {
                     let c = self.read_src_u32(shader, res, &ins.operands[0])[0];
                     if (c != 0) == cond_nz {
-                        if let Some(ret_pc) = call_stack.pop() {
+                        if let Some((ret_pc, saved_blocks)) = call_stack.pop() {
+                            blocks.truncate(saved_blocks);
                             pc = ret_pc;
                         } else {
                             break;
@@ -1840,7 +2249,7 @@ impl VmState {
                         .labels
                         .get(&lbl)
                         .ok_or_else(|| format!("SM5 call to unknown label {lbl}"))?;
-                    call_stack.push(pc + 1);
+                    call_stack.push((pc + 1, blocks.len()));
                     pc = target + 1;
                 }
                 OP_CALLC => {
@@ -1851,7 +2260,7 @@ impl VmState {
                             .labels
                             .get(&lbl)
                             .ok_or_else(|| format!("SM5 callc to unknown label {lbl}"))?;
-                        call_stack.push(pc + 1);
+                        call_stack.push((pc + 1, blocks.len()));
                         pc = target + 1;
                     } else {
                         pc += 1;
@@ -2790,7 +3199,10 @@ impl VmState {
                 if idx >= *num_elements {
                     return [0; 4];
                 }
-                let bpe = d3d12_metal::format::info(*format).bytes.max(4) as usize;
+                let bpe = d3d12_metal::format::info(*format).bytes as usize;
+                if bpe == 0 {
+                    return [0; 4];
+                }
                 let off = (*first_element as usize).saturating_add(idx as usize).saturating_mul(bpe);
                 if off >= bytes.len() {
                     return [0; 4];
@@ -2804,7 +3216,10 @@ impl VmState {
                 if x >= *width || y >= *height {
                     return [0; 4];
                 }
-                let bpe = d3d12_metal::format::info(*format).bytes.max(4) as usize;
+                let bpe = d3d12_metal::format::info(*format).bytes as usize;
+                if bpe == 0 {
+                    return [0; 4];
+                }
                 let off = (y as usize).saturating_mul(*row_pitch as usize).saturating_add((x as usize).saturating_mul(bpe));
                 if off >= bytes.len() {
                     return [0; 4];
@@ -3049,6 +3464,43 @@ pub fn decode_format_texel(slice: &[u8], format: u32) -> [u32; 4] {
         ],
         39 | 41 => [rd_u32(slice, 0).unwrap_or(0), 0, 0, one_f],
         42 | 43 => [rd_u32(slice, 0).unwrap_or(0), 0, 0, 1],
+        // 2-byte R8G8_* formats
+        48 | 49 => [
+            (*slice.first().unwrap_or(&0) as f32 / 255.0).to_bits(),
+            (*slice.get(1).unwrap_or(&0) as f32 / 255.0).to_bits(),
+            0,
+            one_f,
+        ],
+        50 => [
+            *slice.first().unwrap_or(&0) as u32,
+            *slice.get(1).unwrap_or(&0) as u32,
+            0,
+            1,
+        ],
+        51 => [
+            ((*slice.first().unwrap_or(&0) as i8) as f32 / 127.0).clamp(-1.0, 1.0).to_bits(),
+            ((*slice.get(1).unwrap_or(&0) as i8) as f32 / 127.0).clamp(-1.0, 1.0).to_bits(),
+            0,
+            one_f,
+        ],
+        52 => [
+            (*slice.first().unwrap_or(&0) as i8) as i32 as u32,
+            (*slice.get(1).unwrap_or(&0) as i8) as i32 as u32,
+            0,
+            1,
+        ],
+        // 2-byte R16_* formats
+        53 | 54 => [f16_to_f32(rd_u16(slice, 0).unwrap_or(0)).to_bits(), 0, 0, one_f],
+        55 | 56 => [(rd_u16(slice, 0).unwrap_or(0) as f32 / 65535.0).to_bits(), 0, 0, one_f],
+        57 => [rd_u16(slice, 0).unwrap_or(0) as u32, 0, 0, 1],
+        58 => [((rd_u16(slice, 0).unwrap_or(0) as i16) as f32 / 32767.0).clamp(-1.0, 1.0).to_bits(), 0, 0, one_f],
+        59 => [(rd_u16(slice, 0).unwrap_or(0) as i16) as i32 as u32, 0, 0, 1],
+        // 1-byte R8_* / A8_* formats
+        60 | 61 => [(*slice.first().unwrap_or(&0) as f32 / 255.0).to_bits(), 0, 0, one_f],
+        62 => [*slice.first().unwrap_or(&0) as u32, 0, 0, 1],
+        63 => [((*slice.first().unwrap_or(&0) as i8) as f32 / 127.0).clamp(-1.0, 1.0).to_bits(), 0, 0, one_f],
+        64 => [(*slice.first().unwrap_or(&0) as i8) as i32 as u32, 0, 0, 1],
+        65 => [0, 0, 0, (*slice.first().unwrap_or(&0) as f32 / 255.0).to_bits()],
         87 | 91 => [
             (*slice.get(2).unwrap_or(&0) as f32 / 255.0).to_bits(),
             (*slice.get(1).unwrap_or(&0) as f32 / 255.0).to_bits(),

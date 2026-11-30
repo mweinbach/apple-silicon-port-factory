@@ -458,8 +458,12 @@ unsafe extern "win64" fn cl_get_class_instance(
             .map(|t| (t.cb_stride as u32, t.texture_count as u32, t.sampler_count as u32))
             .unwrap_or((0, 0, 0));
         let cb_slot = if entry.constant_buffer == u16::MAX { 0 } else { entry.constant_buffer as u32 };
-        let cb_vec_off = (entry.constant_buffer_offset as u32)
-            .saturating_add(instance_index.saturating_mul(cb_stride));
+        let cb_vec_off = if entry.constant_buffer == u16::MAX || entry.constant_buffer_offset == u16::MAX {
+            0
+        } else {
+            (entry.constant_buffer_offset as u32)
+                .saturating_add(instance_index.saturating_mul(cb_stride))
+        };
         let base_tex = if entry.texture == u16::MAX {
             0
         } else {
@@ -1171,6 +1175,7 @@ pub enum PendingIndirectStat {
     },
     IndexedStrip {
         ib_snap: Arc<MtlResource>,
+        snap_len: u32,
         ib_format: u32,
         count: u32,
         instances: u32,

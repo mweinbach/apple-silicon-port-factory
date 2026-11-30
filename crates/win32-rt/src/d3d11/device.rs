@@ -1029,7 +1029,12 @@ unsafe extern "win64" fn create_geometry_shader_so(
                 );
             }
         },
-        None => false,
+        None => {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: DXBC container missing SHEX/SHDR/DXIL shader program"
+            );
+        }
     };
     let class_linkage = match resolve_optional_linkage(linkage) {
         Ok(l) => l,
@@ -1194,6 +1199,14 @@ unsafe extern "win64" fn create_geometry_shader_so(
                     e.Stream
                 );
             };
+            if sig_elem.register == u32::MAX || sig_elem.register >= 64 {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: entry[{i}] semantic {sem}{} has non-streamable register {:#x}",
+                    e.SemanticIndex,
+                    sig_elem.register
+                );
+            }
             let req_mask: u8 = (((1u16 << e.ComponentCount) - 1) << e.StartComponent) as u8;
             if (sig_elem.mask & req_mask) != req_mask {
                 return d11_failed!(

@@ -2782,7 +2782,7 @@ fn resolve_input_layout_elements(il: &InputLayoutInner) -> Vec<ResolvedInputElem
         } else {
             e.aligned_byte_offset
         };
-        let fmt_bytes = d3d12_metal::format::info(e.format).bytes.max(4);
+        let fmt_bytes = d3d12_metal::format::info(e.format).bytes;
         slot_cursor[slot] = byte_offset.saturating_add(fmt_bytes);
         out.push(ResolvedInputElement {
             semantic_name: e.semantic_name.clone(),
@@ -2861,7 +2861,7 @@ unsafe fn stage_vm_resources(
                 } else if srv.desc.ViewDimension == srv_dim::BUFFEREX && (srv.desc.u[2] & 1) != 0 {
                     4
                 } else {
-                    d3d12_metal::format::info(srv.desc.Format).bytes.max(4)
+                    d3d12_metal::format::info(srv.desc.Format).bytes
                 };
                 srvs.push(Some(sm5::VmSrv::Buffer {
                     bytes,
@@ -3059,6 +3059,9 @@ unsafe fn exec_stream_output_capture(
     }
     let mut vs_input_map: Vec<VsInputSource> = Vec::with_capacity(vs_parsed.isgn.len());
     for sig in &vs_parsed.isgn {
+        if sig.register == u32::MAX || sig.register >= 64 {
+            continue;
+        }
         let reg = sig.register as usize;
         if sig.sysval == sm5::SV_VERTEX_ID || sig.semantic_name.eq_ignore_ascii_case("SV_VERTEXID") {
             let comp = sig.mask.trailing_zeros().min(3) as usize;
@@ -3109,12 +3112,14 @@ unsafe fn exec_stream_output_capture(
                                 .saturating_add((idx as usize).saturating_mul(*vb_stride as usize))
                                 .saturating_add(elem.byte_offset as usize);
                             if rel < bytes.len() {
-                                let fmt_len = (d3d12_metal::format::info(elem.format).bytes.max(4) as usize)
-                                    .min(bytes.len() - rel);
-                                if reg >= vm.inputs_1d.len() {
-                                    vm.inputs_1d.resize(reg + 1, [0; 4]);
+                                let raw_bpe = d3d12_metal::format::info(elem.format).bytes as usize;
+                                if raw_bpe > 0 {
+                                    let fmt_len = raw_bpe.min(bytes.len() - rel);
+                                    if reg >= vm.inputs_1d.len() {
+                                        vm.inputs_1d.resize(reg + 1, [0; 4]);
+                                    }
+                                    vm.inputs_1d[reg] = sm5::decode_format_texel(&bytes[rel..rel + fmt_len], elem.format);
                                 }
-                                vm.inputs_1d[reg] = sm5::decode_format_texel(&bytes[rel..rel + fmt_len], elem.format);
                             }
                         }
                     }
@@ -3135,12 +3140,16 @@ unsafe fn exec_stream_output_capture(
         let gs_res = sm5::VmResources { cbs: gs_cbs, srvs: gs_srvs };
 
         // Map VS `OSGN` registers -> GS `ISGN` registers by semantic name+index (or 1:1 if empty).
+        // Skip dedicated system-value entries (e.g. SV_PrimitiveID/SV_GSInstanceID with register == u32::MAX).
         let gs_in_map: Vec<(usize, usize)> = gsp
             .isgn
             .iter()
+            .filter(|gin| gin.register != u32::MAX && gin.register < 64)
             .filter_map(|gin| {
                 let vout = vs_parsed.osgn.iter().find(|vo| {
-                    vo.semantic_index == gin.semantic_index
+                    vo.register != u32::MAX
+                        && vo.register < 64
+                        && vo.semantic_index == gin.semantic_index
                         && (vo.semantic_name.eq_ignore_ascii_case(&gin.semantic_name)
                             || (gin.semantic_index == 0
                                 && ((gin.semantic_name.eq_ignore_ascii_case("SV_POSITION")
@@ -3154,14 +3163,16 @@ unsafe fn exec_stream_output_capture(
         let gs_in_regs = gsp
             .isgn
             .iter()
+            .filter(|e| e.register != u32::MAX && e.register < 64)
             .map(|e| e.register as usize + 1)
             .max()
             .unwrap_or(0);
 
         let gs_instances = gsp.gs_meta.instance_count.max(1);
         let prims_per_inst = inst_prim_verts.len() / ia_vpp;
-        let mut prim_id = 0u32;
         for inst in 0..instances {
+            // D3D11 SV_PrimitiveID resets to 0 for each instanced draw iteration.
+            let mut prim_id = 0u32;
             for p in 0..prims_per_inst {
                 let mut vs_prim_outs: Vec<Vec<[u32; 4]>> = Vec::with_capacity(ia_vpp);
                 for k in 0..ia_vpp {
@@ -3291,7 +3302,13 @@ unsafe fn exec_stream_output_capture(
                 .iter()
                 .filter(|e| e.stream as usize == stream && e.output_slot as usize == slot)
                 .collect();
-            let has_gaps = slot_entries.iter().any(|e| e.semantic_name.is_none());
+            let slot_payload_bytes = slot_entries
+                .iter()
+                .map(|e| (e.byte_offset as usize).saturating_add(4 * e.component_count as usize))
+                .max()
+                .unwrap_or(0);
+            let has_gaps = slot_entries.iter().any(|e| e.semantic_name.is_none())
+                || slot_payload_bytes < stride;
             if has_gaps {
                 // Preserve existing target buffer bytes underneath gap regions (works for Private buffers too!).
                 let existing = read_gpu_buffer_slice(device, exec, buf, start_cursor as u64, bytes_to_write)?;
@@ -3541,6 +3558,7 @@ unsafe fn resolve_pending_pipeline_stats(rt: &mut QueryRuntime) {
             }
             PendingIndirectStat::IndexedStrip {
                 ib_snap,
+                snap_len,
                 ib_format,
                 count,
                 instances,
@@ -3555,7 +3573,8 @@ unsafe fn resolve_pending_pipeline_stats(rt: &mut QueryRuntime) {
                 let step = if ib_format == 42 { 4usize } else { 2usize };
                 let need = (count as usize).saturating_mul(step);
                 let Some(ptr) = ib_snap.cpu_ptr() else { continue };
-                let bytes = std::slice::from_raw_parts(ptr, need.min(ib_snap.desc.Width as usize));
+                let valid = (snap_len as usize).min(ib_snap.desc.Width as usize);
+                let bytes = std::slice::from_raw_parts(ptr, need.min(valid));
                 let (v_per_inst, p_per_inst) = scan_indexed_strip_snapshot(bytes, ib_format, count, topology);
                 let verts = v_per_inst.saturating_mul(instances as u64);
                 let prims = p_per_inst.saturating_mul(instances as u64);
@@ -3682,6 +3701,7 @@ unsafe fn exec_draw(
             if want > 0 {
                 snapshot_gpu_buffer_async(exec, &b.mtl, b.offset.saturating_add(rel_off), want, "d3d11 strip ib snap")
                     .ok()
+                    .map(|snap| (snap, want as u32))
             } else {
                 None
             }
@@ -3728,9 +3748,10 @@ unsafe fn exec_draw(
     if !exec.active_pipeline_stats.is_empty() {
         let so_gs_emitted = so_summary.as_ref().and_then(|s| s.real_gs_emitted);
         let indexed = indexed_start.is_some();
-        if let Some(ib_snap) = strip_ib_snap {
+        if let Some((ib_snap, snap_len)) = strip_ib_snap {
             let pending = PendingIndirectStat::IndexedStrip {
                 ib_snap,
+                snap_len,
                 ib_format: st.ib_format,
                 count,
                 instances,

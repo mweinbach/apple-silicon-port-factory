@@ -8008,3 +8008,723 @@ fn pipeline_statistics_full_counters_and_indirect_readback() {
         com_release(dev);
     }
 }
+
+/// Non-skipped regression tests for SM5 ClassLinkage & VM edge cases:
+/// - Finding 2: `this[0]` constant propagation preserved across `if/else/endif` and `loop/endloop`
+/// - Finding 3: nested `ret`/`retc` inside `loop` lowered cleanly via scratch flag temp +
+///              VM `call_stack` unwinds stale loop blocks on early subroutine `ret`
+/// - Finding 4: dynamic interface array indexing `fp0[r + base]` clamps to `array_size - base`
+/// - Finding 5: malformed huge counts in `IFCE` and `dcl_function_table` rejected without OOM
+/// - Finding 7: CB-less `IFCE` class instance (`cb=0xFFFF, cb_off=0xFFFF`) reports `BaseConstantBufferOffset == 0`
+/// - Finding 8.1: unresolved dynamic `t[r]` / `s[r]` indexing returns explicit `Err`
+#[test]
+fn sm5_class_linkage_control_flow_nested_ret_bounds_and_ifce_safety() {
+    if d3d12_metal::metal::device().is_none() {
+        return;
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 5: Untrusted huge counts in IFCE & dcl_function_table must fail cleanly (no OOM).
+    // ------------------------------------------------------------------
+    {
+        // Huge class_type_count / class_instance_count / slot_record_count / interface_slot_count.
+        for bad_hdr in [
+            [0u32, 0x7FFF_FFFF, 0, 0, 0, 28, 28],
+            [0x7FFF_FFFF, 0, 0, 0, 0, 28, 28],
+            [0, 0, 0x7FFF_FFFF, 0, 0, 28, 28],
+            [0, 0, 0, 0xFFFF_FFFF, 0, 28, 28],
+        ] {
+            let raw = le_words(&bad_hdr);
+            assert!(sm5::parse_ifce_chunk(&raw).is_err(), "oversized IFCE header must return Err");
+        }
+        // Valid 1-record header, but InterfaceSlot[0].count = 0x7FFF_FFFF.
+        let bad_slot = le_words(&[
+            0, 0, 1, 1, 0, 28, 28, // header (28B)
+            1, 0x7FFF_FFFF, 44, 44, // InterfaceSlot[0] (16B)
+        ]);
+        assert!(sm5::parse_ifce_chunk(&bad_slot).is_err(), "oversized InterfaceSlot.count must return Err");
+
+        // Malformed dcl_function_table declaring count = 0x7FFF_FFFF in 4 dwords.
+        let bad_ft_shex = build_shex(0x0000_0050, &[
+            0x0200_0090, 0,
+            0x0400_0091, 0, 0x7FFF_FFFF, 0, // declares 0x7FFF_FFFF bodies, only 1 present!
+            0x0500_0092, 0, 1, (1u32 << 16) | 1, 0,
+            0x0500_0078, 0, 0x0021_3000, 0, 0,
+            0x0100_003e,
+            0x0300_002c, 0x0011_1000, 0,
+            0x0100_003e,
+        ]);
+        let bad_ft_ifce = sm5::build_ifce_chunk(&[("T", 0, 1, 0, 0)], &[], &[(1, &[0], &[0])]);
+        let bad_ft_dxbc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &EMPTY_SIG),
+            (*b"OSGN", &osgn_one_rt()),
+            (*b"IFCE", &bad_ft_ifce),
+            (*b"SHEX", &bad_ft_shex),
+        ]);
+        let parsed_ifce = sm5::parse_ifce(&bad_ft_dxbc).unwrap().unwrap();
+        let b = sm5::BoundClassInstance {
+            type_name: "T".into(), cb_slot: 0, cb_vec_offset: 0, base_texture: 0, base_sampler: 0,
+        };
+        assert!(
+            sm5::specialize_linked_sm5(&bad_ft_dxbc, &parsed_ifce, &[Some(b)]).is_err(),
+            "oversized dcl_function_table count must return Err without OOM"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 2: `this[0]` hoisted in prologue survives across `if/else/endif` and `loop/endloop`!
+    // Method fb0:
+    //   mov r0.xyzw, this[0].xyzw
+    //   if_nz v0.x
+    //     mov r2.xyzw, cb[r0.x][r0.y + 0].xyzw
+    //   else
+    //     mov r2.xyzw, cb[r0.x][r0.y + 1].xyzw
+    //   endif
+    //   mov r1.x, l(0)
+    //   loop
+    //     ige r1.y, r1.x, l(2)
+    //     breakc_nz r1.y
+    //     add r2.xyzw, r2.xyzw, cb[r0.x][r0.y + 2].xyzw
+    //     iadd r1.x, r1.x, l(1)
+    //   endloop
+    //   mov o0.xyzw, r2.xyzw
+    //   ret
+    // ------------------------------------------------------------------
+    {
+        #[rustfmt::skip]
+        let cf_shex = build_shex(0x0000_0050, &[
+            0x0200_0068, 3, // dcl_temps 3
+            0x0300_0062, 0x0010_1012, 0, // dcl_input_ps v0.x
+            0x0300_0065, 0x0010_20f2, 0, // dcl_output o0.xyzw
+            0x0200_0090, 0,
+            0x0400_0091, 0, 1, 0,
+            0x0500_0092, 0, 1, (1u32 << 16) | 1, 0,
+            0x0500_0078, 0, 0x0021_3000, 0, 0, // fcall fp0[0][0]
+            0x0100_003e,
+            // label fb0:
+            0x0300_002c, 0x0011_1000, 0,
+            0x0500_0036, 0x0010_00f2, 0, 0x0011_de46, 0, // mov r0, this[0]
+            0x0304_001f, 0x0010_100a, 0, // if_nz v0.x
+            0x0800_0036, 0x0010_00f2, 2, 0x04a0_8e46, 0x0010_000a, 0, 0x0010_001a, 0, // mov r2, cb[r0.x][r0.y]
+            0x0100_0012, // else
+            0x0900_0036, 0x0010_00f2, 2, 0x06a0_8e46, 0x0010_000a, 0, 1, 0x0010_001a, 0, // mov r2, cb[r0.x][r0.y+1]
+            0x0100_0015, // endif
+            0x0500_0036, 0x0010_0012, 1, 0x0000_4001, 0, // mov r1.x, l(0)
+            0x0100_0030, // loop
+            0x0700_0021, 0x0010_0022, 1, 0x0010_000a, 1, 0x0000_4001, 2, // ige r1.y, r1.x, l(2)
+            0x0304_0003, 0x0010_001a, 1, // breakc_nz r1.y
+            0x0b00_0000, 0x0010_00f2, 2, 0x0010_0e46, 2, 0x06a0_8e46, 0x0010_000a, 0, 2, 0x0010_001a, 0, // add r2, r2, cb[r0.x][r0.y+2]
+            0x0700_001e, 0x0010_0012, 1, 0x0010_000a, 1, 0x0000_4001, 1, // iadd r1.x, r1.x, l(1)
+            0x0100_0016, // endloop
+            0x0500_0036, 0x0010_20f2, 0, 0x0010_0e46, 2, // mov o0, r2
+            0x0100_003e,
+        ]);
+        let cf_ifce = sm5::build_ifce_chunk(&[("BranchedMat", 0, 3, 0, 0)], &[], &[(1, &[0], &[0])]);
+        let cf_isgn = build_sig_chunk(false, &[(0, "TEXCOORD", 0, 0, 0, 0x1, 0x1)]);
+        let cf_dxbc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &cf_isgn),
+            (*b"OSGN", &osgn_one_rt()),
+            (*b"IFCE", &cf_ifce),
+            (*b"SHEX", &cf_shex),
+        ]);
+        let ifce_meta = sm5::parse_ifce(&cf_dxbc).unwrap().unwrap();
+        let inst = sm5::BoundClassInstance {
+            type_name: "BranchedMat".into(),
+            cb_slot: 1,
+            cb_vec_offset: 2,
+            base_texture: 0,
+            base_sampler: 0,
+        };
+        let spec = sm5::specialize_linked_sm5(&cf_dxbc, &ifce_meta, &[Some(inst)])
+            .expect("this[0] must survive across if/else/endif and loop/endloop");
+        let parsed = sm5::ParsedShader::parse(&spec).expect("parse specialized branched shader");
+
+        // CB1: vec[2]=[1,2,3,4], vec[3]=[10,20,30,40], vec[4]=[0.5,0.5,0.5,0.5].
+        let mut cb1 = vec![0u8; 5 * 16];
+        for (vi, vals) in [(2usize, [1.0f32, 2.0, 3.0, 4.0]), (3, [10.0, 20.0, 30.0, 40.0]), (4, [0.5, 0.5, 0.5, 0.5])] {
+            for (c, &f) in vals.iter().enumerate() {
+                cb1[vi * 16 + c * 4..vi * 16 + (c + 1) * 4].copy_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut vm_cbs: Vec<Option<(Vec<u8>, u32)>> = vec![None; 14];
+        vm_cbs[1] = Some((cb1, 0));
+        let vm_srvs: Vec<Option<sm5::VmSrv>> = vec![None; 16];
+        let vm_res = sm5::VmResources { cbs: &vm_cbs, srvs: &vm_srvs };
+
+        // Branch v0.x = 1 -> vec[2] + 2 * vec[4] = [2, 3, 4, 5].
+        let mut vm1 = sm5::VmState::new(&parsed);
+        vm1.inputs_1d[0][0] = 1;
+        vm1.execute(&parsed, &vm_res).unwrap();
+        let o1: [f32; 4] = std::array::from_fn(|c| f32::from_bits(vm1.outputs[0][c]));
+        assert_eq!(o1, [2.0, 3.0, 4.0, 5.0]);
+
+        // Branch v0.x = 0 -> vec[3] + 2 * vec[4] = [11, 21, 31, 41].
+        let mut vm0 = sm5::VmState::new(&parsed);
+        vm0.inputs_1d[0][0] = 0;
+        vm0.execute(&parsed, &vm_res).unwrap();
+        let o0: [f32; 4] = std::array::from_fn(|c| f32::from_bits(vm0.outputs[0][c]));
+        assert_eq!(o0, [11.0, 21.0, 31.0, 41.0]);
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 3a: Interior `retc` inside a nested `loop` in `fb0` must exit the ENTIRE method
+    //             (never falling through past `endloop` to poison `mov o0, l(999)`!).
+    // ------------------------------------------------------------------
+    {
+        #[rustfmt::skip]
+        let nret_shex = build_shex(0x0000_0050, &[
+            0x0200_0068, 2, // dcl_temps 2
+            0x0300_0062, 0x0010_1012, 0, // dcl_input_ps v0.x (1 = trigger early retc in loop, 0 = normal break)
+            0x0300_0065, 0x0010_20f2, 0, // dcl_output o0.xyzw
+            0x0200_0090, 0,
+            0x0400_0091, 0, 1, 0,
+            0x0500_0092, 0, 1, (1u32 << 16) | 1, 0,
+            0x0500_0078, 0, 0x0021_3000, 0, 0,
+            0x0100_003e,
+            // label fb0:
+            0x0300_002c, 0x0011_1000, 0,
+            0x0800_0036, 0x0010_20f2, 0, 0x0000_4002, 0x4228_0000, 0, 0, 0x3f80_0000, // mov o0, l(42,0,0,1)
+            0x0100_0030, // loop
+            0x0304_003f, 0x0010_100a, 0, // retc_nz v0.x (early return FROM INSIDE LOOP!)
+            0x0100_0002, // break (normal loop exit when v0.x == 0)
+            0x0100_0016, // endloop
+            // Poison instruction after loop — must execute ONLY when v0.x == 0!
+            0x0800_0036, 0x0010_20f2, 0, 0x0000_4002, 0x4479_c000, 0, 0, 0x3f80_0000, // mov o0, l(999,0,0,1)
+            0x0100_003e,
+        ]);
+        let ifce_b = sm5::build_ifce_chunk(&[("EarlyRet", 0, 0, 0, 0)], &[], &[(1, &[0], &[0])]);
+        let isgn = build_sig_chunk(false, &[(0, "TEXCOORD", 0, 0, 0, 0x1, 0x1)]);
+        let dxbc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &isgn), (*b"OSGN", &osgn_one_rt()), (*b"IFCE", &ifce_b), (*b"SHEX", &nret_shex),
+        ]);
+        let meta = sm5::parse_ifce(&dxbc).unwrap().unwrap();
+        let inst = sm5::BoundClassInstance {
+            type_name: "EarlyRet".into(), cb_slot: 0, cb_vec_offset: 0, base_texture: 0, base_sampler: 0,
+        };
+        let spec = sm5::specialize_linked_sm5(&dxbc, &meta, &[Some(inst)]).expect("specialize nested retc");
+        let parsed = sm5::ParsedShader::parse(&spec).expect("parse specialized nested retc");
+        assert!(parsed.temp_count >= 3, "nested ret lowering must bump dcl_temps for scratch flag");
+        let empty_res = sm5::VmResources { cbs: &[], srvs: &[] };
+
+        let mut vm_early = sm5::VmState::new(&parsed);
+        vm_early.inputs_1d[0][0] = 1;
+        vm_early.execute(&parsed, &empty_res).unwrap();
+        assert_eq!(f32::from_bits(vm_early.outputs[0][0]), 42.0, "nested retc inside loop must NOT fall through");
+
+        let mut vm_norm = sm5::VmState::new(&parsed);
+        vm_norm.inputs_1d[0][0] = 0;
+        vm_norm.execute(&parsed, &empty_res).unwrap();
+        assert_eq!(f32::from_bits(vm_norm.outputs[0][0]), 999.0, "normal break must still reach post-loop code");
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 3b: VM `call_stack` unwinds stale loop frames on early `ret` from `call l0`!
+    // ------------------------------------------------------------------
+    {
+        #[rustfmt::skip]
+        let call_shex = build_shex(0x0000_0050, &[
+            0x0300_0065, 0x0010_20f2, 0, // dcl_output o0.xyzw
+            0x0100_0030, // caller loop
+            0x0300_0004, 0x0011_1000, 0, // call l0
+            0x0100_0002, // break (MUST break caller loop, NOT stale subroutine loop!)
+            0x0100_0016, // endloop
+            0x0800_0036, 0x0010_20f2, 0, 0x0000_4002, 0x429a_0000, 0, 0, 0x3f80_0000, // mov o0, l(77,0,0,1)
+            0x0100_003e, // ret (end main)
+            // label l0: enters inner loop and executes early `ret` directly out of inner loop!
+            0x0300_002c, 0x0011_1000, 0,
+            0x0100_0030, // inner loop
+            0x0100_003e, // early ret from inside inner loop!
+            0x0100_0016, // endloop
+        ]);
+        let dxbc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &EMPTY_SIG), (*b"OSGN", &osgn_one_rt()), (*b"SHEX", &call_shex),
+        ]);
+        let parsed = sm5::ParsedShader::parse(&dxbc).unwrap();
+        let mut vm = sm5::VmState::new(&parsed);
+        vm.execute(&parsed, &sm5::VmResources { cbs: &[], srvs: &[] }).unwrap();
+        assert_eq!(f32::from_bits(vm.outputs[0][0]), 77.0, "caller break after early subroutine ret must exit caller loop");
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 4: Dynamic interface array indexing `fp0[r0.x + 1]` (`base=1, array_size=3`)
+    //            clamps cases to `0..(3-1)` so it NEVER spills into adjacent `fp1` (slot 3)!
+    // ------------------------------------------------------------------
+    {
+        #[rustfmt::skip]
+        let dyn_arr_shex = build_shex(0x0000_0050, &[
+            0x0200_0068, 1, // dcl_temps 1
+            0x0300_0062, 0x0010_1012, 0, // dcl_input_ps v0.x (dynamic array index)
+            0x0300_0065, 0x0010_20f2, 0, // dcl_output o0.xyzw
+            0x0200_0090, 0,
+            0x0200_0090, 1,
+            0x0200_0090, 2,
+            0x0400_0091, 0, 1, 0, // ft0 = { fb0 } (outputs 10.0)
+            0x0400_0091, 1, 1, 1, // ft1 = { fb1 } (outputs 20.0)
+            0x0400_0091, 2, 1, 2, // ft2 = { fb2 } (unrelated fp1 type, outputs 99.0)
+            0x0600_0092, 0, 1, (3u32 << 16) | 2, 0, 1, // dcl_interface fp0[3][1] = { ft0, ft1 }
+            0x0500_0092, 1, 1, (1u32 << 16) | 1, 2,    // dcl_interface fp1[1][1] = { ft2 }
+            0x0500_0036, 0x0010_0012, 0, 0x0010_100a, 0, // mov r0.x, v0.x
+            0x0700_0078, 0, 0x0621_3000, 0, 1, 0x0010_000a, 0, // fcall fp0[r0.x + 1][0]
+            0x0100_003e,
+            0x0300_002c, 0x0011_1000, 0,
+            0x0800_0036, 0x0010_20f2, 0, 0x0000_4002, 0x4120_0000, 0, 0, 0x3f80_0000, // 10.0
+            0x0100_003e,
+            0x0300_002c, 0x0011_1000, 1,
+            0x0800_0036, 0x0010_20f2, 0, 0x0000_4002, 0x41a0_0000, 0, 0, 0x3f80_0000, // 20.0
+            0x0100_003e,
+            0x0300_002c, 0x0011_1000, 2,
+            0x0800_0036, 0x0010_20f2, 0, 0x0000_4002, 0x42c6_0000, 0, 0, 0x3f80_0000, // 99.0
+            0x0100_003e,
+        ]);
+        let ifce_b = sm5::build_ifce_chunk(
+            &[("A", 0, 0, 0, 0), ("B", 1, 0, 0, 0), ("Other", 2, 0, 0, 0)],
+            &[],
+            &[(3, &[0, 1], &[0, 1]), (1, &[2], &[2])],
+        );
+        let isgn = build_sig_chunk(false, &[(0, "TEXCOORD", 0, 0, 0, 0x1, 0x1)]);
+        let dxbc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &isgn), (*b"OSGN", &osgn_one_rt()), (*b"IFCE", &ifce_b), (*b"SHEX", &dyn_arr_shex),
+        ]);
+        let meta = sm5::parse_ifce(&dxbc).unwrap().unwrap();
+        let mk = |t: &str| Some(sm5::BoundClassInstance {
+            type_name: t.into(), cb_slot: 0, cb_vec_offset: 0, base_texture: 0, base_sampler: 0,
+        });
+        // Slots: fp0[0]=A, fp0[1]=A (10.0), fp0[2]=B (20.0); fp1[0]=Other (99.0).
+        let spec = sm5::specialize_linked_sm5(&dxbc, &meta, &[mk("A"), mk("A"), mk("B"), mk("Other")])
+            .expect("specialize fp0[r0.x + 1]");
+        let parsed = sm5::ParsedShader::parse(&spec).unwrap();
+        let empty = sm5::VmResources { cbs: &[], srvs: &[] };
+
+        // r0.x = 0 -> fp0[1] (A -> 10.0); r0.x = 1 -> fp0[2] (B -> 20.0); r0.x = 2 MUST NOT dispatch into fp1[0] (99.0)!
+        for (idx_val, expected) in [(0u32, 10.0f32), (1, 20.0), (2, 0.0)] {
+            let mut vm = sm5::VmState::new(&parsed);
+            vm.inputs_1d[0][0] = idx_val;
+            vm.execute(&parsed, &empty).unwrap();
+            assert_eq!(f32::from_bits(vm.outputs[0][0]), expected, "fp0[{idx_val} + 1]");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 8.1: Unresolved dynamic `t[r]` indexing in class method must return Err!
+    // ------------------------------------------------------------------
+    {
+        #[rustfmt::skip]
+        let dyn_t_shex = build_shex(0x0000_0050, &[
+            0x0200_0068, 4,
+            0x0300_0062, 0x0010_1012, 0, // dcl_input_ps v0.x (non-constant runtime index)
+            0x0300_0065, 0x0010_20f2, 0,
+            0x0200_0090, 0,
+            0x0400_0091, 0, 1, 0,
+            0x0500_0092, 0, 1, (1u32 << 16) | 1, 0,
+            0x0500_0078, 0, 0x0021_3000, 0, 0,
+            0x0100_003e,
+            0x0300_002c, 0x0011_1000, 0,
+            0x0500_0036, 0x0010_0012, 3, 0x0010_100a, 0, // mov r3.x, v0.x (runtime unknown!)
+            0x0b00_002d, 0x0010_20f2, 0, 0x0000_4002, 0, 0, 0, 0, 0x0090_7e46, 0x0010_000a, 3, // ld o0, l(0), t[r3.x]
+            0x0100_003e,
+        ]);
+        let ifce_b = sm5::build_ifce_chunk(&[("BadTex", 0, 0, 1, 0)], &[], &[(1, &[0], &[0])]);
+        let isgn = build_sig_chunk(false, &[(0, "TEXCOORD", 0, 0, 0, 0x1, 0x1)]);
+        let dxbc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &isgn), (*b"OSGN", &osgn_one_rt()), (*b"IFCE", &ifce_b), (*b"SHEX", &dyn_t_shex),
+        ]);
+        let meta = sm5::parse_ifce(&dxbc).unwrap().unwrap();
+        let inst = sm5::BoundClassInstance {
+            type_name: "BadTex".into(), cb_slot: 0, cb_vec_offset: 0, base_texture: 0, base_sampler: 0,
+        };
+        assert!(
+            sm5::specialize_linked_sm5(&dxbc, &meta, &[Some(inst)]).is_err(),
+            "unresolved dynamic t[r3.x] must error instead of emitting illegal SM5.0"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Finding 7: CB-less IFCE global instance (`cb=0xFFFF, cb_off=0xFFFF`) -> BaseConstantBufferOffset == 0!
+    // ------------------------------------------------------------------
+    unsafe {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(), driver_type::HARDWARE, std::ptr::null_mut(), 0,
+                std::ptr::null(), 0, D3D11_SDK_VERSION, &mut dev, std::ptr::null_mut(), &mut ctx,
+            ),
+            S_OK
+        );
+        let create_cl: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 19));
+        let create_ps: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 15));
+        let mut linkage: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_cl(dev, &mut linkage), S_OK);
+
+        let no_cb_ifce = sm5::build_ifce_chunk(
+            &[("Stateless", 0, 0, 0, 0)],
+            &[("g_NoCb", 0, u16::MAX, u16::MAX, u16::MAX, u16::MAX)],
+            &[(1, &[0], &[0])],
+        );
+        let shex = build_shex(0x0000_0050, &[
+            0x0300_0065, 0x0010_20f2, 0,
+            0x0200_0090, 0,
+            0x0400_0091, 0, 1, 0,
+            0x0500_0092, 0, 1, (1u32 << 16) | 1, 0,
+            0x0500_0078, 0, 0x0021_3000, 0, 0,
+            0x0100_003e,
+            0x0300_002c, 0x0011_1000, 0,
+            0x0100_003e,
+        ]);
+        let dxbc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &EMPTY_SIG), (*b"OSGN", &osgn_one_rt()), (*b"IFCE", &no_cb_ifce), (*b"SHEX", &shex),
+        ]);
+        let mut ps: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_ps(dev, dxbc.as_ptr() as *const c_void, dxbc.len(), linkage, &mut ps), S_OK);
+
+        let cl_get_ci: unsafe extern "win64" fn(*mut c_void, *const u8, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(linkage, 7));
+        let mut ci: *mut c_void = std::ptr::null_mut();
+        assert_eq!(cl_get_ci(linkage, b"g_NoCb\0".as_ptr(), 3, &mut ci), S_OK);
+        let ci_get_desc: unsafe extern "win64" fn(*mut c_void, *mut D3D11_CLASS_INSTANCE_DESC) =
+            std::mem::transmute(vtbl_slot(ci, 8));
+        let mut d = D3D11_CLASS_INSTANCE_DESC::default();
+        ci_get_desc(ci, &mut d);
+        assert_eq!(d.ConstantBuffer, 0);
+        assert_eq!(d.BaseConstantBufferOffset, 0, "0xFFFF cb_off sentinel must map to 0, not 65535");
+        assert_eq!(d.BaseTexture, 0);
+        assert_eq!(d.BaseSampler, 0);
+
+        com_release(ci);
+        com_release(ps);
+        com_release(linkage);
+        com_release(ctx);
+        com_release(dev);
+    }
+}
+
+/// Non-skipped regression tests for StreamOutput & PipelineStatistics edge cases:
+/// - Finding 1: FXC `register == u32::MAX` SV entries (GS ISGN SV_PrimitiveID/SV_GSInstanceID,
+///              OSGN SV_Depth) do not OOM `VmState::new`/`gs_in_regs` and are rejected as SO targets
+/// - Finding 6: `PendingIndirectStat::IndexedStrip` on a short (<16B) IB does not read padded zeros
+/// - Finding 8.2: `SV_PrimitiveID` resets to 0 on every instanced draw iteration
+/// - Finding 8.3: SO trailing stride padding (`stride > packed_payload_bytes`) preserves existing bytes
+/// - Finding 8.4: `CreateGeometryShaderWithStreamOutput` rejects DXBC missing SHEX/SHDR/DXIL
+/// - Finding 8.5: 1-byte (`R8_UINT`) & 2-byte (`R16_UINT`) formats use exact sizes in `APPEND_ALIGNED_ELEMENT` and typed buffer SRVs
+#[test]
+fn stream_output_and_pipeline_stats_edge_case_regressions() {
+    if d3d12_metal::metal::device().is_none() {
+        return;
+    }
+    unsafe {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(), driver_type::HARDWARE, std::ptr::null_mut(), 0,
+                std::ptr::null(), 0, D3D11_SDK_VERSION, &mut dev, std::ptr::null_mut(), &mut ctx,
+            ),
+            S_OK
+        );
+
+        let create_buf: unsafe extern "win64" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 3));
+        let create_srv: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const D3D11_SHADER_RESOURCE_VIEW_DESC, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 7));
+        let create_il: unsafe extern "win64" fn(*mut c_void, *const D3D11_INPUT_ELEMENT_DESC, u32, *const c_void, usize, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 11));
+        let create_vs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 12));
+        let create_gs_so: unsafe extern "win64" fn(
+            *mut c_void, *const c_void, usize, *const D3D11_SO_DECLARATION_ENTRY, u32, *const u32, u32, u32,
+            *mut c_void, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 14));
+        let create_query: unsafe extern "win64" fn(*mut c_void, *const D3D11_QUERY_DESC, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 24));
+
+        let vs_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) = std::mem::transmute(vtbl_slot(ctx, 11));
+        let draw_indexed: unsafe extern "win64" fn(*mut c_void, u32, u32, i32) = std::mem::transmute(vtbl_slot(ctx, 12));
+        let draw_fn: unsafe extern "win64" fn(*mut c_void, u32, u32) = std::mem::transmute(vtbl_slot(ctx, 13));
+        let map_fn: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE) -> HRESULT =
+            std::mem::transmute(vtbl_slot(ctx, 14));
+        let unmap_fn: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(vtbl_slot(ctx, 15));
+        let ia_set_il: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 17));
+        let ia_set_vbs: unsafe extern "win64" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32) =
+            std::mem::transmute(vtbl_slot(ctx, 18));
+        let ia_set_ib: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32) = std::mem::transmute(vtbl_slot(ctx, 19));
+        let draw_inst: unsafe extern "win64" fn(*mut c_void, u32, u32, u32, u32) = std::mem::transmute(vtbl_slot(ctx, 21));
+        let gs_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) = std::mem::transmute(vtbl_slot(ctx, 23));
+        let ia_set_topo: unsafe extern "win64" fn(*mut c_void, u32) = std::mem::transmute(vtbl_slot(ctx, 24));
+        let vs_set_srvs: unsafe extern "win64" fn(*mut c_void, u32, u32, *const *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 25));
+        let begin_q: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 27));
+        let end_q: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 28));
+        let get_data: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> HRESULT =
+            std::mem::transmute(vtbl_slot(ctx, 29));
+        let so_set_targets: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, *const u32) = std::mem::transmute(vtbl_slot(ctx, 37));
+        let copy_res: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 47));
+
+        let pos4_decl = D3D11_SO_DECLARATION_ENTRY {
+            Stream: 0, SemanticName: b"SV_Position\0".as_ptr(), SemanticIndex: 0,
+            StartComponent: 0, ComponentCount: 4, OutputSlot: 0,
+        };
+
+        // ------------------------------------------------------------------
+        // Finding 8.4: DXBC lacking SHEX/SHDR/DXIL MUST be rejected with E_INVALIDARG!
+        // ------------------------------------------------------------------
+        let pos_osgn = build_sig_chunk(false, &[(0, "SV_Position", 0, 1, 0, 0x0f, 0x00)]);
+        let no_prog_dxbc = dxil_metal::dxbc::build_container(&[(*b"OSGN", &pos_osgn)]);
+        let mut bad_gs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_gs_so(
+                dev, no_prog_dxbc.as_ptr() as *const c_void, no_prog_dxbc.len(),
+                &pos4_decl, 1, std::ptr::null(), 0, D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(), &mut bad_gs,
+            ),
+            E_INVALIDARG
+        );
+
+        // ------------------------------------------------------------------
+        // Finding 1 + 8.2 + 8.3:
+        // - GS ISGN has SV_PrimitiveID & SV_GSInstanceID at register = u32::MAX (real FXC encoding!)
+        // - GS OSGN has SV_Position at reg 0 AND SV_Depth at register = u32::MAX
+        // - Targeting SV_Depth in SO returns E_INVALIDARG (cannot collide with gap sentinel)
+        // - Executing GS across DrawInstanced(2, 2, 0, 0) does NOT OOM, outputs SV_PrimitiveID = [0, 1, 0, 1]
+        //   (resetting per instance!), AND stride = 24 (> 16B payload) preserves trailing 0xDEAD_BEEF padding!
+        // ------------------------------------------------------------------
+        let gs_isgn_sv = build_sig_chunk(false, &[
+            (0, "SV_Position", 0, 1, 0, 0x0f, 0x0f),
+            (0, "SV_PrimitiveID", 0, 7, u32::MAX, 0x01, 0x01),
+            (0, "SV_GSInstanceID", 0, 8, u32::MAX, 0x01, 0x01),
+        ]);
+        let gs_osgn_sv = build_sig_chunk(false, &[
+            (0, "SV_Position", 0, 1, 0, 0x0f, 0x00),
+            (0, "SV_Depth", 0, 0, u32::MAX, 0x01, 0x00),
+        ]);
+        #[rustfmt::skip]
+        let prim_gs_shex = build_shex(0x0002_0050, &[
+            0x0100_085d, // dcl_inputprimitive point
+            0x0100_085c, // dcl_outputtopology pointlist
+            0x0200_005e, 1, // dcl_maxout 1
+            0x0200_0068, 1, // dcl_temps 1
+            0x0400_005f, 0x0020_10f2, 1, 0, // dcl_input v[1][0].xyzw
+            0x0400_0067, 0x0010_20f2, 0, 1, // dcl_output_siv o0.xyzw, position
+            0x0600_0036, 0x0010_00f2, 0, 0x0020_1e46, 0, 0, // mov r0, v[0][0]
+            0x0400_0056, 0x0010_0022, 0, 0x0000_b001,       // utof r0.y, vPrim
+            0x0500_0036, 0x0010_20f2, 0, 0x0010_0e46, 0,    // mov o0, r0
+            0x0100_0013, // emit
+            0x0100_003e,
+        ]);
+        let prim_gs_bc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &gs_isgn_sv), (*b"OSGN", &gs_osgn_sv), (*b"SHEX", &prim_gs_shex),
+        ]);
+
+        // Reject SO entry targeting SV_Depth (register == u32::MAX)!
+        let depth_decl = D3D11_SO_DECLARATION_ENTRY {
+            Stream: 0, SemanticName: b"SV_Depth\0".as_ptr(), SemanticIndex: 0,
+            StartComponent: 0, ComponentCount: 1, OutputSlot: 0,
+        };
+        assert_eq!(
+            create_gs_so(
+                dev, prim_gs_bc.as_ptr() as *const c_void, prim_gs_bc.len(),
+                &depth_decl, 1, std::ptr::null(), 0, D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(), &mut bad_gs,
+            ),
+            E_INVALIDARG
+        );
+
+        // Stride = 24B (> 16B SV_Position payload), NO explicit NULL gap entry -> trailing 8B must be preserved!
+        let stride24 = 24u32;
+        let mut prim_gs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_gs_so(
+                dev, prim_gs_bc.as_ptr() as *const c_void, prim_gs_bc.len(),
+                &pos4_decl, 1, &stride24, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(), &mut prim_gs,
+            ),
+            S_OK
+        );
+
+        let vs_pass_bc = sm5_vs_passthrough();
+        let mut vs_pass: *mut c_void = std::ptr::null_mut();
+        let mut il_pos: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_vs(dev, vs_pass_bc.as_ptr() as *const c_void, vs_pass_bc.len(), std::ptr::null_mut(), &mut vs_pass), S_OK);
+        let ie_pos = D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: b"POSITION\0".as_ptr(), SemanticIndex: 0, Format: 2, InputSlot: 0,
+            AlignedByteOffset: 0, InputSlotClass: 0, InstanceDataStepRate: 0,
+        };
+        assert_eq!(create_il(dev, &ie_pos, 1, vs_pass_bc.as_ptr() as *const c_void, vs_pass_bc.len(), &mut il_pos), S_OK);
+
+        let pts: [[f32; 4]; 2] = [[11.0, 0.0, 0.0, 1.0], [22.0, 0.0, 0.0, 1.0]];
+        let vb_d = D3D11_BUFFER_DESC { ByteWidth: 32, Usage: usage::DEFAULT, BindFlags: bind_flag::VERTEX_BUFFER, ..Default::default() };
+        let vb_i = D3D11_SUBRESOURCE_DATA { pSysMem: pts.as_ptr() as *const c_void, SysMemPitch: 32, SysMemSlicePitch: 32 };
+        let pad_seed = [0xDEAD_BEEFu32; 32];
+        let so_d = D3D11_BUFFER_DESC { ByteWidth: 128, Usage: usage::DEFAULT, BindFlags: bind_flag::STREAM_OUTPUT, ..Default::default() };
+        let so_i = D3D11_SUBRESOURCE_DATA { pSysMem: pad_seed.as_ptr() as *const c_void, SysMemPitch: 128, SysMemSlicePitch: 128 };
+        let stg_d = D3D11_BUFFER_DESC { ByteWidth: 128, Usage: usage::STAGING, BindFlags: 0, CPUAccessFlags: cpu_access::READ, ..Default::default() };
+        let (mut vb, mut so_buf, mut stg) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(create_buf(dev, &vb_d, &vb_i, &mut vb), S_OK);
+        assert_eq!(create_buf(dev, &so_d, &so_i, &mut so_buf), S_OK);
+        assert_eq!(create_buf(dev, &stg_d, std::ptr::null(), &mut stg), S_OK);
+
+        let stride16 = 16u32;
+        let zero = 0u32;
+        ia_set_il(ctx, il_pos);
+        ia_set_vbs(ctx, 0, 1, &vb, &stride16, &zero);
+        ia_set_topo(ctx, topology::POINTLIST);
+        vs_set(ctx, vs_pass, std::ptr::null(), 0);
+        gs_set(ctx, prim_gs, std::ptr::null(), 0);
+        so_set_targets(ctx, 1, &so_buf, &zero);
+        draw_inst(ctx, 2, 2, 0, 0);
+
+        copy_res(ctx, stg, so_buf);
+        let mut m = D3D11_MAPPED_SUBRESOURCE { pData: std::ptr::null_mut(), RowPitch: 0, DepthPitch: 0 };
+        assert_eq!(map_fn(ctx, stg, 0, map_type::READ, 0, &mut m), S_OK);
+        let mut w_out = [0u32; 24];
+        std::ptr::copy_nonoverlapping(m.pData as *const u8, w_out.as_mut_ptr() as *mut u8, 96);
+        unmap_fn(ctx, stg, 0);
+        // 4 emitted records (6 dwords each): inst0=(p0->prim0, p1->prim1), inst1=(p0->prim0, p1->prim1)!
+        let expected_prim_ids = [0.0f32, 1.0, 0.0, 1.0];
+        for (rec, &exp_pid) in expected_prim_ids.iter().enumerate() {
+            let b = rec * 6;
+            assert_eq!(f32::from_bits(w_out[b + 1]), exp_pid, "SV_PrimitiveID must reset per instance (rec {rec})");
+            assert_eq!(w_out[b + 4], 0xDEAD_BEEF, "trailing stride pad dword 4 must be preserved");
+            assert_eq!(w_out[b + 5], 0xDEAD_BEEF, "trailing stride pad dword 5 must be preserved");
+        }
+
+        // ------------------------------------------------------------------
+        // Finding 6: IndexedStrip with short IB (6 bytes < 16B READBACK pad) & count=6
+        //            must ONLY scan the 6 real bytes (3 verts, 1 tri), NOT zero-padded bytes 6..16!
+        // ------------------------------------------------------------------
+        let short_ib_data: [u16; 3] = [0, 1, 2];
+        let short_ib_d = D3D11_BUFFER_DESC { ByteWidth: 6, Usage: usage::DEFAULT, BindFlags: bind_flag::INDEX_BUFFER, ..Default::default() };
+        let short_ib_i = D3D11_SUBRESOURCE_DATA { pSysMem: short_ib_data.as_ptr() as *const c_void, SysMemPitch: 6, SysMemSlicePitch: 6 };
+        let mut short_ib: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_buf(dev, &short_ib_d, &short_ib_i, &mut short_ib), S_OK);
+        let mut pass_gs_so: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_gs_so(
+                dev, vs_pass_bc.as_ptr() as *const c_void, vs_pass_bc.len(),
+                &pos4_decl, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(), &mut pass_gs_so,
+            ),
+            S_OK
+        );
+        let mut q_pipe: *mut c_void = std::ptr::null_mut();
+        let qd_pipe = D3D11_QUERY_DESC { Query: query_kind::PIPELINE_STATISTICS, MiscFlags: 0 };
+        assert_eq!(create_query(dev, &qd_pipe, &mut q_pipe), S_OK);
+
+        ia_set_ib(ctx, short_ib, 57, 0);
+        ia_set_topo(ctx, topology::TRIANGLESTRIP);
+        gs_set(ctx, pass_gs_so, std::ptr::null(), 0);
+        so_set_targets(ctx, 1, &so_buf, &zero);
+        begin_q(ctx, q_pipe);
+        draw_indexed(ctx, 6, 0, 0); // requests 12B from 6B IB -> must clamp to 6B (3 indices = 1 tri)!
+        end_q(ctx, q_pipe);
+
+        let stat_sz = std::mem::size_of::<D3D11_QUERY_DATA_PIPELINE_STATISTICS>() as u32;
+        let mut pstats = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
+        assert_eq!(get_data(ctx, q_pipe, &mut pstats as *mut _ as *mut c_void, stat_sz, 0), S_OK);
+        assert_eq!(pstats.IAVertices, 3, "short 6B IB must not count padded bytes 6..16 as phantom 0u16 indices");
+        assert_eq!(pstats.IAPrimitives, 1);
+
+        // ------------------------------------------------------------------
+        // Finding 8.5: 1-byte (`R8_UINT=62`) and 2-byte (`R16_UINT=57`) formats in
+        //              APPEND_ALIGNED_ELEMENT InputLayout + typed `R8_UINT` buffer SRV `ld`!
+        // ------------------------------------------------------------------
+        #[rustfmt::skip]
+        let small_fmt_vs_shex = build_shex(0x0001_0050, &[
+            0x0200_0068, 2, // dcl_temps 2
+            0x0300_005f, 0x0010_1012, 0, // dcl_input v0.x (BYTE_A: R8_UINT)
+            0x0300_005f, 0x0010_1012, 1, // dcl_input v1.x (SHORT_B: R16_UINT)
+            0x0400_0067, 0x0010_20f2, 0, 1, // dcl_output_siv o0.xyzw, position
+            0x0500_0056, 0x0010_2012, 0, 0x0010_100a, 0, // utof o0.x, v0.x
+            0x0500_0056, 0x0010_2022, 0, 0x0010_100a, 1, // utof o0.y, v1.x
+            // Load element index 1 from typed R8_UINT buffer SRV t0!
+            0x0800_0036, 0x0010_00f2, 0, 0x0000_4002, 1, 0, 0, 0, // mov r0, l(1,0,0,0)
+            0x0700_002d, 0x0010_00f2, 1, 0x0010_0e46, 0, 0x0010_7e46, 0, // ld r1, r0, t0
+            0x0500_0056, 0x0010_2042, 0, 0x0010_000a, 1, // utof o0.z, r1.x
+            0x0500_0036, 0x0010_2082, 0, 0x0000_4001, 0x3f80_0000, // mov o0.w, l(1.0)
+            0x0100_003e,
+        ]);
+        let sf_isgn = build_sig_chunk(false, &[
+            (0, "TEXCOORD", 0, 0, 0, 0x1, 0x1),
+            (0, "TEXCOORD", 1, 0, 1, 0x1, 0x1),
+        ]);
+        let sf_vs_bc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &sf_isgn), (*b"OSGN", &pos_osgn), (*b"SHEX", &small_fmt_vs_shex),
+        ]);
+        let mut sf_vs: *mut c_void = std::ptr::null_mut();
+        let mut sf_il: *mut c_void = std::ptr::null_mut();
+        let mut sf_gs_so: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_vs(dev, sf_vs_bc.as_ptr() as *const c_void, sf_vs_bc.len(), std::ptr::null_mut(), &mut sf_vs), S_OK);
+        // Pack R8_UINT (offset 0, 1 byte) + R16_UINT (APPEND_ALIGNED_ELEMENT -> offset 1, 2 bytes)!
+        let sf_ies = [
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: b"TEXCOORD\0".as_ptr(), SemanticIndex: 0, Format: 62, // R8_UINT
+                InputSlot: 0, AlignedByteOffset: 0, InputSlotClass: 0, InstanceDataStepRate: 0,
+            },
+            D3D11_INPUT_ELEMENT_DESC {
+                SemanticName: b"TEXCOORD\0".as_ptr(), SemanticIndex: 1, Format: 57, // R16_UINT
+                InputSlot: 0, AlignedByteOffset: u32::MAX, InputSlotClass: 0, InstanceDataStepRate: 0,
+            },
+        ];
+        assert_eq!(create_il(dev, sf_ies.as_ptr(), 2, sf_vs_bc.as_ptr() as *const c_void, sf_vs_bc.len(), &mut sf_il), S_OK);
+        assert_eq!(
+            create_gs_so(
+                dev, sf_vs_bc.as_ptr() as *const c_void, sf_vs_bc.len(),
+                &pos4_decl, 1, &stride16, 1, D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(), &mut sf_gs_so,
+            ),
+            S_OK
+        );
+
+        // Packed 4B vertex: byte 0 = 42u8, bytes 1..3 = 1000u16 LE (0x03E8 -> [0xE8, 0x03]), byte 3 = 0.
+        let packed_vb: [u8; 4] = [42, 0xE8, 0x03, 0];
+        let pvb_d = D3D11_BUFFER_DESC { ByteWidth: 4, Usage: usage::DEFAULT, BindFlags: bind_flag::VERTEX_BUFFER, ..Default::default() };
+        let pvb_i = D3D11_SUBRESOURCE_DATA { pSysMem: packed_vb.as_ptr() as *const c_void, SysMemPitch: 4, SysMemSlicePitch: 4 };
+        // Typed R8_UINT SRV buffer: [7u8, 99u8, 123u8, 200u8] -> index 1 MUST decode 99 (NOT byte 4 = 0!).
+        let srv_bytes: [u8; 4] = [7, 99, 123, 200];
+        let sbuf_d = D3D11_BUFFER_DESC { ByteWidth: 4, Usage: usage::DEFAULT, BindFlags: bind_flag::SHADER_RESOURCE, ..Default::default() };
+        let sbuf_i = D3D11_SUBRESOURCE_DATA { pSysMem: srv_bytes.as_ptr() as *const c_void, SysMemPitch: 4, SysMemSlicePitch: 4 };
+        let (mut pvb, mut sbuf, mut srv_r8) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(create_buf(dev, &pvb_d, &pvb_i, &mut pvb), S_OK);
+        assert_eq!(create_buf(dev, &sbuf_d, &sbuf_i, &mut sbuf), S_OK);
+        let srv_d = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: 62, // R8_UINT
+            ViewDimension: srv_dim::BUFFER,
+            u: [0, 4, 0, 0], // FirstElement=0, NumElements=4
+        };
+        assert_eq!(create_srv(dev, sbuf, &srv_d, &mut srv_r8), S_OK);
+
+        let stride4 = 4u32;
+        ia_set_il(ctx, sf_il);
+        ia_set_vbs(ctx, 0, 1, &pvb, &stride4, &zero);
+        ia_set_topo(ctx, topology::POINTLIST);
+        vs_set(ctx, sf_vs, std::ptr::null(), 0);
+        vs_set_srvs(ctx, 0, 1, &srv_r8);
+        gs_set(ctx, sf_gs_so, std::ptr::null(), 0);
+        so_set_targets(ctx, 1, &so_buf, &zero);
+        draw_fn(ctx, 1, 0);
+
+        copy_res(ctx, stg, so_buf);
+        assert_eq!(map_fn(ctx, stg, 0, map_type::READ, 0, &mut m), S_OK);
+        let sf_out = std::ptr::read_unaligned(m.pData as *const [f32; 4]);
+        unmap_fn(ctx, stg, 0);
+        assert_eq!(sf_out, [42.0, 1000.0, 99.0, 1.0], "1-byte R8_UINT & 2-byte R16_UINT must not inflate to 4B");
+
+        com_release(srv_r8);
+        com_release(sbuf);
+        com_release(pvb);
+        com_release(sf_gs_so);
+        com_release(sf_il);
+        com_release(sf_vs);
+        com_release(q_pipe);
+        com_release(pass_gs_so);
+        com_release(short_ib);
+        com_release(stg);
+        com_release(so_buf);
+        com_release(vb);
+        com_release(il_pos);
+        com_release(vs_pass);
+        com_release(prim_gs);
+        com_release(ctx);
+        com_release(dev);
+    }
+}
