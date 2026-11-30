@@ -1522,6 +1522,31 @@ pub fn native_raw_mouse(dx: f64, dy: f64) {
     }
 }
 
+/// Deliver NSEvent raw mouse motion (`WM_INPUT`) and low-level mouse hooks
+/// without emitting legacy `WM_MOUSEMOVE` or overwriting the cached cursor
+/// position (used over pillarbox/letterbox black bars when no capture or
+/// button drag is active).
+pub fn native_raw_mouse_move(screen: POINT, dx: f64, dy: f64) {
+    let time = tick_ms();
+    record_last_input(time);
+    let ll_checked = if super::misc::can_invoke_guest_hooks_on_this_thread() {
+        if dispatch_mouse_ll_hook(wm::MOUSEMOVE, screen, 0, time) {
+            return;
+        }
+        true
+    } else {
+        false
+    };
+    if nsevent_raw_active(time) {
+        if let Some((x, y)) = accumulate(&RAW_ACC, dx, dy) {
+            raw_mouse(x, y, 0, 0);
+        }
+    }
+    if !ll_checked {
+        defer_mouse_ll_hook(0, wm::MOUSEMOVE, screen, 0, time);
+    }
+}
+
 pub fn native_mouse(ev: NativeMouse) {
     match ev {
         NativeMouse::Move { hwnd, client, screen, dx, dy } => {
@@ -4016,6 +4041,28 @@ mod tests {
             let got = GetRawInputData(m.lparam as usize, RID_INPUT, buf.as_mut_ptr(), &mut sz, HEADER_SIZE as u32);
             assert!(got >= (HEADER_SIZE + 8) as u32);
             assert_eq!(u16::from_le_bytes([buf[HEADER_SIZE + 4], buf[HEADER_SIZE + 5]]), 0x2, "RI_MOUSE_LEFT_BUTTON_UP");
+
+            // 7. Hovering over pillarbox/letterbox black bars without capture or button drag
+            //    must still deliver NSEvent raw mouse motion (`WM_INPUT`) without synthesizing
+            //    legacy `WM_MOUSEMOVE` or clobbering the cached viewport cursor position.
+            let prev_gc_last = GC_RAW_LAST.swap(0, Ordering::AcqRel);
+            *RAW_ACC.lock().unwrap() = (0.0, 0.0);
+            let dev_raw = RAWINPUTDEVICE { usage_page: 1, usage: 2, flags: 0, target: h };
+            assert_eq!(RegisterRawInputDevices(&dev_raw, 1, 16), TRUE);
+            drain(&mut m);
+            let saved_pos = POINT { x: 420, y: 310 };
+            super::cursor::set_cached_pos(saved_pos);
+            native_raw_mouse_move(POINT { x: 15, y: 310 }, 7.0, -4.0);
+            assert_eq!(super::cursor::cursor_pos(), saved_pos, "black-bar hover must not overwrite cached cursor pos");
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::MOUSEMOVE, wm::MOUSEMOVE, message::PM_REMOVE), FALSE);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::INPUT, wm::INPUT, message::PM_REMOVE), TRUE);
+            sz = buf.len() as u32;
+            let got = GetRawInputData(m.lparam as usize, RID_INPUT, buf.as_mut_ptr(), &mut sz, HEADER_SIZE as u32);
+            assert!(got >= (HEADER_SIZE + 20) as u32);
+            let rx = i32::from_le_bytes(buf[HEADER_SIZE + 12..HEADER_SIZE + 16].try_into().unwrap());
+            let ry = i32::from_le_bytes(buf[HEADER_SIZE + 16..HEADER_SIZE + 20].try_into().unwrap());
+            assert_eq!((rx, ry), (7, -4), "black-bar raw mouse motion must preserve deltas");
+            GC_RAW_LAST.store(prev_gc_last, Ordering::Release);
 
             assert_eq!(RegisterRawInputDevices(&dev_rem, 1, 16), TRUE);
             let _ = window::DestroyWindow(hwnd);

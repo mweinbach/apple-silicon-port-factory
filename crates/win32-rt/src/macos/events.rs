@@ -88,10 +88,14 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                             (hwnd, Some(clamped_client), clamped_screen)
                         };
                         input::native_mouse(NativeMouse::Move { hwnd: target, client, screen, dx, dy });
-                    } else if let Some(c) = crate::user32::cursor::clip_violation(clamped_screen)
-                        .or_else(|| crate::user32::cursor::clip_violation(display::cocoa_point_to_px(sx, sy)))
-                    {
-                        super::appkit::cursor_warp(c);
+                    } else {
+                        let raw_screen = display::cocoa_point_to_px(sx, sy);
+                        if let Some(c) = crate::user32::cursor::clip_violation(clamped_screen)
+                            .or_else(|| crate::user32::cursor::clip_violation(raw_screen))
+                        {
+                            super::appkit::cursor_warp(c);
+                        }
+                        input::native_raw_mouse_move(raw_screen, dx, dy);
                     }
                 }
                 LocatedMouse::Outside { screen, cocoa: (sx, sy) } => {
