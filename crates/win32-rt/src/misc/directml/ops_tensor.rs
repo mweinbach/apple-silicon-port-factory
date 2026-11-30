@@ -33,7 +33,7 @@ pub(super) fn resample_axis_weights(
     rounding_dir: u32,
     antialiased: bool,
 ) -> Vec<(usize, f64)> {
-    if in_size == 0 || scale == 0.0 {
+    if in_size == 0 || !scale.is_finite() || scale <= 0.0 {
         return Vec::new();
     }
     let sc = scale as f64;
@@ -54,17 +54,12 @@ pub(super) fn resample_axis_weights(
         let hi = (src + inv_sc).floor() as isize;
         let mut weights = Vec::new();
         let mut sum_w = 0.0f64;
-        for i in lo..=hi {
-            let clamped = i.clamp(0, max_i) as usize;
+        for i in lo.max(0)..=hi.min(max_i) {
             let dist = (src - i as f64).abs() * sc;
             let w = (1.0 - dist).max(0.0);
             if w > 0.0 {
                 sum_w += w;
-                if let Some(prev) = weights.iter_mut().find(|(idx, _)| *idx == clamped) {
-                    prev.1 += w;
-                } else {
-                    weights.push((clamped, w));
-                }
+                weights.push((i as usize, w));
             }
         }
         if sum_w > 0.0 {
@@ -75,8 +70,9 @@ pub(super) fn resample_axis_weights(
         }
     }
     let f = src.floor();
-    let i0 = (f as isize).clamp(0, max_i) as usize;
-    let i1 = (f as isize + 1).clamp(0, max_i) as usize;
+    let fi = f as isize;
+    let i0 = fi.clamp(0, max_i) as usize;
+    let i1 = fi.saturating_add(1).clamp(0, max_i) as usize;
     let t = (src - f).clamp(0.0, 1.0);
     if i0 == i1 {
         vec![(i0, 1.0)]

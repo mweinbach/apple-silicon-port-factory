@@ -1682,6 +1682,13 @@ impl OpSpec {
             }
             Ok(v)
         };
+        let read_resample_scales = |p: *const f32, n: usize| -> Result<Vec<f32>, HRESULT> {
+            let scales = read_f32_vec(p, n, 1.0)?;
+            if !scales.iter().all(|&s| s.is_finite() && s > 0.0) {
+                return Err(E_INVALIDARG);
+            }
+            Ok(scales)
+        };
         let read_axes = |p: *const u32, n: u32, rank: usize| -> Result<Vec<usize>, HRESULT> {
             if n == 0 || (n as usize) > rank || p.is_null() {
                 return Err(E_INVALIDARG);
@@ -1991,9 +1998,14 @@ impl OpSpec {
             }
             DML_OPERATOR_DYNAMIC_QUANTIZE_LINEAR => {
                 let d = rd(od.Desc as *const DML_DYNAMIC_QUANTIZE_LINEAR_OPERATOR_DESC);
+                let input = TensorDesc::parse(d.InputTensor)?;
+                let output = TensorDesc::parse(d.OutputTensor)?;
+                if output.sizes != input.sizes {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::DynamicQuantizeLinear {
-                    input: TensorDesc::parse(d.InputTensor)?,
-                    output: TensorDesc::parse(d.OutputTensor)?,
+                    input,
+                    output,
                     out_scale: TensorDesc::parse(d.OutputScaleTensor)?,
                     out_zp: TensorDesc::parse(d.OutputZeroPointTensor)?,
                 })
@@ -2709,7 +2721,7 @@ impl OpSpec {
                 if n != input.sizes.len() || n != output.sizes.len() {
                     return Err(E_INVALIDARG);
                 }
-                let scales = read_f32_vec(d.Scales, n, 1.0)?;
+                let scales = read_resample_scales(d.Scales, n)?;
                 let (in_off, out_off) = if d.InterpolationMode == DML_INTERPOLATION_MODE_LINEAR {
                     (vec![0.5; n], vec![-0.5; n])
                 } else {
@@ -2739,7 +2751,7 @@ impl OpSpec {
                     output,
                     interp_mode: d.InterpolationMode,
                     rounding_dir: DML_AXIS_DIRECTION_DECREASING,
-                    scales: read_f32_vec(d.Scales, n, 1.0)?,
+                    scales: read_resample_scales(d.Scales, n)?,
                     in_offsets: read_f32_vec(d.InputPixelOffsets, n, 0.5)?,
                     out_offsets: read_f32_vec(d.OutputPixelOffsets, n, -0.5)?,
                     antialiased: false,
@@ -2758,7 +2770,7 @@ impl OpSpec {
                     output,
                     interp_mode: d.InterpolationMode,
                     rounding_dir: d.RoundingDirection,
-                    scales: read_f32_vec(d.Scales, n, 1.0)?,
+                    scales: read_resample_scales(d.Scales, n)?,
                     in_offsets: read_f32_vec(d.InputPixelOffsets, n, 0.5)?,
                     out_offsets: read_f32_vec(d.OutputPixelOffsets, n, -0.5)?,
                     antialiased: false,
@@ -2777,7 +2789,7 @@ impl OpSpec {
                     output,
                     interp_mode: d.InterpolationMode,
                     rounding_dir: d.RoundingDirection,
-                    scales: read_f32_vec(d.Scales, n, 1.0)?,
+                    scales: read_resample_scales(d.Scales, n)?,
                     in_offsets: read_f32_vec(d.InputPixelOffsets, n, 0.5)?,
                     out_offsets: read_f32_vec(d.OutputPixelOffsets, n, -0.5)?,
                     antialiased: d.Antialiased != 0,
@@ -3127,7 +3139,7 @@ impl OpSpec {
             DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION1 => {
                 let d = rd(od.Desc as *const DML_MEAN_VARIANCE_NORMALIZATION1_OPERATOR_DESC);
                 let input = TensorDesc::parse(d.InputTensor)?;
-                let axes = if d.AxisCount > 0 && !d.Axes.is_null() {
+                let axes = if d.AxisCount > 0 {
                     read_axes(d.Axes, d.AxisCount, input.sizes.len())?
                 } else {
                     Vec::new()
@@ -3147,7 +3159,7 @@ impl OpSpec {
             DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION2 => {
                 let d = rd(od.Desc as *const DML_MEAN_VARIANCE_NORMALIZATION2_OPERATOR_DESC);
                 let input = TensorDesc::parse(d.InputTensor)?;
-                let axes = if d.AxisCount > 0 && !d.Axes.is_null() {
+                let axes = if d.AxisCount > 0 {
                     read_axes(d.Axes, d.AxisCount, input.sizes.len())?
                 } else {
                     Vec::new()
@@ -3550,7 +3562,7 @@ impl OpSpec {
                     out_grad,
                     interp_mode: d.InterpolationMode,
                     rounding_dir: DML_AXIS_DIRECTION_DECREASING,
-                    scales: read_f32_vec(d.Scales, n, 1.0)?,
+                    scales: read_resample_scales(d.Scales, n)?,
                     in_offsets: read_f32_vec(d.InputPixelOffsets, n, 0.5)?,
                     out_offsets: read_f32_vec(d.OutputPixelOffsets, n, -0.5)?,
                 })
@@ -3568,7 +3580,7 @@ impl OpSpec {
                     out_grad,
                     interp_mode: d.InterpolationMode,
                     rounding_dir: d.RoundingDirection,
-                    scales: read_f32_vec(d.Scales, n, 1.0)?,
+                    scales: read_resample_scales(d.Scales, n)?,
                     in_offsets: read_f32_vec(d.InputPixelOffsets, n, 0.5)?,
                     out_offsets: read_f32_vec(d.OutputPixelOffsets, n, -0.5)?,
                 })

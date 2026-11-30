@@ -2382,3 +2382,309 @@ fn review_round2_nd_clamp_oom_and_mha4d_layouts() {
         }
     }
 }
+
+#[test]
+fn review_round3_dql_resample_scales_and_mvn_null_axes() {
+    unsafe {
+        let s1 = [1u32];
+        let s4 = [4u32];
+        let s22 = [2u32, 2];
+        let s23 = [2u32, 3];
+        let s122 = [1u32, 2, 2];
+        let s14 = [1u32, 4];
+        let s12 = [1u32, 2];
+
+        let (bd_f1, mut td_f1) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1); td_f1.Desc = &bd_f1 as *const _ as *const c_void;
+        let (bd_u1, mut td_u1) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT8, &s1); td_u1.Desc = &bd_u1 as *const _ as *const c_void;
+        let (bd_f22, mut td_f22) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s22); td_f22.Desc = &bd_f22 as *const _ as *const c_void;
+        let (bd_u22, mut td_u22) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT8, &s22); td_u22.Desc = &bd_u22 as *const _ as *const c_void;
+        let (bd_u4, mut td_u4) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT8, &s4); td_u4.Desc = &bd_u4 as *const _ as *const c_void;
+        let (bd_u23, mut td_u23) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT8, &s23); td_u23.Desc = &bd_u23 as *const _ as *const c_void;
+        let (bd_u122, mut td_u122) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT8, &s122); td_u122.Desc = &bd_u122 as *const _ as *const c_void;
+        let (bd_f14, mut td_f14) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s14); td_f14.Desc = &bd_f14 as *const _ as *const c_void;
+        let (bd_f12, mut td_f12) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s12); td_f12.Desc = &bd_f12 as *const _ as *const c_void;
+
+        // 1) DynamicQuantizeLinear: mismatched output rank or sizes must fail with E_INVALIDARG
+        for bad_out in [&td_u4, &td_u23, &td_u122] {
+            let dql = DML_DYNAMIC_QUANTIZE_LINEAR_OPERATOR_DESC {
+                InputTensor: &td_f22,
+                OutputTensor: bad_out,
+                OutputScaleTensor: &td_f1,
+                OutputZeroPointTensor: &td_u1,
+            };
+            let desc = DML_OPERATOR_DESC {
+                Type: DML_OPERATOR_DYNAMIC_QUANTIZE_LINEAR,
+                _pad: 0,
+                Desc: &dql as *const _ as *const c_void,
+            };
+            assert_eq!(ops::OpSpec::parse(&desc).unwrap_err(), E_INVALIDARG);
+        }
+        let ok_dql = DML_DYNAMIC_QUANTIZE_LINEAR_OPERATOR_DESC {
+            InputTensor: &td_f22,
+            OutputTensor: &td_u22,
+            OutputScaleTensor: &td_f1,
+            OutputZeroPointTensor: &td_u1,
+        };
+        assert!(ops::OpSpec::parse(&DML_OPERATOR_DESC {
+            Type: DML_OPERATOR_DYNAMIC_QUANTIZE_LINEAR,
+            _pad: 0,
+            Desc: &ok_dql as *const _ as *const c_void,
+        })
+        .is_ok());
+
+        // 2a) Resample* / ResampleGrad*: non-positive or non-finite scales must return E_INVALIDARG
+        let ioff = [0.5f32, 0.5];
+        let ooff = [-0.5f32, -0.5];
+        for bad_s in [0.0f32, -0.0, f32::NAN, -1.0, f32::INFINITY, f32::NEG_INFINITY] {
+            let sc = [1.0f32, bad_s];
+            let r0 = DML_RESAMPLE_OPERATOR_DESC {
+                InputTensor: &td_f14,
+                OutputTensor: &td_f12,
+                InterpolationMode: DML_INTERPOLATION_MODE_LINEAR,
+                ScaleCount: 2,
+                Scales: sc.as_ptr(),
+            };
+            assert_eq!(
+                ops::OpSpec::parse(&DML_OPERATOR_DESC { Type: DML_OPERATOR_RESAMPLE, _pad: 0, Desc: &r0 as *const _ as *const c_void }).unwrap_err(),
+                E_INVALIDARG,
+                "RESAMPLE bad_s={bad_s:?}"
+            );
+
+            let r1 = DML_RESAMPLE1_OPERATOR_DESC {
+                InputTensor: &td_f14,
+                OutputTensor: &td_f12,
+                InterpolationMode: DML_INTERPOLATION_MODE_LINEAR,
+                DimensionCount: 2,
+                Scales: sc.as_ptr(),
+                InputPixelOffsets: ioff.as_ptr(),
+                OutputPixelOffsets: ooff.as_ptr(),
+            };
+            assert_eq!(
+                ops::OpSpec::parse(&DML_OPERATOR_DESC { Type: DML_OPERATOR_RESAMPLE1, _pad: 0, Desc: &r1 as *const _ as *const c_void }).unwrap_err(),
+                E_INVALIDARG,
+                "RESAMPLE1 bad_s={bad_s:?}"
+            );
+            assert_eq!(
+                ops::OpSpec::parse(&DML_OPERATOR_DESC { Type: DML_OPERATOR_RESAMPLE_GRAD, _pad: 0, Desc: &r1 as *const _ as *const c_void }).unwrap_err(),
+                E_INVALIDARG,
+                "RESAMPLE_GRAD bad_s={bad_s:?}"
+            );
+
+            let r2 = DML_RESAMPLE2_OPERATOR_DESC {
+                InputTensor: &td_f14,
+                OutputTensor: &td_f12,
+                InterpolationMode: DML_INTERPOLATION_MODE_LINEAR,
+                RoundingDirection: DML_AXIS_DIRECTION_DECREASING,
+                DimensionCount: 2,
+                _pad0: 0,
+                Scales: sc.as_ptr(),
+                InputPixelOffsets: ioff.as_ptr(),
+                OutputPixelOffsets: ooff.as_ptr(),
+            };
+            assert_eq!(
+                ops::OpSpec::parse(&DML_OPERATOR_DESC { Type: DML_OPERATOR_RESAMPLE2, _pad: 0, Desc: &r2 as *const _ as *const c_void }).unwrap_err(),
+                E_INVALIDARG,
+                "RESAMPLE2 bad_s={bad_s:?}"
+            );
+            assert_eq!(
+                ops::OpSpec::parse(&DML_OPERATOR_DESC { Type: DML_OPERATOR_RESAMPLE_GRAD1, _pad: 0, Desc: &r2 as *const _ as *const c_void }).unwrap_err(),
+                E_INVALIDARG,
+                "RESAMPLE_GRAD1 bad_s={bad_s:?}"
+            );
+
+            let r3 = DML_RESAMPLE3_OPERATOR_DESC {
+                InputTensor: &td_f14,
+                OutputTensor: &td_f12,
+                InterpolationMode: DML_INTERPOLATION_MODE_LINEAR,
+                RoundingDirection: DML_AXIS_DIRECTION_DECREASING,
+                DimensionCount: 2,
+                _pad0: 0,
+                Scales: sc.as_ptr(),
+                InputPixelOffsets: ioff.as_ptr(),
+                OutputPixelOffsets: ooff.as_ptr(),
+                Antialiased: TRUE,
+                _pad1: 0,
+            };
+            assert_eq!(
+                ops::OpSpec::parse(&DML_OPERATOR_DESC { Type: DML_OPERATOR_RESAMPLE3, _pad: 0, Desc: &r3 as *const _ as *const c_void }).unwrap_err(),
+                E_INVALIDARG,
+                "RESAMPLE3 bad_s={bad_s:?}"
+            );
+        }
+
+        // 2b) Tiny positive antialiased scale (1e-20f32) completes instantly without hanging or overflowing
+        for tiny_scale in [1e-20f32, f32::MIN_POSITIVE] {
+            for out_coord in 0..4 {
+                let w = ops_tensor::resample_axis_weights(
+                    out_coord,
+                    4,
+                    tiny_scale,
+                    0.5,
+                    -0.5,
+                    DML_INTERPOLATION_MODE_LINEAR,
+                    DML_AXIS_DIRECTION_DECREASING,
+                    true,
+                );
+                assert!(!w.is_empty() && w.len() <= 4, "tiny_scale={tiny_scale} out_coord={out_coord} w={w:?}");
+                let sum: f64 = w.iter().map(|&(idx, wt)| {
+                    assert!(idx < 4);
+                    assert!(wt.is_finite() && wt >= 0.0);
+                    wt
+                }).sum();
+                assert!((sum - 1.0).abs() < 1e-6, "sum={sum}");
+            }
+        }
+
+        // 3) MeanVarianceNormalization1 & 2: AxisCount > 0 with Axes == NULL must return E_INVALIDARG
+        let mvn1_bad = DML_MEAN_VARIANCE_NORMALIZATION1_OPERATOR_DESC {
+            InputTensor: &td_f22,
+            ScaleTensor: std::ptr::null(),
+            BiasTensor: std::ptr::null(),
+            OutputTensor: &td_f22,
+            AxisCount: 1,
+            _pad0: 0,
+            Axes: std::ptr::null(),
+            NormalizeVariance: TRUE,
+            Epsilon: 1e-5,
+            FusedActivation: std::ptr::null(),
+        };
+        assert_eq!(
+            ops::OpSpec::parse(&DML_OPERATOR_DESC {
+                Type: DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION1,
+                _pad: 0,
+                Desc: &mvn1_bad as *const _ as *const c_void,
+            })
+            .unwrap_err(),
+            E_INVALIDARG
+        );
+        let mvn1_empty = DML_MEAN_VARIANCE_NORMALIZATION1_OPERATOR_DESC { AxisCount: 0, ..mvn1_bad };
+        assert!(ops::OpSpec::parse(&DML_OPERATOR_DESC {
+            Type: DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION1,
+            _pad: 0,
+            Desc: &mvn1_empty as *const _ as *const c_void,
+        })
+        .is_ok());
+
+        let mvn2_bad = DML_MEAN_VARIANCE_NORMALIZATION2_OPERATOR_DESC {
+            InputTensor: &td_f22,
+            ScaleTensor: std::ptr::null(),
+            BiasTensor: std::ptr::null(),
+            OutputTensor: &td_f22,
+            AxisCount: 1,
+            _pad0: 0,
+            Axes: std::ptr::null(),
+            UseMean: TRUE,
+            UseVariance: TRUE,
+            Epsilon: 1e-5,
+            _pad1: 0,
+            FusedActivation: std::ptr::null(),
+        };
+        assert_eq!(
+            ops::OpSpec::parse(&DML_OPERATOR_DESC {
+                Type: DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION2,
+                _pad: 0,
+                Desc: &mvn2_bad as *const _ as *const c_void,
+            })
+            .unwrap_err(),
+            E_INVALIDARG
+        );
+        let mvn2_empty = DML_MEAN_VARIANCE_NORMALIZATION2_OPERATOR_DESC { AxisCount: 0, ..mvn2_bad };
+        assert!(ops::OpSpec::parse(&DML_OPERATOR_DESC {
+            Type: DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION2,
+            _pad: 0,
+            Desc: &mvn2_empty as *const _ as *const c_void,
+        })
+        .is_ok());
+
+        // End-to-end COM CreateOperator & RecordDispatch verification (when Metal device is available)
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        let (d3d_dev, dml_dev) = make_dml_pair(DML_FEATURE_LEVEL_6_4);
+        let b0 = make_d3d12_buffer(d3d_dev, 256, heap_type::UPLOAD);
+        let o0 = make_d3d12_buffer(d3d_dev, 256, heap_type::READBACK);
+        let create_op: unsafe extern "win64" fn(*mut c_void, *const DML_OPERATOR_DESC, *const Guid, *mut *mut c_void) -> HRESULT = vslot(dml_dev, 8);
+        let mut bad_op = std::ptr::null_mut();
+
+        // DQL mismatched output via CreateOperator
+        let dql_bad = DML_DYNAMIC_QUANTIZE_LINEAR_OPERATOR_DESC {
+            InputTensor: &td_f22,
+            OutputTensor: &td_u23,
+            OutputScaleTensor: &td_f1,
+            OutputZeroPointTensor: &td_u1,
+        };
+        assert_eq!(
+            create_op(
+                dml_dev,
+                &DML_OPERATOR_DESC { Type: DML_OPERATOR_DYNAMIC_QUANTIZE_LINEAR, _pad: 0, Desc: &dql_bad as *const _ as *const c_void },
+                &IID_IDMLOperator,
+                &mut bad_op,
+            ),
+            E_INVALIDARG
+        );
+
+        // MVN1 & MVN2 AxisCount > 0 with NULL Axes via CreateOperator
+        assert_eq!(
+            create_op(
+                dml_dev,
+                &DML_OPERATOR_DESC { Type: DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION1, _pad: 0, Desc: &mvn1_bad as *const _ as *const c_void },
+                &IID_IDMLOperator,
+                &mut bad_op,
+            ),
+            E_INVALIDARG
+        );
+        assert_eq!(
+            create_op(
+                dml_dev,
+                &DML_OPERATOR_DESC { Type: DML_OPERATOR_MEAN_VARIANCE_NORMALIZATION2, _pad: 0, Desc: &mvn2_bad as *const _ as *const c_void },
+                &IID_IDMLOperator,
+                &mut bad_op,
+            ),
+            E_INVALIDARG
+        );
+
+        // Resample3 invalid scale via CreateOperator + tiny antialiased scale 1e-20f32 full dispatch
+        let bad_sc = [1.0f32, 0.0];
+        let r3_bad = DML_RESAMPLE3_OPERATOR_DESC {
+            InputTensor: &td_f14,
+            OutputTensor: &td_f12,
+            InterpolationMode: DML_INTERPOLATION_MODE_LINEAR,
+            RoundingDirection: DML_AXIS_DIRECTION_DECREASING,
+            DimensionCount: 2,
+            _pad0: 0,
+            Scales: bad_sc.as_ptr(),
+            InputPixelOffsets: ioff.as_ptr(),
+            OutputPixelOffsets: ooff.as_ptr(),
+            Antialiased: TRUE,
+            _pad1: 0,
+        };
+        assert_eq!(
+            create_op(
+                dml_dev,
+                &DML_OPERATOR_DESC { Type: DML_OPERATOR_RESAMPLE3, _pad: 0, Desc: &r3_bad as *const _ as *const c_void },
+                &IID_IDMLOperator,
+                &mut bad_op,
+            ),
+            E_INVALIDARG
+        );
+
+        let tiny_sc = [1.0f32, 1e-20f32];
+        let r3_tiny = DML_RESAMPLE3_OPERATOR_DESC { Scales: tiny_sc.as_ptr(), ..r3_bad };
+        write_f32_buf(b0, &[1.0, 2.0, 3.0, 4.0]);
+        dispatch_compiled(
+            dml_dev,
+            &DML_OPERATOR_DESC { Type: DML_OPERATOR_RESAMPLE3, _pad: 0, Desc: &r3_tiny as *const _ as *const c_void },
+            &[b0],
+            &[16],
+            &[o0],
+            &[8],
+        );
+        let rv = read_f32_buf(o0, 2);
+        assert!(rv.iter().all(|v| v.is_finite()), "rv={rv:?}");
+        assert!((rv[0] - 2.5).abs() < 1e-4 && (rv[1] - 4.0).abs() < 1e-4, "rv={rv:?}");
+
+        for p in [b0, o0, dml_dev, d3d_dev] {
+            com_release(p);
+        }
+    }
+}
