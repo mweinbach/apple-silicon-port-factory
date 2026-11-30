@@ -176,66 +176,51 @@ pub fn build_display_modes(
     // 2. Ensure the active native mode is always present.
     push_unique_mode(&mut out, active_mode);
 
-    // 3. Collect the monitor's real refresh rates (>= 50 Hz at native size, plus active_refresh).
-    //    Never fabricate 120/240 Hz on a 60 Hz display.
-    let mut real_rates: Vec<(u32, u32)> = Vec::new();
-    let push_rate = |rates: &mut Vec<(u32, u32)>, rnum: u32, rden: u32| {
-        if rnum == 0 || rden == 0 {
-            return;
+    // 3. When CoreGraphics supplied real hardware modes, return ONLY those
+    //    real modes (plus the active mode above) — never fabricate unlisted
+    //    resolutions or refresh rates. Only fall back to standard fitting
+    //    resolutions (at the monitor's exact active refresh rate) when
+    //    `native_modes` is empty (headless / synthetic test displays).
+    if native_modes.is_empty() {
+        let mut fallback_sizes: Vec<(u32, u32)> = vec![
+            (1280, 720),
+            (1600, 900),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (1280, 800),
+            (1440, 900),
+            (1680, 1050),
+            (1920, 1200),
+            (2560, 1600),
+        ];
+        let aspect = nw as f64 / nh as f64;
+        if aspect >= 2.0 {
+            fallback_sizes.extend_from_slice(&[
+                (2560, 1080),
+                (3440, 1440),
+                (3840, 1600),
+                (3840, 1620),
+                (5120, 2160),
+            ]);
         }
-        let hz = rnum as f64 / rden as f64;
-        if !rates.iter().any(|&(a, b)| ((a as f64 / b as f64) - hz).abs() < 0.05) {
-            rates.push((rnum, rden));
+        if aspect >= 3.0 {
+            fallback_sizes.extend_from_slice(&[(3840, 1080), (5120, 1440), (7680, 2160)]);
         }
-    };
-    for m in &out {
-        if m.width == nw && m.height == nh && m.refresh_hz_f64() >= 50.0 {
-            push_rate(&mut real_rates, m.refresh_num, m.refresh_den);
+        if scale_factor.is_finite() && scale_factor > 1.05 {
+            let lw = (nw as f64 / scale_factor).round() as u32;
+            let lh = (nh as f64 / scale_factor).round() as u32;
+            if lw >= 640 && lh >= 480 && lw <= nw && lh <= nh {
+                fallback_sizes.push((lw, lh));
+            }
         }
-    }
-    push_rate(&mut real_rates, active_num, active_den);
+        fallback_sizes.push((nw, nh));
 
-    // 4. Supplement standard desktop/ultrawide sizes that fit inside (nw, nh).
-    let mut extra_sizes: Vec<(u32, u32)> = vec![
-        (1280, 720),
-        (1600, 900),
-        (1920, 1080),
-        (2560, 1440),
-        (3840, 2160),
-        (1280, 800),
-        (1440, 900),
-        (1680, 1050),
-        (1920, 1200),
-        (2560, 1600),
-    ];
-    let aspect = nw as f64 / nh as f64;
-    if aspect >= 2.0 {
-        extra_sizes.extend_from_slice(&[
-            (2560, 1080),
-            (3440, 1440),
-            (3840, 1600),
-            (3840, 1620),
-            (5120, 2160),
-        ]);
-    }
-    if aspect >= 3.0 {
-        extra_sizes.extend_from_slice(&[(3840, 1080), (5120, 1440), (7680, 2160)]);
-    }
-    if scale_factor.is_finite() && scale_factor > 1.05 {
-        let lw = (nw as f64 / scale_factor).round() as u32;
-        let lh = (nh as f64 / scale_factor).round() as u32;
-        if lw >= 640 && lh >= 480 && lw <= nw && lh <= nh {
-            extra_sizes.push((lw, lh));
-        }
-    }
-    extra_sizes.push((nw, nh));
-
-    for (w, h) in extra_sizes {
-        if w <= nw && h <= nh {
-            for &(rnum, rden) in &real_rates {
+        for (w, h) in fallback_sizes {
+            if w <= nw && h <= nh {
                 push_unique_mode(
                     &mut out,
-                    DisplayMode { width: w, height: h, refresh_num: rnum, refresh_den: rden },
+                    DisplayMode { width: w, height: h, refresh_num: active_num, refresh_den: active_den },
                 );
             }
         }
@@ -1074,8 +1059,11 @@ mod tests {
         assert!(m1080.iter().all(|m| m.refresh_hz_rounded() == 60));
         assert!(!m1080.iter().any(|m| m.width > 1920 || m.height > 1080));
 
-        // 2. 3440x1440 @ 175 Hz ultrawide with real CG rates [59.94, 60, 120, 175].
+        // 2. 3440x1440 @ 175 Hz ultrawide with real CG modes: must expose ONLY the real
+        //    CG modes (filtered to <= native) and NEVER fabricate unlisted sizes or refresh rates.
         let cg_uw = vec![
+            DisplayMode { width: 1920, height: 1080, refresh_num: 175, refresh_den: 1 },
+            DisplayMode { width: 2560, height: 1080, refresh_num: 175, refresh_den: 1 },
             DisplayMode { width: 3440, height: 1440, refresh_num: 60_000, refresh_den: 1001 },
             DisplayMode { width: 3440, height: 1440, refresh_num: 60, refresh_den: 1 },
             DisplayMode { width: 3440, height: 1440, refresh_num: 120, refresh_den: 1 },
@@ -1083,10 +1071,12 @@ mod tests {
             DisplayMode { width: 6016, height: 2538, refresh_num: 175, refresh_den: 1 }, // scaled > native -> filtered
         ];
         let muw = build_display_modes(3440, 1440, 1.0, (175, 1), &cg_uw, false);
+        assert_eq!(muw.len(), 6, "must not fabricate unlisted modes when real CG modes exist");
         assert!(muw.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (3440, 1440, 175, 1)));
         assert!(muw.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (3440, 1440, 60_000, 1001)));
         assert!(muw.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (2560, 1080, 175, 1)));
         assert!(muw.iter().any(|m| (m.width, m.height, m.refresh_num, m.refresh_den) == (1920, 1080, 175, 1)));
+        assert!(!muw.iter().any(|m| (m.width, m.height) == (1600, 900)), "must not fabricate unlisted 1600x900");
         assert!(!muw.iter().any(|m| m.refresh_hz_rounded() == 240), "must not fabricate 240 Hz");
         assert!(!muw.iter().any(|m| m.width > 3440 || m.height > 1440), "must not exceed native display size");
 

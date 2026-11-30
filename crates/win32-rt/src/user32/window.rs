@@ -748,8 +748,8 @@ pub unsafe fn create_window(a: CreateArgs) -> usize {
                     d.rect = actual_rect;
                     d.normal = actual_rect;
                 }
+                crate::macos::set_window_logical_client(hwnd, d.client);
             }
-            crate::macos::set_window_logical_client(hwnd, d.client);
         }
     } else if let Some(kind) = super::controls::control_kind_for_class(&cls.name) {
         if let Some((root_hwnd, root_rect)) = root_top_level_and_rect(hwnd) {

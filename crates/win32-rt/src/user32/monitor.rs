@@ -1384,6 +1384,7 @@ mod tests {
             &[display::ScreenModes {
                 refresh_rational: Some((175, 1)),
                 native_modes: vec![
+                    display::DisplayMode { width: 2560, height: 1080, refresh_num: 175, refresh_den: 1 },
                     display::DisplayMode { width: 3440, height: 1440, refresh_num: 60_000, refresh_den: 1001 },
                     display::DisplayMode { width: 3440, height: 1440, refresh_num: 60, refresh_den: 1 },
                     display::DisplayMode { width: 3440, height: 1440, refresh_num: 175, refresh_den: 1 },
@@ -1452,10 +1453,12 @@ mod tests {
                         seen.push((w, h, hz));
                         idx += 1;
                     }
-                    assert!(seen.len() >= 6);
+                    assert_eq!(seen.len(), 4);
                     assert!(seen.contains(&(3440, 1440, 175)));
                     assert!(seen.contains(&(3440, 1440, 59)));
+                    assert!(seen.contains(&(3440, 1440, 60)));
                     assert!(seen.contains(&(2560, 1080, 175)));
+                    assert!(!seen.iter().any(|&(w, h, _)| (w, h) == (1600, 900)));
                     assert!(!seen.iter().any(|&(_, _, hz)| hz == 240));
 
                     // ChangeDisplaySettingsEx validates hwnd, device name, and mode.

@@ -1418,6 +1418,8 @@ mod tests {
             &[crate::macos::display::ScreenModes {
                 refresh_rational: Some((175, 1)),
                 native_modes: vec![
+                    crate::macos::display::DisplayMode { width: 1920, height: 1080, refresh_num: 175, refresh_den: 1 },
+                    crate::macos::display::DisplayMode { width: 2560, height: 1080, refresh_num: 175, refresh_den: 1 },
                     crate::macos::display::DisplayMode { width: 3440, height: 1440, refresh_num: 60_000, refresh_den: 1001 },
                     crate::macos::display::DisplayMode { width: 3440, height: 1440, refresh_num: 60, refresh_den: 1 },
                     crate::macos::display::DisplayMode { width: 3440, height: 1440, refresh_num: 120, refresh_den: 1 },
@@ -1440,7 +1442,7 @@ mod tests {
                 let unaligned_count = count_raw.as_mut_ptr().add(1) as *mut u32;
                 assert_eq!(get_display_mode_list(out_obj, 28, 0, unaligned_count, std::ptr::null_mut()), S_OK);
                 let n = std::ptr::read_unaligned(unaligned_count) as usize;
-                assert!(n >= 8);
+                assert_eq!(n, 6);
 
                 // Short buffer returns DXGI_ERROR_MORE_DATA.
                 let mut short_cnt = 2u32;
@@ -1488,8 +1490,8 @@ mod tests {
                 let mntsc = std::ptr::read_unaligned(matched_buf.as_ptr() as *const ModeDesc);
                 assert_eq!((mntsc.refresh_num, mntsc.refresh_den), (60_000, 1001));
 
-                // (0, 0) selects native 3440x1440 @ highest real refresh rate.
-                let want_zero = ModeDesc::default();
+                // (0, 0) with explicit format selects native 3440x1440 @ highest real refresh rate.
+                let want_zero = ModeDesc { format: 28, ..Default::default() };
                 assert_eq!(find_closest_matching_mode(out_obj, &want_zero, matched_buf.as_mut_ptr(), std::ptr::null_mut()), S_OK);
                 let mzero = std::ptr::read_unaligned(matched_buf.as_ptr() as *const ModeDesc);
                 assert_eq!((mzero.width, mzero.height, mzero.refresh_num, mzero.refresh_den), (3440, 1440, 175, 1));

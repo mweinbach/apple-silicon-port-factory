@@ -107,6 +107,7 @@ pub unsafe extern "win64" fn CreateDXGIFactory2(flags: u32, riid: *const Guid, o
         log::info!(target: "d3d", "CreateDXGIFactory2: DXGI_CREATE_FACTORY_DEBUG ignored (no debug layer)");
     }
     let f = Obj::new(Factory {
+        id: next_factory_id(),
         flags,
         window: AtomicUsize::new(0),
         mwa_flags: AtomicU32::new(0),
@@ -150,9 +151,15 @@ pub unsafe extern "win64" fn DXGIDeclareAdapterRemovalSupport() -> HRESULT {
 // ---------------------------------------------------------------------------
 
 pub struct Factory {
+    id: u64,
     pub flags: u32,
     window: AtomicUsize,
     mwa_flags: AtomicU32,
+}
+
+fn next_factory_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 static FACTORY_CLASS: OnceLock<Class> = OnceLock::new();
@@ -206,6 +213,16 @@ impl ComClass for Factory {
                 ],
             }
         })
+    }
+
+    fn final_release(&self) {
+        let hwnd = self.window.swap(0, Ordering::AcqRel);
+        if hwnd != 0 {
+            let mut reg = mwa_registry().lock().unwrap();
+            if reg.get(&hwnd).is_some_and(|e| e.owner_factory_id == self.id) {
+                reg.remove(&hwnd);
+            }
+        }
     }
 }
 
@@ -298,8 +315,14 @@ unsafe extern "win64" fn create_software_adapter(
     DXGI_ERROR_UNSUPPORTED
 }
 
-fn mwa_registry() -> &'static Mutex<HashMap<usize, u32>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, u32>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct MwaEntry {
+    owner_factory_id: u64,
+    flags: u32,
+}
+
+fn mwa_registry() -> &'static Mutex<HashMap<usize, MwaEntry>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, MwaEntry>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -308,7 +331,7 @@ pub fn window_mwa_flags(hwnd: usize) -> u32 {
     if hwnd == 0 {
         return 0;
     }
-    mwa_registry().lock().unwrap().get(&hwnd).copied().unwrap_or(0)
+    mwa_registry().lock().unwrap().get(&hwnd).map(|e| e.flags).unwrap_or(0)
 }
 
 /// True when DXGI is permitted to toggle fullscreen on Alt+Enter for `hwnd`.
@@ -418,12 +441,13 @@ unsafe extern "win64" fn make_window_association(this: PF, hwnd: HWND, flags: u3
     f.mwa_flags.store(flags, Ordering::Release);
     {
         let mut reg = mwa_registry().lock().unwrap();
-        if hwnd.is_null() {
-            if prev != 0 {
+        if prev != 0 && prev != hwnd as usize {
+            if reg.get(&prev).is_some_and(|e| e.owner_factory_id == f.id) {
                 reg.remove(&prev);
             }
-        } else {
-            reg.insert(hwnd as usize, flags);
+        }
+        if !hwnd.is_null() {
+            reg.insert(hwnd as usize, MwaEntry { owner_factory_id: f.id, flags });
         }
     }
     log::debug!(target: "d3d", "MakeWindowAssociation(hwnd {:#x}, flags {flags:#x}) -> S_OK", hwnd as usize);
@@ -1066,7 +1090,31 @@ mod tests {
             assert_eq!(window_mwa_flags(hwnd as usize), 0);
             assert!(alt_enter_allowed(hwnd as usize));
 
+            // Re-associating a factory to a second HWND clears the previous HWND's flags.
+            let hwnd2 = 0x1234_9999usize as HWND;
+            assert_eq!(mwa(fac, hwnd, DXGI_MWA_NO_ALT_ENTER), S_OK);
+            assert_eq!(window_mwa_flags(hwnd as usize), DXGI_MWA_NO_ALT_ENTER);
+            assert_eq!(mwa(fac, hwnd2, DXGI_MWA_NO_WINDOW_CHANGES), S_OK);
+            assert_eq!(window_mwa_flags(hwnd as usize), 0);
+            assert!(alt_enter_allowed(hwnd as usize));
+            assert_eq!(window_mwa_flags(hwnd2 as usize), DXGI_MWA_NO_WINDOW_CHANGES);
+
+            // Releasing the owning factory clears its MWA flags on final release.
             com_release(fac);
+            assert_eq!(window_mwa_flags(hwnd2 as usize), 0);
+            assert!(alt_enter_allowed(hwnd2 as usize));
+
+            // Releasing an older factory does NOT clobber a newer factory's association on the same HWND.
+            let mut fac_a: *mut c_void = std::ptr::null_mut();
+            let mut fac_b: *mut c_void = std::ptr::null_mut();
+            assert_eq!(CreateDXGIFactory2(0, &IID_IDXGIFactory7, &mut fac_a), S_OK);
+            assert_eq!(CreateDXGIFactory2(0, &IID_IDXGIFactory7, &mut fac_b), S_OK);
+            assert_eq!(mwa(fac_a, hwnd, DXGI_MWA_NO_ALT_ENTER), S_OK);
+            assert_eq!(mwa(fac_b, hwnd, DXGI_MWA_NO_WINDOW_CHANGES), S_OK);
+            com_release(fac_a);
+            assert_eq!(window_mwa_flags(hwnd as usize), DXGI_MWA_NO_WINDOW_CHANGES);
+            com_release(fac_b);
+            assert_eq!(window_mwa_flags(hwnd as usize), 0);
         }
     }
 }
