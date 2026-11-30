@@ -157,8 +157,7 @@ fn create_device_qi_dxgi_and_unsupported_stages() {
         com_release(adp);
         com_release(dxgi_dev);
 
-        // Geometry, Hull, and Domain shaders validate bytecode (E_INVALIDARG on null/empty);
-        // CreateGeometryShaderWithStreamOutput remains honest E_NOTIMPL.
+        // Geometry, Hull, Domain, and Stream-Output Geometry shaders validate bytecode (E_INVALIDARG on null/empty).
         let create_gs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
             std::mem::transmute(vtbl_slot(dev, 13));
         let mut gs: *mut c_void = std::ptr::null_mut();
@@ -183,7 +182,7 @@ fn create_device_qi_dxgi_and_unsupported_stages() {
         let mut gso: *mut c_void = std::ptr::null_mut();
         assert_eq!(
             create_gs_so(dev, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null(), 0, 0, std::ptr::null_mut(), &mut gso),
-            E_NOTIMPL
+            E_INVALIDARG
         );
         assert!(gso.is_null());
 
@@ -4035,14 +4034,14 @@ fn d3d11_device_context_state_class_linkage_and_counters() {
             DXGI_ERROR_UNSUPPORTED
         );
 
-        // 2. ID3D11Device::CreateClassLinkage remains honestly unsupported (E_NOTIMPL) until
-        // dynamic shader interface dispatch (IFCE / fcall lowering) is wired into execution.
+        // 2. ID3D11Device::CreateClassLinkage returns a live ID3D11ClassLinkage (S_FALSE on NULL out).
         let create_cl: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
             std::mem::transmute(vtbl_slot(dev, 19));
         let mut cl: *mut c_void = 1usize as *mut c_void;
-        assert_eq!(create_cl(dev, &mut cl), E_NOTIMPL);
-        assert!(cl.is_null());
-        assert_eq!(create_cl(dev, std::ptr::null_mut()), E_NOTIMPL);
+        assert_eq!(create_cl(dev, &mut cl), S_OK);
+        assert!(!cl.is_null());
+        com_release(cl);
+        assert_eq!(create_cl(dev, std::ptr::null_mut()), S_FALSE);
 
         // 3. ID3D11Device1::CreateDeviceContextState + ID3D11DeviceContext1::SwapDeviceContextState.
         let create_dcs: unsafe extern "win64" fn(
@@ -5578,6 +5577,1362 @@ fn d3d11_device_probe_deferred_ctx_query_predicate_buffer_and_map_conformance() 
         unmap_fn(ctx, buf, 0);
 
         com_release(buf);
+        com_release(ctx);
+        com_release(dev);
+    }
+}
+
+#[test]
+fn class_linkage_and_class_instance_full_lifecycle() {
+    if d3d12_metal::metal::device().is_none() {
+        return;
+    }
+    unsafe {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(),
+                driver_type::HARDWARE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut dev,
+                std::ptr::null_mut(),
+                &mut ctx,
+            ),
+            S_OK
+        );
+
+        let create_cl: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 19));
+        let create_vs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 12));
+        let create_ps: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 15));
+        let create_buf: unsafe extern "win64" fn(
+            *mut c_void, *const D3D11_BUFFER_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 3));
+
+        // Probe with NULL out pointer -> S_FALSE; normal creation -> S_OK.
+        assert_eq!(create_cl(dev, std::ptr::null_mut()), S_FALSE);
+        let mut linkage: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_cl(dev, &mut linkage), S_OK);
+        assert!(!linkage.is_null());
+
+        // QI for ID3D11ClassLinkage and ID3D11DeviceChild succeeds; unrelated IID fails.
+        let mut qi_out: *mut c_void = std::ptr::null_mut();
+        assert_eq!(com_query(linkage, &IID_ID3D11ClassLinkage, &mut qi_out), S_OK);
+        assert_eq!(qi_out, linkage);
+        com_release(qi_out);
+        assert_eq!(com_query(linkage, &IID_ID3D11DeviceChild, &mut qi_out), S_OK);
+        assert_eq!(qi_out, linkage);
+        com_release(qi_out);
+        assert_eq!(com_query(linkage, &IID_ID3D11ClassInstance, &mut qi_out), E_NOINTERFACE);
+        assert!(qi_out.is_null());
+
+        // GetDevice + Set/GetPrivateData on ID3D11ClassLinkage.
+        let cl_get_dev: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) =
+            std::mem::transmute(vtbl_slot(linkage, 3));
+        let cl_get_pd: unsafe extern "win64" fn(*mut c_void, *const Guid, *mut u32, *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(linkage, 4));
+        let cl_set_pd: unsafe extern "win64" fn(*mut c_void, *const Guid, u32, *const c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(linkage, 5));
+        let cl_get_ci: unsafe extern "win64" fn(*mut c_void, *const u8, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(linkage, 7));
+        let cl_create_ci: unsafe extern "win64" fn(
+            *mut c_void, *const u8, u32, u32, u32, u32, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(linkage, 8));
+
+        let mut got_dev: *mut c_void = std::ptr::null_mut();
+        cl_get_dev(linkage, &mut got_dev);
+        assert_eq!(got_dev, dev);
+        com_release(got_dev);
+
+        let tag_guid = crate::d3d12::com::guid("11112222-3333-4444-5555-666677778888");
+        let pd_val = 0x1234_5678u32;
+        assert_eq!(cl_set_pd(linkage, &tag_guid, 4, &pd_val as *const u32 as *const c_void), S_OK);
+        let mut pd_out = 0u32;
+        let mut pd_sz = 4u32;
+        assert_eq!(cl_get_pd(linkage, &tag_guid, &mut pd_sz, &mut pd_out as *mut u32 as *mut c_void), S_OK);
+        assert_eq!(pd_out, pd_val);
+
+        // Validation on CreateClassInstance & GetClassInstance.
+        let mut bad_ci: *mut c_void = 0x1 as *mut c_void;
+        assert_eq!(cl_create_ci(linkage, std::ptr::null(), 0, 0, 0, 0, &mut bad_ci), E_INVALIDARG);
+        assert!(bad_ci.is_null());
+        assert_eq!(cl_create_ci(linkage, b"\0".as_ptr(), 0, 0, 0, 0, &mut bad_ci), E_INVALIDARG);
+        assert_eq!(cl_create_ci(linkage, b"Diff\0".as_ptr(), 0, 0, 0, 0, std::ptr::null_mut()), E_INVALIDARG);
+        assert_eq!(cl_create_ci(linkage, b"Diff\0".as_ptr(), 14, 0, 0, 0, &mut bad_ci), E_INVALIDARG);
+        assert_eq!(cl_create_ci(linkage, b"Diff\0".as_ptr(), 0, 4096, 0, 0, &mut bad_ci), E_INVALIDARG);
+        assert_eq!(cl_create_ci(linkage, b"Diff\0".as_ptr(), 0, 0, 128, 0, &mut bad_ci), E_INVALIDARG);
+        assert_eq!(cl_create_ci(linkage, b"Diff\0".as_ptr(), 0, 0, 0, 16, &mut bad_ci), E_INVALIDARG);
+        assert_eq!(cl_get_ci(linkage, std::ptr::null(), 0, &mut bad_ci), E_INVALIDARG);
+        assert_eq!(cl_get_ci(linkage, b"\0".as_ptr(), 0, &mut bad_ci), E_INVALIDARG);
+        assert_eq!(cl_get_ci(linkage, b"g_Mat\0".as_ptr(), 0, std::ptr::null_mut()), E_INVALIDARG);
+
+        // Create two instances of the same type and one of a different type.
+        let mut ci1: *mut c_void = std::ptr::null_mut();
+        let mut ci2: *mut c_void = std::ptr::null_mut();
+        let mut ci3: *mut c_void = std::ptr::null_mut();
+        assert_eq!(cl_create_ci(linkage, b"DiffuseShader\0".as_ptr(), 1, 4, 2, 3, &mut ci1), S_OK);
+        assert_eq!(cl_create_ci(linkage, b"DiffuseShader\0".as_ptr(), 2, 8, 5, 1, &mut ci2), S_OK);
+        assert_eq!(cl_create_ci(linkage, b"SpecularShader\0".as_ptr(), 0, 0, 0, 0, &mut ci3), S_OK);
+
+        // QI + GetClassLinkage + GetDesc + GetTypeName + GetInstanceName on ci1.
+        assert_eq!(com_query(ci1, &IID_ID3D11ClassInstance, &mut qi_out), S_OK);
+        assert_eq!(qi_out, ci1);
+        com_release(qi_out);
+        let ci_get_linkage: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) =
+            std::mem::transmute(vtbl_slot(ci1, 7));
+        let ci_get_desc: unsafe extern "win64" fn(*mut c_void, *mut D3D11_CLASS_INSTANCE_DESC) =
+            std::mem::transmute(vtbl_slot(ci1, 8));
+        let ci_get_inst_name: unsafe extern "win64" fn(*mut c_void, *mut u8, *mut usize) =
+            std::mem::transmute(vtbl_slot(ci1, 9));
+        let ci_get_type_name: unsafe extern "win64" fn(*mut c_void, *mut u8, *mut usize) =
+            std::mem::transmute(vtbl_slot(ci1, 10));
+
+        let mut got_cl: *mut c_void = std::ptr::null_mut();
+        ci_get_linkage(ci1, &mut got_cl);
+        assert_eq!(got_cl, linkage);
+        com_release(got_cl);
+
+        let mut d1 = D3D11_CLASS_INSTANCE_DESC::default();
+        let mut d2 = D3D11_CLASS_INSTANCE_DESC::default();
+        let mut d3 = D3D11_CLASS_INSTANCE_DESC::default();
+        ci_get_desc(ci1, &mut d1);
+        ci_get_desc(ci2, &mut d2);
+        ci_get_desc(ci3, &mut d3);
+        assert_eq!(d1.Created, TRUE);
+        assert_eq!(d1.ConstantBuffer, 1);
+        assert_eq!(d1.BaseConstantBufferOffset, 4);
+        assert_eq!(d1.BaseTexture, 2);
+        assert_eq!(d1.BaseSampler, 3);
+        assert_eq!(d1.InstanceIndex, 0);
+        assert_eq!(d1.TypeId, d2.TypeId);
+        assert_ne!(d1.InstanceId, d2.InstanceId);
+        assert_ne!(d1.TypeId, d3.TypeId);
+
+        let mut len = 0usize;
+        ci_get_type_name(ci1, std::ptr::null_mut(), &mut len);
+        assert_eq!(len, "DiffuseShader".len() + 1);
+        let mut buf = vec![0xAAu8; len];
+        ci_get_type_name(ci1, buf.as_mut_ptr(), &mut len);
+        assert_eq!(len, "DiffuseShader".len() + 1);
+        assert_eq!(&buf, b"DiffuseShader\0");
+
+        // Truncated buffer preserves NUL termination.
+        let mut trunc_len = 5usize;
+        let mut trunc_buf = [0xBBu8; 5];
+        ci_get_type_name(ci1, trunc_buf.as_mut_ptr(), &mut trunc_len);
+        assert_eq!(trunc_len, 5);
+        assert_eq!(&trunc_buf, b"Diff\0");
+
+        // Created instance has empty instance name (`""`).
+        let mut iname_len = 0usize;
+        ci_get_inst_name(ci1, std::ptr::null_mut(), &mut iname_len);
+        assert_eq!(iname_len, 1);
+
+        // GetClassInstance returns Created=FALSE and consistent IDs across calls.
+        let mut cin1: *mut c_void = std::ptr::null_mut();
+        let mut cin2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(cl_get_ci(linkage, b"g_Light\0".as_ptr(), 2, &mut cin1), S_OK);
+        assert_eq!(cl_get_ci(linkage, b"g_Light\0".as_ptr(), 2, &mut cin2), S_OK);
+        let mut dn1 = D3D11_CLASS_INSTANCE_DESC::default();
+        let mut dn2 = D3D11_CLASS_INSTANCE_DESC::default();
+        ci_get_desc(cin1, &mut dn1);
+        ci_get_desc(cin2, &mut dn2);
+        assert_eq!(dn1.Created, FALSE);
+        assert_eq!(dn1.InstanceIndex, 2);
+        assert_eq!(dn1, dn2);
+        let mut nlen = 0usize;
+        ci_get_inst_name(cin1, std::ptr::null_mut(), &mut nlen);
+        assert_eq!(nlen, "g_Light".len() + 1);
+        let mut nbuf = vec![0u8; nlen];
+        ci_get_inst_name(cin1, nbuf.as_mut_ptr(), &mut nlen);
+        assert_eq!(&nbuf, b"g_Light\0");
+
+        // Shaders accept a valid ID3D11ClassLinkage and reject non-linkage pointers.
+        let vs_bc = sm5_vs_passthrough();
+        let ps_bc = sm5_ps_cb0_color();
+        let mut vs: *mut c_void = std::ptr::null_mut();
+        let mut ps: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_vs(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), linkage, &mut vs), S_OK);
+        assert_eq!(create_ps(dev, ps_bc.as_ptr() as *const c_void, ps_bc.len(), linkage, &mut ps), S_OK);
+
+        let dummy_bd = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::VERTEX_BUFFER,
+            ..Default::default()
+        };
+        let mut dummy_buf: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_buf(dev, &dummy_bd, std::ptr::null(), &mut dummy_buf), S_OK);
+        let mut bad_vs: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_vs(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), dummy_buf, &mut bad_vs), E_INVALIDARG);
+        assert!(bad_vs.is_null());
+        com_release(dummy_buf);
+
+        // Bind & retrieve class instances across VS and PS (including count-query, rebind same shader, and clear).
+        let vs_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 11));
+        let vs_get: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void, *mut u32) =
+            std::mem::transmute(vtbl_slot(ctx, 76));
+        let ps_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 9));
+        let ps_get: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void, *mut u32) =
+            std::mem::transmute(vtbl_slot(ctx, 74));
+
+        let cis = [ci1, cin1];
+        vs_set(ctx, vs, cis.as_ptr(), 2);
+        let mut got_vs: *mut c_void = std::ptr::null_mut();
+        let mut got_n = 99u32;
+        vs_get(ctx, &mut got_vs, std::ptr::null_mut(), &mut got_n);
+        assert_eq!(got_vs, vs);
+        assert_eq!(got_n, 2);
+        com_release(got_vs);
+
+        let mut got_cis: [*mut c_void; 3] = [1usize as *mut c_void; 3];
+        got_n = 3;
+        vs_get(ctx, &mut got_vs, got_cis.as_mut_ptr(), &mut got_n);
+        assert_eq!(got_vs, vs);
+        assert_eq!(got_n, 2);
+        assert_eq!(got_cis[0], ci1);
+        assert_eq!(got_cis[1], cin1);
+        assert!(got_cis[2].is_null());
+        com_release(got_vs);
+        com_release(got_cis[0]);
+        com_release(got_cis[1]);
+
+        // Re-binding the SAME shader with a different class-instance array must update the instances.
+        let cis2 = [ci3];
+        vs_set(ctx, vs, cis2.as_ptr(), 1);
+        got_n = 1;
+        vs_get(ctx, std::ptr::null_mut(), got_cis.as_mut_ptr(), &mut got_n);
+        assert_eq!(got_n, 1);
+        assert_eq!(got_cis[0], ci3);
+        com_release(got_cis[0]);
+
+        // Binding PS with class instances and clearing by setting shader = NULL.
+        ps_set(ctx, ps, cis.as_ptr(), 2);
+        let mut got_ps: *mut c_void = std::ptr::null_mut();
+        got_n = 0;
+        ps_get(ctx, &mut got_ps, std::ptr::null_mut(), &mut got_n);
+        assert_eq!(got_ps, ps);
+        assert_eq!(got_n, 2);
+        com_release(got_ps);
+
+        ps_set(ctx, std::ptr::null_mut(), std::ptr::null(), 0);
+        got_n = 99;
+        ps_get(ctx, &mut got_ps, std::ptr::null_mut(), &mut got_n);
+        assert!(got_ps.is_null());
+        assert_eq!(got_n, 0);
+
+        // Verify GS, HS, DS, CS SetShader/GetShader class instance round-trip as well.
+        let create_gs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 13));
+        let create_hs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 16));
+        let create_ds: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 17));
+        let create_cs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 18));
+        let cs_shex = le_words(&[0x0005_0050, 7, 0x0400_009b, 1, 1, 1, 0x0100_003e]);
+        let cs_bc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &EMPTY_SIG),
+            (*b"OSGN", &EMPTY_SIG),
+            (*b"SHEX", &cs_shex),
+        ]);
+        let (mut gs, mut hs, mut ds, mut cs) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(create_gs(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), linkage, &mut gs), S_OK);
+        assert_eq!(create_hs(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), linkage, &mut hs), S_OK);
+        assert_eq!(create_ds(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), linkage, &mut ds), S_OK);
+        assert_eq!(create_cs(dev, cs_bc.as_ptr() as *const c_void, cs_bc.len(), linkage, &mut cs), S_OK);
+        for (set_slot, get_slot, sh) in [
+            (23usize, 82usize, gs),
+            (60, 98, hs),
+            (64, 102, ds),
+            (69, 107, cs),
+        ] {
+            let set_fn: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+                std::mem::transmute(vtbl_slot(ctx, set_slot));
+            let get_fn: unsafe extern "win64" fn(*mut c_void, *mut *mut c_void, *mut *mut c_void, *mut u32) =
+                std::mem::transmute(vtbl_slot(ctx, get_slot));
+            set_fn(ctx, sh, cis.as_ptr(), 2);
+            let mut got_sh: *mut c_void = std::ptr::null_mut();
+            let mut out_arr: [*mut c_void; 2] = [std::ptr::null_mut(); 2];
+            let mut cnt = 2u32;
+            get_fn(ctx, &mut got_sh, out_arr.as_mut_ptr(), &mut cnt);
+            assert_eq!(got_sh, sh);
+            assert_eq!(cnt, 2);
+            assert_eq!(out_arr[0], ci1);
+            assert_eq!(out_arr[1], cin1);
+            com_release(got_sh);
+            com_release(out_arr[0]);
+            com_release(out_arr[1]);
+        }
+
+        // ClearState releases all bound class instances cleanly.
+        let clear_state_fn: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(vtbl_slot(ctx, 110));
+        clear_state_fn(ctx);
+        got_n = 99;
+        vs_get(ctx, &mut got_vs, std::ptr::null_mut(), &mut got_n);
+        assert!(got_vs.is_null());
+        assert_eq!(got_n, 0);
+
+        com_release(cs);
+        com_release(ds);
+        com_release(hs);
+        com_release(gs);
+        com_release(vs);
+        com_release(ps);
+        com_release(cin2);
+        com_release(cin1);
+        com_release(ci3);
+        com_release(ci2);
+        com_release(ci1);
+        com_release(linkage);
+        com_release(ctx);
+        com_release(dev);
+    }
+}
+
+#[test]
+fn create_geometry_shader_with_stream_output_validation() {
+    if d3d12_metal::metal::device().is_none() {
+        return;
+    }
+    unsafe {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(),
+                driver_type::HARDWARE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut dev,
+                std::ptr::null_mut(),
+                &mut ctx,
+            ),
+            S_OK
+        );
+
+        let create_gs_so: unsafe extern "win64" fn(
+            *mut c_void,
+            *const c_void,
+            usize,
+            *const D3D11_SO_DECLARATION_ENTRY,
+            u32,
+            *const u32,
+            u32,
+            u32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 14));
+
+        let vs_bc = sm5_vs_passthrough();
+        let ps_bc = sm5_ps_cb0_color();
+        let pos_entry = D3D11_SO_DECLARATION_ENTRY {
+            Stream: 0,
+            SemanticName: b"SV_Position\0".as_ptr(),
+            SemanticIndex: 0,
+            StartComponent: 0,
+            ComponentCount: 4,
+            OutputSlot: 0,
+        };
+        let mut gs: *mut c_void = std::ptr::null_mut();
+
+        // Pixel shader bytecode rejected.
+        assert_eq!(
+            create_gs_so(
+                dev,
+                ps_bc.as_ptr() as *const c_void,
+                ps_bc.len(),
+                &pos_entry,
+                1,
+                std::ptr::null(),
+                0,
+                D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(),
+                &mut gs,
+            ),
+            E_INVALIDARG
+        );
+        // Invalid RasterizedStream (4).
+        assert_eq!(
+            create_gs_so(
+                dev,
+                vs_bc.as_ptr() as *const c_void,
+                vs_bc.len(),
+                &pos_entry,
+                1,
+                std::ptr::null(),
+                0,
+                4,
+                std::ptr::null_mut(),
+                &mut gs,
+            ),
+            E_INVALIDARG
+        );
+        // Non-null decl with NumEntries == 0.
+        assert_eq!(
+            create_gs_so(
+                dev,
+                vs_bc.as_ptr() as *const c_void,
+                vs_bc.len(),
+                &pos_entry,
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(),
+                &mut gs,
+            ),
+            E_INVALIDARG
+        );
+        // Bad stream >= 4, bad slot >= 4, bad component range.
+        let bad_entries = [
+            D3D11_SO_DECLARATION_ENTRY { Stream: 4, ..pos_entry },
+            D3D11_SO_DECLARATION_ENTRY { OutputSlot: 4, ..pos_entry },
+            D3D11_SO_DECLARATION_ENTRY { StartComponent: 2, ComponentCount: 3, ..pos_entry },
+            D3D11_SO_DECLARATION_ENTRY { StartComponent: 0, ComponentCount: 0, ..pos_entry },
+            // Gap-only slot is invalid.
+            D3D11_SO_DECLARATION_ENTRY {
+                Stream: 0,
+                SemanticName: std::ptr::null(),
+                SemanticIndex: 0,
+                StartComponent: 0,
+                ComponentCount: 4,
+                OutputSlot: 0,
+            },
+        ];
+        for bad in &bad_entries {
+            assert_eq!(
+                create_gs_so(
+                    dev,
+                    vs_bc.as_ptr() as *const c_void,
+                    vs_bc.len(),
+                    bad,
+                    1,
+                    std::ptr::null(),
+                    0,
+                    D3D11_SO_NO_RASTERIZED_STREAM,
+                    std::ptr::null_mut(),
+                    &mut gs,
+                ),
+                E_INVALIDARG
+            );
+        }
+        // Overlapping semantic components rejected.
+        let overlap = [
+            D3D11_SO_DECLARATION_ENTRY { StartComponent: 0, ComponentCount: 3, ..pos_entry },
+            D3D11_SO_DECLARATION_ENTRY { StartComponent: 2, ComponentCount: 2, ..pos_entry },
+        ];
+        assert_eq!(
+            create_gs_so(
+                dev,
+                vs_bc.as_ptr() as *const c_void,
+                vs_bc.len(),
+                overlap.as_ptr(),
+                2,
+                std::ptr::null(),
+                0,
+                D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(),
+                &mut gs,
+            ),
+            E_INVALIDARG
+        );
+        // Bad strides: not multiple of 4, > 2048, or smaller than slot payload (16).
+        for bad_s in [6u32, 2052, 12] {
+            assert_eq!(
+                create_gs_so(
+                    dev,
+                    vs_bc.as_ptr() as *const c_void,
+                    vs_bc.len(),
+                    &pos_entry,
+                    1,
+                    &bad_s,
+                    1,
+                    D3D11_SO_NO_RASTERIZED_STREAM,
+                    std::ptr::null_mut(),
+                    &mut gs,
+                ),
+                E_INVALIDARG
+            );
+        }
+
+        // Valid split components + gap across two slots; NULL out returns S_FALSE.
+        let split_entries = [
+            D3D11_SO_DECLARATION_ENTRY {
+                Stream: 0,
+                SemanticName: b"POSITION\0".as_ptr(),
+                SemanticIndex: 0,
+                StartComponent: 0,
+                ComponentCount: 2,
+                OutputSlot: 0,
+            },
+            D3D11_SO_DECLARATION_ENTRY {
+                Stream: 0,
+                SemanticName: std::ptr::null(),
+                SemanticIndex: 0,
+                StartComponent: 0,
+                ComponentCount: 2,
+                OutputSlot: 0,
+            },
+            D3D11_SO_DECLARATION_ENTRY {
+                Stream: 0,
+                SemanticName: b"POSITION\0".as_ptr(),
+                SemanticIndex: 0,
+                StartComponent: 2,
+                ComponentCount: 2,
+                OutputSlot: 1,
+            },
+        ];
+        let strides = [16u32, 12u32];
+        assert_eq!(
+            create_gs_so(
+                dev,
+                vs_bc.as_ptr() as *const c_void,
+                vs_bc.len(),
+                split_entries.as_ptr(),
+                3,
+                strides.as_ptr(),
+                2,
+                D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
+            S_FALSE
+        );
+        assert_eq!(
+            create_gs_so(
+                dev,
+                vs_bc.as_ptr() as *const c_void,
+                vs_bc.len(),
+                split_entries.as_ptr(),
+                3,
+                strides.as_ptr(),
+                2,
+                D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(),
+                &mut gs,
+            ),
+            S_OK
+        );
+        assert!(!gs.is_null());
+        let blob = state::gs_from_ptr(gs).expect("valid GS");
+        let so = blob.stream_output.as_ref().expect("StreamOutputLayout stored");
+        assert_eq!(so.entries.len(), 3);
+        assert_eq!(so.buffer_strides, [16, 12, 0, 0]);
+        assert_eq!(so.rasterized_stream, D3D11_SO_NO_RASTERIZED_STREAM);
+        assert!(so.rasterization_disabled);
+        assert!(so.is_passthrough);
+
+        com_release(gs);
+        com_release(ctx);
+        com_release(dev);
+    }
+}
+
+#[test]
+fn stream_output_capture_append_and_draw_auto_roundtrip() {
+    if d3d12_metal::metal::device().is_none()
+        || !dxil_metal::converter_available()
+        || !dxil_metal::dxilconv::available()
+    {
+        return;
+    }
+    unsafe {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(),
+                driver_type::HARDWARE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut dev,
+                std::ptr::null_mut(),
+                &mut ctx,
+            ),
+            S_OK
+        );
+
+        let create_buf: unsafe extern "win64" fn(
+            *mut c_void, *const D3D11_BUFFER_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 3));
+        let create_tex2d: unsafe extern "win64" fn(
+            *mut c_void, *const D3D11_TEXTURE2D_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 5));
+        let create_rtv_fn: unsafe extern "win64" fn(
+            *mut c_void, *mut c_void, *const D3D11_RENDER_TARGET_VIEW_DESC, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 9));
+        let create_il: unsafe extern "win64" fn(
+            *mut c_void, *const D3D11_INPUT_ELEMENT_DESC, u32, *const c_void, usize, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 11));
+        let create_vs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 12));
+        let create_gs_so: unsafe extern "win64" fn(
+            *mut c_void, *const c_void, usize, *const D3D11_SO_DECLARATION_ENTRY, u32, *const u32, u32, u32,
+            *mut c_void, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 14));
+        let create_ps: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 15));
+        let create_rs: unsafe extern "win64" fn(*mut c_void, *const D3D11_RASTERIZER_DESC, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 22));
+        let create_query: unsafe extern "win64" fn(*mut c_void, *const D3D11_QUERY_DESC, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 24));
+        let create_deferred: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 27));
+
+        let ps_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 9));
+        let vs_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 11));
+        let draw_fn: unsafe extern "win64" fn(*mut c_void, u32, u32) = std::mem::transmute(vtbl_slot(ctx, 13));
+        let map_fn: unsafe extern "win64" fn(
+            *mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(ctx, 14));
+        let unmap_fn: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(vtbl_slot(ctx, 15));
+        let ps_set_cbs: unsafe extern "win64" fn(*mut c_void, u32, u32, *const *mut c_void) =
+            std::mem::transmute(vtbl_slot(ctx, 16));
+        let ia_set_il: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 17));
+        let ia_set_vbs: unsafe extern "win64" fn(
+            *mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32,
+        ) = std::mem::transmute(vtbl_slot(ctx, 18));
+        let gs_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 23));
+        let ia_set_topo: unsafe extern "win64" fn(*mut c_void, u32) = std::mem::transmute(vtbl_slot(ctx, 24));
+        let begin_q: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 27));
+        let end_q: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 28));
+        let get_data: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> HRESULT =
+            std::mem::transmute(vtbl_slot(ctx, 29));
+        let om_set_rts: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) =
+            std::mem::transmute(vtbl_slot(ctx, 33));
+        let so_set_targets: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, *const u32) =
+            std::mem::transmute(vtbl_slot(ctx, 37));
+        let draw_auto_fn: unsafe extern "win64" fn(*mut c_void) = std::mem::transmute(vtbl_slot(ctx, 38));
+        let rs_set_st: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 43));
+        let rs_set_vp: unsafe extern "win64" fn(*mut c_void, u32, *const D3D11_VIEWPORT) =
+            std::mem::transmute(vtbl_slot(ctx, 44));
+        let copy_res: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) =
+            std::mem::transmute(vtbl_slot(ctx, 47));
+        let clear_rtv: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const [f32; 4]) =
+            std::mem::transmute(vtbl_slot(ctx, 50));
+        let exec_cl: unsafe extern "win64" fn(*mut c_void, *mut c_void, BOOL) =
+            std::mem::transmute(vtbl_slot(ctx, 58));
+        let so_get_targets: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void) =
+            std::mem::transmute(vtbl_slot(ctx, 93));
+        let finish_cl: unsafe extern "win64" fn(*mut c_void, BOOL, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(ctx, 114));
+
+        // Fullscreen triangle vertices (POSITION float4 = 16 bytes each, 3 vertices = 48 bytes).
+        let verts: [[f32; 4]; 3] = [
+            [-1.0, -1.0, 0.0, 1.0],
+            [-1.0,  3.0, 0.0, 1.0],
+            [ 3.0, -1.0, 0.0, 1.0],
+        ];
+        let vb_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: verts.as_ptr() as *const c_void,
+            SysMemPitch: 48,
+            SysMemSlicePitch: 48,
+        };
+        let src_vb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 48,
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::VERTEX_BUFFER,
+            ..Default::default()
+        };
+        let so_buf_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 96, // Fits exactly 2 triangles (6 vertices * 16 bytes)
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::VERTEX_BUFFER | bind_flag::STREAM_OUTPUT,
+            ..Default::default()
+        };
+        let stg_buf_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 96,
+            Usage: usage::STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: cpu_access::READ,
+            ..Default::default()
+        };
+        let green: [f32; 4] = [0.0, 1.0, 0.0, 1.0];
+        let cb_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: green.as_ptr() as *const c_void,
+            SysMemPitch: 16,
+            SysMemSlicePitch: 16,
+        };
+        let cb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::CONSTANT_BUFFER,
+            ..Default::default()
+        };
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: 8,
+            Height: 8,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: 28, // R8G8B8A8_UNORM
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::RENDER_TARGET,
+            ..Default::default()
+        };
+        let stg_tex_desc = D3D11_TEXTURE2D_DESC {
+            Usage: usage::STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: cpu_access::READ,
+            ..rt_desc
+        };
+
+        let (mut src_vb, mut so_buf, mut so_buf_def, mut stg_buf, mut cb) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        let (mut rt, mut stg_tex, mut rtv) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(create_buf(dev, &src_vb_desc, &vb_init, &mut src_vb), S_OK);
+        assert_eq!(create_buf(dev, &so_buf_desc, std::ptr::null(), &mut so_buf), S_OK);
+        assert_eq!(create_buf(dev, &so_buf_desc, std::ptr::null(), &mut so_buf_def), S_OK);
+        assert_eq!(create_buf(dev, &stg_buf_desc, std::ptr::null(), &mut stg_buf), S_OK);
+        assert_eq!(create_buf(dev, &cb_desc, &cb_init, &mut cb), S_OK);
+        assert_eq!(create_tex2d(dev, &rt_desc, std::ptr::null(), &mut rt), S_OK);
+        assert_eq!(create_tex2d(dev, &stg_tex_desc, std::ptr::null(), &mut stg_tex), S_OK);
+        assert_eq!(create_rtv_fn(dev, rt, std::ptr::null(), &mut rtv), S_OK);
+
+        let vs_bc = sm5_vs_passthrough();
+        let ps_bc = sm5_ps_cb0_color();
+        let so_decl = D3D11_SO_DECLARATION_ENTRY {
+            Stream: 0,
+            SemanticName: b"SV_Position\0".as_ptr(),
+            SemanticIndex: 0,
+            StartComponent: 0,
+            ComponentCount: 4,
+            OutputSlot: 0,
+        };
+        let so_stride = 16u32;
+        let (mut vs, mut gs_so, mut ps, mut il, mut rs) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(create_vs(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), std::ptr::null_mut(), &mut vs), S_OK);
+        assert_eq!(
+            create_gs_so(
+                dev,
+                vs_bc.as_ptr() as *const c_void,
+                vs_bc.len(),
+                &so_decl,
+                1,
+                &so_stride,
+                1,
+                D3D11_SO_NO_RASTERIZED_STREAM,
+                std::ptr::null_mut(),
+                &mut gs_so,
+            ),
+            S_OK
+        );
+        assert_eq!(create_ps(dev, ps_bc.as_ptr() as *const c_void, ps_bc.len(), std::ptr::null_mut(), &mut ps), S_OK);
+        let ie = D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: b"POSITION\0".as_ptr(),
+            SemanticIndex: 0,
+            Format: 2, // R32G32B32A32_FLOAT
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: 0,
+            InstanceDataStepRate: 0,
+        };
+        assert_eq!(create_il(dev, &ie, 1, vs_bc.as_ptr() as *const c_void, vs_bc.len(), &mut il), S_OK);
+        let mut rdesc = D3D11_RASTERIZER_DESC::default_d3d11();
+        rdesc.CullMode = 1; // CULL_NONE
+        assert_eq!(create_rs(dev, &rdesc, &mut rs), S_OK);
+
+        // Bind pipeline and clear RT to black.
+        let black = [0.0f32; 4];
+        clear_rtv(ctx, rtv, &black);
+        om_set_rts(ctx, 1, &rtv, std::ptr::null_mut());
+        let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 8.0, Height: 8.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        rs_set_vp(ctx, 1, &vp);
+        rs_set_st(ctx, rs);
+        ia_set_il(ctx, il);
+        ia_set_topo(ctx, topology::TRIANGLELIST);
+        let stride = 16u32;
+        let zero_off = 0u32;
+        ia_set_vbs(ctx, 0, 1, &src_vb, &stride, &zero_off);
+        vs_set(ctx, vs, std::ptr::null(), 0);
+        gs_set(ctx, gs_so, std::ptr::null(), 0);
+        ps_set(ctx, ps, std::ptr::null(), 0);
+        ps_set_cbs(ctx, 0, 1, &cb);
+
+        // Pass 1: SO capture at offset 0 with D3D11_SO_NO_RASTERIZED_STREAM (must NOT rasterize!).
+        so_set_targets(ctx, 1, &so_buf, &zero_off);
+        let mut got_so: *mut c_void = std::ptr::null_mut();
+        so_get_targets(ctx, 1, &mut got_so);
+        assert_eq!(got_so, so_buf);
+        com_release(got_so);
+
+        draw_fn(ctx, 3, 0);
+        assert_eq!(
+            resources::buffer_from_ptr(so_buf).unwrap().so_written_bytes.load(std::sync::atomic::Ordering::Acquire),
+            48
+        );
+
+        // Confirm RT is still black (rasterization disabled!).
+        copy_res(ctx, stg_tex, rt);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE { pData: std::ptr::null_mut(), RowPitch: 0, DepthPitch: 0 };
+        assert_eq!(map_fn(ctx, stg_tex, 0, map_type::READ, 0, &mut mapped), S_OK);
+        let px_no_rast = std::ptr::read_unaligned(mapped.pData as *const u32);
+        unmap_fn(ctx, stg_tex, 0);
+        assert_eq!(px_no_rast, 0x0000_0000, "D3D11_SO_NO_RASTERIZED_STREAM must skip rasterization");
+
+        // Pass 2: SOSetTargets with -1 (0xFFFFFFFF) preserves offset and appends a second triangle.
+        let append_off = u32::MAX;
+        so_set_targets(ctx, 1, &so_buf, &append_off);
+        let mut q_so: *mut c_void = std::ptr::null_mut();
+        let mut q_ovf: *mut c_void = std::ptr::null_mut();
+        let qd_so = D3D11_QUERY_DESC { Query: query_kind::SO_STATISTICS, MiscFlags: 0 };
+        let qd_ovf = D3D11_QUERY_DESC { Query: query_kind::SO_OVERFLOW_PREDICATE, MiscFlags: 0 };
+        assert_eq!(create_query(dev, &qd_so, &mut q_so), S_OK);
+        assert_eq!(create_query(dev, &qd_ovf, &mut q_ovf), S_OK);
+
+        begin_q(ctx, q_so);
+        begin_q(ctx, q_ovf);
+        draw_fn(ctx, 3, 0); // fills bytes 48..96 (fits!)
+        draw_fn(ctx, 3, 0); // overflows 96-byte buffer!
+        end_q(ctx, q_so);
+        end_q(ctx, q_ovf);
+
+        let mut so_stats = D3D11_QUERY_DATA_SO_STATISTICS::default();
+        assert_eq!(
+            get_data(ctx, q_so, &mut so_stats as *mut _ as *mut c_void, 16, 0),
+            S_OK
+        );
+        assert_eq!(so_stats.NumPrimitivesWritten, 1);
+        assert_eq!(so_stats.PrimitivesStorageNeeded, 2);
+        let mut ovf_flag: BOOL = FALSE;
+        assert_eq!(
+            get_data(ctx, q_ovf, &mut ovf_flag as *mut BOOL as *mut c_void, 4, 0),
+            S_OK
+        );
+        assert_eq!(ovf_flag, TRUE);
+        com_release(q_so);
+        com_release(q_ovf);
+
+        assert_eq!(
+            resources::buffer_from_ptr(so_buf).unwrap().so_written_bytes.load(std::sync::atomic::Ordering::Acquire),
+            96
+        );
+        copy_res(ctx, stg_buf, so_buf);
+        assert_eq!(map_fn(ctx, stg_buf, 0, map_type::READ, 0, &mut mapped), S_OK);
+        let mut out_verts = [[0.0f32; 4]; 6];
+        std::ptr::copy_nonoverlapping(mapped.pData as *const u8, out_verts.as_mut_ptr() as *mut u8, 96);
+        unmap_fn(ctx, stg_buf, 0);
+        assert_eq!(&out_verts[0..3], &verts);
+        assert_eq!(&out_verts[3..6], &verts);
+
+        // Pass 3: Unbind SO & GS, bind `so_buf` as VB0, and render via DrawAuto()!
+        so_set_targets(ctx, 0, std::ptr::null(), std::ptr::null());
+        gs_set(ctx, std::ptr::null_mut(), std::ptr::null(), 0);
+        ia_set_vbs(ctx, 0, 1, &so_buf, &stride, &zero_off);
+        draw_auto_fn(ctx);
+
+        copy_res(ctx, stg_tex, rt);
+        assert_eq!(map_fn(ctx, stg_tex, 0, map_type::READ, 0, &mut mapped), S_OK);
+        let px_draw_auto = std::ptr::read_unaligned(
+            (mapped.pData as *const u8).add(4 * mapped.RowPitch as usize + 4 * 4) as *const u32,
+        );
+        unmap_fn(ctx, stg_tex, 0);
+        assert_eq!(
+            px_draw_auto, 0xFF00_FF00,
+            "DrawAuto must render green fullscreen triangle from SO buffer, got {px_draw_auto:#010x}"
+        );
+
+        // Pass 4: Deferred context SO Draw -> DrawAuto round-trip via ExecuteCommandList!
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        clear_rtv(ctx, rtv, &red);
+        let mut dctx: *mut c_void = std::ptr::null_mut();
+        assert_eq!(create_deferred(dev, 0, &mut dctx), S_OK);
+        om_set_rts(dctx, 1, &rtv, std::ptr::null_mut());
+        rs_set_vp(dctx, 1, &vp);
+        rs_set_st(dctx, rs);
+        ia_set_il(dctx, il);
+        ia_set_topo(dctx, topology::TRIANGLELIST);
+        ia_set_vbs(dctx, 0, 1, &src_vb, &stride, &zero_off);
+        vs_set(dctx, vs, std::ptr::null(), 0);
+        gs_set(dctx, gs_so, std::ptr::null(), 0);
+        ps_set(dctx, ps, std::ptr::null(), 0);
+        ps_set_cbs(dctx, 0, 1, &cb);
+        so_set_targets(dctx, 1, &so_buf_def, &zero_off);
+        draw_fn(dctx, 3, 0);
+        so_set_targets(dctx, 0, std::ptr::null(), std::ptr::null());
+        gs_set(dctx, std::ptr::null_mut(), std::ptr::null(), 0);
+        ia_set_vbs(dctx, 0, 1, &so_buf_def, &stride, &zero_off);
+        draw_auto_fn(dctx);
+
+        let mut cmd_list: *mut c_void = std::ptr::null_mut();
+        assert_eq!(finish_cl(dctx, FALSE, &mut cmd_list), S_OK);
+        assert!(!cmd_list.is_null());
+        exec_cl(ctx, cmd_list, FALSE);
+        com_release(cmd_list);
+        com_release(dctx);
+
+        copy_res(ctx, stg_tex, rt);
+        assert_eq!(map_fn(ctx, stg_tex, 0, map_type::READ, 0, &mut mapped), S_OK);
+        let px_def = std::ptr::read_unaligned(
+            (mapped.pData as *const u8).add(4 * mapped.RowPitch as usize + 4 * 4) as *const u32,
+        );
+        unmap_fn(ctx, stg_tex, 0);
+        assert_eq!(
+            px_def, 0xFF00_FF00,
+            "Deferred SO Draw -> DrawAuto replay must render green, got {px_def:#010x}"
+        );
+
+        // Pass 5: Indexed Draw + multi-slot split SO with gap + rasterized_stream = 0 (captures SO AND rasterizes!).
+        let ia_set_ib: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 19));
+        let draw_indexed_fn: unsafe extern "win64" fn(*mut c_void, u32, u32, i32) =
+            std::mem::transmute(vtbl_slot(ctx, 12));
+        let split_decl = [
+            D3D11_SO_DECLARATION_ENTRY {
+                Stream: 0,
+                SemanticName: b"POSITION\0".as_ptr(),
+                SemanticIndex: 0,
+                StartComponent: 0,
+                ComponentCount: 2,
+                OutputSlot: 0,
+            },
+            D3D11_SO_DECLARATION_ENTRY {
+                Stream: 0,
+                SemanticName: std::ptr::null(),
+                SemanticIndex: 0,
+                StartComponent: 0,
+                ComponentCount: 1,
+                OutputSlot: 0,
+            },
+            D3D11_SO_DECLARATION_ENTRY {
+                Stream: 0,
+                SemanticName: b"POSITION\0".as_ptr(),
+                SemanticIndex: 0,
+                StartComponent: 2,
+                ComponentCount: 2,
+                OutputSlot: 1,
+            },
+        ];
+        let split_strides = [12u32, 8u32];
+        let mut gs_split: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            create_gs_so(
+                dev,
+                vs_bc.as_ptr() as *const c_void,
+                vs_bc.len(),
+                split_decl.as_ptr(),
+                3,
+                split_strides.as_ptr(),
+                2,
+                0, // rasterized_stream = 0 -> rasterize AND stream out!
+                std::ptr::null_mut(),
+                &mut gs_split,
+            ),
+            S_OK
+        );
+        let idx_data: [u16; 3] = [0, 1, 2];
+        let ib_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: idx_data.as_ptr() as *const c_void,
+            SysMemPitch: 6,
+            SysMemSlicePitch: 6,
+        };
+        let ib_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::INDEX_BUFFER,
+            ..Default::default()
+        };
+        let slot0_seed = [0x1122_3344u32; 24];
+        let slot0_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: slot0_seed.as_ptr() as *const c_void,
+            SysMemPitch: 96,
+            SysMemSlicePitch: 96,
+        };
+        let (mut ib_so, mut so_s0, mut so_s1) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        assert_eq!(create_buf(dev, &ib_desc, &ib_init, &mut ib_so), S_OK);
+        assert_eq!(create_buf(dev, &so_buf_desc, &slot0_init, &mut so_s0), S_OK);
+        assert_eq!(create_buf(dev, &so_buf_desc, std::ptr::null(), &mut so_s1), S_OK);
+
+        clear_rtv(ctx, rtv, &black);
+        om_set_rts(ctx, 1, &rtv, std::ptr::null_mut());
+        rs_set_vp(ctx, 1, &vp);
+        rs_set_st(ctx, rs);
+        ia_set_il(ctx, il);
+        ia_set_topo(ctx, topology::TRIANGLELIST);
+        ia_set_vbs(ctx, 0, 1, &src_vb, &stride, &zero_off);
+        ia_set_ib(ctx, ib_so, 57, 0);
+        vs_set(ctx, vs, std::ptr::null(), 0);
+        gs_set(ctx, gs_split, std::ptr::null(), 0);
+        ps_set(ctx, ps, std::ptr::null(), 0);
+        ps_set_cbs(ctx, 0, 1, &cb);
+        let so_pair = [so_s0, so_s1];
+        let zero_pair = [0u32, 0u32];
+        so_set_targets(ctx, 2, so_pair.as_ptr(), zero_pair.as_ptr());
+        draw_indexed_fn(ctx, 3, 0, 0);
+
+        // Verify slot 0 has (x, y, preserved gap 0x11223344) for all 3 vertices (36 bytes).
+        assert_eq!(
+            resources::buffer_from_ptr(so_s0).unwrap().so_written_bytes.load(std::sync::atomic::Ordering::Acquire),
+            36
+        );
+        assert_eq!(
+            resources::buffer_from_ptr(so_s1).unwrap().so_written_bytes.load(std::sync::atomic::Ordering::Acquire),
+            24
+        );
+        copy_res(ctx, stg_buf, so_s0);
+        assert_eq!(map_fn(ctx, stg_buf, 0, map_type::READ, 0, &mut mapped), S_OK);
+        let mut s0_words = [0u32; 9];
+        std::ptr::copy_nonoverlapping(mapped.pData as *const u8, s0_words.as_mut_ptr() as *mut u8, 36);
+        unmap_fn(ctx, stg_buf, 0);
+        for v in 0..3 {
+            assert_eq!(f32::from_bits(s0_words[v * 3]), verts[v][0]);
+            assert_eq!(f32::from_bits(s0_words[v * 3 + 1]), verts[v][1]);
+            assert_eq!(s0_words[v * 3 + 2], 0x1122_3344, "SO gap dword must remain preserved");
+        }
+        copy_res(ctx, stg_buf, so_s1);
+        assert_eq!(map_fn(ctx, stg_buf, 0, map_type::READ, 0, &mut mapped), S_OK);
+        let mut s1_floats = [0.0f32; 6];
+        std::ptr::copy_nonoverlapping(mapped.pData as *const u8, s1_floats.as_mut_ptr() as *mut u8, 24);
+        unmap_fn(ctx, stg_buf, 0);
+        for v in 0..3 {
+            assert_eq!(s1_floats[v * 2], verts[v][2]);
+            assert_eq!(s1_floats[v * 2 + 1], verts[v][3]);
+        }
+        // Verify rasterized_stream = 0 ALSO rendered green to the RT!
+        copy_res(ctx, stg_tex, rt);
+        assert_eq!(map_fn(ctx, stg_tex, 0, map_type::READ, 0, &mut mapped), S_OK);
+        let px_rast_so = std::ptr::read_unaligned(
+            (mapped.pData as *const u8).add(4 * mapped.RowPitch as usize + 4 * 4) as *const u32,
+        );
+        unmap_fn(ctx, stg_tex, 0);
+        assert_eq!(px_rast_so, 0xFF00_FF00, "rasterized_stream=0 must both capture SO and rasterize green");
+
+        com_release(so_s1);
+        com_release(so_s0);
+        com_release(ib_so);
+        com_release(gs_split);
+        com_release(rs);
+        com_release(il);
+        com_release(ps);
+        com_release(gs_so);
+        com_release(vs);
+        com_release(rtv);
+        com_release(stg_tex);
+        com_release(rt);
+        com_release(cb);
+        com_release(stg_buf);
+        com_release(so_buf_def);
+        com_release(so_buf);
+        com_release(src_vb);
+        com_release(ctx);
+        com_release(dev);
+    }
+}
+
+#[test]
+fn pipeline_statistics_full_counters_and_indirect_readback() {
+    if d3d12_metal::metal::device().is_none()
+        || !dxil_metal::converter_available()
+        || !dxil_metal::dxilconv::available()
+    {
+        return;
+    }
+    unsafe {
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        let mut ctx: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            D3D11CreateDevice(
+                std::ptr::null_mut(),
+                driver_type::HARDWARE,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                0,
+                D3D11_SDK_VERSION,
+                &mut dev,
+                std::ptr::null_mut(),
+                &mut ctx,
+            ),
+            S_OK
+        );
+
+        let create_buf: unsafe extern "win64" fn(
+            *mut c_void, *const D3D11_BUFFER_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 3));
+        let create_tex2d: unsafe extern "win64" fn(
+            *mut c_void, *const D3D11_TEXTURE2D_DESC, *const D3D11_SUBRESOURCE_DATA, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 5));
+        let create_rtv_fn: unsafe extern "win64" fn(
+            *mut c_void, *mut c_void, *const D3D11_RENDER_TARGET_VIEW_DESC, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 9));
+        let create_il: unsafe extern "win64" fn(
+            *mut c_void, *const D3D11_INPUT_ELEMENT_DESC, u32, *const c_void, usize, *mut *mut c_void,
+        ) -> HRESULT = std::mem::transmute(vtbl_slot(dev, 11));
+        let create_vs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 12));
+        let create_ps: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 15));
+        let create_cs: unsafe extern "win64" fn(*mut c_void, *const c_void, usize, *mut c_void, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 18));
+        let create_query: unsafe extern "win64" fn(*mut c_void, *const D3D11_QUERY_DESC, *mut *mut c_void) -> HRESULT =
+            std::mem::transmute(vtbl_slot(dev, 24));
+
+        let ps_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 9));
+        let vs_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 11));
+        let draw_indexed: unsafe extern "win64" fn(*mut c_void, u32, u32, i32) =
+            std::mem::transmute(vtbl_slot(ctx, 12));
+        let draw_fn: unsafe extern "win64" fn(*mut c_void, u32, u32) = std::mem::transmute(vtbl_slot(ctx, 13));
+        let ia_set_il: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 17));
+        let ia_set_vbs: unsafe extern "win64" fn(
+            *mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32,
+        ) = std::mem::transmute(vtbl_slot(ctx, 18));
+        let ia_set_ib: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 19));
+        let ia_set_topo: unsafe extern "win64" fn(*mut c_void, u32) = std::mem::transmute(vtbl_slot(ctx, 24));
+        let begin_q: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 27));
+        let end_q: unsafe extern "win64" fn(*mut c_void, *mut c_void) = std::mem::transmute(vtbl_slot(ctx, 28));
+        let get_data: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void, u32, u32) -> HRESULT =
+            std::mem::transmute(vtbl_slot(ctx, 29));
+        let om_set_rts: unsafe extern "win64" fn(*mut c_void, u32, *const *mut c_void, *mut c_void) =
+            std::mem::transmute(vtbl_slot(ctx, 33));
+        let draw_idx_ind: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 39));
+        let draw_ind: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 40));
+        let dispatch_fn: unsafe extern "win64" fn(*mut c_void, u32, u32, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 41));
+        let dispatch_ind: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 42));
+        let rs_set_vp: unsafe extern "win64" fn(*mut c_void, u32, *const D3D11_VIEWPORT) =
+            std::mem::transmute(vtbl_slot(ctx, 44));
+        let cs_set: unsafe extern "win64" fn(*mut c_void, *mut c_void, *const *mut c_void, u32) =
+            std::mem::transmute(vtbl_slot(ctx, 69));
+
+        let verts: [[f32; 4]; 3] = [
+            [-1.0, -1.0, 0.0, 1.0],
+            [-1.0,  3.0, 0.0, 1.0],
+            [ 3.0, -1.0, 0.0, 1.0],
+        ];
+        let vb_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: verts.as_ptr() as *const c_void,
+            SysMemPitch: 48,
+            SysMemSlicePitch: 48,
+        };
+        let vb_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 48,
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::VERTEX_BUFFER,
+            ..Default::default()
+        };
+        // Strip with primitive restart cut 0xFFFF: [0, 1, 2, 0xFFFF, 0, 1, 2] -> 6 non-cut verts, 2 tris, 3 unique verts.
+        let strip_indices: [u16; 7] = [0, 1, 2, 0xFFFF, 0, 1, 2];
+        let ib_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: strip_indices.as_ptr() as *const c_void,
+            SysMemPitch: 14,
+            SysMemSlicePitch: 14,
+        };
+        let ib_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 16,
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::INDEX_BUFFER,
+            ..Default::default()
+        };
+        // Indirect arguments buffer:
+        // offset 0  (16B): DrawInstancedIndirect { vertex_count=3, instance_count=2, start_vertex=0, start_instance=0 }
+        // offset 32 (20B): DrawIndexedInstancedIndirect { index_count=3, instance_count=1, start_index=0, base_vertex=0, start_instance=0 }
+        // offset 64 (12B): DispatchIndirect { x=2, y=3, z=1 }
+        let mut ind_words = [0u32; 20];
+        ind_words[0] = 3;
+        ind_words[1] = 2;
+        ind_words[8] = 3;
+        ind_words[9] = 1;
+        ind_words[16] = 2;
+        ind_words[17] = 3;
+        ind_words[18] = 1;
+        let ind_init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: ind_words.as_ptr() as *const c_void,
+            SysMemPitch: 80,
+            SysMemSlicePitch: 80,
+        };
+        let ind_desc = D3D11_BUFFER_DESC {
+            ByteWidth: 80,
+            Usage: usage::DEFAULT,
+            BindFlags: 0,
+            MiscFlags: misc_flag::DRAWINDIRECT_ARGS,
+            ..Default::default()
+        };
+        let rt_desc = D3D11_TEXTURE2D_DESC {
+            Width: 8,
+            Height: 8,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: 28,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: usage::DEFAULT,
+            BindFlags: bind_flag::RENDER_TARGET,
+            ..Default::default()
+        };
+
+        let (mut vb, mut ib, mut ind_buf, mut rt, mut rtv) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(create_buf(dev, &vb_desc, &vb_init, &mut vb), S_OK);
+        assert_eq!(create_buf(dev, &ib_desc, &ib_init, &mut ib), S_OK);
+        assert_eq!(create_buf(dev, &ind_desc, &ind_init, &mut ind_buf), S_OK);
+        assert_eq!(create_tex2d(dev, &rt_desc, std::ptr::null(), &mut rt), S_OK);
+        assert_eq!(create_rtv_fn(dev, rt, std::ptr::null(), &mut rtv), S_OK);
+
+        let vs_bc = sm5_vs_passthrough();
+        let ps_bc = sm5_ps_cb0_color();
+        // Minimal cs_5_0 with [numthreads(4, 2, 1)] -> 8 threads per group.
+        let cs_shex = le_words(&[
+            0x0005_0050, 7,
+            0x0400_009b, 4, 2, 1,
+            0x0100_003e,
+        ]);
+        let cs_bc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &EMPTY_SIG),
+            (*b"OSGN", &EMPTY_SIG),
+            (*b"SHEX", &cs_shex),
+        ]);
+
+        let (mut vs, mut ps, mut cs, mut il, mut q) = (
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert_eq!(create_vs(dev, vs_bc.as_ptr() as *const c_void, vs_bc.len(), std::ptr::null_mut(), &mut vs), S_OK);
+        assert_eq!(create_ps(dev, ps_bc.as_ptr() as *const c_void, ps_bc.len(), std::ptr::null_mut(), &mut ps), S_OK);
+        assert_eq!(create_cs(dev, cs_bc.as_ptr() as *const c_void, cs_bc.len(), std::ptr::null_mut(), &mut cs), S_OK);
+        let ie = D3D11_INPUT_ELEMENT_DESC {
+            SemanticName: b"POSITION\0".as_ptr(),
+            SemanticIndex: 0,
+            Format: 2,
+            InputSlot: 0,
+            AlignedByteOffset: 0,
+            InputSlotClass: 0,
+            InstanceDataStepRate: 0,
+        };
+        assert_eq!(create_il(dev, &ie, 1, vs_bc.as_ptr() as *const c_void, vs_bc.len(), &mut il), S_OK);
+        let qd = D3D11_QUERY_DESC { Query: query_kind::PIPELINE_STATISTICS, MiscFlags: 0 };
+        assert_eq!(create_query(dev, &qd, &mut q), S_OK);
+
+        om_set_rts(ctx, 1, &rtv, std::ptr::null_mut());
+        let vp = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 8.0, Height: 8.0, MinDepth: 0.0, MaxDepth: 1.0 };
+        rs_set_vp(ctx, 1, &vp);
+        ia_set_il(ctx, il);
+        let stride = 16u32;
+        let zero = 0u32;
+        ia_set_vbs(ctx, 0, 1, &vb, &stride, &zero);
+        ia_set_ib(ctx, ib, 57, 0); // R16_UINT
+        vs_set(ctx, vs, std::ptr::null(), 0);
+        ps_set(ctx, ps, std::ptr::null(), 0);
+        cs_set(ctx, cs, std::ptr::null(), 0);
+
+        let stat_sz = std::mem::size_of::<D3D11_QUERY_DATA_PIPELINE_STATISTICS>() as u32;
+
+        // 1. Direct non-indexed draw + indexed strip draw with cut + direct dispatch.
+        begin_q(ctx, q);
+        ia_set_topo(ctx, topology::TRIANGLELIST);
+        draw_fn(ctx, 3, 0);
+        ia_set_topo(ctx, topology::TRIANGLESTRIP);
+        draw_indexed(ctx, 7, 0, 0);
+        dispatch_fn(ctx, 1, 2, 1); // 2 * (4*2*1) = 16 threads
+        end_q(ctx, q);
+
+        let mut st = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
+        assert_eq!(get_data(ctx, q, &mut st as *mut _ as *mut c_void, stat_sz, 0), S_OK);
+        assert_eq!(st.IAVertices, 3 + 6);
+        assert_eq!(st.IAPrimitives, 1 + 2);
+        assert_eq!(st.VSInvocations, 3 + 3);
+        assert_eq!(st.CInvocations, 3);
+        assert_eq!(st.CPrimitives, 3);
+        assert_eq!(st.PSInvocations, 64 + 64);
+        assert_eq!(st.CSInvocations, 16);
+        assert_eq!(st.GSInvocations, 0);
+        assert_eq!(st.GSPrimitives, 0);
+        assert_eq!(st.HSInvocations, 0);
+        assert_eq!(st.DSInvocations, 0);
+
+        // 2. Null PS produces CInvocations/CPrimitives > 0 and PSInvocations == 0.
+        ps_set(ctx, std::ptr::null_mut(), std::ptr::null(), 0);
+        ia_set_topo(ctx, topology::TRIANGLELIST);
+        begin_q(ctx, q);
+        draw_fn(ctx, 3, 0);
+        end_q(ctx, q);
+        st = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
+        assert_eq!(get_data(ctx, q, &mut st as *mut _ as *mut c_void, stat_sz, 0), S_OK);
+        assert_eq!(st.CInvocations, 1);
+        assert_eq!(st.CPrimitives, 1);
+        assert_eq!(st.PSInvocations, 0);
+
+        // 3. Indirect draw, indexed indirect draw, and DispatchIndirect readback into PIPELINE_STATISTICS!
+        ps_set(ctx, ps, std::ptr::null(), 0);
+        ia_set_topo(ctx, topology::TRIANGLELIST);
+        begin_q(ctx, q);
+        draw_ind(ctx, ind_buf, 0);       // 3 verts * 2 inst = 6 verts, 2 prims
+        draw_idx_ind(ctx, ind_buf, 32);  // 3 indices * 1 inst = 3 verts, 1 prim
+        dispatch_ind(ctx, ind_buf, 64);  // 2*3*1 groups * 8 threads = 48 threads
+        end_q(ctx, q);
+        st = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
+        assert_eq!(get_data(ctx, q, &mut st as *mut _ as *mut c_void, stat_sz, 0), S_OK);
+        assert_eq!(st.IAVertices, 6 + 3);
+        assert_eq!(st.IAPrimitives, 2 + 1);
+        assert_eq!(st.VSInvocations, 6 + 3);
+        assert_eq!(st.CInvocations, 3);
+        assert_eq!(st.CPrimitives, 3);
+        assert_eq!(st.PSInvocations, 64 + 64);
+        assert_eq!(st.CSInvocations, 48);
+
+        // Repeated GetData returns the exact same counters without double-counting indirect args.
+        let mut st2 = D3D11_QUERY_DATA_PIPELINE_STATISTICS::default();
+        assert_eq!(get_data(ctx, q, &mut st2 as *mut _ as *mut c_void, stat_sz, 0), S_OK);
+        assert_eq!(st2.IAVertices, st.IAVertices);
+        assert_eq!(st2.CSInvocations, st.CSInvocations);
+
+        com_release(q);
+        com_release(il);
+        com_release(cs);
+        com_release(ps);
+        com_release(vs);
+        com_release(rtv);
+        com_release(rt);
+        com_release(ind_buf);
+        com_release(ib);
+        com_release(vb);
         com_release(ctx);
         com_release(dev);
     }

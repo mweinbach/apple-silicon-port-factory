@@ -1,6 +1,7 @@
 //! Direct3D 11 shader objects, fixed-function state objects, queries,
 //! deferred command lists, and canonical D3D11->D3D12 root signatures.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -14,8 +15,10 @@ use dxil_metal::root_signature::{
 };
 use dxil_metal::InputElement;
 
+use crate::types::*;
+
 use super::com::*;
-use super::context::RecordedCmd;
+use super::context::{ComRef, RecordedCmd};
 use super::device::DeviceCore;
 use super::types::*;
 
@@ -297,6 +300,301 @@ pub struct CachedComputePso {
 }
 
 // ---------------------------------------------------------------------------
+// Stream Output layout metadata (CreateGeometryShaderWithStreamOutput)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamOutputEntry {
+    pub stream: u32,
+    /// `None` denotes a padding gap (`D3D11_SO_DECLARATION_ENTRY::SemanticName == NULL`).
+    pub semantic_name: Option<String>,
+    pub semantic_index: u32,
+    pub start_component: u8,
+    pub component_count: u8,
+    pub output_slot: u8,
+    /// Byte offset within the target SO buffer slot record.
+    pub byte_offset: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamOutputLayout {
+    pub entries: Vec<StreamOutputEntry>,
+    /// Effective byte stride per SO buffer slot (`0..4`); `0` when slot has no entries.
+    pub buffer_strides: [u32; D3D11_SO_BUFFER_SLOT_COUNT],
+    /// Stream index forwarded to the rasterizer (`0..4`) or `D3D11_SO_NO_RASTERIZED_STREAM`.
+    pub rasterized_stream: u32,
+    /// True when `rasterized_stream == D3D11_SO_NO_RASTERIZED_STREAM`.
+    pub rasterization_disabled: bool,
+    /// True when created from Vertex/Domain shader bytecode (D3D11 pass-through SO).
+    pub is_passthrough: bool,
+}
+
+// ---------------------------------------------------------------------------
+// ClassLinkage (9 slots) & ClassInstance (11 slots)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct NamedClassInstanceMeta {
+    desc: D3D11_CLASS_INSTANCE_DESC,
+    type_name: String,
+}
+
+#[derive(Default)]
+struct ClassLinkageState {
+    type_ids: HashMap<String, u32>,
+    next_instance_id: u32,
+    named_instances: HashMap<(String, u32), NamedClassInstanceMeta>,
+}
+
+impl ClassLinkageState {
+    fn intern_type_id(&mut self, type_name: &str) -> u32 {
+        if let Some(&id) = self.type_ids.get(type_name) {
+            return id;
+        }
+        let id = self.type_ids.len() as u32;
+        self.type_ids.insert(type_name.to_owned(), id);
+        id
+    }
+}
+
+pub struct ClassLinkageInner {
+    pub device: Arc<DeviceCore>,
+    state: Mutex<ClassLinkageState>,
+}
+
+impl ClassLinkageInner {
+    pub fn new(device: Arc<DeviceCore>) -> Self {
+        Self { device, state: Mutex::new(ClassLinkageState::default()) }
+    }
+}
+
+pub struct D3d11ClassLinkage {
+    pub inner: Arc<ClassLinkageInner>,
+}
+
+impl HasDeviceCore for D3d11ClassLinkage {
+    fn device_core(&self) -> &Arc<DeviceCore> { &self.inner.device }
+}
+
+pub struct ClassInstanceInner {
+    pub device: Arc<DeviceCore>,
+    pub desc: D3D11_CLASS_INSTANCE_DESC,
+    pub instance_name: String,
+    pub type_name: String,
+}
+
+pub struct D3d11ClassInstance {
+    pub linkage_com: ComRef,
+    pub inner: Arc<ClassInstanceInner>,
+}
+
+impl HasDeviceCore for D3d11ClassInstance {
+    fn device_core(&self) -> &Arc<DeviceCore> { &self.inner.device }
+}
+
+unsafe fn write_cstr_out(text: &str, out_buf: *mut u8, buf_len: *mut usize) {
+    if buf_len.is_null() {
+        return;
+    }
+    let needed = text.len() + 1;
+    if out_buf.is_null() {
+        std::ptr::write_unaligned(buf_len, needed);
+        return;
+    }
+    let cap = std::ptr::read_unaligned(buf_len);
+    if cap == 0 {
+        std::ptr::write_unaligned(buf_len, needed);
+        return;
+    }
+    let copy_len = text.len().min(cap - 1);
+    if copy_len > 0 {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), out_buf, copy_len);
+    }
+    std::ptr::write_unaligned(out_buf.add(copy_len), 0u8);
+    std::ptr::write_unaligned(buf_len, copy_len + 1);
+}
+
+unsafe extern "win64" fn cl_get_class_instance(
+    this: *mut Obj<D3d11ClassLinkage>,
+    instance_name: *const u8,
+    instance_index: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
+    }
+    if instance_name.is_null() || out.is_null() {
+        return d11_failed!(E_INVALIDARG, "ID3D11ClassLinkage::GetClassInstance: null name or out ptr");
+    }
+    let name = String::from_utf8_lossy(crate::strings::cstr_slice(instance_name)).into_owned();
+    if name.is_empty() {
+        return d11_failed!(E_INVALIDARG, "ID3D11ClassLinkage::GetClassInstance: empty instance name");
+    }
+    let linkage = Obj::get(this);
+    let (desc, type_name) = {
+        let mut st = linkage.inner.state.lock().unwrap();
+        let key = (name.clone(), instance_index);
+        if let Some(meta) = st.named_instances.get(&key) {
+            (meta.desc, meta.type_name.clone())
+        } else {
+            let type_id = st.intern_type_id(&name);
+            let instance_id = st.next_instance_id;
+            st.next_instance_id = st.next_instance_id.wrapping_add(1);
+            let desc = D3D11_CLASS_INSTANCE_DESC {
+                InstanceId: instance_id,
+                InstanceIndex: instance_index,
+                TypeId: type_id,
+                ConstantBuffer: 0,
+                BaseConstantBufferOffset: 0,
+                BaseTexture: 0,
+                BaseSampler: 0,
+                Created: FALSE,
+            };
+            st.named_instances.insert(
+                key,
+                NamedClassInstanceMeta { desc, type_name: name.clone() },
+            );
+            (desc, name.clone())
+        }
+    };
+    let inst = Obj::new(D3d11ClassInstance {
+        linkage_com: ComRef::from_borrowed(this as *mut c_void),
+        inner: Arc::new(ClassInstanceInner {
+            device: linkage.inner.device.clone(),
+            desc,
+            instance_name: name,
+            type_name,
+        }),
+    });
+    std::ptr::write_unaligned(out, inst as *mut c_void);
+    S_OK
+}
+
+unsafe extern "win64" fn cl_create_class_instance(
+    this: *mut Obj<D3d11ClassLinkage>,
+    type_name: *const u8,
+    cb_offset: u32,
+    cb_vector_offset: u32,
+    tex_offset: u32,
+    samp_offset: u32,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
+    }
+    if type_name.is_null() || out.is_null() {
+        return d11_failed!(E_INVALIDARG, "ID3D11ClassLinkage::CreateClassInstance: null type name or out ptr");
+    }
+    let tname = String::from_utf8_lossy(crate::strings::cstr_slice(type_name)).into_owned();
+    if tname.is_empty() {
+        return d11_failed!(E_INVALIDARG, "ID3D11ClassLinkage::CreateClassInstance: empty type name");
+    }
+    if cb_offset >= D3D11_COMMONSHADER_CONSTANT_BUFFER_API_SLOT_COUNT as u32
+        || cb_vector_offset >= D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT
+        || tex_offset >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT as u32
+        || samp_offset >= D3D11_COMMONSHADER_SAMPLER_SLOT_COUNT as u32
+    {
+        return d11_failed!(
+            E_INVALIDARG,
+            "ID3D11ClassLinkage::CreateClassInstance({tname:?}): offset out of range (cb={cb_offset}, vec={cb_vector_offset}, tex={tex_offset}, samp={samp_offset})"
+        );
+    }
+    let linkage = Obj::get(this);
+    let desc = {
+        let mut st = linkage.inner.state.lock().unwrap();
+        let type_id = st.intern_type_id(&tname);
+        let instance_id = st.next_instance_id;
+        st.next_instance_id = st.next_instance_id.wrapping_add(1);
+        D3D11_CLASS_INSTANCE_DESC {
+            InstanceId: instance_id,
+            InstanceIndex: 0,
+            TypeId: type_id,
+            ConstantBuffer: cb_offset,
+            BaseConstantBufferOffset: cb_vector_offset,
+            BaseTexture: tex_offset,
+            BaseSampler: samp_offset,
+            Created: TRUE,
+        }
+    };
+    let inst = Obj::new(D3d11ClassInstance {
+        linkage_com: ComRef::from_borrowed(this as *mut c_void),
+        inner: Arc::new(ClassInstanceInner {
+            device: linkage.inner.device.clone(),
+            desc,
+            instance_name: String::new(),
+            type_name: tname,
+        }),
+    });
+    std::ptr::write_unaligned(out, inst as *mut c_void);
+    S_OK
+}
+
+unsafe extern "win64" fn ci_get_class_linkage(this: *mut Obj<D3d11ClassInstance>, out: *mut *mut c_void) {
+    Obj::get(this).linkage_com.copy_out(out);
+}
+
+unsafe extern "win64" fn ci_get_desc(this: *mut Obj<D3d11ClassInstance>, out: *mut D3D11_CLASS_INSTANCE_DESC) {
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, Obj::get(this).inner.desc);
+    }
+}
+
+unsafe extern "win64" fn ci_get_instance_name(
+    this: *mut Obj<D3d11ClassInstance>,
+    out_name: *mut u8,
+    buf_len: *mut usize,
+) {
+    write_cstr_out(&Obj::get(this).inner.instance_name, out_name, buf_len);
+}
+
+unsafe extern "win64" fn ci_get_type_name(
+    this: *mut Obj<D3d11ClassInstance>,
+    out_name: *mut u8,
+    buf_len: *mut usize,
+) {
+    write_cstr_out(&Obj::get(this).inner.type_name, out_name, buf_len);
+}
+
+static CLASS_LINKAGE_CLASS: OnceLock<Class> = OnceLock::new();
+static CLASS_INSTANCE_CLASS: OnceLock<Class> = OnceLock::new();
+
+impl ComClass for D3d11ClassLinkage {
+    const TRACE_RELEASE: bool = false;
+    fn class() -> &'static Class {
+        class_once(&CLASS_LINKAGE_CLASS, || {
+            let mut s = child_slots::<D3d11ClassLinkage>();
+            s.push(("GetClassInstance", Some(cl_get_class_instance as *const ())));
+            s.push(("CreateClassInstance", Some(cl_create_class_instance as *const ())));
+            debug_assert_eq!(s.len(), 9);
+            Class {
+                name: "ID3D11ClassLinkage",
+                vtbl: build_vtable("ID3D11ClassLinkage", &s),
+                iids: &[IID_ID3D11DeviceChild, IID_ID3D11ClassLinkage],
+            }
+        })
+    }
+}
+
+impl ComClass for D3d11ClassInstance {
+    const TRACE_RELEASE: bool = false;
+    fn class() -> &'static Class {
+        class_once(&CLASS_INSTANCE_CLASS, || {
+            let mut s = child_slots::<D3d11ClassInstance>();
+            s.push(("GetClassLinkage", Some(ci_get_class_linkage as *const ())));
+            s.push(("GetDesc", Some(ci_get_desc as *const ())));
+            s.push(("GetInstanceName", Some(ci_get_instance_name as *const ())));
+            s.push(("GetTypeName", Some(ci_get_type_name as *const ())));
+            debug_assert_eq!(s.len(), 11);
+            Class {
+                name: "ID3D11ClassInstance",
+                vtbl: build_vtable("ID3D11ClassInstance", &s),
+                iids: &[IID_ID3D11DeviceChild, IID_ID3D11ClassInstance],
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shaders: VertexShader, PixelShader, ComputeShader (7 slots each)
 // ---------------------------------------------------------------------------
 
@@ -305,19 +603,26 @@ pub struct ShaderBlob {
     pub id: u32,
     pub bytecode: Vec<u8>,
     pub hash: u128,
+    pub stream_output: Option<StreamOutputLayout>,
+    pub class_linkage: Option<Arc<ClassLinkageInner>>,
 }
 
 pub struct ComputeShaderInner {
     pub device: Arc<DeviceCore>,
     pub bytecode: Vec<u8>,
     pub hash: u128,
+    pub class_linkage: Option<Arc<ClassLinkageInner>>,
     pso: OnceLock<Result<Arc<CachedComputePso>, String>>,
 }
 
 impl ComputeShaderInner {
-    pub fn new(device: Arc<DeviceCore>, bytecode: Vec<u8>) -> Self {
+    pub fn new(
+        device: Arc<DeviceCore>,
+        bytecode: Vec<u8>,
+        class_linkage: Option<Arc<ClassLinkageInner>>,
+    ) -> Self {
         let hash = dxil_metal::hash::hash128(&bytecode);
-        let s = Self { device, bytecode, hash, pso: OnceLock::new() };
+        let s = Self { device, bytecode, hash, class_linkage, pso: OnceLock::new() };
         // Eagerly compile when both Metal Shader Converter and (if SM4/5) dxilconv are ready.
         let is_sm4 = dxil_metal::dxbc::Container::parse(&s.bytecode)
             .map(|c| c.is_sm4_bytecode())
@@ -707,6 +1012,31 @@ impl ComClass for D3d11SamplerState {
 // Query / Predicate (9 slots: 0..6 DeviceChild, 7 GetDataSize, 8 GetDesc)
 // ---------------------------------------------------------------------------
 
+/// Deferred indirect draw/dispatch argument sample resolved into `pipeline_stats`
+/// inside `GetData(PIPELINE_STATISTICS)` after the GPU submission completes.
+#[derive(Clone)]
+pub enum PendingIndirectStat {
+    Draw {
+        args: Arc<MtlResource>,
+        byte_offset: u64,
+        indexed: bool,
+        topology: u32,
+        gs_instances: Option<u32>,
+        has_hs: bool,
+        has_ds: bool,
+        ds_output_primitive: u32,
+        has_ps: bool,
+        rasterization_disabled: bool,
+        viewport_area: u64,
+        ib: Option<(Arc<MtlResource>, u64, u32, u32)>,
+    },
+    Dispatch {
+        args: Arc<MtlResource>,
+        byte_offset: u64,
+        threadgroup: [u32; 3],
+    },
+}
+
 pub struct QueryRuntime {
     pub ended: bool,
     pub submitted: bool,
@@ -715,6 +1045,9 @@ pub struct QueryRuntime {
     pub slot: u32,
     pub readback: Option<Arc<MtlResource>>,
     pub pipeline_stats: D3D11_QUERY_DATA_PIPELINE_STATISTICS,
+    pub pending_indirect_stats: Vec<PendingIndirectStat>,
+    pub so_stats: D3D11_QUERY_DATA_SO_STATISTICS,
+    pub so_overflow: bool,
 }
 
 pub struct QueryInner {
@@ -970,6 +1303,12 @@ pub unsafe fn query_from_ptr(p: *mut c_void) -> Option<Arc<QueryInner>> {
 }
 pub unsafe fn cmdlist_from_ptr(p: *mut c_void) -> Option<Arc<CommandListInner>> {
     Obj::<D3d11CommandList>::from_iface(p).map(|o| Obj::get(o).inner.clone())
+}
+pub unsafe fn class_linkage_from_ptr(p: *mut c_void) -> Option<Arc<ClassLinkageInner>> {
+    Obj::<D3d11ClassLinkage>::from_iface(p).map(|o| Obj::get(o).inner.clone())
+}
+pub unsafe fn class_instance_from_ptr(p: *mut c_void) -> Option<Arc<ClassInstanceInner>> {
+    Obj::<D3d11ClassInstance>::from_iface(p).map(|o| Obj::get(o).inner.clone())
 }
 
 // ---------------------------------------------------------------------------

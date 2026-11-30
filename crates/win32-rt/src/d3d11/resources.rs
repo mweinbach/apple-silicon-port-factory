@@ -161,6 +161,9 @@ pub struct ResourceCore {
     pub mapped: Mutex<HashMap<u32, MapState>>,
     pub eviction_priority: AtomicU32,
     pub min_lod_bits: AtomicU32,
+    /// Current stream-output filled byte offset on this buffer (updated by `SOSetTargets`
+    /// with non-`-1` offsets and by SO draws; consumed by `DrawAuto`).
+    pub so_written_bytes: AtomicU32,
     /// Assigned legacy KMT shared handle from `IDXGIResource::GetSharedHandle` (0 if none).
     legacy_shared_handle: AtomicUsize,
     /// True once this resource has been opened on at least one other `DeviceCore`.
@@ -349,6 +352,7 @@ impl ResourceCore {
             mapped: Mutex::new(HashMap::new()),
             eviction_priority: AtomicU32::new(0x7800_0000), // DXGI_RESOURCE_PRIORITY_NORMAL
             min_lod_bits: AtomicU32::new(0),
+            so_written_bytes: AtomicU32::new(0),
             legacy_shared_handle: AtomicUsize::new(0),
             has_remote_devices: AtomicBool::new(false),
             shared_devices: Mutex::new(Vec::new()),
