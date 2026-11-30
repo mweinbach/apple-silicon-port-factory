@@ -13,8 +13,8 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::strings::{
     decode_cp, encode_cp, read_ansi_bytes_z, read_ansi_z, read_wide_units_z, read_wide_z, to_wide_z,
@@ -307,8 +307,11 @@ struct GuestCollationCtx {
     guest_arg: usize,
 }
 
-#[derive(Default)]
+static NEXT_DB_HOOKS_GEN: AtomicU64 = AtomicU64::new(1);
+
 struct DbHooks {
+    generation: u64,
+    gc_registered: bool,
     busy: Option<Box<GuestHook>>,
     progress: Option<Box<GuestHook>>,
     commit: Option<Box<GuestHook>>,
@@ -321,9 +324,160 @@ struct DbHooks {
     collation_needed: Option<Box<GuestHook>>,
 }
 
+impl Default for DbHooks {
+    fn default() -> Self {
+        Self {
+            generation: NEXT_DB_HOOKS_GEN.fetch_add(1, Ordering::Relaxed),
+            gc_registered: false,
+            busy: None,
+            progress: None,
+            commit: None,
+            rollback: None,
+            update: None,
+            trace: None,
+            profile: None,
+            authorizer: None,
+            wal: None,
+            collation_needed: None,
+        }
+    }
+}
+
 fn db_hooks_map() -> &'static Mutex<HashMap<usize, DbHooks>> {
     static MAP: OnceLock<Mutex<HashMap<usize, DbHooks>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct DbCleanupToken {
+    db_key: usize,
+    generation: u64,
+    armed: Arc<AtomicBool>,
+}
+
+unsafe extern "C" fn db_hooks_sentinel_func(
+    _ctx: *mut c_void,
+    _argc: c_int,
+    _argv: *mut *mut c_void,
+) {}
+
+unsafe extern "C" fn db_hooks_destroy_trampoline(p: *mut c_void) {
+    if p.is_null() {
+        return;
+    }
+    let token = Box::from_raw(p as *mut DbCleanupToken);
+    if !token.armed.load(Ordering::Acquire) {
+        return;
+    }
+    let removed = {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&token.db_key)
+            .is_some_and(|h| h.generation == token.generation)
+        {
+            map.remove(&token.db_key)
+        } else {
+            None
+        }
+    };
+    drop(removed);
+}
+
+/// Register a connection-lifetime sentinel function on `db` via
+/// `sqlite3_create_function_v2` so its `xDestroy` callback frees `DbHooks` at
+/// the exact moment SQLite destroys `db` — including after deferred
+/// `sqlite3_close_v2` when outstanding statements/blobs/backups are finalized.
+unsafe fn ensure_db_hooks_gc(db: *mut c_void) {
+    if db.is_null() {
+        return;
+    }
+    let key = db as usize;
+    let generation = {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(&key) else {
+            return;
+        };
+        if entry.gc_registered {
+            return;
+        }
+        entry.gc_registered = true;
+        entry.generation
+    };
+    let Some(create_fn) = sql_sym!(
+        "sqlite3_create_function_v2",
+        unsafe extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            c_int,
+            c_int,
+            *mut c_void,
+            Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+            Option<unsafe extern "C" fn(*mut c_void)>,
+        ) -> c_int
+    ) else {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&key) {
+            if entry.generation == generation {
+                entry.gc_registered = false;
+            }
+        }
+        return;
+    };
+    let armed = Arc::new(AtomicBool::new(false));
+    let token = Box::into_raw(Box::new(DbCleanupToken {
+        db_key: key,
+        generation,
+        armed: Arc::clone(&armed),
+    }));
+    let rc = create_fn(
+        db,
+        b"\x01__pf_winsqlite3_hooks_gc\0".as_ptr() as *const c_char,
+        0,
+        SQLITE_UTF8,
+        token as *mut c_void,
+        Some(db_hooks_sentinel_func),
+        None,
+        None,
+        Some(db_hooks_destroy_trampoline),
+    );
+    if rc == SQLITE_OK {
+        armed.store(true, Ordering::Release);
+    } else {
+        // SQLite invokes xDestroy on failure except SQLITE_MISUSE; `armed == false`
+        // ensures xDestroy drops only the token without touching active DbHooks.
+        if rc == SQLITE_MISUSE {
+            drop(Box::from_raw(token));
+        }
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&key) {
+            if entry.generation == generation {
+                entry.gc_registered = false;
+            }
+        }
+    }
+}
+
+unsafe fn set_db_hook(
+    db: *mut c_void,
+    hook: Option<Box<GuestHook>>,
+    slot: impl FnOnce(&mut DbHooks) -> &mut Option<Box<GuestHook>>,
+) -> Option<Box<GuestHook>> {
+    let install = hook.is_some();
+    let prev = {
+        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
+        if install {
+            std::mem::replace(slot(map.entry(db as usize).or_default()), hook)
+        } else if let Some(entry) = map.get_mut(&(db as usize)) {
+            std::mem::replace(slot(entry), None)
+        } else {
+            None
+        }
+    };
+    if install {
+        ensure_db_hooks_gc(db);
+    }
+    prev
 }
 
 unsafe extern "C" fn busy_trampoline(ctx: *mut c_void, count: c_int) -> c_int {
@@ -902,8 +1056,12 @@ pub unsafe extern "win64" fn sqlite3_close(db: *mut c_void) -> c_int {
     };
     let rc = f(db);
     if rc == SQLITE_OK && !db.is_null() {
+        // When `gc_registered` is true, SQLite already invoked `db_hooks_destroy_trampoline`
+        // synchronously before returning SQLITE_OK. Only clean up fallback entries here.
         let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&(db as usize));
+        if map.get(&(db as usize)).is_some_and(|e| !e.gc_registered) {
+            map.remove(&(db as usize));
+        }
     }
     rc
 }
@@ -912,12 +1070,11 @@ pub unsafe extern "win64" fn sqlite3_close_v2(db: *mut c_void) -> c_int {
     let Some(f) = sql_sym!("sqlite3_close_v2", unsafe extern "C" fn(*mut c_void) -> c_int) else {
         return SQLITE_OK;
     };
-    let rc = f(db);
-    if rc == SQLITE_OK && !db.is_null() {
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&(db as usize));
-    }
-    rc
+    // `sqlite3_close_v2` returns SQLITE_OK immediately even when unfinalized
+    // statements, blobs, or backups keep `db` alive as a zombie connection.
+    // Hook contexts stay owned in `db_hooks_map()` until SQLite invokes
+    // `db_hooks_destroy_trampoline` upon actual connection destruction.
+    f(db)
 }
 
 pub unsafe extern "win64" fn sqlite3_errcode(db: *mut c_void) -> c_int {
@@ -4008,10 +4165,7 @@ pub unsafe extern "win64" fn sqlite3_busy_handler(
     }
     if callback == 0 {
         let rc = f(db, None, std::ptr::null_mut());
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = map.get_mut(&(db as usize)) {
-            e.busy = None;
-        }
+        let _ = set_db_hook(db, None, |e| &mut e.busy);
         return rc;
     }
     let hook = Box::new(GuestHook {
@@ -4021,8 +4175,7 @@ pub unsafe extern "win64" fn sqlite3_busy_handler(
     let ptr = (&*hook as *const GuestHook) as *mut c_void;
     let rc = f(db, Some(busy_trampoline), ptr);
     if rc == SQLITE_OK {
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(db as usize).or_default().busy = Some(hook);
+        let _ = set_db_hook(db, Some(hook), |e| &mut e.busy);
     }
     rc
 }
@@ -4049,10 +4202,7 @@ pub unsafe extern "win64" fn sqlite3_progress_handler(
     }
     if callback == 0 || n_ops <= 0 {
         f(db, 0, None, std::ptr::null_mut());
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = map.get_mut(&(db as usize)) {
-            e.progress = None;
-        }
+        let _ = set_db_hook(db, None, |e| &mut e.progress);
         return;
     }
     let hook = Box::new(GuestHook {
@@ -4061,8 +4211,7 @@ pub unsafe extern "win64" fn sqlite3_progress_handler(
     });
     let ptr = (&*hook as *const GuestHook) as *mut c_void;
     f(db, n_ops, Some(progress_trampoline), ptr);
-    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(db as usize).or_default().progress = Some(hook);
+    let _ = set_db_hook(db, Some(hook), |e| &mut e.progress);
 }
 
 pub unsafe extern "win64" fn sqlite3_commit_hook(
@@ -4095,8 +4244,7 @@ pub unsafe extern "win64" fn sqlite3_commit_hook(
         f(db, Some(commit_trampoline), ptr);
         Some(hook)
     };
-    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-    let prev = map.entry(db as usize).or_default().commit.replace_with_opt(new_hook);
+    let prev = set_db_hook(db, new_hook, |e| &mut e.commit);
     prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
 }
 
@@ -4130,8 +4278,7 @@ pub unsafe extern "win64" fn sqlite3_rollback_hook(
         f(db, Some(rollback_trampoline), ptr);
         Some(hook)
     };
-    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-    let prev = map.entry(db as usize).or_default().rollback.replace_with_opt(new_hook);
+    let prev = set_db_hook(db, new_hook, |e| &mut e.rollback);
     prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
 }
 
@@ -4165,8 +4312,7 @@ pub unsafe extern "win64" fn sqlite3_update_hook(
         f(db, Some(update_trampoline), ptr);
         Some(hook)
     };
-    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-    let prev = map.entry(db as usize).or_default().update.replace_with_opt(new_hook);
+    let prev = set_db_hook(db, new_hook, |e| &mut e.update);
     prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
 }
 
@@ -4200,8 +4346,7 @@ pub unsafe extern "win64" fn sqlite3_trace(
         f(db, Some(trace_trampoline), ptr);
         Some(hook)
     };
-    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-    let prev = map.entry(db as usize).or_default().trace.replace_with_opt(new_hook);
+    let prev = set_db_hook(db, new_hook, |e| &mut e.trace);
     prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
 }
 
@@ -4227,10 +4372,7 @@ pub unsafe extern "win64" fn sqlite3_trace_v2(
     }
     if callback == 0 || mask == 0 {
         let rc = f(db, 0, None, std::ptr::null_mut());
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = map.get_mut(&(db as usize)) {
-            e.trace = None;
-        }
+        let _ = set_db_hook(db, None, |e| &mut e.trace);
         return rc;
     }
     let hook = Box::new(GuestHook {
@@ -4240,8 +4382,7 @@ pub unsafe extern "win64" fn sqlite3_trace_v2(
     let ptr = (&*hook as *const GuestHook) as *mut c_void;
     let rc = f(db, mask, Some(trace_v2_trampoline), ptr);
     if rc == SQLITE_OK {
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(db as usize).or_default().trace = Some(hook);
+        let _ = set_db_hook(db, Some(hook), |e| &mut e.trace);
     }
     rc
 }
@@ -4276,8 +4417,7 @@ pub unsafe extern "win64" fn sqlite3_profile(
         f(db, Some(profile_trampoline), ptr);
         Some(hook)
     };
-    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-    let prev = map.entry(db as usize).or_default().profile.replace_with_opt(new_hook);
+    let prev = set_db_hook(db, new_hook, |e| &mut e.profile);
     prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
 }
 
@@ -4310,10 +4450,7 @@ pub unsafe extern "win64" fn sqlite3_set_authorizer(
     }
     if callback == 0 {
         let rc = f(db, None, std::ptr::null_mut());
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = map.get_mut(&(db as usize)) {
-            e.authorizer = None;
-        }
+        let _ = set_db_hook(db, None, |e| &mut e.authorizer);
         return rc;
     }
     let hook = Box::new(GuestHook {
@@ -4323,8 +4460,7 @@ pub unsafe extern "win64" fn sqlite3_set_authorizer(
     let ptr = (&*hook as *const GuestHook) as *mut c_void;
     let rc = f(db, Some(authorizer_trampoline), ptr);
     if rc == SQLITE_OK {
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(db as usize).or_default().authorizer = Some(hook);
+        let _ = set_db_hook(db, Some(hook), |e| &mut e.authorizer);
     }
     rc
 }
@@ -4359,8 +4495,7 @@ pub unsafe extern "win64" fn sqlite3_wal_hook(
         f(db, Some(wal_trampoline), ptr);
         Some(hook)
     };
-    let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-    let prev = map.entry(db as usize).or_default().wal.replace_with_opt(new_hook);
+    let prev = set_db_hook(db, new_hook, |e| &mut e.wal);
     prev.map_or(std::ptr::null_mut(), |h| h.guest_arg as *mut c_void)
 }
 
@@ -4384,10 +4519,7 @@ pub unsafe extern "win64" fn sqlite3_collation_needed(
     }
     if callback == 0 {
         let rc = f(db, std::ptr::null_mut(), None);
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = map.get_mut(&(db as usize)) {
-            e.collation_needed = None;
-        }
+        let _ = set_db_hook(db, None, |e| &mut e.collation_needed);
         return rc;
     }
     let hook = Box::new(GuestHook {
@@ -4397,8 +4529,7 @@ pub unsafe extern "win64" fn sqlite3_collation_needed(
     let ptr = (&*hook as *const GuestHook) as *mut c_void;
     let rc = f(db, ptr, Some(collation_needed_trampoline));
     if rc == SQLITE_OK {
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(db as usize).or_default().collation_needed = Some(hook);
+        let _ = set_db_hook(db, Some(hook), |e| &mut e.collation_needed);
     }
     rc
 }
@@ -4423,10 +4554,7 @@ pub unsafe extern "win64" fn sqlite3_collation_needed16(
     }
     if callback == 0 {
         let rc = f(db, std::ptr::null_mut(), None);
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = map.get_mut(&(db as usize)) {
-            e.collation_needed = None;
-        }
+        let _ = set_db_hook(db, None, |e| &mut e.collation_needed);
         return rc;
     }
     let hook = Box::new(GuestHook {
@@ -4436,8 +4564,7 @@ pub unsafe extern "win64" fn sqlite3_collation_needed16(
     let ptr = (&*hook as *const GuestHook) as *mut c_void;
     let rc = f(db, ptr, Some(collation_needed_trampoline));
     if rc == SQLITE_OK {
-        let mut map = db_hooks_map().lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(db as usize).or_default().collation_needed = Some(hook);
+        let _ = set_db_hook(db, Some(hook), |e| &mut e.collation_needed);
     }
     rc
 }
@@ -4902,20 +5029,111 @@ pub unsafe extern "win64" fn sqlite3_win32_write_debug(z_buf: *const c_char, n_b
     log::debug!("winsqlite3: {msg}");
 }
 
-// Helper trait for clean Option::replace with an Option<T>
-trait OptionSwapExt<T> {
-    fn replace_with_opt(&mut self, val: Option<T>) -> Option<T>;
-}
-
-impl<T> OptionSwapExt<T> for Option<T> {
-    fn replace_with_opt(&mut self, val: Option<T>) -> Option<T> {
-        std::mem::replace(self, val)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite3_close_v2_retains_hooks_until_deferred_destruction() {
+        use std::sync::atomic::AtomicUsize;
+
+        unsafe extern "win64" fn progress_cb(arg: *mut c_void) -> c_int {
+            let ctr = &*(arg as *const AtomicUsize);
+            ctr.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        unsafe {
+            let cb_addr = progress_cb as *const () as usize;
+            crate::register_native_va(cb_addr as u64, cb_addr);
+
+            // 1. Deferred close_v2 with an active prepared statement keeps hooks alive through step(),
+            //    then frees DbHooks once finalize() destroys the zombie connection.
+            let mut db: *mut c_void = std::ptr::null_mut();
+            let mem = CString::new(":memory:").unwrap();
+            assert_eq!(sqlite3_open(mem.as_ptr(), &mut db), SQLITE_OK);
+            assert!(!db.is_null());
+
+            let hits = AtomicUsize::new(0);
+            sqlite3_progress_handler(
+                db,
+                1,
+                cb_addr,
+                (&hits as *const AtomicUsize) as *mut c_void,
+            );
+            let db_key = db as usize;
+            assert!(
+                db_hooks_map().lock().unwrap().contains_key(&db_key),
+                "hook entry must be tracked after sqlite3_progress_handler"
+            );
+
+            let sql = CString::new("SELECT 1;").unwrap();
+            let mut stmt: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()),
+                SQLITE_OK
+            );
+            assert!(!stmt.is_null());
+
+            // close_v2 succeeds immediately while `stmt` is still unfinalized (deferred zombie).
+            assert_eq!(sqlite3_close_v2(db), SQLITE_OK);
+            assert!(
+                db_hooks_map().lock().unwrap().contains_key(&db_key),
+                "DbHooks must remain alive while unfinalized statements keep zombie db alive"
+            );
+
+            // Stepping the prepared statement after close_v2 still invokes progress_trampoline safely.
+            assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int(stmt, 0), 1);
+            assert!(
+                hits.load(Ordering::Relaxed) > 0,
+                "progress handler must safely fire after deferred sqlite3_close_v2"
+            );
+
+            // Finalizing the last statement triggers SQLite zombie teardown -> xDestroy frees DbHooks.
+            assert_eq!(sqlite3_finalize(stmt), SQLITE_OK);
+            assert!(
+                !db_hooks_map().lock().unwrap().contains_key(&db_key),
+                "DbHooks must be freed once zombie connection is actually destroyed"
+            );
+
+            // 2. Immediate close_v2 (no open statements) destroys connection and frees DbHooks immediately.
+            let mut db2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(sqlite3_open(mem.as_ptr(), &mut db2), SQLITE_OK);
+            sqlite3_progress_handler(
+                db2,
+                1,
+                cb_addr,
+                (&hits as *const AtomicUsize) as *mut c_void,
+            );
+            let db2_key = db2 as usize;
+            assert!(db_hooks_map().lock().unwrap().contains_key(&db2_key));
+            assert_eq!(sqlite3_close_v2(db2), SQLITE_OK);
+            assert!(!db_hooks_map().lock().unwrap().contains_key(&db2_key));
+
+            // 3. sqlite3_close returns SQLITE_BUSY while a statement is open without freeing hooks,
+            //    then frees hooks when called again after finalize.
+            let mut db3: *mut c_void = std::ptr::null_mut();
+            assert_eq!(sqlite3_open(mem.as_ptr(), &mut db3), SQLITE_OK);
+            sqlite3_progress_handler(
+                db3,
+                1,
+                cb_addr,
+                (&hits as *const AtomicUsize) as *mut c_void,
+            );
+            let db3_key = db3 as usize;
+            let mut stmt3: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                sqlite3_prepare_v2(db3, sql.as_ptr(), -1, &mut stmt3, std::ptr::null_mut()),
+                SQLITE_OK
+            );
+            assert_eq!(sqlite3_close(db3), SQLITE_BUSY);
+            assert!(db_hooks_map().lock().unwrap().contains_key(&db3_key));
+            assert_eq!(sqlite3_finalize(stmt3), SQLITE_OK);
+            assert_eq!(sqlite3_close(db3), SQLITE_OK);
+            assert!(!db_hooks_map().lock().unwrap().contains_key(&db3_key));
+        }
+    }
 
     #[test]
     fn sqlite3_in_memory_crud_and_float_bridge() {
