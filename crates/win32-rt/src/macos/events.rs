@@ -78,7 +78,7 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                 }
                 LocatedMouse::BlackBar { hwnd, clamped_client, clamped_screen, cocoa: (sx, sy) } => {
                     let cap = input::capture_window();
-                    if cap != 0 || input::any_button_pressed() {
+                    if cap != 0 || input::any_legacy_button_pressed() {
                         let (target, client, screen) = if cap != 0 && cap != hwnd {
                             window_viewport_geometry(cap)
                                 .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
@@ -196,8 +196,10 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                 }
                 LocatedMouse::BlackBar { hwnd, clamped_client, clamped_screen, cocoa: (sx, sy) } => {
                     let cap = input::capture_window();
+                    let raw_screen = display::cocoa_point_to_px(sx, sy);
                     if down {
-                        // Clicks in pillarbox/letterbox black bars must not map to wrong UI positions.
+                        // Clicks in pillarbox/letterbox black bars must not map to legacy UI positions,
+                        // but still preserve raw button input & async state for raw-input consumers.
                         if cap != 0 {
                             let (client, screen) = if cap == hwnd {
                                 (Some(clamped_client), clamped_screen)
@@ -215,51 +217,69 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                                 down,
                                 clicks,
                             });
-                        }
-                    } else if cap != 0 || input::button_has_active_press(button) {
-                        // Always pair WM_*BUTTONUP (or raw-only button-up) when a press
-                        // started inside the viewport.
-                        let target = if cap != 0 { cap } else { input::button_press_target(button) };
-                        let (client, screen) = if target == 0 {
-                            (None, clamped_screen)
-                        } else if target == hwnd {
-                            (Some(clamped_client), clamped_screen)
                         } else {
-                            window_viewport_geometry(target)
-                                .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-                                .map(|(c, s)| (Some(c), s))
-                                .unwrap_or((None, clamped_screen))
-                        };
-                        input::native_mouse(NativeMouse::Button {
-                            hwnd: target,
-                            client,
-                            screen,
-                            button,
-                            down,
-                            clicks,
-                        });
+                            input::native_raw_mouse_button(raw_screen, button, true);
+                        }
+                    } else {
+                        let target = if cap != 0 { cap } else { input::button_press_target(button) };
+                        if target != 0 {
+                            // Pair legacy WM_*BUTTONUP when a press started inside the viewport or captured.
+                            let (client, screen) = if target == hwnd {
+                                (Some(clamped_client), clamped_screen)
+                            } else {
+                                window_viewport_geometry(target)
+                                    .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                                    .map(|(c, s)| (Some(c), s))
+                                    .unwrap_or((None, clamped_screen))
+                            };
+                            input::native_mouse(NativeMouse::Button {
+                                hwnd: target,
+                                client,
+                                screen,
+                                button,
+                                down,
+                                clicks,
+                            });
+                        } else {
+                            // Deliver raw button-up and clear async button state without touching
+                            // cached viewport cursor position or synthesizing legacy WM_*BUTTONUP.
+                            input::native_raw_mouse_button(raw_screen, button, false);
+                        }
                     }
                 }
                 LocatedMouse::Outside { screen, cocoa: (sx, sy) } => {
                     let cap = input::capture_window();
-                    if cap != 0 || (!down && input::button_has_active_press(button)) {
-                        let target = if cap != 0 { cap } else { input::button_press_target(button) };
-                        let (client, mapped_screen) = if target != 0 {
-                            window_viewport_geometry(target)
-                                .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
-                                .map(|(c, s)| (Some(c), s))
-                                .unwrap_or((None, screen))
-                        } else {
-                            (None, screen)
-                        };
+                    if cap != 0 {
+                        let (client, mapped_screen) = window_viewport_geometry(cap)
+                            .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                            .map(|(c, s)| (Some(c), s))
+                            .unwrap_or((None, screen));
                         input::native_mouse(NativeMouse::Button {
-                            hwnd: target,
+                            hwnd: cap,
                             client,
                             screen: mapped_screen,
                             button,
                             down,
                             clicks,
                         });
+                    } else if !down {
+                        let target = input::button_press_target(button);
+                        if target != 0 {
+                            let (client, mapped_screen) = window_viewport_geometry(target)
+                                .and_then(|g| g.map_cocoa_global_point_unclamped(sx, sy))
+                                .map(|(c, s)| (Some(c), s))
+                                .unwrap_or((None, screen));
+                            input::native_mouse(NativeMouse::Button {
+                                hwnd: target,
+                                client,
+                                screen: mapped_screen,
+                                button,
+                                down,
+                                clicks,
+                            });
+                        } else if input::button_has_active_press(button) {
+                            input::native_raw_mouse_button(screen, button, false);
+                        }
                     }
                 }
             }
@@ -275,12 +295,10 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                 app.sendEvent(ev);
                 return;
             }
-            let screen = match locate(ev, mtm) {
-                LocatedMouse::Relative { screen, .. } | LocatedMouse::InsideViewport { screen, .. } => screen,
-                LocatedMouse::BlackBar { .. } | LocatedMouse::Outside { .. } => {
-                    app.sendEvent(ev);
-                    return;
-                }
+            let (screen, legacy_wheel) = match locate(ev, mtm) {
+                LocatedMouse::Relative { screen, .. } | LocatedMouse::InsideViewport { screen, .. } => (screen, true),
+                LocatedMouse::BlackBar { cocoa: (sx, sy), .. } => (display::cocoa_point_to_px(sx, sy), false),
+                LocatedMouse::Outside { screen, .. } => (screen, false),
             };
             let (dy, dx) = wheel_notches(ev);
             let (ay, ax) = WHEEL_ACC.with(|a| {
@@ -291,11 +309,21 @@ pub(super) fn handle(app: &NSApplication, ev: &NSEvent, mtm: MainThreadMarker) {
                 a.set((ay - ny, ax - nx));
                 (ny, nx)
             });
-            if ay != 0.0 {
-                input::native_mouse(NativeMouse::Wheel { screen, delta: (ay * 120.0) as i32, horizontal: false });
-            }
-            if ax != 0.0 {
-                input::native_mouse(NativeMouse::Wheel { screen, delta: (ax * 120.0) as i32, horizontal: true });
+            if legacy_wheel {
+                if ay != 0.0 {
+                    input::native_mouse(NativeMouse::Wheel { screen, delta: (ay * 120.0) as i32, horizontal: false });
+                }
+                if ax != 0.0 {
+                    input::native_mouse(NativeMouse::Wheel { screen, delta: (ax * 120.0) as i32, horizontal: true });
+                }
+            } else {
+                if ay != 0.0 {
+                    input::native_raw_mouse_wheel(screen, (ay * 120.0) as i32, false);
+                }
+                if ax != 0.0 {
+                    input::native_raw_mouse_wheel(screen, (ax * 120.0) as i32, true);
+                }
+                app.sendEvent(ev);
             }
         }
         _ => app.sendEvent(ev),

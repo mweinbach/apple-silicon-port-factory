@@ -68,6 +68,10 @@ pub fn any_button_pressed() -> bool {
         || RAW_BUTTON_PRESSED.iter().any(|p| p.load(Ordering::Acquire))
 }
 
+pub fn any_legacy_button_pressed() -> bool {
+    PRESSED_TARGET.iter().any(|p| p.load(Ordering::Acquire) != 0)
+}
+
 fn clear_pressed_targets_for(hwnd: usize) {
     for p in &PRESSED_TARGET {
         if hwnd == 0 {
@@ -1547,6 +1551,76 @@ pub fn native_raw_mouse_move(screen: POINT, dx: f64, dy: f64) {
     }
 }
 
+fn mouse_button_codes(button: MouseButton, down: bool) -> (u8, u16, u16, u32, usize) {
+    match (button, down) {
+        (MouseButton::Left, true) => (VK_LBUTTON, 0x1u16, 0x2u16, wm::LBUTTONDOWN, 0usize),
+        (MouseButton::Left, false) => (VK_LBUTTON, 0x1, 0x2, wm::LBUTTONUP, 0),
+        (MouseButton::Right, true) => (VK_RBUTTON, 0x4, 0x8, wm::RBUTTONDOWN, 0),
+        (MouseButton::Right, false) => (VK_RBUTTON, 0x4, 0x8, wm::RBUTTONUP, 0),
+        (MouseButton::Middle, true) => (VK_MBUTTON, 0x10, 0x20, wm::MBUTTONDOWN, 0),
+        (MouseButton::Middle, false) => (VK_MBUTTON, 0x10, 0x20, wm::MBUTTONUP, 0),
+        (MouseButton::X1, true) => (VK_XBUTTON1, 0x40, 0x80, wm::XBUTTONDOWN, 1),
+        (MouseButton::X1, false) => (VK_XBUTTON1, 0x40, 0x80, wm::XBUTTONUP, 1),
+        (MouseButton::X2, true) => (VK_XBUTTON2, 0x100, 0x200, wm::XBUTTONDOWN, 2),
+        (MouseButton::X2, false) => (VK_XBUTTON2, 0x100, 0x200, wm::XBUTTONUP, 2),
+    }
+}
+
+/// Deliver raw mouse button input (`WM_INPUT`), async button state, GameInput,
+/// and low-level mouse hooks without posting legacy `WM_*BUTTON*` or overwriting
+/// the cached viewport cursor position (used over pillarbox/letterbox black bars
+/// when no capture or legacy viewport press is active).
+pub fn native_raw_mouse_button(screen: POINT, button: MouseButton, down: bool) {
+    let (vk, raw_down, raw_up, ll_msg, ll_xbtn) = mouse_button_codes(button, down);
+    let time = tick_ms();
+    record_last_input(time);
+    let ll_mouse_data = (ll_xbtn << 16) as u32;
+    let ll_checked = if super::misc::can_invoke_guest_hooks_on_this_thread() {
+        if dispatch_mouse_ll_hook(ll_msg, screen, ll_mouse_data, time) {
+            return;
+        }
+        true
+    } else {
+        false
+    };
+    set_async(vk, down);
+    raw_mouse(0, 0, if down { raw_down } else { raw_up }, 0);
+    crate::misc::gameinput::on_mouse_changed();
+    RAW_BUTTON_PRESSED[button_index(button)].store(down, Ordering::Release);
+    if !ll_checked {
+        defer_mouse_ll_hook(0, ll_msg, screen, ll_mouse_data, time);
+    }
+}
+
+/// Deliver raw mouse wheel input (`WM_INPUT`), GameInput wheel deltas, and
+/// low-level mouse hooks without posting legacy `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`
+/// (used when scrolling over pillarbox/letterbox black bars or outside the viewport).
+pub fn native_raw_mouse_wheel(screen: POINT, delta: i32, horizontal: bool) {
+    if delta == 0 {
+        return;
+    }
+    let time = tick_ms();
+    record_last_input(time);
+    let msg = if horizontal { wm::MOUSEHWHEEL } else { wm::MOUSEWHEEL };
+    let mouse_data = ((delta as i16 as u16) as u32) << 16;
+    let ll_checked = if super::misc::can_invoke_guest_hooks_on_this_thread() {
+        if dispatch_mouse_ll_hook(msg, screen, mouse_data, time) {
+            return;
+        }
+        true
+    } else {
+        false
+    };
+    raw_mouse(0, 0, if horizontal { 0x800 } else { 0x400 }, delta as i16 as u16);
+    crate::misc::gameinput::record_mouse_wheel(
+        if horizontal { delta as i64 } else { 0 },
+        if horizontal { 0 } else { delta as i64 },
+    );
+    if !ll_checked {
+        defer_mouse_ll_hook(0, msg, screen, mouse_data, time);
+    }
+}
+
 pub fn native_mouse(ev: NativeMouse) {
     match ev {
         NativeMouse::Move { hwnd, client, screen, dx, dy } => {
@@ -1643,18 +1717,7 @@ pub fn native_mouse(ev: NativeMouse) {
             }
         }
         NativeMouse::Button { hwnd, client, screen, button, down, clicks } => {
-            let (vk, raw_down, raw_up, ll_msg, ll_xbtn) = match (button, down) {
-                (MouseButton::Left, true) => (VK_LBUTTON, 0x1u16, 0x2u16, wm::LBUTTONDOWN, 0usize),
-                (MouseButton::Left, false) => (VK_LBUTTON, 0x1, 0x2, wm::LBUTTONUP, 0),
-                (MouseButton::Right, true) => (VK_RBUTTON, 0x4, 0x8, wm::RBUTTONDOWN, 0),
-                (MouseButton::Right, false) => (VK_RBUTTON, 0x4, 0x8, wm::RBUTTONUP, 0),
-                (MouseButton::Middle, true) => (VK_MBUTTON, 0x10, 0x20, wm::MBUTTONDOWN, 0),
-                (MouseButton::Middle, false) => (VK_MBUTTON, 0x10, 0x20, wm::MBUTTONUP, 0),
-                (MouseButton::X1, true) => (VK_XBUTTON1, 0x40, 0x80, wm::XBUTTONDOWN, 1),
-                (MouseButton::X1, false) => (VK_XBUTTON1, 0x40, 0x80, wm::XBUTTONUP, 1),
-                (MouseButton::X2, true) => (VK_XBUTTON2, 0x100, 0x200, wm::XBUTTONDOWN, 2),
-                (MouseButton::X2, false) => (VK_XBUTTON2, 0x100, 0x200, wm::XBUTTONUP, 2),
-            };
+            let (vk, raw_down, raw_up, ll_msg, ll_xbtn) = mouse_button_codes(button, down);
             let time = tick_ms();
             record_last_input(time);
             let ll_mouse_data = (ll_xbtn << 16) as u32;
@@ -4062,6 +4125,40 @@ mod tests {
             let rx = i32::from_le_bytes(buf[HEADER_SIZE + 12..HEADER_SIZE + 16].try_into().unwrap());
             let ry = i32::from_le_bytes(buf[HEADER_SIZE + 16..HEADER_SIZE + 20].try_into().unwrap());
             assert_eq!((rx, ry), (7, -4), "black-bar raw mouse motion must preserve deltas");
+
+            // 8. Black-bar raw button and wheel input must deliver WM_INPUT + async button state
+            //    without synthesizing legacy WM_*BUTTON* / WM_MOUSEWHEEL or overwriting cursor pos.
+            native_raw_mouse_button(POINT { x: 15, y: 310 }, MouseButton::Right, true);
+            assert!(button_has_active_press(MouseButton::Right));
+            assert!(!any_legacy_button_pressed());
+            assert!(GetAsyncKeyState(VK_RBUTTON as i32) < 0);
+            assert_eq!(super::cursor::cursor_pos(), saved_pos);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::RBUTTONDOWN, wm::RBUTTONDOWN, message::PM_REMOVE), FALSE);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::INPUT, wm::INPUT, message::PM_REMOVE), TRUE);
+            sz = buf.len() as u32;
+            let got = GetRawInputData(m.lparam as usize, RID_INPUT, buf.as_mut_ptr(), &mut sz, HEADER_SIZE as u32);
+            assert!(got >= (HEADER_SIZE + 8) as u32);
+            assert_eq!(u16::from_le_bytes([buf[HEADER_SIZE + 4], buf[HEADER_SIZE + 5]]), 0x4, "RI_MOUSE_RIGHT_BUTTON_DOWN");
+
+            native_raw_mouse_button(POINT { x: 15, y: 310 }, MouseButton::Right, false);
+            assert!(!button_has_active_press(MouseButton::Right));
+            assert!(GetAsyncKeyState(VK_RBUTTON as i32) >= 0);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::RBUTTONUP, wm::RBUTTONUP, message::PM_REMOVE), FALSE);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::INPUT, wm::INPUT, message::PM_REMOVE), TRUE);
+            sz = buf.len() as u32;
+            let got = GetRawInputData(m.lparam as usize, RID_INPUT, buf.as_mut_ptr(), &mut sz, HEADER_SIZE as u32);
+            assert!(got >= (HEADER_SIZE + 8) as u32);
+            assert_eq!(u16::from_le_bytes([buf[HEADER_SIZE + 4], buf[HEADER_SIZE + 5]]), 0x8, "RI_MOUSE_RIGHT_BUTTON_UP");
+
+            native_raw_mouse_wheel(POINT { x: 15, y: 310 }, -120, false);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::MOUSEWHEEL, wm::MOUSEWHEEL, message::PM_REMOVE), FALSE);
+            assert_eq!(message::PeekMessageW(&mut m, hwnd, wm::INPUT, wm::INPUT, message::PM_REMOVE), TRUE);
+            sz = buf.len() as u32;
+            let got = GetRawInputData(m.lparam as usize, RID_INPUT, buf.as_mut_ptr(), &mut sz, HEADER_SIZE as u32);
+            assert!(got >= (HEADER_SIZE + 8) as u32);
+            assert_eq!(u16::from_le_bytes([buf[HEADER_SIZE + 4], buf[HEADER_SIZE + 5]]), 0x400, "RI_MOUSE_WHEEL");
+            assert_eq!(i16::from_le_bytes([buf[HEADER_SIZE + 6], buf[HEADER_SIZE + 7]]), -120);
+
             GC_RAW_LAST.store(prev_gc_last, Ordering::Release);
 
             assert_eq!(RegisterRawInputDevices(&dev_rem, 1, 16), TRUE);
