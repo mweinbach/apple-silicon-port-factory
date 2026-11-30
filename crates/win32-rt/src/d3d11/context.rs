@@ -2495,9 +2495,9 @@ unsafe fn read_gpu_buffer_slice(
 /// (`vb_idx`, inclusive of `StartVertexLocation` / `BaseVertexLocation`) and the shader
 /// `SV_VertexID` (`sv_vertex_id`, 0-based for non-indexed and raw IB index for indexed).
 #[derive(Clone, Copy)]
-struct SoInputVert {
-    vb_idx: u32,
-    sv_vertex_id: u32,
+pub(super) struct SoInputVert {
+    pub(super) vb_idx: u32,
+    pub(super) sv_vertex_id: u32,
 }
 
 /// Assemble flat emitted primitive vertices for a single instance of an IA draw.
@@ -2505,7 +2505,7 @@ struct SoInputVert {
 /// When `keep_adjacency` is true (real Geometry Shader), adjacency topologies retain
 /// all 4 (line_adj) or 6 (triangle_adj) control vertices; when false (pass-through SO),
 /// adjacency vertices are stripped to emit standard 2-vertex lines / 3-vertex triangles.
-fn assemble_so_primitives(
+pub(super) fn assemble_so_primitives(
     topology: u32,
     count: u32,
     indexed: bool,
@@ -2519,33 +2519,34 @@ fn assemble_so_primitives(
     let is_32 = ib_format == 42;
     let cut_val = if is_32 { 0xFFFF_FFFFu32 } else { 0xFFFFu32 };
 
-    let mut raw_verts: Vec<Option<SoInputVert>> = Vec::with_capacity(count as usize);
-    if indexed {
+    let raw_verts: Vec<Option<SoInputVert>> = if indexed {
         let Some(ib) = ib_slice else {
             return (0, Vec::new());
         };
         let step = if is_32 { 4usize } else { 2usize };
-        for i in 0..count as usize {
-            let off = i.saturating_mul(step);
-            if off + step > ib.len() {
-                break;
-            }
+        let n_avail = (ib.len() / step).min(count as usize);
+        let mut rv = Vec::with_capacity(n_avail);
+        for i in 0..n_avail {
+            let off = i * step;
             let idx = if is_32 { rd_u32_le(ib, off) } else { rd_u16_le(ib, off) as u32 };
             if idx == cut_val {
-                raw_verts.push(None);
+                rv.push(None);
             } else {
                 let vi = (idx as i64).saturating_add(base_vertex as i64).max(0) as u32;
-                raw_verts.push(Some(SoInputVert { vb_idx: vi, sv_vertex_id: idx }));
+                rv.push(Some(SoInputVert { vb_idx: vi, sv_vertex_id: idx }));
             }
         }
+        rv
     } else {
+        let mut rv = Vec::with_capacity(count as usize);
         for i in 0..count {
-            raw_verts.push(Some(SoInputVert {
+            rv.push(Some(SoInputVert {
                 vb_idx: start_vertex.wrapping_add(i),
                 sv_vertex_id: i,
             }));
         }
-    }
+        rv
+    };
 
     let mut out = Vec::new();
     match topology {
@@ -3369,7 +3370,7 @@ fn is_strip_topology(topology: u32) -> bool {
 
 /// Scan an already-snapshotted index buffer slice to compute exact `(non_cut_verts, prims_per_inst)`
 /// for an indexed strip draw. Never guesses `VSInvocations` (vertex-cache reuse is GPU-dependent).
-fn scan_indexed_strip_snapshot(
+pub(super) fn scan_indexed_strip_snapshot(
     bytes: &[u8],
     ib_format: u32,
     count: u32,
@@ -3389,7 +3390,16 @@ fn scan_indexed_strip_snapshot(
             non_cut += 1;
         }
     }
-    let (vpp, assembled) = assemble_so_primitives(topology, count, true, 0, 0, Some(bytes), ib_format, false);
+    let (vpp, assembled) = assemble_so_primitives(
+        topology,
+        n_avail as u32,
+        true,
+        0,
+        0,
+        Some(bytes),
+        ib_format,
+        false,
+    );
     let prims = if vpp == 0 { 0 } else { (assembled.len() / vpp) as u64 };
     (non_cut, prims)
 }

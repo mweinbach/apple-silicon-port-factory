@@ -1164,8 +1164,15 @@ pub fn specialize_linked_sm5(
                 fp_to_start_slot.insert(fp_id, (next_fp_start_slot, array_size));
                 next_fp_start_slot = next_fp_start_slot.saturating_add(array_size);
             }
-            OP_DCL_TEMPS if insn.raw_words.len() >= 2 => {
-                max_temps = max_temps.max(insn.raw_words[1]);
+            OP_DCL_TEMPS => {
+                if insn.raw_words.len() < 2 {
+                    return Err("malformed dcl_temps".into());
+                }
+                let tc = insn.raw_words[1];
+                if tc > 4096 {
+                    return Err(format!("SM5 dcl_temps {tc} exceeds SM5 limit (4096)"));
+                }
+                max_temps = max_temps.max(tc);
             }
             OP_DCL_CONSTANT_BUFFER => {
                 // Track declared CBs so we can ensure specialized `cb<slot>[size]` fits.
@@ -1481,7 +1488,13 @@ fn inline_slot_method(
 
     let ret_flag_reg = if has_nested_ret {
         let reg = *ctx.max_temps;
-        *ctx.max_temps = reg.saturating_add(1);
+        if reg >= 4096 {
+            return Err(
+                "SM5 specialization cannot allocate nested-return scratch temp: dcl_temps would exceed SM5 limit (4096)"
+                    .into(),
+            );
+        }
+        *ctx.max_temps = reg + 1;
         Some(reg)
     } else {
         None
@@ -1806,72 +1819,89 @@ fn update_const_regs(
     dst_n: usize,
     const_regs: &mut HashMap<(u32, u8), u32>,
 ) {
-    if dst_n == 0 || ops.is_empty() {
+    let dst_count = dst_n.min(ops.len());
+    if dst_count == 0 {
         return;
     }
-    let dst = &ops[0];
-    if dst.reg_type != RT_TEMP {
-        return;
-    }
-    let Some(RegIndex::Imm(reg)) = dst.indices.first() else {
-        const_regs.clear();
-        return;
-    };
-    let mask = dst.write_mask();
-    let computed: [Option<u32>; 4] = match op {
-        OP_MOV if ops.len() >= 2 => eval_const_vec4(&ops[1], const_regs),
-        OP_IADD if ops.len() >= 3 => {
-            let a = eval_const_vec4(&ops[1], const_regs);
-            let b = eval_const_vec4(&ops[2], const_regs);
-            std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x.wrapping_add(y)))
+    if dst_count == 1
+        && matches!(
+            op,
+            OP_MOV | OP_IADD | OP_IMAD | OP_ISHL | OP_USHR | OP_AND | OP_OR
+        )
+    {
+        let dst = &ops[0];
+        if dst.reg_type != RT_TEMP {
+            return;
         }
-        OP_IMAD if ops.len() >= 4 => {
-            let a = eval_const_vec4(&ops[1], const_regs);
-            let b = eval_const_vec4(&ops[2], const_regs);
-            let d = eval_const_vec4(&ops[3], const_regs);
-            std::array::from_fn(|c| {
-                a[c].zip(b[c]).zip(d[c]).map(|((x, y), z)| x.wrapping_mul(y).wrapping_add(z))
-            })
-        }
-        OP_ISHL if ops.len() >= 3 => {
-            let a = eval_const_vec4(&ops[1], const_regs);
-            let b = eval_const_vec4(&ops[2], const_regs);
-            std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x.wrapping_shl(y & 31)))
-        }
-        OP_USHR if ops.len() >= 3 => {
-            let a = eval_const_vec4(&ops[1], const_regs);
-            let b = eval_const_vec4(&ops[2], const_regs);
-            std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x.wrapping_shr(y & 31)))
-        }
-        OP_AND if ops.len() >= 3 => {
-            let a = eval_const_vec4(&ops[1], const_regs);
-            let b = eval_const_vec4(&ops[2], const_regs);
-            std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x & y))
-        }
-        OP_OR if ops.len() >= 3 => {
-            let a = eval_const_vec4(&ops[1], const_regs);
-            let b = eval_const_vec4(&ops[2], const_regs);
-            std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x | y))
-        }
-        _ => [None; 4],
-    };
-    for c in 0..4u8 {
-        if (mask & (1 << c)) != 0 {
-            if let Some(v) = computed[c as usize] {
-                const_regs.insert((*reg, c), v);
-            } else {
-                const_regs.remove(&(*reg, c));
+        let Some(RegIndex::Imm(reg)) = dst.indices.first() else {
+            const_regs.clear();
+            return;
+        };
+        let mask = dst.write_mask();
+        let computed: [Option<u32>; 4] = match op {
+            OP_MOV if ops.len() >= 2 => eval_const_vec4(&ops[1], const_regs),
+            OP_IADD if ops.len() >= 3 => {
+                let a = eval_const_vec4(&ops[1], const_regs);
+                let b = eval_const_vec4(&ops[2], const_regs);
+                std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x.wrapping_add(y)))
+            }
+            OP_IMAD if ops.len() >= 4 => {
+                let a = eval_const_vec4(&ops[1], const_regs);
+                let b = eval_const_vec4(&ops[2], const_regs);
+                let d = eval_const_vec4(&ops[3], const_regs);
+                std::array::from_fn(|c| {
+                    a[c].zip(b[c]).zip(d[c]).map(|((x, y), z)| x.wrapping_mul(y).wrapping_add(z))
+                })
+            }
+            OP_ISHL if ops.len() >= 3 => {
+                let a = eval_const_vec4(&ops[1], const_regs);
+                let b = eval_const_vec4(&ops[2], const_regs);
+                std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x.wrapping_shl(y & 31)))
+            }
+            OP_USHR if ops.len() >= 3 => {
+                let a = eval_const_vec4(&ops[1], const_regs);
+                let b = eval_const_vec4(&ops[2], const_regs);
+                std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x.wrapping_shr(y & 31)))
+            }
+            OP_AND if ops.len() >= 3 => {
+                let a = eval_const_vec4(&ops[1], const_regs);
+                let b = eval_const_vec4(&ops[2], const_regs);
+                std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x & y))
+            }
+            OP_OR if ops.len() >= 3 => {
+                let a = eval_const_vec4(&ops[1], const_regs);
+                let b = eval_const_vec4(&ops[2], const_regs);
+                std::array::from_fn(|c| a[c].zip(b[c]).map(|(x, y)| x | y))
+            }
+            _ => [None; 4],
+        };
+        for c in 0..4u8 {
+            if (mask & (1 << c)) != 0 {
+                if let Some(v) = computed[c as usize] {
+                    const_regs.insert((*reg, c), v);
+                } else {
+                    const_regs.remove(&(*reg, c));
+                }
             }
         }
+        return;
     }
-    // Second dst (if any, e.g. imul/umul) invalidates written channels.
-    if dst_n > 1 && ops.len() > 1 && ops[1].reg_type == RT_TEMP {
-        if let Some(RegIndex::Imm(r2)) = ops[1].indices.first() {
-            let m2 = ops[1].write_mask();
-            for c in 0..4u8 {
-                if (m2 & (1 << c)) != 0 {
-                    const_regs.remove(&(*r2, c));
+
+    // Invalidate all RT_TEMP destination operands for non-constant-folded ops, including
+    // 2-dest ops whose first dst is RT_NULL (e.g. `imul null, r#, a, b`, `umul null, r#, a, b`,
+    // `udiv null, r#, a, b`, `sincos null, r#, x`, `swapc`).
+    for dst in &ops[..dst_count] {
+        if dst.reg_type == RT_TEMP {
+            if let Some(RegIndex::Imm(reg)) = dst.indices.first() {
+                let mask = dst.write_mask();
+                for c in 0..4u8 {
+                    if (mask & (1 << c)) != 0 {
+                        const_regs.remove(&(*reg, c));
+                    }
                 }
+            } else {
+                const_regs.clear();
+                return;
             }
         }
     }
@@ -3123,27 +3153,53 @@ impl VmState {
         let mask = dst.write_mask();
         let target: &mut [u32; 4] = match dst.reg_type {
             RT_TEMP => {
-                let r = self.resolve_idx(shader, res, &dst.indices[0])? as usize;
+                let idx0 = dst
+                    .indices
+                    .first()
+                    .ok_or("SM5 VM: temp destination missing register index")?;
+                let r = self.resolve_idx(shader, res, idx0)? as usize;
+                if r >= 4096 {
+                    return Err(format!("SM5 VM: temp register r{r} exceeds SM5 limit (4096)"));
+                }
                 if r >= self.temps.len() {
                     self.temps.resize(r + 1, [0; 4]);
                 }
                 &mut self.temps[r]
             }
             RT_OUTPUT => {
-                let r = self.resolve_idx(shader, res, &dst.indices[0])? as usize;
+                let idx0 = dst
+                    .indices
+                    .first()
+                    .ok_or("SM5 VM: output destination missing register index")?;
+                let r = self.resolve_idx(shader, res, idx0)? as usize;
+                if r >= 64 {
+                    return Err(format!("SM5 VM: output register o{r} exceeds limit (64)"));
+                }
                 if r >= self.outputs.len() {
                     self.outputs.resize(r + 1, [0; 4]);
                 }
                 &mut self.outputs[r]
             }
             RT_INDEXABLE_TEMP => {
-                let id = self.resolve_idx(shader, res, &dst.indices[0])?;
-                let elem = self.resolve_idx(shader, res, &dst.indices[1])? as usize;
-                let vec = self.x_temps.entry(id).or_default();
-                if elem >= vec.len() {
-                    vec.resize(elem + 1, [0; 4]);
-                }
-                &mut vec[elem]
+                let idx0 = dst
+                    .indices
+                    .first()
+                    .ok_or("SM5 VM: indexable temp destination missing array id")?;
+                let idx1 = dst
+                    .indices
+                    .get(1)
+                    .ok_or("SM5 VM: indexable temp destination missing element index")?;
+                let id = self.resolve_idx(shader, res, idx0)?;
+                let elem = self.resolve_idx(shader, res, idx1)? as usize;
+                // D3D11 SM5 semantics: writes to undeclared or out-of-bounds indexable temp
+                // elements (including negative dynamic indices like 0xFFFF_FFFF) are silently dropped.
+                let Some(vec) = self.x_temps.get_mut(&id) else {
+                    return Ok(());
+                };
+                let Some(slot) = vec.get_mut(elem) else {
+                    return Ok(());
+                };
+                slot
             }
             other => {
                 return Err(format!("SM5 VM: unsupported destination register type {other:#x}"));

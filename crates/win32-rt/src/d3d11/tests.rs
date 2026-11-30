@@ -8728,3 +8728,321 @@ fn stream_output_and_pipeline_stats_edge_case_regressions() {
         com_release(dev);
     }
 }
+
+/// Review fix 1: `update_const_regs` must invalidate `ops[1]` when `ops[0]` is `RT_NULL`
+/// (e.g. `imul null, r0.y, v0.x, l(1)`), without losing unaffected channels like `r0.x`.
+#[test]
+fn sm5_update_const_regs_invalidates_second_dst_when_first_is_null() {
+    let ifce_chunk = sm5::build_ifce_chunk(&[("MulMat", 0, 4, 1, 0)], &[], &[(1, &[0], &[0])]);
+    let isgn = build_sig_chunk(false, &[(0, "TEXCOORD", 0, 0, 0, 0x1, 0x1)]);
+    let inst = sm5::BoundClassInstance {
+        type_name: "MulMat".into(),
+        cb_slot: 1,
+        cb_vec_offset: 2,
+        base_texture: 0,
+        base_sampler: 0,
+    };
+
+    // Case A: `mov r0, this[0]` sets r0.x=1 (cb_slot) and r0.y=2 (cb_vec_offset);
+    // `imul null, r0.y, v0.x, l(1)` overwrites r0.y via ops[1] while ops[0]==RT_NULL.
+    // Subsequent `cb[r0.x][r0.y]` must fold r0.x->1 but keep r0.y dynamic (NOT stale 2!).
+    #[rustfmt::skip]
+    let cb_shex = build_shex(0x0000_0050, &[
+        0x0200_0068, 1, // dcl_temps 1
+        0x0300_0062, 0x0010_1012, 0, // dcl_input_ps v0.x
+        0x0300_0065, 0x0010_20f2, 0, // dcl_output o0.xyzw
+        0x0200_0090, 0,
+        0x0400_0091, 0, 1, 0,
+        0x0500_0092, 0, 1, (1u32 << 16) | 1, 0,
+        0x0500_0078, 0, 0x0021_3000, 0, 0, // fcall fp0[0][0]
+        0x0100_003e,
+        // label fb0:
+        0x0300_002c, 0x0011_1000, 0,
+        0x0500_0036, 0x0010_00f2, 0, 0x0011_de46, 0, // mov r0.xyzw, this[0].xyzw
+        0x0800_0026, 0x0000_d000, 0x0010_0022, 0, 0x0010_100a, 0, 0x0000_4001, 1, // imul null, r0.y, v0.x, l(1)
+        0x0800_0036, 0x0010_20f2, 0, 0x04a0_8e46, 0x0010_000a, 0, 0x0010_001a, 0, // mov o0, cb[r0.x][r0.y]
+        0x0100_003e,
+    ]);
+    let cb_dxbc = dxil_metal::dxbc::build_container(&[
+        (*b"ISGN", &isgn),
+        (*b"OSGN", &osgn_one_rt()),
+        (*b"IFCE", &ifce_chunk),
+        (*b"SHEX", &cb_shex),
+    ]);
+    let meta = sm5::parse_ifce(&cb_dxbc).unwrap().unwrap();
+    let spec = sm5::specialize_linked_sm5(&cb_dxbc, &meta, &[Some(inst.clone())])
+        .expect("cb[r0.x][r0.y] must specialize with static cb1 and dynamic r0.y");
+    let parsed = sm5::ParsedShader::parse(&spec).expect("parse specialized imul-null shader");
+
+    let mut cb1 = vec![0u8; 4 * 16];
+    for (vi, val) in [(0usize, 10.0f32), (1, 15.0), (2, 20.0), (3, 30.0)] {
+        let vec4 = [val, 0.0, 0.0, 1.0];
+        for (c, &f) in vec4.iter().enumerate() {
+            cb1[vi * 16 + c * 4..vi * 16 + (c + 1) * 4].copy_from_slice(&f.to_le_bytes());
+        }
+    }
+    let mut vm_cbs: Vec<Option<(Vec<u8>, u32)>> = vec![None; 14];
+    vm_cbs[1] = Some((cb1, 0));
+    let vm_srvs: Vec<Option<sm5::VmSrv>> = vec![None; 16];
+    let vm_res = sm5::VmResources { cbs: &vm_cbs, srvs: &vm_srvs };
+
+    for (runtime_idx, expected) in [(0u32, 10.0f32), (3, 30.0)] {
+        let mut vm = sm5::VmState::new(&parsed);
+        vm.inputs_1d[0][0] = runtime_idx;
+        vm.execute(&parsed, &vm_res).unwrap();
+        assert_eq!(
+            f32::from_bits(vm.outputs[0][0]),
+            expected,
+            "imul null, r0.y must invalidate constant-tracked r0.y instead of folding stale cb1[2]"
+        );
+    }
+
+    // Case B: `imul null, r0.z, v0.x, l(1)` invalidates constant-tracked base_texture in r0.z,
+    // so subsequent `ld o0, l(0), t[r0.z]` must fail specialization rather than folding to stale t0.
+    #[rustfmt::skip]
+    let tex_shex = build_shex(0x0000_0050, &[
+        0x0200_0068, 1,
+        0x0300_0062, 0x0010_1012, 0,
+        0x0300_0065, 0x0010_20f2, 0,
+        0x0200_0090, 0,
+        0x0400_0091, 0, 1, 0,
+        0x0500_0092, 0, 1, (1u32 << 16) | 1, 0,
+        0x0500_0078, 0, 0x0021_3000, 0, 0,
+        0x0100_003e,
+        // label fb0:
+        0x0300_002c, 0x0011_1000, 0,
+        0x0500_0036, 0x0010_00f2, 0, 0x0011_de46, 0, // mov r0, this[0]
+        0x0800_0026, 0x0000_d000, 0x0010_0042, 0, 0x0010_100a, 0, 0x0000_4001, 1, // imul null, r0.z, v0.x, l(1)
+        0x0b00_002d, 0x0010_20f2, 0, 0x0000_4002, 0, 0, 0, 0, 0x0090_7e46, 0x0010_002a, 0, // ld o0, l(0), t[r0.z]
+        0x0100_003e,
+    ]);
+    let tex_dxbc = dxil_metal::dxbc::build_container(&[
+        (*b"ISGN", &isgn),
+        (*b"OSGN", &osgn_one_rt()),
+        (*b"IFCE", &ifce_chunk),
+        (*b"SHEX", &tex_shex),
+    ]);
+    let tex_meta = sm5::parse_ifce(&tex_dxbc).unwrap().unwrap();
+    assert!(
+        sm5::specialize_linked_sm5(&tex_dxbc, &tex_meta, &[Some(inst)]).is_err(),
+        "t[r0.z] after `imul null, r0.z, ...` must be rejected as unresolved dynamic texture index"
+    );
+}
+
+/// Review fix 2: `VmState::write_dst_u32` drops OOB `RT_INDEXABLE_TEMP` writes (such as
+/// `x0[0xFFFF_FFFF]`) without growing `x_temps`, enforces caps on `RT_TEMP` (4096) and
+/// `RT_OUTPUT` (64), and returns `Err` instead of panicking on missing `dst.indices`.
+#[test]
+fn sm5_vm_write_dst_bounds_and_indexable_temp_oob_drop() {
+    let empty_res = sm5::VmResources { cbs: &[], srvs: &[] };
+    let isgn = build_sig_chunk(false, &[(0, "TEXCOORD", 0, 0, 0, 0x1, 0x1)]);
+    let osgn2 = build_sig_chunk(
+        false,
+        &[
+            (0, "SV_Target", 0, 0, 0, 0xf, 0x0),
+            (0, "SV_Target", 1, 0, 1, 0xf, 0x0),
+        ],
+    );
+
+    // 1. Dynamic & immediate `x0[0xFFFF_FFFF]` (and undeclared `x5[0]`) writes must be silently dropped!
+    #[rustfmt::skip]
+    let x_shex = build_shex(0x0000_0050, &[
+        0x0200_0068, 1,             // dcl_temps 1
+        0x0400_0069, 0, 4, 4,       // dcl_indexableTemp x0[4], 4
+        0x0300_0062, 0x0010_1012, 0, // dcl_input_ps v0.x
+        0x0300_0065, 0x0010_20f2, 0, // dcl_output o0.xyzw
+        0x0300_0065, 0x0010_20f2, 1, // dcl_output o1.xyzw
+        // mov x0[1].xyzw, l(42.0, 0, 0, 1.0)
+        0x0900_0036, 0x0020_30f2, 0, 1, 0x0000_4002, 0x4228_0000, 0, 0, 0x3f80_0000,
+        // mov r0.x, v0.x (runtime 0xFFFF_FFFF)
+        0x0500_0036, 0x0010_0012, 0, 0x0010_100a, 0,
+        // mov x0[r0.x].xyzw, l(999.0, 0, 0, 1.0) -> dynamic OOB write drop
+        0x0a00_0036, 0x0420_30f2, 0, 0x0010_000a, 0, 0x0000_4002, 0x4479_c000, 0, 0, 0x3f80_0000,
+        // mov x0[0xFFFF_FFFF].xyzw, l(777.0, 0, 0, 1.0) -> immediate OOB write drop
+        0x0900_0036, 0x0020_30f2, 0, 0xFFFF_FFFF, 0x0000_4002, 0x4442_4000, 0, 0, 0x3f80_0000,
+        // mov x5[0].xyzw, l(555.0, 0, 0, 1.0) -> undeclared x# array write drop
+        0x0900_0036, 0x0020_30f2, 5, 0, 0x0000_4002, 0x440a_c000, 0, 0, 0x3f80_0000,
+        // mov o0.xyzw, x0[1].xyzw
+        0x0600_0036, 0x0010_20f2, 0, 0x0020_3e46, 0, 1,
+        // mov o1.xyzw, x0[r0.x].xyzw
+        0x0700_0036, 0x0010_20f2, 1, 0x0420_3e46, 0, 0x0010_000a, 0,
+        0x0100_003e,
+    ]);
+    let x_dxbc = dxil_metal::dxbc::build_container(&[
+        (*b"ISGN", &isgn),
+        (*b"OSGN", &osgn2),
+        (*b"SHEX", &x_shex),
+    ]);
+    let parsed = sm5::ParsedShader::parse(&x_dxbc).expect("parse indexableTemp shader");
+    let mut vm = sm5::VmState::new(&parsed);
+    vm.inputs_1d[0][0] = 0xFFFF_FFFF;
+    vm.execute(&parsed, &empty_res)
+        .expect("OOB x0[0xFFFF_FFFF] write must drop cleanly without OOM");
+    assert_eq!(vm.x_temps.len(), 1, "undeclared x5 must not be allocated");
+    assert_eq!(vm.x_temps[&0].len(), 4, "x0 must remain at declared length 4");
+    assert_eq!(f32::from_bits(vm.outputs[0][0]), 42.0, "in-bounds x0[1] must be preserved");
+    assert_eq!(vm.outputs[1], [0, 0, 0, 0], "OOB x0[0xFFFF_FFFF] read must return zero");
+
+    // 2. Writes past RT_TEMP (4096) and RT_OUTPUT (64) caps, or with missing indices, return Err.
+    for (label, body) in [
+        ("r4096", &[0x0500_0036u32, 0x0010_0012, 4096, 0x0000_4001, 1, 0x0100_003e][..]),
+        ("o64", &[0x0500_0036u32, 0x0010_2012, 64, 0x0000_4001, 1, 0x0100_003e][..]),
+        ("missing_r_idx", &[0x0400_0036u32, 0x0000_0012, 0x0000_4001, 1, 0x0100_003e][..]),
+    ] {
+        let shex = build_shex(0x0000_0050, body);
+        let dxbc = dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &EMPTY_SIG),
+            (*b"OSGN", &osgn_one_rt()),
+            (*b"SHEX", &shex),
+        ]);
+        let p = sm5::ParsedShader::parse(&dxbc).unwrap();
+        let mut st = sm5::VmState::new(&p);
+        assert!(
+            st.execute(&p, &empty_res).is_err(),
+            "SM5 VM write_dst_u32 case {label} must return Err without OOM or panic"
+        );
+    }
+}
+
+/// Review fix 3: `assemble_so_primitives` and `scan_indexed_strip_snapshot` must clamp
+/// pre-allocation and iteration to `ib.len() / step` when `indexed == true` so an oversized
+/// guest/indirect `count` like `0x7FFF_FFFF` against a small IB never OOM-aborts.
+#[test]
+fn assemble_so_primitives_and_strip_scan_clamp_oversized_indexed_count() {
+    // 6-byte R16_UINT IB: [0, 1, 2] -> 1 triangle strip primitive (3 verts).
+    let ib16: Vec<u8> = [0u16, 1, 2].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let (vpp16, verts16) = context::assemble_so_primitives(
+        topology::TRIANGLESTRIP,
+        0x7FFF_FFFF,
+        true,
+        0,
+        0,
+        Some(&ib16),
+        57, // DXGI_FORMAT_R16_UINT
+        false,
+    );
+    assert_eq!(vpp16, 3);
+    assert_eq!(verts16.len(), 3);
+    assert_eq!(
+        [verts16[0].vb_idx, verts16[1].vb_idx, verts16[2].vb_idx],
+        [0, 1, 2]
+    );
+    assert_eq!(
+        context::scan_indexed_strip_snapshot(&ib16, 57, 0x7FFF_FFFF, topology::TRIANGLESTRIP),
+        (3, 1)
+    );
+
+    // 16-byte R32_UINT IB: [0, 1, 2, 0xFFFF_FFFF (strip cut)] -> 3 non-cut verts, 1 primitive.
+    let ib32: Vec<u8> = [0u32, 1, 2, 0xFFFF_FFFF]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let (vpp32, verts32) = context::assemble_so_primitives(
+        topology::TRIANGLESTRIP,
+        u32::MAX,
+        true,
+        0,
+        0,
+        Some(&ib32),
+        42, // DXGI_FORMAT_R32_UINT
+        false,
+    );
+    assert_eq!(vpp32, 3);
+    assert_eq!(verts32.len(), 3);
+    assert_eq!(
+        context::scan_indexed_strip_snapshot(&ib32, 42, u32::MAX, topology::TRIANGLESTRIP),
+        (3, 1)
+    );
+
+    // Indexed draw with None IB slice and huge count must return empty without pre-allocating.
+    let (vpp_none, verts_none) = context::assemble_so_primitives(
+        topology::TRIANGLESTRIP,
+        0x7FFF_FFFF,
+        true,
+        0,
+        0,
+        None,
+        57,
+        false,
+    );
+    assert_eq!(vpp_none, 0);
+    assert!(verts_none.is_empty());
+}
+
+/// Review fix 4: `specialize_linked_sm5` must reject `dcl_temps > 4096` and must fail with
+/// `Err` if allocating a `ret_flag_reg` for a nested `ret`/`retc` would exceed 4096 temps.
+#[test]
+fn sm5_specialize_rejects_dcl_temps_over_4096_and_ret_flag_overflow() {
+    let ifce_b = sm5::build_ifce_chunk(&[("TempCap", 0, 0, 0, 0)], &[], &[(1, &[0], &[0])]);
+    let isgn = build_sig_chunk(false, &[(0, "TEXCOORD", 0, 0, 0, 0x1, 0x1)]);
+    let inst = sm5::BoundClassInstance {
+        type_name: "TempCap".into(),
+        cb_slot: 0,
+        cb_vec_offset: 0,
+        base_texture: 0,
+        base_sampler: 0,
+    };
+
+    let build_nested_ret_dxbc = |temp_count: u32, nested_ret: bool| -> Vec<u8> {
+        let mut words = vec![
+            0x0200_0068, temp_count, // dcl_temps <temp_count>
+            0x0300_0062, 0x0010_1012, 0, // dcl_input_ps v0.x
+            0x0300_0065, 0x0010_20f2, 0, // dcl_output o0.xyzw
+            0x0200_0090, 0,
+            0x0400_0091, 0, 1, 0,
+            0x0500_0092, 0, 1, (1u32 << 16) | 1, 0,
+            0x0500_0078, 0, 0x0021_3000, 0, 0, // fcall fp0[0][0]
+            0x0100_003e,
+            // label fb0:
+            0x0300_002c, 0x0011_1000, 0,
+        ];
+        if nested_ret {
+            words.extend_from_slice(&[
+                0x0100_0030, // loop
+                0x0304_003f, 0x0010_100a, 0, // retc_nz v0.x
+                0x0100_0002, // break
+                0x0100_0016, // endloop
+            ]);
+        }
+        words.push(0x0100_003e); // ret
+        let shex = build_shex(0x0000_0050, &words);
+        dxil_metal::dxbc::build_container(&[
+            (*b"ISGN", &isgn),
+            (*b"OSGN", &osgn_one_rt()),
+            (*b"IFCE", &ifce_b),
+            (*b"SHEX", &shex),
+        ])
+    };
+
+    // 1. `dcl_temps 4097` and `dcl_temps u32::MAX` must be rejected with Err.
+    for bad_tc in [4097u32, u32::MAX] {
+        let dxbc = build_nested_ret_dxbc(bad_tc, false);
+        let meta = sm5::parse_ifce(&dxbc).unwrap().unwrap();
+        assert!(
+            sm5::specialize_linked_sm5(&dxbc, &meta, &[Some(inst.clone())]).is_err(),
+            "dcl_temps {bad_tc} must be rejected"
+        );
+    }
+
+    // 2. `dcl_temps 4096` + nested `retc` inside loop needs 4097 temps -> must return Err!
+    let overflow_dxbc = build_nested_ret_dxbc(4096, true);
+    let overflow_meta = sm5::parse_ifce(&overflow_dxbc).unwrap().unwrap();
+    assert!(
+        sm5::specialize_linked_sm5(&overflow_dxbc, &overflow_meta, &[Some(inst.clone())]).is_err(),
+        "allocating ret_flag_reg when dcl_temps == 4096 must return Err instead of emitting dcl_temps 4097"
+    );
+
+    // 3. `dcl_temps 4095` + nested `retc` inside loop -> allocates r4095, emits valid `dcl_temps 4096`.
+    let boundary_dxbc = build_nested_ret_dxbc(4095, true);
+    let boundary_meta = sm5::parse_ifce(&boundary_dxbc).unwrap().unwrap();
+    let spec_4095 = sm5::specialize_linked_sm5(&boundary_dxbc, &boundary_meta, &[Some(inst.clone())])
+        .expect("dcl_temps 4095 + 1 ret_flag_reg should fit at exact SM5 limit 4096");
+    assert_eq!(sm5::ParsedShader::parse(&spec_4095).unwrap().temp_count, 4096);
+
+    // 4. `dcl_temps 4096` without nested `ret`/`retc` stays valid at 4096.
+    let exact_dxbc = build_nested_ret_dxbc(4096, false);
+    let exact_meta = sm5::parse_ifce(&exact_dxbc).unwrap().unwrap();
+    let spec_4096 = sm5::specialize_linked_sm5(&exact_dxbc, &exact_meta, &[Some(inst)])
+        .expect("dcl_temps 4096 without nested ret should succeed");
+    assert_eq!(sm5::ParsedShader::parse(&spec_4096).unwrap().temp_count, 4096);
+}
