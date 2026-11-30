@@ -4356,3 +4356,218 @@ fn reentrant_io_calls_from_guest_bytestream_fail_without_deadlock() {
         assert_eq!(&wav[44..], &payload);
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[test]
+fn native_video_encoder_overrides_target_mpeg_sequence_header() {
+    use super::muxer::{
+        build_hvcc_from_param_sets, extract_param_sets_from_avcc, extract_param_sets_from_hvcc,
+        split_annex_b_nals,
+    };
+
+    unsafe {
+        // Distinctive sentinel H.264 SPS/PPS & avcC that VideoToolbox will never emit.
+        let sentinel_sps: [u8; 9] = [0x67, 0x42, 0xE0, 0x1E, 0xDE, 0xAD, 0xBE, 0xEF, 0x80];
+        let sentinel_pps: [u8; 6] = [0x68, 0xCE, 0x38, 0xCA, 0xFE, 0x80];
+        let sentinel_avcc = super::codecs::build_avcc_from_sps_pps(
+            &[sentinel_sps.to_vec()],
+            &[sentinel_pps.to_vec()],
+        )
+        .expect("sentinel avcC");
+
+        // 1. MP4 H.264: target media type supplies sentinel avcC, input is raw RGB32 (VideoToolbox).
+        let (bs, bs_state, _live) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url = wide("vt_overrides_target_h264.mp4");
+        let mut sw: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url.as_ptr(), bs, std::ptr::null_mut(), &mut sw),
+            S_OK
+        );
+        com_call_release(bs);
+
+        let out_mt = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 600_000);
+        set_blob(out_mt, &super::MF_MT_MPEG_SEQUENCE_HEADER, &sentinel_avcc);
+        let mut idx = 0u32;
+        assert_eq!(
+            com_call_slot(sw, 3, out_mt as u64, (&mut idx as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(out_mt);
+
+        let in_mt = make_video_mt(&MFVideoFormat_RGB32, 128, 96, 30, 0);
+        assert_eq!(com_call_slot(sw, 4, 0, in_mt as u64, 0), S_OK);
+        com_call_release(in_mt);
+
+        assert_eq!(com_call_slot(sw, 5, 0, 0, 0), S_OK);
+        for i in 0..2i64 {
+            let px = fill_bgra_frame(128, 96, (i * 41) as u8);
+            let s = make_sample_1d(&px, i * 333_333, 333_333, i == 0);
+            assert_eq!(com_call_slot(sw, 6, 0, s as u64, 0), S_OK);
+            com_call_release(s);
+        }
+        assert_eq!(com_call_slot(sw, 11, 0, 0, 0), S_OK);
+        com_call_release(sw);
+
+        let mp4 = bs_state.lock().unwrap().data.clone();
+        let top = parse_mp4_boxes(&mp4);
+        let moov = parse_mp4_boxes(find_box(&top, b"moov").unwrap().payload);
+        let trak = parse_mp4_boxes(find_box(&moov, b"trak").unwrap().payload);
+        let mdia = parse_mp4_boxes(find_box(&trak, b"mdia").unwrap().payload);
+        let minf = parse_mp4_boxes(find_box(&mdia, b"minf").unwrap().payload);
+        let stbl = parse_mp4_boxes(find_box(&minf, b"stbl").unwrap().payload);
+        let stsd = find_box(&stbl, b"stsd").unwrap();
+        let entries = parse_mp4_boxes(&stsd.payload[8..]);
+        let avc1 = find_box(&entries, b"avc1").expect("missing avc1");
+        let avc1_sub = parse_mp4_boxes(&avc1.payload[78..]);
+        let avcc_payload = find_box(&avc1_sub, b"avcC").expect("missing avcC").payload;
+        assert_ne!(
+            avcc_payload,
+            sentinel_avcc.as_slice(),
+            "MP4 avcC must come from VideoToolbox, not stale target MF_MT_MPEG_SEQUENCE_HEADER"
+        );
+        let params = extract_param_sets_from_avcc(avcc_payload);
+        assert!(params.len() >= 2, "VideoToolbox avcC must contain SPS + PPS");
+        assert!(
+            !params.iter().any(|p| p == &sentinel_sps[..] || p == &sentinel_pps[..]),
+            "stale target H.264 SPS/PPS must not leak into MP4 avcC"
+        );
+
+        // 2. MP4 HEVC: target media type supplies sentinel hvcC, input is raw RGB32 (VideoToolbox).
+        let sentinel_vps =
+            make_test_hevc_vps(0, 0, 1, 0x6000_0000, [0x90, 0, 0, 0, 0, 0], 120, 0, 1);
+        let sentinel_hsps = make_test_hevc_sps(
+            0,
+            0,
+            1,
+            0x6000_0000,
+            [0x90, 0, 0, 0, 0, 0],
+            120,
+            0,
+            1,
+            1,
+            128,
+            96,
+            false,
+            0,
+            0,
+            false,
+        );
+        let sentinel_hpps: [u8; 6] = [0x44, 0x01, 0xC1, 0xDE, 0xAD, 0x73];
+        let sentinel_hvcc = build_hvcc_from_param_sets(
+            &[sentinel_vps.clone()],
+            &[sentinel_hsps.clone()],
+            &[sentinel_hpps.to_vec()],
+        )
+        .expect("sentinel hvcC");
+
+        let (bs2, bs2_state, _live2) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url2 = wide("vt_overrides_target_hevc.mp4");
+        let mut sw2: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url2.as_ptr(), bs2, std::ptr::null_mut(), &mut sw2),
+            S_OK
+        );
+        com_call_release(bs2);
+
+        let out_mt2 = make_video_mt(&MFVideoFormat_HEVC, 128, 96, 30, 600_000);
+        set_blob(out_mt2, &super::MF_MT_MPEG_SEQUENCE_HEADER, &sentinel_hvcc);
+        let mut idx2 = 0u32;
+        assert_eq!(
+            com_call_slot(sw2, 3, out_mt2 as u64, (&mut idx2 as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(out_mt2);
+
+        let in_mt2 = make_video_mt(&MFVideoFormat_RGB32, 128, 96, 30, 0);
+        assert_eq!(com_call_slot(sw2, 4, 0, in_mt2 as u64, 0), S_OK);
+        com_call_release(in_mt2);
+
+        assert_eq!(com_call_slot(sw2, 5, 0, 0, 0), S_OK);
+        for i in 0..2i64 {
+            let px = fill_bgra_frame(128, 96, (i * 67) as u8);
+            let s = make_sample_1d(&px, i * 333_333, 333_333, i == 0);
+            assert_eq!(com_call_slot(sw2, 6, 0, s as u64, 0), S_OK);
+            com_call_release(s);
+        }
+        assert_eq!(com_call_slot(sw2, 11, 0, 0, 0), S_OK);
+        com_call_release(sw2);
+
+        let mp4_hevc = bs2_state.lock().unwrap().data.clone();
+        let top2 = parse_mp4_boxes(&mp4_hevc);
+        let moov2 = parse_mp4_boxes(find_box(&top2, b"moov").unwrap().payload);
+        let trak2 = parse_mp4_boxes(find_box(&moov2, b"trak").unwrap().payload);
+        let mdia2 = parse_mp4_boxes(find_box(&trak2, b"mdia").unwrap().payload);
+        let minf2 = parse_mp4_boxes(find_box(&mdia2, b"minf").unwrap().payload);
+        let stbl2 = parse_mp4_boxes(find_box(&minf2, b"stbl").unwrap().payload);
+        let stsd2 = find_box(&stbl2, b"stsd").unwrap();
+        let entries2 = parse_mp4_boxes(&stsd2.payload[8..]);
+        let hvc1 = find_box(&entries2, b"hvc1").expect("missing hvc1");
+        let hvc1_sub = parse_mp4_boxes(&hvc1.payload[78..]);
+        let hvcc_payload = find_box(&hvc1_sub, b"hvcC").expect("missing hvcC").payload;
+        assert_ne!(
+            hvcc_payload,
+            sentinel_hvcc.as_slice(),
+            "MP4 hvcC must come from VideoToolbox, not stale target MF_MT_MPEG_SEQUENCE_HEADER"
+        );
+        let hparams = extract_param_sets_from_hvcc(hvcc_payload);
+        assert!(hparams.len() >= 3, "VideoToolbox hvcC must contain VPS+SPS+PPS");
+        assert!(
+            !hparams.iter().any(|p| p == &sentinel_hpps[..]),
+            "stale target HEVC PPS must not leak into MP4 hvcC"
+        );
+
+        // 3. AVI H.264: target media type supplies Annex-B sentinel SPS/PPS, input is raw RGB32.
+        let mut annex_b_sentinel = Vec::new();
+        annex_b_sentinel.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b_sentinel.extend_from_slice(&sentinel_sps);
+        annex_b_sentinel.extend_from_slice(&[0, 0, 0, 1]);
+        annex_b_sentinel.extend_from_slice(&sentinel_pps);
+
+        let (bs3, bs3_state, _live3) = MockByteStream::new(0x2 | 0x4, &[]);
+        let url3 = wide("vt_overrides_target_h264.avi");
+        let mut sw3: *mut c_void = std::ptr::null_mut();
+        assert_eq!(
+            MFCreateSinkWriterFromURL(url3.as_ptr(), bs3, std::ptr::null_mut(), &mut sw3),
+            S_OK
+        );
+        com_call_release(bs3);
+
+        let out_mt3 = make_video_mt(&MFVideoFormat_H264, 128, 96, 30, 600_000);
+        set_blob(out_mt3, &super::MF_MT_MPEG_SEQUENCE_HEADER, &annex_b_sentinel);
+        let mut idx3 = 0u32;
+        assert_eq!(
+            com_call_slot(sw3, 3, out_mt3 as u64, (&mut idx3 as *mut u32) as u64, 0),
+            S_OK
+        );
+        com_call_release(out_mt3);
+
+        let in_mt3 = make_video_mt(&MFVideoFormat_RGB32, 128, 96, 30, 0);
+        assert_eq!(com_call_slot(sw3, 4, 0, in_mt3 as u64, 0), S_OK);
+        com_call_release(in_mt3);
+
+        assert_eq!(com_call_slot(sw3, 5, 0, 0, 0), S_OK);
+        let px3 = fill_bgra_frame(128, 96, 99);
+        let s3 = make_sample_1d(&px3, 0, 333_333, true);
+        assert_eq!(com_call_slot(sw3, 6, 0, s3 as u64, 0), S_OK);
+        com_call_release(s3);
+        assert_eq!(com_call_slot(sw3, 11, 0, 0, 0), S_OK);
+        com_call_release(sw3);
+
+        let avi = bs3_state.lock().unwrap().data.clone();
+        let movi_pos = avi
+            .windows(4)
+            .position(|w| w == b"movi")
+            .expect("missing movi");
+        let chunk_pos = movi_pos + 4;
+        assert_eq!(&avi[chunk_pos..chunk_pos + 4], b"00dc");
+        let sz = u32::from_le_bytes(avi[chunk_pos + 4..chunk_pos + 8].try_into().unwrap()) as usize;
+        let frame0 = &avi[chunk_pos + 8..chunk_pos + 8 + sz];
+        let nals = split_annex_b_nals(frame0);
+        assert!(nals.iter().any(|n| !n.is_empty() && (n[0] & 0x1F) == 7));
+        assert!(nals.iter().any(|n| !n.is_empty() && (n[0] & 0x1F) == 8));
+        assert!(
+            !nals.iter().any(|n| *n == &sentinel_sps[..] || *n == &sentinel_pps[..]),
+            "stale target Annex-B SPS/PPS must not leak into AVI VideoToolbox keyframes"
+        );
+    }
+}

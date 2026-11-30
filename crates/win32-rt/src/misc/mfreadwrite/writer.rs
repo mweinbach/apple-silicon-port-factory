@@ -1425,7 +1425,11 @@ unsafe extern "win64" fn sw_set_input_media_type(
                 return MF_E_INVALIDMEDIATYPE;
             }
             let passthrough_video_cfg = if input_mt.subtype == MFVideoFormat_H264 {
-                match input_mt.seq_header.as_deref() {
+                match input_mt
+                    .seq_header
+                    .as_deref()
+                    .or(target_mt.seq_header.as_deref())
+                {
                     Some(hdr) => match parse_h264_seq_header(hdr) {
                         Ok((avcc, sps, pps)) => Some((avcc, Vec::new(), sps, pps)),
                         Err(hr) => return hr,
@@ -1433,7 +1437,11 @@ unsafe extern "win64" fn sw_set_input_media_type(
                     None => None,
                 }
             } else if input_mt.subtype == MFVideoFormat_HEVC {
-                match input_mt.seq_header.as_deref() {
+                match input_mt
+                    .seq_header
+                    .as_deref()
+                    .or(target_mt.seq_header.as_deref())
+                {
                     Some(hdr) => match parse_hevc_seq_header(hdr) {
                         Ok(cfg) => Some(cfg),
                         Err(hr) => return hr,
@@ -1580,7 +1588,13 @@ unsafe extern "win64" fn sw_set_input_media_type(
         if st.finalized {
             return MF_E_INVALIDREQUEST;
         }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let is_native_video = matches!(new_encoder, StreamEncoder::Video(_));
         io.encoders[idx] = new_encoder;
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        if is_native_video && !was_started {
+            io.muxer.clear_video_codec_config(idx);
+        }
         if let Some(asc) = updated_asc {
             io.muxer.set_audio_specific_config(idx, asc);
         }

@@ -1072,13 +1072,75 @@ impl ContainerMuxer {
         idx
     }
 
+    /// Replace the track's video decoder configuration with the native encoder's actual
+    /// `avcC`/`hvcC` atom, clearing any stale out-of-band parameter sets from the target
+    /// media type so the container always matches the emitted bitstream.
     pub(crate) fn set_video_codec_config(&mut self, track_idx: usize, config: Vec<u8>) {
         let Some(t) = self.tracks.get_mut(track_idx) else {
             return;
         };
         match &mut t.format {
-            TrackFormat::VideoH264 { avcc, .. } if avcc.is_none() => *avcc = Some(config),
-            TrackFormat::VideoHevc { hvcc, .. } if hvcc.is_none() => *hvcc = Some(config),
+            TrackFormat::VideoH264 {
+                avcc,
+                sps_list,
+                pps_list,
+                ..
+            } => {
+                if avcc.as_deref() != Some(config.as_slice()) {
+                    *avcc = Some(config);
+                    sps_list.clear();
+                    pps_list.clear();
+                }
+            }
+            TrackFormat::VideoHevc {
+                hvcc,
+                vps_list,
+                sps_list,
+                pps_list,
+                ..
+            } => {
+                if hvcc.as_deref() != Some(config.as_slice()) {
+                    *hvcc = Some(config);
+                    vps_list.clear();
+                    sps_list.clear();
+                    pps_list.clear();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Clear any caller-supplied target `MF_MT_MPEG_SEQUENCE_HEADER` when switching a track
+    /// to native VideoToolbox encoding before writing starts so stale parameter sets cannot
+    /// leak into the container before the encoder emits its real `avcC`/`hvcC`.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub(crate) fn clear_video_codec_config(&mut self, track_idx: usize) {
+        let Some(t) = self.tracks.get_mut(track_idx) else {
+            return;
+        };
+        match &mut t.format {
+            TrackFormat::VideoH264 {
+                avcc,
+                sps_list,
+                pps_list,
+                ..
+            } => {
+                *avcc = None;
+                sps_list.clear();
+                pps_list.clear();
+            }
+            TrackFormat::VideoHevc {
+                hvcc,
+                vps_list,
+                sps_list,
+                pps_list,
+                ..
+            } => {
+                *hvcc = None;
+                vps_list.clear();
+                sps_list.clear();
+                pps_list.clear();
+            }
             _ => {}
         }
     }
