@@ -682,7 +682,17 @@ unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target
         None
     };
 
-    let (prev_fs, old_target, allow_switch, desired_mode, saved_rects_to_restore, fs_logical_rect, was_non_native) = {
+    let (
+        prev_fs,
+        old_target,
+        allow_switch,
+        desired_mode,
+        prev_fs_rect,
+        prev_non_native,
+        saved_rects_to_restore,
+        fs_logical_rect,
+        was_non_native,
+    ) = {
         let mut st = s.st.lock().unwrap();
         let prev_fs = st.fs.windowed == FALSE;
         st.fs.windowed = if want_fs { FALSE } else { TRUE };
@@ -699,6 +709,8 @@ unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target
             .fs_mode
             .target_mode_size
             .or_else(|| (st.desc.width > 0 && st.desc.height > 0).then_some((st.desc.width, st.desc.height)));
+        let prev_fs_rect = st.fs_mode.fs_logical_rect;
+        let prev_non_native = st.fs_mode.non_native_mode;
         let restore = if !want_fs { st.fs_mode.saved_win_rects.take() } else { None };
         let fs_rect = if !want_fs { st.fs_mode.fs_logical_rect.take() } else { None };
         let was_non_native = if !want_fs {
@@ -709,7 +721,17 @@ unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target
         if let Some(ref mon) = target_mon {
             st.sc.set_refresh_hz(mon.refresh_hz.max(1));
         }
-        (prev_fs, old_target, allow_switch, desired, restore, fs_rect, was_non_native)
+        (
+            prev_fs,
+            old_target,
+            allow_switch,
+            desired,
+            prev_fs_rect,
+            prev_non_native,
+            restore,
+            fs_rect,
+            was_non_native,
+        )
     };
     if old_target != 0 {
         com_release(old_target as *mut c_void);
@@ -728,14 +750,21 @@ unsafe extern "win64" fn set_fullscreen_state(this: PS, fullscreen: BOOL, target
 
     if want_fs {
         if let Some(mon) = target_mon {
-            let (prev_rects, logical_rect, non_native) =
-                crate::dxgi::swapchain::enter_fullscreen_window(s.hwnd, &mon, allow_switch, desired_mode);
-            let mut st = s.st.lock().unwrap();
-            if st.fs_mode.saved_win_rects.is_none() {
-                st.fs_mode.saved_win_rects = prev_rects;
+            let (expected_rect, expected_non_native) =
+                crate::dxgi::swapchain::compute_fullscreen_logical_rect(&mon, allow_switch, desired_mode);
+            let unchanged = prev_fs
+                && prev_fs_rect == Some(expected_rect)
+                && prev_non_native == expected_non_native;
+            if !unchanged {
+                let (prev_rects, logical_rect, non_native) =
+                    crate::dxgi::swapchain::enter_fullscreen_window(s.hwnd, &mon, allow_switch, desired_mode);
+                let mut st = s.st.lock().unwrap();
+                if st.fs_mode.saved_win_rects.is_none() {
+                    st.fs_mode.saved_win_rects = prev_rects;
+                }
+                st.fs_mode.fs_logical_rect = Some(logical_rect);
+                st.fs_mode.non_native_mode = non_native;
             }
-            st.fs_mode.fs_logical_rect = Some(logical_rect);
-            st.fs_mode.non_native_mode = non_native;
         }
     } else if prev_fs {
         crate::dxgi::swapchain::exit_fullscreen_window(
@@ -1717,6 +1746,17 @@ mod tests {
                         assert_eq!(log[p_dc].1, 32);
                         assert_eq!((log[p_dc].2 as u32 & 0xFFFF, (log[p_dc].2 as u32) >> 16), (2560, 1080));
                     }
+
+                    // 3b. Reapplying SetFullscreenState(TRUE) with unchanged output & mode is a no-op
+                    //     (no duplicate WM_DISPLAYCHANGE / WM_WINDOWPOSCHANGED / WM_SIZE notifications).
+                    MSG_LOG.lock().unwrap().clear();
+                    assert_eq!(set_fullscreen_state(sc_obj, TRUE, out_ptr), S_OK);
+                    assert_eq!(set_fullscreen_state(sc_obj, TRUE, std::ptr::null_mut()), S_OK);
+                    assert!(
+                        MSG_LOG.lock().unwrap().is_empty(),
+                        "unchanged SetFullscreenState(TRUE) must not emit geometry notifications: {:?}",
+                        *MSG_LOG.lock().unwrap()
+                    );
 
                     // 4. Fullscreen ResizeTarget(3440x1440) switches logical mode to native 3440x1440 cleanly.
                     MSG_LOG.lock().unwrap().clear();

@@ -544,7 +544,7 @@ pub fn map_content_px_to_logical(
             && content_y_px >= 0.0
             && content_y_px < vp.dst_height as f64
     };
-    let (sx, sy) = vp.dst_to_src(content_x_px, content_y_px);
+    let (sx, sy) = vp.dst_to_src_unclamped(content_x_px, content_y_px);
     let (lx, ly) = if lw == vp.src_width && lh == vp.src_height {
         (sx, sy)
     } else {
@@ -556,7 +556,29 @@ pub fn map_content_px_to_logical(
     let cx = lx.floor().clamp(0.0, (lw - 1) as f64) as i32;
     let cy = ly.floor().clamp(0.0, (lh - 1) as f64) as i32;
     let client = POINT { x: cx, y: cy };
-    let screen = POINT { x: logical_origin.x + cx, y: logical_origin.y + cy };
+    // Preserve unclamped logical screen coordinates when the physical pointer
+    // leaves the rendered viewport (e.g., enters a pillarbox/letterbox bar) so
+    // `cursor::clip_violation` detects out-of-clip motion and warps back onto
+    // the viewport boundary, while `cursor::set_cached_pos` still clamps the
+    // reported `GetCursorPos` position to any active `ClipCursor` rect.
+    let mut ux = lx.floor() as i32;
+    let mut uy = ly.floor() as i32;
+    if !in_viewport {
+        if content_x_px < vp.origin_x {
+            ux = ux.min(-1);
+        } else if content_x_px >= vp.origin_x + vp.width {
+            ux = ux.max(lw as i32);
+        }
+        if content_y_px < vp.origin_y {
+            uy = uy.min(-1);
+        } else if content_y_px >= vp.origin_y + vp.height {
+            uy = uy.max(lh as i32);
+        }
+    } else {
+        ux = cx;
+        uy = cy;
+    }
+    let screen = POINT { x: logical_origin.x + ux, y: logical_origin.y + uy };
     (in_viewport, client, screen)
 }
 
@@ -1529,11 +1551,22 @@ mod viewport_mapping_tests {
         assert!(in_br);
         assert_eq!(br_c, POINT { x: 1919, y: 1079 });
 
-        // Black pillarbox bar (100, 720) is flagged outside viewport with clamped edge (0, 540).
+        // Black pillarbox bars are flagged outside viewport with clamped `client` edge
+        // and unclamped `screen` strictly outside `[0, 1920)` so `cursor::clip_violation`
+        // warps clipped cursors back onto the viewport boundary.
         let (in_bar, bar_c, bar_s) = map_content_px_to_logical(vp, origin, logical, 100.0, 720.0);
         assert!(!in_bar);
         assert_eq!(bar_c, POINT { x: 0, y: 540 });
-        assert_eq!(bar_s, POINT { x: 0, y: 540 });
+        assert!(bar_s.x < 0 && bar_s.y == 540, "expected unclamped negative screen.x, got {bar_s:?}");
+
+        let (in_bar_near, _, bar_near_s) = map_content_px_to_logical(vp, origin, logical, 439.5, 720.0);
+        assert!(!in_bar_near);
+        assert!(bar_near_s.x < 0, "0.5px left of viewport must stay < 0 for clipping: {bar_near_s:?}");
+
+        let (in_bar_right, bar_rc, bar_rs) = map_content_px_to_logical(vp, origin, logical, 3000.0, 720.0);
+        assert!(!in_bar_right);
+        assert_eq!(bar_rc, POINT { x: 1919, y: 540 });
+        assert!(bar_rs.x >= 1920, "right pillarbox must stay >= 1920 for clipping: {bar_rs:?}");
 
         // Inverse warp mapping: logical (960, 540) -> native center (1720, 720).
         let (dx, dy) = map_logical_screen_to_content_px(vp, origin, logical, POINT { x: 960, y: 540 }).unwrap();
