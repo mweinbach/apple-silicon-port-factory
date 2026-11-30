@@ -286,25 +286,63 @@ impl OutputTarget {
 // Annex-B <-> AVCC/HVCC helpers for H.264 / HEVC streams
 // ============================================================================
 
-/// Split an exact, non-empty sequence of 4-byte big-endian length-prefixed NAL units
-/// (ISO 14496-15 AVCC/HVCC framing) into raw NAL slices. Returns `None` if empty, truncated,
-/// or containing zero-length NALs.
-pub(crate) fn split_length_prefixed_nals(data: &[u8]) -> Option<Vec<&[u8]>> {
-    if data.len() < 5 {
+/// Return the declared NAL length-prefix width (`1`, `2`, or `4` bytes) from an ISO 14496-15
+/// `avcC` record (`lengthSizeMinusOne = avcc[4] & 0x03`). Returns `None` if malformed or using
+/// the invalid 3-byte value (`lengthSizeMinusOne == 2`).
+pub(crate) fn avcc_nal_length_size(avcc: &[u8]) -> Option<usize> {
+    if avcc.len() < 5 {
+        return None;
+    }
+    match (avcc[4] & 0x03) + 1 {
+        1 => Some(1),
+        2 => Some(2),
+        4 => Some(4),
+        _ => None,
+    }
+}
+
+/// Return the declared NAL length-prefix width (`1`, `2`, or `4` bytes) from an ISO 14496-15
+/// `hvcC` record (`lengthSizeMinusOne = hvcc[21] & 0x03`). Returns `None` if malformed or using
+/// the invalid 3-byte value (`lengthSizeMinusOne == 2`).
+pub(crate) fn hvcc_nal_length_size(hvcc: &[u8]) -> Option<usize> {
+    if hvcc.len() < 22 {
+        return None;
+    }
+    match (hvcc[21] & 0x03) + 1 {
+        1 => Some(1),
+        2 => Some(2),
+        4 => Some(4),
+        _ => None,
+    }
+}
+
+/// Split an exact, non-empty sequence of `len_size`-byte (`1`, `2`, or `4`) big-endian
+/// length-prefixed NAL units (ISO 14496-15 AVCC/HVCC framing) into raw NAL slices.
+/// Returns `None` if empty, truncated, unsupported `len_size`, or containing zero-length NALs.
+pub(crate) fn split_length_prefixed_nals_with_size(
+    data: &[u8],
+    len_size: usize,
+) -> Option<Vec<&[u8]>> {
+    if !matches!(len_size, 1 | 2 | 4) || data.len() <= len_size {
         return None;
     }
     let mut nals = Vec::new();
     let mut off = 0usize;
     while off < data.len() {
-        if off + 4 > data.len() {
+        if off + len_size > data.len() {
             return None;
         }
-        let nal_len =
-            u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]) as usize;
+        let nal_len = match len_size {
+            1 => data[off] as usize,
+            2 => u16::from_be_bytes([data[off], data[off + 1]]) as usize,
+            4 => u32::from_be_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+                as usize,
+            _ => return None,
+        };
         if nal_len == 0 {
             return None;
         }
-        off += 4;
+        off += len_size;
         if nal_len > data.len() - off {
             return None;
         }
@@ -312,6 +350,32 @@ pub(crate) fn split_length_prefixed_nals(data: &[u8]) -> Option<Vec<&[u8]>> {
         off += nal_len;
     }
     if nals.is_empty() { None } else { Some(nals) }
+}
+
+/// Split an exact, non-empty sequence of 4-byte big-endian length-prefixed NAL units
+/// (ISO 14496-15 AVCC/HVCC framing) into raw NAL slices. Returns `None` if empty, truncated,
+/// or containing zero-length NALs.
+pub(crate) fn split_length_prefixed_nals(data: &[u8]) -> Option<Vec<&[u8]>> {
+    split_length_prefixed_nals_with_size(data, 4)
+}
+
+/// Encode raw NAL slices with 4-byte big-endian length prefixes (ISO 14496-15 `lengthSizeMinusOne = 3`).
+fn write_nals_4byte(nals: &[&[u8]]) -> Result<Vec<u8>, HRESULT> {
+    let total: usize = nals
+        .iter()
+        .filter(|n| !n.is_empty())
+        .map(|n| 4 + n.len())
+        .sum();
+    let mut out = Vec::with_capacity(total);
+    for &nal in nals {
+        if nal.is_empty() {
+            continue;
+        }
+        let len32 = u32::try_from(nal.len()).map_err(|_| E_INVALIDARG)?;
+        out.extend_from_slice(&len32.to_be_bytes());
+        out.extend_from_slice(nal);
+    }
+    Ok(out)
 }
 
 /// Returns true iff `data` is an exact, non-empty sequence of 4-byte big-endian length-prefixed
@@ -409,13 +473,12 @@ pub(crate) fn extract_param_sets_from_hvcc(hvcc: &[u8]) -> Vec<Vec<u8>> {
     out
 }
 
-/// Convert 4-byte big-endian length-prefixed AVCC/HVCC NAL units into Annex-B (`00 00 00 01`)
-/// framing, prepending any missing parameter sets (e.g. SPS/PPS or VPS/SPS/PPS on keyframes).
-fn convert_length_prefixed_to_annex_b(data: &[u8], param_sets: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let nals = split_length_prefixed_nals(data)?;
-
+/// Convert parsed raw NAL slices into Annex-B (`00 00 00 01`) framing, prepending any missing
+/// parameter sets (e.g. SPS/PPS or VPS/SPS/PPS on keyframes).
+fn convert_nals_to_annex_b(nals: &[&[u8]], param_sets: &[Vec<u8>]) -> Vec<u8> {
+    let payload_len: usize = nals.iter().map(|n| 4 + n.len()).sum();
     let extra: usize = param_sets.iter().map(|p| 4 + p.len()).sum();
-    let mut out = Vec::with_capacity(data.len() + extra);
+    let mut out = Vec::with_capacity(payload_len + extra);
     for ps in param_sets {
         if !ps.is_empty() && !nals.iter().any(|n| *n == ps.as_slice()) {
             out.extend_from_slice(&[0, 0, 0, 1]);
@@ -426,7 +489,7 @@ fn convert_length_prefixed_to_annex_b(data: &[u8], param_sets: &[Vec<u8>]) -> Op
         out.extend_from_slice(&[0, 0, 0, 1]);
         out.extend_from_slice(nal);
     }
-    Some(out)
+    out
 }
 
 /// Prepend any missing parameter sets as Annex-B (`00 00 00 01`) NAL units before an existing
@@ -1194,8 +1257,15 @@ impl ContainerMuxer {
                 } else {
                     match &mut self.tracks[track_idx].format {
                         TrackFormat::VideoH264 {
-                            sps_list, pps_list, ..
+                            avcc,
+                            sps_list,
+                            pps_list,
+                            ..
                         } => {
+                            let declared_len_size = match avcc.as_deref() {
+                                Some(cfg) => avcc_nal_length_size(cfg).ok_or(E_INVALIDARG)?,
+                                None => 4,
+                            };
                             if has_annex_b_start_code(data) {
                                 Some(normalize_h264_for_mp4(
                                     data,
@@ -1203,6 +1273,28 @@ impl ContainerMuxer {
                                     pps_list,
                                     &mut is_keyframe,
                                 ))
+                            } else if declared_len_size != 4 {
+                                if let Some(nals) =
+                                    split_length_prefixed_nals_with_size(data, declared_len_size)
+                                {
+                                    collect_h264_param_sets_from_nals(
+                                        &nals,
+                                        sps_list,
+                                        pps_list,
+                                        &mut is_keyframe,
+                                    );
+                                    Some(write_nals_4byte(&nals)?)
+                                } else if let Some(nals) = split_length_prefixed_nals(data) {
+                                    collect_h264_param_sets_from_nals(
+                                        &nals,
+                                        sps_list,
+                                        pps_list,
+                                        &mut is_keyframe,
+                                    );
+                                    None
+                                } else {
+                                    return Err(E_INVALIDARG);
+                                }
                             } else {
                                 if let Some(nals) = split_length_prefixed_nals(data) {
                                     collect_h264_param_sets_from_nals(
@@ -1216,11 +1308,16 @@ impl ContainerMuxer {
                             }
                         }
                         TrackFormat::VideoHevc {
+                            hvcc,
                             vps_list,
                             sps_list,
                             pps_list,
                             ..
                         } => {
+                            let declared_len_size = match hvcc.as_deref() {
+                                Some(cfg) => hvcc_nal_length_size(cfg).ok_or(E_INVALIDARG)?,
+                                None => 4,
+                            };
                             if has_annex_b_start_code(data) {
                                 Some(normalize_hevc_for_mp4(
                                     data,
@@ -1229,6 +1326,30 @@ impl ContainerMuxer {
                                     pps_list,
                                     &mut is_keyframe,
                                 ))
+                            } else if declared_len_size != 4 {
+                                if let Some(nals) =
+                                    split_length_prefixed_nals_with_size(data, declared_len_size)
+                                {
+                                    collect_hevc_param_sets_from_nals(
+                                        &nals,
+                                        vps_list,
+                                        sps_list,
+                                        pps_list,
+                                        &mut is_keyframe,
+                                    );
+                                    Some(write_nals_4byte(&nals)?)
+                                } else if let Some(nals) = split_length_prefixed_nals(data) {
+                                    collect_hevc_param_sets_from_nals(
+                                        &nals,
+                                        vps_list,
+                                        sps_list,
+                                        pps_list,
+                                        &mut is_keyframe,
+                                    );
+                                    None
+                                } else {
+                                    return Err(E_INVALIDARG);
+                                }
                             } else {
                                 if let Some(nals) = split_length_prefixed_nals(data) {
                                     collect_hevc_param_sets_from_nals(
@@ -1288,9 +1409,31 @@ impl ContainerMuxer {
                 let owned_avi_payload: Option<Vec<u8>> = {
                     let tr = &mut self.tracks[track_idx];
                     let is_first = tr.samples.is_empty();
-                    let lp_nals = split_length_prefixed_nals(data);
-                    let need_annex_b = framing == PacketFraming::LengthPrefixed || lp_nals.is_some();
-                    if need_annex_b {
+                    let declared_len_size = match &tr.format {
+                        TrackFormat::VideoH264 { avcc: Some(cfg), .. } => {
+                            avcc_nal_length_size(cfg).ok_or(E_INVALIDARG)?
+                        }
+                        TrackFormat::VideoHevc { hvcc: Some(cfg), .. } => {
+                            hvcc_nal_length_size(cfg).ok_or(E_INVALIDARG)?
+                        }
+                        _ => 4,
+                    };
+                    let lp_nals = if framing == PacketFraming::LengthPrefixed {
+                        split_length_prefixed_nals(data)
+                    } else if has_annex_b_start_code(data) {
+                        None
+                    } else {
+                        split_length_prefixed_nals_with_size(data, declared_len_size).or_else(
+                            || {
+                                if declared_len_size != 4 {
+                                    split_length_prefixed_nals(data)
+                                } else {
+                                    None
+                                }
+                            },
+                        )
+                    };
+                    if let Some(nals) = lp_nals {
                         match &mut tr.format {
                             TrackFormat::VideoH264 {
                                 avcc,
@@ -1298,20 +1441,18 @@ impl ContainerMuxer {
                                 pps_list,
                                 ..
                             } => {
-                                if let Some(nals) = &lp_nals {
-                                    collect_h264_param_sets_from_nals(
-                                        nals,
-                                        sps_list,
-                                        pps_list,
-                                        &mut is_keyframe,
-                                    );
-                                }
+                                collect_h264_param_sets_from_nals(
+                                    &nals,
+                                    sps_list,
+                                    pps_list,
+                                    &mut is_keyframe,
+                                );
                                 let params = if is_keyframe || is_first {
                                     h264_param_sets(avcc.as_deref(), sps_list, pps_list)
                                 } else {
                                     Vec::new()
                                 };
-                                convert_length_prefixed_to_annex_b(data, &params)
+                                Some(convert_nals_to_annex_b(&nals, &params))
                             }
                             TrackFormat::VideoHevc {
                                 hvcc,
@@ -1320,21 +1461,19 @@ impl ContainerMuxer {
                                 pps_list,
                                 ..
                             } => {
-                                if let Some(nals) = &lp_nals {
-                                    collect_hevc_param_sets_from_nals(
-                                        nals,
-                                        vps_list,
-                                        sps_list,
-                                        pps_list,
-                                        &mut is_keyframe,
-                                    );
-                                }
+                                collect_hevc_param_sets_from_nals(
+                                    &nals,
+                                    vps_list,
+                                    sps_list,
+                                    pps_list,
+                                    &mut is_keyframe,
+                                );
                                 let params = if is_keyframe || is_first {
                                     hevc_param_sets(hvcc.as_deref(), vps_list, sps_list, pps_list)
                                 } else {
                                     Vec::new()
                                 };
-                                convert_length_prefixed_to_annex_b(data, &params)
+                                Some(convert_nals_to_annex_b(&nals, &params))
                             }
                             _ => None,
                         }
@@ -2546,6 +2685,13 @@ fn build_mp4_sample_entry(fmt: &TrackFormat) -> Vec<u8> {
             let mut body = build_visual_sample_entry_header(*width, *height);
             let cfg = avcc
                 .clone()
+                .map(|mut c| {
+                    if c.len() >= 5 {
+                        // All MP4 video samples are normalized to 4-byte NAL length prefixes.
+                        c[4] = (c[4] & 0xFC) | 0x03;
+                    }
+                    c
+                })
                 .or_else(|| build_avcc_from_sps_pps(sps_list, pps_list));
             if let Some(cfg_bytes) = cfg {
                 write_mp4_box(&mut body, *b"avcC", &cfg_bytes);
@@ -2564,6 +2710,13 @@ fn build_mp4_sample_entry(fmt: &TrackFormat) -> Vec<u8> {
             let mut body = build_visual_sample_entry_header(*width, *height);
             let cfg = hvcc
                 .clone()
+                .map(|mut c| {
+                    if c.len() >= 22 {
+                        // All MP4 video samples are normalized to 4-byte NAL length prefixes.
+                        c[21] = (c[21] & 0xFC) | 0x03;
+                    }
+                    c
+                })
                 .or_else(|| build_hvcc_from_param_sets(vps_list, sps_list, pps_list));
             if let Some(cfg_bytes) = cfg {
                 write_mp4_box(&mut body, *b"hvcC", &cfg_bytes);

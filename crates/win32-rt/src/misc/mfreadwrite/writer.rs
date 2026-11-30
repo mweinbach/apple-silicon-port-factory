@@ -252,7 +252,10 @@ fn parse_mf_aac_user_data(blob: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Parse H.264 `MF_MT_MPEG_SEQUENCE_HEADER` in Annex-B, 4-byte length-prefixed, or raw `avcC` form.
-fn parse_h264_seq_header(hdr: &[u8]) -> (Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+/// Rejects raw `avcC` records with the invalid ISO 14496-15 3-byte length size (`lengthSizeMinusOne == 2`).
+fn parse_h264_seq_header(
+    hdr: &[u8],
+) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>), HRESULT> {
     let mut sps_list = Vec::new();
     let mut pps_list = Vec::new();
     let nals: Vec<&[u8]> = if super::muxer::has_annex_b_start_code(hdr) {
@@ -265,7 +268,10 @@ fn parse_h264_seq_header(hdr: &[u8]) -> (Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<
         && (hdr[5] & 0xE0) == 0xE0
         && !super::muxer::extract_param_sets_from_avcc(hdr).is_empty()
     {
-        return (Some(hdr.to_vec()), sps_list, pps_list);
+        if super::muxer::avcc_nal_length_size(hdr).is_none() {
+            return Err(MF_E_INVALIDMEDIATYPE);
+        }
+        return Ok((Some(hdr.to_vec()), sps_list, pps_list));
     } else {
         Vec::new()
     };
@@ -279,13 +285,14 @@ fn parse_h264_seq_header(hdr: &[u8]) -> (Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<
             _ => {}
         }
     }
-    (None, sps_list, pps_list)
+    Ok((None, sps_list, pps_list))
 }
 
 /// Parse HEVC `MF_MT_MPEG_SEQUENCE_HEADER` in Annex-B, 4-byte length-prefixed, or raw `hvcC` form.
+/// Rejects raw `hvcC` records with the invalid ISO 14496-15 3-byte length size (`lengthSizeMinusOne == 2`).
 fn parse_hevc_seq_header(
     hdr: &[u8],
-) -> (Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>) {
+) -> Result<(Option<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<u8>>), HRESULT> {
     let mut vps_list = Vec::new();
     let mut sps_list = Vec::new();
     let mut pps_list = Vec::new();
@@ -297,7 +304,10 @@ fn parse_hevc_seq_header(
         && hdr[0] == 1
         && !super::muxer::extract_param_sets_from_hvcc(hdr).is_empty()
     {
-        return (Some(hdr.to_vec()), vps_list, sps_list, pps_list);
+        if super::muxer::hvcc_nal_length_size(hdr).is_none() {
+            return Err(MF_E_INVALIDMEDIATYPE);
+        }
+        return Ok((Some(hdr.to_vec()), vps_list, sps_list, pps_list));
     } else {
         Vec::new()
     };
@@ -312,7 +322,7 @@ fn parse_hevc_seq_header(
             _ => {}
         }
     }
-    (None, vps_list, sps_list, pps_list)
+    Ok((None, vps_list, sps_list, pps_list))
 }
 
 // ============================================================================
@@ -430,11 +440,10 @@ fn validate_target_for_container(
                     return Err(MF_E_INVALIDMEDIATYPE);
                 }
                 if mt.subtype == MFVideoFormat_H264 {
-                    let (avcc, sps_list, pps_list) = mt
-                        .seq_header
-                        .as_deref()
-                        .map(parse_h264_seq_header)
-                        .unwrap_or_default();
+                    let (avcc, sps_list, pps_list) = match mt.seq_header.as_deref() {
+                        Some(hdr) => parse_h264_seq_header(hdr)?,
+                        None => Default::default(),
+                    };
                     Ok(TrackFormat::VideoH264 {
                         width: mt.width,
                         height: mt.height,
@@ -446,11 +455,10 @@ fn validate_target_for_container(
                         pps_list,
                     })
                 } else if mt.subtype == MFVideoFormat_HEVC {
-                    let (hvcc, vps_list, sps_list, pps_list) = mt
-                        .seq_header
-                        .as_deref()
-                        .map(parse_hevc_seq_header)
-                        .unwrap_or_default();
+                    let (hvcc, vps_list, sps_list, pps_list) = match mt.seq_header.as_deref() {
+                        Some(hdr) => parse_hevc_seq_header(hdr)?,
+                        None => Default::default(),
+                    };
                     Ok(TrackFormat::VideoHevc {
                         width: mt.width,
                         height: mt.height,
@@ -521,11 +529,10 @@ fn validate_target_for_container(
                     return Err(MF_E_INVALIDMEDIATYPE);
                 }
                 if mt.subtype == MFVideoFormat_H264 {
-                    let (avcc, sps_list, pps_list) = mt
-                        .seq_header
-                        .as_deref()
-                        .map(parse_h264_seq_header)
-                        .unwrap_or_default();
+                    let (avcc, sps_list, pps_list) = match mt.seq_header.as_deref() {
+                        Some(hdr) => parse_h264_seq_header(hdr)?,
+                        None => Default::default(),
+                    };
                     Ok(TrackFormat::VideoH264 {
                         width: mt.width,
                         height: mt.height,
@@ -537,11 +544,10 @@ fn validate_target_for_container(
                         pps_list,
                     })
                 } else if mt.subtype == MFVideoFormat_HEVC {
-                    let (hvcc, vps_list, sps_list, pps_list) = mt
-                        .seq_header
-                        .as_deref()
-                        .map(parse_hevc_seq_header)
-                        .unwrap_or_default();
+                    let (hvcc, vps_list, sps_list, pps_list) = match mt.seq_header.as_deref() {
+                        Some(hdr) => parse_hevc_seq_header(hdr)?,
+                        None => Default::default(),
+                    };
                     Ok(TrackFormat::VideoHevc {
                         width: mt.width,
                         height: mt.height,
@@ -708,6 +714,59 @@ unsafe fn writer_ref<'a>(this: usize) -> Option<&'a SinkWriterObj> {
         None
     } else {
         Some(&*(this as *const SinkWriterObj))
+    }
+}
+
+/// Atomically increment `obj.refs` only while `refs > 0` so a reentrant callback invoked
+/// during `Drop` / autofinalize cannot resurrect a dead `SinkWriterObj` into a double-free.
+#[inline]
+fn try_add_ref_writer(obj: &SinkWriterObj) -> Option<u32> {
+    let mut cur = obj.refs.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return None;
+        }
+        let next = cur.checked_add(1)?;
+        match obj
+            .refs
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return Some(next),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Method-lifetime COM self-reference pin keeping `SinkWriterObj` alive across outbound guest
+/// COM calls (e.g. `IMFSample`, `IMFMediaType`, `IMFByteStream`, `IMFSinkWriterCallback`) even
+/// if guest code reentrantly drops the caller's last `IMFSinkWriter` reference.
+struct SinkWriterPin(*mut SinkWriterObj);
+
+impl SinkWriterPin {
+    #[inline]
+    unsafe fn acquire(this: usize) -> Result<Self, HRESULT> {
+        if this == 0 {
+            return Err(E_INVALIDARG);
+        }
+        let ptr = this as *mut SinkWriterObj;
+        if try_add_ref_writer(&*ptr).is_some() {
+            Ok(Self(ptr))
+        } else {
+            Err(MF_E_INVALIDREQUEST)
+        }
+    }
+
+    #[inline]
+    fn obj(&self) -> &SinkWriterObj {
+        unsafe { &*self.0 }
+    }
+}
+
+impl Drop for SinkWriterPin {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = sw_release(self.0 as usize);
+        }
     }
 }
 
@@ -1115,7 +1174,9 @@ unsafe extern "win64" fn sw_qi(
         return E_INVALIDARG;
     };
     if iid == IID_IUnknown || iid == IID_IMFSinkWriter || iid == IID_IMFSinkWriterEx {
-        obj.refs.fetch_add(1, Ordering::AcqRel);
+        if try_add_ref_writer(obj).is_none() {
+            return MF_E_INVALIDREQUEST;
+        }
         std::ptr::write_unaligned(ppv, this as *mut c_void);
         S_OK
     } else {
@@ -1128,20 +1189,34 @@ unsafe extern "win64" fn sw_add_ref(this: usize) -> u32 {
     let Some(obj) = writer_ref(this) else {
         return 0;
     };
-    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+    try_add_ref_writer(obj).unwrap_or(0)
 }
 
 unsafe extern "win64" fn sw_release(this: usize) -> u32 {
     let Some(obj) = writer_ref(this) else {
         return 0;
     };
-    let prev = obj.refs.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(Box::from_raw(this as *mut SinkWriterObj));
-        0
-    } else {
-        prev.saturating_sub(1)
+    let mut cur = obj.refs.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        match obj.refs.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                if cur == 1 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    drop(Box::from_raw(this as *mut SinkWriterObj));
+                    return 0;
+                }
+                return cur - 1;
+            }
+            Err(actual) => cur = actual,
+        }
     }
 }
 
@@ -1153,9 +1228,11 @@ unsafe extern "win64" fn sw_add_stream(
     if p_target_media_type.is_null() || pdw_stream_index.is_null() {
         return E_POINTER;
     }
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let mut mt_qi: *mut c_void = std::ptr::null_mut();
     let qhr = com_call_qi(p_target_media_type, &IID_IMFMediaType, &mut mt_qi);
     if qhr < 0 || mt_qi.is_null() {
@@ -1222,9 +1299,11 @@ unsafe extern "win64" fn sw_set_input_media_type(
     if p_input_media_type.is_null() {
         return E_POINTER;
     }
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let mut mt_qi: *mut c_void = std::ptr::null_mut();
     let qhr = com_call_qi(p_input_media_type, &IID_IMFMediaType, &mut mt_qi);
     if qhr < 0 || mt_qi.is_null() {
@@ -1283,12 +1362,21 @@ unsafe extern "win64" fn sw_set_input_media_type(
                 return MF_E_INVALIDMEDIATYPE;
             }
             let passthrough_video_cfg = if input_mt.subtype == MFVideoFormat_H264 {
-                input_mt.seq_header.as_deref().map(|hdr| {
-                    let (avcc, sps, pps) = parse_h264_seq_header(hdr);
-                    (avcc, Vec::new(), sps, pps)
-                })
+                match input_mt.seq_header.as_deref() {
+                    Some(hdr) => match parse_h264_seq_header(hdr) {
+                        Ok((avcc, sps, pps)) => Some((avcc, Vec::new(), sps, pps)),
+                        Err(hr) => return hr,
+                    },
+                    None => None,
+                }
             } else if input_mt.subtype == MFVideoFormat_HEVC {
-                input_mt.seq_header.as_deref().map(parse_hevc_seq_header)
+                match input_mt.seq_header.as_deref() {
+                    Some(hdr) => match parse_hevc_seq_header(hdr) {
+                        Ok(cfg) => Some(cfg),
+                        Err(hr) => return hr,
+                    },
+                    None => None,
+                }
             } else {
                 None
             };
@@ -1440,9 +1528,11 @@ unsafe extern "win64" fn sw_set_input_media_type(
 }
 
 unsafe extern "win64" fn sw_begin_writing(this: usize) -> HRESULT {
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
     {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1625,9 +1715,11 @@ unsafe extern "win64" fn sw_write_sample(
     if p_sample.is_null() {
         return E_POINTER;
     }
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let (container_kind, expected_video_dims, default_stride) = {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.started {
@@ -1736,9 +1828,11 @@ unsafe extern "win64" fn sw_send_stream_tick(
     dw_stream_index: u32,
     ll_timestamp: i64,
 ) -> HRESULT {
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
     if !st.started {
         return MF_E_NOT_INITIALIZED;
@@ -1759,9 +1853,11 @@ unsafe extern "win64" fn sw_place_marker(
     dw_stream_index: u32,
     pv_context: *const c_void,
 ) -> HRESULT {
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let cb_handle = {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if !st.started {
@@ -1816,9 +1912,11 @@ unsafe extern "win64" fn sw_place_marker(
 }
 
 unsafe extern "win64" fn sw_notify_end_of_segment(this: usize, dw_stream_index: u32) -> HRESULT {
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let flush_res = {
         let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
         {
@@ -1845,9 +1943,11 @@ unsafe extern "win64" fn sw_notify_end_of_segment(this: usize, dw_stream_index: 
 }
 
 unsafe extern "win64" fn sw_flush(this: usize, dw_stream_index: u32) -> HRESULT {
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let mut io = obj.io.lock().unwrap_or_else(|e| e.into_inner());
     let indices: Vec<usize> = {
         let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1874,10 +1974,11 @@ unsafe extern "win64" fn sw_flush(this: usize, dw_stream_index: u32) -> HRESULT 
 }
 
 unsafe extern "win64" fn sw_finalize(this: usize) -> HRESULT {
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
-    finalize_inner(obj)
+    finalize_inner(pin.obj())
 }
 
 unsafe extern "win64" fn sw_get_service_for_stream(
@@ -1891,9 +1992,11 @@ unsafe extern "win64" fn sw_get_service_for_stream(
         return E_POINTER;
     }
     write_null_out(ppv_object);
-    let Some(obj) = writer_ref(this) else {
-        return E_INVALIDARG;
+    let pin = match SinkWriterPin::acquire(this) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let Some(target_iid) = read_guid(riid) else {
         return E_INVALIDARG;
     };
