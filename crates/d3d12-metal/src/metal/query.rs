@@ -440,11 +440,23 @@ impl QueryHeap {
                     .ok_or_else(|| QueryHeapError::OutOfMemory("no Metal 4 device".into()))?;
                 let mut direct_ok = false;
                 if count <= MAX_DIRECT_COUNTER_HEAP_ENTRIES {
-                    let claimed_direct = LIVE_DIRECT_TIMESTAMP_HEAPS
-                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            (cur < MAX_DIRECT_TIMESTAMP_HEAPS).then_some(cur + 1)
-                        })
-                        .is_ok();
+                    let claimed_direct = {
+                        let mut cur = LIVE_DIRECT_TIMESTAMP_HEAPS.load(Ordering::Acquire);
+                        loop {
+                            if cur >= MAX_DIRECT_TIMESTAMP_HEAPS {
+                                break false;
+                            }
+                            match LIVE_DIRECT_TIMESTAMP_HEAPS.compare_exchange_weak(
+                                cur,
+                                cur + 1,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => break true,
+                                Err(next) => cur = next,
+                            }
+                        }
+                    };
                     if claimed_direct {
                         let desc = MTL4CounterHeapDescriptor::new();
                         desc.setType(MTL4CounterHeapType::Timestamp);
