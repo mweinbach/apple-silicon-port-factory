@@ -2734,3 +2734,113 @@ fn mastering_voice_writes_tap_wav() {
     assert!((max_r - 0.25).abs() < 1e-4, "expected tapped R peak ~0.25, got {max_r}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn submit_source_buffer_validation_and_loop_before_play_begin() {
+    unsafe {
+        let mut xa2: *mut XAudio2Engine = std::ptr::null_mut();
+        assert_eq!(XAudio2Create(&mut xa2, 0, 1), S_OK);
+        xa2_stop_engine(xa2);
+
+        let mut mv: *mut MasteringVoice = std::ptr::null_mut();
+        assert_eq!(
+            xa2_create_mastering_voice(
+                xa2,
+                &mut mv,
+                1,
+                48_000,
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                6
+            ),
+            S_OK
+        );
+
+        let wfx = float_wfx(1, 48_000);
+        let mut sv: *mut SourceVoice = std::ptr::null_mut();
+        assert_eq!(
+            xa2_create_source_voice(
+                xa2,
+                &mut sv,
+                &wfx,
+                0,
+                2.0,
+                0,
+                std::ptr::null(),
+                std::ptr::null()
+            ),
+            S_OK
+        );
+
+        let data: Vec<f32> = (0..10).map(|i| i as f32).collect();
+        let raw: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let make_buf = |pb, pl, lb, ll, lc| XAudio2Buffer {
+            flags: 0,
+            audio_bytes: raw.len() as u32,
+            audio_data: raw.as_ptr(),
+            play_begin: pb,
+            play_length: pl,
+            loop_begin: lb,
+            loop_length: ll,
+            loop_count: lc,
+            context: 0x42,
+        };
+
+        // Invalid play/loop parameters must fail with XAUDIO2_E_INVALID_CALL instead of silently clamping.
+        assert_eq!(sv_submit_source_buffer(sv, &make_buf(10, 0, 0, 0, 0), 0), XAUDIO2_E_INVALID_CALL);
+        assert_eq!(sv_submit_source_buffer(sv, &make_buf(6, 5, 0, 0, 0), 0), XAUDIO2_E_INVALID_CALL);
+        assert_eq!(sv_submit_source_buffer(sv, &make_buf(0, 0, 0, 0, 256), 0), XAUDIO2_E_INVALID_CALL);
+        assert_eq!(sv_submit_source_buffer(sv, &make_buf(0, 0, 2, 0, 1), 0), XAUDIO2_E_INVALID_CALL);
+        // Loop end past play end.
+        assert_eq!(sv_submit_source_buffer(sv, &make_buf(2, 4, 0, 8, 1), 0), XAUDIO2_E_INVALID_CALL);
+        // Loop end at or before play begin (never reached).
+        assert_eq!(sv_submit_source_buffer(sv, &make_buf(5, 0, 0, 5, 1), 0), XAUDIO2_E_INVALID_CALL);
+        // Loop begin at or past play end.
+        assert_eq!(sv_submit_source_buffer(sv, &make_buf(0, 4, 5, 2, 1), 0), XAUDIO2_E_INVALID_CALL);
+
+        // Empty buffer with non-zero play/loop fails; empty EOS marker succeeds.
+        let empty_bad = XAudio2Buffer {
+            flags: XAUDIO2_END_OF_STREAM,
+            audio_bytes: 0,
+            audio_data: std::ptr::null(),
+            play_begin: 1,
+            play_length: 0,
+            loop_begin: 0,
+            loop_length: 0,
+            loop_count: 0,
+            context: 0,
+        };
+        assert_eq!(sv_submit_source_buffer(sv, &empty_bad, 0), XAUDIO2_E_INVALID_CALL);
+
+        // Valid buffer where LoopBegin (0) < PlayBegin (6): plays [6,7,8], wraps to 0, then plays [0..=8].
+        let valid_loop = make_buf(6, 3, 0, 0, 1);
+        assert_eq!(sv_submit_source_buffer(sv, &valid_loop, 0), S_OK);
+        assert_eq!(sv_start(sv, 0, 0), S_OK);
+
+        let mut out = [0.0f32; 15];
+        let _ = (*xa2).core.mix_quantum(15, &mut out);
+        let expected = [
+            6.0, 7.0, 8.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 0.0, 0.0, 0.0,
+        ];
+        for (i, (&got, &exp)) in out.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                (got - exp).abs() < 1e-5,
+                "frame {i}: got {got}, expected {exp}"
+            );
+        }
+
+        let mut st = XAudio2VoiceState {
+            current_buffer_context: 0,
+            buffers_queued: 9,
+            samples_played: 0,
+        };
+        sv_get_state(sv, &mut st, 0);
+        assert_eq!({ st.buffers_queued }, 0);
+        assert_eq!({ st.samples_played }, 12);
+
+        voice_destroy_voice(sv as *mut VoiceHeader);
+        voice_destroy_voice(mv as *mut VoiceHeader);
+        assert_eq!(xa2_release(xa2), 0);
+    }
+}

@@ -446,6 +446,2819 @@ pub unsafe extern "win64" fn MFCreateVideoSampleFromSurface(
 }
 
 // ============================================================================
+// EVR Presenter, Video Display Control & Video Mixer
+// Based on Wine 11.23 dlls/evr/presenter.c & dlls/evr/mixer.c (LGPL-2.1-or-later)
+// ============================================================================
+
+/// `IID_IMFVideoPresenter` (`evr.idl`).
+pub const IID_IMFVideoPresenter: Guid = guid("29aff080-182a-4a5d-af3b-448f3a6346cb");
+/// `IID_IMFVideoRenderer` (`evr.idl`).
+pub const IID_IMFVideoRenderer: Guid = guid("dfdfd197-a9ca-43d8-b341-6af3503792cd");
+/// `IID_IMFVideoDisplayControl` (`evr.idl`).
+pub const IID_IMFVideoDisplayControl: Guid = guid("a490b1e4-ab84-4d31-a1b2-181e03b1077a");
+/// `IID_IMFVideoMixerControl` (`evr.idl`).
+pub const IID_IMFVideoMixerControl: Guid = guid("a5c6c53f-c202-4aa5-9695-175ba8c508a5");
+/// `IID_IMFVideoMixerControl2` (`evr.idl`).
+pub const IID_IMFVideoMixerControl2: Guid = guid("8459616d-966e-4930-b658-54fa7e5a16d3");
+/// `IID_IMFVideoDeviceID` (`evr.idl`).
+pub const IID_IMFVideoDeviceID: Guid = guid("a38d9567-5a9c-4f3c-b293-8eb415b279ba");
+/// `IID_IMFTopologyServiceLookup` (`evr.idl`).
+pub const IID_IMFTopologyServiceLookup: Guid = guid("fa993889-4383-415a-a930-dd472a8cf6f7");
+/// `IID_IMFTopologyServiceLookupClient` (`evr.idl`).
+pub const IID_IMFTopologyServiceLookupClient: Guid = guid("fa99388a-4383-415a-a930-dd472a8cf6f7");
+
+/// EVR service GUIDs (`evr.idl`).
+pub const MR_VIDEO_RENDER_SERVICE: Guid = guid("1092a86c-ab1a-459a-a336-831fbc4d11ff");
+pub const MR_VIDEO_MIXER_SERVICE: Guid = guid("073cd2fc-6cf4-40b7-8859-e89552c841f8");
+pub const MR_VIDEO_ACCELERATION_SERVICE: Guid = guid("efef5175-5c7d-4ce2-bbbd-34ff8bca6554");
+pub const VIDEO_ZOOM_RECT: Guid = guid("7aaa1638-1b7f-4c93-bd89-5b9c9fb6fcf0");
+
+/// `IID_IDirect3DDevice9` (`d3d9.h`) — default EVR device ID.
+const IID_IDIRECT3DDEVICE9: Guid = guid("d0223b96-bf7a-43fd-92bd-a43b0d82b9eb");
+
+// MFVP_MESSAGE_TYPE
+pub const MFVP_MESSAGE_FLUSH: u32 = 0;
+pub const MFVP_MESSAGE_INVALIDATEMEDIATYPE: u32 = 1;
+pub const MFVP_MESSAGE_PROCESSINPUTNOTIFY: u32 = 2;
+pub const MFVP_MESSAGE_BEGINSTREAMING: u32 = 3;
+pub const MFVP_MESSAGE_ENDSTREAMING: u32 = 4;
+pub const MFVP_MESSAGE_ENDOFSTREAM: u32 = 5;
+pub const MFVP_MESSAGE_STEP: u32 = 6;
+pub const MFVP_MESSAGE_CANCELSTEP: u32 = 7;
+
+// MFVideoAspectRatioMode
+pub const MF_VIDEO_AR_MODE_NONE: u32 = 0x0000_0000;
+pub const MF_VIDEO_AR_MODE_PRESERVE_PICTURE: u32 = 0x0000_0001;
+pub const MF_VIDEO_AR_MODE_PRESERVE_PIXEL: u32 = 0x0000_0002;
+pub const MF_VIDEO_AR_MODE_NON_LINEAR_STRETCH: u32 = 0x0000_0004;
+pub const MF_VIDEO_AR_MODE_MASK: u32 = 0x0000_0007;
+
+// MFVideoRenderPrefs
+pub const MF_VIDEO_RENDER_PREFS_MASK: u32 = 0x0000_01FF;
+// MFVideoMixPrefs
+pub const MF_VIDEO_MIX_PREFS_MASK: u32 = 0x0000_001F;
+
+// MF_SERVICE_LOOKUP_TYPE
+const MF_SERVICE_LOOKUP_GLOBAL: u32 = 5;
+
+const MF_E_TRANSFORM_TYPE_NOT_SET: HRESULT = 0xC00D_6D60u32 as HRESULT;
+const MF_E_TRANSFORM_NEED_MORE_INPUT: HRESULT = 0xC00D_6D72u32 as HRESULT;
+const MFT_SET_TYPE_TEST_ONLY: u32 = 0x0000_0001;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MfVideoNormalizedRect {
+    pub left: f32,
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+}
+const _: () = assert!(std::mem::size_of::<MfVideoNormalizedRect>() == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvrSize {
+    pub cx: i32,
+    pub cy: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EvrRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let m = a % b;
+        a = b;
+        b = m;
+    }
+    a
+}
+
+fn validate_normalized_rect(r: &MfVideoNormalizedRect) -> bool {
+    !(r.left.is_nan()
+        || r.top.is_nan()
+        || r.right.is_nan()
+        || r.bottom.is_nan()
+        || r.left < 0.0
+        || r.top < 0.0
+        || r.right > 1.0
+        || r.bottom > 1.0
+        || r.left > r.right
+        || r.top > r.bottom)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresenterState {
+    Initial,
+    Stopped,
+    Started,
+    Paused,
+    ShutDown,
+}
+
+struct PresenterInner {
+    state: PresenterState,
+    video_window: usize,
+    src_rect: MfVideoNormalizedRect,
+    dst_rect: EvrRect,
+    ar_mode: u32,
+    border_color: u32,
+    rendering_prefs: u32,
+    fullscreen: bool,
+    native_size: EvrSize,
+    native_ratio: EvrSize,
+    mixer: usize,          // AddRef'd IMFTransform*
+    clock: usize,          // AddRef'd IMFClock*
+    media_type: usize,     // AddRef'd IMFMediaType*
+    device_manager: usize, // AddRef'd IMFDXGIDeviceManager*
+    last_presented: usize, // AddRef'd IMFSample*
+    presented_count: u32,
+    mixer_has_input: bool,
+}
+
+impl Drop for PresenterInner {
+    fn drop(&mut self) {
+        unsafe {
+            for ptr in [
+                std::mem::replace(&mut self.last_presented, 0),
+                std::mem::replace(&mut self.media_type, 0),
+                std::mem::replace(&mut self.clock, 0),
+                std::mem::replace(&mut self.mixer, 0),
+                std::mem::replace(&mut self.device_manager, 0),
+            ] {
+                if ptr != 0 {
+                    com_call_release(ptr as *mut c_void);
+                }
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct EvrVideoPresenterObj {
+    /// Offset 0: `IMFVideoPresenter` (inherits `IMFClockStateSink`, slots 0..10).
+    vtbl_presenter: *const usize,
+    vtbl_display_control: *const usize,
+    vtbl_get_service: *const usize,
+    vtbl_service_client: *const usize,
+    vtbl_device_id: *const usize,
+    refs: std::sync::atomic::AtomicU32,
+    inner: Mutex<PresenterInner>,
+}
+
+const PRES_OFF_DISPLAY: usize = std::mem::offset_of!(EvrVideoPresenterObj, vtbl_display_control);
+const PRES_OFF_GET_SVC: usize = std::mem::offset_of!(EvrVideoPresenterObj, vtbl_get_service);
+const PRES_OFF_SVC_CLIENT: usize = std::mem::offset_of!(EvrVideoPresenterObj, vtbl_service_client);
+const PRES_OFF_DEV_ID: usize = std::mem::offset_of!(EvrVideoPresenterObj, vtbl_device_id);
+
+#[inline]
+unsafe fn presenter_from_offset<'a>(this: usize, off: usize) -> Option<&'a EvrVideoPresenterObj> {
+    if this < off || this - off == 0 {
+        None
+    } else {
+        Some(&*((this - off) as *const EvrVideoPresenterObj))
+    }
+}
+
+unsafe fn presenter_qi_inner(
+    obj: &EvrVideoPresenterObj,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    let base = obj as *const EvrVideoPresenterObj as usize;
+    let out_ptr = if iid == IID_IUnknown
+        || iid == IID_IMFVideoPresenter
+        || iid == crate::misc::mf::IID_IMFClockStateSink
+    {
+        base
+    } else if iid == IID_IMFVideoDisplayControl {
+        base + PRES_OFF_DISPLAY
+    } else if iid == crate::misc::mfplat::IID_IMFGetService {
+        base + PRES_OFF_GET_SVC
+    } else if iid == IID_IMFTopologyServiceLookupClient {
+        base + PRES_OFF_SVC_CLIENT
+    } else if iid == IID_IMFVideoDeviceID {
+        base + PRES_OFF_DEV_ID
+    } else {
+        warn_qi_failed_once("EvrVideoPresenter", &iid);
+        return E_NOINTERFACE;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel);
+    std::ptr::write_unaligned(ppv, out_ptr as *mut c_void);
+    S_OK
+}
+
+unsafe fn presenter_release_inner(base_ptr: *mut EvrVideoPresenterObj) -> u32 {
+    if base_ptr.is_null() {
+        return 0;
+    }
+    let obj = &*base_ptr;
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(base_ptr));
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+
+unsafe fn presenter_update_native_size_from_mt(st: &mut PresenterInner, mt: *mut c_void) {
+    if mt.is_null() {
+        return;
+    }
+    let mut packed: u64 = 0;
+    // IMFAttributes::GetUINT64 = slot 8
+    if com_call_slot(
+        mt,
+        8,
+        (&crate::misc::mfplat::format_helpers::MF_MT_FRAME_SIZE as *const Guid) as u64,
+        (&mut packed as *mut u64) as u64,
+        0,
+    ) >= 0
+    {
+        let w = (packed >> 32) as u32;
+        let h = (packed & 0xFFFF_FFFF) as u32;
+        st.native_size = EvrSize {
+            cx: w as i32,
+            cy: h as i32,
+        };
+        let g = gcd_u32(w, h);
+        if g != 0 {
+            st.native_ratio = EvrSize {
+                cx: (w / g) as i32,
+                cy: (h / g) as i32,
+            };
+        } else {
+            st.native_ratio = EvrSize::default();
+        }
+    }
+}
+
+unsafe fn presenter_sync_mixer_zoom_rect(mixer: usize, src_rect: &MfVideoNormalizedRect) {
+    if mixer == 0 {
+        return;
+    }
+    let mut attrs: *mut c_void = std::ptr::null_mut();
+    // IMFTransform::GetAttributes = slot 8
+    if com_call_slot(
+        mixer as *mut c_void,
+        8,
+        (&mut attrs as *mut *mut c_void) as u64,
+        0,
+        0,
+    ) >= 0
+        && !attrs.is_null()
+    {
+        // IMFAttributes::SetBlob = slot 26
+        let _ = com_call_slot(
+            attrs,
+            26,
+            (&VIDEO_ZOOM_RECT as *const Guid) as u64,
+            (src_rect as *const MfVideoNormalizedRect) as u64,
+            std::mem::size_of::<MfVideoNormalizedRect>() as u64,
+        );
+        com_call_release(attrs);
+    }
+}
+
+/// Internal hook for `mf::video_renderer` to record a delivered sample & media type on our
+/// default EVR presenter (supports `GetCurrentImage` and `GetNativeVideoSize`).
+pub(crate) unsafe fn presenter_record_sample(
+    presenter_ptr: *mut c_void,
+    sample: *mut c_void,
+    media_type: *mut c_void,
+) {
+    if presenter_ptr.is_null() {
+        return;
+    }
+    let vtbl = std::ptr::read_unaligned(presenter_ptr as *const *const usize);
+    if vtbl != presenter_vtable().as_ptr() {
+        return;
+    }
+    let obj = &*(presenter_ptr as *const EvrVideoPresenterObj);
+    let mut old_sample = 0usize;
+    let mut old_mt = 0usize;
+    {
+        let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !media_type.is_null() {
+            presenter_update_native_size_from_mt(&mut st, media_type);
+            com_call_add_ref(media_type);
+            old_mt = std::mem::replace(&mut st.media_type, media_type as usize);
+        }
+        if !sample.is_null() {
+            com_call_add_ref(sample);
+            old_sample = std::mem::replace(&mut st.last_presented, sample as usize);
+            st.presented_count = st.presented_count.wrapping_add(1);
+        }
+    }
+    if old_sample != 0 {
+        com_call_release(old_sample as *mut c_void);
+    }
+    if old_mt != 0 {
+        com_call_release(old_mt as *mut c_void);
+    }
+}
+
+unsafe fn presenter_invalidate_media_type(obj: &EvrVideoPresenterObj) -> HRESULT {
+    let (mixer, dst_rect) = {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.mixer == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        com_call_add_ref(st.mixer as *mut c_void);
+        (st.mixer as *mut c_void, st.dst_rect)
+    };
+
+    // Read mixer's input type to refresh native video size.
+    let mut in_mt: *mut c_void = std::ptr::null_mut();
+    let in_hr = com_call_slot(mixer, 17, 0, (&mut in_mt as *mut *mut c_void) as u64, 0);
+    if in_hr >= 0 && !in_mt.is_null() {
+        {
+            let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+            presenter_update_native_size_from_mt(&mut st, in_mt);
+        }
+        com_call_release(in_mt);
+    }
+
+    let native_size = obj.inner.lock().unwrap_or_else(|e| e.into_inner()).native_size;
+
+    let mut media_type: *mut c_void = std::ptr::null_mut();
+    let hr = crate::misc::mfplat::MFCreateMediaType(&mut media_type);
+    if hr < 0 {
+        com_call_release(mixer);
+        return hr;
+    }
+
+    let mut idx = 0u32;
+    let last_hr;
+    loop {
+        let mut cand: *mut c_void = std::ptr::null_mut();
+        // IMFTransform::GetOutputAvailableType = slot 14
+        let ghr = com_call_slot(mixer, 14, 0, idx as u64, (&mut cand as *mut *mut c_void) as u64);
+        if ghr < 0 || cand.is_null() {
+            last_hr = ghr;
+            break;
+        }
+        idx += 1;
+
+        let mut aperture = crate::misc::mfplat::format_helpers::MfVideoAreaRaw::default();
+        if dst_rect.right > dst_rect.left && dst_rect.bottom > dst_rect.top {
+            aperture.cx = dst_rect.right - dst_rect.left;
+            aperture.cy = dst_rect.bottom - dst_rect.top;
+        } else {
+            aperture.cx = native_size.cx;
+            aperture.cy = native_size.cy;
+        }
+
+        let _ = com_call_slot(media_type, 20, 0, 0, 0); // DeleteAllItems
+        let _ = com_call_slot(cand, 32, media_type as usize as u64, 0, 0);
+
+        if aperture.cx > 0 && aperture.cy > 0 {
+            let packed = ((aperture.cx as u64) << 32) | (aperture.cy as u32 as u64);
+            let _ = com_call_slot(
+                media_type,
+                22,
+                (&crate::misc::mfplat::format_helpers::MF_MT_FRAME_SIZE as *const Guid) as u64,
+                packed,
+                0,
+            );
+            let _ = com_call_slot(
+                media_type,
+                26,
+                (&crate::misc::mfplat::format_helpers::MF_MT_GEOMETRIC_APERTURE as *const Guid)
+                    as u64,
+                (&aperture as *const _ as usize) as u64,
+                std::mem::size_of::<crate::misc::mfplat::format_helpers::MfVideoAreaRaw>() as u64,
+            );
+            let _ = com_call_slot(
+                media_type,
+                26,
+                (&crate::misc::mfplat::format_helpers::MF_MT_MINIMUM_DISPLAY_APERTURE
+                    as *const Guid) as u64,
+                (&aperture as *const _ as usize) as u64,
+                std::mem::size_of::<crate::misc::mfplat::format_helpers::MfVideoAreaRaw>() as u64,
+            );
+
+            let mut sub = Guid::ZERO;
+            if com_call_slot(
+                media_type,
+                10,
+                (&crate::misc::mfplat::MF_MT_SUBTYPE as *const Guid) as u64,
+                (&mut sub as *mut Guid) as u64,
+                0,
+            ) >= 0
+            {
+                let mut stride: i32 = 0;
+                if crate::misc::mfplat::MFGetStrideForBitmapInfoHeader(
+                    sub.d1,
+                    aperture.cx as u32,
+                    &mut stride,
+                ) >= 0
+                {
+                    let _ = com_call_slot(
+                        media_type,
+                        21,
+                        (&crate::misc::mfplat::format_helpers::MF_MT_DEFAULT_STRIDE
+                            as *const Guid) as u64,
+                        stride.unsigned_abs() as u64,
+                        0,
+                    );
+                }
+                let mut plane_sz: u32 = 0;
+                if crate::misc::mfplat::MFGetPlaneSize(
+                    sub.d1,
+                    aperture.cx as u32,
+                    aperture.cy as u32,
+                    &mut plane_sz,
+                ) >= 0
+                {
+                    let _ = com_call_slot(
+                        media_type,
+                        21,
+                        (&crate::misc::mfplat::format_helpers::MF_MT_SAMPLE_SIZE as *const Guid)
+                            as u64,
+                        plane_sz as u64,
+                        0,
+                    );
+                }
+            }
+        }
+
+        // IMFTransform::SetOutputType = slot 16 (TEST_ONLY then commit).
+        // If the mixer does not support scaling to `dst_rect`, fall back to its unscaled native
+        // candidate `cand` so pass-through mixers negotiate cleanly without silent format corruption.
+        let negotiated = if com_call_slot(
+            mixer,
+            16,
+            0,
+            media_type as usize as u64,
+            MFT_SET_TYPE_TEST_ONLY as u64,
+        ) >= 0
+            && com_call_slot(mixer, 16, 0, media_type as usize as u64, 0) >= 0
+        {
+            Some(media_type)
+        } else if com_call_slot(
+            mixer,
+            16,
+            0,
+            cand as usize as u64,
+            MFT_SET_TYPE_TEST_ONLY as u64,
+        ) >= 0
+            && com_call_slot(mixer, 16, 0, cand as usize as u64, 0) >= 0
+        {
+            Some(cand)
+        } else {
+            None
+        };
+        if let Some(chosen) = negotiated {
+            com_call_add_ref(chosen);
+            let old = {
+                let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut st.media_type, chosen as usize)
+            };
+            if old != 0 {
+                com_call_release(old as *mut c_void);
+            }
+            com_call_release(cand);
+            last_hr = S_OK;
+            break;
+        }
+        com_call_release(cand);
+    }
+
+    com_call_release(media_type);
+    com_call_release(mixer);
+    last_hr
+}
+
+// Primary IMFVideoPresenter (slots 0..10)
+unsafe extern "win64" fn pres_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, 0) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    presenter_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn pres_add_ref(this: usize) -> u32 {
+    let Some(obj) = presenter_from_offset(this, 0) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn pres_release(this: usize) -> u32 {
+    presenter_release_inner(this as *mut EvrVideoPresenterObj)
+}
+
+unsafe extern "win64" fn pres_on_clock_start(this: usize, _sys: i64, _off: i64) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    st.state = PresenterState::Started;
+    S_OK
+}
+
+unsafe extern "win64" fn pres_on_clock_stop(this: usize, _sys: i64) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    st.state = PresenterState::Stopped;
+    S_OK
+}
+
+unsafe extern "win64" fn pres_on_clock_pause(this: usize, _sys: i64) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    st.state = PresenterState::Paused;
+    S_OK
+}
+
+unsafe extern "win64" fn pres_on_clock_restart(this: usize, _sys: i64) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    st.state = PresenterState::Started;
+    S_OK
+}
+
+unsafe extern "win64" fn pres_on_clock_set_rate(this: usize, _sys: i64, _rate: f32) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    S_OK
+}
+crate::win64_bridge!(fn pres_on_clock_set_rate(usize, i64, f32) -> HRESULT);
+
+unsafe extern "win64" fn pres_process_message(
+    this: usize,
+    msg: u32,
+    _param: usize,
+) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.state == PresenterState::ShutDown {
+            return crate::misc::mfplat::MF_E_SHUTDOWN;
+        }
+    }
+    match msg {
+        MFVP_MESSAGE_FLUSH => {
+            let old = {
+                let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.mixer_has_input = false;
+                std::mem::replace(&mut st.last_presented, 0)
+            };
+            if old != 0 {
+                com_call_release(old as *mut c_void);
+            }
+            S_OK
+        }
+        MFVP_MESSAGE_INVALIDATEMEDIATYPE => presenter_invalidate_media_type(obj),
+        MFVP_MESSAGE_PROCESSINPUTNOTIFY => {
+            let mixer = {
+                let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+                st.mixer_has_input = true;
+                if st.mixer != 0 {
+                    com_call_add_ref(st.mixer as *mut c_void);
+                    st.mixer as *mut c_void
+                } else {
+                    std::ptr::null_mut()
+                }
+            };
+            if !mixer.is_null() {
+                // Pull mixed samples from mixer via ProcessOutput and record last presented frame.
+                loop {
+                    let mut out_buf = crate::misc::mf::source_reader::MftOutputDataBuffer {
+                        dw_stream_id: 0,
+                        _pad0: 0,
+                        p_sample: std::ptr::null_mut(),
+                        dw_status: 0,
+                        _pad1: 0,
+                        p_events: std::ptr::null_mut(),
+                    };
+                    let mut status: u32 = 0;
+                    let hr = match crate::com::com_call_slot_raw(
+                        mixer,
+                        25,
+                        &[
+                            0,
+                            1,
+                            (&mut out_buf as *mut _ as usize) as u64,
+                            (&mut status as *mut u32 as usize) as u64,
+                        ],
+                    ) {
+                        Some(v) => v as u32 as HRESULT,
+                        None => crate::types::E_FAIL,
+                    };
+                    if hr < 0 {
+                        let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        st.mixer_has_input = false;
+                        break;
+                    }
+                    if !out_buf.p_events.is_null() {
+                        com_call_release(out_buf.p_events);
+                    }
+                    if !out_buf.p_sample.is_null() {
+                        let old = {
+                            let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            st.presented_count = st.presented_count.wrapping_add(1);
+                            std::mem::replace(&mut st.last_presented, out_buf.p_sample as usize)
+                        };
+                        if old != 0 {
+                            com_call_release(old as *mut c_void);
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                com_call_release(mixer);
+            }
+            S_OK
+        }
+        MFVP_MESSAGE_BEGINSTREAMING
+        | MFVP_MESSAGE_ENDSTREAMING
+        | MFVP_MESSAGE_ENDOFSTREAM
+        | MFVP_MESSAGE_STEP
+        | MFVP_MESSAGE_CANCELSTEP => S_OK,
+        _ => E_INVALIDARG,
+    }
+}
+
+unsafe extern "win64" fn pres_get_current_media_type(
+    this: usize,
+    pp_mt: *mut *mut c_void,
+) -> HRESULT {
+    if pp_mt.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(pp_mt);
+    let Some(obj) = presenter_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    if st.media_type == 0 {
+        return crate::misc::mfplat::MF_E_INVALIDREQUEST;
+    }
+    let mt = st.media_type as *mut c_void;
+    com_call_add_ref(mt);
+    std::ptr::write_unaligned(pp_mt, mt);
+    S_OK
+}
+
+fn presenter_vtable() -> &'static [usize; 10] {
+    static VTBL: OnceLock<[usize; 10]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            pres_qi as *const () as usize,
+            pres_add_ref as *const () as usize,
+            pres_release as *const () as usize,
+            pres_on_clock_start as *const () as usize,
+            pres_on_clock_stop as *const () as usize,
+            pres_on_clock_pause as *const () as usize,
+            pres_on_clock_restart as *const () as usize,
+            crate::bridge_entry!(pres_on_clock_set_rate) as usize,
+            pres_process_message as *const () as usize,
+            pres_get_current_media_type as *const () as usize,
+        ])
+    })
+}
+
+// Secondary IMFVideoDisplayControl (slots 0..19)
+unsafe extern "win64" fn vdc_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    presenter_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn vdc_add_ref(this: usize) -> u32 {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn vdc_release(this: usize) -> u32 {
+    if this < PRES_OFF_DISPLAY {
+        return 0;
+    }
+    presenter_release_inner((this - PRES_OFF_DISPLAY) as *mut EvrVideoPresenterObj)
+}
+
+unsafe extern "win64" fn vdc_get_native_video_size(
+    this: usize,
+    psz_video: *mut EvrSize,
+    psz_ar_video: *mut EvrSize,
+) -> HRESULT {
+    if psz_video.is_null() && psz_ar_video.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    if !psz_video.is_null() {
+        std::ptr::write_unaligned(psz_video, st.native_size);
+    }
+    if !psz_ar_video.is_null() {
+        std::ptr::write_unaligned(psz_ar_video, st.native_ratio);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_get_ideal_video_size(
+    this: usize,
+    psz_min: *mut EvrSize,
+    psz_max: *mut EvrSize,
+) -> HRESULT {
+    if psz_min.is_null() && psz_max.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    if !psz_min.is_null() {
+        std::ptr::write_unaligned(psz_min, EvrSize { cx: 1, cy: 1 });
+    }
+    if !psz_max.is_null() {
+        let max_sz = if st.native_size.cx > 0 && st.native_size.cy > 0 {
+            EvrSize {
+                cx: st.native_size.cx.max(4096),
+                cy: st.native_size.cy.max(2160),
+            }
+        } else {
+            EvrSize { cx: 4096, cy: 2160 }
+        };
+        std::ptr::write_unaligned(psz_max, max_sz);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_set_video_position(
+    this: usize,
+    pnrc_source: *const MfVideoNormalizedRect,
+    prc_dest: *const EvrRect,
+) -> HRESULT {
+    if pnrc_source.is_null() && prc_dest.is_null() {
+        return E_POINTER;
+    }
+    let src_opt = if pnrc_source.is_null() {
+        None
+    } else {
+        let r = std::ptr::read_unaligned(pnrc_source);
+        if !validate_normalized_rect(&r) {
+            return E_INVALIDARG;
+        }
+        Some(r)
+    };
+    let dst_opt = if prc_dest.is_null() {
+        None
+    } else {
+        let r = std::ptr::read_unaligned(prc_dest);
+        if r.left > r.right || r.top > r.bottom {
+            return E_INVALIDARG;
+        }
+        Some(r)
+    };
+
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+
+    let (mixer_for_zoom, new_src, dst_changed) = {
+        let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.state == PresenterState::ShutDown {
+            return crate::misc::mfplat::MF_E_SHUTDOWN;
+        }
+        if st.video_window == 0 {
+            return E_POINTER;
+        }
+        let mut mixer_zoom = 0usize;
+        let mut zoom_rect = st.src_rect;
+        if let Some(sr) = src_opt {
+            if st.src_rect != sr {
+                st.src_rect = sr;
+                zoom_rect = sr;
+                if st.mixer != 0 {
+                    com_call_add_ref(st.mixer as *mut c_void);
+                    mixer_zoom = st.mixer;
+                }
+            }
+        }
+        let mut dst_ch = false;
+        if let Some(dr) = dst_opt {
+            if st.dst_rect != dr {
+                st.dst_rect = dr;
+                dst_ch = true;
+            }
+        }
+        (mixer_zoom, zoom_rect, dst_ch)
+    };
+
+    if mixer_for_zoom != 0 {
+        presenter_sync_mixer_zoom_rect(mixer_for_zoom, &new_src);
+        com_call_release(mixer_for_zoom as *mut c_void);
+    }
+    if dst_changed {
+        let hr = presenter_invalidate_media_type(obj);
+        if hr < 0 && hr != MF_E_TRANSFORM_TYPE_NOT_SET {
+            return hr;
+        }
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_get_video_position(
+    this: usize,
+    pnrc_source: *mut MfVideoNormalizedRect,
+    prc_dest: *mut EvrRect,
+) -> HRESULT {
+    if pnrc_source.is_null() || prc_dest.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    std::ptr::write_unaligned(pnrc_source, st.src_rect);
+    std::ptr::write_unaligned(prc_dest, st.dst_rect);
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_set_aspect_ratio_mode(this: usize, mode: u32) -> HRESULT {
+    if (mode & !MF_VIDEO_AR_MODE_MASK) != 0 {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    st.ar_mode = mode;
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_get_aspect_ratio_mode(this: usize, p_mode: *mut u32) -> HRESULT {
+    if p_mode.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    std::ptr::write_unaligned(p_mode, st.ar_mode);
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_set_video_window(this: usize, hwnd_video: usize) -> HRESULT {
+    if hwnd_video == 0 {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    st.video_window = hwnd_video;
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_get_video_window(this: usize, phwnd_video: *mut usize) -> HRESULT {
+    if phwnd_video.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    std::ptr::write_unaligned(phwnd_video, st.video_window);
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_repaint_video(this: usize) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_get_current_image(
+    this: usize,
+    p_bih: *mut crate::misc::mfplat::format_helpers::BitmapInfoHeaderRaw,
+    p_dib: *mut *mut u8,
+    pcb_dib: *mut u32,
+    p_timestamp: *mut i64,
+) -> HRESULT {
+    if p_bih.is_null() || p_dib.is_null() || pcb_dib.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(p_dib, std::ptr::null_mut());
+    std::ptr::write_unaligned(pcb_dib, 0);
+
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+
+    let (sample, width, height, mt_opt) = {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.state == PresenterState::ShutDown {
+            return crate::misc::mfplat::MF_E_SHUTDOWN;
+        }
+        if st.last_presented == 0 {
+            return crate::misc::mfplat::MF_E_INVALIDREQUEST;
+        }
+        let s = st.last_presented as *mut c_void;
+        com_call_add_ref(s);
+        let mt = if st.media_type != 0 {
+            let p = st.media_type as *mut c_void;
+            com_call_add_ref(p);
+            Some(p)
+        } else {
+            None
+        };
+        (s, st.native_size.cx.max(0) as u32, st.native_size.cy.max(0) as u32, mt)
+    };
+
+    let mut src_stride: i32 = (width.min((i32::MAX / 4) as u32) as i32) * 4;
+    if let Some(mt) = mt_opt {
+        let mut st_val: u32 = 0;
+        if com_call_slot(
+            mt,
+            7,
+            (&crate::misc::mfplat::format_helpers::MF_MT_DEFAULT_STRIDE as *const Guid) as u64,
+            (&mut st_val as *mut u32) as u64,
+            0,
+        ) >= 0
+            && st_val != 0
+        {
+            src_stride = st_val as i32;
+        }
+        com_call_release(mt);
+    }
+
+    // Extract contiguous buffer from the last presented sample.
+    let mut buf: *mut c_void = std::ptr::null_mut();
+    let hr = com_call_slot(sample, 41, (&mut buf as *mut *mut c_void) as u64, 0, 0);
+    if hr < 0 || buf.is_null() {
+        com_call_release(sample);
+        return if hr < 0 { hr } else { crate::types::E_FAIL };
+    }
+
+    let mut data_ptr: *mut u8 = std::ptr::null_mut();
+    let mut max_len = 0u32;
+    let mut cur_len = 0u32;
+    let lhr = com_call_slot(
+        buf,
+        3,
+        (&mut data_ptr as *mut *mut u8) as u64,
+        (&mut max_len as *mut u32) as u64,
+        (&mut cur_len as *mut u32) as u64,
+    );
+    if lhr < 0 || data_ptr.is_null() {
+        com_call_release(buf);
+        com_call_release(sample);
+        return if lhr < 0 { lhr } else { crate::types::E_FAIL };
+    }
+
+    // Derive dimensions if native_size was not configured (assume 1xN 32bpp row fallback).
+    let (w, h) = if width > 0 && height > 0 {
+        (width, height)
+    } else if cur_len >= 4 {
+        (cur_len / 4, 1)
+    } else {
+        let _ = com_call_slot(buf, 4, 0, 0, 0);
+        com_call_release(buf);
+        com_call_release(sample);
+        return crate::misc::mfplat::MF_E_INVALIDREQUEST;
+    };
+
+    let mut dib_stride: i32 = 0;
+    let _ = crate::misc::mfplat::MFGetStrideForBitmapInfoHeader(
+        crate::misc::mfplat::format_helpers::D3DFMT_X8R8G8B8,
+        w,
+        &mut dib_stride,
+    );
+    let Some(min_stride) = w.checked_mul(4) else {
+        let _ = com_call_slot(buf, 4, 0, 0, 0);
+        com_call_release(buf);
+        com_call_release(sample);
+        return crate::types::E_OUTOFMEMORY;
+    };
+    let abs_stride = dib_stride.unsigned_abs().max(min_stride);
+    if abs_stride == 0 || abs_stride > i32::MAX as u32 {
+        let _ = com_call_slot(buf, 4, 0, 0, 0);
+        com_call_release(buf);
+        com_call_release(sample);
+        return crate::types::E_OUTOFMEMORY;
+    }
+    let eff_dib_stride = if dib_stride < 0 {
+        -(abs_stride as i32)
+    } else {
+        abs_stride as i32
+    };
+    let dib_size = match abs_stride.checked_mul(h) {
+        Some(n) if n > 0 => n,
+        _ => {
+            let _ = com_call_slot(buf, 4, 0, 0, 0);
+            com_call_release(buf);
+            com_call_release(sample);
+            return crate::types::E_OUTOFMEMORY;
+        }
+    };
+
+    let out_mem = crate::misc::ole32::CoTaskMemAlloc(dib_size as usize) as *mut u8;
+    if out_mem.is_null() {
+        let _ = com_call_slot(buf, 4, 0, 0, 0);
+        com_call_release(buf);
+        com_call_release(sample);
+        return crate::types::E_OUTOFMEMORY;
+    }
+    std::ptr::write_bytes(out_mem, 0, dib_size as usize);
+
+    let abs_src_stride = if src_stride == 0 || src_stride == i32::MIN {
+        abs_stride
+    } else {
+        src_stride.unsigned_abs()
+    };
+    let copy_row_bytes = abs_stride.min(abs_src_stride);
+    let copy_rows = if abs_src_stride > 0 {
+        h.min(cur_len / abs_src_stride)
+    } else {
+        0
+    };
+    if copy_rows > 0 && copy_row_bytes > 0 {
+        // Flip top-down source into bottom-up Windows DIB when `eff_dib_stride < 0`
+        // (exact Wine presenter.c logic, strictly bounds-checked against `cur_len` and `dib_size`).
+        let dst_start = if eff_dib_stride < 0 {
+            out_mem.add((dib_size - abs_stride) as usize)
+        } else {
+            out_mem
+        };
+        let (src_start, eff_src_stride) = if src_stride < 0 && src_stride != i32::MIN {
+            let last_row_off = ((copy_rows - 1) as usize) * (abs_src_stride as usize);
+            (data_ptr.add(last_row_off), -(abs_src_stride as i32))
+        } else {
+            (data_ptr, abs_src_stride as i32)
+        };
+        let _ = crate::misc::mfplat::MFCopyImage(
+            dst_start,
+            eff_dib_stride,
+            src_start,
+            eff_src_stride,
+            copy_row_bytes,
+            copy_rows,
+        );
+    }
+
+    let _ = com_call_slot(buf, 4, 0, 0, 0);
+    com_call_release(buf);
+
+    let bih = crate::misc::mfplat::format_helpers::BitmapInfoHeaderRaw {
+        bi_size: std::mem::size_of::<crate::misc::mfplat::format_helpers::BitmapInfoHeaderRaw>()
+            as u32,
+        bi_width: w as i32,
+        bi_height: h as i32,
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: 0,
+        bi_size_image: dib_size,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    };
+    std::ptr::write_unaligned(p_bih, bih);
+    std::ptr::write_unaligned(p_dib, out_mem);
+    std::ptr::write_unaligned(pcb_dib, dib_size);
+    if !p_timestamp.is_null() {
+        let mut ts: i64 = 0;
+        let _ = com_call_slot(sample, 35, (&mut ts as *mut i64) as u64, 0, 0);
+        std::ptr::write_unaligned(p_timestamp, ts);
+    }
+    com_call_release(sample);
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_set_border_color(this: usize, clr: u32) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    st.border_color = clr;
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_get_border_color(this: usize, p_clr: *mut u32) -> HRESULT {
+    if p_clr.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    std::ptr::write_unaligned(p_clr, st.border_color);
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_set_rendering_prefs(this: usize, flags: u32) -> HRESULT {
+    if (flags & !MF_VIDEO_RENDER_PREFS_MASK) != 0 {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    st.rendering_prefs = flags;
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_get_rendering_prefs(this: usize, p_flags: *mut u32) -> HRESULT {
+    if p_flags.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    std::ptr::write_unaligned(p_flags, st.rendering_prefs);
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_set_fullscreen(this: usize, fullscreen: crate::types::BOOL) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    st.fullscreen = fullscreen != FALSE;
+    S_OK
+}
+
+unsafe extern "win64" fn vdc_get_fullscreen(
+    this: usize,
+    p_fullscreen: *mut crate::types::BOOL,
+) -> HRESULT {
+    if p_fullscreen.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DISPLAY) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.state == PresenterState::ShutDown {
+        return crate::misc::mfplat::MF_E_SHUTDOWN;
+    }
+    std::ptr::write_unaligned(
+        p_fullscreen,
+        if st.fullscreen {
+            crate::types::TRUE
+        } else {
+            FALSE
+        },
+    );
+    S_OK
+}
+
+fn display_control_vtable() -> &'static [usize; 19] {
+    static VTBL: OnceLock<[usize; 19]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            vdc_qi as *const () as usize,
+            vdc_add_ref as *const () as usize,
+            vdc_release as *const () as usize,
+            vdc_get_native_video_size as *const () as usize,
+            vdc_get_ideal_video_size as *const () as usize,
+            vdc_set_video_position as *const () as usize,
+            vdc_get_video_position as *const () as usize,
+            vdc_set_aspect_ratio_mode as *const () as usize,
+            vdc_get_aspect_ratio_mode as *const () as usize,
+            vdc_set_video_window as *const () as usize,
+            vdc_get_video_window as *const () as usize,
+            vdc_repaint_video as *const () as usize,
+            vdc_get_current_image as *const () as usize,
+            vdc_set_border_color as *const () as usize,
+            vdc_get_border_color as *const () as usize,
+            vdc_set_rendering_prefs as *const () as usize,
+            vdc_get_rendering_prefs as *const () as usize,
+            vdc_set_fullscreen as *const () as usize,
+            vdc_get_fullscreen as *const () as usize,
+        ])
+    })
+}
+
+// Secondary IMFGetService on presenter (slots 0..4)
+unsafe extern "win64" fn pres_svc_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_GET_SVC) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    presenter_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn pres_svc_add_ref(this: usize) -> u32 {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_GET_SVC) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn pres_svc_release(this: usize) -> u32 {
+    if this < PRES_OFF_GET_SVC {
+        return 0;
+    }
+    presenter_release_inner((this - PRES_OFF_GET_SVC) as *mut EvrVideoPresenterObj)
+}
+
+unsafe extern "win64" fn pres_get_service(
+    this: usize,
+    guid_service: *const Guid,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_GET_SVC) else {
+        return E_INVALIDARG;
+    };
+    let (Some(svc), Some(iid)) = (read_guid(guid_service), read_guid(riid)) else {
+        return E_POINTER;
+    };
+    if svc == MR_VIDEO_RENDER_SERVICE {
+        return presenter_qi_inner(obj, &iid, ppv);
+    }
+    if svc == MR_VIDEO_ACCELERATION_SERVICE {
+        let dm = {
+            let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.device_manager == 0 {
+                let mut token: u32 = 0;
+                let mut new_dm: *mut c_void = std::ptr::null_mut();
+                if crate::misc::mfplat::MFCreateDXGIDeviceManager(&mut token, &mut new_dm) >= 0
+                    && !new_dm.is_null()
+                {
+                    st.device_manager = new_dm as usize;
+                }
+            }
+            if st.device_manager != 0 {
+                com_call_add_ref(st.device_manager as *mut c_void);
+                st.device_manager as *mut c_void
+            } else {
+                std::ptr::null_mut()
+            }
+        };
+        if dm.is_null() {
+            return E_NOINTERFACE;
+        }
+        let hr = com_call_qi(dm, &iid, ppv);
+        com_call_release(dm);
+        return hr;
+    }
+    crate::misc::mfplat::MF_E_UNSUPPORTED_SERVICE
+}
+
+fn pres_get_service_vtable() -> &'static [usize; 4] {
+    static VTBL: OnceLock<[usize; 4]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            pres_svc_qi as *const () as usize,
+            pres_svc_add_ref as *const () as usize,
+            pres_svc_release as *const () as usize,
+            pres_get_service as *const () as usize,
+        ])
+    })
+}
+
+// Secondary IMFTopologyServiceLookupClient on presenter (slots 0..5)
+unsafe extern "win64" fn pres_client_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_SVC_CLIENT) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    presenter_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn pres_client_add_ref(this: usize) -> u32 {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_SVC_CLIENT) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn pres_client_release(this: usize) -> u32 {
+    if this < PRES_OFF_SVC_CLIENT {
+        return 0;
+    }
+    presenter_release_inner((this - PRES_OFF_SVC_CLIENT) as *mut EvrVideoPresenterObj)
+}
+
+unsafe extern "win64" fn pres_init_service_pointers(
+    this: usize,
+    p_lookup: *mut c_void,
+) -> HRESULT {
+    if p_lookup.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_SVC_CLIENT) else {
+        return E_INVALIDARG;
+    };
+    {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.state == PresenterState::Started || st.state == PresenterState::Paused {
+            return crate::misc::mfplat::MF_E_INVALIDREQUEST;
+        }
+    }
+
+    // Lookup clock & mixer via IMFTopologyServiceLookup::LookupService (slot 3, 6 args!)
+    let mut clock_obj: *mut c_void = std::ptr::null_mut();
+    let mut cnt: u32 = 1;
+    let _ = crate::com::com_call_slot_raw(
+        p_lookup,
+        3,
+        &[
+            MF_SERVICE_LOOKUP_GLOBAL as u64,
+            0,
+            (&MR_VIDEO_RENDER_SERVICE as *const Guid) as u64,
+            (&crate::misc::mf::IID_IMFClock as *const Guid) as u64,
+            (&mut clock_obj as *mut *mut c_void) as u64,
+            (&mut cnt as *mut u32) as u64,
+        ],
+    );
+
+    let mut mixer_obj: *mut c_void = std::ptr::null_mut();
+    cnt = 1;
+    let _ = crate::com::com_call_slot_raw(
+        p_lookup,
+        3,
+        &[
+            MF_SERVICE_LOOKUP_GLOBAL as u64,
+            0,
+            (&MR_VIDEO_MIXER_SERVICE as *const Guid) as u64,
+            (&crate::misc::mf::source_reader::IID_IMFTransform as *const Guid) as u64,
+            (&mut mixer_obj as *mut *mut c_void) as u64,
+            (&mut cnt as *mut u32) as u64,
+        ],
+    );
+
+    let (old_clock, old_mixer, src_rect) = {
+        let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let oc = std::mem::replace(&mut st.clock, clock_obj as usize);
+        let om = std::mem::replace(&mut st.mixer, mixer_obj as usize);
+        st.state = PresenterState::Stopped;
+        (oc, om, st.src_rect)
+    };
+    if old_clock != 0 {
+        com_call_release(old_clock as *mut c_void);
+    }
+    if old_mixer != 0 {
+        com_call_release(old_mixer as *mut c_void);
+    }
+    if !mixer_obj.is_null() {
+        presenter_sync_mixer_zoom_rect(mixer_obj as usize, &src_rect);
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn pres_release_service_pointers(this: usize) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_SVC_CLIENT) else {
+        return E_INVALIDARG;
+    };
+    let (old_clock, old_mixer) = {
+        let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.state = PresenterState::ShutDown;
+        (
+            std::mem::replace(&mut st.clock, 0),
+            std::mem::replace(&mut st.mixer, 0),
+        )
+    };
+    if old_clock != 0 {
+        com_call_release(old_clock as *mut c_void);
+    }
+    if old_mixer != 0 {
+        com_call_release(old_mixer as *mut c_void);
+    }
+    S_OK
+}
+
+fn pres_service_client_vtable() -> &'static [usize; 5] {
+    static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            pres_client_qi as *const () as usize,
+            pres_client_add_ref as *const () as usize,
+            pres_client_release as *const () as usize,
+            pres_init_service_pointers as *const () as usize,
+            pres_release_service_pointers as *const () as usize,
+        ])
+    })
+}
+
+// Secondary IMFVideoDeviceID on presenter (slots 0..4)
+unsafe extern "win64" fn pres_devid_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DEV_ID) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    presenter_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn pres_devid_add_ref(this: usize) -> u32 {
+    let Some(obj) = presenter_from_offset(this, PRES_OFF_DEV_ID) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn pres_devid_release(this: usize) -> u32 {
+    if this < PRES_OFF_DEV_ID {
+        return 0;
+    }
+    presenter_release_inner((this - PRES_OFF_DEV_ID) as *mut EvrVideoPresenterObj)
+}
+
+unsafe extern "win64" fn pres_get_device_id(_this: usize, p_device_id: *mut Guid) -> HRESULT {
+    if p_device_id.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(p_device_id, IID_IDIRECT3DDEVICE9);
+    S_OK
+}
+
+fn pres_device_id_vtable() -> &'static [usize; 4] {
+    static VTBL: OnceLock<[usize; 4]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            pres_devid_qi as *const () as usize,
+            pres_devid_add_ref as *const () as usize,
+            pres_devid_release as *const () as usize,
+            pres_get_device_id as *const () as usize,
+        ])
+    })
+}
+
+// ============================================================================
+// EvrVideoMixerObj (IMFTransform + IMFVideoMixerControl2 + IMFGetService +
+// IMFTopologyServiceLookupClient + IMFVideoDeviceID)
+// ============================================================================
+
+struct MixerInner {
+    input_type: usize,
+    output_type: usize,
+    attributes: usize,
+    queued_sample: usize,
+    zorders: std::collections::HashMap<u32, u32>,
+    output_rects: std::collections::HashMap<u32, MfVideoNormalizedRect>,
+    mixing_prefs: u32,
+}
+
+impl Drop for MixerInner {
+    fn drop(&mut self) {
+        unsafe {
+            for ptr in [
+                std::mem::replace(&mut self.queued_sample, 0),
+                std::mem::replace(&mut self.output_type, 0),
+                std::mem::replace(&mut self.input_type, 0),
+                std::mem::replace(&mut self.attributes, 0),
+            ] {
+                if ptr != 0 {
+                    com_call_release(ptr as *mut c_void);
+                }
+            }
+        }
+    }
+}
+
+#[repr(C)]
+struct EvrVideoMixerObj {
+    /// Offset 0: `IMFTransform` (slots 0..26).
+    vtbl_mft: *const usize,
+    vtbl_mixer_ctrl: *const usize,
+    vtbl_get_service: *const usize,
+    vtbl_service_client: *const usize,
+    vtbl_device_id: *const usize,
+    refs: std::sync::atomic::AtomicU32,
+    inner: Mutex<MixerInner>,
+}
+
+const MIX_OFF_CTRL: usize = std::mem::offset_of!(EvrVideoMixerObj, vtbl_mixer_ctrl);
+const MIX_OFF_GET_SVC: usize = std::mem::offset_of!(EvrVideoMixerObj, vtbl_get_service);
+const MIX_OFF_SVC_CLIENT: usize = std::mem::offset_of!(EvrVideoMixerObj, vtbl_service_client);
+const MIX_OFF_DEV_ID: usize = std::mem::offset_of!(EvrVideoMixerObj, vtbl_device_id);
+
+#[inline]
+unsafe fn mixer_from_offset<'a>(this: usize, off: usize) -> Option<&'a EvrVideoMixerObj> {
+    if this < off || this - off == 0 {
+        None
+    } else {
+        Some(&*((this - off) as *const EvrVideoMixerObj))
+    }
+}
+
+unsafe fn mixer_qi_inner(
+    obj: &EvrVideoMixerObj,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    let base = obj as *const EvrVideoMixerObj as usize;
+    let out_ptr = if iid == IID_IUnknown || iid == crate::misc::mf::source_reader::IID_IMFTransform
+    {
+        base
+    } else if iid == IID_IMFVideoMixerControl || iid == IID_IMFVideoMixerControl2 {
+        base + MIX_OFF_CTRL
+    } else if iid == crate::misc::mfplat::IID_IMFGetService {
+        base + MIX_OFF_GET_SVC
+    } else if iid == IID_IMFTopologyServiceLookupClient {
+        base + MIX_OFF_SVC_CLIENT
+    } else if iid == IID_IMFVideoDeviceID {
+        base + MIX_OFF_DEV_ID
+    } else {
+        warn_qi_failed_once("EvrVideoMixer", &iid);
+        return E_NOINTERFACE;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel);
+    std::ptr::write_unaligned(ppv, out_ptr as *mut c_void);
+    S_OK
+}
+
+unsafe fn mixer_release_inner(base_ptr: *mut EvrVideoMixerObj) -> u32 {
+    if base_ptr.is_null() {
+        return 0;
+    }
+    let obj = &*base_ptr;
+    let prev = obj.refs.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(Box::from_raw(base_ptr));
+        0
+    } else {
+        prev.saturating_sub(1)
+    }
+}
+
+unsafe fn clone_mt_for_mixer(src: *mut c_void) -> Result<*mut c_void, HRESULT> {
+    let mut dst: *mut c_void = std::ptr::null_mut();
+    let hr = crate::misc::mfplat::MFCreateMediaType(&mut dst);
+    if hr < 0 {
+        return Err(hr);
+    }
+    let hr = com_call_slot(src, 32, dst as usize as u64, 0, 0);
+    if hr < 0 {
+        com_call_release(dst);
+        return Err(hr);
+    }
+    Ok(dst)
+}
+
+unsafe extern "win64" fn mix_qi(this: usize, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    mixer_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn mix_add_ref(this: usize) -> u32 {
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn mix_release(this: usize) -> u32 {
+    mixer_release_inner(this as *mut EvrVideoMixerObj)
+}
+
+unsafe extern "win64" fn mix_get_stream_limits(
+    _this: usize,
+    in_min: *mut u32,
+    in_max: *mut u32,
+    out_min: *mut u32,
+    out_max: *mut u32,
+) -> HRESULT {
+    if in_min.is_null() || in_max.is_null() || out_min.is_null() || out_max.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(in_min, 1);
+    std::ptr::write_unaligned(in_max, 16);
+    std::ptr::write_unaligned(out_min, 1);
+    std::ptr::write_unaligned(out_max, 1);
+    S_OK
+}
+
+unsafe extern "win64" fn mix_get_stream_count(
+    _this: usize,
+    inputs: *mut u32,
+    outputs: *mut u32,
+) -> HRESULT {
+    if inputs.is_null() || outputs.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(inputs, 1);
+    std::ptr::write_unaligned(outputs, 1);
+    S_OK
+}
+
+unsafe extern "win64" fn mix_get_stream_ids(
+    _this: usize,
+    in_size: u32,
+    inputs: *mut u32,
+    out_size: u32,
+    outputs: *mut u32,
+) -> HRESULT {
+    if in_size < 1 || out_size < 1 || inputs.is_null() || outputs.is_null() {
+        return crate::misc::mfplat::MF_E_BUFFERTOOSMALL;
+    }
+    std::ptr::write_unaligned(inputs, 0);
+    std::ptr::write_unaligned(outputs, 0);
+    S_OK
+}
+
+unsafe extern "win64" fn mix_get_input_stream_info(
+    _this: usize,
+    id: u32,
+    info: *mut u8,
+) -> HRESULT {
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    if info.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_bytes(info, 0, 24);
+    S_OK
+}
+
+unsafe extern "win64" fn mix_get_output_stream_info(
+    _this: usize,
+    id: u32,
+    info: *mut crate::misc::mf::source_reader::MftOutputStreamInfo,
+) -> HRESULT {
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    if info.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(
+        info,
+        crate::misc::mf::source_reader::MftOutputStreamInfo {
+            dw_flags: crate::misc::mf::source_reader::MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+            cb_size: 0,
+            cb_alignment: 0,
+        },
+    );
+    S_OK
+}
+
+unsafe extern "win64" fn mix_get_attributes(this: usize, pp_attrs: *mut *mut c_void) -> HRESULT {
+    if pp_attrs.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(pp_attrs);
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.attributes == 0 {
+        return crate::types::E_FAIL;
+    }
+    com_call_add_ref(st.attributes as *mut c_void);
+    std::ptr::write_unaligned(pp_attrs, st.attributes as *mut c_void);
+    S_OK
+}
+
+unsafe extern "win64" fn mix_get_stream_attributes(
+    _this: usize,
+    _id: u32,
+    pp_attrs: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(pp_attrs);
+    crate::types::E_NOTIMPL
+}
+
+unsafe extern "win64" fn mix_delete_input_stream(_this: usize, _id: u32) -> HRESULT {
+    crate::types::E_NOTIMPL
+}
+
+unsafe extern "win64" fn mix_add_input_streams(
+    _this: usize,
+    _count: u32,
+    _ids: *mut u32,
+) -> HRESULT {
+    crate::types::E_NOTIMPL
+}
+
+unsafe extern "win64" fn mix_get_input_available_type(
+    _this: usize,
+    id: u32,
+    _index: u32,
+    pp_type: *mut *mut c_void,
+) -> HRESULT {
+    write_null_out(pp_type);
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    crate::misc::mfplat::MF_E_NO_MORE_TYPES
+}
+
+unsafe extern "win64" fn mix_get_output_available_type(
+    this: usize,
+    id: u32,
+    index: u32,
+    pp_type: *mut *mut c_void,
+) -> HRESULT {
+    if pp_type.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(pp_type);
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let in_mt = {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.input_type == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        if index > 0 {
+            return crate::misc::mfplat::MF_E_NO_MORE_TYPES;
+        }
+        com_call_add_ref(st.input_type as *mut c_void);
+        st.input_type as *mut c_void
+    };
+    let res = match clone_mt_for_mixer(in_mt) {
+        Ok(c) => {
+            std::ptr::write_unaligned(pp_type, c);
+            S_OK
+        }
+        Err(hr) => hr,
+    };
+    com_call_release(in_mt);
+    res
+}
+
+unsafe fn mixer_media_type_key(
+    mt: *mut c_void,
+) -> (Guid, Option<Guid>, Option<u64>, Option<u32>) {
+    let mut major = Guid::ZERO;
+    let _ = com_call_slot(mt, 33, (&mut major as *mut Guid) as u64, 0, 0);
+
+    let mut sub = Guid::ZERO;
+    let sub_opt = if com_call_slot(
+        mt,
+        10,
+        (&crate::misc::mfplat::MF_MT_SUBTYPE as *const Guid) as u64,
+        (&mut sub as *mut Guid) as u64,
+        0,
+    ) >= 0
+    {
+        Some(sub)
+    } else {
+        None
+    };
+
+    let mut frame_size = 0u64;
+    let frame_size_opt = if com_call_slot(
+        mt,
+        8,
+        (&crate::misc::mfplat::format_helpers::MF_MT_FRAME_SIZE as *const Guid) as u64,
+        (&mut frame_size as *mut u64) as u64,
+        0,
+    ) >= 0
+    {
+        Some(frame_size)
+    } else {
+        None
+    };
+
+    let mut stride = 0u32;
+    let stride_opt = if com_call_slot(
+        mt,
+        7,
+        (&crate::misc::mfplat::format_helpers::MF_MT_DEFAULT_STRIDE as *const Guid) as u64,
+        (&mut stride as *mut u32) as u64,
+        0,
+    ) >= 0
+    {
+        Some(stride)
+    } else {
+        None
+    };
+
+    (major, sub_opt, frame_size_opt, stride_opt)
+}
+
+/// Pass-through mixer compatibility check: because `mix_process_output` forwards samples without
+/// colorspace conversion, scaling, or stride re-packing, reject any output media type whose
+/// major type, subtype, frame size, or stride differs from the configured input media type.
+unsafe fn mixer_output_type_compatible(in_mt: *mut c_void, out_mt: *mut c_void) -> bool {
+    if in_mt.is_null() || out_mt.is_null() {
+        return false;
+    }
+    let (in_major, in_sub, in_size, in_stride) = mixer_media_type_key(in_mt);
+    let (out_major, out_sub, out_size, out_stride) = mixer_media_type_key(out_mt);
+
+    if out_major != Guid::ZERO && out_major != crate::misc::mfplat::format_helpers::MF_MEDIA_TYPE_VIDEO
+    {
+        return false;
+    }
+    if in_major != Guid::ZERO && out_major != Guid::ZERO && in_major != out_major {
+        return false;
+    }
+    if let Some(sub) = out_sub {
+        if crate::misc::mfplat::format_helpers::is_mediatype_base_guid(&sub)
+            && crate::misc::mfplat::format_helpers::lookup_video_format(&sub).is_none()
+        {
+            return false;
+        }
+    }
+    if in_sub != out_sub {
+        return false;
+    }
+    if let (Some(is), Some(os)) = (in_size, out_size) {
+        if is != os {
+            return false;
+        }
+    }
+    if let (Some(ist), Some(ost)) = (in_stride, out_stride) {
+        if ist != ost {
+            return false;
+        }
+    }
+    true
+}
+
+unsafe extern "win64" fn mix_set_input_type(
+    this: usize,
+    id: u32,
+    p_type: *mut c_void,
+    flags: u32,
+) -> HRESULT {
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    if p_type.is_null() {
+        if (flags & MFT_SET_TYPE_TEST_ONLY) == 0 {
+            let (old_in, old_out) = {
+                let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    std::mem::replace(&mut st.input_type, 0),
+                    std::mem::replace(&mut st.output_type, 0),
+                )
+            };
+            if old_in != 0 {
+                com_call_release(old_in as *mut c_void);
+            }
+            if old_out != 0 {
+                com_call_release(old_out as *mut c_void);
+            }
+        }
+        return S_OK;
+    }
+
+    // Validate video major type & known uncompressed format subtype (if specified).
+    let mut major = Guid::ZERO;
+    let _ = com_call_slot(p_type, 33, (&mut major as *mut Guid) as u64, 0, 0);
+    if major != Guid::ZERO && major != crate::misc::mfplat::format_helpers::MF_MEDIA_TYPE_VIDEO {
+        return crate::misc::mfplat::MF_E_INVALIDMEDIATYPE;
+    }
+    let mut sub = Guid::ZERO;
+    if com_call_slot(
+        p_type,
+        10,
+        (&crate::misc::mfplat::MF_MT_SUBTYPE as *const Guid) as u64,
+        (&mut sub as *mut Guid) as u64,
+        0,
+    ) >= 0
+        && crate::misc::mfplat::format_helpers::is_mediatype_base_guid(&sub)
+        && crate::misc::mfplat::format_helpers::lookup_video_format(&sub).is_none()
+    {
+        return crate::misc::mfplat::MF_E_INVALIDMEDIATYPE;
+    }
+
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0 {
+        return S_OK;
+    }
+    let cloned = match clone_mt_for_mixer(p_type) {
+        Ok(c) => c,
+        Err(hr) => return hr,
+    };
+    let (old_in, cur_out) = {
+        let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let old_in = std::mem::replace(&mut st.input_type, cloned as usize);
+        let cur_out = st.output_type;
+        if cur_out != 0 {
+            com_call_add_ref(cur_out as *mut c_void);
+        }
+        (old_in, cur_out)
+    };
+    if old_in != 0 {
+        com_call_release(old_in as *mut c_void);
+    }
+    if cur_out != 0 {
+        let still_compat = mixer_output_type_compatible(cloned, cur_out as *mut c_void);
+        com_call_release(cur_out as *mut c_void);
+        if !still_compat {
+            let cleared = {
+                let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if st.output_type == cur_out {
+                    std::mem::replace(&mut st.output_type, 0)
+                } else {
+                    0
+                }
+            };
+            if cleared != 0 {
+                com_call_release(cleared as *mut c_void);
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn mix_set_output_type(
+    this: usize,
+    id: u32,
+    p_type: *mut c_void,
+    flags: u32,
+) -> HRESULT {
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    if p_type.is_null() {
+        if (flags & MFT_SET_TYPE_TEST_ONLY) == 0 {
+            let old = {
+                let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut st.output_type, 0)
+            };
+            if old != 0 {
+                com_call_release(old as *mut c_void);
+            }
+        }
+        return S_OK;
+    }
+
+    let in_mt = {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.input_type == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        com_call_add_ref(st.input_type as *mut c_void);
+        st.input_type as *mut c_void
+    };
+    let compat = mixer_output_type_compatible(in_mt, p_type);
+    if !compat {
+        com_call_release(in_mt);
+        return crate::misc::mfplat::MF_E_INVALIDMEDIATYPE;
+    }
+    if (flags & MFT_SET_TYPE_TEST_ONLY) != 0 {
+        com_call_release(in_mt);
+        return S_OK;
+    }
+    let cloned = match clone_mt_for_mixer(p_type) {
+        Ok(c) => c,
+        Err(hr) => {
+            com_call_release(in_mt);
+            return hr;
+        }
+    };
+    let (res, old) = {
+        let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.input_type == 0 {
+            (MF_E_TRANSFORM_TYPE_NOT_SET, cloned as usize)
+        } else if st.input_type != in_mt as usize {
+            (crate::misc::mfplat::MF_E_INVALIDMEDIATYPE, cloned as usize)
+        } else {
+            (S_OK, std::mem::replace(&mut st.output_type, cloned as usize))
+        }
+    };
+    com_call_release(in_mt);
+    if old != 0 {
+        com_call_release(old as *mut c_void);
+    }
+    res
+}
+
+unsafe extern "win64" fn mix_get_input_current_type(
+    this: usize,
+    id: u32,
+    pp_type: *mut *mut c_void,
+) -> HRESULT {
+    if pp_type.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(pp_type);
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let mt = {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.input_type == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        com_call_add_ref(st.input_type as *mut c_void);
+        st.input_type as *mut c_void
+    };
+    let res = match clone_mt_for_mixer(mt) {
+        Ok(c) => {
+            std::ptr::write_unaligned(pp_type, c);
+            S_OK
+        }
+        Err(hr) => hr,
+    };
+    com_call_release(mt);
+    res
+}
+
+unsafe extern "win64" fn mix_get_output_current_type(
+    this: usize,
+    id: u32,
+    pp_type: *mut *mut c_void,
+) -> HRESULT {
+    if pp_type.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(pp_type);
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let mt = {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.output_type == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        com_call_add_ref(st.output_type as *mut c_void);
+        st.output_type as *mut c_void
+    };
+    let res = match clone_mt_for_mixer(mt) {
+        Ok(c) => {
+            std::ptr::write_unaligned(pp_type, c);
+            S_OK
+        }
+        Err(hr) => hr,
+    };
+    com_call_release(mt);
+    res
+}
+
+unsafe extern "win64" fn mix_get_input_status(this: usize, id: u32, flags: *mut u32) -> HRESULT {
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    if flags.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    std::ptr::write_unaligned(flags, if st.queued_sample == 0 { 1 } else { 0 });
+    S_OK
+}
+
+unsafe extern "win64" fn mix_get_output_status(this: usize, flags: *mut u32) -> HRESULT {
+    if flags.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    std::ptr::write_unaligned(flags, if st.queued_sample != 0 { 1 } else { 0 });
+    S_OK
+}
+
+unsafe extern "win64" fn mix_set_output_bounds(_this: usize, _lower: i64, _upper: i64) -> HRESULT {
+    crate::types::E_NOTIMPL
+}
+
+unsafe extern "win64" fn mix_process_event(
+    _this: usize,
+    _id: u32,
+    _event: *mut c_void,
+) -> HRESULT {
+    S_OK
+}
+
+unsafe extern "win64" fn mix_process_message(
+    this: usize,
+    msg: u32,
+    _param: usize,
+) -> HRESULT {
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    if msg == crate::misc::mf::source_reader::MFT_MESSAGE_COMMAND_FLUSH {
+        let old = {
+            let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::replace(&mut st.queued_sample, 0)
+        };
+        if old != 0 {
+            com_call_release(old as *mut c_void);
+        }
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn mix_process_input(
+    this: usize,
+    id: u32,
+    sample: *mut c_void,
+    _flags: u32,
+) -> HRESULT {
+    if id != 0 {
+        return crate::misc::mfplat::MF_E_INVALIDSTREAMNUMBER;
+    }
+    if sample.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    if st.queued_sample != 0 {
+        return MF_E_NOTACCEPTING;
+    }
+    com_call_add_ref(sample);
+    st.queued_sample = sample as usize;
+    S_OK
+}
+
+unsafe extern "win64" fn mix_process_output(
+    this: usize,
+    _flags: u32,
+    count: u32,
+    buffers: *mut crate::misc::mf::source_reader::MftOutputDataBuffer,
+    status: *mut u32,
+) -> HRESULT {
+    if count == 0 || buffers.is_null() || status.is_null() {
+        return E_INVALIDARG;
+    }
+    std::ptr::write_unaligned(status, 0);
+    let Some(obj) = mixer_from_offset(this, 0) else {
+        return E_INVALIDARG;
+    };
+    let (in_mt, out_mt) = {
+        let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.input_type == 0 || st.output_type == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        com_call_add_ref(st.input_type as *mut c_void);
+        com_call_add_ref(st.output_type as *mut c_void);
+        (st.input_type as *mut c_void, st.output_type as *mut c_void)
+    };
+    let compat = mixer_output_type_compatible(in_mt, out_mt);
+    com_call_release(in_mt);
+    com_call_release(out_mt);
+    if !compat {
+        return crate::misc::mfplat::MF_E_INVALIDMEDIATYPE;
+    }
+    let sample = {
+        let mut st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if st.input_type == 0 || st.output_type == 0 {
+            return MF_E_TRANSFORM_TYPE_NOT_SET;
+        }
+        std::mem::replace(&mut st.queued_sample, 0)
+    };
+    if sample == 0 {
+        return MF_E_TRANSFORM_NEED_MORE_INPUT;
+    }
+    let mut out = std::ptr::read_unaligned(buffers);
+    if !out.p_sample.is_null() {
+        // Release caller-provided empty sample and pass the mixed sample (or copy if needed).
+        com_call_release(out.p_sample);
+    }
+    out.p_sample = sample as *mut c_void;
+    out.dw_status = 0;
+    out.p_events = std::ptr::null_mut();
+    std::ptr::write_unaligned(buffers, out);
+    S_OK
+}
+
+fn mixer_mft_vtable() -> &'static [usize; 26] {
+    static VTBL: OnceLock<[usize; 26]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            mix_qi as *const () as usize,
+            mix_add_ref as *const () as usize,
+            mix_release as *const () as usize,
+            mix_get_stream_limits as *const () as usize,
+            mix_get_stream_count as *const () as usize,
+            mix_get_stream_ids as *const () as usize,
+            mix_get_input_stream_info as *const () as usize,
+            mix_get_output_stream_info as *const () as usize,
+            mix_get_attributes as *const () as usize,
+            mix_get_stream_attributes as *const () as usize,
+            mix_get_stream_attributes as *const () as usize,
+            mix_delete_input_stream as *const () as usize,
+            mix_add_input_streams as *const () as usize,
+            mix_get_input_available_type as *const () as usize,
+            mix_get_output_available_type as *const () as usize,
+            mix_set_input_type as *const () as usize,
+            mix_set_output_type as *const () as usize,
+            mix_get_input_current_type as *const () as usize,
+            mix_get_output_current_type as *const () as usize,
+            mix_get_input_status as *const () as usize,
+            mix_get_output_status as *const () as usize,
+            mix_set_output_bounds as *const () as usize,
+            mix_process_event as *const () as usize,
+            mix_process_message as *const () as usize,
+            mix_process_input as *const () as usize,
+            mix_process_output as *const () as usize,
+        ])
+    })
+}
+
+// Secondary IMFVideoMixerControl2 (slots 0..9)
+unsafe extern "win64" fn mix_ctrl_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_CTRL) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    mixer_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn mix_ctrl_add_ref(this: usize) -> u32 {
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_CTRL) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn mix_ctrl_release(this: usize) -> u32 {
+    if this < MIX_OFF_CTRL {
+        return 0;
+    }
+    mixer_release_inner((this - MIX_OFF_CTRL) as *mut EvrVideoMixerObj)
+}
+
+unsafe extern "win64" fn mix_ctrl_set_zorder(
+    this: usize,
+    stream_id: u32,
+    zorder: u32,
+) -> HRESULT {
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_CTRL) else {
+        return E_INVALIDARG;
+    };
+    if stream_id == 0 && zorder != 0 {
+        return E_INVALIDARG;
+    }
+    obj.inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .zorders
+        .insert(stream_id, zorder);
+    S_OK
+}
+
+unsafe extern "win64" fn mix_ctrl_get_zorder(
+    this: usize,
+    stream_id: u32,
+    p_zorder: *mut u32,
+) -> HRESULT {
+    if p_zorder.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_CTRL) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let z = st.zorders.get(&stream_id).copied().unwrap_or(0);
+    std::ptr::write_unaligned(p_zorder, z);
+    S_OK
+}
+
+unsafe extern "win64" fn mix_ctrl_set_output_rect(
+    this: usize,
+    stream_id: u32,
+    p_rect: *const MfVideoNormalizedRect,
+) -> HRESULT {
+    if p_rect.is_null() {
+        return E_POINTER;
+    }
+    let r = std::ptr::read_unaligned(p_rect);
+    if !validate_normalized_rect(&r) {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_CTRL) else {
+        return E_INVALIDARG;
+    };
+    obj.inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .output_rects
+        .insert(stream_id, r);
+    S_OK
+}
+
+unsafe extern "win64" fn mix_ctrl_get_output_rect(
+    this: usize,
+    stream_id: u32,
+    p_rect: *mut MfVideoNormalizedRect,
+) -> HRESULT {
+    if p_rect.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_CTRL) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    let r = st
+        .output_rects
+        .get(&stream_id)
+        .copied()
+        .unwrap_or(MfVideoNormalizedRect {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+        });
+    std::ptr::write_unaligned(p_rect, r);
+    S_OK
+}
+
+unsafe extern "win64" fn mix_ctrl_set_mixing_prefs(this: usize, flags: u32) -> HRESULT {
+    if (flags & !MF_VIDEO_MIX_PREFS_MASK) != 0 {
+        return E_INVALIDARG;
+    }
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_CTRL) else {
+        return E_INVALIDARG;
+    };
+    obj.inner
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mixing_prefs = flags;
+    S_OK
+}
+
+unsafe extern "win64" fn mix_ctrl_get_mixing_prefs(this: usize, p_flags: *mut u32) -> HRESULT {
+    if p_flags.is_null() {
+        return E_POINTER;
+    }
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_CTRL) else {
+        return E_INVALIDARG;
+    };
+    let st = obj.inner.lock().unwrap_or_else(|e| e.into_inner());
+    std::ptr::write_unaligned(p_flags, st.mixing_prefs);
+    S_OK
+}
+
+fn mixer_ctrl_vtable() -> &'static [usize; 9] {
+    static VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            mix_ctrl_qi as *const () as usize,
+            mix_ctrl_add_ref as *const () as usize,
+            mix_ctrl_release as *const () as usize,
+            mix_ctrl_set_zorder as *const () as usize,
+            mix_ctrl_get_zorder as *const () as usize,
+            mix_ctrl_set_output_rect as *const () as usize,
+            mix_ctrl_get_output_rect as *const () as usize,
+            mix_ctrl_set_mixing_prefs as *const () as usize,
+            mix_ctrl_get_mixing_prefs as *const () as usize,
+        ])
+    })
+}
+
+// Secondary IMFGetService on mixer (slots 0..4)
+unsafe extern "win64" fn mix_svc_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_GET_SVC) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    mixer_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn mix_svc_add_ref(this: usize) -> u32 {
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_GET_SVC) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn mix_svc_release(this: usize) -> u32 {
+    if this < MIX_OFF_GET_SVC {
+        return 0;
+    }
+    mixer_release_inner((this - MIX_OFF_GET_SVC) as *mut EvrVideoMixerObj)
+}
+
+unsafe extern "win64" fn mix_get_service(
+    this: usize,
+    guid_service: *const Guid,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_GET_SVC) else {
+        return E_INVALIDARG;
+    };
+    let (Some(svc), Some(iid)) = (read_guid(guid_service), read_guid(riid)) else {
+        return E_POINTER;
+    };
+    if svc == MR_VIDEO_MIXER_SERVICE {
+        return mixer_qi_inner(obj, &iid, ppv);
+    }
+    crate::misc::mfplat::MF_E_UNSUPPORTED_SERVICE
+}
+
+fn mixer_get_service_vtable() -> &'static [usize; 4] {
+    static VTBL: OnceLock<[usize; 4]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            mix_svc_qi as *const () as usize,
+            mix_svc_add_ref as *const () as usize,
+            mix_svc_release as *const () as usize,
+            mix_get_service as *const () as usize,
+        ])
+    })
+}
+
+// Secondary IMFTopologyServiceLookupClient on mixer (slots 0..5)
+unsafe extern "win64" fn mix_client_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_SVC_CLIENT) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    mixer_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn mix_client_add_ref(this: usize) -> u32 {
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_SVC_CLIENT) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn mix_client_release(this: usize) -> u32 {
+    if this < MIX_OFF_SVC_CLIENT {
+        return 0;
+    }
+    mixer_release_inner((this - MIX_OFF_SVC_CLIENT) as *mut EvrVideoMixerObj)
+}
+
+unsafe extern "win64" fn mix_init_service_pointers(
+    _this: usize,
+    p_lookup: *mut c_void,
+) -> HRESULT {
+    if p_lookup.is_null() {
+        return E_POINTER;
+    }
+    S_OK
+}
+
+unsafe extern "win64" fn mix_release_service_pointers(_this: usize) -> HRESULT {
+    S_OK
+}
+
+fn mixer_service_client_vtable() -> &'static [usize; 5] {
+    static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            mix_client_qi as *const () as usize,
+            mix_client_add_ref as *const () as usize,
+            mix_client_release as *const () as usize,
+            mix_init_service_pointers as *const () as usize,
+            mix_release_service_pointers as *const () as usize,
+        ])
+    })
+}
+
+// Secondary IMFVideoDeviceID on mixer (slots 0..4)
+unsafe extern "win64" fn mix_devid_qi(
+    this: usize,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_DEV_ID) else {
+        write_null_out(ppv);
+        return E_INVALIDARG;
+    };
+    mixer_qi_inner(obj, riid, ppv)
+}
+
+unsafe extern "win64" fn mix_devid_add_ref(this: usize) -> u32 {
+    let Some(obj) = mixer_from_offset(this, MIX_OFF_DEV_ID) else {
+        return 0;
+    };
+    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn mix_devid_release(this: usize) -> u32 {
+    if this < MIX_OFF_DEV_ID {
+        return 0;
+    }
+    mixer_release_inner((this - MIX_OFF_DEV_ID) as *mut EvrVideoMixerObj)
+}
+
+unsafe extern "win64" fn mix_get_device_id(_this: usize, p_device_id: *mut Guid) -> HRESULT {
+    if p_device_id.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(p_device_id, IID_IDIRECT3DDEVICE9);
+    S_OK
+}
+
+fn mixer_device_id_vtable() -> &'static [usize; 4] {
+    static VTBL: OnceLock<[usize; 4]> = OnceLock::new();
+    VTBL.get_or_init(|| {
+        register_vtable([
+            mix_devid_qi as *const () as usize,
+            mix_devid_add_ref as *const () as usize,
+            mix_devid_release as *const () as usize,
+            mix_get_device_id as *const () as usize,
+        ])
+    })
+}
+
+// ============================================================================
+// evr.dll Win64 Exports
+// ============================================================================
+
+/// `HRESULT MFCreateVideoPresenter(IUnknown *pOwner, REFIID riidDevice, REFIID riid, void **ppv)`.
+pub unsafe extern "win64" fn MFCreateVideoPresenter(
+    _p_owner: *mut c_void,
+    riid_device: *const Guid,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if let Some(dev_iid) = read_guid(riid_device) {
+        if dev_iid != Guid::ZERO && dev_iid != IID_IDIRECT3DDEVICE9 {
+            return E_INVALIDARG;
+        }
+    }
+
+    let raw = Box::into_raw(Box::new(EvrVideoPresenterObj {
+        vtbl_presenter: presenter_vtable().as_ptr(),
+        vtbl_display_control: display_control_vtable().as_ptr(),
+        vtbl_get_service: pres_get_service_vtable().as_ptr(),
+        vtbl_service_client: pres_service_client_vtable().as_ptr(),
+        vtbl_device_id: pres_device_id_vtable().as_ptr(),
+        refs: std::sync::atomic::AtomicU32::new(1),
+        inner: Mutex::new(PresenterInner {
+            state: PresenterState::Initial,
+            video_window: 0,
+            src_rect: MfVideoNormalizedRect {
+                left: 0.0,
+                top: 0.0,
+                right: 1.0,
+                bottom: 1.0,
+            },
+            dst_rect: EvrRect::default(),
+            ar_mode: MF_VIDEO_AR_MODE_PRESERVE_PICTURE,
+            border_color: 0,
+            rendering_prefs: 0,
+            fullscreen: false,
+            native_size: EvrSize::default(),
+            native_ratio: EvrSize::default(),
+            mixer: 0,
+            clock: 0,
+            media_type: 0,
+            device_manager: 0,
+            last_presented: 0,
+            presented_count: 0,
+            mixer_has_input: false,
+        }),
+    })) as *mut c_void;
+
+    let hr = com_call_qi(raw, &iid, ppv);
+    com_call_release(raw);
+    hr
+}
+
+/// `HRESULT MFCreateVideoMixer(IUnknown *pOwner, REFIID riidDevice, REFIID riid, void **ppv)`.
+pub unsafe extern "win64" fn MFCreateVideoMixer(
+    _p_owner: *mut c_void,
+    riid_device: *const Guid,
+    riid: *const Guid,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv);
+    let Some(iid) = read_guid(riid) else {
+        return E_POINTER;
+    };
+    if let Some(dev_iid) = read_guid(riid_device) {
+        if dev_iid != Guid::ZERO && dev_iid != IID_IDIRECT3DDEVICE9 {
+            return E_INVALIDARG;
+        }
+    }
+
+    let mut attrs: *mut c_void = std::ptr::null_mut();
+    let hr = crate::misc::mfplat::MFCreateAttributes(&mut attrs, 4);
+    if hr < 0 {
+        return hr;
+    }
+
+    let raw = Box::into_raw(Box::new(EvrVideoMixerObj {
+        vtbl_mft: mixer_mft_vtable().as_ptr(),
+        vtbl_mixer_ctrl: mixer_ctrl_vtable().as_ptr(),
+        vtbl_get_service: mixer_get_service_vtable().as_ptr(),
+        vtbl_service_client: mixer_service_client_vtable().as_ptr(),
+        vtbl_device_id: mixer_device_id_vtable().as_ptr(),
+        refs: std::sync::atomic::AtomicU32::new(1),
+        inner: Mutex::new(MixerInner {
+            input_type: 0,
+            output_type: 0,
+            attributes: attrs as usize,
+            queued_sample: 0,
+            zorders: std::collections::HashMap::new(),
+            output_rects: std::collections::HashMap::new(),
+            mixing_prefs: 0,
+        }),
+    })) as *mut c_void;
+
+    let hr = com_call_qi(raw, &iid, ppv);
+    com_call_release(raw);
+    hr
+}
+
+/// `HRESULT MFCreateVideoMixerAndPresenter(...)`.
+pub unsafe extern "win64" fn MFCreateVideoMixerAndPresenter(
+    p_mixer_outer: *mut c_void,
+    p_presenter_outer: *mut c_void,
+    riid_mixer: *const Guid,
+    ppv_mixer: *mut *mut c_void,
+    riid_presenter: *const Guid,
+    ppv_presenter: *mut *mut c_void,
+) -> HRESULT {
+    if ppv_mixer.is_null() || ppv_presenter.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(ppv_mixer);
+    write_null_out(ppv_presenter);
+
+    let mut mixer: *mut c_void = std::ptr::null_mut();
+    let hr = MFCreateVideoMixer(p_mixer_outer, &IID_IDIRECT3DDEVICE9, riid_mixer, &mut mixer);
+    if hr < 0 {
+        return hr;
+    }
+    let mut presenter: *mut c_void = std::ptr::null_mut();
+    let hr = MFCreateVideoPresenter(
+        p_presenter_outer,
+        &IID_IDIRECT3DDEVICE9,
+        riid_presenter,
+        &mut presenter,
+    );
+    if hr < 0 {
+        com_call_release(mixer);
+        return hr;
+    }
+    std::ptr::write_unaligned(ppv_mixer, mixer);
+    std::ptr::write_unaligned(ppv_presenter, presenter);
+    S_OK
+}
+
+/// `BOOL MFIsFormatYUV(DWORD Format)` (`evr.dll`).
+pub unsafe extern "win64" fn MFIsFormatYUV(format: u32) -> crate::types::BOOL {
+    if crate::misc::mfplat::format_helpers::is_yuv_fourcc(format) {
+        crate::types::TRUE
+    } else {
+        FALSE
+    }
+}
+
+// ============================================================================
 // Unit Tests (must remain at the bottom for win32-rt/build.rs export scanner)
 // ============================================================================
 
@@ -709,6 +3522,371 @@ mod tests {
             com_call_release(buf);
             com_call_release(sample);
             assert_eq!(com_call_release(fake_surf), 0);
+        }
+    }
+
+    #[test]
+    fn evr_presenter_display_control_get_current_image_mixer_and_services() {
+        use crate::misc::mfplat::format_helpers::{
+            make_fourcc, BitmapInfoHeaderRaw, D3DFMT_A8R8G8B8, D3DFMT_R8G8B8, D3DFMT_X8R8G8B8,
+            MF_MEDIA_TYPE_VIDEO, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_VIDEO_FORMAT_RGB32,
+        };
+        use crate::misc::mfplat::{
+            IID_IMFDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+            MF_E_INVALIDREQUEST, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        };
+        use crate::misc::ole32::CoTaskMemFree;
+        use crate::types::TRUE;
+
+        unsafe {
+            // 1. Export resolution + MFIsFormatYUV
+            assert!(crate::lookup("evr.dll", "MFCreateVideoPresenter").is_some());
+            assert!(crate::lookup("evr.dll", "MFCreateVideoMixer").is_some());
+            assert!(crate::lookup("evr.dll", "MFCreateVideoMixerAndPresenter").is_some());
+            assert!(crate::lookup("evr.dll", "MFIsFormatYUV").is_some());
+
+            assert_eq!(MFIsFormatYUV(make_fourcc(b'N', b'V', b'1', b'2')), TRUE);
+            assert_eq!(MFIsFormatYUV(make_fourcc(b'Y', b'U', b'Y', b'2')), TRUE);
+            assert_eq!(MFIsFormatYUV(make_fourcc(b'Y', b'V', b'1', b'2')), TRUE);
+            assert_eq!(MFIsFormatYUV(make_fourcc(b'I', b'4', b'2', b'0')), TRUE);
+            assert_eq!(MFIsFormatYUV(make_fourcc(b'P', b'0', b'1', b'0')), TRUE);
+            assert_eq!(MFIsFormatYUV(D3DFMT_R8G8B8), FALSE);
+            assert_eq!(MFIsFormatYUV(D3DFMT_X8R8G8B8), FALSE);
+            assert_eq!(MFIsFormatYUV(D3DFMT_A8R8G8B8), FALSE);
+
+            // 2. MFCreateVideoMixerAndPresenter
+            let mut mixer: *mut c_void = std::ptr::null_mut();
+            let mut presenter: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                MFCreateVideoMixerAndPresenter(
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &crate::misc::mf::source_reader::IID_IMFTransform,
+                    &mut mixer,
+                    &IID_IMFVideoPresenter,
+                    &mut presenter,
+                ),
+                S_OK
+            );
+            assert!(!mixer.is_null());
+            assert!(!presenter.is_null());
+
+            // 3. IMFGetService routing on presenter & mixer
+            let mut pres_gs: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(presenter, &IID_IMFGetService, &mut pres_gs), S_OK);
+            let get_svc: unsafe extern "win64" fn(
+                *mut c_void,
+                *const Guid,
+                *const Guid,
+                *mut *mut c_void,
+            ) -> HRESULT = vslot(pres_gs, 3);
+
+            let mut vdc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                get_svc(pres_gs, &MR_VIDEO_RENDER_SERVICE, &IID_IMFVideoDisplayControl, &mut vdc),
+                S_OK
+            );
+            assert!(!vdc.is_null());
+
+            let mut dxgi_dm: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                get_svc(
+                    pres_gs,
+                    &MR_VIDEO_ACCELERATION_SERVICE,
+                    &IID_IMFDXGIDeviceManager,
+                    &mut dxgi_dm,
+                ),
+                S_OK
+            );
+            assert!(!dxgi_dm.is_null());
+            com_call_release(dxgi_dm);
+
+            let bogus = guid("11111111-2222-3333-4444-555555555555");
+            let mut dummy: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                get_svc(pres_gs, &bogus, &IID_IUnknown, &mut dummy),
+                MF_E_UNSUPPORTED_SERVICE
+            );
+            com_call_release(pres_gs);
+
+            // 4. IMFVideoDisplayControl validation & getters/setters
+            let get_native: unsafe extern "win64" fn(*mut c_void, *mut EvrSize, *mut EvrSize) -> HRESULT =
+                vslot(vdc, 3);
+            let get_ideal: unsafe extern "win64" fn(*mut c_void, *mut EvrSize, *mut EvrSize) -> HRESULT =
+                vslot(vdc, 4);
+            let set_pos: unsafe extern "win64" fn(*mut c_void, *const MfVideoNormalizedRect, *const EvrRect) -> HRESULT =
+                vslot(vdc, 5);
+            let get_pos: unsafe extern "win64" fn(*mut c_void, *mut MfVideoNormalizedRect, *mut EvrRect) -> HRESULT =
+                vslot(vdc, 6);
+            let set_ar: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(vdc, 7);
+            let get_ar: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(vdc, 8);
+            let set_hwnd: unsafe extern "win64" fn(*mut c_void, usize) -> HRESULT = vslot(vdc, 9);
+            let get_hwnd: unsafe extern "win64" fn(*mut c_void, *mut usize) -> HRESULT = vslot(vdc, 10);
+            let repaint: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vslot(vdc, 11);
+            let get_img: unsafe extern "win64" fn(
+                *mut c_void,
+                *mut BitmapInfoHeaderRaw,
+                *mut *mut u8,
+                *mut u32,
+                *mut i64,
+            ) -> HRESULT = vslot(vdc, 12);
+            let set_border: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(vdc, 13);
+            let get_border: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(vdc, 14);
+            let set_prefs: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(vdc, 15);
+            let get_prefs: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(vdc, 16);
+            let set_fs: unsafe extern "win64" fn(*mut c_void, crate::types::BOOL) -> HRESULT = vslot(vdc, 17);
+            let get_fs: unsafe extern "win64" fn(*mut c_void, *mut crate::types::BOOL) -> HRESULT = vslot(vdc, 18);
+
+            // SetVideoPosition rejects missing window, null args, invalid normalized/dest rects
+            assert_eq!(set_pos(vdc, std::ptr::null(), std::ptr::null()), E_POINTER);
+            let valid_src = MfVideoNormalizedRect { left: 0.1, top: 0.2, right: 0.9, bottom: 0.8 };
+            let valid_dst = EvrRect { left: 0, top: 0, right: 640, bottom: 360 };
+            assert_eq!(set_pos(vdc, &valid_src, &valid_dst), E_POINTER); // no hwnd yet
+            assert_eq!(set_hwnd(vdc, 0), E_INVALIDARG);
+            assert_eq!(set_hwnd(vdc, 0xCAFE_1234), S_OK);
+            let mut got_hwnd = 0usize;
+            assert_eq!(get_hwnd(vdc, &mut got_hwnd), S_OK);
+            assert_eq!(got_hwnd, 0xCAFE_1234);
+
+            let bad_src = MfVideoNormalizedRect { left: -0.1, top: 0.0, right: 1.0, bottom: 1.0 };
+            assert_eq!(set_pos(vdc, &bad_src, &valid_dst), E_INVALIDARG);
+            let bad_dst = EvrRect { left: 100, top: 0, right: 50, bottom: 100 };
+            assert_eq!(set_pos(vdc, &valid_src, &bad_dst), E_INVALIDARG);
+
+            assert_eq!(set_pos(vdc, &valid_src, &valid_dst), S_OK);
+            let mut got_src = MfVideoNormalizedRect { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+            let mut got_dst = EvrRect::default();
+            assert_eq!(get_pos(vdc, &mut got_src, &mut got_dst), S_OK);
+            assert_eq!(got_src, valid_src);
+            assert_eq!(got_dst, valid_dst);
+
+            assert_eq!(set_ar(vdc, 0x100), E_INVALIDARG);
+            assert_eq!(set_ar(vdc, MF_VIDEO_AR_MODE_PRESERVE_PIXEL), S_OK);
+            let mut ar = 0u32;
+            assert_eq!(get_ar(vdc, &mut ar), S_OK);
+            assert_eq!(ar, MF_VIDEO_AR_MODE_PRESERVE_PIXEL);
+
+            assert_eq!(set_border(vdc, 0x00112233), S_OK);
+            let mut clr = 0u32;
+            assert_eq!(get_border(vdc, &mut clr), S_OK);
+            assert_eq!(clr, 0x00112233);
+
+            assert_eq!(set_prefs(vdc, 0xFFFF), E_INVALIDARG);
+            assert_eq!(set_prefs(vdc, 0x0001), S_OK);
+            let mut prefs = 0u32;
+            assert_eq!(get_prefs(vdc, &mut prefs), S_OK);
+            assert_eq!(prefs, 0x0001);
+
+            assert_eq!(set_fs(vdc, TRUE), S_OK);
+            let mut fs = FALSE;
+            assert_eq!(get_fs(vdc, &mut fs), S_OK);
+            assert_eq!(fs, TRUE);
+            assert_eq!(repaint(vdc), S_OK);
+
+            // GetCurrentImage returns MF_E_INVALIDREQUEST before any frame is presented
+            let mut bih = BitmapInfoHeaderRaw::default();
+            let mut dib_ptr: *mut u8 = std::ptr::null_mut();
+            let mut dib_sz = 0u32;
+            let mut ts = 0i64;
+            assert_eq!(get_img(vdc, &mut bih, &mut dib_ptr, &mut dib_sz, &mut ts), MF_E_INVALIDREQUEST);
+
+            // Record a 4x2 32-bit sample + 1920x1080/4x2 media type and verify GetNativeVideoSize,
+            // GetIdealVideoSize, and GetCurrentImage bottom-up DIB flip!
+            let mut mt: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+            assert_eq!(com_call_slot(mt, 24, (&MF_MT_MAJOR_TYPE as *const Guid) as u64, (&MF_MEDIA_TYPE_VIDEO as *const Guid) as u64, 0), S_OK);
+            assert_eq!(com_call_slot(mt, 24, (&MF_MT_SUBTYPE as *const Guid) as u64, (&MF_VIDEO_FORMAT_RGB32 as *const Guid) as u64, 0), S_OK);
+            let size_4x2 = (4u64 << 32) | 2u64;
+            assert_eq!(com_call_slot(mt, 22, (&MF_MT_FRAME_SIZE as *const Guid) as u64, size_4x2, 0), S_OK);
+            assert_eq!(com_call_slot(mt, 21, (&MF_MT_DEFAULT_STRIDE as *const Guid) as u64, 16, 0), S_OK);
+
+            let mut sample: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateSample(&mut sample), S_OK);
+            assert_eq!(com_call_slot(sample, 36, 123_456, 0, 0), S_OK); // SetSampleTime
+            let mut mb: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateMemoryBuffer(32, &mut mb), S_OK);
+            let mut p: *mut u8 = std::ptr::null_mut();
+            assert_eq!(com_call_slot(mb, 3, (&mut p as *mut *mut u8) as u64, 0, 0), S_OK);
+            // Row 0 = 0x11, Row 1 = 0x22
+            std::ptr::write_bytes(p, 0x11, 16);
+            std::ptr::write_bytes(p.add(16), 0x22, 16);
+            assert_eq!(com_call_slot(mb, 4, 0, 0, 0), S_OK);
+            assert_eq!(com_call_slot(mb, 6, 32, 0, 0), S_OK);
+            assert_eq!(com_call_slot(sample, 42, mb as usize as u64, 0, 0), S_OK);
+            com_call_release(mb);
+
+            presenter_record_sample(presenter, sample, mt);
+
+            let (mut nat_sz, mut nat_ar) = (EvrSize::default(), EvrSize::default());
+            assert_eq!(get_native(vdc, &mut nat_sz, &mut nat_ar), S_OK);
+            assert_eq!(nat_sz, EvrSize { cx: 4, cy: 2 });
+            assert_eq!(nat_ar, EvrSize { cx: 2, cy: 1 });
+            let (mut min_sz, mut max_sz) = (EvrSize::default(), EvrSize::default());
+            assert_eq!(get_ideal(vdc, &mut min_sz, &mut max_sz), S_OK);
+            assert_eq!(min_sz, EvrSize { cx: 1, cy: 1 });
+            assert!(max_sz.cx >= 4 && max_sz.cy >= 2);
+
+            assert_eq!(get_img(vdc, &mut bih, &mut dib_ptr, &mut dib_sz, &mut ts), S_OK);
+            assert_eq!({ bih.bi_size }, 40);
+            assert_eq!({ bih.bi_width }, 4);
+            assert_eq!({ bih.bi_height }, 2);
+            assert_eq!({ bih.bi_bit_count }, 32);
+            assert_eq!(dib_sz, 32);
+            assert_eq!(ts, 123_456);
+            // Bottom-up DIB: first 16 bytes are row 1 (0x22), second 16 bytes are row 0 (0x11)
+            let dib_slice = std::slice::from_raw_parts(dib_ptr, 32);
+            assert!(dib_slice[0..16].iter().all(|&b| b == 0x22));
+            assert!(dib_slice[16..32].iter().all(|&b| b == 0x11));
+            CoTaskMemFree(dib_ptr as *mut c_void);
+
+            // 5. IMFVideoMixerControl2 via MR_VIDEO_MIXER_SERVICE
+            let mut mix_gs: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(mixer, &IID_IMFGetService, &mut mix_gs), S_OK);
+            let mut mctrl: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(
+                    mix_gs,
+                    3,
+                    (&MR_VIDEO_MIXER_SERVICE as *const Guid) as u64,
+                    (&IID_IMFVideoMixerControl2 as *const Guid) as u64,
+                    (&mut mctrl as *mut *mut c_void) as u64,
+                ),
+                S_OK
+            );
+            let set_z: unsafe extern "win64" fn(*mut c_void, u32, u32) -> HRESULT = vslot(mctrl, 3);
+            let get_z: unsafe extern "win64" fn(*mut c_void, u32, *mut u32) -> HRESULT = vslot(mctrl, 4);
+            let set_mp: unsafe extern "win64" fn(*mut c_void, u32) -> HRESULT = vslot(mctrl, 7);
+            let get_mp: unsafe extern "win64" fn(*mut c_void, *mut u32) -> HRESULT = vslot(mctrl, 8);
+            assert_eq!(set_z(mctrl, 0, 1), E_INVALIDARG); // reference stream 0 must stay zorder 0
+            assert_eq!(set_z(mctrl, 1, 2), S_OK);
+            let mut z = 0u32;
+            assert_eq!(get_z(mctrl, 1, &mut z), S_OK);
+            assert_eq!(z, 2);
+            assert_eq!(set_mp(mctrl, 0xFF), E_INVALIDARG);
+            assert_eq!(set_mp(mctrl, 0x10), S_OK);
+            let mut mp = 0u32;
+            assert_eq!(get_mp(mctrl, &mut mp), S_OK);
+            assert_eq!(mp, 0x10);
+
+            com_call_release(mctrl);
+            com_call_release(mix_gs);
+            com_call_release(sample);
+            com_call_release(mt);
+            com_call_release(vdc);
+            com_call_release(presenter);
+            com_call_release(mixer);
+        }
+    }
+
+    #[test]
+    fn evr_mixer_rejects_unconverted_output_types_and_invalidates_on_input_change() {
+        use crate::misc::mf::source_reader::{IID_IMFTransform, MftOutputDataBuffer};
+        use crate::misc::mfplat::format_helpers::{
+            MF_MEDIA_TYPE_VIDEO, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_VIDEO_FORMAT_NV12,
+            MF_VIDEO_FORMAT_RGB32,
+        };
+        use crate::misc::mfplat::{
+            MFCreateMediaType, MFCreateSample, MF_E_INVALIDMEDIATYPE, MF_MT_MAJOR_TYPE,
+            MF_MT_SUBTYPE,
+        };
+
+        unsafe {
+            let make_mt = |sub: &Guid, w: u32, h: u32, stride: u32| -> *mut c_void {
+                let mut mt: *mut c_void = std::ptr::null_mut();
+                assert_eq!(MFCreateMediaType(&mut mt), S_OK);
+                assert_eq!(
+                    com_call_slot(mt, 24, (&MF_MT_MAJOR_TYPE as *const Guid) as u64, (&MF_MEDIA_TYPE_VIDEO as *const Guid) as u64, 0),
+                    S_OK
+                );
+                assert_eq!(
+                    com_call_slot(mt, 24, (&MF_MT_SUBTYPE as *const Guid) as u64, (sub as *const Guid) as u64, 0),
+                    S_OK
+                );
+                let packed = ((w as u64) << 32) | (h as u64);
+                assert_eq!(com_call_slot(mt, 22, (&MF_MT_FRAME_SIZE as *const Guid) as u64, packed, 0), S_OK);
+                assert_eq!(com_call_slot(mt, 21, (&MF_MT_DEFAULT_STRIDE as *const Guid) as u64, stride as u64, 0), S_OK);
+                mt
+            };
+
+            let mut mixer: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                MFCreateVideoMixer(
+                    std::ptr::null_mut(),
+                    &IID_IDIRECT3DDEVICE9,
+                    &IID_IMFTransform,
+                    &mut mixer,
+                ),
+                S_OK
+            );
+            let nv12_640 = make_mt(&MF_VIDEO_FORMAT_NV12, 640, 480, 640);
+            let rgb32_640 = make_mt(&MF_VIDEO_FORMAT_RGB32, 640, 480, 2560);
+            let nv12_320 = make_mt(&MF_VIDEO_FORMAT_NV12, 320, 240, 320);
+            let nv12_640_bad_stride = make_mt(&MF_VIDEO_FORMAT_NV12, 640, 480, 768);
+
+            // SetOutputType before SetInputType must return MF_E_TRANSFORM_TYPE_NOT_SET.
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_640 as usize as u64, 0), MF_E_TRANSFORM_TYPE_NOT_SET);
+
+            // Configure NV12 640x480 input.
+            assert_eq!(com_call_slot(mixer, 15, 0, nv12_640 as usize as u64, 0), S_OK);
+
+            // Mismatched subtype (NV12 -> RGB32), frame size, and stride must all be rejected.
+            assert_eq!(
+                com_call_slot(mixer, 16, 0, rgb32_640 as usize as u64, MFT_SET_TYPE_TEST_ONLY as u64),
+                MF_E_INVALIDMEDIATYPE
+            );
+            assert_eq!(com_call_slot(mixer, 16, 0, rgb32_640 as usize as u64, 0), MF_E_INVALIDMEDIATYPE);
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_320 as usize as u64, 0), MF_E_INVALIDMEDIATYPE);
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_640_bad_stride as usize as u64, 0), MF_E_INVALIDMEDIATYPE);
+
+            // ProcessOutput without an accepted output type must return MF_E_TRANSFORM_TYPE_NOT_SET.
+            let mut sample: *mut c_void = std::ptr::null_mut();
+            assert_eq!(MFCreateSample(&mut sample), S_OK);
+            assert_eq!(com_call_slot(mixer, 24, 0, sample as usize as u64, 0), S_OK);
+            let mut out_buf = MftOutputDataBuffer {
+                dw_stream_id: 0,
+                _pad0: 0,
+                p_sample: std::ptr::null_mut(),
+                dw_status: 0,
+                _pad1: 0,
+                p_events: std::ptr::null_mut(),
+            };
+            let mut status = 0u32;
+            let hr_unconfigured = crate::com::com_call_slot_raw(
+                mixer,
+                25,
+                &[0, 1, (&mut out_buf as *mut _ as usize) as u64, (&mut status as *mut u32 as usize) as u64],
+            )
+            .unwrap() as u32 as HRESULT;
+            assert_eq!(hr_unconfigured, MF_E_TRANSFORM_TYPE_NOT_SET);
+
+            // Matching NV12 640x480 output succeeds and produces the queued sample.
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_640 as usize as u64, MFT_SET_TYPE_TEST_ONLY as u64), S_OK);
+            assert_eq!(com_call_slot(mixer, 16, 0, nv12_640 as usize as u64, 0), S_OK);
+            let hr_ok = crate::com::com_call_slot_raw(
+                mixer,
+                25,
+                &[0, 1, (&mut out_buf as *mut _ as usize) as u64, (&mut status as *mut u32 as usize) as u64],
+            )
+            .unwrap() as u32 as HRESULT;
+            assert_eq!(hr_ok, S_OK);
+            assert_eq!(out_buf.p_sample, sample);
+            com_call_release(out_buf.p_sample);
+
+            // Switching input to RGB32 invalidates the previous NV12 output type.
+            assert_eq!(com_call_slot(mixer, 15, 0, rgb32_640 as usize as u64, 0), S_OK);
+            let mut cur_out: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_slot(mixer, 18, 0, (&mut cur_out as *mut *mut c_void) as u64, 0),
+                MF_E_TRANSFORM_TYPE_NOT_SET
+            );
+            assert_eq!(com_call_slot(mixer, 16, 0, rgb32_640 as usize as u64, 0), S_OK);
+
+            com_call_release(sample);
+            com_call_release(nv12_640_bad_stride);
+            com_call_release(nv12_320);
+            com_call_release(rgb32_640);
+            com_call_release(nv12_640);
+            com_call_release(mixer);
         }
     }
 }

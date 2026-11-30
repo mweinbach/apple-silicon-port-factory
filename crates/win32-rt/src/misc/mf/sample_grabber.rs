@@ -1068,13 +1068,20 @@ unsafe extern "win64" fn stream_process_sample(this: usize, p_sample: *mut c_voi
 
 unsafe extern "win64" fn stream_place_marker(
     this: usize,
-    _marker_type: u32,
+    marker_type: u32,
     _pv_marker: *const u8,
     pv_context: *const u8,
 ) -> HRESULT {
     let Some(s) = stream_ref(this) else {
         return E_INVALIDARG;
     };
+    if s.shared.state.lock().unwrap_or_else(|e| e.into_inner()).shutdown {
+        return MF_E_SHUTDOWN;
+    }
+    // MFSTREAMSINK_MARKER_TYPE valid range is 0..=3 (Default, EndOfSegment, Tick, Event).
+    if marker_type > 3 {
+        return E_INVALIDARG;
+    }
     let mut copied_pv = [0u8; 24];
     let has_context = if !pv_context.is_null() {
         let chr = PropVariantCopy(copied_pv.as_mut_ptr(), pv_context);

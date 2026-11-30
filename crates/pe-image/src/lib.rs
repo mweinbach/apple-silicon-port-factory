@@ -57,7 +57,10 @@ pub mod consts {
     pub const IMAGE_SCN_MEM_WRITE: u32 = 0x8000_0000;
 
     pub const IMAGE_REL_BASED_ABSOLUTE: u8 = 0;
+    pub const IMAGE_REL_BASED_HIGH: u8 = 1;
+    pub const IMAGE_REL_BASED_LOW: u8 = 2;
     pub const IMAGE_REL_BASED_HIGHLOW: u8 = 3;
+    pub const IMAGE_REL_BASED_HIGHADJ: u8 = 4;
     pub const IMAGE_REL_BASED_DIR64: u8 = 10;
 
     pub const DLL_PROCESS_DETACH: u32 = 0;
@@ -274,10 +277,13 @@ pub struct RuntimeFunction {
     pub unwind_rva: u32,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BaseReloc {
     pub rva: u32,
     pub kind: u8,
+    /// Signed 16-bit low-word adjustment carried by the companion slot of
+    /// `IMAGE_REL_BASED_HIGHADJ` (always 0 for other relocation types).
+    pub addend: i16,
 }
 
 /// Subset of `IMAGE_LOAD_CONFIG_DIRECTORY64` the loader cares about.
@@ -607,12 +613,12 @@ impl<'a> Pe<'a> {
                 let s = self
                     .sections
                     .iter()
-                    .find(|s| rva >= s.rva && rva < s.rva + s.raw_size.max(s.virtual_size))?;
+                    .find(|s| rva >= s.rva && rva < s.rva.saturating_add(s.raw_size.max(s.virtual_size)))?;
                 let delta = rva - s.rva;
                 if delta >= s.raw_size {
                     return None; // in the zero-filled tail; not backed by file data
                 }
-                Some(s.raw_offset as usize + delta as usize)
+                (s.raw_offset as usize).checked_add(delta as usize)
             }
         }
     }
@@ -622,8 +628,8 @@ impl<'a> Pe<'a> {
         let o = self
             .rva_to_offset(rva)
             .ok_or_else(|| anyhow!("rva 0x{rva:x} not backed by file data"))?;
-        self.data
-            .get(o..o + len)
+        o.checked_add(len)
+            .and_then(|end| self.data.get(o..end))
             .ok_or_else(|| anyhow!("rva 0x{rva:x}+0x{len:x} out of bounds"))
     }
 
@@ -656,7 +662,7 @@ impl<'a> Pe<'a> {
 
     // ---------------------------------------------------------------- relocs
 
-    /// All base relocations (IMAGE_REL_BASED_ABSOLUTE padding entries skipped).
+    /// All base relocations (`IMAGE_REL_BASED_ABSOLUTE` padding entries skipped).
     pub fn relocations(&self) -> Result<Vec<BaseReloc>> {
         let dir = self.headers.dir(IMAGE_DIRECTORY_ENTRY_BASERELOC);
         let mut out = Vec::new();
@@ -664,22 +670,43 @@ impl<'a> Pe<'a> {
             return Ok(out);
         }
         let mut pos = 0u32;
-        while pos + 8 <= dir.size {
-            let page = self.u32_at(dir.rva + pos)?;
-            let block = self.u32_at(dir.rva + pos + 4)?;
-            if block < 8 {
+        while let Some(hdr_end) = pos.checked_add(8) {
+            if hdr_end > dir.size {
+                break;
+            }
+            let block_rva = dir
+                .rva
+                .checked_add(pos)
+                .ok_or_else(|| anyhow!("base relocation block RVA overflow at +0x{pos:x}"))?;
+            let page = self.u32_at(block_rva)?;
+            let block = self.u32_at(block_rva + 4)?;
+            let avail = dir.size - pos;
+            if block < 8 || block > avail {
                 break;
             }
             let n = (block - 8) / 2;
-            for i in 0..n {
-                let e = self.u16_at(dir.rva + pos + 8 + i * 2)?;
+            let mut i = 0u32;
+            while i < n {
+                let e = self.u16_at(block_rva + 8 + i * 2)?;
+                i += 1;
                 let kind = (e >> 12) as u8;
                 if kind == IMAGE_REL_BASED_ABSOLUTE {
                     continue;
                 }
+                let addend = if kind == IMAGE_REL_BASED_HIGHADJ {
+                    if i >= n {
+                        bail!("truncated IMAGE_REL_BASED_HIGHADJ entry at reloc +0x{pos:x}");
+                    }
+                    let extra = self.u16_at(block_rva + 8 + i * 2)?;
+                    i += 1;
+                    extra as i16
+                } else {
+                    0
+                };
                 out.push(BaseReloc {
-                    rva: page + (e & 0xfff) as u32,
+                    rva: page.wrapping_add((e & 0xfff) as u32),
                     kind,
+                    addend,
                 });
             }
             pos += block;
@@ -798,11 +825,11 @@ impl<'a> Pe<'a> {
         let funcs = self.u32_at(d + 28)?;
         let names = self.u32_at(d + 32)?;
         let ords = self.u32_at(d + 36)?;
-        let mut names_by_index: HashMap<u32, String> = HashMap::new();
+        let mut names_by_index: HashMap<u32, Vec<String>> = HashMap::new();
         for i in 0..n_names {
             let name = self.cstr_at(self.u32_at(names + i * 4)?)?;
             let idx = self.u16_at(ords + i * 2)? as u32;
-            names_by_index.insert(idx, name);
+            names_by_index.entry(idx).or_default().push(name);
         }
         for i in 0..n_funcs {
             let rva = self.u32_at(funcs + i * 4)?;
@@ -814,14 +841,15 @@ impl<'a> Pe<'a> {
             } else {
                 ExportTarget::Rva(rva)
             };
+            let aliases = names_by_index.remove(&i).unwrap_or_default();
             let e = Export {
                 ordinal: ex.ordinal_base + i,
-                name: names_by_index.remove(&i),
+                name: aliases.first().cloned(),
                 target,
             };
             let idx = ex.entries.len();
-            if let Some(n) = &e.name {
-                ex.by_name.insert(n.clone(), idx);
+            for n in aliases {
+                ex.by_name.insert(n, idx);
             }
             ex.by_ordinal.insert(e.ordinal, idx);
             ex.entries.push(e);
@@ -1412,18 +1440,59 @@ pub fn apply_relocations(image: &mut [u8], relocs: &[BaseReloc], delta: i64) -> 
     for r in relocs {
         let o = r.rva as usize;
         match r.kind {
-            IMAGE_REL_BASED_DIR64 => {
+            IMAGE_REL_BASED_ABSOLUTE => continue,
+            IMAGE_REL_BASED_HIGH => {
+                let end = o
+                    .checked_add(2)
+                    .ok_or_else(|| anyhow!("HIGH reloc RVA overflow at 0x{o:x}"))?;
                 let b = image
-                    .get_mut(o..o + 8)
-                    .ok_or_else(|| anyhow!("DIR64 reloc out of bounds at 0x{o:x}"))?;
-                let v = u64::from_le_bytes(b.try_into().unwrap()).wrapping_add(delta as u64);
+                    .get_mut(o..end)
+                    .ok_or_else(|| anyhow!("HIGH reloc out of bounds at 0x{o:x}"))?;
+                let v = u16::from_le_bytes([b[0], b[1]]).wrapping_add(((delta as u32) >> 16) as u16);
+                b.copy_from_slice(&v.to_le_bytes());
+            }
+            IMAGE_REL_BASED_LOW => {
+                let end = o
+                    .checked_add(2)
+                    .ok_or_else(|| anyhow!("LOW reloc RVA overflow at 0x{o:x}"))?;
+                let b = image
+                    .get_mut(o..end)
+                    .ok_or_else(|| anyhow!("LOW reloc out of bounds at 0x{o:x}"))?;
+                let v = u16::from_le_bytes([b[0], b[1]]).wrapping_add(delta as u16);
                 b.copy_from_slice(&v.to_le_bytes());
             }
             IMAGE_REL_BASED_HIGHLOW => {
+                let end = o
+                    .checked_add(4)
+                    .ok_or_else(|| anyhow!("HIGHLOW reloc RVA overflow at 0x{o:x}"))?;
                 let b = image
-                    .get_mut(o..o + 4)
+                    .get_mut(o..end)
                     .ok_or_else(|| anyhow!("HIGHLOW reloc out of bounds at 0x{o:x}"))?;
                 let v = u32::from_le_bytes(b.try_into().unwrap()).wrapping_add(delta as u32);
+                b.copy_from_slice(&v.to_le_bytes());
+            }
+            IMAGE_REL_BASED_HIGHADJ => {
+                let end = o
+                    .checked_add(2)
+                    .ok_or_else(|| anyhow!("HIGHADJ reloc RVA overflow at 0x{o:x}"))?;
+                let b = image
+                    .get_mut(o..end)
+                    .ok_or_else(|| anyhow!("HIGHADJ reloc out of bounds at 0x{o:x}"))?;
+                let hi = u16::from_le_bytes([b[0], b[1]]);
+                let adjusted = ((hi as u32) << 16)
+                    .wrapping_add(r.addend as i32 as u32)
+                    .wrapping_add(delta as u32)
+                    .wrapping_add(0x8000);
+                b.copy_from_slice(&((adjusted >> 16) as u16).to_le_bytes());
+            }
+            IMAGE_REL_BASED_DIR64 => {
+                let end = o
+                    .checked_add(8)
+                    .ok_or_else(|| anyhow!("DIR64 reloc RVA overflow at 0x{o:x}"))?;
+                let b = image
+                    .get_mut(o..end)
+                    .ok_or_else(|| anyhow!("DIR64 reloc out of bounds at 0x{o:x}"))?;
+                let v = u64::from_le_bytes(b.try_into().unwrap()).wrapping_add(delta as u64);
                 b.copy_from_slice(&v.to_le_bytes());
             }
             k => bail!("unsupported base relocation type {k} at rva 0x{o:x}"),
@@ -1784,5 +1853,173 @@ mod tests {
             assert_eq!(probe_pe_arch_file(&p).unwrap(), expected, "{name}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn build_two_section_pe64(
+        image_base: u64,
+        dir_idx: usize,
+        dir_rva: u32,
+        dir_size: u32,
+    ) -> Vec<u8> {
+        let mut img = vec![0u8; 0x3000];
+        let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        w16(&mut img, 0, 0x5A4D);
+        w32(&mut img, 0x3C, 0x80);
+        w32(&mut img, 0x80, 0x0000_4550);
+        w16(&mut img, 0x84, IMAGE_FILE_MACHINE_AMD64);
+        w16(&mut img, 0x86, 2);
+        w16(&mut img, 0x94, 0xF0);
+        w16(&mut img, 0x96, 0x2022);
+        let opt = 0x98;
+        w16(&mut img, opt, IMAGE_NT_OPTIONAL_HDR64_MAGIC);
+        w32(&mut img, opt + 16, 0x1000);
+        w64(&mut img, opt + 24, image_base);
+        w32(&mut img, opt + 32, 0x1000);
+        w32(&mut img, opt + 36, 0x200);
+        w32(&mut img, opt + 56, 0x3000);
+        w32(&mut img, opt + 60, 0x400);
+        w32(&mut img, opt + 108, 16);
+        w32(&mut img, opt + 112 + dir_idx * 8, dir_rva);
+        w32(&mut img, opt + 112 + dir_idx * 8 + 4, dir_size);
+
+        let sec0 = opt + 0xF0;
+        img[sec0..sec0 + 5].copy_from_slice(b".data");
+        w32(&mut img, sec0 + 8, 0x1000);
+        w32(&mut img, sec0 + 12, 0x1000);
+        w32(&mut img, sec0 + 16, 0x1000);
+        w32(&mut img, sec0 + 20, 0x1000);
+        w32(&mut img, sec0 + 36, IMAGE_SCN_MEM_READ | IMAGE_SCN_MEM_WRITE);
+
+        let sec1 = sec0 + 40;
+        img[sec1..sec1 + 6].copy_from_slice(b".rdata");
+        w32(&mut img, sec1 + 8, 0x1000);
+        w32(&mut img, sec1 + 12, 0x2000);
+        w32(&mut img, sec1 + 16, 0x1000);
+        w32(&mut img, sec1 + 20, 0x2000);
+        w32(&mut img, sec1 + 36, IMAGE_SCN_MEM_READ);
+        img
+    }
+
+    #[test]
+    fn relocations_high_low_highadj_dir64_and_bounds_clamping() {
+        let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+        // Block 0 (24 bytes): HIGH @ +0x00, LOW @ +0x04, HIGHADJ @ +0x08 (addend -0x7000 = 0x9000),
+        // DIR64 @ +0x10, HIGHLOW @ +0x18, ABSOLUTE pad, followed by a corrupt trailing block whose
+        // SizeOfBlock exceeds remaining dir.size (must stop cleanly without reading past dir.size).
+        let block0_size = 8 + 7 * 2; // 22 bytes
+        let corrupt_hdr_size = 8;
+        let dir_size = block0_size + corrupt_hdr_size;
+        let mut img = build_two_section_pe64(
+            0x1_0000_0000,
+            IMAGE_DIRECTORY_ENTRY_BASERELOC,
+            0x2000,
+            dir_size,
+        );
+
+        // Initial values in `.data` (RVA 0x1000)
+        w16(&mut img, 0x1000, 0x1234); // HIGH target
+        w16(&mut img, 0x1004, 0x5678); // LOW target
+        w16(&mut img, 0x1008, 0x1001); // HIGHADJ target (original addr = (0x1001<<16) + (-0x7000) = 0x1000_9000)
+        w64(&mut img, 0x1010, 0x1_0000_2222); // DIR64 target
+        w32(&mut img, 0x1018, 0x0001_0000); // HIGHLOW target
+
+        // Block 0 @ RVA 0x2000
+        let b0 = 0x2000usize;
+        w32(&mut img, b0, 0x1000);
+        w32(&mut img, b0 + 4, block0_size);
+        w16(&mut img, b0 + 8, ((IMAGE_REL_BASED_HIGH as u16) << 12) | 0x000);
+        w16(&mut img, b0 + 10, ((IMAGE_REL_BASED_LOW as u16) << 12) | 0x004);
+        w16(&mut img, b0 + 12, ((IMAGE_REL_BASED_HIGHADJ as u16) << 12) | 0x008);
+        w16(&mut img, b0 + 14, (-0x7000i16) as u16); // companion slot consumed by HIGHADJ
+        w16(&mut img, b0 + 16, ((IMAGE_REL_BASED_DIR64 as u16) << 12) | 0x010);
+        w16(&mut img, b0 + 18, ((IMAGE_REL_BASED_HIGHLOW as u16) << 12) | 0x018);
+        w16(&mut img, b0 + 20, (IMAGE_REL_BASED_ABSOLUTE as u16) << 12);
+
+        // Trailing block with oversized SizeOfBlock (0x80 > remaining 8 bytes)
+        let b1 = b0 + block0_size as usize;
+        w32(&mut img, b1, 0x1000);
+        w32(&mut img, b1 + 4, 0x80);
+        // Put invalid relocation type past dir.size; clamping must prevent reading it.
+        w16(&mut img, b1 + 8, (15u16 << 12) | 0x020);
+
+        let pe = Pe::parse_mapped(&img).unwrap();
+        let relocs = pe.relocations().unwrap();
+        assert_eq!(
+            relocs,
+            vec![
+                BaseReloc { rva: 0x1000, kind: IMAGE_REL_BASED_HIGH, addend: 0 },
+                BaseReloc { rva: 0x1004, kind: IMAGE_REL_BASED_LOW, addend: 0 },
+                BaseReloc { rva: 0x1008, kind: IMAGE_REL_BASED_HIGHADJ, addend: -0x7000 },
+                BaseReloc { rva: 0x1010, kind: IMAGE_REL_BASED_DIR64, addend: 0 },
+                BaseReloc { rva: 0x1018, kind: IMAGE_REL_BASED_HIGHLOW, addend: 0 },
+            ]
+        );
+
+        let delta: i64 = 0x0002_1000;
+        let applied = apply_relocations(&mut img, &relocs, delta).unwrap();
+        assert_eq!(applied, 5);
+        assert_eq!(u16::from_le_bytes(img[0x1000..0x1002].try_into().unwrap()), 0x1236);
+        assert_eq!(u16::from_le_bytes(img[0x1004..0x1006].try_into().unwrap()), 0x6678);
+        // (0x1000_9000 + 0x2_1000 = 0x1002_A000) -> signed low -0x6000 needs hi = 0x1003
+        assert_eq!(u16::from_le_bytes(img[0x1008..0x100A].try_into().unwrap()), 0x1003);
+        assert_eq!(u64::from_le_bytes(img[0x1010..0x1018].try_into().unwrap()), 0x1_0002_3222);
+        assert_eq!(u32::from_le_bytes(img[0x1018..0x101C].try_into().unwrap()), 0x0003_1000);
+
+        // Truncated HIGHADJ (missing its companion u16 slot) must return an error.
+        let mut trunc = build_two_section_pe64(
+            0x1_0000_0000,
+            IMAGE_DIRECTORY_ENTRY_BASERELOC,
+            0x2000,
+            10,
+        );
+        w32(&mut trunc, 0x2000, 0x1000);
+        w32(&mut trunc, 0x2004, 10);
+        w16(&mut trunc, 0x2008, ((IMAGE_REL_BASED_HIGHADJ as u16) << 12) | 0x008);
+        assert!(Pe::parse_mapped(&trunc).unwrap().relocations().is_err());
+    }
+
+    #[test]
+    fn exports_preserve_multiple_aliased_names_for_same_ordinal() {
+        let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+
+        let mut img = build_two_section_pe64(
+            0x1_8000_0000,
+            IMAGE_DIRECTORY_ENTRY_EXPORT,
+            0x2000,
+            0x100,
+        );
+        let d = 0x2000usize;
+        w32(&mut img, d + 12, 0x2060); // dll name
+        w32(&mut img, d + 16, 1); // ordinal base
+        w32(&mut img, d + 20, 1); // NumberOfFunctions = 1
+        w32(&mut img, d + 24, 2); // NumberOfNames = 2 (two aliases -> ordinal index 0)
+        w32(&mut img, d + 28, 0x2030); // AddressOfFunctions
+        w32(&mut img, d + 32, 0x2040); // AddressOfNames
+        w32(&mut img, d + 36, 0x2050); // AddressOfNameOrdinals
+
+        w32(&mut img, 0x2030, 0x1040);
+        w32(&mut img, 0x2040, 0x2070); // "AliasA"
+        w32(&mut img, 0x2044, 0x2080); // "AliasB"
+        w16(&mut img, 0x2050, 0);
+        w16(&mut img, 0x2052, 0);
+        img[0x2060..0x2069].copy_from_slice(b"test.dll\0");
+        img[0x2070..0x2077].copy_from_slice(b"AliasA\0");
+        img[0x2080..0x2087].copy_from_slice(b"AliasB\0");
+
+        let ex = Pe::parse_mapped(&img).unwrap().exports().unwrap();
+        assert_eq!(ex.entries.len(), 1);
+        let a = ex.by_name("AliasA").expect("first alias must resolve");
+        let b = ex.by_name("AliasB").expect("second alias must resolve");
+        assert_eq!(a.ordinal, 1);
+        assert_eq!(b.ordinal, 1);
+        assert_eq!(a.target, ExportTarget::Rva(0x1040));
+        assert_eq!(b.target, ExportTarget::Rva(0x1040));
     }
 }

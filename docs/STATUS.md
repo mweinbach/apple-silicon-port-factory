@@ -15,8 +15,8 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 4671 exports across 98 DLLs (4660 real, 7 partial, 3 stub, 1 failing).
-- Stub inventory — 21 sites across 6 DLLs.
+- Win32 — 19675 exports across 526 DLLs (19675 real, 0 partial, 0 stub, 0 failing).
+- Stub inventory — 0 sites across 0 DLLs.
 - A64 emitter — 1162 test words checked against 4743 encoding forms.
 
 <!-- /opsdb:catalog -->

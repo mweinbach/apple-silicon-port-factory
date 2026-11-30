@@ -586,7 +586,11 @@ pub unsafe extern "win64" fn GetAsyncKeyState(vk: i32) -> i16 {
 }
 
 pub unsafe extern "win64" fn MapVirtualKeyA(code: u32, ty: u32) -> u32 {
-    keymap::map_virtual_key(code, ty)
+    keymap::map_virtual_key_ansi(code, ty)
+}
+
+pub unsafe extern "win64" fn MapVirtualKeyExA(code: u32, ty: u32, _hkl: usize) -> u32 {
+    keymap::map_virtual_key_ansi(code, ty)
 }
 
 pub unsafe extern "win64" fn MapVirtualKeyW(code: u32, ty: u32) -> u32 {
@@ -744,27 +748,22 @@ pub unsafe extern "win64" fn UnloadKeyboardLayout(_hkl: usize) -> BOOL {
 }
 
 pub unsafe extern "win64" fn VkKeyScanW(ch: u16) -> i16 {
-    let c = ch as u8;
-    match c {
-        b'a'..=b'z' => (c - b'a' + b'A') as i16,
-        b'A'..=b'Z' => (c as i16) | 0x0100,
-        b'0'..=b'9' | b' ' | b'\r' | b'\t' | b'\x08' => c as i16,
-        _ => -1,
-    }
+    keymap::vk_key_scan(ch)
 }
 
 pub unsafe extern "win64" fn VkKeyScanExW(ch: u16, _hkl: usize) -> i16 {
-    VkKeyScanW(ch)
+    keymap::vk_key_scan(ch)
 }
 
 pub unsafe extern "win64" fn VkKeyScanA(ch: u8) -> i16 {
-    VkKeyScanW(ch as u16)
+    keymap::vk_key_scan(keymap::cp1252_to_wch(ch))
 }
 
 pub unsafe extern "win64" fn VkKeyScanExA(ch: u8, _hkl: usize) -> i16 {
-    VkKeyScanW(ch as u16)
+    keymap::vk_key_scan(keymap::cp1252_to_wch(ch))
 }
 
+// Based on Wine 11.23 dlls/win32u/input.c `key_names` / `key_names_ext` (LGPL-2.1-or-later).
 fn key_name_us(scan: u32, ext: bool, dont_care: bool) -> Option<&'static str> {
     match (scan, ext) {
         (0x01, false) => Some("Esc"),
@@ -820,24 +819,27 @@ fn key_name_us(scan: u32, ext: bool, dont_care: bool) -> Option<&'static str> {
         (0x52, true) => Some("Insert"),
         (0x53, false) => Some("Num Del"),
         (0x53, true) => Some("Delete"),
+        (0x54, false) => Some("Sys Req"),
+        (0x54, true) => Some("<00>"),
+        (0x56, true) => Some("Help"),
         (0x57, false) => Some("F11"),
         (0x58, false) => Some("F12"),
         (0x59, false) => Some("Num ="),
         (0x5B, true) => Some("Left Windows"),
         (0x5C, true) => Some("Right Windows"),
         (0x5D, true) => Some("Application"),
-        (0x64, false) => Some("F13"),
-        (0x65, false) => Some("F14"),
-        (0x66, false) => Some("F15"),
-        (0x67, false) => Some("F16"),
-        (0x68, false) => Some("F17"),
-        (0x69, false) => Some("F18"),
-        (0x6A, false) => Some("F19"),
-        (0x6B, false) => Some("F20"),
-        (0x6C, false) => Some("F21"),
-        (0x6D, false) => Some("F22"),
-        (0x6E, false) => Some("F23"),
-        (0x6F, false) => Some("F24"),
+        (0x64 | 0x7C, false) => Some("F13"),
+        (0x65 | 0x7D, false) => Some("F14"),
+        (0x66 | 0x7E, false) => Some("F15"),
+        (0x67 | 0x7F, false) => Some("F16"),
+        (0x68 | 0x80, false) => Some("F17"),
+        (0x69 | 0x81, false) => Some("F18"),
+        (0x6A | 0x82, false) => Some("F19"),
+        (0x6B | 0x83, false) => Some("F20"),
+        (0x6C | 0x84, false) => Some("F21"),
+        (0x6D | 0x85, false) => Some("F22"),
+        (0x6E | 0x86, false) => Some("F23"),
+        (0x6F | 0x87, false) => Some("F24"),
         _ => None,
     }
 }
@@ -849,13 +851,19 @@ pub unsafe extern "win64" fn GetKeyNameTextA(lparam: i32, buf: *mut u8, cap: i32
     let mut w = [0u16; 64];
     let n = GetKeyNameTextW(lparam, w.as_mut_ptr(), w.len() as i32);
     if n <= 0 {
+        buf.write_unaligned(0);
         return 0;
     }
-    let s = String::from_utf16_lossy(&w[..n as usize]);
-    let truncated = s.len() >= cap as usize;
-    crate::strings::write_ansi_buf(&s, buf, cap as usize);
+    let mut out_len = 0usize;
+    let max_chars = (cap as usize).saturating_sub(1);
+    let truncated = (n as usize) > max_chars;
+    for &u in &w[..(n as usize).min(max_chars)] {
+        buf.add(out_len).write_unaligned(keymap::wch_to_cp1252(u));
+        out_len += 1;
+    }
+    buf.add(out_len).write_unaligned(0);
     set_error(if truncated { e::INSUFFICIENT_BUFFER } else { 0 });
-    s.len().min((cap as usize).saturating_sub(1)) as i32
+    out_len as i32
 }
 
 pub unsafe extern "win64" fn GetKeyNameTextW(lparam: i32, buf: *mut u16, cap: i32) -> i32 {
@@ -866,6 +874,7 @@ pub unsafe extern "win64" fn GetKeyNameTextW(lparam: i32, buf: *mut u16, cap: i3
     let ext = (lparam >> 24) & 1 != 0;
     let dont_care = (lparam >> 25) & 1 != 0;
     if scan == 0 {
+        buf.write_unaligned(0);
         set_error(0);
         return 0;
     }
@@ -874,19 +883,20 @@ pub unsafe extern "win64" fn GetKeyNameTextW(lparam: i32, buf: *mut u16, cap: i3
         special
     } else {
         let vk = keymap::map_virtual_key(if ext { 0xE000 | scan } else { scan }, MAPVK_VSC_TO_VK_EX);
-        match keymap::us_char(vk, false, true) {
-            Some(c) if c > 0x20 => {
-                owned = String::from_utf16_lossy(&[c]);
-                &owned
-            }
-            _ if vk != 0 => {
-                owned = format!("VK_{vk:02X}");
-                &owned
-            }
-            _ => {
-                set_error(0);
-                return 0;
-            }
+        let mapped_ch = (keymap::map_virtual_key(vk, MAPVK_VK_TO_CHAR) & 0xFFFF) as u16;
+        if mapped_ch > 0x20 {
+            owned = String::from_utf16_lossy(&[mapped_ch]);
+            &owned
+        } else if let Some(c) = keymap::us_char(vk, false, true).filter(|&c| c > 0x20) {
+            owned = String::from_utf16_lossy(&[c]);
+            &owned
+        } else if vk != 0 {
+            owned = format!("VK_{vk:02X}");
+            &owned
+        } else {
+            buf.write_unaligned(0);
+            set_error(0);
+            return 0;
         }
     };
     let truncated = name.encode_utf16().count() >= cap as usize;
@@ -2133,20 +2143,26 @@ pub unsafe extern "win64" fn RegisterRawInputDevices(devs: *const RAWINPUTDEVICE
     TRUE
 }
 
+// Based on Wine 11.23 dlls/win32u/rawinput.c `NtUserGetRegisteredRawInputDevices` (LGPL-2.1-or-later).
 pub unsafe extern "win64" fn GetRegisteredRawInputDevices(out: *mut RAWINPUTDEVICE, n: *mut u32, size: u32) -> u32 {
     if n.is_null() || size as usize != std::mem::size_of::<RAWINPUTDEVICE>() {
         set_error(e::INVALID_PARAMETER);
         return u32::MAX;
     }
-    let regs = RAW_REGS.lock().unwrap();
     let cap = std::ptr::read_unaligned(n) as usize;
-    if out.is_null() || cap < regs.len() {
-        std::ptr::write_unaligned(n, regs.len() as u32);
-        if !out.is_null() {
-            set_error(e::INSUFFICIENT_BUFFER);
-            return u32::MAX;
-        }
+    if !out.is_null() && cap == 0 {
+        set_error(e::INVALID_PARAMETER);
+        return u32::MAX;
+    }
+    let regs = RAW_REGS.lock().unwrap();
+    let count = regs.len();
+    std::ptr::write_unaligned(n, count as u32);
+    if out.is_null() {
         return 0;
+    }
+    if cap < count {
+        set_error(e::INSUFFICIENT_BUFFER);
+        return u32::MAX;
     }
     for (i, r) in regs.iter().enumerate() {
         std::ptr::write_unaligned(
@@ -2154,7 +2170,7 @@ pub unsafe extern "win64" fn GetRegisteredRawInputDevices(out: *mut RAWINPUTDEVI
             RAWINPUTDEVICE { usage_page: r.page, usage: r.usage, flags: r.flags, target: r.target },
         );
     }
-    regs.len() as u32
+    count as u32
 }
 
 pub unsafe extern "win64" fn GetRawInputData(h: usize, cmd: u32, data: *mut u8, size: *mut u32, header_size: u32) -> u32 {
@@ -2168,10 +2184,10 @@ pub unsafe extern "win64" fn GetRawInputData(h: usize, cmd: u32, data: *mut u8, 
     };
     let need = if cmd == RID_HEADER { HEADER_SIZE } else { rec.len() };
     if data.is_null() {
-        *size = need as u32;
+        std::ptr::write_unaligned(size, need as u32);
         return 0;
     }
-    if (*size as usize) < need {
+    if (std::ptr::read_unaligned(size) as usize) < need {
         set_error(e::INSUFFICIENT_BUFFER);
         return u32::MAX;
     }
@@ -2221,11 +2237,17 @@ pub unsafe extern "win64" fn GetRawInputDeviceList(
     devs.len() as u32
 }
 
+// Based on Wine 11.23 dlls/win32u/rawinput.c `NtUserGetRawInputDeviceInfo`
+// and dlls/user32/input.c `GetRawInputDeviceInfoA` (LGPL-2.1-or-later).
 unsafe fn raw_device_info_impl(h_device: usize, cmd: u32, data: *mut u8, pcb_size: *mut u32, wide: bool) -> u32 {
     const RIDI_PREPARSEDDATA: u32 = 0x2000_0005;
     const RIDI_DEVICENAME: u32 = 0x2000_0007;
     const RIDI_DEVICEINFO: u32 = 0x2000_000B;
     if pcb_size.is_null() {
+        set_error(e::NOACCESS);
+        return u32::MAX;
+    }
+    if cmd != RIDI_PREPARSEDDATA && cmd != RIDI_DEVICENAME && cmd != RIDI_DEVICEINFO {
         set_error(e::INVALID_PARAMETER);
         return u32::MAX;
     }
@@ -2240,6 +2262,7 @@ unsafe fn raw_device_info_impl(h_device: usize, cmd: u32, data: *mut u8, pcb_siz
         set_error(crate::types::err::ERROR_INVALID_HANDLE);
         return u32::MAX;
     }
+    let cap = std::ptr::read_unaligned(pcb_size) as usize;
     match cmd {
         RIDI_DEVICENAME => {
             let name: &str = if is_mouse {
@@ -2250,13 +2273,11 @@ unsafe fn raw_device_info_impl(h_device: usize, cmd: u32, data: *mut u8, pcb_siz
                 hid_dev.as_ref().unwrap().path.as_str()
             };
             let need = if wide { name.encode_utf16().count() + 1 } else { name.len() + 1 };
-            let cap = std::ptr::read_unaligned(pcb_size) as usize;
+            std::ptr::write_unaligned(pcb_size, need as u32);
             if data.is_null() {
-                std::ptr::write_unaligned(pcb_size, need as u32);
                 return 0;
             }
             if cap < need {
-                std::ptr::write_unaligned(pcb_size, need as u32);
                 set_error(e::INSUFFICIENT_BUFFER);
                 return u32::MAX;
             }
@@ -2270,13 +2291,11 @@ unsafe fn raw_device_info_impl(h_device: usize, cmd: u32, data: *mut u8, pcb_siz
         RIDI_DEVICEINFO => {
             // sizeof(RID_DEVICE_INFO) == 32
             const SIZE: usize = 32;
-            let cap = std::ptr::read_unaligned(pcb_size) as usize;
+            std::ptr::write_unaligned(pcb_size, SIZE as u32);
             if data.is_null() {
-                std::ptr::write_unaligned(pcb_size, SIZE as u32);
                 return 0;
             }
             if cap < SIZE {
-                std::ptr::write_unaligned(pcb_size, SIZE as u32);
                 set_error(e::INSUFFICIENT_BUFFER);
                 return u32::MAX;
             }
@@ -2310,13 +2329,11 @@ unsafe fn raw_device_info_impl(h_device: usize, cmd: u32, data: *mut u8, pcb_siz
             if let Some(dev) = hid_dev.as_ref() {
                 let blob = crate::misc::hid::raw_preparsed_bytes(dev);
                 let need = blob.len();
-                let cap = std::ptr::read_unaligned(pcb_size) as usize;
+                std::ptr::write_unaligned(pcb_size, need as u32);
                 if data.is_null() {
-                    std::ptr::write_unaligned(pcb_size, need as u32);
                     return 0;
                 }
                 if cap < need {
-                    std::ptr::write_unaligned(pcb_size, need as u32);
                     set_error(e::INSUFFICIENT_BUFFER);
                     return u32::MAX;
                 }
@@ -2327,10 +2344,7 @@ unsafe fn raw_device_info_impl(h_device: usize, cmd: u32, data: *mut u8, pcb_siz
                 0
             }
         }
-        _ => {
-            set_error(e::INVALID_PARAMETER);
-            u32::MAX
-        }
+        _ => unreachable!(),
     }
 }
 
@@ -2363,8 +2377,8 @@ pub unsafe extern "win64" fn GetRawInputBuffer(
     0
 }
 
-pub unsafe extern "win64" fn DefRawInputProc(_raw: *mut *mut u8, _n: i32, _header_size: u32) -> LRESULT {
-    0
+pub unsafe extern "win64" fn DefRawInputProc(_raw: *mut *mut u8, _n: i32, header_size: u32) -> LRESULT {
+    if header_size as usize == HEADER_SIZE { 0 } else { -1 }
 }
 
 /// `LASTINPUTINFO`: `{ UINT cbSize; DWORD dwTime; }` (8 bytes).
@@ -3933,5 +3947,86 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn map_virtual_key_non_ascii_dead_keys_vk_key_scan_and_raw_input_edges() {
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            // Test Wine bug #60542 (non-ASCII layout characters like AZERTY '2' -> 'é' -> 'É')
+            // across MapVirtualKeyW/ExW/A/ExA, VkKeyScanW/A, and GetKeyNameTextW/A.
+            let azerty = crate::macos::keyboard::build_test_uchr(
+                &[
+                    (0x13, 0x00E9), // mac 0x13 (VK '2') -> 'é'
+                    (0x1A, 0x00E8), // mac 0x1A (VK '7') -> 'è'
+                    (0x0C, b'a' as u16),
+                ],
+                &[
+                    (0x13, b'2' as u16),
+                    (0x1A, b'7' as u16),
+                    (0x0C, b'A' as u16),
+                ],
+                &[
+                    (0x0E, 0x20AC), // Option+E -> '€'
+                ],
+            );
+            crate::macos::keyboard::with_test_layout(Some(azerty), || {
+                // MAPVK_VK_TO_CHAR returns uppercase Unicode 'É' (0xC9) for W and CP-1252 0xC9 for A.
+                assert_eq!(MapVirtualKeyW(b'2' as u32, MAPVK_VK_TO_CHAR), 0x00C9);
+                assert_eq!(MapVirtualKeyExW(b'7' as u32, MAPVK_VK_TO_CHAR, 0x040C_040C), 0x00C8);
+                assert_eq!(MapVirtualKeyA(b'2' as u32, MAPVK_VK_TO_CHAR), 0x00C9);
+                assert_eq!(MapVirtualKeyExA(b'7' as u32, MAPVK_VK_TO_CHAR, 0x040C_040C), 0x00C8);
+
+                // VkKeyScanW/A locate 'é', '2' (shifted), and '€' (AltGr = Ctrl+Alt = 0x06).
+                assert_eq!(VkKeyScanW(0x00E9), b'2' as i16);
+                assert_eq!(VkKeyScanA(0xE9), b'2' as i16);
+                assert_eq!(VkKeyScanW(b'2' as u16), 0x0100 | (b'2' as i16));
+                assert_eq!(VkKeyScanW(0x20AC), 0x0600 | (b'E' as i16));
+                assert_eq!(VkKeyScanA(0x80), 0x0600 | (b'E' as i16)); // CP-1252 0x80 == '€'
+
+                // GetKeyNameTextW/A reflect the active layout's character ('É').
+                let mut wbuf = [0u16; 16];
+                let wn = GetKeyNameTextW(0x03 << 16, wbuf.as_mut_ptr(), 16);
+                assert_eq!(wn, 1);
+                assert_eq!(wbuf[0], 0x00C9);
+                let mut abuf = [0u8; 16];
+                let an = GetKeyNameTextA(0x03 << 16, abuf.as_mut_ptr(), 16);
+                assert_eq!(an, 1);
+                assert_eq!(abuf[0], 0xC9);
+            });
+
+            // Special Wine 11.23 GetKeyNameText entries (Sys Req, <00>, Help, F13..F24 @ 0x7C..0x87).
+            let get_w = |scan: i32, ext: bool| -> String {
+                let mut b = [0u16; 32];
+                let n = GetKeyNameTextW((scan << 16) | ((ext as i32) << 24), b.as_mut_ptr(), 32);
+                String::from_utf16_lossy(&b[..n.max(0) as usize])
+            };
+            assert_eq!(get_w(0x54, false), "Sys Req");
+            assert_eq!(get_w(0x54, true), "<00>");
+            assert_eq!(get_w(0x56, true), "Help");
+            assert_eq!(get_w(0x7C, false), "F13");
+            assert_eq!(get_w(0x87, false), "F24");
+
+            // GetRegisteredRawInputDevices: non-null buffer with *n == 0 fails with INVALID_PARAMETER,
+            // and successful query updates *n with the actual count.
+            let mut one = [RAWINPUTDEVICE { usage_page: 0, usage: 0, flags: 0, target: 0 }];
+            let mut zero_cap = 0u32;
+            assert_eq!(GetRegisteredRawInputDevices(one.as_mut_ptr(), &mut zero_cap, 16), u32::MAX);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+
+            // GetRawInputDeviceInfo: updates *pcb_size on success, rejects invalid command before handle,
+            // and DefRawInputProc validates header size.
+            let mut info = [0u8; 64];
+            let mut sz = 64u32;
+            assert_eq!(GetRawInputDeviceInfoW(FAKE_MOUSE_DEVICE, 0x2000_000B, info.as_mut_ptr(), &mut sz), 32);
+            assert_eq!(sz, 32);
+            let mut bad_sz = 32u32;
+            assert_eq!(GetRawInputDeviceInfoW(0xDEAD, 0x1234_5678, info.as_mut_ptr(), &mut bad_sz), u32::MAX);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            assert_eq!(GetRawInputDeviceInfoW(FAKE_MOUSE_DEVICE, 0x2000_000B, info.as_mut_ptr(), std::ptr::null_mut()), u32::MAX);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+            assert_eq!(DefRawInputProc(std::ptr::null_mut(), 0, HEADER_SIZE as u32), 0);
+            assert_eq!(DefRawInputProc(std::ptr::null_mut(), 0, (HEADER_SIZE - 4) as u32), -1);
+        }
     }
 }

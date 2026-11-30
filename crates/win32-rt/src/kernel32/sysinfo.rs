@@ -52,7 +52,13 @@ pub fn synthetic_cpuid(leaf: u32, sub: u32) -> (u32, u32, u32, u32) {
             let eax = kind | (level << 5) | (1 << 8) | ((sharing - 1) << 14) | ((cores - 1) << 26);
             (eax, ((ways - 1) << 22) | (line - 1), sets - 1, 0)
         }
-        (7, 0) => (0, (1 << 3) | (1 << 5) | (1 << 8), 0, 0),
+        (7, 0) => (
+            1,
+            (1 << 3) | (1 << 5) | (1 << 8) | (1 << 9) | (1 << 13) | (1 << 18) | (1 << 19),
+            1 << 8,
+            1 << 14,
+        ),
+        (7, 1) => (1 << 4, 0, 0, 0),
         (0xb | 0x1f, 0) => (0, 1, 1 << 8, 0),
         (0xb | 0x1f, 1) => (cores.next_power_of_two().ilog2(), cores, (2 << 8) | 1, 0),
         (0xb | 0x1f, _) => (0, 0, sub & 0xff, 0),
@@ -110,6 +116,7 @@ pub fn processor_feature(f: u32) -> bool {
         8 => d1 >> 4 & 1 == 1,   // PF_RDTSC_INSTRUCTION_AVAILABLE
         9 => true,               // PF_PAE_ENABLED
         10 => d1 >> 26 & 1 == 1, // PF_XMMI64 (SSE2)
+        11 => d1 >> 24 & 1 == 1, // PF_SSE_DAZ_MODE_AVAILABLE (FXSR)
         12 => true,              // PF_NX_ENABLED
         13 => c1 & 1 == 1,       // PF_SSE3
         14 => c1 >> 13 & 1 == 1, // PF_COMPARE_EXCHANGE128
@@ -129,6 +136,7 @@ pub fn processor_feature(f: u32) -> bool {
         39 => c1 >> 28 & 1 == 1 && avx_os, // PF_AVX
         40 => b7 >> 5 & 1 == 1 && avx_os,  // PF_AVX2
         41 => b7 >> 16 & 1 == 1 && xcr0 & 0xe0 == 0xe0, // PF_AVX512F
+        42 => b7 >> 9 & 1 == 1, // PF_ERMS_AVAILABLE
         _ => false,
     }
 }
@@ -1120,5 +1128,21 @@ mod tests {
             assert_eq!(GetSystemFirmwareTable(u32::from_be_bytes(*b"NOPE"), 0, buf.as_mut_ptr(), need), 0);
             assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_FUNCTION);
         }
+    }
+
+    #[test]
+    fn processor_features_and_cpuid_leaf7_parity() {
+        let (a7, b7, c7, d7) = synthetic_cpuid(7, 0);
+        assert_eq!(a7, 1);
+        assert_ne!(b7 & (1 << 9), 0, "CPUID(7,0).EBX must advertise ERMS");
+        assert_ne!(b7 & (1 << 18), 0, "CPUID(7,0).EBX must advertise RDSEED");
+        assert_ne!(b7 & (1 << 19), 0, "CPUID(7,0).EBX must advertise ADX");
+        assert_ne!(c7 & (1 << 8), 0, "CPUID(7,0).ECX must advertise GFNI");
+        assert_ne!(d7 & (1 << 14), 0, "CPUID(7,0).EDX must advertise SERIALIZE");
+        let (a71, _, _, _) = synthetic_cpuid(7, 1);
+        assert_ne!(a71 & (1 << 4), 0, "CPUID(7,1).EAX must advertise AVX-VNNI");
+
+        assert!(processor_feature(11), "PF_SSE_DAZ_MODE_AVAILABLE");
+        assert!(processor_feature(42), "PF_ERMS_AVAILABLE");
     }
 }

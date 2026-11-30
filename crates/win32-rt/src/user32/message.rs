@@ -30,9 +30,12 @@ pub const QS_SENDMESSAGE: u32 = 0x0040;
 pub const QS_HOTKEY: u32 = 0x0080;
 pub const QS_ALLPOSTMESSAGE: u32 = 0x0100;
 pub const QS_RAWINPUT: u32 = 0x0400;
+pub const QS_TOUCH: u32 = 0x0800;
+pub const QS_POINTER: u32 = 0x1000;
 pub const QS_MOUSE: u32 = QS_MOUSEMOVE | QS_MOUSEBUTTON;
 pub const QS_INPUT: u32 = QS_MOUSE | QS_KEY | QS_RAWINPUT;
 pub const QS_ALLINPUT: u32 = QS_INPUT | QS_POSTMESSAGE | QS_TIMER | QS_PAINT | QS_HOTKEY | QS_SENDMESSAGE;
+const QS_VALID_FLAGS: u32 = QS_ALLINPUT | QS_ALLPOSTMESSAGE | QS_TOUCH | QS_POINTER;
 
 pub const PM_NOREMOVE: u32 = 0;
 pub const PM_REMOVE: u32 = 1;
@@ -575,6 +578,10 @@ pub unsafe extern "win64" fn GetMessageA(out: *mut MSG, hwnd: HWND, min: u32, ma
 
 unsafe fn peek_message(out: *mut MSG, hwnd: usize, min: u32, max: u32, flags: u32) -> BOOL {
     crate::hitch::heartbeat(crate::hitch::HeartbeatKind::MessagePump);
+    if hwnd != 0 && hwnd != usize::MAX && !super::window::exists(hwnd) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
     let remove = flags & PM_REMOVE != 0;
     let f = Filter { hwnd, min, max, kinds: qs_kinds(flags) };
     match retrieve(f, remove, false) {
@@ -611,6 +618,10 @@ pub unsafe extern "win64" fn WaitMessage() -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetQueueStatus(flags: u32) -> u32 {
+    if flags & !QS_VALID_FLAGS != 0 {
+        set_error(e::INVALID_FLAGS);
+        return 0;
+    }
     let q = current_queue();
     let g = handles::wait_lock();
     let st = q.st.get(&g);
@@ -650,7 +661,7 @@ pub unsafe extern "win64" fn TranslateMessage(m: *const MSG) -> BOOL {
     if m.is_null() {
         return FALSE;
     }
-    let m = &*m;
+    let m = std::ptr::read_unaligned(m);
     match m.message {
         wm::KEYDOWN | wm::SYSKEYDOWN => {}
         wm::KEYUP | wm::SYSKEYUP => return TRUE,
@@ -680,7 +691,7 @@ unsafe fn dispatch(m: *const MSG) -> LRESULT {
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    let m = &*m;
+    let m = std::ptr::read_unaligned(m);
     if m.message == wm::TIMER && m.lparam != 0 {
         crate::call_guest8(m.lparam as usize, m.hwnd as u64, wm::TIMER as u64, m.wparam as u64, tick_ms() as u64, 0, 0, 0, 0);
         return 0;
@@ -892,7 +903,7 @@ pub unsafe extern "win64" fn SendMessageTimeoutW(
     match send_message_timeout(hwnd as usize, msg, wparam, lparam, timeout) {
         Some(r) => {
             if !result.is_null() {
-                *result = r as usize;
+                std::ptr::write_unaligned(result, r as usize);
             }
             1
         }
@@ -1378,6 +1389,52 @@ mod tests {
             std::ptr::write_unaligned(unaligned, ev);
             assert_eq!(MsgWaitForMultipleObjectsEx(1, unaligned, 0, QS_ALLINPUT, 0), WAIT_OBJECT_0);
             assert_eq!(crate::kernel32::threads::CloseHandle(ev), TRUE);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn queue_status_invalid_flags_peek_invalid_hwnd_and_unaligned_msg() {
+        std::thread::spawn(|| unsafe {
+            let mut m = MSG::default();
+            // Ensure queue exists and post a thread message.
+            let _ = PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE);
+            assert_eq!(PostMessageW(std::ptr::null_mut(), wm::USER + 7, 1, 2), TRUE);
+
+            // Invalid QS flags fail with ERROR_INVALID_FLAGS and do not consume pending wake bits.
+            crate::teb::set_last_error(0);
+            assert_eq!(GetQueueStatus(0xFFFF_FFFF), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_FLAGS);
+
+            let qs = GetQueueStatus(QS_POSTMESSAGE);
+            assert_ne!(qs & QS_POSTMESSAGE, 0);
+            assert_ne!((qs >> 16) & QS_POSTMESSAGE, 0);
+
+            // PeekMessage rejects invalid non-sentinel HWNDs with ERROR_INVALID_WINDOW_HANDLE.
+            crate::teb::set_last_error(0);
+            assert_eq!(PeekMessageW(&mut m, 0xDEAD_BEEFusize as HWND, 0, 0, PM_REMOVE), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+
+            // Drain posted message and verify unaligned MSG pointers in TranslateMessage/DispatchMessageW.
+            assert_eq!(PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE), TRUE);
+            let mut raw = vec![0u8; std::mem::size_of::<MSG>() + 1];
+            let unaligned_msg = raw.as_mut_ptr().add(1) as *mut MSG;
+            assert!(!unaligned_msg.is_aligned());
+            std::ptr::write_unaligned(
+                unaligned_msg,
+                MSG {
+                    hwnd: 0,
+                    message: wm::KEYDOWN,
+                    wparam: b'A' as usize,
+                    lparam: 0,
+                    time: 1,
+                    pt: POINT::default(),
+                    l_private: 0,
+                },
+            );
+            assert_eq!(TranslateMessage(unaligned_msg), TRUE);
+            assert_eq!(DispatchMessageW(unaligned_msg), 0);
         })
         .join()
         .unwrap();

@@ -74,20 +74,129 @@ fn mft_registry() -> &'static Mutex<Vec<RegisteredMft>> {
     REG.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-#[cfg(test)]
-pub(super) fn register_test_mft(entry: RegisteredMft) {
-    mft_registry()
+struct LocalClassFactoryOwner(usize);
+impl Drop for LocalClassFactoryOwner {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { com_call_release(self.0 as *mut c_void) };
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LocalMftEntry {
+    factory_key: usize,
+    _owner: Arc<LocalClassFactoryOwner>,
+    mft: RegisteredMft,
+}
+
+fn local_mft_registry() -> &'static Mutex<Vec<LocalMftEntry>> {
+    static REG: OnceLock<Mutex<Vec<LocalMftEntry>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Register a process-local MFT `IClassFactory` so `MFTEnumEx` discovers it.
+/// Based on Wine 11.23 `dlls/mfplat/main.c` `MFTRegisterLocal` (LGPL-2.1-or-later).
+pub(super) unsafe fn mft_register_local(
+    p_class_factory: *mut c_void,
+    guid_category: *const Guid,
+    psz_name: *const u16,
+    flags: u32,
+    c_input_types: u32,
+    p_input_types: *const MftRegisterTypeInfo,
+    c_output_types: u32,
+    p_output_types: *const MftRegisterTypeInfo,
+) -> HRESULT {
+    if p_class_factory.is_null() || guid_category.is_null() {
+        return E_INVALIDARG;
+    }
+    if (c_input_types > 0 && p_input_types.is_null())
+        || (c_output_types > 0 && p_output_types.is_null())
+    {
+        return E_INVALIDARG;
+    }
+    let Some(cat) = read_guid(guid_category) else {
+        return E_POINTER;
+    };
+
+    let mut inputs = Vec::with_capacity(c_input_types as usize);
+    for i in 0..c_input_types as usize {
+        match read_type_info(p_input_types.add(i)) {
+            Ok(Some(ti)) => inputs.push(ti),
+            Ok(None) => return E_INVALIDARG,
+            Err(hr) => return hr,
+        }
+    }
+    let mut outputs = Vec::with_capacity(c_output_types as usize);
+    for i in 0..c_output_types as usize {
+        match read_type_info(p_output_types.add(i)) {
+            Ok(Some(ti)) => outputs.push(ti),
+            Ok(None) => return E_INVALIDARG,
+            Err(hr) => return hr,
+        }
+    }
+
+    let friendly_name = if psz_name.is_null() {
+        String::new()
+    } else {
+        crate::strings::read_wide_z(psz_name, 512)
+    };
+
+    com_call_add_ref(p_class_factory);
+    let factory_key = p_class_factory as usize;
+    let owner = Arc::new(LocalClassFactoryOwner(factory_key));
+    let owner_cb = Arc::clone(&owner);
+    let activate_fn: ActivateFactory = Arc::new(move |riid, ppv| {
+        let cf = owner_cb.0 as *mut c_void;
+        // IClassFactory::CreateInstance(NULL, riid, ppv) = slot 3
+        unsafe { com_call_slot(cf, 3, 0, (riid as *const Guid) as u64, ppv as u64) }
+    });
+
+    let effective_flags = flags | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SYNCMFT;
+    let entry = LocalMftEntry {
+        factory_key,
+        _owner: owner,
+        mft: RegisteredMft {
+            clsid: Guid::ZERO,
+            category: cat,
+            friendly_name,
+            flags: effective_flags,
+            input_types: inputs,
+            output_types: outputs,
+            factory: Some(activate_fn),
+        },
+    };
+    local_mft_registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push(entry);
+    S_OK
 }
 
-#[cfg(test)]
-pub(super) fn unregister_test_mft(clsid: &Guid) {
-    mft_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|e| &e.clsid != clsid);
+/// Unregister a previously registered local MFT `IClassFactory` (or all local MFTs when NULL).
+/// Based on Wine 11.23 `dlls/mfplat/main.c` `MFTUnregisterLocal` (LGPL-2.1-or-later).
+pub(super) unsafe fn mft_unregister_local(p_class_factory: *mut c_void) -> HRESULT {
+    let mut removed = Vec::new();
+    {
+        let mut reg = local_mft_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if p_class_factory.is_null() {
+            removed.extend(reg.drain(..));
+        } else {
+            let key = p_class_factory as usize;
+            let mut i = 0;
+            while i < reg.len() {
+                if reg[i].factory_key == key {
+                    removed.push(reg.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+    drop(removed);
+    S_OK
 }
 
 // ============================================================================
@@ -389,7 +498,7 @@ pub(super) unsafe fn mft_enum_ex(
         flags & MFT_ENUM_TYPE_MASK
     };
 
-    let matches: Vec<RegisteredMft> = {
+    let mut matches: Vec<RegisteredMft> = {
         let reg = mft_registry().lock().unwrap_or_else(|e| e.into_inner());
         reg.iter()
             .filter(|e| {
@@ -401,6 +510,21 @@ pub(super) unsafe fn mft_enum_ex(
             .cloned()
             .collect()
     };
+    {
+        let local_reg = local_mft_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for entry in local_reg.iter() {
+            let e = &entry.mft;
+            if e.category == cat
+                && (e.flags & type_mask) != 0
+                && in_filter.as_ref().is_none_or(|f| type_matches(&e.input_types, f))
+                && out_filter.as_ref().is_none_or(|f| type_matches(&e.output_types, f))
+            {
+                matches.push(e.clone());
+            }
+        }
+    }
 
     if matches.is_empty() {
         return S_OK;
@@ -421,4 +545,20 @@ pub(super) unsafe fn mft_enum_ex(
     std::ptr::write_unaligned(ppp_mft_activate, arr);
     std::ptr::write_unaligned(pnum_mft_activate, matches.len() as u32);
     S_OK
+}
+
+#[allow(dead_code)]
+pub(super) fn register_test_mft(entry: RegisteredMft) {
+    mft_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(entry);
+}
+
+#[allow(dead_code)]
+pub(super) fn unregister_test_mft(clsid: &Guid) {
+    mft_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|e| &e.clsid != clsid);
 }

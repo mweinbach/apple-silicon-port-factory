@@ -20,8 +20,8 @@ use super::cmdlist::{
     core_cmd_set_sample_positions, core_cmd_set_scissors, core_cmd_set_stencil_reference,
     core_cmd_set_vertex_buffers, core_cmd_set_viewports, core_cmd_upload_buffer_to_texture,
     core_create_command_buffer, core_end_command_buffer, core_get_fence_value, core_queue_signal,
-    core_queue_submit, core_queue_wait, core_wait, d3d12_cmd_get_type, NriCommandBuffer,
-    CMD_SET_DEPTH_BOUNDS_ENTRY,
+    core_queue_submit, core_queue_wait, core_wait, d3d12_cmd_get_type,
+    rt_cmd_write_acceleration_structures_sizes, NriCommandBuffer, CMD_SET_DEPTH_BOUNDS_ENTRY,
 };
 use super::descriptor::{
     core_allocate_descriptor_sets, core_copy_descriptor_set, core_create_buffer_view,
@@ -941,11 +941,17 @@ pub(super) static WRAPPER_D3D12_INTERFACE: InterfaceTable<5> = InterfaceTable([
     crate::Ptr(wrapper_create_acceleration_structure_d3d12 as *const ()), // 4 (+0x20) CreateAccelerationStructureD3D12
 ]);
 
+/// Auxiliary ray-tracing command entries registered alongside the NRI tables.
+static RT_QUERY_ENTRIES: [crate::Ptr; 1] = [crate::Ptr(
+    rt_cmd_write_acceleration_structures_sizes as *const (),
+)];
+
 pub(super) fn ensure_interfaces_registered() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         register_static_ptr_slice(&CORE_INTERFACE.0);
         register_static_ptr_slice(&HELPER_INTERFACE.0);
         register_static_ptr_slice(&WRAPPER_D3D12_INTERFACE.0);
+        register_static_ptr_slice(&RT_QUERY_ENTRIES);
     });
 }

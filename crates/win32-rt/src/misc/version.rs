@@ -298,7 +298,7 @@ pub unsafe extern "win64" fn GetFileVersionInfoSizeW(file: LPCWSTR, handle: *mut
     };
     let Some(blob) = load_version_blob(&path) else {
         log::debug!("GetFileVersionInfoSizeW({path:?}) -> 0 (no RT_VERSION)");
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
+        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
         return 0;
     };
     let total = align4(blob.len()) + 8 + align4((blob.len() + 1) / 2);
@@ -316,7 +316,7 @@ pub unsafe extern "win64" fn GetFileVersionInfoSizeA(file: LPCSTR, handle: *mut 
     };
     let Some(blob) = load_version_blob(&path) else {
         log::debug!("GetFileVersionInfoSizeA({path:?}) -> 0 (no RT_VERSION)");
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
+        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
         return 0;
     };
     let total = align4(blob.len()) + 8 + align4((blob.len() + 1) / 2);
@@ -338,7 +338,7 @@ unsafe fn fill_version_info(path: &str, len: u32, data: *mut u8) -> BOOL {
         return FALSE;
     }
     let Some(blob) = load_version_blob(path) else {
-        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
+        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
         return FALSE;
     };
     let cap = len as usize;
@@ -380,25 +380,22 @@ pub unsafe extern "win64" fn GetFileVersionInfoExA(_flags: u32, file: LPCSTR, ha
 }
 
 pub unsafe extern "win64" fn VerQueryValueW(block: *const u8, sub: LPCWSTR, out: *mut *mut u8, len: *mut u32) -> BOOL {
-    if !out.is_null() {
-        std::ptr::write_unaligned(out, std::ptr::null_mut());
-    }
     if !len.is_null() {
         std::ptr::write_unaligned(len, 0);
     }
     if block.is_null() || sub.is_null() {
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
+        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
         return FALSE;
     }
     let root_len = std::ptr::read_unaligned(block as *const u16) as usize;
     if root_len < 6 {
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
+        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
         return FALSE;
     }
     let slice = std::slice::from_raw_parts(block, root_len);
     let sub_str = crate::strings::from_wide(sub);
     let Some((off, raw_len, _is_str)) = query_ver_node(slice, &sub_str) else {
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
+        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
         return FALSE;
     };
     if !out.is_null() {
@@ -411,28 +408,29 @@ pub unsafe extern "win64" fn VerQueryValueW(block: *const u8, sub: LPCWSTR, out:
 }
 
 pub unsafe extern "win64" fn VerQueryValueA(block: *const u8, sub: LPCSTR, out: *mut *mut u8, len: *mut u32) -> BOOL {
-    if !out.is_null() {
-        std::ptr::write_unaligned(out, std::ptr::null_mut());
-    }
     if !len.is_null() {
         std::ptr::write_unaligned(len, 0);
     }
-    if block.is_null() || sub.is_null() {
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
+    if block.is_null() {
+        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
         return FALSE;
     }
     let root_len = std::ptr::read_unaligned(block as *const u16) as usize;
     if root_len < 6 {
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
+        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
         return FALSE;
     }
     let slice = std::slice::from_raw_parts(block, root_len);
-    let sub_str = crate::strings::from_ansi(sub);
+    let sub_str = if sub.is_null() {
+        String::new()
+    } else {
+        crate::strings::from_ansi(sub)
+    };
     let Some((off, raw_len, is_str)) = query_ver_node(slice, &sub_str) else {
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
+        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
         return FALSE;
     };
-    if !is_str {
+    if !is_str || raw_len == 0 {
         if !out.is_null() {
             std::ptr::write_unaligned(out, block.add(off) as *mut u8);
         }
@@ -455,7 +453,7 @@ pub unsafe extern "win64" fn VerQueryValueA(block: *const u8, sub: LPCSTR, out: 
         }
     }
     let Some(pool_base) = found_pool else {
-        crate::teb::set_last_error(ERROR_RESOURCE_DATA_NOT_FOUND);
+        crate::teb::set_last_error(ERROR_RESOURCE_TYPE_NOT_FOUND);
         return FALSE;
     };
     let ansi_ptr = block.add(pool_base + off / 2);
@@ -568,6 +566,50 @@ mod tests {
             assert_eq!(VerQueryValueW(buf.as_ptr(), wsub.as_ptr(), &mut ptr, &mut len), TRUE);
             assert_eq!(crate::strings::from_wide(ptr as *const u16), "2.15.1.100");
             assert_eq!(len, 11);
+
+            // Empty string / NULL (A) returns VS_FIXEDFILEINFO.
+            ptr = std::ptr::null_mut();
+            len = 0;
+            assert_eq!(VerQueryValueA(buf.as_ptr(), std::ptr::null(), &mut ptr, &mut len), TRUE);
+            assert_eq!(len, 52);
+            assert_eq!(std::ptr::read_unaligned(ptr as *const u32), 0xFEEF_04BD);
+
+            ptr = std::ptr::null_mut();
+            len = 0;
+            assert_eq!(VerQueryValueA(buf.as_ptr(), b"\0".as_ptr(), &mut ptr, &mut len), TRUE);
+            assert_eq!(len, 52);
+
+            let empty_w = [0u16];
+            ptr = std::ptr::null_mut();
+            len = 0;
+            assert_eq!(VerQueryValueW(buf.as_ptr(), empty_w.as_ptr(), &mut ptr, &mut len), TRUE);
+            assert_eq!(len, 52);
+
+            // Intermediate container node (wValueLength == 0) returns TRUE with len == 0.
+            let sentinel = 0x1234_5678usize as *mut u8;
+            ptr = sentinel;
+            len = 99;
+            assert_eq!(VerQueryValueA(buf.as_ptr(), b"StringFileInfo\0".as_ptr(), &mut ptr, &mut len), TRUE);
+            assert_eq!(len, 0);
+            assert_ne!(ptr, sentinel);
+
+            // Missing key leaves caller's output pointer untouched, sets len == 0, and ERROR_RESOURCE_TYPE_NOT_FOUND.
+            ptr = sentinel;
+            len = 99;
+            crate::teb::set_last_error(0);
+            assert_eq!(VerQueryValueA(buf.as_ptr(), b"MissingKey\0".as_ptr(), &mut ptr, &mut len), FALSE);
+            assert_eq!(ptr, sentinel);
+            assert_eq!(len, 0);
+            assert_eq!(crate::teb::last_error(), ERROR_RESOURCE_TYPE_NOT_FOUND);
+
+            let miss_w: Vec<u16> = "MissingKey\0".encode_utf16().collect();
+            ptr = sentinel;
+            len = 99;
+            crate::teb::set_last_error(0);
+            assert_eq!(VerQueryValueW(buf.as_ptr(), miss_w.as_ptr(), &mut ptr, &mut len), FALSE);
+            assert_eq!(ptr, sentinel);
+            assert_eq!(len, 0);
+            assert_eq!(crate::teb::last_error(), ERROR_RESOURCE_TYPE_NOT_FOUND);
         }
     }
 }

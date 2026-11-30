@@ -57,6 +57,114 @@ pub fn clear_fail_on_unimpl_op_override() {
     FAIL_ON_UNIMPL_OP_OVERRIDE.store(0, std::sync::atomic::Ordering::Release);
 }
 
+const STATUS_SINGLE_STEP: u32 = 0x8000_0004;
+const STATUS_ASSERTION_FAILURE: u32 = 0xC000_0420;
+
+/// Build the Windows x64 `EXCEPTION_RECORD` for `__fastfail` (`int 0x29`):
+/// `STATUS_STACK_BUFFER_OVERRUN`, `EXCEPTION_NONCONTINUABLE`, 1 parameter (`rcx`).
+pub(super) fn fastfail_exception_record(
+    ip: u64,
+    fastfail_code: u64,
+) -> win32_rt::unwind::ExceptionRecord {
+    let info = [fastfail_code];
+    let mut rec = win32_rt::unwind::guest_exception_record(
+        win32_rt::unwind::STATUS_STACK_BUFFER_OVERRUN,
+        ip,
+        &info,
+    );
+    rec.flags = win32_rt::unwind::EXCEPTION_NONCONTINUABLE;
+    rec
+}
+
+/// Apply a resumed Windows `CONTEXT` back into `cpu`.
+unsafe fn apply_resumed_context(cpu: &mut Cpu, ctx: &win32_rt::unwind::Context) {
+    cpu.gpr = ctx.gpr;
+    for i in 0..16 {
+        cpu.xmm[i] = u128::from_le_bytes(ctx.xmm(i));
+    }
+    cpu.rip = ctx.rip;
+    cpu.set_rflags(ctx.eflags);
+    if ctx.mx_csr != 0 {
+        cpu.jx.mxcsr = ctx.mx_csr & 0xFFFF;
+        super::apply_guest_mxcsr_hw(cpu.jx.mxcsr);
+    }
+    cpu.last_bits.fill(64);
+}
+
+/// Offer a custom-built guest `EXCEPTION_RECORD` to `Wow64PrepareForException` and
+/// registered Vectored Exception Handlers on an isolated stack frame.
+///
+/// Returns `None` if a handler continued execution (`cpu` already updated), or
+/// `Some(ctx)` if unhandled so the caller can decide whether to invoke C-SEH / crash handling.
+unsafe fn try_dispatch_custom_veh(
+    cpu: &mut Cpu,
+    sp_ptr: *mut u64,
+    rec: &mut win32_rt::unwind::ExceptionRecord,
+    trap_rip: u64,
+) -> Option<win32_rt::unwind::Context> {
+    let mut ctx = win32_rt::unwind::guest_context(&cpu.gpr, &cpu.xmm, trap_rip, cpu.rflags());
+    ctx.mx_csr = cpu.jx.mxcsr;
+    ctx.flt_save[24..28].copy_from_slice(&cpu.jx.mxcsr.to_le_bytes());
+    let saved_sp = *sp_ptr;
+    *sp_ptr = cpu.gpr[4].wrapping_sub(256) & !15;
+    let anchor = crate::lstack::anchor_enter(crate::callctx::ctx(), *sp_ptr);
+    let handled = {
+        let _host = super::cpu::HostFpcrGuard::enter(&raw mut cpu.jx.mxcsr);
+        win32_rt::unwind::dispatch_veh_guest(rec, &mut ctx)
+    };
+    crate::lstack::anchor_leave(crate::callctx::ctx(), anchor);
+    *sp_ptr = saved_sp;
+    if handled {
+        apply_resumed_context(cpu, &ctx);
+        None
+    } else {
+        Some(ctx)
+    }
+}
+
+/// Execute a Windows x64 direct NT syscall (`syscall` / `sysenter` / `int 0x2e`).
+/// Returns `true` if `eh::callout` landed (caller must reset `blk_left = 0` and `continue`).
+unsafe fn exec_guest_syscall(cpu: &mut Cpu, sp_ptr: *mut u64) -> bool {
+    let ssn = cpu.gpr[0] as u32;
+    let r10 = cpu.gpr[10];
+    let rdx = cpu.gpr[2];
+    let r8 = cpu.gpr[8];
+    let r9 = cpu.gpr[9];
+    let rsp = cpu.gpr[4];
+    // Architectural x86-64 SYSCALL (and Windows x64 `int 0x2e` kernel return)
+    // places next RIP in RCX and RFLAGS in R11.
+    cpu.gpr[1] = cpu.rip;
+    cpu.gpr[11] = cpu.rflags() as u64;
+    let status_opt = if matches!(
+        ssn,
+        win32_rt::ntsyscall::ssn::NT_CONTINUE
+            | win32_rt::ntsyscall::ssn::NT_RAISE_EXCEPTION
+    ) {
+        // Wrap control-transferring syscalls in an EH callout so `NtContinue` /
+        // `NtRaiseException` can land back into this emulated region via `eh::land`
+        // instead of attempting a native host `restore_context_asm` jump.
+        let host_fn = win32_rt::ntsyscall::dispatch_nt_syscall as *const () as usize;
+        eh::callout(cpu, host_fn, *sp_ptr, move || {
+            let status =
+                win32_rt::ntsyscall::dispatch_nt_syscall(ssn, r10, rdx, r8, r9, rsp);
+            (status as i64 as u64, 0)
+        })
+        .map(|(st, _)| st)
+    } else {
+        let status = win32_rt::ntsyscall::dispatch_nt_syscall(ssn, r10, rdx, r8, r9, rsp);
+        Some(status as i64 as u64)
+    };
+    if let Some(status_u64) = status_opt {
+        cpu.gpr[0] = status_u64;
+        cpu.last_bits[0] = 64;
+        cpu.last_bits[1] = 64;
+        cpu.last_bits[11] = 64;
+        false
+    } else {
+        true
+    }
+}
+
 /// Parse a boolean env string (`0`/`false`/`no`/`off` -> false, any other non-empty -> true).
 pub fn parse_env_bool(val: &str) -> bool {
     let t = val.trim();
@@ -1138,9 +1246,8 @@ unsafe fn emu_run_region(
                 ) {
                     cpu.rip = new_rip;
                     cpu.set_rflags(new_eflags);
-                    for lb in &mut cpu.last_bits {
-                        *lb = 64;
-                    }
+                    cpu.last_bits.fill(64);
+                    blk_left = 0;
                     continue;
                 }
                 if int3_returns() {
@@ -1153,109 +1260,139 @@ unsafe fn emu_run_region(
                 let mut rec = win32_rt::unwind::guest_exception_record(code, cur_ip, &[]);
                 let mut ctx = win32_rt::unwind::guest_context(&cpu.gpr, &cpu.xmm, cur_ip, rflags);
                 if win32_rt::unwind::emu_unhandled_exception(&mut rec, &mut ctx, true) {
-                    cpu.gpr = ctx.gpr;
-                    for i in 0..16 {
-                        cpu.xmm[i] = u128::from_le_bytes(*ctx.xmm_mut(i));
-                    }
-                    cpu.rip = ctx.rip;
-                    cpu.set_rflags(ctx.eflags);
-                    for lb in &mut cpu.last_bits {
-                        *lb = 64;
-                    }
+                    apply_resumed_context(&mut cpu, &ctx);
+                    blk_left = 0;
                     continue;
                 }
                 break;
             }
-            // `int n` (`CD ib`): as on Windows (and as `lift_ops::trap` raises it): 0x29 is
-            // `__fastfail` (STATUS_STACK_BUFFER_OVERRUN, information[0] = rcx; skips the vectored
-            // handlers and is never resumed), 0x2c an assertion failure, 3 a breakpoint, every
-            // other vector a #GP in user mode (STATUS_ACCESS_VIOLATION). It used to fall through
-            // to the unimplemented no-op, so a fast-fail went on past the `int`.
+            // `int1` / `icebp` (`0xF1`): raises `STATUS_SINGLE_STEP` with RIP pointing at
+            // the instruction immediately after `0xF1`.
+            Mnemonic::Int1 => {
+                if jit_on || strict_active {
+                    aot_strict::record_interp_trap(cur_ip, mn);
+                }
+                let trap_rip = cur_ip.wrapping_add(1);
+                let rflags = cpu.rflags();
+                if let Some((new_rip, new_eflags)) = win32_rt::unwind::try_dispatch_veh_trap(
+                    STATUS_SINGLE_STEP,
+                    trap_rip,
+                    &mut cpu.gpr,
+                    &mut cpu.xmm,
+                    rflags,
+                ) {
+                    cpu.rip = new_rip;
+                    cpu.set_rflags(new_eflags);
+                    cpu.last_bits.fill(64);
+                    blk_left = 0;
+                    continue;
+                }
+                if int3_returns() {
+                    break;
+                }
+                let mut rec =
+                    win32_rt::unwind::guest_exception_record(STATUS_SINGLE_STEP, trap_rip, &[]);
+                let mut ctx = win32_rt::unwind::guest_context(&cpu.gpr, &cpu.xmm, trap_rip, rflags);
+                if win32_rt::unwind::emu_unhandled_exception(&mut rec, &mut ctx, true) {
+                    apply_resumed_context(&mut cpu, &ctx);
+                    blk_left = 0;
+                    continue;
+                }
+                break;
+            }
+            // `int n` (`CD ib`) on Windows x64:
+            // - 0x2e: direct NT syscall vector (same register/stack ABI as `syscall`).
+            // - 0x2d: kernel debug service (`BREAKPOINT_PRINT`/`LOAD_SYMBOLS`/`UNLOAD_SYMBOLS`/
+            //         `COMMAND_STRING` silently skip 1 trailing byte; all other RAX values raise
+            //         `STATUS_BREAKPOINT` at `cur_ip + 2` with `ExceptionInformation[0] = RAX`).
+            // - 0x29: `__fastfail` (`STATUS_STACK_BUFFER_OVERRUN`, `EXCEPTION_NONCONTINUABLE`,
+            //         `ExceptionInformation[0] = RCX`; bypasses VEH/SEH and cannot resume).
+            // - 0x2c: `STATUS_ASSERTION_FAILURE`; 3: `STATUS_BREAKPOINT`; others: `#GP` -> AV.
             Mnemonic::Int => {
                 if jit_on || strict_active {
                     aot_strict::record_interp_trap(cur_ip, mn);
                 }
                 let n = ins.immediate8();
-                let code = match n {
-                    0x29 => win32_rt::unwind::STATUS_STACK_BUFFER_OVERRUN,
-                    0x2c => 0xC000_0420,
-                    3 => win32_rt::unwind::STATUS_BREAKPOINT,
-                    _ => win32_rt::unwind::STATUS_ACCESS_VIOLATION,
-                };
-                let fastfail = n == 0x29;
-                let rflags = cpu.rflags();
-                if !fastfail {
-                    if let Some((new_rip, new_eflags)) =
-                        win32_rt::unwind::try_dispatch_veh_trap(code, cur_ip, &mut cpu.gpr, &mut cpu.xmm, rflags)
-                    {
-                        cpu.rip = new_rip;
-                        cpu.set_rflags(new_eflags);
-                        for lb in &mut cpu.last_bits {
-                            *lb = 64;
-                        }
+                if n == 0x2e {
+                    if exec_guest_syscall(&mut cpu, sp_ptr) {
+                        blk_left = 0;
                         continue;
                     }
-                }
-                if int3_returns() {
+                } else if n == 0x2d {
+                    // Windows x64 `KiDebugServiceTrap`: service codes 1, 3, 4, 5 succeed
+                    // silently when no kernel debugger is attached and skip 1 trailing byte.
+                    if matches!(cpu.gpr[0], 1 | 3 | 4 | 5) {
+                        cpu.rip = cur_ip.wrapping_add(3);
+                        blk_left = 0;
+                        continue;
+                    }
+                    let trap_rip = cur_ip.wrapping_add(2);
+                    let info = [cpu.gpr[0]];
+                    let mut rec = win32_rt::unwind::guest_exception_record(
+                        win32_rt::unwind::STATUS_BREAKPOINT,
+                        trap_rip,
+                        &info,
+                    );
+                    if let Some(mut ctx) = try_dispatch_custom_veh(&mut cpu, sp_ptr, &mut rec, trap_rip) {
+                        if int3_returns() {
+                            break;
+                        }
+                        if win32_rt::unwind::emu_unhandled_exception(&mut rec, &mut ctx, true) {
+                            apply_resumed_context(&mut cpu, &ctx);
+                            blk_left = 0;
+                            continue;
+                        }
+                        break;
+                    }
+                    blk_left = 0;
+                    continue;
+                } else if n == 0x29 {
+                    if int3_returns() {
+                        break;
+                    }
+                    let rflags = cpu.rflags();
+                    let mut rec = fastfail_exception_record(cur_ip, cpu.gpr[1]);
+                    let mut ctx = win32_rt::unwind::guest_context(&cpu.gpr, &cpu.xmm, cur_ip, rflags);
+                    let _ = win32_rt::unwind::emu_unhandled_exception(&mut rec, &mut ctx, false);
+                    break;
+                } else {
+                    let code = match n {
+                        0x2c => STATUS_ASSERTION_FAILURE,
+                        3 => win32_rt::unwind::STATUS_BREAKPOINT,
+                        _ => win32_rt::unwind::STATUS_ACCESS_VIOLATION,
+                    };
+                    let rflags = cpu.rflags();
+                    if let Some((new_rip, new_eflags)) = win32_rt::unwind::try_dispatch_veh_trap(
+                        code,
+                        cur_ip,
+                        &mut cpu.gpr,
+                        &mut cpu.xmm,
+                        rflags,
+                    ) {
+                        cpu.rip = new_rip;
+                        cpu.set_rflags(new_eflags);
+                        cpu.last_bits.fill(64);
+                        blk_left = 0;
+                        continue;
+                    }
+                    if int3_returns() {
+                        break;
+                    }
+                    let mut rec = win32_rt::unwind::guest_exception_record(code, cur_ip, &[]);
+                    let mut ctx = win32_rt::unwind::guest_context(&cpu.gpr, &cpu.xmm, cur_ip, rflags);
+                    if win32_rt::unwind::emu_unhandled_exception(&mut rec, &mut ctx, true) {
+                        apply_resumed_context(&mut cpu, &ctx);
+                        blk_left = 0;
+                        continue;
+                    }
                     break;
                 }
-                let info = [cpu.gpr[1]];
-                let mut rec = win32_rt::unwind::guest_exception_record(code, cur_ip, if fastfail { &info[..] } else { &[] });
-                let mut ctx = win32_rt::unwind::guest_context(&cpu.gpr, &cpu.xmm, cur_ip, rflags);
-                if win32_rt::unwind::emu_unhandled_exception(&mut rec, &mut ctx, !fastfail) && !fastfail {
-                    cpu.gpr = ctx.gpr;
-                    for i in 0..16 {
-                        cpu.xmm[i] = u128::from_le_bytes(*ctx.xmm_mut(i));
-                    }
-                    cpu.rip = ctx.rip;
-                    cpu.set_rflags(ctx.eflags);
-                    for lb in &mut cpu.last_bits {
-                        *lb = 64;
-                    }
-                    continue;
-                }
-                break;
             }
             Mnemonic::Syscall | Mnemonic::Sysenter => {
                 if jit_on || strict_active {
                     aot_strict::record_interp_trap(cur_ip, mn);
                 }
-                let ssn = cpu.gpr[0] as u32;
-                let r10 = cpu.gpr[10];
-                let rdx = cpu.gpr[2];
-                let r8 = cpu.gpr[8];
-                let r9 = cpu.gpr[9];
-                let rsp = cpu.gpr[4];
-                // Architectural x86-64 SYSCALL saves next RIP in RCX and RFLAGS in R11
-                cpu.gpr[1] = cpu.rip;
-                cpu.gpr[11] = cpu.rflags() as u64;
-                let status_opt = if matches!(
-                    ssn,
-                    win32_rt::ntsyscall::ssn::NT_CONTINUE
-                        | win32_rt::ntsyscall::ssn::NT_RAISE_EXCEPTION
-                ) {
-                    // Wrap control-transferring syscalls in an EH callout so `NtContinue` /
-                    // `NtRaiseException` can land back into this emulated region via `eh::land`
-                    // instead of attempting a native host `restore_context_asm` jump.
-                    let host_fn = win32_rt::ntsyscall::dispatch_nt_syscall as *const () as usize;
-                    eh::callout(&mut cpu, host_fn, *sp_ptr, move || {
-                        let status = win32_rt::ntsyscall::dispatch_nt_syscall(
-                            ssn, r10, rdx, r8, r9, rsp,
-                        );
-                        (status as i64 as u64, 0)
-                    })
-                    .map(|(st, _)| st)
-                } else {
-                    let status =
-                        win32_rt::ntsyscall::dispatch_nt_syscall(ssn, r10, rdx, r8, r9, rsp);
-                    Some(status as i64 as u64)
-                };
-                if let Some(status_u64) = status_opt {
-                    cpu.gpr[0] = status_u64;
-                    cpu.last_bits[0] = 64;
-                    cpu.last_bits[1] = 64;
-                    cpu.last_bits[11] = 64;
-                } else {
+                if exec_guest_syscall(&mut cpu, sp_ptr) {
                     // `eh::callout` landed with the restored guest `Context` already in `cpu`.
                     blk_left = 0;
                     continue;

@@ -1267,3 +1267,406 @@ fn nri_convert_dxgi_format_to_nri_typed_and_typeless() {
         assert_eq!(nriConvertDXGIFormatToNRI(9999), 0);
     }
 }
+
+#[test]
+fn nri_programmable_sample_positions_wired_to_d3d12_metal4() {
+    unsafe {
+        let Some(d3d_dev) = make_test_d3d12_device() else {
+            return;
+        };
+        let (dev, core, _helper, _wrapper) = make_nri_device(d3d_dev);
+
+        let get_desc: unsafe extern "win64" fn(*const NriDevice) -> *const NriDeviceDesc =
+            std::mem::transmute(core[0]);
+        let desc = &*get_desc(dev);
+        let expected_prog = d3d12_metal::metal::device()
+            .is_some_and(|d| d.supports_programmable_sample_positions());
+        assert_eq!(desc.is_programmable_sample_locations_supported, expected_prog);
+
+        let get_queue: unsafe extern "win64" fn(
+            *mut NriDevice,
+            u8,
+            *mut *mut NriCommandQueue,
+        ) -> u32 = std::mem::transmute(core[5]);
+        let create_alloc: unsafe extern "win64" fn(
+            *const NriCommandQueue,
+            u32,
+            *mut *mut NriCommandAllocator,
+        ) -> u32 = std::mem::transmute(core[6]);
+        let create_cmd: unsafe extern "win64" fn(
+            *mut NriCommandAllocator,
+            *mut *mut NriCommandBuffer,
+        ) -> u32 = std::mem::transmute(core[7]);
+        let destroy_alloc: unsafe extern "win64" fn(*mut NriCommandAllocator) =
+            std::mem::transmute(core[22]);
+        let destroy_cmd: unsafe extern "win64" fn(*mut NriCommandBuffer) =
+            std::mem::transmute(core[23]);
+        let begin_cmd: unsafe extern "win64" fn(
+            *mut NriCommandBuffer,
+            *const NriDescriptorPool,
+            u32,
+        ) -> u32 = std::mem::transmute(core[37]);
+        let end_cmd: unsafe extern "win64" fn(*mut NriCommandBuffer) -> u32 =
+            std::mem::transmute(core[38]);
+        let set_sample_pos: unsafe extern "win64" fn(
+            *mut NriCommandBuffer,
+            *const abi::NriSamplePosition,
+            u32,
+        ) = std::mem::transmute(core[51]);
+
+        let mut queue: *mut NriCommandQueue = ptr::null_mut();
+        let mut alloc: *mut NriCommandAllocator = ptr::null_mut();
+        let mut cmd: *mut NriCommandBuffer = ptr::null_mut();
+        assert_eq!(get_queue(dev, 0, &mut queue), NRI_RESULT_SUCCESS);
+        assert_eq!(create_alloc(queue, 0, &mut alloc), NRI_RESULT_SUCCESS);
+        assert_eq!(create_cmd(alloc, &mut cmd), NRI_RESULT_SUCCESS);
+        assert_eq!(begin_cmd(cmd, ptr::null(), 0), NRI_RESULT_SUCCESS);
+
+        // Pass unaligned NriSamplePosition array (offset +1 byte) including out-of-range i8s.
+        let mut unaligned = [0u8; 9];
+        let samples = [
+            abi::NriSamplePosition { x: -8, y: -8 },
+            abi::NriSamplePosition { x: -4, y: 4 },
+            abi::NriSamplePosition { x: 0, y: 0 },
+            abi::NriSamplePosition { x: 127, y: -128 },
+        ];
+        ptr::copy_nonoverlapping(samples.as_ptr() as *const u8, unaligned.as_mut_ptr().add(1), 8);
+        set_sample_pos(
+            cmd,
+            unaligned.as_ptr().add(1) as *const abi::NriSamplePosition,
+            4,
+        );
+        assert_eq!(end_cmd(cmd), NRI_RESULT_SUCCESS);
+        crate::d3d12::cs::flush();
+
+        let cl = crate::d3d12::cmdlist::from_ptr((*cmd).d3d12_list).unwrap();
+        let got = cl.state.lock().unwrap().l.sample_positions();
+        assert_eq!(
+            got,
+            vec![(0.0, 0.0), (0.25, 0.75), (0.5, 0.5), (15.0 / 16.0, 0.0)]
+        );
+
+        // Reset custom sample positions back to hardware defaults with null/0.
+        assert_eq!(begin_cmd(cmd, ptr::null(), 0), NRI_RESULT_SUCCESS);
+        set_sample_pos(cmd, ptr::null(), 0);
+        assert_eq!(end_cmd(cmd), NRI_RESULT_SUCCESS);
+        crate::d3d12::cs::flush();
+        assert!(cl.state.lock().unwrap().l.sample_positions().is_empty());
+
+        destroy_cmd(cmd);
+        destroy_alloc(alloc);
+        nriDestroyDevice(dev);
+        com_release(d3d_dev);
+    }
+}
+
+#[test]
+fn nri_pipeline_statistics_and_accel_compacted_size_query_pools() {
+    use d3d12_metal::metal::query::PipelineStatisticsData;
+
+    unsafe {
+        let Some(d3d_dev) = make_test_d3d12_device() else {
+            return;
+        };
+        let (dev, core, helper, wrapper) = make_nri_device(d3d_dev);
+
+        let get_query_size: unsafe extern "win64" fn(*const NriQueryPool) -> u32 =
+            std::mem::transmute(core[2]);
+        let get_queue: unsafe extern "win64" fn(
+            *mut NriDevice,
+            u8,
+            *mut *mut NriCommandQueue,
+        ) -> u32 = std::mem::transmute(core[5]);
+        let create_alloc: unsafe extern "win64" fn(
+            *const NriCommandQueue,
+            u32,
+            *mut *mut NriCommandAllocator,
+        ) -> u32 = std::mem::transmute(core[6]);
+        let create_cmd: unsafe extern "win64" fn(
+            *mut NriCommandAllocator,
+            *mut *mut NriCommandBuffer,
+        ) -> u32 = std::mem::transmute(core[7]);
+        let create_buf: unsafe extern "win64" fn(
+            *mut NriDevice,
+            *const NriBufferDesc,
+            *mut *mut NriBuffer,
+        ) -> u32 = std::mem::transmute(core[9]);
+        let create_qp: unsafe extern "win64" fn(
+            *mut NriDevice,
+            *const NriQueryPoolDesc,
+            *mut *mut NriQueryPool,
+        ) -> u32 = std::mem::transmute(core[20]);
+        let destroy_alloc: unsafe extern "win64" fn(*mut NriCommandAllocator) =
+            std::mem::transmute(core[22]);
+        let destroy_cmd: unsafe extern "win64" fn(*mut NriCommandBuffer) =
+            std::mem::transmute(core[23]);
+        let destroy_buf: unsafe extern "win64" fn(*mut NriBuffer) = std::mem::transmute(core[25]);
+        let destroy_qp: unsafe extern "win64" fn(*mut NriQueryPool) = std::mem::transmute(core[31]);
+        let free_mem: unsafe extern "win64" fn(*mut NriMemory) = std::mem::transmute(core[36]);
+        let begin_cmd: unsafe extern "win64" fn(
+            *mut NriCommandBuffer,
+            *const NriDescriptorPool,
+            u32,
+        ) -> u32 = std::mem::transmute(core[37]);
+        let end_cmd: unsafe extern "win64" fn(*mut NriCommandBuffer) -> u32 =
+            std::mem::transmute(core[38]);
+        let begin_query: unsafe extern "win64" fn(*mut NriCommandBuffer, *const NriQueryPool, u32) =
+            std::mem::transmute(core[61]);
+        let end_query: unsafe extern "win64" fn(*mut NriCommandBuffer, *const NriQueryPool, u32) =
+            std::mem::transmute(core[62]);
+        let copy_queries: unsafe extern "win64" fn(
+            *mut NriCommandBuffer,
+            *const NriQueryPool,
+            u32,
+            u32,
+            *mut NriBuffer,
+            u64,
+        ) = std::mem::transmute(core[71]);
+        let queue_submit: unsafe extern "win64" fn(*mut NriCommandQueue, *const NriQueueSubmitDesc) =
+            std::mem::transmute(core[77]);
+        let map_buf: unsafe extern "win64" fn(*mut NriBuffer, u64, u64) -> *mut u8 =
+            std::mem::transmute(core[84]);
+        let unmap_buf: unsafe extern "win64" fn(*mut NriBuffer) = std::mem::transmute(core[85]);
+        let set_qp_name: unsafe extern "win64" fn(*mut NriQueryPool, *const u8) =
+            std::mem::transmute(core[97]);
+        let alloc_bind: unsafe extern "win64" fn(
+            *mut NriDevice,
+            *const NriResourceGroupDesc,
+            *mut *mut NriMemory,
+        ) -> u32 = std::mem::transmute(helper[1]);
+        let wait_idle: unsafe extern "win64" fn(*mut NriCommandQueue) -> u32 =
+            std::mem::transmute(helper[4]);
+        let create_as_d3d: unsafe extern "win64" fn(
+            *mut NriDevice,
+            *const NriAccelerationStructureD3D12Desc,
+            *mut *mut NriAccelerationStructure,
+        ) -> u32 = std::mem::transmute(wrapper[4]);
+
+        // Validation: zero capacity and unknown query type must fail cleanly.
+        let mut bad_qp: *mut NriQueryPool = ptr::null_mut();
+        let zero_desc = NriQueryPoolDesc {
+            query_type: 2,
+            _pad0: [0; 3],
+            capacity: 0,
+            pipeline_stats_mask: 0,
+            _pad1: 0,
+            physical_device_mask: 0,
+        };
+        assert_eq!(create_qp(dev, &zero_desc, &mut bad_qp), NRI_RESULT_INVALID_ARGUMENT);
+        let bad_ty_desc = NriQueryPoolDesc {
+            query_type: 99,
+            _pad0: [0; 3],
+            capacity: 4,
+            pipeline_stats_mask: 0,
+            _pad1: 0,
+            physical_device_mask: 0,
+        };
+        assert_eq!(create_qp(dev, &bad_ty_desc, &mut bad_qp), NRI_RESULT_INVALID_ARGUMENT);
+
+        // 1. PIPELINE_STATISTICS query pool (query_type = 2, stride = 88 bytes).
+        let ps_desc = NriQueryPoolDesc {
+            query_type: 2,
+            _pad0: [0; 3],
+            capacity: 4,
+            pipeline_stats_mask: 0xFFFF,
+            _pad1: 0,
+            physical_device_mask: 0,
+        };
+        let mut ps_pool: *mut NriQueryPool = ptr::null_mut();
+        assert_eq!(create_qp(dev, &ps_desc, &mut ps_pool), NRI_RESULT_SUCCESS);
+        assert!(!ps_pool.is_null());
+        assert_eq!(
+            get_query_size(ps_pool),
+            std::mem::size_of::<PipelineStatisticsData>() as u32
+        );
+        set_qp_name(ps_pool, b"nri_ps_pool\0".as_ptr());
+
+        // 2. ACCELERATION_STRUCTURE_COMPACTED_SIZE query pool (query_type = 3, stride = 8 bytes).
+        let as_qp_desc = NriQueryPoolDesc {
+            query_type: 3,
+            _pad0: [0; 3],
+            capacity: 4,
+            pipeline_stats_mask: 0,
+            _pad1: 0,
+            physical_device_mask: 0,
+        };
+        let mut as_pool: *mut NriQueryPool = ptr::null_mut();
+        assert_eq!(create_qp(dev, &as_qp_desc, &mut as_pool), NRI_RESULT_SUCCESS);
+        assert!(!as_pool.is_null());
+        assert_eq!(get_query_size(as_pool), 8);
+        set_qp_name(as_pool, b"nri_as_compacted_pool\0".as_ptr());
+
+        // Allocate readback buffers for both pools (pre-filled with non-zero sentinel bytes).
+        let ps_rb_size = (std::mem::size_of::<PipelineStatisticsData>() * 2) as u64;
+        let rb_ps_desc = NriBufferDesc {
+            size: ps_rb_size,
+            structure_stride: 0,
+            usage_mask: 0,
+            _pad0: 0,
+            physical_device_mask: 0,
+            _pad1: 0,
+        };
+        let rb_as_desc = NriBufferDesc {
+            size: 32,
+            structure_stride: 0,
+            usage_mask: 0,
+            _pad0: 0,
+            physical_device_mask: 0,
+            _pad1: 0,
+        };
+        let mut rb_ps: *mut NriBuffer = ptr::null_mut();
+        let mut rb_as: *mut NriBuffer = ptr::null_mut();
+        assert_eq!(create_buf(dev, &rb_ps_desc, &mut rb_ps), NRI_RESULT_SUCCESS);
+        assert_eq!(create_buf(dev, &rb_as_desc, &mut rb_as), NRI_RESULT_SUCCESS);
+        let rb_bufs = [rb_ps, rb_as];
+        let rg_rb = NriResourceGroupDesc {
+            memory_location: 2, // HOST_READBACK
+            _pad0: [0; 7],
+            textures: ptr::null(),
+            texture_num: 0,
+            _pad1: 0,
+            buffers: rb_bufs.as_ptr(),
+            buffer_num: 2,
+            _pad2: 0,
+        };
+        let mut rb_mem: *mut NriMemory = ptr::null_mut();
+        assert_eq!(alloc_bind(dev, &rg_rb, &mut rb_mem), NRI_RESULT_SUCCESS);
+
+        let ps_p = map_buf(rb_ps, 0, ps_rb_size);
+        ptr::write_bytes(ps_p, 0xCC, ps_rb_size as usize);
+        unmap_buf(rb_ps);
+        let as_p = map_buf(rb_as, 0, 32);
+        ptr::write_bytes(as_p, 0xDD, 32);
+        unmap_buf(rb_as);
+
+        // Create a real D3D12 acceleration-structure result buffer & build an empty BLAS so
+        // EmitRaytracingAccelerationStructurePostbuildInfo emits a genuine compacted size.
+        let as_props = d3d12_metal::types::HeapProperties {
+            Type: d3d12_metal::types::heap_type::DEFAULT,
+            ..Default::default()
+        };
+        let as_rdesc = d3d12_metal::types::ResourceDesc {
+            Dimension: d3d12_metal::types::dim::BUFFER,
+            Width: d3d12_metal::rt::accel::result_size(0),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            Flags: d3d12_metal::types::resource_flags::ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut d3d_as_res: *mut c_void = ptr::null_mut();
+        assert!(
+            abi::d3d12_dev_create_committed_resource(
+                d3d_dev,
+                &as_props,
+                0,
+                &as_rdesc,
+                0x40_0000, // D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE
+                ptr::null(),
+                &mut d3d_as_res,
+            ) >= 0
+        );
+        let as_va = abi::d3d12_res_get_gpu_va(d3d_as_res);
+        assert_ne!(as_va, 0);
+
+        let wrap_as_desc = NriAccelerationStructureD3D12Desc {
+            d3d12_resource: d3d_as_res,
+            scratch_data_size_in_bytes: 0,
+            update_scratch_data_size_in_bytes: 0,
+        };
+        let mut nri_as: *mut NriAccelerationStructure = ptr::null_mut();
+        assert_eq!(create_as_d3d(dev, &wrap_as_desc, &mut nri_as), NRI_RESULT_SUCCESS);
+        assert!(!nri_as.is_null());
+
+        let mut queue: *mut NriCommandQueue = ptr::null_mut();
+        let mut alloc: *mut NriCommandAllocator = ptr::null_mut();
+        let mut cmd: *mut NriCommandBuffer = ptr::null_mut();
+        assert_eq!(get_queue(dev, 0, &mut queue), NRI_RESULT_SUCCESS);
+        assert_eq!(create_alloc(queue, 0, &mut alloc), NRI_RESULT_SUCCESS);
+        assert_eq!(create_cmd(alloc, &mut cmd), NRI_RESULT_SUCCESS);
+        assert_eq!(begin_cmd(cmd, ptr::null(), 0), NRI_RESULT_SUCCESS);
+
+        // Record PIPELINE_STATISTICS queries 0 and 1, then copy into rb_ps.
+        begin_query(cmd, ps_pool, 0);
+        end_query(cmd, ps_pool, 0);
+        begin_query(cmd, ps_pool, 1);
+        end_query(cmd, ps_pool, 1);
+        copy_queries(cmd, ps_pool, 0, 2, rb_ps, 0);
+
+        // Build empty BLAS into d3d_as_res (vtable slot 72) and write compacted size into as_pool[1].
+        let build_desc = d3d12_metal::rt::d3d::BuildDesc {
+            DestAccelerationStructureData: as_va,
+            Inputs: d3d12_metal::rt::d3d::BuildInputs {
+                Type: d3d12_metal::rt::d3d::TYPE_BOTTOM_LEVEL,
+                Flags: d3d12_metal::rt::d3d::build_flags::ALLOW_COMPACTION,
+                NumDescs: 0,
+                DescsLayout: d3d12_metal::rt::d3d::LAYOUT_ARRAY,
+                Descs: 0,
+            },
+            SourceAccelerationStructureData: 0,
+            ScratchAccelerationStructureData: 0,
+        };
+        let lvt = ptr::read_unaligned((*cmd).d3d12_list as *const *const usize);
+        let build_as: unsafe extern "win64" fn(
+            *mut c_void,
+            *const d3d12_metal::rt::d3d::BuildDesc,
+            u32,
+            *const d3d12_metal::rt::d3d::PostbuildInfoDesc,
+        ) = std::mem::transmute(ptr::read_unaligned(lvt.add(72)));
+        build_as((*cmd).d3d12_list, &build_desc, 0, ptr::null());
+
+        // Safe no-op Begin/EndQuery on AccelCompactedSize pool must not trap.
+        begin_query(cmd, as_pool, 0);
+        end_query(cmd, as_pool, 0);
+
+        // Emit compacted size into query slot 1 and copy slots [0, 1] into rb_as.
+        let as_const: *const NriAccelerationStructure = nri_as;
+        cmdlist::rt_cmd_write_acceleration_structures_sizes(cmd, &as_const, 1, as_pool, 1);
+        copy_queries(cmd, as_pool, 0, 2, rb_as, 0);
+
+        assert_eq!(end_cmd(cmd), NRI_RESULT_SUCCESS);
+        let cb_ptr: *const NriCommandBuffer = cmd;
+        let submit = NriQueueSubmitDesc {
+            command_buffers: &cb_ptr,
+            command_buffer_num: 1,
+            physical_device_index: 0,
+        };
+        queue_submit(queue, &submit);
+        assert_eq!(wait_idle(queue), NRI_RESULT_SUCCESS);
+
+        // Verify PIPELINE_STATISTICS readback: two zeroed 88-byte records overwrote 0xCC sentinels.
+        let ps_out = map_buf(rb_ps, 0, ps_rb_size);
+        let rec0 = ptr::read_unaligned(ps_out as *const PipelineStatisticsData);
+        let rec1 = ptr::read_unaligned((ps_out as *const PipelineStatisticsData).add(1));
+        unmap_buf(rb_ps);
+        assert_eq!(rec0, PipelineStatisticsData::default());
+        assert_eq!(rec1, PipelineStatisticsData::default());
+
+        // Verify ACCELERATION_STRUCTURE_COMPACTED_SIZE readback:
+        // slot 0 stayed 0 (zero-initialized), slot 1 received exact GPU-emitted BLAS compacted size!
+        let as_out = map_buf(rb_as, 0, 32);
+        let slot0 = ptr::read_unaligned(as_out as *const u64);
+        let slot1 = ptr::read_unaligned((as_out as *const u64).add(1));
+        unmap_buf(rb_as);
+        assert_eq!(slot0, 0, "unwritten compacted-size query slot 0 must stay 0");
+        assert_eq!(
+            slot1,
+            d3d12_metal::rt::accel::result_size(0),
+            "slot 1 must contain real GPU-emitted BLAS compacted size"
+        );
+
+        drop(Box::from_raw(nri_as));
+        com_release(d3d_as_res);
+        destroy_cmd(cmd);
+        destroy_alloc(alloc);
+        destroy_qp(ps_pool);
+        destroy_qp(as_pool);
+        destroy_buf(rb_ps);
+        destroy_buf(rb_as);
+        free_mem(rb_mem);
+        nriDestroyDevice(dev);
+        com_release(d3d_dev);
+    }
+}

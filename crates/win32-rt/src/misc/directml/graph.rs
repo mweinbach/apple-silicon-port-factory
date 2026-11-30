@@ -438,8 +438,8 @@ pub(super) unsafe fn run_initialize(ops: &[Arc<CompiledOpState>], bt: &BindingTa
     }
 }
 
-fn map_fused_act(act: Option<FusedAct>) -> DmlFusedActivation {
-    match act {
+fn map_fused_act(act: Option<FusedAct>) -> Option<DmlFusedActivation> {
+    Some(match act {
         None => DmlFusedActivation::None,
         Some(FusedAct::Identity) => DmlFusedActivation::Identity,
         Some(FusedAct::Relu) => DmlFusedActivation::Relu,
@@ -456,8 +456,14 @@ fn map_fused_act(act: Option<FusedAct>) -> DmlFusedActivation {
         Some(FusedAct::ThresholdedRelu(a)) => DmlFusedActivation::ThresholdedRelu(a),
         Some(FusedAct::Gelu) => DmlFusedActivation::Gelu,
         Some(FusedAct::Celu(a)) => DmlFusedActivation::Celu(a),
-        Some(FusedAct::Clip(lo, hi)) => DmlFusedActivation::Clip(lo, hi),
-    }
+        Some(FusedAct::Clip(lo, hi)) => DmlFusedActivation::Clip(lo as f32, hi as f32),
+        Some(
+            FusedAct::ParametricSoftplus(_, _)
+            | FusedAct::Shrink(_, _)
+            | FusedAct::Swish(_)
+            | FusedAct::HardSwish(_, _),
+        ) => return None,
+    })
 }
 
 /// Computes a single flat batch stride (in elements) when `td`'s leading batch dimensions
@@ -684,6 +690,9 @@ unsafe fn try_run_gemm_gpu(
         }
     }
 
+    let Some(activation) = map_fused_act(*fused) else {
+        return false;
+    };
     let desc = DmlGemmDesc {
         dtype,
         batches,
@@ -701,7 +710,7 @@ unsafe fn try_run_gemm_gpu(
         c_row_stride_elems: c_row_stride,
         c_col_stride_elems: c_col_stride,
         has_c,
-        activation: map_fused_act(*fused),
+        activation,
     };
     let c_arg = c_res_pair.as_ref().map(|(r, off)| (&**r, *off));
     match dml_gpu::try_execute_gemm((&*a_res, a_off), (&*b_res, b_off), c_arg, (&*out_res, out_off), &desc) {
@@ -725,16 +734,23 @@ pub(super) unsafe fn run_single_op(
     let out_descs = spec.output_descs();
     let persist_buf = bt.persistent.first_buffer();
 
-    // Flatten bindings: allow either N separate Buffer slots OR a single BufferArray (e.g. Join).
-    let flat_inputs: Vec<Option<BufferBinding>> =
-        if bt.inputs.len() == 1 && in_descs.len() > 1 {
-            match &bt.inputs[0] {
-                BindingSlot::BufferArray(arr) => arr.iter().cloned().map(Some).collect(),
-                _ => bt.inputs.iter().map(|s| s.first_buffer().cloned()).collect(),
+    // Flatten bindings: allow separate Buffer slots OR BufferArray entries (e.g. Join, Quantize).
+    let flatten_slots = |slots: &[BindingSlot]| -> Vec<Option<BufferBinding>> {
+        let mut flat = Vec::with_capacity(slots.len());
+        for s in slots {
+            match s {
+                BindingSlot::None => flat.push(None),
+                BindingSlot::Buffer(b) => flat.push(Some(b.clone())),
+                BindingSlot::BufferArray(arr) => {
+                    for b in arr {
+                        flat.push(Some(b.clone()));
+                    }
+                }
             }
-        } else {
-            bt.inputs.iter().map(|s| s.first_buffer().cloned()).collect()
-        };
+        }
+        flat
+    };
+    let flat_inputs = flatten_slots(&bt.inputs);
 
     if try_run_gemm_gpu(compiled, spec, &flat_inputs, persist_buf, bt) {
         return;
@@ -779,15 +795,7 @@ pub(super) unsafe fn run_single_op(
         execute_op(spec, &in_slices, &mut out_slices);
     }
 
-    let flat_outputs: Vec<Option<BufferBinding>> =
-        if bt.outputs.len() == 1 && out_descs.len() > 1 {
-            match &bt.outputs[0] {
-                BindingSlot::BufferArray(arr) => arr.iter().cloned().map(Some).collect(),
-                _ => bt.outputs.iter().map(|s| s.first_buffer().cloned()).collect(),
-            }
-        } else {
-            bt.outputs.iter().map(|s| s.first_buffer().cloned()).collect()
-        };
+    let flat_outputs = flatten_slots(&bt.outputs);
 
     for (i, out_data) in owned_outputs.into_iter().enumerate() {
         if let (Some(bytes), Some(Some(bb))) = (out_data, flat_outputs.get(i)) {

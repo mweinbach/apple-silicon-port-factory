@@ -2,14 +2,30 @@
 //! `SHGetFileInfoA/W`, path utilities. `ShellExecute*` safely refuses host
 //! process launching.
 
+use crate::kernel32::file::{FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY};
 use crate::strings::{from_wide, write_wide_trunc};
 use crate::types::*;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
+const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[
+    (16, "ILFindLastID"),
+    (17, "ILRemoveLastID"),
+    (18, "ILClone"),
+    (19, "ILCloneFirst"),
+    (21, "ILIsEqual"),
+    (25, "ILCombine"),
+    (152, "ILGetSize"),
+    (153, "ILGetNext"),
+    (155, "ILFree"),
+    (157, "ILCreateFromPath"),
+    (162, "SHSimpleIDListFromPath"),
     (165, "SHCreateDirectory"),
+    (189, "ILCreateFromPathA"),
+    (190, "ILCreateFromPathW"),
     (680, "IsUserAnAdmin"),
 ];
 
@@ -18,6 +34,7 @@ fn user() -> String {
 }
 
 /// Windows path for a CSIDL value (resolves via `crate::path` to `~/Translator/*`).
+/// Based on Wine 11.23 `dlls/shell32/shellpath.c` (LGPL-2.1-or-later).
 fn csidl_path(csidl: i32) -> Option<String> {
     let u = user();
     Some(match csidl & 0xFF {
@@ -27,16 +44,21 @@ fn csidl_path(csidl: i32) -> Option<String> {
         0x06 => format!("C:\\users\\{u}\\Favorites"),
         0x07 => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
         0x08 => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Recent"),
+        0x09 => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\SendTo"),
         0x0B => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"),
         0x0D => format!("C:\\users\\{u}\\Music"),
         0x0E => format!("C:\\users\\{u}\\Videos"),
         0x14 => "C:\\Windows\\Fonts".into(),
         0x15 => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Templates"),
+        0x16 => "C:\\ProgramData\\Microsoft\\Windows\\Start Menu".into(),
+        0x17 => "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs".into(),
+        0x18 => "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup".into(),
         0x19 => "C:\\users\\Public\\Desktop".into(),
         0x1A => format!("C:\\users\\{u}\\AppData\\Roaming"),
         0x1C => format!("C:\\users\\{u}\\AppData\\Local"),
         0x20 => format!("C:\\users\\{u}\\AppData\\Local\\Microsoft\\Windows\\INetCache"),
         0x21 => format!("C:\\users\\{u}\\AppData\\Local\\Microsoft\\Windows\\INetCookies"),
+        0x22 => format!("C:\\users\\{u}\\AppData\\Local\\Microsoft\\Windows\\History"),
         0x23 => "C:\\ProgramData".into(),
         0x24 => "C:\\Windows".into(),
         0x25 => "C:\\Windows\\System32".into(),
@@ -47,10 +69,15 @@ fn csidl_path(csidl: i32) -> Option<String> {
         0x2A => "C:\\Program Files (x86)".into(),
         0x2B => "C:\\Program Files\\Common Files".into(),
         0x2C => "C:\\Program Files (x86)\\Common Files".into(),
+        0x2D => "C:\\ProgramData\\Microsoft\\Windows\\Templates".into(),
         0x2E => "C:\\users\\Public\\Documents".into(),
+        0x2F => "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools".into(),
+        0x30 => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Administrative Tools"),
         0x35 => "C:\\users\\Public\\Music".into(),
         0x36 => "C:\\users\\Public\\Pictures".into(),
         0x37 => "C:\\users\\Public\\Videos".into(),
+        0x38 => "C:\\Windows\\resources".into(),
+        0x3B => format!("C:\\users\\{u}\\AppData\\Local\\Microsoft\\Windows\\Burn\\Burn"),
         _ => return None,
     })
 }
@@ -74,9 +101,23 @@ fn known_folder_path(guid: &str) -> Option<String> {
         "{EDC0FE71-98D8-4F4A-B920-C8DC133CB165}" => format!("C:\\users\\{u}\\Videos\\Captures"),
         "{5E6C858F-0E22-4760-9AFE-EA3317B67173}" => format!("C:\\users\\{u}"),
         "{1777F761-68AD-4D8A-87BD-30B759FA33DD}" => format!("C:\\users\\{u}\\Favorites"),
+        "{56784854-C6CB-462B-8169-88E350ACB882}" => format!("C:\\users\\{u}\\Contacts"),
+        "{BFB9D5E0-C6A9-404C-B2B2-AE6DB6AF4968}" => format!("C:\\users\\{u}\\Links"),
+        "{7D1D3A04-DEBB-4115-95CF-2F29DA2920DA}" => format!("C:\\users\\{u}\\Searches"),
+        "{DE92C1C7-837F-4F69-A3BB-86E631204A23}" => format!("C:\\users\\{u}\\Music\\Playlists"),
         "{A63293E8-664E-48DB-A079-DF759E0509F7}" => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Templates"),
+        "{625B53C3-AB48-4EC1-BA1F-A1EF4146FC19}" => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu"),
+        "{A77F5D77-2E2B-44C3-A6A2-ABA601054A51}" => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"),
+        "{B97D20BB-F46A-4C97-BA10-5E3608430854}" => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\Startup"),
+        "{AE50C081-EBD2-438A-8655-8A092E34987A}" => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\Recent"),
+        "{8983036C-27C0-404B-8F08-102D10DCFD74}" => format!("C:\\users\\{u}\\AppData\\Roaming\\Microsoft\\Windows\\SendTo"),
+        "{352481E8-33BE-4251-BA85-6007CAEDCF9D}" => format!("C:\\users\\{u}\\AppData\\Local\\Microsoft\\Windows\\INetCache"),
+        "{2B0F765D-C0E9-4171-908E-08A611B84FF6}" => format!("C:\\users\\{u}\\AppData\\Local\\Microsoft\\Windows\\INetCookies"),
+        "{D9DC8A3B-B784-432E-A781-5A1130A75963}" => format!("C:\\users\\{u}\\AppData\\Local\\Microsoft\\Windows\\History"),
+        "{054FAE61-4DD8-4787-80B6-090220C4B700}" => format!("C:\\users\\{u}\\AppData\\Local\\Microsoft\\Windows\\GameExplorer"),
         // Public / Shared folders
         "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}" => "C:\\ProgramData".into(),
+        "{0762D272-C50A-4BB0-A382-697DCD729B80}" => "C:\\users".into(),
         "{DFDF76A2-C82A-4D63-906A-5644AC457385}" => "C:\\users\\Public".into(),
         "{ED4824AF-DCE4-45A8-81E2-FC7965083634}" => "C:\\users\\Public\\Documents".into(),
         "{C4AA340D-F20F-4863-AFEF-F87EF2E6BA25}" => "C:\\users\\Public\\Desktop".into(),
@@ -84,11 +125,17 @@ fn known_folder_path(guid: &str) -> Option<String> {
         "{B6EBFB86-6907-413C-9AF7-4FC2ABF07CC5}" => "C:\\users\\Public\\Pictures".into(),
         "{3214FAB5-9757-4298-BB61-92A9DEAA44FF}" => "C:\\users\\Public\\Music".into(),
         "{2400183A-6185-49FB-A2D8-4A392A602BA3}" => "C:\\users\\Public\\Videos".into(),
+        "{DEBF2536-E1A8-4C59-B6A2-414586476AEA}" => "C:\\ProgramData\\Microsoft\\Windows\\GameExplorer".into(),
+        "{A4115719-D62E-491D-AA7C-E74B8BE3B067}" => "C:\\ProgramData\\Microsoft\\Windows\\Start Menu".into(),
+        "{0139D44E-6AFE-49F2-8690-3DAFCAE6FFB8}" => "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs".into(),
+        "{82A5EA35-D9CD-47C5-9629-E15D2F714E6E}" => "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup".into(),
+        "{B94237E7-57AC-4347-9151-B08C6C32D1F7}" => "C:\\ProgramData\\Microsoft\\Windows\\Templates".into(),
         // System & Program Files
         "{F38BF404-1D43-42F2-9305-67DE0B28FC23}" => "C:\\Windows".into(),
         "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}" => "C:\\Windows\\System32".into(),
         "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}" => "C:\\Windows\\SysWOW64".into(),
         "{FD228CB7-AE11-4AE3-864C-16F3910AB8FE}" => "C:\\Windows\\Fonts".into(),
+        "{8AD10C31-2ADB-4296-A8F7-E4701232C972}" => "C:\\Windows\\resources".into(),
         "{905E63B6-C1BF-494E-B29C-65B732D3D21A}" | "{6D809377-6AF0-444B-8957-A3773F02200E}" => "C:\\Program Files".into(),
         "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}" => "C:\\Program Files (x86)".into(),
         "{F7F1ED05-9F6D-47A2-AAAE-29D317C6F066}" | "{6365D5A7-0F0D-45E5-87F6-0DA56B6A4F7D}" => "C:\\Program Files\\Common Files".into(),
@@ -103,53 +150,109 @@ fn ensure_dir(win: &str) {
     }
 }
 
-pub unsafe extern "win64" fn SHGetFolderPathW(
+const CSIDL_FLAG_CREATE: i32 = 0x8000;
+const KF_FLAG_NOT_PARENT_RELATIVE: u32 = 0x0000_0200;
+const KF_FLAG_DEFAULT_PATH: u32 = 0x0000_0400;
+const KF_FLAG_CREATE: u32 = 0x0000_8000;
+
+/// Based on Wine 11.23 `dlls/shell32/shellpath.c` (`SHGetFolderPathAndSubDirW`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHGetFolderPathAndSubDirW(
     _hwnd: HWND,
     csidl: i32,
     _tok: HANDLE,
-    _flags: u32,
+    flags: u32,
+    sub_path: LPCWSTR,
+    path: *mut u16,
+) -> HRESULT {
+    if flags > 1 {
+        return E_INVALIDARG;
+    }
+    let Some(mut base) = csidl_path(csidl) else {
+        log::debug!("SHGetFolderPathW: unknown CSIDL 0x{csidl:x} -> E_INVALIDARG");
+        return E_INVALIDARG;
+    };
+    if !sub_path.is_null() {
+        let sub = from_wide(sub_path);
+        if !sub.is_empty() {
+            let trimmed = sub.trim_start_matches(['\\', '/']);
+            if !trimmed.is_empty() {
+                if !base.ends_with('\\') {
+                    base.push('\\');
+                }
+                base.push_str(&trimmed.replace('/', "\\"));
+            }
+        }
+    }
+    if base.encode_utf16().count() >= 260 {
+        return hresult_from_win32(ERROR_FILENAME_EXCED_RANGE);
+    }
+    if (csidl & CSIDL_FLAG_CREATE) != 0 {
+        ensure_dir(&base);
+    }
+    if !path.is_null() {
+        write_wide_trunc(&base, path, 260);
+    }
+    S_OK
+}
+
+pub unsafe extern "win64" fn SHGetFolderPathAndSubDirA(
+    hwnd: HWND,
+    csidl: i32,
+    tok: HANDLE,
+    flags: u32,
+    sub_path: LPCSTR,
+    path: *mut u8,
+) -> HRESULT {
+    let sub_w = if !sub_path.is_null() {
+        let s = crate::strings::from_ansi(sub_path);
+        if s.is_empty() { None } else { Some(crate::strings::to_wide_z(&s)) }
+    } else {
+        None
+    };
+    let mut wide_out = [0u16; 260];
+    let out_ptr = if path.is_null() { std::ptr::null_mut() } else { wide_out.as_mut_ptr() };
+    let hr = SHGetFolderPathAndSubDirW(
+        hwnd,
+        csidl,
+        tok,
+        flags,
+        sub_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+        out_ptr,
+    );
+    if hr >= 0 && !path.is_null() {
+        let s = from_wide(wide_out.as_ptr());
+        crate::strings::write_ansi_trunc(&s, path, 260);
+    }
+    hr
+}
+
+pub unsafe extern "win64" fn SHGetFolderPathW(
+    hwnd: HWND,
+    csidl: i32,
+    tok: HANDLE,
+    flags: u32,
     path: *mut u16,
 ) -> HRESULT {
     if path.is_null() {
         return E_INVALIDARG;
     }
-    match csidl_path(csidl) {
-        Some(p) => {
-            if csidl & 0x8000 != 0 {
-                ensure_dir(&p);
-            }
-            write_wide_trunc(&p, path, 260);
-            S_OK
-        }
-        None => {
-            log::debug!("SHGetFolderPathW: unknown CSIDL 0x{csidl:x} -> E_INVALIDARG");
-            E_INVALIDARG
-        }
-    }
+    SHGetFolderPathAndSubDirW(hwnd, csidl, tok, flags, std::ptr::null(), path)
 }
 
 pub unsafe extern "win64" fn SHGetFolderPathA(
-    _hwnd: HWND,
+    hwnd: HWND,
     csidl: i32,
-    _tok: HANDLE,
-    _flags: u32,
+    tok: HANDLE,
+    flags: u32,
     path: *mut u8,
 ) -> HRESULT {
     if path.is_null() {
         return E_INVALIDARG;
     }
-    match csidl_path(csidl) {
-        Some(p) => {
-            if csidl & 0x8000 != 0 {
-                ensure_dir(&p);
-            }
-            crate::strings::write_ansi_trunc(&p, path, 260);
-            S_OK
-        }
-        None => E_INVALIDARG,
-    }
+    SHGetFolderPathAndSubDirA(hwnd, csidl, tok, flags, std::ptr::null(), path)
 }
 
+/// Based on Wine 11.23 `dlls/shell32/shellpath.c` (`SHGetKnownFolderPath`, LGPL-2.1-or-later).
 pub unsafe extern "win64" fn SHGetKnownFolderPath(
     id: *const u8,
     flags: u32,
@@ -160,52 +263,164 @@ pub unsafe extern "win64" fn SHGetKnownFolderPath(
         return E_INVALIDARG;
     }
     std::ptr::write_unaligned(out, std::ptr::null_mut());
+    if (flags & (KF_FLAG_DEFAULT_PATH | KF_FLAG_NOT_PARENT_RELATIVE)) == KF_FLAG_NOT_PARENT_RELATIVE {
+        return E_INVALIDARG;
+    }
     let g = super::guid_string(id);
     match known_folder_path(&g) {
         Some(p) => {
-            const KF_FLAG_CREATE: u32 = 0x8000;
-            if flags & KF_FLAG_CREATE != 0 {
+            if (flags & KF_FLAG_CREATE) != 0 {
                 ensure_dir(&p);
             }
-            let w = crate::strings::to_wide_z(&p);
-            let mem = crate::heap::alloc(w.len() * 2, false) as *mut u16;
+            let mem = alloc_cotask_wide(&p);
             if mem.is_null() {
                 return E_OUTOFMEMORY;
             }
-            std::ptr::copy_nonoverlapping(w.as_ptr(), mem, w.len());
             std::ptr::write_unaligned(out, mem);
             S_OK
         }
         None => {
             log::debug!("SHGetKnownFolderPath: unknown folder {g} -> ERROR_FILE_NOT_FOUND");
-            0x8007_0002u32 as i32 // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
+            hresult_from_win32(err::ERROR_FILE_NOT_FOUND)
         }
     }
 }
 
-/// Returns a single LocalAlloc block: argv pointers followed by the strings.
-pub unsafe extern "win64" fn CommandLineToArgvW(cmd: *const u16, argc: *mut i32) -> *mut *mut u16 {
-    let s = if cmd.is_null() || std::ptr::read_unaligned(cmd) == 0 {
-        crate::process::config().cmdline.clone()
+/// Parse a Windows command line into UTF-16 argument vectors following Windows `CommandLineToArgvW`
+/// rules (executable path first-argument rules + 2n/2n+1 backslash + 3n/3n+1/3n+2 consecutive-quote
+/// rules).
+/// Based on Wine 11.23 `dlls/shcore/main.c` (`CommandLineToArgvW`, LGPL-2.1-or-later).
+fn split_cmdline_w_wine(units: &[u16]) -> Vec<Vec<u16>> {
+    let mut args: Vec<Vec<u16>> = Vec::new();
+    let len = units.len();
+    let mut i = 0usize;
+
+    // 1. First argument (executable path) follows special rules: no backslash escaping.
+    let mut arg0 = Vec::new();
+    if i < len && units[i] == b'"' as u16 {
+        i += 1;
+        while i < len {
+            let ch = units[i];
+            i += 1;
+            if ch == b'"' as u16 {
+                break;
+            }
+            arg0.push(ch);
+        }
     } else {
-        from_wide(cmd)
+        while i < len && units[i] != b' ' as u16 && units[i] != b'\t' as u16 {
+            arg0.push(units[i]);
+            i += 1;
+        }
+    }
+    arg0.push(0);
+    args.push(arg0);
+
+    // Skip whitespace to first parameter.
+    while i < len && (units[i] == b' ' as u16 || units[i] == b'\t' as u16) {
+        i += 1;
+    }
+    if i >= len {
+        return args;
+    }
+
+    // 2. Remaining arguments follow exact backslash + consecutive-quote rules.
+    let mut cur = Vec::new();
+    let mut qcount = 0usize;
+    let mut bcount = 0usize;
+    while i < len {
+        let ch = units[i];
+        if (ch == b' ' as u16 || ch == b'\t' as u16) && qcount == 0 {
+            cur.push(0);
+            args.push(std::mem::take(&mut cur));
+            bcount = 0;
+            while i < len && (units[i] == b' ' as u16 || units[i] == b'\t' as u16) {
+                i += 1;
+            }
+        } else if ch == b'\\' as u16 {
+            cur.push(ch);
+            bcount += 1;
+            i += 1;
+        } else if ch == b'"' as u16 {
+            if (bcount & 1) == 0 {
+                // Even number of backslashes: halve them and consume this quote into qcount.
+                let new_len = cur.len().saturating_sub(bcount / 2);
+                cur.truncate(new_len);
+                qcount += 1;
+            } else {
+                // Odd number of backslashes: halve them and emit a literal quote.
+                let new_len = cur.len().saturating_sub(bcount / 2 + 1);
+                cur.truncate(new_len);
+                cur.push(b'"' as u16);
+            }
+            i += 1;
+            bcount = 0;
+            // Consecutive quotes: every 3 quotes emits one literal '"'; remainder 2 closes quote.
+            while i < len && units[i] == b'"' as u16 {
+                qcount += 1;
+                if qcount == 3 {
+                    cur.push(b'"' as u16);
+                    qcount = 0;
+                }
+                i += 1;
+            }
+            if qcount == 2 {
+                qcount = 0;
+            }
+        } else {
+            cur.push(ch);
+            bcount = 0;
+            i += 1;
+        }
+    }
+    cur.push(0);
+    args.push(cur);
+    args
+}
+
+/// Returns a single LocalAlloc block: argv pointers followed by the strings.
+/// Based on Wine 11.23 `dlls/shcore/main.c` (`CommandLineToArgvW`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn CommandLineToArgvW(cmd: *const u16, argc: *mut i32) -> *mut *mut u16 {
+    if argc.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let wides: Vec<Vec<u16>> = if cmd.is_null() || std::ptr::read_unaligned(cmd) == 0 {
+        // Windows returns the current module executable path (1 argument) on empty command line.
+        let exe = crate::try_loader()
+            .and_then(|l| l.module_path(None))
+            .or_else(|| crate::process::try_config().map(|c| c.exe_path.clone()))
+            .unwrap_or_default();
+        vec![crate::strings::to_wide_z(&exe)]
+    } else {
+        let mut units = Vec::new();
+        let mut p = cmd;
+        loop {
+            let u = std::ptr::read_unaligned(p);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+            p = p.add(1);
+        }
+        split_cmdline_w_wine(&units)
     };
-    let args = crate::process::split_cmdline(&s);
-    let wides: Vec<Vec<u16>> = args.iter().map(|a| crate::strings::to_wide_z(a)).collect();
-    let ptrs = (args.len() + 1) * 8;
+    let ptrs = (wides.len() + 1) * std::mem::size_of::<*mut u16>();
     let total = ptrs + wides.iter().map(|w| w.len() * 2).sum::<usize>();
     let mem = crate::heap::alloc(total, true) as *mut u8;
+    if mem.is_null() {
+        return std::ptr::null_mut();
+    }
     let arr = mem as *mut *mut u16;
     let mut off = ptrs;
     for (i, w) in wides.iter().enumerate() {
         let dst = mem.add(off) as *mut u16;
-        std::ptr::copy_nonoverlapping(w.as_ptr(), dst, w.len());
+        std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, dst as *mut u8, w.len() * 2);
         std::ptr::write_unaligned(arr.add(i), dst);
         off += w.len() * 2;
     }
-    if !argc.is_null() {
-        std::ptr::write_unaligned(argc, args.len() as i32);
-    }
+    std::ptr::write_unaligned(arr.add(wides.len()), std::ptr::null_mut());
+    std::ptr::write_unaligned(argc, wides.len() as i32);
     arr
 }
 
@@ -1061,13 +1276,335 @@ pub unsafe extern "win64" fn IsUserAnAdmin() -> BOOL {
     TRUE
 }
 
+fn path_root_prefix_len(s: &str) -> usize {
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        if b.get(2) == Some(&b'\\') {
+            3
+        } else {
+            2
+        }
+    } else if b.starts_with(b"\\\\") {
+        2
+    } else if b.starts_with(b"\\") {
+        1
+    } else {
+        0
+    }
+}
+
+fn path_remove_file_spec_str(s: &str) -> Option<usize> {
+    if s.is_empty() {
+        return None;
+    }
+    let root_len = path_root_prefix_len(s);
+    if s.len() <= root_len {
+        return None;
+    }
+    let rest = &s[root_len..];
+    let new_len = if let Some(rel_bs) = rest.rfind('\\') {
+        let mut cut = root_len + rel_bs;
+        // If the character right before a trailing/mid backslash is also a backslash
+        // (e.g. `C:\a\\b` -> `C:\a`), collapse one doubled separator without crossing root.
+        if cut > root_len && cut < s.len() - 1 && s.as_bytes()[cut - 1] == b'\\' {
+            cut -= 1;
+        }
+        cut.max(root_len)
+    } else {
+        root_len
+    };
+    (new_len < s.len()).then_some(new_len)
+}
+
+const MAX_PATH_CHARS: usize = 260;
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathIsUNCServerShareW`, LGPL-2.1-or-later).
+fn is_unc_server_share_u16(s: &[u16]) -> bool {
+    if s.len() < 2 || s[0] != b'\\' as u16 || s[1] != b'\\' as u16 {
+        return false;
+    }
+    let mut seen_slash = false;
+    for &ch in &s[2..] {
+        if ch == b'\\' as u16 {
+            if seen_slash {
+                return false;
+            }
+            seen_slash = true;
+        }
+    }
+    seen_slash
+}
+
+fn is_drive_spec_u16(s: &[u16]) -> bool {
+    s.len() >= 2 && s[0] < 0x80 && (s[0] as u8).is_ascii_alphabetic() && s[1] == b':' as u16
+}
+
+fn is_unc_u16(s: &[u16]) -> bool {
+    s.len() >= 2 && s[0] == b'\\' as u16 && s[1] == b'\\' as u16 && s.get(2).copied() != Some(b'?' as u16)
+}
+
+fn is_relative_u16(s: &[u16]) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    !(s[0] == b'\\' as u16 || (s.len() >= 2 && s[1] == b':' as u16))
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathCanonicalizeW`, LGPL-2.1-or-later).
+fn canonicalize_u16(src: &[u16]) -> Option<Vec<u16>> {
+    if src.len() >= MAX_PATH_CHARS {
+        return None;
+    }
+    if src.is_empty() {
+        return Some(vec![b'\\' as u16]);
+    }
+    let mut dst: Vec<u16> = Vec::with_capacity(src.len() + 2);
+    let mut i = 0usize;
+
+    // Copy path root.
+    if src[0] == b'\\' as u16 {
+        dst.push(b'\\' as u16);
+        i = 1;
+    } else if src.len() >= 2 && src[1] == b':' as u16 {
+        dst.push(src[0]);
+        dst.push(src[1]);
+        i = 2;
+        if src.get(i) == Some(&(b'\\' as u16)) {
+            dst.push(b'\\' as u16);
+            i += 1;
+        }
+    }
+
+    while i < src.len() {
+        if src[i] == b'.' as u16 {
+            if src.get(i + 1) == Some(&(b'\\' as u16))
+                && (i == 0 || src[i - 1] == b'\\' as u16 || src[i - 1] == b':' as u16)
+            {
+                // Skip `.\`
+                i += 2;
+                continue;
+            } else if src.get(i + 1) == Some(&(b'.' as u16))
+                && !dst.is_empty()
+                && dst[dst.len() - 1] == b'\\' as u16
+            {
+                let mut d = dst.len();
+                if d > 1 && dst[d - 1] == b'\\' as u16 && (dst[d - 2] != b'\\' as u16 || d > 2) {
+                    if dst[d - 2] == b':' as u16 && (d > 3 || dst[d - 3] == b':' as u16) {
+                        d -= 2;
+                        while d > 0 && dst[d] != b'\\' as u16 {
+                            d -= 1;
+                        }
+                        if dst[d] == b'\\' as u16 {
+                            d += 1;
+                        } else {
+                            d = 0;
+                        }
+                    } else if dst[d - 2] != b':' as u16 && !is_unc_server_share_u16(&dst) {
+                        d -= 2;
+                    }
+                }
+                while d > 0 && (d == dst.len() || dst[d] != b'\\' as u16) {
+                    d -= 1;
+                }
+                dst.truncate(d);
+                if d == 0 {
+                    dst.push(b'\\' as u16);
+                    i += 1;
+                }
+                i += 2;
+                continue;
+            }
+        }
+        dst.push(src[i]);
+        i += 1;
+    }
+
+    // Append `\` to naked drive specs (`X:` -> `X:\`).
+    if dst.len() == 2 && dst[1] == b':' as u16 {
+        dst.push(b'\\' as u16);
+    }
+    if dst.len() >= MAX_PATH_CHARS {
+        return None;
+    }
+    Some(dst)
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathStripToRootW`, LGPL-2.1-or-later).
+fn strip_to_root_u16(s: &mut Vec<u16>) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if is_drive_spec_u16(s) {
+        if s.get(2) == Some(&(b'\\' as u16)) {
+            s.truncate(3);
+            return true;
+        }
+        return false;
+    }
+    if is_unc_u16(s) {
+        // Keep `\\server\share` (or `\\server\share\`).
+        let mut idx = 2usize;
+        while idx < s.len() && s[idx] != b'\\' as u16 {
+            idx += 1;
+        }
+        if idx >= s.len() || idx == 2 {
+            return false;
+        }
+        idx += 1; // skip first `\`
+        let share_start = idx;
+        while idx < s.len() && s[idx] != b'\\' as u16 {
+            idx += 1;
+        }
+        if idx == share_start {
+            return false;
+        }
+        s.truncate(idx);
+        return true;
+    }
+    if s[0] == b'\\' as u16 {
+        s.truncate(1);
+        return true;
+    }
+    false
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathCombineW`, LGPL-2.1-or-later).
+fn combine_u16(dir: Option<&[u16]>, file: Option<&[u16]>) -> Option<Vec<u16>> {
+    if dir.is_none() && file.is_none() {
+        return None;
+    }
+    if let Some(d) = dir {
+        if d.len() >= MAX_PATH_CHARS {
+            return None;
+        }
+    }
+    if let Some(f) = file {
+        if f.len() >= MAX_PATH_CHARS {
+            return None;
+        }
+    }
+    let dir_empty = dir.map_or(true, |d| d.is_empty());
+    let file_empty = file.map_or(true, |f| f.is_empty());
+
+    let mut tmp: Vec<u16>;
+    if file_empty && dir.is_some() {
+        tmp = dir.unwrap().to_vec();
+    } else if dir_empty || !is_relative_u16(file.unwrap()) {
+        let f = file.unwrap();
+        if dir_empty || f[0] != b'\\' as u16 || is_unc_u16(f) {
+            tmp = f.to_vec();
+        } else {
+            // File starts with single `\` (root-relative): strip dir to root, then append file[1..].
+            tmp = dir.unwrap().to_vec();
+            let _ = strip_to_root_u16(&mut tmp);
+            let f_rest = &f[1..];
+            if !tmp.is_empty() && tmp[tmp.len() - 1] != b'\\' as u16 {
+                tmp.push(b'\\' as u16);
+            }
+            if tmp.len() + f_rest.len() >= MAX_PATH_CHARS {
+                return None;
+            }
+            tmp.extend_from_slice(f_rest);
+        }
+    } else {
+        let f = file.unwrap();
+        tmp = dir.unwrap().to_vec();
+        if !tmp.is_empty() && tmp[tmp.len() - 1] != b'\\' as u16 {
+            tmp.push(b'\\' as u16);
+        }
+        if tmp.len() + f.len() >= MAX_PATH_CHARS {
+            return None;
+        }
+        tmp.extend_from_slice(f);
+    }
+    canonicalize_u16(&tmp)
+}
+
+unsafe fn read_u16_z(p: LPCWSTR) -> Vec<u16> {
+    let mut out = Vec::new();
+    let mut cur = p;
+    loop {
+        let ch = std::ptr::read_unaligned(cur);
+        if ch == 0 {
+            break;
+        }
+        out.push(ch);
+        cur = cur.add(1);
+    }
+    out
+}
+
+unsafe fn write_u16_z(dst: LPWSTR, units: &[u16], max_cch: usize) {
+    if dst.is_null() || max_cch == 0 {
+        return;
+    }
+    let n = units.len().min(max_cch - 1);
+    for (i, &u) in units[..n].iter().enumerate() {
+        std::ptr::write_unaligned(dst.add(i), u);
+    }
+    std::ptr::write_unaligned(dst.add(n), 0);
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathCanonicalizeW`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn PathCanonicalizeW(dst: LPWSTR, src: LPCWSTR) -> BOOL {
+    if !dst.is_null() {
+        std::ptr::write_unaligned(dst, 0);
+    }
+    if dst.is_null() || src.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let units = read_u16_z(src);
+    match canonicalize_u16(&units) {
+        Some(canon) => {
+            write_u16_z(dst, &canon, MAX_PATH_CHARS);
+            TRUE
+        }
+        None => {
+            crate::teb::set_last_error(ERROR_FILENAME_EXCED_RANGE);
+            FALSE
+        }
+    }
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathCanonicalizeA`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn PathCanonicalizeA(dst: LPSTR, src: LPCSTR) -> BOOL {
+    if !dst.is_null() {
+        std::ptr::write_unaligned(dst, 0);
+    }
+    if dst.is_null() || src.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let s = crate::strings::from_ansi(src);
+    let units: Vec<u16> = s.encode_utf16().collect();
+    match canonicalize_u16(&units) {
+        Some(canon) => {
+            let out = String::from_utf16_lossy(&canon);
+            if out.len() >= MAX_PATH_CHARS {
+                crate::teb::set_last_error(ERROR_FILENAME_EXCED_RANGE);
+                return FALSE;
+            }
+            crate::strings::write_ansi_trunc(&out, dst, MAX_PATH_CHARS);
+            TRUE
+        }
+        None => {
+            crate::teb::set_last_error(ERROR_FILENAME_EXCED_RANGE);
+            FALSE
+        }
+    }
+}
+
 pub unsafe extern "win64" fn PathStripPathW(path: LPWSTR) {
     if path.is_null() {
         return;
     }
-    let s = from_wide(path);
-    let base = s.rsplit(['\\', '/']).next().unwrap_or(&s);
-    write_wide_trunc(base, path, s.encode_utf16().count() + 1);
+    let fname = PathFindFileNameW(path);
+    if fname.is_null() || fname == path {
+        return;
+    }
+    let len = crate::strings::wcslen(fname) + 1;
+    std::ptr::copy(fname as *const u8, path as *mut u8, len * 2);
 }
 
 pub unsafe extern "win64" fn PathRemoveFileSpecW(path: LPWSTR) -> BOOL {
@@ -1075,9 +1612,9 @@ pub unsafe extern "win64" fn PathRemoveFileSpecW(path: LPWSTR) -> BOOL {
         return FALSE;
     }
     let s = from_wide(path);
-    if let Some(pos) = s.rfind(['\\', '/']) {
-        let dir = &s[..pos];
-        write_wide_trunc(dir, path, s.encode_utf16().count() + 1);
+    if let Some(new_byte_len) = path_remove_file_spec_str(&s) {
+        let new_units = s[..new_byte_len].encode_utf16().count();
+        std::ptr::write_unaligned(path.add(new_units), 0);
         TRUE
     } else {
         FALSE
@@ -1088,29 +1625,30 @@ pub unsafe extern "win64" fn PathStripPathA(path: LPSTR) {
     if path.is_null() {
         return;
     }
-    let s = crate::strings::from_ansi(path);
-    let base = s.rsplit(['\\', '/']).next().unwrap_or(&s);
-    crate::strings::write_ansi_trunc(base, path, s.len() + 1);
+    let fname = PathFindFileNameA(path);
+    if fname.is_null() || fname == path {
+        return;
+    }
+    let len = crate::strings::strlen(fname) + 1;
+    std::ptr::copy(fname, path, len);
 }
 
 pub unsafe extern "win64" fn PathCombineA(dest: LPSTR, dir: LPCSTR, file: LPCSTR) -> LPSTR {
     if dest.is_null() {
         return std::ptr::null_mut();
     }
-    let d = crate::strings::from_ansi_opt(dir).unwrap_or_default();
-    let f = crate::strings::from_ansi_opt(file).unwrap_or_default();
-    let combined = if d.is_empty() {
-        f
-    } else if f.is_empty() {
-        d
-    } else {
-        format!(
-            "{}\\{}",
-            d.trim_end_matches(['\\', '/']),
-            f.trim_start_matches(['\\', '/'])
-        )
+    let d: Option<Vec<u16>> = crate::strings::from_ansi_opt(dir).map(|s| s.encode_utf16().collect());
+    let f: Option<Vec<u16>> = crate::strings::from_ansi_opt(file).map(|s| s.encode_utf16().collect());
+    let Some(combined) = combine_u16(d.as_deref(), f.as_deref()) else {
+        std::ptr::write_unaligned(dest, 0);
+        return std::ptr::null_mut();
     };
-    crate::strings::write_ansi_trunc(&combined, dest, 260);
+    let out = String::from_utf16_lossy(&combined);
+    if out.len() >= MAX_PATH_CHARS {
+        std::ptr::write_unaligned(dest, 0);
+        return std::ptr::null_mut();
+    }
+    crate::strings::write_ansi_trunc(&out, dest, MAX_PATH_CHARS);
     dest
 }
 
@@ -1118,20 +1656,13 @@ pub unsafe extern "win64" fn PathCombineW(dest: LPWSTR, dir: LPCWSTR, file: LPCW
     if dest.is_null() {
         return std::ptr::null_mut();
     }
-    let d = crate::strings::from_wide_opt(dir).unwrap_or_default();
-    let f = crate::strings::from_wide_opt(file).unwrap_or_default();
-    let combined = if d.is_empty() {
-        f
-    } else if f.is_empty() {
-        d
-    } else {
-        format!(
-            "{}\\{}",
-            d.trim_end_matches(['\\', '/']),
-            f.trim_start_matches(['\\', '/'])
-        )
+    let d = if dir.is_null() { None } else { Some(read_u16_z(dir)) };
+    let f = if file.is_null() { None } else { Some(read_u16_z(file)) };
+    let Some(combined) = combine_u16(d.as_deref(), f.as_deref()) else {
+        std::ptr::write_unaligned(dest, 0);
+        return std::ptr::null_mut();
     };
-    write_wide_trunc(&combined, dest, 260);
+    write_u16_z(dest, &combined, MAX_PATH_CHARS);
     dest
 }
 
@@ -1146,8 +1677,11 @@ pub unsafe extern "win64" fn PathFindFileNameW(path: LPCWSTR) -> LPWSTR {
         if ch == 0 {
             break;
         }
+        let next = std::ptr::read_unaligned(p.add(1));
         if (ch == b'\\' as u16 || ch == b'/' as u16 || ch == b':' as u16)
-            && std::ptr::read_unaligned(p.add(1)) != 0
+            && next != 0
+            && next != b'\\' as u16
+            && next != b'/' as u16
         {
             last = p.add(1);
         }
@@ -1167,7 +1701,12 @@ pub unsafe extern "win64" fn PathFindFileNameA(path: LPCSTR) -> LPSTR {
         if ch == 0 {
             break;
         }
-        if (ch == b'\\' || ch == b'/' || ch == b':') && std::ptr::read_unaligned(p.add(1)) != 0 {
+        let next = std::ptr::read_unaligned(p.add(1));
+        if (ch == b'\\' || ch == b'/' || ch == b':')
+            && next != 0
+            && next != b'\\'
+            && next != b'/'
+        {
             last = p.add(1);
         }
         p = p.add(1);
@@ -1242,8 +1781,8 @@ pub unsafe extern "win64" fn PathRemoveFileSpecA(path: LPSTR) -> BOOL {
         return FALSE;
     }
     let s = crate::strings::from_ansi(path);
-    if let Some(pos) = s.rfind(['\\', '/']) {
-        crate::strings::write_ansi_trunc(&s[..pos], path, s.len() + 1);
+    if let Some(new_len) = path_remove_file_spec_str(&s) {
+        std::ptr::write_unaligned(path.add(new_len), 0);
         TRUE
     } else {
         FALSE
@@ -1254,14 +1793,22 @@ pub unsafe extern "win64" fn PathAppendW(path: LPWSTR, more: LPCWSTR) -> BOOL {
     if path.is_null() || more.is_null() {
         return FALSE;
     }
-    let cur = from_wide(path);
-    let add = from_wide(more);
-    let combined = format!(
-        "{}\\{}",
-        cur.trim_end_matches(['\\', '/']),
-        add.trim_start_matches(['\\', '/'])
-    );
-    write_wide_trunc(&combined, path, 260);
+    let cur = read_u16_z(path);
+    let add = read_u16_z(more);
+    let trimmed = if is_unc_u16(&add) {
+        add.as_slice()
+    } else {
+        let mut start = 0usize;
+        while start < add.len() && add[start] == b'\\' as u16 {
+            start += 1;
+        }
+        &add[start..]
+    };
+    let Some(combined) = combine_u16(Some(&cur), Some(trimmed)) else {
+        std::ptr::write_unaligned(path, 0);
+        return FALSE;
+    };
+    write_u16_z(path, &combined, MAX_PATH_CHARS);
     TRUE
 }
 
@@ -1269,14 +1816,27 @@ pub unsafe extern "win64" fn PathAppendA(path: LPSTR, more: LPCSTR) -> BOOL {
     if path.is_null() || more.is_null() {
         return FALSE;
     }
-    let cur = crate::strings::from_ansi(path);
-    let add = crate::strings::from_ansi(more);
-    let combined = format!(
-        "{}\\{}",
-        cur.trim_end_matches(['\\', '/']),
-        add.trim_start_matches(['\\', '/'])
-    );
-    crate::strings::write_ansi_trunc(&combined, path, 260);
+    let cur: Vec<u16> = crate::strings::from_ansi(path).encode_utf16().collect();
+    let add: Vec<u16> = crate::strings::from_ansi(more).encode_utf16().collect();
+    let trimmed = if is_unc_u16(&add) {
+        add.as_slice()
+    } else {
+        let mut start = 0usize;
+        while start < add.len() && add[start] == b'\\' as u16 {
+            start += 1;
+        }
+        &add[start..]
+    };
+    let Some(combined) = combine_u16(Some(&cur), Some(trimmed)) else {
+        std::ptr::write_unaligned(path, 0);
+        return FALSE;
+    };
+    let out = String::from_utf16_lossy(&combined);
+    if out.len() >= MAX_PATH_CHARS {
+        std::ptr::write_unaligned(path, 0);
+        return FALSE;
+    }
+    crate::strings::write_ansi_trunc(&out, path, MAX_PATH_CHARS);
     TRUE
 }
 
@@ -1312,24 +1872,30 @@ pub unsafe extern "win64" fn PathIsDirectoryA(path: LPCSTR) -> BOOL {
     (a != u32::MAX && (a & 0x10) != 0) as BOOL
 }
 
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathIsRelativeW`, LGPL-2.1-or-later).
 pub unsafe extern "win64" fn PathIsRelativeW(path: LPCWSTR) -> BOOL {
     if path.is_null() {
         return TRUE;
     }
-    let s = from_wide(path);
-    let b = s.as_bytes();
-    let abs = b.starts_with(b"\\") || b.starts_with(b"/") || (b.len() >= 2 && b[1] == b':');
-    (!abs) as BOOL
+    let c0 = std::ptr::read_unaligned(path);
+    if c0 == 0 {
+        return TRUE;
+    }
+    let c1 = std::ptr::read_unaligned(path.add(1));
+    (!(c0 == b'\\' as u16 || c1 == b':' as u16)) as BOOL
 }
 
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathIsRelativeA`, LGPL-2.1-or-later).
 pub unsafe extern "win64" fn PathIsRelativeA(path: LPCSTR) -> BOOL {
     if path.is_null() {
         return TRUE;
     }
-    let s = crate::strings::from_ansi(path);
-    let b = s.as_bytes();
-    let abs = b.starts_with(b"\\") || b.starts_with(b"/") || (b.len() >= 2 && b[1] == b':');
-    (!abs) as BOOL
+    let c0 = std::ptr::read_unaligned(path);
+    if c0 == 0 {
+        return TRUE;
+    }
+    let c1 = std::ptr::read_unaligned(path.add(1));
+    (!(c0 == b'\\' || c1 == b':')) as BOOL
 }
 
 pub unsafe extern "win64" fn PathIsUNCA(path: LPCSTR) -> BOOL {
@@ -1341,15 +1907,1026 @@ pub unsafe extern "win64" fn PathIsUNCA(path: LPCSTR) -> BOOL {
     (b.len() >= 2 && b[0] == b'\\' && b[1] == b'\\' && b.get(2).copied() != Some(b'?')) as BOOL
 }
 
+pub unsafe extern "win64" fn PathIsUNCW(path: LPCWSTR) -> BOOL {
+    if path.is_null() {
+        return FALSE;
+    }
+    let units = read_u16_z(path);
+    is_unc_u16(&units) as BOOL
+}
+
+pub unsafe extern "win64" fn PathIsUNCServerShareW(path: LPCWSTR) -> BOOL {
+    if path.is_null() {
+        return FALSE;
+    }
+    let units = read_u16_z(path);
+    is_unc_server_share_u16(&units) as BOOL
+}
+
+pub unsafe extern "win64" fn PathIsUNCServerShareA(path: LPCSTR) -> BOOL {
+    if path.is_null() {
+        return FALSE;
+    }
+    let units: Vec<u16> = crate::strings::from_ansi(path).encode_utf16().collect();
+    is_unc_server_share_u16(&units) as BOOL
+}
+
+pub unsafe extern "win64" fn PathIsRootW(path: LPCWSTR) -> BOOL {
+    if path.is_null() {
+        return FALSE;
+    }
+    let s = read_u16_z(path);
+    let is_root = (s.len() == 1 && s[0] == b'\\' as u16)
+        || (s.len() == 3 && is_drive_spec_u16(&s) && s[2] == b'\\' as u16)
+        || (is_unc_u16(&s) && {
+            let after = &s[2..];
+            let slashes = after.iter().filter(|&&c| c == b'\\' as u16).count();
+            slashes == 0 || (slashes == 1 && after.last() != Some(&(b'\\' as u16)))
+        });
+    is_root as BOOL
+}
+
+pub unsafe extern "win64" fn PathIsRootA(path: LPCSTR) -> BOOL {
+    if path.is_null() {
+        return FALSE;
+    }
+    let w = crate::strings::to_wide_z(&crate::strings::from_ansi(path));
+    PathIsRootW(w.as_ptr())
+}
+
+pub unsafe extern "win64" fn PathStripToRootW(path: LPWSTR) -> BOOL {
+    if path.is_null() {
+        return FALSE;
+    }
+    let mut s = read_u16_z(path);
+    if strip_to_root_u16(&mut s) {
+        write_u16_z(path, &s, MAX_PATH_CHARS);
+        TRUE
+    } else {
+        FALSE
+    }
+}
+
+pub unsafe extern "win64" fn PathStripToRootA(path: LPSTR) -> BOOL {
+    if path.is_null() {
+        return FALSE;
+    }
+    let mut s: Vec<u16> = crate::strings::from_ansi(path).encode_utf16().collect();
+    if strip_to_root_u16(&mut s) {
+        let out = String::from_utf16_lossy(&s);
+        crate::strings::write_ansi_trunc(&out, path, MAX_PATH_CHARS);
+        TRUE
+    } else {
+        FALSE
+    }
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathCommonPrefixW`, LGPL-2.1-or-later).
+fn common_prefix_len_u16(a: &[u16], b: &[u16]) -> usize {
+    let a_unc = is_unc_u16(a);
+    let b_unc = is_unc_u16(b);
+    if a_unc != b_unc {
+        return 0;
+    }
+    let mut i = if a_unc { 2 } else { 0 };
+    let mut len = 0usize;
+    loop {
+        let ca = a.get(i).copied().unwrap_or(0);
+        let cb = b.get(i).copied().unwrap_or(0);
+        if (ca == 0 || ca == b'\\' as u16) && (cb == 0 || cb == b'\\' as u16) {
+            len = i;
+        }
+        if ca == 0 || cb == 0 {
+            break;
+        }
+        let ua = char::from_u32(ca as u32)
+            .map(|c| c.to_ascii_uppercase() as u32)
+            .unwrap_or(ca as u32);
+        let ub = char::from_u32(cb as u32)
+            .map(|c| c.to_ascii_uppercase() as u32)
+            .unwrap_or(cb as u32);
+        if ua != ub {
+            break;
+        }
+        i += 1;
+    }
+    if len == 2 && a.get(2) == Some(&(b'\\' as u16)) {
+        len = 3; // Win32 includes trailing backslash for `X:\`
+    }
+    len
+}
+
+pub unsafe extern "win64" fn PathCommonPrefixW(file1: LPCWSTR, file2: LPCWSTR, out: LPWSTR) -> i32 {
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, 0);
+    }
+    if file1.is_null() || file2.is_null() {
+        return 0;
+    }
+    let a = read_u16_z(file1);
+    let b = read_u16_z(file2);
+    let len = common_prefix_len_u16(&a, &b);
+    if len > 0 && !out.is_null() {
+        write_u16_z(out, &a[..len], MAX_PATH_CHARS);
+    }
+    len as i32
+}
+
+pub unsafe extern "win64" fn PathCommonPrefixA(file1: LPCSTR, file2: LPCSTR, out: LPSTR) -> i32 {
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, 0);
+    }
+    if file1.is_null() || file2.is_null() {
+        return 0;
+    }
+    let a_str = crate::strings::from_ansi(file1);
+    let b_str = crate::strings::from_ansi(file2);
+    let a: Vec<u16> = a_str.encode_utf16().collect();
+    let b: Vec<u16> = b_str.encode_utf16().collect();
+    let len = common_prefix_len_u16(&a, &b);
+    if len > 0 && !out.is_null() {
+        let prefix = String::from_utf16_lossy(&a[..len]);
+        crate::strings::write_ansi_trunc(&prefix, out, MAX_PATH_CHARS);
+    }
+    len as i32
+}
+
+pub unsafe extern "win64" fn PathFindNextComponentW(path: LPCWSTR) -> LPWSTR {
+    if path.is_null() || std::ptr::read_unaligned(path) == 0 {
+        return std::ptr::null_mut();
+    }
+    let mut p = path;
+    while std::ptr::read_unaligned(p) != 0 && std::ptr::read_unaligned(p) != b'\\' as u16 {
+        p = p.add(1);
+    }
+    if std::ptr::read_unaligned(p) == b'\\' as u16 {
+        if std::ptr::read_unaligned(p.add(1)) == b'\\' as u16 {
+            p = p.add(2);
+        } else {
+            p = p.add(1);
+        }
+    }
+    p as LPWSTR
+}
+
+pub unsafe extern "win64" fn PathFindNextComponentA(path: LPCSTR) -> LPSTR {
+    if path.is_null() || std::ptr::read_unaligned(path) == 0 {
+        return std::ptr::null_mut();
+    }
+    let mut p = path;
+    while std::ptr::read_unaligned(p) != 0 && std::ptr::read_unaligned(p) != b'\\' {
+        p = p.add(1);
+    }
+    if std::ptr::read_unaligned(p) == b'\\' {
+        if std::ptr::read_unaligned(p.add(1)) == b'\\' {
+            p = p.add(2);
+        } else {
+            p = p.add(1);
+        }
+    }
+    p as LPSTR
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathRelativePathToW`, LGPL-2.1-or-later).
+fn relative_path_to_u16(from_raw: &[u16], attr_from: u32, to_raw: &[u16], attr_to: u32) -> Option<Vec<u16>> {
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+    let mut from_s = String::from_utf16_lossy(&from_raw[..from_raw.len().min(MAX_PATH_CHARS - 1)]);
+    let mut to_s = String::from_utf16_lossy(&to_raw[..to_raw.len().min(MAX_PATH_CHARS - 1)]);
+
+    if (attr_from & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        if let Some(new_len) = path_remove_file_spec_str(&from_s) {
+            from_s.truncate(new_len);
+        }
+    }
+    if (attr_to & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+        if let Some(new_len) = path_remove_file_spec_str(&to_s) {
+            to_s.truncate(new_len);
+        }
+    }
+
+    let from_w: Vec<u16> = from_s.encode_utf16().collect();
+    let to_w: Vec<u16> = to_s.encode_utf16().collect();
+    let prefix_len = common_prefix_len_u16(&from_w, &to_w);
+    if prefix_len == 0 {
+        return None;
+    }
+
+    let mut out: Vec<u16> = Vec::new();
+    let mut f_idx = prefix_len;
+    if f_idx >= from_w.len() {
+        out.push(b'.' as u16);
+    } else {
+        if from_w[f_idx] == b'\\' as u16 {
+            f_idx += 1;
+        }
+        let mut first = true;
+        while f_idx < from_w.len() {
+            while f_idx < from_w.len() && from_w[f_idx] != b'\\' as u16 {
+                f_idx += 1;
+            }
+            if f_idx < from_w.len() && from_w[f_idx] == b'\\' as u16 {
+                f_idx += 1;
+            }
+            if !first {
+                out.push(b'\\' as u16);
+            }
+            first = false;
+            out.push(b'.' as u16);
+            out.push(b'.' as u16);
+        }
+        if first {
+            out.push(b'.' as u16);
+        }
+    }
+
+    // Append remainder of `to_raw` (preserving trailing filename if `to` was a file!).
+    let mut t_idx = prefix_len;
+    if t_idx < to_raw.len() {
+        if to_raw[t_idx] != b'\\' as u16 && t_idx > 0 && to_raw[t_idx - 1] == b'\\' as u16 {
+            t_idx -= 1;
+        } else if to_raw[t_idx] != b'\\' as u16 && !out.ends_with(&[b'\\' as u16]) {
+            out.push(b'\\' as u16);
+        }
+        let tail = &to_raw[t_idx..];
+        if out.len() + tail.len() >= MAX_PATH_CHARS {
+            return None;
+        }
+        out.extend_from_slice(tail);
+    }
+
+    if out.len() >= MAX_PATH_CHARS {
+        return None;
+    }
+    Some(out)
+}
+
+pub unsafe extern "win64" fn PathRelativePathToW(
+    out: LPWSTR,
+    from: LPCWSTR,
+    attr_from: u32,
+    to: LPCWSTR,
+    attr_to: u32,
+) -> BOOL {
+    if out.is_null() || from.is_null() || to.is_null() {
+        return FALSE;
+    }
+    std::ptr::write_unaligned(out, 0);
+    let from_w = read_u16_z(from);
+    let to_w = read_u16_z(to);
+    match relative_path_to_u16(&from_w, attr_from, &to_w, attr_to) {
+        Some(rel) => {
+            write_u16_z(out, &rel, MAX_PATH_CHARS);
+            TRUE
+        }
+        None => FALSE,
+    }
+}
+
+pub unsafe extern "win64" fn PathRelativePathToA(
+    out: LPSTR,
+    from: LPCSTR,
+    attr_from: u32,
+    to: LPCSTR,
+    attr_to: u32,
+) -> BOOL {
+    if out.is_null() || from.is_null() || to.is_null() {
+        return FALSE;
+    }
+    std::ptr::write_unaligned(out, 0);
+    let from_w: Vec<u16> = crate::strings::from_ansi(from).encode_utf16().collect();
+    let to_w: Vec<u16> = crate::strings::from_ansi(to).encode_utf16().collect();
+    match relative_path_to_u16(&from_w, attr_from, &to_w, attr_to) {
+        Some(rel) => {
+            let s = String::from_utf16_lossy(&rel);
+            if s.len() >= MAX_PATH_CHARS {
+                return FALSE;
+            }
+            crate::strings::write_ansi_trunc(&s, out, MAX_PATH_CHARS);
+            TRUE
+        }
+        None => FALSE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shlwapi URL helpers (`ParseURL*`, `UrlUnescape*`, `UrlEscape*`, `PathCreateFromUrl*`)
+// Based on Wine 11.23 `dlls/kernelbase/path.c` (LGPL-2.1-or-later).
+// ---------------------------------------------------------------------------
+
+const URL_E_INVALID_SYNTAX: HRESULT = 0x8004_1001u32 as i32;
+
+const URL_SCHEME_INVALID: u32 = u32::MAX;
+const URL_SCHEME_UNKNOWN: u32 = 0;
+const URL_SCHEME_FTP: u32 = 1;
+const URL_SCHEME_HTTP: u32 = 2;
+const URL_SCHEME_GOPHER: u32 = 3;
+const URL_SCHEME_MAILTO: u32 = 4;
+const URL_SCHEME_NEWS: u32 = 5;
+const URL_SCHEME_NNTP: u32 = 6;
+const URL_SCHEME_TELNET: u32 = 7;
+const URL_SCHEME_WAIS: u32 = 8;
+const URL_SCHEME_FILE: u32 = 9;
+const URL_SCHEME_MK: u32 = 10;
+const URL_SCHEME_HTTPS: u32 = 11;
+const URL_SCHEME_SHELL: u32 = 12;
+const URL_SCHEME_SNEWS: u32 = 13;
+const URL_SCHEME_LOCAL: u32 = 14;
+const URL_SCHEME_JAVASCRIPT: u32 = 15;
+const URL_SCHEME_VBSCRIPT: u32 = 16;
+const URL_SCHEME_ABOUT: u32 = 17;
+const URL_SCHEME_RES: u32 = 18;
+
+const URL_DONT_ESCAPE_EXTRA_INFO: u32 = 0x0200_0000;
+const URL_DONT_UNESCAPE_EXTRA_INFO: u32 = URL_DONT_ESCAPE_EXTRA_INFO;
+const URL_ESCAPE_SPACES_ONLY: u32 = 0x0400_0000;
+const URL_ESCAPE_PERCENT: u32 = 0x0000_1000;
+const URL_ESCAPE_SEGMENT_ONLY: u32 = 0x0000_2000;
+const URL_ESCAPE_AS_UTF8: u32 = 0x0004_0000;
+const URL_UNESCAPE_AS_UTF8: u32 = URL_ESCAPE_AS_UTF8;
+const URL_UNESCAPE_INPLACE: u32 = 0x0010_0000;
+
+fn url_scheme_code(scheme: &str) -> u32 {
+    match scheme.to_ascii_lowercase().as_str() {
+        "ftp" => URL_SCHEME_FTP,
+        "http" => URL_SCHEME_HTTP,
+        "gopher" => URL_SCHEME_GOPHER,
+        "mailto" => URL_SCHEME_MAILTO,
+        "news" => URL_SCHEME_NEWS,
+        "nntp" => URL_SCHEME_NNTP,
+        "telnet" => URL_SCHEME_TELNET,
+        "wais" => URL_SCHEME_WAIS,
+        "file" => URL_SCHEME_FILE,
+        "mk" => URL_SCHEME_MK,
+        "https" => URL_SCHEME_HTTPS,
+        "shell" => URL_SCHEME_SHELL,
+        "snews" => URL_SCHEME_SNEWS,
+        "local" => URL_SCHEME_LOCAL,
+        "javascript" => URL_SCHEME_JAVASCRIPT,
+        "vbscript" => URL_SCHEME_VBSCRIPT,
+        "about" => URL_SCHEME_ABOUT,
+        "res" => URL_SCHEME_RES,
+        _ => URL_SCHEME_UNKNOWN,
+    }
+}
+
+fn hex_val_u16(ch: u16) -> Option<u8> {
+    if ch <= 0x7F {
+        match ch as u8 {
+            b'0'..=b'9' => Some(ch as u8 - b'0'),
+            b'a'..=b'f' => Some(ch as u8 - b'a' + 10),
+            b'A'..=b'F' => Some(ch as u8 - b'A' + 10),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn parse_url_scheme_u16(units: &[u16]) -> Option<(usize, u32)> {
+    let mut i = 0usize;
+    while i < units.len() {
+        let ch = units[i];
+        let ok = ch < 0x80
+            && ((ch as u8).is_ascii_alphanumeric() || matches!(ch as u8, b'-' | b'+' | b'.'));
+        if !ok {
+            break;
+        }
+        i += 1;
+    }
+    if i <= 1 || units.get(i) != Some(&(b':' as u16)) {
+        return None;
+    }
+    let scheme = String::from_utf16_lossy(&units[..i]);
+    Some((i, url_scheme_code(&scheme)))
+}
+
+#[repr(C)]
+struct PARSEDURLW {
+    cb_size: u32,
+    _pad0: u32,
+    psz_protocol: LPCWSTR,
+    cch_protocol: u32,
+    _pad1: u32,
+    psz_suffix: LPCWSTR,
+    cch_suffix: u32,
+    n_scheme: u32,
+}
+const _: () = assert!(std::mem::size_of::<PARSEDURLW>() == 40);
+
+#[repr(C)]
+struct PARSEDURLA {
+    cb_size: u32,
+    _pad0: u32,
+    psz_protocol: LPCSTR,
+    cch_protocol: u32,
+    _pad1: u32,
+    psz_suffix: LPCSTR,
+    cch_suffix: u32,
+    n_scheme: u32,
+}
+const _: () = assert!(std::mem::size_of::<PARSEDURLA>() == 40);
+
+pub unsafe extern "win64" fn ParseURLW(url: LPCWSTR, result: *mut u8) -> HRESULT {
+    if url.is_null() || result.is_null() {
+        return E_INVALIDARG;
+    }
+    let cb_size = std::ptr::read_unaligned(result as *const u32);
+    if cb_size != std::mem::size_of::<PARSEDURLW>() as u32 {
+        return E_INVALIDARG;
+    }
+    let units = read_u16_z(url);
+    let Some((proto_len, scheme)) = parse_url_scheme_u16(&units) else {
+        std::ptr::write_unaligned(result.add(8) as *mut LPCWSTR, std::ptr::null());
+        return URL_E_INVALID_SYNTAX;
+    };
+    let parsed = PARSEDURLW {
+        cb_size,
+        _pad0: 0,
+        psz_protocol: url,
+        cch_protocol: proto_len as u32,
+        _pad1: 0,
+        psz_suffix: url.add(proto_len + 1),
+        cch_suffix: (units.len() - proto_len - 1) as u32,
+        n_scheme: scheme,
+    };
+    std::ptr::write_unaligned(result as *mut PARSEDURLW, parsed);
+    S_OK
+}
+
+pub unsafe extern "win64" fn ParseURLA(url: LPCSTR, result: *mut u8) -> HRESULT {
+    if url.is_null() || result.is_null() {
+        return E_INVALIDARG;
+    }
+    let cb_size = std::ptr::read_unaligned(result as *const u32);
+    if cb_size != std::mem::size_of::<PARSEDURLA>() as u32 {
+        return E_INVALIDARG;
+    }
+    let s = crate::strings::from_ansi(url);
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'+' | b'.')) {
+        i += 1;
+    }
+    if i <= 1 || b.get(i) != Some(&b':') {
+        std::ptr::write_unaligned(result.add(8) as *mut LPCSTR, std::ptr::null());
+        return URL_E_INVALID_SYNTAX;
+    }
+    let scheme = url_scheme_code(&s[..i]);
+    let parsed = PARSEDURLA {
+        cb_size,
+        _pad0: 0,
+        psz_protocol: url,
+        cch_protocol: i as u32,
+        _pad1: 0,
+        psz_suffix: url.add(i + 1),
+        cch_suffix: (b.len() - i - 1) as u32,
+        n_scheme: scheme,
+    };
+    std::ptr::write_unaligned(result as *mut PARSEDURLA, parsed);
+    S_OK
+}
+
+fn utf8_seq_len(lead: u8) -> usize {
+    if lead < 0x80 {
+        1
+    } else if (lead & 0xE0) == 0xC0 {
+        2
+    } else if (lead & 0xF0) == 0xE0 {
+        3
+    } else if (lead & 0xF8) == 0xF0 {
+        4
+    } else {
+        0
+    }
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`UrlUnescapeW`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn UrlUnescapeW(
+    url: LPWSTR,
+    unescaped: LPWSTR,
+    unescaped_len: *mut u32,
+    flags: u32,
+) -> HRESULT {
+    if url.is_null() {
+        return E_INVALIDARG;
+    }
+    let inplace = (flags & URL_UNESCAPE_INPLACE) != 0;
+    if !inplace && (unescaped.is_null() || unescaped_len.is_null()) {
+        return E_INVALIDARG;
+    }
+    let src = read_u16_z(url);
+    let mut out: Vec<u16> = Vec::with_capacity(src.len());
+    let mut stop_unescaping = false;
+    let mut i = 0usize;
+    while i < src.len() {
+        let ch = src[i];
+        if (flags & URL_DONT_UNESCAPE_EXTRA_INFO) != 0 && (ch == b'#' as u16 || ch == b'?' as u16) {
+            stop_unescaping = true;
+            out.push(ch);
+            i += 1;
+        } else if !stop_unescaping
+            && ch == b'%' as u16
+            && i + 2 < src.len()
+            && hex_val_u16(src[i + 1]).is_some()
+            && hex_val_u16(src[i + 2]).is_some()
+        {
+            let b0 = (hex_val_u16(src[i + 1]).unwrap() << 4) | hex_val_u16(src[i + 2]).unwrap();
+            i += 3;
+            if (flags & URL_UNESCAPE_AS_UTF8) != 0 {
+                let mut utf8_buf = [0u8; 4];
+                utf8_buf[0] = b0;
+                let expect = utf8_seq_len(b0);
+                let mut n = 1usize;
+                while n < expect && i + 2 < src.len() && src[i] == b'%' as u16 {
+                    if let (Some(h), Some(l)) = (hex_val_u16(src[i + 1]), hex_val_u16(src[i + 2])) {
+                        let bx = (h << 4) | l;
+                        if (bx & 0xC0) == 0x80 {
+                            utf8_buf[n] = bx;
+                            n += 1;
+                            i += 3;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if expect > 0 && n == expect {
+                    if let Ok(s) = std::str::from_utf8(&utf8_buf[..n]) {
+                        out.extend(s.encode_utf16());
+                    } else {
+                        out.push(0xFFFD);
+                    }
+                } else {
+                    out.push(0xFFFD);
+                }
+            } else {
+                out.push(b0 as u16);
+            }
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+
+    if inplace {
+        for (idx, &u) in out.iter().enumerate() {
+            std::ptr::write_unaligned(url.add(idx), u);
+        }
+        std::ptr::write_unaligned(url.add(out.len()), 0);
+        S_OK
+    } else {
+        let cap = std::ptr::read_unaligned(unescaped_len) as usize;
+        if out.len() < cap {
+            for (idx, &u) in out.iter().enumerate() {
+                std::ptr::write_unaligned(unescaped.add(idx), u);
+            }
+            std::ptr::write_unaligned(unescaped.add(out.len()), 0);
+            std::ptr::write_unaligned(unescaped_len, out.len() as u32);
+            S_OK
+        } else {
+            std::ptr::write_unaligned(unescaped_len, (out.len() + 1) as u32);
+            E_POINTER
+        }
+    }
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`UrlUnescapeA`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn UrlUnescapeA(
+    url: LPSTR,
+    unescaped: LPSTR,
+    unescaped_len: *mut u32,
+    flags: u32,
+) -> HRESULT {
+    if url.is_null() {
+        return E_INVALIDARG;
+    }
+    let inplace = (flags & URL_UNESCAPE_INPLACE) != 0;
+    if !inplace && (unescaped.is_null() || unescaped_len.is_null()) {
+        return E_INVALIDARG;
+    }
+    let mut src = Vec::new();
+    let mut p = url as *const u8;
+    loop {
+        let b = std::ptr::read_unaligned(p);
+        if b == 0 {
+            break;
+        }
+        src.push(b);
+        p = p.add(1);
+    }
+    let mut out = Vec::with_capacity(src.len());
+    let mut stop_unescaping = false;
+    let mut i = 0usize;
+    while i < src.len() {
+        let ch = src[i];
+        if (flags & URL_DONT_UNESCAPE_EXTRA_INFO) != 0 && (ch == b'#' || ch == b'?') {
+            stop_unescaping = true;
+            out.push(ch);
+            i += 1;
+        } else if !stop_unescaping
+            && ch == b'%'
+            && i + 2 < src.len()
+            && hex_val_u16(src[i + 1] as u16).is_some()
+            && hex_val_u16(src[i + 2] as u16).is_some()
+        {
+            let b0 = (hex_val_u16(src[i + 1] as u16).unwrap() << 4)
+                | hex_val_u16(src[i + 2] as u16).unwrap();
+            out.push(b0);
+            i += 3;
+        } else {
+            out.push(ch);
+            i += 1;
+        }
+    }
+    if inplace {
+        for (idx, &b) in out.iter().enumerate() {
+            std::ptr::write_unaligned(url.add(idx), b);
+        }
+        std::ptr::write_unaligned(url.add(out.len()), 0);
+        S_OK
+    } else {
+        let cap = std::ptr::read_unaligned(unescaped_len) as usize;
+        if out.len() < cap {
+            for (idx, &b) in out.iter().enumerate() {
+                std::ptr::write_unaligned(unescaped.add(idx), b);
+            }
+            std::ptr::write_unaligned(unescaped.add(out.len()), 0);
+            std::ptr::write_unaligned(unescaped_len, out.len() as u32);
+            S_OK
+        } else {
+            std::ptr::write_unaligned(unescaped_len, (out.len() + 1) as u32);
+            E_POINTER
+        }
+    }
+}
+
+fn url_needs_escape(ch: u16, flags: u32, int_flags: u32) -> bool {
+    const WINE_URL_ESCAPE_SLASH: u32 = 0x04;
+    const WINE_URL_ESCAPE_HASH: u32 = 0x08;
+    const WINE_URL_ESCAPE_QUESTION: u32 = 0x10;
+
+    if (flags & URL_ESCAPE_SPACES_ONLY) != 0 {
+        return ch == b' ' as u16;
+    }
+    if (flags & URL_ESCAPE_PERCENT) != 0 && ch == b'%' as u16 {
+        return true;
+    }
+    if (flags & URL_ESCAPE_AS_UTF8) != 0 && ch >= 0x80 {
+        return true;
+    }
+    if ch <= 31 || (127..=255).contains(&ch) {
+        return true;
+    }
+    if ch < 0x80 && (ch as u8).is_ascii_alphanumeric() {
+        return false;
+    }
+    if ch >= 0x80 && char::from_u32(ch as u32).is_some_and(|c| c.is_alphanumeric()) {
+        return false;
+    }
+    match ch as u32 {
+        0x20 | 0x3C | 0x3E | 0x22 | 0x7B | 0x7D | 0x7C | 0x5C | 0x5E | 0x5D | 0x5B | 0x60 | 0x26 => true,
+        0x2F => (int_flags & WINE_URL_ESCAPE_SLASH) != 0,
+        0x3F => (int_flags & WINE_URL_ESCAPE_QUESTION) != 0,
+        0x23 => (int_flags & WINE_URL_ESCAPE_HASH) != 0,
+        _ => false,
+    }
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`UrlEscapeW`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn UrlEscapeW(
+    url: LPCWSTR,
+    escaped: LPWSTR,
+    escaped_len: *mut u32,
+    mut flags: u32,
+) -> HRESULT {
+    const WINE_URL_BASH_AS_SLASH: u32 = 0x01;
+    const WINE_URL_COLLAPSE_SLASHES: u32 = 0x02;
+    const WINE_URL_ESCAPE_SLASH: u32 = 0x04;
+    const WINE_URL_ESCAPE_HASH: u32 = 0x08;
+    const WINE_URL_ESCAPE_QUESTION: u32 = 0x10;
+    const WINE_URL_STOP_ON_HASH: u32 = 0x20;
+    const WINE_URL_STOP_ON_QUESTION: u32 = 0x40;
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+
+    if url.is_null() || escaped.is_null() || escaped_len.is_null() {
+        return E_INVALIDARG;
+    }
+    let cap = std::ptr::read_unaligned(escaped_len) as usize;
+    if cap == 0 {
+        return E_INVALIDARG;
+    }
+
+    if (flags & URL_ESCAPE_SPACES_ONLY) != 0 {
+        flags &= !(URL_DONT_ESCAPE_EXTRA_INFO | URL_ESCAPE_PERCENT | URL_ESCAPE_SEGMENT_ONLY);
+    } else {
+        flags |= URL_DONT_ESCAPE_EXTRA_INFO;
+    }
+
+    let src = read_u16_z(url);
+    let mut proto_len = 0usize;
+    let mut int_flags = 0u32;
+    if (flags & URL_ESCAPE_SEGMENT_ONLY) != 0 {
+        int_flags = WINE_URL_ESCAPE_QUESTION | WINE_URL_ESCAPE_HASH | WINE_URL_ESCAPE_SLASH;
+    } else {
+        let (plen, scheme) = parse_url_scheme_u16(&src).unwrap_or((0, URL_SCHEME_INVALID));
+        proto_len = plen;
+        let suffix_first = src.get(plen + 1).copied().unwrap_or(0);
+        if (flags & URL_DONT_ESCAPE_EXTRA_INFO) != 0 {
+            int_flags = WINE_URL_STOP_ON_HASH | WINE_URL_STOP_ON_QUESTION;
+        }
+        match scheme {
+            URL_SCHEME_FILE => {
+                int_flags |= WINE_URL_BASH_AS_SLASH | WINE_URL_COLLAPSE_SLASHES | WINE_URL_ESCAPE_HASH;
+                int_flags &= !WINE_URL_STOP_ON_HASH;
+            }
+            URL_SCHEME_HTTP | URL_SCHEME_HTTPS => {
+                int_flags |= WINE_URL_BASH_AS_SLASH;
+                if suffix_first != b'/' as u16 && suffix_first != b'\\' as u16 {
+                    int_flags |= WINE_URL_ESCAPE_SLASH;
+                }
+            }
+            URL_SCHEME_MAILTO => {
+                int_flags |= WINE_URL_ESCAPE_SLASH | WINE_URL_ESCAPE_QUESTION | WINE_URL_ESCAPE_HASH;
+                int_flags &= !(WINE_URL_STOP_ON_QUESTION | WINE_URL_STOP_ON_HASH);
+            }
+            URL_SCHEME_INVALID => {}
+            _ => {
+                if suffix_first != b'/' as u16 {
+                    int_flags |= WINE_URL_ESCAPE_SLASH;
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<u16> = Vec::with_capacity(src.len() + 16);
+    let mut stop_escaping = false;
+    let mut i = 0usize;
+    while i < src.len() {
+        if (int_flags & WINE_URL_COLLAPSE_SLASHES) != 0 && i == proto_len + 1 {
+            let mut slashes = 0usize;
+            while i < src.len() && (src[i] == b'/' as u16 || src[i] == b'\\' as u16) {
+                slashes += 1;
+                i += 1;
+            }
+            if slashes == 2 && i + 9 <= src.len() {
+                let maybe_lh = String::from_utf16_lossy(&src[i..i + 9]);
+                if maybe_lh.eq_ignore_ascii_case("localhost") {
+                    if src.get(i + 9) == Some(&(b'/' as u16)) || src.get(i + 9) == Some(&(b'\\' as u16)) {
+                        i += 10;
+                    }
+                    slashes = 3;
+                }
+            }
+            match slashes {
+                0 => {}
+                1 | 3 => out.extend_from_slice(&[b'/' as u16, b'/' as u16, b'/' as u16]),
+                _ => out.extend_from_slice(&[b'/' as u16, b'/' as u16]),
+            }
+            continue;
+        }
+        let mut cur = src[i];
+        if cur == b'#' as u16 && (int_flags & WINE_URL_STOP_ON_HASH) != 0 {
+            stop_escaping = true;
+        }
+        if cur == b'?' as u16 && (int_flags & WINE_URL_STOP_ON_QUESTION) != 0 {
+            stop_escaping = true;
+        }
+        if cur == b'\\' as u16 && (int_flags & WINE_URL_BASH_AS_SLASH) != 0 && !stop_escaping {
+            cur = b'/' as u16;
+        }
+        if !stop_escaping && url_needs_escape(cur, flags, int_flags) {
+            if (flags & URL_ESCAPE_AS_UTF8) != 0 {
+                let ch = if (0xD800..=0xDBFF).contains(&cur)
+                    && i + 1 < src.len()
+                    && (0xDC00..=0xDFFF).contains(&src[i + 1])
+                {
+                    let hi = (cur as u32) - 0xD800;
+                    let lo = (src[i + 1] as u32) - 0xDC00;
+                    i += 1;
+                    char::from_u32(0x10000 + ((hi << 10) | lo)).unwrap_or('\u{FFFD}')
+                } else {
+                    char::from_u32(cur as u32).unwrap_or('\u{FFFD}')
+                };
+                let mut utf8 = [0u8; 4];
+                let bytes = ch.encode_utf8(&mut utf8).as_bytes();
+                for &b in bytes {
+                    out.push(b'%' as u16);
+                    out.push(HEX[(b >> 4) as usize] as u16);
+                    out.push(HEX[(b & 0x0F) as usize] as u16);
+                }
+            } else {
+                out.push(b'%' as u16);
+                out.push(HEX[((cur >> 4) & 0x0F) as usize] as u16);
+                out.push(HEX[(cur & 0x0F) as usize] as u16);
+            }
+        } else {
+            out.push(cur);
+        }
+        i += 1;
+    }
+
+    if out.len() < cap {
+        for (idx, &u) in out.iter().enumerate() {
+            std::ptr::write_unaligned(escaped.add(idx), u);
+        }
+        std::ptr::write_unaligned(escaped.add(out.len()), 0);
+        std::ptr::write_unaligned(escaped_len, out.len() as u32);
+        S_OK
+    } else {
+        std::ptr::write_unaligned(escaped_len, (out.len() + 1) as u32);
+        E_POINTER
+    }
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`UrlEscapeA`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn UrlEscapeA(
+    url: LPCSTR,
+    escaped: LPSTR,
+    escaped_len: *mut u32,
+    flags: u32,
+) -> HRESULT {
+    if url.is_null() || escaped.is_null() || escaped_len.is_null() {
+        return E_INVALIDARG;
+    }
+    let cap = std::ptr::read_unaligned(escaped_len) as usize;
+    if cap == 0 {
+        return E_INVALIDARG;
+    }
+    if (flags & URL_ESCAPE_AS_UTF8) != 0 {
+        return E_NOTIMPL;
+    }
+    let url_w = crate::strings::to_wide_z(&crate::strings::from_ansi(url));
+    let mut wlen: u32 = 2084;
+    let mut wbuf = vec![0u16; wlen as usize];
+    let mut hr = UrlEscapeW(url_w.as_ptr(), wbuf.as_mut_ptr(), &mut wlen, flags);
+    if hr == E_POINTER {
+        wbuf.resize(wlen as usize, 0);
+        hr = UrlEscapeW(url_w.as_ptr(), wbuf.as_mut_ptr(), &mut wlen, flags);
+    }
+    if hr != S_OK {
+        return hr;
+    }
+    let s = String::from_utf16_lossy(&wbuf[..wlen as usize]);
+    if s.len() < cap {
+        crate::strings::write_ansi_trunc(&s, escaped, cap);
+        std::ptr::write_unaligned(escaped_len, s.len() as u32);
+        S_OK
+    } else {
+        std::ptr::write_unaligned(escaped_len, (s.len() + 1) as u32);
+        E_POINTER
+    }
+}
+
+fn is_escaped_drive_spec_u16(s: &[u16]) -> bool {
+    s.len() >= 2
+        && s[0] < 0x80
+        && (s[0] as u8).is_ascii_alphabetic()
+        && (s[1] == b':' as u16 || s[1] == b'|' as u16)
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/path.c` (`PathCreateFromUrlW`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn PathCreateFromUrlW(
+    url: LPCWSTR,
+    path: LPWSTR,
+    pcch_path: *mut u32,
+    _reserved: u32,
+) -> HRESULT {
+    if url.is_null() || path.is_null() || pcch_path.is_null() {
+        return E_INVALIDARG;
+    }
+    let cap = std::ptr::read_unaligned(pcch_path) as usize;
+    if cap == 0 {
+        return E_INVALIDARG;
+    }
+    let raw = read_u16_z(url);
+    if raw.len() < 5 || !String::from_utf16_lossy(&raw[..5]).eq_ignore_ascii_case("file:") {
+        return E_INVALIDARG;
+    }
+    let after_scheme = &raw[5..];
+    let mut nslashes = 0usize;
+    while nslashes < after_scheme.len()
+        && (after_scheme[nslashes] == b'/' as u16 || after_scheme[nslashes] == b'\\' as u16)
+    {
+        nslashes += 1;
+    }
+    let mut src_idx = nslashes;
+    let mut unescape = true;
+    let mut built: Vec<u16> = Vec::with_capacity(after_scheme.len() + 2);
+    match nslashes {
+        0 => {}
+        1 | 3 => {
+            if !is_escaped_drive_spec_u16(&after_scheme[src_idx..]) {
+                src_idx -= 1;
+            }
+        }
+        2 => {
+            if after_scheme.len() >= src_idx + 10
+                && String::from_utf16_lossy(&after_scheme[src_idx..src_idx + 9])
+                    .eq_ignore_ascii_case("localhost")
+                && (after_scheme[src_idx + 9] == b'/' as u16 || after_scheme[src_idx + 9] == b'\\' as u16)
+            {
+                src_idx += 10;
+            } else if is_escaped_drive_spec_u16(&after_scheme[src_idx..]) {
+                unescape = false;
+            } else {
+                while src_idx < after_scheme.len()
+                    && after_scheme[src_idx] != b'/' as u16
+                    && after_scheme[src_idx] != b'\\' as u16
+                {
+                    src_idx += 1;
+                }
+                built.extend_from_slice(&after_scheme[..src_idx]);
+                if src_idx < after_scheme.len() && is_escaped_drive_spec_u16(&after_scheme[src_idx + 1..]) {
+                    src_idx += 1;
+                }
+            }
+        }
+        4 => {
+            unescape = false;
+            if !is_escaped_drive_spec_u16(&after_scheme[src_idx..]) {
+                src_idx -= 2;
+            }
+        }
+        _ => {
+            src_idx -= 2;
+        }
+    }
+    built.extend_from_slice(&after_scheme[src_idx..]);
+    for ch in &mut built {
+        if *ch == b'/' as u16 {
+            *ch = b'\\' as u16;
+        }
+    }
+    if is_escaped_drive_spec_u16(&built) {
+        built[1] = b':' as u16;
+    }
+    if unescape {
+        built.push(0);
+        let mut dummy = 0u32;
+        let _ = UrlUnescapeW(built.as_mut_ptr(), std::ptr::null_mut(), &mut dummy, URL_UNESCAPE_INPLACE);
+        let new_len = built.iter().position(|&c| c == 0).unwrap_or(built.len());
+        built.truncate(new_len);
+    }
+    if built.len() < cap {
+        write_u16_z(path, &built, cap);
+        std::ptr::write_unaligned(pcch_path, built.len() as u32);
+        S_OK
+    } else {
+        std::ptr::write_unaligned(pcch_path, (built.len() + 1) as u32);
+        E_POINTER
+    }
+}
+
+pub unsafe extern "win64" fn PathCreateFromUrlA(
+    url: LPCSTR,
+    path: LPSTR,
+    pcch_path: *mut u32,
+    reserved: u32,
+) -> HRESULT {
+    if url.is_null() || path.is_null() || pcch_path.is_null() {
+        return E_INVALIDARG;
+    }
+    let cap = std::ptr::read_unaligned(pcch_path) as usize;
+    if cap == 0 {
+        return E_INVALIDARG;
+    }
+    let url_w = crate::strings::to_wide_z(&crate::strings::from_ansi(url));
+    let mut wlen: u32 = MAX_PATH_CHARS as u32;
+    let mut wbuf = vec![0u16; wlen as usize];
+    let mut hr = PathCreateFromUrlW(url_w.as_ptr(), wbuf.as_mut_ptr(), &mut wlen, reserved);
+    if hr == E_POINTER {
+        wbuf.resize(wlen as usize, 0);
+        hr = PathCreateFromUrlW(url_w.as_ptr(), wbuf.as_mut_ptr(), &mut wlen, reserved);
+    }
+    if hr != S_OK {
+        return hr;
+    }
+    let s = String::from_utf16_lossy(&wbuf[..wlen as usize]);
+    if s.len() < cap {
+        crate::strings::write_ansi_trunc(&s, path, cap);
+        std::ptr::write_unaligned(pcch_path, s.len() as u32);
+        S_OK
+    } else {
+        std::ptr::write_unaligned(pcch_path, (s.len() + 1) as u32);
+        E_POINTER
+    }
+}
+
 pub unsafe extern "win64" fn PathAddBackslashW(path: LPWSTR) -> LPWSTR {
     if path.is_null() {
         return std::ptr::null_mut();
     }
-    let mut p = path;
-    while std::ptr::read_unaligned(p) != 0 {
-        p = p.add(1);
+    let mut len = 0usize;
+    while std::ptr::read_unaligned(path.add(len)) != 0 {
+        len += 1;
+        if len >= MAX_PATH_CHARS {
+            return std::ptr::null_mut();
+        }
     }
-    if p > path && std::ptr::read_unaligned(p.sub(1)) != b'\\' as u16 {
+    let mut p = path.add(len);
+    if len > 0 && std::ptr::read_unaligned(p.sub(1)) != b'\\' as u16 {
+        if len + 1 >= MAX_PATH_CHARS {
+            return std::ptr::null_mut();
+        }
         std::ptr::write_unaligned(p, b'\\' as u16);
         std::ptr::write_unaligned(p.add(1), 0);
         p = p.add(1);
@@ -1361,11 +2938,18 @@ pub unsafe extern "win64" fn PathAddBackslashA(path: LPSTR) -> LPSTR {
     if path.is_null() {
         return std::ptr::null_mut();
     }
-    let mut p = path;
-    while std::ptr::read_unaligned(p) != 0 {
-        p = p.add(1);
+    let mut len = 0usize;
+    while std::ptr::read_unaligned(path.add(len)) != 0 {
+        len += 1;
+        if len >= MAX_PATH_CHARS {
+            return std::ptr::null_mut();
+        }
     }
-    if p > path && std::ptr::read_unaligned(p.sub(1)) != b'\\' {
+    let mut p = path.add(len);
+    if len > 0 && std::ptr::read_unaligned(p.sub(1)) != b'\\' {
+        if len + 1 >= MAX_PATH_CHARS {
+            return std::ptr::null_mut();
+        }
         std::ptr::write_unaligned(p, b'\\');
         std::ptr::write_unaligned(p.add(1), 0);
         p = p.add(1);
@@ -1377,30 +2961,47 @@ pub unsafe extern "win64" fn PathRemoveBackslashW(path: LPWSTR) -> LPWSTR {
     if path.is_null() {
         return std::ptr::null_mut();
     }
-    let mut p = path;
-    while std::ptr::read_unaligned(p) != 0 {
-        p = p.add(1);
+    let mut len = 0usize;
+    while std::ptr::read_unaligned(path.add(len)) != 0 {
+        len += 1;
     }
-    if p > path && std::ptr::read_unaligned(p.sub(1)) == b'\\' as u16 {
-        p = p.sub(1);
-        std::ptr::write_unaligned(p, 0);
+    if len == 0 {
+        return path;
     }
-    p
+    let last = path.add(len - 1);
+    let is_root = (len == 1 && std::ptr::read_unaligned(path) == b'\\' as u16)
+        || (len == 3
+            && (std::ptr::read_unaligned(path) as u8).is_ascii_alphabetic()
+            && std::ptr::read_unaligned(path) < 0x80
+            && std::ptr::read_unaligned(path.add(1)) == b':' as u16
+            && std::ptr::read_unaligned(path.add(2)) == b'\\' as u16);
+    if !is_root && std::ptr::read_unaligned(last) == b'\\' as u16 {
+        std::ptr::write_unaligned(last, 0);
+    }
+    last
 }
 
 pub unsafe extern "win64" fn PathRemoveBackslashA(path: LPSTR) -> LPSTR {
     if path.is_null() {
         return std::ptr::null_mut();
     }
-    let mut p = path;
-    while std::ptr::read_unaligned(p) != 0 {
-        p = p.add(1);
+    let mut len = 0usize;
+    while std::ptr::read_unaligned(path.add(len)) != 0 {
+        len += 1;
     }
-    if p > path && std::ptr::read_unaligned(p.sub(1)) == b'\\' {
-        p = p.sub(1);
-        std::ptr::write_unaligned(p, 0);
+    if len == 0 {
+        return path;
     }
-    p
+    let last = path.add(len - 1);
+    let is_root = (len == 1 && std::ptr::read_unaligned(path) == b'\\')
+        || (len == 3
+            && std::ptr::read_unaligned(path).is_ascii_alphabetic()
+            && std::ptr::read_unaligned(path.add(1)) == b':'
+            && std::ptr::read_unaligned(path.add(2)) == b'\\');
+    if !is_root && std::ptr::read_unaligned(last) == b'\\' {
+        std::ptr::write_unaligned(last, 0);
+    }
+    last
 }
 
 pub unsafe extern "win64" fn PathMatchSpecW(file: LPCWSTR, spec: LPCWSTR) -> BOOL {
@@ -1409,6 +3010,9 @@ pub unsafe extern "win64" fn PathMatchSpecW(file: LPCWSTR, spec: LPCWSTR) -> BOO
     }
     let f = from_wide(file);
     let sp = from_wide(spec);
+    if sp == "*.*" {
+        return TRUE;
+    }
     sp.split(';')
         .any(|pat| crate::kernel32::file::wildcard_match(pat.trim(), &f)) as BOOL
 }
@@ -1419,6 +3023,9 @@ pub unsafe extern "win64" fn PathMatchSpecA(file: LPCSTR, spec: LPCSTR) -> BOOL 
     }
     let f = crate::strings::from_ansi(file);
     let sp = crate::strings::from_ansi(spec);
+    if sp == "*.*" {
+        return TRUE;
+    }
     sp.split(';')
         .any(|pat| crate::kernel32::file::wildcard_match(pat.trim(), &f)) as BOOL
 }
@@ -1430,7 +3037,7 @@ pub unsafe extern "win64" fn StrStrIW(first: LPCWSTR, srch: LPCWSTR) -> LPWSTR {
     let hay = from_wide(first);
     let ndl = from_wide(srch);
     if ndl.is_empty() {
-        return first as LPWSTR;
+        return std::ptr::null_mut();
     }
     let h_lo = hay.to_ascii_lowercase();
     let n_lo = ndl.to_ascii_lowercase();
@@ -1449,7 +3056,7 @@ pub unsafe extern "win64" fn StrStrIA(first: LPCSTR, srch: LPCSTR) -> LPSTR {
     let hay = crate::strings::from_ansi(first);
     let ndl = crate::strings::from_ansi(srch);
     if ndl.is_empty() {
-        return first as LPSTR;
+        return std::ptr::null_mut();
     }
     let h_lo = hay.to_ascii_lowercase();
     let n_lo = ndl.to_ascii_lowercase();
@@ -1458,6 +3065,142 @@ pub unsafe extern "win64" fn StrStrIA(first: LPCSTR, srch: LPCSTR) -> LPSTR {
     } else {
         std::ptr::null_mut()
     }
+}
+
+// ---------------------------------------------------------------------------
+// `StrCmpLogicalW` (exact Windows / Wine 11.23 `SORT_DIGITSASNUMBERS` behavior)
+// Based on Wine 11.23 `dlls/kernelbase/string.c` and `dlls/kernelbase/locale.c`
+// (`get_digit_zero_char` / `append_digit_weights`, LGPL-2.1-or-later).
+// ---------------------------------------------------------------------------
+
+fn get_digit_zero_char(ch: u16) -> u16 {
+    const ZEROES: [u16; 28] = [
+        0x0030, 0x0660, 0x06F0, 0x0966, 0x09E6, 0x0A66, 0x0AE6, 0x0B66, 0x0BE6, 0x0C66,
+        0x0CE6, 0x0D66, 0x0E50, 0x0ED0, 0x0F20, 0x1040, 0x1090, 0x17E0, 0x1810, 0x1946,
+        0x1BB0, 0x1C40, 0x1C50, 0xA620, 0xA8D0, 0xA900, 0xAA50, 0xFF10,
+    ];
+    let mut lo = 0isize;
+    let mut hi = (ZEROES.len() - 1) as isize;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let z = ZEROES[mid as usize];
+        if ch >= z && ch <= z + 9 {
+            return z;
+        }
+        if z < ch {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    0
+}
+
+fn build_logical_sortkey(units: &[u16]) -> (Vec<u32>, Vec<u16>) {
+    // Primary weight buckets matching Windows `sortdefault.nls`:
+    //   0x0001_xxxx : BMP punctuation & symbols (before digits)
+    //   0x0002_xxxx : Digit runs (`SORT_DIGITSASNUMBERS`, 19-digit groups, leading-zero tie-break)
+    //   0x0003_xxxx : BMP letters (case-insensitive)
+    //   0x0004_xxxx : Supplementary-plane characters / unmatched surrogates (after BMP letters)
+    let mut primary: Vec<u32> = Vec::with_capacity(units.len() * 2);
+    let mut secondary: Vec<u16> = Vec::with_capacity(units.len());
+    let mut i = 0usize;
+    while i < units.len() {
+        let u = units[i];
+        let zero = get_digit_zero_char(u);
+        if zero != 0 {
+            let mut vals = [0u8; 19];
+            vals[0] = (u - zero) as u8;
+            let mut len = 1usize;
+            while len < 19 && i + len < units.len() {
+                let c = units[i + len];
+                if c < zero || c > zero + 9 {
+                    break;
+                }
+                vals[len] = (c - zero) as u8;
+                len += 1;
+            }
+            let mut lzero = 0usize;
+            while lzero < len && vals[lzero] == 0 {
+                lzero += 1;
+            }
+            // Emit Wine's `append_digit_weights` key structure inside bucket 0x0002:
+            //   [0x0002_0002, 0x0002_0002 + (len - lzero), packed significant digits..., 0x0002_00FE - lzero]
+            primary.push(0x0002_0002);
+            primary.push(0x0002_0002 + (len - lzero) as u32);
+            let mut carry: u8 = 2;
+            for k in lzero..len {
+                if (len - k) % 2 == 1 {
+                    primary.push(0x0002_0000 | (((carry as u32) << 4) + vals[k] as u32 + 2));
+                } else {
+                    carry = vals[k] + 2;
+                }
+            }
+            primary.push(0x0002_00FE - lzero as u32);
+            // Secondary weight breaks fullwidth/script ties (`"123" < "１２３"`).
+            secondary.push(if zero == 0x0030 { 0 } else { zero });
+            i += len;
+            continue;
+        }
+
+        // Decode surrogate pair if present.
+        if (0xD800..=0xDBFF).contains(&u)
+            && i + 1 < units.len()
+            && (0xDC00..=0xDFFF).contains(&units[i + 1])
+        {
+            let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (units[i + 1] as u32 - 0xDC00));
+            primary.push(0x0004_0000 | (cp & 0x001F_FFFF));
+            secondary.push(0);
+            i += 2;
+            continue;
+        }
+
+        if let Some(ch) = char::from_u32(u as u32) {
+            if ch.is_alphabetic() {
+                // Fullwidth Latin letters fold to ASCII primary with fullwidth secondary weight.
+                let (base_cp, width_w) = if (0xFF21..=0xFF3A).contains(&u) {
+                    ((u - 0xFF21 + b'a' as u16) as u32, 1u16)
+                } else if (0xFF41..=0xFF5A).contains(&u) {
+                    ((u - 0xFF41 + b'a' as u16) as u32, 1u16)
+                } else {
+                    let folded = ch.to_lowercase().next().unwrap_or(ch) as u32;
+                    (folded, 0u16)
+                };
+                primary.push(0x0003_0000 | base_cp);
+                secondary.push(width_w);
+            } else {
+                // Punctuation, whitespace, and BMP symbols sort before digits.
+                primary.push(0x0001_0000 | (u as u32));
+                secondary.push(0);
+            }
+        } else {
+            primary.push(0x0004_0000 | (u as u32));
+            secondary.push(0);
+        }
+        i += 1;
+    }
+    (primary, secondary)
+}
+
+fn cmp_logical_u16(a: &[u16], b: &[u16]) -> i32 {
+    let (pa, sa) = build_logical_sortkey(a);
+    let (pb, sb) = build_logical_sortkey(b);
+    match pa.cmp(&pb).then_with(|| sa.cmp(&sb)) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+/// Based on Wine 11.23 `dlls/kernelbase/string.c` (`StrCmpLogicalW`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn StrCmpLogicalW(str1: LPCWSTR, str2: LPCWSTR) -> i32 {
+    // Matches `CompareStringW(..., NULL, ...) - CSTR_EQUAL == 0 - 2 == -2` on Windows/Wine.
+    if str1.is_null() || str2.is_null() {
+        return -2;
+    }
+    let a = read_u16_z(str1);
+    let b = read_u16_z(str2);
+    cmp_logical_u16(&a, &b)
 }
 
 // ---------------------------------------------------------------------------
@@ -1686,34 +3429,986 @@ unsafe fn alloc_cotask_wide(s: &str) -> *mut u16 {
     p
 }
 
-struct ShellItem {
+// ---------------------------------------------------------------------------
+// PIDL (`ITEMIDLIST`) helpers
+// Based on Wine 11.23 `dlls/shell32/pidl.c` (LGPL-2.1-or-later).
+// ---------------------------------------------------------------------------
+
+const PT_GUID: u8 = 0x1F;
+const PT_DRIVE1: u8 = 0x2F;
+const PT_FOLDER: u8 = 0x31;
+const PT_VALUE: u8 = 0x32;
+const PT_UNICODE_FLAG: u8 = 0x04;
+const PIDL_BEEF0004: u32 = 0xBEEF_0004;
+
+/// `CLSID_MyComputer` (`{20D04FE0-3AEA-1069-A2D8-08002B30309D}`) used as the root GUID item
+/// for absolute filesystem PIDLs.
+const CLSID_MY_COMPUTER_BYTES: [u8; 16] = [
+    0xE0, 0x4F, 0xD0, 0x20, 0xEA, 0x3A, 0x69, 0x10, 0xA2, 0xD8, 0x08, 0x00, 0x2B, 0x30, 0x30, 0x9D,
+];
+
+fn append_pidl_guid_item(buf: &mut Vec<u8>, guid_bytes: &[u8; 16]) {
+    let cb: u16 = 20;
+    buf.extend_from_slice(&cb.to_le_bytes());
+    buf.push(PT_GUID);
+    buf.push(0); // dummy
+    buf.extend_from_slice(guid_bytes);
+}
+
+fn append_pidl_drive_item(buf: &mut Vec<u8>, drive_letter: u8) {
+    // 25-byte `SHITEMID`: cb(2) + type(1) + "X:\\\0"(4) + 18 zero padding bytes.
+    let cb: u16 = 25;
+    buf.extend_from_slice(&cb.to_le_bytes());
+    buf.push(PT_DRIVE1);
+    buf.push(drive_letter.to_ascii_uppercase());
+    buf.push(b':');
+    buf.push(b'\\');
+    buf.push(0);
+    buf.resize(buf.len() + 18, 0);
+}
+
+fn append_pidl_fs_item(buf: &mut Vec<u8>, name: &str, is_dir: bool, file_size: u32, attrs: u16) {
+    let start = buf.len();
+    buf.extend_from_slice(&0u16.to_le_bytes()); // cb placeholder
+    buf.push(if is_dir { PT_FOLDER } else { PT_VALUE });
+    buf.push(0); // dummy
+    buf.extend_from_slice(&file_size.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // file date
+    buf.extend_from_slice(&0u16.to_le_bytes()); // file time
+    buf.extend_from_slice(&attrs.to_le_bytes());
+
+    // Short/ANSI name (ASCII fallback for non-ASCII chars), NUL-terminated and even-padded.
+    for ch in name.chars() {
+        buf.push(if ch.is_ascii() && ch != '\0' { ch as u8 } else { b'_' });
+    }
+    buf.push(0);
+    if (buf.len() - start) % 2 != 0 {
+        buf.push(0);
+    }
+
+    // `FileStructW` (0xBEEF0004) UTF-16LE extension block matching Windows/Wine layout.
+    let ext_offset = (buf.len() - start) as u16;
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    let ext_len = (20 + wide.len() * 2 + 2) as u16;
+    buf.extend_from_slice(&ext_len.to_le_bytes());
+    buf.extend_from_slice(&0x0003u16.to_le_bytes()); // version
+    buf.extend_from_slice(&PIDL_BEEF0004.to_le_bytes());
+    buf.extend_from_slice(&0u16.to_le_bytes()); // create date
+    buf.extend_from_slice(&0u16.to_le_bytes()); // create time
+    buf.extend_from_slice(&0u16.to_le_bytes()); // access date
+    buf.extend_from_slice(&0u16.to_le_bytes()); // access time
+    buf.extend_from_slice(&0x002Au16.to_le_bytes()); // unknown
+    buf.extend_from_slice(&0u16.to_le_bytes()); // unknown2
+    for u in &wide {
+        buf.extend_from_slice(&u.to_le_bytes());
+    }
+    buf.extend_from_slice(&ext_offset.to_le_bytes());
+
+    let total_cb = (buf.len() - start) as u16;
+    buf[start..start + 2].copy_from_slice(&total_cb.to_le_bytes());
+}
+
+fn build_pidl_bytes_for_path(win_path: &str, leaf_is_dir: bool, leaf_size: u32, leaf_attrs: u16) -> Option<Vec<u8>> {
+    let norm = crate::path::normalize(win_path);
+    let b = norm.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return None;
+    }
+    let mut out = Vec::with_capacity(64 + norm.len() * 3);
+    append_pidl_guid_item(&mut out, &CLSID_MY_COMPUTER_BYTES);
+    append_pidl_drive_item(&mut out, b[0]);
+
+    let rest = norm[2..].trim_matches('\\');
+    if !rest.is_empty() {
+        let parts: Vec<&str> = rest.split('\\').filter(|p| !p.is_empty()).collect();
+        for (idx, part) in parts.iter().enumerate() {
+            let is_last = idx + 1 == parts.len();
+            let (is_dir, sz, at) = if is_last {
+                (leaf_is_dir, leaf_size, leaf_attrs)
+            } else {
+                (true, 0, FILE_ATTRIBUTE_DIRECTORY as u16)
+            };
+            append_pidl_fs_item(&mut out, part, is_dir, sz, at);
+        }
+    }
+    out.extend_from_slice(&0u16.to_le_bytes()); // terminator
+    Some(out)
+}
+
+unsafe fn pidl_byte_len(pidl: *const u8) -> usize {
+    if pidl.is_null() {
+        return 0;
+    }
+    let mut off = 0usize;
+    loop {
+        let cb = std::ptr::read_unaligned(pidl.add(off) as *const u16) as usize;
+        if cb == 0 {
+            return off + 2;
+        }
+        if cb < 2 || off + cb > 0x10_0000 {
+            return 0;
+        }
+        off += cb;
+    }
+}
+
+unsafe fn read_pidl_bytes(pidl: *const u8) -> Option<Vec<u8>> {
+    let len = pidl_byte_len(pidl);
+    if len < 2 {
+        return None;
+    }
+    let mut v = vec![0u8; len];
+    std::ptr::copy_nonoverlapping(pidl, v.as_mut_ptr(), len);
+    Some(v)
+}
+
+unsafe fn alloc_cotask_bytes(data: &[u8]) -> *mut u8 {
+    let p = crate::misc::ole32::CoTaskMemAlloc(data.len()) as *mut u8;
+    if p.is_null() {
+        return std::ptr::null_mut();
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), p, data.len());
+    p
+}
+
+fn decode_pidl_item_fs_name(item: &[u8]) -> Option<String> {
+    if item.len() < 15 {
+        return None;
+    }
+    let ty = item[2];
+    // Try trailing `FileStructW` (0xBEEF0004) extension first.
+    if item.len() >= 22 {
+        let ext_off = u16::from_le_bytes([item[item.len() - 2], item[item.len() - 1]]) as usize;
+        if ext_off >= 14 && ext_off + 20 <= item.len() - 2 {
+            let sig = u32::from_le_bytes([
+                item[ext_off + 4],
+                item[ext_off + 5],
+                item[ext_off + 6],
+                item[ext_off + 7],
+            ]);
+            if sig == PIDL_BEEF0004 {
+                let mut units = Vec::new();
+                let mut pos = ext_off + 20;
+                while pos + 1 < item.len() - 2 {
+                    let u = u16::from_le_bytes([item[pos], item[pos + 1]]);
+                    if u == 0 {
+                        break;
+                    }
+                    units.push(u);
+                    pos += 2;
+                }
+                if !units.is_empty() {
+                    return Some(String::from_utf16_lossy(&units));
+                }
+            }
+        }
+    }
+    // Fallback: inline UTF-16 (`PT_UNICODE_FLAG`) or ANSI string at offset 14.
+    if (ty & PT_UNICODE_FLAG) != 0 {
+        let mut units = Vec::new();
+        let mut pos = 14;
+        while pos + 1 < item.len() {
+            let u = u16::from_le_bytes([item[pos], item[pos + 1]]);
+            if u == 0 {
+                break;
+            }
+            units.push(u);
+            pos += 2;
+        }
+        (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
+    } else {
+        let end = item[14..].iter().position(|&b| b == 0).unwrap_or(item.len() - 14);
+        if end == 0 {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&item[14..14 + end]).into_owned())
+    }
+}
+
+fn decode_pidl_bytes_to_path(bytes: &[u8]) -> Option<String> {
+    let mut off = 0usize;
+    let mut base: Option<String> = None;
+    let mut parts: Vec<String> = Vec::new();
+
+    while off + 2 <= bytes.len() {
+        let cb = u16::from_le_bytes([bytes[off], bytes[off + 1]]) as usize;
+        if cb == 0 {
+            break;
+        }
+        if cb < 3 || off + cb > bytes.len() {
+            return None;
+        }
+        let item = &bytes[off..off + cb];
+        let ty = item[2];
+        match ty {
+            PT_GUID => {
+                if item.len() >= 20 {
+                    let guid_slice = &item[4..20];
+                    if guid_slice == CLSID_MY_COMPUTER_BYTES {
+                        // Virtual "This PC" prefix before drive item.
+                    } else if let Some(g) = crate::com::Guid::from_bytes(guid_slice.try_into().ok()?)
+                        .to_string_braced_opt()
+                    {
+                        if let Some(kf) = known_folder_path(&g) {
+                            base = Some(kf);
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            0x23 | 0x25 | 0x29 | 0x2E | PT_DRIVE1 => {
+                let raw = &item[3..];
+                let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                let drv = String::from_utf8_lossy(&raw[..end]).into_owned();
+                if drv.len() >= 2 && drv.as_bytes()[1] == b':' {
+                    base = Some(drv);
+                } else {
+                    return None;
+                }
+            }
+            PT_FOLDER | PT_VALUE | 0x35 | 0x36 => {
+                let name = decode_pidl_item_fs_name(item)?;
+                parts.push(name);
+            }
+            _ => return None,
+        }
+        off += cb;
+    }
+
+    let mut path = base?;
+    if parts.is_empty() {
+        if path.len() == 2 && path.as_bytes()[1] == b':' {
+            path.push('\\');
+        }
+        return Some(path);
+    }
+    let mut trimmed = path.trim_end_matches('\\').to_string();
+    for p in parts {
+        trimmed.push('\\');
+        trimmed.push_str(&p);
+    }
+    Some(trimmed)
+}
+
+trait GuidBracedExt {
+    fn to_string_braced_opt(&self) -> Option<String>;
+}
+
+impl GuidBracedExt for crate::com::Guid {
+    fn to_string_braced_opt(&self) -> Option<String> {
+        Some(format!(
+            "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            self.d1, self.d2, self.d3,
+            self.d4[0], self.d4[1],
+            self.d4[2], self.d4[3], self.d4[4], self.d4[5], self.d4[6], self.d4[7]
+        ))
+    }
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILGetSize`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILGetSize(pidl: *const u8) -> u32 {
+    pidl_byte_len(pidl) as u32
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILGetNext`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILGetNext(pidl: *const u8) -> *mut u8 {
+    if pidl.is_null() {
+        return std::ptr::null_mut();
+    }
+    let cb = std::ptr::read_unaligned(pidl as *const u16) as usize;
+    if cb == 0 {
+        return std::ptr::null_mut();
+    }
+    pidl.add(cb) as *mut u8
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILFree`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILFree(pidl: *mut u8) {
+    if !pidl.is_null() {
+        crate::misc::ole32::CoTaskMemFree(pidl as *mut c_void);
+    }
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILClone`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILClone(pidl: *const u8) -> *mut u8 {
+    let Some(bytes) = read_pidl_bytes(pidl) else {
+        return std::ptr::null_mut();
+    };
+    alloc_cotask_bytes(&bytes)
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILCloneFirst`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILCloneFirst(pidl: *const u8) -> *mut u8 {
+    if pidl.is_null() {
+        return std::ptr::null_mut();
+    }
+    let cb = std::ptr::read_unaligned(pidl as *const u16) as usize;
+    if cb == 0 {
+        return alloc_cotask_bytes(&[0u8, 0u8]);
+    }
+    let mut out = vec![0u8; cb + 2];
+    std::ptr::copy_nonoverlapping(pidl, out.as_mut_ptr(), cb);
+    alloc_cotask_bytes(&out)
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILCombine`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILCombine(pidl1: *const u8, pidl2: *const u8) -> *mut u8 {
+    if pidl1.is_null() && pidl2.is_null() {
+        return std::ptr::null_mut();
+    }
+    if pidl1.is_null() {
+        return ILClone(pidl2);
+    }
+    if pidl2.is_null() {
+        return ILClone(pidl1);
+    }
+    let len1 = pidl_byte_len(pidl1);
+    let len2 = pidl_byte_len(pidl2);
+    if len1 < 2 || len2 < 2 {
+        return std::ptr::null_mut();
+    }
+    let body1 = len1 - 2;
+    let total = body1 + len2;
+    let out = crate::misc::ole32::CoTaskMemAlloc(total) as *mut u8;
+    if out.is_null() {
+        return std::ptr::null_mut();
+    }
+    if body1 > 0 {
+        std::ptr::copy_nonoverlapping(pidl1, out, body1);
+    }
+    std::ptr::copy_nonoverlapping(pidl2, out.add(body1), len2);
+    out
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILFindLastID`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILFindLastID(pidl: *const u8) -> *mut u8 {
+    if pidl.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut last = pidl;
+    let mut cur = pidl;
+    loop {
+        let cb = std::ptr::read_unaligned(cur as *const u16) as usize;
+        if cb == 0 {
+            break;
+        }
+        last = cur;
+        cur = cur.add(cb);
+    }
+    last as *mut u8
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILRemoveLastID`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILRemoveLastID(pidl: *mut u8) -> BOOL {
+    if pidl.is_null() {
+        return FALSE;
+    }
+    let first_cb = std::ptr::read_unaligned(pidl as *const u16);
+    if first_cb == 0 {
+        return FALSE;
+    }
+    let last = ILFindLastID(pidl);
+    std::ptr::write_unaligned(last as *mut u16, 0);
+    TRUE
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILIsEqual`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILIsEqual(pidl1: *const u8, pidl2: *const u8) -> BOOL {
+    if pidl1.is_null() && pidl2.is_null() {
+        return TRUE;
+    }
+    if pidl1.is_null() || pidl2.is_null() {
+        return FALSE;
+    }
+    let (Some(b1), Some(b2)) = (read_pidl_bytes(pidl1), read_pidl_bytes(pidl2)) else {
+        return FALSE;
+    };
+    if b1 == b2 {
+        return TRUE;
+    }
+    if let (Some(p1), Some(p2)) = (decode_pidl_bytes_to_path(&b1), decode_pidl_bytes_to_path(&b2)) {
+        return p1.eq_ignore_ascii_case(&p2) as BOOL;
+    }
+    FALSE
+}
+
+/// Internal parsing helper shared by `SHParseDisplayName`, `ILCreateFromPath*`,
+/// and `SHCreateItemFromParsingName`.
+unsafe fn parse_display_name_internal(
+    raw: &str,
+    require_exists: bool,
+) -> Result<(String, Vec<u8>, u32), HRESULT> {
+    if raw.is_empty() {
+        return Err(E_INVALIDARG);
+    }
+    let resolved_path = if let Some((mapped, is_known_root)) = resolve_filesystem_parsing_name(raw) {
+        if is_known_root {
+            ensure_dir(&mapped);
+        }
+        mapped
+    } else if is_unsupported_shell_namespace(raw) {
+        log::debug!("shell32: unsupported shell namespace {raw:?}");
+        return Err(E_NOTIMPL);
+    } else {
+        raw.to_string()
+    };
+
+    let win_path = crate::path::absolute(&resolved_path);
+    let host_path = crate::path::to_host(&win_path);
+    let (is_dir, file_size, win_attrs, sfgao) = match host_path.as_ref().map(std::fs::metadata) {
+        Some(Ok(meta)) => {
+            let is_dir = meta.is_dir();
+            let sz = meta.len().min(u32::MAX as u64) as u32;
+            let attrs = if is_dir {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE
+            };
+            let sfgao = query_file_info(&win_path, 0, SHGFI_ATTRIBUTES, 0)
+                .map(|i| i.sfgao)
+                .unwrap_or(if is_dir {
+                    SFGAO_FILESYSTEM | SFGAO_FOLDER
+                } else {
+                    SFGAO_FILESYSTEM
+                });
+            (is_dir, sz, attrs as u16, sfgao)
+        }
+        Some(Err(e)) => {
+            if require_exists {
+                return Err(if e.kind() == std::io::ErrorKind::NotFound {
+                    hresult_from_win32(err::ERROR_FILE_NOT_FOUND)
+                } else {
+                    hresult_from_win32(io_err_win32(&e) as u32)
+                });
+            }
+            let is_dir = win_path.ends_with('\\');
+            (
+                is_dir,
+                0,
+                if is_dir { FILE_ATTRIBUTE_DIRECTORY as u16 } else { FILE_ATTRIBUTE_ARCHIVE as u16 },
+                if is_dir { SFGAO_FILESYSTEM | SFGAO_FOLDER } else { SFGAO_FILESYSTEM },
+            )
+        }
+        None => {
+            if require_exists {
+                return Err(hresult_from_win32(err::ERROR_PATH_NOT_FOUND));
+            }
+            (false, 0, FILE_ATTRIBUTE_ARCHIVE as u16, SFGAO_FILESYSTEM)
+        }
+    };
+
+    let pidl = build_pidl_bytes_for_path(&win_path, is_dir, file_size, win_attrs)
+        .ok_or(E_INVALIDARG)?;
+    Ok((win_path, pidl, sfgao))
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`SHParseDisplayName`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHParseDisplayName(
+    psz_name: LPCWSTR,
+    _pbc: *mut c_void,
+    ppidl: *mut *mut u8,
+    sfgao_in: u32,
+    psfgao_out: *mut u32,
+) -> HRESULT {
+    if ppidl.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(ppidl, std::ptr::null_mut());
+    if !psfgao_out.is_null() {
+        std::ptr::write_unaligned(psfgao_out, 0);
+    }
+    if psz_name.is_null() {
+        return E_INVALIDARG;
+    }
+    let raw = from_wide(psz_name);
+    let (_win_path, pidl_bytes, sfgao) = match parse_display_name_internal(&raw, true) {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    let ptr = alloc_cotask_bytes(&pidl_bytes);
+    if ptr.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::write_unaligned(ppidl, ptr);
+    if !psfgao_out.is_null() {
+        std::ptr::write_unaligned(psfgao_out, sfgao & sfgao_in);
+    }
+    S_OK
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILCreateFromPathW`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILCreateFromPathW(path: LPCWSTR) -> *mut u8 {
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut pidl: *mut u8 = std::ptr::null_mut();
+    if SHParseDisplayName(path, std::ptr::null_mut(), &mut pidl, 0, std::ptr::null_mut()) == S_OK {
+        pidl
+    } else {
+        std::ptr::null_mut()
+    }
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILCreateFromPathA`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILCreateFromPathA(path: LPCSTR) -> *mut u8 {
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let w = crate::strings::to_wide_z(&crate::strings::from_ansi(path));
+    ILCreateFromPathW(w.as_ptr())
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`ILCreateFromPath`, ordinal 157, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn ILCreateFromPath(path: LPCWSTR) -> *mut u8 {
+    ILCreateFromPathW(path)
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`SHSimpleIDListFromPath`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHSimpleIDListFromPath(path: LPCWSTR) -> *mut u8 {
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw = from_wide(path);
+    match parse_display_name_internal(&raw, false) {
+        Ok((_win_path, pidl_bytes, _)) => alloc_cotask_bytes(&pidl_bytes),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`SHGetPathFromIDListEx`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHGetPathFromIDListEx(
+    pidl: *const u8,
+    psz_path: LPWSTR,
+    cch_path: u32,
+    _u_opts: u32,
+) -> BOOL {
+    if psz_path.is_null() || cch_path == 0 {
+        return FALSE;
+    }
+    std::ptr::write_unaligned(psz_path, 0);
+    let Some(bytes) = read_pidl_bytes(pidl) else {
+        return FALSE;
+    };
+    let Some(win_path) = decode_pidl_bytes_to_path(&bytes) else {
+        return FALSE;
+    };
+    let wide: Vec<u16> = win_path.encode_utf16().collect();
+    if wide.len() >= cch_path as usize {
+        return FALSE;
+    }
+    write_u16_z(psz_path, &wide, cch_path as usize);
+    TRUE
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`SHGetPathFromIDListW`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHGetPathFromIDListW(pidl: *const u8, psz_path: LPWSTR) -> BOOL {
+    SHGetPathFromIDListEx(pidl, psz_path, MAX_PATH_CHARS as u32, 0)
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`SHGetPathFromIDListA`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHGetPathFromIDListA(pidl: *const u8, psz_path: LPSTR) -> BOOL {
+    if psz_path.is_null() {
+        return FALSE;
+    }
+    std::ptr::write_unaligned(psz_path, 0);
+    let Some(bytes) = read_pidl_bytes(pidl) else {
+        return FALSE;
+    };
+    let Some(win_path) = decode_pidl_bytes_to_path(&bytes) else {
+        return FALSE;
+    };
+    if win_path.len() >= MAX_PATH_CHARS {
+        return FALSE;
+    }
+    crate::strings::write_ansi_trunc(&win_path, psz_path, MAX_PATH_CHARS);
+    TRUE
+}
+
+pub unsafe extern "win64" fn SHGetPathFromIDList(pidl: *const u8, psz_path: LPSTR) -> BOOL {
+    SHGetPathFromIDListA(pidl, psz_path)
+}
+
+fn format_sigdn_name(win_path: &str, sigdn_name: u32) -> Option<String> {
+    Some(match sigdn_name {
+        SIGDN_FILESYSPATH | SIGDN_DESKTOPABSOLUTEPARSING | SIGDN_DESKTOPABSOLUTEEDITING => {
+            win_path.to_string()
+        }
+        SIGDN_NORMALDISPLAY
+        | SIGDN_PARENTRELATIVEPARSING
+        | SIGDN_PARENTRELATIVEEDITING
+        | SIGDN_PARENTRELATIVEFORADDRESSBAR
+        | SIGDN_PARENTRELATIVE
+        | SIGDN_PARENTRELATIVEFORUI => shell_item_leaf_name(win_path),
+        SIGDN_URL => format_file_url(win_path),
+        _ => return None,
+    })
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`SHGetNameFromIDList`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHGetNameFromIDList(
+    pidl: *const u8,
+    sigdn_name: u32,
+    ppsz_name: *mut LPWSTR,
+) -> HRESULT {
+    if ppsz_name.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(ppsz_name, std::ptr::null_mut());
+    let Some(bytes) = read_pidl_bytes(pidl) else {
+        return E_INVALIDARG;
+    };
+    let Some(win_path) = decode_pidl_bytes_to_path(&bytes) else {
+        return E_INVALIDARG;
+    };
+    let Some(text) = format_sigdn_name(&win_path, sigdn_name) else {
+        return E_INVALIDARG;
+    };
+    let ptr = alloc_cotask_wide(&text);
+    if ptr.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::write_unaligned(ppsz_name, ptr);
+    S_OK
+}
+
+/// Based on Wine 11.23 `dlls/shell32/pidl.c` (`SHGetIDListFromObject`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHGetIDListFromObject(
+    punk: *mut c_void,
+    ppidl: *mut *mut u8,
+) -> HRESULT {
+    if ppidl.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(ppidl, std::ptr::null_mut());
+    if punk.is_null() {
+        return E_NOINTERFACE;
+    }
+    let mut persist: *mut c_void = std::ptr::null_mut();
+    let hr = crate::com::com_call_qi(punk, &crate::com::IID_IPersistIDList, &mut persist);
+    if hr < 0 || persist.is_null() {
+        return if hr < 0 { hr } else { E_NOINTERFACE };
+    }
+    let hr_get = crate::com::com_call_slot(
+        persist,
+        5, // IPersistIDList::GetIDList
+        ppidl as u64,
+        0,
+        0,
+    );
+    crate::com::com_call_release(persist);
+    hr_get
+}
+
+/// Based on Wine 11.23 `dlls/shell32/shellpath.c` (`SHGetKnownFolderIDList`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHGetKnownFolderIDList(
+    rfid: *const u8,
+    flags: u32,
+    tok: HANDLE,
+    ppidl: *mut *mut u8,
+) -> HRESULT {
+    if ppidl.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(ppidl, std::ptr::null_mut());
+    let mut path_ptr: LPWSTR = std::ptr::null_mut();
+    let hr = SHGetKnownFolderPath(rfid, flags, tok, &mut path_ptr);
+    if hr < 0 || path_ptr.is_null() {
+        return if hr < 0 { hr } else { E_FAIL };
+    }
+    let pidl = SHSimpleIDListFromPath(path_ptr);
+    crate::misc::ole32::CoTaskMemFree(path_ptr as *mut c_void);
+    if pidl.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::write_unaligned(ppidl, pidl);
+    S_OK
+}
+
+/// Based on Wine 11.23 `dlls/shell32/shellpath.c` (`SHGetFolderLocation`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHGetFolderLocation(
+    hwnd: HWND,
+    csidl: i32,
+    tok: HANDLE,
+    reserved: u32,
+    ppidl: *mut *mut u8,
+) -> HRESULT {
+    if ppidl.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(ppidl, std::ptr::null_mut());
+    if reserved != 0 {
+        return E_INVALIDARG;
+    }
+    let mut wbuf = [0u16; MAX_PATH_CHARS];
+    let hr = SHGetFolderPathW(hwnd, csidl, tok, 0, wbuf.as_mut_ptr());
+    if hr < 0 {
+        return hr;
+    }
+    let pidl = SHSimpleIDListFromPath(wbuf.as_ptr());
+    if pidl.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::write_unaligned(ppidl, pidl);
+    S_OK
+}
+
+// ---------------------------------------------------------------------------
+// `IShellItem` / `IShellItem2` / `IPersistIDList` (`CLSID_ShellItem`)
+// Based on Wine 11.23 `dlls/shell32/shellitem.c` (LGPL-2.1-or-later).
+// ---------------------------------------------------------------------------
+
+const SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL: u32 = 0x2000_0000;
+const TYPE_E_ELEMENTNOTFOUND: HRESULT = 0x8002_802Bu32 as i32;
+const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as i32;
+
+// Standard Windows `PROPERTYKEY` definitions (Wine 11.23 `include/propkey.h`, LGPL-2.1-or-later).
+const FMTID_STORAGE: crate::com::Guid =
+    crate::com::Guid::new(0xb725f130, 0x47ef, 0x101a, [0xa5, 0xf1, 0x02, 0x60, 0x8c, 0x9e, 0xeb, 0xac]);
+const FMTID_FILE_NAME: crate::com::Guid =
+    crate::com::Guid::new(0x41cf5ae0, 0xf75a, 0x4806, [0xbd, 0x87, 0x59, 0xc7, 0xd9, 0x24, 0x8e, 0xb9]);
+const FMTID_ITEM_PATH_DISPLAY: crate::com::Guid =
+    crate::com::Guid::new(0xe3e0584c, 0xb788, 0x4a5a, [0xbb, 0x20, 0x7f, 0x5a, 0x44, 0xc9, 0xac, 0xdd]);
+const FMTID_PARSING_NAME: crate::com::Guid =
+    crate::com::Guid::new(0x28636aa6, 0x953d, 0x11d2, [0xb5, 0xd6, 0x00, 0xc0, 0x4f, 0xd9, 0x18, 0xd0]);
+const FMTID_FILE_EXTENSION: crate::com::Guid =
+    crate::com::Guid::new(0xe4f10a3c, 0x49e6, 0x405d, [0x82, 0x88, 0xa2, 0x3b, 0xd4, 0xee, 0xaa, 0x6c]);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PropertyKey {
+    fmtid: [u8; 16],
+    pid: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KnownProperty {
+    ItemNameDisplay,
+    Size,
+    FileAttributes,
+    DateModified,
+    DateCreated,
+    DateAccessed,
+    FileName,
+    ItemPathDisplay,
+    ParsingName,
+    FileExtension,
+}
+
+unsafe fn match_property_key(key: *const u8) -> Option<KnownProperty> {
+    if key.is_null() {
+        return None;
+    }
+    let pk = std::ptr::read_unaligned(key as *const PropertyKey);
+    let g = crate::com::Guid::from_bytes(pk.fmtid);
+    if g == FMTID_STORAGE {
+        match pk.pid {
+            10 => Some(KnownProperty::ItemNameDisplay),
+            12 => Some(KnownProperty::Size),
+            13 => Some(KnownProperty::FileAttributes),
+            14 => Some(KnownProperty::DateModified),
+            15 => Some(KnownProperty::DateCreated),
+            16 => Some(KnownProperty::DateAccessed),
+            _ => None,
+        }
+    } else if g == FMTID_FILE_NAME && pk.pid == 100 {
+        Some(KnownProperty::FileName)
+    } else if g == FMTID_ITEM_PATH_DISPLAY && pk.pid == 7 {
+        Some(KnownProperty::ItemPathDisplay)
+    } else if g == FMTID_PARSING_NAME && pk.pid == 24 {
+        Some(KnownProperty::ParsingName)
+    } else if g == FMTID_FILE_EXTENSION && pk.pid == 100 {
+        Some(KnownProperty::FileExtension)
+    } else {
+        None
+    }
+}
+
+fn system_time_to_filetime(t: std::time::SystemTime) -> u64 {
+    const EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
+    match t.duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => EPOCH_DIFF_100NS
+            .saturating_add(d.as_secs().saturating_mul(10_000_000))
+            .saturating_add((d.subsec_nanos() / 100) as u64),
+        Err(e) => {
+            let d = e.duration();
+            EPOCH_DIFF_100NS.saturating_sub(
+                d.as_secs()
+                    .saturating_mul(10_000_000)
+                    .saturating_add((d.subsec_nanos() / 100) as u64),
+            )
+        }
+    }
+}
+
+struct ShellItemState {
+    pidl: Vec<u8>,
     win_path: String,
 }
 
+#[repr(C)]
+struct ShellItemObj {
+    vtbl_item: *const usize,    // Primary vtable: IUnknown / IShellItem / IShellItem2 (21 slots)
+    vtbl_persist: *const usize, // Secondary vtable: IPersist / IPersistIDList (6 slots)
+    refcount: std::sync::atomic::AtomicU32,
+    state: std::sync::Mutex<ShellItemState>,
+}
+
+impl ShellItemObj {
+    fn new_raw(pidl: Vec<u8>, win_path: String) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            vtbl_item: shell_item_vtbl(),
+            vtbl_persist: shell_item_persist_vtbl(),
+            refcount: std::sync::atomic::AtomicU32::new(1),
+            state: std::sync::Mutex::new(ShellItemState { pidl, win_path }),
+        }))
+    }
+
+    unsafe fn from_persist_iface(iface: *mut c_void) -> *mut Self {
+        let off = std::mem::offset_of!(ShellItemObj, vtbl_persist);
+        (iface as *mut u8).sub(off) as *mut Self
+    }
+
+    unsafe fn persist_iface(this: *mut Self) -> *mut c_void {
+        let off = std::mem::offset_of!(ShellItemObj, vtbl_persist);
+        (this as *mut u8).add(off) as *mut c_void
+    }
+
+    fn snapshot_path(&self) -> Option<String> {
+        let g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (!g.win_path.is_empty()).then(|| g.win_path.clone())
+    }
+
+    unsafe fn qi_impl(this: *mut Self, riid: *const u8, ppv: *mut *mut c_void) -> HRESULT {
+        if ppv.is_null() {
+            return E_POINTER;
+        }
+        crate::com::write_null_out(ppv);
+        if this.is_null() {
+            return E_INVALIDARG;
+        }
+        let Some(iid) = crate::com::read_guid_from_bytes(riid) else {
+            return E_POINTER;
+        };
+        if iid == crate::com::IID_IUnknown
+            || iid == crate::com::IID_IShellItem
+            || iid == crate::com::IID_IShellItem2
+        {
+            (*this).refcount.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::ptr::write_unaligned(ppv, this as *mut c_void);
+            S_OK
+        } else if iid == crate::com::IID_IPersist || iid == crate::com::IID_IPersistIDList {
+            (*this).refcount.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            std::ptr::write_unaligned(ppv, Self::persist_iface(this));
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    }
+
+    unsafe fn add_ref_impl(this: *mut Self) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        (*this).refcount.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    unsafe fn release_impl(this: *mut Self) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        let prev = (*this).refcount.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        if prev == 1 {
+            drop(Box::from_raw(this));
+            0
+        } else {
+            prev - 1
+        }
+    }
+}
+
 unsafe extern "win64" fn shell_item_qi(
-    this: *mut crate::com::ComObj<ShellItem>,
+    this: *mut ShellItemObj,
     riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    crate::com::qi_helper_bytes(this, riid, ppv, &[crate::com::IID_IShellItem])
+    ShellItemObj::qi_impl(this, riid, ppv)
+}
+
+unsafe extern "win64" fn shell_item_add_ref(this: *mut ShellItemObj) -> u32 {
+    ShellItemObj::add_ref_impl(this)
+}
+
+unsafe extern "win64" fn shell_item_release(this: *mut ShellItemObj) -> u32 {
+    ShellItemObj::release_impl(this)
 }
 
 unsafe extern "win64" fn shell_item_bind_to_handler(
-    _this: *mut crate::com::ComObj<ShellItem>,
+    this: *mut ShellItemObj,
     _pbc: *mut c_void,
-    _bhid: *const u8,
-    _riid: *const u8,
+    bhid: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
     if ppv.is_null() {
         return E_POINTER;
     }
     crate::com::write_null_out(ppv);
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    let (Some(req_bhid), Some(req_iid)) = (
+        crate::com::read_guid_from_bytes(bhid),
+        crate::com::read_guid_from_bytes(riid),
+    ) else {
+        return E_POINTER;
+    };
+    if req_bhid == crate::com::BHID_Stream
+        && (req_iid == crate::com::IID_IStream
+            || req_iid == crate::com::IID_ISequentialStream
+            || req_iid == crate::com::IID_IUnknown)
+    {
+        let Some(win_path) = (*this).snapshot_path() else {
+            return E_FAIL;
+        };
+        let Some(host_path) = crate::path::to_host(&win_path) else {
+            return hresult_from_win32(err::ERROR_PATH_NOT_FOUND);
+        };
+        let data = match std::fs::read(&host_path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                return if e.kind() == std::io::ErrorKind::NotFound {
+                    hresult_from_win32(err::ERROR_FILE_NOT_FOUND)
+                } else {
+                    hresult_from_win32(io_err_win32(&e) as u32)
+                };
+            }
+        };
+        // GMEM_MOVEABLE | GMEM_ZEROINIT = 0x0042.
+        let hglobal = crate::kernel32::memory::GlobalAlloc(0x0042, data.len());
+        if hglobal.is_null() {
+            return E_OUTOFMEMORY;
+        }
+        if !data.is_empty() {
+            let locked = crate::kernel32::memory::GlobalLock(hglobal) as *mut u8;
+            if locked.is_null() {
+                crate::kernel32::memory::GlobalFree(hglobal);
+                return E_OUTOFMEMORY;
+            }
+            std::ptr::copy_nonoverlapping(data.as_ptr(), locked, data.len());
+            crate::kernel32::memory::GlobalUnlock(hglobal);
+        }
+        let hr = crate::misc::ole32::CreateStreamOnHGlobal(hglobal, TRUE, ppv);
+        if hr < 0 {
+            crate::kernel32::memory::GlobalFree(hglobal);
+        }
+        return hr;
+    }
     E_NOINTERFACE
 }
 
 unsafe extern "win64" fn shell_item_get_parent(
-    this: *mut crate::com::ComObj<ShellItem>,
+    this: *mut ShellItemObj,
     ppsi: *mut *mut c_void,
 ) -> HRESULT {
     if ppsi.is_null() {
@@ -1723,7 +4418,10 @@ unsafe extern "win64" fn shell_item_get_parent(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let Some(parent_win) = shell_item_parent_win_path(&(*this).inner.win_path) else {
+    let Some(win_path) = (*this).snapshot_path() else {
+        return E_FAIL;
+    };
+    let Some(parent_win) = shell_item_parent_win_path(&win_path) else {
         return E_NOTIMPL;
     };
     let Some(parent_host) = crate::path::to_host(&parent_win) else {
@@ -1732,13 +4430,20 @@ unsafe extern "win64" fn shell_item_get_parent(
     if std::fs::metadata(&parent_host).is_err() {
         return hresult_from_win32(err::ERROR_PATH_NOT_FOUND);
     }
-    let parent = crate::com::ComObj::new(shell_item_vtbl(), ShellItem { win_path: parent_win });
+    let parent_pidl = build_pidl_bytes_for_path(
+        &parent_win,
+        true,
+        0,
+        FILE_ATTRIBUTE_DIRECTORY as u16,
+    )
+    .unwrap_or_default();
+    let parent = ShellItemObj::new_raw(parent_pidl, parent_win);
     std::ptr::write_unaligned(ppsi, parent as *mut c_void);
     S_OK
 }
 
 unsafe extern "win64" fn shell_item_get_display_name(
-    this: *mut crate::com::ComObj<ShellItem>,
+    this: *mut ShellItemObj,
     sigdn_name: u32,
     ppsz_name: *mut LPWSTR,
 ) -> HRESULT {
@@ -1749,19 +4454,11 @@ unsafe extern "win64" fn shell_item_get_display_name(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let win_path = &(*this).inner.win_path;
-    let text = match sigdn_name {
-        SIGDN_FILESYSPATH | SIGDN_DESKTOPABSOLUTEPARSING | SIGDN_DESKTOPABSOLUTEEDITING => {
-            win_path.clone()
-        }
-        SIGDN_NORMALDISPLAY
-        | SIGDN_PARENTRELATIVEPARSING
-        | SIGDN_PARENTRELATIVEEDITING
-        | SIGDN_PARENTRELATIVEFORADDRESSBAR
-        | SIGDN_PARENTRELATIVE
-        | SIGDN_PARENTRELATIVEFORUI => shell_item_leaf_name(win_path),
-        SIGDN_URL => format_file_url(win_path),
-        _ => return E_INVALIDARG,
+    let Some(win_path) = (*this).snapshot_path() else {
+        return E_FAIL;
+    };
+    let Some(text) = format_sigdn_name(&win_path, sigdn_name) else {
+        return E_INVALIDARG;
     };
     let ptr = alloc_cotask_wide(&text);
     if ptr.is_null() {
@@ -1772,7 +4469,7 @@ unsafe extern "win64" fn shell_item_get_display_name(
 }
 
 unsafe extern "win64" fn shell_item_get_attributes(
-    this: *mut crate::com::ComObj<ShellItem>,
+    this: *mut ShellItemObj,
     sfgao_mask: u32,
     psfgao_attribs: *mut u32,
 ) -> HRESULT {
@@ -1783,7 +4480,10 @@ unsafe extern "win64" fn shell_item_get_attributes(
     if this.is_null() {
         return E_INVALIDARG;
     }
-    let Some(info) = query_file_info(&(*this).inner.win_path, 0, SHGFI_ATTRIBUTES, 0) else {
+    let Some(win_path) = (*this).snapshot_path() else {
+        return E_FAIL;
+    };
+    let Some(info) = query_file_info(&win_path, 0, SHGFI_ATTRIBUTES, 0) else {
         return hresult_from_win32(err::ERROR_FILE_NOT_FOUND);
     };
     let matched = info.sfgao & sfgao_mask;
@@ -1792,9 +4492,9 @@ unsafe extern "win64" fn shell_item_get_attributes(
 }
 
 unsafe extern "win64" fn shell_item_compare(
-    this: *mut crate::com::ComObj<ShellItem>,
+    this: *mut ShellItemObj,
     psi: *mut c_void,
-    _hint: u32,
+    hint: u32,
     pi_order: *mut i32,
 ) -> HRESULT {
     if pi_order.is_null() {
@@ -1807,19 +4507,38 @@ unsafe extern "win64" fn shell_item_compare(
     if psi == this as *mut c_void {
         return S_OK;
     }
-    let other_path = if let Some(other) =
-        crate::com::com_from_iface::<ShellItem>(psi, shell_item_vtbl())
-    {
-        other.inner.win_path.clone()
+    let Some(my_path) = (*this).snapshot_path() else {
+        return E_FAIL;
+    };
+    let other_vtbl = std::ptr::read_unaligned(psi as *const *const usize);
+    let other_path = if other_vtbl == shell_item_vtbl() {
+        match (*(psi as *mut ShellItemObj)).snapshot_path() {
+            Some(p) => p,
+            None => return E_FAIL,
+        }
     } else {
         let mut name_ptr: LPWSTR = std::ptr::null_mut();
-        let hr = crate::com::com_call_slot(
+        let sigdn = if (hint & SICHINT_TEST_FILESYSPATH_IF_NOT_EQUAL) != 0 {
+            SIGDN_FILESYSPATH
+        } else {
+            SIGDN_DESKTOPABSOLUTEEDITING
+        };
+        let mut hr = crate::com::com_call_slot(
             psi,
             5,
-            SIGDN_FILESYSPATH as u64,
+            sigdn as u64,
             &mut name_ptr as *mut LPWSTR as u64,
             0,
         );
+        if (hr < 0 || name_ptr.is_null()) && sigdn != SIGDN_FILESYSPATH {
+            hr = crate::com::com_call_slot(
+                psi,
+                5,
+                SIGDN_FILESYSPATH as u64,
+                &mut name_ptr as *mut LPWSTR as u64,
+                0,
+            );
+        }
         if hr < 0 || name_ptr.is_null() {
             return if hr < 0 { hr } else { E_FAIL };
         }
@@ -1827,7 +4546,7 @@ unsafe extern "win64" fn shell_item_compare(
         crate::misc::ole32::CoTaskMemFree(name_ptr as *mut c_void);
         s
     };
-    let a = (*this).inner.win_path.to_ascii_lowercase();
+    let a = my_path.to_ascii_lowercase();
     let b = other_path.to_ascii_lowercase();
     match a.cmp(&b) {
         std::cmp::Ordering::Equal => {
@@ -1845,27 +4564,541 @@ unsafe extern "win64" fn shell_item_compare(
     }
 }
 
+// --- IShellItem2 methods (slots 8..=20) ---
+
+unsafe extern "win64" fn shell_item2_get_property_store(
+    _this: *mut ShellItemObj,
+    _flags: u32,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    crate::com::write_null_out(ppv);
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn shell_item2_get_property_store_with_create_object(
+    _this: *mut ShellItemObj,
+    _flags: u32,
+    _punk_create_object: *mut c_void,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    crate::com::write_null_out(ppv);
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn shell_item2_get_property_store_for_keys(
+    _this: *mut ShellItemObj,
+    _rg_keys: *const u8,
+    _c_keys: u32,
+    _flags: u32,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    crate::com::write_null_out(ppv);
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn shell_item2_get_property_description_list(
+    _this: *mut ShellItemObj,
+    _key_type: *const u8,
+    _riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    crate::com::write_null_out(ppv);
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn shell_item2_update(
+    this: *mut ShellItemObj,
+    _pbc: *mut c_void,
+) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
+    S_OK
+}
+
+fn query_item_metadata(win_path: &str) -> Result<std::fs::Metadata, HRESULT> {
+    let Some(host_path) = crate::path::to_host(win_path) else {
+        return Err(hresult_from_win32(err::ERROR_PATH_NOT_FOUND));
+    };
+    std::fs::metadata(&host_path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            hresult_from_win32(err::ERROR_FILE_NOT_FOUND)
+        } else {
+            hresult_from_win32(io_err_win32(&e) as u32)
+        }
+    })
+}
+
+fn query_item_string_prop(win_path: &str, prop: KnownProperty) -> Option<String> {
+    match prop {
+        KnownProperty::ItemNameDisplay | KnownProperty::FileName => {
+            Some(shell_item_leaf_name(win_path))
+        }
+        KnownProperty::ItemPathDisplay | KnownProperty::ParsingName => Some(win_path.to_string()),
+        KnownProperty::FileExtension => {
+            let leaf = shell_item_leaf_name(win_path);
+            let ext = match leaf.rfind('.') {
+                Some(pos) if pos > 0 => leaf[pos..].to_string(),
+                _ => String::new(),
+            };
+            Some(ext)
+        }
+        _ => None,
+    }
+}
+
+unsafe extern "win64" fn shell_item2_get_property(
+    this: *mut ShellItemObj,
+    key: *const u8,
+    ppropvar: *mut u8,
+) -> HRESULT {
+    if ppropvar.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_bytes(ppropvar, 0, 24);
+    if this.is_null() || key.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(win_path) = (*this).snapshot_path() else {
+        return E_FAIL;
+    };
+    let Some(prop) = match_property_key(key) else {
+        return TYPE_E_ELEMENTNOTFOUND;
+    };
+    match prop {
+        KnownProperty::Size => {
+            let meta = match query_item_metadata(&win_path) {
+                Ok(m) => m,
+                Err(hr) => return hr,
+            };
+            std::ptr::write_unaligned(ppropvar as *mut u16, 21u16); // VT_UI8
+            std::ptr::write_unaligned(ppropvar.add(8) as *mut u64, meta.len());
+            S_OK
+        }
+        KnownProperty::FileAttributes => {
+            let meta = match query_item_metadata(&win_path) {
+                Ok(m) => m,
+                Err(hr) => return hr,
+            };
+            let attrs = if meta.is_dir() {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE
+            };
+            std::ptr::write_unaligned(ppropvar as *mut u16, 19u16); // VT_UI4
+            std::ptr::write_unaligned(ppropvar.add(8) as *mut u32, attrs);
+            S_OK
+        }
+        KnownProperty::DateModified | KnownProperty::DateCreated | KnownProperty::DateAccessed => {
+            let meta = match query_item_metadata(&win_path) {
+                Ok(m) => m,
+                Err(hr) => return hr,
+            };
+            let st = match prop {
+                KnownProperty::DateModified => meta.modified(),
+                KnownProperty::DateCreated => meta.created().or_else(|_| meta.modified()),
+                KnownProperty::DateAccessed => meta.accessed().or_else(|_| meta.modified()),
+                _ => unreachable!(),
+            };
+            let ft = st.map(system_time_to_filetime).unwrap_or(0);
+            std::ptr::write_unaligned(ppropvar as *mut u16, 64u16); // VT_FILETIME
+            std::ptr::write_unaligned(ppropvar.add(8) as *mut u64, ft);
+            S_OK
+        }
+        KnownProperty::ItemNameDisplay
+        | KnownProperty::FileName
+        | KnownProperty::ItemPathDisplay
+        | KnownProperty::ParsingName
+        | KnownProperty::FileExtension => {
+            let text = query_item_string_prop(&win_path, prop).unwrap_or_default();
+            let ptr = alloc_cotask_wide(&text);
+            if ptr.is_null() {
+                return E_OUTOFMEMORY;
+            }
+            std::ptr::write_unaligned(ppropvar as *mut u16, 31u16); // VT_LPWSTR
+            std::ptr::write_unaligned(ppropvar.add(8) as *mut usize, ptr as usize);
+            S_OK
+        }
+    }
+}
+
+unsafe extern "win64" fn shell_item2_get_clsid(
+    this: *mut ShellItemObj,
+    key: *const u8,
+    pclsid: *mut u8,
+) -> HRESULT {
+    if pclsid.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_bytes(pclsid, 0, 16);
+    if this.is_null() || key.is_null() {
+        return E_INVALIDARG;
+    }
+    TYPE_E_ELEMENTNOTFOUND
+}
+
+unsafe extern "win64" fn shell_item2_get_file_time(
+    this: *mut ShellItemObj,
+    key: *const u8,
+    pft: *mut u64,
+) -> HRESULT {
+    if pft.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(pft, 0);
+    if this.is_null() || key.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(win_path) = (*this).snapshot_path() else {
+        return E_FAIL;
+    };
+    let prop = match match_property_key(key) {
+        Some(p @ (KnownProperty::DateModified | KnownProperty::DateCreated | KnownProperty::DateAccessed)) => p,
+        _ => return TYPE_E_ELEMENTNOTFOUND,
+    };
+    let meta = match query_item_metadata(&win_path) {
+        Ok(m) => m,
+        Err(hr) => return hr,
+    };
+    let st = match prop {
+        KnownProperty::DateModified => meta.modified(),
+        KnownProperty::DateCreated => meta.created().or_else(|_| meta.modified()),
+        KnownProperty::DateAccessed => meta.accessed().or_else(|_| meta.modified()),
+        _ => unreachable!(),
+    };
+    std::ptr::write_unaligned(pft, st.map(system_time_to_filetime).unwrap_or(0));
+    S_OK
+}
+
+unsafe extern "win64" fn shell_item2_get_int32(
+    this: *mut ShellItemObj,
+    key: *const u8,
+    pi: *mut i32,
+) -> HRESULT {
+    if pi.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(pi, 0);
+    if this.is_null() || key.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut u: u64 = 0;
+    let hr = shell_item2_get_uint64(this, key, &mut u);
+    if hr < 0 {
+        return hr;
+    }
+    if u > i32::MAX as u64 {
+        return 0x8002_000Au32 as i32; // DISP_E_OVERFLOW
+    }
+    std::ptr::write_unaligned(pi, u as i32);
+    S_OK
+}
+
+unsafe extern "win64" fn shell_item2_get_string(
+    this: *mut ShellItemObj,
+    key: *const u8,
+    ppsz: *mut LPWSTR,
+) -> HRESULT {
+    if ppsz.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(ppsz, std::ptr::null_mut());
+    if this.is_null() || key.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(win_path) = (*this).snapshot_path() else {
+        return E_FAIL;
+    };
+    let Some(prop) = match_property_key(key) else {
+        return TYPE_E_ELEMENTNOTFOUND;
+    };
+    let Some(text) = query_item_string_prop(&win_path, prop) else {
+        return TYPE_E_ELEMENTNOTFOUND;
+    };
+    let ptr = alloc_cotask_wide(&text);
+    if ptr.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::write_unaligned(ppsz, ptr);
+    S_OK
+}
+
+unsafe extern "win64" fn shell_item2_get_uint32(
+    this: *mut ShellItemObj,
+    key: *const u8,
+    pui: *mut u32,
+) -> HRESULT {
+    if pui.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(pui, 0);
+    if this.is_null() || key.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut u: u64 = 0;
+    let hr = shell_item2_get_uint64(this, key, &mut u);
+    if hr < 0 {
+        return hr;
+    }
+    if u > u32::MAX as u64 {
+        return 0x8002_000Au32 as i32; // DISP_E_OVERFLOW
+    }
+    std::ptr::write_unaligned(pui, u as u32);
+    S_OK
+}
+
+unsafe extern "win64" fn shell_item2_get_uint64(
+    this: *mut ShellItemObj,
+    key: *const u8,
+    pull: *mut u64,
+) -> HRESULT {
+    if pull.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(pull, 0);
+    if this.is_null() || key.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(win_path) = (*this).snapshot_path() else {
+        return E_FAIL;
+    };
+    match match_property_key(key) {
+        Some(KnownProperty::Size) => {
+            let meta = match query_item_metadata(&win_path) {
+                Ok(m) => m,
+                Err(hr) => return hr,
+            };
+            std::ptr::write_unaligned(pull, meta.len());
+            S_OK
+        }
+        Some(KnownProperty::FileAttributes) => {
+            let meta = match query_item_metadata(&win_path) {
+                Ok(m) => m,
+                Err(hr) => return hr,
+            };
+            let attrs = if meta.is_dir() {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                FILE_ATTRIBUTE_ARCHIVE
+            };
+            std::ptr::write_unaligned(pull, attrs as u64);
+            S_OK
+        }
+        _ => TYPE_E_ELEMENTNOTFOUND,
+    }
+}
+
+unsafe extern "win64" fn shell_item2_get_bool(
+    this: *mut ShellItemObj,
+    key: *const u8,
+    pf: *mut BOOL,
+) -> HRESULT {
+    if pf.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(pf, FALSE);
+    if this.is_null() || key.is_null() {
+        return E_INVALIDARG;
+    }
+    TYPE_E_ELEMENTNOTFOUND
+}
+
+// --- IPersist / IPersistIDList methods (secondary vtable, slots 0..=5) ---
+
+unsafe extern "win64" fn persist_idlist_qi(
+    iface: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if iface.is_null() {
+        if !ppv.is_null() {
+            crate::com::write_null_out(ppv);
+        }
+        return E_INVALIDARG;
+    }
+    ShellItemObj::qi_impl(ShellItemObj::from_persist_iface(iface), riid, ppv)
+}
+
+unsafe extern "win64" fn persist_idlist_add_ref(iface: *mut c_void) -> u32 {
+    if iface.is_null() {
+        return 0;
+    }
+    ShellItemObj::add_ref_impl(ShellItemObj::from_persist_iface(iface))
+}
+
+unsafe extern "win64" fn persist_idlist_release(iface: *mut c_void) -> u32 {
+    if iface.is_null() {
+        return 0;
+    }
+    ShellItemObj::release_impl(ShellItemObj::from_persist_iface(iface))
+}
+
+unsafe extern "win64" fn persist_idlist_get_class_id(
+    iface: *mut c_void,
+    p_class_id: *mut u8,
+) -> HRESULT {
+    if p_class_id.is_null() {
+        return E_POINTER;
+    }
+    if iface.is_null() {
+        return E_INVALIDARG;
+    }
+    let bytes = crate::com::CLSID_ShellItem.to_bytes();
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p_class_id, 16);
+    S_OK
+}
+
+unsafe extern "win64" fn persist_idlist_set_id_list(
+    iface: *mut c_void,
+    pidl: *const u8,
+) -> HRESULT {
+    if iface.is_null() || pidl.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(bytes) = read_pidl_bytes(pidl) else {
+        return E_INVALIDARG;
+    };
+    let Some(win_path) = decode_pidl_bytes_to_path(&bytes) else {
+        return E_INVALIDARG;
+    };
+    let obj = ShellItemObj::from_persist_iface(iface);
+    let mut g = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+    g.pidl = bytes;
+    g.win_path = win_path;
+    S_OK
+}
+
+unsafe extern "win64" fn persist_idlist_get_id_list(
+    iface: *mut c_void,
+    ppidl: *mut *mut u8,
+) -> HRESULT {
+    if ppidl.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(ppidl, std::ptr::null_mut());
+    if iface.is_null() {
+        return E_INVALIDARG;
+    }
+    let obj = ShellItemObj::from_persist_iface(iface);
+    let bytes = {
+        let g = (*obj).state.lock().unwrap_or_else(|e| e.into_inner());
+        if g.pidl.is_empty() {
+            return E_FAIL;
+        }
+        g.pidl.clone()
+    };
+    let ptr = alloc_cotask_bytes(&bytes);
+    if ptr.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    std::ptr::write_unaligned(ppidl, ptr);
+    S_OK
+}
+
 fn shell_item_vtbl() -> *const usize {
-    static VTBL: std::sync::OnceLock<[usize; 8]> = std::sync::OnceLock::new();
+    static VTBL: std::sync::OnceLock<[usize; 21]> = std::sync::OnceLock::new();
     let vtbl = VTBL.get_or_init(|| {
         [
             shell_item_qi as *const () as usize,
-            crate::com::com_add_ref::<ShellItem> as *const () as usize,
-            crate::com::com_release::<ShellItem> as *const () as usize,
+            shell_item_add_ref as *const () as usize,
+            shell_item_release as *const () as usize,
             shell_item_bind_to_handler as *const () as usize,
             shell_item_get_parent as *const () as usize,
             shell_item_get_display_name as *const () as usize,
             shell_item_get_attributes as *const () as usize,
             shell_item_compare as *const () as usize,
+            shell_item2_get_property_store as *const () as usize,
+            shell_item2_get_property_store_with_create_object as *const () as usize,
+            shell_item2_get_property_store_for_keys as *const () as usize,
+            shell_item2_get_property_description_list as *const () as usize,
+            shell_item2_update as *const () as usize,
+            shell_item2_get_property as *const () as usize,
+            shell_item2_get_clsid as *const () as usize,
+            shell_item2_get_file_time as *const () as usize,
+            shell_item2_get_int32 as *const () as usize,
+            shell_item2_get_string as *const () as usize,
+            shell_item2_get_uint32 as *const () as usize,
+            shell_item2_get_uint64 as *const () as usize,
+            shell_item2_get_bool as *const () as usize,
         ]
     });
     static REG: std::sync::Once = std::sync::Once::new();
     REG.call_once(|| unsafe {
-        crate::com::register_host_vtable(crate::com::IID_IShellItem, vtbl.as_ptr(), vtbl.len());
+        crate::com::register_host_vtable(crate::com::IID_IShellItem, vtbl.as_ptr(), 8);
+        crate::com::register_host_vtable(crate::com::IID_IShellItem2, vtbl.as_ptr(), vtbl.len());
     });
     vtbl.as_ptr()
 }
 
+fn shell_item_persist_vtbl() -> *const usize {
+    static VTBL: std::sync::OnceLock<[usize; 6]> = std::sync::OnceLock::new();
+    let vtbl = VTBL.get_or_init(|| {
+        [
+            persist_idlist_qi as *const () as usize,
+            persist_idlist_add_ref as *const () as usize,
+            persist_idlist_release as *const () as usize,
+            persist_idlist_get_class_id as *const () as usize,
+            persist_idlist_set_id_list as *const () as usize,
+            persist_idlist_get_id_list as *const () as usize,
+        ]
+    });
+    static REG: std::sync::Once = std::sync::Once::new();
+    REG.call_once(|| unsafe {
+        crate::com::register_host_vtable(crate::com::IID_IPersist, vtbl.as_ptr(), 4);
+        crate::com::register_host_vtable(crate::com::IID_IPersistIDList, vtbl.as_ptr(), vtbl.len());
+    });
+    vtbl.as_ptr()
+}
+
+unsafe fn create_shell_item_for_pidl(
+    pidl_bytes: Vec<u8>,
+    win_path: String,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    let obj = ShellItemObj::new_raw(pidl_bytes, win_path);
+    let hr = ShellItemObj::qi_impl(obj, riid, ppv);
+    ShellItemObj::release_impl(obj);
+    hr
+}
+
+/// COM class factory entrypoint wired into `ole32!CoCreateInstance` for `CLSID_ShellItem`.
+/// Based on Wine 11.23 `dlls/shell32/shellitem.c` (`ShellItem_Constructor`, LGPL-2.1-or-later).
+pub(crate) unsafe fn create_instance(
+    clsid: &crate::com::Guid,
+    iid: &crate::com::Guid,
+    outer: *mut c_void,
+    out: *mut *mut c_void,
+) -> Option<HRESULT> {
+    if *clsid != crate::com::CLSID_ShellItem {
+        return None;
+    }
+    if !outer.is_null() {
+        return Some(CLASS_E_NOAGGREGATION);
+    }
+    let iid_bytes = iid.to_bytes();
+    let obj = ShellItemObj::new_raw(Vec::new(), String::new());
+    let hr = ShellItemObj::qi_impl(obj, iid_bytes.as_ptr(), out);
+    ShellItemObj::release_impl(obj);
+    Some(hr)
+}
+
+/// Based on Wine 11.23 `dlls/shell32/shellitem.c` (`SHCreateItemFromParsingName`, LGPL-2.1-or-later).
 pub unsafe extern "win64" fn SHCreateItemFromParsingName(
     psz_path: LPCWSTR,
     _pbc: *mut c_void,
@@ -1879,41 +5112,150 @@ pub unsafe extern "win64" fn SHCreateItemFromParsingName(
     if psz_path.is_null() {
         return E_INVALIDARG;
     }
-    let Some(req_iid) = crate::com::read_guid_from_bytes(riid) else {
+    if crate::com::read_guid_from_bytes(riid).is_none() {
         return E_POINTER;
-    };
+    }
     let raw = from_wide(psz_path);
-    if raw.is_empty() {
+    let (win_path, pidl_bytes, _sfgao) = match parse_display_name_internal(&raw, true) {
+        Ok(v) => v,
+        Err(hr) => return hr,
+    };
+    create_shell_item_for_pidl(pidl_bytes, win_path, riid, ppv)
+}
+
+/// Based on Wine 11.23 `dlls/shell32/shellitem.c` (`SHCreateItemFromIDList`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHCreateItemFromIDList(
+    pidl: *const u8,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    crate::com::write_null_out(ppv);
+    if pidl.is_null() {
         return E_INVALIDARG;
     }
-    let resolved_path = if let Some((mapped, is_known_root)) = resolve_filesystem_parsing_name(&raw) {
-        if is_known_root {
-            ensure_dir(&mapped);
-        }
-        mapped
-    } else if is_unsupported_shell_namespace(&raw) {
-        stub!("SHCreateItemFromParsingName: unsupported shell namespace {raw:?}");
-        return E_NOTIMPL;
-    } else {
-        raw
+    if crate::com::read_guid_from_bytes(riid).is_none() {
+        return E_POINTER;
+    }
+    let Some(bytes) = read_pidl_bytes(pidl) else {
+        return E_INVALIDARG;
     };
-    let win_path = crate::path::absolute(&resolved_path);
-    let Some(host_path) = crate::path::to_host(&win_path) else {
-        return hresult_from_win32(err::ERROR_PATH_NOT_FOUND);
+    let Some(win_path) = decode_pidl_bytes_to_path(&bytes) else {
+        return E_INVALIDARG;
     };
-    if let Err(e) = std::fs::metadata(&host_path) {
-        return if e.kind() == std::io::ErrorKind::NotFound {
-            hresult_from_win32(err::ERROR_FILE_NOT_FOUND)
+    create_shell_item_for_pidl(bytes, win_path, riid, ppv)
+}
+
+/// Based on Wine 11.23 `dlls/shell32/shellitem.c` (`SHCreateShellItem`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHCreateShellItem(
+    pidl_parent: *const u8,
+    psf_parent: *mut c_void,
+    pidl: *const u8,
+    ppsi: *mut *mut c_void,
+) -> HRESULT {
+    if ppsi.is_null() {
+        return E_POINTER;
+    }
+    crate::com::write_null_out(ppsi);
+    if pidl.is_null() {
+        return E_INVALIDARG;
+    }
+    let full = if !pidl_parent.is_null() {
+        ILCombine(pidl_parent, pidl)
+    } else if !psf_parent.is_null() {
+        let mut parent_pidl: *mut u8 = std::ptr::null_mut();
+        if SHGetIDListFromObject(psf_parent, &mut parent_pidl) == S_OK && !parent_pidl.is_null() {
+            let combined = ILCombine(parent_pidl, pidl);
+            ILFree(parent_pidl);
+            combined
         } else {
-            hresult_from_win32(io_err_win32(&e) as u32)
-        };
+            ILClone(pidl)
+        }
+    } else {
+        ILClone(pidl)
+    };
+    if full.is_null() {
+        return E_OUTOFMEMORY;
     }
-    if req_iid != crate::com::IID_IUnknown && req_iid != crate::com::IID_IShellItem {
-        return E_NOINTERFACE;
+    let iid_item = crate::com::IID_IShellItem.to_bytes();
+    let hr = SHCreateItemFromIDList(full, iid_item.as_ptr(), ppsi);
+    ILFree(full);
+    hr
+}
+
+/// Based on Wine 11.23 `dlls/shell32/shellitem.c` (`SHCreateItemFromRelativeName`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHCreateItemFromRelativeName(
+    psi_parent: *mut c_void,
+    psz_name: LPCWSTR,
+    pbc: *mut c_void,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
     }
-    let item = crate::com::ComObj::new(shell_item_vtbl(), ShellItem { win_path });
-    std::ptr::write_unaligned(ppv, item as *mut c_void);
-    S_OK
+    crate::com::write_null_out(ppv);
+    if psi_parent.is_null() || psz_name.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut parent_name: LPWSTR = std::ptr::null_mut();
+    let hr = crate::com::com_call_slot(
+        psi_parent,
+        5, // IShellItem::GetDisplayName
+        SIGDN_FILESYSPATH as u64,
+        &mut parent_name as *mut LPWSTR as u64,
+        0,
+    );
+    if hr < 0 || parent_name.is_null() {
+        return if hr < 0 { hr } else { E_FAIL };
+    }
+    let parent_str = from_wide(parent_name);
+    crate::misc::ole32::CoTaskMemFree(parent_name as *mut c_void);
+    let rel = from_wide(psz_name);
+    if rel.is_empty() {
+        return E_INVALIDARG;
+    }
+    let combined = format!("{}\\{}", parent_str.trim_end_matches('\\'), rel.trim_start_matches(['\\', '/']));
+    let wide = crate::strings::to_wide_z(&combined);
+    SHCreateItemFromParsingName(wide.as_ptr(), pbc, riid, ppv)
+}
+
+/// Based on Wine 11.23 `dlls/shell32/shellitem.c` (`SHCreateItemInKnownFolder`, LGPL-2.1-or-later).
+pub unsafe extern "win64" fn SHCreateItemInKnownFolder(
+    kfid: *const u8,
+    dw_kfflags: u32,
+    psz_item: LPCWSTR,
+    riid: *const u8,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if ppv.is_null() {
+        return E_POINTER;
+    }
+    crate::com::write_null_out(ppv);
+    if kfid.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut folder_path: LPWSTR = std::ptr::null_mut();
+    let hr = SHGetKnownFolderPath(kfid, dw_kfflags, std::ptr::null_mut(), &mut folder_path);
+    if hr < 0 || folder_path.is_null() {
+        return if hr < 0 { hr } else { E_FAIL };
+    }
+    let base = from_wide(folder_path);
+    crate::misc::ole32::CoTaskMemFree(folder_path as *mut c_void);
+    let full = if psz_item.is_null() {
+        base
+    } else {
+        let sub = from_wide(psz_item);
+        if sub.is_empty() {
+            base
+        } else {
+            format!("{}\\{}", base.trim_end_matches('\\'), sub.trim_start_matches(['\\', '/']))
+        }
+    };
+    let wide = crate::strings::to_wide_z(&full);
+    SHCreateItemFromParsingName(wide.as_ptr(), std::ptr::null_mut(), riid, ppv)
 }
 
 #[cfg(test)]
@@ -2542,5 +5884,552 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shlwapi_path_and_strstri_conformance() {
+        unsafe {
+            // 1. PathRemoveFileSpecA/W preserves drive/root backslashes and strips bare filenames.
+            let cases: &[(&str, BOOL, &str)] = &[
+                ("C:\\", FALSE, "C:\\"),
+                ("C:", FALSE, "C:"),
+                ("\\", FALSE, "\\"),
+                ("\\\\", FALSE, "\\\\"),
+                ("", FALSE, ""),
+                ("C:\\file.exe", TRUE, "C:\\"),
+                ("C:\\dir\\file.exe", TRUE, "C:\\dir"),
+                ("C:\\dir\\sub\\", TRUE, "C:\\dir\\sub"),
+                ("\\a", TRUE, "\\"),
+                ("\\a\\b", TRUE, "\\a"),
+                ("\\\\server\\share\\file", TRUE, "\\\\server\\share"),
+                ("bare", TRUE, ""),
+            ];
+            for &(inp, expect_ret, expect_out) in cases {
+                let mut a = inp.as_bytes().to_vec();
+                a.push(0);
+                assert_eq!(PathRemoveFileSpecA(a.as_mut_ptr()), expect_ret, "A inp={inp:?}");
+                assert_eq!(crate::strings::from_ansi(a.as_ptr()), expect_out, "A inp={inp:?}");
+
+                let mut w = crate::strings::to_wide_z(inp);
+                assert_eq!(PathRemoveFileSpecW(w.as_mut_ptr()), expect_ret, "W inp={inp:?}");
+                assert_eq!(from_wide(w.as_ptr()), expect_out, "W inp={inp:?}");
+            }
+
+            // 2. PathRemoveBackslashA/W preserves root backslashes and returns last-char / NUL pointer.
+            let mut root_a = b"C:\\\0".to_vec();
+            let p_root = PathRemoveBackslashA(root_a.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(root_a.as_ptr()), "C:\\");
+            assert_eq!(p_root, root_a.as_mut_ptr().add(2));
+
+            let mut dir_a = b"C:\\foo\\\0".to_vec();
+            let p_dir = PathRemoveBackslashA(dir_a.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(dir_a.as_ptr()), "C:\\foo");
+            assert_eq!(p_dir, dir_a.as_mut_ptr().add(6));
+            assert_eq!(*p_dir, 0);
+
+            let mut no_bs = b"C:\\foo\0".to_vec();
+            let p_nobs = PathRemoveBackslashA(no_bs.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(no_bs.as_ptr()), "C:\\foo");
+            assert_eq!(p_nobs, no_bs.as_mut_ptr().add(5));
+            assert_eq!(*p_nobs, b'o');
+
+            let mut root_w = crate::strings::to_wide_z("C:\\");
+            let pw_root = PathRemoveBackslashW(root_w.as_mut_ptr());
+            assert_eq!(from_wide(root_w.as_ptr()), "C:\\");
+            assert_eq!(pw_root, root_w.as_mut_ptr().add(2));
+
+            // 3. PathStripPath preserves trailing-backslash directory name and skips writes on bare names.
+            let mut sp = b"C:\\dir\\\0".to_vec();
+            PathStripPathA(sp.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(sp.as_ptr()), "dir\\");
+            let mut sp_root = b"C:\\\0".to_vec();
+            PathStripPathA(sp_root.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(sp_root.as_ptr()), "C:\\");
+
+            // 4. PathCombineA/W & PathAppendA/W handle NULL/empty, absolute file, root-relative, and "..".
+            let mut dst = [b'X'; 260];
+            assert!(PathCombineA(dst.as_mut_ptr(), std::ptr::null(), std::ptr::null()).is_null());
+            assert_eq!(dst[0], 0);
+
+            assert_eq!(PathCombineA(dst.as_mut_ptr(), b"\0".as_ptr(), b"\0".as_ptr()), dst.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "\\");
+
+            assert_eq!(
+                PathCombineA(dst.as_mut_ptr(), b"C:\\a\\b\0".as_ptr(), b"..\\c\\.\\d\0".as_ptr()),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "C:\\a\\c\\d");
+
+            assert_eq!(
+                PathCombineA(dst.as_mut_ptr(), b"C:\\\0".as_ptr(), b"..\0".as_ptr()),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "C:\\");
+
+            assert_eq!(
+                PathCombineA(dst.as_mut_ptr(), b"C:\\a\\b\0".as_ptr(), b"\\rootrel\0".as_ptr()),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "C:\\rootrel");
+
+            assert_eq!(
+                PathCombineA(dst.as_mut_ptr(), b"C:\\a\\b\0".as_ptr(), b"D:\\abs\\x\0".as_ptr()),
+                dst.as_mut_ptr()
+            );
+            assert_eq!(crate::strings::from_ansi(dst.as_ptr()), "D:\\abs\\x");
+
+            let too_long = vec![b'a'; 265];
+            let mut too_long_z = too_long;
+            too_long_z.push(0);
+            assert!(PathCombineA(dst.as_mut_ptr(), b"C:\\\0".as_ptr(), too_long_z.as_ptr()).is_null());
+            assert_eq!(dst[0], 0);
+
+            let mut app = [0u8; 260];
+            assert_eq!(PathAppendA(app.as_mut_ptr(), b"foo\0".as_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(app.as_ptr()), "foo");
+            assert_eq!(PathAppendA(app.as_mut_ptr(), b"bar\\..\\baz\0".as_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(app.as_ptr()), "foo\\baz");
+
+            // 5. StrStrIA/W returns NULL for empty search string (Windows shlwapi contract).
+            assert!(StrStrIA(b"Hello\0".as_ptr(), b"\0".as_ptr()).is_null());
+            assert!(StrStrIA(b"\0".as_ptr(), b"\0".as_ptr()).is_null());
+            let hay_w = crate::strings::to_wide_z("HelloWorld");
+            let empty_w = [0u16];
+            let ndl_w = crate::strings::to_wide_z("world");
+            assert!(StrStrIW(hay_w.as_ptr(), empty_w.as_ptr()).is_null());
+            assert_eq!(StrStrIW(hay_w.as_ptr(), ndl_w.as_ptr()), hay_w.as_ptr().add(5) as LPWSTR);
+        }
+    }
+
+    #[test]
+    fn wine_11_23_str_cmp_logical_w_matrix() {
+        // Exact 39-string natural ordering matrix from Wine 11.23 `dlls/shlwapi/tests/string.c`.
+        let strs = [
+            "",
+            "$",
+            "@",
+            "|",
+            "\u{2603}", // snowman
+            "001",
+            "1",
+            "02",
+            "02a",
+            "2",
+            "2a",
+            "2B",
+            "2c",
+            "10",
+            "11",
+            "123",
+            "\u{FF11}\u{FF12}\u{FF13}",
+            "124",
+            "\u{FF11}\u{FF12}\u{FF14}",
+            "1234",
+            "\u{FF11}\u{FF12}\u{FF13}\u{FF14}",
+            "1000000000000000000",
+            "10000000000000000000",
+            "10000000000000000001",
+            "10000000000000000001000000000000000000",
+            "100000000000000000010000000000000000000",
+            "100000000000000000010000000000000000001",
+            "10000000000000000001000000000000000001",
+            "100000000000000000010000000000000000010",
+            "100000000000000000010000000000000000011",
+            "10000000000000000001000000000000000010",
+            "10000000000000000001000000000000000011",
+            "1000000000000000001",
+            "10000000000000000010",
+            "10000000000000000011",
+            "1000000000000000010",
+            "1000000000000000011",
+            "a",
+            "\u{1F9AD}", // seal
+        ];
+        let wide: Vec<Vec<u16>> = strs.iter().map(|s| crate::strings::to_wide_z(s)).collect();
+        unsafe {
+            assert_eq!(StrCmpLogicalW(std::ptr::null(), wide[0].as_ptr()), -2);
+            assert_eq!(StrCmpLogicalW(wide[0].as_ptr(), std::ptr::null()), -2);
+            assert_eq!(StrCmpLogicalW(std::ptr::null(), std::ptr::null()), -2);
+            for a in 0..wide.len() {
+                for b in 0..wide.len() {
+                    let res = StrCmpLogicalW(wide[a].as_ptr(), wide[b].as_ptr());
+                    if a < b {
+                        assert!(res < 0, "expected {:?} < {:?}, got {res}", strs[a], strs[b]);
+                    } else if a == b {
+                        assert_eq!(res, 0, "expected {:?} == {:?}, got {res}", strs[a], strs[b]);
+                    } else {
+                        assert!(res > 0, "expected {:?} > {:?}, got {res}", strs[a], strs[b]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wine_11_23_ishellitem2_persist_idlist_bhid_stream_and_pidl_apis() {
+        let root = std::env::temp_dir().join(format!("win32_shell32_deep_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let payload = b"hello stream payload";
+        std::fs::write(root.join("sub/payload.txt"), payload).unwrap();
+        crate::path::add_mount("S:\\DeepItem", &root);
+
+        unsafe {
+            // 1. PIDL creation, parsing, manipulation, and path round-trips.
+            let full_w = crate::strings::to_wide_z("S:\\DeepItem\\sub\\payload.txt");
+            let mut pidl: *mut u8 = std::ptr::null_mut();
+            let mut sfgao_out: u32 = 0;
+            assert_eq!(
+                SHParseDisplayName(
+                    full_w.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut pidl,
+                    SFGAO_FILESYSTEM | SFGAO_FOLDER,
+                    &mut sfgao_out,
+                ),
+                S_OK
+            );
+            assert!(!pidl.is_null());
+            assert_eq!(sfgao_out, SFGAO_FILESYSTEM);
+            assert!(ILGetSize(pidl) > 2);
+            assert!(!ILGetNext(pidl).is_null());
+
+            let mut path_w = [0u16; MAX_PATH_CHARS];
+            assert_eq!(SHGetPathFromIDListW(pidl, path_w.as_mut_ptr()), TRUE);
+            assert_eq!(from_wide(path_w.as_ptr()), "S:\\DeepItem\\sub\\payload.txt");
+
+            let mut path_a = [0u8; MAX_PATH_CHARS];
+            assert_eq!(SHGetPathFromIDListA(pidl, path_a.as_mut_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(path_a.as_ptr()), "S:\\DeepItem\\sub\\payload.txt");
+
+            // SHGetNameFromIDList
+            let mut name_ptr: LPWSTR = std::ptr::null_mut();
+            assert_eq!(SHGetNameFromIDList(pidl, SIGDN_NORMALDISPLAY, &mut name_ptr), S_OK);
+            assert_eq!(from_wide(name_ptr), "payload.txt");
+            crate::misc::ole32::CoTaskMemFree(name_ptr as *mut c_void);
+
+            // ILClone, ILIsEqual (case-insensitive), ILRemoveLastID, ILFindLastID, ILCombine
+            let cloned = ILClone(pidl);
+            assert_eq!(ILIsEqual(pidl, cloned), TRUE);
+            let upper_pidl = ILCreateFromPathA(b"s:\\deepitem\\SUB\\PAYLOAD.TXT\0".as_ptr());
+            assert!(!upper_pidl.is_null());
+            assert_eq!(ILIsEqual(pidl, upper_pidl), TRUE);
+            ILFree(upper_pidl);
+
+            let last_id = ILFindLastID(cloned);
+            assert!(!last_id.is_null());
+            let first_only = ILCloneFirst(pidl);
+            assert!(!first_only.is_null());
+            assert!(ILGetSize(first_only) < ILGetSize(pidl));
+            ILFree(first_only);
+
+            assert_eq!(ILRemoveLastID(cloned), TRUE);
+            assert_eq!(SHGetPathFromIDListW(cloned, path_w.as_mut_ptr()), TRUE);
+            assert_eq!(from_wide(path_w.as_ptr()), "S:\\DeepItem\\sub");
+
+            let last_copy = ILClone(ILFindLastID(pidl));
+            let recombined = ILCombine(cloned, last_copy);
+            assert_eq!(ILIsEqual(recombined, pidl), TRUE);
+            ILFree(last_copy);
+            ILFree(recombined);
+
+            // SHSimpleIDListFromPath succeeds even for a non-existent path.
+            let synth_w = crate::strings::to_wide_z("S:\\DeepItem\\not_yet_created.bin");
+            let synth_pidl = SHSimpleIDListFromPath(synth_w.as_ptr());
+            assert!(!synth_pidl.is_null());
+            assert_eq!(SHGetPathFromIDListEx(synth_pidl, path_w.as_mut_ptr(), MAX_PATH_CHARS as u32, 0), TRUE);
+            assert_eq!(from_wide(path_w.as_ptr()), "S:\\DeepItem\\not_yet_created.bin");
+            ILFree(synth_pidl);
+
+            // 2. IShellItem2 + BHID_Stream + IPersistIDList.
+            let iid_item2 = crate::com::IID_IShellItem2.to_bytes();
+            let mut item2: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                SHCreateItemFromParsingName(full_w.as_ptr(), std::ptr::null_mut(), iid_item2.as_ptr(), &mut item2),
+                S_OK
+            );
+            assert!(!item2.is_null());
+
+            // BindToHandler(BHID_Stream, IID_IStream) -> read actual payload bytes.
+            let bhid_stream = crate::com::BHID_Stream.to_bytes();
+            let iid_stream = crate::com::IID_IStream.to_bytes();
+            let mut stm: *mut c_void = std::ptr::null_mut();
+            let hr_bind = crate::com::com_call_slot_raw(
+                item2,
+                3,
+                &[0, bhid_stream.as_ptr() as u64, iid_stream.as_ptr() as u64, &mut stm as *mut *mut c_void as u64],
+            ).unwrap() as HRESULT;
+            assert_eq!(hr_bind, S_OK);
+            assert!(!stm.is_null());
+            let mut rbuf = [0u8; 32];
+            let mut nread: u32 = 0;
+            let hr_rd = crate::com::com_call_slot(
+                stm,
+                3, // ISequentialStream::Read
+                rbuf.as_mut_ptr() as u64,
+                payload.len() as u64,
+                &mut nread as *mut u32 as u64,
+            );
+            assert_eq!(hr_rd, S_OK);
+            assert_eq!(nread as usize, payload.len());
+            assert_eq!(&rbuf[..payload.len()], payload);
+            assert_eq!(crate::com::com_call_release(stm), 0);
+
+            // IShellItem2 property getters: Size, Attributes, FileTime, FileName, Extension, PropVariant.
+            let mk_pkey = |g: crate::com::Guid, pid: u32| PropertyKey { fmtid: g.to_bytes(), pid };
+            let pk_size = mk_pkey(FMTID_STORAGE, 12);
+            let pk_attr = mk_pkey(FMTID_STORAGE, 13);
+            let pk_mtime = mk_pkey(FMTID_STORAGE, 14);
+            let pk_fname = mk_pkey(FMTID_FILE_NAME, 100);
+            let pk_ext = mk_pkey(FMTID_FILE_EXTENSION, 100);
+            let pk_unknown = mk_pkey(FMTID_STORAGE, 9999);
+
+            assert_eq!(crate::com::com_call_slot(item2, 12, 0, 0, 0), S_OK); // Update
+            let mut sz_u64: u64 = 0;
+            assert_eq!(
+                crate::com::com_call_slot(item2, 19, &pk_size as *const _ as u64, &mut sz_u64 as *mut u64 as u64, 0),
+                S_OK
+            );
+            assert_eq!(sz_u64, payload.len() as u64);
+
+            let mut attr_u32: u32 = 0;
+            assert_eq!(
+                crate::com::com_call_slot(item2, 18, &pk_attr as *const _ as u64, &mut attr_u32 as *mut u32 as u64, 0),
+                S_OK
+            );
+            assert_eq!(attr_u32, FILE_ATTRIBUTE_ARCHIVE);
+
+            let mut ft: u64 = 0;
+            assert_eq!(
+                crate::com::com_call_slot(item2, 15, &pk_mtime as *const _ as u64, &mut ft as *mut u64 as u64, 0),
+                S_OK
+            );
+            assert!(ft > 116_444_736_000_000_000);
+
+            let mut sptr: LPWSTR = std::ptr::null_mut();
+            assert_eq!(
+                crate::com::com_call_slot(item2, 17, &pk_fname as *const _ as u64, &mut sptr as *mut LPWSTR as u64, 0),
+                S_OK
+            );
+            assert_eq!(from_wide(sptr), "payload.txt");
+            crate::misc::ole32::CoTaskMemFree(sptr as *mut c_void);
+
+            assert_eq!(
+                crate::com::com_call_slot(item2, 17, &pk_ext as *const _ as u64, &mut sptr as *mut LPWSTR as u64, 0),
+                S_OK
+            );
+            assert_eq!(from_wide(sptr), ".txt");
+            crate::misc::ole32::CoTaskMemFree(sptr as *mut c_void);
+
+            let mut pv = [0u8; 24];
+            assert_eq!(
+                crate::com::com_call_slot(item2, 13, &pk_size as *const _ as u64, pv.as_mut_ptr() as u64, 0),
+                S_OK
+            );
+            assert_eq!(std::ptr::read_unaligned(pv.as_ptr() as *const u16), 21); // VT_UI8
+            assert_eq!(std::ptr::read_unaligned(pv.as_ptr().add(8) as *const u64), payload.len() as u64);
+            assert_eq!(
+                crate::com::com_call_slot(item2, 13, &pk_unknown as *const _ as u64, pv.as_mut_ptr() as u64, 0),
+                TYPE_E_ELEMENTNOTFOUND
+            );
+
+            // IPersistIDList + SHGetIDListFromObject
+            let mut persist: *mut c_void = std::ptr::null_mut();
+            assert_eq!(crate::com::com_call_qi(item2, &crate::com::IID_IPersistIDList, &mut persist), S_OK);
+            let mut clsid_out = [0u8; 16];
+            assert_eq!(crate::com::com_call_slot(persist, 3, clsid_out.as_mut_ptr() as u64, 0, 0), S_OK);
+            assert_eq!(crate::com::Guid::from_bytes(clsid_out), crate::com::CLSID_ShellItem);
+            assert_eq!(crate::com::com_call_release(persist), 1);
+
+            let mut obj_pidl: *mut u8 = std::ptr::null_mut();
+            assert_eq!(SHGetIDListFromObject(item2, &mut obj_pidl), S_OK);
+            assert_eq!(ILIsEqual(obj_pidl, pidl), TRUE);
+            ILFree(obj_pidl);
+
+            // SHCreateItemFromIDList & SHCreateItemFromRelativeName & SHCreateShellItem
+            let mut from_id: *mut c_void = std::ptr::null_mut();
+            assert_eq!(SHCreateItemFromIDList(pidl, iid_item2.as_ptr(), &mut from_id), S_OK);
+            let mut order: i32 = 99;
+            assert_eq!(
+                crate::com::com_call_slot(item2, 7, from_id as u64, 0, &mut order as *mut i32 as u64),
+                S_OK
+            );
+            assert_eq!(order, 0);
+            assert_eq!(crate::com::com_call_release(from_id), 0);
+
+            let mut parent_item: *mut c_void = std::ptr::null_mut();
+            assert_eq!(SHCreateShellItem(std::ptr::null(), std::ptr::null_mut(), cloned, &mut parent_item), S_OK);
+            let rel_w = crate::strings::to_wide_z("payload.txt");
+            let mut rel_item: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                SHCreateItemFromRelativeName(parent_item, rel_w.as_ptr(), std::ptr::null_mut(), iid_item2.as_ptr(), &mut rel_item),
+                S_OK
+            );
+            assert_eq!(crate::com::com_call_slot(item2, 7, rel_item as u64, 0, &mut order as *mut i32 as u64), S_OK);
+            assert_eq!(crate::com::com_call_release(rel_item), 0);
+            assert_eq!(crate::com::com_call_release(parent_item), 0);
+
+            // CoCreateInstance(&CLSID_ShellItem) + IPersistIDList::SetIDList
+            let clsid_si = crate::com::CLSID_ShellItem.to_bytes();
+            let iid_pil = crate::com::IID_IPersistIDList.to_bytes();
+            let mut empty_pil: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                crate::misc::ole32::CoCreateInstance(
+                    clsid_si.as_ptr(),
+                    std::ptr::null_mut(),
+                    1,
+                    iid_pil.as_ptr(),
+                    &mut empty_pil,
+                ),
+                S_OK
+            );
+            assert_eq!(crate::com::com_call_slot(empty_pil, 4, pidl as u64, 0, 0), S_OK); // SetIDList
+            let mut from_co: *mut c_void = std::ptr::null_mut();
+            assert_eq!(crate::com::com_call_qi(empty_pil, &crate::com::IID_IShellItem, &mut from_co), S_OK);
+            let mut disp: LPWSTR = std::ptr::null_mut();
+            assert_eq!(
+                crate::com::com_call_slot(from_co, 5, SIGDN_FILESYSPATH as u64, &mut disp as *mut LPWSTR as u64, 0),
+                S_OK
+            );
+            assert_eq!(from_wide(disp), "S:\\DeepItem\\sub\\payload.txt");
+            crate::misc::ole32::CoTaskMemFree(disp as *mut c_void);
+            assert_eq!(crate::com::com_call_release(from_co), 1);
+            assert_eq!(crate::com::com_call_release(empty_pil), 0);
+
+            assert_eq!(crate::com::com_call_release(item2), 0);
+            ILFree(cloned);
+            ILFree(pidl);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wine_11_23_shlwapi_paths_urls_cmdline_and_known_folders() {
+        unsafe {
+            // 1. PathCanonicalizeA/W
+            let mut out_a = [0u8; 260];
+            assert_eq!(PathCanonicalizeA(out_a.as_mut_ptr(), b"C:\\a\\.\\b\\..\\c\0".as_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(out_a.as_ptr()), "C:\\a\\c");
+            assert_eq!(PathCanonicalizeA(out_a.as_mut_ptr(), b"\0".as_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(out_a.as_ptr()), "\\");
+            assert_eq!(PathCanonicalizeA(out_a.as_mut_ptr(), b"C:\0".as_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(out_a.as_ptr()), "C:\\");
+            assert_eq!(PathCanonicalizeA(out_a.as_mut_ptr(), b"\\\\srv\\share\\a\\..\\b\0".as_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(out_a.as_ptr()), "\\\\srv\\share\\b");
+
+            // 2. PathIsRelativeA/W (Wine/Windows treats `/foo` as relative!)
+            assert_eq!(PathIsRelativeA(b"foo\\bar\0".as_ptr()), TRUE);
+            assert_eq!(PathIsRelativeA(b"/unix/style\0".as_ptr()), TRUE);
+            assert_eq!(PathIsRelativeA(b"\\rooted\0".as_ptr()), FALSE);
+            assert_eq!(PathIsRelativeA(b"C:\\abs\0".as_ptr()), FALSE);
+            assert_eq!(PathIsRelativeA(b"C:rel\0".as_ptr()), FALSE);
+
+            // 3. PathRelativePathToA/W & PathCommonPrefixA & PathStripToRootA
+            assert_eq!(
+                PathRelativePathToA(
+                    out_a.as_mut_ptr(),
+                    b"C:\\a\\b\\path\0".as_ptr(),
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    b"C:\\a\\x\\y\\file\0".as_ptr(),
+                    0,
+                ),
+                TRUE
+            );
+            assert_eq!(crate::strings::from_ansi(out_a.as_ptr()), "..\\..\\x\\y\\file");
+            assert_eq!(
+                PathRelativePathToA(
+                    out_a.as_mut_ptr(),
+                    b"C:\\a\\b\0".as_ptr(),
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    b"C:\\a\\b\\c.txt\0".as_ptr(),
+                    0,
+                ),
+                TRUE
+            );
+            assert_eq!(crate::strings::from_ansi(out_a.as_ptr()), ".\\c.txt");
+            assert_eq!(
+                PathRelativePathToA(
+                    out_a.as_mut_ptr(),
+                    b"C:\\a\0".as_ptr(),
+                    FILE_ATTRIBUTE_DIRECTORY,
+                    b"D:\\a\0".as_ptr(),
+                    FILE_ATTRIBUTE_DIRECTORY,
+                ),
+                FALSE
+            );
+            assert_eq!(PathCommonPrefixA(b"C:\\a\\b\\c\0".as_ptr(), b"C:\\a\\b\\d\0".as_ptr(), out_a.as_mut_ptr()), 6);
+            assert_eq!(crate::strings::from_ansi(out_a.as_ptr()), "C:\\a\\b");
+
+            let mut root_buf = *b"C:\\foo\\bar\0";
+            assert_eq!(PathStripToRootA(root_buf.as_mut_ptr()), TRUE);
+            assert_eq!(crate::strings::from_ansi(root_buf.as_ptr()), "C:\\");
+            assert_eq!(PathIsRootA(root_buf.as_ptr()), TRUE);
+            assert_eq!(PathIsUNCServerShareA(b"\\\\srv\\share\0".as_ptr()), TRUE);
+            assert_eq!(PathIsUNCServerShareA(b"\\\\srv\\share\\sub\0".as_ptr()), FALSE);
+
+            // 4. UrlEscapeA/W, UrlUnescapeA/W, PathCreateFromUrlW/A
+            let mut esc_buf = [0u8; 128];
+            let mut esc_len: u32 = esc_buf.len() as u32;
+            assert_eq!(
+                UrlEscapeA(b"http://example.com/a b#c?d\0".as_ptr(), esc_buf.as_mut_ptr(), &mut esc_len, URL_DONT_ESCAPE_EXTRA_INFO),
+                S_OK
+            );
+            assert_eq!(crate::strings::from_ansi(esc_buf.as_ptr()), "http://example.com/a%20b#c?d");
+
+            let mut unesc = *b"http://example.com/a%20b%21#keep%20me\0";
+            let mut ulen = unesc.len() as u32;
+            assert_eq!(
+                UrlUnescapeA(
+                    unesc.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    &mut ulen,
+                    URL_UNESCAPE_INPLACE | URL_DONT_UNESCAPE_EXTRA_INFO,
+                ),
+                S_OK
+            );
+            assert_eq!(crate::strings::from_ansi(unesc.as_ptr()), "http://example.com/a b!#keep%20me");
+
+            let mut pbuf = [0u16; 128];
+            let mut plen: u32 = pbuf.len() as u32;
+            let u_w = crate::strings::to_wide_z("file:///C:/Program%20Files/Game/app.exe");
+            assert_eq!(PathCreateFromUrlW(u_w.as_ptr(), pbuf.as_mut_ptr(), &mut plen, 0), S_OK);
+            assert_eq!(from_wide(pbuf.as_ptr()), "C:\\Program Files\\Game\\app.exe");
+
+            // 5. CommandLineToArgvW (Wine 11.23 exact argv[0], backslash, 3n-quote, null-argc checks)
+            let cmd = crate::strings::to_wide_z("\"C:\\My App\\game.exe\" \"a\\\"b\" c\\\\\"d\" \"x\"\"\"y\"");
+            let mut argc = 0i32;
+            assert!(CommandLineToArgvW(cmd.as_ptr(), std::ptr::null_mut()).is_null());
+            let argv = CommandLineToArgvW(cmd.as_ptr(), &mut argc);
+            assert!(!argv.is_null());
+            assert_eq!(argc, 4);
+            assert_eq!(from_wide(std::ptr::read_unaligned(argv.add(0) as *const LPCWSTR)), "C:\\My App\\game.exe");
+            assert_eq!(from_wide(std::ptr::read_unaligned(argv.add(1) as *const LPCWSTR)), "a\"b");
+            assert_eq!(from_wide(std::ptr::read_unaligned(argv.add(2) as *const LPCWSTR)), "c\\d");
+            assert_eq!(from_wide(std::ptr::read_unaligned(argv.add(3) as *const LPCWSTR)), "x\"y");
+            crate::kernel32::memory::LocalFree(argv as *mut c_void);
+
+            // Empty command line yields 1 argument (process exe path).
+            let empty_cmd = [0u16];
+            let argv_empty = CommandLineToArgvW(empty_cmd.as_ptr(), &mut argc);
+            assert!(!argv_empty.is_null());
+            assert_eq!(argc, 1);
+            crate::kernel32::memory::LocalFree(argv_empty as *mut c_void);
+
+            // 6. SHGetKnownFolderPath invalid flag check & SHGetFolderPathAndSubDirW
+            let docs_guid = crate::com::Guid::new(0xFDD39AD0, 0x238F, 0x46AF, [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7]).to_bytes();
+            let mut kf_out: LPWSTR = std::ptr::null_mut();
+            assert_eq!(
+                SHGetKnownFolderPath(docs_guid.as_ptr(), KF_FLAG_NOT_PARENT_RELATIVE, std::ptr::null_mut(), &mut kf_out),
+                E_INVALIDARG
+            );
+            let mut sub_out = [0u16; MAX_PATH_CHARS];
+            let sub_w = crate::strings::to_wide_z("MySaves");
+            assert_eq!(
+                SHGetFolderPathAndSubDirW(std::ptr::null_mut(), 0x05, std::ptr::null_mut(), 0, sub_w.as_ptr(), sub_out.as_mut_ptr()),
+                S_OK
+            );
+            assert!(from_wide(sub_out.as_ptr()).ends_with("\\Documents\\MySaves"));
+        }
     }
 }

@@ -407,14 +407,25 @@ unsafe extern "win64" fn fac_create_custom_rendering_params(
     rendering_mode: u32,
     out: *mut *mut c_void,
 ) -> HRESULT {
+    if !out.is_null() {
+        out.write_unaligned(std::ptr::null_mut());
+    }
     if this.is_null() || out.is_null() { return E_POINTER; }
-    if !gamma.is_finite() || gamma <= 0.0 || !enhanced_contrast.is_finite() || enhanced_contrast < 0.0 {
+    if !gamma.is_finite()
+        || gamma <= 0.0
+        || !enhanced_contrast.is_finite()
+        || enhanced_contrast < 0.0
+        || !clear_type_level.is_finite()
+        || !(0.0..=1.0).contains(&clear_type_level)
+        || pixel_geometry > 2
+        || rendering_mode > 6
+    {
         return E_INVALIDARG;
     }
     out.write_unaligned(new_rendering_params(
         gamma,
         enhanced_contrast,
-        clear_type_level.clamp(0.0, 1.0),
+        clear_type_level,
         pixel_geometry,
         rendering_mode,
     ));

@@ -1,0 +1,373 @@
+// Ported from Wine 11.23 dlls/mapistub/ (LGPL-2.1-or-later)
+//! `mapistub.dll`: MAPI stub DLL forwarding all exports and ordinals to
+//! `mapi32.dll`.
+
+use crate::com::{write_null_out, Guid};
+use crate::misc::mapi32;
+use crate::types::{HRESULT, LPVOID, S_OK};
+
+const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
+
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "MAPILogonEx", ptr: crate::Ptr(mapi32::MAPILogonEx as *const ()) },
+    crate::Export { name: "MAPILogonEx@20", ptr: crate::Ptr(mapi32::MAPILogonEx as *const ()) },
+    crate::Export {
+        name: "MAPIAllocateBuffer",
+        ptr: crate::Ptr(mapi32::MAPIAllocateBuffer as *const ()),
+    },
+    crate::Export {
+        name: "MAPIAllocateBuffer@8",
+        ptr: crate::Ptr(mapi32::MAPIAllocateBuffer as *const ()),
+    },
+    crate::Export {
+        name: "MAPIAllocateMore",
+        ptr: crate::Ptr(mapi32::MAPIAllocateMore as *const ()),
+    },
+    crate::Export {
+        name: "MAPIAllocateMore@12",
+        ptr: crate::Ptr(mapi32::MAPIAllocateMore as *const ()),
+    },
+    crate::Export { name: "MAPIFreeBuffer", ptr: crate::Ptr(mapi32::MAPIFreeBuffer as *const ()) },
+    crate::Export {
+        name: "MAPIFreeBuffer@4",
+        ptr: crate::Ptr(mapi32::MAPIFreeBuffer as *const ()),
+    },
+    crate::Export {
+        name: "MAPIAdminProfiles",
+        ptr: crate::Ptr(mapi32::MAPIAdminProfiles as *const ()),
+    },
+    crate::Export {
+        name: "MAPIAdminProfiles@8",
+        ptr: crate::Ptr(mapi32::MAPIAdminProfiles as *const ()),
+    },
+    crate::Export { name: "MAPIInitialize", ptr: crate::Ptr(mapi32::MAPIInitialize as *const ()) },
+    crate::Export {
+        name: "MAPIInitialize@4",
+        ptr: crate::Ptr(mapi32::MAPIInitialize as *const ()),
+    },
+    crate::Export {
+        name: "MAPIUninitialize",
+        ptr: crate::Ptr(mapi32::MAPIUninitialize as *const ()),
+    },
+    crate::Export {
+        name: "MAPIUninitialize@0",
+        ptr: crate::Ptr(mapi32::MAPIUninitialize as *const ()),
+    },
+    crate::Export {
+        name: "MAPIOpenLocalFormContainer",
+        ptr: crate::Ptr(mapi32::MAPIOpenLocalFormContainer as *const ()),
+    },
+    crate::Export {
+        name: "MAPIOpenLocalFormContainer@4",
+        ptr: crate::Ptr(mapi32::MAPIOpenLocalFormContainer as *const ()),
+    },
+    crate::Export { name: "ScInitMapiUtil", ptr: crate::Ptr(mapi32::ScInitMapiUtil as *const ()) },
+    crate::Export {
+        name: "ScInitMapiUtil@4",
+        ptr: crate::Ptr(mapi32::ScInitMapiUtil as *const ()),
+    },
+    crate::Export { name: "DeinitMapiUtil", ptr: crate::Ptr(mapi32::DeinitMapiUtil as *const ()) },
+    crate::Export {
+        name: "DeinitMapiUtil@0",
+        ptr: crate::Ptr(mapi32::DeinitMapiUtil as *const ()),
+    },
+    crate::Export { name: "ScGenerateMuid", ptr: crate::Ptr(mapi32::ScGenerateMuid as *const ()) },
+    crate::Export {
+        name: "ScGenerateMuid@4",
+        ptr: crate::Ptr(mapi32::ScGenerateMuid as *const ()),
+    },
+    crate::Export { name: "WrapProgress", ptr: crate::Ptr(mapi32::WrapProgress as *const ()) },
+    crate::Export { name: "WrapProgress@20", ptr: crate::Ptr(mapi32::WrapProgress as *const ()) },
+    crate::Export {
+        name: "HrThisThreadAdviseSink",
+        ptr: crate::Ptr(mapi32::HrThisThreadAdviseSink as *const ()),
+    },
+    crate::Export {
+        name: "HrThisThreadAdviseSink@8",
+        ptr: crate::Ptr(mapi32::HrThisThreadAdviseSink as *const ()),
+    },
+    crate::Export {
+        name: "ScBinFromHexBounded",
+        ptr: crate::Ptr(mapi32::ScBinFromHexBounded as *const ()),
+    },
+    crate::Export {
+        name: "ScBinFromHexBounded@12",
+        ptr: crate::Ptr(mapi32::ScBinFromHexBounded as *const ()),
+    },
+    crate::Export { name: "FBinFromHex", ptr: crate::Ptr(mapi32::FBinFromHex as *const ()) },
+    crate::Export { name: "FBinFromHex@8", ptr: crate::Ptr(mapi32::FBinFromHex as *const ()) },
+    crate::Export { name: "HexFromBin", ptr: crate::Ptr(mapi32::HexFromBin as *const ()) },
+    crate::Export { name: "HexFromBin@12", ptr: crate::Ptr(mapi32::HexFromBin as *const ()) },
+    crate::Export { name: "SwapPlong", ptr: crate::Ptr(mapi32::SwapPlong as *const ()) },
+    crate::Export { name: "SwapPlong@8", ptr: crate::Ptr(mapi32::SwapPlong as *const ()) },
+    crate::Export { name: "SwapPword", ptr: crate::Ptr(mapi32::SwapPword as *const ()) },
+    crate::Export { name: "SwapPword@8", ptr: crate::Ptr(mapi32::SwapPword as *const ()) },
+    crate::Export {
+        name: "MAPIGetDefaultMalloc",
+        ptr: crate::Ptr(mapi32::MAPIGetDefaultMalloc as *const ()),
+    },
+    crate::Export {
+        name: "MAPIGetDefaultMalloc@0",
+        ptr: crate::Ptr(mapi32::MAPIGetDefaultMalloc as *const ()),
+    },
+    crate::Export { name: "CreateIProp", ptr: crate::Ptr(mapi32::CreateIProp as *const ()) },
+    crate::Export { name: "CreateIProp@24", ptr: crate::Ptr(mapi32::CreateIProp as *const ()) },
+    crate::Export { name: "MNLS_lstrlenW", ptr: crate::Ptr(mapi32::MNLS_lstrlenW as *const ()) },
+    crate::Export { name: "MNLS_lstrlenW@4", ptr: crate::Ptr(mapi32::MNLS_lstrlenW as *const ()) },
+    crate::Export { name: "MNLS_lstrcmpW", ptr: crate::Ptr(mapi32::MNLS_lstrcmpW as *const ()) },
+    crate::Export { name: "MNLS_lstrcmpW@8", ptr: crate::Ptr(mapi32::MNLS_lstrcmpW as *const ()) },
+    crate::Export { name: "MNLS_lstrcpyW", ptr: crate::Ptr(mapi32::MNLS_lstrcpyW as *const ()) },
+    crate::Export { name: "MNLS_lstrcpyW@8", ptr: crate::Ptr(mapi32::MNLS_lstrcpyW as *const ()) },
+    crate::Export {
+        name: "MNLS_CompareStringW",
+        ptr: crate::Ptr(mapi32::MNLS_CompareStringW as *const ()),
+    },
+    crate::Export {
+        name: "MNLS_CompareStringW@24",
+        ptr: crate::Ptr(mapi32::MNLS_CompareStringW as *const ()),
+    },
+    crate::Export {
+        name: "MNLS_MultiByteToWideChar",
+        ptr: crate::Ptr(mapi32::MNLS_MultiByteToWideChar as *const ()),
+    },
+    crate::Export {
+        name: "MNLS_MultiByteToWideChar@24",
+        ptr: crate::Ptr(mapi32::MNLS_MultiByteToWideChar as *const ()),
+    },
+    crate::Export {
+        name: "MNLS_WideCharToMultiByte",
+        ptr: crate::Ptr(mapi32::MNLS_WideCharToMultiByte as *const ()),
+    },
+    crate::Export {
+        name: "MNLS_WideCharToMultiByte@32",
+        ptr: crate::Ptr(mapi32::MNLS_WideCharToMultiByte as *const ()),
+    },
+    crate::Export {
+        name: "MNLS_IsBadStringPtrW",
+        ptr: crate::Ptr(mapi32::MNLS_IsBadStringPtrW as *const ()),
+    },
+    crate::Export {
+        name: "MNLS_IsBadStringPtrW@8",
+        ptr: crate::Ptr(mapi32::MNLS_IsBadStringPtrW as *const ()),
+    },
+    crate::Export { name: "FEqualNames", ptr: crate::Ptr(mapi32::FEqualNames as *const ()) },
+    crate::Export { name: "FEqualNames@8", ptr: crate::Ptr(mapi32::FEqualNames as *const ()) },
+    crate::Export {
+        name: "IsBadBoundedStringPtr",
+        ptr: crate::Ptr(mapi32::IsBadBoundedStringPtr as *const ()),
+    },
+    crate::Export {
+        name: "IsBadBoundedStringPtr@8",
+        ptr: crate::Ptr(mapi32::IsBadBoundedStringPtr as *const ()),
+    },
+    crate::Export { name: "HrQueryAllRows", ptr: crate::Ptr(mapi32::HrQueryAllRows as *const ()) },
+    crate::Export {
+        name: "HrQueryAllRows@24",
+        ptr: crate::Ptr(mapi32::HrQueryAllRows as *const ()),
+    },
+    crate::Export { name: "PropCopyMore", ptr: crate::Ptr(mapi32::PropCopyMore as *const ()) },
+    crate::Export { name: "PropCopyMore@16", ptr: crate::Ptr(mapi32::PropCopyMore as *const ()) },
+    crate::Export { name: "UlPropSize", ptr: crate::Ptr(mapi32::UlPropSize as *const ()) },
+    crate::Export { name: "UlPropSize@4", ptr: crate::Ptr(mapi32::UlPropSize as *const ()) },
+    crate::Export {
+        name: "FPropContainsProp",
+        ptr: crate::Ptr(mapi32::FPropContainsProp as *const ()),
+    },
+    crate::Export {
+        name: "FPropContainsProp@12",
+        ptr: crate::Ptr(mapi32::FPropContainsProp as *const ()),
+    },
+    crate::Export {
+        name: "FPropCompareProp",
+        ptr: crate::Ptr(mapi32::FPropCompareProp as *const ()),
+    },
+    crate::Export {
+        name: "FPropCompareProp@12",
+        ptr: crate::Ptr(mapi32::FPropCompareProp as *const ()),
+    },
+    crate::Export {
+        name: "LPropCompareProp",
+        ptr: crate::Ptr(mapi32::LPropCompareProp as *const ()),
+    },
+    crate::Export {
+        name: "LPropCompareProp@8",
+        ptr: crate::Ptr(mapi32::LPropCompareProp as *const ()),
+    },
+    crate::Export { name: "FtAddFt", ptr: crate::Ptr(mapi32::FtAddFt as *const ()) },
+    crate::Export { name: "FtAddFt@16", ptr: crate::Ptr(mapi32::FtAddFt as *const ()) },
+    crate::Export { name: "FtAdcFt", ptr: crate::Ptr(mapi32::FtAdcFt as *const ()) },
+    crate::Export { name: "FtAdcFt@20", ptr: crate::Ptr(mapi32::FtAdcFt as *const ()) },
+    crate::Export { name: "FtSubFt", ptr: crate::Ptr(mapi32::FtSubFt as *const ()) },
+    crate::Export { name: "FtSubFt@16", ptr: crate::Ptr(mapi32::FtSubFt as *const ()) },
+    crate::Export { name: "FtMulDw", ptr: crate::Ptr(mapi32::FtMulDw as *const ()) },
+    crate::Export { name: "FtMulDw@12", ptr: crate::Ptr(mapi32::FtMulDw as *const ()) },
+    crate::Export { name: "FtMulDwDw", ptr: crate::Ptr(mapi32::FtMulDwDw as *const ()) },
+    crate::Export { name: "FtMulDwDw@8", ptr: crate::Ptr(mapi32::FtMulDwDw as *const ()) },
+    crate::Export { name: "FtNegFt", ptr: crate::Ptr(mapi32::FtNegFt as *const ()) },
+    crate::Export { name: "FtNegFt@8", ptr: crate::Ptr(mapi32::FtNegFt as *const ()) },
+    crate::Export { name: "UlAddRef", ptr: crate::Ptr(mapi32::UlAddRef as *const ()) },
+    crate::Export { name: "UlAddRef@4", ptr: crate::Ptr(mapi32::UlAddRef as *const ()) },
+    crate::Export { name: "UlRelease", ptr: crate::Ptr(mapi32::UlRelease as *const ()) },
+    crate::Export { name: "UlRelease@4", ptr: crate::Ptr(mapi32::UlRelease as *const ()) },
+    crate::Export { name: "SzFindCh", ptr: crate::Ptr(mapi32::SzFindCh as *const ()) },
+    crate::Export { name: "SzFindCh@8", ptr: crate::Ptr(mapi32::SzFindCh as *const ()) },
+    crate::Export { name: "SzFindLastCh", ptr: crate::Ptr(mapi32::SzFindLastCh as *const ()) },
+    crate::Export { name: "SzFindLastCh@8", ptr: crate::Ptr(mapi32::SzFindLastCh as *const ()) },
+    crate::Export { name: "SzFindSz", ptr: crate::Ptr(mapi32::SzFindSz as *const ()) },
+    crate::Export { name: "SzFindSz@8", ptr: crate::Ptr(mapi32::SzFindSz as *const ()) },
+    crate::Export { name: "UFromSz", ptr: crate::Ptr(mapi32::UFromSz as *const ()) },
+    crate::Export { name: "UFromSz@4", ptr: crate::Ptr(mapi32::UFromSz as *const ()) },
+    crate::Export { name: "HrGetOneProp", ptr: crate::Ptr(mapi32::HrGetOneProp as *const ()) },
+    crate::Export { name: "HrGetOneProp@12", ptr: crate::Ptr(mapi32::HrGetOneProp as *const ()) },
+    crate::Export { name: "HrSetOneProp", ptr: crate::Ptr(mapi32::HrSetOneProp as *const ()) },
+    crate::Export { name: "HrSetOneProp@8", ptr: crate::Ptr(mapi32::HrSetOneProp as *const ()) },
+    crate::Export { name: "FPropExists", ptr: crate::Ptr(mapi32::FPropExists as *const ()) },
+    crate::Export { name: "FPropExists@8", ptr: crate::Ptr(mapi32::FPropExists as *const ()) },
+    crate::Export { name: "PpropFindProp", ptr: crate::Ptr(mapi32::PpropFindProp as *const ()) },
+    crate::Export {
+        name: "PpropFindProp@12",
+        ptr: crate::Ptr(mapi32::PpropFindProp as *const ()),
+    },
+    crate::Export { name: "FreePadrlist", ptr: crate::Ptr(mapi32::FreePadrlist as *const ()) },
+    crate::Export { name: "FreePadrlist@4", ptr: crate::Ptr(mapi32::FreePadrlist as *const ()) },
+    crate::Export { name: "FreeProws", ptr: crate::Ptr(mapi32::FreeProws as *const ()) },
+    crate::Export { name: "FreeProws@4", ptr: crate::Ptr(mapi32::FreeProws as *const ()) },
+    crate::Export {
+        name: "OpenStreamOnFile",
+        ptr: crate::Ptr(mapi32::OpenStreamOnFile as *const ()),
+    },
+    crate::Export {
+        name: "OpenStreamOnFile@24",
+        ptr: crate::Ptr(mapi32::OpenStreamOnFile as *const ()),
+    },
+    crate::Export { name: "UlFromSzHex", ptr: crate::Ptr(mapi32::UlFromSzHex as *const ()) },
+    crate::Export { name: "UlFromSzHex@4", ptr: crate::Ptr(mapi32::UlFromSzHex as *const ()) },
+    crate::Export { name: "ScCountProps", ptr: crate::Ptr(mapi32::ScCountProps as *const ()) },
+    crate::Export { name: "ScCountProps@12", ptr: crate::Ptr(mapi32::ScCountProps as *const ()) },
+    crate::Export { name: "ScCopyProps", ptr: crate::Ptr(mapi32::ScCopyProps as *const ()) },
+    crate::Export { name: "ScCopyProps@16", ptr: crate::Ptr(mapi32::ScCopyProps as *const ()) },
+    crate::Export { name: "ScRelocProps", ptr: crate::Ptr(mapi32::ScRelocProps as *const ()) },
+    crate::Export { name: "ScRelocProps@20", ptr: crate::Ptr(mapi32::ScRelocProps as *const ()) },
+    crate::Export { name: "LpValFindProp", ptr: crate::Ptr(mapi32::LpValFindProp as *const ()) },
+    crate::Export {
+        name: "LpValFindProp@12",
+        ptr: crate::Ptr(mapi32::LpValFindProp as *const ()),
+    },
+    crate::Export { name: "ScDupPropset", ptr: crate::Ptr(mapi32::ScDupPropset as *const ()) },
+    crate::Export { name: "ScDupPropset@16", ptr: crate::Ptr(mapi32::ScDupPropset as *const ()) },
+    crate::Export { name: "FBadRglpszA", ptr: crate::Ptr(mapi32::FBadRglpszA as *const ()) },
+    crate::Export { name: "FBadRglpszA@8", ptr: crate::Ptr(mapi32::FBadRglpszA as *const ()) },
+    crate::Export { name: "FBadRglpszW", ptr: crate::Ptr(mapi32::FBadRglpszW as *const ()) },
+    crate::Export { name: "FBadRglpszW@8", ptr: crate::Ptr(mapi32::FBadRglpszW as *const ()) },
+    crate::Export { name: "FBadRowSet", ptr: crate::Ptr(mapi32::FBadRowSet as *const ()) },
+    crate::Export { name: "FBadRowSet@4", ptr: crate::Ptr(mapi32::FBadRowSet as *const ()) },
+    crate::Export { name: "FBadPropTag", ptr: crate::Ptr(mapi32::FBadPropTag as *const ()) },
+    crate::Export { name: "FBadPropTag@4", ptr: crate::Ptr(mapi32::FBadPropTag as *const ()) },
+    crate::Export { name: "FBadRow", ptr: crate::Ptr(mapi32::FBadRow as *const ()) },
+    crate::Export { name: "FBadRow@4", ptr: crate::Ptr(mapi32::FBadRow as *const ()) },
+    crate::Export { name: "FBadProp", ptr: crate::Ptr(mapi32::FBadProp as *const ()) },
+    crate::Export { name: "FBadProp@4", ptr: crate::Ptr(mapi32::FBadProp as *const ()) },
+    crate::Export { name: "FBadColumnSet", ptr: crate::Ptr(mapi32::FBadColumnSet as *const ()) },
+    crate::Export { name: "FBadColumnSet@4", ptr: crate::Ptr(mapi32::FBadColumnSet as *const ()) },
+    crate::Export {
+        name: "WrapCompressedRTFStream",
+        ptr: crate::Ptr(mapi32::WrapCompressedRTFStream as *const ()),
+    },
+    crate::Export {
+        name: "WrapCompressedRTFStream@12",
+        ptr: crate::Ptr(mapi32::WrapCompressedRTFStream as *const ()),
+    },
+    crate::Export { name: "FBadEntryList", ptr: crate::Ptr(mapi32::FBadEntryList as *const ()) },
+    crate::Export { name: "FBadEntryList@4", ptr: crate::Ptr(mapi32::FBadEntryList as *const ()) },
+    crate::Export { name: "CbOfEncoded", ptr: crate::Ptr(mapi32::CbOfEncoded as *const ()) },
+    crate::Export { name: "CbOfEncoded@4", ptr: crate::Ptr(mapi32::CbOfEncoded as *const ()) },
+    crate::Export {
+        name: "MAPISendDocuments",
+        ptr: crate::Ptr(mapi32::MAPISendDocuments as *const ()),
+    },
+    crate::Export { name: "MAPILogon", ptr: crate::Ptr(mapi32::MAPILogon as *const ()) },
+    crate::Export { name: "MAPILogoff", ptr: crate::Ptr(mapi32::MAPILogoff as *const ()) },
+    crate::Export { name: "MAPISendMail", ptr: crate::Ptr(mapi32::MAPISendMail as *const ()) },
+    crate::Export { name: "MAPISaveMail", ptr: crate::Ptr(mapi32::MAPISaveMail as *const ()) },
+    crate::Export { name: "MAPIReadMail", ptr: crate::Ptr(mapi32::MAPIReadMail as *const ()) },
+    crate::Export { name: "MAPIFindNext", ptr: crate::Ptr(mapi32::MAPIFindNext as *const ()) },
+    crate::Export { name: "MAPIDeleteMail", ptr: crate::Ptr(mapi32::MAPIDeleteMail as *const ()) },
+    crate::Export { name: "MAPIAddress", ptr: crate::Ptr(mapi32::MAPIAddress as *const ()) },
+    crate::Export { name: "MAPIDetails", ptr: crate::Ptr(mapi32::MAPIDetails as *const ()) },
+    crate::Export {
+        name: "MAPIResolveName",
+        ptr: crate::Ptr(mapi32::MAPIResolveName as *const ()),
+    },
+    crate::Export {
+        name: "cmc_query_configuration",
+        ptr: crate::Ptr(mapi32::cmc_query_configuration as *const ()),
+    },
+    crate::Export {
+        name: "HrDispatchNotifications@4",
+        ptr: crate::Ptr(mapi32::HrDispatchNotifications as *const ()),
+    },
+    crate::Export {
+        name: "FGetComponentPath",
+        ptr: crate::Ptr(mapi32::FGetComponentPath as *const ()),
+    },
+    crate::Export {
+        name: "FGetComponentPath@20",
+        ptr: crate::Ptr(mapi32::FGetComponentPath as *const ()),
+    },
+    crate::Export { name: "MAPISendMailW", ptr: crate::Ptr(mapi32::MAPISendMailW as *const ()) },
+];
+
+pub static ORDINALS: &[(u16, &str)] = mapi32::ORDINALS;
+
+pub unsafe extern "win64" fn DllGetClassObject(
+    _rclsid: *const Guid,
+    _riid: *const Guid,
+    ppv: *mut LPVOID,
+) -> HRESULT {
+    write_null_out(ppv);
+    CLASS_E_CLASSNOTAVAILABLE
+}
+
+pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {
+    S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_present_in_mapistub_table() {
+        for sym in [
+            "MAPIAllocateBuffer",
+            "MAPIAllocateMore",
+            "MAPIFreeBuffer",
+            "MAPIInitialize",
+            "MAPILogon",
+            "MAPISendMail",
+            "MAPISendMailW",
+            "HexFromBin@12",
+            "FBinFromHex@8",
+            "PropCopyMore@16",
+            "DllGetClassObject",
+            "DllCanUnloadNow",
+        ] {
+            assert!(
+                crate::lookup("mapistub.dll", sym).is_some(),
+                "missing mapistub.dll!{sym}"
+            );
+        }
+        assert_eq!(
+            crate::lookup("mapistub.dll", "MAPIAllocateBuffer"),
+            crate::lookup("mapi32.dll", "MAPIAllocateBuffer")
+        );
+        unsafe {
+            assert_eq!(DllCanUnloadNow(), S_OK);
+            let mut out: LPVOID = std::ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(std::ptr::null(), std::ptr::null(), &mut out),
+                CLASS_E_CLASSNOTAVAILABLE
+            );
+        }
+    }
+}

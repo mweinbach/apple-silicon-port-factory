@@ -11,12 +11,15 @@
 
 mod sample_grabber;
 mod session;
+pub mod source_reader;
+mod topo_loader;
 mod topology;
+mod video_renderer;
 
 use std::ffi::c_void;
 
 use crate::com::{guid, Guid};
-use crate::types::HRESULT;
+use crate::types::{BOOL, HRESULT};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -139,6 +142,52 @@ pub unsafe extern "win64" fn MFCreateMediaSession(
     pp_media_session: *mut *mut c_void,
 ) -> HRESULT {
     session::create_media_session(p_configuration, pp_media_session)
+}
+
+pub unsafe extern "win64" fn MFCreatePresentationClock(
+    pp_presentation_clock: *mut *mut c_void,
+) -> HRESULT {
+    session::create_presentation_clock_out(pp_presentation_clock)
+}
+
+pub unsafe extern "win64" fn MFCreateTopoLoader(pp_obj: *mut *mut c_void) -> HRESULT {
+    topo_loader::create_topo_loader(pp_obj)
+}
+
+pub unsafe extern "win64" fn MFGetService(
+    punk_object: *mut c_void,
+    guid_service: *const Guid,
+    riid: *const Guid,
+    ppv_object: *mut *mut c_void,
+) -> HRESULT {
+    topo_loader::mf_get_service(punk_object, guid_service, riid, ppv_object)
+}
+
+pub unsafe extern "win64" fn MFShutdownObject(p_unk: *mut c_void) -> HRESULT {
+    topo_loader::mf_shutdown_object(p_unk)
+}
+
+pub unsafe extern "win64" fn MFGetTopoNodeCurrentType(
+    p_node: *mut c_void,
+    dw_stream_index: u32,
+    f_output: BOOL,
+    pp_type: *mut *mut c_void,
+) -> HRESULT {
+    topo_loader::mf_get_topo_node_current_type(p_node, dw_stream_index, f_output, pp_type)
+}
+
+pub unsafe extern "win64" fn MFCreateVideoRenderer(
+    riid_renderer: *const Guid,
+    pp_video_renderer: *mut *mut c_void,
+) -> HRESULT {
+    video_renderer::create_video_renderer(riid_renderer, pp_video_renderer)
+}
+
+pub unsafe extern "win64" fn MFCreateVideoRendererActivate(
+    hwnd_video: usize,
+    pp_activate: *mut *mut c_void,
+) -> HRESULT {
+    video_renderer::create_video_renderer_activate(hwnd_video, pp_activate)
 }
 
 // ============================================================================

@@ -254,4 +254,57 @@ impl ComputePipeline {
             hk_profile,
         })
     }
+
+    /// Test-only helper: build a real Metal 4 `ComputePipeline` from inline MSL
+    /// without requiring `libmetalirconverter.dylib` on the test host.
+    #[cfg(test)]
+    pub(crate) fn new_test_msl(
+        msl: &str,
+        fn_name: &str,
+        threadgroup: [u32; 3],
+        label: &str,
+    ) -> Result<Self, String> {
+        use dxil_metal::root_signature::{RootSignatureDesc, RootSignatureVersion};
+        use dxil_metal::{ShaderReflection, ShaderStage, StageInfo};
+
+        let d = crate::metal::device().ok_or("no Metal 4 device")?;
+        let lib = d
+            .dev
+            .newLibraryWithSource_options_error(&NSString::from_str(msl), None)
+            .map_err(|e| format!("newLibraryWithSource({label}): {e}"))?;
+        let pso = compute_pipeline_from_function(&lib, fn_name)?;
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+            flags: 0,
+        });
+        let shader = Arc::new(CompiledShader {
+            metallib: Vec::new(),
+            function_name: fn_name.to_string(),
+            stage: ShaderStage::Compute,
+            reflection: ShaderReflection {
+                stage: ShaderStage::Compute,
+                function_name: fn_name.to_string(),
+                resources: Vec::new(),
+                needs_function_constants: false,
+                function_constants: Vec::new(),
+                info: StageInfo::Compute { threadgroup_size: threadgroup },
+                json: String::new(),
+            },
+            key: 0,
+        });
+        let access = ComputeAccess::opaque();
+        let slot_plans = super::StageSlotPlans::from_access(&access);
+        Ok(ComputePipeline {
+            uid: super::next_pso_uid(),
+            pso,
+            rs,
+            threadgroup,
+            shader,
+            access,
+            slot_plans,
+            hk_profile: HandleKindProfile::OPAQUE,
+        })
+    }
 }

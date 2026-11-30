@@ -132,10 +132,24 @@ fn is_writable_prot(prot: u32) -> bool {
 
 #[inline]
 fn validate_page_prot(prot: u32) -> Result<(), u32> {
+    const PAGE_NOCACHE: u32 = 0x200;
+    const PAGE_WRITECOMBINE: u32 = 0x400;
+    const PAGE_TARGETS_INVALID: u32 = 0x4000_0000;
+    const VALID_MODIFIERS: u32 = PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE | PAGE_TARGETS_INVALID;
     let base = prot & 0xFF;
-    // Per Microsoft Learn (Memory Protection Constants): PAGE_GUARD cannot be
-    // combined with PAGE_NOACCESS (or an empty base protection).
-    if (prot & PAGE_GUARD) != 0 && (base == 0 || base == PAGE_NOACCESS) {
+    let mods = prot & !0xFF;
+    // Per Microsoft Learn (Memory Protection Constants):
+    // - Exactly one base protection bit in 0x01..=0x80 must be set.
+    // - Only documented modifier bits are permitted.
+    // - PAGE_GUARD, PAGE_NOCACHE, and PAGE_WRITECOMBINE cannot combine with PAGE_NOACCESS;
+    //   PAGE_NOCACHE and PAGE_WRITECOMBINE are mutually exclusive.
+    if base.count_ones() != 1 || (mods & !VALID_MODIFIERS) != 0 {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    if (mods & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0 && base == PAGE_NOACCESS {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    if (mods & PAGE_NOCACHE) != 0 && (mods & PAGE_WRITECOMBINE) != 0 {
         return Err(err::ERROR_INVALID_PARAMETER);
     }
     Ok(())
@@ -1113,29 +1127,99 @@ unsafe fn reserve_aligned(addr: usize, size: usize, align: usize) -> Option<usiz
     Some(aligned)
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NtVmError {
+    InvalidHandle,
+    AccessDenied,
+    InvalidParameter,
+    InvalidPageProtection,
+    ConflictingAddresses,
+    NoMemory,
+    PrivilegeNotHeld,
+    MemoryNotAllocated,
+    FreeVmNotAtBase,
+    UnableToFreeVm,
+    NotCommitted,
+    AccessViolation,
+}
+
+impl NtVmError {
+    fn to_win32(self) -> u32 {
+        match self {
+            Self::InvalidHandle => err::ERROR_INVALID_HANDLE,
+            Self::AccessDenied => err::ERROR_ACCESS_DENIED,
+            Self::InvalidParameter | Self::InvalidPageProtection => err::ERROR_INVALID_PARAMETER,
+            Self::ConflictingAddresses
+            | Self::MemoryNotAllocated
+            | Self::FreeVmNotAtBase
+            | Self::UnableToFreeVm
+            | Self::NotCommitted => err::ERROR_INVALID_ADDRESS,
+            Self::NoMemory => err::ERROR_NOT_ENOUGH_MEMORY,
+            Self::PrivilegeNotHeld => err::ERROR_PRIVILEGE_NOT_HELD,
+            Self::AccessViolation => err::ERROR_NOACCESS,
+        }
+    }
+}
+
+pub(crate) fn check_vm_process_handle(proc_: HANDLE) -> Result<(), NtVmError> {
+    if is_self_process_handle(proc_) {
+        Ok(())
+    } else if crate::handles::get_as::<crate::kernel32::process::ChildProcessObj>(proc_).is_some() {
+        Err(NtVmError::AccessDenied)
+    } else {
+        Err(NtVmError::InvalidHandle)
+    }
+}
+
 pub unsafe fn virtual_alloc(addr: usize, size: usize, ty: u32, prot: u32) -> Result<usize, u32> {
     virtual_alloc_aligned(addr, size, ty, prot, GRANULARITY)
 }
 
 pub unsafe fn virtual_alloc_aligned(addr: usize, size: usize, ty: u32, prot: u32, align: usize) -> Result<usize, u32> {
-    let r = virtual_alloc_aligned_impl(addr, size, ty, prot, align);
-    if let Ok(p) = r {
-        if is_exec(prot) && ty & MEM_COMMIT != 0 {
-            let start = p & !(PAGE - 1);
-            note_code_region(start, (p.max(addr) + size + PAGE - 1) & !(PAGE - 1));
+    let r = virtual_alloc_aligned_detailed(addr, size, ty, prot, align);
+    match r {
+        Ok((win32_p, nt_base, nt_size)) => {
+            if is_exec(prot) && ty & MEM_COMMIT != 0 {
+                note_code_region(nt_base, nt_base.saturating_add(nt_size));
+            }
+            Ok(win32_p)
         }
+        Err(e) => Err(e.to_win32()),
     }
-    r
 }
 
-unsafe fn virtual_alloc_aligned_impl(addr: usize, size: usize, ty: u32, prot: u32, align: usize) -> Result<usize, u32> {
+pub(crate) unsafe fn nt_virtual_alloc(
+    proc_: HANDLE,
+    addr: usize,
+    size: usize,
+    ty: u32,
+    prot: u32,
+    align: usize,
+) -> Result<(usize, usize), NtVmError> {
+    check_vm_process_handle(proc_)?;
+    let (_, nt_base, nt_size) = virtual_alloc_aligned_detailed(addr, size, ty, prot, align)?;
+    if is_exec(prot) && ty & MEM_COMMIT != 0 {
+        note_code_region(nt_base, nt_base.saturating_add(nt_size));
+    }
+    Ok((nt_base, nt_size))
+}
+
+unsafe fn virtual_alloc_aligned_detailed(
+    addr: usize,
+    size: usize,
+    ty: u32,
+    prot: u32,
+    align: usize,
+) -> Result<(usize, usize, usize), NtVmError> {
     if size == 0 {
-        return Err(err::ERROR_INVALID_PARAMETER);
+        return Err(NtVmError::InvalidParameter);
     }
     if memdiag() && (prot & 0xF0 != 0 || ty & MEM_RESET != 0) {
         memdiag_log(format_args!("VirtualAlloc(addr={addr:#x}, size={size:#x}, ty={ty:#x}, prot={prot:#x})"));
     }
-    validate_page_prot(prot)?;
+    if validate_page_prot(prot).is_err() {
+        return Err(NtVmError::InvalidPageProtection);
+    }
     if ty & MEM_LARGE_PAGES != 0 {
         // Per Microsoft Learn (VirtualAlloc / Large-Page Support):
         // - MEM_LARGE_PAGES requires MEM_RESERVE | MEM_COMMIT, cannot combine with
@@ -1151,30 +1235,32 @@ unsafe fn virtual_alloc_aligned_impl(addr: usize, size: usize, ty: u32, prot: u3
             || (size % LARGE_PAGE_SIZE) != 0
             || (addr != 0 && (addr % LARGE_PAGE_SIZE) != 0)
         {
-            return Err(err::ERROR_INVALID_PARAMETER);
+            return Err(NtVmError::InvalidParameter);
         }
-        return Err(err::ERROR_PRIVILEGE_NOT_HELD);
+        return Err(NtVmError::PrivilegeNotHeld);
     }
     if ty & MEM_WRITE_WATCH != 0 && (ty & MEM_RESERVE) == 0 {
         // Per Microsoft Learn (VirtualAlloc): MEM_WRITE_WATCH must be specified with MEM_RESERVE.
-        return Err(err::ERROR_INVALID_PARAMETER);
+        return Err(NtVmError::InvalidParameter);
     }
     if (prot & PAGE_GUARD) != 0 && (ty & MEM_COMMIT) == 0 && (ty & (MEM_RESET | MEM_RESET_UNDO)) == 0 {
         // Guard pages only apply to committed pages.
-        return Err(err::ERROR_INVALID_PARAMETER);
+        return Err(NtVmError::InvalidParameter);
     }
     if ty & MEM_RESET != 0 {
         if addr == 0 {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         }
         let start = addr & !(PAGE - 1);
-        let end = (addr.saturating_add(size) + PAGE - 1) & !(PAGE - 1);
+        let Some(end) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
+            return Err(NtVmError::InvalidParameter);
+        };
         let mut vm = vm_lock();
         let Some((b, a)) = vm.alloc_containing(start) else {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         };
         if end > b + a.size {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         }
         // Record every guest 4 KiB subpage inside every complete host page handed to XNU
         // `MADV_FREE_REUSABLE`: once marked discardable, XNU can silently purge and zero-refault
@@ -1190,20 +1276,22 @@ unsafe fn virtual_alloc_aligned_impl(addr: usize, size: usize, ty: u32, prot: u3
             hp += HOST_PAGE;
         }
         discard_host_pages(addr, size);
-        return Ok(addr);
+        return Ok((addr, start, end - start));
     }
     if ty & MEM_RESET_UNDO != 0 {
         if addr == 0 {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         }
         let start = addr & !(PAGE - 1);
-        let end = (addr.saturating_add(size) + PAGE - 1) & !(PAGE - 1);
+        let Some(end) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
+            return Err(NtVmError::InvalidParameter);
+        };
         let mut vm = vm_lock();
         let Some((b, a)) = vm.alloc_containing(start) else {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         };
         if end > b + a.size {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         }
         const MADV_FREE_REUSE: i32 = 8;
         let discardable: Vec<usize> = vm.reset_discardable.range(start..end).copied().collect();
@@ -1224,9 +1312,9 @@ unsafe fn virtual_alloc_aligned_impl(addr: usize, size: usize, ty: u32, prot: u3
             // zero-refaulted prior to MADV_FREE_REUSE (`mincore` would still report it
             // resident). Fail honestly with ERROR_INVALID_ADDRESS per Microsoft Learn so
             // callers regenerate cached data instead of reusing silently zeroed pages.
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         }
-        return Ok(addr);
+        return Ok((addr, start, end - start));
     }
     let write_watch = (ty & MEM_WRITE_WATCH) != 0;
     if write_watch {
@@ -1236,76 +1324,93 @@ unsafe fn virtual_alloc_aligned_impl(addr: usize, size: usize, ty: u32, prot: u3
     if ty & MEM_RESERVE != 0 && ty & MEM_REPLACE_PLACEHOLDER != 0 {
         // Replace an existing placeholder at `addr` of `size`.
         if addr == 0 {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         }
-        let sz = (size + PAGE - 1) & !(PAGE - 1);
+        let Some(sz) = size.checked_add(PAGE - 1).map(|v| v & !(PAGE - 1)) else {
+            return Err(NtVmError::InvalidParameter);
+        };
         vm.allocs.insert(addr, Alloc { size: sz, prot, kind: MEM_PRIVATE, write_watch });
         vm.set_range(addr, addr + sz, MEM_RESERVE, 0);
         if ty & MEM_COMMIT != 0 {
             if apply_range_host_prot(&vm, addr, addr + sz, prot, write_watch) != 0 {
-                return Err(err::ERROR_INVALID_PARAMETER);
+                return Err(NtVmError::InvalidParameter);
             }
             vm.set_range(addr, addr + sz, MEM_COMMIT, prot);
             if (prot & PAGE_GUARD) != 0 || (prot & 0xFF) == PAGE_NOACCESS {
                 note_hpage_prot_change(addr, addr + sz);
             }
         }
-        return Ok(addr);
+        return Ok((addr, addr, sz));
     }
     if ty & (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER) != 0 || (addr == 0 && ty & MEM_COMMIT != 0) {
         let a = addr & !(GRANULARITY - 1);
-        let sz = ((addr + size + PAGE - 1) & !(PAGE - 1)) - if addr != 0 { a } else { 0 };
-        let base = reserve_aligned(a, sz, align).ok_or(if addr != 0 { err::ERROR_INVALID_ADDRESS } else { err::ERROR_NOT_ENOUGH_MEMORY })?;
+        let Some(end) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
+            return Err(NtVmError::InvalidParameter);
+        };
+        let sz = end - if addr != 0 { a } else { 0 };
+        let base = reserve_aligned(a, sz, align).ok_or(if addr != 0 {
+            NtVmError::ConflictingAddresses
+        } else {
+            NtVmError::NoMemory
+        })?;
         vm.allocs.insert(base, Alloc { size: sz, prot, kind: MEM_PRIVATE, write_watch });
         vm.set_range(base, base + sz, MEM_RESERVE, 0);
         if ty & MEM_COMMIT != 0 {
             if apply_range_host_prot(&vm, base, base + sz, prot, write_watch) != 0 {
-                return Err(err::ERROR_INVALID_PARAMETER);
+                return Err(NtVmError::InvalidParameter);
             }
             vm.set_range(base, base + sz, MEM_COMMIT, prot);
             if (prot & PAGE_GUARD) != 0 || (prot & 0xFF) == PAGE_NOACCESS {
                 note_hpage_prot_change(base, base + sz);
             }
         }
-        return Ok(if addr != 0 { addr & !(PAGE - 1) } else { base });
+        let win32_p = if addr != 0 { addr & !(PAGE - 1) } else { base };
+        return Ok((win32_p, base, sz));
     }
     if ty & MEM_COMMIT != 0 {
         if addr == 0 {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         }
         let start = addr & !(PAGE - 1);
-        let end = (addr + size + PAGE - 1) & !(PAGE - 1);
+        let Some(end) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
+            return Err(NtVmError::InvalidParameter);
+        };
         let Some((b, a)) = vm.alloc_containing(start) else {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         };
         if end > b + a.size {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::ConflictingAddresses);
         }
         if apply_range_host_prot(&vm, start, end, prot, a.write_watch) != 0 {
-            return Err(err::ERROR_INVALID_PARAMETER);
+            return Err(NtVmError::InvalidParameter);
         }
         vm.set_range(start, end, MEM_COMMIT, prot);
         if (prot & PAGE_GUARD) != 0 || (prot & 0xFF) == PAGE_NOACCESS {
             note_hpage_prot_change(start, end);
         }
-        return Ok(addr);
+        return Ok((addr, start, end - start));
     }
-    Err(err::ERROR_INVALID_PARAMETER)
+    Err(NtVmError::InvalidParameter)
 }
 
-pub unsafe fn virtual_free(addr: usize, size: usize, ty: u32) -> Result<(), u32> {
+unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(usize, usize), NtVmError> {
+    if (ty & MEM_RELEASE) != 0 && (ty & MEM_DECOMMIT) != 0 {
+        return Err(NtVmError::InvalidParameter);
+    }
     let mut vm = vm_lock();
     if ty & MEM_RELEASE != 0 && ty & MEM_PRESERVE_PLACEHOLDER != 0 {
         // Split placeholder at [addr, addr + size).
         if size == 0 {
-            return Err(err::ERROR_INVALID_PARAMETER);
+            return Err(NtVmError::InvalidParameter);
         }
         let Some((b, a)) = vm.alloc_containing(addr) else {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::MemoryNotAllocated);
         };
-        let end = addr + size;
+        let Some(end) = addr.checked_add(size) else {
+            return Err(NtVmError::InvalidParameter);
+        };
         if end > b + a.size {
-            return Err(err::ERROR_INVALID_PARAMETER);
+            return Err(NtVmError::InvalidParameter);
         }
         vm.allocs.remove(&b);
         if addr > b {
@@ -1317,16 +1422,18 @@ pub unsafe fn virtual_free(addr: usize, size: usize, ty: u32) -> Result<(), u32>
         }
         vm.split(addr);
         vm.split(end);
-        return Ok(());
+        return Ok((addr, size));
     }
     if ty & MEM_RELEASE != 0 && ty & MEM_COALESCE_PLACEHOLDERS != 0 {
         if size == 0 {
-            return Err(err::ERROR_INVALID_PARAMETER);
+            return Err(NtVmError::InvalidParameter);
         }
-        let end = addr + size;
+        let Some(end) = addr.checked_add(size) else {
+            return Err(NtVmError::InvalidParameter);
+        };
         let keys: Vec<usize> = vm.allocs.range(addr..end).map(|(k, _)| *k).collect();
         if keys.is_empty() {
-            return Err(err::ERROR_INVALID_ADDRESS);
+            return Err(NtVmError::MemoryNotAllocated);
         }
         let first = vm.allocs.get(&keys[0]).copied().unwrap();
         for k in keys {
@@ -1334,51 +1441,67 @@ pub unsafe fn virtual_free(addr: usize, size: usize, ty: u32) -> Result<(), u32>
         }
         vm.allocs.insert(addr, Alloc { size, ..first });
         vm.set_range(addr, end, MEM_RESERVE, 0);
-        return Ok(());
+        return Ok((addr, size));
     }
     if ty & MEM_RELEASE != 0 {
-        let Some((b, a)) = vm.alloc_containing(addr) else {
-            return Err(err::ERROR_INVALID_ADDRESS);
+        let start = addr & !(PAGE - 1);
+        let Some((b, a)) = vm.alloc_containing(start) else {
+            return Err(NtVmError::MemoryNotAllocated);
         };
         if a.kind != MEM_PRIVATE {
-            return Err(err::ERROR_INVALID_PARAMETER);
+            return Err(NtVmError::InvalidParameter);
         }
         if size == 0 {
-            if addr != b {
-                return Err(err::ERROR_INVALID_ADDRESS);
+            if start != b {
+                return Err(NtVmError::FreeVmNotAtBase);
             }
             libc::munmap(b as *mut c_void, a.size);
             vm.allocs.remove(&b);
             vm.remove_range(b, b + a.size);
             vm.clear_tracking_in(b, b + a.size);
-            return Ok(());
+            return Ok((b, a.size));
         }
         // mimalloc over-allocates with VirtualAlloc(MEM_RESERVE) and then trims
         // the unaligned head/tail with VirtualFree(ptr, trim_size, MEM_RELEASE)
         // before calling VirtualAlloc(aligned_ptr, seg_size, MEM_COMMIT).
-        // Split the allocation record so the remaining middle range stays valid!
-        let end = (addr + size + PAGE - 1) & !(PAGE - 1);
-        if addr < b || end > b + a.size {
-            return Err(err::ERROR_INVALID_PARAMETER);
+        // Split the allocation record on page boundaries so the remaining middle stays valid.
+        let Some(end) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
+            return Err(NtVmError::UnableToFreeVm);
+        };
+        if start < b || end > b + a.size {
+            return Err(NtVmError::UnableToFreeVm);
         }
-        libc::munmap(addr as *mut c_void, end - addr);
+        libc::munmap(start as *mut c_void, end - start);
         vm.allocs.remove(&b);
-        if addr > b {
-            vm.allocs.insert(b, Alloc { size: addr - b, ..a });
+        if start > b {
+            vm.allocs.insert(b, Alloc { size: start - b, ..a });
         }
         if end < b + a.size {
             vm.allocs.insert(end, Alloc { size: (b + a.size) - end, ..a });
         }
-        vm.remove_range(addr, end);
-        vm.clear_tracking_in(addr, end);
-        return Ok(());
+        vm.remove_range(start, end);
+        vm.clear_tracking_in(start, end);
+        return Ok((start, end - start));
     }
     if ty & MEM_DECOMMIT != 0 {
-        let Some((b, a)) = vm.alloc_containing(addr) else {
-            return Err(err::ERROR_INVALID_ADDRESS);
-        };
         let start = addr & !(PAGE - 1);
-        let end = if size == 0 { b + a.size } else { (addr + size + PAGE - 1) & !(PAGE - 1) };
+        let Some((b, a)) = vm.alloc_containing(start) else {
+            return Err(NtVmError::MemoryNotAllocated);
+        };
+        let end = if size == 0 {
+            if start != b {
+                return Err(NtVmError::FreeVmNotAtBase);
+            }
+            b + a.size
+        } else {
+            let Some(e) = addr.checked_add(size).and_then(|v| v.checked_add(PAGE - 1)).map(|v| v & !(PAGE - 1)) else {
+                return Err(NtVmError::UnableToFreeVm);
+            };
+            if e > b + a.size {
+                return Err(NtVmError::UnableToFreeVm);
+            }
+            e
+        };
         let mut touched_partial_hpages = [0usize; 2];
         let mut touched_partial_count = 0usize;
         if end > start {
@@ -1398,7 +1521,7 @@ pub unsafe fn virtual_free(addr: usize, size: usize, ty: u32) -> Result<(), u32>
                     0,
                 );
                 if p == libc::MAP_FAILED {
-                    return Err(err::ERROR_INVALID_PARAMETER);
+                    return Err(NtVmError::InvalidParameter);
                 }
                 if start < inner_start {
                     let _ = host_mprotect(start, inner_start - start, libc::PROT_READ | libc::PROT_WRITE);
@@ -1432,9 +1555,30 @@ pub unsafe fn virtual_free(addr: usize, size: usize, ty: u32) -> Result<(), u32>
             vm.restore_host_page_prot(hp);
             note_hpage_prot_change(hp, hp + HOST_PAGE);
         }
-        return Ok(());
+        let reported_size = if size == 0 { 0 } else { end - start };
+        return Ok((start, reported_size));
     }
-    Err(err::ERROR_INVALID_PARAMETER)
+    Err(NtVmError::InvalidParameter)
+}
+
+pub unsafe fn virtual_free(addr: usize, size: usize, ty: u32) -> Result<(), u32> {
+    virtual_free_detailed(addr, size, ty).map(|_| ()).map_err(NtVmError::to_win32)
+}
+
+pub(crate) unsafe fn nt_virtual_free(
+    proc_: HANDLE,
+    addr: usize,
+    size: usize,
+    ty: u32,
+) -> Result<(usize, usize), NtVmError> {
+    check_vm_process_handle(proc_)?;
+    let was_exec = query(addr).filter(|i| is_exec(i.protect)).map(|i| (i.base_address, i.region_size));
+    let (out_base, out_size) = virtual_free_detailed(addr, size, ty)?;
+    if let Some((b, s)) = was_exec {
+        let end = if out_size == 0 { b + s } else { out_base.saturating_add(out_size) };
+        note_code_region(out_base, end.max(out_base + PAGE));
+    }
+    Ok((out_base, out_size))
 }
 
 pub unsafe extern "win64" fn VirtualAlloc(addr: *mut c_void, size: usize, ty: u32, prot: u32) -> *mut c_void {
@@ -1620,7 +1764,11 @@ pub unsafe extern "win64" fn VirtualFree(addr: *mut c_void, size: usize, ty: u32
     }
 }
 
-pub unsafe extern "win64" fn VirtualFreeEx(_p: HANDLE, addr: *mut c_void, size: usize, ty: u32) -> BOOL {
+pub unsafe extern "win64" fn VirtualFreeEx(proc_: HANDLE, addr: *mut c_void, size: usize, ty: u32) -> BOOL {
+    if let Err(e) = check_vm_process_handle(proc_) {
+        crate::teb::set_last_error(e.to_win32());
+        return FALSE;
+    }
     VirtualFree(addr, size, ty)
 }
 
@@ -1656,19 +1804,24 @@ pub fn hpage_had_prot_change(hpage: usize) -> bool {
     RECENT_HPAGE_PROT[(aligned >> 14) & 511].load(std::sync::atomic::Ordering::Acquire) == aligned
 }
 
-pub unsafe extern "win64" fn VirtualProtect(addr: *mut c_void, size: usize, prot: u32, old: *mut u32) -> BOOL {
-    if old.is_null() || size == 0 {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+unsafe fn virtual_protect_detailed(
+    addr: *mut c_void,
+    size: usize,
+    prot: u32,
+    old: *mut u32,
+) -> Result<(usize, usize), NtVmError> {
+    if old.is_null() {
+        return Err(NtVmError::AccessViolation);
     }
-    if let Err(e) = validate_page_prot(prot) {
-        crate::teb::set_last_error(e);
-        return FALSE;
+    if size == 0 {
+        return Err(NtVmError::InvalidParameter);
+    }
+    if validate_page_prot(prot).is_err() {
+        return Err(NtVmError::InvalidPageProtection);
     }
     let start = addr as usize & !(PAGE - 1);
     let Some(last) = (addr as usize).checked_add(size - 1).filter(|&v| v <= usize::MAX - HOST_PAGE) else {
-        crate::teb::set_last_error(err::ERROR_INVALID_ADDRESS);
-        return FALSE;
+        return Err(NtVmError::InvalidParameter);
     };
     let end = (last & !(PAGE - 1)) + PAGE;
     let mut prev = query(start).map(|i| i.protect).unwrap_or(PAGE_READWRITE);
@@ -1686,8 +1839,7 @@ pub unsafe extern "win64" fn VirtualProtect(addr: *mut c_void, size: usize, prot
                 || !first.is_some_and(|s| s.end > start && s.state == MEM_COMMIT)
                 || vm.segs.range(start..end).any(|(_, s)| s.state != MEM_COMMIT)
             {
-                crate::teb::set_last_error(err::ERROR_INVALID_ADDRESS);
-                return FALSE;
+                return Err(NtVmError::NotCommitted);
             }
             prev = first.unwrap().prot;
         }
@@ -1731,14 +1883,38 @@ pub unsafe extern "win64" fn VirtualProtect(addr: *mut c_void, size: usize, prot
         rc
     };
     if mprotect_rc != 0 {
-        crate::teb::set_last_error(err::ERROR_INVALID_ADDRESS);
-        return FALSE;
+        return Err(NtVmError::ConflictingAddresses);
     }
     old.write_unaligned(if prev == 0 { PAGE_NOACCESS } else { prev });
     if is_exec(prot) || is_exec(prev) {
         note_code_region(start, end);
     }
-    TRUE
+    Ok((start, end - start))
+}
+
+pub(crate) unsafe fn nt_virtual_protect(
+    proc_: HANDLE,
+    addr: *mut c_void,
+    size: usize,
+    prot: u32,
+    old: *mut u32,
+) -> Result<(usize, usize), NtVmError> {
+    check_vm_process_handle(proc_)?;
+    virtual_protect_detailed(addr, size, prot, old)
+}
+
+pub unsafe extern "win64" fn VirtualProtect(addr: *mut c_void, size: usize, prot: u32, old: *mut u32) -> BOOL {
+    if old.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    match virtual_protect_detailed(addr, size, prot, old) {
+        Ok(_) => TRUE,
+        Err(e) => {
+            crate::teb::set_last_error(e.to_win32());
+            FALSE
+        }
+    }
 }
 
 /// Ensure the 16 KiB host page containing `addr` has at least `PROT_READ`
@@ -1755,7 +1931,11 @@ pub unsafe fn with_vm_lock<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-pub unsafe extern "win64" fn VirtualProtectEx(_p: HANDLE, addr: *mut c_void, size: usize, prot: u32, old: *mut u32) -> BOOL {
+pub unsafe extern "win64" fn VirtualProtectEx(proc_: HANDLE, addr: *mut c_void, size: usize, prot: u32, old: *mut u32) -> BOOL {
+    if let Err(e) = check_vm_process_handle(proc_) {
+        crate::teb::set_last_error(e.to_win32());
+        return FALSE;
+    }
     VirtualProtect(addr, size, prot, old)
 }
 
@@ -1916,13 +2096,17 @@ fn host_query(page: usize) -> Option<MemoryBasicInformation> {
 }
 
 pub unsafe extern "win64" fn VirtualQuery(addr: *const c_void, out: *mut MemoryBasicInformation, len: usize) -> usize {
+    if out.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if len < std::mem::size_of::<MemoryBasicInformation>() {
         crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
     match query(addr as usize) {
         Some(i) => {
-            *out = i;
+            std::ptr::write_unaligned(out, i);
             std::mem::size_of::<MemoryBasicInformation>()
         }
         None => {
@@ -1932,7 +2116,11 @@ pub unsafe extern "win64" fn VirtualQuery(addr: *const c_void, out: *mut MemoryB
     }
 }
 
-pub unsafe extern "win64" fn VirtualQueryEx(_p: HANDLE, addr: *const c_void, out: *mut MemoryBasicInformation, len: usize) -> usize {
+pub unsafe extern "win64" fn VirtualQueryEx(proc_: HANDLE, addr: *const c_void, out: *mut MemoryBasicInformation, len: usize) -> usize {
+    if let Err(e) = check_vm_process_handle(proc_) {
+        crate::teb::set_last_error(e.to_win32());
+        return 0;
+    }
     VirtualQuery(addr, out, len)
 }
 
@@ -3038,6 +3226,44 @@ mod tests {
             assert_eq!(crate::kernel32::threads::CloseHandle(prd), TRUE);
             assert_eq!(crate::kernel32::threads::CloseHandle(pwr), TRUE);
             assert_eq!(VirtualFree(buf, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn virtual_ex_validates_process_handle_and_decommit_bounds() {
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null_mut(), 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+
+            // VirtualProtectEx / VirtualQueryEx / VirtualFreeEx reject invalid process handles.
+            let mut old = 0u32;
+            assert_eq!(VirtualProtectEx(std::ptr::null_mut(), p, PAGE, PAGE_READONLY, &mut old), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(VirtualProtectEx(0xDEADusize as HANDLE, p, PAGE, PAGE_READONLY, &mut old), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+
+            let mut mbi = MemoryBasicInformation::default();
+            let mbi_sz = std::mem::size_of::<MemoryBasicInformation>();
+            assert_eq!(VirtualQueryEx(std::ptr::null_mut(), p, &mut mbi, mbi_sz), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(VirtualQuery(p, std::ptr::null_mut(), mbi_sz), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            // VirtualQuery writes safely to unaligned output buffer.
+            let mut raw = [0u8; std::mem::size_of::<MemoryBasicInformation>() + 1];
+            let unaligned = raw.as_mut_ptr().add(1) as *mut MemoryBasicInformation;
+            assert_eq!(VirtualQueryEx(crate::handles::CURRENT_PROCESS, p, unaligned, mbi_sz), mbi_sz);
+            let q = std::ptr::read_unaligned(unaligned);
+            assert_eq!(q.allocation_base, p as usize);
+            assert_eq!(q.state, MEM_COMMIT);
+
+            // MEM_DECOMMIT exceeding allocation size must fail without corrupting neighbors.
+            assert_eq!(VirtualFree(p, 0x20000, MEM_DECOMMIT), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_ADDRESS);
+
+            assert_eq!(VirtualFreeEx(std::ptr::null_mut(), p, 0, MEM_RELEASE), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(VirtualFreeEx(crate::handles::CURRENT_PROCESS, p, 0, MEM_RELEASE), TRUE);
         }
     }
 }

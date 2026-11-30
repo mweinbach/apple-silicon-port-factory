@@ -22,6 +22,7 @@ use crate::types::*;
 use super::com::*;
 use super::context::{D3d11Context, FrameStats, ImmediateExec};
 use super::resources::*;
+use super::sm5;
 use super::state::*;
 use super::types::*;
 
@@ -805,11 +806,49 @@ unsafe fn validate_dxbc(bytecode: *const c_void, len: usize, stage: &str) -> Res
     Ok(bytes.to_vec())
 }
 
+unsafe fn resolve_optional_linkage(linkage: *mut c_void) -> Result<Option<Arc<ClassLinkageInner>>, HRESULT> {
+    if linkage.is_null() {
+        return Ok(None);
+    }
+    class_linkage_from_ptr(linkage)
+        .map(Some)
+        .ok_or_else(|| d11_failed!(E_INVALIDARG, "CreateShader: invalid ID3D11ClassLinkage pointer {linkage:?}"))
+}
+
+fn parse_and_link_ifce(
+    bytes: &[u8],
+    linkage: &Option<Arc<ClassLinkageInner>>,
+    stage: &str,
+) -> Result<Option<sm5::IfceMetadata>, HRESULT> {
+    let ifce = match sm5::parse_ifce(bytes) {
+        Ok(i) => i,
+        Err(e) => {
+            return Err(d11_failed!(
+                E_INVALIDARG,
+                "Create{stage}Shader: malformed DXBC IFCE chunk: {e}"
+            ));
+        }
+    };
+    if let Some(ref meta) = ifce {
+        if meta.interface_slot_count > 0 && linkage.is_none() {
+            return Err(d11_failed!(
+                E_INVALIDARG,
+                "Create{stage}Shader: shader uses {} dynamic linkage interface slot(s) but pClassLinkage is NULL",
+                meta.interface_slot_count
+            ));
+        }
+        if let Some(ref cl) = linkage {
+            cl.register_ifce(meta);
+        }
+    }
+    Ok(ifce)
+}
+
 unsafe extern "win64" fn create_vertex_shader(
     this: PDev,
     bytecode: *const c_void,
     len: usize,
-    _linkage: *mut c_void,
+    linkage: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
@@ -817,11 +856,28 @@ unsafe extern "win64" fn create_vertex_shader(
         Ok(b) => b,
         Err(hr) => return hr,
     };
+    let class_linkage = match resolve_optional_linkage(linkage) {
+        Ok(l) => l,
+        Err(hr) => return hr,
+    };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Vertex") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
     let id = core.alloc_state_id();
-    let inner = Arc::new(ShaderBlob { device: core, id, bytecode: bytes, hash });
+    let inner = Arc::new(ShaderBlob {
+        device: core,
+        id,
+        bytecode: bytes,
+        hash,
+        stream_output: None,
+        class_linkage,
+        ifce,
+        gs_meta: sm5::GsMetadata::default(),
+    });
     std::ptr::write_unaligned(out, Obj::new(D3d11VertexShader { inner }) as *mut c_void);
     S_OK
 }
@@ -830,7 +886,7 @@ unsafe extern "win64" fn create_pixel_shader(
     this: PDev,
     bytecode: *const c_void,
     len: usize,
-    _linkage: *mut c_void,
+    linkage: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
@@ -838,11 +894,28 @@ unsafe extern "win64" fn create_pixel_shader(
         Ok(b) => b,
         Err(hr) => return hr,
     };
+    let class_linkage = match resolve_optional_linkage(linkage) {
+        Ok(l) => l,
+        Err(hr) => return hr,
+    };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Pixel") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
     let id = core.alloc_state_id();
-    let inner = Arc::new(ShaderBlob { device: core, id, bytecode: bytes, hash });
+    let inner = Arc::new(ShaderBlob {
+        device: core,
+        id,
+        bytecode: bytes,
+        hash,
+        stream_output: None,
+        class_linkage,
+        ifce,
+        gs_meta: sm5::GsMetadata::default(),
+    });
     std::ptr::write_unaligned(out, Obj::new(D3d11PixelShader { inner }) as *mut c_void);
     S_OK
 }
@@ -851,7 +924,7 @@ unsafe extern "win64" fn create_compute_shader(
     this: PDev,
     bytecode: *const c_void,
     len: usize,
-    _linkage: *mut c_void,
+    linkage: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
@@ -859,8 +932,21 @@ unsafe extern "win64" fn create_compute_shader(
         Ok(b) => b,
         Err(hr) => return hr,
     };
+    let class_linkage = match resolve_optional_linkage(linkage) {
+        Ok(l) => l,
+        Err(hr) => return hr,
+    };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Compute") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
-    let inner = Arc::new(ComputeShaderInner::new(Obj::get(this).core.clone(), bytes));
+    let inner = Arc::new(ComputeShaderInner::new(
+        Obj::get(this).core.clone(),
+        bytes,
+        class_linkage,
+        ifce,
+    ));
     std::ptr::write_unaligned(out, Obj::new(D3d11ComputeShader { inner }) as *mut c_void);
     S_OK
 }
@@ -869,7 +955,7 @@ unsafe extern "win64" fn create_geometry_shader(
     this: PDev,
     bytecode: *const c_void,
     len: usize,
-    _linkage: *mut c_void,
+    linkage: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
@@ -877,29 +963,383 @@ unsafe extern "win64" fn create_geometry_shader(
         Ok(b) => b,
         Err(hr) => return hr,
     };
+    let class_linkage = match resolve_optional_linkage(linkage) {
+        Ok(l) => l,
+        Err(hr) => return hr,
+    };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Geometry") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
+    let gs_meta = sm5::parse_gs_metadata(&bytes);
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
     let id = core.alloc_state_id();
-    let inner = Arc::new(ShaderBlob { device: core, id, bytecode: bytes, hash });
+    let inner = Arc::new(ShaderBlob {
+        device: core,
+        id,
+        bytecode: bytes,
+        hash,
+        stream_output: None,
+        class_linkage,
+        ifce,
+        gs_meta,
+    });
     std::ptr::write_unaligned(out, Obj::new(D3d11GeometryShader { inner }) as *mut c_void);
     S_OK
 }
 
 unsafe extern "win64" fn create_geometry_shader_so(
-    _this: PDev, _bc: *const c_void, _len: usize, _so: *const c_void, _n: u32, _strides: *const u32,
-    _n_strides: u32, _rast_stream: u32, _linkage: *mut c_void, out: *mut *mut c_void,
+    this: PDev,
+    bytecode: *const c_void,
+    len: usize,
+    so_decl: *const D3D11_SO_DECLARATION_ENTRY,
+    num_entries: u32,
+    buffer_strides: *const u32,
+    num_strides: u32,
+    rasterized_stream: u32,
+    linkage: *mut c_void,
+    out: *mut *mut c_void,
 ) -> HRESULT {
-    if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
-    stub!("ID3D11Device::CreateGeometryShaderWithStreamOutput -> E_NOTIMPL");
-    E_NOTIMPL
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
+    }
+    let bytes = match validate_dxbc(bytecode, len, "GeometryWithStreamOutput") {
+        Ok(b) => b,
+        Err(hr) => return hr,
+    };
+    let container = match dxil_metal::dxbc::Container::parse(&bytes) {
+        Ok(c) => c,
+        Err(e) => {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: malformed DXBC container: {e}"
+            );
+        }
+    };
+    let is_passthrough = match container.program() {
+        Some(prog) => match prog.kind {
+            dxil_metal::dxbc::ProgramKind::Geometry => false,
+            dxil_metal::dxbc::ProgramKind::Vertex | dxil_metal::dxbc::ProgramKind::Domain => true,
+            other => {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: unsupported shader stage {other:?}"
+                );
+            }
+        },
+        None => {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: DXBC container missing SHEX/SHDR/DXIL shader program"
+            );
+        }
+    };
+    let class_linkage = match resolve_optional_linkage(linkage) {
+        Ok(l) => l,
+        Err(hr) => return hr,
+    };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "GeometryWithStreamOutput") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
+    let osgn = match sm5::parse_output_signature(&bytes) {
+        Ok(s) => s,
+        Err(e) => {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: invalid output signature (OSGN/OSG5): {e}"
+            );
+        }
+    };
+    let core = Obj::get(this).core.clone();
+
+    if rasterized_stream != D3D11_SO_NO_RASTERIZED_STREAM && rasterized_stream >= D3D11_SO_STREAM_COUNT {
+        return d11_failed!(
+            E_INVALIDARG,
+            "CreateGeometryShaderWithStreamOutput: invalid RasterizedStream {rasterized_stream}"
+        );
+    }
+    if core.feature_level < D3D_FEATURE_LEVEL_11_0
+        && rasterized_stream != 0
+        && rasterized_stream != D3D11_SO_NO_RASTERIZED_STREAM
+    {
+        return d11_failed!(
+            E_INVALIDARG,
+            "CreateGeometryShaderWithStreamOutput: RasterizedStream {rasterized_stream} invalid for FL {:#x}",
+            core.feature_level
+        );
+    }
+    if num_entries > D3D11_SO_STREAM_COUNT * D3D11_SO_OUTPUT_COMPONENT_COUNT {
+        return d11_failed!(
+            E_INVALIDARG,
+            "CreateGeometryShaderWithStreamOutput: NumEntries {num_entries} exceeds limit"
+        );
+    }
+    if (so_decl.is_null() && num_entries > 0) || (!so_decl.is_null() && num_entries == 0) {
+        return d11_failed!(
+            E_INVALIDARG,
+            "CreateGeometryShaderWithStreamOutput: mismatched pSODeclaration ({so_decl:?}) and NumEntries ({num_entries})"
+        );
+    }
+    if so_decl.is_null() && is_passthrough {
+        return d11_failed!(
+            E_INVALIDARG,
+            "CreateGeometryShaderWithStreamOutput: pass-through VS/DS requires pSODeclaration"
+        );
+    }
+    if num_strides > D3D11_SO_BUFFER_SLOT_COUNT as u32 || (buffer_strides.is_null() && num_strides > 0) {
+        return d11_failed!(
+            E_INVALIDARG,
+            "CreateGeometryShaderWithStreamOutput: invalid pBufferStrides ({buffer_strides:?}) / NumStrides ({num_strides})"
+        );
+    }
+    let mut provided_strides = [0u32; D3D11_SO_BUFFER_SLOT_COUNT];
+    for i in 0..num_strides as usize {
+        let s = std::ptr::read_unaligned(buffer_strides.add(i));
+        if s > D3D11_SO_BUFFER_MAX_STRIDE_IN_BYTES || (s % 4) != 0 {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: invalid buffer stride[{i}] = {s}"
+            );
+        }
+        provided_strides[i] = s;
+    }
+
+    let mut entries: Vec<StreamOutputEntry> = Vec::with_capacity(num_entries as usize);
+    let mut slot_cursor = [0u32; D3D11_SO_BUFFER_SLOT_COUNT];
+    let mut slot_elements = [0u32; D3D11_SO_BUFFER_SLOT_COUNT];
+    let mut slot_gaps = [0u32; D3D11_SO_BUFFER_SLOT_COUNT];
+    let mut slot_owner: [Option<u32>; D3D11_SO_BUFFER_SLOT_COUNT] = [None; D3D11_SO_BUFFER_SLOT_COUNT];
+    let mut stream_components = [0u32; D3D11_SO_STREAM_COUNT as usize];
+
+    for i in 0..num_entries as usize {
+        let e = std::ptr::read_unaligned(so_decl.add(i));
+        if e.Stream >= D3D11_SO_STREAM_COUNT {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: entry[{i}] invalid Stream {}",
+                e.Stream
+            );
+        }
+        if e.Stream != 0 && core.feature_level < D3D_FEATURE_LEVEL_11_0 {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: entry[{i}] Stream {} requires FL 11+",
+                e.Stream
+            );
+        }
+        if (e.OutputSlot as usize) >= D3D11_SO_BUFFER_SLOT_COUNT {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: entry[{i}] invalid OutputSlot {}",
+                e.OutputSlot
+            );
+        }
+        let slot = e.OutputSlot as usize;
+        if let Some(owner) = slot_owner[slot] {
+            if owner != e.Stream {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: OutputSlot {slot} shared between streams {owner} and {}",
+                    e.Stream
+                );
+            }
+        } else {
+            slot_owner[slot] = Some(e.Stream);
+        }
+
+        let (semantic_name, output_register) = if e.SemanticName.is_null() {
+            if e.SemanticIndex != 0
+                || e.StartComponent != 0
+                || e.ComponentCount == 0
+                || e.ComponentCount > 4
+            {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: entry[{i}] invalid gap (idx={}, start={}, count={})",
+                    e.SemanticIndex,
+                    e.StartComponent,
+                    e.ComponentCount
+                );
+            }
+            slot_gaps[slot] += 1;
+            (None, u32::MAX)
+        } else {
+            let sem = String::from_utf8_lossy(crate::strings::cstr_slice(e.SemanticName)).into_owned();
+            if sem.is_empty() {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: entry[{i}] empty SemanticName"
+                );
+            }
+            if e.ComponentCount == 0
+                || e.ComponentCount > 4
+                || e.StartComponent > 3
+                || (e.StartComponent as u16) + (e.ComponentCount as u16) > 4
+            {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: entry[{i}] invalid component range {}..+{}",
+                    e.StartComponent,
+                    e.ComponentCount
+                );
+            }
+            // Validate semantic, stream, and component mask against the shader's DXBC OSGN/OSG5 output signature.
+            let Some(sig_elem) = osgn.iter().find(|s| {
+                s.stream == e.Stream
+                    && s.semantic_index == e.SemanticIndex
+                    && s.semantic_name.eq_ignore_ascii_case(&sem)
+            }) else {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: entry[{i}] semantic {sem}{} (stream {}) not found in shader output signature",
+                    e.SemanticIndex,
+                    e.Stream
+                );
+            };
+            if sig_elem.register == u32::MAX || sig_elem.register >= 64 {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: entry[{i}] semantic {sem}{} has non-streamable register {:#x}",
+                    e.SemanticIndex,
+                    sig_elem.register
+                );
+            }
+            let req_mask: u8 = (((1u16 << e.ComponentCount) - 1) << e.StartComponent) as u8;
+            if (sig_elem.mask & req_mask) != req_mask {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: entry[{i}] semantic {sem}{} requested mask {req_mask:#x} exceeds shader output mask {:#x}",
+                    e.SemanticIndex,
+                    sig_elem.mask
+                );
+            }
+            // Reject overlapping semantic component ranges within the same stream.
+            for prev in &entries {
+                if prev.stream == e.Stream
+                    && prev.semantic_index == e.SemanticIndex
+                    && prev
+                        .semantic_name
+                        .as_deref()
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&sem))
+                {
+                    let a0 = prev.start_component;
+                    let a1 = prev.start_component + prev.component_count;
+                    let b0 = e.StartComponent;
+                    let b1 = e.StartComponent + e.ComponentCount;
+                    if a0 < b1 && b0 < a1 {
+                        return d11_failed!(
+                            E_INVALIDARG,
+                            "CreateGeometryShaderWithStreamOutput: overlapping SO entries for {sem}{}",
+                            e.SemanticIndex
+                        );
+                    }
+                }
+            }
+            (Some(sem), sig_elem.register)
+        };
+
+        let byte_offset = slot_cursor[slot];
+        slot_cursor[slot] = slot_cursor[slot].saturating_add(4 * e.ComponentCount as u32);
+        slot_elements[slot] += 1;
+        stream_components[e.Stream as usize] =
+            stream_components[e.Stream as usize].saturating_add(e.ComponentCount as u32);
+        entries.push(StreamOutputEntry {
+            stream: e.Stream,
+            semantic_name,
+            semantic_index: e.SemanticIndex,
+            start_component: e.StartComponent,
+            component_count: e.ComponentCount,
+            output_slot: e.OutputSlot,
+            byte_offset,
+            output_register,
+        });
+    }
+
+    for (s, &comps) in stream_components.iter().enumerate() {
+        if comps > D3D11_SO_OUTPUT_COMPONENT_COUNT {
+            return d11_failed!(
+                E_INVALIDARG,
+                "CreateGeometryShaderWithStreamOutput: stream {s} component count {comps} exceeds {D3D11_SO_OUTPUT_COMPONENT_COUNT}"
+            );
+        }
+    }
+
+    let mut effective_strides = [0u32; D3D11_SO_BUFFER_SLOT_COUNT];
+    for slot in 0..D3D11_SO_BUFFER_SLOT_COUNT {
+        if slot_elements[slot] > 0 {
+            if slot_elements[slot] == slot_gaps[slot] {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: output slot {slot} contains only gaps"
+                );
+            }
+            if slot_cursor[slot] > D3D11_SO_BUFFER_MAX_STRIDE_IN_BYTES {
+                return d11_failed!(
+                    E_INVALIDARG,
+                    "CreateGeometryShaderWithStreamOutput: output slot {slot} computed stride {} exceeds max",
+                    slot_cursor[slot]
+                );
+            }
+            if num_strides > 0 {
+                if (num_strides as usize) <= slot {
+                    return d11_failed!(
+                        E_INVALIDARG,
+                        "CreateGeometryShaderWithStreamOutput: pBufferStrides missing stride for slot {slot}"
+                    );
+                }
+                if provided_strides[slot] < slot_cursor[slot] {
+                    return d11_failed!(
+                        E_INVALIDARG,
+                        "CreateGeometryShaderWithStreamOutput: stride[{slot}]={} < required {}",
+                        provided_strides[slot],
+                        slot_cursor[slot]
+                    );
+                }
+                effective_strides[slot] = provided_strides[slot];
+            } else {
+                effective_strides[slot] = slot_cursor[slot];
+            }
+        } else if (slot as u32) < num_strides {
+            effective_strides[slot] = provided_strides[slot];
+        }
+    }
+
+    if out.is_null() {
+        return S_FALSE;
+    }
+
+    let layout = StreamOutputLayout {
+        entries,
+        buffer_strides: effective_strides,
+        rasterized_stream,
+        rasterization_disabled: rasterized_stream == D3D11_SO_NO_RASTERIZED_STREAM,
+        is_passthrough,
+    };
+    let gs_meta = if is_passthrough { sm5::GsMetadata::default() } else { sm5::parse_gs_metadata(&bytes) };
+    let hash = dxil_metal::hash::hash128(&bytes);
+    let id = core.alloc_state_id();
+    let inner = Arc::new(ShaderBlob {
+        device: core,
+        id,
+        bytecode: bytes,
+        hash,
+        stream_output: Some(layout),
+        class_linkage,
+        ifce,
+        gs_meta,
+    });
+    std::ptr::write_unaligned(out, Obj::new(D3d11GeometryShader { inner }) as *mut c_void);
+    S_OK
 }
 
 unsafe extern "win64" fn create_hull_shader(
     this: PDev,
     bytecode: *const c_void,
     len: usize,
-    _linkage: *mut c_void,
+    linkage: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
@@ -907,11 +1347,28 @@ unsafe extern "win64" fn create_hull_shader(
         Ok(b) => b,
         Err(hr) => return hr,
     };
+    let class_linkage = match resolve_optional_linkage(linkage) {
+        Ok(l) => l,
+        Err(hr) => return hr,
+    };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Hull") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
     let id = core.alloc_state_id();
-    let inner = Arc::new(ShaderBlob { device: core, id, bytecode: bytes, hash });
+    let inner = Arc::new(ShaderBlob {
+        device: core,
+        id,
+        bytecode: bytes,
+        hash,
+        stream_output: None,
+        class_linkage,
+        ifce,
+        gs_meta: sm5::GsMetadata::default(),
+    });
     std::ptr::write_unaligned(out, Obj::new(D3d11HullShader { inner }) as *mut c_void);
     S_OK
 }
@@ -920,7 +1377,7 @@ unsafe extern "win64" fn create_domain_shader(
     this: PDev,
     bytecode: *const c_void,
     len: usize,
-    _linkage: *mut c_void,
+    linkage: *mut c_void,
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() { std::ptr::write_unaligned(out, std::ptr::null_mut()); }
@@ -928,21 +1385,43 @@ unsafe extern "win64" fn create_domain_shader(
         Ok(b) => b,
         Err(hr) => return hr,
     };
+    let class_linkage = match resolve_optional_linkage(linkage) {
+        Ok(l) => l,
+        Err(hr) => return hr,
+    };
+    let ifce = match parse_and_link_ifce(&bytes, &class_linkage, "Domain") {
+        Ok(i) => i,
+        Err(hr) => return hr,
+    };
     if out.is_null() { return S_FALSE; }
     let hash = dxil_metal::hash::hash128(&bytes);
     let core = Obj::get(this).core.clone();
     let id = core.alloc_state_id();
-    let inner = Arc::new(ShaderBlob { device: core, id, bytecode: bytes, hash });
+    let inner = Arc::new(ShaderBlob {
+        device: core,
+        id,
+        bytecode: bytes,
+        hash,
+        stream_output: None,
+        class_linkage,
+        ifce,
+        gs_meta: sm5::GsMetadata::default(),
+    });
     std::ptr::write_unaligned(out, Obj::new(D3d11DomainShader { inner }) as *mut c_void);
     S_OK
 }
 
-unsafe extern "win64" fn create_class_linkage(_this: PDev, out: *mut *mut c_void) -> HRESULT {
+unsafe extern "win64" fn create_class_linkage(this: PDev, out: *mut *mut c_void) -> HRESULT {
     if !out.is_null() {
         std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
-    stub!("ID3D11Device::CreateClassLinkage -> E_NOTIMPL");
-    E_NOTIMPL
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let core = Obj::get(this).core.clone();
+    let inner = Arc::new(ClassLinkageInner::new(core));
+    std::ptr::write_unaligned(out, Obj::new(D3d11ClassLinkage { inner }) as *mut c_void);
+    S_OK
 }
 
 unsafe extern "win64" fn create_blend_state(
@@ -1100,6 +1579,14 @@ unsafe fn create_query_inner(
         return d11_failed!(E_INVALIDARG, "CreateQuery: null desc");
     }
     let d = std::ptr::read_unaligned(desc);
+    if d.Query > query_kind::SO_OVERFLOW_PREDICATE_STREAM3 {
+        return d11_failed!(E_INVALIDARG, "CreateQuery: invalid query type {}", d.Query);
+    }
+    if is_predicate
+        && !matches!(d.Query, query_kind::OCCLUSION_PREDICATE | query_kind::SO_OVERFLOW_PREDICATE)
+    {
+        return d11_failed!(E_INVALIDARG, "CreatePredicate: unsupported predicate query type {}", d.Query);
+    }
     if out.is_null() { return S_FALSE; }
     let (heap, slot, readback) = match d.Query {
         query_kind::TIMESTAMP => {
@@ -1134,6 +1621,11 @@ unsafe fn create_query_inner(
             slot,
             readback,
             pipeline_stats: D3D11_QUERY_DATA_PIPELINE_STATISTICS::default(),
+            pending_indirect_stats: Vec::new(),
+            pending_ps_vis: Vec::new(),
+            ps_vis_readback: None,
+            so_stats: D3D11_QUERY_DATA_SO_STATISTICS::default(),
+            so_overflow: false,
         }),
     });
     std::ptr::write_unaligned(out, Obj::new(D3d11Query { inner }) as *mut c_void);
@@ -1187,11 +1679,23 @@ unsafe extern "win64" fn create_counter(
 }
 
 unsafe extern "win64" fn create_deferred_context(this: PDev, flags: u32, out: *mut *mut c_void) -> HRESULT {
-    if out.is_null() {
-        return E_INVALIDARG;
+    if !out.is_null() {
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
-    std::ptr::write_unaligned(out, std::ptr::null_mut());
-    let ctx = D3d11Context::new_deferred(Obj::get(this).core.clone(), flags);
+    let core = &Obj::get(this).core;
+    if (core.creation_flags & create_device_flag::SINGLETHREADED) != 0 {
+        return d11_failed!(
+            DXGI_ERROR_INVALID_CALL,
+            "ID3D11Device::CreateDeferredContext on SINGLETHREADED device"
+        );
+    }
+    if flags != 0 {
+        return d11_failed!(E_INVALIDARG, "ID3D11Device::CreateDeferredContext(flags={flags:#x}): must be 0");
+    }
+    if out.is_null() {
+        return S_FALSE;
+    }
+    let ctx = D3d11Context::new_deferred(core.clone(), flags);
     std::ptr::write_unaligned(out, ctx as *mut c_void);
     S_OK
 }

@@ -44,6 +44,8 @@ const DIERR_INVALIDPARAM: HRESULT = 0x8007_0057u32 as i32; // E_INVALIDARG
 const DIERR_OBJECTNOTFOUND: HRESULT = 0x8007_0002u32 as i32; // ERROR_FILE_NOT_FOUND
 const DIERR_NOTACQUIRED: HRESULT = 0x8007_000Cu32 as i32; // ERROR_INVALID_ACCESS
 const DIERR_INPUTLOST: HRESULT = 0x8007_001Eu32 as i32; // ERROR_READ_FAULT
+const DIERR_ACQUIRED: HRESULT = 0x8007_00AAu32 as i32; // ERROR_BUSY
+const DIERR_NOTBUFFERED: HRESULT = 0x8004_0207u32 as i32;
 const DIERR_BETADIRECTINPUTVERSION: HRESULT = 0x8007_0481u32 as i32;
 const DIERR_OLDDIRECTINPUTVERSION: HRESULT = 0x8007_047Eu32 as i32;
 
@@ -69,6 +71,7 @@ const DISCL_EXCLUSIVE: u32 = 0x0000_0001;
 const DISCL_NONEXCLUSIVE: u32 = 0x0000_0002;
 const DISCL_FOREGROUND: u32 = 0x0000_0004;
 const DISCL_BACKGROUND: u32 = 0x0000_0008;
+const DISCL_NOWINKEY: u32 = 0x0000_0010;
 
 // Object type flags (DIDFT_*)
 const DIDFT_ALL: u32 = 0x0000_0000;
@@ -77,13 +80,26 @@ const DIDFT_AXIS: u32 = 0x0000_0003;
 const DIDFT_PSHBUTTON: u32 = 0x0000_0004;
 const DIDFT_BUTTON: u32 = 0x0000_000C;
 const DIDFT_POV: u32 = 0x0000_0010;
+const DIDFT_COLLECTION: u32 = 0x0000_0040;
+const DIDFT_NODATA: u32 = 0x0000_0080;
 const DIDFT_ANYINSTANCE: u32 = 0x00FF_FF00;
+const DIDFT_FFACTUATOR: u32 = 0x0100_0000;
+const DIDFT_FFEFFECTTRIGGER: u32 = 0x0200_0000;
+const DIDFT_OPTIONAL: u32 = 0x8000_0000;
 const DIDOI_ASPECTPOSITION: u32 = 0x0000_0100;
+
+// Data format flags (DIDF_*)
+const DIDF_ABSAXIS: u32 = 0x0000_0001;
+const DIDF_RELAXIS: u32 = 0x0000_0002;
 
 // Property how flags (DIPH_*)
 const DIPH_DEVICE: u32 = 0;
 const DIPH_BYOFFSET: u32 = 1;
 const DIPH_BYID: u32 = 2;
+const DIPH_BYUSAGE: u32 = 3;
+
+const DIPROPRANGE_NOMIN: i32 = i32::MIN;
+const DIPROPRANGE_NOMAX: i32 = i32::MAX;
 
 // Property IDs (MAKEDIPROP(n), dinput.h)
 const DIPROP_BUFFERSIZE: usize = 1;
@@ -791,118 +807,112 @@ fn standard_joystate_mappings(num_buttons: u8) -> Vec<MappedObj> {
     m
 }
 
-unsafe fn parse_data_format(df: &DIDATAFORMAT) -> Result<Vec<MappedObj>, HRESULT> {
-    if df.rgodf.is_null() || df.dw_num_objs == 0 {
+/// Validate and compile a custom or standard `DIDATAFORMAT` against native device objects.
+/// Based on Wine 11.23 dlls/dinput/device.c `match_device_object` / `dinput_device_init_user_format` (LGPL-2.1-or-later).
+unsafe fn parse_data_format(df: &DIDATAFORMAT) -> Result<(Vec<MappedObj>, Vec<u32>), HRESULT> {
+    if df.dw_data_size == 0 || (df.dw_data_size & 3) != 0 {
+        return Err(DIERR_INVALIDPARAM);
+    }
+    if df.dw_flags != DIDF_ABSAXIS && df.dw_flags != DIDF_RELAXIS {
+        return Err(DIERR_INVALIDPARAM);
+    }
+    if df.dw_num_objs == 0 {
+        if !df.rgodf.is_null() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         return match df.dw_data_size {
-            80 => Ok(standard_joystate_mappings(32)),
-            272 => Ok(standard_joystate_mappings(128)),
+            80 => Ok((standard_joystate_mappings(32), Vec::new())),
+            272 => Ok((standard_joystate_mappings(128), Vec::new())),
             _ => Err(DIERR_INVALIDPARAM),
         };
     }
+    if df.rgodf.is_null() {
+        return Err(DIERR_INVALIDPARAM);
+    }
+    let natives = native_objects();
+    let mut matched_native = vec![false; natives.len()];
+    let mut occupied = vec![false; df.dw_data_size as usize];
     let mut out = Vec::with_capacity(df.dw_num_objs as usize);
-    let mut next_slider = 0u8;
-    let mut next_pov = 0u8;
-    let mut next_btn = 0u8;
-    let mut next_any_axis = 0u8;
+    let mut optional_pov_offsets = Vec::new();
     for i in 0..df.dw_num_objs as usize {
         let obj = df.rgodf.add(i).read_unaligned();
+        let req_type = obj.dw_type & 0xFF;
+        let req_inst = (obj.dw_type >> 8) & 0xFFFF;
         let any_inst = (obj.dw_type & DIDFT_ANYINSTANCE) == DIDFT_ANYINSTANCE;
-        let inst = ((obj.dw_type >> 8) & 0xFFFF) as u8;
+        let optional = (obj.dw_type & DIDFT_OPTIONAL) != 0;
         let g = if obj.pguid.is_null() { None } else { Some(obj.pguid.read_unaligned()) };
-        let kind = match g {
-            Some(x) if x == GUID_XAXIS => Some(ObjKind::Axis(AxisId::X)),
-            Some(x) if x == GUID_YAXIS => Some(ObjKind::Axis(AxisId::Y)),
-            Some(x) if x == GUID_ZAXIS => Some(ObjKind::Axis(AxisId::Z)),
-            Some(x) if x == GUID_RXAXIS => Some(ObjKind::Axis(AxisId::Rx)),
-            Some(x) if x == GUID_RYAXIS => Some(ObjKind::Axis(AxisId::Ry)),
-            Some(x) if x == GUID_RZAXIS => Some(ObjKind::Axis(AxisId::Rz)),
-            Some(x) if x == GUID_SLIDER => {
-                let s = if any_inst {
-                    let cur = next_slider;
-                    next_slider = next_slider.saturating_add(1);
-                    cur
-                } else {
-                    inst
-                };
-                match s {
-                    0 => Some(ObjKind::Axis(AxisId::Slider0)),
-                    1 => Some(ObjKind::Axis(AxisId::Slider1)),
-                    _ => None,
+        let is_pov_req = (req_type & DIDFT_POV) != 0 || g == Some(GUID_POV);
+        let is_axis_req = (req_type & DIDFT_AXIS) != 0
+            || matches!(
+                g,
+                Some(x)
+                    if x == GUID_XAXIS
+                        || x == GUID_YAXIS
+                        || x == GUID_ZAXIS
+                        || x == GUID_RXAXIS
+                        || x == GUID_RYAXIS
+                        || x == GUID_RZAXIS
+                        || x == GUID_SLIDER
+            );
+        let found_idx = natives.iter().enumerate().position(|(idx, n)| {
+            if matched_native[idx] {
+                return false;
+            }
+            if let Some(want_g) = g {
+                if n.guid != want_g {
+                    return false;
                 }
             }
-            Some(x) if x == GUID_POV => {
-                let p = if any_inst {
-                    let cur = next_pov;
-                    next_pov = next_pov.saturating_add(1);
-                    cur
-                } else {
-                    inst
-                };
-                Some(ObjKind::Pov(p))
+            if req_type != 0 && (n.dw_type & req_type) == 0 {
+                return false;
             }
-            Some(x) if x == GUID_BUTTON => {
-                let b = if any_inst {
-                    let cur = next_btn;
-                    next_btn = next_btn.saturating_add(1);
-                    cur
-                } else {
-                    inst
-                };
-                Some(ObjKind::Button(b))
+            if !any_inst && ((n.dw_type >> 8) & 0xFFFF) != req_inst {
+                return false;
             }
-            _ => {
-                if obj.dw_type & DIDFT_POV != 0 {
-                    let p = if any_inst {
-                        let cur = next_pov;
-                        next_pov = next_pov.saturating_add(1);
-                        cur
-                    } else {
-                        inst
-                    };
-                    Some(ObjKind::Pov(p))
-                } else if obj.dw_type & DIDFT_BUTTON != 0 {
-                    let b = if any_inst {
-                        let cur = next_btn;
-                        next_btn = next_btn.saturating_add(1);
-                        cur
-                    } else {
-                        inst
-                    };
-                    Some(ObjKind::Button(b))
-                } else if obj.dw_type & DIDFT_AXIS != 0 {
-                    let a = if any_inst {
-                        let cur = next_any_axis;
-                        next_any_axis = next_any_axis.saturating_add(1);
-                        cur
-                    } else {
-                        inst
-                    };
-                    match a {
-                        0 => Some(ObjKind::Axis(AxisId::X)),
-                        1 => Some(ObjKind::Axis(AxisId::Y)),
-                        2 => Some(ObjKind::Axis(AxisId::Z)),
-                        3 => Some(ObjKind::Axis(AxisId::Rx)),
-                        4 => Some(ObjKind::Axis(AxisId::Ry)),
-                        5 => Some(ObjKind::Axis(AxisId::Slider0)),
-                        6 => Some(ObjKind::Axis(AxisId::Slider1)),
-                        _ => None,
-                    }
-                } else {
-                    None
+            true
+        });
+
+        let need_bytes: u32 = match found_idx {
+            Some(idx) => match natives[idx].kind {
+                ObjKind::Axis(_) | ObjKind::Pov(_) => 4,
+                ObjKind::Button(_) => 1,
+            },
+            None => {
+                if !optional {
+                    return Err(DIERR_INVALIDPARAM);
                 }
+                if is_axis_req || is_pov_req { 4 } else { 1 }
             }
         };
-        if let Some(kind) = kind {
-            let need_bytes = match kind {
-                ObjKind::Axis(_) | ObjKind::Pov(_) => 4u32,
-                ObjKind::Button(_) => 1u32,
-            };
-            if obj.dw_ofs.checked_add(need_bytes).is_some_and(|end| end <= df.dw_data_size) {
-                out.push(MappedObj { kind, ofs: obj.dw_ofs });
+        if need_bytes == 4 && (obj.dw_ofs & 3) != 0 {
+            return Err(DIERR_INVALIDPARAM);
+        }
+        let Some(end_ofs) = obj.dw_ofs.checked_add(need_bytes) else {
+            return Err(DIERR_INVALIDPARAM);
+        };
+        if end_ofs > df.dw_data_size {
+            return Err(DIERR_INVALIDPARAM);
+        }
+        for slot in &mut occupied[obj.dw_ofs as usize..end_ofs as usize] {
+            if *slot {
+                return Err(DIERR_INVALIDPARAM);
+            }
+            *slot = true;
+        }
+
+        match found_idx {
+            Some(idx) => {
+                matched_native[idx] = true;
+                out.push(MappedObj { kind: natives[idx].kind, ofs: obj.dw_ofs });
+            }
+            None => {
+                if is_pov_req {
+                    optional_pov_offsets.push(obj.dw_ofs);
+                }
             }
         }
     }
-    Ok(out)
+    Ok((out, optional_pov_offsets))
 }
 
 // ---------------------------------------------------------------------------
@@ -926,9 +936,11 @@ struct DeviceState {
     app_data: HashMap<u32, usize>,
     data_size: u32,
     mappings: Vec<MappedObj>,
+    optional_pov_offsets: Vec<u32>,
     last_pad: Option<Gamepad>,
     seq: u32,
     events: VecDeque<DIDEVICEOBJECTDATA>,
+    overflow: bool,
 }
 
 impl DeviceState {
@@ -950,22 +962,50 @@ impl DeviceState {
             app_data: HashMap::new(),
             data_size: 0,
             mappings: Vec::new(),
+            optional_pov_offsets: Vec::new(),
             last_pad: None,
             seq: 1,
             events: VecDeque::new(),
+            overflow: false,
         }
     }
 
-    fn resolve_axis_indices(&self, dw_obj: u32, dw_how: u32) -> Option<Vec<usize>> {
+    fn resolve_object(&self, dw_obj: u32, dw_how: u32) -> Result<NativeObjDesc, HRESULT> {
+        let objs = native_objects();
+        let found = match dw_how {
+            DIPH_BYID => objs.iter().find(|o| o.dw_type == dw_obj).copied(),
+            DIPH_BYOFFSET => {
+                if let Some(m) = self.mappings.iter().find(|m| m.ofs == dw_obj) {
+                    objs.iter().find(|o| o.kind == m.kind).copied()
+                } else {
+                    objs.iter().find(|o| o.default_ofs == dw_obj).copied()
+                }
+            }
+            DIPH_BYUSAGE => {
+                let usage_page = (dw_obj >> 16) as u16;
+                let usage = (dw_obj & 0xFFFF) as u16;
+                objs.iter().find(|o| o.usage_page == usage_page && o.usage == usage).copied()
+            }
+            _ => return Err(DIERR_INVALIDPARAM),
+        };
+        found.ok_or(DIERR_OBJECTNOTFOUND)
+    }
+
+    fn resolve_axis_indices(&self, dw_obj: u32, dw_how: u32) -> Result<Vec<usize>, HRESULT> {
         match dw_how {
-            DIPH_DEVICE => Some((0..NUM_AXES).collect()),
+            DIPH_DEVICE => {
+                if dw_obj != 0 {
+                    return Err(DIERR_INVALIDPARAM);
+                }
+                Ok((0..NUM_AXES).collect())
+            }
             DIPH_BYOFFSET => {
                 // Match against current data format first, else standard DIJOYSTATE offsets.
                 if let Some(m) = self.mappings.iter().find(|m| m.ofs == dw_obj) {
-                    if let ObjKind::Axis(a) = m.kind {
-                        return Some(vec![a as usize]);
-                    }
-                    return None;
+                    return match m.kind {
+                        ObjKind::Axis(a) => Ok(vec![a as usize]),
+                        _ => Err(DIERR_OBJECTNOTFOUND),
+                    };
                 }
                 let aid = match dw_obj {
                     0 => AxisId::X,
@@ -976,18 +1016,34 @@ impl DeviceState {
                     20 => AxisId::Rz,
                     24 => AxisId::Slider0,
                     28 => AxisId::Slider1,
-                    _ => return None,
+                    _ => return Err(DIERR_OBJECTNOTFOUND),
                 };
-                Some(vec![aid as usize])
+                Ok(vec![aid as usize])
             }
             DIPH_BYID => {
                 let objs = native_objects();
-                objs.iter().find(|o| o.dw_type == dw_obj).and_then(|o| match o.kind {
-                    ObjKind::Axis(a) => Some(vec![a as usize]),
-                    _ => None,
-                })
+                objs.iter()
+                    .find(|o| o.dw_type == dw_obj)
+                    .and_then(|o| match o.kind {
+                        ObjKind::Axis(a) => Some(vec![a as usize]),
+                        _ => None,
+                    })
+                    .ok_or(DIERR_OBJECTNOTFOUND)
             }
-            _ => None,
+            DIPH_BYUSAGE => {
+                let usage_page = (dw_obj >> 16) as u16;
+                let usage = (dw_obj & 0xFFFF) as u16;
+                let matches: Vec<usize> = native_objects()
+                    .into_iter()
+                    .filter(|o| o.usage_page == usage_page && o.usage == usage)
+                    .filter_map(|o| match o.kind {
+                        ObjKind::Axis(a) => Some(a as usize),
+                        _ => None,
+                    })
+                    .collect();
+                if matches.is_empty() { Err(DIERR_OBJECTNOTFOUND) } else { Ok(matches) }
+            }
+            _ => Err(DIERR_INVALIDPARAM),
         }
     }
 
@@ -1027,7 +1083,7 @@ impl DeviceState {
             return false;
         }
         let ts = crate::user32::tick_ms();
-        let mut overflow = false;
+        let mut pushed = false;
         let cap = self.buffer_size as usize;
         let mappings = self.mappings.clone();
         for m in mappings {
@@ -1050,7 +1106,7 @@ impl DeviceState {
                 self.seq = self.seq.wrapping_add(1).max(1);
                 if self.events.len() >= cap {
                     self.events.pop_front();
-                    overflow = true;
+                    self.overflow = true;
                 }
                 self.events.push_back(DIDEVICEOBJECTDATA {
                     dw_ofs: m.ofs,
@@ -1059,10 +1115,16 @@ impl DeviceState {
                     dw_sequence: seq,
                     u_app_data: self.app_data.get(&m.ofs).copied().unwrap_or(0),
                 });
+                pushed = true;
             }
         }
         self.last_pad = Some(pad);
-        overflow
+        if pushed && self.event_handle != 0 {
+            unsafe {
+                crate::kernel32::threads::SetEvent(self.event_handle as crate::types::HANDLE);
+            }
+        }
+        self.overflow
     }
 }
 
@@ -1208,9 +1270,19 @@ unsafe extern "win64" fn dev_get_capabilities(this: *mut DeviceObj, caps: *mut D
     DI_OK
 }
 
+/// Based on Wine 11.23 dlls/dinput/device.c `dinput_device_EnumObjects` (LGPL-2.1-or-later).
 unsafe extern "win64" fn dev_enum_objects(this: *mut DeviceObj, cb: usize, pv_ref: *mut c_void, flags: u32) -> HRESULT {
     if cb == 0 {
         return DIERR_INVALIDPARAM;
+    }
+    const VALID_FLAGS: u32 =
+        DIDFT_AXIS | DIDFT_BUTTON | DIDFT_POV | DIDFT_COLLECTION | DIDFT_NODATA | DIDFT_FFACTUATOR | DIDFT_FFEFFECTTRIGGER;
+    if (flags & !VALID_FLAGS) != 0 {
+        return DIERR_INVALIDPARAM;
+    }
+    // No force-feedback actuators or triggers exist on XInput / GameController pads.
+    if (flags & (DIDFT_FFACTUATOR | DIDFT_FFEFFECTTRIGGER)) != 0 {
+        return DI_OK;
     }
     let wide = (*this).wide;
     let type_mask = flags & 0xFF;
@@ -1248,14 +1320,18 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
     if hdr.dw_header_size != std::mem::size_of::<DIPROPHEADER>() as u32 {
         return DIERR_INVALIDPARAM;
     }
+    if hdr.dw_how == DIPH_DEVICE && hdr.dw_obj != 0 {
+        return DIERR_INVALIDPARAM;
+    }
     let st = (*this).state.lock().unwrap();
     match prop as usize {
         DIPROP_RANGE => {
             if hdr.dw_size != std::mem::size_of::<DIPROPRANGE>() as u32 {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
             };
             let (l_min, l_max) = st.axis_ranges[axes[0]];
             (diph as *mut DIPROPRANGE).write_unaligned(DIPROPRANGE { diph: hdr, l_min, l_max });
@@ -1265,8 +1341,8 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
             if hdr.dw_size != std::mem::size_of::<DIPROPRANGE>() as u32 {
                 return DIERR_INVALIDPARAM;
             }
-            if st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how).is_none() {
-                return DIERR_OBJECTNOTFOUND;
+            if let Err(hr) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                return hr;
             }
             (diph as *mut DIPROPRANGE).write_unaligned(DIPROPRANGE {
                 diph: hdr,
@@ -1279,8 +1355,9 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
             if hdr.dw_size != std::mem::size_of::<DIPROPDWORD>() as u32 {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
             };
             (diph as *mut DIPROPDWORD).write_unaligned(DIPROPDWORD { diph: hdr, dw_data: st.axis_deadzones[axes[0]] });
             DI_OK
@@ -1289,8 +1366,9 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
             if hdr.dw_size != std::mem::size_of::<DIPROPDWORD>() as u32 {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
             };
             (diph as *mut DIPROPDWORD).write_unaligned(DIPROPDWORD { diph: hdr, dw_data: st.axis_saturations[axes[0]] });
             DI_OK
@@ -1312,6 +1390,11 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
         DIPROP_GRANULARITY => {
             if hdr.dw_size != std::mem::size_of::<DIPROPDWORD>() as u32 {
                 return DIERR_INVALIDPARAM;
+            }
+            if hdr.dw_how != DIPH_DEVICE {
+                if let Err(hr) = st.resolve_object(hdr.dw_obj, hdr.dw_how) {
+                    return hr;
+                }
             }
             (diph as *mut DIPROPDWORD).write_unaligned(DIPROPDWORD { diph: hdr, dw_data: 1 });
             DI_OK
@@ -1355,8 +1438,9 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
             if hdr.dw_size != std::mem::size_of::<DIPROPDWORD>() as u32 {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
             };
             (diph as *mut DIPROPDWORD).write_unaligned(DIPROPDWORD {
                 diph: hdr,
@@ -1368,8 +1452,9 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
             if hdr.dw_size != std::mem::size_of::<DIPROPCAL>() as u32 {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
             };
             let (l_min, l_center, l_max) = st.axis_cals[axes[0]];
             (diph as *mut DIPROPCAL).write_unaligned(DIPROPCAL { diph: hdr, l_min, l_center, l_max });
@@ -1406,20 +1491,9 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
             if hdr.dw_size != std::mem::size_of::<DIPROPSTRING>() as u32 {
                 return DIERR_INVALIDPARAM;
             }
-            let objs = native_objects();
-            let found = match hdr.dw_how {
-                DIPH_BYID => objs.iter().find(|o| o.dw_type == hdr.dw_obj).copied(),
-                DIPH_BYOFFSET => {
-                    if let Some(m) = st.mappings.iter().find(|m| m.ofs == hdr.dw_obj) {
-                        objs.iter().find(|o| o.kind == m.kind).copied()
-                    } else {
-                        objs.iter().find(|o| o.default_ofs == hdr.dw_obj).copied()
-                    }
-                }
-                _ => return DIERR_INVALIDPARAM,
-            };
-            let Some(desc) = found else {
-                return DIERR_OBJECTNOTFOUND;
+            let desc = match st.resolve_object(hdr.dw_obj, hdr.dw_how) {
+                Ok(d) => d,
+                Err(hr) => return hr,
             };
             let mut out = DIPROPSTRING { diph: hdr, wsz: [0; MAX_PATH] };
             fill_wide_fixed(&mut out.wsz, desc.name);
@@ -1432,13 +1506,10 @@ unsafe extern "win64" fn dev_get_property(this: *mut DeviceObj, prop: *const Gui
             }
             let key = match hdr.dw_how {
                 DIPH_BYOFFSET => hdr.dw_obj,
-                DIPH_BYID => {
-                    let objs = native_objects();
-                    let Some(desc) = objs.iter().find(|o| o.dw_type == hdr.dw_obj) else {
-                        return DIERR_OBJECTNOTFOUND;
-                    };
-                    st.offset_for_kind(desc.kind, desc.default_ofs)
-                }
+                DIPH_BYID | DIPH_BYUSAGE => match st.resolve_object(hdr.dw_obj, hdr.dw_how) {
+                    Ok(desc) => st.offset_for_kind(desc.kind, desc.default_ofs),
+                    Err(hr) => return hr,
+                },
                 _ => return DIERR_INVALIDPARAM,
             };
             let u_data = st.app_data.get(&key).copied().unwrap_or(0);
@@ -1470,6 +1541,9 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
     if hdr.dw_header_size != std::mem::size_of::<DIPROPHEADER>() as u32 {
         return DIERR_INVALIDPARAM;
     }
+    if hdr.dw_how == DIPH_DEVICE && hdr.dw_obj != 0 {
+        return DIERR_INVALIDPARAM;
+    }
     let mut st = (*this).state.lock().unwrap();
     match prop as usize {
         DIPROP_RANGE => {
@@ -1480,11 +1554,17 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
             if r.l_min >= r.l_max {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
+            };
+            let range = if r.l_min == DIPROPRANGE_NOMIN && r.l_max == DIPROPRANGE_NOMAX {
+                (DEFAULT_AXIS_MIN, DEFAULT_AXIS_MAX)
+            } else {
+                (r.l_min, r.l_max)
             };
             for i in axes {
-                st.axis_ranges[i] = (r.l_min, r.l_max);
+                st.axis_ranges[i] = range;
             }
             DI_OK
         }
@@ -1496,8 +1576,9 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
             if v > 10000 {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
             };
             for i in axes {
                 st.axis_deadzones[i] = v;
@@ -1512,8 +1593,9 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
             if v > 10000 {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
             };
             for i in axes {
                 st.axis_saturations[i] = v;
@@ -1537,6 +1619,7 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
             }
             let sz = (diph as *const DIPROPDWORD).read_unaligned().dw_data.min(1024);
             st.buffer_size = sz;
+            st.overflow = false;
             if sz == 0 {
                 st.events.clear();
             } else {
@@ -1576,8 +1659,9 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
             if v != DIPROPCALIBRATIONMODE_COOKED && v != DIPROPCALIBRATIONMODE_RAW {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
             };
             for i in axes {
                 st.axis_calibration_modes[i] = v;
@@ -1592,8 +1676,9 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
             if c.l_min >= c.l_max || c.l_center < c.l_min || c.l_center > c.l_max {
                 return DIERR_INVALIDPARAM;
             }
-            let Some(axes) = st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) else {
-                return DIERR_OBJECTNOTFOUND;
+            let axes = match st.resolve_axis_indices(hdr.dw_obj, hdr.dw_how) {
+                Ok(a) => a,
+                Err(hr) => return hr,
             };
             for i in axes {
                 st.axis_cals[i] = (c.l_min, c.l_center, c.l_max);
@@ -1607,13 +1692,10 @@ unsafe extern "win64" fn dev_set_property(this: *mut DeviceObj, prop: *const Gui
             let v = (diph as *const DIPROPPOINTER).read_unaligned().u_data;
             let key = match hdr.dw_how {
                 DIPH_BYOFFSET => hdr.dw_obj,
-                DIPH_BYID => {
-                    let objs = native_objects();
-                    let Some(desc) = objs.iter().find(|o| o.dw_type == hdr.dw_obj) else {
-                        return DIERR_OBJECTNOTFOUND;
-                    };
-                    st.offset_for_kind(desc.kind, desc.default_ofs)
-                }
+                DIPH_BYID | DIPH_BYUSAGE => match st.resolve_object(hdr.dw_obj, hdr.dw_how) {
+                    Ok(desc) => st.offset_for_kind(desc.kind, desc.default_ofs),
+                    Err(hr) => return hr,
+                },
                 _ => return DIERR_INVALIDPARAM,
             };
             st.app_data.insert(key, v);
@@ -1685,6 +1767,9 @@ unsafe extern "win64" fn dev_get_device_state(this: *mut DeviceObj, cb_data: u32
     st.sample_buffered(pad);
     let base = lpv_data as *mut u8;
     std::ptr::write_bytes(base, 0, cb_data as usize);
+    for &ofs in &st.optional_pov_offsets {
+        (base.add(ofs as usize) as *mut u32).write_unaligned(u32::MAX);
+    }
     for m in &st.mappings {
         match m.kind {
             ObjKind::Axis(a) => {
@@ -1704,6 +1789,7 @@ unsafe extern "win64" fn dev_get_device_state(this: *mut DeviceObj, cb_data: u32
     DI_OK
 }
 
+/// Based on Wine 11.23 dlls/dinput/device.c `dinput_device_GetDeviceData` (LGPL-2.1-or-later).
 unsafe extern "win64" fn dev_get_device_data(
     this: *mut DeviceObj,
     cb_object_data: u32,
@@ -1714,6 +1800,9 @@ unsafe extern "win64" fn dev_get_device_data(
     if pdw_in_out.is_null() {
         return E_POINTER;
     }
+    if (flags & !DIGDD_PEEK) != 0 {
+        return DIERR_INVALIDPARAM;
+    }
     if cb_object_data != 16 && cb_object_data != std::mem::size_of::<DIDEVICEOBJECTDATA>() as u32 {
         return DIERR_INVALIDPARAM;
     }
@@ -1721,14 +1810,22 @@ unsafe extern "win64" fn dev_get_device_data(
     if !st.acquired {
         return DIERR_NOTACQUIRED;
     }
+    if st.buffer_size == 0 {
+        pdw_in_out.write_unaligned(0);
+        return DIERR_NOTBUFFERED;
+    }
     let Some((pad, _)) = xinput1_4::slot_state(st.slot) else {
         st.acquired = false;
         return DIERR_INPUTLOST;
     };
-    let overflow = st.sample_buffered(pad);
-    let max_items = pdw_in_out.read_unaligned() as usize;
-    let count = if max_items == usize::MAX { st.events.len() } else { max_items.min(st.events.len()) };
+    st.sample_buffered(pad);
+    let req = pdw_in_out.read_unaligned();
+    let count = if req == u32::MAX { st.events.len() } else { (req as usize).min(st.events.len()) };
     let peek = flags & DIGDD_PEEK != 0;
+    let was_overflow = st.overflow;
+    if !peek {
+        st.overflow = false;
+    }
     if !rgdod.is_null() {
         let dst = rgdod as *mut u8;
         for i in 0..count {
@@ -1742,7 +1839,7 @@ unsafe extern "win64" fn dev_get_device_data(
         }
     }
     pdw_in_out.write_unaligned(count as u32);
-    if overflow { DI_BUFFEROVERFLOW } else { DI_OK }
+    if was_overflow { DI_BUFFEROVERFLOW } else { DI_OK }
 }
 
 unsafe extern "win64" fn dev_set_data_format(this: *mut DeviceObj, lpdf: *const DIDATAFORMAT) -> HRESULT {
@@ -1756,13 +1853,16 @@ unsafe extern "win64" fn dev_set_data_format(this: *mut DeviceObj, lpdf: *const 
     {
         return DIERR_INVALIDPARAM;
     }
-    let mappings = match parse_data_format(&df) {
+    let (mappings, optional_pov_offsets) = match parse_data_format(&df) {
         Ok(m) => m,
         Err(hr) => return hr,
     };
     let mut st = (*this).state.lock().unwrap();
     st.data_size = df.dw_data_size;
     st.mappings = mappings;
+    st.optional_pov_offsets = optional_pov_offsets;
+    st.events.clear();
+    st.overflow = false;
     // Windows DirectInput resets DIPROP_APPDATA associations whenever SetDataFormat succeeds.
     st.app_data.clear();
     DI_OK
@@ -1773,13 +1873,24 @@ unsafe extern "win64" fn dev_set_event_notification(this: *mut DeviceObj, h_even
     DI_OK
 }
 
+/// Based on Wine 11.23 dlls/dinput/device.c `dinput_device_SetCooperativeLevel` (LGPL-2.1-or-later).
 unsafe extern "win64" fn dev_set_cooperative_level(this: *mut DeviceObj, hwnd: usize, flags: u32) -> HRESULT {
-    if (flags & (DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE)) == (DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE)
-        || (flags & (DISCL_FOREGROUND | DISCL_BACKGROUND)) == (DISCL_FOREGROUND | DISCL_BACKGROUND)
-    {
+    const VALID: u32 = DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE | DISCL_FOREGROUND | DISCL_BACKGROUND | DISCL_NOWINKEY;
+    if (flags & !VALID) != 0 {
         return DIERR_INVALIDPARAM;
     }
+    let excl = flags & (DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE);
+    let fg = flags & (DISCL_FOREGROUND | DISCL_BACKGROUND);
+    if excl == 0 || excl == (DISCL_EXCLUSIVE | DISCL_NONEXCLUSIVE) || fg == 0 || fg == (DISCL_FOREGROUND | DISCL_BACKGROUND) {
+        return DIERR_INVALIDPARAM;
+    }
+    if (flags & (DISCL_EXCLUSIVE | DISCL_BACKGROUND)) == (DISCL_EXCLUSIVE | DISCL_BACKGROUND) {
+        return DIERR_UNSUPPORTED;
+    }
     let mut st = (*this).state.lock().unwrap();
+    if st.acquired {
+        return DIERR_ACQUIRED;
+    }
     st.coop_hwnd = hwnd;
     st.coop_flags = flags;
     DI_OK
@@ -1796,20 +1907,9 @@ unsafe extern "win64" fn dev_get_object_info(this: *mut DeviceObj, pdidoi: *mut 
         return DIERR_INVALIDPARAM;
     }
     let st = (*this).state.lock().unwrap();
-    let objs = native_objects();
-    let found = match dw_how {
-        DIPH_BYID => objs.iter().find(|o| o.dw_type == dw_obj).copied(),
-        DIPH_BYOFFSET => {
-            if let Some(m) = st.mappings.iter().find(|m| m.ofs == dw_obj) {
-                objs.iter().find(|o| o.kind == m.kind).copied()
-            } else {
-                objs.iter().find(|o| o.default_ofs == dw_obj).copied()
-            }
-        }
-        _ => return DIERR_INVALIDPARAM,
-    };
-    let Some(desc) = found else {
-        return DIERR_OBJECTNOTFOUND;
+    let desc = match st.resolve_object(dw_obj, dw_how) {
+        Ok(d) => d,
+        Err(hr) => return hr,
     };
     let ofs = st.offset_for_kind(desc.kind, desc.default_ofs);
     if wide {
@@ -2840,6 +2940,220 @@ mod tests {
             assert_eq!(dod[0].dw_data, 0x80);
             assert_eq!(dod[0].u_app_data, 0, "stale DIPROP_APPDATA must not leak into new data format events");
 
+            backend_disconnect(0);
+            assert_eq!((dvt.release)(dev), 0);
+            assert_eq!((vt.release)(di), 0);
+        }
+    }
+
+    #[test]
+    fn data_format_validation_buffered_overflow_peek_enum_byusage_and_coop_rules() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            for s in 0..XUSER_MAX_COUNT {
+                backend_disconnect(s);
+            }
+            backend_connect(0, DeviceInfo { name: "AuditPad".into(), wireless: false, rumble: false, battery: None });
+
+            let mut di_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!(DirectInput8Create(0, 0x800, &IID_IDIRECTINPUT8W, &mut di_ptr, std::ptr::null_mut()), S_OK);
+            let di = di_ptr as *mut Obj;
+            let vt = &*(*di).vtbl;
+
+            let mut dev_ptr: *mut c_void = std::ptr::null_mut();
+            assert_eq!((vt.create_device)(di, &slot_guid(0), &mut dev_ptr, std::ptr::null_mut()), S_OK);
+            let dev = dev_ptr as *mut DeviceObj;
+            let dvt = &*(*dev).vtbl;
+
+            // SetCooperativeLevel validation rules.
+            assert_eq!((dvt.set_cooperative_level)(dev, 0, DISCL_NONEXCLUSIVE), DIERR_INVALIDPARAM);
+            assert_eq!((dvt.set_cooperative_level)(dev, 0, DISCL_BACKGROUND), DIERR_INVALIDPARAM);
+            assert_eq!((dvt.set_cooperative_level)(dev, 0, DISCL_EXCLUSIVE | DISCL_BACKGROUND), DIERR_UNSUPPORTED);
+            assert_eq!((dvt.set_cooperative_level)(dev, 0, 0x1000 | DISCL_NONEXCLUSIVE | DISCL_BACKGROUND), DIERR_INVALIDPARAM);
+            assert_eq!((dvt.set_cooperative_level)(dev, 0, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND), DI_OK);
+
+            // EnumObjects DIDFT_* filtering.
+            let mut objs: Vec<(u32, u32, String)> = Vec::new();
+            let cb = collect_obj_w as *const () as usize;
+            let ctx = &mut objs as *mut _ as *mut c_void;
+            assert_eq!((dvt.enum_objects)(dev, cb, ctx, DIDFT_FFACTUATOR), DI_OK);
+            assert_eq!(objs.len(), 0, "XInput pads expose zero force-feedback actuators");
+            assert_eq!((dvt.enum_objects)(dev, cb, ctx, 0x0040_0000), DIERR_INVALIDPARAM);
+            assert_eq!((dvt.enum_objects)(dev, cb, ctx, DIDFT_AXIS), DI_OK);
+            assert_eq!(objs.len(), 7);
+            objs.clear();
+            assert_eq!((dvt.enum_objects)(dev, cb, ctx, DIDFT_POV), DI_OK);
+            assert_eq!(objs.len(), 1);
+            objs.clear();
+            assert_eq!((dvt.enum_objects)(dev, cb, ctx, DIDFT_BUTTON), DI_OK);
+            assert_eq!(objs.len(), 12);
+
+            // Custom SetDataFormat validation: bad size, bad flags, missing required obj, misaligned axis, duplicate ofs.
+            let missing_req = [DIOBJECTDATAFORMAT { pguid: &GUID_RZAXIS, dw_ofs: 0, dw_type: DIDFT_ABSAXIS | DIDFT_ANYINSTANCE, dw_flags: 0 }];
+            assert_eq!(
+                (dvt.set_data_format)(
+                    dev,
+                    &DIDATAFORMAT { dw_size: 32, dw_obj_size: 24, dw_flags: DIDF_ABSAXIS, dw_data_size: 4, dw_num_objs: 1, rgodf: missing_req.as_ptr() }
+                ),
+                DIERR_INVALIDPARAM
+            );
+            let bad_align = [DIOBJECTDATAFORMAT { pguid: &GUID_XAXIS, dw_ofs: 2, dw_type: DIDFT_ABSAXIS | DIDFT_ANYINSTANCE, dw_flags: 0 }];
+            assert_eq!(
+                (dvt.set_data_format)(
+                    dev,
+                    &DIDATAFORMAT { dw_size: 32, dw_obj_size: 24, dw_flags: DIDF_ABSAXIS, dw_data_size: 8, dw_num_objs: 1, rgodf: bad_align.as_ptr() }
+                ),
+                DIERR_INVALIDPARAM
+            );
+            let dup_ofs = [
+                DIOBJECTDATAFORMAT { pguid: &GUID_BUTTON, dw_ofs: 0, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE, dw_flags: 0 },
+                DIOBJECTDATAFORMAT { pguid: &GUID_BUTTON, dw_ofs: 0, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE, dw_flags: 0 },
+            ];
+            assert_eq!(
+                (dvt.set_data_format)(
+                    dev,
+                    &DIDATAFORMAT { dw_size: 32, dw_obj_size: 24, dw_flags: DIDF_ABSAXIS, dw_data_size: 4, dw_num_objs: 2, rgodf: dup_ofs.as_ptr() }
+                ),
+                DIERR_INVALIDPARAM
+            );
+            // Non-multiple-of-4 data size or invalid dw_flags rejected.
+            assert_eq!(
+                (dvt.set_data_format)(
+                    dev,
+                    &DIDATAFORMAT { dw_size: 32, dw_obj_size: 24, dw_flags: DIDF_ABSAXIS, dw_data_size: 6, dw_num_objs: 0, rgodf: std::ptr::null() }
+                ),
+                DIERR_INVALIDPARAM
+            );
+            assert_eq!(
+                (dvt.set_data_format)(
+                    dev,
+                    &DIDATAFORMAT { dw_size: 32, dw_obj_size: 24, dw_flags: 3, dw_data_size: 80, dw_num_objs: 0, rgodf: std::ptr::null() }
+                ),
+                DIERR_INVALIDPARAM
+            );
+
+            // Wildcard pguid=NULL + DIDFT_ALL matching a 4-byte axis must enforce 4-byte alignment, bounds, and overlap!
+            let wildcard_oob = [DIOBJECTDATAFORMAT {
+                pguid: std::ptr::null(),
+                dw_ofs: 3,
+                dw_type: DIDFT_ALL | DIDFT_ANYINSTANCE,
+                dw_flags: 0,
+            }];
+            assert_eq!(
+                (dvt.set_data_format)(
+                    dev,
+                    &DIDATAFORMAT { dw_size: 32, dw_obj_size: 24, dw_flags: DIDF_ABSAXIS, dw_data_size: 4, dw_num_objs: 1, rgodf: wildcard_oob.as_ptr() }
+                ),
+                DIERR_INVALIDPARAM
+            );
+            let wildcard_overlap = [
+                DIOBJECTDATAFORMAT { pguid: std::ptr::null(), dw_ofs: 0, dw_type: DIDFT_ALL | DIDFT_ANYINSTANCE, dw_flags: 0 },
+                DIOBJECTDATAFORMAT { pguid: &GUID_BUTTON, dw_ofs: 2, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE, dw_flags: 0 },
+            ];
+            assert_eq!(
+                (dvt.set_data_format)(
+                    dev,
+                    &DIDATAFORMAT { dw_size: 32, dw_obj_size: 24, dw_flags: DIDF_ABSAXIS, dw_data_size: 4, dw_num_objs: 2, rgodf: wildcard_overlap.as_ptr() }
+                ),
+                DIERR_INVALIDPARAM
+            );
+            // Multi-bit mask (DIDFT_AXIS | DIDFT_BUTTON) matching an ObjKind::Button must use 1-byte size/alignment.
+            let mixed_mask_btn = [DIOBJECTDATAFORMAT {
+                pguid: &GUID_BUTTON,
+                dw_ofs: 1,
+                dw_type: DIDFT_AXIS | DIDFT_BUTTON | DIDFT_ANYINSTANCE,
+                dw_flags: 0,
+            }];
+            assert_eq!(
+                (dvt.set_data_format)(
+                    dev,
+                    &DIDATAFORMAT { dw_size: 32, dw_obj_size: 24, dw_flags: DIDF_ABSAXIS, dw_data_size: 4, dw_num_objs: 1, rgodf: mixed_mask_btn.as_ptr() }
+                ),
+                DI_OK
+            );
+
+            // Valid custom format with X axis, POV 0, OPTIONAL missing POV 1, and 4 buttons.
+            let custom = [
+                DIOBJECTDATAFORMAT { pguid: &GUID_XAXIS, dw_ofs: 0, dw_type: DIDFT_ABSAXIS | DIDFT_ANYINSTANCE, dw_flags: 0 },
+                DIOBJECTDATAFORMAT { pguid: &GUID_POV, dw_ofs: 4, dw_type: DIDFT_POV | DIDFT_ANYINSTANCE, dw_flags: 0 },
+                DIOBJECTDATAFORMAT { pguid: &GUID_POV, dw_ofs: 8, dw_type: DIDFT_POV | DIDFT_ANYINSTANCE | DIDFT_OPTIONAL, dw_flags: 0 },
+                DIOBJECTDATAFORMAT { pguid: &GUID_BUTTON, dw_ofs: 12, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE, dw_flags: 0 },
+                DIOBJECTDATAFORMAT { pguid: &GUID_BUTTON, dw_ofs: 13, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE, dw_flags: 0 },
+                DIOBJECTDATAFORMAT { pguid: &GUID_BUTTON, dw_ofs: 14, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE, dw_flags: 0 },
+                DIOBJECTDATAFORMAT { pguid: &GUID_BUTTON, dw_ofs: 15, dw_type: DIDFT_BUTTON | DIDFT_ANYINSTANCE, dw_flags: 0 },
+            ];
+            let df_custom = DIDATAFORMAT {
+                dw_size: 32,
+                dw_obj_size: 24,
+                dw_flags: DIDF_ABSAXIS,
+                dw_data_size: 16,
+                dw_num_objs: custom.len() as u32,
+                rgodf: custom.as_ptr(),
+            };
+            assert_eq!((dvt.set_data_format)(dev, &df_custom), DI_OK);
+
+            // DIPH_DEVICE with non-zero dw_obj rejected; DIPH_BYUSAGE resolves Generic Desktop X (page 1, usage 0x30).
+            let mut bad_dev = DIPROPDWORD { diph: DIPROPHEADER { dw_size: 20, dw_header_size: 16, dw_obj: 1, dw_how: DIPH_DEVICE }, dw_data: 0 };
+            assert_eq!((dvt.get_property)(dev, DIPROP_VIDPID as *const Guid, &mut bad_dev.diph), DIERR_INVALIDPARAM);
+            let usage_x = (0x01u32 << 16) | 0x30;
+            let mut oi = std::mem::zeroed::<DIDEVICEOBJECTINSTANCEW>();
+            oi.dw_size = std::mem::size_of::<DIDEVICEOBJECTINSTANCEW>() as u32;
+            assert_eq!((dvt.get_object_info)(dev, &mut oi as *mut _ as *mut u8, usage_x, DIPH_BYUSAGE), DI_OK);
+            assert_eq!(crate::strings::from_wide(oi.tsz_name.as_ptr()), "X Axis");
+            let set_rng = DIPROPRANGE { diph: DIPROPHEADER { dw_size: 24, dw_header_size: 16, dw_obj: usage_x, dw_how: DIPH_BYUSAGE }, l_min: -500, l_max: 500 };
+            assert_eq!((dvt.set_property)(dev, DIPROP_RANGE as *const Guid, &set_rng.diph), DI_OK);
+            let mut got_rng = DIPROPRANGE { diph: set_rng.diph, l_min: 0, l_max: 0 };
+            assert_eq!((dvt.get_property)(dev, DIPROP_RANGE as *const Guid, &mut got_rng.diph), DI_OK);
+            assert_eq!((got_rng.l_min, got_rng.l_max), (-500, 500));
+            // NOMIN..NOMAX resets range back to 0..65535.
+            let nom = DIPROPRANGE { diph: set_rng.diph, l_min: DIPROPRANGE_NOMIN, l_max: DIPROPRANGE_NOMAX };
+            assert_eq!((dvt.set_property)(dev, DIPROP_RANGE as *const Guid, &nom.diph), DI_OK);
+            assert_eq!((dvt.get_property)(dev, DIPROP_RANGE as *const Guid, &mut got_rng.diph), DI_OK);
+            assert_eq!((got_rng.l_min, got_rng.l_max), (0, 65535));
+
+            // Acquire & verify SetCooperativeLevel while acquired returns DIERR_ACQUIRED.
+            backend_update(0, GcPad::default().to_xinput());
+            assert_eq!((dvt.acquire)(dev), DI_OK);
+            assert_eq!((dvt.set_cooperative_level)(dev, 0, DISCL_NONEXCLUSIVE | DISCL_BACKGROUND), DIERR_ACQUIRED);
+
+            // Optional missing POV 1 (offset 8) is centered (u32::MAX), not 0 (North)!
+            let mut state_buf = [0u8; 16];
+            assert_eq!((dvt.get_device_state)(dev, 16, state_buf.as_mut_ptr() as *mut c_void), DI_OK);
+            assert_eq!(u32::from_le_bytes(state_buf[8..12].try_into().unwrap()), u32::MAX);
+
+            // GetDeviceData when buffer_size == 0 -> DIERR_NOTBUFFERED.
+            let mut dod = [DIDEVICEOBJECTDATA::default(); 4];
+            let mut cnt = 4u32;
+            assert_eq!((dvt.get_device_data)(dev, 24, dod.as_mut_ptr() as *mut c_void, &mut cnt, 0), DIERR_NOTBUFFERED);
+            assert_eq!(cnt, 0);
+            assert_eq!((dvt.get_device_data)(dev, 24, dod.as_mut_ptr() as *mut c_void, &mut cnt, 2), DIERR_INVALIDPARAM);
+
+            // Enable buffer_size = 2 and attach event notification.
+            let ev = crate::kernel32::threads::CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            assert_eq!((dvt.set_event_notification)(dev, ev as usize), DI_OK);
+            let buf_prop = DIPROPDWORD { diph: DIPROPHEADER { dw_size: 20, dw_header_size: 16, dw_obj: 0, dw_how: DIPH_DEVICE }, dw_data: 2 };
+            assert_eq!((dvt.set_property)(dev, DIPROP_BUFFERSIZE as *const Guid, &buf_prop.diph), DI_OK);
+
+            // Trigger 4 button transitions simultaneously to overflow the 2-item ring buffer!
+            backend_update(0, GcPad { a: true, b: true, x: true, y: true, ..Default::default() }.to_xinput());
+            assert_eq!((dvt.poll)(dev), DI_OK);
+            assert_eq!(crate::kernel32::threads::WaitForSingleObject(ev, 0), 0, "event notification must be signaled");
+
+            // DIGDD_PEEK reports DI_BUFFEROVERFLOW without consuming events or clearing sticky overflow.
+            cnt = u32::MAX;
+            assert_eq!((dvt.get_device_data)(dev, 24, dod.as_mut_ptr() as *mut c_void, &mut cnt, DIGDD_PEEK), DI_BUFFEROVERFLOW);
+            assert_eq!(cnt, 2);
+            assert_eq!((dod[0].dw_ofs, dod[1].dw_ofs), (14, 15)); // oldest two dropped, newest two kept
+            // Second non-peek read with INFINITE consumes items and clears sticky overflow.
+            cnt = u32::MAX;
+            assert_eq!((dvt.get_device_data)(dev, 24, dod.as_mut_ptr() as *mut c_void, &mut cnt, 0), DI_BUFFEROVERFLOW);
+            assert_eq!(cnt, 2);
+            // Next read returns DI_OK with 0 items.
+            cnt = 4;
+            assert_eq!((dvt.get_device_data)(dev, 24, dod.as_mut_ptr() as *mut c_void, &mut cnt, 0), DI_OK);
+            assert_eq!(cnt, 0);
+
+            crate::kernel32::threads::CloseHandle(ev);
             backend_disconnect(0);
             assert_eq!((dvt.release)(dev), 0);
             assert_eq!((vt.release)(di), 0);

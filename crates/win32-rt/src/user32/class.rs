@@ -187,8 +187,10 @@ pub struct ClassDesc {
     pub wnd_extra: i32,
     pub instance: usize,
     pub icon: usize,
+    pub icon_sm: usize,
     pub cursor: usize,
     pub background: usize,
+    pub menu_name: usize,
     pub unicode: bool,
 }
 
@@ -214,10 +216,10 @@ pub fn register(d: ClassDesc) -> ATOM {
         wnd_extra: d.wnd_extra,
         instance: AtomicUsize::new(d.instance),
         icon: AtomicUsize::new(d.icon),
-        icon_sm: AtomicUsize::new(d.icon),
+        icon_sm: AtomicUsize::new(d.icon_sm),
         cursor: Mutex::new(d.cursor),
         background: AtomicUsize::new(d.background),
-        menu_name: AtomicUsize::new(0),
+        menu_name: AtomicUsize::new(d.menu_name),
         extra: Mutex::new(vec![0u8; d.cls_extra.max(0) as usize]),
         unicode: d.unicode,
         system: false,
@@ -270,7 +272,7 @@ unsafe fn class_name_string(p: usize, unicode: bool) -> Option<String> {
     Some(if unicode { crate::strings::from_wide(p as *const u16) } else { crate::strings::from_ansi(p as *const u8) })
 }
 
-unsafe fn register_common(c: &WNDCLASS, unicode: bool) -> ATOM {
+unsafe fn register_common(c: &WNDCLASS, icon_sm: usize, unicode: bool) -> ATOM {
     let Some(name) = class_name_string(c.class_name, unicode) else {
         set_error(e::INVALID_PARAMETER);
         return 0;
@@ -283,13 +285,15 @@ unsafe fn register_common(c: &WNDCLASS, unicode: bool) -> ATOM {
         wnd_extra: c.wnd_extra,
         instance: c.instance,
         icon: c.icon,
+        icon_sm,
         cursor: c.cursor,
         background: c.background,
+        menu_name: c.menu_name,
         unicode,
     })
 }
 
-unsafe fn ex_to_plain(c: &WNDCLASSEX) -> WNDCLASS {
+fn ex_to_plain(c: &WNDCLASSEX) -> WNDCLASS {
     WNDCLASS {
         style: c.style,
         wndproc: c.wndproc,
@@ -309,7 +313,8 @@ pub unsafe extern "win64" fn RegisterClassW(c: *const WNDCLASS) -> ATOM {
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    register_common(&*c, true)
+    let wc = std::ptr::read_unaligned(c);
+    register_common(&wc, 0, true)
 }
 
 pub unsafe extern "win64" fn RegisterClassA(c: *const WNDCLASS) -> ATOM {
@@ -317,23 +322,34 @@ pub unsafe extern "win64" fn RegisterClassA(c: *const WNDCLASS) -> ATOM {
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    register_common(&*c, false)
+    let wc = std::ptr::read_unaligned(c);
+    register_common(&wc, 0, false)
 }
 
 pub unsafe extern "win64" fn RegisterClassExW(c: *const WNDCLASSEX) -> ATOM {
-    if c.is_null() || (*c).cb_size as usize != std::mem::size_of::<WNDCLASSEX>() {
+    if c.is_null() {
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    register_common(&ex_to_plain(&*c), true)
+    let wcx = std::ptr::read_unaligned(c);
+    if wcx.cb_size as usize != std::mem::size_of::<WNDCLASSEX>() {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
+    register_common(&ex_to_plain(&wcx), wcx.icon_sm, true)
 }
 
 pub unsafe extern "win64" fn RegisterClassExA(c: *const WNDCLASSEX) -> ATOM {
-    if c.is_null() || (*c).cb_size as usize != std::mem::size_of::<WNDCLASSEX>() {
+    if c.is_null() {
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    register_common(&ex_to_plain(&*c), false)
+    let wcx = std::ptr::read_unaligned(c);
+    if wcx.cb_size as usize != std::mem::size_of::<WNDCLASSEX>() {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
+    register_common(&ex_to_plain(&wcx), wcx.icon_sm, false)
 }
 
 fn unregister(name: ClassName) -> BOOL {
@@ -363,7 +379,7 @@ pub unsafe extern "win64" fn UnregisterClassA(name: LPCSTR, _inst: HINSTANCE) ->
 
 unsafe fn fill_info(c: &Class, out: *mut WNDCLASSEX, ex: bool) {
     if ex {
-        let o = &mut *out;
+        let mut o = std::ptr::read_unaligned(out);
         o.style = c.style.load(Ordering::Relaxed);
         o.wndproc = c.wndproc.load(Ordering::Relaxed);
         o.cls_extra = c.cls_extra;
@@ -374,9 +390,11 @@ unsafe fn fill_info(c: &Class, out: *mut WNDCLASSEX, ex: bool) {
         o.background = c.background.load(Ordering::Relaxed);
         o.menu_name = c.menu_name.load(Ordering::Relaxed);
         o.icon_sm = c.icon_sm.load(Ordering::Relaxed);
-        // class_name is left as passed in by the caller (documented behaviour).
+        // cb_size and class_name are preserved as passed by the caller.
+        std::ptr::write_unaligned(out, o);
     } else {
-        let o = &mut *(out as *mut WNDCLASS);
+        let out_plain = out as *mut WNDCLASS;
+        let mut o = std::ptr::read_unaligned(out_plain);
         o.style = c.style.load(Ordering::Relaxed);
         o.wndproc = c.wndproc.load(Ordering::Relaxed);
         o.cls_extra = c.cls_extra;
@@ -386,6 +404,7 @@ unsafe fn fill_info(c: &Class, out: *mut WNDCLASSEX, ex: bool) {
         o.cursor = *c.cursor.lock().unwrap();
         o.background = c.background.load(Ordering::Relaxed);
         o.menu_name = c.menu_name.load(Ordering::Relaxed);
+        std::ptr::write_unaligned(out_plain, o);
     }
 }
 
@@ -562,6 +581,85 @@ mod tests {
                 "Segoe UI"
             );
             assert_eq!((ncm_w.as_ptr().add(500) as *const i32).read_unaligned(), 4);
+        }
+    }
+
+    #[test]
+    fn register_class_ex_preserves_icon_sm_menu_name_and_unaligned_io() {
+        unsafe {
+            let name_ex = crate::strings::to_wide_z("TestClassExFieldsUnaligned");
+            let wcx = WNDCLASSEX {
+                cb_size: std::mem::size_of::<WNDCLASSEX>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                wndproc: proc_ as *const () as usize,
+                cls_extra: 4,
+                wnd_extra: 12,
+                instance: 0x1000_0000,
+                icon: 0x1111,
+                cursor: 0x2222,
+                background: 0x3333,
+                menu_name: 0x4444,
+                class_name: name_ex.as_ptr() as usize,
+                icon_sm: 0x5555,
+            };
+            // Deliberately misalign guest struct buffer by 1 byte.
+            let mut raw_in = vec![0u8; std::mem::size_of::<WNDCLASSEX>() + 1];
+            let unaligned_in = raw_in.as_mut_ptr().add(1) as *mut WNDCLASSEX;
+            assert!(!unaligned_in.is_aligned());
+            std::ptr::write_unaligned(unaligned_in, wcx);
+            let atom = RegisterClassExW(unaligned_in);
+            assert!(atom >= 0xC000);
+
+            // Query into an unaligned output buffer with sentinel cb_size and class_name.
+            let mut raw_out = vec![0u8; std::mem::size_of::<WNDCLASSEX>() + 1];
+            let unaligned_out = raw_out.as_mut_ptr().add(1) as *mut WNDCLASSEX;
+            std::ptr::write_unaligned(
+                unaligned_out,
+                WNDCLASSEX {
+                    cb_size: 0xDEAD_BEEF,
+                    style: 0,
+                    wndproc: 0,
+                    cls_extra: 0,
+                    wnd_extra: 0,
+                    instance: 0,
+                    icon: 0,
+                    cursor: 0,
+                    background: 0,
+                    menu_name: 0,
+                    class_name: 0x7777,
+                    icon_sm: 0,
+                },
+            );
+            assert_eq!(GetClassInfoExW(0x1000_0000 as HINSTANCE, name_ex.as_ptr(), unaligned_out), atom as BOOL);
+            let got = std::ptr::read_unaligned(unaligned_out);
+            assert_eq!(got.cb_size, 0xDEAD_BEEF, "GetClassInfoEx must preserve caller cbSize");
+            assert_eq!(got.class_name, 0x7777, "GetClassInfoEx must preserve caller lpszClassName");
+            assert_eq!(got.icon, 0x1111);
+            assert_eq!(got.icon_sm, 0x5555, "RegisterClassEx must preserve distinct hIconSm");
+            assert_eq!(got.menu_name, 0x4444, "RegisterClassEx must preserve lpszMenuName");
+            assert_eq!(UnregisterClassW(name_ex.as_ptr(), std::ptr::null_mut()), TRUE);
+
+            // Plain RegisterClassW preserves menu_name and leaves icon_sm as 0 (not copied from icon).
+            let name_plain = crate::strings::to_wide_z("TestClassPlainMenu");
+            let wc = WNDCLASS {
+                style: CS_DBLCLKS,
+                wndproc: proc_ as *const () as usize,
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance: 0,
+                icon: 0x8888,
+                cursor: 0,
+                background: 0,
+                menu_name: 0x9999,
+                class_name: name_plain.as_ptr() as usize,
+            };
+            let atom2 = RegisterClassW(&wc);
+            assert!(atom2 >= 0xC000);
+            let cls2 = find(&ClassName::Atom(atom2)).unwrap();
+            assert_eq!(cls2.icon.load(Ordering::Relaxed), 0x8888);
+            assert_eq!(cls2.icon_sm.load(Ordering::Relaxed), 0);
+            assert_eq!(cls2.menu_name.load(Ordering::Relaxed), 0x9999);
+            assert_eq!(UnregisterClassW(name_plain.as_ptr(), std::ptr::null_mut()), TRUE);
         }
     }
 }

@@ -202,7 +202,14 @@ pub unsafe fn check_feature_support(feature: u32, data: &mut [u8]) -> Result<(),
         // D3D12_OPTIONS2 {DepthBoundsTestSupported, ProgrammableSamplePositionsTier}
         18 => {
             need(8)?;
-            put(data, &[F, 0]);
+            let prog_tier = if crate::metal::device()
+                .is_some_and(|d| d.supports_programmable_sample_positions())
+            {
+                1u32 // D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_1 (single-pixel pattern on Metal)
+            } else {
+                0u32
+            };
+            put(data, &[F, prog_tier]);
         }
         // SHADER_CACHE {SupportFlags}: SINGLE_PSO | LIBRARY would promise
         // GetCachedBlob reuse; report none.

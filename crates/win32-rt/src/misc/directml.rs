@@ -11,6 +11,9 @@ mod abi;
 mod com_objs;
 mod graph;
 mod ops;
+mod ops_grad;
+mod ops_nn;
+mod ops_tensor;
 
 pub use abi::*;
 

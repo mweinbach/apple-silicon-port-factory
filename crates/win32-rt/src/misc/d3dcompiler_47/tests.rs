@@ -1,7 +1,8 @@
 use super::dxbc::{
     build_dxbc_container, dxbc_checksum, strip_dxbc_container, D3DCOMPILER_STRIP_DEBUG_INFO,
-    D3DCOMPILER_STRIP_PRIVATE_DATA, D3DCOMPILER_STRIP_REFLECTION_DATA,
-    D3D_BLOB_INPUT_AND_OUTPUT_SIGNATURE_BLOB, D3D_BLOB_PRIVATE_DATA, D3D_BLOB_ROOT_SIGNATURE,
+    D3DCOMPILER_STRIP_PRIVATE_DATA, D3DCOMPILER_STRIP_REFLECTION_DATA, D3D_BLOB_ALL_SIGNATURE_BLOB,
+    D3D_BLOB_INPUT_AND_OUTPUT_SIGNATURE_BLOB, D3D_BLOB_INPUT_SIGNATURE_BLOB, D3D_BLOB_PRIVATE_DATA,
+    D3D_BLOB_ROOT_SIGNATURE,
 };
 use super::preproc::{D3dShaderMacro, D3D_COMPILE_STANDARD_FILE_INCLUDE};
 use super::reflect::{
@@ -1100,5 +1101,75 @@ void CSMain(uint3 tid : SV_DispatchThreadID) {
             diag.contains("error") || diag.contains("undeclared"),
             "expected real compiler diagnostic, got: {diag:?}"
         );
+    }
+}
+
+#[test]
+fn get_blob_part_flags_and_composite_signature_requirements() {
+    let isg1 = build_synthetic_sig1(&[("POSITION", 0, 0, 0, 3, 0x7, 0x7, 0, 0)]);
+    let osg1 = build_synthetic_sig1(&[("SV_Position", 0, 0, 1, 3, 0xF, 0x0, 0, 0)]);
+    let psg1 = build_synthetic_sig1(&[("SV_TessFactor", 0, 0, 13, 3, 0x1, 0x0, 0, 0)]);
+
+    let input_only = build_test_dxbc(&[(*b"ISG1", &isg1)]);
+    let input_output = build_test_dxbc(&[(*b"ISG1", &isg1), (*b"OSG1", &osg1)]);
+    let all_sigs = build_test_dxbc(&[(*b"ISG1", &isg1), (*b"OSG1", &osg1), (*b"PSG1", &psg1)]);
+
+    unsafe {
+        // Non-zero flags must be rejected with D3DERR_INVALIDCALL.
+        let mut out: *mut c_void = 0x1usize as *mut c_void;
+        assert_eq!(
+            D3DGetBlobPart(
+                input_output.as_ptr().cast(),
+                input_output.len(),
+                D3D_BLOB_INPUT_SIGNATURE_BLOB,
+                1,
+                &mut out,
+            ),
+            D3DERR_INVALIDCALL
+        );
+        assert!(out.is_null());
+
+        // INPUT_AND_OUTPUT_SIGNATURE_BLOB requires BOTH input and output signatures.
+        assert_eq!(
+            D3DGetBlobPart(
+                input_only.as_ptr().cast(),
+                input_only.len(),
+                D3D_BLOB_INPUT_AND_OUTPUT_SIGNATURE_BLOB,
+                0,
+                &mut out,
+            ),
+            E_FAIL
+        );
+        assert!(out.is_null());
+
+        // ALL_SIGNATURE_BLOB requires input, output, AND patch constant signatures.
+        assert_eq!(
+            D3DGetBlobPart(
+                input_output.as_ptr().cast(),
+                input_output.len(),
+                D3D_BLOB_ALL_SIGNATURE_BLOB,
+                0,
+                &mut out,
+            ),
+            E_FAIL
+        );
+        assert!(out.is_null());
+
+        assert_eq!(
+            D3DGetBlobPart(
+                all_sigs.as_ptr().cast(),
+                all_sigs.len(),
+                D3D_BLOB_ALL_SIGNATURE_BLOB,
+                0,
+                &mut out,
+            ),
+            S_OK
+        );
+        let bytes = take_blob_bytes(out);
+        let chunks = parse_chunk_fourccs(&bytes);
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].0, *b"ISG1");
+        assert_eq!(chunks[1].0, *b"OSG1");
+        assert_eq!(chunks[2].0, *b"PSG1");
     }
 }

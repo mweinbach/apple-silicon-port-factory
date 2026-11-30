@@ -250,6 +250,13 @@ impl Device {
         self.dev.supportsTextureSampleCount(samples as usize)
     }
 
+    /// True when the active Metal device supports programmable MSAA sample positions
+    /// (`-[MTLDevice areProgrammableSamplePositionsSupported]`).
+    #[inline]
+    pub fn supports_programmable_sample_positions(&self) -> bool {
+        self.dev.areProgrammableSamplePositionsSupported()
+    }
+
     /// True when the active GPU supports macOS 27 hardware `MTLTextureViewDescriptor.minLOD`
     /// (`Apple10`+; `Apple9` asserts `device does not support TextureViewMinLOD` under Metal
     /// validation) AND `PORT_METAL41_VIEW_MIN_LOD` / `PORT_METAL41` is enabled.

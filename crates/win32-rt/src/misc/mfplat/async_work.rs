@@ -1,10 +1,16 @@
-//! `IMFAsyncResult`, `MFCreateAsyncResult`, `MFInvokeCallback`, and Media Foundation
-//! work queues (`MFAllocateWorkQueue`, `MFUnlockWorkQueue`, `MFPutWorkItem`, `MFPutWorkItemEx`).
+//! `IMFAsyncResult`, `MFCreateAsyncResult`, `MFInvokeCallback`, Media Foundation
+//! work queues (`MFAllocateWorkQueue`, `MFAllocateSerialWorkQueue`, `MFLockWorkQueue`,
+//! `MFUnlockWorkQueue`, `MFPutWorkItem[2]`, `MFPutWorkItemEx[2]`), and scheduled
+//! timer work items (`MFScheduleWorkItem[Ex]`, `MFCancelWorkItem`, `MFGetTimerPeriodicity`).
+//!
+//! Serial work queue FIFO chaining and scheduled timer cancellation are based on
+//! Wine 11.23 `dlls/rtworkq/queue.c` and `dlls/mfplat/queue.c` (`LGPL-2.1-or-later`).
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::com::{
     com_call_add_ref, com_call_release, com_call_slot, read_guid, register_vtable,
@@ -16,6 +22,7 @@ use super::{
     IID_IMFAsyncResult, MFASYNC_CALLBACK_QUEUE_IO, MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION,
     MFASYNC_CALLBACK_QUEUE_MULTITHREADED, MFASYNC_CALLBACK_QUEUE_RT,
     MFASYNC_CALLBACK_QUEUE_STANDARD, MFASYNC_CALLBACK_QUEUE_TIMER, MF_E_INVALID_WORKQUEUE,
+    MF_E_NOT_FOUND,
 };
 
 // ============================================================================
@@ -382,8 +389,14 @@ fn spawn_mf_worker(body: Box<dyn FnOnce() -> u32 + Send>) -> bool {
     crate::thread::spawn(body, 256 * 1024, false, false).is_ok()
 }
 
+struct QueuedWorkItem {
+    async_res: usize, // AddRef'd IMFAsyncResult*
+    priority: i32,
+    on_done: Option<Box<dyn FnOnce() + Send>>,
+}
+
 struct WorkQueueInner {
-    items: VecDeque<usize>, // AddRef'd IMFAsyncResult*
+    items: VecDeque<QueuedWorkItem>,
     closed: bool,
     /// Workers whose OS thread creation succeeded and have not yet exited.
     live_workers: usize,
@@ -391,6 +404,18 @@ struct WorkQueueInner {
     spawning_workers: usize,
     idle_workers: usize,
     max_workers: usize,
+}
+
+fn push_by_priority(items: &mut VecDeque<QueuedWorkItem>, item: QueuedWorkItem) {
+    if items.is_empty() || item.priority <= items.back().unwrap().priority {
+        items.push_back(item);
+        return;
+    }
+    let pos = items
+        .iter()
+        .position(|existing| existing.priority < item.priority)
+        .unwrap_or(items.len());
+    items.insert(pos, item);
 }
 
 struct WorkQueue {
@@ -439,24 +464,27 @@ impl WorkQueue {
                     break;
                 };
                 unsafe {
-                    let _ = invoke_callback_direct(item as *mut c_void);
-                    com_call_release(item as *mut c_void);
+                    let _ = invoke_callback_direct(item.async_res as *mut c_void);
+                    com_call_release(item.async_res as *mut c_void);
+                }
+                if let Some(on_done) = item.on_done {
+                    on_done();
                 }
             }
             0
         })
     }
 
-    fn enqueue(self: &Arc<Self>, async_res: usize) -> HRESULT {
-        self.enqueue_with(async_res, spawn_mf_worker)
+    fn enqueue_item(self: &Arc<Self>, item: QueuedWorkItem) -> HRESULT {
+        self.enqueue_item_with(item, spawn_mf_worker)
     }
 
-    fn enqueue_with<F>(self: &Arc<Self>, async_res: usize, spawner: F) -> HRESULT
+    fn enqueue_item_with<F>(self: &Arc<Self>, item: QueuedWorkItem, spawner: F) -> HRESULT
     where
         F: FnOnce(Box<dyn FnOnce() -> u32 + Send>) -> bool,
     {
         enum Action {
-            SpawnInitial,
+            SpawnInitial(QueuedWorkItem),
             Accepted { spawn_extra: bool },
         }
 
@@ -474,10 +502,10 @@ impl WorkQueue {
                         continue;
                     }
                     st.spawning_workers += 1;
-                    break Action::SpawnInitial;
+                    break Action::SpawnInitial(item);
                 }
                 // At least one confirmed live worker exists to drain `st.items`.
-                st.items.push_back(async_res);
+                push_by_priority(&mut st.items, item);
                 let total_workers = st.live_workers + st.spawning_workers;
                 let spawn_extra =
                     st.items.len() > st.idle_workers && total_workers < st.max_workers;
@@ -490,7 +518,7 @@ impl WorkQueue {
         };
 
         match action {
-            Action::SpawnInitial => {
+            Action::SpawnInitial(item) => {
                 let ok = spawner(self.make_worker_body());
                 let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 st.spawning_workers = st.spawning_workers.saturating_sub(1);
@@ -509,7 +537,7 @@ impl WorkQueue {
                     }
                     return MF_E_INVALID_WORKQUEUE;
                 }
-                st.items.push_back(async_res);
+                push_by_priority(&mut st.items, item);
                 self.cv.notify_one();
                 S_OK
             }
@@ -541,9 +569,138 @@ impl WorkQueue {
     }
 }
 
+/// Strictly serialized FIFO work queue delegating execution to a target queue
+/// (based on Wine 11.23 `dlls/rtworkq/queue.c` `serial_queue_ops`).
+struct SerialWorkQueueInner {
+    pending: VecDeque<QueuedWorkItem>,
+    in_flight: bool,
+    closed: bool,
+}
+
+struct SerialWorkQueue {
+    target_queue_id: u32,
+    inner: Mutex<SerialWorkQueueInner>,
+}
+
+impl SerialWorkQueue {
+    fn new(target_queue_id: u32) -> Arc<Self> {
+        Arc::new(Self {
+            target_queue_id,
+            inner: Mutex::new(SerialWorkQueueInner {
+                pending: VecDeque::new(),
+                in_flight: false,
+                closed: false,
+            }),
+        })
+    }
+
+    fn wrap_for_target(self: &Arc<Self>, mut item: QueuedWorkItem) -> QueuedWorkItem {
+        let q = Arc::clone(self);
+        let prev_done = item.on_done.take();
+        item.on_done = Some(Box::new(move || {
+            if let Some(f) = prev_done {
+                f();
+            }
+            q.advance_after_completion();
+        }));
+        item
+    }
+
+    fn enqueue_item(self: &Arc<Self>, item: QueuedWorkItem) -> HRESULT {
+        let dispatch_now = {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return MF_E_INVALID_WORKQUEUE;
+            }
+            if st.in_flight {
+                push_by_priority(&mut st.pending, item);
+                None
+            } else {
+                st.in_flight = true;
+                Some(item)
+            }
+        };
+
+        if let Some(item) = dispatch_now {
+            let hr = match lookup_queue(self.target_queue_id) {
+                Some(target) => target.enqueue_item(self.wrap_for_target(item)),
+                None => MF_E_INVALID_WORKQUEUE,
+            };
+            if hr < 0 {
+                // Another thread may have pushed into `st.pending` while `in_flight` was true;
+                // advance/drain pending items instead of stranding them with `in_flight = false`.
+                self.advance_after_completion();
+                return hr;
+            }
+        }
+        S_OK
+    }
+
+    fn advance_after_completion(self: &Arc<Self>) {
+        loop {
+            let next = {
+                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                match st.pending.pop_front() {
+                    Some(item) => Some(item),
+                    None => {
+                        st.in_flight = false;
+                        None
+                    }
+                }
+            };
+            let Some(item) = next else {
+                return;
+            };
+            let Some(target) = lookup_queue(self.target_queue_id) else {
+                unsafe { com_call_release(item.async_res as *mut c_void) };
+                continue;
+            };
+            let ar_raw = item.async_res;
+            let wrapped = self.wrap_for_target(item);
+            if target.enqueue_item(wrapped) >= 0 {
+                return;
+            }
+            unsafe { com_call_release(ar_raw as *mut c_void) };
+        }
+    }
+
+    fn close(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        st.closed = true;
+    }
+}
+
+#[derive(Clone)]
+enum QueueHandle {
+    Pool(Arc<WorkQueue>),
+    Serial(Arc<SerialWorkQueue>),
+}
+
+impl QueueHandle {
+    fn enqueue_item(&self, item: QueuedWorkItem) -> HRESULT {
+        match self {
+            QueueHandle::Pool(q) => q.enqueue_item(item),
+            QueueHandle::Serial(q) => q.enqueue_item(item),
+        }
+    }
+
+    fn close_and_target(&self) -> Option<u32> {
+        match self {
+            QueueHandle::Pool(q) => {
+                q.close();
+                None
+            }
+            QueueHandle::Serial(q) => {
+                q.close();
+                Some(q.target_queue_id)
+            }
+        }
+    }
+}
+
 struct WorkQueueRegistry {
     standard: HashMap<u32, Arc<WorkQueue>>,
-    custom: HashMap<u32, (u32, Arc<WorkQueue>)>, // id -> (lock_count, queue)
+    custom: HashMap<u32, (u32, QueueHandle)>, // id -> (lock_count, queue)
     next_custom_id: u32,
 }
 
@@ -554,6 +711,16 @@ impl WorkQueueRegistry {
             custom: HashMap::new(),
             // Private/custom work queue IDs sit in the upper 16 bits (MFASYNC_CALLBACK_QUEUE_PRIVATE_MASK).
             next_custom_id: 0x0001_0001,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        loop {
+            let id = self.next_custom_id;
+            self.next_custom_id = self.next_custom_id.wrapping_add(1).max(0x0001_0001);
+            if !self.custom.contains_key(&id) {
+                return id;
+            }
         }
     }
 }
@@ -584,17 +751,17 @@ fn standard_queue_concurrency(dw_queue: u32) -> usize {
     }
 }
 
-fn lookup_queue(dw_queue: u32) -> Option<Arc<WorkQueue>> {
+fn lookup_queue(dw_queue: u32) -> Option<QueueHandle> {
     let mut reg = work_queues().lock().unwrap_or_else(|e| e.into_inner());
     if is_standard_queue(dw_queue) {
         let concurrency = standard_queue_concurrency(dw_queue);
-        return Some(Arc::clone(
+        return Some(QueueHandle::Pool(Arc::clone(
             reg.standard
                 .entry(dw_queue)
                 .or_insert_with(|| WorkQueue::new(concurrency)),
-        ));
+        )));
     }
-    reg.custom.get(&dw_queue).map(|(_, q)| Arc::clone(q))
+    reg.custom.get(&dw_queue).map(|(_, q)| q.clone())
 }
 
 pub(super) unsafe fn allocate_work_queue(pdw_work_queue: *mut u32) -> HRESULT {
@@ -602,33 +769,79 @@ pub(super) unsafe fn allocate_work_queue(pdw_work_queue: *mut u32) -> HRESULT {
         return E_POINTER;
     }
     let mut reg = work_queues().lock().unwrap_or_else(|e| e.into_inner());
-    let id = reg.next_custom_id;
-    reg.next_custom_id = reg.next_custom_id.wrapping_add(1).max(0x0001_0001);
-    reg.custom.insert(id, (1, WorkQueue::new(1)));
+    let id = reg.alloc_id();
+    reg.custom.insert(id, (1, QueueHandle::Pool(WorkQueue::new(1))));
     std::ptr::write_unaligned(pdw_work_queue, id);
     S_OK
 }
 
-pub(super) fn unlock_work_queue(dw_work_queue: u32) -> HRESULT {
+pub(super) unsafe fn allocate_serial_work_queue(
+    dw_target_queue: u32,
+    pdw_work_queue: *mut u32,
+) -> HRESULT {
+    if pdw_work_queue.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(pdw_work_queue, 0);
+    let mut reg = work_queues().lock().unwrap_or_else(|e| e.into_inner());
+    if is_standard_queue(dw_target_queue) {
+        let concurrency = standard_queue_concurrency(dw_target_queue);
+        reg.standard
+            .entry(dw_target_queue)
+            .or_insert_with(|| WorkQueue::new(concurrency));
+    } else if let Some((refs, _)) = reg.custom.get_mut(&dw_target_queue) {
+        *refs = refs.saturating_add(1);
+    } else {
+        return MF_E_INVALID_WORKQUEUE;
+    }
+    let id = reg.alloc_id();
+    reg.custom.insert(
+        id,
+        (1, QueueHandle::Serial(SerialWorkQueue::new(dw_target_queue))),
+    );
+    std::ptr::write_unaligned(pdw_work_queue, id);
+    S_OK
+}
+
+pub(super) fn lock_work_queue(dw_work_queue: u32) -> HRESULT {
     if is_standard_queue(dw_work_queue) {
         return S_OK;
     }
-    let to_close = {
-        let mut reg = work_queues().lock().unwrap_or_else(|e| e.into_inner());
-        let Some((refs, _)) = reg.custom.get_mut(&dw_work_queue) else {
-            return MF_E_INVALID_WORKQUEUE;
-        };
-        if *refs > 1 {
-            *refs -= 1;
-            None
-        } else {
-            reg.custom.remove(&dw_work_queue).map(|(_, q)| q)
-        }
+    let mut reg = work_queues().lock().unwrap_or_else(|e| e.into_inner());
+    let Some((refs, _)) = reg.custom.get_mut(&dw_work_queue) else {
+        return MF_E_INVALID_WORKQUEUE;
     };
-    if let Some(q) = to_close {
-        q.close();
-    }
+    *refs = refs.saturating_add(1);
     S_OK
+}
+
+pub(super) fn unlock_work_queue(mut dw_work_queue: u32) -> HRESULT {
+    let mut first = true;
+    loop {
+        if is_standard_queue(dw_work_queue) {
+            return S_OK;
+        }
+        let to_close = {
+            let mut reg = work_queues().lock().unwrap_or_else(|e| e.into_inner());
+            let Some((refs, _)) = reg.custom.get_mut(&dw_work_queue) else {
+                return if first { MF_E_INVALID_WORKQUEUE } else { S_OK };
+            };
+            if *refs > 1 {
+                *refs -= 1;
+                None
+            } else {
+                reg.custom.remove(&dw_work_queue).map(|(_, q)| q)
+            }
+        };
+        first = false;
+        let Some(q) = to_close else {
+            return S_OK;
+        };
+        match q.close_and_target() {
+            Some(target_id) => dw_work_queue = target_id,
+            None => return S_OK,
+        }
+    }
 }
 
 /// Query `IMFAsyncCallback::GetParameters` (slot 3) to honor a callback's preferred work queue,
@@ -653,7 +866,11 @@ pub(super) unsafe fn callback_preferred_queue(p_callback: *mut c_void) -> u32 {
     }
 }
 
-pub(super) unsafe fn put_work_item_ex(dw_queue: u32, p_result: *mut c_void) -> HRESULT {
+pub(super) unsafe fn put_work_item_ex2(
+    dw_queue: u32,
+    l_priority: i32,
+    p_result: *mut c_void,
+) -> HRESULT {
     if p_result.is_null() {
         return E_INVALIDARG;
     }
@@ -669,15 +886,24 @@ pub(super) unsafe fn put_work_item_ex(dw_queue: u32, p_result: *mut c_void) -> H
     }
 
     com_call_add_ref(p_result);
-    let hr = q.enqueue(p_result as usize);
+    let hr = q.enqueue_item(QueuedWorkItem {
+        async_res: p_result as usize,
+        priority: l_priority,
+        on_done: None,
+    });
     if hr < 0 {
         com_call_release(p_result);
     }
     hr
 }
 
-pub(super) unsafe fn put_work_item(
+pub(super) unsafe fn put_work_item_ex(dw_queue: u32, p_result: *mut c_void) -> HRESULT {
+    put_work_item_ex2(dw_queue, 0, p_result)
+}
+
+pub(super) unsafe fn put_work_item2(
     dw_queue: u32,
+    l_priority: i32,
     p_callback: *mut c_void,
     p_state: *mut c_void,
 ) -> HRESULT {
@@ -692,9 +918,206 @@ pub(super) unsafe fn put_work_item(
     if hr < 0 {
         return hr;
     }
-    let hr = put_work_item_ex(dw_queue, async_res);
+    let hr = put_work_item_ex2(dw_queue, l_priority, async_res);
     com_call_release(async_res);
     hr
+}
+
+pub(super) unsafe fn put_work_item(
+    dw_queue: u32,
+    p_callback: *mut c_void,
+    p_state: *mut c_void,
+) -> HRESULT {
+    put_work_item2(dw_queue, 0, p_callback, p_state)
+}
+
+// ============================================================================
+// Scheduled Timer Work Items (MFScheduleWorkItem[Ex] / MFCancelWorkItem)
+// ============================================================================
+
+const SCHEDULED_ITEM_KEY_TAG: u64 = 0x2000_0000_0000_0000;
+static NEXT_TIMER_KEY_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ScheduledEntry {
+    key: u64,
+    deadline: Instant,
+    async_res: usize, // AddRef'd IMFAsyncResult*
+}
+
+struct TimerSchedulerState {
+    entries: Vec<ScheduledEntry>,
+    thread_started: bool,
+}
+
+struct TimerScheduler {
+    state: Mutex<TimerSchedulerState>,
+    cv: Condvar,
+}
+
+fn timer_scheduler() -> &'static TimerScheduler {
+    static SCHED: OnceLock<TimerScheduler> = OnceLock::new();
+    SCHED.get_or_init(|| TimerScheduler {
+        state: Mutex::new(TimerSchedulerState {
+            entries: Vec::new(),
+            thread_started: false,
+        }),
+        cv: Condvar::new(),
+    })
+}
+
+fn ensure_timer_thread_started(sched: &'static TimerScheduler) -> bool {
+    let should_spawn = {
+        let mut st = sched.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.thread_started {
+            return true;
+        }
+        st.thread_started = true;
+        true
+    };
+    if !should_spawn {
+        return true;
+    }
+    let ok = spawn_mf_worker(Box::new(move || {
+        loop {
+            let due: Vec<usize> = {
+                let mut st = sched.state.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let now = Instant::now();
+                    if st.entries.is_empty() {
+                        st = sched.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    let earliest = st.entries.iter().map(|e| e.deadline).min().unwrap();
+                    if earliest <= now {
+                        let mut ready = Vec::new();
+                        let mut i = 0;
+                        while i < st.entries.len() {
+                            if st.entries[i].deadline <= now {
+                                ready.push(st.entries.swap_remove(i).async_res);
+                            } else {
+                                i += 1;
+                            }
+                        }
+                        break ready;
+                    }
+                    let wait = earliest.saturating_duration_since(now);
+                    let (next_st, _) = sched
+                        .cv
+                        .wait_timeout(st, wait)
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = next_st;
+                }
+            };
+            for ar in due {
+                unsafe {
+                    let _ = invoke_callback(ar as *mut c_void);
+                    com_call_release(ar as *mut c_void);
+                }
+            }
+        }
+    }));
+    if !ok {
+        let mut st = sched.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.thread_started = false;
+    }
+    ok
+}
+
+pub(super) unsafe fn schedule_work_item_ex(
+    p_result: *mut c_void,
+    timeout_ms: i64,
+    p_key: *mut u64,
+) -> HRESULT {
+    if p_result.is_null() {
+        return E_INVALIDARG;
+    }
+    let Some(target) = extract_async_target(p_result) else {
+        return E_INVALIDARG;
+    };
+    if target.callback != 0 {
+        com_call_release(target.callback as *mut c_void);
+    }
+
+    let sched = timer_scheduler();
+    if !ensure_timer_thread_started(sched) {
+        return E_FAIL;
+    }
+
+    // Per Win32 MFScheduleWorkItem & Wine 11.23 RtwqScheduleWorkItem:
+    // negative timeout is relative milliseconds; 0 (or past absolute time) fires immediately.
+    // Clamp extreme delays and use checked_add so huge negative timeouts (e.g. i64::MIN) never panic.
+    const MAX_SCHEDULE_DELAY_MS: u64 = 100 * 365 * 24 * 3600 * 1000;
+    let delay = if timeout_ms < 0 {
+        Duration::from_millis(timeout_ms.unsigned_abs().min(MAX_SCHEDULE_DELAY_MS))
+    } else {
+        Duration::ZERO
+    };
+    let now = Instant::now();
+    let deadline = now
+        .checked_add(delay)
+        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 3600));
+    let seq = NEXT_TIMER_KEY_SEQ.fetch_add(1, Ordering::Relaxed) & 0x0FFF_FFFF_FFFF_FFFF;
+    let key = SCHEDULED_ITEM_KEY_TAG | seq.max(1);
+
+    com_call_add_ref(p_result);
+    {
+        let mut st = sched.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.entries.push(ScheduledEntry {
+            key,
+            deadline,
+            async_res: p_result as usize,
+        });
+        sched.cv.notify_all();
+    }
+    if !p_key.is_null() {
+        std::ptr::write_unaligned(p_key, key);
+    }
+    S_OK
+}
+
+pub(super) unsafe fn schedule_work_item(
+    p_callback: *mut c_void,
+    p_state: *mut c_void,
+    timeout_ms: i64,
+    p_key: *mut u64,
+) -> HRESULT {
+    if p_callback.is_null() {
+        return E_INVALIDARG;
+    }
+    let mut async_res: *mut c_void = std::ptr::null_mut();
+    let hr = create_async_result(std::ptr::null_mut(), p_callback, p_state, &mut async_res);
+    if hr < 0 {
+        return hr;
+    }
+    let hr = schedule_work_item_ex(async_res, timeout_ms, p_key);
+    com_call_release(async_res);
+    hr
+}
+
+pub(super) unsafe fn cancel_work_item(key: u64) -> HRESULT {
+    let sched = timer_scheduler();
+    let removed = {
+        let mut st = sched.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = st.entries.iter().position(|e| e.key == key) {
+            Some(st.entries.swap_remove(pos).async_res)
+        } else {
+            None
+        }
+    };
+    if let Some(ar) = removed {
+        com_call_release(ar as *mut c_void);
+        S_OK
+    } else {
+        MF_E_NOT_FOUND
+    }
+}
+
+pub(super) unsafe fn get_timer_periodicity(pdw_periodicity: *mut u32) -> HRESULT {
+    if pdw_periodicity.is_null() {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(pdw_periodicity, 10);
+    S_OK
 }
 
 #[cfg(test)]
@@ -724,7 +1147,13 @@ pub(super) fn test_concurrent_initial_spawn_failure(
                 S_OK
             );
         }
-        let hr = q1.enqueue_with(ar as usize, |_body| {
+        let hr = q1.enqueue_item_with(
+            QueuedWorkItem {
+                async_res: ar as usize,
+                priority: 0,
+                on_done: None,
+            },
+            |_body| {
             {
                 let (m, cv) = &*entered1;
                 *m.lock().unwrap() = true;
@@ -768,7 +1197,13 @@ pub(super) fn test_concurrent_initial_spawn_failure(
                 S_OK
             );
         }
-        let hr = q2.enqueue_with(ar as usize, move |body| {
+        let hr = q2.enqueue_item_with(
+            QueuedWorkItem {
+                async_res: ar as usize,
+                priority: 0,
+                on_done: None,
+            },
+            move |body| {
             if t2_succeeds {
                 spawn_mf_worker(body)
             } else {

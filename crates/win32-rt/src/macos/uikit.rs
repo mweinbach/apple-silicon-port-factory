@@ -583,32 +583,37 @@ mod tests {
     #[test]
     fn host_surface_attach_bind_resize_detach_lifecycle() {
         let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let fake_layer = 0xDEAD_BEEFusize as *mut c_void;
-        let hwnd = 0x0009_1050usize;
+        super::display::with_test_displays(
+            super::display::build_displays(&[], 28.0, false),
+            || {
+                let fake_layer = 0xDEAD_BEEFusize as *mut c_void;
+                let hwnd = 0x0009_1050usize;
 
-        attach_host_surface(fake_layer, 2532, 1170, 3.0);
-        let desc = NativeDesc {
-            client: RECT::new(0, 0, 1280, 720),
-            style: 0,
-            exstyle: 0,
-            title: "iOS Test".into(),
-            topmost: false,
-            dblclks: false,
-        };
-        assert!(window_create(hwnd, desc));
-        assert_eq!(super::super::metal_layer_for_hwnd(hwnd), Some(fake_layer));
-        let sh = super::super::window_shared(hwnd).expect("shared registered");
-        assert_eq!(sh.client_size(), (2532, 1170));
-        assert!(!sh.occluded.load(Ordering::Acquire));
+                attach_host_surface(fake_layer, 2532, 1170, 3.0);
+                let desc = NativeDesc {
+                    client: RECT::new(0, 0, 1280, 720),
+                    style: 0,
+                    exstyle: 0,
+                    title: "iOS Test".into(),
+                    topmost: false,
+                    dblclks: false,
+                };
+                assert!(window_create(hwnd, desc));
+                assert_eq!(super::super::metal_layer_for_hwnd(hwnd), Some(fake_layer));
+                let sh = super::super::window_shared(hwnd).expect("shared registered");
+                assert_eq!(sh.client_size(), (2532, 1170));
+                assert!(!sh.occluded.load(Ordering::Acquire));
 
-        resize_host_surface(1170, 2532, 3.0);
-        assert_eq!(sh.client_size(), (1170, 2532));
+                resize_host_surface(1170, 2532, 3.0);
+                assert_eq!(sh.client_size(), (1170, 2532));
 
-        detach_host_surface();
-        assert!(sh.occluded.load(Ordering::Acquire));
+                detach_host_surface();
+                assert!(sh.occluded.load(Ordering::Acquire));
 
-        window_destroy(hwnd);
-        assert!(super::super::window_shared(hwnd).is_none());
+                window_destroy(hwnd);
+                assert!(super::super::window_shared(hwnd).is_none());
+            },
+        );
     }
 
     #[test]

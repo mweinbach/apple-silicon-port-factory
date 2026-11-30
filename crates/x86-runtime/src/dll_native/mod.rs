@@ -333,7 +333,7 @@ unsafe fn pe_ro_sections(base: usize, size: usize) -> Vec<(usize, usize)> {
     const MEM_READ: u32 = 0x4000_0000;
     const MEM_WRITE: u32 = 0x8000_0000;
     let mut out = Vec::new();
-    if base == 0 || size < 0x400 {
+    if base == 0 || size < 0x400 || !crate::exe::vm_range_readable(base, 0x400) {
         return out;
     }
     let rd16 = |off: usize| core::ptr::read_unaligned((base + off) as *const u16);
@@ -342,12 +342,18 @@ unsafe fn pe_ro_sections(base: usize, size: usize) -> Vec<(usize, usize)> {
         return out;
     }
     let nt = rd32(0x3C) as usize;
-    if nt + 24 > size || rd32(nt) != 0x0000_4550 {
+    if nt.checked_add(24).is_none_or(|e| e > size)
+        || !crate::exe::vm_range_readable(base, nt + 24)
+        || rd32(nt) != 0x0000_4550
+    {
         return out;
     }
     let nsec = rd16(nt + 6) as usize;
     let table = nt + 24 + rd16(nt + 20) as usize;
-    if table + nsec * 40 > size {
+    let Some(table_end) = table.checked_add(nsec.saturating_mul(40)) else {
+        return out;
+    };
+    if table_end > size || !crate::exe::vm_range_readable(base, table_end) {
         return out;
     }
     for i in 0..nsec {
@@ -376,8 +382,18 @@ pub fn in_ro_section(code: u64, a: u64, len: u64) -> bool {
         c >= img.0 && c - img.0 < img.1 && secs.iter().any(|&(s, e)| a >= s && end <= e)
     };
     let exe_base = crate::exe::base();
-    // (Unit tests keep the default exe base/size with nothing mapped there.)
-    if !cfg!(test) && exe_base != 0 && crate::exe::image_size() != 0 {
+    if let Some((img, secs)) = EXE_RO.get() {
+        if img.0 == exe_base && hit(*img, secs) {
+            return true;
+        }
+    } else if !cfg!(test)
+        && exe_base != 0
+        && crate::exe::image_size() != 0
+        && crate::exe::vm_range_readable(exe_base, 0x400)
+    {
+        // Downstream test crates (e.g. `port-loader`) compile `x86-runtime` with `cfg!(test) == false`
+        // while keeping the default unmapped `0x1_4000_0000` exe base, so verify readability before
+        // initializing `EXE_RO`.
         let (img, secs) = EXE_RO.get_or_init(|| {
             let size = crate::exe::image_size() as usize;
             ((exe_base, size), unsafe { pe_ro_sections(exe_base, size) })

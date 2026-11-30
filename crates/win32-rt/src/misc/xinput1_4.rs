@@ -330,6 +330,9 @@ struct Slot {
     pad: Gamepad,
     packet: u32,
     vibration: (u16, u16),
+    /// Vibration requested via `XInputSetState` while `XInputEnable(FALSE)` is active,
+    /// applied automatically once `XInputEnable(TRUE)` re-enables XInput.
+    pending_vibration: Option<(u16, u16)>,
     keystrokes: VecDeque<Keystroke>,
     held_vks: Vec<(u16, Instant)>,
 }
@@ -340,6 +343,7 @@ struct VirtualPadState {
     pad: Gamepad,
     packet: u32,
     vibration: (u16, u16),
+    pending_vibration: Option<(u16, u16)>,
     /// Authoritative merged slot-0 connection/pad state used to generate slot-0 keystrokes
     /// and repeats without duplicating or prematurely releasing overlapped physical+virtual inputs.
     merged_connected: bool,
@@ -362,6 +366,7 @@ static VIRTUAL_PAD: Mutex<VirtualPadState> = Mutex::new(VirtualPadState {
     },
     packet: 0,
     vibration: (0, 0),
+    pending_vibration: None,
     merged_connected: false,
     merged_pad: Gamepad {
         buttons: 0,
@@ -939,6 +944,7 @@ fn connected(user: u32) -> Result<Slot, u32> {
                     pad: v.pad,
                     packet: v.packet,
                     vibration: v.vibration,
+                    pending_vibration: v.pending_vibration,
                     keystrokes: VecDeque::new(),
                     held_vks: Vec::new(),
                 });
@@ -1004,27 +1010,45 @@ pub unsafe extern "win64" fn XInputSetState(user: u32, v: *mut Vibration) -> u32
         Err(e) => return e,
     };
     let v = v.read_unaligned();
-    let want = if ENABLED.load(Ordering::Acquire) { (v.left, v.right) } else { (0, 0) };
+    let req = (v.left, v.right);
     let phys_rumble = SLOTS.lock().unwrap()[user as usize]
         .as_ref()
         .is_some_and(|sl| sl.connected && sl.info.rumble);
+    if !ENABLED.load(Ordering::Acquire) {
+        // While XInput is disabled, defer requested motor speeds until re-enabled.
+        if phys_rumble {
+            with_slot(user as usize, |sl| sl.pending_vibration = Some(req));
+        } else if user == 0 && crate::macos::uikit::has_rumble_callback() {
+            VIRTUAL_PAD.lock().unwrap().pending_vibration = Some(req);
+        } else {
+            with_slot(user as usize, |sl| sl.pending_vibration = Some(req));
+        }
+        return ERROR_SUCCESS;
+    }
     if phys_rumble {
-        if want != s.vibration {
-            with_slot(user as usize, |sl| sl.vibration = want);
-            crate::macos::gamepad::set_rumble(user as usize, want.0, want.1);
+        with_slot(user as usize, |sl| sl.pending_vibration = None);
+        if req != s.vibration {
+            with_slot(user as usize, |sl| sl.vibration = req);
+            crate::macos::gamepad::set_rumble(user as usize, req.0, req.1);
         }
     } else if user == 0 && crate::macos::uikit::has_rumble_callback() {
         let changed = {
             let mut vp = VIRTUAL_PAD.lock().unwrap();
-            let c = vp.vibration != want;
-            vp.vibration = want;
+            vp.pending_vibration = None;
+            let c = vp.vibration != req;
+            vp.vibration = req;
             c
         };
         if changed {
-            crate::macos::uikit::dispatch_host_rumble(want.0, want.1);
+            crate::macos::uikit::dispatch_host_rumble(req.0, req.1);
         }
-    } else if want != s.vibration {
-        with_slot(user as usize, |sl| sl.vibration = want);
+    } else {
+        with_slot(user as usize, |sl| {
+            sl.pending_vibration = None;
+            if req != sl.vibration {
+                sl.vibration = req;
+            }
+        });
     }
     ERROR_SUCCESS
 }
@@ -1076,22 +1100,69 @@ pub unsafe extern "win64" fn XInputEnable(enable: i32) {
         publish_fast_slot(u);
     }
     if enable == 0 {
-        // Windows stops vibration while disabled.
+        // Windows stops active vibration while disabled.
         for u in 0..XUSER_MAX_COUNT {
             let had = SLOTS.lock().unwrap()[u].as_ref().is_some_and(|s| s.connected && s.info.rumble && s.vibration != (0, 0));
+            with_slot(u, |s| {
+                s.pending_vibration = None;
+                if had {
+                    s.vibration = (0, 0);
+                }
+            });
             if had {
-                with_slot(u, |s| s.vibration = (0, 0));
                 crate::macos::gamepad::set_rumble(u, 0, 0);
             }
         }
         let had_phone = {
             let mut vp = VIRTUAL_PAD.lock().unwrap();
+            vp.pending_vibration = None;
             let had = vp.vibration != (0, 0);
             vp.vibration = (0, 0);
             had
         };
         if had_phone {
             crate::macos::uikit::dispatch_host_rumble(0, 0);
+        }
+    } else {
+        // Apply any vibration requested via XInputSetState while disabled.
+        for u in 0..XUSER_MAX_COUNT {
+            let resume = {
+                let mut g = SLOTS.lock().unwrap();
+                g[u].as_mut().and_then(|s| {
+                    let pending = s.pending_vibration.take()?;
+                    if s.connected && s.info.rumble && pending != s.vibration {
+                        s.vibration = pending;
+                        Some(pending)
+                    } else if s.connected {
+                        s.vibration = pending;
+                        None
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some((l, r)) = resume {
+                crate::macos::gamepad::set_rumble(u, l, r);
+            }
+        }
+        let resume_phone = {
+            // Respect global lock order: SLOTS -> VIRTUAL_PAD.
+            let slots = SLOTS.lock().unwrap();
+            let phys_rumble_0 = slots[0]
+                .as_ref()
+                .is_some_and(|sl| sl.connected && sl.info.rumble);
+            let mut vp = VIRTUAL_PAD.lock().unwrap();
+            vp.pending_vibration.take().and_then(|pending| {
+                if !phys_rumble_0 && crate::macos::uikit::has_rumble_callback() && pending != vp.vibration {
+                    vp.vibration = pending;
+                    Some(pending)
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((l, r)) = resume_phone {
+            crate::macos::uikit::dispatch_host_rumble(l, r);
         }
     }
 }
@@ -1610,5 +1681,42 @@ mod tests {
             backend_disconnect(0);
             set_virtual_gamepad(false, Gamepad::default());
         }
+    }
+
+    #[test]
+    fn xinput_enable_defers_and_restores_pending_vibration() {
+        static LOG: Mutex<Vec<(u16, u16)>> = Mutex::new(Vec::new());
+        extern "C" fn record_rumble(l: u16, r: u16) {
+            LOG.lock().unwrap().push((l, r));
+        }
+
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        LOG.lock().unwrap().clear();
+        backend_disconnect(0);
+        set_virtual_gamepad(false, Gamepad::default());
+        crate::macos::uikit::set_rumble_callback(Some(record_rumble));
+        set_virtual_gamepad(true, Gamepad::default());
+
+        unsafe {
+            XInputEnable(1);
+            // Disable XInput and queue vibration while disabled: must not dispatch yet.
+            XInputEnable(0);
+            let mut v = Vibration { left: 32000, right: 16000 };
+            assert_eq!(XInputSetState(0, &mut v), ERROR_SUCCESS);
+            assert!(LOG.lock().unwrap().is_empty(), "rumble must not fire while XInputEnable(FALSE)");
+
+            // Re-enabling XInput must automatically apply the queued motor speeds.
+            XInputEnable(1);
+            assert_eq!(*LOG.lock().unwrap(), vec![(32000, 16000)]);
+
+            // Disabling again stops active vibration and clears pending queue.
+            XInputEnable(0);
+            assert_eq!(*LOG.lock().unwrap(), vec![(32000, 16000), (0, 0)]);
+            XInputEnable(1);
+            assert_eq!(*LOG.lock().unwrap(), vec![(32000, 16000), (0, 0)]);
+        }
+
+        set_virtual_gamepad(false, Gamepad::default());
+        crate::macos::uikit::set_rumble_callback(None);
     }
 }

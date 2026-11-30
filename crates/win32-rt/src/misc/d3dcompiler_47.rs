@@ -47,16 +47,21 @@ pub unsafe extern "win64" fn D3DStripShader(
     S_OK
 }
 
+const D3DERR_INVALIDCALL: HRESULT = 0x8876_086Cu32 as HRESULT;
+
 pub unsafe extern "win64" fn D3DGetBlobPart(
     src_data: *const c_void,
     src_size: usize,
     part: u32,
-    _flags: u32,
+    flags: u32,
     out_part: *mut *mut c_void,
 ) -> HRESULT {
     write_null_out(out_part);
     if src_data.is_null() || src_size == 0 || out_part.is_null() {
         return E_INVALIDARG;
+    }
+    if flags != 0 {
+        return D3DERR_INVALIDCALL;
     }
     let input = std::slice::from_raw_parts(src_data as *const u8, src_size);
     match dxbc::extract_blob_part(input, part) {

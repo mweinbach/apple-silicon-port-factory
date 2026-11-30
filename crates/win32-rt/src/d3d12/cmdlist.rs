@@ -100,6 +100,7 @@ impl ComClass for CommandList {
                     m!("IASetVertexBuffers" => ia_set_vertex_buffers),
                     m!("IASetIndexBuffer" => ia_set_index_buffer),
                     m!("OMSetDepthBounds" => crate::bridge_entry!(om_set_depth_bounds)),
+                    m!("SetSamplePositions" => set_sample_positions),
                     m!("BeginQuery" => begin_query),
                     m!("EndQuery" => end_query),
                     m!("ResolveQueryData" => resolve_query_data),
@@ -1193,6 +1194,63 @@ fn trap(what: String) -> ! {
     crate::process::exit_process(0xC000_0139)
 }
 
+/// `D3D12_SAMPLE_POSITION`: signed 4-bit subpixel offset (`[-8, 7]` in 1/16th pixel units).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SamplePosition {
+    pub x: i8,
+    pub y: i8,
+}
+const _: () = assert!(std::mem::size_of::<SamplePosition>() == 2);
+
+unsafe extern "win64" fn set_sample_positions(
+    this: PL,
+    num_samples_per_pixel: u32,
+    num_pixels: u32,
+    positions: *const SamplePosition,
+) {
+    if num_samples_per_pixel == 0 || num_pixels == 0 || positions.is_null() {
+        rec(this, move |s| s.l.set_sample_positions(&[]));
+        return;
+    }
+    if num_pixels > 1 {
+        log::debug!(
+            target: "d3d",
+            "SetSamplePositions: NumPixels={num_pixels} > 1 (Metal supports Tier 1 single-pixel pattern; using first pixel)"
+        );
+    }
+    let count = (num_samples_per_pixel as usize).min(16);
+    let mut inline = [(0.0f32, 0.0f32); 16];
+    for i in 0..count {
+        let sp = std::ptr::read_unaligned(positions.add(i));
+        inline[i] = d3d12_metal::metal::cmdlist::d3d12_sample_position_to_metal(sp.x, sp.y);
+    }
+    let len = count as u8;
+    rec(this, move |s| s.l.set_sample_positions(&inline[..len as usize]));
+}
+
+/// Direct `pub(crate)` helper for builtin middleware (e.g. `misc::nri`) calling
+/// `ID3D12GraphicsCommandList1::SetSamplePositions` on a `d3d12::CommandList`
+/// (with vtable slot 63 fallback for foreign/mock COM command lists).
+pub(crate) unsafe fn cmd_set_sample_positions(
+    list: *mut c_void,
+    num_samples_per_pixel: u32,
+    num_pixels: u32,
+    positions: *const SamplePosition,
+) {
+    if list.is_null() {
+        return;
+    }
+    if let Some(o) = Obj::<CommandList>::from_iface(list) {
+        set_sample_positions(o, num_samples_per_pixel, num_pixels, positions);
+    } else {
+        let vt = std::ptr::read_unaligned(list as *const *const usize);
+        let f: unsafe extern "win64" fn(*mut c_void, u32, u32, *const SamplePosition) =
+            std::mem::transmute(std::ptr::read_unaligned(vt.add(63)));
+        f(list, num_samples_per_pixel, num_pixels, positions);
+    }
+}
+
 use d3d12_metal::metal::query::query_type;
 
 unsafe extern "win64" fn begin_query(this: PL, heap: *mut c_void, ty: u32, index: u32) {
@@ -1201,12 +1259,26 @@ unsafe extern "win64" fn begin_query(this: PL, heap: *mut c_void, ty: u32, index
         log::error!(target: "d3d", "BeginQuery: foreign query heap {heap:?}");
         return;
     };
-    if !matches!(ty, query_type::OCCLUSION | query_type::BINARY_OCCLUSION) {
+    if !matches!(
+        ty,
+        query_type::OCCLUSION
+            | query_type::BINARY_OCCLUSION
+            | query_type::PIPELINE_STATISTICS
+            | query_type::PIPELINE_STATISTICS1
+    ) {
         trap(format!("ID3D12GraphicsCommandList::BeginQuery(heap type {}, query type {ty}, index {index})", h.desc.ty));
     }
     let q = cs::SendPtr(Arc::as_ptr(&h.q));
     rec(this, move |s| {
-        if let Err(e) = s.l.begin_occlusion(&*q.0, index, ty == query_type::BINARY_OCCLUSION) {
+        let r = match ty {
+            query_type::OCCLUSION | query_type::BINARY_OCCLUSION => {
+                s.l.begin_occlusion(&*q.0, index, ty == query_type::BINARY_OCCLUSION)
+            }
+            query_type::PIPELINE_STATISTICS => s.l.begin_pipeline_statistics(&*q.0, index, false),
+            query_type::PIPELINE_STATISTICS1 => s.l.begin_pipeline_statistics(&*q.0, index, true),
+            _ => Ok(()),
+        };
+        if let Err(e) = r {
             log::warn!(target: "d3d", "BeginQuery({ty}, {index}): {e}");
         }
     });
@@ -1218,13 +1290,22 @@ unsafe extern "win64" fn end_query(this: PL, heap: *mut c_void, ty: u32, index: 
         log::error!(target: "d3d", "EndQuery: foreign query heap {heap:?}");
         return;
     };
-    if !matches!(ty, query_type::TIMESTAMP | query_type::OCCLUSION | query_type::BINARY_OCCLUSION) {
+    if !matches!(
+        ty,
+        query_type::TIMESTAMP
+            | query_type::OCCLUSION
+            | query_type::BINARY_OCCLUSION
+            | query_type::PIPELINE_STATISTICS
+            | query_type::PIPELINE_STATISTICS1
+    ) {
         trap(format!("ID3D12GraphicsCommandList::EndQuery(query type {ty})"));
     }
     let q = cs::SendPtr(Arc::as_ptr(&h.q));
     rec(this, move |s| {
         let r = match ty {
             query_type::TIMESTAMP => s.l.write_timestamp(&*q.0, index),
+            query_type::PIPELINE_STATISTICS => s.l.end_pipeline_statistics(&*q.0, index, false),
+            query_type::PIPELINE_STATISTICS1 => s.l.end_pipeline_statistics(&*q.0, index, true),
             _ => s.l.end_occlusion(&*q.0, index),
         };
         if let Err(e) = r {
@@ -1239,7 +1320,14 @@ unsafe extern "win64" fn resolve_query_data(this: PL, heap: *mut c_void, ty: u32
         log::error!(target: "d3d", "ResolveQueryData: foreign heap/resource ({heap:?}, {dst:?})");
         return;
     };
-    if !matches!(ty, query_type::TIMESTAMP | query_type::OCCLUSION | query_type::BINARY_OCCLUSION) {
+    if !matches!(
+        ty,
+        query_type::TIMESTAMP
+            | query_type::OCCLUSION
+            | query_type::BINARY_OCCLUSION
+            | query_type::PIPELINE_STATISTICS
+            | query_type::PIPELINE_STATISTICS1
+    ) {
         trap(format!("ID3D12GraphicsCommandList::ResolveQueryData(query type {ty})"));
     }
     let q = cs::SendPtr(Arc::as_ptr(&h.q));
@@ -1247,6 +1335,8 @@ unsafe extern "win64" fn resolve_query_data(this: PL, heap: *mut c_void, ty: u32
         let r = match ty {
             query_type::TIMESTAMP => s.l.resolve_timestamps(&*q.0, start, n, &*d.0, offset),
             query_type::BINARY_OCCLUSION => s.l.resolve_binary_occlusion(&*q.0, start, n, &*d.0, offset),
+            query_type::PIPELINE_STATISTICS => s.l.resolve_pipeline_statistics(&*q.0, start, n, &*d.0, offset, false),
+            query_type::PIPELINE_STATISTICS1 => s.l.resolve_pipeline_statistics(&*q.0, start, n, &*d.0, offset, true),
             _ => s.l.resolve_occlusion(&*q.0, start, n, &*d.0, offset),
         };
         if let Err(e) = r {
@@ -1743,6 +1833,7 @@ pub(crate) fn plain_fns() -> &'static [usize] {
             dispatch_mesh as *const () as usize,
             ia_set_vertex_buffers as *const () as usize,
             ia_set_index_buffer as *const () as usize,
+            set_sample_positions as *const () as usize,
             begin_query as *const () as usize,
             end_query as *const () as usize,
             resolve_query_data as *const () as usize,
@@ -1789,6 +1880,73 @@ mod tests {
         // Non-null vertex buffers past MAX_VERTEX_SLOTS must still warn honestly.
         assert!(is_unsupported_nonnull_vb_slot(MAX as u32, MAX, (0x1000, 64, 16)));
         assert!(is_unsupported_nonnull_vb_slot(31, MAX, (0, 64, 16)));
+    }
+
+    #[test]
+    fn set_sample_positions_com_slot_and_helper_roundtrip() {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        unsafe {
+            let mut alloc: *mut c_void = std::ptr::null_mut();
+            let hr = queue::create_allocator(0, &IID_ID3D12CommandAllocator, &mut alloc);
+            assert_eq!(hr, S_OK);
+            let mut list: *mut c_void = std::ptr::null_mut();
+            let hr = create(0, alloc, std::ptr::null_mut(), &IID_ID3D12GraphicsCommandList1, &mut list);
+            assert_eq!(hr, S_OK);
+
+            // Unaligned buffer holding 4 D3D12_SAMPLE_POSITION entries at byte offset +1.
+            let mut unaligned = [0u8; 9];
+            let raw = [
+                SamplePosition { x: -8, y: -8 },
+                SamplePosition { x: -4, y: 4 },
+                SamplePosition { x: 0, y: 0 },
+                SamplePosition { x: 7, y: 7 },
+            ];
+            std::ptr::copy_nonoverlapping(
+                raw.as_ptr() as *const u8,
+                unaligned.as_mut_ptr().add(1),
+                8,
+            );
+            // Invoke via COM vtable slot 63 (ID3D12GraphicsCommandList1::SetSamplePositions).
+            let vt = std::ptr::read_unaligned(list as *const *const usize);
+            let set_sp: unsafe extern "win64" fn(*mut c_void, u32, u32, *const SamplePosition) =
+                std::mem::transmute(std::ptr::read_unaligned(vt.add(63)));
+            set_sp(list, 4, 1, unaligned.as_ptr().add(1) as *const SamplePosition);
+            // Close flushes pending batch to the CS thread; cs::flush waits for replay.
+            let close_fn: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
+                std::mem::transmute(std::ptr::read_unaligned(vt.add(9)));
+            assert_eq!(close_fn(list), S_OK);
+            cs::flush();
+
+            let cl = from_ptr(list).unwrap();
+            let got = cl.state.lock().unwrap().l.sample_positions();
+            assert_eq!(
+                got,
+                vec![(0.0, 0.0), (0.25, 0.75), (0.5, 0.5), (15.0 / 16.0, 15.0 / 16.0)]
+            );
+
+            // Reset command list and clear sample positions via pub(crate) helper.
+            let reset_fn: unsafe extern "win64" fn(*mut c_void, *mut c_void, *mut c_void) -> HRESULT =
+                std::mem::transmute(std::ptr::read_unaligned(vt.add(10)));
+            assert_eq!(reset_fn(list, alloc, std::ptr::null_mut()), S_OK);
+            cmd_set_sample_positions(list, 2, 1, raw.as_ptr());
+            assert_eq!(close_fn(list), S_OK);
+            cs::flush();
+            assert_eq!(
+                cl.state.lock().unwrap().l.sample_positions(),
+                vec![(0.0, 0.0), (0.25, 0.75)]
+            );
+
+            assert_eq!(reset_fn(list, alloc, std::ptr::null_mut()), S_OK);
+            cmd_set_sample_positions(list, 0, 0, std::ptr::null());
+            assert_eq!(close_fn(list), S_OK);
+            cs::flush();
+            assert!(cl.state.lock().unwrap().l.sample_positions().is_empty());
+
+            com_release(list);
+            com_release(alloc);
+        }
     }
 }
 

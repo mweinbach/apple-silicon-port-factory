@@ -108,7 +108,7 @@ unsafe extern "win64" fn set_name_res(this: PR, name: *const u16) -> HRESULT {
 unsafe extern "win64" fn map(this: PR, sub: u32, _read: *const c_void, out: *mut *mut c_void) -> HRESULT {
     let r = Obj::get(this);
     if !out.is_null() {
-        *out = std::ptr::null_mut();
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
     if sub != 0 {
         return failed!(E_INVALIDARG, "ID3D12Resource::Map(subresource {sub}) of {:?}: only buffers are mappable", r.r.desc);
@@ -121,7 +121,7 @@ unsafe extern "win64" fn map(this: PR, sub: u32, _read: *const c_void, out: *mut
         super::tr::track_mapped(this as u64, p, r.r.desc.Width as usize);
     }
     if !out.is_null() {
-        *out = p as *mut c_void;
+        std::ptr::write_unaligned(out, p as *mut c_void);
     }
     S_OK
 }
@@ -142,7 +142,7 @@ unsafe extern "win64" fn unmap(this: PR, _sub: u32, _written: *const c_void) {
 }
 
 unsafe extern "win64" fn get_desc(this: PR, ret: *mut ResourceDesc) -> *mut ResourceDesc {
-    *ret = Obj::get(this).r.desc;
+    std::ptr::write_unaligned(ret, Obj::get(this).r.desc);
     ret
 }
 
@@ -154,7 +154,7 @@ pub struct ResourceDesc1 {
 }
 
 unsafe extern "win64" fn get_desc1(this: PR, ret: *mut ResourceDesc1) -> *mut ResourceDesc1 {
-    *ret = ResourceDesc1 { desc: Obj::get(this).r.desc, mip_region: [0; 3] };
+    std::ptr::write_unaligned(ret, ResourceDesc1 { desc: Obj::get(this).r.desc, mip_region: [0; 3] });
     ret
 }
 
@@ -168,10 +168,10 @@ unsafe extern "win64" fn get_heap_properties(this: PR, props: *mut HeapPropertie
         let mut h = r.r.heap;
         h.CreationNodeMask = 1;
         h.VisibleNodeMask = 1;
-        *props = h;
+        std::ptr::write_unaligned(props, h);
     }
     if !flags.is_null() {
-        *flags = r.heap_flags;
+        std::ptr::write_unaligned(flags, r.heap_flags);
     }
     S_OK
 }
