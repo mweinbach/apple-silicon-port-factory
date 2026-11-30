@@ -1828,7 +1828,7 @@ pub unsafe extern "win64" fn GetFilePatchSignatureA(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn push_uvli(out: &mut Vec<u8>, mut v: u64) {
@@ -1916,7 +1916,7 @@ mod tests {
         stream
     }
 
-    fn build_pa19_patch(old: &[u8], new: &[u8], timestamp: Option<u32>) -> Vec<u8> {
+    pub(crate) fn build_pa19_patch(old: &[u8], new: &[u8], timestamp: Option<u32>) -> Vec<u8> {
         let mut flags = PATCH_OPTION_USE_LZX_A | PATCH_OPTION_NO_REBASE;
         if timestamp.is_some() {
             flags |= PATCH_OPTION_NO_TIMESTAMP;

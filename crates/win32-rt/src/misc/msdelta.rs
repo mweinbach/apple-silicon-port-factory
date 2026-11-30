@@ -4,9 +4,11 @@
 //!
 //! Implements all 15 `msdelta.spec` exports: `CreateDeltaA/B/W`, `ApplyDeltaA/B/ProvidedB/W`,
 //! `GetDeltaInfoA/B/W`, `GetDeltaSignatureA/B/W`, `DeltaFree`, and `DeltaNormalizeProvidedB`.
-//! Supports native copy/insert delta creation & application with SHA-256 / SHA-1 / MD5
-//! integrity verification, Windows PA30 header inspection, and PA19 delegation to `mspatcha`
-//! when `DELTA_APPLY_FLAG_ALLOW_PA19` is requested.
+//! Supports SHA-256 / SHA-1 / MD5 signature computation (`GetDeltaSignature*`), raw buffer
+//! normalization (`DeltaNormalizeProvidedB`), allocation management (`DeltaFree`), and real
+//! Windows `PA19` delta application via `mspatcha` when `DELTA_APPLY_FLAG_ALLOW_PA19` is set.
+//! Proprietary Microsoft `PA30` delta creation, header inspection, and decompression fail
+//! honestly with `ERROR_NOT_SUPPORTED` rather than emitting an incompatible private format.
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
@@ -56,7 +58,6 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
 
 const PA30_MAGIC: [u8; 4] = *b"PA30";
-const PF_DELTA_SUBMAGIC: [u8; 4] = *b"PFD1";
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -325,215 +326,35 @@ fn compute_delta_hash(alg_id: u32, data: &[u8]) -> Result<DELTA_HASH, u32> {
     }
 }
 
-fn hashes_equal(a: &DELTA_HASH, b: &DELTA_HASH) -> bool {
-    if a.HashSize != b.HashSize || (a.HashSize as usize) > DELTA_MAX_HASH_SIZE {
-        return false;
-    }
-    let n = a.HashSize as usize;
-    a.HashValue[..n] == b.HashValue[..n]
-}
-
 // ---------------------------------------------------------------------------
-// Native Delta Codec (Copy / Insert + PA30 Header)
+// Delta Validation & PA19 / PA30 Dispatch
 // ---------------------------------------------------------------------------
-//
-// Format (little-endian):
-//   [0..4]   "PA30"
-//   [4..12]  TargetFileTime (FILETIME: dwLowDateTime, dwHighDateTime)
-//   [12..16] "PFD1" (Port-Factory MSDelta v1 body marker)
-//   [16..24] FileTypeSet (i64)
-//   [24..32] FileType (i64)
-//   [32..40] Flags (i64)
-//   [40..48] TargetSize (u64)
-//   [48..52] TargetHashAlgId (u32)
-//   [52..56] TargetHash.HashSize (u32)
-//   [56..88] TargetHash.HashValue ([u8; 32])
-//   [88..96] SourceSize (u64)
-//   [96..128] SourceSha256 ([u8; 32])
-//   [128..]  Opcode stream:
-//            0x01 <u32 src_off> <u32 len>   -> Copy `len` bytes from source[src_off..]
-//            0x02 <u32 len> <len bytes>     -> Literal insert
-//            0x00                           -> End of stream
-//   [last 4] IEEE CRC32 of all preceding bytes.
 
-const PFD1_HEADER_LEN: usize = 128;
-
-fn detect_file_type(file_type_set: i64, data: &[u8]) -> i64 {
-    if data.len() >= 64 && &data[0..2] == b"MZ" {
-        let pe_off = u32::from_le_bytes([data[60], data[61], data[62], data[63]]) as usize;
-        if pe_off + 6 <= data.len() && &data[pe_off..pe_off + 4] == b"PE\0\0" {
-            let machine = u16::from_le_bytes([data[pe_off + 4], data[pe_off + 5]]);
-            let candidate = match machine {
-                0x014C => DELTA_FILE_TYPE_I386,
-                0x8664 => DELTA_FILE_TYPE_AMD64,
-                0x0200 => DELTA_FILE_TYPE_IA64,
-                0x01C4 => DELTA_FILE_TYPE_CLI_ARM,
-                0xAA64 => DELTA_FILE_TYPE_CLI_ARM64,
-                _ => DELTA_FILE_TYPE_RAW,
-            };
-            if (file_type_set & candidate) != 0 {
-                return candidate;
-            }
-        }
-    }
-    if (file_type_set & DELTA_FILE_TYPE_RAW) != 0 {
-        DELTA_FILE_TYPE_RAW
-    } else {
-        file_type_set
-    }
-}
-
-fn encode_delta_ops(source: &[u8], target: &[u8]) -> Vec<u8> {
-    const WINDOW_CHUNK: usize = 8;
-    let mut index: HashMap<[u8; WINDOW_CHUNK], usize> = HashMap::new();
-    if source.len() >= WINDOW_CHUNK {
-        let step = if source.len() > 256 * 1024 { 4 } else { 1 };
-        let mut i = 0usize;
-        while i + WINDOW_CHUNK <= source.len() {
-            let mut key = [0u8; WINDOW_CHUNK];
-            key.copy_from_slice(&source[i..i + WINDOW_CHUNK]);
-            index.entry(key).or_insert(i);
-            i += step;
-        }
-    }
-
-    let mut ops = Vec::with_capacity(target.len().min(65536) + 16);
-    let mut lit_buf = Vec::new();
-    let flush_lit = |ops: &mut Vec<u8>, lit: &mut Vec<u8>| {
-        if !lit.is_empty() {
-            ops.push(0x02);
-            ops.extend_from_slice(&(lit.len() as u32).to_le_bytes());
-            ops.extend_from_slice(lit);
-            lit.clear();
-        }
-    };
-
-    let mut pos = 0usize;
-    while pos < target.len() {
-        if pos + WINDOW_CHUNK <= target.len() {
-            let mut key = [0u8; WINDOW_CHUNK];
-            key.copy_from_slice(&target[pos..pos + WINDOW_CHUNK]);
-            if let Some(&src_off) = index.get(&key) {
-                let mut mlen = WINDOW_CHUNK;
-                while pos + mlen < target.len()
-                    && src_off + mlen < source.len()
-                    && target[pos + mlen] == source[src_off + mlen]
-                {
-                    mlen += 1;
-                }
-                if mlen >= 12 {
-                    flush_lit(&mut ops, &mut lit_buf);
-                    ops.push(0x01);
-                    ops.extend_from_slice(&(src_off as u32).to_le_bytes());
-                    ops.extend_from_slice(&(mlen as u32).to_le_bytes());
-                    pos += mlen;
-                    continue;
-                }
-            }
-        }
-        lit_buf.push(target[pos]);
-        pos += 1;
-    }
-    flush_lit(&mut ops, &mut lit_buf);
-    ops.push(0x00);
-    ops
-}
-
-fn create_delta_bytes(
+fn validate_create_delta_args(
     file_type_set: i64,
     set_flags: i64,
     reset_flags: i64,
-    source: &[u8],
-    target: &[u8],
-    target_time: FILETIME,
+    source_len: usize,
+    target_len: usize,
     hash_alg_id: u32,
-) -> Result<Vec<u8>, u32> {
+) -> u32 {
     if file_type_set == 0 {
-        return Err(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
     }
     let flags = set_flags & !reset_flags;
     if (flags & DELTA_FLAG_IGNORE_FILE_SIZE_LIMIT) == 0
-        && (source.len() > DELTA_FILE_SIZE_LIMIT || target.len() > DELTA_FILE_SIZE_LIMIT)
+        && (source_len > DELTA_FILE_SIZE_LIMIT || target_len > DELTA_FILE_SIZE_LIMIT)
     {
-        return Err(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
     }
-    let effective_alg = if hash_alg_id == 0 { CALG_SHA_256 } else { hash_alg_id };
-    let target_hash = compute_delta_hash(effective_alg, target)?;
-    let source_hash = sha256(source);
-    let file_type = detect_file_type(file_type_set, target);
-    let ops = encode_delta_ops(source, target);
-
-    let mut out = Vec::with_capacity(PFD1_HEADER_LEN + ops.len() + 4);
-    out.extend_from_slice(&PA30_MAGIC);
-    out.extend_from_slice(&target_time.dwLowDateTime.to_le_bytes());
-    out.extend_from_slice(&target_time.dwHighDateTime.to_le_bytes());
-    out.extend_from_slice(&PF_DELTA_SUBMAGIC);
-    out.extend_from_slice(&file_type_set.to_le_bytes());
-    out.extend_from_slice(&file_type.to_le_bytes());
-    out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&(target.len() as u64).to_le_bytes());
-    out.extend_from_slice(&effective_alg.to_le_bytes());
-    out.extend_from_slice(&target_hash.HashSize.to_le_bytes());
-    out.extend_from_slice(&target_hash.HashValue);
-    out.extend_from_slice(&(source.len() as u64).to_le_bytes());
-    out.extend_from_slice(&source_hash);
-    debug_assert_eq!(out.len(), PFD1_HEADER_LEN);
-    out.extend_from_slice(&ops);
-    let crc = crate::misc::mspatcha::crc32_update(0, &out);
-    out.extend_from_slice(&crc.to_le_bytes());
-    Ok(out)
-}
-
-fn parse_pfd1_header(delta: &[u8]) -> Result<(DELTA_HEADER_INFO, usize, [u8; 32]), u32> {
-    if delta.len() < PFD1_HEADER_LEN + 4 || delta[0..4] != PA30_MAGIC || delta[12..16] != PF_DELTA_SUBMAGIC {
-        return Err(ERROR_INVALID_DATA);
+    if !matches!(hash_alg_id, 0 | CALG_MD5 | CALG_SHA1 | CALG_SHA_256) {
+        return ERROR_INVALID_PARAMETER;
     }
-    let stored_crc = u32::from_le_bytes([
-        delta[delta.len() - 4],
-        delta[delta.len() - 3],
-        delta[delta.len() - 2],
-        delta[delta.len() - 1],
-    ]);
-    let computed_crc = crate::misc::mspatcha::crc32_update(0, &delta[..delta.len() - 4]);
-    if stored_crc != computed_crc {
-        return Err(ERROR_INVALID_DATA);
-    }
-    let r_u32 = |off: usize| u32::from_le_bytes([delta[off], delta[off + 1], delta[off + 2], delta[off + 3]]);
-    let r_i64 = |off: usize| i64::from_le_bytes([
-        delta[off], delta[off + 1], delta[off + 2], delta[off + 3],
-        delta[off + 4], delta[off + 5], delta[off + 6], delta[off + 7],
-    ]);
-    let r_u64 = |off: usize| u64::from_le_bytes([
-        delta[off], delta[off + 1], delta[off + 2], delta[off + 3],
-        delta[off + 4], delta[off + 5], delta[off + 6], delta[off + 7],
-    ]);
-
-    let ft = FILETIME {
-        dwLowDateTime: r_u32(4),
-        dwHighDateTime: r_u32(8),
-    };
-    let hash_size = r_u32(52);
-    if (hash_size as usize) > DELTA_MAX_HASH_SIZE {
-        return Err(ERROR_INVALID_DATA);
-    }
-    let mut hash_val = [0u8; DELTA_MAX_HASH_SIZE];
-    hash_val.copy_from_slice(&delta[56..88]);
-    let info = DELTA_HEADER_INFO {
-        FileTypeSet: r_i64(16),
-        FileType: r_i64(24),
-        Flags: r_i64(32),
-        TargetSize: r_u64(40) as usize,
-        TargetFileTime: ft,
-        TargetHashAlgId: r_u32(48),
-        TargetHash: DELTA_HASH {
-            HashSize: hash_size,
-            HashValue: hash_val,
-        },
-    };
-    let src_size = r_u64(88) as usize;
-    let mut src_sha = [0u8; 32];
-    src_sha.copy_from_slice(&delta[96..128]);
-    Ok((info, src_size, src_sha))
+    log::warn!(
+        target: "msdelta",
+        "CreateDelta*: Windows PA30 delta encoding is not supported"
+    );
+    ERROR_NOT_SUPPORTED
 }
 
 unsafe fn apply_delta_bytes(apply_flags: i64, source: &[u8], delta: &[u8]) -> Result<Vec<u8>, u32> {
@@ -554,62 +375,15 @@ unsafe fn apply_delta_bytes(apply_flags: i64, source: &[u8], delta: &[u8]) -> Re
         return Ok(out);
     }
 
-    if delta.len() >= 4 && delta[0..4] == PA30_MAGIC && (delta.len() < 16 || delta[12..16] != PF_DELTA_SUBMAGIC) {
-        // Real external Windows PA30 delta using proprietary Microsoft PA30 compressor
+    if delta.len() >= 4 && delta[0..4] == PA30_MAGIC {
+        log::warn!(
+            target: "msdelta",
+            "ApplyDelta*: Windows PA30 delta decompression is not supported"
+        );
         return Err(ERROR_NOT_SUPPORTED);
     }
 
-    let (info, expected_src_size, expected_src_sha) = parse_pfd1_header(delta)?;
-    if source.len() != expected_src_size || sha256(source) != expected_src_sha {
-        return Err(ERROR_INVALID_DATA);
-    }
-
-    let ops = &delta[PFD1_HEADER_LEN..delta.len() - 4];
-    let mut out = Vec::with_capacity(info.TargetSize);
-    let mut i = 0usize;
-    while i < ops.len() {
-        match ops[i] {
-            0x00 => break,
-            0x01 => {
-                if i + 9 > ops.len() {
-                    return Err(ERROR_INVALID_DATA);
-                }
-                let src_off = u32::from_le_bytes([ops[i + 1], ops[i + 2], ops[i + 3], ops[i + 4]]) as usize;
-                let len = u32::from_le_bytes([ops[i + 5], ops[i + 6], ops[i + 7], ops[i + 8]]) as usize;
-                i += 9;
-                let end = src_off.checked_add(len).ok_or(ERROR_INVALID_DATA)?;
-                if end > source.len() {
-                    return Err(ERROR_INVALID_DATA);
-                }
-                out.extend_from_slice(&source[src_off..end]);
-            }
-            0x02 => {
-                if i + 5 > ops.len() {
-                    return Err(ERROR_INVALID_DATA);
-                }
-                let len = u32::from_le_bytes([ops[i + 1], ops[i + 2], ops[i + 3], ops[i + 4]]) as usize;
-                i += 5;
-                let end = i.checked_add(len).ok_or(ERROR_INVALID_DATA)?;
-                if end > ops.len() {
-                    return Err(ERROR_INVALID_DATA);
-                }
-                out.extend_from_slice(&ops[i..end]);
-                i = end;
-            }
-            _ => return Err(ERROR_INVALID_DATA),
-        }
-    }
-
-    if out.len() != info.TargetSize {
-        return Err(ERROR_INVALID_DATA);
-    }
-    if info.TargetHashAlgId != 0 {
-        let actual_hash = compute_delta_hash(info.TargetHashAlgId, &out)?;
-        if !hashes_equal(&actual_hash, &info.TargetHash) {
-            return Err(ERROR_INVALID_DATA);
-        }
-    }
-    Ok(out)
+    Err(ERROR_INVALID_DATA)
 }
 
 // ---------------------------------------------------------------------------
@@ -804,32 +578,13 @@ pub unsafe extern "win64" fn GetDeltaInfoB(
             return 0;
         }
     };
-    if let Ok((info, _, _)) = parse_pfd1_header(&delta) {
-        ptr::write_unaligned(lpHeaderInfo, info);
-        crate::kernel32::process::SetLastError(ERROR_SUCCESS);
-        return 1;
-    }
-    // Check if it is an external Windows PA30 header (minimum 12 bytes: "PA30" + FILETIME)
-    if delta.len() >= 12 && delta[0..4] == PA30_MAGIC {
-        let ft = FILETIME {
-            dwLowDateTime: u32::from_le_bytes([delta[4], delta[5], delta[6], delta[7]]),
-            dwHighDateTime: u32::from_le_bytes([delta[8], delta[9], delta[10], delta[11]]),
-        };
-        let info = DELTA_HEADER_INFO {
-            FileTypeSet: DELTA_FILE_TYPE_RAW,
-            FileType: DELTA_FILE_TYPE_RAW,
-            Flags: 0,
-            TargetSize: 0,
-            TargetFileTime: ft,
-            TargetHashAlgId: 0,
-            TargetHash: DELTA_HASH {
-                HashSize: 0,
-                HashValue: [0; DELTA_MAX_HASH_SIZE],
-            },
-        };
-        ptr::write_unaligned(lpHeaderInfo, info);
-        crate::kernel32::process::SetLastError(ERROR_SUCCESS);
-        return 1;
+    if delta.len() >= 4 && delta[0..4] == PA30_MAGIC {
+        log::warn!(
+            target: "msdelta",
+            "GetDeltaInfo*: Windows PA30 delta header inspection is not supported"
+        );
+        crate::kernel32::process::SetLastError(ERROR_NOT_SUPPORTED);
+        return 0;
     }
     crate::kernel32::process::SetLastError(ERROR_INVALID_DATA);
     0
@@ -898,7 +653,7 @@ pub unsafe extern "win64" fn CreateDeltaB(
     _SourceOptions: *const DELTA_INPUT,
     _TargetOptions: *const DELTA_INPUT,
     _GlobalOptions: *const DELTA_INPUT,
-    lpTargetFileTime: *const FILETIME,
+    _lpTargetFileTime: *const FILETIME,
     HashAlgId: u32,
     lpDelta: *mut DELTA_OUTPUT,
 ) -> BOOL {
@@ -906,6 +661,7 @@ pub unsafe extern "win64" fn CreateDeltaB(
         crate::kernel32::process::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
+    ptr::write_unaligned(lpDelta, DELTA_OUTPUT { lpStart: ptr::null_mut(), uSize: 0 });
     let source = match read_delta_input(Source) {
         Ok(b) => b,
         Err(e) => {
@@ -920,22 +676,16 @@ pub unsafe extern "win64" fn CreateDeltaB(
             return 0;
         }
     };
-    let ft = if lpTargetFileTime.is_null() {
-        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }
-    } else {
-        ptr::read_unaligned(lpTargetFileTime)
-    };
-    let delta_bytes = match create_delta_bytes(FileTypeSet, SetFlags, ResetFlags, &source, &target, ft, HashAlgId) {
-        Ok(b) => b,
-        Err(e) => {
-            crate::kernel32::process::SetLastError(e);
-            return 0;
-        }
-    };
-    let (mem, size) = delta_alloc_from_vec(delta_bytes);
-    ptr::write_unaligned(lpDelta, DELTA_OUTPUT { lpStart: mem, uSize: size });
-    crate::kernel32::process::SetLastError(ERROR_SUCCESS);
-    1
+    let err = validate_create_delta_args(
+        FileTypeSet,
+        SetFlags,
+        ResetFlags,
+        source.len(),
+        target.len(),
+        HashAlgId,
+    );
+    crate::kernel32::process::SetLastError(err);
+    0
 }
 
 pub unsafe extern "win64" fn CreateDeltaA(
@@ -947,7 +697,7 @@ pub unsafe extern "win64" fn CreateDeltaA(
     _lpSourceOptionsName: LPCSTR,
     _lpTargetOptionsName: LPCSTR,
     _GlobalOptions: *const DELTA_INPUT,
-    lpTargetFileTime: *const FILETIME,
+    _lpTargetFileTime: *const FILETIME,
     HashAlgId: u32,
     lpDeltaName: LPCSTR,
 ) -> BOOL {
@@ -955,10 +705,10 @@ pub unsafe extern "win64" fn CreateDeltaA(
         crate::kernel32::process::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    let Some(delta_name) = read_cstr(lpDeltaName) else {
+    if read_cstr(lpDeltaName).is_none() {
         crate::kernel32::process::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
-    };
+    }
     let source = match read_cstr(lpSourceName) {
         Some(s) if !s.is_empty() => match read_win_file(&s) {
             Ok(b) => b,
@@ -976,24 +726,16 @@ pub unsafe extern "win64" fn CreateDeltaA(
             return 0;
         }
     };
-    let ft = if lpTargetFileTime.is_null() {
-        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }
-    } else {
-        ptr::read_unaligned(lpTargetFileTime)
-    };
-    let delta = match create_delta_bytes(FileTypeSet, SetFlags, ResetFlags, &source, &target, ft, HashAlgId) {
-        Ok(b) => b,
-        Err(e) => {
-            crate::kernel32::process::SetLastError(e);
-            return 0;
-        }
-    };
-    if let Err(e) = write_win_file(&delta_name, &delta) {
-        crate::kernel32::process::SetLastError(e);
-        return 0;
-    }
-    crate::kernel32::process::SetLastError(ERROR_SUCCESS);
-    1
+    let err = validate_create_delta_args(
+        FileTypeSet,
+        SetFlags,
+        ResetFlags,
+        source.len(),
+        target.len(),
+        HashAlgId,
+    );
+    crate::kernel32::process::SetLastError(err);
+    0
 }
 
 pub unsafe extern "win64" fn CreateDeltaW(
@@ -1005,7 +747,7 @@ pub unsafe extern "win64" fn CreateDeltaW(
     _lpSourceOptionsName: LPCWSTR,
     _lpTargetOptionsName: LPCWSTR,
     _GlobalOptions: *const DELTA_INPUT,
-    lpTargetFileTime: *const FILETIME,
+    _lpTargetFileTime: *const FILETIME,
     HashAlgId: u32,
     lpDeltaName: LPCWSTR,
 ) -> BOOL {
@@ -1013,10 +755,10 @@ pub unsafe extern "win64" fn CreateDeltaW(
         crate::kernel32::process::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     };
-    let Some(delta_name) = read_wstr(lpDeltaName) else {
+    if read_wstr(lpDeltaName).is_none() {
         crate::kernel32::process::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
-    };
+    }
     let source = match read_wstr(lpSourceName) {
         Some(s) if !s.is_empty() => match read_win_file(&s) {
             Ok(b) => b,
@@ -1034,24 +776,16 @@ pub unsafe extern "win64" fn CreateDeltaW(
             return 0;
         }
     };
-    let ft = if lpTargetFileTime.is_null() {
-        FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }
-    } else {
-        ptr::read_unaligned(lpTargetFileTime)
-    };
-    let delta = match create_delta_bytes(FileTypeSet, SetFlags, ResetFlags, &source, &target, ft, HashAlgId) {
-        Ok(b) => b,
-        Err(e) => {
-            crate::kernel32::process::SetLastError(e);
-            return 0;
-        }
-    };
-    if let Err(e) = write_win_file(&delta_name, &delta) {
-        crate::kernel32::process::SetLastError(e);
-        return 0;
-    }
-    crate::kernel32::process::SetLastError(ERROR_SUCCESS);
-    1
+    let err = validate_create_delta_args(
+        FileTypeSet,
+        SetFlags,
+        ResetFlags,
+        source.len(),
+        target.len(),
+        HashAlgId,
+    );
+    crate::kernel32::process::SetLastError(err);
+    0
 }
 
 pub unsafe extern "win64" fn ApplyDeltaB(
@@ -1245,7 +979,15 @@ pub unsafe extern "win64" fn DeltaNormalizeProvidedB(
         crate::kernel32::process::SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    // Raw files require no PE normalization; executable normalization is a no-op when already raw.
+    if FileType != DELTA_FILE_TYPE_RAW {
+        log::warn!(
+            target: "msdelta",
+            "DeltaNormalizeProvidedB: executable normalization for FileType {FileType:#x} is not supported"
+        );
+        crate::kernel32::process::SetLastError(ERROR_NOT_SUPPORTED);
+        return 0;
+    }
+    // Raw files require no executable normalization.
     crate::kernel32::process::SetLastError(ERROR_SUCCESS);
     1
 }
@@ -1285,10 +1027,89 @@ mod tests {
     }
 
     #[test]
-    fn create_info_apply_and_free_roundtrip() {
+    fn apply_pa19_delta_and_free_roundtrip() {
         unsafe {
-            let source = b"The quick brown fox jumps over the lazy dog. Shared prefix and suffix block 0123456789ABCDEF!";
-            let target = b"The quick brown fox leaps over the very lazy dog. Shared prefix and suffix block 0123456789ABCDEF! Tail.";
+            let source = b"Hello, PatchAPI v1 world!";
+            let target = b"Hello, PatchAPI v2 updated world via MSDelta PA19!";
+            let patch = crate::misc::mspatcha::tests::build_pa19_patch(source, target, Some(1_700_000_000));
+            let src_in = DELTA_INPUT {
+                lpStart: source.as_ptr() as *const c_void,
+                uSize: source.len(),
+                Editable: 0,
+            };
+            let delta_in = DELTA_INPUT {
+                lpStart: patch.as_ptr() as *const c_void,
+                uSize: patch.len(),
+                Editable: 0,
+            };
+
+            // PA19 without DELTA_APPLY_FLAG_ALLOW_PA19 must fail with ERROR_NOT_SUPPORTED.
+            let mut applied = DELTA_OUTPUT { lpStart: ptr::null_mut(), uSize: 0 };
+            assert_eq!(ApplyDeltaB(DELTA_FLAG_NONE, &src_in, &delta_in, &mut applied), 0);
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_NOT_SUPPORTED);
+
+            // ApplyDeltaB with DELTA_APPLY_FLAG_ALLOW_PA19 produces exact target bytes.
+            assert_eq!(ApplyDeltaB(DELTA_APPLY_FLAG_ALLOW_PA19, &src_in, &delta_in, &mut applied), 1);
+            assert_eq!(applied.uSize, target.len());
+            let applied_slice = std::slice::from_raw_parts(applied.lpStart as *const u8, applied.uSize);
+            assert_eq!(applied_slice, target);
+            assert_eq!(DeltaFree(applied.lpStart), 1);
+            // Double-free must return FALSE.
+            assert_eq!(DeltaFree(applied.lpStart), 0);
+
+            // ApplyDeltaProvidedB succeeds with sufficient buffer and rejects too-small buffer.
+            let mut provided = vec![0u8; target.len()];
+            assert_eq!(
+                ApplyDeltaProvidedB(
+                    DELTA_APPLY_FLAG_ALLOW_PA19,
+                    &src_in,
+                    &delta_in,
+                    provided.as_mut_ptr() as *mut c_void,
+                    provided.len(),
+                ),
+                1
+            );
+            assert_eq!(provided.as_slice(), target);
+
+            let mut small = [0u8; 4];
+            assert_eq!(
+                ApplyDeltaProvidedB(
+                    DELTA_APPLY_FLAG_ALLOW_PA19,
+                    &src_in,
+                    &delta_in,
+                    small.as_mut_ptr() as *mut c_void,
+                    small.len(),
+                ),
+                0
+            );
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_INSUFFICIENT_BUFFER);
+
+            // Windows PA30 deltas fail honestly with ERROR_NOT_SUPPORTED; garbage fails with ERROR_INVALID_DATA.
+            let pa30_stub = b"PA30\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04";
+            let pa30_in = DELTA_INPUT {
+                lpStart: pa30_stub.as_ptr() as *const c_void,
+                uSize: pa30_stub.len(),
+                Editable: 0,
+            };
+            assert_eq!(ApplyDeltaB(DELTA_FLAG_NONE, &src_in, &pa30_in, &mut applied), 0);
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_NOT_SUPPORTED);
+
+            let bad = b"NOT_A_DELTA";
+            let bad_in = DELTA_INPUT {
+                lpStart: bad.as_ptr() as *const c_void,
+                uSize: bad.len(),
+                Editable: 0,
+            };
+            assert_eq!(ApplyDeltaB(DELTA_FLAG_NONE, &src_in, &bad_in, &mut applied), 0);
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_INVALID_DATA);
+        }
+    }
+
+    #[test]
+    fn create_delta_info_signatures_and_normalize_honest_semantics() {
+        unsafe {
+            let source = b"source payload";
+            let target = b"target payload";
             let src_in = DELTA_INPUT {
                 lpStart: source.as_ptr() as *const c_void,
                 uSize: source.len(),
@@ -1301,7 +1122,22 @@ mod tests {
             };
             let ft = FILETIME { dwLowDateTime: 0x1122_3344, dwHighDateTime: 0x01DA_0001 };
 
-            let mut delta_out = DELTA_OUTPUT { lpStart: ptr::null_mut(), uSize: 0 };
+            // Invalid arguments still report ERROR_INVALID_PARAMETER.
+            let mut delta_out = DELTA_OUTPUT { lpStart: 0x1234 as *mut c_void, uSize: 99 };
+            assert_eq!(
+                CreateDeltaB(0, 0, 0, &src_in, &tgt_in, ptr::null(), ptr::null(), ptr::null(), &ft, CALG_SHA_256, &mut delta_out),
+                0
+            );
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_INVALID_PARAMETER);
+            assert!(delta_out.lpStart.is_null() && delta_out.uSize == 0);
+
+            assert_eq!(
+                CreateDeltaB(DELTA_FILE_TYPE_RAW, 0, 0, &src_in, &tgt_in, ptr::null(), ptr::null(), ptr::null(), &ft, 0xFFFF, &mut delta_out),
+                0
+            );
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_INVALID_PARAMETER);
+
+            // Valid CreateDeltaB fails honestly with ERROR_NOT_SUPPORTED instead of emitting a private format.
             assert_eq!(
                 CreateDeltaB(
                     DELTA_FILE_TYPE_RAW,
@@ -1316,68 +1152,38 @@ mod tests {
                     CALG_SHA_256,
                     &mut delta_out,
                 ),
-                1
+                0
             );
-            assert!(!delta_out.lpStart.is_null());
-            assert!(delta_out.uSize > PFD1_HEADER_LEN);
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_NOT_SUPPORTED);
+            assert!(delta_out.lpStart.is_null() && delta_out.uSize == 0);
 
-            // Inspect header via GetDeltaInfoB
-            let delta_in = DELTA_INPUT {
-                lpStart: delta_out.lpStart as *const c_void,
-                uSize: delta_out.uSize,
+            // GetDeltaInfoB fails honestly for PA30 (ERROR_NOT_SUPPORTED) and invalid bytes (ERROR_INVALID_DATA).
+            let pa30_hdr = b"PA30\x00\x00\x00\x00\x00\x00\x00\x00";
+            let pa30_in = DELTA_INPUT {
+                lpStart: pa30_hdr.as_ptr() as *const c_void,
+                uSize: pa30_hdr.len(),
                 Editable: 0,
             };
             let mut info: DELTA_HEADER_INFO = std::mem::zeroed();
-            assert_eq!(GetDeltaInfoB(&delta_in, &mut info), 1);
-            assert_eq!(info.TargetSize, target.len());
-            assert_eq!(info.TargetHashAlgId, CALG_SHA_256);
-            assert_eq!(info.TargetHash.HashSize, 32);
-            assert_eq!(info.TargetFileTime.dwLowDateTime, ft.dwLowDateTime);
+            assert_eq!(GetDeltaInfoB(&pa30_in, &mut info), 0);
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_NOT_SUPPORTED);
 
-            // Verify GetDeltaSignatureB matches TargetHash
+            let junk = b"JUNK";
+            let junk_in = DELTA_INPUT {
+                lpStart: junk.as_ptr() as *const c_void,
+                uSize: junk.len(),
+                Editable: 0,
+            };
+            assert_eq!(GetDeltaInfoB(&junk_in, &mut info), 0);
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_INVALID_DATA);
+
+            // GetDeltaSignatureB computes exact SHA-256 hash.
             let mut sig: DELTA_HASH = std::mem::zeroed();
             assert_eq!(GetDeltaSignatureB(DELTA_FILE_TYPE_RAW, CALG_SHA_256, &tgt_in, &mut sig), 1);
-            assert!(hashes_equal(&sig, &info.TargetHash));
+            assert_eq!(sig.HashSize, 32);
+            assert_eq!(sig.HashValue, sha256(target));
 
-            // ApplyDeltaB
-            let mut applied = DELTA_OUTPUT { lpStart: ptr::null_mut(), uSize: 0 };
-            assert_eq!(ApplyDeltaB(DELTA_FLAG_NONE, &src_in, &delta_in, &mut applied), 1);
-            assert_eq!(applied.uSize, target.len());
-            let applied_slice = std::slice::from_raw_parts(applied.lpStart as *const u8, applied.uSize);
-            assert_eq!(applied_slice, target);
-            assert_eq!(DeltaFree(applied.lpStart), 1);
-            // Double-free must return FALSE
-            assert_eq!(DeltaFree(applied.lpStart), 0);
-
-            // ApplyDeltaProvidedB
-            let mut provided = vec![0u8; target.len()];
-            assert_eq!(
-                ApplyDeltaProvidedB(
-                    DELTA_FLAG_NONE,
-                    &src_in,
-                    &delta_in,
-                    provided.as_mut_ptr() as *mut c_void,
-                    provided.len(),
-                ),
-                1
-            );
-            assert_eq!(provided.as_slice(), target);
-
-            // ApplyDeltaProvidedB with too-small buffer fails with ERROR_INSUFFICIENT_BUFFER
-            let mut small = [0u8; 4];
-            assert_eq!(
-                ApplyDeltaProvidedB(
-                    DELTA_FLAG_NONE,
-                    &src_in,
-                    &delta_in,
-                    small.as_mut_ptr() as *mut c_void,
-                    small.len(),
-                ),
-                0
-            );
-            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_INSUFFICIENT_BUFFER);
-
-            // DeltaNormalizeProvidedB
+            // DeltaNormalizeProvidedB supports raw normalization and rejects unsupported PE normalization.
             let mut norm_buf = *b"raw payload";
             assert_eq!(
                 DeltaNormalizeProvidedB(
@@ -1389,8 +1195,17 @@ mod tests {
                 ),
                 1
             );
-
-            assert_eq!(DeltaFree(delta_out.lpStart), 1);
+            assert_eq!(
+                DeltaNormalizeProvidedB(
+                    DELTA_FILE_TYPE_AMD64,
+                    0,
+                    ptr::null(),
+                    norm_buf.as_mut_ptr() as *mut c_void,
+                    norm_buf.len(),
+                ),
+                0
+            );
+            assert_eq!(crate::kernel32::process::GetLastError(), ERROR_NOT_SUPPORTED);
         }
     }
 }
