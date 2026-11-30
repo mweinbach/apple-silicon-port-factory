@@ -21,18 +21,25 @@ Audio is split into two cleanly separated layers:
   `IAudioClient` / `2` / `3`, `IAudioRenderClient`, and `IAudioClock`.
 - **Mix format:** Shared-mode float32, defaulting to 48 kHz stereo (CoreAudio AUHAL handles sample
   rate conversion and channel mapping to the physical output device). No capture endpoints yet.
-- **Adaptive low-latency headroom:** Reported buffer padding includes virtual headroom so the
-  steady-state queue stays near ~2,048 frames instead of filling an ~8,736-frame buffer. Silent
-  excess frames are dropped and accounted for in `IAudioClock`; after an underrun the queue refills
-  once. Disable with `AW2_AUDIO_LOW_LATENCY=0`.
+- **Honest WASAPI buffer sizing & padding:** Shared-mode `GetBufferSize` matches the client's
+  requested duration, floored at 2 granted CoreAudio slices (+ SRC slack) plus one 10 ms period
+  (4 slices on iOS RemoteIO). `GetCurrentPadding` always reports the exact number of frames queued
+  in the lock-free SPSC ring (never adding virtual padding or dropping silent prefill), and
+  `IAudioClock::GetPosition` reflects actual consumed frames. If CoreAudio later expands its
+  hardware slice beyond `GetBufferSize` (e.g., 4096 frames on macOS display sleep), the stream
+  invalidates with `AUDCLNT_E_DEVICE_INVALIDATED` and re-initializes with capacity for the larger
+  slice. Set `PORT_AUDIO_LOW_LATENCY=0` to size `GetBufferSize` to the full 4096-frame worst-case
+  display-sleep slice up front.
 - **XAudio2 / Bink support (`misc/mmdevapi.rs`, `audio/activate.rs`, `misc/avrt.rs`):**
   - `mmdevapi.dll!#17` (`ActivateAudioInterfaceAsync`) activates `DEVINTERFACE_AUDIO_RENDER` /
     `IAudioClient3` asynchronously on a Win32 worker thread and invokes the client's completion
     handler. This lets Microsoft's `xaudio2_9redist.dll` (used by `bink2w64.dll!BinkOpenXAudio2`)
     run cleanly on top of our WASAPI shim.
   - `avrt.dll` (`AvSetMmThreadCharacteristics*` / `AvRevertMmThreadCharacteristics`) promotes
-    `"Audio"` / `"Pro Audio"` threads to Mach real-time constraints (10 ms period / 5 ms
-    computation / 10 ms constraint) and `"Games"` / `"Playback"` / `"Capture"` to `HIGHEST`.
+    `"Audio"` / `"Pro Audio"` threads to `QOS_CLASS_USER_INTERACTIVE (0)` + Mach real-time
+    constraints (10 ms period / 7.5 ms computation / 10 ms constraint) and `"Games"` / `"Playback"` /
+    `"Capture"` to Darwin `QOS_CLASS_USER_INTERACTIVE` (avoiding legacy `THREAD_PRECEDENCE_POLICY`,
+    which disables pthread QoS on Apple Silicon).
 
 ### Device hotplug & default switching (`audio/devnotify.rs`)
 CoreAudio property listeners watch the device list (`dev#`), default output (`dOut`), and device
@@ -51,24 +58,27 @@ liveness (`livn`) and signal a dedicated Win32 worker thread (100 ms debounce):
   macOS Sound-setting switches.
 
 ### Thread scheduling (`crates/win32-rt/src/thread.rs`)
-- `SetThreadPriority` maps Win32 priorities (`IDLE`..`TIME_CRITICAL`) to Mach
-  `THREAD_PRECEDENCE_POLICY` importance (`-16`..`+15`). Disable with `AW2_THREAD_PRIORITY=0`.
-- The first thread calling `IAudioRenderClient::GetBuffer` is promoted once to Mach
-  `THREAD_TIME_CONSTRAINT_POLICY` (period = 512 frames = 10.67 ms at 48 kHz, skipped during offline
-  oracle rendering; disable with `AW2_AUDIO_RT=0`).
+- `SetThreadPriority` maps Win32 priorities (`IDLE`..`TIME_CRITICAL`) to Darwin pthread QoS classes
+  (`QOS_CLASS_UTILITY`..`QOS_CLASS_USER_INTERACTIVE`). Disable with `PORT_THREAD_PRIORITY=0`.
+- Both the internal CoreAudio event pump (`wwise-audio-pump`) and client render/mixer threads
+  (WASAPI `GetBuffer`, Spatial Audio `BeginUpdatingAudioObjects`, and built-in `xaudio2-mixer`)
+  are promoted to `QOS_CLASS_USER_INTERACTIVE (0)` plus Mach `THREAD_TIME_CONSTRAINT_POLICY`
+  matching the active CoreAudio IO slice period (75% computation budget for client mixers, skipped
+  during offline oracle rendering; disable with `PORT_AUDIO_RT=0`).
 
 ### Audio environment knobs
 | Variable | Effect |
 |---|---|
-| `AW2_AUDIO_BACKEND=null` | Clocked headless pump (no CoreAudio device) |
-| `AW2_AUDIO_DEVICE=<substr\|UID>` | Pin a specific CoreAudio output device |
-| `AW2_AUDIO_TAP=<path.wav>` | Record raw float32 PCM submitted by the client |
-| `AW2_AUDIO_RATE`, `AW2_AUDIO_CHANNELS`, `AW2_AUDIO_MIN_BUFFER_FRAMES` | Override mix format / buffer floor |
-| `AW2_AUDIO_LOW_LATENCY=0` | Disable adaptive headroom |
-| `AW2_AUDIO_DEVICE_EVENTS=0` | Disable CoreAudio hotplug listeners |
-| `AW2_AUDIO_SIMULATE_UNPLUG=<s[,replug_s]>` | Temporarily hide the default endpoint for hotplug testing |
-| `AW2_AUDIO_RT=0` / `AW2_THREAD_PRIORITY=0` | Disable Mach RT / thread-priority promotion |
-| `AW2_AUDIO_TEST_DEVICES=1` | Enable the live CoreAudio hotplug test (briefly switches system default) |
+| `PORT_AUDIO_BACKEND=null` | Clocked headless pump (no CoreAudio device) |
+| `PORT_AUDIO_DEVICE=<substr\|UID>` | Pin a specific CoreAudio output device |
+| `PORT_AUDIO_TAP=<path.wav>` | Record raw float32 PCM submitted by the client |
+| `PORT_AUDIO_RATE`, `PORT_AUDIO_CHANNELS`, `PORT_AUDIO_MIN_BUFFER_FRAMES` | Override mix format / buffer floor |
+| `PORT_AUDIO_LOW_LATENCY=0` | Size `GetBufferSize` to the 4096-frame worst-case slice |
+| `PORT_AUDIO_DEVICE_EVENTS=0` | Disable CoreAudio hotplug listeners |
+| `PORT_AUDIO_SIMULATE_UNPLUG=<s[,replug_s]>` | Temporarily hide the default endpoint for hotplug testing |
+| `PORT_AUDIO_RT=0` / `PORT_THREAD_PRIORITY=0` | Disable Mach RT / thread-priority promotion |
+| `PORT_AUDIO_VERBOSE=1` | Enable CoreAudio/WASAPI underrun, pump-latency, HAL-overload, and client-timing logs |
+| `PORT_AUDIO_TEST_DEVICES=1` | Enable the live CoreAudio hotplug test (briefly switches system default) |
 
 **Test caveat:** Always run `win32-rt` audio tests with `-- --test-threads=1` (they share
 process-global CoreAudio / recorder state).

@@ -565,7 +565,7 @@ fn rotated_smc_entry_revalidates_with_authoritative_meta() {
 
     let mut jc = JitCache::new();
     let mut bc = Box::new(BlockCache::new());
-    let ip_ptr = mem::alloc_isolated_smc_page(0x6_9000_0000);
+    let ip_ptr = mem::alloc_isolated_smc_page(0x310_0000_0000);
     let ip_smc = ip_ptr as u64;
     // `mov eax, 0x11223344; ret`
     let body_v1: [u8; 6] = [0xb8, 0x44, 0x33, 0x22, 0x11, 0xc3];

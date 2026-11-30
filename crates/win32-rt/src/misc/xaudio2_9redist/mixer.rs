@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::f32::consts::FRAC_PI_2;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, Weak};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -1170,7 +1170,7 @@ impl EngineState {
 
 pub(super) struct MasteringRuntime {
     stop_flag: Arc<AtomicBool>,
-    pub(super) wake: Arc<(Mutex<()>, Condvar)>,
+    pub(super) wake: Arc<crate::handles::Event>,
     pub(super) shared: Arc<StreamShared>,
     pub(super) control: StreamControl,
     #[allow(dead_code)]
@@ -1182,10 +1182,7 @@ pub(super) struct MasteringRuntime {
 impl MasteringRuntime {
     fn shutdown(mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        {
-            let _g = self.wake.0.lock().unwrap();
-            self.wake.1.notify_all();
-        }
+        self.wake.set();
         if let Some(t) = self.mixer_thread.take() {
             let _ = t.join();
         }
@@ -1769,7 +1766,9 @@ pub(super) fn spawn_mastering_runtime(
             }
         };
 
-    let io_frames = stream.io_frames.max(128) as usize;
+    let wake = Arc::new(crate::handles::Event::new(false, false, None));
+    shared.set_event(wake.clone());
+
     let mut control = stream.control();
     if engine.running.load(Ordering::Acquire) {
         if let Err(e) = control.start() {
@@ -1790,15 +1789,23 @@ pub(super) fn spawn_mastering_runtime(
         }
     }
 
+    let io_client_frames = if stream.kind == backend::Backend::Null {
+        stream.io_frames.max(128) as usize
+    } else {
+        let dev_rate = dev.rate.max(1) as u64;
+        ((stream.io_frames.max(128) as u64) * (sample_rate.max(1) as u64))
+            .div_ceil(dev_rate) as usize
+    };
+
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let wake = Arc::new((Mutex::new(()), Condvar::new()));
     let weak_engine: Weak<EngineCore> = Arc::downgrade(engine);
     let stop_worker = stop_flag.clone();
     let wake_worker = wake.clone();
     let shared_worker = shared.clone();
-    let target_buffered = (io_frames * 2 + quantum_frames)
+    let target_buffered = ((io_client_frames + 16) * 2 + quantum_frames)
         .min(ring_cap / 2)
         .max(quantum_frames * 2);
+    let rt_period_frames = (io_client_frames as u32).max(quantum_frames as u32);
 
     let mut tap = crate::audio::tap::next_path().and_then(|p| {
         let ch_u16 = channels as u16;
@@ -1819,8 +1826,9 @@ pub(super) fn spawn_mastering_runtime(
     let mixer_thread = std::thread::Builder::new()
         .name("xaudio2-mixer".into())
         .spawn(move || {
+            crate::audio::audioclient::promote_render_thread(sample_rate, rt_period_frames);
             let mut mix_buf = vec![0.0f32; quantum_frames * channels];
-            let poll_dur = Duration::from_millis(4);
+            let fallback_wait = Duration::from_millis(8);
             while !stop_worker.load(Ordering::Acquire) {
                 let Some(eng) = weak_engine.upgrade() else {
                     break;
@@ -1852,8 +1860,7 @@ pub(super) fn spawn_mastering_runtime(
                 if stop_worker.load(Ordering::Acquire) {
                     break;
                 }
-                let g = wake_worker.0.lock().unwrap();
-                let _ = wake_worker.1.wait_timeout(g, poll_dur).unwrap();
+                let _ = wake_worker.wait_single_fast(Some(fallback_wait));
             }
         })
         .map_err(|e| e.to_string())?;

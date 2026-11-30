@@ -139,6 +139,7 @@ struct Fixture {
 impl Fixture {
     fn null() -> Fixture {
         let g = super::audio_test_lock();
+        backend::clear_oversized_slice_for_test();
         super::mmdevapi::reset_endpoint_software_gains_for_test();
         super::mmdevapi::reset_sessions_for_test();
         backend::force_backend(Some(Backend::Null));
@@ -548,8 +549,9 @@ fn wwise_sink_sequence_on_null_device() {
 
         let mut buf = 0u32;
         assert_eq!(call!(c, AC_BUFSIZE, (*mut u32) -> HRESULT; &mut buf), S_OK);
-        // Sized for 4096-frame device slices (memo §2.1): 2 * (4096 + 16) + 512.
-        assert!(buf >= 2 * 4096 + 512, "buffer {buf}");
+        // Honest shared-mode sizing: >= 2 granted slices (+ SRC slack) + 1 period,
+        // without inflating GetBufferSize to the 4096-frame worst-case slice.
+        assert!(buf >= 2 * (512 + 16) + 480 && buf < 2 * 4096, "buffer {buf}");
         let mut lat = 0i64;
         assert_eq!(call!(c, AC_LATENCY, (*mut i64) -> HRESULT; &mut lat), S_OK);
         assert!(lat >= 100_000);
@@ -614,15 +616,15 @@ fn wwise_sink_sequence_on_null_device() {
         }
         let elapsed = t0.elapsed().as_secs_f64();
         assert!(wakes > 20, "only {wakes} wakeups");
-        // Adaptive headroom: the queue stays near the steady-state target
-        // (2 * 512-frame null slices + 512), not the 8.7k-frame buffer.
+        // Honest buffer sizing & padding: the ring holds the real submitted frames
+        // (zero silent frames dropped) and stays within the advertised buffer size.
         {
             let core = super::audioclient::ClientObj::inner(c as *mut super::audioclient::ClientObj).clone();
             let st = core.st.lock().unwrap();
             let s = st.stream.as_ref().unwrap();
             let queued = s.shared.ring.len();
-            assert!(queued <= 2 * (512 + 16) + 512 + 512, "queued {queued} frames");
-            assert!(s.dropped_silence > 0, "silent prefill beyond target should not be queued");
+            assert!(queued <= buf as usize, "queued {queued} > buf {buf}");
+            assert_eq!(s.dropped_silence, 0, "silent prefill must be queued honestly, not dropped");
             assert_eq!(s.shared.underrun_frames.load(Ordering::Relaxed), 0, "underruns on the null device");
         }
 
@@ -703,7 +705,7 @@ fn autoconvert_pcm16_mono_44k() {
         assert_eq!(call!(rc, RC_RELEASE, (u32, u32) -> HRESULT; 441, 0), S_OK);
         let mut pad = 0u32;
         call!(c, AC_PADDING, (*mut u32) -> HRESULT; &mut pad);
-        assert!(pad >= 441, "{pad}"); // includes adaptive headroom
+        assert_eq!(pad, 441, "padding must equal exact queued frames ({pad})");
         assert_eq!(call!(c, AC_START, () -> HRESULT;), S_OK);
         let t0 = std::time::Instant::now();
         while pad > 0 && t0.elapsed().as_millis() < 2000 {
@@ -2943,6 +2945,379 @@ fn audioclient_conformance_edge_cases() {
         crate::kernel32::threads::CloseHandle(ev);
         CoTaskMemFree(mix as P);
         assert_eq!(release(c), 0);
+        release(d);
+        release(e);
+    }
+}
+
+#[test]
+fn wasapi_honest_padding_and_post_underrun_recovery() {
+    let _f = Fixture::null();
+    unsafe {
+        let e = enumerator();
+        let d = default_device(e);
+        let c = activate_client(d);
+        let mut mix: *mut WAVEFORMATEX = std::ptr::null_mut();
+        assert_eq!(call!(c, AC_MIXFMT, (*mut *mut WAVEFORMATEX) -> HRESULT; &mut mix), S_OK);
+
+        // Request 42.67 ms (2048 frames @ 48 kHz), matching a 4x512-frame low-latency audio engine.
+        assert_eq!(
+            call!(c, AC_INIT, (u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> HRESULT;
+                SHARED, EVENTCALLBACK, 426_666, 0, mix, std::ptr::null()),
+            S_OK
+        );
+        let mut buf = 0u32;
+        assert_eq!(call!(c, AC_BUFSIZE, (*mut u32) -> HRESULT; &mut buf), S_OK);
+        assert_eq!(buf, 2048, "GetBufferSize should match honest 2048-frame request, got {buf}");
+
+        let ev = crate::kernel32::threads::CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+        assert!(!ev.is_null());
+        assert_eq!(call!(c, AC_SETEVENT, (HANDLE) -> HRESULT; ev), S_OK);
+
+        let mut rc: P = std::ptr::null_mut();
+        assert_eq!(call!(c, AC_SERVICE, (*const GUID, *mut P) -> HRESULT; &IID_IAudioRenderClient, &mut rc), S_OK);
+        let mut ck: P = std::ptr::null_mut();
+        assert_eq!(call!(c, AC_SERVICE, (*const GUID, *mut P) -> HRESULT; &IID_IAudioClock, &mut ck), S_OK);
+
+        // Prefill the full buffer with silence before Start: padding must equal buf,
+        // ring.len() must equal buf, and IAudioClock::GetPosition must still be 0.
+        let mut p: *mut u8 = std::ptr::null_mut();
+        assert_eq!(call!(rc, RC_GET, (u32, *mut *mut u8) -> HRESULT; buf, &mut p), S_OK);
+        assert_eq!(call!(rc, RC_RELEASE, (u32, u32) -> HRESULT; buf, SILENT), S_OK);
+
+        let mut pad = 0u32;
+        assert_eq!(call!(c, AC_PADDING, (*mut u32) -> HRESULT; &mut pad), S_OK);
+        assert_eq!(pad, buf);
+        let (mut pos, mut qpc) = (999u64, 0u64);
+        assert_eq!(call!(ck, CK_POS, (*mut u64, *mut u64) -> HRESULT; &mut pos, &mut qpc), S_OK);
+        assert_eq!(pos, 0, "IAudioClock::GetPosition must be 0 before Start (no dropped prefill)");
+
+        let core = super::audioclient::ClientObj::inner(c as *mut super::audioclient::ClientObj).clone();
+        {
+            let st = core.st.lock().unwrap();
+            let s = st.stream.as_ref().unwrap();
+            assert_eq!(s.shared.ring.len(), buf as usize);
+            assert_eq!(s.dropped_silence, 0);
+        }
+
+        // Start and intentionally let the buffer drain completely to trigger an underrun.
+        assert_eq!(call!(c, AC_START, () -> HRESULT;), S_OK);
+        let t0 = std::time::Instant::now();
+        loop {
+            assert_eq!(call!(c, AC_PADDING, (*mut u32) -> HRESULT; &mut pad), S_OK);
+            let under = {
+                let st = core.st.lock().unwrap();
+                st.stream.as_ref().unwrap().shared.underrun_frames.load(Ordering::Relaxed)
+            };
+            if pad == 0 && under > 0 {
+                break;
+            }
+            assert!(t0.elapsed().as_secs() < 3, "timed out waiting for ring drain (pad={pad}, under={under})");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Pause playback at the empty state so refill assertions are completely deterministic:
+        // a client reading pad=0 once and submitting (buf - pad) / 512 = 4 blocks back-to-back
+        // must NEVER hit AUDCLNT_E_BUFFER_TOO_LARGE or see a fake padding discontinuity.
+        assert_eq!(call!(c, AC_STOP, () -> HRESULT;), S_OK);
+        assert_eq!(call!(c, AC_PADDING, (*mut u32) -> HRESULT; &mut pad), S_OK);
+        assert_eq!(pad, 0);
+        let need = (buf - pad) / 512;
+        assert_eq!(need, 4);
+        for i in 1..=need {
+            assert_eq!(
+                call!(rc, RC_GET, (u32, *mut *mut u8) -> HRESULT; 512, &mut p),
+                S_OK,
+                "post-underrun refill block {i}/{need} must not fail with AUDCLNT_E_BUFFER_TOO_LARGE"
+            );
+            let src = block(i, 512);
+            std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, p, src.len() * 4);
+            assert_eq!(call!(rc, RC_RELEASE, (u32, u32) -> HRESULT; 512, 0), S_OK);
+            assert_eq!(call!(c, AC_PADDING, (*mut u32) -> HRESULT; &mut pad), S_OK);
+            assert_eq!(pad, i * 512, "padding must grow monotonically without virtual-offset jump");
+        }
+
+        // IAudioClock position must match exact frames actually consumed from the ring.
+        let consumed = {
+            let st = core.st.lock().unwrap();
+            st.stream.as_ref().unwrap().shared.ring.consumed() as u64
+        };
+        assert_eq!(call!(ck, CK_POS, (*mut u64, *mut u64) -> HRESULT; &mut pos, &mut qpc), S_OK);
+        assert_eq!(pos, consumed * 8);
+
+        CoTaskMemFree(mix as P);
+        crate::kernel32::threads::CloseHandle(ev);
+        release(ck);
+        release(rc);
+        assert_eq!(release(c), 0);
+        release(d);
+        release(e);
+    }
+}
+
+#[test]
+fn wasapi_event_loop_zero_underruns_under_cpu_saturation() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Barrier};
+
+    let _f = Fixture::null();
+
+    // Oversubscribe every CPU core with in-process threads at QOS_CLASS_USER_INTERACTIVE (-2),
+    // matching Win32 NORMAL game worker pools that previously starved the QOS_CLASS_DEFAULT
+    // audio event pump and non-RT audio threads.
+    let n_cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+    let n_burn = (n_cpus + 8).min(64);
+    let stop_burn = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(Barrier::new(n_burn + 1));
+
+    struct BurnGuard {
+        stop: Arc<AtomicBool>,
+        threads: Vec<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for BurnGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            for t in self.threads.drain(..) {
+                let _ = t.join();
+            }
+        }
+    }
+
+    let mut burn_threads = Vec::with_capacity(n_burn);
+    for idx in 0..n_burn {
+        let stop = stop_burn.clone();
+        let bar = ready.clone();
+        burn_threads.push(
+            std::thread::Builder::new()
+                .name(format!("audio-stress-burn-{idx}"))
+                .spawn(move || {
+                    #[cfg(target_vendor = "apple")]
+                    unsafe {
+                        libc::pthread_set_qos_class_self_np(
+                            libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                            -2,
+                        );
+                    }
+                    bar.wait();
+                    let mut x = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..4096 {
+                            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                        }
+                        std::hint::black_box(x);
+                    }
+                })
+                .expect("spawn burn thread"),
+        );
+    }
+    let _burn_guard = BurnGuard {
+        stop: stop_burn,
+        threads: burn_threads,
+    };
+    ready.wait();
+
+    // Run the WASAPI event-driven render loop on a fresh thread so RT promotion is tested
+    // from a clean TLS state without leaving the test runner thread in Mach RT.
+    let audio_res = std::thread::Builder::new()
+        .name("audio-stress-client".into())
+        .spawn(|| unsafe {
+            let e = enumerator();
+            let d = default_device(e);
+            let c = activate_client(d);
+            let mut mix: *mut WAVEFORMATEX = std::ptr::null_mut();
+            assert_eq!(call!(c, AC_MIXFMT, (*mut *mut WAVEFORMATEX) -> HRESULT; &mut mix), S_OK);
+            assert_eq!(
+                call!(c, AC_INIT, (u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> HRESULT;
+                    SHARED, EVENTCALLBACK, 426_666, 0, mix, std::ptr::null()),
+                S_OK
+            );
+            let mut buf = 0u32;
+            assert_eq!(call!(c, AC_BUFSIZE, (*mut u32) -> HRESULT; &mut buf), S_OK);
+            assert_eq!(buf, 2048, "stress test must run with low-latency 2048-frame buffer");
+
+            let ev = crate::kernel32::threads::CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+            assert!(!ev.is_null());
+            assert_eq!(call!(c, AC_SETEVENT, (HANDLE) -> HRESULT; ev), S_OK);
+
+            let mut rc: P = std::ptr::null_mut();
+            assert_eq!(call!(c, AC_SERVICE, (*const GUID, *mut P) -> HRESULT; &IID_IAudioRenderClient, &mut rc), S_OK);
+
+            // Prefill full 2048-frame buffer before Start.
+            let mut p: *mut u8 = std::ptr::null_mut();
+            assert_eq!(call!(rc, RC_GET, (u32, *mut *mut u8) -> HRESULT; buf, &mut p), S_OK);
+            assert_eq!(call!(rc, RC_RELEASE, (u32, u32) -> HRESULT; buf, SILENT), S_OK);
+
+            if !backend::audio_rt_disabled() {
+                assert!(
+                    crate::thread::sched::time_constraint(crate::thread::sched::current_port()).is_some(),
+                    "client audio thread must be promoted to Mach RT on first GetBuffer"
+                );
+            }
+
+            assert_eq!(call!(c, AC_START, () -> HRESULT;), S_OK);
+
+            // Sustain ~1.5 s (140 x 512 frames @ 48 kHz) under full USER_INTERACTIVE CPU saturation.
+            let target_blocks = 140u32;
+            let mut blocks = 0u32;
+            let mut wakes = 0u32;
+            let mut pad = 0u32;
+            while blocks < target_blocks {
+                let w = crate::kernel32::threads::WaitForSingleObject(ev, 250);
+                assert_eq!(w, 0, "lost/stalled audio event wakeup (rc={w}) after {blocks} blocks");
+                wakes += 1;
+                assert_eq!(call!(c, AC_PADDING, (*mut u32) -> HRESULT; &mut pad), S_OK);
+                let mut need = (buf - pad) / 512;
+                while need > 0 && blocks < target_blocks {
+                    assert_eq!(
+                        call!(rc, RC_GET, (u32, *mut *mut u8) -> HRESULT; 512, &mut p),
+                        S_OK,
+                        "GetBuffer(512) failed under CPU saturation at block {blocks} (pad={pad})"
+                    );
+                    let src = block(blocks, 512);
+                    std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, p, src.len() * 4);
+                    assert_eq!(call!(rc, RC_RELEASE, (u32, u32) -> HRESULT; 512, 0), S_OK);
+                    blocks += 1;
+                    need -= 1;
+                }
+            }
+
+            let (under_frames, cbs) = {
+                let core = super::audioclient::ClientObj::inner(c as *mut super::audioclient::ClientObj).clone();
+                let st = core.st.lock().unwrap();
+                let s = st.stream.as_ref().unwrap();
+                (
+                    s.shared.underrun_frames.load(Ordering::Relaxed),
+                    s.shared.callbacks.load(Ordering::Relaxed),
+                )
+            };
+
+            assert_eq!(call!(c, AC_STOP, () -> HRESULT;), S_OK);
+            CoTaskMemFree(mix as P);
+            crate::kernel32::threads::CloseHandle(ev);
+            release(rc);
+            assert_eq!(release(c), 0);
+            release(d);
+            release(e);
+
+            (under_frames, cbs, wakes)
+        })
+        .expect("spawn audio stress client")
+        .join()
+        .expect("audio stress client panicked");
+
+    let (under_frames, cbs, wakes) = audio_res;
+    assert_eq!(
+        under_frames, 0,
+        "expected 0 underrun frames under {n_burn}-thread USER_INTERACTIVE CPU saturation (cbs={cbs}, wakes={wakes})"
+    );
+    assert!(wakes >= 80, "expected steady event-driven wakeups, got only {wakes}");
+}
+
+#[test]
+fn wasapi_oversized_slice_invalidates_and_reinitializes_safely() {
+    let _f = Fixture::null();
+    unsafe {
+        let e = enumerator();
+        let d = default_device(e);
+
+        // 1. Open a low-latency 2048-frame stream (42.67 ms @ 48 kHz).
+        let c1 = activate_client(d);
+        let mut mix: *mut WAVEFORMATEX = std::ptr::null_mut();
+        assert_eq!(call!(c1, AC_MIXFMT, (*mut *mut WAVEFORMATEX) -> HRESULT; &mut mix), S_OK);
+        assert_eq!(
+            call!(c1, AC_INIT, (u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> HRESULT;
+                SHARED, EVENTCALLBACK, 426_666, 0, mix, std::ptr::null()),
+            S_OK
+        );
+        let mut buf1 = 0u32;
+        assert_eq!(call!(c1, AC_BUFSIZE, (*mut u32) -> HRESULT; &mut buf1), S_OK);
+        assert_eq!(buf1, 2048);
+
+        let ev1 = crate::kernel32::threads::CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+        assert!(!ev1.is_null());
+        assert_eq!(call!(c1, AC_SETEVENT, (HANDLE) -> HRESULT; ev1), S_OK);
+        assert_eq!(call!(c1, AC_START, () -> HRESULT;), S_OK);
+
+        // 2. Simulate macOS display sleep expanding the CoreAudio callback slice to 4096 frames
+        //    (> buf1 = 2048). The stream must immediately invalidate with AUDCLNT_E_DEVICE_INVALIDATED
+        //    and signal the client's event so blocked audio loops wake and rebuild.
+        let shared1 = {
+            let core = super::audioclient::ClientObj::inner(c1 as *mut super::audioclient::ClientObj).clone();
+            let st = core.st.lock().unwrap();
+            st.stream.as_ref().unwrap().shared.clone()
+        };
+        shared1.consumed(4096, 2048);
+
+        assert_eq!(
+            crate::kernel32::threads::WaitForSingleObject(ev1, 500),
+            0,
+            "oversized slice invalidation must wake the event-driven client"
+        );
+        let mut pad = 0u32;
+        assert_eq!(
+            call!(c1, AC_PADDING, (*mut u32) -> HRESULT; &mut pad),
+            AUDCLNT_E_DEVICE_INVALIDATED,
+            "stream must report AUDCLNT_E_DEVICE_INVALIDATED when CoreAudio slice exceeds advertised buffer"
+        );
+
+        crate::kernel32::threads::CloseHandle(ev1);
+        assert_eq!(release(c1), 0);
+
+        // 3. Re-initialize a fresh IAudioClient requesting the same 42.67 ms: it must now
+        //    automatically size GetBufferSize() to cover the observed 4096-frame slice without
+        //    underrunning or entering an invalidation loop.
+        let c2 = activate_client(d);
+        assert_eq!(
+            call!(c2, AC_INIT, (u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> HRESULT;
+                SHARED, EVENTCALLBACK, 426_666, 0, mix, std::ptr::null()),
+            S_OK
+        );
+        let mut buf2 = 0u32;
+        assert_eq!(call!(c2, AC_BUFSIZE, (*mut u32) -> HRESULT; &mut buf2), S_OK);
+        assert!(
+            buf2 >= 2 * 4096 + 512,
+            "re-initialized stream must cover observed 4096-frame slice, got buf2={buf2}"
+        );
+
+        let mut rc2: P = std::ptr::null_mut();
+        assert_eq!(call!(c2, AC_SERVICE, (*const GUID, *mut P) -> HRESULT; &IID_IAudioRenderClient, &mut rc2), S_OK);
+        let mut p: *mut u8 = std::ptr::null_mut();
+        assert_eq!(call!(rc2, RC_GET, (u32, *mut *mut u8) -> HRESULT; buf2, &mut p), S_OK);
+        assert_eq!(call!(rc2, RC_RELEASE, (u32, u32) -> HRESULT; buf2, SILENT), S_OK);
+
+        // A 4096-frame hardware callback must now succeed with zero invalidation.
+        let shared2 = {
+            let core = super::audioclient::ClientObj::inner(c2 as *mut super::audioclient::ClientObj).clone();
+            let st = core.st.lock().unwrap();
+            st.stream.as_ref().unwrap().shared.clone()
+        };
+        let got = shared2.ring.discard(4096);
+        assert_eq!(got, 4096);
+        shared2.consumed(4096, got);
+        assert_eq!(
+            call!(c2, AC_PADDING, (*mut u32) -> HRESULT; &mut pad),
+            S_OK,
+            "re-initialized stream must stay valid on 4096-frame slices"
+        );
+        assert_eq!(pad, buf2 - 4096);
+
+        release(rc2);
+        assert_eq!(release(c2), 0);
+
+        // 4. Once the display wakes / TTL expires, new streams return to honest 2048-frame sizing.
+        backend::clear_oversized_slice_for_test();
+        let c3 = activate_client(d);
+        assert_eq!(
+            call!(c3, AC_INIT, (u32, u32, i64, i64, *const WAVEFORMATEX, *const GUID) -> HRESULT;
+                SHARED, EVENTCALLBACK, 426_666, 0, mix, std::ptr::null()),
+            S_OK
+        );
+        let mut buf3 = 0u32;
+        assert_eq!(call!(c3, AC_BUFSIZE, (*mut u32) -> HRESULT; &mut buf3), S_OK);
+        assert_eq!(buf3, 2048);
+
+        CoTaskMemFree(mix as P);
+        assert_eq!(release(c3), 0);
         release(d);
         release(e);
     }

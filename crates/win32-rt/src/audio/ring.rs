@@ -44,10 +44,14 @@ impl Ring {
     }
 
     /// Frames queued and not yet consumed (= WASAPI padding).
+    ///
+    /// Loads `read` before `write` and clamps to `[0, cap_frames]` so concurrent
+    /// observers (including a 3rd thread reading while producer and consumer both
+    /// advance) never observe a wrapped underflow (`usize::MAX`) or overshoot.
     pub fn len(&self) -> usize {
-        let w = self.write.0.load(Ordering::Acquire);
         let r = self.read.0.load(Ordering::Acquire);
-        w.wrapping_sub(r)
+        let w = self.write.0.load(Ordering::Acquire);
+        w.saturating_sub(r).min(self.cap_frames)
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -215,5 +219,39 @@ mod tests {
         let mut o2 = [9.0; 8];
         assert_eq!(r.pop_into(&mut o2), 4);
         assert_eq!(o2, [5.0, 6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn concurrent_observer_len_never_underflows_or_exceeds_capacity() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let r = std::sync::Arc::new(Ring::new(64, 2));
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let p = r.clone();
+        let d_prod = done.clone();
+        let prod = std::thread::spawn(move || {
+            let chunk = [0.25f32; 16];
+            for _ in 0..50_000 {
+                let _ = p.push(&chunk);
+            }
+            d_prod.store(true, Ordering::Release);
+        });
+        let c = r.clone();
+        let d_cons = done.clone();
+        let cons = std::thread::spawn(move || {
+            let mut out = [0.0f32; 16];
+            while !d_cons.load(Ordering::Acquire) || !c.is_empty() {
+                let _ = c.pop_into(&mut out);
+            }
+        });
+        let mut samples = 0usize;
+        while !done.load(Ordering::Acquire) {
+            let n = r.len();
+            assert!(n <= r.capacity(), "Ring::len()={n} exceeded capacity {}", r.capacity());
+            samples += 1;
+        }
+        prod.join().unwrap();
+        cons.join().unwrap();
+        assert!(samples > 0);
+        assert_eq!(r.len(), 0);
     }
 }

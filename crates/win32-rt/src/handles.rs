@@ -1904,6 +1904,17 @@ impl Event {
         let _ = self.set_returning_prev();
     }
 
+    /// Snapshot internal wait state `(signaled, sleepers, in_flight, complex_waiters)`
+    /// for lock-free diagnostics (no mutations or locks).
+    pub fn diag_state(&self) -> (bool, u32, u32, u32) {
+        (
+            self.signaled.load(Ordering::Relaxed),
+            self.sleepers.load(Ordering::Relaxed),
+            self.in_flight.load(Ordering::Relaxed),
+            self.complex_waiters.load(Ordering::Relaxed),
+        )
+    }
+
     /// Set the event and return whether it was previously signaled (`NtSetEvent`).
     /// Redundant `SetEvent` calls on an already-signaled event return immediately
     /// without redundant `__ulock_wake` syscalls or queue locks.

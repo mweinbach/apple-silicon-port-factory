@@ -812,21 +812,388 @@ pub struct StreamShared {
     pub max_slice: AtomicU64,
     /// Event signalled once per device IO cycle while started.
     pub event: Mutex<Option<Arc<crate::handles::Event>>>,
+    /// Monotonic generation bumped on every `set_event`, allowing `wwise-audio-pump`
+    /// to cache `Option<Arc<Event>>` lock-free across steady-state callbacks.
+    event_gen: AtomicU64,
     /// Fast lock-free check for whether `SetEventHandle` has installed an event.
     pub has_event: AtomicBool,
     /// The endpoint went away (device removed / dead / format changed):
     /// every client call fails with AUDCLNT_E_DEVICE_INVALIDATED from now on.
     pub invalid: AtomicBool,
+    /// Client-visible WASAPI buffer capacity (`GetBufferSize`) for render streams,
+    /// or `0` for non-WASAPI streams. If CoreAudio's callback slice ever exceeds
+    /// this value (e.g. macOS display sleep expanding the HAL slice to 4096 frames),
+    /// `consumed()` invalidates the stream so the client re-initializes cleanly
+    /// with a buffer sized for the larger hardware slice instead of permanently underrunning.
+    pub advertised_buffer_frames: AtomicU32,
+    /// Non-zero once CoreAudio delivered a slice exceeding `advertised_buffer_frames`;
+    /// consumed by `wwise-audio-pump` to emit a one-shot warning outside the RT callback.
+    slice_exceeded_buffer: AtomicU32,
     sema: Semaphore,
     quit: AtomicBool,
+    /// Stream sample rate (set when opened) for diagnostic time conversions.
+    pub diag_rate: AtomicU32,
+    pub diag_stream_id: u32,
+    /// Lock-free realtime-safe diagnostic counters (zero locks/allocs on IOProc).
+    pub diag: StreamDiag,
+}
+
+/// Lock-free diagnostic telemetry for audio callback / pump / WASAPI client timing.
+pub struct StreamDiag {
+    pub last_cb_ns: AtomicU64,
+    pub last_cb_gap_ns: AtomicU64,
+    pub max_cb_gap_ns: AtomicU64,
+    pub max_cb_dur_ns: AtomicU64,
+    pub last_want: AtomicU32,
+    pub last_got: AtomicU32,
+    pub last_ring_before: AtomicU32,
+    pub last_ring_after: AtomicU32,
+    pub min_ring_win: AtomicU32,
+    pub underrun_cbs: AtomicU64,
+    pub consec_underrun_cbs: AtomicU32,
+    pub underrun_start_ns: AtomicU64,
+    pub underrun_ep_frames: AtomicU64,
+    pub underrun_ep_max_slice: AtomicU32,
+    pub last_sema_ns: AtomicU64,
+    pub sema_signals: AtomicU64,
+    pub pump_wakes: AtomicU64,
+    pub pump_max_lat_ns: AtomicU64,
+    pub pump_gt_5ms: AtomicU64,
+    pub pump_gt_15ms: AtomicU64,
+    pub pump_port: AtomicU32,
+    pub event_sets: AtomicU64,
+    pub event_already_sig: AtomicU64,
+    pub last_pad_ns: AtomicU64,
+    pub last_getbuf_ns: AtomicU64,
+    pub last_submit_ns: AtomicU64,
+    pub max_submit_gap_ns: AtomicU64,
+    pub max_hold_ns: AtomicU64,
+    pub pad_calls: AtomicU64,
+    pub getbuf_calls: AtomicU64,
+    pub submit_calls: AtomicU64,
+    pub submit_silent_calls: AtomicU64,
+    pub submit_zero_pcm_calls: AtomicU64,
+    pub submit_nonzero_calls: AtomicU64,
+    pub win_peak_bits: AtomicU32,
+    pub pcm_silence_episodes: AtomicU32,
+    pub getbuf_too_large: AtomicU64,
+    pub last_reported_pad: AtomicU32,
+    pub client_tid: AtomicU32,
+    pub client_port: AtomicU32,
+    pub starts: AtomicU32,
+    pub stops: AtomicU32,
+}
+
+impl StreamDiag {
+    fn new() -> Self {
+        Self {
+            last_cb_ns: AtomicU64::new(0),
+            last_cb_gap_ns: AtomicU64::new(0),
+            max_cb_gap_ns: AtomicU64::new(0),
+            max_cb_dur_ns: AtomicU64::new(0),
+            last_want: AtomicU32::new(0),
+            last_got: AtomicU32::new(0),
+            last_ring_before: AtomicU32::new(0),
+            last_ring_after: AtomicU32::new(0),
+            min_ring_win: AtomicU32::new(u32::MAX),
+            underrun_cbs: AtomicU64::new(0),
+            consec_underrun_cbs: AtomicU32::new(0),
+            underrun_start_ns: AtomicU64::new(0),
+            underrun_ep_frames: AtomicU64::new(0),
+            underrun_ep_max_slice: AtomicU32::new(0),
+            last_sema_ns: AtomicU64::new(0),
+            sema_signals: AtomicU64::new(0),
+            pump_wakes: AtomicU64::new(0),
+            pump_max_lat_ns: AtomicU64::new(0),
+            pump_gt_5ms: AtomicU64::new(0),
+            pump_gt_15ms: AtomicU64::new(0),
+            pump_port: AtomicU32::new(0),
+            event_sets: AtomicU64::new(0),
+            event_already_sig: AtomicU64::new(0),
+            last_pad_ns: AtomicU64::new(0),
+            last_getbuf_ns: AtomicU64::new(0),
+            last_submit_ns: AtomicU64::new(0),
+            max_submit_gap_ns: AtomicU64::new(0),
+            max_hold_ns: AtomicU64::new(0),
+            pad_calls: AtomicU64::new(0),
+            getbuf_calls: AtomicU64::new(0),
+            submit_calls: AtomicU64::new(0),
+            submit_silent_calls: AtomicU64::new(0),
+            submit_zero_pcm_calls: AtomicU64::new(0),
+            submit_nonzero_calls: AtomicU64::new(0),
+            win_peak_bits: AtomicU32::new(0),
+            pcm_silence_episodes: AtomicU32::new(0),
+            getbuf_too_large: AtomicU64::new(0),
+            last_reported_pad: AtomicU32::new(0),
+            client_tid: AtomicU32::new(0),
+            client_port: AtomicU32::new(0),
+            starts: AtomicU32::new(0),
+            stops: AtomicU32::new(0),
+        }
+    }
+}
+
+static NEXT_DIAG_STREAM_ID: AtomicU32 = AtomicU32::new(1);
+static HAL_OVERLOAD_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// True when `PORT_AUDIO_RT=0` (or legacy `AW2_AUDIO_RT=0`) disables Mach real-time promotion.
+/// Reads live env (`PORT_AUDIO_RT` takes precedence over `AW2_AUDIO_RT`) so tests can toggle it.
+pub(crate) fn audio_rt_disabled() -> bool {
+    let val = std::env::var("PORT_AUDIO_RT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("AW2_AUDIO_RT").ok().filter(|s| !s.trim().is_empty()));
+    val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+}
+
+/// Promote an internal audio helper thread (CoreAudio event pump or null clock) to
+/// `QOS_CLASS_USER_INTERACTIVE (0)` and Mach `THREAD_TIME_CONSTRAINT_POLICY` matching
+/// the device IO period so it is never starved behind Win32 `USER_INTERACTIVE (-2)` workers.
+fn promote_audio_helper_rt(role: &str, period_ns: u64) {
+    use crate::thread::sched;
+    sched::promote_current_thread_interactive();
+    if audio_rt_disabled() {
+        return;
+    }
+    let p = period_ns.clamp(5_000_000, 45_000_000);
+    let comp = (p / 4).clamp(1_000_000, 5_000_000);
+    let cons = (p / 2).max(comp);
+    let tc = sched::time_constraint_for(p, comp, cons);
+    if let Err(kr) = sched::set_time_constraint(sched::current_port(), &tc) {
+        log::debug!(target: "audio", "{role}: thread_policy_set(TIME_CONSTRAINT) failed: kern_return {kr}");
+    }
+}
+
+/// True when `PORT_AUDIO_VERBOSE=1` (or legacy `AW2_AUDIO_VERBOSE=1`) is set.
+#[inline]
+pub fn audio_verbose() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| {
+        let val = std::env::var("PORT_AUDIO_VERBOSE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("AW2_AUDIO_VERBOSE").ok().filter(|s| !s.trim().is_empty()));
+        val.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+    })
+}
+
+enum DiagMsg {
+    Snapshot {
+        tag: &'static str,
+        shared: Arc<StreamShared>,
+        now_ns: u64,
+        ep_dur_ns: u64,
+        ep_frames: u64,
+        ep_max_slice: u32,
+        streak: u32,
+        pump_lat_ns: u64,
+        want_stack: bool,
+    },
+}
+
+fn emit_diag(msg: DiagMsg) {
+    static TX: OnceLock<mpsc::SyncSender<DiagMsg>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<DiagMsg>(256);
+        let _ = std::thread::Builder::new()
+            .name("audio-diag-log".into())
+            .spawn(move || {
+                while let Ok(m) = rx.recv() {
+                    log_diag_msg(m);
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(msg);
+}
+
+fn log_diag_msg(msg: DiagMsg) {
+    let DiagMsg::Snapshot {
+        tag,
+        shared,
+        now_ns,
+        ep_dur_ns,
+        ep_frames,
+        ep_max_slice,
+        streak,
+        pump_lat_ns,
+        want_stack,
+    } = msg;
+    let d = &shared.diag;
+    let sid = shared.diag_stream_id;
+    let rate = shared.diag_rate.load(Ordering::Relaxed).max(1);
+    let cb_gap_ms = d.last_cb_gap_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let max_cb_gap_ms = d.max_cb_gap_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let max_cb_dur_us = d.max_cb_dur_ns.load(Ordering::Relaxed) as f64 / 1e3;
+    let pump_ms = pump_lat_ns as f64 / 1e6;
+    let max_pump_ms = d.pump_max_lat_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let pump_gt5 = d.pump_gt_5ms.load(Ordering::Relaxed);
+    let pump_gt15 = d.pump_gt_15ms.load(Ordering::Relaxed);
+    let want = d.last_want.load(Ordering::Relaxed);
+    let got = d.last_got.load(Ordering::Relaxed);
+    let ring_before = d.last_ring_before.load(Ordering::Relaxed);
+    let ring_after = d.last_ring_after.load(Ordering::Relaxed);
+    let min_ring = if tag == "PERIODIC" {
+        d.min_ring_win.swap(u32::MAX, Ordering::Relaxed)
+    } else {
+        d.min_ring_win.load(Ordering::Relaxed)
+    };
+    let min_ring_str = if min_ring == u32::MAX { -1i64 } else { min_ring as i64 };
+    let ring_now = shared.ring.len();
+    let cbs = shared.callbacks.load(Ordering::Relaxed);
+    let under_cbs = d.underrun_cbs.load(Ordering::Relaxed);
+    let under_frames = shared.underrun_frames.load(Ordering::Relaxed);
+    let sema_sig = d.sema_signals.load(Ordering::Relaxed);
+    let pump_wakes = d.pump_wakes.load(Ordering::Relaxed);
+    let ev_sets = d.event_sets.load(Ordering::Relaxed);
+    let ev_already = d.event_already_sig.load(Ordering::Relaxed);
+    let getbuf_tl = d.getbuf_too_large.load(Ordering::Relaxed);
+    let hal_over = HAL_OVERLOAD_COUNT.load(Ordering::Relaxed);
+    let pport = d.pump_port.load(Ordering::Relaxed);
+    let pump_rt = pport != 0 && crate::thread::sched::time_constraint(pport).is_some();
+    let pad_ns = d.last_pad_ns.load(Ordering::Relaxed);
+    let getbuf_ns = d.last_getbuf_ns.load(Ordering::Relaxed);
+    let sub_ns = d.last_submit_ns.load(Ordering::Relaxed);
+    let max_sub_gap_ms = d.max_submit_gap_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let max_hold_ms = d.max_hold_ns.load(Ordering::Relaxed) as f64 / 1e6;
+    let win_peak = if tag == "PERIODIC" {
+        f32::from_bits(d.win_peak_bits.swap(0, Ordering::Relaxed))
+    } else {
+        f32::from_bits(d.win_peak_bits.load(Ordering::Relaxed))
+    };
+    let sub_nz = d.submit_nonzero_calls.load(Ordering::Relaxed);
+    let sub_z = d.submit_zero_pcm_calls.load(Ordering::Relaxed);
+    let sub_fl = d.submit_silent_calls.load(Ordering::Relaxed);
+    let sil_eps = d.pcm_silence_episodes.load(Ordering::Relaxed);
+    let since_pad = if pad_ns > 0 { now_ns.saturating_sub(pad_ns) as f64 / 1e6 } else { -1.0 };
+    let since_gb = if getbuf_ns > 0 { now_ns.saturating_sub(getbuf_ns) as f64 / 1e6 } else { -1.0 };
+    let since_sub = if sub_ns > 0 { now_ns.saturating_sub(sub_ns) as f64 / 1e6 } else { -1.0 };
+    let last_pad = d.last_reported_pad.load(Ordering::Relaxed);
+    let started = shared.started.load(Ordering::Relaxed);
+    let invalid = shared.invalid.load(Ordering::Relaxed);
+    let starts = d.starts.load(Ordering::Relaxed);
+    let stops = d.stops.load(Ordering::Relaxed);
+    let ev_info = match shared.event.try_lock().ok().and_then(|g| g.clone()) {
+        Some(e) => {
+            let (sig, slp, infl, cmp) = e.diag_state();
+            format!("sig={sig} slp={slp} infl={infl} cmp={cmp}")
+        }
+        None => "none".to_string(),
+    };
+    let ctid = d.client_tid.load(Ordering::Relaxed);
+    let cport = d.client_port.load(Ordering::Relaxed);
+    let rt_info = if cport != 0 {
+        match crate::thread::sched::time_constraint(cport) {
+            Some(tc) => format!("RT(p={} c={} d={})", tc.period, tc.computation, tc.constraint),
+            None => "NO-RT".to_string(),
+        }
+    } else {
+        "n/a".to_string()
+    };
+    let mut act_info = String::from("n/a");
+    let mut client_pt = 0usize;
+    if ctid != 0 {
+        if let Some(t) = crate::thread::find_by_tid(ctid) {
+            let kind = crate::hitch::ActKind::from_u8(t.act_kind.load(Ordering::Acquire));
+            let act_start = t.act_start_ns.load(Ordering::Relaxed);
+            let act_arg = t.act_arg.load(Ordering::Relaxed);
+            let act_ms = if kind != crate::hitch::ActKind::Idle && act_start != 0 {
+                now_ns.saturating_sub(act_start) as f64 / 1e6
+            } else {
+                0.0
+            };
+            let susp = t.is_kernel_suspended();
+            let prio = t.priority.load(Ordering::Relaxed);
+            client_pt = t.pthread.load(Ordering::Relaxed);
+            act_info = format!(
+                "{}(arg={act_arg:#x}, {act_ms:.1}ms, prio={prio}, susp={susp})",
+                kind.label()
+            );
+        }
+    }
+    let ep_ms = ep_dur_ns as f64 / 1e6;
+    let miss_ms = ep_frames as f64 * 1000.0 / rate as f64;
+    log::warn!(
+        target: "audio",
+        "[AUDIO-DIAG:{tag} s#{sid}] ep={ep_ms:.1}ms miss={ep_frames}f({miss_ms:.1}ms) streak={streak} ep_max_sl={ep_max_slice} \
+         cb={got}/{want} ring={ring_before}->{ring_after}(min={min_ring_str} now={ring_now}) cb_gap={cb_gap_ms:.1}ms(max={max_cb_gap_ms:.1} dur_max={max_cb_dur_us:.0}us) \
+         pump_lat={pump_ms:.2}ms(max={max_pump_ms:.2} >5ms={pump_gt5} >15ms={pump_gt15} rt={pump_rt}) sema={sema_sig} wakes={pump_wakes} ev_sets={ev_sets}(already={ev_already}) ev=({ev_info}) \
+         client(tid=0x{ctid:x} {rt_info} act={act_info}) since_pad={since_pad:.1}ms since_gb={since_gb:.1}ms since_sub={since_sub:.1}ms \
+         sub_gap_max={max_sub_gap_ms:.1}ms hold_max={max_hold_ms:.2}ms pcm(peak={win_peak:.4} nz={sub_nz} z={sub_z} fl={sub_fl} sil_eps={sil_eps}) \
+         last_pad={last_pad} gb_2lg={getbuf_tl} hal_over={hal_over} tot_cbs={cbs} tot_under_cbs={under_cbs} tot_under_f={under_frames} st={started}/{invalid} starts={starts} stops={stops}"
+    );
+    if want_stack && client_pt != 0 {
+        let mut lines = String::new();
+        use std::fmt::Write as _;
+        let _ = writeln!(lines, "[AUDIO-DIAG:STACK s#{sid}] client tid=0x{ctid:x} ({act_info}):");
+        match unsafe { crate::crash::snapshot_thread(client_pt, 24) } {
+            Ok(frames) => {
+                for (i, pc) in frames.iter().enumerate() {
+                    let _ = writeln!(lines, "  #{i:<2} {}", crate::symbolize(*pc as usize));
+                }
+            }
+            Err(e) => {
+                let _ = writeln!(lines, "  (snapshot failed: {e})");
+            }
+        }
+        // Also report any concurrent threads currently in FileIo / PsoCompile / ResourceAlloc / LockWait
+        for t in crate::thread::all_threads() {
+            let tid = t.tid.load(Ordering::Relaxed) as u32;
+            if tid == ctid {
+                continue;
+            }
+            let k = crate::hitch::ActKind::from_u8(t.act_kind.load(Ordering::Acquire));
+            if matches!(
+                k,
+                crate::hitch::ActKind::PsoCompile
+                    | crate::hitch::ActKind::FileIo
+                    | crate::hitch::ActKind::ResourceAlloc
+                    | crate::hitch::ActKind::LockWait
+            ) {
+                let st = t.act_start_ns.load(Ordering::Relaxed);
+                let dur = if st != 0 { now_ns.saturating_sub(st) as f64 / 1e6 } else { 0.0 };
+                let arg = t.act_arg.load(Ordering::Relaxed);
+                let _ = writeln!(lines, "  other tid=0x{tid:x} in {} (arg={arg:#x}, {dur:.1}ms)", k.label());
+            }
+        }
+        log::warn!(target: "audio", "{lines}");
+    }
 }
 
 static GLOBAL_UNDERRUN_FRAMES: AtomicU64 = AtomicU64::new(0);
+static OVERSIZED_SLICE_DUR_NS: AtomicU64 = AtomicU64::new(0);
+static OVERSIZED_SLICE_SEEN_NS: AtomicU64 = AtomicU64::new(0);
+const OVERSIZED_SLICE_TTL_NS: u64 = 60_000_000_000;
 
 /// Return and reset total CoreAudio underrun frames across all output streams
 /// since the previous call (zero overhead when no underruns occur).
 pub fn take_underrun_frames() -> u64 {
     GLOBAL_UNDERRUN_FRAMES.swap(0, Ordering::Relaxed)
+}
+
+/// Recent hardware callback slice duration (converted to frames at `rate`) when
+/// CoreAudio temporarily expanded beyond a stream's advertised WASAPI buffer
+/// (e.g. 4096-frame display-sleep slices on macOS). Expires after 60 s so normal
+/// streams return to honest low-latency sizing once the display wakes.
+pub(crate) fn recent_oversized_slice_frames(rate: u32) -> u32 {
+    let seen = OVERSIZED_SLICE_SEEN_NS.load(Ordering::Acquire);
+    if seen == 0 {
+        return 0;
+    }
+    if crate::hitch::now_ns().saturating_sub(seen) > OVERSIZED_SLICE_TTL_NS {
+        return 0;
+    }
+    let dur_ns = OVERSIZED_SLICE_DUR_NS.load(Ordering::Acquire);
+    if dur_ns == 0 {
+        return 0;
+    }
+    ((dur_ns as u128 * rate.max(1) as u128) / 1_000_000_000) as u32
+}
+
+#[cfg(test)]
+pub(crate) fn clear_oversized_slice_for_test() {
+    OVERSIZED_SLICE_DUR_NS.store(0, Ordering::Release);
+    OVERSIZED_SLICE_SEEN_NS.store(0, Ordering::Release);
 }
 
 impl StreamShared {
@@ -842,10 +1209,16 @@ impl StreamShared {
             callbacks: AtomicU64::new(0),
             max_slice: AtomicU64::new(0),
             event: Mutex::new(None),
+            event_gen: AtomicU64::new(0),
             has_event: AtomicBool::new(false),
             invalid: AtomicBool::new(false),
+            advertised_buffer_frames: AtomicU32::new(0),
+            slice_exceeded_buffer: AtomicU32::new(0),
             sema: Semaphore::new(),
             quit: AtomicBool::new(false),
+            diag_rate: AtomicU32::new(48_000),
+            diag_stream_id: NEXT_DIAG_STREAM_ID.fetch_add(1, Ordering::Relaxed),
+            diag: StreamDiag::new(),
         })
     }
 
@@ -879,10 +1252,16 @@ impl StreamShared {
             callbacks: AtomicU64::new(0),
             max_slice: AtomicU64::new(0),
             event: Mutex::new(None),
+            event_gen: AtomicU64::new(0),
             has_event: AtomicBool::new(false),
             invalid: AtomicBool::new(false),
+            advertised_buffer_frames: AtomicU32::new(0),
+            slice_exceeded_buffer: AtomicU32::new(0),
             sema: Semaphore::new(),
             quit: AtomicBool::new(false),
+            diag_rate: AtomicU32::new(rate),
+            diag_stream_id: NEXT_DIAG_STREAM_ID.fetch_add(1, Ordering::Relaxed),
+            diag: StreamDiag::new(),
         })
     }
 
@@ -900,6 +1279,11 @@ impl StreamShared {
     pub(super) fn render_period(&self, out: &mut [f32], publish_direct: bool) -> (usize, bool) {
         let ch = self.ring.channels();
         let want = out.len() / ch;
+        if audio_verbose() {
+            let ring_before = self.ring.len() as u32;
+            self.diag.last_ring_before.store(ring_before, Ordering::Relaxed);
+            self.diag.min_ring_win.fetch_min(ring_before, Ordering::Relaxed);
+        }
         let got = self.ring.pop_into(out);
         let is_silent = if got > 0 {
             self.apply_playback_gain(&mut out[..got * ch], ch)
@@ -968,6 +1352,7 @@ impl StreamShared {
 
     pub fn set_event(&self, ev: Arc<crate::handles::Event>) {
         *self.event.lock().unwrap() = Some(ev);
+        self.event_gen.fetch_add(1, Ordering::Release);
         self.has_event.store(true, Ordering::Release);
     }
 
@@ -975,20 +1360,72 @@ impl StreamShared {
     #[inline]
     pub fn consumed(&self, frames: usize, got: usize) {
         self.rendered_frames.fetch_add(frames as u64, Ordering::Release);
+        let verbose = audio_verbose();
+        let now = if verbose { crate::hitch::now_ns() } else { 0 };
+        if verbose {
+            let prev = self.diag.last_cb_ns.swap(now, Ordering::Relaxed);
+            if prev != 0 {
+                let gap = now.saturating_sub(prev);
+                self.diag.last_cb_gap_ns.store(gap, Ordering::Relaxed);
+                self.diag.max_cb_gap_ns.fetch_max(gap, Ordering::Relaxed);
+            }
+            self.diag.last_want.store(frames as u32, Ordering::Relaxed);
+            self.diag.last_got.store(got as u32, Ordering::Relaxed);
+            self.diag.last_ring_after.store(self.ring.len() as u32, Ordering::Relaxed);
+        }
         if got < frames {
             let miss = (frames - got) as u64;
             self.underrun_frames.fetch_add(miss, Ordering::Relaxed);
             GLOBAL_UNDERRUN_FRAMES.fetch_add(miss, Ordering::Relaxed);
+            if verbose {
+                self.diag.underrun_cbs.fetch_add(1, Ordering::Relaxed);
+                let streak = self.diag.consec_underrun_cbs.fetch_add(1, Ordering::Relaxed) + 1;
+                if streak == 1 {
+                    self.diag.underrun_start_ns.store(now, Ordering::Relaxed);
+                    self.diag.underrun_ep_frames.store(miss, Ordering::Relaxed);
+                    self.diag.underrun_ep_max_slice.store(frames as u32, Ordering::Relaxed);
+                } else {
+                    self.diag.underrun_ep_frames.fetch_add(miss, Ordering::Relaxed);
+                    self.diag.underrun_ep_max_slice.fetch_max(frames as u32, Ordering::Relaxed);
+                }
+            }
+        } else if verbose {
+            self.diag.consec_underrun_cbs.store(0, Ordering::Relaxed);
         }
         self.max_slice.fetch_max(frames as u64, Ordering::Relaxed);
+        let cap = self.advertised_buffer_frames.load(Ordering::Relaxed) as usize;
+        if cap > 0 && frames > cap {
+            let rate = self.diag_rate.load(Ordering::Relaxed).max(1) as u64;
+            let dur_ns = (frames as u64).saturating_mul(1_000_000_000).div_ceil(rate);
+            let now_ns = if now != 0 { now } else { crate::hitch::now_ns() };
+            let prev_seen = OVERSIZED_SLICE_SEEN_NS.load(Ordering::Relaxed);
+            if prev_seen == 0 || now_ns.saturating_sub(prev_seen) > OVERSIZED_SLICE_TTL_NS {
+                OVERSIZED_SLICE_DUR_NS.store(dur_ns, Ordering::Release);
+            } else {
+                OVERSIZED_SLICE_DUR_NS.fetch_max(dur_ns, Ordering::Release);
+            }
+            OVERSIZED_SLICE_SEEN_NS.store(now_ns, Ordering::Release);
+            self.slice_exceeded_buffer.store(frames as u32, Ordering::Release);
+            self.invalid.store(true, Ordering::Release);
+        }
         self.callbacks.fetch_add(1, Ordering::Relaxed);
+        if verbose {
+            self.diag.last_sema_ns.store(now, Ordering::Relaxed);
+            self.diag.sema_signals.fetch_add(1, Ordering::Relaxed);
+        }
         self.sema.signal();
     }
 
     pub fn signal_event(&self) {
         let ev = self.event.lock().unwrap().clone();
         if let Some(e) = ev {
-            e.set();
+            let prev = e.set_returning_prev();
+            if audio_verbose() {
+                self.diag.event_sets.fetch_add(1, Ordering::Relaxed);
+                if prev {
+                    self.diag.event_already_sig.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 }
@@ -1043,6 +1480,7 @@ pub struct StreamControl {
 
 impl StreamControl {
     pub fn start(&self) -> Result<(), String> {
+        self.shared.diag.starts.fetch_add(1, Ordering::Relaxed);
         self.shared.started.store(true, Ordering::Release);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let Some(u) = &self.unit {
@@ -1061,6 +1499,7 @@ impl StreamControl {
     }
 
     pub fn stop(&self) {
+        self.shared.diag.stops.fetch_add(1, Ordering::Relaxed);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let Some(u) = &self.unit {
             let au = u.handle();
@@ -1092,6 +1531,7 @@ impl OutputStream {
     /// Open (but don't start) a stream of interleaved f32 at `rate`/`channels`.
     /// `io_request` = desired IO cycle in device frames.
     pub fn open(dev: &DeviceInfo, rate: u32, channels: u16, shared: Arc<StreamShared>, io_request: u32) -> Result<OutputStream, String> {
+        shared.diag_rate.store(rate.max(1), Ordering::Relaxed);
         let ep_id = super::mmdevapi::render_endpoint_id_for_uid(&dev.uid);
         if shared.gain.is_none() {
             let _ = shared.ep_sw.set(super::mmdevapi::endpoint_software_gain_handle(&ep_id));
@@ -1111,69 +1551,38 @@ impl OutputStream {
             });
         }
         let kind = if dev.id == 0 { Backend::Null } else { backend() };
-        let pump = {
-            let s = shared.clone();
-            std::thread::Builder::new()
-                .name("wwise-audio-pump".into())
-                .spawn(move || {
-                    let mut lb_buf = Vec::<f32>::new();
-                    while !s.quit.load(Ordering::Acquire) {
-                        if s.sema.wait() && !s.quit.load(Ordering::Acquire) {
-                            if let Some(lb) = s.loopback() {
-                                let ch = lb.ring.channels();
-                                loop {
-                                    let avail = lb.ring.len();
-                                    if avail == 0 {
-                                        break;
-                                    }
-                                    let take = avail.min(4096);
-                                    lb_buf.resize(take * ch, 0.0);
-                                    let got = lb.ring.pop_into(&mut lb_buf[..take * ch]);
-                                    if got == 0 {
-                                        break;
-                                    }
-                                    super::audioclient::push_loopback_frames(
-                                        &lb.ep_id,
-                                        lb.source_id,
-                                        &lb_buf[..got * ch],
-                                        lb.rate,
-                                        lb.channels,
-                                    );
-                                }
-                            }
-                            if s.started.load(Ordering::Acquire) {
-                                s.signal_event();
-                            }
-                        }
-                    }
-                })
-                .map_err(|e| e.to_string())?
-        };
         let mut st = OutputStream {
             shared: shared.clone(),
-            pump: Some(pump),
+            pump: None,
             clock: None,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             unit: None,
             io_frames: io_request,
             kind,
         };
-        match kind {
+        let (period_ns, expected_slice_client) = match kind {
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             Backend::CoreAudio => {
                 let (id, def) = (dev.id, dev.is_default);
-                let (unit, granted) = ca_sync(move || ca::Unit::open(id, def, rate, channels, shared, io_request))?;
+                let ca_shared = shared.clone();
+                let (unit, granted) = ca_sync(move || ca::Unit::open(id, def, rate, channels, ca_shared, io_request))?;
                 st.unit = Some(ManagedUnit::new(unit));
                 st.io_frames = granted;
+                let dev_rate = dev.rate.max(1) as u64;
+                let p_ns = (granted.max(1) as u64) * 1_000_000_000u64 / dev_rate;
+                let client_slice = ((granted as u64) * (rate.max(1) as u64)).div_ceil(dev_rate) as u32;
+                (p_ns, client_slice)
             }
             _ => {
-                let s = shared;
                 let period = io_request.max(1) as usize;
-                let dur = std::time::Duration::from_secs_f64(period as f64 / rate as f64);
+                let p_ns = (period as u64) * 1_000_000_000u64 / (rate.max(1) as u64);
+                let dur = std::time::Duration::from_nanos(p_ns);
+                let s = shared.clone();
                 st.clock = Some(
                     std::thread::Builder::new()
                         .name("wwise-audio-null".into())
                         .spawn(move || {
+                            promote_audio_helper_rt("wwise-audio-null", p_ns);
                             let ch = s.ring.channels();
                             let mut lb_buf = vec![0.0f32; period * ch];
                             let mut next = std::time::Instant::now();
@@ -1201,8 +1610,185 @@ impl OutputStream {
                         })
                         .map_err(|e| e.to_string())?,
                 );
+                (p_ns, period as u32)
             }
-        }
+        };
+        let pump = {
+            let s = shared;
+            std::thread::Builder::new()
+                .name("wwise-audio-pump".into())
+                .spawn(move || {
+                    promote_audio_helper_rt("wwise-audio-pump", period_ns);
+                    s.diag.pump_port.store(crate::thread::sched::current_port(), Ordering::Relaxed);
+                    let mut cached_gen = 0u64;
+                    let mut cached_event: Option<Arc<crate::handles::Event>> = None;
+                    let mut lb_buf = Vec::<f32>::new();
+                    let verbose = audio_verbose();
+                    let mut in_underrun = false;
+                    let mut ep_start_ns = 0u64;
+                    let mut ep_last_log_ns = 0u64;
+                    let mut ep_snapped = false;
+                    let mut last_summary_ns = if verbose { crate::hitch::now_ns() } else { 0 };
+                    let spike_gap_ns = period_ns.saturating_mul(2).max(25_000_000);
+                    let spike_slice = expected_slice_client.saturating_add(128);
+                    while !s.quit.load(Ordering::Acquire) {
+                        if s.sema.wait() && !s.quit.load(Ordering::Acquire) {
+                            let wake_ns = if verbose { crate::hitch::now_ns() } else { 0 };
+                            let ov = s.slice_exceeded_buffer.swap(0, Ordering::AcqRel);
+                            if ov != 0 {
+                                log::warn!(
+                                    target: "audio",
+                                    "CoreAudio slice ({ov} frames) exceeded advertised WASAPI buffer ({} frames) -> invalidating stream (AUDCLNT_E_DEVICE_INVALIDATED) for reconfiguration",
+                                    s.advertised_buffer_frames.load(Ordering::Relaxed),
+                                );
+                            }
+                            if s.started.load(Ordering::Acquire) || ov != 0 {
+                                let gen = s.event_gen.load(Ordering::Acquire);
+                                if gen != cached_gen {
+                                    cached_event = s.event.lock().unwrap().clone();
+                                    cached_gen = gen;
+                                }
+                                if let Some(ref e) = cached_event {
+                                    let prev = e.set_returning_prev();
+                                    if verbose {
+                                        s.diag.event_sets.fetch_add(1, Ordering::Relaxed);
+                                        if prev {
+                                            s.diag.event_already_sig.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
+                            }
+                            if super::audioclient::has_loopback_subscribers() {
+                                if let Some(lb) = s.loopback() {
+                                    let ch = lb.ring.channels();
+                                    loop {
+                                        let avail = lb.ring.len();
+                                        if avail == 0 {
+                                            break;
+                                        }
+                                        let take = avail.min(4096);
+                                        lb_buf.resize(take * ch, 0.0);
+                                        let got = lb.ring.pop_into(&mut lb_buf[..take * ch]);
+                                        if got == 0 {
+                                            break;
+                                        }
+                                        super::audioclient::push_loopback_frames(
+                                            &lb.ep_id,
+                                            lb.source_id,
+                                            &lb_buf[..got * ch],
+                                            lb.rate,
+                                            lb.channels,
+                                        );
+                                    }
+                                }
+                            }
+                            if verbose {
+                                let sig_ns = s.diag.last_sema_ns.load(Ordering::Relaxed);
+                                let pump_lat = if sig_ns != 0 { wake_ns.saturating_sub(sig_ns) } else { 0 };
+                                s.diag.pump_wakes.fetch_add(1, Ordering::Relaxed);
+                                s.diag.pump_max_lat_ns.fetch_max(pump_lat, Ordering::Relaxed);
+                                if pump_lat >= 5_000_000 {
+                                    s.diag.pump_gt_5ms.fetch_add(1, Ordering::Relaxed);
+                                }
+                                if pump_lat >= 15_000_000 {
+                                    s.diag.pump_gt_15ms.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let streak = s.diag.consec_underrun_cbs.load(Ordering::Relaxed);
+                                if streak > 0 {
+                                    let ep_frames = s.diag.underrun_ep_frames.load(Ordering::Relaxed);
+                                    let ep_max_sl = s.diag.underrun_ep_max_slice.load(Ordering::Relaxed);
+                                    if !in_underrun {
+                                        in_underrun = true;
+                                        ep_start_ns = s.diag.underrun_start_ns.load(Ordering::Relaxed);
+                                        if ep_start_ns == 0 {
+                                            ep_start_ns = wake_ns;
+                                        }
+                                        ep_last_log_ns = wake_ns;
+                                        ep_snapped = false;
+                                        emit_diag(DiagMsg::Snapshot {
+                                            tag: "UNDERRUN_START",
+                                            shared: s.clone(),
+                                            now_ns: wake_ns,
+                                            ep_dur_ns: wake_ns.saturating_sub(ep_start_ns),
+                                            ep_frames,
+                                            ep_max_slice: ep_max_sl,
+                                            streak,
+                                            pump_lat_ns: pump_lat,
+                                            want_stack: false,
+                                        });
+                                    } else {
+                                        let ep_dur = wake_ns.saturating_sub(ep_start_ns);
+                                        let need_stack = !ep_snapped && ep_dur >= 120_000_000;
+                                        if need_stack || wake_ns.saturating_sub(ep_last_log_ns) >= 250_000_000 {
+                                            ep_last_log_ns = wake_ns;
+                                            if need_stack {
+                                                ep_snapped = true;
+                                            }
+                                            emit_diag(DiagMsg::Snapshot {
+                                                tag: "UNDERRUN_ONGOING",
+                                                shared: s.clone(),
+                                                now_ns: wake_ns,
+                                                ep_dur_ns: ep_dur,
+                                                ep_frames,
+                                                ep_max_slice: ep_max_sl,
+                                                streak,
+                                                pump_lat_ns: pump_lat,
+                                                want_stack: need_stack,
+                                            });
+                                        }
+                                    }
+                                } else if in_underrun {
+                                    let ep_dur = wake_ns.saturating_sub(ep_start_ns);
+                                    let ep_frames = s.diag.underrun_ep_frames.load(Ordering::Relaxed);
+                                    let ep_max_sl = s.diag.underrun_ep_max_slice.load(Ordering::Relaxed);
+                                    in_underrun = false;
+                                    emit_diag(DiagMsg::Snapshot {
+                                        tag: "UNDERRUN_END",
+                                        shared: s.clone(),
+                                        now_ns: wake_ns,
+                                        ep_dur_ns: ep_dur,
+                                        ep_frames,
+                                        ep_max_slice: ep_max_sl,
+                                        streak: 0,
+                                        pump_lat_ns: pump_lat,
+                                        want_stack: false,
+                                    });
+                                } else if pump_lat >= 5_000_000
+                                    || s.diag.last_cb_gap_ns.load(Ordering::Relaxed) >= spike_gap_ns
+                                    || s.diag.last_want.load(Ordering::Relaxed) > spike_slice
+                                {
+                                    emit_diag(DiagMsg::Snapshot {
+                                        tag: "TIMING_SPIKE",
+                                        shared: s.clone(),
+                                        now_ns: wake_ns,
+                                        ep_dur_ns: 0,
+                                        ep_frames: 0,
+                                        ep_max_slice: 0,
+                                        streak: 0,
+                                        pump_lat_ns: pump_lat,
+                                        want_stack: false,
+                                    });
+                                } else if wake_ns.saturating_sub(last_summary_ns) >= 15_000_000_000 {
+                                    last_summary_ns = wake_ns;
+                                    emit_diag(DiagMsg::Snapshot {
+                                        tag: "PERIODIC",
+                                        shared: s.clone(),
+                                        now_ns: wake_ns,
+                                        ep_dur_ns: 0,
+                                        ep_frames: 0,
+                                        ep_max_slice: 0,
+                                        streak: 0,
+                                        pump_lat_ns: pump_lat,
+                                        want_stack: false,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                })
+                .map_err(|e| e.to_string())?
+        };
+        st.pump = Some(pump);
         Ok(st)
     }
 
@@ -1318,6 +1904,7 @@ mod ca {
     const kAudioDevicePropertyDeviceUID: u32 = fourcc(b"uid ");
     const kAudioObjectPropertyName: u32 = fourcc(b"lnam");
     const kAudioDevicePropertyBufferFrameSize: u32 = fourcc(b"fsiz");
+    const kAudioDevicePropertyProcessorOverload: u32 = fourcc(b"over");
     const kAudioDevicePropertyLatency: u32 = fourcc(b"ltnc");
     const kAudioDevicePropertySafetyOffset: u32 = fourcc(b"saft");
     const kAudioDevicePropertyDataSource: u32 = fourcc(b"ssrc");
@@ -2184,9 +2771,22 @@ mod ca {
         }
     }
 
+    /// HAL notification thread: tracks CoreAudio hardware IO cycle overloads (`'over'`).
+    unsafe extern "C" fn overload_listener(
+        id: AudioObjectID,
+        _n: u32,
+        _addrs: *const AudioObjectPropertyAddress,
+        _client: *mut c_void,
+    ) -> OSStatus {
+        let n = HAL_OVERLOAD_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        log::warn!(target: "audio", "[AUDIO-DIAG:HAL_OVERLOAD dev={id}] CoreAudio processor overload #{n}");
+        0
+    }
+
     /// An output unit. Created, started, stopped and disposed on the control thread.
     pub struct Unit {
         au: AudioUnit,
+        overload_dev: Option<AudioObjectID>,
         _shared: Arc<StreamShared>,
     }
     unsafe impl Send for Unit {}
@@ -2195,24 +2795,37 @@ mod ca {
     pub struct Handle(AudioUnit);
     unsafe impl Send for Handle {}
 
-    unsafe extern "C" fn render(refcon: *mut c_void, flags: *mut u32, _ts: *const c_void, _bus: u32, _frames: u32, data: *mut AudioBufferList) -> OSStatus {
+    unsafe extern "C" fn render(refcon: *mut c_void, flags: *mut u32, _ts: *const c_void, _bus: u32, frames: u32, data: *mut AudioBufferList) -> OSStatus {
         let s = &*(refcon as *const StreamShared);
         let b = &mut (*data).mBuffers[0];
         if b.mData.is_null() {
             return 0;
         }
-        let out = std::slice::from_raw_parts_mut(b.mData as *mut f32, (b.mDataByteSize / 4) as usize);
+        let ch = s.ring.channels();
+        let max_frames = (b.mDataByteSize as usize) / (4 * ch);
+        let want = (frames as usize).min(max_frames);
+        if want == 0 {
+            return 0;
+        }
+        let out = std::slice::from_raw_parts_mut(b.mData as *mut f32, want * ch);
         if !s.started.load(Ordering::Acquire) {
             out.fill(0.0);
             *flags |= kAudioUnitRenderAction_OutputIsSilence;
             return 0;
         }
-        let want = out.len() / s.ring.channels();
+        let verbose = audio_verbose();
+        let t0 = if verbose { crate::hitch::now_ns() } else { 0 };
         let (got, is_silent) = s.render_period(out, false);
         if is_silent {
             *flags |= kAudioUnitRenderAction_OutputIsSilence;
+        } else {
+            *flags &= !kAudioUnitRenderAction_OutputIsSilence;
         }
         s.consumed(want, got);
+        if verbose {
+            let dur = crate::hitch::now_ns().saturating_sub(t0);
+            s.diag.max_cb_dur_ns.fetch_max(dur, Ordering::Relaxed);
+        }
         0
     }
 
@@ -2243,7 +2856,7 @@ mod ca {
                 let mut au: AudioUnit = std::ptr::null_mut();
                 check(AudioComponentInstanceNew(comp, &mut au), "AudioComponentInstanceNew")?;
                 let refcon = Arc::as_ptr(&shared) as *mut c_void;
-                let u = Unit { au, _shared: shared }; // disposes on early return
+                let mut u = Unit { au, overload_dev: None, _shared: shared }; // disposes on early return
                 let set = |id: u32, scope: u32, data: *const c_void, size: usize, what: &str| check(AudioUnitSetProperty(au, id, scope, 0, data, size as u32), what);
                 if !use_default {
                     set(kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, &dev as *const u32 as *const c_void, 4, "set CurrentDevice")?;
@@ -2276,6 +2889,12 @@ mod ca {
                 let cb = AURenderCallbackStruct { inputProc: render, inputProcRefCon: refcon };
                 set(kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, &cb as *const _ as *const c_void, std::mem::size_of_val(&cb), "set RenderCallback")?;
                 check(AudioUnitInitialize(au), "AudioUnitInitialize")?;
+                if audio_verbose() && dev != 0 {
+                    let ov_addr = addr(kAudioDevicePropertyProcessorOverload, kAudioObjectPropertyScopeGlobal);
+                    if AudioObjectAddPropertyListener(dev, &ov_addr, overload_listener, std::ptr::null_mut()) == 0 {
+                        u.overload_dev = Some(dev);
+                    }
+                }
                 log::info!(
                     target: "audio",
                     "CoreAudio: {} unit{}: client {rate} Hz {channels} ch float32, IO slice {granted} frames (requested {io_request})",
@@ -2302,6 +2921,10 @@ mod ca {
     impl Drop for Unit {
         fn drop(&mut self) {
             unsafe {
+                if let Some(dev) = self.overload_dev.take() {
+                    let ov_addr = addr(kAudioDevicePropertyProcessorOverload, kAudioObjectPropertyScopeGlobal);
+                    let _ = AudioObjectRemovePropertyListener(dev, &ov_addr, overload_listener, std::ptr::null_mut());
+                }
                 AudioOutputUnitStop(self.au);
                 AudioUnitUninitialize(self.au);
                 AudioComponentInstanceDispose(self.au);
@@ -2454,24 +3077,37 @@ mod ca {
     pub struct Handle(AudioUnit);
     unsafe impl Send for Handle {}
 
-    unsafe extern "C" fn render(refcon: *mut c_void, flags: *mut u32, _ts: *const c_void, _bus: u32, _frames: u32, data: *mut AudioBufferList) -> OSStatus {
+    unsafe extern "C" fn render(refcon: *mut c_void, flags: *mut u32, _ts: *const c_void, _bus: u32, frames: u32, data: *mut AudioBufferList) -> OSStatus {
         let s = &*(refcon as *const StreamShared);
         let b = &mut (*data).mBuffers[0];
         if b.mData.is_null() {
             return 0;
         }
-        let out = std::slice::from_raw_parts_mut(b.mData as *mut f32, (b.mDataByteSize / 4) as usize);
+        let ch = s.ring.channels();
+        let max_frames = (b.mDataByteSize as usize) / (4 * ch);
+        let want = (frames as usize).min(max_frames);
+        if want == 0 {
+            return 0;
+        }
+        let out = std::slice::from_raw_parts_mut(b.mData as *mut f32, want * ch);
         if !s.started.load(Ordering::Acquire) {
             out.fill(0.0);
             *flags |= kAudioUnitRenderAction_OutputIsSilence;
             return 0;
         }
-        let want = out.len() / s.ring.channels();
+        let verbose = audio_verbose();
+        let t0 = if verbose { crate::hitch::now_ns() } else { 0 };
         let (got, is_silent) = s.render_period(out, false);
         if is_silent {
             *flags |= kAudioUnitRenderAction_OutputIsSilence;
+        } else {
+            *flags &= !kAudioUnitRenderAction_OutputIsSilence;
         }
         s.consumed(want, got);
+        if verbose {
+            let dur = crate::hitch::now_ns().saturating_sub(t0);
+            s.diag.max_cb_dur_ns.fetch_max(dur, Ordering::Relaxed);
+        }
         0
     }
 
