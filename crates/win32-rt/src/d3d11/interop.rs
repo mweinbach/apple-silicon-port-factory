@@ -67,6 +67,57 @@ unsafe fn obj_from_offset<'a>(this: usize, offset: usize) -> Option<&'a Direct3D
     }
 }
 
+/// Atomically increment `obj.refs` only while `refs > 0` so reentrant callbacks during final
+/// wrapper teardown (e.g. from wrapped `IDXGIDevice::Release`) can never resurrect `0 -> 1`.
+#[inline]
+fn try_add_ref_obj(obj: &Direct3D11InteropDevice) -> Option<u32> {
+    let mut cur = obj.refs.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return None;
+        }
+        let next = cur.checked_add(1)?;
+        match obj
+            .refs
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return Some(next),
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+/// Method-lifetime COM self-reference pin that rejects entry once teardown has started
+/// (`refs == 0` -> `RO_E_CLOSED`) and keeps the wrapper alive across outbound guest COM calls.
+struct InteropPin(*mut Direct3D11InteropDevice);
+
+impl InteropPin {
+    #[inline]
+    unsafe fn acquire(this: usize, offset: usize) -> Result<Self, HRESULT> {
+        let Some(obj) = obj_from_offset(this, offset) else {
+            return Err(E_INVALIDARG);
+        };
+        if try_add_ref_obj(obj).is_some() {
+            Ok(Self(obj as *const Direct3D11InteropDevice as *mut Direct3D11InteropDevice))
+        } else {
+            Err(RO_E_CLOSED)
+        }
+    }
+
+    #[inline]
+    fn obj(&self) -> &Direct3D11InteropDevice {
+        unsafe { &*self.0 }
+    }
+}
+
+impl Drop for InteropPin {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = release_inner(self.0);
+        }
+    }
+}
+
 unsafe fn qi_inner(
     obj: &Direct3D11InteropDevice,
     riid: *const Guid,
@@ -80,39 +131,65 @@ unsafe fn qi_inner(
         return E_INVALIDARG;
     };
     let base = obj as *const Direct3D11InteropDevice as usize;
-    if iid == IID_IUnknown
+    let target_ptr = if iid == IID_IUnknown
         || iid == IID_IInspectable
         || iid == IID_IDirect3DDevice
         || iid == IID_IAgileObject
     {
-        obj.refs.fetch_add(1, Ordering::AcqRel);
-        std::ptr::write_unaligned(ppv, base as *mut c_void);
-        S_OK
+        Some(base as *mut c_void)
     } else if iid == IID_IClosable {
-        obj.refs.fetch_add(1, Ordering::AcqRel);
-        std::ptr::write_unaligned(ppv, (base + OFFSET_CLOSABLE) as *mut c_void);
-        S_OK
+        Some((base + OFFSET_CLOSABLE) as *mut c_void)
     } else if iid == IID_IDirect3DDxgiInterfaceAccess {
-        obj.refs.fetch_add(1, Ordering::AcqRel);
-        std::ptr::write_unaligned(ppv, (base + OFFSET_DXGI_ACCESS) as *mut c_void);
-        S_OK
+        Some((base + OFFSET_DXGI_ACCESS) as *mut c_void)
     } else {
+        None
+    };
+    let Some(ptr) = target_ptr else {
         warn_qi_failed_once("Direct3D11InteropDevice", &iid);
-        E_NOINTERFACE
+        return E_NOINTERFACE;
+    };
+    if try_add_ref_obj(obj).is_none() {
+        return RO_E_CLOSED;
     }
+    std::ptr::write_unaligned(ppv, ptr);
+    S_OK
 }
 
 unsafe fn release_inner(base: *mut Direct3D11InteropDevice) -> u32 {
     if base.is_null() {
         return 0;
     }
-    let prev = (*base).refs.fetch_sub(1, Ordering::Release);
-    if prev == 1 {
-        std::sync::atomic::fence(Ordering::Acquire);
-        drop(Box::from_raw(base));
-        0
-    } else {
-        prev.saturating_sub(1)
+    let obj = &*base;
+    let mut cur = obj.refs.load(Ordering::Acquire);
+    loop {
+        if cur == 0 {
+            return 0;
+        }
+        match obj
+            .refs
+            .compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                if cur == 1 {
+                    std::sync::atomic::fence(Ordering::Acquire);
+                    // Detach the wrapped `IDXGIDevice` and release it BEFORE freeing `boxed`,
+                    // while `refs == 0` stays readable in live memory so any reentrant guest
+                    // call from `IDXGIDevice::Release` is cleanly rejected without touching
+                    // `dxgi_device` or resurrecting the allocation.
+                    let mut boxed = Box::from_raw(base);
+                    let prev = boxed
+                        .dxgi_device
+                        .get_mut()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    drop(prev);
+                    drop(boxed);
+                    return 0;
+                }
+                return cur - 1;
+            }
+            Err(actual) => cur = actual,
+        }
     }
 }
 
@@ -174,7 +251,7 @@ unsafe extern "win64" fn dev_add_ref(this: usize) -> u32 {
     let Some(obj) = obj_from_offset(this, 0) else {
         return 0;
     };
-    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+    try_add_ref_obj(obj).unwrap_or(0)
 }
 
 unsafe extern "win64" fn dev_release(this: usize) -> u32 {
@@ -186,30 +263,35 @@ unsafe extern "win64" fn dev_get_iids(
     iid_count: *mut u32,
     iids: *mut *mut Guid,
 ) -> HRESULT {
-    if obj_from_offset(this, 0).is_none() {
-        return E_INVALIDARG;
-    }
+    let _pin = match InteropPin::acquire(this, 0) {
+        Ok(p) => p,
+        Err(hr) => return hr,
+    };
     inspectable_get_iids(iid_count, iids)
 }
 
 unsafe extern "win64" fn dev_get_runtime_class_name(this: usize, class_name: *mut usize) -> HRESULT {
-    if obj_from_offset(this, 0).is_none() {
-        return E_INVALIDARG;
-    }
+    let _pin = match InteropPin::acquire(this, 0) {
+        Ok(p) => p,
+        Err(hr) => return hr,
+    };
     inspectable_get_runtime_class_name(class_name)
 }
 
 unsafe extern "win64" fn dev_get_trust_level(this: usize, trust_level: *mut i32) -> HRESULT {
-    if obj_from_offset(this, 0).is_none() {
-        return E_INVALIDARG;
-    }
+    let _pin = match InteropPin::acquire(this, 0) {
+        Ok(p) => p,
+        Err(hr) => return hr,
+    };
     inspectable_get_trust_level(trust_level)
 }
 
 unsafe extern "win64" fn dev_trim(this: usize) -> HRESULT {
-    let Some(obj) = obj_from_offset(this, 0) else {
-        return E_INVALIDARG;
+    let pin = match InteropPin::acquire(this, 0) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let handle = {
         let guard = obj.dxgi_device.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
@@ -245,7 +327,7 @@ unsafe extern "win64" fn closable_add_ref(this: usize) -> u32 {
     let Some(obj) = obj_from_offset(this, OFFSET_CLOSABLE) else {
         return 0;
     };
-    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+    try_add_ref_obj(obj).unwrap_or(0)
 }
 
 unsafe extern "win64" fn closable_release(this: usize) -> u32 {
@@ -260,9 +342,10 @@ unsafe extern "win64" fn closable_get_iids(
     iid_count: *mut u32,
     iids: *mut *mut Guid,
 ) -> HRESULT {
-    if obj_from_offset(this, OFFSET_CLOSABLE).is_none() {
-        return E_INVALIDARG;
-    }
+    let _pin = match InteropPin::acquire(this, OFFSET_CLOSABLE) {
+        Ok(p) => p,
+        Err(hr) => return hr,
+    };
     inspectable_get_iids(iid_count, iids)
 }
 
@@ -270,23 +353,27 @@ unsafe extern "win64" fn closable_get_runtime_class_name(
     this: usize,
     class_name: *mut usize,
 ) -> HRESULT {
-    if obj_from_offset(this, OFFSET_CLOSABLE).is_none() {
-        return E_INVALIDARG;
-    }
+    let _pin = match InteropPin::acquire(this, OFFSET_CLOSABLE) {
+        Ok(p) => p,
+        Err(hr) => return hr,
+    };
     inspectable_get_runtime_class_name(class_name)
 }
 
 unsafe extern "win64" fn closable_get_trust_level(this: usize, trust_level: *mut i32) -> HRESULT {
-    if obj_from_offset(this, OFFSET_CLOSABLE).is_none() {
-        return E_INVALIDARG;
-    }
+    let _pin = match InteropPin::acquire(this, OFFSET_CLOSABLE) {
+        Ok(p) => p,
+        Err(hr) => return hr,
+    };
     inspectable_get_trust_level(trust_level)
 }
 
 unsafe extern "win64" fn closable_close(this: usize) -> HRESULT {
-    let Some(obj) = obj_from_offset(this, OFFSET_CLOSABLE) else {
-        return E_INVALIDARG;
+    let pin = match InteropPin::acquire(this, OFFSET_CLOSABLE) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let prev = {
         let mut guard = obj.dxgi_device.lock().unwrap_or_else(|e| e.into_inner());
         guard.take()
@@ -314,7 +401,7 @@ unsafe extern "win64" fn access_add_ref(this: usize) -> u32 {
     let Some(obj) = obj_from_offset(this, OFFSET_DXGI_ACCESS) else {
         return 0;
     };
-    obj.refs.fetch_add(1, Ordering::AcqRel) + 1
+    try_add_ref_obj(obj).unwrap_or(0)
 }
 
 unsafe extern "win64" fn access_release(this: usize) -> u32 {
@@ -336,9 +423,11 @@ unsafe extern "win64" fn access_get_interface(
     let Some(iid) = read_guid(riid) else {
         return E_INVALIDARG;
     };
-    let Some(obj) = obj_from_offset(this, OFFSET_DXGI_ACCESS) else {
-        return E_INVALIDARG;
+    let pin = match InteropPin::acquire(this, OFFSET_DXGI_ACCESS) {
+        Ok(p) => p,
+        Err(hr) => return hr,
     };
+    let obj = pin.obj();
     let handle = {
         let guard = obj.dxgi_device.lock().unwrap_or_else(|e| e.into_inner());
         match guard.as_ref() {
@@ -728,6 +817,188 @@ mod tests {
             com_call_release(winrt_dev);
             com_call_release(dxgi_dev);
             com_call_release(dev);
+        }
+    }
+
+    #[test]
+    fn reentrant_calls_during_wrapped_dxgi_release_are_blocked() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[repr(C)]
+        struct ReentrantDxgiDevice {
+            vtbl: *const usize,
+            refs: AtomicU32,
+            wrapper_ptr: AtomicUsize,
+            closable_ptr: AtomicUsize,
+            access_ptr: AtomicUsize,
+            reentered: AtomicBool,
+            qi_hr: Mutex<Option<HRESULT>>,
+            addref_ret: AtomicU32,
+            trim_hr: Mutex<Option<HRESULT>>,
+            close_hr: Mutex<Option<HRESULT>>,
+            get_iface_hr: Mutex<Option<HRESULT>>,
+            get_iids_hr: Mutex<Option<HRESULT>>,
+            get_class_hr: Mutex<Option<HRESULT>>,
+            get_trust_hr: Mutex<Option<HRESULT>>,
+            release_ret: AtomicU32,
+        }
+
+        unsafe extern "win64" fn rdx_qi(
+            this: usize,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> HRESULT {
+            write_null_out(ppv);
+            let Some(g) = read_guid(riid) else {
+                return E_INVALIDARG;
+            };
+            if g == IID_IUnknown || g == IID_IDXGIDevice || g == IID_IDXGIDevice3 {
+                (&*(this as *const ReentrantDxgiDevice))
+                    .refs
+                    .fetch_add(1, Ordering::AcqRel);
+                std::ptr::write_unaligned(ppv, this as *mut c_void);
+                S_OK
+            } else {
+                E_NOINTERFACE
+            }
+        }
+
+        unsafe extern "win64" fn rdx_add_ref(this: usize) -> u32 {
+            (&*(this as *const ReentrantDxgiDevice))
+                .refs
+                .fetch_add(1, Ordering::AcqRel)
+                + 1
+        }
+
+        unsafe extern "win64" fn rdx_release(this: usize) -> u32 {
+            let obj = &*(this as *const ReentrantDxgiDevice);
+            let prev = obj.refs.fetch_sub(1, Ordering::Release);
+            let rem = prev.saturating_sub(1);
+            // When the wrapper drops its reference to us during final wrapper teardown,
+            // reenter every wrapper interface method and confirm all are safely blocked.
+            let wrapper = obj.wrapper_ptr.load(Ordering::Acquire) as *mut c_void;
+            if !wrapper.is_null() && !obj.reentered.swap(true, Ordering::AcqRel) {
+                let closable = obj.closable_ptr.load(Ordering::Acquire) as *mut c_void;
+                let access = obj.access_ptr.load(Ordering::Acquire) as *mut c_void;
+
+                let mut resurrected: *mut c_void = std::ptr::null_mut();
+                *obj.qi_hr.lock().unwrap() =
+                    Some(com_call_qi(wrapper, &IID_IDirect3DDevice, &mut resurrected));
+                assert!(resurrected.is_null());
+
+                let ar = crate::com::com_call_add_ref(wrapper);
+                obj.addref_ret.store(ar, Ordering::Release);
+
+                *obj.trim_hr.lock().unwrap() = Some(com_call_slot(wrapper, 6, 0, 0, 0));
+                *obj.close_hr.lock().unwrap() = Some(com_call_slot(closable, 6, 0, 0, 0));
+
+                let mut out_dxgi: *mut c_void = std::ptr::null_mut();
+                *obj.get_iface_hr.lock().unwrap() = Some(com_call_slot(
+                    access,
+                    3,
+                    (&IID_IDXGIDevice as *const Guid) as u64,
+                    (&mut out_dxgi as *mut *mut c_void) as u64,
+                    0,
+                ));
+                assert!(out_dxgi.is_null());
+
+                let mut iid_cnt = 0u32;
+                let mut iids: *mut Guid = std::ptr::null_mut();
+                *obj.get_iids_hr.lock().unwrap() = Some(com_call_slot(
+                    wrapper,
+                    3,
+                    (&mut iid_cnt as *mut u32) as u64,
+                    (&mut iids as *mut *mut Guid) as u64,
+                    0,
+                ));
+                let mut hstr = 0usize;
+                *obj.get_class_hr.lock().unwrap() =
+                    Some(com_call_slot(wrapper, 4, (&mut hstr as *mut usize) as u64, 0, 0));
+                let mut trust = -1i32;
+                *obj.get_trust_hr.lock().unwrap() =
+                    Some(com_call_slot(wrapper, 5, (&mut trust as *mut i32) as u64, 0, 0));
+
+                let rel = com_call_release(wrapper);
+                obj.release_ret.store(rel, Ordering::Release);
+            }
+            if prev == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                drop(Box::from_raw(this as *mut ReentrantDxgiDevice));
+                0
+            } else {
+                rem
+            }
+        }
+
+        unsafe extern "win64" fn rdx_unimpl(_this: usize) -> HRESULT {
+            E_NOINTERFACE
+        }
+
+        static RDX_VTBL: OnceLock<[usize; 18]> = OnceLock::new();
+        let vtbl = RDX_VTBL.get_or_init(|| {
+            let mut s = [rdx_unimpl as *const () as usize; 18];
+            s[0] = rdx_qi as *const () as usize;
+            s[1] = rdx_add_ref as *const () as usize;
+            s[2] = rdx_release as *const () as usize;
+            register_vtable(s)
+        });
+
+        unsafe {
+            let mock = Box::into_raw(Box::new(ReentrantDxgiDevice {
+                vtbl: vtbl.as_ptr(),
+                refs: AtomicU32::new(1),
+                wrapper_ptr: AtomicUsize::new(0),
+                closable_ptr: AtomicUsize::new(0),
+                access_ptr: AtomicUsize::new(0),
+                reentered: AtomicBool::new(false),
+                qi_hr: Mutex::new(None),
+                addref_ret: AtomicU32::new(99),
+                trim_hr: Mutex::new(None),
+                close_hr: Mutex::new(None),
+                get_iface_hr: Mutex::new(None),
+                get_iids_hr: Mutex::new(None),
+                get_class_hr: Mutex::new(None),
+                get_trust_hr: Mutex::new(None),
+                release_ret: AtomicU32::new(99),
+            }));
+
+            let mut wrapper: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                create_direct3d11_device_from_dxgi_device(mock as *mut c_void, &mut wrapper),
+                S_OK
+            );
+            // Record the exact tear-off interface pointers (releasing the temporary QI refs so
+            // wrapper's refcount returns to 1).
+            let mut closable: *mut c_void = std::ptr::null_mut();
+            assert_eq!(com_call_qi(wrapper, &IID_IClosable, &mut closable), S_OK);
+            let mut access: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                com_call_qi(wrapper, &IID_IDirect3DDxgiInterfaceAccess, &mut access),
+                S_OK
+            );
+            (*mock).wrapper_ptr.store(wrapper as usize, Ordering::Release);
+            (*mock).closable_ptr.store(closable as usize, Ordering::Release);
+            (*mock).access_ptr.store(access as usize, Ordering::Release);
+            assert_eq!(com_call_release(closable), 2);
+            assert_eq!(com_call_release(access), 1);
+
+            // Final release of wrapper drops its ref to `mock`, firing `rdx_release` reentrantly
+            // while wrapper `refs == 0`. All reentrant calls must be rejected without UAF.
+            assert_eq!(com_call_release(wrapper), 0);
+
+            assert!((*mock).reentered.load(Ordering::Acquire));
+            assert_eq!(*(*mock).qi_hr.lock().unwrap(), Some(RO_E_CLOSED));
+            assert_eq!((*mock).addref_ret.load(Ordering::Acquire), 0);
+            assert_eq!(*(*mock).trim_hr.lock().unwrap(), Some(RO_E_CLOSED));
+            assert_eq!(*(*mock).close_hr.lock().unwrap(), Some(RO_E_CLOSED));
+            assert_eq!(*(*mock).get_iface_hr.lock().unwrap(), Some(RO_E_CLOSED));
+            assert_eq!(*(*mock).get_iids_hr.lock().unwrap(), Some(RO_E_CLOSED));
+            assert_eq!(*(*mock).get_class_hr.lock().unwrap(), Some(RO_E_CLOSED));
+            assert_eq!(*(*mock).get_trust_hr.lock().unwrap(), Some(RO_E_CLOSED));
+            assert_eq!((*mock).release_ret.load(Ordering::Acquire), 0);
+
+            // Release caller's remaining reference to `mock`.
+            assert_eq!(com_call_release(mock as *mut c_void), 0);
         }
     }
 }

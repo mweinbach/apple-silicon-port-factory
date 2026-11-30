@@ -685,6 +685,7 @@ struct WriterIo {
 struct SinkWriterObj {
     vtbl: *const usize,
     refs: AtomicU32,
+    tearing_down: std::sync::atomic::AtomicBool,
     state: Mutex<WriterState>,
     io: Mutex<WriterIo>,
 }
@@ -698,6 +699,10 @@ impl Drop for SinkWriterObj {
         if should_auto_finalize {
             let _ = finalize_inner(self);
         }
+        // Mark teardown before releasing guest COM handles (`cb`, `d3d`, and `IMFByteStream`
+        // inside `self.io`) so reentrant `GetStatistics` / `GetTransformForStream` cannot touch
+        // mutexes that are being destroyed.
+        self.tearing_down.store(true, Ordering::Release);
         // Detach owned COM handles before releasing them so `Drop` releases outside any lock.
         let (cb, d3d) = {
             let st = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
@@ -2034,6 +2039,9 @@ unsafe extern "win64" fn sw_get_statistics(
     let Some(obj) = writer_ref(this) else {
         return E_INVALIDARG;
     };
+    if obj.tearing_down.load(Ordering::Acquire) {
+        return MF_E_INVALIDREQUEST;
+    }
     let cb = std::ptr::read_unaligned(p_stats as *const u32);
     if (cb as usize) < std::mem::size_of::<MfSinkWriterStatistics>() {
         return E_INVALIDARG;
@@ -2107,6 +2115,9 @@ unsafe extern "win64" fn sw_get_transform_for_stream(
     let Some(obj) = writer_ref(this) else {
         return E_INVALIDARG;
     };
+    if obj.tearing_down.load(Ordering::Acquire) {
+        return MF_E_INVALIDREQUEST;
+    }
     let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
     if (dw_stream_index as usize) >= st.streams.len() {
         return MF_E_INVALIDSTREAMNUMBER;
@@ -2247,6 +2258,7 @@ pub(super) unsafe fn create_sink_writer_from_url(
     let obj = Box::into_raw(Box::new(SinkWriterObj {
         vtbl: sink_writer_vtable().as_ptr(),
         refs: AtomicU32::new(1),
+        tearing_down: std::sync::atomic::AtomicBool::new(false),
         state: Mutex::new(WriterState {
             kind: container_kind,
             started: false,
