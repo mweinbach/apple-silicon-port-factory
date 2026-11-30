@@ -522,7 +522,7 @@ pub(super) fn execute_nn_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: &mut
                                     };
                                     let fv = filter.read_i64(flt_b, &flt_c);
                                     let fz = match (flt_zp.as_ref(), fzp_b) {
-                                        (Some(zd), Some(zb)) => zd.read_i64(zb, &flt_c),
+                                        (Some(zd), Some(zb)) => zd.read_i64(zb, &out_c),
                                         _ => 0,
                                     };
                                     acc += (iv - iz) * (fv - fz);
@@ -621,7 +621,7 @@ pub(super) fn execute_nn_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: &mut
                                     };
                                     let fv = filter.read_f64(flt_b, &flt_c);
                                     let fz = match (flt_zp.as_ref(), fz_b) {
-                                        (Some(zd), Some(zb)) => zd.read_f64(zb, &flt_c),
+                                        (Some(zd), Some(zb)) => zd.read_f64(zb, &out_c),
                                         _ => 0.0,
                                     };
                                     acc_int += (iv - iz) * (fv - fz);
@@ -632,7 +632,7 @@ pub(super) fn execute_nn_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: &mut
                             acc_int += bd.read_f64(bb, &out_c);
                         }
                         let s_in = in_scale.read_f64(is_b, &out_c);
-                        let s_flt = flt_scale.read_f64(fs_b, &flt_c);
+                        let s_flt = flt_scale.read_f64(fs_b, &out_c);
                         let s_out = out_scale.read_f64(os_b, &out_c);
                         let z_out = match (out_zp.as_ref(), oz_b) {
                             (Some(zd), Some(zb)) => zd.read_f64(zb, &out_c),
@@ -850,7 +850,7 @@ pub(super) fn execute_nn_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: &mut
                 }
             }
         }
-        OpSpec::MaxPool { input, output, output_indices, strides, window, start_pad, dilations } => {
+        OpSpec::MaxPool { input, output, has_indices_slot: _, output_indices, strides, window, start_pad, dilations } => {
             let Some(in_b) = inputs.first().and_then(|x| *x) else { return };
             let (out_first, out_rest) = match outputs.split_first_mut() {
                 Some(x) => x,
@@ -908,8 +908,8 @@ pub(super) fn execute_nn_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: &mut
                                 best = v;
                                 found = true;
                                 let mut flat_in = 0usize;
-                                for d in 0..sdim {
-                                    flat_in = flat_in * in_sp[d] + in_coords[lead + d];
+                                for d in 0..rank {
+                                    flat_in = flat_in * (input.sizes[d] as usize) + in_coords[d];
                                 }
                                 best_flat = flat_in;
                             }
@@ -1755,6 +1755,13 @@ fn exec_multihead_attention(
             return;
         };
 
+    if q_data.len() < batch * q_heads * sq * d_qk
+        || k_data.len() < batch * kv_heads * sk_cur * d_qk
+        || v_data.len() < batch * kv_heads * sk_cur * d_v
+    {
+        return;
+    }
+
     // Optional QKV bias: flat [q_heads*d_qk + kv_heads*d_qk + kv_heads*d_v].
     if let (Some(bd), Some(bb)) = (bias, bias_b) {
         let mut bc = vec![0usize; bd.sizes.len()];
@@ -1901,21 +1908,46 @@ fn exec_multihead_attention(
                         s += rpd.read_f64(rpb, &[bi, qh, qi, ki]);
                     }
                     if let (Some(md), Some(mb)) = (mask, mask_b) {
+                        let read_mask_1d = |idx: usize| -> i64 {
+                            let mut mc = vec![0usize; md.sizes.len()];
+                            md.linear_to_coords(idx.min(md.elem_count().saturating_sub(1)), &mut mc);
+                            md.read_i64(mb, &mc)
+                        };
                         let masked = match mask_type {
                             DML_MULTIHEAD_ATTENTION_MASK_TYPE_NONE => false,
                             DML_MULTIHEAD_ATTENTION_MASK_TYPE_KEY_SEQUENCE_LENGTH => {
-                                let klen = md.read_i64(mb, &[0, bi]).max(0) as usize;
+                                let klen = read_mask_1d(bi).max(0) as usize;
                                 ki >= klen
                             }
                             DML_MULTIHEAD_ATTENTION_MASK_TYPE_KEY_SEQUENCE_END_START => {
-                                let end = md.read_i64(mb, &[0, bi]).max(0) as usize;
-                                let start = md.read_i64(mb, &[1, bi]).max(0) as usize;
+                                let end = read_mask_1d(bi).max(0) as usize;
+                                let start = read_mask_1d(batch + bi).max(0) as usize;
                                 ki >= end || ki < start
                             }
                             DML_MULTIHEAD_ATTENTION_MASK_TYPE_KEY_QUERY_SEQUENCE_LENGTH_START_END => {
-                                let start = md.read_i64(mb, &[bi, 0, qi, 0]).max(0) as usize;
-                                let end = md.read_i64(mb, &[bi, 0, qi, 1]).max(0) as usize;
-                                ki < start || ki >= end
+                                // 1D packed layout of shape [3 * batch + 2]:
+                                //   [keyLength[0..B], queryStart[0..=B], keyStart[0..=B]]
+                                let key_len = read_mask_1d(bi).max(0) as usize;
+                                let mut m = ki >= key_len;
+                                if md.elem_count() >= 3 * batch + 2 {
+                                    if read_mask_1d(2 * batch) > 0 {
+                                        let q_start = read_mask_1d(batch + bi);
+                                        let q_end = read_mask_1d(batch + bi + 1);
+                                        let q_len = (q_end - q_start).max(0) as usize;
+                                        if qi >= q_len {
+                                            m = true;
+                                        }
+                                    }
+                                    if read_mask_1d(3 * batch + 1) > 0 && past_key.is_none() {
+                                        let k_start = read_mask_1d(2 * batch + 1 + bi);
+                                        let k_end = read_mask_1d(2 * batch + 2 + bi);
+                                        let k_len = (k_end - k_start).max(0) as usize;
+                                        if ki >= k_len {
+                                            m = true;
+                                        }
+                                    }
+                                }
+                                m
                             }
                             DML_MULTIHEAD_ATTENTION_MASK_TYPE_BOOLEAN => {
                                 md.read_f64(mb, &[bi, qh, qi, ki]) == 0.0

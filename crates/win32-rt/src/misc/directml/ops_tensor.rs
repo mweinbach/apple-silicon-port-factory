@@ -989,10 +989,12 @@ pub(super) fn execute_tensor_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: 
             let mut coords = vec![0usize; rank];
             for flat in 0..output.elem_count() {
                 output.linear_to_coords(flat, &mut coords);
-                let row = coords[rank - 2] as i32;
-                let col = coords[rank - 1] as i32;
+                let row = coords[rank - 2] as i64;
+                let col = coords[rank - 1] as i64;
                 let diag = col - row;
-                if diag >= *diag_begin && diag <= *diag_end {
+                // DirectML half-open [DiagonalFillBegin, DiagonalFillEnd), reversed when begin > end.
+                let use_value = (*diag_end >= *diag_begin) ^ (diag >= *diag_begin) ^ (diag < *diag_end);
+                if use_value {
                     output.write_f64(out_b, &coords, *value);
                 } else if let (Some(id), Some(ib)) = (input.as_ref(), in_b) {
                     output.copy_elem_from(out_b, &coords, id, ib, &coords);

@@ -564,7 +564,8 @@ pub(super) fn execute_grad_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: &m
             let lr_f = *lr as f64;
             let eps = *epsilon as f64;
             let corr1 = (1.0 - b1.powf(t)).max(1e-30);
-            let corr2 = (1.0 - b2.powf(t)).max(1e-30);
+            let corr2 = (1.0 - b2.powf(t)).max(0.0);
+            let alpha = corr2.sqrt() / corr1;
             let mut coords = vec![0usize; out_params.sizes.len()];
             for flat in 0..out_params.elem_count() {
                 out_params.linear_to_coords(flat, &mut coords);
@@ -574,9 +575,7 @@ pub(super) fn execute_grad_op(op: &OpSpec, inputs: &[Option<&[u8]>], outputs: &m
                 let g = grad.read_f64(g_b, &coords);
                 let new_m1 = b1 * m1 + (1.0 - b1) * g;
                 let new_m2 = b2 * m2 + (1.0 - b2) * g * g;
-                let m1_hat = new_m1 / corr1;
-                let m2_hat = new_m2 / corr2;
-                let new_p = p - lr_f * m1_hat / (m2_hat.sqrt() + eps);
+                let new_p = p - lr_f * alpha * new_m1 / (new_m2.sqrt() + eps);
                 out_params.write_f64(op_b, &coords, new_p);
                 out_m1.write_f64(om1_b, &coords, new_m1);
                 out_m2.write_f64(om2_b, &coords, new_m2);
@@ -679,18 +678,24 @@ fn exec_roi_align_grad(
                                     if sy < -1.0 || sy > in_h as f64 || sx < -1.0 || sx > in_w as f64 {
                                         continue;
                                     }
-                                    let cy = sy.clamp(0.0, (in_h - 1) as f64);
-                                    let cx = sx.clamp(0.0, (in_w - 1) as f64);
-                                    let y0 = cy.floor() as usize;
-                                    let x0 = cx.floor() as usize;
-                                    let y1 = (y0 + 1).min(in_h - 1);
-                                    let x1 = (x0 + 1).min(in_w - 1);
-                                    let ly = cy - y0 as f64;
-                                    let lx = cx - x0 as f64;
-                                    let val = (1.0 - ly) * ((1.0 - lx) * id.read_f64(ib, &[batch, c, y0, x0])
-                                        + lx * id.read_f64(ib, &[batch, c, y0, x1]))
-                                        + ly * ((1.0 - lx) * id.read_f64(ib, &[batch, c, y1, x0])
-                                            + lx * id.read_f64(ib, &[batch, c, y1, x1]));
+                                    let val = if interp_mode == DML_INTERPOLATION_MODE_NEAREST_NEIGHBOR {
+                                        let y = sy.round().clamp(0.0, (in_h - 1) as f64) as usize;
+                                        let x = sx.round().clamp(0.0, (in_w - 1) as f64) as usize;
+                                        id.read_f64(ib, &[batch, c, y, x])
+                                    } else {
+                                        let cy = sy.clamp(0.0, (in_h - 1) as f64);
+                                        let cx = sx.clamp(0.0, (in_w - 1) as f64);
+                                        let y0 = cy.floor() as usize;
+                                        let x0 = cx.floor() as usize;
+                                        let y1 = (y0 + 1).min(in_h - 1);
+                                        let x1 = (x0 + 1).min(in_w - 1);
+                                        let ly = cy - y0 as f64;
+                                        let lx = cx - x0 as f64;
+                                        (1.0 - ly) * ((1.0 - lx) * id.read_f64(ib, &[batch, c, y0, x0])
+                                            + lx * id.read_f64(ib, &[batch, c, y0, x1]))
+                                            + ly * ((1.0 - lx) * id.read_f64(ib, &[batch, c, y1, x0])
+                                                + lx * id.read_f64(ib, &[batch, c, y1, x1]))
+                                    };
                                     if win_sample.is_none() || val > best {
                                         best = val;
                                         win_sample = Some((iy, ix));

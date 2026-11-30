@@ -215,7 +215,7 @@ impl TensorDesc {
         elem_bit_size(self.data_type).unwrap_or(32)
     }
 
-    pub(super) fn elem_index_coords(&self, coords: &[usize]) -> usize {
+    pub(super) fn elem_index_coords(&self, coords: &[usize]) -> Option<usize> {
         let mut elem_off = 0usize;
         let r = self.sizes.len();
         let cr = coords.len();
@@ -229,9 +229,10 @@ impl TensorDesc {
                 0
             };
             let idx = if self.sizes[d] == 1 { 0 } else { c_idx.min(self.sizes[d] as usize - 1) };
-            elem_off += idx * self.strides[d] as usize;
+            let term = idx.checked_mul(self.strides[d] as usize)?;
+            elem_off = elem_off.checked_add(term)?;
         }
-        elem_off
+        Some(elem_off)
     }
 
     pub(super) fn linear_to_coords(&self, mut flat: usize, out: &mut [usize]) {
@@ -244,7 +245,9 @@ impl TensorDesc {
 
     /// Reads raw element bits (zero-extended into `u64`, masked to `elem_bits()`).
     pub(super) fn read_bits(&self, buf: &[u8], coords: &[usize]) -> u64 {
-        let eidx = self.elem_index_coords(coords);
+        let Some(eidx) = self.elem_index_coords(coords) else {
+            return 0;
+        };
         let bits = self.elem_bits();
         if bits == 4 {
             let byte_off = eidx / 2;
@@ -255,8 +258,13 @@ impl TensorDesc {
             return ((buf[byte_off] >> shift) & 0x0F) as u64;
         }
         let sz = bits / 8;
-        let off = eidx * sz;
-        if off + sz > buf.len() {
+        let Some(off) = eidx.checked_mul(sz) else {
+            return 0;
+        };
+        let Some(end) = off.checked_add(sz) else {
+            return 0;
+        };
+        if end > buf.len() {
             return 0;
         }
         match sz {
@@ -270,7 +278,9 @@ impl TensorDesc {
 
     /// Writes raw element bits (low `elem_bits()` of `bits`).
     pub(super) fn write_bits(&self, buf: &mut [u8], coords: &[usize], bits_val: u64) {
-        let eidx = self.elem_index_coords(coords);
+        let Some(eidx) = self.elem_index_coords(coords) else {
+            return;
+        };
         let bits = self.elem_bits();
         if bits == 4 {
             let byte_off = eidx / 2;
@@ -286,8 +296,13 @@ impl TensorDesc {
             return;
         }
         let sz = bits / 8;
-        let off = eidx * sz;
-        if off + sz > buf.len() {
+        let Some(off) = eidx.checked_mul(sz) else {
+            return;
+        };
+        let Some(end) = off.checked_add(sz) else {
+            return;
+        };
+        if end > buf.len() {
             return;
         }
         match sz {
@@ -862,6 +877,7 @@ pub(super) enum OpSpec {
     MaxPool {
         input: TensorDesc,
         output: TensorDesc,
+        has_indices_slot: bool,
         output_indices: Option<TensorDesc>,
         strides: Vec<u32>,
         window: Vec<u32>,
@@ -1021,8 +1037,8 @@ pub(super) enum OpSpec {
         input: Option<TensorDesc>,
         output: TensorDesc,
         value: f64,
-        diag_begin: i32,
-        diag_end: i32,
+        diag_begin: i64,
+        diag_end: i64,
     },
     FillConstant {
         output: TensorDesc,
@@ -1543,9 +1559,9 @@ impl OpSpec {
             | OpSpec::ResampleGrad { out_grad, .. }
             | OpSpec::SliceGrad { out_grad, .. }
             | OpSpec::LrnGrad { out_grad, .. } => vec![Some(out_grad)],
-            OpSpec::MaxPool { output, output_indices, .. } => {
-                if let Some(idx) = output_indices {
-                    vec![Some(output), Some(idx)]
+            OpSpec::MaxPool { output, has_indices_slot, output_indices, .. } => {
+                if *has_indices_slot {
+                    vec![Some(output), output_indices.as_ref()]
                 } else {
                     vec![Some(output)]
                 }
@@ -1553,11 +1569,7 @@ impl OpSpec {
             OpSpec::TopK { out_values, out_indices, .. } => vec![Some(out_values), Some(out_indices)],
             OpSpec::NonZeroCoordinates { out_count, out_coords, .. } => vec![Some(out_count), Some(out_coords)],
             OpSpec::RandomGenerator { output, output_state, .. } => {
-                if let Some(st) = output_state {
-                    vec![Some(output), Some(st)]
-                } else {
-                    vec![Some(output)]
-                }
+                vec![Some(output), output_state.as_ref()]
             }
             OpSpec::DynamicQuantizeLinear { output, out_scale, out_zp, .. } => {
                 vec![Some(output), Some(out_scale), Some(out_zp)]
@@ -2284,17 +2296,24 @@ impl OpSpec {
                 let input = TensorDesc::parse(in_p)?;
                 let output = TensorDesc::parse(out_p)?;
                 let sdim = dim_c as usize;
-                if sdim == 0 || sdim > 3 || input.sizes.len() < sdim + 2 {
+                if sdim == 0 || sdim > 3 || input.sizes.len() < sdim + 2 || output.sizes.len() != input.sizes.len() {
                     return Err(E_INVALIDARG);
                 }
+                let strides = read_u32_vec(st_p, sdim, 1)?;
+                let window = read_u32_vec(win_p, sdim, 1)?;
+                let start_pad = read_u32_vec(sp_p, sdim, 0)?;
                 let _ = read_u32_vec(ep_p, sdim, 0)?;
+                let dilations = read_u32_vec(dil_p, sdim, 1)?;
+                if strides.iter().any(|&v| v == 0) || window.iter().any(|&v| v == 0) || dilations.iter().any(|&v| v == 0) {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::AvgPool {
                     input,
                     output,
-                    strides: read_u32_vec(st_p, sdim, 1)?,
-                    window: read_u32_vec(win_p, sdim, 1)?,
-                    start_pad: read_u32_vec(sp_p, sdim, 0)?,
-                    dilations: read_u32_vec(dil_p, sdim, 1)?,
+                    strides,
+                    window,
+                    start_pad,
+                    dilations,
                     include_padding: inc != 0,
                 })
             }
@@ -2303,10 +2322,17 @@ impl OpSpec {
                 let input = TensorDesc::parse(d.InputTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
                 let sdim = d.DimensionCount as usize;
-                if sdim == 0 || sdim > 3 || input.sizes.len() < sdim + 2 {
+                if sdim == 0 || sdim > 3 || input.sizes.len() < sdim + 2 || output.sizes.len() != input.sizes.len() {
                     return Err(E_INVALIDARG);
                 }
+                let strides = read_u32_vec(d.Strides, sdim, 1)?;
+                let window = read_u32_vec(d.WindowSize, sdim, 1)?;
+                let start_pad = read_u32_vec(d.StartPadding, sdim, 0)?;
                 let _ = read_u32_vec(d.EndPadding, sdim, 0)?;
+                let dilations = read_u32_vec(d.Dilations, sdim, 1)?;
+                if strides.iter().any(|&v| v == 0) || window.iter().any(|&v| v == 0) || dilations.iter().any(|&v| v == 0) {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::QLinearAvgPool {
                     input,
                     in_scale: TensorDesc::parse(d.InputScaleTensor)?,
@@ -2314,10 +2340,10 @@ impl OpSpec {
                     out_scale: TensorDesc::parse(d.OutputScaleTensor)?,
                     out_zp: TensorDesc::parse_opt(d.OutputZeroPointTensor)?,
                     output,
-                    strides: read_u32_vec(d.Strides, sdim, 1)?,
-                    window: read_u32_vec(d.WindowSize, sdim, 1)?,
-                    start_pad: read_u32_vec(d.StartPadding, sdim, 0)?,
-                    dilations: read_u32_vec(d.Dilations, sdim, 1)?,
+                    strides,
+                    window,
+                    start_pad,
+                    dilations,
                     include_padding: d.IncludePadding != 0,
                 })
             }
@@ -2332,17 +2358,24 @@ impl OpSpec {
                 let input = TensorDesc::parse(in_p)?;
                 let output = TensorDesc::parse(out_p)?;
                 let sdim = dim_c as usize;
-                if sdim == 0 || sdim > 3 || input.sizes.len() < sdim + 2 || p_val == 0 {
+                if sdim == 0 || sdim > 3 || input.sizes.len() < sdim + 2 || output.sizes.len() != input.sizes.len() || p_val == 0 {
                     return Err(E_INVALIDARG);
                 }
+                let strides = read_u32_vec(st_p, sdim, 1)?;
+                let window = read_u32_vec(win_p, sdim, 1)?;
+                let start_pad = read_u32_vec(sp_p, sdim, 0)?;
                 let _ = read_u32_vec(ep_p, sdim, 0)?;
+                let dilations = read_u32_vec(dil_p, sdim, 1)?;
+                if strides.iter().any(|&v| v == 0) || window.iter().any(|&v| v == 0) || dilations.iter().any(|&v| v == 0) {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::LpPool {
                     input,
                     output,
-                    strides: read_u32_vec(st_p, sdim, 1)?,
-                    window: read_u32_vec(win_p, sdim, 1)?,
-                    start_pad: read_u32_vec(sp_p, sdim, 0)?,
-                    dilations: read_u32_vec(dil_p, sdim, 1)?,
+                    strides,
+                    window,
+                    start_pad,
+                    dilations,
                     p: p_val,
                 })
             }
@@ -2365,18 +2398,31 @@ impl OpSpec {
                 let output = TensorDesc::parse(out_p)?;
                 let output_indices = TensorDesc::parse_opt(idx_p)?;
                 let sdim = dim_c as usize;
-                if sdim == 0 || sdim > 3 || input.sizes.len() < sdim + 2 {
+                if sdim == 0
+                    || sdim > 3
+                    || input.sizes.len() < sdim + 2
+                    || output.sizes.len() != input.sizes.len()
+                    || output_indices.as_ref().is_some_and(|idx| idx.sizes.len() != output.sizes.len())
+                {
                     return Err(E_INVALIDARG);
                 }
+                let strides = read_u32_vec(st_p, sdim, 1)?;
+                let window = read_u32_vec(win_p, sdim, 1)?;
+                let start_pad = read_u32_vec(sp_p, sdim, 0)?;
                 let _ = read_u32_vec(ep_p, sdim, 0)?;
+                let dilations = read_u32_vec(dil_p, sdim, 1)?;
+                if strides.iter().any(|&v| v == 0) || window.iter().any(|&v| v == 0) || dilations.iter().any(|&v| v == 0) {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::MaxPool {
                     input,
                     output,
+                    has_indices_slot: od.Type != DML_OPERATOR_MAX_POOLING,
                     output_indices,
-                    strides: read_u32_vec(st_p, sdim, 1)?,
-                    window: read_u32_vec(win_p, sdim, 1)?,
-                    start_pad: read_u32_vec(sp_p, sdim, 0)?,
-                    dilations: read_u32_vec(dil_p, sdim, 1)?,
+                    strides,
+                    window,
+                    start_pad,
+                    dilations,
                 })
             }
             DML_OPERATOR_MAX_UNPOOLING => {
@@ -2709,7 +2755,10 @@ impl OpSpec {
                 let input = TensorDesc::parse(d.InputTensor)?;
                 let indices = TensorDesc::parse(d.IndicesTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
-                if (d.Axis as usize) >= input.sizes.len() {
+                if (d.Axis as usize) >= input.sizes.len()
+                    || indices.sizes.len() != input.sizes.len()
+                    || output.sizes.len() != input.sizes.len()
+                {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::GatherElements { input, indices, output, axis: d.Axis as usize })
@@ -2738,7 +2787,11 @@ impl OpSpec {
                 let indices = TensorDesc::parse(d.IndicesTensor)?;
                 let updates = TensorDesc::parse(d.UpdatesTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
-                if (d.Axis as usize) >= input.sizes.len() {
+                if (d.Axis as usize) >= input.sizes.len()
+                    || indices.sizes.len() != input.sizes.len()
+                    || updates.sizes.len() != input.sizes.len()
+                    || output.sizes.len() != input.sizes.len()
+                {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::ScatterElements { input, indices, updates, output, axis: d.Axis as usize })
@@ -2823,6 +2876,9 @@ impl OpSpec {
                 let d = rd(od.Desc as *const DML_ARGMIN_OPERATOR_DESC);
                 let input = TensorDesc::parse(d.InputTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
+                if output.sizes.len() != input.sizes.len() {
+                    return Err(E_INVALIDARG);
+                }
                 let axes = read_axes(d.Axes, d.AxisCount, input.sizes.len())?;
                 Ok(OpSpec::ArgExtremum {
                     input,
@@ -2863,8 +2919,8 @@ impl OpSpec {
                     input: None,
                     output,
                     value: d.Value as f64,
-                    diag_begin: d.Offset,
-                    diag_end: d.Offset,
+                    diag_begin: d.Offset as i64,
+                    diag_end: d.Offset as i64 + 1,
                 })
             }
             DML_OPERATOR_DIAGONAL_MATRIX1 => {
@@ -2878,8 +2934,8 @@ impl OpSpec {
                     input: TensorDesc::parse_opt(d.InputTensor)?,
                     output,
                     value: scalar_to_f64(d.ValueDataType, d.Value)?,
-                    diag_begin: d.DiagonalFillBegin,
-                    diag_end: d.DiagonalFillEnd,
+                    diag_begin: d.DiagonalFillBegin as i64,
+                    diag_end: d.DiagonalFillEnd as i64,
                 })
             }
             DML_OPERATOR_FILL_VALUE_CONSTANT => {
@@ -2901,7 +2957,7 @@ impl OpSpec {
                 let d = rd(od.Desc as *const DML_CUMULATIVE_SUMMATION_OPERATOR_DESC);
                 let input = TensorDesc::parse(d.InputTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
-                if (d.Axis as usize) >= input.sizes.len() {
+                if (d.Axis as usize) >= input.sizes.len() || output.sizes.len() != input.sizes.len() {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::Cumulative {
@@ -2918,7 +2974,7 @@ impl OpSpec {
                 let input = TensorDesc::parse(d.InputTensor)?;
                 let seq_lengths = TensorDesc::parse(d.SequenceLengthsTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
-                if (d.Axis as usize) >= input.sizes.len() {
+                if (d.Axis as usize) >= input.sizes.len() || output.sizes.len() != input.sizes.len() {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::ReverseSubsequences { input, seq_lengths, output, axis: d.Axis as usize })
@@ -3077,7 +3133,7 @@ impl OpSpec {
                 let d = rd(od.Desc as *const DML_LP_NORMALIZATION_OPERATOR_DESC);
                 let input = TensorDesc::parse(d.InputTensor)?;
                 let output = TensorDesc::parse(d.OutputTensor)?;
-                if (d.Axis as usize) >= input.sizes.len() || d.P == 0 {
+                if (d.Axis as usize) >= input.sizes.len() || output.sizes.len() != input.sizes.len() || d.P == 0 {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::LpNorm {
@@ -3097,7 +3153,11 @@ impl OpSpec {
                 let recurrence = TensorDesc::parse(d.RecurrenceTensor)?;
                 let out_seq = TensorDesc::parse_opt(d.OutputSequenceTensor)?;
                 let out_single = TensorDesc::parse_opt(d.OutputSingleTensor)?;
-                if input.sizes.len() != 4 || (out_seq.is_none() && out_single.is_none()) {
+                if input.sizes.len() != 4
+                    || weight.sizes.len() != 4
+                    || recurrence.sizes.len() != 4
+                    || (out_seq.is_none() && out_single.is_none())
+                {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::Rnn {
@@ -3121,7 +3181,11 @@ impl OpSpec {
                 let out_seq = TensorDesc::parse_opt(d.OutputSequenceTensor)?;
                 let out_single = TensorDesc::parse_opt(d.OutputSingleTensor)?;
                 let out_cell = TensorDesc::parse_opt(d.OutputCellSingleTensor)?;
-                if input.sizes.len() != 4 || (out_seq.is_none() && out_single.is_none() && out_cell.is_none()) {
+                if input.sizes.len() != 4
+                    || weight.sizes.len() != 4
+                    || recurrence.sizes.len() != 4
+                    || (out_seq.is_none() && out_single.is_none() && out_cell.is_none())
+                {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::Lstm {
@@ -3150,7 +3214,11 @@ impl OpSpec {
                 let recurrence = TensorDesc::parse(d.RecurrenceTensor)?;
                 let out_seq = TensorDesc::parse_opt(d.OutputSequenceTensor)?;
                 let out_single = TensorDesc::parse_opt(d.OutputSingleTensor)?;
-                if input.sizes.len() != 4 || (out_seq.is_none() && out_single.is_none()) {
+                if input.sizes.len() != 4
+                    || weight.sizes.len() != 4
+                    || recurrence.sizes.len() != 4
+                    || (out_seq.is_none() && out_single.is_none())
+                {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::Gru {
@@ -3172,23 +3240,50 @@ impl OpSpec {
                 if d.HeadCount == 0 || d.MaskType > DML_MULTIHEAD_ATTENTION_MASK_TYPE_BOOLEAN {
                     return Err(E_INVALIDARG);
                 }
+                let query = TensorDesc::parse_opt(d.QueryTensor)?;
+                let key = TensorDesc::parse_opt(d.KeyTensor)?;
+                let value = TensorDesc::parse_opt(d.ValueTensor)?;
+                let stacked_qk = TensorDesc::parse_opt(d.StackedQueryKeyTensor)?;
+                let stacked_kv = TensorDesc::parse_opt(d.StackedKeyValueTensor)?;
+                let stacked_qkv = TensorDesc::parse_opt(d.StackedQueryKeyValueTensor)?;
+                let past_key = TensorDesc::parse_opt(d.PastKeyTensor)?;
+                let past_value = TensorDesc::parse_opt(d.PastValueTensor)?;
+                let output = TensorDesc::parse(d.OutputTensor)?;
+                let out_present_key = TensorDesc::parse_opt(d.OutputPresentKeyTensor)?;
+                let out_present_value = TensorDesc::parse_opt(d.OutputPresentValueTensor)?;
+                let valid_3_4 = |t: &Option<TensorDesc>| t.as_ref().is_none_or(|td| (3..=4).contains(&td.sizes.len()));
+                let valid_ge2 = |t: &Option<TensorDesc>| t.as_ref().is_none_or(|td| td.sizes.len() >= 2);
+                if !(3..=4).contains(&output.sizes.len())
+                    || !valid_3_4(&query)
+                    || !valid_3_4(&key)
+                    || !valid_3_4(&value)
+                    || stacked_qk.as_ref().is_some_and(|td| td.sizes.len() != 5 || td.sizes[3] < 2)
+                    || stacked_kv.as_ref().is_some_and(|td| td.sizes.len() != 5 || td.sizes[3] < 2)
+                    || stacked_qkv.as_ref().is_some_and(|td| td.sizes.len() != 5 || td.sizes[3] < 3)
+                    || !valid_ge2(&past_key)
+                    || !valid_ge2(&past_value)
+                    || !valid_ge2(&out_present_key)
+                    || !valid_ge2(&out_present_value)
+                {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::MultiheadAttention {
-                    query: TensorDesc::parse_opt(d.QueryTensor)?,
-                    key: TensorDesc::parse_opt(d.KeyTensor)?,
-                    value: TensorDesc::parse_opt(d.ValueTensor)?,
-                    stacked_qk: TensorDesc::parse_opt(d.StackedQueryKeyTensor)?,
-                    stacked_kv: TensorDesc::parse_opt(d.StackedKeyValueTensor)?,
-                    stacked_qkv: TensorDesc::parse_opt(d.StackedQueryKeyValueTensor)?,
+                    query,
+                    key,
+                    value,
+                    stacked_qk,
+                    stacked_kv,
+                    stacked_qkv,
                     bias: TensorDesc::parse_opt(d.BiasTensor)?,
                     mask: TensorDesc::parse_opt(d.MaskTensor)?,
                     rel_pos_bias: TensorDesc::parse_opt(d.RelativePositionBiasTensor)?,
-                    past_key: TensorDesc::parse_opt(d.PastKeyTensor)?,
-                    past_value: TensorDesc::parse_opt(d.PastValueTensor)?,
+                    past_key,
+                    past_value,
                     has_past_seq_slot: false,
                     past_seq_lengths: None,
-                    output: TensorDesc::parse(d.OutputTensor)?,
-                    out_present_key: TensorDesc::parse_opt(d.OutputPresentKeyTensor)?,
-                    out_present_value: TensorDesc::parse_opt(d.OutputPresentValueTensor)?,
+                    output,
+                    out_present_key,
+                    out_present_value,
                     scale: d.Scale,
                     mask_filter_value: d.MaskFilterValue,
                     query_heads: d.HeadCount,
@@ -3205,23 +3300,50 @@ impl OpSpec {
                 {
                     return Err(E_INVALIDARG);
                 }
+                let query = TensorDesc::parse_opt(d.QueryTensor)?;
+                let key = TensorDesc::parse_opt(d.KeyTensor)?;
+                let value = TensorDesc::parse_opt(d.ValueTensor)?;
+                let stacked_qk = TensorDesc::parse_opt(d.StackedQueryKeyTensor)?;
+                let stacked_kv = TensorDesc::parse_opt(d.StackedKeyValueTensor)?;
+                let stacked_qkv = TensorDesc::parse_opt(d.StackedQueryKeyValueTensor)?;
+                let past_key = TensorDesc::parse_opt(d.PastKeyTensor)?;
+                let past_value = TensorDesc::parse_opt(d.PastValueTensor)?;
+                let output = TensorDesc::parse(d.OutputTensor)?;
+                let out_present_key = TensorDesc::parse_opt(d.OutputPresentKeyTensor)?;
+                let out_present_value = TensorDesc::parse_opt(d.OutputPresentValueTensor)?;
+                let valid_3_4 = |t: &Option<TensorDesc>| t.as_ref().is_none_or(|td| (3..=4).contains(&td.sizes.len()));
+                let valid_ge2 = |t: &Option<TensorDesc>| t.as_ref().is_none_or(|td| td.sizes.len() >= 2);
+                if !(3..=4).contains(&output.sizes.len())
+                    || !valid_3_4(&query)
+                    || !valid_3_4(&key)
+                    || !valid_3_4(&value)
+                    || stacked_qk.as_ref().is_some_and(|td| td.sizes.len() != 5 || td.sizes[3] < 2)
+                    || stacked_kv.as_ref().is_some_and(|td| td.sizes.len() != 5 || td.sizes[3] < 2)
+                    || stacked_qkv.as_ref().is_some_and(|td| td.sizes.len() != 5 || td.sizes[3] < 3)
+                    || !valid_ge2(&past_key)
+                    || !valid_ge2(&past_value)
+                    || !valid_ge2(&out_present_key)
+                    || !valid_ge2(&out_present_value)
+                {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::MultiheadAttention {
-                    query: TensorDesc::parse_opt(d.QueryTensor)?,
-                    key: TensorDesc::parse_opt(d.KeyTensor)?,
-                    value: TensorDesc::parse_opt(d.ValueTensor)?,
-                    stacked_qk: TensorDesc::parse_opt(d.StackedQueryKeyTensor)?,
-                    stacked_kv: TensorDesc::parse_opt(d.StackedKeyValueTensor)?,
-                    stacked_qkv: TensorDesc::parse_opt(d.StackedQueryKeyValueTensor)?,
+                    query,
+                    key,
+                    value,
+                    stacked_qk,
+                    stacked_kv,
+                    stacked_qkv,
                     bias: TensorDesc::parse_opt(d.BiasTensor)?,
                     mask: TensorDesc::parse_opt(d.MaskTensor)?,
                     rel_pos_bias: TensorDesc::parse_opt(d.RelativePositionBiasTensor)?,
-                    past_key: TensorDesc::parse_opt(d.PastKeyTensor)?,
-                    past_value: TensorDesc::parse_opt(d.PastValueTensor)?,
+                    past_key,
+                    past_value,
                     has_past_seq_slot: true,
                     past_seq_lengths: TensorDesc::parse_opt(d.PastSequenceLengthsTensor)?,
-                    output: TensorDesc::parse(d.OutputTensor)?,
-                    out_present_key: TensorDesc::parse_opt(d.OutputPresentKeyTensor)?,
-                    out_present_value: TensorDesc::parse_opt(d.OutputPresentValueTensor)?,
+                    output,
+                    out_present_key,
+                    out_present_value,
                     scale: d.Scale,
                     mask_filter_value: d.MaskFilterValue,
                     query_heads: d.QueryHeadCount,
@@ -3264,16 +3386,22 @@ impl OpSpec {
                 let in_grad = TensorDesc::parse(d.InputTensor)?;
                 let out_grad = TensorDesc::parse(d.OutputTensor)?;
                 let sdim = d.DimensionCount as usize;
-                if sdim == 0 || sdim > 3 || in_grad.sizes.len() < sdim + 2 {
+                if sdim == 0 || sdim > 3 || in_grad.sizes.len() < sdim + 2 || out_grad.sizes.len() != in_grad.sizes.len() {
                     return Err(E_INVALIDARG);
                 }
+                let strides = read_u32_vec(d.Strides, sdim, 1)?;
+                let window = read_u32_vec(d.WindowSize, sdim, 1)?;
+                let start_pad = read_u32_vec(d.StartPadding, sdim, 0)?;
                 let _ = read_u32_vec(d.EndPadding, sdim, 0)?;
+                if strides.iter().any(|&v| v == 0) || window.iter().any(|&v| v == 0) {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::AvgPoolGrad {
                     in_grad,
                     out_grad,
-                    strides: read_u32_vec(d.Strides, sdim, 1)?,
-                    window: read_u32_vec(d.WindowSize, sdim, 1)?,
-                    start_pad: read_u32_vec(d.StartPadding, sdim, 0)?,
+                    strides,
+                    window,
+                    start_pad,
                     include_padding: d.IncludePadding != 0,
                 })
             }
@@ -3283,18 +3411,30 @@ impl OpSpec {
                 let in_grad = TensorDesc::parse(d.InputGradientTensor)?;
                 let out_grad = TensorDesc::parse(d.OutputGradientTensor)?;
                 let sdim = d.DimensionCount as usize;
-                if sdim == 0 || sdim > 3 || input.sizes.len() < sdim + 2 {
+                if sdim == 0
+                    || sdim > 3
+                    || input.sizes.len() < sdim + 2
+                    || in_grad.sizes.len() != input.sizes.len()
+                    || out_grad.sizes.len() != input.sizes.len()
+                {
                     return Err(E_INVALIDARG);
                 }
+                let strides = read_u32_vec(d.Strides, sdim, 1)?;
+                let window = read_u32_vec(d.WindowSize, sdim, 1)?;
+                let start_pad = read_u32_vec(d.StartPadding, sdim, 0)?;
                 let _ = read_u32_vec(d.EndPadding, sdim, 0)?;
+                let dilations = read_u32_vec(d.Dilations, sdim, 1)?;
+                if strides.iter().any(|&v| v == 0) || window.iter().any(|&v| v == 0) || dilations.iter().any(|&v| v == 0) {
+                    return Err(E_INVALIDARG);
+                }
                 Ok(OpSpec::MaxPoolGrad {
                     input,
                     in_grad,
                     out_grad,
-                    strides: read_u32_vec(d.Strides, sdim, 1)?,
-                    window: read_u32_vec(d.WindowSize, sdim, 1)?,
-                    start_pad: read_u32_vec(d.StartPadding, sdim, 0)?,
-                    dilations: read_u32_vec(d.Dilations, sdim, 1)?,
+                    strides,
+                    window,
+                    start_pad,
+                    dilations,
                 })
             }
             DML_OPERATOR_RESAMPLE_GRAD => {
@@ -3356,13 +3496,15 @@ impl OpSpec {
             DML_OPERATOR_LOCAL_RESPONSE_NORMALIZATION_GRAD => {
                 let d = rd(od.Desc as *const DML_LOCAL_RESPONSE_NORMALIZATION_GRAD_OPERATOR_DESC);
                 let input = TensorDesc::parse(d.InputTensor)?;
-                if input.sizes.len() != 4 || d.LocalSize == 0 {
+                let in_grad = TensorDesc::parse(d.InputGradientTensor)?;
+                let out_grad = TensorDesc::parse(d.OutputGradientTensor)?;
+                if input.sizes.len() != 4 || in_grad.sizes.len() != 4 || out_grad.sizes.len() != 4 || d.LocalSize == 0 {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::LrnGrad {
                     input,
-                    in_grad: TensorDesc::parse(d.InputGradientTensor)?,
-                    out_grad: TensorDesc::parse(d.OutputGradientTensor)?,
+                    in_grad,
+                    out_grad,
                     cross_channel: d.CrossChannel != 0,
                     local_size: d.LocalSize,
                     alpha: d.Alpha,
@@ -3387,14 +3529,21 @@ impl OpSpec {
             }
             DML_OPERATOR_ROI_ALIGN_GRAD => {
                 let d = rd(od.Desc as *const DML_ROI_ALIGN_GRAD_OPERATOR_DESC);
+                let input = TensorDesc::parse_opt(d.InputTensor)?;
+                let in_grad = TensorDesc::parse(d.InputGradientTensor)?;
                 let out_grad = TensorDesc::parse_opt(d.OutputGradientTensor)?;
                 let out_roi_grad = TensorDesc::parse_opt(d.OutputROIGradientTensor)?;
-                if out_grad.is_none() && out_roi_grad.is_none() {
+                if in_grad.sizes.len() != 4
+                    || input.as_ref().is_some_and(|t| t.sizes.len() != 4)
+                    || out_grad.as_ref().is_some_and(|t| t.sizes.len() != 4)
+                    || (out_grad.is_none() && out_roi_grad.is_none())
+                    || (input.is_none() && out_grad.is_none())
+                {
                     return Err(E_INVALIDARG);
                 }
                 Ok(OpSpec::RoiAlignGrad {
-                    input: TensorDesc::parse_opt(d.InputTensor)?,
-                    in_grad: TensorDesc::parse(d.InputGradientTensor)?,
+                    input,
+                    in_grad,
                     rois: TensorDesc::parse(d.ROITensor)?,
                     batch_indices: TensorDesc::parse(d.BatchIndicesTensor)?,
                     out_grad,

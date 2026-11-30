@@ -162,7 +162,13 @@ unsafe fn dispatch_compiled(
         .collect();
     let out_bds: Vec<DML_BINDING_DESC> = out_bbs
         .iter()
-        .map(|bb| DML_BINDING_DESC { Type: DML_BINDING_TYPE_BUFFER, _pad: 0, Desc: bb as *const _ as *const c_void })
+        .map(|bb| {
+            if bb.Buffer.is_null() {
+                DML_BINDING_DESC { Type: DML_BINDING_TYPE_NONE, _pad: 0, Desc: std::ptr::null() }
+            } else {
+                DML_BINDING_DESC { Type: DML_BINDING_TYPE_BUFFER, _pad: 0, Desc: bb as *const _ as *const c_void }
+            }
+        })
         .collect();
     bt_bind_out(bt, out_bds.len() as u32, out_bds.as_ptr());
 
@@ -1856,6 +1862,303 @@ fn gradient_ops_adam_optimizer_and_invalid_enum_rejection() {
         }
 
         for p in [b0, b1, b2, b3, b4, o0, o1, o2, dml_dev, d3d_dev] {
+            com_release(p);
+        }
+    }
+}
+
+#[test]
+fn review_edge_cases_and_guest_input_validation() {
+    unsafe {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        let (d3d_dev, dml_dev) = make_dml_pair(DML_FEATURE_LEVEL_6_4);
+        let b0 = make_d3d12_buffer(d3d_dev, 512, heap_type::UPLOAD);
+        let b1 = make_d3d12_buffer(d3d_dev, 512, heap_type::UPLOAD);
+        let b2 = make_d3d12_buffer(d3d_dev, 512, heap_type::UPLOAD);
+        let b3 = make_d3d12_buffer(d3d_dev, 512, heap_type::UPLOAD);
+        let b4 = make_d3d12_buffer(d3d_dev, 512, heap_type::UPLOAD);
+        let b5 = make_d3d12_buffer(d3d_dev, 512, heap_type::UPLOAD);
+        let o0 = make_d3d12_buffer(d3d_dev, 512, heap_type::READBACK);
+        let o1 = make_d3d12_buffer(d3d_dev, 512, heap_type::READBACK);
+        let o2 = make_d3d12_buffer(d3d_dev, 512, heap_type::READBACK);
+
+        let create_op: unsafe extern "win64" fn(*mut c_void, *const DML_OPERATOR_DESC, *const Guid, *mut *mut c_void) -> HRESULT = vslot(dml_dev, 8);
+        let compile_op: unsafe extern "win64" fn(*mut c_void, *mut c_void, u32, *const Guid, *mut *mut c_void) -> HRESULT = vslot(dml_dev, 9);
+
+        // 1) Multi-batch & multi-channel MaxPool1 -> MaxUnpool full-tensor flat indices
+        let s2222 = [2u32, 2, 2, 2];
+        let s2211 = [2u32, 2, 1, 1];
+        let (bd_mp_in, mut td_mp_in) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s2222); td_mp_in.Desc = &bd_mp_in as *const _ as *const c_void;
+        let (bd_mp_out, mut td_mp_out) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s2211); td_mp_out.Desc = &bd_mp_out as *const _ as *const c_void;
+        let (bd_mp_idx, mut td_mp_idx) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT32, &s2211); td_mp_idx.Desc = &bd_mp_idx as *const _ as *const c_void;
+        write_f32_buf(b0, &[
+            1.0, 2.0, 3.0, 9.0, // (0,0): max=9 at flat 3
+            4.0, 8.0, 1.0, 2.0, // (0,1): max=8 at flat 5
+            2.0, 1.0, 7.0, 3.0, // (1,0): max=7 at flat 10
+            6.0, 1.0, 2.0, 5.0, // (1,1): max=6 at flat 12
+        ]);
+        let st2 = [2u32, 2]; let pad0 = [0u32, 0]; let dil1 = [1u32, 1];
+        let mp1 = DML_MAX_POOLING1_OPERATOR_DESC {
+            InputTensor: &td_mp_in, OutputTensor: &td_mp_out, OutputIndicesTensor: &td_mp_idx,
+            DimensionCount: 2, _pad0: 0, Strides: st2.as_ptr(), WindowSize: st2.as_ptr(),
+            StartPadding: pad0.as_ptr(), EndPadding: pad0.as_ptr(),
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_MAX_POOLING1, _pad: 0, Desc: &mp1 as *const _ as *const c_void }, &[b0], &[64], &[o0, o1], &[16, 16]);
+        assert_eq!(read_f32_buf(o0, 4), vec![9.0, 8.0, 7.0, 6.0]);
+        assert_eq!(read_u32_buf(o1, 4), vec![3, 5, 10, 12]);
+
+        let unp = DML_MAX_UNPOOLING_OPERATOR_DESC { InputTensor: &td_mp_out, IndicesTensor: &td_mp_idx, OutputTensor: &td_mp_in };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_MAX_UNPOOLING, _pad: 0, Desc: &unp as *const _ as *const c_void }, &[o0, o1], &[16, 16], &[o2], &[64]);
+        let mut expected_unp = vec![0.0f32; 16];
+        expected_unp[3] = 9.0;
+        expected_unp[5] = 8.0;
+        expected_unp[10] = 7.0;
+        expected_unp[12] = 6.0;
+        assert_eq!(read_f32_buf(o2, 16), expected_unp);
+
+        // 2) ConvInt & QLinearConv per-channel FilterZeroPointTensor / FilterScaleTensor ({1, C_out, 1, 1})
+        let s1211 = [1u32, 2, 1, 1];
+        let s2211_f = [2u32, 2, 1, 1];
+        let s1111 = [1u32, 1, 1, 1];
+        let (bd_cu8_in, mut td_cu8_in) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT8, &s1211); td_cu8_in.Desc = &bd_cu8_in as *const _ as *const c_void;
+        let (bd_cu8_flt, mut td_cu8_flt) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT8, &s2211_f); td_cu8_flt.Desc = &bd_cu8_flt as *const _ as *const c_void;
+        let (bd_ci32_out, mut td_ci32_out) = tensor_typed(DML_TENSOR_DATA_TYPE_INT32, &s1211); td_ci32_out.Desc = &bd_ci32_out as *const _ as *const c_void;
+        let (bd_cf_s1, mut td_cf_s1) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1111); td_cf_s1.Desc = &bd_cf_s1 as *const _ as *const c_void;
+        let (bd_cf_s2, mut td_cf_s2) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1211); td_cf_s2.Desc = &bd_cf_s2 as *const _ as *const c_void;
+        write_bytes_buf(b0, &[10, 20]); // input [1, 2, 1, 1]
+        write_bytes_buf(b1, &[3, 4, 5, 6]); // filter [2, 2, 1, 1]
+        write_bytes_buf(b2, &[1, 4]); // filter zp [1, 2, 1, 1]: oc0=1, oc1=4
+        let st1 = [1u32, 1];
+        let ci = DML_CONVOLUTION_INTEGER_OPERATOR_DESC {
+            InputTensor: &td_cu8_in, InputZeroPointTensor: std::ptr::null(),
+            FilterTensor: &td_cu8_flt, FilterZeroPointTensor: &td_cu8_in,
+            OutputTensor: &td_ci32_out, DimensionCount: 2, _pad0: 0,
+            Strides: st1.as_ptr(), Dilations: dil1.as_ptr(), StartPadding: pad0.as_ptr(), EndPadding: pad0.as_ptr(),
+            GroupCount: 1, _pad1: 0,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_CONVOLUTION_INTEGER, _pad: 0, Desc: &ci as *const _ as *const c_void }, &[b0, std::ptr::null_mut(), b1, b2], &[2, 0, 4, 2], &[o0], &[8]);
+        // oc0: 10*(3-1) + 20*(4-1) = 80; oc1: 10*(5-4) + 20*(6-4) = 50
+        assert_eq!(read_i32_buf(o0, 2), vec![80, 50]);
+
+        write_f32_buf(b3, &[1.0]); // input & output scale
+        write_f32_buf(b4, &[0.5, 2.0]); // filter scale [1, 2, 1, 1]: oc0=0.5, oc1=2.0
+        let qlc = DML_QUANTIZED_LINEAR_CONVOLUTION_OPERATOR_DESC {
+            InputTensor: &td_cu8_in, InputScaleTensor: &td_cf_s1, InputZeroPointTensor: std::ptr::null(),
+            FilterTensor: &td_cu8_flt, FilterScaleTensor: &td_cf_s2, FilterZeroPointTensor: &td_cu8_in,
+            BiasTensor: std::ptr::null(), OutputScaleTensor: &td_cf_s1, OutputZeroPointTensor: std::ptr::null(),
+            OutputTensor: &td_cu8_in, DimensionCount: 2, _pad0: 0,
+            Strides: st1.as_ptr(), Dilations: dil1.as_ptr(), StartPadding: pad0.as_ptr(), EndPadding: pad0.as_ptr(),
+            GroupCount: 1, _pad1: 0,
+        };
+        dispatch_compiled(
+            dml_dev,
+            &DML_OPERATOR_DESC { Type: DML_OPERATOR_QUANTIZED_LINEAR_CONVOLUTION, _pad: 0, Desc: &qlc as *const _ as *const c_void },
+            &[b0, b3, std::ptr::null_mut(), b1, b4, b2, std::ptr::null_mut(), b3, std::ptr::null_mut()],
+            &[2, 4, 0, 4, 8, 2, 0, 4, 0],
+            &[o0],
+            &[2],
+        );
+        // oc0: 80 * 0.5 = 40; oc1: 50 * 2.0 = 100
+        assert_eq!(read_bytes_buf(o0, 2), vec![40, 100]);
+
+        // 3) DiagonalMatrix (Offset=0) and DiagonalMatrix1 half-open [begin, end) + inverted bounds
+        let s33 = [3u32, 3];
+        let (bd33, mut td33) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s33); td33.Desc = &bd33 as *const _ as *const c_void;
+        let dm0 = DML_DIAGONAL_MATRIX_OPERATOR_DESC { OutputTensor: &td33, Offset: 0, Value: 5.0 };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_DIAGONAL_MATRIX, _pad: 0, Desc: &dm0 as *const _ as *const c_void }, &[], &[], &[o0], &[36]);
+        assert_eq!(read_f32_buf(o0, 9), vec![5.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 5.0]);
+
+        let dm1_id = DML_DIAGONAL_MATRIX1_OPERATOR_DESC {
+            InputTensor: std::ptr::null(), OutputTensor: &td33,
+            ValueDataType: DML_TENSOR_DATA_TYPE_FLOAT32, _pad0: 0,
+            Value: DML_SCALAR_UNION::from_f32(1.0), DiagonalFillBegin: 0, DiagonalFillEnd: 1,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_DIAGONAL_MATRIX1, _pad: 0, Desc: &dm1_id as *const _ as *const c_void }, &[std::ptr::null_mut()], &[0], &[o0], &[36]);
+        assert_eq!(read_f32_buf(o0, 9), vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+
+        write_f32_buf(b0, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+        let dm1_empty = DML_DIAGONAL_MATRIX1_OPERATOR_DESC {
+            InputTensor: &td33, OutputTensor: &td33,
+            ValueDataType: DML_TENSOR_DATA_TYPE_FLOAT32, _pad0: 0,
+            Value: DML_SCALAR_UNION::from_f32(99.0), DiagonalFillBegin: 0, DiagonalFillEnd: 0,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_DIAGONAL_MATRIX1, _pad: 0, Desc: &dm1_empty as *const _ as *const c_void }, &[b0], &[36], &[o0], &[36]);
+        assert_eq!(read_f32_buf(o0, 9), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+
+        let dm1_inv = DML_DIAGONAL_MATRIX1_OPERATOR_DESC {
+            InputTensor: &td33, OutputTensor: &td33,
+            ValueDataType: DML_TENSOR_DATA_TYPE_FLOAT32, _pad0: 0,
+            Value: DML_SCALAR_UNION::from_f32(-1.0), DiagonalFillBegin: 1, DiagonalFillEnd: 0,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_DIAGONAL_MATRIX1, _pad: 0, Desc: &dm1_inv as *const _ as *const c_void }, &[b0], &[36], &[o0], &[36]);
+        assert_eq!(read_f32_buf(o0, 9), vec![1.0, -1.0, -1.0, -1.0, 5.0, -1.0, -1.0, -1.0, 9.0]);
+
+        // 4) MultiheadAttention 1D packed mask KEY_QUERY_SEQUENCE_LENGTH_START_END ([3 * B + 2])
+        let s_mha_q = [2u32, 2, 2]; // B=2, Sq=2, D=2
+        let s_mha_kv = [2u32, 3, 2]; // B=2, Sk=3, D=2
+        let s_mask8 = [8u32]; // 3 * 2 + 2 = 8
+        let (bd_mq, mut td_mq) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s_mha_q); td_mq.Desc = &bd_mq as *const _ as *const c_void;
+        let (bd_mkv, mut td_mkv) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s_mha_kv); td_mkv.Desc = &bd_mkv as *const _ as *const c_void;
+        let (bd_m8, mut td_m8) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT32, &s_mask8); td_m8.Desc = &bd_m8 as *const _ as *const c_void;
+        write_f32_buf(b0, &[1.0, 0.0, 1.0, 0.0,  1.0, 0.0, 1.0, 0.0]);
+        write_f32_buf(b1, &[1.0, 0.0, 1.0, 0.0, 1.0, 0.0,  1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+        write_f32_buf(b2, &[10.0, 0.0, 20.0, 0.0, 30.0, 0.0,  100.0, 0.0, 200.0, 0.0, 300.0, 0.0]);
+        // [keyLength=[1, 2], queryStart=[0, 2, 4], keyStart=[0, 1, 3]]
+        write_u32_buf(b3, &[1, 2, 0, 2, 4, 0, 1, 3]);
+        let mha_mask = DML_MULTIHEAD_ATTENTION_OPERATOR_DESC {
+            QueryTensor: &td_mq, KeyTensor: &td_mkv, ValueTensor: &td_mkv,
+            StackedQueryKeyTensor: std::ptr::null(), StackedKeyValueTensor: std::ptr::null(), StackedQueryKeyValueTensor: std::ptr::null(),
+            BiasTensor: std::ptr::null(), MaskTensor: &td_m8, RelativePositionBiasTensor: std::ptr::null(),
+            PastKeyTensor: std::ptr::null(), PastValueTensor: std::ptr::null(),
+            OutputTensor: &td_mq, OutputPresentKeyTensor: std::ptr::null(), OutputPresentValueTensor: std::ptr::null(),
+            Scale: 1.0, MaskFilterValue: -1e4, HeadCount: 1,
+            MaskType: DML_MULTIHEAD_ATTENTION_MASK_TYPE_KEY_QUERY_SEQUENCE_LENGTH_START_END,
+        };
+        let mut mha_ins = [std::ptr::null_mut(); 11];
+        mha_ins[0] = b0; mha_ins[1] = b1; mha_ins[2] = b2; mha_ins[7] = b3;
+        dispatch_compiled(
+            dml_dev,
+            &DML_OPERATOR_DESC { Type: DML_OPERATOR_MULTIHEAD_ATTENTION, _pad: 0, Desc: &mha_mask as *const _ as *const c_void },
+            &mha_ins,
+            &[32, 48, 48, 0, 0, 0, 0, 32, 0, 0, 0],
+            &[o0, std::ptr::null_mut(), std::ptr::null_mut()],
+            &[32, 0, 0],
+        );
+        let mha_out = read_f32_buf(o0, 8);
+        // Batch 0 attends only to key 0 -> 10.0; Batch 1 attends equally to keys 0,1 -> avg(100,200) = 150.0
+        assert!((mha_out[0] - 10.0).abs() < 1e-3 && (mha_out[2] - 10.0).abs() < 1e-3, "mha b0={mha_out:?}");
+        assert!((mha_out[4] - 150.0).abs() < 1e-3 && (mha_out[6] - 150.0).abs() < 1e-3, "mha b1={mha_out:?}");
+
+        // 5) AdamOptimizer with non-zero Epsilon: X -= lr * (sqrt(1-b2^t)/(1-b1^t)) * M / (sqrt(V) + eps)
+        let s1 = [1u32];
+        let (bd_f1, mut td_f1) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1); td_f1.Desc = &bd_f1 as *const _ as *const c_void;
+        let (bd_u1, mut td_u1) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT32, &s1); td_u1.Desc = &bd_u1 as *const _ as *const c_void;
+        write_f32_buf(b0, &[5.0]);
+        write_f32_buf(b1, &[0.0]);
+        write_f32_buf(b2, &[0.0]);
+        write_f32_buf(b3, &[2.0]);
+        write_u32_buf(b4, &[1]);
+        let adam_eps = DML_ADAM_OPTIMIZER_OPERATOR_DESC {
+            InputParametersTensor: &td_f1, InputFirstMomentTensor: &td_f1, InputSecondMomentTensor: &td_f1,
+            GradientTensor: &td_f1, TrainingStepTensor: &td_u1,
+            OutputParametersTensor: &td_f1, OutputFirstMomentTensor: &td_f1, OutputSecondMomentTensor: &td_f1,
+            LearningRate: 0.1, Beta1: 0.9, Beta2: 0.999, Epsilon: 0.01,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_ADAM_OPTIMIZER, _pad: 0, Desc: &adam_eps as *const _ as *const c_void }, &[b0, b1, b2, b3, b4], &[4, 4, 4, 4, 4], &[o0, o1, o2], &[4, 4, 4]);
+        let exp_alpha = (1.0f64 - 0.999f64).sqrt() / (1.0f64 - 0.9f64);
+        let exp_p = 5.0f64 - 0.1 * exp_alpha * 0.2 / (0.004f64.sqrt() + 0.01);
+        assert!((read_f32_buf(o0, 1)[0] as f64 - exp_p).abs() < 1e-5, "got={} expected={exp_p}", read_f32_buf(o0, 1)[0]);
+
+        // 6) Optional trailing output binding slots preserved in GetBindingProperties
+        let check_req_descs = |desc: &DML_OPERATOR_DESC, expected: u32| {
+            let mut op = std::ptr::null_mut();
+            assert_eq!(create_op(dml_dev, desc, &IID_IDMLOperator, &mut op), S_OK);
+            let mut compiled = std::ptr::null_mut();
+            assert_eq!(compile_op(dml_dev, op, 0, &IID_IDMLCompiledOperator, &mut compiled), S_OK);
+            let get_props: unsafe extern "win64" fn(*mut c_void, *mut DML_BINDING_PROPERTIES) -> *mut DML_BINDING_PROPERTIES = vslot(compiled, 8);
+            let mut props = DML_BINDING_PROPERTIES::default();
+            get_props(compiled, &mut props);
+            assert_eq!(props.RequiredDescriptorCount, expected, "op type={}", desc.Type);
+            com_release(compiled);
+            com_release(op);
+        };
+        let mp0 = DML_MAX_POOLING_OPERATOR_DESC {
+            InputTensor: &td_mp_in, OutputTensor: &td_mp_out, DimensionCount: 2, _pad0: 0,
+            Strides: st2.as_ptr(), WindowSize: st2.as_ptr(), StartPadding: pad0.as_ptr(), EndPadding: pad0.as_ptr(),
+        };
+        check_req_descs(&DML_OPERATOR_DESC { Type: DML_OPERATOR_MAX_POOLING, _pad: 0, Desc: &mp0 as *const _ as *const c_void }, 2);
+        let mp1_noidx = DML_MAX_POOLING1_OPERATOR_DESC { OutputIndicesTensor: std::ptr::null(), ..mp1 };
+        check_req_descs(&DML_OPERATOR_DESC { Type: DML_OPERATOR_MAX_POOLING1, _pad: 0, Desc: &mp1_noidx as *const _ as *const c_void }, 3);
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_MAX_POOLING1, _pad: 0, Desc: &mp1_noidx as *const _ as *const c_void }, &[b0], &[64], &[o0, std::ptr::null_mut()], &[16, 0]);
+        let mp2_noidx = DML_MAX_POOLING2_OPERATOR_DESC {
+            InputTensor: &td_mp_in, OutputTensor: &td_mp_out, OutputIndicesTensor: std::ptr::null(),
+            DimensionCount: 2, _pad0: 0, Strides: st2.as_ptr(), WindowSize: st2.as_ptr(),
+            StartPadding: pad0.as_ptr(), EndPadding: pad0.as_ptr(), Dilations: dil1.as_ptr(),
+        };
+        check_req_descs(&DML_OPERATOR_DESC { Type: DML_OPERATOR_MAX_POOLING2, _pad: 0, Desc: &mp2_noidx as *const _ as *const c_void }, 3);
+        let s6 = [6u32]; let s4 = [4u32];
+        let (bd_st, mut td_st) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT32, &s6); td_st.Desc = &bd_st as *const _ as *const c_void;
+        let (bd_u4, mut td_u4) = tensor_typed(DML_TENSOR_DATA_TYPE_UINT32, &s4); td_u4.Desc = &bd_u4 as *const _ as *const c_void;
+        let rng_nost = DML_RANDOM_GENERATOR_OPERATOR_DESC {
+            InputStateTensor: &td_st, OutputTensor: &td_u4, OutputStateTensor: std::ptr::null(),
+            Type: DML_RANDOM_GENERATOR_TYPE_PHILOX_4X32_10, _pad0: 0,
+        };
+        check_req_descs(&DML_OPERATOR_DESC { Type: DML_OPERATOR_RANDOM_GENERATOR, _pad: 0, Desc: &rng_nost as *const _ as *const c_void }, 3);
+        write_u32_buf(b5, &[0, 0, 0, 0, 1, 2]);
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_RANDOM_GENERATOR, _pad: 0, Desc: &rng_nost as *const _ as *const c_void }, &[b5], &[24], &[o0, std::ptr::null_mut()], &[16, 0]);
+
+        // 7) RoiAlignGrad MAX + NEAREST_NEIGHBOR picks nearest-neighbor winner (0,0)=10.0 over (1,1)=9.0
+        let s1122 = [1u32, 1, 2, 2]; let s14 = [1u32, 4];
+        let (bd_ra_x, mut td_ra_x) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1122); td_ra_x.Desc = &bd_ra_x as *const _ as *const c_void;
+        let (bd_ra_y, mut td_ra_y) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s1111); td_ra_y.Desc = &bd_ra_y as *const _ as *const c_void;
+        let (bd_roi, mut td_roi) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s14); td_roi.Desc = &bd_roi as *const _ as *const c_void;
+        write_f32_buf(b0, &[10.0, 0.0, 0.0, 9.0]);
+        write_f32_buf(b1, &[7.0]); // dy
+        write_f32_buf(b2, &[0.2, 0.2, 2.0, 2.0]);
+        write_u32_buf(b3, &[0]);
+        let rag = DML_ROI_ALIGN_GRAD_OPERATOR_DESC {
+            InputTensor: &td_ra_x, InputGradientTensor: &td_ra_y, ROITensor: &td_roi, BatchIndicesTensor: &td_u1,
+            OutputGradientTensor: &td_ra_x, OutputROIGradientTensor: std::ptr::null(),
+            ReductionFunction: DML_REDUCE_FUNCTION_MAX, InterpolationMode: DML_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            SpatialScaleX: 1.0, SpatialScaleY: 1.0, InputPixelOffset: -0.5, OutputPixelOffset: 0.5,
+            MinimumSamplesPerOutput: 2, MaximumSamplesPerOutput: 2, AlignRegionsToCorners: FALSE, _pad0: 0,
+        };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_ROI_ALIGN_GRAD, _pad: 0, Desc: &rag as *const _ as *const c_void }, &[b0, b1, b2, b3], &[16, 4, 16, 4], &[o0, std::ptr::null_mut()], &[16, 0]);
+        assert_eq!(read_f32_buf(o0, 4), vec![7.0, 0.0, 0.0, 0.0]);
+
+        // 8) Guest-input validation & stride overflow safety (returns E_INVALIDARG / never panics)
+        let mut bad_op = std::ptr::null_mut();
+        let zero2 = [0u32, 2];
+        let bad_mp_stride = DML_MAX_POOLING_OPERATOR_DESC { Strides: zero2.as_ptr(), ..mp0 };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_MAX_POOLING, _pad: 0, Desc: &bad_mp_stride as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_mp_rank = DML_MAX_POOLING_OPERATOR_DESC { OutputTensor: &td33, ..mp0 };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_MAX_POOLING, _pad: 0, Desc: &bad_mp_rank as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_ge = DML_GATHER_ELEMENTS_OPERATOR_DESC { InputTensor: &td33, IndicesTensor: &td_u4, OutputTensor: &td33, Axis: 0, _pad0: 0 };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_GATHER_ELEMENTS, _pad: 0, Desc: &bad_ge as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_rnn = DML_RNN_OPERATOR_DESC {
+            InputTensor: &td_ra_x, WeightTensor: &td33, RecurrenceTensor: &td33,
+            BiasTensor: std::ptr::null(), HiddenInitTensor: std::ptr::null(), SequenceLengthsTensor: std::ptr::null(),
+            OutputSequenceTensor: &td_ra_x, OutputSingleTensor: std::ptr::null(),
+            ActivationDescCount: 0, _pad0: 0, ActivationDescs: std::ptr::null(),
+            Direction: DML_RECURRENT_NETWORK_DIRECTION_FORWARD, _pad1: 0,
+        };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_RNN, _pad: 0, Desc: &bad_rnn as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_mha = DML_MULTIHEAD_ATTENTION_OPERATOR_DESC { QueryTensor: &td33, ..mha_mask };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_MULTIHEAD_ATTENTION, _pad: 0, Desc: &bad_mha as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+        let bad_rag = DML_ROI_ALIGN_GRAD_OPERATOR_DESC { InputGradientTensor: &td33, ..rag };
+        assert_eq!(create_op(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_ROI_ALIGN_GRAD, _pad: 0, Desc: &bad_rag as *const _ as *const c_void }, &IID_IDMLOperator, &mut bad_op), E_INVALIDARG);
+
+        // Overflowing guest Strides must never panic on multiply/add
+        let huge_strides = [u32::MAX, u32::MAX];
+        let (mut bd_ovf, mut td_ovf) = tensor_typed(DML_TENSOR_DATA_TYPE_FLOAT32, &s33);
+        bd_ovf.Strides = huge_strides.as_ptr();
+        td_ovf.Desc = &bd_ovf as *const _ as *const c_void;
+        let ovf_copy = DML_ELEMENT_WISE_UNARY_DESC { InputTensor: &td_ovf, OutputTensor: &td33, ScaleBias: std::ptr::null() };
+        dispatch_compiled(dml_dev, &DML_OPERATOR_DESC { Type: DML_OPERATOR_ELEMENT_WISE_IDENTITY, _pad: 0, Desc: &ovf_copy as *const _ as *const c_void }, &[b0], &[36], &[o0], &[36]);
+        // Direct 64-bit overflow checks on elem_index_coords and read_bits/write_bits
+        let ovf_desc = ops::TensorDesc {
+            data_type: DML_TENSOR_DATA_TYPE_FLOAT32,
+            flags: DML_TENSOR_FLAG_NONE,
+            sizes: vec![u32::MAX, u32::MAX],
+            strides: vec![u32::MAX, u32::MAX],
+            total_bytes: 16,
+        };
+        let max_c = [u32::MAX as usize - 1, u32::MAX as usize - 1];
+        assert_eq!(ovf_desc.elem_index_coords(&max_c), None);
+        let mut scratch = [0xAAu8; 16];
+        assert_eq!(ovf_desc.read_bits(&scratch, &max_c), 0);
+        ovf_desc.write_bits(&mut scratch, &max_c, 0x1234_5678);
+        assert_eq!(scratch, [0xAAu8; 16]);
+        // Element index fits in usize, but byte offset (eidx * 4) overflows usize
+        let mul_ovf_c = [u32::MAX as usize / 2, 0];
+        assert!(ovf_desc.elem_index_coords(&mul_ovf_c).is_some());
+        assert_eq!(ovf_desc.read_bits(&scratch, &mul_ovf_c), 0);
+        ovf_desc.write_bits(&mut scratch, &mul_ovf_c, 0x1234_5678);
+        assert_eq!(scratch, [0xAAu8; 16]);
+
+        for p in [b0, b1, b2, b3, b4, b5, o0, o1, o2, dml_dev, d3d_dev] {
             com_release(p);
         }
     }
