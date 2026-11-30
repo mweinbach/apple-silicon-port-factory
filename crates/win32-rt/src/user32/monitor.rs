@@ -334,38 +334,123 @@ pub unsafe extern "win64" fn EnumDisplayMonitors(hdc: usize, clip: *const RECT, 
     TRUE
 }
 
-/// `EnumDisplaySettingsW` (DEVMODEW, 220 bytes): the current mode only.
-pub unsafe extern "win64" fn EnumDisplaySettingsW(device: LPCWSTR, mode: u32, dm: *mut u8) -> BOOL {
-    const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
-    const ENUM_REGISTRY_SETTINGS: u32 = u32::MAX - 1;
-    if dm.is_null() {
-        return FALSE;
-    }
+const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
+const ENUM_REGISTRY_SETTINGS: u32 = u32::MAX - 1;
+
+const DM_POSITION: u32 = 0x0000_0020;
+const DM_DISPLAYORIENTATION: u32 = 0x0000_0080;
+const DM_BITSPERPEL: u32 = 0x0004_0000;
+const DM_PELSWIDTH: u32 = 0x0008_0000;
+const DM_PELSHEIGHT: u32 = 0x0010_0000;
+const DM_DISPLAYFLAGS: u32 = 0x0020_0000;
+const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+const DM_DISPLAYFIXEDOUTPUT: u32 = 0x2000_0000;
+
+const DISP_CHANGE_SUCCESSFUL: i32 = 0;
+const DISP_CHANGE_BADMODE: i32 = -2;
+const DISP_CHANGE_BADPARAM: i32 = -5;
+
+const CDS_TEST: u32 = 0x0000_0002;
+const CDS_NORESET: u32 = 0x1000_0000;
+
+fn resolve_display_device(device: Option<&str>) -> Option<(usize, Monitor)> {
     let ms = display::monitors();
-    let m = match crate::strings::from_wide_opt(device) {
+    match device {
         Some(n) => {
-            let idx = n.trim_start_matches("\\\\.\\DISPLAY").parse::<usize>().ok().and_then(|i| i.checked_sub(1));
-            match idx.and_then(|i| ms.get(i)) {
-                Some(m) => m.clone(),
-                None => return FALSE,
-            }
+            let idx = n
+                .trim_start_matches("\\\\.\\DISPLAY")
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| i.checked_sub(1))?;
+            ms.get(idx).cloned().map(|m| (idx, m))
         }
-        None => primary(),
-    };
-    if mode != ENUM_CURRENT_SETTINGS && mode != ENUM_REGISTRY_SETTINGS && mode != 0 {
+        None => {
+            let idx = ms.iter().position(|m| m.primary).unwrap_or(0);
+            ms.get(idx).cloned().map(|m| (idx, m))
+        }
+    }
+}
+
+fn devmode_hz(num: u32, den: u32) -> u32 {
+    if den == 1001 {
+        (num / den).max(1)
+    } else {
+        ((num as f64 / den.max(1) as f64).round().max(1.0)) as u32
+    }
+}
+
+unsafe fn enum_display_settings_impl(device: Option<&str>, mode: u32, dm: *mut u8, wide: bool) -> BOOL {
+    if dm.is_null() {
+        set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    std::ptr::write_bytes(dm, 0, 220);
-    *(dm.add(68) as *mut u16) = 220; // dmSize
-    // dmFields: BITSPERPEL | PELSWIDTH | PELSHEIGHT | DISPLAYFREQUENCY | POSITION
-    *(dm.add(72) as *mut u32) = 0x0004_0000 | 0x0008_0000 | 0x0010_0000 | 0x0040_0000 | 0x0000_0020;
-    *(dm.add(76) as *mut i32) = m.rect.left; // dmPosition.x
-    *(dm.add(80) as *mut i32) = m.rect.top;
-    *(dm.add(168) as *mut u32) = 32; // dmBitsPerPel
-    *(dm.add(172) as *mut u32) = m.rect.width() as u32;
-    *(dm.add(176) as *mut u32) = m.rect.height() as u32;
-    *(dm.add(184) as *mut u32) = m.refresh_hz;
+    let Some((idx, m)) = resolve_display_device(device) else {
+        return FALSE;
+    };
+    let is_current = mode == ENUM_CURRENT_SETTINGS || mode == ENUM_REGISTRY_SETTINGS;
+    let (w, h, hz) = if is_current {
+        let (rnum, rden) = m.refresh_rational();
+        (m.rect.width().max(1) as u32, m.rect.height().max(1) as u32, devmode_hz(rnum, rden))
+    } else {
+        let modes = m.effective_modes(crate::macos::single_surface_mode());
+        let Some(entry) = modes.get(mode as usize) else {
+            return FALSE;
+        };
+        (entry.width, entry.height, devmode_hz(entry.refresh_num, entry.refresh_den))
+    };
+
+    let dev_name = format!("\\\\.\\DISPLAY{}", idx + 1);
+    let mut fields = DM_BITSPERPEL
+        | DM_PELSWIDTH
+        | DM_PELSHEIGHT
+        | DM_DISPLAYFLAGS
+        | DM_DISPLAYFREQUENCY
+        | DM_DISPLAYORIENTATION
+        | DM_DISPLAYFIXEDOUTPUT;
+    if is_current {
+        fields |= DM_POSITION;
+    }
+
+    if wide {
+        // DEVMODEW (220 bytes)
+        std::ptr::write_bytes(dm, 0, 220);
+        crate::strings::write_wide_trunc(&dev_name, dm as *mut u16, 32);
+        std::ptr::write_unaligned(dm.add(64) as *mut u16, 0x0401); // dmSpecVersion
+        std::ptr::write_unaligned(dm.add(66) as *mut u16, 0x0401); // dmDriverVersion
+        std::ptr::write_unaligned(dm.add(68) as *mut u16, 220); // dmSize
+        std::ptr::write_unaligned(dm.add(72) as *mut u32, fields);
+        if is_current {
+            std::ptr::write_unaligned(dm.add(76) as *mut i32, m.rect.left);
+            std::ptr::write_unaligned(dm.add(80) as *mut i32, m.rect.top);
+        }
+        std::ptr::write_unaligned(dm.add(168) as *mut u32, 32); // dmBitsPerPel
+        std::ptr::write_unaligned(dm.add(172) as *mut u32, w); // dmPelsWidth
+        std::ptr::write_unaligned(dm.add(176) as *mut u32, h); // dmPelsHeight
+        std::ptr::write_unaligned(dm.add(184) as *mut u32, hz); // dmDisplayFrequency
+    } else {
+        // DEVMODEA (156 bytes)
+        std::ptr::write_bytes(dm, 0, 156);
+        crate::strings::write_ansi_trunc(&dev_name, dm, 32);
+        std::ptr::write_unaligned(dm.add(32) as *mut u16, 0x0401); // dmSpecVersion
+        std::ptr::write_unaligned(dm.add(34) as *mut u16, 0x0401); // dmDriverVersion
+        std::ptr::write_unaligned(dm.add(36) as *mut u16, 156); // dmSize
+        std::ptr::write_unaligned(dm.add(40) as *mut u32, fields);
+        if is_current {
+            std::ptr::write_unaligned(dm.add(44) as *mut i32, m.rect.left);
+            std::ptr::write_unaligned(dm.add(48) as *mut i32, m.rect.top);
+        }
+        std::ptr::write_unaligned(dm.add(104) as *mut u32, 32); // dmBitsPerPel
+        std::ptr::write_unaligned(dm.add(108) as *mut u32, w); // dmPelsWidth
+        std::ptr::write_unaligned(dm.add(112) as *mut u32, h); // dmPelsHeight
+        std::ptr::write_unaligned(dm.add(120) as *mut u32, hz); // dmDisplayFrequency
+    }
     TRUE
+}
+
+/// `EnumDisplaySettingsW` (DEVMODEW, 220 bytes): current mode and full real mode list.
+pub unsafe extern "win64" fn EnumDisplaySettingsW(device: LPCWSTR, mode: u32, dm: *mut u8) -> BOOL {
+    let dev = crate::strings::from_wide_opt(device);
+    enum_display_settings_impl(dev.as_deref(), mode, dm, true)
 }
 
 pub unsafe extern "win64" fn EnumDisplaySettingsExW(device: LPCWSTR, mode: u32, dm: *mut u8, _flags: u32) -> BOOL {
@@ -373,40 +458,8 @@ pub unsafe extern "win64" fn EnumDisplaySettingsExW(device: LPCWSTR, mode: u32, 
 }
 
 pub unsafe extern "win64" fn EnumDisplaySettingsA(device: LPCSTR, mode: u32, dm: *mut u8) -> BOOL {
-    const ENUM_CURRENT_SETTINGS: u32 = u32::MAX;
-    const ENUM_REGISTRY_SETTINGS: u32 = u32::MAX - 1;
-    if dm.is_null() {
-        return FALSE;
-    }
-    let ms = display::monitors();
-    let m = match crate::strings::from_ansi_opt(device) {
-        Some(n) => {
-            let idx = n.trim_start_matches("\\\\.\\DISPLAY").parse::<usize>().ok().and_then(|i| i.checked_sub(1));
-            match idx.and_then(|i| ms.get(i)) {
-                Some(m) => m.clone(),
-                None => return FALSE,
-            }
-        }
-        None => primary(),
-    };
-    if mode != ENUM_CURRENT_SETTINGS && mode != ENUM_REGISTRY_SETTINGS && mode != 0 {
-        return FALSE;
-    }
-    // DEVMODEA is 156 bytes (dmSize @ +36, dmFields @ +40, dmPosition @ +44,
-    // dmBitsPerPel @ +104, dmPelsWidth @ +108, dmPelsHeight @ +112, dmDisplayFrequency @ +120).
-    std::ptr::write_bytes(dm, 0, 156);
-    std::ptr::write_unaligned(dm.add(36) as *mut u16, 156);
-    std::ptr::write_unaligned(
-        dm.add(40) as *mut u32,
-        0x0004_0000 | 0x0008_0000 | 0x0010_0000 | 0x0040_0000 | 0x0000_0020,
-    );
-    std::ptr::write_unaligned(dm.add(44) as *mut i32, m.rect.left);
-    std::ptr::write_unaligned(dm.add(48) as *mut i32, m.rect.top);
-    std::ptr::write_unaligned(dm.add(104) as *mut u32, 32);
-    std::ptr::write_unaligned(dm.add(108) as *mut u32, m.rect.width() as u32);
-    std::ptr::write_unaligned(dm.add(112) as *mut u32, m.rect.height() as u32);
-    std::ptr::write_unaligned(dm.add(120) as *mut u32, m.refresh_hz);
-    TRUE
+    let dev = crate::strings::from_ansi_opt(device);
+    enum_display_settings_impl(dev.as_deref(), mode, dm, false)
 }
 
 pub unsafe extern "win64" fn EnumDisplaySettingsExA(device: LPCSTR, mode: u32, dm: *mut u8, _flags: u32) -> BOOL {
@@ -498,18 +551,132 @@ pub unsafe extern "win64" fn EnumDisplayDevicesA(
     TRUE
 }
 
-pub unsafe extern "win64" fn ChangeDisplaySettingsW(_dm: *const u8, _flags: u32) -> i32 {
-    0 // DISP_CHANGE_SUCCESSFUL
+unsafe fn change_display_settings_impl(
+    device: Option<&str>,
+    dm: *const u8,
+    hwnd: HWND,
+    flags: u32,
+    wide: bool,
+) -> i32 {
+    // Microsoft Learn: `hwnd` is reserved and must be NULL.
+    if !hwnd.is_null() {
+        return DISP_CHANGE_BADPARAM;
+    }
+    let Some((_, m)) = resolve_display_device(device) else {
+        return DISP_CHANGE_BADPARAM;
+    };
+    let native_w = m.rect.width().max(1) as u32;
+    let native_h = m.rect.height().max(1) as u32;
+
+    if dm.is_null() {
+        // Restore default desktop settings (macOS physical display mode is never altered).
+        if flags & (CDS_TEST | CDS_NORESET) == 0 {
+            window::broadcast_display_change(32, native_w as i32, native_h as i32);
+        }
+        return DISP_CHANGE_SUCCESSFUL;
+    }
+
+    let (off_size, off_fields, off_bpp, off_w, off_h, off_hz) = if wide {
+        (68usize, 72usize, 168usize, 172usize, 176usize, 184usize)
+    } else {
+        (36usize, 40usize, 104usize, 108usize, 112usize, 120usize)
+    };
+    let dm_size = std::ptr::read_unaligned(dm.add(off_size) as *const u16) as usize;
+    if dm_size < off_fields + 4 {
+        return DISP_CHANGE_BADMODE;
+    }
+    let fields = std::ptr::read_unaligned(dm.add(off_fields) as *const u32);
+
+    let bpp = if fields & DM_BITSPERPEL != 0 && dm_size >= off_bpp + 4 {
+        std::ptr::read_unaligned(dm.add(off_bpp) as *const u32)
+    } else {
+        32
+    };
+    if bpp != 0 && bpp != 32 && bpp != 16 {
+        return DISP_CHANGE_BADMODE;
+    }
+
+    let req_w = if fields & DM_PELSWIDTH != 0 && dm_size >= off_w + 4 {
+        let v = std::ptr::read_unaligned(dm.add(off_w) as *const u32);
+        if v == 0 {
+            return DISP_CHANGE_BADMODE;
+        }
+        Some(v)
+    } else {
+        None
+    };
+    let req_h = if fields & DM_PELSHEIGHT != 0 && dm_size >= off_h + 4 {
+        let v = std::ptr::read_unaligned(dm.add(off_h) as *const u32);
+        if v == 0 {
+            return DISP_CHANGE_BADMODE;
+        }
+        Some(v)
+    } else {
+        None
+    };
+    let req_hz = if fields & DM_DISPLAYFREQUENCY != 0 && dm_size >= off_hz + 4 {
+        let v = std::ptr::read_unaligned(dm.add(off_hz) as *const u32);
+        if v <= 1 { None } else { Some(v) }
+    } else {
+        None
+    };
+
+    let target_w = req_w.unwrap_or(native_w);
+    let target_h = req_h.unwrap_or(native_h);
+    let modes = m.effective_modes(crate::macos::single_surface_mode());
+    let supported = modes.iter().any(|entry| {
+        if entry.width != target_w || entry.height != target_h {
+            return false;
+        }
+        match req_hz {
+            Some(hz) => {
+                let dm_hz = devmode_hz(entry.refresh_num, entry.refresh_den);
+                let rounded = entry.refresh_hz_rounded();
+                (dm_hz as i32 - hz as i32).abs() <= 1 || (rounded as i32 - hz as i32).abs() <= 1
+            }
+            None => true,
+        }
+    });
+    if !supported {
+        return DISP_CHANGE_BADMODE;
+    }
+
+    // Never change the physical macOS display mode; report success and deliver
+    // `WM_DISPLAYCHANGE` for non-test changes so apps update their layout cleanly.
+    if flags & (CDS_TEST | CDS_NORESET) == 0 {
+        window::broadcast_display_change(if bpp == 0 { 32 } else { bpp }, target_w as i32, target_h as i32);
+    }
+    DISP_CHANGE_SUCCESSFUL
+}
+
+pub unsafe extern "win64" fn ChangeDisplaySettingsW(dm: *const u8, flags: u32) -> i32 {
+    change_display_settings_impl(None, dm, std::ptr::null_mut(), flags, true)
 }
 
 pub unsafe extern "win64" fn ChangeDisplaySettingsExW(
-    _device: LPCWSTR,
-    _dm: *const u8,
-    _hwnd: HWND,
-    _flags: u32,
+    device: LPCWSTR,
+    dm: *const u8,
+    hwnd: HWND,
+    flags: u32,
     _lparam: *mut std::ffi::c_void,
 ) -> i32 {
-    0 // DISP_CHANGE_SUCCESSFUL
+    let dev = crate::strings::from_wide_opt(device);
+    change_display_settings_impl(dev.as_deref(), dm, hwnd, flags, true)
+}
+
+pub unsafe extern "win64" fn ChangeDisplaySettingsA(dm: *const u8, flags: u32) -> i32 {
+    change_display_settings_impl(None, dm, std::ptr::null_mut(), flags, false)
+}
+
+pub unsafe extern "win64" fn ChangeDisplaySettingsExA(
+    device: LPCSTR,
+    dm: *const u8,
+    hwnd: HWND,
+    flags: u32,
+    _lparam: *mut std::ffi::c_void,
+) -> i32 {
+    let dev = crate::strings::from_ansi_opt(device);
+    change_display_settings_impl(dev.as_deref(), dm, hwnd, flags, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -588,7 +755,8 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
 
     for (i, mon) in monitors.iter().enumerate() {
         let idx = i as u32;
-        let hz = mon.refresh_hz.max(60);
+        let (rnum, rden) = mon.refresh_rational();
+        let hz = mon.refresh_hz.max(1);
         let w = mon.rect.width().max(1) as u32;
         let h = mon.rect.height().max(1) as u32;
         let src_mode_idx = idx * 2;
@@ -610,8 +778,8 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
         (pi.add(36) as *mut u32).write_unaligned(10); // DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
         (pi.add(40) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_ROTATION_IDENTITY
         (pi.add(44) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_SCALING_IDENTITY
-        (pi.add(48) as *mut u32).write_unaligned(hz); // refreshRate.Numerator
-        (pi.add(52) as *mut u32).write_unaligned(1); // refreshRate.Denominator
+        (pi.add(48) as *mut u32).write_unaligned(rnum); // refreshRate.Numerator
+        (pi.add(52) as *mut u32).write_unaligned(rden); // refreshRate.Denominator
         (pi.add(56) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE
         (pi.add(60) as *mut u32).write_unaligned(1); // targetAvailable = TRUE
         (pi.add(64) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_TARGET_IN_USE
@@ -639,8 +807,8 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
         (tm.add(16) as *mut u64).write_unaligned((w as u64) * (h as u64) * (hz as u64)); // pixelRate
         (tm.add(24) as *mut u32).write_unaligned(h.saturating_mul(hz)); // hSyncFreq.Numerator
         (tm.add(28) as *mut u32).write_unaligned(1);
-        (tm.add(32) as *mut u32).write_unaligned(hz); // vSyncFreq.Numerator
-        (tm.add(36) as *mut u32).write_unaligned(1);
+        (tm.add(32) as *mut u32).write_unaligned(rnum); // vSyncFreq.Numerator
+        (tm.add(36) as *mut u32).write_unaligned(rden); // vSyncFreq.Denominator
         (tm.add(40) as *mut u32).write_unaligned(w); // activeSize.cx
         (tm.add(44) as *mut u32).write_unaligned(h); // activeSize.cy
         (tm.add(48) as *mut u32).write_unaligned(w); // totalSize.cx
@@ -697,8 +865,9 @@ pub unsafe extern "win64" fn DisplayConfigGetDeviceInfo(pkt: *mut u8) -> i32 {
             if sz < 80 {
                 return e::INSUFFICIENT_BUFFER as i32;
             }
-            let (w, h, hz) = mon.map_or((1920, 1080, 60), |m| {
-                (m.rect.width().max(1) as u32, m.rect.height().max(1) as u32, m.refresh_hz.max(60))
+            let (w, h, hz, rnum, rden) = mon.map_or((1920, 1080, 60, 60, 1), |m| {
+                let (rn, rd) = m.refresh_rational();
+                (m.rect.width().max(1) as u32, m.rect.height().max(1) as u32, m.refresh_hz.max(1), rn, rd)
             });
             (pkt.add(20) as *mut u32).write_unaligned(w);
             (pkt.add(24) as *mut u32).write_unaligned(h);
@@ -707,8 +876,8 @@ pub unsafe extern "win64" fn DisplayConfigGetDeviceInfo(pkt: *mut u8) -> i32 {
             (pkt.add(32) as *mut u64).write_unaligned((w as u64) * (h as u64) * (hz as u64));
             (pkt.add(40) as *mut u32).write_unaligned(h.saturating_mul(hz));
             (pkt.add(44) as *mut u32).write_unaligned(1);
-            (pkt.add(48) as *mut u32).write_unaligned(hz);
-            (pkt.add(52) as *mut u32).write_unaligned(1);
+            (pkt.add(48) as *mut u32).write_unaligned(rnum);
+            (pkt.add(52) as *mut u32).write_unaligned(rden);
             (pkt.add(56) as *mut u32).write_unaligned(w);
             (pkt.add(60) as *mut u32).write_unaligned(h);
             (pkt.add(64) as *mut u32).write_unaligned(w);
@@ -1197,6 +1366,147 @@ mod tests {
             let pt_near_right = ((1200i32 as u32 as u64) << 32) | (2500i32 as u32 as u64);
             assert_eq!(MonitorFromPoint(pt_near_right, MONITOR_DEFAULTTONEAREST), h_right);
             assert_eq!(MonitorFromPoint(pt_near_right, 0), 0);
+        });
+    }
+
+    #[test]
+    fn enum_and_change_display_settings_support_ultrawide_modes_and_displaychange() {
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let d = display::build_displays_with_modes(
+            &[display::ScreenDesc {
+                id: 977,
+                frame_pt: (0.0, 0.0, 3440.0, 1440.0),
+                visible_pt: (0.0, 0.0, 3440.0, 1400.0),
+                backing_scale: 1.0,
+                refresh_hz: 175,
+                name: "UW Test".into(),
+            }],
+            &[display::ScreenModes {
+                refresh_rational: Some((175, 1)),
+                native_modes: vec![
+                    display::DisplayMode { width: 2560, height: 1080, refresh_num: 175, refresh_den: 1 },
+                    display::DisplayMode { width: 3440, height: 1440, refresh_num: 60_000, refresh_den: 1001 },
+                    display::DisplayMode { width: 3440, height: 1440, refresh_num: 60, refresh_den: 1 },
+                    display::DisplayMode { width: 3440, height: 1440, refresh_num: 175, refresh_den: 1 },
+                ],
+            }],
+            28.0,
+            true,
+        );
+
+        static DISP_CHANGES: Mutex<Vec<(usize, u32, u32)>> = Mutex::new(Vec::new());
+        unsafe extern "win64" fn disp_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg == wm::DISPLAYCHANGE {
+                let w = (lp as u32) & 0xFFFF;
+                let hh = ((lp as u32) >> 16) & 0xFFFF;
+                DISP_CHANGES.lock().unwrap().push((wp, w, hh));
+            }
+            super::defproc::DefWindowProcW(h, msg, wp, lp)
+        }
+
+        display::with_test_displays(d, || {
+            crate::macos::with_single_surface_mode(false, || {
+                std::thread::spawn(|| unsafe {
+                    DISP_CHANGES.lock().unwrap().clear();
+                    let cls = crate::strings::to_wide_z("EnumChangeDispSettingsCls");
+                    let wc = super::class::WNDCLASSEX {
+                        cb_size: std::mem::size_of::<super::class::WNDCLASSEX>() as u32,
+                        style: 0,
+                        wndproc: super::register_typed_host_wndproc(disp_proc),
+                        cls_extra: 0,
+                        wnd_extra: 0,
+                        instance: 0,
+                        icon: 0,
+                        cursor: 0,
+                        background: 0,
+                        menu_name: 0,
+                        class_name: cls.as_ptr() as usize,
+                        icon_sm: 0,
+                    };
+                    let _ = super::class::RegisterClassExW(&wc);
+                    let hwnd = window::CreateWindowExW(
+                        0, cls.as_ptr(), std::ptr::null(), ws::POPUP,
+                        0, 0, 1280, 720, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(),
+                    );
+                    assert!(!hwnd.is_null());
+
+                    // ENUM_CURRENT_SETTINGS reports native 3440x1440 @ 175 Hz (both W and A).
+                    let mut dmw = [0u8; 220];
+                    assert_eq!(EnumDisplaySettingsW(std::ptr::null(), ENUM_CURRENT_SETTINGS, dmw.as_mut_ptr()), TRUE);
+                    assert_eq!(std::ptr::read_unaligned(dmw.as_ptr().add(172) as *const u32), 3440);
+                    assert_eq!(std::ptr::read_unaligned(dmw.as_ptr().add(176) as *const u32), 1440);
+                    assert_eq!(std::ptr::read_unaligned(dmw.as_ptr().add(184) as *const u32), 175);
+
+                    let mut dma = [0u8; 156];
+                    assert_eq!(EnumDisplaySettingsA(std::ptr::null(), ENUM_CURRENT_SETTINGS, dma.as_mut_ptr()), TRUE);
+                    assert_eq!(std::ptr::read_unaligned(dma.as_ptr().add(108) as *const u32), 3440);
+                    assert_eq!(std::ptr::read_unaligned(dma.as_ptr().add(112) as *const u32), 1440);
+                    assert_eq!(std::ptr::read_unaligned(dma.as_ptr().add(120) as *const u32), 175);
+
+                    // Indexed enumeration yields multiple real modes (including 59 Hz for 59.94, 60 Hz, 175 Hz, and 2560x1080).
+                    let mut seen = Vec::new();
+                    let mut idx = 0u32;
+                    while EnumDisplaySettingsExW(std::ptr::null(), idx, dmw.as_mut_ptr(), 0) == TRUE {
+                        let w = std::ptr::read_unaligned(dmw.as_ptr().add(172) as *const u32);
+                        let h = std::ptr::read_unaligned(dmw.as_ptr().add(176) as *const u32);
+                        let hz = std::ptr::read_unaligned(dmw.as_ptr().add(184) as *const u32);
+                        seen.push((w, h, hz));
+                        idx += 1;
+                    }
+                    assert_eq!(seen.len(), 4);
+                    assert!(seen.contains(&(3440, 1440, 175)));
+                    assert!(seen.contains(&(3440, 1440, 59)));
+                    assert!(seen.contains(&(3440, 1440, 60)));
+                    assert!(seen.contains(&(2560, 1080, 175)));
+                    assert!(!seen.iter().any(|&(w, h, _)| (w, h) == (1600, 900)));
+                    assert!(!seen.iter().any(|&(_, _, hz)| hz == 240));
+
+                    // ChangeDisplaySettingsEx validates hwnd, device name, and mode.
+                    assert_eq!(
+                        ChangeDisplaySettingsExW(std::ptr::null(), std::ptr::null(), hwnd, 0, std::ptr::null_mut()),
+                        DISP_CHANGE_BADPARAM
+                    );
+                    let bad_dev = crate::strings::to_wide_z("\\\\.\\DISPLAY99");
+                    assert_eq!(
+                        ChangeDisplaySettingsExW(bad_dev.as_ptr(), std::ptr::null(), std::ptr::null_mut(), 0, std::ptr::null_mut()),
+                        DISP_CHANGE_BADPARAM
+                    );
+
+                    // Unsupported resolution -> DISP_CHANGE_BADMODE.
+                    let mut bad_dm = [0u8; 220];
+                    std::ptr::write_unaligned(bad_dm.as_mut_ptr().add(68) as *mut u16, 220);
+                    std::ptr::write_unaligned(bad_dm.as_mut_ptr().add(72) as *mut u32, DM_PELSWIDTH | DM_PELSHEIGHT);
+                    std::ptr::write_unaligned(bad_dm.as_mut_ptr().add(172) as *mut u32, 9999);
+                    std::ptr::write_unaligned(bad_dm.as_mut_ptr().add(176) as *mut u32, 9999);
+                    assert_eq!(ChangeDisplaySettingsW(bad_dm.as_ptr(), 0), DISP_CHANGE_BADMODE);
+
+                    // Supported 2560x1080 @ 175 Hz with CDS_TEST succeeds WITHOUT broadcasting WM_DISPLAYCHANGE.
+                    let mut ok_dm = [0u8; 156];
+                    std::ptr::write_unaligned(ok_dm.as_mut_ptr().add(36) as *mut u16, 156);
+                    std::ptr::write_unaligned(
+                        ok_dm.as_mut_ptr().add(40) as *mut u32,
+                        DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+                    );
+                    std::ptr::write_unaligned(ok_dm.as_mut_ptr().add(104) as *mut u32, 32);
+                    std::ptr::write_unaligned(ok_dm.as_mut_ptr().add(108) as *mut u32, 2560);
+                    std::ptr::write_unaligned(ok_dm.as_mut_ptr().add(112) as *mut u32, 1080);
+                    std::ptr::write_unaligned(ok_dm.as_mut_ptr().add(120) as *mut u32, 175);
+                    assert_eq!(ChangeDisplaySettingsA(ok_dm.as_ptr(), CDS_TEST), DISP_CHANGE_SUCCESSFUL);
+                    assert!(DISP_CHANGES.lock().unwrap().is_empty());
+
+                    // Applying without CDS_TEST broadcasts WM_DISPLAYCHANGE(32, 2560, 1080).
+                    assert_eq!(ChangeDisplaySettingsExA(std::ptr::null(), ok_dm.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut()), DISP_CHANGE_SUCCESSFUL);
+                    assert_eq!(*DISP_CHANGES.lock().unwrap(), vec![(32, 2560, 1080)]);
+
+                    // NULL reset broadcasts native 3440x1440.
+                    assert_eq!(ChangeDisplaySettingsW(std::ptr::null(), 0), DISP_CHANGE_SUCCESSFUL);
+                    assert_eq!(*DISP_CHANGES.lock().unwrap(), vec![(32, 2560, 1080), (32, 3440, 1440)]);
+
+                    let _ = window::DestroyWindow(hwnd);
+                })
+                .join()
+                .unwrap();
+            });
         });
     }
 }

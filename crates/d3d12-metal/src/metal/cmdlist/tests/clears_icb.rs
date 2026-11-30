@@ -3194,3 +3194,775 @@ fn g48_d_queue_start_stage_exact_draw0_render_split_with_sticky_frag_buf() {
     assert_eq!(px_on, px_off);
     assert_eq!(px_on, 0xff00_ff00);
 }
+
+fn layered_msl_pipeline(additive: bool, num_rtvs: usize) -> Arc<GraphicsPipeline> {
+    use crate::metal::pipeline::ComputeAccess;
+    use crate::state::{BlendDesc, RasterState};
+    use dxil_metal::root_signature::{RootSignature, RootSignatureDesc, RootSignatureVersion};
+    use dxil_metal::CompiledShader;
+    use objc2_foundation::NSString;
+    let d = crate::metal::device().unwrap();
+    let msl = if num_rtvs == 2 {
+        r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VsOut {
+            float4 pos [[position]];
+            uint layer [[render_target_array_index]];
+            float4 color;
+        };
+        struct FsOut {
+            float4 c0 [[color(0)]];
+            float4 c1 [[color(1)]];
+        };
+        vertex VsOut layered_vs(uint vid [[vertex_id]], uint iid [[instance_id]]) {
+            float2 uv = float2((vid << 1) & 2, vid & 2);
+            VsOut o;
+            o.pos = float4(uv * 2.0 - 1.0, 0.5, 1.0);
+            o.layer = iid;
+            o.color = float4(float((iid + 1) * 16) / 255.0, float((iid + 1) * 24) / 255.0, 32.0 / 255.0, 1.0);
+            return o;
+        }
+        fragment FsOut layered_fs(VsOut in [[stage_in]]) {
+            FsOut o;
+            o.c0 = in.color;
+            o.c1 = float4(0.0, 1.0, 0.0, 1.0);
+            return o;
+        }
+    "#
+    } else {
+        r#"
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VsOut {
+            float4 pos [[position]];
+            uint layer [[render_target_array_index]];
+            float4 color;
+        };
+        vertex VsOut layered_vs(uint vid [[vertex_id]], uint iid [[instance_id]]) {
+            float2 uv = float2((vid << 1) & 2, vid & 2);
+            VsOut o;
+            o.pos = float4(uv * 2.0 - 1.0, 0.5, 1.0);
+            o.layer = iid;
+            // Encode (iid + 1) cleanly in R (step 16/255) and G (step 24/255).
+            o.color = float4(float((iid + 1) * 16) / 255.0, float((iid + 1) * 24) / 255.0, 32.0 / 255.0, 1.0);
+            return o;
+        }
+        fragment float4 layered_fs(VsOut in [[stage_in]]) {
+            return in.color;
+        }
+    "#
+    };
+    let lib = d
+        .dev
+        .newLibraryWithSource_options_error(&NSString::from_str(msl), None)
+        .expect("compile layered MSL test library");
+    let desc = MTL4RenderPipelineDescriptor::new();
+    desc.setVertexFunctionDescriptor(Some(&crate::metal::pipeline::function_descriptor(
+        &lib,
+        "layered_vs",
+    )));
+    desc.setFragmentFunctionDescriptor(Some(&crate::metal::pipeline::function_descriptor(
+        &lib,
+        "layered_fs",
+    )));
+    unsafe { desc.setRasterSampleCount(1) };
+    desc.setInputPrimitiveTopology(MTLPrimitiveTopologyClass::Triangle);
+    for slot in 0..num_rtvs {
+        let ca = unsafe { desc.colorAttachments().objectAtIndexedSubscript(slot) };
+        ca.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        if additive && slot == 0 {
+            ca.setBlendingState(MTL4BlendState::Enabled);
+            ca.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            ca.setDestinationRGBBlendFactor(MTLBlendFactor::One);
+            ca.setRgbBlendOperation(MTLBlendOperation::Add);
+            ca.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            ca.setDestinationAlphaBlendFactor(MTLBlendFactor::Zero);
+            ca.setAlphaBlendOperation(MTLBlendOperation::Add);
+        }
+    }
+    let mtl_pso = crate::metal::pipeline::pso_cache()
+        .unwrap()
+        .render_pipeline(None, &desc)
+        .expect("compile layered MTL4RenderPipelineState");
+    let rs = RootSignature::new(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: Vec::new(),
+        static_samplers: Vec::new(),
+        flags: 0,
+    })
+    .unwrap();
+    let mk_refl = |stage, name: &str| dxil_metal::ShaderReflection {
+        stage,
+        function_name: name.into(),
+        resources: Vec::new(),
+        needs_function_constants: false,
+        function_constants: Vec::new(),
+        info: dxil_metal::StageInfo::None,
+        json: String::new(),
+    };
+    let vs = Arc::new(CompiledShader {
+        metallib: Vec::new(),
+        function_name: "layered_vs".into(),
+        stage: dxil_metal::ShaderStage::Vertex,
+        reflection: mk_refl(dxil_metal::ShaderStage::Vertex, "layered_vs"),
+        key: 0,
+    });
+    let ps = Arc::new(CompiledShader {
+        metallib: Vec::new(),
+        function_name: "layered_fs".into(),
+        stage: dxil_metal::ShaderStage::Fragment,
+        reflection: mk_refl(dxil_metal::ShaderStage::Fragment, "layered_fs"),
+        key: 0,
+    });
+    let dss = d
+        .dev
+        .newDepthStencilStateWithDescriptor(&MTLDepthStencilDescriptor::new())
+        .unwrap();
+    Arc::new(GraphicsPipeline {
+        uid: crate::metal::pipeline::next_pso_uid(),
+        pso: mtl_pso,
+        rs,
+        raster: RasterState { cull: MTLCullMode::None, ..RasterState::default() },
+        blend: crate::state::blend_state(&BlendDesc::default()),
+        depth_stencil: dss,
+        depth_bounds: false,
+        needs_draw_params: false,
+        topology_type: 3,
+        strip_cut: 0,
+        rtv_formats: vec![RGBA8_UNORM; num_rtvs],
+        dsv_format: 0,
+        sample_count: 1,
+        vertex_slots: 0,
+        vs,
+        ps: Some(ps),
+        gs_emu: None,
+        tess_emu: None,
+        pre_raster_reads: 0,
+        vs_reads_cbv_or_ia: false,
+        vs_writes_uav: false,
+        ps_writes_uav: false,
+        ps_read_classes: 0,
+        ps_srv_uav_classes: 0,
+        writes_uav: false,
+        uses_uav: false,
+        sm66_pre_raster_reads: 0,
+        sm66_vs_reads_cbv_or_ia: false,
+        sm66_writes_uav: false,
+        sm66_narrowed: false,
+        vs_access: ComputeAccess {
+            uav_slots: Some(Vec::new()),
+            read_slots: Some(Vec::new()),
+            bounded_read_slots: Vec::new(),
+            unbounded_srv_classes: 0,
+            uav_classes: 0,
+            read_classes: 0,
+            uav_srv_classes: 0,
+            heap_indexed_or_unknown: false,
+            touches_textures: false,
+            msc_refined: false,
+            msc_exact_classes: 0,
+        },
+        ps_access: None,
+        vs_hk_profile: Default::default(),
+        ps_hk_profile: Default::default(),
+        vs_plans: Default::default(),
+        ps_plans: None,
+        icb_desc: None,
+        icb_pso: std::sync::OnceLock::new(),
+    })
+}
+
+/// Regression test for layered RTV `SV_RenderTargetArrayIndex` slice routing and
+/// deferred multi-slice clear folding: drawing N instances to an N-slice
+/// `Texture2DArray` RTV with `[[render_target_array_index]]` must configure
+/// `MTL4RenderPassDescriptor::setRenderTargetArrayLength(N)` so each slice
+/// receives its own draws (rather than collapsing additively onto slice 0), and
+/// must fold/consume all deferred per-slice pending clears so slices 1..N-1 are
+/// not overwritten at the following barrier.
+#[test]
+fn layered_rtv_render_target_array_index_and_deferred_clear_fold() {
+    if crate::metal::device().is_none() {
+        return;
+    }
+    const SLICES: u32 = 8;
+    let desc = ResourceDesc {
+        Dimension: dim::TEXTURE2D,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: SLICES as u16,
+        MipLevels: 1,
+        Format: RGBA8_UNORM,
+        SampleCount: 1,
+        // Intentionally no ALLOW_UNORDERED_ACCESS (exercises RTV-only texture arrays).
+        Flags: resource_flags::ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let rt = Resource::new_committed(
+        &desc,
+        &test_heap(heap_type::DEFAULT),
+        MTLTextureUsage::empty(),
+        "layered_rtv_arr",
+    )
+    .unwrap();
+    rt.register_ptr();
+    let rt_id = &rt as *const Resource as usize;
+    let rtv_all = TargetView::rtv(&rt, None).unwrap();
+    assert_eq!(rtv_all.first_slice, 0);
+    assert_eq!(rtv_all.slices, SLICES);
+
+    let rbs: Vec<Resource> = (0..SLICES)
+        .map(|_| {
+            let b = test_buffer(1024, heap_type::READBACK, 0);
+            b.register_ptr();
+            b
+        })
+        .collect();
+    let pso = layered_msl_pipeline(true, 1);
+    let q = Queue::new(ListType::Direct, "layered_rtv queue").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let _guard = gpu_stats_lock();
+
+    for fold_v2 in [false, true] {
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        l.opts.opt_clear_pass_fold_v2 = fold_v2;
+        l.begin(&alloc).unwrap();
+        unsafe {
+            l.clear_rtv(&rtv_all, [0.0, 0.0, 0.0, 1.0], &[]).unwrap();
+        }
+        if fold_v2 {
+            assert_eq!(
+                l.clears.pending_clears.len(),
+                SLICES as usize,
+                "fold_v2 should defer all {SLICES} slice clears before layered draw"
+            );
+        }
+        l.gfx.topology = 4;
+        l.set_graphics_pipeline(pso.clone());
+        l.set_viewports(vec![MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: 4.0,
+            height: 4.0,
+            znear: 0.0,
+            zfar: 1.0,
+        }]);
+        l.set_render_targets(vec![rtv_all], None);
+        l.draw(3, SLICES, 0, 0).unwrap();
+        assert!(
+            l.clears.pending_clears.is_empty(),
+            "layered draw (fold_v2={fold_v2}) must consume all deferred slice clears so none wipe slices 1..N-1 later"
+        );
+        l.barrier_list_with(
+            &[Barrier::Transition(rt_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE)],
+            true,
+            false,
+        );
+        let fp = PlacedFootprint {
+            offset: 0,
+            format: RGBA8_UNORM,
+            width: 4,
+            height: 4,
+            depth: 1,
+            row_pitch: 256,
+            _pad: 0,
+        };
+        for s in 0..SLICES {
+            l.copy_texture_region(
+                CopyLoc::Footprint(&rbs[s as usize], fp),
+                [0, 0, 0],
+                CopyLoc::Subresource(&rt, s),
+                None,
+            )
+            .unwrap();
+        }
+        l.close().unwrap();
+        q.submit(&[&l.cb]);
+        q.wait_idle();
+        alloc.reset();
+
+        for s in 0..SLICES {
+            let px = buf_words(&rbs[s as usize], 1)[0];
+            let r = px & 0xff;
+            let g = (px >> 8) & 0xff;
+            let b = (px >> 16) & 0xff;
+            let a = (px >> 24) & 0xff;
+            let exp_r = (s + 1) * 16;
+            let exp_g = (s + 1) * 24;
+            assert_eq!(
+                (r, g, b, a),
+                (exp_r, exp_g, 32, 255),
+                "fold_v2={fold_v2} slice {s}: expected ({exp_r},{exp_g},32,255), got ({r},{g},{b},{a})"
+            );
+        }
+    }
+}
+
+/// Regression test for non-zero `FirstArraySlice` layered RTVs, partial pending
+/// clear conflicts (must flush before layered draw rather than fold or overwrite
+/// afterward), and slice-offset multi-slice `clear_rtv` / `clear_dsv`.
+#[test]
+fn layered_rtv_nonzero_first_slice_and_partial_clear_conflict() {
+    if crate::metal::device().is_none() {
+        return;
+    }
+    const SLICES: u32 = 8;
+    let desc = ResourceDesc {
+        Dimension: dim::TEXTURE2D,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: SLICES as u16,
+        MipLevels: 1,
+        Format: RGBA8_UNORM,
+        SampleCount: 1,
+        Flags: resource_flags::ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let rt = Resource::new_committed(
+        &desc,
+        &test_heap(heap_type::DEFAULT),
+        MTLTextureUsage::empty(),
+        "layered_rtv_offset",
+    )
+    .unwrap();
+    rt.register_ptr();
+    let rt_id = &rt as *const Resource as usize;
+
+    const D32_FLOAT: u32 = 40;
+    const R32_FLOAT: u32 = 41;
+    let dsv_desc = ResourceDesc {
+        Dimension: dim::TEXTURE2D,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: SLICES as u16,
+        MipLevels: 1,
+        Format: D32_FLOAT,
+        SampleCount: 1,
+        Flags: resource_flags::ALLOW_DEPTH_STENCIL,
+        ..Default::default()
+    };
+    let ds = Resource::new_committed(
+        &dsv_desc,
+        &test_heap(heap_type::DEFAULT),
+        MTLTextureUsage::empty(),
+        "layered_dsv_offset",
+    )
+    .unwrap();
+    ds.register_ptr();
+    let ds_id = &ds as *const Resource as usize;
+
+    // RTV desc: Format=RGBA8_UNORM, ViewDimension=5 (TEXTURE2DARRAY), Mip=0, First=2, Size=4, Plane=0.
+    let rtv_all = TargetView::rtv(&rt, None).unwrap();
+    let rtv_sub = TargetView::rtv(&rt, Some(&[RGBA8_UNORM, 5, 0, 2, 4, 0])).unwrap();
+    let rtv_s3 = TargetView::rtv(&rt, Some(&[RGBA8_UNORM, 5, 0, 3, 1, 0])).unwrap();
+    assert_eq!((rtv_sub.first_slice, rtv_sub.slices), (2, 4));
+
+    // DSV desc: Format=D32_FLOAT, ViewDimension=4 (TEXTURE2DARRAY), Flags=0, Mip=0, First=2, Size=4.
+    let dsv_all = TargetView::dsv(&ds, None).unwrap();
+    let dsv_sub = TargetView::dsv(&ds, Some(&[D32_FLOAT, 4, 0, 0, 2, 4])).unwrap();
+    assert_eq!((dsv_sub.first_slice, dsv_sub.slices), (2, 4));
+
+    let rbs: Vec<Resource> = (0..SLICES)
+        .map(|_| {
+            let b = test_buffer(1024, heap_type::READBACK, 0);
+            b.register_ptr();
+            b
+        })
+        .collect();
+    let ds_rbs: Vec<Resource> = (0..SLICES)
+        .map(|_| {
+            let b = test_buffer(1024, heap_type::READBACK, 0);
+            b.register_ptr();
+            b
+        })
+        .collect();
+
+    let pso = layered_msl_pipeline(false, 1);
+    let q = Queue::new(ListType::Direct, "layered_offset queue").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let _guard = gpu_stats_lock();
+
+    // Part 1: layered draw with FirstArraySlice=2, ArraySize=4 + partial deferred clear on slice 3.
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+    unsafe {
+        // Clear all 8 slices to blue, then defer a single-slice red clear on slice 3.
+        l.clear_rtv(&rtv_all, [0.0, 0.0, 1.0, 1.0], &[]).unwrap();
+        l.clear_rtv(&rtv_s3, [1.0, 0.0, 0.0, 1.0], &[]).unwrap();
+    }
+    l.gfx.topology = 4;
+    l.set_graphics_pipeline(pso);
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    l.set_render_targets(vec![rtv_sub], None);
+    // Draw only 2 instances (view layers 0, 1 -> resource slices 2, 3); slices 4, 5 stay blue!
+    l.draw(3, 2, 0, 0).unwrap();
+    assert!(
+        l.clears.pending_clears.is_empty(),
+        "overlapping partial clear on slice 3 must flush before layered draw"
+    );
+    l.barrier_list_with(
+        &[Barrier::Transition(rt_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE)],
+        true,
+        false,
+    );
+    let fp = PlacedFootprint {
+        offset: 0,
+        format: RGBA8_UNORM,
+        width: 4,
+        height: 4,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+    for s in 0..SLICES {
+        l.copy_texture_region(
+            CopyLoc::Footprint(&rbs[s as usize], fp),
+            [0, 0, 0],
+            CopyLoc::Subresource(&rt, s),
+            None,
+        )
+        .unwrap();
+    }
+    l.close().unwrap();
+    q.submit(&[&l.cb]);
+    q.wait_idle();
+    alloc.reset();
+
+    for s in 0..SLICES {
+        let px = buf_words(&rbs[s as usize], 1)[0];
+        let rgba = (px & 0xff, (px >> 8) & 0xff, (px >> 16) & 0xff, (px >> 24) & 0xff);
+        match s {
+            2 => assert_eq!(rgba, (16, 24, 32, 255), "slice 2 must receive view layer 0"),
+            3 => assert_eq!(rgba, (32, 48, 32, 255), "slice 3 must receive view layer 1 (not wiped to red)"),
+            _ => assert_eq!(rgba, (0, 0, 255, 255), "slice {s} must remain blue"),
+        }
+    }
+
+    // Part 2: slice-offset multi-slice clear_rtv + clear_dsv (FirstArraySlice=2, ArraySize=4),
+    // both direct and via coalesced fold_v2 flush.
+    for fold_v2 in [false, true] {
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        l.opts.opt_clear_pass_fold_v2 = fold_v2;
+        l.begin(&alloc).unwrap();
+        unsafe {
+            l.clear_rtv(&rtv_all, [0.0, 0.0, 1.0, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_sub, [0.0, 1.0, 0.0, 1.0], &[]).unwrap();
+            l.clear_dsv(&dsv_all, true, 0.75, false, 0, &[]).unwrap();
+            l.clear_dsv(&dsv_sub, true, 0.25, false, 0, &[]).unwrap();
+        }
+        l.barrier_list_with(
+            &[
+                Barrier::Transition(rt_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE),
+                Barrier::Transition(ds_id, STATE_DEPTH_WRITE, STATE_COPY_SOURCE),
+            ],
+            true,
+            false,
+        );
+        let fp_d32 = PlacedFootprint {
+            offset: 0,
+            format: R32_FLOAT,
+            width: 4,
+            height: 4,
+            depth: 1,
+            row_pitch: 256,
+            _pad: 0,
+        };
+        for s in 0..SLICES {
+            l.copy_texture_region(
+                CopyLoc::Footprint(&rbs[s as usize], fp),
+                [0, 0, 0],
+                CopyLoc::Subresource(&rt, s),
+                None,
+            )
+            .unwrap();
+            l.copy_texture_region(
+                CopyLoc::Footprint(&ds_rbs[s as usize], fp_d32),
+                [0, 0, 0],
+                CopyLoc::Subresource(&ds, s),
+                None,
+            )
+            .unwrap();
+        }
+        l.close().unwrap();
+        q.submit(&[&l.cb]);
+        q.wait_idle();
+        alloc.reset();
+
+        for s in 0..SLICES {
+            let px = buf_words(&rbs[s as usize], 1)[0];
+            let d = f32::from_bits(buf_words(&ds_rbs[s as usize], 1)[0]);
+            if (2..6).contains(&s) {
+                assert_eq!(px, 0xff00_ff00, "fold_v2={fold_v2} RTV slice {s} must be green");
+                assert!((d - 0.25).abs() < 1e-5, "fold_v2={fold_v2} DSV slice {s} must be 0.25, got {d}");
+            } else {
+                assert_eq!(px, 0xffff_0000, "fold_v2={fold_v2} RTV slice {s} must stay blue");
+                assert!((d - 0.75).abs() < 1e-5, "fold_v2={fold_v2} DSV slice {s} must stay 0.75, got {d}");
+            }
+        }
+    }
+}
+
+/// Regression test for layered `Texture3D` RTV rendering via `SV_RenderTargetArrayIndex`
+/// and non-zero `FirstWSlice` multi-plane `clear_rtv` fallback.
+#[test]
+fn layered_3d_rtv_render_target_array_index() {
+    if crate::metal::device().is_none() {
+        return;
+    }
+    const DEPTH: u32 = 4;
+    let desc = ResourceDesc {
+        Dimension: dim::TEXTURE3D,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: DEPTH as u16,
+        MipLevels: 1,
+        Format: RGBA8_UNORM,
+        SampleCount: 1,
+        Flags: resource_flags::ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let rt = Resource::new_committed(
+        &desc,
+        &test_heap(heap_type::DEFAULT),
+        MTLTextureUsage::empty(),
+        "layered_rtv_3d",
+    )
+    .unwrap();
+    rt.register_ptr();
+    let rt_id = &rt as *const Resource as usize;
+    let rtv_all = TargetView::rtv(&rt, None).unwrap();
+    // RTV desc: Format=RGBA8_UNORM, ViewDimension=8 (TEXTURE3D), Mip=0, FirstW=1, WSize=2.
+    let rtv_mid = TargetView::rtv(&rt, Some(&[RGBA8_UNORM, 8, 0, 1, 2, 0])).unwrap();
+    assert_eq!((rtv_all.first_slice, rtv_all.slices), (0, DEPTH));
+    assert_eq!((rtv_mid.first_slice, rtv_mid.slices), (1, 2));
+
+    let rb = test_buffer(4096, heap_type::READBACK, 0);
+    rb.register_ptr();
+    let pso = layered_msl_pipeline(false, 1);
+    let q = Queue::new(ListType::Direct, "layered_3d queue").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let _guard = gpu_stats_lock();
+
+    let fp = PlacedFootprint {
+        offset: 0,
+        format: RGBA8_UNORM,
+        width: 4,
+        height: 4,
+        depth: DEPTH,
+        row_pitch: 256,
+        _pad: 0,
+    };
+
+    // Part 1: layered draw across all 4 depth planes of Texture3D.
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+    unsafe {
+        l.clear_rtv(&rtv_all, [0.0, 0.0, 0.0, 1.0], &[]).unwrap();
+    }
+    l.gfx.topology = 4;
+    l.set_graphics_pipeline(pso);
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    l.set_render_targets(vec![rtv_all], None);
+    l.draw(3, DEPTH, 0, 0).unwrap();
+    l.barrier_list_with(
+        &[Barrier::Transition(rt_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE)],
+        true,
+        false,
+    );
+    l.copy_texture_region(CopyLoc::Footprint(&rb, fp), [0, 0, 0], CopyLoc::Subresource(&rt, 0), None)
+        .unwrap();
+    l.close().unwrap();
+    q.submit(&[&l.cb]);
+    q.wait_idle();
+    alloc.reset();
+
+    // Row pitch = 256 bytes, height = 4 rows -> 1024 bytes (256 u32 words) per depth slice.
+    let words = buf_words(&rb, 256 * DEPTH as usize);
+    for z in 0..DEPTH {
+        let px = words[(z * 256) as usize];
+        let rgba = (px & 0xff, (px >> 8) & 0xff, (px >> 16) & 0xff, (px >> 24) & 0xff);
+        assert_eq!(
+            rgba,
+            ((z + 1) * 16, (z + 1) * 24, 32, 255),
+            "3D depth slice {z}: unexpected pixel {rgba:?}"
+        );
+    }
+
+    // Part 2: non-zero FirstWSlice multi-plane Texture3D clear (direct and fold_v2).
+    for fold_v2 in [false, true] {
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+        l.opts.opt_clear_pass_fold_v2 = fold_v2;
+        l.begin(&alloc).unwrap();
+        unsafe {
+            l.clear_rtv(&rtv_all, [0.0, 0.0, 1.0, 1.0], &[]).unwrap();
+            l.clear_rtv(&rtv_mid, [0.0, 1.0, 0.0, 1.0], &[]).unwrap();
+        }
+        l.barrier_list_with(
+            &[Barrier::Transition(rt_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE)],
+            true,
+            false,
+        );
+        l.copy_texture_region(CopyLoc::Footprint(&rb, fp), [0, 0, 0], CopyLoc::Subresource(&rt, 0), None)
+            .unwrap();
+        l.close().unwrap();
+        q.submit(&[&l.cb]);
+        q.wait_idle();
+        alloc.reset();
+
+        let words = buf_words(&rb, 256 * DEPTH as usize);
+        for z in 0..DEPTH {
+            let px = words[(z * 256) as usize];
+            if (1..3).contains(&z) {
+                assert_eq!(px, 0xff00_ff00, "fold_v2={fold_v2} 3D slice {z} must be green");
+            } else {
+                assert_eq!(px, 0xffff_0000, "fold_v2={fold_v2} 3D slice {z} must stay blue");
+            }
+        }
+    }
+}
+
+/// Mixing a multi-slice `Texture2DArray` RTV with a non-layered `Texture2D` RTV
+/// must clamp `renderTargetArrayLength` to 1 (satisfying Metal validation) and
+/// flush any overlapping deferred clears on the multi-slice RTV before draw.
+#[test]
+fn layered_rtv_mixed_nonlayered_attachment_clamps_to_single_layer() {
+    if crate::metal::device().is_none() {
+        return;
+    }
+    const SLICES: u32 = 4;
+    let arr_desc = ResourceDesc {
+        Dimension: dim::TEXTURE2D,
+        Width: 4,
+        Height: 4,
+        DepthOrArraySize: SLICES as u16,
+        MipLevels: 1,
+        Format: RGBA8_UNORM,
+        SampleCount: 1,
+        Flags: resource_flags::ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let single_desc = ResourceDesc { DepthOrArraySize: 1, ..arr_desc };
+    let rt_arr = Resource::new_committed(
+        &arr_desc,
+        &test_heap(heap_type::DEFAULT),
+        MTLTextureUsage::empty(),
+        "mixed_rtv_arr",
+    )
+    .unwrap();
+    let rt_single = Resource::new_committed(
+        &single_desc,
+        &test_heap(heap_type::DEFAULT),
+        MTLTextureUsage::empty(),
+        "mixed_rtv_single",
+    )
+    .unwrap();
+    rt_arr.register_ptr();
+    rt_single.register_ptr();
+    let arr_id = &rt_arr as *const Resource as usize;
+    let single_id = &rt_single as *const Resource as usize;
+    let rtv_arr = TargetView::rtv(&rt_arr, None).unwrap();
+    let rtv_single = TargetView::rtv(&rt_single, None).unwrap();
+
+    let rbs: Vec<Resource> = (0..SLICES)
+        .map(|_| {
+            let b = test_buffer(1024, heap_type::READBACK, 0);
+            b.register_ptr();
+            b
+        })
+        .collect();
+    let rb_single = test_buffer(1024, heap_type::READBACK, 0);
+    rb_single.register_ptr();
+
+    let pso = layered_msl_pipeline(false, 2);
+    let q = Queue::new(ListType::Direct, "mixed_layered queue").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let _guard = gpu_stats_lock();
+
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.opts.opt_clear_pass_fold_v2 = true;
+    l.begin(&alloc).unwrap();
+    unsafe {
+        l.clear_rtv(&rtv_arr, [0.0, 0.0, 1.0, 1.0], &[]).unwrap();
+        l.clear_rtv(&rtv_single, [1.0, 0.0, 0.0, 1.0], &[]).unwrap();
+    }
+    assert_eq!(l.clears.pending_clears.len(), SLICES as usize + 1);
+    l.gfx.topology = 4;
+    l.set_graphics_pipeline(pso);
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    l.set_render_targets(vec![rtv_arr, rtv_single], None);
+    l.draw(3, 1, 0, 0).unwrap();
+    assert!(
+        l.clears.pending_clears.is_empty(),
+        "overlapping clears on clamped multi-slice RTV must flush before draw and single-slice RTV clear must fold"
+    );
+    l.barrier_list_with(
+        &[
+            Barrier::Transition(arr_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE),
+            Barrier::Transition(single_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE),
+        ],
+        true,
+        false,
+    );
+    let fp = PlacedFootprint {
+        offset: 0,
+        format: RGBA8_UNORM,
+        width: 4,
+        height: 4,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+    for s in 0..SLICES {
+        l.copy_texture_region(
+            CopyLoc::Footprint(&rbs[s as usize], fp),
+            [0, 0, 0],
+            CopyLoc::Subresource(&rt_arr, s),
+            None,
+        )
+        .unwrap();
+    }
+    l.copy_texture_region(
+        CopyLoc::Footprint(&rb_single, fp),
+        [0, 0, 0],
+        CopyLoc::Subresource(&rt_single, 0),
+        None,
+    )
+    .unwrap();
+    l.close().unwrap();
+    q.submit(&[&l.cb]);
+    q.wait_idle();
+    alloc.reset();
+
+    // Slice 0 received the draw, slices 1..SLICES received the flushed blue clear, single RTV received green.
+    let px0 = buf_words(&rbs[0], 1)[0];
+    assert_eq!(
+        (px0 & 0xff, (px0 >> 8) & 0xff, (px0 >> 16) & 0xff, (px0 >> 24) & 0xff),
+        (16, 24, 32, 255),
+        "slice 0 must receive draw output"
+    );
+    for s in 1..SLICES {
+        assert_eq!(buf_words(&rbs[s as usize], 1)[0], 0xffff_0000, "slice {s} must retain flushed blue clear");
+    }
+    assert_eq!(buf_words(&rb_single, 1)[0], 0xff00_ff00, "single RTV must receive green draw output");
+}

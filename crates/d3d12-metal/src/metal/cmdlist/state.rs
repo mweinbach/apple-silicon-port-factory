@@ -161,6 +161,22 @@ impl TargetView {
         }
         Ok(v)
     }
+
+    /// Half-open `[first_slice, first_slice + slices.max(1))` slice or 3D depth-plane range.
+    #[inline]
+    pub(super) fn slice_range(&self) -> (u32, u32) {
+        let start = self.first_slice;
+        let count = self.slices.max(1);
+        (start, start.saturating_add(count))
+    }
+
+    /// True when `self` and `other` touch at least one common slice/depth-plane.
+    #[inline]
+    pub(super) fn slices_overlap(&self, other: &TargetView) -> bool {
+        let (a0, a1) = self.slice_range();
+        let (b0, b1) = other.slice_range();
+        a0 < b1 && b0 < a1
+    }
 }
 
 pub(super) enum Encoder {
@@ -185,6 +201,22 @@ pub(super) enum ClearKind {
     DepthStencil { depth: Option<f32>, stencil: Option<u8> },
 }
 
+impl ClearKind {
+    /// Bit-exact equality of clear kind and value(s).
+    pub(super) fn same_value(&self, other: &ClearKind) -> bool {
+        match (*self, *other) {
+            (ClearKind::Color(x), ClearKind::Color(y)) => {
+                x.iter().zip(&y).all(|(u, v)| u.to_bits() == v.to_bits())
+            }
+            (
+                ClearKind::DepthStencil { depth: d0, stencil: s0 },
+                ClearKind::DepthStencil { depth: d1, stencil: s1 },
+            ) => d0.map(f32::to_bits) == d1.map(f32::to_bits) && s0 == s1,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PendingClear {
     pub(super) view: TargetView,
@@ -197,14 +229,20 @@ impl PendingClear {
     pub(super) fn is_dsv(&self) -> bool {
         matches!(self.kind, ClearKind::DepthStencil { .. })
     }
-    /// Same subresource (and for colour, same view format, which defines how
-    /// the clear value is encoded).
-    pub(super) fn same_key(&self, v: &TargetView, dsv: bool) -> bool {
+    /// Same subresource at `slice` (and for colour, same view format, which
+    /// defines how the clear value is encoded).
+    #[inline]
+    pub(super) fn matches_slice(&self, v: &TargetView, dsv: bool, slice: u32) -> bool {
         self.is_dsv() == dsv
             && self.view.resource == v.resource
             && self.view.mip == v.mip
-            && self.view.first_slice == v.first_slice
+            && self.view.first_slice == slice
             && (dsv || self.view.format == v.format)
+    }
+    /// Same subresource (and for colour, same view format, which defines how
+    /// the clear value is encoded).
+    pub(super) fn same_key(&self, v: &TargetView, dsv: bool) -> bool {
+        self.matches_slice(v, dsv, v.first_slice)
     }
 }
 
@@ -297,13 +335,26 @@ pub fn state_stages_for_res(r: usize, s: u32) -> MTLStages {
     strip_nonbuf_accel(r, state_stages(filter_res_state_bits(r, s)))
 }
 
-/// Texture types a layered render pass can clear in one go.
+/// Texture types a layered render pass can render to or clear in one go.
 pub(super) fn layered(t: &MtlTexture) -> bool {
     use MTLTextureType as T;
     matches!(
         t.textureType(),
         T::Type2DArray | T::TypeCube | T::TypeCubeArray | T::Type2DMultisampleArray | T::Type3D
     )
+}
+
+/// Number of renderable slices or 3D depth planes available in `t` at `level`
+/// starting at `first_slice`.
+pub(super) fn available_slices(t: &MtlTexture, level: usize, first_slice: usize) -> usize {
+    use MTLTextureType as T;
+    let total = match t.textureType() {
+        T::Type3D => t.depth().checked_shr(level as u32).unwrap_or(0).max(1),
+        T::TypeCube | T::TypeCubeArray => t.arrayLength().max(1) * 6,
+        T::Type1DArray | T::Type2DArray | T::Type2DMultisampleArray => t.arrayLength().max(1),
+        _ => 1,
+    };
+    total.saturating_sub(first_slice)
 }
 
 /// Misaligned non-zero sentinel resource keys representing prior-list `Fragment` texture / buffer
