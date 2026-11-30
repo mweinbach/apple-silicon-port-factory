@@ -1230,7 +1230,11 @@ impl HeightFieldView {
         let cols = std::ptr::read_unaligned(hf.add(0x3c) as *const u32) as usize;
         let samples = std::ptr::read_unaligned(hf.add(0x50) as *const *const PxHeightFieldSample);
         let thickness = std::ptr::read_unaligned(hf.add(0x58) as *const f32);
-        let _ = rows.checked_mul(cols)?;
+        let total = rows.checked_mul(cols)?;
+        let sample_bytes = total.checked_mul(std::mem::size_of::<PxHeightFieldSample>())?;
+        if sample_bytes > isize::MAX as usize || total > (u32::MAX as usize / 2) {
+            return None;
+        }
         Some(Self {
             rows,
             cols,
@@ -4909,17 +4913,17 @@ unsafe extern "win64" fn geom_point_distance(
             test_cell(r_seed, c_seed, &mut best_sq, &mut best_cp, &mut tested);
 
             // Bound cell search window using exact local XZ lower bound.
-            let (r_lo, r_hi, c_lo, c_hi) = if best_sq < f32::MAX {
+            let (r_lo, r_hi, c_lo, c_hi) = if best_sq.is_finite() {
                 let dist = best_sq.sqrt();
-                let r_rad = (dist / row_scale.abs()).ceil() as isize + 1;
-                let c_rad = (dist / column_scale.abs()).ceil() as isize + 1;
+                let r_rad = ((dist / row_scale.abs()).ceil() as isize).saturating_add(1);
+                let c_rad = ((dist / column_scale.abs()).ceil() as isize).saturating_add(1);
                 let rs = r_seed as isize;
                 let cs = c_seed as isize;
                 (
-                    (rs - r_rad).max(0) as usize,
-                    (rs + r_rad).min(max_r as isize) as usize,
-                    (cs - c_rad).max(0) as usize,
-                    (cs + c_rad).min(max_c as isize) as usize,
+                    rs.saturating_sub(r_rad).max(0) as usize,
+                    rs.saturating_add(r_rad).min(max_r as isize) as usize,
+                    cs.saturating_sub(c_rad).max(0) as usize,
+                    cs.saturating_add(c_rad).min(max_c as isize) as usize,
                 )
             } else {
                 (0, max_r, 0, max_c)
@@ -5382,8 +5386,13 @@ unsafe extern "win64" fn geom_raycast(
 
             let rf0 = p_start[0] / row_scale;
             let rf1 = p_end[0] / row_scale;
-            let r_lo = (rf0.min(rf1).floor() as i64 - 1).max(0) as usize;
-            let r_hi = (rf0.max(rf1).floor() as i64 + 1).min(max_r).max(0) as usize;
+            let r_lo_i64 = (rf0.min(rf1).floor() as i64).saturating_sub(1).max(0);
+            let r_hi_i64 = (rf0.max(rf1).floor() as i64).saturating_add(1).min(max_r);
+            if r_lo_i64 > r_hi_i64 {
+                return 0;
+            }
+            let r_lo = r_lo_i64 as usize;
+            let r_hi = r_hi_i64 as usize;
 
             let double_sided = (hit_flags & PX_HIT_MESH_BOTH_SIDES) != 0
                 || (flags & PX_MESH_GEOM_DOUBLE_SIDED) != 0;
@@ -5422,8 +5431,13 @@ unsafe extern "win64" fn geom_raycast(
                 let z1 = loc_orig[2] + loc_dir[2] * tr1;
                 let cf0 = z0 / column_scale;
                 let cf1 = z1 / column_scale;
-                let c_lo = (cf0.min(cf1).floor() as i64 - 1).max(0) as usize;
-                let c_hi = (cf0.max(cf1).floor() as i64 + 1).min(max_c).max(0) as usize;
+                let c_lo_i64 = (cf0.min(cf1).floor() as i64).saturating_sub(1).max(0);
+                let c_hi_i64 = (cf0.max(cf1).floor() as i64).saturating_add(1).min(max_c);
+                if c_lo_i64 > c_hi_i64 {
+                    continue;
+                }
+                let c_lo = c_lo_i64 as usize;
+                let c_hi = c_hi_i64 as usize;
 
                 for c in c_lo..=c_hi {
                     let (t0, t1) =
@@ -7626,6 +7640,127 @@ mod tests {
                 ),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn heightfield_overflow_regression_guards() {
+        unsafe {
+            let orig = id_pose([0.0, 0.0, 0.0]);
+            let samples = vec![
+                PxHeightFieldSample {
+                    height: 0,
+                    material_index0: 0,
+                    material_index1: 0,
+                };
+                9
+            ];
+            let hf = TestHeightField::new(3, 3, samples, -1.0);
+
+            // 1. geom_point_distance: dist / row_scale exceeds isize::MAX while best_sq < f32::MAX.
+            let hfg_unit = hf.geom(1.0, 1.0, 1.0, 0);
+            let mut cp = [0.0f32; 3];
+            let d2_far = geom_point_distance(
+                &[1e19, 0.0, 0.0],
+                &hfg_unit as *const _ as *const c_void,
+                &orig,
+                &mut cp,
+            );
+            assert!(d2_far.is_finite() && d2_far > 0.0, "d2_far={d2_far}");
+            assert!((cp[0] - 2.0).abs() < 1e-4, "cp={cp:?}");
+
+            // Also with tiny scale and positive r_seed/c_seed (rs + r_rad / cs + c_rad saturation).
+            let hfg_tiny = hf.geom(1.0, 1e-10, 1e-10, 0);
+            let d2_tiny = geom_point_distance(
+                &[1e10, 0.0, 1e10],
+                &hfg_tiny as *const _ as *const c_void,
+                &orig,
+                &mut cp,
+            );
+            assert!(d2_tiny.is_finite() && d2_tiny > 0.0, "d2_tiny={d2_tiny}");
+
+            // 2. geom_raycast: extreme far ray origin + tiny scale saturating i64::MIN/i64::MAX
+            //    must use saturating_sub/saturating_add without panicking or wrapping.
+            let hfg_micro = hf.geom(1.0, 1e-11, 1e-11, 0);
+            let mut rhit: PxRaycastHit = std::mem::zeroed();
+            let _ = geom_raycast(
+                &[-1e30, 1.0, -1e30],
+                &[1.0, 0.0, 0.0],
+                &hfg_micro as *const _ as *const c_void,
+                &orig,
+                f32::MAX,
+                PX_HIT_POSITION | PX_HIT_NORMAL | PX_HIT_DISTANCE,
+                1,
+                &mut rhit,
+            );
+            let _ = geom_raycast(
+                &[1e30, 0.0, 1e30],
+                &[-1.0, 0.0, 0.0],
+                &hfg_micro as *const _ as *const c_void,
+                &orig,
+                f32::MAX,
+                PX_HIT_POSITION | PX_HIT_NORMAL | PX_HIT_DISTANCE,
+                1,
+                &mut rhit,
+            );
+
+            // 3. HeightFieldView::from_raw rejects dimensions whose sample byte size overflows
+            //    usize/isize::MAX or whose triangle face indices (cell * 2 + 1) overflow u32.
+            let dummy_sample = PxHeightFieldSample {
+                height: 0,
+                material_index0: 0,
+                material_index1: 0,
+            };
+            for (bad_rows, bad_cols) in [
+                (0x8000_0000u32, 0x8000_0000u32), // rows*cols*4 overflows usize
+                (0x8000_0000u32, 0x4000_0000u32), // rows*cols*4 > isize::MAX
+                (0x0001_0000u32, 0x0001_0000u32), // total > u32::MAX / 2 (cell*2 overflows u32)
+            ] {
+                let mut raw_hf = [0u8; 0x88];
+                std::ptr::write_unaligned(raw_hf.as_mut_ptr().add(0x08) as *mut u16, 1u16);
+                std::ptr::write_unaligned(raw_hf.as_mut_ptr().add(0x38) as *mut u32, bad_rows);
+                std::ptr::write_unaligned(raw_hf.as_mut_ptr().add(0x3c) as *mut u32, bad_cols);
+                std::ptr::write_unaligned(
+                    raw_hf.as_mut_ptr().add(0x50) as *mut *const PxHeightFieldSample,
+                    &dummy_sample as *const PxHeightFieldSample,
+                );
+                let bad_geom = PxHeightFieldGeometry {
+                    geom_type: PX_GEOM_HEIGHTFIELD,
+                    _pad0: 0,
+                    height_field: raw_hf.as_ptr(),
+                    height_scale: 1.0,
+                    row_scale: 1.0,
+                    column_scale: 1.0,
+                    height_field_flags: 0,
+                    _pad1: [0; 3],
+                };
+                assert!(HeightFieldView::from_raw(raw_hf.as_ptr()).is_none());
+                let mut b = PxBounds3::empty();
+                geom_get_world_bounds(&mut b, &bad_geom as *const _ as *const c_void, &orig, 1.0);
+                assert!(b.is_empty());
+                assert_eq!(
+                    geom_point_distance(
+                        &[0.0, 0.0, 0.0],
+                        &bad_geom as *const _ as *const c_void,
+                        &orig,
+                        std::ptr::null_mut(),
+                    ),
+                    -1.0
+                );
+                assert_eq!(
+                    geom_raycast(
+                        &[0.0, 5.0, 0.0],
+                        &[0.0, -1.0, 0.0],
+                        &bad_geom as *const _ as *const c_void,
+                        &orig,
+                        10.0,
+                        PX_HIT_DISTANCE,
+                        1,
+                        &mut rhit,
+                    ),
+                    0
+                );
+            }
         }
     }
 }
