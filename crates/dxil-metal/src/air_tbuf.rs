@@ -73,27 +73,28 @@ pub const fn tbuf_format_bit(fmt: SwTypedFormat) -> u64 {
 /// Bitmask covering all 47 `SwTypedFormat` discriminants (`bits 1..=47`).
 pub const ALL_SW_FORMATS_MASK: u64 = ((1u64 << 48) - 1) & !1u64;
 
-const ALL_READ_INT_MASK: u64 = tbuf_format_bit(SwTypedFormat::R32Uint)
+const ALL_READ_UINT_MASK: u64 = tbuf_format_bit(SwTypedFormat::R32Uint)
     | tbuf_format_bit(SwTypedFormat::R32G32Uint)
     | tbuf_format_bit(SwTypedFormat::R32G32B32Uint)
     | tbuf_format_bit(SwTypedFormat::R32G32B32A32Uint)
-    | tbuf_format_bit(SwTypedFormat::R32Sint)
-    | tbuf_format_bit(SwTypedFormat::R32G32Sint)
-    | tbuf_format_bit(SwTypedFormat::R32G32B32Sint)
-    | tbuf_format_bit(SwTypedFormat::R32G32B32A32Sint)
     | tbuf_format_bit(SwTypedFormat::R16Uint)
     | tbuf_format_bit(SwTypedFormat::R16G16Uint)
     | tbuf_format_bit(SwTypedFormat::R16G16B16A16Uint)
-    | tbuf_format_bit(SwTypedFormat::R16Sint)
-    | tbuf_format_bit(SwTypedFormat::R16G16Sint)
-    | tbuf_format_bit(SwTypedFormat::R16G16B16A16Sint)
     | tbuf_format_bit(SwTypedFormat::R8Uint)
     | tbuf_format_bit(SwTypedFormat::R8G8Uint)
     | tbuf_format_bit(SwTypedFormat::R8G8B8A8Uint)
+    | tbuf_format_bit(SwTypedFormat::R10G10B10A2Uint);
+
+const ALL_READ_SINT_MASK: u64 = tbuf_format_bit(SwTypedFormat::R32Sint)
+    | tbuf_format_bit(SwTypedFormat::R32G32Sint)
+    | tbuf_format_bit(SwTypedFormat::R32G32B32Sint)
+    | tbuf_format_bit(SwTypedFormat::R32G32B32A32Sint)
+    | tbuf_format_bit(SwTypedFormat::R16Sint)
+    | tbuf_format_bit(SwTypedFormat::R16G16Sint)
+    | tbuf_format_bit(SwTypedFormat::R16G16B16A16Sint)
     | tbuf_format_bit(SwTypedFormat::R8Sint)
     | tbuf_format_bit(SwTypedFormat::R8G8Sint)
-    | tbuf_format_bit(SwTypedFormat::R8G8B8A8Sint)
-    | tbuf_format_bit(SwTypedFormat::R10G10B10A2Uint);
+    | tbuf_format_bit(SwTypedFormat::R8G8B8A8Sint);
 
 const ALL_READ_F32_MASK: u64 = tbuf_format_bit(SwTypedFormat::R32Float)
     | tbuf_format_bit(SwTypedFormat::R32G32Float)
@@ -122,14 +123,12 @@ const ALL_READ_F32_MASK: u64 = tbuf_format_bit(SwTypedFormat::R32Float)
     | tbuf_format_bit(SwTypedFormat::R10G10B10A2Unorm)
     | tbuf_format_bit(SwTypedFormat::R11G11B10Float);
 
-const ALL_WRITE_INT_MASK: u64 = ALL_READ_INT_MASK;
+const ALL_WRITE_UINT_MASK: u64 = ALL_READ_UINT_MASK;
+const ALL_WRITE_SINT_MASK: u64 = ALL_READ_SINT_MASK;
 
 const ALL_WRITE_F32_MASK: u64 = ALL_READ_F32_MASK
     & !tbuf_format_bit(SwTypedFormat::R8G8B8A8UnormSrgb)
     & !tbuf_format_bit(SwTypedFormat::B8G8R8A8UnormSrgb);
-
-const ALL_ATOMIC_MASK: u64 =
-    tbuf_format_bit(SwTypedFormat::R32Uint) | tbuf_format_bit(SwTypedFormat::R32Sint);
 
 /// Returns `(has_read_mask_fc, has_write_mask_fc)` for a shader's reflection metadata.
 #[inline]
@@ -1002,10 +1001,13 @@ impl AirTbufOp {
     fn relevant_mask(self) -> u64 {
         match self {
             Self::ReadF32 => ALL_READ_F32_MASK,
-            Self::ReadU32 | Self::ReadS32 => ALL_READ_INT_MASK,
+            Self::ReadU32 => ALL_READ_UINT_MASK,
+            Self::ReadS32 => ALL_READ_SINT_MASK,
             Self::WriteF32 => ALL_WRITE_F32_MASK,
-            Self::WriteU32 | Self::WriteS32 => ALL_WRITE_INT_MASK,
-            Self::Atomic { .. } => ALL_ATOMIC_MASK,
+            Self::WriteU32 => ALL_WRITE_UINT_MASK,
+            Self::WriteS32 => ALL_WRITE_SINT_MASK,
+            Self::Atomic { signed: false, .. } => tbuf_format_bit(SwTypedFormat::R32Uint),
+            Self::Atomic { signed: true, .. } => tbuf_format_bit(SwTypedFormat::R32Sint),
             Self::GetWidth | Self::Fence => ALL_SW_FORMATS_MASK,
         }
     }
@@ -3561,35 +3563,30 @@ fn emit_wrapper_fn(
             let r0 = b.c_u32(0);
             b.ret_val(r0);
         }
-        AirTbufOp::ReadU32 | AirTbufOp::ReadS32 => {
+        AirTbufOp::ReadU32 => {
             let va_gep = b.gep1(t.i8, ptr_i8, b.c_i64(-8));
             let va_ptr = b.bitcast(va_gep, t.i8_p1_p2);
             let va = b.load(va_ptr, t.i8_p1, 4);
             // Orig params: (tex, smp, coord, off) -> coord is param(2).
             let coord = b.param(2);
-            let hot_sf = if op == AirTbufOp::ReadU32 {
-                SwTypedFormat::R32Uint
-            } else {
-                SwTypedFormat::R32Sint
-            };
             let fmt_swz = b.binop(fmt32, b.c_u32(0x000f_ff3f), BINOP_AND);
-            let is_hot = b.cmp(fmt_swz, b.c_u32(fmt_default_swz(hot_sf)), ICMP_EQ);
-            let hot_bb = b.new_bb();
+            let is_r32 = b.cmp(fmt_swz, b.c_u32(fmt_default_swz(SwTypedFormat::R32Uint)), ICMP_EQ);
+            let bb_r32 = b.new_bb();
             let oob_bb = b.new_bb();
             let slow_call_bb = b.new_bb();
-            b.cond_br(is_hot, hot_bb, slow_call_bb);
+            b.cond_br(is_r32, bb_r32, slow_call_bb);
 
-            // Inline 32-bit identity-swizzle raw load (avoids `noinline` call + register spills
-            // on >2^28-element `Buffer<uint>`/`Buffer<int>` geometry heaps).
-            b.set_bb(hot_bb);
-            gate_fc_bits(&b, fc_mask, tbuf_format_bit(hot_sf), slow_call_bb);
+            // Inline R32_UINT (identity swizzle, avoids `noinline` call + register spills
+            // on >2^28-element `Buffer<uint>` / `RWBuffer<uint>` heaps while keeping high
+            // call-site compute kernels compact).
+            b.set_bb(bb_r32);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Uint), oob_bb);
             let coord64 = b.zext(coord, t.i64);
             let byte_size = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
-            let ep = emit_bounds_check(&b, va, coord64, byte_size, 4, oob_bb);
-            let x = load_elem_u32(&b, ep, 0, 32, false);
-            let vec = b.make_v4i32(x, b.c_i32(0), b.c_i32(0), b.c_i32(1));
-            let r_hot = b.pack_read_ret(orig_retty, vec);
-            b.ret_val(r_hot);
+            let ep32 = emit_bounds_check(&b, va, coord64, byte_size, 4, oob_bb);
+            let x32 = load_elem_u32(&b, ep32, 0, 32, false);
+            let r32 = b.pack_read_ret(orig_retty, b.make_v4i32(x32, b.c_i32(0), b.c_i32(0), b.c_i32(1)));
+            b.ret_val(r32);
 
             b.set_bb(oob_bb);
             let zvec = b.c_null(t.v4i32);
@@ -3597,6 +3594,64 @@ fn emit_wrapper_fn(
             b.ret_val(r_oob);
 
             b.set_bb(slow_call_bb);
+            let slow_only_mask =
+                (ALL_READ_UINT_MASK & !tbuf_format_bit(SwTypedFormat::R32Uint)) | TBUF_SWIZZLE_BIT;
+            gate_fc_bits(&b, fc_mask, slow_only_mask, oob_bb);
+            let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
+            let r = b.emit_call_val(slow_fnty, slow_vid, &[va, md, coord]);
+            b.ret_val(r);
+        }
+        AirTbufOp::ReadS32 => {
+            let va_gep = b.gep1(t.i8, ptr_i8, b.c_i64(-8));
+            let va_ptr = b.bitcast(va_gep, t.i8_p1_p2);
+            let va = b.load(va_ptr, t.i8_p1, 4);
+            // Orig params: (tex, smp, coord, off) -> coord is param(2).
+            let coord = b.param(2);
+            let coord64 = b.zext(coord, t.i64);
+            let byte_size = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
+            let fmt_swz = b.binop(fmt32, b.c_u32(0x000f_ff3f), BINOP_AND);
+            let bb_r32 = b.new_bb();
+            let bb_rgb32 = b.new_bb();
+            let oob_bb = b.new_bb();
+            let slow_call_bb = b.new_bb();
+            b.switch(
+                t.i32,
+                fmt_swz,
+                slow_call_bb,
+                &[
+                    (b.c_u32(fmt_default_swz(SwTypedFormat::R32Sint)), bb_r32),
+                    (b.c_u32(fmt_default_swz(SwTypedFormat::R32G32B32Sint)), bb_rgb32),
+                ],
+            );
+
+            // Inline R32_SINT (identity swizzle).
+            b.set_bb(bb_r32);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Sint), oob_bb);
+            let ep32 = emit_bounds_check(&b, va, coord64, byte_size, 4, oob_bb);
+            let x32 = load_elem_u32(&b, ep32, 0, 32, true);
+            let r32 = b.pack_read_ret(orig_retty, b.make_v4i32(x32, b.c_i32(0), b.c_i32(0), b.c_i32(1)));
+            b.ret_val(r32);
+
+            // Inline R32G32B32_SINT (identity swizzle, Apple7-9 software RGB32 fallback).
+            b.set_bb(bb_rgb32);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32G32B32Sint), oob_bb);
+            let ep12 = emit_bounds_check(&b, va, coord64, byte_size, 12, oob_bb);
+            let x = load_elem_u32(&b, ep12, 0, 32, true);
+            let y = load_elem_u32(&b, ep12, 4, 32, true);
+            let z = load_elem_u32(&b, ep12, 8, 32, true);
+            let r12 = b.pack_read_ret(orig_retty, b.make_v4i32(x, y, z, b.c_i32(1)));
+            b.ret_val(r12);
+
+            b.set_bb(oob_bb);
+            let zvec = b.c_null(t.v4i32);
+            let r_oob = b.pack_read_ret(orig_retty, zvec);
+            b.ret_val(r_oob);
+
+            b.set_bb(slow_call_bb);
+            let slow_only_mask = (ALL_READ_SINT_MASK
+                & !(tbuf_format_bit(SwTypedFormat::R32Sint) | tbuf_format_bit(SwTypedFormat::R32G32B32Sint)))
+                | TBUF_SWIZZLE_BIT;
+            gate_fc_bits(&b, fc_mask, slow_only_mask, oob_bb);
             let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
             let r = b.emit_call_val(slow_fnty, slow_vid, &[va, md, coord]);
             b.ret_val(r);
@@ -3606,6 +3661,8 @@ fn emit_wrapper_fn(
             let va_ptr = b.bitcast(va_gep, t.i8_p1_p2);
             let va = b.load(va_ptr, t.i8_p1, 4);
             let coord = b.param(2);
+            let coord64 = b.zext(coord, t.i64);
+            let byte_size = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
             let fmt_swz = b.binop(fmt32, b.c_u32(0x000f_ff3f), BINOP_AND);
             let bb_r32f = b.new_bb();
             let bb_rgba8 = b.new_bb();
@@ -3625,10 +3682,8 @@ fn emit_wrapper_fn(
 
             // Inline R32_FLOAT (identity swizzle).
             b.set_bb(bb_r32f);
-            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Float), slow_call_bb);
-            let c64_f = b.zext(coord, t.i64);
-            let bs_f = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
-            let ep_f = emit_bounds_check(&b, va, c64_f, bs_f, 4, oob_bb);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Float), oob_bb);
+            let ep_f = emit_bounds_check(&b, va, coord64, byte_size, 4, oob_bb);
             let xf = load_elem_f32(&b, ep_f, 0, false);
             let f0 = b.c_f32(0.0);
             let f1 = b.c_f32(1.0);
@@ -3637,10 +3692,8 @@ fn emit_wrapper_fn(
 
             // Inline R8G8B8A8_UNORM (identity swizzle, single 32-bit load).
             b.set_bb(bb_rgba8);
-            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R8G8B8A8Unorm), slow_call_bb);
-            let c64_8 = b.zext(coord, t.i64);
-            let bs_8 = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
-            let ep_8 = emit_bounds_check(&b, va, c64_8, bs_8, 4, oob_bb);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R8G8B8A8Unorm), oob_bb);
+            let ep_8 = emit_bounds_check(&b, va, coord64, byte_size, 4, oob_bb);
             let raw8 = load_elem_u32(&b, ep_8, 0, 32, false);
             let m8 = b.c_u32(0xff);
             let inv8 = 1.0f32 / 255.0;
@@ -3653,10 +3706,8 @@ fn emit_wrapper_fn(
 
             // Inline R10G10B10A2_UNORM (identity swizzle, single 32-bit load).
             b.set_bb(bb_10a2);
-            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R10G10B10A2Unorm), slow_call_bb);
-            let c64_10 = b.zext(coord, t.i64);
-            let bs_10 = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
-            let ep_10 = emit_bounds_check(&b, va, c64_10, bs_10, 4, oob_bb);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R10G10B10A2Unorm), oob_bb);
+            let ep_10 = emit_bounds_check(&b, va, coord64, byte_size, 4, oob_bb);
             let raw10 = load_elem_u32(&b, ep_10, 0, 32, false);
             let m10 = b.c_u32(0x3ff);
             let r10 = unorm_to_f32(&b, b.binop(raw10, m10, BINOP_AND), 1.0 / 1023.0);
@@ -3672,6 +3723,12 @@ fn emit_wrapper_fn(
             b.ret_val(r_oob);
 
             b.set_bb(slow_call_bb);
+            let slow_only_mask = (ALL_READ_F32_MASK
+                & !(tbuf_format_bit(SwTypedFormat::R32Float)
+                    | tbuf_format_bit(SwTypedFormat::R8G8B8A8Unorm)
+                    | tbuf_format_bit(SwTypedFormat::R10G10B10A2Unorm)))
+                | TBUF_SWIZZLE_BIT;
+            gate_fc_bits(&b, fc_mask, slow_only_mask, oob_bb);
             let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
             let r = b.emit_call_val(slow_fnty, slow_vid, &[va, md, coord]);
             b.ret_val(r);
@@ -3682,6 +3739,8 @@ fn emit_wrapper_fn(
             let va = b.load(va_ptr, t.i8_p1, 4);
             let coord = b.param(1);
             let val = b.param(2);
+            let coord64 = b.zext(coord, t.i64);
+            let byte_size = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
             let bb_r32 = b.new_bb();
             let bb_r16 = b.new_bb();
             let done_bb = b.new_bb();
@@ -3697,19 +3756,15 @@ fn emit_wrapper_fn(
             );
 
             b.set_bb(bb_r32);
-            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Uint), slow_call_bb);
-            let c64_32 = b.zext(coord, t.i64);
-            let bs_32 = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
-            let ep_32 = emit_bounds_check(&b, va, c64_32, bs_32, 4, done_bb);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Uint), done_bb);
+            let ep_32 = emit_bounds_check(&b, va, coord64, byte_size, 4, done_bb);
             let x32 = b.extractelt(val, b.c_i32(0));
             store_elem_int(&b, ep_32, 0, x32, 32);
             b.ret_void();
 
             b.set_bb(bb_r16);
-            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R16Uint), slow_call_bb);
-            let c64_16 = b.zext(coord, t.i64);
-            let bs_16 = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
-            let ep_16 = emit_bounds_check(&b, va, c64_16, bs_16, 2, done_bb);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R16Uint), done_bb);
+            let ep_16 = emit_bounds_check(&b, va, coord64, byte_size, 2, done_bb);
             let x16 = saturate_int(&b, b.extractelt(val, b.c_i32(0)), 16, false);
             store_elem_int(&b, ep_16, 0, x16, 16);
             b.ret_void();
@@ -3718,6 +3773,9 @@ fn emit_wrapper_fn(
             b.ret_void();
 
             b.set_bb(slow_call_bb);
+            let slow_only_mask = ALL_WRITE_UINT_MASK
+                & !(tbuf_format_bit(SwTypedFormat::R32Uint) | tbuf_format_bit(SwTypedFormat::R16Uint));
+            gate_fc_bits(&b, fc_mask, slow_only_mask, done_bb);
             let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
             b.emit_call_void(slow_fnty, slow_vid, &[va, md, coord, val]);
             b.ret_void();
@@ -3735,7 +3793,7 @@ fn emit_wrapper_fn(
             b.cond_br(is_r32, bb_r32, slow_call_bb);
 
             b.set_bb(bb_r32);
-            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Sint), slow_call_bb);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Sint), done_bb);
             let c64 = b.zext(coord, t.i64);
             let bs = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
             let ep = emit_bounds_check(&b, va, c64, bs, 4, done_bb);
@@ -3747,6 +3805,8 @@ fn emit_wrapper_fn(
             b.ret_void();
 
             b.set_bb(slow_call_bb);
+            let slow_only_mask = ALL_WRITE_SINT_MASK & !tbuf_format_bit(SwTypedFormat::R32Sint);
+            gate_fc_bits(&b, fc_mask, slow_only_mask, done_bb);
             let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
             b.emit_call_void(slow_fnty, slow_vid, &[va, md, coord, val]);
             b.ret_void();
@@ -3764,7 +3824,7 @@ fn emit_wrapper_fn(
             b.cond_br(is_r32, bb_r32, slow_call_bb);
 
             b.set_bb(bb_r32);
-            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Float), slow_call_bb);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Float), done_bb);
             let c64 = b.zext(coord, t.i64);
             let bs = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
             let ep = emit_bounds_check(&b, va, c64, bs, 4, done_bb);
@@ -3776,6 +3836,8 @@ fn emit_wrapper_fn(
             b.ret_void();
 
             b.set_bb(slow_call_bb);
+            let slow_only_mask = ALL_WRITE_F32_MASK & !tbuf_format_bit(SwTypedFormat::R32Float);
+            gate_fc_bits(&b, fc_mask, slow_only_mask, done_bb);
             let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
             b.emit_call_void(slow_fnty, slow_vid, &[va, md, coord, val]);
             b.ret_void();

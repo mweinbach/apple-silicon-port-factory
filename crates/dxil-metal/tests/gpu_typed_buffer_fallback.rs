@@ -1718,4 +1718,147 @@ fn air_tbuf_inline_hot_formats_oob_and_custom_swizzle_on_metal_gpu() {
     assert!((rf2[0][0] - 0.6).abs() < 1e-4 && (rf2[0][1] - 0.4).abs() < 1e-4 && (rf2[0][2] - 0.2).abs() < 1e-4 && (rf2[0][3] - 1.0).abs() < 1e-4, "swizzled RGBA8Unorm: {:?}", rf2[0]);
     assert_eq!(ru2[0], [0, 70_000, 70_000, 0], "swizzled R32Uint must bypass inline fast path");
     assert_eq!(rs2[0], [1, -42, 0, -42], "swizzled R32Sint must bypass inline fast path");
+
+    // Pass 3: R16Uint inline ReadU32 and R32G32B32Sint inline ReadS32 (in-bounds, OOB, and
+    // non-identity swizzle bypass) on the default full-mask pipeline.
+    let src_rgb32 = alloc_buf(32);
+    unsafe {
+        let pu16 = src_u.contents().as_ptr() as *mut u16;
+        std::ptr::write_unaligned(pu16, 0xBEEFu16);
+        std::ptr::write_unaligned(pu16.add(1), 0x1234u16);
+        let prgb = src_rgb32.contents().as_ptr() as *mut i32;
+        std::ptr::write_unaligned(prgb, -11);
+        std::ptr::write_unaligned(prgb.add(1), 22);
+        std::ptr::write_unaligned(prgb.add(2), -33);
+        std::ptr::write_unaligned(prgb.add(3), 99);
+    }
+    let run_2_with = |pso_cur: &ProtocolObject<dyn MTLComputePipelineState>, extra: &ProtocolObject<dyn MTLBuffer>| {
+        unsafe {
+            std::ptr::write_unaligned(
+                args_buf.contents().as_ptr() as *mut Args,
+                Args {
+                    f_descs: desc_buf.gpuAddress(),
+                    u_descs: desc_buf.gpuAddress() + 48,
+                    s_descs: desc_buf.gpuAddress() + 96,
+                    out_f: out_f.gpuAddress(),
+                    out_u: out_u.gpuAddress(),
+                    out_s: out_s.gpuAddress(),
+                    out_w: out_w.gpuAddress(),
+                },
+            );
+        }
+        let cb = queue.commandBuffer().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(pso_cur);
+        unsafe { enc.setBuffer_offset_atIndex(Some(&args_buf), 0, 0) };
+        for r in [
+            ProtocolObject::from_ref(&*src_f),
+            ProtocolObject::from_ref(&*dst_f),
+            ProtocolObject::from_ref(&*src_u),
+            ProtocolObject::from_ref(&*dst_u),
+            ProtocolObject::from_ref(&*src_s),
+            ProtocolObject::from_ref(&*dst_s),
+            ProtocolObject::from_ref(&*out_f),
+            ProtocolObject::from_ref(&*out_u),
+            ProtocolObject::from_ref(&*out_s),
+            ProtocolObject::from_ref(&*out_w),
+            ProtocolObject::from_ref(&*desc_buf),
+            ProtocolObject::from_ref(extra),
+        ] {
+            enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: 2, height: 1, depth: 1 },
+            MTLSize { width: 1, height: 1, depth: 1 },
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "GPU err: {:?}", cb.error());
+    };
+    write_descs(&[
+        sw(&src_f, 4, SwTypedFormat::R8G8B8A8Unorm, DEFAULT_SWIZZLE),
+        sw(&dst_f, 4, SwTypedFormat::R32Float, DEFAULT_SWIZZLE),
+        sw(&src_u, 2, SwTypedFormat::R16Uint, DEFAULT_SWIZZLE),
+        sw(&dst_u, 2, SwTypedFormat::R16Uint, DEFAULT_SWIZZLE),
+        sw(&src_rgb32, 12, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+        sw(&dst_s, 4, SwTypedFormat::R32Sint, DEFAULT_SWIZZLE),
+    ]);
+    run_2_with(&pso, &src_rgb32);
+    let ru3: [[u32; 4]; 2] = unsafe { *(out_u.contents().as_ptr() as *const [[u32; 4]; 2]) };
+    let rs3: [[i32; 4]; 2] = unsafe { *(out_s.contents().as_ptr() as *const [[i32; 4]; 2]) };
+    assert_eq!(ru3[0], [0xBEEF, 0, 0, 1], "R16Uint read");
+    assert_eq!(ru3[1], [0, 0, 0, 0], "OOB R16Uint read must return all zeros");
+    assert_eq!(rs3[0], [-11, 22, -33, 1], "inline R32G32B32Sint read");
+    assert_eq!(rs3[1], [0, 0, 0, 0], "OOB inline R32G32B32Sint read must return all zeros");
+
+    // Non-identity swizzles on R16Uint and R32G32B32Sint must route through slow helper swizzle epilogue.
+    write_descs(&[
+        sw(&src_f, 4, SwTypedFormat::R8G8B8A8Unorm, DEFAULT_SWIZZLE),
+        sw(&dst_f, 4, SwTypedFormat::R32Float, DEFAULT_SWIZZLE),
+        sw(&src_u, 2, SwTypedFormat::R16Uint, swz_grr0),
+        sw(&dst_u, 2, SwTypedFormat::R16Uint, DEFAULT_SWIZZLE),
+        sw(&src_rgb32, 12, SwTypedFormat::R32G32B32Sint, swz_bgra),
+        sw(&dst_s, 4, SwTypedFormat::R32Sint, DEFAULT_SWIZZLE),
+    ]);
+    run_2_with(&pso, &src_rgb32);
+    let ru3_swz: [[u32; 4]; 2] = unsafe { *(out_u.contents().as_ptr() as *const [[u32; 4]; 2]) };
+    let rs3_swz: [[i32; 4]; 2] = unsafe { *(out_s.contents().as_ptr() as *const [[i32; 4]; 2]) };
+    assert_eq!(ru3_swz[0], [0, 0xBEEF, 0xBEEF, 0], "swizzled R16Uint must bypass inline fast path");
+    assert_eq!(rs3_swz[0], [-33, 22, -11, 1], "swizzled R32G32B32Sint must bypass inline fast path");
+
+    // Pass 4: Inline-only specialized PSO (no TBUF_SWIZZLE_BIT, only inline formats enabled,
+    // so `slow_call_bb` is completely dead-code-eliminated by `gate_fc_bits(slow_only_mask)`).
+    let r_inline_only = tbuf_format_bit(SwTypedFormat::R8G8B8A8Unorm)
+        | tbuf_format_bit(SwTypedFormat::R32Uint)
+        | tbuf_format_bit(SwTypedFormat::R32G32B32Sint);
+    let w_inline_only = tbuf_format_bit(SwTypedFormat::R32Float)
+        | tbuf_format_bit(SwTypedFormat::R16Uint)
+        | tbuf_format_bit(SwTypedFormat::R32Sint);
+    let fcv_inline = MTLFunctionConstantValues::new();
+    unsafe {
+        fcv_inline.setConstantValue_type_withName(
+            std::ptr::NonNull::new(&r_inline_only as *const u64 as *mut std::ffi::c_void).unwrap(),
+            MTLDataType::ULong,
+            &NSString::from_str(TBUF_READ_MASK_FC_NAME),
+        );
+        fcv_inline.setConstantValue_type_withName(
+            std::ptr::NonNull::new(&w_inline_only as *const u64 as *mut std::ffi::c_void).unwrap(),
+            MTLDataType::ULong,
+            &NSString::from_str(TBUF_WRITE_MASK_FC_NAME),
+        );
+    }
+    let fn_inline = lib
+        .newFunctionWithName_constantValues_error(&NSString::from_str("test_tbuf_all"), &fcv_inline)
+        .expect("inline-only specialized function");
+    let pso_inline = device
+        .newComputePipelineStateWithFunction_error(&fn_inline)
+        .expect("inline-only specialized PSO");
+    unsafe {
+        let pu32 = src_u.contents().as_ptr() as *mut u32;
+        std::ptr::write_unaligned(pu32, 0xBEEFu32);
+        std::ptr::write_unaligned(dst_f.contents().as_ptr() as *mut u32, 0);
+        std::ptr::write_unaligned(dst_u.contents().as_ptr() as *mut u16, 0);
+        std::ptr::write_unaligned(dst_s.contents().as_ptr() as *mut i32, 0);
+    }
+    write_descs(&[
+        sw(&src_f, 4, SwTypedFormat::R8G8B8A8Unorm, DEFAULT_SWIZZLE),
+        sw(&dst_f, 4, SwTypedFormat::R32Float, DEFAULT_SWIZZLE),
+        sw(&src_u, 4, SwTypedFormat::R32Uint, DEFAULT_SWIZZLE),
+        sw(&dst_u, 2, SwTypedFormat::R16Uint, DEFAULT_SWIZZLE),
+        sw(&src_rgb32, 12, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+        sw(&dst_s, 4, SwTypedFormat::R32Sint, DEFAULT_SWIZZLE),
+    ]);
+    run_2_with(&pso_inline, &src_rgb32);
+    let rf4: [[f32; 4]; 2] = unsafe { *(out_f.contents().as_ptr() as *const [[f32; 4]; 2]) };
+    let ru4: [[u32; 4]; 2] = unsafe { *(out_u.contents().as_ptr() as *const [[u32; 4]; 2]) };
+    let rs4: [[i32; 4]; 2] = unsafe { *(out_s.contents().as_ptr() as *const [[i32; 4]; 2]) };
+    assert!((rf4[0][0] - 0.2).abs() < 1e-4 && (rf4[0][3] - 1.0).abs() < 1e-4, "inline-only RGBA8: {:?}", rf4[0]);
+    assert_eq!(ru4[0], [0xBEEF, 0, 0, 1], "inline-only R32Uint read");
+    assert_eq!(rs4[0], [-11, 22, -33, 1], "inline-only R32G32B32Sint read");
+    unsafe {
+        assert!((f32::from_bits(std::ptr::read_unaligned(dst_f.contents().as_ptr() as *const u32)) - 0.2).abs() < 1e-4);
+        assert_eq!(std::ptr::read_unaligned(dst_u.contents().as_ptr() as *const u16), 0xBEEFu16);
+        assert_eq!(std::ptr::read_unaligned(dst_s.contents().as_ptr() as *const i32), -11i32);
+    }
 }
