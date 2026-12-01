@@ -1325,6 +1325,11 @@ pub(super) struct SplitPend {
     pub(super) blit_req: [u32; 7],
     pub(super) as_req: [u32; 7],
     pub(super) soft_req: [[u32; 7]; 2],
+    /// True iff `blit_after` currently holds only `MTLStages::Blit` obligations
+    /// added by consecutive `resolve_counters` calls (so disjoint consecutive
+    /// `ResolveQueryData(TIMESTAMP)` calls do not force a dummy compute encoder
+    /// between them).
+    pub(super) blit_from_ts_resolve_only: bool,
 }
 
 impl Default for SplitPend {
@@ -1344,6 +1349,7 @@ impl Default for SplitPend {
             blit_req: [0; 7],
             as_req: [0; 7],
             soft_req: [[0; 7]; 2],
+            blit_from_ts_resolve_only: false,
         }
     }
 }
@@ -1410,6 +1416,7 @@ impl SplitPend {
             self.frag_after |= after;
             self.disp_after |= after;
             self.blit_after |= after;
+            self.blit_from_ts_resolve_only = false;
             self.as_after |= after;
             merge_req_for_after(&mut self.vtx_req, after, &req);
             merge_req_for_after(&mut self.frag_req, after, &req);
@@ -1432,6 +1439,7 @@ impl SplitPend {
         }
         if before.contains(MTLStages::Blit) {
             self.blit_after |= after;
+            self.blit_from_ts_resolve_only = false;
             merge_req_for_after(&mut self.blit_req, after, &req);
         }
         if before.contains(MTLStages::AccelerationStructure) {
@@ -1493,6 +1501,7 @@ impl SplitPend {
         }
         if !other.blit_after.is_empty() {
             self.blit_after |= other.blit_after;
+            self.blit_from_ts_resolve_only = false;
             merge_req_for_after(&mut self.blit_req, other.blit_after, req);
         }
         if !other.as_after.is_empty() {
@@ -1516,6 +1525,9 @@ impl SplitPend {
         self.vtx_after |= other.vtx_after;
         self.frag_after |= other.frag_after;
         self.disp_after |= other.disp_after;
+        if !other.blit_after.is_empty() {
+            self.blit_from_ts_resolve_only = false;
+        }
         self.blit_after |= other.blit_after;
         self.as_after |= other.as_after;
         merge_req_for_after(&mut self.vtx_req, other.vtx_after, &other.vtx_req);
@@ -1582,6 +1594,7 @@ impl SplitPend {
         if op_stage.contains(MTLStages::Blit) && !self.blit_after.is_empty() {
             let ba = std::mem::replace(&mut self.blit_after, MTLStages::empty());
             let br = std::mem::take(&mut self.blit_req);
+            self.blit_from_ts_resolve_only = false;
             a |= ba;
             b |= MTLStages::Blit;
             merge_req_for_after(&mut req, ba, &br);
@@ -2228,6 +2241,12 @@ pub(super) struct BarrierState {
     pub(super) vis_buf_blit_read: Vec<usize>,
     pub(super) vis_buf_cs_read: Vec<usize>,
     pub(super) ts_buf_blit_read: bool,
+    pub(super) enc_wrote_readback: bool,
+    pub(super) ts_buf_resolved: bool,
+    pub(super) ts_blit_list_synced: bool,
+    pub(super) ts_cb_written: bool,
+    pub(super) ts_resolve_ranges: Vec<(u64, u64)>,
+    pub(super) ts_resolved_slots: Vec<(usize, usize, usize)>,
     pub(super) split_barriers: Vec<(usize, u32, u32, u32, [u32; 7])>,
     pub(super) opening_render_split_ok: bool,
     pub(super) opening_clear_frag_cap: Option<(MTLStages, [u32; 7])>,
@@ -2350,6 +2369,12 @@ impl BarrierState {
             vis_buf_blit_read: Vec::new(),
             vis_buf_cs_read: Vec::new(),
             ts_buf_blit_read: false,
+            enc_wrote_readback: false,
+            ts_buf_resolved: false,
+            ts_blit_list_synced: false,
+            ts_cb_written: false,
+            ts_resolve_ranges: Vec::new(),
+            ts_resolved_slots: Vec::new(),
             split_barriers: Vec::new(),
             opening_render_split_ok: false,
             opening_clear_frag_cap: None,
@@ -2440,6 +2465,12 @@ impl BarrierState {
         self.vis_buf_blit_read.clear();
         self.vis_buf_cs_read.clear();
         self.ts_buf_blit_read = false;
+        self.enc_wrote_readback = false;
+        self.ts_buf_resolved = false;
+        self.ts_blit_list_synced = false;
+        self.ts_cb_written = false;
+        self.ts_resolve_ranges.clear();
+        self.ts_resolved_slots.clear();
         self.split_barriers.clear();
         self.opening_render_split_ok = false;
         self.enc_blit_only_sync = false;

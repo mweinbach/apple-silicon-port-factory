@@ -4631,3 +4631,428 @@ fn pipeline_statistics_query_gpu_roundtrip_and_slot_reuse() {
     };
     assert_eq!(rec1, PipelineStatisticsData1::default());
 }
+
+#[test]
+fn timestamp_query_stage_masked_blit_resolve_and_staged_flush_on_gpu() {
+    use crate::metal::query::{heap_type as qh_type, QueryHeap};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let Some((rs, pso)) = build_g48_vs_srv_ps_cb0_pso("ts_blit_sync") else { return };
+    let q = Queue::new(ListType::Direct, "ts_blit_sync queue").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let cb_up = test_buffer(256, heap_type::UPLOAD, 0);
+    let buf_srv = test_buffer(64, heap_type::UPLOAD, 0);
+    let rt = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
+    let dst_rb = test_buffer(64, heap_type::READBACK, 0);
+    let dst_def = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let dst_def_rb = test_buffer(64, heap_type::READBACK, 0);
+    let staged_rb = test_buffer(64, heap_type::READBACK, 0);
+    for r in [&cb_up, &buf_srv, &rt, &dst_rb, &dst_def, &dst_def_rb, &staged_rb] {
+        r.register_ptr();
+    }
+    for r in [&dst_rb, &dst_def_rb, &staged_rb] {
+        unsafe {
+            std::ptr::write_bytes(r.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+        }
+    }
+    let rtv = TargetView::rtv(&rt, None).unwrap();
+    let qh_direct = QueryHeap::new(qh_type::TIMESTAMP, 8).unwrap();
+    assert!(qh_direct.timestamps.is_some(), "small timestamp heap should use direct counter heap");
+    let qh_staged = QueryHeap::new(qh_type::TIMESTAMP, 1_048_576).unwrap();
+    assert!(
+        qh_staged.timestamp_buffer.is_some(),
+        "oversized timestamp heap should use staged timestamp buffer"
+    );
+
+    let _guard = gpu_stats_lock();
+    let qb_int0 = stats::c::qb_internal.load(Relaxed);
+    let qb_all0 = stats::c::q_barrier_all.load(Relaxed);
+    let qb_trail0 = stats::c::qb_list_trail.load(Relaxed);
+
+    // 1) Direct timestamp heap:
+    //    - slot 0 inside render pass
+    //    - slot 1 at CB level (Encoder::None)
+    //    - consecutive disjoint ResolveQueryData calls into dst_rb[0] and dst_rb[1]
+    //    - followed by an unrelated draw pass (must NOT emit FullWhy::Internal or All->All!)
+    //    - also ResolveQueryData into DEFAULT buffer `dst_def`, then Transition COPY_DEST->COPY_SOURCE
+    //      and CopyBufferRegion into `dst_def_rb`.
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+    l.gfx_root.set_root_signature(rs.clone()).unwrap();
+    l.gfx_root.set_descriptor(0, cb_up.gpu_va).unwrap();
+    l.gfx_root.set_descriptor(1, buf_srv.gpu_va).unwrap();
+    l.set_render_targets(vec![rtv.clone()], None);
+    l.gfx.topology = 4;
+    l.set_graphics_pipeline(pso.clone());
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    l.draw(3, 1, 0, 0).unwrap();
+    l.write_timestamp(&qh_direct, 0).unwrap();
+    l.end_encoder();
+    l.write_timestamp(&qh_direct, 1).unwrap();
+
+    // Two back-to-back disjoint resolves to `dst_rb` even with an unrelated `COPY_SOURCE -> COPY_DEST`
+    // transition pending after a Render-first pass (`list_unwaited_cs == true`): must NOT open dummy
+    // compute encoders or escalate to `q_barrier_all`.
+    let unrelated_buf = test_buffer(64, heap_type::DEFAULT, 0);
+    unrelated_buf.register_ptr();
+    l.barrier_list(&[Barrier::Transition(
+        &unrelated_buf as *const Resource as usize,
+        STATE_COPY_SOURCE,
+        STATE_COPY_DEST,
+    )]);
+    let cs_before_disjoint = stats::c::compute_enc.load(Relaxed);
+    l.resolve_timestamps(&qh_direct, 0, 1, &dst_rb, 0).unwrap();
+    l.resolve_timestamps(&qh_direct, 1, 1, &dst_rb, 8).unwrap();
+    assert_eq!(
+        stats::c::compute_enc.load(Relaxed) - cs_before_disjoint,
+        0,
+        "disjoint READBACK ResolveQueryData(TIMESTAMP) calls must not open dummy compute encoders even with unrelated COPY_DEST pending"
+    );
+    // Consume `unrelated_buf`'s COPY_DEST transition cleanly before closing `l`.
+    l.copy_buffer(&unrelated_buf, 0, &cb_up, 0, 16).unwrap();
+
+    // Follow with an unrelated draw pass (must not trigger qb_internal or q_barrier_all).
+    l.draw(3, 1, 0, 0).unwrap();
+
+    // Resolve into a DEFAULT buffer, transition COPY_DEST -> COPY_SOURCE, and copy to readback.
+    l.resolve_timestamps(&qh_direct, 0, 2, &dst_def, 0).unwrap();
+    l.barrier_list(&[Barrier::Transition(
+        &dst_def as *const Resource as usize,
+        STATE_COPY_DEST,
+        STATE_COPY_SOURCE,
+    )]);
+    l.copy_buffer(&dst_def_rb, 0, &dst_def, 0, 16).unwrap();
+
+    // 2) Staged timestamp heap: write in open render pass and flush at same-list resolve + close.
+    //    `flush_staged_timestamps` must keep `ts_scratch_cursor` advancing monotonically so
+    //    the second draw + EndQuery writes a disjoint scratch slot rather than racing the
+    //    preceding Blit resolve on slot 0.
+    l.draw(3, 1, 0, 0).unwrap();
+    l.write_timestamp(&qh_staged, 0).unwrap();
+    assert_eq!(l.ts_scratch_cursor, 1);
+    l.resolve_timestamps(&qh_staged, 0, 1, &staged_rb, 0).unwrap();
+    assert_eq!(
+        l.ts_scratch_cursor, 1,
+        "stage-masked flush_staged_timestamps must not rewind ts_scratch_cursor onto in-flight slot 0"
+    );
+    l.draw(3, 1, 0, 0).unwrap();
+    l.write_timestamp(&qh_staged, 1).unwrap();
+    assert_eq!(
+        l.ts_scratch_cursor, 2,
+        "post-flush staged timestamp must allocate fresh disjoint scratch slot 1"
+    );
+    l.close().unwrap();
+
+    assert_eq!(
+        stats::c::qb_internal.load(Relaxed) - qb_int0,
+        0,
+        "direct and staged timestamp resolves must emit zero FullWhy::Internal barriers"
+    );
+    assert_eq!(
+        stats::c::q_barrier_all.load(Relaxed) - qb_all0,
+        0,
+        "direct and staged timestamp resolves must emit zero All->All queue barriers"
+    );
+    assert_eq!(
+        stats::c::qb_list_trail.load(Relaxed) - qb_trail0,
+        0,
+        "trailing flush_staged_timestamps at close must not emit a qb_list_trail dummy encoder"
+    );
+
+    // 3) Cross-list resolve of both direct and staged slots written in list 1, plus
+    //    overlapping WAW resolve and UAV -> COPY_DEST pre-resolve sync.
+    let direct_l2_rb = test_buffer(64, heap_type::READBACK, 0);
+    let uav_then_ts_def = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_then_ts_rb = test_buffer(64, heap_type::READBACK, 0);
+    for r in [&direct_l2_rb, &uav_then_ts_def, &uav_then_ts_rb] {
+        r.register_ptr();
+    }
+    unsafe {
+        std::ptr::write_bytes(direct_l2_rb.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+        std::ptr::write_bytes(uav_then_ts_rb.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+    }
+    let mut uav_desc = [0u8; 40];
+    uav_desc[0..4].copy_from_slice(&42u32.to_le_bytes()); // R32_UINT
+    uav_desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // BUFFER
+    uav_desc[16..20].copy_from_slice(&16u32.to_le_bytes()); // NumElements = 16
+
+    let mut l2 = CommandList::new(ListType::Direct).unwrap();
+    let qb_all_l2_0 = stats::c::q_barrier_all.load(Relaxed);
+    let cs_enc_l2_0 = stats::c::compute_enc.load(Relaxed);
+    l2.begin(&alloc).unwrap();
+    // List-start direct resolve into READBACK (must not open a tracked compute encoder or
+    // emit q_barrier_all) + overlapping WAW onto offset 0 (slot 0 then slot 1 -> slot 1 wins).
+    l2.resolve_timestamps(&qh_direct, 0, 1, &direct_l2_rb, 0).unwrap();
+    l2.resolve_timestamps(&qh_direct, 1, 1, &direct_l2_rb, 0).unwrap();
+    assert_eq!(
+        stats::c::compute_enc.load(Relaxed) - cs_enc_l2_0,
+        0,
+        "READBACK list-start and WAW timestamp resolves must not open tracked compute encoders"
+    );
+    assert_eq!(
+        stats::c::q_barrier_all.load(Relaxed) - qb_all_l2_0,
+        0,
+        "READBACK list-start and WAW timestamp resolves must not emit q_barrier_all"
+    );
+    // CopyBufferRegion into READBACK followed by ResolveQueryData onto the SAME offset 0:
+    // closing the copy encoder emits queue-wide `Blit -> Blit` so the timestamp overwrites `cb_up`.
+    let copy_then_ts_rb = test_buffer(64, heap_type::READBACK, 0);
+    copy_then_ts_rb.register_ptr();
+    unsafe {
+        std::ptr::write_bytes(copy_then_ts_rb.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+    }
+    l2.copy_buffer(&copy_then_ts_rb, 0, &cb_up, 0, 16).unwrap();
+    l2.resolve_timestamps(&qh_direct, 0, 1, &copy_then_ts_rb, 0).unwrap();
+    // UAV clear -> Transition(UAV -> COPY_DEST) -> ResolveQueryData into `uav_then_ts_def`.
+    l2.clear_uav(
+        &uav_then_ts_def,
+        Some(&uav_desc),
+        ClearValue::Uint([0xDEAD_BEEF; 4]),
+        &[],
+    )
+    .unwrap();
+    l2.barrier_list(&[Barrier::Transition(
+        &uav_then_ts_def as *const Resource as usize,
+        STATE_UAV,
+        STATE_COPY_DEST,
+    )]);
+    l2.resolve_timestamps(&qh_direct, 0, 1, &uav_then_ts_def, 0).unwrap();
+    l2.barrier_list(&[Barrier::Transition(
+        &uav_then_ts_def as *const Resource as usize,
+        STATE_COPY_DEST,
+        STATE_COPY_SOURCE,
+    )]);
+    l2.copy_buffer(&uav_then_ts_rb, 0, &uav_then_ts_def, 0, 16).unwrap();
+    // Cross-list staged resolve of slot 1 written in list 1.
+    l2.resolve_timestamps(&qh_staged, 1, 1, &staged_rb, 8).unwrap();
+    l2.close().unwrap();
+
+    q.submit(&[&l.cb, &l2.cb]);
+    q.wait_idle();
+    alloc.reset();
+
+    let direct_rb: [u64; 2] = unsafe {
+        let p = dst_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    let def_rb: [u64; 2] = unsafe {
+        let p = dst_def_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    let stg_rb: [u64; 2] = unsafe {
+        let p = staged_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    let waw_val: u64 = unsafe { *(direct_l2_rb.buffer().unwrap().contents().as_ptr() as *const u64) };
+    let copy_then_ts_val: u64 =
+        unsafe { *(copy_then_ts_rb.buffer().unwrap().contents().as_ptr() as *const u64) };
+    let uav_ts: [u64; 2] = unsafe {
+        let p = uav_then_ts_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    assert!(direct_rb[0] > 0, "direct slot 0 timestamp must be non-zero: {direct_rb:?}");
+    assert!(
+        direct_rb[1] >= direct_rb[0],
+        "direct slot 1 must be >= slot 0: {direct_rb:?}"
+    );
+    assert_eq!(
+        def_rb, direct_rb,
+        "DEFAULT buffer resolve + COPY_DEST->COPY_SOURCE copy must match readback resolve"
+    );
+    assert_eq!(
+        waw_val, direct_rb[1],
+        "overlapping ResolveQueryData WAW onto offset 0 must resolve slot 1 after slot 0"
+    );
+    assert_eq!(
+        copy_then_ts_val, direct_rb[0],
+        "CopyBufferRegion(READBACK) -> ResolveQueryData(READBACK) onto offset 0 must order Blit->Blit so timestamp wins"
+    );
+    assert_eq!(
+        uav_ts[0], direct_rb[0],
+        "UAV clear -> Transition(UAV->COPY_DEST) -> ResolveQueryData must write slot 0 timestamp"
+    );
+    assert_eq!(
+        uav_ts[1], 0xDEAD_BEEF_DEAD_BEEFu64,
+        "untouched dword range after resolved timestamp must retain UAV clear pattern"
+    );
+    assert!(stg_rb[0] > 0, "staged slot 0 timestamp must be non-zero: {stg_rb:?}");
+    assert!(
+        stg_rb[1] >= stg_rb[0],
+        "cross-list staged slot 1 must be >= slot 0: {stg_rb:?}"
+    );
+
+    // 4) Out-of-recording-order submission (`[B, A]`): record list A (slot 0 -> ooo_rb[0])
+    //    then list B (slot 1 -> ooo_rb[0]) into the same READBACK range, then submit `[B, A]`
+    //    in reverse recording order. List A's pre-resolve Blit->Blit barrier must order A
+    //    after B so slot 0 wins deterministically regardless of recording order.
+    let ooo_rb = test_buffer(64, heap_type::READBACK, 0);
+    ooo_rb.register_ptr();
+    unsafe {
+        std::ptr::write_bytes(ooo_rb.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+    }
+    let mut l_a = CommandList::new(ListType::Direct).unwrap();
+    let mut l_b = CommandList::new(ListType::Direct).unwrap();
+    l_a.begin(&alloc).unwrap();
+    l_a.resolve_timestamps(&qh_direct, 0, 1, &ooo_rb, 0).unwrap();
+    l_a.close().unwrap();
+    l_b.begin(&alloc).unwrap();
+    l_b.resolve_timestamps(&qh_direct, 1, 1, &ooo_rb, 0).unwrap();
+    l_b.close().unwrap();
+    q.submit(&[&l_b.cb, &l_a.cb]);
+    q.wait_idle();
+    alloc.reset();
+    let ooo_val: u64 = unsafe { *(ooo_rb.buffer().unwrap().contents().as_ptr() as *const u64) };
+    assert_eq!(
+        ooo_val, direct_rb[0],
+        "submitting [B, A] out of recording order must order A's resolve after B's so slot 0 wins"
+    );
+
+    // 5) Staged scratch rollover (> SCRATCH_SLICE_LEN) and forced scratch-slot reuse
+    //    (simulated pool exhaustion) + direct heap same-slot reuse in one command list.
+    let slice_len = crate::metal::query::SCRATCH_SLICE_LEN;
+    let roll_count = (slice_len + 2) as u32;
+    let roll_rb = test_buffer((roll_count as u64) * 8, heap_type::READBACK, 0);
+    let pre_reuse_rb = test_buffer(64, heap_type::READBACK, 0);
+    let post_reuse_rb = test_buffer(64, heap_type::READBACK, 0);
+    let direct_reuse_rb = test_buffer(64, heap_type::READBACK, 0);
+    for r in [&roll_rb, &pre_reuse_rb, &post_reuse_rb, &direct_reuse_rb] {
+        r.register_ptr();
+    }
+    unsafe {
+        std::ptr::write_bytes(
+            roll_rb.buffer().unwrap().contents().as_ptr() as *mut u8,
+            0,
+            (roll_count as usize) * 8,
+        );
+        for r in [&pre_reuse_rb, &post_reuse_rb, &direct_reuse_rb] {
+            std::ptr::write_bytes(r.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+        }
+    }
+
+    let mut l_reuse = CommandList::new(ListType::Direct).unwrap();
+    l_reuse.begin(&alloc).unwrap();
+    l_reuse.gfx_root.set_root_signature(rs.clone()).unwrap();
+    l_reuse.gfx_root.set_descriptor(0, cb_up.gpu_va).unwrap();
+    l_reuse.gfx_root.set_descriptor(1, buf_srv.gpu_va).unwrap();
+    l_reuse.set_render_targets(vec![rtv], None);
+    l_reuse.gfx.topology = 4;
+    l_reuse.set_graphics_pipeline(pso.clone());
+    l_reuse.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+
+    // 5a) Rollover past `SCRATCH_SLICE_LEN` acquires a fresh disjoint lease pinned to `alloc`.
+    let qb_all_roll0 = stats::c::q_barrier_all.load(Relaxed);
+    for i in 0..roll_count {
+        l_reuse.draw(3, 1, 0, 0).unwrap();
+        l_reuse.write_timestamp(&qh_staged, i).unwrap();
+        if i == 0 || i as usize == slice_len - 1 {
+            l_reuse.resolve_timestamps(&qh_staged, i, 1, &roll_rb, i as u64 * 8).unwrap();
+        }
+    }
+    assert!(
+        !alloc.ts_scratch_leases.lock().unwrap().is_empty(),
+        "exceeding SCRATCH_SLICE_LEN must retire the full scratch lease to the allocator"
+    );
+    assert_eq!(
+        stats::c::q_barrier_all.load(Relaxed) - qb_all_roll0,
+        0,
+        "staged scratch lease rollover must not emit q_barrier_all"
+    );
+    l_reuse.resolve_timestamps(&qh_staged, 0, roll_count, &roll_rb, 0).unwrap();
+
+    // 5b) Forced scratch-slot reuse (disable rollover by clearing `ts_scratch_keep` once the
+    //     current lease is full): resolve the prior batch into `pre_reuse_rb`, then reuse
+    //     resolved slots 0 and 1 after draws into `post_reuse_rb`. Reusing resolved scratch
+    //     slots must close the open render encoder and serialize via CB-level timestamps.
+    let pre_q_idx = roll_count;
+    while l_reuse.ts_scratch_cursor < slice_len {
+        l_reuse.draw(3, 1, 0, 0).unwrap();
+        l_reuse.write_timestamp(&qh_staged, pre_q_idx).unwrap();
+    }
+    l_reuse
+        .resolve_timestamps(&qh_staged, pre_q_idx, 1, &pre_reuse_rb, 0)
+        .unwrap();
+    let saved_keep = l_reuse.ts_scratch_keep.take();
+    l_reuse.draw(3, 1, 0, 0).unwrap();
+    l_reuse.write_timestamp(&qh_staged, pre_q_idx + 1).unwrap();
+    assert!(
+        matches!(l_reuse.enc, Encoder::None),
+        "reusing a resolved scratch slot (slot 0) must close the open render encoder for CB-level sync"
+    );
+    assert!(l_reuse.bar.ts_cb_written);
+    l_reuse.draw(3, 1, 0, 0).unwrap();
+    l_reuse.write_timestamp(&qh_staged, pre_q_idx + 2).unwrap();
+    assert!(
+        matches!(l_reuse.enc, Encoder::None),
+        "reusing a second resolved scratch slot (slot 1) must also serialize via CB-level timestamp"
+    );
+    l_reuse.ts_scratch_keep = saved_keep;
+    l_reuse
+        .resolve_timestamps(&qh_staged, pre_q_idx + 1, 2, &post_reuse_rb, 0)
+        .unwrap();
+
+    // 6) Direct `QueryHeap(TIMESTAMP)` same-slot reuse in one command list:
+    //    draw -> EndQuery(0) -> ResolveQueryData(0 -> [0]) -> draw -> EndQuery(0) -> ResolveQueryData(0 -> [1]).
+    l_reuse.draw(3, 1, 0, 0).unwrap();
+    l_reuse.write_timestamp(&qh_direct, 0).unwrap();
+    l_reuse.resolve_timestamps(&qh_direct, 0, 1, &direct_reuse_rb, 0).unwrap();
+    l_reuse.draw(3, 1, 0, 0).unwrap();
+    l_reuse.write_timestamp(&qh_direct, 0).unwrap();
+    assert!(
+        matches!(l_reuse.enc, Encoder::None),
+        "reusing a resolved direct timestamp slot must close the open render encoder before writing"
+    );
+    l_reuse.resolve_timestamps(&qh_direct, 0, 1, &direct_reuse_rb, 8).unwrap();
+    l_reuse.close().unwrap();
+
+    q.submit(&[&l_reuse.cb]);
+    q.wait_idle();
+    alloc.reset();
+
+    let roll_vals: Vec<u64> = unsafe {
+        let p = roll_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        (0..roll_count as usize).map(|i| *p.add(i)).collect()
+    };
+    assert!(
+        roll_vals.iter().all(|&v| v > 0),
+        "all {roll_count} rolled staged timestamps must be non-zero: {:?}",
+        &roll_vals[..4]
+    );
+    assert!(
+        roll_vals[slice_len - 1] >= roll_vals[0] && roll_vals[slice_len] >= roll_vals[slice_len - 1],
+        "staged rollover timestamps across lease boundary must be monotonic: first={} last_l1={} first_l2={}",
+        roll_vals[0],
+        roll_vals[slice_len - 1],
+        roll_vals[slice_len]
+    );
+    let pre_reuse_val: u64 = unsafe { *(pre_reuse_rb.buffer().unwrap().contents().as_ptr() as *const u64) };
+    let post_reuse_vals: [u64; 2] = unsafe {
+        let p = post_reuse_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    assert!(
+        pre_reuse_val > 0 && post_reuse_vals[0] >= pre_reuse_val && post_reuse_vals[1] >= post_reuse_vals[0],
+        "forced scratch-slot reuse must preserve pre-reuse timestamp and order post-reuse writes monotonically: pre={pre_reuse_val}, post={post_reuse_vals:?}"
+    );
+    let dir_reuse: [u64; 2] = unsafe {
+        let p = direct_reuse_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    assert!(
+        dir_reuse[0] > 0 && dir_reuse[1] >= dir_reuse[0],
+        "direct same-slot reuse timestamps must be non-zero and monotonic: {dir_reuse:?}"
+    );
+}

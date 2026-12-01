@@ -232,6 +232,7 @@ impl CommandList {
         // earlier producer. Cleared only when drained, on a full `All -> PRE_RASTER` barrier, or
         // on `BarrierState::reset()`.
         self.bar.list_blit_unwaited_stages = MTLStages::empty();
+        let had_ts = self.enc_ts_count > 0;
         self.enc_ts_count = 0;
         let enc = std::mem::replace(&mut self.enc, Encoder::None);
         if matches!(enc, Encoder::None) {
@@ -245,6 +246,16 @@ impl CommandList {
                 self.enc_vis_buf = None;
                 self.enc_vis_reset = false;
                 self.enc_vis_used_indices.clear();
+                if had_ts && !legacy_barriers() && barrier_masks() {
+                    // Order encoder-level `EndQuery(TIMESTAMP)` writes before any subsequent
+                    // `resolveCounterHeap` (`MTLStages::Blit`) on this queue without stalling
+                    // Vertex, Fragment, or Dispatch stages.
+                    e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        MTLStages::All,
+                        MTLStages::Blit,
+                        MTL4VisibilityOptions::Device,
+                    );
+                }
                 e.endEncoding();
                 if had_open_occl {
                     self.occl_drew = true;
@@ -523,7 +534,17 @@ impl CommandList {
                 }
             }
             Encoder::Compute(e) => {
-                if std::mem::replace(&mut self.bar.ts_buf_blit_read, false) {
+                let had_ts_blit_read = std::mem::replace(&mut self.bar.ts_buf_blit_read, false);
+                let had_rb_write = std::mem::replace(&mut self.bar.enc_wrote_readback, false);
+                if had_ts && !legacy_barriers() && barrier_masks() {
+                    e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        MTLStages::All,
+                        MTLStages::Blit,
+                        MTL4VisibilityOptions::Device,
+                    );
+                } else if had_ts_blit_read
+                    || (had_rb_write && !legacy_barriers() && barrier_masks())
+                {
                     e.barrierAfterStages_beforeQueueStages_visibilityOptions(
                         MTLStages::Blit,
                         MTLStages::Blit,
@@ -1769,6 +1790,15 @@ impl CommandList {
         self.bar.opening_blit_nonfrag_safe = false;
         self.bar.opening_blit_explicit_after = None;
         if let Some(e) = &out {
+            if let Some(&dst) = touch.first() {
+                if dst != 0
+                    && unsafe {
+                        (*(dst as *const Resource)).heap.Type == crate::types::heap_type::READBACK
+                    }
+                {
+                    self.bar.enc_wrote_readback = true;
+                }
+            }
             for &r in touch {
                 if r != 0 {
                     unsafe { (*(r as *const Resource)).mark_gpu_used() };

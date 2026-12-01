@@ -223,8 +223,8 @@ pub struct CommandList {
     pub(super) ts_scratch_lease: Option<super::query::TimestampScratchLease>,
     /// Next slot offset within `ts_scratch_lease` (`0..SCRATCH_SLICE_LEN`).
     pub(super) ts_scratch_cursor: usize,
-    /// Bound `CommandAllocator`'s scratch-lease retention list (transferred on `close()`).
-    ts_scratch_keep: Option<Arc<Mutex<Vec<super::query::TimestampScratchLease>>>>,
+    /// Bound `CommandAllocator`'s scratch-lease retention list (transferred on `close()` or lease rollover).
+    pub(super) ts_scratch_keep: Option<Arc<Mutex<Vec<super::query::TimestampScratchLease>>>>,
     /// Number of D3D12 `writeTimestampWithGranularity` calls issued on the open encoder
     /// (Apple AGX silently drops the 5th+ timestamp inside a single encoder to 0).
     pub(super) enc_ts_count: u8,
