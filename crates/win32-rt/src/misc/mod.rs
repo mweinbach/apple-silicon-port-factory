@@ -220,6 +220,7 @@ pub mod mfmediaengine;
 pub mod mfmp4srcsnk;
 pub mod mfplat;
 pub mod mfplay;
+pub mod mfreadwrite;
 pub mod mfsrcsnk;
 pub mod mfwmaaec;
 pub mod mgmtapi;

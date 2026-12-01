@@ -7,6 +7,7 @@
 pub mod com;
 pub mod context;
 pub mod device;
+pub mod interop;
 pub mod resources;
 pub mod sm5;
 pub mod state;
@@ -25,8 +26,12 @@ use com::*;
 use device::D3d11Device;
 use types::*;
 
-pub static EXPORTS: &[crate::Export] =
-    exports![D3D11CreateDevice, D3D11CreateDeviceAndSwapChain, D3D11On12CreateDevice];
+pub static EXPORTS: &[crate::Export] = exports![
+    D3D11CreateDevice,
+    D3D11CreateDeviceAndSwapChain,
+    D3D11On12CreateDevice,
+    CreateDirect3D11DeviceFromDXGIDevice
+];
 
 fn d3d11_disabled() -> bool {
     std::env::var("PORT_D3D11").is_ok_and(|v| v == "0")
@@ -324,6 +329,14 @@ pub unsafe extern "win64" fn D3D11On12CreateDevice(
         }
         Err(hr) => hr,
     }
+}
+
+pub unsafe extern "win64" fn CreateDirect3D11DeviceFromDXGIDevice(
+    dxgi_device: *mut c_void,
+    graphics_device: *mut *mut c_void,
+) -> HRESULT {
+    register_names();
+    interop::create_direct3d11_device_from_dxgi_device(dxgi_device, graphics_device)
 }
 
 /// Pure-integer leaf D3D11 COM vtable methods (<= 8 integer args, no XMM args/ret,
