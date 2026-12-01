@@ -2,7 +2,7 @@
 //! occlusion queries, and counter resolution commands.
 
 use super::opts::{barrier_masks, legacy_barriers, timestamp_granularity};
-use super::state::{note_frag_resolve_dst, Encoder, FullWhy};
+use super::state::{note_frag_resolve_dst, Encoder, FullWhy, StageSync, STAGE_BLIT};
 use super::CommandList;
 use crate::metal::encstats as stats;
 use crate::metal::passtiming as pt;
@@ -11,6 +11,39 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::Message;
 use objc2_metal::*;
+use std::sync::{Mutex, OnceLock};
+
+/// Maximum tracked destination GPU-VA ranges from recent `resolveCounterHeap` calls
+/// for cross-list WAW overlap detection without opening unnecessary Blit barriers.
+const RECENT_TS_RANGE_CAP: usize = 256;
+
+fn recent_ts_resolve_ranges() -> &'static Mutex<Vec<(u64, u64, usize, u64)>> {
+    static R: OnceLock<Mutex<Vec<(u64, u64, usize, u64)>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
+}
+
+fn check_recent_ts_overlap(lo: u64, hi: u64) -> bool {
+    let g = recent_ts_resolve_ranges().lock().unwrap();
+    g.iter().any(|&(a, b, _, _)| lo < b && a < hi)
+}
+
+fn record_recent_ts_range(lo: u64, hi: u64, list_ptr: usize, synced_blit_queue: bool) {
+    let cur_epoch = crate::metal::queue::submit_epoch();
+    let mut g = recent_ts_resolve_ranges().lock().unwrap();
+    if synced_blit_queue {
+        // Queue-wide `Blit -> Blit` ordered every prior resolve in this list and every
+        // resolve from already-submitted lists (`ep < cur_epoch`); retain entries from
+        // concurrently-recorded unsubmitted lists on other threads.
+        g.retain(|&(_, _, lp, ep)| lp != list_ptr && ep >= cur_epoch);
+    } else if g.len() >= RECENT_TS_RANGE_CAP {
+        if let Some(pos) = g.iter().position(|&(_, _, _, ep)| ep < cur_epoch) {
+            g.remove(pos);
+        } else {
+            g.remove(0);
+        }
+    }
+    g.push((lo, hi, list_ptr, cur_epoch));
+}
 
 /// One side of `CopyTextureRegion` (`D3D12_TEXTURE_COPY_LOCATION`).
 #[derive(Clone, Copy)]
@@ -1038,16 +1071,165 @@ impl CommandList {
         }
     }
 
+    /// Emit a lightweight barrier-only compute encoder (`after -> Blit`, then
+    /// `Blit -> Blit` queue-wide) before a command-buffer-level `resolveCounterHeap`
+    /// without invoking pass-timing (`pt_open`) or disturbing `ListStart` compute/
+    /// graphics stage-sync state.
+    fn emit_pre_resolve_blit_barrier(&mut self, after: MTLStages) {
+        if after.is_empty() {
+            return;
+        }
+        if let Some(e) = self.cb.computeCommandEncoder() {
+            e.barrierAfterQueueStages_beforeStages_visibilityOptions(
+                after,
+                MTLStages::Blit,
+                MTL4VisibilityOptions::Device,
+            );
+            e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                MTLStages::Blit,
+                MTLStages::Blit,
+                MTL4VisibilityOptions::Device,
+            );
+            e.endEncoding();
+        }
+    }
+
     /// Resolve counter heap entries into GPU memory (outside any encoder);
-    /// later work sees the data after a barrier.
+    /// `resolveCounterHeap` executes in `MTLStages::Blit`, so under stage-masked
+    /// barriers we synchronize with `Blit` instead of forcing an `All -> All`
+    /// (`FullWhy::Internal`) queue drain.
     pub(crate) fn resolve_counters(
         &mut self,
         h: &crate::metal::query::MtlCounterHeap,
         range: objc2_foundation::NSRange,
         dst: MTL4BufferRange,
+        dst_res_id: usize,
+        dst_is_readback: bool,
     ) {
         self.bar.has_gpu_work = true;
         stats::inc(&stats::c::q_resolve);
+        let masked = !legacy_barriers() && barrier_masks();
+        if masked {
+            // If a Compute encoder is currently open and copied into a DEFAULT buffer in
+            // Blit without timestamp-close sync, release its Blit writes before closing.
+            if !dst_is_readback
+                && self.enc_ts_count == 0
+                && self.bar.enc_ran_stages.contains(MTLStages::Blit)
+            {
+                if let Encoder::Compute(e) = &self.enc {
+                    e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        MTLStages::Blit,
+                        MTLStages::Blit,
+                        MTL4VisibilityOptions::Device,
+                    );
+                }
+            }
+            // Closing any open encoder flushes its `had_ts` (`All -> Blit`),
+            // `enc_wrote_readback` (`Blit -> Blit`), and deferred `rp_write_split`.
+            self.end_encoder();
+
+            let dst_lo = dst.bufferAddress;
+            let dst_hi = dst_lo.saturating_add(dst.length);
+            let dst_aliased =
+                dst_res_id != 0 && unsafe { (*(dst_res_id as *const Resource)).may_alias_placed() };
+            let ts_ranges_overlap = dst_aliased
+                || self
+                    .bar
+                    .ts_resolve_ranges
+                    .iter()
+                    .any(|&(lo, hi)| dst_lo < hi && lo < dst_hi)
+                || check_recent_ts_overlap(dst_lo, dst_hi);
+            let has_blit_pend = self.bar.pend_before.intersects(MTLStages::Blit)
+                || !self.bar.split_pend.blit_after.is_empty();
+            let only_disjoint_ts_resolve = has_blit_pend
+                && self.bar.split_pend.blit_from_ts_resolve_only
+                && !ts_ranges_overlap;
+            let non_list_full_barrier =
+                self.bar.needs_barrier && self.bar.full_why != FullWhy::ListStart;
+            let list_start_pending = (self.bar.needs_barrier
+                && self.bar.full_why == FullWhy::ListStart)
+                || !self.bar.list_sync_compute.is_empty();
+
+            let mut pre_after = MTLStages::empty();
+            if non_list_full_barrier {
+                pre_after = MTLStages::All;
+            } else if dst_is_readback {
+                // D3D12 READBACK buffers are permanently COPY_DEST (Blit-only): prior
+                // timestamp encoders already emitted queue-wide `All -> Blit` on close,
+                // and prior `Copy*` encoders touching READBACK buffers emitted `Blit -> Blit`
+                // on close. Only overlapping `resolveCounterHeap` ranges need a Blit sync.
+                if ts_ranges_overlap {
+                    pre_after |= MTLStages::Blit;
+                }
+            } else {
+                if list_start_pending {
+                    pre_after |= self
+                        .explicit_list_start_blit_after(&[dst_res_id])
+                        .unwrap_or(MTLStages::All);
+                }
+                if has_blit_pend && !only_disjoint_ts_resolve {
+                    if !self.bar.split_pend.blit_after.is_empty() {
+                        pre_after |= self.bar.split_pend.blit_after;
+                    } else if self.bar.pend_before.intersects(MTLStages::Blit) {
+                        pre_after |= self.bar.pend_after;
+                    }
+                }
+                if ts_ranges_overlap {
+                    pre_after |= MTLStages::Blit;
+                }
+            }
+
+            let synced_blit_queue = !pre_after.is_empty();
+            if synced_blit_queue {
+                self.emit_pre_resolve_blit_barrier(pre_after);
+                self.bar.ts_resolve_ranges.clear();
+                if !dst_is_readback && !only_disjoint_ts_resolve {
+                    self.bar.split_pend.blit_after = MTLStages::empty();
+                    self.bar.split_pend.blit_req = [0; 7];
+                    self.bar.split_pend.blit_from_ts_resolve_only = false;
+                    self.sync_legacy_from_split();
+                }
+            }
+
+            unsafe {
+                self.cb
+                    .resolveCounterHeap_withRange_intoBuffer_waitFence_updateFence(
+                        h, range, dst, None, None,
+                    )
+            };
+            self.bar.stage_sync[STAGE_BLIT] = StageSync::default();
+            self.bar.stage_gen[STAGE_BLIT] = self.bar.stage_gen[STAGE_BLIT].wrapping_add(1);
+            let keep_ts_only =
+                (!dst_is_readback && synced_blit_queue) || !has_blit_pend || only_disjoint_ts_resolve;
+            self.add_pend(MTLStages::Blit, MTLStages::Blit);
+            if keep_ts_only {
+                self.bar.split_pend.blit_from_ts_resolve_only = true;
+                if !only_disjoint_ts_resolve {
+                    self.bar.ts_resolve_ranges.clear();
+                }
+                self.bar.ts_resolve_ranges.push((dst_lo, dst_hi));
+            } else if dst_is_readback {
+                self.bar.ts_resolve_ranges.push((dst_lo, dst_hi));
+            }
+            let list_ptr = self as *const CommandList as usize;
+            record_recent_ts_range(
+                dst_lo,
+                dst_hi,
+                list_ptr,
+                synced_blit_queue && pre_after.contains(MTLStages::Blit),
+            );
+            if dst_res_id != 0 {
+                if !self.bar.list_start_blit_tainted.contains(&dst_res_id) {
+                    self.bar.list_start_blit_tainted.push(dst_res_id);
+                }
+                if self.ib_tight_active() {
+                    self.ib_add_obl_tight(dst_res_id, MTLStages::Blit, MTLStages::Blit);
+                } else {
+                    self.ib_note(dst_res_id);
+                }
+            }
+            return;
+        }
         self.end_encoder();
         unsafe {
             self.cb
@@ -1071,30 +1253,47 @@ impl CommandList {
             self.ts_scratch_cursor = 0;
             return;
         };
+        let masked = !legacy_barriers() && barrier_masks();
         // Ensure any in-flight encoder work writing timestamps (or reading a timestamp
         // backing buffer in Blit) completes before `resolveCounterHeap` (MTLStages::Blit).
-        match &self.enc {
-            Encoder::Render(e) => {
-                e.barrierAfterStages_beforeQueueStages_visibilityOptions(
-                    MTLStages::All,
-                    MTLStages::Blit,
-                    MTL4VisibilityOptions::Device,
-                );
+        if masked {
+            self.end_encoder();
+        } else {
+            match &self.enc {
+                Encoder::Render(e) => {
+                    e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        MTLStages::All,
+                        MTLStages::Blit,
+                        MTL4VisibilityOptions::Device,
+                    );
+                }
+                Encoder::Compute(e) => {
+                    self.bar.ts_buf_blit_read = false;
+                    e.barrierAfterStages_beforeQueueStages_visibilityOptions(
+                        MTLStages::All,
+                        MTLStages::Blit,
+                        MTL4VisibilityOptions::Device,
+                    );
+                }
+                Encoder::None => {}
             }
-            Encoder::Compute(e) => {
-                self.bar.ts_buf_blit_read = false;
-                e.barrierAfterStages_beforeQueueStages_visibilityOptions(
-                    MTLStages::All,
-                    MTLStages::Blit,
-                    MTL4VisibilityOptions::Device,
-                );
-            }
-            Encoder::None => {}
+            self.end_encoder();
         }
-        self.end_encoder();
         self.bar.has_gpu_work = true;
         let pending = std::mem::take(&mut self.pending_staged_ts);
         self.ts_scratch_cursor = 0;
+        let mut synced_blit = false;
+        if masked {
+            let need_blit_waw = self.bar.ts_buf_resolved
+                || pending
+                    .iter()
+                    .any(|p| check_recent_ts_overlap(p.dst_gpu_va, p.dst_gpu_va.saturating_add(8)));
+            if need_blit_waw {
+                self.emit_pre_resolve_blit_barrier(MTLStages::Blit);
+                synced_blit = true;
+            }
+        }
+        let list_ptr = self as *const CommandList as usize;
         let mut i = 0;
         while i < pending.len() {
             let first = &pending[i];
@@ -1121,9 +1320,29 @@ impl CommandList {
                         &lease_heap, range, dst, None, None,
                     );
             }
+            if masked {
+                record_recent_ts_range(
+                    dst.bufferAddress,
+                    dst.bufferAddress.saturating_add(dst.length),
+                    list_ptr,
+                    synced_blit && i == 0,
+                );
+            }
             i += run_len;
         }
-        self.need_full(FullWhy::Internal);
+        if masked {
+            let had_non_ts_blit = !self.bar.split_pend.blit_after.is_empty()
+                && !self.bar.split_pend.blit_from_ts_resolve_only;
+            self.bar.ts_buf_resolved = true;
+            self.bar.stage_sync[STAGE_BLIT] = StageSync::default();
+            self.bar.stage_gen[STAGE_BLIT] = self.bar.stage_gen[STAGE_BLIT].wrapping_add(1);
+            self.add_pend(MTLStages::Blit, MTLStages::Blit);
+            if !had_non_ts_blit {
+                self.bar.split_pend.blit_from_ts_resolve_only = true;
+            }
+        } else {
+            self.need_full(FullWhy::Internal);
+        }
     }
 
     /// Arm (`Some`, resetting its slot) or disarm (`None`) the occlusion query that

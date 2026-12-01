@@ -794,10 +794,13 @@ impl super::cmdlist::CommandList {
             return Ok(());
         }
         if let Some(h) = heap.timestamps.as_deref() {
+            let dst_is_readback = dst.heap.Type == crate::types::heap_type::READBACK;
             self.resolve_counters(
                 h,
                 NSRange::new(start as usize, n as usize),
                 MTL4BufferRange { bufferAddress: b.gpuAddress() + offset, length: bytes },
+                dst as *const super::resource::Resource as usize,
+                dst_is_readback,
             );
             return Ok(());
         }

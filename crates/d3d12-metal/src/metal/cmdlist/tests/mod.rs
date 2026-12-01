@@ -4631,3 +4631,248 @@ fn pipeline_statistics_query_gpu_roundtrip_and_slot_reuse() {
     };
     assert_eq!(rec1, PipelineStatisticsData1::default());
 }
+
+#[test]
+fn timestamp_query_stage_masked_blit_resolve_and_staged_flush_on_gpu() {
+    use crate::metal::query::{heap_type as qh_type, QueryHeap};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let Some((rs, pso)) = build_g48_vs_srv_ps_cb0_pso("ts_blit_sync") else { return };
+    let q = Queue::new(ListType::Direct, "ts_blit_sync queue").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let cb_up = test_buffer(256, heap_type::UPLOAD, 0);
+    let buf_srv = test_buffer(64, heap_type::UPLOAD, 0);
+    let rt = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
+    let dst_rb = test_buffer(64, heap_type::READBACK, 0);
+    let dst_def = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let dst_def_rb = test_buffer(64, heap_type::READBACK, 0);
+    let staged_rb = test_buffer(64, heap_type::READBACK, 0);
+    for r in [&cb_up, &buf_srv, &rt, &dst_rb, &dst_def, &dst_def_rb, &staged_rb] {
+        r.register_ptr();
+    }
+    for r in [&dst_rb, &dst_def_rb, &staged_rb] {
+        unsafe {
+            std::ptr::write_bytes(r.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+        }
+    }
+    let rtv = TargetView::rtv(&rt, None).unwrap();
+    let qh_direct = QueryHeap::new(qh_type::TIMESTAMP, 8).unwrap();
+    assert!(qh_direct.timestamps.is_some(), "small timestamp heap should use direct counter heap");
+    let qh_staged = QueryHeap::new(qh_type::TIMESTAMP, 1_048_576).unwrap();
+    assert!(
+        qh_staged.timestamp_buffer.is_some(),
+        "oversized timestamp heap should use staged timestamp buffer"
+    );
+
+    let _guard = gpu_stats_lock();
+    let qb_int0 = stats::c::qb_internal.load(Relaxed);
+    let qb_all0 = stats::c::q_barrier_all.load(Relaxed);
+    let qb_trail0 = stats::c::qb_list_trail.load(Relaxed);
+
+    // 1) Direct timestamp heap:
+    //    - slot 0 inside render pass
+    //    - slot 1 at CB level (Encoder::None)
+    //    - consecutive disjoint ResolveQueryData calls into dst_rb[0] and dst_rb[1]
+    //    - followed by an unrelated draw pass (must NOT emit FullWhy::Internal or All->All!)
+    //    - also ResolveQueryData into DEFAULT buffer `dst_def`, then Transition COPY_DEST->COPY_SOURCE
+    //      and CopyBufferRegion into `dst_def_rb`.
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+    l.gfx_root.set_root_signature(rs.clone()).unwrap();
+    l.gfx_root.set_descriptor(0, cb_up.gpu_va).unwrap();
+    l.gfx_root.set_descriptor(1, buf_srv.gpu_va).unwrap();
+    l.set_render_targets(vec![rtv.clone()], None);
+    l.gfx.topology = 4;
+    l.set_graphics_pipeline(pso.clone());
+    l.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    l.draw(3, 1, 0, 0).unwrap();
+    l.write_timestamp(&qh_direct, 0).unwrap();
+    l.end_encoder();
+    l.write_timestamp(&qh_direct, 1).unwrap();
+
+    // Two back-to-back disjoint resolves to `dst_rb` even with an unrelated `COPY_SOURCE -> COPY_DEST`
+    // transition pending after a Render-first pass (`list_unwaited_cs == true`): must NOT open dummy
+    // compute encoders or escalate to `q_barrier_all`.
+    let unrelated_buf = test_buffer(64, heap_type::DEFAULT, 0);
+    unrelated_buf.register_ptr();
+    l.barrier_list(&[Barrier::Transition(
+        &unrelated_buf as *const Resource as usize,
+        STATE_COPY_SOURCE,
+        STATE_COPY_DEST,
+    )]);
+    let cs_before_disjoint = stats::c::compute_enc.load(Relaxed);
+    l.resolve_timestamps(&qh_direct, 0, 1, &dst_rb, 0).unwrap();
+    l.resolve_timestamps(&qh_direct, 1, 1, &dst_rb, 8).unwrap();
+    assert_eq!(
+        stats::c::compute_enc.load(Relaxed) - cs_before_disjoint,
+        0,
+        "disjoint READBACK ResolveQueryData(TIMESTAMP) calls must not open dummy compute encoders even with unrelated COPY_DEST pending"
+    );
+    // Consume `unrelated_buf`'s COPY_DEST transition cleanly before closing `l`.
+    l.copy_buffer(&unrelated_buf, 0, &cb_up, 0, 16).unwrap();
+
+    // Follow with an unrelated draw pass (must not trigger qb_internal or q_barrier_all).
+    l.draw(3, 1, 0, 0).unwrap();
+
+    // Resolve into a DEFAULT buffer, transition COPY_DEST -> COPY_SOURCE, and copy to readback.
+    l.resolve_timestamps(&qh_direct, 0, 2, &dst_def, 0).unwrap();
+    l.barrier_list(&[Barrier::Transition(
+        &dst_def as *const Resource as usize,
+        STATE_COPY_DEST,
+        STATE_COPY_SOURCE,
+    )]);
+    l.copy_buffer(&dst_def_rb, 0, &dst_def, 0, 16).unwrap();
+
+    // 2) Staged timestamp heap: write in open render pass and flush at same-list resolve + close.
+    l.draw(3, 1, 0, 0).unwrap();
+    l.write_timestamp(&qh_staged, 0).unwrap();
+    l.resolve_timestamps(&qh_staged, 0, 1, &staged_rb, 0).unwrap();
+    l.draw(3, 1, 0, 0).unwrap();
+    l.write_timestamp(&qh_staged, 1).unwrap();
+    l.close().unwrap();
+
+    assert_eq!(
+        stats::c::qb_internal.load(Relaxed) - qb_int0,
+        0,
+        "direct and staged timestamp resolves must emit zero FullWhy::Internal barriers"
+    );
+    assert_eq!(
+        stats::c::q_barrier_all.load(Relaxed) - qb_all0,
+        0,
+        "direct and staged timestamp resolves must emit zero All->All queue barriers"
+    );
+    assert_eq!(
+        stats::c::qb_list_trail.load(Relaxed) - qb_trail0,
+        0,
+        "trailing flush_staged_timestamps at close must not emit a qb_list_trail dummy encoder"
+    );
+
+    // 3) Cross-list resolve of both direct and staged slots written in list 1, plus
+    //    overlapping WAW resolve and UAV -> COPY_DEST pre-resolve sync.
+    let direct_l2_rb = test_buffer(64, heap_type::READBACK, 0);
+    let uav_then_ts_def = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_then_ts_rb = test_buffer(64, heap_type::READBACK, 0);
+    for r in [&direct_l2_rb, &uav_then_ts_def, &uav_then_ts_rb] {
+        r.register_ptr();
+    }
+    unsafe {
+        std::ptr::write_bytes(direct_l2_rb.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+        std::ptr::write_bytes(uav_then_ts_rb.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+    }
+    let mut uav_desc = [0u8; 40];
+    uav_desc[0..4].copy_from_slice(&42u32.to_le_bytes()); // R32_UINT
+    uav_desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // BUFFER
+    uav_desc[16..20].copy_from_slice(&16u32.to_le_bytes()); // NumElements = 16
+
+    let mut l2 = CommandList::new(ListType::Direct).unwrap();
+    let qb_all_l2_0 = stats::c::q_barrier_all.load(Relaxed);
+    let cs_enc_l2_0 = stats::c::compute_enc.load(Relaxed);
+    l2.begin(&alloc).unwrap();
+    // List-start direct resolve into READBACK (must not open a tracked compute encoder or
+    // emit q_barrier_all) + overlapping WAW onto offset 0 (slot 0 then slot 1 -> slot 1 wins).
+    l2.resolve_timestamps(&qh_direct, 0, 1, &direct_l2_rb, 0).unwrap();
+    l2.resolve_timestamps(&qh_direct, 1, 1, &direct_l2_rb, 0).unwrap();
+    assert_eq!(
+        stats::c::compute_enc.load(Relaxed) - cs_enc_l2_0,
+        0,
+        "READBACK list-start and WAW timestamp resolves must not open tracked compute encoders"
+    );
+    assert_eq!(
+        stats::c::q_barrier_all.load(Relaxed) - qb_all_l2_0,
+        0,
+        "READBACK list-start and WAW timestamp resolves must not emit q_barrier_all"
+    );
+    // CopyBufferRegion into READBACK followed by ResolveQueryData onto the SAME offset 0:
+    // closing the copy encoder emits queue-wide `Blit -> Blit` so the timestamp overwrites `cb_up`.
+    let copy_then_ts_rb = test_buffer(64, heap_type::READBACK, 0);
+    copy_then_ts_rb.register_ptr();
+    unsafe {
+        std::ptr::write_bytes(copy_then_ts_rb.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+    }
+    l2.copy_buffer(&copy_then_ts_rb, 0, &cb_up, 0, 16).unwrap();
+    l2.resolve_timestamps(&qh_direct, 0, 1, &copy_then_ts_rb, 0).unwrap();
+    // UAV clear -> Transition(UAV -> COPY_DEST) -> ResolveQueryData into `uav_then_ts_def`.
+    l2.clear_uav(
+        &uav_then_ts_def,
+        Some(&uav_desc),
+        ClearValue::Uint([0xDEAD_BEEF; 4]),
+        &[],
+    )
+    .unwrap();
+    l2.barrier_list(&[Barrier::Transition(
+        &uav_then_ts_def as *const Resource as usize,
+        STATE_UAV,
+        STATE_COPY_DEST,
+    )]);
+    l2.resolve_timestamps(&qh_direct, 0, 1, &uav_then_ts_def, 0).unwrap();
+    l2.barrier_list(&[Barrier::Transition(
+        &uav_then_ts_def as *const Resource as usize,
+        STATE_COPY_DEST,
+        STATE_COPY_SOURCE,
+    )]);
+    l2.copy_buffer(&uav_then_ts_rb, 0, &uav_then_ts_def, 0, 16).unwrap();
+    // Cross-list staged resolve of slot 1 written in list 1.
+    l2.resolve_timestamps(&qh_staged, 1, 1, &staged_rb, 8).unwrap();
+    l2.close().unwrap();
+
+    q.submit(&[&l.cb, &l2.cb]);
+    q.wait_idle();
+    alloc.reset();
+
+    let direct_rb: [u64; 2] = unsafe {
+        let p = dst_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    let def_rb: [u64; 2] = unsafe {
+        let p = dst_def_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    let stg_rb: [u64; 2] = unsafe {
+        let p = staged_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    let waw_val: u64 = unsafe { *(direct_l2_rb.buffer().unwrap().contents().as_ptr() as *const u64) };
+    let copy_then_ts_val: u64 =
+        unsafe { *(copy_then_ts_rb.buffer().unwrap().contents().as_ptr() as *const u64) };
+    let uav_ts: [u64; 2] = unsafe {
+        let p = uav_then_ts_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    assert!(direct_rb[0] > 0, "direct slot 0 timestamp must be non-zero: {direct_rb:?}");
+    assert!(
+        direct_rb[1] >= direct_rb[0],
+        "direct slot 1 must be >= slot 0: {direct_rb:?}"
+    );
+    assert_eq!(
+        def_rb, direct_rb,
+        "DEFAULT buffer resolve + COPY_DEST->COPY_SOURCE copy must match readback resolve"
+    );
+    assert_eq!(
+        waw_val, direct_rb[1],
+        "overlapping ResolveQueryData WAW onto offset 0 must resolve slot 1 after slot 0"
+    );
+    assert_eq!(
+        copy_then_ts_val, direct_rb[0],
+        "CopyBufferRegion(READBACK) -> ResolveQueryData(READBACK) onto offset 0 must order Blit->Blit so timestamp wins"
+    );
+    assert_eq!(
+        uav_ts[0], direct_rb[0],
+        "UAV clear -> Transition(UAV->COPY_DEST) -> ResolveQueryData must write slot 0 timestamp"
+    );
+    assert_eq!(
+        uav_ts[1], 0xDEAD_BEEF_DEAD_BEEFu64,
+        "untouched dword range after resolved timestamp must retain UAV clear pattern"
+    );
+    assert!(stg_rb[0] > 0, "staged slot 0 timestamp must be non-zero: {stg_rb:?}");
+    assert!(
+        stg_rb[1] >= stg_rb[0],
+        "cross-list staged slot 1 must be >= slot 0: {stg_rb:?}"
+    );
+}
