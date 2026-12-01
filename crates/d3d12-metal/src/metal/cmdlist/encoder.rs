@@ -889,7 +889,14 @@ impl CommandList {
         }
         let mut extra = MTLStages::empty();
         let mut has_unknown_narrow_r = false;
-        let mut unsat_narrow_res: Vec<usize> = Vec::new();
+        let mut unsat_narrow_res: Vec<(usize, MTLStages)> = Vec::new();
+        let mut push_unsat = |r: usize, stages: MTLStages| {
+            if let Some(entry) = unsat_narrow_res.iter_mut().find(|e| e.0 == r) {
+                entry.1 |= stages;
+            } else {
+                unsat_narrow_res.push((r, stages));
+            }
+        };
         if self.bar.needs_barrier && self.bar.full_why != FullWhy::ListStart {
             extra = MTLStages::All;
             has_unknown_narrow_r = true;
@@ -920,30 +927,26 @@ impl CommandList {
                     extra |= narrow;
                     if r == 0 {
                         has_unknown_narrow_r = true;
-                    } else if !unsat_narrow_res.contains(&r) {
-                        unsat_narrow_res.push(r);
+                    } else {
+                        push_unsat(r, narrow);
                     }
                 }
             }
             for &(r, _, s0, _, _) in &self.bar.split_barriers {
-                extra |= state_stages_for_res(r, s0);
+                let st = state_stages_for_res(r, s0);
+                extra |= st;
                 if r == 0 {
                     has_unknown_narrow_r = true;
-                } else if !unsat_narrow_res.contains(&r) {
-                    unsat_narrow_res.push(r);
+                } else {
+                    push_unsat(r, st);
                 }
             }
         }
         if extra.is_empty() {
             return;
         }
-        if self.opts.opt_empty_enc_elide && !self.bar.has_gpu_work && !has_unknown_narrow_r {
-            for r in unsat_narrow_res {
-                note_elided_narrow_barrier(r);
-            }
-            return;
-        }
-        let in_open_only = extra != MTLStages::All
+        let in_open_only = self.bar.has_gpu_work
+            && extra != MTLStages::All
             && (extra & self.bar.enc_ran_stages) == extra
             && STAGE_BITS.iter().enumerate().all(|(pi, &b)| {
                 !extra.contains(b)
@@ -951,6 +954,18 @@ impl CommandList {
                         && (self.bar.enc_cur_sync[pi].pre_list_all
                             || self.bar.enc_cur_sync[pi].pre_list_stages.contains(b)))
             });
+        // Avoid emitting heavy queue-draining trailing barriers or opening an extra empty
+        // compute encoder at list close whenever all unsatisfied narrowing transitions target
+        // known resources and no command list has already narrowed a `ListStart` Blit on those
+        // resources (or their backing placed heaps). Future `explicit_list_start_blit_after`
+        // calls on those resources observe the recorded elision and fall back to `All -> Blit`.
+        if self.opts.opt_empty_enc_elide
+            && (!self.bar.has_gpu_work || !in_open_only)
+            && !has_unknown_narrow_r
+            && try_elide_narrow_trail_barriers(&unsat_narrow_res)
+        {
+            return;
+        }
         match &self.enc {
             Encoder::Render(e) if in_open_only => {
                 e.barrierAfterStages_beforeQueueStages_visibilityOptions(
@@ -1003,7 +1018,44 @@ impl CommandList {
     }
 
     #[inline]
+    fn try_claim_list_start_blit_touch(&self, touch: &[usize], omitted_stages: MTLStages) -> bool {
+        if omitted_stages.is_empty() {
+            return true;
+        }
+        let mut claim_ids = [0usize; 8];
+        let mut claim_len = 0usize;
+        let mut claim_overflow: Vec<usize> = Vec::new();
+        for &r in touch {
+            if r == 0 {
+                return false;
+            }
+            let res = unsafe { &*(r as *const Resource) };
+            if res.desc.is_buffer() && res.heap.Type == crate::types::heap_type::UPLOAD {
+                continue;
+            }
+            if claim_len < claim_ids.len() {
+                claim_ids[claim_len] = r;
+                claim_len += 1;
+            } else {
+                if claim_overflow.is_empty() {
+                    claim_overflow.extend_from_slice(&claim_ids);
+                }
+                claim_overflow.push(r);
+            }
+        }
+        let claim_slice = if claim_overflow.is_empty() {
+            &claim_ids[..claim_len]
+        } else {
+            &claim_overflow[..]
+        };
+        try_claim_narrowed_blit_list_start(claim_slice, omitted_stages)
+    }
+
+    #[inline]
     pub(super) fn explicit_list_start_blit_after(&self, touch: &[usize]) -> Option<MTLStages> {
+        const ALL_KNOWN: MTLStages = PRE_RASTER
+            .union(MTLStages::Fragment)
+            .union(COMPUTE_STAGES);
         if touch.is_empty()
             || legacy_barriers()
             || !barrier_masks()
@@ -1015,10 +1067,7 @@ impl CommandList {
         }
         let mut after = MTLStages::empty();
         for &r in touch {
-            if r == 0
-                || self.bar.list_start_blit_tainted.contains(&r)
-                || is_elided_narrow_barrier(r)
-            {
+            if r == 0 || self.bar.list_start_blit_tainted.contains(&r) {
                 return None;
             }
             let res = unsafe { &*(r as *const Resource) };
@@ -1027,9 +1076,7 @@ impl CommandList {
             }
             if res.desc.is_buffer() && res.heap.Type == crate::types::heap_type::READBACK {
                 after |= MTLStages::Blit;
-                continue;
-            }
-            if let Some(&(_, st)) = self.bar.list_start_blit_explicit.iter().find(|e| e.0 == r) {
+            } else if let Some(&(_, st)) = self.bar.list_start_blit_explicit.iter().find(|e| e.0 == r) {
                 after |= st;
             } else {
                 return None;
@@ -1038,6 +1085,10 @@ impl CommandList {
         if after == MTLStages::All
             || (after.contains(MTLStages::Fragment) && after.contains(MTLStages::Dispatch))
         {
+            return None;
+        }
+        let omitted = ALL_KNOWN - after;
+        if !self.try_claim_list_start_blit_touch(touch, omitted) {
             return None;
         }
         Some(after)
@@ -1706,11 +1757,17 @@ impl CommandList {
             // copy (`L3#0`) must wait for prior lists' `Fragment` reads too.
             self.bar.list_sync_compute = MTLStages::All;
         }
-        let nonfrag_safe = (self.opts.opt_empty_enc_elide
-            || self.opts.opt_blit_list_narrow_v2
-            || self.opts.opt_list_boundary_overlap
-            || self.opts.opt_queue_start_stage_exact)
-            && self.is_blit_touch_nonfrag_safe(touch);
+        let list_start_blit_active = !self.bar.has_gpu_work
+            || self.bar.list_unwaited_cs
+            || self.bar.list_cs_unwaited_frag
+            || !self.bar.list_blit_unwaited_stages.is_empty();
+        let nonfrag_safe = list_start_blit_active
+            && (self.opts.opt_empty_enc_elide
+                || self.opts.opt_blit_list_narrow_v2
+                || self.opts.opt_list_boundary_overlap
+                || self.opts.opt_queue_start_stage_exact)
+            && self.is_blit_touch_nonfrag_safe(touch)
+            && self.try_claim_list_start_blit_touch(touch, MTLStages::Fragment);
         if self.opts.opt_queue_start_stage_exact
             && (!self.bar.has_gpu_work || self.bar.list_cs_unwaited_frag)
             && nonfrag_safe
