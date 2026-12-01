@@ -461,6 +461,9 @@ pub(super) const GFX_DIRTY_ALL: u8 = GFX_DIRTY_PSO | GFX_DIRTY_SHARED | GFX_DIRT
 #[derive(Default)]
 pub(super) struct EncRenderCache {
     pub(super) mtl_pso_ptr: usize,
+    /// `air_tbuf` specialization generation of the primary Metal render/mesh PSO currently bound
+    /// on the open encoder (`None` when unbound or after an ICB/utility PSO was bound).
+    pub(super) pso_tbuf_gen: Option<u64>,
     pub(super) ds_ptr: usize,
     pub(super) raster: Option<crate::state::RasterState>,
     pub(super) stencil_refs: Option<(u32, u32)>,
@@ -474,6 +477,7 @@ impl EncRenderCache {
     #[inline]
     pub(super) fn reset(&mut self) {
         self.mtl_pso_ptr = 0;
+        self.pso_tbuf_gen = None;
         self.ds_ptr = 0;
         self.raster = None;
         self.stencil_refs = None;
@@ -497,6 +501,7 @@ impl EncRenderCache {
         }
         e.setRenderPipelineState(pso);
         self.mtl_pso_ptr = ptr;
+        self.pso_tbuf_gen = None;
     }
 
     #[inline]

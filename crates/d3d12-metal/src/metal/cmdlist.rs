@@ -204,6 +204,8 @@ pub struct CommandList {
     compute_pso: Option<Arc<ComputePipeline>>,
     /// The compute PSO is set on the current encoder.
     compute_pso_bound: bool,
+    /// `air_tbuf` specialization generation of the Metal compute PSO currently bound on the open encoder.
+    compute_pso_tbuf_gen: Option<u64>,
     rt_pso: Option<Arc<crate::rt::pipeline::StateObject>>,
     occlusion: Option<super::query::ActiveOcclusion>,
     /// Active `PIPELINE_STATISTICS` / `PIPELINE_STATISTICS1` query recording.
@@ -289,6 +291,7 @@ impl CommandList {
             heap0_cpu: None,
             compute_pso: None,
             compute_pso_bound: false,
+            compute_pso_tbuf_gen: None,
             rt_pso: None,
             occlusion: None,
             pipeline_stats: None,

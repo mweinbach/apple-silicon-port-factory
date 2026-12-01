@@ -1835,9 +1835,10 @@ impl CommandList {
                 m.dispatches += max_count;
                 m.shader = pso.shader.key as u64;
             }
-            let mtl_pso = pso.active_pso()?;
+            let (mtl_pso, gen) = pso.active_pso_with_gen()?;
             e.setComputePipelineState(&mtl_pso);
             self.compute_pso_bound = true;
+            self.compute_pso_tbuf_gen = Some(gen);
             self.bind_table(root);
             let tg = MTLSize {
                 width: pso.threadgroup[0] as usize,
@@ -2502,7 +2503,7 @@ impl CommandList {
             stats::inc(&stats::c::icb_v3_fast);
         }
         if self.opts.opt_icb_batch && indirect_icb::in_pass() && !pt::split() {
-            let _ = p.icb_pso()?;
+            let _ = p.active_icb_pso()?;
             let writes_uav = self.gfx_pso_writes_uav(&p);
             let non_const_patch = !l.patches.is_empty()
                 && self.gfx_root.rs.as_ref().is_none_or(|rs| {

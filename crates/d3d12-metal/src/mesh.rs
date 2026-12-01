@@ -92,6 +92,7 @@ struct MeshTbufSpec {
     base_icb_key: u128,
     spec_read: AtomicU64,
     spec_write: AtomicU64,
+    spec_gen: AtomicU64,
     icb_spec_read: AtomicU64,
     icb_spec_write: AtomicU64,
     has_override: AtomicBool,
@@ -101,7 +102,7 @@ struct MeshTbufSpec {
     plib: Option<Retained<MtlLibrary>>,
     primary_mu: Mutex<Retained<MTL4MeshRenderPipelineDescriptor>>,
     icb_mu: Mutex<Retained<MTL4MeshRenderPipelineDescriptor>>,
-    override_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
+    override_pso: RwLock<Option<(Retained<MtlRenderPipeline>, u64)>>,
     override_icb_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
     retired: Mutex<Vec<Retained<MtlRenderPipeline>>>,
 }
@@ -372,6 +373,7 @@ impl MeshPipeline {
                     base_icb_key: icb_base_key,
                     spec_read: AtomicU64::new(init_r),
                     spec_write: AtomicU64::new(init_w),
+                    spec_gen: AtomicU64::new(0),
                     icb_spec_read: AtomicU64::new(0),
                     icb_spec_write: AtomicU64::new(0),
                     has_override: AtomicBool::new(false),
@@ -522,6 +524,14 @@ impl MeshPipeline {
         })
     }
 
+    /// Monotonic primary-specialization generation (`0` for the initial PSO; incremented on
+    /// every `air_tbuf` primary re-specialization so render encoders sharing this
+    /// `Arc<MeshPipeline>` rebind after another list re-specializes it).
+    #[inline(always)]
+    pub fn tbuf_spec_gen(&self) -> u64 {
+        self.tbuf_spec.as_ref().map_or(0, |s| s.spec_gen.load(Ordering::Acquire))
+    }
+
     /// Returns `true` if a new software typed-buffer format or swizzle was created after this
     /// mesh pipeline's last primary specialization.
     #[inline(always)]
@@ -538,20 +548,27 @@ impl MeshPipeline {
     /// when new software typed-buffer formats appear after PSO creation.
     #[inline(always)]
     pub fn active_pso(&self) -> Result<PsoRef<'_, MtlRenderPipeline>, String> {
+        self.active_pso_with_gen().map(|(pso, _)| pso)
+    }
+
+    /// Like [`Self::active_pso`], also returning the exact primary specialization generation of
+    /// the returned Metal PSO for per-encoder bind tracking across shared pipelines.
+    #[inline(always)]
+    pub fn active_pso_with_gen(&self) -> Result<(PsoRef<'_, MtlRenderPipeline>, u64), String> {
         let Some(ref spec) = self.tbuf_spec else {
-            return Ok(PsoRef::Borrowed(&self.pso));
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
         };
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
         let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
         let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
         if !need_r && !need_w {
             if !spec.has_override.load(Ordering::Acquire) {
-                return Ok(PsoRef::Borrowed(&self.pso));
+                return Ok((PsoRef::Borrowed(&self.pso), 0));
             }
-            if let Some(ref ov) = *spec.override_pso.read().unwrap() {
-                return Ok(PsoRef::Owned(ov.clone()));
+            if let Some((ref ov, gen)) = *spec.override_pso.read().unwrap() {
+                return Ok((PsoRef::Owned(ov.clone()), gen));
             }
-            return Ok(PsoRef::Borrowed(&self.pso));
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
         }
         self.respecialize_tbuf(spec, false)
     }
@@ -571,42 +588,16 @@ impl MeshPipeline {
                 return Ok(PsoRef::Owned(ov.clone()));
             }
         }
-        self.respecialize_tbuf(spec, true)
+        self.respecialize_tbuf(spec, true).map(|(pso, _)| pso)
     }
 
-    #[cold]
-    fn respecialize_tbuf(
+    fn apply_tbuf_function_descriptors(
         &self,
         spec: &MeshTbufSpec,
-        for_icb: bool,
-    ) -> Result<PsoRef<'_, MtlRenderPipeline>, String> {
-        let desc = if for_icb {
-            spec.icb_mu.lock().unwrap()
-        } else {
-            spec.primary_mu.lock().unwrap()
-        };
-        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
-        let eff_r = if spec.has_read { cur_r } else { 0 };
-        let eff_w = if spec.has_write { cur_w } else { 0 };
-        if for_icb {
-            let compiled = spec.has_icb_override.load(Ordering::Acquire);
-            let need_r = spec.has_read && (cur_r & !spec.icb_spec_read.load(Ordering::Acquire)) != 0;
-            let need_w = spec.has_write && (cur_w & !spec.icb_spec_write.load(Ordering::Acquire)) != 0;
-            if compiled && !need_r && !need_w {
-                if let Some(ref ov) = *spec.override_icb_pso.read().unwrap() {
-                    return Ok(PsoRef::Owned(ov.clone()));
-                }
-            }
-        } else {
-            let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
-            let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
-            if !need_r && !need_w {
-                if let Some(ref ov) = *spec.override_pso.read().unwrap() {
-                    return Ok(PsoRef::Owned(ov.clone()));
-                }
-                return Ok(PsoRef::Borrowed(&self.pso));
-            }
-        }
+        desc: &MTL4MeshRenderPipelineDescriptor,
+        eff_r: u64,
+        eff_w: u64,
+    ) {
         if spec.as_has_fc {
             if let (Some(a), Some(l)) = (&self.amplification, &spec.alib) {
                 desc.setObjectFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
@@ -632,6 +623,42 @@ impl MeshPipeline {
                 )));
             }
         }
+    }
+
+    #[cold]
+    fn respecialize_tbuf(
+        &self,
+        spec: &MeshTbufSpec,
+        for_icb: bool,
+    ) -> Result<(PsoRef<'_, MtlRenderPipeline>, u64), String> {
+        let desc = if for_icb {
+            spec.icb_mu.lock().unwrap()
+        } else {
+            spec.primary_mu.lock().unwrap()
+        };
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        let eff_r = if spec.has_read { cur_r } else { 0 };
+        let eff_w = if spec.has_write { cur_w } else { 0 };
+        if for_icb {
+            let compiled = spec.has_icb_override.load(Ordering::Acquire);
+            let need_r = spec.has_read && (cur_r & !spec.icb_spec_read.load(Ordering::Acquire)) != 0;
+            let need_w = spec.has_write && (cur_w & !spec.icb_spec_write.load(Ordering::Acquire)) != 0;
+            if compiled && !need_r && !need_w {
+                if let Some(ref ov) = *spec.override_icb_pso.read().unwrap() {
+                    return Ok((PsoRef::Owned(ov.clone()), 0));
+                }
+            }
+        } else {
+            let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
+            let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
+            if !need_r && !need_w {
+                if let Some((ref ov, gen)) = *spec.override_pso.read().unwrap() {
+                    return Ok((PsoRef::Owned(ov.clone()), gen));
+                }
+                return Ok((PsoRef::Borrowed(&self.pso), 0));
+            }
+        }
+        self.apply_tbuf_function_descriptors(spec, &desc, eff_r, eff_w);
         let base = if for_icb { spec.base_icb_key } else { spec.base_primary_key };
         let key = mix_tbuf_cache_key(base, spec.has_read, spec.has_write, eff_r, eff_w);
         let new_pso = pso_cache()?
@@ -645,16 +672,21 @@ impl MeshPipeline {
             spec.icb_spec_read.store(eff_r, Ordering::Release);
             spec.icb_spec_write.store(eff_w, Ordering::Release);
             spec.has_icb_override.store(true, Ordering::Release);
+            Ok((PsoRef::Owned(new_pso), 0))
         } else {
-            let prev = spec.override_pso.write().unwrap().replace(new_pso.clone());
-            if let Some(old) = prev {
+            let next_gen = spec.spec_gen.load(Ordering::Relaxed).wrapping_add(1);
+            let prev = spec.override_pso.write().unwrap().replace((new_pso.clone(), next_gen));
+            if let Some((old, _)) = prev {
                 spec.retired.lock().unwrap().push(old);
             }
+            // Publish override -> spec_gen -> spec_read/write (Release) so any encoder that
+            // observes !needs_tbuf_respec() (Acquire) is guaranteed to see the bumped spec_gen.
+            spec.has_override.store(true, Ordering::Release);
+            spec.spec_gen.store(next_gen, Ordering::Release);
             spec.spec_read.store(eff_r, Ordering::Release);
             spec.spec_write.store(eff_w, Ordering::Release);
-            spec.has_override.store(true, Ordering::Release);
+            Ok((PsoRef::Owned(new_pso), next_gen))
         }
-        Ok(PsoRef::Owned(new_pso))
     }
 
     /// Lazily compile and return the `MTL4IndirectCommandBufferSupportState::Enabled`
@@ -668,6 +700,7 @@ impl MeshPipeline {
                     let (r, w) = crate::metal::views::active_sw_typed_masks();
                     let eff_r = if spec.has_read { r } else { 0 };
                     let eff_w = if spec.has_write { w } else { 0 };
+                    self.apply_tbuf_function_descriptors(spec, &desc, eff_r, eff_w);
                     let key = mix_tbuf_cache_key(
                         spec.base_icb_key,
                         spec.has_read,
@@ -675,9 +708,16 @@ impl MeshPipeline {
                         eff_r,
                         eff_w,
                     );
-                    pso_cache()?
+                    let pso = pso_cache()?
                         .render_pipeline(Some(key), &desc)
-                        .map_err(|e| format!("mesh ICB render pipeline: {e}"))
+                        .map_err(|e| format!("mesh ICB render pipeline: {e}"))?;
+                    if !spec.has_icb_override.load(Ordering::Acquire) {
+                        *spec.override_icb_pso.write().unwrap() = Some(pso.clone());
+                        spec.icb_spec_read.store(eff_r, Ordering::Release);
+                        spec.icb_spec_write.store(eff_w, Ordering::Release);
+                        spec.has_icb_override.store(true, Ordering::Release);
+                    }
+                    Ok(pso)
                 })
                 .as_deref()
                 .map_err(|e| e.clone());

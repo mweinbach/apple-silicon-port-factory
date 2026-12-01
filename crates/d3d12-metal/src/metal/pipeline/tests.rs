@@ -1673,3 +1673,665 @@ kernel void test_lazy_respec(constant Args& a [[buffer(0)]], uint gid [[thread_p
     );
     crate::metal::views::reset_sw_typed_masks_for_test();
 }
+
+#[test]
+fn shared_compute_pso_rebinds_in_second_cmdlist_after_first_respecializes_on_gpu() {
+    use crate::metal::cmdlist::{CommandAllocator, CommandList};
+    use crate::metal::queue::{ListType, Queue};
+    use crate::metal::resource::Resource;
+    use crate::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
+    use dxil_metal::root_signature::{
+        RootDescriptor, RootDescriptorKind, RootParameter, RootParameterKind, RootSignature,
+        RootSignatureDesc, RootSignatureVersion,
+    };
+    use dxil_metal::runtime::{
+        buffer_metadata_sw, BufferView, DescriptorTableEntry, SwTypedFormat, DEFAULT_SWIZZLE,
+    };
+    use dxil_metal::{CompiledShader, ShaderReflection, ShaderStage, StageInfo};
+    use std::process::Command;
+
+    let Some(d) = crate::metal::device() else {
+        return;
+    };
+
+    // Metal 4 argument table binds root-signature parameters at `buffer(2)`
+    // (`ARGUMENT_BUFFER_BIND_POINT`). Two root descriptors = two `u64` GPU VAs.
+    const MSL_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct DescS {
+    device uchar* va;
+    texture_buffer<int, access::read> tbuf;
+    uint64_t meta;
+};
+struct RootArgs {
+    constant DescS* s;
+    device int4* outS;
+};
+kernel void test_shared_respec(constant RootArgs& a [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+    a.outS[gid] = a.s[0].tbuf.read(gid);
+}
+"#;
+    let tmp_dir =
+        std::env::temp_dir().join(format!("d3d12-tbuf-shared-respec-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let mf = tmp_dir.join("t.metal");
+    let air = tmp_dir.join("t.air");
+    let ml = tmp_dir.join("t.metallib");
+    std::fs::write(&mf, MSL_SRC).expect("write metal");
+    let ok1 = Command::new("xcrun")
+        .args(["metal", "-std=metal4.0", "-O2", "-c"])
+        .arg(&mf)
+        .arg("-o")
+        .arg(&air)
+        .output()
+        .ok()
+        .is_some_and(|o| o.status.success());
+    let ok2 = ok1
+        && Command::new("xcrun")
+            .args(["metallib"])
+            .arg(&air)
+            .arg("-o")
+            .arg(&ml)
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success());
+    let orig = if ok2 { std::fs::read(&ml).ok() } else { None };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let Some(orig_metallib) = orig else {
+        return;
+    };
+
+    let rw = dxil_metal::air_tbuf::rewrite_metallib_typed_buffers_info(&orig_metallib)
+        .expect("air_tbuf must rewrite typed-buffer metallib");
+    let mut refl = ShaderReflection {
+        stage: ShaderStage::Compute,
+        function_name: "test_shared_respec".to_string(),
+        resources: Vec::new(),
+        needs_function_constants: false,
+        function_constants: Vec::new(),
+        info: StageInfo::Compute { threadgroup_size: [1, 1, 1] },
+        json: String::new(),
+    };
+    rw.apply_reflection(&mut refl);
+    let shader = Arc::new(CompiledShader {
+        metallib: rw.metallib,
+        function_name: "test_shared_respec".to_string(),
+        stage: ShaderStage::Compute,
+        reflection: refl,
+        key: dxil_metal::hash::hash128(
+            b"shared_compute_pso_rebinds_in_second_cmdlist_after_first_respecializes_on_gpu",
+        ),
+    });
+
+    let rs = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![
+            RootParameter {
+                kind: RootParameterKind::Descriptor(
+                    RootDescriptorKind::Srv,
+                    RootDescriptor { shader_register: 0, register_space: 0, flags: 0 },
+                ),
+                visibility: 0,
+            },
+            RootParameter {
+                kind: RootParameterKind::Descriptor(
+                    RootDescriptorKind::Uav,
+                    RootDescriptor { shader_register: 0, register_space: 0, flags: 0 },
+                ),
+                visibility: 0,
+            },
+        ],
+        static_samplers: Vec::new(),
+        flags: 0,
+    });
+
+    crate::metal::views::reset_sw_typed_masks_for_test();
+    let shared_pso = Arc::new(
+        ComputePipeline::new_test_from_shader_with_rs(
+            rs.clone(),
+            shader,
+            [1, 1, 1],
+            "tbuf_shared_respec",
+        )
+        .expect("compile initial mask=0 shared compute PSO"),
+    );
+    assert_eq!(shared_pso.tbuf_spec_gen(), 0);
+
+    let mk_buf = |size: u64, label: &str| {
+        Resource::new_committed_default(
+            &ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            },
+            &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+            label,
+        )
+        .unwrap()
+    };
+
+    // Native hardware R32_SINT descriptor for initial dispatches on BOTH command lists.
+    let nat_buf = mk_buf(64, "shared_nat_data");
+    unsafe {
+        std::ptr::write_unaligned(nat_buf.buffer().unwrap().contents().as_ptr() as *mut i32, 777);
+    }
+    let td = MTLTextureDescriptor::new();
+    td.setTextureType(MTLTextureType::TypeTextureBuffer);
+    td.setPixelFormat(MTLPixelFormat::R32Sint);
+    unsafe { td.setWidth(16) };
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    td.setStorageMode(MTLStorageMode::Shared);
+    let nat_tex =
+        nat_buf.buffer().unwrap().newTextureWithDescriptor_offset_bytesPerRow(&td, 0, 64).unwrap();
+    d.add_resident(ProtocolObject::from_ref(&*nat_tex));
+    d.commit_residency();
+    let nat_desc_buf = mk_buf(64, "shared_nat_desc");
+    let nat_entry = DescriptorTableEntry::buffer_view(&BufferView {
+        gpu_va: nat_buf.gpu_va,
+        size: 64,
+        texture_buffer_view_id: unsafe {
+            std::mem::transmute::<MTLResourceID, u64>(nat_tex.gpuResourceID())
+        },
+        texture_view_offset_in_elements: 0,
+        typed_buffer: true,
+    });
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            nat_entry.to_bytes().as_ptr(),
+            nat_desc_buf.buffer().unwrap().contents().as_ptr() as *mut u8,
+            24,
+        );
+    }
+
+    // Software R32G32B32_SINT descriptor used AFTER late format activation.
+    let sw_buf = mk_buf(64, "shared_sw_data");
+    unsafe {
+        std::ptr::write_unaligned(
+            sw_buf.buffer().unwrap().contents().as_ptr() as *mut [i32; 3],
+            [-11, 22, -33],
+        );
+    }
+    let sw_desc_buf = mk_buf(64, "shared_sw_desc");
+    let sw_entry = DescriptorTableEntry {
+        gpu_va: sw_buf.gpu_va,
+        texture_view_id: 0,
+        metadata: buffer_metadata_sw(24, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            sw_entry.to_bytes().as_ptr(),
+            sw_desc_buf.buffer().unwrap().contents().as_ptr() as *mut u8,
+            24,
+        );
+    }
+
+    let out_a = mk_buf(64, "shared_out_a");
+    let out_b = mk_buf(64, "shared_out_b");
+
+    let q = Queue::new(ListType::Direct, "shared_respec_q").unwrap();
+    let alloc_a = CommandAllocator::new(ListType::Direct).unwrap();
+    let alloc_b = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list_a = CommandList::new(ListType::Direct).unwrap();
+    let mut list_b = CommandList::new(ListType::Direct).unwrap();
+    list_a.begin(&alloc_a).unwrap();
+    list_b.begin(&alloc_b).unwrap();
+
+    // Both command lists bind the shared PSO and execute an initial dispatch so both open
+    // encoders have the initial mask=0 Metal PSO bound (`compute_pso_bound == true`).
+    for (list, out) in [(&mut list_a, &out_a), (&mut list_b, &out_b)] {
+        list.compute_root.set_root_signature(rs.clone()).unwrap();
+        list.compute_root.set_descriptor(0, nat_desc_buf.gpu_va).unwrap();
+        list.compute_root.set_descriptor(1, out.gpu_va).unwrap();
+        list.set_compute_pipeline(shared_pso.clone());
+        list.dispatch(1, 1, 1).unwrap();
+    }
+
+    // Late software typed-buffer format arrives while BOTH encoders stay open.
+    crate::metal::views::note_sw_typed_view(SwTypedFormat::R32G32B32Sint, false, false);
+    assert!(shared_pso.needs_tbuf_respec());
+
+    // List A dispatches first: re-specializes `shared_pso`, bumping `tbuf_spec_gen` 0 -> 1
+    // and clearing `shared_pso.needs_tbuf_respec()`.
+    list_a.compute_root.set_descriptor(0, sw_desc_buf.gpu_va).unwrap();
+    list_a.dispatch(1, 1, 1).unwrap();
+    assert!(!shared_pso.needs_tbuf_respec());
+    assert_eq!(shared_pso.tbuf_spec_gen(), 1);
+
+    // List B now dispatches WITHOUT re-calling `set_compute_pipeline`: its open encoder still
+    // had gen=0 bound, so it MUST detect the generation bump and rebind the specialized PSO.
+    list_b.compute_root.set_descriptor(0, sw_desc_buf.gpu_va).unwrap();
+    list_b.dispatch(1, 1, 1).unwrap();
+
+    list_a.close().unwrap();
+    list_b.close().unwrap();
+    q.submit(&[&list_a.cb, &list_b.cb]);
+    q.wait_idle();
+
+    let got_a = unsafe { *(out_a.buffer().unwrap().contents().as_ptr() as *const [i32; 4]) };
+    let got_b = unsafe { *(out_b.buffer().unwrap().contents().as_ptr() as *const [i32; 4]) };
+    assert_eq!(got_a, [-11, 22, -33, 1], "list_a must execute re-specialized PSO");
+    assert_eq!(
+        got_b,
+        [-11, 22, -33, 1],
+        "list_b must rebind re-specialized PSO on its open encoder even after list_a cleared needs_tbuf_respec()"
+    );
+    crate::metal::views::reset_sw_typed_masks_for_test();
+}
+
+#[test]
+fn graphics_icb_pso_refreshes_tbuf_function_constants_before_caching_on_gpu() {
+    use crate::metal::cmdlist::{CommandAllocator, CommandList, TargetView};
+    use crate::metal::queue::{ListType, Queue};
+    use crate::metal::resource::Resource;
+    use crate::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
+    use dxil_metal::root_signature::{
+        RootDescriptor, RootDescriptorKind, RootParameter, RootParameterKind, RootSignature,
+        RootSignatureDesc, RootSignatureVersion,
+    };
+    use dxil_metal::runtime::{
+        buffer_metadata_sw, DescriptorTableEntry, SwTypedFormat, DEFAULT_SWIZZLE,
+    };
+    use dxil_metal::{CompiledShader, ShaderReflection, ShaderStage, StageInfo};
+    use std::process::Command;
+    use std::ptr::NonNull;
+
+    let Some(d) = crate::metal::device() else {
+        return;
+    };
+
+    const VS_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 tbuf_vs(uint vid [[vertex_id]]) {
+    const float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return float4(pos[vid], 0.0, 1.0);
+}
+"#;
+    const PS_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct DescS {
+    device uchar* va;
+    texture_buffer<int, access::read> tbuf;
+    uint64_t meta;
+};
+struct RootArgs {
+    constant DescS* s;
+};
+fragment int4 tbuf_ps(constant RootArgs& a [[buffer(2)]]) {
+    return a.s[0].tbuf.read(0);
+}
+"#;
+    let compile_mlib = |tag: &str, src: &str| -> Option<Vec<u8>> {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("d3d12-tbuf-gfx-icb-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let mf = tmp_dir.join("s.metal");
+        let air = tmp_dir.join("s.air");
+        let ml = tmp_dir.join("s.metallib");
+        std::fs::write(&mf, src).ok()?;
+        let ok1 = Command::new("xcrun")
+            .args(["metal", "-std=metal4.0", "-O2", "-c"])
+            .arg(&mf)
+            .arg("-o")
+            .arg(&air)
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success());
+        let ok2 = ok1
+            && Command::new("xcrun")
+                .args(["metallib"])
+                .arg(&air)
+                .arg("-o")
+                .arg(&ml)
+                .output()
+                .ok()
+                .is_some_and(|o| o.status.success());
+        let out = if ok2 { std::fs::read(&ml).ok() } else { None };
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        out
+    };
+    let (Some(vs_mlib), Some(ps_orig_mlib)) =
+        (compile_mlib("vs", VS_MSL), compile_mlib("ps", PS_MSL))
+    else {
+        return;
+    };
+    let ps_rw = dxil_metal::air_tbuf::rewrite_metallib_typed_buffers_info(&ps_orig_mlib)
+        .expect("air_tbuf must rewrite fragment typed-buffer metallib");
+    assert!(ps_rw.has_read_mask_fc);
+
+    let vs_shader = Arc::new(CompiledShader {
+        metallib: vs_mlib,
+        function_name: "tbuf_vs".to_string(),
+        stage: ShaderStage::Vertex,
+        reflection: ShaderReflection {
+            stage: ShaderStage::Vertex,
+            function_name: "tbuf_vs".to_string(),
+            resources: Vec::new(),
+            needs_function_constants: false,
+            function_constants: Vec::new(),
+            info: StageInfo::Vertex {
+                instance_id_index: -1,
+                vertex_id_index: -1,
+                vertex_output_size_in_bytes: 16,
+                needs_draw_params: false,
+                inputs: Vec::new(),
+            },
+            json: String::new(),
+        },
+        key: dxil_metal::hash::hash128(b"graphics_icb_pso_tbuf_fc_vs"),
+    });
+    let mut ps_refl = ShaderReflection {
+        stage: ShaderStage::Fragment,
+        function_name: "tbuf_ps".to_string(),
+        resources: Vec::new(),
+        needs_function_constants: false,
+        function_constants: Vec::new(),
+        info: StageInfo::Fragment { num_render_targets: 1, rt_index_int: 0, discards: false },
+        json: String::new(),
+    };
+    ps_rw.apply_reflection(&mut ps_refl);
+    let ps_shader = Arc::new(CompiledShader {
+        metallib: ps_rw.metallib,
+        function_name: "tbuf_ps".to_string(),
+        stage: ShaderStage::Fragment,
+        reflection: ps_refl,
+        key: dxil_metal::hash::hash128(b"graphics_icb_pso_tbuf_fc_ps"),
+    });
+
+    let rs = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![RootParameter {
+            kind: RootParameterKind::Descriptor(
+                RootDescriptorKind::Srv,
+                RootDescriptor { shader_register: 0, register_space: 0, flags: 0 },
+            ),
+            visibility: 0,
+        }],
+        static_samplers: Vec::new(),
+        flags: 0,
+    });
+
+    // DXGI_FORMAT_R32G32B32A32_SINT = 4.
+    const RGBA32_SINT: u32 = 4;
+    crate::metal::views::reset_sw_typed_masks_for_test();
+    let gfx = Arc::new(
+        GraphicsPipeline::new_test_from_shaders(
+            rs.clone(),
+            vs_shader,
+            ps_shader,
+            RGBA32_SINT,
+            true,
+            "tbuf_gfx_icb_respec",
+        )
+        .expect("compile initial mask=0 lazy-ICB graphics PSO"),
+    );
+
+    // Prepare software R32G32B32_SINT view AFTER PSO creation and BEFORE first `icb_pso()` call.
+    let sw_buf = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            Flags: 0,
+            ..Default::default()
+        },
+        &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+        "gfx_icb_sw_data",
+    )
+    .unwrap();
+    unsafe {
+        std::ptr::write_unaligned(
+            sw_buf.buffer().unwrap().contents().as_ptr() as *mut [i32; 3],
+            [-11, 22, -33],
+        );
+    }
+    let sw_desc_buf = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            Flags: 0,
+            ..Default::default()
+        },
+        &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+        "gfx_icb_sw_desc",
+    )
+    .unwrap();
+    let sw_entry = DescriptorTableEntry {
+        gpu_va: sw_buf.gpu_va,
+        texture_view_id: 0,
+        metadata: buffer_metadata_sw(24, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            sw_entry.to_bytes().as_ptr(),
+            sw_desc_buf.buffer().unwrap().contents().as_ptr() as *mut u8,
+            24,
+        );
+    }
+    crate::metal::views::note_sw_typed_view(SwTypedFormat::R32G32B32Sint, false, false);
+
+    // 1) Calling `icb_pso()` FIRST must refresh function descriptors before caching under the
+    //    new specialization key, and `active_icb_pso()` must return that same specialized PSO.
+    let legacy_icb = gfx.icb_pso().expect("lazy icb_pso must compile with updated FCs");
+    let active_icb = gfx.active_icb_pso().expect("active_icb_pso must succeed");
+    assert_eq!(
+        legacy_icb as *const MtlRenderPipeline as usize,
+        (&*active_icb) as *const MtlRenderPipeline as usize,
+        "active_icb_pso must reuse the freshly-specialized ICB PSO seeded by icb_pso()"
+    );
+
+    // Execute the ICB PSO on GPU to verify it actually includes the R32G32B32_SINT fallback.
+    let rt_desc = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::RGBA32Sint,
+            2,
+            2,
+            false,
+        )
+    };
+    rt_desc.setUsage(MTLTextureUsage::RenderTarget);
+    rt_desc.setStorageMode(MTLStorageMode::Shared);
+    let rt = d.dev.newTextureWithDescriptor(&rt_desc).unwrap();
+    let root_buf = d
+        .dev
+        .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    unsafe {
+        std::ptr::write_unaligned(root_buf.contents().as_ptr() as *mut u64, sw_desc_buf.gpu_va);
+    }
+    let rsd = MTLResidencySetDescriptor::new();
+    let res = d.dev.newResidencySetWithDescriptor_error(&rsd).unwrap();
+    res.addAllocation(ProtocolObject::from_ref(&*rt));
+    res.addAllocation(ProtocolObject::from_ref(&*root_buf));
+    res.addAllocation(ProtocolObject::from_ref(&*sw_buf.buffer().unwrap()));
+    res.addAllocation(ProtocolObject::from_ref(&*sw_desc_buf.buffer().unwrap()));
+    res.commit();
+
+    let at_desc = MTL4ArgumentTableDescriptor::new();
+    at_desc.setMaxBufferBindCount(4);
+    let at = d.dev.newArgumentTableWithDescriptor_error(&at_desc).unwrap();
+    unsafe { at.setAddress_atIndex(root_buf.gpuAddress(), 2) };
+
+    let rp = MTL4RenderPassDescriptor::new();
+    let ca = unsafe { rp.colorAttachments().objectAtIndexedSubscript(0) };
+    ca.setTexture(Some(&rt));
+    ca.setLoadAction(MTLLoadAction::Clear);
+    ca.setStoreAction(MTLStoreAction::Store);
+    let queue = d.dev.newMTL4CommandQueue().unwrap();
+    let alloc = d.dev.newCommandAllocator().unwrap();
+    let cb = d.dev.newCommandBuffer().unwrap();
+    cb.beginCommandBufferWithAllocator(&alloc);
+    cb.useResidencySet(&res);
+    let enc = cb.renderCommandEncoderWithDescriptor(&rp).unwrap();
+    enc.setRenderPipelineState(&active_icb);
+    enc.setArgumentTable_atStages(&at, MTLRenderStages::Vertex | MTLRenderStages::Fragment);
+    unsafe { enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3) };
+    enc.endEncoding();
+    cb.endCommandBuffer();
+    let ev = d.dev.newSharedEvent().unwrap();
+    let mut cbs = [NonNull::from(&*cb)];
+    unsafe { queue.commit_count(NonNull::new(cbs.as_mut_ptr()).unwrap(), 1) };
+    queue.signalEvent_value(ProtocolObject::from_ref(&*ev), 1);
+    assert!(ev.waitUntilSignaledValue_timeoutMS(1, 10_000), "GPU timeout");
+    let mut px = [0i32; 4];
+    unsafe {
+        rt.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            NonNull::new(px.as_mut_ptr() as *mut std::ffi::c_void).unwrap(),
+            16,
+            MTLRegion {
+                origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                size: MTLSize { width: 1, height: 1, depth: 1 },
+            },
+            0,
+        );
+    }
+    assert_eq!(
+        px,
+        [-11, 22, -33, 1],
+        "lazy icb_pso() must compile with refreshed air_tbuf function constants before caching"
+    );
+
+    // 2) Also verify two CommandLists sharing the primary GraphicsPipeline both rebind after
+    //    one list re-specializes it on a newly-added format (R32G32B32Uint).
+    let rt_a = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 2,
+            Height: 2,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: RGBA32_SINT,
+            SampleCount: 1,
+            Flags: resource_flags::ALLOW_RENDER_TARGET,
+            ..Default::default()
+        },
+        &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+        "gfx_shared_rt_a",
+    )
+    .unwrap();
+    let rt_b = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 2,
+            Height: 2,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: RGBA32_SINT,
+            SampleCount: 1,
+            Flags: resource_flags::ALLOW_RENDER_TARGET,
+            ..Default::default()
+        },
+        &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+        "gfx_shared_rt_b",
+    )
+    .unwrap();
+    let sw_u32_desc_buf = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: 64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            Flags: 0,
+            ..Default::default()
+        },
+        &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+        "gfx_shared_sw_u32_desc",
+    )
+    .unwrap();
+    let sw_u32_entry = DescriptorTableEntry {
+        gpu_va: sw_buf.gpu_va,
+        texture_view_id: 0,
+        metadata: buffer_metadata_sw(24, SwTypedFormat::R32G32B32Uint, DEFAULT_SWIZZLE),
+    };
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            sw_u32_entry.to_bytes().as_ptr(),
+            sw_u32_desc_buf.buffer().unwrap().contents().as_ptr() as *mut u8,
+            24,
+        );
+    }
+
+    let q2 = Queue::new(ListType::Direct, "gfx_shared_q").unwrap();
+    let alloc_a = CommandAllocator::new(ListType::Direct).unwrap();
+    let alloc_b = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list_a = CommandList::new(ListType::Direct).unwrap();
+    let mut list_b = CommandList::new(ListType::Direct).unwrap();
+    list_a.begin(&alloc_a).unwrap();
+    list_b.begin(&alloc_b).unwrap();
+    for (list, rtv_res) in [(&mut list_a, &rt_a), (&mut list_b, &rt_b)] {
+        list.gfx_root.set_root_signature(rs.clone()).unwrap();
+        list.gfx_root.set_descriptor(0, sw_desc_buf.gpu_va).unwrap();
+        list.set_render_targets(vec![TargetView::rtv(rtv_res, None).unwrap()], None);
+        list.gfx.topology = 4;
+        list.set_graphics_pipeline(gfx.clone());
+        list.set_viewports(vec![MTLViewport {
+            originX: 0.0,
+            originY: 0.0,
+            width: 2.0,
+            height: 2.0,
+            znear: 0.0,
+            zfar: 1.0,
+        }]);
+        list.draw(3, 1, 0, 0).unwrap();
+    }
+    let gen_before = gfx.tbuf_spec_gen();
+
+    // Activate a brand-new format while BOTH render encoders remain open with the same PSO.
+    crate::metal::views::note_sw_typed_view(SwTypedFormat::R32G32B32Uint, false, false);
+    assert!(gfx.needs_tbuf_respec());
+
+    list_a.gfx_root.set_descriptor(0, sw_u32_desc_buf.gpu_va).unwrap();
+    list_a.draw(3, 1, 0, 0).unwrap();
+    assert!(!gfx.needs_tbuf_respec());
+    assert_eq!(gfx.tbuf_spec_gen(), gen_before + 1);
+
+    // List B draws WITHOUT re-calling `set_graphics_pipeline`: must detect the gen bump and rebind!
+    list_b.gfx_root.set_descriptor(0, sw_u32_desc_buf.gpu_va).unwrap();
+    list_b.draw(3, 1, 0, 0).unwrap();
+
+    list_a.close().unwrap();
+    list_b.close().unwrap();
+    q2.submit(&[&list_a.cb, &list_b.cb]);
+    q2.wait_idle();
+
+    for (name, rtv_res) in [("list_a", &rt_a), ("list_b", &rt_b)] {
+        let mut got = [0i32; 4];
+        unsafe {
+            rtv_res.texture().unwrap().getBytes_bytesPerRow_fromRegion_mipmapLevel(
+                NonNull::new(got.as_mut_ptr() as *mut std::ffi::c_void).unwrap(),
+                16,
+                MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize { width: 1, height: 1, depth: 1 },
+                },
+                0,
+            );
+        }
+        assert_eq!(
+            got,
+            [-11, 22, -33, 1],
+            "{name} must bind re-specialized primary GraphicsPipeline for late R32G32B32_UINT view"
+        );
+    }
+    crate::metal::views::reset_sw_typed_masks_for_test();
+}

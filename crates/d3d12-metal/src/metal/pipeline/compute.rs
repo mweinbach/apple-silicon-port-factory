@@ -148,11 +148,12 @@ pub(crate) struct ComputeTbufSpec {
     has_write: bool,
     spec_read: AtomicU64,
     spec_write: AtomicU64,
+    spec_gen: AtomicU64,
     has_override: AtomicBool,
     base_cache_key: u128,
     lib: Retained<MtlLibrary>,
     compile_mu: Mutex<Retained<MTL4ComputePipelineDescriptor>>,
-    override_pso: RwLock<Option<Retained<MtlComputePipeline>>>,
+    override_pso: RwLock<Option<(Retained<MtlComputePipeline>, u64)>>,
     retired: Mutex<Vec<Retained<MtlComputePipeline>>>,
 }
 unsafe impl Send for ComputeTbufSpec {}
@@ -178,6 +179,14 @@ impl ComputePipeline {
         super::PlansRef::resolve(&self.slot_plans, &self.access)
     }
 
+    /// Monotonic specialization generation (`0` for the initial PSO; incremented on every
+    /// `air_tbuf` re-specialization so encoders sharing this `Arc<ComputePipeline>` notice
+    /// when another list re-specialized it).
+    #[inline(always)]
+    pub fn tbuf_spec_gen(&self) -> u64 {
+        self.tbuf_spec.as_ref().map_or(0, |s| s.spec_gen.load(Ordering::Acquire))
+    }
+
     /// Returns `true` if a new software typed-buffer format or swizzle was created after this
     /// pipeline's last specialization, requiring lazy re-specialization before dispatch.
     #[inline(always)]
@@ -195,20 +204,27 @@ impl ComputePipeline {
     /// software typed-buffer format was created after PSO compilation.
     #[inline(always)]
     pub fn active_pso(&self) -> Result<PsoRef<'_, MtlComputePipeline>, String> {
+        self.active_pso_with_gen().map(|(pso, _)| pso)
+    }
+
+    /// Like [`Self::active_pso`], also returning the exact specialization generation of the
+    /// returned Metal PSO for per-encoder bind tracking across shared pipelines.
+    #[inline(always)]
+    pub fn active_pso_with_gen(&self) -> Result<(PsoRef<'_, MtlComputePipeline>, u64), String> {
         let Some(ref spec) = self.tbuf_spec else {
-            return Ok(PsoRef::Borrowed(&self.pso));
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
         };
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
         let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
         let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
         if !need_r && !need_w {
             if !spec.has_override.load(Ordering::Acquire) {
-                return Ok(PsoRef::Borrowed(&self.pso));
+                return Ok((PsoRef::Borrowed(&self.pso), 0));
             }
-            if let Some(ref ov) = *spec.override_pso.read().unwrap() {
-                return Ok(PsoRef::Owned(ov.clone()));
+            if let Some((ref ov, gen)) = *spec.override_pso.read().unwrap() {
+                return Ok((PsoRef::Owned(ov.clone()), gen));
             }
-            return Ok(PsoRef::Borrowed(&self.pso));
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
         }
         self.respecialize_tbuf(spec)
     }
@@ -217,16 +233,16 @@ impl ComputePipeline {
     fn respecialize_tbuf(
         &self,
         spec: &ComputeTbufSpec,
-    ) -> Result<PsoRef<'_, MtlComputePipeline>, String> {
+    ) -> Result<(PsoRef<'_, MtlComputePipeline>, u64), String> {
         let desc = spec.compile_mu.lock().unwrap();
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
         let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
         let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
         if !need_r && !need_w {
-            if let Some(ref ov) = *spec.override_pso.read().unwrap() {
-                return Ok(PsoRef::Owned(ov.clone()));
+            if let Some((ref ov, gen)) = *spec.override_pso.read().unwrap() {
+                return Ok((PsoRef::Owned(ov.clone()), gen));
             }
-            return Ok(PsoRef::Borrowed(&self.pso));
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
         }
         let eff_r = if spec.has_read { cur_r } else { 0 };
         let eff_w = if spec.has_write { cur_w } else { 0 };
@@ -245,19 +261,23 @@ impl ComputePipeline {
         let new_pso = pso_cache()?
             .compute_pipeline(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline (tbuf respec): {e}"))?;
-        let prev = spec.override_pso.write().unwrap().replace(new_pso.clone());
-        if let Some(old) = prev {
+        let next_gen = spec.spec_gen.load(Ordering::Relaxed).wrapping_add(1);
+        let prev = spec.override_pso.write().unwrap().replace((new_pso.clone(), next_gen));
+        if let Some((old, _)) = prev {
             spec.retired.lock().unwrap().push(old);
         }
+        // Publish override -> spec_gen -> spec_read/write (Release) so any encoder that observes
+        // !needs_tbuf_respec() (Acquire) is guaranteed to observe the incremented spec_gen.
+        spec.has_override.store(true, Ordering::Release);
+        spec.spec_gen.store(next_gen, Ordering::Release);
         spec.spec_read.store(eff_r, Ordering::Release);
         spec.spec_write.store(eff_w, Ordering::Release);
-        spec.has_override.store(true, Ordering::Release);
         log::debug!(
             target: "d3d",
-            "re-specialized compute PSO {} for active sw typed-buffer masks (r={eff_r:#x}, w={eff_w:#x})",
+            "re-specialized compute PSO {} (gen={next_gen}) for active sw typed-buffer masks (r={eff_r:#x}, w={eff_w:#x})",
             self.shader.function_name,
         );
-        Ok(PsoRef::Owned(new_pso))
+        Ok((PsoRef::Owned(new_pso), next_gen))
     }
 
     pub fn new(rs: Arc<RootSignature>, dxil: &[u8], label: &str) -> Result<ComputePipeline, String> {
@@ -362,6 +382,7 @@ impl ComputePipeline {
                 has_write: has_tbuf_w,
                 spec_read: AtomicU64::new(init_r),
                 spec_write: AtomicU64::new(init_w),
+                spec_gen: AtomicU64::new(0),
                 has_override: AtomicBool::new(false),
                 base_cache_key,
                 lib,
@@ -449,6 +470,22 @@ impl ComputePipeline {
     ) -> Result<Self, String> {
         use dxil_metal::root_signature::{RootSignatureDesc, RootSignatureVersion};
 
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+            flags: 0,
+        });
+        Self::new_test_from_shader_with_rs(rs, shader, threadgroup, label)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test_from_shader_with_rs(
+        rs: Arc<RootSignature>,
+        shader: Arc<CompiledShader>,
+        threadgroup: [u32; 3],
+        label: &str,
+    ) -> Result<Self, String> {
         let lib = library(&shader)?;
         let (has_tbuf_r, has_tbuf_w) =
             dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
@@ -479,6 +516,7 @@ impl ComputePipeline {
                 has_write: has_tbuf_w,
                 spec_read: AtomicU64::new(init_r),
                 spec_write: AtomicU64::new(init_w),
+                spec_gen: AtomicU64::new(0),
                 has_override: AtomicBool::new(false),
                 base_cache_key,
                 lib,
@@ -486,12 +524,6 @@ impl ComputePipeline {
                 override_pso: RwLock::new(None),
                 retired: Mutex::new(Vec::new()),
             })
-        });
-        let rs = RootSignature::new_deferred(RootSignatureDesc {
-            version: RootSignatureVersion::V1_1,
-            parameters: Vec::new(),
-            static_samplers: Vec::new(),
-            flags: 0,
         });
         let access = ComputeAccess::opaque();
         let slot_plans = super::StageSlotPlans::from_access(&access);

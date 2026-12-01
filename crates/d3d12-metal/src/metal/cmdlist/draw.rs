@@ -911,7 +911,9 @@ impl CommandList {
         size: (usize, usize),
     ) {
         let mut dirty = std::mem::replace(&mut self.gfx.dirty, 0);
-        if p.needs_tbuf_respec() {
+        if p.needs_tbuf_respec()
+            || self.rp_sync.enc_render_cache.pso_tbuf_gen != Some(p.tbuf_spec_gen())
+        {
             dirty |= GFX_DIRTY_PSO;
         }
         if dirty == 0 {
@@ -919,11 +921,15 @@ impl CommandList {
         }
         let fast = self.opts.opt_fast_enc_state;
         if (dirty & GFX_DIRTY_PSO) != 0 {
-            match p.active_pso() {
-                Ok(mtl_pso) => self.rp_sync.enc_render_cache.apply_pso(e, &mtl_pso, fast),
+            match p.active_pso_with_gen() {
+                Ok((mtl_pso, gen)) => {
+                    self.rp_sync.enc_render_cache.apply_pso(e, &mtl_pso, fast);
+                    self.rp_sync.enc_render_cache.pso_tbuf_gen = Some(gen);
+                }
                 Err(err) => {
                     log::warn!(target: "d3d", "apply_dynamic: tbuf respec failed ({err}); using primary pso");
                     self.rp_sync.enc_render_cache.apply_pso(e, &p.pso, fast);
+                    self.rp_sync.enc_render_cache.pso_tbuf_gen = None;
                 }
             }
             self.rp_sync.enc_render_cache.apply_raster(e, &p.raster, fast);
@@ -2099,13 +2105,16 @@ impl CommandList {
             self.rp_sync.enc_render_cache.mesh_stages_bound = true;
         }
         let mut dirty = std::mem::replace(&mut self.gfx.dirty, 0);
-        if p.needs_tbuf_respec() {
+        if p.needs_tbuf_respec()
+            || self.rp_sync.enc_render_cache.pso_tbuf_gen != Some(p.tbuf_spec_gen())
+        {
             dirty |= GFX_DIRTY_PSO;
         }
         if dirty != 0 {
             if (dirty & GFX_DIRTY_PSO) != 0 {
-                let mtl_pso = p.active_pso()?;
+                let (mtl_pso, gen) = p.active_pso_with_gen()?;
                 self.rp_sync.enc_render_cache.apply_pso(&e, &mtl_pso, fast);
+                self.rp_sync.enc_render_cache.pso_tbuf_gen = Some(gen);
                 self.rp_sync.enc_render_cache.apply_raster(&e, &p.raster, fast);
                 self.rp_sync.enc_render_cache.apply_ds(&e, &p.depth_stencil, fast);
             }
