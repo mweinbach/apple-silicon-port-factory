@@ -104,8 +104,23 @@ impl MfxFencePool {
     }
 }
 
+/// Maximum lazily-created overflow `MTL4CommandAllocator`s per [`CommandAllocator`]
+/// used to avoid blocking `CommandList::begin` behind an in-flight async `CommitWorker`
+/// (e.g. MetalFX `preCommit` ANE evaluation).
+const MAX_EXTRA_ALLOCS: usize = 4;
+
+/// Maximum lazily-created spare `MTL4CommandBuffer`s per [`CommandList`] rotated in
+/// when `self.cb` is still in flight inside an async `CommitWorker`.
+const MAX_SPARE_CBS: usize = 4;
+
 pub struct CommandAllocator {
     pub a: Retained<MtlAllocator>,
+    /// Lazily-created overflow `MTL4CommandAllocator`s used when `self.a` is currently
+    /// busy in an async `CommitWorker` (or `pending_cbs` while `CommitWorker` is active)
+    /// so `CommandList::begin(&alloc)` never blocks on MetalFX `preCommit`. All extra
+    /// allocators are flushed and reset alongside `self.a` on [`Self::reset`] and drained
+    /// on [`Drop`].
+    extra_allocs: Mutex<Vec<Retained<MtlAllocator>>>,
     pub kind: ListType,
     /// Transient GPU memory (CPU-written root argument images & params) of lists recorded here.
     pub ring: Arc<Mutex<UploadRing>>,
@@ -131,6 +146,7 @@ impl CommandAllocator {
         let d = super::device()?;
         Some(CommandAllocator {
             a: d.dev.newCommandAllocator()?,
+            extra_allocs: Mutex::new(Vec::new()),
             kind,
             ring: Arc::default(),
             icb_scratch: Arc::new(Mutex::new(UploadRing::new_gpu_scratch())),
@@ -141,12 +157,52 @@ impl CommandAllocator {
         })
     }
 
+    /// Pick an idle overflow `MTL4CommandAllocator` whose pointer is not in `busy`,
+    /// lazily creating one (up to [`MAX_EXTRA_ALLOCS`]) when `self.a` is busy.
+    fn pick_or_create_idle_extra(
+        &self,
+        busy: &super::queue::SmallKeySet,
+    ) -> Option<Retained<MtlAllocator>> {
+        let mut extras = self.extra_allocs.lock().unwrap();
+        for ea in extras.iter() {
+            if !busy.contains(Retained::as_ptr(ea) as usize) {
+                return Some(ea.clone());
+            }
+        }
+        if extras.len() < MAX_EXTRA_ALLOCS {
+            let fresh = super::device()?.dev.newCommandAllocator()?;
+            extras.push(fresh.clone());
+            return Some(fresh);
+        }
+        None
+    }
+
     /// `ID3D12CommandAllocator::Reset` (the app guarantees GPU completion).
     pub fn reset(&self) {
+        let extras: Vec<Retained<MtlAllocator>> = {
+            let g = self.extra_allocs.lock().unwrap();
+            if g.is_empty() {
+                Vec::new()
+            } else {
+                g.clone()
+            }
+        };
         if super::queue::has_uncommitted_cbs() {
-            super::queue::Queue::flush_if_alloc_pending(Retained::as_ptr(&self.a) as usize);
+            if extras.is_empty() {
+                super::queue::Queue::flush_if_allocs_pending(&[Retained::as_ptr(&self.a) as usize]);
+            } else {
+                let mut keys = Vec::with_capacity(1 + extras.len());
+                keys.push(Retained::as_ptr(&self.a) as usize);
+                for ea in &extras {
+                    keys.push(Retained::as_ptr(ea) as usize);
+                }
+                super::queue::Queue::flush_if_allocs_pending(&keys);
+            }
         }
         self.a.reset();
+        for ea in &extras {
+            ea.reset();
+        }
         self.ring.lock().unwrap().reset();
         self.icb_scratch.lock().unwrap().reset();
         self.rt_keep.lock().unwrap().clear();
@@ -154,12 +210,27 @@ impl CommandAllocator {
         self.mfx_fences.lock().unwrap().reset();
         self.ts_scratch_leases.lock().unwrap().clear();
     }
+
+    #[cfg(test)]
+    pub(crate) fn extra_alloc_count(&self) -> usize {
+        self.extra_allocs.lock().unwrap().len()
+    }
 }
 
 impl Drop for CommandAllocator {
     fn drop(&mut self) {
         if super::queue::has_uncommitted_cbs() {
-            super::queue::Queue::flush_if_alloc_pending(Retained::as_ptr(&self.a) as usize);
+            let extras = self.extra_allocs.get_mut().unwrap();
+            if extras.is_empty() {
+                super::queue::Queue::flush_if_allocs_pending(&[Retained::as_ptr(&self.a) as usize]);
+            } else {
+                let mut keys = Vec::with_capacity(1 + extras.len());
+                keys.push(Retained::as_ptr(&self.a) as usize);
+                for ea in extras.iter() {
+                    keys.push(Retained::as_ptr(ea) as usize);
+                }
+                super::queue::Queue::flush_if_allocs_pending(&keys);
+            }
         }
     }
 }
@@ -167,6 +238,9 @@ impl Drop for CommandAllocator {
 pub struct CommandList {
     pub kind: ListType,
     pub cb: Retained<MtlCommandBuffer>,
+    /// Lazily-created spare `MTL4CommandBuffer`s rotated in when `self.cb` is still
+    /// in flight inside an async `CommitWorker` so `begin` never stalls behind MetalFX.
+    spare_cbs: Vec<Retained<MtlCommandBuffer>>,
     pub label: String,
     pub compute_root: RootState,
     pub gfx_root: RootState,
@@ -269,6 +343,7 @@ impl CommandList {
         Some(CommandList {
             kind,
             cb: d.dev.newCommandBuffer()?,
+            spare_cbs: Vec::new(),
             label: String::new(),
             compute_root,
             gfx_root,
@@ -362,28 +437,95 @@ impl CommandList {
         self.alloc_key
     }
 
+    #[cfg(test)]
+    pub(crate) fn spare_cb_count(&self) -> usize {
+        self.spare_cbs.len()
+    }
+
     /// `Reset(allocator, pso)` / creation: begin recording (all list state
     /// is reset, D3D12 semantics).
     pub fn begin(&mut self, alloc: &CommandAllocator) -> Result<(), String> {
         if self.open {
             return Err("command list is already open".into());
         }
+        let sv = super::device::shader_validation_enabled();
+        let primary_alloc_key = Retained::as_ptr(&alloc.a) as usize;
+        let mut extra_alloc: Option<Retained<MtlAllocator>> = None;
         if super::queue::has_uncommitted_cbs() {
-            super::queue::Queue::flush_if_cb_or_alloc_in_flight(
-                &self.cb,
-                Retained::as_ptr(&alloc.a) as usize,
-            );
-        }
-        if self.alloc_key != 0 && super::device::shader_validation_enabled() {
-            // Work around an Apple MetalTools bug under `MTL_SHADER_VALIDATION=1`:
-            // `MTL4GPUDebugCommandBuffer` caches non-retaining `MTLGPUDebugHeap` pointers in
-            // its internal `HeapUsageTable` across `beginCommandBufferWithAllocator:` reuse,
-            // crashing in `preCommit:` if any previously-resident heap has since been freed.
+            let busy = super::queue::Queue::prepare_begin_busy_keys(&self.cb, primary_alloc_key);
+            let cur_cb_ptr = Retained::as_ptr(&self.cb) as usize;
+            let mut waited_both = false;
+
+            if self.alloc_key != 0 && sv {
+                // Work around an Apple MetalTools bug under `MTL_SHADER_VALIDATION=1`:
+                // `MTL4GPUDebugCommandBuffer` caches non-retaining `MTLGPUDebugHeap` pointers in
+                // its internal `HeapUsageTable` across `beginCommandBufferWithAllocator:` reuse,
+                // crashing in `preCommit:` if any previously-resident heap has since been freed.
+                if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                    if !busy.cbs.contains(cur_cb_ptr) && crate::mesh::has_active_mesh_icbs() {
+                        crate::mesh::release_mesh_icbs_for_cb(cur_cb_ptr);
+                    }
+                    self.cb = fresh;
+                } else if busy.cbs.contains(cur_cb_ptr) {
+                    super::queue::Queue::flush_if_cb_or_alloc_in_flight(&self.cb, primary_alloc_key);
+                    waited_both = true;
+                }
+            } else if busy.cbs.contains(cur_cb_ptr) {
+                if let Some(idx) = self
+                    .spare_cbs
+                    .iter()
+                    .position(|c| !busy.cbs.contains(Retained::as_ptr(c) as usize))
+                {
+                    let idle = self.spare_cbs.swap_remove(idx);
+                    let old = std::mem::replace(&mut self.cb, idle);
+                    self.spare_cbs.push(old);
+                } else if self.spare_cbs.len() < MAX_SPARE_CBS {
+                    if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                        let old = std::mem::replace(&mut self.cb, fresh);
+                        self.spare_cbs.push(old);
+                    } else {
+                        super::queue::Queue::flush_if_cb_or_alloc_in_flight(
+                            &self.cb,
+                            primary_alloc_key,
+                        );
+                        waited_both = true;
+                    }
+                } else {
+                    super::queue::Queue::flush_if_cb_or_alloc_in_flight(
+                        &self.cb,
+                        primary_alloc_key,
+                    );
+                    waited_both = true;
+                }
+            }
+
+            if !waited_both {
+                if busy.any_unknown_alloc {
+                    super::queue::Queue::flush_if_cb_or_alloc_in_flight(
+                        &self.cb,
+                        primary_alloc_key,
+                    );
+                } else if busy.allocs.contains(primary_alloc_key) {
+                    if let Some(ea) = alloc.pick_or_create_idle_extra(&busy.allocs) {
+                        extra_alloc = Some(ea);
+                    } else {
+                        super::queue::Queue::flush_if_cb_or_alloc_in_flight(
+                            &self.cb,
+                            primary_alloc_key,
+                        );
+                    }
+                }
+                if crate::mesh::has_active_mesh_icbs() {
+                    crate::mesh::release_mesh_icbs_for_cb(Retained::as_ptr(&self.cb) as usize);
+                }
+            }
+        } else if self.alloc_key != 0 && sv {
             if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
                 self.cb = fresh;
             }
         }
-        self.cb.beginCommandBufferWithAllocator(&alloc.a);
+        let mtl_alloc: &MtlAllocator = extra_alloc.as_deref().unwrap_or(&alloc.a);
+        self.cb.beginCommandBufferWithAllocator(mtl_alloc);
         if !self.label.is_empty() {
             self.cb.setLabel(Some(&objc2_foundation::NSString::from_str(&self.label)));
         }
@@ -393,7 +535,7 @@ impl CommandList {
         self.open = true;
         self.recorded = true;
         self.has_ml_work = false;
-        self.alloc_key = Retained::as_ptr(&alloc.a) as usize;
+        self.alloc_key = mtl_alloc as *const MtlAllocator as usize;
         let list_tight = self.list_barrier_tight_active();
         self.bar.reset_for_begin(list_tight);
         self.ib.ib_obl.clear();
