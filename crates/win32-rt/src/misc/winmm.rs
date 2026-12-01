@@ -1316,54 +1316,92 @@ fn joy_slots() -> &'static Mutex<[Option<JoyBinding>; MAX_JOYSTICKS]> {
     SLOTS.get_or_init(|| Mutex::new([None; MAX_JOYSTICKS]))
 }
 
-/// True when `dev` is a non-Sony HID controller already managed by Apple's
-/// `GameController.framework` (`+[GCController supportsHIDDevice:]` / `GCSyntheticDevice`),
-/// so WinMM must not expose it a second time alongside its `xinput1_4` slot.
+/// True when `dev` is a non-Sony HID controller supported by `GameController.framework`
+/// (`+[GCController supportsHIDDevice:]` / `GCSyntheticDevice`) and therefore eligible to be
+/// represented by a connected physical `xinput1_4` slot (up to `XUSER_MAX_COUNT`).
 ///
 /// Sony (`0x054C`) DualSense / DualShock controllers are intentionally excluded from XInput
-/// by `macos::gamepad::hid_owned` whenever exposed through `misc::hid`, so WinMM serves
-/// them from `misc::hid` instead.
-fn hid_device_claimed_by_gamecontroller(dev: &crate::misc::hid::Device) -> bool {
-    if dev.desc.vendor_id == 0x054C || !dev.desc.gc_supported {
-        return false;
-    }
-    crate::macos::gamepad::is_active() || crate::misc::xinput1_4::has_physical_slot()
+/// by `macos::gamepad::hid_owned` whenever exposed through `misc::hid`, so WinMM always
+/// serves them from `misc::hid`.
+fn is_gc_non_sony_hid(dev: &crate::misc::hid::Device) -> bool {
+    dev.desc.gc_supported && dev.desc.vendor_id != 0x054C
 }
 
 fn snapshot_live_joysticks() -> (
     [Option<(crate::misc::xinput1_4::DeviceInfo, crate::misc::xinput1_4::Gamepad)>;
         crate::misc::xinput1_4::XUSER_MAX_COUNT],
+    usize,
     Vec<std::sync::Arc<crate::misc::hid::Device>>,
 ) {
     let xinput_live = std::array::from_fn(crate::misc::xinput1_4::slot_info);
-    let hid_live = crate::misc::hid::devices()
+    let xinput_phys_count = crate::misc::xinput1_4::physical_slot_count();
+    let hid_candidates = crate::misc::hid::devices()
         .into_iter()
         .filter(|dev| {
             dev.connected()
                 && dev.caps.usage_page == 0x01
                 && matches!(dev.caps.usage, 0x04 | 0x05 | 0x08)
-                && !hid_device_claimed_by_gamecontroller(dev)
         })
         .collect();
-    (xinput_live, hid_live)
+    (xinput_live, xinput_phys_count, hid_candidates)
 }
 
 /// Reconcile persistent WinMM joystick ID bindings (`0..MAX_JOYSTICKS`) against live
 /// `xinput1_4` and `misc::hid` devices without compacting or displacing already-bound IDs.
+///
+/// Only as many non-Sony `gc_supported` HID devices as there are actually connected physical
+/// XInput slots (`xinput_phys_count`, max 4) are suppressed as duplicates; any additional
+/// `gc_supported` controllers beyond the 4-slot XInput cap remain exposed through HID.
 fn reconcile_joy_slots(
     xinput_live: &[Option<(crate::misc::xinput1_4::DeviceInfo, crate::misc::xinput1_4::Gamepad)>;
         crate::misc::xinput1_4::XUSER_MAX_COUNT],
-    hid_live: &[std::sync::Arc<crate::misc::hid::Device>],
+    xinput_phys_count: usize,
+    hid_candidates: &[std::sync::Arc<crate::misc::hid::Device>],
     query_idx: Option<usize>,
 ) -> Option<JoyBinding> {
     let mut slots = joy_slots().lock().unwrap();
+
+    // Determine which non-Sony `gc_supported` HID devices are already backed by an active
+    // physical XInput slot. Prefer suppressing unbound devices first so already-bound
+    // overflow (>4) HID controllers keep their WinMM IDs across unrelated hotplug events.
+    let gc_non_sony_insts: Vec<u32> = hid_candidates
+        .iter()
+        .filter(|d| is_gc_non_sony_hid(d))
+        .map(|d| d.inst)
+        .collect();
+    let suppress_target = xinput_phys_count.min(gc_non_sony_insts.len());
+    let mut suppressed_insts: Vec<u32> = Vec::with_capacity(suppress_target);
+    if suppress_target > 0 {
+        for &inst in &gc_non_sony_insts {
+            if suppressed_insts.len() >= suppress_target {
+                break;
+            }
+            if !slots.iter().any(|s| *s == Some(JoyBinding::Hid(inst))) {
+                suppressed_insts.push(inst);
+            }
+        }
+        if suppressed_insts.len() < suppress_target {
+            for &inst in &gc_non_sony_insts {
+                if suppressed_insts.len() >= suppress_target {
+                    break;
+                }
+                if !suppressed_insts.contains(&inst) {
+                    suppressed_insts.push(inst);
+                }
+            }
+        }
+    }
+
+    let hid_eligible = |inst: u32| -> bool {
+        !suppressed_insts.contains(&inst) && hid_candidates.iter().any(|d| d.inst == inst)
+    };
 
     // 1. Evict disconnected or newly-claimed bindings in place; never shift surviving IDs.
     for entry in slots.iter_mut() {
         let alive = match *entry {
             None => false,
             Some(JoyBinding::XInput(xi)) => xinput_live.get(xi).is_some_and(Option::is_some),
-            Some(JoyBinding::Hid(inst)) => hid_live.iter().any(|d| d.inst == inst),
+            Some(JoyBinding::Hid(inst)) => hid_eligible(inst),
         };
         if !alive {
             *entry = None;
@@ -1388,7 +1426,10 @@ fn reconcile_joy_slots(
     }
 
     // 3. Bind newly-connected eligible HID controllers to the lowest free slots.
-    for dev in hid_live {
+    for dev in hid_candidates {
+        if suppressed_insts.contains(&dev.inst) {
+            continue;
+        }
         let binding = JoyBinding::Hid(dev.inst);
         if slots.iter().any(|s| *s == Some(binding)) {
             continue;
@@ -1404,15 +1445,16 @@ fn reconcile_joy_slots(
 /// Update persistent WinMM joystick slot bindings on controller connect/disconnect without
 /// eagerly starting native backends.
 pub(crate) fn on_joy_topology_changed() {
-    let (xinput_live, hid_live) = snapshot_live_joysticks();
-    let _ = reconcile_joy_slots(&xinput_live, &hid_live, None);
+    let (xinput_live, xinput_phys_count, hid_candidates) = snapshot_live_joysticks();
+    let _ = reconcile_joy_slots(&xinput_live, xinput_phys_count, &hid_candidates, None);
 }
 
 /// Read the real connected joystick at WinMM slot `u_joy_id` (`0..MAX_JOYSTICKS`).
 ///
 /// Combines `GameController` (`xinput1_4` slots `0..4`) with non-duplicated `IOHIDManager`
-/// game controllers (`misc::hid`, such as Sony DualSense/DS4 pads hidden from XInput or
-/// generic HID joysticks), keeping each device's WinMM ID stable across hotplug events.
+/// game controllers (`misc::hid`, such as Sony DualSense/DS4 pads hidden from XInput,
+/// overflow controllers beyond the 4-slot XInput cap, or generic HID joysticks), keeping
+/// each device's WinMM ID stable across hotplug events.
 fn read_joystick(u_joy_id: u32) -> Option<(JoyDeviceCaps, JoySample)> {
     let idx = u_joy_id as usize;
     if idx >= MAX_JOYSTICKS {
@@ -1420,15 +1462,15 @@ fn read_joystick(u_joy_id: u32) -> Option<(JoyDeviceCaps, JoySample)> {
     }
     ensure_joy_backends_started();
 
-    let (xinput_live, hid_live) = snapshot_live_joysticks();
-    let binding = reconcile_joy_slots(&xinput_live, &hid_live, Some(idx))?;
+    let (xinput_live, xinput_phys_count, hid_candidates) = snapshot_live_joysticks();
+    let binding = reconcile_joy_slots(&xinput_live, xinput_phys_count, &hid_candidates, Some(idx))?;
     match binding {
         JoyBinding::XInput(xi) => {
             let (info, pad) = xinput_live[xi].as_ref()?;
             Some(xinput_to_joy(xi, info, pad))
         }
         JoyBinding::Hid(inst) => {
-            let dev = hid_live.iter().find(|d| d.inst == inst)?;
+            let dev = hid_candidates.iter().find(|d| d.inst == inst)?;
             Some(hid_to_joy(dev))
         }
     }
@@ -2995,6 +3037,100 @@ mod tests {
             assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "HID Stick B");
 
             assert_eq!(crate::user32::window::DestroyWindow(hwnd), TRUE);
+        }
+
+        reset_test_joysticks();
+    }
+
+    #[test]
+    fn winmm_joy_exposes_overflow_gc_supported_hid_controllers_beyond_four_xinput_slots() {
+        use crate::misc::hid::{self, DeviceDesc};
+        use crate::misc::xinput1_4::{self, DeviceInfo};
+
+        reset_test_joysticks();
+
+        // Fill all 4 XInput slots (slots 0..4), plus register 6 non-Sony `gc_supported` HID
+        // controllers (first 4 mirrored by XInput, 5th and 6th overflow beyond the 4-slot cap).
+        for slot in 0..xinput1_4::XUSER_MAX_COUNT {
+            xinput1_4::backend_connect(
+                slot,
+                DeviceInfo {
+                    name: format!("Microsoft Pad {slot}"),
+                    wireless: true,
+                    rumble: true,
+                    battery: None,
+                },
+            );
+        }
+        for i in 0..6u64 {
+            assert!(hid::device_added(DeviceDesc {
+                id: 0x045E_1000 + i,
+                vendor_id: 0x045E,
+                product_id: 0x0B12,
+                version: 0x0500,
+                bluetooth: true,
+                location: 0x400 + i as u32,
+                manufacturer: Some("Microsoft".into()),
+                product: Some(format!("Xbox HID Overflow {i}")),
+                serial: None,
+                report_descriptor: hid::parse::tests::dualsense_usb(),
+                gc_supported: true,
+            }));
+        }
+
+        unsafe {
+            let mut caps: JoyCapsA = std::mem::zeroed();
+            for slot in 0..4usize {
+                assert_eq!(
+                    joyGetDevCapsA(slot, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                    JOYERR_NOERROR
+                );
+                assert_eq!(
+                    crate::strings::from_ansi(caps.sz_pname.as_ptr()),
+                    format!("Microsoft Pad {slot}")
+                );
+            }
+            // Controllers #5 and #6 have no XInput slot and remain readable via WinMM HID slots 4 and 5.
+            assert_eq!(
+                joyGetDevCapsA(4, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "Xbox HID Overflow 4");
+            assert_eq!(
+                joyGetDevCapsA(5, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "Xbox HID Overflow 5");
+            assert_eq!(
+                joyGetDevCapsA(6, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                MMSYSERR_NODRIVER
+            );
+
+            // Live input on the 5th controller is readable via joyGetPosEx(4, ...).
+            let mut payload = vec![0u8; 63];
+            payload[0] = 0x00; // X -> 0
+            payload[7] = 8 | (1 << 5); // button 2 pressed
+            hid::input_report(0x045E_1004, 0x01, &payload);
+            let mut ji = JoyInfoEx {
+                dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+                dw_flags: JOY_RETURNX | JOY_RETURNBUTTONS,
+                ..Default::default()
+            };
+            assert_eq!(joyGetPosEx(4, &mut ji), JOYERR_NOERROR);
+            assert_eq!({ ji.dw_xpos }, 0);
+            assert_eq!({ ji.dw_buttons }, 1 << 1);
+
+            // Unplugging controller #5 frees ID 4 while keeping controller #6 pinned at ID 5.
+            hid::device_removed(0x045E_1004);
+            assert_eq!(
+                joyGetDevCapsA(4, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                MMSYSERR_NODRIVER
+            );
+            assert_eq!(
+                joyGetDevCapsA(5, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "Xbox HID Overflow 5");
         }
 
         reset_test_joysticks();

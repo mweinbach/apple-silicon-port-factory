@@ -742,13 +742,15 @@ pub fn slot_state(user: usize) -> Option<(Gamepad, u32)> {
     phys
 }
 
-/// True when at least one physical GameController/XInput slot is currently connected.
-pub fn has_physical_slot() -> bool {
+/// Number of currently connected physical GameController/XInput slots (`0..=XUSER_MAX_COUNT`),
+/// excluding the virtual iOS touch-overlay gamepad.
+pub fn physical_slot_count() -> usize {
     SLOTS
         .lock()
         .unwrap()
         .iter()
-        .any(|s| s.as_ref().is_some_and(|sl| sl.connected))
+        .filter(|s| s.as_ref().is_some_and(|sl| sl.connected))
+        .count()
 }
 
 /// Read back connected slot metadata and live gamepad state (for WinMM joystick bridge).
