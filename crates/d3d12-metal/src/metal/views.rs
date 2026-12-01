@@ -15,9 +15,78 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::*;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub type Entry = [u8; 24];
+
+// ---------------------------------------------------------------------------
+// Active software typed-buffer format mask (for Metal function-constant PSO specialization)
+// ---------------------------------------------------------------------------
+
+static ACTIVE_SW_TYPED_READ_MASK: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_SW_TYPED_WRITE_MASK: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `true` unless `PORT_AIR_TBUF_SPEC=0` disables function-constant specialization of
+/// `dxil_metal::air_tbuf` software typed-buffer fallback helpers.
+pub fn tbuf_spec_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("PORT_AIR_TBUF_SPEC").ok().as_deref() != Some("0")
+    })
+}
+
+/// Records that the application created a non-null software typed-buffer view of `fmt`,
+/// enabling its format bit in the global function-constant specialization masks.
+///
+/// Writable UAV views set both read and write masks because HLSL `RWBuffer<T>` supports reads,
+/// writes, atomics, and `GetDimensions` on the same descriptor.
+#[inline]
+pub fn note_sw_typed_view(fmt: SwTypedFormat, writable: bool, non_default_swizzle: bool) {
+    let bit = dxil_metal::air_tbuf::tbuf_format_bit(fmt);
+    if writable {
+        let prev_r = ACTIVE_SW_TYPED_READ_MASK.fetch_or(bit, Ordering::Release);
+        let prev_w = ACTIVE_SW_TYPED_WRITE_MASK.fetch_or(bit, Ordering::Release);
+        if (prev_r & bit) == 0 || (prev_w & bit) == 0 {
+            log::info!(
+                target: "d3d",
+                "air_tbuf: activated sw typed UAV format {fmt:?} (read_mask={:#x}, write_mask={:#x})",
+                prev_r | bit,
+                prev_w | bit
+            );
+        }
+    } else {
+        let rbit = bit | if non_default_swizzle { dxil_metal::air_tbuf::TBUF_SWIZZLE_BIT } else { 0 };
+        let prev_r = ACTIVE_SW_TYPED_READ_MASK.fetch_or(rbit, Ordering::Release);
+        if (prev_r & rbit) != rbit {
+            log::info!(
+                target: "d3d",
+                "air_tbuf: activated sw typed SRV format {fmt:?} (swz={non_default_swizzle}, read_mask={:#x}, write_mask={:#x})",
+                prev_r | rbit,
+                ACTIVE_SW_TYPED_WRITE_MASK.load(Ordering::Relaxed)
+            );
+        }
+    }
+}
+
+/// Returns `(read_mask, write_mask)` of all software typed-buffer formats created so far in this
+/// process (or `(u64::MAX, u64::MAX)` when `PORT_AIR_TBUF_SPEC=0`).
+#[inline(always)]
+pub fn active_sw_typed_masks() -> (u64, u64) {
+    if !tbuf_spec_enabled() {
+        return (u64::MAX, u64::MAX);
+    }
+    (
+        ACTIVE_SW_TYPED_READ_MASK.load(Ordering::Acquire),
+        ACTIVE_SW_TYPED_WRITE_MASK.load(Ordering::Acquire),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn reset_sw_typed_masks_for_test() {
+    ACTIVE_SW_TYPED_READ_MASK.store(0, Ordering::Release);
+    ACTIVE_SW_TYPED_WRITE_MASK.store(0, Ordering::Release);
+}
 
 // ---------------------------------------------------------------------------
 // Samplers
@@ -425,6 +494,7 @@ fn buffer_entry(
             return Ok(DescriptorTableEntry::NULL.to_bytes());
         };
         let swz_12 = if writable { DEFAULT_MAPPING } else { eff_mapping & 0xfff };
+        note_sw_typed_view(sw_fmt, writable, swz_12 != DEFAULT_MAPPING);
         r.note_view_kind(super::resource::HK_TYPED_BUF);
         log::debug!(
             target: "d3d",

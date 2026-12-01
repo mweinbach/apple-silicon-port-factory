@@ -1093,16 +1093,23 @@ impl CommandList {
             if has_targets || seg.pso.ps.is_some() {
                 batch_ran |= MTLStages::Fragment;
             }
-            let mtl_pso: &MtlRenderPipeline = match &seg.op {
-                DrawOp::Icb { .. } => match seg.pso.icb_pso() {
+            let mtl_pso_ref = match &seg.op {
+                DrawOp::Icb { .. } => match seg.pso.active_icb_pso() {
                     Ok(p) => p,
                     Err(err) => {
-                        log::warn!(target: "d3d", "flush_draw_batch: icb_pso failed ({err}); using primary pso");
-                        &seg.pso.pso
+                        log::warn!(target: "d3d", "flush_draw_batch: active_icb_pso failed ({err}); using primary pso");
+                        crate::metal::pipeline::PsoRef::Borrowed(&*seg.pso.pso)
                     }
                 },
-                DrawOp::Draw { .. } | DrawOp::DrawIndexed { .. } => &seg.pso.pso,
+                DrawOp::Draw { .. } | DrawOp::DrawIndexed { .. } => match seg.pso.active_pso() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        log::warn!(target: "d3d", "flush_draw_batch: active_pso failed ({err}); using primary pso");
+                        crate::metal::pipeline::PsoRef::Borrowed(&*seg.pso.pso)
+                    }
+                },
             };
+            let mtl_pso: &MtlRenderPipeline = &mtl_pso_ref;
             if fast {
                 self.rp_sync.enc_render_cache.apply_pso(&e, mtl_pso, true);
                 self.rp_sync.enc_render_cache.apply_raster(&e, &seg.pso.raster, true);
@@ -1828,8 +1835,10 @@ impl CommandList {
                 m.dispatches += max_count;
                 m.shader = pso.shader.key as u64;
             }
-            e.setComputePipelineState(&pso.pso);
+            let (mtl_pso, gen) = pso.active_pso_with_gen()?;
+            e.setComputePipelineState(&mtl_pso);
             self.compute_pso_bound = true;
+            self.compute_pso_tbuf_gen = Some(gen);
             self.bind_table(root);
             let tg = MTLSize {
                 width: pso.threadgroup[0] as usize,
@@ -2494,7 +2503,7 @@ impl CommandList {
             stats::inc(&stats::c::icb_v3_fast);
         }
         if self.opts.opt_icb_batch && indirect_icb::in_pass() && !pt::split() {
-            let _ = p.icb_pso()?;
+            let _ = p.active_icb_pso()?;
             let writes_uav = self.gfx_pso_writes_uav(&p);
             let non_const_patch = !l.patches.is_empty()
                 && self.gfx_root.rs.as_ref().is_none_or(|rs| {
@@ -2685,7 +2694,7 @@ impl CommandList {
             });
             return Ok(());
         }
-        let icb_pso = p.icb_pso()?;
+        let icb_pso = p.active_icb_pso()?;
         let before_icb = if use_v3 || self.opts.opt_icb_enc_barrier_exact {
             if !use_v3 && self.opts.opt_icb_enc_barrier_exact && indirect_icb::in_pass() {
                 stats::inc(&stats::c::icb_enc_barrier_exact);
@@ -2779,7 +2788,7 @@ impl CommandList {
         };
         self.rp_sync
             .enc_render_cache
-            .apply_pso(&e, icb_pso, self.opts.opt_fast_enc_state);
+            .apply_pso(&e, &icb_pso, self.opts.opt_fast_enc_state);
         if let Some(m) = self.pt_cur() {
             m.icb += 1;
         }
@@ -2813,7 +2822,7 @@ impl CommandList {
             .mesh
             .clone()
             .ok_or("ExecuteIndirect DispatchMesh without a mesh PSO")?;
-        let icb_pso = p.icb_pso()?;
+        let icb_pso = p.active_icb_pso()?;
         let (tlab_size, patches) = if l.patches.is_empty() {
             (0, Vec::new())
         } else {
@@ -2969,7 +2978,7 @@ impl CommandList {
 
         self.rp_sync
             .enc_render_cache
-            .apply_pso(&e, icb_pso, self.opts.opt_fast_enc_state);
+            .apply_pso(&e, &icb_pso, self.opts.opt_fast_enc_state);
         if let Some(m) = self.pt_cur() {
             m.icb += 1;
         }

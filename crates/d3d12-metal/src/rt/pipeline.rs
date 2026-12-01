@@ -33,7 +33,10 @@ use objc2_foundation::{NSArray, NSString};
 use objc2_metal::*;
 
 use crate::metal::binding::static_sampler_table;
-use crate::metal::pipeline::{function_descriptor, library, pso_cache, MtlComputePipeline, MtlLibrary};
+use crate::metal::pipeline::{
+    function_descriptor, library, pso_cache, shader_function_descriptor, MtlComputePipeline,
+    MtlLibrary,
+};
 
 // ---------------------------------------------------------------------------
 // D3D12 state-object constants & x64 struct layouts
@@ -972,9 +975,9 @@ fn compile_raytracing_pipeline(
 
     let mut libraries: Vec<Retained<MtlLibrary>> = vec![indirection_lib.clone(), tri_lib.clone(), proc_lib.clone()];
 
-    // Visible functions: 1-based VFT slot -> (MTLLibrary, function_name).
+    // Visible functions: 1-based VFT slot -> (MTLLibrary, CompiledShader).
     // Slot 0 is reserved for the null handle.
-    let mut vft_entries: Vec<(Retained<MtlLibrary>, String)> = Vec::new();
+    let mut vft_entries: Vec<(Retained<MtlLibrary>, Arc<dxil_metal::CompiledShader>)> = Vec::new();
     let mut identifiers: HashMap<String, ShaderIdentifier> = HashMap::new();
 
     // Cache `(export_name, local_rs_hash, hit_group_type) -> vft_index` so multiple hit groups
@@ -1009,7 +1012,7 @@ fn compile_raytracing_pipeline(
             pso_key.u128(compiled.key);
             let lib = library(&compiled)?;
             libraries.push(lib.clone());
-            vft_entries.push((lib, compiled.function_name.clone()));
+            vft_entries.push((lib, compiled));
             compiled_export_slots.insert((export_name.clone(), lrs_hash, None), vft_slot);
             vft_slot
         };
@@ -1055,7 +1058,7 @@ fn compile_raytracing_pipeline(
                     pso_key.u128(compiled.key);
                     let lib = library(&compiled)?;
                     libraries.push(lib.clone());
-                    vft_entries.push((lib, compiled.function_name.clone()));
+                    vft_entries.push((lib, compiled));
                     compiled_export_slots.insert(key, vft_slot);
                     vft_slot
                 }
@@ -1095,7 +1098,7 @@ fn compile_raytracing_pipeline(
             pso_key.u128(compiled.key);
             let lib = library(&compiled)?;
             libraries.push(lib.clone());
-            vft_entries.push((lib, compiled.function_name.clone()));
+            vft_entries.push((lib, compiled));
             vft_slot
         } else {
             0
@@ -1124,8 +1127,8 @@ fn compile_raytracing_pipeline(
         &proc_lib,
         INDIRECT_PROCEDURAL_INTERSECTION_FUNCTION_NAME,
     )));
-    for (lib, fn_name) in &vft_entries {
-        linked_descs.push(Retained::into_super(function_descriptor(lib, fn_name)));
+    for (lib, compiled) in &vft_entries {
+        linked_descs.push(shader_function_descriptor(lib, compiled));
     }
 
     let linking = MTL4StaticLinkingDescriptor::new();
@@ -1150,8 +1153,9 @@ fn compile_raytracing_pipeline(
     let vft = pso
         .newVisibleFunctionTableWithDescriptor(&vft_desc)
         .ok_or("newVisibleFunctionTableWithDescriptor failed")?;
-    for (i, (_lib, fn_name)) in vft_entries.iter().enumerate() {
+    for (i, (_lib, compiled)) in vft_entries.iter().enumerate() {
         let slot = i + 1;
+        let fn_name = &compiled.function_name;
         let handle = pso
             .functionHandleWithName(&NSString::from_str(fn_name))
             .ok_or_else(|| format!("functionHandleWithName({fn_name}) returned nil"))?;

@@ -665,6 +665,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_AIR_TBUF_SPEC",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "1",
+        description: "Specialize air_tbuf software typed-buffer fallback helpers via Metal function constants for non-volatile descriptor ranges based on active view formats (0 disables).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_AK_FORCE_SSE",
         aliases: &["AW2_AK_FORCE_SSE"],
         kind: KnobType::Bool,

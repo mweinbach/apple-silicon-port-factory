@@ -822,9 +822,14 @@ impl CommandList {
             m.dispatches += 1;
             m.shader = pso.shader.key as u64;
         }
-        if !self.compute_pso_bound {
-            e.setComputePipelineState(&pso.pso);
+        if !self.compute_pso_bound
+            || pso.needs_tbuf_respec()
+            || self.compute_pso_tbuf_gen != Some(pso.tbuf_spec_gen())
+        {
+            let (mtl_pso, gen) = pso.active_pso_with_gen()?;
+            e.setComputePipelineState(&mtl_pso);
             self.compute_pso_bound = true;
+            self.compute_pso_tbuf_gen = Some(gen);
         }
         self.bind_table(root);
         let tg = pso.threadgroup;

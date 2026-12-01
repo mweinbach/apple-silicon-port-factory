@@ -1,6 +1,7 @@
 //! Compute pipeline creation (`ComputePipeline` and MSL helper compute PSOs).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use dxil_metal::pso_cache::PipelineCache;
 use dxil_metal::root_signature::RootSignature;
@@ -13,8 +14,9 @@ use super::dxil_hk::HandleKindProfile;
 use super::opts::{cs_pso_tg, shader_immutable_opt, IMMUTABLE_OPT_KEY_SALT};
 use super::reflection::{ComputeAccess, ShaderStageSummary};
 use super::{
-    apply_immutable_pipeline_options, compile, function_descriptor, library, pso_cache,
-    shader_function_descriptor, MtlComputePipeline, MtlLibrary,
+    apply_immutable_pipeline_options, compile, effective_tbuf_masks, function_descriptor,
+    initial_tbuf_spec_masks, library, mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache,
+    shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary, PsoRef,
 };
 use crate::metal::m41::{ComputeSchedulingOpts, ForwardProgressUsage};
 
@@ -140,6 +142,26 @@ pub fn compute_pipeline_from_function_tg_opts(
         .map_err(|e| format!("{function_name}: {e}"))
 }
 
+/// Lazy re-specialization state for compute pipelines whose shader uses `dxil_metal::air_tbuf`
+/// function constants. Allocated only for shaders with typed-buffer operations (~9% of PSOs).
+pub(crate) struct ComputeTbufSpec {
+    has_read: bool,
+    has_write: bool,
+    read_volatile: bool,
+    write_volatile: bool,
+    spec_read: AtomicU64,
+    spec_write: AtomicU64,
+    spec_gen: AtomicU64,
+    has_override: AtomicBool,
+    base_cache_key: u128,
+    lib: Retained<MtlLibrary>,
+    compile_mu: Mutex<Retained<MTL4ComputePipelineDescriptor>>,
+    override_pso: RwLock<Option<(Retained<MtlComputePipeline>, u64)>>,
+    retired: Mutex<Vec<Retained<MtlComputePipeline>>>,
+}
+unsafe impl Send for ComputeTbufSpec {}
+unsafe impl Sync for ComputeTbufSpec {}
+
 pub struct ComputePipeline {
     pub(crate) uid: u64,
     pub pso: Retained<MtlComputePipeline>,
@@ -149,6 +171,7 @@ pub struct ComputePipeline {
     pub access: ComputeAccess,
     pub(crate) slot_plans: super::StageSlotPlans,
     pub hk_profile: HandleKindProfile,
+    pub(crate) tbuf_spec: Option<Arc<ComputeTbufSpec>>,
 }
 unsafe impl Send for ComputePipeline {}
 unsafe impl Sync for ComputePipeline {}
@@ -157,6 +180,113 @@ impl ComputePipeline {
     #[inline(always)]
     pub(crate) fn slot_plans(&self) -> super::PlansRef<'_> {
         super::PlansRef::resolve(&self.slot_plans, &self.access)
+    }
+
+    /// Monotonic specialization generation (`0` for the initial PSO; incremented on every
+    /// `air_tbuf` re-specialization so encoders sharing this `Arc<ComputePipeline>` notice
+    /// when another list re-specialized it).
+    #[inline(always)]
+    pub fn tbuf_spec_gen(&self) -> u64 {
+        self.tbuf_spec.as_ref().map_or(0, |s| s.spec_gen.load(Ordering::Acquire))
+    }
+
+    /// Returns `true` if a new software typed-buffer format or swizzle was created after this
+    /// pipeline's last specialization, requiring lazy re-specialization before dispatch.
+    #[inline(always)]
+    pub fn needs_tbuf_respec(&self) -> bool {
+        let Some(ref spec) = self.tbuf_spec else {
+            return false;
+        };
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        (spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0)
+            || (spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0)
+    }
+
+    /// Returns the up-to-date `MTLComputePipelineState`, borrowing `&self.pso` with zero locking
+    /// or cloning on the common steady-state path and lazily re-specializing only when a new
+    /// software typed-buffer format was created after PSO compilation.
+    #[inline(always)]
+    pub fn active_pso(&self) -> Result<PsoRef<'_, MtlComputePipeline>, String> {
+        self.active_pso_with_gen().map(|(pso, _)| pso)
+    }
+
+    /// Like [`Self::active_pso`], also returning the exact specialization generation of the
+    /// returned Metal PSO for per-encoder bind tracking across shared pipelines.
+    #[inline(always)]
+    pub fn active_pso_with_gen(&self) -> Result<(PsoRef<'_, MtlComputePipeline>, u64), String> {
+        let Some(ref spec) = self.tbuf_spec else {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        };
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
+        let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
+        if !need_r && !need_w {
+            if !spec.has_override.load(Ordering::Acquire) {
+                return Ok((PsoRef::Borrowed(&self.pso), 0));
+            }
+            if let Some((ref ov, gen)) = *spec.override_pso.read().unwrap() {
+                return Ok((PsoRef::Owned(ov.clone()), gen));
+            }
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        }
+        self.respecialize_tbuf(spec)
+    }
+
+    #[cold]
+    fn respecialize_tbuf(
+        &self,
+        spec: &ComputeTbufSpec,
+    ) -> Result<(PsoRef<'_, MtlComputePipeline>, u64), String> {
+        let desc = spec.compile_mu.lock().unwrap();
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
+        let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
+        if !need_r && !need_w {
+            if let Some((ref ov, gen)) = *spec.override_pso.read().unwrap() {
+                return Ok((PsoRef::Owned(ov.clone()), gen));
+            }
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        }
+        let (eff_r, eff_w) = effective_tbuf_masks(
+            spec.has_read,
+            spec.has_write,
+            spec.read_volatile,
+            spec.write_volatile,
+            cur_r,
+            cur_w,
+        );
+        desc.setComputeFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+            &spec.lib,
+            &self.shader,
+            (eff_r, eff_w),
+        )));
+        let cache_key = mix_tbuf_cache_key(
+            spec.base_cache_key,
+            spec.has_read,
+            spec.has_write,
+            eff_r,
+            eff_w,
+        );
+        let new_pso = pso_cache()?
+            .compute_pipeline(Some(cache_key), &desc)
+            .map_err(|e| format!("compute pipeline (tbuf respec): {e}"))?;
+        let next_gen = spec.spec_gen.load(Ordering::Relaxed).wrapping_add(1);
+        let prev = spec.override_pso.write().unwrap().replace((new_pso.clone(), next_gen));
+        if let Some((old, _)) = prev {
+            spec.retired.lock().unwrap().push(old);
+        }
+        // Publish override -> spec_gen -> spec_read/write (Release) so any encoder that observes
+        // !needs_tbuf_respec() (Acquire) is guaranteed to observe the incremented spec_gen.
+        spec.has_override.store(true, Ordering::Release);
+        spec.spec_gen.store(next_gen, Ordering::Release);
+        spec.spec_read.store(eff_r, Ordering::Release);
+        spec.spec_write.store(eff_w, Ordering::Release);
+        log::debug!(
+            target: "d3d",
+            "re-specialized compute PSO {} (gen={next_gen}) for active sw typed-buffer masks (r={eff_r:#x}, w={eff_w:#x})",
+            self.shader.function_name,
+        );
+        Ok((PsoRef::Owned(new_pso), next_gen))
     }
 
     pub fn new(rs: Arc<RootSignature>, dxil: &[u8], label: &str) -> Result<ComputePipeline, String> {
@@ -203,8 +333,15 @@ impl ComputePipeline {
         let summary = ShaderStageSummary::new(dxil, &shader, &rs);
         let (access, hk_profile) = summary.for_compute(dxil, &rs, &shader);
         let lib = library(&shader)?;
+        let (has_tbuf_r, has_tbuf_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
+        let (read_vol, write_vol, init_r, init_w) =
+            initial_tbuf_spec_masks(&rs, has_tbuf_r, has_tbuf_w);
         let desc = MTL4ComputePipelineDescriptor::new();
-        desc.setComputeFunctionDescriptor(Some(&shader_function_descriptor(&lib, &shader)));
+        desc.setComputeFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+            &lib,
+            &shader,
+            (init_r, init_w),
+        )));
         if !label.is_empty() {
             desc.setLabel(Some(&NSString::from_str(label)));
         } else if let Some(l) =
@@ -212,7 +349,7 @@ impl ComputePipeline {
         {
             desc.setLabel(Some(&NSString::from_str(&l)));
         }
-        let mut cache_key = shader.key;
+        let mut base_cache_key = shader.key;
         if pin_tg {
             let total = (threadgroup[0] as usize)
                 .saturating_mul(threadgroup[1] as usize)
@@ -225,23 +362,43 @@ impl ComputePipeline {
                     depth: threadgroup[2] as usize,
                 });
                 desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
-                cache_key ^= 0x5447_5f52_4551_5f31_u128;
+                base_cache_key ^= 0x5447_5f52_4551_5f31_u128;
             }
         }
         if immut_opt {
             apply_immutable_pipeline_options(&desc);
             desc.setSupportBinaryLinking(false);
             desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
-            cache_key ^= IMMUTABLE_OPT_KEY_SALT;
+            base_cache_key ^= IMMUTABLE_OPT_KEY_SALT;
         }
         let sched = ComputeSchedulingOpts::from_env();
         if sched.is_active() {
             apply_compute_scheduling_options(&desc, &sched);
-            cache_key ^= sched.cache_key_salt();
+            base_cache_key ^= sched.cache_key_salt();
         }
+        let cache_key =
+            mix_tbuf_cache_key(base_cache_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
         let pso = cache
             .compute_pipeline(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline: {e}"))?;
+        let tbuf_spec =
+            needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
+                Arc::new(ComputeTbufSpec {
+                    has_read: has_tbuf_r,
+                    has_write: has_tbuf_w,
+                    read_volatile: read_vol,
+                    write_volatile: write_vol,
+                    spec_read: AtomicU64::new(init_r),
+                    spec_write: AtomicU64::new(init_w),
+                    spec_gen: AtomicU64::new(0),
+                    has_override: AtomicBool::new(false),
+                    base_cache_key,
+                    lib,
+                    compile_mu: Mutex::new(desc),
+                    override_pso: RwLock::new(None),
+                    retired: Mutex::new(Vec::new()),
+                })
+            });
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
             uid: super::next_pso_uid(),
@@ -252,6 +409,7 @@ impl ComputePipeline {
             access,
             slot_plans,
             hk_profile,
+            tbuf_spec,
         })
     }
 
@@ -305,6 +463,87 @@ impl ComputePipeline {
             access,
             slot_plans,
             hk_profile: HandleKindProfile::OPAQUE,
+            tbuf_spec: None,
+        })
+    }
+
+    /// Test-only helper: build a real Metal 4 `ComputePipeline` from a pre-compiled
+    /// `CompiledShader` (e.g. rewritten by `dxil_metal::air_tbuf`) with full function-constant
+    /// specialization and lazy re-specialization support.
+    #[cfg(test)]
+    pub(crate) fn new_test_from_shader(
+        shader: Arc<CompiledShader>,
+        threadgroup: [u32; 3],
+        label: &str,
+    ) -> Result<Self, String> {
+        use dxil_metal::root_signature::{RootSignatureDesc, RootSignatureVersion};
+
+        let rs = RootSignature::new_deferred(RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+            flags: 0,
+        });
+        Self::new_test_from_shader_with_rs(rs, shader, threadgroup, label)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_test_from_shader_with_rs(
+        rs: Arc<RootSignature>,
+        shader: Arc<CompiledShader>,
+        threadgroup: [u32; 3],
+        label: &str,
+    ) -> Result<Self, String> {
+        let lib = library(&shader)?;
+        let (has_tbuf_r, has_tbuf_w) =
+            dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
+        let (read_vol, write_vol, init_r, init_w) =
+            initial_tbuf_spec_masks(&rs, has_tbuf_r, has_tbuf_w);
+        let desc = MTL4ComputePipelineDescriptor::new();
+        desc.setComputeFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+            &lib,
+            &shader,
+            (init_r, init_w),
+        )));
+        if !label.is_empty() {
+            desc.setLabel(Some(&NSString::from_str(label)));
+        }
+        let base_cache_key = shader.key;
+        let cache_key =
+            mix_tbuf_cache_key(base_cache_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
+        let pso = pso_cache()?
+            .compute_pipeline(Some(cache_key), &desc)
+            .map_err(|e| format!("compute pipeline ({label}): {e}"))?;
+        let tbuf_spec =
+            needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
+                Arc::new(ComputeTbufSpec {
+                    has_read: has_tbuf_r,
+                    has_write: has_tbuf_w,
+                    read_volatile: read_vol,
+                    write_volatile: write_vol,
+                    spec_read: AtomicU64::new(init_r),
+                    spec_write: AtomicU64::new(init_w),
+                    spec_gen: AtomicU64::new(0),
+                    has_override: AtomicBool::new(false),
+                    base_cache_key,
+                    lib,
+                    compile_mu: Mutex::new(desc),
+                    override_pso: RwLock::new(None),
+                    retired: Mutex::new(Vec::new()),
+                })
+            });
+        let access = ComputeAccess::opaque();
+        let slot_plans = super::StageSlotPlans::from_access(&access);
+        Ok(ComputePipeline {
+            uid: super::next_pso_uid(),
+            pso,
+            rs,
+            threadgroup,
+            shader,
+            access,
+            slot_plans,
+            hk_profile: HandleKindProfile::OPAQUE,
+            tbuf_spec,
         })
     }
 }
