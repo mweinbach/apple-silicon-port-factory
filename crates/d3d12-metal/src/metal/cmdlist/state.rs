@@ -388,29 +388,111 @@ pub(super) fn is_frag_resolve_dst(r: usize) -> bool {
             .is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).contains(&r))
 }
 
-static ANY_ELIDED_NARROW_BARRIER: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static ELIDED_NARROW_BARRIER_SET: std::sync::OnceLock<Mutex<std::collections::HashSet<usize>>> =
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NarrowTrailKey {
+    Res(usize),
+    Heap(usize),
+}
+
+struct NarrowTrailSyncState {
+    /// Producer stages whose close-time trailing barrier was elided for a resource or heap.
+    elided_trail: std::collections::HashMap<NarrowTrailKey, MTLStages>,
+    /// Producer stages omitted by a narrowed `ListStart` Blit barrier for a resource or heap.
+    narrowed_blit_omitted: std::collections::HashMap<NarrowTrailKey, MTLStages>,
+}
+
+static NARROW_TRAIL_SYNC: std::sync::OnceLock<Mutex<NarrowTrailSyncState>> =
     std::sync::OnceLock::new();
 
 #[inline]
-pub(super) fn note_elided_narrow_barrier(r: usize) {
-    if r != 0 {
-        ELIDED_NARROW_BARRIER_SET
-            .get_or_init(|| Mutex::new(std::collections::HashSet::new()))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(r);
-        ANY_ELIDED_NARROW_BARRIER.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
+fn narrow_trail_sync() -> &'static Mutex<NarrowTrailSyncState> {
+    NARROW_TRAIL_SYNC.get_or_init(|| {
+        Mutex::new(NarrowTrailSyncState {
+            elided_trail: std::collections::HashMap::new(),
+            narrowed_blit_omitted: std::collections::HashMap::new(),
+        })
+    })
 }
 
 #[inline]
-pub(super) fn is_elided_narrow_barrier(r: usize) -> bool {
-    ANY_ELIDED_NARROW_BARRIER.load(std::sync::atomic::Ordering::Relaxed)
-        && ELIDED_NARROW_BARRIER_SET
-            .get()
-            .is_some_and(|m| m.lock().unwrap_or_else(|e| e.into_inner()).contains(&r))
+fn push_narrow_trail_keys(r: usize, stages: MTLStages, out: &mut Vec<(NarrowTrailKey, MTLStages)>) {
+    if r == 0 || stages.is_empty() {
+        return;
+    }
+    out.push((NarrowTrailKey::Res(r), stages));
+    let res = unsafe { &*(r as *const Resource) };
+    if let Some(heap) = &res.placed_in {
+        out.push((NarrowTrailKey::Heap(std::sync::Arc::as_ptr(heap) as usize), stages));
+    }
+}
+
+/// Atomically check whether all `(resource, producer_stages)` pairs in `res_stages` (and any
+/// backing `MTLHeap`s for placed resources) can safely elide a close-time trailing producer
+/// barrier without racing against an already-recorded narrowed `ListStart` Blit that omitted any
+/// of those producer stages.
+///
+/// Maintains the process-wide invariant `(elided_trail[k] & narrowed_blit_omitted[k]).is_empty()`
+/// for every resource/heap key `k`, making out-of-order command-list recording and placed-resource
+/// heap aliasing race-free.
+pub(super) fn try_elide_narrow_trail_barriers(res_stages: &[(usize, MTLStages)]) -> bool {
+    let mut entries = Vec::with_capacity(res_stages.len() * 2);
+    for &(r, stages) in res_stages {
+        push_narrow_trail_keys(r, stages, &mut entries);
+    }
+    if entries.is_empty() {
+        return true;
+    }
+    let mut st = narrow_trail_sync()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for &(k, stages) in &entries {
+        if let Some(&omitted) = st.narrowed_blit_omitted.get(&k) {
+            if !(omitted & stages).is_empty() {
+                return false;
+            }
+        }
+    }
+    for (k, stages) in entries {
+        *st.elided_trail.entry(k).or_insert(MTLStages::empty()) |= stages;
+    }
+    true
+}
+
+/// Atomically verify that no prior `CommandList::close()` elided a trailing producer barrier for
+/// any stage in `omitted_stages` on any resource in `res_ids` (or its backing `MTLHeap` if
+/// placed), and record `omitted_stages` in `narrowed_blit_omitted` so any future
+/// `CommandList::close()` recorded out of submission order emits its trailing barrier instead of
+/// eliding any stage in `omitted_stages`.
+pub(super) fn try_claim_narrowed_blit_list_start(
+    res_ids: &[usize],
+    omitted_stages: MTLStages,
+) -> bool {
+    if omitted_stages.is_empty() {
+        return true;
+    }
+    let mut entries = Vec::with_capacity(res_ids.len() * 2);
+    for &r in res_ids {
+        push_narrow_trail_keys(r, omitted_stages, &mut entries);
+    }
+    if entries.is_empty() {
+        return true;
+    }
+    let mut st = narrow_trail_sync()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    for &(k, omitted) in &entries {
+        if let Some(&elided) = st.elided_trail.get(&k) {
+            if !(elided & omitted).is_empty() {
+                return false;
+            }
+        }
+    }
+    for (k, omitted) in entries {
+        *st.narrowed_blit_omitted
+            .entry(k)
+            .or_insert(MTLStages::empty()) |= omitted;
+    }
+    true
 }
 
 #[inline]

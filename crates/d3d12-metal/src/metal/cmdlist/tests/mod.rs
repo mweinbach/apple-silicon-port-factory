@@ -2436,13 +2436,26 @@ fn empty_enc_elide_skips_zero_work_lists_and_narrows_blit_first_list_start_on_gp
     let tex = test_texture(4, 1, RGBA32_FLOAT, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
     let up_buf = test_buffer(64, heap_type::UPLOAD, 0);
     let safe_dst = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let barrier_only_buf =
+        test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let common_dst = test_buffer(64, heap_type::DEFAULT, 0);
     let uav_out = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_safe = test_buffer(64, heap_type::READBACK, 0);
     let rb_uav = test_buffer(64, heap_type::READBACK, 0);
     let clear_only_tex = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
     let rb_clear = test_buffer(256 * 4, heap_type::READBACK, 0);
-    for r in [&tex, &up_buf, &safe_dst, &common_dst, &uav_out, &rb_safe, &rb_uav, &clear_only_tex, &rb_clear] {
+    for r in [
+        &tex,
+        &up_buf,
+        &safe_dst,
+        &barrier_only_buf,
+        &common_dst,
+        &uav_out,
+        &rb_safe,
+        &rb_uav,
+        &clear_only_tex,
+        &rb_clear,
+    ] {
         r.register_ptr();
     }
     unsafe {
@@ -2469,7 +2482,11 @@ fn empty_enc_elide_skips_zero_work_lists_and_narrows_blit_first_list_start_on_gp
 
     l1.begin(&a1).unwrap();
     l1.barrier_list_with(
-        &[Barrier::Transition(&safe_dst as *const Resource as usize, STATE_UAV, STATE_COPY_DEST)],
+        &[Barrier::Transition(
+            &barrier_only_buf as *const Resource as usize,
+            STATE_UAV,
+            STATE_COPY_DEST,
+        )],
         true,
         true,
     );
@@ -3939,6 +3956,290 @@ fn list_start_explicit_blit_narrowing_and_cross_list_trailing_guard_on_gpu() {
         "trailing producer barrier must order L1 Dispatch before L2 narrowed Blit"
     );
     assert_eq!(buf_words(&rb_tex, 1)[0], 0xff33_6699, "narrowed list-start texture copy must match");
+    alloc1.reset();
+    alloc2.reset();
+    alloc3.reset();
+    alloc4.reset();
+}
+
+#[test]
+fn elide_non_open_trailing_producer_barrier_handles_in_order_out_of_order_and_placed_alias_on_gpu() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    if crate::metal::device().is_none() {
+        return;
+    }
+    let _guard = gpu_stats_lock();
+    let q = Queue::new(ListType::Direct, "elide_trail queue").unwrap();
+    let alloc1 = CommandAllocator::new(ListType::Direct).unwrap();
+    let alloc2 = CommandAllocator::new(ListType::Direct).unwrap();
+    let alloc3 = CommandAllocator::new(ListType::Direct).unwrap();
+    let alloc4 = CommandAllocator::new(ListType::Direct).unwrap();
+
+    let rt_nonfrag_io = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
+    let rtv_nonfrag_io = TargetView::rtv(&rt_nonfrag_io, None).unwrap();
+    let rt_nonfrag_ooo = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
+    let rtv_nonfrag_ooo = TargetView::rtv(&rt_nonfrag_ooo, None).unwrap();
+    let uav_in_order = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let rb_in_order = test_buffer(64, heap_type::READBACK, 0);
+    let uav_ooo = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let rb_ooo = test_buffer(64, heap_type::READBACK, 0);
+    let rb_tex_io = test_buffer(4 * 256, heap_type::READBACK, 0);
+    let rb_tex_ooo = test_buffer(4 * 256, heap_type::READBACK, 0);
+    let fp = PlacedFootprint {
+        offset: 0,
+        format: RGBA8_UNORM,
+        width: 4,
+        height: 4,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+
+    let raw_uav_desc = {
+        let mut d = [0u8; 40];
+        d[0..4].copy_from_slice(&39u32.to_le_bytes());
+        d[4..8].copy_from_slice(&1u32.to_le_bytes());
+        d[16..20].copy_from_slice(&16u32.to_le_bytes());
+        d[32..36].copy_from_slice(&1u32.to_le_bytes());
+        d
+    };
+
+    // Case 1 (In-order): L1 runs Dispatch (`clear_uav`), closes that compute encoder
+    // (so `in_open_only == false`), then records a trailing narrowing `UAV -> RENDER_TARGET`
+    // transition on `uav_in_order`. `L1.close()` MUST elide the empty trailing compute
+    // encoder (`qb_list_trail == 0`), and a subsequent `L2` starting with
+    // `RENDER_TARGET -> COPY_SOURCE` + Blit MUST observe the elision and fall back to
+    // `All -> Blit` instead of narrowing to `Fragment | Blit`.
+    let uav_io_id = &uav_in_order as *const Resource as usize;
+    let t0 = stats::c::qb_list_trail.load(Relaxed);
+    let mut l1 = CommandList::new(ListType::Direct).unwrap();
+    l1.begin(&alloc1).unwrap();
+    l1.clear_uav(&uav_in_order, Some(&raw_uav_desc), ClearValue::Uint([0x1122_3344; 4]), &[])
+        .unwrap();
+    l1.end_encoder();
+    l1.barrier_list_with(&[Barrier::Transition(uav_io_id, STATE_UAV, STATE_RENDER_TARGET)], true, false);
+    l1.close().unwrap();
+    let t1 = stats::c::qb_list_trail.load(Relaxed);
+    assert_eq!(
+        t1 - t0,
+        0,
+        "non-open trailing narrowing transition on unclaimed resource must elide extra trailing encoder"
+    );
+
+    let mut l2 = CommandList::new(ListType::Direct).unwrap();
+    l2.begin(&alloc2).unwrap();
+    l2.barrier_list_with(
+        &[Barrier::Transition(uav_io_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE)],
+        true,
+        false,
+    );
+    l2.copy_buffer(&rb_in_order, 0, &uav_in_order, 0, 64).unwrap();
+    assert_eq!(
+        l2.bar.enc_sync_after,
+        MTLStages::All,
+        "L2 must fall back to All -> Blit after L1 elided trailing producer barrier"
+    );
+    l2.close().unwrap();
+
+    // Case 2 (Out-of-order recording): L4 records its narrowed `RENDER_TARGET -> COPY_SOURCE`
+    // Blit BEFORE L3 closes, claiming `uav_ooo` in `narrowed_blit`. When L3 subsequently
+    // closes with a non-open trailing `UAV -> RENDER_TARGET` on `uav_ooo`, it MUST NOT elide
+    // the trailing producer barrier (`qb_list_trail == 1`) so `[L3, L4]` executes soundly.
+    let uav_ooo_id = &uav_ooo as *const Resource as usize;
+    let mut l4 = CommandList::new(ListType::Direct).unwrap();
+    l4.begin(&alloc4).unwrap();
+    l4.barrier_list_with(
+        &[Barrier::Transition(uav_ooo_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE)],
+        true,
+        false,
+    );
+    l4.copy_buffer(&rb_ooo, 0, &uav_ooo, 0, 64).unwrap();
+    assert_eq!(
+        l4.bar.enc_sync_after,
+        MTLStages::Fragment | MTLStages::Blit,
+        "unclaimed L4 Blit narrows ListStart to Fragment | Blit (omitting Dispatch)"
+    );
+    l4.close().unwrap();
+
+    let t2 = stats::c::qb_list_trail.load(Relaxed);
+    let mut l3 = CommandList::new(ListType::Direct).unwrap();
+    l3.begin(&alloc3).unwrap();
+    l3.clear_uav(&uav_ooo, Some(&raw_uav_desc), ClearValue::Uint([0x5566_7788; 4]), &[])
+        .unwrap();
+    l3.end_encoder();
+    l3.barrier_list_with(&[Barrier::Transition(uav_ooo_id, STATE_UAV, STATE_RENDER_TARGET)], true, false);
+    l3.close().unwrap();
+    let t3 = stats::c::qb_list_trail.load(Relaxed);
+    assert_eq!(
+        t3 - t2,
+        1,
+        "L3 must emit trailing producer barrier when L4 already claimed narrowed ListStart Blit out of order"
+    );
+
+    q.submit(&[&l1.cb, &l2.cb, &l3.cb, &l4.cb]);
+    q.wait_idle();
+    assert_eq!(buf_words(&rb_in_order, 1)[0], 0x1122_3344, "in-order elision fallback GPU readback");
+    assert_eq!(buf_words(&rb_ooo, 1)[0], 0x5566_7788, "out-of-order trailing barrier GPU readback");
+
+    // Case 3 (nonfrag_safe Blit narrowing: `RENDER_TARGET -> NON_PIXEL_SRV` in L1,
+    // `NON_PIXEL_SRV -> COPY_SOURCE` in L2): both in-order and out-of-order paths MUST
+    // synchronize through `NARROW_TRAIL_SYNC` so `is_blit_touch_nonfrag_safe` cannot omit
+    // `Fragment` when L1 elided the `Fragment` barrier.
+    let rt_io_id = &rt_nonfrag_io as *const Resource as usize;
+    let rt_ooo_id = &rt_nonfrag_ooo as *const Resource as usize;
+    alloc1.reset();
+    alloc2.reset();
+    alloc3.reset();
+    alloc4.reset();
+
+    // 3a) In-order: L1 clears RT (`Fragment`), ends encoder, trails `RENDER_TARGET -> NON_PIXEL_SRV` and elides.
+    let t_nf0 = stats::c::qb_list_trail.load(Relaxed);
+    l1.begin(&alloc1).unwrap();
+    unsafe { l1.clear_rtv(&rtv_nonfrag_io, [1.0, 0.0, 0.0, 1.0], &[]).unwrap() };
+    l1.flush_clears(&stats::c::cf_close, |_| true).unwrap();
+    l1.end_encoder();
+    l1.barrier_list_with(&[Barrier::Transition(rt_io_id, STATE_RENDER_TARGET, STATE_NON_PIXEL_SRV)], true, false);
+    l1.close().unwrap();
+    assert_eq!(
+        stats::c::qb_list_trail.load(Relaxed) - t_nf0,
+        0,
+        "in-order RT->NON_PIXEL_SRV trailing barrier on unclaimed RT should elide"
+    );
+    l2.begin(&alloc2).unwrap();
+    l2.barrier_list_with(&[Barrier::Transition(rt_io_id, STATE_NON_PIXEL_SRV, STATE_COPY_SOURCE)], true, false);
+    l2.copy_texture_region(
+        CopyLoc::Footprint(&rb_tex_io, fp),
+        [0, 0, 0],
+        CopyLoc::Subresource(&rt_nonfrag_io, 0),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        l2.bar.enc_sync_after,
+        MTLStages::All,
+        "nonfrag_safe Blit MUST fall back to All -> Blit after L1 elided Fragment trailing barrier"
+    );
+    l2.close().unwrap();
+
+    // 3b) Out-of-order: L4 narrows `NON_PIXEL_SRV -> COPY_SOURCE` via nonfrag_safe FIRST, then L3
+    // closes with `RENDER_TARGET -> NON_PIXEL_SRV` and MUST emit the trailing producer barrier.
+    l4.begin(&alloc4).unwrap();
+    l4.barrier_list_with(&[Barrier::Transition(rt_ooo_id, STATE_NON_PIXEL_SRV, STATE_COPY_SOURCE)], true, false);
+    l4.copy_texture_region(
+        CopyLoc::Footprint(&rb_tex_ooo, fp),
+        [0, 0, 0],
+        CopyLoc::Subresource(&rt_nonfrag_ooo, 0),
+        None,
+    )
+    .unwrap();
+    assert!(
+        !l4.bar.enc_sync_after.contains(MTLStages::Fragment),
+        "unclaimed NON_PIXEL_SRV->COPY_SOURCE Blit narrows ListStart without Fragment"
+    );
+    l4.close().unwrap();
+
+    let t_nf1 = stats::c::qb_list_trail.load(Relaxed);
+    l3.begin(&alloc3).unwrap();
+    unsafe { l3.clear_rtv(&rtv_nonfrag_ooo, [0.0, 1.0, 0.0, 1.0], &[]).unwrap() };
+    l3.flush_clears(&stats::c::cf_close, |_| true).unwrap();
+    l3.end_encoder();
+    l3.barrier_list_with(&[Barrier::Transition(rt_ooo_id, STATE_RENDER_TARGET, STATE_NON_PIXEL_SRV)], true, false);
+    l3.close().unwrap();
+    assert_eq!(
+        stats::c::qb_list_trail.load(Relaxed) - t_nf1,
+        1,
+        "L3 must emit trailing producer barrier when L4 already claimed nonfrag_safe Blit out of order"
+    );
+
+    q.submit(&[&l1.cb, &l2.cb, &l3.cb, &l4.cb]);
+    q.wait_idle();
+    assert_eq!(buf_words(&rb_tex_io, 1)[0], 0xff00_00ff, "in-order nonfrag_safe fallback pixel");
+    assert_eq!(buf_words(&rb_tex_ooo, 1)[0], 0xff00_ff00, "out-of-order nonfrag_safe trailing barrier pixel");
+
+    // Case 4 (Placed-resource heap aliasing): eliding on placed `p_a1` must prevent narrowing
+    // on another placed resource `p_a2` sharing `heap_a` (even when `may_alias_placed() == false`),
+    // and narrowing on `p_b2` BEFORE an aliasing `p_b1` is even created at offset 0 on `heap_b`
+    // must still prevent `p_b1`'s close from eliding!
+    let prev_alias = crate::metal::resource::swap_any_placed_alias_for_test(false);
+    let hdesc = crate::types::HeapDesc {
+        SizeInBytes: 1024 * 1024,
+        Properties: test_heap(heap_type::DEFAULT),
+        Alignment: 65536,
+        Flags: 0,
+    };
+    let heap_a = Arc::new(crate::metal::heap::Heap::new(&hdesc, "elide_trail heap_a").unwrap());
+    let heap_b = Arc::new(crate::metal::heap::Heap::new(&hdesc, "elide_trail heap_b").unwrap());
+    let bdesc = ResourceDesc {
+        Dimension: dim::BUFFER,
+        Width: 4096,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleCount: 1,
+        Layout: 1,
+        Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let p_a1 = Resource::new_placed(&heap_a, 0, &bdesc, MTLTextureUsage::empty(), "p_a1").unwrap();
+    let p_a2 = Resource::new_placed(&heap_a, 65536, &bdesc, MTLTextureUsage::empty(), "p_a2").unwrap();
+    assert!(!p_a2.may_alias_placed(), "non-overlapping p_a2 tests Heap-key tracking directly");
+    let p_a1_id = &p_a1 as *const Resource as usize;
+    let p_a2_id = &p_a2 as *const Resource as usize;
+
+    alloc1.reset();
+    alloc2.reset();
+    alloc3.reset();
+    alloc4.reset();
+
+    // 4a) In-order on heap_a: elide on p_a1 -> p_a2 on same heap_a must fall back to All -> Blit.
+    l1.begin(&alloc1).unwrap();
+    l1.clear_uav(&p_a1, Some(&raw_uav_desc), ClearValue::Uint([0x99aa_bbcc; 4]), &[]).unwrap();
+    l1.end_encoder();
+    l1.barrier_list_with(&[Barrier::Transition(p_a1_id, STATE_UAV, STATE_RENDER_TARGET)], true, false);
+    l1.close().unwrap();
+
+    l2.begin(&alloc2).unwrap();
+    l2.barrier_list_with(&[Barrier::Transition(p_a2_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE)], true, false);
+    l2.copy_buffer(&rb_in_order, 0, &p_a2, 0, 64).unwrap();
+    assert_eq!(
+        l2.bar.enc_sync_after,
+        MTLStages::All,
+        "placed resource on same heap_a must fall back to All -> Blit"
+    );
+    l2.close().unwrap();
+
+    // 4b) Out-of-order on heap_b: create ONLY p_b2 first (so `may_alias_placed() == false`) and
+    // narrow L4 on p_b2; THEN create overlapping alias p_b1 at offset 0 on heap_b, write via L3,
+    // and close L3 -> MUST emit trailing producer barrier so L4 reads `0xabcd_ef01` from p_b2!
+    let p_b2 = Resource::new_placed(&heap_b, 0, &bdesc, MTLTextureUsage::empty(), "p_b2").unwrap();
+    let p_b2_id = &p_b2 as *const Resource as usize;
+    l4.begin(&alloc4).unwrap();
+    l4.barrier_list_with(&[Barrier::Transition(p_b2_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE)], true, false);
+    l4.copy_buffer(&rb_ooo, 0, &p_b2, 0, 64).unwrap();
+    assert_eq!(l4.bar.enc_sync_after, MTLStages::Fragment | MTLStages::Blit);
+    l4.close().unwrap();
+
+    let p_b1 = Resource::new_placed(&heap_b, 0, &bdesc, MTLTextureUsage::empty(), "p_b1").unwrap();
+    let p_b1_id = &p_b1 as *const Resource as usize;
+    let t4 = stats::c::qb_list_trail.load(Relaxed);
+    l3.begin(&alloc3).unwrap();
+    l3.clear_uav(&p_b1, Some(&raw_uav_desc), ClearValue::Uint([0xabcd_ef01; 4]), &[]).unwrap();
+    l3.end_encoder();
+    l3.barrier_list_with(&[Barrier::Transition(p_b1_id, STATE_UAV, STATE_RENDER_TARGET)], true, false);
+    l3.close().unwrap();
+    let t5 = stats::c::qb_list_trail.load(Relaxed);
+    assert_eq!(
+        t5 - t4,
+        1,
+        "out-of-order close on placed alias sharing heap_b must emit trailing producer barrier"
+    );
+
+    q.submit(&[&l1.cb, &l2.cb, &l3.cb, &l4.cb]);
+    q.wait_idle();
+    assert_eq!(buf_words(&rb_ooo, 1)[0], 0xabcd_ef01);
+
+    let _ = crate::metal::resource::swap_any_placed_alias_for_test(prev_alias);
     alloc1.reset();
     alloc2.reset();
     alloc3.reset();
