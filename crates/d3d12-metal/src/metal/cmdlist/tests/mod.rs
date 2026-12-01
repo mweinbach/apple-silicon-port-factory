@@ -483,11 +483,24 @@ fn default_barrier_env_promotes_r2r_and_util_stage_masks_while_uav0_flushes_clea
     assert!(l.gfx.draw_pass, "default barrier_list must elide R2R transitions on attached read-only DSV");
     l.end_encoder();
 
-    // 2) Default `barrier_list` flushes deferred RTV clears on `Barrier::Uav(0)` (`uav0_keep = false`).
+    // 2) Default `barrier_list` retains non-UAV deferred RTV clears on `Barrier::Uav(0)`
+    // (`PORT_CLEAR_KEEP_DSV` / `PORT_CLEAR_PASS_FOLD_V2` default ON) and flushes when opted out.
     unsafe { l.clear_rtv(&rtv, [0.25, 0.5, 0.75, 1.0], &[]).unwrap() };
     assert_eq!(l.clears.pending_clears.len(), 1);
     l.barrier_list(&[Barrier::Uav(0)]);
-    assert!(l.clears.pending_clears.is_empty(), "default barrier_list must flush deferred clears on Barrier::Uav(0)");
+    assert_eq!(
+        l.clears.pending_clears.len(),
+        1,
+        "default barrier_list retains non-UAV RTV clear across Barrier::Uav(0)"
+    );
+    l.opts.opt_clear_keep_dsv = false;
+    l.opts.opt_clear_pass_fold_v2 = false;
+    l.opts.opt_clear_keep_smart = false;
+    l.barrier_list(&[Barrier::Uav(0)]);
+    assert!(
+        l.clears.pending_clears.is_empty(),
+        "opted-out barrier_list must flush deferred clears on Barrier::Uav(0)"
+    );
     l.clear_all_pend();
 
     // 3) Default `clear_uav` and `upscale_resource` use stage-masked barriers (`!needs_barrier`).
@@ -999,6 +1012,8 @@ fn rp_keep_write_and_smart_uav0_keep_pass_and_preserve_war_and_uav_splits_on_gpu
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.opts.opt_clear_keep_smart = true;
+    l.opts.opt_clear_keep_dsv = false;
+    l.opts.opt_clear_pass_fold_v2 = false;
     l.opts.opt_rp_keep_write = true;
 
     let rt_sw = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
@@ -1163,9 +1178,11 @@ fn g35_defaults_promote_g34_winners_and_keep_g35_knobs_opt_in() {
     if std::env::var_os("AW2_SUBRANGE_UAV_BARRIER").is_none() {
         assert!(opt_subrange_uav_barrier_env());
     }
-    // Non-promoted g31/g32/g33/g34 knobs MUST remain Default-OFF.
-    if std::env::var_os("AW2_CLEAR_KEEP_DSV").is_none() {
-        assert!(!opt_clear_keep_dsv_env());
+    // Promoted clear-folding default (`PORT_CLEAR_KEEP_DSV`); non-promoted g31-g34 knobs stay OFF.
+    if std::env::var_os("PORT_CLEAR_KEEP_DSV").is_none()
+        && std::env::var_os("AW2_CLEAR_KEEP_DSV").is_none()
+    {
+        assert!(opt_clear_keep_dsv_env());
     }
     if std::env::var_os("AW2_LIST_BARRIER_TIGHT").is_none() {
         assert!(!opt_list_barrier_tight_env());
@@ -1282,8 +1299,10 @@ fn g35_defaults_promote_g34_winners_and_keep_g35_knobs_opt_in() {
     if std::env::var_os("AW2_IB_UAV0_UNBOUNDED_EXACT").is_none() {
         assert!(!opt_ib_uav0_unbounded_exact_env());
     }
-    if std::env::var_os("AW2_CLEAR_PRELIST_OVERLAP").is_none() {
-        assert!(!opt_clear_prelist_overlap_env());
+    if std::env::var_os("PORT_CLEAR_PRELIST_OVERLAP").is_none()
+        && std::env::var_os("AW2_CLEAR_PRELIST_OVERLAP").is_none()
+    {
+        assert!(opt_clear_prelist_overlap_env());
     }
     if std::env::var_os("AW2_CS_MID_QB_UNPOISON_V4").is_none() {
         assert!(!opt_cs_mid_qb_unpoison_v4_env());
@@ -2688,6 +2707,8 @@ fn uav0_clear_overlap_narrows_post_clear_dispatch_wait_and_coalesces_layered_and
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.opts.opt_uav0_clear_overlap = true;
     l.opts.opt_clear_keep_smart = true;
+    l.opts.opt_clear_keep_dsv = false;
+    l.opts.opt_clear_pass_fold_v2 = false;
 
     // 4-slice `Texture2DArray` DSV (`8x8x4`) + 2 non-ShaderWrite RTVs (`8x8`) + 1 single DSV (`8x8`).
     let ds_arr_desc = ResourceDesc {

@@ -92,6 +92,9 @@ fn g44_stage_b_clear_prelist_overlap_parallelizes_flushed_dsv_clears_with_openin
         let mut l1 = CommandList::new(ListType::Direct).unwrap();
         l1.opts.opt_clear_prelist_overlap = overlap_on;
         l1.opts.opt_clear_keep_dsv = false; // ensure `Barrier::Uav(0)` flushes the DSV clear like `L1#0 -> L1#1`!
+        l1.opts.opt_clear_pass_fold_v2 = false;
+        l1.opts.opt_clear_isolate_coalesce = false;
+        l1.opts.opt_clear_zero_qb_coalesce = false;
         let cpo0 = stats::c::clear_prelist_overlap.load(Relaxed);
 
         l1.begin(&alloc).unwrap();
@@ -524,8 +527,10 @@ fn g45_defaults_promote_ps_srv_class_exact_and_keep_g45_knobs_opt_in() {
     if std::env::var_os("AW2_IB_UAV0_UNBOUNDED_EXACT").is_none() {
         assert!(!opt_ib_uav0_unbounded_exact_env());
     }
-    if std::env::var_os("AW2_CLEAR_PRELIST_OVERLAP").is_none() {
-        assert!(!opt_clear_prelist_overlap_env());
+    if std::env::var_os("PORT_CLEAR_PRELIST_OVERLAP").is_none()
+        && std::env::var_os("AW2_CLEAR_PRELIST_OVERLAP").is_none()
+    {
+        assert!(opt_clear_prelist_overlap_env());
     }
     if std::env::var_os("AW2_CS_MID_QB_UNPOISON_V4").is_none() {
         assert!(!opt_cs_mid_qb_unpoison_v4_env());
@@ -1923,7 +1928,7 @@ fn g47_defaults_keep_g46_off_gfx_exact_on_and_g47_off() {
     assert!(l.opts.opt_clear_cs_tile4, "PORT_CLEAR_CS_TILE4 must default ON");
     assert!(!l.opts.opt_list_boundary_overlap, "AW2_LIST_BOUNDARY_OVERLAP must default OFF");
     assert!(!l.opts.opt_cs_intra_barrier_exact, "AW2_CS_INTRA_BARRIER_EXACT must default OFF");
-    assert!(!l.opts.opt_clear_pass_fold_v2, "AW2_CLEAR_PASS_FOLD_V2 must default OFF");
+    assert!(l.opts.opt_clear_pass_fold_v2, "PORT_CLEAR_PASS_FOLD_V2 must default ON");
     assert!(!l.opts.opt_cs_to_ps_overlap, "AW2_CS_TO_PS_OVERLAP must default OFF");
 }
 
@@ -2360,6 +2365,9 @@ fn g47_stage_c_clear_pass_fold_v2_uav0_keep_multislice_and_hazard_isolation_on_g
     let run_case = |fold_v2: bool| -> (u64, u64, u64, u32, u32) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
         l.opts.opt_clear_pass_fold_v2 = fold_v2;
+        l.opts.opt_clear_keep_dsv = false;
+        l.opts.opt_clear_isolate_coalesce = false;
+        l.opts.opt_clear_zero_qb_coalesce = false;
         // Simulate baseline where `opt_uav0_clear_overlap` is OFF to verify `g47_C` retains non-UAV RTV across `Barrier::Uav(0)`!
         l.opts.opt_uav0_clear_overlap = false;
         let f0 = stats::c::clear_pass_fold_v2.load(Relaxed);
@@ -2622,10 +2630,10 @@ fn g48_defaults_promote_cs_to_ps_overlap_v2_and_keep_other_knobs_off() {
     assert!(l.opts.opt_clear_cs_tile4);
     assert!(!l.opts.opt_list_boundary_overlap);
     assert!(!l.opts.opt_cs_intra_barrier_exact);
-    assert!(!l.opts.opt_clear_pass_fold_v2);
+    assert!(l.opts.opt_clear_pass_fold_v2);
     assert!(!l.opts.opt_cs_to_ps_overlap);
     assert!(!l.opts.opt_gfx_to_ps_overlap);
-    assert!(!l.opts.opt_clear_isolate_coalesce);
+    assert!(l.opts.opt_clear_isolate_coalesce);
     assert!(
         l.opts.opt_queue_start_stage_exact,
         "PORT_QUEUE_START_STAGE_EXACT promoted to Default-ON"
@@ -2981,6 +2989,9 @@ fn g48_c_clear_isolate_coalesce_consumes_frag_rt_pend_and_merges_slices() {
 
     let run_case = |enable_c: bool| -> (u64, u64, u64, u32, u32) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
+        l.opts.opt_clear_pass_fold_v2 = false;
+        l.opts.opt_clear_keep_dsv = false;
+        l.opts.opt_clear_zero_qb_coalesce = false;
         l.opts.opt_clear_isolate_coalesce = enable_c;
         let c0 = stats::c::clear_isolate_coalesce.load(Relaxed);
         let qbf0 = stats::c::q_barrier_frag.load(Relaxed);
@@ -3606,8 +3617,8 @@ fn layered_rtv_nonzero_first_slice_and_partial_clear_conflict() {
     // Draw only 2 instances (view layers 0, 1 -> resource slices 2, 3); slices 4, 5 stay blue!
     l.draw(3, 2, 0, 0).unwrap();
     assert!(
-        l.clears.pending_clears.is_empty(),
-        "overlapping partial clear on slice 3 must flush before layered draw"
+        !l.clears.pending_clears.iter().any(|p| p.view.slices_overlap(&rtv_sub)),
+        "overlapping partial clear on slice 3 (and slices 2..6) must flush before layered draw"
     );
     l.barrier_list_with(
         &[Barrier::Transition(rt_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE)],

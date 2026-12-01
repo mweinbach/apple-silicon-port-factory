@@ -1989,6 +1989,7 @@ fn g42_cs_mid_qb_exact_v2_preserves_uav0_clear_overlap_and_defers_inline_constan
     l.opts.opt_uav0_clear_overlap = true;
     l.opts.opt_clear_keep_smart = true;
     l.opts.opt_clear_keep_dsv = false;
+    l.opts.opt_clear_pass_fold_v2 = false;
     l.opts.opt_cs_intra_barrier_v2 = false;
     l.opts.opt_sm66_handle_kind_v2 = false;
 

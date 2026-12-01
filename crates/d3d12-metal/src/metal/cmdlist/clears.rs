@@ -953,7 +953,7 @@ impl CommandList {
                 }
             {
                 let mut check_union = self.bar.frag_non_rt_after;
-                for &(_, ia, _) in &self.bar.frag_rt_pend {
+                for &(_, ia, _, _) in &self.bar.frag_rt_pend {
                     check_union |= ia;
                 }
                 if check_union == self.bar.split_pend.frag_after {
@@ -962,7 +962,7 @@ impl CommandList {
                         .frag_rt_pend
                         .iter()
                         .find(|e| e.0 == r)
-                        .map_or((MTLStages::empty(), [0u32; 7]), |&(_, ia, ir)| (ia, ir));
+                        .map_or((MTLStages::empty(), [0u32; 7]), |&(_, ia, ir, _)| (ia, ir));
                     if iso_a != self.bar.split_pend.frag_after {
                         stats::inc(&stats::c::clear_zero_qb_coalesce);
                     }
