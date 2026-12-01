@@ -3083,6 +3083,13 @@ pub unsafe extern "win64" fn DrawFrameControl(
     }
 }
 
+pub unsafe extern "win64" fn GetProcessUIContextInformation(
+    process: HANDLE,
+    info: *mut crate::misc::win32u::ProcessUiContextInformation,
+) -> BOOL {
+    crate::misc::win32u::NtUserGetProcessUIContextInformation(process, info)
+}
+
 #[cfg(test)]
 pub(crate) fn set_force_defer_guest_hooks(defer: bool) {
     FORCE_DEFER_GUEST_HOOKS.store(defer, Ordering::Release);

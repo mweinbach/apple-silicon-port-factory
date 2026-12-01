@@ -19,7 +19,28 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (2521, "GetProcessUIContextInformation"),
+];
+
+// Win32 / NtUser PROCESS_UICONTEXT & PROCESS_UI_FLAGS (ext-ms-win-ntuser-uicontext-ext-l1-1-0 #2521)
+pub const PROCESS_UICONTEXT_DESKTOP: u32 = 0;
+pub const PROCESS_UICONTEXT_IMMERSIVE: u32 = 1;
+pub const PROCESS_UICONTEXT_IMMERSIVE_BROKER: u32 = 2;
+pub const PROCESS_UICONTEXT_IMMERSIVE_BROWSER: u32 = 3;
+
+pub const PROCESS_UIF_NONE: u32 = 0;
+pub const PROCESS_UIF_AUTHORING_MODE: u32 = 1;
+pub const PROCESS_UIF_RESTRICTIONS_DISABLED: u32 = 2;
+
+/// Win32/NtUser `PROCESS_UICONTEXT_INFORMATION` (8 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcessUiContextInformation {
+    pub process_ui_context: u32,
+    pub flags: u32,
+}
+const _: () = assert!(std::mem::size_of::<ProcessUiContextInformation>() == 8);
 
 // ---------------------------------------------------------------------------
 // Wine 11.23 NtUserCall* dispatch codes (include/ntuser.h)
@@ -1858,6 +1879,37 @@ pub unsafe extern "win64" fn NtGdiOpenDCW(
     gdi32::CreateDCW(ptr, ptr, std::ptr::null(), devmode)
 }
 
+pub unsafe extern "win64" fn NtUserGetProcessUIContextInformation(
+    process: HANDLE,
+    info: *mut ProcessUiContextInformation,
+) -> BOOL {
+    if info.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let valid_process = crate::kernel32::process::is_self(process)
+        || crate::handles::get_as::<crate::kernel32::process::ChildProcessObj>(process).is_some();
+    if !valid_process {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    std::ptr::write_unaligned(
+        info,
+        ProcessUiContextInformation {
+            process_ui_context: PROCESS_UICONTEXT_DESKTOP,
+            flags: PROCESS_UIF_NONE,
+        },
+    );
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetProcessUIContextInformation(
+    process: HANDLE,
+    info: *mut ProcessUiContextInformation,
+) -> BOOL {
+    NtUserGetProcessUIContextInformation(process, info)
+}
+
 pub unsafe extern "win64" fn NtGdiDdDDIOpenAdapterFromLuid(_params: *mut c_void) -> NTSTATUS {
     STATUS_NOT_IMPLEMENTED
 }
@@ -2010,8 +2062,74 @@ mod tests {
             "NtGdiCreatePen",
             "NtGdiCreateRectRgn",
             "NtGdiCombineRgn",
+            "NtUserGetProcessUIContextInformation",
+            "GetProcessUIContextInformation",
         ] {
             assert!(crate::lookup("win32u.dll", sym).is_some(), "missing win32u!{sym}");
+        }
+        assert!(
+            crate::lookup("user32.dll", "GetProcessUIContextInformation").is_some(),
+            "missing user32!GetProcessUIContextInformation"
+        );
+        assert!(
+            crate::lookup_ordinal("win32u.dll", 2521).is_some(),
+            "missing win32u ordinal #2521"
+        );
+        assert!(
+            crate::lookup_ordinal("ext-ms-win-ntuser-uicontext-ext-l1-1-0.dll", 2521).is_some(),
+            "missing ext-ms-win-ntuser-uicontext-ext-l1-1-0!#2521"
+        );
+    }
+
+    #[test]
+    fn process_ui_context_information_desktop_and_validation() {
+        unsafe {
+            let cur = crate::kernel32::process::GetCurrentProcess();
+
+            // Null info -> FALSE + ERROR_INVALID_PARAMETER
+            crate::teb::set_last_error(0);
+            assert_eq!(GetProcessUIContextInformation(cur, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            // Invalid/null process handle -> FALSE + ERROR_INVALID_HANDLE
+            let mut info = ProcessUiContextInformation {
+                process_ui_context: 99,
+                flags: 99,
+            };
+            crate::teb::set_last_error(0);
+            assert_eq!(GetProcessUIContextInformation(std::ptr::null_mut(), &mut info), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(info.process_ui_context, 99);
+
+            crate::teb::set_last_error(0);
+            assert_eq!(GetProcessUIContextInformation(0x1234usize as HANDLE, &mut info), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+
+            // Current process -> TRUE, desktop UI context, no restrictions
+            assert_eq!(GetProcessUIContextInformation(cur, &mut info), TRUE);
+            assert_eq!(
+                info,
+                ProcessUiContextInformation {
+                    process_ui_context: PROCESS_UICONTEXT_DESKTOP,
+                    flags: PROCESS_UIF_NONE,
+                }
+            );
+
+            // Unaligned guest output buffer works safely via ordinal thunk pointer
+            let fn_ptr = crate::lookup_ordinal("ext-ms-win-ntuser-uicontext-ext-l1-1-0.dll", 2521)
+                .expect("ordinal #2521 must resolve");
+            let ord_fn: unsafe extern "win64" fn(HANDLE, *mut ProcessUiContextInformation) -> BOOL =
+                std::mem::transmute(fn_ptr);
+            let mut raw = [0xAAu8; 16];
+            let unaligned = raw.as_mut_ptr().add(1) as *mut ProcessUiContextInformation;
+            assert_eq!(ord_fn(cur, unaligned), TRUE);
+            assert_eq!(
+                std::ptr::read_unaligned(unaligned),
+                ProcessUiContextInformation {
+                    process_ui_context: PROCESS_UICONTEXT_DESKTOP,
+                    flags: PROCESS_UIF_NONE,
+                }
+            );
         }
     }
 }
