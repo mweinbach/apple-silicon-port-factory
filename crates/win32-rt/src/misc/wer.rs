@@ -718,6 +718,18 @@ mod tests {
         ] {
             assert!(crate::lookup("wer.dll", sym).is_some(), "missing wer.dll!{sym}");
         }
+        for sym in [
+            "WerReportCreate",
+            "WerReportSetParameter",
+            "WerReportAddDump",
+            "WerReportSubmit",
+            "WerReportCloseHandle",
+        ] {
+            assert!(
+                crate::lookup("ext-ms-win-wer-reporting-l1-1-0.dll", sym).is_some(),
+                "missing ext-ms-win-wer-reporting-l1-1-0.dll!{sym}"
+            );
+        }
     }
 
     #[test]

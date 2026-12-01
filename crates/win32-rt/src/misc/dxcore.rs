@@ -960,6 +960,10 @@ mod tests {
 
     #[test]
     fn dxcore_factory_and_error_paths() {
+        assert!(
+            crate::lookup("ext-ms-win-dxcore-l1-1-0.dll", "DXCoreCreateAdapterFactory").is_some(),
+            "missing ext-ms-win-dxcore-l1-1-0.dll!DXCoreCreateAdapterFactory"
+        );
         unsafe {
             // Null ppv returns E_POINTER.
             assert_eq!(DXCoreCreateAdapterFactory(&IID_IDXCoreAdapterFactory, std::ptr::null_mut()), E_POINTER);

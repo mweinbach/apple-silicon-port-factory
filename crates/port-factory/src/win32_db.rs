@@ -66,7 +66,9 @@ impl Win32Category {
             "ws2_32.dll" | "winhttp.dll" | "wldap32.dll" | "iphlpapi.dll" | "rpcrt4.dll"
             | "libcurl.dll" => Self::NetRpc,
             "d3d12.dll"
+            | "d3d12core.dll"
             | "dxgi.dll"
+            | "dxcore.dll"
             | "d3d11.dll"
             | "d3dcompiler_47.dll"
             | "dwrite.dll"

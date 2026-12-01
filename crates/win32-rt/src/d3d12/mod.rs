@@ -7,8 +7,10 @@
 //!   (`this, *mut Ret, args...` → returns the pointer).
 //! * Every failing HRESULT is logged (the game ignores most of them).
 //!
-//! Never loads D3D12Core.dll; the Agility SDK exports the game might probe
-//! (`D3D12SDKVersion`) are the game's own.
+//! `D3D12Core.dll` is routed by default to our native builtin
+//! (`crate::misc::d3d12core`), backed by this module and `d3d12-metal`; the
+//! Agility SDK `D3D12SDKVersion` / `D3D12SDKPath` exports on the game exe are
+//! satisfied without loading Microsoft's Windows WDDM `D3D12Core.dll`.
 
 pub mod cmdlist;
 pub mod com;
@@ -91,7 +93,7 @@ pub unsafe extern "win64" fn D3D12CreateDevice(adapter: *mut c_void, min_level: 
 pub unsafe extern "win64" fn D3D12GetDebugInterface(riid: *const Guid, out: *mut *mut c_void) -> HRESULT {
     register_names();
     if !out.is_null() {
-        *out = std::ptr::null_mut();
+        std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
     log::info!(target: "d3d", "D3D12GetDebugInterface({:?}) -> E_NOINTERFACE (no debug layer)", Guid::read(riid).unwrap_or_default());
     E_NOINTERFACE
@@ -103,8 +105,20 @@ pub unsafe extern "win64" fn D3D12GetInterface(clsid: *const Guid, riid: *const 
 }
 
 pub unsafe extern "win64" fn D3D12EnableExperimentalFeatures(n: u32, iids: *const Guid, _cfg: *mut c_void, _sizes: *mut u32) -> HRESULT {
-    let list: Vec<Guid> = if iids.is_null() { vec![] } else { std::slice::from_raw_parts(iids, n as usize).to_vec() };
-    failed!(E_NOINTERFACE, "D3D12EnableExperimentalFeatures({list:?}) (no experimental features)")
+    if n == 0 {
+        return S_OK;
+    }
+    if iids.is_null() {
+        return failed!(E_INVALIDARG, "D3D12EnableExperimentalFeatures({n}, null)");
+    }
+    let preview = (n as usize).min(16);
+    let list: Vec<Guid> = (0..preview)
+        .map(|i| std::ptr::read_unaligned(iids.add(i)))
+        .collect();
+    failed!(
+        E_NOINTERFACE,
+        "D3D12EnableExperimentalFeatures(n={n}, preview={list:?}) (no experimental features)"
+    )
 }
 
 /// `ID3DBlob` holding a serialized root signature / error string.
@@ -146,21 +160,21 @@ pub mod blob {
 
 unsafe fn serialize(desc: Result<dxil_metal::root_signature::RootSignatureDesc, String>, out: *mut *mut c_void, err: *mut *mut c_void, what: &str) -> HRESULT {
     if !err.is_null() {
-        *err = std::ptr::null_mut();
+        std::ptr::write_unaligned(err, std::ptr::null_mut());
     }
     if out.is_null() {
         return failed!(E_INVALIDARG, "{what}: null ppBlob");
     }
-    *out = std::ptr::null_mut();
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
     match desc {
         Ok(d) => {
             log::debug!(target: "d3d", "{what}: {} parameters, {} static samplers, flags {:#x}", d.parameters.len(), d.static_samplers.len(), d.flags);
-            *out = blob::new(d.to_blob());
+            std::ptr::write_unaligned(out, blob::new(d.to_blob()));
             S_OK
         }
         Err(e) => {
             if !err.is_null() {
-                *err = blob::error(&e);
+                std::ptr::write_unaligned(err, blob::error(&e));
             }
             failed!(E_INVALIDARG, "{what}: {e}")
         }
