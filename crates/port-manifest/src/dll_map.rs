@@ -75,6 +75,12 @@ pub fn canonical_dll(dll: &str) -> String {
     if n.starts_with("ext-ms-win-cluster-resutils-") {
         return "resutils.dll".into();
     }
+    if n.starts_with("ext-ms-win-wer-reporting-") || n.starts_with("ext-ms-win-wer-wct-") {
+        return "wer.dll".into();
+    }
+    if n.starts_with("ext-ms-win-dxcore-") {
+        return "dxcore.dll".into();
+    }
     if n.starts_with("ext-ms-win-") {
         return n;
     }
@@ -462,6 +468,8 @@ pub fn canonical_dll(dll: &str) -> String {
 ///
 /// Matches `crates/port-loader/src/loader.rs::BUILTIN_OVERRIDES` 1:1.
 pub const DEFAULT_BUILTIN_OVERRIDES: &[&str] = &[
+    "d3d12.dll",
+    "d3d12core.dll",
     "sl.interposer.dll",
     "eossdk-win64-shipping.dll",
     "steam_api64.dll",
@@ -1066,6 +1074,33 @@ mod tests {
             canonical_dll("ext-ms-win-cluster-resutils-l1-1-3.dll"),
             "resutils.dll"
         );
+        assert_eq!(
+            canonical_dll("ext-ms-win-wer-reporting-l1-1-0.dll"),
+            "wer.dll"
+        );
+        assert_eq!(
+            canonical_dll("ext-ms-win-wer-reporting-l1-1-3.dll"),
+            "wer.dll"
+        );
+        assert_eq!(canonical_dll("ext-ms-win-wer-wct-l1-1-0.dll"), "wer.dll");
+        assert_eq!(canonical_dll("ext-ms-win-dxcore-l1-1-0.dll"), "dxcore.dll");
+        assert_eq!(
+            canonical_dll("ext-ms-win-dxcore-internal-l1-1-0.dll"),
+            "dxcore.dll"
+        );
+        // WDDM dxgkrnl kernel thunk API sets must NOT be aliased onto user-mode dxcore.dll
+        assert_eq!(
+            canonical_dll("ext-ms-win-dx-d3dkmt-dxcore-l1-1-0.dll"),
+            "ext-ms-win-dx-d3dkmt-dxcore-l1-1-0.dll"
+        );
+        assert_eq!(
+            canonical_dll("ext-ms-win-dx-d3dkmt-dxcore-l1-1-1.dll"),
+            "ext-ms-win-dx-d3dkmt-dxcore-l1-1-1.dll"
+        );
+        assert_eq!(
+            canonical_dll("ext-ms-win-dx-d3dkmt-dxcore-l1-1-5.dll"),
+            "ext-ms-win-dx-d3dkmt-dxcore-l1-1-5.dll"
+        );
         assert_eq!(canonical_dll("tzres.dll.mui"), "tzres.dll");
         assert_eq!(canonical_dll("twain_32.dll"), "twaindsm.dll");
         for (alias, canonical) in [
@@ -1418,6 +1453,8 @@ mode = "disabled"
     fn should_strip_pc_dll_parity_and_routing_integration() {
         let empty = BTreeSet::new();
         let default_table = DllRoutingTable::new();
+        assert!(default_table.is_builtin_override("d3d12.dll"));
+        assert!(default_table.is_builtin_override("d3d12core.dll"));
         assert!(default_table.should_strip_pc_dll("D3D12Core.dll", &empty));
         assert!(default_table.should_strip_pc_dll("nvngx_dlss.dll", &empty));
         assert!(default_table.should_strip_pc_dll("NRD.dll", &empty));

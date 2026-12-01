@@ -2661,9 +2661,13 @@ mod tests {
         for fname in ["bink2w64.dll", "nrd.dll", "strict_present.dll", "disabled_present.dll"] {
             std::fs::write(dir.join(fname), b"MZ").unwrap();
         }
+        std::fs::create_dir_all(dir.join("D3D12")).unwrap();
+        std::fs::write(dir.join("D3D12").join("D3D12Core.dll"), b"MZ").unwrap();
 
         // 1. Default routing + legacy env overrides (`-foo.dll`, `!foo.dll`, `0`).
         let default_tbl = port_manifest::DllRoutingTable::new();
+        assert!(default_tbl.is_builtin_override("d3d12.dll"));
+        assert!(default_tbl.is_builtin_override("d3d12core.dll"));
         assert!(default_tbl.is_builtin_override("bink2w64.dll"));
         assert!(default_tbl.is_builtin_override("mediadecoders.windowsdesktop.dll"));
         assert!(default_tbl.is_builtin_override("sl.interposer.dll"));
@@ -2699,8 +2703,25 @@ mod tests {
         let routing = manifest.routing_table(&[], None);
         let l = Loader::new_instance(dir.clone(), "C:\\Game".into(), false, routing, false);
 
-        // Builtin override beats game-dir PE.
+        // Builtin override beats game-dir PE (including Agility SDK `D3D12\D3D12Core.dll`).
         assert_eq!(l.classify("bink2w64.dll"), Some(Source::Builtin("bink2w64.dll".into())));
+        assert_eq!(l.classify("D3D12Core.dll"), Some(Source::Builtin("d3d12core.dll".into())));
+        assert_eq!(
+            l.classify("D3D12\\D3D12Core.dll"),
+            Some(Source::Builtin("d3d12core.dll".into()))
+        );
+        assert_eq!(
+            l.classify("ext-ms-win-wer-reporting-l1-1-0.dll"),
+            Some(Source::Builtin("wer.dll".into()))
+        );
+        assert_eq!(
+            l.classify("ext-ms-win-dxcore-l1-1-0.dll"),
+            Some(Source::Builtin("dxcore.dll".into()))
+        );
+        assert_eq!(
+            l.classify("ext-ms-win-ntuser-uicontext-ext-l1-1-0.dll"),
+            Some(Source::Builtin("win32u.dll".into()))
+        );
         // Explicit Builtin { provider } redirects to provider builtin.
         assert_eq!(l.classify("custom_video.dll"), Some(Source::Builtin("bink2w64.dll".into())));
         // Guest prefers game-dir PE when present, falls back to builtin when absent.
