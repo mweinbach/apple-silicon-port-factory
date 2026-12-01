@@ -1823,8 +1823,12 @@ impl CommandList {
         let touch = [res_key];
         let masked = tight_stages && !legacy_barriers() && barrier_masks();
         let ib_tight = self.ib_tight_active();
+        let mut blit_list_waited = false;
         if masked {
             if ib_tight {
+                blit_list_waited = matches!(self.enc, Encoder::Compute(_))
+                    && (!self.bar.list_blit_unwaited_stages.is_empty()
+                        || self.bar.list_cs_unwaited_frag);
                 self.clear_uav_pre_sync(res_key, MTLStages::Blit);
             } else {
                 const UTIL_AFTER: MTLStages = PRE_RASTER
@@ -1845,6 +1849,14 @@ impl CommandList {
             self.compute_touch(if masked { Some(&touch) } else { None })
         }
         .ok_or("compute encoder")?;
+        if blit_list_waited {
+            self.bar.list_blit_unwaited_stages = MTLStages::empty();
+            self.bar.list_cs_unwaited_frag = false;
+            self.bar.enc_cur_sync[STAGE_BLIT].pre_list_all = true;
+            self.bar.enc_cur_sync[STAGE_BLIT].pre_list_stages = MTLStages::All;
+            self.bar.enc_completed_sync[STAGE_BLIT].pre_list_all = true;
+            self.bar.enc_completed_sync[STAGE_BLIT].pre_list_stages = MTLStages::All;
+        }
         self.pt_note_util(pt::synth::CLEAR_UAV, 0);
 
         const STRIP_BUDGET: usize = 64 * 1024;
@@ -2004,10 +2016,11 @@ impl CommandList {
         {
             pre_after |= MTLStages::All;
         }
-        if op_stage == MTLStages::Blit && aliased {
-            // `compute_blit_touch` checks `list_blit_unwaited_stages` / `list_cs_unwaited_frag`
-            // for `res_key`, but under placed aliasing we conservatively wait on all unwaited
-            // list-start stages regardless of `res_key`'s own fresh-blit flag.
+        if op_stage == MTLStages::Blit {
+            // `clear_uav_texture_raw_bytes` calls `compute_op_tight(MTLStages::Blit, ...)`
+            // directly (bypassing `compute_blit_touch`), and `upgrade_blit_only_compute_sync`
+            // skips `Blit` operations. Wait on any omitted list-start stages for both aliased
+            // and non-aliased raw UAV clears so prior-list Fragment/PS UAV work is ordered.
             if !self.bar.list_blit_unwaited_stages.is_empty() {
                 pre_after |= self.bar.list_blit_unwaited_stages;
             }

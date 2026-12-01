@@ -4187,13 +4187,67 @@ fn clear_uav_narrows_barriers_to_active_hazards_and_defers_cross_encoder_sync_on
     );
     l2.close().unwrap();
 
-    q.submit(&[&l.cb, &l2.cb]);
+    // Case 5: Non-aliased raw-byte NaN ClearUAV (`Blit` path) in a compute encoder opened by a
+    // fresh-buffer upload (`list_cs_unwaited_frag == true`): MUST honor and consume the omitted
+    // list-start Fragment wait before clearing a previously used texture, without double-emitting
+    // on a subsequent raw ClearUAV in the same encoder.
+    let fresh_dst = test_buffer(256, heap_type::DEFAULT, 0);
+    let fresh_up = test_buffer(256, heap_type::UPLOAD, 0);
+    let rb_nan2 = test_buffer(1024, heap_type::READBACK, 0);
+    for r in [&fresh_dst, &fresh_up, &rb_nan2] {
+        r.register_ptr();
+    }
+    let alloc3 = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l3 = CommandList::new(ListType::Direct).unwrap();
+    l3.begin(&alloc3).unwrap();
+    l3.copy_buffer(&fresh_dst, 0, &fresh_up, 0, 64).unwrap();
+    assert!(
+        l3.bar.list_cs_unwaited_frag,
+        "fresh-buffer upload opening a command list must leave list_cs_unwaited_frag armed"
+    );
+    let mq_raw = stats::c::cs_mid_qb.load(Relaxed);
+    let nan_bits2 = 0x7fc0_5678u32;
+    l3.clear_uav(&tex_nan, Some(&tex_nan_uav), ClearValue::Uint([nan_bits2, 0, 0, 0]), &[]).unwrap();
+    assert_eq!(
+        stats::c::cs_mid_qb.load(Relaxed) - mq_raw,
+        1,
+        "non-aliased raw-byte Blit ClearUAV must emit Fragment -> Blit cs_mid_qb when list_cs_unwaited_frag is set"
+    );
+    assert!(
+        l3.bar.enc_sync_after.contains(MTLStages::Fragment),
+        "raw-byte Blit ClearUAV must wait on Fragment after fresh-buffer list start: {:?}",
+        l3.bar.enc_sync_after
+    );
+    assert!(
+        !l3.bar.list_cs_unwaited_frag && l3.bar.enc_cur_sync[STAGE_BLIT].pre_list_all,
+        "raw-byte Blit ClearUAV must consume list_cs_unwaited_frag and mark Blit pre_list_all"
+    );
+    // A second raw-byte Blit ClearUAV in the same encoder must not re-emit cs_mid_qb.
+    let mq_raw2 = stats::c::cs_mid_qb.load(Relaxed);
+    l3.clear_uav(&tex_nan, Some(&tex_nan_uav), ClearValue::Uint([nan_bits2, 0, 0, 0]), &[]).unwrap();
+    assert_eq!(
+        stats::c::cs_mid_qb.load(Relaxed) - mq_raw2,
+        0,
+        "consumed list_cs_unwaited_frag must not trigger a duplicate cs_mid_qb"
+    );
+    l3.copy_texture_region(
+        CopyLoc::Footprint(&rb_nan2, fp_nan),
+        [0, 0, 0],
+        CopyLoc::Subresource(&tex_nan, 0),
+        None,
+    )
+    .unwrap();
+    l3.close().unwrap();
+
+    q.submit(&[&l.cb, &l2.cb, &l3.cb]);
     q.wait_idle();
     alloc.reset();
     alloc2.reset();
+    alloc3.reset();
 
     assert_eq!(buf_words(&rb_a, 4), vec![0x2222_2222; 4], "overlapping ClearUAV(A) readback must see second clear");
     assert_eq!(buf_words(&rb_b, 4), vec![0x3333_4444; 4], "disjoint ClearUAV(B) readback must match");
     assert_eq!(buf_words(&rb_rt, 1)[0], 0xff00_ff00, "ClearUAV(rt_uav) after RP must produce green");
     assert_eq!(buf_words(&rb_nan, 1)[0], nan_bits, "raw-byte Blit ClearUAV must preserve exact NaN bit pattern");
+    assert_eq!(buf_words(&rb_nan2, 1)[0], nan_bits2, "raw-byte Blit ClearUAV after fresh upload must preserve exact NaN bit pattern");
 }
