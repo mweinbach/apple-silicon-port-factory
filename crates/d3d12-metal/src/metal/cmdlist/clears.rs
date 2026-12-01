@@ -4,7 +4,8 @@
 use super::opts::{barrier_masks, barrier_tight_stages, legacy_barriers};
 use super::state::{
     available_slices, layered, merge_req_for_after, ClearKind, Encoder, FullWhy, OblKind,
-    PendingClear, TargetView, COMPUTE_STAGES, PRE_RASTER, STAGE_DISPATCH,
+    PendingClear, TargetView, COMPUTE_STAGES, PRE_RASTER, STAGE_BITS, STAGE_BLIT, STAGE_DISPATCH,
+    STAGE_FRAGMENT,
 };
 use super::CommandList;
 use crate::metal::clear::{self, Class, ClearValue, FillParams, RectClearParams, TexParams};
@@ -1633,23 +1634,21 @@ impl CommandList {
                 let p = FillParams { dst: dst_va, words, period, pattern };
                 if self.opts.opt_clear_cs_tile4 && dst_va % 16 == 0 && words >= 64 {
                     stats::inc(&stats::c::clear_cs_tile4);
-                    self.util_dispatch_with(
+                    self.clear_uav_dispatch_with(
                         "port_fill_v4",
-                        None,
                         None,
                         clear::bytes_of(&p),
                         [words.div_ceil(4), 1, 1],
-                        &[r as *const Resource as usize],
+                        r as *const Resource as usize,
                         tight_stages,
                     )?;
                 } else {
-                    self.util_dispatch_with(
+                    self.clear_uav_dispatch_with(
                         "port_fill",
-                        None,
                         None,
                         clear::bytes_of(&p),
                         [words, 1, 1],
-                        &[r as *const Resource as usize],
+                        r as *const Resource as usize,
                         tight_stages,
                     )?;
                 }
@@ -1708,23 +1707,21 @@ impl CommandList {
             let p = TexParams { u: uv, f: fv, x0, y0, z0, w: x1 - x0, h: y1 - y0, d, _pad: [0; 2] };
             if self.opts.opt_clear_cs_tile4 && matches!(kind, "2d" | "2da") && p.w >= 4 && p.h >= 4 {
                 stats::inc(&stats::c::clear_cs_tile4);
-                self.util_dispatch_with(
+                self.clear_uav_dispatch_with(
                     &name_t4,
                     Some(&view),
-                    None,
                     clear::bytes_of(&p),
                     [p.w.div_ceil(2), p.h.div_ceil(2), p.d],
-                    &[r as *const Resource as usize],
+                    r as *const Resource as usize,
                     tight_stages,
                 )?;
             } else {
-                self.util_dispatch_with(
+                self.clear_uav_dispatch_with(
                     &name,
                     Some(&view),
-                    None,
                     clear::bytes_of(&p),
                     [p.w, p.h, p.d],
-                    &[r as *const Resource as usize],
+                    r as *const Resource as usize,
                     tight_stages,
                 )?;
             }
@@ -1827,18 +1824,18 @@ impl CommandList {
         let masked = tight_stages && !legacy_barriers() && barrier_masks();
         let ib_tight = self.ib_tight_active();
         if masked {
-            const UTIL_AFTER: MTLStages = PRE_RASTER
-                .union(MTLStages::Fragment)
-                .union(MTLStages::Dispatch)
-                .union(MTLStages::Blit)
-                .union(MTLStages::AccelerationStructure);
-            self.add_pend(UTIL_AFTER, MTLStages::Blit);
             if ib_tight {
-                self.ib_note_touch_before_tight(res_key, MTLStages::Blit);
+                self.clear_uav_pre_sync(res_key, MTLStages::Blit);
             } else {
+                const UTIL_AFTER: MTLStages = PRE_RASTER
+                    .union(MTLStages::Fragment)
+                    .union(MTLStages::Dispatch)
+                    .union(MTLStages::Blit)
+                    .union(MTLStages::AccelerationStructure);
+                self.add_pend(UTIL_AFTER, MTLStages::Blit);
                 self.ib_note(res_key);
+                stats::inc(&stats::c::qb_upscale_masked);
             }
-            stats::inc(&stats::c::qb_upscale_masked);
         } else {
             self.need_full(FullWhy::ClearUav);
         }
@@ -1903,21 +1900,175 @@ impl CommandList {
 
         self.note_stage_ran(MTLStages::Blit);
         if masked {
-            const UTIL_BEFORE: MTLStages = PRE_RASTER
-                .union(MTLStages::Fragment)
-                .union(MTLStages::Dispatch)
-                .union(MTLStages::Blit)
-                .union(MTLStages::AccelerationStructure);
-            self.add_pend(MTLStages::Blit, UTIL_BEFORE);
             if ib_tight {
-                self.ib_add_obl_tight(res_key, MTLStages::Blit, COMPUTE_STAGES);
+                self.clear_uav_post_sync(res_key, MTLStages::Blit);
             } else {
+                const UTIL_BEFORE: MTLStages = PRE_RASTER
+                    .union(MTLStages::Fragment)
+                    .union(MTLStages::Dispatch)
+                    .union(MTLStages::Blit)
+                    .union(MTLStages::AccelerationStructure);
+                self.add_pend(MTLStages::Blit, UTIL_BEFORE);
                 self.ib_note(res_key);
             }
         } else {
             self.need_full(FullWhy::ClearUav);
         }
         Ok(())
+    }
+
+    /// Targeted pre-sync for a D3D12 `ClearUnorderedAccessView*` on resource `r`.
+    ///
+    /// Unlike internal runtime utilities (`port_upscale_*`, `port_resolve_binary_occl`),
+    /// `ClearUAV` targets a resource already in `UNORDERED_ACCESS` state, so prior
+    /// non-UAV render passes writing unrelated targets do not need a `Fragment -> op_stage`
+    /// queue barrier, and back-to-back disjoint `ClearUAV`s in the same open compute encoder
+    /// do not need a mid-encoder queue barrier (`cs_mid_qb`) or intra-encoder `enc_barrier`.
+    fn clear_uav_pre_sync(&mut self, r: usize, op_stage: MTLStages) {
+        if matches!(self.enc, Encoder::Render(_)) {
+            self.end_encoder();
+        }
+        let aliased = crate::metal::resource::any_placed_alias();
+        if aliased {
+            self.flush_clear_tex_cs_all();
+        } else if r != 0 {
+            self.flush_clear_tex_cs_touch(&[r]);
+        }
+        let op_idx = if op_stage == MTLStages::Blit { STAGE_BLIT } else { STAGE_DISPATCH };
+        let in_open_compute = matches!(self.enc, Encoder::Compute(_));
+        let mut pre_after = MTLStages::empty();
+        let stage_unsynced = |bar: &super::state::BarrierState, si: usize, req_gen: u32| -> bool {
+            req_gen > 0 && (!in_open_compute || bar.enc_cur_sync[op_idx].gen[si] < req_gen)
+        };
+        if self.list_barrier_tight_active() && !self.is_copy_queue_light() {
+            if !self.bar.list_sync_compute.is_empty() {
+                // Prior command lists may have read/written `r` as a PS UAV or in a state
+                // that implicitly decays to COMMON and promotes to UNORDERED_ACCESS here.
+                self.bar.list_sync_compute = MTLStages::All;
+            } else {
+                let sync = if in_open_compute {
+                    &self.bar.enc_cur_sync[op_idx]
+                } else {
+                    &self.bar.stage_sync[op_idx]
+                };
+                if !sync.pre_list_all && !sync.pre_list_stages.contains(MTLStages::Fragment) {
+                    pre_after |= MTLStages::Fragment;
+                }
+            }
+        }
+        // Any prior closed render pass that read or wrote a UAV may have touched `r`
+        // while `r` remained in `UNORDERED_ACCESS` state without a transition barrier.
+        for si in 0..4 {
+            if stage_unsynced(&self.bar, si, self.bar.gfx_uav_used_stage_gen[si]) {
+                pre_after |= STAGE_BITS[si];
+            }
+        }
+        if self.bar.uav_gfx_dirty && self.bar.gfx_uav_used_stage_gen == [0; 4] {
+            pre_after |= PRE_RASTER | MTLStages::Fragment;
+        }
+        // If `r` (or a placed alias) was written by an earlier render pass without an
+        // explicit transition, synchronize Fragment before clearing it without clearing
+        // `written` for other resources/stages in the same open compute encoder.
+        let hit_written = if aliased {
+            !self.bar.written.is_empty()
+        } else {
+            r != 0 && self.bar.written.contains(&r)
+        };
+        if hit_written
+            && (!in_open_compute
+                || self.bar.enc_cur_sync[op_idx].gen[STAGE_FRAGMENT]
+                    < self.bar.stage_gen[STAGE_FRAGMENT])
+        {
+            pre_after |= MTLStages::Fragment;
+        }
+        // Synchronize against prior closed compute/blit/AS encoders in this list that are
+        // not yet reflected in `enc_cur_sync[op_idx]`. Same-encoder ordering is handled
+        // per-resource below via `ib_note_touch_before_tight`.
+        for si in 4..7 {
+            if stage_unsynced(&self.bar, si, self.bar.stage_gen[si]) {
+                pre_after |= STAGE_BITS[si];
+            }
+        }
+        // If `r` (or a placed alias) was cleared by a prior clear-only render pass that
+        // deferred waiting on prior list work, synchronize `All` before clearing `r`.
+        let hit_clear_rp = if aliased {
+            !self.bar.clear_rp_unwaited_blit.is_empty()
+        } else {
+            r != 0 && self.bar.clear_rp_unwaited_blit.contains(&r)
+        };
+        if hit_clear_rp
+            && (!in_open_compute
+                || !self.bar.enc_cur_sync[op_idx].pre_list_all
+                || self.bar.enc_cur_sync[op_idx].gen[STAGE_FRAGMENT]
+                    < self.bar.stage_gen[STAGE_FRAGMENT])
+        {
+            pre_after |= MTLStages::All;
+        }
+        if op_stage == MTLStages::Blit && aliased {
+            // `compute_blit_touch` checks `list_blit_unwaited_stages` / `list_cs_unwaited_frag`
+            // for `res_key`, but under placed aliasing we conservatively wait on all unwaited
+            // list-start stages regardless of `res_key`'s own fresh-blit flag.
+            if !self.bar.list_blit_unwaited_stages.is_empty() {
+                pre_after |= self.bar.list_blit_unwaited_stages;
+            }
+            if self.bar.list_cs_unwaited_frag {
+                pre_after |= MTLStages::Fragment;
+            }
+        }
+        if !pre_after.is_empty() {
+            self.add_pend(pre_after, op_stage);
+            stats::inc(&stats::c::qb_upscale_masked);
+        }
+        let obl_r = if aliased { 0 } else { r };
+        self.ib_note_touch_before_tight(obl_r, op_stage);
+    }
+
+    /// Targeted post-sync for a D3D12 `ClearUnorderedAccessView*` on resource `r`.
+    ///
+    /// Orders same-encoder follow-up work via per-resource `ib_add_obl_tight`, defers
+    /// cross-encoder compute/blit/AS ordering until `end_encoder()` via `cs_end_res`
+    /// (preventing mid-encoder `cs_mid_qb` stalls between back-to-back clears/dispatches),
+    /// and orders subsequent render passes via soft per-resource `PRE_RASTER` + `Fragment`.
+    fn clear_uav_post_sync(&mut self, r: usize, op_stage: MTLStages) {
+        let aliased = crate::metal::resource::any_placed_alias();
+        let obl_r = if aliased { 0 } else { r };
+        self.ib_add_obl_tight(obl_r, op_stage, COMPUTE_STAGES);
+        self.bar.cs_end_res.push((obl_r, op_stage, op_stage, op_stage));
+        if op_stage == MTLStages::Dispatch
+            && (self.opts.opt_cs_to_ps_overlap || self.opts.opt_cs_to_ps_overlap_v2)
+            && obl_r != 0
+        {
+            self.add_pend_with_soft_res(MTLStages::Dispatch, MTLStages::Fragment, &[obl_r]);
+        } else {
+            self.add_pend(op_stage, PRE_RASTER | MTLStages::Fragment);
+        }
+        if self.opts.opt_cs_mid_qb_res_defer_v5 && op_stage == MTLStages::Dispatch && obl_r != 0 {
+            stats::inc(&stats::c::cs_mid_qb_v5);
+        }
+    }
+
+    /// One dispatch of a D3D12 `ClearUnorderedAccessView*` helper kernel on `res_key`.
+    #[allow(clippy::too_many_arguments)]
+    fn clear_uav_dispatch_with(
+        &mut self,
+        kernel: &str,
+        tex0: Option<&MtlTexture>,
+        params: &[u8],
+        threads: [u32; 3],
+        res_key: usize,
+        tight_stages: bool,
+    ) -> Result<(), String> {
+        self.util_dispatch_3tex_inner(
+            kernel,
+            tex0,
+            None,
+            None,
+            params,
+            threads,
+            &[res_key],
+            tight_stages,
+            true,
+        )
     }
 
     /// One dispatch of a utility kernel with its own argument table (params
@@ -1933,7 +2084,7 @@ impl CommandList {
         touch: &[usize],
         tight_stages: bool,
     ) -> Result<(), String> {
-        self.util_dispatch_3tex_with(kernel, tex0, tex1, None, params, threads, touch, tight_stages)
+        self.util_dispatch_3tex_inner(kernel, tex0, tex1, None, params, threads, touch, tight_stages, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1948,6 +2099,22 @@ impl CommandList {
         touch: &[usize],
         tight_stages: bool,
     ) -> Result<(), String> {
+        self.util_dispatch_3tex_inner(kernel, tex0, tex1, tex2, params, threads, touch, tight_stages, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn util_dispatch_3tex_inner(
+        &mut self,
+        kernel: &str,
+        tex0: Option<&MtlTexture>,
+        tex1: Option<&MtlTexture>,
+        tex2: Option<&MtlTexture>,
+        params: &[u8],
+        threads: [u32; 3],
+        touch: &[usize],
+        tight_stages: bool,
+        is_clear_uav: bool,
+    ) -> Result<(), String> {
         let (pso, tg) = clear::kernel_for_dispatch(kernel, self.opts.opt_fast_bind_pso)?;
         let ring = self.ring.clone().ok_or("command list is not open")?;
         let pa = ring.lock().unwrap().upload(params, 256)?;
@@ -1960,25 +2127,29 @@ impl CommandList {
             pt::synth::CLEAR_UAV
         };
         if masked {
-            // Prior same-state UAV/attachment writes to the target/source must
-            // complete before this utility dispatch runs, without escalating
-            // to an All -> All queue barrier (`qb_clear_uav`).
-            const UTIL_AFTER: MTLStages = PRE_RASTER
-                .union(MTLStages::Fragment)
-                .union(MTLStages::Dispatch)
-                .union(MTLStages::Blit)
-                .union(MTLStages::AccelerationStructure);
-            self.add_pend(UTIL_AFTER, MTLStages::Dispatch);
-            if ib_tight {
-                for &r in touch {
-                    self.ib_note_touch_before_tight(r, MTLStages::Dispatch);
-                }
+            if is_clear_uav && ib_tight && touch.len() == 1 {
+                self.clear_uav_pre_sync(touch[0], MTLStages::Dispatch);
             } else {
-                for &r in touch {
-                    self.ib_note(r);
+                // Prior same-state UAV/attachment writes to the target/source must
+                // complete before this utility dispatch runs, without escalating
+                // to an All -> All queue barrier (`qb_clear_uav`).
+                const UTIL_AFTER: MTLStages = PRE_RASTER
+                    .union(MTLStages::Fragment)
+                    .union(MTLStages::Dispatch)
+                    .union(MTLStages::Blit)
+                    .union(MTLStages::AccelerationStructure);
+                self.add_pend(UTIL_AFTER, MTLStages::Dispatch);
+                if ib_tight {
+                    for &r in touch {
+                        self.ib_note_touch_before_tight(r, MTLStages::Dispatch);
+                    }
+                } else {
+                    for &r in touch {
+                        self.ib_note(r);
+                    }
                 }
+                stats::inc(&stats::c::qb_upscale_masked);
             }
-            stats::inc(&stats::c::qb_upscale_masked);
         } else {
             // Clears are ordered against earlier and later work like any UAV write.
             self.need_full(FullWhy::ClearUav);
@@ -2024,57 +2195,61 @@ impl CommandList {
         e.setArgumentTable(Some(&self.table));
         self.compute_pso_bound = false;
         if masked {
-            // Order subsequent UAV/copy/attachment work on the touched resources
-            // (even without an intervening ResourceBarrier for same-state UAVs).
-            const UTIL_BEFORE: MTLStages = PRE_RASTER
-                .union(MTLStages::Fragment)
-                .union(MTLStages::Dispatch)
-                .union(MTLStages::Blit)
-                .union(MTLStages::AccelerationStructure);
-            if ib_tight
-                && self.opts.opt_cs_mid_qb_res_defer_v5
-                && !touch.is_empty()
-                && touch.iter().all(|&r| r != 0)
-            {
-                if self.opts.opt_cs_to_ps_overlap_v2 && !kernel.starts_with("port_upscale") {
-                    self.add_pend_with_soft_res(
-                        MTLStages::Dispatch,
-                        MTLStages::Fragment,
-                        &touch[..1],
-                    );
-                } else {
-                    self.add_pend(MTLStages::Dispatch, PRE_RASTER | MTLStages::Fragment);
-                }
-                for &r in touch {
-                    self.ib_add_obl_tight(r, MTLStages::Dispatch, COMPUTE_STAGES);
-                    self.bar.cs_end_res.push((
-                        r,
-                        MTLStages::Dispatch,
-                        MTLStages::Dispatch,
-                        MTLStages::Dispatch,
-                    ));
-                }
-                stats::inc(&stats::c::cs_mid_qb_v5);
+            if is_clear_uav && ib_tight && touch.len() == 1 {
+                self.clear_uav_post_sync(touch[0], MTLStages::Dispatch);
             } else {
-                if (self.opts.opt_cs_to_ps_overlap || self.opts.opt_cs_to_ps_overlap_v2)
-                    && !kernel.starts_with("port_upscale")
+                // Order subsequent UAV/copy/attachment work on the touched resources
+                // (even without an intervening ResourceBarrier for same-state UAVs).
+                const UTIL_BEFORE: MTLStages = PRE_RASTER
+                    .union(MTLStages::Fragment)
+                    .union(MTLStages::Dispatch)
+                    .union(MTLStages::Blit)
+                    .union(MTLStages::AccelerationStructure);
+                if ib_tight
+                    && self.opts.opt_cs_mid_qb_res_defer_v5
                     && !touch.is_empty()
+                    && touch.iter().all(|&r| r != 0)
                 {
-                    self.add_pend_with_soft_res(
-                        MTLStages::Dispatch,
-                        UTIL_BEFORE - PRE_RASTER,
-                        &touch[..1],
-                    );
-                } else {
-                    self.add_pend(MTLStages::Dispatch, UTIL_BEFORE);
-                }
-                if ib_tight {
+                    if self.opts.opt_cs_to_ps_overlap_v2 && !kernel.starts_with("port_upscale") {
+                        self.add_pend_with_soft_res(
+                            MTLStages::Dispatch,
+                            MTLStages::Fragment,
+                            &touch[..1],
+                        );
+                    } else {
+                        self.add_pend(MTLStages::Dispatch, PRE_RASTER | MTLStages::Fragment);
+                    }
                     for &r in touch {
                         self.ib_add_obl_tight(r, MTLStages::Dispatch, COMPUTE_STAGES);
+                        self.bar.cs_end_res.push((
+                            r,
+                            MTLStages::Dispatch,
+                            MTLStages::Dispatch,
+                            MTLStages::Dispatch,
+                        ));
                     }
+                    stats::inc(&stats::c::cs_mid_qb_v5);
                 } else {
-                    for &r in touch {
-                        self.ib_note(r);
+                    if (self.opts.opt_cs_to_ps_overlap || self.opts.opt_cs_to_ps_overlap_v2)
+                        && !kernel.starts_with("port_upscale")
+                        && !touch.is_empty()
+                    {
+                        self.add_pend_with_soft_res(
+                            MTLStages::Dispatch,
+                            UTIL_BEFORE - PRE_RASTER,
+                            &touch[..1],
+                        );
+                    } else {
+                        self.add_pend(MTLStages::Dispatch, UTIL_BEFORE);
+                    }
+                    if ib_tight {
+                        for &r in touch {
+                            self.ib_add_obl_tight(r, MTLStages::Dispatch, COMPUTE_STAGES);
+                        }
+                    } else {
+                        for &r in touch {
+                            self.ib_note(r);
+                        }
                     }
                 }
             }
