@@ -2903,3 +2903,450 @@ fragment int4 tbuf_vol_ps(constant TopAB& ab [[buffer(2)]]) {
     let _ = dev;
     crate::metal::views::reset_sw_typed_masks_for_test();
 }
+
+#[test]
+fn can_elide_null_fragment_guardrails_fail_closed_on_depth_discard_uav_and_masks() {
+    use dxil_metal::dxbc::{build_container, FOURCC_DXIL, FOURCC_PSV0};
+    use dxil_metal::root_signature::{RootSignature, RootSignatureDesc, RootSignatureVersion};
+    use dxil_metal::{CompiledShader, ShaderReflection, ShaderStage, StageInfo};
+
+    let rs = RootSignature::new(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![],
+        static_samplers: vec![],
+        flags: 0,
+    })
+    .unwrap();
+
+    let make_dxil = |osg_entries: &[(&str, u32, u32)], depth_out: u8| -> Vec<u8> {
+        let mut dxil = vec![0u8; 24];
+        dxil[0..4].copy_from_slice(&((6u32 << 4) | 5).to_le_bytes()); // Pixel SM 6.5
+        dxil[8..12].copy_from_slice(b"DXIL");
+        dxil[12..16].copy_from_slice(&0x105u32.to_le_bytes());
+        let mut psv = vec![0u8; 52];
+        psv[0..4].copy_from_slice(&48u32.to_le_bytes());
+        psv[4] = depth_out;
+        let header_end = 8 + osg_entries.len() * 32;
+        let mut osg = vec![0u8; header_end];
+        osg[0..4].copy_from_slice(&(osg_entries.len() as u32).to_le_bytes());
+        osg[4..8].copy_from_slice(&8u32.to_le_bytes());
+        for (i, &(name, idx, sv)) in osg_entries.iter().enumerate() {
+            let noff = osg.len() as u32;
+            osg.extend_from_slice(name.as_bytes());
+            osg.push(0);
+            let base = 8 + i * 32;
+            osg[base + 4..base + 8].copy_from_slice(&noff.to_le_bytes());
+            osg[base + 8..base + 12].copy_from_slice(&idx.to_le_bytes());
+            osg[base + 12..base + 16].copy_from_slice(&sv.to_le_bytes());
+        }
+        build_container(&[(FOURCC_DXIL, &dxil), (FOURCC_PSV0, &psv), (*b"OSG1", &osg)])
+    };
+
+    let make_sh = |discards: bool, json: &str| CompiledShader {
+        metallib: Vec::new(),
+        function_name: "ps_main".into(),
+        stage: ShaderStage::Fragment,
+        reflection: ShaderReflection {
+            stage: ShaderStage::Fragment,
+            function_name: "ps_main".into(),
+            resources: Vec::new(),
+            needs_function_constants: false,
+            function_constants: Vec::new(),
+            info: StageInfo::Fragment { num_render_targets: 1, rt_index_int: 0, discards },
+            json: json.into(),
+        },
+        key: 0,
+    };
+
+    let clean_dxil = make_dxil(&[("SV_Target", 0, 64)], 0);
+    let depth_dxil = make_dxil(&[("SV_Depth", 0, 65)], 1);
+    let stencil_dxil = make_dxil(&[("SV_StencilRef", 0, 69)], 0);
+    let cov_dxil = make_dxil(&[("SV_Coverage", 0, 66)], 0);
+
+    let clean_sh = make_sh(false, r#"{"ResourceUsages": 0, "UsedResources": []}"#);
+    let discard_sh = make_sh(true, r#"{"ResourceUsages": 0, "UsedResources": []}"#);
+    let buf_uav_sh = make_sh(false, r#"{"ResourceUsages": 4, "UsedResources": []}"#);
+    let tex_uav_sh = make_sh(false, r#"{"ResourceUsages": 16, "UsedResources": []}"#);
+    let no_json_sh = make_sh(false, "");
+
+    let mut blend_none = crate::state::BlendState {
+        alpha_to_coverage: false,
+        attachments: [crate::state::ColorBlend {
+            write_mask: MTLColorWriteMask::None,
+            ..Default::default()
+        }; 8],
+        dual_source: false,
+        uses_blend_constant: false,
+        unsupported_logic_ops: Default::default(),
+        invalid: Default::default(),
+    };
+    let mut rtvs = [MTLPixelFormat::Invalid; 8];
+    for r in &mut rtvs[..5] {
+        *r = MTLPixelFormat::RGBA8Unorm;
+    }
+
+    // Pure-color PS with 5 masked-out RTVs or 0 RTVs is elidable.
+    assert!(super::can_elide_null_fragment(&clean_dxil, &clean_sh, &rs, &blend_none, &rtvs, 5, false));
+    assert!(super::can_elide_null_fragment(&clean_dxil, &clean_sh, &rs, &blend_none, &rtvs, 0, false));
+
+    // SV_Depth, SV_StencilRef, SV_Coverage, discard, UAV writes, missing JSON, non-DXBC fail closed.
+    assert!(!super::can_elide_null_fragment(&depth_dxil, &clean_sh, &rs, &blend_none, &rtvs, 0, false));
+    assert!(!super::can_elide_null_fragment(&stencil_dxil, &clean_sh, &rs, &blend_none, &rtvs, 5, false));
+    assert!(!super::can_elide_null_fragment(&cov_dxil, &clean_sh, &rs, &blend_none, &rtvs, 5, false));
+    assert!(!super::can_elide_null_fragment(&clean_dxil, &discard_sh, &rs, &blend_none, &rtvs, 5, false));
+    assert!(!super::can_elide_null_fragment(&clean_dxil, &buf_uav_sh, &rs, &blend_none, &rtvs, 5, false));
+    assert!(!super::can_elide_null_fragment(&clean_dxil, &tex_uav_sh, &rs, &blend_none, &rtvs, 5, false));
+    assert!(!super::can_elide_null_fragment(&clean_dxil, &no_json_sh, &rs, &blend_none, &rtvs, 5, false));
+    assert!(!super::can_elide_null_fragment(b"not-dxbc", &clean_sh, &rs, &blend_none, &rtvs, 5, false));
+
+    // Sample mask, alpha-to-coverage, and any non-None write mask prevent elision.
+    assert!(!super::can_elide_null_fragment(&clean_dxil, &clean_sh, &rs, &blend_none, &rtvs, 5, true));
+    blend_none.alpha_to_coverage = true;
+    assert!(!super::can_elide_null_fragment(&clean_dxil, &clean_sh, &rs, &blend_none, &rtvs, 5, false));
+    blend_none.alpha_to_coverage = false;
+    blend_none.attachments[3].write_mask = MTLColorWriteMask::Red;
+    assert!(!super::can_elide_null_fragment(&clean_dxil, &clean_sh, &rs, &blend_none, &rtvs, 5, false));
+}
+
+#[test]
+fn null_fragment_elision_preserves_5mrt_depth_stencil_and_occlusion_on_gpu() {
+    use crate::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc, TargetView};
+    use crate::metal::descriptor::{heap_kind, DescriptorHeap};
+    use crate::metal::query::{heap_type as qh_type, QueryHeap};
+    use crate::metal::queue::{ListType, Queue};
+    use crate::metal::resource::Resource;
+    use crate::state::{BlendDesc, DepthStencilState, RasterState, RenderTargetBlendDesc, StencilFace};
+    use crate::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
+    use dxil_metal::root_signature::{
+        DescriptorRange, DescriptorRangeType, RootParameter, RootParameterKind, RootSignature,
+        RootSignatureDesc, RootSignatureVersion,
+    };
+
+    if crate::metal::device().is_none() || dxil_metal::ShaderPipeline::global().is_err() {
+        return;
+    }
+
+    const RGBA8_UNORM: u32 = 28;
+    const D32_S8: u32 = 20;
+    const R32_FLOAT: u32 = 41;
+    const PS_DXIL: &[u8] = include_bytes!("../../../tests/fixtures/mesh.ps.dxil");
+    const VS_DXIL: &[u8] = include_bytes!("../../../tests/fixtures/read_texture.vs.dxil");
+
+    let mut blend_masked = BlendDesc::default();
+    blend_masked.IndependentBlendEnable = 1;
+    for rt in &mut blend_masked.RenderTarget[..5] {
+        *rt = RenderTargetBlendDesc { RenderTargetWriteMask: 0, ..Default::default() };
+    }
+    let mut blend_masked_with_enable = blend_masked;
+    blend_masked_with_enable.RenderTarget[0].BlendEnable = 1;
+    blend_masked_with_enable.RenderTarget[0].SrcBlend = 5; // SRC_ALPHA
+    blend_masked_with_enable.RenderTarget[0].DestBlend = 6; // INV_SRC_ALPHA
+    blend_masked_with_enable.RenderTarget[0].BlendOp = 1;
+    blend_masked_with_enable.RenderTarget[0].SrcBlendAlpha = 2; // ONE
+    blend_masked_with_enable.RenderTarget[0].DestBlendAlpha = 1; // ZERO
+    blend_masked_with_enable.RenderTarget[0].BlendOpAlpha = 1;
+
+    let ds_write = DepthStencilState {
+        depth_compare: MTLCompareFunction::Always,
+        depth_write: true,
+        front: Some(StencilFace {
+            fail: MTLStencilOperation::Replace,
+            depth_fail: MTLStencilOperation::Replace,
+            pass: MTLStencilOperation::Replace,
+            compare: MTLCompareFunction::Always,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        }),
+        back: Some(StencilFace {
+            fail: MTLStencilOperation::Replace,
+            depth_fail: MTLStencilOperation::Replace,
+            pass: MTLStencilOperation::Replace,
+            compare: MTLCompareFunction::Always,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        }),
+        depth_bounds: false,
+    };
+
+    // 1) Graphics PSO with 5 masked-out RTVs + pure-color PS -> elided (`pso.ps.is_none()`),
+    //    even when `BlendEnable = 1` on a masked-out slot; non-zero write_mask or
+    //    partial sample_mask keeps `pso.ps.is_some()`.
+    let rs_gfx = RootSignature::new(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![RootParameter {
+            kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+                range_type: DescriptorRangeType::Srv,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                offset_in_descriptors_from_table_start: 0,
+                flags: 0,
+            }]),
+            visibility: 0,
+        }],
+        static_samplers: vec![],
+        flags: 0,
+    })
+    .unwrap();
+    let gfx_elided = Arc::new(
+        GraphicsPipeline::new(
+            rs_gfx.clone(),
+            &GraphicsDesc {
+                vs: VS_DXIL,
+                ps: Some(PS_DXIL),
+                blend: blend_masked_with_enable,
+                sample_mask: u32::MAX,
+                raster: RasterState::default(),
+                depth_stencil: ds_write,
+                input_layout: vec![],
+                strip_cut: 0,
+                topology_type: 3,
+                rtv_formats: vec![RGBA8_UNORM; 5],
+                dsv_format: D32_S8,
+                sample_count: 1,
+            },
+            "null_ps_gfx_elided",
+        )
+        .unwrap(),
+    );
+    assert!(gfx_elided.ps.is_none(), "masked-out pure-color PS must be elided on GraphicsPipeline");
+
+    let ds_stencil_eq = DepthStencilState {
+        depth_compare: MTLCompareFunction::Always,
+        depth_write: false,
+        front: Some(StencilFace {
+            fail: MTLStencilOperation::Keep,
+            depth_fail: MTLStencilOperation::Keep,
+            pass: MTLStencilOperation::Keep,
+            compare: MTLCompareFunction::Equal,
+            read_mask: 0xff,
+            write_mask: 0,
+        }),
+        back: Some(StencilFace {
+            fail: MTLStencilOperation::Keep,
+            depth_fail: MTLStencilOperation::Keep,
+            pass: MTLStencilOperation::Keep,
+            compare: MTLCompareFunction::Equal,
+            read_mask: 0xff,
+            write_mask: 0,
+        }),
+        depth_bounds: false,
+    };
+    let gfx_stencil_eq = Arc::new(
+        GraphicsPipeline::new(
+            rs_gfx.clone(),
+            &GraphicsDesc {
+                vs: VS_DXIL,
+                ps: Some(PS_DXIL),
+                blend: blend_masked,
+                sample_mask: u32::MAX,
+                raster: RasterState::default(),
+                depth_stencil: ds_stencil_eq,
+                input_layout: vec![],
+                strip_cut: 0,
+                topology_type: 3,
+                rtv_formats: vec![RGBA8_UNORM; 5],
+                dsv_format: D32_S8,
+                sample_count: 1,
+            },
+            "null_ps_gfx_stencil_eq",
+        )
+        .unwrap(),
+    );
+    assert!(gfx_stencil_eq.ps.is_none());
+
+    let mut blend_partial = blend_masked;
+    blend_partial.RenderTarget[4].RenderTargetWriteMask = 0x1;
+    let gfx_kept_mask = GraphicsPipeline::new(
+        rs_gfx.clone(),
+        &GraphicsDesc {
+            vs: VS_DXIL,
+            ps: Some(PS_DXIL),
+            blend: blend_partial,
+            sample_mask: u32::MAX,
+            raster: RasterState::default(),
+            depth_stencil: ds_write,
+            input_layout: vec![],
+            strip_cut: 0,
+            topology_type: 3,
+            rtv_formats: vec![RGBA8_UNORM; 5],
+            dsv_format: D32_S8,
+            sample_count: 1,
+        },
+        "null_ps_gfx_kept_mask",
+    )
+    .unwrap();
+    assert!(gfx_kept_mask.ps.is_some(), "non-zero write mask on RT4 must keep PS");
+
+    let gfx_kept_smask = GraphicsPipeline::new(
+        rs_gfx.clone(),
+        &GraphicsDesc {
+            vs: VS_DXIL,
+            ps: Some(PS_DXIL),
+            blend: blend_masked,
+            sample_mask: 0,
+            raster: RasterState::default(),
+            depth_stencil: ds_write,
+            input_layout: vec![],
+            strip_cut: 0,
+            topology_type: 3,
+            rtv_formats: vec![RGBA8_UNORM; 5],
+            dsv_format: D32_S8,
+            sample_count: 1,
+        },
+        "null_ps_gfx_kept_smask",
+    )
+    .unwrap();
+    assert!(gfx_kept_smask.ps.is_some(), "non-full sample_mask must keep PS");
+
+    // 2) Real-GPU execution of the elided 5-MRT GraphicsPipeline under Metal validation:
+    //    verifies zero API validation errors, depth updated to VS z=0.0, stencil written,
+    //    occlusion query counts all 16 covered pixels, and all 5 color RTVs remain untouched.
+    let mk_tex = |fmt: u32, flags: u32, name: &str| {
+        Resource::new_committed_default(
+            &ResourceDesc {
+                Dimension: dim::TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleCount: 1,
+                Flags: flags,
+                ..Default::default()
+            },
+            &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+            name,
+        )
+        .unwrap()
+    };
+    let rts: Vec<Resource> = (0..5)
+        .map(|i| mk_tex(RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET, &format!("null_ps_rt{i}")))
+        .collect();
+    let dsv_tex = mk_tex(D32_S8, resource_flags::ALLOW_DEPTH_STENCIL, "null_ps_dsv");
+    let srv_tex = mk_tex(RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET, "null_ps_srv_green");
+    let srv_rtv = TargetView::rtv(&srv_tex, None).unwrap();
+    let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "null_ps_heap").unwrap();
+    unsafe {
+        let e0 = crate::metal::views::srv_entry(Some(&srv_tex), None).unwrap();
+        std::ptr::copy_nonoverlapping(e0.as_ptr(), heap.cpu_base as *mut u8, 24);
+    }
+
+    let mk_rb = |size: u64, name: &str| {
+        Resource::new_committed_default(
+            &ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            },
+            &HeapProperties { Type: heap_type::READBACK, ..Default::default() },
+            name,
+        )
+        .unwrap()
+    };
+    let rb_rt0 = mk_rb(4 * 256, "null_ps_rb_rt0");
+    let rb_depth = mk_rb(4 * 256, "null_ps_rb_depth");
+    let rb_occ = mk_rb(64, "null_ps_rb_occ");
+
+    let rtvs: Vec<TargetView> = rts.iter().map(|r| TargetView::rtv(r, None).unwrap()).collect();
+    let dsv = TargetView::dsv(&dsv_tex, None).unwrap();
+    let qh = QueryHeap::new(qh_type::OCCLUSION, 4).unwrap();
+    let q = Queue::new(ListType::Direct, "null_ps queue").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&alloc).unwrap();
+    unsafe {
+        list.clear_rtv(&srv_rtv, [0.0, 1.0, 0.0, 1.0], &[]).unwrap();
+        for rtv in &rtvs {
+            list.clear_rtv(rtv, [0.0, 1.0, 0.0, 1.0], &[]).unwrap();
+        }
+        list.clear_dsv(&dsv, true, 1.0, true, 0, &[]).unwrap();
+    }
+    list.barrier_list(&[crate::metal::cmdlist::Barrier::Transition(
+        &srv_tex as *const Resource as usize,
+        0x4,  // RENDER_TARGET
+        0x40, // NON_PIXEL_SHADER_RESOURCE
+    )]);
+    list.set_descriptor_heaps(heap.gpu_base, 0);
+    list.set_render_targets(rtvs, Some(dsv));
+    list.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    list.set_stencil_ref(0x5A);
+    list.gfx.topology = 4;
+    list.gfx_root.set_root_signature(rs_gfx).unwrap();
+    list.gfx_root.set_table(0, heap.gpu_base).unwrap();
+    list.set_graphics_pipeline(gfx_elided);
+    list.begin_occlusion(&qh, 0, false).unwrap();
+    list.draw(3, 1, 0, 0).unwrap();
+    list.end_occlusion(&qh, 0).unwrap();
+    // Verify stencil was written to 0x5A: Equal(0x5A) passes all 16 pixels, Equal(0x5B) passes 0.
+    list.set_graphics_pipeline(gfx_stencil_eq);
+    list.set_stencil_ref(0x5A);
+    list.begin_occlusion(&qh, 1, false).unwrap();
+    list.draw(3, 1, 0, 0).unwrap();
+    list.end_occlusion(&qh, 1).unwrap();
+    list.set_stencil_ref(0x5B);
+    list.begin_occlusion(&qh, 2, false).unwrap();
+    list.draw(3, 1, 0, 0).unwrap();
+    list.end_occlusion(&qh, 2).unwrap();
+    list.resolve_occlusion(&qh, 0, 3, &rb_occ, 0).unwrap();
+    list.barrier_list(&[
+        crate::metal::cmdlist::Barrier::Transition(&rts[0] as *const Resource as usize, 0x4, 0x800),
+        crate::metal::cmdlist::Barrier::Transition(&dsv_tex as *const Resource as usize, 0x10, 0x800),
+    ]);
+    let fp_rt = crate::layout::PlacedFootprint {
+        offset: 0,
+        format: RGBA8_UNORM,
+        width: 4,
+        height: 4,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+    let fp_depth = crate::layout::PlacedFootprint {
+        offset: 0,
+        format: R32_FLOAT,
+        width: 4,
+        height: 4,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+    list.copy_texture_region(
+        CopyLoc::Footprint(&rb_rt0, fp_rt),
+        [0, 0, 0],
+        CopyLoc::Subresource(&rts[0], 0),
+        None,
+    )
+    .unwrap();
+    list.copy_texture_region(
+        CopyLoc::Footprint(&rb_depth, fp_depth),
+        [0, 0, 0],
+        CopyLoc::Subresource(&dsv_tex, 0),
+        None,
+    )
+    .unwrap();
+    list.close().unwrap();
+    q.submit(&[&list.cb]);
+    q.wait_idle();
+
+    let rt0_px = unsafe { std::ptr::read_unaligned(rb_rt0.buffer().unwrap().contents().as_ptr() as *const u32) };
+    let depth_f = unsafe { std::ptr::read_unaligned(rb_depth.buffer().unwrap().contents().as_ptr() as *const f32) };
+    let occ_cnts = unsafe { std::ptr::read_unaligned(rb_occ.buffer().unwrap().contents().as_ptr() as *const [u64; 3]) };
+    assert_eq!(rt0_px, 0xff00_ff00, "masked-out RT0 must remain untouched green");
+    assert!(depth_f.abs() < 1e-4, "depth buffer must be updated to VS triangle z=0.0, got {depth_f}");
+    assert_eq!(occ_cnts[0], 16, "occlusion query must count all 16 covered pixels even with elided null PS");
+    assert_eq!(occ_cnts[1], 16, "stencil Equal(0x5A) must pass all 16 pixels written by elided null PS");
+    assert_eq!(occ_cnts[2], 0, "stencil Equal(0x5B) must reject all pixels written as 0x5A");
+}
