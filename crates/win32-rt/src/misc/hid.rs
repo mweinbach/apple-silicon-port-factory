@@ -124,6 +124,9 @@ pub struct DeviceDesc {
     pub product: Option<String>,
     pub serial: Option<String>,
     pub report_descriptor: Vec<u8>,
+    /// True when macOS `GameController.framework` natively claims this HID device
+    /// (`+[GCController supportsHIDDevice:]` or `GCSyntheticDevice`), cached once on arrival.
+    pub gc_supported: bool,
 }
 
 pub struct Device {
@@ -135,11 +138,18 @@ pub struct Device {
     pub inst: u32,
     connected: AtomicBool,
     readers: Mutex<Vec<Weak<HidHandle>>>,
+    /// Most recent normalized Windows-layout input report per report ID.
+    last_input_reports: Mutex<HashMap<u8, Vec<u8>>>,
 }
 
 impl Device {
     pub fn connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// Snapshot of the latest normalized Windows-layout input reports, keyed by report ID.
+    pub fn last_input_reports_snapshot(&self) -> HashMap<u8, Vec<u8>> {
+        self.last_input_reports.lock().unwrap().clone()
     }
 
     /// `{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}` stable for this device and
@@ -223,8 +233,17 @@ pub fn device_added(desc: DeviceDesc) -> bool {
     );
     let usage_page = caps.usage_page;
     let usage = caps.usage;
-    r.devices.push(Arc::new(Device { desc, caps: Arc::new(caps), path, inst, connected: AtomicBool::new(true), readers: Mutex::new(Vec::new()) }));
+    r.devices.push(Arc::new(Device {
+        desc,
+        caps: Arc::new(caps),
+        path,
+        inst,
+        connected: AtomicBool::new(true),
+        readers: Mutex::new(Vec::new()),
+        last_input_reports: Mutex::new(HashMap::new()),
+    }));
     drop(r);
+    crate::misc::winmm::on_joy_topology_changed();
     crate::user32::misc::notify_device_change(true);
     crate::user32::input::notify_raw_hid_device_change(inst, usage_page, usage, true);
     true
@@ -245,6 +264,7 @@ pub fn device_removed(id: u64) {
     for h in readers {
         h.fail_all(STATUS_DEVICE_NOT_CONNECTED);
     }
+    crate::misc::winmm::on_joy_topology_changed();
     crate::user32::misc::notify_device_change(false);
     crate::user32::input::notify_raw_hid_device_change(dev.inst, dev.caps.usage_page, dev.caps.usage, false);
 }
@@ -276,6 +296,10 @@ pub fn input_report(id: u64, report_id: u8, data: &[u8]) {
         return;
     }
     let buf = windows_layout(&dev.caps, HIDP_INPUT, report_id, data, len);
+    dev.last_input_reports
+        .lock()
+        .unwrap()
+        .insert(buf[0], buf.clone());
     let readers: Vec<Arc<HidHandle>> = {
         let mut rs = dev.readers.lock().unwrap();
         rs.retain(|w| w.strong_count() > 0);
@@ -1041,6 +1065,90 @@ fn sign_extend_hid(value: u32, bit_size: u16, logical_min: i32) -> i64 {
     }
     let shift = 32 - bit_size as u32;
     (((value << shift) as i32) >> shift) as i64
+}
+
+/// Extract the logical value at `elem_idx` within `cap` from a normalized Windows-layout
+/// HID input report (`report[0] == cap.report_id`). Supports single, ranged, and multi-count
+/// (`report_count > 1`) `ValueCap`s.
+pub(crate) fn extract_input_value_at(
+    cap: &parse::ValueCap,
+    elem_idx: usize,
+    report: &[u8],
+) -> Option<i64> {
+    if report.first().copied() != Some(cap.report_id) || cap.bit_size == 0 {
+        return None;
+    }
+    let max_elems = if cap.is_range {
+        cap.usage_max.saturating_sub(cap.usage_min) as usize + 1
+    } else {
+        (cap.report_count as usize).max(1)
+    };
+    if elem_idx >= max_elems {
+        return None;
+    }
+    let start = (cap.start_byte as usize) * 8
+        + cap.start_bit as usize
+        + elem_idx * (cap.bit_size as usize);
+    if start + (cap.bit_size as usize) > report.len() * 8 {
+        return None;
+    }
+    let raw = extract_u32(report, start, cap.bit_size as usize);
+    Some(sign_extend_hid(raw, cap.bit_size, cap.logical_min))
+}
+
+/// Extract pressed Button Page (`0x09`) usages `1..=32` from the device's latest input reports
+/// into a 32-bit `JOY_BUTTON1..JOY_BUTTON32` mask.
+pub(crate) fn extract_input_buttons_mask(
+    caps: &parse::Caps,
+    reports: &HashMap<u8, Vec<u8>>,
+) -> u32 {
+    let mut mask = 0u32;
+    for cap in &caps.buttons[HIDP_INPUT] {
+        if cap.usage_page != 0x09 || cap.bit_size == 0 {
+            continue;
+        }
+        let Some(report) = reports.get(&cap.report_id) else {
+            continue;
+        };
+        let base = (cap.start_byte as usize) * 8 + cap.start_bit as usize;
+        let bits = cap.bit_size as usize;
+        if cap.is_array {
+            for i in 0..cap.report_count as usize {
+                let off = base + i * bits;
+                if off + bits > report.len() * 8 {
+                    break;
+                }
+                let val = extract_u32(report, off, bits);
+                if val >= cap.array_index_min && val <= cap.array_index_max {
+                    let usage = cap
+                        .usage_min
+                        .saturating_add((val - cap.array_index_min) as u16);
+                    if (1..=32).contains(&usage) {
+                        mask |= 1u32 << (usage - 1);
+                    }
+                }
+            }
+        } else if cap.is_range {
+            let count = cap.usage_max.saturating_sub(cap.usage_min) as usize + 1;
+            for i in 0..count {
+                let off = base + i * bits;
+                if off + bits > report.len() * 8 {
+                    break;
+                }
+                if extract_u32(report, off, bits) != 0 {
+                    let usage = cap.usage_min.saturating_add(i as u16);
+                    if (1..=32).contains(&usage) {
+                        mask |= 1u32 << (usage - 1);
+                    }
+                }
+            }
+        } else if (1..=32).contains(&cap.usage_min) && base + bits <= report.len() * 8 {
+            if extract_u32(report, base, bits) != 0 {
+                mask |= 1u32 << (cap.usage_min - 1);
+            }
+        }
+    }
+    mask
 }
 
 fn cap_has_usage(cap: &parse::ValueCap) -> bool {
@@ -2100,6 +2208,7 @@ pub(crate) mod tests {
             product: Some("DualSense Wireless Controller".into()),
             serial: None,
             report_descriptor: parse::tests::dualsense_usb(),
+            gc_supported: true,
         }));
         be
     }

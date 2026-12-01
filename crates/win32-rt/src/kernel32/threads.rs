@@ -239,6 +239,28 @@ pub unsafe extern "win64" fn SetThreadContext(h: HANDLE, ctx: *const c_void) -> 
     }
 }
 
+/// `kernel32.dll!Wow64GetThreadContext` (and `kernelbase.dll!Wow64GetThreadContext`).
+///
+/// Mirrors 64-bit Windows and Wine 11.23 `dlls/kernelbase/thread.c`: delegates to
+/// `ntdll!RtlWow64GetThreadContext` -> `NtQueryInformationThread(ThreadWow64Context)`
+/// and translates `NTSTATUS` via `RtlNtStatusToDosError` into `SetLastError` (and TEB
+/// `LastStatusValue`). On native 64-bit processes without WOW64 threads, valid handles
+/// honestly return `FALSE` with `ERROR_INVALID_PARAMETER` without fabricating a context,
+/// while invalid handles fail with `ERROR_INVALID_HANDLE`.
+pub unsafe extern "win64" fn Wow64GetThreadContext(
+    h: HANDLE,
+    ctx: *mut crate::misc::wow64cpu::WOW64_CONTEXT,
+) -> BOOL {
+    let st = crate::ntdll::RtlWow64GetThreadContext(h, ctx);
+    if st >= 0 {
+        TRUE
+    } else {
+        let dos = crate::ntdll::RtlNtStatusToDosError(st);
+        set_err(dos);
+        FALSE
+    }
+}
+
 pub unsafe extern "win64" fn SetThreadPriority(h: HANDLE, prio: i32) -> BOOL {
     match thread_obj(h) {
         Some(t) => {
@@ -2841,6 +2863,115 @@ mod tests {
             // QueueUserAPC with NULL callback fails with ERROR_INVALID_PARAMETER.
             assert_eq!(QueueUserAPC(None, handles::CURRENT_THREAD, 0), 0);
             assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn wow64_get_thread_context_honest_native_x64_semantics() {
+        use crate::misc::wow64cpu::{
+            CONTEXT_I386, CONTEXT_I386_ALL, CONTEXT_I386_FULL, WOW64_CONTEXT,
+        };
+
+        assert_eq!(std::mem::size_of::<WOW64_CONTEXT>(), 0x2CC);
+
+        // Export resolution: kernel32 / kernelbase / api-ms-win-core-wow64 all point to the
+        // kernel32 BOOL-returning export, strictly distinct from wow64.dll's NTSTATUS helper.
+        let k32_ptr = crate::lookup("kernel32.dll", "Wow64GetThreadContext")
+            .expect("kernel32.dll!Wow64GetThreadContext export missing");
+        assert_eq!(k32_ptr, Wow64GetThreadContext as *const ());
+        assert_eq!(
+            crate::lookup("kernelbase.dll", "Wow64GetThreadContext"),
+            Some(k32_ptr)
+        );
+        assert_eq!(
+            crate::lookup("api-ms-win-core-wow64-l1-1-0.dll", "Wow64GetThreadContext"),
+            Some(k32_ptr)
+        );
+        let wow64_ptr = crate::lookup("wow64.dll", "Wow64GetThreadContext")
+            .expect("wow64.dll!Wow64GetThreadContext export missing");
+        assert_ne!(k32_ptr, wow64_ptr);
+        assert_eq!(
+            crate::lookup("ntdll.dll", "RtlWow64GetThreadContext"),
+            Some(crate::ntdll::RtlWow64GetThreadContext as *const ())
+        );
+
+        unsafe {
+            // 1. NULL lpContext on valid CURRENT_THREAD -> FALSE + ERROR_INVALID_PARAMETER.
+            teb::set_last_error(0);
+            assert_eq!(Wow64GetThreadContext(handles::CURRENT_THREAD, std::ptr::null_mut()), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(teb::last_status(), crate::ntdll::STATUS_INVALID_PARAMETER as u32);
+
+            // 2. Invalid / non-thread handles -> FALSE + ERROR_INVALID_HANDLE, buffer untouched.
+            const SENTINEL_BYTE: u8 = 0xA5;
+            const CANARY: [u8; 8] = [0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE];
+            let mut buf = [SENTINEL_BYTE; 1 + 0x2CC + 8];
+            buf[1 + 0x2CC..].copy_from_slice(&CANARY);
+            // Write valid ContextFlags at unaligned (+1) offset.
+            buf[1..5].copy_from_slice(&CONTEXT_I386_FULL.to_le_bytes());
+            let expected_buf = buf;
+            let unaligned_ctx = buf.as_mut_ptr().add(1) as *mut WOW64_CONTEXT;
+
+            let ev = CreateEventW(std::ptr::null_mut(), TRUE, FALSE, std::ptr::null());
+            assert!(!ev.is_null());
+            for bad_h in [std::ptr::null_mut(), 0x1234_5678usize as HANDLE, ev] {
+                teb::set_last_error(0);
+                assert_eq!(Wow64GetThreadContext(bad_h, unaligned_ctx), FALSE);
+                assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+                assert_eq!(buf, expected_buf, "failed call must not mutate caller WOW64_CONTEXT");
+            }
+            assert_eq!(CloseHandle(ev), TRUE);
+
+            // 3. Valid native x64 threads (CURRENT_THREAD and real OpenThread handle) with
+            //    i386 ContextFlags (FULL, ALL, bare CONTEXT_I386) or invalid flags (0, AMD64):
+            //    honestly return FALSE + ERROR_INVALID_PARAMETER without fabricating registers.
+            let opened = OpenThread(0x001F_FFFF, FALSE, GetCurrentThreadId());
+            assert!(!opened.is_null());
+            for flags in [CONTEXT_I386_FULL, CONTEXT_I386_ALL, CONTEXT_I386, 0, 0x0010_0007] {
+                buf[1..5].copy_from_slice(&flags.to_le_bytes());
+                let snap = buf;
+                for h in [handles::CURRENT_THREAD, opened] {
+                    teb::set_last_error(0);
+                    assert_eq!(Wow64GetThreadContext(h, unaligned_ctx), FALSE);
+                    assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                    assert_eq!(buf, snap, "must not fabricate WOW64_CONTEXT for native x64 thread");
+                }
+            }
+            assert_eq!(CloseHandle(opened), TRUE);
+
+            // Closed thread handle now fails with ERROR_INVALID_HANDLE.
+            teb::set_last_error(0);
+            assert_eq!(Wow64GetThreadContext(opened, unaligned_ctx), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+
+            // 4. Direct NtQueryInformationThread(ThreadWow64Context = 0x1D) length check.
+            let mut ret_len = 0u32;
+            assert_eq!(
+                crate::ntdll::NtQueryInformationThread(
+                    handles::CURRENT_THREAD,
+                    0x1D,
+                    buf.as_mut_ptr().add(1),
+                    0x2CC - 4,
+                    &mut ret_len,
+                ),
+                crate::ntdll::STATUS_INFO_LENGTH_MISMATCH
+            );
+            assert_eq!(ret_len, 0x2CC);
+
+            ret_len = 999;
+            buf[1..5].copy_from_slice(&CONTEXT_I386_ALL.to_le_bytes());
+            assert_eq!(
+                crate::ntdll::NtQueryInformationThread(
+                    handles::CURRENT_THREAD,
+                    0x1D,
+                    buf.as_mut_ptr().add(1),
+                    0x2CC,
+                    &mut ret_len,
+                ),
+                crate::ntdll::STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(ret_len, 0);
+            assert_eq!(&buf[1 + 0x2CC..], &CANARY);
         }
     }
 }

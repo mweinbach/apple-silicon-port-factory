@@ -2802,11 +2802,11 @@ pub unsafe extern "win64" fn auxGetDevCapsW(
 }
 
 pub unsafe extern "win64" fn joyGetDevCapsW(
-    _u_joy_id: usize,
-    _pjc: *mut u8,
-    _cbjc: u32,
+    u_joy_id: usize,
+    pjc: *mut u8,
+    cbjc: u32,
 ) -> u32 {
-    MMSYSERR_NODRIVER
+    winmm::joyGetDevCapsW(u_joy_id, pjc as *mut winmm::JoyCapsW, cbjc)
 }
 
 pub unsafe extern "win64" fn mixerGetDevCapsW(
