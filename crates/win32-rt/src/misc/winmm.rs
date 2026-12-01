@@ -1095,6 +1095,16 @@ fn apply_joy_deadzone(val: u32) -> u32 {
     }
 }
 
+/// Quantize a continuous POV angle (hundredths of a degree, `0..36_000`) to one of the four
+/// cardinal WinMM POV constants (`JOY_POVFORWARD=0`, `JOY_POVRIGHT=9000`,
+/// `JOY_POVBACKWARD=18000`, `JOY_POVLEFT=27000`), preserving `JOY_POVCENTERED`.
+fn quantize_pov_4dir(pov: u32) -> u32 {
+    if pov >= 36_000 {
+        return JOY_POVCENTERED;
+    }
+    (((pov + 4_500) / 9_000) % 4) * 9_000
+}
+
 fn xinput_dpad_to_joy_pov(buttons: u16) -> u32 {
     use crate::misc::xinput1_4::btn;
     let up = (buttons & btn::DPAD_UP) != 0;
@@ -1987,11 +1997,16 @@ pub unsafe extern "win64" fn joyGetPosEx(u_joy_id: u32, pji: *mut JoyInfoEx) -> 
     }
     if (req_flags & (JOY_RETURNPOV | JOY_RETURNPOVCTS)) != 0 {
         if caps.has_pov {
-            out.dw_pov = sample.pov;
+            let want_cts = (req_flags & JOY_RETURNPOVCTS) != 0 && caps.pov_cts;
+            out.dw_pov = if want_cts {
+                sample.pov
+            } else {
+                quantize_pov_4dir(sample.pov)
+            };
             if (req_flags & JOY_RETURNPOV) != 0 {
                 out.dw_flags |= JOY_RETURNPOV;
             }
-            if (req_flags & JOY_RETURNPOVCTS) != 0 && caps.pov_cts {
+            if want_cts {
                 out.dw_flags |= JOY_RETURNPOVCTS;
             }
         } else {
@@ -2682,9 +2697,26 @@ mod tests {
             assert_eq!({ ex.dw_upos }, 65_535);
             assert_eq!({ ex.dw_vpos }, 0);
             assert_eq!({ ex.dw_flags } & JOY_RETURNV, 0, "unsupported V axis flag must be cleared");
-            assert_eq!({ ex.dw_pov }, 4_500); // UP + RIGHT = 45 degrees
+            assert_eq!({ ex.dw_pov }, 4_500); // UP + RIGHT = 45 degrees (continuous)
             assert_eq!({ ex.dw_buttons }, (1 << 0) | (1 << 2) | (1 << 7));
             assert_eq!({ ex.dw_button_number }, 3);
+
+            // 3b. JOY_RETURNPOV without JOY_RETURNPOVCTS quantizes diagonal 4500 to a cardinal
+            // direction (JOY_POVRIGHT = 9000), while JOY_RETURNPOVCTS preserves 4500.
+            let mut pov_discrete = JoyInfoEx {
+                dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+                dw_flags: JOY_RETURNPOV,
+                ..Default::default()
+            };
+            assert_eq!(joyGetPosEx(0, &mut pov_discrete), JOYERR_NOERROR);
+            assert_eq!({ pov_discrete.dw_flags }, JOY_RETURNPOV);
+            assert_eq!({ pov_discrete.dw_pov }, 9_000);
+            assert_eq!(quantize_pov_4dir(0), 0);
+            assert_eq!(quantize_pov_4dir(4_500), 9_000);
+            assert_eq!(quantize_pov_4dir(13_500), 18_000);
+            assert_eq!(quantize_pov_4dir(22_500), 27_000);
+            assert_eq!(quantize_pov_4dir(31_500), 0);
+            assert_eq!(quantize_pov_4dir(JOY_POVCENTERED), JOY_POVCENTERED);
 
             // 4. Partial dwFlags: only X and buttons requested.
             let mut partial = JoyInfoEx {
