@@ -2084,6 +2084,9 @@ pub unsafe extern "win64" fn joyGetPosEx(u_joy_id: u32, pji: *mut JoyInfoEx) -> 
     }
     if (req_flags & JOY_RETURNBUTTONS) != 0 {
         out.dw_buttons = sample.buttons;
+        // Matches real Windows winmm.dll (DINPUT.DLL driver) and Wine dlls/winmm/joystick.c:
+        // dwButtonNumber reports the count of currently pressed buttons (popcount of dwButtons),
+        // while callers inspecting individual button indices use the dwButtons bitmask.
         out.dw_button_number = sample.buttons.count_ones();
         out.dw_flags |= JOY_RETURNBUTTONS;
     }
