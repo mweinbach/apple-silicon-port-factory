@@ -4875,4 +4875,30 @@ fn timestamp_query_stage_masked_blit_resolve_and_staged_flush_on_gpu() {
         stg_rb[1] >= stg_rb[0],
         "cross-list staged slot 1 must be >= slot 0: {stg_rb:?}"
     );
+
+    // 4) Out-of-recording-order submission (`[B, A]`): record list A (slot 0 -> ooo_rb[0])
+    //    then list B (slot 1 -> ooo_rb[0]) into the same READBACK range, then submit `[B, A]`
+    //    in reverse recording order. List A's pre-resolve Blit->Blit barrier must order A
+    //    after B so slot 0 wins deterministically regardless of recording order.
+    let ooo_rb = test_buffer(64, heap_type::READBACK, 0);
+    ooo_rb.register_ptr();
+    unsafe {
+        std::ptr::write_bytes(ooo_rb.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+    }
+    let mut l_a = CommandList::new(ListType::Direct).unwrap();
+    let mut l_b = CommandList::new(ListType::Direct).unwrap();
+    l_a.begin(&alloc).unwrap();
+    l_a.resolve_timestamps(&qh_direct, 0, 1, &ooo_rb, 0).unwrap();
+    l_a.close().unwrap();
+    l_b.begin(&alloc).unwrap();
+    l_b.resolve_timestamps(&qh_direct, 1, 1, &ooo_rb, 0).unwrap();
+    l_b.close().unwrap();
+    q.submit(&[&l_b.cb, &l_a.cb]);
+    q.wait_idle();
+    alloc.reset();
+    let ooo_val: u64 = unsafe { *(ooo_rb.buffer().unwrap().contents().as_ptr() as *const u64) };
+    assert_eq!(
+        ooo_val, direct_rb[0],
+        "submitting [B, A] out of recording order must order A's resolve after B's so slot 0 wins"
+    );
 }

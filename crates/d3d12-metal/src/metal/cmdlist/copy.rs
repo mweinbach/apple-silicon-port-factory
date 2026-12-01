@@ -11,39 +11,6 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::Message;
 use objc2_metal::*;
-use std::sync::{Mutex, OnceLock};
-
-/// Maximum tracked destination GPU-VA ranges from recent `resolveCounterHeap` calls
-/// for cross-list WAW overlap detection without opening unnecessary Blit barriers.
-const RECENT_TS_RANGE_CAP: usize = 256;
-
-fn recent_ts_resolve_ranges() -> &'static Mutex<Vec<(u64, u64, usize, u64)>> {
-    static R: OnceLock<Mutex<Vec<(u64, u64, usize, u64)>>> = OnceLock::new();
-    R.get_or_init(|| Mutex::new(Vec::with_capacity(64)))
-}
-
-fn check_recent_ts_overlap(lo: u64, hi: u64) -> bool {
-    let g = recent_ts_resolve_ranges().lock().unwrap();
-    g.iter().any(|&(a, b, _, _)| lo < b && a < hi)
-}
-
-fn record_recent_ts_range(lo: u64, hi: u64, list_ptr: usize, synced_blit_queue: bool) {
-    let cur_epoch = crate::metal::queue::submit_epoch();
-    let mut g = recent_ts_resolve_ranges().lock().unwrap();
-    if synced_blit_queue {
-        // Queue-wide `Blit -> Blit` ordered every prior resolve in this list and every
-        // resolve from already-submitted lists (`ep < cur_epoch`); retain entries from
-        // concurrently-recorded unsubmitted lists on other threads.
-        g.retain(|&(_, _, lp, ep)| lp != list_ptr && ep >= cur_epoch);
-    } else if g.len() >= RECENT_TS_RANGE_CAP {
-        if let Some(pos) = g.iter().position(|&(_, _, _, ep)| ep < cur_epoch) {
-            g.remove(pos);
-        } else {
-            g.remove(0);
-        }
-    }
-    g.push((lo, hi, list_ptr, cur_epoch));
-}
 
 /// One side of `CopyTextureRegion` (`D3D12_TEXTURE_COPY_LOCATION`).
 #[derive(Clone, Copy)]
@@ -1137,8 +1104,7 @@ impl CommandList {
                     .bar
                     .ts_resolve_ranges
                     .iter()
-                    .any(|&(lo, hi)| dst_lo < hi && lo < dst_hi)
-                || check_recent_ts_overlap(dst_lo, dst_hi);
+                    .any(|&(lo, hi)| dst_lo < hi && lo < dst_hi);
             let has_blit_pend = self.bar.pend_before.intersects(MTLStages::Blit)
                 || !self.bar.split_pend.blit_after.is_empty();
             let only_disjoint_ts_resolve = has_blit_pend
@@ -1157,8 +1123,11 @@ impl CommandList {
                 // D3D12 READBACK buffers are permanently COPY_DEST (Blit-only): prior
                 // timestamp encoders already emitted queue-wide `All -> Blit` on close,
                 // and prior `Copy*` encoders touching READBACK buffers emitted `Blit -> Blit`
-                // on close. Only overlapping `resolveCounterHeap` ranges need a Blit sync.
-                if ts_ranges_overlap {
+                // on close. Sync `Blit -> Blit` once on the first resolve of this list
+                // (preserving cross-list WAW ordering independently of command-list
+                // recording vs submission order without stalling render/compute stages)
+                // and whenever same-list destination ranges overlap.
+                if !self.bar.ts_blit_list_synced || ts_ranges_overlap {
                     pre_after |= MTLStages::Blit;
                 }
             } else {
@@ -1166,6 +1135,9 @@ impl CommandList {
                     pre_after |= self
                         .explicit_list_start_blit_after(&[dst_res_id])
                         .unwrap_or(MTLStages::All);
+                }
+                if !self.bar.ts_blit_list_synced {
+                    pre_after |= MTLStages::Blit;
                 }
                 if has_blit_pend && !only_disjoint_ts_resolve {
                     if !self.bar.split_pend.blit_after.is_empty() {
@@ -1182,6 +1154,9 @@ impl CommandList {
             let synced_blit_queue = !pre_after.is_empty();
             if synced_blit_queue {
                 self.emit_pre_resolve_blit_barrier(pre_after);
+                if pre_after.contains(MTLStages::Blit) {
+                    self.bar.ts_blit_list_synced = true;
+                }
                 self.bar.ts_resolve_ranges.clear();
                 if !dst_is_readback && !only_disjoint_ts_resolve {
                     self.bar.split_pend.blit_after = MTLStages::empty();
@@ -1211,13 +1186,6 @@ impl CommandList {
             } else if dst_is_readback {
                 self.bar.ts_resolve_ranges.push((dst_lo, dst_hi));
             }
-            let list_ptr = self as *const CommandList as usize;
-            record_recent_ts_range(
-                dst_lo,
-                dst_hi,
-                list_ptr,
-                synced_blit_queue && pre_after.contains(MTLStages::Blit),
-            );
             if dst_res_id != 0 {
                 if !self.bar.list_start_blit_tainted.contains(&dst_res_id) {
                     self.bar.list_start_blit_tainted.push(dst_res_id);
@@ -1282,18 +1250,10 @@ impl CommandList {
         self.bar.has_gpu_work = true;
         let pending = std::mem::take(&mut self.pending_staged_ts);
         self.ts_scratch_cursor = 0;
-        let mut synced_blit = false;
-        if masked {
-            let need_blit_waw = self.bar.ts_buf_resolved
-                || pending
-                    .iter()
-                    .any(|p| check_recent_ts_overlap(p.dst_gpu_va, p.dst_gpu_va.saturating_add(8)));
-            if need_blit_waw {
-                self.emit_pre_resolve_blit_barrier(MTLStages::Blit);
-                synced_blit = true;
-            }
+        if masked && (!self.bar.ts_blit_list_synced || self.bar.ts_buf_resolved) {
+            self.emit_pre_resolve_blit_barrier(MTLStages::Blit);
+            self.bar.ts_blit_list_synced = true;
         }
-        let list_ptr = self as *const CommandList as usize;
         let mut i = 0;
         while i < pending.len() {
             let first = &pending[i];
@@ -1319,14 +1279,6 @@ impl CommandList {
                     .resolveCounterHeap_withRange_intoBuffer_waitFence_updateFence(
                         &lease_heap, range, dst, None, None,
                     );
-            }
-            if masked {
-                record_recent_ts_range(
-                    dst.bufferAddress,
-                    dst.bufferAddress.saturating_add(dst.length),
-                    list_ptr,
-                    synced_blit && i == 0,
-                );
             }
             i += run_len;
         }
