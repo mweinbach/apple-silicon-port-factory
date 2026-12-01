@@ -935,6 +935,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_ASYNC_ML_COMMIT",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "1",
+        description: "Offload Direct-queue MTL4CommandQueue commits containing MetalFX/ML work to the lazy in-order commit worker while keeping non-ML commits inline.",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_AUDIO",
         aliases: &["AW2_AUDIO"],
         kind: KnobType::String,
