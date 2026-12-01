@@ -37,6 +37,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 static STARTED: AtomicBool = AtomicBool::new(false);
 
+/// True when the native GameController backend is enabled for this process
+/// (main loop active and not disabled via `AW2_GAMEPAD=0`).
+pub fn is_active() -> bool {
+    if std::env::var("AW2_GAMEPAD").is_ok_and(|v| v == "0") {
+        return false;
+    }
+    super::active()
+}
+
 /// Start monitoring controllers and mice (idempotent, any thread). No-op
 /// while headless.
 pub fn start() {

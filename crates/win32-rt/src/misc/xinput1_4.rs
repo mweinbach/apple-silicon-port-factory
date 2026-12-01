@@ -636,6 +636,7 @@ pub fn backend_connect(user: usize, info: DeviceInfo) {
         }
     }
     publish_fast_slot(user);
+    crate::misc::winmm::on_joy_topology_changed();
     crate::user32::misc::notify_device_change(true);
 }
 
@@ -672,6 +673,7 @@ pub fn backend_disconnect(user: usize) {
         crate::misc::gameinput::on_gamepad_disconnected(user);
     }
     if was_connected {
+        crate::misc::winmm::on_joy_topology_changed();
         crate::user32::misc::notify_device_change(false);
     }
 }
@@ -740,13 +742,20 @@ pub fn slot_state(user: usize) -> Option<(Gamepad, u32)> {
     phys
 }
 
+/// True when at least one physical GameController/XInput slot is currently connected.
+pub fn has_physical_slot() -> bool {
+    SLOTS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s.as_ref().is_some_and(|sl| sl.connected))
+}
+
 /// Read back connected slot metadata and live gamepad state (for WinMM joystick bridge).
-/// Ensures `GameController` monitoring has been started.
 pub fn slot_info(user: usize) -> Option<(DeviceInfo, Gamepad)> {
     if user >= XUSER_MAX_COUNT {
         return None;
     }
-    ensure_started();
     let phys = {
         let s = SLOTS.lock().unwrap();
         s[user]
@@ -814,6 +823,7 @@ pub fn set_virtual_gamepad(connected: bool, pad: Gamepad) {
     }
     emit_slot0_transition(transition);
     if conn_changed {
+        crate::misc::winmm::on_joy_topology_changed();
         crate::user32::misc::notify_device_change(connected);
     }
 }

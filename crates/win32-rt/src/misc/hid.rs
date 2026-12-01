@@ -124,6 +124,9 @@ pub struct DeviceDesc {
     pub product: Option<String>,
     pub serial: Option<String>,
     pub report_descriptor: Vec<u8>,
+    /// True when macOS `GameController.framework` natively claims this HID device
+    /// (`+[GCController supportsHIDDevice:]` or `GCSyntheticDevice`), cached once on arrival.
+    pub gc_supported: bool,
 }
 
 pub struct Device {
@@ -240,6 +243,7 @@ pub fn device_added(desc: DeviceDesc) -> bool {
         last_input_reports: Mutex::new(HashMap::new()),
     }));
     drop(r);
+    crate::misc::winmm::on_joy_topology_changed();
     crate::user32::misc::notify_device_change(true);
     crate::user32::input::notify_raw_hid_device_change(inst, usage_page, usage, true);
     true
@@ -260,6 +264,7 @@ pub fn device_removed(id: u64) {
     for h in readers {
         h.fail_all(STATUS_DEVICE_NOT_CONNECTED);
     }
+    crate::misc::winmm::on_joy_topology_changed();
     crate::user32::misc::notify_device_change(false);
     crate::user32::input::notify_raw_hid_device_change(dev.inst, dev.caps.usage_page, dev.caps.usage, false);
 }
@@ -2202,6 +2207,7 @@ pub(crate) mod tests {
             product: Some("DualSense Wireless Controller".into()),
             serial: None,
             report_descriptor: parse::tests::dualsense_usb(),
+            gc_supported: true,
         }));
         be
     }

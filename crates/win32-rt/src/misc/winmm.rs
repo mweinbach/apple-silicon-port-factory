@@ -1056,8 +1056,11 @@ impl Default for JoySample {
 }
 
 fn ensure_joy_backends_started() {
-    crate::macos::gamepad::start();
-    crate::misc::hid::ensure_started();
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        crate::macos::gamepad::start();
+        crate::misc::hid::ensure_started();
+    });
 }
 
 fn scale_i16_to_joy_axis(v: i16, invert: bool) -> u32 {
@@ -1302,11 +1305,114 @@ fn hid_to_joy(dev: &crate::misc::hid::Device) -> (JoyDeviceCaps, JoySample) {
     (caps, sample)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoyBinding {
+    XInput(usize),
+    Hid(u32),
+}
+
+fn joy_slots() -> &'static Mutex<[Option<JoyBinding>; MAX_JOYSTICKS]> {
+    static SLOTS: OnceLock<Mutex<[Option<JoyBinding>; MAX_JOYSTICKS]>> = OnceLock::new();
+    SLOTS.get_or_init(|| Mutex::new([None; MAX_JOYSTICKS]))
+}
+
+/// True when `dev` is a non-Sony HID controller already managed by Apple's
+/// `GameController.framework` (`+[GCController supportsHIDDevice:]` / `GCSyntheticDevice`),
+/// so WinMM must not expose it a second time alongside its `xinput1_4` slot.
+///
+/// Sony (`0x054C`) DualSense / DualShock controllers are intentionally excluded from XInput
+/// by `macos::gamepad::hid_owned` whenever exposed through `misc::hid`, so WinMM serves
+/// them from `misc::hid` instead.
+fn hid_device_claimed_by_gamecontroller(dev: &crate::misc::hid::Device) -> bool {
+    if dev.desc.vendor_id == 0x054C || !dev.desc.gc_supported {
+        return false;
+    }
+    crate::macos::gamepad::is_active() || crate::misc::xinput1_4::has_physical_slot()
+}
+
+fn snapshot_live_joysticks() -> (
+    [Option<(crate::misc::xinput1_4::DeviceInfo, crate::misc::xinput1_4::Gamepad)>;
+        crate::misc::xinput1_4::XUSER_MAX_COUNT],
+    Vec<std::sync::Arc<crate::misc::hid::Device>>,
+) {
+    let xinput_live = std::array::from_fn(crate::misc::xinput1_4::slot_info);
+    let hid_live = crate::misc::hid::devices()
+        .into_iter()
+        .filter(|dev| {
+            dev.connected()
+                && dev.caps.usage_page == 0x01
+                && matches!(dev.caps.usage, 0x04 | 0x05 | 0x08)
+                && !hid_device_claimed_by_gamecontroller(dev)
+        })
+        .collect();
+    (xinput_live, hid_live)
+}
+
+/// Reconcile persistent WinMM joystick ID bindings (`0..MAX_JOYSTICKS`) against live
+/// `xinput1_4` and `misc::hid` devices without compacting or displacing already-bound IDs.
+fn reconcile_joy_slots(
+    xinput_live: &[Option<(crate::misc::xinput1_4::DeviceInfo, crate::misc::xinput1_4::Gamepad)>;
+        crate::misc::xinput1_4::XUSER_MAX_COUNT],
+    hid_live: &[std::sync::Arc<crate::misc::hid::Device>],
+    query_idx: Option<usize>,
+) -> Option<JoyBinding> {
+    let mut slots = joy_slots().lock().unwrap();
+
+    // 1. Evict disconnected or newly-claimed bindings in place; never shift surviving IDs.
+    for entry in slots.iter_mut() {
+        let alive = match *entry {
+            None => false,
+            Some(JoyBinding::XInput(xi)) => xinput_live.get(xi).is_some_and(Option::is_some),
+            Some(JoyBinding::Hid(inst)) => hid_live.iter().any(|d| d.inst == inst),
+        };
+        if !alive {
+            *entry = None;
+        }
+    }
+
+    // 2. Bind newly-connected XInput slots: prefer WinMM ID == XInput user index when free,
+    //    otherwise pick the lowest free slot without displacing any existing HID binding.
+    for (xi, item) in xinput_live.iter().enumerate() {
+        if item.is_none() {
+            continue;
+        }
+        let binding = JoyBinding::XInput(xi);
+        if slots.iter().any(|s| *s == Some(binding)) {
+            continue;
+        }
+        if slots[xi].is_none() {
+            slots[xi] = Some(binding);
+        } else if let Some(free) = slots.iter_mut().find(|s| s.is_none()) {
+            *free = Some(binding);
+        }
+    }
+
+    // 3. Bind newly-connected eligible HID controllers to the lowest free slots.
+    for dev in hid_live {
+        let binding = JoyBinding::Hid(dev.inst);
+        if slots.iter().any(|s| *s == Some(binding)) {
+            continue;
+        }
+        if let Some(free) = slots.iter_mut().find(|s| s.is_none()) {
+            *free = Some(binding);
+        }
+    }
+
+    query_idx.and_then(|idx| slots.get(idx).copied().flatten())
+}
+
+/// Update persistent WinMM joystick slot bindings on controller connect/disconnect without
+/// eagerly starting native backends.
+pub(crate) fn on_joy_topology_changed() {
+    let (xinput_live, hid_live) = snapshot_live_joysticks();
+    let _ = reconcile_joy_slots(&xinput_live, &hid_live, None);
+}
+
 /// Read the real connected joystick at WinMM slot `u_joy_id` (`0..MAX_JOYSTICKS`).
 ///
 /// Combines `GameController` (`xinput1_4` slots `0..4`) with non-duplicated `IOHIDManager`
 /// game controllers (`misc::hid`, such as Sony DualSense/DS4 pads hidden from XInput or
-/// generic HID joysticks).
+/// generic HID joysticks), keeping each device's WinMM ID stable across hotplug events.
 fn read_joystick(u_joy_id: u32) -> Option<(JoyDeviceCaps, JoySample)> {
     let idx = u_joy_id as usize;
     if idx >= MAX_JOYSTICKS {
@@ -1314,61 +1420,18 @@ fn read_joystick(u_joy_id: u32) -> Option<(JoyDeviceCaps, JoySample)> {
     }
     ensure_joy_backends_started();
 
-    let mut xinput_slots: [Option<(JoyDeviceCaps, JoySample)>; crate::misc::xinput1_4::XUSER_MAX_COUNT] =
-        std::array::from_fn(|_| None);
-    let mut xinput_names: Vec<String> = Vec::new();
-    for slot in 0..crate::misc::xinput1_4::XUSER_MAX_COUNT {
-        if let Some((info, pad)) = crate::misc::xinput1_4::slot_info(slot) {
-            if !info.name.is_empty() {
-                xinput_names.push(info.name.trim().to_ascii_lowercase());
-            }
-            xinput_slots[slot] = Some(xinput_to_joy(slot, &info, &pad));
+    let (xinput_live, hid_live) = snapshot_live_joysticks();
+    let binding = reconcile_joy_slots(&xinput_live, &hid_live, Some(idx))?;
+    match binding {
+        JoyBinding::XInput(xi) => {
+            let (info, pad) = xinput_live[xi].as_ref()?;
+            Some(xinput_to_joy(xi, info, pad))
+        }
+        JoyBinding::Hid(inst) => {
+            let dev = hid_live.iter().find(|d| d.inst == inst)?;
+            Some(hid_to_joy(dev))
         }
     }
-    if idx < xinput_slots.len() {
-        if let Some(found) = xinput_slots[idx].take() {
-            return Some(found);
-        }
-    }
-
-    // Fill remaining free slots (0..MAX_JOYSTICKS) with connected HID game controllers not
-    // already represented by an XInput slot.
-    let mut next_free = 0usize;
-    let advance_free = |cursor: &mut usize, occupied: &[Option<(JoyDeviceCaps, JoySample)>]| {
-        while *cursor < occupied.len() && occupied[*cursor].is_some() {
-            *cursor += 1;
-        }
-    };
-    advance_free(&mut next_free, &xinput_slots);
-
-    for dev in crate::misc::hid::devices() {
-        if !dev.connected() {
-            continue;
-        }
-        // Only Generic Desktop Joystick (4), Game Pad (5), and Multi-axis Controller (8).
-        if dev.caps.usage_page != 0x01 || !matches!(dev.caps.usage, 0x04 | 0x05 | 0x08) {
-            continue;
-        }
-        if let Some(prod) = dev.desc.product.as_deref() {
-            let low = prod.trim().to_ascii_lowercase();
-            if !low.is_empty() {
-                if let Some(pos) = xinput_names.iter().position(|n| n == &low) {
-                    xinput_names.remove(pos);
-                    continue;
-                }
-            }
-        }
-        if next_free >= MAX_JOYSTICKS {
-            break;
-        }
-        if next_free == idx {
-            return Some(hid_to_joy(&dev));
-        }
-        next_free += 1;
-        advance_free(&mut next_free, &xinput_slots);
-    }
-
-    None
 }
 
 fn copy_ansi_fixed<const N: usize>(s: &str) -> [u8; N] {
@@ -1704,6 +1767,7 @@ fn ensure_joy_capture_thread(st: &mut JoyManagerState) -> Result<(), std::io::Er
 
 pub unsafe extern "win64" fn joyGetNumDevs() -> u32 {
     ensure_joy_backends_started();
+    on_joy_topology_changed();
     MAX_JOYSTICKS as u32
 }
 
@@ -2004,6 +2068,7 @@ pub unsafe extern "win64" fn joyConfigChanged(dw_flags: u32) -> u32 {
         return JOYERR_PARMS;
     }
     ensure_joy_backends_started();
+    on_joy_topology_changed();
     JOYERR_NOERROR
 }
 
@@ -2304,6 +2369,7 @@ mod tests {
             }
         }
         joy_manager().mu.lock().unwrap().thresholds = [0; MAX_JOYSTICKS];
+        *joy_slots().lock().unwrap() = [None; MAX_JOYSTICKS];
     }
 
     fn make_joy_test_window(name: &str) -> HWND {
@@ -2649,6 +2715,7 @@ mod tests {
             product: Some("DualSense Wireless Controller".into()),
             serial: None,
             report_descriptor: hid::parse::tests::dualsense_usb(),
+            gc_supported: true,
         }));
 
         unsafe {
@@ -2719,21 +2786,215 @@ mod tests {
             assert_eq!({ ji.dw_buttons }, 0);
             assert_eq!({ ji.dw_button_number }, 0);
 
-            // Deduplication: connecting an XInput slot 0 with the exact same product name must NOT
-            // duplicate the HID controller onto slot 1.
+            // Connecting an XInput controller (with GCController vendorName "Microsoft") must NOT
+            // displace the already-bound DualSense from ID 0; it takes free ID 1 instead.
             xinput1_4::backend_connect(
                 0,
                 xinput1_4::DeviceInfo {
-                    name: "DualSense Wireless Controller".into(),
-                    wireless: false,
+                    name: "Microsoft".into(),
+                    wireless: true,
                     rumble: true,
                     battery: None,
                 },
             );
             assert_eq!(
+                joyGetDevCapsA(0, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!({ caps.w_mid }, 0x054C);
+            assert_eq!(
                 joyGetDevCapsA(1, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "Microsoft");
+
+            // Device-identity deduplication: adding the HID mirror of the non-Sony Xbox pad
+            // (`gc_supported = true`) with a DIFFERENT product display string must NOT duplicate
+            // it onto ID 2.
+            let xbox_hid_id = 0x045E_0B12u64;
+            assert!(hid::device_added(DeviceDesc {
+                id: xbox_hid_id,
+                vendor_id: 0x045E,
+                product_id: 0x0B12,
+                version: 0x0500,
+                bluetooth: true,
+                location: 0x200,
+                manufacturer: Some("Microsoft".into()),
+                product: Some("Xbox Series X Controller".into()),
+                serial: None,
+                report_descriptor: hid::parse::tests::dualsense_usb(),
+                gc_supported: true,
+            }));
+            assert_eq!(
+                joyGetDevCapsA(2, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
                 MMSYSERR_NODRIVER
             );
+
+            // A generic non-GameController HID flight stick (`gc_supported = false`) is NOT
+            // suppressed and receives ID 2.
+            let stick_hid_id = 0x044F_B10Au64;
+            assert!(hid::device_added(DeviceDesc {
+                id: stick_hid_id,
+                vendor_id: 0x044F,
+                product_id: 0xB10A,
+                version: 0x0100,
+                bluetooth: false,
+                location: 0x300,
+                manufacturer: Some("Thrustmaster".into()),
+                product: Some("T.16000M Flight Stick".into()),
+                serial: None,
+                report_descriptor: hid::parse::tests::dualsense_usb(),
+                gc_supported: false,
+            }));
+            assert_eq!(
+                joyGetDevCapsA(2, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!({ caps.w_mid }, 0x044F);
+            assert_eq!(
+                crate::strings::from_ansi(caps.sz_pname.as_ptr()),
+                "T.16000M Flight Stick"
+            );
+        }
+
+        reset_test_joysticks();
+    }
+
+    #[test]
+    fn winmm_joy_preserves_ids_across_hotplug_and_capture() {
+        use crate::misc::hid::{self, DeviceDesc};
+        use crate::misc::xinput1_4::{self, DeviceInfo};
+        use crate::user32::message::{PeekMessageW, PM_REMOVE};
+        use crate::user32::MSG;
+
+        reset_test_joysticks();
+
+        let id_a = 0x444F_0001u64;
+        let id_b = 0x444F_0002u64;
+        assert!(hid::device_added(DeviceDesc {
+            id: id_a,
+            vendor_id: 0x044F,
+            product_id: 0x0001,
+            version: 0x0100,
+            bluetooth: false,
+            location: 0x101,
+            manufacturer: Some("VendorA".into()),
+            product: Some("HID Stick A".into()),
+            serial: None,
+            report_descriptor: hid::parse::tests::dualsense_usb(),
+            gc_supported: false,
+        }));
+        assert!(hid::device_added(DeviceDesc {
+            id: id_b,
+            vendor_id: 0x044F,
+            product_id: 0x0002,
+            version: 0x0100,
+            bluetooth: false,
+            location: 0x102,
+            manufacturer: Some("VendorB".into()),
+            product: Some("HID Stick B".into()),
+            serial: None,
+            report_descriptor: hid::parse::tests::dualsense_usb(),
+            gc_supported: false,
+        }));
+
+        let hwnd = make_joy_test_window("WinmmJoyHotplugWin");
+        let drain_joy1 = |h: HWND| -> Vec<(u32, usize, isize)> {
+            let mut out = Vec::new();
+            let mut m = MSG::default();
+            unsafe {
+                while PeekMessageW(&mut m, h, MM_JOY1MOVE, MM_JOY1BUTTONUP, PM_REMOVE) != 0 {
+                    out.push((m.message, m.wparam, m.lparam));
+                }
+            }
+            out
+        };
+
+        unsafe {
+            let mut caps: JoyCapsA = std::mem::zeroed();
+            assert_eq!(
+                joyGetDevCapsA(0, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "HID Stick A");
+            assert_eq!(
+                joyGetDevCapsA(1, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "HID Stick B");
+
+            // Capture joystick ID 0 (HID Stick A).
+            assert_eq!(joySetCapture(hwnd, 0, 10, FALSE), JOYERR_NOERROR);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while drain_joy1(hwnd).is_empty() {
+                assert!(Instant::now() < deadline, "expected initial MM_JOY1MOVE for HID Stick A");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+
+            // Disconnect HID Stick A: ID 0 must report unplugged and HID Stick B must remain
+            // pinned at ID 1 without shifting into ID 0.
+            hid::device_removed(id_a);
+            // Allow any poll tick that sampled HID Stick A prior to removal to settle before draining.
+            std::thread::sleep(Duration::from_millis(25));
+            let _ = drain_joy1(hwnd);
+
+            assert_eq!(
+                joyGetDevCapsA(0, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                MMSYSERR_NODRIVER
+            );
+            let mut ji = JoyInfoEx {
+                dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+                dw_flags: JOY_RETURNX | JOY_RETURNBUTTONS,
+                ..Default::default()
+            };
+            assert_eq!(joyGetPosEx(0, &mut ji), JOYERR_UNPLUGGED);
+
+            assert_eq!(
+                joyGetDevCapsA(1, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "HID Stick B");
+
+            // Send live input on HID Stick B: polling ID 1 sees it, while ID 0's capture
+            // receives ZERO MM_JOY1* messages.
+            let mut payload = vec![0u8; 63];
+            payload[0] = 0xFF; // X -> 65535
+            payload[7] = 8 | (1 << 4); // neutral hat + button 1 pressed
+            hid::input_report(id_b, 0x01, &payload);
+
+            assert_eq!(joyGetPosEx(1, &mut ji), JOYERR_NOERROR);
+            assert_eq!({ ji.dw_xpos }, 65_535);
+            assert_eq!({ ji.dw_buttons }, 1);
+
+            std::thread::sleep(Duration::from_millis(40));
+            assert!(
+                drain_joy1(hwnd).is_empty(),
+                "HID Stick B input must never be delivered to ID 0's capture after HID Stick A unplugs"
+            );
+
+            // Connecting an XInput controller now claims free ID 0 while HID Stick B remains on ID 1.
+            assert_eq!(joyReleaseCapture(0), JOYERR_NOERROR);
+            xinput1_4::backend_connect(
+                0,
+                DeviceInfo {
+                    name: "Xbox Controller".into(),
+                    wireless: true,
+                    rumble: true,
+                    battery: None,
+                },
+            );
+            assert_eq!(
+                joyGetDevCapsA(0, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "Xbox Controller");
+            assert_eq!(
+                joyGetDevCapsA(1, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!(crate::strings::from_ansi(caps.sz_pname.as_ptr()), "HID Stick B");
+
+            assert_eq!(crate::user32::window::DestroyWindow(hwnd), TRUE);
         }
 
         reset_test_joysticks();

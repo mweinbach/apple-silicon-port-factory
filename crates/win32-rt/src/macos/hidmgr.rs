@@ -68,6 +68,7 @@ mod imp {
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         static kCFAllocatorDefault: CFAllocatorRef;
+        static kCFBooleanTrue: CFTypeRef;
         static kCFRunLoopDefaultMode: CFStringRef;
         static kCFTypeDictionaryKeyCallBacks: CFCallBacks;
         static kCFTypeDictionaryValueCallBacks: CFCallBacks;
@@ -187,6 +188,35 @@ mod imp {
         hid::input_report(c.id, id as u8, data);
     }
 
+    #[repr(C)]
+    struct IoHidDeviceOpaque {
+        _private: [u8; 0],
+    }
+
+    unsafe impl objc2::RefEncode for IoHidDeviceOpaque {
+        const ENCODING_REF: objc2::Encoding =
+            objc2::Encoding::Pointer(&objc2::Encoding::Struct("__IOHIDDevice", &[]));
+    }
+
+    /// Ask macOS `GameController.framework` whether this `IOHIDDeviceRef` has an
+    /// associated `GCController` instance (`+[GCController supportsHIDDevice:]` or
+    /// `GCSyntheticDevice`). Cached once on arrival per Apple's documentation.
+    unsafe fn gc_supports_hid_device(dev: IOHIDDeviceRef) -> bool {
+        if prop(dev, "GCSyntheticDevice") == kCFBooleanTrue {
+            return true;
+        }
+        objc2::rc::autoreleasepool(|_| {
+            use objc2::{msg_send, sel, ClassType};
+            use objc2_game_controller::GCController;
+            let cls = GCController::class();
+            let responds: bool = msg_send![cls, respondsToSelector: sel!(supportsHIDDevice:)];
+            if !responds {
+                return false;
+            }
+            msg_send![cls, supportsHIDDevice: dev.cast::<IoHidDeviceOpaque>()]
+        })
+    }
+
     extern "C" fn on_match(_ctx: *mut c_void, _r: IOReturn, _s: *mut c_void, dev: IOHIDDeviceRef) {
         unsafe {
             let id = entry_id(dev);
@@ -194,6 +224,7 @@ mod imp {
                 return;
             }
             let transport = prop_string(dev, "Transport").unwrap_or_default();
+            let gc_supported = gc_supports_hid_device(dev);
             let desc = DeviceDesc {
                 id,
                 vendor_id: prop_i64(dev, "VendorID").unwrap_or(0) as u16,
@@ -205,6 +236,7 @@ mod imp {
                 product: prop_string(dev, "Product"),
                 serial: prop_string(dev, "SerialNumber"),
                 report_descriptor: prop_data(dev, "ReportDescriptor").unwrap_or_default(),
+                gc_supported,
             };
             let r = IOHIDDeviceOpen(dev, K_IOHID_OPTIONS_NONE);
             if r != 0 {
