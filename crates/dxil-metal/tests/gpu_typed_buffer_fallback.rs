@@ -1524,3 +1524,198 @@ kernel void test_existing_fc(constant Args& a [[buffer(0)]], uint gid [[thread_p
     let out: [u32; 4] = unsafe { *(out_buf.contents().as_ptr() as *const [u32; 4]) };
     assert_eq!(out, [42, 0, 0, 1], "existing FC + injected air_tbuf FC must both evaluate cleanly");
 }
+
+#[test]
+fn air_tbuf_inline_hot_formats_oob_and_custom_swizzle_on_metal_gpu() {
+    let Some(orig_metallib) = compile_msl_to_metallib(MSL_TEST_SRC) else {
+        return;
+    };
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        return;
+    };
+    let rewritten = rewrite_metallib_typed_buffers(&orig_metallib)
+        .expect("air_tbuf rewriter must handle hot-format inline paths");
+
+    let tmp = unique_temp_path("dxil-air-tbuf-hot", ".metallib");
+    std::fs::write(&tmp, &rewritten).expect("write rewritten metallib");
+    let url = NSURL::fileURLWithPath(&NSString::from_str(tmp.to_str().unwrap()));
+    let lib = device.newLibraryWithURL_error(&url).expect("Metal library");
+    let _ = std::fs::remove_file(&tmp);
+
+    let empty_fcv = MTLFunctionConstantValues::new();
+    let func = lib
+        .newFunctionWithName_constantValues_error(&NSString::from_str("test_tbuf_all"), &empty_fcv)
+        .expect("test_tbuf_all");
+    let pso = device.newComputePipelineStateWithFunction_error(&func).expect("pso");
+    let queue = device.newCommandQueue().unwrap();
+    let alloc_buf = |len: usize| {
+        device
+            .newBufferWithLength_options(len.max(16), MTLResourceOptions::StorageModeShared)
+            .unwrap()
+    };
+
+    // Allocate 2 elements for each buffer, but advertise only 1 element (`byte_size = 4` / `2`)
+    // in metadata so gid=0 exercises the in-bounds inline hot path and gid=1 exercises OOB.
+    let src_f = alloc_buf(16);
+    let dst_f = alloc_buf(16);
+    let src_u = alloc_buf(16);
+    let dst_u = alloc_buf(16);
+    let src_s = alloc_buf(16);
+    let dst_s = alloc_buf(16);
+    let out_f = alloc_buf(32);
+    let out_u = alloc_buf(32);
+    let out_s = alloc_buf(32);
+    let out_w = alloc_buf(16);
+    let desc_buf = alloc_buf(24 * 6);
+    let args_buf = alloc_buf(64);
+
+    #[repr(C)]
+    struct Args {
+        f_descs: u64,
+        u_descs: u64,
+        s_descs: u64,
+        out_f: u64,
+        out_u: u64,
+        out_s: u64,
+        out_w: u64,
+    }
+    let write_descs = |entries: &[DescriptorTableEntry; 6]| unsafe {
+        let p = desc_buf.contents().as_ptr() as *mut u8;
+        for (i, e) in entries.iter().enumerate() {
+            std::ptr::copy_nonoverlapping(e.to_bytes().as_ptr(), p.add(i * 24), 24);
+        }
+    };
+    let run_2 = || {
+        unsafe {
+            std::ptr::write_unaligned(
+                args_buf.contents().as_ptr() as *mut Args,
+                Args {
+                    f_descs: desc_buf.gpuAddress(),
+                    u_descs: desc_buf.gpuAddress() + 48,
+                    s_descs: desc_buf.gpuAddress() + 96,
+                    out_f: out_f.gpuAddress(),
+                    out_u: out_u.gpuAddress(),
+                    out_s: out_s.gpuAddress(),
+                    out_w: out_w.gpuAddress(),
+                },
+            );
+        }
+        let cb = queue.commandBuffer().unwrap();
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(&pso);
+        unsafe { enc.setBuffer_offset_atIndex(Some(&args_buf), 0, 0) };
+        for r in [
+            ProtocolObject::from_ref(&*src_f),
+            ProtocolObject::from_ref(&*dst_f),
+            ProtocolObject::from_ref(&*src_u),
+            ProtocolObject::from_ref(&*dst_u),
+            ProtocolObject::from_ref(&*src_s),
+            ProtocolObject::from_ref(&*dst_s),
+            ProtocolObject::from_ref(&*out_f),
+            ProtocolObject::from_ref(&*out_u),
+            ProtocolObject::from_ref(&*out_s),
+            ProtocolObject::from_ref(&*out_w),
+            ProtocolObject::from_ref(&*desc_buf),
+        ] {
+            enc.useResource_usage(r, MTLResourceUsage::Read | MTLResourceUsage::Write);
+        }
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: 2, height: 1, depth: 1 },
+            MTLSize { width: 1, height: 1, depth: 1 },
+        );
+        enc.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        assert_eq!(cb.status(), MTLCommandBufferStatus::Completed, "GPU err: {:?}", cb.error());
+    };
+    let sw = |buf: &ProtocolObject<dyn MTLBuffer>, bytes: u64, fmt: SwTypedFormat, swz: u32| {
+        DescriptorTableEntry {
+            gpu_va: buf.gpuAddress(),
+            texture_view_id: 0,
+            metadata: buffer_metadata_sw(bytes, fmt, swz),
+        }
+    };
+
+    // Pass 1: In-bounds (gid=0) and OOB (gid=1) on inline hot formats:
+    // R8G8B8A8Unorm -> R32Float, R32Uint -> R16Uint (with saturation), R32Sint -> R32Sint.
+    unsafe {
+        // src_f[0] = RGBA8(51, 102, 153, 255) = [0.2, 0.4, 0.6, 1.0], sentinel at [1]
+        let pf = src_f.contents().as_ptr() as *mut u32;
+        std::ptr::write_unaligned(pf, 0xff99_6633u32);
+        std::ptr::write_unaligned(pf.add(1), 0xffff_ffffu32);
+        let df = dst_f.contents().as_ptr() as *mut u32;
+        std::ptr::write_unaligned(df, 0);
+        std::ptr::write_unaligned(df.add(1), 0xdead_beefu32);
+
+        // src_u[0] = 70000 (saturates to 65535 on R16Uint write), sentinel at [1]
+        let pu = src_u.contents().as_ptr() as *mut u32;
+        std::ptr::write_unaligned(pu, 70_000u32);
+        std::ptr::write_unaligned(pu.add(1), 1234u32);
+        let du = dst_u.contents().as_ptr() as *mut u16;
+        std::ptr::write_unaligned(du, 0);
+        std::ptr::write_unaligned(du.add(1), 0xbeefu16);
+
+        // src_s[0] = -42, sentinel at [1]
+        let ps = src_s.contents().as_ptr() as *mut i32;
+        std::ptr::write_unaligned(ps, -42i32);
+        std::ptr::write_unaligned(ps.add(1), 99i32);
+        let ds = dst_s.contents().as_ptr() as *mut i32;
+        std::ptr::write_unaligned(ds, 0);
+        std::ptr::write_unaligned(ds.add(1), 0x1234_5678i32);
+    }
+    write_descs(&[
+        sw(&src_f, 4, SwTypedFormat::R8G8B8A8Unorm, DEFAULT_SWIZZLE),
+        sw(&dst_f, 4, SwTypedFormat::R32Float, DEFAULT_SWIZZLE),
+        sw(&src_u, 4, SwTypedFormat::R32Uint, DEFAULT_SWIZZLE),
+        sw(&dst_u, 2, SwTypedFormat::R16Uint, DEFAULT_SWIZZLE),
+        sw(&src_s, 4, SwTypedFormat::R32Sint, DEFAULT_SWIZZLE),
+        sw(&dst_s, 4, SwTypedFormat::R32Sint, DEFAULT_SWIZZLE),
+    ]);
+    run_2();
+
+    let rf: [[f32; 4]; 2] = unsafe { *(out_f.contents().as_ptr() as *const [[f32; 4]; 2]) };
+    let ru: [[u32; 4]; 2] = unsafe { *(out_u.contents().as_ptr() as *const [[u32; 4]; 2]) };
+    let rs: [[i32; 4]; 2] = unsafe { *(out_s.contents().as_ptr() as *const [[i32; 4]; 2]) };
+    assert!((rf[0][0] - 0.2).abs() < 1e-4 && (rf[0][1] - 0.4).abs() < 1e-4 && (rf[0][2] - 0.6).abs() < 1e-4 && (rf[0][3] - 1.0).abs() < 1e-4, "inline RGBA8Unorm: {:?}", rf[0]);
+    assert_eq!(rf[1], [0.0; 4], "OOB inline RGBA8Unorm must return all zeros");
+    assert_eq!(ru[0], [70_000, 0, 0, 1], "inline R32Uint read");
+    assert_eq!(ru[1], [0, 0, 0, 0], "OOB inline R32Uint must return all zeros");
+    assert_eq!(rs[0], [-42, 0, 0, 1], "inline R32Sint read");
+    assert_eq!(rs[1], [0, 0, 0, 0], "OOB inline R32Sint must return all zeros");
+    unsafe {
+        let df = dst_f.contents().as_ptr() as *const u32;
+        assert!((f32::from_bits(std::ptr::read_unaligned(df)) - 0.2).abs() < 1e-4, "inline R32Float write");
+        assert_eq!(std::ptr::read_unaligned(df.add(1)), 0xdead_beefu32, "OOB inline R32Float write must not clobber");
+        let du = dst_u.contents().as_ptr() as *const u16;
+        assert_eq!(std::ptr::read_unaligned(du), 65_535u16, "inline R16Uint write must saturate");
+        assert_eq!(std::ptr::read_unaligned(du.add(1)), 0xbeefu16, "OOB inline R16Uint write must not clobber");
+        let ds = dst_s.contents().as_ptr() as *const i32;
+        assert_eq!(std::ptr::read_unaligned(ds), -42i32, "inline R32Sint write");
+        assert_eq!(std::ptr::read_unaligned(ds.add(1)), 0x1234_5678i32, "OOB inline R32Sint write must not clobber");
+    }
+
+    // Pass 2: Non-identity swizzles on inline-accelerated formats MUST bypass the inline path
+    // and execute `apply_swizzle` in the slow helper:
+    // - R8G8B8A8Unorm with BGRA swizzle (2, 1, 0, 3) -> [0.6, 0.4, 0.2, 1.0]
+    // - R32Uint with (G=1, R=0, R=0, ZERO=4) -> [0, 70000, 70000, 0]
+    // - R32Sint with (ONE=5, R=0, ZERO=4, R=0) -> [1, -42, 0, -42]
+    let swz_bgra = 2u32 | (1u32 << 3) | (0u32 << 6) | (3u32 << 9);
+    let swz_grr0 = 1u32 | (0u32 << 3) | (0u32 << 6) | (4u32 << 9);
+    let swz_1r0r = 5u32 | (0u32 << 3) | (4u32 << 6) | (0u32 << 9);
+    write_descs(&[
+        sw(&src_f, 4, SwTypedFormat::R8G8B8A8Unorm, swz_bgra),
+        sw(&dst_f, 4, SwTypedFormat::R32Float, DEFAULT_SWIZZLE),
+        sw(&src_u, 4, SwTypedFormat::R32Uint, swz_grr0),
+        sw(&dst_u, 4, SwTypedFormat::R32Uint, DEFAULT_SWIZZLE),
+        sw(&src_s, 4, SwTypedFormat::R32Sint, swz_1r0r),
+        sw(&dst_s, 4, SwTypedFormat::R32Sint, DEFAULT_SWIZZLE),
+    ]);
+    run_2();
+
+    let rf2: [[f32; 4]; 2] = unsafe { *(out_f.contents().as_ptr() as *const [[f32; 4]; 2]) };
+    let ru2: [[u32; 4]; 2] = unsafe { *(out_u.contents().as_ptr() as *const [[u32; 4]; 2]) };
+    let rs2: [[i32; 4]; 2] = unsafe { *(out_s.contents().as_ptr() as *const [[i32; 4]; 2]) };
+    assert!((rf2[0][0] - 0.6).abs() < 1e-4 && (rf2[0][1] - 0.4).abs() < 1e-4 && (rf2[0][2] - 0.2).abs() < 1e-4 && (rf2[0][3] - 1.0).abs() < 1e-4, "swizzled RGBA8Unorm: {:?}", rf2[0]);
+    assert_eq!(ru2[0], [0, 70_000, 70_000, 0], "swizzled R32Uint must bypass inline fast path");
+    assert_eq!(rs2[0], [1, -42, 0, -42], "swizzled R32Sint must bypass inline fast path");
+}
