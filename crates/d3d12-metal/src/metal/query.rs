@@ -755,6 +755,25 @@ impl super::cmdlist::CommandList {
         if self.ts_scratch_cursor >= cap {
             self.flush_staged_timestamps();
         }
+        if self.ts_scratch_cursor >= cap {
+            // Stage-masked `flush_staged_timestamps` advances `ts_scratch_cursor`
+            // monotonically so mid-list flushes never race subsequent writes on the
+            // same scratch slots. When a single list fills all `SCRATCH_SLICE_LEN`
+            // slots, roll over to a fresh disjoint lease pinned to the allocator; if
+            // the pool is exhausted, rewind to 0 and rely on `ts_resolved_slots` in
+            // `timestamp_into` to serialize each reused slot after the Blit resolve.
+            if let Some(keep) = &self.ts_scratch_keep {
+                if let Ok(fresh) = timestamp_scratch_pool().acquire_lease() {
+                    if let Some(old) = self.ts_scratch_lease.replace(fresh) {
+                        keep.lock().unwrap().push(old);
+                    }
+                    self.ts_scratch_cursor = 0;
+                }
+            }
+            if self.ts_scratch_cursor >= cap {
+                self.ts_scratch_cursor = 0;
+            }
+        }
         let (scratch_heap, slot) = {
             let lease = self.ts_scratch_lease.as_ref().unwrap();
             let slot = lease.base_slot() + self.ts_scratch_cursor;

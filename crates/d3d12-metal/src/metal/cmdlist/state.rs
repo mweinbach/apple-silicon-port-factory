@@ -2244,7 +2244,9 @@ pub(super) struct BarrierState {
     pub(super) enc_wrote_readback: bool,
     pub(super) ts_buf_resolved: bool,
     pub(super) ts_blit_list_synced: bool,
+    pub(super) ts_cb_written: bool,
     pub(super) ts_resolve_ranges: Vec<(u64, u64)>,
+    pub(super) ts_resolved_slots: Vec<(usize, usize, usize)>,
     pub(super) split_barriers: Vec<(usize, u32, u32, u32, [u32; 7])>,
     pub(super) opening_render_split_ok: bool,
     pub(super) opening_clear_frag_cap: Option<(MTLStages, [u32; 7])>,
@@ -2370,7 +2372,9 @@ impl BarrierState {
             enc_wrote_readback: false,
             ts_buf_resolved: false,
             ts_blit_list_synced: false,
+            ts_cb_written: false,
             ts_resolve_ranges: Vec::new(),
+            ts_resolved_slots: Vec::new(),
             split_barriers: Vec::new(),
             opening_render_split_ok: false,
             opening_clear_frag_cap: None,
@@ -2464,7 +2468,9 @@ impl BarrierState {
         self.enc_wrote_readback = false;
         self.ts_buf_resolved = false;
         self.ts_blit_list_synced = false;
+        self.ts_cb_written = false;
         self.ts_resolve_ranges.clear();
+        self.ts_resolved_slots.clear();
         self.split_barriers.clear();
         self.opening_render_split_ok = false;
         self.enc_blit_only_sync = false;

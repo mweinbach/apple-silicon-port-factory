@@ -4731,11 +4731,23 @@ fn timestamp_query_stage_masked_blit_resolve_and_staged_flush_on_gpu() {
     l.copy_buffer(&dst_def_rb, 0, &dst_def, 0, 16).unwrap();
 
     // 2) Staged timestamp heap: write in open render pass and flush at same-list resolve + close.
+    //    `flush_staged_timestamps` must keep `ts_scratch_cursor` advancing monotonically so
+    //    the second draw + EndQuery writes a disjoint scratch slot rather than racing the
+    //    preceding Blit resolve on slot 0.
     l.draw(3, 1, 0, 0).unwrap();
     l.write_timestamp(&qh_staged, 0).unwrap();
+    assert_eq!(l.ts_scratch_cursor, 1);
     l.resolve_timestamps(&qh_staged, 0, 1, &staged_rb, 0).unwrap();
+    assert_eq!(
+        l.ts_scratch_cursor, 1,
+        "stage-masked flush_staged_timestamps must not rewind ts_scratch_cursor onto in-flight slot 0"
+    );
     l.draw(3, 1, 0, 0).unwrap();
     l.write_timestamp(&qh_staged, 1).unwrap();
+    assert_eq!(
+        l.ts_scratch_cursor, 2,
+        "post-flush staged timestamp must allocate fresh disjoint scratch slot 1"
+    );
     l.close().unwrap();
 
     assert_eq!(
@@ -4900,5 +4912,147 @@ fn timestamp_query_stage_masked_blit_resolve_and_staged_flush_on_gpu() {
     assert_eq!(
         ooo_val, direct_rb[0],
         "submitting [B, A] out of recording order must order A's resolve after B's so slot 0 wins"
+    );
+
+    // 5) Staged scratch rollover (> SCRATCH_SLICE_LEN) and forced scratch-slot reuse
+    //    (simulated pool exhaustion) + direct heap same-slot reuse in one command list.
+    let slice_len = crate::metal::query::SCRATCH_SLICE_LEN;
+    let roll_count = (slice_len + 2) as u32;
+    let roll_rb = test_buffer((roll_count as u64) * 8, heap_type::READBACK, 0);
+    let pre_reuse_rb = test_buffer(64, heap_type::READBACK, 0);
+    let post_reuse_rb = test_buffer(64, heap_type::READBACK, 0);
+    let direct_reuse_rb = test_buffer(64, heap_type::READBACK, 0);
+    for r in [&roll_rb, &pre_reuse_rb, &post_reuse_rb, &direct_reuse_rb] {
+        r.register_ptr();
+    }
+    unsafe {
+        std::ptr::write_bytes(
+            roll_rb.buffer().unwrap().contents().as_ptr() as *mut u8,
+            0,
+            (roll_count as usize) * 8,
+        );
+        for r in [&pre_reuse_rb, &post_reuse_rb, &direct_reuse_rb] {
+            std::ptr::write_bytes(r.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 64);
+        }
+    }
+
+    let mut l_reuse = CommandList::new(ListType::Direct).unwrap();
+    l_reuse.begin(&alloc).unwrap();
+    l_reuse.gfx_root.set_root_signature(rs.clone()).unwrap();
+    l_reuse.gfx_root.set_descriptor(0, cb_up.gpu_va).unwrap();
+    l_reuse.gfx_root.set_descriptor(1, buf_srv.gpu_va).unwrap();
+    l_reuse.set_render_targets(vec![rtv], None);
+    l_reuse.gfx.topology = 4;
+    l_reuse.set_graphics_pipeline(pso.clone());
+    l_reuse.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 4.0,
+        height: 4.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+
+    // 5a) Rollover past `SCRATCH_SLICE_LEN` acquires a fresh disjoint lease pinned to `alloc`.
+    let qb_all_roll0 = stats::c::q_barrier_all.load(Relaxed);
+    for i in 0..roll_count {
+        l_reuse.draw(3, 1, 0, 0).unwrap();
+        l_reuse.write_timestamp(&qh_staged, i).unwrap();
+        if i == 0 || i as usize == slice_len - 1 {
+            l_reuse.resolve_timestamps(&qh_staged, i, 1, &roll_rb, i as u64 * 8).unwrap();
+        }
+    }
+    assert!(
+        !alloc.ts_scratch_leases.lock().unwrap().is_empty(),
+        "exceeding SCRATCH_SLICE_LEN must retire the full scratch lease to the allocator"
+    );
+    assert_eq!(
+        stats::c::q_barrier_all.load(Relaxed) - qb_all_roll0,
+        0,
+        "staged scratch lease rollover must not emit q_barrier_all"
+    );
+    l_reuse.resolve_timestamps(&qh_staged, 0, roll_count, &roll_rb, 0).unwrap();
+
+    // 5b) Forced scratch-slot reuse (disable rollover by clearing `ts_scratch_keep` once the
+    //     current lease is full): resolve the prior batch into `pre_reuse_rb`, then reuse
+    //     resolved slots 0 and 1 after draws into `post_reuse_rb`. Reusing resolved scratch
+    //     slots must close the open render encoder and serialize via CB-level timestamps.
+    let pre_q_idx = roll_count;
+    while l_reuse.ts_scratch_cursor < slice_len {
+        l_reuse.draw(3, 1, 0, 0).unwrap();
+        l_reuse.write_timestamp(&qh_staged, pre_q_idx).unwrap();
+    }
+    l_reuse
+        .resolve_timestamps(&qh_staged, pre_q_idx, 1, &pre_reuse_rb, 0)
+        .unwrap();
+    let saved_keep = l_reuse.ts_scratch_keep.take();
+    l_reuse.draw(3, 1, 0, 0).unwrap();
+    l_reuse.write_timestamp(&qh_staged, pre_q_idx + 1).unwrap();
+    assert!(
+        matches!(l_reuse.enc, Encoder::None),
+        "reusing a resolved scratch slot (slot 0) must close the open render encoder for CB-level sync"
+    );
+    assert!(l_reuse.bar.ts_cb_written);
+    l_reuse.draw(3, 1, 0, 0).unwrap();
+    l_reuse.write_timestamp(&qh_staged, pre_q_idx + 2).unwrap();
+    assert!(
+        matches!(l_reuse.enc, Encoder::None),
+        "reusing a second resolved scratch slot (slot 1) must also serialize via CB-level timestamp"
+    );
+    l_reuse.ts_scratch_keep = saved_keep;
+    l_reuse
+        .resolve_timestamps(&qh_staged, pre_q_idx + 1, 2, &post_reuse_rb, 0)
+        .unwrap();
+
+    // 6) Direct `QueryHeap(TIMESTAMP)` same-slot reuse in one command list:
+    //    draw -> EndQuery(0) -> ResolveQueryData(0 -> [0]) -> draw -> EndQuery(0) -> ResolveQueryData(0 -> [1]).
+    l_reuse.draw(3, 1, 0, 0).unwrap();
+    l_reuse.write_timestamp(&qh_direct, 0).unwrap();
+    l_reuse.resolve_timestamps(&qh_direct, 0, 1, &direct_reuse_rb, 0).unwrap();
+    l_reuse.draw(3, 1, 0, 0).unwrap();
+    l_reuse.write_timestamp(&qh_direct, 0).unwrap();
+    assert!(
+        matches!(l_reuse.enc, Encoder::None),
+        "reusing a resolved direct timestamp slot must close the open render encoder before writing"
+    );
+    l_reuse.resolve_timestamps(&qh_direct, 0, 1, &direct_reuse_rb, 8).unwrap();
+    l_reuse.close().unwrap();
+
+    q.submit(&[&l_reuse.cb]);
+    q.wait_idle();
+    alloc.reset();
+
+    let roll_vals: Vec<u64> = unsafe {
+        let p = roll_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        (0..roll_count as usize).map(|i| *p.add(i)).collect()
+    };
+    assert!(
+        roll_vals.iter().all(|&v| v > 0),
+        "all {roll_count} rolled staged timestamps must be non-zero: {:?}",
+        &roll_vals[..4]
+    );
+    assert!(
+        roll_vals[slice_len - 1] >= roll_vals[0] && roll_vals[slice_len] >= roll_vals[slice_len - 1],
+        "staged rollover timestamps across lease boundary must be monotonic: first={} last_l1={} first_l2={}",
+        roll_vals[0],
+        roll_vals[slice_len - 1],
+        roll_vals[slice_len]
+    );
+    let pre_reuse_val: u64 = unsafe { *(pre_reuse_rb.buffer().unwrap().contents().as_ptr() as *const u64) };
+    let post_reuse_vals: [u64; 2] = unsafe {
+        let p = post_reuse_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    assert!(
+        pre_reuse_val > 0 && post_reuse_vals[0] >= pre_reuse_val && post_reuse_vals[1] >= post_reuse_vals[0],
+        "forced scratch-slot reuse must preserve pre-reuse timestamp and order post-reuse writes monotonically: pre={pre_reuse_val}, post={post_reuse_vals:?}"
+    );
+    let dir_reuse: [u64; 2] = unsafe {
+        let p = direct_reuse_rb.buffer().unwrap().contents().as_ptr() as *const u64;
+        [*p.add(0), *p.add(1)]
+    };
+    assert!(
+        dir_reuse[0] > 0 && dir_reuse[1] >= dir_reuse[0],
+        "direct same-slot reuse timestamps must be non-zero and monotonic: {dir_reuse:?}"
     );
 }
