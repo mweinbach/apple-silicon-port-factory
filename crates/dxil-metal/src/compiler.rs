@@ -257,7 +257,7 @@ impl<'a> CompileRequest<'a> {
         if fp64_lower {
             k.bytes(b"fp64-lower/v1");
         }
-        k.bytes(b"air-tbuf/v3");
+        k.bytes(b"air-tbuf/v4");
         k.finish()
     }
 }
@@ -560,12 +560,19 @@ unsafe fn finish(api: &Api, out: &Object, req: &CompileRequest) -> Result<Compil
         return Err(Error::Convert { code: crate::ErrorCode::Unknown, message: format!("no metallib for stage {stage:?}") });
     }
     let raw_metallib = lib.bytes(api);
-    let metallib = crate::air_tbuf::rewrite_metallib_typed_buffers(&raw_metallib).unwrap_or(raw_metallib);
+    let tbuf_rw = crate::air_tbuf::rewrite_metallib_typed_buffers_info(&raw_metallib);
     let refl = IrReflection((api.IRShaderReflectionCreate)());
-    let reflection = if (api.IRObjectGetReflection)(out.0, stage.to_raw(), refl.0) {
+    let mut reflection = if (api.IRObjectGetReflection)(out.0, stage.to_raw(), refl.0) {
         ShaderReflection::from_ir(api, refl.0, stage)
     } else {
         return Err(Error::Convert { code: crate::ErrorCode::Unknown, message: format!("no reflection for stage {stage:?}") });
+    };
+    let metallib = match tbuf_rw {
+        Some(rw) => {
+            rw.apply_reflection(&mut reflection);
+            rw.metallib
+        }
+        None => raw_metallib,
     };
     Ok(CompiledShader {
         metallib,

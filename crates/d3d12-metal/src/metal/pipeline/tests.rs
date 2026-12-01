@@ -1453,3 +1453,223 @@ fragment MrtOut mrt_fs() {
     );
     assert_eq!(out1[0], 0x1234_5678, "RT1 R32Uint must write unblended integer value");
 }
+
+#[test]
+fn compute_pso_lazy_respecializes_on_late_sw_typed_view_on_gpu() {
+    use dxil_metal::runtime::{
+        buffer_metadata_sw, BufferView, DescriptorTableEntry, SwTypedFormat, DEFAULT_SWIZZLE,
+    };
+    use dxil_metal::{CompiledShader, ShaderReflection, ShaderStage, StageInfo};
+    use std::process::Command;
+    use std::ptr::NonNull;
+
+    let Some(d) = crate::metal::device() else {
+        return;
+    };
+
+    const MSL_SRC: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct DescS {
+    device uchar* va;
+    texture_buffer<int, access::read> tbuf;
+    uint64_t meta;
+};
+struct Args {
+    constant DescS* s;
+    device int4* outS;
+};
+kernel void test_lazy_respec(constant Args& a [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
+    a.outS[gid] = a.s[0].tbuf.read(gid);
+}
+"#;
+    let tmp_dir = std::env::temp_dir().join(format!("d3d12-tbuf-respec-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let mf = tmp_dir.join("t.metal");
+    let air = tmp_dir.join("t.air");
+    let ml = tmp_dir.join("t.metallib");
+    std::fs::write(&mf, MSL_SRC).expect("write metal");
+    let ok1 = Command::new("xcrun")
+        .args(["metal", "-std=metal4.0", "-O2", "-c"])
+        .arg(&mf)
+        .arg("-o")
+        .arg(&air)
+        .output()
+        .ok()
+        .is_some_and(|o| o.status.success());
+    let ok2 = ok1
+        && Command::new("xcrun")
+            .args(["metallib"])
+            .arg(&air)
+            .arg("-o")
+            .arg(&ml)
+            .output()
+            .ok()
+            .is_some_and(|o| o.status.success());
+    let orig = if ok2 { std::fs::read(&ml).ok() } else { None };
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let Some(orig_metallib) = orig else {
+        return;
+    };
+
+    let rw = dxil_metal::air_tbuf::rewrite_metallib_typed_buffers_info(&orig_metallib)
+        .expect("air_tbuf must rewrite typed-buffer metallib");
+    assert!(rw.has_read_mask_fc);
+    assert!(!rw.has_write_mask_fc);
+
+    let mut refl = ShaderReflection {
+        stage: ShaderStage::Compute,
+        function_name: "test_lazy_respec".to_string(),
+        resources: Vec::new(),
+        needs_function_constants: false,
+        function_constants: Vec::new(),
+        info: StageInfo::Compute { threadgroup_size: [1, 1, 1] },
+        json: String::new(),
+    };
+    rw.apply_reflection(&mut refl);
+    let shader = Arc::new(CompiledShader {
+        metallib: rw.metallib,
+        function_name: "test_lazy_respec".to_string(),
+        stage: ShaderStage::Compute,
+        reflection: refl,
+        key: dxil_metal::hash::hash128(
+            b"compute_pso_lazy_respecializes_on_late_sw_typed_view_on_gpu",
+        ),
+    });
+
+    // 1) Start with ZERO active software typed-buffer views.
+    crate::metal::views::reset_sw_typed_masks_for_test();
+    let pso = ComputePipeline::new_test_from_shader(shader, [1, 1, 1], "tbuf_lazy_respec")
+        .expect("compile initial mask=0 PSO");
+    assert!(!pso.needs_tbuf_respec());
+    assert!(matches!(pso.active_pso().unwrap(), PsoRef::Borrowed(_)));
+
+    let run_once = |mtl_pso: &MtlComputePipeline,
+                    desc_entry: DescriptorTableEntry,
+                    extra: &[&ProtocolObject<dyn MTLResource>]|
+     -> [i32; 4] {
+        let desc_buf = d
+            .dev
+            .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let out_buf = d
+            .dev
+            .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        #[repr(C)]
+        struct Args {
+            s: u64,
+            out_s: u64,
+        }
+        let args_buf = d
+            .dev
+            .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                desc_entry.to_bytes().as_ptr(),
+                desc_buf.contents().as_ptr() as *mut u8,
+                24,
+            );
+            std::ptr::write_unaligned(
+                args_buf.contents().as_ptr() as *mut Args,
+                Args { s: desc_buf.gpuAddress(), out_s: out_buf.gpuAddress() },
+            );
+        }
+        let rsd = MTLResidencySetDescriptor::new();
+        let res = d.dev.newResidencySetWithDescriptor_error(&rsd).unwrap();
+        res.addAllocation(ProtocolObject::from_ref(&*desc_buf));
+        res.addAllocation(ProtocolObject::from_ref(&*out_buf));
+        res.addAllocation(ProtocolObject::from_ref(&*args_buf));
+        for &r in extra {
+            res.addAllocation(ProtocolObject::from_ref(r));
+        }
+        res.commit();
+
+        let at_desc = MTL4ArgumentTableDescriptor::new();
+        at_desc.setMaxBufferBindCount(4);
+        let at = d.dev.newArgumentTableWithDescriptor_error(&at_desc).unwrap();
+        unsafe { at.setAddress_atIndex(args_buf.gpuAddress(), 0) };
+
+        let queue = d.dev.newMTL4CommandQueue().unwrap();
+        let alloc = d.dev.newCommandAllocator().unwrap();
+        let cb = d.dev.newCommandBuffer().unwrap();
+        cb.beginCommandBufferWithAllocator(&alloc);
+        cb.useResidencySet(&res);
+        let enc = cb.computeCommandEncoder().unwrap();
+        enc.setComputePipelineState(mtl_pso);
+        enc.setArgumentTable(Some(&at));
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize { width: 1, height: 1, depth: 1 },
+            MTLSize { width: 1, height: 1, depth: 1 },
+        );
+        enc.endEncoding();
+        cb.endCommandBuffer();
+
+        let ev = d.dev.newSharedEvent().unwrap();
+        let mut cbs = [NonNull::from(&*cb)];
+        unsafe { queue.commit_count(NonNull::new(cbs.as_mut_ptr()).unwrap(), 1) };
+        queue.signalEvent_value(ProtocolObject::from_ref(&*ev), 1);
+        assert!(ev.waitUntilSignaledValue_timeoutMS(1, 10_000), "GPU timeout");
+        unsafe { *(out_buf.contents().as_ptr() as *const [i32; 4]) }
+    };
+
+    // 2) Dispatch initial mask=0 PSO with native hardware R32_SINT texture buffer.
+    let nat_buf = d
+        .dev
+        .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    unsafe { std::ptr::write_unaligned(nat_buf.contents().as_ptr() as *mut i32, -4321) };
+    let td = MTLTextureDescriptor::new();
+    td.setTextureType(MTLTextureType::TypeTextureBuffer);
+    td.setPixelFormat(MTLPixelFormat::R32Sint);
+    unsafe { td.setWidth(16) };
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    td.setStorageMode(MTLStorageMode::Shared);
+    let nat_tex = nat_buf.newTextureWithDescriptor_offset_bytesPerRow(&td, 0, 64).unwrap();
+    let nat_desc = DescriptorTableEntry::buffer_view(&BufferView {
+        gpu_va: nat_buf.gpuAddress(),
+        size: 64,
+        texture_buffer_view_id: unsafe {
+            std::mem::transmute::<MTLResourceID, u64>(nat_tex.gpuResourceID())
+        },
+        texture_view_offset_in_elements: 0,
+        typed_buffer: true,
+    });
+    let r_nat = run_once(
+        &pso.active_pso().unwrap(),
+        nat_desc,
+        &[ProtocolObject::from_ref(&*nat_buf), ProtocolObject::from_ref(&*nat_tex)],
+    );
+    assert_eq!(r_nat[0], -4321, "initial mask=0 native texture buffer read mismatch");
+
+    // 3) Simulate late creation of a software R32G32B32_SINT view AFTER PSO compilation.
+    crate::metal::views::note_sw_typed_view(SwTypedFormat::R32G32B32Sint, false, false);
+    assert!(pso.needs_tbuf_respec(), "PSO must detect new active software typed-buffer format");
+    let respec_pso = pso.active_pso().expect("lazy re-specialization must succeed");
+    assert!(
+        matches!(respec_pso, PsoRef::Owned(_)),
+        "re-specialized PSO must return owned override"
+    );
+    assert!(!pso.needs_tbuf_respec(), "PSO must be up-to-date after re-specialization");
+
+    let sw_buf = d
+        .dev
+        .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
+        .unwrap();
+    unsafe {
+        std::ptr::write_unaligned(sw_buf.contents().as_ptr() as *mut [i32; 3], [-11, 22, -33]);
+    }
+    let sw_desc = DescriptorTableEntry {
+        gpu_va: sw_buf.gpuAddress(),
+        texture_view_id: 0,
+        metadata: buffer_metadata_sw(24, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+    };
+    let r_sw = run_once(&respec_pso, sw_desc, &[ProtocolObject::from_ref(&*sw_buf)]);
+    assert_eq!(
+        r_sw,
+        [-11, 22, -33, 1],
+        "lazily re-specialized PSO must decode late R32G32B32_SINT software view accurately"
+    );
+    crate::metal::views::reset_sw_typed_masks_for_test();
+}

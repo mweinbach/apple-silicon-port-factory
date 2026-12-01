@@ -2,7 +2,8 @@
 //! input-layout vertex format helpers.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dxil_metal::pso_cache::PipelineCache;
 use dxil_metal::root_signature::RootSignature;
@@ -24,8 +25,9 @@ use super::opts::{
 };
 use super::reflection::{ComputeAccess, ShaderStageSummary, READS_BUF, READS_TEX};
 use super::{
-    apply_immutable_pipeline_options, compile, function_descriptor, library, pso_cache,
-    shader_function_descriptor, specialized_function_descriptor, MtlRenderPipeline,
+    apply_immutable_pipeline_options, compile, function_descriptor, library, mix_tbuf_cache_key,
+    pso_cache, shader_function_descriptor, shader_function_descriptor_with_tbuf,
+    specialized_function_descriptor, MtlLibrary, MtlRenderPipeline, PsoRef,
 };
 
 pub type MtlDepthStencil = ProtocolObject<dyn MTLDepthStencilState>;
@@ -228,6 +230,32 @@ pub struct TessellationEmulation {
     pub gs_instance_count: u32,
 }
 
+/// Lazy re-specialization state for graphics pipelines whose VS or PS uses `dxil_metal::air_tbuf`
+/// function constants. Allocated only when at least one stage touches typed buffers.
+pub(crate) struct GraphicsTbufSpec {
+    has_read: bool,
+    has_write: bool,
+    vs_has_fc: bool,
+    ps_has_fc: bool,
+    lazy_icb: bool,
+    base_primary_key: u128,
+    base_icb_key: u128,
+    spec_read: AtomicU64,
+    spec_write: AtomicU64,
+    icb_spec_read: AtomicU64,
+    icb_spec_write: AtomicU64,
+    has_override: AtomicBool,
+    has_icb_override: AtomicBool,
+    vlib: Retained<MtlLibrary>,
+    plib: Option<Retained<MtlLibrary>>,
+    compile_mu: Mutex<Retained<MTL4RenderPipelineDescriptor>>,
+    override_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
+    override_icb_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
+    retired: Mutex<Vec<Retained<MtlRenderPipeline>>>,
+}
+unsafe impl Send for GraphicsTbufSpec {}
+unsafe impl Sync for GraphicsTbufSpec {}
+
 pub struct GraphicsPipeline {
     pub(crate) uid: u64,
     pub pso: Retained<MtlRenderPipeline>,
@@ -288,6 +316,7 @@ pub struct GraphicsPipeline {
     pub tess_emu: Option<TessellationEmulation>,
     pub(crate) icb_desc: Option<(Retained<MTL4RenderPipelineDescriptor>, u128)>,
     pub(crate) icb_pso: OnceLock<Result<Retained<MtlRenderPipeline>, String>>,
+    pub(crate) tbuf_spec: Option<Arc<GraphicsTbufSpec>>,
 }
 unsafe impl Send for GraphicsPipeline {}
 unsafe impl Sync for GraphicsPipeline {}
@@ -693,6 +722,7 @@ impl GraphicsPipeline {
             tess_emu: None,
             icb_desc: None,
             icb_pso: OnceLock::new(),
+            tbuf_spec: None,
         })
     }
 
@@ -1121,6 +1151,7 @@ impl GraphicsPipeline {
             }),
             icb_desc: None,
             icb_pso: OnceLock::new(),
+            tbuf_spec: None,
         })
     }
 
@@ -1160,13 +1191,16 @@ impl GraphicsPipeline {
     ) -> Result<GraphicsPipeline, String> {
         let rs_for_manifest = rs.clone();
         let out = Self::new_in_cache(pso_cache()?, rs, d, label, lazy_icb, immut_opt, pso_opt_v2)?;
+        let icb_manifest_key = out.icb_desc.as_ref().map(|(_, k)| *k).or_else(|| {
+            out.tbuf_spec.as_ref().and_then(|s| s.lazy_icb.then_some(s.base_icb_key))
+        });
         crate::metal::pso_manifest::note_graphics(
             &rs_for_manifest,
             d,
             lazy_icb,
             immut_opt,
             pso_opt_v2,
-            out.icb_desc.as_ref().map(|(_, k)| *k),
+            icb_manifest_key,
         );
         Ok(out)
     }
@@ -1206,10 +1240,30 @@ impl GraphicsPipeline {
 
         let desc = MTL4RenderPipelineDescriptor::new();
         let vlib = library(&vs)?;
-        desc.setVertexFunctionDescriptor(Some(&shader_function_descriptor(&vlib, &vs)));
-        if let Some(ps) = &ps {
-            let plib = library(ps)?;
-            desc.setFragmentFunctionDescriptor(Some(&shader_function_descriptor(&plib, ps)));
+        let plib = ps.as_ref().map(|p| library(p)).transpose()?;
+        let (vs_r, vs_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&vs.reflection);
+        let (ps_r, ps_w) = ps
+            .as_ref()
+            .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
+        let has_tbuf_r = vs_r || ps_r;
+        let has_tbuf_w = vs_w || ps_w;
+        let (init_r, init_w) = if has_tbuf_r || has_tbuf_w {
+            let (r, w) = crate::metal::views::active_sw_typed_masks();
+            (if has_tbuf_r { r } else { 0 }, if has_tbuf_w { w } else { 0 })
+        } else {
+            (0, 0)
+        };
+        desc.setVertexFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+            &vlib,
+            &vs,
+            (init_r, init_w),
+        )));
+        if let (Some(ps), Some(plib)) = (&ps, &plib) {
+            desc.setFragmentFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+                plib,
+                ps,
+                (init_r, init_w),
+            )));
         }
         if !label.is_empty() {
             desc.setLabel(Some(&NSString::from_str(label)));
@@ -1339,11 +1393,41 @@ impl GraphicsPipeline {
         if pso_opt_v2 {
             base_key ^= SHADER_PSO_OPT_V2_SALT;
         }
-        let primary_key = if lazy_icb { base_key ^ 0x4e4f_5f49_4342_5f31_u128 } else { base_key };
+        let primary_base_key =
+            if lazy_icb { base_key ^ 0x4e4f_5f49_4342_5f31_u128 } else { base_key };
+        let primary_key =
+            mix_tbuf_cache_key(primary_base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
         let pso = cache
             .render_pipeline(Some(primary_key), &desc)
             .map_err(|e| format!("render pipeline: {e}"))?;
-        let icb_desc = lazy_icb.then_some((desc, base_key));
+        let (icb_desc, tbuf_spec) = if has_tbuf_r || has_tbuf_w {
+            (
+                None,
+                Some(Arc::new(GraphicsTbufSpec {
+                    has_read: has_tbuf_r,
+                    has_write: has_tbuf_w,
+                    vs_has_fc: vs_r || vs_w,
+                    ps_has_fc: ps_r || ps_w,
+                    lazy_icb,
+                    base_primary_key: primary_base_key,
+                    base_icb_key: base_key,
+                    spec_read: AtomicU64::new(init_r),
+                    spec_write: AtomicU64::new(init_w),
+                    icb_spec_read: AtomicU64::new(if lazy_icb { 0 } else { init_r }),
+                    icb_spec_write: AtomicU64::new(if lazy_icb { 0 } else { init_w }),
+                    has_override: AtomicBool::new(false),
+                    has_icb_override: AtomicBool::new(false),
+                    vlib,
+                    plib,
+                    compile_mu: Mutex::new(desc),
+                    override_pso: RwLock::new(None),
+                    override_icb_pso: RwLock::new(None),
+                    retired: Mutex::new(Vec::new()),
+                })),
+            )
+        } else {
+            (lazy_icb.then_some((desc, base_key)), None)
+        };
         let ds = if d.dsv_format == 0 {
             DepthStencilState::without_depth_stencil()
         } else {
@@ -1466,12 +1550,179 @@ impl GraphicsPipeline {
             tess_emu: None,
             icb_desc,
             icb_pso: OnceLock::new(),
+            tbuf_spec,
         })
+    }
+
+    /// Returns `true` if a new software typed-buffer format or swizzle was created after this
+    /// pipeline's last primary specialization.
+    #[inline(always)]
+    pub fn needs_tbuf_respec(&self) -> bool {
+        let Some(ref spec) = self.tbuf_spec else {
+            return false;
+        };
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        (spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0)
+            || (spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0)
+    }
+
+    /// Returns the up-to-date primary `MTLRenderPipelineState`, borrowing `&self.pso` on the
+    /// steady-state path and lazily re-specializing only when new software typed-buffer formats
+    /// appear after PSO creation.
+    #[inline(always)]
+    pub fn active_pso(&self) -> Result<PsoRef<'_, MtlRenderPipeline>, String> {
+        let Some(ref spec) = self.tbuf_spec else {
+            return Ok(PsoRef::Borrowed(&self.pso));
+        };
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
+        let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
+        if !need_r && !need_w {
+            if !spec.has_override.load(Ordering::Acquire) {
+                return Ok(PsoRef::Borrowed(&self.pso));
+            }
+            if let Some(ref ov) = *spec.override_pso.read().unwrap() {
+                return Ok(PsoRef::Owned(ov.clone()));
+            }
+            return Ok(PsoRef::Borrowed(&self.pso));
+        }
+        self.respecialize_tbuf(spec, false)
+    }
+
+    /// Returns an up-to-date ICB-capable `MTLRenderPipelineState`, handling both `AW2_GFX_LAZY_ICB`
+    /// and lazy `air_tbuf` function-constant re-specialization.
+    #[inline(always)]
+    pub fn active_icb_pso(&self) -> Result<PsoRef<'_, MtlRenderPipeline>, String> {
+        let Some(ref spec) = self.tbuf_spec else {
+            return self.icb_pso().map(PsoRef::Borrowed);
+        };
+        if !spec.lazy_icb {
+            return self.active_pso();
+        }
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        let compiled = spec.has_icb_override.load(Ordering::Acquire);
+        let need_r = spec.has_read && (cur_r & !spec.icb_spec_read.load(Ordering::Acquire)) != 0;
+        let need_w = spec.has_write && (cur_w & !spec.icb_spec_write.load(Ordering::Acquire)) != 0;
+        if compiled && !need_r && !need_w {
+            if let Some(ref ov) = *spec.override_icb_pso.read().unwrap() {
+                return Ok(PsoRef::Owned(ov.clone()));
+            }
+        }
+        self.respecialize_tbuf(spec, true)
+    }
+
+    #[cold]
+    fn respecialize_tbuf(
+        &self,
+        spec: &GraphicsTbufSpec,
+        for_icb: bool,
+    ) -> Result<PsoRef<'_, MtlRenderPipeline>, String> {
+        let desc = spec.compile_mu.lock().unwrap();
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        let eff_r = if spec.has_read { cur_r } else { 0 };
+        let eff_w = if spec.has_write { cur_w } else { 0 };
+        if for_icb {
+            let compiled = spec.has_icb_override.load(Ordering::Acquire);
+            let need_r = spec.has_read && (cur_r & !spec.icb_spec_read.load(Ordering::Acquire)) != 0;
+            let need_w = spec.has_write && (cur_w & !spec.icb_spec_write.load(Ordering::Acquire)) != 0;
+            if compiled && !need_r && !need_w {
+                if let Some(ref ov) = *spec.override_icb_pso.read().unwrap() {
+                    return Ok(PsoRef::Owned(ov.clone()));
+                }
+            }
+        } else {
+            let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
+            let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
+            if !need_r && !need_w {
+                if let Some(ref ov) = *spec.override_pso.read().unwrap() {
+                    return Ok(PsoRef::Owned(ov.clone()));
+                }
+                return Ok(PsoRef::Borrowed(&self.pso));
+            }
+        }
+        if spec.vs_has_fc {
+            desc.setVertexFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+                &spec.vlib,
+                &self.vs,
+                (eff_r, eff_w),
+            )));
+        }
+        if spec.ps_has_fc {
+            if let (Some(ps), Some(plib)) = (&self.ps, &spec.plib) {
+                desc.setFragmentFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+                    plib,
+                    ps,
+                    (eff_r, eff_w),
+                )));
+            }
+        }
+        desc.setSupportIndirectCommandBuffers(if for_icb || !spec.lazy_icb {
+            MTL4IndirectCommandBufferSupportState::Enabled
+        } else {
+            MTL4IndirectCommandBufferSupportState::Disabled
+        });
+        let base = if for_icb { spec.base_icb_key } else { spec.base_primary_key };
+        let key = mix_tbuf_cache_key(base, spec.has_read, spec.has_write, eff_r, eff_w);
+        let new_pso = pso_cache()?
+            .render_pipeline(Some(key), &desc)
+            .map_err(|e| format!("render pipeline (tbuf respec, icb={for_icb}): {e}"))?;
+        if for_icb {
+            let first_icb = !spec.has_icb_override.load(Ordering::Acquire);
+            let prev = spec.override_icb_pso.write().unwrap().replace(new_pso.clone());
+            if let Some(old) = prev {
+                spec.retired.lock().unwrap().push(old);
+            }
+            spec.icb_spec_read.store(eff_r, Ordering::Release);
+            spec.icb_spec_write.store(eff_w, Ordering::Release);
+            spec.has_icb_override.store(true, Ordering::Release);
+            if first_icb {
+                crate::metal::pso_manifest::note_graphics_icb(spec.base_icb_key);
+            }
+        } else {
+            let prev = spec.override_pso.write().unwrap().replace(new_pso.clone());
+            if let Some(old) = prev {
+                spec.retired.lock().unwrap().push(old);
+            }
+            spec.spec_read.store(eff_r, Ordering::Release);
+            spec.spec_write.store(eff_w, Ordering::Release);
+            spec.has_override.store(true, Ordering::Release);
+        }
+        Ok(PsoRef::Owned(new_pso))
     }
 
     /// Returns an ICB-capable `MTLRenderPipelineState` (`supportIndirectCommandBuffers == Enabled`),
     /// compiling and caching it on first demand when `AW2_GFX_LAZY_ICB=1` is active.
     pub fn icb_pso(&self) -> Result<&MtlRenderPipeline, String> {
+        if let Some(ref spec) = self.tbuf_spec {
+            if !spec.lazy_icb {
+                return Ok(&self.pso);
+            }
+            return self
+                .icb_pso
+                .get_or_init(|| {
+                    let desc = spec.compile_mu.lock().unwrap();
+                    let (r, w) = crate::metal::views::active_sw_typed_masks();
+                    let eff_r = if spec.has_read { r } else { 0 };
+                    let eff_w = if spec.has_write { w } else { 0 };
+                    desc.setSupportIndirectCommandBuffers(
+                        MTL4IndirectCommandBufferSupportState::Enabled,
+                    );
+                    let key = mix_tbuf_cache_key(
+                        spec.base_icb_key,
+                        spec.has_read,
+                        spec.has_write,
+                        eff_r,
+                        eff_w,
+                    );
+                    let pso = pso_cache()?
+                        .render_pipeline(Some(key), &desc)
+                        .map_err(|e| format!("render pipeline (icb): {e}"))?;
+                    crate::metal::pso_manifest::note_graphics_icb(spec.base_icb_key);
+                    Ok(pso)
+                })
+                .as_deref()
+                .map_err(Clone::clone);
+        }
         let Some((desc, icb_key)) = &self.icb_desc else {
             return Ok(&self.pso);
         };
@@ -1493,6 +1744,26 @@ impl GraphicsPipeline {
     /// Prewarms the ICB-capable `MTLRenderPipelineState` variant directly into `cache`
     /// during cold-device shader prewarming so `icb_pso()` never compiles on demand mid-gameplay.
     pub(crate) fn prewarm_icb_in_cache(&self, cache: &PipelineCache) -> Result<(), String> {
+        if let Some(ref spec) = self.tbuf_spec {
+            if !spec.lazy_icb {
+                return Ok(());
+            }
+            let desc = spec.compile_mu.lock().unwrap();
+            let eff_r = spec.spec_read.load(Ordering::Acquire);
+            let eff_w = spec.spec_write.load(Ordering::Acquire);
+            desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Enabled);
+            let key = mix_tbuf_cache_key(
+                spec.base_icb_key,
+                spec.has_read,
+                spec.has_write,
+                eff_r,
+                eff_w,
+            );
+            return cache
+                .render_pipeline(Some(key), &desc)
+                .map(|_| ())
+                .map_err(|e| format!("render pipeline (icb prewarm): {e}"));
+        }
         let Some((desc, icb_key)) = &self.icb_desc else {
             return Ok(());
         };
@@ -1623,6 +1894,7 @@ impl GraphicsPipeline {
             tess_emu: None,
             icb_desc: None,
             icb_pso: OnceLock::new(),
+            tbuf_spec: None,
         })
     }
 }

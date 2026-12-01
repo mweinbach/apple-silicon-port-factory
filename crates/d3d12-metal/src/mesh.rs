@@ -20,8 +20,8 @@
 //! * The payload is capped at 16 KB on both APIs.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dxil_metal::root_signature::RootSignature;
 use dxil_metal::{CompileOptions, CompiledShader, ShaderStage, StageInfo};
@@ -32,7 +32,10 @@ use objc2_metal::*;
 
 use crate::metal::indirect::{KernelPatch, MAX_PATCHES};
 use crate::metal::indirect_icb::{MtlComputePso, MtlIcb};
-use crate::metal::pipeline::{compile, depth_stencil_state, library, pso_cache, shader_function_descriptor, MtlDepthStencil, MtlRenderPipeline};
+use crate::metal::pipeline::{
+    compile, depth_stencil_state, library, mix_tbuf_cache_key, pso_cache,
+    shader_function_descriptor_with_tbuf, MtlDepthStencil, MtlLibrary, MtlRenderPipeline, PsoRef,
+};
 use crate::state::{BlendDesc, BlendState, DepthStencilState, RasterState};
 
 /// `PORT_MESH_SHADERS` (legacy alias `AW2_MESH_SHADERS`, default **on**; `=0` disables):
@@ -79,11 +82,38 @@ struct SendMeshIcbDesc(Retained<MTL4MeshRenderPipelineDescriptor>);
 unsafe impl Send for SendMeshIcbDesc {}
 unsafe impl Sync for SendMeshIcbDesc {}
 
+struct MeshTbufSpec {
+    has_read: bool,
+    has_write: bool,
+    as_has_fc: bool,
+    ms_has_fc: bool,
+    ps_has_fc: bool,
+    base_primary_key: u128,
+    base_icb_key: u128,
+    spec_read: AtomicU64,
+    spec_write: AtomicU64,
+    icb_spec_read: AtomicU64,
+    icb_spec_write: AtomicU64,
+    has_override: AtomicBool,
+    has_icb_override: AtomicBool,
+    alib: Option<Retained<MtlLibrary>>,
+    mlib: Retained<MtlLibrary>,
+    plib: Option<Retained<MtlLibrary>>,
+    primary_mu: Mutex<Retained<MTL4MeshRenderPipelineDescriptor>>,
+    icb_mu: Mutex<Retained<MTL4MeshRenderPipelineDescriptor>>,
+    override_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
+    override_icb_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
+    retired: Mutex<Vec<Retained<MtlRenderPipeline>>>,
+}
+unsafe impl Send for MeshTbufSpec {}
+unsafe impl Sync for MeshTbufSpec {}
+
 pub struct MeshPipeline {
     pub pso: Retained<MtlRenderPipeline>,
     /// Retained descriptor + archive key for lazy ICB-capable compilation ([`Self::icb_pso`]).
     icb_desc: Option<(SendMeshIcbDesc, u128)>,
     icb_pso: OnceLock<Result<Retained<MtlRenderPipeline>, String>>,
+    tbuf_spec: Option<Arc<MeshTbufSpec>>,
     pub rs: Arc<RootSignature>,
     pub raster: RasterState,
     pub blend: BlendState,
@@ -223,14 +253,32 @@ impl MeshPipeline {
             return Err(format!("empty threadgroup (AS {object_threads:?}, MS {mesh_threads:?})"));
         }
 
-        let obj_fn = match &amplification {
-            Some(a) => Some(shader_function_descriptor(&*library(a)?, a)),
-            None => None,
+        let alib = amplification.as_ref().map(|a| library(a)).transpose()?;
+        let mlib = library(&mesh)?;
+        let plib = pixel.as_ref().map(|p| library(p)).transpose()?;
+        let (as_r, as_w) = amplification
+            .as_ref()
+            .map_or((false, false), |a| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&a.reflection));
+        let (ms_r, ms_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&mesh.reflection);
+        let (ps_r, ps_w) = pixel
+            .as_ref()
+            .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
+        let has_tbuf_r = as_r || ms_r || ps_r;
+        let has_tbuf_w = as_w || ms_w || ps_w;
+        let (init_r, init_w) = if has_tbuf_r || has_tbuf_w {
+            let (r, w) = crate::metal::views::active_sw_typed_masks();
+            (if has_tbuf_r { r } else { 0 }, if has_tbuf_w { w } else { 0 })
+        } else {
+            (0, 0)
         };
-        let mesh_fn = shader_function_descriptor(&*library(&mesh)?, &mesh);
-        let frag_fn = match &pixel {
-            Some(p) => Some(shader_function_descriptor(&*library(p)?, p)),
-            None => None,
+        let obj_fn = match (&amplification, &alib) {
+            (Some(a), Some(l)) => Some(shader_function_descriptor_with_tbuf(l, a, (init_r, init_w))),
+            _ => None,
+        };
+        let mesh_fn = shader_function_descriptor_with_tbuf(&mlib, &mesh, (init_r, init_w));
+        let frag_fn = match (&pixel, &plib) {
+            (Some(p), Some(l)) => Some(shader_function_descriptor_with_tbuf(l, p, (init_r, init_w))),
+            _ => None,
         };
         let build_desc = |icb_support: bool| -> Retained<MTL4MeshRenderPipelineDescriptor> {
             let desc = MTL4MeshRenderPipelineDescriptor::new();
@@ -305,8 +353,42 @@ impl MeshPipeline {
         }
 
         let desc = build_desc(false);
-        let icb_desc = Some((SendMeshIcbDesc(build_desc(true)), pso_key ^ MESH_ICB_PSO_KEY_SALT));
-        let pso = cache.render_pipeline(Some(pso_key), &desc).map_err(|e| format!("mesh render pipeline: {e}"))?;
+        let icb_base_key = pso_key ^ MESH_ICB_PSO_KEY_SALT;
+        let primary_key =
+            mix_tbuf_cache_key(pso_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
+        let pso = cache
+            .render_pipeline(Some(primary_key), &desc)
+            .map_err(|e| format!("mesh render pipeline: {e}"))?;
+        let (icb_desc, tbuf_spec) = if has_tbuf_r || has_tbuf_w {
+            (
+                None,
+                Some(Arc::new(MeshTbufSpec {
+                    has_read: has_tbuf_r,
+                    has_write: has_tbuf_w,
+                    as_has_fc: as_r || as_w,
+                    ms_has_fc: ms_r || ms_w,
+                    ps_has_fc: ps_r || ps_w,
+                    base_primary_key: pso_key,
+                    base_icb_key: icb_base_key,
+                    spec_read: AtomicU64::new(init_r),
+                    spec_write: AtomicU64::new(init_w),
+                    icb_spec_read: AtomicU64::new(0),
+                    icb_spec_write: AtomicU64::new(0),
+                    has_override: AtomicBool::new(false),
+                    has_icb_override: AtomicBool::new(false),
+                    alib,
+                    mlib,
+                    plib,
+                    primary_mu: Mutex::new(desc),
+                    icb_mu: Mutex::new(build_desc(true)),
+                    override_pso: RwLock::new(None),
+                    override_icb_pso: RwLock::new(None),
+                    retired: Mutex::new(Vec::new()),
+                })),
+            )
+        } else {
+            (Some((SendMeshIcbDesc(build_desc(true)), icb_base_key)), None)
+        };
         let ms_sum = crate::metal::pipeline::ShaderStageSummary::new(d.mesh, &mesh, &rs);
         let as_sum = amplification
             .as_ref()
@@ -422,6 +504,7 @@ impl MeshPipeline {
             pso,
             icb_desc,
             icb_pso: OnceLock::new(),
+            tbuf_spec,
             rs,
             raster: d.raster,
             blend,
@@ -439,9 +522,166 @@ impl MeshPipeline {
         })
     }
 
+    /// Returns `true` if a new software typed-buffer format or swizzle was created after this
+    /// mesh pipeline's last primary specialization.
+    #[inline(always)]
+    pub fn needs_tbuf_respec(&self) -> bool {
+        let Some(ref spec) = self.tbuf_spec else {
+            return false;
+        };
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        (spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0)
+            || (spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0)
+    }
+
+    /// Returns the up-to-date primary mesh `MTLRenderPipelineState`, lazily re-specializing only
+    /// when new software typed-buffer formats appear after PSO creation.
+    #[inline(always)]
+    pub fn active_pso(&self) -> Result<PsoRef<'_, MtlRenderPipeline>, String> {
+        let Some(ref spec) = self.tbuf_spec else {
+            return Ok(PsoRef::Borrowed(&self.pso));
+        };
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
+        let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
+        if !need_r && !need_w {
+            if !spec.has_override.load(Ordering::Acquire) {
+                return Ok(PsoRef::Borrowed(&self.pso));
+            }
+            if let Some(ref ov) = *spec.override_pso.read().unwrap() {
+                return Ok(PsoRef::Owned(ov.clone()));
+            }
+            return Ok(PsoRef::Borrowed(&self.pso));
+        }
+        self.respecialize_tbuf(spec, false)
+    }
+
+    /// Returns an up-to-date ICB-capable mesh `MTLRenderPipelineState`.
+    #[inline(always)]
+    pub fn active_icb_pso(&self) -> Result<PsoRef<'_, MtlRenderPipeline>, String> {
+        let Some(ref spec) = self.tbuf_spec else {
+            return self.icb_pso().map(PsoRef::Borrowed);
+        };
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        let compiled = spec.has_icb_override.load(Ordering::Acquire);
+        let need_r = spec.has_read && (cur_r & !spec.icb_spec_read.load(Ordering::Acquire)) != 0;
+        let need_w = spec.has_write && (cur_w & !spec.icb_spec_write.load(Ordering::Acquire)) != 0;
+        if compiled && !need_r && !need_w {
+            if let Some(ref ov) = *spec.override_icb_pso.read().unwrap() {
+                return Ok(PsoRef::Owned(ov.clone()));
+            }
+        }
+        self.respecialize_tbuf(spec, true)
+    }
+
+    #[cold]
+    fn respecialize_tbuf(
+        &self,
+        spec: &MeshTbufSpec,
+        for_icb: bool,
+    ) -> Result<PsoRef<'_, MtlRenderPipeline>, String> {
+        let desc = if for_icb {
+            spec.icb_mu.lock().unwrap()
+        } else {
+            spec.primary_mu.lock().unwrap()
+        };
+        let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+        let eff_r = if spec.has_read { cur_r } else { 0 };
+        let eff_w = if spec.has_write { cur_w } else { 0 };
+        if for_icb {
+            let compiled = spec.has_icb_override.load(Ordering::Acquire);
+            let need_r = spec.has_read && (cur_r & !spec.icb_spec_read.load(Ordering::Acquire)) != 0;
+            let need_w = spec.has_write && (cur_w & !spec.icb_spec_write.load(Ordering::Acquire)) != 0;
+            if compiled && !need_r && !need_w {
+                if let Some(ref ov) = *spec.override_icb_pso.read().unwrap() {
+                    return Ok(PsoRef::Owned(ov.clone()));
+                }
+            }
+        } else {
+            let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
+            let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
+            if !need_r && !need_w {
+                if let Some(ref ov) = *spec.override_pso.read().unwrap() {
+                    return Ok(PsoRef::Owned(ov.clone()));
+                }
+                return Ok(PsoRef::Borrowed(&self.pso));
+            }
+        }
+        if spec.as_has_fc {
+            if let (Some(a), Some(l)) = (&self.amplification, &spec.alib) {
+                desc.setObjectFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+                    l,
+                    a,
+                    (eff_r, eff_w),
+                )));
+            }
+        }
+        if spec.ms_has_fc {
+            desc.setMeshFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+                &spec.mlib,
+                &self.mesh,
+                (eff_r, eff_w),
+            )));
+        }
+        if spec.ps_has_fc {
+            if let (Some(p), Some(l)) = (&self.pixel, &spec.plib) {
+                desc.setFragmentFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
+                    l,
+                    p,
+                    (eff_r, eff_w),
+                )));
+            }
+        }
+        let base = if for_icb { spec.base_icb_key } else { spec.base_primary_key };
+        let key = mix_tbuf_cache_key(base, spec.has_read, spec.has_write, eff_r, eff_w);
+        let new_pso = pso_cache()?
+            .render_pipeline(Some(key), &desc)
+            .map_err(|e| format!("mesh render pipeline (tbuf respec, icb={for_icb}): {e}"))?;
+        if for_icb {
+            let prev = spec.override_icb_pso.write().unwrap().replace(new_pso.clone());
+            if let Some(old) = prev {
+                spec.retired.lock().unwrap().push(old);
+            }
+            spec.icb_spec_read.store(eff_r, Ordering::Release);
+            spec.icb_spec_write.store(eff_w, Ordering::Release);
+            spec.has_icb_override.store(true, Ordering::Release);
+        } else {
+            let prev = spec.override_pso.write().unwrap().replace(new_pso.clone());
+            if let Some(old) = prev {
+                spec.retired.lock().unwrap().push(old);
+            }
+            spec.spec_read.store(eff_r, Ordering::Release);
+            spec.spec_write.store(eff_w, Ordering::Release);
+            spec.has_override.store(true, Ordering::Release);
+        }
+        Ok(PsoRef::Owned(new_pso))
+    }
+
     /// Lazily compile and return the `MTL4IndirectCommandBufferSupportState::Enabled`
     /// variant of this mesh pipeline for GPU-encoded `ExecuteIndirect(DispatchMesh)` ICBs.
     pub fn icb_pso(&self) -> Result<&MtlRenderPipeline, String> {
+        if let Some(ref spec) = self.tbuf_spec {
+            return self
+                .icb_pso
+                .get_or_init(|| {
+                    let desc = spec.icb_mu.lock().unwrap();
+                    let (r, w) = crate::metal::views::active_sw_typed_masks();
+                    let eff_r = if spec.has_read { r } else { 0 };
+                    let eff_w = if spec.has_write { w } else { 0 };
+                    let key = mix_tbuf_cache_key(
+                        spec.base_icb_key,
+                        spec.has_read,
+                        spec.has_write,
+                        eff_r,
+                        eff_w,
+                    );
+                    pso_cache()?
+                        .render_pipeline(Some(key), &desc)
+                        .map_err(|e| format!("mesh ICB render pipeline: {e}"))
+                })
+                .as_deref()
+                .map_err(|e| e.clone());
+        }
         let res = self.icb_pso.get_or_init(|| {
             let (desc, key) = self
                 .icb_desc

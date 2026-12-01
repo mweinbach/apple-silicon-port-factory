@@ -306,6 +306,47 @@ pub fn apply_immutable_pipeline_options(desc: &MTL4PipelineDescriptor) {
     desc.setOptions(Some(&opts));
 }
 
+/// Zero-overhead pipeline state reference: borrows `&self.pso` on the common steady-state path
+/// and holds a cloned `Retained<T>` only after a pipeline has been lazily re-specialized for a
+/// newly created software typed-buffer format.
+pub enum PsoRef<'a, T: ?Sized + objc2::Message> {
+    Borrowed(&'a T),
+    Owned(Retained<T>),
+}
+
+impl<T: ?Sized + objc2::Message> std::ops::Deref for PsoRef<'_, T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        match self {
+            Self::Borrowed(r) => r,
+            Self::Owned(r) => r,
+        }
+    }
+}
+
+/// Folds the specialized `air_tbuf` function-constant masks into a `PipelineCache` key so
+/// distinct `(read_mask, write_mask)` specializations never alias in the `MTL4Archive`.
+#[inline]
+pub(crate) fn mix_tbuf_cache_key(
+    base_key: u128,
+    has_read: bool,
+    has_write: bool,
+    read_mask: u64,
+    write_mask: u64,
+) -> u128 {
+    if !has_read && !has_write {
+        return base_key;
+    }
+    let mut k = dxil_metal::hash::KeyHasher::new("d3d12-metal tbuf fc spec v1");
+    k.u128(base_key)
+        .u32(has_read as u32)
+        .u32(has_write as u32)
+        .u64(if has_read { read_mask } else { 0 })
+        .u64(if has_write { write_mask } else { 0 });
+    k.finish()
+}
+
 pub fn function_descriptor(
     lib: &MtlLibrary,
     name: &str,
@@ -317,13 +358,15 @@ pub fn function_descriptor(
 }
 
 /// Builds a `MTL4FunctionDescriptor` for `name` in `lib` with explicit function constant
-/// overrides (`(name, MTLDataType, raw_bytes)`) plus zero-initialized defaults for any
-/// remaining reflected function constants on `shader`.
-fn specialized_function_descriptor(
+/// overrides (`(name, MTLDataType, raw_bytes)`), `air_tbuf` software typed-buffer specialization
+/// masks `(read_mask, write_mask)`, plus zero-initialized defaults for any remaining reflected
+/// function constants on `shader`.
+fn specialized_function_descriptor_with_tbuf(
     lib: &MtlLibrary,
     name: &str,
     shader: &CompiledShader,
     overrides: &[(&str, MTLDataType, &[u8])],
+    tbuf_masks: (u64, u64),
 ) -> Retained<MTL4FunctionDescriptor> {
     let base = function_descriptor(lib, name);
     if overrides.is_empty()
@@ -335,8 +378,33 @@ fn specialized_function_descriptor(
     let vals = MTLFunctionConstantValues::new();
     let zero = [0u8; 64];
     let zero_ptr = std::ptr::NonNull::new(zero.as_ptr() as *mut std::ffi::c_void).unwrap();
+    let (read_mask, write_mask) = tbuf_masks;
     for fc in &shader.reflection.function_constants {
         if overrides.iter().any(|(n, _, _)| *n == fc.name) {
+            continue;
+        }
+        if fc.name == dxil_metal::air_tbuf::TBUF_READ_MASK_FC_NAME {
+            let ptr =
+                std::ptr::NonNull::new(&read_mask as *const u64 as *mut std::ffi::c_void).unwrap();
+            unsafe {
+                vals.setConstantValue_type_withName(
+                    ptr,
+                    MTLDataType::ULong,
+                    &NSString::from_str(&fc.name),
+                );
+            }
+            continue;
+        }
+        if fc.name == dxil_metal::air_tbuf::TBUF_WRITE_MASK_FC_NAME {
+            let ptr =
+                std::ptr::NonNull::new(&write_mask as *const u64 as *mut std::ffi::c_void).unwrap();
+            unsafe {
+                vals.setConstantValue_type_withName(
+                    ptr,
+                    MTLDataType::ULong,
+                    &NSString::from_str(&fc.name),
+                );
+            }
             continue;
         }
         unsafe {
@@ -359,14 +427,41 @@ fn specialized_function_descriptor(
     Retained::into_super(spec)
 }
 
+fn specialized_function_descriptor(
+    lib: &MtlLibrary,
+    name: &str,
+    shader: &CompiledShader,
+    overrides: &[(&str, MTLDataType, &[u8])],
+) -> Retained<MTL4FunctionDescriptor> {
+    specialized_function_descriptor_with_tbuf(lib, name, shader, overrides, (u64::MAX, u64::MAX))
+}
+
 /// Builds a `MTL4FunctionDescriptor` for `shader`, wrapping in a
-/// `MTL4SpecializedFunctionDescriptor` with zero-initialized `MTLFunctionConstantValues`
-/// whenever the converter emitted Metal function constants (`needs_function_constants`).
+/// `MTL4SpecializedFunctionDescriptor` whenever the converter or `air_tbuf` emitted Metal
+/// function constants. Defaults any `air_tbuf` format masks to `(u64::MAX, u64::MAX)` so callers
+/// without lazy re-specialization (e.g. raytracing, tessellation, tests) remain exact for all
+/// 47 software typed-buffer formats.
 pub fn shader_function_descriptor(
     lib: &MtlLibrary,
     shader: &CompiledShader,
 ) -> Retained<MTL4FunctionDescriptor> {
-    specialized_function_descriptor(lib, &shader.function_name, shader, &[])
+    specialized_function_descriptor_with_tbuf(
+        lib,
+        &shader.function_name,
+        shader,
+        &[],
+        (u64::MAX, u64::MAX),
+    )
+}
+
+/// Like [`shader_function_descriptor`], specializing any `air_tbuf` software typed-buffer
+/// function constants to `(read_mask, write_mask)`.
+pub(crate) fn shader_function_descriptor_with_tbuf(
+    lib: &MtlLibrary,
+    shader: &CompiledShader,
+    tbuf_masks: (u64, u64),
+) -> Retained<MTL4FunctionDescriptor> {
+    specialized_function_descriptor_with_tbuf(lib, &shader.function_name, shader, &[], tbuf_masks)
 }
 
 /// Convert one stage of the game's DXIL against `rs`.

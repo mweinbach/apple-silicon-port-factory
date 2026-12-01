@@ -805,6 +805,7 @@ fn g45_stage_b_gfx_desc_table_exact_resolves_per_resource_vs_ps_ia_binds_and_gua
     .unwrap();
     // Model a graphics PSO whose PS reads root CBV `param 0` + descriptor-table SRV `TableEntry(1, 0)` (`READS_TEX`):
     let pso = Arc::new(GraphicsPipeline {
+        tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
@@ -3320,6 +3321,7 @@ fn layered_msl_pipeline(additive: bool, num_rtvs: usize) -> Arc<GraphicsPipeline
         .newDepthStencilStateWithDescriptor(&MTLDepthStencilDescriptor::new())
         .unwrap();
     Arc::new(GraphicsPipeline {
+        tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         pso: mtl_pso,
         rs,

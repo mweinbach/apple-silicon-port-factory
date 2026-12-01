@@ -864,6 +864,7 @@ fn ib_tight_skips_disjoint_barriers_and_orders_true_raw_war_waw_and_blit_on_gpu(
     assert!(!l.ib.ib_obl_tight.is_empty(), "compute_clear_batch must record per-resource Dispatch obligation");
 
     let pso_unbounded_srv = Arc::new(ComputePipeline {
+        tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_bounded.pso.clone(),
         rs: pso_bounded.rs.clone(),
@@ -953,6 +954,7 @@ fn rp_keep_write_and_smart_uav0_keep_pass_and_preserve_war_and_uav_splits_on_gpu
     let pso_no_uav = Arc::new(GraphicsPipeline::new(rs_empty.clone(), &gdesc, "g30_vs_depth").unwrap());
     assert!(!pso_no_uav.writes_uav);
     let pso_writes_uav = Arc::new(GraphicsPipeline {
+        tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_no_uav.pso.clone(),
         rs: pso_no_uav.rs.clone(),
@@ -1441,6 +1443,7 @@ fn ib_exact_obl_skips_false_uav_and_vb_barriers_for_bindless_srv_while_ordering_
     // Model `skinning:transformCS`: exact `uav_slots` (`u0`), exact `bounded_read_slots` (`t0`),
     // `read_slots = None` due to an unbounded Buffer SRV table (`unbounded_srv_classes = READS_BUF`).
     let pso_skinning_like = Arc::new(ComputePipeline {
+        tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_base.pso,
         rs: pso_base.rs,
@@ -2201,6 +2204,7 @@ fn barrier_tight_v2_eliminates_false_frag_to_vtx_on_kept_writes_and_generic_read
     .unwrap();
     let cs_base = ComputePipeline::new(cs_rs.clone(), &cs_dxil, "g32_v2_cs").unwrap();
     let cs_pso = Arc::new(ComputePipeline {
+        tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         pso: cs_base.pso,
         rs: cs_base.rs,
@@ -2637,6 +2641,7 @@ fn uav0_clear_overlap_narrows_post_clear_dispatch_wait_and_coalesces_layered_and
     )
     .unwrap();
     let pso_writes_uav = Arc::new(GraphicsPipeline {
+        tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),

@@ -28,9 +28,154 @@ use std::collections::{HashMap, HashSet};
 
 use crate::bitcode::{
     read_abbrev_record, read_define_abbrev, Abbrev, Bits, Op, BLOCKINFO, CONSTANTS_BLOCK,
-    FUNCTION_BLOCK, MODULE_BLOCK, TYPE_BLOCK_NEW, VALUE_SYMTAB_BLOCK, W,
+    FUNCTION_BLOCK, METADATA_BLOCK, MODULE_BLOCK, TYPE_BLOCK_NEW, VALUE_SYMTAB_BLOCK, W,
 };
+use crate::reflection::{FunctionConstant, ShaderReflection};
 use crate::runtime::{SwTypedFormat, DEFAULT_SWIZZLE, SWIZZLE_OFFSET, SW_FORMAT_OFFSET};
+
+// ---------------------------------------------------------------------------
+// Metal Function Constant specialization interface
+// ---------------------------------------------------------------------------
+
+/// Metal function constant name (`ulong`, `MTLDataType::ULong = 85`) carrying the bitmask of
+/// software typed-buffer formats active for reads, `get_width`, and `fence`.
+///
+/// - Bits `1..=47`: `1u64 << (SwTypedFormat as u32)` for each software typed-buffer format that
+///   has been created as an SRV or UAV.
+/// - Bit `0` ([`TBUF_SWIZZLE_BIT`]): `1` if any software typed-buffer SRV uses a non-identity
+///   `Shader4ComponentMapping`.
+///
+/// When not supplied in `MTLFunctionConstantValues`, `@air.is_function_constant_defined`
+/// evaluates to `false` and the shader defaults to `u64::MAX` (all 47 formats + swizzle).
+pub const TBUF_READ_MASK_FC_NAME: &str = "__port_tbuf_read_mask";
+
+/// Metal function constant name (`ulong`, `MTLDataType::ULong = 85`) carrying the bitmask of
+/// software typed-buffer formats active for UAV writes and atomics (`bits 1..=47`).
+pub const TBUF_WRITE_MASK_FC_NAME: &str = "__port_tbuf_write_mask";
+
+/// Bit 0 of [`TBUF_READ_MASK_FC_NAME`]: enables non-identity 12-bit `Shader4ComponentMapping`
+/// swizzle in slow software typed-buffer read helpers.
+pub const TBUF_SWIZZLE_BIT: u64 = 1u64 << 0;
+
+/// Raw `MTLDataType::ULong` (`0x55 = 85`) encoded in `MTLB` `PUBLIC_METADATA` `CNST` entries
+/// and [`FunctionConstant::ty`].
+pub const TBUF_MTL_ULONG_TYPE: u32 = 85;
+
+const TBUF_DEFAULT_READ_FC_INDEX: u16 = 65000;
+const TBUF_DEFAULT_WRITE_FC_INDEX: u16 = 65001;
+
+/// Returns the function-constant bit position for software format `fmt` (bits `1..=47`).
+#[inline]
+pub const fn tbuf_format_bit(fmt: SwTypedFormat) -> u64 {
+    1u64 << (fmt as u32)
+}
+
+/// Bitmask covering all 47 `SwTypedFormat` discriminants (`bits 1..=47`).
+pub const ALL_SW_FORMATS_MASK: u64 = ((1u64 << 48) - 1) & !1u64;
+
+const ALL_READ_INT_MASK: u64 = tbuf_format_bit(SwTypedFormat::R32Uint)
+    | tbuf_format_bit(SwTypedFormat::R32G32Uint)
+    | tbuf_format_bit(SwTypedFormat::R32G32B32Uint)
+    | tbuf_format_bit(SwTypedFormat::R32G32B32A32Uint)
+    | tbuf_format_bit(SwTypedFormat::R32Sint)
+    | tbuf_format_bit(SwTypedFormat::R32G32Sint)
+    | tbuf_format_bit(SwTypedFormat::R32G32B32Sint)
+    | tbuf_format_bit(SwTypedFormat::R32G32B32A32Sint)
+    | tbuf_format_bit(SwTypedFormat::R16Uint)
+    | tbuf_format_bit(SwTypedFormat::R16G16Uint)
+    | tbuf_format_bit(SwTypedFormat::R16G16B16A16Uint)
+    | tbuf_format_bit(SwTypedFormat::R16Sint)
+    | tbuf_format_bit(SwTypedFormat::R16G16Sint)
+    | tbuf_format_bit(SwTypedFormat::R16G16B16A16Sint)
+    | tbuf_format_bit(SwTypedFormat::R8Uint)
+    | tbuf_format_bit(SwTypedFormat::R8G8Uint)
+    | tbuf_format_bit(SwTypedFormat::R8G8B8A8Uint)
+    | tbuf_format_bit(SwTypedFormat::R8Sint)
+    | tbuf_format_bit(SwTypedFormat::R8G8Sint)
+    | tbuf_format_bit(SwTypedFormat::R8G8B8A8Sint)
+    | tbuf_format_bit(SwTypedFormat::R10G10B10A2Uint);
+
+const ALL_READ_F32_MASK: u64 = tbuf_format_bit(SwTypedFormat::R32Float)
+    | tbuf_format_bit(SwTypedFormat::R32G32Float)
+    | tbuf_format_bit(SwTypedFormat::R32G32B32Float)
+    | tbuf_format_bit(SwTypedFormat::R32G32B32A32Float)
+    | tbuf_format_bit(SwTypedFormat::R16Float)
+    | tbuf_format_bit(SwTypedFormat::R16G16Float)
+    | tbuf_format_bit(SwTypedFormat::R16G16B16A16Float)
+    | tbuf_format_bit(SwTypedFormat::R8Unorm)
+    | tbuf_format_bit(SwTypedFormat::R8G8Unorm)
+    | tbuf_format_bit(SwTypedFormat::R8G8B8A8Unorm)
+    | tbuf_format_bit(SwTypedFormat::B8G8R8A8Unorm)
+    | tbuf_format_bit(SwTypedFormat::B8G8R8X8Unorm)
+    | tbuf_format_bit(SwTypedFormat::A8Unorm)
+    | tbuf_format_bit(SwTypedFormat::R8G8B8A8UnormSrgb)
+    | tbuf_format_bit(SwTypedFormat::B8G8R8A8UnormSrgb)
+    | tbuf_format_bit(SwTypedFormat::R8Snorm)
+    | tbuf_format_bit(SwTypedFormat::R8G8Snorm)
+    | tbuf_format_bit(SwTypedFormat::R8G8B8A8Snorm)
+    | tbuf_format_bit(SwTypedFormat::R16Unorm)
+    | tbuf_format_bit(SwTypedFormat::R16G16Unorm)
+    | tbuf_format_bit(SwTypedFormat::R16G16B16A16Unorm)
+    | tbuf_format_bit(SwTypedFormat::R16Snorm)
+    | tbuf_format_bit(SwTypedFormat::R16G16Snorm)
+    | tbuf_format_bit(SwTypedFormat::R16G16B16A16Snorm)
+    | tbuf_format_bit(SwTypedFormat::R10G10B10A2Unorm)
+    | tbuf_format_bit(SwTypedFormat::R11G11B10Float);
+
+const ALL_WRITE_INT_MASK: u64 = ALL_READ_INT_MASK;
+
+const ALL_WRITE_F32_MASK: u64 = ALL_READ_F32_MASK
+    & !tbuf_format_bit(SwTypedFormat::R8G8B8A8UnormSrgb)
+    & !tbuf_format_bit(SwTypedFormat::B8G8R8A8UnormSrgb);
+
+const ALL_ATOMIC_MASK: u64 =
+    tbuf_format_bit(SwTypedFormat::R32Uint) | tbuf_format_bit(SwTypedFormat::R32Sint);
+
+/// Returns `(has_read_mask_fc, has_write_mask_fc)` for a shader's reflection metadata.
+#[inline]
+pub fn shader_tbuf_fc_flags(refl: &ShaderReflection) -> (bool, bool) {
+    let mut has_read = false;
+    let mut has_write = false;
+    for fc in &refl.function_constants {
+        if fc.name == TBUF_READ_MASK_FC_NAME {
+            has_read = true;
+        } else if fc.name == TBUF_WRITE_MASK_FC_NAME {
+            has_write = true;
+        }
+    }
+    (has_read, has_write)
+}
+
+/// Output of [`rewrite_metallib_typed_buffers_info`].
+pub struct RewrittenMetallib {
+    pub metallib: Vec<u8>,
+    pub has_read_mask_fc: bool,
+    pub has_write_mask_fc: bool,
+}
+
+impl RewrittenMetallib {
+    /// Registers any injected typed-buffer specialization function constants on `refl`.
+    pub fn apply_reflection(&self, refl: &mut ShaderReflection) {
+        if self.has_read_mask_fc {
+            refl.needs_function_constants = true;
+            if !refl.function_constants.iter().any(|f| f.name == TBUF_READ_MASK_FC_NAME) {
+                refl.function_constants.push(FunctionConstant {
+                    name: TBUF_READ_MASK_FC_NAME.to_string(),
+                    ty: TBUF_MTL_ULONG_TYPE,
+                });
+            }
+        }
+        if self.has_write_mask_fc {
+            refl.needs_function_constants = true;
+            if !refl.function_constants.iter().any(|f| f.name == TBUF_WRITE_MASK_FC_NAME) {
+                refl.function_constants.push(FunctionConstant {
+                    name: TBUF_WRITE_MASK_FC_NAME.to_string(),
+                    ty: TBUF_MTL_ULONG_TYPE,
+                });
+            }
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // LLVM Bitcode v2 / AIR 2.9 block and record constants
@@ -48,6 +193,7 @@ const PARAMATTR_GRP_CODE_ENTRY: u64 = 3;
 const ATTR_ALWAYSINLINE: u64 = 2;
 const ATTR_NOINLINE: u64 = 14;
 const ATTR_NOUNWIND: u64 = 18;
+const ATTR_READNONE: u64 = 20;
 const ATTR_READONLY: u64 = 21;
 const ATTR_COLD: u64 = 36;
 const ATTR_WILLRETURN: u64 = 61;
@@ -55,12 +201,27 @@ const ATTR_WILLRETURN: u64 = 61;
 const BLOCKINFO_CODE_SETBID: u64 = 1;
 
 const MODULE_CODE_VERSION: u64 = 1;
+const MODULE_CODE_SECTIONNAME: u64 = 5;
 const MODULE_CODE_GLOBALVAR: u64 = 7;
 const MODULE_CODE_FUNCTION: u64 = 8;
 const MODULE_CODE_ALIAS_OLD: u64 = 9;
 const MODULE_CODE_VSTOFFSET: u64 = 13;
 const MODULE_CODE_ALIAS: u64 = 14;
 const MODULE_CODE_IFUNC: u64 = 17;
+
+const METADATA_STRING_OLD: u64 = 1;
+const METADATA_VALUE: u64 = 2;
+const METADATA_NODE: u64 = 3;
+const METADATA_NAME: u64 = 4;
+const METADATA_DISTINCT_NODE: u64 = 5;
+const METADATA_KIND: u64 = 6;
+const METADATA_LOCATION: u64 = 7;
+const METADATA_NAMED_NODE: u64 = 10;
+const METADATA_ATTACHMENT: u64 = 11;
+const METADATA_STRINGS: u64 = 35;
+const METADATA_GLOBAL_DECL_ATTACHMENT: u64 = 36;
+const METADATA_INDEX_OFFSET: u64 = 38;
+const METADATA_INDEX: u64 = 39;
 
 const TYPE_CODE_NUMENTRY: u64 = 1;
 const TYPE_CODE_VOID: u64 = 2;
@@ -172,6 +333,7 @@ const FCMP_OGE: u64 = 3;
 const FCMP_OLT: u64 = 4;
 const FCMP_OLE: u64 = 5;
 const ICMP_EQ: u64 = 32;
+const ICMP_NE: u64 = 33;
 const ICMP_UGT: u64 = 34;
 const ICMP_UGE: u64 = 35;
 const ICMP_ULT: u64 = 36;
@@ -270,17 +432,152 @@ struct MtlbFnEntry {
     hash_val_off: usize,
     offt_val_off: usize,
     mdsz_val_off: usize,
+    pub_rel_off: u64,
     bc_rel_off: u64,
     bc_len: u64,
 }
 
+/// Scans one `PUBLIC_METADATA` entry at `pub_sec[entry_off..]` to collect existing `CNST`
+/// function-constant indices and return the byte range `(entry_off, entry_end)` including `ENDT`.
+fn scan_pub_entry_fc_indices(
+    pub_sec: &[u8],
+    entry_off: usize,
+    used_indices: &mut HashSet<u16>,
+) -> Option<usize> {
+    if entry_off.checked_add(8)? > pub_sec.len() {
+        return None;
+    }
+    let mut p = entry_off + 4;
+    while p + 4 <= pub_sec.len() {
+        let tag = &pub_sec[p..p + 4];
+        if tag == b"ENDT" {
+            return Some(p + 4);
+        }
+        let sz = rd_u16(pub_sec, p + 4)? as usize;
+        let val_off = p + 6;
+        let val_end = val_off.checked_add(sz)?;
+        if val_end > pub_sec.len() {
+            return None;
+        }
+        if tag == b"CNST" && sz >= 2 {
+            let count = rd_u16(pub_sec, val_off)? as usize;
+            let mut cp = val_off + 2;
+            for _ in 0..count {
+                let nul = pub_sec[cp..val_end].iter().position(|&b| b == 0)?;
+                let after_name = cp + nul + 1;
+                // [u8 type][u16 index][u8 required]
+                if after_name + 4 > val_end {
+                    return None;
+                }
+                let idx = rd_u16(pub_sec, after_name + 1)?;
+                used_indices.insert(idx);
+                cp = after_name + 4;
+            }
+        }
+        p = val_end;
+    }
+    None
+}
+
+/// Appends optional `ulong` (`Required = 0`) function constants `(name, index)` to a single
+/// `PUBLIC_METADATA` entry starting at `pub_sec[entry_off..]`, preserving the original
+/// `DataSize` header convention (MSC includes the 4-byte `u32` size field; `metallib` CLI
+/// excludes it).
+fn append_pub_entry_fcs(
+    pub_sec: &[u8],
+    entry_off: usize,
+    extra_fcs: &[(&str, u16)],
+) -> Option<Vec<u8>> {
+    let mut dummy = HashSet::new();
+    let entry_end = scan_pub_entry_fc_indices(pub_sec, entry_off, &mut dummy)?;
+    let orig = &pub_sec[entry_off..entry_end];
+    if extra_fcs.is_empty() {
+        return Some(orig.to_vec());
+    }
+    let orig_ds = rd_u32(orig, 0)? as usize;
+    let orig_len = orig.len();
+    let includes_header = orig_ds == orig_len;
+
+    let mut encoded_extra = Vec::new();
+    for &(name, idx) in extra_fcs {
+        encoded_extra.extend_from_slice(name.as_bytes());
+        encoded_extra.push(0);
+        encoded_extra.push(TBUF_MTL_ULONG_TYPE as u8);
+        encoded_extra.extend_from_slice(&idx.to_le_bytes());
+        encoded_extra.push(0); // Required = No (`air.is_function_constant_defined`)
+    }
+
+    let mut out = Vec::with_capacity(orig_len + encoded_extra.len() + 16);
+    out.extend_from_slice(&0u32.to_le_bytes()); // DataSize placeholder
+
+    let mut p = 4usize;
+    let mut merged_cnst = false;
+    while p + 4 <= orig_len {
+        let tag = &orig[p..p + 4];
+        if tag == b"ENDT" {
+            if !merged_cnst {
+                let cnst_sz = 2usize.checked_add(encoded_extra.len())?;
+                let cnst_sz_u16 = u16::try_from(cnst_sz).ok()?;
+                let cnt_u16 = u16::try_from(extra_fcs.len()).ok()?;
+                out.extend_from_slice(b"CNST");
+                out.extend_from_slice(&cnst_sz_u16.to_le_bytes());
+                out.extend_from_slice(&cnt_u16.to_le_bytes());
+                out.extend_from_slice(&encoded_extra);
+            }
+            out.extend_from_slice(b"ENDT");
+            break;
+        }
+        let sz = rd_u16(orig, p + 4)? as usize;
+        let val_off = p + 6;
+        let val_end = val_off.checked_add(sz)?;
+        if tag == b"CNST" && sz >= 2 && !merged_cnst {
+            let old_cnt = rd_u16(orig, val_off)? as usize;
+            let new_cnt = u16::try_from(old_cnt.checked_add(extra_fcs.len())?).ok()?;
+            let new_sz = u16::try_from(sz.checked_add(encoded_extra.len())?).ok()?;
+            out.extend_from_slice(b"CNST");
+            out.extend_from_slice(&new_sz.to_le_bytes());
+            out.extend_from_slice(&new_cnt.to_le_bytes());
+            out.extend_from_slice(&orig[val_off + 2..val_end]);
+            out.extend_from_slice(&encoded_extra);
+            merged_cnst = true;
+        } else {
+            out.extend_from_slice(&orig[p..val_end]);
+        }
+        p = val_end;
+    }
+
+    let new_ds = if includes_header { out.len() } else { out.len().checked_sub(4)? };
+    out[0..4].copy_from_slice(&(new_ds as u32).to_le_bytes());
+    Some(out)
+}
+
+fn pick_unused_fc_index(used: &mut HashSet<u16>, preferred: u16) -> Option<u16> {
+    if used.insert(preferred) {
+        return Some(preferred);
+    }
+    for cand in (1u16..=65534).rev() {
+        if used.insert(cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
 /// Rewrites every AIR bitcode module inside an Apple `MTLB` `.metallib` container to add the
 /// software typed-buffer fallback path for oversized (`> 2^28` elements) and unsupported
-/// (`R32G32B32_*` on Apple7–9) typed buffer descriptors.
+/// (`R32G32B32_*` on Apple7–9) typed buffer descriptors, gated by optional Metal function
+/// constants (`__port_tbuf_read_mask` / `__port_tbuf_write_mask`) so the Metal compiler
+/// dead-code-eliminates inactive formats and swizzle paths per pipeline.
 ///
 /// Returns `None` if the metallib contains no `texture_buffer_1d` operations (or cannot be
 /// parsed cleanly), leaving the original bytes untouched.
 pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
+    rewrite_metallib_typed_buffers_info(metallib).map(|r| r.metallib)
+}
+
+/// Like [`rewrite_metallib_typed_buffers`], also returning which function constants were
+/// injected so [`ShaderReflection`] can record them.
+pub fn rewrite_metallib_typed_buffers_info(metallib: &[u8]) -> Option<RewrittenMetallib> {
     if metallib.len() < 88 || &metallib[0..4] != b"MTLB" {
         return None;
     }
@@ -291,9 +588,17 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
     let fsize = rd_u64(metallib, 16)? as usize;
     let fn_off = rd_u64(metallib, 24)? as usize;
     let pub_off = rd_u64(metallib, 40)? as usize;
+    let pub_sz = rd_u64(metallib, 48)? as usize;
+    let priv_off = rd_u64(metallib, 56)? as usize;
+    let priv_sz = rd_u64(metallib, 64)? as usize;
     let bc_off = rd_u64(metallib, 72)? as usize;
     let bc_sz = rd_u64(metallib, 80)? as usize;
-    if fsize > metallib.len() || bc_off.checked_add(bc_sz)? > fsize || fn_off + 4 > pub_off || pub_off > bc_off {
+    if fsize > metallib.len()
+        || fn_off + 4 > pub_off
+        || pub_off.checked_add(pub_sz)? > priv_off
+        || priv_off.checked_add(priv_sz)? > bc_off
+        || bc_off.checked_add(bc_sz)? > fsize
+    {
         return None;
     }
 
@@ -315,6 +620,7 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
         let mut hash_val_off = None;
         let mut offt_val_off = None;
         let mut mdsz_val_off = None;
+        let mut pub_rel_off = 0u64;
         let mut bc_rel_off = 0u64;
         let mut bc_len = 0u64;
         while p + 4 <= entry_end {
@@ -331,6 +637,7 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
                 hash_val_off = Some(val_off);
             } else if tag == b"OFFT" && sz == 24 {
                 offt_val_off = Some(val_off);
+                pub_rel_off = rd_u64(metallib, val_off)?;
                 bc_rel_off = rd_u64(metallib, val_off + 16)?;
             } else if tag == b"MDSZ" && sz == 8 {
                 mdsz_val_off = Some(val_off);
@@ -342,11 +649,22 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
             hash_val_off: hash_val_off?,
             offt_val_off: offt_val_off?,
             mdsz_val_off: mdsz_val_off?,
+            pub_rel_off,
             bc_rel_off,
             bc_len,
         });
         pos = entry_end;
     }
+
+    // Collect existing function-constant indices across all PUBLIC_METADATA entries so our
+    // injected indices never collide with converter-emitted constants.
+    let pub_sec = &metallib[pub_off..pub_off + pub_sz];
+    let mut used_fc_indices = HashSet::new();
+    for e in &entries {
+        scan_pub_entry_fc_indices(pub_sec, e.pub_rel_off as usize, &mut used_fc_indices)?;
+    }
+    let read_fc_idx = pick_unused_fc_index(&mut used_fc_indices, TBUF_DEFAULT_READ_FC_INDEX)?;
+    let write_fc_idx = pick_unused_fc_index(&mut used_fc_indices, TBUF_DEFAULT_WRITE_FC_INDEX)?;
 
     // Collect distinct bitcode slices (multiple functions in a library may share one module).
     let mut slices: Vec<(u64, u64)> = entries.iter().map(|e| (e.bc_rel_off, e.bc_len)).collect();
@@ -362,8 +680,10 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
     }
 
     let mut new_bc_section = Vec::with_capacity(bc_sz + 4096);
-    let mut slice_map: HashMap<(u64, u64), (u64, u64, [u8; 32])> = HashMap::new();
+    let mut slice_map: HashMap<(u64, u64), (u64, u64, [u8; 32], bool, bool)> = HashMap::new();
     let mut any_changed = false;
+    let mut any_read_fc = false;
+    let mut any_write_fc = false;
     let mut src_cursor = 0usize;
 
     for &(rel, len) in &slices {
@@ -374,17 +694,18 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
         }
         let orig_wrapped = &metallib[bc_off + rel_u..bc_off + rel_u + len_u];
         let new_rel = new_bc_section.len() as u64;
-        let rewritten_wrapped = rewrite_wrapped_air(orig_wrapped);
-        if let Some(rw) = rewritten_wrapped {
+        if let Some(rw) = rewrite_wrapped_air(orig_wrapped, read_fc_idx, write_fc_idx) {
             any_changed = true;
-            let h = sha256(&rw);
-            let nlen = rw.len() as u64;
-            new_bc_section.extend_from_slice(&rw);
-            slice_map.insert((rel, len), (new_rel, nlen, h));
+            any_read_fc |= rw.has_read_fc;
+            any_write_fc |= rw.has_write_fc;
+            let h = sha256(&rw.bytes);
+            let nlen = rw.bytes.len() as u64;
+            new_bc_section.extend_from_slice(&rw.bytes);
+            slice_map.insert((rel, len), (new_rel, nlen, h, rw.has_read_fc, rw.has_write_fc));
         } else {
             let h = sha256(orig_wrapped);
             new_bc_section.extend_from_slice(orig_wrapped);
-            slice_map.insert((rel, len), (new_rel, len, h));
+            slice_map.insert((rel, len), (new_rel, len, h, false, false));
         }
         src_cursor = rel_u + len_u;
     }
@@ -395,22 +716,59 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
         new_bc_section.extend_from_slice(&metallib[bc_off + src_cursor..bc_off + bc_sz]);
     }
 
-    let delta = new_bc_section.len() as i64 - bc_sz as i64;
-    let new_fsize = (fsize as i64 + delta) as usize;
+    // Rebuild PUBLIC_METADATA with injected optional function-constant declarations (`CNST`).
+    let mut new_pub_section = Vec::with_capacity(pub_sz + entries.len() * 64);
+    let mut pub_map: HashMap<(u64, bool, bool), u64> = HashMap::new();
+    let mut new_entry_pub_offs: Vec<u64> = Vec::with_capacity(entries.len());
+    for e in &entries {
+        let &(_, _, _, has_r, has_w) = slice_map.get(&(e.bc_rel_off, e.bc_len))?;
+        let key = (e.pub_rel_off, has_r, has_w);
+        let new_pub_rel = if let Some(&existing) = pub_map.get(&key) {
+            existing
+        } else {
+            let mut extra = Vec::with_capacity(2);
+            if has_r {
+                extra.push((TBUF_READ_MASK_FC_NAME, read_fc_idx));
+            }
+            if has_w {
+                extra.push((TBUF_WRITE_MASK_FC_NAME, write_fc_idx));
+            }
+            let updated = append_pub_entry_fcs(pub_sec, e.pub_rel_off as usize, &extra)?;
+            let off = new_pub_section.len() as u64;
+            new_pub_section.extend_from_slice(&updated);
+            pub_map.insert(key, off);
+            off
+        };
+        new_entry_pub_offs.push(new_pub_rel);
+    }
+
+    let pub_delta = new_pub_section.len() as i64 - pub_sz as i64;
+    let bc_delta = new_bc_section.len() as i64 - bc_sz as i64;
+    let total_delta = pub_delta + bc_delta;
+    let new_fsize = (fsize as i64 + total_delta) as usize;
+    let new_priv_off = (priv_off as i64 + pub_delta) as u64;
+    let new_bc_off = (bc_off as i64 + pub_delta) as u64;
+
     let mut out = Vec::with_capacity(new_fsize);
-    out.extend_from_slice(&metallib[..bc_off]);
+    out.extend_from_slice(&metallib[..pub_off]);
+    out.extend_from_slice(&new_pub_section);
+    out.extend_from_slice(&metallib[pub_off + pub_sz..bc_off]);
     out.extend_from_slice(&new_bc_section);
     out.extend_from_slice(&metallib[bc_off + bc_sz..fsize]);
 
-    // Update MTLB header `fsize` and `bc_sz`.
+    // Update MTLB header `fsize`, `pub_sz`, `priv_off`, `bc_off`, and `bc_sz`.
     out[16..24].copy_from_slice(&(new_fsize as u64).to_le_bytes());
+    out[48..56].copy_from_slice(&(new_pub_section.len() as u64).to_le_bytes());
+    out[56..64].copy_from_slice(&new_priv_off.to_le_bytes());
+    out[72..80].copy_from_slice(&new_bc_off.to_le_bytes());
     out[80..88].copy_from_slice(&(new_bc_section.len() as u64).to_le_bytes());
 
-    // Update each function entry's `HASH`, `OFFT.bc_rel_off`, and `MDSZ`.
+    // Update each function entry's `HASH`, `OFFT.{pub_rel_off, bc_rel_off}`, and `MDSZ`.
     let mut combined_hash_input = Vec::with_capacity(entries.len() * 32);
-    for e in &entries {
-        let &(new_rel, new_len, h) = slice_map.get(&(e.bc_rel_off, e.bc_len))?;
+    for (e, &new_pub_rel) in entries.iter().zip(new_entry_pub_offs.iter()) {
+        let &(new_rel, new_len, h, _, _) = slice_map.get(&(e.bc_rel_off, e.bc_len))?;
         out[e.hash_val_off..e.hash_val_off + 32].copy_from_slice(&h);
+        out[e.offt_val_off..e.offt_val_off + 8].copy_from_slice(&new_pub_rel.to_le_bytes());
         out[e.offt_val_off + 16..e.offt_val_off + 24].copy_from_slice(&new_rel.to_le_bytes());
         out[e.mdsz_val_off..e.mdsz_val_off + 8].copy_from_slice(&new_len.to_le_bytes());
         combined_hash_input.extend_from_slice(&h);
@@ -419,6 +777,7 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
 
     // Update trailing library-level tags between the end of `fn_list` entries and `pub_off`
     // (`HDYN`, `RLST`, `UUID`, etc.).
+    let pub_end_old = (pub_off + pub_sz) as u64;
     let bc_end_old = (bc_off + bc_sz) as u64;
     let mut p = pos;
     while p + 4 <= pub_off {
@@ -433,8 +792,15 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
         }
         if (tag == b"HDYN" || tag == b"RLST" || tag == b"HREL" || tag == b"RFLT") && sz == 16 {
             let old_off = rd_u64(&out, val_off)?;
-            if old_off >= bc_end_old {
-                let shifted = (old_off as i64 + delta) as u64;
+            let shift = if old_off >= bc_end_old {
+                total_delta
+            } else if old_off >= pub_end_old {
+                pub_delta
+            } else {
+                0
+            };
+            if shift != 0 {
+                let shifted = (old_off as i64 + shift) as u64;
                 out[val_off..val_off + 8].copy_from_slice(&shifted.to_le_bytes());
             }
         } else if tag == b"UUID" && sz == 16 {
@@ -443,10 +809,20 @@ pub fn rewrite_metallib_typed_buffers(metallib: &[u8]) -> Option<Vec<u8>> {
         p = val_off + sz;
     }
 
-    Some(out)
+    Some(RewrittenMetallib {
+        metallib: out,
+        has_read_mask_fc: any_read_fc,
+        has_write_mask_fc: any_write_fc,
+    })
 }
 
-fn rewrite_wrapped_air(wrapped: &[u8]) -> Option<Vec<u8>> {
+struct RewrittenAir {
+    bytes: Vec<u8>,
+    has_read_fc: bool,
+    has_write_fc: bool,
+}
+
+fn rewrite_wrapped_air(wrapped: &[u8], read_fc_idx: u16, write_fc_idx: u16) -> Option<RewrittenAir> {
     // Standard 20-byte LLVM bitcode wrapper: magic=0x0B17C0DE, version, offset, size, cpu_type.
     if wrapped.len() >= 20 && rd_u32(wrapped, 0)? == 0x0B17_C0DE {
         let ver = rd_u32(wrapped, 4)?;
@@ -454,21 +830,25 @@ fn rewrite_wrapped_air(wrapped: &[u8]) -> Option<Vec<u8>> {
         let sz = rd_u32(wrapped, 12)? as usize;
         let cpu = rd_u32(wrapped, 16)?;
         let raw = wrapped.get(off..off.checked_add(sz)?)?;
-        let new_raw = rewrite_air_bitcode(raw)?;
+        let rw = rewrite_air_bitcode_with_fc(raw, read_fc_idx, write_fc_idx)?;
         // Preserve 8-byte / 16-byte section padding pattern from original wrapper.
-        let mut out = Vec::with_capacity(20 + new_raw.len() + 16);
+        let mut out = Vec::with_capacity(20 + rw.bytes.len() + 16);
         out.extend_from_slice(&0x0B17_C0DEu32.to_le_bytes());
         out.extend_from_slice(&ver.to_le_bytes());
         out.extend_from_slice(&20u32.to_le_bytes());
-        out.extend_from_slice(&(new_raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(rw.bytes.len() as u32).to_le_bytes());
         out.extend_from_slice(&cpu.to_le_bytes());
-        out.extend_from_slice(&new_raw);
+        out.extend_from_slice(&rw.bytes);
         while out.len() % 16 != 0 {
             out.push(0);
         }
-        Some(out)
+        Some(RewrittenAir {
+            bytes: out,
+            has_read_fc: rw.has_read_fc,
+            has_write_fc: rw.has_write_fc,
+        })
     } else if wrapped.get(0..4) == Some(b"BC\xC0\xDE") {
-        rewrite_air_bitcode(wrapped)
+        rewrite_air_bitcode_with_fc(wrapped, read_fc_idx, write_fc_idx)
     } else {
         None
     }
@@ -613,6 +993,21 @@ impl AirTbufOp {
 
     fn is_readonly(self) -> bool {
         matches!(self, Self::ReadF32 | Self::ReadU32 | Self::ReadS32 | Self::GetWidth)
+    }
+
+    fn uses_write_fc(self) -> bool {
+        matches!(self, Self::WriteF32 | Self::WriteU32 | Self::WriteS32 | Self::Atomic { .. })
+    }
+
+    fn relevant_mask(self) -> u64 {
+        match self {
+            Self::ReadF32 => ALL_READ_F32_MASK,
+            Self::ReadU32 | Self::ReadS32 => ALL_READ_INT_MASK,
+            Self::WriteF32 => ALL_WRITE_F32_MASK,
+            Self::WriteU32 | Self::WriteS32 => ALL_WRITE_INT_MASK,
+            Self::Atomic { .. } => ALL_ATOMIC_MASK,
+            Self::GetWidth | Self::Fence => ALL_SW_FORMATS_MASK,
+        }
     }
 }
 
@@ -1701,6 +2096,9 @@ impl AirFnBuilder {
     fn set_bb(&self, bb: usize) {
         self.st.borrow_mut().cur_bb = bb;
     }
+    fn cur_bb(&self) -> usize {
+        self.st.borrow().cur_bb
+    }
 
     fn emit_val(&self, code: u64, ops: Vec<u64>) -> u64 {
         let mut st = self.st.borrow_mut();
@@ -1770,8 +2168,20 @@ impl AirFnBuilder {
     fn insertval(&self, agg: u64, val: u64, field: u64) -> u64 {
         self.emit_val(FUNC_CODE_INST_INSERTVAL, vec![agg, val, field])
     }
+    fn br(&self, dst_bb: usize) {
+        self.emit_void(FUNC_CODE_INST_BR, vec![dst_bb as u64]);
+    }
     fn cond_br(&self, cond: u64, t_bb: usize, f_bb: usize) {
         self.emit_void(FUNC_CODE_INST_BR, vec![t_bb as u64, f_bb as u64, cond]);
+    }
+    fn phi(&self, ty: u64, incoming: &[(u64, usize)]) -> u64 {
+        let mut ops = Vec::with_capacity(1 + incoming.len() * 2);
+        ops.push(ty);
+        for &(val, bb) in incoming {
+            ops.push(val);
+            ops.push(bb as u64);
+        }
+        self.emit_val(FUNC_CODE_INST_PHI, ops)
     }
     fn switch(&self, opty: u64, cond: u64, default_bb: usize, cases: &[(u64, usize)]) {
         let mut ops = Vec::with_capacity(3 + cases.len() * 2);
@@ -1983,6 +2393,16 @@ impl AirFnBuilder {
                             r_ops[2] = rel(ops[2], cur_abs);
                         }
                         w.unabbrev(4, code, &r_ops);
+                    }
+                    FUNC_CODE_INST_PHI => {
+                        let mut k = 1;
+                        while k + 1 < ops.len() {
+                            let val_abs = resolve_abs(ops[k]);
+                            r_ops[k] = encode_svbr((cur_abs as i64) - (val_abs as i64));
+                            k += 2;
+                        }
+                        w.unabbrev(4, code, &r_ops);
+                        cur_abs += 1;
                     }
                     FUNC_CODE_INST_SWITCH => {
                         r_ops[1] = rel(ops[1], cur_abs);
@@ -2375,6 +2795,33 @@ fn store_elem_f32(b: &AirFnBuilder, p_i8: u64, byte_off: i64, val_f32: u64, is_h
     }
 }
 
+#[derive(Clone, Copy)]
+struct FcHandle {
+    gv_vid: u64,
+    is_fc_def_vid: u64,
+    is_fc_def_fnty: u64,
+}
+
+/// Loads an optional `i64` Metal function constant mask, defaulting to `u64::MAX` (`-1i64`)
+/// when the caller did not specify the function constant in `MTLFunctionConstantValues`.
+fn load_fc_mask(b: &AirFnBuilder, fc: FcHandle) -> u64 {
+    let gv = b.mod_val(fc.gv_vid);
+    let p8 = b.bitcast(gv, b.t.i8_p2);
+    let has = b.emit_call_val(fc.is_fc_def_fnty, fc.is_fc_def_vid, &[p8]);
+    let raw = b.load(gv, b.t.i64, 4); // align 8
+    b.select(has, raw, b.c_i64(-1))
+}
+
+/// Gates a switch arm on `(fc_mask & bits) != 0`, entering a new basic block if active or
+/// jumping directly to `fallback_bb` so Metal's compiler DCEs every inactive format arm.
+fn gate_fc_bits(b: &AirFnBuilder, fc_mask: u64, bits: u64, fallback_bb: usize) {
+    let masked = b.binop(fc_mask, b.c_i64(bits as i64), BINOP_AND);
+    let active = b.cmp(masked, b.c_i64(0), ICMP_NE);
+    let body_bb = b.new_bb();
+    b.cond_br(active, body_bb, fallback_bb);
+    b.set_bb(body_bb);
+}
+
 /// Emit `@__port_tbuf_read_int_slow(i8 addrspace(1)* %va, i64 %md, i32 %coord) -> { <4 x i32>, i8 }`
 /// (handles both `ReadU32` and `ReadS32`).
 fn emit_read_int_slow(
@@ -2383,6 +2830,7 @@ fn emit_read_int_slow(
     module_val_size: u64,
     t: CommonTypes,
     ret_struct_ty: u64,
+    fc: FcHandle,
 ) -> usize {
     let b = AirFnBuilder::new(module_val_size, 3, t);
     let entry_bb = b.new_bb();
@@ -2393,13 +2841,13 @@ fn emit_read_int_slow(
     let md = b.param(1);
     let coord = b.param(2);
 
+    let fc_mask = load_fc_mask(&b, fc);
     let coord64 = b.zext(coord, t.i64);
     let byte_size = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
     let fmt64 = b.binop(md, b.c_i64(SW_FORMAT_OFFSET as i64), BINOP_LSHR);
     let fmt = b.binop(b.trunc(fmt64, t.i32), b.c_u32(0x3f), BINOP_AND);
     let swz64 = b.binop(md, b.c_i64(SWIZZLE_OFFSET as i64), BINOP_LSHR);
     let swz = b.binop(b.trunc(swz64, t.i32), b.c_u32(0xfff), BINOP_AND);
-    let is_id_swz = b.cmp(swz, b.c_u32(DEFAULT_SWIZZLE), ICMP_EQ);
 
     let formats: &[(SwTypedFormat, u32, u32, bool)] = &[
         (SwTypedFormat::R32Uint, 32, 1, false),
@@ -2436,22 +2884,15 @@ fn emit_read_int_slow(
 
     b.switch(t.i32, fmt, oob_bb, &cases);
 
-    // Emit finish helper inline for each format case (ret { swizzled, 1 }).
-    let emit_ret = |b: &AirFnBuilder, v: u64| {
-        let swz_bb = b.new_bb();
-        let direct_bb = b.new_bb();
-        b.cond_br(is_id_swz, direct_bb, swz_bb);
-        b.set_bb(direct_bb);
-        let r0 = b.pack_read_ret(ret_struct_ty, v);
-        b.ret_val(r0);
-        b.set_bb(swz_bb);
-        let vs = b.apply_swizzle(v, swz, false);
-        let r1 = b.pack_read_ret(ret_struct_ty, vs);
-        b.ret_val(r1);
-    };
+    // Reserve a single shared epilogue block so `apply_swizzle` is emitted once instead of 21x.
+    let merge_bb = b.new_bb();
+    let direct_bb = b.new_bb();
+    let swz_bb = b.new_bb();
+    let mut incoming: Vec<(u64, usize)> = Vec::with_capacity(formats.len() + 1);
 
     for (idx, &(sf, bits, lanes, signed)) in formats.iter().enumerate() {
         b.set_bb(bbs[idx]);
+        gate_fc_bits(&b, fc_mask, tbuf_format_bit(sf), oob_bb);
         let elem_ptr = emit_bounds_check(&b, va, coord64, byte_size, sf.bpe(), oob_bb);
         let stride = (bits / 8) as i64;
         let x = load_elem_u32(&b, elem_ptr, 0, bits, signed);
@@ -2459,11 +2900,13 @@ fn emit_read_int_slow(
         let z = if lanes >= 3 { load_elem_u32(&b, elem_ptr, stride * 2, bits, signed) } else { b.c_i32(0) };
         let wv = if lanes >= 4 { load_elem_u32(&b, elem_ptr, stride * 3, bits, signed) } else { b.c_i32(1) };
         let vec = b.make_v4i32(x, y, z, wv);
-        emit_ret(&b, vec);
+        incoming.push((vec, b.cur_bb()));
+        b.br(merge_bb);
     }
 
     // R10G10B10A2_UINT
     b.set_bb(bb_10a2);
+    gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R10G10B10A2Uint), oob_bb);
     let elem_ptr = emit_bounds_check(&b, va, coord64, byte_size, 4, oob_bb);
     let raw = load_elem_u32(&b, elem_ptr, 0, 32, false);
     let m10 = b.c_u32(0x3ff);
@@ -2472,7 +2915,25 @@ fn emit_read_int_slow(
     let z = b.binop(b.binop(raw, b.c_u32(20), BINOP_LSHR), m10, BINOP_AND);
     let wv = b.binop(raw, b.c_u32(30), BINOP_LSHR);
     let vec = b.make_v4i32(x, y, z, wv);
-    emit_ret(&b, vec);
+    incoming.push((vec, b.cur_bb()));
+    b.br(merge_bb);
+
+    // Shared swizzle / return epilogue (swizzle DCE'd when TBUF_SWIZZLE_BIT == 0).
+    b.set_bb(merge_bb);
+    let merged = b.phi(t.v4i32, &incoming);
+    let swz_on = b.cmp(b.binop(fc_mask, b.c_i64(TBUF_SWIZZLE_BIT as i64), BINOP_AND), b.c_i64(0), ICMP_NE);
+    let not_id = b.cmp(swz, b.c_u32(DEFAULT_SWIZZLE), ICMP_NE);
+    let need_swz = b.binop(swz_on, not_id, BINOP_AND);
+    b.cond_br(need_swz, swz_bb, direct_bb);
+
+    b.set_bb(direct_bb);
+    let r0 = b.pack_read_ret(ret_struct_ty, merged);
+    b.ret_val(r0);
+
+    b.set_bb(swz_bb);
+    let vs = b.apply_swizzle(merged, swz, false);
+    let r1 = b.pack_read_ret(ret_struct_ty, vs);
+    b.ret_val(r1);
 
     // OOB -> { <0, 0, 0, 0>, i8 1 }
     b.set_bb(oob_bb);
@@ -2490,6 +2951,7 @@ fn emit_read_f32_slow(
     module_val_size: u64,
     t: CommonTypes,
     ret_struct_ty: u64,
+    fc: FcHandle,
 ) -> usize {
     let b = AirFnBuilder::new(module_val_size, 3, t);
     let entry_bb = b.new_bb();
@@ -2500,13 +2962,13 @@ fn emit_read_f32_slow(
     let md = b.param(1);
     let coord = b.param(2);
 
+    let fc_mask = load_fc_mask(&b, fc);
     let coord64 = b.zext(coord, t.i64);
     let byte_size = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
     let fmt64 = b.binop(md, b.c_i64(SW_FORMAT_OFFSET as i64), BINOP_LSHR);
     let fmt = b.binop(b.trunc(fmt64, t.i32), b.c_u32(0x3f), BINOP_AND);
     let swz64 = b.binop(md, b.c_i64(SWIZZLE_OFFSET as i64), BINOP_LSHR);
     let swz = b.binop(b.trunc(swz64, t.i32), b.c_u32(0xfff), BINOP_AND);
-    let is_id_swz = b.cmp(swz, b.c_u32(DEFAULT_SWIZZLE), ICMP_EQ);
 
     let all_f_formats = [
         SwTypedFormat::R32Float,
@@ -2546,21 +3008,15 @@ fn emit_read_f32_slow(
     }
     b.switch(t.i32, fmt, oob_bb, &cases);
 
-    let emit_ret = |b: &AirFnBuilder, v: u64| {
-        let swz_bb = b.new_bb();
-        let direct_bb = b.new_bb();
-        b.cond_br(is_id_swz, direct_bb, swz_bb);
-        b.set_bb(direct_bb);
-        let r0 = b.pack_read_ret(ret_struct_ty, v);
-        b.ret_val(r0);
-        b.set_bb(swz_bb);
-        let vs = b.apply_swizzle(v, swz, true);
-        let r1 = b.pack_read_ret(ret_struct_ty, vs);
-        b.ret_val(r1);
-    };
+    // Reserve a single shared epilogue block so `apply_swizzle` is emitted once instead of 26x.
+    let merge_bb = b.new_bb();
+    let direct_bb = b.new_bb();
+    let swz_bb = b.new_bb();
+    let mut incoming: Vec<(u64, usize)> = Vec::with_capacity(all_f_formats.len());
 
     for (idx, &sf) in all_f_formats.iter().enumerate() {
         b.set_bb(bbs[idx]);
+        gate_fc_bits(&b, fc_mask, tbuf_format_bit(sf), oob_bb);
         let ep = emit_bounds_check(&b, va, coord64, byte_size, sf.bpe(), oob_bb);
         let f0 = b.c_f32(0.0);
         let f1 = b.c_f32(1.0);
@@ -2668,8 +3124,26 @@ fn emit_read_f32_slow(
             }
             _ => unreachable!(),
         };
-        emit_ret(&b, vec);
+        incoming.push((vec, b.cur_bb()));
+        b.br(merge_bb);
     }
+
+    // Shared swizzle / return epilogue (swizzle DCE'd when TBUF_SWIZZLE_BIT == 0).
+    b.set_bb(merge_bb);
+    let merged = b.phi(t.v4f32, &incoming);
+    let swz_on = b.cmp(b.binop(fc_mask, b.c_i64(TBUF_SWIZZLE_BIT as i64), BINOP_AND), b.c_i64(0), ICMP_NE);
+    let not_id = b.cmp(swz, b.c_u32(DEFAULT_SWIZZLE), ICMP_NE);
+    let need_swz = b.binop(swz_on, not_id, BINOP_AND);
+    b.cond_br(need_swz, swz_bb, direct_bb);
+
+    b.set_bb(direct_bb);
+    let r0 = b.pack_read_ret(ret_struct_ty, merged);
+    b.ret_val(r0);
+
+    b.set_bb(swz_bb);
+    let vs = b.apply_swizzle(merged, swz, true);
+    let r1 = b.pack_read_ret(ret_struct_ty, vs);
+    b.ret_val(r1);
 
     b.set_bb(oob_bb);
     let zvec = b.c_null(t.v4f32);
@@ -2680,7 +3154,13 @@ fn emit_read_f32_slow(
 }
 
 /// Emit `@__port_tbuf_write_int_slow(i8 addrspace(1)* %va, i64 %md, i32 %coord, <4 x i32> %val) -> void`.
-fn emit_write_int_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes) -> usize {
+fn emit_write_int_slow(
+    w: &mut W,
+    mw: u32,
+    module_val_size: u64,
+    t: CommonTypes,
+    fc: FcHandle,
+) -> usize {
     let b = AirFnBuilder::new(module_val_size, 4, t);
     let entry_bb = b.new_bb();
     let done_bb = b.new_bb();
@@ -2691,6 +3171,7 @@ fn emit_write_int_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes)
     let coord = b.param(2);
     let val = b.param(3);
 
+    let fc_mask = load_fc_mask(&b, fc);
     let coord64 = b.zext(coord, t.i64);
     let byte_size = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
     let fmt64 = b.binop(md, b.c_i64(SW_FORMAT_OFFSET as i64), BINOP_LSHR);
@@ -2738,6 +3219,8 @@ fn emit_write_int_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes)
 
     for (idx, &(bits, lanes, signed, sfs)) in groups.iter().enumerate() {
         b.set_bb(bbs[idx]);
+        let group_bits = sfs.iter().fold(0u64, |acc, &sf| acc | tbuf_format_bit(sf));
+        gate_fc_bits(&b, fc_mask, group_bits, done_bb);
         let ep = emit_bounds_check(&b, va, coord64, byte_size, sfs[0].bpe(), done_bb);
         let stride = (bits / 8) as i64;
         let sx = saturate_int(&b, x, bits, signed);
@@ -2758,6 +3241,7 @@ fn emit_write_int_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes)
     }
 
     b.set_bb(bb_10a2);
+    gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R10G10B10A2Uint), done_bb);
     let ep = emit_bounds_check(&b, va, coord64, byte_size, 4, done_bb);
     let r = clamp_u32(&b, x, 0x3ff);
     let g = b.binop(clamp_u32(&b, y, 0x3ff), b.c_u32(10), BINOP_SHL);
@@ -2774,7 +3258,13 @@ fn emit_write_int_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes)
 }
 
 /// Emit `@__port_tbuf_write_f32_slow(i8 addrspace(1)* %va, i64 %md, i32 %coord, <4 x float> %val) -> void`.
-fn emit_write_f32_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes) -> usize {
+fn emit_write_f32_slow(
+    w: &mut W,
+    mw: u32,
+    module_val_size: u64,
+    t: CommonTypes,
+    fc: FcHandle,
+) -> usize {
     let b = AirFnBuilder::new(module_val_size, 4, t);
     let entry_bb = b.new_bb();
     let done_bb = b.new_bb();
@@ -2785,6 +3275,7 @@ fn emit_write_f32_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes)
     let coord = b.param(2);
     let val = b.param(3);
 
+    let fc_mask = load_fc_mask(&b, fc);
     let coord64 = b.zext(coord, t.i64);
     let byte_size = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
     let fmt64 = b.binop(md, b.c_i64(SW_FORMAT_OFFSET as i64), BINOP_LSHR);
@@ -2833,6 +3324,7 @@ fn emit_write_f32_slow(w: &mut W, mw: u32, module_val_size: u64, t: CommonTypes)
 
     for (idx, &sf) in all_f_formats.iter().enumerate() {
         b.set_bb(bbs[idx]);
+        gate_fc_bits(&b, fc_mask, tbuf_format_bit(sf), done_bb);
         let ep = emit_bounds_check(&b, va, coord64, byte_size, sf.bpe(), done_bb);
         match sf {
             SwTypedFormat::R32Float
@@ -2938,15 +3430,25 @@ fn emit_wrapper_fn(
     orig_param_count: usize,
     slow_vid_and_fnty: Option<(u64, u64)>,
     atomic_global_vid_and_fnty: Option<(u64, u64)>,
+    fc: FcHandle,
 ) -> usize {
     let b = AirFnBuilder::new(module_val_size, orig_param_count as u64, t);
     let entry_bb = b.new_bb();
+    let check_md_bb = b.new_bb();
     let fast_bb = b.new_bb();
     let slow_bb = b.new_bb();
     b.set_bb(entry_bb);
 
     let ptr = b.param(0);
+    // Compile-time specialization fast path: when zero software typed-buffer views of any
+    // format reachable by `op` exist, skip metadata inspection and software dispatch completely.
+    let fc_mask = load_fc_mask(&b, fc);
+    let rel_active = b.binop(fc_mask, b.c_i64(op.relevant_mask() as i64), BINOP_AND);
+    let no_sw_active = b.cmp(rel_active, b.c_i64(0), ICMP_EQ);
+    b.cond_br(no_sw_active, fast_bb, check_md_bb);
+
     // Load `metadata` at `ptr + 8 bytes` (`&IRDescriptorTableEntry.metadata`).
+    b.set_bb(check_md_bb);
     let ptr_i8 = b.bitcast(ptr, t.i8_p2);
     let md_gep = b.gep1(t.i8, ptr_i8, b.c_i64(8));
     let md_ptr = b.bitcast(md_gep, t.i64_p2);
@@ -2996,37 +3498,45 @@ fn emit_wrapper_fn(
             let bb16 = b.new_bb();
             let bb0 = b.new_bb();
             let mut cases = Vec::new();
+            let mut bpe_masks = [0u64; 6];
             for code in 1u8..=47 {
                 // Map each SwTypedFormat discriminant to its exact bpe bucket.
                 let sf: SwTypedFormat = unsafe { std::mem::transmute(code) };
+                let bit = tbuf_format_bit(sf);
                 let target = match sf.bpe() {
-                    1 => bb1,
-                    2 => bb2,
-                    4 => bb4,
-                    8 => bb8,
-                    12 => bb12,
-                    16 => bb16,
+                    1 => { bpe_masks[0] |= bit; bb1 }
+                    2 => { bpe_masks[1] |= bit; bb2 }
+                    4 => { bpe_masks[2] |= bit; bb4 }
+                    8 => { bpe_masks[3] |= bit; bb8 }
+                    12 => { bpe_masks[4] |= bit; bb12 }
+                    16 => { bpe_masks[5] |= bit; bb16 }
                     _ => bb0,
                 };
                 cases.push((b.c_u32(code as u32), target));
             }
             b.switch(t.i32, fmt, bb0, &cases);
             b.set_bb(bb1);
+            gate_fc_bits(&b, fc_mask, bpe_masks[0], bb0);
             b.ret_val(bs32);
             b.set_bb(bb2);
+            gate_fc_bits(&b, fc_mask, bpe_masks[1], bb0);
             let r2 = b.binop(bs32, b.c_u32(1), BINOP_LSHR);
             b.ret_val(r2);
             b.set_bb(bb4);
+            gate_fc_bits(&b, fc_mask, bpe_masks[2], bb0);
             let r4 = b.binop(bs32, b.c_u32(2), BINOP_LSHR);
             b.ret_val(r4);
             b.set_bb(bb8);
+            gate_fc_bits(&b, fc_mask, bpe_masks[3], bb0);
             let r8 = b.binop(bs32, b.c_u32(3), BINOP_LSHR);
             b.ret_val(r8);
             b.set_bb(bb12);
+            gate_fc_bits(&b, fc_mask, bpe_masks[4], bb0);
             // `udiv i32 bs32, 12`
             let r12 = b.binop(bs32, b.c_u32(12), BINOP_UDIV);
             b.ret_val(r12);
             b.set_bb(bb16);
+            gate_fc_bits(&b, fc_mask, bpe_masks[5], bb0);
             let r16 = b.binop(bs32, b.c_u32(4), BINOP_LSHR);
             b.ret_val(r16);
             b.set_bb(bb0);
@@ -3098,6 +3608,19 @@ fn emit_wrapper_fn(
 /// existing functions and appending internal software typed-buffer fallback helpers for all
 /// `texture_buffer_1d` operations found.
 pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
+    rewrite_air_bitcode_with_fc(bitcode, TBUF_DEFAULT_READ_FC_INDEX, TBUF_DEFAULT_WRITE_FC_INDEX)
+        .map(|r| r.bytes)
+}
+
+fn bytes_as_u64s(s: &[u8]) -> Vec<u64> {
+    s.iter().map(|&b| b as u64).collect()
+}
+
+fn rewrite_air_bitcode_with_fc(
+    bitcode: &[u8],
+    read_fc_idx: u16,
+    write_fc_idx: u16,
+) -> Option<RewrittenAir> {
     if bitcode.get(0..4)? != b"BC\xC0\xDE" {
         return None;
     }
@@ -3190,8 +3713,7 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
     }
 
     // 3. Extract `MODULE_CODE_VERSION` (must be 2 for AIR 2.9 STRTAB), `TYPE_BLOCK_NEW`,
-    //    and `PARAMATTR_GROUP_BLOCK` / `PARAMATTR_BLOCK` (so slow fallback helpers can be marked
-    //    `noinline nounwind`, avoiding inlining blowup in shaders with 100+ typed-buffer ops).
+    //    `PARAMATTR_GROUP_BLOCK`, `PARAMATTR_BLOCK`, `MODULE_CODE_SECTIONNAME`, and `METADATA_BLOCK`.
     let mut version = 1u64;
     let mut type_records = None;
     let mut type_block_idx = None;
@@ -3199,12 +3721,24 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
     let mut pa_grp_block_idx: Option<usize> = None;
     let mut pa_records: Vec<(u64, Vec<u64>)> = Vec::new();
     let mut pa_block_idx: Option<usize> = None;
+    let mut md_block_idx: Option<usize> = None;
+    let mut md_records: Option<Vec<(u64, Vec<u64>)>> = None;
+    let mut section_count = 0u64;
+    let mut existing_fc_section_idx: Option<u64> = None;
     let mut has_vst_block = false;
     for (idx, it) in m_items.iter().enumerate() {
         match it {
             BlockItem::Record(MODULE_CODE_VERSION, ops) => {
                 if let Some(&v) = ops.first() {
                     version = v;
+                }
+            }
+            BlockItem::Record(MODULE_CODE_SECTIONNAME, ops) => {
+                section_count += 1;
+                if ops.len() == b"air.fc_initializer".len()
+                    && ops.iter().zip(b"air.fc_initializer").all(|(&o, &c)| o == c as u64)
+                {
+                    existing_fc_section_idx = Some(section_count);
                 }
             }
             BlockItem::Subblock { id: TYPE_BLOCK_NEW, w, bit_start, bit_end, .. } => {
@@ -3245,6 +3779,20 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                 }
                 pa_block_idx = Some(idx);
             }
+            BlockItem::Subblock { id: METADATA_BLOCK, w, bit_start, bit_end, .. } => {
+                let init = blockinfo.get(&METADATA_BLOCK).map_or(&[][..], Vec::as_slice);
+                let items = parse_block_items(bitcode, *bit_start, *bit_end, *w, init)?;
+                let mut recs = Vec::with_capacity(items.len());
+                for item in items {
+                    if let BlockItem::Record(c, o) = item {
+                        recs.push((c, o));
+                    } else {
+                        return None;
+                    }
+                }
+                md_records = Some(recs);
+                md_block_idx = Some(idx);
+            }
             BlockItem::Subblock { id: VALUE_SYMTAB_BLOCK, .. } => {
                 has_vst_block = true;
             }
@@ -3256,18 +3804,15 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
     }
     let mut tt = TypeTable::from_records(type_records?);
     let type_block_idx = type_block_idx?;
+    let md_block_idx = md_block_idx?;
+    let orig_md_records = md_records?;
 
     // Append function attribute groups & parameter-attribute list entries:
     // - slow read helpers:  `cold noinline nounwind readonly willreturn`
     // - slow write helpers: `cold noinline nounwind willreturn`
     // - read/width wrappers: `alwaysinline nounwind readonly willreturn`
     // - write/fence/atomic wrappers: `alwaysinline nounwind willreturn`
-    //
-    // Keeping slow decoders `cold noinline` prevents code-size blowup in shaders with
-    // 100+ typed-buffer ops while biasing AGX register allocation toward the fast path.
-    // Marking read helpers and read/width wrappers `readonly willreturn` lifts LLVM's
-    // alias-analysis clobber barrier across repeated typed-buffer reads so descriptor
-    // metadata loads can be hoisted/CSE'd without altering software fallback semantics.
+    // - air.is_function_constant_defined: `nounwind readnone willreturn`
     let mut next_grp_id = pa_grp_records
         .iter()
         .filter(|(c, _)| *c == PARAMATTR_GRP_CODE_ENTRY)
@@ -3302,9 +3847,12 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
         push_fn_attr_group(&[ATTR_ALWAYSINLINE, ATTR_NOUNWIND, ATTR_READONLY, ATTR_WILLRETURN]);
     let wrap_mut_paramattr_idx =
         push_fn_attr_group(&[ATTR_ALWAYSINLINE, ATTR_NOUNWIND, ATTR_WILLRETURN]);
+    let is_fc_def_paramattr_idx =
+        push_fn_attr_group(&[ATTR_NOUNWIND, ATTR_READNONE, ATTR_WILLRETURN]);
 
     // 4. Build module ValueList, find declared `@air.*texture_buffer_1d*` intrinsics and existing
-    //    `@air.atomic.global.*` declarations, and locate defined function parameters.
+    //    `@air.atomic.global.*` / `@air.is_function_constant_defined` declarations, and locate
+    //    defined function parameters.
     let mut module_val_types: Vec<ValTy> = Vec::new();
     let mut tbuf_intrinsics: HashMap<u64, AirTbufOp> = HashMap::new();
     let mut existing_fn_by_name: HashMap<String, (u64, u64)> = HashMap::new(); // name -> (vid, fnty)
@@ -3312,6 +3860,7 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
     let mut defined_fn_vids: Vec<u64> = Vec::new();
     let mut defined_fn_params: Vec<Vec<u64>> = Vec::new();
     let mut first_fn_block_idx: Option<usize> = None;
+    let mut last_mod_val_idx: Option<usize> = None;
 
     for (idx, it) in m_items.iter().enumerate() {
         match it {
@@ -3323,6 +3872,7 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                     let is_explicit = (flags & 2) != 0;
                     let addrspace = flags >> 2;
                     module_val_types.push(if is_explicit { ValTy::Ptr(tid, addrspace) } else { ValTy::Known(tid) });
+                    last_mod_val_idx = Some(idx);
                 }
                 MODULE_CODE_FUNCTION => {
                     // v2: [strtab_off, strtab_sz, fnty, cc, isproto, linkage, ...]
@@ -3345,10 +3895,12 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                         defined_fn_vids.push(vid);
                         defined_fn_params.push(params);
                     }
+                    last_mod_val_idx = Some(idx);
                 }
                 MODULE_CODE_ALIAS | MODULE_CODE_ALIAS_OLD | MODULE_CODE_IFUNC => {
                     let tid = *ops.get(2)?;
                     module_val_types.push(ValTy::Known(tid));
+                    last_mod_val_idx = Some(idx);
                 }
                 _ => {}
             },
@@ -3359,6 +3911,7 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                     let mut dummy = Vec::new();
                     parse_and_remap_fn_constants(bitcode, *bit_start, *bit_end, *w, init, 0, 0, &mut dummy)?;
                     module_val_types.extend(dummy);
+                    last_mod_val_idx = Some(idx);
                 }
             }
             BlockItem::Subblock { id: FUNCTION_BLOCK, .. } => {
@@ -3374,6 +3927,11 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let first_fn_block_idx = first_fn_block_idx?;
+    let insert_mod_vals_idx = first_fn_block_idx.min(md_block_idx);
+    if last_mod_val_idx.is_some_and(|l| l >= insert_mod_vals_idx) {
+        // Module-level values appearing after METADATA_BLOCK/FUNCTION_BLOCK would shift IDs.
+        return None;
+    }
     let orig_m = module_val_types.len() as u64;
 
     // 5. Pass 1 over every defined `FUNCTION_BLOCK`: discover which `(AirTbufOp, ptr_tid)`
@@ -3434,11 +3992,62 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
 
-    // 6. Plan all new module functions (inserted right before the first `FUNCTION_BLOCK`,
-    //    getting value IDs `orig_m .. orig_m + delta`).
+    // 6. Plan all new module globals, functions, and constants (inserted at
+    //    `insert_mod_vals_idx`, BEFORE `METADATA_BLOCK` and `FUNCTION_BLOCK`, getting value IDs
+    //    `orig_m .. orig_m + delta`).
     let t = CommonTypes::intern_all(&mut tt);
 
+    let need_read_fc = needed_wrappers.iter().any(|(op, _, _)| !op.uses_write_fc());
+    let need_write_fc = needed_wrappers.iter().any(|(op, _, _)| op.uses_write_fc());
+    let (emit_fc_section, fc_section_idx) = match existing_fc_section_idx {
+        Some(idx) => (false, idx),
+        None => (true, section_count + 1),
+    };
+
+    struct NewModGv {
+        fc_name: &'static str,
+        gv_name: String,
+        fc_index: u16,
+        vid: u64,
+        idx_const_vid: u64,
+    }
+
+    let mut next_vid = orig_m;
+    let mut new_gvs: Vec<NewModGv> = Vec::with_capacity(2);
+    let read_gv_vid = if need_read_fc {
+        let vid = next_vid;
+        next_vid += 1;
+        new_gvs.push(NewModGv {
+            fc_name: TBUF_READ_MASK_FC_NAME,
+            gv_name: format!("{TBUF_READ_MASK_FC_NAME}.MTL_FC_INIT_{read_fc_idx}_m"),
+            fc_index: read_fc_idx,
+            vid,
+            idx_const_vid: 0, // filled after new_fns
+        });
+        Some(vid)
+    } else {
+        None
+    };
+    let write_gv_vid = if need_write_fc {
+        let vid = next_vid;
+        next_vid += 1;
+        new_gvs.push(NewModGv {
+            fc_name: TBUF_WRITE_MASK_FC_NAME,
+            gv_name: format!("{TBUF_WRITE_MASK_FC_NAME}.MTL_FC_INIT_{write_fc_idx}_m"),
+            fc_index: write_fc_idx,
+            vid,
+            idx_const_vid: 0, // filled after new_fns
+        });
+        Some(vid)
+    } else {
+        None
+    };
+
     enum NewModFn {
+        DeclIsFcDefined {
+            name: String,
+            fnty: u64,
+        },
         DeclAtomicGlobal {
             name: String,
             fnty: u64,
@@ -3447,19 +4056,23 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
             name: String,
             fnty: u64,
             ret_struct_ty: u64,
+            fc: FcHandle,
         },
         SlowReadF32 {
             name: String,
             fnty: u64,
             ret_struct_ty: u64,
+            fc: FcHandle,
         },
         SlowWriteInt {
             name: String,
             fnty: u64,
+            fc: FcHandle,
         },
         SlowWriteF32 {
             name: String,
             fnty: u64,
+            fc: FcHandle,
         },
         Wrapper {
             name: String,
@@ -3471,10 +4084,29 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
             orig_param_count: usize,
             slow_vid_and_fnty: Option<(u64, u64)>,
             atomic_global_vid_and_fnty: Option<(u64, u64)>,
+            fc: FcHandle,
         },
     }
 
     let mut new_fns: Vec<NewModFn> = Vec::new();
+    let new_fn_base_vid = next_vid;
+
+    let (is_fc_def_vid, is_fc_def_fnty) =
+        if let Some(&(evid, efnty)) = existing_fn_by_name.get("air.is_function_constant_defined") {
+            (evid, efnty)
+        } else {
+            let vid = next_vid;
+            next_vid += 1;
+            let fnty = tt.func(t.i1, &[t.i8_p2]);
+            new_fns.push(NewModFn::DeclIsFcDefined {
+                name: "air.is_function_constant_defined".into(),
+                fnty,
+            });
+            (vid, fnty)
+        };
+    let read_fc = read_gv_vid.map(|gv_vid| FcHandle { gv_vid, is_fc_def_vid, is_fc_def_fnty });
+    let write_fc = write_gv_vid.map(|gv_vid| FcHandle { gv_vid, is_fc_def_vid, is_fc_def_fnty });
+
     let mut slow_map: HashMap<&'static str, (u64, u64)> = HashMap::new(); // slow_name -> (vid, fnty)
     let mut atomic_global_map: HashMap<String, (u64, u64)> = HashMap::new();
     let mut helper_map: HashMap<(AirTbufOp, u64), (u64, u64)> = HashMap::new(); // (op, ptr_tid) -> (vid, fnty)
@@ -3490,7 +4122,8 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                 _ => sname,
             };
             if !slow_map.contains_key(canonical_name) {
-                let vid = orig_m + new_fns.len() as u64;
+                let vid = next_vid;
+                next_vid += 1;
                 match op {
                     AirTbufOp::ReadU32 | AirTbufOp::ReadS32 => {
                         let fnty = tt.func(orig_retty, &[t.i8_p1, t.i64, t.i32]);
@@ -3498,6 +4131,7 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                             name: canonical_name.into(),
                             fnty,
                             ret_struct_ty: orig_retty,
+                            fc: read_fc?,
                         });
                         slow_map.insert(canonical_name, (vid, fnty));
                     }
@@ -3507,17 +4141,26 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                             name: canonical_name.into(),
                             fnty,
                             ret_struct_ty: orig_retty,
+                            fc: read_fc?,
                         });
                         slow_map.insert(canonical_name, (vid, fnty));
                     }
                     AirTbufOp::WriteU32 | AirTbufOp::WriteS32 => {
                         let fnty = tt.func(t.void, &[t.i8_p1, t.i64, t.i32, t.v4i32]);
-                        new_fns.push(NewModFn::SlowWriteInt { name: canonical_name.into(), fnty });
+                        new_fns.push(NewModFn::SlowWriteInt {
+                            name: canonical_name.into(),
+                            fnty,
+                            fc: write_fc?,
+                        });
                         slow_map.insert(canonical_name, (vid, fnty));
                     }
                     AirTbufOp::WriteF32 => {
                         let fnty = tt.func(t.void, &[t.i8_p1, t.i64, t.i32, t.v4f32]);
-                        new_fns.push(NewModFn::SlowWriteF32 { name: canonical_name.into(), fnty });
+                        new_fns.push(NewModFn::SlowWriteF32 {
+                            name: canonical_name.into(),
+                            fnty,
+                            fc: write_fc?,
+                        });
                         slow_map.insert(canonical_name, (vid, fnty));
                     }
                     _ => {}
@@ -3529,7 +4172,8 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                 if let Some(&(evid, efnty)) = existing_fn_by_name.get(&ag_name) {
                     atomic_global_map.insert(ag_name, (evid, efnty));
                 } else {
-                    let vid = orig_m + new_fns.len() as u64;
+                    let vid = next_vid;
+                    next_vid += 1;
                     let fnty = tt.func(t.i32, &[t.i32_p1, t.i32, t.i32, t.i32, t.i32, t.i1]);
                     new_fns.push(NewModFn::DeclAtomicGlobal { name: ag_name.clone(), fnty });
                     atomic_global_map.insert(ag_name, (vid, fnty));
@@ -3570,8 +4214,10 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
         } else {
             None
         };
+        let fc = if op.uses_write_fc() { write_fc? } else { read_fc? };
 
-        let vid = orig_m + new_fns.len() as u64;
+        let vid = next_vid;
+        next_vid += 1;
         new_fns.push(NewModFn::Wrapper {
             name,
             fnty: wrap_fnty,
@@ -3582,18 +4228,35 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
             orig_param_count: orig_params.len(),
             slow_vid_and_fnty,
             atomic_global_vid_and_fnty,
+            fc,
         });
         helper_map.insert((op, tex_tid_key), (vid, wrap_fnty));
     }
 
-    let delta = new_fns.len() as u64;
-    let new_m = orig_m + delta;
+    // 6c. Assign module constant IDs for `i64 undef` (globalvar initializer) and `i32 fc_index`
+    //     (referenced by `!air.function_constants` METADATA_VALUE entries).
+    let undef_i64_vid = next_vid;
+    next_vid += 1;
+    for gv in &mut new_gvs {
+        gv.idx_const_vid = next_vid;
+        next_vid += 1;
+    }
 
-    // Append new helper names to `strtab` and record `(off, len)`.
+    let new_m = next_vid;
+    let delta = new_m - orig_m;
+
+    // Append new global and function names to `strtab` and record `(off, len)`.
+    let mut new_gv_strtab: Vec<(usize, usize)> = Vec::with_capacity(new_gvs.len());
+    for gv in &new_gvs {
+        let off = strtab.len();
+        strtab.extend_from_slice(gv.gv_name.as_bytes());
+        new_gv_strtab.push((off, gv.gv_name.len()));
+    }
     let mut new_fn_strtab: Vec<(usize, usize)> = Vec::with_capacity(new_fns.len());
     for nf in &new_fns {
         let nm = match nf {
-            NewModFn::DeclAtomicGlobal { name, .. }
+            NewModFn::DeclIsFcDefined { name, .. }
+            | NewModFn::DeclAtomicGlobal { name, .. }
             | NewModFn::SlowReadInt { name, .. }
             | NewModFn::SlowReadF32 { name, .. }
             | NewModFn::SlowWriteInt { name, .. }
@@ -3605,12 +4268,82 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
         new_fn_strtab.push((off, nm.len()));
     }
 
-    // 7. Pass 2 over every existing `FUNCTION_BLOCK`: remap value IDs by `delta` and apply
-    //    in-place `CALL` rewrites!
+    // 6d. Prepare updated module-level `METADATA_BLOCK` records with `!air.function_constants`
+    //     entries FIRST so we know `orig_md_count` and `md_delta` for remapping any function-local
+    //     `METADATA_BLOCK` / `METADATA_ATTACHMENT_BLOCK` inside existing `FUNCTION_BLOCK`s.
+    let mut kept_md_records: Vec<(u64, Vec<u64>)> = Vec::with_capacity(orig_md_records.len() + 16);
+    let mut existing_fc_named_ops: Vec<u64> = Vec::new();
+    let mut orig_md_count = 0u64;
+    let mut md_has_strings_blob = false;
+    let mut md_i = 0usize;
+    while md_i < orig_md_records.len() {
+        let (code, ref ops) = orig_md_records[md_i];
+        match code {
+            // Drop lazy metadata index records so Metal's bitcode reader parses sequentially.
+            METADATA_INDEX_OFFSET | METADATA_INDEX => {
+                md_i += 1;
+                continue;
+            }
+            METADATA_NAME => {
+                let is_fc_name = ops.len() == b"air.function_constants".len()
+                    && ops.iter().zip(b"air.function_constants").all(|(&o, &c)| o == c as u64);
+                if is_fc_name
+                    && md_i + 1 < orig_md_records.len()
+                    && orig_md_records[md_i + 1].0 == METADATA_NAMED_NODE
+                {
+                    existing_fc_named_ops.extend_from_slice(&orig_md_records[md_i + 1].1);
+                    md_i += 2;
+                    continue;
+                }
+            }
+            METADATA_STRINGS => {
+                md_has_strings_blob = true;
+                orig_md_count += ops.first().copied()?;
+            }
+            METADATA_KIND | METADATA_NAMED_NODE | METADATA_ATTACHMENT | METADATA_GLOBAL_DECL_ATTACHMENT => {}
+            _ => {
+                orig_md_count += 1;
+            }
+        }
+        kept_md_records.push((code, ops.clone()));
+        md_i += 1;
+    }
+
+    let mut md_count = orig_md_count;
+    // Append `"ulong"` + per-FC metadata tuples + `!air.function_constants` named node.
+    let md_ulong_id = md_count;
+    md_count += 1;
+    kept_md_records.push((METADATA_STRING_OLD, bytes_as_u64s(b"ulong")));
+    for gv in &new_gvs {
+        let md_name_id = md_count;
+        md_count += 1;
+        kept_md_records.push((METADATA_STRING_OLD, bytes_as_u64s(gv.fc_name.as_bytes())));
+        let md_gv_id = md_count;
+        md_count += 1;
+        kept_md_records.push((METADATA_VALUE, vec![t.i64_p2, gv.vid]));
+        let md_idx_id = md_count;
+        md_count += 1;
+        kept_md_records.push((METADATA_VALUE, vec![t.i32, gv.idx_const_vid]));
+        let md_node_id = md_count;
+        md_count += 1;
+        kept_md_records.push((
+            METADATA_NODE,
+            vec![md_gv_id + 1, md_ulong_id + 1, md_name_id + 1, md_idx_id + 1],
+        ));
+        existing_fc_named_ops.push(md_node_id);
+    }
+    kept_md_records.push((METADATA_NAME, bytes_as_u64s(b"air.function_constants")));
+    kept_md_records.push((METADATA_NAMED_NODE, existing_fc_named_ops));
+    let md_delta = md_count - orig_md_count;
+
+    // 7. Pass 2 over every existing `FUNCTION_BLOCK`: remap value IDs by `delta`, remap
+    //    function-local metadata IDs by `md_delta`, and apply in-place `CALL` rewrites!
     enum OutFnItem<'a> {
         Record(u64, Vec<u64>),
         Constants(u32, Vec<(u64, Vec<u64>)>),
         FnSymtab(u32, Vec<(u64, Vec<u64>)>),
+        FnMetadata { w: u32, has_strings: bool, recs: Vec<(u64, Vec<u64>)> },
+        FnMdAttachment(u32, Vec<(u64, Vec<u64>)>),
         RawSubblock { id: u64, w: u32, raw: &'a [u8] },
     }
     let mut rewritten_fns: HashMap<usize, (u32, Vec<OutFnItem>)> = HashMap::new();
@@ -3664,10 +4397,76 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                     }
                     out_fitems.push(OutFnItem::FnSymtab(vw, vrecs));
                 }
-                BlockItem::Subblock { id: METADATA_ATTACHMENT_BLOCK, w: sw, raw, .. } => {
-                    // Instruction indices inside METADATA_ATTACHMENT are unchanged because we
-                    // inserted ZERO instructions into existing functions!
-                    out_fitems.push(OutFnItem::RawSubblock { id: METADATA_ATTACHMENT_BLOCK, w: sw, raw });
+                BlockItem::Subblock { id: METADATA_BLOCK, w: mw_fn, bit_start: ms, bit_end: me, .. } => {
+                    let minit = blockinfo.get(&METADATA_BLOCK).map_or(&[][..], Vec::as_slice);
+                    let mitems = parse_block_items(bitcode, ms, me, mw_fn, minit)?;
+                    let mut mrecs = Vec::with_capacity(mitems.len());
+                    let mut has_strings = false;
+                    for mi in mitems {
+                        let BlockItem::Record(mrc, mut mops) = mi else {
+                            return None;
+                        };
+                        match mrc {
+                            METADATA_INDEX_OFFSET | METADATA_INDEX => continue,
+                            METADATA_STRINGS => has_strings = true,
+                            METADATA_STRING_OLD => {}
+                            METADATA_VALUE => {
+                                if mops.len() >= 2 {
+                                    mops[1] = remap_abs(mops[1], orig_m, delta);
+                                }
+                            }
+                            METADATA_NODE | METADATA_DISTINCT_NODE => {
+                                for op in &mut mops {
+                                    if *op > orig_md_count {
+                                        *op += md_delta;
+                                    }
+                                }
+                            }
+                            METADATA_LOCATION => {
+                                // [isDistinct, line, col, scope_1based, inlinedAt_1based, ...]
+                                if mops.len() >= 4 && mops[3] > orig_md_count {
+                                    mops[3] += md_delta;
+                                }
+                                if mops.len() >= 5 && mops[4] > orig_md_count {
+                                    mops[4] += md_delta;
+                                }
+                            }
+                            _ => return None,
+                        }
+                        mrecs.push((mrc, mops));
+                    }
+                    out_fitems.push(OutFnItem::FnMetadata { w: mw_fn, has_strings, recs: mrecs });
+                }
+                BlockItem::Subblock {
+                    id: METADATA_ATTACHMENT_BLOCK,
+                    w: aw,
+                    bit_start: as_bit,
+                    bit_end: ae_bit,
+                    ..
+                } => {
+                    // Instruction indices are unchanged (zero instructions inserted), while
+                    // function-local metadata IDs `>= orig_md_count` shift by `+md_delta`.
+                    let ainit =
+                        blockinfo.get(&METADATA_ATTACHMENT_BLOCK).map_or(&[][..], Vec::as_slice);
+                    let aitems = parse_block_items(bitcode, as_bit, ae_bit, aw, ainit)?;
+                    let mut arecs = Vec::with_capacity(aitems.len());
+                    for ai in aitems {
+                        let BlockItem::Record(arc, mut aops) = ai else {
+                            return None;
+                        };
+                        if arc == METADATA_ATTACHMENT {
+                            let start = aops.len() % 2;
+                            let mut k = start + 1;
+                            while k < aops.len() {
+                                if aops[k] >= orig_md_count {
+                                    aops[k] += md_delta;
+                                }
+                                k += 2;
+                            }
+                        }
+                        arecs.push((arc, aops));
+                    }
+                    out_fitems.push(OutFnItem::FnMdAttachment(aw, arecs));
                 }
                 BlockItem::Subblock { id, w: sw, raw, .. } => {
                     out_fitems.push(OutFnItem::RawSubblock { id, w: sw, raw });
@@ -3720,17 +4519,53 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                 }
             };
 
-            let emit_new_decls = |w: &mut W, new_fns: &[NewModFn], new_fn_strtab: &[(usize, usize)]| {
+            let emit_new_mod_vals = |w: &mut W| {
+                if emit_fc_section {
+                    w.unabbrev(mw, MODULE_CODE_SECTIONNAME, &bytes_as_u64s(b"air.fc_initializer"));
+                }
+                // 1) Function-constant initializer globals (`addrspace(2)`, `externally_initialized`).
+                for (_, &(soff, slen)) in new_gvs.iter().zip(new_gv_strtab.iter()) {
+                    // Version 2 MODULE_CODE_GLOBALVAR:
+                    // [strtab_off, strtab_sz, pointee_ty, (as<<2)|explicit(2)|const(1), initid,
+                    //  linkage(LinkOnceODR=19), align(8->4), section, vis(Hidden=1), threadlocal(0),
+                    //  unnamed_addr(0), externally_initialized(1), dllstorage(0), comdat(0), attrs(0), preemption(1)]
+                    w.unabbrev(
+                        mw,
+                        MODULE_CODE_GLOBALVAR,
+                        &[
+                            soff as u64,
+                            slen as u64,
+                            t.i64,
+                            (2u64 << 2) | 2 | 1,
+                            undef_i64_vid + 1,
+                            19,
+                            4,
+                            fc_section_idx,
+                            1,
+                            0,
+                            0,
+                            1,
+                            0,
+                            0,
+                            0,
+                            1,
+                        ],
+                    );
+                }
+                // 2) Helper declarations & definitions.
                 for (nf, &(soff, slen)) in new_fns.iter().zip(new_fn_strtab.iter()) {
-                    let (fnty, isproto, linkage, paramattr) = match nf {
-                        NewModFn::DeclAtomicGlobal { fnty, .. } => (*fnty, 1u64, 0u64, 0u64),
+                    let (fnty, isproto, linkage, paramattr, unnamed_addr) = match nf {
+                        NewModFn::DeclIsFcDefined { fnty, .. } => {
+                            (*fnty, 1u64, 0u64, is_fc_def_paramattr_idx, 0u64)
+                        }
+                        NewModFn::DeclAtomicGlobal { fnty, .. } => (*fnty, 1u64, 0u64, 0u64, 0u64),
                         NewModFn::SlowReadInt { fnty, .. }
                         | NewModFn::SlowReadF32 { fnty, .. } => {
-                            (*fnty, 0u64, 3u64, slow_read_paramattr_idx)
+                            (*fnty, 0u64, 3u64, slow_read_paramattr_idx, 2u64)
                         }
                         NewModFn::SlowWriteInt { fnty, .. }
                         | NewModFn::SlowWriteF32 { fnty, .. } => {
-                            (*fnty, 0u64, 3u64, slow_write_paramattr_idx)
+                            (*fnty, 0u64, 3u64, slow_write_paramattr_idx, 2u64)
                         }
                         NewModFn::Wrapper { fnty, op, .. } => {
                             let pa = if op.is_readonly() {
@@ -3738,7 +4573,7 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                             } else {
                                 wrap_mut_paramattr_idx
                             };
-                            (*fnty, 0u64, 3u64, pa)
+                            (*fnty, 0u64, 3u64, pa, 2u64)
                         }
                     };
                     // Version 2 MODULE_CODE_FUNCTION:
@@ -3746,25 +4581,52 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                     w.unabbrev(
                         mw,
                         MODULE_CODE_FUNCTION,
-                        &[soff as u64, slen as u64, fnty, 0, isproto, linkage, paramattr, 0, 0, 0, 0, 2],
+                        &[
+                            soff as u64,
+                            slen as u64,
+                            fnty,
+                            0,
+                            isproto,
+                            linkage,
+                            paramattr,
+                            0,
+                            0,
+                            0,
+                            0,
+                            unnamed_addr,
+                        ],
                     );
                 }
+                // 3) Module constants: `i64 undef` + `i32 fc_index` per injected function constant.
+                let c_at = w.enter(mw, CONSTANTS_BLOCK, 4);
+                w.unabbrev(4, CST_CODE_SETTYPE, &[t.i64]);
+                w.unabbrev(4, CST_CODE_UNDEF, &[]);
+                w.unabbrev(4, CST_CODE_SETTYPE, &[t.i32]);
+                for gv in &new_gvs {
+                    w.unabbrev(4, CST_CODE_INTEGER, &[encode_svbr(gv.fc_index as i64)]);
+                }
+                w.end(4, c_at);
             };
 
             let emit_new_bodies =
                 |w: &mut W, new_fns: &[NewModFn], vst_fn_entries: &mut Vec<(u64, usize)>| {
                     for (i, nf) in new_fns.iter().enumerate() {
-                        let vid = orig_m + i as u64;
+                        let vid = new_fn_base_vid + i as u64;
                         let enter_word = match nf {
-                            NewModFn::DeclAtomicGlobal { .. } => continue,
-                            NewModFn::SlowReadInt { ret_struct_ty, .. } => {
-                                emit_read_int_slow(w, mw, new_m, t, *ret_struct_ty)
+                            NewModFn::DeclIsFcDefined { .. }
+                            | NewModFn::DeclAtomicGlobal { .. } => continue,
+                            NewModFn::SlowReadInt { ret_struct_ty, fc, .. } => {
+                                emit_read_int_slow(w, mw, new_m, t, *ret_struct_ty, *fc)
                             }
-                            NewModFn::SlowReadF32 { ret_struct_ty, .. } => {
-                                emit_read_f32_slow(w, mw, new_m, t, *ret_struct_ty)
+                            NewModFn::SlowReadF32 { ret_struct_ty, fc, .. } => {
+                                emit_read_f32_slow(w, mw, new_m, t, *ret_struct_ty, *fc)
                             }
-                            NewModFn::SlowWriteInt { .. } => emit_write_int_slow(w, mw, new_m, t),
-                            NewModFn::SlowWriteF32 { .. } => emit_write_f32_slow(w, mw, new_m, t),
+                            NewModFn::SlowWriteInt { fc, .. } => {
+                                emit_write_int_slow(w, mw, new_m, t, *fc)
+                            }
+                            NewModFn::SlowWriteF32 { fc, .. } => {
+                                emit_write_f32_slow(w, mw, new_m, t, *fc)
+                            }
                             NewModFn::Wrapper {
                                 op,
                                 tex_tid,
@@ -3773,6 +4635,7 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                                 orig_param_count,
                                 slow_vid_and_fnty,
                                 atomic_global_vid_and_fnty,
+                                fc,
                                 ..
                             } => emit_wrapper_fn(
                                 w,
@@ -3786,6 +4649,7 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                                 *orig_param_count,
                                 *slow_vid_and_fnty,
                                 *atomic_global_vid_and_fnty,
+                                *fc,
                             ),
                         };
                         vst_fn_entries.push((vid, enter_word));
@@ -3793,9 +4657,9 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                 };
 
             for (idx, it) in m_items.iter().enumerate() {
-                if idx == first_fn_block_idx && !inserted_new_decls {
+                if idx == insert_mod_vals_idx && !inserted_new_decls {
                     inserted_new_decls = true;
-                    emit_new_decls(&mut w, &new_fns, &new_fn_strtab);
+                    emit_new_mod_vals(&mut w);
                 }
                 match it {
                     BlockItem::Record(MODULE_CODE_VSTOFFSET, _) => {
@@ -3851,6 +4715,46 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                                 w.unabbrev(*sub_w, *prc, props);
                             }
                             w.end(*sub_w, p_at);
+                        } else if idx == md_block_idx {
+                            let md_str_abbrev_id =
+                                4 + blockinfo.get(&METADATA_BLOCK).map_or(0, Vec::len) as u64;
+                            let min_w = (64 - md_str_abbrev_id.leading_zeros()).max(4);
+                            let md_w = (*sub_w).max(min_w);
+                            let md_at = w.enter(mw, METADATA_BLOCK, md_w);
+                            if md_has_strings_blob {
+                                // DEFINE_ABBREV: [Literal(35), Vbr(6), Vbr(6), Blob]
+                                w.put(2, md_w);
+                                w.vbr(4, 5);
+                                w.put(1, 1);
+                                w.vbr(METADATA_STRINGS, 8);
+                                w.put(0, 1);
+                                w.put(2, 3); // Vbr
+                                w.vbr(6, 5);
+                                w.put(0, 1);
+                                w.put(2, 3); // Vbr
+                                w.vbr(6, 5);
+                                w.put(0, 1);
+                                w.put(5, 3); // Blob
+                            }
+                            for (mrc, mrops) in &kept_md_records {
+                                if *mrc == METADATA_STRINGS && mrops.len() >= 2 {
+                                    w.put(md_str_abbrev_id, md_w);
+                                    w.vbr(mrops[0], 6);
+                                    w.vbr(mrops[1], 6);
+                                    let blob_len = mrops.len() - 2;
+                                    w.vbr(blob_len as u64, 6);
+                                    w.align();
+                                    w.out.reserve(blob_len);
+                                    for &byte in &mrops[2..] {
+                                        w.out.push(byte as u8);
+                                    }
+                                    w.bit = w.out.len() * 8;
+                                    w.align();
+                                } else {
+                                    w.unabbrev(md_w, *mrc, mrops);
+                                }
+                            }
+                            w.end(md_w, md_at);
                         } else if *sbid == BLOCKINFO {
                             w.copy_subblock(mw, *sbid, *sub_w, sraw);
                             cur_mod_abbrevs += blockinfo.get(&MODULE_BLOCK).map_or(0, Vec::len);
@@ -3878,6 +4782,53 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
                                             w.unabbrev(vw, *vrc, vrops);
                                         }
                                         w.end(vw, v_at);
+                                    }
+                                    OutFnItem::FnMetadata { w: mw_fn, has_strings, recs } => {
+                                        let md_str_abbrev_id = 4
+                                            + blockinfo.get(&METADATA_BLOCK).map_or(0, Vec::len) as u64;
+                                        let min_w = (64 - md_str_abbrev_id.leading_zeros()).max(4);
+                                        let md_w = mw_fn.max(min_w);
+                                        let m_sub = w.enter(fw, METADATA_BLOCK, md_w);
+                                        if has_strings {
+                                            w.put(2, md_w);
+                                            w.vbr(4, 5);
+                                            w.put(1, 1);
+                                            w.vbr(METADATA_STRINGS, 8);
+                                            w.put(0, 1);
+                                            w.put(2, 3);
+                                            w.vbr(6, 5);
+                                            w.put(0, 1);
+                                            w.put(2, 3);
+                                            w.vbr(6, 5);
+                                            w.put(0, 1);
+                                            w.put(5, 3);
+                                        }
+                                        for (mrc, mrops) in &recs {
+                                            if *mrc == METADATA_STRINGS && mrops.len() >= 2 {
+                                                w.put(md_str_abbrev_id, md_w);
+                                                w.vbr(mrops[0], 6);
+                                                w.vbr(mrops[1], 6);
+                                                let blob_len = mrops.len() - 2;
+                                                w.vbr(blob_len as u64, 6);
+                                                w.align();
+                                                w.out.reserve(blob_len);
+                                                for &byte in &mrops[2..] {
+                                                    w.out.push(byte as u8);
+                                                }
+                                                w.bit = w.out.len() * 8;
+                                                w.align();
+                                            } else {
+                                                w.unabbrev(md_w, *mrc, mrops);
+                                            }
+                                        }
+                                        w.end(md_w, m_sub);
+                                    }
+                                    OutFnItem::FnMdAttachment(aw, arecs) => {
+                                        let a_at = w.enter(fw, METADATA_ATTACHMENT_BLOCK, aw);
+                                        for (arc, arops) in &arecs {
+                                            w.unabbrev(aw, *arc, arops);
+                                        }
+                                        w.end(aw, a_at);
                                     }
                                     OutFnItem::RawSubblock { id: rid, w: rw, raw: rraw } => {
                                         w.copy_subblock(fw, rid, rw, rraw);
@@ -3934,7 +4885,11 @@ pub fn rewrite_air_bitcode(bitcode: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    Some(w.out)
+    Some(RewrittenAir {
+        bytes: w.out,
+        has_read_fc: need_read_fc,
+        has_write_fc: need_write_fc,
+    })
 }
 
 #[cfg(test)]
