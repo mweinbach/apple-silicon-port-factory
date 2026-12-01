@@ -156,7 +156,11 @@ opt_default_off_nonzero!(pub(crate) opt_ib_bindless_war_env, "AW2_IB_BINDLESS_WA
 opt_default_on!(pub(crate) opt_rp_keep_write_env, "AW2_RP_KEEP_WRITE");
 opt_default_on!(pub(crate) opt_clear_keep_smart_env, "AW2_CLEAR_KEEP_SMART");
 opt_default_on!(pub(crate) opt_icb_batch_env, "AW2_ICB_BATCH");
-opt_default_off!(pub(crate) opt_clear_keep_dsv_env, "AW2_CLEAR_KEEP_DSV");
+opt_dual_default_on!(
+    pub(crate) opt_clear_keep_dsv_env,
+    "PORT_CLEAR_KEEP_DSV",
+    "AW2_CLEAR_KEEP_DSV"
+);
 opt_default_on!(pub(crate) opt_ib_exact_obl_env, "AW2_IB_EXACT_OBL");
 opt_default_off!(pub(crate) opt_list_barrier_tight_env, "AW2_LIST_BARRIER_TIGHT");
 opt_default_off!(pub(crate) opt_barrier_tight_v2_env, "AW2_BARRIER_TIGHT_V2");
@@ -185,7 +189,11 @@ opt_default_off!(pub(crate) opt_list_start_render_split_env, "AW2_LIST_START_REN
 opt_default_off!(pub(crate) opt_cs_mid_qb_defer_v3_env, "AW2_CS_MID_QB_DEFER_V3");
 opt_default_on!(pub(crate) opt_rp_keep_write_exact_env, "AW2_RP_KEEP_WRITE_EXACT");
 opt_default_off!(pub(crate) opt_ib_uav0_unbounded_exact_env, "AW2_IB_UAV0_UNBOUNDED_EXACT");
-opt_default_off!(pub(crate) opt_clear_prelist_overlap_env, "AW2_CLEAR_PRELIST_OVERLAP");
+opt_dual_default_on!(
+    pub(crate) opt_clear_prelist_overlap_env,
+    "PORT_CLEAR_PRELIST_OVERLAP",
+    "AW2_CLEAR_PRELIST_OVERLAP"
+);
 opt_default_off!(pub(crate) opt_cs_mid_qb_unpoison_v4_env, "AW2_CS_MID_QB_UNPOISON_V4");
 opt_default_on!(pub(crate) opt_ps_srv_class_exact_env, "AW2_PS_SRV_CLASS_EXACT");
 opt_default_off!(pub(crate) opt_desc_table_res_exact_env, "AW2_DESC_TABLE_RES_EXACT");
@@ -197,11 +205,19 @@ opt_dual_default_on!(pub(crate) opt_rp_split_exact_keep_env, "PORT_RP_SPLIT_EXAC
 opt_dual_default_on!(pub(crate) opt_clear_cs_tile4_env, "PORT_CLEAR_CS_TILE4", "AW2_CLEAR_CS_TILE4");
 opt_default_off!(pub(crate) opt_list_boundary_overlap_env, "AW2_LIST_BOUNDARY_OVERLAP");
 opt_default_off!(pub(crate) opt_cs_intra_barrier_exact_env, "AW2_CS_INTRA_BARRIER_EXACT");
-opt_default_off!(pub(crate) opt_clear_pass_fold_v2_env, "AW2_CLEAR_PASS_FOLD_V2");
+opt_dual_default_on!(
+    pub(crate) opt_clear_pass_fold_v2_env,
+    "PORT_CLEAR_PASS_FOLD_V2",
+    "AW2_CLEAR_PASS_FOLD_V2"
+);
 opt_default_off!(pub(crate) opt_cs_to_ps_overlap_env, "AW2_CS_TO_PS_OVERLAP");
 opt_default_on!(pub(crate) opt_cs_to_ps_overlap_v2_env, "AW2_CS_TO_PS_OVERLAP_V2");
 opt_default_off!(pub(crate) opt_gfx_to_ps_overlap_env, "AW2_GFX_TO_PS_OVERLAP");
-opt_default_off!(pub(crate) opt_clear_isolate_coalesce_env, "AW2_CLEAR_ISOLATE_COALESCE");
+opt_dual_default_on!(
+    pub(crate) opt_clear_isolate_coalesce_env,
+    "PORT_CLEAR_ISOLATE_COALESCE",
+    "AW2_CLEAR_ISOLATE_COALESCE"
+);
 opt_dual_default_on!(
     pub(crate) opt_queue_start_stage_exact_env,
     "PORT_QUEUE_START_STAGE_EXACT",
@@ -209,7 +225,11 @@ opt_dual_default_on!(
 );
 opt_default_off!(pub(crate) opt_ps_to_cs_overlap_env, "AW2_PS_TO_CS_OVERLAP");
 opt_default_off!(pub(crate) opt_gfx_to_ps_overlap_v2_env, "AW2_GFX_TO_PS_OVERLAP_V2");
-opt_default_off!(pub(crate) opt_clear_zero_qb_coalesce_env, "AW2_CLEAR_ZERO_QB_COALESCE");
+opt_dual_default_on!(
+    pub(crate) opt_clear_zero_qb_coalesce_env,
+    "PORT_CLEAR_ZERO_QB_COALESCE",
+    "AW2_CLEAR_ZERO_QB_COALESCE"
+);
 opt_dual_default_on!(
     pub(crate) opt_cs_intra_barrier_v2_env,
     "PORT_CS_INTRA_BARRIER_V2",

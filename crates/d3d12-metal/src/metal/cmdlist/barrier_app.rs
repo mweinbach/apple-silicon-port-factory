@@ -533,7 +533,7 @@ impl CommandList {
                         stats::inc(&stats::c::clear_zero_qb_coalesce);
                     }
                 }
-                self.consume_frag_rt_pend_for_clear(targets, cap_frag);
+                self.consume_frag_rt_pend_for_clear(targets, cap_frag, &cap_req);
                 vtx_after = MTLStages::empty();
                 vtx_req = [0; 7];
                 frag_after = cap_frag;
@@ -2668,7 +2668,10 @@ impl CommandList {
                                 if !is_clean_res {
                                     local_rt_poison = true;
                                 } else if s1 == 0 || (eff_s1 & (0x4 | 0x10 | 0x20 | 0x1000)) != 0 {
-                                    local_rt_frag.push((r, st_after));
+                                    let rt_only = s1 != 0
+                                        && eff_s1 != 0
+                                        && (eff_s1 & !(0x4 | 0x10)) == 0;
+                                    local_rt_frag.push((r, st_after, rt_only));
                                 } else {
                                     local_non_rt_frag |= st_after;
                                 }
@@ -2680,7 +2683,7 @@ impl CommandList {
                             && item_before == S::Fragment
                             && item_soft == [S::empty(); 2]
                         {
-                            local_rt_frag.push((r, st_after));
+                            local_rt_frag.push((r, st_after, true));
                         } else if item_before == S::All || item_before.contains(S::Fragment) {
                             if r == 0 {
                                 local_rt_poison = true;
@@ -2802,7 +2805,7 @@ impl CommandList {
                                     res.placed_in.is_none() && (res.desc.Flags & SIMUL == 0)
                                 };
                             if is_clean_res {
-                                local_rt_frag.push((r, uav_after));
+                                local_rt_frag.push((r, uav_after, false));
                             } else {
                                 local_rt_poison = true;
                             }
@@ -3680,8 +3683,8 @@ impl CommandList {
                         self.bar.frag_non_rt_after |= local_non_rt_frag;
                         merge_req_for_after(&mut self.bar.frag_non_rt_req, local_non_rt_frag, &req);
                     }
-                    for &(r, ia) in &local_rt_frag {
-                        self.push_frag_rt_pend(r, ia, &req);
+                    for &(r, ia, rt_only) in &local_rt_frag {
+                        self.push_frag_rt_pend(r, ia, &req, rt_only);
                     }
                 }
             }
@@ -3749,8 +3752,8 @@ impl CommandList {
                         self.bar.frag_non_rt_after |= local_non_rt_frag;
                         merge_req_for_after(&mut self.bar.frag_non_rt_req, local_non_rt_frag, &req);
                     }
-                    for &(r, ia) in &local_rt_frag {
-                        self.push_frag_rt_pend(r, ia, &req);
+                    for &(r, ia, rt_only) in &local_rt_frag {
+                        self.push_frag_rt_pend(r, ia, &req, rt_only);
                     }
                 }
             }
@@ -3800,8 +3803,8 @@ impl CommandList {
                         self.bar.frag_non_rt_after |= local_non_rt_frag;
                         merge_req_for_after(&mut self.bar.frag_non_rt_req, local_non_rt_frag, &req);
                     }
-                    for &(r, ia) in &local_rt_frag {
-                        self.push_frag_rt_pend(r, ia, &req);
+                    for &(r, ia, rt_only) in &local_rt_frag {
+                        self.push_frag_rt_pend(r, ia, &req, rt_only);
                     }
                 }
             }
@@ -4041,7 +4044,7 @@ impl CommandList {
     fn restore_bar_scratch(
         &mut self,
         mut res: Vec<usize>,
-        mut local_rt_frag: Vec<(usize, MTLStages)>,
+        mut local_rt_frag: Vec<(usize, MTLStages, bool)>,
         mut local_soft_items: [Vec<(usize, MTLStages, MTLStages)>; 2],
         mut read_soft_items: [Vec<(usize, MTLStages, MTLStages)>; 2],
         mut cs_mid_items: Vec<(usize, MTLStages, MTLStages, MTLStages)>,

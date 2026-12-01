@@ -12,7 +12,11 @@ fn g49_env_defaults_are_off_and_exe_zero_winners_stay_on() {
     assert!(l.opts.opt_cs_to_ps_overlap_v2, "AW2_CS_TO_PS_OVERLAP_V2 must remain Default-ON");
     assert!(!l.opts.opt_ps_to_cs_overlap, "AW2_PS_TO_CS_OVERLAP must default OFF");
     assert!(!l.opts.opt_gfx_to_ps_overlap_v2, "AW2_GFX_TO_PS_OVERLAP_V2 must default OFF");
-    assert!(!l.opts.opt_clear_zero_qb_coalesce, "AW2_CLEAR_ZERO_QB_COALESCE must default OFF");
+    assert!(l.opts.opt_clear_zero_qb_coalesce, "PORT_CLEAR_ZERO_QB_COALESCE must default ON");
+    assert!(l.opts.opt_clear_pass_fold_v2, "PORT_CLEAR_PASS_FOLD_V2 must default ON");
+    assert!(l.opts.opt_clear_isolate_coalesce, "PORT_CLEAR_ISOLATE_COALESCE must default ON");
+    assert!(l.opts.opt_clear_keep_dsv, "PORT_CLEAR_KEEP_DSV must default ON");
+    assert!(l.opts.opt_clear_prelist_overlap, "PORT_CLEAR_PRELIST_OVERLAP must default ON");
     assert!(
         l.opts.opt_cs_intra_barrier_v2,
         "PORT_CS_INTRA_BARRIER_V2 promoted to Default-ON"
@@ -486,6 +490,9 @@ fn g49_c_clear_zero_qb_coalesce_isolates_untouched_rt_from_sibling_transition() 
 
     let run_case = |enable_c: bool| -> (u64, u64, bool, u32, u32, u32) {
         let mut l = CommandList::new(ListType::Direct).unwrap();
+        // Isolate `opt_clear_zero_qb_coalesce` in this A/B test.
+        l.opts.opt_clear_pass_fold_v2 = false;
+        l.opts.opt_clear_isolate_coalesce = false;
         l.opts.opt_clear_zero_qb_coalesce = enable_c;
         let c0 = stats::c::clear_zero_qb_coalesce.load(Relaxed);
         let qf0 = stats::c::q_barrier_frag.load(Relaxed);
@@ -569,6 +576,111 @@ fn g49_c_clear_zero_qb_coalesce_isolates_untouched_rt_from_sibling_transition() 
     assert_eq!(pa_on, 0xff00_ff00);
     assert_eq!(pb_on, 0xff00_00ff);
     assert_eq!(pc_on, 0xffff_0000);
+}
+
+#[test]
+fn clear_zero_qb_coalesce_preserves_non_rt_only_frag_obligation_on_gpu() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const STATE_COMMON: u32 = 0x0;
+    const STATE_RENDER_TARGET: u32 = 0x4;
+    const STATE_COPY_SOURCE: u32 = 0x800;
+    const STATE_COPY_DEST: u32 = 0x400;
+
+    if crate::metal::device().is_none() {
+        return;
+    }
+    let rt_a = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
+    let rt_b = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
+    let rb_a = test_buffer(4096, heap_type::READBACK, 0);
+    let rb_b = test_buffer(4096, heap_type::READBACK, 0);
+    let rtv_a = TargetView::rtv(&rt_a, None).unwrap();
+    let rtv_b = TargetView::rtv(&rt_b, None).unwrap();
+    let a_id = &rt_a as *const Resource as usize;
+    let b_id = &rt_b as *const Resource as usize;
+
+    let q = Queue::new(ListType::Direct, "clear_zero_qb_rt_only queue").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let _guard = gpu_stats_lock();
+
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    assert!(l.opts.opt_clear_zero_qb_coalesce);
+    assert!(l.opts.opt_clear_pass_fold_v2);
+    l.begin(&alloc).unwrap();
+
+    // Anchor pre-list stages with a Blit clear on `rt_a` via a real copy (`COPY_DEST`),
+    // then transition `rt_a` `COPY_DEST -> COMMON (s1 == 0)`: under `PORT_CLEAR_ZERO_QB_COALESCE`,
+    // `rt_a` enters `frag_rt_pend` with `rt_only = false` so unrelated clears (`rt_b`) still get
+    // zero queue barrier, while a standalone clear on `rt_a` itself MUST NOT retire `rt_a`'s
+    // `Blit -> Fragment` obligation (needed by a subsequent Fragment SRV read of another subresource).
+    let src_up = test_buffer(4096, heap_type::UPLOAD, 0);
+    unsafe {
+        std::ptr::write_bytes(src_up.cpu_ptr().unwrap(), 0x5a, 4096);
+    }
+    let fp = PlacedFootprint {
+        offset: 0,
+        format: RGBA8_UNORM,
+        width: 4,
+        height: 4,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+    l.copy_texture_region(CopyLoc::Subresource(&rt_a, 0), [0, 0, 0], CopyLoc::Footprint(&src_up, fp), None)
+        .unwrap();
+    l.end_encoder();
+    l.barrier_list_with(
+        &[Barrier::Transition(a_id, STATE_COPY_DEST, STATE_COMMON)],
+        true,
+        false,
+    );
+    assert!(
+        l.bar.split_pend.frag_after.contains(MTLStages::Blit),
+        "COPY_DEST -> COMMON must record Blit -> Fragment obligation"
+    );
+
+    // 1. Standalone clear on unrelated `rt_b`: MUST emit 0 Fragment queue barriers and keep `rt_a`'s
+    //    `Blit -> Fragment` obligation pending.
+    unsafe {
+        l.clear_rtv(&rtv_b, [0.0, 1.0, 0.0, 1.0], &[]).unwrap();
+    }
+    let qf0 = stats::c::q_barrier_frag.load(Relaxed);
+    l.flush_clears(&stats::c::cf_close, |p| p.view.resource == b_id).unwrap();
+    let qf_b = stats::c::q_barrier_frag.load(Relaxed) - qf0;
+    assert_eq!(qf_b, 0, "unrelated rt_b clear must still get zero queue barrier");
+    assert!(
+        l.bar.split_pend.frag_after.contains(MTLStages::Blit),
+        "rt_a's COMMON Blit -> Fragment obligation must survive rt_b clear"
+    );
+
+    // 2. Standalone clear on `rt_a` itself: MUST wait on `Blit` (via `defer_frag_after`), AND MUST
+    //    NOT delete `rt_a`'s non-rt_only `COMMON` obligation from `split_pend.frag_after`!
+    unsafe {
+        l.clear_rtv(&rtv_a, [1.0, 0.0, 0.0, 1.0], &[]).unwrap();
+    }
+    l.flush_clears(&stats::c::cf_close, |p| p.view.resource == a_id).unwrap();
+    assert!(
+        l.bar.split_pend.frag_after.contains(MTLStages::Blit),
+        "standalone clear on rt_a must NOT retire non-rt_only (COMMON) Blit -> Fragment obligation"
+    );
+
+    l.barrier_list_with(
+        &[
+            Barrier::Transition(a_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE),
+            Barrier::Transition(b_id, STATE_RENDER_TARGET, STATE_COPY_SOURCE),
+        ],
+        true,
+        false,
+    );
+    l.copy_texture_region(CopyLoc::Footprint(&rb_a, fp), [0, 0, 0], CopyLoc::Subresource(&rt_a, 0), None)
+        .unwrap();
+    l.copy_texture_region(CopyLoc::Footprint(&rb_b, fp), [0, 0, 0], CopyLoc::Subresource(&rt_b, 0), None)
+        .unwrap();
+    l.close().unwrap();
+    q.submit(&[&l.cb]);
+    q.wait_idle();
+    alloc.reset();
+    assert_eq!(buf_words(&rb_a, 1)[0], 0xff00_00ff);
+    assert_eq!(buf_words(&rb_b, 1)[0], 0xff00_ff00);
 }
 
 #[test]

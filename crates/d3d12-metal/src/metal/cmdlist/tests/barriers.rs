@@ -122,6 +122,8 @@ fn clear_overlap_exact_prevents_fragment_reinjection_in_post_clear_compute_and_o
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.opts.opt_uav0_clear_overlap = true;
     l.opts.opt_clear_overlap_exact = true;
+    l.opts.opt_clear_keep_dsv = false;
+    l.opts.opt_clear_pass_fold_v2 = false;
 
     let tex_src = test_texture(4, 1, RGBA32_FLOAT, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
     let ds_shadow = test_texture(8, 8, D32_S8, resource_flags::ALLOW_DEPTH_STENCIL);
@@ -690,6 +692,8 @@ fn stagesync_barrier_v2_skips_transitive_mid_pass_barriers_and_keeps_clear_tex_a
     let alloc = CommandAllocator::new(ListType::Direct).unwrap();
     let mut l = CommandList::new(ListType::Direct).unwrap();
     l.opts.opt_stagesync_barrier_v2 = true;
+    l.opts.opt_clear_keep_dsv = false;
+    l.opts.opt_clear_pass_fold_v2 = false;
 
     let tex_src = test_texture(4, 1, RGBA32_FLOAT, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
     let rt_simul = test_texture(

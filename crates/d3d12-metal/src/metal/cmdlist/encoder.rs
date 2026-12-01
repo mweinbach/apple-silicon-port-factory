@@ -384,10 +384,14 @@ impl CommandList {
                                         || (kw.eff_s1 & (0x4 | 0x10 | 0x20 | 0x1000)) != 0
                                     {
                                         if !self.bar.frag_rt_poisoned {
+                                            let rt_only = !kw.is_uav_barrier
+                                                && kw.eff_s1 != 0
+                                                && (kw.eff_s1 & !(0x4 | 0x10)) == 0;
                                             self.push_frag_rt_pend(
                                                 kw.r,
                                                 kw.split.frag_after,
                                                 &kw.split.frag_req,
+                                                rt_only,
                                             );
                                         }
                                     } else {

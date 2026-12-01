@@ -512,21 +512,33 @@ impl CommandList {
     }
 
     #[inline]
-    pub(super) fn push_frag_rt_pend(&mut self, r: usize, ia: MTLStages, req: &[u32; 7]) {
+    pub(super) fn push_frag_rt_pend(
+        &mut self,
+        r: usize,
+        ia: MTLStages,
+        req: &[u32; 7],
+        rt_only: bool,
+    ) {
         if r == 0 || ia.is_empty() {
             return;
         }
         if let Some(ex) = self.bar.frag_rt_pend.iter_mut().find(|e| e.0 == r) {
             ex.1 |= ia;
             merge_req_for_after(&mut ex.2, ia, req);
+            ex.3 &= rt_only;
         } else {
             let mut r_req = [0u32; 7];
             merge_req_for_after(&mut r_req, ia, req);
-            self.bar.frag_rt_pend.push((r, ia, r_req));
+            self.bar.frag_rt_pend.push((r, ia, r_req, rt_only));
         }
     }
 
-    pub(super) fn consume_frag_rt_pend_for_clear(&mut self, targets: &[usize], cap_frag: MTLStages) {
+    pub(super) fn consume_frag_rt_pend_for_clear(
+        &mut self,
+        targets: &[usize],
+        cap_frag: MTLStages,
+        cap_req: &[u32; 7],
+    ) {
         if !self.clear_isolate_active()
             || self.bar.frag_rt_poisoned
             || targets.is_empty()
@@ -535,15 +547,25 @@ impl CommandList {
             return;
         }
         let mut check_union = self.bar.frag_non_rt_after;
-        for &(_, ia, _) in &self.bar.frag_rt_pend {
+        for &(_, ia, _, _) in &self.bar.frag_rt_pend {
             check_union |= ia;
         }
         if check_union != self.bar.split_pend.frag_after {
             return;
         }
         let mut consumed = false;
-        self.bar.frag_rt_pend.retain(|&(r, ia, _)| {
-            if targets.contains(&r) && (cap_frag == MTLStages::All || cap_frag.contains(ia)) {
+        self.bar.frag_rt_pend.retain(|&(r, ia, ref ireq, rt_only)| {
+            // Only pure RENDER_TARGET | DEPTH_WRITE obligations (`rt_only`) can be retired by
+            // a standalone clear pass on `r` (subsequent draws attaching `r` synchronize via
+            // `self.bar.written`). Obligations from `COMMON`, `DEPTH_READ`, mixed SRV/RT, or
+            // `Barrier::Uav` must stay pending so later Fragment SRV/UAV reads of `r` wait.
+            let covered = cap_frag == MTLStages::All
+                || (cap_frag.contains(ia)
+                    && STAGE_BITS
+                        .iter()
+                        .enumerate()
+                        .all(|(pi, &pbit)| !ia.contains(pbit) || cap_req[pi] >= ireq[pi]));
+            if rt_only && targets.contains(&r) && covered {
                 consumed = true;
                 false
             } else {
@@ -558,7 +580,7 @@ impl CommandList {
                 self.bar.frag_non_rt_after,
                 &self.bar.frag_non_rt_req,
             );
-            for &(_, ia, ref ireq) in &self.bar.frag_rt_pend {
+            for &(_, ia, ref ireq, _) in &self.bar.frag_rt_pend {
                 new_after |= ia;
                 merge_req_for_after(&mut new_req, ia, ireq);
             }
