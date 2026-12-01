@@ -40,6 +40,8 @@ pub use graphics::{
 };
 pub(crate) use graphics::{apply_color_attachments, resolve_render_targets_and_blend};
 #[cfg(test)]
+pub(crate) use graphics::can_elide_null_fragment;
+#[cfg(test)]
 pub(crate) use graphics::resolve_render_targets_and_blend_with;
 pub(crate) use opts::RenderPsoStateKey;
 pub use opts::{

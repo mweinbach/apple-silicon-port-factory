@@ -167,6 +167,77 @@ pub(crate) fn resolve_render_targets_and_blend(
     })
 }
 
+/// PSO-cache key salt applied only when null-fragment elision disables a masked-out
+/// (`write_mask == None`) attachment's fixed-function blend state under `pso_opt_v2 == false`,
+/// ensuring archive keys stay bijective with the Metal descriptor (`"NULLPSB1"`).
+pub(crate) const NULL_PS_BLEND_DISABLE_SALT: u128 = 0x4e55_4c4c_5053_4231_u128;
+
+/// Fail-closed check proving that a compiled pixel shader has zero observable GPU side
+/// effects for the given pipeline state and can be elided (`fragmentFunctionDescriptor = None`)
+/// to enable Apple Silicon hardware depth/stencil-only rasterization throughput:
+/// - Every active color attachment has `write_mask == None` (or there are zero active RTVs).
+/// - Alpha-to-coverage, unsupported logic ops, and static `sample_mask` are inactive.
+/// - The fragment shader never discards/clips (`StageInfo::Fragment { discards: false, .. }`).
+/// - MSC reflection proves zero buffer/texture UAV writes (`ResourceUsages & (4 | 16) == 0`
+///   and `!shader_writes_uav(true)`).
+/// - DXBC container inspection (`Container::ps_has_only_target_outputs`) proves pixel stage,
+///   zero `PSV0` `DepthOutput`, zero `StencilRef`/`ROVs`/`SamplerFeedback`/int64-atomic SFI0
+///   bits, and strictly `SV_Target`-only (or empty) `OSG1`/`OSG5`/`OSGN` output signature.
+pub(crate) fn can_elide_null_fragment(
+    ps_dxil: &[u8],
+    ps: &CompiledShader,
+    rs: &RootSignature,
+    blend: &BlendState,
+    mtl_rtvs: &[MTLPixelFormat; MAX_RENDER_TARGETS],
+    rtv_count: usize,
+    sample_mask_active: bool,
+) -> bool {
+    if blend.alpha_to_coverage
+        || blend.dual_source
+        || !blend.unsupported_logic_ops.is_empty()
+        || sample_mask_active
+    {
+        return false;
+    }
+    for (i, &pf) in mtl_rtvs.iter().enumerate().take(rtv_count) {
+        if pf != MTLPixelFormat::Invalid && blend.attachments[i].write_mask != MTLColorWriteMask::None {
+            return false;
+        }
+    }
+    if !matches!(ps.reflection.info, StageInfo::Fragment { discards: false, .. }) {
+        return false;
+    }
+    let Some(ru) = super::reflection::msc_resource_usages(ps) else {
+        return false;
+    };
+    if (ru & (4 | 16)) != 0 {
+        return false;
+    }
+    let ps_sum = ShaderStageSummary::new(ps_dxil, ps, rs);
+    if ps_sum.shader_writes_uav(true) {
+        return false;
+    }
+    dxil_metal::dxbc::Container::parse(ps_dxil)
+        .is_ok_and(|c| c.ps_has_only_target_outputs())
+}
+
+#[inline]
+pub(crate) fn elided_null_ps_needs_blend_disable(
+    elided_null_ps: bool,
+    pso_opt_v2: bool,
+    blend: &BlendState,
+    mtl_rtvs: &[MTLPixelFormat; MAX_RENDER_TARGETS],
+    rtv_count: usize,
+) -> bool {
+    elided_null_ps
+        && !pso_opt_v2
+        && mtl_rtvs
+            .iter()
+            .enumerate()
+            .take(rtv_count)
+            .any(|(i, &pf)| pf != MTLPixelFormat::Invalid && blend.attachments[i].enabled)
+}
+
 /// Applies validated color-attachment pixel formats and blend states to a Metal 4
 /// render or mesh pipeline descriptor's color attachment array.
 pub(crate) fn apply_color_attachments(
@@ -1237,10 +1308,32 @@ impl GraphicsPipeline {
         if d.sample_mask & full != full {
             ps_opts.sample_mask = Some(d.sample_mask);
         }
-        let ps = match d.ps {
-            Some(b) => Some(compile(ShaderStage::Fragment, b, &rs, &ps_opts)?),
-            None => None,
+        let (ps, elided_null_ps) = match d.ps {
+            Some(b) => {
+                let compiled = compile(ShaderStage::Fragment, b, &rs, &ps_opts)?;
+                if can_elide_null_fragment(
+                    b,
+                    &compiled,
+                    &rs,
+                    &blend,
+                    &mtl_rtvs,
+                    rtv_count,
+                    ps_opts.sample_mask.is_some(),
+                ) {
+                    (None, true)
+                } else {
+                    (Some(compiled), false)
+                }
+            }
+            None => (None, false),
         };
+        let disable_elided_blend = elided_null_ps_needs_blend_disable(
+            elided_null_ps,
+            pso_opt_v2,
+            &blend,
+            &mtl_rtvs,
+            rtv_count,
+        );
 
         let desc = MTL4RenderPipelineDescriptor::new();
         let vlib = library(&vs)?;
@@ -1375,7 +1468,7 @@ impl GraphicsPipeline {
         }
 
         let ca = desc.colorAttachments();
-        apply_color_attachments(&ca, &mtl_rtvs, rtv_count, &blend, pso_opt_v2);
+        apply_color_attachments(&ca, &mtl_rtvs, rtv_count, &blend, pso_opt_v2 || disable_elided_blend);
         unsafe { desc.setRasterSampleCount(d.sample_count.max(1) as usize) };
         desc.setAlphaToCoverageState(if blend.alpha_to_coverage {
             MTL4AlphaToCoverageState::Enabled
@@ -1392,6 +1485,9 @@ impl GraphicsPipeline {
         }
         if pso_opt_v2 {
             base_key ^= SHADER_PSO_OPT_V2_SALT;
+        }
+        if disable_elided_blend {
+            base_key ^= NULL_PS_BLEND_DISABLE_SALT;
         }
         let primary_base_key =
             if lazy_icb { base_key ^ 0x4e4f_5f49_4342_5f31_u128 } else { base_key };

@@ -213,6 +213,83 @@ impl<'a> Container<'a> {
     pub fn shader_hash(&self) -> Option<[u8; 16]> {
         self.part(FOURCC_HASH)?.get(4..20).map(|s| s.try_into().unwrap())
     }
+
+    /// Fail-closed check proving that this DXBC container is a pixel shader whose output
+    /// signature contains strictly color targets (`SV_Target*`, or zero outputs) — never
+    /// `SV_Depth`, `SV_DepthGreaterEqual`, `SV_DepthLessEqual`, `SV_StencilRef`,
+    /// `SV_Coverage`, or any unrecognized semantic — and declares no `PSV0` `DepthOutput`,
+    /// `StencilRef`, `ROVs`, `SamplerFeedback`, or int64 atomic feature flags.
+    pub fn ps_has_only_target_outputs(&self) -> bool {
+        const SFI0_FORBIDDEN: u64 =
+            (1 << 9) | (1 << 12) | (1 << 21) | (1 << 22) | (1 << 28);
+        if !self.program().is_some_and(|p| p.kind == ProgramKind::Pixel) {
+            return false;
+        }
+        if (self.feature_flags() & SFI0_FORBIDDEN) != 0 {
+            return false;
+        }
+        if let Some(psv) = self.part(FOURCC_PSV0) {
+            let Some(info_size) = rd32(psv, 0).map(|n| n as usize) else {
+                return false;
+            };
+            let Some(end) = info_size.checked_add(4) else {
+                return false;
+            };
+            if info_size < 4 || end > psv.len() {
+                return false;
+            }
+            // PSVRuntimeInfo0::PS::DepthOutput (u8 at byte 0 of PSVRuntimeInfo0).
+            if psv[4] != 0 {
+                return false;
+            }
+        }
+        let Some((d, stride, name_off_pos, sv_pos)) = [
+            (*b"OSG1", 32usize, 4usize, 12usize),
+            (*b"OSG5", 28usize, 4usize, 12usize),
+            (*b"OSGN", 24usize, 0usize, 8usize),
+        ]
+        .into_iter()
+        .find_map(|(fcc, stride, noff_p, sv_p)| {
+            self.part(fcc).map(|d| (d, stride, noff_p, sv_p))
+        }) else {
+            return false;
+        };
+        let Some(count) = rd32(d, 0).map(|n| n as usize) else {
+            return false;
+        };
+        let Some(table_end) = count.checked_mul(stride).and_then(|n| n.checked_add(8)) else {
+            return false;
+        };
+        if table_end > d.len() {
+            return false;
+        }
+        for i in 0..count {
+            let base = 8 + i * stride;
+            let (Some(noff), Some(sv)) = (
+                rd32(d, base + name_off_pos).map(|n| n as usize),
+                rd32(d, base + sv_pos),
+            ) else {
+                return false;
+            };
+            // Allow only D3D_NAME_UNDEFINED (0) or D3D_NAME_TARGET (64).
+            if sv != 0 && sv != 64 {
+                return false;
+            }
+            let Some(tail) = d.get(noff..) else {
+                return false;
+            };
+            let Some(nul) = tail.iter().position(|&b| b == 0) else {
+                return false;
+            };
+            let Ok(sem) = std::str::from_utf8(&tail[..nul]) else {
+                return false;
+            };
+            if !sem.eq_ignore_ascii_case("SV_Target") {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 /// Builds a DXBC container (with a valid checksum) from parts.
@@ -569,5 +646,102 @@ mod tests {
             assert_eq!(p.part(FOURCC_RTS0).unwrap(), &payload[..]);
             assert_eq!(p.part(*b"TEST").unwrap(), b"xyz");
         }
+    }
+
+    fn make_dxil_part(kind: u16) -> Vec<u8> {
+        let mut p = vec![0u8; 24];
+        let pv = ((kind as u32) << 16) | (6 << 4) | 5;
+        p[0..4].copy_from_slice(&pv.to_le_bytes());
+        p[8..12].copy_from_slice(b"DXIL");
+        p[12..16].copy_from_slice(&0x105u32.to_le_bytes());
+        p
+    }
+
+    fn make_osg1_part(entries: &[(&str, u32, u32)]) -> Vec<u8> {
+        let header_end = 8 + entries.len() * 32;
+        let mut out = vec![0u8; header_end];
+        out[0..4].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        out[4..8].copy_from_slice(&8u32.to_le_bytes());
+        for (i, &(name, idx, sv)) in entries.iter().enumerate() {
+            let noff = out.len() as u32;
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            let base = 8 + i * 32;
+            out[base + 4..base + 8].copy_from_slice(&noff.to_le_bytes());
+            out[base + 8..base + 12].copy_from_slice(&idx.to_le_bytes());
+            out[base + 12..base + 16].copy_from_slice(&sv.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn ps_has_only_target_outputs_accepts_target_only_and_rejects_depth_stencil_coverage() {
+        let dxil_ps = make_dxil_part(0);
+        let dxil_vs = make_dxil_part(1);
+        let psv_clean = {
+            let mut v = vec![0u8; 52];
+            v[0..4].copy_from_slice(&48u32.to_le_bytes());
+            v
+        };
+        let psv_depth = {
+            let mut v = psv_clean.clone();
+            v[4] = 1;
+            v
+        };
+
+        // Empty OSG1 (like PS_Nop) and SV_Target-only OSG1 (with sv=64 or sv=0) pass.
+        for osg in [
+            make_osg1_part(&[]),
+            make_osg1_part(&[("SV_Target", 0, 64), ("SV_TARGET", 1, 0)]),
+        ] {
+            let blob = build_container(&[
+                (FOURCC_DXIL, &dxil_ps),
+                (FOURCC_PSV0, &psv_clean),
+                (*b"OSG1", &osg),
+            ]);
+            assert!(Container::parse(&blob).unwrap().ps_has_only_target_outputs());
+        }
+
+        // SV_Depth (even with sv=0), SV_DepthGreaterEqual, SV_StencilRef, SV_Coverage fail.
+        for bad_osg in [
+            make_osg1_part(&[("SV_Depth", 0, 65)]),
+            make_osg1_part(&[("SV_Depth", 0, 0)]),
+            make_osg1_part(&[("SV_Target", 0, 64), ("SV_DepthLessEqual", 0, 68)]),
+            make_osg1_part(&[("SV_StencilRef", 0, 69)]),
+            make_osg1_part(&[("SV_Coverage", 0, 66)]),
+        ] {
+            let blob = build_container(&[
+                (FOURCC_DXIL, &dxil_ps),
+                (FOURCC_PSV0, &psv_clean),
+                (*b"OSG1", &bad_osg),
+            ]);
+            assert!(!Container::parse(&blob).unwrap().ps_has_only_target_outputs());
+        }
+
+        // PSV0 DepthOutput=1 fails even if OSG1 is empty.
+        let blob_psv_depth = build_container(&[
+            (FOURCC_DXIL, &dxil_ps),
+            (FOURCC_PSV0, &psv_depth),
+            (*b"OSG1", &make_osg1_part(&[])),
+        ]);
+        assert!(!Container::parse(&blob_psv_depth).unwrap().ps_has_only_target_outputs());
+
+        // Missing OSGN/OSG1/OSG5 fails closed; non-pixel stage fails closed; SFI0 StencilRef fails.
+        let blob_no_osg = build_container(&[(FOURCC_DXIL, &dxil_ps), (FOURCC_PSV0, &psv_clean)]);
+        assert!(!Container::parse(&blob_no_osg).unwrap().ps_has_only_target_outputs());
+
+        let blob_vs = build_container(&[
+            (FOURCC_DXIL, &dxil_vs),
+            (*b"OSG1", &make_osg1_part(&[])),
+        ]);
+        assert!(!Container::parse(&blob_vs).unwrap().ps_has_only_target_outputs());
+
+        let sfi0_stencil = (1u64 << 9).to_le_bytes();
+        let blob_sfi = build_container(&[
+            (FOURCC_DXIL, &dxil_ps),
+            (FOURCC_SFI0, &sfi0_stencil),
+            (*b"OSG1", &make_osg1_part(&[])),
+        ]);
+        assert!(!Container::parse(&blob_sfi).unwrap().ps_has_only_target_outputs());
     }
 }
