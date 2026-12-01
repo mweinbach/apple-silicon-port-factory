@@ -753,15 +753,16 @@ fn g40_split_compute_exact_and_render_dom_exact_fold_dominated_stages_and_isolat
     // 5) Now run a `Dispatch` utility (`clear_uav`) on the SAME open Compute encoder:
     //    `compute_mid_queue_sync(Dispatch)` drains `disp_after = Dispatch | Fragment` and folds
     //    dominated `Dispatch` (`stage_sync[Fragment].gen[Dispatch] == 1 >= disp_req[Dispatch] == 1`),
-    //    emitting ONLY `Fragment -> Dispatch` (`split_cs_dom_fold`++), then `clear_uav`'s own
-    //    `produced(Dispatch, All)` stamps only `Dispatch`!
+    //    emitting ONLY `Fragment -> Dispatch` (`split_cs_dom_fold`++), while `clear_uav`'s own
+    //    cross-encoder `Dispatch` follow-up stays deferred in `cs_end_res` until `end_encoder()`!
     let pre_frag_after = l.bar.split_pend.frag_after;
     let pre_frag_req = l.bar.split_pend.frag_req;
     let cfold0 = stats::c::split_cs_dom_fold.load(Relaxed);
     l.clear_uav(&uav_buf, Some(&uav_desc), ClearValue::Uint([0x5555_6666, 0, 0, 0]), &[]).unwrap();
     assert!(stats::c::split_cs_dom_fold.load(Relaxed) > cfold0, "Dispatch dominated by Fragment must fold in compute_mid_queue_sync");
-    assert_eq!(l.bar.split_pend.disp_after, MTLStages::Dispatch, "Fragment must be drained from disp_after");
+    assert!(l.bar.split_pend.disp_after.is_empty(), "Fragment must be drained from disp_after without poisoning mid-encoder disp_after");
     l.end_encoder();
+    assert_eq!(l.bar.split_pend.disp_after, MTLStages::Dispatch, "end_encoder must flush clear_uav cs_end_res into disp_after");
     assert_eq!(l.bar.stage_gen[STAGE_DISPATCH], 2, "new Dispatch bumped stage_gen[Dispatch] to 2");
 
     // 6) `g40_C` Generation-exact Render dominance fold:

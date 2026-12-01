@@ -298,6 +298,13 @@ impl CommandList {
                         }
                     }
                 }
+                if had_uav_gfx || self.rp_sync.enc_uav_used {
+                    for si in 0..4 {
+                        if ran.contains(STAGE_BITS[si]) {
+                            self.bar.gfx_uav_used_stage_gen[si] = self.bar.stage_gen[si];
+                        }
+                    }
+                }
                 if self.bar.stage_gen[0] > 0 && self.bar.stage_sync[0].pre_list_all {
                     self.bar.list_unwaited_vtx_frag = false;
                     self.bar.vtx_carry_list_frag = false;

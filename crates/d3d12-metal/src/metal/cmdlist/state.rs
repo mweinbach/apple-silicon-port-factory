@@ -2280,6 +2280,7 @@ pub(super) struct BarrierState {
     pub(super) cs_as_gen: u32,
     pub(super) gfx_uav_gen: u32,
     pub(super) gfx_uav_stage_gen: [u32; 4],
+    pub(super) gfx_uav_used_stage_gen: [u32; 4],
     pub(super) in_list_gfx_non_clear: bool,
     pub(super) in_list_rt_res_ids: Vec<usize>,
     pub(super) clear_rp_res_ids: Vec<usize>,
@@ -2408,6 +2409,7 @@ impl BarrierState {
             cs_as_gen: 0,
             gfx_uav_gen: 0,
             gfx_uav_stage_gen: [0; 4],
+            gfx_uav_used_stage_gen: [0; 4],
             in_list_gfx_non_clear: false,
             in_list_rt_res_ids: Vec::new(),
             clear_rp_res_ids: Vec::new(),
@@ -2501,6 +2503,7 @@ impl BarrierState {
         self.cs_as_gen = 0;
         self.gfx_uav_gen = 0;
         self.gfx_uav_stage_gen = [0; 4];
+        self.gfx_uav_used_stage_gen = [0; 4];
         self.in_list_gfx_non_clear = false;
         self.in_list_rt_res_ids.clear();
         self.clear_rp_res_ids.clear();

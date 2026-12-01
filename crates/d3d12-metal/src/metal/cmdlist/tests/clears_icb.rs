@@ -3968,3 +3968,288 @@ fn layered_rtv_mixed_nonlayered_attachment_clamps_to_single_layer() {
     }
     assert_eq!(buf_words(&rb_single, 1)[0], 0xff00_ff00, "single RTV must receive green draw output");
 }
+
+#[test]
+fn clear_uav_narrows_barriers_to_active_hazards_and_defers_cross_encoder_sync_on_gpu() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if crate::metal::device().is_none() {
+        return;
+    }
+    let ua = resource_flags::ALLOW_UNORDERED_ACCESS;
+    let rt_flag = resource_flags::ALLOW_RENDER_TARGET;
+
+    let rt_plain = test_texture(4, 4, RGBA8_UNORM, rt_flag);
+    let rt_uav = test_texture(4, 4, RGBA8_UNORM, rt_flag | ua);
+    let tex_nan = test_texture(4, 4, R32_FLOAT, ua);
+    let buf_a = test_buffer(256, heap_type::DEFAULT, ua);
+    let buf_b = test_buffer(256, heap_type::DEFAULT, ua);
+    let rb_a = test_buffer(256, heap_type::READBACK, 0);
+    let rb_b = test_buffer(256, heap_type::READBACK, 0);
+    let rb_rt = test_buffer(1024, heap_type::READBACK, 0);
+    let rb_nan = test_buffer(1024, heap_type::READBACK, 0);
+    for r in [&rt_plain, &rt_uav, &tex_nan, &buf_a, &buf_b, &rb_a, &rb_b, &rb_rt, &rb_nan] {
+        r.register_ptr();
+    }
+
+    let rtv_plain = TargetView::rtv(&rt_plain, None).unwrap();
+    let rtv_uav = TargetView::rtv(&rt_uav, None).unwrap();
+    let mut buf_uav_desc = [0u8; 40];
+    buf_uav_desc[0..4].copy_from_slice(&R32_UINT.to_le_bytes());
+    buf_uav_desc[4..8].copy_from_slice(&1u32.to_le_bytes()); // Buffer
+    buf_uav_desc[8..16].copy_from_slice(&0u64.to_le_bytes());
+    buf_uav_desc[16..20].copy_from_slice(&64u32.to_le_bytes());
+
+    let mut tex_nan_uav = [0u8; 40];
+    tex_nan_uav[0..4].copy_from_slice(&R32_FLOAT.to_le_bytes());
+    tex_nan_uav[4..8].copy_from_slice(&4u32.to_le_bytes()); // Texture2D
+
+    let mut rt_uav_desc = [0u8; 40];
+    rt_uav_desc[0..4].copy_from_slice(&RGBA8_UNORM.to_le_bytes());
+    rt_uav_desc[4..8].copy_from_slice(&4u32.to_le_bytes()); // Texture2D
+
+    let q = Queue::new(ListType::Direct, "clear_uav_narrow queue").unwrap();
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let _guard = gpu_stats_lock();
+
+    // Case 1: Non-UAV render pass -> disjoint ClearUAV(A) & ClearUAV(B) -> overlapping ClearUAV(A)
+    // -> CopyBuffer readbacks.
+    // Also verifies cross-encoder ClearUAV(A) -> non-UAV RP -> ClearUAV(A) syncs Dispatch without Fragment,
+    // and raw-byte Blit NaN ClearUAV after non-UAV RP does not wait on Fragment.
+    let mut l = CommandList::new(ListType::Direct).unwrap();
+    l.begin(&alloc).unwrap();
+    // Consume ListStart in an initial compute encoder so subsequent assertions isolate ClearUAV's own sync.
+    l.clear_uav(&buf_a, Some(&buf_uav_desc), ClearValue::Uint([0x0101_0101, 0, 0, 0]), &[]).unwrap();
+    l.end_encoder();
+
+    // Non-UAV render pass writing unrelated `rt_plain`.
+    l.set_render_targets(vec![rtv_plain.clone()], None);
+    let _ = unsafe { l.draw_encoder().unwrap() };
+    l.end_encoder();
+    assert_eq!(l.bar.gfx_uav_used_stage_gen, [0; 4]);
+    assert!(l.bar.written.contains(&(&rt_plain as *const Resource as usize)));
+
+    // Open a fresh compute encoder for ClearUAV(buf_a): must sync prior Dispatch (from first encoder),
+    // must NOT wait on Fragment from the unrelated non-UAV render pass, and must NOT poison disp_after!
+    let mq0 = stats::c::cs_mid_qb.load(Relaxed);
+    let eb0 = stats::c::enc_barrier.load(Relaxed);
+    l.clear_uav(&buf_a, Some(&buf_uav_desc), ClearValue::Uint([0x1111_1111, 0, 0, 0]), &[]).unwrap();
+    assert!(
+        !l.bar.enc_sync_after.contains(MTLStages::Fragment),
+        "disjoint ClearUAV after non-UAV render pass must not wait on Fragment: {:?}",
+        l.bar.enc_sync_after
+    );
+    assert!(
+        l.bar.enc_sync_after.contains(MTLStages::Dispatch),
+        "ClearUAV after closed compute encoder must still sync prior Dispatch: {:?}",
+        l.bar.enc_sync_after
+    );
+    assert!(
+        l.bar.split_pend.disp_after.is_empty(),
+        "ClearUAV post-sync must defer cross-encoder Dispatch sync to cs_end_res, not poison mid-encoder disp_after"
+    );
+
+    // Back-to-back disjoint ClearUAV(buf_b) in the SAME open compute encoder:
+    // zero cs_mid_qb AND zero intra-encoder enc_barrier!
+    l.clear_uav(&buf_b, Some(&buf_uav_desc), ClearValue::Uint([0x3333_4444, 0, 0, 0]), &[]).unwrap();
+    assert_eq!(
+        stats::c::cs_mid_qb.load(Relaxed) - mq0,
+        0,
+        "disjoint back-to-back ClearUAV must not emit cs_mid_qb"
+    );
+    assert_eq!(
+        stats::c::enc_barrier.load(Relaxed) - eb0,
+        0,
+        "disjoint back-to-back ClearUAV must not emit intra-encoder enc_barrier"
+    );
+
+    // Overlapping ClearUAV(buf_a) in the SAME open compute encoder:
+    // zero cs_mid_qb, MUST emit an intra-encoder Dispatch -> Dispatch enc_barrier!
+    let eb1 = stats::c::enc_barrier.load(Relaxed);
+    l.clear_uav(&buf_a, Some(&buf_uav_desc), ClearValue::Uint([0x2222_2222, 0, 0, 0]), &[]).unwrap();
+    assert_eq!(
+        stats::c::cs_mid_qb.load(Relaxed) - mq0,
+        0,
+        "overlapping ClearUAV in open compute encoder must use enc_barrier, not cs_mid_qb"
+    );
+    assert_eq!(
+        stats::c::enc_barrier.load(Relaxed) - eb1,
+        1,
+        "overlapping ClearUAV(A) -> ClearUAV(A) must emit intra-encoder enc_barrier"
+    );
+
+    // Raw-byte NaN float texture clear (`Blit` path) on disjoint `tex_nan` in the same open encoder:
+    // syncs prior closed Dispatch -> Blit if pending, must NOT wait on Fragment from unrelated `rt_plain`,
+    // and must NOT poison mid-encoder `split_pend.blit_after`!
+    let nan_bits = 0x7fc0_1234u32;
+    l.clear_uav(&tex_nan, Some(&tex_nan_uav), ClearValue::Uint([nan_bits, 0, 0, 0]), &[]).unwrap();
+    assert!(
+        !l.bar.enc_sync_after.contains(MTLStages::Fragment),
+        "disjoint raw-byte Blit ClearUAV after non-UAV render pass must not wait on Fragment: {:?}",
+        l.bar.enc_sync_after
+    );
+    assert!(
+        l.bar.split_pend.blit_after.is_empty(),
+        "raw-byte Blit ClearUAV post-sync must defer cross-encoder Blit sync to cs_end_res, not poison mid-encoder blit_after"
+    );
+    // A second raw-byte Blit ClearUAV on `tex_nan` in the same encoder uses intra-encoder enc_barrier, not cs_mid_qb.
+    let mq_blit = stats::c::cs_mid_qb.load(Relaxed);
+    let eb_blit = stats::c::enc_barrier.load(Relaxed);
+    l.clear_uav(&tex_nan, Some(&tex_nan_uav), ClearValue::Uint([nan_bits, 0, 0, 0]), &[]).unwrap();
+    assert_eq!(
+        stats::c::cs_mid_qb.load(Relaxed) - mq_blit,
+        0,
+        "back-to-back raw-byte Blit ClearUAV must not emit cs_mid_qb"
+    );
+    assert_eq!(
+        stats::c::enc_barrier.load(Relaxed) - eb_blit,
+        1,
+        "overlapping raw-byte Blit ClearUAV must emit intra-encoder Blit -> Blit enc_barrier"
+    );
+
+    // Copy out buf_a, buf_b, and tex_nan (Dispatch -> Blit and Blit -> Blit enc_barriers must order readbacks).
+    l.copy_buffer(&rb_a, 0, &buf_a, 0, 64).unwrap();
+    l.copy_buffer(&rb_b, 0, &buf_b, 0, 64).unwrap();
+    let fp_nan = PlacedFootprint {
+        offset: 0,
+        format: R32_FLOAT,
+        width: 4,
+        height: 4,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+    l.copy_texture_region(
+        CopyLoc::Footprint(&rb_nan, fp_nan),
+        [0, 0, 0],
+        CopyLoc::Subresource(&tex_nan, 0),
+        None,
+    )
+    .unwrap();
+    l.end_encoder();
+
+    // Case 2: Render pass writing `rt_uav` -> ClearUAV(`rt_uav`) without transition:
+    // MUST synchronize Fragment before ClearUAV so the clear overwrites the render pass output.
+    l.set_render_targets(vec![rtv_uav], None);
+    let _ = unsafe { l.draw_encoder().unwrap() };
+    l.end_encoder();
+    assert!(l.bar.written.contains(&(&rt_uav as *const Resource as usize)));
+    l.clear_uav(&rt_uav, Some(&rt_uav_desc), ClearValue::Float([0.0, 1.0, 0.0, 1.0]), &[]).unwrap();
+    assert!(
+        l.bar.enc_sync_after.contains(MTLStages::Fragment),
+        "ClearUAV on recently written render target must sync Fragment: {:?}",
+        l.bar.enc_sync_after
+    );
+    let fp_rt = PlacedFootprint {
+        offset: 0,
+        format: RGBA8_UNORM,
+        width: 4,
+        height: 4,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+    l.copy_texture_region(
+        CopyLoc::Footprint(&rb_rt, fp_rt),
+        [0, 0, 0],
+        CopyLoc::Subresource(&rt_uav, 0),
+        None,
+    )
+    .unwrap();
+    l.end_encoder();
+
+    // Case 3: Render pass that touched a UAV (`enc_uav_used`) -> ClearUAV(`buf_a`):
+    // MUST record `gfx_uav_used_stage_gen[STAGE_FRAGMENT]` and synchronize Fragment!
+    l.set_render_targets(vec![rtv_plain], None);
+    let _ = unsafe { l.draw_encoder().unwrap() };
+    l.rp_sync.enc_uav_used = true;
+    l.end_encoder();
+    assert!(
+        l.bar.gfx_uav_used_stage_gen[STAGE_FRAGMENT] > 0,
+        "render pass with UAV usage must stamp gfx_uav_used_stage_gen[STAGE_FRAGMENT]"
+    );
+    l.clear_uav(&buf_a, Some(&buf_uav_desc), ClearValue::Uint([0x2222_2222, 0, 0, 0]), &[]).unwrap();
+    assert!(
+        l.bar.enc_sync_after.contains(MTLStages::Fragment),
+        "ClearUAV after UAV-using render pass must sync Fragment: {:?}",
+        l.bar.enc_sync_after
+    );
+    l.close().unwrap();
+
+    // Case 4: `list_barrier_tight_active()` = true on a fresh command list starting with ClearUAV:
+    // MUST promote `list_sync_compute` to `MTLStages::All` so prior-list Fragment/PS UAV work is ordered.
+    let alloc2 = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l2 = CommandList::new(ListType::Direct).unwrap();
+    l2.opts.opt_list_barrier_tight = true;
+    l2.begin(&alloc2).unwrap();
+    l2.clear_uav(&buf_a, Some(&buf_uav_desc), ClearValue::Uint([0x5555_6666, 0, 0, 0]), &[]).unwrap();
+    assert_eq!(
+        l2.bar.enc_sync_after,
+        MTLStages::All,
+        "ClearUAV opening a list_barrier_tight command list must promote list_sync_compute to All"
+    );
+    l2.close().unwrap();
+
+    // Case 5: Non-aliased raw-byte NaN ClearUAV (`Blit` path) in a compute encoder opened by a
+    // fresh-buffer upload (`list_cs_unwaited_frag == true`): MUST honor and consume the omitted
+    // list-start Fragment wait before clearing a previously used texture, without double-emitting
+    // on a subsequent raw ClearUAV in the same encoder.
+    let fresh_dst = test_buffer(256, heap_type::DEFAULT, 0);
+    let fresh_up = test_buffer(256, heap_type::UPLOAD, 0);
+    let rb_nan2 = test_buffer(1024, heap_type::READBACK, 0);
+    for r in [&fresh_dst, &fresh_up, &rb_nan2] {
+        r.register_ptr();
+    }
+    let alloc3 = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut l3 = CommandList::new(ListType::Direct).unwrap();
+    l3.begin(&alloc3).unwrap();
+    l3.copy_buffer(&fresh_dst, 0, &fresh_up, 0, 64).unwrap();
+    assert!(
+        l3.bar.list_cs_unwaited_frag,
+        "fresh-buffer upload opening a command list must leave list_cs_unwaited_frag armed"
+    );
+    let mq_raw = stats::c::cs_mid_qb.load(Relaxed);
+    let nan_bits2 = 0x7fc0_5678u32;
+    l3.clear_uav(&tex_nan, Some(&tex_nan_uav), ClearValue::Uint([nan_bits2, 0, 0, 0]), &[]).unwrap();
+    assert_eq!(
+        stats::c::cs_mid_qb.load(Relaxed) - mq_raw,
+        1,
+        "non-aliased raw-byte Blit ClearUAV must emit Fragment -> Blit cs_mid_qb when list_cs_unwaited_frag is set"
+    );
+    assert!(
+        l3.bar.enc_sync_after.contains(MTLStages::Fragment),
+        "raw-byte Blit ClearUAV must wait on Fragment after fresh-buffer list start: {:?}",
+        l3.bar.enc_sync_after
+    );
+    assert!(
+        !l3.bar.list_cs_unwaited_frag && l3.bar.enc_cur_sync[STAGE_BLIT].pre_list_all,
+        "raw-byte Blit ClearUAV must consume list_cs_unwaited_frag and mark Blit pre_list_all"
+    );
+    // A second raw-byte Blit ClearUAV in the same encoder must not re-emit cs_mid_qb.
+    let mq_raw2 = stats::c::cs_mid_qb.load(Relaxed);
+    l3.clear_uav(&tex_nan, Some(&tex_nan_uav), ClearValue::Uint([nan_bits2, 0, 0, 0]), &[]).unwrap();
+    assert_eq!(
+        stats::c::cs_mid_qb.load(Relaxed) - mq_raw2,
+        0,
+        "consumed list_cs_unwaited_frag must not trigger a duplicate cs_mid_qb"
+    );
+    l3.copy_texture_region(
+        CopyLoc::Footprint(&rb_nan2, fp_nan),
+        [0, 0, 0],
+        CopyLoc::Subresource(&tex_nan, 0),
+        None,
+    )
+    .unwrap();
+    l3.close().unwrap();
+
+    q.submit(&[&l.cb, &l2.cb, &l3.cb]);
+    q.wait_idle();
+    alloc.reset();
+    alloc2.reset();
+    alloc3.reset();
+
+    assert_eq!(buf_words(&rb_a, 4), vec![0x2222_2222; 4], "overlapping ClearUAV(A) readback must see second clear");
+    assert_eq!(buf_words(&rb_b, 4), vec![0x3333_4444; 4], "disjoint ClearUAV(B) readback must match");
+    assert_eq!(buf_words(&rb_rt, 1)[0], 0xff00_ff00, "ClearUAV(rt_uav) after RP must produce green");
+    assert_eq!(buf_words(&rb_nan, 1)[0], nan_bits, "raw-byte Blit ClearUAV must preserve exact NaN bit pattern");
+    assert_eq!(buf_words(&rb_nan2, 1)[0], nan_bits2, "raw-byte Blit ClearUAV after fresh upload must preserve exact NaN bit pattern");
+}
