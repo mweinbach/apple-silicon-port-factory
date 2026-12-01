@@ -245,6 +245,8 @@ struct CommitWorker {
     in_flight_cbs: AtomicUsize,
     started: AtomicBool,
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
+    #[cfg(test)]
+    test_hold: (Mutex<(bool, bool)>, Condvar),
 }
 
 impl CommitWorker {
@@ -266,7 +268,30 @@ impl CommitWorker {
             in_flight_cbs: AtomicUsize::new(0),
             started: AtomicBool::new(false),
             handle: Mutex::new(None),
+            #[cfg(test)]
+            test_hold: (Mutex::new((false, false)), Condvar::new()),
         })
+    }
+
+    #[cfg(test)]
+    fn test_arm_hold(&self) {
+        let mut g = self.test_hold.0.lock().unwrap();
+        *g = (true, false);
+    }
+
+    #[cfg(test)]
+    fn test_wait_held(&self) {
+        let mut g = self.test_hold.0.lock().unwrap();
+        while !g.1 {
+            g = self.test_hold.1.wait(g).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    fn test_release_hold(&self) {
+        let mut g = self.test_hold.0.lock().unwrap();
+        g.0 = false;
+        self.test_hold.1.notify_all();
     }
 
     #[inline]
@@ -326,6 +351,18 @@ impl CommitWorker {
                 CommitOp::Commit(cbs) | CommitOp::CommitAndSignals { cbs, .. } => cbs.len(),
                 _ => 0,
             };
+            #[cfg(test)]
+            {
+                let mut hg = self.test_hold.0.lock().unwrap();
+                if hg.0 {
+                    hg.1 = true;
+                    self.test_hold.1.notify_all();
+                    while hg.0 {
+                        hg = self.test_hold.1.wait(hg).unwrap();
+                    }
+                    hg.1 = false;
+                }
+            }
             objc2::rc::autoreleasepool(|_| match op {
                 CommitOp::Commit(cbs) => {
                     commit_retained_cbs(&self.q.0, &cbs, self.kind, self.is_swapchain_internal);
@@ -431,19 +468,22 @@ impl CommitWorker {
         self.work_cv.notify_one();
     }
 
-    fn wait_if_cb_or_alloc_in_flight(&self, cb_ptr: usize, alloc_key: usize) {
+    fn wait_if_cb_or_allocs_in_flight(&self, cb_ptr: usize, alloc_keys: &[usize]) {
         if self.in_flight_cbs.load(Ordering::Acquire) == 0 {
             return;
         }
+        let matches_alloc = |ak: usize| -> bool {
+            !alloc_keys.is_empty() && (ak == 0 || alloc_keys.contains(&ak))
+        };
         let matches = |g: &CommitWorkerInner| {
             g.active_cbs
                 .iter()
-                .any(|&(p, ak)| (cb_ptr != 0 && p == cb_ptr) || (alloc_key != 0 && (ak == 0 || ak == alloc_key)))
+                .any(|&(p, ak)| (cb_ptr != 0 && p == cb_ptr) || matches_alloc(ak))
                 || g.queue.iter().any(|op| match op {
                     CommitOp::Commit(cbs) | CommitOp::CommitAndSignals { cbs, .. } => {
                         cbs.iter().any(|(c, ak)| {
                             (cb_ptr != 0 && Retained::as_ptr(c) as usize == cb_ptr)
-                                || (alloc_key != 0 && (*ak == 0 || *ak == alloc_key))
+                                || matches_alloc(*ak)
                         })
                     }
                     _ => false,
@@ -458,6 +498,14 @@ impl CommitWorker {
             g = self.done_cv.wait(g).unwrap();
         }
         g.waiters -= 1;
+    }
+
+    fn wait_if_cb_or_alloc_in_flight(&self, cb_ptr: usize, alloc_key: usize) {
+        if alloc_key == 0 {
+            self.wait_if_cb_or_allocs_in_flight(cb_ptr, &[]);
+        } else {
+            self.wait_if_cb_or_allocs_in_flight(cb_ptr, &[alloc_key]);
+        }
     }
 
     fn drain(&self) {
@@ -929,6 +977,48 @@ impl Drop for TakenPendingCbs<'_> {
     }
 }
 
+/// Small inline pointer set avoiding heap allocations on the common `<= 8`
+/// in-flight/buffered command-buffer path.
+#[derive(Default)]
+pub(crate) struct SmallKeySet {
+    inline: [usize; 8],
+    inline_len: usize,
+    overflow: Vec<usize>,
+}
+
+impl SmallKeySet {
+    #[inline]
+    pub(crate) fn push(&mut self, key: usize) {
+        if key == 0 || self.contains(key) {
+            return;
+        }
+        if self.inline_len < self.inline.len() {
+            self.inline[self.inline_len] = key;
+            self.inline_len += 1;
+        } else {
+            self.overflow.push(key);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: usize) -> bool {
+        self.inline[..self.inline_len].contains(&key) || self.overflow.contains(&key)
+    }
+}
+
+/// Snapshot of command-buffer and allocator pointers currently buffered in
+/// `pending_cbs` or in flight on an async [`CommitWorker`], gathered without
+/// blocking on `CommitWorker` so `CommandList::begin` can rotate to an idle
+/// spare command buffer / allocator instead of stalling behind MetalFX `preCommit`.
+#[derive(Default)]
+pub(crate) struct BeginBusyKeys {
+    pub(crate) cbs: SmallKeySet,
+    pub(crate) allocs: SmallKeySet,
+    /// True if any buffered or in-flight CB has unknown `alloc_key == 0` (legacy
+    /// `submit_d3d_lists` / `submit` without allocator tracking), requiring conservative sync.
+    pub(crate) any_unknown_alloc: bool,
+}
+
 impl Queue {
     #[inline]
     fn pack_timeline_state(next: u64, unsignaled: bool) -> u64 {
@@ -1203,6 +1293,100 @@ impl Queue {
         }
     }
 
+    /// Flush buffered `pending_cbs` on any live queue holding `cur_cb` (and, when
+    /// `CommitWorker` is idle on that queue, any queue holding `flush_alloc_if_no_worker`),
+    /// synchronize past any concurrent synchronous `commit:count:`, and return a
+    /// non-blocking snapshot of all command-buffer and allocator pointers still
+    /// buffered in `pending_cbs` or in flight inside a [`CommitWorker`].
+    pub(crate) fn prepare_begin_busy_keys(
+        cur_cb: &MtlCommandBuffer,
+        flush_alloc_if_no_worker: usize,
+    ) -> BeginBusyKeys {
+        let mut out = BeginBusyKeys::default();
+        if GLOBAL_PENDING_CBS.load(Ordering::Acquire) == 0
+            && GLOBAL_INFLIGHT_COMMIT_CBS.load(Ordering::Acquire) == 0
+        {
+            return out;
+        }
+        let cur_cb_ptr = cur_cb as *const MtlCommandBuffer as usize;
+        let aq = active_queues().lock().unwrap();
+        for &p in aq.iter() {
+            // SAFETY: `active_queues` lock prevents any listed `Queue` from completing `Drop`.
+            let q = unsafe { &*(p as *const Queue) };
+            if q.has_pending_cbs.load(Ordering::Acquire)
+                || q.sync_committing.load(Ordering::Acquire)
+            {
+                let _g = q.submit.lock().unwrap();
+                // Acquiring `q.submit` guarantees any concurrent synchronous
+                // `commit:count:` (`sync_committing`) on `q` has returned.
+                let worker_busy = q
+                    .commit_worker
+                    .as_ref()
+                    .is_some_and(|cw| cw.in_flight_cbs.load(Ordering::Acquire) > 0);
+                let mut flush_pending = false;
+                {
+                    let pc = q.pending_cbs.lock().unwrap();
+                    for (c, ak) in pc.iter() {
+                        let cp = Retained::as_ptr(c) as usize;
+                        if cp == cur_cb_ptr {
+                            flush_pending = true;
+                            break;
+                        }
+                        if !worker_busy
+                            && flush_alloc_if_no_worker != 0
+                            && (*ak == 0 || *ak == flush_alloc_if_no_worker)
+                        {
+                            flush_pending = true;
+                            break;
+                        }
+                    }
+                }
+                if flush_pending {
+                    // When `CommitWorker` is idle and batch has no ML work this commits
+                    // inline; when `CommitWorker` is busy or batch has ML work this
+                    // enqueues non-blockingly onto `CommitWorker` and is captured below.
+                    q.flush_pending_cbs_locked();
+                } else if q.has_pending_cbs.load(Ordering::Acquire) {
+                    let pc = q.pending_cbs.lock().unwrap();
+                    for (c, ak) in pc.iter() {
+                        out.cbs.push(Retained::as_ptr(c) as usize);
+                        if *ak == 0 {
+                            out.any_unknown_alloc = true;
+                        } else {
+                            out.allocs.push(*ak);
+                        }
+                    }
+                }
+            }
+            if let Some(cw) = &q.commit_worker {
+                if cw.in_flight_cbs.load(Ordering::Acquire) > 0 {
+                    let g = cw.inner.lock().unwrap();
+                    for &(cp, ak) in &g.active_cbs {
+                        out.cbs.push(cp);
+                        if ak == 0 {
+                            out.any_unknown_alloc = true;
+                        } else {
+                            out.allocs.push(ak);
+                        }
+                    }
+                    for op in &g.queue {
+                        if let CommitOp::Commit(cbs) | CommitOp::CommitAndSignals { cbs, .. } = op {
+                            for (c, ak) in cbs {
+                                out.cbs.push(Retained::as_ptr(c) as usize);
+                                if *ak == 0 {
+                                    out.any_unknown_alloc = true;
+                                } else {
+                                    out.allocs.push(*ak);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Ensure `cb` is no longer buffered in `pending_cbs`, neither `cb` nor `alloc_key`
     /// is still in flight on a synchronous `commit:count:` or an async [`CommitWorker`],
     /// and any prior recording-level mesh ICB ownership for `cb` is released before
@@ -1266,12 +1450,12 @@ impl Queue {
     }
 
     /// Flush buffered command buffers on whichever live queue holds a CB recorded
-    /// with `alloc_key` (or an unknown `0` alloc_key), wait for any matching
-    /// synchronous commit or async [`CommitWorker`] batch to return from
-    /// `commit:count:`, and release recording-level mesh ICB ownership for
-    /// `alloc_key` before `CommandAllocator::reset()` or `Drop`.
-    pub(crate) fn flush_if_alloc_pending(alloc_key: usize) {
-        if !has_uncommitted_cbs() {
+    /// with any key in `alloc_keys` (or an unknown `0` alloc_key), wait for any
+    /// matching synchronous commit or async [`CommitWorker`] batch to return from
+    /// `commit:count:`, and release recording-level mesh ICB ownership for every
+    /// key before `CommandAllocator::reset()` or `Drop`.
+    pub(crate) fn flush_if_allocs_pending(alloc_keys: &[usize]) {
+        if alloc_keys.is_empty() || !has_uncommitted_cbs() {
             return;
         }
         if GLOBAL_PENDING_CBS.load(Ordering::Acquire) > 0
@@ -1292,7 +1476,7 @@ impl Queue {
                         let _g = q.submit.lock().unwrap();
                         let found = {
                             let pc = q.pending_cbs.lock().unwrap();
-                            pc.iter().any(|(_, ak)| *ak == 0 || *ak == alloc_key)
+                            pc.iter().any(|(_, ak)| *ak == 0 || alloc_keys.contains(ak))
                         };
                         if found {
                             q.flush_pending_cbs_locked();
@@ -1312,15 +1496,17 @@ impl Queue {
             }
             for slot in &mut inline_w[..inline_len] {
                 if let Some(cw) = slot.take() {
-                    cw.wait_if_cb_or_alloc_in_flight(0, alloc_key);
+                    cw.wait_if_cb_or_allocs_in_flight(0, alloc_keys);
                 }
             }
             for cw in overflow_w {
-                cw.wait_if_cb_or_alloc_in_flight(0, alloc_key);
+                cw.wait_if_cb_or_allocs_in_flight(0, alloc_keys);
             }
         }
         if crate::mesh::has_active_mesh_icbs() {
-            crate::mesh::release_mesh_icbs_for_alloc(alloc_key);
+            for &ak in alloc_keys {
+                crate::mesh::release_mesh_icbs_for_alloc(ak);
+            }
         }
     }
 
@@ -1561,12 +1747,13 @@ impl Queue {
     /// Commit closed command buffers in order and eagerly signal `self.timeline`,
     /// folding in any previously deferred `unsignaled` command buffers or `PassLog`s.
     pub fn submit_with_logs(&self, cbs: &[&MtlCommandBuffer], logs: Vec<super::passtiming::PassLog>) -> u64 {
-        self.submit_with_logs_inner(cbs, logs, false)
+        self.submit_with_logs_inner(cbs, None, logs, false)
     }
 
     fn submit_with_logs_inner(
         &self,
         cbs: &[&MtlCommandBuffer],
+        alloc_keys: Option<&[usize]>,
         mut logs: Vec<super::passtiming::PassLog>,
         cbs_has_ml: bool,
     ) -> u64 {
@@ -1599,8 +1786,9 @@ impl Queue {
             if self.use_commit_worker_locked(batch_has_ml).is_some() {
                 if !cbs.is_empty() {
                     pending.cbs.reserve(cbs.len());
-                    for &cb in cbs {
-                        pending.cbs.push((cb.retain(), 0));
+                    for (idx, &cb) in cbs.iter().enumerate() {
+                        let ak = alloc_keys.and_then(|ks| ks.get(idx).copied()).unwrap_or(0);
+                        pending.cbs.push((cb.retain(), ak));
                     }
                     self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                     SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
@@ -1826,12 +2014,20 @@ impl Queue {
             let timeline_value = if !batch.overflow.is_empty() {
                 let refs: Vec<&MtlCommandBuffer> =
                     batch.overflow.iter().map(|(c, _)| &**c).collect();
-                self.submit_with_logs_inner(&refs, batch.pass_logs, batch.any_ml_work)
+                let keys: Vec<usize> = batch.overflow.iter().map(|(_, ak)| *ak).collect();
+                self.submit_with_logs_inner(&refs, Some(&keys), batch.pass_logs, batch.any_ml_work)
             } else {
                 let mut stack: [std::mem::MaybeUninit<&MtlCommandBuffer>; PREPARED_INLINE_CAP] =
                     [const { std::mem::MaybeUninit::uninit() }; PREPARED_INLINE_CAP];
-                for (dst, slot) in stack.iter_mut().zip(batch.inline[..batch.inline_len].iter()) {
-                    dst.write(&*slot.as_ref().unwrap().0);
+                let mut keys = [0usize; PREPARED_INLINE_CAP];
+                for ((dst, key), slot) in stack
+                    .iter_mut()
+                    .zip(keys.iter_mut())
+                    .zip(batch.inline[..batch.inline_len].iter())
+                {
+                    let (cb, ak) = slot.as_ref().unwrap();
+                    dst.write(&**cb);
+                    *key = *ak;
                 }
                 let refs = unsafe {
                     std::slice::from_raw_parts(
@@ -1839,7 +2035,12 @@ impl Queue {
                         batch.inline_len,
                     )
                 };
-                self.submit_with_logs_inner(refs, batch.pass_logs, batch.any_ml_work)
+                self.submit_with_logs_inner(
+                    refs,
+                    Some(&keys[..batch.inline_len]),
+                    batch.pass_logs,
+                    batch.any_ml_work,
+                )
             };
             return ExecuteResult { submitted_cbs, timeline_value };
         }
@@ -3748,6 +3949,149 @@ mod tests {
         log.stamp_commit(t_actual.saturating_add(999));
         // Cleanly release the counter-heap slice.
         drop(log);
+    }
+
+    #[test]
+    fn async_commit_swaps_spare_cb_and_extra_alloc_without_blocking_on_commit_worker() {
+        use super::super::cmdlist::{Barrier, CommandAllocator, CommandList};
+        use super::super::resource::Resource;
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        if super::super::device().is_none() {
+            return;
+        }
+        let q = Queue::new_with_async_modes(
+            ListType::Direct,
+            "spare cb and alloc swap test",
+            false,
+            true,
+        )
+        .unwrap();
+        q.set_submit_coalesce(true);
+        let cw = q.commit_worker.as_ref().expect("selective ML CommitWorker").clone();
+
+        let make_buf = |ty: u32, fill: u32| {
+            let d = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let r = Resource::new_committed_default(
+                &d,
+                &HeapProperties { Type: ty, ..Default::default() },
+                "spare swap buf",
+            )
+            .unwrap();
+            if let Some(p) = r.cpu_ptr() {
+                unsafe { std::ptr::write_unaligned(p as *mut u32, fill) };
+            }
+            r
+        };
+
+        let up1 = make_buf(heap_type::UPLOAD, 0x1111_1111);
+        let up2 = make_buf(heap_type::UPLOAD, 0x2222_2222);
+        let up3 = make_buf(heap_type::UPLOAD, 0x3333_3333);
+        let up4 = make_buf(heap_type::UPLOAD, 0x4444_4444);
+        let mid = make_buf(heap_type::DEFAULT, 0);
+        let rb = make_buf(heap_type::READBACK, 0);
+
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let primary_alloc_key = Retained::as_ptr(&alloc.a) as usize;
+        let mut l1 = CommandList::new(ListType::Direct).unwrap();
+        let mut l2 = CommandList::new(ListType::Direct).unwrap();
+
+        // Hold CommitWorker inside active_cbs on the ML-flagged L1 commit.
+        cw.test_arm_hold();
+
+        l1.begin(&alloc).unwrap();
+        let cb1_ptr = Retained::as_ptr(&l1.cb) as usize;
+        assert_eq!(l1.alloc_key(), primary_alloc_key);
+        l1.copy_buffer(&mid, 0, &up1, 0, 16).unwrap();
+        l1.has_ml_work = true;
+        l1.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut l1]);
+
+        // Wait until CommitWorker has popped L1 into `active_cbs` and is paused there.
+        cw.test_wait_held();
+
+        // 1) Different CommandList on the SAME CommandAllocator must rotate to an idle
+        //    extra MTL4CommandAllocator without blocking on the held CommitWorker.
+        l2.begin(&alloc).unwrap();
+        assert_eq!(alloc.extra_alloc_count(), 1);
+        assert_ne!(l2.alloc_key(), primary_alloc_key);
+        let extra0_key = l2.alloc_key();
+        l2.barrier_list(&[Barrier::Transition(&mid as *const Resource as usize, 0x400, 0x400)]);
+        l2.copy_buffer(&mid, 0, &up2, 0, 16).unwrap();
+        l2.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut l2]);
+
+        // 2) Same CommandList (`l1`) on the SAME CommandAllocator while `cb1_ptr` +
+        //    `primary_alloc_key` are still in CommitWorker and `extra0_key` is in
+        //    `pending_cbs` must rotate BOTH `self.cb` (to a spare CB) and `alloc` (to a
+        //    second extra allocator) with zero blocking.
+        l1.begin(&alloc).unwrap();
+        if !super::super::device::shader_validation_enabled() {
+            assert_eq!(l1.spare_cb_count(), 1);
+        }
+        assert_ne!(Retained::as_ptr(&l1.cb) as usize, cb1_ptr);
+        assert_eq!(alloc.extra_alloc_count(), 2);
+        assert_ne!(l1.alloc_key(), primary_alloc_key);
+        assert_ne!(l1.alloc_key(), extra0_key);
+        l1.barrier_list(&[Barrier::Transition(&mid as *const Resource as usize, 0x400, 0x400)]);
+        l1.copy_buffer(&mid, 0, &up3, 0, 16).unwrap();
+        l1.barrier_list(&[Barrier::Transition(&mid as *const Resource as usize, 0x400, 0x800)]);
+        l1.copy_buffer(&rb, 0, &mid, 0, 16).unwrap();
+        l1.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut l1]);
+
+        // Release CommitWorker and verify strict FIFO GPU execution order across all 3 lists.
+        cw.test_release_hold();
+        q.wait_idle();
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+            0x3333_3333,
+            "spare CB + extra allocator swap must preserve strict FIFO GPU order"
+        );
+
+        // 3) Resetting `alloc` while a CB recorded on an extra allocator is still buffered
+        //    in `pending_cbs` must flush `pending_cbs` before resetting all allocators.
+        alloc.reset();
+        cw.test_arm_hold();
+        l1.begin(&alloc).unwrap();
+        l1.copy_buffer(&mid, 0, &up1, 0, 16).unwrap();
+        l1.has_ml_work = true;
+        l1.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut l1]);
+        cw.test_wait_held();
+
+        l2.begin(&alloc).unwrap();
+        assert_ne!(l2.alloc_key(), primary_alloc_key);
+        // Must reuse an existing extra allocator rather than growing beyond 2.
+        assert_eq!(alloc.extra_alloc_count(), 2);
+        l2.barrier_list(&[Barrier::Transition(&mid as *const Resource as usize, 0x400, 0x400)]);
+        l2.copy_buffer(&rb, 0, &up4, 0, 16).unwrap();
+        l2.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut l2]);
+        assert!(q.has_pending_cbs.load(Ordering::Acquire));
+
+        cw.test_release_hold();
+        // Calling `alloc.reset()` immediately must flush `l2` (on extra_alloc) and wait
+        // for `CommitWorker` before resetting `alloc.a` and all `extra_allocs`.
+        alloc.reset();
+        assert!(
+            !q.has_pending_cbs.load(Ordering::Acquire),
+            "CommandAllocator::reset must flush buffered CBs recorded on extra allocators"
+        );
+        q.wait_idle();
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+            0x4444_4444
+        );
     }
 }
 
