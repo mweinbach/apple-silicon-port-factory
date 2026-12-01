@@ -918,6 +918,329 @@ pub fn px_point_to_cg(p: POINT) -> (f64, f64) {
     (cx, cy)
 }
 
+// ---------------------------------------------------------------------------
+// Shared client-rect / aspect-fit viewport math (macOS AppKit, iOS UIKit, DXGI)
+// ---------------------------------------------------------------------------
+
+/// Aspect-preserving viewport rectangle of a presented swapchain (`src_w x src_h`)
+/// inside a host content surface (`surface_w x surface_h`), matching CoreAnimation
+/// `CALayerContentsGravity::resizeAspect` and `d3d12-metal`'s `aspect_fit_viewport`.
+///
+/// All coordinates are in host content backing pixels with top-left origin `(0, 0)`
+/// and `+y` pointing down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContentViewport {
+    /// Host content surface width/height in backing pixels.
+    pub surface_w: f64,
+    pub surface_h: f64,
+    /// Presented swapchain backbuffer width/height in pixels (equals surface when none attached).
+    pub src_w: f64,
+    pub src_h: f64,
+    /// Top-left origin of the rendered game image inside the surface (backing pixels).
+    pub origin_x: f64,
+    pub origin_y: f64,
+    /// Rendered game image width/height inside the surface (backing pixels).
+    pub width: f64,
+    pub height: f64,
+    /// Uniform aspect-fit scale factor (`min(surface_w / src_w, surface_h / src_h)`).
+    pub scale: f64,
+}
+
+/// Result of mapping a content-surface backing pixel through [`ContentViewport`]
+/// into Win32 client coordinates (`[0, dst_w) x [0, dst_h)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewportHit {
+    /// Point landed inside the rendered game image.
+    Inside(POINT),
+    /// Point landed inside a letterbox/pillarbox black bar; `clamped` is the nearest
+    /// edge coordinate in `[0, dst_w) x [0, dst_h)` (for drag/release continuity only).
+    BlackBar { clamped: POINT },
+}
+
+/// Result of locating a Cocoa window/global point against a window's frame, title bar,
+/// Retina backing scale, and [`ContentViewport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowPointHit {
+    /// Point is outside the window's content area (e.g., on the macOS title bar or outside the window).
+    OutsideContent,
+    /// Point is inside the content area, in a letterbox/pillarbox black bar.
+    BlackBar { clamped_client: POINT, clamped_screen: POINT },
+    /// Point is inside the rendered game viewport.
+    InsideViewport { client: POINT, screen: POINT },
+}
+
+/// Pure snapshot of a top-level window's Cocoa and Win32 geometry used by both input
+/// coordinate mapping and resize/swapchain viewport calculations.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowViewportGeometry {
+    /// `NSWindow.frame` `(x, y_bottom, width, height)` in Cocoa global points.
+    pub window_frame_pt: (f64, f64, f64, f64),
+    /// `window.contentRectForFrameRect(window.frame)` `(x, y_bottom, width, height)` in Cocoa global points.
+    pub content_rect_pt: (f64, f64, f64, f64),
+    /// Effective backing scale factor (`1.0` non-Retina / `PORT_RETINA=0`, `2.0` on 2x Retina).
+    pub scale: f64,
+    /// Win32 client origin in Win32 screen pixels.
+    pub client_origin_px: POINT,
+    /// Win32 client dimensions `(w, h)` reported by `GetClientRect`.
+    pub client_size_px: (u32, u32),
+    /// Active DXGI/Vulkan swapchain backbuffer dimensions `(w, h)`, if attached.
+    pub swapchain_px: Option<(u32, u32)>,
+}
+
+impl ContentViewport {
+    /// Compute the centered aspect-fit viewport of `swapchain` inside `surface_w x surface_h`.
+    ///
+    /// Sub-pixel rounding margins (`< 0.5 px`, e.g. integer-rounded `1422x800` displaying
+    /// `1920x1080`) snap flush to the surface edges so 1px window borders are never treated
+    /// as letterbox/pillarbox bars.
+    pub fn fit(surface_w: u32, surface_h: u32, swapchain: Option<(u32, u32)>) -> Option<Self> {
+        if surface_w == 0 || surface_h == 0 {
+            return None;
+        }
+        let (sw, sh) = match swapchain {
+            Some((w, h)) if w > 0 && h > 0 => (w, h),
+            _ => (surface_w, surface_h),
+        };
+        let pv = d3d12_metal::viewport::PresentViewport::aspect_fit(sw, sh, surface_w, surface_h);
+        if !pv.scale.is_finite() || pv.scale <= 0.0 {
+            return None;
+        }
+        let fw = surface_w as f64;
+        let fh = surface_h as f64;
+        let mut ox = pv.origin_x;
+        let mut oy = pv.origin_y;
+        let mut rw = pv.width;
+        let mut rh = pv.height;
+        if ox < 0.5 {
+            ox = 0.0;
+            rw = fw;
+        }
+        if oy < 0.5 {
+            oy = 0.0;
+            rh = fh;
+        }
+        Some(Self {
+            surface_w: fw,
+            surface_h: fh,
+            src_w: pv.src_width as f64,
+            src_h: pv.src_height as f64,
+            origin_x: ox,
+            origin_y: oy,
+            width: rw,
+            height: rh,
+            scale: pv.scale,
+        })
+    }
+
+    /// True when the viewport has visible pillarbox or letterbox black bars.
+    #[inline]
+    pub fn has_bars(&self) -> bool {
+        self.origin_x > 0.0 || self.origin_y > 0.0
+    }
+
+    /// Convert a host content surface pixel `(x_px, y_px)` into normalized `[0, 1]`
+    /// viewport coordinates `(u, v)`. Values outside `[0, 1)` lie in black bars or outside.
+    #[inline]
+    pub fn surface_px_to_normalized(&self, x_px: f64, y_px: f64) -> (f64, f64) {
+        ((x_px - self.origin_x) / self.width, (y_px - self.origin_y) / self.height)
+    }
+
+    /// Map a host content surface pixel `(x_px, y_px)` into target client coordinates
+    /// `[0, dst_w) x [0, dst_h)`, distinguishing clicks inside the game image from
+    /// clicks in pillarbox/letterbox black bars.
+    pub fn map_surface_px_to_client(&self, x_px: f64, y_px: f64, dst_w: u32, dst_h: u32) -> ViewportHit {
+        let dw = dst_w.max(1) as f64;
+        let dh = dst_h.max(1) as f64;
+        let (u, v) = self.surface_px_to_normalized(x_px, y_px);
+        let inside = u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0;
+        let cx = (u * dw).floor().clamp(0.0, dw - 1.0) as i32;
+        let cy = (v * dh).floor().clamp(0.0, dh - 1.0) as i32;
+        let pt = POINT { x: cx, y: cy };
+        if inside {
+            ViewportHit::Inside(pt)
+        } else {
+            ViewportHit::BlackBar { clamped: pt }
+        }
+    }
+
+    /// Unclamped mapping of a host content surface pixel `(x_px, y_px)` into target client
+    /// coordinates (used while `SetCapture` is held and the pointer drags outside the viewport).
+    pub fn map_surface_px_to_client_unclamped(&self, x_px: f64, y_px: f64, dst_w: u32, dst_h: u32) -> POINT {
+        let dw = dst_w.max(1) as f64;
+        let dh = dst_h.max(1) as f64;
+        let (u, v) = self.surface_px_to_normalized(x_px, y_px);
+        POINT {
+            x: (u * dw).floor() as i32,
+            y: (v * dh).floor() as i32,
+        }
+    }
+
+    /// Clamped floating-point mapping into `(dst_w, dst_h)` (used by UIKit touch input).
+    pub fn map_surface_px_clamped_f32(&self, x_px: f32, y_px: f32, dst_w: u32, dst_h: u32) -> (f32, f32) {
+        let dw = dst_w.max(1) as f64;
+        let dh = dst_h.max(1) as f64;
+        let (u, v) = self.surface_px_to_normalized(x_px as f64, y_px as f64);
+        let mx = (u * dw).clamp(0.0, (dw - 1.0).max(0.0)) as f32;
+        let my = (v * dh).clamp(0.0, (dh - 1.0).max(0.0)) as f32;
+        (mx, my)
+    }
+
+    /// Inverse mapping: convert a Win32 client pixel `pt` inside `(dst_w, dst_h)` into
+    /// the corresponding host content surface pixel `(x_px, y_px)` inside the rendered viewport.
+    pub fn map_client_to_surface_px(&self, pt: POINT, dst_w: u32, dst_h: u32) -> (f64, f64) {
+        let dw = dst_w.max(1) as f64;
+        let dh = dst_h.max(1) as f64;
+        let u = ((pt.x as f64 + 0.5) / dw).clamp(0.0, 1.0);
+        let v = ((pt.y as f64 + 0.5) / dh).clamp(0.0, 1.0);
+        (self.origin_x + u * self.width, self.origin_y + v * self.height)
+    }
+}
+
+impl WindowViewportGeometry {
+    #[inline]
+    fn effective_scale(&self) -> f64 {
+        if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Content surface dimensions in backing pixels (`content_rect_pt.size * scale`).
+    #[inline]
+    pub fn surface_size_px(&self) -> (u32, u32) {
+        let s = self.effective_scale();
+        (
+            (self.content_rect_pt.2 * s).round().max(0.0) as u32,
+            (self.content_rect_pt.3 * s).round().max(0.0) as u32,
+        )
+    }
+
+    /// Effective Win32 client dimensions `(w, h)` reported to the game (`GetClientRect`).
+    #[inline]
+    pub fn effective_client_size_px(&self) -> (u32, u32) {
+        if self.client_size_px.0 > 0 && self.client_size_px.1 > 0 {
+            self.client_size_px
+        } else {
+            let (sw, sh) = self.surface_size_px();
+            (sw.max(1), sh.max(1))
+        }
+    }
+
+    /// Compute the [`ContentViewport`] for this window's content area and active swapchain.
+    pub fn viewport(&self) -> Option<ContentViewport> {
+        let (sw, sh) = self.surface_size_px();
+        ContentViewport::fit(sw, sh, self.swapchain_px)
+    }
+
+    /// True when the window has a macOS title bar above its content rect.
+    #[inline]
+    fn has_titlebar_above(&self) -> bool {
+        let (_fx, fy, _fw, fh) = self.window_frame_pt;
+        let (_cx, cy, _cw, ch) = self.content_rect_pt;
+        (fy + fh) - (cy + ch) > 0.5
+    }
+
+    /// True when Cocoa global point `(sx, sy)` falls inside the window's content rect.
+    pub fn contains_cocoa_content_point(&self, sx: f64, sy: f64) -> bool {
+        let (cx, cy, cw, ch) = self.content_rect_pt;
+        if cw <= 0.0 || ch <= 0.0 {
+            return false;
+        }
+        let inside_x = sx >= cx && sx < cx + cw;
+        let inside_y = if self.has_titlebar_above() {
+            sy >= cy && sy < cy + ch
+        } else {
+            sy >= cy && sy <= cy + ch
+        };
+        inside_x && inside_y
+    }
+
+    /// True when Cocoa global point `(sx, sy)` is on the window's non-client frame
+    /// (title bar / window chrome), outside its content rect.
+    pub fn is_on_nonclient_frame(&self, sx: f64, sy: f64) -> bool {
+        let (fx, fy, fw, fh) = self.window_frame_pt;
+        let in_frame = sx >= fx && sx <= fx + fw && sy >= fy && sy <= fy + fh;
+        in_frame && !self.contains_cocoa_content_point(sx, sy)
+    }
+
+    /// Map an `NSEvent.locationInWindow` point `(loc_x, loc_y)` (window-frame points,
+    /// bottom-left origin) to Win32 client and screen coordinates.
+    pub fn map_cocoa_window_point(&self, loc_x: f64, loc_y: f64) -> WindowPointHit {
+        let sx = self.window_frame_pt.0 + loc_x;
+        let sy = self.window_frame_pt.1 + loc_y;
+        self.map_cocoa_global_point(sx, sy)
+    }
+
+    /// Map a Cocoa global point `(sx, sy)` (bottom-left origin, points) against this
+    /// window's content rect, Retina backing scale, and [`ContentViewport`].
+    pub fn map_cocoa_global_point(&self, sx: f64, sy: f64) -> WindowPointHit {
+        if !self.contains_cocoa_content_point(sx, sy) {
+            return WindowPointHit::OutsideContent;
+        }
+        let (cx, cy, _cw, ch) = self.content_rect_pt;
+        let s = self.effective_scale();
+        let (surface_w, surface_h) = self.surface_size_px();
+        let Some(vp) = ContentViewport::fit(surface_w, surface_h, self.swapchain_px) else {
+            return WindowPointHit::OutsideContent;
+        };
+        let raw_x = ((sx - cx) * s).clamp(0.0, (surface_w as f64 - 1e-6).max(0.0));
+        let raw_y = ((cy + ch - sy) * s).clamp(0.0, (surface_h as f64 - 1e-6).max(0.0));
+        let (dst_w, dst_h) = self.effective_client_size_px();
+        let to_screen = |c: POINT| POINT {
+            x: self.client_origin_px.x + c.x,
+            y: self.client_origin_px.y + c.y,
+        };
+        match vp.map_surface_px_to_client(raw_x, raw_y, dst_w, dst_h) {
+            ViewportHit::Inside(client) => WindowPointHit::InsideViewport {
+                client,
+                screen: to_screen(client),
+            },
+            ViewportHit::BlackBar { clamped } => WindowPointHit::BlackBar {
+                clamped_client: clamped,
+                clamped_screen: to_screen(clamped),
+            },
+        }
+    }
+
+    /// Map any Cocoa global point `(sx, sy)` into this window's client and screen
+    /// coordinates without rejecting outside/black-bar points (for `SetCapture` drags).
+    pub fn map_cocoa_global_point_unclamped(&self, sx: f64, sy: f64) -> Option<(POINT, POINT)> {
+        let (cx, cy, _cw, ch) = self.content_rect_pt;
+        let s = self.effective_scale();
+        let vp = self.viewport()?;
+        let (dst_w, dst_h) = self.effective_client_size_px();
+        let raw_x = (sx - cx) * s;
+        let raw_y = (cy + ch - sy) * s;
+        let client = vp.map_surface_px_to_client_unclamped(raw_x, raw_y, dst_w, dst_h);
+        let screen = POINT {
+            x: self.client_origin_px.x + client.x,
+            y: self.client_origin_px.y + client.y,
+        };
+        Some((client, screen))
+    }
+
+    /// Inverse mapping: convert a Win32 screen point `p` lying inside this window's
+    /// Win32 client rect into a CoreGraphics global point `(cg_x, cg_y)` inside the
+    /// rendered viewport (so `SetCursorPos`/`ClipCursor` warps land inside the visible
+    /// game image rather than in pillarbox/letterbox bars).
+    pub fn map_win32_screen_to_cg(&self, p: POINT, primary_h_pt: f64) -> Option<(f64, f64)> {
+        let (dst_w, dst_h) = self.effective_client_size_px();
+        let local_x = p.x - self.client_origin_px.x;
+        let local_y = p.y - self.client_origin_px.y;
+        if local_x < 0 || local_x >= dst_w as i32 || local_y < 0 || local_y >= dst_h as i32 {
+            return None;
+        }
+        let vp = self.viewport()?;
+        let (surf_x, surf_y) = vp.map_client_to_surface_px(POINT { x: local_x, y: local_y }, dst_w, dst_h);
+        let (cx, cy, _cw, ch) = self.content_rect_pt;
+        let s = self.effective_scale();
+        let cocoa_x = cx + surf_x / s;
+        let cocoa_y = cy + ch - surf_y / s;
+        Some((cocoa_x, primary_h_pt - cocoa_y))
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn with_test_displays<R>(d: Displays, f: impl FnOnce() -> R) -> R {
     let prev = CACHE.write().unwrap().replace(d);
@@ -1033,6 +1356,169 @@ mod tests {
         // Uncapped (0) preserves exact physical size
         let (uw, uh, us) = normalize_host_surface_size_with_config(2868, 1320, 3.0, None, 0);
         assert_eq!((uw, uh, us), (2868, 1320, 3.0));
+    }
+
+    #[test]
+    fn content_viewport_fit_identity_uniform_pillarbox_and_letterbox() {
+        // 1. Exact 1:1 match.
+        let id = ContentViewport::fit(1920, 1080, Some((1920, 1080))).unwrap();
+        assert!(!id.has_bars());
+        assert_eq!((id.origin_x, id.origin_y, id.width, id.height), (0.0, 0.0, 1920.0, 1080.0));
+
+        // 2. Integer-rounded same-aspect window (1422x800 vs 1920x1080 -> sub-pixel margin snaps flush).
+        let same = ContentViewport::fit(1422, 800, Some((1920, 1080))).unwrap();
+        assert!(!same.has_bars());
+        assert_eq!((same.origin_x, same.origin_y, same.width, same.height), (0.0, 0.0, 1422.0, 800.0));
+
+        // 3. Ultrawide ~2.6:1 pillarbox (2600x1000 surface displaying 16:9 1920x1080).
+        let pb = ContentViewport::fit(2600, 1000, Some((1920, 1080))).unwrap();
+        assert!(pb.has_bars());
+        assert_eq!(pb.origin_y, 0.0);
+        assert_eq!(pb.height, 1000.0);
+        assert!((pb.width - (1000.0 * 16.0 / 9.0)).abs() < 1e-6);
+        assert!((pb.origin_x - (2600.0 - pb.width) * 0.5).abs() < 1e-6);
+
+        // 4. Square letterbox (1000x1000 surface displaying 16:9 1920x1080).
+        let lb = ContentViewport::fit(1000, 1000, Some((1920, 1080))).unwrap();
+        assert!(lb.has_bars());
+        assert_eq!(lb.origin_x, 0.0);
+        assert_eq!(lb.width, 1000.0);
+        assert!((lb.height - 562.5).abs() < 1e-6);
+        assert!((lb.origin_y - 218.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn window_viewport_geometry_retina_titlebar_pillarbox_and_warp_roundtrip() {
+        // 2x Retina display (1512x982 pt -> 3024x1964 px), framed 2.6:1 window with 28pt title bar.
+        let geom = WindowViewportGeometry {
+            window_frame_pt: (100.0, 200.0, 1300.0, 528.0),
+            content_rect_pt: (100.0, 200.0, 1300.0, 500.0), // 2600x1000 backing px
+            scale: 2.0,
+            client_origin_px: POINT { x: 200, y: 564 },
+            client_size_px: (2600, 1000),
+            swapchain_px: Some((1920, 1080)),
+        };
+
+        // 1. Click in the 28pt macOS title bar (loc_y = 510pt -> sy = 710pt) is non-client.
+        assert_eq!(geom.map_cocoa_window_point(650.0, 510.0), WindowPointHit::OutsideContent);
+        assert!(geom.is_on_nonclient_frame(750.0, 710.0));
+        assert!(!geom.is_on_nonclient_frame(750.0, 450.0));
+
+        // 2. Click in left black bar (loc_x = 100pt -> 200 px < origin_x ~411.11 px).
+        assert_eq!(
+            geom.map_cocoa_window_point(100.0, 250.0),
+            WindowPointHit::BlackBar {
+                clamped_client: POINT { x: 0, y: 500 },
+                clamped_screen: POINT { x: 200, y: 1064 },
+            }
+        );
+
+        // 3. Click in right black bar (loc_x = 1200pt -> 2400 px > 2188.89 px).
+        assert_eq!(
+            geom.map_cocoa_window_point(1200.0, 250.0),
+            WindowPointHit::BlackBar {
+                clamped_client: POINT { x: 2599, y: 500 },
+                clamped_screen: POINT { x: 2799, y: 1064 },
+            }
+        );
+
+        // 4. Center of rendered 16:9 viewport maps to center of Win32 client rect.
+        assert_eq!(
+            geom.map_cocoa_window_point(650.0, 250.0),
+            WindowPointHit::InsideViewport {
+                client: POINT { x: 1300, y: 500 },
+                screen: POINT { x: 1500, y: 1064 },
+            }
+        );
+
+        // 5. Right-side UI control at u = 0.95 (raw_x = 411.111 + 0.95 * 1777.778 = 2100 px -> loc_x = 1050pt)
+        //    maps to client_x = 2470 (0.95 * 2600), so games dividing by GetClientRect hit u = 0.95 accurately.
+        assert_eq!(
+            geom.map_cocoa_window_point(1050.0, 250.0),
+            WindowPointHit::InsideViewport {
+                client: POINT { x: 2470, y: 500 },
+                screen: POINT { x: 2670, y: 1064 },
+            }
+        );
+
+        // 6. Bottom pixel row (sy == cr.origin.y, loc_y == 0) inside viewport is accepted, not dropped.
+        assert_eq!(
+            geom.map_cocoa_window_point(650.0, 0.0),
+            WindowPointHit::InsideViewport {
+                client: POINT { x: 1300, y: 999 },
+                screen: POINT { x: 1500, y: 1563 },
+            }
+        );
+
+        // 7. Unclamped mapping for SetCapture/drag moves across black bars and outside the window
+        //    yields continuous negative (left pillarbox/outside) and >= client_w (right pillarbox) coords.
+        let (bar_left_c, bar_left_s) = geom.map_cocoa_global_point_unclamped(200.0, 450.0).unwrap();
+        let (outside_left_c, outside_left_s) = geom.map_cocoa_global_point_unclamped(50.0, 450.0).unwrap();
+        let (bar_right_c, bar_right_s) = geom.map_cocoa_global_point_unclamped(1300.0, 450.0).unwrap();
+        assert!(bar_left_c.x < 0, "left pillarbox drag must be negative, got {}", bar_left_c.x);
+        assert!(
+            outside_left_c.x < bar_left_c.x,
+            "crossing from left pillarbox ({}) outside window ({}) must decrease monotonically",
+            bar_left_c.x,
+            outside_left_c.x
+        );
+        assert!(bar_right_c.x >= 2600, "right pillarbox drag must be >= client_w, got {}", bar_right_c.x);
+        assert_eq!(bar_left_s.x, geom.client_origin_px.x + bar_left_c.x);
+        assert_eq!(outside_left_s.x, geom.client_origin_px.x + outside_left_c.x);
+        assert_eq!(bar_right_s.x, geom.client_origin_px.x + bar_right_c.x);
+
+        // 7b. Cross-window SetCapture: a Cocoa point crossing from a second pillarboxed window B's
+        //     black bar into B's viewport still maps smoothly through capture window A's geometry
+        //     (unlike subtracting A's client origin from B's viewport-mapped screen point).
+        let win_b = WindowViewportGeometry {
+            window_frame_pt: (1450.0, 200.0, 500.0, 528.0),
+            content_rect_pt: (1450.0, 200.0, 500.0, 500.0),
+            scale: 2.0,
+            client_origin_px: POINT { x: 2900, y: 564 },
+            client_size_px: (1000, 1000),
+            swapchain_px: Some((1920, 1080)), // letterboxed inside 1000x1000 -> top/bottom bars
+        };
+        assert!(matches!(win_b.map_cocoa_global_point(1700.0, 680.0), WindowPointHit::BlackBar { .. }));
+        assert!(matches!(win_b.map_cocoa_global_point(1700.0, 500.0), WindowPointHit::InsideViewport { .. }));
+        let (cap_on_b_bar, _) = geom.map_cocoa_global_point_unclamped(1700.0, 680.0).unwrap();
+        let (cap_on_b_vp, _) = geom.map_cocoa_global_point_unclamped(1700.0, 500.0).unwrap();
+        assert_eq!(cap_on_b_bar.x, cap_on_b_vp.x, "vertical motion across B's bar/viewport boundary must not jump X in A");
+        assert!(cap_on_b_vp.y > cap_on_b_bar.y, "downward motion in B must increase Y continuously in A");
+
+        // 8. Inverse warp (SetCursorPos / ClipCursor) maps Win32 screen point back inside the rendered viewport.
+        let (cg_x, cg_y) = geom.map_win32_screen_to_cg(POINT { x: 2670, y: 1064 }, 982.0).unwrap();
+        // loc_x ~ 1050pt => cocoa_x ~ 1150pt; loc_y ~ 250pt => cocoa_y ~ 450pt => cg_y = 982 - 450 = 532pt.
+        assert!((cg_x - 1150.0).abs() < 0.6, "cg_x={cg_x}");
+        assert!((cg_y - 532.0).abs() < 0.6, "cg_y={cg_y}");
+        assert!(geom.map_win32_screen_to_cg(POINT { x: 50, y: 1064 }, 982.0).is_none());
+
+        // 9. ALLOW_MODE_SWITCH logical 1920x1080 fullscreen on 3440x1440 Retina ultrawide (1720x720pt @ 2x):
+        //    center maps 1:1 to logical (960, 540), 0.5px black-bar probes stay strictly outside [0, 1920)
+        //    so ClipCursor warps back inside the rendered viewport, and inverse warp returns native center.
+        let fs_geom = WindowViewportGeometry {
+            window_frame_pt: (0.0, 0.0, 1720.0, 720.0),
+            content_rect_pt: (0.0, 0.0, 1720.0, 720.0),
+            scale: 2.0,
+            client_origin_px: POINT { x: 0, y: 0 },
+            client_size_px: (1920, 1080),
+            swapchain_px: Some((1920, 1080)),
+        };
+        assert_eq!(
+            fs_geom.map_cocoa_global_point(860.0, 360.0),
+            WindowPointHit::InsideViewport {
+                client: POINT { x: 960, y: 540 },
+                screen: POINT { x: 960, y: 540 },
+            }
+        );
+        assert!(matches!(fs_geom.map_cocoa_global_point(219.75, 360.0), WindowPointHit::BlackBar { .. }));
+        let (_, fs_bar_left_s) = fs_geom.map_cocoa_global_point_unclamped(219.75, 360.0).unwrap();
+        assert!(fs_bar_left_s.x < 0, "0.5px left of viewport must be < 0 for ClipCursor, got {fs_bar_left_s:?}");
+        assert!(matches!(fs_geom.map_cocoa_global_point(1500.0, 360.0), WindowPointHit::BlackBar { .. }));
+        let (_, fs_bar_right_s) = fs_geom.map_cocoa_global_point_unclamped(1500.0, 360.0).unwrap();
+        assert!(fs_bar_right_s.x >= 1920, "right pillarbox must be >= 1920 for ClipCursor, got {fs_bar_right_s:?}");
+        let (fs_cg_x, fs_cg_y) = fs_geom.map_win32_screen_to_cg(POINT { x: 960, y: 540 }, 720.0).unwrap();
+        assert!((fs_cg_x - 860.0).abs() < 0.6, "fs_cg_x={fs_cg_x}");
+        assert!((fs_cg_y - 360.0).abs() < 0.6, "fs_cg_y={fs_cg_y}");
     }
 
     #[test]

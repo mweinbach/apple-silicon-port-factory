@@ -2873,6 +2873,7 @@ pub unsafe extern "win64" fn vkCreateSwapchainKHR(
             .get(&info.surface)
             .map(|s| s.hwnd)
             .unwrap_or(0);
+        crate::macos::set_window_swapchain_size(hwnd, info.image_extent_width, info.image_extent_height);
         live_swapchains().lock().unwrap().insert(
             out,
             SwapchainRecord {

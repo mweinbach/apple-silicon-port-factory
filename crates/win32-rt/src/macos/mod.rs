@@ -55,7 +55,7 @@ use crate::user32::cursor::Shape;
 use crate::user32::{POINT, RECT};
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use d3d12_metal::viewport::{backing_drawable_size, PresentViewport};
@@ -86,6 +86,9 @@ extern "C" {
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOUSE_IN_CLIENT: AtomicBool = AtomicBool::new(true);
+static MOUSE_ON_NONCLIENT: AtomicBool = AtomicBool::new(false);
+static LIVE_RESIZING: AtomicBool = AtomicBool::new(false);
+static NATIVE_KEY_HWND: AtomicUsize = AtomicUsize::new(0);
 static DXGI_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static BORDERLESS_FULLSCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -257,7 +260,7 @@ pub fn cursor_capture_disallowed() -> bool {
 pub fn lock_cursor_allowed() -> bool {
     match lock_cursor_override() {
         Some(v) => v,
-        None => fullscreen_takeover() || dxgi_fullscreen_active(),
+        None => fullscreen_takeover() || dxgi_fullscreen_active() || borderless_fullscreen_active(),
     }
 }
 
@@ -268,6 +271,34 @@ pub fn mouse_in_client() -> bool {
 
 pub fn set_mouse_in_client(inside: bool) {
     MOUSE_IN_CLIENT.store(inside, Ordering::Release);
+}
+
+/// True while the pointer is over a native window's non-client frame (e.g. macOS title bar).
+pub fn mouse_on_nonclient() -> bool {
+    MOUSE_ON_NONCLIENT.load(Ordering::Acquire)
+}
+
+pub fn set_mouse_on_nonclient(on_nc: bool) {
+    MOUSE_ON_NONCLIENT.store(on_nc, Ordering::Release);
+}
+
+/// True while the user is actively live-resizing an `NSWindow`.
+pub fn live_resizing() -> bool {
+    LIVE_RESIZING.load(Ordering::Acquire)
+}
+
+pub fn set_live_resizing(resizing: bool) {
+    LIVE_RESIZING.store(resizing, Ordering::Release);
+}
+
+/// HWND of the currently key `NSWindow` (updated synchronously on the AppKit main thread
+/// before `NativeEvent::Activated` is pumped on the Win32 thread).
+pub fn native_key_hwnd() -> usize {
+    NATIVE_KEY_HWND.load(Ordering::Acquire)
+}
+
+pub fn set_native_key_hwnd(hwnd: usize) {
+    NATIVE_KEY_HWND.store(hwnd, Ordering::Release);
 }
 
 /// Optional `PORT_WINDOW_SIZE=WxH` (legacy alias `AW2_WINDOW_SIZE`) client size override in Win32 pixels.
