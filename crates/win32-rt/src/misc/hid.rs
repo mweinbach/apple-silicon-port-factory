@@ -1067,24 +1067,25 @@ fn sign_extend_hid(value: u32, bit_size: u16, logical_min: i32) -> i64 {
     (((value << shift) as i32) >> shift) as i64
 }
 
-/// Extract the logical value for a specific `usage` within `cap` from a normalized Windows-layout
-/// HID input report (`report[0] == cap.report_id`). Supports both single and ranged `ValueCap`s.
-pub(crate) fn extract_input_value_for_usage(
+/// Extract the logical value at `elem_idx` within `cap` from a normalized Windows-layout
+/// HID input report (`report[0] == cap.report_id`). Supports single, ranged, and multi-count
+/// (`report_count > 1`) `ValueCap`s.
+pub(crate) fn extract_input_value_at(
     cap: &parse::ValueCap,
-    usage: u16,
+    elem_idx: usize,
     report: &[u8],
 ) -> Option<i64> {
     if report.first().copied() != Some(cap.report_id) || cap.bit_size == 0 {
         return None;
     }
-    if usage < cap.usage_min || usage > cap.usage_max {
+    let max_elems = if cap.is_range {
+        cap.usage_max.saturating_sub(cap.usage_min) as usize + 1
+    } else {
+        (cap.report_count as usize).max(1)
+    };
+    if elem_idx >= max_elems {
         return None;
     }
-    let elem_idx = if cap.is_range {
-        (usage - cap.usage_min) as usize
-    } else {
-        0
-    };
     let start = (cap.start_byte as usize) * 8
         + cap.start_bit as usize
         + elem_idx * (cap.bit_size as usize);

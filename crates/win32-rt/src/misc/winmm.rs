@@ -1223,19 +1223,87 @@ fn scale_hid_hat_to_joy_pov(raw: i64, cap: &crate::misc::hid::parse::ValueCap) -
 
 fn hid_to_joy(dev: &crate::misc::hid::Device) -> (JoyDeviceCaps, JoySample) {
     use crate::misc::hid::{self, parse::HIDP_INPUT};
+
+    #[derive(Clone, Copy)]
+    struct HidAxis<'a> {
+        cap: &'a hid::parse::ValueCap,
+        elem_idx: usize,
+    }
+
     let in_vals = &dev.caps.values[HIDP_INPUT];
-    let find_gd = |usage: u16| -> Option<&hid::parse::ValueCap> {
-        in_vals
-            .iter()
-            .find(|v| v.usage_page == 0x01 && usage >= v.usage_min && usage <= v.usage_max)
+    let mut used: Vec<(*const hid::parse::ValueCap, usize)> = Vec::new();
+    let mut claim_usage = |page: u16, usage: u16| -> Option<HidAxis<'_>> {
+        for v in in_vals {
+            if v.usage_page == page && usage >= v.usage_min && usage <= v.usage_max {
+                let elem_idx = if v.is_range {
+                    (usage - v.usage_min) as usize
+                } else {
+                    0
+                };
+                let key = (v as *const _, elem_idx);
+                if !used.contains(&key) {
+                    used.push(key);
+                    return Some(HidAxis { cap: v, elem_idx });
+                }
+            }
+        }
+        None
     };
-    let cap_x = find_gd(0x30);
-    let cap_y = find_gd(0x31);
-    let cap_z = find_gd(0x32);
-    let cap_r = find_gd(0x35); // Rz -> rudder
-    let cap_u = find_gd(0x33); // Rx -> U
-    let cap_v = find_gd(0x34); // Ry -> V
-    let cap_hat = find_gd(0x39);
+
+    // Standard WinMM / HID Generic Desktop (0x01) direct axis bindings, with
+    // Wheel (0x38) as Z fallback and Simulation Rudder (0x02/0xBA) as R fallback.
+    let axis_x = claim_usage(0x01, 0x30);
+    let axis_y = claim_usage(0x01, 0x31);
+    let mut axis_z = claim_usage(0x01, 0x32).or_else(|| claim_usage(0x01, 0x38));
+    let mut axis_r = claim_usage(0x01, 0x35).or_else(|| claim_usage(0x02, 0xBA));
+    let mut axis_u = claim_usage(0x01, 0x33);
+    let mut axis_v = claim_usage(0x01, 0x34);
+    let axis_hat = claim_usage(0x01, 0x39);
+
+    // Map remaining Generic Desktop Slider (0x36), Dial (0x37), Wheel (0x38), and
+    // Simulation Controls (0x02) Throttle (0xBB) / Rudder (0xBA) controls into any
+    // still-available WinMM axis slots (Z -> U -> V -> R).
+    let mut extras: Vec<HidAxis<'_>> = Vec::new();
+    for v in in_vals {
+        let is_fallback_usage = |page: u16, usage: u16| -> bool {
+            (page == 0x01 && matches!(usage, 0x36 | 0x37 | 0x38))
+                || (page == 0x02 && matches!(usage, 0xBA | 0xBB))
+        };
+        if v.is_range {
+            for u in v.usage_min..=v.usage_max {
+                if is_fallback_usage(v.usage_page, u) {
+                    let elem_idx = (u - v.usage_min) as usize;
+                    let key = (v as *const _, elem_idx);
+                    if !used.contains(&key) {
+                        used.push(key);
+                        extras.push(HidAxis { cap: v, elem_idx });
+                    }
+                }
+            }
+        } else if is_fallback_usage(v.usage_page, v.usage_min) {
+            let count = (v.report_count as usize).max(1);
+            for elem_idx in 0..count {
+                let key = (v as *const _, elem_idx);
+                if !used.contains(&key) {
+                    used.push(key);
+                    extras.push(HidAxis { cap: v, elem_idx });
+                }
+            }
+        }
+    }
+    for extra in extras {
+        if axis_z.is_none() {
+            axis_z = Some(extra);
+        } else if axis_u.is_none() {
+            axis_u = Some(extra);
+        } else if axis_v.is_none() {
+            axis_v = Some(extra);
+        } else if axis_r.is_none() {
+            axis_r = Some(extra);
+        } else {
+            break;
+        }
+    }
 
     let mut num_buttons = 0u32;
     for b in &dev.caps.buttons[HIDP_INPUT] {
@@ -1245,18 +1313,19 @@ fn hid_to_joy(dev: &crate::misc::hid::Device) -> (JoyDeviceCaps, JoySample) {
         }
     }
     let num_axes = [
-        cap_x.is_some(),
-        cap_y.is_some(),
-        cap_z.is_some(),
-        cap_r.is_some(),
-        cap_u.is_some(),
-        cap_v.is_some(),
+        axis_x.is_some(),
+        axis_y.is_some(),
+        axis_z.is_some(),
+        axis_r.is_some(),
+        axis_u.is_some(),
+        axis_v.is_some(),
     ]
     .into_iter()
     .filter(|&present| present)
     .count()
     .max(2) as u32;
-    let pov_cts = cap_hat.is_some_and(|h| (h.logical_max as i64 - h.logical_min as i64 + 1) >= 8);
+    let pov_cts = axis_hat
+        .is_some_and(|h| (h.cap.logical_max as i64 - h.cap.logical_min as i64 + 1) >= 8);
     let name = dev
         .desc
         .product
@@ -1269,46 +1338,46 @@ fn hid_to_joy(dev: &crate::misc::hid::Device) -> (JoyDeviceCaps, JoySample) {
         mid: dev.desc.vendor_id,
         pid: dev.desc.product_id,
         name,
-        has_z: cap_z.is_some(),
-        has_r: cap_r.is_some(),
-        has_u: cap_u.is_some(),
-        has_v: cap_v.is_some(),
-        has_pov: cap_hat.is_some(),
+        has_z: axis_z.is_some(),
+        has_r: axis_r.is_some(),
+        has_u: axis_u.is_some(),
+        has_v: axis_v.is_some(),
+        has_pov: axis_hat.is_some(),
         pov_cts,
         num_axes,
         num_buttons,
     };
 
     let reports = dev.last_input_reports_snapshot();
-    let read_axis = |cap: Option<&hid::parse::ValueCap>, usage: u16, present: bool| -> u32 {
+    let read_axis = |axis: Option<HidAxis<'_>>, present: bool| -> u32 {
         if !present {
             return 0;
         }
-        let Some(c) = cap else {
+        let Some(a) = axis else {
             return JOY_AXIS_CENTER;
         };
-        let Some(rep) = reports.get(&c.report_id) else {
+        let Some(rep) = reports.get(&a.cap.report_id) else {
             return JOY_AXIS_CENTER;
         };
-        match hid::extract_input_value_for_usage(c, usage, rep) {
-            Some(v) => scale_hid_axis_to_joy(v, c.logical_min, c.logical_max),
+        match hid::extract_input_value_at(a.cap, a.elem_idx, rep) {
+            Some(v) => scale_hid_axis_to_joy(v, a.cap.logical_min, a.cap.logical_max),
             None => JOY_AXIS_CENTER,
         }
     };
-    let pov = match cap_hat {
-        Some(c) => reports
-            .get(&c.report_id)
-            .and_then(|rep| hid::extract_input_value_for_usage(c, 0x39, rep))
-            .map_or(JOY_POVCENTERED, |raw| scale_hid_hat_to_joy_pov(raw, c)),
+    let pov = match axis_hat {
+        Some(h) => reports
+            .get(&h.cap.report_id)
+            .and_then(|rep| hid::extract_input_value_at(h.cap, h.elem_idx, rep))
+            .map_or(JOY_POVCENTERED, |raw| scale_hid_hat_to_joy_pov(raw, h.cap)),
         None => JOY_POVCENTERED,
     };
     let sample = JoySample {
-        x: read_axis(cap_x, 0x30, true),
-        y: read_axis(cap_y, 0x31, true),
-        z: read_axis(cap_z, 0x32, caps.has_z),
-        r: read_axis(cap_r, 0x35, caps.has_r),
-        u: read_axis(cap_u, 0x33, caps.has_u),
-        v: read_axis(cap_v, 0x34, caps.has_v),
+        x: read_axis(axis_x, true),
+        y: read_axis(axis_y, true),
+        z: read_axis(axis_z, caps.has_z),
+        r: read_axis(axis_r, caps.has_r),
+        u: read_axis(axis_u, caps.has_u),
+        v: read_axis(axis_v, caps.has_v),
         buttons: hid::extract_input_buttons_mask(&dev.caps, &reports),
         pov,
     };
@@ -3303,6 +3372,146 @@ mod tests {
             assert_eq!(joySetCapture(hwnd2, 0, 10, TRUE), JOYERR_NOERROR);
             assert_eq!(joyReleaseCapture(0), JOYERR_NOERROR);
             assert_eq!(crate::user32::window::DestroyWindow(hwnd2), TRUE);
+        }
+
+        reset_test_joysticks();
+    }
+
+    #[test]
+    fn winmm_joy_hid_maps_slider_dial_and_wheel_into_available_axes() {
+        use crate::misc::hid::{self, DeviceDesc};
+        reset_test_joysticks();
+
+        // 1. Flight stick with X (0x30), Y (0x31), Slider throttle (0x36), and 4 buttons.
+        let desc_slider: Vec<u8> = vec![
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x04, // Usage (Joystick)
+            0xA1, 0x01, // Collection (Application)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x26, 0xFF, 0x00, // Logical Maximum (255)
+            0x75, 0x08, //   Report Size (8)
+            0x95, 0x03, //   Report Count (3)
+            0x09, 0x30, //   Usage (X)
+            0x09, 0x31, //   Usage (Y)
+            0x09, 0x36, //   Usage (Slider)
+            0x81, 0x02, //   Input (Data, Var, Abs)
+            0x05, 0x09, //   Usage Page (Button)
+            0x19, 0x01, //   Usage Minimum (1)
+            0x29, 0x04, //   Usage Maximum (4)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x25, 0x01, //   Logical Maximum (1)
+            0x75, 0x01, //   Report Size (1)
+            0x95, 0x04, //   Report Count (4)
+            0x81, 0x02, //   Input (Data, Var, Abs)
+            0x75, 0x04, //   Report Size (4)
+            0x95, 0x01, //   Report Count (1)
+            0x81, 0x01, //   Input (Const)
+            0xC0, // End Collection
+        ];
+
+        // 2. Multi-axis controller with X (0x30), Y (0x31), Wheel (0x38), Slider (0x36), Dial (0x37).
+        let desc_wheel_slider_dial: Vec<u8> = vec![
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x04, // Usage (Joystick)
+            0xA1, 0x01, // Collection (Application)
+            0x15, 0x00, //   Logical Minimum (0)
+            0x26, 0xFF, 0x00, // Logical Maximum (255)
+            0x75, 0x08, //   Report Size (8)
+            0x95, 0x05, //   Report Count (5)
+            0x09, 0x30, //   Usage (X)
+            0x09, 0x31, //   Usage (Y)
+            0x09, 0x38, //   Usage (Wheel) -> Z
+            0x09, 0x36, //   Usage (Slider) -> U
+            0x09, 0x37, //   Usage (Dial) -> V
+            0x81, 0x02, //   Input (Data, Var, Abs)
+            0xC0, // End Collection
+        ];
+
+        let stick_id = 0x511D_0001u64;
+        let wheel_id = 0x511D_0002u64;
+        assert!(hid::device_added(DeviceDesc {
+            id: stick_id,
+            vendor_id: 0x046D,
+            product_id: 0xC215,
+            version: 0x0100,
+            bluetooth: false,
+            location: 0x501,
+            manufacturer: Some("TestFlight".into()),
+            product: Some("Slider Flight Stick".into()),
+            serial: None,
+            report_descriptor: desc_slider,
+            gc_supported: false,
+        }));
+        assert!(hid::device_added(DeviceDesc {
+            id: wheel_id,
+            vendor_id: 0x046D,
+            product_id: 0xC216,
+            version: 0x0100,
+            bluetooth: false,
+            location: 0x502,
+            manufacturer: Some("TestFlight".into()),
+            product: Some("Wheel Slider Dial Stick".into()),
+            serial: None,
+            report_descriptor: desc_wheel_slider_dial,
+            gc_supported: false,
+        }));
+
+        unsafe {
+            // Stick 0: Slider maps into Z -> 3 axes, JOYCAPS_HASZ set.
+            let mut caps: JoyCapsA = std::mem::zeroed();
+            assert_eq!(
+                joyGetDevCapsA(0, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!({ caps.w_num_axes }, 3);
+            assert_eq!({ caps.w_num_buttons }, 4);
+            assert_eq!({ caps.w_caps }, JOYCAPS_HASZ);
+
+            // Report: X=0, Y=255, Slider=255, buttons=0b0101 (buttons 1 and 3).
+            hid::input_report(stick_id, 0, &[0x00, 0xFF, 0xFF, 0x05]);
+            let mut ji = JoyInfoEx {
+                dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+                dw_flags: JOY_RETURNX | JOY_RETURNY | JOY_RETURNZ | JOY_RETURNBUTTONS,
+                ..Default::default()
+            };
+            assert_eq!(joyGetPosEx(0, &mut ji), JOYERR_NOERROR);
+            assert_eq!({ ji.dw_flags }, JOY_RETURNX | JOY_RETURNY | JOY_RETURNZ | JOY_RETURNBUTTONS);
+            assert_eq!({ ji.dw_xpos }, 0);
+            assert_eq!({ ji.dw_ypos }, 65_535);
+            assert_eq!({ ji.dw_zpos }, 65_535);
+            assert_eq!({ ji.dw_buttons }, 0x05);
+            assert_eq!({ ji.dw_button_number }, 2);
+
+            // Stick 1: Wheel -> Z, Slider -> U, Dial -> V -> 5 axes, HASZ | HASU | HASV.
+            assert_eq!(
+                joyGetDevCapsA(1, &mut caps, std::mem::size_of::<JoyCapsA>() as u32),
+                JOYERR_NOERROR
+            );
+            assert_eq!({ caps.w_num_axes }, 5);
+            assert_eq!({ caps.w_caps }, JOYCAPS_HASZ | JOYCAPS_HASU | JOYCAPS_HASV);
+
+            // Report: X=0, Y=255, Wheel=255 (Z), Slider=0 (U), Dial=255 (V).
+            hid::input_report(wheel_id, 0, &[0x00, 0xFF, 0xFF, 0x00, 0xFF]);
+            let mut ji2 = JoyInfoEx {
+                dw_size: std::mem::size_of::<JoyInfoEx>() as u32,
+                dw_flags: JOY_RETURNX
+                    | JOY_RETURNY
+                    | JOY_RETURNZ
+                    | JOY_RETURNU
+                    | JOY_RETURNV
+                    | JOY_RETURNR,
+                ..Default::default()
+            };
+            assert_eq!(joyGetPosEx(1, &mut ji2), JOYERR_NOERROR);
+            assert_eq!(
+                { ji2.dw_flags },
+                JOY_RETURNX | JOY_RETURNY | JOY_RETURNZ | JOY_RETURNU | JOY_RETURNV
+            );
+            assert_eq!({ ji2.dw_xpos }, 0);
+            assert_eq!({ ji2.dw_ypos }, 65_535);
+            assert_eq!({ ji2.dw_zpos }, 65_535);
+            assert_eq!({ ji2.dw_upos }, 0);
+            assert_eq!({ ji2.dw_vpos }, 65_535);
         }
 
         reset_test_joysticks();
