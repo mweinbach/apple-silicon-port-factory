@@ -650,6 +650,37 @@ pub unsafe extern "win64" fn NtQueryInformationThread(h: HANDLE, class: u32, out
             *out = hidden as u8;
             STATUS_SUCCESS
         }
+        0x1D => {
+            // ThreadWow64Context (29): WOW64_CONTEXT is 0x2CC (716) bytes.
+            // Mirrors 64-bit Windows ntoskrnl and Wine 11.23 dlls/ntdll/unix/thread.c:
+            // validate buffer length, non-null pointer, and i386 ContextFlags; because all
+            // processes in this runtime are native 64-bit (no WOW64 subsystem;
+            // ProcessWow64Information == 0, IsWow64Process == FALSE), fail honestly with
+            // STATUS_INVALID_PARAMETER without modifying the caller's context buffer.
+            const WOW64_CTX_LEN: u32 =
+                std::mem::size_of::<crate::misc::wow64cpu::WOW64_CONTEXT>() as u32;
+            const WOW64_CTX_I386: u32 = crate::misc::wow64cpu::CONTEXT_I386;
+            const CTX_ARCH_MASK: u32 = 0x00FF_0000;
+            const WOW64_CTX_KNOWN_MASK: u32 = crate::misc::wow64cpu::CONTEXT_I386_ALL
+                | 0x0000_0040 // WOW64_CONTEXT_XSTATE
+                | 0x0800_0000 // WOW64_CONTEXT_EXCEPTION_ACTIVE
+                | 0x1000_0000 // WOW64_CONTEXT_SERVICE_ACTIVE
+                | 0x4000_0000 // WOW64_CONTEXT_EXCEPTION_REQUEST
+                | 0x8000_0000; // WOW64_CONTEXT_EXCEPTION_REPORTING
+            if len != WOW64_CTX_LEN {
+                put_ret(WOW64_CTX_LEN);
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+            put_ret(0);
+            if out.is_null() {
+                return STATUS_INVALID_PARAMETER;
+            }
+            let flags = std::ptr::read_unaligned(out as *const u32);
+            if (flags & CTX_ARCH_MASK) != WOW64_CTX_I386 || (flags & !WOW64_CTX_KNOWN_MASK) != 0 {
+                return STATUS_INVALID_PARAMETER;
+            }
+            STATUS_INVALID_PARAMETER
+        }
         0x1E => {
             // ThreadGroupInformation (GROUP_AFFINITY: 16 bytes)
             let Some(ref t) = tobj else {
@@ -1716,6 +1747,21 @@ pub unsafe extern "win64" fn NtSetContextThread(
         return STATUS_INVALID_PARAMETER;
     }
     STATUS_SUCCESS
+}
+
+/// `ntdll.dll!RtlWow64GetThreadContext`: queries `ThreadWow64Context` (class `0x1D`, 0x2CC bytes)
+/// via `NtQueryInformationThread` (matching 64-bit Windows and Wine 11.23 `dlls/ntdll/process.c`).
+pub unsafe extern "win64" fn RtlWow64GetThreadContext(
+    thread: HANDLE,
+    ctx: *mut crate::misc::wow64cpu::WOW64_CONTEXT,
+) -> NTSTATUS {
+    NtQueryInformationThread(
+        thread,
+        0x1D,
+        ctx as *mut u8,
+        std::mem::size_of::<crate::misc::wow64cpu::WOW64_CONTEXT>() as u32,
+        std::ptr::null_mut(),
+    )
 }
 
 pub unsafe extern "win64" fn NtQueryPerformanceCounter(

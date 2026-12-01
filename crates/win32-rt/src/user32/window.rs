@@ -944,6 +944,7 @@ fn free_window(hwnd: usize) {
     super::misc::forget_device_notifications(hwnd);
     super::misc::forget_hotkeys(hwnd);
     crate::misc::uxtheme::forget_window_subclasses(hwnd);
+    crate::misc::winmm::forget_joy_capture_window(hwnd);
     super::dialog::forget_dialog(hwnd);
     super::controls::forget_control(hwnd);
     forget_window_props(hwnd);

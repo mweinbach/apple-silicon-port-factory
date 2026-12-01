@@ -740,6 +740,43 @@ pub fn slot_state(user: usize) -> Option<(Gamepad, u32)> {
     phys
 }
 
+/// Read back connected slot metadata and live gamepad state (for WinMM joystick bridge).
+/// Ensures `GameController` monitoring has been started.
+pub fn slot_info(user: usize) -> Option<(DeviceInfo, Gamepad)> {
+    if user >= XUSER_MAX_COUNT {
+        return None;
+    }
+    ensure_started();
+    let phys = {
+        let s = SLOTS.lock().unwrap();
+        s[user]
+            .as_ref()
+            .filter(|sl| sl.connected)
+            .map(|sl| (sl.info.clone(), sl.pad))
+    };
+    if user == 0 {
+        let v = VIRTUAL_PAD.lock().unwrap();
+        return match (phys, v.connected) {
+            (Some((info, p)), true) => {
+                let merged = if v.pad != Gamepad::default() { merge_gamepad(p, v.pad) } else { p };
+                Some((info, merged))
+            }
+            (Some(st), false) => Some(st),
+            (None, true) => Some((
+                DeviceInfo {
+                    name: "iOS Touch Overlay".into(),
+                    wireless: false,
+                    rumble: crate::macos::uikit::has_rumble_callback(),
+                    battery: None,
+                },
+                v.pad,
+            )),
+            (None, false) => None,
+        };
+    }
+    phys
+}
+
 /// Update the virtual touch-overlay gamepad (used by the iOS host overlay).
 /// Exposed on XInput user slot 0 when no physical controller occupies slot 0,
 /// and seamlessly merged onto slot 0 whenever virtual touch controls are active.
