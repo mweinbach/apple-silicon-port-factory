@@ -1874,6 +1874,8 @@ kernel void test_shared_respec(constant RootArgs& a [[buffer(2)]], uint gid [[th
 
     let out_a = mk_buf(64, "shared_out_a");
     let out_b = mk_buf(64, "shared_out_b");
+    let out_a2 = mk_buf(64, "shared_out_a2");
+    let out_b2 = mk_buf(64, "shared_out_b2");
 
     let q = Queue::new(ListType::Direct, "shared_respec_q").unwrap();
     let alloc_a = CommandAllocator::new(ListType::Direct).unwrap();
@@ -1898,8 +1900,10 @@ kernel void test_shared_respec(constant RootArgs& a [[buffer(2)]], uint gid [[th
     assert!(shared_pso.needs_tbuf_respec());
 
     // List A dispatches first: re-specializes `shared_pso`, bumping `tbuf_spec_gen` 0 -> 1
-    // and clearing `shared_pso.needs_tbuf_respec()`.
+    // and clearing `shared_pso.needs_tbuf_respec()`. Write to distinct `out_a2`/`out_b2`
+    // buffers so the second dispatch cannot race WAW against the first on the open encoder.
     list_a.compute_root.set_descriptor(0, sw_desc_buf.gpu_va).unwrap();
+    list_a.compute_root.set_descriptor(1, out_a2.gpu_va).unwrap();
     list_a.dispatch(1, 1, 1).unwrap();
     assert!(!shared_pso.needs_tbuf_respec());
     assert_eq!(shared_pso.tbuf_spec_gen(), 1);
@@ -1907,6 +1911,7 @@ kernel void test_shared_respec(constant RootArgs& a [[buffer(2)]], uint gid [[th
     // List B now dispatches WITHOUT re-calling `set_compute_pipeline`: its open encoder still
     // had gen=0 bound, so it MUST detect the generation bump and rebind the specialized PSO.
     list_b.compute_root.set_descriptor(0, sw_desc_buf.gpu_va).unwrap();
+    list_b.compute_root.set_descriptor(1, out_b2.gpu_va).unwrap();
     list_b.dispatch(1, 1, 1).unwrap();
 
     list_a.close().unwrap();
@@ -1914,8 +1919,8 @@ kernel void test_shared_respec(constant RootArgs& a [[buffer(2)]], uint gid [[th
     q.submit(&[&list_a.cb, &list_b.cb]);
     q.wait_idle();
 
-    let got_a = unsafe { *(out_a.buffer().unwrap().contents().as_ptr() as *const [i32; 4]) };
-    let got_b = unsafe { *(out_b.buffer().unwrap().contents().as_ptr() as *const [i32; 4]) };
+    let got_a = unsafe { *(out_a2.buffer().unwrap().contents().as_ptr() as *const [i32; 4]) };
+    let got_b = unsafe { *(out_b2.buffer().unwrap().contents().as_ptr() as *const [i32; 4]) };
     assert_eq!(got_a, [-11, 22, -33, 1], "list_a must execute re-specialized PSO");
     assert_eq!(
         got_b,

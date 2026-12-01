@@ -493,8 +493,9 @@ fn buffer_entry(
         let Some((off, size)) = plan_raw_or_structured_buffer_view(len, sw_bpe, first, num) else {
             return Ok(DescriptorTableEntry::NULL.to_bytes());
         };
-        let swz_12 = if writable { DEFAULT_MAPPING } else { eff_mapping & 0xfff };
-        note_sw_typed_view(sw_fmt, writable, swz_12 != DEFAULT_MAPPING);
+        const DEFAULT_SWZ_12: u32 = DEFAULT_MAPPING & 0xfff;
+        let swz_12 = if writable { DEFAULT_SWZ_12 } else { eff_mapping & 0xfff };
+        note_sw_typed_view(sw_fmt, writable, swz_12 != DEFAULT_SWZ_12);
         r.note_view_kind(super::resource::HK_TYPED_BUF);
         log::debug!(
             target: "d3d",
@@ -1290,7 +1291,9 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         }
 
         // 3) Oversized typed buffer (> MAX_TEXTURE_BUFFER_WIDTH = 2^28 elements) falls back to
-        //    the unclamped software descriptor instead of truncating at 2^28 elements.
+        //    the unclamped software descriptor instead of truncating at 2^28 elements, and an
+        //    identity Shader4ComponentMapping (DEFAULT_MAPPING = 0x1688) must NOT arm TBUF_SWIZZLE_BIT.
+        reset_sw_typed_masks_for_test();
         let big_len = MAX_TEXTURE_BUFFER_WIDTH + 4096; // 256 MiB + 4 KiB of R8_UINT
         let big_buf = Resource::new_committed_default(
             &ResourceDesc { Width: big_len, ..bdesc },
@@ -1313,5 +1316,24 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         assert_eq!(meta_big & 0xffff_ffff, big_len, "oversized typed buffer must NOT clamp to 2^28");
         assert_eq!((meta_big >> SW_FORMAT_OFFSET) & 0x3f, SwTypedFormat::R8Uint as u64);
         assert_eq!(meta_big >> 63, 1);
+        let (r_mask_id, w_mask_id) = active_sw_typed_masks();
+        assert_ne!(r_mask_id & dxil_metal::air_tbuf::tbuf_format_bit(SwTypedFormat::R8Uint), 0);
+        assert_eq!(
+            r_mask_id & dxil_metal::air_tbuf::TBUF_SWIZZLE_BIT,
+            0,
+            "identity DEFAULT_MAPPING (0x1688) must not arm TBUF_SWIZZLE_BIT"
+        );
+        assert_eq!(w_mask_id, 0);
+
+        // Non-identity swizzle on the same software typed-buffer SRV MUST arm TBUF_SWIZZLE_BIT.
+        srv_big[8..12].copy_from_slice(&custom_swz.to_le_bytes());
+        let _ = srv_entry(Some(&big_buf), Some(&srv_big)).unwrap();
+        let (r_mask_swz, _) = active_sw_typed_masks();
+        assert_ne!(
+            r_mask_swz & dxil_metal::air_tbuf::TBUF_SWIZZLE_BIT,
+            0,
+            "non-identity swizzle must arm TBUF_SWIZZLE_BIT"
+        );
+        reset_sw_typed_masks_for_test();
     }
 }
