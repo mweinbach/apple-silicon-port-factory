@@ -3040,22 +3040,32 @@ fn emit_read_f32_slow(
                 let wv = if lanes >= 4 { load_elem_f32(&b, ep, 6, true) } else { f1 };
                 b.make_v4f32(x, y, z, wv)
             }
-            SwTypedFormat::R8Unorm | SwTypedFormat::R8G8Unorm | SwTypedFormat::R8G8B8A8Unorm => {
+            SwTypedFormat::R8Unorm | SwTypedFormat::R8G8Unorm => {
                 let lanes = sf.bpe() as usize;
                 let inv = 1.0f32 / 255.0;
                 let x = unorm_to_f32(&b, load_elem_u32(&b, ep, 0, 8, false), inv);
                 let y = if lanes >= 2 { unorm_to_f32(&b, load_elem_u32(&b, ep, 1, 8, false), inv) } else { f0 };
-                let z = if lanes >= 3 { unorm_to_f32(&b, load_elem_u32(&b, ep, 2, 8, false), inv) } else { f0 };
-                let wv = if lanes >= 4 { unorm_to_f32(&b, load_elem_u32(&b, ep, 3, 8, false), inv) } else { f1 };
+                b.make_v4f32(x, y, f0, f1)
+            }
+            SwTypedFormat::R8G8B8A8Unorm => {
+                let raw = load_elem_u32(&b, ep, 0, 32, false);
+                let m8 = b.c_u32(0xff);
+                let inv = 1.0f32 / 255.0;
+                let x = unorm_to_f32(&b, b.binop(raw, m8, BINOP_AND), inv);
+                let y = unorm_to_f32(&b, b.binop(b.binop(raw, b.c_u32(8), BINOP_LSHR), m8, BINOP_AND), inv);
+                let z = unorm_to_f32(&b, b.binop(b.binop(raw, b.c_u32(16), BINOP_LSHR), m8, BINOP_AND), inv);
+                let wv = unorm_to_f32(&b, b.binop(raw, b.c_u32(24), BINOP_LSHR), inv);
                 b.make_v4f32(x, y, z, wv)
             }
             SwTypedFormat::B8G8R8A8Unorm | SwTypedFormat::B8G8R8X8Unorm => {
+                let raw = load_elem_u32(&b, ep, 0, 32, false);
+                let m8 = b.c_u32(0xff);
                 let inv = 1.0f32 / 255.0;
-                let bv = unorm_to_f32(&b, load_elem_u32(&b, ep, 0, 8, false), inv);
-                let gv = unorm_to_f32(&b, load_elem_u32(&b, ep, 1, 8, false), inv);
-                let rv = unorm_to_f32(&b, load_elem_u32(&b, ep, 2, 8, false), inv);
+                let bv = unorm_to_f32(&b, b.binop(raw, m8, BINOP_AND), inv);
+                let gv = unorm_to_f32(&b, b.binop(b.binop(raw, b.c_u32(8), BINOP_LSHR), m8, BINOP_AND), inv);
+                let rv = unorm_to_f32(&b, b.binop(b.binop(raw, b.c_u32(16), BINOP_LSHR), m8, BINOP_AND), inv);
                 let av = if sf == SwTypedFormat::B8G8R8A8Unorm {
-                    unorm_to_f32(&b, load_elem_u32(&b, ep, 3, 8, false), inv)
+                    unorm_to_f32(&b, b.binop(raw, b.c_u32(24), BINOP_LSHR), inv)
                 } else {
                     f1
                 };
@@ -3416,6 +3426,12 @@ fn emit_write_f32_slow(
     b.finish(w, mw)
 }
 
+/// Packed `(sw_fmt | (DEFAULT_SWIZZLE << 8))` tag matched against `((md >> 40) as u32) & 0x000f_ff3f`
+/// for zero-call inline hot-format fast paths in [`emit_wrapper_fn`].
+const fn fmt_default_swz(sf: SwTypedFormat) -> u32 {
+    (sf as u32) | (DEFAULT_SWIZZLE << 8)
+}
+
 /// Emit the tiny fast-path wrapper function for one `(AirTbufOp, ptr_tid)`.
 #[allow(clippy::too_many_arguments)]
 fn emit_wrapper_fn(
@@ -3425,6 +3441,7 @@ fn emit_wrapper_fn(
     t: CommonTypes,
     op: AirTbufOp,
     tex_tid: u64,
+    orig_retty: u64,
     orig_callee_vid: u64,
     orig_callee_fnty: u64,
     orig_param_count: usize,
@@ -3454,7 +3471,8 @@ fn emit_wrapper_fn(
     let md_ptr = b.bitcast(md_gep, t.i64_p2);
     let md = b.load(md_ptr, t.i64, 4); // align 8
     let fmt64 = b.binop(md, b.c_i64(SW_FORMAT_OFFSET as i64), BINOP_LSHR);
-    let fmt = b.binop(b.trunc(fmt64, t.i32), b.c_u32(0x3f), BINOP_AND);
+    let fmt32 = b.trunc(fmt64, t.i32);
+    let fmt = b.binop(fmt32, b.c_u32(0x3f), BINOP_AND);
     let is_native = b.cmp(fmt, b.c_u32(0), ICMP_EQ);
     b.cond_br(is_native, fast_bb, slow_bb);
 
@@ -3543,23 +3561,221 @@ fn emit_wrapper_fn(
             let r0 = b.c_u32(0);
             b.ret_val(r0);
         }
-        AirTbufOp::ReadF32 | AirTbufOp::ReadU32 | AirTbufOp::ReadS32 => {
+        AirTbufOp::ReadU32 | AirTbufOp::ReadS32 => {
             let va_gep = b.gep1(t.i8, ptr_i8, b.c_i64(-8));
             let va_ptr = b.bitcast(va_gep, t.i8_p1_p2);
             let va = b.load(va_ptr, t.i8_p1, 4);
             // Orig params: (tex, smp, coord, off) -> coord is param(2).
             let coord = b.param(2);
+            let hot_sf = if op == AirTbufOp::ReadU32 {
+                SwTypedFormat::R32Uint
+            } else {
+                SwTypedFormat::R32Sint
+            };
+            let fmt_swz = b.binop(fmt32, b.c_u32(0x000f_ff3f), BINOP_AND);
+            let is_hot = b.cmp(fmt_swz, b.c_u32(fmt_default_swz(hot_sf)), ICMP_EQ);
+            let hot_bb = b.new_bb();
+            let oob_bb = b.new_bb();
+            let slow_call_bb = b.new_bb();
+            b.cond_br(is_hot, hot_bb, slow_call_bb);
+
+            // Inline 32-bit identity-swizzle raw load (avoids `noinline` call + register spills
+            // on >2^28-element `Buffer<uint>`/`Buffer<int>` geometry heaps).
+            b.set_bb(hot_bb);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(hot_sf), slow_call_bb);
+            let coord64 = b.zext(coord, t.i64);
+            let byte_size = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
+            let ep = emit_bounds_check(&b, va, coord64, byte_size, 4, oob_bb);
+            let x = load_elem_u32(&b, ep, 0, 32, false);
+            let vec = b.make_v4i32(x, b.c_i32(0), b.c_i32(0), b.c_i32(1));
+            let r_hot = b.pack_read_ret(orig_retty, vec);
+            b.ret_val(r_hot);
+
+            b.set_bb(oob_bb);
+            let zvec = b.c_null(t.v4i32);
+            let r_oob = b.pack_read_ret(orig_retty, zvec);
+            b.ret_val(r_oob);
+
+            b.set_bb(slow_call_bb);
             let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
             let r = b.emit_call_val(slow_fnty, slow_vid, &[va, md, coord]);
             b.ret_val(r);
         }
-        AirTbufOp::WriteF32 | AirTbufOp::WriteU32 | AirTbufOp::WriteS32 => {
+        AirTbufOp::ReadF32 => {
             let va_gep = b.gep1(t.i8, ptr_i8, b.c_i64(-8));
             let va_ptr = b.bitcast(va_gep, t.i8_p1_p2);
             let va = b.load(va_ptr, t.i8_p1, 4);
-            // Orig params: (tex, coord, val, sync) -> coord is param(1), val is param(2).
+            let coord = b.param(2);
+            let fmt_swz = b.binop(fmt32, b.c_u32(0x000f_ff3f), BINOP_AND);
+            let bb_r32f = b.new_bb();
+            let bb_rgba8 = b.new_bb();
+            let bb_10a2 = b.new_bb();
+            let oob_bb = b.new_bb();
+            let slow_call_bb = b.new_bb();
+            b.switch(
+                t.i32,
+                fmt_swz,
+                slow_call_bb,
+                &[
+                    (b.c_u32(fmt_default_swz(SwTypedFormat::R32Float)), bb_r32f),
+                    (b.c_u32(fmt_default_swz(SwTypedFormat::R8G8B8A8Unorm)), bb_rgba8),
+                    (b.c_u32(fmt_default_swz(SwTypedFormat::R10G10B10A2Unorm)), bb_10a2),
+                ],
+            );
+
+            // Inline R32_FLOAT (identity swizzle).
+            b.set_bb(bb_r32f);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Float), slow_call_bb);
+            let c64_f = b.zext(coord, t.i64);
+            let bs_f = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
+            let ep_f = emit_bounds_check(&b, va, c64_f, bs_f, 4, oob_bb);
+            let xf = load_elem_f32(&b, ep_f, 0, false);
+            let f0 = b.c_f32(0.0);
+            let f1 = b.c_f32(1.0);
+            let r_f = b.pack_read_ret(orig_retty, b.make_v4f32(xf, f0, f0, f1));
+            b.ret_val(r_f);
+
+            // Inline R8G8B8A8_UNORM (identity swizzle, single 32-bit load).
+            b.set_bb(bb_rgba8);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R8G8B8A8Unorm), slow_call_bb);
+            let c64_8 = b.zext(coord, t.i64);
+            let bs_8 = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
+            let ep_8 = emit_bounds_check(&b, va, c64_8, bs_8, 4, oob_bb);
+            let raw8 = load_elem_u32(&b, ep_8, 0, 32, false);
+            let m8 = b.c_u32(0xff);
+            let inv8 = 1.0f32 / 255.0;
+            let x8 = unorm_to_f32(&b, b.binop(raw8, m8, BINOP_AND), inv8);
+            let y8 = unorm_to_f32(&b, b.binop(b.binop(raw8, b.c_u32(8), BINOP_LSHR), m8, BINOP_AND), inv8);
+            let z8 = unorm_to_f32(&b, b.binop(b.binop(raw8, b.c_u32(16), BINOP_LSHR), m8, BINOP_AND), inv8);
+            let w8 = unorm_to_f32(&b, b.binop(raw8, b.c_u32(24), BINOP_LSHR), inv8);
+            let r_8 = b.pack_read_ret(orig_retty, b.make_v4f32(x8, y8, z8, w8));
+            b.ret_val(r_8);
+
+            // Inline R10G10B10A2_UNORM (identity swizzle, single 32-bit load).
+            b.set_bb(bb_10a2);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R10G10B10A2Unorm), slow_call_bb);
+            let c64_10 = b.zext(coord, t.i64);
+            let bs_10 = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
+            let ep_10 = emit_bounds_check(&b, va, c64_10, bs_10, 4, oob_bb);
+            let raw10 = load_elem_u32(&b, ep_10, 0, 32, false);
+            let m10 = b.c_u32(0x3ff);
+            let r10 = unorm_to_f32(&b, b.binop(raw10, m10, BINOP_AND), 1.0 / 1023.0);
+            let g10 = unorm_to_f32(&b, b.binop(b.binop(raw10, b.c_u32(10), BINOP_LSHR), m10, BINOP_AND), 1.0 / 1023.0);
+            let b10 = unorm_to_f32(&b, b.binop(b.binop(raw10, b.c_u32(20), BINOP_LSHR), m10, BINOP_AND), 1.0 / 1023.0);
+            let a10 = unorm_to_f32(&b, b.binop(raw10, b.c_u32(30), BINOP_LSHR), 1.0 / 3.0);
+            let r_10 = b.pack_read_ret(orig_retty, b.make_v4f32(r10, g10, b10, a10));
+            b.ret_val(r_10);
+
+            b.set_bb(oob_bb);
+            let zvec = b.c_null(t.v4f32);
+            let r_oob = b.pack_read_ret(orig_retty, zvec);
+            b.ret_val(r_oob);
+
+            b.set_bb(slow_call_bb);
+            let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
+            let r = b.emit_call_val(slow_fnty, slow_vid, &[va, md, coord]);
+            b.ret_val(r);
+        }
+        AirTbufOp::WriteU32 => {
+            let va_gep = b.gep1(t.i8, ptr_i8, b.c_i64(-8));
+            let va_ptr = b.bitcast(va_gep, t.i8_p1_p2);
+            let va = b.load(va_ptr, t.i8_p1, 4);
             let coord = b.param(1);
             let val = b.param(2);
+            let bb_r32 = b.new_bb();
+            let bb_r16 = b.new_bb();
+            let done_bb = b.new_bb();
+            let slow_call_bb = b.new_bb();
+            b.switch(
+                t.i32,
+                fmt,
+                slow_call_bb,
+                &[
+                    (b.c_u32(SwTypedFormat::R32Uint as u32), bb_r32),
+                    (b.c_u32(SwTypedFormat::R16Uint as u32), bb_r16),
+                ],
+            );
+
+            b.set_bb(bb_r32);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Uint), slow_call_bb);
+            let c64_32 = b.zext(coord, t.i64);
+            let bs_32 = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
+            let ep_32 = emit_bounds_check(&b, va, c64_32, bs_32, 4, done_bb);
+            let x32 = b.extractelt(val, b.c_i32(0));
+            store_elem_int(&b, ep_32, 0, x32, 32);
+            b.ret_void();
+
+            b.set_bb(bb_r16);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R16Uint), slow_call_bb);
+            let c64_16 = b.zext(coord, t.i64);
+            let bs_16 = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
+            let ep_16 = emit_bounds_check(&b, va, c64_16, bs_16, 2, done_bb);
+            let x16 = saturate_int(&b, b.extractelt(val, b.c_i32(0)), 16, false);
+            store_elem_int(&b, ep_16, 0, x16, 16);
+            b.ret_void();
+
+            b.set_bb(done_bb);
+            b.ret_void();
+
+            b.set_bb(slow_call_bb);
+            let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
+            b.emit_call_void(slow_fnty, slow_vid, &[va, md, coord, val]);
+            b.ret_void();
+        }
+        AirTbufOp::WriteS32 => {
+            let va_gep = b.gep1(t.i8, ptr_i8, b.c_i64(-8));
+            let va_ptr = b.bitcast(va_gep, t.i8_p1_p2);
+            let va = b.load(va_ptr, t.i8_p1, 4);
+            let coord = b.param(1);
+            let val = b.param(2);
+            let is_r32 = b.cmp(fmt, b.c_u32(SwTypedFormat::R32Sint as u32), ICMP_EQ);
+            let bb_r32 = b.new_bb();
+            let done_bb = b.new_bb();
+            let slow_call_bb = b.new_bb();
+            b.cond_br(is_r32, bb_r32, slow_call_bb);
+
+            b.set_bb(bb_r32);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Sint), slow_call_bb);
+            let c64 = b.zext(coord, t.i64);
+            let bs = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
+            let ep = emit_bounds_check(&b, va, c64, bs, 4, done_bb);
+            let x = b.extractelt(val, b.c_i32(0));
+            store_elem_int(&b, ep, 0, x, 32);
+            b.ret_void();
+
+            b.set_bb(done_bb);
+            b.ret_void();
+
+            b.set_bb(slow_call_bb);
+            let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
+            b.emit_call_void(slow_fnty, slow_vid, &[va, md, coord, val]);
+            b.ret_void();
+        }
+        AirTbufOp::WriteF32 => {
+            let va_gep = b.gep1(t.i8, ptr_i8, b.c_i64(-8));
+            let va_ptr = b.bitcast(va_gep, t.i8_p1_p2);
+            let va = b.load(va_ptr, t.i8_p1, 4);
+            let coord = b.param(1);
+            let val = b.param(2);
+            let is_r32 = b.cmp(fmt, b.c_u32(SwTypedFormat::R32Float as u32), ICMP_EQ);
+            let bb_r32 = b.new_bb();
+            let done_bb = b.new_bb();
+            let slow_call_bb = b.new_bb();
+            b.cond_br(is_r32, bb_r32, slow_call_bb);
+
+            b.set_bb(bb_r32);
+            gate_fc_bits(&b, fc_mask, tbuf_format_bit(SwTypedFormat::R32Float), slow_call_bb);
+            let c64 = b.zext(coord, t.i64);
+            let bs = b.binop(md, b.c_i64(0xffff_ffff), BINOP_AND);
+            let ep = emit_bounds_check(&b, va, c64, bs, 4, done_bb);
+            let x = b.extractelt(val, b.c_i32(0));
+            store_elem_f32(&b, ep, 0, x, false);
+            b.ret_void();
+
+            b.set_bb(done_bb);
+            b.ret_void();
+
+            b.set_bb(slow_call_bb);
             let (slow_vid, slow_fnty) = slow_vid_and_fnty.unwrap();
             b.emit_call_void(slow_fnty, slow_vid, &[va, md, coord, val]);
             b.ret_void();
@@ -4079,6 +4295,7 @@ fn rewrite_air_bitcode_with_fc(
             fnty: u64,
             op: AirTbufOp,
             tex_tid: u64,
+            orig_retty: u64,
             orig_callee_vid: u64,
             orig_callee_fnty: u64,
             orig_param_count: usize,
@@ -4223,6 +4440,7 @@ fn rewrite_air_bitcode_with_fc(
             fnty: wrap_fnty,
             op,
             tex_tid,
+            orig_retty,
             orig_callee_vid,
             orig_callee_fnty: orig_fnty,
             orig_param_count: orig_params.len(),
@@ -4630,6 +4848,7 @@ fn rewrite_air_bitcode_with_fc(
                             NewModFn::Wrapper {
                                 op,
                                 tex_tid,
+                                orig_retty,
                                 orig_callee_vid,
                                 orig_callee_fnty,
                                 orig_param_count,
@@ -4644,6 +4863,7 @@ fn rewrite_air_bitcode_with_fc(
                                 t,
                                 *op,
                                 *tex_tid,
+                                *orig_retty,
                                 *orig_callee_vid,
                                 *orig_callee_fnty,
                                 *orig_param_count,
