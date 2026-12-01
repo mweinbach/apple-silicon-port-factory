@@ -237,17 +237,35 @@ impl BufVaCache {
     #[cold]
     #[inline(never)]
     fn lookup_mru(&mut self, buf_gen: u64, va: u64, slot: usize) -> Option<(u64, u64, usize)> {
-        // 4-entry victim/mega-buffer fallback only on page miss; promotes hit into
-        // `page[slot]` so subsequent lookups to this 16 KiB page hit in O(1).
-        for e in &self.mru {
+        // 4-entry victim/mega-buffer fallback only on page miss; promote hit into
+        // `page[slot]` and preserve the displaced victim so buffers sharing a 16 KiB
+        // page never permanently evict each other and thrash `ResRegistry`.
+        let mut found = None;
+        for (idx, e) in self.mru.iter().enumerate() {
             if e.gen == buf_gen && va >= e.start && va < e.end {
-                let hit = *e;
-                self.last = hit;
-                self.page[slot] = hit;
-                return Some((hit.start, hit.end, hit.key));
+                found = Some((idx, *e));
+                break;
             }
         }
-        None
+        let (idx, hit) = found?;
+        let prev = self.page[slot];
+        self.last = hit;
+        self.page[slot] = hit;
+        if prev.gen == buf_gen && prev.key != hit.key {
+            if hit.end.saturating_sub(hit.start) < (1 << 16)
+                && !self.mru.iter().any(|e| {
+                    e.gen == buf_gen
+                        && e.key == prev.key
+                        && e.start == prev.start
+                        && e.end == prev.end
+                })
+            {
+                self.mru[idx] = prev;
+            } else {
+                self.insert_mru(buf_gen, prev);
+            }
+        }
+        Some((hit.start, hit.end, hit.key))
     }
 
     #[inline(always)]
