@@ -25,8 +25,9 @@ use super::opts::{
 };
 use super::reflection::{ComputeAccess, ShaderStageSummary, READS_BUF, READS_TEX};
 use super::{
-    apply_immutable_pipeline_options, compile, function_descriptor, library, mix_tbuf_cache_key,
-    pso_cache, shader_function_descriptor, shader_function_descriptor_with_tbuf,
+    apply_immutable_pipeline_options, compile, effective_tbuf_masks, function_descriptor,
+    initial_tbuf_spec_masks, library, mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache,
+    shader_function_descriptor, shader_function_descriptor_with_tbuf,
     specialized_function_descriptor, MtlLibrary, MtlRenderPipeline, PsoRef,
 };
 
@@ -235,6 +236,8 @@ pub struct TessellationEmulation {
 pub(crate) struct GraphicsTbufSpec {
     has_read: bool,
     has_write: bool,
+    read_volatile: bool,
+    write_volatile: bool,
     vs_has_fc: bool,
     ps_has_fc: bool,
     lazy_icb: bool,
@@ -1248,12 +1251,8 @@ impl GraphicsPipeline {
             .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
         let has_tbuf_r = vs_r || ps_r;
         let has_tbuf_w = vs_w || ps_w;
-        let (init_r, init_w) = if has_tbuf_r || has_tbuf_w {
-            let (r, w) = crate::metal::views::active_sw_typed_masks();
-            (if has_tbuf_r { r } else { 0 }, if has_tbuf_w { w } else { 0 })
-        } else {
-            (0, 0)
-        };
+        let (read_vol, write_vol, init_r, init_w) =
+            initial_tbuf_spec_masks(&rs, has_tbuf_r, has_tbuf_w);
         desc.setVertexFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
             &vlib,
             &vs,
@@ -1401,35 +1400,48 @@ impl GraphicsPipeline {
         let pso = cache
             .render_pipeline(Some(primary_key), &desc)
             .map_err(|e| format!("render pipeline: {e}"))?;
-        let (icb_desc, tbuf_spec) = if has_tbuf_r || has_tbuf_w {
-            (
-                None,
-                Some(Arc::new(GraphicsTbufSpec {
-                    has_read: has_tbuf_r,
-                    has_write: has_tbuf_w,
-                    vs_has_fc: vs_r || vs_w,
-                    ps_has_fc: ps_r || ps_w,
-                    lazy_icb,
-                    base_primary_key: primary_base_key,
-                    base_icb_key: base_key,
-                    spec_read: AtomicU64::new(init_r),
-                    spec_write: AtomicU64::new(init_w),
-                    spec_gen: AtomicU64::new(0),
-                    icb_spec_read: AtomicU64::new(if lazy_icb { 0 } else { init_r }),
-                    icb_spec_write: AtomicU64::new(if lazy_icb { 0 } else { init_w }),
-                    has_override: AtomicBool::new(false),
-                    has_icb_override: AtomicBool::new(false),
-                    vlib,
-                    plib,
-                    compile_mu: Mutex::new(desc),
-                    override_pso: RwLock::new(None),
-                    override_icb_pso: RwLock::new(None),
-                    retired: Mutex::new(Vec::new()),
-                })),
-            )
-        } else {
-            (lazy_icb.then_some((desc, base_key)), None)
-        };
+        let (icb_desc, tbuf_spec) =
+            if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol) {
+                (
+                    None,
+                    Some(Arc::new(GraphicsTbufSpec {
+                        has_read: has_tbuf_r,
+                        has_write: has_tbuf_w,
+                        read_volatile: read_vol,
+                        write_volatile: write_vol,
+                        vs_has_fc: vs_r || vs_w,
+                        ps_has_fc: ps_r || ps_w,
+                        lazy_icb,
+                        base_primary_key: primary_base_key,
+                        base_icb_key: base_key,
+                        spec_read: AtomicU64::new(init_r),
+                        spec_write: AtomicU64::new(init_w),
+                        spec_gen: AtomicU64::new(0),
+                        icb_spec_read: AtomicU64::new(if lazy_icb {
+                            if has_tbuf_r && read_vol { u64::MAX } else { 0 }
+                        } else {
+                            init_r
+                        }),
+                        icb_spec_write: AtomicU64::new(if lazy_icb {
+                            if has_tbuf_w && write_vol { u64::MAX } else { 0 }
+                        } else {
+                            init_w
+                        }),
+                        has_override: AtomicBool::new(false),
+                        has_icb_override: AtomicBool::new(false),
+                        vlib,
+                        plib,
+                        compile_mu: Mutex::new(desc),
+                        override_pso: RwLock::new(None),
+                        override_icb_pso: RwLock::new(None),
+                        retired: Mutex::new(Vec::new()),
+                    })),
+                )
+            } else {
+                let icb_key =
+                    mix_tbuf_cache_key(base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
+                (lazy_icb.then_some((desc, icb_key)), None)
+            };
         let ds = if d.dsv_format == 0 {
             DepthStencilState::without_depth_stencil()
         } else {
@@ -1661,8 +1673,14 @@ impl GraphicsPipeline {
     ) -> Result<(PsoRef<'_, MtlRenderPipeline>, u64), String> {
         let desc = spec.compile_mu.lock().unwrap();
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
-        let eff_r = if spec.has_read { cur_r } else { 0 };
-        let eff_w = if spec.has_write { cur_w } else { 0 };
+        let (eff_r, eff_w) = effective_tbuf_masks(
+            spec.has_read,
+            spec.has_write,
+            spec.read_volatile,
+            spec.write_volatile,
+            cur_r,
+            cur_w,
+        );
         if for_icb {
             let compiled = spec.has_icb_override.load(Ordering::Acquire);
             let need_r = spec.has_read && (cur_r & !spec.icb_spec_read.load(Ordering::Acquire)) != 0;
@@ -1734,8 +1752,14 @@ impl GraphicsPipeline {
                 .get_or_init(|| {
                     let desc = spec.compile_mu.lock().unwrap();
                     let (r, w) = crate::metal::views::active_sw_typed_masks();
-                    let eff_r = if spec.has_read { r } else { 0 };
-                    let eff_w = if spec.has_write { w } else { 0 };
+                    let (eff_r, eff_w) = effective_tbuf_masks(
+                        spec.has_read,
+                        spec.has_write,
+                        spec.read_volatile,
+                        spec.write_volatile,
+                        r,
+                        w,
+                    );
                     self.apply_tbuf_function_descriptors(spec, &desc, eff_r, eff_w);
                     desc.setSupportIndirectCommandBuffers(
                         MTL4IndirectCommandBufferSupportState::Enabled,
@@ -1958,12 +1982,8 @@ impl GraphicsPipeline {
         let (ps_r, ps_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&ps.reflection);
         let has_tbuf_r = vs_r || ps_r;
         let has_tbuf_w = vs_w || ps_w;
-        let (init_r, init_w) = if has_tbuf_r || has_tbuf_w {
-            let (r, w) = crate::metal::views::active_sw_typed_masks();
-            (if has_tbuf_r { r } else { 0 }, if has_tbuf_w { w } else { 0 })
-        } else {
-            (0, 0)
-        };
+        let (read_vol, write_vol, init_r, init_w) =
+            initial_tbuf_spec_masks(&rs, has_tbuf_r, has_tbuf_w);
         let desc = MTL4RenderPipelineDescriptor::new();
         desc.setVertexFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
             &vlib,
@@ -2001,30 +2021,48 @@ impl GraphicsPipeline {
         let pso = pso_cache()?
             .render_pipeline(Some(primary_key), &desc)
             .map_err(|e| format!("render pipeline ({label}): {e}"))?;
-        let tbuf_spec = (has_tbuf_r || has_tbuf_w).then(|| {
-            Arc::new(GraphicsTbufSpec {
-                has_read: has_tbuf_r,
-                has_write: has_tbuf_w,
-                vs_has_fc: vs_r || vs_w,
-                ps_has_fc: ps_r || ps_w,
-                lazy_icb,
-                base_primary_key: primary_base_key,
-                base_icb_key: base_key,
-                spec_read: AtomicU64::new(init_r),
-                spec_write: AtomicU64::new(init_w),
-                spec_gen: AtomicU64::new(0),
-                icb_spec_read: AtomicU64::new(if lazy_icb { 0 } else { init_r }),
-                icb_spec_write: AtomicU64::new(if lazy_icb { 0 } else { init_w }),
-                has_override: AtomicBool::new(false),
-                has_icb_override: AtomicBool::new(false),
-                vlib,
-                plib: Some(plib),
-                compile_mu: Mutex::new(desc),
-                override_pso: RwLock::new(None),
-                override_icb_pso: RwLock::new(None),
-                retired: Mutex::new(Vec::new()),
-            })
-        });
+        let (icb_desc, tbuf_spec) =
+            if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol) {
+                (
+                    None,
+                    Some(Arc::new(GraphicsTbufSpec {
+                        has_read: has_tbuf_r,
+                        has_write: has_tbuf_w,
+                        read_volatile: read_vol,
+                        write_volatile: write_vol,
+                        vs_has_fc: vs_r || vs_w,
+                        ps_has_fc: ps_r || ps_w,
+                        lazy_icb,
+                        base_primary_key: primary_base_key,
+                        base_icb_key: base_key,
+                        spec_read: AtomicU64::new(init_r),
+                        spec_write: AtomicU64::new(init_w),
+                        spec_gen: AtomicU64::new(0),
+                        icb_spec_read: AtomicU64::new(if lazy_icb {
+                            if has_tbuf_r && read_vol { u64::MAX } else { 0 }
+                        } else {
+                            init_r
+                        }),
+                        icb_spec_write: AtomicU64::new(if lazy_icb {
+                            if has_tbuf_w && write_vol { u64::MAX } else { 0 }
+                        } else {
+                            init_w
+                        }),
+                        has_override: AtomicBool::new(false),
+                        has_icb_override: AtomicBool::new(false),
+                        vlib,
+                        plib: Some(plib),
+                        compile_mu: Mutex::new(desc),
+                        override_pso: RwLock::new(None),
+                        override_icb_pso: RwLock::new(None),
+                        retired: Mutex::new(Vec::new()),
+                    })),
+                )
+            } else {
+                let icb_key =
+                    mix_tbuf_cache_key(base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
+                (lazy_icb.then_some((desc, icb_key)), None)
+            };
         let ds = depth_stencil_state(&DepthStencilState::default())?;
         Ok(GraphicsPipeline {
             uid: super::next_pso_uid(),
@@ -2066,7 +2104,7 @@ impl GraphicsPipeline {
             ps: Some(ps),
             gs_emu: None,
             tess_emu: None,
-            icb_desc: None,
+            icb_desc,
             icb_pso: OnceLock::new(),
             tbuf_spec,
         })

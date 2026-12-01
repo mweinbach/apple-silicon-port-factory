@@ -669,7 +669,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::Bool,
         default: "1",
-        description: "Specialize air_tbuf software typed-buffer fallback helpers via Metal function constants based on active view formats (0 disables).",
+        description: "Specialize air_tbuf software typed-buffer fallback helpers via Metal function constants for non-volatile descriptor ranges based on active view formats (0 disables).",
         affects_aot_key: false,
         crates: &["d3d12-metal"],
     },

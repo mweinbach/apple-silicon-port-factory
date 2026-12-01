@@ -325,6 +325,83 @@ impl<T: ?Sized + objc2::Message> std::ops::Deref for PsoRef<'_, T> {
     }
 }
 
+/// Computes the initial `air_tbuf` function-constant specialization state for a pipeline built
+/// against `rs`.
+///
+/// For any access kind (read / write) whose typed-buffer descriptors are volatile under D3D12
+/// (Root Signature V1.0 descriptor tables, V1.1/V1.2 ranges with `DESCRIPTORS_VOLATILE`, or
+/// SM 6.6 `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`), the application may legally update heap entries
+/// after command-list recording and before `ExecuteCommandLists`; those axes therefore use the
+/// conservative `u64::MAX` mask so the software fallback stays intact in already-recorded command
+/// buffers. Non-volatile descriptor ranges specialize to the process-wide active format masks.
+#[inline]
+pub(crate) fn initial_tbuf_spec_masks(
+    rs: &dxil_metal::root_signature::RootSignature,
+    has_read: bool,
+    has_write: bool,
+) -> (bool, bool, u64, u64) {
+    if !has_read && !has_write {
+        return (false, false, 0, 0);
+    }
+    let (read_volatile, write_volatile) = rs.desc().typed_buffer_descriptor_volatility();
+    let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
+    let init_r = if !has_read {
+        0
+    } else if read_volatile {
+        u64::MAX
+    } else {
+        cur_r
+    };
+    let init_w = if !has_write {
+        0
+    } else if write_volatile {
+        u64::MAX
+    } else {
+        cur_w
+    };
+    (read_volatile, write_volatile, init_r, init_w)
+}
+
+/// Returns `true` when at least one `air_tbuf` function-constant axis is non-volatile and can
+/// require lazy re-specialization as new software typed-buffer formats are created.
+#[inline]
+pub(crate) const fn needs_tbuf_spec_tracker(
+    has_read: bool,
+    has_write: bool,
+    read_volatile: bool,
+    write_volatile: bool,
+) -> bool {
+    (has_read && !read_volatile) || (has_write && !write_volatile)
+}
+
+/// Resolves `(eff_read_mask, eff_write_mask)` for lazy `air_tbuf` re-specialization, keeping
+/// volatile axes pinned to `u64::MAX`.
+#[inline]
+pub(crate) const fn effective_tbuf_masks(
+    has_read: bool,
+    has_write: bool,
+    read_volatile: bool,
+    write_volatile: bool,
+    cur_r: u64,
+    cur_w: u64,
+) -> (u64, u64) {
+    let eff_r = if !has_read {
+        0
+    } else if read_volatile {
+        u64::MAX
+    } else {
+        cur_r
+    };
+    let eff_w = if !has_write {
+        0
+    } else if write_volatile {
+        u64::MAX
+    } else {
+        cur_w
+    };
+    (eff_r, eff_w)
+}
+
 /// Folds the specialized `air_tbuf` function-constant masks into a `PipelineCache` key so
 /// distinct `(read_mask, write_mask)` specializations never alias in the `MTL4Archive`.
 #[inline]

@@ -60,9 +60,11 @@ pub mod flags {
     pub const DESCRIPTOR_RANGE_OFFSET_APPEND: u32 = 0xFFFF_FFFF;
     /// `NumDescriptors` value for an unbounded range.
     pub const UNBOUNDED: u32 = 0xFFFF_FFFF;
+    /// `D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE`.
+    pub const DESCRIPTORS_VOLATILE: u32 = 0x1;
     /// 1.0 semantics expressed as 1.1 flags (D3D12 spec "Root Signature Version 1.1").
-    pub const RANGE_V1_0_DEFAULT_CBV_SRV_UAV: u32 = 0x1 | 0x2; // DESCRIPTORS_VOLATILE | DATA_VOLATILE
-    pub const RANGE_V1_0_DEFAULT_SAMPLER: u32 = 0x1; // DESCRIPTORS_VOLATILE
+    pub const RANGE_V1_0_DEFAULT_CBV_SRV_UAV: u32 = DESCRIPTORS_VOLATILE | 0x2; // DESCRIPTORS_VOLATILE | DATA_VOLATILE
+    pub const RANGE_V1_0_DEFAULT_SAMPLER: u32 = DESCRIPTORS_VOLATILE; // DESCRIPTORS_VOLATILE
     pub const ROOT_DESCRIPTOR_V1_0_DEFAULT: u32 = 0x2; // DATA_VOLATILE
     /// `D3D12_SAMPLER_FLAG_UINT_BORDER_COLOR` (1.2 static samplers).
     pub const SAMPLER_FLAG_UINT_BORDER_COLOR: u32 = 0x1;
@@ -189,6 +191,45 @@ impl Rd<'_> {
 }
 
 impl RootSignatureDesc {
+    /// Returns `(read_volatile, write_volatile)` indicating whether D3D12 allows typed-buffer
+    /// descriptors reachable through this root signature to be updated after command-list
+    /// recording and before `ExecuteCommandLists`.
+    ///
+    /// - `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED` (SM 6.6 `ResourceDescriptorHeap`) allows volatile
+    ///   descriptor updates for both reads and writes.
+    /// - Root Signature V1.0 descriptor tables are implicitly `DESCRIPTORS_VOLATILE`.
+    /// - Root Signature V1.1/V1.2 descriptor-table ranges with `DESCRIPTORS_VOLATILE` (`0x1`)
+    ///   allow post-recording descriptor updates.
+    /// - A volatile `UAV` range makes both reads and writes volatile because `RWBuffer<T>`
+    ///   supports loads, stores, atomics, and `GetDimensions`.
+    pub fn typed_buffer_descriptor_volatility(&self) -> (bool, bool) {
+        if (self.flags & flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED) != 0 {
+            return (true, true);
+        }
+        let v10 = self.version == RootSignatureVersion::V1_0;
+        let mut read_volatile = false;
+        let mut write_volatile = false;
+        for p in &self.parameters {
+            if let RootParameterKind::DescriptorTable(ranges) = &p.kind {
+                for r in ranges {
+                    let is_volatile = v10 || (r.flags & flags::DESCRIPTORS_VOLATILE) != 0;
+                    if !is_volatile {
+                        continue;
+                    }
+                    match r.range_type {
+                        DescriptorRangeType::Srv => read_volatile = true,
+                        DescriptorRangeType::Uav => {
+                            read_volatile = true;
+                            write_volatile = true;
+                        }
+                        DescriptorRangeType::Cbv | DescriptorRangeType::Sampler => {}
+                    }
+                }
+            }
+        }
+        (read_volatile, write_volatile)
+    }
+
     /// Parses a serialized root signature: a DXBC container with an `RTS0` part (what
     /// `D3D12SerializeRootSignature` returns, and what shaders with embedded root signatures
     /// carry) or a bare `RTS0` payload.
@@ -969,5 +1010,86 @@ pub fn converter_blob_to_json(blob: &[u8]) -> Result<String, Error> {
         }
         (api.IRVersionedRootSignatureDescriptorRelease)(d);
         Ok(json)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table_range(rt: DescriptorRangeType, rf: u32) -> RootParameter {
+        RootParameter {
+            kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+                range_type: rt,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                flags: rf,
+                offset_in_descriptors_from_table_start: flags::DESCRIPTOR_RANGE_OFFSET_APPEND,
+            }]),
+            visibility: 0,
+        }
+    }
+
+    #[test]
+    fn typed_buffer_descriptor_volatility_classifies_v10_v11_and_sm66() {
+        let static_v11 = RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![
+                table_range(DescriptorRangeType::Srv, 0),
+                table_range(DescriptorRangeType::Uav, 0x10000), // DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+                table_range(DescriptorRangeType::Cbv, flags::DESCRIPTORS_VOLATILE),
+                table_range(DescriptorRangeType::Sampler, flags::DESCRIPTORS_VOLATILE),
+            ],
+            static_samplers: Vec::new(),
+            flags: 0,
+        };
+        assert_eq!(static_v11.typed_buffer_descriptor_volatility(), (false, false));
+
+        let volatile_srv = RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![
+                table_range(DescriptorRangeType::Srv, flags::DESCRIPTORS_VOLATILE),
+                table_range(DescriptorRangeType::Uav, 0),
+            ],
+            static_samplers: Vec::new(),
+            flags: 0,
+        };
+        assert_eq!(volatile_srv.typed_buffer_descriptor_volatility(), (true, false));
+
+        let volatile_uav = RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: vec![
+                table_range(DescriptorRangeType::Srv, 0),
+                table_range(DescriptorRangeType::Uav, flags::DESCRIPTORS_VOLATILE),
+            ],
+            static_samplers: Vec::new(),
+            flags: 0,
+        };
+        assert_eq!(volatile_uav.typed_buffer_descriptor_volatility(), (true, true));
+
+        let v10_srv = RootSignatureDesc {
+            version: RootSignatureVersion::V1_0,
+            parameters: vec![table_range(DescriptorRangeType::Srv, 0)],
+            static_samplers: Vec::new(),
+            flags: 0,
+        };
+        assert_eq!(v10_srv.typed_buffer_descriptor_volatility(), (true, false));
+
+        let v10_uav = RootSignatureDesc {
+            version: RootSignatureVersion::V1_0,
+            parameters: vec![table_range(DescriptorRangeType::Uav, 0)],
+            static_samplers: Vec::new(),
+            flags: 0,
+        };
+        assert_eq!(v10_uav.typed_buffer_descriptor_volatility(), (true, true));
+
+        let sm66 = RootSignatureDesc {
+            version: RootSignatureVersion::V1_1,
+            parameters: Vec::new(),
+            static_samplers: Vec::new(),
+            flags: flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+        };
+        assert_eq!(sm66.typed_buffer_descriptor_volatility(), (true, true));
     }
 }

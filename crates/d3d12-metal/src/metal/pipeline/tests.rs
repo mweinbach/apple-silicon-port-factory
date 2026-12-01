@@ -1966,7 +1966,7 @@ struct RootArgs {
     constant DescS* s;
 };
 fragment int4 tbuf_ps(constant RootArgs& a [[buffer(2)]]) {
-    return a.s[0].tbuf.read(0);
+    return a.s[0].tbuf.read(0u);
 }
 "#;
     let compile_mlib = |tag: &str, src: &str| -> Option<Vec<u8>> {
@@ -2305,33 +2305,601 @@ fragment int4 tbuf_ps(constant RootArgs& a [[buffer(2)]]) {
     assert!(!gfx.needs_tbuf_respec());
     assert_eq!(gfx.tbuf_spec_gen(), gen_before + 1);
 
+    let readback_a = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: 512,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            ..Default::default()
+        },
+        &HeapProperties { Type: heap_type::READBACK, ..Default::default() },
+        "gfx_shared_rb_a",
+    )
+    .unwrap();
+    let readback_b = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: 512,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            ..Default::default()
+        },
+        &HeapProperties { Type: heap_type::READBACK, ..Default::default() },
+        "gfx_shared_rb_b",
+    )
+    .unwrap();
+    let rb_fp = crate::layout::PlacedFootprint {
+        offset: 0,
+        format: RGBA32_SINT,
+        width: 2,
+        height: 2,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+
     // List B draws WITHOUT re-calling `set_graphics_pipeline`: must detect the gen bump and rebind!
     list_b.gfx_root.set_descriptor(0, sw_u32_desc_buf.gpu_va).unwrap();
     list_b.draw(3, 1, 0, 0).unwrap();
+
+    list_a.barrier_list(&[crate::metal::cmdlist::Barrier::Transition(
+        &rt_a as *const Resource as usize,
+        0x4,   // D3D12_RESOURCE_STATE_RENDER_TARGET
+        0x800, // D3D12_RESOURCE_STATE_COPY_SOURCE
+    )]);
+    list_a
+        .copy_texture_region(
+            crate::metal::cmdlist::CopyLoc::Footprint(&readback_a, rb_fp),
+            [0, 0, 0],
+            crate::metal::cmdlist::CopyLoc::Subresource(&rt_a, 0),
+            None,
+        )
+        .unwrap();
+    list_b.barrier_list(&[crate::metal::cmdlist::Barrier::Transition(
+        &rt_b as *const Resource as usize,
+        0x4,   // D3D12_RESOURCE_STATE_RENDER_TARGET
+        0x800, // D3D12_RESOURCE_STATE_COPY_SOURCE
+    )]);
+    list_b
+        .copy_texture_region(
+            crate::metal::cmdlist::CopyLoc::Footprint(&readback_b, rb_fp),
+            [0, 0, 0],
+            crate::metal::cmdlist::CopyLoc::Subresource(&rt_b, 0),
+            None,
+        )
+        .unwrap();
 
     list_a.close().unwrap();
     list_b.close().unwrap();
     q2.submit(&[&list_a.cb, &list_b.cb]);
     q2.wait_idle();
 
-    for (name, rtv_res) in [("list_a", &rt_a), ("list_b", &rt_b)] {
-        let mut got = [0i32; 4];
-        unsafe {
-            rtv_res.texture().unwrap().getBytes_bytesPerRow_fromRegion_mipmapLevel(
-                NonNull::new(got.as_mut_ptr() as *mut std::ffi::c_void).unwrap(),
-                16,
-                MTLRegion {
-                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
-                    size: MTLSize { width: 1, height: 1, depth: 1 },
-                },
-                0,
-            );
-        }
+    for (name, rb) in [("list_a", &readback_a), ("list_b", &readback_b)] {
+        let got = unsafe {
+            std::ptr::read_unaligned(rb.buffer().unwrap().contents().as_ptr() as *const [i32; 4])
+        };
         assert_eq!(
             got,
             [-11, 22, -33, 1],
             "{name} must bind re-specialized primary GraphicsPipeline for late R32G32B32_UINT view"
         );
     }
+    crate::metal::views::reset_sw_typed_masks_for_test();
+}
+
+/// Regression test for volatile descriptors updated after command-list recording and before
+/// `ExecuteCommandLists`: when a root signature allows volatile typed-buffer descriptors
+/// (RS V1.0 tables, RS V1.1 `DESCRIPTORS_VOLATILE` ranges, or SM 6.6
+/// `CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`), compute and graphics pipelines must preserve full
+/// software fallback support even when created and recorded while `active_sw_typed_masks()` is
+/// `(0, 0)` and the first `R32G32B32_SINT` software view is written into the shared descriptor
+/// buffer only after `CommandList::close()`.
+#[test]
+fn volatile_descriptor_updated_after_close_preserves_tbuf_fallback_on_gpu() {
+    use crate::metal::cmdlist::{CommandAllocator, CommandList, TargetView};
+    use crate::metal::queue::{ListType, Queue};
+    use crate::metal::resource::Resource;
+    use crate::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
+    use dxil_metal::root_signature::{
+        flags as rs_flags, DescriptorRange, DescriptorRangeType, RootDescriptor,
+        RootDescriptorKind, RootParameter, RootParameterKind, RootSignature, RootSignatureDesc,
+        RootSignatureVersion,
+    };
+    use dxil_metal::runtime::{
+        buffer_metadata_sw, DescriptorTableEntry, SwTypedFormat, DEFAULT_SWIZZLE,
+    };
+    use dxil_metal::{CompiledShader, ShaderReflection, ShaderStage, StageInfo};
+
+    let Some(dev) = crate::metal::device() else {
+        return;
+    };
+    let Some(metal_bin) = std::process::Command::new("xcrun")
+        .args(["-sdk", "macosx", "--find", "metal"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    else {
+        return;
+    };
+
+    let cs_msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct DescEntry {
+    ulong va;
+    texture_buffer<int, access::read> tbuf;
+    ulong meta;
+};
+struct TopAB {
+    constant DescEntry* srv_table;
+    device int4* out_buf;
+};
+kernel void tbuf_volatile_cs(
+    constant TopAB& ab [[buffer(2)]]
+) {
+    ab.out_buf[0] = ab.srv_table[0].tbuf.read(0u);
+}
+"#;
+    let gfx_msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct DescEntry {
+    ulong va;
+    texture_buffer<int, access::read> tbuf;
+    ulong meta;
+};
+struct TopAB {
+    constant DescEntry* srv_table;
+};
+vertex float4 tbuf_vol_vs(uint vid [[vertex_id]]) {
+    float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+    return float4(pos[vid], 0.0, 1.0);
+}
+fragment int4 tbuf_vol_ps(constant TopAB& ab [[buffer(2)]]) {
+    return ab.srv_table[0].tbuf.read(0u);
+}
+"#;
+
+    let compile_msl = |name: &str, src: &str| -> Vec<u8> {
+        let dir = std::env::temp_dir().join(format!(
+            "port_tbuf_vol_test_{name}_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let src_p = dir.join(format!("{name}.metal"));
+        let air_p = dir.join(format!("{name}.air"));
+        let lib_p = dir.join(format!("{name}.metallib"));
+        std::fs::write(&src_p, src).unwrap();
+        let st1 = std::process::Command::new(&metal_bin)
+            .args(["-std=metal4.0", "-O2", "-c"])
+            .arg(&src_p)
+            .arg("-o")
+            .arg(&air_p)
+            .status()
+            .unwrap();
+        assert!(st1.success(), "metal -c {name} failed");
+        let st2 = std::process::Command::new("xcrun")
+            .args(["-sdk", "macosx", "metallib"])
+            .arg(&air_p)
+            .arg("-o")
+            .arg(&lib_p)
+            .status()
+            .unwrap();
+        assert!(st2.success(), "metallib {name} failed");
+        let bytes = std::fs::read(&lib_p).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        bytes
+    };
+
+    let cs_rw = dxil_metal::air_tbuf::rewrite_metallib_typed_buffers_info(&compile_msl("cs", cs_msl))
+        .expect("rewrite cs metallib");
+    assert!(cs_rw.has_read_mask_fc);
+    let mut cs_refl = ShaderReflection {
+        stage: ShaderStage::Compute,
+        function_name: "tbuf_volatile_cs".to_string(),
+        resources: Vec::new(),
+        needs_function_constants: false,
+        function_constants: Vec::new(),
+        info: StageInfo::Compute { threadgroup_size: [1, 1, 1] },
+        json: String::new(),
+    };
+    cs_rw.apply_reflection(&mut cs_refl);
+    let cs_shader = Arc::new(CompiledShader {
+        metallib: cs_rw.metallib,
+        function_name: "tbuf_volatile_cs".to_string(),
+        stage: ShaderStage::Compute,
+        reflection: cs_refl,
+        key: dxil_metal::hash::hash128(b"tbuf_vol_after_close_cs"),
+    });
+
+    let gfx_mlib = compile_msl("gfx", gfx_msl);
+    let vs_shader = Arc::new(CompiledShader {
+        metallib: gfx_mlib.clone(),
+        function_name: "tbuf_vol_vs".to_string(),
+        stage: ShaderStage::Vertex,
+        reflection: ShaderReflection {
+            stage: ShaderStage::Vertex,
+            function_name: "tbuf_vol_vs".to_string(),
+            resources: Vec::new(),
+            needs_function_constants: false,
+            function_constants: Vec::new(),
+            info: StageInfo::Vertex {
+                instance_id_index: -1,
+                vertex_id_index: -1,
+                vertex_output_size_in_bytes: 16,
+                needs_draw_params: false,
+                inputs: Vec::new(),
+            },
+            json: String::new(),
+        },
+        key: dxil_metal::hash::hash128(b"tbuf_vol_after_close_vs"),
+    });
+    let ps_rw = dxil_metal::air_tbuf::rewrite_metallib_typed_buffers_info(&gfx_mlib)
+        .expect("rewrite gfx ps metallib");
+    assert!(ps_rw.has_read_mask_fc);
+    let mut ps_refl = ShaderReflection {
+        stage: ShaderStage::Fragment,
+        function_name: "tbuf_vol_ps".to_string(),
+        resources: Vec::new(),
+        needs_function_constants: false,
+        function_constants: Vec::new(),
+        info: StageInfo::Fragment { num_render_targets: 1, rt_index_int: 0, discards: false },
+        json: String::new(),
+    };
+    ps_rw.apply_reflection(&mut ps_refl);
+    let ps_shader = Arc::new(CompiledShader {
+        metallib: ps_rw.metallib,
+        function_name: "tbuf_vol_ps".to_string(),
+        stage: ShaderStage::Fragment,
+        reflection: ps_refl,
+        key: dxil_metal::hash::hash128(b"tbuf_vol_after_close_ps"),
+    });
+
+    let mk_buf = |size: u64, label: &str| {
+        Resource::new_committed_default(
+            &ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                Flags: resource_flags::ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            },
+            &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+            label,
+        )
+        .unwrap()
+    };
+
+    let nat_buf = mk_buf(64, "vol_nat_data");
+    unsafe {
+        std::ptr::write_unaligned(nat_buf.buffer().unwrap().contents().as_ptr() as *mut i32, 777);
+    }
+    let td = MTLTextureDescriptor::new();
+    td.setTextureType(MTLTextureType::TypeTextureBuffer);
+    td.setPixelFormat(MTLPixelFormat::R32Sint);
+    unsafe { td.setWidth(16) };
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    td.setStorageMode(MTLStorageMode::Shared);
+    let nat_tex = nat_buf
+        .buffer()
+        .unwrap()
+        .newTextureWithDescriptor_offset_bytesPerRow(&td, 0, 64)
+        .expect("native texture buffer");
+    let nat_entry = DescriptorTableEntry {
+        gpu_va: nat_buf.gpu_va,
+        texture_view_id: unsafe {
+            std::mem::transmute::<MTLResourceID, u64>(nat_tex.gpuResourceID())
+        },
+        metadata: 64,
+    };
+
+    let sw_buf = mk_buf(64, "vol_sw_data");
+    unsafe {
+        std::ptr::write_unaligned(
+            sw_buf.buffer().unwrap().contents().as_ptr() as *mut [i32; 3],
+            [-41, 52, -63],
+        );
+    }
+    let sw_entry = DescriptorTableEntry {
+        gpu_va: sw_buf.gpu_va,
+        texture_view_id: 0,
+        metadata: buffer_metadata_sw(24, SwTypedFormat::R32G32B32Sint, DEFAULT_SWIZZLE),
+    };
+
+    let volatile_rs_cases = [
+        (
+            "v10_table",
+            RootSignature::new_deferred(RootSignatureDesc {
+                version: RootSignatureVersion::V1_0,
+                parameters: vec![
+                    RootParameter {
+                        kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+                            range_type: DescriptorRangeType::Srv,
+                            num_descriptors: 1,
+                            base_shader_register: 0,
+                            register_space: 0,
+                            flags: 0,
+                            offset_in_descriptors_from_table_start:
+                                rs_flags::DESCRIPTOR_RANGE_OFFSET_APPEND,
+                        }]),
+                        visibility: 0,
+                    },
+                    RootParameter {
+                        kind: RootParameterKind::Descriptor(
+                            RootDescriptorKind::Uav,
+                            RootDescriptor { shader_register: 0, register_space: 0, flags: 0 },
+                        ),
+                        visibility: 0,
+                    },
+                ],
+                static_samplers: Vec::new(),
+                flags: 0,
+            }),
+        ),
+        (
+            "v11_volatile",
+            RootSignature::new_deferred(RootSignatureDesc {
+                version: RootSignatureVersion::V1_1,
+                parameters: vec![
+                    RootParameter {
+                        kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+                            range_type: DescriptorRangeType::Srv,
+                            num_descriptors: 1,
+                            base_shader_register: 0,
+                            register_space: 0,
+                            flags: rs_flags::DESCRIPTORS_VOLATILE,
+                            offset_in_descriptors_from_table_start:
+                                rs_flags::DESCRIPTOR_RANGE_OFFSET_APPEND,
+                        }]),
+                        visibility: 0,
+                    },
+                    RootParameter {
+                        kind: RootParameterKind::Descriptor(
+                            RootDescriptorKind::Uav,
+                            RootDescriptor { shader_register: 0, register_space: 0, flags: 0 },
+                        ),
+                        visibility: 0,
+                    },
+                ],
+                static_samplers: Vec::new(),
+                flags: 0,
+            }),
+        ),
+        (
+            "sm66_heap_di",
+            RootSignature::new_deferred(RootSignatureDesc {
+                version: RootSignatureVersion::V1_1,
+                parameters: vec![
+                    RootParameter {
+                        kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+                            range_type: DescriptorRangeType::Srv,
+                            num_descriptors: 1,
+                            base_shader_register: 0,
+                            register_space: 0,
+                            flags: 0,
+                            offset_in_descriptors_from_table_start:
+                                rs_flags::DESCRIPTOR_RANGE_OFFSET_APPEND,
+                        }]),
+                        visibility: 0,
+                    },
+                    RootParameter {
+                        kind: RootParameterKind::Descriptor(
+                            RootDescriptorKind::Uav,
+                            RootDescriptor { shader_register: 0, register_space: 0, flags: 0 },
+                        ),
+                        visibility: 0,
+                    },
+                ],
+                static_samplers: Vec::new(),
+                flags: rs_flags::CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED,
+            }),
+        ),
+    ];
+
+    let q = Queue::new(ListType::Direct, "vol_tbuf_q").unwrap();
+    for (case_name, rs) in volatile_rs_cases {
+        crate::metal::views::reset_sw_typed_masks_for_test();
+        let pso = Arc::new(
+            ComputePipeline::new_test_from_shader_with_rs(
+                rs.clone(),
+                cs_shader.clone(),
+                [1, 1, 1],
+                case_name,
+            )
+            .expect("compile volatile compute PSO"),
+        );
+        assert!(
+            pso.tbuf_spec.is_none(),
+            "{case_name}: volatile read root signature must pin read mask to conservative u64::MAX"
+        );
+
+        let desc_buf = mk_buf(64, "vol_desc_slot");
+        let out_buf = mk_buf(64, "vol_out");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                nat_entry.to_bytes().as_ptr(),
+                desc_buf.buffer().unwrap().contents().as_ptr() as *mut u8,
+                24,
+            );
+            std::ptr::write_bytes(out_buf.buffer().unwrap().contents().as_ptr() as *mut u8, 0, 16);
+        }
+
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&alloc).unwrap();
+        list.compute_root.set_root_signature(rs.clone()).unwrap();
+        list.compute_root.set_table(0, desc_buf.gpu_va).unwrap();
+        list.compute_root.set_descriptor(1, out_buf.gpu_va).unwrap();
+        list.set_compute_pipeline(pso);
+        list.dispatch(1, 1, 1).unwrap();
+        list.close().unwrap();
+
+        // Update the volatile descriptor slot AFTER Close() and BEFORE ExecuteCommandLists().
+        crate::metal::views::note_sw_typed_view(SwTypedFormat::R32G32B32Sint, false, false);
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                sw_entry.to_bytes().as_ptr(),
+                desc_buf.buffer().unwrap().contents().as_ptr() as *mut u8,
+                24,
+            );
+        }
+
+        q.submit(&[&list.cb]);
+        q.wait_idle();
+        let got = unsafe {
+            std::ptr::read_unaligned(out_buf.buffer().unwrap().contents().as_ptr() as *const [i32; 4])
+        };
+        assert_eq!(
+            got,
+            [-41, 52, -63, 1],
+            "{case_name}: closed command list must decode volatile RGB32 software SRV written after Close()"
+        );
+    }
+
+    crate::metal::views::reset_sw_typed_masks_for_test();
+    let gfx_vol_rs = RootSignature::new_deferred(RootSignatureDesc {
+        version: RootSignatureVersion::V1_1,
+        parameters: vec![RootParameter {
+            kind: RootParameterKind::DescriptorTable(vec![DescriptorRange {
+                range_type: DescriptorRangeType::Srv,
+                num_descriptors: 1,
+                base_shader_register: 0,
+                register_space: 0,
+                flags: rs_flags::DESCRIPTORS_VOLATILE,
+                offset_in_descriptors_from_table_start: rs_flags::DESCRIPTOR_RANGE_OFFSET_APPEND,
+            }]),
+            visibility: 0,
+        }],
+        static_samplers: Vec::new(),
+        flags: 0,
+    });
+    const RGBA32_SINT: u32 = 4;
+    let gfx = Arc::new(
+        GraphicsPipeline::new_test_from_shaders(
+            gfx_vol_rs.clone(),
+            vs_shader,
+            ps_shader,
+            RGBA32_SINT,
+            true,
+            "tbuf_gfx_vol_after_close",
+        )
+        .expect("compile volatile graphics PSO"),
+    );
+    assert!(gfx.tbuf_spec.is_none());
+    let _icb_pso = gfx.active_icb_pso().expect("volatile lazy ICB PSO");
+
+    let desc_buf = mk_buf(64, "vol_gfx_desc_slot");
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            nat_entry.to_bytes().as_ptr(),
+            desc_buf.buffer().unwrap().contents().as_ptr() as *mut u8,
+            24,
+        );
+    }
+    let rt = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 2,
+            Height: 2,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: RGBA32_SINT,
+            SampleCount: 1,
+            Flags: resource_flags::ALLOW_RENDER_TARGET,
+            ..Default::default()
+        },
+        &HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+        "vol_gfx_rt",
+    )
+    .unwrap();
+
+    let rb_buf = Resource::new_committed_default(
+        &ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: 512,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            ..Default::default()
+        },
+        &HeapProperties { Type: heap_type::READBACK, ..Default::default() },
+        "vol_gfx_rb",
+    )
+    .unwrap();
+    let rb_fp = crate::layout::PlacedFootprint {
+        offset: 0,
+        format: RGBA32_SINT,
+        width: 2,
+        height: 2,
+        depth: 1,
+        row_pitch: 256,
+        _pad: 0,
+    };
+
+    let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+    let mut list = CommandList::new(ListType::Direct).unwrap();
+    list.begin(&alloc).unwrap();
+    list.gfx_root.set_root_signature(gfx_vol_rs).unwrap();
+    list.gfx_root.set_table(0, desc_buf.gpu_va).unwrap();
+    list.set_render_targets(vec![TargetView::rtv(&rt, None).unwrap()], None);
+    list.gfx.topology = 4;
+    list.set_graphics_pipeline(gfx);
+    list.set_viewports(vec![MTLViewport {
+        originX: 0.0,
+        originY: 0.0,
+        width: 2.0,
+        height: 2.0,
+        znear: 0.0,
+        zfar: 1.0,
+    }]);
+    list.draw(3, 1, 0, 0).unwrap();
+    list.barrier_list(&[crate::metal::cmdlist::Barrier::Transition(
+        &rt as *const Resource as usize,
+        0x4,   // D3D12_RESOURCE_STATE_RENDER_TARGET
+        0x800, // D3D12_RESOURCE_STATE_COPY_SOURCE
+    )]);
+    list.copy_texture_region(
+        crate::metal::cmdlist::CopyLoc::Footprint(&rb_buf, rb_fp),
+        [0, 0, 0],
+        crate::metal::cmdlist::CopyLoc::Subresource(&rt, 0),
+        None,
+    )
+    .unwrap();
+    list.close().unwrap();
+
+    crate::metal::views::note_sw_typed_view(SwTypedFormat::R32G32B32Sint, false, false);
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            sw_entry.to_bytes().as_ptr(),
+            desc_buf.buffer().unwrap().contents().as_ptr() as *mut u8,
+            24,
+        );
+    }
+    q.submit(&[&list.cb]);
+    q.wait_idle();
+
+    let got = unsafe {
+        std::ptr::read_unaligned(rb_buf.buffer().unwrap().contents().as_ptr() as *const [i32; 4])
+    };
+    assert_eq!(
+        got,
+        [-41, 52, -63, 1],
+        "closed graphics command list must decode volatile RGB32 software SRV written after Close()"
+    );
+    let _ = dev;
     crate::metal::views::reset_sw_typed_masks_for_test();
 }

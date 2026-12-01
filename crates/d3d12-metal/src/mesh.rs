@@ -33,8 +33,9 @@ use objc2_metal::*;
 use crate::metal::indirect::{KernelPatch, MAX_PATCHES};
 use crate::metal::indirect_icb::{MtlComputePso, MtlIcb};
 use crate::metal::pipeline::{
-    compile, depth_stencil_state, library, mix_tbuf_cache_key, pso_cache,
-    shader_function_descriptor_with_tbuf, MtlDepthStencil, MtlLibrary, MtlRenderPipeline, PsoRef,
+    compile, depth_stencil_state, effective_tbuf_masks, initial_tbuf_spec_masks, library,
+    mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache, shader_function_descriptor_with_tbuf,
+    MtlDepthStencil, MtlLibrary, MtlRenderPipeline, PsoRef,
 };
 use crate::state::{BlendDesc, BlendState, DepthStencilState, RasterState};
 
@@ -85,6 +86,8 @@ unsafe impl Sync for SendMeshIcbDesc {}
 struct MeshTbufSpec {
     has_read: bool,
     has_write: bool,
+    read_volatile: bool,
+    write_volatile: bool,
     as_has_fc: bool,
     ms_has_fc: bool,
     ps_has_fc: bool,
@@ -266,12 +269,8 @@ impl MeshPipeline {
             .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
         let has_tbuf_r = as_r || ms_r || ps_r;
         let has_tbuf_w = as_w || ms_w || ps_w;
-        let (init_r, init_w) = if has_tbuf_r || has_tbuf_w {
-            let (r, w) = crate::metal::views::active_sw_typed_masks();
-            (if has_tbuf_r { r } else { 0 }, if has_tbuf_w { w } else { 0 })
-        } else {
-            (0, 0)
-        };
+        let (read_vol, write_vol, init_r, init_w) =
+            initial_tbuf_spec_masks(&rs, has_tbuf_r, has_tbuf_w);
         let obj_fn = match (&amplification, &alib) {
             (Some(a), Some(l)) => Some(shader_function_descriptor_with_tbuf(l, a, (init_r, init_w))),
             _ => None,
@@ -360,37 +359,50 @@ impl MeshPipeline {
         let pso = cache
             .render_pipeline(Some(primary_key), &desc)
             .map_err(|e| format!("mesh render pipeline: {e}"))?;
-        let (icb_desc, tbuf_spec) = if has_tbuf_r || has_tbuf_w {
-            (
-                None,
-                Some(Arc::new(MeshTbufSpec {
-                    has_read: has_tbuf_r,
-                    has_write: has_tbuf_w,
-                    as_has_fc: as_r || as_w,
-                    ms_has_fc: ms_r || ms_w,
-                    ps_has_fc: ps_r || ps_w,
-                    base_primary_key: pso_key,
-                    base_icb_key: icb_base_key,
-                    spec_read: AtomicU64::new(init_r),
-                    spec_write: AtomicU64::new(init_w),
-                    spec_gen: AtomicU64::new(0),
-                    icb_spec_read: AtomicU64::new(0),
-                    icb_spec_write: AtomicU64::new(0),
-                    has_override: AtomicBool::new(false),
-                    has_icb_override: AtomicBool::new(false),
-                    alib,
-                    mlib,
-                    plib,
-                    primary_mu: Mutex::new(desc),
-                    icb_mu: Mutex::new(build_desc(true)),
-                    override_pso: RwLock::new(None),
-                    override_icb_pso: RwLock::new(None),
-                    retired: Mutex::new(Vec::new()),
-                })),
-            )
-        } else {
-            (Some((SendMeshIcbDesc(build_desc(true)), icb_base_key)), None)
-        };
+        let (icb_desc, tbuf_spec) =
+            if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol) {
+                (
+                    None,
+                    Some(Arc::new(MeshTbufSpec {
+                        has_read: has_tbuf_r,
+                        has_write: has_tbuf_w,
+                        read_volatile: read_vol,
+                        write_volatile: write_vol,
+                        as_has_fc: as_r || as_w,
+                        ms_has_fc: ms_r || ms_w,
+                        ps_has_fc: ps_r || ps_w,
+                        base_primary_key: pso_key,
+                        base_icb_key: icb_base_key,
+                        spec_read: AtomicU64::new(init_r),
+                        spec_write: AtomicU64::new(init_w),
+                        spec_gen: AtomicU64::new(0),
+                        icb_spec_read: AtomicU64::new(if has_tbuf_r && read_vol {
+                            u64::MAX
+                        } else {
+                            0
+                        }),
+                        icb_spec_write: AtomicU64::new(if has_tbuf_w && write_vol {
+                            u64::MAX
+                        } else {
+                            0
+                        }),
+                        has_override: AtomicBool::new(false),
+                        has_icb_override: AtomicBool::new(false),
+                        alib,
+                        mlib,
+                        plib,
+                        primary_mu: Mutex::new(desc),
+                        icb_mu: Mutex::new(build_desc(true)),
+                        override_pso: RwLock::new(None),
+                        override_icb_pso: RwLock::new(None),
+                        retired: Mutex::new(Vec::new()),
+                    })),
+                )
+            } else {
+                let icb_key =
+                    mix_tbuf_cache_key(icb_base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
+                (Some((SendMeshIcbDesc(build_desc(true)), icb_key)), None)
+            };
         let ms_sum = crate::metal::pipeline::ShaderStageSummary::new(d.mesh, &mesh, &rs);
         let as_sum = amplification
             .as_ref()
@@ -637,8 +649,14 @@ impl MeshPipeline {
             spec.primary_mu.lock().unwrap()
         };
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
-        let eff_r = if spec.has_read { cur_r } else { 0 };
-        let eff_w = if spec.has_write { cur_w } else { 0 };
+        let (eff_r, eff_w) = effective_tbuf_masks(
+            spec.has_read,
+            spec.has_write,
+            spec.read_volatile,
+            spec.write_volatile,
+            cur_r,
+            cur_w,
+        );
         if for_icb {
             let compiled = spec.has_icb_override.load(Ordering::Acquire);
             let need_r = spec.has_read && (cur_r & !spec.icb_spec_read.load(Ordering::Acquire)) != 0;
@@ -698,8 +716,14 @@ impl MeshPipeline {
                 .get_or_init(|| {
                     let desc = spec.icb_mu.lock().unwrap();
                     let (r, w) = crate::metal::views::active_sw_typed_masks();
-                    let eff_r = if spec.has_read { r } else { 0 };
-                    let eff_w = if spec.has_write { w } else { 0 };
+                    let (eff_r, eff_w) = effective_tbuf_masks(
+                        spec.has_read,
+                        spec.has_write,
+                        spec.read_volatile,
+                        spec.write_volatile,
+                        r,
+                        w,
+                    );
                     self.apply_tbuf_function_descriptors(spec, &desc, eff_r, eff_w);
                     let key = mix_tbuf_cache_key(
                         spec.base_icb_key,

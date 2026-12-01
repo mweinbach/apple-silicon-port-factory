@@ -14,8 +14,9 @@ use super::dxil_hk::HandleKindProfile;
 use super::opts::{cs_pso_tg, shader_immutable_opt, IMMUTABLE_OPT_KEY_SALT};
 use super::reflection::{ComputeAccess, ShaderStageSummary};
 use super::{
-    apply_immutable_pipeline_options, compile, function_descriptor, library, mix_tbuf_cache_key,
-    pso_cache, shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary, PsoRef,
+    apply_immutable_pipeline_options, compile, effective_tbuf_masks, function_descriptor,
+    initial_tbuf_spec_masks, library, mix_tbuf_cache_key, needs_tbuf_spec_tracker, pso_cache,
+    shader_function_descriptor_with_tbuf, MtlComputePipeline, MtlLibrary, PsoRef,
 };
 use crate::metal::m41::{ComputeSchedulingOpts, ForwardProgressUsage};
 
@@ -146,6 +147,8 @@ pub fn compute_pipeline_from_function_tg_opts(
 pub(crate) struct ComputeTbufSpec {
     has_read: bool,
     has_write: bool,
+    read_volatile: bool,
+    write_volatile: bool,
     spec_read: AtomicU64,
     spec_write: AtomicU64,
     spec_gen: AtomicU64,
@@ -244,8 +247,14 @@ impl ComputePipeline {
             }
             return Ok((PsoRef::Borrowed(&self.pso), 0));
         }
-        let eff_r = if spec.has_read { cur_r } else { 0 };
-        let eff_w = if spec.has_write { cur_w } else { 0 };
+        let (eff_r, eff_w) = effective_tbuf_masks(
+            spec.has_read,
+            spec.has_write,
+            spec.read_volatile,
+            spec.write_volatile,
+            cur_r,
+            cur_w,
+        );
         desc.setComputeFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
             &spec.lib,
             &self.shader,
@@ -325,12 +334,8 @@ impl ComputePipeline {
         let (access, hk_profile) = summary.for_compute(dxil, &rs, &shader);
         let lib = library(&shader)?;
         let (has_tbuf_r, has_tbuf_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
-        let (init_r, init_w) = if has_tbuf_r || has_tbuf_w {
-            let (r, w) = crate::metal::views::active_sw_typed_masks();
-            (if has_tbuf_r { r } else { 0 }, if has_tbuf_w { w } else { 0 })
-        } else {
-            (0, 0)
-        };
+        let (read_vol, write_vol, init_r, init_w) =
+            initial_tbuf_spec_masks(&rs, has_tbuf_r, has_tbuf_w);
         let desc = MTL4ComputePipelineDescriptor::new();
         desc.setComputeFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
             &lib,
@@ -376,21 +381,24 @@ impl ComputePipeline {
         let pso = cache
             .compute_pipeline(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline: {e}"))?;
-        let tbuf_spec = (has_tbuf_r || has_tbuf_w).then(|| {
-            Arc::new(ComputeTbufSpec {
-                has_read: has_tbuf_r,
-                has_write: has_tbuf_w,
-                spec_read: AtomicU64::new(init_r),
-                spec_write: AtomicU64::new(init_w),
-                spec_gen: AtomicU64::new(0),
-                has_override: AtomicBool::new(false),
-                base_cache_key,
-                lib,
-                compile_mu: Mutex::new(desc),
-                override_pso: RwLock::new(None),
-                retired: Mutex::new(Vec::new()),
-            })
-        });
+        let tbuf_spec =
+            needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
+                Arc::new(ComputeTbufSpec {
+                    has_read: has_tbuf_r,
+                    has_write: has_tbuf_w,
+                    read_volatile: read_vol,
+                    write_volatile: write_vol,
+                    spec_read: AtomicU64::new(init_r),
+                    spec_write: AtomicU64::new(init_w),
+                    spec_gen: AtomicU64::new(0),
+                    has_override: AtomicBool::new(false),
+                    base_cache_key,
+                    lib,
+                    compile_mu: Mutex::new(desc),
+                    override_pso: RwLock::new(None),
+                    retired: Mutex::new(Vec::new()),
+                })
+            });
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
             uid: super::next_pso_uid(),
@@ -489,12 +497,8 @@ impl ComputePipeline {
         let lib = library(&shader)?;
         let (has_tbuf_r, has_tbuf_w) =
             dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
-        let (init_r, init_w) = if has_tbuf_r || has_tbuf_w {
-            let (r, w) = crate::metal::views::active_sw_typed_masks();
-            (if has_tbuf_r { r } else { 0 }, if has_tbuf_w { w } else { 0 })
-        } else {
-            (0, 0)
-        };
+        let (read_vol, write_vol, init_r, init_w) =
+            initial_tbuf_spec_masks(&rs, has_tbuf_r, has_tbuf_w);
         let desc = MTL4ComputePipelineDescriptor::new();
         desc.setComputeFunctionDescriptor(Some(&shader_function_descriptor_with_tbuf(
             &lib,
@@ -510,21 +514,24 @@ impl ComputePipeline {
         let pso = pso_cache()?
             .compute_pipeline(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline ({label}): {e}"))?;
-        let tbuf_spec = (has_tbuf_r || has_tbuf_w).then(|| {
-            Arc::new(ComputeTbufSpec {
-                has_read: has_tbuf_r,
-                has_write: has_tbuf_w,
-                spec_read: AtomicU64::new(init_r),
-                spec_write: AtomicU64::new(init_w),
-                spec_gen: AtomicU64::new(0),
-                has_override: AtomicBool::new(false),
-                base_cache_key,
-                lib,
-                compile_mu: Mutex::new(desc),
-                override_pso: RwLock::new(None),
-                retired: Mutex::new(Vec::new()),
-            })
-        });
+        let tbuf_spec =
+            needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
+                Arc::new(ComputeTbufSpec {
+                    has_read: has_tbuf_r,
+                    has_write: has_tbuf_w,
+                    read_volatile: read_vol,
+                    write_volatile: write_vol,
+                    spec_read: AtomicU64::new(init_r),
+                    spec_write: AtomicU64::new(init_w),
+                    spec_gen: AtomicU64::new(0),
+                    has_override: AtomicBool::new(false),
+                    base_cache_key,
+                    lib,
+                    compile_mu: Mutex::new(desc),
+                    override_pso: RwLock::new(None),
+                    retired: Mutex::new(Vec::new()),
+                })
+            });
         let access = ComputeAccess::opaque();
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
