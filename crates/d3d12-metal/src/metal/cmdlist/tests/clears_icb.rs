@@ -58,7 +58,7 @@ fn g44_stage_b_clear_prelist_overlap_parallelizes_flushed_dsv_clears_with_openin
 
     let tex_srv = test_texture(4, 1, 2, resource_flags::ALLOW_RENDER_TARGET);
     let ds = test_texture(64, 64, 40, resource_flags::ALLOW_DEPTH_STENCIL);
-    let uav = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_uav = test_buffer(256, heap_type::READBACK, 0);
     let rb_ds = test_buffer(256 * 64, heap_type::READBACK, 0);
     for r in [&tex_srv, &ds, &uav, &rb_uav, &rb_ds] {
@@ -638,8 +638,8 @@ fn g45_stage_a_desc_table_res_exact_elides_disjoint_uav_and_bounded_class_barrie
     let tex_bound = test_texture(4, 1, 2, resource_flags::ALLOW_RENDER_TARGET);
     let tex_common_other = test_texture(4, 1, 2, resource_flags::ALLOW_RENDER_TARGET);
     let up_buf = test_buffer(64, heap_type::UPLOAD, 0);
-    let uav_other = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let uav_out = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_other = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_out = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb = test_buffer(256, heap_type::READBACK, 0);
     for r in [&tex_bound, &tex_common_other, &up_buf, &uav_other, &uav_out, &rb] {
         r.register_ptr();
@@ -1569,8 +1569,8 @@ fn g46_stage_b_desc_table_cs_fast_caches_binds_defers_mid_cs_uav_and_preserves_h
     let tex_bound = test_texture(4, 1, 2, resource_flags::ALLOW_RENDER_TARGET);
     let tex_defer = test_texture(4, 1, 2, resource_flags::ALLOW_RENDER_TARGET);
     let b2 = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let uav_init = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let uav_out = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_init = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_out = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb = test_buffer(256, heap_type::READBACK, 0);
     for r in [&tex_bound, &tex_defer, &b2, &uav_init, &uav_out, &rb] {
         r.register_ptr();
@@ -2162,9 +2162,9 @@ fn g47_stage_b_cs_intra_barrier_exact_skips_disjoint_and_orders_real_hazard_on_g
     let pso = Arc::new(pso_raw);
 
     let tex = test_texture(4, 1, 2, resource_flags::ALLOW_RENDER_TARGET);
-    let b_srv = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let b0 = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let b1 = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let b_srv = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let b0 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let b1 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb0 = test_buffer(256, heap_type::READBACK, 0);
     let rb1 = test_buffer(256, heap_type::READBACK, 0);
     let rb_srv = test_buffer(256, heap_type::READBACK, 0);

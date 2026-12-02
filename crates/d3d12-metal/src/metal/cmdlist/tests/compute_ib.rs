@@ -117,7 +117,7 @@ fn g39_fix1_opening_pre_raster_reads_folds_split_pend_and_mid_qb_stagesync_elide
     let srv_tex = test_texture(4, 1, RGBA32_FLOAT, resource_flags::ALLOW_RENDER_TARGET);
     let rt_a = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
     let rt_b = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
-    let uav_buf = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_rtb = test_buffer(1024, heap_type::READBACK, 0);
     for r in [&srv_tex, &rt_a, &rt_b, &uav_buf] {
         r.register_ptr();
@@ -304,7 +304,7 @@ fn g39_fix2_compute_clear_batch_split_pend_isolates_disp_after_from_dsv_clear_fr
         RGBA8_UNORM,
         resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS,
     );
-    let uav_buf = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb1 = test_buffer(1024, heap_type::READBACK, 0);
     let rb2 = test_buffer(1024, heap_type::READBACK, 0);
     for r in [&srv_tex, &ds1, &rt_simul, &rt1, &rt2, &uav_buf] {
@@ -531,8 +531,8 @@ fn g39_fix3_per_resource_uav_passthrough_isolates_unrelated_uavs_and_clear_targe
     );
     let rt_a = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
     let rt_b = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
-    let uav_buf1 = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let uav_buf2 = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf1 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf2 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_clear = test_buffer(1024, heap_type::READBACK, 0);
     let rb_rta = test_buffer(1024, heap_type::READBACK, 0);
     for r in [&srv_tex, &rt_clear, &rt_a, &rt_b, &uav_buf1, &uav_buf2] {
@@ -890,7 +890,7 @@ fn g40_msc_stage_usage_elides_cbv_only_uav_barriers_while_preserving_transition_
 
     let heap = DescriptorHeap::new(heap_kind::CBV_SRV_UAV, 4, true, "g40 msc heap").unwrap();
     let srv_tex = test_texture(4, 1, RGBA32_FLOAT, 0);
-    let uav_buf = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     srv_tex.register_ptr();
     uav_buf.register_ptr();
     unsafe {

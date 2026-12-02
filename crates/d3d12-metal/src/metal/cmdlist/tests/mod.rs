@@ -38,6 +38,9 @@ const STATE_COPY_SOURCE: u32 = 0x800;
 const STATE_GENERIC_READ: u32 =
     STATE_VB_CB | STATE_IB | STATE_NON_PIXEL_SRV | STATE_PIXEL_SRV | STATE_INDIRECT_ARG | STATE_COPY_SOURCE;
 
+// static_samplers.hlsl writes two float4 values per thread in a 16-thread group.
+const STATIC_SAMPLERS_OUTPUT_BYTES: u64 = 16 * 2 * std::mem::size_of::<[f32; 4]>() as u64;
+
 fn test_heap(ty: u32) -> HeapProperties {
     HeapProperties { Type: ty, ..Default::default() }
 }
@@ -1955,7 +1958,7 @@ fn list_barrier_tight_replaces_list_start_full_sync_and_orders_cross_list_hazard
 
     let tex = test_texture(4, 1, RGBA32_FLOAT, resource_flags::ALLOW_RENDER_TARGET); // NOT ShaderWrite -> render-pass RTV clear (`Fragment` write!)
     let ds = test_texture(4, 4, D32_S8, resource_flags::ALLOW_DEPTH_STENCIL);
-    let uav_buf = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_buf = test_buffer(256, heap_type::READBACK, 0);
     for r in [&tex, &ds, &uav_buf, &rb_buf] {
         r.register_ptr();
@@ -2057,7 +2060,7 @@ fn barrier_tight_v2_eliminates_false_frag_to_vtx_on_kept_writes_and_generic_read
     let tex_b = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
     let tex_mid = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
     let tex_common = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
-    let buf_uav = test_buffer(256, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let buf_uav = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     for r in [&tex_a, &tex_b, &tex_mid, &tex_common, &buf_uav] {
         r.register_ptr();
     }
@@ -2444,7 +2447,7 @@ fn empty_enc_elide_skips_zero_work_lists_and_narrows_blit_first_list_start_on_gp
     let barrier_only_buf =
         test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let common_dst = test_buffer(64, heap_type::DEFAULT, 0);
-    let uav_out = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_out = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_safe = test_buffer(64, heap_type::READBACK, 0);
     let rb_uav = test_buffer(64, heap_type::READBACK, 0);
     let clear_only_tex = test_texture(4, 4, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
@@ -2751,8 +2754,8 @@ fn uav0_clear_overlap_narrows_post_clear_dispatch_wait_and_coalesces_layered_and
     let rt_b = test_texture(8, 8, RGBA8_UNORM, resource_flags::ALLOW_RENDER_TARGET);
     let ds_single = test_texture(8, 8, D32_S8, resource_flags::ALLOW_DEPTH_STENCIL);
     let tex_srv = test_texture(4, 1, RGBA32_FLOAT, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
-    let uav_buf0 = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
-    let uav_buf1 = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf0 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf1 = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
 
     let rb_arr: [Resource; 4] = std::array::from_fn(|_| test_buffer(256 * 8, heap_type::READBACK, 0));
     let rb_rta = test_buffer(256 * 8, heap_type::READBACK, 0);
@@ -3023,7 +3026,7 @@ fn shader_immutable_opt_compiles_specialized_cs_and_gfx_psos_with_salted_cache_k
 
     let tex = test_texture(4, 1, RGBA32_FLOAT, resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_UNORDERED_ACCESS);
     let ds = test_texture(4, 4, D32_S8, resource_flags::ALLOW_DEPTH_STENCIL);
-    let uav_buf = test_buffer(64, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
+    let uav_buf = test_buffer(STATIC_SAMPLERS_OUTPUT_BYTES, heap_type::DEFAULT, resource_flags::ALLOW_UNORDERED_ACCESS);
     let rb_uav = test_buffer(64, heap_type::READBACK, 0);
     let rb_d = test_buffer(256 * 4, heap_type::READBACK, 0);
     for r in [&tex, &ds, &uav_buf, &rb_uav, &rb_d] {
