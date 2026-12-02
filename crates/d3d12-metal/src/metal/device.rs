@@ -5,7 +5,7 @@ use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::Message;
 use objc2_metal::*;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 static LIVE_HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_COMMITTED_BUF_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -72,26 +72,40 @@ pub const MIN_REPORTED_VRAM: u64 = 0x1_5800_0000;
 /// GiB of working set, which overflows/oversizes the game's pool math.
 pub const MAX_REPORTED_VRAM: u64 = 48 << 30;
 
-/// Maximum allocations or bytes buffered in `pending_removals` before
-/// `remove_resident` eagerly commits `Device::residency` so bulk drops and
-/// memory-pressure evictions release GPU memory promptly without waiting for a submit.
+/// Maximum allocations or bytes buffered in staged removals before
+/// `remove_resident` eagerly commits `Device::residency` (when uncontended) so
+/// bulk drops and memory-pressure evictions release GPU memory promptly without
+/// waiting for a submit.
 const PENDING_REMOVAL_MAX_COUNT: usize = 64;
 const PENDING_REMOVAL_MAX_BYTES: usize = 32 << 20;
 
+enum StagedResidencyOp {
+    Add(Retained<ProtocolObject<dyn MTLAllocation>>),
+    Remove(Retained<ProtocolObject<dyn MTLAllocation>>),
+}
+
 #[derive(Default)]
-struct ResidencyState {
-    /// True when at least one `addAllocation:` has been staged since the last
-    /// `MTLResidencySet::commit()`. Only additions MUST commit before the next
-    /// GPU command-buffer submission; removals stay safely retained in
-    /// `pending_removals` until the next add-driven commit, removal cap, or
+struct StagedResidency {
+    /// Ordered residency mutations staged by `add_resident` / `remove_resident`
+    /// without calling Metal or blocking behind in-flight command-queue commits
+    /// (such as `CommitWorker`'s 2-3 ms ANE/MPSGraph `preCommit`).
+    ///
+    /// Both `Add` and `Remove` retain their allocation until after
+    /// `MTLResidencySet::commit()` completes so no removed allocation can
+    /// deallocate while still referenced by the previously-committed snapshot.
+    ops: Vec<StagedResidencyOp>,
+    /// Monotonic sequence incremented on every `Add`. Only additions MUST commit
+    /// before the next GPU command-buffer submission; removals stay safely
+    /// retained in `ops` until the next add-driven commit, removal-cap drain, or
     /// explicit `commit_residency()`.
-    add_dirty: bool,
-    /// Allocations removed via `removeAllocation:` whose removal has not yet been
-    /// committed. Kept retained until after `MTLResidencySet::commit()` completes so
-    /// no allocation can deallocate while still referenced by the previously-committed
-    /// residency set snapshot.
-    pending_removals: Vec<Retained<ProtocolObject<dyn MTLAllocation>>>,
-    pending_removal_bytes: usize,
+    add_seq: u64,
+    /// Monotonic sequence incremented on every `Add` or `Remove`, used by
+    /// `commit_residency()` so callers never return before an in-progress
+    /// removal commit finishes.
+    op_seq: u64,
+    /// Number and byte sum of `Remove` entries currently buffered in `ops`.
+    removal_count: usize,
+    removal_bytes: usize,
 }
 
 /// Thread-safe wrapper (MTLDevice is documented as thread-safe).
@@ -116,14 +130,31 @@ pub struct Device {
     /// descriptor heaps or GPU VAs lives here (Metal 4 has no implicit
     /// residency). Commit is batched: see [`Device::commit_residency`].
     pub residency: Retained<ProtocolObject<dyn MTLResidencySet>>,
-    /// Synchronizes all `MTLResidencySet` mutations (`addAllocation`, `removeAllocation`,
-    /// `commit`) against concurrent reads (`addResidencySet`, `MTL4CommandQueue::commit:count:`).
-    /// Metal residency sets are not thread-safe for concurrent mutation vs commit/validation.
-    residency_state: RwLock<ResidencyState>,
-    /// Fast-path mirror of `ResidencyState::add_dirty` (checked on every GPU submit).
-    residency_dirty_fast: AtomicBool,
-    /// Fast-path mirror of `!ResidencyState::pending_removals.is_empty()`.
-    residency_removals_fast: AtomicBool,
+    /// Short-held staging queue for `add_resident` / `remove_resident`. Never held
+    /// across any Metal call (`addAllocation`, `removeAllocation`, `commit`, or
+    /// `MTL4CommandQueue::commit:count:`), so resource-creation and reaper threads
+    /// never block on `CommitWorker` and never queue writers on `residency_metal`.
+    ///
+    /// Lock ordering: always acquire `residency_metal` before `residency_staging`.
+    residency_staging: Mutex<StagedResidency>,
+    /// Synchronizes actual `MTLResidencySet` mutations (`addAllocation`,
+    /// `removeAllocation`, `commit`) against concurrent queue reads
+    /// (`addResidencySet`, `MTL4CommandQueue::commit:count:`).
+    /// Stores the `add_seq` last committed into `self.residency`.
+    residency_metal: RwLock<u64>,
+    /// Fast-path mirror of `StagedResidency::add_seq` (written under `residency_staging`).
+    residency_staged_add_seq: AtomicU64,
+    /// Fast-path mirror of the `add_seq` stored inside `residency_metal`.
+    residency_committed_add_seq: AtomicU64,
+    /// Fast-path mirror of `StagedResidency::op_seq` (written under `residency_staging`).
+    residency_staged_op_seq: AtomicU64,
+    /// Fast-path mirror of the `op_seq` last committed into `self.residency`
+    /// (updated only after `MTLResidencySet::commit()` completes).
+    residency_committed_op_seq: AtomicU64,
+    /// Set when `remove_resident` reaches the removal cap while `residency_metal`
+    /// is held by an in-flight queue commit, so the exiting commit reader drains
+    /// staged removals immediately once uncontended.
+    residency_removal_cap_hit: AtomicBool,
 }
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
@@ -212,9 +243,13 @@ pub fn device() -> Option<&'static Device> {
                 float32_blend,
                 shader_validation,
                 residency,
-                residency_state: RwLock::new(ResidencyState::default()),
-                residency_dirty_fast: AtomicBool::new(false),
-                residency_removals_fast: AtomicBool::new(false),
+                residency_staging: Mutex::new(StagedResidency::default()),
+                residency_metal: RwLock::new(0),
+                residency_staged_add_seq: AtomicU64::new(0),
+                residency_committed_add_seq: AtomicU64::new(0),
+                residency_staged_op_seq: AtomicU64::new(0),
+                residency_committed_op_seq: AtomicU64::new(0),
+                residency_removal_cap_hit: AtomicBool::new(false),
                 dev,
             };
             log::info!(
@@ -318,122 +353,201 @@ impl Device {
     }
 
     pub fn add_resident(&self, a: &ProtocolObject<dyn MTLAllocation>) {
-        let mut st = self.residency_state.write().unwrap();
-        self.residency.addAllocation(a);
+        let retained = a.retain();
+        {
+            let mut st = self.residency_staging.lock().unwrap();
+            st.ops.push(StagedResidencyOp::Add(retained));
+            st.add_seq += 1;
+            st.op_seq += 1;
+            self.residency_staged_add_seq.store(st.add_seq, Ordering::Release);
+            self.residency_staged_op_seq.store(st.op_seq, Ordering::Release);
+        }
         super::encstats::inc(&super::encstats::c::res_add);
-        st.add_dirty = true;
-        self.residency_dirty_fast.store(true, Ordering::Release);
     }
 
     pub fn remove_resident(&self, a: &ProtocolObject<dyn MTLAllocation>) {
-        let mut drained = Vec::new();
-        {
-            let mut st = self.residency_state.write().unwrap();
-            self.residency.removeAllocation(a);
-            super::encstats::inc(&super::encstats::c::res_remove);
-            st.pending_removals.push(a.retain());
-            st.pending_removal_bytes = st.pending_removal_bytes.saturating_add(a.allocatedSize());
-            if st.pending_removals.len() >= PENDING_REMOVAL_MAX_COUNT
-                || st.pending_removal_bytes >= PENDING_REMOVAL_MAX_BYTES
-            {
-                self.residency.commit();
-                super::encstats::inc(&super::encstats::c::res_commit);
-                st.add_dirty = false;
-                st.pending_removal_bytes = 0;
-                drained = std::mem::take(&mut st.pending_removals);
-                self.residency_dirty_fast.store(false, Ordering::Release);
-                self.residency_removals_fast.store(false, Ordering::Release);
-            } else {
-                // Removals alone do NOT set `add_dirty` / `residency_dirty_fast`: the
-                // previously-committed residency snapshot remains valid while
-                // `pending_removals` retains each removed allocation, avoiding full
-                // residency-set commits on the GPU submit hot path during background drops.
-                self.residency_removals_fast.store(true, Ordering::Release);
-            }
+        let retained = a.retain();
+        let bytes = a.allocatedSize();
+        let hit_cap = {
+            let mut st = self.residency_staging.lock().unwrap();
+            st.ops.push(StagedResidencyOp::Remove(retained));
+            st.op_seq += 1;
+            st.removal_count += 1;
+            st.removal_bytes = st.removal_bytes.saturating_add(bytes);
+            // Removals alone do NOT advance `add_seq` / `residency_staged_add_seq`:
+            // the previously-committed residency snapshot remains valid while `ops`
+            // retains each removed allocation, avoiding full residency-set commits on
+            // the GPU submit hot path during background drops.
+            self.residency_staged_op_seq.store(st.op_seq, Ordering::Release);
+            st.removal_count >= PENDING_REMOVAL_MAX_COUNT
+                || st.removal_bytes >= PENDING_REMOVAL_MAX_BYTES
+        };
+        super::encstats::inc(&super::encstats::c::res_remove);
+        if hit_cap && !self.try_commit_residency() {
+            self.residency_removal_cap_hit.store(true, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
+            let _ = self.try_commit_residency();
         }
-        drop(drained);
     }
 
     /// Attach the device-wide residency set to `q` without racing concurrent
     /// `addAllocation` / `removeAllocation` / `commit` mutations.
     pub fn attach_residency(&self, q: &ProtocolObject<dyn MTL4CommandQueue>) {
-        let _r = self.residency_state.read().unwrap();
-        q.addResidencySet(&self.residency);
+        {
+            let _r = self.residency_metal.read().unwrap();
+            q.addResidencySet(&self.residency);
+        }
+        self.drain_deferred_removal_cap();
+    }
+
+    /// Apply all staged residency mutations to `self.residency` and commit them
+    /// while holding `residency_metal.write()`. Returns the drained ops so the
+    /// caller drops retained allocations outside all locks.
+    fn flush_staged_with_write_guard(
+        &self,
+        committed_seq: &mut u64,
+        adds_only: bool,
+    ) -> Vec<StagedResidencyOp> {
+        let (ops, drained_add_seq, drained_op_seq) = {
+            let mut st = self.residency_staging.lock().unwrap();
+            if adds_only && st.add_seq <= *committed_seq {
+                return Vec::new();
+            }
+            if st.ops.is_empty() {
+                self.residency_removal_cap_hit.store(false, Ordering::Release);
+                return Vec::new();
+            }
+            let ops = std::mem::take(&mut st.ops);
+            let add_seq = st.add_seq;
+            let op_seq = st.op_seq;
+            st.removal_count = 0;
+            st.removal_bytes = 0;
+            self.residency_removal_cap_hit.store(false, Ordering::Release);
+            (ops, add_seq, op_seq)
+        };
+        for op in &ops {
+            match op {
+                StagedResidencyOp::Add(a) => self.residency.addAllocation(&**a),
+                StagedResidencyOp::Remove(a) => self.residency.removeAllocation(&**a),
+            }
+        }
+        self.residency.commit();
+        super::encstats::inc(&super::encstats::c::res_commit);
+        *committed_seq = drained_add_seq;
+        self.residency_committed_add_seq
+            .store(drained_add_seq, Ordering::Release);
+        self.residency_committed_op_seq
+            .store(drained_op_seq, Ordering::Release);
+        ops
+    }
+
+    /// Single non-blocking attempt to commit all staged residency ops.
+    /// Returns `false` if `residency_metal` is currently held by another thread.
+    fn try_commit_residency_once(&self) -> bool {
+        let drained = match self.residency_metal.try_write() {
+            Ok(mut committed_seq) => self.flush_staged_with_write_guard(&mut committed_seq, false),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(p)) => {
+                let mut committed_seq = p.into_inner();
+                self.flush_staged_with_write_guard(&mut committed_seq, false)
+            }
+        };
+        drop(drained);
+        true
+    }
+
+    /// Service any capped removal batch deferred while a reader or writer held
+    /// `residency_metal`. Must be called right after dropping a `residency_metal`
+    /// guard; paired with the `SeqCst` store+fence in `remove_resident` so capped
+    /// removals can never be stranded when the last lock holder exits.
+    #[inline]
+    fn drain_deferred_removal_cap(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        while self.residency_removal_cap_hit.load(Ordering::Acquire) {
+            if !self.try_commit_residency_once() {
+                break;
+            }
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Non-blocking commit of all staged residency ops. Returns `false` if
+    /// `residency_metal` is currently held by another thread (e.g. an in-flight
+    /// `CommitWorker` `preCommit`) so callers never block or enqueue a writer
+    /// behind active commit readers.
+    fn try_commit_residency(&self) -> bool {
+        if !self.try_commit_residency_once() {
+            return false;
+        }
+        self.drain_deferred_removal_cap();
+        true
     }
 
     /// Commit all pending residency additions and removals (called on explicit
     /// idle drains, reclamation barriers, and tests).
     #[inline]
     pub fn commit_residency(&self) {
-        if !self.residency_dirty_fast.load(Ordering::Acquire)
-            && !self.residency_removals_fast.load(Ordering::Acquire)
-        {
+        let need = self.residency_staged_op_seq.load(Ordering::Acquire);
+        if self.residency_committed_op_seq.load(Ordering::Acquire) >= need {
             return;
         }
         let drained = {
-            let mut st = self.residency_state.write().unwrap();
-            if st.add_dirty || !st.pending_removals.is_empty() {
-                self.residency.commit();
-                super::encstats::inc(&super::encstats::c::res_commit);
-                st.add_dirty = false;
-                st.pending_removal_bytes = 0;
-                self.residency_dirty_fast.store(false, Ordering::Release);
-                self.residency_removals_fast.store(false, Ordering::Release);
-                std::mem::take(&mut st.pending_removals)
-            } else {
-                self.residency_dirty_fast.store(false, Ordering::Release);
-                self.residency_removals_fast.store(false, Ordering::Release);
-                Vec::new()
-            }
+            let mut committed_seq = self.residency_metal.write().unwrap();
+            self.flush_staged_with_write_guard(&mut committed_seq, false)
         };
         drop(drained);
+        self.drain_deferred_removal_cap();
     }
 
     /// Commit pending residency additions (also piggybacking any queued removals)
     /// without forcing a full residency commit when only removals are pending.
     #[inline]
     fn commit_residency_adds(&self) {
-        if !self.residency_dirty_fast.load(Ordering::Acquire) {
+        if self.residency_staged_add_seq.load(Ordering::Acquire)
+            <= self.residency_committed_add_seq.load(Ordering::Acquire)
+        {
             return;
         }
         let drained = {
-            let mut st = self.residency_state.write().unwrap();
-            if st.add_dirty {
-                self.residency.commit();
-                super::encstats::inc(&super::encstats::c::res_commit);
-                st.add_dirty = false;
-                st.pending_removal_bytes = 0;
-                self.residency_dirty_fast.store(false, Ordering::Release);
-                self.residency_removals_fast.store(false, Ordering::Release);
-                std::mem::take(&mut st.pending_removals)
-            } else {
-                Vec::new()
-            }
+            let mut committed_seq = self.residency_metal.write().unwrap();
+            self.flush_staged_with_write_guard(&mut committed_seq, true)
         };
         drop(drained);
+        self.drain_deferred_removal_cap();
     }
 
-    /// Ensure all pending residency additions are committed, then execute `f`
-    /// while holding a shared read lock on the device residency set so no
+    /// Ensure all residency additions staged prior to this call are committed, then
+    /// execute `f` while holding a shared read lock on `residency_metal` so no
     /// concurrent `addAllocation` / `removeAllocation` / `commit` can mutate
     /// `self.residency` while Metal's `MTL4CommandQueue::commit:count:` reads it.
     ///
+    /// Concurrent `add_resident` / `remove_resident` calls stage into
+    /// `residency_staging` without contending on `residency_metal`, so they neither
+    /// stall behind `CommitWorker`'s `preCommit` nor queue writers that would block
+    /// concurrent submit readers. Capturing `need` once also ensures unrelated later
+    /// additions cannot starve or livelock an in-progress submit.
+    ///
     /// Removal-only updates do not trigger a residency commit here: removed
-    /// allocations stay strongly retained in `pending_removals` until the next
-    /// add-driven commit, removal cap, or explicit [`Self::commit_residency`].
+    /// allocations stay strongly retained in `residency_staging` until the next
+    /// add-driven commit, uncontended removal-cap drain, or explicit [`Self::commit_residency`].
     #[inline]
     pub fn with_committed_residency<R>(&self, f: impl FnOnce() -> R) -> R {
-        loop {
-            if self.residency_dirty_fast.load(Ordering::Acquire) {
+        let need = self.residency_staged_add_seq.load(Ordering::Acquire);
+        let out = loop {
+            if self.residency_committed_add_seq.load(Ordering::Acquire) < need {
                 self.commit_residency_adds();
             }
-            let r = self.residency_state.read().unwrap();
-            if !r.add_dirty {
-                return f();
+            let committed_seq = self.residency_metal.read().unwrap();
+            if *committed_seq >= need {
+                let out = f();
+                drop(committed_seq);
+                break out;
             }
-            drop(r);
+            drop(committed_seq);
             self.commit_residency_adds();
-        }
+        };
+        self.drain_deferred_removal_cap();
+        out
     }
 }
 
@@ -699,22 +813,26 @@ mod tests {
         let alloc = ProtocolObject::from_ref(&*b);
         dev.add_resident(alloc);
         dev.commit_residency();
+        assert!(dev.residency.containsAllocation(alloc));
         dev.remove_resident(alloc);
         drop(b);
         {
-            let st = dev.residency_state.read().unwrap();
-            assert!(!st.add_dirty, "removal alone must not mark add_dirty");
-            assert!(!dev.residency_dirty_fast.load(Ordering::Acquire));
-            assert!(dev.residency_removals_fast.load(Ordering::Acquire));
-            assert_eq!(st.pending_removals.len(), 1);
-            assert!(st.pending_removal_bytes >= 4096);
+            let st = dev.residency_staging.lock().unwrap();
+            let committed_seq = dev.residency_committed_add_seq.load(Ordering::Acquire);
+            assert_eq!(st.add_seq, committed_seq, "removal alone must not advance add_seq");
+            assert!(
+                dev.residency_staged_op_seq.load(Ordering::Acquire)
+                    > dev.residency_committed_op_seq.load(Ordering::Acquire)
+            );
+            assert_eq!(st.removal_count, 1);
+            assert!(st.removal_bytes >= 4096);
         }
         // `with_committed_residency` must skip committing on removal-only updates while
         // keeping the removed allocation retained until an explicit commit or cap.
         let commits_before = super::super::encstats::c::res_commit.load(Ordering::Relaxed);
         dev.with_committed_residency(|| {
-            let st = dev.residency_state.read().unwrap();
-            assert_eq!(st.pending_removals.len(), 1);
+            let st = dev.residency_staging.lock().unwrap();
+            assert_eq!(st.removal_count, 1);
         });
         assert_eq!(
             super::super::encstats::c::res_commit.load(Ordering::Relaxed),
@@ -723,11 +841,12 @@ mod tests {
         );
         dev.commit_residency();
         {
-            let st = dev.residency_state.read().unwrap();
-            assert!(!st.add_dirty);
-            assert!(!dev.residency_removals_fast.load(Ordering::Acquire));
-            assert!(st.pending_removals.is_empty());
-            assert_eq!(st.pending_removal_bytes, 0);
+            let st = dev.residency_staging.lock().unwrap();
+            assert_eq!(st.add_seq, dev.residency_committed_add_seq.load(Ordering::Acquire));
+            assert_eq!(st.op_seq, dev.residency_committed_op_seq.load(Ordering::Acquire));
+            assert_eq!(st.removal_count, 0);
+            assert_eq!(st.removal_bytes, 0);
+            assert!(st.ops.is_empty());
         }
 
         // Removing PENDING_REMOVAL_MAX_COUNT allocations eagerly commits and drains so
@@ -742,12 +861,183 @@ mod tests {
             dev.remove_resident(a);
         }
         {
-            let st = dev.residency_state.read().unwrap();
-            assert!(!st.add_dirty);
-            assert!(!dev.residency_dirty_fast.load(Ordering::Acquire));
-            assert!(!dev.residency_removals_fast.load(Ordering::Acquire));
-            assert!(st.pending_removals.is_empty());
-            assert_eq!(st.pending_removal_bytes, 0);
+            let st = dev.residency_staging.lock().unwrap();
+            assert_eq!(st.add_seq, dev.residency_committed_add_seq.load(Ordering::Acquire));
+            assert_eq!(st.op_seq, dev.residency_committed_op_seq.load(Ordering::Acquire));
+            assert_eq!(st.removal_count, 0);
+            assert_eq!(st.removal_bytes, 0);
+            assert!(st.ops.is_empty());
         }
+    }
+
+    #[test]
+    fn residency_staging_never_blocks_behind_inflight_commit_or_convoys_readers() {
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        let Some(dev) = device() else {
+            return;
+        };
+        dev.commit_residency();
+
+        let in_commit = Arc::new(Barrier::new(2));
+        let release_commit = Arc::new(Barrier::new(2));
+        let in_commit_bg = in_commit.clone();
+        let release_commit_bg = release_commit.clone();
+
+        // Thread 1 holds `with_committed_residency` open (modeling CommitWorker's
+        // 2-3 ms ANE/MPSGraph `preCommit`).
+        let commit_worker = std::thread::spawn(move || {
+            dev.with_committed_residency(|| {
+                in_commit_bg.wait();
+                release_commit_bg.wait();
+            });
+        });
+
+        in_commit.wait();
+
+        // 1. Concurrent `with_committed_residency` with no new adds proceeds immediately.
+        let t0 = Instant::now();
+        let ran = dev.with_committed_residency(|| 42u32);
+        assert_eq!(ran, 42);
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "concurrent reader must not block behind in-flight commit"
+        );
+
+        // 2. Concurrent `add_resident` and `remove_resident` (even exceeding the removal
+        //    cap!) must complete immediately without waiting for `commit_worker` and
+        //    without enqueuing a writer that would convoy readers.
+        let t1 = Instant::now();
+        let kept = dev
+            .dev
+            .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let kept_alloc = ProtocolObject::from_ref(&*kept);
+        dev.add_resident(kept_alloc);
+        for _ in 0..PENDING_REMOVAL_MAX_COUNT {
+            let tmp = dev
+                .dev
+                .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+            let a = ProtocolObject::from_ref(&*tmp);
+            dev.add_resident(a);
+            dev.remove_resident(a);
+        }
+        assert!(
+            t1.elapsed() < Duration::from_millis(200),
+            "add_resident/remove_resident must never stall behind in-flight preCommit"
+        );
+        assert!(
+            dev.residency_removal_cap_hit.load(Ordering::Acquire),
+            "removal cap hit while commit is in flight must flag deferred drain"
+        );
+
+        // 3. Releasing `commit_worker` automatically triggers the deferred cap drain.
+        release_commit.wait();
+        commit_worker.join().unwrap();
+
+        {
+            let st = dev.residency_staging.lock().unwrap();
+            assert!(st.ops.is_empty(), "deferred cap drain should flush on commit exit");
+            assert_eq!(st.removal_count, 0);
+            assert!(!dev.residency_removal_cap_hit.load(Ordering::Acquire));
+        }
+        assert!(
+            dev.residency.containsAllocation(kept_alloc),
+            "staged add must be committed in MTLResidencySet"
+        );
+
+        // Clean up `kept`.
+        dev.remove_resident(kept_alloc);
+        dev.commit_residency();
+        assert!(!dev.residency.containsAllocation(kept_alloc));
+    }
+
+    #[test]
+    fn residency_fifo_order_preserves_remove_then_readd_and_add_then_remove() {
+        let Some(dev) = device() else {
+            return;
+        };
+        dev.commit_residency();
+
+        let b1 = dev
+            .dev
+            .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let a1 = ProtocolObject::from_ref(&*b1);
+        dev.add_resident(a1);
+        dev.commit_residency();
+        assert!(dev.residency.containsAllocation(a1));
+
+        // Remove then re-add in the same uncommitted batch must leave `a1` resident.
+        dev.remove_resident(a1);
+        dev.add_resident(a1);
+        dev.with_committed_residency(|| {
+            assert!(
+                dev.residency.containsAllocation(a1),
+                "remove followed by add in one batch must leave allocation resident"
+            );
+        });
+
+        // Add then remove in the same uncommitted batch must leave `b2` non-resident.
+        let b2 = dev
+            .dev
+            .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        let a2 = ProtocolObject::from_ref(&*b2);
+        dev.add_resident(a2);
+        dev.remove_resident(a2);
+        dev.commit_residency();
+        assert!(!dev.residency.containsAllocation(a2));
+
+        // Clean up `a1`.
+        dev.remove_resident(a1);
+        dev.commit_residency();
+        assert!(!dev.residency.containsAllocation(a1));
+    }
+
+    #[test]
+    fn residency_writer_exit_drains_concurrent_capped_removals() {
+        use std::time::{Duration, Instant};
+
+        let Some(dev) = device() else {
+            return;
+        };
+        dev.commit_residency();
+
+        // Model an active residency writer (e.g. inside `MTLResidencySet::commit()`)
+        // holding `residency_metal.write()` while a background reaper reaches the
+        // removal cap.
+        let writer = dev.residency_metal.write().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..PENDING_REMOVAL_MAX_COUNT {
+            let tmp = dev
+                .dev
+                .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+            let a = ProtocolObject::from_ref(&*tmp);
+            dev.add_resident(a);
+            dev.remove_resident(a);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "reaper reaching removal cap must not block on an active residency writer"
+        );
+        assert!(
+            dev.residency_removal_cap_hit.load(Ordering::Acquire),
+            "capped removals staged during an active writer must set deferred drain flag"
+        );
+        // Exiting the writer invokes `drain_deferred_removal_cap()` (as `commit_residency`,
+        // `commit_residency_adds`, and `try_commit_residency` all do on exit).
+        drop(writer);
+        dev.drain_deferred_removal_cap();
+
+        let st = dev.residency_staging.lock().unwrap();
+        assert!(st.ops.is_empty(), "writer exit must drain deferred capped removals");
+        assert_eq!(st.removal_count, 0);
+        assert_eq!(st.removal_bytes, 0);
+        assert!(!dev.residency_removal_cap_hit.load(Ordering::Acquire));
+        assert_eq!(st.op_seq, dev.residency_committed_op_seq.load(Ordering::Acquire));
     }
 }

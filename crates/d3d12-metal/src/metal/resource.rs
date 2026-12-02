@@ -931,6 +931,12 @@ pub struct Resource {
     placed_alias: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Allocated GPU bytes for committed resources (`0` for placed resources, which are tracked by `Heap`).
     committed_bytes: u64,
+    /// True when this resource's own `MTLAllocation` was explicitly added to
+    /// `Device::residency` and must be removed on `Drop`. Always true for committed
+    /// resources and for placed render-target/depth-stencil textures; false for
+    /// placed buffers and placed non-attachment textures whose residency is covered
+    /// by their already-resident parent `MTLHeap` (`placed_in`).
+    explicit_resident: bool,
     /// Heap of a placed resource (kept alive by the resource, as in D3D12;
     /// residency is the heap's).
     pub placed_in: Option<std::sync::Arc<super::heap::Heap>>,
@@ -1152,6 +1158,25 @@ fn note_rt_uav(desc: &ResourceDesc, t: &MtlTexture, label: &str, placed: bool) {
     }
 }
 
+/// True when a heap-placed texture must also be registered explicitly in
+/// `Device::residency` in addition to its already-resident parent `MTLHeap`.
+///
+/// Metal 4 makes all sub-allocated resources inside a resident `MTLHeap` resident
+/// for shader reads/writes and blit/copy commands, and `Resource::placed_in` holds
+/// an `Arc<Heap>` keeping the parent heap alive and resident for the resource's
+/// entire lifetime. However, Metal 4's attachment residency validation can reject
+/// placed render-pass attachment textures (`MTLTextureUsage::RenderTarget`, i.e.,
+/// `ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL` or `extra_usage` containing
+/// `RenderTarget`) when only the parent heap is registered.
+#[inline]
+pub(crate) fn placed_texture_needs_explicit_residency(
+    desc: &ResourceDesc,
+    extra_usage: MTLTextureUsage,
+) -> bool {
+    (desc.Flags & (resource_flags::ALLOW_RENDER_TARGET | resource_flags::ALLOW_DEPTH_STENCIL)) != 0
+        || extra_usage.contains(MTLTextureUsage::RenderTarget)
+}
+
 impl Resource {
     /// `CreateCommittedResource` with default Metal texture usage flags.
     pub fn new_committed_default(desc: &ResourceDesc, heap: &HeapProperties, label: &str) -> Result<Resource, CreateError> {
@@ -1237,6 +1262,7 @@ impl Resource {
             placed_span: (0, 0),
             placed_alias: None,
             committed_bytes,
+            explicit_resident: true,
             placed_in: None,
         };
         r.set_label(label);
@@ -1351,6 +1377,8 @@ impl Resource {
             tr.live.push((uid, lo, hi, flag.clone()));
             (uid, flag)
         };
+        let explicit_resident = matches!(backing, Backing::Texture(_))
+            && placed_texture_needs_explicit_residency(&norm_desc, extra_usage);
         let r = Resource {
             desc: norm_desc,
             heap: hp,
@@ -1373,14 +1401,17 @@ impl Resource {
             placed_span: (lo, hi),
             placed_alias: Some(placed_alias),
             committed_bytes: 0,
+            explicit_resident,
             placed_in: Some(heap.clone()),
         };
         r.set_label(label);
-        // Explicitly register placed textures in the device residency set as well as
-        // their parent `MTLHeap`: Metal 4's attachment residency validation can reject
-        // placed attachment textures when only the heap is registered, while Metal
-        // deduplicates the underlying heap memory (`allocatedSize` does not double-count).
-        if matches!(r.backing, Backing::Texture(_)) {
+        // Explicitly register only placed attachment textures (`RenderTarget` /
+        // `DepthStencil`) in the device residency set in addition to their parent
+        // `MTLHeap`: Metal 4's attachment residency validation can reject placed
+        // attachment textures when only the heap is registered, while placed
+        // non-attachment SRV/UAV textures and buffers inherit residency from the
+        // already-resident parent `MTLHeap` retained in `r.placed_in`.
+        if r.explicit_resident {
             d.add_resident(r.allocation());
         }
         Ok(r)
@@ -1995,7 +2026,7 @@ impl Drop for Resource {
                     tr.retired.retain(|&(_, _, ep)| ep.saturating_add(4) >= cur_epoch);
                 }
             }
-            if matches!(self.backing, Backing::Texture(_)) {
+            if self.explicit_resident {
                 if let Some(d) = super::device() {
                     d.remove_resident(self.allocation());
                 }
@@ -2008,8 +2039,10 @@ impl Drop for Resource {
                 Backing::Texture(_) => super::device::note_ctex_free(self.committed_bytes),
             }
         }
-        if let Some(d) = super::device() {
-            d.remove_resident(self.allocation());
+        if self.explicit_resident {
+            if let Some(d) = super::device() {
+                d.remove_resident(self.allocation());
+            }
         }
     }
 }
@@ -2326,5 +2359,583 @@ mod tests {
             Some(701),
             "TexIdCache must remain hot across buffer allocations"
         );
+    }
+
+    #[test]
+    fn placed_texture_residency_policy_and_heap_lifetime() {
+        use crate::metal::heap::Heap;
+        use crate::types::{dim, heap_type, resource_flags, HeapDesc, HeapProperties, ResourceDesc};
+        use std::sync::Arc;
+
+        let Some(dev) = crate::metal::device() else {
+            return;
+        };
+        dev.commit_residency();
+
+        let make_heap = |label: &str| {
+            Arc::new(
+                Heap::new(
+                    &HeapDesc {
+                        SizeInBytes: 4 << 20,
+                        Properties: HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+                        Alignment: DEFAULT_ALIGNMENT,
+                        Flags: 0,
+                    },
+                    label,
+                )
+                .unwrap(),
+            )
+        };
+        let tex_desc = |flags: u32| ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 2,
+            Format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            SampleCount: 1,
+            Flags: flags,
+            ..Default::default()
+        };
+
+        let heap = make_heap("res-policy-heap");
+        let heap_alloc = ProtocolObject::from_ref(&*heap.heap).retain();
+        dev.commit_residency();
+        assert!(
+            dev.residency.containsAllocation(&*heap_alloc),
+            "parent MTLHeap must be registered in Device::residency"
+        );
+
+        // 1. Placed non-attachment SRV texture (`Flags == 0`) skips explicit residency add.
+        let adds_before = super::super::encstats::c::res_add.load(Ordering::Relaxed);
+        let placed_srv = Resource::new_placed_default(&heap, 0, &tex_desc(0), "placed-srv").unwrap();
+        assert!(!placed_srv.explicit_resident);
+        dev.commit_residency();
+        assert_eq!(
+            super::super::encstats::c::res_add.load(Ordering::Relaxed),
+            adds_before,
+            "placed SRV-only texture must not increment res_add"
+        );
+        assert!(
+            !dev.residency.containsAllocation(placed_srv.allocation()),
+            "placed SRV-only texture must not bloat Device::residency"
+        );
+
+        // 2. Placed UAV-only texture (`ALLOW_UNORDERED_ACCESS`) also skips explicit residency add.
+        let placed_uav = Resource::new_placed_default(
+            &heap,
+            256 << 10,
+            &tex_desc(resource_flags::ALLOW_UNORDERED_ACCESS),
+            "placed-uav",
+        )
+        .unwrap();
+        assert!(!placed_uav.explicit_resident);
+        dev.commit_residency();
+        assert!(!dev.residency.containsAllocation(placed_uav.allocation()));
+
+        // 3. Placed RT, placed DSV, and extra_usage=RenderTarget textures MUST be explicitly resident.
+        let placed_rt = Resource::new_placed_default(
+            &heap,
+            512 << 10,
+            &tex_desc(resource_flags::ALLOW_RENDER_TARGET),
+            "placed-rt",
+        )
+        .unwrap();
+        let placed_dsv = Resource::new_placed_default(
+            &heap,
+            1024 << 10,
+            &ResourceDesc {
+                Format: 40, // DXGI_FORMAT_D32_FLOAT
+                ..tex_desc(resource_flags::ALLOW_DEPTH_STENCIL)
+            },
+            "placed-dsv",
+        )
+        .unwrap();
+        let placed_extra_rt = Resource::new_placed(
+            &heap,
+            1536 << 10,
+            &tex_desc(0),
+            MTLTextureUsage::RenderTarget,
+            "placed-extra-rt",
+        )
+        .unwrap();
+        assert!(placed_rt.explicit_resident);
+        assert!(placed_dsv.explicit_resident);
+        assert!(placed_extra_rt.explicit_resident);
+        dev.commit_residency();
+        assert!(dev.residency.containsAllocation(placed_rt.allocation()));
+        assert!(dev.residency.containsAllocation(placed_dsv.allocation()));
+        assert!(dev.residency.containsAllocation(placed_extra_rt.allocation()));
+
+        let rt_alloc = placed_rt.allocation().retain();
+        let dsv_alloc = placed_dsv.allocation().retain();
+        let extra_alloc = placed_extra_rt.allocation().retain();
+        drop(placed_rt);
+        drop(placed_dsv);
+        drop(placed_extra_rt);
+        drop(placed_uav);
+        dev.commit_residency();
+        assert!(!dev.residency.containsAllocation(&*rt_alloc));
+        assert!(!dev.residency.containsAllocation(&*dsv_alloc));
+        assert!(!dev.residency.containsAllocation(&*extra_alloc));
+
+        // 4. Heap lifetime invariant: dropping the caller's `Arc<Heap>` while `placed_srv`
+        //    is still alive MUST keep the parent `MTLHeap` alive and resident until `placed_srv` drops.
+        drop(heap);
+        dev.commit_residency();
+        assert!(
+            dev.residency.containsAllocation(&*heap_alloc),
+            "parent MTLHeap must remain resident while placed SRV texture is alive"
+        );
+        drop(placed_srv);
+        dev.commit_residency();
+        assert!(
+            !dev.residency.containsAllocation(&*heap_alloc),
+            "parent MTLHeap must be removed from residency once last placed resource drops"
+        );
+    }
+
+    #[test]
+    fn gpu_placed_non_attachment_textures_work_via_parent_heap_residency() {
+        use crate::layout::PlacedFootprint;
+        use crate::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc, TargetView};
+        use crate::metal::heap::Heap;
+        use crate::metal::queue::{ListType, Queue};
+        use crate::types::{dim, heap_type, resource_flags, HeapDesc, HeapProperties, ResourceDesc};
+        use std::sync::Arc;
+
+        let Some(dev) = crate::metal::device() else {
+            return;
+        };
+        let q = Queue::new(ListType::Direct, "placed-residency-gpu").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+
+        let make_heap = |label: &str| {
+            Arc::new(
+                Heap::new(
+                    &HeapDesc {
+                        SizeInBytes: 4 << 20,
+                        Properties: HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+                        Alignment: DEFAULT_ALIGNMENT,
+                        Flags: 0,
+                    },
+                    label,
+                )
+                .unwrap(),
+            )
+        };
+
+        let heap_a = make_heap("placed-gpu-a");
+        let heap_b = make_heap("placed-gpu-b");
+        let tex_desc = |flags: u32, samples: u32| ResourceDesc {
+            Dimension: dim::TEXTURE2D,
+            Width: 16,
+            Height: 16,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: 28, // DXGI_FORMAT_R8G8B8A8_UNORM
+            SampleCount: samples,
+            Flags: flags,
+            ..Default::default()
+        };
+
+        // Placed SRV-only textures (`Flags == 0`, NOT explicitly in `Device::residency`),
+        // plus a placed UAV-only texture (`ALLOW_UNORDERED_ACCESS`, NOT explicitly in residency),
+        // plus a placed MSAA RT resolved into a placed `Flags == 0` texture.
+        let src_srv = Resource::new_placed_default(&heap_a, 0, &tex_desc(0, 1), "placed-src-srv").unwrap();
+        let mid_srv = Resource::new_placed_default(&heap_b, 0, &tex_desc(0, 1), "placed-mid-srv").unwrap();
+        let dst_uav = Resource::new_placed_default(
+            &heap_a,
+            256 << 10,
+            &tex_desc(resource_flags::ALLOW_UNORDERED_ACCESS, 1),
+            "placed-dst-uav",
+        )
+        .unwrap();
+        let msaa_rt = Resource::new_placed_default(
+            &heap_a,
+            512 << 10,
+            &ResourceDesc {
+                Alignment: SMALL_MSAA_ALIGNMENT,
+                ..tex_desc(resource_flags::ALLOW_RENDER_TARGET, 4)
+            },
+            "placed-msaa-rt",
+        )
+        .unwrap();
+        let resolve_dst = Resource::new_placed_default(&heap_b, 256 << 10, &tex_desc(0, 1), "placed-resolve-dst").unwrap();
+
+        assert!(!src_srv.explicit_resident);
+        assert!(!mid_srv.explicit_resident);
+        assert!(!dst_uav.explicit_resident);
+        assert!(msaa_rt.explicit_resident);
+        assert!(!resolve_dst.explicit_resident);
+
+        // Drop external `heap_b` handle immediately: `mid_srv` and `resolve_dst` must
+        // keep `heap_b` alive and resident via `placed_in`.
+        drop(heap_b);
+
+        // Upload buffer (row_pitch = 256 bytes, 16 rows) and readback buffers.
+        let buf_desc = ResourceDesc {
+            Dimension: dim::BUFFER,
+            Width: 256 * 16,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleCount: 1,
+            Layout: 1,
+            ..Default::default()
+        };
+        let upload = Resource::new_committed_default(
+            &buf_desc,
+            &HeapProperties { Type: heap_type::UPLOAD, ..Default::default() },
+            "placed-upload",
+        )
+        .unwrap();
+        let readback_cs = Resource::new_committed_default(
+            &buf_desc,
+            &HeapProperties { Type: heap_type::READBACK, ..Default::default() },
+            "placed-rb-cs",
+        )
+        .unwrap();
+        let readback_resolve = Resource::new_committed_default(
+            &buf_desc,
+            &HeapProperties { Type: heap_type::READBACK, ..Default::default() },
+            "placed-rb-resolve",
+        )
+        .unwrap();
+        unsafe {
+            let p = upload.cpu_ptr().unwrap();
+            for y in 0..16usize {
+                for x in 0..16usize {
+                    let off = y * 256 + x * 4;
+                    *p.add(off) = (x as u8).wrapping_mul(10);
+                    *p.add(off + 1) = (y as u8).wrapping_mul(12);
+                    *p.add(off + 2) = 0x55;
+                    *p.add(off + 3) = 0xFF;
+                }
+            }
+        }
+
+        let fp = PlacedFootprint {
+            offset: 0,
+            format: 28,
+            width: 16,
+            height: 16,
+            depth: 1,
+            row_pitch: 256,
+            _pad: 0,
+        };
+
+        // Step 1: upload -> placed `src_srv` -> placed `mid_srv` (on externally-dropped `heap_b`),
+        // plus clear placed MSAA RT and resolve into placed `Flags == 0` `resolve_dst` -> readback.
+        list.begin(&alloc).unwrap();
+        list.copy_texture_region(
+            CopyLoc::Subresource(&src_srv, 0),
+            [0, 0, 0],
+            CopyLoc::Footprint(&upload, fp),
+            None,
+        )
+        .unwrap();
+        list.copy_resource(&mid_srv, &src_srv).unwrap();
+        let msaa_rtv = TargetView::rtv(&msaa_rt, None).unwrap();
+        unsafe {
+            list.clear_rtv(&msaa_rtv, [0.25, 0.5, 0.75, 1.0], &[]).unwrap();
+        }
+        list.resolve_subresource(&resolve_dst, 0, &msaa_rt, 0, 28).unwrap();
+        list.copy_texture_region(
+            CopyLoc::Footprint(&readback_resolve, fp),
+            [0, 0, 0],
+            CopyLoc::Subresource(&resolve_dst, 0),
+            None,
+        )
+        .unwrap();
+        list.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut list]);
+        q.wait_idle();
+
+        // Step 2: bindless compute shader sampling `mid_srv` (via a non-identity sRGB view
+        // AND base `gpuResourceID`) and writing into placed UAV-only `dst_uav`.
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct BindArgs {
+    texture2d<float, access::read> src_base;
+    texture2d<float, access::read> src_view;
+    texture2d<float, access::write> dst_uav;
+};
+kernel void copy_placed_srv_to_uav(
+    constant BindArgs& args [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]])
+{
+    if (gid.x >= 16u || gid.y >= 16u) return;
+    float4 a = args.src_base.read(gid);
+    float4 b = args.src_view.read(gid);
+    // Use both base texture and view, preserving exact RGBA8 round-trip in R/G/B/A.
+    float4 out = float4(a.r, a.g, (b.b > 0.0f ? 1.0f : 0.0f), a.a);
+    args.dst_uav.write(out, gid);
+}
+"#;
+        let lib = super::super::pipeline::library_from_source("placed_srv_uav_test", msl).unwrap();
+        let pso = super::super::pipeline::compute_pipeline_from_function(&lib, "copy_placed_srv_to_uav").unwrap();
+        let src_view = mid_srv
+            .texture_view(MTLPixelFormat::RGBA8Unorm_sRGB, MTLTextureType::Type2D, (0, 1), (0, 1))
+            .unwrap();
+        let args_buf = dev
+            .dev
+            .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
+            .unwrap();
+        dev.add_resident(ProtocolObject::from_ref(&*args_buf));
+        unsafe {
+            let p = args_buf.contents().as_ptr() as *mut u64;
+            *p.add(0) = mtl_tex_id(mid_srv.texture().unwrap());
+            *p.add(1) = mtl_tex_id(&src_view);
+            *p.add(2) = mtl_tex_id(dst_uav.texture().unwrap());
+        }
+
+        let atd = MTL4ArgumentTableDescriptor::new();
+        atd.setMaxBufferBindCount(1);
+        let at = dev.dev.newArgumentTableWithDescriptor_error(&atd).unwrap();
+        let cb_alloc = dev.dev.newCommandAllocator().unwrap();
+        let cb = dev.dev.newCommandBuffer().unwrap();
+        cb.beginCommandBufferWithAllocator(&cb_alloc);
+        let enc = cb.computeCommandEncoder().unwrap();
+        unsafe {
+            enc.setComputePipelineState(&pso);
+            at.setAddress_atIndex(args_buf.gpuAddress(), 0);
+            enc.setArgumentTable(Some(&at));
+            enc.dispatchThreads_threadsPerThreadgroup(
+                MTLSize { width: 16, height: 16, depth: 1 },
+                MTLSize { width: 8, height: 8, depth: 1 },
+            );
+        }
+        enc.endEncoding();
+        cb.endCommandBuffer();
+
+        dev.with_committed_residency(|| {
+            let mut ptr = std::ptr::NonNull::from(&*cb);
+            unsafe {
+                q.q.commit_count(std::ptr::NonNull::from(&mut ptr), 1);
+            }
+        });
+        q.wait_idle();
+
+        // Read back `dst_uav` via `CommandList`.
+        alloc.reset();
+        list.begin(&alloc).unwrap();
+        list.copy_texture_region(
+            CopyLoc::Footprint(&readback_cs, fp),
+            [0, 0, 0],
+            CopyLoc::Subresource(&dst_uav, 0),
+            None,
+        )
+        .unwrap();
+        list.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut list]);
+        q.wait_idle();
+
+        dev.remove_resident(ProtocolObject::from_ref(&*args_buf));
+        dev.commit_residency();
+
+        // Verify compute shader readback from placed SRV + view -> placed UAV.
+        unsafe {
+            let p = readback_cs.cpu_ptr().unwrap();
+            for y in 0..16usize {
+                for x in 0..16usize {
+                    let off = y * 256 + x * 4;
+                    let r = *p.add(off);
+                    let g = *p.add(off + 1);
+                    let b = *p.add(off + 2);
+                    let a = *p.add(off + 3);
+                    assert_eq!(r, (x as u8).wrapping_mul(10), "cs R mismatch at ({x},{y})");
+                    assert_eq!(g, (y as u8).wrapping_mul(12), "cs G mismatch at ({x},{y})");
+                    assert_eq!(b, 0xFF, "cs B mismatch (view read) at ({x},{y})");
+                    assert_eq!(a, 0xFF, "cs A mismatch at ({x},{y})");
+                }
+            }
+        }
+
+        // Verify MSAA resolve into placed `Flags == 0` non-RT destination texture.
+        unsafe {
+            let p = readback_resolve.cpu_ptr().unwrap();
+            let r = *p.add(0);
+            let g = *p.add(1);
+            let b = *p.add(2);
+            let a = *p.add(3);
+            assert!((r as i32 - 64).abs() <= 2, "resolve R={r}");
+            assert!((g as i32 - 128).abs() <= 2, "resolve G={g}");
+            assert!((b as i32 - 191).abs() <= 2, "resolve B={b}");
+            assert_eq!(a, 255, "resolve A={a}");
+        }
+    }
+
+    #[test]
+    fn gpu_placed_uav_and_srv_textures_work_with_metalfx_temporal() {
+        use crate::layout::PlacedFootprint;
+        use crate::metal::cmdlist::{CommandAllocator, CommandList, CopyLoc, TargetView};
+        use crate::metal::heap::Heap;
+        use crate::metal::metalfx::TemporalUpscaleParams;
+        use crate::metal::queue::{ListType, Queue};
+        use crate::types::{dim, heap_type, resource_flags, HeapDesc, HeapProperties, ResourceDesc};
+        use std::sync::Arc;
+
+        if crate::metal::device().is_none() || !super::super::metalfx::is_temporal_available() {
+            return;
+        }
+        let q = Queue::new(ListType::Direct, "placed-mfx-gpu").unwrap();
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l = CommandList::new(ListType::Direct).unwrap();
+
+        let heap = Arc::new(
+            Heap::new(
+                &HeapDesc {
+                    SizeInBytes: 16 << 20,
+                    Properties: HeapProperties { Type: heap_type::DEFAULT, ..Default::default() },
+                    Alignment: DEFAULT_ALIGNMENT,
+                    Flags: 0,
+                },
+                "placed-mfx-heap",
+            )
+            .unwrap(),
+        );
+        let mk_placed = |off: u64, w: u64, h: u32, fmt: u32, flags: u32, name: &str| {
+            Resource::new_placed_default(
+                &heap,
+                off,
+                &ResourceDesc {
+                    Dimension: dim::TEXTURE2D,
+                    Width: w,
+                    Height: h,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: fmt,
+                    SampleCount: 1,
+                    Flags: flags,
+                    ..Default::default()
+                },
+                name,
+            )
+            .unwrap()
+        };
+        // DXGI formats: RGBA16_FLOAT=10, D32_FLOAT=40, RG16_FLOAT=34, R8_UNORM=61.
+        let color = mk_placed(0, 64, 64, 10, resource_flags::ALLOW_RENDER_TARGET, "mfx-p-color");
+        let depth = mk_placed(1 << 20, 64, 64, 40, resource_flags::ALLOW_DEPTH_STENCIL, "mfx-p-depth");
+        let motion = mk_placed(2 << 20, 64, 64, 34, resource_flags::ALLOW_RENDER_TARGET, "mfx-p-motion");
+        // Non-attachment placed SRV-only reactive mask (`Flags == 0`) & UAV-only output (`ALLOW_UNORDERED_ACCESS`):
+        let reactive_srv = mk_placed(3 << 20, 64, 64, 61, 0, "mfx-p-reactive-srv");
+        let out_uav = mk_placed(4 << 20, 128, 128, 10, resource_flags::ALLOW_UNORDERED_ACCESS, "mfx-p-out-uav");
+        assert!(color.explicit_resident);
+        assert!(depth.explicit_resident);
+        assert!(motion.explicit_resident);
+        assert!(!reactive_srv.explicit_resident);
+        assert!(!out_uav.explicit_resident);
+
+        let rb = Resource::new_committed_default(
+            &ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 1024 * 128,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            },
+            &HeapProperties { Type: heap_type::READBACK, ..Default::default() },
+            "mfx-p-rb",
+        )
+        .unwrap();
+        let up_react = Resource::new_committed_default(
+            &ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 256 * 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            },
+            &HeapProperties { Type: heap_type::UPLOAD, ..Default::default() },
+            "mfx-p-up-react",
+        )
+        .unwrap();
+        unsafe {
+            std::ptr::write_bytes(up_react.cpu_ptr().unwrap(), 0, 256 * 64);
+        }
+
+        let rtv_color = TargetView::rtv(&color, None).unwrap();
+        let dsv_depth = TargetView::dsv(&depth, None).unwrap();
+        let rtv_motion = TargetView::rtv(&motion, None).unwrap();
+
+        l.begin(&alloc).unwrap();
+        unsafe {
+            l.clear_rtv(&rtv_color, [0.5, 1.0, 0.25, 1.0], &[]).unwrap();
+            l.clear_dsv(&dsv_depth, true, 0.5, false, 0, &[]).unwrap();
+            l.clear_rtv(&rtv_motion, [0.0, 0.0, 0.0, 0.0], &[]).unwrap();
+        }
+        l.copy_texture_region(
+            CopyLoc::Subresource(&reactive_srv, 0),
+            [0, 0, 0],
+            CopyLoc::Footprint(
+                &up_react,
+                PlacedFootprint {
+                    offset: 0,
+                    format: 61,
+                    width: 64,
+                    height: 64,
+                    depth: 1,
+                    row_pitch: 256,
+                    _pad: 0,
+                },
+            ),
+            None,
+        )
+        .unwrap();
+        let mut params = TemporalUpscaleParams::new(&out_uav, &color, &depth, &motion, [64, 64], [128, 128]);
+        params.reset = true;
+        params.depth_reversed = true;
+        params.reactive_mask = Some(&reactive_srv);
+        let _ = l.upscale_temporal_with_backend(&params).unwrap();
+        l.copy_texture_region(
+            CopyLoc::Footprint(
+                &rb,
+                PlacedFootprint {
+                    offset: 0,
+                    format: 10,
+                    width: 128,
+                    height: 128,
+                    depth: 1,
+                    row_pitch: 1024,
+                    _pad: 0,
+                },
+            ),
+            [0, 0, 0],
+            CopyLoc::Subresource(&out_uav, 0),
+            None,
+        )
+        .unwrap();
+        l.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut l]);
+        q.wait_idle();
+
+        let f16_to_f32 = |bits: u16| -> f32 {
+            let s = ((bits >> 15) as u32) << 31;
+            let e = ((bits >> 10) & 0x1f) as u32;
+            let m = (bits & 0x3ff) as u32;
+            if e == 0 {
+                f32::from_bits(s)
+            } else if e == 31 {
+                f32::from_bits(s | 0x7f80_0000 | (m << 13))
+            } else {
+                f32::from_bits(s | ((e + 112) << 23) | (m << 13))
+            }
+        };
+        let px = unsafe { std::slice::from_raw_parts(rb.cpu_ptr().unwrap() as *const u16, 128 * 512) };
+        let base = (64 * 128 + 64) * 4;
+        let r = f16_to_f32(px[base]);
+        let g = f16_to_f32(px[base + 1]);
+        let b = f16_to_f32(px[base + 2]);
+        assert!(r.is_finite() && g.is_finite() && b.is_finite(), "non-finite MetalFX output ({r},{g},{b})");
+        assert!((g - 1.0).abs() < 0.25 && (r - 0.5).abs() < 0.25, "unexpected MetalFX output ({r},{g},{b})");
     }
 }
