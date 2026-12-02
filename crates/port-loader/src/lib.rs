@@ -103,13 +103,13 @@ fn print_knobs_report(args: &Args) -> anyhow::Result<()> {
     if let Some(mode) = args.upscaler {
         apply_cli_upscaler_env(mode);
     }
-    let eff_knobs = manifest
-        .as_ref()
-        .map(port_manifest::knobs::effective_manifest_knobs);
-    let mk = eff_knobs.as_ref();
-    let resolved = port_manifest::knobs::resolve_all(mk);
+    let resolved = port_manifest::knobs::resolve_all_for_manifest(manifest.as_ref())
+        .map_err(anyhow::Error::msg)?;
     if args.json {
-        let aot_hash = port_manifest::knobs::aot_key_hash_with(mk);
+        let eff_knobs = manifest
+            .as_ref()
+            .map(port_manifest::knobs::effective_manifest_knobs);
+        let aot_hash = port_manifest::knobs::aot_key_hash_with(eff_knobs.as_ref());
         print!(
             "{}",
             port_manifest::knobs::format_json(&resolved, manifest_path.as_deref(), aot_hash)
