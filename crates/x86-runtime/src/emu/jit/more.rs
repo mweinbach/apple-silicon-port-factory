@@ -142,8 +142,10 @@ impl Tr<'_> {
         }
     }
 
-    pub(super) fn emit_timestamp_fallbacks(&mut self) {
-        for &(site, resume, ordered) in &self.tsc_colds {
+    pub(super) fn emit_timestamp_fallbacks(&mut self, main: usize) {
+        for i in 0..self.tsc_colds.len() {
+            let (site, resume, ordered) = self.tsc_colds[i];
+            let start = self.a.pos;
             self.a.bind(site);
             let back = self.a.addr_of(resume);
             if !ordered {
@@ -155,6 +157,7 @@ impl Tr<'_> {
             }
             self.a.bl_to(if ordered { self.rdtscp_slow } else { self.rdtsc_slow });
             self.a.b_to(back);
+            self.record_fallback_span(main, start, Some(site));
         }
     }
 
@@ -363,10 +366,11 @@ impl Tr<'_> {
     }
 
     /// Out-of-line cold exits for `#GP(0)` faults, non-AFP mixed MXCSR, and abnormal XSTATE exits.
-    pub(super) fn emit_sys_colds(&mut self) {
+    pub(super) fn emit_sys_colds(&mut self, main: usize) {
         let n = self.ops.len();
         let mut colds = core::mem::take(&mut self.sys_colds);
         for c in &colds {
+            let start = self.a.pos;
             self.a.bind(c.fix);
             let saved = (self.fs, self.lb, self.pf);
             self.fs = c.fs;
@@ -467,6 +471,7 @@ impl Tr<'_> {
                 }
             }
             (self.fs, self.lb, self.pf) = saved;
+            self.record_fallback_span(main, start, Some(c.fix));
         }
         colds.clear();
         self.sys_colds = colds;
@@ -2130,9 +2135,10 @@ impl Tr<'_> {
     }
 
     /// Out-of-line split-lock spinlock slow paths for `K_ATOMIC` ops crossing a 16-byte granule.
-    pub(super) fn emit_atomic_colds(&mut self) {
+    pub(super) fn emit_atomic_colds(&mut self, main: usize) {
         let mut colds = core::mem::take(&mut self.atomic_colds);
         for c in &colds {
+            let start = self.a.pos;
             self.a.bind(c.fix);
             let x = c.wb == 64;
             self.emit_shard_lock_acquire(XS, T5, T6);
@@ -2149,30 +2155,28 @@ impl Tr<'_> {
                 let no_store = self.a.bcond(NE);
                 self.a.str(c.wb, T1, XA, 0);
                 self.a.bind(no_store);
-                self.a.stlr(32, ZR, XS);
-                let back = self.a.b();
-                self.a.patch(back, c.back);
-                continue;
+            } else {
+                match c.sub {
+                    0 | 14 => self.a.addsub_rr(x, false, false, T2, T0, T1, 0),
+                    1 => self.a.addsub_rr(x, true, false, T2, T0, T1, 0),
+                    2 => self.a.logic_rr(x, 0, T2, T0, T1, 0, 0),
+                    3 => self.a.logic_rr(x, 1, T2, T0, T1, 0, 0),
+                    4 => self.a.logic_rr(x, 2, T2, T0, T1, 0, 0),
+                    5 => self.a.addsub_ri(x, false, false, T2, T0, 1, false),
+                    6 => self.a.addsub_ri(x, true, false, T2, T0, 1, false),
+                    7 => self.a.emit(sf(x) | 0x2A20_03E0 | T0 << 16 | 31 << 5 | T2),
+                    8 => self.a.addsub_rr(x, true, false, T2, ZR, T0, 0),
+                    10 => self.a.logic_rr(true, 1, T2, T0, T4, 0, 0),
+                    11 => self.a.bic_rr(true, T2, T0, T4),
+                    12 => self.a.logic_rr(true, 2, T2, T0, T4, 0, 0),
+                    _ => self.a.mov_rr(x, T2, T1),
+                }
+                self.a.str(c.wb, T2, XA, 0);
             }
-            match c.sub {
-                0 | 14 => self.a.addsub_rr(x, false, false, T2, T0, T1, 0),
-                1 => self.a.addsub_rr(x, true, false, T2, T0, T1, 0),
-                2 => self.a.logic_rr(x, 0, T2, T0, T1, 0, 0),
-                3 => self.a.logic_rr(x, 1, T2, T0, T1, 0, 0),
-                4 => self.a.logic_rr(x, 2, T2, T0, T1, 0, 0),
-                5 => self.a.addsub_ri(x, false, false, T2, T0, 1, false),
-                6 => self.a.addsub_ri(x, true, false, T2, T0, 1, false),
-                7 => self.a.emit(sf(x) | 0x2A20_03E0 | T0 << 16 | 31 << 5 | T2),
-                8 => self.a.addsub_rr(x, true, false, T2, ZR, T0, 0),
-                10 => self.a.logic_rr(true, 1, T2, T0, T4, 0, 0),
-                11 => self.a.bic_rr(true, T2, T0, T4),
-                12 => self.a.logic_rr(true, 2, T2, T0, T4, 0, 0),
-                _ => self.a.mov_rr(x, T2, T1),
-            }
-            self.a.str(c.wb, T2, XA, 0);
             self.a.stlr(32, ZR, XS);
             let back = self.a.b();
             self.a.patch(back, c.back);
+            self.record_fallback_span(main, start, Some(c.fix));
         }
         colds.clear();
         self.atomic_colds = colds;

@@ -1243,6 +1243,115 @@ mod tests {
     }
 
     #[test]
+    fn cold_branches_resolve_to_the_guest_instruction_that_emitted_them() {
+        jit::test_set_knobs(jit::TestKnobs { fast_nan: Some(false), ..jit::TestKnobs::NONE });
+        // Each instruction has a partner of the same kind with its own fallback.
+        let pairs: &[(&str, &[u8], &[u8])] = &[
+            ("timestamp", &[0x0F, 0x31], &[0x0F, 0x01, 0xF9]), // rdtsc, rdtscp
+            ("NaN", &[0xF3, 0x0F, 0x58, 0xC1], &[0xF3, 0x0F, 0x59, 0xD3]), // addss, mulss
+            ("x87", &[0xD9, 0xE8], &[0xD9, 0xEE]),             // fld1, fldz
+            ("system", &[0x0F, 0xAE, 0x10], &[0x0F, 0xAE, 0x11]), // ldmxcsr [rax], [rcx]
+            (
+                "atomic",
+                &[0xF0, 0x0F, 0xB1, 0x11],
+                &[0xF0, 0x0F, 0xC1, 0x0A],
+            ), // lock cmpxchg, xadd
+        ];
+        let mut stub_buf = vec![0u32; AOT_STUBS_BYTES / 4];
+        let offs = unsafe { jit::aot_emit_stubs(stub_buf.as_mut_ptr(), BUILD_VBASE) }.unwrap();
+        for &(name, first, second) in pairs {
+            let code = [first, second, &[0xc3]].concat();
+            let pe =
+                crate::emu::verify::MappedPe::from_bytes(name, &build_synthetic_pe(&code)).unwrap();
+            let ip = (pe.base + 0x1000) as u64;
+            let mut cache = Box::new(BlockCache::new());
+            let mut scratch = Vec::new();
+            let mut tr = jit::TrScratch::new();
+            let (block, spans) = unsafe {
+                jit::aot_translate_with_spans(
+                    &mut *cache,
+                    ip,
+                    BUILD_VBASE + 0x1000,
+                    BUILD_VBASE,
+                    &offs,
+                    &mut scratch,
+                    &mut tr,
+                )
+            }
+            .unwrap();
+            let plain = unsafe {
+                jit::aot_translate(
+                    &mut *cache,
+                    ip,
+                    BUILD_VBASE + 0x1000,
+                    BUILD_VBASE,
+                    &offs,
+                    &mut scratch,
+                    &mut tr,
+                )
+            }
+            .unwrap();
+            assert_eq!(block.words, plain.words, "{name}");
+            for (op, offset, len) in [(0, 0, first.len()), (1, first.len(), second.len())] {
+                let hot = spans
+                    .iter()
+                    .find(|s| {
+                        s.section == NativeSpanSection::Hot
+                            && s.kind == NativeSpanKind::GuestOp
+                            && s.op_index == op
+                    })
+                    .unwrap();
+                let mut targets = 0;
+                for at in hot.start_byte / 4..hot.end_byte / 4 {
+                    let word = block.words[at as usize];
+                    // Sign-extend the word displacement of B, B.cond, CBZ/CBNZ or TBZ/TBNZ.
+                    let delta = if word >> 26 == 0b000101 {
+                        ((word << 6) as i32) >> 6
+                    } else if word & 0xff00_0010 == 0x5400_0000 || word & 0x7e00_0000 == 0x3400_0000 {
+                        ((word << 8) as i32) >> 13
+                    } else if word & 0x7e00_0000 == 0x3600_0000 {
+                        ((word << 13) as i32) >> 18
+                    } else {
+                        continue;
+                    };
+                    let target = i64::from(at) + i64::from(delta);
+                    if !(i64::from(block.main)..i64::from(block.cold_code_end)).contains(&target) {
+                        continue;
+                    }
+                    let cold_offset = (target as u32 - block.main) * 4;
+                    let cold = find_span(&spans, NativeSpanSection::Cold, cold_offset).unwrap();
+                    assert_eq!(
+                        cold.start_byte, cold_offset,
+                        "{name} op {op}: branch into another stub"
+                    );
+                    assert_eq!(
+                        (
+                            cold.guest_ip,
+                            cold.op_index,
+                            cold.guest_len,
+                            cold.guest_count
+                        ),
+                        (ip + offset as u64, op, len as u16, 1),
+                        "{name} op {op}"
+                    );
+                    targets += 1;
+                }
+                assert!(targets > 0, "{name} op {op}: missing branch to cold code");
+            }
+            if name == "x87" {
+                assert!(
+                    spans.iter().any(|s| s.section == NativeSpanSection::Cold
+                        && s.kind == NativeSpanKind::ColdPath
+                        && s.op_index == u16::MAX
+                        && s.guest_count == 0),
+                    "shared x87 trampoline needs its own span"
+                );
+            }
+        }
+        jit::test_set_knobs(jit::TestKnobs::NONE);
+    }
+
+    #[test]
     fn existing_aot_image_without_pcmap_and_sidecar_roundtrip_and_legacy_match() {
         let pe_bytes = build_synthetic_pe(MULTI_INSN_BLOCK);
         let dir = std::env::temp_dir().join(format!(

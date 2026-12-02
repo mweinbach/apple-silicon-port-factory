@@ -1447,9 +1447,10 @@ impl Tr<'_> {
     }
 
     /// Out-of-line NaN fixups (after the main path).
-    pub(super) fn emit_cold_nan(&mut self) {
+    pub(super) fn emit_cold_nan(&mut self, main: usize) {
         let mut cold = core::mem::take(&mut self.cold);
         for c in &cold {
+            let start = self.a.pos;
             self.a.bind(c.fix);
             if !c.unary {
                 self.a.v_mov(0, c.va);
@@ -1461,6 +1462,7 @@ impl Tr<'_> {
             let here = self.a.pos;
             self.a.b();
             self.a.patch(here, c.back);
+            self.record_fallback_span(main, start, Some(c.fix));
         }
         cold.clear();
         self.cold = cold;

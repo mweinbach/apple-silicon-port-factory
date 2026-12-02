@@ -1723,7 +1723,7 @@ impl Tr<'_> {
 
     /// Emit all deferred x87 cold stubs AND the block-local `x87_trampoline` (if any helper
     /// call was emitted), patching every `bl x87_trampoline` site.
-    pub(super) fn emit_x87_colds(&mut self) {
+    pub(super) fn emit_x87_colds(&mut self, main: usize) {
         let mut colds = core::mem::take(&mut self.x87_colds);
         for c in &colds {
             if c.sites.is_empty() {
@@ -1893,6 +1893,7 @@ impl Tr<'_> {
             }
             let back = self.a.b();
             self.a.patch(back, c.resume);
+            self.record_fallback_span(main, stub_pos, c.sites.first().copied());
         }
         colds.clear();
         self.x87_colds = colds;
@@ -1937,6 +1938,7 @@ impl Tr<'_> {
             self.a.ldp_x(15, 30, 31, 64);
             self.a.addsub_ri(true, false, false, 31, 31, 96, false);
             self.a.ret();
+            self.record_fallback_span(main, tramp_pos, None);
         }
     }
 }
