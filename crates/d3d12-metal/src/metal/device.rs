@@ -384,7 +384,8 @@ impl Device {
         };
         super::encstats::inc(&super::encstats::c::res_remove);
         if hit_cap && !self.try_commit_residency() {
-            self.residency_removal_cap_hit.store(true, Ordering::Release);
+            self.residency_removal_cap_hit.store(true, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
             let _ = self.try_commit_residency();
         }
     }
@@ -392,8 +393,11 @@ impl Device {
     /// Attach the device-wide residency set to `q` without racing concurrent
     /// `addAllocation` / `removeAllocation` / `commit` mutations.
     pub fn attach_residency(&self, q: &ProtocolObject<dyn MTL4CommandQueue>) {
-        let _r = self.residency_metal.read().unwrap();
-        q.addResidencySet(&self.residency);
+        {
+            let _r = self.residency_metal.read().unwrap();
+            q.addResidencySet(&self.residency);
+        }
+        self.drain_deferred_removal_cap();
     }
 
     /// Apply all staged residency mutations to `self.residency` and commit them
@@ -437,11 +441,9 @@ impl Device {
         ops
     }
 
-    /// Non-blocking commit of all staged residency ops. Returns `false` if
-    /// `residency_metal` is currently held by another thread (e.g. an in-flight
-    /// `CommitWorker` `preCommit`) so callers never block or enqueue a writer
-    /// behind active commit readers.
-    fn try_commit_residency(&self) -> bool {
+    /// Single non-blocking attempt to commit all staged residency ops.
+    /// Returns `false` if `residency_metal` is currently held by another thread.
+    fn try_commit_residency_once(&self) -> bool {
         let drained = match self.residency_metal.try_write() {
             Ok(mut committed_seq) => self.flush_staged_with_write_guard(&mut committed_seq, false),
             Err(std::sync::TryLockError::WouldBlock) => return false,
@@ -451,6 +453,33 @@ impl Device {
             }
         };
         drop(drained);
+        true
+    }
+
+    /// Service any capped removal batch deferred while a reader or writer held
+    /// `residency_metal`. Must be called right after dropping a `residency_metal`
+    /// guard; paired with the `SeqCst` store+fence in `remove_resident` so capped
+    /// removals can never be stranded when the last lock holder exits.
+    #[inline]
+    fn drain_deferred_removal_cap(&self) {
+        std::sync::atomic::fence(Ordering::SeqCst);
+        while self.residency_removal_cap_hit.load(Ordering::Acquire) {
+            if !self.try_commit_residency_once() {
+                break;
+            }
+            std::sync::atomic::fence(Ordering::SeqCst);
+        }
+    }
+
+    /// Non-blocking commit of all staged residency ops. Returns `false` if
+    /// `residency_metal` is currently held by another thread (e.g. an in-flight
+    /// `CommitWorker` `preCommit`) so callers never block or enqueue a writer
+    /// behind active commit readers.
+    fn try_commit_residency(&self) -> bool {
+        if !self.try_commit_residency_once() {
+            return false;
+        }
+        self.drain_deferred_removal_cap();
         true
     }
 
@@ -467,6 +496,7 @@ impl Device {
             self.flush_staged_with_write_guard(&mut committed_seq, false)
         };
         drop(drained);
+        self.drain_deferred_removal_cap();
     }
 
     /// Commit pending residency additions (also piggybacking any queued removals)
@@ -483,6 +513,7 @@ impl Device {
             self.flush_staged_with_write_guard(&mut committed_seq, true)
         };
         drop(drained);
+        self.drain_deferred_removal_cap();
     }
 
     /// Ensure all residency additions staged prior to this call are committed, then
@@ -515,9 +546,7 @@ impl Device {
             drop(committed_seq);
             self.commit_residency_adds();
         };
-        if self.residency_removal_cap_hit.load(Ordering::Acquire) {
-            let _ = self.try_commit_residency();
-        }
+        self.drain_deferred_removal_cap();
         out
     }
 }
@@ -966,5 +995,49 @@ mod tests {
         dev.remove_resident(a1);
         dev.commit_residency();
         assert!(!dev.residency.containsAllocation(a1));
+    }
+
+    #[test]
+    fn residency_writer_exit_drains_concurrent_capped_removals() {
+        use std::time::{Duration, Instant};
+
+        let Some(dev) = device() else {
+            return;
+        };
+        dev.commit_residency();
+
+        // Model an active residency writer (e.g. inside `MTLResidencySet::commit()`)
+        // holding `residency_metal.write()` while a background reaper reaches the
+        // removal cap.
+        let writer = dev.residency_metal.write().unwrap();
+        let t0 = Instant::now();
+        for _ in 0..PENDING_REMOVAL_MAX_COUNT {
+            let tmp = dev
+                .dev
+                .newBufferWithLength_options(4096, MTLResourceOptions::StorageModeShared)
+                .unwrap();
+            let a = ProtocolObject::from_ref(&*tmp);
+            dev.add_resident(a);
+            dev.remove_resident(a);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "reaper reaching removal cap must not block on an active residency writer"
+        );
+        assert!(
+            dev.residency_removal_cap_hit.load(Ordering::Acquire),
+            "capped removals staged during an active writer must set deferred drain flag"
+        );
+        // Exiting the writer invokes `drain_deferred_removal_cap()` (as `commit_residency`,
+        // `commit_residency_adds`, and `try_commit_residency` all do on exit).
+        drop(writer);
+        dev.drain_deferred_removal_cap();
+
+        let st = dev.residency_staging.lock().unwrap();
+        assert!(st.ops.is_empty(), "writer exit must drain deferred capped removals");
+        assert_eq!(st.removal_count, 0);
+        assert_eq!(st.removal_bytes, 0);
+        assert!(!dev.residency_removal_cap_hit.load(Ordering::Acquire));
+        assert_eq!(st.op_seq, dev.residency_committed_op_seq.load(Ordering::Acquire));
     }
 }
