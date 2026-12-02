@@ -428,8 +428,7 @@ fn write_prewarmed_manifests_locked(device_dir: &Path, digests: &HashSet<u128>) 
     std::fs::rename(tmp.path(), &dst)
         .map_err(|e| Error::Io(format!("pso cache: rename {}: {e}", dst.display())))?;
     tmp.disarm();
-    let _ = fs_sync::sync_dir(device_dir);
-    Ok(())
+    fs_sync::sync_dir(device_dir)
 }
 
 fn read_compaction_state(device_dir: &Path) -> HashSet<String> {
@@ -683,6 +682,8 @@ struct PendingFlush {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FlushFailPoint {
     Serialize,
+    SyncStaged,
+    LockPublication,
     RenameArchive,
     WriteIndex,
     VerifyPublished,
@@ -1366,15 +1367,17 @@ impl PipelineCache {
             return Ok(());
         }
         let mut set = self.prewarmed_manifests.lock().unwrap();
-        if !set.insert(digest) {
+        if set.contains(&digest) {
             return Ok(());
         }
         if let Some(dir) = self.flush_core.device_dir.as_deref() {
             let _ex_lock = fs_sync::lock_exclusive(dir)?;
             let mut merged = read_prewarmed_manifests(dir);
-            merged.extend(set.iter().copied());
+            merged.insert(digest);
             write_prewarmed_manifests_locked(dir, &merged)?;
             *set = merged;
+        } else {
+            set.insert(digest);
         }
         Ok(())
     }
@@ -1965,12 +1968,35 @@ impl FlushCore {
     /// - `Ok(None)` when skipped as redundant during compaction because on-disk shards already
     ///   cover every key and <= 1 candidate shard would be retired,
     /// - `Err(e)` when publication failed (leaving `pf` ready for retry and deleting ZERO shards).
-    fn publish_staged_archive_locked(
+    fn publish_staged_archive(
         &self,
         dir: &Path,
         pf: &mut PendingFlush,
         is_compacting: bool,
     ) -> Result<Option<(PathBuf, HashSet<(u8, u128)>)>, Error> {
+        if !pf.archive_renamed {
+            check_archive_file(&pf.tmp_archive)?;
+            #[cfg(test)]
+            if self.take_fail_point(FlushFailPoint::SyncStaged) {
+                return Err(Error::Io("pso cache: injected staging fsync failure".into()));
+            }
+            fs_sync::sync_file(&pf.tmp_archive)?;
+            if is_compacting {
+                objc2::rc::autoreleasepool(|_| {
+                    guarded("newArchiveWithURL (staged)", || {
+                        self.device.newArchiveWithURL_error(&url(&pf.tmp_archive))
+                    })?
+                    .map_err(|e| ns_err("newArchiveWithURL (staged)", &e))
+                    .map(|_| ())
+                })?;
+            }
+        }
+
+        #[cfg(test)]
+        if self.take_fail_point(FlushFailPoint::LockPublication) {
+            return Err(Error::Io("pso cache: injected publication lock failure".into()));
+        }
+        let _ex_lock = fs_sync::lock_exclusive(dir)?;
         if !pf.archive_renamed {
             // Concurrent-writer compaction guard: under `LOCK_EX`, verify we are not about to
             // publish a redundant duplicate archive when another writer already retired the
@@ -2142,8 +2168,7 @@ impl FlushCore {
         // the serializer, so no compiled pipelines are ever lost across retries.
         let staged = self.pending_flush.lock().unwrap().take();
         if let Some(mut pf) = staged {
-            let _ex_lock = fs_sync::lock_exclusive(dir)?;
-            match self.publish_staged_archive_locked(dir, &mut pf, is_compacting) {
+            match self.publish_staged_archive(dir, &mut pf, is_compacting) {
                 Ok(Some((dst, verified_keys))) => {
                     if is_compacting {
                         self.published_compaction_keys.lock().unwrap().extend(verified_keys);
@@ -2226,7 +2251,7 @@ impl FlushCore {
                             return Err(e);
                         }
                         // `serializeAsArchiveAndFlushToURL` drains the serializer's captured
-                        // dataset; validate and fsync the staged temp archive before publishing.
+                        // dataset. Keep the staged file through every fallible publication step.
                         let drained_keys: Vec<(u8, u128)> = {
                             let mut ks = self.serializer_keys.lock().unwrap();
                             ks.drain().collect()
@@ -2236,23 +2261,6 @@ impl FlushCore {
                         self.compiles_since_flush.store(0, Ordering::Relaxed);
                         self.dirty.store(false, Ordering::Release);
 
-                        if let Err(e) = check_archive_file(&tmp)
-                            .and_then(|()| fs_sync::sync_file(&tmp))
-                            .and_then(|()| {
-                                if is_compacting {
-                                    guarded("newArchiveWithURL (staged)", || {
-                                        self.device.newArchiveWithURL_error(&url(&tmp))
-                                    })
-                                    .and_then(|r| r.map_err(|e| ns_err("newArchiveWithURL (staged)", &e)))
-                                    .map(|_| ())
-                                } else {
-                                    Ok(())
-                                }
-                            })
-                        {
-                            drop(tmp_guard);
-                            return Err(e);
-                        }
                         Ok(PendingFlush {
                             tmp_archive: tmp,
                             dst_archive: dst,
@@ -2263,8 +2271,7 @@ impl FlushCore {
                         })
                     })?;
 
-                    let _ex_lock = fs_sync::lock_exclusive(dir)?;
-                    match self.publish_staged_archive_locked(dir, &mut pf, is_compacting) {
+                    match self.publish_staged_archive(dir, &mut pf, is_compacting) {
                         Ok(Some((dst, verified_keys))) => {
                             let written_key_count = verified_keys.len();
                             if is_compacting {
@@ -2883,9 +2890,14 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
             .unwrap();
         let _p2 = cache.compute_pipeline_from_function(Some(0xc2), &lib2, "k_cl2").unwrap();
         assert!(cache.flush_incremental().unwrap().is_some());
+        let dev_dir = cache.dir().unwrap().to_path_buf();
+        let ledger = dev_dir.join(PREWARMED_MANIFESTS_FILE);
+        std::fs::create_dir(&ledger).unwrap();
+        assert!(cache.mark_manifest_prewarmed(digest).is_err());
+        assert!(!cache.is_manifest_prewarmed(digest));
+        std::fs::remove_dir(ledger).unwrap();
         cache.mark_manifest_prewarmed(digest).unwrap();
         assert!(cache.is_manifest_prewarmed(digest));
-        let dev_dir = cache.dir().unwrap().to_path_buf();
         drop(cache);
 
         // Reopen in compacting mode (2 archives > max_archives=1) and compile only 0xc3.
@@ -3077,6 +3089,8 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
         }
         for fp in [
             FlushFailPoint::Serialize,
+            FlushFailPoint::SyncStaged,
+            FlushFailPoint::LockPublication,
             FlushFailPoint::RenameArchive,
             FlushFailPoint::WriteIndex,
             FlushFailPoint::VerifyPublished,
@@ -3122,6 +3136,10 @@ kernel void cvt_f16(device const float* inp [[buffer(0)]], device half* outp [[b
             compact.set_flush_fail_point(Some(fp));
             let err = compact.flush().expect_err("injected fail point must fail flush");
             assert!(!err.to_string().is_empty());
+            if matches!(fp, FlushFailPoint::SyncStaged | FlushFailPoint::LockPublication) {
+                compact.set_flush_fail_point(Some(fp));
+                compact.flush().expect_err("a failed retry must also retain the staged file");
+            }
             // ZERO pre-existing shards may be deleted on ANY publication failure!
             assert!(s_a1.is_file() && idx_path(&s_a1).is_file(), "{fp:?}: S_A1 deleted on failure");
             assert!(s_a2.is_file() && idx_path(&s_a2).is_file(), "{fp:?}: S_A2 deleted on failure");
