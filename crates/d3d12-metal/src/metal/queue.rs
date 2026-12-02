@@ -47,8 +47,8 @@ pub fn submit_coalesce() -> bool {
 
 /// `PORT_FENCE_SIGNAL_COALESCE` (legacy alias `AW2_FENCE_SIGNAL_COALESCE`):
 /// coalesce mid-frame D3D12 `ID3D12CommandQueue::Signal` calls on `ListType::Direct`
-/// (`q0`) (`fence_sig_coalesced`) alongside buffered `submit_d3d_lists` commits,
-/// flushing eagerly on cross-queue `Wait`, CPU `Wait` / `SetEventOnCompletion`,
+/// (`q0`) after buffered command lists. Emit them before the next nonempty submission,
+/// on cross-queue `Wait`, CPU `Wait` / `SetEventOnCompletion`,
 /// `signal_cpu`, `Present` / `flush_timeline`, `wait_idle`, CS idle timeout, and
 /// `GetCompletedValue` spin-polls. Default **on** (`=0` disables).
 pub fn fence_signal_coalesce() -> bool {
@@ -109,7 +109,6 @@ struct DeferredFenceSig {
     ev: Retained<MtlEvent>,
     fence_ptr: usize,
     val: u64,
-    enqueued_epoch: u64,
 }
 
 pub struct Queue {
@@ -133,7 +132,6 @@ pub struct Queue {
     pub(crate) opt_submit_coalesce: AtomicBool,
     is_swapchain_internal: bool,
     pub(crate) opt_fence_signal_coalesce: AtomicBool,
-    commit_epoch: AtomicU64,
     has_deferred_signals: AtomicBool,
     deferred_signals: Mutex<Vec<DeferredFenceSig>>,
     /// Buffered closed `(MTL4CommandBuffer, alloc_key)` pairs from adjacent
@@ -1089,7 +1087,6 @@ impl Queue {
             opt_submit_coalesce: AtomicBool::new(kind == ListType::Direct && submit_coalesce()),
             is_swapchain_internal,
             opt_fence_signal_coalesce: AtomicBool::new(allow_direct_coalesce && fence_signal_coalesce()),
-            commit_epoch: AtomicU64::new(0),
             has_deferred_signals: AtomicBool::new(false),
             deferred_signals: Mutex::new(Vec::new()),
             has_pending_cbs: AtomicBool::new(false),
@@ -1136,10 +1133,6 @@ impl Queue {
         // only acquires `q.submit` (never `active_queues`), preserving lock order.
         let q = unsafe { &*(q_addr as *const Queue) };
         Some(f(q))
-    }
-
-    pub(crate) fn commit_epoch_of(q_addr: usize) -> u64 {
-        Self::with_live_queue(q_addr, |q| q.commit_epoch.load(Ordering::Acquire)).unwrap_or(0)
     }
 
     pub(crate) fn flush_fence_signals_by_addr(q_addr: usize) {
@@ -1636,7 +1629,6 @@ impl Queue {
         if entries.is_empty() {
             return Vec::new();
         }
-        let cur_epoch = self.commit_epoch.load(Ordering::Acquire);
         let me = self as *const Queue as usize;
         let mut out = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -1651,9 +1643,6 @@ impl Queue {
                 f.pending_sig_value.store(0, Ordering::Release);
                 f.poll_count.store(0, Ordering::Release);
                 f.note_gpu_signal_emitted(entry.val);
-            }
-            if entry.enqueued_epoch < cur_epoch {
-                super::encstats::inc(&super::encstats::c::fence_sig_coalesced);
             }
             out.push((entry.ev, entry.val));
         }
@@ -1792,6 +1781,11 @@ impl Queue {
         };
         let v = {
             let _g = self.submit.lock().unwrap();
+            if !cbs.is_empty() {
+                // A guest fence marks the end of the preceding batch. A later commit
+                // can block in Metal, including on a dependency of the fence consumer.
+                self.flush_fence_signals_locked();
+            }
             if self.pending_log_count.load(Ordering::Acquire) > 0 {
                 let mut pl = self.pending_pass_logs.lock().unwrap();
                 self.pending_log_count.store(0, Ordering::Release);
@@ -1817,7 +1811,6 @@ impl Queue {
                         let ak = alloc_keys.and_then(|ks| ks.get(idx).copied()).unwrap_or(0);
                         pending.cbs.push((cb.retain(), ak));
                     }
-                    self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                     SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                 }
                 pending.has_ml = batch_has_ml;
@@ -1832,7 +1825,6 @@ impl Queue {
                     if pending_vec.is_empty() {
                         record_test_commit(cbs.len());
                         commit_cbs(&self.q, cbs, self.kind, self.is_swapchain_internal);
-                        self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     } else if cbs.is_empty() {
                         let refs: Vec<&MtlCommandBuffer> = pending_vec.iter().map(|(c, _)| &**c).collect();
@@ -1845,7 +1837,6 @@ impl Queue {
                         combined.extend_from_slice(cbs);
                         record_test_commit(combined.len());
                         commit_cbs(&self.q, &combined, self.kind, self.is_swapchain_internal);
-                        self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     }
                 }
@@ -1907,6 +1898,7 @@ impl Queue {
                 next - 1
             } else {
                 if !cbs.is_empty() {
+                    self.flush_fence_signals_locked();
                     // Flush first if any incoming CB is already buffered (re-execution of the
                     // same command buffer) or appending would exceed our batch cap.
                     if self.has_pending_cbs.load(Ordering::Acquire) {
@@ -1937,7 +1929,6 @@ impl Queue {
                     if had_existing {
                         super::encstats::inc(&super::encstats::c::submit_coalesced);
                     }
-                    self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                     SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     let (next, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
                     self.timeline_state
@@ -2094,6 +2085,7 @@ impl Queue {
                 next - 1
             } else {
                 if submitted_cbs > 0 {
+                    self.flush_fence_signals_locked();
                     if self.has_pending_cbs.load(Ordering::Acquire) {
                         let need_flush = {
                             let pc = self.pending_cbs.lock().unwrap();
@@ -2137,7 +2129,6 @@ impl Queue {
                     if had_existing {
                         super::encstats::inc(&super::encstats::c::submit_coalesced);
                     }
-                    self.commit_epoch.fetch_add(1, Ordering::AcqRel);
                     SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     let (next, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
                     self.timeline_state
@@ -2282,7 +2273,6 @@ impl Queue {
         {
             let ev_key = f.ev_key();
             let f_ptr = f as *const Fence as usize;
-            let cur_epoch = self.commit_epoch.load(O::Acquire);
             let now_ns = now_uptime_ns();
             let mut ds = self.deferred_signals.lock().unwrap();
             if let Some(existing) = ds.iter_mut().find(|e| e.ev_key == ev_key) {
@@ -2299,12 +2289,10 @@ impl Queue {
                     ev: f.ev.clone(),
                     fence_ptr: f_ptr,
                     val: v,
-                    enqueued_epoch: cur_epoch,
                 });
                 self.set_has_deferred_signals(true);
                 drop(ds);
                 f.pending_sig_ns.store(now_ns, O::Release);
-                f.poll_epoch.store(cur_epoch, O::Release);
                 f.poll_count.store(0, O::Release);
                 f.pending_sig_value.store(v, O::Release);
                 f.pending_sig_queue.store(me, O::SeqCst);
@@ -2498,6 +2486,33 @@ impl Drop for Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queue_signal_reaches_gpu_while_a_later_commit_is_held() {
+        use super::super::cmdlist::{CommandAllocator, CommandList};
+
+        if super::super::device().is_none() {
+            return;
+        }
+        let q = Queue::new_with_async_modes(ListType::Direct, "signal ordering", false, true).unwrap();
+        q.set_fence_signal_coalesce(true);
+        let fence = Fence::new(0).unwrap();
+        let allocator = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut list = CommandList::new(ListType::Direct).unwrap();
+        list.begin(&allocator).unwrap();
+        list.close().unwrap();
+
+        q.signal(&fence, 1);
+        let worker = q.commit_worker.as_ref().unwrap();
+        worker.test_arm_hold();
+        q.submit_with_logs_inner(&[&list.cb], None, Vec::new(), true);
+        worker.test_wait_held();
+        // Observe the event directly so a guest wait cannot flush the queue for us.
+        let signaled = fence.ev.waitUntilSignaledValue_timeoutMS(1, 1000);
+        worker.test_release_hold();
+        q.wait_idle();
+        assert!(signaled, "work submitted after Signal held the earlier fence");
+    }
 
     #[test]
     fn list_barrier_tight_restores_same_queue_fence_wait_events() {
@@ -2751,8 +2766,7 @@ mod tests {
         let mut l3 = CommandList::new(ListType::Direct).unwrap();
         let mut lc = CommandList::new(ListType::Copy).unwrap();
 
-        // (a) Multiple `submit_d3d_lists` + `q0.signal(&f, 1..4)` coalesce (`fence_sig_coalesced > 0`)
-        //     while same-queue `q0.wait(&f, 3)` still elides via `qw_elided`!
+        // Adjacent signals can share an event. Work on either side of a signal cannot.
         l0.begin(&a0).unwrap();
         l0.copy_buffer(&mid0, 0, &up, 0, 16).unwrap();
         l0.close().unwrap();
@@ -2777,34 +2791,33 @@ mod tests {
 
         q0.submit_d3d_lists(&[&l0.cb], Vec::new());
         q0.signal(&f, 1);
-        q0.submit_d3d_lists(&[&l1.cb], Vec::new());
         q0.signal(&f, 2);
-        // Cross-queue copy (`q_copy.wait(&f, 2)`) MUST eagerly flush `q0`'s pending `>= 2` signal!
-        // First verify `f` is currently buffered in `q0` (`has_deferred_signals == true`, `fence_sig_coalesced >= 1`).
+        assert!(super::super::encstats::c::fence_sig_coalesced.load(Ordering::Relaxed) > sig_coal0);
+        q0.execute_command_lists(&mut [&mut l1]);
+        assert!(f.ev.waitUntilSignaledValue_timeoutMS(2, 1000));
+        assert!(q0.has_pending_cbs.load(Ordering::Acquire));
+        q0.signal(&f, 3);
         assert!(q0.has_deferred_signals.load(Ordering::Acquire));
-        assert!(super::super::encstats::c::fence_sig_coalesced.load(Ordering::Relaxed) >= sig_coal0 + 1);
 
-        // (b) Cross-queue `q_copy.wait(&f, 2)` eagerly flushes `q0`'s signal before `q_copy` waits
-        //     and transfers exact GPU bytes `mid1 -> rb_copy`!
+        // A cross-queue wait releases the buffered producer before copying its output.
         lc.begin(&ac).unwrap();
         lc.copy_buffer(&rb_copy, 0, &mid1, 0, 16).unwrap();
         lc.close().unwrap();
-        q_copy.wait(&f, 2);
+        q_copy.wait(&f, 3);
         assert!(!q0.has_deferred_signals.load(Ordering::Acquire), "cross-queue wait must eagerly flush q0 deferred signals");
         q_copy.submit(&[&lc.cb]);
         q_copy.wait_idle();
         let copy_word = unsafe { *(rb_copy.buffer().unwrap().contents().as_ptr() as *const u32) };
         assert_eq!(copy_word, 0xfeed_c0de);
 
-        // Continue with signals `3` and `4` on `f`, plus same-queue `q0.wait(&f, 3)` (`qw_elided`++):
-        let sig_coal1 = super::super::encstats::c::fence_sig_coalesced.load(Ordering::Relaxed);
+        // Same-queue waits can still elide the event round trip.
         q0.submit_d3d_lists(&[&l2.cb], Vec::new());
-        q0.signal(&f, 3);
-        q0.wait_with(&f, 3, false);
+        q0.signal(&f, 4);
+        q0.wait_with(&f, 4, false);
         assert!(super::super::encstats::c::qw_elided.load(Ordering::Relaxed) > elided0, "same-queue wait must still elide via qw_elided");
         q0.submit_d3d_lists(&[&l3.cb], Vec::new());
-        q0.signal(&f, 4);
-        assert!(super::super::encstats::c::fence_sig_coalesced.load(Ordering::Relaxed) >= sig_coal1 + 1);
+        assert_eq!(f.emitted_sig_value(), 4);
+        q0.signal(&f, 5);
         assert!(q0.has_deferred_signals.load(Ordering::Acquire));
 
         // (c) `f_cpu.signal_cpu(10)` cancels stale deferred `<= 10` GPU signal so a subsequent flush
@@ -2816,19 +2829,19 @@ mod tests {
         assert_eq!(f_cpu.pending_sig_queue.load(Ordering::Acquire), 0);
         assert_eq!(f_cpu.completed(), 10);
 
-        // (d) `Fence::completed()` spin-poll loop (`for _ in 0..16 { if f.completed() >= 4 { break; } }`)
-        //     keeps `< 8` mid-frame polls buffered, then flushes automatically at poll 8 and reaches `4`
+        // (d) `Fence::completed()` spin-poll loop (`for _ in 0..16 { if f.completed() >= 5 { break; } }`)
+        //     keeps `< 8` mid-frame polls buffered, then flushes automatically at poll 8 and reaches `5`
         //     without calling `wait_cpu` or `last_submitted`!
         for _ in 0..4 {
             let _ = f.completed();
         }
         assert!(
             q0.has_deferred_signals.load(Ordering::Acquire),
-            "< 8 polls at same commit epoch must NOT break coalescing"
+            "< 8 polls on a newly deferred batch must NOT break coalescing"
         );
         let mut reached = false;
         for _ in 0..16 {
-            if f.completed() >= 4 {
+            if f.completed() >= 5 {
                 reached = true;
                 break;
             }
@@ -2838,14 +2851,14 @@ mod tests {
             // In the rare event GPU execution took > 1ms under heavy system load, poll without wait_cpu/last_submitted.
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             while std::time::Instant::now() < deadline {
-                if f.completed() >= 4 {
+                if f.completed() >= 5 {
                     reached = true;
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_micros(100));
             }
         }
-        assert!(reached, "Fence::completed() spin-poll must reach 4 without wait_cpu or last_submitted");
+        assert!(reached, "Fence::completed() spin-poll must reach 5 without wait_cpu or last_submitted");
         let spin_word = unsafe { *(rb_spin.buffer().unwrap().contents().as_ptr() as *const u32) };
         assert_eq!(spin_word, 0xfeed_c0de);
 
@@ -3046,9 +3059,7 @@ mod tests {
         assert_eq!(unsafe { *(rb1.cpu_ptr().unwrap() as *const u32) }, 0xDEAD_BEEF);
         assert_eq!(unsafe { *(rb_reuse.cpu_ptr().unwrap() as *const u32) }, 0xDEAD_BEEF);
 
-        // 5) With `fence_signal_coalesce(true)` (default ON), interleaved
-        //    `submit_d3d_lists` + `signal` calls on `q` coalesce BOTH command buffers
-        //    and fence signals into ONE single Metal commit while preserving fence order.
+        // 5) Interleaved Execute/Signal pairs preserve each fence's position on the queue.
         q.set_fence_signal_coalesce(true);
         let a6 = CommandAllocator::new(ListType::Direct).unwrap();
         let a7 = CommandAllocator::new(ListType::Direct).unwrap();
@@ -3076,14 +3087,15 @@ mod tests {
         q.signal(&f_sig, 2);
         assert!(q.has_pending_cbs.load(Ordering::Acquire));
         assert!(q.has_deferred_signals.load(Ordering::Acquire));
-        assert_eq!(TEST_COMMIT_CALLS.load(Ordering::Relaxed) - calls_sig0, 0);
+        assert_eq!(TEST_COMMIT_CALLS.load(Ordering::Relaxed) - calls_sig0, 1);
+        assert!(f_sig.ev.waitUntilSignaledValue_timeoutMS(1, 1000));
 
-        // CPU wait on `f_sig == 2` flushes both CBs in ONE Metal commit and signals `f_sig = 2`.
+        // Waiting for the second signal commits the remaining command buffer.
         f_sig.wait_cpu(2, u64::MAX);
         assert_eq!(
             TEST_COMMIT_CALLS.load(Ordering::Relaxed) - calls_sig0,
-            1,
-            "interleaved ECL+Signal pairs must coalesce into 1 Metal commit"
+            2,
+            "each batch ends at its own signal"
         );
         assert_eq!(TEST_COMMIT_CBS.load(Ordering::Relaxed) - cbs_sig0, 2);
         assert_eq!(unsafe { *(rb_sig.cpu_ptr().unwrap() as *const u32) }, 0xDEAD_BEEF);

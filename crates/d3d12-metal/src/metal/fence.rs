@@ -65,7 +65,6 @@ pub struct Fence {
     pub(crate) pending_sig_queue: AtomicUsize,
     pub(crate) pending_sig_value: AtomicU64,
     pub(crate) pending_sig_ns: AtomicU64,
-    pub(crate) poll_epoch: AtomicU64,
     pub(crate) poll_count: AtomicU32,
     /// Highest fence value waited on by a non-elided `Queue::wait_with`,
     /// `Fence::wait_cpu`, or `Fence::on_completion`.
@@ -134,7 +133,6 @@ impl Fence {
             pending_sig_queue: Default::default(),
             pending_sig_value: Default::default(),
             pending_sig_ns: Default::default(),
-            poll_epoch: Default::default(),
             poll_count: Default::default(),
             wait_target: Default::default(),
             state: Arc::new(FenceCompletionState {
@@ -252,14 +250,9 @@ impl Fence {
         if pv <= raw {
             return raw;
         }
-        let cur_epoch = super::queue::Queue::commit_epoch_of(q_addr);
-        let prev_epoch = self.poll_epoch.swap(cur_epoch, Ordering::AcqRel);
-        let polls = if prev_epoch == cur_epoch {
-            self.poll_count.fetch_add(1, Ordering::AcqRel) + 1
-        } else {
-            self.poll_count.store(1, Ordering::Release);
-            1
-        };
+        // The queue publishes a fresh poll count with each deferred batch. A later
+        // command buffer flushes that batch, so polling needs no queue registry lock.
+        let polls = self.poll_count.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         if polls >= 8 {
             super::queue::Queue::flush_fence_signals_by_addr(q_addr);
             return self.completed_raw();
