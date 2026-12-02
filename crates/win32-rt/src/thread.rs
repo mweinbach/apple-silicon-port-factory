@@ -75,6 +75,10 @@ pub struct ThreadObj {
     /// Active Darwin `pthread_override_t` handle applied by cross-thread priority raises
     /// (`0` when none). Always paired with `pthread_override_qos_class_end_np` on flush/exit/drop.
     qos_override: AtomicUsize,
+    /// True for the process's initial guest thread (`is_initial` in `spawn_with_start_address`),
+    /// which stays in `QOS_CLASS_USER_INTERACTIVE` at `THREAD_PRIORITY_NORMAL` unless explicitly
+    /// lowered (`prio < 0`) or opted down via `PORT_IOS_NORMAL_QOS=initiated`.
+    is_initial: bool,
     /// Per-thread Windows affinity mask (`0` = inherit process affinity mask).
     pub affinity_mask: AtomicUsize,
     /// Per-thread Windows processor group (`0` on single-group systems).
@@ -110,7 +114,7 @@ pub struct ThreadObj {
 }
 
 impl ThreadObj {
-    fn new(suspended: bool) -> Arc<Self> {
+    fn new(suspended: bool, is_initial: bool) -> Arc<Self> {
         Arc::new(ThreadObj {
             tid: AtomicUsize::new(0),
             teb: AtomicUsize::new(0),
@@ -130,6 +134,7 @@ impl ThreadObj {
             priority: std::sync::atomic::AtomicI32::new(0),
             pending_qos: AtomicBool::new(false),
             qos_override: AtomicUsize::new(0),
+            is_initial,
             affinity_mask: AtomicUsize::new(0),
             affinity_group: AtomicU16::new(0),
             start_address: AtomicUsize::new(0),
@@ -857,7 +862,7 @@ pub fn ensure_current_thread_object() -> Arc<ThreadObj> {
     if let Some(obj) = current_thread_object() {
         return obj;
     }
-    let obj = ThreadObj::new(false);
+    let obj = ThreadObj::new(false, false);
     let teb_ptr = teb::current();
     let tid = teb::thread_id();
     obj.tid.store(tid as usize, Ordering::Relaxed);
@@ -1015,7 +1020,7 @@ pub fn spawn_with_start_address(
         libc::mprotect(mem, guard, libc::PROT_NONE);
         let lo = mem as usize + guard;
         let hi = lo + size;
-        let obj = ThreadObj::new(suspended);
+        let obj = ThreadObj::new(suspended, is_initial);
         let tid = teb::alloc_tid();
         obj.tid.store(tid as usize, Ordering::Relaxed);
         if is_initial {
@@ -1038,7 +1043,7 @@ pub fn spawn_with_start_address(
         // Keep joinable so the stack reaper can `pthread_join` and safely `munmap`
         // the custom mmap stack after the thread has completely exited.
         libc::pthread_attr_setdetachstate(&mut attr, libc::PTHREAD_CREATE_JOINABLE);
-        sched::configure_attr_qos(&mut attr, 0);
+        sched::configure_attr_qos(&mut attr, 0, is_initial);
         let mut th: libc::pthread_t = std::mem::zeroed();
         let rc = libc::pthread_create(&mut th, &attr, thread_main, info_ptr as *mut c_void);
         libc::pthread_attr_destroy(&mut attr);
@@ -1631,17 +1636,33 @@ pub mod sched {
     }
 
     #[cfg(target_vendor = "apple")]
-    pub(crate) fn qos_for_win_priority(prio: i32) -> (libc::qos_class_t, libc::c_int) {
+    pub(crate) fn qos_for_thread_priority(
+        prio: i32,
+        is_initial: bool,
+    ) -> (libc::qos_class_t, libc::c_int) {
         let normal_initiated = ios_normal_qos_initiated();
         match prio {
-            i32::MIN..=-15 => (libc::qos_class_t::QOS_CLASS_UTILITY, -4),
-            -14..=-2 => (libc::qos_class_t::QOS_CLASS_UTILITY, 0),
-            -1 => (libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0),
-            0 if normal_initiated => (libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0),
-            0 => (libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, -2),
+            i32::MIN..=-15 => (libc::qos_class_t::QOS_CLASS_BACKGROUND, 0),
+            -14..=-2 => (libc::qos_class_t::QOS_CLASS_UTILITY, -4),
+            -1 => (libc::qos_class_t::QOS_CLASS_UTILITY, 0),
+            0 if is_initial && !normal_initiated => {
+                (libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, -1)
+            }
+            0 => (libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0),
             1 => (libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, -1),
             2.. => (libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0),
         }
+    }
+
+    #[cfg(all(test, target_vendor = "apple"))]
+    pub(crate) fn qos_for_win_priority(prio: i32) -> (libc::qos_class_t, libc::c_int) {
+        qos_for_thread_priority(prio, false)
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn current_is_initial() -> bool {
+        let p = super::ACT_SLOT.with(|c| c.get());
+        !p.is_null() && unsafe { (*p).is_initial }
     }
 
     #[cfg(target_vendor = "apple")]
@@ -1658,20 +1679,20 @@ pub mod sched {
 
     /// Set the initial Darwin QoS class on `pthread_attr_t` before `pthread_create` so newly
     /// spawned Windows threads start on the right core class immediately.
-    pub(super) fn configure_attr_qos(attr: *mut libc::pthread_attr_t, prio: i32) {
+    pub(super) fn configure_attr_qos(attr: *mut libc::pthread_attr_t, prio: i32, is_initial: bool) {
         #[cfg(target_vendor = "apple")]
         {
             if thread_priority_disabled() {
                 return;
             }
-            let (qos, rel) = qos_for_win_priority(prio);
+            let (qos, rel) = qos_for_thread_priority(prio, is_initial);
             unsafe {
                 let _ = pthread_attr_set_qos_class_np(attr, qos, rel);
             }
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            let _ = (attr, prio);
+            let _ = (attr, prio, is_initial);
         }
     }
 
@@ -1703,26 +1724,33 @@ pub mod sched {
 
     /// Apply Darwin QoS class matching a Win32 priority on the calling thread.
     ///
-    /// Keeps `NORMAL` (`prio == 0`) threads inside `QOS_CLASS_USER_INTERACTIVE`
-    /// (relative priority `-2`) so the guest main thread and job-system workers
-    /// never get stranded on E-cores behind locks held against the render or audio
-    /// threads (which sit at `QOS_CLASS_USER_INTERACTIVE`, relative priority `0`).
-    /// Set `PORT_IOS_NORMAL_QOS=initiated` to opt into `QOS_CLASS_USER_INITIATED`
-    /// for `NORMAL` threads on iOS.
+    /// Tiers threads cleanly across Apple Silicon P/E-core QoS bands so critical
+    /// interactive work (`HIGHEST`/`TIME_CRITICAL`, `ABOVE_NORMAL`, the initial guest
+    /// main thread at `NORMAL`, and host render/encoder/audio threads) stays in
+    /// `QOS_CLASS_USER_INTERACTIVE`, ordinary `NORMAL` workers land in
+    /// `QOS_CLASS_USER_INITIATED` (P-core capable, spilling cleanly to E-cores under
+    /// contention without preempting interactive threads), `BELOW_NORMAL`/`LOWEST`
+    /// threads land in `QOS_CLASS_UTILITY` (E-core preferred), and `IDLE` threads
+    /// land in `QOS_CLASS_BACKGROUND`.
     pub fn apply_self_qos(prio: i32) {
         #[cfg(target_vendor = "apple")]
         {
-            if thread_priority_disabled() {
-                return;
-            }
-            let (qos, rel) = qos_for_win_priority(prio);
-            unsafe {
-                libc::pthread_set_qos_class_self_np(qos, rel);
-            }
+            apply_self_qos_with_initial(prio, current_is_initial());
         }
         #[cfg(not(target_vendor = "apple"))]
         {
             let _ = prio;
+        }
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn apply_self_qos_with_initial(prio: i32, is_initial: bool) {
+        if thread_priority_disabled() {
+            return;
+        }
+        let (qos, rel) = qos_for_thread_priority(prio, is_initial);
+        unsafe {
+            libc::pthread_set_qos_class_self_np(qos, rel);
         }
     }
 
@@ -1747,6 +1775,9 @@ pub mod sched {
     pub(super) fn flush_pending_qos_for(t: &ThreadObj) {
         if t.pending_qos.swap(false, Ordering::AcqRel) {
             let prio = t.priority.load(Ordering::Acquire);
+            #[cfg(target_vendor = "apple")]
+            apply_self_qos_with_initial(prio, t.is_initial);
+            #[cfg(not(target_vendor = "apple"))]
             apply_self_qos(prio);
             // Per Apple `<pthread/qos.h>`: set the new self QoS BEFORE ending any
             // cross-thread override so the thread's effective QoS never dips in between.
@@ -1813,6 +1844,9 @@ pub mod sched {
         t.priority.store(prio, Ordering::Release);
         if t.is_current_thread(0) {
             t.pending_qos.store(false, Ordering::Release);
+            #[cfg(target_vendor = "apple")]
+            apply_self_qos_with_initial(prio, t.is_initial);
+            #[cfg(not(target_vendor = "apple"))]
             apply_self_qos(prio);
             clear_qos_override(t);
             #[cfg(target_vendor = "apple")]
@@ -1829,7 +1863,8 @@ pub mod sched {
                 let effective_prio = t.priority.load(Ordering::Acquire);
                 let pth = t.pthread.load(Ordering::Acquire);
                 if pth != 0 {
-                    let (want_qos, want_rel) = qos_for_win_priority(effective_prio);
+                    let (want_qos, want_rel) =
+                        qos_for_thread_priority(effective_prio, t.is_initial);
                     let mut cur_qos = libc::qos_class_t::QOS_CLASS_UNSPECIFIED;
                     let mut cur_rel: libc::c_int = 0;
                     let got = unsafe {
@@ -1994,7 +2029,7 @@ pub mod sched {
 
                 let obj = super::super::spawn(
                     Box::new(move || {
-                        // Step 0: initial QoS set cleanly at thread creation (NORMAL -> USER_INTERACTIVE, -2).
+                        // Step 0: initial QoS set cleanly at thread creation (NORMAL worker -> USER_INITIATED, 0).
                         obs_w.lock().unwrap().push(qos_key(current_qos().expect("initial qos")));
                         SetEvent(sr as HANDLE);
 
@@ -2079,6 +2114,100 @@ pub mod sched {
                 assert_eq!(sobj.qos_override.load(Ordering::Acquire), 0);
                 assert_eq!(CloseHandle(sh), TRUE);
             }
+        }
+
+        #[cfg(target_vendor = "apple")]
+        #[test]
+        fn qos_tiering_separates_worker_and_low_priority_bands() {
+            use crate::kernel32::threads::{
+                CloseHandle, CreateEventW, SetEvent, SetThreadPriority, WaitForSingleObject,
+            };
+            use crate::types::{FALSE, HANDLE, TRUE, WAIT_OBJECT_0};
+            use std::sync::{Arc, Mutex};
+
+            let qos_key = |(q, r): (libc::qos_class_t, libc::c_int)| (qos_rank(q), r);
+
+            // Verify static priority-to-QoS table keeps critical threads in USER_INTERACTIVE,
+            // moves NORMAL workers to USER_INITIATED, BELOW_NORMAL/LOWEST to UTILITY, and IDLE
+            // to BACKGROUND.
+            let tc = qos_for_thread_priority(15, false);
+            let high = qos_for_thread_priority(2, false);
+            let above = qos_for_thread_priority(1, false);
+            let main_norm = qos_for_thread_priority(0, true);
+            let worker_norm = qos_for_thread_priority(0, false);
+            let below = qos_for_thread_priority(-1, false);
+            let lowest = qos_for_thread_priority(-2, false);
+            let idle = qos_for_thread_priority(-15, false);
+
+            assert_eq!(qos_key(tc), (5, 0));
+            assert_eq!(qos_key(high), (5, 0));
+            assert_eq!(qos_key(above), (5, -1));
+            if !ios_normal_qos_initiated() {
+                assert_eq!(qos_key(main_norm), (5, -1));
+            }
+            assert_eq!(qos_key(worker_norm), (4, 0));
+            assert_eq!(qos_key(below), (2, 0));
+            assert_eq!(qos_key(lowest), (2, -4));
+            assert_eq!(qos_key(idle), (1, 0));
+            assert!(qos_rank(high.0) > qos_rank(worker_norm.0));
+            assert!(qos_rank(worker_norm.0) > qos_rank(below.0));
+            assert!(qos_rank(below.0) > qos_rank(idle.0));
+
+            // Verify live spawned initial thread keeps USER_INTERACTIVE at NORMAL while a
+            // spawned worker thread starts at USER_INITIATED and drops to UTILITY at BELOW_NORMAL.
+            let prev_initial = super::super::INITIAL_TID.load(Ordering::Acquire);
+            let init_qos: Arc<Mutex<Option<(u32, libc::c_int)>>> = Arc::new(Mutex::new(None));
+            let iq = Arc::clone(&init_qos);
+            let iobj = super::super::spawn(
+                Box::new(move || {
+                    *iq.lock().unwrap() = current_qos().map(qos_key);
+                    0
+                }),
+                64 * 1024,
+                false,
+                true,
+            )
+            .expect("spawn initial qos thread");
+            let ih = crate::handles::insert(iobj);
+            unsafe {
+                assert_eq!(WaitForSingleObject(ih, 5_000), WAIT_OBJECT_0);
+                assert_eq!(CloseHandle(ih), TRUE);
+            }
+            super::super::INITIAL_TID.store(prev_initial, Ordering::Release);
+            assert_eq!(*init_qos.lock().unwrap(), Some(qos_key(main_norm)));
+
+            let worker_snaps: Arc<Mutex<Vec<(u32, libc::c_int)>>> =
+                Arc::new(Mutex::new(Vec::new()));
+            let ws = Arc::clone(&worker_snaps);
+            unsafe {
+                let ready = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+                let go = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+                let r = ready as usize;
+                let g = go as usize;
+                let wobj = super::super::spawn(
+                    Box::new(move || {
+                        ws.lock().unwrap().push(qos_key(current_qos().expect("worker normal qos")));
+                        SetEvent(r as HANDLE);
+                        assert_eq!(WaitForSingleObject(g as HANDLE, 5_000), WAIT_OBJECT_0);
+                        ws.lock().unwrap().push(qos_key(current_qos().expect("worker below qos")));
+                        0
+                    }),
+                    64 * 1024,
+                    false,
+                    false,
+                )
+                .expect("spawn worker qos thread");
+                let wh = crate::handles::insert(wobj);
+                assert_eq!(WaitForSingleObject(ready, 5_000), WAIT_OBJECT_0);
+                assert_eq!(SetThreadPriority(wh, -1), TRUE);
+                assert_eq!(SetEvent(go), TRUE);
+                assert_eq!(WaitForSingleObject(wh, 5_000), WAIT_OBJECT_0);
+                assert_eq!(CloseHandle(wh), TRUE);
+                assert_eq!(CloseHandle(ready), TRUE);
+                assert_eq!(CloseHandle(go), TRUE);
+            }
+            let snaps = worker_snaps.lock().unwrap();
+            assert_eq!(snaps.as_slice(), &[qos_key(worker_norm), qos_key(below)]);
         }
 
         #[test]
