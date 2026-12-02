@@ -29,6 +29,7 @@ win64_abi::win64_mods! {
     pub mod jobprof;
     pub mod lift_ops;
     pub mod lstack;
+    pub mod pc_map;
     pub mod pc_sample;
     pub mod registry_types;
     pub mod shadow;

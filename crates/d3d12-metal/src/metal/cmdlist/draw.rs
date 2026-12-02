@@ -1188,10 +1188,9 @@ impl CommandList {
         self.record_gfx_draw_uav_writes(writes_uav, p.vs_writes_uav, p.ps_writes_uav, MTLStages::Vertex);
         self.collect_batch_qbarriers(eff_reads, MTLStages::Vertex);
         self.rp_sync.cur_draw_exact_valid = false;
-        if let Some(m) = self.pt_cur() {
-            m.draws += 1;
-            m.shader = p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
-        }
+        let shader_key =
+            p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        self.pt_record_work(p.active_contrib_id(), shader_key, 1, 0, 0);
         let dyn_idx = self.record_batch_dyn_idx();
         let bind = self.snapshot_direct_bind(&p, root, pa, ia);
         Ok((p, prim, dyn_idx, bind, None))
@@ -1307,10 +1306,9 @@ impl CommandList {
         self.sync_pre_raster(&e, eff_reads, MTLStages::Vertex);
         self.rp_sync.cur_draw_exact_valid = false;
         self.apply_dynamic(&e, &p, size);
-        if let Some(m) = self.pt_cur() {
-            m.draws += 1;
-            m.shader = p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
-        }
+        let shader_key =
+            p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        self.pt_record_work(p.active_contrib_id(), shader_key, 1, 0, 0);
         self.bind_table(root);
         if pa != 0 {
             self.set_table_addr(pa, ARGUMENT_BUFFER_DRAW_ARGUMENTS_BIND_POINT as usize);
@@ -2090,11 +2088,6 @@ impl CommandList {
         );
         self.sync_pre_raster(&e, eff_reads, sync_pre);
         self.rp_sync.cur_draw_exact_valid = false;
-        if let Some(m) = self.pt_cur() {
-            m.draws += 1;
-            m.shader =
-                p.mesh.key as u64 ^ p.pixel.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
-        }
         // The table must be visible to the object and mesh stages too
         // (Vertex stays bound for ordinary draws in the same pass).
         let fast = self.opts.opt_fast_enc_state;
@@ -2132,6 +2125,10 @@ impl CommandList {
                 );
             }
         }
+        let mesh_shader_key = p.mesh.key as u64
+            ^ p.pixel.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1))
+            ^ p.amplification.as_ref().map_or(0, |s| (s.key as u64).rotate_left(2));
+        self.pt_record_work(p.active_contrib_id(), mesh_shader_key, 1, 0, 0);
         self.bind_table(root);
         let mut ran = MTLStages::Mesh;
         if p.object_threads.is_some() {

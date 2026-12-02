@@ -213,11 +213,13 @@ struct Args {
     static_platform: String,
     aot_max_funcs: usize,
     aot_dir: Option<std::path::PathBuf>,
+    aot_pcmap: bool,
     audio_harness: bool,
     diff_test: bool,
     report_json: Option<std::path::PathBuf>,
     frame_breakdown: Option<std::path::PathBuf>,
     frame_breakdown_range: Option<frame_breakdown::FrameRange>,
+    frame_breakdown_pc_hz: Option<u64>,
     fail_on_unimpl_op: Option<bool>,
     upscaler: Option<port_manifest::UpscalerMode>,
     knobs: bool,
@@ -249,6 +251,7 @@ fn usage() -> ! {
            --static-platform PLAT  Mach-O platform for --emit-static-o / --aot-to-o: ios (default), ios-sim, macos\n\
            --aot-max-funcs N       cap discovered PE function roots per module during --prewarm-aot (0 = all)\n\
            --aot-dir DIR           override AOT block-cache directory ($PORT_AOT_DIR / $AW2_DLL_AOT_DIR)\n\
+           --aot-pcmap             emit separate opt-in .pcmap sidecar files mapping native AOT PCs to guest ops ($PORT_AOT_PCMAP=1)\n\
            --ops-report            analyze target PE against the x86-64 -> ARM64 ops database\n\
            --list-exports          list exported functions of the target PE and exit\n\
            --call-export SYM       initialize target DLL/EXE and invoke export SYM (or #ORD) with optional integer/string args after `--`\n\
@@ -261,6 +264,8 @@ fn usage() -> ! {
            --frame-breakdown PATH  write per-frame CPU/JIT/bridge/GPU-pass/Present breakdown JSON + summary (or $PORT_FRAME_BREAKDOWN)\n\
            --frame-breakdown-range START..END\n\
                                    optional 1-based frame capture window for --frame-breakdown (or $PORT_FRAME_BREAKDOWN_RANGE)\n\
+           --frame-breakdown-pc-hz HZ\n\
+                                   optional frame-correlated CPU PC sampling rate in Hz during --frame-breakdown (or $PORT_FRAME_BREAKDOWN_PC_HZ)\n\
            --timeout-secs SECS     terminate live run after SECS seconds with exit code 124 (positive float/int)\n\
            --max-frames N          stop live run cleanly (exit 0) after N presented frames (>= 1)\n\
            --no-avx                do not re-exec with ROSETTA_ADVERTISE_AVX=1\n\
@@ -339,6 +344,7 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         static_platform: "ios".into(),
         aot_max_funcs: 0,
         aot_dir: None,
+        aot_pcmap: false,
         audio_harness: env_audio_harness(),
         diff_test: false,
         report_json: std::env::var_os("PORT_REPORT_JSON")
@@ -346,6 +352,7 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             .map(std::path::PathBuf::from),
         frame_breakdown: None,
         frame_breakdown_range: None,
+        frame_breakdown_pc_hz: None,
         fail_on_unimpl_op: None,
         upscaler: None,
         knobs: false,
@@ -434,6 +441,7 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             "--aot-dir" => {
                 a.aot_dir = Some(std::path::PathBuf::from(next_val(&mut it, "--aot-dir")?));
             }
+            "--aot-pcmap" => a.aot_pcmap = true,
             "--trace" => a.trace = true,
             "--no-run" => a.no_run = true,
             "--report-json" => {
@@ -450,6 +458,13 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
                 a.frame_breakdown_range = Some(
                     frame_breakdown::FrameRange::parse(&raw).map_err(usage_err)?,
                 );
+            }
+            "--frame-breakdown-pc-hz" => {
+                let raw = next_val(&mut it, "--frame-breakdown-pc-hz")?;
+                let hz: u64 = raw.parse().map_err(|_| {
+                    usage_err(format!("invalid --frame-breakdown-pc-hz value {raw:?}"))
+                })?;
+                a.frame_breakdown_pc_hz = Some(hz);
             }
             "--json" => a.json = true,
             "--timeout-secs" => {
@@ -1921,6 +1936,9 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
             args.manifest_path.as_ref().map(|p| p.display().to_string()),
         );
     }
+    if args.aot_pcmap {
+        x86_runtime::pc_map::enable_pcmap_emit();
+    }
     let fb_path = args.frame_breakdown.clone().or_else(|| {
         let raw = port_manifest::knobs::get_str("PORT_FRAME_BREAKDOWN");
         let trimmed = raw.trim();
@@ -1934,9 +1952,14 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
                 frame_breakdown::FrameRange::parse(&raw).map_err(usage_err)?
             }
         };
+        let pc_hz = args.frame_breakdown_pc_hz.unwrap_or_else(|| {
+            let raw = port_manifest::knobs::get_str("PORT_FRAME_BREAKDOWN_PC_HZ");
+            raw.trim().parse::<u64>().unwrap_or(0)
+        });
         frame_breakdown::configure(
             fb_path,
             range,
+            pc_hz,
             args.exe.clone(),
             args.game_dir.display().to_string(),
             args.manifest_path.as_ref().map(|p| p.display().to_string()),
@@ -2692,6 +2715,9 @@ mod tests {
                 "/tmp/fb.json",
                 "--frame-breakdown-range",
                 "100..400",
+                "--frame-breakdown-pc-hz",
+                "125",
+                "--aot-pcmap",
             ]
             .into_iter()
             .map(String::from),
@@ -2701,6 +2727,8 @@ mod tests {
             a.frame_breakdown_range,
             Some(frame_breakdown::FrameRange { start: 100, end_exclusive: Some(400) })
         );
+        assert_eq!(a.frame_breakdown_pc_hz, Some(125));
+        assert!(a.aot_pcmap);
     }
 
     #[test]

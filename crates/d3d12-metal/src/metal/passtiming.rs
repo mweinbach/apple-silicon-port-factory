@@ -18,7 +18,7 @@ use objc2_foundation::NSRange;
 use objc2_metal::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 /// Heap entries per list recording (two per encoder; split mode needs one
@@ -81,8 +81,232 @@ pub mod synth {
     }
 }
 
+/// Full 128-bit converted stage shader keys (`CompiledShader::key`) bound by a PSO.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PipelineStageKeys {
+    pub vs: Option<u128>,
+    pub ps: Option<u128>,
+    pub cs: Option<u128>,
+    pub gs: Option<u128>,
+    pub hs: Option<u128>,
+    pub ds: Option<u128>,
+    pub as_: Option<u128>,
+    pub ms: Option<u128>,
+}
+
+/// Variant inputs distinguishing device-specific PSO specializations built from the same
+/// stage shaders or portable recipe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PipelineVariantInputs {
+    pub tbuf_has_read: bool,
+    pub tbuf_has_write: bool,
+    pub tbuf_read_volatile: bool,
+    pub tbuf_write_volatile: bool,
+    pub tbuf_read_mask: u64,
+    pub tbuf_write_mask: u64,
+    pub tbuf_spec_gen: u64,
+    pub icb_enabled: bool,
+    pub lazy_icb: bool,
+    pub pin_tg: bool,
+    pub threadgroup: [u32; 3],
+    pub immut_opt: bool,
+    pub pso_opt_v2: bool,
+    pub null_ps_elided: bool,
+    pub sched_salt: u128,
+}
+
+/// Canonical identity of one PSO variant or internal synthetic GPU operation that contributes
+/// work to a Metal encoder.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ContributorKey {
+    /// Compact 64-bit shader identifier (compute: `cs as u64`; graphics: `vs ^ ps.rot1`;
+    /// mesh: `ms ^ ps.rot1 ^ as.rot2`; synthetic: `synth::*`).
+    pub shader_key: u64,
+    /// Human-readable internal tag (e.g. `"port:metalfx_temporal"`, `"aw2:copy_blit"`) when synthetic.
+    pub tag: Option<&'static str>,
+    /// Pipeline kind: `"compute"`, `"graphics"`, `"geometry"`, `"tessellation"`, `"mesh"`, `"synthetic"`.
+    pub pso_kind: &'static str,
+    /// Process-unique PSO object UID (`0` for synthetic or legacy entries).
+    pub pso_uid: u64,
+    /// Portable `PsoManifest` recipe key (`hash128(encode_recipe(...))`), when available.
+    pub portable_recipe_key: Option<u128>,
+    /// Base device PSO cache key before `air_tbuf` specialization mixing.
+    pub base_device_key: Option<u128>,
+    /// Active device PSO cache key passed to `dxil_metal::pso_cache::PipelineCache`.
+    pub device_key: Option<u128>,
+    /// Full 128-bit stage shader keys (`CompiledShader::key`).
+    pub stages: PipelineStageKeys,
+    /// Variant inputs explaining why this exact device PSO key was produced.
+    pub variant: PipelineVariantInputs,
+}
+
+impl ContributorKey {
+    pub fn synthetic(synth_key: u64) -> Self {
+        Self {
+            shader_key: synth_key,
+            tag: synth::name(synth_key),
+            pso_kind: "synthetic",
+            pso_uid: 0,
+            portable_recipe_key: None,
+            base_device_key: None,
+            device_key: None,
+            stages: PipelineStageKeys::default(),
+            variant: PipelineVariantInputs::default(),
+        }
+    }
+
+    pub fn legacy(enc_kind: u8, shader_key: u64) -> Self {
+        if let Some(tag) = synth::name(shader_key) {
+            return Self {
+                shader_key,
+                tag: Some(tag),
+                pso_kind: "synthetic",
+                pso_uid: 0,
+                portable_recipe_key: None,
+                base_device_key: None,
+                device_key: None,
+                stages: PipelineStageKeys::default(),
+                variant: PipelineVariantInputs::default(),
+            };
+        }
+        let pso_kind = match enc_kind {
+            kind::COMPUTE => "compute",
+            kind::DRAW => "graphics",
+            _ => "synthetic",
+        };
+        Self {
+            shader_key,
+            tag: None,
+            pso_kind,
+            pso_uid: 0,
+            portable_recipe_key: None,
+            base_device_key: None,
+            device_key: None,
+            stages: PipelineStageKeys::default(),
+            variant: PipelineVariantInputs::default(),
+        }
+    }
+}
+
+/// First dynamic contributor ID (`1..=12` are pre-assigned to `synth::*` constants for
+/// lock-free hot-path attribution of internal utility/copy/clear/ML passes).
+const FIRST_DYNAMIC_CONTRIB_ID: u32 = 13;
+
+/// Lock-free mapping from `synth::*` constants to fixed contributor IDs `1..=12`.
+#[inline]
+pub const fn synth_contrib_id(synth_key: u64) -> u32 {
+    match synth_key {
+        synth::CLEAR_CS => 1,
+        synth::CLEAR_UAV => 2,
+        synth::UPSCALE => 3,
+        synth::COPY_BLIT => 4,
+        synth::EI_EXPAND => 5,
+        synth::RT_ACCEL => 6,
+        synth::RT_RAYS => 7,
+        synth::CLEAR_PASS => 8,
+        synth::RESOLVE => 9,
+        synth::FILL_OCCL => 10,
+        synth::METALFX_TEMPORAL => 11,
+        synth::METALFX_SPATIAL => 12,
+        _ => 0,
+    }
+}
+
+const fn synth_key_from_contrib_id(id: u32) -> Option<u64> {
+    match id {
+        1 => Some(synth::CLEAR_CS),
+        2 => Some(synth::CLEAR_UAV),
+        3 => Some(synth::UPSCALE),
+        4 => Some(synth::COPY_BLIT),
+        5 => Some(synth::EI_EXPAND),
+        6 => Some(synth::RT_ACCEL),
+        7 => Some(synth::RT_RAYS),
+        8 => Some(synth::CLEAR_PASS),
+        9 => Some(synth::RESOLVE),
+        10 => Some(synth::FILL_OCCL),
+        11 => Some(synth::METALFX_TEMPORAL),
+        12 => Some(synth::METALFX_SPATIAL),
+        _ => None,
+    }
+}
+
+struct ContributorRegistry {
+    by_key: HashMap<ContributorKey, u32>,
+    entries: Vec<ContributorKey>,
+}
+
+fn contrib_registry() -> &'static RwLock<ContributorRegistry> {
+    static REG: OnceLock<RwLock<ContributorRegistry>> = OnceLock::new();
+    REG.get_or_init(|| {
+        RwLock::new(ContributorRegistry {
+            by_key: HashMap::with_capacity(256),
+            entries: Vec::with_capacity(256),
+        })
+    })
+}
+
+/// Intern a PSO or custom contributor identity, returning a stable non-zero contributor ID.
+pub fn intern_contributor(key: ContributorKey) -> u32 {
+    if key.pso_kind == "synthetic" && key.pso_uid == 0 && key.device_key.is_none() {
+        let sid = synth_contrib_id(key.shader_key);
+        if sid != 0 {
+            return sid;
+        }
+    }
+    let reg = contrib_registry();
+    if let Some(&id) = reg.read().unwrap().by_key.get(&key) {
+        return id;
+    }
+    let mut g = reg.write().unwrap();
+    if let Some(&id) = g.by_key.get(&key) {
+        return id;
+    }
+    let id = FIRST_DYNAMIC_CONTRIB_ID.saturating_add(g.entries.len() as u32);
+    g.entries.push(key.clone());
+    g.by_key.insert(key, id);
+    id
+}
+
+/// Resolve an interned contributor ID back to its full [`ContributorKey`].
+pub fn lookup_contributor(id: u32) -> Option<ContributorKey> {
+    if id == 0 {
+        return None;
+    }
+    if let Some(sk) = synth_key_from_contrib_id(id) {
+        return Some(ContributorKey::synthetic(sk));
+    }
+    let idx = id.checked_sub(FIRST_DYNAMIC_CONTRIB_ID)? as usize;
+    contrib_registry().read().unwrap().entries.get(idx).cloned()
+}
+
+fn intern_legacy_shader_contributor(enc_kind: u8, shader_key: u64) -> u32 {
+    let sid = synth_contrib_id(shader_key);
+    if sid != 0 {
+        return sid;
+    }
+    intern_contributor(ContributorKey::legacy(enc_kind, shader_key))
+}
+
+fn hash_contrib_group(enc_kind: u8, ids: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (enc_kind as u64);
+    for &id in ids {
+        h ^= id as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// One contributor's operation counts within a single GPU encoder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassContribCount {
+    pub contrib_id: u32,
+    pub draws: u32,
+    pub dispatches: u32,
+    pub icb: u32,
+}
+
 /// What one encoder recorded.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub struct PassMeta {
     pub kind: u8,
     /// Opening queue barrier: 0 none, 1 stage-masked, 2 all → all.
@@ -92,9 +316,55 @@ pub struct PassMeta {
     pub icb: u32,
     pub w: u32,
     pub h: u32,
-    /// Shader identity of the encoder's last dispatch/draw (low 64 bits of the
-    /// compiled shader cache key; graphics: VS key ^ PS key rotated).
+    /// First/representative 64-bit shader key for legacy single-shader callers and unit tests.
+    /// Multi-contributor attribution always uses [`Self::contributors`].
     pub shader: u64,
+    /// All unique PSO/synthetic contributors executed inside this encoder, preserving first-seen
+    /// order and exact per-contributor draw/dispatch/ICB counts.
+    pub contributors: Vec<PassContribCount>,
+}
+
+impl PassMeta {
+    /// Record work performed by `contrib_id` inside this encoder without overwriting earlier
+    /// contributors.
+    #[inline]
+    pub fn record_contributor(
+        &mut self,
+        contrib_id: u32,
+        shader_key: u64,
+        draws: u32,
+        dispatches: u32,
+        icb: u32,
+    ) {
+        self.draws = self.draws.saturating_add(draws);
+        self.dispatches = self.dispatches.saturating_add(dispatches);
+        self.icb = self.icb.saturating_add(icb);
+        if self.shader == 0 && shader_key != 0 {
+            self.shader = shader_key;
+        }
+        let cid = if contrib_id != 0 {
+            contrib_id
+        } else if shader_key != 0 {
+            intern_legacy_shader_contributor(self.kind, shader_key)
+        } else {
+            return;
+        };
+        if let Some(last) = self.contributors.last_mut() {
+            if last.contrib_id == cid {
+                last.draws = last.draws.saturating_add(draws);
+                last.dispatches = last.dispatches.saturating_add(dispatches);
+                last.icb = last.icb.saturating_add(icb);
+                return;
+            }
+        }
+        if let Some(existing) = self.contributors.iter_mut().find(|c| c.contrib_id == cid) {
+            existing.draws = existing.draws.saturating_add(draws);
+            existing.dispatches = existing.dispatches.saturating_add(dispatches);
+            existing.icb = existing.icb.saturating_add(icb);
+        } else {
+            self.contributors.push(PassContribCount { contrib_id: cid, draws, dispatches, icb });
+        }
+    }
 }
 
 struct PoolState {
@@ -249,6 +519,8 @@ pub struct PassLog {
     overflow: u32,
     /// Submission ordinal of the list within its frame.
     ord: u32,
+    /// Monotonic global submission sequence assigned in [`Self::submitted`].
+    submit_seq: u64,
     /// CPU times (mach ticks) of ExecuteCommandLists and of the commit.
     t_ecl: u64,
     t_commit: u64,
@@ -264,14 +536,22 @@ pub struct PassLog {
 }
 
 static LIST_ORD: AtomicU32 = AtomicU32::new(0);
+static SUBMIT_SEQ: AtomicU64 = AtomicU64::new(1);
 static SUBMIT_FRAME: AtomicU64 = AtomicU64::new(1);
 static NO_SLICE: AtomicU64 = AtomicU64::new(0);
 static FORCE_ENABLED: AtomicBool = AtomicBool::new(false);
 static WINDOW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static WINDOW_GEN_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Maximum number of per-submission GPU timeline records retained inside one capture window.
+const MAX_WINDOW_SUBMITS: usize = 16_384;
+
 unsafe extern "C" {
     fn mach_absolute_time() -> u64;
+    #[cfg(target_vendor = "apple")]
+    fn clock_gettime_nsec_np(clock_id: libc::clockid_t) -> u64;
+    #[cfg(target_vendor = "apple")]
+    fn pthread_threadid_np(thread: *mut libc::c_void, thread_id: *mut u64) -> i32;
 }
 
 /// CPU clock for submission times. Counter-heap timestamps on Apple GPUs
@@ -279,6 +559,47 @@ unsafe extern "C" {
 /// GPU times compare directly.
 pub fn mach_now() -> u64 {
     unsafe { mach_absolute_time() }
+}
+
+/// Monotonic host timestamp in nanoseconds (`CLOCK_UPTIME_RAW` on Apple, matching
+/// `win32_rt::hitch::now_ns()` and `mach_absolute_time()` scaled by `timestamp_frequency`).
+#[inline]
+pub fn host_now_ns() -> u64 {
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        0
+    }
+}
+
+/// Stable 64-bit OS thread ID for cross-crate caller correlation (`pthread_threadid_np` on Apple).
+#[inline]
+pub fn current_host_tid() -> u64 {
+    #[cfg(target_vendor = "apple")]
+    {
+        let mut tid = 0u64;
+        unsafe {
+            let _ = pthread_threadid_np(std::ptr::null_mut(), &mut tid);
+        }
+        tid
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        0
+    }
+}
+
+/// Current pass-timing measurement resolution label.
+#[inline]
+pub fn timing_resolution_label() -> &'static str {
+    if split() {
+        "per_operation_split"
+    } else {
+        "encoder_boundary"
+    }
 }
 
 /// A frame was presented (submissions before it have been made).
@@ -360,6 +681,7 @@ impl PassLog {
             next_slot: 0,
             overflow: 0,
             ord: 0,
+            submit_seq: 0,
             t_ecl: 0,
             t_commit: 0,
             queue: 0,
@@ -368,6 +690,11 @@ impl PassLog {
             window_gen: 0,
             window_tracked: false,
         })
+    }
+
+    #[inline]
+    pub fn ord(&self) -> u32 {
+        self.ord
     }
 
     pub fn heap(&self) -> &'static MtlCounterHeap {
@@ -403,6 +730,7 @@ impl PassLog {
 
     fn submitted_with_commit(&mut self, t_ecl: u64, t_commit: u64, queue: u8, wait: u8) {
         self.ord = LIST_ORD.fetch_add(1, Ordering::Relaxed);
+        self.submit_seq = SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed);
         self.t_ecl = t_ecl;
         self.t_commit = t_commit;
         self.queue = queue;
@@ -442,6 +770,27 @@ impl PassLog {
         &mut self.cur
     }
 
+    /// Record draw/dispatch/ICB work against `contrib_id` inside the currently open encoder
+    /// without overwriting earlier contributors.
+    #[inline]
+    pub fn record_work(
+        &mut self,
+        contrib_id: u32,
+        shader_key: u64,
+        draws: u32,
+        dispatches: u32,
+        icb: u32,
+    ) {
+        self.cur.record_contributor(contrib_id, shader_key, draws, dispatches, icb);
+    }
+
+    /// Record internal utility/copy/clear/expand work inside the currently open encoder.
+    #[inline]
+    pub fn record_util(&mut self, synth_key: u64, add_dispatches: u32) {
+        let cid = synth_contrib_id(synth_key);
+        self.cur.record_contributor(cid, synth_key, 0, add_dispatches, 0);
+    }
+
     /// The open encoder already recorded a dispatch, draw or ICB execution.
     pub fn has_work(&self) -> bool {
         self.open && self.cur.draws + self.cur.dispatches + self.cur.icb > 0
@@ -452,7 +801,7 @@ impl PassLog {
         if !std::mem::take(&mut self.open) {
             return None;
         }
-        self.metas.push(self.cur);
+        self.metas.push(std::mem::take(&mut self.cur));
         self.slots.push(self.cur_slot);
         Some(self.base() + self.cur_slot as usize + 1)
     }
@@ -472,6 +821,12 @@ impl PassLog {
         }
         let slot = self.next_slot;
         self.next_slot += 2;
+        let cid = synth_contrib_id(shader);
+        let contributors = if cid != 0 {
+            vec![PassContribCount { contrib_id: cid, draws: 0, dispatches: 1, icb: 0 }]
+        } else {
+            Vec::new()
+        };
         self.pending_ml = Some((
             PassMeta {
                 kind: kind::ML,
@@ -480,6 +835,7 @@ impl PassLog {
                 w,
                 h,
                 shader,
+                contributors,
                 ..PassMeta::default()
             },
             slot as u16,
@@ -546,10 +902,29 @@ struct PassAgg {
     excl: u64,
     gap: u64,
     n: u64,
+    mixed_n: u64,
     draws: u64,
     dispatches: u64,
     icb: u64,
     sync: [u64; 3],
+    /// Per-contributor `(draws, dispatches, icb)` summed across all instances in this bucket.
+    contribs: HashMap<u32, (u64, u64, u64)>,
+}
+
+#[derive(Default)]
+struct ContribAgg {
+    exclusive_dur: u64,
+    exclusive_excl: u64,
+    exclusive_n: u64,
+    exclusive_draws: u64,
+    exclusive_dispatches: u64,
+    exclusive_icb: u64,
+    mixed_enc_dur: u64,
+    mixed_enc_excl: u64,
+    mixed_n: u64,
+    mixed_draws: u64,
+    mixed_dispatches: u64,
+    mixed_icb: u64,
 }
 
 #[derive(Default)]
@@ -570,10 +945,16 @@ struct Agg {
     lists: u64,
     bad: u64,
     overflow: u64,
+    /// Count and duration of encoders with >1 distinct contributor (never billed to a single shader).
+    mixed_enc_n: u64,
+    mixed_enc_dur: u64,
     /// By (list ordinal in frame, encoder ordinal, kind, width, height).
     passes: HashMap<(u32, u32, u8, u32, u32), PassAgg>,
-    /// By (kind, shader key, width, height): split mode makes this per dispatch/draw.
-    shaders: HashMap<(u8, u64, u32, u32), PassAgg>,
+    /// By (kind, canonical sorted unique contributor IDs, width, height).
+    shader_groups: HashMap<(u8, Vec<u32>, u32, u32), PassAgg>,
+    /// Per-contributor rollup separating strict single-contributor exclusive timing from
+    /// containing mixed-encoder timing.
+    by_contributor: HashMap<u32, ContribAgg>,
     /// Submission latency by (list ordinal in frame, queue type, preceding wait kind).
     subs: HashMap<(u32, u8, u8), SubAgg>,
 }
@@ -619,6 +1000,7 @@ struct WindowState {
     pending_by_frame: BTreeMap<u64, u64>,
     no_slice: u64,
     state: State,
+    submits: Vec<SubmitTimelineRecord>,
 }
 
 impl WindowState {
@@ -631,6 +1013,7 @@ impl WindowState {
             pending_by_frame: BTreeMap::new(),
             no_slice: 0,
             state: State { agg: Agg::default(), last_end: 0, last_end_by_q: [0; 4] },
+            submits: Vec::new(),
         }
     }
 
@@ -747,7 +1130,11 @@ fn take_window_snapshot_locked(wg: &mut Option<WindowState>, frames: u64) -> Opt
     }
     let a = std::mem::take(&mut w.state.agg);
     let no_slice = std::mem::take(&mut w.no_slice);
-    Some(build_snapshot(&a, frames, no_slice, 40))
+    let mut submits = std::mem::take(&mut w.submits);
+    submits.sort_by_key(|s| (s.frame, s.submit_seq, s.list_ord));
+    let mut snap = build_snapshot(&a, frames, no_slice, 40);
+    snap.submit_timeline = submits;
+    Some(snap)
 }
 
 /// Consume the isolated capture window's resolved GPU pass timings averaged over `frames` frames.
@@ -770,7 +1157,54 @@ pub fn try_peek_window_snapshot(frames: u64) -> Option<PassTimingSnapshot> {
     if w.state.agg.lists == 0 {
         return None;
     }
-    Some(build_snapshot(&w.state.agg, frames, w.no_slice, 40))
+    let mut snap = build_snapshot(&w.state.agg, frames, w.no_slice, 40);
+    let mut submits = w.submits.clone();
+    submits.sort_by_key(|s| (s.frame, s.submit_seq, s.list_ord));
+    snap.submit_timeline = submits;
+    Some(snap)
+}
+
+fn effective_contributors(m: &PassMeta) -> Vec<PassContribCount> {
+    if !m.contributors.is_empty() {
+        return m.contributors.clone();
+    }
+    if m.shader != 0 {
+        let cid = intern_legacy_shader_contributor(m.kind, m.shader);
+        if cid != 0 {
+            return vec![PassContribCount {
+                contrib_id: cid,
+                draws: m.draws,
+                dispatches: m.dispatches,
+                icb: m.icb,
+            }];
+        }
+    }
+    Vec::new()
+}
+
+fn build_encoder_contributor_summaries(contribs: &[PassContribCount]) -> Vec<PassContributorSummary> {
+    let mut out: Vec<PassContributorSummary> = contribs
+        .iter()
+        .filter_map(|c| {
+            let key = lookup_contributor(c.contrib_id)?;
+            Some(PassContributorSummary {
+                contrib_id: c.contrib_id,
+                key,
+                draws: c.draws as f64,
+                dispatches: c.dispatches as f64,
+                icb: c.icb as f64,
+                draws_per_frame: c.draws as f64,
+                dispatches_per_frame: c.dispatches as f64,
+                icb_per_frame: c.icb as f64,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let ao = a.draws + a.dispatches + a.icb;
+        let bo = b.draws + b.dispatches + b.icb;
+        bo.total_cmp(&ao).then_with(|| a.contrib_id.cmp(&b.contrib_id))
+    });
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -786,6 +1220,25 @@ fn resolve_slice_into(
     copy_light: bool,
     freq: u128,
 ) {
+    resolve_slice_into_with_timeline(
+        st, ord, queue, wait, t_ecl, t_commit, metas, ts, copy_light, freq, None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_slice_into_with_timeline(
+    st: &mut State,
+    ord: u32,
+    queue: u8,
+    wait: u8,
+    t_ecl: u64,
+    t_commit: u64,
+    metas: &[PassMeta],
+    ts: &[u64],
+    copy_light: bool,
+    freq: u128,
+    mut timeline_out: Option<(&mut Vec<SubmitTimelineRecord>, u64, u64)>,
+) {
     let ns = |t: u64| (t as u128 * 1_000_000_000 / freq) as u64;
     let dns = |a: u64, b: u64| (a as i128 - b as i128) * 1_000_000_000 / freq as i128;
     if ts.len() < 2 * metas.len() {
@@ -795,6 +1248,15 @@ fn resolve_slice_into(
     let isolate_copy_q = copy_light && queue == 3;
     let mut prev_kind: Option<usize> = None;
     let mut prev_pass_end: u64 = 0;
+    let record_tl = timeline_out.as_ref().is_some_and(|(v, _, _)| v.len() < MAX_WINDOW_SUBMITS);
+    let mut tl_encoders: Vec<EncoderTimelineRecord> =
+        if record_tl { Vec::with_capacity(metas.len()) } else { Vec::new() };
+    let mut tl_gpu_start_ns: u64 = u64::MAX;
+    let mut tl_gpu_end_ns: u64 = 0;
+    let mut tl_busy_ns: u64 = 0;
+    let mut tl_idle_in_list_ns: u64 = 0;
+    let mut tl_list_gap_ns: u64 = 0;
+
     for (i, m) in metas.iter().enumerate() {
         let (mut s, mut e) = (ts[2 * i], ts[2 * i + 1]);
         // On Apple TBDR, a render pass that closed with 0 draws/ICBs may never
@@ -863,6 +1325,7 @@ fn resolve_slice_into(
             None => {
                 if !isolate_copy_q {
                     a.list_gap += gap;
+                    tl_list_gap_ns = gap;
                 }
                 let tc = if t_commit != 0 { t_commit } else { t_ecl };
                 let sa = a.subs.entry((ord, queue, wait)).or_default();
@@ -880,27 +1343,127 @@ fn resolve_slice_into(
                     a.kind_gap[k] += gap;
                     a.sync_gap[(m.sync as usize).min(2)] += gap;
                     a.trans_gap[pk][k] += gap;
+                    tl_idle_in_list_ns = tl_idle_in_list_ns.saturating_add(gap);
                 }
             }
         }
         prev_kind = Some(k);
+
+        let contribs = effective_contributors(m);
+        let mut group_ids: Vec<u32> = contribs.iter().map(|c| c.contrib_id).collect();
+        group_ids.sort_unstable();
+        group_ids.dedup();
+        let is_mixed = group_ids.len() > 1;
+        if is_mixed {
+            a.mixed_enc_n += 1;
+            a.mixed_enc_dur += dur;
+        }
+
         let p = a.passes.entry((ord, i as u32, m.kind, m.w, m.h)).or_default();
         p.dur += dur;
         p.excl += excl;
         p.gap += gap;
         p.n += 1;
+        if is_mixed {
+            p.mixed_n += 1;
+        }
         p.draws += m.draws as u64;
         p.dispatches += m.dispatches as u64;
         p.icb += m.icb as u64;
         p.sync[(m.sync as usize).min(2)] += 1;
-        let q = a.shaders.entry((m.kind, m.shader, m.w, m.h)).or_default();
+        for c in &contribs {
+            let e = p.contribs.entry(c.contrib_id).or_default();
+            e.0 += c.draws as u64;
+            e.1 += c.dispatches as u64;
+            e.2 += c.icb as u64;
+        }
+
+        let q = a.shader_groups.entry((m.kind, group_ids, m.w, m.h)).or_default();
         q.dur += dur;
         q.excl += excl;
         q.gap += gap;
         q.n += 1;
+        if is_mixed {
+            q.mixed_n += 1;
+        }
         q.draws += m.draws as u64;
         q.dispatches += m.dispatches as u64;
         q.icb += m.icb as u64;
+        for c in &contribs {
+            let e = q.contribs.entry(c.contrib_id).or_default();
+            e.0 += c.draws as u64;
+            e.1 += c.dispatches as u64;
+            e.2 += c.icb as u64;
+        }
+
+        if contribs.len() == 1 {
+            let c = contribs[0];
+            let ca = a.by_contributor.entry(c.contrib_id).or_default();
+            ca.exclusive_dur += dur;
+            ca.exclusive_excl += excl;
+            ca.exclusive_n += 1;
+            ca.exclusive_draws += c.draws as u64;
+            ca.exclusive_dispatches += c.dispatches as u64;
+            ca.exclusive_icb += c.icb as u64;
+        } else if contribs.len() > 1 {
+            for c in &contribs {
+                let ca = a.by_contributor.entry(c.contrib_id).or_default();
+                ca.mixed_enc_dur += dur;
+                ca.mixed_enc_excl += excl;
+                ca.mixed_n += 1;
+                ca.mixed_draws += c.draws as u64;
+                ca.mixed_dispatches += c.dispatches as u64;
+                ca.mixed_icb += c.icb as u64;
+            }
+        }
+
+        if record_tl {
+            let s_ns = ns(s);
+            let e_ns = ns(e);
+            tl_gpu_start_ns = tl_gpu_start_ns.min(s_ns);
+            tl_gpu_end_ns = tl_gpu_end_ns.max(e_ns);
+            if !isolate_copy_q {
+                tl_busy_ns = tl_busy_ns.saturating_add(excl);
+            }
+            tl_encoders.push(EncoderTimelineRecord {
+                enc_ord: i as u32,
+                kind: kind::NAMES[k],
+                sync: m.sync,
+                w: m.w,
+                h: m.h,
+                start_ts_ns: s_ns,
+                end_ts_ns: e_ns,
+                dur_us: dur as f64 / 1e3,
+                excl_us: excl as f64 / 1e3,
+                gap_us: gap as f64 / 1e3,
+                draws: m.draws,
+                dispatches: m.dispatches,
+                icb: m.icb,
+                mixed: is_mixed,
+                contributors: build_encoder_contributor_summaries(&contribs),
+            });
+        }
+    }
+
+    if record_tl && !tl_encoders.is_empty() {
+        if let Some((out, frame, submit_seq)) = timeline_out.as_mut() {
+            let tc = if t_commit != 0 { t_commit } else { t_ecl };
+            out.push(SubmitTimelineRecord {
+                frame: *frame,
+                submit_seq: *submit_seq,
+                list_ord: ord,
+                queue,
+                wait,
+                ecl_ts_ns: ns(t_ecl),
+                commit_ts_ns: ns(tc),
+                gpu_start_ts_ns: if tl_gpu_start_ns == u64::MAX { 0 } else { tl_gpu_start_ns },
+                gpu_end_ts_ns: tl_gpu_end_ns,
+                gpu_busy_us: tl_busy_ns as f64 / 1e3,
+                gpu_idle_in_list_us: tl_idle_in_list_ns as f64 / 1e3,
+                list_gap_us: tl_list_gap_ns as f64 / 1e3,
+                encoders: tl_encoders,
+            });
+        }
     }
 }
 
@@ -999,7 +1562,7 @@ pub fn resolve(mut logs: Vec<PassLog>) {
                         if w.accepts_frame(log.frame) {
                             w.state.agg.overflow += log.overflow as u64;
                             if let Some(ts) = ts_opt {
-                                resolve_slice_into(
+                                resolve_slice_into_with_timeline(
                                     &mut w.state,
                                     log.ord,
                                     log.queue,
@@ -1010,6 +1573,7 @@ pub fn resolve(mut logs: Vec<PassLog>) {
                                     ts,
                                     copy_light,
                                     freq,
+                                    Some((&mut w.submits, log.frame, log.submit_seq)),
                                 );
                             }
                         }
@@ -1032,9 +1596,10 @@ pub fn resolve(mut logs: Vec<PassLog>) {
 pub(crate) struct TestPassSummary {
     pub bad: u64,
     pub kind_n: [u64; kind::COUNT],
-    /// `(kind, shader_key, count, dispatches)`
+    /// `(kind, shader_key, count, dispatches)` (for mixed encoders, `shader_key == 0`).
     pub shaders: Vec<(u8, u64, u64, u64)>,
     pub raw_ts: Vec<(u64, u64)>,
+    pub snapshot: PassTimingSnapshot,
 }
 
 #[cfg(test)]
@@ -1061,14 +1626,97 @@ pub(crate) fn resolve_for_test_with(logs: Vec<PassLog>, copy_light: bool) -> Tes
     }
     let mut st = State { agg: Agg::default(), last_end: 0, last_end_by_q: [0; 4] };
     resolve_into(&mut st, &logs, copy_light);
+    let snapshot = build_snapshot(&st.agg, 1, 0, 64);
     let shaders = st
         .agg
-        .shaders
+        .shader_groups
         .into_iter()
-        .map(|((k, key, _w, _h), p)| (k, key, p.n, p.dispatches))
+        .map(|((k, cids, _w, _h), p)| {
+            let key = if cids.len() == 1 {
+                lookup_contributor(cids[0]).map_or(0, |ck| ck.shader_key)
+            } else {
+                0
+            };
+            (k, key, p.n, p.dispatches)
+        })
         .collect();
     drop(logs);
-    TestPassSummary { bad: st.agg.bad, kind_n: st.agg.kind_n, shaders, raw_ts }
+    TestPassSummary { bad: st.agg.bad, kind_n: st.agg.kind_n, shaders, raw_ts, snapshot }
+}
+
+/// One PSO/shader/synthetic contributor's counts within an encoder or encoder group.
+#[derive(Clone, Debug)]
+pub struct PassContributorSummary {
+    pub contrib_id: u32,
+    pub key: ContributorKey,
+    pub draws: f64,
+    pub dispatches: f64,
+    pub icb: f64,
+    pub draws_per_frame: f64,
+    pub dispatches_per_frame: f64,
+    pub icb_per_frame: f64,
+}
+
+/// Per-contributor GPU attribution separating strict single-contributor exclusive timing from
+/// containing mixed-encoder timing (never double-billing mixed encoders as exclusive time).
+#[derive(Clone, Debug)]
+pub struct ContributorPassSummary {
+    pub contrib_id: u32,
+    pub key: ContributorKey,
+    pub exclusive_dur_ms: f64,
+    pub exclusive_excl_ms: f64,
+    pub exclusive_enc_per_frame: f64,
+    pub mixed_encoder_dur_ms: f64,
+    pub mixed_encoder_excl_ms: f64,
+    pub mixed_enc_per_frame: f64,
+    pub exclusive_draws_per_frame: f64,
+    pub exclusive_dispatches_per_frame: f64,
+    pub exclusive_icb_per_frame: f64,
+    pub mixed_draws_per_frame: f64,
+    pub mixed_dispatches_per_frame: f64,
+    pub mixed_icb_per_frame: f64,
+    pub total_draws_per_frame: f64,
+    pub total_dispatches_per_frame: f64,
+    pub total_icb_per_frame: f64,
+}
+
+/// Per-encoder GPU timeline entry inside one submission (`CLOCK_UPTIME_RAW`-compatible ns).
+#[derive(Clone, Debug)]
+pub struct EncoderTimelineRecord {
+    pub enc_ord: u32,
+    pub kind: &'static str,
+    pub sync: u8,
+    pub w: u32,
+    pub h: u32,
+    pub start_ts_ns: u64,
+    pub end_ts_ns: u64,
+    pub dur_us: f64,
+    pub excl_us: f64,
+    pub gap_us: f64,
+    pub draws: u32,
+    pub dispatches: u32,
+    pub icb: u32,
+    pub mixed: bool,
+    pub contributors: Vec<PassContributorSummary>,
+}
+
+/// Per-submission GPU timeline record correlated by 1-based frame, `submit_seq`, `list_ord`,
+/// queue, wait, and `CLOCK_UPTIME_RAW`-compatible host/GPU nanosecond timestamps.
+#[derive(Clone, Debug)]
+pub struct SubmitTimelineRecord {
+    pub frame: u64,
+    pub submit_seq: u64,
+    pub list_ord: u32,
+    pub queue: u8,
+    pub wait: u8,
+    pub ecl_ts_ns: u64,
+    pub commit_ts_ns: u64,
+    pub gpu_start_ts_ns: u64,
+    pub gpu_end_ts_ns: u64,
+    pub gpu_busy_us: f64,
+    pub gpu_idle_in_list_us: f64,
+    pub list_gap_us: f64,
+    pub encoders: Vec<EncoderTimelineRecord>,
 }
 
 /// Per-encoder-kind GPU timing summary (averaged per frame).
@@ -1098,14 +1746,26 @@ pub struct PassEntryTiming {
     pub dispatches: f64,
     pub icb: f64,
     pub sync_counts: [u64; 3],
+    pub mixed: bool,
+    pub attribution: &'static str,
+    pub contributors: Vec<PassContributorSummary>,
 }
 
-/// One costliest shader/internal pass group averaged per frame.
+/// One costliest shader/internal encoder group averaged per frame.
+/// Single-contributor encoders have `mixed == false`, `attribution == "exclusive"` (or
+/// `"per_operation_split"`), and `shader_key` set. Multi-contributor batched encoders have
+/// `mixed == true`, `attribution == "mixed_encoder"`, `shader_key == 0`, `group_key != 0`,
+/// and `contributors` listing every participating PSO/variant with exact op counts.
 #[derive(Clone, Debug)]
 pub struct ShaderPassTiming {
     pub kind: &'static str,
     pub shader_key: u64,
+    pub group_key: u64,
     pub tag: Option<&'static str>,
+    pub mixed: bool,
+    pub attribution: &'static str,
+    pub contributor_count: usize,
+    pub contributors: Vec<PassContributorSummary>,
     pub w: u32,
     pub h: u32,
     pub dur_ms: f64,
@@ -1136,6 +1796,7 @@ pub struct SubmitLatencyTiming {
 #[derive(Clone, Debug, Default)]
 pub struct PassTimingSnapshot {
     pub frames: u64,
+    pub timing_resolution: &'static str,
     pub lists_per_frame: f64,
     pub busy_ms: f64,
     pub idle_in_list_ms: f64,
@@ -1144,10 +1805,14 @@ pub struct PassTimingSnapshot {
     pub bad: u64,
     pub overflow: u64,
     pub no_slice: u64,
+    pub mixed_encoder_count_per_frame: f64,
+    pub mixed_encoder_dur_ms: f64,
     pub by_kind: Vec<PassKindTiming>,
     pub top_passes: Vec<PassEntryTiming>,
     pub top_shaders: Vec<ShaderPassTiming>,
+    pub by_contributor: Vec<ContributorPassSummary>,
     pub submits: Vec<SubmitLatencyTiming>,
+    pub submit_timeline: Vec<SubmitTimelineRecord>,
 }
 
 /// Reset accumulated pass-timing aggregates without disturbing timeline continuity.
@@ -1160,10 +1825,52 @@ pub fn reset() {
     NO_SLICE.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+fn build_agg_contributor_summaries(
+    contribs: &HashMap<u32, (u64, u64, u64)>,
+    n: f64,
+    f: f64,
+) -> Vec<PassContributorSummary> {
+    let mut out: Vec<PassContributorSummary> = contribs
+        .iter()
+        .filter_map(|(&cid, &(draws, dispatches, icb))| {
+            let key = lookup_contributor(cid)?;
+            Some(PassContributorSummary {
+                contrib_id: cid,
+                key,
+                draws: draws as f64 / n,
+                dispatches: dispatches as f64 / n,
+                icb: icb as f64 / n,
+                draws_per_frame: draws as f64 / f,
+                dispatches_per_frame: dispatches as f64 / f,
+                icb_per_frame: icb as f64 / f,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        let ao = a.draws_per_frame + a.dispatches_per_frame + a.icb_per_frame;
+        let bo = b.draws_per_frame + b.dispatches_per_frame + b.icb_per_frame;
+        bo.total_cmp(&ao).then_with(|| a.contrib_id.cmp(&b.contrib_id))
+    });
+    out
+}
+
+fn attribution_label(is_mixed: bool, contrib_count: usize, is_split: bool) -> &'static str {
+    if is_mixed {
+        "mixed_encoder"
+    } else if contrib_count == 0 {
+        "empty_encoder"
+    } else if is_split {
+        "per_operation_split"
+    } else {
+        "exclusive"
+    }
+}
+
 fn build_snapshot(a: &Agg, frames: u64, no_slice: u64, max_entries: usize) -> PassTimingSnapshot {
     let f = frames.max(1) as f64;
     let ms = |ns: u64| ns as f64 / 1e6 / f;
     let gap_in: u64 = a.kind_gap.iter().sum();
+    let is_split = split();
 
     let mut by_kind = Vec::with_capacity(kind::COUNT);
     for k in 0..kind::COUNT {
@@ -1204,6 +1911,9 @@ fn build_snapshot(a: &Agg, frames: u64, no_slice: u64, max_entries: usize) -> Pa
         .take(max_entries)
         .map(|(&(lord, ord, k, w, h), p)| {
             let n = p.n.max(1) as f64;
+            let contributors = build_agg_contributor_summaries(&p.contribs, n, f);
+            let is_mixed = p.mixed_n > 0 || contributors.len() > 1;
+            let attribution = attribution_label(is_mixed, contributors.len(), is_split);
             PassEntryTiming {
                 list_ord: lord,
                 enc_ord: ord,
@@ -1219,24 +1929,45 @@ fn build_snapshot(a: &Agg, frames: u64, no_slice: u64, max_entries: usize) -> Pa
                 dispatches: p.dispatches as f64 / n,
                 icb: p.icb as f64 / n,
                 sync_counts: p.sync,
+                mixed: is_mixed,
+                attribution,
+                contributors,
             }
         })
         .collect();
 
-    let total_shader_dur: u64 = a.shaders.values().map(|p| p.dur).sum();
-    let mut shaders_vec: Vec<_> = a.shaders.iter().collect();
+    let total_shader_dur: u64 = a.shader_groups.values().map(|p| p.dur).sum();
+    let mut shaders_vec: Vec<_> = a.shader_groups.iter().collect();
     shaders_vec.sort_by(|x, y| y.1.dur.cmp(&x.1.dur));
     let top_shaders = shaders_vec
         .into_iter()
         .take(max_entries)
-        .map(|(&(k, key, w, h), p)| {
+        .map(|((k, cids, w, h), p)| {
             let n = p.n.max(1) as f64;
+            let contributors = build_agg_contributor_summaries(&p.contribs, n, f);
+            let is_mixed = cids.len() > 1;
+            let (shader_key, group_key, tag) = if cids.len() == 1 {
+                let ck = contributors.first().map(|c| &c.key);
+                let sk = ck.map_or(0, |c| c.shader_key);
+                let tg = ck.and_then(|c| c.tag);
+                (sk, sk, tg)
+            } else if cids.is_empty() {
+                (0, 0, None)
+            } else {
+                (0, hash_contrib_group(*k, cids), None)
+            };
+            let attribution = attribution_label(is_mixed, cids.len(), is_split);
             ShaderPassTiming {
-                kind: kind::NAMES[(k as usize).min(kind::COUNT - 1)],
-                shader_key: key,
-                tag: synth::name(key),
-                w,
-                h,
+                kind: kind::NAMES[(*k as usize).min(kind::COUNT - 1)],
+                shader_key,
+                group_key,
+                tag,
+                mixed: is_mixed,
+                attribution,
+                contributor_count: cids.len(),
+                contributors,
+                w: *w,
+                h: *h,
                 dur_ms: ms(p.dur),
                 excl_ms: ms(p.excl),
                 pct: p.dur as f64 * 100.0 / total_shader_dur.max(1) as f64,
@@ -1249,8 +1980,59 @@ fn build_snapshot(a: &Agg, frames: u64, no_slice: u64, max_entries: usize) -> Pa
         })
         .collect();
 
+    let mut contrib_vec: Vec<_> = a.by_contributor.iter().collect();
+    contrib_vec.sort_by(|x, y| {
+        y.1.exclusive_dur
+            .cmp(&x.1.exclusive_dur)
+            .then_with(|| y.1.mixed_enc_dur.cmp(&x.1.mixed_enc_dur))
+            .then_with(|| {
+                let yo = y.1.exclusive_draws
+                    + y.1.exclusive_dispatches
+                    + y.1.exclusive_icb
+                    + y.1.mixed_draws
+                    + y.1.mixed_dispatches
+                    + y.1.mixed_icb;
+                let xo = x.1.exclusive_draws
+                    + x.1.exclusive_dispatches
+                    + x.1.exclusive_icb
+                    + x.1.mixed_draws
+                    + x.1.mixed_dispatches
+                    + x.1.mixed_icb;
+                yo.cmp(&xo)
+            })
+            .then_with(|| x.0.cmp(y.0))
+    });
+    let by_contributor = contrib_vec
+        .into_iter()
+        .take(max_entries.saturating_mul(2))
+        .filter_map(|(&cid, ca)| {
+            let key = lookup_contributor(cid)?;
+            Some(ContributorPassSummary {
+                contrib_id: cid,
+                key,
+                exclusive_dur_ms: ms(ca.exclusive_dur),
+                exclusive_excl_ms: ms(ca.exclusive_excl),
+                exclusive_enc_per_frame: ca.exclusive_n as f64 / f,
+                mixed_encoder_dur_ms: ms(ca.mixed_enc_dur),
+                mixed_encoder_excl_ms: ms(ca.mixed_enc_excl),
+                mixed_enc_per_frame: ca.mixed_n as f64 / f,
+                exclusive_draws_per_frame: ca.exclusive_draws as f64 / f,
+                exclusive_dispatches_per_frame: ca.exclusive_dispatches as f64 / f,
+                exclusive_icb_per_frame: ca.exclusive_icb as f64 / f,
+                mixed_draws_per_frame: ca.mixed_draws as f64 / f,
+                mixed_dispatches_per_frame: ca.mixed_dispatches as f64 / f,
+                mixed_icb_per_frame: ca.mixed_icb as f64 / f,
+                total_draws_per_frame: (ca.exclusive_draws + ca.mixed_draws) as f64 / f,
+                total_dispatches_per_frame: (ca.exclusive_dispatches + ca.mixed_dispatches) as f64
+                    / f,
+                total_icb_per_frame: (ca.exclusive_icb + ca.mixed_icb) as f64 / f,
+            })
+        })
+        .collect();
+
     PassTimingSnapshot {
         frames: frames.max(1),
+        timing_resolution: timing_resolution_label(),
         lists_per_frame: a.lists as f64 / f,
         busy_ms: ms(a.busy),
         idle_in_list_ms: ms(gap_in),
@@ -1259,10 +2041,14 @@ fn build_snapshot(a: &Agg, frames: u64, no_slice: u64, max_entries: usize) -> Pa
         bad: a.bad,
         overflow: a.overflow,
         no_slice,
+        mixed_encoder_count_per_frame: a.mixed_enc_n as f64 / f,
+        mixed_encoder_dur_ms: ms(a.mixed_enc_dur),
         by_kind,
         top_passes,
         top_shaders,
+        by_contributor,
         submits,
+        submit_timeline: Vec::new(),
     }
 }
 
@@ -1371,27 +2157,83 @@ pub fn dump(frames: u64) {
             p.sync[2],
         );
     }
-    let total: u64 = a.shaders.values().map(|p| p.dur).sum();
-    let mut v: Vec<_> = a.shaders.into_iter().collect();
+    let total: u64 = a.shader_groups.values().map(|p| p.dur).sum();
+    let mut v: Vec<_> = a.shader_groups.into_iter().collect();
     v.sort_by(|x, y| y.1.dur.cmp(&x.1.dur));
-    for ((k, key, w, h), p) in v.into_iter().take(60) {
+    for ((k, cids, w, h), p) in v.into_iter().take(60) {
         let n = p.n.max(1) as f64;
-        let suffix = synth::name(key).map_or_else(String::new, |tag| format!(" [{tag}]"));
-        log::info!(
-            target: "d3d",
-            "passtime shader: dur={:6.3}ms/f ({:4.1}%) n/f={:5.1} mean={:6.1}us {} {:016x} {}x{} draws={:.1} disp={:.1} icb={:.1}{suffix}",
-            ms(p.dur),
-            p.dur as f64 * 100.0 / total.max(1) as f64,
-            p.n as f64 / f,
-            p.dur as f64 / 1e3 / n,
-            kind::NAMES[(k as usize).min(kind::COUNT - 1)],
-            key,
-            w,
-            h,
-            p.draws as f64 / n,
-            p.dispatches as f64 / n,
-            p.icb as f64 / n,
-        );
+        let kind_name = kind::NAMES[(k as usize).min(kind::COUNT - 1)];
+        if cids.len() == 1 {
+            let ck = lookup_contributor(cids[0]);
+            let key = ck.as_ref().map_or(0, |c| c.shader_key);
+            let suffix = ck.as_ref().and_then(|c| c.tag).map_or_else(String::new, |tag| format!(" [{tag}]"));
+            log::info!(
+                target: "d3d",
+                "passtime shader: dur={:6.3}ms/f ({:4.1}%) n/f={:5.1} mean={:6.1}us {} {:016x} {}x{} draws={:.1} disp={:.1} icb={:.1} [exclusive]{suffix}",
+                ms(p.dur),
+                p.dur as f64 * 100.0 / total.max(1) as f64,
+                p.n as f64 / f,
+                p.dur as f64 / 1e3 / n,
+                kind_name,
+                key,
+                w,
+                h,
+                p.draws as f64 / n,
+                p.dispatches as f64 / n,
+                p.icb as f64 / n,
+            );
+        } else if cids.is_empty() {
+            log::info!(
+                target: "d3d",
+                "passtime shader: dur={:6.3}ms/f ({:4.1}%) n/f={:5.1} mean={:6.1}us {} 0000000000000000 {}x{} draws={:.1} disp={:.1} icb={:.1} [empty_encoder]",
+                ms(p.dur),
+                p.dur as f64 * 100.0 / total.max(1) as f64,
+                p.n as f64 / f,
+                p.dur as f64 / 1e3 / n,
+                kind_name,
+                w,
+                h,
+                p.draws as f64 / n,
+                p.dispatches as f64 / n,
+                p.icb as f64 / n,
+            );
+        } else {
+            let gkey = hash_contrib_group(k, &cids);
+            let contribs = build_agg_contributor_summaries(&p.contribs, n, f);
+            let parts: Vec<String> = contribs
+                .iter()
+                .take(4)
+                .map(|c| {
+                    let lbl = c.key.tag.map_or_else(
+                        || format!("{:016x}", c.key.shader_key),
+                        |t| t.to_string(),
+                    );
+                    format!("{lbl}(d={:.1},c={:.1},i={:.1})", c.draws, c.dispatches, c.icb)
+                })
+                .collect();
+            let more = if contribs.len() > 4 {
+                format!(" +{} more", contribs.len() - 4)
+            } else {
+                String::new()
+            };
+            log::info!(
+                target: "d3d",
+                "passtime shader: dur={:6.3}ms/f ({:4.1}%) n/f={:5.1} mean={:6.1}us {} mixed:{:016x} ({} contribs) {}x{} draws={:.1} disp={:.1} icb={:.1} [{}{more}]",
+                ms(p.dur),
+                p.dur as f64 * 100.0 / total.max(1) as f64,
+                p.n as f64 / f,
+                p.dur as f64 / 1e3 / n,
+                kind_name,
+                gkey,
+                cids.len(),
+                w,
+                h,
+                p.draws as f64 / n,
+                p.dispatches as f64 / n,
+                p.icb as f64 / n,
+                parts.join(", "),
+            );
+        }
     }
 }
 
@@ -1899,5 +2741,141 @@ mod tests {
             let _ = wg.as_mut().unwrap().finish_submission(g22, 22);
         }
         assert!(take_window_snapshot(2).is_none());
+    }
+
+    #[test]
+    fn mixed_two_shader_encoder_preserves_all_contributors_and_reports_true_resolution() {
+        let freq = 1_000_000_000_u128; // 1 tick = 1 ns
+        let cs_a_key = ContributorKey {
+            shader_key: 0xaaaa_1111_2222_3333,
+            tag: None,
+            pso_kind: "compute",
+            pso_uid: 7001,
+            portable_recipe_key: Some(0x1000_0000_0000_0001_0000_0000_0000_000a),
+            base_device_key: Some(0xaaaa_0001),
+            device_key: Some(0xaaaa_0002),
+            stages: PipelineStageKeys { cs: Some(0xdead_0000_aaaa_1111_2222_3333), ..Default::default() },
+            variant: PipelineVariantInputs {
+                pin_tg: true,
+                threadgroup: [8, 8, 1],
+                immut_opt: true,
+                tbuf_has_read: true,
+                tbuf_read_mask: 0x3,
+                tbuf_spec_gen: 1,
+                ..Default::default()
+            },
+        };
+        let cs_b_key = ContributorKey {
+            shader_key: 0xbbbb_4444_5555_6666,
+            tag: None,
+            pso_kind: "compute",
+            pso_uid: 7002,
+            portable_recipe_key: Some(0x2000_0000_0000_0002_0000_0000_0000_000b),
+            base_device_key: Some(0xbbbb_0001),
+            device_key: Some(0xbbbb_0001),
+            stages: PipelineStageKeys { cs: Some(0xbeef_0000_bbbb_4444_5555_6666), ..Default::default() },
+            variant: PipelineVariantInputs {
+                pin_tg: true,
+                threadgroup: [16, 4, 1],
+                immut_opt: true,
+                ..Default::default()
+            },
+        };
+        let cid_a = intern_contributor(cs_a_key.clone());
+        let cid_b = intern_contributor(cs_b_key.clone());
+
+        // Encoder 0: mixed batched compute encoder with 3 dispatches of A and 2 dispatches of B (2.0 ms).
+        let mut mixed = PassMeta { kind: kind::COMPUTE, sync: 1, ..Default::default() };
+        mixed.record_contributor(cid_a, cs_a_key.shader_key, 0, 1, 0);
+        mixed.record_contributor(cid_a, cs_a_key.shader_key, 0, 2, 0);
+        mixed.record_contributor(cid_b, cs_b_key.shader_key, 0, 2, 0);
+        // Encoder 1: exclusive single-shader compute encoder with 4 dispatches of A (1.0 ms).
+        let mut solo = PassMeta { kind: kind::COMPUTE, sync: 1, ..Default::default() };
+        solo.record_contributor(cid_a, cs_a_key.shader_key, 0, 4, 0);
+
+        let metas = [mixed, solo];
+        let ts = [1_000_000, 3_000_000, 3_200_000, 4_200_000];
+        let mut st = State { agg: Agg::default(), last_end: 0, last_end_by_q: [0; 4] };
+        let mut timeline = Vec::new();
+        resolve_slice_into_with_timeline(
+            &mut st,
+            0,
+            0,
+            0,
+            800_000,
+            900_000,
+            &metas,
+            &ts,
+            false,
+            freq,
+            Some((&mut timeline, 7, 42)),
+        );
+        let mut snap = build_snapshot(&st.agg, 1, 0, 32);
+        snap.submit_timeline = timeline;
+
+        assert_eq!(snap.timing_resolution, "encoder_boundary");
+        assert!((snap.mixed_encoder_count_per_frame - 1.0).abs() < 1e-6);
+        assert!((snap.mixed_encoder_dur_ms - 2.0).abs() < 1e-6);
+        assert_eq!(snap.top_shaders.len(), 2);
+
+        // Mixed group must NOT bill its 2.0 ms exclusively to the last shader (cs_b).
+        let g_mixed = snap.top_shaders.iter().find(|s| s.mixed).expect("mixed group");
+        assert_eq!(g_mixed.attribution, "mixed_encoder");
+        assert_eq!(g_mixed.shader_key, 0);
+        assert_ne!(g_mixed.group_key, 0);
+        assert_eq!(g_mixed.contributor_count, 2);
+        assert!((g_mixed.dur_ms - 2.0).abs() < 1e-6);
+        assert!((g_mixed.dispatches - 5.0).abs() < 1e-6);
+        let ca = g_mixed.contributors.iter().find(|c| c.contrib_id == cid_a).expect("cs_a in mixed");
+        let cb = g_mixed.contributors.iter().find(|c| c.contrib_id == cid_b).expect("cs_b in mixed");
+        assert!((ca.dispatches - 3.0).abs() < 1e-6);
+        assert!((cb.dispatches - 2.0).abs() < 1e-6);
+        assert_eq!(ca.key.stages.cs, cs_a_key.stages.cs);
+        assert_eq!(ca.key.portable_recipe_key, cs_a_key.portable_recipe_key);
+        assert_eq!(ca.key.variant.tbuf_spec_gen, 1);
+        assert_eq!(cb.key.stages.cs, cs_b_key.stages.cs);
+
+        // Single-shader group is honestly marked exclusive.
+        let g_solo = snap.top_shaders.iter().find(|s| !s.mixed).expect("exclusive group");
+        assert_eq!(g_solo.attribution, "exclusive");
+        assert_eq!(g_solo.shader_key, cs_a_key.shader_key);
+        assert!((g_solo.dur_ms - 1.0).abs() < 1e-6);
+        assert!((g_solo.dispatches - 4.0).abs() < 1e-6);
+
+        // Per-contributor rollup strictly separates exclusive timing from mixed-encoder bounds.
+        let r_a = snap.by_contributor.iter().find(|c| c.contrib_id == cid_a).expect("rollup A");
+        assert!((r_a.exclusive_dur_ms - 1.0).abs() < 1e-6);
+        assert!((r_a.mixed_encoder_dur_ms - 2.0).abs() < 1e-6);
+        assert!((r_a.exclusive_dispatches_per_frame - 4.0).abs() < 1e-6);
+        assert!((r_a.mixed_dispatches_per_frame - 3.0).abs() < 1e-6);
+        assert!((r_a.total_dispatches_per_frame - 7.0).abs() < 1e-6);
+
+        let r_b = snap.by_contributor.iter().find(|c| c.contrib_id == cid_b).expect("rollup B");
+        assert!((r_b.exclusive_dur_ms - 0.0).abs() < 1e-6, "shader B never ran solo");
+        assert!((r_b.mixed_encoder_dur_ms - 2.0).abs() < 1e-6);
+        assert!((r_b.mixed_dispatches_per_frame - 2.0).abs() < 1e-6);
+        assert!((r_b.total_dispatches_per_frame - 2.0).abs() < 1e-6);
+
+        // Submission timeline carries correlated frame, submit_seq, and per-encoder contributors.
+        assert_eq!(snap.submit_timeline.len(), 1);
+        let sub = &snap.submit_timeline[0];
+        assert_eq!(sub.frame, 7);
+        assert_eq!(sub.submit_seq, 42);
+        assert_eq!(sub.encoders.len(), 2);
+        assert!(sub.encoders[0].mixed);
+        assert_eq!(sub.encoders[0].contributors.len(), 2);
+        assert!(!sub.encoders[1].mixed);
+
+        // Clock domain compatibility check on Apple Silicon hardware.
+        if super::super::device().is_some() {
+            let f_hw = super::super::query::timestamp_frequency().max(1) as u128;
+            let t_mach_ns = (mach_now() as u128 * 1_000_000_000 / f_hw) as u64;
+            let t_host_ns = host_now_ns();
+            let diff_ns = t_mach_ns.abs_diff(t_host_ns);
+            assert!(
+                diff_ns < 5_000_000,
+                "mach_now scaled by queryTimestampFrequency ({t_mach_ns}) must align with CLOCK_UPTIME_RAW ({t_host_ns}), diff={diff_ns}ns"
+            );
+        }
     }
 }

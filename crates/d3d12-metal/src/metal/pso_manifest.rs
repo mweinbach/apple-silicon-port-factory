@@ -108,6 +108,150 @@ fn blend_from_portable(b: PortableBlendDesc) -> BlendDesc {
     }
 }
 
+/// Process-wide cache mapping `RootSignature::hash()` to its canonical RTS0 blob `hash128`,
+/// used by opt-in profiler attribution to compute portable `PsoManifest` recipe keys without
+/// touching disk or repeating `to_rts0()` allocations.
+fn cached_rs_blob_hash(rs: &RootSignature) -> u128 {
+    static CACHE: OnceLock<RwLock<HashMap<u128, u128>>> = OnceLock::new();
+    let map = CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let canonical = rs.hash();
+    if let Some(&h) = map.read().unwrap().get(&canonical) {
+        return h;
+    }
+    let h = hash128(&rs.desc().to_rts0());
+    map.write().unwrap().insert(canonical, h);
+    h
+}
+
+/// Pure portable `PsoManifest` recipe key (`hash128(encode_recipe(...))`) for a compute PSO.
+pub(crate) fn compute_recipe_key(
+    rs: &RootSignature,
+    cs_dxil: &[u8],
+    pin_tg: bool,
+    immut_opt: bool,
+) -> u128 {
+    let recipe = PsoRecipe::Compute {
+        rs_hash: cached_rs_blob_hash(rs),
+        cs_hash: hash128(cs_dxil),
+        pin_tg,
+        immut_opt,
+    };
+    hash128(&encode_recipe(&recipe))
+}
+
+/// Pure portable `PsoManifest` recipe key for a graphics PSO.
+pub(crate) fn graphics_recipe_key(
+    rs: &RootSignature,
+    d: &GraphicsDesc,
+    lazy_icb: bool,
+    with_icb: bool,
+    immut_opt: bool,
+    pso_opt_v2: bool,
+) -> u128 {
+    let recipe = PsoRecipe::Graphics {
+        rs_hash: cached_rs_blob_hash(rs),
+        vs_hash: hash128(d.vs),
+        ps_hash: d.ps.map(hash128),
+        blend: blend_to_portable(d.blend),
+        sample_mask: d.sample_mask,
+        input_layout: d.input_layout.clone(),
+        strip_cut: d.strip_cut,
+        topology_type: d.topology_type,
+        rtv_formats: d.rtv_formats.clone(),
+        dsv_format: d.dsv_format,
+        sample_count: d.sample_count,
+        lazy_icb,
+        with_icb,
+        immut_opt,
+        pso_opt_v2,
+    };
+    hash128(&encode_recipe(&recipe))
+}
+
+/// Pure portable `PsoManifest` recipe key for a mesh PSO.
+pub(crate) fn mesh_recipe_key(
+    rs: &RootSignature,
+    d: &MeshDesc,
+    with_icb: bool,
+    immut_opt: bool,
+    pso_opt_v2: bool,
+) -> u128 {
+    let recipe = PsoRecipe::Mesh {
+        rs_hash: cached_rs_blob_hash(rs),
+        as_hash: d.amplification.map(hash128),
+        ms_hash: hash128(d.mesh),
+        ps_hash: d.pixel.map(hash128),
+        blend: blend_to_portable(d.blend),
+        sample_mask: d.sample_mask,
+        rtv_formats: d.rtv_formats.clone(),
+        dsv_format: d.dsv_format,
+        sample_count: d.sample_count,
+        with_icb,
+        immut_opt,
+        pso_opt_v2,
+    };
+    hash128(&encode_recipe(&recipe))
+}
+
+/// Pure portable `PsoManifest` recipe key for a geometry-emulated graphics PSO.
+pub(crate) fn geometry_recipe_key(
+    rs: &RootSignature,
+    d: &GraphicsDesc,
+    gs_dxil: &[u8],
+    immut_opt: bool,
+    pso_opt_v2: bool,
+) -> u128 {
+    let recipe = PsoRecipe::Geometry {
+        rs_hash: cached_rs_blob_hash(rs),
+        vs_hash: hash128(d.vs),
+        gs_hash: hash128(gs_dxil),
+        ps_hash: d.ps.map(hash128),
+        blend: blend_to_portable(d.blend),
+        sample_mask: d.sample_mask,
+        input_layout: d.input_layout.clone(),
+        strip_cut: d.strip_cut,
+        topology_type: d.topology_type,
+        rtv_formats: d.rtv_formats.clone(),
+        dsv_format: d.dsv_format,
+        sample_count: d.sample_count,
+        immut_opt,
+        pso_opt_v2,
+    };
+    hash128(&encode_recipe(&recipe))
+}
+
+/// Pure portable `PsoManifest` recipe key for a tessellation-emulated graphics PSO.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tessellation_recipe_key(
+    rs: &RootSignature,
+    d: &GraphicsDesc,
+    hs_dxil: &[u8],
+    ds_dxil: &[u8],
+    gs_dxil: Option<&[u8]>,
+    immut_opt: bool,
+    pso_opt_v2: bool,
+) -> u128 {
+    let recipe = PsoRecipe::Tessellation {
+        rs_hash: cached_rs_blob_hash(rs),
+        vs_hash: hash128(d.vs),
+        hs_hash: hash128(hs_dxil),
+        ds_hash: hash128(ds_dxil),
+        gs_hash: gs_dxil.map(hash128),
+        ps_hash: d.ps.map(hash128),
+        blend: blend_to_portable(d.blend),
+        sample_mask: d.sample_mask,
+        input_layout: d.input_layout.clone(),
+        strip_cut: d.strip_cut,
+        topology_type: d.topology_type,
+        rtv_formats: d.rtv_formats.clone(),
+        dsv_format: d.dsv_format,
+        sample_count: d.sample_count,
+        immut_opt,
+        pso_opt_v2,
+    };
+    hash128(&encode_recipe(&recipe))
+}
+
 // ---------------------------------------------------------------------------
 // Writer (runtime recording) + Reader (new-device prewarming)
 // ---------------------------------------------------------------------------

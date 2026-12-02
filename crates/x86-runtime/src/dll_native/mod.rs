@@ -405,6 +405,39 @@ pub fn in_ro_section(code: u64, a: u64, len: u64) -> bool {
     RO_SECTIONS.read().is_ok_and(|v| v.iter().any(|(img, secs)| hit(*img, secs)))
 }
 
+/// Temporarily register a PE image's read-only sections under `logical_base` for offline AOT
+/// block inspection when the PE is mapped at `mapped_base != logical_base`.
+pub(crate) unsafe fn register_offline_ro_sections(
+    mapped_base: usize,
+    size: usize,
+    logical_base: usize,
+) {
+    let raw = pe_ro_sections(mapped_base, size);
+    if raw.is_empty() {
+        return;
+    }
+    let shifted: Vec<(usize, usize)> = raw
+        .into_iter()
+        .map(|(s, e)| {
+            (
+                logical_base.wrapping_add(s - mapped_base),
+                logical_base.wrapping_add(e - mapped_base),
+            )
+        })
+        .collect();
+    if let Ok(mut g) = RO_SECTIONS.write() {
+        g.retain(|(img, _)| *img != (logical_base, size));
+        g.push(((logical_base, size), shifted));
+    }
+}
+
+/// Remove entries added by [`register_offline_ro_sections`].
+pub(crate) fn unregister_offline_ro_sections(logical_base: usize, size: usize) {
+    if let Ok(mut g) = RO_SECTIONS.write() {
+        g.retain(|(img, _)| *img != (logical_base, size));
+    }
+}
+
 /// MSVC x64 `__chkstk` (`chkstk.asm`, 78 bytes): saves `r10`/`r11` at `[rsp-0x10..rsp)`,
 /// computes `r10 = (rsp + 8).saturating_sub(rax)`, compares against `gs:[0x10]` (`TEB.StackLimit`),
 /// probes any crossed pages downward by `0x1000` with `mov byte ptr [r11], 0`, restores

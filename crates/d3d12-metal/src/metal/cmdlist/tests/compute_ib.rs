@@ -1007,6 +1007,8 @@ fn g41_vs_buf_defer_exact_skips_fullscreen_vs_barrier_and_fires_on_indexed_or_cb
     let pso_cbv = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_fs.pso.clone(),
         rs: pso_fs.rs.clone(),
         raster: pso_fs.raster,
@@ -1740,6 +1742,8 @@ fn g42_sm66_gfx_stage_exact_skips_false_vs_tex_and_buf_stalls_and_uav_splits_on_
     let pso_sm66 = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,
@@ -2420,6 +2424,7 @@ fn g43_stage_a_sm66_cs_stage_exact_narrows_dead_ro_classes_without_cs_end_after_
     let pso_sm66 = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         shader: pso_base.shader.clone(),
@@ -2570,6 +2575,8 @@ fn g43_stage_b_list_start_render_split_splits_first_render_and_protects_later_ve
     let pso_vs_tex = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_no_tex.pso.clone(),
         rs: pso_no_tex.rs.clone(),
         raster: pso_no_tex.raster,
@@ -3211,6 +3218,8 @@ fn g44_rp_keep_write_exact_ps_uav_preserves_cs_uav_mid_skip_under_dom_fold_on_gp
     let pso_ps_uav = Arc::new(GraphicsPipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
+        icb_contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: pso_base.pso.clone(),
         rs: pso_base.rs.clone(),
         raster: pso_base.raster,

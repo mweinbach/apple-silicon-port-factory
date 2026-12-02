@@ -967,14 +967,15 @@ impl CommandList {
                     self.collect_batch_qbarriers(eff_reads, MTLStages::Vertex);
                     self.rp_sync.cur_draw_exact_valid = false;
                 }
-                if let Some(m) = self.pt_cur() {
-                    m.draws += 1;
-                    if matches!(seg.op, DrawOp::Icb { .. }) {
-                        m.icb += 1;
-                    }
-                    m.shader = seg.pso.vs.key as u64
-                        ^ seg.pso.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
-                }
+                let is_icb = matches!(seg.op, DrawOp::Icb { .. });
+                let cid = if is_icb {
+                    seg.pso.active_icb_contrib_id()
+                } else {
+                    seg.pso.active_contrib_id()
+                };
+                let sk = seg.pso.vs.key as u64
+                    ^ seg.pso.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+                self.pt_record_work(cid, sk, 1, 0, u32::from(is_icb));
             }
             qbs.extend(std::mem::take(&mut self.icb.icb_qbarriers));
         }
@@ -1831,14 +1832,11 @@ impl CommandList {
             } else {
                 self.compute().ok_or("compute encoder")?
             };
-            if let Some(m) = self.pt_cur() {
-                m.dispatches += max_count;
-                m.shader = pso.shader.key as u64;
-            }
             let (mtl_pso, gen) = pso.active_pso_with_gen()?;
             e.setComputePipelineState(&mtl_pso);
             self.compute_pso_bound = true;
             self.compute_pso_tbuf_gen = Some(gen);
+            self.pt_record_work(pso.active_contrib_id(), pso.shader.key as u64, 0, max_count, 0);
             self.bind_table(root);
             let tg = MTLSize {
                 width: pso.threadgroup[0] as usize,
@@ -2667,12 +2665,9 @@ impl CommandList {
             );
             self.collect_batch_qbarriers(eff_reads, MTLStages::Vertex);
             self.rp_sync.cur_draw_exact_valid = false;
-            if let Some(m) = self.pt_cur() {
-                m.draws += 1;
-                m.icb += 1;
-                m.shader =
-                    p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
-            }
+            let sk =
+                p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+            self.pt_record_work(p.active_icb_contrib_id(), sk, 1, 0, 1);
             let dyn_idx = self.record_batch_dyn_idx();
             self.icb.icb_segs.push(DrawSeg {
                 pso: p,
@@ -2789,9 +2784,9 @@ impl CommandList {
         self.rp_sync
             .enc_render_cache
             .apply_pso(&e, &icb_pso, self.opts.opt_fast_enc_state);
-        if let Some(m) = self.pt_cur() {
-            m.icb += 1;
-        }
+        let icb_sk =
+            p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        self.pt_record_work(p.active_icb_contrib_id(), icb_sk, 0, 0, 1);
         unsafe { e.executeCommandsInBuffer_indirectBuffer(&icb, q.range_out) };
         self.icb.enc_used_icb = true;
         // ICB commands bind their own buffers: restore the encoder's table
@@ -2979,9 +2974,10 @@ impl CommandList {
         self.rp_sync
             .enc_render_cache
             .apply_pso(&e, &icb_pso, self.opts.opt_fast_enc_state);
-        if let Some(m) = self.pt_cur() {
-            m.icb += 1;
-        }
+        let mesh_icb_sk = p.mesh.key as u64
+            ^ p.pixel.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1))
+            ^ p.amplification.as_ref().map_or(0, |s| (s.key as u64).rotate_left(2));
+        self.pt_record_work(p.active_icb_contrib_id(), mesh_icb_sk, 0, 0, 1);
         unsafe { e.executeCommandsInBuffer_indirectBuffer(&icb, q.range_out) };
         self.icb.enc_used_icb = true;
         // Restore the encoder's argument table and dirty flags after ICB execution.

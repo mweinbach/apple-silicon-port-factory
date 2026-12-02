@@ -135,6 +135,11 @@ pub(super) struct Module {
     watch_struct_gen: u32,
     /// Image overlapped run-time code: every block dead.
     killed: bool,
+    /// AOT cache identity (`aot_file`, `key_id`, `format_version`, `image_hash`, `codegen_hash`, `knobs`).
+    identity: super::pc_map::AotModuleIdentity,
+    /// Optional lazily loaded opt-in `.pcmap` sidecar matching [`Self::identity`] (`None` when
+    /// absent or not yet probed; normal non-profiling runs never touch the filesystem).
+    pc_map: std::sync::OnceLock<Option<std::sync::Arc<super::pc_map::PcMapImage>>>,
     /// Removed (tests).
     pub(super) gone: bool,
     /// Test module installed by this thread (tests only touch their own modules).
@@ -2223,6 +2228,18 @@ unsafe fn install_image_opts(
         watch_blocks: Vec::new(),
         watch_struct_gen: sg_before,
         killed: false,
+        identity: super::pc_map::AotModuleIdentity {
+            module: name.to_string(),
+            aot_file: format!("{name}-inmemory.aot"),
+            key_id: 0,
+            format_version: super::format::FORMAT_VERSION,
+            image_hash: [0, 0],
+            image_base: base as u64,
+            image_size: size as u64,
+            codegen_hash: codegen_hash(),
+            knobs: jit::aot_knob_bits(),
+        },
+        pc_map: std::sync::OnceLock::new(),
         gone: false,
         owner: test.then(|| std::thread::current().id()),
     };
@@ -2547,6 +2564,7 @@ fn unlinked_reasons(d: &Dir, mi: usize) -> [usize; 4] {
 struct DecodedModule {
     path: PathBuf,
     from_fallback: bool,
+    identity: super::pc_map::AotModuleIdentity,
     img: Image,
     flags: u32,
     /// Retained mmap/backing file when either `img.code` was not copied to heap (so
@@ -2588,6 +2606,12 @@ unsafe fn read_and_decode_module(
         log::warn!("emu aot: {name}: {} has a different key; ignored", path.display());
         return None;
     }
+    let format_version = if bytes.len() >= 12 {
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])
+    } else {
+        super::format::FORMAT_VERSION
+    };
+    let identity = super::pc_map::AotModuleIdentity::from_key(name, key, format_version);
     log::info!(
         "emu aot: {name}: read {} KiB in {:.1} ms",
         bytes.len() >> 10,
@@ -2596,7 +2620,7 @@ unsafe fn read_and_decode_module(
     let pending = flags & FLAG_VERIFY_PENDING != 0;
     let need_raw_code = img.code.is_empty() && img.code_bytes() > 0;
     let backing = (need_raw_code || (pending && !from_fallback)).then_some((bytes, code_byte_off));
-    Some(DecodedModule { path, from_fallback, img, flags, backing })
+    Some(DecodedModule { path, from_fallback, identity, img, flags, backing })
 }
 
 /// Invalidate instruction caches across `regions` (`(lo, hi)` byte spans), fanning out
@@ -2756,7 +2780,7 @@ unsafe fn install_decoded_module(
     decoded: DecodedModule,
     defer_probe: bool,
 ) -> Option<usize> {
-    let DecodedModule { path, from_fallback, img, flags, backing } = decoded;
+    let DecodedModule { path, from_fallback, identity, img, flags, backing } = decoded;
     if !from_fallback {
         touch(&path);
     }
@@ -2777,6 +2801,7 @@ unsafe fn install_decoded_module(
         };
         install_image_opts(name, base, size, img, raw_code, verify, false, defer_probe)?
     };
+    set_module_identity(r.mi, identity);
     if pending {
         let cleared = !from_fallback
             && r.mismatches == 0
@@ -3119,6 +3144,107 @@ fn resolve_host_pc_detail(pc: usize) -> Option<(String, usize, u64, u32)> {
         return Some((m.name.clone(), m.base, 0, 0x2000_0000 | (off as u32 & 0x1FFF_FFFF)));
     }
     None
+}
+
+/// Attach a decoded [`super::pc_map::AotModuleIdentity`] to an installed module slot `mi`.
+pub(super) fn set_module_identity(mi: usize, identity: super::pc_map::AotModuleIdentity) {
+    if let Ok(mut g) = DIR.write() {
+        if let Some(m) = g.as_mut().and_then(|d| d.modules.get_mut(mi)) {
+            m.identity = identity;
+        }
+    }
+}
+
+/// Return identities of all currently live AOT modules (non-blocking best-effort snapshot).
+pub fn live_module_identities() -> Vec<super::pc_map::AotModuleIdentity> {
+    let Ok(g) = DIR.try_read() else {
+        return Vec::new();
+    };
+    let Some(d) = g.as_ref() else {
+        return Vec::new();
+    };
+    d.modules
+        .iter()
+        .filter(|m| !m.gone && !m.killed)
+        .map(|m| m.identity.clone())
+        .collect()
+}
+
+/// Opt-in runtime native PC site resolver (`(module_name, block_rva, sub_off)` ->
+/// [`super::pc_map::ResolvedPcSite`]).
+///
+/// Uses an opt-in `.pcmap` sidecar if present on disk for this module's exact [`AotKey`],
+/// otherwise falls back seamlessly to backward-compatible on-demand single-block reconstruction
+/// verified against the live `BlockEnt` and live `MAP_JIT` ARM64 instruction word.
+pub fn resolve_live_pc_site(
+    module: &str,
+    block_rva: u64,
+    sub_off: u32,
+) -> Option<super::pc_map::ResolvedPcSite> {
+    let g = DIR.try_read().ok()?;
+    let d = g.as_ref()?;
+    let m = d
+        .modules
+        .iter()
+        .find(|m| !m.gone && !m.killed && m.name.eq_ignore_ascii_case(module))?;
+    let block_ip = (m.base as u64).wrapping_add(block_rva);
+    let block = if m.img.blocks_sorted {
+        m.img
+            .blocks
+            .binary_search_by_key(&block_ip, |b| b.ip)
+            .ok()
+            .map(|i| &m.img.blocks[i])
+    } else {
+        m.img.blocks.iter().find(|b| b.ip == block_ip)
+    }?;
+    let (section, offset) = super::pc_map::decode_sub_off(sub_off);
+    let live_word = {
+        let base_off = match section {
+            jit::NativeSpanSection::Hot => {
+                if (offset as u64) < (block.main as u64) * 4 {
+                    Some(block.code_off + offset)
+                } else {
+                    None
+                }
+            }
+            jit::NativeSpanSection::Cold => {
+                let cold_bytes = (block.words.saturating_sub(block.main) as u64) * 4;
+                if (offset as u64) < cold_bytes {
+                    Some(block.cold_off + offset)
+                } else {
+                    None
+                }
+            }
+        };
+        base_off.map(|img_off| {
+            let addr = m.host_addr(img_off);
+            unsafe { core::ptr::read_unaligned(addr as *const u32) }
+        })
+    };
+    let pcmap = if m.identity.key_id != 0 {
+        let key = AotKey {
+            image_hash: m.identity.image_hash,
+            image_base: m.identity.image_base,
+            image_size: m.identity.image_size,
+            codegen_hash: m.identity.codegen_hash,
+            knobs: m.identity.knobs,
+        };
+        m.pc_map
+            .get_or_init(|| super::pc_map::read_pcmap_file(&m.name, &key).map(std::sync::Arc::new))
+            .as_deref()
+    } else {
+        None
+    };
+    Some(super::pc_map::resolve_live_block_site(
+        &m.identity,
+        m.base,
+        m.size,
+        &m.img,
+        block,
+        live_word,
+        pcmap,
+        sub_off,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------

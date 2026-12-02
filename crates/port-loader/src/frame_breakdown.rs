@@ -17,13 +17,20 @@
 //!    `d3d12_metal::metal::passtiming` (by encoder kind, top passes, top shaders/MetalFX,
 //!    barrier idle, and submission latencies).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-use d3d12_metal::metal::passtiming::PassTimingSnapshot;
+use d3d12_metal::metal::passtiming::{
+    ContributorKey, PassContributorSummary, PassTimingSnapshot, SubmitTimelineRecord,
+};
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+use d3d12_metal::metal::pipeline::lifecycle::{
+    CacheOutcomeKind, PipelineBuildReason, PipelineLifecycleEvent, PipelineLifecycleSnapshot,
+};
+use x86_runtime::pc_sample::PcSampleWindowSnapshot;
 
 /// Inclusive-start, optional exclusive-end (or inclusive via `..=`) 1-based frame window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,6 +261,8 @@ struct ThreadAccum {
 struct FrameRecord {
     frame: u32,
     elapsed_ms: f64,
+    host_start_ts_ns: u64,
+    host_end_ts_ns: u64,
     dt_ms: f64,
     present_ms: f64,
     cpu_non_present_ms: f64,
@@ -275,6 +284,9 @@ struct FrameRecord {
     host_to_guest_calls: u64,
     d3d12_ecl_calls: u64,
     d3d12_submit_cbs: u64,
+    lse2_traps: u64,
+    lse2_patched: u64,
+    lse2_repeat: u64,
 }
 
 struct PrevSnapshot {
@@ -284,6 +296,8 @@ struct PrevSnapshot {
     cs_flush_ns: u64,
     ecl_calls: u64,
     submit_cbs: u64,
+    lse2_total: u64,
+    lse2_patched: u64,
     jit: x86_runtime::emu::FrameJitSnapshot,
     aot_kills: u64,
     bridge: x86_runtime::emu::BridgeCallCounters,
@@ -293,6 +307,7 @@ struct PrevSnapshot {
 struct BreakdownState {
     path: PathBuf,
     range: FrameRange,
+    pc_sample_hz: u64,
     exe: String,
     game_dir: String,
     manifest: String,
@@ -305,8 +320,14 @@ struct BreakdownState {
     submit_tid: u32,
     frames: Vec<FrameRecord>,
     thread_accums: HashMap<u32, ThreadAccum>,
+    /// Maps Darwin `pthread_threadid_np` -> `(guest_tid_or_HOST_CS_TID, name, role)` for
+    /// classifying cross-crate pipeline lifecycle callers (`critical` vs `worker`).
+    host_tid_map: HashMap<u64, (u32, String, ThreadRole)>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     gpu_passes: Option<PassTimingSnapshot>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pipeline_lifecycle: Option<PipelineLifecycleSnapshot>,
+    cpu_profile: Option<PcSampleWindowSnapshot>,
 }
 
 static STATE: Mutex<Option<BreakdownState>> = Mutex::new(None);
@@ -338,6 +359,7 @@ fn try_lock_bounded<T>(
 pub fn configure(
     path: PathBuf,
     range: FrameRange,
+    pc_sample_hz: u64,
     exe: String,
     game_dir: String,
     manifest: Option<String>,
@@ -345,11 +367,17 @@ pub fn configure(
     if let Some(handle) = FINALIZER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = handle.join();
     }
+    let effective_pc_hz = if pc_sample_hz > 0 {
+        pc_sample_hz
+    } else {
+        x86_runtime::pc_sample::env_rate_hz()
+    };
     {
         let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(BreakdownState {
             path: path.clone(),
             range,
+            pc_sample_hz: effective_pc_hz,
             exe,
             game_dir,
             manifest: manifest.unwrap_or_default(),
@@ -362,20 +390,32 @@ pub fn configure(
             submit_tid: 0,
             frames: Vec::with_capacity(512),
             thread_accums: HashMap::new(),
+            host_tid_map: HashMap::new(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             gpu_passes: None,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            pipeline_lifecycle: None,
+            cpu_profile: None,
         });
     }
+    let win_start = range.start.max(2) as u64;
+    let win_end = range.end_exclusive.map(|e| e as u64);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         d3d12_metal::metal::queue::enable_perf_meter();
         d3d12_metal::metal::passtiming::enable_programmatic();
         // Frame 1 establishes the initial `prev` baseline when `range.start == 1`, so the
         // first recorded `FrameRecord` is `range.start.max(2)`.
-        d3d12_metal::metal::passtiming::configure_window(
-            range.start.max(2) as u64,
-            range.end_exclusive.map(|e| e as u64),
-        );
+        d3d12_metal::metal::passtiming::configure_window(win_start, win_end);
+        d3d12_metal::metal::pipeline::lifecycle::enable_programmatic();
+        d3d12_metal::metal::pipeline::lifecycle::configure_window(win_start, win_end);
+    }
+    if effective_pc_hz > 0 {
+        x86_runtime::pc_sample::enable_detail_programmatic();
+        x86_runtime::pc_sample::configure_window(win_start, win_end);
+        if pc_sample_hz > 0 {
+            x86_runtime::pc_sample::start_programmatic(pc_sample_hz);
+        }
     }
     x86_runtime::emu::enable_translated_accounting();
     x86_runtime::emu::enable_bridge_counters();
@@ -385,13 +425,14 @@ pub fn configure(
     win32_rt::process::register_exit_hook(write_on_exit);
     log::info!(
         target: "perf",
-        "frame_breakdown: enabled -> {} (range {}..{})",
+        "frame_breakdown: enabled -> {} (range {}..{}, pc_hz={})",
         path.display(),
         range.start,
         range
             .end_exclusive
             .map(|e| e.to_string())
             .unwrap_or_default(),
+        effective_pc_hz,
     );
 }
 
@@ -460,22 +501,32 @@ fn capture_thread_snapshot(
 ) -> (
     HashMap<u32, ThreadCpuSample>,
     Vec<(u32, String, usize, bool, ThreadCpuSample)>,
+    HashMap<u32, u64>,
 ) {
     // Enumerate live threads BEFORE draining retired samples (paired with
     // `finish_current_thread` pushing retired samples BEFORE removing from `THREADS`)
     // so an exiting thread can never slip between snapshots.
     let live = win32_rt::thread::all_threads();
     let mut live_meta = Vec::with_capacity(live.len() + 1);
+    let mut host_tids = HashMap::with_capacity(live.len() + 1);
     for t in live {
         let tid = t.tid.load(std::sync::atomic::Ordering::Relaxed) as u32;
         if tid == 0 {
             continue;
+        }
+        let htid = t.host_tid.load(std::sync::atomic::Ordering::Acquire);
+        if htid != 0 {
+            host_tids.insert(tid, htid);
         }
         let (_, _, k, u) = t.times_100ns();
         let name = t.name.lock().map(|g| g.clone()).unwrap_or_default();
         let start_addr = t.start_address.load(std::sync::atomic::Ordering::Relaxed);
         let sample = ThreadCpuSample { kernel_100ns: k, user_100ns: u };
         live_meta.push((tid, name, start_addr, false, sample));
+    }
+    let cs_htid = win32_rt::d3d12::cs::host_tid();
+    if cs_htid != 0 {
+        host_tids.insert(HOST_CS_TID, cs_htid);
     }
     if cs_mach_port != 0 {
         if let Some((k, u)) = win32_rt::thread::mach_thread_cpu_100ns(cs_mach_port) {
@@ -490,10 +541,18 @@ fn capture_thread_snapshot(
         }
     }
     let retired = win32_rt::thread::take_retired_thread_samples();
-    merge_thread_samples(live_meta, retired)
+    let (map, meta) = merge_thread_samples(live_meta, retired);
+    (map, meta, host_tids)
 }
 
-fn take_baseline(now_ns: u64) -> (PrevSnapshot, Vec<(u32, String, usize, bool, ThreadCpuSample)>, u32) {
+fn take_baseline(
+    now_ns: u64,
+) -> (
+    PrevSnapshot,
+    Vec<(u32, String, usize, bool, ThreadCpuSample)>,
+    HashMap<u32, u64>,
+    u32,
+) {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let gpu_busy_ns = d3d12_metal::metal::queue::perf_meter_total_busy_ns();
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -503,10 +562,11 @@ fn take_baseline(now_ns: u64) -> (PrevSnapshot, Vec<(u32, String, usize, bool, T
         win32_rt::d3d12::cs::cumulative_stats();
     let (ecl_calls, _ecl_lists, submit_cbs, submit_tid) =
         win32_rt::d3d12::queue::submit_counters();
+    let (lse2_total, lse2_patched) = crate::signals::lse2_unaligned_trap_counts();
     let jit = x86_runtime::emu::frame_jit_snapshot();
     let aot_kills = x86_runtime::emu::tier_stats().aot_kills;
     let bridge = x86_runtime::emu::bridge_call_counters();
-    let (threads, thread_meta) = capture_thread_snapshot(cs_mach_port);
+    let (threads, thread_meta, host_tids) = capture_thread_snapshot(cs_mach_port);
 
     (
         PrevSnapshot {
@@ -516,12 +576,15 @@ fn take_baseline(now_ns: u64) -> (PrevSnapshot, Vec<(u32, String, usize, bool, T
             cs_flush_ns,
             ecl_calls,
             submit_cbs,
+            lse2_total,
+            lse2_patched,
             jit,
             aot_kills,
             bridge,
             threads,
         },
         thread_meta,
+        host_tids,
         submit_tid,
     )
 }
@@ -545,7 +608,7 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
         // Before the configured window: keep a fresh baseline right before `range.start`.
         if frame < st.range.start {
             if frame + 1 == st.range.start {
-                let (snap, _meta, submit_tid) = take_baseline(now_ns);
+                let (snap, _meta, _host_tids, submit_tid) = take_baseline(now_ns);
                 if submit_tid != 0 {
                     st.submit_tid = submit_tid;
                 }
@@ -563,7 +626,7 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
             st.window_started = true;
         }
 
-        let (cur, thread_meta, submit_tid) = take_baseline(now_ns);
+        let (cur, thread_meta, host_tids, submit_tid) = take_baseline(now_ns);
         if submit_tid != 0 {
             st.submit_tid = submit_tid;
         }
@@ -604,6 +667,9 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
                     st.submit_tid,
                     is_host_cs,
                 );
+                if let Some(&htid) = host_tids.get(&tid) {
+                    st.host_tid_map.insert(htid, (tid, name.clone(), role));
+                }
                 role_cpu_100ns[role.index()] =
                     role_cpu_100ns[role.index()].saturating_add(dk + du);
                 let acc = st.thread_accums.entry(tid).or_insert_with(|| ThreadAccum {
@@ -626,10 +692,15 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
                 role_cpu_ms[i] = role_cpu_100ns[i] as f64 / 10_000.0;
             }
 
+            let lse2_traps = cur.lse2_total.saturating_sub(prev.lse2_total);
+            let lse2_patched = cur.lse2_patched.saturating_sub(prev.lse2_patched);
+            let lse2_repeat = lse2_traps.saturating_sub(lse2_patched);
             let elapsed_ms = now_ns.saturating_sub(st.first_ts_ns.unwrap_or(now_ns)) as f64 / 1e6;
             st.frames.push(FrameRecord {
                 frame,
                 elapsed_ms,
+                host_start_ts_ns: prev.ts_ns,
+                host_end_ts_ns: now_ns,
                 dt_ms,
                 present_ms,
                 cpu_non_present_ms,
@@ -676,6 +747,9 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
                     .saturating_sub(prev.bridge.host_to_guest_total),
                 d3d12_ecl_calls: cur.ecl_calls.saturating_sub(prev.ecl_calls),
                 d3d12_submit_cbs: cur.submit_cbs.saturating_sub(prev.submit_cbs),
+                lse2_traps,
+                lse2_patched,
+                lse2_repeat,
             });
         }
 
@@ -685,7 +759,13 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
             st.finalizing = true;
             let end_excl = (frame as u64).saturating_add(1);
             #[cfg(any(target_os = "macos", target_os = "ios"))]
-            d3d12_metal::metal::passtiming::close_window(end_excl);
+            {
+                d3d12_metal::metal::passtiming::close_window(end_excl);
+                d3d12_metal::metal::pipeline::lifecycle::close_window(end_excl);
+            }
+            if st.pc_sample_hz > 0 {
+                x86_runtime::pc_sample::close_window(end_excl);
+            }
             finalize_end = Some(end_excl);
         }
     }
@@ -756,14 +836,16 @@ fn write_on_exit_inner(terminal: bool) {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     if let Some(end_excl) = close_end {
         d3d12_metal::metal::passtiming::close_window(end_excl);
+        d3d12_metal::metal::pipeline::lifecycle::close_window(end_excl);
         if end_excl > 0 {
             let _ = d3d12_metal::metal::passtiming::wait_window_resolved(
                 std::time::Duration::from_secs(2),
             );
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    let _ = close_end;
+    if let Some(end_excl) = close_end {
+        x86_runtime::pc_sample::close_window(end_excl);
+    }
     write_report_now(false);
 }
 
@@ -792,8 +874,19 @@ fn write_provisional_snapshot() {
     };
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let gpu_override: Option<()> = None;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let pipe_override = if st.pipeline_lifecycle.is_none() {
+        d3d12_metal::metal::pipeline::lifecycle::try_peek_window_snapshot()
+    } else {
+        None
+    };
+    let cpu_override = if st.cpu_profile.is_none() && st.pc_sample_hz > 0 {
+        x86_runtime::pc_sample::try_peek_window_snapshot()
+    } else {
+        None
+    };
 
-    let mut report = build_report(st);
+    let mut report = build_report(st, pipe_override.as_ref(), cpu_override.as_ref());
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     if let Some(gp) = gpu_override {
         report.gpu_passes = Some(gp);
@@ -838,14 +931,14 @@ pub fn flush_for_watchdog() {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         d3d12_metal::metal::passtiming::try_close_window(close_end);
+        d3d12_metal::metal::pipeline::lifecycle::try_close_window(close_end);
         if close_end > 0 {
             let _ = d3d12_metal::metal::passtiming::wait_window_resolved(
                 std::time::Duration::from_millis(200),
             );
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    let _ = close_end;
+    x86_runtime::pc_sample::close_window(close_end);
 
     write_report_now(true);
 }
@@ -884,8 +977,23 @@ fn write_report_now(watchdog: bool) {
             d3d12_metal::metal::passtiming::take_window_snapshot(n)
         };
     }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if st.pipeline_lifecycle.is_none() {
+        st.pipeline_lifecycle = if watchdog {
+            d3d12_metal::metal::pipeline::lifecycle::try_peek_window_snapshot()
+        } else {
+            d3d12_metal::metal::pipeline::lifecycle::take_window_snapshot()
+        };
+    }
+    if st.cpu_profile.is_none() && st.pc_sample_hz > 0 {
+        st.cpu_profile = if watchdog {
+            x86_runtime::pc_sample::try_peek_window_snapshot()
+        } else {
+            x86_runtime::pc_sample::take_window_snapshot()
+        };
+    }
 
-    let report = build_report(st);
+    let report = build_report(st, None, None);
     let json = render_json(&report);
     let summary = render_summary(&report);
     let path = st.path.clone();
@@ -1001,10 +1109,209 @@ struct LimiterDiagnosis {
     detail: String,
 }
 
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[derive(Clone, Debug)]
+struct ClassifiedPipelineEvent {
+    ev: PipelineLifecycleEvent,
+    caller_tid: Option<u32>,
+    caller_name: String,
+    caller_role: &'static str,
+    first_use_tid: Option<u32>,
+    first_use_name: String,
+    first_use_role: &'static str,
+    path_class: &'static str,
+    ready_to_first_use_ms: Option<f64>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[derive(Clone, Debug, Default)]
+struct PipelineLifecycleReport {
+    total_recorded: u64,
+    dropped_overflow: u64,
+    in_window_builds: u64,
+    in_window_first_uses: u64,
+    compiled_count: u64,
+    archive_hit_count: u64,
+    memory_hit_count: u64,
+    in_flight_wait_count: u64,
+    tbuf_respec_count: u64,
+    lazy_icb_count: u64,
+    critical_builds: u64,
+    critical_compiled: u64,
+    critical_compile_ms: f64,
+    critical_wait_ms: f64,
+    critical_archive_hits: u64,
+    critical_tbuf_respecs: u64,
+    critical_lazy_icbs: u64,
+    worker_builds: u64,
+    worker_compiled: u64,
+    worker_compile_ms: f64,
+    worker_archive_hits: u64,
+    events: Vec<ClassifiedPipelineEvent>,
+}
+
+#[derive(Clone, Debug)]
+struct CorrelatedFrameReport {
+    frame: FrameRecord,
+    cpu: Option<x86_runtime::pc_sample::FrameCpuSampleSummary>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    gpu_submits: Vec<SubmitTimelineRecord>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pipeline_events: Vec<ClassifiedPipelineEvent>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn classify_pipeline_event(
+    ev: &PipelineLifecycleEvent,
+    host_tid_map: &HashMap<u64, (u32, String, ThreadRole)>,
+) -> ClassifiedPipelineEvent {
+    let (caller_tid, caller_name, caller_role_enum) = host_tid_map
+        .get(&ev.caller_host_tid)
+        .map(|(t, n, r)| (Some(*t), n.clone(), Some(*r)))
+        .unwrap_or((None, String::new(), None));
+    let (first_use_tid, first_use_name, first_use_role_enum) = ev
+        .first_use
+        .and_then(|fu| host_tid_map.get(&fu.caller_host_tid))
+        .map(|(t, n, r)| (Some(*t), n.clone(), Some(*r)))
+        .unwrap_or((None, String::new(), None));
+
+    let path_class = if ev.in_prewarm {
+        "background_prewarm"
+    } else if ev.outcome == CacheOutcomeKind::InFlightWaitHit {
+        "critical_in_flight_wait"
+    } else if ev.reason != PipelineBuildReason::Create {
+        "critical_inline_variant"
+    } else if matches!(
+        caller_role_enum,
+        Some(ThreadRole::Main | ThreadRole::Render | ThreadRole::Submit)
+    ) || ev.first_use.is_some_and(|fu| {
+        fu.caller_host_tid != 0
+            && fu.caller_host_tid == ev.caller_host_tid
+            && fu.frame == ev.ready_frame
+    }) {
+        "critical_path"
+    } else if caller_role_enum.is_some()
+        || ev.first_use.is_some_and(|fu| {
+            fu.caller_host_tid != 0 && fu.caller_host_tid != ev.caller_host_tid
+        })
+    {
+        "background_worker"
+    } else {
+        "unclassified"
+    };
+
+    let ready_to_first_use_ms = ev
+        .first_use
+        .map(|fu| fu.ts_ns.saturating_sub(ev.ready_ts_ns) as f64 / 1e6);
+
+    ClassifiedPipelineEvent {
+        ev: ev.clone(),
+        caller_tid,
+        caller_name,
+        caller_role: caller_role_enum.map_or("unknown", ThreadRole::as_str),
+        first_use_tid,
+        first_use_name,
+        first_use_role: first_use_role_enum.map_or("unknown", ThreadRole::as_str),
+        path_class,
+        ready_to_first_use_ms,
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn build_pipeline_lifecycle_report(
+    snap: &PipelineLifecycleSnapshot,
+    host_tid_map: &HashMap<u64, (u32, String, ThreadRole)>,
+) -> PipelineLifecycleReport {
+    let mut rep = PipelineLifecycleReport {
+        total_recorded: snap.total_recorded,
+        dropped_overflow: snap.dropped_overflow,
+        in_window_builds: snap.in_window_builds,
+        in_window_first_uses: snap.in_window_first_uses,
+        compiled_count: snap.compiled_count,
+        archive_hit_count: snap.archive_hit_count,
+        memory_hit_count: snap.memory_hit_count,
+        in_flight_wait_count: snap.in_flight_wait_count,
+        tbuf_respec_count: snap.tbuf_respec_count,
+        lazy_icb_count: snap.lazy_icb_count,
+        ..Default::default()
+    };
+    let mut classified: Vec<ClassifiedPipelineEvent> = Vec::with_capacity(snap.events.len());
+    for ev in &snap.events {
+        let c = classify_pipeline_event(ev, host_tid_map);
+        let in_win = ev.request_frame >= snap.window_start_frame
+            && snap.window_end_frame.is_none_or(|e| ev.request_frame < e)
+            || (ev.ready_frame >= snap.window_start_frame
+                && snap.window_end_frame.is_none_or(|e| ev.ready_frame < e));
+        if in_win {
+            let is_critical = matches!(
+                c.path_class,
+                "critical_path" | "critical_inline_variant" | "critical_in_flight_wait"
+            );
+            let is_worker = matches!(c.path_class, "background_worker" | "background_prewarm");
+            if is_critical {
+                rep.critical_builds += 1;
+                rep.critical_wait_ms += ev.wait_us / 1e3;
+                match ev.outcome {
+                    CacheOutcomeKind::Compiled => {
+                        rep.critical_compiled += 1;
+                        rep.critical_compile_ms += ev.compile_us / 1e3;
+                    }
+                    CacheOutcomeKind::ArchiveHit => rep.critical_archive_hits += 1,
+                    _ => {}
+                }
+                match ev.reason {
+                    PipelineBuildReason::TbufRespec => rep.critical_tbuf_respecs += 1,
+                    PipelineBuildReason::LazyIcb => rep.critical_lazy_icbs += 1,
+                    PipelineBuildReason::Create => {}
+                }
+            } else if is_worker {
+                rep.worker_builds += 1;
+                match ev.outcome {
+                    CacheOutcomeKind::Compiled => {
+                        rep.worker_compiled += 1;
+                        rep.worker_compile_ms += ev.compile_us / 1e3;
+                    }
+                    CacheOutcomeKind::ArchiveHit => rep.worker_archive_hits += 1,
+                    _ => {}
+                }
+            }
+        }
+        classified.push(c);
+    }
+    // Prioritize non-trivial builds (compiled, archive hit, in-flight wait, respec, lazy ICB),
+    // then critical-path builds and events with observed `first_use`, then background-worker
+    // memory hits, ordered by `total_us` descending within each bucket and capped at 256.
+    classified.sort_by(|a, b| {
+        let bucket = |c: &ClassifiedPipelineEvent| -> u8 {
+            if c.ev.outcome != CacheOutcomeKind::MemoryHit
+                || c.ev.reason != PipelineBuildReason::Create
+            {
+                0
+            } else if matches!(
+                c.path_class,
+                "critical_path" | "critical_inline_variant" | "critical_in_flight_wait"
+            ) || c.ev.first_use.is_some()
+            {
+                1
+            } else {
+                2
+            }
+        };
+        bucket(a)
+            .cmp(&bucket(b))
+            .then_with(|| b.ev.total_us.total_cmp(&a.ev.total_us))
+            .then_with(|| a.ev.event_seq.cmp(&b.ev.event_seq))
+    });
+    classified.truncate(256);
+    rep.events = classified;
+    rep
+}
+
 struct BreakdownReport {
     exe: String,
     game_dir: String,
     manifest: String,
+    clock_origin_ns: u64,
     requested_start: u32,
     requested_end_exclusive: Option<u32>,
     first_frame: u32,
@@ -1039,8 +1346,15 @@ struct BreakdownReport {
     host_to_guest_total: u64,
     d3d12_ecl_total: u64,
     d3d12_submit_cbs_total: u64,
+    lse2_traps_total: u64,
+    lse2_patched_total: u64,
+    lse2_repeat_total: u64,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     gpu_passes: Option<PassTimingSnapshot>,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pipeline_lifecycle: Option<PipelineLifecycleReport>,
+    cpu_profile: Option<PcSampleWindowSnapshot>,
+    correlated_frames: Vec<CorrelatedFrameReport>,
     limiter: LimiterDiagnosis,
     frames: Vec<FrameRecord>,
 }
@@ -1139,7 +1453,14 @@ fn diagnose_limiter(
     }
 }
 
-fn build_report(st: &BreakdownState) -> BreakdownReport {
+fn build_report(
+    st: &BreakdownState,
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pipe_override: Option<&PipelineLifecycleSnapshot>,
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    _pipe_override: Option<&()>,
+    cpu_override: Option<&PcSampleWindowSnapshot>,
+) -> BreakdownReport {
     let n = st.frames.len();
     let nf = n.max(1) as f64;
     let first_frame = st.frames.first().map_or(0, |f| f.frame);
@@ -1254,19 +1575,114 @@ fn build_report(st: &BreakdownState) -> BreakdownReport {
     let host_to_guest_total: u64 = st.frames.iter().map(|f| f.host_to_guest_calls).sum();
     let d3d12_ecl_total: u64 = st.frames.iter().map(|f| f.d3d12_ecl_calls).sum();
     let d3d12_submit_cbs_total: u64 = st.frames.iter().map(|f| f.d3d12_submit_cbs).sum();
+    let lse2_traps_total: u64 = st.frames.iter().map(|f| f.lse2_traps).sum();
+    let lse2_patched_total: u64 = st.frames.iter().map(|f| f.lse2_patched).sum();
+    let lse2_repeat_total: u64 = st.frames.iter().map(|f| f.lse2_repeat).sum();
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let top_gpu_label: Option<String> = st.gpu_passes.as_ref().and_then(|gp| {
         gp.top_shaders.first().map(|s| {
-            let tag = s.tag.unwrap_or("shader");
-            format!(
-                "{} {:#018x} [{}] {}x{} ({:.2} ms/f)",
-                s.kind, s.shader_key, tag, s.w, s.h, s.dur_ms
-            )
+            if s.mixed {
+                format!(
+                    "{} mixed:{:016x} ({} contribs, {:.1} disp/enc, {:.2} ms/f [{}])",
+                    s.kind,
+                    s.group_key,
+                    s.contributor_count,
+                    s.dispatches,
+                    s.dur_ms,
+                    gp.timing_resolution
+                )
+            } else {
+                let tag = s.tag.unwrap_or("shader");
+                format!(
+                    "{} {:#018x} [{}] {}x{} ({:.2} ms/f [{}])",
+                    s.kind, s.shader_key, tag, s.w, s.h, s.dur_ms, s.attribution
+                )
+            }
         })
     });
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let top_gpu_label: Option<String> = None;
+
+    let cpu_profile = cpu_override
+        .cloned()
+        .or_else(|| st.cpu_profile.clone())
+        .filter(|c| c.total_samples > 0 || c.sweeps > 0);
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let pipeline_lifecycle = pipe_override
+        .or(st.pipeline_lifecycle.as_ref())
+        .filter(|p| p.in_window_builds > 0 || p.in_window_first_uses > 0 || !p.events.is_empty())
+        .map(|p| build_pipeline_lifecycle_report(p, &st.host_tid_map));
+
+    // Build correlated per-frame detail for hitches, critical compile frames, alignment trap
+    // frames, and the slowest frames overall (up to 24 frames).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let mut submits_by_frame: BTreeMap<u64, Vec<SubmitTimelineRecord>> = BTreeMap::new();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(gp) = &st.gpu_passes {
+        for sub in &gp.submit_timeline {
+            submits_by_frame.entry(sub.frame).or_default().push(sub.clone());
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let mut pipe_by_frame: BTreeMap<u64, Vec<ClassifiedPipelineEvent>> = BTreeMap::new();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(pl) = &pipeline_lifecycle {
+        for c in &pl.events {
+            let mut touched = vec![c.ev.request_frame, c.ev.ready_frame];
+            if let Some(fu) = c.ev.first_use {
+                touched.push(fu.frame);
+            }
+            touched.sort_unstable();
+            touched.dedup();
+            for fr in touched {
+                let v = pipe_by_frame.entry(fr).or_default();
+                if v.len() < 16 {
+                    v.push(c.clone());
+                }
+            }
+        }
+    }
+
+    let mut ranked_indices: Vec<usize> = (0..st.frames.len()).collect();
+    ranked_indices.sort_by(|&a, &b| {
+        let fa = &st.frames[a];
+        let fb = &st.frames[b];
+        let a_hitch = fa.dt_ms >= 25.0;
+        let b_hitch = fb.dt_ms >= 25.0;
+        b_hitch
+            .cmp(&a_hitch)
+            .then_with(|| fb.dt_ms.total_cmp(&fa.dt_ms))
+            .then_with(|| fa.frame.cmp(&fb.frame))
+    });
+    let mut correlated_frames = Vec::new();
+    for idx in ranked_indices.into_iter().take(24) {
+        let fr = st.frames[idx].clone();
+        let f64_id = fr.frame as u64;
+        let cpu = cpu_profile.as_ref().and_then(|c| c.by_frame.get(&f64_id).cloned());
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let gpu_submits = submits_by_frame.remove(&f64_id).unwrap_or_default();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let pipeline_events = pipe_by_frame.remove(&f64_id).unwrap_or_default();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let has_extra = cpu.is_some()
+            || !gpu_submits.is_empty()
+            || !pipeline_events.is_empty()
+            || fr.lse2_traps > 0;
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        let has_extra = cpu.is_some() || fr.lse2_traps > 0;
+        if has_extra {
+            correlated_frames.push(CorrelatedFrameReport {
+                frame: fr,
+                cpu,
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                gpu_submits,
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                pipeline_events,
+            });
+        }
+    }
 
     let sync_vsync_pct = 100.0 * sync_vsync_frames as f64 / nf;
     let limiter = diagnose_limiter(
@@ -1286,6 +1702,7 @@ fn build_report(st: &BreakdownState) -> BreakdownReport {
         exe: st.exe.clone(),
         game_dir: st.game_dir.clone(),
         manifest: st.manifest.clone(),
+        clock_origin_ns: st.first_ts_ns.unwrap_or(0),
         requested_start: st.range.start,
         requested_end_exclusive: st.range.end_exclusive,
         first_frame,
@@ -1320,8 +1737,15 @@ fn build_report(st: &BreakdownState) -> BreakdownReport {
         host_to_guest_total,
         d3d12_ecl_total,
         d3d12_submit_cbs_total,
+        lse2_traps_total,
+        lse2_patched_total,
+        lse2_repeat_total,
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         gpu_passes: st.gpu_passes.clone(),
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        pipeline_lifecycle,
+        cpu_profile,
+        correlated_frames,
         limiter,
         frames: st.frames.clone(),
     }
@@ -1418,17 +1842,72 @@ fn render_summary(r: &BreakdownReport) -> String {
         r.d3d12_ecl_total as f64 / nf,
         r.d3d12_submit_cbs_total as f64 / nf,
     );
+    if r.lse2_traps_total > 0 {
+        let _ = writeln!(
+            s,
+            "  LSE2 align traps   : total={} patched={} repeat={} ({:.2}/frame)",
+            r.lse2_traps_total,
+            r.lse2_patched_total,
+            r.lse2_repeat_total,
+            r.lse2_traps_total as f64 / nf,
+        );
+    }
+
+    if let Some(cp) = &r.cpu_profile {
+        let _ = writeln!(s, "\n[CPU Mapped Hot Sites (AOT -> Guest Op)]");
+        let _ = writeln!(
+            s,
+            "  rate={} Hz  sweeps={}  samples={} (aot={} host={} other={})",
+            cp.rate_hz, cp.sweeps, cp.total_samples, cp.aot_samples, cp.host_samples, cp.other_samples
+        );
+        #[cfg(target_arch = "aarch64")]
+        for m in &cp.aot_modules {
+            let _ = writeln!(
+                s,
+                "  aot_image {} file={} key={:016x} ver={} img={:016x}:{:016x} cg={:016x} knobs={:016x}",
+                m.module,
+                m.aot_file,
+                m.key_id,
+                m.format_version,
+                m.image_hash[0],
+                m.image_hash[1],
+                m.codegen_hash,
+                m.knobs,
+            );
+        }
+        for site in cp.top_sites.iter().take(15) {
+            let guest_str = match site.guest_rva {
+                Some(rva) => format!("{:#x} ({}) [{}]", rva, site.guest_form, site.guest_code),
+                None => format!("{} ({})", site.span_kind, site.guest_form),
+            };
+            let _ = writeln!(
+                s,
+                "    {:5.1}% ({:5}) {}+{:#x} {} [{}] -> {} [{}]",
+                site.pct,
+                site.samples,
+                site.module,
+                site.block_rva,
+                site.site_tag,
+                site.span_tag,
+                guest_str,
+                site.map_source,
+            );
+        }
+    }
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     if let Some(gp) = &r.gpu_passes {
         let _ = writeln!(s, "\n[GPU Command-Buffer Time per Pass]");
         let _ = writeln!(
             s,
-            "  lists/f={:.1} busy={:.3} ms/f idle_in_list={:.3} ms/f idle_list_start={:.3} ms/f (barriers none={:.3} masked={:.3} full={:.3}; bad={} overflow={} no_slice={})",
+            "  resolution={} lists/f={:.1} busy={:.3} ms/f idle_in_list={:.3} ms/f idle_list_start={:.3} ms/f mixed_enc={:.1}/f ({:.3} ms/f) (barriers none={:.3} masked={:.3} full={:.3}; bad={} overflow={} no_slice={})",
+            gp.timing_resolution,
             gp.lists_per_frame,
             gp.busy_ms,
             gp.idle_in_list_ms,
             gp.idle_list_start_ms,
+            gp.mixed_encoder_count_per_frame,
+            gp.mixed_encoder_dur_ms,
             gp.idle_by_barrier_ms[0],
             gp.idle_by_barrier_ms[1],
             gp.idle_by_barrier_ms[2],
@@ -1445,22 +1924,143 @@ fn render_summary(r: &BreakdownReport) -> String {
                 );
             }
         }
-        let _ = writeln!(s, "  Top GPU passes/shaders:");
+        let _ = writeln!(s, "  Top GPU encoder groups (measured at {}):", gp.timing_resolution);
         for sh in gp.top_shaders.iter().take(12) {
-            let tag = sh.tag.map_or(String::new(), |t| format!(" [{t}]"));
+            if sh.mixed {
+                let _ = writeln!(
+                    s,
+                    "    {:6.3} ms/f ({:4.1}%) {:<7} mixed:{:016x} ({} contribs) {:>4}x{:<4} n/f={:4.1} mean={:6.1}us draws={:.1} disp={:.1} icb={:.1} [mixed_encoder]",
+                    sh.dur_ms,
+                    sh.pct,
+                    sh.kind,
+                    sh.group_key,
+                    sh.contributor_count,
+                    sh.w,
+                    sh.h,
+                    sh.count_per_frame,
+                    sh.mean_us,
+                    sh.draws,
+                    sh.dispatches,
+                    sh.icb,
+                );
+                for c in sh.contributors.iter().take(6) {
+                    let lbl = c.key.tag.map_or_else(
+                        || format!("{:016x} ({})", c.key.shader_key, c.key.pso_kind),
+                        |t| t.to_string(),
+                    );
+                    let _ = writeln!(
+                        s,
+                        "      - {lbl} draws={:.1}/enc disp={:.1}/enc icb={:.1}/enc (tbuf_gen={} icb={})",
+                        c.draws,
+                        c.dispatches,
+                        c.icb,
+                        c.key.variant.tbuf_spec_gen,
+                        c.key.variant.icb_enabled,
+                    );
+                }
+            } else {
+                let tag = sh.tag.map_or(String::new(), |t| format!(" [{t}]"));
+                let _ = writeln!(
+                    s,
+                    "    {:6.3} ms/f ({:4.1}%) {:<7} {:016x} {:>4}x{:<4} n/f={:4.1} mean={:6.1}us draws={:.1} disp={:.1} [{}]{tag}",
+                    sh.dur_ms,
+                    sh.pct,
+                    sh.kind,
+                    sh.shader_key,
+                    sh.w,
+                    sh.h,
+                    sh.count_per_frame,
+                    sh.mean_us,
+                    sh.draws,
+                    sh.dispatches,
+                    sh.attribution,
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(pl) = &r.pipeline_lifecycle {
+        let _ = writeln!(s, "\n[Pipeline Variants & Lifecycle (Critical vs Worker)]");
+        let _ = writeln!(
+            s,
+            "  in_window: builds={} first_uses={} (compiled={} archive_hit={} mem_hit={} in_flight_wait={} tbuf_respec={} lazy_icb={})",
+            pl.in_window_builds,
+            pl.in_window_first_uses,
+            pl.compiled_count,
+            pl.archive_hit_count,
+            pl.memory_hit_count,
+            pl.in_flight_wait_count,
+            pl.tbuf_respec_count,
+            pl.lazy_icb_count,
+        );
+        let _ = writeln!(
+            s,
+            "  critical : builds={} compiled={} ({:.2} ms) wait={:.2} ms archive_hits={} tbuf_respecs={} lazy_icbs={}",
+            pl.critical_builds,
+            pl.critical_compiled,
+            pl.critical_compile_ms,
+            pl.critical_wait_ms,
+            pl.critical_archive_hits,
+            pl.critical_tbuf_respecs,
+            pl.critical_lazy_icbs,
+        );
+        let _ = writeln!(
+            s,
+            "  worker   : builds={} compiled={} ({:.2} ms) archive_hits={}",
+            pl.worker_builds,
+            pl.worker_compiled,
+            pl.worker_compile_ms,
+            pl.worker_archive_hits,
+        );
+        for c in pl.events.iter().take(8) {
+            let fu_str = match c.ev.first_use {
+                Some(fu) => format!(
+                    "first_use=f{} q{} L{} (+{:.2}ms)",
+                    fu.frame,
+                    fu.queue,
+                    fu.list_ord,
+                    c.ready_to_first_use_ms.unwrap_or(0.0)
+                ),
+                None => "first_use=none".to_string(),
+            };
             let _ = writeln!(
                 s,
-                "    {:6.3} ms/f ({:4.1}%) {:<7} {:016x} {:>4}x{:<4} n/f={:4.1} mean={:6.1}us draws={:.1} disp={:.1}{tag}",
-                sh.dur_ms,
-                sh.pct,
-                sh.kind,
-                sh.shader_key,
-                sh.w,
-                sh.h,
-                sh.count_per_frame,
-                sh.mean_us,
-                sh.draws,
-                sh.dispatches,
+                "    [{}] {} {} {:016x} ({}) req=f{} ready=f{} total={:.1}us compile={:.1}us wait={:.1}us role={} {fu_str}",
+                c.path_class,
+                c.ev.reason.as_str(),
+                c.ev.outcome.as_str(),
+                c.ev.contributor.shader_key,
+                c.ev.contributor.pso_kind,
+                c.ev.request_frame,
+                c.ev.ready_frame,
+                c.ev.total_us,
+                c.ev.compile_us,
+                c.ev.wait_us,
+                c.caller_role,
+            );
+        }
+    }
+
+    if !r.correlated_frames.is_empty() {
+        let _ = writeln!(s, "\n[Correlated Slowest / Hitch Frames]");
+        for cf in r.correlated_frames.iter().take(5) {
+            let cpu_s = cf.cpu.as_ref().map_or(0, |c| c.total_samples);
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            let (n_sub, n_pipe) = (cf.gpu_submits.len(), cf.pipeline_events.len());
+            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            let (n_sub, n_pipe) = (0usize, 0usize);
+            let _ = writeln!(
+                s,
+                "  f{} dt={:.2}ms present={:.2}ms gpu_busy={:.2}ms lse2={} pc_samples={} gpu_submits={} pipe_events={}",
+                cf.frame.frame,
+                cf.frame.dt_ms,
+                cf.frame.present_ms,
+                cf.frame.gpu_busy_ms,
+                cf.frame.lse2_traps,
+                cpu_s,
+                n_sub,
+                n_pipe,
             );
         }
     }
@@ -1493,11 +2093,169 @@ fn write_dist_json(out: &mut String, d: &DistStats) {
     );
 }
 
+fn opt_hex128(v: Option<u128>) -> String {
+    match v {
+        Some(x) => json_quote(&format!("{x:032x}")),
+        None => "null".to_string(),
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn write_contributor_key_json(out: &mut String, k: &ContributorKey) {
+    let tag_json = k.tag.map_or_else(|| "null".to_string(), json_quote);
+    let _ = write!(
+        out,
+        "{{\"shader_key\":{},\"tag\":{tag_json},\"pso_kind\":{},\"pso_uid\":{},\"portable_recipe_key\":{},\"base_device_key\":{},\"device_key\":{},\"stages\":{{\"vs\":{},\"ps\":{},\"cs\":{},\"gs\":{},\"hs\":{},\"ds\":{},\"as\":{},\"ms\":{}}},\"variant\":{{\"tbuf_has_read\":{},\"tbuf_has_write\":{},\"tbuf_read_volatile\":{},\"tbuf_write_volatile\":{},\"tbuf_read_mask\":{},\"tbuf_write_mask\":{},\"tbuf_spec_gen\":{},\"icb_enabled\":{},\"lazy_icb\":{},\"pin_tg\":{},\"threadgroup\":[{},{},{}],\"immut_opt\":{},\"pso_opt_v2\":{},\"null_ps_elided\":{},\"sched_salt\":{}}}}}",
+        json_quote(&format!("{:016x}", k.shader_key)),
+        json_quote(k.pso_kind),
+        k.pso_uid,
+        opt_hex128(k.portable_recipe_key),
+        opt_hex128(k.base_device_key),
+        opt_hex128(k.device_key),
+        opt_hex128(k.stages.vs),
+        opt_hex128(k.stages.ps),
+        opt_hex128(k.stages.cs),
+        opt_hex128(k.stages.gs),
+        opt_hex128(k.stages.hs),
+        opt_hex128(k.stages.ds),
+        opt_hex128(k.stages.as_),
+        opt_hex128(k.stages.ms),
+        k.variant.tbuf_has_read,
+        k.variant.tbuf_has_write,
+        k.variant.tbuf_read_volatile,
+        k.variant.tbuf_write_volatile,
+        json_quote(&format!("{:#x}", k.variant.tbuf_read_mask)),
+        json_quote(&format!("{:#x}", k.variant.tbuf_write_mask)),
+        k.variant.tbuf_spec_gen,
+        k.variant.icb_enabled,
+        k.variant.lazy_icb,
+        k.variant.pin_tg,
+        k.variant.threadgroup[0],
+        k.variant.threadgroup[1],
+        k.variant.threadgroup[2],
+        k.variant.immut_opt,
+        k.variant.pso_opt_v2,
+        k.variant.null_ps_elided,
+        json_quote(&format!("{:032x}", k.variant.sched_salt)),
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn write_pass_contributors_json(out: &mut String, contribs: &[PassContributorSummary]) {
+    out.push('[');
+    for (i, c) in contribs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"contrib_id\":{},\"key\":", c.contrib_id);
+        write_contributor_key_json(out, &c.key);
+        let _ = write!(
+            out,
+            ",\"draws\":{},\"dispatches\":{},\"icb\":{},\"draws_per_frame\":{},\"dispatches_per_frame\":{},\"icb_per_frame\":{}}}",
+            fmt_f(c.draws),
+            fmt_f(c.dispatches),
+            fmt_f(c.icb),
+            fmt_f(c.draws_per_frame),
+            fmt_f(c.dispatches_per_frame),
+            fmt_f(c.icb_per_frame),
+        );
+    }
+    out.push(']');
+}
+
+fn write_sampled_site_json(out: &mut String, site: &x86_runtime::pc_sample::SampledSiteSummary) {
+    let guest_rva = site
+        .guest_rva
+        .map_or_else(|| "null".to_string(), |r| json_quote(&format!("{r:#x}")));
+    let op_index = site
+        .op_index
+        .map_or_else(|| "null".to_string(), |v| v.to_string());
+    let arm64 = site
+        .arm64_word
+        .map_or_else(|| "null".to_string(), |w| json_quote(&format!("{w:08x}")));
+    let _ = write!(
+        out,
+        "{{\"module\":{},\"aot_file\":{},\"key_id\":{},\"format_version\":{},\"image_hash\":{},\"codegen_hash\":{},\"knobs\":{},\"block_rva\":{},\"site_tag\":{},\"span_tag\":{},\"span_kind\":{},\"guest_rva\":{guest_rva},\"guest_len\":{},\"op_index\":{op_index},\"guest_count\":{},\"guest_form\":{},\"guest_code\":{},\"arm64_word\":{arm64},\"map_source\":{},\"samples\":{},\"pct\":{}}}",
+        json_quote(&site.module),
+        json_quote(&site.aot_file),
+        json_quote(&format!("{:016x}", site.key_id)),
+        site.format_version,
+        json_quote(&format!("{:016x}:{:016x}", site.image_hash[0], site.image_hash[1])),
+        json_quote(&format!("{:016x}", site.codegen_hash)),
+        json_quote(&format!("{:016x}", site.knobs)),
+        json_quote(&format!("{:#x}", site.block_rva)),
+        json_quote(&site.site_tag),
+        json_quote(&site.span_tag),
+        json_quote(&site.span_kind),
+        site.guest_len,
+        site.guest_count,
+        json_quote(&site.guest_form),
+        json_quote(&site.guest_code),
+        json_quote(&site.map_source),
+        site.samples,
+        fmt_f(site.pct),
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn write_pipeline_event_json(out: &mut String, c: &ClassifiedPipelineEvent) {
+    let caller_tid = c
+        .caller_tid
+        .map_or_else(|| "null".to_string(), |t| t.to_string());
+    let fu_json = match c.ev.first_use {
+        Some(fu) => {
+            let fu_tid = c
+                .first_use_tid
+                .map_or_else(|| "null".to_string(), |t| t.to_string());
+            let r2f = c
+                .ready_to_first_use_ms
+                .map_or_else(|| "null".to_string(), fmt_f);
+            format!(
+                "{{\"frame\":{},\"ts_ns\":{},\"queue\":{},\"list_ord\":{},\"caller_host_tid\":{},\"caller_tid\":{fu_tid},\"caller_name\":{},\"caller_role\":{},\"ready_to_first_use_ms\":{r2f}}}",
+                fu.frame,
+                fu.ts_ns,
+                fu.queue,
+                fu.list_ord,
+                fu.caller_host_tid,
+                json_quote(&c.first_use_name),
+                json_quote(c.first_use_role),
+            )
+        }
+        None => "null".to_string(),
+    };
+    let _ = write!(
+        out,
+        "{{\"event_seq\":{},\"pso_uid\":{},\"contrib_id\":{},\"path_class\":{},\"reason\":{},\"outcome\":{},\"request_frame\":{},\"ready_frame\":{},\"request_ts_ns\":{},\"ready_ts_ns\":{},\"total_us\":{},\"lookup_us\":{},\"wait_us\":{},\"compile_us\":{},\"caller_host_tid\":{},\"caller_tid\":{caller_tid},\"caller_name\":{},\"caller_role\":{},\"in_prewarm\":{},\"first_use\":{fu_json},\"contributor\":",
+        c.ev.event_seq,
+        c.ev.pso_uid,
+        c.ev.contrib_id,
+        json_quote(c.path_class),
+        json_quote(c.ev.reason.as_str()),
+        json_quote(c.ev.outcome.as_str()),
+        c.ev.request_frame,
+        c.ev.ready_frame,
+        c.ev.request_ts_ns,
+        c.ev.ready_ts_ns,
+        fmt_f(c.ev.total_us),
+        fmt_f(c.ev.lookup_us),
+        fmt_f(c.ev.wait_us),
+        fmt_f(c.ev.compile_us),
+        c.ev.caller_host_tid,
+        json_quote(&c.caller_name),
+        json_quote(c.caller_role),
+        c.ev.in_prewarm,
+    );
+    write_contributor_key_json(out, &c.ev.contributor);
+    out.push('}');
+}
+
 fn render_json(r: &BreakdownReport) -> String {
     let nf = r.frame_count.max(1) as f64;
-    let mut out = String::with_capacity(8192);
+    let mut out = String::with_capacity(16384);
     let _ = writeln!(out, "{{");
     let _ = writeln!(out, "  \"schema_version\": 1,");
+    let _ = writeln!(out, "  \"clock_domain\": \"mach_absolute_time_ns\",");
+    let _ = writeln!(out, "  \"clock_origin_ns\": {},", r.clock_origin_ns);
     let _ = writeln!(out, "  \"target\": {{");
     let _ = writeln!(out, "    \"exe\": {},", json_quote(&r.exe));
     let _ = writeln!(out, "    \"game_dir\": {},", json_quote(&r.game_dir));
@@ -1602,7 +2360,10 @@ fn render_json(r: &BreakdownReport) -> String {
     );
     let _ = writeln!(out, "    \"aot_kills\": {},", r.aot_kills_total);
     let _ = writeln!(out, "    \"interp_fast_steps\": {},", r.interp_fast_total);
-    let _ = writeln!(out, "    \"interp_generic_steps\": {}", r.interp_generic_total);
+    let _ = writeln!(out, "    \"interp_generic_steps\": {},", r.interp_generic_total);
+    let _ = writeln!(out, "    \"lse2_traps_total\": {},", r.lse2_traps_total);
+    let _ = writeln!(out, "    \"lse2_patched_total\": {},", r.lse2_patched_total);
+    let _ = writeln!(out, "    \"lse2_repeat_total\": {}", r.lse2_repeat_total);
     let _ = writeln!(out, "  }},");
 
     let _ = writeln!(out, "  \"bridge_calls\": {{");
@@ -1642,6 +2403,11 @@ fn render_json(r: &BreakdownReport) -> String {
     if let Some(gp) = &r.gpu_passes {
         let _ = writeln!(out, "  \"gpu_passes\": {{");
         let _ = writeln!(out, "    \"frames\": {},", gp.frames);
+        let _ = writeln!(
+            out,
+            "    \"timing_resolution\": {},",
+            json_quote(gp.timing_resolution)
+        );
         let _ = writeln!(out, "    \"lists_per_frame\": {},", fmt_f(gp.lists_per_frame));
         let _ = writeln!(out, "    \"busy_ms\": {},", fmt_f(gp.busy_ms));
         let _ = writeln!(out, "    \"idle_in_list_ms\": {},", fmt_f(gp.idle_in_list_ms));
@@ -1656,6 +2422,16 @@ fn render_json(r: &BreakdownReport) -> String {
         let _ = writeln!(out, "    \"bad\": {},", gp.bad);
         let _ = writeln!(out, "    \"overflow\": {},", gp.overflow);
         let _ = writeln!(out, "    \"no_slice\": {},", gp.no_slice);
+        let _ = writeln!(
+            out,
+            "    \"mixed_encoder_count_per_frame\": {},",
+            fmt_f(gp.mixed_encoder_count_per_frame)
+        );
+        let _ = writeln!(
+            out,
+            "    \"mixed_encoder_dur_ms\": {},",
+            fmt_f(gp.mixed_encoder_dur_ms)
+        );
         let _ = writeln!(out, "    \"by_kind\": [");
         for (i, k) in gp.by_kind.iter().enumerate() {
             let comma = if i + 1 < gp.by_kind.len() { "," } else { "" };
@@ -1673,9 +2449,9 @@ fn render_json(r: &BreakdownReport) -> String {
         let _ = writeln!(out, "    \"top_passes\": [");
         for (i, p) in gp.top_passes.iter().enumerate() {
             let comma = if i + 1 < gp.top_passes.len() { "," } else { "" };
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "      {{\"list_ord\":{},\"enc_ord\":{},\"kind\":{},\"w\":{},\"h\":{},\"dur_ms\":{},\"excl_ms\":{},\"idle_ms\":{},\"count_per_frame\":{},\"mean_us\":{},\"draws\":{},\"dispatches\":{},\"icb\":{}}}{comma}",
+                "      {{\"list_ord\":{},\"enc_ord\":{},\"kind\":{},\"w\":{},\"h\":{},\"dur_ms\":{},\"excl_ms\":{},\"idle_ms\":{},\"count_per_frame\":{},\"mean_us\":{},\"draws\":{},\"dispatches\":{},\"icb\":{},\"mixed\":{},\"attribution\":{},\"contributors\":",
                 p.list_ord,
                 p.enc_ord,
                 json_quote(p.kind),
@@ -1689,7 +2465,11 @@ fn render_json(r: &BreakdownReport) -> String {
                 fmt_f(p.draws),
                 fmt_f(p.dispatches),
                 fmt_f(p.icb),
+                p.mixed,
+                json_quote(p.attribution),
             );
+            write_pass_contributors_json(&mut out, &p.contributors);
+            let _ = writeln!(out, "}}{comma}");
         }
         let _ = writeln!(out, "    ],");
         let _ = writeln!(out, "    \"top_shaders\": [");
@@ -1699,11 +2479,15 @@ fn render_json(r: &BreakdownReport) -> String {
                 Some(t) => json_quote(t),
                 None => "null".to_string(),
             };
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "      {{\"kind\":{},\"shader_key\":{},\"tag\":{tag_json},\"w\":{},\"h\":{},\"dur_ms\":{},\"excl_ms\":{},\"pct\":{},\"count_per_frame\":{},\"mean_us\":{},\"draws\":{},\"dispatches\":{},\"icb\":{}}}{comma}",
+                "      {{\"kind\":{},\"shader_key\":{},\"group_key\":{},\"tag\":{tag_json},\"mixed\":{},\"attribution\":{},\"contributor_count\":{},\"w\":{},\"h\":{},\"dur_ms\":{},\"excl_ms\":{},\"pct\":{},\"count_per_frame\":{},\"mean_us\":{},\"draws\":{},\"dispatches\":{},\"icb\":{},\"contributors\":",
                 json_quote(sh.kind),
                 json_quote(&format!("{:016x}", sh.shader_key)),
+                json_quote(&format!("{:016x}", sh.group_key)),
+                sh.mixed,
+                json_quote(sh.attribution),
+                sh.contributor_count,
                 sh.w,
                 sh.h,
                 fmt_f(sh.dur_ms),
@@ -1714,6 +2498,34 @@ fn render_json(r: &BreakdownReport) -> String {
                 fmt_f(sh.draws),
                 fmt_f(sh.dispatches),
                 fmt_f(sh.icb),
+            );
+            write_pass_contributors_json(&mut out, &sh.contributors);
+            let _ = writeln!(out, "}}{comma}");
+        }
+        let _ = writeln!(out, "    ],");
+        let _ = writeln!(out, "    \"by_contributor\": [");
+        for (i, c) in gp.by_contributor.iter().enumerate() {
+            let comma = if i + 1 < gp.by_contributor.len() { "," } else { "" };
+            let _ = write!(out, "      {{\"contrib_id\":{},\"key\":", c.contrib_id);
+            write_contributor_key_json(&mut out, &c.key);
+            let _ = writeln!(
+                out,
+                ",\"exclusive_dur_ms\":{},\"exclusive_excl_ms\":{},\"exclusive_enc_per_frame\":{},\"mixed_encoder_dur_ms\":{},\"mixed_encoder_excl_ms\":{},\"mixed_enc_per_frame\":{},\"exclusive_draws_per_frame\":{},\"exclusive_dispatches_per_frame\":{},\"exclusive_icb_per_frame\":{},\"mixed_draws_per_frame\":{},\"mixed_dispatches_per_frame\":{},\"mixed_icb_per_frame\":{},\"total_draws_per_frame\":{},\"total_dispatches_per_frame\":{},\"total_icb_per_frame\":{}}}{comma}",
+                fmt_f(c.exclusive_dur_ms),
+                fmt_f(c.exclusive_excl_ms),
+                fmt_f(c.exclusive_enc_per_frame),
+                fmt_f(c.mixed_encoder_dur_ms),
+                fmt_f(c.mixed_encoder_excl_ms),
+                fmt_f(c.mixed_enc_per_frame),
+                fmt_f(c.exclusive_draws_per_frame),
+                fmt_f(c.exclusive_dispatches_per_frame),
+                fmt_f(c.exclusive_icb_per_frame),
+                fmt_f(c.mixed_draws_per_frame),
+                fmt_f(c.mixed_dispatches_per_frame),
+                fmt_f(c.mixed_icb_per_frame),
+                fmt_f(c.total_draws_per_frame),
+                fmt_f(c.total_dispatches_per_frame),
+                fmt_f(c.total_icb_per_frame),
             );
         }
         let _ = writeln!(out, "    ],");
@@ -1741,14 +2553,229 @@ fn render_json(r: &BreakdownReport) -> String {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let _ = writeln!(out, "  \"gpu_passes\": null,");
 
+    if let Some(cp) = &r.cpu_profile {
+        let _ = writeln!(out, "  \"cpu_profile\": {{");
+        let _ = writeln!(out, "    \"rate_hz\": {},", cp.rate_hz);
+        let _ = writeln!(out, "    \"sweeps\": {},", cp.sweeps);
+        let _ = writeln!(out, "    \"total_samples\": {},", cp.total_samples);
+        let _ = writeln!(out, "    \"aot_samples\": {},", cp.aot_samples);
+        let _ = writeln!(out, "    \"host_samples\": {},", cp.host_samples);
+        let _ = writeln!(out, "    \"other_samples\": {},", cp.other_samples);
+        let _ = writeln!(out, "    \"first_ts_ns\": {},", cp.first_ts_ns);
+        let _ = writeln!(out, "    \"last_ts_ns\": {},", cp.last_ts_ns);
+        let _ = writeln!(out, "    \"aot_modules\": [");
+        #[cfg(target_arch = "aarch64")]
+        for (i, m) in cp.aot_modules.iter().enumerate() {
+            let comma = if i + 1 < cp.aot_modules.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "      {{\"module\":{},\"aot_file\":{},\"key_id\":{},\"format_version\":{},\"image_hash\":{},\"image_base\":{},\"image_size\":{},\"codegen_hash\":{},\"knobs\":{}}}{comma}",
+                json_quote(&m.module),
+                json_quote(&m.aot_file),
+                json_quote(&format!("{:016x}", m.key_id)),
+                m.format_version,
+                json_quote(&format!("{:016x}:{:016x}", m.image_hash[0], m.image_hash[1])),
+                json_quote(&format!("{:#x}", m.image_base)),
+                json_quote(&format!("{:#x}", m.image_size)),
+                json_quote(&format!("{:016x}", m.codegen_hash)),
+                json_quote(&format!("{:016x}", m.knobs)),
+            );
+        }
+        let _ = writeln!(out, "    ],");
+        let _ = writeln!(out, "    \"by_module\": [");
+        for (i, (m, cnt, pct)) in cp.by_module.iter().enumerate() {
+            let comma = if i + 1 < cp.by_module.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "      {{\"module\":{},\"samples\":{},\"pct\":{}}}{comma}",
+                json_quote(m),
+                cnt,
+                fmt_f(*pct),
+            );
+        }
+        let _ = writeln!(out, "    ],");
+        let _ = writeln!(out, "    \"top_sites\": [");
+        for (i, site) in cp.top_sites.iter().enumerate() {
+            let comma = if i + 1 < cp.top_sites.len() { "," } else { "" };
+            out.push_str("      ");
+            write_sampled_site_json(&mut out, site);
+            let _ = writeln!(out, "{comma}");
+        }
+        let _ = writeln!(out, "    ],");
+        let _ = writeln!(out, "    \"top_host\": [");
+        for (i, h) in cp.top_host.iter().enumerate() {
+            let comma = if i + 1 < cp.top_host.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "      {{\"symbol\":{},\"samples\":{},\"pct\":{}}}{comma}",
+                json_quote(&h.symbol),
+                h.samples,
+                fmt_f(h.pct),
+            );
+        }
+        let _ = writeln!(out, "    ]");
+        let _ = writeln!(out, "  }},");
+    } else {
+        let _ = writeln!(out, "  \"cpu_profile\": null,");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    if let Some(pl) = &r.pipeline_lifecycle {
+        let _ = writeln!(out, "  \"pipeline_lifecycle\": {{");
+        let _ = writeln!(out, "    \"total_recorded\": {},", pl.total_recorded);
+        let _ = writeln!(out, "    \"dropped_overflow\": {},", pl.dropped_overflow);
+        let _ = writeln!(out, "    \"in_window_builds\": {},", pl.in_window_builds);
+        let _ = writeln!(out, "    \"in_window_first_uses\": {},", pl.in_window_first_uses);
+        let _ = writeln!(out, "    \"compiled_count\": {},", pl.compiled_count);
+        let _ = writeln!(out, "    \"archive_hit_count\": {},", pl.archive_hit_count);
+        let _ = writeln!(out, "    \"memory_hit_count\": {},", pl.memory_hit_count);
+        let _ = writeln!(out, "    \"in_flight_wait_count\": {},", pl.in_flight_wait_count);
+        let _ = writeln!(out, "    \"tbuf_respec_count\": {},", pl.tbuf_respec_count);
+        let _ = writeln!(out, "    \"lazy_icb_count\": {},", pl.lazy_icb_count);
+        let _ = writeln!(out, "    \"critical_builds\": {},", pl.critical_builds);
+        let _ = writeln!(out, "    \"critical_compiled\": {},", pl.critical_compiled);
+        let _ = writeln!(out, "    \"critical_compile_ms\": {},", fmt_f(pl.critical_compile_ms));
+        let _ = writeln!(out, "    \"critical_wait_ms\": {},", fmt_f(pl.critical_wait_ms));
+        let _ = writeln!(out, "    \"critical_archive_hits\": {},", pl.critical_archive_hits);
+        let _ = writeln!(out, "    \"critical_tbuf_respecs\": {},", pl.critical_tbuf_respecs);
+        let _ = writeln!(out, "    \"critical_lazy_icbs\": {},", pl.critical_lazy_icbs);
+        let _ = writeln!(out, "    \"worker_builds\": {},", pl.worker_builds);
+        let _ = writeln!(out, "    \"worker_compiled\": {},", pl.worker_compiled);
+        let _ = writeln!(out, "    \"worker_compile_ms\": {},", fmt_f(pl.worker_compile_ms));
+        let _ = writeln!(out, "    \"worker_archive_hits\": {},", pl.worker_archive_hits);
+        let _ = writeln!(out, "    \"events\": [");
+        for (i, c) in pl.events.iter().enumerate() {
+            let comma = if i + 1 < pl.events.len() { "," } else { "" };
+            out.push_str("      ");
+            write_pipeline_event_json(&mut out, c);
+            let _ = writeln!(out, "{comma}");
+        }
+        let _ = writeln!(out, "    ]");
+        let _ = writeln!(out, "  }},");
+    } else {
+        let _ = writeln!(out, "  \"pipeline_lifecycle\": null,");
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let _ = writeln!(out, "  \"pipeline_lifecycle\": null,");
+
+    let _ = writeln!(out, "  \"correlated_frames\": [");
+    for (i, cf) in r.correlated_frames.iter().enumerate() {
+        let comma = if i + 1 < r.correlated_frames.len() { "," } else { "" };
+        let _ = write!(
+            out,
+            "    {{\"frame\":{},\"host_start_ts_ns\":{},\"host_end_ts_ns\":{},\"dt_ms\":{},\"present_ms\":{},\"cpu_non_present_ms\":{},\"gpu_busy_ms\":{},\"cs_encode_ms\":{},\"cs_flush_wait_ms\":{},\"lse2_traps\":{},\"lse2_patched\":{},\"lse2_repeat\":{},\"cpu\":",
+            cf.frame.frame,
+            cf.frame.host_start_ts_ns,
+            cf.frame.host_end_ts_ns,
+            fmt_f(cf.frame.dt_ms),
+            fmt_f(cf.frame.present_ms),
+            fmt_f(cf.frame.cpu_non_present_ms),
+            fmt_f(cf.frame.gpu_busy_ms),
+            fmt_f(cf.frame.cs_encode_ms),
+            fmt_f(cf.frame.cs_flush_wait_ms),
+            cf.frame.lse2_traps,
+            cf.frame.lse2_patched,
+            cf.frame.lse2_repeat,
+        );
+        if let Some(c) = &cf.cpu {
+            let _ = write!(
+                out,
+                "{{\"sweeps\":{},\"total_samples\":{},\"aot_samples\":{},\"host_samples\":{},\"other_samples\":{},\"first_ts_ns\":{},\"last_ts_ns\":{},\"top_sites\":[",
+                c.sweeps, c.total_samples, c.aot_samples, c.host_samples, c.other_samples, c.first_ts_ns, c.last_ts_ns
+            );
+            for (si, site) in c.top_sites.iter().take(6).enumerate() {
+                if si > 0 {
+                    out.push(',');
+                }
+                write_sampled_site_json(&mut out, site);
+            }
+            out.push_str("],\"top_host\":[");
+            for (hi, h) in c.top_host.iter().take(4).enumerate() {
+                if hi > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"symbol\":{},\"samples\":{},\"pct\":{}}}",
+                    json_quote(&h.symbol),
+                    h.samples,
+                    fmt_f(h.pct)
+                );
+            }
+            out.push_str("]}");
+        } else {
+            out.push_str("null");
+        }
+        out.push_str(",\"gpu_submits\":[");
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        for (si, sub) in cf.gpu_submits.iter().enumerate() {
+            if si > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"submit_seq\":{},\"list_ord\":{},\"queue\":{},\"wait\":{},\"ecl_ts_ns\":{},\"commit_ts_ns\":{},\"gpu_start_ts_ns\":{},\"gpu_end_ts_ns\":{},\"gpu_busy_us\":{},\"gpu_idle_in_list_us\":{},\"list_gap_us\":{},\"encoders\":[",
+                sub.submit_seq,
+                sub.list_ord,
+                sub.queue,
+                sub.wait,
+                sub.ecl_ts_ns,
+                sub.commit_ts_ns,
+                sub.gpu_start_ts_ns,
+                sub.gpu_end_ts_ns,
+                fmt_f(sub.gpu_busy_us),
+                fmt_f(sub.gpu_idle_in_list_us),
+                fmt_f(sub.list_gap_us),
+            );
+            for (ei, enc) in sub.encoders.iter().enumerate() {
+                if ei > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"enc_ord\":{},\"kind\":{},\"sync\":{},\"w\":{},\"h\":{},\"start_ts_ns\":{},\"end_ts_ns\":{},\"dur_us\":{},\"excl_us\":{},\"gap_us\":{},\"draws\":{},\"dispatches\":{},\"icb\":{},\"mixed\":{},\"contributors\":",
+                    enc.enc_ord,
+                    json_quote(enc.kind),
+                    enc.sync,
+                    enc.w,
+                    enc.h,
+                    enc.start_ts_ns,
+                    enc.end_ts_ns,
+                    fmt_f(enc.dur_us),
+                    fmt_f(enc.excl_us),
+                    fmt_f(enc.gap_us),
+                    enc.draws,
+                    enc.dispatches,
+                    enc.icb,
+                    enc.mixed,
+                );
+                write_pass_contributors_json(&mut out, &enc.contributors);
+                out.push('}');
+            }
+            out.push_str("]}");
+        }
+        out.push_str("],\"pipeline_events\":[");
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        for (pi, pe) in cf.pipeline_events.iter().enumerate() {
+            if pi > 0 {
+                out.push(',');
+            }
+            write_pipeline_event_json(&mut out, pe);
+        }
+        let _ = writeln!(out, "]}}{comma}");
+    }
+    let _ = writeln!(out, "  ],");
+
     let _ = writeln!(out, "  \"frames\": [");
     for (i, f) in r.frames.iter().enumerate() {
         let comma = if i + 1 < r.frames.len() { "," } else { "" };
         let _ = writeln!(
             out,
-            "    {{\"frame\":{},\"elapsed_ms\":{},\"dt_ms\":{},\"present_ms\":{},\"cpu_non_present_ms\":{},\"sync\":{},\"gpu_busy_ms\":{},\"cs_encode_ms\":{},\"cs_flush_wait_ms\":{},\"cpu_main_ms\":{},\"cpu_render_ms\":{},\"cpu_submit_ms\":{},\"cpu_jobs_ms\":{},\"cpu_other_ms\":{},\"aot_misses\":{},\"jit_compiles\":{},\"jit_compile_ms\":{},\"slow_bridge_calls\":{},\"plain_bridge_calls\":{},\"d3d12_ecl_calls\":{}}}{comma}",
+            "    {{\"frame\":{},\"elapsed_ms\":{},\"host_start_ts_ns\":{},\"host_end_ts_ns\":{},\"dt_ms\":{},\"present_ms\":{},\"cpu_non_present_ms\":{},\"sync\":{},\"gpu_busy_ms\":{},\"cs_encode_ms\":{},\"cs_flush_wait_ms\":{},\"cpu_main_ms\":{},\"cpu_render_ms\":{},\"cpu_submit_ms\":{},\"cpu_jobs_ms\":{},\"cpu_other_ms\":{},\"aot_misses\":{},\"jit_compiles\":{},\"jit_compile_ms\":{},\"slow_bridge_calls\":{},\"plain_bridge_calls\":{},\"d3d12_ecl_calls\":{},\"lse2_traps\":{},\"lse2_patched\":{},\"lse2_repeat\":{}}}{comma}",
             f.frame,
             fmt_f(f.elapsed_ms),
+            f.host_start_ts_ns,
+            f.host_end_ts_ns,
             fmt_f(f.dt_ms),
             fmt_f(f.present_ms),
             fmt_f(f.cpu_non_present_ms),
@@ -1771,6 +2798,9 @@ fn render_json(r: &BreakdownReport) -> String {
             f.slow_bridge_calls,
             f.plain_bridge_calls,
             f.d3d12_ecl_calls,
+            f.lse2_traps,
+            f.lse2_patched,
+            f.lse2_repeat,
         );
     }
     let _ = writeln!(out, "  ]");
@@ -1875,6 +2905,7 @@ mod tests {
         let mut st = BreakdownState {
             path: PathBuf::from("/tmp/test_breakdown.json"),
             range: FrameRange::parse("10..12").unwrap(),
+            pc_sample_hz: 0,
             exe: "TestGame.exe".to_string(),
             game_dir: "/tmp/game".to_string(),
             manifest: "games/test/game.toml".to_string(),
@@ -1889,6 +2920,8 @@ mod tests {
                 FrameRecord {
                     frame: 10,
                     elapsed_ms: 100.0,
+                    host_start_ts_ns: 1_000_000_000,
+                    host_end_ts_ns: 1_016_600_000,
                     dt_ms: 16.6,
                     present_ms: 12.0,
                     cpu_non_present_ms: 4.6,
@@ -1910,10 +2943,15 @@ mod tests {
                     host_to_guest_calls: 15,
                     d3d12_ecl_calls: 4,
                     d3d12_submit_cbs: 8,
+                    lse2_traps: 0,
+                    lse2_patched: 0,
+                    lse2_repeat: 0,
                 },
                 FrameRecord {
                     frame: 11,
                     elapsed_ms: 116.8,
+                    host_start_ts_ns: 1_016_600_000,
+                    host_end_ts_ns: 1_033_400_000,
                     dt_ms: 16.8,
                     present_ms: 12.2,
                     cpu_non_present_ms: 4.6,
@@ -1935,6 +2973,9 @@ mod tests {
                     host_to_guest_calls: 16,
                     d3d12_ecl_calls: 4,
                     d3d12_submit_cbs: 8,
+                    lse2_traps: 0,
+                    lse2_patched: 0,
+                    lse2_repeat: 0,
                 },
             ],
             thread_accums: HashMap::from([(
@@ -1947,16 +2988,21 @@ mod tests {
                     kernel_100ns: 6_000,
                 },
             )]),
+            host_tid_map: HashMap::new(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             gpu_passes: None,
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            pipeline_lifecycle: None,
+            cpu_profile: None,
         };
-        let rep = build_report(&st);
+        let rep = build_report(&st, None, None);
         assert_eq!(rep.limiter.primary, "present_pacing");
         assert_eq!(rep.frame_count, 2);
         assert!((rep.aot_hit_pct - 100.0).abs() < 1e-6);
 
         let json = render_json(&rep);
         assert!(json.contains("\"schema_version\": 1"));
+        assert!(json.contains("\"clock_domain\": \"mach_absolute_time_ns\""));
         assert!(json.contains("\"primary\": \"present_pacing\""));
         assert!(json.contains("\"slow_host_xfer_total\": 242"));
         assert!(json.contains("\"plain_host_xfer_total\": 910"));
@@ -1976,7 +3022,7 @@ mod tests {
         st.frames[1].present_ms = 1.0;
         st.frames[1].cpu_non_present_ms = 15.8;
         st.frames[1].gpu_busy_ms = 16.2;
-        let rep_gpu = build_report(&st);
+        let rep_gpu = build_report(&st, None, None);
         assert_eq!(rep_gpu.limiter.primary, "gpu_bound");
     }
 
@@ -1994,6 +3040,7 @@ mod tests {
             *g = Some(BreakdownState {
                 path: out_json.clone(),
                 range: FrameRange::default(),
+                pc_sample_hz: 0,
                 exe: "WatchdogTest.exe".to_string(),
                 game_dir: "/tmp/game".to_string(),
                 manifest: String::new(),
@@ -2006,8 +3053,12 @@ mod tests {
                 submit_tid: 0,
                 frames: Vec::new(),
                 thread_accums: HashMap::new(),
+                host_tid_map: HashMap::new(),
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 gpu_passes: None,
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                pipeline_lifecycle: None,
+                cpu_profile: None,
             });
         }
 
@@ -2055,6 +3106,7 @@ mod tests {
             *g = Some(BreakdownState {
                 path: out_json.clone(),
                 range: FrameRange::default(),
+                pc_sample_hz: 0,
                 exe: "ProvisionalTest.exe".to_string(),
                 game_dir: "/tmp/game".to_string(),
                 manifest: String::new(),
@@ -2067,8 +3119,12 @@ mod tests {
                 submit_tid: 0,
                 frames: vec![make_frame(2)],
                 thread_accums: HashMap::new(),
+                host_tid_map: HashMap::new(),
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 gpu_passes: None,
+                #[cfg(any(target_os = "macos", target_os = "ios"))]
+                pipeline_lifecycle: None,
+                cpu_profile: None,
             });
         }
 
@@ -2162,5 +3218,334 @@ mod tests {
         assert_eq!(delta_of(0x200), (5, 30), "exited observed thread must keep terminal delta");
         assert_eq!(delta_of(0x300), (4, 25), "live+retired overlap must merge monotonically once");
         assert_eq!(delta_of(0x400), (4, 40), "short-lived thread must contribute full lifetime");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn correlated_cpu_gpu_and_pipeline_lifecycle_export_is_honest_and_valid_json() {
+        use d3d12_metal::metal::passtiming::{
+            ContributorPassSummary, EncoderTimelineRecord, PipelineStageKeys,
+            PipelineVariantInputs, ShaderPassTiming,
+        };
+        use d3d12_metal::metal::pipeline::lifecycle::PipelineFirstUse;
+
+        let ck_a = ContributorKey {
+            shader_key: 0x1111_2222_3333_4444,
+            tag: None,
+            pso_kind: "compute",
+            pso_uid: 101,
+            portable_recipe_key: Some(0xa001),
+            base_device_key: Some(0xb001),
+            device_key: Some(0xc001),
+            stages: PipelineStageKeys { cs: Some(0xdead_1111_2222_3333_4444), ..Default::default() },
+            variant: PipelineVariantInputs {
+                pin_tg: true,
+                threadgroup: [8, 8, 1],
+                immut_opt: true,
+                ..Default::default()
+            },
+        };
+        let ck_b = ContributorKey {
+            shader_key: 0x5555_6666_7777_8888,
+            tag: None,
+            pso_kind: "compute",
+            pso_uid: 102,
+            portable_recipe_key: Some(0xa002),
+            base_device_key: Some(0xb002),
+            device_key: Some(0xc002),
+            stages: PipelineStageKeys { cs: Some(0xbeef_5555_6666_7777_8888), ..Default::default() },
+            variant: PipelineVariantInputs {
+                tbuf_has_read: true,
+                tbuf_read_mask: 0x7,
+                tbuf_spec_gen: 1,
+                ..Default::default()
+            },
+        };
+        let c_a = PassContributorSummary {
+            contrib_id: 20,
+            key: ck_a.clone(),
+            draws: 0.0,
+            dispatches: 40.0,
+            icb: 0.0,
+            draws_per_frame: 0.0,
+            dispatches_per_frame: 40.0,
+            icb_per_frame: 0.0,
+        };
+        let c_b = PassContributorSummary {
+            contrib_id: 21,
+            key: ck_b.clone(),
+            draws: 0.0,
+            dispatches: 21.0,
+            icb: 0.0,
+            draws_per_frame: 0.0,
+            dispatches_per_frame: 21.0,
+            icb_per_frame: 0.0,
+        };
+        let gpu_snap = PassTimingSnapshot {
+            frames: 1,
+            timing_resolution: "encoder_boundary",
+            lists_per_frame: 1.0,
+            busy_ms: 2.15,
+            mixed_encoder_count_per_frame: 1.0,
+            mixed_encoder_dur_ms: 2.15,
+            top_shaders: vec![ShaderPassTiming {
+                kind: "compute",
+                shader_key: 0,
+                group_key: 0x9999_8888_7777_6666,
+                tag: None,
+                mixed: true,
+                attribution: "mixed_encoder",
+                contributor_count: 2,
+                contributors: vec![c_a.clone(), c_b.clone()],
+                w: 0,
+                h: 0,
+                dur_ms: 2.15,
+                excl_ms: 2.15,
+                pct: 100.0,
+                count_per_frame: 1.0,
+                mean_us: 2150.0,
+                draws: 0.0,
+                dispatches: 61.0,
+                icb: 0.0,
+            }],
+            by_contributor: vec![
+                ContributorPassSummary {
+                    contrib_id: 20,
+                    key: ck_a.clone(),
+                    exclusive_dur_ms: 0.0,
+                    exclusive_excl_ms: 0.0,
+                    exclusive_enc_per_frame: 0.0,
+                    mixed_encoder_dur_ms: 2.15,
+                    mixed_encoder_excl_ms: 2.15,
+                    mixed_enc_per_frame: 1.0,
+                    exclusive_draws_per_frame: 0.0,
+                    exclusive_dispatches_per_frame: 0.0,
+                    exclusive_icb_per_frame: 0.0,
+                    mixed_draws_per_frame: 0.0,
+                    mixed_dispatches_per_frame: 40.0,
+                    mixed_icb_per_frame: 0.0,
+                    total_draws_per_frame: 0.0,
+                    total_dispatches_per_frame: 40.0,
+                    total_icb_per_frame: 0.0,
+                },
+            ],
+            submit_timeline: vec![SubmitTimelineRecord {
+                frame: 50,
+                submit_seq: 901,
+                list_ord: 0,
+                queue: 0,
+                wait: 0,
+                ecl_ts_ns: 5_000_000_000,
+                commit_ts_ns: 5_000_100_000,
+                gpu_start_ts_ns: 5_000_200_000,
+                gpu_end_ts_ns: 5_002_350_000,
+                gpu_busy_us: 2150.0,
+                gpu_idle_in_list_us: 0.0,
+                list_gap_us: 0.0,
+                encoders: vec![EncoderTimelineRecord {
+                    enc_ord: 0,
+                    kind: "compute",
+                    sync: 1,
+                    w: 0,
+                    h: 0,
+                    start_ts_ns: 5_000_200_000,
+                    end_ts_ns: 5_002_350_000,
+                    dur_us: 2150.0,
+                    excl_us: 2150.0,
+                    gap_us: 0.0,
+                    draws: 0,
+                    dispatches: 61,
+                    icb: 0,
+                    mixed: true,
+                    contributors: vec![c_a, c_b],
+                }],
+            }],
+            ..Default::default()
+        };
+
+        let pipe_snap = PipelineLifecycleSnapshot {
+            window_start_frame: 50,
+            window_end_frame: Some(51),
+            total_recorded: 2,
+            dropped_overflow: 0,
+            in_window_builds: 2,
+            in_window_first_uses: 2,
+            compiled_count: 2,
+            tbuf_respec_count: 1,
+            events: vec![
+                PipelineLifecycleEvent {
+                    event_seq: 1,
+                    pso_uid: 101,
+                    contrib_id: 20,
+                    contributor: ck_a,
+                    reason: PipelineBuildReason::Create,
+                    outcome: CacheOutcomeKind::Compiled,
+                    request_frame: 50,
+                    ready_frame: 50,
+                    request_ts_ns: 4_995_000_000,
+                    ready_ts_ns: 4_997_000_000,
+                    total_us: 2000.0,
+                    lookup_us: 10.0,
+                    wait_us: 0.0,
+                    compile_us: 1990.0,
+                    caller_host_tid: 7002,
+                    in_prewarm: false,
+                    first_use: Some(PipelineFirstUse {
+                        frame: 50,
+                        ts_ns: 5_000_050_000,
+                        queue: 0,
+                        list_ord: 0,
+                        caller_host_tid: 7001,
+                    }),
+                },
+                PipelineLifecycleEvent {
+                    event_seq: 2,
+                    pso_uid: 102,
+                    contrib_id: 21,
+                    contributor: ck_b,
+                    reason: PipelineBuildReason::TbufRespec,
+                    outcome: CacheOutcomeKind::Compiled,
+                    request_frame: 50,
+                    ready_frame: 50,
+                    request_ts_ns: 4_999_000_000,
+                    ready_ts_ns: 4_999_900_000,
+                    total_us: 900.0,
+                    lookup_us: 5.0,
+                    wait_us: 0.0,
+                    compile_us: 895.0,
+                    caller_host_tid: 7001,
+                    in_prewarm: false,
+                    first_use: Some(PipelineFirstUse {
+                        frame: 50,
+                        ts_ns: 4_999_950_000,
+                        queue: 0,
+                        list_ord: 0,
+                        caller_host_tid: 7001,
+                    }),
+                },
+            ],
+            ..Default::default()
+        };
+
+        let site = x86_runtime::pc_sample::SampledSiteSummary {
+            module: "synth.exe".to_string(),
+            aot_file: "synth.exe-1234567890abcdef.aot".to_string(),
+            key_id: 0x1234_5678_90ab_cdef,
+            format_version: 9,
+            image_hash: [0x1111, 0x2222],
+            codegen_hash: 0x3333,
+            knobs: 0x4444,
+            block_rva: 0x1000,
+            site_tag: "hot+0x34".to_string(),
+            span_tag: "hot[0x30..0x40]".to_string(),
+            span_kind: "guest_op".to_string(),
+            guest_rva: Some(0x1005),
+            guest_len: 5,
+            op_index: Some(1),
+            guest_count: 1,
+            guest_form: "lock cmpxchg [rcx], edx".to_string(),
+            guest_code: "Cmpxchg_rm32_r32".to_string(),
+            arm64_word: Some(0x88ea_fc08),
+            map_source: "aot_retranslate_verified".to_string(),
+            samples: 12,
+            pct: 100.0,
+        };
+        let mut by_frame = BTreeMap::new();
+        by_frame.insert(
+            50,
+            x86_runtime::pc_sample::FrameCpuSampleSummary {
+                frame: 50,
+                sweeps: 4,
+                total_samples: 12,
+                aot_samples: 12,
+                host_samples: 0,
+                other_samples: 0,
+                first_ts_ns: 4_998_000_000,
+                last_ts_ns: 5_001_000_000,
+                top_sites: vec![site.clone()],
+                top_host: Vec::new(),
+            },
+        );
+        let cpu_snap = PcSampleWindowSnapshot {
+            rate_hz: 125,
+            sweeps: 4,
+            total_samples: 12,
+            aot_samples: 12,
+            host_samples: 0,
+            other_samples: 0,
+            first_ts_ns: 4_998_000_000,
+            last_ts_ns: 5_001_000_000,
+            #[cfg(target_arch = "aarch64")]
+            aot_modules: Vec::new(),
+            by_module: vec![("synth.exe".to_string(), 12, 100.0)],
+            top_sites: vec![site],
+            top_host: Vec::new(),
+            by_frame,
+        };
+
+        let st = BreakdownState {
+            path: PathBuf::from("/tmp/corr_test.json"),
+            range: FrameRange::parse("50..51").unwrap(),
+            pc_sample_hz: 125,
+            exe: "synth.exe".to_string(),
+            game_dir: "/tmp/game".to_string(),
+            manifest: String::new(),
+            first_ts_ns: Some(4_900_000_000),
+            prev: None,
+            window_started: true,
+            finalizing: false,
+            written: false,
+            present_tid: 0x100,
+            submit_tid: HOST_CS_TID,
+            frames: vec![FrameRecord {
+                frame: 50,
+                elapsed_ms: 105.0,
+                host_start_ts_ns: 4_995_000_000,
+                host_end_ts_ns: 5_030_000_000,
+                dt_ms: 35.0,
+                present_ms: 1.0,
+                cpu_non_present_ms: 34.0,
+                sync: 0,
+                gpu_busy_ms: 2.15,
+                lse2_traps: 3,
+                lse2_patched: 2,
+                lse2_repeat: 1,
+                ..Default::default()
+            }],
+            thread_accums: HashMap::new(),
+            host_tid_map: HashMap::from([
+                (7001u64, (HOST_CS_TID, "d3d12-metal-cs".to_string(), ThreadRole::Submit)),
+                (7002u64, (0x208u32, "JobWorker0".to_string(), ThreadRole::Jobs)),
+            ]),
+            gpu_passes: Some(gpu_snap),
+            pipeline_lifecycle: Some(pipe_snap),
+            cpu_profile: Some(cpu_snap),
+        };
+
+        let rep = build_report(&st, None, None);
+        let pl = rep.pipeline_lifecycle.as_ref().expect("pipeline lifecycle report");
+        assert_eq!(pl.critical_compiled, 1, "tbuf_respec on CS thread is critical");
+        assert_eq!(pl.worker_compiled, 1, "create on JobWorker0 is background worker");
+        assert_eq!(pl.critical_tbuf_respecs, 1);
+        assert_eq!(rep.correlated_frames.len(), 1);
+        assert_eq!(rep.correlated_frames[0].frame.frame, 50);
+        assert_eq!(rep.correlated_frames[0].gpu_submits.len(), 1);
+        assert_eq!(rep.correlated_frames[0].pipeline_events.len(), 2);
+
+        let json = render_json(&rep);
+        assert!(json.contains("\"timing_resolution\": \"encoder_boundary\""));
+        assert!(json.contains("\"attribution\":\"mixed_encoder\""));
+        assert!(json.contains("\"lock cmpxchg [rcx], edx\""));
+        assert!(json.contains("\"path_class\":\"critical_inline_variant\""));
+        assert!(json.contains("\"path_class\":\"background_worker\""));
+        assert!(json.contains("\"submit_seq\":901"));
+        assert!(json.contains("\"lse2_traps\":3,\"lse2_patched\":2,\"lse2_repeat\":1"));
+        assert!(!json.contains("-0.0"));
+
+        let sum = render_summary(&rep);
+        assert!(sum.contains("mixed:9999888877776666 (2 contribs)"));
+        assert!(sum.contains("lock cmpxchg [rcx], edx"));
+        assert!(sum.contains("critical : builds=1 compiled=1"));
+        assert!(sum.contains("worker   : builds=1 compiled=1"));
     }
 }

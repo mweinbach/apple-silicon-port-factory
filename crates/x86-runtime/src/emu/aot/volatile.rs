@@ -177,6 +177,36 @@ pub(super) unsafe fn register_mapped_module(name: &str, base: usize, size: usize
     }
 }
 
+/// Temporarily register a PE image's `VolatileMetadata` under `logical_base` for offline AOT
+/// block inspection when the PE is mapped at `mapped_base != logical_base`.
+pub(super) unsafe fn register_offline_module(
+    mapped_base: usize,
+    size: usize,
+    logical_base: u64,
+) {
+    let Some(mut meta) = parse_mapped_volatile_metadata(mapped_base, size) else {
+        return;
+    };
+    let e = logical_base.saturating_add(size as u64);
+    meta.base = logical_base;
+    meta.end = e;
+    if let Ok(mut g) = VOLATILE_MODULES.write() {
+        g.retain(|m| m.end <= logical_base || m.base >= e);
+        g.push(Arc::new(meta));
+        g.sort_unstable_by_key(|m| m.base);
+        HAS_VOLATILE_MODULES.store(!g.is_empty(), Ordering::Release);
+    }
+}
+
+/// Remove an offline entry added by [`register_offline_module`].
+pub(super) fn unregister_offline_module(logical_base: u64, size: u64) {
+    let e = logical_base.saturating_add(size);
+    if let Ok(mut g) = VOLATILE_MODULES.write() {
+        g.retain(|m| !(m.base == logical_base && m.end == e));
+        HAS_VOLATILE_MODULES.store(!g.is_empty(), Ordering::Release);
+    }
+}
+
 /// Look up the registered [`ModuleVolatileMeta`] owning guest code address `ip`.
 #[inline]
 pub(in crate::emu) fn lookup_module_for_ip(ip: u64) -> Option<Arc<ModuleVolatileMeta>> {

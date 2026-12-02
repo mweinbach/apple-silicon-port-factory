@@ -357,6 +357,25 @@ fn decode_arm64_load(insn: u32) -> Option<Arm64Load> {
 
 #[cfg(target_arch = "aarch64")]
 static LSE2_UNALIGNED_TRAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_arch = "aarch64")]
+static LSE2_UNALIGNED_PATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total and newly-patched 16-byte-boundary-crossing `ldapr`/`ldapur`/`stlr`/`stlur`
+/// alignment traps emulated in this process: `(total_traps, newly_patched_sites)`.
+/// Repeat traps on already-patched / unpatchable sites equal `total.saturating_sub(patched)`.
+pub fn lse2_unaligned_trap_counts() -> (u64, u64) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        (
+            LSE2_UNALIGNED_TRAPS.load(Ordering::Relaxed),
+            LSE2_UNALIGNED_PATCHED.load(Ordering::Relaxed),
+        )
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        (0, 0)
+    }
+}
 
 /// Total 16-byte-boundary-crossing `ldapr`/`ldapur`/`stlr`/`stlur` alignment traps emulated
 /// in this process (diagnostics).
@@ -446,6 +465,9 @@ unsafe fn try_emulate_unaligned_lse2(fault_addr: u64, esr: u32, ss: *mut u64) ->
     }
     *ss.add(32) = (*ss.add(32) & !0x0000_FFFF_FFFF_FFFF) | pc.wrapping_add(4);
     let patched = x86_runtime::emu::patch_lse2_unaligned(pc as usize, insn);
+    if patched {
+        LSE2_UNALIGNED_PATCHED.fetch_add(1, Ordering::Relaxed);
+    }
     let n = LSE2_UNALIGNED_TRAPS.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || (n >= 1024 && n.is_power_of_two()) {
         log::info!("signals: emulated {n} FEAT_LSE2 unaligned alignment trap(s) (latest addr={fault_addr:#x} pc={pc:#x} bytes={bytes} load={is_load} patched={patched})");

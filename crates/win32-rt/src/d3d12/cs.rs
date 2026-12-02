@@ -153,6 +153,12 @@ static CS_ENCODE_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 static CS_FLUSH_WAIT_TOTAL_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CS_JOBS_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CS_MACH_PORT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static CS_HOST_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Stable 64-bit Darwin OS thread ID of the `d3d12-metal-cs` encoder thread (`0` if not started).
+pub fn host_tid() -> u64 {
+    CS_HOST_TID.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Return and reset `(cs_encode_ns, cs_flush_wait_ns)` accumulated since the previous call.
 pub fn take_perf_stats() -> (u64, u64) {
@@ -191,7 +197,10 @@ fn cs() -> &'static Cs {
 fn run_thread() {
     ON_CS.with(|c| c.set(true));
     #[cfg(target_vendor = "apple")]
-    CS_MACH_PORT.store(crate::thread::sched::current_port(), std::sync::atomic::Ordering::Release);
+    {
+        CS_MACH_PORT.store(crate::thread::sched::current_port(), std::sync::atomic::Ordering::Release);
+        CS_HOST_TID.store(crate::thread::sched::current_host_tid(), std::sync::atomic::Ordering::Release);
+    }
     unsafe {
         // Encoding is latency-critical: same QoS as the game's render thread.
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);

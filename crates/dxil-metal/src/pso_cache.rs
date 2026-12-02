@@ -131,6 +131,40 @@ pub fn is_archive_only_mode() -> bool {
     ARCHIVE_ONLY_MODE.with(|c| c.get())
 }
 
+/// Cache resolution outcome for a single [`PipelineCache`] lookup or compilation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheOutcomeKind {
+    /// Immediate hit in the in-memory `HashMap` without waiting or probing archives.
+    MemoryHit,
+    /// Hit in the in-memory `HashMap` after coalescing behind another thread's in-flight build.
+    InFlightWaitHit,
+    /// Loaded from an on-disk `MTL4Archive` without running `MTL4Compiler`.
+    ArchiveHit,
+    /// Compiled via `MTL4Compiler` (cold cache miss).
+    Compiled,
+}
+
+impl CacheOutcomeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MemoryHit => "memory_hit",
+            Self::InFlightWaitHit => "in_flight_wait_hit",
+            Self::ArchiveHit => "archive_hit",
+            Self::Compiled => "compiled",
+        }
+    }
+}
+
+/// Per-call timing and cache-outcome metadata returned by
+/// [`PipelineCache::compute_pipeline_with_meta`] and [`PipelineCache::render_pipeline_with_meta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBuildMeta {
+    pub outcome: CacheOutcomeKind,
+    pub lookup_ns: u64,
+    pub wait_ns: u64,
+    pub compile_ns: u64,
+}
+
 /// Offline inspection summary of a device's Tier-2 `MTL4Archive` directory (no `MTL4Compiler`
 /// created and no archives loaded into Metal).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -927,20 +961,46 @@ impl PipelineCache {
         from_archive: impl Fn(&ProtocolObject<dyn MTL4Archive>) -> Result<P, Retained<NSError>>,
         compile: impl Fn(&ProtocolObject<dyn MTL4Compiler>, Option<&MTL4CompilerTaskOptions>) -> Result<P, Retained<NSError>>,
         what: &str,
-    ) -> Result<P, Error> {
+    ) -> Result<(P, CacheBuildMeta), Error> {
         // 1. Fast path + per-key singleflight deduplication so concurrent requests for
         //    the same PSO key never perform redundant archive probes or MTL4Compiler builds.
+        let mut waited_ns: u64 = 0;
+        let mut waited_in_flight = false;
         let _in_flight_guard = if let Some(k) = key {
             loop {
                 if let Some(p) = memo.read().unwrap().get(&k) {
                     self.flush_core.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(p.clone());
+                    return Ok((
+                        p.clone(),
+                        CacheBuildMeta {
+                            outcome: if waited_in_flight {
+                                CacheOutcomeKind::InFlightWaitHit
+                            } else {
+                                CacheOutcomeKind::MemoryHit
+                            },
+                            lookup_ns: 0,
+                            wait_ns: waited_ns,
+                            compile_ns: 0,
+                        },
+                    ));
                 }
                 let wait_slot = {
                     let mut map = in_flight.active.lock().unwrap();
                     if let Some(p) = memo.read().unwrap().get(&k) {
                         self.flush_core.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-                        return Ok(p.clone());
+                        return Ok((
+                            p.clone(),
+                            CacheBuildMeta {
+                                outcome: if waited_in_flight {
+                                    CacheOutcomeKind::InFlightWaitHit
+                                } else {
+                                    CacheOutcomeKind::MemoryHit
+                                },
+                                lookup_ns: 0,
+                                wait_ns: waited_ns,
+                                compile_ns: 0,
+                            },
+                        ));
                     }
                     if let Some(existing) = map.get(&k) {
                         Some(existing.clone())
@@ -956,10 +1016,13 @@ impl PipelineCache {
                 };
                 if let Some(slot) = wait_slot {
                     self.flush_core.counters.in_flight_waits.fetch_add(1, Ordering::Relaxed);
+                    let tw = Instant::now();
                     let mut done = slot.done.lock().unwrap();
                     while !*done {
                         done = slot.cv.wait(done).unwrap();
                     }
+                    waited_ns = waited_ns.saturating_add(nanos(tw));
+                    waited_in_flight = true;
                 }
             }
         } else {
@@ -968,6 +1031,9 @@ impl PipelineCache {
 
         let archive_only = is_archive_only_mode();
         let mut did_compile = false;
+        let mut lookup_ns: u64 = 0;
+        let mut compile_ns: u64 = 0;
+        let mut outcome = CacheOutcomeKind::Compiled;
         let p = objc2::rc::autoreleasepool(|_| -> Result<P, Error> {
             if (!self.flush_core.compacting || archive_only) && !self.archives.is_empty() {
                 let t = Instant::now();
@@ -1004,20 +1070,25 @@ impl PipelineCache {
                     }
                     found
                 };
-                self.flush_core.counters.lookup_nanos.fetch_add(nanos(t), Ordering::Relaxed);
+                lookup_ns = nanos(t);
+                self.flush_core.counters.lookup_nanos.fetch_add(lookup_ns, Ordering::Relaxed);
                 if let Some(p) = hit {
                     self.flush_core.counters.archive_hits.fetch_add(1, Ordering::Relaxed);
+                    outcome = CacheOutcomeKind::ArchiveHit;
                     return Ok(p);
                 }
             }
             if archive_only {
                 return Err(Error::Metal(format!("{what}: archive-only cache miss")));
             }
+            let tp = Instant::now();
             let _permit = self.compile_limiter.acquire();
+            waited_ns = waited_ns.saturating_add(nanos(tp));
             // Another worker may have finished compiling this exact key while we waited.
             if let Some(k) = key {
                 if let Some(p) = memo.read().unwrap().get(&k) {
                     self.flush_core.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
+                    outcome = CacheOutcomeKind::InFlightWaitHit;
                     return Ok(p.clone());
                 }
             }
@@ -1043,9 +1114,13 @@ impl PipelineCache {
                 }
                 res
             });
-            self.flush_core.counters.compile_nanos.fetch_add(nanos(t), Ordering::Relaxed);
+            compile_ns = nanos(t);
+            self.flush_core.counters.compile_nanos.fetch_add(compile_ns, Ordering::Relaxed);
             match r {
-                Ok(p) => Ok(p),
+                Ok(p) => {
+                    outcome = CacheOutcomeKind::Compiled;
+                    Ok(p)
+                }
                 Err(e) => {
                     self.flush_core.counters.failures.fetch_add(1, Ordering::Relaxed);
                     Err(e)
@@ -1075,7 +1150,15 @@ impl PipelineCache {
                 }
             }
         }
-        Ok(out)
+        Ok((
+            out,
+            CacheBuildMeta {
+                outcome,
+                lookup_ns,
+                wait_ns: waited_ns,
+                compile_ns,
+            },
+        ))
     }
 
     /// Compiles an MSL source string into a [`MTLLibrary`] using this cache's [`MTL4Compiler`]
@@ -1181,6 +1264,15 @@ impl PipelineCache {
 
     /// `CreateComputePipelineState`. `key` enables in-memory dedup.
     pub fn compute_pipeline(&self, key: Option<u128>, desc: &MTL4ComputePipelineDescriptor) -> Result<ComputePipeline, Error> {
+        self.compute_pipeline_with_meta(key, desc).map(|(p, _)| p)
+    }
+
+    /// Like [`Self::compute_pipeline`], also returning cache outcome and lookup/wait/compile timing.
+    pub fn compute_pipeline_with_meta(
+        &self,
+        key: Option<u128>,
+        desc: &MTL4ComputePipelineDescriptor,
+    ) -> Result<(ComputePipeline, CacheBuildMeta), Error> {
         self.build(
             KIND_COMPUTE,
             key,
@@ -1195,6 +1287,15 @@ impl PipelineCache {
     /// `CreateGraphicsPipelineState`. `desc` is a render, mesh or tile pipeline descriptor.
     /// `key` enables in-memory dedup.
     pub fn render_pipeline(&self, key: Option<u128>, desc: &MTL4PipelineDescriptor) -> Result<RenderPipeline, Error> {
+        self.render_pipeline_with_meta(key, desc).map(|(p, _)| p)
+    }
+
+    /// Like [`Self::render_pipeline`], also returning cache outcome and lookup/wait/compile timing.
+    pub fn render_pipeline_with_meta(
+        &self,
+        key: Option<u128>,
+        desc: &MTL4PipelineDescriptor,
+    ) -> Result<(RenderPipeline, CacheBuildMeta), Error> {
         self.build(
             KIND_RENDER,
             key,

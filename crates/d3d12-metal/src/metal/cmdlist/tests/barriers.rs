@@ -59,6 +59,7 @@ fn clear_overlap_exact_prevents_fragment_reinjection_in_post_clear_compute_and_o
     let cs_skinning_like = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: cs_base.pso,
         rs: cs_base.rs,
         threadgroup: cs_base.threadgroup,
@@ -610,6 +611,7 @@ fn stagesync_barrier_v2_skips_transitive_mid_pass_barriers_and_keeps_clear_tex_a
     let cs_buf_only = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: cs_base.pso.clone(),
         rs: cs_base.rs.clone(),
         threadgroup: cs_base.threadgroup,
@@ -630,6 +632,7 @@ fn stagesync_barrier_v2_skips_transitive_mid_pass_barriers_and_keeps_clear_tex_a
     let cs_tex_reader = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: cs_base.pso,
         rs: cs_base.rs,
         threadgroup: cs_base.threadgroup,
@@ -1223,6 +1226,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     let pso_msc = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: base.pso.clone(),
         rs: base.rs.clone(),
         threadgroup: base.threadgroup,
@@ -1238,6 +1242,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     let pso_sm66_buf_rw = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: base.pso.clone(),
         rs: base.rs.clone(),
         threadgroup: base.threadgroup,
@@ -1261,6 +1266,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     let pso_sm66_tex_rw = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: base.pso.clone(),
         rs: base.rs.clone(),
         threadgroup: base.threadgroup,
@@ -1284,6 +1290,7 @@ fn msc_compute_access_unlocks_exact_slots_subrange_and_class_skips_while_orderin
     let pso_sm66_buf_ro = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: base.pso,
         rs: base.rs,
         threadgroup: base.threadgroup,
@@ -2777,6 +2784,7 @@ fn split_res_soft_sync_defers_generic_read_and_kept_uav_while_keeping_common_tex
     let cs_pso = Arc::new(ComputePipeline {
         tbuf_spec: None,
         uid: crate::metal::pipeline::next_pso_uid(),
+        contrib_id: std::sync::atomic::AtomicU32::new(0),
         pso: cs_base.pso,
         rs: cs_base.rs,
         threadgroup: cs_base.threadgroup,
