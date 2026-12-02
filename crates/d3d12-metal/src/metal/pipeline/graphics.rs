@@ -527,6 +527,126 @@ impl GraphicsPipeline {
         Ok(out)
     }
 
+    fn geometry_pso_cache_key(
+        vs_key: u128,
+        gs_key: u128,
+        stage_in_key: u128,
+        ps_key: u128,
+        vertex_output_size: u32,
+        blend: crate::state::BlendState,
+        d: &GraphicsDesc,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> u128 {
+        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal gs-emu pso v2");
+        key.u128(vs_key)
+            .u128(gs_key)
+            .u128(stage_in_key)
+            .u128(ps_key)
+            .u32(vertex_output_size);
+        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
+            .write_to(&mut key);
+        let mut pso_key = key.finish();
+        if immut_opt {
+            pso_key ^= IMMUTABLE_OPT_KEY_SALT;
+        }
+        if pso_opt_v2 {
+            pso_key ^= SHADER_PSO_OPT_V2_SALT;
+        }
+        pso_key
+    }
+
+    /// Computes the exact `PipelineCache` render key for a geometry-emulation recipe without
+    /// creating any Metal libraries or pipelines. Call inside `run_cache_only`.
+    pub(crate) fn expected_geometry_cache_key(
+        rs: &RootSignature,
+        d: &GraphicsDesc,
+        gs_dxil: &[u8],
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> Result<u128, String> {
+        let (blend, _mtl_rtvs, _rtv_count) =
+            resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        let mut vs_opts = CompileOptions::default();
+        vs_opts.geometry_tessellation_emulation = true;
+        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
+        vs_opts.input_topology = Some(crate::topology::input_topology(d.topology_type));
+        let vs = compile(ShaderStage::Vertex, d.vs, rs, &vs_opts)?;
+        let StageInfo::Vertex { vertex_output_size_in_bytes, inputs, .. } = &vs.reflection.info
+        else {
+            return Err(format!(
+                "geometry PSO: vertex shader without vertex reflection: {:?}",
+                vs.reflection.info
+            ));
+        };
+        let vertex_output_size = *vertex_output_size_in_bytes;
+        let mut layout = d.input_layout.clone();
+        dxil_metal::compiler::resolve_append_aligned(
+            &mut layout,
+            crate::format_ext::vertex_format_size,
+        );
+        for inp in inputs {
+            if layout
+                .iter()
+                .all(|e| !semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
+            {
+                layout.push(InputElement {
+                    semantic_name: inp.name.clone(),
+                    semantic_index: 0,
+                    format: infer_vertex_input_format(d.vs, &inp.name),
+                    input_slot: MAX_VERTEX_SLOTS - 1,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 1,
+                    instance_data_step_rate: 0,
+                });
+            }
+        }
+        let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
+        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
+            Some(
+                sp.stage_in(&vs, &layout, &vs_opts)
+                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
+            )
+        } else {
+            match sp.stage_in(&vs, &[], &vs_opts) {
+                Ok(si) => Some(si),
+                Err(dxil_metal::Error::Load(msg)) => return Err(msg),
+                Err(_) => None,
+            }
+        };
+        let mut gs_opts = CompileOptions::default();
+        gs_opts.geometry_tessellation_emulation = true;
+        let gs = compile(ShaderStage::Geometry, gs_dxil, rs, &gs_opts)?;
+        if !matches!(gs.reflection.info, StageInfo::Geometry { .. }) {
+            return Err(format!(
+                "geometry PSO: geometry shader without geometry reflection: {:?}",
+                gs.reflection.info
+            ));
+        }
+        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
+        let full =
+            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
+        if d.sample_mask & full != full {
+            ps_opts.sample_mask = Some(d.sample_mask);
+        }
+        let ps = match d.ps {
+            Some(b) => Some(compile(ShaderStage::Fragment, b, rs, &ps_opts)?),
+            None => None,
+        };
+        Ok(Self::geometry_pso_cache_key(
+            vs.key,
+            gs.key,
+            stage_in.as_ref().map_or(0, |s| s.key),
+            ps.as_ref().map_or(0, |p| p.key),
+            vertex_output_size,
+            blend,
+            d,
+            immut_opt,
+            pso_opt_v2,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new_geometry_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
@@ -696,21 +816,17 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
 
-        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal gs-emu pso v2");
-        key.u128(vs.key)
-            .u128(gs.key)
-            .u128(stage_in.as_ref().map_or(0, |s| s.key))
-            .u128(ps.as_ref().map_or(0, |p| p.key))
-            .u32(vertex_output_size);
-        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
-            .write_to(&mut key);
-        let mut pso_key = key.finish();
-        if immut_opt {
-            pso_key ^= IMMUTABLE_OPT_KEY_SALT;
-        }
-        if pso_opt_v2 {
-            pso_key ^= SHADER_PSO_OPT_V2_SALT;
-        }
+        let pso_key = Self::geometry_pso_cache_key(
+            vs.key,
+            gs.key,
+            stage_in.as_ref().map_or(0, |s| s.key),
+            ps.as_ref().map_or(0, |p| p.key),
+            vertex_output_size,
+            blend,
+            d,
+            immut_opt,
+            pso_opt_v2,
+        );
         let pso = cache
             .render_pipeline(Some(pso_key), &desc)
             .map_err(|e| format!("geometry render pipeline: {e}"))?;
@@ -836,6 +952,175 @@ impl GraphicsPipeline {
             pso_opt_v2,
         );
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tessellation_pso_cache_key(
+        vs_key: u128,
+        hs_key: u128,
+        ds_key: u128,
+        gs_key: u128,
+        stage_in_key: u128,
+        ps_key: u128,
+        vertex_output_size: u32,
+        output_primitive: u32,
+        max_tess_factor: f32,
+        blend: crate::state::BlendState,
+        d: &GraphicsDesc,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> u128 {
+        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal tess-emu pso v1");
+        key.u128(vs_key)
+            .u128(hs_key)
+            .u128(ds_key)
+            .u128(gs_key)
+            .u128(stage_in_key)
+            .u128(ps_key)
+            .u32(vertex_output_size)
+            .u32(output_primitive)
+            .u32(max_tess_factor.to_bits());
+        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
+            .write_to(&mut key);
+        let mut pso_key = key.finish();
+        if immut_opt {
+            pso_key ^= IMMUTABLE_OPT_KEY_SALT;
+        }
+        if pso_opt_v2 {
+            pso_key ^= SHADER_PSO_OPT_V2_SALT;
+        }
+        pso_key
+    }
+
+    /// Computes the exact `PipelineCache` render key for a tessellation-emulation recipe without
+    /// creating any Metal libraries or pipelines. Call inside `run_cache_only`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expected_tessellation_cache_key(
+        rs: &RootSignature,
+        d: &GraphicsDesc,
+        hs_dxil: &[u8],
+        ds_dxil: &[u8],
+        gs_dxil: Option<&[u8]>,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> Result<u128, String> {
+        let (blend, _mtl_rtvs, _rtv_count) =
+            resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        let mut vs_opts = CompileOptions::default();
+        vs_opts.geometry_tessellation_emulation = true;
+        vs_opts.stage_in_mode = StageInMode::SeparateFunction;
+        vs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
+        let vs = compile(ShaderStage::Vertex, d.vs, rs, &vs_opts)?;
+        let StageInfo::Vertex { vertex_output_size_in_bytes, inputs, .. } = &vs.reflection.info
+        else {
+            return Err(format!(
+                "tessellation PSO: vertex shader without vertex reflection: {:?}",
+                vs.reflection.info
+            ));
+        };
+        let vertex_output_size = *vertex_output_size_in_bytes;
+        let mut layout = d.input_layout.clone();
+        dxil_metal::compiler::resolve_append_aligned(
+            &mut layout,
+            crate::format_ext::vertex_format_size,
+        );
+        for inp in inputs {
+            if layout
+                .iter()
+                .all(|e| !semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
+            {
+                layout.push(InputElement {
+                    semantic_name: inp.name.clone(),
+                    semantic_index: 0,
+                    format: infer_vertex_input_format(d.vs, &inp.name),
+                    input_slot: MAX_VERTEX_SLOTS - 1,
+                    aligned_byte_offset: 0,
+                    input_slot_class: 1,
+                    instance_data_step_rate: 0,
+                });
+            }
+        }
+        let sp = ShaderPipeline::global().map_err(|e| format!("shader pipeline: {e}"))?;
+        let stage_in = if !inputs.is_empty() || !layout.is_empty() {
+            Some(
+                sp.stage_in(&vs, &layout, &vs_opts)
+                    .map_err(|e| format!("stage-in synthesis: {e}"))?,
+            )
+        } else {
+            match sp.stage_in(&vs, &[], &vs_opts) {
+                Ok(si) => Some(si),
+                Err(dxil_metal::Error::Load(msg)) => return Err(msg),
+                Err(_) => None,
+            }
+        };
+        let mut hs_opts = CompileOptions::default();
+        hs_opts.geometry_tessellation_emulation = true;
+        hs_opts.input_topology = Some(dxil_metal::InputTopology::Patch);
+        let hs = compile(ShaderStage::Hull, hs_dxil, rs, &hs_opts)?;
+        let StageInfo::Hull { tessellator_output_primitive, max_tessellation_factor, .. } =
+            &hs.reflection.info
+        else {
+            return Err(format!(
+                "tessellation PSO: hull shader without hull reflection: {:?}",
+                hs.reflection.info
+            ));
+        };
+        let output_primitive = *tessellator_output_primitive;
+        let max_tess_factor =
+            if max_tessellation_factor.is_finite() && *max_tessellation_factor > 0.0 {
+                *max_tessellation_factor
+            } else {
+                64.0
+            };
+        let mut ds_opts = CompileOptions::default();
+        ds_opts.geometry_tessellation_emulation = true;
+        let ds = compile(ShaderStage::Domain, ds_dxil, rs, &ds_opts)?;
+        if !matches!(ds.reflection.info, StageInfo::Domain { .. }) {
+            return Err(format!(
+                "tessellation PSO: domain shader without domain reflection: {:?}",
+                ds.reflection.info
+            ));
+        }
+        let gs = match gs_dxil {
+            Some(gb) => {
+                let mut gs_opts = CompileOptions::default();
+                gs_opts.geometry_tessellation_emulation = true;
+                let g = compile(ShaderStage::Geometry, gb, rs, &gs_opts)?;
+                if !matches!(g.reflection.info, StageInfo::Geometry { .. }) {
+                    return Err(format!(
+                        "tessellation PSO: geometry shader without geometry reflection: {:?}",
+                        g.reflection.info
+                    ));
+                }
+                Some(g)
+            }
+            None => None,
+        };
+        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
+        let full =
+            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
+        if d.sample_mask & full != full {
+            ps_opts.sample_mask = Some(d.sample_mask);
+        }
+        let ps = match d.ps {
+            Some(b) => Some(compile(ShaderStage::Fragment, b, rs, &ps_opts)?),
+            None => None,
+        };
+        Ok(Self::tessellation_pso_cache_key(
+            vs.key,
+            hs.key,
+            ds.key,
+            gs.as_ref().map_or(0, |g| g.key),
+            stage_in.as_ref().map_or(0, |s| s.key),
+            ps.as_ref().map_or(0, |p| p.key),
+            vertex_output_size,
+            output_primitive,
+            max_tess_factor,
+            blend,
+            d,
+            immut_opt,
+            pso_opt_v2,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1104,25 +1389,21 @@ impl GraphicsPipeline {
             MTL4AlphaToCoverageState::Disabled
         });
 
-        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal tess-emu pso v1");
-        key.u128(vs.key)
-            .u128(hs.key)
-            .u128(ds.key)
-            .u128(gs.as_ref().map_or(0, |g| g.key))
-            .u128(stage_in.as_ref().map_or(0, |s| s.key))
-            .u128(ps.as_ref().map_or(0, |p| p.key))
-            .u32(vertex_output_size)
-            .u32(output_primitive)
-            .u32(max_tess_factor.to_bits());
-        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
-            .write_to(&mut key);
-        let mut pso_key = key.finish();
-        if immut_opt {
-            pso_key ^= IMMUTABLE_OPT_KEY_SALT;
-        }
-        if pso_opt_v2 {
-            pso_key ^= SHADER_PSO_OPT_V2_SALT;
-        }
+        let pso_key = Self::tessellation_pso_cache_key(
+            vs.key,
+            hs.key,
+            ds.key,
+            gs.as_ref().map_or(0, |g| g.key),
+            stage_in.as_ref().map_or(0, |s| s.key),
+            ps.as_ref().map_or(0, |p| p.key),
+            vertex_output_size,
+            output_primitive,
+            max_tess_factor,
+            blend,
+            d,
+            immut_opt,
+            pso_opt_v2,
+        );
         let pso = cache
             .render_pipeline(Some(pso_key), &desc)
             .map_err(|e| format!("tessellation render pipeline: {e}"))?;
@@ -1277,6 +1558,141 @@ impl GraphicsPipeline {
             pso_opt_v2,
             icb_manifest_key,
         );
+        Ok(out)
+    }
+
+    /// Computes the exact `PipelineCache` render key(s) (primary + optional ICB variant) for a
+    /// portable graphics recipe without creating any Metal libraries, vertex descriptors, or
+    /// pipeline states. Call inside `run_cache_only`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expected_cache_keys(
+        rs: &RootSignature,
+        d: &GraphicsDesc,
+        lazy_icb: bool,
+        with_icb: bool,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> Result<Vec<u128>, String> {
+        let (blend, mtl_rtvs, rtv_count) =
+            resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        let vs = compile(ShaderStage::Vertex, d.vs, rs, &CompileOptions::default())?;
+        let StageInfo::Vertex { inputs, .. } = &vs.reflection.info else {
+            return Err(format!("vertex shader without vertex reflection: {:?}", vs.reflection.info));
+        };
+        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
+        let full =
+            if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
+        if d.sample_mask & full != full {
+            ps_opts.sample_mask = Some(d.sample_mask);
+        }
+        let (ps, elided_null_ps) = match d.ps {
+            Some(b) => {
+                let compiled = compile(ShaderStage::Fragment, b, rs, &ps_opts)?;
+                if can_elide_null_fragment(
+                    b,
+                    &compiled,
+                    rs,
+                    &blend,
+                    &mtl_rtvs,
+                    rtv_count,
+                    ps_opts.sample_mask.is_some(),
+                ) {
+                    (None, true)
+                } else {
+                    (Some(compiled), false)
+                }
+            }
+            None => (None, false),
+        };
+        let disable_elided_blend = elided_null_ps_needs_blend_disable(
+            elided_null_ps,
+            pso_opt_v2,
+            &blend,
+            &mtl_rtvs,
+            rtv_count,
+        );
+        let (vs_r, vs_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&vs.reflection);
+        let (ps_r, ps_w) = ps
+            .as_ref()
+            .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
+        let has_tbuf_r = vs_r || ps_r;
+        let has_tbuf_w = vs_w || ps_w;
+        let (_, _, init_r, init_w) = initial_tbuf_spec_masks(rs, has_tbuf_r, has_tbuf_w);
+
+        let mut layout = d.input_layout.clone();
+        dxil_metal::compiler::resolve_append_aligned(
+            &mut layout,
+            crate::format_ext::vertex_format_size,
+        );
+        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal graphics pso v3");
+        key.u128(vs.key).u128(ps.as_ref().map_or(0, |p| p.key));
+        for inp in inputs {
+            let fallback;
+            let e = match layout
+                .iter()
+                .find(|e| semantic_matches(&inp.name, &e.semantic_name, e.semantic_index))
+            {
+                Some(e) => e,
+                None => {
+                    fallback = InputElement {
+                        semantic_name: inp.name.clone(),
+                        semantic_index: 0,
+                        format: infer_vertex_input_format(d.vs, &inp.name),
+                        input_slot: MAX_VERTEX_SLOTS - 1,
+                        aligned_byte_offset: 0,
+                        input_slot_class: 1,
+                        instance_data_step_rate: 0,
+                    };
+                    &fallback
+                }
+            };
+            if e.input_slot >= MAX_VERTEX_SLOTS {
+                return Err(format!(
+                    "input slot {} (max {})",
+                    e.input_slot,
+                    MAX_VERTEX_SLOTS - 1
+                ));
+            }
+            let _fmt = crate::format_ext::vertex_format(e.format).ok_or_else(|| {
+                format!("vertex format {} ({})", e.format, crate::format::info(e.format).name)
+            })?;
+            let attr_idx = dxil_metal::runtime::STAGE_IN_ATTRIBUTE_START_INDEX as usize
+                + inp.attribute_index as usize;
+            if attr_idx >= MAX_VERTEX_ATTRIBUTES {
+                return Err(format!(
+                    "vertex attribute index {attr_idx} (max {})",
+                    MAX_VERTEX_ATTRIBUTES - 1
+                ));
+            }
+            key.u32(inp.attribute_index as u32)
+                .u32(e.format)
+                .u32(e.input_slot)
+                .u32(e.aligned_byte_offset)
+                .u32(e.input_slot_class)
+                .u32(e.instance_data_step_rate);
+        }
+        RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, d.topology_type)
+            .write_to(&mut key);
+
+        let mut base_key = key.finish();
+        if immut_opt {
+            base_key ^= IMMUTABLE_OPT_KEY_SALT;
+        }
+        if pso_opt_v2 {
+            base_key ^= SHADER_PSO_OPT_V2_SALT;
+        }
+        if disable_elided_blend {
+            base_key ^= NULL_PS_BLEND_DISABLE_SALT;
+        }
+        let primary_base_key =
+            if lazy_icb { base_key ^ 0x4e4f_5f49_4342_5f31_u128 } else { base_key };
+        let primary_key =
+            mix_tbuf_cache_key(primary_base_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
+        let mut out = Vec::with_capacity(if with_icb && lazy_icb { 2 } else { 1 });
+        out.push(primary_key);
+        if with_icb && lazy_icb {
+            out.push(mix_tbuf_cache_key(base_key, has_tbuf_r, has_tbuf_w, init_r, init_w));
+        }
         Ok(out)
     }
 

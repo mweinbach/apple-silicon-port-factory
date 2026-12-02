@@ -140,14 +140,14 @@ fn pipelines_round_trip_through_archives() {
     drop(c);
     assert_eq!(archives(&dir).len(), 1);
 
-    // Session 2: A is an archive hit. B is a miss and goes into a second archive.
+    // Session 2: A is an archive hit (even unkeyed). B is a miss and goes into a second indexed archive.
     let c = PipelineCache::open(&device, &cfg(16)).unwrap();
     assert!(!c.is_cold_device(), "device cache with loaded archive must report is_cold_device=false");
     check(&c.compute_pipeline(None, &descs[0]).unwrap());
     let s = c.stats();
     assert_eq!((s.archives_loaded, s.archive_hits, s.compiles), (1, 1, 0), "{s:?}");
     let warm = s.lookup_nanos;
-    check(&c.compute_pipeline(None, &descs[1]).unwrap());
+    check(&c.compute_pipeline(Some(2), &descs[1]).unwrap());
     assert_eq!(c.stats().compiles, 1);
     let second = c.flush().unwrap().expect("second archive");
     drop(c);
@@ -162,12 +162,12 @@ fn pipelines_round_trip_through_archives() {
     let a_in_second = only_b.newComputePipelineStateWithDescriptor_error(&descs[0]).is_ok();
     eprintln!("pso cache: session archive also contains earlier pipelines: {a_in_second}");
 
-    // Session 3: max 1 archive means compaction. Both pipelines are rebuilt through lookupArchives,
-    // then one archive replaces the two.
+    // Session 3: max 1 archive means compaction. Both keyed pipelines are rebuilt through
+    // lookupArchives, then one durably published & verified archive replaces both covered shards.
     let c = PipelineCache::open(&device, &cfg(1)).unwrap();
     assert!(c.is_compacting());
-    check(&c.compute_pipeline(None, &descs[0]).unwrap());
-    check(&c.compute_pipeline(None, &descs[1]).unwrap());
+    check(&c.compute_pipeline(Some(1), &descs[0]).unwrap());
+    check(&c.compute_pipeline(Some(2), &descs[1]).unwrap());
     let s = c.stats();
     assert_eq!((s.archive_hits, s.compiles), (0, 2));
     eprintln!("pso cache: compaction rebuild of 2 pipelines {:.2} ms", s.compile_nanos as f64 / 1e6);
@@ -256,4 +256,239 @@ fn port_pso_cache_env_precedence() {
         Some(v) => std::env::set_var("AW2_PSO_MAX_ARCHIVES", v),
         None => std::env::remove_var("AW2_PSO_MAX_ARCHIVES"),
     }
+}
+
+fn synthetic_msl(name: &str, val: u32) -> String {
+    format!("kernel void {name}(device uint *out [[buffer(0)]]) {{ out[0] = {val}; }}")
+}
+
+fn mp_child_cache() -> (Retained<ProtocolObject<dyn MTLDevice>>, PipelineCache) {
+    let device = MTLCreateSystemDefaultDevice().expect("Metal device");
+    let mut cfg = PipelineCacheConfig::from_env();
+    cfg.flush_on_drop = false;
+    let cache = PipelineCache::open(&device, &cfg).expect("child open cache");
+    (device, cache)
+}
+
+#[test]
+#[ignore]
+fn mp_child_compact_a_only() {
+    let (_device, cache) = mp_child_cache();
+    assert!(cache.is_compacting(), "child compact_a_only must enter compaction");
+    for (k, n, v) in [(0xA01u128, "k_mp_a1", 11), (0xA02u128, "k_mp_a2", 12)] {
+        let lib = cache.library_from_source(n, &synthetic_msl(n, v)).unwrap();
+        let _ = cache.compute_pipeline_from_function(Some(k), &lib, n).unwrap();
+    }
+    let wrote = cache.flush().expect("compact A flush");
+    assert!(wrote.is_some(), "covering 2 A shards must publish replacement");
+}
+
+#[test]
+#[ignore]
+fn mp_child_strict_b_and_a() {
+    let (_device, cache) = mp_child_cache();
+    assert!(
+        !cache.is_compacting(),
+        "fresh reader after compaction must not repeatedly compact deferred B"
+    );
+    for (k, n, v) in [
+        (0xB01u128, "k_mp_b1", 21),
+        (0xB02u128, "k_mp_b2", 22),
+        (0xA01u128, "k_mp_a1", 11),
+        (0xA02u128, "k_mp_a2", 12),
+    ] {
+        let lib = cache.library_from_source(n, &synthetic_msl(n, v)).unwrap();
+        dxil_metal::pso_cache::run_archive_only(|| {
+            cache.compute_pipeline_from_function(Some(k), &lib, n)
+        })
+        .unwrap_or_else(|e| panic!("strict archive-only miss for {n}: {e}"));
+    }
+    let st = cache.stats();
+    assert_eq!((st.archive_hits, st.compiles), (4, 0), "{st:?}");
+}
+
+#[test]
+#[ignore]
+fn mp_child_failed_publish_a() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_device, cache) = mp_child_cache();
+    assert!(cache.is_compacting(), "child failed_publish_a must enter compaction");
+    let dev_dir = cache.dir().unwrap().to_path_buf();
+    for (k, n, v) in [(0xA01u128, "k_mp_a1", 11), (0xA02u128, "k_mp_a2", 12)] {
+        let lib = cache.library_from_source(n, &synthetic_msl(n, v)).unwrap();
+        let _ = cache.compute_pipeline_from_function(Some(k), &lib, n).unwrap();
+    }
+    // Make device directory read-only so publication fails at the OS boundary.
+    std::fs::set_permissions(&dev_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let res = cache.flush();
+    std::fs::set_permissions(&dev_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(res.is_err(), "read-only device dir must fail publication cleanly");
+    assert!(cache.is_compacting(), "failed publication must keep compaction pending");
+}
+
+#[test]
+#[ignore]
+fn mp_child_concurrent_a() {
+    let (_device, cache) = mp_child_cache();
+    for (k, n, v) in [(0xA01u128, "k_mp_a1", 11), (0xA03u128, "k_mp_a3", 13)] {
+        let lib = cache.library_from_source(n, &synthetic_msl(n, v)).unwrap();
+        let _ = cache.compute_pipeline_from_function(Some(k), &lib, n).unwrap();
+    }
+    let _ = cache.flush().expect("concurrent_a flush");
+}
+
+#[test]
+#[ignore]
+fn mp_child_concurrent_b() {
+    let (_device, cache) = mp_child_cache();
+    for (k, n, v) in [(0xB01u128, "k_mp_b1", 21), (0xB03u128, "k_mp_b3", 23)] {
+        let lib = cache.library_from_source(n, &synthetic_msl(n, v)).unwrap();
+        let _ = cache.compute_pipeline_from_function(Some(k), &lib, n).unwrap();
+    }
+    let _ = cache.flush().expect("concurrent_b flush");
+}
+
+#[test]
+#[ignore]
+fn mp_child_strict_all_after_concurrent() {
+    let (_device, cache) = mp_child_cache();
+    for (k, n, v) in [
+        (0xA01u128, "k_mp_a1", 11),
+        (0xA02u128, "k_mp_a2", 12),
+        (0xA03u128, "k_mp_a3", 13),
+        (0xB01u128, "k_mp_b1", 21),
+        (0xB02u128, "k_mp_b2", 22),
+        (0xB03u128, "k_mp_b3", 23),
+    ] {
+        let lib = cache.library_from_source(n, &synthetic_msl(n, v)).unwrap();
+        dxil_metal::pso_cache::run_archive_only(|| {
+            cache.compute_pipeline_from_function(Some(k), &lib, n)
+        })
+        .unwrap_or_else(|e| panic!("strict archive-only miss for {n}: {e}"));
+    }
+    let st = cache.stats();
+    assert_eq!((st.archive_hits, st.compiles), (6, 0), "{st:?}");
+}
+
+#[test]
+fn disjoint_workloads_survive_short_compaction_and_failed_publication_in_new_process() {
+    use std::process::Command;
+
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        eprintln!("skipping: no Metal device");
+        return;
+    };
+    if !device.supportsFamily(MTLGPUFamily::Metal4) {
+        eprintln!("skipping: Metal 4 unavailable");
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("test exe path");
+    let run_child = |pso_dir: &Path, child_fn: &str, max_arch: usize| {
+        let out = Command::new(&exe)
+            .arg("--ignored")
+            .arg("--exact")
+            .arg(child_fn)
+            .arg("--nocapture")
+            .env("PORT_PSO_CACHE", pso_dir)
+            .env("PORT_PSO_MAX_ARCHIVES", max_arch.to_string())
+            .output()
+            .expect("spawn child test process");
+        assert!(
+            out.status.success(),
+            "child {child_fn} failed ({:?})\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    // --- Part 1: Normal short A-only compaction followed by strict B+A replay in new process ---
+    let root1 = tmpdir("mp-ab");
+    let pso1 = root1.join("pso");
+    let cfg_seed = PipelineCacheConfig {
+        dir: Some(pso1.clone()),
+        max_archives: 64,
+        flush_on_drop: false,
+    };
+    let dev_dir1;
+    {
+        let seed = PipelineCache::open(&device, &cfg_seed).unwrap();
+        dev_dir1 = seed.dir().unwrap().to_path_buf();
+        let l1 = seed.library_from_source("a1", &synthetic_msl("k_mp_a1", 11)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xA01), &l1, "k_mp_a1").unwrap();
+        seed.flush_incremental().unwrap().unwrap();
+        let l2 = seed.library_from_source("a2", &synthetic_msl("k_mp_a2", 12)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xA02), &l2, "k_mp_a2").unwrap();
+        seed.flush_incremental().unwrap().unwrap();
+        let lb1 = seed.library_from_source("b1", &synthetic_msl("k_mp_b1", 21)).unwrap();
+        let lb2 = seed.library_from_source("b2", &synthetic_msl("k_mp_b2", 22)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xB01), &lb1, "k_mp_b1").unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xB02), &lb2, "k_mp_b2").unwrap();
+        seed.flush_incremental().unwrap().unwrap();
+    }
+    assert_eq!(archives(&dev_dir1).len(), 3);
+
+    // Child process compacts with max_archives=2 running ONLY A -> retires A1+A2 into 1 archive,
+    // retains B untouched (2 archives total).
+    run_child(&pso1, "mp_child_compact_a_only", 2);
+    assert_eq!(archives(&dev_dir1).len(), 2);
+
+    // Brand-new OS process strictly replays B and A with 0 compiles and no repeat compaction.
+    run_child(&pso1, "mp_child_strict_b_and_a", 1);
+
+    // Two concurrent OS processes writing disjoint workloads A3 and B3 simultaneously.
+    let mut c_a = Command::new(&exe)
+        .arg("--ignored")
+        .arg("--exact")
+        .arg("mp_child_concurrent_a")
+        .env("PORT_PSO_CACHE", &pso1)
+        .env("PORT_PSO_MAX_ARCHIVES", "1")
+        .spawn()
+        .unwrap();
+    let mut c_b = Command::new(&exe)
+        .arg("--ignored")
+        .arg("--exact")
+        .arg("mp_child_concurrent_b")
+        .env("PORT_PSO_CACHE", &pso1)
+        .env("PORT_PSO_MAX_ARCHIVES", "1")
+        .spawn()
+        .unwrap();
+    assert!(c_a.wait().unwrap().success());
+    assert!(c_b.wait().unwrap().success());
+    run_child(&pso1, "mp_child_strict_all_after_concurrent", 64);
+    let _ = std::fs::remove_dir_all(&root1);
+
+    // --- Part 2: Failed publication in child process preserves ALL shards for new-process B replay ---
+    let root2 = tmpdir("mp-failpub");
+    let pso2 = root2.join("pso");
+    let cfg_seed2 = PipelineCacheConfig {
+        dir: Some(pso2.clone()),
+        max_archives: 64,
+        flush_on_drop: false,
+    };
+    let dev_dir2;
+    {
+        let seed = PipelineCache::open(&device, &cfg_seed2).unwrap();
+        dev_dir2 = seed.dir().unwrap().to_path_buf();
+        let l1 = seed.library_from_source("a1", &synthetic_msl("k_mp_a1", 11)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xA01), &l1, "k_mp_a1").unwrap();
+        seed.flush_incremental().unwrap().unwrap();
+        let l2 = seed.library_from_source("a2", &synthetic_msl("k_mp_a2", 12)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xA02), &l2, "k_mp_a2").unwrap();
+        seed.flush_incremental().unwrap().unwrap();
+        let lb1 = seed.library_from_source("b1", &synthetic_msl("k_mp_b1", 21)).unwrap();
+        let lb2 = seed.library_from_source("b2", &synthetic_msl("k_mp_b2", 22)).unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xB01), &lb1, "k_mp_b1").unwrap();
+        let _ = seed.compute_pipeline_from_function(Some(0xB02), &lb2, "k_mp_b2").unwrap();
+        seed.flush_incremental().unwrap().unwrap();
+    }
+    assert_eq!(archives(&dev_dir2).len(), 3);
+    run_child(&pso2, "mp_child_failed_publish_a", 2);
+    // All 3 original shards must remain intact after failed publication.
+    assert_eq!(archives(&dev_dir2).len(), 3);
+    // Brand-new OS process strictly replays B and A with 0 compiles!
+    run_child(&pso2, "mp_child_strict_b_and_a", 64);
+    let _ = std::fs::remove_dir_all(&root2);
 }

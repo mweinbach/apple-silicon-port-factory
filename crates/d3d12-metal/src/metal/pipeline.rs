@@ -156,8 +156,13 @@ pub fn flush_pso_cache_if_burst(min_compiles: u64) {
 pub fn flush_pso_cache_if_initialized() {
     if let Some(Ok(c)) = PSO_CACHE.get() {
         match c.0.flush() {
-            Ok(Some(p)) => log::info!(target: "d3d", "PSO cache (exit): wrote {}", p.display()),
-            Ok(None) => {}
+            Ok(Some(p)) => {
+                log::info!(target: "d3d", "PSO cache (exit): wrote {}", p.display());
+                super::pso_manifest::note_session_flushed(&c.0);
+            }
+            Ok(None) => {
+                super::pso_manifest::note_session_flushed(&c.0);
+            }
             Err(e) => log::warn!(target: "d3d", "PSO cache flush (exit): {e}"),
         }
     }

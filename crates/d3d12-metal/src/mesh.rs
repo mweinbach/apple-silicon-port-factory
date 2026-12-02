@@ -217,6 +217,124 @@ impl MeshPipeline {
         Ok(out)
     }
 
+    fn mesh_pso_base_cache_key(
+        amp_key: Option<u128>,
+        mesh_key: u128,
+        pixel_key: Option<u128>,
+        blend: crate::state::BlendState,
+        d: &MeshDesc,
+        payload_bytes: u32,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> u128 {
+        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal mesh pso v2");
+        if let Some(a) = amp_key {
+            key.u128(a);
+        }
+        key.u128(mesh_key);
+        if let Some(p) = pixel_key {
+            key.u128(p);
+        }
+        crate::metal::pipeline::RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, payload_bytes)
+            .write_to(&mut key);
+        let mut pso_key = key.finish();
+        if immut_opt {
+            pso_key ^= crate::metal::pipeline::IMMUTABLE_OPT_KEY_SALT;
+        }
+        if pso_opt_v2 {
+            pso_key ^= crate::metal::pipeline::SHADER_PSO_OPT_V2_SALT;
+        }
+        pso_key
+    }
+
+    /// Computes the exact `PipelineCache` render key(s) for a portable mesh recipe without
+    /// creating any Metal libraries or pipelines. Call inside `run_cache_only`.
+    pub(crate) fn expected_cache_keys(
+        rs: &RootSignature,
+        d: &MeshDesc,
+        with_icb: bool,
+        immut_opt: bool,
+        pso_opt_v2: bool,
+    ) -> Result<Vec<u128>, String> {
+        let (blend, _mtl_rtvs, _rtv_count) =
+            crate::metal::pipeline::resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
+        let amplification = d
+            .amplification
+            .map(|b| compile(ShaderStage::Amplification, b, rs, &CompileOptions::default()))
+            .transpose()?;
+        let mesh = compile(ShaderStage::Mesh, d.mesh, rs, &CompileOptions::default())?;
+        let mut ps_opts = crate::state::pixel_compile_options(&blend, &d.rtv_formats);
+        let full = if d.sample_count >= 32 { u32::MAX } else { (1u32 << d.sample_count.max(1)) - 1 };
+        if d.sample_mask & full != full {
+            ps_opts.sample_mask = Some(d.sample_mask);
+        }
+        let pixel = d.pixel.map(|b| compile(ShaderStage::Fragment, b, rs, &ps_opts)).transpose()?;
+        let (mesh_threads, mesh_payload) = match mesh.reflection.info {
+            StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => {
+                (threadgroup_size, max_payload_size_in_bytes)
+            }
+            ref other => return Err(format!("mesh shader without mesh reflection: {other:?}")),
+        };
+        let (object_threads, payload_bytes) = match amplification.as_ref().map(|a| &a.reflection.info) {
+            None => (None, 0),
+            Some(StageInfo::Amplification { threadgroup_size, max_payload_size_in_bytes }) => {
+                (Some(*threadgroup_size), (*max_payload_size_in_bytes).max(mesh_payload))
+            }
+            Some(other) => {
+                return Err(format!("amplification shader without amplification reflection: {other:?}"));
+            }
+        };
+        if payload_bytes > MAX_PAYLOAD_BYTES {
+            return Err(format!("payload of {payload_bytes} bytes exceeds {MAX_PAYLOAD_BYTES}"));
+        }
+        if product(mesh_threads) == 0 || object_threads.is_some_and(|t| product(t) == 0) {
+            return Err(format!("empty threadgroup (AS {object_threads:?}, MS {mesh_threads:?})"));
+        }
+        let (as_r, as_w) = amplification
+            .as_ref()
+            .map_or((false, false), |a| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&a.reflection));
+        let (ms_r, ms_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&mesh.reflection);
+        let (ps_r, ps_w) = pixel
+            .as_ref()
+            .map_or((false, false), |p| dxil_metal::air_tbuf::shader_tbuf_fc_flags(&p.reflection));
+        let has_tbuf_r = as_r || ms_r || ps_r;
+        let has_tbuf_w = as_w || ms_w || ps_w;
+        let (_, _, init_r, init_w) = initial_tbuf_spec_masks(rs, has_tbuf_r, has_tbuf_w);
+
+        let pso_key = Self::mesh_pso_base_cache_key(
+            amplification.as_ref().map(|a| a.key),
+            mesh.key,
+            pixel.as_ref().map(|p| p.key),
+            blend,
+            d,
+            payload_bytes,
+            immut_opt,
+            pso_opt_v2,
+        );
+        let mut out = Vec::with_capacity(if with_icb && immut_opt { 2 } else { 1 });
+        out.push(mix_tbuf_cache_key(pso_key, has_tbuf_r, has_tbuf_w, init_r, init_w));
+        if with_icb && immut_opt {
+            let icb_immut_false = Self::mesh_pso_base_cache_key(
+                amplification.as_ref().map(|a| a.key),
+                mesh.key,
+                pixel.as_ref().map(|p| p.key),
+                blend,
+                d,
+                payload_bytes,
+                false,
+                pso_opt_v2,
+            );
+            out.push(mix_tbuf_cache_key(
+                icb_immut_false,
+                has_tbuf_r,
+                has_tbuf_w,
+                init_r,
+                init_w,
+            ));
+        }
+        Ok(out)
+    }
+
     pub(crate) fn new_in_cache(
         cache: &dxil_metal::pso_cache::PipelineCache,
         rs: Arc<RootSignature>,
@@ -334,23 +452,16 @@ impl MeshPipeline {
             desc
         };
 
-        let mut key = dxil_metal::hash::KeyHasher::new("d3d12-metal mesh pso v2");
-        if let Some(a) = &amplification {
-            key.u128(a.key);
-        }
-        key.u128(mesh.key);
-        if let Some(p) = &pixel {
-            key.u128(p.key);
-        }
-        crate::metal::pipeline::RenderPsoStateKey::new(blend, &d.rtv_formats, d.sample_count, payload_bytes)
-            .write_to(&mut key);
-        let mut pso_key = key.finish();
-        if immut_opt {
-            pso_key ^= crate::metal::pipeline::IMMUTABLE_OPT_KEY_SALT;
-        }
-        if pso_opt_v2 {
-            pso_key ^= crate::metal::pipeline::SHADER_PSO_OPT_V2_SALT;
-        }
+        let pso_key = Self::mesh_pso_base_cache_key(
+            amplification.as_ref().map(|a| a.key),
+            mesh.key,
+            pixel.as_ref().map(|p| p.key),
+            blend,
+            d,
+            payload_bytes,
+            immut_opt,
+            pso_opt_v2,
+        );
 
         let desc = build_desc(false);
         let icb_base_key = pso_key ^ MESH_ICB_PSO_KEY_SALT;

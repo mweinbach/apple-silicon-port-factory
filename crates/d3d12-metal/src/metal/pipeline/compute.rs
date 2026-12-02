@@ -315,6 +315,55 @@ impl ComputePipeline {
         Ok(out)
     }
 
+    fn compute_base_cache_key(
+        shader_key: u128,
+        threadgroup: [u32; 3],
+        pin_tg: bool,
+        immut_opt: bool,
+        sched: &ComputeSchedulingOpts,
+    ) -> u128 {
+        let mut base_cache_key = shader_key;
+        if pin_tg {
+            let total = (threadgroup[0] as usize)
+                .saturating_mul(threadgroup[1] as usize)
+                .saturating_mul(threadgroup[2] as usize);
+            if total > 0 && total <= 1024 {
+                base_cache_key ^= 0x5447_5f52_4551_5f31_u128;
+            }
+        }
+        if immut_opt {
+            base_cache_key ^= IMMUTABLE_OPT_KEY_SALT;
+        }
+        if sched.is_active() {
+            base_cache_key ^= sched.cache_key_salt();
+        }
+        base_cache_key
+    }
+
+    /// Computes the exact `PipelineCache` compute key for a portable compute recipe without
+    /// creating any `MTLLibrary` or `MTLComputePipelineState`. Call inside `run_cache_only` to
+    /// inspect coverage without invoking the shader converter.
+    pub(crate) fn expected_cache_key(
+        rs: &RootSignature,
+        dxil: &[u8],
+        pin_tg: bool,
+        immut_opt: bool,
+    ) -> Result<u128, String> {
+        let shader = compile(ShaderStage::Compute, dxil, rs, &CompileOptions::default())?;
+        let threadgroup = match shader.reflection.info {
+            StageInfo::Compute { threadgroup_size } => threadgroup_size,
+            ref other => {
+                return Err(format!("compute shader without compute reflection: {other:?}"));
+            }
+        };
+        let (has_tbuf_r, has_tbuf_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
+        let (_, _, init_r, init_w) = initial_tbuf_spec_masks(rs, has_tbuf_r, has_tbuf_w);
+        let sched = ComputeSchedulingOpts::from_env();
+        let base_cache_key =
+            Self::compute_base_cache_key(shader.key, threadgroup, pin_tg, immut_opt, &sched);
+        Ok(mix_tbuf_cache_key(base_cache_key, has_tbuf_r, has_tbuf_w, init_r, init_w))
+    }
+
     pub(crate) fn new_in_cache(
         cache: &PipelineCache,
         rs: Arc<RootSignature>,
@@ -349,7 +398,6 @@ impl ComputePipeline {
         {
             desc.setLabel(Some(&NSString::from_str(&l)));
         }
-        let mut base_cache_key = shader.key;
         if pin_tg {
             let total = (threadgroup[0] as usize)
                 .saturating_mul(threadgroup[1] as usize)
@@ -362,20 +410,19 @@ impl ComputePipeline {
                     depth: threadgroup[2] as usize,
                 });
                 desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
-                base_cache_key ^= 0x5447_5f52_4551_5f31_u128;
             }
         }
         if immut_opt {
             apply_immutable_pipeline_options(&desc);
             desc.setSupportBinaryLinking(false);
             desc.setSupportIndirectCommandBuffers(MTL4IndirectCommandBufferSupportState::Disabled);
-            base_cache_key ^= IMMUTABLE_OPT_KEY_SALT;
         }
         let sched = ComputeSchedulingOpts::from_env();
         if sched.is_active() {
             apply_compute_scheduling_options(&desc, &sched);
-            base_cache_key ^= sched.cache_key_salt();
         }
+        let base_cache_key =
+            Self::compute_base_cache_key(shader.key, threadgroup, pin_tg, immut_opt, &sched);
         let cache_key =
             mix_tbuf_cache_key(base_cache_key, has_tbuf_r, has_tbuf_w, init_r, init_w);
         let pso = cache
