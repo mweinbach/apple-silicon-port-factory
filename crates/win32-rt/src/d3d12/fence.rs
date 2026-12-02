@@ -6,6 +6,7 @@ use super::failed;
 use super::vtables::*;
 use crate::types::*;
 use d3d12_metal::metal::fence::Fence as MtlFence;
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 pub struct Fence {
@@ -40,12 +41,246 @@ pub unsafe fn from_ptr<'a>(p: *mut std::ffi::c_void) -> Option<&'a Fence> {
     Obj::<Fence>::from_iface(p).map(|o| &(*o).inner)
 }
 
+/// Consecutive identical `GetCompletedValue` polls allowed before backoff engages.
+/// Keeps deferred-signal flushing (`d3d12-metal` flushes at poll 8) and short
+/// single-shot queries completely unthrottled.
+const POLL_FAST_STREAK: u32 = 8;
+/// Upper streak bound for CPU-only `spin_loop` hints before yielding the core.
+const POLL_SPIN_STREAK: u32 = 64;
+/// Streak threshold before transitioning from `sched_yield` to bounded micro-pauses.
+const POLL_PAUSE_STREAK: u32 = 128;
+/// Yield cadence (power of two minus one) during the `POLL_SPIN_STREAK..POLL_PAUSE_STREAK` band.
+const POLL_YIELD_MASK: u32 = 15;
+/// Bounded pause duration (25 us) once a tight spin-poll exceeds `POLL_PAUSE_STREAK`.
+/// Short enough to keep sub-frame GPU/CPU fence handoffs crisp while taking the spinning
+/// thread off-CPU so sibling critical threads can use the core without contention.
+#[cfg(target_vendor = "apple")]
+const POLL_PAUSE_NS: u64 = 25_000;
+/// Maximum gap between consecutive polls (500 us) still considered a tight spin loop.
+/// Periodic (e.g. once-per-frame) queries of an unchanged fence exceed this gap and reset
+/// without ever sleeping.
+#[cfg(target_vendor = "apple")]
+const POLL_TIGHT_GAP_NS: u64 = 500_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollBackoffAction {
+    None,
+    Spin,
+    Yield,
+    YieldAndStamp,
+    Pause,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PollBackoffState {
+    fence_ptr: usize,
+    last_val: u64,
+    streak: u32,
+    last_abs: u64,
+}
+
+impl PollBackoffState {
+    #[inline(always)]
+    fn observe(&mut self, fence_ptr: usize, val: u64) -> PollBackoffAction {
+        if self.fence_ptr == fence_ptr && self.last_val == val {
+            let streak = self.streak.saturating_add(1);
+            self.streak = streak;
+            if streak <= POLL_FAST_STREAK {
+                PollBackoffAction::None
+            } else if streak <= POLL_SPIN_STREAK {
+                PollBackoffAction::Spin
+            } else if streak < POLL_PAUSE_STREAK {
+                if (streak & POLL_YIELD_MASK) == 0 {
+                    PollBackoffAction::Yield
+                } else {
+                    PollBackoffAction::Spin
+                }
+            } else if streak == POLL_PAUSE_STREAK {
+                PollBackoffAction::YieldAndStamp
+            } else {
+                PollBackoffAction::Pause
+            }
+        } else {
+            self.fence_ptr = fence_ptr;
+            self.last_val = val;
+            self.streak = 0;
+            self.last_abs = 0;
+            PollBackoffAction::None
+        }
+    }
+
+    #[inline(always)]
+    fn reset(&mut self) {
+        self.streak = 0;
+        self.last_abs = 0;
+    }
+}
+
+#[inline(always)]
+fn should_pause_tight_poll(last_abs: u64, now: u64, max_gap_ticks: u64) -> bool {
+    last_abs != 0 && now.saturating_sub(last_abs) <= max_gap_ticks
+}
+
+thread_local! {
+    static FENCE_POLL_STATE: Cell<PollBackoffState> = const {
+        Cell::new(PollBackoffState {
+            fence_ptr: 0,
+            last_val: 0,
+            streak: 0,
+            last_abs: 0,
+        })
+    };
+}
+
+#[inline(always)]
+fn reset_poll_backoff() {
+    FENCE_POLL_STATE.with(|c| {
+        let mut st = c.get();
+        st.reset();
+        c.set(st);
+    });
+}
+
+#[cfg(target_vendor = "apple")]
+#[inline(always)]
+fn mach_now_abs() -> u64 {
+    unsafe extern "C" {
+        fn mach_absolute_time() -> u64;
+    }
+    unsafe { mach_absolute_time() }
+}
+
+#[cfg(target_vendor = "apple")]
+#[inline(always)]
+fn poll_pause_ticks() -> (u64, u64) {
+    static TICKS: OnceLock<(u64, u64)> = OnceLock::new();
+    *TICKS.get_or_init(|| {
+        (
+            crate::thread::sched::ns_to_abs(POLL_PAUSE_NS).max(1) as u64,
+            crate::thread::sched::ns_to_abs(POLL_TIGHT_GAP_NS).max(1) as u64,
+        )
+    })
+}
+
+#[cfg(target_vendor = "apple")]
+#[cold]
+#[inline(never)]
+fn pause_tight_poll(this: usize, f: &MtlFence, val: u64) -> u64 {
+    unsafe extern "C" {
+        fn mach_wait_until(deadline: u64) -> i32;
+    }
+    let now = mach_now_abs();
+    let (pause_ticks, max_gap_ticks) = poll_pause_ticks();
+    let last_abs = FENCE_POLL_STATE.with(|c| c.get().last_abs);
+    if !should_pause_tight_poll(last_abs, now, max_gap_ticks) {
+        // Periodic non-spinning poll of an unchanged fence: reset streak without sleeping.
+        FENCE_POLL_STATE.with(|c| {
+            c.set(PollBackoffState {
+                fence_ptr: this,
+                last_val: val,
+                streak: 1,
+                last_abs: now,
+            });
+        });
+        return val;
+    }
+    let _ = unsafe { mach_wait_until(now.saturating_add(pause_ticks)) };
+    let val2 = f.completed();
+    let after = mach_now_abs();
+    FENCE_POLL_STATE.with(|c| {
+        let mut st = c.get();
+        if val2 != val {
+            st.fence_ptr = this;
+            st.last_val = val2;
+            st.streak = 0;
+            st.last_abs = 0;
+        } else {
+            st.last_abs = after;
+        }
+        c.set(st);
+    });
+    val2
+}
+
 unsafe extern "win64" fn get_completed_value(this: PF) -> u64 {
-    Obj::get(this).f.completed()
+    let f = &Obj::get(this).f;
+    let val = f.completed();
+    let action = FENCE_POLL_STATE.with(|c| {
+        let mut st = c.get();
+        let action = st.observe(this as usize, val);
+        c.set(st);
+        action
+    });
+    match action {
+        PollBackoffAction::None => val,
+        PollBackoffAction::Spin => {
+            std::hint::spin_loop();
+            val
+        }
+        PollBackoffAction::Yield => {
+            libc::sched_yield();
+            let val2 = f.completed();
+            if val2 != val {
+                FENCE_POLL_STATE.with(|c| {
+                    c.set(PollBackoffState {
+                        fence_ptr: this as usize,
+                        last_val: val2,
+                        streak: 0,
+                        last_abs: 0,
+                    });
+                });
+            }
+            val2
+        }
+        PollBackoffAction::YieldAndStamp => {
+            libc::sched_yield();
+            let val2 = f.completed();
+            #[cfg(target_vendor = "apple")]
+            let stamped = if val2 != val { 0 } else { mach_now_abs() };
+            #[cfg(not(target_vendor = "apple"))]
+            let stamped = 0;
+            FENCE_POLL_STATE.with(|c| {
+                let mut st = c.get();
+                if val2 != val {
+                    st.fence_ptr = this as usize;
+                    st.last_val = val2;
+                    st.streak = 0;
+                    st.last_abs = 0;
+                } else {
+                    st.last_abs = stamped;
+                }
+                c.set(st);
+            });
+            val2
+        }
+        PollBackoffAction::Pause => {
+            #[cfg(target_vendor = "apple")]
+            {
+                pause_tight_poll(this as usize, f, val)
+            }
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                libc::sched_yield();
+                let val2 = f.completed();
+                if val2 != val {
+                    FENCE_POLL_STATE.with(|c| {
+                        c.set(PollBackoffState {
+                            fence_ptr: this as usize,
+                            last_val: val2,
+                            streak: 0,
+                            last_abs: 0,
+                        });
+                    });
+                }
+                val2
+            }
+        }
+    }
 }
 
 /// NULL event = block until reached (documented D3D12 behavior).
 unsafe extern "win64" fn set_event_on_completion(this: PF, value: u64, event: HANDLE) -> HRESULT {
+    reset_poll_backoff();
     let f = &Obj::get(this).f;
     if event.is_null() {
         let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::FenceWait, value);
@@ -62,6 +297,7 @@ unsafe extern "win64" fn set_event_on_completion(this: PF, value: u64, event: HA
 }
 
 unsafe extern "win64" fn signal(this: PF, value: u64) -> HRESULT {
+    reset_poll_backoff();
     tr!(Call::FenceSignal { fence: this as u64, value });
     Obj::get(this).f.signal_cpu(value);
     S_OK
@@ -82,4 +318,141 @@ pub(crate) fn plain_fns() -> &'static [usize] {
         ]
         .into_boxed_slice()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_backoff_state_progression_and_resets() {
+        let mut st = PollBackoffState::default();
+        let fence_a = 0x1000usize;
+        let fence_b = 0x2000usize;
+
+        // First observation + POLL_FAST_STREAK identical polls stay unthrottled so
+        // deferred coalesced-signal flushes (poll 8) and single-shot queries see zero delay.
+        for i in 0..=POLL_FAST_STREAK {
+            assert_eq!(
+                st.observe(fence_a, 42),
+                PollBackoffAction::None,
+                "poll {i} should stay in fast path"
+            );
+        }
+
+        // Next band uses CPU-only spin_loop hints.
+        for i in (POLL_FAST_STREAK + 1)..=POLL_SPIN_STREAK {
+            assert_eq!(
+                st.observe(fence_a, 42),
+                PollBackoffAction::Spin,
+                "poll {i} should emit Spin"
+            );
+        }
+
+        // Yield band yields periodically on (streak & POLL_YIELD_MASK) == 0.
+        for i in (POLL_SPIN_STREAK + 1)..POLL_PAUSE_STREAK {
+            let expected = if (i & POLL_YIELD_MASK) == 0 {
+                PollBackoffAction::Yield
+            } else {
+                PollBackoffAction::Spin
+            };
+            assert_eq!(st.observe(fence_a, 42), expected, "poll {i} mismatch");
+        }
+
+        // Boundary stamps wall-clock time before allowing micro-pauses.
+        assert_eq!(st.observe(fence_a, 42), PollBackoffAction::YieldAndStamp);
+        assert_eq!(st.observe(fence_a, 42), PollBackoffAction::Pause);
+        assert_eq!(st.observe(fence_a, 42), PollBackoffAction::Pause);
+
+        // Completion value advancing resets immediately to fast path.
+        assert_eq!(st.observe(fence_a, 43), PollBackoffAction::None);
+        assert_eq!(st.streak, 0);
+        assert_eq!(st.last_abs, 0);
+
+        // Switching to a different fence resets immediately to fast path.
+        for _ in 0..POLL_PAUSE_STREAK {
+            let _ = st.observe(fence_a, 43);
+        }
+        assert_eq!(st.observe(fence_b, 43), PollBackoffAction::None);
+        assert_eq!(st.streak, 0);
+        assert_eq!(st.last_abs, 0);
+
+        // Explicit reset (Signal / SetEventOnCompletion) clears streak cleanly.
+        for _ in 0..POLL_PAUSE_STREAK {
+            let _ = st.observe(fence_b, 43);
+        }
+        st.reset();
+        assert_eq!(st.streak, 0);
+        assert_eq!(st.last_abs, 0);
+        for _ in 0..POLL_FAST_STREAK {
+            assert_eq!(st.observe(fence_b, 43), PollBackoffAction::None);
+        }
+    }
+
+    #[test]
+    fn tight_poll_gap_guard_skips_pause_for_periodic_queries() {
+        assert!(!should_pause_tight_poll(0, 10_000, 1_000));
+        assert!(should_pause_tight_poll(10_000, 10_500, 1_000));
+        assert!(should_pause_tight_poll(10_000, 11_000, 1_000));
+        assert!(!should_pause_tight_poll(10_000, 11_001, 1_000));
+        // Non-monotonic / equal timestamps still behave safely without underflow.
+        assert!(should_pause_tight_poll(10_000, 10_000, 1_000));
+    }
+
+    #[test]
+    fn get_completed_value_backoff_observes_completion_and_preserves_wait_semantics() {
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        use crate::kernel32::threads::{CloseHandle, CreateEventW, WaitForSingleObject};
+
+        let f = MtlFence::new(0).expect("create metal fence");
+        let obj = Obj::new(Fence { f, flags: 0 });
+        let ptr_usize = obj as usize;
+
+        // Spin in tight GetCompletedValue loop on a worker thread well past POLL_PAUSE_STREAK,
+        // then signal from this thread and verify prompt visibility and backoff reset.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let poller = std::thread::spawn(move || unsafe {
+            let p = ptr_usize as PF;
+            let mut polls = 0u32;
+            while get_completed_value(p) < 1 {
+                polls += 1;
+                if polls == POLL_PAUSE_STREAK + 8 {
+                    let _ = tx.send(());
+                }
+            }
+            let st = FENCE_POLL_STATE.with(|c| c.get());
+            (polls, st.last_val, st.streak)
+        });
+
+        rx.recv_timeout(std::time::Duration::from_secs(2))
+            .expect("poller should reach pause backoff band");
+        let t0 = std::time::Instant::now();
+        assert_eq!(unsafe { signal(obj, 1) }, S_OK);
+        let (polls, last_val, streak) = poller.join().expect("poller thread joined");
+        assert!(polls >= POLL_PAUSE_STREAK + 8);
+        assert_eq!(last_val, 1);
+        assert_eq!(streak, 0, "advancing fence value must reset backoff streak");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(200),
+            "fence completion visibility delayed: {:?}",
+            t0.elapsed()
+        );
+
+        // Verify SetEventOnCompletion with both an event handle and NULL blocking wait.
+        unsafe {
+            let ev = CreateEventW(std::ptr::null_mut(), FALSE, FALSE, std::ptr::null());
+            assert!(!ev.is_null());
+            assert_eq!(set_event_on_completion(obj, 2, ev), S_OK);
+            assert_eq!(signal(obj, 2), S_OK);
+            assert_eq!(WaitForSingleObject(ev, 2_000), WAIT_OBJECT_0);
+            assert_eq!(CloseHandle(ev), TRUE);
+
+            // Already-reached value with NULL event returns immediately without blocking.
+            assert_eq!(set_event_on_completion(obj, 2, std::ptr::null_mut()), S_OK);
+            assert_eq!(get_completed_value(obj), 2);
+            Obj::release(obj);
+        }
+    }
 }
