@@ -37,6 +37,7 @@ win64_abi::win64_mods! {
     pub mod thread;
     pub mod crash;
     pub mod hitch;
+    pub mod wait_trace;
     pub mod unwind;
     pub mod va;
 

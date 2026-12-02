@@ -233,7 +233,7 @@ unsafe extern "win64" fn create_fence(_this: PD, initial: u64, flags: u32, riid:
         log::warn!(target: "d3d", "CreateFence: flags {flags:#x} (sharing) ignored");
     }
     let Some(f) = d3d12_metal::metal::fence::Fence::new(initial) else { return failed!(E_OUTOFMEMORY, "CreateFence: newSharedEvent failed") };
-    let o = Obj::new(super::fence::Fence { f, flags });
+    let o = Obj::new(super::fence::Fence { f, flags, id: crate::wait_trace::next_object_id() });
     let hr = query_out_obj(o, riid, out);
     Obj::release(o);
     tr!(Call::CreateFence { device: tr::device(), fence: tr::created(hr, out).unwrap_or(0), initial_value: initial, flags });

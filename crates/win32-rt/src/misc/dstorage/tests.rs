@@ -939,6 +939,7 @@ fn dstorage_gpu_buffer_texture_and_fence_upload() {
         let fence_obj = Obj::new(crate::d3d12::fence::Fence {
             f: mtl_fence,
             flags: 0,
+            id: crate::wait_trace::next_object_id(),
         });
 
         // 1. GDeflate-compressed upload to D3D12 buffer at offset 256.
@@ -1493,6 +1494,7 @@ fn dstorage_custom_decompression_queue_async_roundtrip() {
             fence_obj = Obj::new(crate::d3d12::fence::Fence {
                 f: mtl_fence,
                 flags: 0,
+                id: crate::wait_trace::next_object_id(),
             });
         }
 
@@ -2278,6 +2280,7 @@ fn dstorage_staging_ring_wraparound_and_overflow_gpu_readback() {
         let fence_obj = Obj::new(crate::d3d12::fence::Fence {
             f: mtl_fence,
             flags: 0,
+            id: crate::wait_trace::next_object_id(),
         });
 
         let mut chunks: Vec<(u64, Vec<u8>, Vec<u8>)> = Vec::new();

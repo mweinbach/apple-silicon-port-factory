@@ -572,7 +572,7 @@ pub unsafe extern "win64" fn SubmitIoRing(
     };
 
     if let Some(ev) = ev_to_signal {
-        ev.set();
+        ev.set_with_context(crate::wait_trace::SignalContext::file_io(0));
     }
 
     if !submitted_entries.is_null() {

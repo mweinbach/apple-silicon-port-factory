@@ -224,14 +224,21 @@ pub unsafe fn create_compute_pipeline(desc: *const ComputePipelineDesc, riid: *c
         return failed!(E_INVALIDARG, "CreateComputePipelineState: no/foreign root signature {:?}", d.root_signature);
     };
     let Some(cs) = d.cs.bytes() else { return failed!(E_INVALIDARG, "CreateComputePipelineState: no CS") };
+    let stats_before = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
     let scope = crate::hitch::Scope::enter(crate::hitch::ActKind::PsoCompile, cs.len() as u64);
     let p = match d3d12_metal::metal::pipeline::ComputePipeline::new(rs.rs.clone(), cs, "") {
         Ok(p) => p,
         Err(e) => return failed!(E_INVALIDARG, "CreateComputePipelineState({} byte CS): {e}", cs.len()),
     };
-    let elapsed_ns = scope.elapsed_ns();
-    drop(scope);
-    crate::hitch::record_pso("CS", &p.shader.function_name, elapsed_ns);
+    let stats_after = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
+    let compiled = stats_after.tier1_compiles > stats_before.tier1_compiles
+        || stats_after.pso_compiles > stats_before.pso_compiles;
+    let elapsed_ns = scope.finish_as(if compiled {
+        crate::hitch::ActKind::PsoCompile
+    } else {
+        crate::hitch::ActKind::PsoLookup
+    });
+    crate::hitch::record_pso_ex("CS", &p.shader.function_name, elapsed_ns, compiled);
     log::debug!(target: "d3d", "CreateComputePipelineState: {} threadgroup {:?} in {:?}", p.shader.function_name, p.threadgroup, std::time::Duration::from_nanos(elapsed_ns));
     if out.is_null() {
         return S_FALSE;
@@ -558,14 +565,21 @@ unsafe fn create_graphics_inner(g: GfxParts, what: &str, riid: *const Guid, out:
     };
     if let Some(cs) = g.cs {
         let Some(bytes) = cs.bytes() else { return failed!(E_INVALIDARG, "{what}: empty CS") };
+        let stats_before = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
         let scope = crate::hitch::Scope::enter(crate::hitch::ActKind::PsoCompile, bytes.len() as u64);
         let p = match d3d12_metal::metal::pipeline::ComputePipeline::new(rs.rs.clone(), bytes, "") {
             Ok(p) => p,
             Err(e) => return failed!(E_INVALIDARG, "{what}({} byte CS): {e}", bytes.len()),
         };
-        let elapsed_ns = scope.elapsed_ns();
-        drop(scope);
-        crate::hitch::record_pso("CS", &p.shader.function_name, elapsed_ns);
+        let stats_after = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
+        let compiled = stats_after.tier1_compiles > stats_before.tier1_compiles
+            || stats_after.pso_compiles > stats_before.pso_compiles;
+        let elapsed_ns = scope.finish_as(if compiled {
+            crate::hitch::ActKind::PsoCompile
+        } else {
+            crate::hitch::ActKind::PsoLookup
+        });
+        crate::hitch::record_pso_ex("CS", &p.shader.function_name, elapsed_ns, compiled);
         if out.is_null() {
             return S_FALSE;
         }
@@ -596,14 +610,21 @@ unsafe fn create_graphics_inner(g: GfxParts, what: &str, riid: *const Guid, out:
             dsv_format: g.dsv_format,
             sample_count: g.sample_count.max(1),
         };
+        let stats_before = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
         let scope = crate::hitch::Scope::enter(crate::hitch::ActKind::PsoCompile, ms.len() as u64);
         let p = match d3d12_metal::mesh::MeshPipeline::new(rs.rs.clone(), &desc, "") {
             Ok(p) => p,
             Err(e) => return failed!(E_INVALIDARG, "{what}(AS {} bytes, MS {} bytes): {e}", desc.amplification.map_or(0, |b| b.len()), ms.len()),
         };
-        let elapsed_ns = scope.elapsed_ns();
-        drop(scope);
-        crate::hitch::record_pso("MS", &p.mesh.function_name, elapsed_ns);
+        let stats_after = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
+        let compiled = stats_after.tier1_compiles > stats_before.tier1_compiles
+            || stats_after.pso_compiles > stats_before.pso_compiles;
+        let elapsed_ns = scope.finish_as(if compiled {
+            crate::hitch::ActKind::PsoCompile
+        } else {
+            crate::hitch::ActKind::PsoLookup
+        });
+        crate::hitch::record_pso_ex("MS", &p.mesh.function_name, elapsed_ns, compiled);
         if out.is_null() {
             return S_FALSE;
         }
@@ -633,6 +654,7 @@ unsafe fn create_graphics_inner(g: GfxParts, what: &str, riid: *const Guid, out:
     if hs_bytes.is_some() != ds_bytes.is_some() {
         return failed!(E_INVALIDARG, "{what}: hull and domain shaders must both be set or both omitted");
     }
+    let stats_before = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
     let scope = crate::hitch::Scope::enter(crate::hitch::ActKind::PsoCompile, vs.len() as u64);
     let (hitch_tag, p) = match (hs_bytes, ds_bytes, gs_bytes) {
         (Some(hs), Some(ds), gs) => match d3d12_metal::metal::pipeline::GraphicsPipeline::new_with_tessellation(
@@ -666,9 +688,15 @@ unsafe fn create_graphics_inner(g: GfxParts, what: &str, riid: *const Guid, out:
         },
         _ => unreachable!(),
     };
-    let elapsed_ns = scope.elapsed_ns();
-    drop(scope);
-    crate::hitch::record_pso(hitch_tag, &p.vs.function_name, elapsed_ns);
+    let stats_after = d3d12_metal::metal::pipeline::shader_report_stats_if_initialized();
+    let compiled = stats_after.tier1_compiles > stats_before.tier1_compiles
+        || stats_after.pso_compiles > stats_before.pso_compiles;
+    let elapsed_ns = scope.finish_as(if compiled {
+        crate::hitch::ActKind::PsoCompile
+    } else {
+        crate::hitch::ActKind::PsoLookup
+    });
+    crate::hitch::record_pso_ex(hitch_tag, &p.vs.function_name, elapsed_ns, compiled);
     log::debug!(
         target: "d3d",
         "{what}: {} / {} RTs {:?} DSV {} topology type {} in {:?}",

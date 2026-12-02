@@ -388,6 +388,10 @@ pub unsafe fn create(factory: *mut Obj<Factory>, queue: *mut c_void, hwnd: usize
     com_add_ref(queue);
     let initial_cs = sc.color_space;
     let id = crate::dxgi::next_swapchain_id();
+    crate::wait_trace::register_obj_meta(
+        latency.obj_id(),
+        crate::wait_trace::ObjMeta::SwapchainLatency(id),
+    );
     let o = Obj::new(SwapChain {
         id,
         factory: factory as usize,
@@ -472,12 +476,24 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
             st.present_refresh = crate::dxgi::adapter::record_present();
             let sem = st.latency.clone();
             let drain = st.pending_latency_drain.clone();
+            let sc_id = s.id;
+            if crate::wait_trace::enabled() {
+                crate::wait_trace::record_queue_op(
+                    crate::wait_trace::QueueSubKind::PresentSubmit,
+                    0,
+                    sc_id,
+                    v,
+                );
+            }
             st.sc.queue.timeline.on_completion(v, Box::new(move || {
                 let mut d = drain.lock().unwrap();
                 if *d > 0 {
                     *d -= 1;
                 } else {
-                    sem.release(1);
+                    sem.release_with_context(
+                        1,
+                        crate::wait_trace::SignalContext::swapchain_latency(sc_id, v),
+                    );
                 }
             }));
             let n = s.presents.fetch_add(1, Ordering::AcqRel) + 1;

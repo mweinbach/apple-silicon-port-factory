@@ -408,6 +408,7 @@ pub unsafe extern "win64" fn SetThreadDescription(h: HANDLE, name: LPCWSTR) -> H
         if let Ok(c) = std::ffi::CString::new(n.chars().take(63).collect::<String>()) {
             libc::pthread_setname_np(c.as_ptr());
         }
+        crate::wait_trace::refresh_current_thread_identity(&n);
     }
     *thread::defer_lock(&t.name) = n;
     S_OK

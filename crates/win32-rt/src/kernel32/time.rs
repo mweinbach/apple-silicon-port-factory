@@ -628,13 +628,52 @@ pub fn sleep_ms(ms: u32) {
     if ms == 0 {
         std::thread::yield_now();
     } else if ms == INFINITE {
+        let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Sleep, u64::MAX);
+        if crate::wait_trace::enabled() {
+            crate::wait_trace::begin_active_wait(
+                crate::wait_trace::WaitObjKind::Sleep,
+                u64::MAX,
+                0,
+                0,
+                crate::hitch::now_ns(),
+            );
+        }
         loop {
             std::thread::park();
         }
-    } else if should_use_precise_sleep(ms) {
-        mach_sleep_ns(ms as u64 * 1_000_000);
     } else {
-        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+        let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Sleep, ms as u64);
+        let tracing = crate::wait_trace::enabled();
+        let t0 = if tracing {
+            let t = crate::hitch::now_ns();
+            crate::wait_trace::begin_active_wait(
+                crate::wait_trace::WaitObjKind::Sleep,
+                ms as u64,
+                0,
+                crate::wait_trace::WAIT_FLAG_HAD_TIMEOUT,
+                t,
+            );
+            t
+        } else {
+            0
+        };
+        if should_use_precise_sleep(ms) {
+            mach_sleep_ns(ms as u64 * 1_000_000);
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+        }
+        if tracing {
+            crate::wait_trace::record_wait_end(
+                crate::wait_trace::WaitObjKind::Sleep,
+                ms as u64,
+                0,
+                t0,
+                crate::hitch::now_ns(),
+                crate::wait_trace::WaitOutcome::TimedOut,
+                crate::wait_trace::WAIT_FLAG_HAD_TIMEOUT,
+                crate::wait_trace::WakeInfo::empty(),
+            );
+        }
     }
     crate::thread::sched::flush_pending_qos();
 }
