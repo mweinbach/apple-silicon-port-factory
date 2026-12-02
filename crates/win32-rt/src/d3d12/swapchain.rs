@@ -200,7 +200,7 @@ fn perf_log_enabled() -> bool {
     })
 }
 
-const FRAME_CSV_HEADER: &str = "frame,elapsed_ms,dt_ms,present_ms,sync,gpu_busy_ms\n";
+const FRAME_CSV_HEADER: &str = "frame,elapsed_ms,dt_ms,present_ms,sync,gpu_busy_ms,captured\n";
 
 struct FrameCsvLogger<W: std::io::Write = std::fs::File> {
     writer: W,
@@ -227,6 +227,7 @@ impl<W: std::io::Write> FrameCsvLogger<W> {
         present_ns: u64,
         sync: u32,
         gpu_busy_total_ns: Option<u64>,
+        captured: bool,
     ) {
         use std::fmt::Write as _;
         let dt_ns = self
@@ -241,18 +242,19 @@ impl<W: std::io::Write> FrameCsvLogger<W> {
         let elapsed_ms = now_ns as f64 / 1e6;
         let dt_ms = dt_ns as f64 / 1e6;
         let present_ms = present_ns as f64 / 1e6;
+        let cap_flag = u8::from(captured);
         match gpu_busy_delta_ns {
             Some(gpu_ns) => {
                 let gpu_ms = gpu_ns as f64 / 1e6;
                 let _ = writeln!(
                     self.line_buf,
-                    "{frame},{elapsed_ms:.3},{dt_ms:.3},{present_ms:.3},{sync},{gpu_ms:.3}"
+                    "{frame},{elapsed_ms:.3},{dt_ms:.3},{present_ms:.3},{sync},{gpu_ms:.3},{cap_flag}"
                 );
             }
             None => {
                 let _ = writeln!(
                     self.line_buf,
-                    "{frame},{elapsed_ms:.3},{dt_ms:.3},{present_ms:.3},{sync},"
+                    "{frame},{elapsed_ms:.3},{dt_ms:.3},{present_ms:.3},{sync},,{cap_flag}"
                 );
             }
         }
@@ -463,11 +465,13 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
     }
     let mut st = s.st.lock().unwrap();
     let present_scope = crate::hitch::Scope::enter(crate::hitch::ActKind::Present, sync as u64);
-    let res = st.sc.present(sync);
+    let res = st.sc.present_detailed(sync);
     let present_ns = present_scope.elapsed_ns();
     drop(present_scope);
     match res {
-        Ok(v) => {
+        Ok(pr) => {
+            let v = pr.timeline_value;
+            let captured = pr.captured;
             st.occluded_logged = false;
             st.present_refresh = crate::dxgi::adapter::record_present();
             let sem = st.latency.clone();
@@ -606,10 +610,16 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
                 let now_ns = crate::hitch::now_ns();
                 let gpu_busy_total_ns = d3d12_metal::metal::queue::perf_meter_total_busy_ns();
                 if let Ok(mut guard) = csv.lock() {
-                    guard.record_frame(n, now_ns, present_ns, sync, gpu_busy_total_ns);
+                    guard.record_frame(n, now_ns, present_ns, sync, gpu_busy_total_ns, captured);
                 }
             }
-            crate::present::on_present_with_sync(crate::present::PresentApi::D3d12, s.hwnd, present_ns, sync);
+            crate::present::on_present_with_sync_and_capture(
+                crate::present::PresentApi::D3d12,
+                s.hwnd,
+                present_ns,
+                sync,
+                captured,
+            );
             S_OK
         }
         Err(e) => {
@@ -1348,21 +1358,21 @@ mod tests {
     #[test]
     fn frame_csv_logger_formats_header_rows_and_gpu_busy_deltas() {
         let mut logger = FrameCsvLogger::new(Vec::new(), Some(500_000)).expect("header write");
-        // Frame 1: dt_ms == 0.000, gpu_busy delta == 2.500 ms (3_000_000 - 500_000).
-        logger.record_frame(1, 10_000_000, 234_000, 1, Some(3_000_000));
-        // Frame 2: dt_ms == 16.500 ms, present_ms == 0.075 ms, sync == 0, gpu_busy delta == 9.750 ms.
-        logger.record_frame(2, 26_500_000, 75_000, 0, Some(12_750_000));
-        // Frame 3: GPU busy unavailable -> empty trailing column (no fabricated zero).
-        logger.record_frame(3, 39_000_000, 50_000, 0, None);
+        // Frame 1: dt_ms == 0.000, gpu_busy delta == 2.500 ms (3_000_000 - 500_000), captured == false.
+        logger.record_frame(1, 10_000_000, 234_000, 1, Some(3_000_000), false);
+        // Frame 2: dt_ms == 16.500 ms, present_ms == 0.075 ms, sync == 0, gpu_busy delta == 9.750 ms, captured == true.
+        logger.record_frame(2, 26_500_000, 75_000, 0, Some(12_750_000), true);
+        // Frame 3: GPU busy unavailable -> empty column (no fabricated zero), captured == false.
+        logger.record_frame(3, 39_000_000, 50_000, 0, None, false);
 
         let csv = String::from_utf8(logger.writer).expect("valid utf8");
         assert_eq!(
             csv,
             concat!(
-                "frame,elapsed_ms,dt_ms,present_ms,sync,gpu_busy_ms\n",
-                "1,10.000,0.000,0.234,1,2.500\n",
-                "2,26.500,16.500,0.075,0,9.750\n",
-                "3,39.000,12.500,0.050,0,\n",
+                "frame,elapsed_ms,dt_ms,present_ms,sync,gpu_busy_ms,captured\n",
+                "1,10.000,0.000,0.234,1,2.500,0\n",
+                "2,26.500,16.500,0.075,0,9.750,1\n",
+                "3,39.000,12.500,0.050,0,,0\n",
             )
         );
     }
@@ -1396,17 +1406,17 @@ mod tests {
         assert_eq!(frame_csv_path_from_env().as_deref(), Some(path.as_path()));
 
         let mut logger = FrameCsvLogger::create(&path, None).expect("create csv file");
-        logger.record_frame(1, 1_500_000, 120_000, 1, None);
-        logger.record_frame(2, 18_167_000, 90_000, 1, Some(4_250_000));
+        logger.record_frame(1, 1_500_000, 120_000, 1, None, false);
+        logger.record_frame(2, 18_167_000, 90_000, 1, Some(4_250_000), true);
         drop(logger);
 
         let body = std::fs::read_to_string(&path).expect("read csv file");
         assert_eq!(
             body,
             concat!(
-                "frame,elapsed_ms,dt_ms,present_ms,sync,gpu_busy_ms\n",
-                "1,1.500,0.000,0.120,1,\n",
-                "2,18.167,16.667,0.090,1,4.250\n",
+                "frame,elapsed_ms,dt_ms,present_ms,sync,gpu_busy_ms,captured\n",
+                "1,1.500,0.000,0.120,1,,0\n",
+                "2,18.167,16.667,0.090,1,4.250,1\n",
             )
         );
 

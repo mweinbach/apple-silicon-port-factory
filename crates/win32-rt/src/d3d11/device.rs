@@ -433,6 +433,7 @@ impl D3d11Device {
     ) -> Result<(*mut Obj<D3d11Device>, *mut Obj<D3d11Context>), HRESULT> {
         let core = DeviceCore::new(mtl, queue, feature_level, creation_flags)?;
         crate::process::register_exit_hook(d3d12_metal::metal::pipeline::flush_pso_cache_if_initialized);
+        crate::process::register_exit_hook(crate::present::drain_captures_on_exit);
         let imm = D3d11Context::new_immediate(core.clone());
         core.imm_ctx_com.store(imm as usize, Ordering::Release);
         // Device holds 1 ref on `imm`; caller also gets 1 ref if requested.

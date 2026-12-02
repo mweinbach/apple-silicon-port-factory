@@ -666,14 +666,21 @@ fn ensure_prof_writer_started() {
 /// Called once per `IDXGISwapChain::Present` after `sc.present(sync)` completes.
 #[inline(always)]
 pub fn on_present(frame: u32, present_drawable_ns: u64) {
-    on_present_inner(frame, present_drawable_ns);
+    on_present_with_capture(frame, present_drawable_ns, false);
+}
+
+/// Like [`on_present`], tagging frames that accepted a backbuffer capture so
+/// `[HITCH:FRAME]` reports distinguish captured frames from steady-state frames.
+#[inline(always)]
+pub fn on_present_with_capture(frame: u32, present_drawable_ns: u64, captured: bool) {
+    on_present_inner(frame, present_drawable_ns, captured);
     if let Some(h) = CPU_HOOKS.get() {
         (h.on_frame)();
     }
 }
 
 #[inline(always)]
-fn on_present_inner(frame: u32, present_drawable_ns: u64) {
+fn on_present_inner(frame: u32, present_drawable_ns: u64, captured: bool) {
     let now = now_ns();
     let prev = LAST_PRESENT_NS.swap(now, Ordering::Relaxed);
     CURRENT_FRAME.store(frame, Ordering::Relaxed);
@@ -728,6 +735,7 @@ fn on_present_inner(frame: u32, present_drawable_ns: u64) {
                 dt_ns,
                 ema_ns,
                 present_drawable_ns,
+                captured,
                 &snap,
                 (d_arch, d_mem, d_comp, d_comp_ns),
             );
@@ -886,6 +894,7 @@ fn report_frame_hitch_cold(
     dt_ns: u64,
     ema_ns: u64,
     present_drawable_ns: u64,
+    captured: bool,
     s: &FrameSnapshot,
     (d_arch, d_mem, d_comp, d_comp_ns): (u64, u64, u64, u64),
 ) {
@@ -901,13 +910,14 @@ fn report_frame_hitch_cold(
     let io_ms = s.file_io_ns as f64 / 1_000_000.0;
     let lock_ms = s.lock_wait_ns as f64 / 1_000_000.0;
     let handle_ms = s.handle_wait_ns as f64 / 1_000_000.0;
-    let cause = dominant_cause(dt_ns, present_drawable_ns, s, d_comp_ns);
+    let cause = dominant_cause(dt_ns, present_drawable_ns, captured, s, d_comp_ns);
+    let cap_tag = if captured { " capture=1" } else { "" };
     let thr = current_thread_summary();
 
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "[HITCH:FRAME] Frame #{frame} took {dt_ms:.1} ms (baseline {ema_ms:.1} ms, +{spike_ms:.1} ms) cause={cause} on {thr}:"
+        "[HITCH:FRAME] Frame #{frame} took {dt_ms:.1} ms (baseline {ema_ms:.1} ms, +{spike_ms:.1} ms) cause={cause}{cap_tag} on {thr}:"
     );
     let _ = writeln!(
         out,
@@ -933,8 +943,19 @@ fn report_frame_hitch_cold(
     emit_report(&out);
 }
 
-fn dominant_cause(dt_ns: u64, present_ns: u64, s: &FrameSnapshot, pso_compile_ns: u64) -> &'static str {
+fn dominant_cause(
+    dt_ns: u64,
+    present_ns: u64,
+    captured: bool,
+    s: &FrameSnapshot,
+    pso_compile_ns: u64,
+) -> &'static str {
     let pso = s.pso_ns.max(pso_compile_ns);
+    let present_label = if captured {
+        "PRESENT_CAPTURE"
+    } else {
+        "PRESENT_DRAWABLE"
+    };
     let candidates = [
         (pso, "PSO_COMPILE"),
         (s.file_io_ns, "FILE_IO"),
@@ -942,7 +963,7 @@ fn dominant_cause(dt_ns: u64, present_ns: u64, s: &FrameSnapshot, pso_compile_ns
         (s.lock_wait_ns, "LOCK_CONTENTION"),
         (s.res_alloc_ns, "RESOURCE_ALLOC"),
         (s.cmd_submit_ns, "CMD_SUBMIT"),
-        (present_ns, "PRESENT_DRAWABLE"),
+        (present_ns, present_label),
     ];
     let (best_ns, label) = candidates.into_iter().max_by_key(|c| c.0).unwrap_or((0, "CPU_GAME_LOGIC"));
     if best_ns * 4 >= dt_ns {
@@ -1237,14 +1258,22 @@ mod tests {
         let mut s = FrameSnapshot::default();
         s.pso_ns = 60_000_000;
         s.file_io_ns = 5_000_000;
-        assert_eq!(dominant_cause(75_000_000, 2_000_000, &s, 0), "PSO_COMPILE");
+        assert_eq!(dominant_cause(75_000_000, 2_000_000, false, &s, 0), "PSO_COMPILE");
 
         s.pso_ns = 0;
         s.file_io_ns = 45_000_000;
-        assert_eq!(dominant_cause(60_000_000, 1_000_000, &s, 0), "FILE_IO");
+        assert_eq!(dominant_cause(60_000_000, 1_000_000, false, &s, 0), "FILE_IO");
 
         s.file_io_ns = 1_000_000;
-        assert_eq!(dominant_cause(60_000_000, 1_000_000, &s, 0), "CPU_GAME_LOGIC");
+        assert_eq!(dominant_cause(60_000_000, 1_000_000, false, &s, 0), "CPU_GAME_LOGIC");
+        assert_eq!(
+            dominant_cause(60_000_000, 50_000_000, false, &s, 0),
+            "PRESENT_DRAWABLE"
+        );
+        assert_eq!(
+            dominant_cause(60_000_000, 50_000_000, true, &s, 0),
+            "PRESENT_CAPTURE"
+        );
     }
 
     #[test]

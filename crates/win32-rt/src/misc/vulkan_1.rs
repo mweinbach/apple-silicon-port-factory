@@ -3049,9 +3049,30 @@ unsafe fn capture_vulkan_swapchain_image(
     swapchain: u64,
     image_index: u32,
     present_info: &VkPresentInfoKHR,
-    path: &str,
     frame_num: u64,
-) -> Result<bool, String> {
+) -> (bool, Result<(u32, u32, Vec<u8>), String>) {
+    let setup = capture_vulkan_swapchain_image_inner(
+        vk,
+        queue,
+        swapchain,
+        image_index,
+        present_info,
+        frame_num,
+    );
+    match setup {
+        Ok((consumed, rgb_res)) => (consumed, rgb_res),
+        Err(e) => (false, Err(e)),
+    }
+}
+
+unsafe fn capture_vulkan_swapchain_image_inner(
+    vk: &VulkanBackend,
+    queue: usize,
+    swapchain: u64,
+    image_index: u32,
+    present_info: &VkPresentInfoKHR,
+    frame_num: u64,
+) -> Result<(bool, Result<(u32, u32, Vec<u8>), String>), String> {
     let mut sc = live_swapchains()
         .lock()
         .unwrap()
@@ -3417,54 +3438,43 @@ unsafe fn capture_vulkan_swapchain_image(
 
     let submit_res = queue_submit(queue, 1, &submit, fence);
     let consumed_semaphores = submit_res == VK_SUCCESS && wait_count > 0;
-    if submit_res == VK_SUCCESS {
+    let rgb_res = if submit_res == VK_SUCCESS {
         let wait_res = wait_fences(device, 1, &fence, VK_TRUE, u64::MAX);
         if wait_res == VK_SUCCESS {
             let mut mapped: *mut c_void = std::ptr::null_mut();
-            if map_mem(device, mem, 0, byte_len, 0, &mut mapped) == VK_SUCCESS && !mapped.is_null() {
+            let map_res = map_mem(device, mem, 0, byte_len, 0, &mut mapped);
+            if map_res == VK_SUCCESS && !mapped.is_null() {
                 let bytes = std::slice::from_raw_parts(mapped as *const u8, byte_len as usize);
-                match vk_pixels_to_rgb8(sc.format, bytes, sc.width as usize, sc.height as usize) {
-                    Some(rgb) => match d3d12_metal::metal::capture::write_png(
-                        path, sc.width, sc.height, &rgb,
-                    ) {
-                        Ok(()) => log::info!(
-                            target: "vulkan",
-                            "vulkan present #{frame_num}: captured back buffer (fmt={} {}x{}) -> {path}",
-                            sc.format,
-                            sc.width,
-                            sc.height
-                        ),
-                        Err(e) => log::warn!(
-                            target: "vulkan",
-                            "vulkan present #{frame_num}: writing {path}: {e}"
-                        ),
-                    },
-                    None => log::warn!(
-                        target: "vulkan",
+                let conv = vk_pixels_to_rgb8(sc.format, bytes, sc.width as usize, sc.height as usize);
+                unmap_mem(device, mem);
+                match conv {
+                    Some(rgb) => Ok((sc.width, sc.height, rgb)),
+                    None => Err(format!(
                         "vulkan present #{frame_num}: pixel conversion failed for format {}",
                         sc.format
-                    ),
+                    )),
                 }
-                unmap_mem(device, mem);
+            } else {
+                Err(format!(
+                    "vulkan present #{frame_num}: capture vkMapMemory failed ({map_res})"
+                ))
             }
         } else {
-            log::warn!(
-                target: "vulkan",
+            Err(format!(
                 "vulkan present #{frame_num}: capture vkWaitForFences failed ({wait_res})"
-            );
+            ))
         }
     } else {
-        log::warn!(
-            target: "vulkan",
+        Err(format!(
             "vulkan present #{frame_num}: capture vkQueueSubmit failed ({submit_res})"
-        );
-    }
+        ))
+    };
 
     destroy_fence(device, fence, std::ptr::null());
     destroy_pool(device, pool, std::ptr::null());
     free_mem(device, mem, std::ptr::null());
     destroy_buf(device, buf, std::ptr::null());
-    Ok(consumed_semaphores)
+    Ok((consumed_semaphores, rgb_res))
 }
 
 pub unsafe extern "win64" fn vkQueuePresentKHR(queue: usize, present_info: *const c_void) -> i32 {
@@ -3496,25 +3506,35 @@ pub unsafe extern "win64" fn vkQueuePresentKHR(queue: usize, present_info: *cons
         .unwrap_or(0);
 
     let next_frame = (crate::present::present_count() as u64) + 1;
-    let capture_path = d3d12_metal::metal::capture::take_pending().or_else(|| {
-        d3d12_metal::metal::capture::config()
-            .filter(|(_, at)| at.contains(&next_frame))
-            .map(|(base, _)| format!("{base}_{next_frame}.png"))
-    });
+    let capture_req = d3d12_metal::metal::capture::take_request_for_frame(next_frame);
 
     let mut patched_info = info;
     let mut use_patched = false;
-    if let (Some(path), Some((sc, img_idx))) = (capture_path, primary_sc) {
-        match capture_vulkan_swapchain_image(vk, queue, sc, img_idx, &info, &path, next_frame) {
-            Ok(true) => {
+    let mut captured = false;
+    if let Some(req) = capture_req {
+        crate::process::register_exit_hook(crate::present::drain_captures_on_exit);
+        if let Some((sc, img_idx)) = primary_sc {
+            let (consumed, rgb_res) =
+                capture_vulkan_swapchain_image(vk, queue, sc, img_idx, &info, next_frame);
+            if consumed {
                 patched_info.wait_semaphore_count = 0;
                 patched_info.p_wait_semaphores = std::ptr::null();
                 use_patched = true;
             }
-            Ok(false) => {}
-            Err(e) => {
-                log::warn!(target: "vulkan", "vulkan present #{next_frame}: capture skipped ({e})");
+            match rgb_res {
+                Ok((w, h, rgb)) => {
+                    captured = d3d12_metal::metal::capture::submit_rgb8(req, next_frame, w, h, rgb);
+                }
+                Err(e) => {
+                    log::warn!(target: "vulkan", "vulkan present #{next_frame}: capture failed ({e})");
+                    req.fail(Some(next_frame), e);
+                }
             }
+        } else {
+            req.fail(
+                Some(next_frame),
+                "vulkan present has no swapchain image to capture",
+            );
         }
     }
 
@@ -3532,7 +3552,13 @@ pub unsafe extern "win64" fn vkQueuePresentKHR(queue: usize, present_info: *cons
     crate::hitch::span_end(t0, crate::hitch::SPAN_PRESENT);
 
     if res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR {
-        let n = crate::present::on_present(crate::present::PresentApi::Vulkan, hwnd, present_ns);
+        let n = crate::present::on_present_with_sync_and_capture(
+            crate::present::PresentApi::Vulkan,
+            hwnd,
+            present_ns,
+            0,
+            captured,
+        );
         if n <= 10 || n % 60 == 0 {
             log::info!(
                 target: "vulkan",

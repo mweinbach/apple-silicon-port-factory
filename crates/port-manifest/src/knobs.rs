@@ -2527,7 +2527,7 @@ pub const KNOBS: &[KnobSpec] = &[
         aliases: &[],
         kind: KnobType::Path,
         default: "",
-        description: "Write per-frame Present timing CSV (frame, elapsed_ms, dt_ms, present_ms, sync, gpu_busy_ms) to this path.",
+        description: "Write per-frame Present timing CSV (frame, elapsed_ms, dt_ms, present_ms, sync, gpu_busy_ms, captured) to this path.",
         affects_aot_key: false,
         crates: &["win32-rt"],
     },

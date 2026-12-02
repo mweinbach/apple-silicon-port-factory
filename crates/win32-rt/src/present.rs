@@ -6,7 +6,7 @@
 //! `live-probe`, scripted input (`PORT_INPUT_SCRIPT`), and registered
 //! [`PresentHook`] callbacks work identically across graphics APIs.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::RwLock;
 
 /// Graphics API that performed a swapchain presentation.
@@ -50,6 +50,7 @@ static LAST_PRESENT_TS_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_PRESENT_DUR_NS: AtomicU64 = AtomicU64::new(0);
 static LAST_PRESENT_SYNC: AtomicU32 = AtomicU32::new(0);
 static LAST_PRESENT_TID: AtomicU32 = AtomicU32::new(0);
+static LAST_PRESENT_CAPTURED: AtomicBool = AtomicBool::new(false);
 
 /// Timing and thread metadata captured on the most recent `Present`:
 /// `(timestamp_ns, present_duration_ns, sync_interval, caller_tid)`.
@@ -60,6 +61,32 @@ pub fn last_present_meta() -> (u64, u64, u32, u32) {
         LAST_PRESENT_SYNC.load(Ordering::Acquire),
         LAST_PRESENT_TID.load(Ordering::Acquire),
     )
+}
+
+/// True if the most recent `Present` accepted an asynchronous backbuffer capture.
+pub fn last_present_captured() -> bool {
+    LAST_PRESENT_CAPTURED.load(Ordering::Acquire)
+}
+
+/// Process exit hook: drain accepted asynchronous frame captures on clean
+/// terminal shutdown so PNG files finish writing before `libc::_exit`.
+///
+/// Provisional crash reports (`!is_terminal_exit()`) are ignored so resumed
+/// execution keeps capturing normally; fatal crash exits (`code >= 0x8000_0000`)
+/// skip waiting on a potentially wedged GPU.
+pub fn drain_captures_on_exit() {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        if !crate::process::is_terminal_exit() {
+            return;
+        }
+        if crate::process::exit_code().is_some_and(|c| c >= 0x8000_0000) {
+            return;
+        }
+        let _ = d3d12_metal::metal::capture::shutdown_and_drain(
+            d3d12_metal::metal::capture::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT,
+        );
+    }
 }
 
 /// Register a per-Present hook (e.g. `live_ctl`, automated test drivers, or telemetry).
@@ -96,11 +123,25 @@ pub fn on_present(api: PresentApi, hwnd: usize, present_ns: u64) -> u32 {
 /// Like [`on_present`], also recording the swapchain `sync_interval` and caller TID for
 /// per-frame pacing/breakdown diagnostics.
 pub fn on_present_with_sync(api: PresentApi, hwnd: usize, present_ns: u64, sync_interval: u32) -> u32 {
+    on_present_with_sync_and_capture(api, hwnd, present_ns, sync_interval, false)
+}
+
+/// Like [`on_present_with_sync`], also recording whether this frame accepted a
+/// backbuffer capture so timing/hitch/breakdown diagnostics can distinguish
+/// captured frames from steady-state frames.
+pub fn on_present_with_sync_and_capture(
+    api: PresentApi,
+    hwnd: usize,
+    present_ns: u64,
+    sync_interval: u32,
+    captured: bool,
+) -> u32 {
     let now_ns = crate::hitch::now_ns();
     LAST_PRESENT_TS_NS.store(now_ns, Ordering::Release);
     LAST_PRESENT_DUR_NS.store(present_ns, Ordering::Release);
     LAST_PRESENT_SYNC.store(sync_interval, Ordering::Release);
     LAST_PRESENT_TID.store(crate::teb::current_tid() as u32, Ordering::Release);
+    LAST_PRESENT_CAPTURED.store(captured, Ordering::Release);
     let frame = PRESENT_COUNT.fetch_add(1, Ordering::AcqRel) + 1;
     LAST_PRESENT_API.store(api as u8, Ordering::Release);
     LAST_PRESENT_HWND.store(hwnd, Ordering::Release);
@@ -109,7 +150,7 @@ pub fn on_present_with_sync(api: PresentApi, hwnd: usize, present_ns: u64, sync_
         crate::thread::sched::promote_current_thread_interactive();
     }
 
-    crate::hitch::on_present(frame, present_ns);
+    crate::hitch::on_present_with_capture(frame, present_ns, captured);
     crate::slstub::on_present();
 
     if let Some(script) = std::env::var_os("PORT_INPUT_SCRIPT")
@@ -555,6 +596,37 @@ mod tests {
         let (_ts3, dur3, sync3, _tid3) = last_present_meta();
         assert_eq!(dur3, 33_000_000);
         assert_eq!(sync3, 2);
+        assert!(!last_present_captured());
+    }
+
+    #[test]
+    fn on_present_with_sync_and_capture_tracks_capture_flag_and_provisional_exit_is_noop() {
+        let base = present_count();
+        let f1 = on_present_with_sync_and_capture(PresentApi::D3d12, 0x5555, 8_000_000, 0, true);
+        assert_eq!(f1, base + 1);
+        assert!(last_present_captured());
+
+        let f2 = on_present_with_sync_and_capture(PresentApi::D3d12, 0x5555, 8_100_000, 0, false);
+        assert_eq!(f2, base + 2);
+        assert!(!last_present_captured());
+
+        // Provisional (non-terminal) exit hook calls must not shut down the global
+        // capture manager or reject subsequent capture requests.
+        assert!(!crate::process::is_terminal_exit());
+        drain_captures_on_exit();
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            let h = d3d12_metal::metal::capture::request_next("/tmp/port_provisional_noop_unused.png");
+            assert!(
+                !matches!(h.status(), d3d12_metal::metal::capture::CaptureStatus::Dropped { .. }),
+                "provisional drain_captures_on_exit must not shut down global CaptureManager"
+            );
+            // Pop the test pending request so it does not leak into other tests.
+            let req = d3d12_metal::metal::capture::take_request_for_frame(u64::MAX);
+            if let Some(r) = req {
+                r.fail(None, "test cleanup");
+            }
+        }
     }
 
     #[test]
