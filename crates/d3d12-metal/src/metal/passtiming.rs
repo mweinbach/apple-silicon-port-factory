@@ -267,6 +267,15 @@ pub fn intern_contributor(key: ContributorKey) -> u32 {
     id
 }
 
+/// A pipeline only needs a process-lifetime identity while a consumer is recording.
+pub(crate) fn intern_pipeline_contributor(key: &ContributorKey) -> u32 {
+    if enabled() || super::pipeline::lifecycle::enabled() {
+        intern_contributor(key.clone())
+    } else {
+        0
+    }
+}
+
 /// Resolve an interned contributor ID back to its full [`ContributorKey`].
 pub fn lookup_contributor(id: u32) -> Option<ContributorKey> {
     if id == 0 {
@@ -2741,6 +2750,34 @@ mod tests {
             let _ = wg.as_mut().unwrap().finish_submission(g22, 22);
         }
         assert!(take_window_snapshot(2).is_none());
+    }
+
+    #[test]
+    fn pipeline_identities_are_only_retained_while_profiling() {
+        // Both switches are process-wide and enabling them is permanent.
+        const CHILD: &str = "PORT_TEST_CONTRIBUTOR_REGISTRY";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, "1")
+                .env("PORT_PASS_TIMING", "0")
+                .env("PORT_PIPELINE_TRACE", "0")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut key = ContributorKey::legacy(kind::COMPUTE, 0xa123);
+        for uid in 1..=64 {
+            key.pso_uid = uid;
+            assert_eq!(intern_pipeline_contributor(&key), 0);
+        }
+        assert!(contrib_registry().read().unwrap().entries.is_empty());
+        enable_programmatic();
+        let id = intern_pipeline_contributor(&key);
+        assert_eq!(lookup_contributor(id).as_ref(), Some(&key));
+        assert_eq!(intern_pipeline_contributor(&key), id);
     }
 
     #[test]

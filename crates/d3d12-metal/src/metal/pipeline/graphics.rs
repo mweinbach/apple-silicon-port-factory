@@ -32,7 +32,7 @@ use super::{
     specialized_function_descriptor, MtlLibrary, MtlRenderPipeline, PsoRef,
 };
 use crate::metal::passtiming::{
-    self, intern_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
+    self, intern_pipeline_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
 };
 
 pub type MtlDepthStencil = ProtocolObject<dyn MTLDepthStencilState>;
@@ -885,7 +885,7 @@ impl GraphicsPipeline {
                 ..Default::default()
             },
         };
-        let contrib_id = intern_contributor(contrib_key.clone());
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
         lifecycle::finish_build(
             build_tok,
             uid,
@@ -1514,7 +1514,7 @@ impl GraphicsPipeline {
                 ..Default::default()
             },
         };
-        let contrib_id = intern_contributor(contrib_key.clone());
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
         lifecycle::finish_build(
             build_tok,
             uid,
@@ -2075,7 +2075,7 @@ impl GraphicsPipeline {
                 sched_salt: 0,
             },
         };
-        let contrib_id = intern_contributor(contrib_key.clone());
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
         let init_icb_cid = if !lazy_icb { contrib_id } else { 0 };
         lifecycle::finish_build(
             build_tok,
@@ -2412,7 +2412,7 @@ impl GraphicsPipeline {
             variant_key.variant.icb_enabled = true;
             variant_key.variant.tbuf_read_mask = eff_r;
             variant_key.variant.tbuf_write_mask = eff_w;
-            let new_cid = intern_contributor(variant_key.clone());
+            let new_cid = intern_pipeline_contributor(&variant_key);
             self.icb_contrib_id.store(new_cid, Ordering::Release);
             lifecycle::finish_build(
                 build_tok,
@@ -2440,7 +2440,7 @@ impl GraphicsPipeline {
             variant_key.variant.tbuf_read_mask = eff_r;
             variant_key.variant.tbuf_write_mask = eff_w;
             variant_key.variant.tbuf_spec_gen = next_gen;
-            let new_cid = intern_contributor(variant_key.clone());
+            let new_cid = intern_pipeline_contributor(&variant_key);
             self.contrib_id.store(new_cid, Ordering::Release);
             if !spec.lazy_icb {
                 self.icb_contrib_id.store(new_cid, Ordering::Release);
@@ -2508,7 +2508,7 @@ impl GraphicsPipeline {
                     variant_key.variant.icb_enabled = true;
                     variant_key.variant.tbuf_read_mask = eff_r;
                     variant_key.variant.tbuf_write_mask = eff_w;
-                    let new_cid = intern_contributor(variant_key.clone());
+                    let new_cid = intern_pipeline_contributor(&variant_key);
                     self.icb_contrib_id.store(new_cid, Ordering::Release);
                     lifecycle::finish_build(
                         build_tok,
@@ -2544,7 +2544,7 @@ impl GraphicsPipeline {
                 let (pso, build_meta) = pso_cache()?
                     .render_pipeline_with_meta(Some(*icb_key), desc)
                     .map_err(|e| format!("render pipeline (icb): {e}"))?;
-                let new_cid = intern_contributor(icb_contrib.clone());
+                let new_cid = intern_pipeline_contributor(&icb_contrib);
                 self.icb_contrib_id.store(new_cid, Ordering::Release);
                 lifecycle::finish_build(
                     build_tok,
@@ -2690,7 +2690,7 @@ impl GraphicsPipeline {
             stages: PipelineStageKeys { vs: Some(vs_key), ps: Some(ps_key), ..Default::default() },
             variant: PipelineVariantInputs::default(),
         };
-        let contrib_id = intern_contributor(contrib_key);
+        let contrib_id = passtiming::intern_contributor(contrib_key);
         let ds = depth_stencil_state(&DepthStencilState::default())?;
         Ok(GraphicsPipeline {
             uid,
@@ -2821,7 +2821,7 @@ impl GraphicsPipeline {
                 ..Default::default()
             },
         };
-        let contrib_id = intern_contributor(contrib_key.clone());
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
         let init_icb_cid = if !lazy_icb { contrib_id } else { 0 };
         lifecycle::finish_build(
             build_tok,

@@ -21,7 +21,7 @@ use super::{
 };
 use crate::metal::m41::{ComputeSchedulingOpts, ForwardProgressUsage};
 use crate::metal::passtiming::{
-    self, intern_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
+    self, intern_pipeline_contributor, ContributorKey, PipelineStageKeys, PipelineVariantInputs,
 };
 
 /// Applies Metal 4.1 (`macOS 27` / `iOS 27`) compute pipeline scheduling hints
@@ -290,7 +290,7 @@ impl ComputePipeline {
         variant_key.variant.tbuf_read_mask = eff_r;
         variant_key.variant.tbuf_write_mask = eff_w;
         variant_key.variant.tbuf_spec_gen = next_gen;
-        let new_cid = intern_contributor(variant_key.clone());
+        let new_cid = intern_pipeline_contributor(&variant_key);
         self.contrib_id.store(new_cid, Ordering::Release);
         lifecycle::finish_build(
             build_tok,
@@ -493,7 +493,7 @@ impl ComputePipeline {
                 sched_salt,
             },
         };
-        let contrib_id = intern_contributor(contrib_key.clone());
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
         lifecycle::finish_build(
             build_tok,
             uid,
@@ -590,7 +590,7 @@ impl ComputePipeline {
             stages: PipelineStageKeys { cs: Some(synth_key), ..Default::default() },
             variant: PipelineVariantInputs { threadgroup, ..Default::default() },
         };
-        let contrib_id = intern_contributor(contrib_key);
+        let contrib_id = passtiming::intern_contributor(contrib_key);
         let access = ComputeAccess::opaque();
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
@@ -677,7 +677,7 @@ impl ComputePipeline {
                 ..Default::default()
             },
         };
-        let contrib_id = intern_contributor(contrib_key.clone());
+        let contrib_id = intern_pipeline_contributor(&contrib_key);
         lifecycle::finish_build(
             build_tok,
             uid,
