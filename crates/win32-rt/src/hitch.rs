@@ -955,15 +955,14 @@ pub fn on_present(frame: u32, present_drawable_ns: u64) {
 /// `[HITCH:FRAME]` reports distinguish captured frames from steady-state frames.
 #[inline(always)]
 pub fn on_present_with_capture(frame: u32, present_drawable_ns: u64, captured: bool) {
-    on_present_inner(frame, present_drawable_ns, captured);
+    on_present_inner(frame, present_drawable_ns, captured, now_ns());
     if let Some(h) = CPU_HOOKS.get() {
         (h.on_frame)();
     }
 }
 
 #[inline(always)]
-fn on_present_inner(frame: u32, present_drawable_ns: u64, captured: bool) {
-    let now = now_ns();
+fn on_present_inner(frame: u32, present_drawable_ns: u64, captured: bool, now: u64) {
     let prev = LAST_PRESENT_NS.swap(now, Ordering::Relaxed);
     CURRENT_FRAME.store(frame, Ordering::Relaxed);
 
@@ -2026,14 +2025,14 @@ mod tests {
     #[test]
     fn fast_frames_stay_silent_and_spike_triggers_report() {
         let before = stats();
-        for f in 1..=6 {
-            on_present(f, 500_000);
+        let start = now_ns().saturating_sub(60 * 16_000_000 + 65_000_000);
+        // Establish a steady 16 ms baseline independent of preceding swapchain tests.
+        for f in 1..=60 {
+            on_present_inner(f, 500_000, false, start + u64::from(f) * 16_000_000);
         }
         assert_eq!(stats().frame_hitches, before.frame_hitches);
-        // Simulate a 65 ms frame spike with a slow PSO compile
         record_pso("CS", "test_spike_cs", 55_000_000);
-        std::thread::sleep(Duration::from_millis(60));
-        on_present(7, 1_000_000);
+        on_present_inner(61, 1_000_000, false, start + 60 * 16_000_000 + 65_000_000);
         let after = stats();
         assert!(after.op_hitches > before.op_hitches);
         assert!(after.frame_hitches > before.frame_hitches);
