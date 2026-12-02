@@ -82,15 +82,25 @@ struct PollBackoffState {
     poll_fence_id: u64,
 }
 
+struct PendingFencePoll {
+    begin_ns: u64,
+    fence_id: u64,
+    completed_val: u64,
+}
+
 impl PollBackoffState {
     #[inline(always)]
-    fn take_pending_poll_trace(&mut self) -> Option<(u64, u64)> {
+    fn take_pending_poll_trace(&mut self, observed: Option<(u64, u64)>) -> Option<PendingFencePoll> {
         if self.poll_begin_ns != 0 {
-            let begin = self.poll_begin_ns;
-            let fid = self.poll_fence_id;
+            let fence_id = self.poll_fence_id;
+            let completed_val = match observed {
+                Some((id, val)) if id == fence_id => val,
+                _ => self.last_val,
+            };
+            let poll = PendingFencePoll { begin_ns: self.poll_begin_ns, fence_id, completed_val };
             self.poll_begin_ns = 0;
             self.poll_fence_id = 0;
-            Some((begin, fid))
+            Some(poll)
         } else {
             None
         }
@@ -134,7 +144,7 @@ impl PollBackoffState {
 
 #[cold]
 #[inline(never)]
-fn flush_poll_trace(begin_ns: u64, fence_id: u64, completed_val: u64) {
+fn flush_poll_trace(poll: PendingFencePoll) {
     if !crate::wait_trace::enabled() {
         return;
     }
@@ -143,13 +153,13 @@ fn flush_poll_trace(begin_ns: u64, fence_id: u64, completed_val: u64) {
     wake.source = crate::wait_trace::SignalSource::GpuFence as u8;
     wake.confidence = crate::wait_trace::WakeConfidence::DirectHandoff as u8;
     wake.signal_ns = t_end;
-    wake.source_val = completed_val;
-    wake.obj_id = fence_id;
+    wake.source_val = poll.completed_val;
+    wake.obj_id = poll.fence_id;
     crate::wait_trace::record_wait_end(
         crate::wait_trace::WaitObjKind::Fence,
-        fence_id,
+        poll.fence_id,
         0,
-        begin_ns,
+        poll.begin_ns,
         t_end,
         crate::wait_trace::WaitOutcome::FencePollBackoff,
         0,
@@ -179,14 +189,13 @@ thread_local! {
 fn reset_poll_backoff() {
     let pending = FENCE_POLL_STATE.with(|c| {
         let mut st = c.get();
-        let p = st.take_pending_poll_trace();
-        let last_val = st.last_val;
+        let p = st.take_pending_poll_trace(None);
         st.reset();
         c.set(st);
-        p.map(|(b, fid)| (b, fid, last_val))
+        p
     });
-    if let Some((b, fid, v)) = pending {
-        flush_poll_trace(b, fid, v);
+    if let Some(poll) = pending {
+        flush_poll_trace(poll);
     }
 }
 
@@ -225,7 +234,7 @@ fn pause_tight_poll(this: usize, fence_id: u64, f: &MtlFence, val: u64) -> u64 {
         // Periodic non-spinning poll of an unchanged fence: reset streak without sleeping.
         let pending = FENCE_POLL_STATE.with(|c| {
             let mut st = c.get();
-            let p = st.take_pending_poll_trace();
+            let p = st.take_pending_poll_trace(Some((fence_id, val)));
             st.fence_ptr = this;
             st.last_val = val;
             st.streak = 1;
@@ -233,8 +242,8 @@ fn pause_tight_poll(this: usize, fence_id: u64, f: &MtlFence, val: u64) -> u64 {
             c.set(st);
             p
         });
-        if let Some((b, fid)) = pending {
-            flush_poll_trace(b, fid, val);
+        if let Some(poll) = pending {
+            flush_poll_trace(poll);
         }
         return val;
     }
@@ -265,7 +274,7 @@ fn pause_tight_poll(this: usize, fence_id: u64, f: &MtlFence, val: u64) -> u64 {
         let mut st = c.get();
         let mut p = None;
         if val2 != val {
-            p = st.take_pending_poll_trace();
+            p = st.take_pending_poll_trace(Some((fence_id, val2)));
             st.fence_ptr = this;
             st.last_val = val2;
             st.streak = 0;
@@ -276,8 +285,8 @@ fn pause_tight_poll(this: usize, fence_id: u64, f: &MtlFence, val: u64) -> u64 {
         c.set(st);
         p
     });
-    if let Some((b, fid)) = pending {
-        flush_poll_trace(b, fid, val2);
+    if let Some(poll) = pending {
+        flush_poll_trace(poll);
     }
     val2
 }
@@ -288,14 +297,21 @@ unsafe extern "win64" fn get_completed_value(this: PF) -> u64 {
     let val = f.completed();
     let (action, pending) = FENCE_POLL_STATE.with(|c| {
         let mut st = c.get();
-        let switched = st.fence_ptr != this as usize || st.last_val != val;
-        let pending = if switched { st.take_pending_poll_trace() } else { None };
+        let changed_object = st.poll_begin_ns != 0 && st.poll_fence_id != fence.id;
+        let pending = if changed_object || st.fence_ptr != this as usize || st.last_val != val {
+            st.take_pending_poll_trace(Some((fence.id, val)))
+        } else {
+            None
+        };
+        if changed_object {
+            st.reset();
+        }
         let action = st.observe(this as usize, val);
         c.set(st);
         (action, pending)
     });
-    if let Some((b, fid)) = pending {
-        flush_poll_trace(b, fid, val);
+    if let Some(poll) = pending {
+        flush_poll_trace(poll);
     }
     match action {
         PollBackoffAction::None => val,
@@ -470,6 +486,60 @@ pub(crate) fn plain_fns() -> &'static [usize] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_trace_reports_the_completed_value_of_its_own_fence() {
+        use crate::wait_trace::{self, WaitOutcome};
+
+        if d3d12_metal::metal::device().is_none() {
+            return;
+        }
+        const PRIOR: u64 = 0x1_0000_0011;
+        const ADVANCED: u64 = 0x2_0000_0022;
+        const OTHER: u64 = 0x3_0000_0033;
+        let make_fence = |val| {
+            let id = wait_trace::next_object_id();
+            let obj = Obj::new(Fence { f: MtlFence::new(val).unwrap(), flags: 0, id });
+            (obj, id)
+        };
+        let (a, a_id) = make_fence(ADVANCED);
+        let (b, _) = make_fence(OTHER);
+        let was_enabled = wait_trace::set_enabled(true);
+        let _ = crate::teb::thread_id();
+        let mut reported = Vec::new();
+        for target in [b, a] {
+            // The previous poll paused on A while its last observed value was PRIOR.
+            let begin = crate::hitch::now_ns();
+            FENCE_POLL_STATE.with(|c| {
+                c.set(PollBackoffState {
+                    fence_ptr: a as usize,
+                    last_val: PRIOR,
+                    poll_begin_ns: begin,
+                    poll_fence_id: a_id,
+                    ..Default::default()
+                })
+            });
+            unsafe { get_completed_value(target) };
+            let tid = wait_trace::current_tid_and_role().0;
+            let analysis = wait_trace::analyze_frame_waits(1, tid, begin, crate::hitch::now_ns())
+                .expect("poll wait analysis");
+            reported.extend(
+                analysis
+                    .chains
+                    .iter()
+                    .flat_map(|c| &c.hops)
+                    .filter(|h| h.obj_id == a_id && h.outcome == WaitOutcome::FencePollBackoff)
+                    .map(|h| h.wake_source_id),
+            );
+        }
+        FENCE_POLL_STATE.with(|c| c.set(PollBackoffState::default()));
+        wait_trace::set_enabled(was_enabled);
+        unsafe {
+            Obj::release(a);
+            Obj::release(b);
+        }
+        assert_eq!(reported, [PRIOR, ADVANCED]);
+    }
 
     #[test]
     fn poll_backoff_state_progression_and_resets() {
