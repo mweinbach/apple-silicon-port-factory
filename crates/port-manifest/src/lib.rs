@@ -15,12 +15,12 @@ pub mod plugins;
 pub use dll_map::{canonical_dll, DllRoute, DllRoutingTable, DEFAULT_BUILTIN_OVERRIDES};
 pub use knobs::{
     aot_key_hash, aot_key_hash_with, apply_manifest_and_aliases, format_json, format_table,
-    lookup as lookup_knob, resolve_all as resolve_all_knobs, validate_manifest_knobs, KnobSource,
-    KnobSpec, KnobType, ResolvedKnob, KNOBS,
+    lookup as lookup_knob, resolve_all as resolve_all_knobs, resolve_upscaler_mode,
+    validate_manifest_knobs, KnobSource, KnobSpec, KnobType, ResolvedKnob, KNOBS,
 };
 pub use manifest::{
     GameManifest, MiddlewareSelection, NativeExportAbi, NativeExportSpec, NativeIntNorm,
-    NativeModuleSpec, StorageManifestConfig,
+    NativeModuleSpec, StorageManifestConfig, UpscalerMode,
 };
 pub use middleware::{
     detect_middleware_from_dlls, family_all_dlls, find_by_dll, find_family, find_version,
