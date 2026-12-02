@@ -240,6 +240,30 @@ unsafe fn clear_reactive_mask_to_zero(cmd_list: *mut c_void, out_reactive: *mut 
     true
 }
 
+fn effective_upscaler_mode() -> crate::config::UpscalerMode {
+    let cfg_mode = crate::config::app_config().upscaler;
+    if cfg_mode != crate::config::UpscalerMode::Temporal {
+        return cfg_mode;
+    }
+    if let Some(raw) = std::env::var("PORT_UPSCALER")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        if let Some(mode) = crate::config::UpscalerMode::parse(&raw) {
+            return mode;
+        }
+    }
+    if !crate::d3d12::cmdlist::temporal_upscale_enabled() {
+        return crate::config::UpscalerMode::Spatial;
+    }
+    crate::config::UpscalerMode::Temporal
+}
+
+fn temporal_upscale_enabled() -> bool {
+    effective_upscaler_mode().temporal_enabled()
+        && crate::d3d12::cmdlist::temporal_upscale_enabled()
+}
+
 pub unsafe extern "win64" fn ffxCreateContext(
     context: *mut usize,
     desc: *const FfxApiHeader,
@@ -264,12 +288,13 @@ pub unsafe extern "win64" fn ffxCreateContext(
             let max_upscale_size = std::ptr::read_unaligned((base + 0x1C) as *const [u32; 2]);
             log::info!(
                 target: "d3d",
-                "ffxCreateContext(UPSCALE): flags={flags:#x} maxRender={}x{} maxUpscale={}x{} temporal={}",
+                "ffxCreateContext(UPSCALE): flags={flags:#x} maxRender={}x{} maxUpscale={}x{} upscaler={} temporal={}",
                 max_render_size[0],
                 max_render_size[1],
                 max_upscale_size[0],
                 max_upscale_size[1],
-                crate::d3d12::cmdlist::temporal_upscale_enabled(),
+                effective_upscaler_mode(),
+                temporal_upscale_enabled(),
             );
             let mut state = FfxContextState::new_swapchain(0);
             state.upscale_flags = flags;
@@ -478,7 +503,7 @@ pub unsafe extern "win64" fn ffxDispatch(context: *mut usize, header: *const Ffx
             }
 
             if !cmd_list.is_null() && !color_in.is_null() && !color_out.is_null() {
-                let use_temporal = crate::d3d12::cmdlist::temporal_upscale_enabled()
+                let use_temporal = temporal_upscale_enabled()
                     && !depth_in.is_null()
                     && !motion_in.is_null();
                 let is_hdr = (ctx.upscale_flags & FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE) != 0;
@@ -502,7 +527,8 @@ pub unsafe extern "win64" fn ffxDispatch(context: *mut usize, header: *const Ffx
                     ctx.logged_first_dispatch = true;
                     log::info!(
                         target: "d3d",
-                        "ffxDispatch(UPSCALE): temporal={use_temporal} render={}x{} upscale={}x{} jitter=({:.3},{:.3}) mv_scale=({:.2},{:.2}) pre_exp={:.3} auto_exp={auto_exposure} depth_rev={depth_reversed} drs={dynamic_resolution} out_res_mv={output_res_mv} jit_mv={jittered_mv} depth={} mv={} exp={} reactive={}",
+                        "ffxDispatch(UPSCALE): upscaler={} temporal={use_temporal} render={}x{} upscale={}x{} jitter=({:.3},{:.3}) mv_scale=({:.2},{:.2}) pre_exp={:.3} auto_exp={auto_exposure} depth_rev={depth_reversed} drs={dynamic_resolution} out_res_mv={output_res_mv} jit_mv={jittered_mv} depth={} mv={} exp={} reactive={}",
+                        effective_upscaler_mode(),
                         render_size[0],
                         render_size[1],
                         upscale_size[0],
@@ -735,7 +761,7 @@ pub unsafe extern "win64" fn ffxQuery(context: *mut usize, header: *mut FfxApiHe
             let display_w = std::ptr::read_unaligned((base + 0x14) as *const u32);
             let out_phases = std::ptr::read_unaligned((base + 0x18) as *const *mut i32);
             if !out_phases.is_null() {
-                let phases = if crate::d3d12::cmdlist::temporal_upscale_enabled() {
+                let phases = if temporal_upscale_enabled() {
                     compute_jitter_phase_count(render_w, display_w)
                 } else {
                     1
@@ -754,7 +780,7 @@ pub unsafe extern "win64" fn ffxQuery(context: *mut usize, header: *mut FfxApiHe
             let phase_count = std::ptr::read_unaligned((base + 0x14) as *const i32);
             let out_x = std::ptr::read_unaligned((base + 0x18) as *const *mut f32);
             let out_y = std::ptr::read_unaligned((base + 0x20) as *const *mut f32);
-            let (jx, jy) = if crate::d3d12::cmdlist::temporal_upscale_enabled() {
+            let (jx, jy) = if temporal_upscale_enabled() {
                 compute_jitter_offset(index, phase_count)
             } else {
                 (0.0, 0.0)
@@ -1226,5 +1252,57 @@ mod tests {
         st_flag.upscale_flags = FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
         st_flag.max_render_size = [1424, 802];
         assert!(st_flag.resolve_dynamic_resolution([1424, 802]));
+    }
+
+    #[test]
+    fn ffx_upscaler_app_config_gates_jitter_queries() {
+        let prev = crate::config::app_config();
+        let mut ctx: usize = 0;
+        let mut create_desc = [0u64; 6];
+        create_desc[0] = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+        unsafe {
+            assert_eq!(
+                ffxCreateContext(&mut ctx, create_desc.as_ptr() as *const FfxApiHeader, 0),
+                FFX_API_RETURN_OK
+            );
+
+            for mode in [
+                crate::config::UpscalerMode::Spatial,
+                crate::config::UpscalerMode::Off,
+            ] {
+                let mut cfg = prev.clone();
+                cfg.upscaler = mode;
+                crate::config::set_app_config(cfg);
+                assert_eq!(effective_upscaler_mode(), mode);
+                assert!(!temporal_upscale_enabled());
+
+                let mut phases: i32 = -1;
+                let mut q_phase = [0u64; 4];
+                q_phase[0] = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT;
+                q_phase[2] = (1920u64 << 32) | 1280u64;
+                q_phase[3] = &mut phases as *mut i32 as usize as u64;
+                assert_eq!(
+                    ffxQuery(&mut ctx, q_phase.as_mut_ptr() as *mut FfxApiHeader),
+                    FFX_API_RETURN_OK
+                );
+                assert_eq!(phases, 1, "mode {mode} must report phaseCount=1");
+
+                let mut jx: f32 = 1.0;
+                let mut jy: f32 = 1.0;
+                let mut q_jit = [0u64; 5];
+                q_jit[0] = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET;
+                q_jit[2] = (18u64 << 32) | 3u64;
+                q_jit[3] = &mut jx as *mut f32 as usize as u64;
+                q_jit[4] = &mut jy as *mut f32 as usize as u64;
+                assert_eq!(
+                    ffxQuery(&mut ctx, q_jit.as_mut_ptr() as *mut FfxApiHeader),
+                    FFX_API_RETURN_OK
+                );
+                assert_eq!((jx, jy), (0.0, 0.0), "mode {mode} must report zero jitter");
+            }
+
+            assert_eq!(ffxDestroyContext(&mut ctx, 0), FFX_API_RETURN_OK);
+        }
+        crate::config::set_app_config(prev);
     }
 }

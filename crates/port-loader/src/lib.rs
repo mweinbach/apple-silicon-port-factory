@@ -100,10 +100,16 @@ fn print_knobs_report(args: &Args) -> anyhow::Result<()> {
             );
         }
     }
-    let mk = manifest.as_ref().map(|m| &m.knobs);
-    let resolved = port_manifest::knobs::resolve_all(mk);
+    if let Some(mode) = args.upscaler {
+        apply_cli_upscaler_env(mode);
+    }
+    let resolved = port_manifest::knobs::resolve_all_for_manifest(manifest.as_ref())
+        .map_err(anyhow::Error::msg)?;
     if args.json {
-        let aot_hash = port_manifest::knobs::aot_key_hash_with(mk);
+        let eff_knobs = manifest
+            .as_ref()
+            .map(port_manifest::knobs::effective_manifest_knobs);
+        let aot_hash = port_manifest::knobs::aot_key_hash_with(eff_knobs.as_ref());
         print!(
             "{}",
             port_manifest::knobs::format_json(&resolved, manifest_path.as_deref(), aot_hash)
@@ -213,6 +219,7 @@ struct Args {
     frame_breakdown: Option<std::path::PathBuf>,
     frame_breakdown_range: Option<frame_breakdown::FrameRange>,
     fail_on_unimpl_op: Option<bool>,
+    upscaler: Option<port_manifest::UpscalerMode>,
     knobs: bool,
     game_args: Vec<String>,
     explicit_game_dir: bool,
@@ -221,7 +228,7 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: port-runner [--manifest FILE] [--game-dir DIR] [--exe NAME] [--pe PATH] [--drive-c DIR] [--mount WIN=HOST] [--knobs [--json]] [--prewarm-aot] [--prewarm-shaders] [--aot-max-funcs N] [--aot-dir DIR] [--trace] [--no-run] [--json] [--report-json PATH] [--timeout-secs SECS] [--max-frames N] [--ops-report] [--list-exports] [--call-export SYM] [--no-builtin-overrides] [--no-game-hooks] [--no-avx] [--fail-on-unimpl-op | --no-fail-on-unimpl-op] [--audio-harness] [--diff-test] [-- ARGS...]\n\
+        "usage: port-runner [--manifest FILE] [--game-dir DIR] [--exe NAME] [--pe PATH] [--drive-c DIR] [--mount WIN=HOST] [--upscaler MODE] [--knobs [--json]] [--prewarm-aot] [--prewarm-shaders] [--aot-max-funcs N] [--aot-dir DIR] [--trace] [--no-run] [--json] [--report-json PATH] [--timeout-secs SECS] [--max-frames N] [--ops-report] [--list-exports] [--call-export SYM] [--no-builtin-overrides] [--no-game-hooks] [--no-avx] [--fail-on-unimpl-op | --no-fail-on-unimpl-op] [--audio-harness] [--diff-test] [-- ARGS...]\n\
          \n\
            --manifest FILE         declarative game.toml manifest (default: auto-discover ../Resources/game.toml or $PORT_MANIFEST)\n\
            --game-dir DIR          game/library directory (default: bundled ../Resources/Game, $PORT_GAME_DIR / $AW2_GAME_DIR, or current dir)\n\
@@ -229,6 +236,7 @@ fn usage() -> ! {
            --pe PATH               direct path to any Windows x86-64 .exe or .dll file\n\
            --drive-c DIR           custom Windows C:\\ prefix directory (default: $TRANSLATOR_HOME / $AW2_DRIVE_C)\n\
            --mount WIN=HOST        mount a Windows drive or folder to a host directory (repeatable, or $PORT_MOUNTS / $AW2_MOUNTS)\n\
+           --upscaler MODE         MetalFX upscaler mode: temporal (default), spatial (no temporal AA), or off (bilinear / 1:1 blit; $PORT_UPSCALER)\n\
            --knobs                 list all registered runtime knobs with effective values and provenance, then exit\n\
            --prewarm-aot           offline-precompile relocatable ARM64 .aot block caches for all mapped PEs and exit\n\
            --prewarm-shaders       precompile recorded Tier-1 shaders & Metal 4 PSOs for this GPU/OS build and exit\n\
@@ -339,6 +347,7 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
         frame_breakdown: None,
         frame_breakdown_range: None,
         fail_on_unimpl_op: None,
+        upscaler: None,
         knobs: false,
         game_args: Vec::new(),
         explicit_game_dir: false,
@@ -475,6 +484,15 @@ fn try_parse_args_from<I: IntoIterator<Item = String>>(iter: I) -> anyhow::Resul
             "--diff-test" => a.diff_test = true,
             "--fail-on-unimpl-op" => a.fail_on_unimpl_op = Some(true),
             "--no-fail-on-unimpl-op" => a.fail_on_unimpl_op = Some(false),
+            "--upscaler" => {
+                let raw = next_val(&mut it, "--upscaler")?;
+                let mode = port_manifest::UpscalerMode::parse(&raw).ok_or_else(|| {
+                    usage_err(format!(
+                        "invalid --upscaler value {raw:?} (expected temporal, spatial, or off)"
+                    ))
+                })?;
+                a.upscaler = Some(mode);
+            }
             "--knobs" => a.knobs = true,
             "--" => {
                 a.game_args.extend(it.by_ref());
@@ -1374,6 +1392,16 @@ fn strip_child_process_aot_env() {
     std::env::set_var("AW2_DLL_AOT", "0");
 }
 
+fn apply_cli_upscaler_env(mode: port_manifest::UpscalerMode) {
+    let mfx = if mode.metalfx_enabled() { "1" } else { "0" };
+    let tmfx = if mode.temporal_enabled() { "1" } else { "0" };
+    std::env::set_var("PORT_UPSCALER", mode.as_str());
+    std::env::set_var("PORT_METALFX", mfx);
+    std::env::set_var("AW2_METALFX", mfx);
+    std::env::set_var("PORT_METALFX_TEMPORAL", tmfx);
+    std::env::set_var("AW2_METALFX_TEMPORAL", tmfx);
+}
+
 fn force_emit_static_o_env() {
     // Static signed __TEXT cannot self-patch runtime literal slots or LSE2 traps:
     // emit position-independent blocks with zero literal relocations and inline unaligned TSO.
@@ -1467,6 +1495,9 @@ fn apply_startup_manifest_knobs(
     if let Some(ref drive_c) = args.drive_c_dir {
         std::env::set_var("TRANSLATOR_HOME", drive_c);
         std::env::set_var("AW2_DRIVE_C", drive_c);
+    }
+    if let Some(mode) = args.upscaler {
+        apply_cli_upscaler_env(mode);
     }
     port_manifest::knobs::apply_manifest_and_aliases(manifest)
         .map_err(anyhow::Error::msg)?;
@@ -2038,11 +2069,17 @@ fn run_with_args(mut args: Args, embedded_host: bool) -> anyhow::Result<()> {
         .and_then(|m| m.v8_jitless)
         .or_else(|| plugin_defaults.map(|d| d.v8_jitless))
         .unwrap_or(false);
+    let upscaler = port_manifest::knobs::resolve_upscaler_mode(args.upscaler, manifest.as_ref())
+        .map_err(usage_err)?;
+    if upscaler != port_manifest::UpscalerMode::Temporal {
+        log::info!("port-runner: upscaler mode = {upscaler}");
+    }
     w::config::set_app_config(w::config::AppConfig {
         app_name: display_name,
         computer_name,
         log_dir_name,
         legacy_remedy_migration,
+        upscaler,
     });
     let env_override: Option<String> = if args.no_builtin_overrides {
         Some("0".to_string())
@@ -2798,6 +2835,65 @@ mod tests {
         );
         assert!(try_parse_args_from(["--max-frames", "0"].into_iter().map(String::from)).is_err());
         assert!(try_parse_args_from(["--max-frames", "abc"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn parse_upscaler_cli_flag_and_startup_precedence() {
+        let _guard = EnvRestore::capture(&[
+            "PORT_UPSCALER",
+            "PORT_METALFX",
+            "AW2_METALFX",
+            "PORT_METALFX_TEMPORAL",
+            "AW2_METALFX_TEMPORAL",
+        ]);
+        for k in [
+            "PORT_UPSCALER",
+            "PORT_METALFX",
+            "AW2_METALFX",
+            "PORT_METALFX_TEMPORAL",
+            "AW2_METALFX_TEMPORAL",
+        ] {
+            std::env::remove_var(k);
+        }
+
+        assert_eq!(parse_args_from(std::iter::empty::<String>()).upscaler, None);
+        assert_eq!(
+            try_parse_args_from(["--upscaler", "temporal"].into_iter().map(String::from))
+                .unwrap()
+                .upscaler,
+            Some(port_manifest::UpscalerMode::Temporal)
+        );
+        assert_eq!(
+            try_parse_args_from(["--upscaler", "SPATIAL"].into_iter().map(String::from))
+                .unwrap()
+                .upscaler,
+            Some(port_manifest::UpscalerMode::Spatial)
+        );
+        assert_eq!(
+            try_parse_args_from(["--upscaler", "off"].into_iter().map(String::from))
+                .unwrap()
+                .upscaler,
+            Some(port_manifest::UpscalerMode::Off)
+        );
+        assert!(try_parse_args_from(["--upscaler", "bogus"].into_iter().map(String::from)).is_err());
+        assert!(try_parse_args_from(["--upscaler"].into_iter().map(String::from)).is_err());
+
+        // CLI --upscaler beats manifest [runtime] upscaler and process env.
+        std::env::set_var("PORT_METALFX", "0");
+        let manifest = port_manifest::GameManifest::parse("[runtime]\nupscaler = \"off\"\n");
+        let mut args = try_parse_args_from(
+            ["--upscaler", "spatial"].into_iter().map(String::from),
+        )
+        .unwrap();
+        let _ = apply_startup_manifest_knobs(&mut args, Some(&manifest), None, false)
+            .expect("apply_startup_manifest_knobs");
+        assert_eq!(std::env::var("PORT_UPSCALER").as_deref(), Ok("spatial"));
+        assert_eq!(std::env::var("PORT_METALFX").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("PORT_METALFX_TEMPORAL").as_deref(), Ok("0"));
+        assert_eq!(
+            port_manifest::knobs::resolve_upscaler_mode(args.upscaler, Some(&manifest)).unwrap(),
+            port_manifest::UpscalerMode::Spatial
+        );
     }
 
     struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);

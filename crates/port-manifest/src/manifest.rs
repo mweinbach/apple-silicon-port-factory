@@ -52,6 +52,71 @@ pub struct CpuManifestConfig {
     pub max_cores: Option<u32>,
 }
 
+/// MetalFX upscaler execution mode (`[runtime] upscaler`, `--upscaler`, `PORT_UPSCALER`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum UpscalerMode {
+    /// Default: MetalFX temporal upscaling (`MTL4FXTemporalScaler`) when depth + motion
+    /// vectors are supplied, falling back to spatial MetalFX or bilinear compute otherwise.
+    #[default]
+    Temporal,
+    /// Disable temporal MetalFX; use `MTL4FXSpatialScaler` when scaling up (`render < output`)
+    /// and a 1:1 hardware blit copy (or format-converting compute copy) at native resolution.
+    Spatial,
+    /// Disable MetalFX completely (neither temporal nor spatial); use a 1:1 hardware blit copy
+    /// for matching formats or the bilinear compute shader (`port_upscale_2d_f`).
+    Off,
+}
+
+impl UpscalerMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "temporal" => Some(Self::Temporal),
+            "spatial" => Some(Self::Spatial),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Temporal => "temporal",
+            Self::Spatial => "spatial",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn to_toml_value(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// True when MetalFX spatial scaling (`PORT_METALFX`) is permitted.
+    pub const fn metalfx_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// True when MetalFX temporal scaling (`PORT_METALFX_TEMPORAL`) is permitted.
+    pub const fn temporal_enabled(self) -> bool {
+        matches!(self, Self::Temporal)
+    }
+
+    /// Derive a mode from legacy `(PORT_METALFX, PORT_METALFX_TEMPORAL)` boolean flags.
+    pub const fn from_legacy_flags(metalfx: bool, temporal: bool) -> Self {
+        if !metalfx {
+            Self::Off
+        } else if !temporal {
+            Self::Spatial
+        } else {
+            Self::Temporal
+        }
+    }
+}
+
+impl std::fmt::Display for UpscalerMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Optional `[storage]` optimization settings in `game.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StorageManifestConfig {
@@ -328,6 +393,7 @@ pub struct GameManifest {
     pub preferred_base_retry: Option<bool>,
     pub v8_jitless: Option<bool>,
     pub legacy_remedy_migration: Option<bool>,
+    pub upscaler: Option<UpscalerMode>,
     pub args: Option<String>,
     /// Optional relative paths (within the package/game dir) to bundled plugin PEs
     /// (`.dll`, `.pyd`, `.node`, `.ocx`) to include during offline AOT prewarming.
@@ -696,6 +762,11 @@ impl GameManifest {
             "legacy_remedy_migration" | "runtime.legacy_remedy_migration" => {
                 self.legacy_remedy_migration = parse_bool(&val)
             }
+            "upscaler" | "runtime.upscaler" => {
+                if let Some(mode) = UpscalerMode::parse(&val) {
+                    self.upscaler = Some(mode);
+                }
+            }
             "args" | "runtime.args" | "game_args" | "runtime.game_args" => self.args = Some(val),
             "cpu.mode" => {
                 if let Some(mode) = CpuMode::parse(&val) {
@@ -762,6 +833,7 @@ impl GameManifest {
         let has_runtime = self.preferred_base_retry.is_some()
             || self.v8_jitless.is_some()
             || self.legacy_remedy_migration.is_some()
+            || self.upscaler.is_some()
             || self.builtin_overrides.is_some()
             || self.aot_dylibs.is_some()
             || self.aot_dir.is_some()
@@ -777,6 +849,7 @@ impl GameManifest {
                 "legacy_remedy_migration",
                 self.legacy_remedy_migration,
             );
+            push_opt_str(&mut out, "upscaler", self.upscaler.map(UpscalerMode::to_toml_value));
             push_opt_str(
                 &mut out,
                 "builtin_overrides",
@@ -1340,6 +1413,7 @@ keep_dlls = [
             preferred_base_retry: Some(true),
             v8_jitless: Some(false),
             legacy_remedy_migration: Some(false),
+            upscaler: Some(UpscalerMode::Spatial),
             args: Some("-lang \"en US\" -flag=1".into()),
             bundled_plugins: vec![
                 "plugins/ext.pyd".into(),
@@ -1522,5 +1596,42 @@ max_cores = 16
         let bad = GameManifest::parse("[cpu]\nmode = \"bogus\"\nmax_cores = 0\n");
         assert_eq!(bad.cpu.mode, None);
         assert_eq!(bad.cpu.max_cores, None);
+    }
+
+    #[test]
+    fn parses_runtime_upscaler_modes_and_roundtrips() {
+        for (raw, expected) in [
+            ("temporal", UpscalerMode::Temporal),
+            ("SPATIAL", UpscalerMode::Spatial),
+            ("off", UpscalerMode::Off),
+        ] {
+            let src = format!("[app]\nid = \"upscaler-test\"\n\n[runtime]\nupscaler = \"{raw}\"\n");
+            let m = GameManifest::parse(&src);
+            assert_eq!(m.upscaler, Some(expected));
+            let rt = GameManifest::parse(&m.to_toml());
+            assert_eq!(rt.upscaler, Some(expected));
+        }
+        assert_eq!(UpscalerMode::default(), UpscalerMode::Temporal);
+        assert_eq!(UpscalerMode::parse("invalid"), None);
+        assert_eq!(
+            GameManifest::parse("[runtime]\nupscaler = \"bogus\"\n").upscaler,
+            None
+        );
+        assert_eq!(
+            UpscalerMode::from_legacy_flags(true, true),
+            UpscalerMode::Temporal
+        );
+        assert_eq!(
+            UpscalerMode::from_legacy_flags(true, false),
+            UpscalerMode::Spatial
+        );
+        assert_eq!(
+            UpscalerMode::from_legacy_flags(false, true),
+            UpscalerMode::Off
+        );
+        assert_eq!(
+            UpscalerMode::from_legacy_flags(false, false),
+            UpscalerMode::Off
+        );
     }
 }

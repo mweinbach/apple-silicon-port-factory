@@ -11,7 +11,39 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::Message;
 use objc2_metal::*;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Parse `PORT_UPSCALER` into `(allow_spatial, allow_temporal)`.
+///
+/// Unset or `"temporal"` keeps default behavior `(true, true)` (deferring to
+/// `PORT_METALFX` / `PORT_METALFX_TEMPORAL`). `"spatial"` disables temporal
+/// MetalFX `(true, false)`, and `"off"` disables MetalFX completely `(false, false)`.
+pub(crate) fn parse_port_upscaler_env(raw: Option<&str>) -> (bool, bool) {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("off") => (false, false),
+        Some("spatial") => (true, false),
+        _ => (true, true),
+    }
+}
+
+#[inline]
+fn port_upscaler_env_allows() -> (bool, bool) {
+    static FLAGS: OnceLock<(bool, bool)> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let raw = std::env::var("PORT_UPSCALER").ok();
+        parse_port_upscaler_env(raw.as_deref())
+    })
+}
+
+#[inline]
+fn metalfx_spatial_allowed() -> bool {
+    port_upscaler_env_allows().0 && crate::metal::metalfx::is_enabled()
+}
+
+#[inline]
+fn metalfx_temporal_allowed() -> bool {
+    port_upscaler_env_allows().1 && crate::metal::metalfx::is_temporal_enabled()
+}
 
 pub(super) const UTIL_STAGES: MTLStages = PRE_RASTER
     .union(MTLStages::Fragment)
@@ -335,7 +367,7 @@ impl CommandList {
             return Ok(UpscaleBackend::TemporalMetalFx);
         }
 
-        if crate::metal::metalfx::is_temporal_enabled() {
+        if metalfx_temporal_allowed() {
             log::warn!(
                 target: "d3d",
                 "metalfx: temporal upscale unavailable for {}x{} (color={:?}, depth={:?}, motion={:?}) -> {}x{} ({:?}); falling back to spatial/bilinear",
@@ -645,7 +677,7 @@ impl CommandList {
         touch: &[usize],
         tight_stages: bool,
     ) -> Result<bool, String> {
-        if !self.open || !crate::metal::metalfx::is_temporal_enabled() {
+        if !self.open || !metalfx_temporal_allowed() {
             return Ok(false);
         }
         if x0 == 0
@@ -2026,7 +2058,7 @@ impl CommandList {
         touch: &[usize],
         tight_stages: bool,
     ) -> Result<bool, String> {
-        if !self.open || !crate::metal::metalfx::is_enabled() {
+        if !self.open || !metalfx_spatial_allowed() {
             return Ok(false);
         }
         if x0 == 0
@@ -2845,5 +2877,18 @@ mod tests {
         assert_eq!((tg_capped.width, tg_capped.height, tg_capped.depth), (16, 1, 1));
         let tg_2d_capped = dispatch_rays_threadgroup_size(1024, 1024, 1, 32, 32);
         assert!(tg_2d_capped.width * tg_2d_capped.height * tg_2d_capped.depth <= 32);
+    }
+
+    #[test]
+    fn parse_port_upscaler_env_maps_all_modes() {
+        assert_eq!(parse_port_upscaler_env(None), (true, true));
+        assert_eq!(parse_port_upscaler_env(Some("")), (true, true));
+        assert_eq!(parse_port_upscaler_env(Some("temporal")), (true, true));
+        assert_eq!(parse_port_upscaler_env(Some("  TEMPORAL ")), (true, true));
+        assert_eq!(parse_port_upscaler_env(Some("spatial")), (true, false));
+        assert_eq!(parse_port_upscaler_env(Some("Spatial")), (true, false));
+        assert_eq!(parse_port_upscaler_env(Some("off")), (false, false));
+        assert_eq!(parse_port_upscaler_env(Some("OFF")), (false, false));
+        assert_eq!(parse_port_upscaler_env(Some("unknown")), (true, true));
     }
 }

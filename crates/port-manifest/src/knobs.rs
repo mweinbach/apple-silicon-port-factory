@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::RwLock;
 
-use crate::manifest::GameManifest;
+use crate::manifest::{GameManifest, UpscalerMode};
 
 /// Value category for a registered runtime knob.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +247,294 @@ pub fn validate_manifest_knobs(manifest_knobs: &BTreeMap<String, String>) -> Vec
         .collect()
 }
 
+fn env_flag_enabled(raw: &str) -> bool {
+    !matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
+}
+
+fn manifest_has_key_ci(knobs: &BTreeMap<String, String>, names: &[&str]) -> bool {
+    knobs
+        .keys()
+        .any(|k| names.iter().any(|n| k.eq_ignore_ascii_case(n)))
+}
+
+fn find_manifest_key_ci<'a>(
+    knobs: &'a BTreeMap<String, String>,
+    names: &[&str],
+) -> Option<&'a str> {
+    for &name in names {
+        if let Some(v) = knobs.get(name) {
+            return Some(v.as_str());
+        }
+        for (k, v) in knobs {
+            if k.eq_ignore_ascii_case(name) {
+                return Some(v.as_str());
+            }
+        }
+    }
+    None
+}
+
+/// Pure upscaler-mode resolver (exposed for deterministic unit testing).
+///
+/// Precedence:
+/// `CLI --upscaler > env PORT_UPSCALER > env PORT_METALFX/PORT_METALFX_TEMPORAL (or AW2_* aliases)`
+/// `> game.toml [knobs] PORT_UPSCALER > game.toml [knobs] PORT_METALFX* > game.toml [runtime] upscaler > default (temporal)`.
+pub fn resolve_upscaler_mode_from_inputs(
+    cli: Option<UpscalerMode>,
+    env_upscaler: Option<&str>,
+    env_metalfx: Option<&str>,
+    env_metalfx_temporal: Option<&str>,
+    manifest: Option<&GameManifest>,
+) -> Result<UpscalerMode, String> {
+    if let Some(mode) = cli {
+        return Ok(mode);
+    }
+    if let Some(raw) = env_upscaler.map(str::trim).filter(|s| !s.is_empty()) {
+        return UpscalerMode::parse(raw).ok_or_else(|| {
+            format!("invalid PORT_UPSCALER value {raw:?} (expected temporal, spatial, or off)")
+        });
+    }
+    let env_mfx = env_metalfx.map(str::trim).filter(|s| !s.is_empty());
+    let env_tmfx = env_metalfx_temporal.map(str::trim).filter(|s| !s.is_empty());
+    if env_mfx.is_some() || env_tmfx.is_some() {
+        let mfx = env_mfx.is_none_or(env_flag_enabled);
+        let tmfx = env_tmfx.is_none_or(env_flag_enabled);
+        return Ok(UpscalerMode::from_legacy_flags(mfx, tmfx));
+    }
+    if let Some(m) = manifest {
+        if let Some(raw) = find_manifest_key_ci(&m.knobs, &["PORT_UPSCALER"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return UpscalerMode::parse(raw).ok_or_else(|| {
+                format!(
+                    "invalid game.toml [knobs] PORT_UPSCALER value {raw:?} (expected temporal, spatial, or off)"
+                )
+            });
+        }
+        let mk_mfx = find_manifest_key_ci(&m.knobs, &["PORT_METALFX", "AW2_METALFX"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mk_tmfx = find_manifest_key_ci(
+            &m.knobs,
+            &["PORT_METALFX_TEMPORAL", "AW2_METALFX_TEMPORAL"],
+        )
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+        if mk_mfx.is_some() || mk_tmfx.is_some() {
+            let mfx = mk_mfx.is_none_or(env_flag_enabled);
+            let tmfx = mk_tmfx.is_none_or(env_flag_enabled);
+            return Ok(UpscalerMode::from_legacy_flags(mfx, tmfx));
+        }
+        if let Some(mode) = m.upscaler {
+            return Ok(mode);
+        }
+    }
+    Ok(UpscalerMode::Temporal)
+}
+
+/// Resolve the effective [`UpscalerMode`] from an optional CLI flag, current process
+/// environment (`PORT_UPSCALER`, `PORT_METALFX`, `PORT_METALFX_TEMPORAL`, and `AW2_*` aliases),
+/// and optional `game.toml` manifest (`[knobs]` and `[runtime] upscaler`).
+pub fn resolve_upscaler_mode(
+    cli: Option<UpscalerMode>,
+    manifest: Option<&GameManifest>,
+) -> Result<UpscalerMode, String> {
+    let env_upscaler = read_env_nonempty("PORT_UPSCALER");
+    let env_metalfx = read_env_nonempty("PORT_METALFX").or_else(|| read_env_nonempty("AW2_METALFX"));
+    let env_metalfx_temporal = read_env_nonempty("PORT_METALFX_TEMPORAL")
+        .or_else(|| read_env_nonempty("AW2_METALFX_TEMPORAL"));
+    resolve_upscaler_mode_from_inputs(
+        cli,
+        env_upscaler.as_deref(),
+        env_metalfx.as_deref(),
+        env_metalfx_temporal.as_deref(),
+        manifest,
+    )
+}
+
+/// Merge `manifest.knobs` with structured manifest fields that map to canonical knobs
+/// (`[cpu] mode`, `[cpu] max_cores`, `[runtime] upscaler`) without overriding explicit `[knobs]`.
+pub fn effective_manifest_knobs(manifest: &GameManifest) -> BTreeMap<String, String> {
+    let mut merged = manifest.knobs.clone();
+    if let Some(mode) = manifest.cpu.mode {
+        let has_mode = merged
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("PORT_CPU_MODE"));
+        if !has_mode {
+            merged.insert("PORT_CPU_MODE".to_string(), mode.to_toml_value().to_string());
+        }
+    }
+    if let Some(max_cores) = manifest.cpu.max_cores {
+        let has_max = merged
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("PORT_CPU_MAX_CORES"));
+        if !has_max {
+            merged.insert("PORT_CPU_MAX_CORES".to_string(), max_cores.to_string());
+        }
+    }
+    if let Some(upscaler) = manifest.upscaler {
+        let has_upscaler_knob = manifest_has_key_ci(
+            &merged,
+            &[
+                "PORT_UPSCALER",
+                "PORT_METALFX",
+                "AW2_METALFX",
+                "PORT_METALFX_TEMPORAL",
+                "AW2_METALFX_TEMPORAL",
+            ],
+        );
+        if !has_upscaler_knob {
+            merged.insert(
+                "PORT_UPSCALER".to_string(),
+                upscaler.to_toml_value().to_string(),
+            );
+        }
+    }
+    merged
+}
+
+/// Resolve the effective [`UpscalerMode`], its winning [`KnobSource`], and whether it came
+/// from the unified `PORT_UPSCALER` knob (vs legacy `PORT_METALFX` / `PORT_METALFX_TEMPORAL`).
+fn resolve_upscaler_with_source(
+    manifest: Option<&GameManifest>,
+) -> Result<(UpscalerMode, KnobSource, bool), String> {
+    if let Some(raw) = read_env_nonempty("PORT_UPSCALER") {
+        let mode = UpscalerMode::parse(&raw).ok_or_else(|| {
+            format!("invalid PORT_UPSCALER value {raw:?} (expected temporal, spatial, or off)")
+        })?;
+        return Ok((mode, KnobSource::Env, true));
+    }
+
+    let env_mfx = read_env_nonempty("PORT_METALFX")
+        .map(|v| (v, KnobSource::Env))
+        .or_else(|| {
+            read_env_nonempty("AW2_METALFX").map(|v| (v, KnobSource::EnvAlias("AW2_METALFX")))
+        });
+    let env_tmfx = read_env_nonempty("PORT_METALFX_TEMPORAL")
+        .map(|v| (v, KnobSource::Env))
+        .or_else(|| {
+            read_env_nonempty("AW2_METALFX_TEMPORAL")
+                .map(|v| (v, KnobSource::EnvAlias("AW2_METALFX_TEMPORAL")))
+        });
+    if env_mfx.is_some() || env_tmfx.is_some() {
+        let mfx = env_mfx.as_ref().is_none_or(|(v, _)| env_flag_enabled(v));
+        let tmfx = env_tmfx.as_ref().is_none_or(|(v, _)| env_flag_enabled(v));
+        let mode = UpscalerMode::from_legacy_flags(mfx, tmfx);
+        let src = if !mfx {
+            env_mfx.as_ref().map(|(_, s)| s.clone()).unwrap()
+        } else if !tmfx {
+            env_tmfx.as_ref().map(|(_, s)| s.clone()).unwrap()
+        } else {
+            env_mfx
+                .as_ref()
+                .or(env_tmfx.as_ref())
+                .map(|(_, s)| s.clone())
+                .unwrap()
+        };
+        return Ok((mode, src, false));
+    }
+
+    if let Some(m) = manifest {
+        if let Some(raw) = find_manifest_key_ci(&m.knobs, &["PORT_UPSCALER"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mode = UpscalerMode::parse(raw).ok_or_else(|| {
+                format!(
+                    "invalid game.toml [knobs] PORT_UPSCALER value {raw:?} (expected temporal, spatial, or off)"
+                )
+            })?;
+            return Ok((mode, KnobSource::Manifest, true));
+        }
+        let mk_mfx = find_manifest_key_ci(&m.knobs, &["PORT_METALFX", "AW2_METALFX"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mk_tmfx = find_manifest_key_ci(
+            &m.knobs,
+            &["PORT_METALFX_TEMPORAL", "AW2_METALFX_TEMPORAL"],
+        )
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+        if mk_mfx.is_some() || mk_tmfx.is_some() {
+            let mfx = mk_mfx.is_none_or(env_flag_enabled);
+            let tmfx = mk_tmfx.is_none_or(env_flag_enabled);
+            return Ok((
+                UpscalerMode::from_legacy_flags(mfx, tmfx),
+                KnobSource::Manifest,
+                false,
+            ));
+        }
+        if let Some(mode) = m.upscaler {
+            return Ok((mode, KnobSource::Manifest, true));
+        }
+    }
+
+    Ok((UpscalerMode::Temporal, KnobSource::Default, false))
+}
+
+fn resolve_all_for_manifest_inner(
+    manifest: Option<&GameManifest>,
+) -> Result<(Vec<ResolvedKnob>, Option<BTreeMap<String, String>>, UpscalerMode, KnobSource, bool), String> {
+    if let Some(m) = manifest {
+        let unknown = validate_manifest_knobs(&m.knobs);
+        if !unknown.is_empty() {
+            return Err(format!(
+                "unknown knob(s) in game.toml [knobs]: {} (run `port-runner --knobs` to list registered knobs)",
+                unknown.join(", ")
+            ));
+        }
+    }
+
+    let (upscaler_mode, upscaler_source, unified_won) = resolve_upscaler_with_source(manifest)?;
+    let eff_knobs = manifest.map(effective_manifest_knobs);
+    let mut resolved = resolve_all(eff_knobs.as_ref());
+
+    if upscaler_source != KnobSource::Default {
+        let mfx_val = if upscaler_mode.metalfx_enabled() { "1" } else { "0" };
+        let tmfx_val = if upscaler_mode.temporal_enabled() { "1" } else { "0" };
+        for entry in &mut resolved {
+            match entry.spec.name {
+                "PORT_UPSCALER" => {
+                    entry.value = upscaler_mode.as_str().to_string();
+                    entry.source = upscaler_source.clone();
+                }
+                "PORT_METALFX" => {
+                    if unified_won || entry.value != mfx_val {
+                        entry.value = mfx_val.to_string();
+                        entry.source = upscaler_source.clone();
+                    }
+                }
+                "PORT_METALFX_TEMPORAL" => {
+                    if unified_won || !upscaler_mode.metalfx_enabled() || entry.value != tmfx_val {
+                        entry.value = tmfx_val.to_string();
+                        entry.source = upscaler_source.clone();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    Ok((resolved, eff_knobs, upscaler_mode, upscaler_source, unified_won))
+}
+
+/// Resolve all registered knobs against the current process environment and optional
+/// `game.toml` manifest (validating `[knobs]`, merging structured `[cpu]` / `[runtime] upscaler`
+/// fields, and reconciling `PORT_UPSCALER` with `PORT_METALFX` / `PORT_METALFX_TEMPORAL`).
+///
+/// Used by both startup (`apply_manifest_and_aliases`) and `--knobs` reporting so reported
+/// effective values always match what startup applies without mutating process `std::env`.
+pub fn resolve_all_for_manifest(
+    manifest: Option<&GameManifest>,
+) -> Result<Vec<ResolvedKnob>, String> {
+    let (resolved, _, _, _, _) = resolve_all_for_manifest_inner(manifest)?;
+    Ok(resolved)
+}
+
 /// Apply `[knobs]` from `manifest` (if present) and synchronize canonical `PORT_*` names
 /// with their legacy `AW2_*` aliases before the runtime starts.
 ///
@@ -260,46 +548,22 @@ pub fn validate_manifest_knobs(manifest_knobs: &BTreeMap<String, String>) -> Vec
 pub fn apply_manifest_and_aliases(
     manifest: Option<&GameManifest>,
 ) -> Result<Vec<ResolvedKnob>, String> {
-    let effective_manifest_knobs: Option<BTreeMap<String, String>> = manifest.map(|m| {
-        let mut merged = m.knobs.clone();
-        if let Some(mode) = m.cpu.mode {
-            let has_mode = merged
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("PORT_CPU_MODE"));
-            if !has_mode {
-                merged.insert("PORT_CPU_MODE".to_string(), mode.to_toml_value().to_string());
-            }
-        }
-        if let Some(max_cores) = m.cpu.max_cores {
-            let has_max = merged
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("PORT_CPU_MAX_CORES"));
-            if !has_max {
-                merged.insert("PORT_CPU_MAX_CORES".to_string(), max_cores.to_string());
-            }
-        }
-        merged
-    });
-    if let Some(m) = manifest {
-        let unknown = validate_manifest_knobs(&m.knobs);
-        if !unknown.is_empty() {
-            return Err(format!(
-                "unknown knob(s) in game.toml [knobs]: {} (run `port-runner --knobs` to list registered knobs)",
-                unknown.join(", ")
-            ));
-        }
-    }
-
-    let manifest_knobs = effective_manifest_knobs.as_ref();
-    let resolved = resolve_all(manifest_knobs);
+    let (resolved, eff_knobs, upscaler_mode, upscaler_source, unified_won) =
+        resolve_all_for_manifest_inner(manifest)?;
 
     if let Ok(mut guard) = ACTIVE_MANIFEST_KNOBS.write() {
-        *guard = manifest_knobs.cloned();
+        *guard = eff_knobs;
     }
 
     for entry in &resolved {
+        // When only legacy `PORT_METALFX*` selected the mode, avoid synthesizing an unrelated
+        // `PORT_UPSCALER` env var (downstream MetalFX readers already honor `PORT_METALFX*`).
+        if entry.spec.name == "PORT_UPSCALER" && !unified_won {
+            continue;
+        }
         match entry.source {
             KnobSource::Env => {
+                std::env::set_var(entry.spec.name, &entry.value);
                 for &alias in entry.spec.aliases {
                     std::env::set_var(alias, &entry.value);
                 }
@@ -320,6 +584,16 @@ pub fn apply_manifest_and_aliases(
             }
             KnobSource::Default => {}
         }
+    }
+
+    if unified_won && upscaler_source != KnobSource::Default {
+        let mfx = if upscaler_mode.metalfx_enabled() { "1" } else { "0" };
+        let tmfx = if upscaler_mode.temporal_enabled() { "1" } else { "0" };
+        std::env::set_var("PORT_UPSCALER", upscaler_mode.as_str());
+        std::env::set_var("PORT_METALFX", mfx);
+        std::env::set_var("AW2_METALFX", mfx);
+        std::env::set_var("PORT_METALFX_TEMPORAL", tmfx);
+        std::env::set_var("AW2_METALFX_TEMPORAL", tmfx);
     }
 
     Ok(resolved)
@@ -3353,7 +3627,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Enable Metal 4 MetalFX spatial upscaling (0 falls back to bilinear).",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["d3d12-metal", "port-loader"],
     },
     KnobSpec {
         name: "PORT_METALFX_TEMPORAL",
@@ -3362,7 +3636,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "1",
         description: "Enable Metal 4 MetalFX temporal upscaling.",
         affects_aot_key: false,
-        crates: &["d3d12-metal"],
+        crates: &["d3d12-metal", "port-loader"],
     },
     KnobSpec {
         name: "PORT_MID_QB_STAGESYNC",
@@ -4283,6 +4557,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["d3d12-metal"],
     },
     KnobSpec {
+        name: "PORT_UPSCALER",
+        aliases: &[],
+        kind: KnobType::Enum(&["temporal", "spatial", "off"]),
+        default: "temporal",
+        description: "MetalFX upscaler mode: temporal (default, MTL4FXTemporalScaler), spatial (MTL4FXSpatialScaler / 1:1 blit copy, no temporal AA), or off (bilinear compute / 1:1 blit copy, MetalFX disabled).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal", "port-loader", "win32-rt"],
+    },
+    KnobSpec {
         name: "PORT_V8_JITLESS",
         aliases: &["AW2_V8_JITLESS"],
         kind: KnobType::Bool,
@@ -4846,11 +5129,17 @@ mod tests {
     fn apply_manifest_and_aliases_mirrors_and_validates() {
         let prev_p = std::env::var_os("PORT_METALFX");
         let prev_a = std::env::var_os("AW2_METALFX");
+        let prev_tp = std::env::var_os("PORT_METALFX_TEMPORAL");
+        let prev_ta = std::env::var_os("AW2_METALFX_TEMPORAL");
+        let prev_up = std::env::var_os("PORT_UPSCALER");
         let prev_ras_p = std::env::var_os("PORT_JIT_RAS");
         let prev_ras_a = std::env::var_os("AW2_JIT_RAS");
 
         std::env::remove_var("PORT_METALFX");
         std::env::remove_var("AW2_METALFX");
+        std::env::remove_var("PORT_METALFX_TEMPORAL");
+        std::env::remove_var("AW2_METALFX_TEMPORAL");
+        std::env::remove_var("PORT_UPSCALER");
         std::env::set_var("PORT_JIT_RAS", "0");
         std::env::remove_var("AW2_JIT_RAS");
 
@@ -4863,6 +5152,8 @@ mod tests {
         // Manifest value normalized to "0" and mirrored to both canonical and alias.
         assert_eq!(std::env::var("PORT_METALFX").as_deref(), Ok("0"));
         assert_eq!(std::env::var("AW2_METALFX").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("PORT_METALFX_TEMPORAL").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("AW2_METALFX_TEMPORAL").as_deref(), Ok("0"));
         // Env value beat manifest ("0" vs "1") and mirrored to legacy alias.
         assert_eq!(std::env::var("PORT_JIT_RAS").as_deref(), Ok("0"));
         assert_eq!(std::env::var("AW2_JIT_RAS").as_deref(), Ok("0"));
@@ -4885,6 +5176,9 @@ mod tests {
         for (k, prev) in [
             ("PORT_METALFX", prev_p),
             ("AW2_METALFX", prev_a),
+            ("PORT_METALFX_TEMPORAL", prev_tp),
+            ("AW2_METALFX_TEMPORAL", prev_ta),
+            ("PORT_UPSCALER", prev_up),
             ("PORT_JIT_RAS", prev_ras_p),
             ("AW2_JIT_RAS", prev_ras_a),
         ] {
@@ -5043,6 +5337,260 @@ mod tests {
         match prev {
             Some(v) => std::env::set_var("PORT_JIT_VOLATILE_META", v),
             None => std::env::remove_var("PORT_JIT_VOLATILE_META"),
+        }
+    }
+
+    #[test]
+    fn upscaler_mode_resolution_precedence_and_legacy_compat() {
+        let m_runtime_off = GameManifest::parse("[runtime]\nupscaler = \"off\"\n");
+        let m_knobs_spatial = GameManifest::parse(
+            "[runtime]\nupscaler = \"off\"\n[knobs]\nPORT_UPSCALER = \"spatial\"\n",
+        );
+        let m_knobs_legacy = GameManifest::parse(
+            "[runtime]\nupscaler = \"temporal\"\n[knobs]\nPORT_METALFX_TEMPORAL = false\n",
+        );
+
+        // Default stays temporal.
+        assert_eq!(
+            resolve_upscaler_mode_from_inputs(None, None, None, None, None).unwrap(),
+            UpscalerMode::Temporal
+        );
+        // [runtime] upscaler applies when unset in env / [knobs].
+        assert_eq!(
+            resolve_upscaler_mode_from_inputs(None, None, None, None, Some(&m_runtime_off))
+                .unwrap(),
+            UpscalerMode::Off
+        );
+        // [knobs] PORT_UPSCALER and legacy PORT_METALFX* override [runtime] upscaler.
+        assert_eq!(
+            resolve_upscaler_mode_from_inputs(None, None, None, None, Some(&m_knobs_spatial))
+                .unwrap(),
+            UpscalerMode::Spatial
+        );
+        assert_eq!(
+            resolve_upscaler_mode_from_inputs(None, None, None, None, Some(&m_knobs_legacy))
+                .unwrap(),
+            UpscalerMode::Spatial
+        );
+        // Legacy process env PORT_METALFX / PORT_METALFX_TEMPORAL override manifest.
+        assert_eq!(
+            resolve_upscaler_mode_from_inputs(None, None, Some("0"), None, Some(&m_knobs_spatial))
+                .unwrap(),
+            UpscalerMode::Off
+        );
+        assert_eq!(
+            resolve_upscaler_mode_from_inputs(None, None, Some("1"), Some("0"), Some(&m_runtime_off))
+                .unwrap(),
+            UpscalerMode::Spatial
+        );
+        assert_eq!(
+            resolve_upscaler_mode_from_inputs(None, None, Some("1"), Some("1"), Some(&m_runtime_off))
+                .unwrap(),
+            UpscalerMode::Temporal
+        );
+        // Process env PORT_UPSCALER overrides legacy env and manifest.
+        assert_eq!(
+            resolve_upscaler_mode_from_inputs(
+                None,
+                Some("spatial"),
+                Some("0"),
+                Some("0"),
+                Some(&m_runtime_off)
+            )
+            .unwrap(),
+            UpscalerMode::Spatial
+        );
+        // CLI --upscaler overrides everything.
+        assert_eq!(
+            resolve_upscaler_mode_from_inputs(
+                Some(UpscalerMode::Temporal),
+                Some("off"),
+                Some("0"),
+                Some("0"),
+                Some(&m_runtime_off)
+            )
+            .unwrap(),
+            UpscalerMode::Temporal
+        );
+        // Invalid PORT_UPSCALER fails loudly.
+        assert!(
+            resolve_upscaler_mode_from_inputs(None, Some("bogus"), None, None, None).is_err()
+        );
+    }
+
+    #[test]
+    fn apply_manifest_propagates_upscaler_with_env_precedence() {
+        let keys = [
+            "PORT_UPSCALER",
+            "PORT_METALFX",
+            "AW2_METALFX",
+            "PORT_METALFX_TEMPORAL",
+            "AW2_METALFX_TEMPORAL",
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+        let clear = || {
+            for k in keys {
+                std::env::remove_var(k);
+            }
+        };
+
+        // 1. [runtime] upscaler = "spatial" sets PORT_UPSCALER=spatial, PORT_METALFX=1, PORT_METALFX_TEMPORAL=0.
+        clear();
+        let m_spatial = GameManifest::parse("[runtime]\nupscaler = \"spatial\"\n");
+        let resolved = apply_manifest_and_aliases(Some(&m_spatial)).expect("apply spatial");
+        assert_eq!(std::env::var("PORT_UPSCALER").as_deref(), Ok("spatial"));
+        assert_eq!(std::env::var("PORT_METALFX").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("PORT_METALFX_TEMPORAL").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("AW2_METALFX_TEMPORAL").as_deref(), Ok("0"));
+        let r = resolved.iter().find(|r| r.spec.name == "PORT_UPSCALER").unwrap();
+        assert_eq!(r.source, KnobSource::Manifest);
+        assert_eq!(r.value, "spatial");
+
+        // 2. [runtime] upscaler = "off" disables both MetalFX knobs.
+        clear();
+        let m_off = GameManifest::parse("[runtime]\nupscaler = \"off\"\n");
+        let _ = apply_manifest_and_aliases(Some(&m_off)).expect("apply off");
+        assert_eq!(std::env::var("PORT_UPSCALER").as_deref(), Ok("off"));
+        assert_eq!(std::env::var("PORT_METALFX").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("AW2_METALFX").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("PORT_METALFX_TEMPORAL").as_deref(), Ok("0"));
+
+        // 3. Process-env legacy PORT_METALFX=0 is NOT clobbered by manifest [runtime] upscaler = "temporal".
+        clear();
+        std::env::set_var("PORT_METALFX", "0");
+        let m_temporal = GameManifest::parse("[runtime]\nupscaler = \"temporal\"\n");
+        let _ = apply_manifest_and_aliases(Some(&m_temporal)).expect("env beats manifest");
+        assert_eq!(std::env::var("PORT_METALFX").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("AW2_METALFX").as_deref(), Ok("0"));
+        assert!(std::env::var_os("PORT_UPSCALER").is_none());
+
+        // 4. Default manifest leaves all upscaler env vars untouched.
+        clear();
+        let m_default = GameManifest::default();
+        let _ = apply_manifest_and_aliases(Some(&m_default)).expect("default");
+        for k in keys {
+            assert!(std::env::var_os(k).is_none(), "{k} should remain unset by default");
+        }
+
+        if let Ok(mut g) = ACTIVE_MANIFEST_KNOBS.write() {
+            *g = None;
+        }
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_all_for_manifest_reconciles_upscaler_and_legacy_knobs() {
+        let keys = [
+            "PORT_UPSCALER",
+            "PORT_METALFX",
+            "AW2_METALFX",
+            "PORT_METALFX_TEMPORAL",
+            "AW2_METALFX_TEMPORAL",
+        ];
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> =
+            keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+        let clear = || {
+            for k in keys {
+                std::env::remove_var(k);
+            }
+        };
+        let get = |resolved: &[ResolvedKnob], name: &str| -> (String, KnobSource) {
+            let e = resolved.iter().find(|r| r.spec.name == name).unwrap();
+            (e.value.clone(), e.source.clone())
+        };
+
+        // 1. Default: all three report default temporal/enabled.
+        clear();
+        let r = resolve_all_for_manifest(None).unwrap();
+        assert_eq!(get(&r, "PORT_UPSCALER"), ("temporal".into(), KnobSource::Default));
+        assert_eq!(get(&r, "PORT_METALFX"), ("1".into(), KnobSource::Default));
+        assert_eq!(get(&r, "PORT_METALFX_TEMPORAL"), ("1".into(), KnobSource::Default));
+
+        // 2. PORT_UPSCALER=off reconciles PORT_METALFX=0 and PORT_METALFX_TEMPORAL=0 without mutating env.
+        clear();
+        std::env::set_var("PORT_UPSCALER", "off");
+        let r = resolve_all_for_manifest(None).unwrap();
+        assert_eq!(get(&r, "PORT_UPSCALER"), ("off".into(), KnobSource::Env));
+        assert_eq!(get(&r, "PORT_METALFX"), ("0".into(), KnobSource::Env));
+        assert_eq!(get(&r, "PORT_METALFX_TEMPORAL"), ("0".into(), KnobSource::Env));
+        assert!(std::env::var_os("PORT_METALFX").is_none());
+        assert!(std::env::var_os("PORT_METALFX_TEMPORAL").is_none());
+
+        // 3. PORT_UPSCALER=spatial overrides legacy PORT_METALFX=0 in env.
+        clear();
+        std::env::set_var("PORT_UPSCALER", "spatial");
+        std::env::set_var("PORT_METALFX", "0");
+        let r = resolve_all_for_manifest(None).unwrap();
+        assert_eq!(get(&r, "PORT_UPSCALER"), ("spatial".into(), KnobSource::Env));
+        assert_eq!(get(&r, "PORT_METALFX"), ("1".into(), KnobSource::Env));
+        assert_eq!(get(&r, "PORT_METALFX_TEMPORAL"), ("0".into(), KnobSource::Env));
+
+        // 4. Manifest [runtime] upscaler = "off" reconciles all three as Manifest.
+        clear();
+        let m_off = GameManifest::parse("[runtime]\nupscaler = \"off\"\n");
+        let r = resolve_all_for_manifest(Some(&m_off)).unwrap();
+        assert_eq!(get(&r, "PORT_UPSCALER"), ("off".into(), KnobSource::Manifest));
+        assert_eq!(get(&r, "PORT_METALFX"), ("0".into(), KnobSource::Manifest));
+        assert_eq!(get(&r, "PORT_METALFX_TEMPORAL"), ("0".into(), KnobSource::Manifest));
+
+        // 5. Manifest [runtime] upscaler = "spatial" reconciles PORT_METALFX=1 and PORT_METALFX_TEMPORAL=0.
+        clear();
+        let m_spatial = GameManifest::parse("[runtime]\nupscaler = \"spatial\"\n");
+        let r = resolve_all_for_manifest(Some(&m_spatial)).unwrap();
+        assert_eq!(get(&r, "PORT_UPSCALER"), ("spatial".into(), KnobSource::Manifest));
+        assert_eq!(get(&r, "PORT_METALFX"), ("1".into(), KnobSource::Manifest));
+        assert_eq!(get(&r, "PORT_METALFX_TEMPORAL"), ("0".into(), KnobSource::Manifest));
+
+        // 6. Legacy PORT_METALFX=0 overrides manifest [runtime] upscaler = "temporal" and reconciles PORT_UPSCALER=off.
+        clear();
+        std::env::set_var("PORT_METALFX", "0");
+        let m_temporal = GameManifest::parse("[runtime]\nupscaler = \"temporal\"\n");
+        let r = resolve_all_for_manifest(Some(&m_temporal)).unwrap();
+        assert_eq!(get(&r, "PORT_UPSCALER"), ("off".into(), KnobSource::Env));
+        assert_eq!(get(&r, "PORT_METALFX"), ("0".into(), KnobSource::Env));
+        assert_eq!(get(&r, "PORT_METALFX_TEMPORAL"), ("0".into(), KnobSource::Env));
+
+        // 7. Legacy AW2_METALFX=0 alias reconciles PORT_UPSCALER=off with EnvAlias source.
+        clear();
+        std::env::set_var("AW2_METALFX", "0");
+        let r = resolve_all_for_manifest(None).unwrap();
+        assert_eq!(
+            get(&r, "PORT_UPSCALER"),
+            ("off".into(), KnobSource::EnvAlias("AW2_METALFX"))
+        );
+        assert_eq!(
+            get(&r, "PORT_METALFX"),
+            ("0".into(), KnobSource::EnvAlias("AW2_METALFX"))
+        );
+        assert_eq!(
+            get(&r, "PORT_METALFX_TEMPORAL"),
+            ("0".into(), KnobSource::EnvAlias("AW2_METALFX"))
+        );
+
+        // 8. Legacy PORT_METALFX_TEMPORAL=0 reconciles PORT_UPSCALER=spatial.
+        clear();
+        std::env::set_var("PORT_METALFX_TEMPORAL", "0");
+        let r = resolve_all_for_manifest(None).unwrap();
+        assert_eq!(get(&r, "PORT_UPSCALER"), ("spatial".into(), KnobSource::Env));
+        assert_eq!(get(&r, "PORT_METALFX"), ("1".into(), KnobSource::Default));
+        assert_eq!(get(&r, "PORT_METALFX_TEMPORAL"), ("0".into(), KnobSource::Env));
+
+        // 9. Invalid PORT_UPSCALER fails loudly.
+        clear();
+        std::env::set_var("PORT_UPSCALER", "bogus");
+        assert!(resolve_all_for_manifest(None).is_err());
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
         }
     }
 }

@@ -6,6 +6,8 @@
 
 use std::sync::RwLock;
 
+pub use port_manifest::UpscalerMode;
+
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     /// Human-readable application name used for macOS menus (`Hide/Quit <name>`) and
@@ -18,6 +20,8 @@ pub struct AppConfig {
     /// When `true`, copies legacy `~/Library/Application Support/AW2Port/drive_c/.../Remedy`
     /// save data into `~/Translator` on first run. Off by default for generic games.
     pub legacy_remedy_migration: bool,
+    /// Effective MetalFX upscaler mode (`temporal` default, `spatial`, or `off`).
+    pub upscaler: UpscalerMode,
 }
 
 impl Default for AppConfig {
@@ -27,6 +31,7 @@ impl Default for AppConfig {
             computer_name: "WIN64PORT".to_string(),
             log_dir_name: "Translator".to_string(),
             legacy_remedy_migration: false,
+            upscaler: UpscalerMode::Temporal,
         }
     }
 }
