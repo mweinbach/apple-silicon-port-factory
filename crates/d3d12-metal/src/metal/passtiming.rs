@@ -2755,7 +2755,7 @@ mod tests {
     #[test]
     fn pipeline_identities_are_only_retained_while_profiling() {
         // Both switches are process-wide and enabling them is permanent.
-        const CHILD: &str = "PORT_TEST_CONTRIBUTOR_REGISTRY";
+        const CHILD: &str = "D3D12_METAL_TEST_CONTRIBUTOR_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let status = std::process::Command::new(std::env::current_exe().unwrap())
                 .arg("--exact")
