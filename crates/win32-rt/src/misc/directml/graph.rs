@@ -66,7 +66,7 @@ impl BufferCopier {
         self.cl.copy_buffer(&rb, 0, src, offset, len as u64).ok()?;
         self.cl.barrier();
         self.cl.close().ok()?;
-        let v = self.queue.submit(&[&self.cl.cb]);
+        let v = self.queue.submit_immediate_list(&mut self.cl);
         self.queue.timeline.wait_cpu(v, u64::MAX);
         let p = rb.cpu_ptr()?;
         let mut out = vec![0u8; len];
@@ -98,7 +98,7 @@ impl BufferCopier {
         if self.cl.close().is_err() {
             return false;
         }
-        let v = self.queue.submit(&[&self.cl.cb]);
+        let v = self.queue.submit_immediate_list(&mut self.cl);
         self.queue.timeline.wait_cpu(v, u64::MAX);
         true
     }

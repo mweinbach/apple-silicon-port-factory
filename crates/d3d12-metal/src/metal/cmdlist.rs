@@ -324,6 +324,7 @@ pub struct CommandList {
     rt_keep: Option<Arc<Mutex<Vec<crate::rt::accel::Retired>>>>,
     /// Per-encoder GPU timestamps of this recording (`PORT_PASS_TIMING`), lazily acquired on first `pt_open`.
     pt: Option<pt::PassLog>,
+    pub(super) first_uses: super::pipeline::lifecycle::PendingFirstUses,
     pt_armed: bool,
     /// Last shader recorded on this list (for `PORT_DIAG_GPU_NAN` pass attribution; zero overhead when off).
     diag_last_kind: &'static str,
@@ -389,6 +390,7 @@ impl CommandList {
             pending_mfx_cross_enc_released: false,
             rt_keep: None,
             pt: None,
+            first_uses: Default::default(),
             pt_armed: false,
             diag_last_kind: "none",
             diag_last_key: 0,
@@ -530,6 +532,7 @@ impl CommandList {
             self.cb.setLabel(Some(&objc2_foundation::NSString::from_str(&self.label)));
         }
         self.pt = None;
+        self.first_uses.clear();
         self.pt_armed = pt::enabled();
         stats::inc(&stats::c::lists);
         self.open = true;

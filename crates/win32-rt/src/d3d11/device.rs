@@ -310,7 +310,7 @@ impl DeviceCore {
         cl.begin(&alloc)?;
         cl.copy_buffer(dst, 0, &up, 0, byte_len as u64)?;
         cl.close()?;
-        self.queue.submit(&[&cl.cb]);
+        self.queue.submit_immediate_list(&mut cl);
         self.queue.defer_release(Box::new((alloc, up, dst.clone())));
         Ok(())
     }
@@ -408,7 +408,7 @@ impl DeviceCore {
         }
 
         cl.close()?;
-        self.queue.submit(&[&cl.cb]);
+        self.queue.submit_immediate_list(&mut cl);
         self.queue.defer_release(Box::new((alloc, up, dst.clone())));
         Ok(())
     }

@@ -612,7 +612,9 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
             if n % 600 == 0 && d3d12_metal::metal::encstats::enabled() {
                 d3d12_metal::metal::encstats::dump(600);
             }
-            if d3d12_metal::metal::passtiming::enabled() {
+            if d3d12_metal::metal::passtiming::enabled()
+                || d3d12_metal::metal::pipeline::lifecycle::enabled()
+            {
                 d3d12_metal::metal::passtiming::frame_mark();
                 if n % 600 == 0
                     && d3d12_metal::metal::passtiming::env_enabled()

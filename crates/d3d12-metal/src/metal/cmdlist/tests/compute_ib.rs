@@ -3536,3 +3536,82 @@ fn g44_stage_a_ib_uav0_unbounded_exact_expands_past_32_uavs_and_splits_as_on_gpu
     assert_eq!(optl, refl);
     assert_eq!(&optl[..], &[11.0, 22.0, 33.0, 1.0]);
 }
+
+#[test]
+fn pipeline_first_use_matches_the_submitted_list() {
+    use crate::metal::pipeline::lifecycle as trace;
+
+    if crate::metal::device().is_none() {
+        return;
+    }
+    trace::enable_programmatic();
+    let queue = Queue::new(ListType::Direct, "first use").unwrap();
+    let src = test_buffer(64, heap_type::UPLOAD, 0);
+    let dst = test_buffer(64, heap_type::READBACK, 0);
+    let encoder_tid = pt::current_host_tid();
+    // D3D12 immediate and coalesced batches, and the eager D3D11 submission path.
+    for (index, (coalesce, eager)) in
+        [(false, false), (true, false), (false, true)].into_iter().enumerate()
+    {
+        queue.set_submit_coalesce(coalesce);
+        pt::frame_mark();
+        let encoded_frame = pt::current_submit_frame();
+        let shader = 0xf1a5_7000 + index as u64;
+        let key = pt::ContributorKey::legacy(pt::kind::COMPUTE, shader);
+        let cid = pt::intern_contributor(key.clone());
+        trace::finish_build(
+            trace::begin_build(),
+            0,
+            cid,
+            key,
+            trace::PipelineBuildReason::Create,
+            trace::CacheBuildMeta {
+                outcome: trace::CacheOutcomeKind::MemoryHit,
+                lookup_ns: 0,
+                wait_ns: 0,
+                compile_ns: 0,
+            },
+        );
+        let a = CommandAllocator::new(ListType::Direct).unwrap();
+        let b = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut first = CommandList::new(ListType::Direct).unwrap();
+        let mut second = CommandList::new(ListType::Direct).unwrap();
+        first.begin(&a).unwrap();
+        first.pt_record_work(cid, shader, 0, 1, 0);
+        first.close().unwrap();
+        // Discard this recording before submission. Its candidate must not claim the first use.
+        first.begin(&a).unwrap();
+        first.copy_buffer(&dst, 0, &src, 0, 4).unwrap();
+        first.close().unwrap();
+        second.begin(&b).unwrap();
+        second.copy_buffer(&dst, 4, &src, 4, 4).unwrap();
+        let encoded_after = pt::host_now_ns();
+        second.pt_record_work(cid, shader, 0, 1, 0);
+        let encoded_by = pt::host_now_ns();
+        second.close().unwrap();
+        pt::frame_mark();
+        let submit_frame = pt::current_submit_frame();
+        trace::configure_window(submit_frame, Some(submit_frame + 1));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                if eager {
+                    let a = queue.submit_immediate_list(&mut first);
+                    let b = queue.submit_immediate_list(&mut second);
+                    assert!(b > a && a > 0);
+                } else {
+                    let submitted = queue.execute_command_lists(&mut [&mut first, &mut second]);
+                    assert_eq!(submitted.submitted_cbs, 2);
+                }
+                queue.wait_idle();
+            });
+        });
+        let snapshot = trace::take_window_snapshot().unwrap();
+        let event = snapshot.events.iter().find(|e| e.contrib_id == cid).unwrap();
+        let first_use = event.first_use.unwrap();
+        assert_eq!(first_use.list_ord, 1, "the first use was on the second submitted list");
+        assert_eq!(first_use.caller_host_tid, encoder_tid);
+        assert!((encoded_after..=encoded_by).contains(&first_use.ts_ns));
+        assert_eq!((first_use.frame, first_use.submit_frame), (encoded_frame, submit_frame));
+        assert_eq!(first_use.queue, ListType::Direct as u8);
+    }
+}

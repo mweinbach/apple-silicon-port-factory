@@ -216,7 +216,7 @@ impl ExecRing {
     }
 
     fn finish_submit(&mut self, slot: usize) -> u64 {
-        let v = self.queue.submit(&[&self.cl.cb]);
+        let v = self.queue.submit_immediate_list(&mut self.cl);
         self.vals[slot] = v;
         self.idx = (slot + 1) % self.allocs.len();
         v

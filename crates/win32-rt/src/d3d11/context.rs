@@ -495,7 +495,7 @@ impl ImmediateExec {
             self.has_work = false;
             return self.queue.last_submitted();
         }
-        let v = self.queue.submit(&[&self.cl.cb]);
+        let v = self.queue.submit_immediate_list(&mut self.cl);
         self.frame_stats.flushes += 1;
         self.cmdbuf_epoch = self.cmdbuf_epoch.wrapping_add(1);
         let i = self.ring_idx;

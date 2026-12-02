@@ -1638,6 +1638,7 @@ fn build_report(
             let mut touched = vec![c.ev.request_frame, c.ev.ready_frame];
             if let Some(fu) = c.ev.first_use {
                 touched.push(fu.frame);
+                touched.push(fu.submit_frame);
             }
             touched.sort_unstable();
             touched.dedup();
@@ -2022,8 +2023,9 @@ fn render_summary(r: &BreakdownReport) -> String {
         for c in pl.events.iter().take(8) {
             let fu_str = match c.ev.first_use {
                 Some(fu) => format!(
-                    "first_use=f{} q{} L{} (+{:.2}ms)",
+                    "first_use=f{} submit=f{} q{} L{} (+{:.2}ms)",
                     fu.frame,
+                    fu.submit_frame,
                     fu.queue,
                     fu.list_ord,
                     c.ready_to_first_use_ms.unwrap_or(0.0)
@@ -2217,8 +2219,9 @@ fn write_pipeline_event_json(out: &mut String, c: &ClassifiedPipelineEvent) {
                 .ready_to_first_use_ms
                 .map_or_else(|| "null".to_string(), fmt_f);
             format!(
-                "{{\"frame\":{},\"ts_ns\":{},\"queue\":{},\"list_ord\":{},\"caller_host_tid\":{},\"caller_tid\":{fu_tid},\"caller_name\":{},\"caller_role\":{},\"ready_to_first_use_ms\":{r2f}}}",
+                "{{\"frame\":{},\"submit_frame\":{},\"ts_ns\":{},\"queue\":{},\"list_ord\":{},\"caller_host_tid\":{},\"caller_tid\":{fu_tid},\"caller_name\":{},\"caller_role\":{},\"ready_to_first_use_ms\":{r2f}}}",
                 fu.frame,
+                fu.submit_frame,
                 fu.ts_ns,
                 fu.queue,
                 fu.list_ord,
@@ -3406,6 +3409,7 @@ mod tests {
                     in_prewarm: false,
                     first_use: Some(PipelineFirstUse {
                         frame: 50,
+                        submit_frame: 50,
                         ts_ns: 5_000_050_000,
                         queue: 0,
                         list_ord: 0,
@@ -3431,6 +3435,7 @@ mod tests {
                     in_prewarm: false,
                     first_use: Some(PipelineFirstUse {
                         frame: 50,
+                        submit_frame: 50,
                         ts_ns: 4_999_950_000,
                         queue: 0,
                         list_ord: 0,
@@ -3553,6 +3558,7 @@ mod tests {
         assert!(json.contains("\"path_class\":\"critical_inline_variant\""));
         assert!(json.contains("\"path_class\":\"background_worker\""));
         assert!(json.contains("\"submit_seq\":901"));
+        assert!(json.contains("\"first_use\":{\"frame\":50,\"submit_frame\":50"));
         assert!(json.contains("\"lse2_traps\":3,\"lse2_patched\":2,\"lse2_repeat\":1"));
         assert!(!json.contains("-0.0"));
 

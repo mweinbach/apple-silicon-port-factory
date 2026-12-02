@@ -736,14 +736,7 @@ impl CommandList {
         if let Some(p) = self.pt.as_mut() {
             p.record_work(contrib_id, shader_key, draws, dispatches, icb);
         }
-        if crate::metal::pipeline::lifecycle::enabled() && contrib_id != 0 {
-            let ord = self.pt.as_ref().map_or(0, |p| p.ord());
-            crate::metal::pipeline::lifecycle::note_first_use(
-                contrib_id,
-                self.kind as u8,
-                ord,
-            );
-        }
+        self.first_uses.record(contrib_id);
     }
 
     /// Pass timing: attribute utility/internal work in the open encoder alongside any

@@ -17,7 +17,7 @@ use objc2::rc::Retained;
 use objc2_foundation::NSRange;
 use objc2_metal::*;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -544,7 +544,8 @@ pub struct PassLog {
     window_tracked: bool,
 }
 
-static LIST_ORD: AtomicU32 = AtomicU32::new(0);
+// The ordinal resets on Present. Reserve it and its frame under the same lock.
+static LIST_ORD: Mutex<u32> = Mutex::new(0);
 static SUBMIT_SEQ: AtomicU64 = AtomicU64::new(1);
 static SUBMIT_FRAME: AtomicU64 = AtomicU64::new(1);
 static NO_SLICE: AtomicU64 = AtomicU64::new(0);
@@ -613,8 +614,16 @@ pub fn timing_resolution_label() -> &'static str {
 
 /// A frame was presented (submissions before it have been made).
 pub fn frame_mark() {
-    LIST_ORD.store(0, Ordering::Relaxed);
+    let mut ord = LIST_ORD.lock().unwrap_or_else(|e| e.into_inner());
+    *ord = 0;
     SUBMIT_FRAME.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(super) fn next_list_submission() -> (u64, u32) {
+    let mut next = LIST_ORD.lock().unwrap_or_else(|e| e.into_inner());
+    let ord = *next;
+    *next = ord.wrapping_add(1);
+    (current_submit_frame(), ord)
 }
 
 /// Current 1-based GPU submission frame counter (advanced on each `Present`).
@@ -706,6 +715,10 @@ impl PassLog {
         self.ord
     }
 
+    pub(super) fn submission(&self) -> (u64, u32) {
+        (self.frame, self.ord)
+    }
+
     pub fn heap(&self) -> &'static MtlCounterHeap {
         &shared().expect("pass log without heap").heaps[self.slice as usize / PER_HEAP]
     }
@@ -738,13 +751,13 @@ impl PassLog {
     }
 
     fn submitted_with_commit(&mut self, t_ecl: u64, t_commit: u64, queue: u8, wait: u8) {
-        self.ord = LIST_ORD.fetch_add(1, Ordering::Relaxed);
+        let (frame, ord) = next_list_submission();
+        self.ord = ord;
         self.submit_seq = SUBMIT_SEQ.fetch_add(1, Ordering::Relaxed);
         self.t_ecl = t_ecl;
         self.t_commit = t_commit;
         self.queue = queue;
         self.wait = wait;
-        let frame = SUBMIT_FRAME.load(Ordering::Acquire);
         self.frame = frame;
         if !self.window_tracked && WINDOW_ACTIVE.load(Ordering::Acquire) {
             if let Ok(mut wg) = WINDOW.lock() {

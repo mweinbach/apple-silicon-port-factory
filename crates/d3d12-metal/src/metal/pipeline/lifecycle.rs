@@ -7,7 +7,7 @@
 //! cleanly from background worker compilation.
 //!
 //! Zero overhead when disabled: every hook checks a single relaxed `AtomicBool`. Even when enabled,
-//! steady-state draw/dispatch `note_first_use` checks a lock-free atomic bitset once per unique
+//! steady-state draw/dispatch checks a lock-free atomic bit for each previously submitted
 //! `contrib_id`.
 
 use std::collections::{HashMap, HashSet};
@@ -62,10 +62,13 @@ impl PipelineBuildReason {
     }
 }
 
-/// First GPU draw/dispatch/ICB encoding that bound this exact contributor variant.
+/// First submitted draw/dispatch/ICB encoding that bound this contributor variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PipelineFirstUse {
+    /// Frame in which the caller encoded the work.
     pub frame: u64,
+    /// Frame that owns the queue and list ordinal on the GPU timeline.
+    pub submit_frame: u64,
     pub ts_ns: u64,
     pub queue: u8,
     pub list_ord: u32,
@@ -145,7 +148,9 @@ impl LifecycleState {
         };
         for ev in &self.events {
             let build_in_win = self.accepts_frame(ev.request_frame) || self.accepts_frame(ev.ready_frame);
-            let first_use_in_win = ev.first_use.is_some_and(|fu| self.accepts_frame(fu.frame));
+            let first_use_in_win = ev.first_use.is_some_and(|fu| {
+                self.accepts_frame(fu.frame) || self.accepts_frame(fu.submit_frame)
+            });
             if !build_in_win && !first_use_in_win {
                 continue;
             }
@@ -294,44 +299,79 @@ pub fn finish_build(
     }
 }
 
-/// Record the first GPU draw/dispatch/ICB use of `contrib_id`.
-/// Lock-free O(1) after the first call per `contrib_id`.
-#[inline]
-pub fn note_first_use(contrib_id: u32, queue: u8, list_ord: u32) {
-    if !enabled() || contrib_id == 0 {
-        return;
-    }
-    let id = contrib_id as usize;
-    let word = id >> 6;
-    if word < FIRST_USE_WORDS {
-        let mask = 1u64 << (id & 63);
-        if (FIRST_USE_BITS[word].load(Ordering::Relaxed) & mask) != 0 {
-            return;
-        }
-        if (FIRST_USE_BITS[word].fetch_or(mask, Ordering::AcqRel) & mask) != 0 {
-            return;
-        }
-    }
-    note_first_use_cold(contrib_id, queue, list_ord, word >= FIRST_USE_WORDS);
+/// Candidates belong to one command-list recording until the queue accepts it.
+#[derive(Default)]
+pub(crate) struct PendingFirstUses {
+    uses: HashMap<u32, EncodedUse>,
 }
 
-#[cold]
-fn note_first_use_cold(contrib_id: u32, queue: u8, list_ord: u32, overflow: bool) {
-    let fu = PipelineFirstUse {
-        frame: passtiming::current_submit_frame(),
-        ts_ns: passtiming::host_now_ns(),
-        queue,
-        list_ord,
-        caller_host_tid: passtiming::current_host_tid(),
-    };
-    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
-    if overflow && !g.first_use_overflow.insert(contrib_id) {
-        return;
+struct EncodedUse {
+    event_index: usize,
+    frame: u64,
+    ts_ns: u64,
+    caller_host_tid: u64,
+}
+
+impl PendingFirstUses {
+    #[inline]
+    pub(crate) fn record(&mut self, id: u32) {
+        if id == 0 || !enabled() {
+            return;
+        }
+        let word = id as usize / 64;
+        let mask = 1u64 << (id % 64);
+        if word < FIRST_USE_WORDS && FIRST_USE_BITS[word].load(Ordering::Relaxed) & mask != 0 {
+            return;
+        }
+        self.record_candidate(id, word >= FIRST_USE_WORDS);
     }
-    if let Some(&idx) = g.by_contrib.get(&contrib_id) {
-        if let Some(ev) = g.events.get_mut(idx) {
-            if ev.first_use.is_none() {
-                ev.first_use = Some(fu);
+
+    #[cold]
+    fn record_candidate(&mut self, id: u32, overflow: bool) {
+        let std::collections::hash_map::Entry::Vacant(entry) = self.uses.entry(id) else {
+            return;
+        };
+        let g = state().lock().unwrap_or_else(|e| e.into_inner());
+        if overflow && g.first_use_overflow.contains(&id) {
+            return;
+        }
+        // A later build can reuse the contributor ID before this list is submitted.
+        if let Some(&event_index) = g.by_contrib.get(&id) {
+            entry.insert(EncodedUse {
+                event_index,
+                frame: passtiming::current_submit_frame(),
+                ts_ns: passtiming::host_now_ns(),
+                caller_host_tid: passtiming::current_host_tid(),
+            });
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.uses.clear();
+    }
+
+    pub(crate) fn submitted(&mut self, submit_frame: u64, queue: u8, list_ord: u32) {
+        if self.uses.is_empty() {
+            return;
+        }
+        let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        for (id, encoded) in self.uses.drain() {
+            let word = id as usize / 64;
+            let mask = 1u64 << (id % 64);
+            let first = if word < FIRST_USE_WORDS {
+                FIRST_USE_BITS[word].fetch_or(mask, Ordering::Relaxed) & mask == 0
+            } else {
+                g.first_use_overflow.insert(id)
+            };
+            if first {
+                g.events[encoded.event_index].first_use = Some(PipelineFirstUse {
+                    frame: encoded.frame,
+                    submit_frame,
+                    ts_ns: encoded.ts_ns,
+                    queue,
+                    list_ord,
+                    caller_host_tid: encoded.caller_host_tid,
+                });
             }
         }
     }
@@ -437,9 +477,14 @@ mod tests {
         );
 
         // First-use of both on the render thread (calling twice must only stamp first use).
-        note_first_use(cid_worker, 0, 2);
-        note_first_use(cid_worker, 0, 9);
-        note_first_use(cid_respec, 0, 3);
+        let mut worker_uses = PendingFirstUses::default();
+        worker_uses.record(cid_worker);
+        worker_uses.submitted(frame, 0, 2);
+        worker_uses.record(cid_worker);
+        worker_uses.submitted(frame, 0, 9);
+        let mut respec_uses = PendingFirstUses::default();
+        respec_uses.record(cid_respec);
+        respec_uses.submitted(frame, 0, 3);
 
         close_window(frame + 2);
         let snap = take_window_snapshot().expect("lifecycle snapshot");

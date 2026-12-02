@@ -1732,6 +1732,33 @@ impl Queue {
         self.submit_with_logs(cbs, Vec::new())
     }
 
+    /// Submit one closed runtime command list and eagerly signal its timeline value.
+    pub fn submit_immediate_list(&self, list: &mut super::cmdlist::CommandList) -> u64 {
+        let mut log = list.take_pass_log();
+        if let Some(p) = &mut log {
+            let wait = self.pending_wait.swap(0, Ordering::Relaxed);
+            p.submitted(super::passtiming::mach_now(), self.kind as u8, wait);
+        }
+        self.trace_list_submission(list, log.as_ref());
+        self.submit_with_logs(&[&list.cb], log.into_iter().collect())
+    }
+
+    #[inline]
+    fn trace_list_submission(
+        &self,
+        list: &mut super::cmdlist::CommandList,
+        log: Option<&super::passtiming::PassLog>,
+    ) {
+        if super::pipeline::lifecycle::enabled() {
+            // Standalone lifecycle tracing and exhausted counter heaps still get real ordinals.
+            let (frame, ord) = log.map_or_else(
+                super::passtiming::next_list_submission,
+                super::passtiming::PassLog::submission,
+            );
+            list.first_uses.submitted(frame, self.kind as u8, ord);
+        }
+    }
+
     #[inline]
     fn retire_mesh_icbs_for_ptrs(&self, cb_ptrs: &[usize]) {
         if !crate::mesh::has_active_mesh_icbs() {
@@ -1985,22 +2012,24 @@ impl Queue {
             super::encstats::inc(&super::encstats::c::submit_coalesced);
             return;
         }
-        if batch.pt_on {
-            if let Some(mut p) = list.take_pass_log() {
-                let wait = *batch
-                    .wait_sampled
-                    .get_or_insert_with(|| self.pending_wait.swap(0, Ordering::Relaxed));
-                if batch.coalesce && list.has_commands() {
-                    p.submitted_deferred(batch.t_ecl, self.kind as u8, wait);
-                } else {
-                    p.submitted(batch.t_ecl, self.kind as u8, wait);
-                }
-                batch.pass_logs.push(p);
+        let mut log = if batch.pt_on { list.take_pass_log() } else { None };
+        if let Some(p) = &mut log {
+            let wait = *batch
+                .wait_sampled
+                .get_or_insert_with(|| self.pending_wait.swap(0, Ordering::Relaxed));
+            if batch.coalesce && list.has_commands() {
+                p.submitted_deferred(batch.t_ecl, self.kind as u8, wait);
+            } else {
+                p.submitted(batch.t_ecl, self.kind as u8, wait);
             }
         }
         if list.has_commands() {
+            self.trace_list_submission(list, log.as_ref());
             batch.any_ml_work |= list.has_ml_work_recorded();
             batch.push_cb(list.cb.retain(), list.alloc_key());
+        }
+        if let Some(p) = log {
+            batch.pass_logs.push(p);
         }
     }
 
