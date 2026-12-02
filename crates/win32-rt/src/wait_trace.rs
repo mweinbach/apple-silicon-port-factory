@@ -755,9 +755,7 @@ impl WakeInfo {
 ///
 /// Only touched when [`enabled()`] is `true`; zero traffic on the normal fast path.
 pub struct LastSignalStamp {
-    /// Monotonic signal sequence on this object (`0` = never stamped while tracing).
-    signal_seq: AtomicU64,
-    /// Seqlock counter: even when stable, odd while being written.
+    /// Upper bits count committed signals. The low bit marks a writer in progress.
     seqlock: AtomicU64,
     /// Packed `(waker_tid: u32) | (waker_role: u8 << 32) | (source: u8 << 40)`.
     meta: AtomicU64,
@@ -770,7 +768,6 @@ pub struct LastSignalStamp {
 impl LastSignalStamp {
     pub const fn new() -> Self {
         Self {
-            signal_seq: AtomicU64::new(0),
             seqlock: AtomicU64::new(0),
             meta: AtomicU64::new(0),
             signal_ns: AtomicU64::new(0),
@@ -782,14 +779,12 @@ impl LastSignalStamp {
 
     #[inline(always)]
     pub fn current_seq(&self) -> u64 {
-        self.signal_seq.load(Ordering::Acquire)
+        self.seqlock.load(Ordering::Acquire) >> 1
     }
 
     /// Increment the object's signal sequence and publish `info` atomically.
     /// Returns the assigned monotonic `signal_seq`.
     pub fn publish(&self, info: &mut WakeInfo) -> u64 {
-        let seq = self.signal_seq.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        info.signal_seq = seq;
         // Multiple threads may signal the same object concurrently; acquire the
         // seqlock write slot via CAS on even -> odd so writers never corrupt each other.
         let mut s = self.seqlock.load(Ordering::Relaxed);
@@ -807,6 +802,11 @@ impl LastSignalStamp {
                 Err(cur) => s = cur,
             }
         }
+        // A reader that observes a payload store must also observe the odd version
+        // at its validation load, or a later committed version.
+        std::sync::atomic::fence(Ordering::Release);
+        let committed = s.wrapping_add(2);
+        info.signal_seq = committed >> 1;
         let packed_meta = (info.waker_tid as u64)
             | ((info.waker_role as u64) << 32)
             | ((info.source as u64) << 40);
@@ -815,8 +815,8 @@ impl LastSignalStamp {
         self.source_id.store(info.source_id, Ordering::Relaxed);
         self.source_val.store(info.source_val, Ordering::Relaxed);
         self.obj_id.store(info.obj_id, Ordering::Relaxed);
-        self.seqlock.store(s.wrapping_add(2), Ordering::Release);
-        seq
+        self.seqlock.store(committed, Ordering::Release);
+        info.signal_seq
     }
 
     /// Lock-free consistent read of the most recently published signal stamp.
@@ -830,7 +830,6 @@ impl LastSignalStamp {
                 std::hint::spin_loop();
                 continue;
             }
-            let seq = self.signal_seq.load(Ordering::Relaxed);
             let packed_meta = self.meta.load(Ordering::Relaxed);
             let signal_ns = self.signal_ns.load(Ordering::Relaxed);
             let source_id = self.source_id.load(Ordering::Relaxed);
@@ -844,7 +843,7 @@ impl LastSignalStamp {
                     waker_role: (packed_meta >> 32) as u8,
                     source: (packed_meta >> 40) as u8,
                     confidence: WakeConfidence::None as u8,
-                    signal_seq: seq,
+                    signal_seq: s1 >> 1,
                     signal_ns,
                     source_id,
                     source_val,
@@ -3348,6 +3347,58 @@ mod tests {
             WakeConfidence::from_u8(resolved.confidence),
             WakeConfidence::ConcurrentAmbiguous
         );
+    }
+
+    #[test]
+    fn concurrent_signal_snapshots_pair_each_sequence_with_its_publisher() {
+        const WRITERS: usize = 8;
+        const SIGNALS: usize = 1024;
+        let stamp = LastSignalStamp::new();
+        let start = std::sync::Barrier::new(WRITERS);
+        let records = std::thread::scope(|scope| {
+            let mut threads = Vec::new();
+            for writer in 0..WRITERS {
+                let (stamp, start) = (&stamp, &start);
+                threads.push(scope.spawn(move || {
+                    let mut records = Vec::with_capacity(SIGNALS);
+                    start.wait();
+                    for n in 0..SIGNALS {
+                        let mut info = WakeInfo {
+                            waker_tid: writer as u32 + 1,
+                            source_val: n as u64,
+                            ..WakeInfo::empty()
+                        };
+                        let seq = stamp.publish(&mut info);
+                        assert_eq!(info.signal_seq, seq);
+                        records.push((info, stamp.snapshot()));
+                    }
+                    records
+                }));
+            }
+            threads
+                .into_iter()
+                .flat_map(|t| t.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+
+        assert_eq!(stamp.current_seq(), (WRITERS * SIGNALS) as u64);
+        let mut published = vec![None; records.len() + 1];
+        for (info, _) in &records {
+            let owner = (info.waker_tid, info.source_val);
+            assert!(published[info.signal_seq as usize].replace(owner).is_none());
+        }
+        let last = stamp.snapshot().unwrap();
+        assert_eq!(last.signal_seq, stamp.current_seq());
+        for snapshot in records
+            .iter()
+            .filter_map(|(_, snapshot)| *snapshot)
+            .chain([last])
+        {
+            assert_eq!(
+                published[snapshot.signal_seq as usize],
+                Some((snapshot.waker_tid, snapshot.source_val))
+            );
+        }
     }
 
     #[test]
